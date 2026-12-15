@@ -251,6 +251,27 @@ fn overflow(g: &mut Gen) {
             a.st(0, 3, SP, flag_src);
         });
     }
+    // Scalar-dest flag-setting variants (`TY_I32 | TY_I64`) paired immediately with `OP_BR_OVF`:
+    // - `sub = 2`: `ldr r0, [sp, #a]; ldr r1, [sp, #b]; adds/subs r0, r0, r1; str r0, [sp, #d]` (4w; NZCV live)
+    // - `sub = 3`: `ldr r0, [sp, #a]; adds/subs r0, r0, #imm12; str r0, [sp, #d]` (3w; `op.b` = `#imm12`, NZCV live)
+    for (code, is_sub) in [(OP_ADDOVF_U, false), (OP_ADDOVF_S, false), (OP_SUBOVF_U, true), (OP_SUBOVF_S, true)] {
+        for &ty in &[TY_I32, TY_I64] {
+            let sf = sz(ty) == 3;
+            let mut a = Asm::new();
+            ldv(&mut a, ty, Ext::Zero, 0, S_A);
+            ldv(&mut a, ty, Ext::Zero, 1, S_B);
+            a.alu(if is_sub { "subs" } else { "adds" }, sf, 0, 0, 1);
+            stv(&mut a, ty, 0, S_D);
+            g.def(code, ty, 2, a);
+
+            let mut a = Asm::new();
+            ldv(&mut a, ty, Ext::Zero, 0, S_A);
+            a.addsub_imm(is_sub, true, sf, 0, 0, 0, false);
+            a.hole(K_ADD12, S_B);
+            stv(&mut a, ty, 0, S_D);
+            g.def(code, ty, 3, a);
+        }
+    }
 }
 
 /// Emit loads + compare for kind (0 eq, 1 ne, 2 ult, 3 ule, 4 slt, 5 sle); returns the condition that holds when

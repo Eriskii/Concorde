@@ -71,8 +71,9 @@ pub fn random_module(ctx: &MetalContext, seed: u64, p: &Params) -> Result<Module
             let mut imm = false;
             match code {
                 OP_BR => a = blk(&mut rng),
-                OP_JMPNZ | OP_JMPZ => b = blk(&mut rng),
+                OP_JMPNZ | OP_JMPZ | OP_BR_OVF => b = blk(&mut rng),
                 OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => d = blk(&mut rng),
+                OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => b = rng.below(4096) as u32,
                 OP_CALL | OP_FUNCADDR | OP_TAILCALL => a = rng.below(p.funcs as u64) as u32,
                 OP_CALLEXT => a = rng.below(imports.len() as u64) as u32,
                 OP_GLOBALADDR => a = rng.below(2900) as u32,
@@ -102,7 +103,7 @@ pub fn random_module(ctx: &MetalContext, seed: u64, p: &Params) -> Result<Module
                 // Never touch id-carrying fields: both paths index tables with them.
                 let is_id = |f: u64| match code {
                     OP_BR => f == 1,
-                    OP_JMPNZ | OP_JMPZ => f == 2,
+                    OP_JMPNZ | OP_JMPZ | OP_BR_OVF => f == 2,
                     OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => f == 0,
                     OP_CALL | OP_FUNCADDR | OP_CALLEXT | OP_TAILCALL => f == 1,
                     _ => false,

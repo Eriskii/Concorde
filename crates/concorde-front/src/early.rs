@@ -121,15 +121,27 @@ impl Early {
             pieces.sort_by_key(|p| p.0);
         }
         let (toks, mut at, n) = gather(ex, gpu.0, &gpu_ranges)?;
-        let Some(pending) = gpu.1.begin_frags_in(gpu.0, toks, n, &at, &gpu_entries, None)? else { return Ok(None) };
-        at.push(n as u32);
-        let (cpu, cpu_at) = if !cpu_ranges.is_empty() {
-            let (kind, flags, aux, starts, cpu_n) = gather_cpu(ex, &cpu_ranges);
-            let mut cat = starts.clone();
-            cat.push(cpu_n as u32);
-            (Some(EarlyCpu::Queued { kind, flags, aux, starts, entries: cpu_entries }), cat)
+        // Overlap CPU-side early-body gather (`gather_cpu`, reading immutable `&ex.toks`) with GPU command-buffer
+        // encoding and submission (`begin_frags_in`).
+        let (pending, cpu_gathered) = if cpu_ranges.is_empty() {
+            (gpu.1.begin_frags_in(gpu.0, toks, n, &at, &gpu_entries, None), None)
         } else {
-            (None, vec![0u32])
+            std::thread::scope(|s| {
+                let h = s.spawn(|| gather_cpu(ex, &cpu_ranges));
+                let p = gpu.1.begin_frags_in(gpu.0, toks, n, &at, &gpu_entries, None);
+                let cg = h.join().expect("early gather_cpu thread panicked");
+                (p, Some(cg))
+            })
+        };
+        let Some(pending) = pending? else { return Ok(None) };
+        at.push(n as u32);
+        let (cpu, cpu_at) = match cpu_gathered {
+            Some((kind, flags, aux, starts, cpu_n)) => {
+                let mut cat = starts.clone();
+                cat.push(cpu_n as u32);
+                (Some(EarlyCpu::Queued { kind, flags, aux, starts, entries: cpu_entries }), cat)
+            }
+            None => (None, vec![0u32]),
         };
         Ok(Some(Early { pieces, at, cpu_at, pending, cpu, start_ms: t0.elapsed().as_secs_f64() * 1e3 }))
     }

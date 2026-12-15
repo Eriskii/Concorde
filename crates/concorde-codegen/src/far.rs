@@ -65,6 +65,8 @@ pub fn operands(op: &Op) -> Vec<Opnd> {
         OP_FPTOSI | OP_FPTOUI => vec![o(0, t), i(1, if sub == 0 { 4 } else { 8 })],
         OP_FPEXT => vec![o(0, 8), i(1, 4)],
         OP_FPTRUNC => vec![o(0, 4), i(1, 8)],
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 2 => vec![o(0, t), i(1, t), i(2, t)],
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => vec![o(0, t), i(1, t)],
         OP_ADDOVF_U..=OP_MULOVF_S => vec![pair(0, t + 1), i(1, t), i(2, t)],
         OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => vec![o(0, 1), i(1, t), i(2, t)],
         OP_JMPNZ | OP_JMPZ => vec![i(1, 1)],

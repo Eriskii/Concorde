@@ -61,8 +61,10 @@ pub struct Scratch {
     addi_base: Vec<u32>,
     addi_off: Vec<u32>,
     addi_active: Vec<u32>,
-    /// Per-op basic-block head marker (`0..len`).
+    /// Per-op basic-block head marker (`0..len`, includes fallthroughs after branches).
     is_head: Vec<bool>,
+    /// Per-op explicit branch/landing-pad target marker (`0..len`, strictly from `block_first_ops`).
+    is_target: Vec<bool>,
     /// Compaction index map (`0..=len`) for remapping `block_first_op`.
     remap: Vec<u32>,
     /// Reusable block-id and block-first-op scratch buffers for `optimize_and_prune_reachable`.
@@ -104,6 +106,8 @@ impl Scratch {
         }
         self.is_head.clear();
         self.is_head.resize(len, false);
+        self.is_target.clear();
+        self.is_target.resize(len, false);
         self.copy_active.clear();
         self.addi_active.clear();
     }
@@ -272,6 +276,17 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
             out[1] = i(1, 8);
             2
         }
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 2 => {
+            out[0] = o(0, t);
+            out[1] = i(1, t);
+            out[2] = i(2, t);
+            3
+        }
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => {
+            out[0] = o(0, t);
+            out[1] = i(1, t);
+            2
+        }
         OP_ADDOVF_U..=OP_MULOVF_S => {
             out[0] = pair(0, t + 1);
             out[1] = i(1, t);
@@ -357,10 +372,18 @@ fn slot_mut(op: &mut Op, field: u8) -> &mut u32 {
     }
 }
 
+#[inline]
+fn is_scalar_ovf_op(op: &Op) -> bool {
+    matches!(op.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S) && matches!(op.flags & 7, 2 | 3)
+}
+
 /// Whether `op` writes a single scalar result (`<= 8` B) to `op.d` eligible for `FLAG_DEAD_D` and destination copy
 /// coalescing.
 #[inline]
 fn op_writes_single_scalar_d(op: &Op) -> bool {
+    if is_scalar_ovf_op(op) {
+        return matches!(op.ty, TY_I32 | TY_I64);
+    }
     if matches!(
         op.code,
         OP_NOP | OP_PROLOGUE | OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_ADDOVF_U..=OP_MULOVF_S | OP_ATOMIC_CAS
@@ -371,8 +394,125 @@ fn op_writes_single_scalar_d(op: &Op) -> bool {
     n > 0 && acc[0].field == 0 && !acc[0].input && acc[0].size <= 8 && acc[0].size.is_power_of_two()
 }
 
-/// Coalesces intra-BB `t = expr; dst = copy t` (clean single-read `t`) into `dst = expr; NOP`.
-fn coalesce_dest_copies(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
+/// Verifies that the overflow target block starting at `start` diverges (`OP_TRAP`) within a few ops without reading
+/// `dst`, so coalescing `OP_ADDOVF/SUBOVF(sub=2|3).d = dst` across `OP_BR_OVF` never clobbers a value live in the
+/// overflow handler (e.g., user `overflowing_add` returning `a` on overflow stays untouched!).
+fn block_traps_without_reading(ops: &[Op], start: usize, dst: u32) -> bool {
+    let lim = (start + 8).min(ops.len());
+    for op in &ops[start..lim] {
+        if op.code == OP_NOP {
+            continue;
+        }
+        if op.code == OP_TRAP {
+            return true;
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            if a.input && slot_of(op, a.field) == dst {
+                return false;
+            }
+        }
+        if matches!(
+            op.code,
+            OP_BR
+                | OP_JMPNZ
+                | OP_JMPZ
+                | OP_JMP_EQ..=OP_JMP_SLE
+                | OP_BR_OVF
+                | OP_RET
+                | OP_RETI
+                | OP_TAILCALL
+                | OP_TAILCALLIND
+        ) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Pass A0 (runs BEFORE Pass A alias scanning): fuses `OP_ADDOVF_{U,S}` / `OP_SUBOVF_{U,S}` (`TY_I32 | TY_I64`,
+/// `sub = 0`, `d = pair_off`) + immediately following `OP_JMPNZ(a = pair_off + sz, b = panic_blk)` into scalar-dest
+/// flag-setting `sub = 2` + hardware-`NZCV` `OP_BR_OVF` when `pair_off + sz` has zero other touches anywhere in the fn.
+fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
+    let len = ops.len();
+    let has_cand = ops.iter().skip(1).any(|o| {
+        matches!(o.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S)
+            && (o.flags & 7) == 0
+            && matches!(o.ty, TY_I32 | TY_I64)
+    });
+    if !has_cand {
+        return;
+    }
+    sc.reads[..max_off].fill(0);
+    for op in ops.iter() {
+        match op.code {
+            OP_FRAMEADDR => {
+                let lo = (op.a as usize).min(max_off);
+                let hi = (op.a as usize).saturating_add(16).min(max_off);
+                sc.reads[lo..hi].fill(255);
+            }
+            OP_COPYN => {
+                let n = op.b.max(1) as usize;
+                let d0 = (op.d as usize).min(max_off);
+                let d1 = (op.d as usize).saturating_add(n).min(max_off);
+                sc.reads[d0..d1].fill(255);
+                let a0 = (op.a as usize).min(max_off);
+                let a1 = (op.a as usize).saturating_add(n).min(max_off);
+                sc.reads[a0..a1].fill(255);
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let lo = (slot_of(op, a.field) as usize).min(max_off);
+            let hi = lo.saturating_add(a.size as usize).min(max_off);
+            for k in lo..hi {
+                sc.reads[k] = sc.reads[k].saturating_add(1);
+            }
+        }
+    }
+    for i in 1..len.saturating_sub(1) {
+        let op = ops[i];
+        if !matches!(op.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S)
+            || (op.flags & 7) != 0
+            || !matches!(op.ty, TY_I32 | TY_I64)
+        {
+            continue;
+        }
+        let sz = tsz(op.ty);
+        let ovf_slot = op.d.saturating_add(sz);
+        if sc.is_target[i + 1]
+            || (ovf_slot as usize) >= max_off
+            || sc.reads[ovf_slot as usize] != 2
+            || !op.d.is_multiple_of(sz)
+            || op.d.saturating_add(sz) > reach(sz)
+        {
+            continue;
+        }
+        let next = ops[i + 1];
+        if next.code != OP_JMPNZ || next.ty != TY_I8 || next.a != ovf_slot {
+            continue;
+        }
+        ops[i].flags = (ops[i].flags & !7) | 2;
+        let ovf_sub = match op.code {
+            OP_ADDOVF_U => 0,
+            OP_SUBOVF_U => 1,
+            _ => 2,
+        };
+        ops[i + 1] = Op { code: OP_BR_OVF, ty: TY_I8, flags: ovf_sub, d: 0, a: 0, b: next.b };
+    }
+    sc.reads[..max_off].fill(0);
+}
+
+/// Coalesces intra-BB `t = expr; dst = copy t` (and `t = OP_ADDOVF/SUBOVF(sub=2|3); OP_BR_OVF panic_blk; dst = copy t`
+/// when `panic_blk` traps without reading `dst`) into `dst = expr; NOP`.
+fn coalesce_dest_copies(
+    sc: &mut Scratch,
+    ops: &mut [Op],
+    block_first_ops: &[u32],
+    fn_start: usize,
+    max_off: usize,
+) {
     let len = ops.len();
     for i in 1..len {
         if ops[i].code == OP_NOP || ends_bb(ops[i].code) || !op_writes_single_scalar_d(&ops[i]) {
@@ -395,20 +535,59 @@ fn coalesce_dest_copies(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             }
         }
         let Some(j) = next else { continue };
-        if ops[j].code != OP_COPY || ops[j].a != d1 || ops[j].d == d1 {
-            continue;
-        }
+        // Fallthrough copy after `OP_ADDOVF/SUBOVF(sub=2|3); OP_BR_OVF panic_blk; dst = copy t`.
+        let copy_idx = if is_scalar_ovf_op(&ops[i]) && ops[j].code == OP_BR_OVF {
+            let mut k = None;
+            for m in (j + 1)..len {
+                if sc.is_target[m] {
+                    break;
+                }
+                if ops[m].code != OP_NOP {
+                    k = Some(m);
+                    break;
+                }
+            }
+            let Some(m) = k else { continue };
+            if ops[m].code != OP_COPY || ops[m].a != d1 || ops[m].d == d1 {
+                continue;
+            }
+            let d2 = ops[m].d;
+            if sc.clean_size(d2, max_off) != d1_sz {
+                continue;
+            }
+            let pb = ops[j].b;
+            let pb_raw = if !sc.fn_blocks.is_empty() {
+                sc.fn_blocks.binary_search(&pb).ok().map(|idx| block_first_ops[idx])
+            } else {
+                block_first_ops.get(pb as usize).copied()
+            };
+            let Some(pb_start) = pb_raw
+                .filter(|&raw| (raw as usize) >= fn_start && (raw as usize) < fn_start + len)
+                .map(|raw| raw as usize - fn_start)
+            else {
+                continue;
+            };
+            if !block_traps_without_reading(ops, pb_start, d2) {
+                continue;
+            }
+            m
+        } else {
+            if ops[j].code != OP_COPY || ops[j].a != d1 || ops[j].d == d1 {
+                continue;
+            }
+            j
+        };
         let (acc, _) = op_accesses(&ops[i]);
-        let d2 = ops[j].d;
+        let d2 = ops[copy_idx].d;
         if acc[0].size != d1_sz as u32
-            || acc[0].size != tsz(ops[j].ty)
+            || acc[0].size != tsz(ops[copy_idx].ty)
             || !d2.is_multiple_of(acc[0].size)
             || d2.saturating_add(acc[0].size) > acc[0].lim
         {
             continue;
         }
         ops[i].d = d2;
-        ops[j] = NOP;
+        ops[copy_idx] = NOP;
         sc.reads[d1 as usize] = 0;
         sc.writes[d1 as usize] = sc.writes[d1 as usize].saturating_sub(1);
         if ops[i].code == OP_COPY && ops[i].d == ops[i].a {
@@ -475,6 +654,7 @@ fn ends_bb(code: u8) -> bool {
             | OP_JMPNZ
             | OP_JMPZ
             | OP_JMP_EQ..=OP_JMP_SLE
+            | OP_BR_OVF
             | OP_RET
             | OP_RETI
             | OP_TRAP
@@ -520,6 +700,11 @@ fn gpr_fwd_prod_kind(op: &Op) -> u8 {
         }
         OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => 1,
         OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG => match op.ty {
+            TY_I32 => 3,
+            TY_I64 => 4,
+            _ => 0,
+        },
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if matches!(op.flags & 7, 2 | 3) => match op.ty {
             TY_I32 => 3,
             TY_I64 => 4,
             _ => 0,
@@ -582,8 +767,11 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
         OP_STORE | OP_STORE_IDX => (4, 0),
         OP_ATOMIC_STORE if op.ty != TY_I128 => (4, 0),
         OP_PTRIDX | OP_LOAD_IDX => (4, 2),
-        OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDOVF_U
-        | OP_SUBOVF_U | OP_MULOVF_U => {
+        OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_MULOVF_U => {
+            let k = int_kind_1_4(op.ty);
+            if k != 0 { (k, 2) } else { (0, 0) }
+        }
+        OP_ADDOVF_U | OP_SUBOVF_U if (op.flags & 7) != 3 => {
             let k = int_kind_1_4(op.ty);
             if k != 0 { (k, 2) } else { (0, 0) }
         }
@@ -593,7 +781,12 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
             let k = int_kind_1_4(op.ty);
             if k != 0 { (k, 2) } else { (0, 0) }
         }
-        OP_SDIV | OP_SREM | OP_ASHR | OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S => match op.ty {
+        OP_SDIV | OP_SREM | OP_ASHR | OP_MULOVF_S => match op.ty {
+            TY_I32 => (3, 2),
+            TY_I64 => (4, 2),
+            _ => (0, 0),
+        },
+        OP_ADDOVF_S | OP_SUBOVF_S if (op.flags & 7) != 3 => match op.ty {
             TY_I32 => (3, 2),
             TY_I64 => (4, 2),
             _ => (0, 0),
@@ -1173,7 +1366,11 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
         let allowed = match op.code {
             OP_CONST | OP_COPY | OP_TRUNC | OP_ZEXT | OP_SEXT | OP_GLOBALADDR | OP_FUNCADDR | OP_LOAD | OP_LOAD_IDX
             | OP_STORE | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT
-            | OP_ICMP_EQ..=OP_ICMP_SLE | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_RET | OP_RETI => true,
+            | OP_ICMP_EQ..=OP_ICMP_SLE | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_BR_OVF | OP_RET
+            | OP_RETI => true,
+            OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S => {
+                matches!(op.flags & 7, 2 | 3) && matches!(op.ty, TY_I32 | TY_I64)
+            }
             OP_PARAM => (op.flags & 7) <= 7,
             _ => false,
         };
@@ -1261,7 +1458,7 @@ fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
     for op in ops {
         match op.code {
             OP_BR => out.push(op.a),
-            OP_JMPNZ | OP_JMPZ => out.push(op.b),
+            OP_JMPNZ | OP_JMPZ | OP_BR_OVF => out.push(op.b),
             OP_JMP_EQ..=OP_JMP_SLE => out.push(op.d),
             OP_CALL | OP_CALLIND | OP_CALLEXT if op.b & !LPAD_CATCH != 0 => {
                 out.push((op.b & !LPAD_CATCH) - 1);
@@ -1733,8 +1930,11 @@ pub(crate) fn optimize_ops(
         let bi = b as usize;
         if bi >= fn_start && bi < fn_start + len {
             sc.is_head[bi - fn_start] = true;
+            sc.is_target[bi - fn_start] = true;
         }
     }
+    // Pass A0: fuse checked `OP_ADDOVF/SUBOVF(sub=0)` + `OP_JMPNZ` -> scalar-dest `sub=2` + `OP_BR_OVF` before Pass A.
+    fuse_ovf_jmp(sc, ops, max_off);
     let ep = sc.epoch;
     for (i, op) in ops.iter().enumerate() {
         if i + 1 < len && ends_bb(op.code) {
@@ -1788,7 +1988,7 @@ pub(crate) fn optimize_ops(
     }
     // Pre-copy-prop destination coalescing so loop updates (`tmp = addi i, 1; i = copy tmp; cmp i, n`) coalesce
     // directly into `i = addi i, 1` before copy-prop forwards `i -> tmp` into subsequent uses in the same BB.
-    coalesce_dest_copies(sc, ops, max_off);
+    coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
 
     // --- Pass B: Intra-BB copy propagation + `OP_CONST` -> immediate arithmetic folding ---
     sc.begin_bb();
@@ -1897,6 +2097,22 @@ pub(crate) fn optimize_ops(
                         op.a = op.b;
                         op.b = v as u32;
                         op.flags = (op.flags & !7) | 1;
+                    }
+                }
+                OP_ADDOVF_U | OP_ADDOVF_S if (op.flags & 7) == 2 && matches!(op.ty, TY_I32 | TY_I64) => {
+                    if let Some(v) = get_const(op.b).filter(|&v| v < 4096) {
+                        op.flags = (op.flags & !7) | 3;
+                        op.b = v as u32;
+                    } else if let Some(v) = get_const(op.a).filter(|&v| v < 4096) {
+                        op.a = op.b;
+                        op.b = v as u32;
+                        op.flags = (op.flags & !7) | 3;
+                    }
+                }
+                OP_SUBOVF_U | OP_SUBOVF_S if (op.flags & 7) == 2 && matches!(op.ty, TY_I32 | TY_I64) => {
+                    if let Some(v) = get_const(op.b).filter(|&v| v < 4096) {
+                        op.flags = (op.flags & !7) | 3;
+                        op.b = v as u32;
                     }
                 }
                 _ => {}
@@ -2014,7 +2230,7 @@ pub(crate) fn optimize_ops(
     // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` (incl. `sub=1` `#imm12` and swapped LHS constants) and
     // `OP_PTRIDX` + `OP_LOAD`/`OP_STORE` -> `OP_LOAD_IDX`/`OP_STORE_IDX` BEFORE backward DCE so dead intermediates
     // compact out too.
-    coalesce_dest_copies(sc, ops, max_off);
+    coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
     fuse_icmp_jmp(sc, ops, max_off);
     fuse_ptridx_mem(sc, ops, max_off);
     // Backward pure-scalar DCE.
@@ -2039,7 +2255,7 @@ pub(crate) fn optimize_ops(
         }
     }
     // Second coalescing sweep for any `t = expr; dst = copy t` pairs newly exposed by DCE.
-    coalesce_dest_copies(sc, ops, max_off);
+    coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
 
     // --- Pass D: In-place `OP_NOP` compaction + `block_first_op` remapping ---
     let new_len = if ops[1..len].iter().any(|o| o.code == OP_NOP) {
@@ -3048,5 +3264,72 @@ mod tests {
         assert_eq!(subword_before[1].flags & FLAG_REG_ONLY_D, 0, "4B write at +0 overlapping 8B copy must not be REG_ONLY_D");
         assert_eq!(subword_before[2].flags & FLAG_REG_ONLY_D, 0, "4B write at +4 overlapping 8B copy must not be REG_ONLY_D");
         assert_eq!(subword_before[0].flags, 0);
+    }
+
+    #[test]
+    fn peephole_fuses_checked_ovf_into_scalar_sub2_sub3_br_ovf_and_pins_x19() {
+        let mut sc = Scratch::default();
+
+        // 1. Real Default `-O0` checked loop (`sum += i; i += 1; if i < n goto loop`) with diverging `panic_blk`:
+        //    - `sum += i` -> `OP_ADDOVF_U(sub=2, d=sum, a=sum, b=i)` + `OP_BR_OVF(sub=0)` + `x19..x22` `FLAG_REG_ONLY_D`!
+        //    - `i += 1` -> `OP_ADDOVF_U(sub=3, d=i, a=i, b=#1)` + `OP_BR_OVF(sub=0)` + `OP_CONST 1` DCE'd + `FLAG_REG_ONLY_D`!
+        //    - Both intermediate `OP_COPY` ops coalesced & compacted out!
+        // Block 0 = loop head (op 4), Block 1 = panic_blk (op 14).
+        let mut loop_ovf = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0),            // 0
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: n @ 16
+            op(OP_CONST, TY_I64, 24, 0, 0),                // 2: i @ 24 = 0
+            op(OP_CONST, TY_I64, 32, 0, 0),                // 3: sum @ 32 = 0
+            // --- block 0 (loop head = op 4) ---
+            op(OP_ADDOVF_U, TY_I64, 48, 32, 24),           // 4: pair @ 48..57 = sum + i
+            op(OP_JMPNZ, TY_I8, 0, 56, 1),                 // 5: if pair.1 -> panic_blk (1)
+            op(OP_COPY, TY_I64, 32, 48, 0),                // 6: sum = pair.0
+            op(OP_CONST, TY_I64, 64, 1, 0),                // 7: one @ 64 = 1
+            op(OP_ADDOVF_U, TY_I64, 80, 24, 64),           // 8: pair2 @ 80..89 = i + 1
+            op(OP_JMPNZ, TY_I8, 0, 88, 1),                 // 9: if pair2.1 -> panic_blk (1)
+            op(OP_COPY, TY_I64, 24, 80, 0),                // 10: i = pair2.0
+            op(OP_JMP_ULT, TY_I64, 0, 24, 16),             // 11: if i < n -> loop (0)
+            op(OP_RETI, TY_I64, 0, 32, 0),                 // 12: return sum
+            // --- block 1 (panic_blk = op 13) ---
+            op(OP_TRAP, TY_I8, 0, 0, 0),                   // 13
+        ];
+        let mut blocks = vec![4u32, 13u32];
+        let n = optimize_ops(&mut sc, &mut loop_ovf, &mut blocks, 0, false, true);
+        // Compacted out: op 6 (`sum = copy`), op 7 (`const 1`), op 10 (`i = copy`) -> 14 - 3 = 11 ops!
+        assert_eq!(n, 11, "both pair copies and OP_CONST 1 must coalesce/DCE out");
+        // Op 4: `sum += i` (`OP_ADDOVF_U sub=2, d=32, a=32, b=24`) + `x19..x22` `FLAG_REG_ONLY_D`!
+        assert_eq!((loop_ovf[4].code, loop_ovf[4].flags & 7), (OP_ADDOVF_U, 2));
+        assert_eq!((loop_ovf[4].d, loop_ovf[4].a, loop_ovf[4].b), (32, 32, 24));
+        assert!(fd(loop_ovf[4].flags) >= 4 && (loop_ovf[4].flags & FLAG_REG_ONLY_D) != 0);
+        assert!(ca(loop_ovf[4].flags) >= 4 && cb(loop_ovf[4].flags) >= 4);
+        assert_eq!((loop_ovf[5].code, loop_ovf[5].flags & 7, loop_ovf[5].b), (OP_BR_OVF, 0, 1));
+        // Op 6: `i += #1` (`OP_ADDOVF_U sub=3, d=24, a=24, b=1`) + `CB == 0` + `x19..x22` `FLAG_REG_ONLY_D`!
+        assert_eq!((loop_ovf[6].code, loop_ovf[6].flags & 7), (OP_ADDOVF_U, 3));
+        assert_eq!((loop_ovf[6].d, loop_ovf[6].a, loop_ovf[6].b), (24, 24, 1));
+        assert!(fd(loop_ovf[6].flags) >= 4 && (loop_ovf[6].flags & FLAG_REG_ONLY_D) != 0);
+        assert!(ca(loop_ovf[6].flags) >= 4 && cb(loop_ovf[6].flags) == 0);
+        assert_eq!((loop_ovf[7].code, loop_ovf[7].flags & 7, loop_ovf[7].b), (OP_BR_OVF, 0, 1));
+        assert_eq!(blocks, vec![4, 10], "block_first_ops must remap panic_blk from 13 -> 10");
+
+        // 2. Guard: user `let (v, ovf) = a.overflowing_sub(1); if ovf { return a; } a = v; return a;`
+        //    `ovf_blk` reads & returns `a`, so `OP_COPY(a, v)` MUST NOT coalesce into `OP_SUBOVF_U.d = a`!
+        let mut user_ovf = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),             // 0
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: a @ 16
+            op(OP_CONST, TY_I64, 24, 1, 0),                // 2: one @ 24
+            op(OP_SUBOVF_U, TY_I64, 32, 16, 24),           // 3: pair @ 32..41 = a - 1
+            op(OP_JMPNZ, TY_I8, 0, 40, 0),                 // 4: if pair.1 -> ovf_blk (0)
+            op(OP_COPY, TY_I64, 16, 32, 0),                // 5: a = pair.0
+            op(OP_RETI, TY_I64, 0, 16, 0),                 // 6: return a
+            // --- block 0 (ovf_blk = op 7): returns ORIGINAL `a`! ---
+            op(OP_RETI, TY_I64, 0, 16, 0),                 // 7
+        ];
+        let mut ublocks = vec![7u32];
+        let n = optimize_ops(&mut sc, &mut user_ovf, &mut ublocks, 0, false, true);
+        // `const 1` folds into `sub=3` and compacts out (8 -> 7 ops), `OP_COPY(16, 32)` MUST survive!
+        assert_eq!(n, 7);
+        assert_eq!((user_ovf[2].code, user_ovf[2].flags & 7, user_ovf[2].d), (OP_SUBOVF_U, 3, 32));
+        assert_eq!((user_ovf[3].code, user_ovf[3].flags & 7), (OP_BR_OVF, 1));
+        assert_eq!((user_ovf[4].code, user_ovf[4].d, user_ovf[4].a), (OP_COPY, 16, 32));
     }
 }

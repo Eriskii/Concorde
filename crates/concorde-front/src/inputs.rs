@@ -75,9 +75,9 @@ fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
     let mut c = root + 1;
     while c < end && head[c as usize] & 0xFFFF == k::ATTR as u32 {
         if (head[c as usize] >> 16) & 1 != 0 && payload[c as usize] != NONE {
-            let t = ex.sym_text(payload[c as usize]);
+            let t = ex.syms.text(&ex.src, payload[c as usize]);
             for (i, n) in names.iter().enumerate() {
-                found[i] |= t == *n;
+                found[i] |= t == n.as_bytes();
             }
         }
         c = c.saturating_add(size[c as usize].max(1));
@@ -123,13 +123,14 @@ pub struct Names {
 }
 
 pub fn intern_names(ex: &mut Expander) -> Names {
-    let n = ex.crates.len();
-    let intern = |ex: &mut Expander, t: &str| ex.syms.intern(&mut ex.src, t.as_bytes());
-    let names: Vec<u32> = (0..n).map(|c| intern(ex, &ex.crates[c].name.clone())).collect();
-    let dep_syms: Vec<Vec<(u32, u32)>> =
-        (0..n).map(|c| ex.crates[c].deps.clone().iter().map(|(d, t)| (intern(ex, d), *t as u32)).collect()).collect();
-    let (core, std) = (ex.crates.iter().position(|c| c.name == "core"), ex.crates.iter().position(|c| c.name == "std"));
-    let (core_sym, std_sym) = (intern(ex, "core"), intern(ex, "std"));
+    let (syms, src, crates) = (&mut ex.syms, &mut ex.src, &ex.crates);
+    let names: Vec<u32> = crates.iter().map(|c| syms.intern(src, c.name.as_bytes())).collect();
+    let dep_syms: Vec<Vec<(u32, u32)>> = crates
+        .iter()
+        .map(|c| c.deps.iter().map(|(d, t)| (syms.intern(src, d.as_bytes()), *t as u32)).collect())
+        .collect();
+    let (core, std) = (crates.iter().position(|c| c.name == "core"), crates.iter().position(|c| c.name == "std"));
+    let (core_sym, std_sym) = (syms.intern(src, b"core"), syms.intern(src, b"std"));
     Names { names, dep_syms, core, std, core_sym, std_sym }
 }
 
@@ -211,14 +212,14 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
 /// macro's definition (`NONE` for the others): the locals it sees are the ones visible there.
 pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
     let n = ex.hyg.ctx.len();
-    let mut out = ctx_crates(ex);
-    // A context of a crate that is not spliced (the program's, in the host's world of a shared build) has no tokens in
-    // the arena; it names no crate here.
     let n_crates = m.range.len() as u32;
-    for c in out.iter_mut().filter(|c| **c != NONE && **c >= n_crates) {
-        *c = NONE;
+    let mut out = Vec::with_capacity(4 * n);
+    for c in 0..n as u32 {
+        let cr = ex.hyg.dollar_crate_macro(c).map_or(NONE, |m| ex.macros[m as usize].crate_id as u32);
+        // A context of a crate that is not spliced (the program's, in the host's world of a shared build) has no
+        // tokens in the arena; it names no crate here.
+        out.push(if cr != NONE && cr < n_crates { cr } else { NONE });
     }
-    out.reserve(3 * n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];
         let site = if c == 0 {
@@ -234,6 +235,10 @@ pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
         out.push(site);
     }
     let local: concorde_cpu::FxSet<u32> = crate::splice::local_rules(ex).into_iter().collect();
+    if local.is_empty() {
+        out.resize(4 * n, NONE);
+        return out;
+    }
     let mut defs = Vec::with_capacity(n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];

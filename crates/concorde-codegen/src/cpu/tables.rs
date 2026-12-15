@@ -448,9 +448,18 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
             if ty_ok && ((sub == 0 && cb != 0) || (sub == 1 && op.b < 4096)) { 3 } else { NO_DIRECT }
         }
         OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S => {
-            if cb != 0 && (ty == TY_I32 || ty == TY_I64) {
-                let s = ty as u32;
-                if (op.d & ((1u32 << s) - 1)) == 0 && op.d < 4096 - (1u32 << s) { 4 } else { NO_DIRECT }
+            if ty == TY_I32 || ty == TY_I64 {
+                let sub = flags & 7;
+                if sub == 0 {
+                    let s = ty as u32;
+                    if cb != 0 && (op.d & ((1u32 << s) - 1)) == 0 && op.d < 4096 - (1u32 << s) { 4 } else { NO_DIRECT }
+                } else if sub == 2 {
+                    if cb != 0 && fd != 0 && reg_only { 1 } else { NO_DIRECT }
+                } else if sub == 3 {
+                    if fd != 0 && reg_only && op.b < 4096 { 1 } else { NO_DIRECT }
+                } else {
+                    NO_DIRECT
+                }
             } else {
                 NO_DIRECT
             }
@@ -574,8 +583,26 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
                 0x7100_001F | sf | (op.b << 10) | (ra << 5)
             }
         }
-        OP_ADDOVF_U | OP_ADDOVF_S => 0x2B00_0000 | sf | (rb << 16) | (ra << 5),
-        OP_SUBOVF_U | OP_SUBOVF_S => 0x6B00_0000 | sf | (rb << 16) | (ra << 5),
+        OP_ADDOVF_U | OP_ADDOVF_S => {
+            let sub = flags & 7;
+            if sub == 0 {
+                0x2B00_0000 | sf | (rb << 16) | (ra << 5)
+            } else if sub == 2 {
+                0x2B00_0000 | sf | (rb << 16) | (ra << 5) | rd
+            } else {
+                0x3100_0000 | sf | (op.b << 10) | (ra << 5) | rd
+            }
+        }
+        OP_SUBOVF_U | OP_SUBOVF_S => {
+            let sub = flags & 7;
+            if sub == 0 {
+                0x6B00_0000 | sf | (rb << 16) | (ra << 5)
+            } else if sub == 2 {
+                0x6B00_0000 | sf | (rb << 16) | (ra << 5) | rd
+            } else {
+                0x7100_0000 | sf | (op.b << 10) | (ra << 5) | rd
+            }
+        }
         _ => 0,
     }
 }

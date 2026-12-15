@@ -28,6 +28,7 @@ pub const HS: u32 = 2;
 pub const LO: u32 = 3;
 pub const MI: u32 = 4;
 pub const VS: u32 = 6;
+pub const VC: u32 = 7;
 pub const LS: u32 = 9;
 pub const GE: u32 = 10;
 pub const LT: u32 = 11;

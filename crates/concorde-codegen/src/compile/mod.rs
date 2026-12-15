@@ -13,8 +13,8 @@ use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound};
 use crate::macho::build_image_with_far;
 use crate::opcodes::{
-    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_CALL, OP_CALLEXT, OP_CALLIND, OP_COPYN, OP_JMP_EQ,
-    OP_JMP_SLE, OP_JMPNZ, OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
+    LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_BR_OVF, OP_CALL, OP_CALLEXT, OP_CALLIND, OP_COPYN,
+    OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ, OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
 };
 use crate::strip::Funcs;
 
@@ -284,7 +284,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
 fn branch_block_mut(op: &mut Op) -> Option<&mut u32> {
     match op.code {
         OP_BR => Some(&mut op.a),
-        OP_JMPNZ | OP_JMPZ => Some(&mut op.b),
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(&mut op.b),
         OP_JMP_EQ..=OP_JMP_SLE => Some(&mut op.d),
         _ => None,
     }

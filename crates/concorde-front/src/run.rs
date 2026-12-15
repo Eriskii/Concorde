@@ -468,33 +468,26 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut tail: Option<Tail> = None;
 
     let t = Instant::now();
-    let w = Instant::now();
-    let span = trace::span("front: wait for the parser grammar");
-    let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
-    if concorde_cpu::boot_done() {
-        syn.set_qos(concorde_cpu::after_boot());
-    }
-    drop(span);
     let span = trace::span("front: expander start, early body batch");
-    tm.wait_helpers += ms(w);
     let ts = Instant::now();
-    ex.start();
+    // Overlap `ex.start()` (CPU cfg+scan of loaded roots) with GPU syntax parser setup (`register` + `Parser::new`).
+    let want_gpu_parser =
+        opts.bodies && caps.has_gpu() && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu");
+    let gpu_parser = if want_gpu_parser {
+        std::thread::scope(|s| {
+            let h = s.spawn(|| ex.start());
+            let gp = concorde_syntax::register(&mut ctx)
+                .and_then(|()| concorde_syntax::parse::Parser::new(&ctx).map(Some));
+            h.join().expect("expander start thread panicked");
+            gp
+        })?
+    } else {
+        ex.start();
+        None
+    };
     if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    // The body parser (`CONCORDE_BODY_PARSE=cpu` or `!caps.has_gpu()`: its CPU twin parses the bodies), and the bodies
-    // of the files linked already, parsed on the GPU+CPU while the items expand (`early.rs`). Under
-    // `CONCORDE_DEFER_GPU_LOCK=1`, the GPU lock is released automatically as soon as `early`'s burst finishes so other
-    // concurrent processes use the GPU while this one finishes item expansion.
-    let gpu_parser = if !opts.bodies
-        || !caps.has_gpu()
-        || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
-    {
-        None
-    } else {
-        concorde_syntax::register(&mut ctx)?;
-        Some(concorde_syntax::parse::Parser::new(&ctx)?)
-    };
     let mut early = match &gpu_parser {
         Some(p) => crate::early::Early::start(&ex, (&ctx, p))?,
         None => None,
@@ -504,6 +497,14 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     }
     // After the first round the prefaulted buffers are taken back and made resident the same way (about 4 ms of
     // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
+    drop(span);
+    let w = Instant::now();
+    let span = trace::span("front: wait for the parser grammar");
+    let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
+    if concorde_cpu::boot_done() {
+        syn.set_qos(concorde_cpu::after_boot());
+    }
+    tm.wait_helpers += ms(w);
     drop(span);
     let span = trace::span("front: item expansion round 0");
     // Round 0 parses about 0.4x the loaded tokens of macro output (the std graph: 1.4M tokens, 5,800 pieces): the

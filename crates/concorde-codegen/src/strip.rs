@@ -440,7 +440,7 @@ fn normalize_op(mut op: Op, s: u32, active_end: u32, bfo: &[u32]) -> Option<Op> 
             }
             op.a = t - s;
         }
-        OP_JMPNZ | OP_JMPZ => {
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => {
             let t = *bfo.get(op.b as usize)?;
             if t < s || t > active_end {
                 return None;

@@ -57,6 +57,10 @@ numbered! {
     // Scaled register-indexed store: `*(ty*)(ptr_slot(d) + (idx_slot(b) << sub)) = val_slot(a)` for `sub in 0..=4` and
     // `ty in [I8, I16, I32, I64, F32, F64, PTR]`.
     OP_STORE_IDX = 116,
+    // Hardware-`NZCV` overflow branch (`TY_I8`, `b = target block`) paired immediately after scalar-dest flag-setting
+    // `OP_ADDOVF_*`/`OP_SUBOVF_*` (`sub = 2` reg-reg or `sub = 3` `#imm12`): `sub = 0` unsigned add (`HS` -> skip `LO`),
+    // `sub = 1` unsigned sub (`LO` -> skip `HS`), `sub = 2` signed add/sub (`VS` -> skip `VC`).
+    OP_BR_OVF = 117,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

@@ -222,7 +222,7 @@ pub(crate) fn par_chunks(pool: &Pool, n: usize, chunk: usize, f: &(dyn Fn(usize,
 pub(crate) fn named_block(op: &crate::ir::Op) -> Option<u32> {
     match op.code {
         OP_BR => Some(op.a),
-        OP_JMPNZ | OP_JMPZ => Some(op.b),
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(op.b),
         OP_JMP_EQ..=OP_JMP_SLE => Some(op.d),
         OP_CALL | OP_CALLIND | OP_CALLEXT if op.b & !crate::ir::LPAD_CATCH != 0 => {
             Some((op.b & !crate::ir::LPAD_CATCH) - 1)

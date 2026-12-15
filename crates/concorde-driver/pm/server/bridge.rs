@@ -97,13 +97,12 @@ extern "C" fn call<D: Dispatch>(env: *mut u8, buf: Buffer) -> Buffer {
 }
 
 /// Runs the client `run` on `input` (the encoded `(ExpnGlobals, inputs)`), serving its requests with `d`; returns the
-/// encoded `Result<TokenStream, PanicMessage>` it answers with.
-pub fn run<D: Dispatch>(run: RunFn, input: Vec<u8>, d: &mut D) -> Vec<u8> {
+/// encoded `Result<TokenStream, PanicMessage>` buffer directly (zero copy).
+pub fn run<D: Dispatch>(run: RunFn, input: Vec<u8>, d: &mut D) -> Buffer {
     let cfg = BridgeConfig {
         input: Buffer::from_vec(input),
         dispatch: Closure { call: call::<D>, env: d as *mut D as *mut u8 },
         force_show_panics: false,
     };
-    let out = run(cfg);
-    out.bytes().to_vec()
+    run(cfg)
 }

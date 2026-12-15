@@ -8,20 +8,18 @@ use super::wire::{R, W};
 use std::rc::Rc;
 
 pub fn put_sp(w: &mut W, s: Sp) {
-    w.u32(s.lo);
-    w.u32(s.hi);
-    w.u32(s.ctx);
-    w.u32(s.file);
+    w.u32x4(s.lo, s.hi, s.ctx, s.file);
 }
 
 pub fn get_sp(r: &mut R) -> Sp {
-    Sp { lo: r.u32(), hi: r.u32(), ctx: r.u32(), file: r.u32() }
+    let [lo, hi, ctx, file] = r.u32x4();
+    Sp { lo, hi, ctx, file }
 }
 
 /// A stream from the compiler.
 pub fn get_stream(r: &mut R) -> Ts {
     let n = r.u32() as usize;
-    let mut stack: Vec<(u8, u8, Sp, Vec<Tree>)> = vec![];
+    let mut stack: Vec<(u8, u8, Sp, Vec<Tree>)> = Vec::with_capacity(8);
     let mut cur: Vec<Tree> = Vec::with_capacity(n);
     for _ in 0..n {
         let tag = r.u8();
@@ -49,7 +47,7 @@ pub fn get_stream(r: &mut R) -> Ts {
             }
             4 => {
                 let (delim, sp) = (r.u8(), r.u8());
-                stack.push((delim, sp, get_sp(r), std::mem::take(&mut cur)));
+                stack.push((delim, sp, get_sp(r), std::mem::replace(&mut cur, Vec::with_capacity(8))));
                 continue;
             }
             5 => {
@@ -83,7 +81,9 @@ fn count(ts: &[Tree]) -> u32 {
 
 /// A stream to the compiler, in `get_stream`'s format.
 pub fn put_stream(w: &mut W, ts: &[Tree]) {
-    w.u32(count(ts));
+    let n = count(ts);
+    w.reserve(4 + (n as usize).saturating_mul(28));
+    w.u32(n);
     put_trees(w, ts);
 }
 

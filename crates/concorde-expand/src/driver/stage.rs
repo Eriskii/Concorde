@@ -17,9 +17,9 @@ use crate::bindings::Tables;
 use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, with_worker_scratch};
 use crate::isa::{MS_OK, PS_OK};
 use crate::matcher::match_arm;
+use super::jobs::SyncSlotPtr;
 use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry, write_plan_raw};
 use concorde_lex::cpu::CpuLexer;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What one staged leaf is made of.
@@ -234,17 +234,24 @@ impl Expander {
             Some((entry, piece))
         };
         const BLOCK: usize = 4096;
-        let found: Vec<Mutex<Vec<Classified>>> =
-            (0..leaves.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
-        self.par_each(found.len(), leaves.len() / 64, |b| {
-            *found[b].lock().unwrap() =
-                leaves[b * BLOCK..((b + 1) * BLOCK).min(leaves.len())].iter().map(|&l| classify(l)).collect();
+        let n_leaves = leaves.len();
+        let mut found: Vec<Classified> = (0..n_leaves).map(|_| None).collect();
+        let slot_ptr = SyncSlotPtr::new(found.as_mut_ptr());
+        let n_blocks = n_leaves.div_ceil(BLOCK);
+        self.par_each(n_blocks, n_leaves / 64, |b| {
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(n_leaves);
+            for i in lo..hi {
+                let c = classify(leaves[i]);
+                // SAFETY: block `b` exclusively owns `lo..hi` in `found`.
+                unsafe { slot_ptr.write(i, c) };
+            }
         });
-        let mut pieces: Vec<Piece> = Vec::with_capacity(leaves.len());
-        st.entries.reserve(leaves.len());
-        st.order.reserve(leaves.len());
+        let mut pieces: Vec<Piece> = Vec::with_capacity(n_leaves);
+        st.entries.reserve(n_leaves);
+        st.order.reserve(n_leaves);
         let mut seen = vec![0u8; self.deferred.len()];
-        for (&leaf, f) in leaves.iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
+        for (&leaf, f) in leaves.iter().zip(found) {
             let Some((entry, piece)) = f else { continue };
             if let Piece::Plan(d) | Piece::Lexed { d, .. } = piece {
                 if seen[d] != 0 {
@@ -345,8 +352,8 @@ impl Expander {
         }
         const GROUP_BLOCK: usize = 32;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
-        let blocks: Vec<Mutex<Vec<(usize, Result<PlanOut, String>)>>> =
-            (0..n_blocks).map(|_| Mutex::new(Vec::new())).collect();
+        let mut blocks: Vec<Vec<(usize, Result<PlanOut, String>)>> = (0..n_blocks).map(|_| Vec::new()).collect();
+        let blk_ptr = SyncSlotPtr::new(blocks.as_mut_ptr());
         let next = AtomicUsize::new(0);
         let work = |_id: usize| {
             with_worker_scratch(|scr| {
@@ -370,7 +377,8 @@ impl Expander {
                             local.push((i, r));
                         }
                     }
-                    *blocks[b].lock().unwrap() = local;
+                    // SAFETY: block `b` is claimed once and exclusively owns `blocks[b]`.
+                    unsafe { blk_ptr.write(b, local) };
                 }
             });
         };
@@ -378,7 +386,7 @@ impl Expander {
         let mut out: Vec<Option<PlanOut>> = (0..pieces.len()).map(|_| None).collect();
         let mut first_err: Option<(usize, String)> = None;
         for blk in blocks {
-            for (i, r) in blk.into_inner().unwrap() {
+            for (i, r) in blk {
                 match r {
                     Ok(p) => out[i] = Some(p),
                     Err(msg) => {
@@ -451,29 +459,22 @@ impl Expander {
         }
         const GROUP_BLOCK: usize = 32;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
-        let blocks: Vec<Mutex<Vec<(usize, Result<String, String>)>>> =
-            (0..n_blocks).map(|_| Mutex::new(Vec::new())).collect();
+        let mut ordered: Vec<Option<Result<String, String>>> = (0..which.len()).map(|_| None).collect();
+        let ord_ptr = SyncSlotPtr::new(ordered.as_mut_ptr());
         self.par_each(n_blocks, groups.len(), |b| {
             let g_lo = b * GROUP_BLOCK;
             let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
-            let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
             let mut idxs = Vec::new();
             for &(lo, hi) in &groups[g_lo..g_hi] {
                 let js = &jobs[lo..hi];
                 idxs.clear();
                 idxs.extend(js.iter().map(|x| x.1));
                 for (r, x) in self.derive_body_texts(js[0].0, &idxs).into_iter().zip(js) {
-                    local.push((x.2, r));
+                    // SAFETY: each job in `jobs` has a distinct `x.2` in `0..which.len()`.
+                    unsafe { ord_ptr.write(x.2, Some(r)) };
                 }
             }
-            *blocks[b].lock().unwrap() = local;
         });
-        let mut ordered: Vec<Option<Result<String, String>>> = (0..which.len()).map(|_| None).collect();
-        for blk in blocks {
-            for (j, r) in blk.into_inner().unwrap() {
-                ordered[j] = Some(r);
-            }
-        }
         // The first failure in leaf order, as the serial path would report it.
         let mut texts: Vec<String> = Vec::with_capacity(which.len());
         for s in ordered {

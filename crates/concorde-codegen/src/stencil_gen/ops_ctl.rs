@@ -25,6 +25,15 @@ pub fn define(g: &mut Gen) {
         a.b_hole(S_BLOCK_B);
         g.def(code, TY_I8, 0, a);
     }
+    // Hardware-`NZCV` overflow branch paired immediately after `OP_ADDOVF_*`/`OP_SUBOVF_*` (`sub = 2|3`):
+    // `sub = 0` unsigned add (`HS` -> skip `LO`), `sub = 1` unsigned sub (`LO` -> skip `HS`),
+    // `sub = 2` signed add/sub (`VS` -> skip `VC`).
+    for (sub, skip_cond) in [(0u8, LO), (1u8, HS), (2u8, VC)] {
+        let mut a = Asm::new();
+        a.b_cond_skip(skip_cond, 2);
+        a.b_hole(S_BLOCK_B);
+        g.def(OP_BR_OVF, TY_I8, sub, a);
+    }
     for (i, code) in [OP_JMP_EQ, OP_JMP_NE, OP_JMP_ULT, OP_JMP_ULE, OP_JMP_SLT, OP_JMP_SLE].into_iter().enumerate() {
         g.each_ty(code, &INT_TYS128, |ty, a| {
             let c = emit_cmp(a, ty, i as u8);

@@ -326,3 +326,11 @@ pub fn interleave<'a>(mut cols: Vec<(usize, Vec<Task<'a>>)>) -> Vec<Task<'a>> {
 pub struct Dst<T>(pub *mut T);
 unsafe impl<T> Send for Dst<T> {}
 unsafe impl<T> Sync for Dst<T> {}
+
+impl<T> Dst<T> {
+    #[inline]
+    pub unsafe fn write(&self, i: usize, v: T) {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { *self.0.add(i) = v };
+    }
+}

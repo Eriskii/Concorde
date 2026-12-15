@@ -2,7 +2,7 @@
 //! expansion's state (`state.rs`) or, for what needs the compiler, by asking it.
 
 use super::state::{Diag, Server};
-use super::stream::{get_sp, get_stream, put_sp, put_stream};
+use super::stream::{get_stream, put_sp, put_stream};
 use super::tokens::*;
 use super::wire::{R, W};
 use super::{bridge, print};
@@ -79,7 +79,7 @@ impl Server<'_> {
         let n = r.usize();
         let spans: Vec<Sp> = (0..n).map(|_| r.u32()).map(|h| self.sp(h)).collect();
         // Children follow their parent, one level further down (`note:`, `help:`).
-        self.diags.push(Diag { level: if depth > 0 && level == 0 { 2 } else { level }, msg, spans });
+        self.scratch.diags.push(Diag { level: if depth > 0 && level == 0 { 2 } else { level }, msg, spans });
         let kids = r.usize();
         for _ in 0..kids {
             self.get_diag(r, depth + 1);
@@ -91,7 +91,7 @@ impl bridge::Dispatch for Server<'_> {
     fn dispatch(&mut self, req: &[u8]) -> &[u8] {
         let t = self.stats.as_ref().map(|_| std::time::Instant::now());
         // The answer is written over the last one's (a buffer per call cost an allocation and a free each).
-        let mut w = std::mem::replace(&mut self.reply, W::none());
+        let mut w = std::mem::replace(&mut self.scratch.reply, W::none());
         w.clear();
         let this = std::panic::AssertUnwindSafe((&mut *self, &mut w));
         let r = std::panic::catch_unwind(move || {
@@ -114,8 +114,8 @@ impl bridge::Dispatch for Server<'_> {
             w.u8(1);
             w.opt_str(Some(&format!("proc-macro server: {msg}")));
         }
-        self.reply = w;
-        self.reply.as_slice()
+        self.scratch.reply = w;
+        self.scratch.reply.as_slice()
     }
 }
 
@@ -140,21 +140,22 @@ impl Server<'_> {
                     let cs = self.call_site;
                     self.put_lit(w, lit::INTEGER, 0, s, None, cs);
                 } else {
-                    let mut q = W::new();
-                    q.u8(1);
-                    q.str(s);
-                    let b = self.ask(&q);
-                    let mut a = R::new(&b);
-                    if a.u8() == 0 {
-                        let (kind, hashes, sym) = (a.u8(), a.u8(), a.str());
-                        let suffix = a.opt_str();
-                        w.u8(0);
-                        let cs = self.call_site;
-                        self.put_lit(w, kind, hashes, sym, suffix, cs);
-                    } else {
-                        w.u8(1);
-                        w.str(a.str());
+                    self.begin_ask(1).str(s);
+                    let b = self.send_ask();
+                    {
+                        let mut a = R::new(&b);
+                        if a.u8() == 0 {
+                            let (kind, hashes, sym) = (a.u8(), a.u8(), a.str());
+                            let suffix = a.opt_str();
+                            w.u8(0);
+                            let cs = self.call_site;
+                            self.put_lit(w, kind, hashes, sym, suffix, cs);
+                        } else {
+                            w.u8(1);
+                            w.str(a.str());
+                        }
                     }
+                    self.recycle_ask(b);
                 }
             }
             // emit_diagnostic
@@ -175,19 +176,21 @@ impl Server<'_> {
             // ts_expand_expr: the compiler expands the expression's macro calls; a literal is the only success
             8 => {
                 let ts = self.get(r.u32());
-                let mut q = W::new();
-                q.u8(5);
-                put_stream(&mut q, &ts);
-                let b = self.ask(&q);
-                let mut a = R::new(&b);
-                if a.u8() == 0 {
-                    let out = get_stream(&mut a);
-                    w.u8(0);
-                    let h = self.ts(out);
-                    w.u32(h);
-                } else {
-                    w.u8(1);
+                let q = self.begin_ask(5);
+                put_stream(q, &ts);
+                let b = self.send_ask();
+                {
+                    let mut a = R::new(&b);
+                    if a.u8() == 0 {
+                        let out = get_stream(&mut a);
+                        w.u8(0);
+                        let h = self.ts(out);
+                        w.u32(h);
+                    } else {
+                        w.u8(1);
+                    }
                 }
+                self.recycle_ask(b);
             }
             // ts_from_str
             9 => {
@@ -203,21 +206,24 @@ impl Server<'_> {
                     let h = self.ts(ts);
                     w.u32(h);
                 } else {
-                    let mut q = W::new();
-                    q.u8(0);
+                    let cs = self.call_site;
+                    let q = self.begin_ask(0);
                     q.str(s);
-                    put_sp(&mut q, self.call_site);
-                    let b = self.ask(&q);
-                    let mut a = R::new(&b);
-                    if a.u8() == 0 {
-                        let ts = get_stream(&mut a);
-                        w.u8(0);
-                        let h = self.ts(ts);
-                        w.u32(h);
-                    } else {
-                        w.u8(1);
-                        w.str(a.str());
+                    put_sp(q, cs);
+                    let b = self.send_ask();
+                    {
+                        let mut a = R::new(&b);
+                        if a.u8() == 0 {
+                            let ts = get_stream(&mut a);
+                            w.u8(0);
+                            let h = self.ts(ts);
+                            w.u32(h);
+                        } else {
+                            w.u8(1);
+                            w.str(a.str());
+                        }
                     }
+                    self.recycle_ask(b);
                 }
             }
             // ts_to_string
@@ -260,7 +266,9 @@ impl Server<'_> {
             14 => {
                 let h = r.u32();
                 let ts = self.take(h);
-                w.usize(client_count(&ts));
+                let n = client_count(&ts);
+                w.reserve(8 + n.saturating_mul(20));
+                w.usize(n);
                 self.put_client_trees(w, &ts);
             }
             // span_debug
@@ -377,12 +385,12 @@ impl Server<'_> {
             // span_save_span
             29 => {
                 let s = self.sp(r.u32());
-                self.saved.push(s);
-                w.usize(self.saved.len() - 1);
+                self.scratch.saved.push(s);
+                w.usize(self.scratch.saved.len() - 1);
             }
             // span_recover_proc_macro_span
             30 => {
-                let s = self.saved[r.usize()];
+                let s = self.scratch.saved[r.usize()];
                 let h = self.span(s);
                 w.u32(h);
             }
@@ -393,17 +401,18 @@ impl Server<'_> {
                     w.u8(0);
                     w.str(s);
                 } else {
-                    let mut q = W::new();
-                    q.u8(3);
-                    q.str(s);
-                    let b = self.ask(&q);
-                    let mut a = R::new(&b);
-                    if a.u8() == 0 {
-                        w.u8(0);
-                        w.str(a.str());
-                    } else {
-                        w.u8(1);
+                    self.begin_ask(3).str(s);
+                    let b = self.send_ask();
+                    {
+                        let mut a = R::new(&b);
+                        if a.u8() == 0 {
+                            w.u8(0);
+                            w.str(a.str());
+                        } else {
+                            w.u8(1);
+                        }
                     }
+                    self.recycle_ask(b);
                 }
             }
         }

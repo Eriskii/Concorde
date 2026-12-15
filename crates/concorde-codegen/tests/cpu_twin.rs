@@ -3441,3 +3441,211 @@ fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "direct_w26_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 27 Rule-0 test: scalar-dest flag-setting `OP_ADDOVF_{U,S}` / `OP_SUBOVF_{U,S}` (`sub = 2` reg-reg, `sub = 3`
+/// `#imm12` `0..4096`) + hardware-`NZCV` `OP_BR_OVF = 117` (`sub = 0` unsigned add, `sub = 1` unsigned sub, `sub = 2`
+/// signed add/sub) across BOTH 1-word direct-reg (`adds/subs rd, ra, rb/#imm12`) and stencil (`str`/`mov` preserving
+/// `NZCV`) modes. Verifies exact 7-word leaf size (3w for checked `+ #1` + `OP_BR_OVF`), all 8 overflow boundary cases
+/// (`u32`/`i32`/`u64`/`i64` add/sub) both taken and not-taken, execution (`"ok\n"`), `codesign`, and GPU == CPU twin.
+#[test]
+fn br_ovf_scalar_adds_subs_execute_and_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    // 1. Standalone leaf asserting EXACT 7-word (28-byte) `.text`: `1w param + 1w adds #1 + 2w br_ovf + 2w reti + 1w trap`.
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 2, blocks: 4 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let p0 = b.slot(TY_I64);
+        let ovf_blk = b.new_block();
+        b.op(OP_PARAM, TY_I64, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0); // 1w: mov x12, x0
+        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, p0, p0, 1); // 1w: adds x12, x12, #1
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, ovf_blk.0); // 2w: b.lo .+8; b ovf_blk
+        b.op(OP_RETI, TY_I64, 1 | ca(1), 0, p0, 0); // 2w: mov x0, x12; ret
+        b.place(ovf_blk);
+        b.trap(); // 1w: brk #1
+        b.finish();
+        ms.ops.as_mut_slice()[start].flags = 4;
+        ms.ops.as_mut_slice()[start].a = 0;
+
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/br_ovf_leaf_size")).unwrap();
+        assert_eq!(tm.text_bytes, 7 * 4, "checked +1 frameless direct-reg leaf must be exactly 7 words (28 bytes)");
+        assert!(both(&ctx, &be, &cpu, &ms, "br_ovf_leaf_exact").is_some(), "br_ovf_leaf_exact compiles");
+    }
+
+    // 2. Full end-to-end execution + GPU == CPU twin module exercising all 8 overflow boundaries + loop + stencil modes.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 4, blocks: 128 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let main_start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let s32 = b.slot(TY_I32);
+        let s32_b = b.slot(TY_I32);
+        let s64 = b.slot(TY_I64);
+        let s64_b = b.slot(TY_I64);
+        let s_i = b.slot(TY_I64);
+        let s_sum = b.slot(TY_I64);
+
+        // A. Tight checked loop in callee-saved `x19` (`i`) & `x20` (`sum`): `sum = sum_{i=0..10} i = 45` using 1w
+        //    direct-reg `OP_ADDOVF_U sub=2` (`adds x20, x20, x19`) & `sub=3` (`adds x19, x19, #1`) + `OP_BR_OVF sub=0`.
+        let hdr = b.new_block();
+        let done = b.new_block();
+        b.op(OP_CONST, TY_I64, fd(4) | FLAG_REG_ONLY_D, s_i, 0, 0); // x19 = 0
+        b.op(OP_CONST, TY_I64, fd(5) | FLAG_REG_ONLY_D, s_sum, 0, 0); // x20 = 0
+        b.place(hdr);
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(4), done.0, s_i, 10);
+        b.op(OP_ADDOVF_U, TY_I64, 2 | ca(5) | cb(4) | fd(5) | FLAG_REG_ONLY_D, s_sum, s_sum, s_i);
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
+        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(4) | fd(4) | FLAG_REG_ONLY_D, s_i, s_i, 1);
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
+        b.br(hdr);
+        b.place(done);
+        let ok_loop = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(5), ok_loop.0, s_sum, 45);
+        b.br(trap);
+        b.place(ok_loop);
+
+        // B. Direct-reg `TY_I32` all 4 ops: NOT-overflowing boundary cases + OVERFLOWING taken branches!
+        // B1. `OP_ADDOVF_U` (`sub=3`): `(u32::MAX - 1) + 1 = u32::MAX` (no ovf), then `+ 1` -> OVERFLOW taken!
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, u32::MAX - 1, 0);
+        b.op(OP_ADDOVF_U, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
+        let ok_au32 = b.new_block();
+        b.op(OP_ADDOVF_U, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, ok_au32.0);
+        b.br(trap);
+        b.place(ok_au32);
+
+        // B2. `OP_SUBOVF_U` (`sub=3` & `sub=2`): `1u32 - 1u32 = 0` (no borrow!), then `0u32 - 1u32` -> OVERFLOW taken!
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 1, 0);
+        b.op(OP_SUBOVF_U, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 1, 0, 0, trap.0);
+        let ok_su32 = b.new_block();
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 1, 0);
+        b.op(OP_SUBOVF_U, TY_I32, 2 | ca(1) | cb(2) | fd(1) | FLAG_REG_ONLY_D, s32, s32, s32_b);
+        b.op(OP_BR_OVF, TY_I8, 1, 0, 0, ok_su32.0);
+        b.br(trap);
+        b.place(ok_su32);
+
+        // B3. `OP_ADDOVF_S` (`sub=3`): `(-1i32) + 1 = 0` (C=1 but V=0 -> NO signed ovf!), `i32::MAX + 1` -> OVERFLOW taken!
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, (-1i32) as u32, 0);
+        b.op(OP_ADDOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, trap.0);
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, i32::MAX as u32, 0);
+        let ok_as32 = b.new_block();
+        b.op(OP_ADDOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, ok_as32.0);
+        b.br(trap);
+        b.place(ok_as32);
+
+        // B4. `OP_SUBOVF_S` (`sub=3`): `0i32 - 1 = -1` (C=0 but V=0 -> NO signed ovf!), `i32::MIN - 1` -> OVERFLOW taken!
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 0, 0);
+        b.op(OP_SUBOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, trap.0);
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, i32::MIN as u32, 0);
+        let ok_ss32 = b.new_block();
+        b.op(OP_SUBOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, ok_ss32.0);
+        b.br(trap);
+        b.place(ok_ss32);
+
+        // C. Direct-reg `TY_I64` all 4 overflow boundaries (`u64::MAX + 1`, `0u64 - 1`, `i64::MAX + 1`, `i64::MIN - 1`)!
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, u32::MAX, u32::MAX);
+        let ok_au64 = b.new_block();
+        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s64, s64, 1);
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, ok_au64.0);
+        b.br(trap);
+        b.place(ok_au64);
+
+        // `s64` wrapped to `0`: `0u64 - 1u64` via `sub=2` reg-reg -> OVERFLOW taken!
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, 1, 0);
+        let ok_su64 = b.new_block();
+        b.op(OP_SUBOVF_U, TY_I64, 2 | ca(1) | cb(2) | fd(1) | FLAG_REG_ONLY_D, s64, s64, s64_b);
+        b.op(OP_BR_OVF, TY_I8, 1, 0, 0, ok_su64.0);
+        b.br(trap);
+        b.place(ok_su64);
+
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, i64::MAX as u32, (i64::MAX >> 32) as u32);
+        let ok_as64 = b.new_block();
+        b.op(OP_ADDOVF_S, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s64, s64, 1);
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, ok_as64.0);
+        b.br(trap);
+        b.place(ok_as64);
+
+        // `s64` wrapped to `i64::MIN`: `i64::MIN - 1` -> OVERFLOW taken!
+        let ok_ss64 = b.new_block();
+        b.op(OP_SUBOVF_S, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s64, s64, 1);
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, ok_ss64.0);
+        b.br(trap);
+        b.place(ok_ss64);
+
+        // D. Stencil `sub = 2` & `sub = 3` (stack slots + write-through `fd(1)` without `FLAG_REG_ONLY_D`):
+        //    proves `str` and `mov` after `adds`/`subs` leave `NZCV` intact for `OP_BR_OVF`!
+        let st_a = b.konst_new(TY_I64, u64::MAX - 5);
+        let st_b = b.konst_new(TY_I64, 5);
+        let st_d = b.slot(TY_I64);
+        b.op(OP_ADDOVF_U, TY_I64, 2 | fd(1), st_d, st_a, st_b); // u64::MAX, no ovf, writes [sp, #st_d] + mov x12, x0
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
+        let ok_st_ovf = b.new_block();
+        b.op(OP_ADDOVF_U, TY_I64, 3, st_d, st_d, 1); // u64::MAX + 1 via stencil `sub=3` -> OVERFLOW taken!
+        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, ok_st_ovf.0);
+        b.br(trap);
+        b.place(ok_st_ovf);
+
+        let st_neg = b.konst_new(TY_I64, (-5i64) as u64);
+        let st_res = b.slot(TY_I64);
+        b.op(OP_ADDOVF_S, TY_I64, 3, st_res, st_neg, 10); // -5 + 10 = 5 (no signed ovf)
+        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, trap.0);
+        let ok_st_res = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_st_res.0, st_res, 5);
+        b.br(trap);
+        b.place(ok_st_res);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 2, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[main_start].flags = 5;
+        m.ops.as_mut_slice()[main_start].a += 16;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "br_ovf_whole").expect("br_ovf_whole compiles");
+    assert!(codesign_ok(&path), "br_ovf_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "br_ovf_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/br_ovf_strip"), format!("{c}/br_ovf_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "br_ovf_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "br_ovf_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "br_ovf_strip: ok={ok} out={out:?}");
+}

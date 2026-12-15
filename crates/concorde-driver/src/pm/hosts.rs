@@ -312,8 +312,7 @@ impl PmHost for Hosts {
         cx: &mut dyn PmServices,
     ) -> Result<PmOut, String> {
         let c = self.crates.crate_for_span(g[1], cx);
-        self.hosts[0].set_crate_env(c, self.crates.env_of(c))?;
-        self.hosts[0].expand(index, g, attr, input, cx)
+        self.hosts[0].expand_with_env(c, self.crates.env_of(c), index, g, attr, input, cx)
     }
 
     fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
@@ -343,8 +342,15 @@ impl Hosts {
             .zip(job_crates)
             .map(|(j, &c)| {
                 cx.set_node(j.node);
-                self.hosts[0].set_crate_env(c, self.crates.env_of(c))?;
-                self.hosts[0].expand(j.index, j.globals, j.attr.as_deref(), &j.input, cx)
+                self.hosts[0].expand_with_env(
+                    c,
+                    self.crates.env_of(c),
+                    j.index,
+                    j.globals,
+                    j.attr.as_deref(),
+                    &j.input,
+                    cx,
+                )
             })
             .collect()
     }
@@ -439,6 +445,7 @@ impl<'a> Turn<'a> {
     fn run(mut self, all: &mut Hosts, cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
         let n = self.cur.len();
         let t0 = Instant::now();
+        let mut msg = Vec::with_capacity(64 << 10);
         // A host still starting is waited for as long as an invocation may take.
         let start_by = t0 + all.hosts[0].timeout();
         if let Some(e) = all.arrivals(None) {
@@ -544,17 +551,17 @@ impl<'a> Turn<'a> {
                 // Readable (or late: `recv` reports the timeout and stops the host).
                 let (j, deadline) = self.cur[h].as_ref().map(|r| (r.job, r.deadline)).unwrap();
                 let name = hosts[h].name(self.jobs[j].index);
-                let got = hosts[h].recv(deadline, &name).and_then(|m| Host::reply(&m).map(|r| (m, r)));
+                let got = hosts[h].recv_into(&mut msg, deadline, &name).and_then(|()| Host::reply(&msg));
                 match got {
                     Err(e) => self.fail(h, e),
-                    Ok((m, Err(()))) => {
-                        if changes_state(m.get(1).copied().unwrap_or(0)) && j != self.prefix {
-                            self.parked[h] = Some(m);
+                    Ok(Err(())) => {
+                        if changes_state(msg.get(1).copied().unwrap_or(0)) && j != self.prefix {
+                            self.parked[h] = Some(std::mem::replace(&mut msg, Vec::with_capacity(64 << 10)));
                         } else {
-                            self.answer(h, &mut hosts[h], &m, cx);
+                            self.answer(h, &mut hosts[h], &msg, cx);
                         }
                     }
-                    Ok((_, Ok(out))) => {
+                    Ok(Ok(out)) => {
                         let run = self.cur[h].take().unwrap();
                         if self.log {
                             let ms = run.t0.elapsed().as_secs_f64() * 1e3;
@@ -586,10 +593,7 @@ impl<'a> Turn<'a> {
         let job = &self.jobs[j];
         let c = self.job_crates[j];
         let t0 = Instant::now();
-        match host
-            .set_crate_env(c, crates.env_of(c))
-            .and_then(|()| host.send_job(job.index, job.globals, job.attr.as_deref(), &job.input))
-        {
+        match host.send_job_with_env(c, crates.env_of(c), job.index, job.globals, job.attr.as_deref(), &job.input) {
             Ok(()) => {
                 self.cur[h] = Some(Run { job: j, deadline: t0 + host.timeout(), t0 });
             }

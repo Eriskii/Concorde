@@ -103,9 +103,18 @@ inline uint direct_reg_words(Op op, uint id) {
             return (ty_ok && ((sub == 0u && cb != 0u) || (sub == 1u && op.b < 4096u))) ? 3u : NO_DIRECT;
         }
         case OP_ADDOVF_U: case OP_ADDOVF_S: case OP_SUBOVF_U: case OP_SUBOVF_S:
-            if (cb != 0u && (ty == 2u || ty == 3u)) {
-                uint s = ty;
-                return ((op.d & ((1u << s) - 1u)) == 0u && op.d < 4096u - (1u << s)) ? 4u : NO_DIRECT;
+            if (ty == 2u || ty == 3u) {
+                uint sub = flags & 7u;
+                if (sub == 0u) {
+                    uint s = ty;
+                    return (cb != 0u && (op.d & ((1u << s) - 1u)) == 0u && op.d < 4096u - (1u << s)) ? 4u : NO_DIRECT;
+                }
+                if (sub == 2u) {
+                    return (cb != 0u && fd != 0u && reg_only) ? 1u : NO_DIRECT;
+                }
+                if (sub == 3u) {
+                    return (fd != 0u && reg_only && op.b < 4096u) ? 1u : NO_DIRECT;
+                }
             }
             return NO_DIRECT;
         default:
@@ -213,10 +222,18 @@ inline uint direct_reg_word0(Op op) {
             return ((flags & 7u) == 0u)
                 ? (0x6B00001Fu | sf | (rb << 16u) | (ra << 5u))
                 : (0x7100001Fu | sf | (op.b << 10u) | (ra << 5u));
-        case OP_ADDOVF_U: case OP_ADDOVF_S:
-            return 0x2B000000u | sf | (rb << 16u) | (ra << 5u);
-        case OP_SUBOVF_U: case OP_SUBOVF_S:
-            return 0x6B000000u | sf | (rb << 16u) | (ra << 5u);
+        case OP_ADDOVF_U: case OP_ADDOVF_S: {
+            uint sub = flags & 7u;
+            if (sub == 0u) return 0x2B000000u | sf | (rb << 16u) | (ra << 5u);
+            if (sub == 2u) return 0x2B000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+            return 0x31000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
+        }
+        case OP_SUBOVF_U: case OP_SUBOVF_S: {
+            uint sub = flags & 7u;
+            if (sub == 0u) return 0x6B000000u | sf | (rb << 16u) | (ra << 5u);
+            if (sub == 2u) return 0x6B000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+            return 0x71000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
+        }
         default:
             return 0u;
     }

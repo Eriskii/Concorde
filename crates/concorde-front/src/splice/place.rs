@@ -8,13 +8,11 @@ use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Per old node, whether its subtree (`node..node + size`, contiguous in a parse) holds a node the walk does not copy
-/// as it is: a dead node, an expanded one (a call, a type or body macro, an item with derives), a body leaf with a
-/// parsed body, an item (in a body, the walk flags nodes by whether their subtree holds one; a delegation item becomes
-/// an `FN`, `deleg.rs`), or one of size 0 (and whether there is a glob delegation). Each
-/// such node and its ancestors are marked, on the pool (a thread stops at a node marked already: whoever marked it goes
-/// on up). A clean node's subtree is emitted as one run of old nodes.
-pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
+/// Fused parallel pass building both `exp_at` (`NONE`-initialized flat table scattered with `ex.exp_of`) and `dirty`
+/// (per old node, whether its subtree holds a node the walk must split: dead, expanded, size 0, item, macro call,
+/// delegation, or parsed body leaf), plus whether any glob delegation exists. Fusing `exp_at` fill with `dirty`
+/// removes a pool barrier and avoids reading 18–100 MB of `exp_at` across all 4.5M–25M nodes in the inner loop.
+pub(super) fn dirty_and_exp_at(ex: &Expander) -> (Vec<u32>, Vec<AtomicU8>, bool) {
     use concorde_syntax::ast::CONST_INIT;
     let a = &ex.arena;
     let n = a.len();
@@ -25,13 +23,29 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
     // SAFETY: `AtomicU8` has identical size, alignment, and zero bit-validity to `u8`, and `raw` is not dropped.
     let d: Vec<AtomicU8> =
         unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU8>(), raw.len(), raw.capacity()) };
+    let mut exp_at = Vec::<u32>::with_capacity(n);
+    let exp_dst = concorde_cpu::RawSlice::new(exp_at.as_mut_ptr(), n);
     let glob = std::sync::atomic::AtomicBool::new(false);
+    let mark_ancestors = |j: usize| {
+        d[j].store(1, Ordering::Relaxed);
+        // Bounded by the arena size (parent links of a valid arena form a forest).
+        let (mut x, mut steps) = (a.parent[j], 0);
+        while x != NONE && steps < n {
+            if d[x as usize].swap(1, Ordering::Relaxed) != 0 {
+                break;
+            }
+            x = a.parent[x as usize];
+            steps += 1;
+        }
+    };
     ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
         let lo = b * DIRTY_BLOCK;
-        for j in lo..(lo + DIRTY_BLOCK).min(n) {
+        let hi = (lo + DIRTY_BLOCK).min(n);
+        // SAFETY: chunks tile `0..n` disjointly within the reserved capacity of `exp_at`.
+        unsafe { exp_dst.slice_mut(lo, hi).fill(NONE) };
+        for j in lo..hi {
             let kd = a.kind(j);
             let split = ex.dead[j] != 0
-                || exp_at[j] != NONE
                 || a.size[j] == 0
                 || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
                 || kd == k::MACRO_CALL
@@ -43,19 +57,24 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
             if super::deleg::is_glob(ex, j) {
                 glob.store(true, Ordering::Relaxed);
             }
-            d[j].store(1, Ordering::Relaxed);
-            // Bounded by the arena size (parent links of a valid arena form a forest).
-            let (mut x, mut steps) = (a.parent[j], 0);
-            while x != NONE && steps < n {
-                if d[x as usize].swap(1, Ordering::Relaxed) != 0 {
-                    break;
-                }
-                x = a.parent[x as usize];
-                steps += 1;
-            }
+            mark_ancestors(j);
         }
     });
-    (d, glob.into_inner())
+    // SAFETY: every element in `0..n` was initialized to `NONE` in the parallel pass above.
+    unsafe { exp_at.set_len(n) };
+    // Scatter expanded nodes (`ex.exp_of`, ~0.4% of nodes) and mark them + their ancestors dirty without scanning
+    // `exp_at` across all `n` nodes.
+    for (&node, &e) in &ex.exp_of {
+        let j = node as usize;
+        exp_at[j] = e;
+        if d[j].load(Ordering::Relaxed) == 0 {
+            if super::deleg::is_glob(ex, j) {
+                glob.store(true, Ordering::Relaxed);
+            }
+            mark_ancestors(j);
+        }
+    }
+    (exp_at, d, glob.into_inner())
 }
 
 /// Old nodes per unit of work of `dirty`.

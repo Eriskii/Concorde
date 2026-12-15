@@ -79,14 +79,31 @@ fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
     false
 }
 
-/// Checks whether a `pure_getter` body is also eligible for pre-lowering thin-pointer polymorphization
-/// (`ab::POLY_PTR_LEAF`): zero predicates on self and parent impl, non-trait/non-exported/non-`#[track_caller]`,
-/// no `Adj::Unsize` vtable coercions, and every `E_PATH` resolves strictly to a local or struct/variant ctor.
-fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody) -> bool {
-    if (def as usize) >= cx.w.defs.len() {
-        return false;
+/// Known layout/pointer-only `core` helpers whose behavior is identical across all concrete sized thin pointer/ref
+/// arguments (`*const T -> *const u8`, `&T -> &u8`, etc.): zero `TypeId`/`type_name`, zero trait dispatch on `T`.
+#[inline]
+fn is_safe_poly_ptr_builtin(path: &str) -> bool {
+    let name = path.rsplit("::").next().unwrap_or("");
+    if path.starts_with("core::ptr::non_null::") {
+        matches!(name, "as_ptr" | "new_unchecked" | "new" | "cast" | "dangling")
+    } else if path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::") {
+        matches!(name, "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" | "wrapping_offset" | "is_null" | "cast")
+    } else if path.starts_with("core::mem::manually_drop::") {
+        matches!(name, "new" | "into_inner")
+    } else if path.starts_with("core::mem::maybe_uninit::") {
+        matches!(name, "new" | "as_ptr" | "as_mut_ptr" | "assume_init")
+    } else if path.starts_with("core::slice::") {
+        matches!(name, "len" | "is_empty" | "as_ptr" | "as_mut_ptr")
+    } else if path.starts_with("core::option::") {
+        matches!(name, "is_some" | "is_none" | "as_ref" | "as_mut")
+    } else {
+        false
     }
-    if cx.w.pred_count.get(def as usize).copied().unwrap_or(1) != 0 {
+}
+
+/// Checks def-level header & predicate preconditions shared by pure-getter and widened `POLY_PTR_LEAF` checks.
+fn def_poly_ptr_header_ok(cx: &mut crate::cx::Cx<'_>, def: u32) -> bool {
+    if (def as usize) >= cx.w.defs.len() || cx.w.pred_count.get(def as usize).copied().unwrap_or(1) != 0 {
         return false;
     }
     let parent = cx.w.parent(def);
@@ -100,9 +117,13 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody) -
         return false;
     }
     let _ = cx.item_attr(def, "no_mangle");
-    if cx.sh.bits(def) & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL | ab::H_INTRINSIC) != 0
-        || cx.track_caller(def)
-    {
+    cx.sh.bits(def) & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL | ab::H_INTRINSIC) == 0
+        && !cx.track_caller(def)
+}
+
+/// Checks whether a `pure_getter` body satisfies `POLY_PTR_LEAF` (zero calls, zero `Adj::Unsize`, local/ctor paths).
+fn body_is_poly_ptr_pure(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody) -> bool {
+    if !def_poly_ptr_header_ok(cx, def) {
         return false;
     }
     if tb.adj.values().any(|adjs| adjs.iter().any(|a| matches!(a, Adj::Unsize))) {
@@ -122,11 +143,102 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody) -
     true
 }
 
+/// Deterministic 1-hop check whether `cdef` is safe to call from a widened `POLY_PTR_LEAF` body (no dependence on
+/// shard evaluation order -> 100% `CONCORDE_CHAOS` bit-identical).
+fn is_safe_poly_callee(cx: &mut crate::cx::Cx<'_>, caller_def: u32, cdef: u32) -> bool {
+    if cdef == caller_def || (cdef as usize) >= cx.w.defs.len() {
+        return false;
+    }
+    if is_safe_poly_ptr_builtin(cx.path_str(cdef)) {
+        return true;
+    }
+    let Some(ctb) = cx.sess.body(cdef) else {
+        return false;
+    };
+    let (_, _, pure_getter, _) = classify_body_info(&ctb);
+    pure_getter && body_is_poly_ptr_pure(cx, cdef, &ctb)
+}
+
+/// Checks whether `def`'s body is eligible for pre-lowering thin-pointer polymorphization (`ab::POLY_PTR_LEAF`):
+/// either a call-free `pure_getter` leaf OR a small (`<= 32`-node) panic-free, loop-free, predicate-free helper that
+/// calls only safe pointer builtins or 1-hop pure-getter `POLY_PTR_LEAF` functions.
+fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, pure_getter: bool) -> bool {
+    if pure_getter {
+        return body_is_poly_ptr_pure(cx, def, tb);
+    }
+    if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.len() > 96 || !def_poly_ptr_header_ok(cx, def) {
+        return false;
+    }
+    if tb.adj.values().any(|adjs| {
+        adjs.iter()
+            .any(|a| matches!(a, Adj::Unsize | Adj::Deref { overloaded: true }))
+    }) {
+        return false;
+    }
+    let body = &tb.body;
+    let mut counted = 0usize;
+    for n in 0..body.len() {
+        let kd = body.kind[n];
+        if !is_syntax_only_kind(kd) {
+            counted += 1;
+            if counted > 32 {
+                return false;
+            }
+        }
+        match kd {
+            k::E_METHOD => {
+                let Some(&(cdef, _)) = tb.callee.get(&(n as u32)) else {
+                    return false;
+                };
+                if !is_safe_poly_callee(cx, def, cdef) {
+                    return false;
+                }
+            }
+            k::E_CALL => {
+                let ks = body.kid_list(n as u32);
+                let Some(&callee) = ks.first() else {
+                    return false;
+                };
+                if body.kind[callee as usize] != k::E_PATH {
+                    return false;
+                }
+                let r = body.res[callee as usize];
+                if res::class(r) != res::DEF {
+                    return false;
+                }
+                let cdef = res::payload(r);
+                if !matches!(cx.w.kind(cdef), dk::STRUCT | dk::VARIANT) && !is_safe_poly_callee(cx, def, cdef) {
+                    return false;
+                }
+            }
+            k::E_PATH => {
+                let r = body.res[n];
+                match res::class(r) {
+                    res::LOCAL => {}
+                    res::DEF if matches!(cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT) => {}
+                    res::DEF if matches!(cx.w.kind(res::payload(r)), dk::FN | dk::ASSOC_FN) => {
+                        let p = body.parent[n];
+                        if p == u32::MAX
+                            || body.kind[p as usize] != k::E_CALL
+                            || body.kid_list(p).first() != Some(&(n as u32))
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 impl crate::cx::Cx<'_> {
     /// Cached per-def [`BodyInfo`] (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes;
     /// `tiny_tail` = single-tail, loop/return-free `<= 16`-node expression; `pure_getter` = call/branch/arithmetic/
     /// index-free `<= 10`-node single-tail getter/wrapper; `combinator` = loop-free `<= 40`-node combinator;
-    /// `poly_ptr_leaf` = predicate-free, call-free, non-exported pure-getter eligible for pointer polymorphization).
+    /// `poly_ptr_leaf` = predicate-free, panic-free leaf/pointer helper eligible for pointer polymorphization).
     pub fn inline_body_info(&mut self, def: u32, tb: &TypedBody) -> BodyInfo {
         let bits = self.sh.bits(def);
         if bits & ab::LEAF_KNOWN != 0 {
@@ -141,7 +253,8 @@ impl crate::cx::Cx<'_> {
         }
         let (tier, tiny_tail, pure_getter, combinator) = classify_body_info(tb);
         let has_panic = (tier == 1 || combinator) && !pure_getter && body_has_panic_or_backtrace(self, tb);
-        let poly_ptr_leaf = pure_getter && body_is_poly_ptr_leaf(self, def, tb);
+        let poly_ptr_leaf =
+            (pure_getter || (combinator && !has_panic)) && body_is_poly_ptr_leaf(self, def, tb, pure_getter);
         self.sh.set_bits(
             def,
             ab::LEAF_KNOWN
@@ -1267,5 +1380,17 @@ mod tests {
         // Pop `outer_inline`: outer caller control flow is completely restored (`active_inline_frame == None`).
         depth -= 1;
         assert!(active_inline_frame(&frames, depth).is_none());
+    }
+
+    #[test]
+    fn poly_ptr_builtin_whitelist_allows_layout_only_helpers_and_rejects_reflection() {
+        assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::as_ptr"));
+        assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::new_unchecked"));
+        assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::cast"));
+        assert!(is_safe_poly_ptr_builtin("core::ptr::const_ptr::{impl#0}::add"));
+        assert!(is_safe_poly_ptr_builtin("core::slice::{impl#0}::len"));
+        assert!(!is_safe_poly_ptr_builtin("core::any::type_name"));
+        assert!(!is_safe_poly_ptr_builtin("core::any::TypeId::of"));
+        assert!(!is_safe_poly_ptr_builtin("core::ptr::drop_in_place"));
     }
 }

@@ -25,7 +25,7 @@ pub use cols::{BgDrop, Cols, Merged, Prefault, local_rules};
 
 use check::{find_unsupported, nested, unsupported};
 use order::ranks;
-use place::{dirty, head_paths, place};
+use place::{dirty_and_exp_at, head_paths, place};
 
 use crate::adapt::CrateMap;
 use crate::cfgattr::CfgAttrStats;
@@ -283,26 +283,10 @@ pub fn splice(
     if cols.cap() < n_old {
         return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
     }
-    // The expansion order (`ranks`, about 1 ms on its threads) beside the flat table of expansions, the files, the
-    // nodes the walk keeps and the dirty marks (`dirty`, on the expander's pool) here: pass 1 needs them all.
+    // The expansion order (`ranks`, about 1 ms on its threads) beside the fused flat table of expansions + dirty marks
+    // (`dirty_and_exp_at`, on the expander's pool), the files, and the nodes the walk keeps: pass 1 needs them all.
     let ((exp_at, order, want, opaque, local, dirty, any_glob), rank) = std::thread::scope(|s| {
         let h = s.spawn(|| ranks(ex));
-        let mut exp_at = Vec::<u32>::with_capacity(n_old);
-        {
-            const FILL_BLOCK: usize = 1 << 14;
-            let dst = concorde_cpu::RawSlice::new(exp_at.as_mut_ptr(), n_old);
-            ex.pool.for_each_claimed(n_old.div_ceil(FILL_BLOCK), 2, |b| {
-                let lo = b * FILL_BLOCK;
-                let hi = (lo + FILL_BLOCK).min(n_old);
-                // SAFETY: chunks tile `0..n_old` disjointly within the reserved capacity.
-                unsafe { dst.slice_mut(lo, hi).fill(NONE) };
-            });
-            // SAFETY: every element in `0..n_old` was initialized to `NONE`.
-            unsafe { exp_at.set_len(n_old) };
-        }
-        for (&node, &e) in &ex.exp_of {
-            exp_at[node as usize] = e;
-        }
         // Files by crate, in load order.
         let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
         for (fi, f) in ld.files.iter().enumerate() {
@@ -344,9 +328,9 @@ pub fn splice(
                 want[d >> 6] |= 1 << (d & 63);
             }
         }
-        let (dirty, any_glob) = {
+        let (exp_at, dirty, any_glob) = {
             let _span = concorde_cpu::trace::span("splice: dirty");
-            dirty(ex, &exp_at)
+            dirty_and_exp_at(ex)
         };
         let rank = h.join().expect("splice: ranks thread panicked");
         ((exp_at, order, want, opaque, local, dirty, any_glob), rank)
@@ -355,14 +339,17 @@ pub fn splice(
     let shared = (ex, &exp_at[..], &rank[..], &want[..], &dirty[..], &globs);
     // Biggest files first (by the loaded size; expansions only add to it).
     let mut by_size: Vec<usize> = (0..order.len()).collect();
-    by_size.sort_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
-    // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept.
-    let walked: Vec<Mutex<Option<Walked>>> = order.iter().map(|_| Mutex::new(None)).collect();
+    by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
+    // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept in disjoint lock-free slots.
+    let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
+    let walked_ptr = Dst(walked.as_mut_ptr());
     ex.pool.for_each_claimed(by_size.len(), 0, |k| {
         let j = by_size[k];
-        *walked[j].lock().unwrap() = Some(emit(&shared, ld, order[j].1));
+        let w = emit(&shared, ld, order[j].1);
+        // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
+        unsafe { walked_ptr.write(j, Some(w)) };
     });
-    let walked: Vec<Walked> = walked.into_iter().map(|m| m.into_inner().unwrap().expect("every file walked")).collect();
+    let walked: Vec<Walked> = walked.into_iter().map(|w| w.expect("every file walked")).collect();
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
         let at = ex.arena.tok_lo.get(g as usize).and_then(|&t| ex.locate(t as usize));
         let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
@@ -403,7 +390,9 @@ pub fn splice(
             let (c, b, w) = (order[j].0, base[j], &walked[j]);
             // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
             let (st, any_pin) = unsafe { place(ex, c, w, b, &dst) };
-            cfg_attr.lock().unwrap().add(&st);
+            if st.seen > 0 {
+                cfg_attr.lock().unwrap().add(&st);
+            }
             // SAFETY: as above; the range was just written.
             let (head, parent, size, flags) = unsafe {
                 let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);

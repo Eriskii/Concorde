@@ -49,6 +49,32 @@ impl W {
         self.len = 0;
     }
 
+    /// Ensures room for at least `n` more bytes without reallocating on subsequent writes.
+    pub fn reserve(&mut self, n: usize) {
+        if self.cap - self.len < n {
+            self.grow(n);
+        }
+    }
+
+    /// Resets the buffer and reserves a 4-byte little-endian length prefix for a single-syscall framed write.
+    pub fn begin_frame(&mut self) {
+        self.len = 0;
+        let _ = self.room(4);
+    }
+
+    /// Patches the 4-byte length prefix reserved by `begin_frame` with the payload byte length (`self.len - 4`).
+    pub fn finish_frame(&mut self) {
+        let n = (self.len - 4) as u32;
+        let a = self.p as usize;
+        // SAFETY: `begin_frame` reserved at least 4 bytes at `self.p`.
+        unsafe {
+            *(a as *mut u8) = n as u8;
+            *((a + 1) as *mut u8) = (n >> 8) as u8;
+            *((a + 2) as *mut u8) = (n >> 16) as u8;
+            *((a + 3) as *mut u8) = (n >> 24) as u8;
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: `len` bytes are written at `p`.
         unsafe { std::slice::from_raw_parts(self.p, self.len) }
@@ -109,9 +135,43 @@ impl W {
         }
     }
 
+    pub fn u32x4(&mut self, v0: u32, v1: u32, v2: u32, v3: u32) {
+        let a = self.room(16);
+        // SAFETY: `room` made 16 bytes.
+        unsafe {
+            *(a as *mut u8) = v0 as u8;
+            *((a + 1) as *mut u8) = (v0 >> 8) as u8;
+            *((a + 2) as *mut u8) = (v0 >> 16) as u8;
+            *((a + 3) as *mut u8) = (v0 >> 24) as u8;
+            *((a + 4) as *mut u8) = v1 as u8;
+            *((a + 5) as *mut u8) = (v1 >> 8) as u8;
+            *((a + 6) as *mut u8) = (v1 >> 16) as u8;
+            *((a + 7) as *mut u8) = (v1 >> 24) as u8;
+            *((a + 8) as *mut u8) = v2 as u8;
+            *((a + 9) as *mut u8) = (v2 >> 8) as u8;
+            *((a + 10) as *mut u8) = (v2 >> 16) as u8;
+            *((a + 11) as *mut u8) = (v2 >> 24) as u8;
+            *((a + 12) as *mut u8) = v3 as u8;
+            *((a + 13) as *mut u8) = (v3 >> 8) as u8;
+            *((a + 14) as *mut u8) = (v3 >> 16) as u8;
+            *((a + 15) as *mut u8) = (v3 >> 24) as u8;
+        }
+    }
+
     pub fn usize(&mut self, v: usize) {
-        self.u32(v as u32);
-        self.u32((v as u64 >> 32) as u32);
+        let a = self.room(8);
+        let v = v as u64;
+        // SAFETY: `room` made 8 bytes.
+        unsafe {
+            *(a as *mut u8) = v as u8;
+            *((a + 1) as *mut u8) = (v >> 8) as u8;
+            *((a + 2) as *mut u8) = (v >> 16) as u8;
+            *((a + 3) as *mut u8) = (v >> 24) as u8;
+            *((a + 4) as *mut u8) = (v >> 32) as u8;
+            *((a + 5) as *mut u8) = (v >> 40) as u8;
+            *((a + 6) as *mut u8) = (v >> 48) as u8;
+            *((a + 7) as *mut u8) = (v >> 56) as u8;
+        }
     }
 
     /// Bytes as they are, without a length.
@@ -202,10 +262,44 @@ impl<'a> R<'a> {
         }
     }
 
+    pub fn u32x4(&mut self) -> [u32; 4] {
+        let a = self.take(16);
+        // SAFETY: `take` checked 16 bytes are in the message.
+        unsafe {
+            let v0 = *(a as *const u8) as u32
+                | (*((a + 1) as *const u8) as u32) << 8
+                | (*((a + 2) as *const u8) as u32) << 16
+                | (*((a + 3) as *const u8) as u32) << 24;
+            let v1 = *((a + 4) as *const u8) as u32
+                | (*((a + 5) as *const u8) as u32) << 8
+                | (*((a + 6) as *const u8) as u32) << 16
+                | (*((a + 7) as *const u8) as u32) << 24;
+            let v2 = *((a + 8) as *const u8) as u32
+                | (*((a + 9) as *const u8) as u32) << 8
+                | (*((a + 10) as *const u8) as u32) << 16
+                | (*((a + 11) as *const u8) as u32) << 24;
+            let v3 = *((a + 12) as *const u8) as u32
+                | (*((a + 13) as *const u8) as u32) << 8
+                | (*((a + 14) as *const u8) as u32) << 16
+                | (*((a + 15) as *const u8) as u32) << 24;
+            [v0, v1, v2, v3]
+        }
+    }
+
     pub fn usize(&mut self) -> usize {
-        let lo = self.u32() as u64;
-        let hi = self.u32() as u64;
-        (lo | hi << 32) as usize
+        let a = self.take(8);
+        // SAFETY: `take` checked 8 bytes are in the message.
+        unsafe {
+            let lo = *(a as *const u8) as u64
+                | (*((a + 1) as *const u8) as u64) << 8
+                | (*((a + 2) as *const u8) as u64) << 16
+                | (*((a + 3) as *const u8) as u64) << 24;
+            let hi = *((a + 4) as *const u8) as u64
+                | (*((a + 5) as *const u8) as u64) << 8
+                | (*((a + 6) as *const u8) as u64) << 16
+                | (*((a + 7) as *const u8) as u64) << 24;
+            (lo | hi << 32) as usize
+        }
     }
 
     /// Bytes as a string's are encoded: their length, then themselves.

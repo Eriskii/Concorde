@@ -44,53 +44,79 @@ impl Cache {
     }
 }
 
-pub(super) struct Server<'a> {
-    pub io: &'a mut Io,
-    pub env: &'a [(String, String)],
-    streams: Vec<Option<Ts>>,
+/// Reusable per-expansion allocations kept across invocations in `serve()` (zero `malloc`/`free` per expansion).
+pub(super) struct Scratch {
+    pub streams: Vec<Option<Ts>>,
     spans: Spans,
     pub saved: Vec<Sp>,
     pub diags: Vec<Diag>,
-    pub call_site: Sp,
-    cache: &'a mut Cache,
-    pub stats: Option<Box<Stats>>,
     /// The answer to the client's last request (`bridge::Dispatch`).
     pub reply: W,
 }
 
-impl<'a> Server<'a> {
-    pub fn new(io: &'a mut Io, env: &'a [(String, String)], cache: &'a mut Cache, call_site: Sp) -> Server<'a> {
-        Server {
-            io,
-            env,
-            streams: vec![],
+impl Scratch {
+    pub fn new() -> Scratch {
+        Scratch {
+            streams: Vec::with_capacity(256),
             spans: Spans::new(),
-            saved: vec![],
-            diags: vec![],
-            call_site,
-            cache,
-            stats: std::env::var_os("CONCORDE_PM_LOG").map(|_| Box::default()),
-            reply: W::with_capacity(1 << 12),
+            saved: Vec::new(),
+            diags: Vec::new(),
+            reply: W::with_capacity(16 << 10),
         }
     }
 
-    /// A new handle for `ts`.
-    pub fn ts(&mut self, ts: Ts) -> u32 {
-        self.streams.push(Some(ts));
-        self.streams.len() as u32
+    pub fn reset(&mut self) {
+        self.streams.clear();
+        self.spans.clear();
+        self.saved.clear();
+        self.diags.clear();
+        self.reply.clear();
     }
 
-    /// The stream of handle `h`, which ends.
-    pub fn take(&mut self, h: u32) -> Ts {
+    pub fn take_stream(&mut self, h: u32) -> Ts {
         self.streams
             .get_mut((h as usize).wrapping_sub(1))
             .and_then(Option::take)
             .expect("use-after-free in `proc_macro` handle")
     }
+}
+
+pub(super) struct Server<'a> {
+    pub io: &'a mut Io,
+    pub env: &'a [(String, String)],
+    pub scratch: &'a mut Scratch,
+    pub call_site: Sp,
+    cache: &'a mut Cache,
+    pub stats: Option<Box<Stats>>,
+}
+
+impl<'a> Server<'a> {
+    pub fn new(
+        io: &'a mut Io,
+        env: &'a [(String, String)],
+        cache: &'a mut Cache,
+        scratch: &'a mut Scratch,
+        call_site: Sp,
+        log: bool,
+    ) -> Server<'a> {
+        Server { io, env, scratch, call_site, cache, stats: log.then(Box::default) }
+    }
+
+    /// A new handle for `ts`.
+    pub fn ts(&mut self, ts: Ts) -> u32 {
+        self.scratch.streams.push(Some(ts));
+        self.scratch.streams.len() as u32
+    }
+
+    /// The stream of handle `h`, which ends.
+    pub fn take(&mut self, h: u32) -> Ts {
+        self.scratch.take_stream(h)
+    }
 
     /// The stream of handle `h`, which stays.
     pub fn get(&self, h: u32) -> Ts {
-        self.streams
+        self.scratch
+            .streams
             .get((h as usize).wrapping_sub(1))
             .and_then(Clone::clone)
             .expect("use-after-free in `proc_macro` handle")
@@ -98,18 +124,35 @@ impl<'a> Server<'a> {
 
     /// The handle of span `s`.
     pub fn span(&mut self, s: Sp) -> u32 {
-        self.spans.intern(s)
+        self.scratch.spans.intern(s)
     }
 
     /// The span of handle `h`.
     pub fn sp(&self, h: u32) -> Sp {
-        self.spans.get(h)
+        self.scratch.spans.get(h)
     }
 
-    /// A request to the compiler, answered at once (the compiler serves it from its own state).
-    pub fn ask(&mut self, w: &W) -> Vec<u8> {
-        self.io.send_tagged(b'C', w);
-        self.io.recv()
+    /// Prepares `io.tx` for a `b'C'` compiler request with tag `op` (zero allocation).
+    pub fn begin_ask(&mut self, op: u8) -> &mut W {
+        self.io.tx.begin_frame();
+        self.io.tx.u8(b'C');
+        self.io.tx.u8(op);
+        &mut self.io.tx
+    }
+
+    /// Flushes the framed request in `io.tx` in one `write_all` and reads the reply into the reused `ask_msg` buffer.
+    pub fn send_ask(&mut self) -> Vec<u8> {
+        self.io.send_frame();
+        let mut buf = std::mem::take(&mut self.io.ask_msg);
+        if !self.io.recv_into(&mut buf) {
+            std::process::exit(0);
+        }
+        buf
+    }
+
+    /// Returns a reply buffer from `send_ask` to `io.ask_msg` for reuse.
+    pub fn recycle_ask(&mut self, buf: Vec<u8>) {
+        self.io.ask_msg = buf;
     }
 
     /// `Span::parent`, asked of the compiler once per syntax context (immutable across expansions).
@@ -120,12 +163,14 @@ impl<'a> Server<'a> {
         if let Some(&p) = self.cache.parents.get(&s.ctx) {
             return p;
         }
-        let mut w = W::new();
-        w.u8(4);
-        put_sp(&mut w, s);
-        let b = self.ask(&w);
-        let mut r = R::new(&b);
-        let p = if r.u8() == 0 { Some(get_sp(&mut r)) } else { None };
+        let w = self.begin_ask(4);
+        put_sp(w, s);
+        let b = self.send_ask();
+        let p = {
+            let mut r = R::new(&b);
+            if r.u8() == 0 { Some(get_sp(&mut r)) } else { None }
+        };
+        self.recycle_ask(b);
         self.cache.parents.insert(s.ctx, p);
         p
     }
@@ -134,20 +179,22 @@ impl<'a> Server<'a> {
         if let Some(i) = self.cache.info.get(&s) {
             return i.clone();
         }
-        let mut w = W::new();
-        w.u8(2);
-        put_sp(&mut w, s);
-        let b = self.ask(&w);
-        let mut r = R::new(&b);
-        let i = SpanInfo {
-            file: r.str().to_string(),
-            local: r.opt_str().map(str::to_string),
-            line: r.u32(),
-            col: r.u32(),
-            byte_lo: r.u32(),
-            byte_hi: r.u32(),
-            text: r.opt_str().map(str::to_string),
+        let w = self.begin_ask(2);
+        put_sp(w, s);
+        let b = self.send_ask();
+        let i = {
+            let mut r = R::new(&b);
+            SpanInfo {
+                file: r.str().to_string(),
+                local: r.opt_str().map(str::to_string),
+                line: r.u32(),
+                col: r.u32(),
+                byte_lo: r.u32(),
+                byte_hi: r.u32(),
+                text: r.opt_str().map(str::to_string),
+            }
         };
+        self.recycle_ask(b);
         self.cache.info.insert(s, i.clone());
         i
     }
@@ -165,6 +212,14 @@ struct Spans {
 impl Spans {
     fn new() -> Spans {
         Spans { all: Vec::with_capacity(256), slots: vec![0; 1024], mask: 1023 }
+    }
+
+    fn clear(&mut self) {
+        if !self.all.is_empty() {
+            self.all.clear();
+            // SAFETY: `self.slots` owns `self.slots.len()` `u32`s.
+            unsafe { std::ptr::write_bytes(self.slots.as_mut_ptr(), 0, self.slots.len()) };
+        }
     }
 
     fn hash(s: Sp) -> usize {

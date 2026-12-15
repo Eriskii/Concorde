@@ -70,24 +70,31 @@ pub(crate) fn item_calls_in(t: &Toks, lo: usize, hi: usize) -> Vec<TokCall> {
             continue;
         }
         if item_start && k == kind::IDENT {
-            let (mut j, mut segs) = (i, vec![]);
-            loop {
-                if j < hi && t.kind[j] == kind::IDENT {
-                    segs.push((t.aux[j], j as u32));
-                    j += 1;
-                    if j + 1 < hi && punct(j, b':') && punct(j + 1, b':') {
-                        j += 2;
-                        continue;
-                    }
+            // Scan path segments without allocating until `path!{..}` is confirmed (skips allocating on every
+            // `pub`/`fn`/`struct`/`impl`/`use`/`const` item keyword).
+            let mut j = i;
+            let mut n_segs = 0usize;
+            while j < hi && t.kind[j] == kind::IDENT {
+                n_segs += 1;
+                j += 1;
+                if j + 1 < hi && punct(j, b':') && punct(j + 1, b':') {
+                    j += 2;
+                    continue;
                 }
                 break;
             }
-            if !segs.is_empty() && j + 1 < hi && punct(j, b'!') && kind::is_open(t.kind[j + 1]) {
+            if n_segs > 0 && j + 1 < hi && punct(j, b'!') && kind::is_open(t.kind[j + 1]) {
                 let close = group_end(&v, j + 1, hi);
                 if close >= hi {
                     return vec![];
                 }
                 if !attr {
+                    let mut segs = Vec::with_capacity(n_segs);
+                    let mut p = i;
+                    for _ in 0..n_segs {
+                        segs.push((t.aux[p], p as u32));
+                        p += 3;
+                    }
                     calls.push(TokCall { segs, args: (j + 2, close), path_tok: i as u32 });
                 }
                 i = close + 1;

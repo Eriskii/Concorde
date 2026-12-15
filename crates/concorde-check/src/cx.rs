@@ -49,8 +49,18 @@ pub struct Lang {
     pub sized: u32,
     /// `core::pin::Pin` (pin_ergonomics' `&pin` types, coercions and receivers).
     pub pin: u32,
+    /// Precomputed per-crate feature bitflags (`cf::*`), avoiding per-body linear scans of `Facts::crate_features`.
+    pub crate_flags: Vec<u8>,
     /// ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), computed once per run.
     pub coerce_adts: std::sync::OnceLock<Option<Vec<u32>>>,
+}
+
+/// Per-crate feature bitflags precomputed on [`Lang::crate_flags`].
+pub mod cf {
+    pub const PIN_ERGONOMICS: u8 = 1 << 0;
+    pub const ARBITRARY_SELF_TYPES: u8 = 1 << 1;
+    pub const REF_PAT_2024: u8 = 1 << 2;
+    pub const TRAIT_ALIAS: u8 = 1 << 3;
 }
 
 impl Lang {
@@ -97,6 +107,25 @@ impl Lang {
             item("core::ops::bit::BitXor", "Output"),
             item("core::ops::bit::BitOr", "Output"),
         ];
+        let crate_flags: Vec<u8> = f
+            .crate_features
+            .iter()
+            .map(|feats| {
+                let mut fl = 0u8;
+                for x in feats {
+                    match x.as_str() {
+                        "pin_ergonomics" => fl |= cf::PIN_ERGONOMICS,
+                        "arbitrary_self_types" | "arbitrary_self_types_pointers" => fl |= cf::ARBITRARY_SELF_TYPES,
+                        "ref_pat_eat_one_layer_2024" | "ref_pat_eat_one_layer_2024_structural" => {
+                            fl |= cf::REF_PAT_2024
+                        }
+                        "trait_alias" => fl |= cf::TRAIT_ALIAS,
+                        _ => {}
+                    }
+                }
+                fl
+            })
+            .collect();
         Lang {
             ops,
             ops_output,
@@ -142,6 +171,7 @@ impl Lang {
             boxed: l("alloc::boxed::Box"),
             sized: l("core::marker::Sized"),
             pin: l("core::pin::Pin"),
+            crate_flags,
             coerce_adts: std::sync::OnceLock::new(),
         }
     }
@@ -267,6 +297,65 @@ pub struct BodyInfo<'w> {
     pub edition: u16,
     pub pin_ergonomics: bool,
     pub arbitrary_self_types: bool,
+    /// True if any node in the body is a closure or `async`/`gen` block (`coroutine::is_closure_like`).
+    pub has_closure_like: bool,
+}
+
+/// Reusable scratch buffers used during `Chk::new_with_scratch` and `Chk::typed_with_verdicts` (pooled in [`ChkScratch`]).
+#[derive(Default)]
+pub(crate) struct ChkTmp {
+    pub(crate) extras: Vec<u32>,
+    pub(crate) bound_traits: Vec<u32>,
+    pub(crate) sig_list: Vec<u32>,
+    pub(crate) vr_memo: Vec<u32>,
+    pub(crate) vr_path: Vec<u32>,
+    pub(crate) cc_has: Vec<bool>,
+    pub(crate) cc_kids: Vec<u32>,
+    pub(crate) cc_map: FxMap<u32, (u32, u32)>,
+    pub(crate) cc_memo: FxMap<u32, u32>,
+}
+
+/// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating
+/// per-chunk heap allocations and frees of `Chk`'s dense arrays, union-find tables, and hash maps.
+#[derive(Default)]
+pub struct ChkScratch {
+    pub(crate) inf: Infer,
+    pub(crate) ty: Vec<u32>,
+    pub(crate) pexp: Vec<u32>,
+    pub(crate) bm: Vec<u8>,
+    pub(crate) pend: Vec<Pending>,
+    pub(crate) alive: Vec<u32>,
+    pub(crate) by_body: Vec<Vec<u32>>,
+    pub(crate) pend_org: Vec<u32>,
+    pub(crate) callee: FxMap<u32, Callee>,
+    pub(crate) adj: FxMap<u32, Vec<Adj>>,
+    pub(crate) target: Vec<u32>,
+    pub(crate) has_break: Vec<bool>,
+    pub(crate) const_vars: Vec<u32>,
+    pub(crate) closure_count: FxMap<u32, u32>,
+    pub(crate) closure_path: FxMap<u32, String>,
+    pub(crate) closure_g: FxMap<u32, u32>,
+    pub(crate) closure_ret: FxMap<u32, u32>,
+    pub(crate) async_ret: FxMap<u32, u32>,
+    pub(crate) closures: Vec<(u32, String)>,
+    pub(crate) tail_coerce: Vec<bool>,
+    pub(crate) ref_expect: FxMap<u32, ()>,
+    pub(crate) padj: FxMap<u32, u32>,
+    pub(crate) pover: FxMap<u32, u32>,
+    pub(crate) pmut: FxMap<u32, ()>,
+    pub(crate) cl_info: FxMap<u32, crate::capture::ClosureInfo>,
+    pub(crate) cap_copy: FxMap<(u32, u32), bool>,
+    pub(crate) cl_expected: FxMap<u32, u8>,
+    pub(crate) coro: FxMap<u32, crate::coroutine::CoroCk>,
+    pub(crate) cl_upvars: FxMap<u32, bool>,
+    pub(crate) never_to: FxMap<u32, u32>,
+    pub(crate) diverging: Vec<(u32, u32)>,
+    pub(crate) never_scrut: FxMap<u32, u32>,
+    pub(crate) coerce_to: FxMap<u32, u32>,
+    pub(crate) expect_at: FxMap<u32, (u32, bool)>,
+    pub(crate) opaque_vars: Vec<u32>,
+    pub(crate) errs: Vec<crate::errors::RawErr>,
+    pub(crate) tmp: ChkTmp,
 }
 
 pub struct Chk<'w> {
@@ -371,6 +460,8 @@ pub struct Chk<'w> {
     pub ents0: u32,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
+    /// Reusable per-worker scratch buffers for setup & typed export.
+    pub(crate) scratch_tmp: ChkTmp,
 }
 
 impl<'w> Chk<'w> {
@@ -427,6 +518,10 @@ impl<'w> Chk<'w> {
     }
     pub fn list(&self, l: u32) -> Vec<u32> {
         self.s.tcx.list(l).to_vec()
+    }
+    #[inline]
+    pub fn list_ref(&self, l: u32) -> &[u32] {
+        self.s.tcx.list(l)
     }
     /// Sets the solver's active crate to body `bi`'s crate so downstream trait impls do not leak into upstream crates.
     #[inline]

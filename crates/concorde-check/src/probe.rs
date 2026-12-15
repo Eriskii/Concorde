@@ -88,8 +88,12 @@ impl Chk<'_> {
         if !unify_args(&self.s.tcx, &[input0], &canon, &mut st, false) {
             return None;
         }
-        let pb = st.pbind.clone();
-        Some(pb.into_iter().map(|t| if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) }).collect())
+        for t in &mut st.pbind {
+            if *t != UNSET {
+                *t = self.s.tcx.uncanon(*t, &vars);
+            }
+        }
+        Some(st.pbind)
     }
 
     /// `Pin<&T>` for a `Pin<&mut T>` (pin_ergonomics' reborrow of a pinned receiver, rustc's `ReborrowPin`).
@@ -99,7 +103,8 @@ impl Chk<'_> {
         if e[0] != tk::ADT || e[1] != self.lang.pin {
             return None;
         }
-        let r = self.shallow(*self.list(e[2]).first()?);
+        let first = *self.list_ref(e[2]).first()?;
+        let r = self.shallow(first);
         if self.kind(r) != tk::REF_MUT {
             return None;
         }
@@ -143,22 +148,38 @@ impl Chk<'_> {
     /// `trait_applicable` with whether the evaluation proved it (`Some(true)`) or found it only ambiguous.
     fn trait_applies(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Option<bool> {
         let ng = self.w.gen_total[tr as usize] as usize;
-        let mut args = vec![];
-        for i in 0..ng {
-            let t = pbind.get(i).copied().unwrap_or(UNSET);
-            // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable: a type
-            // variable there matched no impl.
-            args.push(match t {
-                UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
-                UNSET => self.fresh(),
-                _ => t,
-            });
-        }
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
-        self.use_eval = true;
-        let ans = self.solve_trait_ans(bi, tr, &args, false);
-        let st = ans.status;
-        self.use_eval = false;
+        let st = if ng <= 8 {
+            let mut args = [0u32; 8];
+            for i in 0..ng {
+                let t = pbind.get(i).copied().unwrap_or(UNSET);
+                // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable: a type
+                // variable there matched no impl.
+                args[i] = match t {
+                    UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
+                    UNSET => self.fresh(),
+                    _ => t,
+                };
+            }
+            self.use_eval = true;
+            let ans = self.solve_trait_ans(bi, tr, &args[..ng], false);
+            self.use_eval = false;
+            ans.status
+        } else {
+            let mut args = Vec::with_capacity(ng);
+            for i in 0..ng {
+                let t = pbind.get(i).copied().unwrap_or(UNSET);
+                args.push(match t {
+                    UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
+                    UNSET => self.fresh(),
+                    _ => t,
+                });
+            }
+            self.use_eval = true;
+            let ans = self.solve_trait_ans(bi, tr, &args, false);
+            self.use_eval = false;
+            ans.status
+        };
         match st {
             Status::Ok => Some(true),
             Status::Ambig => Some(false),
@@ -537,7 +558,7 @@ impl Chk<'_> {
         if self.kind(t) != tk::ADT || self.ent(t)[1] != self.lang.boxed {
             return false;
         }
-        let Some(&inner) = self.list(self.ent(t)[2]).first() else { return false };
+        let Some(&inner) = self.list_ref(self.ent(t)[2]).first() else { return false };
         let inner = self.shallow(inner);
         self.kind(inner) == tk::SLICE
     }

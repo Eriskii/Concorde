@@ -16,7 +16,7 @@
 //! been checked with the table, so the results and the interner are those of building the table first.
 
 use crate::ast::Body;
-use crate::cx::Lang;
+use crate::cx::{ChkScratch, Lang};
 use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks_by_krate_budgeted};
 use crate::facts::Facts;
 use crate::merge::{Base, Import, ImportState, Map};
@@ -70,7 +70,7 @@ pub struct Shared {
 impl Shared {
     fn with_capacity(n: usize) -> Shared {
         let mut s = Shared { ordered: Vec::with_capacity(n), ..Default::default() };
-        s.by_def.reserve(n);
+        s.by_def.reserve(n + n / 4);
         s
     }
 
@@ -253,6 +253,7 @@ impl Finish<'_> {
 struct Imports {
     dst: Tcx,
     imp: ImportState,
+    imp_stack: Vec<u32>,
     /// The next chunk to import.
     next: usize,
     verdicts: Vec<Verdict>,
@@ -328,7 +329,7 @@ impl ImportCx<'_, '_> {
         let t = Instant::now();
         let lo = self.ranges[c].start;
         let mut job = Job { c, parts: Vec::with_capacity(parts.len()) };
-        let mut imp = Import::resume(&mut st.dst, st.imp);
+        let mut imp = Import::resume_with_stack(&mut st.dst, st.imp, std::mem::take(&mut st.imp_stack));
         for p in parts {
             let m = imp.chunk(&p.delta);
             for (&k, v) in p.idx.iter().zip(p.verdicts) {
@@ -336,7 +337,7 @@ impl ImportCx<'_, '_> {
             }
             job.parts.push((m, p.idx, p.typed, p.body_later));
         }
-        st.imp = imp.state();
+        (st.imp, st.imp_stack) = imp.into_parts();
         self.fin.push(job);
         st.ms += t.elapsed().as_secs_f64() * 1e3;
         if c == self.ranges.len() / 2 {
@@ -582,6 +583,7 @@ pub fn run_typed_shared<'w>(
     // Only genuine mega-bodies (`>= 2048` nodes) enter `heavy`, preventing `Solver::set_krate` cache wipes across
     // normal `std` bodies: `>= 4096` mega-giants go first by size DESC, then `2048..4096` grouped by `krate` ASC.
     let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
+    let gpu_on = crate::gpu2::co_check::enabled() && n_chunks >= 4;
     let mut gpu_suitable = vec![false; n_chunks];
     for (c, r) in ranges.iter().enumerate() {
         let slice = &bodies[r.clone()];
@@ -597,7 +599,7 @@ pub fn run_typed_shared<'w>(
         if max_body >= 2048 {
             let kr = f.krate.get(slice[0].def as usize).copied().unwrap_or(u32::MAX);
             heavy_scored.push((total_nodes >= 4096, kr, total_nodes, c));
-        } else {
+        } else if gpu_on {
             gpu_suitable[c] = max_body < 256 && crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
         }
     }
@@ -643,6 +645,7 @@ pub fn run_typed_shared<'w>(
     // The workers' solvers (their interner copies and caches: tens of MB each), freed on a thread of their own after
     // the check rather than by the workers on their way out, which the check's end waited for (about 0.8 ms).
     let graves: Mutex<Vec<concorde_ty::solve_cpu::Owned>> = Mutex::new(Vec::with_capacity(2 * (threads + 1)));
+    let scratch_graves: Mutex<Vec<ChkScratch>> = Mutex::new(Vec::with_capacity(threads + 1));
     let gpu_graves: Mutex<Vec<crate::gpu2::co_check::GpuTcx>> = Mutex::new(Vec::new());
     let t0 = Instant::now();
     // When the last worker stopped checking (ns after `t0`).
@@ -652,7 +655,7 @@ pub fn run_typed_shared<'w>(
         co_check::reset_stats();
         let shared: &Tcx = tcx;
         let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
-        let use_gpu = co_check::enabled() && n_chunks >= 4 && gpu_suitable.iter().any(|&x| x);
+        let use_gpu = gpu_on && gpu_suitable.iter().any(|&x| x);
         let heavy_next = AtomicUsize::new(0);
         let cpu_next = AtomicUsize::new(0);
         let gpu_next = AtomicUsize::new(n_chunks);
@@ -671,7 +674,7 @@ pub fn run_typed_shared<'w>(
             &left,
             &check_ns,
         );
-        let (graves, gpu_graves) = (&graves, &gpu_graves);
+        let (graves, scratch_graves, gpu_graves) = (&graves, &scratch_graves, &gpu_graves);
         let worker = |w_idx: usize| {
             if w_idx < threads {
                 // Only `heavy_workers` (`<= threads / 2`) drain LPT `heavy` chunks first; the rest immediately sweep
@@ -680,6 +683,8 @@ pub fn run_typed_shared<'w>(
                 let ts = Instant::now();
                 let span = concorde_cpu::trace::span("check worker");
                 let mut solver = Some(Solver::new(w, shared.clone()));
+                let mut scratch: Option<ChkScratch> = None;
+                let mut local: Vec<usize> = Vec::with_capacity(96);
                 *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                 // The interner this worker's solver started from, and the env table it reads, if any.
                 let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
@@ -717,8 +722,20 @@ pub fn run_typed_shared<'w>(
                     // SAFETY: chunk `c` was exclusively claimed via `states[c]` CAS; only this worker reads its
                     // bodies until it hands the chunk's results over below, after which finishing empties them.
                     let part: &[Body] = unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) };
-                    let local: Vec<usize> = (0..r.len()).collect();
-                    let out = check_chunk_cpu(f, w, on.0, on.1, lang, part, &mut solver, &local, panics);
+                    local.clear();
+                    local.extend(0..r.len());
+                    let out = check_chunk_cpu(
+                        f,
+                        w,
+                        on.0,
+                        on.1,
+                        lang,
+                        part,
+                        &mut solver,
+                        &mut scratch,
+                        &local,
+                        panics,
+                    );
                     drop(span);
                     slots.lock().unwrap()[c] = Some(out);
                     states[c].store(co_check::DONE, Ordering::SeqCst);
@@ -727,6 +744,9 @@ pub fn run_typed_shared<'w>(
                 }
                 if let Some(s) = solver.take() {
                     graves.lock().unwrap().push(s.into_owned());
+                }
+                if let Some(sc) = scratch.take() {
+                    scratch_graves.lock().unwrap().push(sc);
                 }
                 if left.fetch_sub(1, Ordering::AcqRel) == 1 {
                     check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -739,6 +759,7 @@ pub fn run_typed_shared<'w>(
             } else {
                 let span = concorde_cpu::trace::span("check gpu feeder");
                 let mut solver: Option<Solver> = None;
+                let mut scratch: Option<ChkScratch> = None;
                 let mut gpu_tcx = co_check::GpuTcx::new(shared);
                 let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
                 loop {
@@ -779,8 +800,17 @@ pub fn run_typed_shared<'w>(
                             (c, unsafe { std::slice::from_raw_parts(fin.bodies.0.add(r.start), r.len()) })
                         })
                         .collect();
-                    let done =
-                        co_check::check_chunks_hybrid(f, w, on, lang, &batch, &mut gpu_tcx, &mut solver, panics);
+                    let done = co_check::check_chunks_hybrid(
+                        f,
+                        w,
+                        on,
+                        lang,
+                        &batch,
+                        &mut gpu_tcx,
+                        &mut solver,
+                        &mut scratch,
+                        panics,
+                    );
                     {
                         let mut sl = slots.lock().unwrap();
                         for (c, out) in done {
@@ -792,6 +822,9 @@ pub fn run_typed_shared<'w>(
                 }
                 if let Some(s) = solver.take() {
                     graves.lock().unwrap().push(s.into_owned());
+                }
+                if let Some(sc) = scratch.take() {
+                    scratch_graves.lock().unwrap().push(sc);
                 }
                 gpu_graves.lock().unwrap().push(gpu_tcx);
                 if left.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -824,6 +857,7 @@ pub fn run_typed_shared<'w>(
             let mut st = Imports {
                 dst,
                 imp,
+                imp_stack: Vec::new(),
                 next: 0,
                 verdicts: vec![Verdict::Clean; n],
                 stats: WaveStats::default(),
@@ -853,11 +887,13 @@ pub fn run_typed_shared<'w>(
     // Every body was moved into its result or freed (only empty ones are left): what is left is dropped on a thread
     // of its own (0.3 ms for std's 54k bodies, after the check's last chunk).
     let graves = graves.into_inner().unwrap_or_else(|e| e.into_inner());
+    let scratch_graves = scratch_graves.into_inner().unwrap_or_else(|e| e.into_inner());
     let gpu_graves = gpu_graves.into_inner().unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(move || {
         concorde_cpu::Qos::Utility.set_current();
         let _span = concorde_cpu::trace::span("check: free the workers' solvers");
         drop(bodies);
+        drop(scratch_graves);
         drop(gpu_graves);
         drop(graves);
     });

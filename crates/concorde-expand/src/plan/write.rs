@@ -5,31 +5,16 @@ use super::*;
 
 /// Appends the plan's tokens to `t` (the invocation's tokens and the definition are read from the same buffer).
 pub fn write_plan(plan: &PlanOut, t: &mut Toks) {
-    let ops = &plan.ops;
-    for (n, o) in ops.iter().enumerate() {
-        let op_ = o[0] & 0xFF;
-        let first = t.len();
-        match op_ {
-            P_COPY_DEF | P_COPY_ARG => {
-                for k in 0..o[2] {
-                    let s = (o[1] + k) as usize;
-                    let c = if op_ == P_COPY_DEF { o[4] } else { t.ctx[s] };
-                    t.push(t.kind[s], t.flags[s], t.lo[s], t.hi[s], t.aux[s], c);
-                }
-            }
-            _ => {
-                t.push((o[0] >> 8 & 255) as u8, (o[0] >> 16 & 255) as u8, o[1], o[2], o[3], o[4]);
-            }
-        }
-        let cont = o[0] & PF_CONT != 0 && n + 1 < ops.len();
-        if !cont && t.len() > first {
-            let last = t.len() - 1;
-            t.flags[last] &= !F_JOINT;
-        }
-        if o[0] & PF_ALONE != 0 && t.len() > first {
-            let last = t.len() - 1;
-            t.flags[last] |= F_ALONE;
-        }
+    let n = plan.n_tok as usize;
+    if n == 0 {
+        return;
+    }
+    let base = t.len();
+    let cols = Cols::spare(t, n);
+    // SAFETY: `cols` owns `base..base + n` (reserved spare capacity) and `write_plan_raw` reads only `< base`.
+    unsafe {
+        write_plan_raw(&plan.ops, t, &cols, 0);
+        t.set_len(base + n);
     }
 }
 

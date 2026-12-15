@@ -571,18 +571,23 @@ impl Expander {
         let cols: Cols = Cols::spare(&mut self.toks, end - base);
         let (src, list) = (&self.toks, &*placed);
         // Waking the pool costs tens of microseconds: small rounds are written here.
+        const FLUSH_BLOCK: usize = 16;
+        let n_blocks = list.len().div_ceil(FLUSH_BLOCK);
         let weight = if end - base >= FLUSH_PAR_TOKENS { list.len() } else { 0 };
-        self.par_each(list.len(), weight, |j| {
-            let (at, w) = &list[j];
-            // SAFETY: output `j` owns `at..` its size of the spare range (the places come from a running sum of the
-            // sizes, ending at `end`); the copied tokens are older than `base`.
-            unsafe {
-                match w {
-                    Placed::Rules(plan, old_base, new_base) => {
-                        write_plan_raw_rebased(&plan.ops, src, &cols, at - base, *old_base, *new_base);
-                    }
-                    Placed::Builtin(p, res, old_base, new_base) => {
-                        p.write_raw_rebased(res, src, &cols, at - base, *old_base, *new_base);
+        self.par_each(n_blocks, weight, |blk| {
+            let lo_j = blk * FLUSH_BLOCK;
+            let hi_j = (lo_j + FLUSH_BLOCK).min(list.len());
+            for (at, w) in &list[lo_j..hi_j] {
+                // SAFETY: each output owns `at..` its size of the spare range (the places come from a running sum of
+                // the sizes, ending at `end`); the copied tokens are older than `base`.
+                unsafe {
+                    match w {
+                        Placed::Rules(plan, old_base, new_base) => {
+                            write_plan_raw_rebased(&plan.ops, src, &cols, at - base, *old_base, *new_base);
+                        }
+                        Placed::Builtin(p, res, old_base, new_base) => {
+                            p.write_raw_rebased(res, src, &cols, at - base, *old_base, *new_base);
+                        }
                     }
                 }
             }

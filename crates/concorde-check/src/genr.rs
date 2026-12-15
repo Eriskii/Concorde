@@ -16,10 +16,11 @@ impl Chk<'_> {
     }
 
     pub fn gen_all(&mut self) {
-        // Pass 0: classes of literal variables, enclosing targets, break flags.
+        // Pass 0: classes of literal variables, enclosing targets, break flags, and closure-like presence.
         for bi in 0..self.bodies.len() {
             let b = self.bodies[bi];
             let base = self.bi[bi].base;
+            let mut has_cl = false;
             self.inf.set_body(bi as u32);
             for n in 0..b.len() as u32 {
                 let g = base + n;
@@ -36,17 +37,13 @@ impl Chk<'_> {
                 if is_pat_kind(kd) || kd == k::SELF_PARAM {
                     self.pexp[g as usize] = self.fresh();
                     self.bm[g as usize] = 255;
-                }
-            }
-            for n in 0..b.len() as u32 {
-                let kd = b.kind[n as usize];
-                if matches!(
-                    kd,
-                    k::E_BREAK | k::E_CONTINUE | k::E_CLOSURE | k::E_LOOP | k::E_WHILE | k::E_FOR | k::E_BLOCK
-                ) {
+                } else if matches!(kd, k::E_BREAK | k::E_CONTINUE) {
                     self.find_targets(bi, n);
+                } else if !has_cl && crate::coroutine::is_closure_like(b, n) {
+                    has_cl = true;
                 }
             }
+            self.bi[bi].has_closure_like = has_cl;
         }
         for bi in 0..self.bodies.len() {
             self.inf.set_body(bi as u32);
@@ -98,13 +95,12 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         // Parameters and the body block.
-        let params = self.bi[bi].params.clone();
         let mut pi = 0;
         if let Some(ps) = b.first_of(0, k::PARAMS) {
-            for c in b.children(ps).collect::<Vec<_>>() {
+            for c in b.children(ps) {
                 // A C-variadic definition's `args: ...` (past the signature's inputs) is a `VaList`.
-                let pt = match params.get(pi) {
-                    Some(&t) => t,
+                let pt = match self.bi[bi].params.get(pi).copied() {
+                    Some(t) => t,
                     None if self.sig_hdr(b.def) & concorde_ty::consts::fnh::VARIADIC != 0 => {
                         match self.f.def("core::ffi::va_list::VaList") {
                             Some(d) => self.s.tcx.adt(d, &[]),

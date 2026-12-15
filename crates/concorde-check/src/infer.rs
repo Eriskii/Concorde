@@ -71,6 +71,12 @@ pub struct Infer {
     pub step_budget: u64,
 }
 
+impl Default for Infer {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl Infer {
     pub fn new(n_vars: usize) -> Infer {
         Infer {
@@ -94,6 +100,33 @@ impl Infer {
             st: InferStats::default(),
             step_budget: 50_000_000,
         }
+    }
+
+    /// Resets all state for a new wave of `n_vars` nodes while keeping every `Vec`'s allocated capacity.
+    pub fn reset(&mut self, n_vars: usize) {
+        self.ivar.clear();
+        self.ivar.resize(n_vars, UNSET);
+        self.class.clear();
+        self.class.resize(n_vars, CLASS_ANY);
+        self.eqs.clear();
+        self.eq_body.clear();
+        self.eq_count.clear();
+        self.cur_body = UNSET;
+        self.own_drains = 0;
+        self.kids.0.clear();
+        self.kids.1.clear();
+        self.own_q.0.clear();
+        self.own_q.1.clear();
+        self.occ.clear();
+        self.deferred.clear();
+        self.deferred_org.clear();
+        self.eq_org.clear();
+        self.cur_node = UNSET;
+        self.step_org = UNSET;
+        self.fails.clear();
+        self.gaps.clear();
+        self.st = InferStats::default();
+        self.step_budget = 50_000_000;
     }
 
     pub fn fresh_var(&mut self, class: u8) -> u32 {

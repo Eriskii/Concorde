@@ -112,8 +112,16 @@ struct Completer {
 }
 
 impl Completer {
-    fn new(lo: u32) -> Completer {
-        Completer { map: FxMap::default(), memo: FxMap::default(), lo, has: vec![], kids: vec![] }
+    fn from_scratch(
+        lo: u32,
+        map: FxMap<u32, (u32, u32)>,
+        memo: FxMap<u32, u32>,
+        mut has: Vec<bool>,
+        mut kids: Vec<u32>,
+    ) -> Completer {
+        has.clear();
+        kids.clear();
+        Completer { map, memo, lo, has, kids }
     }
 
     /// Whether `t` (a type) is or holds a closure type of a def in `map`. Valid while `map` does not change.
@@ -162,8 +170,11 @@ impl VarRes {
     /// memo would follow them all).
     const MAX_CHAIN: usize = 1024;
 
-    fn new(n_vars: usize) -> VarRes {
-        VarRes { memo: vec![UNSET; n_vars], path: vec![] }
+    fn from_scratch(n_vars: usize, mut memo: Vec<u32>, mut path: Vec<u32>) -> VarRes {
+        memo.clear();
+        memo.resize(n_vars, UNSET);
+        path.clear();
+        VarRes { memo, path }
     }
 
     /// `tcx.resolve_all(t, ivar)`.
@@ -220,87 +231,105 @@ impl Chk<'_> {
     /// `typed_with`, and each result's verdict (`exec::verdict`), decided while the node types are made.
     pub fn typed_with_verdicts(&mut self, clone_bodies: bool) -> (Vec<TypedBody>, Vec<Verdict>) {
         // Closure upvar tuples, inner closures first.
-        let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
-        gs.sort_by_key(|&g| {
-            let bi = self.body_of(g);
-            let n = g - self.bi[bi].base;
-            (bi, n + self.bodies[bi].size[n as usize], std::cmp::Reverse(n))
-        });
-        let mut map: FxMap<u32, (u32, u32)> = FxMap::default();
-        let mut memo: FxMap<u32, u32> = FxMap::default();
+        let mut map = std::mem::take(&mut self.scratch_tmp.cc_map);
+        let mut memo = std::mem::take(&mut self.scratch_tmp.cc_memo);
+        map.clear();
+        memo.clear();
+        let mut gs: Vec<u32> = Vec::new();
         let mut cl_caps: FxMap<u32, Vec<CapT>> = FxMap::default();
         let mut cl_def: FxMap<u32, u32> = FxMap::default();
-        for &g in &gs {
-            let bi = self.body_of(g);
-            let info = self.cl_info[&g].clone();
-            let Some(def) = self.closures.iter().find(|c| self.closure_g.get(&c.0) == Some(&g)).map(|c| c.0) else {
-                continue;
-            };
-            let mut caps = vec![];
-            let mut fields = vec![];
-            for c in &info.caps {
-                let pt = {
-                    let r = self.resolve(c.place.ty());
-                    self.norm_now(bi, r)
+        if !self.cl_info.is_empty() {
+            gs.extend(self.cl_info.keys().copied());
+            gs.sort_by_key(|&g| {
+                let bi = self.body_of(g);
+                let n = g - self.bi[bi].base;
+                (bi, n + self.bodies[bi].size[n as usize], std::cmp::Reverse(n))
+            });
+            for &g in &gs {
+                let bi = self.body_of(g);
+                let info = self.cl_info[&g].clone();
+                let Some(def) = self.closures.iter().find(|c| self.closure_g.get(&c.0) == Some(&g)).map(|c| c.0)
+                else {
+                    continue;
                 };
-                let pt = complete_closures(&mut self.s.tcx, pt, &map, &mut memo);
-                let ft = match c.kind {
-                    VALUE => pt,
-                    MUT | UNIQUE => self.ref_(pt, true),
-                    _ => self.ref_(pt, false),
-                };
-                fields.push(ft);
-                caps.push(CapT {
-                    var: c.place.var,
-                    projs: c.place.projs.iter().map(|p| p.k).collect(),
-                    kind: c.kind,
-                    place_ty: pt,
-                    field_ty: ft,
-                });
-            }
-            let ups = self.s.tcx.tuple(&fields);
-            // A coroutine keeps its marker (`coroutine.rs`), with the yield type resolved.
-            let kind_arg = match self.coro.get(&g).copied() {
-                Some(c) => {
-                    let y = self.resolve(c.yield_);
-                    let y = self.norm_now(bi, y);
-                    let y = complete_closures(&mut self.s.tcx, y, &map, &mut memo);
-                    c.marker(&mut self.s.tcx, y)
+                let mut caps = Vec::with_capacity(info.caps.len());
+                let mut fields = Vec::with_capacity(info.caps.len());
+                for c in &info.caps {
+                    let pt = {
+                        let r = self.resolve(c.place.ty());
+                        self.norm_now(bi, r)
+                    };
+                    let pt = complete_closures(&mut self.s.tcx, pt, &map, &mut memo);
+                    let ft = match c.kind {
+                        VALUE => pt,
+                        MUT | UNIQUE => self.ref_(pt, true),
+                        _ => self.ref_(pt, false),
+                    };
+                    fields.push(ft);
+                    caps.push(CapT {
+                        var: c.place.var,
+                        projs: c.place.projs.iter().map(|p| p.k).collect(),
+                        kind: c.kind,
+                        place_ty: pt,
+                        field_ty: ft,
+                    });
                 }
-                None => ty::INT0 + info.kind as u32,
-            };
-            map.insert(def, (kind_arg, ups));
-            cl_caps.insert(g, caps);
-            cl_def.insert(g, def);
+                let ups = self.s.tcx.tuple(&fields);
+                // A coroutine keeps its marker (`coroutine.rs`), with the yield type resolved.
+                let kind_arg = match self.coro.get(&g).copied() {
+                    Some(c) => {
+                        let y = self.resolve(c.yield_);
+                        let y = self.norm_now(bi, y);
+                        let y = complete_closures(&mut self.s.tcx, y, &map, &mut memo);
+                        c.marker(&mut self.s.tcx, y)
+                    }
+                    None => ty::INT0 + info.kind as u32,
+                };
+                map.insert(def, (kind_arg, ups));
+                cl_caps.insert(g, caps);
+                cl_def.insert(g, def);
+            }
         }
         // From here on the map is complete: types that hold none of its closures are skipped.
-        let mut cc = Completer { map, memo, ..Completer::new(self.ents0) };
-        let mut vr = VarRes::new(self.inf.ivar.len());
-        let mut out = vec![];
-        let mut verdicts = Vec::with_capacity(self.bodies.len());
+        let cc_has = std::mem::take(&mut self.scratch_tmp.cc_has);
+        let cc_kids = std::mem::take(&mut self.scratch_tmp.cc_kids);
+        let mut cc = Completer::from_scratch(self.ents0, map, memo, cc_has, cc_kids);
+        let vr_memo = std::mem::take(&mut self.scratch_tmp.vr_memo);
+        let vr_path = std::mem::take(&mut self.scratch_tmp.vr_path);
+        let mut vr = VarRes::from_scratch(self.inf.ivar.len(), vr_memo, vr_path);
+        let n_bodies = self.bodies.len();
+        let mut out = Vec::with_capacity(n_bodies);
+        let mut verdicts = Vec::with_capacity(n_bodies);
         // The type errors by body, printed (in the order they were found).
-        let mut errs: Vec<Vec<TypeErr>> = vec![vec![]; self.bodies.len()];
-        // Bodies whose types meet a construct the header lowering left unsupported (a mismatch with such a side once
-        // resolved and normalized, a node of such a type), or made by fn delegation: their errors are lenient (rule
-        // 500).
-        let mut gap: Vec<bool> = (0..self.bodies.len()).map(|bi| self.f.deleg.contains_key(&self.bi[bi].def)).collect();
-        for e in std::mem::take(&mut self.errs) {
-            let msg = self.err_msg(&e);
-            let bi = e.body as usize;
-            // (Also any error whose printed types hold one: `{unsupported:impl-trait}: Copy` of a nested `impl
-            // Trait` argument.)
-            if msg.contains("{unsupported:")
-                || (e.kind & !ek::LENIENT == ek::MISMATCH
-                    && (self.unsupported_side(bi, e.a) || self.unsupported_side(bi, e.b)))
-            {
-                gap[bi] = true;
+        let (mut errs_by_body, gap_by_body) = if self.errs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut errs: Vec<Vec<TypeErr>> = vec![vec![]; n_bodies];
+            // Bodies whose types meet a construct the header lowering left unsupported (a mismatch with such a side
+            // once resolved and normalized, a node of such a type), or made by fn delegation: their errors are lenient
+            // (rule 500).
+            let mut gap: Vec<bool> = (0..n_bodies).map(|bi| self.f.deleg.contains_key(&self.bi[bi].def)).collect();
+            let mut raw_errs = std::mem::take(&mut self.errs);
+            for e in raw_errs.drain(..) {
+                let msg = self.err_msg(&e);
+                let bi = e.body as usize;
+                // (Also any error whose printed types hold one: `{unsupported:impl-trait}: Copy` of a nested `impl
+                // Trait` argument.)
+                if msg.contains("{unsupported:")
+                    || (e.kind & !ek::LENIENT == ek::MISMATCH
+                        && (self.unsupported_side(bi, e.a) || self.unsupported_side(bi, e.b)))
+                {
+                    gap[bi] = true;
+                }
+                let node = if e.node == UNSET { UNSET } else { e.node - self.bi[bi].base };
+                errs[bi].push(TypeErr { kind: e.kind, node, msg });
             }
-            let node = if e.node == UNSET { UNSET } else { e.node - self.bi[bi].base };
-            errs[bi].push(TypeErr { kind: e.kind, node, msg });
-        }
-        let mut errs = errs.into_iter();
-        let mut gaps = gap.into_iter();
-        for bi in 0..self.bodies.len() {
+            self.errs = raw_errs;
+            (errs, gap)
+        };
+        let has_never_to = !self.never_to.is_empty();
+        let has_deleg = !self.f.deleg.is_empty();
+        for bi in 0..n_bodies {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
             let body = if clone_bodies { self.bodies[bi].clone() } else { Default::default() };
@@ -317,9 +346,11 @@ impl Chk<'_> {
             let (mut err, mut left) = (None, None);
             for l in 0..len {
                 let g = base + l;
-                if self.ty[g] != UNSET {
-                    let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.ty[g]);
-                    if self.kind(t) == tk::NEVER
+                let ty_g = self.ty[g];
+                if ty_g != UNSET {
+                    let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, ty_g);
+                    if has_never_to
+                        && self.kind(t) == tk::NEVER
                         && let Some(&to) = self.never_to.get(&(g as u32))
                     {
                         let r = self.resolve(to);
@@ -342,8 +373,9 @@ impl Chk<'_> {
                         }
                     }
                 }
-                if self.pexp[g] != UNSET {
-                    let t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.pexp[g]);
+                let pexp_g = self.pexp[g];
+                if pexp_g != UNSET {
+                    let t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, pexp_g);
                     let t = self.norm_now(bi, t);
                     tb.pexp[l] = cc.complete(&mut self.s.tcx, t);
                 }
@@ -357,8 +389,17 @@ impl Chk<'_> {
             let rr = self.resolve(self.bi[bi].ret);
             let rr = self.norm_now(bi, rr);
             tb.ret = cc.complete(&mut self.s.tcx, rr);
-            let mut found = errs.next().unwrap_or_default();
-            let gap = gaps.next().unwrap_or(false);
+            let mut found = if errs_by_body.is_empty() { Vec::new() } else { std::mem::take(&mut errs_by_body[bi]) };
+            if found.is_empty() && tb.unsupported.is_none() && err.is_none() && left.is_none() {
+                verdicts.push(Verdict::Clean);
+                out.push(tb);
+                continue;
+            }
+            let gap = if !gap_by_body.is_empty() {
+                gap_by_body[bi]
+            } else {
+                has_deleg && self.f.deleg.contains_key(&self.bi[bi].def)
+            };
             let off = !crate::errors::strict_all()
                 && (gap || err.is_some_and(|l| crate::errors::unsupported_leaf(&self.s.tcx, tb.ty[l])));
             if off {
@@ -392,41 +433,61 @@ impl Chk<'_> {
             }
             out.push(tb);
         }
-        // The maps are moved into the results (the checker is dropped after this), in the order they iterate in.
-        for (g, c) in std::mem::take(&mut self.callee) {
-            let bi = self.body_of(g);
-            let mut args = c.args;
-            for a in args.iter_mut() {
-                let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, *a);
+        // The maps are drained into the results (preserving bucket capacity for `ChkScratch`), in the order they iterate in.
+        if !self.callee.is_empty() {
+            let mut callee = std::mem::take(&mut self.callee);
+            for (g, c) in callee.drain() {
+                let bi = self.body_of(g);
+                let mut args = c.args;
+                for a in args.iter_mut() {
+                    let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, *a);
+                    let r = self.norm_now(bi, r);
+                    *a = cc.complete(&mut self.s.tcx, r);
+                }
+                let l = g - self.bi[bi].base;
+                out[bi].callee.insert(l, (c.def, args));
+            }
+            self.callee = callee;
+        }
+        if !self.adj.is_empty() {
+            let mut adj = std::mem::take(&mut self.adj);
+            for (g, a) in adj.drain() {
+                let bi = self.body_of(g);
+                out[bi].adj.insert(g - self.bi[bi].base, a);
+            }
+            self.adj = adj;
+        }
+        if !self.coerce_to.is_empty() {
+            let mut coerce_to = std::mem::take(&mut self.coerce_to);
+            for (g, t) in coerce_to.drain() {
+                let bi = self.body_of(g);
+                let l = g - self.bi[bi].base;
+                if !out[bi].adj.contains_key(&l) {
+                    continue;
+                }
+                let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
                 let r = self.norm_now(bi, r);
-                *a = cc.complete(&mut self.s.tcx, r);
+                let r = cc.complete(&mut self.s.tcx, r);
+                out[bi].coerce_to.insert(l, r);
             }
-            let l = g - self.bi[bi].base;
-            out[bi].callee.insert(l, (c.def, args));
+            self.coerce_to = coerce_to;
         }
-        for (g, a) in std::mem::take(&mut self.adj) {
-            let bi = self.body_of(g);
-            out[bi].adj.insert(g - self.bi[bi].base, a);
-        }
-        for (g, t) in std::mem::take(&mut self.coerce_to) {
-            let bi = self.body_of(g);
-            let l = g - self.bi[bi].base;
-            if !out[bi].adj.contains_key(&l) {
-                continue;
+        if !self.padj.is_empty() {
+            let mut padj = std::mem::take(&mut self.padj);
+            for (g, c) in padj.drain() {
+                let bi = self.body_of(g);
+                out[bi].padj.insert(g - self.bi[bi].base, c);
             }
-            let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
-            let r = self.norm_now(bi, r);
-            let r = cc.complete(&mut self.s.tcx, r);
-            out[bi].coerce_to.insert(l, r);
+            self.padj = padj;
         }
-        for (g, c) in std::mem::take(&mut self.padj) {
-            let bi = self.body_of(g);
-            out[bi].padj.insert(g - self.bi[bi].base, c);
-        }
-        for (g, c) in std::mem::take(&mut self.pover) {
-            let bi = self.body_of(g);
-            let m = if self.pat_has_ref_mut(bi, g) { 1 << 31 } else { 0 };
-            out[bi].pderef.insert(g - self.bi[bi].base, c | m);
+        if !self.pover.is_empty() {
+            let mut pover = std::mem::take(&mut self.pover);
+            for (g, c) in pover.drain() {
+                let bi = self.body_of(g);
+                let m = if self.pat_has_ref_mut(bi, g) { 1 << 31 } else { 0 };
+                out[bi].pderef.insert(g - self.bi[bi].base, c | m);
+            }
+            self.pover = pover;
         }
         for &g in &gs {
             let Some(&def) = cl_def.get(&g) else { continue };
@@ -436,8 +497,8 @@ impl Chk<'_> {
             let info = &self.cl_info[&g];
             let (params, ret) = {
                 let e = self.s.tcx.ent(ct);
-                let a = self.s.tcx.list(e[2]).to_vec();
-                let sig = self.s.tcx.list(self.s.tcx.ent(a[a.len() - 2])[1]).to_vec();
+                let a = self.s.tcx.list(e[2]);
+                let sig = self.s.tcx.list(self.s.tcx.ent(a[a.len() - 2])[1]);
                 (sig[1..sig.len() - 1].to_vec(), sig[sig.len() - 1])
             };
             let kind = info.kind;
@@ -451,6 +512,12 @@ impl Chk<'_> {
                 ret,
             });
         }
+        self.scratch_tmp.vr_memo = vr.memo;
+        self.scratch_tmp.vr_path = vr.path;
+        self.scratch_tmp.cc_map = cc.map;
+        self.scratch_tmp.cc_memo = cc.memo;
+        self.scratch_tmp.cc_has = cc.has;
+        self.scratch_tmp.cc_kids = cc.kids;
         (out, verdicts)
     }
 }

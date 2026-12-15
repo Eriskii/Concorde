@@ -20,7 +20,7 @@ pub use pack::pack_body;
 pub(crate) use ty::is_chunk_gpu_suitable;
 
 use crate::ast::Body;
-use crate::cx::{Chk, Lang};
+use crate::cx::{Chk, ChkScratch, Lang};
 use crate::exec::{ChunkOut, Part, Verdict, check_chunk_cpu, panicked, verdict};
 use crate::facts::Facts;
 use crate::gpu::punify::{self, PCaps};
@@ -228,6 +228,7 @@ pub(crate) fn check_chunks_hybrid<'w>(
     batch: &[(usize, &'w [Body])],
     gpu_state: &mut GpuTcx,
     solver: &mut Option<Solver<'w>>,
+    scratch: &mut Option<ChkScratch>,
     panics: &AtomicUsize,
 ) -> Vec<(usize, ChunkOut)> {
     let base = Base::of(on.0);
@@ -272,7 +273,7 @@ pub(crate) fn check_chunks_hybrid<'w>(
             slots.into_iter().map(|s| s.and_then(|i| gpu_done[i].take())).collect();
         let cpu_idx: Vec<usize> = (0..part.len()).filter(|&k| gpu_bodies[k].is_none()).collect();
         if cpu_idx.len() == part.len() {
-            let chunk_out = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, &cpu_idx, panics);
+            let chunk_out = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, scratch, &cpu_idx, panics);
             out.push((c, chunk_out));
             continue;
         }
@@ -314,6 +315,7 @@ pub(crate) fn check_chunks_hybrid<'w>(
             &gpu_state.tcx,
             base,
             solver,
+            scratch,
             panics,
         );
         out.push((c, chunk_out));
@@ -333,6 +335,7 @@ fn finish_mixed_chunk<'w>(
     gpu_tcx: &Tcx,
     base: Base,
     solver: &mut Option<Solver<'w>>,
+    scratch: &mut Option<ChkScratch>,
     panics: &AtomicUsize,
 ) -> ChunkOut {
     let closure_min = w.defs.len() as u32;
@@ -347,8 +350,9 @@ fn finish_mixed_chunk<'w>(
         Some(t) => Solver::with_envs(w, on.0.clone(), t),
         None => Solver::new(w, on.0.clone()),
     });
+    let sc = scratch.take().unwrap_or_default();
     let bulk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = Chk::new(f, w, s, lang, refs);
+        let mut chk = Chk::new_with_scratch(f, w, s, lang, refs, sc);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         if cfg!(debug_assertions) {
@@ -357,12 +361,14 @@ fn finish_mixed_chunk<'w>(
             }
         }
         let st = chk.stats.clone();
-        (typed, verdicts, st, chk.into_solver())
+        let (s, sc) = chk.into_parts();
+        (typed, verdicts, st, s, sc)
     }));
 
     let mut parts: Vec<Part> = Vec::new();
     match bulk {
-        Ok((cpu_typed, cpu_verdicts, st, s)) => {
+        Ok((cpu_typed, cpu_verdicts, st, s, sc)) => {
+            *scratch = Some(sc);
             stats.merge(&st);
             let mut cpu_slot: Vec<Option<(TypedBody, Verdict)>> = (0..part.len()).map(|_| None).collect();
             for ((&k, tb), v) in cpu_idx.iter().zip(cpu_typed).zip(cpu_verdicts) {
@@ -413,7 +419,7 @@ fn finish_mixed_chunk<'w>(
                         body_later: true,
                     });
                 } else {
-                    let (mut ps, st) = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, &[k], panics);
+                    let (mut ps, st) = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, scratch, &[k], panics);
                     stats.merge(&st);
                     if ps.is_empty() {
                         panics.fetch_add(1, Ordering::Relaxed);

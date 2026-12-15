@@ -95,7 +95,7 @@ impl Chk<'_> {
         let e = self.ent(t);
         match e[0] {
             tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => Some(e[1]),
-            tk::ADT if e[1] == self.lang.boxed => self.list(e[2]).first().copied(),
+            tk::ADT if e[1] == self.lang.boxed => self.list_ref(e[2]).first().copied(),
             _ => None,
         }
     }
@@ -110,7 +110,7 @@ impl Chk<'_> {
         match e[0] {
             tk::TUPLE => {
                 let i = idx?;
-                let ty = *self.list(e[1]).get(i)?;
+                let ty = *self.list_ref(e[1]).get(i)?;
                 Some((i as u32, ty))
             }
             tk::ADT => {

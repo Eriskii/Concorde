@@ -3,7 +3,7 @@
 //! results; `run_typed` gives `TypedBody`s moved into the caller's interner (`merge`), the seam lowering reads.
 
 use crate::ast::Body;
-use crate::cx::{Chk, Lang};
+use crate::cx::{Chk, ChkScratch, Lang};
 use crate::facts::Facts;
 use crate::merge::{Base, Delta, Export};
 use crate::result::BodyResult;
@@ -116,6 +116,7 @@ pub(crate) fn chunks_by_krate_budgeted(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attempt<'w>(
     f: &'w Facts,
     w: &'w World,
@@ -123,20 +124,24 @@ fn attempt<'w>(
     lang: &'w Lang,
     bodies: &'w [Body],
     solver: &mut Option<Solver<'w>>,
+    scratch: &mut Option<ChkScratch>,
     idx: &[usize],
 ) -> Option<(Vec<BodyResult>, WaveStats)> {
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
     let s = solver.take().unwrap_or_else(|| Solver::new(w, tcx.clone()));
+    let sc = scratch.take().unwrap_or_default();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = Chk::new(f, w, s, lang, refs);
+        let mut chk = Chk::new_with_scratch(f, w, s, lang, refs, sc);
         chk.run();
         let res = chk.results();
         let st = chk.stats.clone();
-        (res, st, chk.into_solver())
+        let (s, sc) = chk.into_parts();
+        (res, st, s, sc)
     }));
     match r {
-        Ok((res, st, s)) => {
+        Ok((res, st, s, sc)) => {
             *solver = Some(s);
+            *scratch = Some(sc);
             Some((res, st))
         }
         Err(_) => None,
@@ -164,6 +169,7 @@ pub fn run(
     pool.run(&|id| {
         let ts = Instant::now();
         let mut solver = Some(Solver::new(w, tcx.clone()));
+        let mut scratch: Option<ChkScratch> = None;
         *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
         // Static assignment (worker `id` takes chunks `id, id + nw, ..`), as in `run_typed`: results must not depend
         // on which worker happened to take a chunk.
@@ -171,14 +177,14 @@ pub fn run(
             let mut done: Vec<(usize, BodyResult)> = vec![];
             let mut st = WaveStats::default();
             // A chunk that panics inside the solver is retried body by body; a body that still panics is reported.
-            match attempt(f, w, tcx, &lang, bodies, &mut solver, &cs[c]) {
+            match attempt(f, w, tcx, &lang, bodies, &mut solver, &mut scratch, &cs[c]) {
                 Some((res, s)) => {
                     done.extend(cs[c].iter().copied().zip(res));
                     st = s;
                 }
                 None => {
                     for &i in &cs[c] {
-                        match attempt(f, w, tcx, &lang, bodies, &mut solver, &[i]) {
+                        match attempt(f, w, tcx, &lang, bodies, &mut solver, &mut scratch, &[i]) {
                             Some((mut res, s)) => {
                                 done.push((i, res.remove(0)));
                                 st.merge(&s);
@@ -336,9 +342,9 @@ pub(crate) fn panicked(bodies: &[Body], i: usize) -> Part {
     }
 }
 
-/// Checks chunk `idx` on the CPU; a chunk whose solver panics is retried body by body (each with a fresh solver).
-/// `tcx` is the interner `solver` started from (fresh solvers too: with `table` as their envs computed ahead of time
-/// when given, `Solver::with_envs`).
+/// Checks chunk `idx` on the CPU (reusing per-worker [`ChkScratch`] across chunks); a chunk whose solver panics is
+/// retried body by body (each with a fresh solver). `tcx` is the interner `solver` started from (fresh solvers too:
+/// with `table` as their envs computed ahead of time when given, `Solver::with_envs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_chunk_cpu<'w>(
     f: &'w Facts,
@@ -348,15 +354,16 @@ pub(crate) fn check_chunk_cpu<'w>(
     lang: &'w Lang,
     bodies: &'w [Body],
     solver: &mut Option<Solver<'w>>,
+    scratch: &mut Option<ChkScratch>,
     idx: &[usize],
     panics: &AtomicUsize,
 ) -> ChunkOut {
-    if let Some((p, s)) = attempt_typed(f, w, tcx, table, lang, bodies, solver, idx) {
+    if let Some((p, s)) = attempt_typed(f, w, tcx, table, lang, bodies, solver, scratch, idx) {
         return (vec![p], s);
     }
     let (mut parts, mut st) = (vec![], WaveStats::default());
     for &i in idx {
-        match attempt_typed(f, w, tcx, table, lang, bodies, solver, &[i]) {
+        match attempt_typed(f, w, tcx, table, lang, bodies, solver, scratch, &[i]) {
             Some((p, s)) => {
                 parts.push(p);
                 st.merge(&s);
@@ -379,6 +386,7 @@ fn attempt_typed<'w>(
     lang: &'w Lang,
     bodies: &'w [Body],
     solver: &mut Option<Solver<'w>>,
+    scratch: &mut Option<ChkScratch>,
     idx: &[usize],
 ) -> Option<(Part, WaveStats)> {
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
@@ -386,17 +394,20 @@ fn attempt_typed<'w>(
         Some(t) => Solver::with_envs(w, tcx.clone(), t),
         None => Solver::new(w, tcx.clone()),
     });
+    let sc = scratch.take().unwrap_or_default();
     let base = Base::of(tcx);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = Chk::new(f, w, s, lang, refs);
+        let mut chk = Chk::new_with_scratch(f, w, s, lang, refs, sc);
         chk.run();
         let part = part_of(&mut chk, idx, base);
         let st = chk.stats.clone();
-        (part, st, chk.into_solver())
+        let (s, sc) = chk.into_parts();
+        (part, st, s, sc)
     }));
     match r {
-        Ok((part, st, s)) => {
+        Ok((part, st, s, sc)) => {
             *solver = Some(s);
+            *scratch = Some(sc);
             Some((part, st))
         }
         Err(_) => None,

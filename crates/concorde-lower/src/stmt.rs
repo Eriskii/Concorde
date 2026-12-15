@@ -6,7 +6,52 @@ use crate::fx::Fx;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
+use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
+use concorde_ty::solve_cpu::tcx::FxMap;
+
+const BSEARCH_MIN_KEYS: usize = 6;
+
+enum BSearchMode {
+    Int { ir_ty: u8, signed: bool },
+    Enum { enum_ty: u32, peel_ref: bool },
+}
+
+struct BSearchArm {
+    arm: u32,
+    pat: u32,
+    blk: Block,
+    has_inner: bool,
+}
+
+struct BSearchRun {
+    mode: BSearchMode,
+    run_len: usize,
+    arm_blks: Vec<BSearchArm>,
+    /// `(signed_key, raw_bits, target_block)`, strictly sorted ascending by key.
+    entries: Vec<(i64, u64, Block)>,
+}
+
+/// Pure balanced binary-search partition plan (unit-testable without `Fx`/`ModuleBuf`).
+#[cfg(test)]
+fn bsearch_partition_order(keys: &[u64]) -> Vec<u64> {
+    fn rec(s: &[u64], out: &mut Vec<u64>) {
+        if s.is_empty() {
+            return;
+        }
+        if s.len() <= 2 {
+            out.extend_from_slice(s);
+            return;
+        }
+        let mid = s.len() / 2;
+        out.push(s[mid]);
+        rec(&s[mid + 1..], out);
+        rec(&s[..mid], out);
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    rec(keys, &mut out);
+    out
+}
 
 impl Fx<'_, '_, '_> {
     pub fn stmt(&mut self, c: u32) -> R<()> {
@@ -297,7 +342,45 @@ impl Fx<'_, '_, '_> {
         }
         let end = self.b.new_block();
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
-        for arm in arms {
+        let mut i = 0usize;
+        while i < arms.len() {
+            if let Some(run) = self.collect_bsearch_run(&arms[i..], sty)? {
+                let (val, ir_ty, signed) = match run.mode {
+                    BSearchMode::Int { ir_ty, signed } => (self.ld(pl, ir_ty), ir_ty, signed),
+                    BSearchMode::Enum { enum_ty, peel_ref } => {
+                        let disp_pl = if peel_ref {
+                            let r_tl = self.tl(sty)?;
+                            let rv = self.load_v(pl, &r_tl);
+                            let (rd, rm) = self.ptr_parts(rv, sty)?;
+                            crate::fx::Pl { b: crate::fx::Base::Ptr(rd), off: 0, meta: rm }
+                        } else {
+                            pl
+                        };
+                        (self.variant_index(disp_pl, enum_ty)?, TY_I64, false)
+                    }
+                };
+                let after_run = self.b.new_block();
+                self.emit_bsearch_tree(val, ir_ty, signed, &run.entries, after_run);
+                for ba in run.arm_blks {
+                    self.b.place(ba.blk);
+                    self.match_arm_bsearch(
+                        ba.arm,
+                        ba.pat,
+                        pl,
+                        sty,
+                        origin.clone(),
+                        dst,
+                        end,
+                        after_run,
+                        ba.has_inner,
+                    )?;
+                }
+                self.b.place(after_run);
+                i += run.run_len;
+                continue;
+            }
+            let arm = arms[i];
+            i += 1;
             let ak = self.kids(arm);
             let pat = ak[0];
             // rustc runs a guard once for each alternative of an or-pattern that matches (`_ | _ if let _ = f() && g`):
@@ -329,6 +412,295 @@ impl Fx<'_, '_, '_> {
         self.b.block();
         self.b.place(end);
         Ok(self.finish_result(dst, &tl))
+    }
+
+    /// Scans a contiguous prefix of guard-free `arms` eligible for balanced `O(log2 N)` binary-search dispatch on
+    /// either a scalar integer/`char` scrutinee or a multi-variant `enum` (or `&Enum`/`&mut Enum`) discriminant.
+    fn collect_bsearch_run(&mut self, arms: &[u32], sty: u32) -> R<Option<BSearchRun>> {
+        if arms.len() < 2 {
+            return Ok(None);
+        }
+        let kd = self.cx.tkind(sty);
+        let mode = if matches!(kd, tk::INT | tk::UINT | tk::CHAR)
+            && let Some((ir_ty, signed)) = self.cx.tint(sty)
+            && matches!(ir_ty, TY_I8 | TY_I16 | TY_I32 | TY_I64)
+        {
+            BSearchMode::Int { ir_ty, signed }
+        } else if kd == tk::ADT && self.cx.w.kind(self.cx.ent(sty)[1]) == dk::ENUM {
+            let tl = self.tl(sty)?;
+            if matches!(tl.l.variants, concorde_layout::data::Variants::Multiple { .. }) {
+                BSearchMode::Enum { enum_ty: sty, peel_ref: false }
+            } else {
+                return Ok(None);
+            }
+        } else if matches!(kd, tk::REF | tk::REF_MUT)
+            && let Some(pt) = self.cx.pointee(sty)
+            && self.cx.tkind(pt) == tk::ADT
+            && self.cx.w.kind(self.cx.ent(pt)[1]) == dk::ENUM
+        {
+            let tl = self.tl(pt)?;
+            if matches!(tl.l.variants, concorde_layout::data::Variants::Multiple { .. }) {
+                BSearchMode::Enum { enum_ty: pt, peel_ref: true }
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        };
+
+        let mut seen: FxMap<u64, bool> = FxMap::default();
+        let mut raw_arms: Vec<(u32, u32, bool)> = Vec::new();
+        let mut raw_entries: Vec<(i64, u64, usize)> = Vec::new();
+        let mut arm_keys: Vec<(i64, u64)> = Vec::new();
+        let mut run_len = 0usize;
+
+        for &arm in arms {
+            if self.fl(arm) & k::F_HAS_GUARD != 0 {
+                break;
+            }
+            let pat = self.kids(arm)[0];
+            let mut top = pat;
+            let mut outer_adj = false;
+            while self.nk(top) == k::PAT_PAREN {
+                if self.tb.padj.get(&top).copied().unwrap_or(0) != 0 {
+                    outer_adj = true;
+                    break;
+                }
+                top = self.kids(top)[0];
+            }
+            if outer_adj {
+                break;
+            }
+            arm_keys.clear();
+            let has_inner = match mode {
+                BSearchMode::Int { ir_ty, signed } => {
+                    if !self.extract_int_keys(top, ir_ty, signed, &mut arm_keys) {
+                        break;
+                    }
+                    false
+                }
+                BSearchMode::Enum { peel_ref, .. } => {
+                    let Some(inner) = self.extract_enum_keys(top, peel_ref, &mut arm_keys) else {
+                        break;
+                    };
+                    inner
+                }
+            };
+            if arm_keys.is_empty() {
+                break;
+            }
+            // If any key collides with an earlier arm that had inner sub-patterns (e.g. `Some(0)` followed by
+            // `Some(x)`), stop the binary-search run right here so failing `Some(0)` falls through to `after_run`.
+            if arm_keys.iter().any(|&(_, raw)| seen.get(&raw) == Some(&true)) {
+                break;
+            }
+            let arm_idx = raw_arms.len();
+            let mut added = false;
+            for &(skey, raw) in &arm_keys {
+                if seen.contains_key(&raw) {
+                    continue;
+                }
+                seen.insert(raw, has_inner);
+                raw_entries.push((skey, raw, arm_idx));
+                added = true;
+            }
+            if added {
+                raw_arms.push((arm, pat, has_inner));
+            }
+            run_len += 1;
+        }
+
+        if raw_entries.len() < BSEARCH_MIN_KEYS {
+            return Ok(None);
+        }
+        let arm_blks: Vec<BSearchArm> = raw_arms
+            .into_iter()
+            .map(|(arm, pat, has_inner)| BSearchArm { arm, pat, blk: self.b.new_block(), has_inner })
+            .collect();
+        let mut entries: Vec<(i64, u64, Block)> =
+            raw_entries.into_iter().map(|(skey, raw, idx)| (skey, raw, arm_blks[idx].blk)).collect();
+        match mode {
+            BSearchMode::Int { signed: true, .. } => entries.sort_unstable_by_key(|e| e.0),
+            _ => entries.sort_unstable_by_key(|e| e.1),
+        }
+        Ok(Some(BSearchRun { mode, run_len, arm_blks, entries }))
+    }
+
+    fn extract_int_keys(&self, pat: u32, ir_ty: u8, signed: bool, out: &mut Vec<(i64, u64)>) -> bool {
+        use concorde_check::ast::lit;
+        if self.tb.padj.get(&pat).copied().unwrap_or(0) != 0 {
+            return false;
+        }
+        match self.nk(pat) {
+            k::PAT_PAREN => self.extract_int_keys(self.kids(pat)[0], ir_ty, signed, out),
+            k::PAT_LIT => {
+                if !matches!(self.tb.body.lit[pat as usize], lit::INT | lit::CHAR | lit::BYTE) {
+                    return false;
+                }
+                let raw = self.tb.body.litval[pat as usize];
+                if signed {
+                    let s = match ir_ty {
+                        TY_I8 => raw as i8 as i64,
+                        TY_I16 => raw as i16 as i64,
+                        TY_I32 => raw as i32 as i64,
+                        _ => raw as i64,
+                    };
+                    out.push((s, s as u64));
+                } else {
+                    let u = match ir_ty {
+                        TY_I8 => raw & 0xFF,
+                        TY_I16 => raw & 0xFFFF,
+                        TY_I32 => raw & 0xFFFF_FFFF,
+                        _ => raw,
+                    };
+                    out.push((0, u));
+                }
+                true
+            }
+            k::PAT_OR => {
+                if self.pat_binds(pat) {
+                    return false;
+                }
+                let kids = self.kids(pat);
+                if kids.is_empty() {
+                    return false;
+                }
+                kids.into_iter().all(|c| self.extract_int_keys(c, ir_ty, signed, out))
+            }
+            _ => false,
+        }
+    }
+
+    /// Extracts `(0, variant_index)` keys for an enum arm; returns `Some(has_inner)` or `None` if ineligible.
+    fn extract_enum_keys(&self, pat: u32, peel_ref: bool, out: &mut Vec<(i64, u64)>) -> Option<bool> {
+        let want_adj = if peel_ref { 1u32 } else { 0u32 };
+        let check_adj = |node: u32| -> bool {
+            self.tb.padj.get(&node).copied().unwrap_or(0) == want_adj
+                && self.tb.pderef.get(&node).copied().unwrap_or(0) == 0
+        };
+        match self.nk(pat) {
+            k::PAT_PATH => {
+                if !check_adj(pat) {
+                    return None;
+                }
+                let d = self.pat_def(pat)?;
+                if self.cx.w.kind(d) != dk::VARIANT {
+                    return None;
+                }
+                out.push((0, self.cx.variant_of_def(d) as u64));
+                Some(false)
+            }
+            k::PAT_IDENT => {
+                if self.tb.body.res[pat as usize] == 0 || !check_adj(pat) {
+                    return None;
+                }
+                let d = self.pat_def(pat)?;
+                if self.cx.w.kind(d) != dk::VARIANT {
+                    return None;
+                }
+                out.push((0, self.cx.variant_of_def(d) as u64));
+                Some(false)
+            }
+            k::PAT_TUPLE_STRUCT | k::PAT_STRUCT => {
+                if !check_adj(pat) {
+                    return None;
+                }
+                let d = self.pat_def(pat)?;
+                if self.cx.w.kind(d) != dk::VARIANT {
+                    return None;
+                }
+                out.push((0, self.cx.variant_of_def(d) as u64));
+                Some(true)
+            }
+            k::PAT_OR => {
+                if self.tb.padj.get(&pat).copied().unwrap_or(0) != 0 || self.pat_binds(pat) {
+                    return None;
+                }
+                let kids = self.kids(pat);
+                if kids.is_empty() {
+                    return None;
+                }
+                for c in kids {
+                    let mut sub = c;
+                    while self.nk(sub) == k::PAT_PAREN {
+                        if self.tb.padj.get(&sub).copied().unwrap_or(0) != 0 {
+                            return None;
+                        }
+                        sub = self.kids(sub)[0];
+                    }
+                    if self.extract_enum_keys(sub, peel_ref, out)? {
+                        return None;
+                    }
+                }
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// Emits a balanced 3-way binary-search decision tree (`< mid` -> left, `== mid` -> arm, `> mid` -> fallthrough
+    /// right) over strictly sorted `entries`, jumping to `default_blk` on miss.
+    fn emit_bsearch_tree(&mut self, val: Slot, ir_ty: u8, signed: bool, entries: &[(i64, u64, Block)], default_blk: Block) {
+        match entries {
+            [] => self.goto(default_blk),
+            &[(_, raw, target)] => {
+                let c = self.konst(ir_ty, raw);
+                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c, target);
+                self.goto(default_blk);
+            }
+            &[(_, r0, t0), (_, r1, t1)] => {
+                let c0 = self.konst(ir_ty, r0);
+                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c0, t0);
+                let c1 = self.konst(ir_ty, r1);
+                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c1, t1);
+                self.goto(default_blk);
+            }
+            _ => {
+                let mid = entries.len() / 2;
+                let (_, raw_mid, target_mid) = entries[mid];
+                let left_blk = self.b.new_block();
+                let c_mid = self.konst(ir_ty, raw_mid);
+                let lt = if signed { OP_JMP_SLT } else { OP_JMP_ULT };
+                self.b.jmp_cmp(lt, ir_ty, val, c_mid, left_blk);
+                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c_mid, target_mid);
+                self.emit_bsearch_tree(val, ir_ty, signed, &entries[mid + 1..], default_blk);
+                self.b.place(left_blk);
+                self.emit_bsearch_tree(val, ir_ty, signed, &entries[..mid], default_blk);
+            }
+        }
+    }
+
+    /// Lowers one arm reached from `emit_bsearch_tree`: skips redundant `test_pat` when `!has_inner`, otherwise tests
+    /// inner sub-patterns with `fail = after_run`, then binds and lowers the arm body identically to `match_arm`.
+    #[allow(clippy::too_many_arguments)]
+    fn match_arm_bsearch(
+        &mut self,
+        arm: u32,
+        pat: u32,
+        pl: crate::fx::Pl,
+        sty: u32,
+        origin: Option<crate::pat::Origin>,
+        dst: Option<crate::fx::Pl>,
+        end: Block,
+        after_run: Block,
+        has_inner: bool,
+    ) -> R<()> {
+        let ak = self.kids(arm);
+        let body = *ak.last().unwrap();
+        if has_inner {
+            self.test_pat(pat, pl, sty, after_run)?;
+        }
+        if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
+            self.forget_variants(*v, path, pat, sty);
+        }
+        self.push_scope();
+        self.bind_pat(pat, pl, sty, origin)?;
+        let mark = self.temps.len();
+        self.term_into(body, dst)?;
+        self.flush_temps(mark)?;
+        self.pop_scope()?;
+        self.goto(end);
+        Ok(())
     }
 
     /// Arm `arm` of a match with pattern `pat` (the arm's, or one alternative of it): its test, guard, bindings and
@@ -660,5 +1032,21 @@ impl Fx<'_, '_, '_> {
         self.loops.pop();
         self.b.place(done);
         Ok(self.finish_result(dst, &tl))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bsearch_partition_order;
+
+    #[test]
+    fn bsearch_partition_covers_all_keys_in_balanced_log_order() {
+        let keys: Vec<u64> = (0..15).collect();
+        let order = bsearch_partition_order(&keys);
+        assert_eq!(order[0], 7, "15-key root split must test midpoint 7 first");
+        assert_eq!(order.len(), keys.len());
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, keys, "partition must visit every key exactly once");
     }
 }

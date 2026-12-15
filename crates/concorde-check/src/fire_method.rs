@@ -31,7 +31,7 @@ impl Chk<'_> {
             }
             steps = Some(s);
         }
-        let fp = self.fingerprint(&[rr]);
+        let fp = Self::hash_resolved(&[rr]);
         if self.pend[i].seen == fp && self.phase == 0 {
             return Fire::Wait;
         }
@@ -125,7 +125,14 @@ impl Chk<'_> {
             let named = recv_decides
                 || (n0..n1).any(|k| {
                     let o = self.pend[k];
-                    o.kind == pk::OBLIG && self.list(o.b).into_iter().skip(1).any(|x| self.shallow(x) == to)
+                    if o.kind != pk::OBLIG {
+                        return false;
+                    }
+                    let n_args = self.list_ref(o.b).len();
+                    (1..n_args).any(|idx| {
+                        let x = self.list_ref(o.b)[idx];
+                        self.shallow(x) == to
+                    })
                 });
             if named {
                 self.pend[j].c = crate::cx::cm::DECIDED_EARLIER;

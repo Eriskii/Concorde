@@ -51,6 +51,9 @@ numbered! {
     // `ParamAddr d, a`: `d = x29 + a`, the address of the caller's outgoing stack area (from `a = 16`): where a
     // C-variadic definition's variadic arguments are (its `VaList`).
     OP_PARAMADDR = 114,
+    // Scaled register-indexed load: `d = *(ty*)(ptr_slot(a) + (idx_slot(b) << sub))` for `sub in 0..=4` and
+    // `ty in [I8, I16, I32, I64, F32, F64, PTR]`.
+    OP_LOAD_IDX = 115,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

@@ -104,8 +104,10 @@ impl Chk<'_> {
             return;
         }
         let e = self.ent(alias);
-        let args: Vec<u32> = self.list(e[2]);
-        let args: Vec<u32> = args.into_iter().map(|a| self.norm_aliases(bi, a)).collect();
+        let mut args: Vec<u32> = self.list(e[2]);
+        for a in &mut args {
+            *a = self.norm_aliases(bi, *a);
+        }
         let alias = self.s.tcx.alias(e[1], &args);
         self.push(pk::PROJ, bi, NONE, alias, term, 0);
     }
@@ -118,6 +120,11 @@ impl Chk<'_> {
             return None;
         }
         let t = self.s.tcx.subst(t, args);
+        if self.s.tcx.flags(t) & tf::HAS_PROJ == 0 {
+            let l = self.s.tcx.list(self.ent(t)[1]);
+            let n = l.len();
+            return Some((l[1..n - 1].to_vec(), l[n - 1]));
+        }
         let l = self.list(self.ent(t)[1]);
         let n = l.len();
         let ins: Vec<u32> = l[1..n - 1].iter().map(|&x| self.norm_aliases(bi, x)).collect();

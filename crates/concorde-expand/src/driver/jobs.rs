@@ -9,8 +9,20 @@ use crate::expand::{ExpandCaps, ExpandError, plan_rules_with, with_worker_scratc
 use crate::isa::PS_NEEDS_HOST;
 use crate::plan::{Cols, PlanOut, write_plan_raw};
 use concorde_cpu::RawSlice;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
+#[derive(Clone, Copy)]
+struct SyncSlotPtr<T>(*mut T);
+// SAFETY: each worker writes strictly disjoint indices of the backing allocation.
+unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
+impl<T> SyncSlotPtr<T> {
+    #[inline]
+    unsafe fn write(&self, i: usize, v: T) {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { *self.0.add(i) = v };
+    }
+}
 
 /// Fewer jobs than this run on the calling thread (waking the pool costs more than they take). The item rounds'
 /// waves of chained calls have dozens of jobs each: 24 -> 64 made round 0 and the rounds after it about 0.8 ms faster
@@ -80,7 +92,8 @@ impl Expander {
         also: &(dyn Fn() + Sync),
     ) -> Vec<Planned> {
         let n = jobs.len();
-        let slots: Vec<Mutex<Option<Planned>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let mut slots: Vec<Option<Planned>> = (0..n).map(|_| None).collect();
+        let slot_ptr = SyncSlotPtr(slots.as_mut_ptr());
         let next = AtomicUsize::new(0);
         // Big arguments first: the longest jobs then do not start last.
         let mut order: Vec<u32> = (0..n as u32).collect();
@@ -103,13 +116,14 @@ impl Expander {
                         Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
                         Err(e) => Planned::Fail(error_message(e)),
                     };
-                    *slots[j].lock().unwrap() = Some(p);
+                    // SAFETY: `order` is a permutation of `0..n` and each `k` is claimed once, so slot `j` is unique.
+                    unsafe { slot_ptr.write(j, Some(p)) };
                 }
             });
             also();
         };
         self.par(n + also_n, &work);
-        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+        slots.into_iter().map(Option::unwrap).collect()
     }
 
     /// Writes the planned expansions at the end of the token buffer, in job order. Returns the first token of each

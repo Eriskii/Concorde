@@ -23,12 +23,12 @@ pub struct Meta {
 
 /// Whether ARM64 instruction `w` writes `w0` with bits `8..63` provably `0` (`ldrb w0` or `cset w0`).
 fn writes_w0_byte_clean(w: u32) -> bool {
-    (w & 0xFFC0_001F) == 0x3940_0000 || (w & 0xFFFF_0FFF) == 0x1A9F_07E0
+    (w & 0xFFC0_001F) == 0x3940_0000 || (w & 0xFFE0_0C1F) == 0x3860_0800 || (w & 0xFFFF_0FFF) == 0x1A9F_07E0
 }
 
 /// Whether ARM64 instruction `w` writes `w0` with bits `16..63` provably `0` (`ldrb`/`ldrh w0` or `cset w0`).
 fn writes_w0_half_clean(w: u32) -> bool {
-    (w & 0xFFC0_001F) == 0x7940_0000 || writes_w0_byte_clean(w)
+    (w & 0xFFC0_001F) == 0x7940_0000 || (w & 0xFFE0_0C1F) == 0x7860_0800 || writes_w0_byte_clean(w)
 }
 
 /// Whether ARM64 instruction `w` writes 32-bit `w0` (zero-extending bits 32..63 of `x0`).
@@ -36,9 +36,12 @@ fn writes_w0_zero_ext(w: u32) -> bool {
     if (w & 31) != 0 {
         return false;
     }
-    // 32-bit unsigned-offset loads: ldrb/ldrh/ldr w0, [rn, #imm].
+    // 32-bit unsigned-offset or register-offset loads: ldrb/ldrh/ldr w0, [rn, #imm | rm{, lsl #s}].
     let ldst = w & 0xFFC0_0000;
     if matches!(ldst, 0x3940_0000 | 0x7940_0000 | 0xB940_0000) {
+        return true;
+    }
+    if matches!(w & 0xFFE0_0C1F, 0x3860_0800 | 0x7860_0800 | 0xB860_0800) {
         return true;
     }
     // 32-bit integer data-processing immediate (100x) or register (x101) with sf=0, rd=0.
@@ -128,6 +131,20 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
                     S_D => 2,
                     _ => 0,
                 };
+                if cons_x9 == 3 && nw >= 2 {
+                    let mut h1 = s.holes.iter().filter(|h| h.word == 1);
+                    if let (Some(h1), None) = (h1.next(), h1.next())
+                        && h1.src == S_B
+                    {
+                        cons_b = match (s.words[1], h1.kind) {
+                            (0x3940_03E1, K_LDST0) => 1,
+                            (0x7940_03E1, K_LDST1) => 2,
+                            (0xB940_03E1, K_LDST2) => 3,
+                            (0xF940_03E1, K_LDST3) => 4,
+                            _ => 0,
+                        };
+                    }
+                }
             } else if h.src == S_A {
                 cons = match (fw, h.kind) {
                     (0x3940_03E0, K_LDST0) => 1,

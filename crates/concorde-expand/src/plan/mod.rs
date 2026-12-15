@@ -139,6 +139,15 @@ impl P<'_> {
     }
     /// `copy`, with `last` (`PF_ALONE` or 0) on the op that ends the run.
     fn copy_with(&mut self, opc: u32, mut lo: u32, mut len: u32, ctx: u32, last: u32) -> bool {
+        if len == 0 {
+            return true;
+        }
+        // On CPU builds with default cap (`OP_CAP`), emit one contiguous `PlanOp` per template/argument run instead
+        // of chopping into `CH = 64` chunks (fewer `PlanOp` pushes and single bulk `copy_from_slice` per run).
+        // Explicit smaller test caps (e.g. `gpu_vs_cpu` `PS_OVER_OPS` parity tests) keep `CH = 64` chunking.
+        if self.cap >= crate::expand::OP_CAP {
+            return self.push(opc | last, lo, len, 0, ctx, len);
+        }
         while len > 0 {
             let n = len.min(CH);
             let cont = if n < len { PF_CONT } else { last };

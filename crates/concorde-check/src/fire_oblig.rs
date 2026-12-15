@@ -6,9 +6,8 @@ use concorde_ty::consts::{tk, ty};
 use concorde_ty::solve_cpu::{Status, Why};
 
 impl Chk<'_> {
-    /// Whether `t` (resolved) holds an integer or float variable still undecided.
-    fn has_class_var(&mut self, t: u32) -> bool {
-        let r = self.resolve(t);
+    /// Whether `r` (already resolved) holds an integer or float variable still undecided.
+    fn has_class_var_resolved(&self, r: u32) -> bool {
         r & concorde_ty::consts::CONST_TAG == 0
             && self
                 .s
@@ -16,10 +15,9 @@ impl Chk<'_> {
                 .any_node(r, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| matches!(tcx.as_infer(y), Some((_, 1 | 2))))
     }
 
-    /// Whether one of `args` (resolved) still holds an inference variable.
-    fn has_open_var(&mut self, args: &[u32]) -> bool {
-        args.iter().any(|&a| {
-            let r = self.resolve(a);
+    /// Whether one of `ra` (already resolved) still holds an inference variable.
+    fn has_open_var_resolved(&self, ra: &[u32]) -> bool {
+        ra.iter().any(|&r| {
             r & concorde_ty::consts::CONST_TAG == 0 && self.s.tcx.flags(r) & concorde_ty::consts::tf::HAS_INFER != 0
         })
     }
@@ -27,61 +25,93 @@ impl Chk<'_> {
     pub fn fire_oblig(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
-        let args = self.list(p.b);
         // A trait alias (`Thin = Pointee<Metadata = ()>`): the solver has no rules for one; not checked.
         if self.w.kind(p.a) == concorde_resolve::consts::dk::TRAIT_ALIAS {
             return Fire::Done;
         }
+        let n_args = self.list_ref(p.b).len();
+        let arg0 = self.list_ref(p.b)[0];
         // A class variable (`{integer}`) is a good enough self type: only the integer impls can match.
-        if self.is_unresolved_var(args[0]) {
+        if self.is_unresolved_var(arg0) {
             return Fire::Wait;
         }
-        // The resolved arguments are those the solver gets below (nothing in between binds a variable).
-        let ra = self.resolved(&args);
-        let fp = Self::hash_resolved(&ra);
+        let mut ra_stack = [0u32; 8];
+        let ra_heap: Vec<u32>;
+        let ra: &[u32] = if n_args <= 8 {
+            for j in 0..n_args {
+                let t = self.list_ref(p.b)[j];
+                ra_stack[j] = if t == concorde_ty::consts::UNSET || t == crate::ast::NONE {
+                    t
+                } else {
+                    self.resolve(t)
+                };
+            }
+            &ra_stack[..n_args]
+        } else {
+            let args = self.list(p.b);
+            ra_heap = self.resolved(&args);
+            &ra_heap
+        };
+        let fp = Self::hash_resolved(ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
         // `{integer}: SliceIndex<..>`: when exactly one integer (float) type satisfies the bound, the variable is that type.
-        let hs = self.shallow(args[0]);
+        let hs = self.shallow(arg0);
         if self.is_infer(hs) && matches!(self.ent(hs)[2], 1 | 2) && p.a != self.lang.sized {
-            let tys: Vec<u32> = if self.ent(hs)[2] == 1 {
-                (0..6).flat_map(|k| [ty::INT0 + k, ty::UINT0 + k]).collect()
-            } else {
-                (0..4).map(|k| ty::FLOAT0 + k).collect()
-            };
-            let mut ok = vec![];
-            for t in tys {
-                let mut a2 = args.clone();
+            const INTS: [u32; 12] = [
+                ty::INT0,
+                ty::UINT0,
+                ty::INT0 + 1,
+                ty::UINT0 + 1,
+                ty::INT0 + 2,
+                ty::UINT0 + 2,
+                ty::INT0 + 3,
+                ty::UINT0 + 3,
+                ty::INT0 + 4,
+                ty::UINT0 + 4,
+                ty::INT0 + 5,
+                ty::UINT0 + 5,
+            ];
+            const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
+            let tys: &[u32] = if self.ent(hs)[2] == 1 { &INTS } else { &FLOATS };
+            let mut ok_ty = 0u32;
+            let mut ok_cnt = 0u32;
+            let mut a2 = ra.to_vec();
+            for &t in tys {
                 a2[0] = t;
                 self.use_eval = true;
-                let st = self.solve_trait(bi, p.a, &a2, false);
+                let st = self.solve_trait_resolved_ans(bi, p.a, &a2, false).status;
                 self.use_eval = false;
                 if st == Status::Ok {
-                    ok.push(t);
+                    ok_ty = t;
+                    ok_cnt += 1;
+                    if ok_cnt > 1 {
+                        break;
+                    }
                 }
             }
-            if ok.len() == 1 {
-                self.unify(args[0], ok[0]);
+            if ok_cnt == 1 {
+                self.unify(arg0, ok_ty);
             }
         }
         // A closure meeting an `Fn*` bound: the nested equality of the argument tuple binds the parameter variables.
-        let sh = self.shallow(args[0]);
+        let sh = self.shallow(arg0);
         // So does a coroutine meeting `Coroutine<R>`: its resume type is `R`.
         let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
         let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a)
             || self.lang.async_fns.contains(&p.a);
         self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
         self.register_nested = true;
-        let ans = self.solve_trait_ans(bi, p.a, &args, true);
+        let ans = self.solve_trait_resolved_ans(bi, p.a, ra, true);
         self.register_nested = false;
         let st = ans.status;
         // A selected impl whose nested obligations decide an integer or float literal's type: rustc registers them
         // (`Result<i64, E>: Product<Result<{integer}, E>>` needs `i64: Product<{integer}>`, which only `i64`
         // satisfies); the evaluation reports what they bound.
-        if st == Status::Ok && !self.use_eval && args.iter().any(|&a| self.has_class_var(a)) {
+        if st == Status::Ok && !self.use_eval && ra.iter().any(|&a| self.has_class_var_resolved(a)) {
             self.use_eval = true;
-            let _ = self.solve_trait(bi, p.a, &args, true);
+            let _ = self.solve_trait_resolved_ans(bi, p.a, ra, true);
         }
         self.use_eval = false;
         match st {
@@ -92,7 +122,7 @@ impl Chk<'_> {
             // One impl whose parameters only the goal's variables can determine (`&?X: PartialEq<[{integer}; 2]>`
             // selecting `impl PartialEq<[U; N]> for &[T]` while `?X` is an index output still to normalize): rustc
             // keeps the obligation pending, and its nested `T: PartialEq<U>` decides the literal once `?X` is known.
-            Status::Err if ans.why == Why::Unbound && self.has_open_var(&args) => {
+            Status::Err if ans.why == Why::Unbound && self.has_open_var_resolved(ra) => {
                 self.pend[i].seen = fp;
                 Fire::Wait
             }

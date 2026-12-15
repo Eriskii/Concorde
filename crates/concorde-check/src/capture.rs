@@ -27,8 +27,14 @@ pub struct ClosureInfo {
 impl<'w> Chk<'w> {
     /// Kinds demanded by `Fn*` obligations whose self type is a closure: the most restrictive wins (`Fn` over `FnOnce`).
     fn expected_kinds(&mut self) {
+        if self.closures.is_empty() {
+            return;
+        }
         let by_def: Vec<(u32, u32)> =
             self.closures.iter().filter_map(|(d, _)| Some((*d, *self.closure_g.get(d)?))).collect();
+        if by_def.is_empty() {
+            return;
+        }
         let [afn, afn_mut, afn_once] = self.lang.async_fns;
         let traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, afn, afn_mut, afn_once];
         for i in 0..self.pend.len() {
@@ -37,7 +43,7 @@ impl<'w> Chk<'w> {
                 continue;
             }
             let Some(kd) = traits.iter().position(|&t| t == p.a).map(|x| x % 3) else { continue };
-            let Some(&s) = self.list(p.b).first() else { continue };
+            let Some(&s) = self.list_ref(p.b).first() else { continue };
             let s = self.resolve(s);
             if self.kind(s) != tk::CLOSURE {
                 continue;
@@ -83,9 +89,11 @@ impl<'w> Chk<'w> {
     }
 
     pub fn analyze_captures(&mut self) {
-        self.expected_kinds();
+        if !self.closures.is_empty() {
+            self.expected_kinds();
+        }
         for bi in 0..self.bodies.len() {
-            if self.bi[bi].unsupported.is_some() {
+            if !self.bi[bi].has_closure_like || self.bi[bi].unsupported.is_some() {
                 continue;
             }
             let b = self.bodies[bi];

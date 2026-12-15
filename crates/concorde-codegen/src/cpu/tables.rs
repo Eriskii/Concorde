@@ -211,8 +211,9 @@ impl Tables {
         if self.forward_b_mov(curr, next, next_id) != 0 {
             let cons_b = (info1 >> 22) & 7;
             let sz = 1u64 << fwd_scale(cons_b);
+            let na_sz = if ((info1 >> 25) & 3) == 3 { 8 } else { sz };
             let (na, cd) = (next.a as u64, curr.d as u64);
-            return na + sz <= cd || na >= cd + sz;
+            return na + na_sz <= cd || na >= cd + sz;
         }
         if self.can_forward_x9(curr, next, next_id) {
             let cx9 = (info1 >> 25) & 3;

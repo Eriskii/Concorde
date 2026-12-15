@@ -75,6 +75,10 @@ struct Memo {
     stack: Vec<u32>,
     /// Reusable sorted-key buffer for deterministic map walks in `Export::body`.
     keys: Vec<u32>,
+    /// Closure stand-in defs seen during the current export (reused across chunks).
+    seen: Vec<u32>,
+    /// Current body's inference variables -> per-body sequential id (reused across bodies/chunks).
+    vars: FxMap<u32, u32>,
 }
 
 impl Memo {
@@ -107,10 +111,6 @@ pub struct Export<'a> {
     /// Closure stand-in defs (those from this number on) met in the exported types, in order: a body's closures that
     /// its result does not list (it gave up before capture analysis) are numbered right after its listed ones.
     pub closure_min: u32,
-    seen: Vec<u32>,
-    /// The current body's inference variables, numbered by their first appearance in its results: variables left in
-    /// a result are the body's own (they never cross bodies), and their numbers must not depend on the chunk.
-    vars: FxMap<u32, u32>,
 }
 
 impl<'a> Export<'a> {
@@ -121,7 +121,9 @@ impl<'a> Export<'a> {
             memo = Memo::default();
         }
         memo.stamp += 1;
-        Export { tcx, base, memo, d, closure_min: u32::MAX, seen: vec![], vars: FxMap::default() }
+        memo.seen.clear();
+        memo.vars.clear();
+        Export { tcx, base, memo, d, closure_min: u32::MAX }
     }
 
     /// The delta; the memo goes back to the thread for its next export.
@@ -132,15 +134,20 @@ impl<'a> Export<'a> {
     }
 
     /// A type or tagged const of the worker's interner, as a virtual id.
+    #[inline]
     pub fn ty(&mut self, t: u32) -> u32 {
+        if t < self.base.n_types {
+            return t;
+        }
+        self.ty_slow(t)
+    }
+
+    fn ty_slow(&mut self, t: u32) -> u32 {
         if t == 0 || t == UNSET {
             return t;
         }
         if t & CONST_TAG != 0 {
             return CONST_TAG | self.list(t & !CONST_TAG, Lk::Const);
-        }
-        if t < self.base.n_types {
-            return t;
         }
         let i = (t - self.base.n_types) as usize;
         if let Some(v) = Memo::get(&self.memo.tys, self.memo.stamp, i) {
@@ -161,13 +168,13 @@ impl<'a> Export<'a> {
             tk::FN_PTR => (self.list(a, Lk::FnPtr), self.list(b, Lk::Words)),
             tk::DYN => (self.list(a, Lk::Dyn), self.list(b, Lk::Words)),
             tk::INFER => {
-                let n = self.vars.len() as u32;
-                (*self.vars.entry(a).or_insert(n), b)
+                let n = self.memo.vars.len() as u32;
+                (*self.memo.vars.entry(a).or_insert(n), b)
             }
             _ => (a, b),
         };
         if k == tk::CLOSURE && a >= self.closure_min {
-            self.seen.push(a);
+            self.memo.seen.push(a);
         }
         let v = self.base.n_types + self.d.tys.len() as u32;
         self.d.tys.push([k, a, b]);
@@ -176,7 +183,7 @@ impl<'a> Export<'a> {
     }
 
     fn list(&mut self, l: u32, lk: Lk) -> u32 {
-        if l == 0 || l == UNSET || l <= self.base.pool {
+        if l <= self.base.pool || l == UNSET {
             return l;
         }
         let i = (l - self.base.pool - 1) as usize;
@@ -185,6 +192,14 @@ impl<'a> Export<'a> {
         }
         let tcx: &'a Tcx = self.tcx;
         let src = tcx.list(l);
+        if lk == Lk::Words {
+            let v = self.base.pool + 1 + self.d.lists.len() as u32;
+            let w0 = self.d.words.len() as u32;
+            self.d.words.extend_from_slice(src);
+            self.d.lists.push((lk, w0, src.len() as u32));
+            Memo::put(&mut self.memo.lists, self.memo.stamp, i, v);
+            return v;
+        }
         // The elements go on the stack (lists nested in them push above and pop again), then into the delta.
         let at = self.memo.stack.len();
         match lk {
@@ -213,7 +228,7 @@ impl<'a> Export<'a> {
                     self.memo.stack[at + i + 1] = v;
                 }
             }
-            Lk::Words => self.memo.stack.extend_from_slice(src),
+            Lk::Words => unreachable!(),
             Lk::Const => {
                 self.memo.stack.extend_from_slice(src);
                 match src.first().copied() {
@@ -240,14 +255,14 @@ impl<'a> Export<'a> {
 
     /// Rewrites every type id of `tb` into virtual ids (and records its closures).
     pub fn body(&mut self, tb: &mut TypedBody) {
-        self.vars.clear();
-        let s0 = self.seen.len();
+        self.memo.vars.clear();
+        let s0 = self.memo.seen.len();
         let mut keys = std::mem::take(&mut self.memo.keys);
         rewrite_ordered(tb, &mut keys, &mut |t| self.ty(t));
         self.memo.keys = keys;
         self.d.closures.extend(tb.closures.iter().map(|c| c.def));
-        for i in s0..self.seen.len() {
-            let c = self.seen[i];
+        for i in s0..self.memo.seen.len() {
+            let c = self.memo.seen[i];
             if !self.d.closures.contains(&c) {
                 self.d.closures.push(c);
             }
@@ -258,7 +273,13 @@ impl<'a> Export<'a> {
 
 /// Applies `f` to every type id a typed body holds, walking maps in sorted node order using `keys`.
 fn rewrite_ordered(tb: &mut TypedBody, keys: &mut Vec<u32>, f: &mut impl FnMut(u32) -> u32) {
-    for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
+    for t in &mut tb.ty {
+        *t = f(*t);
+    }
+    for t in &mut tb.pexp {
+        *t = f(*t);
+    }
+    for t in &mut tb.params {
         *t = f(*t);
     }
     tb.ret = f(tb.ret);
@@ -299,7 +320,13 @@ fn rewrite_ordered(tb: &mut TypedBody, keys: &mut Vec<u32>, f: &mut impl FnMut(u
 
 /// Applies a pure/order-independent `f` to every type id a typed body holds without sorting map keys.
 fn rewrite_unordered(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
-    for t in tb.ty.iter_mut().chain(tb.pexp.iter_mut()).chain(tb.params.iter_mut()) {
+    for t in &mut tb.ty {
+        *t = f(*t);
+    }
+    for t in &mut tb.pexp {
+        *t = f(*t);
+    }
+    for t in &mut tb.params {
         *t = f(*t);
     }
     tb.ret = f(tb.ret);
@@ -368,7 +395,16 @@ pub struct Map {
 }
 
 impl Map {
+    #[inline(always)]
     pub fn fix(&self, v: u32) -> u32 {
+        if v < self.base.n_types {
+            return v;
+        }
+        self.fix_slow(v)
+    }
+
+    #[inline(never)]
+    fn fix_slow(&self, v: u32) -> u32 {
         if v == 0 || v == UNSET {
             return v;
         }
@@ -376,15 +412,19 @@ impl Map {
             let l = v & !CONST_TAG;
             return if l > self.base.pool { CONST_TAG | self.lists[(l - self.base.pool - 1) as usize] } else { v };
         }
-        if v >= self.base.n_types { self.tys[(v - self.base.n_types) as usize] } else { v }
+        self.tys[(v - self.base.n_types) as usize]
     }
 
     /// Rewrites a typed body exported with this chunk's `Export` into destination ids.
     pub fn body(&self, tb: &mut TypedBody) {
-        rewrite_unordered(tb, &mut |t| self.fix(t));
-        for c in tb.closures.iter_mut() {
-            if let Some(&d) = self.closures.get(&c.def) {
-                c.def = d;
+        if !self.tys.is_empty() || !self.lists.is_empty() {
+            rewrite_unordered(tb, &mut |t| self.fix(t));
+        }
+        if !self.closures.is_empty() {
+            for c in tb.closures.iter_mut() {
+                if let Some(&d) = self.closures.get(&c.def) {
+                    c.def = d;
+                }
             }
         }
     }
@@ -432,18 +472,24 @@ impl<'a> Import<'a> {
 
     /// An import into `dst` that goes on where an earlier one over the same destination stopped (`state`).
     pub fn resume(dst: &'a mut Tcx, state: ImportState) -> Import<'a> {
-        Import {
-            dst,
-            base: state.base,
-            next_closure: state.next_closure,
-            closure_base: state.closure_base,
-            stack: vec![],
-        }
+        Self::resume_with_stack(dst, state, vec![])
+    }
+
+    /// Like [`Import::resume`], reusing a caller-owned `stack` buffer across chunks (`Import::into_parts`).
+    pub(crate) fn resume_with_stack(dst: &'a mut Tcx, state: ImportState, mut stack: Vec<u32>) -> Import<'a> {
+        stack.clear();
+        Import { dst, base: state.base, next_closure: state.next_closure, closure_base: state.closure_base, stack }
     }
 
     /// Where this import is, to `resume` it.
     pub fn state(&self) -> ImportState {
         ImportState { base: self.base, next_closure: self.next_closure, closure_base: self.closure_base }
+    }
+
+    /// Returns the state and the reusable `stack` buffer.
+    pub(crate) fn into_parts(self) -> (ImportState, Vec<u32>) {
+        let st = self.state();
+        (st, self.stack)
     }
 
     pub fn chunk(&mut self, d: &Delta) -> Map {
@@ -455,46 +501,61 @@ impl<'a> Import<'a> {
     }
 
     fn chunk_at(&mut self, d: &Delta) -> Map {
+        let mut closures = if d.closures.is_empty() {
+            FxMap::default()
+        } else {
+            FxMap::with_capacity_and_hasher(d.closures.len(), Default::default())
+        };
+        for &c in &d.closures {
+            closures.insert(c, self.next_closure);
+            self.next_closure += 1;
+        }
         let mut m = Map {
             base: self.base,
             tys: vec![UNSET; d.tys.len()],
             lists: vec![UNSET; d.lists.len()],
-            closures: FxMap::default(),
+            closures,
         };
-        for &c in &d.closures {
-            m.closures.insert(c, self.next_closure);
-            self.next_closure += 1;
-        }
         // Every entry is mapped on first use (memoized), body by body: a body's types in order, then its lists no type
         // pulled in.
         let (mut t0, mut l0) = (0usize, 0usize);
         let ends = d.body_ends.iter().copied().chain([(d.tys.len() as u32, d.lists.len() as u32)]);
         for (te, le) in ends {
             for i in t0..te as usize {
-                self.ty(d, &mut m, self.base.n_types + i as u32);
+                if m.tys[i] == UNSET {
+                    self.ty_at(d, &mut m, i);
+                }
             }
             for i in l0..le as usize {
-                self.list(d, &mut m, self.base.pool + 1 + i as u32);
+                if m.lists[i] == UNSET {
+                    self.list_at(d, &mut m, i);
+                }
             }
             (t0, l0) = (t0.max(te as usize), l0.max(le as usize));
         }
         m
     }
 
+    #[inline]
     fn ty(&mut self, d: &Delta, m: &mut Map, v: u32) -> u32 {
+        if v < self.base.n_types {
+            return v;
+        }
         if v == 0 || v == UNSET {
             return v;
         }
         if v & CONST_TAG != 0 {
             return CONST_TAG | self.list(d, m, v & !CONST_TAG);
         }
-        if v < self.base.n_types {
-            return v;
-        }
         let i = (v - self.base.n_types) as usize;
-        if m.tys[i] != UNSET {
-            return m.tys[i];
+        let cached = m.tys[i];
+        if cached != UNSET {
+            return cached;
         }
+        self.ty_at(d, m, i)
+    }
+
+    fn ty_at(&mut self, d: &Delta, m: &mut Map, i: usize) -> u32 {
         let [k, a, b] = d.tys[i];
         let (a, b) = match k {
             tk::TUPLE => (self.list(d, m, a), b),
@@ -522,15 +583,37 @@ impl<'a> Import<'a> {
         r
     }
 
+    #[inline]
     fn list(&mut self, d: &Delta, m: &mut Map, v: u32) -> u32 {
-        if v == 0 || v == UNSET || v <= self.base.pool {
+        if v <= self.base.pool || v == UNSET {
             return v;
         }
         let i = (v - self.base.pool - 1) as usize;
-        if m.lists[i] != UNSET {
-            return m.lists[i];
+        let cached = m.lists[i];
+        if cached != UNSET {
+            return cached;
         }
+        self.list_at(d, m, i)
+    }
+
+    fn list_at(&mut self, d: &Delta, m: &mut Map, i: usize) -> u32 {
         let (lk, src) = d.list(i);
+        let direct = match lk {
+            Lk::Words => true,
+            Lk::Args => src.iter().all(|&e| e < self.base.n_types),
+            Lk::FnPtr => src[1..].iter().all(|&e| e < self.base.n_types),
+            Lk::Const => match src.first().copied() {
+                Some(ck::VALUE) if src.len() > 1 => src[1] < self.base.n_types,
+                Some(ck::UNEVAL) if src.len() > 2 => src[2] <= self.base.pool,
+                _ => true,
+            },
+            Lk::Dyn => false,
+        };
+        if direct {
+            let r = self.dst.intern_list(src);
+            m.lists[i] = r;
+            return r;
+        }
         let at = self.stack.len();
         match lk {
             Lk::Args => {
@@ -558,7 +641,7 @@ impl<'a> Import<'a> {
                     self.stack[at + j + 1] = v;
                 }
             }
-            Lk::Words => self.stack.extend_from_slice(src),
+            Lk::Words => unreachable!(),
             Lk::Const => {
                 self.stack.extend_from_slice(src);
                 match src.first().copied() {

@@ -114,6 +114,20 @@ impl Asm {
         self
     }
 
+    /// `ldr{b,h,} wt/xt, [xn, xm{, lsl #sz}]` (register-offset load; `scaled` shifts `xm` by `sz`, valid for `sz > 0`).
+    pub fn ld_idx(&mut self, sz: u32, rt: u32, rbase: u32, ridx: u32, scaled: bool) -> &mut Self {
+        assert!(!scaled || sz > 0, "byte register-offset load cannot be scaled");
+        let mn = ["ldrb", "ldrh", "ldr", "ldr"][sz as usize];
+        let w = 0x3860_6800 | (sz << 30) | (ridx << 16) | ((scaled as u32) << 12) | (rbase << 5) | rt;
+        let dst = rn(sz == 3, rt);
+        let text = if scaled {
+            format!("{mn} {dst}, [{}, {}, lsl #{sz}]", base(rbase), rn(true, ridx))
+        } else {
+            format!("{mn} {dst}, [{}, {}]", base(rbase), rn(true, ridx))
+        };
+        self.raw(w, text)
+    }
+
     /// FP load/store of s (sz=2) or d (sz=3) register.
     pub fn ldf(&mut self, sz: u32, rt: u32, rbase: u32, src: u8) -> &mut Self {
         let w = 0x3D40_0000 | (sz << 30) | (rbase << 5) | rt;

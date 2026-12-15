@@ -5,7 +5,7 @@
 //! and the driver fails the build when one is in the user crate (docs/TYPES.md, rules 240-259).
 
 use crate::ast::k;
-use crate::cx::{Chk, pk};
+use crate::cx::{Chk, cf, pk};
 use crate::infer::ORG_BODY;
 use concorde_ty::consts::{CONST_TAG, UNSET};
 use concorde_ty::print::Printer;
@@ -118,36 +118,51 @@ impl Chk<'_> {
 
     /// After the last phase: the failed unifications by origin, and the items still pending.
     pub(crate) fn collect_errs(&mut self) {
-        for (o, a, b) in std::mem::take(&mut self.inf.fails) {
-            let (bi, node) = match o {
-                UNSET => continue,
-                o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
-                g => (self.body_of(g), g),
-            };
-            if bi < self.bi.len() {
-                self.type_err(bi, ek::MISMATCH, node, a, b);
+        if !self.inf.fails.is_empty() {
+            let mut fails = std::mem::take(&mut self.inf.fails);
+            for &(o, a, b) in &fails {
+                let (bi, node) = match o {
+                    UNSET => continue,
+                    o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
+                    g => (self.body_of(g), g),
+                };
+                if bi < self.bi.len() {
+                    self.type_err(bi, ek::MISMATCH, node, a, b);
+                }
+            }
+            fails.clear();
+            if self.inf.fails.is_empty() {
+                self.inf.fails = fails;
             }
         }
         // Mismatches with a side the header lowering left unsupported (`Infer::fail`): recorded whether listed or not,
         // their bodies' errors are lenient (`typed.rs`, rule 500); errors with `CONCORDE_STRICT_ALL=1`.
-        for (o, a, b) in std::mem::take(&mut self.inf.gaps) {
-            let (bi, node) = match o {
-                UNSET => continue,
-                o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
-                g => (self.body_of(g), g),
-            };
-            if bi >= self.bi.len() {
-                continue;
+        if !self.inf.gaps.is_empty() {
+            let mut gaps = std::mem::take(&mut self.inf.gaps);
+            for &(o, a, b) in &gaps {
+                let (bi, node) = match o {
+                    UNSET => continue,
+                    o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
+                    g => (self.body_of(g), g),
+                };
+                if bi >= self.bi.len() {
+                    continue;
+                }
+                if strict_all() {
+                    self.type_err(bi, ek::MISMATCH, node, a, b);
+                } else if self.errs.iter().filter(|e| e.body == bi as u32 && e.kind & ek::LENIENT != 0).count()
+                    < MAX_PER_BODY
+                {
+                    self.errs.push(RawErr { body: bi as u32, kind: ek::MISMATCH | ek::LENIENT, node, a, b });
+                }
             }
-            if strict_all() {
-                self.type_err(bi, ek::MISMATCH, node, a, b);
-            } else if self.errs.iter().filter(|e| e.body == bi as u32 && e.kind & ek::LENIENT != 0).count()
-                < MAX_PER_BODY
-            {
-                self.errs.push(RawErr { body: bi as u32, kind: ek::MISMATCH | ek::LENIENT, node, a, b });
+            gaps.clear();
+            if self.inf.gaps.is_empty() {
+                self.inf.gaps = gaps;
             }
         }
-        for i in 0..self.pend.len() {
+        for k in 0..self.alive.len() {
+            let i = self.alive[k] as usize;
             let p = self.pend[i];
             if p.alive && (p.body as usize) < self.bi.len() && !self.part_of_parent(i) && !self.sizedness_left(i) {
                 let node = self.pend_node(i);
@@ -193,10 +208,14 @@ impl Chk<'_> {
         let mut n = g - self.bi[bi].base;
         // A reference pattern under the unstable `ref_pat_eat_one_layer_2024(_structural)`, which lets `&` / `&mut`
         // match an inherited reference (`Some(&mut x)` against `&mut Some(0)`): the checker has its stable rules only.
-        if b.kind[n as usize] == k::PAT_REF
-            && (self.crate_feature(bi, "ref_pat_eat_one_layer_2024")
-                || self.crate_feature(bi, "ref_pat_eat_one_layer_2024_structural"))
-        {
+        let ref_pat_2024 = if !self.lang.crate_flags.is_empty() {
+            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+            self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & cf::REF_PAT_2024 != 0
+        } else {
+            self.crate_feature(bi, "ref_pat_eat_one_layer_2024")
+                || self.crate_feature(bi, "ref_pat_eat_one_layer_2024_structural")
+        };
+        if b.kind[n as usize] == k::PAT_REF && ref_pat_2024 {
             return true;
         }
         for _ in 0..256 {
@@ -220,7 +239,13 @@ impl Chk<'_> {
     /// elaborate a trait alias's where-clauses (`x: &impl SendEqAlias<i32>` with `trait SendEqAlias<T> = Send where T:
     /// PartialEq<Self>` makes `22_i32 == *x` select `PartialEq<i32>`), off by default (rule 501).
     fn alias_gap(&mut self, bi: usize, a: u32, b: u32) -> bool {
-        if strict_all() || !self.crate_feature(bi, "trait_alias") {
+        let has_trait_alias = if !self.lang.crate_flags.is_empty() {
+            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+            self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & cf::TRAIT_ALIAS != 0
+        } else {
+            self.crate_feature(bi, "trait_alias")
+        };
+        if strict_all() || !has_trait_alias {
             return false;
         }
         [a, b].into_iter().any(|t| {
@@ -251,7 +276,7 @@ impl Chk<'_> {
         if p.kind != pk::OBLIG || !matches!(self.w.lk(p.a), lk::SIZED | lk::META_SIZED | lk::POINTEE_SIZED) {
             return false;
         }
-        let a0 = self.list(p.b).first().copied().unwrap_or(UNSET);
+        let a0 = self.list_ref(p.b).first().copied().unwrap_or(UNSET);
         a0 != UNSET && self.is_unresolved_var(a0)
     }
 

@@ -74,29 +74,42 @@ impl BuiltinPlan {
     ) {
         let mut d = at;
         let remap = |c: u32| if old_base != new_base && c == old_base { new_base } else { c };
-        let mut put = |kind_: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32| {
+        let put = |d: &mut usize, kind_: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32| {
+            let idx = *d;
             // SAFETY: the caller's contract.
             unsafe {
-                dst.kind.set(d, kind_);
-                dst.flags.set(d, flags);
-                dst.lo.set(d, lo);
-                dst.hi.set(d, hi);
-                dst.aux.set(d, aux);
-                dst.ctx.set(d, ctx);
+                dst.kind.set(idx, kind_);
+                dst.flags.set(idx, flags);
+                dst.lo.set(idx, lo);
+                dst.hi.set(idx, hi);
+                dst.aux.set(idx, aux);
+                dst.ctx.set(idx, ctx);
             }
-            d += 1;
+            *d = idx + 1;
         };
         for &t in &self.toks {
             match t {
-                PTok::Tok(k, f, lo, hi, aux, ctx) => put(k, f, lo, hi, aux, remap(ctx)),
-                PTok::Sym(k, f, lo, hi, text, ctx) => put(k, f, lo, hi, res[text as usize].0, remap(ctx)),
+                PTok::Tok(k, f, lo, hi, aux, ctx) => put(&mut d, k, f, lo, hi, aux, remap(ctx)),
+                PTok::Sym(k, f, lo, hi, text, ctx) => put(&mut d, k, f, lo, hi, res[text as usize].0, remap(ctx)),
                 PTok::Src(k, text) => {
                     let (lo, hi) = res[text as usize];
-                    put(k, 0, lo, hi, NO_SYM, 0)
+                    put(&mut d, k, 0, lo, hi, NO_SYM, 0)
                 }
                 PTok::Copy(a, b) => {
-                    for i in a as usize..b as usize {
-                        put(src.kind[i], src.flags[i], src.lo[i], src.hi[i], src.aux[i], src.ctx[i]);
+                    let (a, b) = (a as usize, b as usize);
+                    let c = b - a;
+                    if c > 0 {
+                        let e = d + c;
+                        // SAFETY: `d..e` is within `at..at + n_tok`, owned exclusively by this call.
+                        unsafe {
+                            dst.kind.slice_mut(d, e).copy_from_slice(&src.kind[a..b]);
+                            dst.flags.slice_mut(d, e).copy_from_slice(&src.flags[a..b]);
+                            dst.lo.slice_mut(d, e).copy_from_slice(&src.lo[a..b]);
+                            dst.hi.slice_mut(d, e).copy_from_slice(&src.hi[a..b]);
+                            dst.aux.slice_mut(d, e).copy_from_slice(&src.aux[a..b]);
+                            dst.ctx.slice_mut(d, e).copy_from_slice(&src.ctx[a..b]);
+                        }
+                        d = e;
                     }
                 }
             }

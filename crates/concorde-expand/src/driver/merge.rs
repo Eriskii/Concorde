@@ -195,12 +195,16 @@ impl Expander {
     fn scan_chunk(&self, lo: usize, hi: usize) -> ScanResult {
         let (mut kills, mut diags, mut evs) = (vec![], vec![], vec![]);
         let a = &self.arena;
-        for i in lo..hi {
-            if self.dead[i] != 0 {
-                continue;
-            }
-            match a.kind(i) {
+        // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[i]` on the ~2% of nodes with interesting
+        // kinds, avoiding a second cache-line fetch on the ~98% of expression/path/type nodes.
+        for (off, &h) in a.head[lo..hi].iter().enumerate() {
+            let kd = (h & 0xFFFF) as u16;
+            match kd {
                 k::ATTR => {
+                    let i = lo + off;
+                    if self.dead[i] != 0 {
+                        continue;
+                    }
                     // A doc comment a `macro_rules!` call's arguments held, transcribed as the `#[doc = r".."]`
                     // attribute its matcher saw (`round::docs_as_attrs`; its `doc` spans the comment, whether the
                     // `#[..]` around it came from the call or from the macro's `#[$m]`): inert, and as a doc comment it
@@ -236,17 +240,41 @@ impl Expander {
                         }
                     }
                 }
-                k::MACRO_RULES | k::MACRO2 => evs.push((i as u32, Ev::Macro)),
-                k::MACRO_CALL => evs.push((i as u32, Ev::Call)),
-                k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO => evs.push((i as u32, Ev::Body)),
+                k::MACRO_RULES | k::MACRO2 => {
+                    let i = lo + off;
+                    if self.dead[i] == 0 {
+                        evs.push((i as u32, Ev::Macro));
+                    }
+                }
+                k::MACRO_CALL => {
+                    let i = lo + off;
+                    if self.dead[i] == 0 {
+                        evs.push((i as u32, Ev::Call));
+                    }
+                }
+                k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO => {
+                    let i = lo + off;
+                    if self.dead[i] == 0 {
+                        evs.push((i as u32, Ev::Body));
+                    }
+                }
                 k::STRUCT | k::ENUM | k::UNION => {
-                    if self.has_derive(i) {
+                    let i = lo + off;
+                    if self.dead[i] == 0 && self.has_derive(i) {
                         evs.push((i as u32, Ev::Derive));
                     }
                 }
-                k::MOD if !a.children(i).any(|c| a.kind(c) == k::ITEM_LIST) => evs.push((i as u32, Ev::Link)),
-                k::E_PAREN | k::TY_PAREN if self.toks.flags[a.tok_lo[i] as usize] & F_INVIS != 0 => {
-                    evs.push((i as u32, Ev::Invis))
+                k::MOD => {
+                    let i = lo + off;
+                    if self.dead[i] == 0 && !a.children(i).any(|c| a.kind(c) == k::ITEM_LIST) {
+                        evs.push((i as u32, Ev::Link));
+                    }
+                }
+                k::E_PAREN | k::TY_PAREN => {
+                    let i = lo + off;
+                    if self.dead[i] == 0 && self.toks.flags[a.tok_lo[i] as usize] & F_INVIS != 0 {
+                        evs.push((i as u32, Ev::Invis));
+                    }
                 }
                 _ => {}
             }

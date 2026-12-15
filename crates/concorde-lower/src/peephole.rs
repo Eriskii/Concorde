@@ -10,10 +10,11 @@
 //! Passes (100% deterministic across shard counts, zero per-function heap allocations):
 //! - **Pass A**: Clean non-aliased single-width (`1, 2, 4, 8` B) scalar slot detection (`OP_FRAMEADDR`, `OP_COPYN`,
 //!   overlapping widths -> poisoned), BB head marking, and pre-copy-prop destination coalescing.
-//! - **Pass B**: Intra-BB copy propagation and `OP_CONST` -> `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI`/`OP_SHLI`/
-//!   `OP_LSHRI`/`OP_ASHRI` immediate folding.
-//! - **Pass C**: Function-wide backward pure-scalar DCE (`reads == 0 -> OP_NOP`), second destination copy coalescing
-//!   sweep, and fused `OP_ICMP_* + OP_JMPZ/OP_JMPNZ -> OP_JMP_EQ..=OP_JMP_SLE`.
+//! - **Pass B**: Intra-BB copy propagation, `OP_ADDI` pointer-offset folding into `OP_LOAD`/`OP_STORE`, and
+//!   `OP_CONST` -> `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI`/`OP_SHLI`/`OP_LSHRI`/`OP_ASHRI`/`OP_ICMP_*`/`OP_JMP_*`
+//!   immediate folding.
+//! - **Pass C**: Function-wide backward pure-scalar DCE (`reads == 0 -> OP_NOP`), destination copy coalescing,
+//!   fused `OP_ICMP_* + OP_JMPZ/OP_JMPNZ -> OP_JMP_EQ..=OP_JMP_SLE`, and fused `OP_PTRIDX + OP_LOAD -> OP_LOAD_IDX`.
 //! - **Pass D**: In-place `OP_NOP` compaction + `block_first_op` remapping.
 //! - **Pass D2**: Whole-function callee-saved `x19..x22` (`k = 4..=7`) pinning for hot multi-BB / call-crossing scalar
 //!   slots (`OP_PROLOGUE sub=5/6/7`, `OP_RET`/`OP_RETI sub=2/3`, exact `FLAG_REG_ONLY_D` when BB0-init & 100% cached).
@@ -54,6 +55,11 @@ pub struct Scratch {
     const_val: Vec<u64>,
     /// Active copy-prop destination slots in the current basic block (for O(active) invalidation on writes).
     copy_active: Vec<u32>,
+    /// Per-BB pointer-offset tracking (`d = OP_ADDI(base, off)`) for folding into `OP_LOAD` / `OP_STORE`.
+    addi_epoch: Vec<u32>,
+    addi_base: Vec<u32>,
+    addi_off: Vec<u32>,
+    addi_active: Vec<u32>,
     /// Per-op basic-block head marker (`0..len`).
     is_head: Vec<bool>,
     /// Compaction index map (`0..=len`) for remapping `block_first_op`.
@@ -81,6 +87,9 @@ impl Scratch {
             self.copy_src.resize(cap, 0);
             self.const_epoch.resize(cap, 0);
             self.const_val.resize(cap, 0);
+            self.addi_epoch.resize(cap, 0);
+            self.addi_base.resize(cap, 0);
+            self.addi_off.resize(cap, 0);
             self.pin_bad.resize(cap, 0);
             self.pin_cached.resize(cap, 0);
             self.pin_seg.resize(cap, 0);
@@ -95,6 +104,7 @@ impl Scratch {
         self.is_head.clear();
         self.is_head.resize(len, false);
         self.copy_active.clear();
+        self.addi_active.clear();
     }
 
     #[inline]
@@ -103,9 +113,11 @@ impl Scratch {
         if self.bb_epoch == 0 {
             self.copy_epoch.fill(0);
             self.const_epoch.fill(0);
+            self.addi_epoch.fill(0);
             self.bb_epoch = 1;
         }
         self.copy_active.clear();
+        self.addi_active.clear();
     }
 
     #[inline]
@@ -199,6 +211,12 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
             out[0] = o(0, t);
             out[1] = i(1, 8);
             2
+        }
+        OP_LOAD_IDX => {
+            out[0] = o(0, t);
+            out[1] = i(1, 8);
+            out[2] = i(2, 8);
+            3
         }
         OP_STORE | OP_ATOMIC_STORE => {
             out[0] = i(0, 8);
@@ -477,7 +495,7 @@ fn int_kind_1_4(ty: u8) -> u8 {
 #[inline]
 fn gpr_fwd_prod_kind(op: &Op) -> u8 {
     match op.code {
-        OP_CONST | OP_COPY | OP_LOAD | OP_TRUNC => int_kind_1_4(op.ty),
+        OP_CONST | OP_COPY | OP_LOAD | OP_LOAD_IDX | OP_TRUNC => int_kind_1_4(op.ty),
         // Guard `OP_FRAMEADDR` with `a >= 1 << 24` because `FuncBuilder::finish` rewrites `op.flags = 1` on those.
         OP_FRAMEADDR => {
             if op.a < (1 << 24) { 4 } else { 0 }
@@ -532,7 +550,7 @@ fn gpr_cons_a_kind(op: &Op) -> u8 {
             TY_I32 => 3,
             _ => 0,
         },
-        OP_LOAD | OP_ATOMIC_LOAD | OP_PTRIDX => 4,
+        OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_PTRIDX => 4,
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDI
         | OP_SUBI | OP_ANDI | OP_ORI | OP_SHLI | OP_LSHRI | OP_NEG | OP_NOT | OP_ADDOVF_U | OP_SUBOVF_U
         | OP_MULOVF_U | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT
@@ -556,7 +574,7 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
     match op.code {
         OP_STORE => (4, 0),
         OP_ATOMIC_STORE if op.ty != TY_I128 => (4, 0),
-        OP_PTRIDX => (4, 2),
+        OP_PTRIDX | OP_LOAD_IDX => (4, 2),
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDOVF_U
         | OP_SUBOVF_U | OP_MULOVF_U => {
             let k = int_kind_1_4(op.ty);
@@ -688,6 +706,113 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
     }
 }
 
+/// Whether `off` is a valid scaled ARM64 immediate byte offset for `OP_LOAD` / `OP_STORE` of type `ty`, matching
+/// `ops_mem.rs` (`S_B` / `S_B | S_PLUS8` unsigned 12-bit scaled reach).
+#[inline]
+fn load_store_off_ok(ty: u8, off: u64) -> bool {
+    if (ty as usize) >= N_TY {
+        return false;
+    }
+    let s = TY_LOG2[ty as usize] as u32;
+    if s == 4 {
+        (off & 7) == 0 && (off.saturating_add(8) >> 3) < 4096
+    } else {
+        (off & ((1u64 << s) - 1)) == 0 && (off >> s) < 4096
+    }
+}
+
+/// Fuses intra-BB `t = OP_PTRIDX(TY_I64, sh, base, idx); v = OP_LOAD(ty, t, 0)` (clean single-read `t`, non-128 `ty`,
+/// `sh in 0..=4`) into `v = OP_LOAD_IDX(ty, sh, base, idx); NOP` when neither `base` nor `idx` is clobbered between
+/// `OP_PTRIDX` and `OP_LOAD`.
+fn fuse_ptridx_load(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
+    let len = ops.len();
+    for i in 1..len {
+        let op = ops[i];
+        if op.code != OP_PTRIDX || op.ty != TY_I64 {
+            continue;
+        }
+        let sh = op.flags & 7;
+        if sh > 4 {
+            continue;
+        }
+        let t = op.d;
+        if sc.clean_size(t, max_off) != 8 || sc.reads[t as usize] != 1 {
+            continue;
+        }
+        let base = op.a;
+        let idx = op.b;
+        if !base.is_multiple_of(8) || base + 8 > reach(8) || !idx.is_multiple_of(8) || idx + 8 > reach(8) {
+            continue;
+        }
+        let both_clean = sc.clean_size(base, max_off) == 8 && sc.clean_size(idx, max_off) == 8;
+        for j in (i + 1)..len {
+            if sc.is_head[j] {
+                break;
+            }
+            let next = ops[j];
+            if next.code == OP_NOP {
+                continue;
+            }
+            if next.code == OP_LOAD
+                && (next.flags & 7) == 0
+                && next.a == t
+                && next.b == 0
+                && matches!(next.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_F32 | TY_F64 | TY_PTR)
+            {
+                ops[j] = Op { code: OP_LOAD_IDX, ty: next.ty, flags: sh, d: next.d, a: base, b: idx };
+                ops[i] = NOP;
+                sc.reads[t as usize] = 0;
+                sc.writes[t as usize] = sc.writes[t as usize].saturating_sub(1);
+                break;
+            }
+            if ends_bb(next.code) {
+                break;
+            }
+            let (acc, n) = op_accesses(&next);
+            let mut hazard = false;
+            for a in &acc[..n] {
+                let s = slot_of(&next, a.field);
+                if a.input {
+                    if s == t {
+                        hazard = true;
+                        break;
+                    }
+                } else {
+                    let s_end = s.saturating_add(a.size);
+                    if (s < t + 8 && s_end > t)
+                        || (s < base + 8 && s_end > base)
+                        || (s < idx + 8 && s_end > idx)
+                    {
+                        hazard = true;
+                        break;
+                    }
+                }
+            }
+            if hazard {
+                break;
+            }
+            if !both_clean
+                && matches!(
+                    next.code,
+                    OP_STORE
+                        | OP_MEMCPY
+                        | OP_COPYN
+                        | OP_ATOMIC_STORE
+                        | OP_ATOMIC_XCHG
+                        | OP_ATOMIC_CAS
+                        | OP_FETCH_ADD..=OP_FETCH_NAND
+                        | OP_VST
+                        | OP_ZST
+                        | OP_INSN
+                        | OP_TLSADDR
+                )
+            {
+                break;
+            }
+        }
+    }
+}
+
 #[inline]
 fn aligned_and_in_reach(slot: u32, kind_1_4: u8) -> bool {
     let s = (kind_1_4 - 1) as u32;
@@ -697,7 +822,7 @@ fn aligned_and_in_reach(slot: u32, kind_1_4: u8) -> bool {
 /// Conservative exact subset of `concorde_codegen::cpu::tables::Tables::can_forward` on integer/pointer ops.
 #[inline]
 fn exact_can_forward(prev: &Op, curr: &Op) -> bool {
-    if matches!(curr.code, OP_LOAD | OP_ATOMIC_LOAD | OP_STORE | OP_ATOMIC_STORE | OP_ARG) {
+    if matches!(curr.code, OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_STORE | OP_ATOMIC_STORE | OP_ARG) {
         return false;
     }
     let cons = gpr_cons_a_kind(curr);
@@ -716,7 +841,8 @@ fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
         && aligned_and_in_reach(curr.b, cons_b)
 }
 
-/// Conservative exact subset of `Tables::can_forward_x9` (`1` = `OP_LOAD` ptr `a`, `2` = `OP_STORE` ptr `d`).
+/// Conservative exact subset of `Tables::can_forward_x9` (`1` = `OP_LOAD` ptr `a`, `2` = `OP_STORE` ptr `d`,
+/// `3` = `OP_LOAD_IDX` ptr `a`).
 #[inline]
 fn exact_can_forward_x9(prev: &Op, curr: &Op) -> u8 {
     if gpr_fwd_prod_kind(prev) != 4 {
@@ -726,6 +852,8 @@ fn exact_can_forward_x9(prev: &Op, curr: &Op) -> u8 {
         1
     } else if curr.code == OP_STORE && prev.d == curr.d && aligned_and_in_reach(curr.d, 4) {
         2
+    } else if curr.code == OP_LOAD_IDX && prev.d == curr.a && aligned_and_in_reach(curr.a, 4) {
+        3
     } else {
         0
     }
@@ -761,6 +889,10 @@ fn exact_can_skip_store(curr: &Op, next: &Op) -> bool {
         2 => {
             let (na, cd) = (next.a as u64, curr.d as u64);
             na + 16 <= cd || na >= cd + 8
+        }
+        3 => {
+            let (nb, cd) = (next.b as u64, curr.d as u64);
+            nb + 32 <= cd || nb >= cd + 8
         }
         _ => false,
     }
@@ -1001,9 +1133,9 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
             return;
         }
         let allowed = match op.code {
-            OP_CONST | OP_COPY | OP_TRUNC | OP_ZEXT | OP_SEXT | OP_GLOBALADDR | OP_FUNCADDR | OP_LOAD | OP_STORE
-            | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT | OP_ICMP_EQ..=OP_ICMP_SLE
-            | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_RET | OP_RETI => true,
+            OP_CONST | OP_COPY | OP_TRUNC | OP_ZEXT | OP_SEXT | OP_GLOBALADDR | OP_FUNCADDR | OP_LOAD | OP_LOAD_IDX
+            | OP_STORE | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT
+            | OP_ICMP_EQ..=OP_ICMP_SLE | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_RET | OP_RETI => true,
             OP_PARAM => (op.flags & 7) <= 7,
             _ => false,
         };
@@ -1033,6 +1165,9 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
                     if op.code == OP_LOAD {
                         ((1..=3).contains(&ca) && aligned_and_in_reach(op.a, 4))
                             || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 1)
+                    } else if op.code == OP_LOAD_IDX {
+                        ((1..=3).contains(&ca) && aligned_and_in_reach(op.a, 4))
+                            || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 3)
                     } else if op.code == OP_STORE {
                         let ak = gpr_cons_a_kind(op);
                         (1..=3).contains(&ca) && ak != 0 && aligned_and_in_reach(op.a, ak)
@@ -1647,6 +1782,28 @@ pub(crate) fn optimize_ops(
             *op = NOP;
             continue;
         }
+        // Fold intra-BB `p1 = OP_ADDI(base, off1)` directly into `OP_LOAD [p1 + off2]` / `OP_STORE [p1 + off2]`.
+        if op.code == OP_LOAD {
+            let pi = op.a as usize;
+            if pi < max_off && sc.addi_epoch[pi] == bb_ep {
+                let base = sc.addi_base[pi];
+                let new_off = (op.b as u64).saturating_add(sc.addi_off[pi] as u64);
+                if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
+                    op.a = base;
+                    op.b = new_off as u32;
+                }
+            }
+        } else if op.code == OP_STORE {
+            let pi = op.d as usize;
+            if pi < max_off && sc.addi_epoch[pi] == bb_ep {
+                let base = sc.addi_base[pi];
+                let new_off = (op.b as u64).saturating_add(sc.addi_off[pi] as u64);
+                if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
+                    op.d = base;
+                    op.b = new_off as u32;
+                }
+            }
+        }
         // Fold `OP_CONST` into immediate arithmetic/shift/compare forms (`TY_I8..=TY_I64 | TY_PTR`).
         if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let sz = tsz(op.ty) as u8;
@@ -1716,6 +1873,7 @@ pub(crate) fn optimize_ops(
                 if wi < max_off {
                     sc.copy_epoch[wi] = 0;
                     sc.const_epoch[wi] = 0;
+                    sc.addi_epoch[wi] = 0;
                 }
                 sc.copy_active.retain(|&k| {
                     let ki = k as usize;
@@ -1728,9 +1886,20 @@ pub(crate) fn optimize_ops(
                         true
                     }
                 });
+                sc.addi_active.retain(|&k| {
+                    let ki = k as usize;
+                    if sc.addi_epoch[ki] != bb_ep {
+                        false
+                    } else if sc.addi_base[ki] == w {
+                        sc.addi_epoch[ki] = 0;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
-        // Record new intra-BB copy / constant facts on clean scalar slots.
+        // Record new intra-BB copy / constant / pointer-offset facts on clean scalar slots.
         if op.code == OP_COPY && op.d != op.a {
             let dsz = sc.clean_size(op.d, max_off);
             if dsz != 0 && sc.clean_size(op.a, max_off) == dsz {
@@ -1745,6 +1914,14 @@ pub(crate) fn optimize_ops(
                     sc.const_epoch[di] = bb_ep;
                     sc.const_val[di] = sc.const_val[ai];
                 }
+                if dsz == 8 && sc.addi_epoch[ai] == bb_ep {
+                    if sc.addi_epoch[di] != bb_ep {
+                        sc.addi_active.push(op.d);
+                    }
+                    sc.addi_epoch[di] = bb_ep;
+                    sc.addi_base[di] = sc.addi_base[ai];
+                    sc.addi_off[di] = sc.addi_off[ai];
+                }
             }
         } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let dsz = sc.clean_size(op.d, max_off);
@@ -1752,6 +1929,27 @@ pub(crate) fn optimize_ops(
                 let di = op.d as usize;
                 sc.const_epoch[di] = bb_ep;
                 sc.const_val[di] = op.a as u64 | ((op.b as u64) << 32);
+            }
+        } else if op.code == OP_ADDI && matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a {
+            if sc.clean_size(op.d, max_off) == 8 && sc.clean_size(op.a, max_off) == 8 {
+                let di = op.d as usize;
+                let ai = op.a as usize;
+                let (base, off) = if sc.addi_epoch[ai] == bb_ep {
+                    match sc.addi_off[ai].checked_add(op.b) {
+                        Some(sum) => (sc.addi_base[ai], sum),
+                        None => (op.a, op.b),
+                    }
+                } else {
+                    (op.a, op.b)
+                };
+                if base != op.d {
+                    if sc.addi_epoch[di] != bb_ep {
+                        sc.addi_active.push(op.d);
+                    }
+                    sc.addi_epoch[di] = bb_ep;
+                    sc.addi_base[di] = base;
+                    sc.addi_off[di] = off;
+                }
             }
         }
     }
@@ -1775,10 +1973,11 @@ pub(crate) fn optimize_ops(
             }
         }
     }
-    // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` (incl. `sub=1` `#imm12` and swapped LHS constants) BEFORE backward DCE so
-    // any newly dead `OP_CONST` is compacted out too.
+    // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` (incl. `sub=1` `#imm12` and swapped LHS constants) and
+    // `OP_PTRIDX` + `OP_LOAD` -> `OP_LOAD_IDX` BEFORE backward DCE so dead intermediates compact out too.
     coalesce_dest_copies(sc, ops, max_off);
     fuse_icmp_jmp(sc, ops, max_off);
+    fuse_ptridx_load(sc, ops, max_off);
     // Backward pure-scalar DCE.
     for i in (1..len).rev() {
         let op = ops[i];
@@ -2565,5 +2764,130 @@ mod tests {
         assert_eq!((s8_pos[2].code, s8_pos[2].flags & 7, s8_pos[2].b), (OP_ICMP_SLT, 1, 42));
         assert_eq!(gpr_cons_a_kind(&s8_pos[2]), 0, "signed TY_I8 sub=1 uses Ext::SignW so CA must be 0");
         assert_eq!(gpr_cons_b_kind(&s8_pos[2]), (0, 0), "sub=1 immediate op.b must have CB == 0");
+    }
+
+    #[test]
+    fn peephole_folds_addi_pointer_offsets_into_load_and_store_and_dces_addi() {
+        let mut sc = Scratch::default();
+        let mut blocks = vec![];
+
+        // 1. Chained `p1 = p + 8; p2 = p1 + 16; v = load [p2 + 8]; store [p1 + 24], v` folds both onto `p + 32`,
+        //    DCEs both `OP_ADDI`s, and promotes to a 0-word frameless leaf!
+        let mut chained = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_ADDI, TY_I64, 24, 16, 8),
+            op(OP_ADDI, TY_I64, 32, 24, 16),
+            op(OP_LOAD, TY_I64, 40, 32, 8),
+            op(OP_STORE, TY_I64, 24, 40, 24),
+            op(OP_RETI, TY_I64, 0, 40, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut chained, &mut blocks, 0, false, true);
+        assert_eq!(n, 5, "both chained OP_ADDI ops must fold into load/store and compact out");
+        assert_eq!((chained[2].code, chained[2].a, chained[2].b), (OP_LOAD, 16, 32));
+        assert_eq!((chained[3].code, chained[3].d, chained[3].b), (OP_STORE, 16, 32));
+        assert_eq!(chained[0].flags, 4, "folded register-only load+store leaf must promote to frameless");
+
+        // 2. Overwriting `base` invalidates `addi` fact: `p1 = p + 8; p = p + 16; v = load [p1 + 0]` must NOT fold!
+        let mut clobbered = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_ADDI, TY_I64, 24, 16, 8),
+            op(OP_ADDI, TY_I64, 16, 16, 16),
+            op(OP_LOAD, TY_I64, 32, 24, 0),
+            op(OP_RETI, TY_I64, 0, 32, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut clobbered, &mut blocks, 0, false, true);
+        assert_eq!(n, 6);
+        assert_eq!((clobbered[4].code, clobbered[4].a, clobbered[4].b), (OP_LOAD, 24, 0));
+
+        // 3. Unaligned offset (`4` for `TY_I64`) and out-of-reach offset (`32768` for `TY_I64`) must NOT fold.
+        let mut unaligned = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_ADDI, TY_I64, 24, 16, 4),
+            op(OP_LOAD, TY_I64, 32, 24, 0),
+            op(OP_RETI, TY_I64, 0, 32, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut unaligned, &mut blocks, 0, false, true);
+        assert_eq!(n, 5);
+        assert_eq!((unaligned[3].code, unaligned[3].a, unaligned[3].b), (OP_LOAD, 24, 0));
+
+        let mut too_far = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_ADDI, TY_I64, 24, 16, 32768),
+            op(OP_LOAD, TY_I64, 32, 24, 0),
+            op(OP_RETI, TY_I64, 0, 32, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut too_far, &mut blocks, 0, false, true);
+        assert_eq!(n, 5);
+        assert_eq!((too_far[3].code, too_far[3].a, too_far[3].b), (OP_LOAD, 24, 0));
+    }
+
+    #[test]
+    fn peephole_fuses_ptridx_and_load_into_load_idx_frameless_leaf() {
+        let mut sc = Scratch::default();
+        let mut blocks = vec![];
+
+        // 1. `fn get(p: *const u64, idx: usize) -> u64`: `OP_PTRIDX(sh=3) + OP_LOAD(0)` -> `OP_LOAD_IDX(sh=3)`
+        //    with `CA`/`CB` in `x12..x14`, `OP_PROLOGUE(sub=4)` (0 words), and `OP_RETI(sub=1)`!
+        let mut fused = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
+            op(OP_LOAD, TY_I64, 40, 32, 0),
+            op(OP_RETI, TY_I64, 0, 40, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut fused, &mut blocks, 0, false, true);
+        assert_eq!(n, 5, "OP_PTRIDX + OP_LOAD must fuse into OP_LOAD_IDX and compact out");
+        assert_eq!(fused[3].code, OP_LOAD_IDX);
+        assert_eq!((fused[3].ty, fused[3].flags & 7, fused[3].d, fused[3].a, fused[3].b), (TY_I64, 3, 40, 16, 24));
+        assert_ne!(ca(fused[3].flags), 0, "OP_LOAD_IDX base pointer must be served from CA cache reg");
+        assert_ne!(cb(fused[3].flags), 0, "OP_LOAD_IDX index must be served from CB cache reg");
+        assert_eq!(fused[0].flags, 4, "OP_LOAD_IDX leaf must promote to 0-word frameless prologue");
+        assert_eq!(fused[4].flags & 7, 1, "OP_LOAD_IDX leaf must promote to frameless OP_RETI sub=1");
+
+        // 2. Guard: `TY_I128` has no `OP_LOAD_IDX` stencil -> must NOT fuse.
+        let mut i128_load = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            Op { code: OP_PTRIDX, ty: TY_I64, flags: 4, d: 32, a: 16, b: 24 },
+            op(OP_LOAD, TY_I128, 48, 32, 0),
+            op(OP_RETI, TY_I128, 0, 48, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut i128_load, &mut blocks, 0, false, true);
+        assert_eq!(n, 6);
+        assert_eq!(i128_load[4].code, OP_LOAD);
+
+        // 3. Guard: non-zero `OP_LOAD.b` must NOT fuse.
+        let mut nonzero_off = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
+            op(OP_LOAD, TY_I64, 40, 32, 8),
+            op(OP_RETI, TY_I64, 0, 40, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut nonzero_off, &mut blocks, 0, false, true);
+        assert_eq!(n, 6);
+        assert_eq!(nonzero_off[4].code, OP_LOAD);
+
+        // 4. Guard: clobbered `idx` between `OP_PTRIDX` and `OP_LOAD` must NOT fuse.
+        let mut clobbered_idx = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
+            op(OP_ADDI, TY_I64, 24, 24, 1),
+            op(OP_LOAD, TY_I64, 40, 32, 0),
+            op(OP_ADD, TY_I64, 48, 40, 24),
+            op(OP_RETI, TY_I64, 0, 48, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut clobbered_idx, &mut blocks, 0, false, true);
+        assert_eq!(n, 8);
+        assert_eq!(clobbered_idx[5].code, OP_LOAD);
     }
 }

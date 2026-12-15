@@ -457,24 +457,29 @@ impl Expander {
         }
         debug_assert_eq!(self.toks.len(), base);
         let cols = Cols::spare(&mut self.toks, end - base);
-        self.par_each(copies.len(), copies.len(), |j| {
-            let (w, i) = copies[j];
-            let s = &lanes[w].specs[i as usize];
-            let (from, to, n) = (s.lo as usize, place[w][i as usize] as usize - base, (s.hi - s.lo) as usize);
-            let t = &lanes[w].toks;
-            // SAFETY: output `j` owns its place `to..to + n` in the spare range (places come from a running sum).
-            unsafe {
-                cols.kind.slice_mut(to, to + n).copy_from_slice(&t.kind[from..from + n]);
-                cols.flags.slice_mut(to, to + n).copy_from_slice(&t.flags[from..from + n]);
-                cols.lo.slice_mut(to, to + n).copy_from_slice(&t.lo[from..from + n]);
-                cols.hi.slice_mut(to, to + n).copy_from_slice(&t.hi[from..from + n]);
-                cols.aux.slice_mut(to, to + n).copy_from_slice(&t.aux[from..from + n]);
-                let ctx = cols.ctx.slice_mut(to, to + n);
-                if real.is_empty() || lanes[w].prov_spec.is_empty() {
-                    ctx.copy_from_slice(&t.ctx[from..from + n]);
-                } else {
-                    for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
-                        *d = map(real, c);
+        const COPY_BLOCK: usize = 16;
+        let n_blocks = copies.len().div_ceil(COPY_BLOCK);
+        self.par_each(n_blocks, copies.len(), |blk| {
+            let lo_j = blk * COPY_BLOCK;
+            let hi_j = (lo_j + COPY_BLOCK).min(copies.len());
+            for &(w, i) in &copies[lo_j..hi_j] {
+                let s = &lanes[w].specs[i as usize];
+                let (from, to, n) = (s.lo as usize, place[w][i as usize] as usize - base, (s.hi - s.lo) as usize);
+                let t = &lanes[w].toks;
+                // SAFETY: output owns its place `to..to + n` in the spare range (places come from a running sum).
+                unsafe {
+                    cols.kind.slice_mut(to, to + n).copy_from_slice(&t.kind[from..from + n]);
+                    cols.flags.slice_mut(to, to + n).copy_from_slice(&t.flags[from..from + n]);
+                    cols.lo.slice_mut(to, to + n).copy_from_slice(&t.lo[from..from + n]);
+                    cols.hi.slice_mut(to, to + n).copy_from_slice(&t.hi[from..from + n]);
+                    cols.aux.slice_mut(to, to + n).copy_from_slice(&t.aux[from..from + n]);
+                    let ctx = cols.ctx.slice_mut(to, to + n);
+                    if real.is_empty() || lanes[w].prov_spec.is_empty() {
+                        ctx.copy_from_slice(&t.ctx[from..from + n]);
+                    } else {
+                        for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
+                            *d = map(real, c);
+                        }
                     }
                 }
             }

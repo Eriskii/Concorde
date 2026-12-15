@@ -164,8 +164,9 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
     if (forward_b_mov(blob, curr, next, next_id) != 0u) {
         uint cons_b = (info1 >> 22) & 7u;
         ulong sz = 1ul << fwd_scale(cons_b);
+        ulong na_sz = (((info1 >> 25) & 3u) == 3u) ? 8ul : sz;
         ulong na = ulong(next.a), cd = ulong(curr.d);
-        return na + sz <= cd || na >= cd + sz;
+        return na + na_sz <= cd || na >= cd + sz;
     }
     if (can_forward_x9(blob, curr, next, next_id)) {
         uint cx9 = (info1 >> 25) & 3u;

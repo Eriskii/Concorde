@@ -56,8 +56,12 @@ impl Chk<'_> {
 
     /// Hash of the resolved types: an attempt whose inputs did not change since the last failure is skipped.
     pub fn fingerprint(&mut self, tys: &[u32]) -> u64 {
-        let r = self.resolved(tys);
-        Self::hash_resolved(&r)
+        let mut h = 0xcbf29ce484222325u64;
+        for &t in tys {
+            let r = if t == UNSET || t == NONE { t } else { self.resolve(t) };
+            h = (h ^ r as u64).wrapping_mul(0x100000001b3);
+        }
+        h
     }
 
     /// The types resolved (`resolve` of each).
@@ -66,6 +70,7 @@ impl Chk<'_> {
     }
 
     /// `fingerprint` of types already resolved.
+    #[inline]
     pub fn hash_resolved(r: &[u32]) -> u64 {
         let mut h = 0xcbf29ce484222325u64;
         for &t in r {
@@ -76,6 +81,13 @@ impl Chk<'_> {
 
     /// Normalizes `<args[0] as Trait<..>>::item` with resolved args: the term (in the caller's variables) or `None`.
     pub fn solve_proj(&mut self, bi: usize, item: u32, args: &[u32]) -> Result<u32, Status> {
+        if args.len() <= 8 {
+            let mut buf = [0u32; 8];
+            for (i, &t) in args.iter().enumerate() {
+                buf[i] = if t == UNSET || t == NONE { t } else { self.resolve(t) };
+            }
+            return self.solve_proj_resolved(bi, item, &buf[..args.len()]);
+        }
         let r = self.resolved(args);
         self.solve_proj_resolved(bi, item, &r)
     }
@@ -111,12 +123,19 @@ impl Chk<'_> {
 
     /// `solve_trait` with the whole answer (why an `Err` is one).
     pub fn solve_trait_ans(&mut self, bi: usize, trait_def: u32, args: &[u32], apply: bool) -> Answer {
+        if args.len() <= 8 {
+            let mut buf = [0u32; 8];
+            for (i, &t) in args.iter().enumerate() {
+                buf[i] = if t == UNSET || t == NONE { t } else { self.resolve(t) };
+            }
+            return self.solve_trait_resolved_ans(bi, trait_def, &buf[..args.len()], apply);
+        }
         let r = self.resolved(args);
         self.solve_trait_resolved_ans(bi, trait_def, &r, apply)
     }
 
     /// `solve_trait_ans` with `r` resolved already.
-    fn solve_trait_resolved_ans(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Answer {
+    pub(crate) fn solve_trait_resolved_ans(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Answer {
         self.set_body_krate(bi);
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
@@ -151,23 +170,25 @@ impl Chk<'_> {
         }
         let Some(rec) = self.s.w.impls.get(sol.ans.rec as usize) else { return };
         let def = rec.def;
-        let ia = self.s.tcx.list(sol.ans.args).to_vec();
+        let w = self.w;
+        let w_preds = w.preds_of(def);
+        if w_preds.is_empty() {
+            return;
+        }
+        let mut ia = self.s.tcx.list(sol.ans.args).to_vec();
         if ia.contains(&UNSET) {
             return;
         }
-        let ia: Vec<u32> = ia.into_iter().map(|a| self.s.tcx.uncanon(a, &sol.vars)).collect();
+        for a in &mut ia {
+            *a = self.s.tcx.uncanon(*a, &sol.vars);
+        }
         // Projection where-clauses too (`F: FnOnce() -> T` is `<F as FnOnce<()>>::Output == T`): once `F` is known
         // its output decides `T` (rule 461).
-        let projs: Vec<(u32, u32)> = self
-            .s
-            .w
-            .preds_of(def)
-            .iter()
-            .filter(|p| p.kind == concorde_ty::consts::pk::PROJ && !p.neg)
-            .map(|p| (p.a, p.b))
-            .collect();
-        for (a, b) in projs {
-            let (alias, term) = (self.s.tcx.subst(a, &ia), self.s.tcx.subst(b, &ia));
+        for pr in w_preds {
+            if pr.kind != concorde_ty::consts::pk::PROJ || pr.neg {
+                continue;
+            }
+            let (alias, term) = (self.s.tcx.subst(pr.a, &ia), self.s.tcx.subst(pr.b, &ia));
             let open = [alias, term].iter().any(|&x| {
                 let r = self.resolve(x);
                 self.s.tcx.arg_flags(r) & tf::HAS_INFER != 0
@@ -177,17 +198,17 @@ impl Chk<'_> {
                 self.push_proj(bi, alias, term);
             }
         }
-        let preds: Vec<(u32, u32)> = self
-            .s
-            .w
-            .preds_of(def)
-            .iter()
-            .filter(|p| p.kind == concorde_ty::consts::pk::TRAIT && !p.neg && p.b != self.lang.sized)
-            .map(|p| (p.b, p.a))
-            .collect();
-        for (tr, a) in preds {
-            let l = self.s.tcx.list(a).to_vec();
-            let args: Vec<u32> = l.iter().map(|&x| self.s.tcx.subst(x, &ia)).collect();
+        let mut args = Vec::new();
+        for pr in w_preds {
+            if pr.kind != concorde_ty::consts::pk::TRAIT || pr.neg || pr.b == self.lang.sized {
+                continue;
+            }
+            args.clear();
+            let n = self.s.tcx.list(pr.a).len();
+            for j in 0..n {
+                let x = self.s.tcx.list(pr.a)[j];
+                args.push(self.s.tcx.subst(x, &ia));
+            }
             let open = args.iter().any(|&x| {
                 let r = self.resolve(x);
                 self.s.tcx.arg_flags(r) & tf::HAS_INFER != 0
@@ -196,13 +217,16 @@ impl Chk<'_> {
                 continue;
             }
             let li = self.s.tcx.intern_list(&args);
-            self.push(pk::OBLIG, bi, NONE, tr, li, 0);
+            self.push(pk::OBLIG, bi, NONE, pr.b, li, 0);
         }
     }
 
     /// Whether `a` is or holds a const inference variable (`a` resolved: `resolve` follows the bound ones). The walk
     /// is bounded (a type sharing subterms is a DAG): past 1024 nodes the answer is no.
     fn open_const(&self, a: u32) -> bool {
+        if self.const_vars.is_empty() {
+            return false;
+        }
         let tcx = &self.s.tcx;
         if tcx.arg_flags(a) & tf::HAS_INFER == 0 {
             return false;

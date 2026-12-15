@@ -22,6 +22,27 @@ pub fn define(g: &mut Gen) {
         }
         stv(a, ty, 0, S_D);
     });
+    // LoadIdx: d = *(ty*)(ptr_slot(a) + (idx_slot(b) << sub)) for `sub in 0..=4` (non-128 types).
+    // Uses a single ARM64 register-offset `ldr` (4 words total) when `sub == 0` or `sub == TY_LOG2[ty]`,
+    // and `add x9, x9, x1, lsl #sub; ldr [x9]` (5 words) for mismatched scales.
+    for &ty in &[TY_I8, TY_I16, TY_I32, TY_I64, TY_F32, TY_F64, TY_PTR] {
+        let s = TY_LOG2[ty as usize] as u32;
+        for sh in 0..5u8 {
+            let mut a = Asm::new();
+            a.ld(3, Ext::Zero, 9, SP, S_A);
+            a.ld(3, Ext::Zero, 1, SP, S_B);
+            if sh == 0 {
+                a.ld_idx(s, 0, 9, 1, false);
+            } else if sh as u32 == s {
+                a.ld_idx(s, 0, 9, 1, true);
+            } else {
+                a.add_lsl(9, 9, 1, sh as u32);
+                a.ld(s, Ext::Zero, 0, 9, S_NONE);
+            }
+            stv(&mut a, ty, 0, S_D);
+            g.def(OP_LOAD_IDX, ty, sh, a);
+        }
+    }
     // Store: *(ty*)(ptr_slot(d) + b) = a
     g.each_ty(OP_STORE, &MOVE_TYS, |ty, a| {
         let s = TY_LOG2[ty as usize] as u32;

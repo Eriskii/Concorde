@@ -1,25 +1,46 @@
 //! The wave driver: setup, constraint generation, rounds of unify + fire until nothing changes, fallback phases.
 
 use crate::ast::Body;
-use crate::cx::{BodyInfo, Chk, Lang};
+use crate::cx::{BodyInfo, Chk, ChkScratch, Lang, cf};
 use crate::facts::Facts;
 use crate::fire::Fire;
-use crate::infer::Infer;
 use crate::stats::WaveStats;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{NONE, UNSET, pk as ppk, tf, tk, ty};
-use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Status, World};
 
 pub const MAX_ROUNDS: usize = 400;
 
 impl<'w> Chk<'w> {
-    pub fn new(f: &'w Facts, w: &'w World, mut s: Solver<'w>, lang: &'w Lang, bodies: Vec<&'w Body>) -> Chk<'w> {
-        let mut bi = vec![];
+    pub fn new(f: &'w Facts, w: &'w World, s: Solver<'w>, lang: &'w Lang, bodies: Vec<&'w Body>) -> Chk<'w> {
+        Self::new_with_scratch(f, w, s, lang, bodies, ChkScratch::default())
+    }
+
+    /// Like [`Chk::new`], reusing per-worker scratch buffers from `sc` (returned via [`Chk::into_parts`]) after
+    /// resetting every field so no state can leak across waves.
+    pub fn new_with_scratch(
+        f: &'w Facts,
+        w: &'w World,
+        mut s: Solver<'w>,
+        lang: &'w Lang,
+        bodies: Vec<&'w Body>,
+        mut sc: ChkScratch,
+    ) -> Chk<'w> {
+        let mut bi = Vec::with_capacity(bodies.len());
         let mut n = 0u32;
+        let has_body_traits = !f.body_traits.is_empty();
+        let mut last_kr: Option<Option<u32>> = None;
+        let mut last_mod = NONE;
+        let mut last_base_scope: &'w [u32] = &[];
+        let mut last_has_alias = false;
+        let has_crate_flags = !lang.crate_flags.is_empty();
         for b in &bodies {
             let def = b.def;
-            s.set_krate(f.krate.get(def as usize).copied());
+            let bk = f.krate.get(def as usize).copied();
+            if last_kr != Some(bk) {
+                s.set_krate(bk);
+                last_kr = Some(bk);
+            }
             let env = s.env_of_def(def);
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
@@ -38,8 +59,17 @@ impl<'w> Chk<'w> {
                 }
             } else if sig == 0 || s.tcx.kind(sig) != tk::FN_PTR || s.tcx.flags(sig) & tf::HAS_UNSUPPORTED != 0 {
                 unsup = Some("signature not lowered".to_string());
+            } else if s.tcx.flags(sig) & tf::HAS_PROJ == 0 {
+                let l = s.tcx.list(s.tcx.ent(sig)[1]);
+                let plen = l.len() - 2;
+                if plen > 0 {
+                    params = l[1..1 + plen].to_vec();
+                }
+                ret = l[l.len() - 1];
             } else {
-                let l = s.tcx.list(s.tcx.ent(sig)[1]).to_vec();
+                sc.tmp.sig_list.clear();
+                sc.tmp.sig_list.extend_from_slice(s.tcx.list(s.tcx.ent(sig)[1]));
+                let l = &sc.tmp.sig_list;
                 let norm = |s: &mut Solver<'w>, t: u32| {
                     if s.tcx.flags(t) & tf::HAS_PROJ == 0 {
                         return t;
@@ -53,79 +83,90 @@ impl<'w> Chk<'w> {
                 params = l[1..l.len() - 1].iter().map(|&t| norm(&mut s, t)).collect();
                 ret = norm(&mut s, l[l.len() - 1]);
             }
-            let base_scope: &'w [u32] = f.scope_traits.get(&f.module_of[def as usize]).map_or(&[], Vec::as_slice);
-            let mut has_alias = base_scope.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS);
-            let mut extras: Vec<u32> = Vec::new();
+            let m = f.module_of[def as usize];
+            let (base_scope, mut has_alias) = if m == last_mod {
+                (last_base_scope, last_has_alias)
+            } else {
+                let bs: &'w [u32] = f.scope_traits.get(&m).map_or(&[], Vec::as_slice);
+                let ha = bs.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS);
+                last_mod = m;
+                last_base_scope = bs;
+                last_has_alias = ha;
+                (bs, ha)
+            };
+            sc.tmp.extras.clear();
             // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
-            let mut o = def;
-            for _ in 0..16 {
-                if o == NONE
-                    || !matches!(
-                        w.kind(o),
-                        dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC
-                    )
-                {
-                    break;
-                }
-                if let Some(ts) = f.body_traits.get(&o) {
-                    for &t in ts {
-                        if base_scope.binary_search(&t).is_err() && !extras.contains(&t) {
-                            if w.kind(t) == dk::TRAIT_ALIAS {
-                                has_alias = true;
+            if has_body_traits {
+                let mut o = def;
+                for _ in 0..16 {
+                    if o == NONE
+                        || !matches!(
+                            w.kind(o),
+                            dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC
+                        )
+                    {
+                        break;
+                    }
+                    if let Some(ts) = f.body_traits.get(&o) {
+                        for &t in ts {
+                            if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
+                                if w.kind(t) == dk::TRAIT_ALIAS {
+                                    has_alias = true;
+                                }
+                                sc.tmp.extras.push(t);
                             }
-                            extras.push(t);
                         }
                     }
+                    o = w.parent(o);
                 }
-                o = w.parent(o);
             }
             // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
             // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
             let imp = w.generics_parent(def);
             if imp != NONE && w.kind(imp) == dk::IMPL {
                 let tr = w.trait_of_impl(imp);
-                if tr != NONE && base_scope.binary_search(&tr).is_err() && !extras.contains(&tr) {
-                    extras.push(tr);
+                if tr != NONE && base_scope.binary_search(&tr).is_err() && !sc.tmp.extras.contains(&tr) {
+                    sc.tmp.extras.push(tr);
                 }
             }
-            let mut bound_traits: Vec<u32> = Vec::new();
+            sc.tmp.bound_traits.clear();
             let mut d = def;
             for _ in 0..4 {
                 if d == NONE {
                     break;
                 }
                 if w.kind(d) == dk::TRAIT {
-                    bound_traits.push(d);
+                    sc.tmp.bound_traits.push(d);
                 }
                 for pr in w.preds_of(d) {
                     if pr.kind == ppk::TRAIT && pr.a != 0 {
-                        bound_traits.push(pr.b);
+                        sc.tmp.bound_traits.push(pr.b);
                     }
                 }
                 d = w.generics_parent(d);
             }
             // Supertraits.
             let mut i = 0;
-            while i < bound_traits.len() && bound_traits.len() < 64 {
-                let t = bound_traits[i];
+            while i < sc.tmp.bound_traits.len() && sc.tmp.bound_traits.len() < 64 {
+                let t = sc.tmp.bound_traits[i];
                 for pr in w.preds_of(t) {
-                    if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !bound_traits.contains(&pr.b) {
-                        bound_traits.push(pr.b);
+                    if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !sc.tmp.bound_traits.contains(&pr.b) {
+                        sc.tmp.bound_traits.push(pr.b);
                     }
                 }
                 i += 1;
             }
-            for t in bound_traits {
-                if base_scope.binary_search(&t).is_err() && !extras.contains(&t) {
-                    extras.push(t);
+            for &t in &sc.tmp.bound_traits {
+                if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
+                    sc.tmp.extras.push(t);
                 }
             }
-            let traits = if !has_alias && extras.is_empty() {
+            let traits = if !has_alias && sc.tmp.extras.is_empty() {
                 std::borrow::Cow::Borrowed(base_scope)
             } else {
-                let mut v = Vec::with_capacity(base_scope.len() + extras.len());
+                let mut v = Vec::with_capacity(base_scope.len() + sc.tmp.extras.len());
                 v.extend_from_slice(base_scope);
-                v.extend_from_slice(&extras);
+                v.extend_from_slice(&sc.tmp.extras);
                 // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes
                 // `q.foo()` `Foo::foo`), through aliases of aliases.
                 if has_alias {
@@ -146,12 +187,18 @@ impl<'w> Chk<'w> {
                 v.dedup();
                 std::borrow::Cow::Owned(v)
             };
-            let kr = f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
+            let kr = bk.unwrap_or(u32::MAX);
             let edition = f.crate_edition.get(kr as usize).copied().unwrap_or(2024);
-            let feats = f.crate_features.get(kr as usize).map_or(&[][..], Vec::as_slice);
-            let pin_ergonomics = feats.iter().any(|x| x == "pin_ergonomics");
-            let arbitrary_self_types =
-                feats.iter().any(|x| x == "arbitrary_self_types" || x == "arbitrary_self_types_pointers");
+            let (pin_ergonomics, arbitrary_self_types) = if has_crate_flags {
+                let cfl = lang.crate_flags.get(kr as usize).copied().unwrap_or(0);
+                (cfl & cf::PIN_ERGONOMICS != 0, cfl & cf::ARBITRARY_SELF_TYPES != 0)
+            } else {
+                let feats = f.crate_features.get(kr as usize).map_or(&[][..], Vec::as_slice);
+                (
+                    feats.iter().any(|x| x == "pin_ergonomics"),
+                    feats.iter().any(|x| x == "arbitrary_self_types" || x == "arbitrary_self_types_pointers"),
+                )
+            };
             bi.push(BodyInfo {
                 base: n,
                 len: b.len() as u32,
@@ -165,70 +212,166 @@ impl<'w> Chk<'w> {
                 edition,
                 pin_ergonomics,
                 arbitrary_self_types,
+                has_closure_like: false,
             });
             n += b.len() as u32;
         }
         let nn = n as usize;
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
-        let inf = Infer::new(nn);
         let ents0 = s.tcx.n_ents() as u32;
         lang.coerce_adts.get_or_init(|| Chk::coerce_unsized_adts(w, &s.tcx));
+        // Reset every pooled buffer in `sc` cleanly while preserving heap capacity.
+        sc.inf.reset(nn);
+        sc.ty.clear();
+        sc.ty.resize(nn, UNSET);
+        sc.pexp.clear();
+        sc.pexp.resize(nn, UNSET);
+        sc.bm.clear();
+        sc.bm.resize(nn, 255);
+        sc.pend.clear();
+        sc.alive.clear();
+        if sc.by_body.len() > 256 {
+            sc.by_body.truncate(256);
+        }
+        for v in &mut sc.by_body {
+            v.clear();
+        }
+        if sc.by_body.len() < bodies.len() {
+            sc.by_body.resize_with(bodies.len(), Vec::new);
+        }
+        sc.pend_org.clear();
+        sc.callee.clear();
+        sc.adj.clear();
+        sc.target.clear();
+        sc.target.resize(nn, NONE);
+        sc.has_break.clear();
+        sc.has_break.resize(nn, false);
+        sc.const_vars.clear();
+        sc.closure_count.clear();
+        sc.closure_path.clear();
+        sc.closure_g.clear();
+        sc.closure_ret.clear();
+        sc.async_ret.clear();
+        sc.closures.clear();
+        sc.tail_coerce.clear();
+        sc.tail_coerce.resize(nn, false);
+        sc.ref_expect.clear();
+        sc.padj.clear();
+        sc.pover.clear();
+        sc.pmut.clear();
+        sc.cl_info.clear();
+        sc.cap_copy.clear();
+        sc.cl_expected.clear();
+        sc.coro.clear();
+        sc.cl_upvars.clear();
+        sc.never_to.clear();
+        sc.diverging.clear();
+        sc.never_scrut.clear();
+        sc.coerce_to.clear();
+        sc.expect_at.clear();
+        sc.opaque_vars.clear();
+        sc.errs.clear();
         Chk {
             f,
             w,
             s,
-            inf,
+            inf: sc.inf,
             lang,
             bodies,
             bi,
-            ty: vec![UNSET; nn],
-            pexp: vec![UNSET; nn],
-            bm: vec![255; nn],
-            pend: vec![],
-            alive: vec![],
-            by_body: vec![],
-            pend_org: vec![],
-            callee: FxMap::default(),
-            adj: FxMap::default(),
+            ty: sc.ty,
+            pexp: sc.pexp,
+            bm: sc.bm,
+            pend: sc.pend,
+            alive: sc.alive,
+            by_body: sc.by_body,
+            pend_org: sc.pend_org,
+            callee: sc.callee,
+            adj: sc.adj,
             n_nodes: nn,
             stats,
-            target: vec![NONE; nn],
-            has_break: vec![false; nn],
+            target: sc.target,
+            has_break: sc.has_break,
             phase: 0,
             pat_hold: false,
-            const_vars: vec![],
-            closure_count: FxMap::default(),
-            closure_path: FxMap::default(),
-            closure_g: FxMap::default(),
+            const_vars: sc.const_vars,
+            closure_count: sc.closure_count,
+            closure_path: sc.closure_path,
+            closure_g: sc.closure_g,
             use_eval: false,
             register_nested: false,
             closure_next: None,
-            closure_ret: FxMap::default(),
-            async_ret: FxMap::default(),
-            closures: vec![],
-            tail_coerce: vec![false; nn],
-            ref_expect: FxMap::default(),
-            padj: FxMap::default(),
-            pover: FxMap::default(),
-            pmut: Default::default(),
-            cl_info: FxMap::default(),
-            cap_copy: FxMap::default(),
-            cl_expected: FxMap::default(),
-            coro: FxMap::default(),
-            cl_upvars: FxMap::default(),
-            never_to: FxMap::default(),
-            diverging: vec![],
-            never_scrut: FxMap::default(),
-            coerce_to: FxMap::default(),
-            expect_at: FxMap::default(),
-            opaque_vars: vec![],
+            closure_ret: sc.closure_ret,
+            async_ret: sc.async_ret,
+            closures: sc.closures,
+            tail_coerce: sc.tail_coerce,
+            ref_expect: sc.ref_expect,
+            padj: sc.padj,
+            pover: sc.pover,
+            pmut: sc.pmut,
+            cl_info: sc.cl_info,
+            cap_copy: sc.cap_copy,
+            cl_expected: sc.cl_expected,
+            coro: sc.coro,
+            cl_upvars: sc.cl_upvars,
+            never_to: sc.never_to,
+            diverging: sc.diverging,
+            never_scrut: sc.never_scrut,
+            coerce_to: sc.coerce_to,
+            expect_at: sc.expect_at,
+            opaque_vars: sc.opaque_vars,
             ents0,
-            errs: vec![],
+            errs: sc.errs,
+            scratch_tmp: sc.tmp,
         }
     }
 
     pub fn into_solver(self) -> Solver<'w> {
         self.s
+    }
+
+    /// Returns the solver and the checker's reusable scratch storage for the worker's next chunk.
+    pub fn into_parts(self) -> (Solver<'w>, ChkScratch) {
+        let sc = ChkScratch {
+            inf: self.inf,
+            ty: self.ty,
+            pexp: self.pexp,
+            bm: self.bm,
+            pend: self.pend,
+            alive: self.alive,
+            by_body: self.by_body,
+            pend_org: self.pend_org,
+            callee: self.callee,
+            adj: self.adj,
+            target: self.target,
+            has_break: self.has_break,
+            const_vars: self.const_vars,
+            closure_count: self.closure_count,
+            closure_path: self.closure_path,
+            closure_g: self.closure_g,
+            closure_ret: self.closure_ret,
+            async_ret: self.async_ret,
+            closures: self.closures,
+            tail_coerce: self.tail_coerce,
+            ref_expect: self.ref_expect,
+            padj: self.padj,
+            pover: self.pover,
+            pmut: self.pmut,
+            cl_info: self.cl_info,
+            cap_copy: self.cap_copy,
+            cl_expected: self.cl_expected,
+            coro: self.coro,
+            cl_upvars: self.cl_upvars,
+            never_to: self.never_to,
+            diverging: self.diverging,
+            never_scrut: self.never_scrut,
+            coerce_to: self.coerce_to,
+            expect_at: self.expect_at,
+            opaque_vars: self.opaque_vars,
+            errs: self.errs,
+            tmp: self.scratch_tmp,
+        };
+        (self.s, sc)
     }
 
     /// Rounds until nothing fires. Returns the number of rounds run.
@@ -286,10 +429,11 @@ impl<'w> Chk<'w> {
 
     /// Normalizes the alias pairs the drains deferred and queues the equalities (the next drain applies them).
     pub(crate) fn deferred_unify(&mut self) {
-        let d = std::mem::take(&mut self.inf.deferred);
-        let orgs = std::mem::take(&mut self.inf.deferred_org);
-        let orgs = if orgs.len() == d.len() { orgs } else { vec![UNSET; d.len()] };
-        for ((a, b), o) in d.into_iter().zip(orgs) {
+        let mut d = std::mem::take(&mut self.inf.deferred);
+        let mut orgs = std::mem::take(&mut self.inf.deferred_org);
+        let has_orgs = orgs.len() == d.len();
+        for (idx, &(a, b)) in d.iter().enumerate() {
+            let o = if has_orgs { orgs[idx] } else { UNSET };
             if o != UNSET {
                 self.set_body_krate(self.body_of(o));
             }
@@ -302,27 +446,39 @@ impl<'w> Chk<'w> {
                 }
             }
         }
+        d.clear();
+        orgs.clear();
+        if self.inf.deferred.is_empty() {
+            self.inf.deferred = d;
+        }
+        if self.inf.deferred_org.is_empty() {
+            self.inf.deferred_org = orgs;
+        }
     }
 
     /// Between phases 1 and 2: integer and float variables, then diverging type variables fall back to `()`, or to `!`
     /// in a body of edition 2024 (rustc's `diverging_fallback_behavior`).
     pub(crate) fn fallback(&mut self) {
         self.int_fallback();
-        for (v, bi) in std::mem::take(&mut self.diverging) {
+        for i in 0..self.diverging.len() {
+            let (v, bi) = self.diverging[i];
             if self.is_unresolved_var(v) {
                 self.unify(v, if self.edition(bi as usize) >= 2024 { ty::NEVER } else { ty::UNIT });
             }
         }
+        self.diverging.clear();
     }
 
     /// After the last phase: const variables nothing determined are the error const again (no const inference beyond
     /// unification).
     pub(crate) fn settle_consts(&mut self) {
-        for v in std::mem::take(&mut self.const_vars) {
+        for i in 0..self.const_vars.len() {
+            let v = self.const_vars[i];
             if self.inf.ivar[v as usize] == concorde_ty::consts::UNSET {
                 self.inf.ivar[v as usize] = self.error_const();
             }
         }
+        self.const_vars.clear();
     }
 
     pub(crate) fn int_fallback(&mut self) {
@@ -361,10 +517,8 @@ impl<'w> Chk<'w> {
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
         self.settle_consts();
-        for p in &self.pend {
-            if p.alive {
-                self.stats.stuck[p.kind as usize] += 1;
-            }
+        for &idx in &self.alive {
+            self.stats.stuck[self.pend[idx as usize].kind as usize] += 1;
         }
         self.collect_errs();
         self.analyze_captures();
@@ -377,5 +531,144 @@ impl<'w> Chk<'w> {
         if st.budget_hits > 0 {
             self.stats.budget_overflow = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Body, NONE, k, lit};
+    use crate::cx::{Chk, ChkScratch, Lang, cf};
+    use crate::exec::Verdict;
+    use crate::facts::Facts;
+    use concorde_resolve::consts::dk;
+    use concorde_ty::consts::{tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::consts::LANG;
+    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs};
+    use concorde_ty::solve_cpu::{Solver, Tcx, World};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    fn fn_lit_body(def: u32, val: u64, is_bool: bool) -> Body {
+        let mut b = Body { def, ..Default::default() };
+        let root = b.push(k::FN, 0, 0, NONE, [NONE, NONE]);
+        let blk = b.push(k::E_BLOCK, 0, 0, root, [NONE, NONE]);
+        let stmt = b.push(k::STMT_EXPR, 0, 0, blk, [NONE, NONE]);
+        let e = b.push(k::E_LIT, 0, 0, stmt, [NONE, NONE]);
+        b.lit[e as usize] = if is_bool { lit::BOOL } else { lit::INT };
+        b.litval[e as usize] = val;
+        b.size[root as usize] = b.len() as u32;
+        b.size[blk as usize] = b.len() as u32 - blk;
+        b.size[stmt as usize] = b.len() as u32 - stmt;
+        b
+    }
+
+    /// Reusing a `ChkScratch` across waves (including after a dirty wave with type errors, maps, and larger node
+    /// counts) must produce bit-for-bit identical `TypedBody`s and `Verdict`s as a fresh `Chk::new`, and precomputed
+    /// `Lang::crate_flags` must match `Facts::crate_features`.
+    #[test]
+    fn scratch_reuse_is_bit_identical_and_resets_dirty_state() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let sig_u32 = {
+            let l = tcx.intern_list(&[0, u32_ty]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        let sig_bool = {
+            let l = tcx.intern_list(&[0, ty::BOOL]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        tcx.freeze();
+
+        let n_defs = 4usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        for d in 1..4 {
+            w.defs[d] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        }
+        w.ty_of[1] = sig_u32;
+        w.ty_of[2] = sig_bool;
+        w.ty_of[3] = sig_u32;
+
+        let f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_edition: vec![2024],
+            crate_features: vec![vec!["pin_ergonomics".into(), "arbitrary_self_types_pointers".into()]],
+            ..Default::default()
+        };
+        let lang = Lang::new(&f);
+        assert_eq!(lang.crate_flags[0] & (cf::PIN_ERGONOMICS | cf::ARBITRARY_SELF_TYPES), cf::PIN_ERGONOMICS | cf::ARBITRARY_SELF_TYPES);
+
+        // Wave 1: dirty wave with a type mismatch (returns `true` for `fn() -> u32`) + valid body.
+        let b_dirty = fn_lit_body(1, 1, true);
+        let b_bool = fn_lit_body(2, 1, true);
+        // Wave 2: clean smaller wave after the dirty wave.
+        let b_clean = fn_lit_body(3, 42, false);
+
+        // Fresh baseline on wave 2.
+        let mut fresh = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_clean]);
+        fresh.run();
+        let (fresh_tb, fresh_v) = fresh.typed_with_verdicts(false);
+
+        // Reused scratch: wave 1 (dirty + synthetic map residue) -> wave 2 (clean).
+        let sc = ChkScratch::default();
+        let mut chk1 = Chk::new_with_scratch(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_dirty, &b_bool], sc);
+        chk1.run();
+        chk1.never_to.insert(0, ty::UNIT);
+        chk1.ref_expect.insert(0, ());
+        chk1.expect_at.insert(0, (ty::BOOL, true));
+        chk1.coerce_to.insert(0, ty::BOOL);
+        let _ = chk1.typed_with_verdicts(false);
+        let (s1, sc) = chk1.into_parts();
+
+        let mut chk2 = Chk::new_with_scratch(&f, &w, s1, &lang, vec![&b_clean], sc);
+        assert!(chk2.bi[0].pin_ergonomics && chk2.bi[0].arbitrary_self_types);
+        assert!(chk2.never_to.is_empty() && chk2.ref_expect.is_empty() && chk2.expect_at.is_empty());
+        chk2.run();
+        let (reuse_tb, reuse_v) = chk2.typed_with_verdicts(false);
+
+        assert_eq!(fresh_v, vec![Verdict::Clean]);
+        assert_eq!(reuse_v, fresh_v);
+        assert_eq!(reuse_tb[0].ty, fresh_tb[0].ty);
+        assert_eq!(reuse_tb[0].pexp, fresh_tb[0].pexp);
+        assert_eq!(reuse_tb[0].bm, fresh_tb[0].bm);
+        assert_eq!(reuse_tb[0].ret, fresh_tb[0].ret);
+        assert_eq!(reuse_tb[0].errors, fresh_tb[0].errors);
     }
 }

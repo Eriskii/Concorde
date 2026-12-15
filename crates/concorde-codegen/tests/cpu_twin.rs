@@ -2514,3 +2514,165 @@ fn cmp_and_jmp_imm12_all_conds_widths_and_cache_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "cmp_imm12_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 23 Rule-0 test: scaled register-indexed load `OP_LOAD_IDX` (`d = *(ty*)(a + (b << sub))`) across all 7
+/// non-128 types (`I8/I16/I32/I64/F32/F64/PTR`), all scales `sub in 0..=4` (4w single-`ldr` natural/unscaled and 5w
+/// mismatched-scale fallback), `CA`/`CB`/`FD`/`FLAG_REG_ONLY_D` (`x12`/`x19`), `can_forward_x9`, `forward_b_mov`,
+/// `prod_kind` forwarding into `OP_ADDI`, execution (`"ok\n"`), and 100% GPU == CPU byte-identity.
+#[test]
+fn load_idx_all_types_scales_forwarding_and_cache_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::cpu::StencilCheck;
+    use concorde_codegen::ir::{Caps, Op};
+    use concorde_codegen::opcodes::*;
+
+    let sc = StencilCheck::new();
+    let w = |ty, sub| sc.op_words(&Op { code: OP_LOAD_IDX, ty, flags: sub, d: 0, a: 0, b: 0 });
+    assert_eq!((w(TY_I8, 0), w(TY_I8, 1), w(TY_I8, 3)), (4, 5, 5));
+    assert_eq!((w(TY_I16, 0), w(TY_I16, 1), w(TY_I16, 2)), (4, 4, 5));
+    assert_eq!((w(TY_I32, 0), w(TY_I32, 2), w(TY_I32, 3)), (4, 4, 5));
+    assert_eq!((w(TY_F32, 0), w(TY_F32, 2), w(TY_F32, 4)), (4, 4, 5));
+    assert_eq!((w(TY_I64, 0), w(TY_I64, 3), w(TY_I64, 4)), (4, 4, 5));
+    assert_eq!((w(TY_F64, 0), w(TY_F64, 3), w(TY_F64, 4)), (4, 4, 5));
+    assert_eq!((w(TY_PTR, 0), w(TY_PTR, 3), w(TY_PTR, 4)), (4, 4, 5));
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 4, blocks: 64 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let main_start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let arr = b.slot_bytes(64, 16);
+        let base = b.slot(TY_PTR);
+        b.op(OP_FRAMEADDR, TY_PTR, fd(4), base, arr, 0); // `x19 = &arr` (write-through)
+
+        // Populate `arr`:
+        // [3] = 0x5Au8, [10] = 0x1234u16, [16] = 0x1122_3344u32, [24] = 3.5f32, [32] = 0xAA00_0000_0000_0007u64,
+        // [40] = 6.25f64, [48] = &arr (ptr).
+        let v_u8 = b.konst_new(TY_I8, 0x5A);
+        b.store(TY_I8, base, v_u8, 3);
+        let v_u16 = b.konst_new(TY_I16, 0x1234);
+        b.store(TY_I16, base, v_u16, 10);
+        let v_u32 = b.konst_new(TY_I32, 0x1122_3344);
+        b.store(TY_I32, base, v_u32, 16);
+        let f32_bits = 3.5f32.to_bits() as u64;
+        let v_f32 = b.konst_new(TY_F32, f32_bits);
+        b.store(TY_F32, base, v_f32, 24);
+        let v_u64 = b.konst_new(TY_I64, 0xAA00_0000_0000_0007);
+        b.store(TY_I64, base, v_u64, 32);
+        let f64_bits = 6.25f64.to_bits();
+        let v_f64 = b.konst_new(TY_F64, f64_bits);
+        b.store(TY_F64, base, v_f64, 40);
+        b.store(TY_PTR, base, base, 48);
+
+        // 1. `TY_I8` `sub = 0` with `CA=4` (`x19`) + `CB=1` (`x12 = 3`) + `FD=2 | REG_ONLY_D` (`w13 = 0x5A`):
+        let idx = b.slot(TY_I64);
+        let r_u8 = b.slot(TY_I8);
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, idx, 3, 0);
+        b.op(OP_LOAD_IDX, TY_I8, ca(4) | cb(1) | fd(2) | FLAG_REG_ONLY_D, r_u8, base, idx);
+        let ok1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(2), ok1.0, r_u8, 0x5A);
+        b.br(trap);
+        b.place(ok1);
+
+        // 2. `TY_I16` `sub = 1` (natural 4w `ldrh w0, [x9, x1, lsl #1]`) with `forward_b_mov` (`OP_CONST 5 | DEAD_D`):
+        let idx5 = b.slot(TY_I64);
+        let r_u16 = b.slot(TY_I16);
+        b.op(OP_CONST, TY_I64, FLAG_DEAD_D, idx5, 5, 0);
+        b.op(OP_LOAD_IDX, TY_I16, 1 | ca(4), r_u16, base, idx5);
+        let ok2 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I16, r_u16, v_u16, ok2);
+        b.br(trap);
+        b.place(ok2);
+
+        // 3. `TY_I32` `sub = 2` (natural 4w `ldr w0, [x9, x1, lsl #2]`, idx = 4 -> off 16) + `prod` forward to `OP_ADDI`:
+        let idx4 = b.konst_new(TY_I64, 4);
+        let r_u32 = b.slot(TY_I32);
+        let r_u32_p1 = b.slot(TY_I32);
+        b.op(OP_LOAD_IDX, TY_I32, 2 | ca(4) | FLAG_DEAD_D, r_u32, base, idx4);
+        b.op(OP_ADDI, TY_I32, 0, r_u32_p1, r_u32, 1);
+        let want_u32 = b.konst_new(TY_I32, 0x1122_3345);
+        let ok3 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I32, r_u32_p1, want_u32, ok3);
+        b.br(trap);
+        b.place(ok3);
+
+        // 4. `TY_F32` `sub = 3` (mismatched 5w `add x9, x9, x1, lsl #3; ldr w0, [x9]`, idx = 3 -> off 24):
+        let idx3 = b.konst_new(TY_I64, 3);
+        let r_f32 = b.slot(TY_F32);
+        b.op(OP_LOAD_IDX, TY_F32, 3 | ca(4), r_f32, base, idx3);
+        let c_f32 = b.slot(TY_I8);
+        b.op(OP_FCMP_EQ, TY_F32, FLAG_DEAD_D, c_f32, r_f32, v_f32);
+        b.jmp_z(c_f32, trap);
+
+        // 5. `TY_I64` `sub = 4` (mismatched 5w `lsl #4`, idx = 2 -> off 32) with `can_forward_x9` (`OP_FRAMEADDR | DEAD_D`):
+        let idx2 = b.slot(TY_I64);
+        let tmp_p = b.slot(TY_PTR);
+        let r_u64 = b.slot(TY_I64);
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, idx2, 2, 0);
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, tmp_p, arr, 0);
+        b.op(OP_LOAD_IDX, TY_I64, 4 | cb(1), r_u64, tmp_p, idx2);
+        let ok5 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, r_u64, v_u64, ok5);
+        b.br(trap);
+        b.place(ok5);
+
+        // 6. `TY_F64` `sub = 3` (natural 4w `ldr x0, [x9, x1, lsl #3]`, idx = 5 -> off 40):
+        let idx5_f64 = b.konst_new(TY_I64, 5);
+        let r_f64 = b.slot(TY_F64);
+        b.op(OP_LOAD_IDX, TY_F64, 3 | ca(4), r_f64, base, idx5_f64);
+        let c_f64 = b.slot(TY_I8);
+        b.op(OP_FCMP_EQ, TY_F64, FLAG_DEAD_D, c_f64, r_f64, v_f64);
+        b.jmp_z(c_f64, trap);
+
+        // 7. `TY_PTR` `sub = 3` (natural 4w, idx = 6 -> off 48, equals `base`):
+        let idx6 = b.konst_new(TY_I64, 6);
+        let r_ptr = b.slot(TY_PTR);
+        b.op(OP_LOAD_IDX, TY_PTR, 3 | ca(4), r_ptr, base, idx6);
+        let ok7 = b.new_block();
+        b.jmp_cmp(OP_JMP_EQ, TY_I64, r_ptr, base, ok7);
+        b.br(trap);
+        b.place(ok7);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 2, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[main_start].flags = 5;
+        m.ops.as_mut_slice()[main_start].a += 16;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "load_idx_whole").expect("load_idx_whole compiles");
+    assert!(codesign_ok(&path), "load_idx_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "load_idx_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/load_idx_strip"), format!("{c}/load_idx_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "load_idx_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "load_idx_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "load_idx_strip: ok={ok} out={out:?}");
+}

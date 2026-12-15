@@ -10,7 +10,7 @@ use concorde_ty::solve_cpu::{Status, Tcx};
 /// Fast read-only structural prefilter matching `unify_args(&[p], &[canon(t)])`: rejects mismatched receiver heads
 /// (`&self` vs `T`, `&mut self` vs `&T`, `Box<Self>` vs `Vec<T>`) before canonicalizing `t` or touching `UState`.
 #[inline]
-fn xform_head_may_match(tcx: &Tcx, p: u32, t: u32, depth: u8) -> bool {
+pub(crate) fn xform_head_may_match(tcx: &Tcx, p: u32, t: u32, depth: u8) -> bool {
     if p == t {
         return true;
     }

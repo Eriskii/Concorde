@@ -308,6 +308,8 @@ pub fn metal_defines() -> String {
         ("OP_ICMP_ULE", OP_ICMP_ULE),
         ("OP_ICMP_SLT", OP_ICMP_SLT),
         ("OP_ICMP_SLE", OP_ICMP_SLE),
+        ("OP_JMPNZ", OP_JMPNZ),
+        ("OP_JMPZ", OP_JMPZ),
         ("OP_JMP_EQ", OP_JMP_EQ),
         ("OP_JMP_NE", OP_JMP_NE),
         ("OP_JMP_ULT", OP_JMP_ULT),

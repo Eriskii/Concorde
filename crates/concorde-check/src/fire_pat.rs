@@ -42,43 +42,40 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let t = self.ty[g as usize];
-        let kids = b.kid_list(n);
         // A `!` scrutinee (`match return () { () => .. }`, `let () = panic!()`): rustc coerces it to a fresh variable
         // (never-to-any, a diverging one) that the patterns decide (rule 660). A binding keeps the `!`.
         let rr = b.res[n as usize];
         let binding = kd == k::PAT_IDENT && (rr == 0 || res::class(rr) != res::DEF);
-        let mut never = false;
-        if !binding && let Some(v) = self.never_scrutinee(bi, n, x) {
-            (x, never) = (v, true);
-        }
-        // Identifier patterns: a binding, or a constant / unit item.
-        let mut path_def = None;
-        if kd == k::PAT_IDENT {
-            let rr = b.res[n as usize];
-            if rr != 0 && res::class(rr) == res::DEF {
-                path_def = Some(res::payload(rr));
+        if binding {
+            let f = b.fl(n);
+            let mode = if f & k::F_PAT_REF != 0 {
+                if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
+            } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
+                // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
+                // &Foo(0)` binds a `u8`; 2024 rejects it).
+                0
             } else {
-                let f = b.fl(n);
-                let mode = if f & k::F_PAT_REF != 0 {
-                    if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
-                } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
-                    // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
-                    // &Foo(0)` binds a `u8`; 2024 rejects it).
-                    0
-                } else {
-                    m
-                };
-                self.bind_node(g, x, mode);
-                for &c in &kids {
+                m
+            };
+            self.bind_node(g, x, mode);
+            if b.size[n as usize] > 1 {
+                for c in b.children(n) {
                     self.set_child(bi, c, x, m);
                     if b.kind[c as usize] == k::PAT_REST {
                         // `rest @ ..`: the binding is a slice of the element type.
                         self.rest_binding(bi, g, x, mode);
                     }
                 }
-                return Fire::Done;
             }
+            return Fire::Done;
         }
+        let kids = b.kid_list(n);
+        let mut never = false;
+        if let Some(v) = self.never_scrutinee(bi, n, x) {
+            (x, never) = (v, true);
+        }
+        // Identifier patterns: a constant / unit item (bindings returned above).
+        let path_def = (kd == k::PAT_IDENT && rr != 0 && res::class(rr) == res::DEF).then(|| res::payload(rr));
         match kd {
             k::PAT_PAREN | k::PAT_OR => {
                 for &c in &kids {
@@ -653,7 +650,12 @@ impl Chk<'_> {
     }
 
     /// Whether the crate of body `bi` enables `deref_patterns`.
+    #[inline]
     pub fn deref_patterns(&self, bi: usize) -> bool {
+        if !self.lang.crate_flags.is_empty() {
+            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+            return self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & crate::cx::cf::DEREF_PATTERNS != 0;
+        }
         self.crate_feature(bi, "deref_patterns")
     }
 

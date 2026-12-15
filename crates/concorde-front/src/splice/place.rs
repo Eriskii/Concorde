@@ -38,22 +38,29 @@ pub(super) fn dirty_and_exp_at(ex: &Expander) -> (Vec<u32>, Vec<AtomicU8>, bool)
             steps += 1;
         }
     };
+    let has_body_roots = !ex.body_root.is_empty();
     ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
         let lo = b * DIRTY_BLOCK;
         let hi = (lo + DIRTY_BLOCK).min(n);
         // SAFETY: chunks tile `0..n` disjointly within the reserved capacity of `exp_at`.
         unsafe { exp_dst.slice_mut(lo, hi).fill(NONE) };
-        for j in lo..hi {
-            let kd = a.kind(j);
-            let split = ex.dead[j] != 0
-                || a.size[j] == 0
+        let heads = &a.head[lo..hi];
+        let deads = &ex.dead[lo..hi];
+        let sizes = &a.size[lo..hi];
+        for off in 0..heads.len() {
+            let kd = (heads[off] & 0xFFFF) as u16;
+            let split = deads[off] != 0
+                || sizes[off] == 0
                 || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
                 || kd == k::MACRO_CALL
                 || super::deleg::is_reuse(kd)
-                || (matches!(kd, k::FN_BODY | CONST_INIT) && ex.body_root.contains_key(&(j as u32)));
+                || (has_body_roots
+                    && matches!(kd, k::FN_BODY | CONST_INIT)
+                    && ex.body_root.contains_key(&((lo + off) as u32)));
             if !split {
                 continue;
             }
+            let j = lo + off;
             if super::deleg::is_glob(ex, j) {
                 glob.store(true, Ordering::Relaxed);
             }

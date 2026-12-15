@@ -121,6 +121,8 @@ inline uint direct_reg_words(Op op, uint id) {
             uint sub = flags & 7u;
             return (rd != 0u && reg_only && ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) ? 2u : NO_DIRECT;
         }
+        case OP_JMPNZ: case OP_JMPZ:
+            return (ty == 0u) ? 2u : NO_DIRECT;
         case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
         case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE: {
             bool is_signed = uint(op.code) >= OP_JMP_SLT;
@@ -241,6 +243,10 @@ inline uint direct_reg_word0(Op op) {
         }
         case OP_PTRIDX:
             return 0x8B000000u | (rb << 16u) | ((flags & 7u) << 10u) | (ra << 5u) | rd;
+        case OP_JMPNZ:
+            return 0x34000040u | ra;
+        case OP_JMPZ:
+            return 0x35000040u | ra;
         case OP_ICMP_EQ: case OP_ICMP_NE: case OP_ICMP_ULT:
         case OP_ICMP_ULE: case OP_ICMP_SLT: case OP_ICMP_SLE:
         case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:

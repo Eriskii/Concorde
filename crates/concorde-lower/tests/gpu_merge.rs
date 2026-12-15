@@ -119,6 +119,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
             ops: (op0, m0.n_ops as u32),
             blocks: (blk0, m0.n_blocks as u32),
             ident: Ident::Base,
+            is_cold: false,
         });
     }
 
@@ -127,7 +128,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
         let op0 = m0.n_ops as u32;
         let blk0 = m0.n_blocks as u32;
         m0.func_first_op.as_mut_slice()[s0_empty.0 as usize] = op0;
-        funcs0.push(FnRec { fid: s0_empty.0, ops: (op0, op0), blocks: (blk0, blk0), ident: Ident::Local });
+        funcs0.push(FnRec { fid: s0_empty.0, ops: (op0, op0), blocks: (blk0, blk0), ident: Ident::Local, is_cold: false });
     }
 
     // Fn 0c: Ident::Root(1) with a cross-function block reference to `funcs0[0]`'s first block AND to `base_blk`,
@@ -149,6 +150,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
             ops: (op0, m0.n_ops as u32),
             blocks: (blk0, m0.n_blocks as u32),
             ident: Ident::Root(1),
+            is_cold: false,
         });
     }
 
@@ -168,6 +170,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
             ops: (op0, m0.n_ops as u32),
             blocks: (blk0, m0.n_blocks as u32),
             ident: Ident::Claim(0),
+            is_cold: false,
         });
     }
 
@@ -221,6 +224,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
             ops: (op0, m1.n_ops as u32),
             blocks: (blk0, m1.n_blocks as u32),
             ident: Ident::Root(0),
+            is_cold: true, // cold root must pack into the cold tail band identically on GPU & CPU
         });
     }
     {
@@ -238,6 +242,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
             ops: (op0, m1.n_ops as u32),
             blocks: (blk0, m1.n_blocks as u32),
             ident: Ident::Claim(1),
+            is_cold: false,
         });
     }
 
@@ -324,6 +329,15 @@ fn gpu_merge_matches_cpu_twin_bit_for_bit() {
     assert_eq!(out_gpu.imports, out_cpu.imports, "imports differ");
     assert_eq!(out_gpu.data_items, out_cpu.data_items, "data_items differ");
     assert_eq!(res_gpu.statics, res_cpu.statics, "statics map differs");
+    // Verify cold `s1_root0` (`Ident::Root(0)`, shard 1 fid == base.funcs) packed into the cold tail band (last fid)!
+    assert_eq!(
+        res_gpu.shifts[1].func(fx.sbase.funcs as u32),
+        (out_gpu.n_funcs - 1) as u32,
+        "cold root must pack after all hot roots, claims, and locals"
+    );
+    assert_eq!(res_gpu.shifts[1].func(fx.sbase.funcs as u32), res_cpu.shifts[1].func(fx.sbase.funcs as u32));
+    assert_eq!(res_gpu.slot_mf, res_cpu.slot_mf, "slot_mf differs");
+    assert_eq!(res_gpu.slot_mf[0], (out_gpu.n_funcs - 1) as u32, "slot_mf[0] must point to cold Root(0) tail fid");
     assert_eq!(out_gpu.relocs.len(), out_cpu.relocs.len());
     for (g, c) in out_gpu.relocs.iter().zip(&out_cpu.relocs) {
         assert_eq!((g.at, g.target, g.addend), (c.at, c.target, c.addend), "reloc differs");

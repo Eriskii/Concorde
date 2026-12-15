@@ -270,6 +270,7 @@ impl<'w> Chk<'w> {
         sc.coerce_to.clear();
         sc.expect_at.clear();
         sc.opaque_vars.clear();
+        sc.oblig_ok.clear();
         sc.errs.clear();
         Chk {
             f,
@@ -321,6 +322,7 @@ impl<'w> Chk<'w> {
             expect_at: sc.expect_at,
             opaque_vars: sc.opaque_vars,
             ents0,
+            oblig_ok: sc.oblig_ok,
             errs: sc.errs,
             scratch_tmp: sc.tmp,
         }
@@ -368,6 +370,7 @@ impl<'w> Chk<'w> {
             coerce_to: self.coerce_to,
             expect_at: self.expect_at,
             opaque_vars: self.opaque_vars,
+            oblig_ok: self.oblig_ok,
             errs: self.errs,
             tmp: self.scratch_tmp,
         };
@@ -629,11 +632,17 @@ mod tests {
             gen_total: w.gen_total.clone(),
             krate: vec![0; n_defs],
             crate_edition: vec![2024],
-            crate_features: vec![vec!["pin_ergonomics".into(), "arbitrary_self_types_pointers".into()]],
+            crate_features: vec![vec![
+                "pin_ergonomics".into(),
+                "arbitrary_self_types_pointers".into(),
+                "deref_patterns".into(),
+                "specialization".into(),
+            ]],
             ..Default::default()
         };
         let lang = Lang::new(&f);
-        assert_eq!(lang.crate_flags[0] & (cf::PIN_ERGONOMICS | cf::ARBITRARY_SELF_TYPES), cf::PIN_ERGONOMICS | cf::ARBITRARY_SELF_TYPES);
+        let want_fl = cf::PIN_ERGONOMICS | cf::ARBITRARY_SELF_TYPES | cf::DEREF_PATTERNS | cf::SPECIALIZATION;
+        assert_eq!(lang.crate_flags[0] & want_fl, want_fl);
 
         // Wave 1: dirty wave with a type mismatch (returns `true` for `fn() -> u32`) + valid body.
         let b_dirty = fn_lit_body(1, 1, true);
@@ -654,12 +663,18 @@ mod tests {
         chk1.ref_expect.insert(0, ());
         chk1.expect_at.insert(0, (ty::BOOL, true));
         chk1.coerce_to.insert(0, ty::BOOL);
+        chk1.oblig_ok.insert((0, 1, ty::BOOL, super::UNSET), ());
         let _ = chk1.typed_with_verdicts(false);
         let (s1, sc) = chk1.into_parts();
 
         let mut chk2 = Chk::new_with_scratch(&f, &w, s1, &lang, vec![&b_clean], sc);
-        assert!(chk2.bi[0].pin_ergonomics && chk2.bi[0].arbitrary_self_types);
-        assert!(chk2.never_to.is_empty() && chk2.ref_expect.is_empty() && chk2.expect_at.is_empty());
+        assert!(chk2.bi[0].pin_ergonomics && chk2.bi[0].arbitrary_self_types && chk2.deref_patterns(0));
+        assert!(
+            chk2.never_to.is_empty()
+                && chk2.ref_expect.is_empty()
+                && chk2.expect_at.is_empty()
+                && chk2.oblig_ok.is_empty()
+        );
         chk2.run();
         let (reuse_tb, reuse_v) = chk2.typed_with_verdicts(false);
 

@@ -249,8 +249,17 @@ pub fn emit_op_id(
             if drw == 1 {
                 out[0] = direct_reg_word0(op);
             } else if drw == 2 {
-                out[0] = direct_reg_word0(op);
-                out[1] = direct_reg_icmp_cset(op);
+                if op.code == OP_JMPNZ || op.code == OP_JMPZ {
+                    let v = x.src_value(S_BLOCK_B as u32, op, pc0).unwrap_or_else(|| {
+                        bad_id = true;
+                        0
+                    });
+                    out[0] = direct_reg_word0(op);
+                    out[1] = patch_word(0x1400_0000, K_B26 as u32, v, pc0 + 4, &mut bad);
+                } else {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_icmp_cset(op);
+                }
             } else if drw == 3 {
                 let v = x.src_value(S_BLOCK_D as u32, op, pc0).unwrap_or_else(|| {
                     bad_id = true;

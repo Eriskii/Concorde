@@ -177,8 +177,14 @@ kernel void cg_emit(
             if (drw == 1u) {
                 out[0] = direct_reg_word0(op);
             } else if (drw == 2u) {
-                out[0] = direct_reg_word0(op);
-                out[1] = direct_reg_icmp_cset(op);
+                if (op.code == OP_JMPNZ || op.code == OP_JMPZ) {
+                    ulong v = first_addr(op.b, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
+                    out[0] = direct_reg_word0(op);
+                    out[1] = patch_word(0x14000000u, K_B26, v, pc0 + 4ul, bad);
+                } else {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_icmp_cset(op);
+                }
             } else if (drw == 3u) {
                 ulong v = first_addr(op.d, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
                 out[0] = direct_reg_word0(op);

@@ -4015,3 +4015,161 @@ fn callee_saved_x19_x26_and_x15_ptridx_execute_and_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "w28_x19_x26_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 29 Rule-0 test: 2-word direct-register `OP_JMPZ` (`cbnz w{ra}, #8; b target`) and `OP_JMPNZ`
+/// (`cbz w{ra}, #8; b target`) across low (`x12`, `x19`) and high 4-bit (`x15`, `x25`) register-cache tags,
+/// taken & not-taken paths, exact `.text` word count, `can_skip_store` negative guard, and GPU == CPU identity.
+#[test]
+fn direct_reg_jmpz_jmpnz_execute_and_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    // 1. Standalone leaf module asserting exact 2-word emission for `OP_JMPZ` and `OP_JMPNZ` (`cbnz`/`cbz` + `b`).
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 2, blocks: 8 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let p = b.slot(TY_I8);
+        let b_z = b.new_block();
+        let b_nz = b.new_block();
+        b.op(OP_PARAM, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, p, 0, 0); // 1w: uxtb w12, w0
+        b.op(OP_JMPZ, TY_I8, pack_ca(1), 0, p, b_z.0); // 2w: cbnz w12, #8; b b_z
+        b.op(OP_JMPNZ, TY_I8, pack_ca(1), 0, p, b_nz.0); // 2w: cbz w12, #8; b b_nz
+        b.place(b_z);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0); // 1w: ret
+        b.place(b_nz);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0); // 1w: ret
+        b.finish();
+        ms.ops.as_mut_slice()[start].flags = 4; // frameless 0w prologue
+
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/w29_jmpz_size")).unwrap();
+        assert_eq!(tm.text_bytes, 7 * 4, "0w pro + 1w param + 2w jmpz + 2w jmpnz + 2*1w ret = 7 words (28 bytes)");
+        assert!(both(&ctx, &be, &cpu, &ms, "w29_jmpz_exact").is_some(), "w29_jmpz_exact compiles");
+    }
+
+    // 2. End-to-end execution covering taken & not-taken `OP_JMPZ`/`OP_JMPNZ` on low (`k=1,4`) and high (`k=11,13`) tags.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+
+    let f_branch = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_branch, 0);
+        let s1 = b.slot(TY_I8);
+        let s4 = b.slot(TY_I8);
+        let s11 = b.slot(TY_I8);
+        let s13 = b.slot(TY_I8);
+        let b_z1 = b.new_block();
+        let b_nz1 = b.new_block();
+        let ret_zero = b.new_block();
+        let ret_nz = b.new_block();
+        let trap = b.new_block();
+
+        b.op(OP_PARAM, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, s1, 0, 0); // w12 = flag
+        b.op(OP_COPY, TY_I8, pack_ca(1) | pack_fd(4) | FLAG_REG_ONLY_D, s4, s1, 0); // w19 = flag
+        b.op(OP_COPY, TY_I8, pack_ca(1) | pack_fd(11) | FLAG_REG_ONLY_D, s11, s1, 0); // w25 = flag
+        b.op(OP_COPY, TY_I8, pack_ca(1) | pack_fd(13) | FLAG_REG_ONLY_D, s13, s1, 0); // w15 = flag
+
+        // Dispatch: `OP_JMPZ` on low `w12` (taken when 0, not-taken when nz), then `OP_JMPNZ` on high `w15`.
+        b.op(OP_JMPZ, TY_I8, pack_ca(1), 0, s1, b_z1.0);
+        b.op(OP_JMPNZ, TY_I8, pack_ca(13), 0, s13, b_nz1.0);
+        b.br(trap);
+
+        b.place(b_z1);
+        b.op(OP_JMPNZ, TY_I8, pack_ca(4), 0, s4, trap.0); // not-taken on low callee-saved `w19`
+        b.op(OP_JMPNZ, TY_I8, pack_ca(13), 0, s13, trap.0); // not-taken on high `w15`
+        b.op(OP_JMPZ, TY_I8, pack_ca(11), 0, s11, ret_zero.0); // taken on high callee-saved `w25`
+        b.br(trap);
+
+        b.place(b_nz1);
+        b.op(OP_JMPZ, TY_I8, pack_ca(4), 0, s4, trap.0); // not-taken on low callee-saved `w19`
+        b.op(OP_JMPZ, TY_I8, pack_ca(13), 0, s13, trap.0); // not-taken on high `w15`
+        b.op(OP_JMPNZ, TY_I8, pack_ca(11), 0, s11, ret_nz.0); // taken on high callee-saved `w25`
+        b.br(trap);
+
+        b.place(ret_zero);
+        let v_z = b.konst_new(TY_I64, 111);
+        b.op(OP_RETI, TY_I64, 5, 0, v_z, 0);
+
+        b.place(ret_nz);
+        let v_nz = b.konst_new(TY_I64, 222);
+        b.op(OP_RETI, TY_I64, 5, 0, v_nz, 0);
+
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6; // 4-pair frame (`x19..x26`) for `w19`/`w25`
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        for (arg, expect) in [(0u64, 111u32), (1, 222), (0x80, 222)] {
+            let a = b.konst_new(TY_I8, arg);
+            let r = b.call(f_branch, &[(TY_I8, a)], Some(TY_I64)).unwrap();
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I64, 1, ok.0, r, expect);
+            b.br(trap);
+            b.place(ok);
+        }
+
+        // Negative `can_skip_store` guard: `OP_CONST` with `FLAG_DEAD_D` followed immediately by a direct-reg
+        // `OP_JMPZ` MUST keep its store to `[sp, #guard]` because `direct_reg_words(next) == 2 != NO_DIRECT`.
+        let guard = b.konst_new(TY_I8, 99);
+        let zreg = b.slot(TY_I8);
+        b.op(OP_CONST, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, zreg, 0, 0);
+        let after_g = b.new_block();
+        b.op(OP_CONST, TY_I8, FLAG_DEAD_D, guard, 0, 0);
+        b.op(OP_JMPZ, TY_I8, pack_ca(1), 0, guard, after_g.0);
+        b.br(trap);
+        b.place(after_g);
+        let _clobber_w0 = b.konst_new(TY_I8, 55);
+        let reloaded = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, 0, reloaded, guard, 0);
+        let ok_g = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_g.0, reloaded, 0);
+        b.br(trap);
+        b.place(ok_g);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "w29_jmpz_whole").expect("w29_jmpz_whole compiles");
+    assert!(codesign_ok(&path), "w29_jmpz_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "w29_jmpz_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/w29_jmpz_strip"), format!("{c}/w29_jmpz_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "w29_jmpz_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "w29_jmpz_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "w29_jmpz_strip: ok={ok} out={out:?}");
+}

@@ -1,6 +1,9 @@
 //! `TokenStream`'s `Display`: rustc's `pprust::tts_to_string` (`print_tts`, `space_between`, `print_mac_common` for
 //! groups) on rustc's pretty printer (`rustc_ast_pretty::pp`, Oppen's algorithm: boxes that break consistently or
 //! not, lines of 78 columns), so long streams break where rustc's break.
+//!
+//! Zero per-token heap allocations: tokens are formatted directly into `out` (when the scan queue is empty) or into
+//! a single flat reusable `words` staging buffer indexed by `Copy` byte ranges `Token::Str(u32, u32)`.
 
 use super::tokens::*;
 use std::collections::VecDeque;
@@ -10,9 +13,10 @@ const MIN_SPACE: isize = 60;
 const INFINITY: isize = 0xffff;
 const INDENT: isize = 4;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Token {
-    Str(String),
+    /// Byte range `lo..hi` inside `Printer::words`.
+    Str(u32, u32),
     /// offset, blank space
     Break(isize, isize),
     /// indent offset, consistent
@@ -31,9 +35,49 @@ struct Entry {
     size: isize,
 }
 
+fn push_spaces(dst: &mut String, n: isize) {
+    if n <= 0 {
+        return;
+    }
+    const SPACES: &str = "                                ";
+    let mut rem = n as usize;
+    while rem > 0 {
+        let take = rem.min(SPACES.len());
+        dst.push_str(&SPACES[..take]);
+        rem -= take;
+    }
+}
+
+fn push_hashes(dst: &mut String, hashes: u8) {
+    if hashes == 0 {
+        return;
+    }
+    const HASHES: &str = "################";
+    let mut rem = hashes as usize;
+    while rem > 0 {
+        let take = rem.min(HASHES.len());
+        dst.push_str(&HASHES[..take]);
+        rem -= take;
+    }
+}
+
+/// Estimates the rendered byte length of `ts` (`ts.len() * 6` plus nested groups up to depth 4) to pre-size `out`.
+fn estimate_cap(ts: &[Tree], depth: u8) -> usize {
+    let mut n = ts.len().saturating_mul(6);
+    if depth < 4 {
+        for t in ts {
+            if let Tree::Group { stream, .. } = t {
+                n = n.saturating_add(estimate_cap(stream, depth + 1));
+            }
+        }
+    }
+    n
+}
+
 /// rustc's `pp::Printer`.
 struct Printer {
     out: String,
+    words: String,
     space: isize,
     buf: VecDeque<Entry>,
     /// Index of `buf`'s first entry since the start.
@@ -48,16 +92,17 @@ struct Printer {
 }
 
 impl Printer {
-    fn new() -> Printer {
+    fn new(cap: usize) -> Printer {
         Printer {
-            out: String::new(),
+            out: String::with_capacity(cap),
+            words: String::with_capacity(cap.min(1024)),
             space: MARGIN,
-            buf: VecDeque::new(),
+            buf: VecDeque::with_capacity(32),
             first: 0,
             left_total: 0,
             right_total: 0,
-            scan: VecDeque::new(),
-            stack: vec![],
+            scan: VecDeque::with_capacity(16),
+            stack: Vec::with_capacity(8),
             indent: 0,
             pending: 0,
             last_printed: None,
@@ -72,6 +117,7 @@ impl Printer {
     fn clear(&mut self) {
         self.first += self.buf.len();
         self.buf.clear();
+        self.words.clear();
     }
 
     fn at(&mut self, i: usize) -> &mut Entry {
@@ -121,12 +167,36 @@ impl Printer {
         self.right_total += blank;
     }
 
-    fn word(&mut self, s: String) {
+    fn word_str(&mut self, s: &str) {
         if self.scan.is_empty() {
-            self.print_string(&s);
+            push_spaces(&mut self.out, self.pending);
+            self.pending = 0;
+            self.out.push_str(s);
+            self.space -= s.len() as isize;
         } else {
-            let n = s.len() as isize;
-            self.push(Token::Str(s), n);
+            let lo = self.words.len();
+            self.words.push_str(s);
+            let hi = self.words.len();
+            let n = (hi - lo) as isize;
+            self.push(Token::Str(lo as u32, hi as u32), n);
+            self.right_total += n;
+            self.check_stream();
+        }
+    }
+
+    fn word_tok(&mut self, tok: &Tok) {
+        if self.scan.is_empty() {
+            push_spaces(&mut self.out, self.pending);
+            self.pending = 0;
+            let before = self.out.len();
+            write_tok(&mut self.out, tok);
+            self.space -= (self.out.len() - before) as isize;
+        } else {
+            let lo = self.words.len();
+            write_tok(&mut self.words, tok);
+            let hi = self.words.len();
+            let n = (hi - lo) as isize;
+            self.push(Token::Str(lo as u32, hi as u32), n);
             self.right_total += n;
             self.check_stream();
         }
@@ -149,19 +219,23 @@ impl Printer {
         while self.buf.front().is_some_and(|e| e.size >= 0) {
             let e = self.buf.pop_front().unwrap();
             self.first += 1;
-            match &e.token {
-                Token::Str(s) => {
-                    self.left_total += s.len() as isize;
-                    self.print_string(s);
+            match e.token {
+                Token::Str(lo, hi) => {
+                    let n = (hi - lo) as isize;
+                    self.left_total += n;
+                    self.print_word_range(lo as usize, hi as usize);
                 }
                 Token::Break(off, blank) => {
-                    self.left_total += *blank;
-                    self.print_break(*off, *blank, e.size);
+                    self.left_total += blank;
+                    self.print_break(off, blank, e.size);
                 }
-                Token::Begin(off, c) => self.print_begin(*off, *c, e.size),
+                Token::Begin(off, c) => self.print_begin(off, c, e.size),
                 Token::End => self.print_end(),
             }
             self.last_printed = Some(e.token);
+        }
+        if self.buf.is_empty() {
+            self.words.clear();
         }
     }
 
@@ -230,13 +304,11 @@ impl Printer {
         }
     }
 
-    fn print_string(&mut self, s: &str) {
-        for _ in 0..self.pending.max(0) {
-            self.out.push(' ');
-        }
+    fn print_word_range(&mut self, lo: usize, hi: usize) {
+        push_spaces(&mut self.out, self.pending);
         self.pending = 0;
-        self.out.push_str(s);
-        self.space -= s.len() as isize;
+        self.out.push_str(&self.words[lo..hi]);
+        self.space -= (hi - lo) as isize;
     }
 
     fn hardbreak(&mut self) {
@@ -367,55 +439,121 @@ fn space_between(a: &Tree, b: &Tree) -> bool {
     true
 }
 
-pub fn lit_text(kind: u8, hashes: u8, sym: &str, suffix: Option<&str>) -> String {
-    let h = "#".repeat(hashes as usize);
-    let mut s = match kind {
-        lit::BYTE => format!("b'{sym}'"),
-        lit::CHAR => format!("'{sym}'"),
-        lit::STR => format!("\"{sym}\""),
-        lit::STR_RAW => format!("r{h}\"{sym}\"{h}"),
-        lit::BYTE_STR => format!("b\"{sym}\""),
-        lit::BYTE_STR_RAW => format!("br{h}\"{sym}\"{h}"),
-        lit::C_STR => format!("c\"{sym}\""),
-        lit::C_STR_RAW => format!("cr{h}\"{sym}\"{h}"),
-        _ => sym.to_string(),
-    };
-    if let Some(x) = suffix {
-        s.push_str(x);
+/// Appends a literal's source spelling directly into `dst` without intermediate allocations.
+fn write_lit(dst: &mut String, kind: u8, hashes: u8, sym: &str, suffix: Option<&str>) {
+    match kind {
+        lit::BYTE => {
+            dst.push_str("b'");
+            dst.push_str(sym);
+            dst.push('\'');
+        }
+        lit::CHAR => {
+            dst.push('\'');
+            dst.push_str(sym);
+            dst.push('\'');
+        }
+        lit::STR => {
+            dst.push('"');
+            dst.push_str(sym);
+            dst.push('"');
+        }
+        lit::STR_RAW => {
+            dst.push('r');
+            push_hashes(dst, hashes);
+            dst.push('"');
+            dst.push_str(sym);
+            dst.push('"');
+            push_hashes(dst, hashes);
+        }
+        lit::BYTE_STR => {
+            dst.push_str("b\"");
+            dst.push_str(sym);
+            dst.push('"');
+        }
+        lit::BYTE_STR_RAW => {
+            dst.push_str("br");
+            push_hashes(dst, hashes);
+            dst.push('"');
+            dst.push_str(sym);
+            dst.push('"');
+            push_hashes(dst, hashes);
+        }
+        lit::C_STR => {
+            dst.push_str("c\"");
+            dst.push_str(sym);
+            dst.push('"');
+        }
+        lit::C_STR_RAW => {
+            dst.push_str("cr");
+            push_hashes(dst, hashes);
+            dst.push('"');
+            dst.push_str(sym);
+            dst.push('"');
+            push_hashes(dst, hashes);
+        }
+        _ => dst.push_str(sym),
     }
-    s
+    if let Some(x) = suffix {
+        dst.push_str(x);
+    }
 }
 
-pub fn tok_text(t: &Tok) -> String {
+/// Appends `t`'s source spelling directly into `dst` without intermediate allocations.
+fn write_tok(dst: &mut String, t: &Tok) {
     match t {
         Tok::Ident { sym, raw } => {
             if *raw {
-                format!("r#{sym}")
-            } else {
-                sym.to_string()
+                dst.push_str("r#");
             }
+            dst.push_str(sym);
         }
         Tok::Lifetime { name, raw } => {
+            dst.push('\'');
             if *raw {
-                format!("'r#{name}")
-            } else {
-                format!("'{name}")
+                dst.push_str("r#");
             }
+            dst.push_str(name);
         }
-        Tok::Lit { kind, hashes, sym, suffix } => lit_text(*kind, *hashes, sym, suffix.as_deref()),
-        Tok::Op(s) => s.as_str().to_string(),
+        Tok::Lit { kind, hashes, sym, suffix } => write_lit(dst, *kind, *hashes, sym, suffix.as_deref()),
+        Tok::Op(s) => dst.push_str(s.as_str()),
         Tok::Doc { inner, block, text } => match (*block, *inner) {
-            (false, false) => format!("///{text}"),
-            (false, true) => format!("//!{text}"),
-            (true, false) => format!("/**{text}*/"),
-            (true, true) => format!("/*!{text}*/"),
+            (false, false) => {
+                dst.push_str("///");
+                dst.push_str(text);
+            }
+            (false, true) => {
+                dst.push_str("//!");
+                dst.push_str(text);
+            }
+            (true, false) => {
+                dst.push_str("/**");
+                dst.push_str(text);
+                dst.push_str("*/");
+            }
+            (true, true) => {
+                dst.push_str("/*!");
+                dst.push_str(text);
+                dst.push_str("*/");
+            }
         },
     }
 }
 
 /// The text of `ts`.
 pub fn to_string(ts: &[Tree]) -> String {
-    let mut p = Printer::new();
+    if ts.is_empty() {
+        return String::new();
+    }
+    if ts.len() == 1 {
+        if let Tree::Token(tok, _, _) = &ts[0] {
+            if !matches!(tok, Tok::Doc { .. }) {
+                let mut out = String::with_capacity(16);
+                write_tok(&mut out, tok);
+                return out;
+            }
+        }
+    }
+    let mut p = Printer::new(estimate_cap(ts, 0));
     print_tts(&mut p, ts);
     p.eof()
 }
@@ -434,7 +572,7 @@ fn print_tts(p: &mut Printer, ts: &[Tree]) {
 fn print_tt(p: &mut Printer, t: &Tree) -> u8 {
     match t {
         Tree::Token(tok, spacing, _) => {
-            p.word(tok_text(tok));
+            p.word_tok(tok);
             if let Tok::Doc { .. } = tok {
                 p.hardbreak();
             }
@@ -444,7 +582,7 @@ fn print_tt(p: &mut Printer, t: &Tree) -> u8 {
             let empty = stream.is_empty();
             if *delim == BRACE {
                 p.begin(INDENT, true);
-                p.word("{".into());
+                p.word_str("{");
                 if *open_spacing == ALONE && !empty {
                     p.brk(1, 0);
                 }
@@ -454,7 +592,7 @@ fn print_tt(p: &mut Printer, t: &Tree) -> u8 {
                 if !empty {
                     p.break_offset_if_not_bol(1, -INDENT);
                 }
-                p.word("}".into());
+                p.word_str("}");
                 p.end();
             } else {
                 let (o, c) = match *delim {
@@ -462,11 +600,11 @@ fn print_tt(p: &mut Printer, t: &Tree) -> u8 {
                     BRACKET => ("[", "]"),
                     _ => ("", ""),
                 };
-                p.word(o.into());
+                p.word_str(o);
                 p.begin(0, false);
                 print_tts(p, stream);
                 p.end();
-                p.word(c.into());
+                p.word_str(c);
             }
             *close_spacing
         }

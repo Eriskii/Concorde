@@ -486,6 +486,17 @@ impl Expander {
         self.resolve_path_top(at, segs, global, None, None)
     }
 
+    /// `resolve_path` reusing a per-worker ancestor context memo during a read-only parallel resolution batch.
+    pub(super) fn resolve_path_memo(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        global: bool,
+        memo: &mut ResolveCtxMemo,
+    ) -> Option<u32> {
+        self.resolve_path_top(at, segs, global, None, Some(memo))
+    }
+
     /// `resolve_path` for a path whose tokens are not in the expander's buffer (a nested call in a worker's scratch,
     /// `dfs.rs`): `dollar` is the crate a leading `$crate` names (its token's context says so, which the caller
     /// read).
@@ -663,7 +674,18 @@ impl Expander {
     /// Only the `use`s visible around `at` count (a module's imports are its own: derive_more's `pub use
     /// derive_more_impl::Debug;` in one module is no `Debug` of another).
     pub(crate) fn resolve_imported(&self, at: u32, name: u32) -> Option<u32> {
-        let (epoch, own, mod_node, inner_block) = self.resolve_context(at);
+        self.resolve_imported_with(at, name, None)
+    }
+
+    pub(super) fn resolve_imported_memo(&self, at: u32, name: u32, memo: &mut ResolveCtxMemo) -> Option<u32> {
+        self.resolve_imported_with(at, name, Some(memo))
+    }
+
+    fn resolve_imported_with(&self, at: u32, name: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
+        let (epoch, own, mod_node, inner_block) = match memo {
+            Some(m) => self.resolve_context_memo(at, m),
+            None => self.resolve_context(at),
+        };
         let key = (own, mod_node, inner_block, name);
         if let Some(hit) = self.resolve_cache.get_imported(epoch, key) {
             return hit;

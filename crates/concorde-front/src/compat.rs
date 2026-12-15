@@ -6,6 +6,7 @@
 //! (or the call) like rustc's span of a macro-made item does not: such items never match an oracle span.
 
 use crate::inputs::{Staged, rebase};
+use crate::upload;
 use concorde_expand::driver::Expander;
 use concorde_gpu::{GpuBuffer, MetalContext};
 use concorde_lex::LexOutput;
@@ -26,9 +27,20 @@ pub struct HygieneCols {
 pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Result<(Corpus, HygieneCols), String> {
     let n_tokens = ex.toks.len();
     let n_syms = ex.syms.len();
-    let flags = ctx.upload_slice(&ex.toks.flags)?;
-    let sym_lo: Vec<u32> = ex.syms.lo.iter().map(|&x| rebase(x, st.base_len)).collect();
-    let sym_hi: Vec<u32> = ex.syms.hi.iter().map(|&x| rebase(x, st.base_len)).collect();
+    // Copy `toks.flags` and rebase `syms.{lo, hi}` straight into shared Metal buffers in parallel (zero intermediate
+    // `Vec<u32>` allocations and zero single-threaded `newBufferWithBytes` stalls on multi-million-token graphs).
+    let mut flags = ctx.alloc_buffer::<u8>(n_tokens)?;
+    let mut sym_lo = ctx.alloc_buffer::<u32>(n_syms)?;
+    let mut sym_hi = ctx.alloc_buffer::<u32>(n_syms)?;
+    let base_len = st.base_len;
+    let re = move |x: u32| rebase(x, base_len);
+    {
+        let mut tasks = Vec::new();
+        upload::copy_plain_tasks(flags.as_mut_slice(), &ex.toks.flags, &mut tasks);
+        upload::copy_tasks(sym_lo.as_mut_slice(), &ex.syms.lo, re, &mut tasks);
+        upload::copy_tasks(sym_hi.as_mut_slice(), &ex.syms.hi, re, &mut tasks);
+        upload::par(tasks);
+    }
     let n_dyn = n_syms - concorde_lex::sym::FIRST_DYNAMIC as usize;
     let lex = LexOutput::from_columns(
         st.kind,
@@ -37,8 +49,8 @@ pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Res
         st.hi,
         st.aux,
         ctx.upload_slice(&[n_tokens as u32])?,
-        ctx.upload_slice(&sym_lo)?,
-        ctx.upload_slice(&sym_hi)?,
+        sym_lo,
+        sym_hi,
         ctx.upload_slice(&[0, n_dyn as u32, 0, 0])?,
     );
     let ast = Ast {

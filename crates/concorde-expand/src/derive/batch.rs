@@ -5,8 +5,8 @@
 
 use super::impls::{self, Bd, BodyMode};
 use super::*;
+use crate::driver::jobs::SyncSlotPtr;
 use crate::driver::{Diag, Out};
-use std::sync::Mutex;
 
 /// The text generated for one item.
 pub(crate) struct Gen {
@@ -15,7 +15,7 @@ pub(crate) struct Gen {
     pub bodies: Vec<u32>,
 }
 
-type GenSlot = Mutex<Option<Result<Option<Gen>, String>>>;
+type GenSlot = Option<Result<Option<Gen>, String>>;
 
 /// Text of the derived impls of `item` (`None`: no derive on it).
 pub(crate) fn generate(ex: &Expander, item: u32, mode: BodyMode) -> Result<Option<Gen>, String> {
@@ -52,13 +52,18 @@ impl Expander {
     pub(crate) fn derives_on_cpu(&mut self, items: &[u32], outs: &mut Vec<Out>) -> usize {
         let mode = if self.opts.defer_bodies { BodyMode::Marker } else { BodyMode::Eager };
         let n = items.len();
-        let slots: Vec<GenSlot> = (0..n).map(|_| Mutex::new(None)).collect();
-        self.par_each(n, n, |j| *slots[j].lock().unwrap() = Some(generate(self, items[j], mode)));
+        let mut slots: Vec<GenSlot> = (0..n).map(|_| None).collect();
+        let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
+        self.par_each(n, n, |j| {
+            let g = generate(self, items[j], mode);
+            // SAFETY: index `j` is claimed once and exclusively owns `slots[j]`.
+            unsafe { slot_ptr.write(j, Some(g)) };
+        });
         let mut failed = 0;
         let mut texts: Vec<String> = vec![];
         let mut who: Vec<(u32, Vec<u32>)> = vec![];
         for (j, slot) in slots.into_iter().enumerate() {
-            match slot.into_inner().unwrap().unwrap() {
+            match slot.unwrap() {
                 Ok(Some(g)) => {
                     texts.push(g.text);
                     who.push((items[j], g.bodies));
@@ -99,11 +104,13 @@ impl Expander {
             let (lo, hi) = ranges[j];
             self.mark_derive_edition(item, lo, hi);
             let mut o = Out::new(lo as u32, hi as u32, item, NONE, 0, ctxs[j], (0, 0));
-            if !bodies.is_empty() {
+            if !bodies.is_empty()
+                && let Some(mk) = marker
+            {
                 let mut k = 0;
-                for q in lo..hi {
-                    if self.toks.kind[q] == kind::IDENT && Some(self.toks.aux[q]) == marker && q > lo {
-                        o.derive_defers.push((q as u32 - 1, bodies[k]));
+                for (off, &aux) in self.toks.aux[lo..hi].iter().enumerate() {
+                    if aux == mk && off > 0 && self.toks.kind[lo + off] == kind::IDENT {
+                        o.derive_defers.push(((lo + off) as u32 - 1, bodies[k]));
                         k += 1;
                     }
                 }
@@ -124,10 +131,12 @@ impl Expander {
 
     /// `__concorde_crate` in derive text is `$crate`.
     pub(crate) fn fix_derive_tokens(&mut self, lo: usize, hi: usize) {
-        let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
-        for i in lo..hi {
-            if self.toks.kind[i] == kind::IDENT && Some(self.toks.aux[i]) == crate_sym {
-                self.toks.aux[i] = DOLLAR_CRATE;
+        let Some(crate_sym) = self.syms.find(&self.src, b"__concorde_crate") else { return };
+        let kind = &self.toks.kind[lo..hi];
+        let aux = &mut self.toks.aux[lo..hi];
+        for (k, a) in kind.iter().zip(aux.iter_mut()) {
+            if *a == crate_sym && *k == kind::IDENT {
+                *a = DOLLAR_CRATE;
             }
         }
     }

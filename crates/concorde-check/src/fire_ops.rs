@@ -387,22 +387,38 @@ impl Chk<'_> {
                 if tr != NONE && self.s.tcx.arg_flags(rr) & concorde_ty::consts::tf::HAS_INFER == 0 {
                     let sl_ = self.shallow(l);
                     let class = self.ent(sl_)[2];
-                    let tys: Vec<u32> = if class == 1 {
-                        (0..6).flat_map(|k| [ty::INT0 + k, ty::UINT0 + k]).collect()
-                    } else {
-                        (0..4).map(|k| ty::FLOAT0 + k).collect()
-                    };
-                    let mut ok = vec![];
-                    for cand in tys {
+                    const INTS: [u32; 12] = [
+                        ty::INT0,
+                        ty::UINT0,
+                        ty::INT0 + 1,
+                        ty::UINT0 + 1,
+                        ty::INT0 + 2,
+                        ty::UINT0 + 2,
+                        ty::INT0 + 3,
+                        ty::UINT0 + 3,
+                        ty::INT0 + 4,
+                        ty::UINT0 + 4,
+                        ty::INT0 + 5,
+                        ty::UINT0 + 5,
+                    ];
+                    const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
+                    let tys: &[u32] = if class == 1 { &INTS } else { &FLOATS };
+                    let mut ok_ty = 0u32;
+                    let mut ok_cnt = 0u32;
+                    for &cand in tys {
                         self.use_eval = true;
                         let st = self.solve_trait(bi, tr, &[cand, rr], false);
                         self.use_eval = false;
                         if st == Status::Ok {
-                            ok.push(cand);
+                            ok_ty = cand;
+                            ok_cnt += 1;
+                            if ok_cnt > 1 {
+                                break;
+                            }
                         }
                     }
-                    if ok.len() == 1 {
-                        self.unify_now(l, ok[0]);
+                    if ok_cnt == 1 {
+                        self.unify_now(l, ok_ty);
                         if self.head(l).is_some() {
                             return self.fire_binop(i);
                         }

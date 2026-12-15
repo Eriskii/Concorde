@@ -1,10 +1,16 @@
 //! In-process pure-ASCII fast lexer for `TokenStream::from_str` (`method 9`) and `Literal::from_str` (`method 3`).
 //!
-//! Returns `None` on any non-ASCII byte, doc comment (`///`, `//!`, `/**`, `/*!`), block comment (`/*`), raw/C
-//! string or raw identifier, string/char escape, float scientific exponent, trailing-dot float, invalid base digit,
-//! unbalanced/mismatched delimiter, shebang, or unknown byte so the caller falls back seamlessly to the compiler
-//! (`send_ask(0)` / `send_ask(1)`). Whenever `Some` is returned, the resulting `Ts` / literal parts are identical to
-//! `concorde_expand`'s `Services::lex` / `Services::literal` decoded through `stream::get_stream`.
+//! Handles pure-ASCII identifiers (including raw `r#ident`), lifetimes, decimal/hex/octal/binary/suffixed integers,
+//! simple decimal floats, double-quoted strings / byte strings / chars / bytes (both plain and standard ASCII escapes
+//! `\n`, `\r`, `\t`, `\\`, `\0`, `\'`, `\"`, `\x00..\x7F`, plus `\x80..\xFF` in byte/byte-string literals), plain `//`
+//! line comments, non-doc nested `/* ... */` block comments, balanced delimiters, exact spacing, and operator gluing.
+//!
+//! Returns `None` on any non-ASCII byte, doc comment (`///`, `//!`, `/**`, `/*!`), raw/C string, forbidden raw ident
+//! (`r#self`, `r#super`, `r#crate`, `r#Self`, `r#_`), `\u{...}` or unknown escape, `\x80..\xFF` in `char`/`str`,
+//! float scientific exponent, trailing-dot float, invalid base digit, unbalanced/mismatched delimiter, shebang, or
+//! unknown byte so the caller falls back seamlessly to the compiler (`send_ask(0)` / `send_ask(1)`). Whenever `Some`
+//! is returned, the resulting `Ts` / literal parts are identical to `concorde_expand`'s `Services::lex` /
+//! `Services::literal` decoded through `stream::get_stream`.
 
 use super::tokens::*;
 use std::rc::Rc;
@@ -177,14 +183,39 @@ fn scan_number(b: &[u8], start: usize) -> Option<(u8, usize, usize)> {
     Some((kind, num_end, i))
 }
 
-/// Scans a plain double-quoted ASCII string starting at its opening `"` (`open_quote`).
-/// Returns the index of the closing `"`, or `None` on any escape, `\r`, unterminated string, or suffix.
-fn scan_plain_str(b: &[u8], open_quote: usize) -> Option<usize> {
+/// Scans a double-quoted ASCII string (`is_byte == false`) or byte string (`is_byte == true`) starting at its opening
+/// `"` (`open_quote`). Handles plain ASCII plus standard escapes (`\n`, `\r`, `\t`, `\\`, `\0`, `\'`, `\"`,
+/// `\x00..\x7F`, and `\x80..\xFF` when `is_byte`). Returns the index of the closing `"`, or `None` on `\r`, `\u{...}`,
+/// invalid/unknown escapes, unterminated strings, or suffixes.
+fn scan_quoted_str(b: &[u8], open_quote: usize, is_byte: bool) -> Option<usize> {
     let n = b.len();
     let mut i = open_quote + 1;
     while i < n && b[i] != b'"' {
-        if b[i] == b'\\' || b[i] == b'\r' {
+        let c = b[i];
+        if c == b'\r' {
             return None;
+        }
+        if c == b'\\' {
+            if i + 1 >= n {
+                return None;
+            }
+            match b[i + 1] {
+                b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => {
+                    i += 2;
+                    continue;
+                }
+                b'x' => {
+                    if i + 3 >= n || !is_hex_digit(b[i + 2]) || !is_hex_digit(b[i + 3]) {
+                        return None;
+                    }
+                    if !is_byte && !(b[i + 2] >= b'0' && b[i + 2] <= b'7') {
+                        return None;
+                    }
+                    i += 4;
+                    continue;
+                }
+                _ => return None,
+            }
         }
         i += 1;
     }
@@ -196,6 +227,49 @@ fn scan_plain_str(b: &[u8], open_quote: usize) -> Option<usize> {
         return None;
     }
     Some(i)
+}
+
+/// Scans an ASCII `char` (`is_byte == false`) or `byte` (`is_byte == true`) literal starting at its opening `'`
+/// (`open_quote`). Handles printable unescaped ASCII plus standard escapes (`\n`, `\r`, `\t`, `\\`, `\0`, `\'`, `\"`,
+/// `\x00..\x7F`, and `\x80..\xFF` when `is_byte`). Returns the index of the closing `'`, or `None` on anything else.
+fn scan_char_lit(b: &[u8], open_quote: usize, is_byte: bool) -> Option<usize> {
+    let n = b.len();
+    let i = open_quote + 1;
+    if i >= n {
+        return None;
+    }
+    let close = if b[i] == b'\\' {
+        if i + 1 >= n {
+            return None;
+        }
+        match b[i + 1] {
+            b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => {
+                if i + 2 >= n || b[i + 2] != b'\'' {
+                    return None;
+                }
+                i + 2
+            }
+            b'x' => {
+                if i + 4 >= n || !is_hex_digit(b[i + 2]) || !is_hex_digit(b[i + 3]) || b[i + 4] != b'\'' {
+                    return None;
+                }
+                if !is_byte && !(b[i + 2] >= b'0' && b[i + 2] <= b'7') {
+                    return None;
+                }
+                i + 4
+            }
+            _ => return None,
+        }
+    } else if i + 1 < n && b[i + 1] == b'\'' && is_plain_char(b[i]) {
+        i + 1
+    } else {
+        return None;
+    };
+    let after = close + 1;
+    if after < n && is_ident_start(b[after]) {
+        return None;
+    }
+    Some(close)
 }
 
 /// Fast pure-ASCII `Literal::from_str` (`method 3`): returns `(kind, hashes, sym, suffix)` without pipe IPC.
@@ -232,28 +306,33 @@ pub fn lex_literal(s: &str) -> Option<(u8, u8, &str, Option<&str>)> {
         return Some((kind, 0, &t[..num_end], suffix));
     }
     if c0 == b'"' {
-        let close = scan_plain_str(b, 0)?;
+        let close = scan_quoted_str(b, 0, false)?;
         if close + 1 != n {
             return None;
         }
         return Some((lit::STR, 0, &t[1..close], None));
     }
     if c0 == b'\'' {
-        if n == 3 && b[2] == b'\'' && is_plain_char(b[1]) {
-            return Some((lit::CHAR, 0, &t[1..2], None));
+        let close = scan_char_lit(b, 0, false)?;
+        if close + 1 != n {
+            return None;
         }
-        return None;
+        return Some((lit::CHAR, 0, &t[1..close], None));
     }
     if c0 == b'b' && n >= 3 {
         if b[1] == b'"' {
-            let close = scan_plain_str(b, 1)?;
+            let close = scan_quoted_str(b, 1, true)?;
             if close + 1 != n {
                 return None;
             }
             return Some((lit::BYTE_STR, 0, &t[2..close], None));
         }
-        if n == 4 && b[1] == b'\'' && b[3] == b'\'' && is_plain_char(b[2]) {
-            return Some((lit::BYTE, 0, &t[2..3], None));
+        if b[1] == b'\'' {
+            let close = scan_char_lit(b, 1, true)?;
+            if close + 1 != n {
+                return None;
+            }
+            return Some((lit::BYTE, 0, &t[2..close], None));
         }
     }
     None
@@ -299,7 +378,27 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
                 continue;
             }
             if c1 == b'*' {
-                return None;
+                // Fall back on doc block comments (`/**`, `/*!`) and empty-doc edge cases (`/**/`).
+                if i + 2 >= n || b[i + 2] == b'*' || b[i + 2] == b'!' {
+                    return None;
+                }
+                let mut depth: u32 = 1;
+                i += 2;
+                while depth > 0 {
+                    if i + 1 >= n {
+                        return None;
+                    }
+                    if b[i] == b'/' && b[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && b[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
             }
         }
         if c == b'(' || c == b'[' || c == b'{' {
@@ -342,20 +441,27 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             let word = &s[lo..i];
             if i < n && (b[i] == b'"' || b[i] == b'\'' || b[i] == b'#') {
                 if word == "b" && b[i] == b'"' {
-                    let close = scan_plain_str(b, i)?;
+                    let close = scan_quoted_str(b, i, true)?;
                     let inner = &s[i + 1..close];
                     i = close + 1;
                     Tok::Lit { kind: lit::BYTE_STR, hashes: 0, sym: Txt::new(inner), suffix: None }
-                } else if word == "b"
-                    && b[i] == b'\''
-                    && i + 2 < n
-                    && b[i + 2] == b'\''
-                    && is_plain_char(b[i + 1])
-                    && (i + 3 >= n || !is_ident_start(b[i + 3]))
-                {
-                    let inner = &s[i + 1..i + 2];
-                    i += 3;
+                } else if word == "b" && b[i] == b'\'' {
+                    let close = scan_char_lit(b, i, true)?;
+                    let inner = &s[i + 1..close];
+                    i = close + 1;
                     Tok::Lit { kind: lit::BYTE, hashes: 0, sym: Txt::new(inner), suffix: None }
+                } else if word == "r" && b[i] == b'#' && i + 1 < n && is_ident_start(b[i + 1]) {
+                    let raw_lo = i + 1;
+                    let mut end = raw_lo + 1;
+                    while end < n && is_ident_cont(b[end]) {
+                        end += 1;
+                    }
+                    let raw_name = &s[raw_lo..end];
+                    if matches!(raw_name, "self" | "super" | "crate" | "Self" | "_") {
+                        return None;
+                    }
+                    i = end;
+                    Tok::Ident { sym: Txt::new(raw_name), raw: true }
                 } else if word == "r" || word == "b" || word == "c" || word == "br" || word == "cr" || word == "k" {
                     return None;
                 } else {
@@ -372,17 +478,14 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             i = tok_end;
             Tok::Lit { kind, hashes: 0, sym, suffix }
         } else if c == b'"' {
-            let close = scan_plain_str(b, i)?;
+            let close = scan_quoted_str(b, i, false)?;
             let inner = &s[i + 1..close];
             i = close + 1;
             Tok::Lit { kind: lit::STR, hashes: 0, sym: Txt::new(inner), suffix: None }
         } else if c == b'\'' {
-            if i + 2 < n && b[i + 2] == b'\'' {
-                if !is_plain_char(b[i + 1]) || (i + 3 < n && is_ident_start(b[i + 3])) {
-                    return None;
-                }
-                let inner = &s[i + 1..i + 2];
-                i += 3;
+            if let Some(close) = scan_char_lit(b, i, false) {
+                let inner = &s[i + 1..close];
+                i = close + 1;
                 Tok::Lit { kind: lit::CHAR, hashes: 0, sym: Txt::new(inner), suffix: None }
             } else if i + 1 < n && is_ident_start(b[i + 1]) {
                 let name_lo = i + 1;

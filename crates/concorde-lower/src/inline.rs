@@ -85,17 +85,82 @@ fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
 fn is_safe_poly_ptr_builtin(path: &str) -> bool {
     let name = path.rsplit("::").next().unwrap_or("");
     if path.starts_with("core::ptr::non_null::") {
-        matches!(name, "as_ptr" | "new_unchecked" | "new" | "cast" | "dangling")
+        matches!(
+            name,
+            "as_ptr"
+                | "as_ref"
+                | "as_mut"
+                | "new_unchecked"
+                | "new"
+                | "cast"
+                | "dangling"
+                | "add"
+                | "sub"
+                | "offset"
+                | "byte_add"
+                | "byte_sub"
+                | "byte_offset"
+                | "addr"
+                | "from_ref"
+                | "from_mut"
+        )
     } else if path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::") {
-        matches!(name, "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" | "wrapping_offset" | "is_null" | "cast")
+        matches!(
+            name,
+            "add"
+                | "sub"
+                | "offset"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_offset"
+                | "byte_add"
+                | "byte_sub"
+                | "byte_offset"
+                | "wrapping_byte_add"
+                | "wrapping_byte_sub"
+                | "wrapping_byte_offset"
+                | "is_null"
+                | "cast"
+                | "cast_const"
+                | "cast_mut"
+                | "addr"
+                | "with_addr"
+        )
+    } else if path.starts_with("core::ptr::") {
+        matches!(
+            name,
+            "null"
+                | "null_mut"
+                | "dangling"
+                | "dangling_mut"
+                | "from_ref"
+                | "from_mut"
+                | "addr_eq"
+                | "slice_from_raw_parts"
+                | "slice_from_raw_parts_mut"
+        )
     } else if path.starts_with("core::mem::manually_drop::") {
         matches!(name, "new" | "into_inner")
     } else if path.starts_with("core::mem::maybe_uninit::") {
         matches!(name, "new" | "as_ptr" | "as_mut_ptr" | "assume_init")
     } else if path.starts_with("core::slice::") {
-        matches!(name, "len" | "is_empty" | "as_ptr" | "as_mut_ptr")
+        matches!(
+            name,
+            "len"
+                | "is_empty"
+                | "as_ptr"
+                | "as_mut_ptr"
+                | "as_ptr_range"
+                | "as_mut_ptr_range"
+                | "from_raw_parts"
+                | "from_raw_parts_mut"
+        )
     } else if path.starts_with("core::option::") {
         matches!(name, "is_some" | "is_none" | "as_ref" | "as_mut")
+    } else if path.starts_with("core::result::") {
+        matches!(name, "is_ok" | "is_err" | "as_ref" | "as_mut")
+    } else if path.starts_with("core::hint::") {
+        matches!(name, "likely" | "unlikely" | "cold_path" | "unreachable_unchecked")
     } else {
         false
     }
@@ -160,13 +225,19 @@ fn is_safe_poly_callee(cx: &mut crate::cx::Cx<'_>, caller_def: u32, cdef: u32) -
 }
 
 /// Checks whether `def`'s body is eligible for pre-lowering thin-pointer polymorphization (`ab::POLY_PTR_LEAF`):
-/// either a call-free `pure_getter` leaf OR a small (`<= 32`-node) panic-free, loop-free, predicate-free helper that
-/// calls only safe pointer builtins or 1-hop pure-getter `POLY_PTR_LEAF` functions.
+/// either a call-free `pure_getter` leaf OR a `<= 80`-node panic-free, predicate-free, non-reflecting pointer/slice
+/// helper (including internal `while`/`loop`/`if`/`match`) whose calls only target safe pointer builtins or 1-hop
+/// pure-getter `POLY_PTR_LEAF` functions.
 fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, pure_getter: bool) -> bool {
     if pure_getter {
         return body_is_poly_ptr_pure(cx, def, tb);
     }
-    if tb.unsupported.is_some() || !tb.closures.is_empty() || tb.body.len() > 96 || !def_poly_ptr_header_ok(cx, def) {
+    if tb.unsupported.is_some()
+        || !tb.closures.is_empty()
+        || tb.body.len() > 256
+        || !def_poly_ptr_header_ok(cx, def)
+        || body_has_panic_or_backtrace(cx, tb)
+    {
         return false;
     }
     if tb.adj.values().any(|adjs| {
@@ -181,16 +252,28 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, p
         let kd = body.kind[n];
         if !is_syntax_only_kind(kd) {
             counted += 1;
-            if counted > 32 {
+            if counted > 80 {
                 return false;
             }
         }
+        // Guard EVERY overloaded operator / index / method callee recorded by the type checker!
+        if let Some(&(cdef, _)) = tb.callee.get(&(n as u32))
+            && !is_safe_poly_callee(cx, def, cdef)
+        {
+            return false;
+        }
         match kd {
+            k::E_CLOSURE
+            | k::E_YIELD
+            | k::E_AWAIT
+            | k::E_TRY
+            | k::E_FORMAT_ARGS
+            | k::E_BUILTIN
+            | k::E_BECOME
+            | k::E_FOR => return false,
+            k::E_BLOCK if body.flags[n] & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) != 0 => return false,
             k::E_METHOD => {
-                let Some(&(cdef, _)) = tb.callee.get(&(n as u32)) else {
-                    return false;
-                };
-                if !is_safe_poly_callee(cx, def, cdef) {
+                if !tb.callee.contains_key(&(n as u32)) {
                     return false;
                 }
             }
@@ -238,7 +321,7 @@ impl crate::cx::Cx<'_> {
     /// Cached per-def [`BodyInfo`] (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes;
     /// `tiny_tail` = single-tail, loop/return-free `<= 16`-node expression; `pure_getter` = call/branch/arithmetic/
     /// index-free `<= 10`-node single-tail getter/wrapper; `combinator` = loop-free `<= 40`-node combinator;
-    /// `poly_ptr_leaf` = predicate-free, panic-free leaf/pointer helper eligible for pointer polymorphization).
+    /// `poly_ptr_leaf` = predicate-free, panic-free `<= 80`-node pointer helper eligible for pointer polymorphization).
     pub fn inline_body_info(&mut self, def: u32, tb: &TypedBody) -> BodyInfo {
         let bits = self.sh.bits(def);
         if bits & ab::LEAF_KNOWN != 0 {
@@ -253,8 +336,7 @@ impl crate::cx::Cx<'_> {
         }
         let (tier, tiny_tail, pure_getter, combinator) = classify_body_info(tb);
         let has_panic = (tier == 1 || combinator) && !pure_getter && body_has_panic_or_backtrace(self, tb);
-        let poly_ptr_leaf =
-            (pure_getter || (combinator && !has_panic)) && body_is_poly_ptr_leaf(self, def, tb, pure_getter);
+        let poly_ptr_leaf = !has_panic && body_is_poly_ptr_leaf(self, def, tb, pure_getter);
         self.sh.set_bits(
             def,
             ab::LEAF_KNOWN
@@ -1387,10 +1469,17 @@ mod tests {
         assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::as_ptr"));
         assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::new_unchecked"));
         assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::cast"));
+        assert!(is_safe_poly_ptr_builtin("core::ptr::non_null::{impl#2}::byte_add"));
         assert!(is_safe_poly_ptr_builtin("core::ptr::const_ptr::{impl#0}::add"));
+        assert!(is_safe_poly_ptr_builtin("core::ptr::const_ptr::{impl#0}::cast_mut"));
+        assert!(is_safe_poly_ptr_builtin("core::ptr::from_ref"));
         assert!(is_safe_poly_ptr_builtin("core::slice::{impl#0}::len"));
+        assert!(is_safe_poly_ptr_builtin("core::slice::from_raw_parts"));
+        assert!(is_safe_poly_ptr_builtin("core::result::{impl#0}::is_ok"));
+        assert!(is_safe_poly_ptr_builtin("core::hint::likely"));
         assert!(!is_safe_poly_ptr_builtin("core::any::type_name"));
         assert!(!is_safe_poly_ptr_builtin("core::any::TypeId::of"));
         assert!(!is_safe_poly_ptr_builtin("core::ptr::drop_in_place"));
+        assert!(!is_safe_poly_ptr_builtin("core::mem::size_of"));
     }
 }

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
@@ -367,66 +367,215 @@ fn compact_live(
     let cmap = CompactMap { spans, live_ops: cur };
 
     let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
-    let mut c_blocks = Vec::with_capacity(live_ops / 4);
-    let mut bound_words = 0u64;
-    let mut max_copy = 0u32;
-    let mut copy_chunks = 0u64;
-    let mut near_calls = 0u64;
-    for &(lo, hi, clo) in &cmap.spans {
-        let len = (hi - lo) as usize;
-        let dst = &mut c_ops[clo as usize..clo as usize + len];
-        dst.copy_from_slice(&ops[lo as usize..hi as usize]);
-        for op in dst.iter_mut() {
-            bound_words += op_bound(op) as u64;
-            if op.code == OP_COPYN || op.code == OP_MEMCPY {
-                max_copy = max_copy.max(op.b);
-                copy_chunks += crate::ir::copy_chunks(op.b) as u64;
-            } else if is_near_call(op) {
-                near_calls += 1;
+    let (c_blocks, bound_words, max_copy, copy_chunks, near_calls) = if live_ops >= 65_536 && cmap.spans.len() >= 128 {
+        #[derive(Default)]
+        struct CompactChunk {
+            bound_words: u64,
+            max_copy: u32,
+            copy_chunks: u64,
+            near_calls: u64,
+            blocks: Vec<u32>,
+            branch_ops: Vec<u32>,
+        }
+        const SPANS_CHUNK: usize = 256;
+        let pool = concorde_cpu::shared_pool();
+        let n_chunks = cmap.spans.len().div_ceil(SPANS_CHUNK);
+        let mut chunks: Vec<CompactChunk> = (0..n_chunks).map(|_| CompactChunk::default()).collect();
+        let c_ops_base = c_ops.as_mut_ptr() as usize;
+        let bh_base = bh.as_mut_ptr() as usize;
+        let chunks_base = chunks.as_mut_ptr() as usize;
+        let set_bh = |idx: usize| {
+            // SAFETY: `bh` is `u32`-aligned, exclusively borrowed for the duration of `par_chunks`, and `idx < live_ops`.
+            unsafe {
+                AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
+                    .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
             }
-            if let Some(slot) = branch_block_mut(op) {
-                let bid = *slot as usize;
-                if bid >= orig_blocks.len() {
-                    *slot = u32::MAX;
-                } else {
-                    let orig_o = orig_blocks[bid];
-                    let comp_o = if orig_o >= n as u32 {
-                        u32::MAX
-                    } else if orig_o >= lo && orig_o < hi {
-                        let co = clo + (orig_o - lo);
-                        if (co as usize) < live_ops {
-                            set_bit(bh, co as usize);
+        };
+        crate::cpu::par_chunks(pool, n_chunks, 1, &|lo_c, hi_c| {
+            for c in lo_c..hi_c {
+                let s_lo = c * SPANS_CHUNK;
+                let s_hi = (s_lo + SPANS_CHUNK).min(cmap.spans.len());
+                let mut bw = 0u64;
+                let mut mc = 0u32;
+                let mut cc = 0u64;
+                let mut nc = 0u64;
+                let mut l_blocks = Vec::new();
+                let mut b_ops = Vec::new();
+                for &(lo, hi, clo) in &cmap.spans[s_lo..s_hi] {
+                    let len = (hi - lo) as usize;
+                    // SAFETY: `cmap.spans` ranges `[clo..clo + len)` are strictly disjoint across spans.
+                    let dst = unsafe { std::slice::from_raw_parts_mut((c_ops_base as *mut Op).add(clo as usize), len) };
+                    dst.copy_from_slice(&ops[lo as usize..hi as usize]);
+                    for (j, op) in dst.iter_mut().enumerate() {
+                        bw += op_bound(op) as u64;
+                        if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                            mc = mc.max(op.b);
+                            cc += crate::ir::copy_chunks(op.b) as u64;
+                        } else if is_near_call(op) {
+                            nc += 1;
                         }
-                        co
+                        if let Some(slot) = branch_block_mut(op) {
+                            let bid = *slot as usize;
+                            if bid >= orig_blocks.len() {
+                                *slot = u32::MAX;
+                            } else {
+                                let orig_o = orig_blocks[bid];
+                                let comp_o = if orig_o >= n as u32 {
+                                    u32::MAX
+                                } else if orig_o >= lo && orig_o < hi {
+                                    let co = clo + (orig_o - lo);
+                                    if (co as usize) < live_ops {
+                                        set_bh(co as usize);
+                                    }
+                                    co
+                                } else {
+                                    if let Some(co) = cmap.map_live_op(orig_o)
+                                        && (co as usize) < live_ops
+                                    {
+                                        set_bh(co as usize);
+                                    }
+                                    cmap.map_op(orig_o)
+                                };
+                                let nb = l_blocks.len() as u32;
+                                l_blocks.push(comp_o);
+                                b_ops.push(clo + j as u32);
+                                *slot = nb;
+                            }
+                        } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
+                            let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
+                            if let Some(&orig_o) = orig_blocks.get(bid) {
+                                let comp_o = if orig_o >= lo && orig_o < hi {
+                                    Some(clo + (orig_o - lo))
+                                } else {
+                                    cmap.map_live_op(orig_o)
+                                };
+                                if let Some(co) = comp_o
+                                    && (co as usize) < live_ops
+                                {
+                                    set_bh(co as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+                // SAFETY: chunk index `c` is uniquely owned by this worker.
+                unsafe {
+                    *(chunks_base as *mut CompactChunk).add(c) = CompactChunk {
+                        bound_words: bw,
+                        max_copy: mc,
+                        copy_chunks: cc,
+                        near_calls: nc,
+                        blocks: l_blocks,
+                        branch_ops: b_ops,
+                    };
+                }
+            }
+        });
+        let mut bound_words = 0u64;
+        let mut max_copy = 0u32;
+        let mut copy_chunks = 0u64;
+        let mut near_calls = 0u64;
+        let mut block_bases = Vec::with_capacity(n_chunks);
+        let mut total_blocks = 0usize;
+        for ch in &chunks {
+            bound_words += ch.bound_words;
+            max_copy = max_copy.max(ch.max_copy);
+            copy_chunks += ch.copy_chunks;
+            near_calls += ch.near_calls;
+            block_bases.push(total_blocks as u32);
+            total_blocks += ch.blocks.len();
+        }
+        let mut c_blocks = vec![0u32; total_blocks];
+        let c_blocks_base = c_blocks.as_mut_ptr() as usize;
+        crate::cpu::par_chunks(pool, n_chunks, 4, &|lo_c, hi_c| {
+            for c in lo_c..hi_c {
+                let ch = &chunks[c];
+                let base = block_bases[c];
+                if !ch.blocks.is_empty() {
+                    // SAFETY: `[base..base + ch.blocks.len())` is disjoint across chunks.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ch.blocks.as_ptr(),
+                            (c_blocks_base as *mut u32).add(base as usize),
+                            ch.blocks.len(),
+                        );
+                    }
+                }
+                if base != 0 {
+                    for &op_idx in &ch.branch_ops {
+                        // SAFETY: every `op_idx` belongs exclusively to chunk `c`'s spans.
+                        unsafe {
+                            let op = &mut *(c_ops_base as *mut Op).add(op_idx as usize);
+                            *branch_block_mut(op).unwrap() += base;
+                        }
+                    }
+                }
+            }
+        });
+        (c_blocks, bound_words, max_copy, copy_chunks, near_calls)
+    } else {
+        let mut c_blocks = Vec::with_capacity(live_ops / 4);
+        let mut bound_words = 0u64;
+        let mut max_copy = 0u32;
+        let mut copy_chunks = 0u64;
+        let mut near_calls = 0u64;
+        for &(lo, hi, clo) in &cmap.spans {
+            let len = (hi - lo) as usize;
+            let dst = &mut c_ops[clo as usize..clo as usize + len];
+            dst.copy_from_slice(&ops[lo as usize..hi as usize]);
+            for op in dst.iter_mut() {
+                bound_words += op_bound(op) as u64;
+                if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                    max_copy = max_copy.max(op.b);
+                    copy_chunks += crate::ir::copy_chunks(op.b) as u64;
+                } else if is_near_call(op) {
+                    near_calls += 1;
+                }
+                if let Some(slot) = branch_block_mut(op) {
+                    let bid = *slot as usize;
+                    if bid >= orig_blocks.len() {
+                        *slot = u32::MAX;
                     } else {
-                        if let Some(co) = cmap.map_live_op(orig_o)
+                        let orig_o = orig_blocks[bid];
+                        let comp_o = if orig_o >= n as u32 {
+                            u32::MAX
+                        } else if orig_o >= lo && orig_o < hi {
+                            let co = clo + (orig_o - lo);
+                            if (co as usize) < live_ops {
+                                set_bit(bh, co as usize);
+                            }
+                            co
+                        } else {
+                            if let Some(co) = cmap.map_live_op(orig_o)
+                                && (co as usize) < live_ops
+                            {
+                                set_bit(bh, co as usize);
+                            }
+                            cmap.map_op(orig_o)
+                        };
+                        let nb = c_blocks.len() as u32;
+                        c_blocks.push(comp_o);
+                        *slot = nb;
+                    }
+                } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
+                    let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
+                    if let Some(&orig_o) = orig_blocks.get(bid) {
+                        let comp_o = if orig_o >= lo && orig_o < hi {
+                            Some(clo + (orig_o - lo))
+                        } else {
+                            cmap.map_live_op(orig_o)
+                        };
+                        if let Some(co) = comp_o
                             && (co as usize) < live_ops
                         {
                             set_bit(bh, co as usize);
                         }
-                        cmap.map_op(orig_o)
-                    };
-                    let nb = c_blocks.len() as u32;
-                    c_blocks.push(comp_o);
-                    *slot = nb;
-                }
-            } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
-                let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
-                if let Some(&orig_o) = orig_blocks.get(bid) {
-                    let comp_o = if orig_o >= lo && orig_o < hi {
-                        Some(clo + (orig_o - lo))
-                    } else {
-                        cmap.map_live_op(orig_o)
-                    };
-                    if let Some(co) = comp_o
-                        && (co as usize) < live_ops
-                    {
-                        set_bit(bh, co as usize);
                     }
                 }
             }
         }
-    }
+        (c_blocks, bound_words, max_copy, copy_chunks, near_calls)
+    };
 
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     if fs.of_id.len() == m.n_funcs {
@@ -905,17 +1054,29 @@ impl Backend {
             + 64;
         let bound = pre + img.hash_off as u64 + 64 + 32 * (pre / 4096 + 2);
         let t = Instant::now();
-        // For stripped/normal executables (<= 32 MiB), write into a reusable unified-memory `GpuBuffer` and flush with
-        // parallel `pwrite`s — avoiding `MAP_SHARED` vnode page wiring, single-threaded `touch` faults, and `munmap`
-        // teardown. Larger binaries keep zero-copy `create_output_file`.
-        const BUFFERED_OUT_MAX: u64 = 32 << 20;
+        // For executables up to 512 MiB on unified memory, write into a reusable `GpuBuffer` and flush with parallel
+        // `pwrite`s — avoiding `MAP_SHARED` vnode page wiring, `touch` write-faults, and `munmap` teardown. Larger
+        // binaries keep zero-copy `create_output_file`.
+        const BUFFERED_OUT_MAX: u64 = 512 << 20;
         let (mapped_out, zero_words) = if bound <= BUFFERED_OUT_MAX {
             let aligned_bound = (bound as usize).next_multiple_of(4).max(64);
             let reused = sc_outbuf.as_ref().is_some_and(|b| b.raw().length() >= aligned_bound);
             let out_b = ensure_cap(sc_outbuf, ctx, aligned_bound)?;
             let zw = if reused { (aligned_bound / 4) as u64 } else { 0 };
-            if zw > 0 && stages::steps_ms(zw + img.patches.len() as u64 * 4 + 16, 16) > budget {
-                out_b.as_mut_slice()[..aligned_bound].fill(0);
+            if reused
+                && (aligned_bound > (4 << 20) || stages::steps_ms(zw + img.patches.len() as u64 * 4 + 16, 16) > budget)
+            {
+                let base = out_b.as_mut_slice().as_mut_ptr() as usize;
+                const ZERO_CHUNK: usize = 1 << 20;
+                crate::cpu::par_chunks(concorde_cpu::shared_pool(), aligned_bound.div_ceil(ZERO_CHUNK), 1, &|lo, hi| {
+                    let p = base as *mut u8;
+                    for k in lo..hi {
+                        let at = k * ZERO_CHUNK;
+                        let len = (aligned_bound - at).min(ZERO_CHUNK);
+                        // SAFETY: disjoint 1 MiB slices within `out_b[..aligned_bound]`.
+                        unsafe { std::ptr::write_bytes(p.add(at), 0, len) };
+                    }
+                });
                 (None, 0)
             } else {
                 (None, zw)

@@ -11,8 +11,14 @@ use crate::plan::{Cols, PlanOut, write_plan_raw};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
-#[derive(Clone, Copy)]
 pub(crate) struct SyncSlotPtr<T>(*mut T);
+impl<T> Clone for SyncSlotPtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncSlotPtr<T> {}
 // SAFETY: each worker writes strictly disjoint indices of the backing allocation.
 unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
 impl<T> SyncSlotPtr<T> {
@@ -25,6 +31,13 @@ impl<T> SyncSlotPtr<T> {
     pub(crate) unsafe fn write(&self, i: usize, v: T) {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { *self.0.add(i) = v };
+    }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn get_mut(&self, i: usize) -> &mut T {
+        // SAFETY: caller guarantees `i` is in bounds and no other thread accesses slot `i` concurrently.
+        unsafe { &mut *self.0.add(i) }
     }
 }
 

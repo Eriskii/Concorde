@@ -442,6 +442,9 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
                 NO_DIRECT
             }
         }
+        OP_JMPNZ | OP_JMPZ => {
+            if ty == TY_I8 { 2 } else { NO_DIRECT }
+        }
         OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
             let is_signed = op.code >= OP_JMP_SLT;
             let ty_ok = if is_signed { ty == TY_I32 || ty == TY_I64 } else { ty <= TY_I64 || ty == TY_PTR };
@@ -576,6 +579,8 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
             0x3860_6800 | (s << 30) | (rb << 16) | (scaled << 12) | (ra << 5) | rd
         }
         OP_PTRIDX => 0x8B00_0000 | (rb << 16) | ((flags & 7) << 10) | (ra << 5) | rd,
+        OP_JMPNZ => 0x3400_0040 | ra,
+        OP_JMPZ => 0x3500_0040 | ra,
         OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_EQ | OP_JMP_NE
         | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
             if (flags & 7) == 0 {

@@ -4,23 +4,58 @@ use crate::ast::{NONE, k};
 use crate::cx::{Callee, Chk};
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{tk, ty};
-use concorde_ty::solve_cpu::unify::{UState, unify_args};
+use concorde_ty::consts::{tf, tk, ty};
+use concorde_ty::solve_cpu::unify::unify_args;
+
+/// Collects `k::PATH_SEG` children of `n` into a stack buffer (spilling to `heap` only for > 8 segments).
+#[inline]
+fn path_segs<'a>(b: &crate::ast::Body, n: u32, stack: &'a mut [u32; 8], heap: &'a mut Vec<u32>) -> &'a [u32] {
+    let mut len = 0usize;
+    for c in b.children(n) {
+        if b.kind[c as usize] != k::PATH_SEG {
+            continue;
+        }
+        if len < 8 {
+            stack[len] = c;
+        } else {
+            if len == 8 {
+                heap.extend_from_slice(stack);
+            }
+            heap.push(c);
+        }
+        len += 1;
+    }
+    if len <= 8 { &stack[..len] } else { heap.as_slice() }
+}
 
 impl Chk<'_> {
     /// Does impl `imp`'s self type (parameters free) unify with `s` (a resolved type)?
     pub fn impl_matches(&mut self, imp: u32, s: u32) -> bool {
         let pat = self.w.ty_of[imp as usize];
-        let (canon, _) = self.s.tcx.canonicalize(&[s]);
-        let mut st = UState::new(self.w.gen_total[imp as usize] as usize);
-        unify_args(&self.s.tcx, &[pat], &canon, &mut st, false)
+        if !crate::probe::xform_head_may_match(&self.s.tcx, pat, s, 0) {
+            return false;
+        }
+        let target = if self.s.tcx.arg_flags(s) & tf::HAS_INFER != 0 {
+            self.s.tcx.canonicalize(&[s]).0[0]
+        } else {
+            s
+        };
+        let n_gen = self.w.gen_total[imp as usize] as usize;
+        let st = &mut self.scratch_tmp.probe_ustate;
+        st.pbind.clear();
+        st.pbind.resize(n_gen, concorde_ty::consts::UNSET);
+        st.ivar.clear();
+        st.ipat.clear();
+        st.deferred.clear();
+        unify_args(&self.s.tcx, &[pat], &[target], st, false)
     }
 
     /// Inherent associated item `name` of `s`: `(impl def, item def)`.
     pub fn find_inherent(&mut self, bi: usize, s: u32, name: u32, want_fn: bool) -> Option<(u32, u32)> {
         let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, s);
-        let recs = self.f.inherent.get(&simp)?.clone();
-        for r in recs {
+        let facts = self.f;
+        let recs = facts.inherent.get(&simp)?.as_slice();
+        for &r in recs {
             let imp = self.w.impls[r as usize].def;
             let Some(&item) = self.w.assoc.get(&(imp, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
             else {
@@ -75,7 +110,9 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let n = g - self.bi[bi].base;
         let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
-        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        let mut segs_buf = [0u32; 8];
+        let mut segs_heap = Vec::new();
+        let segs = path_segs(b, n, &mut segs_buf, &mut segs_heap);
         let last = *segs.last().unwrap();
         let name = b.payload[last as usize];
         if let Some(q) = qself {
@@ -224,7 +261,9 @@ impl Chk<'_> {
         if b.rest[pn as usize] & 0xFF != 1 || b.fl(pn) & k::F_QSELF != 0 {
             return None;
         }
-        let segs: Vec<u32> = b.children(pn).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        let mut segs_buf = [0u32; 8];
+        let mut segs_heap = Vec::new();
+        let segs = path_segs(b, pn, &mut segs_buf, &mut segs_heap);
         let name = b.payload[*segs.last()? as usize];
         let prefix_seg = (segs.len() > 1).then(|| segs[segs.len() - 2]);
         let s = self.rel_prefix(bi, pn, prefix_seg)?;
@@ -304,15 +343,25 @@ impl Chk<'_> {
             let (own, rest): (Vec<_>, Vec<_>) = hits.into_iter().partition(|h| bound(self, self.w.parent(h.1)));
             hits = if own.is_empty() { rest } else { own };
         }
-        // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
-        // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).
-        let hits: Vec<u32> = hits.iter().filter(|h| h.0).chain(hits.iter().filter(|h| !h.0)).map(|h| h.1).collect();
-        // Supertrait item shadowing (`T::CONST` with `trait B: A` both declaring `CONST` is `B::CONST`).
-        let mut th: Vec<(u32, u32)> = hits.iter().map(|&i| (self.w.parent(i), i)).collect();
-        self.shadow_supertraits(&mut th);
-        let hits: Vec<u32> = th.into_iter().map(|h| h.1).collect();
-        match hits.first() {
-            Some(&item) => {
+        let picked = match hits.len() {
+            0 => None,
+            1 => Some(hits[0].1),
+            _ => {
+                // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
+                // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).
+                let mut th: Vec<(u32, u32)> = hits
+                    .iter()
+                    .filter(|h| h.0)
+                    .chain(hits.iter().filter(|h| !h.0))
+                    .map(|h| (self.w.parent(h.1), h.1))
+                    .collect();
+                // Supertrait item shadowing (`T::CONST` with `trait B: A` both declaring `CONST` is `B::CONST`).
+                self.shadow_supertraits(&mut th);
+                th.first().map(|h| h.1)
+            }
+        };
+        match picked {
+            Some(item) => {
                 // On a type parameter, the trait's arguments are those of its where-clause (`Self::INDEX` in
                 // `trait Swizzle<const N: usize>` is `<Self as Swizzle<N>>::INDEX`): the solver matches const
                 // variables without binding them.
@@ -333,14 +382,25 @@ impl Chk<'_> {
         let mut hits = vec![];
         for &(tr, item) in items {
             let ng = self.w.gen_total[tr as usize] as usize;
-            let mut args = vec![sr];
-            for j in 1..ng {
-                // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
-                let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
-                args.push(a);
-            }
+            let mut args_stack = [0u32; 8];
+            let mut args_heap = Vec::new();
+            let args: &[u32] = if ng <= 8 {
+                args_stack[0] = sr;
+                for j in 1..ng {
+                    // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
+                    args_stack[j] = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
+                }
+                &args_stack[..ng.max(1)]
+            } else {
+                args_heap.push(sr);
+                for j in 1..ng {
+                    let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
+                    args_heap.push(a);
+                }
+                &args_heap
+            };
             self.use_eval = true;
-            let st = self.solve_trait(bi, tr, &args, false);
+            let st = self.solve_trait(bi, tr, args, false);
             self.use_eval = false;
             if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
                 hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));

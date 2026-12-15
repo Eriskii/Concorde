@@ -37,66 +37,94 @@ impl Chk<'_> {
         }
         let mut ra_stack = [0u32; 8];
         let ra_heap: Vec<u32>;
+        let mut concrete = true;
         let ra: &[u32] = if n_args <= 8 {
             for j in 0..n_args {
                 let t = self.list_ref(p.b)[j];
-                ra_stack[j] = if t == concorde_ty::consts::UNSET || t == crate::ast::NONE {
+                let r = if t == concorde_ty::consts::UNSET || t == crate::ast::NONE {
+                    concrete = false;
+                    t
+                } else if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0 {
                     t
                 } else {
-                    self.resolve(t)
+                    let r = self.resolve(t);
+                    if self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                        concrete = false;
+                    }
+                    r
                 };
+                ra_stack[j] = r;
             }
             &ra_stack[..n_args]
         } else {
             let args = self.list(p.b);
             ra_heap = self.resolved(&args);
+            concrete = ra_heap.iter().all(|&r| {
+                r != concorde_ty::consts::UNSET
+                    && r != crate::ast::NONE
+                    && self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER == 0
+            });
             &ra_heap
+        };
+        let ok_key = if concrete {
+            if self.is_trivial_copy_clone(p.a, ra) {
+                return Fire::Done;
+            }
+            let k = self.oblig_ok_key(bi, p.a, ra, p.b);
+            if k.is_some_and(|k| self.oblig_ok.contains_key(&k)) {
+                return Fire::Done;
+            }
+            k
+        } else {
+            None
         };
         let fp = Self::hash_resolved(ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
         // `{integer}: SliceIndex<..>`: when exactly one integer (float) type satisfies the bound, the variable is that type.
-        let hs = self.shallow(arg0);
-        if self.is_infer(hs) && matches!(self.ent(hs)[2], 1 | 2) && p.a != self.lang.sized {
-            const INTS: [u32; 12] = [
-                ty::INT0,
-                ty::UINT0,
-                ty::INT0 + 1,
-                ty::UINT0 + 1,
-                ty::INT0 + 2,
-                ty::UINT0 + 2,
-                ty::INT0 + 3,
-                ty::UINT0 + 3,
-                ty::INT0 + 4,
-                ty::UINT0 + 4,
-                ty::INT0 + 5,
-                ty::UINT0 + 5,
-            ];
-            const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
-            let tys: &[u32] = if self.ent(hs)[2] == 1 { &INTS } else { &FLOATS };
-            let mut ok_ty = 0u32;
-            let mut ok_cnt = 0u32;
-            let mut a2 = ra.to_vec();
-            for &t in tys {
-                a2[0] = t;
-                self.use_eval = true;
-                let st = self.solve_trait_resolved_ans(bi, p.a, &a2, false).status;
-                self.use_eval = false;
-                if st == Status::Ok {
-                    ok_ty = t;
-                    ok_cnt += 1;
-                    if ok_cnt > 1 {
-                        break;
+        if !concrete {
+            let hs = self.shallow(arg0);
+            if self.is_infer(hs) && matches!(self.ent(hs)[2], 1 | 2) && p.a != self.lang.sized {
+                const INTS: [u32; 12] = [
+                    ty::INT0,
+                    ty::UINT0,
+                    ty::INT0 + 1,
+                    ty::UINT0 + 1,
+                    ty::INT0 + 2,
+                    ty::UINT0 + 2,
+                    ty::INT0 + 3,
+                    ty::UINT0 + 3,
+                    ty::INT0 + 4,
+                    ty::UINT0 + 4,
+                    ty::INT0 + 5,
+                    ty::UINT0 + 5,
+                ];
+                const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
+                let tys: &[u32] = if self.ent(hs)[2] == 1 { &INTS } else { &FLOATS };
+                let mut ok_ty = 0u32;
+                let mut ok_cnt = 0u32;
+                let mut a2 = ra.to_vec();
+                for &t in tys {
+                    a2[0] = t;
+                    self.use_eval = true;
+                    let st = self.solve_trait_resolved_ans(bi, p.a, &a2, false).status;
+                    self.use_eval = false;
+                    if st == Status::Ok {
+                        ok_ty = t;
+                        ok_cnt += 1;
+                        if ok_cnt > 1 {
+                            break;
+                        }
                     }
                 }
-            }
-            if ok_cnt == 1 {
-                self.unify(arg0, ok_ty);
+                if ok_cnt == 1 {
+                    self.unify(arg0, ok_ty);
+                }
             }
         }
         // A closure meeting an `Fn*` bound: the nested equality of the argument tuple binds the parameter variables.
-        let sh = self.shallow(arg0);
+        let sh = if concrete { ra[0] } else { self.shallow(arg0) };
         // So does a coroutine meeting `Coroutine<R>`: its resume type is `R`.
         let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
         let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a)
@@ -109,11 +137,17 @@ impl Chk<'_> {
         // A selected impl whose nested obligations decide an integer or float literal's type: rustc registers them
         // (`Result<i64, E>: Product<Result<{integer}, E>>` needs `i64: Product<{integer}>`, which only `i64`
         // satisfies); the evaluation reports what they bound.
-        if st == Status::Ok && !self.use_eval && ra.iter().any(|&a| self.has_class_var_resolved(a)) {
+        if !concrete && st == Status::Ok && !self.use_eval && ra.iter().any(|&a| self.has_class_var_resolved(a)) {
             self.use_eval = true;
             let _ = self.solve_trait_resolved_ans(bi, p.a, ra, true);
         }
         self.use_eval = false;
+        if st == Status::Ok
+            && let Some(k) = ok_key
+            && !(fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF))
+        {
+            self.oblig_ok.insert(k, ());
+        }
         match st {
             Status::Ambig => {
                 self.pend[i].seen = fp;

@@ -147,9 +147,27 @@ impl Infer {
     }
 
     /// Follows bindings at the head of `t`.
-    pub fn shallow(&mut self, tcx: &Tcx, mut t: u32) -> u32 {
-        let start = t;
-        let mut n = 0;
+    #[inline]
+    pub fn shallow(&mut self, tcx: &Tcx, t: u32) -> u32 {
+        let Some((v, _)) = tcx.as_infer(t) else {
+            return t;
+        };
+        let b = self.ivar[v as usize];
+        if b == UNSET {
+            return t;
+        }
+        if tcx.as_infer(b).is_none() {
+            if self.st.max_chain < 1 {
+                self.st.max_chain = 1;
+            }
+            return b;
+        }
+        self.shallow_chain(tcx, t, b)
+    }
+
+    #[cold]
+    fn shallow_chain(&mut self, tcx: &Tcx, start: u32, mut t: u32) -> u32 {
+        let mut n = 1u32;
         while let Some((v, _)) = tcx.as_infer(t) {
             let b = self.ivar[v as usize];
             if b == UNSET {
@@ -546,12 +564,49 @@ impl Infer {
             tk::ERROR => return true,
             tk::PARAM => return pe[1] == te[1],
             tk::FOREIGN | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => return false,
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE
-                if pe[1] != te[1] =>
-            {
-                return false;
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                self.eqs.push((pe[1], te[1]));
+                return true;
             }
-            tk::FN_PTR if tcx.list(pe[1])[0] != tcx.list(te[1])[0] => return false,
+            tk::ARRAY => {
+                self.eqs.push((CONST_TAG | pe[2], CONST_TAG | te[2]));
+                self.eqs.push((pe[1], te[1]));
+                return true;
+            }
+            tk::TUPLE => {
+                let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
+                if lp.len() != lt.len() {
+                    return false;
+                }
+                for i in (0..lp.len()).rev() {
+                    self.eqs.push((lp[i], lt[i]));
+                }
+                return true;
+            }
+            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                if pe[1] != te[1] {
+                    return false;
+                }
+                let lp = if pe[2] != 0 && pe[2] != UNSET { tcx.list(pe[2]) } else { &[] };
+                let lt = if te[2] != 0 && te[2] != UNSET { tcx.list(te[2]) } else { &[] };
+                if lp.len() != lt.len() {
+                    return false;
+                }
+                for i in (0..lp.len()).rev() {
+                    self.eqs.push((lp[i], lt[i]));
+                }
+                return true;
+            }
+            tk::FN_PTR => {
+                let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
+                if lp[0] != lt[0] || lp.len() != lt.len() {
+                    return false;
+                }
+                for i in (1..lp.len()).rev() {
+                    self.eqs.push((lp[i], lt[i]));
+                }
+                return true;
+            }
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
                 let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));
@@ -582,5 +637,114 @@ impl Infer {
             self.eqs.push((kp[i], kt[i]));
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_ty::consts::ty;
+    use concorde_ty::interner::TyView;
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    #[test]
+    fn shallow_fast_paths_and_step_direct_kid_push_match_tcx_kids() {
+        let mut tcx = base_tcx();
+        let mut inf = Infer::new(0);
+        let v0 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v1 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v2 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v3 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v4 = inf.fresh(&mut tcx, CLASS_ANY);
+
+        // 0-hop concrete & unbound var.
+        assert_eq!(inf.shallow(&tcx, ty::BOOL), ty::BOOL);
+        assert_eq!(inf.shallow(&tcx, v0), v0);
+        assert_eq!(inf.st.max_chain, 0);
+
+        // 1-hop to concrete.
+        inf.ivar[0] = ty::CHAR;
+        assert_eq!(inf.shallow(&tcx, v0), ty::CHAR);
+        assert_eq!(inf.st.max_chain, 1);
+
+        // 1-hop to unbound infer var.
+        inf.ivar[1] = v2;
+        assert_eq!(inf.shallow(&tcx, v1), v2);
+        assert_eq!(inf.st.max_chain, 1);
+
+        // 4-hop chain compresses directly to final concrete target.
+        inf.ivar[2] = v3;
+        inf.ivar[3] = v4;
+        inf.ivar[4] = ty::UINT0 + 2;
+        assert_eq!(inf.shallow(&tcx, v1), ty::UINT0 + 2);
+        assert_eq!(inf.st.max_chain, 4);
+        assert_eq!(inf.ivar[1], ty::UINT0 + 2);
+        assert_eq!(inf.ivar[2], ty::UINT0 + 2);
+        assert_eq!(inf.ivar[3], ty::UINT0 + 2);
+
+        // Direct kid push in `step` must produce the exact same unification results and reverse push order as `Tcx::kids`.
+        let a0 = inf.fresh(&mut tcx, CLASS_ANY);
+        let a1 = inf.fresh(&mut tcx, CLASS_ANY);
+        let ref_a0 = tcx.mk(tk::REF, a0, 0);
+        let ref_bool = tcx.mk(tk::REF, ty::BOOL, 0);
+        let tup_l = tcx.tuple(&[ref_a0, a1]);
+        let tup_r = tcx.tuple(&[ref_bool, ty::CHAR]);
+        assert!(inf.unify(&mut tcx, tup_l, tup_r));
+        assert_eq!(inf.resolve(&mut tcx, a0), ty::BOOL);
+        assert_eq!(inf.resolve(&mut tcx, a1), ty::CHAR);
+
+        // ARRAY: element type + const length both unify in exact order.
+        let elem_v = inf.fresh(&mut tcx, CLASS_ANY);
+        let len_v = inf.fresh_var(CLASS_ANY);
+        let len_cv = tcx.intern_list(&[ck::INFER, len_v, 0, 0]);
+        let len_4 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 4, 0]);
+        let arr_l = tcx.mk(tk::ARRAY, elem_v, len_cv);
+        let arr_r = tcx.mk(tk::ARRAY, ty::UINT0, len_4);
+        assert!(inf.unify(&mut tcx, arr_l, arr_r));
+        assert_eq!(inf.resolve(&mut tcx, elem_v), ty::UINT0);
+        assert_eq!(inf.ivar[len_v as usize], CONST_TAG | len_4);
+
+        // ADT + FN_PTR direct kid push & header mismatch rejection.
+        let p_arg = inf.fresh(&mut tcx, CLASS_ANY);
+        let r_arg = inf.fresh(&mut tcx, CLASS_ANY);
+        let adt_l = tcx.adt(7, &[p_arg]);
+        let adt_r = tcx.adt(7, &[ty::STR]);
+        assert!(inf.unify(&mut tcx, adt_l, adt_r));
+        assert_eq!(inf.resolve(&mut tcx, p_arg), ty::STR);
+
+        let f_l = {
+            let l = tcx.intern_list(&[0, ty::BOOL, r_arg]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        let f_r = {
+            let l = tcx.intern_list(&[0, ty::BOOL, ty::UINT0 + 5]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        let f_bad_hdr = {
+            let l = tcx.intern_list(&[1, ty::BOOL, ty::UINT0 + 5]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        assert!(!inf.unify(&mut tcx, f_l, f_bad_hdr));
+        assert!(inf.unify(&mut tcx, f_l, f_r));
+        assert_eq!(inf.resolve(&mut tcx, r_arg), ty::UINT0 + 5);
     }
 }

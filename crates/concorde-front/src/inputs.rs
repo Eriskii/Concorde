@@ -210,45 +210,56 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
 /// if its mark is that of a `macro_rules!` declared inside a body, else `NONE` (such a macro's body sees the locals in
 /// scope where it is declared: `run_unchecked_loop!` in `from_str_radix`); then per such context the new node of that
 /// macro's definition (`NONE` for the others): the locals it sees are the ones visible there.
-pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
+/// Fills the `4 * n` hygiene tables (`n = ex.hyg.ctx.len()`) directly into `out` (a `GpuBuffer<u32>` or `Vec<u32>`).
+fn ctx_tables_into(ex: &Expander, m: &Merged, out: &mut [u32]) {
     let n = ex.hyg.ctx.len();
+    assert_eq!(out.len(), 4 * n);
     let n_crates = m.range.len() as u32;
-    let mut out = Vec::with_capacity(4 * n);
-    for c in 0..n as u32 {
-        let cr = ex.hyg.dollar_crate_macro(c).map_or(NONE, |m| ex.macros[m as usize].crate_id as u32);
+    let (crates_out, rest) = out.split_at_mut(n);
+    let (opaque_out, rest) = rest.split_at_mut(n);
+    let (strip_out, defs_out) = rest.split_at_mut(n);
+    for (c, dst) in crates_out.iter_mut().enumerate() {
+        let cr = ex.hyg.dollar_crate_macro(c as u32).map_or(NONE, |m| ex.macros[m as usize].crate_id as u32);
         // A context of a crate that is not spliced (the program's, in the host's world of a shared build) has no
         // tokens in the arena; it names no crate here.
-        out.push(if cr != NONE && cr < n_crates { cr } else { NONE });
+        *dst = if cr != NONE && cr < n_crates { cr } else { NONE };
     }
     for c in 0..n {
         let d = ex.hyg.ctx[c];
-        let site = if c == 0 {
+        opaque_out[c] = if c == 0 {
             NONE
         } else if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
             let mac = ex.hyg.expn.get(d.expn as usize).and_then(|e| ex.macros.get(e.macro_id as usize));
             mac.and_then(|mi| m.opaque_defs.get(&mi.def_node)).copied().unwrap_or(NONE)
         } else if (d.parent as usize) < c {
-            out[n + d.parent as usize]
+            opaque_out[d.parent as usize]
         } else {
             NONE
         };
-        out.push(site);
     }
     let local: concorde_cpu::FxSet<u32> = crate::splice::local_rules(ex).into_iter().collect();
     if local.is_empty() {
-        out.resize(4 * n, NONE);
-        return out;
+        strip_out.fill(NONE);
+        defs_out.fill(NONE);
+        return;
     }
-    let mut defs = Vec::with_capacity(n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];
         let mac = ex.hyg.expn.get(d.expn as usize).and_then(|e| ex.macros.get(e.macro_id as usize));
         let def = mac.map_or(NONE, |mi| mi.def_node);
-        let strip = c != 0 && d.transp == concorde_expand::hygiene::TRANSP_SEMI && local.contains(&def);
-        out.push(if strip { d.parent } else { NONE });
-        defs.push(if strip { m.local_rules_defs.get(&def).copied().unwrap_or(NONE) } else { NONE });
+        if c != 0 && d.transp == concorde_expand::hygiene::TRANSP_SEMI && local.contains(&def) {
+            strip_out[c] = d.parent;
+            defs_out[c] = m.local_rules_defs.get(&def).copied().unwrap_or(NONE);
+        } else {
+            strip_out[c] = NONE;
+            defs_out[c] = NONE;
+        }
     }
-    out.extend(defs);
+}
+
+pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
+    let mut out = vec![0u32; 4 * ex.hyg.ctx.len()];
+    ctx_tables_into(ex, m, &mut out);
     out
 }
 
@@ -263,7 +274,8 @@ pub fn stage(
     tb: TokBufs,
 ) -> Result<Staged, String> {
     let crates = crate_infos(ex, nm, m, &cols);
-    let ctx_crate = ctx.upload_slice(&ctx_tables(ex, m))?;
+    let mut ctx_crate = ctx.alloc_buffer::<u32>(4 * ex.hyg.ctx.len())?;
+    ctx_tables_into(ex, m, ctx_crate.as_mut_slice());
     Ok(Staged {
         n_nodes: m.n,
         head: cols.head,

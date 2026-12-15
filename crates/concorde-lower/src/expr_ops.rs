@@ -136,9 +136,9 @@ impl Fx<'_, '_, '_> {
         Ok(Some(V::Sc(self.konst(ty, val.wrapping_neg() & mask), ty)))
     }
 
-    /// Returns the masked `u32` value of an unadjusted integer literal (through unadjusted parentheses) for direct
-    /// `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI` emission.
-    fn int_lit_u32(&self, mut n: u32, ty: u8) -> Option<u32> {
+    /// Returns the masked `u64` value of an unadjusted integer literal (through unadjusted parentheses) for direct
+    /// immediate arithmetic/shift/division emission (zero side effects).
+    fn int_lit_u64(&self, mut n: u32, ty: u8) -> Option<u64> {
         while self.nk(n) == k::E_PAREN && !self.tb.adj.contains_key(&n) {
             n = self.kids(n)[0];
         }
@@ -150,8 +150,79 @@ impl Fx<'_, '_, '_> {
         }
         let val = self.tb.body.litval[n as usize];
         let mask = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
-        let v = val & mask;
-        (v <= u32::MAX as u64).then_some(v as u32)
+        Some(val & mask)
+    }
+
+    /// Returns the masked `u32` value of an unadjusted integer literal (through unadjusted parentheses) for direct
+    /// `OP_ADDI`/`OP_SUBI`/`OP_ANDI`/`OP_ORI` emission.
+    fn int_lit_u32(&self, n: u32, ty: u8) -> Option<u32> {
+        self.int_lit_u64(n, ty).filter(|&v| v <= u32::MAX as u64).map(|v| v as u32)
+    }
+
+    /// Whether literal RHS `imm` statically guarantees panic-free division, remainder, or shift on `(ty, signed)`.
+    #[inline]
+    fn const_div_rem_shift_ok(op: u32, ty: u8, signed: bool, imm: u64) -> bool {
+        if ty > TY_I64 {
+            return false;
+        }
+        match op {
+            k::B_SHL | k::B_SHR => imm < bits(ty) as u64,
+            k::B_DIV | k::B_REM => {
+                let all_ones = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
+                imm != 0 && (!signed || imm != all_ones)
+            }
+            _ => false,
+        }
+    }
+
+    /// Emits panic-free constant division, remainder (with power-of-two `OP_LSHRI`/`OP_ANDI` strength reduction for
+    /// unsigned), or shift (`OP_SHLI`/`OP_LSHRI`/`OP_ASHRI`) directly into `d`. Caller must check
+    /// `Self::const_div_rem_shift_ok(op, ty, signed, imm)` first.
+    fn emit_const_div_rem_shift(&mut self, op: u32, ty: u8, signed: bool, d: Slot, l: Slot, imm: u64) {
+        match op {
+            k::B_SHL | k::B_SHR => {
+                if imm == 0 {
+                    self.b.copy(ty, d, l);
+                } else {
+                    let code = if op == k::B_SHL {
+                        OP_SHLI
+                    } else if signed {
+                        OP_ASHRI
+                    } else {
+                        OP_LSHRI
+                    };
+                    self.b.imm(code, ty, d, l, imm as u32);
+                }
+            }
+            k::B_DIV | k::B_REM => {
+                if !signed && imm.is_power_of_two() {
+                    if op == k::B_DIV {
+                        if imm == 1 {
+                            self.b.copy(ty, d, l);
+                        } else {
+                            self.b.imm(OP_LSHRI, ty, d, l, imm.trailing_zeros());
+                        }
+                    } else if imm == 1 {
+                        self.b.konst(ty, d, 0);
+                    } else if imm - 1 < 65536 {
+                        self.b.imm(OP_ANDI, ty, d, l, (imm - 1) as u32);
+                    } else {
+                        let m = self.konst(ty, imm - 1);
+                        self.b.bin(OP_AND, ty, d, l, m);
+                    }
+                } else {
+                    let c = self.konst(ty, imm);
+                    let code = match (op == k::B_DIV, signed) {
+                        (true, false) => OP_UDIV,
+                        (true, true) => OP_SDIV,
+                        (false, false) => OP_UREM,
+                        (false, true) => OP_SREM,
+                    };
+                    self.b.bin(code, ty, d, l, c);
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// `l op r` on two scalars of the same type (the shift's right operand has its own type).
@@ -396,6 +467,23 @@ impl Fx<'_, '_, '_> {
                     return Ok(V::Sc(d, ty));
                 }
             }
+        }
+        // Direct panic-free constant division/remainder (with unsigned power-of-two shift/mask strength reduction)
+        // and constant in-range shift (`x << C`, `x >> C` with `C < bits(ty)` -> 1-op `OP_SHLI`/`OP_LSHRI`/`OP_ASHRI`).
+        if matches!(op, k::B_DIV | k::B_REM | k::B_SHL | k::B_SHR)
+            && (lt == rt || matches!(op, k::B_SHL | k::B_SHR))
+            && let Some((ty, signed)) = self.cx.tint(lt)
+            && ty <= TY_I64
+            && let Some((rty, _)) = self.cx.tint(rt)
+            && rty <= TY_I64
+            && let Some(imm) = self.int_lit_u64(kids[1], rty)
+            && Self::const_div_rem_shift_ok(op, ty, signed, imm)
+        {
+            let (lv, _) = self.expr_t(kids[0])?;
+            let l = self.sc(lv, ty)?;
+            let d = self.take_sc_dest(n, ty);
+            self.emit_const_div_rem_shift(op, ty, signed, d, l, imm);
+            return Ok(V::Sc(d, ty));
         }
         let (lv, _) = self.expr_t(kids[0])?;
         let (rv, _) = self.expr_t(kids[1])?;
@@ -718,6 +806,22 @@ impl Fx<'_, '_, '_> {
             && self.cx.is_scalar_ty(raw_r))
         {
             return self.overloaded_assign_op(op, kids[0], kids[1], lt, rt);
+        }
+        if matches!(op, k::B_DIV | k::B_REM | k::B_SHL | k::B_SHR)
+            && (lt == rt || matches!(op, k::B_SHL | k::B_SHR))
+            && let Some((ty, signed)) = self.cx.tint(lt)
+            && ty <= TY_I64
+            && let Some((rty, _)) = self.cx.tint(rt)
+            && rty <= TY_I64
+            && let Some(imm) = self.int_lit_u64(kids[1], rty)
+            && Self::const_div_rem_shift_ok(op, ty, signed, imm)
+        {
+            let (pl, _) = self.place_adj(kids[0])?;
+            let l = self.ld(pl, ty);
+            let d = self.tmp(ty);
+            self.emit_const_div_rem_shift(op, ty, signed, d, l, imm);
+            self.st(pl, ty, d);
+            return Ok(V::Zst);
         }
         let (rv, _) = self.expr_t(kids[1])?;
         let sty = self.tl(lt)?.sc.ok_or("scalar")?;

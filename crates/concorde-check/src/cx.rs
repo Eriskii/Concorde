@@ -68,6 +68,8 @@ pub mod cf {
     pub const ARBITRARY_SELF_TYPES: u8 = 1 << 1;
     pub const REF_PAT_2024: u8 = 1 << 2;
     pub const TRAIT_ALIAS: u8 = 1 << 3;
+    pub const DEREF_PATTERNS: u8 = 1 << 4;
+    pub const SPECIALIZATION: u8 = 1 << 5;
 }
 
 impl Lang {
@@ -127,6 +129,8 @@ impl Lang {
                             fl |= cf::REF_PAT_2024
                         }
                         "trait_alias" => fl |= cf::TRAIT_ALIAS,
+                        "deref_patterns" => fl |= cf::DEREF_PATTERNS,
+                        "specialization" => fl |= cf::SPECIALIZATION,
                         _ => {}
                     }
                 }
@@ -369,6 +373,7 @@ pub struct ChkScratch {
     pub(crate) coerce_to: FxMap<u32, u32>,
     pub(crate) expect_at: FxMap<u32, (u32, bool)>,
     pub(crate) opaque_vars: Vec<u32>,
+    pub(crate) oblig_ok: FxMap<(u32, u32, u32, u32), ()>,
     pub(crate) errs: Vec<crate::errors::RawErr>,
     pub(crate) tmp: ChkTmp,
 }
@@ -473,6 +478,9 @@ pub struct Chk<'w> {
     pub opaque_vars: Vec<u32>,
     /// The interner's length when the chunk started: the types the chunk made have ids from here on.
     pub ents0: u32,
+    /// Per-body cache of concrete trait obligations already proven `Status::Ok` with no side effects
+    /// (`(body, trait_def, arg0_or_tagged_list, arg1_or_unset_or_len)`).
+    pub(crate) oblig_ok: FxMap<(u32, u32, u32, u32), ()>,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
     /// Reusable per-worker scratch buffers for setup & typed export.

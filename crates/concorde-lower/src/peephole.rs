@@ -826,6 +826,30 @@ fn cmp_imm_ok(code: u8, ty: u8, v: u64) -> bool {
     }
 }
 
+/// Evaluates an integer comparison (`kind`: `0=EQ, 1=NE, 2=ULT, 3=ULE, 4=SLT, 5=SLE`) on two known constants at width
+/// `ty`, matching ARM64 `emit_cmp` (`is_imm == false`) and `emit_cmp_imm` (`is_imm == true`, non-negative `#imm12`).
+#[inline]
+fn eval_const_cmp(kind: u8, ty: u8, va: u64, vb: u64, is_imm: bool) -> bool {
+    let bits = (tsz(ty) as u32) * 8;
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let ua = va & mask;
+    let ub = if is_imm { vb } else { vb & mask };
+    let sext = |x: u64| -> i64 {
+        let sh = 64 - bits;
+        ((x << sh) as i64) >> sh
+    };
+    let sa = sext(ua);
+    let sb = if is_imm { vb as i64 } else { sext(ub) };
+    match kind {
+        0 => ua == ub,
+        1 => ua != ub,
+        2 => ua < ub,
+        3 => ua <= ub,
+        4 => sa < sb,
+        _ => sa <= sb,
+    }
+}
+
 /// Fuses intra-BB `OP_ICMP_*` (clean single-read bool `d`, `sub = 0` or `sub = 1`) + `OP_JMPZ`/`OP_JMPNZ` into
 /// `OP_JMP_EQ..=OP_JMP_SLE`, also folding swapped LHS constants (e.g. `10 <= x` + `JMPZ` -> `OP_JMP_ULT sub=1 #10`).
 fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
@@ -2024,15 +2048,25 @@ pub(crate) fn optimize_ops(
     // directly into `i = addi i, 1` before copy-prop forwards `i -> tmp` into subsequent uses in the same BB.
     coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
 
-    // --- Pass B: Intra-BB copy propagation + `OP_CONST` -> immediate arithmetic folding ---
+    // --- Pass B: Intra-BB copy propagation + `OP_CONST` -> immediate arithmetic, pow2 strength reduction & const-branch folding ---
     sc.begin_bb();
+    let mut dead_tail = false;
     for i in 1..len {
+        if sc.is_target[i] {
+            dead_tail = false;
+        }
         if sc.is_head[i] {
             sc.begin_bb();
         }
         let bb_ep = sc.bb_epoch;
         let op = &mut ops[i];
         if op.code == OP_NOP {
+            continue;
+        }
+        if dead_tail {
+            if !matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) {
+                *op = NOP;
+            }
             continue;
         }
         // Rewrite read operands through `copy_src`.
@@ -2113,24 +2147,116 @@ pub(crate) fn optimize_ops(
                 OP_SHL | OP_LSHR | OP_ASHR if op.ty != TY_PTR => {
                     let bits = (sz as u64) * 8;
                     if let Some(v) = get_const(op.b).filter(|&v| v < bits) {
-                        let code = match op.code {
-                            OP_SHL => OP_SHLI,
-                            OP_LSHR => OP_LSHRI,
-                            _ => OP_ASHRI,
-                        };
-                        *op = Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                        if v == 0 {
+                            *op = if op.d == op.a {
+                                NOP
+                            } else {
+                                Op { code: OP_COPY, ty: op.ty, flags: 0, d: op.d, a: op.a, b: 0 }
+                            };
+                        } else {
+                            let code = match op.code {
+                                OP_SHL => OP_SHLI,
+                                OP_LSHR => OP_LSHRI,
+                                _ => OP_ASHRI,
+                            };
+                            *op = Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                        }
                     }
                 }
-                OP_ICMP_EQ..=OP_ICMP_SLE | OP_JMP_EQ..=OP_JMP_SLE if (op.flags & 7) == 0 => {
-                    if let Some(v) = get_const(op.b).filter(|&v| cmp_imm_ok(op.code, op.ty, v)) {
-                        op.flags = (op.flags & !7) | 1;
-                        op.b = v as u32;
-                    } else if matches!(op.code, OP_ICMP_EQ | OP_ICMP_NE | OP_JMP_EQ | OP_JMP_NE)
-                        && let Some(v) = get_const(op.a).filter(|&v| cmp_imm_ok(op.code, op.ty, v))
-                    {
-                        op.a = op.b;
-                        op.b = v as u32;
-                        op.flags = (op.flags & !7) | 1;
+                OP_UDIV if op.ty != TY_PTR => {
+                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+                    if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0 && v.is_power_of_two()) {
+                        *op = if v == 1 {
+                            if op.d == op.a {
+                                NOP
+                            } else {
+                                Op { code: OP_COPY, ty: op.ty, flags: 0, d: op.d, a: op.a, b: 0 }
+                            }
+                        } else {
+                            Op { code: OP_LSHRI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v.trailing_zeros() }
+                        };
+                    }
+                }
+                OP_UREM if op.ty != TY_PTR => {
+                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+                    if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0 && v.is_power_of_two()) {
+                        if v == 1 {
+                            *op = Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 };
+                        } else if v - 1 < 65536 {
+                            *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: (v - 1) as u32 };
+                        }
+                    }
+                }
+                OP_MUL if op.ty != TY_PTR => {
+                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+                    let pow2 = get_const(op.b)
+                        .map(|x| (x & mask, op.a))
+                        .filter(|&(v, _)| v == 0 || v.is_power_of_two())
+                        .or_else(|| {
+                            get_const(op.a)
+                                .map(|x| (x & mask, op.b))
+                                .filter(|&(v, _)| v == 0 || v.is_power_of_two())
+                        });
+                    if let Some((v, other)) = pow2 {
+                        *op = if v == 0 {
+                            Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 }
+                        } else if v == 1 {
+                            if op.d == other {
+                                NOP
+                            } else {
+                                Op { code: OP_COPY, ty: op.ty, flags: 0, d: op.d, a: other, b: 0 }
+                            }
+                        } else {
+                            Op { code: OP_SHLI, ty: op.ty, flags: 0, d: op.d, a: other, b: v.trailing_zeros() }
+                        };
+                    }
+                }
+                OP_ICMP_EQ..=OP_ICMP_SLE | OP_JMP_EQ..=OP_JMP_SLE if matches!(op.flags & 7, 0 | 1) => {
+                    let is_imm = (op.flags & 7) == 1;
+                    let is_jmp = op.code >= OP_JMP_EQ;
+                    let kind = if is_jmp { op.code - OP_JMP_EQ } else { op.code - OP_ICMP_EQ };
+                    let va = get_const(op.a);
+                    let vb = if is_imm { Some(op.b as u64) } else { get_const(op.b) };
+                    if let (Some(va), Some(vb)) = (va, vb) {
+                        let res = eval_const_cmp(kind, op.ty, va, vb, is_imm);
+                        if is_jmp {
+                            if res {
+                                *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.d, b: 0 };
+                                dead_tail = true;
+                            } else {
+                                *op = NOP;
+                                if i + 1 < len && !sc.is_target[i + 1] {
+                                    sc.is_head[i + 1] = false;
+                                }
+                            }
+                        } else {
+                            *op = Op { code: OP_CONST, ty: TY_I8, flags: 0, d: op.d, a: res as u32, b: 0 };
+                        }
+                    } else if !is_imm {
+                        if let Some(v) = vb.filter(|&v| cmp_imm_ok(op.code, op.ty, v)) {
+                            op.flags = (op.flags & !7) | 1;
+                            op.b = v as u32;
+                        } else if matches!(op.code, OP_ICMP_EQ | OP_ICMP_NE | OP_JMP_EQ | OP_JMP_NE)
+                            && let Some(v) = va.filter(|&v| cmp_imm_ok(op.code, op.ty, v))
+                        {
+                            op.a = op.b;
+                            op.b = v as u32;
+                            op.flags = (op.flags & !7) | 1;
+                        }
+                    }
+                }
+                OP_JMPZ | OP_JMPNZ if op.ty == TY_I8 => {
+                    if let Some(va) = get_const(op.a) {
+                        let taken = if op.code == OP_JMPZ { (va & 0xff) == 0 } else { (va & 0xff) != 0 };
+                        if taken {
+                            *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.b, b: 0 };
+                            dead_tail = true;
+                        } else {
+                            *op = NOP;
+                            if i + 1 < len && !sc.is_target[i + 1] {
+                                sc.is_head[i + 1] = false;
+                            }
+                        }
                     }
                 }
                 OP_ADDOVF_U | OP_ADDOVF_S if (op.flags & 7) == 2 && matches!(op.ty, TY_I32 | TY_I64) => {
@@ -3466,5 +3592,65 @@ mod tests {
         assert!(!has_dead_d(leaf4[4].flags), "x15 (k=13) sets FLAG_FD_HI and must not be read as FLAG_DEAD_D");
         assert_eq!(cb(leaf4[7].flags), 13, "OP_ADD must consume 4th arg from CB=13 (x15)");
         assert!(has_dead_d(leaf4[5].flags) && has_dead_d(leaf4[6].flags) && has_dead_d(leaf4[7].flags));
+    }
+
+    #[test]
+    fn peephole_strength_reduces_pow2_udiv_urem_mul_and_folds_const_branches() {
+        let mut sc = Scratch::default();
+
+        // 1. Checked unsigned `x / 8` + `y % 16` + `z * 4` + checked `x << 13`:
+        //    Dead `jmp_eq(8, 0)` and `jmp_ult(63, 13)` fold to NOP, all dead constants DCE out,
+        //    `UDIV 8 -> LSHRI 3`, `UREM 16 -> ANDI 15`, `MUL 4 -> SHLI 2`, `SHL 13 -> SHLI 13`!
+        let mut ops = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 160, 0),            // 0
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: x
+            op(OP_CONST, TY_I64, 24, 8, 0),                // 2: d = 8
+            op(OP_CONST, TY_I64, 32, 0, 0),                // 3: zero = 0
+            op(OP_JMP_EQ, TY_I64, 0, 24, 32),              // 4: if 8 == 0 goto panic (dead!)
+            op(OP_UDIV, TY_I64, 40, 16, 24),               // 5: x / 8 -> LSHRI 3
+            op(OP_CONST, TY_I64, 48, 16, 0),               // 6: 16
+            op(OP_UREM, TY_I64, 56, 40, 48),               // 7: % 16 -> ANDI 15
+            op(OP_CONST, TY_I64, 64, 4, 0),                // 8: 4
+            op(OP_MUL, TY_I64, 72, 56, 64),                // 9: * 4 -> SHLI 2
+            op(OP_CONST, TY_I64, 80, 63, 0),               // 10: lim = 63
+            op(OP_CONST, TY_I64, 88, 13, 0),               // 11: sh = 13
+            op(OP_JMP_ULT, TY_I64, 0, 80, 88),             // 12: if 63 < 13 goto panic (dead!)
+            op(OP_SHL, TY_I64, 96, 72, 88),                // 13: << 13 -> SHLI 13
+            op(OP_RETI, TY_I64, 0, 96, 0),                 // 14
+        ];
+        let mut blocks = vec![];
+        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
+        assert_eq!(n, 7, "all 6 dead consts and 2 dead panic branches must fold and compact out");
+        assert_eq!((ops[2].code, ops[2].b), (OP_LSHRI, 3));
+        assert_eq!((ops[3].code, ops[3].b), (OP_ANDI, 15));
+        assert_eq!((ops[4].code, ops[4].b), (OP_SHLI, 2));
+        assert_eq!((ops[5].code, ops[5].b), (OP_SHLI, 13));
+        assert_eq!((ops[0].flags, ops[0].a), (4, 0), "straight-line strength-reduced leaf promotes to frameless");
+
+        // 2. Signed checked `x / 10` (divisor from const slot): `10 == 0` -> NOP, `10 != -1 -> ok` -> `OP_BR(ok)`,
+        //    dead `MIN` check in unreachable tail before `ok` compacts out cleanly!
+        let mut sdiv = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0),            // 0
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: x
+            op(OP_CONST, TY_I64, 24, 10, 0),               // 2: r = 10
+            op(OP_CONST, TY_I64, 32, 0, 0),                // 3: zero = 0
+            op(OP_JMP_EQ, TY_I64, 1, 24, 32),              // 4: if 10 == 0 goto panic(1) -> NOP
+            Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 40, a: u32::MAX, b: u32::MAX }, // 5: m1 = -1
+            op(OP_JMP_NE, TY_I64, 0, 24, 40),              // 6: if 10 != -1 goto ok(0) -> OP_BR(0)
+            Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 48, a: 0, b: 0x8000_0000 }, // 7: MIN (dead tail!)
+            op(OP_JMP_EQ, TY_I64, 1, 16, 48),              // 8: if x == MIN goto panic(1) (dead tail!)
+            // Block 0 (`ok` = op 9)
+            op(OP_SDIV, TY_I64, 56, 16, 24),               // 9
+            op(OP_RETI, TY_I64, 0, 56, 0),                 // 10
+            // Block 1 (`panic` = op 11)
+            op(OP_TRAP, TY_I8, 0, 0, 0),                   // 11
+        ];
+        let mut sblocks = vec![9u32, 11u32];
+        let sn = optimize_ops(&mut sc, &mut sdiv, &mut sblocks, 0, false, true);
+        // Surviving ops: prologue(0), param(1), const 10(2), br ok(3), sdiv(4), reti(5), trap(6) = 7 ops!
+        assert_eq!(sn, 7, "zero/m1/MIN dead checks and constants must compact out");
+        assert_eq!((sdiv[3].code, sdiv[3].a), (OP_BR, 0));
+        assert_eq!(sdiv[4].code, OP_SDIV);
+        assert_eq!(sblocks, vec![4, 6]);
     }
 }

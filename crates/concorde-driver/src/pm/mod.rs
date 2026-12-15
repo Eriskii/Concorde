@@ -490,6 +490,10 @@ mod tokens;
 mod lex;
 
 #[cfg(test)]
+#[path = "../../pm/server/print.rs"]
+mod print;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -560,11 +564,18 @@ mod tests {
         assert_eq!(lex::lex_literal("3.14"), Some((lit::FLOAT, 0, "3.14", None)));
         assert_eq!(lex::lex_literal("-3.14f64"), Some((lit::FLOAT, 0, "-3.14", Some("f64"))));
         assert_eq!(lex::lex_literal("\"hello world\""), Some((lit::STR, 0, "hello world", None)));
+        assert_eq!(lex::lex_literal("\"a\\nb\\r\\t\\\\\\\"\\'\\0\\x7f\""), Some((lit::STR, 0, "a\\nb\\r\\t\\\\\\\"\\'\\0\\x7f", None)));
         assert_eq!(lex::lex_literal("b\"abc\""), Some((lit::BYTE_STR, 0, "abc", None)));
+        assert_eq!(lex::lex_literal("b\"a\\n\\x00\\xff\""), Some((lit::BYTE_STR, 0, "a\\n\\x00\\xff", None)));
         assert_eq!(lex::lex_literal("'x'"), Some((lit::CHAR, 0, "x", None)));
+        assert_eq!(lex::lex_literal("'\\n'"), Some((lit::CHAR, 0, "\\n", None)));
+        assert_eq!(lex::lex_literal("'\\''"), Some((lit::CHAR, 0, "\\'", None)));
+        assert_eq!(lex::lex_literal("'\\x7f'"), Some((lit::CHAR, 0, "\\x7f", None)));
         assert_eq!(lex::lex_literal("b'Z'"), Some((lit::BYTE, 0, "Z", None)));
+        assert_eq!(lex::lex_literal("b'\\x00'"), Some((lit::BYTE, 0, "\\x00", None)));
+        assert_eq!(lex::lex_literal("b'\\xff'"), Some((lit::BYTE, 0, "\\xff", None)));
 
-        // Literal fallbacks -> None (compiler handles escapes, raw/C strings, exponents, errors, non-ASCII).
+        // Literal fallbacks -> None (compiler handles non-ASCII, \u{}, \x80..ff in char/str, raw/C strings, exponents, errors).
         for fallback in [
             "",
             "   ",
@@ -578,15 +589,23 @@ mod tests {
             "1.",
             "1e5",
             "3.14e-2",
-            "\"a\\nb\"",
             "\"a\rb\"",
+            "\"\\x80\"",
+            "\"\\xff\"",
+            "\"\\u{41}\"",
+            "\"\\a\"",
+            "\"a\\\nb\"",
             "\"hi\"suf",
             "r\"raw\"",
             "r#\"raw\"#",
             "br\"raw\"",
             "c\"cstr\"",
-            "'\\n'",
-            "b'\\x00'",
+            "'\\x80'",
+            "'\\xff'",
+            "'\\u{41}'",
+            "'\\a'",
+            "b'\\u{41}'",
+            "b'\\a'",
             "\"caf\u{00e9}\"",
             "1 + 2",
             "foo",
@@ -594,10 +613,11 @@ mod tests {
             assert_eq!(lex::lex_literal(fallback), None, "expected literal fallback for {fallback:?}");
         }
 
-        // 2. TokenStream::from_str fast path: spacing, operator gluing, groups, lifetimes, literals, plain `//`.
+        // 2. TokenStream::from_str fast path: spacing, operator gluing, groups, lifetimes, literals, comments, r#ident.
         let sp = Sp { lo: 1, hi: 2, ctx: 3, file: 4 };
         assert!(lex::lex_stream("", sp).unwrap().is_empty());
         assert!(lex::lex_stream("  \t\n  // plain comment\n", sp).unwrap().is_empty());
+        assert!(lex::lex_stream("/* outer /* nested */ comment */", sp).unwrap().is_empty());
 
         let path = lex::lex_stream("std::vec::Vec<'a, u32>", sp).unwrap();
         assert_eq!(path.len(), 10);
@@ -625,25 +645,54 @@ mod tests {
         assert!(body.iter().any(|t| matches!(t, Tree::Group { delim, .. } if *delim == BRACKET)));
         assert!(body.iter().any(|t| matches!(t, Tree::Token(Tok::Op(op), _, _) if op.as_str() == ">>=")));
 
-        // `#![allow(unused)]`, plain strings/chars/byte literals work in-process.
-        let attr = lex::lex_stream("#![allow(unused)] \"hi\" b\"yo\" 'a' b'z' 0xff_u16", sp).unwrap();
+        // `#![allow(unused)]`, raw idents, escaped strings/chars/bytes, and nested block comments work in-process.
+        let attr = lex::lex_stream(
+            "#![allow(unused)] r#type /* a /* b */ c */ \"a\\n\\x7f\" b\"\\xff\" '\\n' b'\\xff' 0xff_u16",
+            sp,
+        )
+        .unwrap();
+        assert_eq!(attr.len(), 9);
         assert!(matches!(attr[0], Tree::Token(Tok::Op(op), JOINT, _) if op.as_str() == "#"));
         assert!(matches!(attr[1], Tree::Token(Tok::Op(op), JOINT_HIDDEN, _) if op.as_str() == "!"));
         assert!(matches!(attr[2], Tree::Group { delim, .. } if delim == BRACKET));
+        assert!(matches!(attr[3], Tree::Token(Tok::Ident { sym, raw: true }, ALONE, _) if sym.as_str() == "type"));
+        assert!(matches!(attr[4], Tree::Token(Tok::Lit { kind: lit::STR, sym, .. }, ALONE, _) if sym.as_str() == "a\\n\\x7f"));
+        assert!(matches!(attr[5], Tree::Token(Tok::Lit { kind: lit::BYTE_STR, sym, .. }, ALONE, _) if sym.as_str() == "\\xff"));
+        assert!(matches!(attr[6], Tree::Token(Tok::Lit { kind: lit::CHAR, sym, .. }, ALONE, _) if sym.as_str() == "\\n"));
+        assert!(matches!(attr[7], Tree::Token(Tok::Lit { kind: lit::BYTE, sym, .. }, ALONE, _) if sym.as_str() == "\\xff"));
+        assert!(matches!(attr[8], Tree::Token(Tok::Lit { kind: lit::INTEGER, sym, suffix: Some(suf), .. }, ALONE, _) if sym.as_str() == "0xff_" && suf.as_str() == "u16"));
 
-        // Stream fallbacks -> None (doc comments, block comments, raw/C/escape/exponent/unbalanced/shebang/non-ASCII).
+        // Adjacent block comment produces ALONE spacing between `a` and `b`.
+        let cm = lex::lex_stream("a/* mid */b", sp).unwrap();
+        assert_eq!(cm.len(), 2);
+        assert!(matches!(cm[0], Tree::Token(Tok::Ident { sym, raw: false }, ALONE, _) if sym.as_str() == "a"));
+        assert!(matches!(cm[1], Tree::Token(Tok::Ident { sym, raw: false }, ALONE, _) if sym.as_str() == "b"));
+
+        // Stream fallbacks -> None (doc comments, forbidden r#, raw/C strings, \u{}, \x80..ff in char/str, unbalanced, shebang, non-ASCII).
         for fallback in [
             "/// outer doc\nfn f() {}",
             "//! inner doc\nfn f() {}",
-            "/* block */ fn f() {}",
-            "r#type",
+            "/** outer block doc */ fn f() {}",
+            "/*! inner block doc */ fn f() {}",
+            "/**/ fn f() {}",
+            "/* unterminated",
+            "/*/",
+            "r#self",
+            "r#super",
+            "r#crate",
+            "r#Self",
+            "r#_",
             "r\"raw\"",
+            "r#\"raw\"#",
             "br\"raw\"",
             "c\"cstr\"",
             "cr#\"raw\"#",
             "k#gen",
-            "\"esc\\n\"",
-            "'\\n'",
+            "\"\\x80\"",
+            "\"\\u{41}\"",
+            "'\\x80'",
+            "'\\u{41}'",
+            "'a'suf",
             "'ab'",
             "'r#a",
             "1e5",
@@ -663,6 +712,24 @@ mod tests {
         ] {
             assert!(lex::lex_stream(fallback, sp).is_none(), "expected stream fallback for {fallback:?}");
         }
+
+        // 3. `print::to_string` zero-alloc printer matches rustc spacing, raw idents, escapes, and line breaking.
+        assert_eq!(print::to_string(&[]), "");
+        let single = lex::lex_stream("r#match", sp).unwrap();
+        assert_eq!(print::to_string(&single), "r#match");
+        let simple = lex::lex_stream("println!(\"a\\nb\", x.foo, #[allow(dead_code)] r#type)", sp).unwrap();
+        assert_eq!(print::to_string(&simple), "println!(\"a\\nb\", x.foo, #[allow(dead_code)] r#type)");
+        let if_not = lex::lex_stream("if !flag { return 0xff_u32; }", sp).unwrap();
+        assert_eq!(print::to_string(&if_not), "if !flag { return 0xff_u32; }");
+        // Long stream (>78 cols) breaks braces across multiple lines and indents by 4 spaces.
+        let long = lex::lex_stream(
+            "fn alpha() { let first_long_identifier = 123456; let second_long_identifier = 789012; let third_long_identifier = first_long_identifier + second_long_identifier; }",
+            sp,
+        )
+        .unwrap();
+        let rendered = print::to_string(&long);
+        assert!(rendered.contains("{\n    let first_long_identifier"), "unexpected layout:\n{rendered}");
+        assert!(rendered.ends_with("\n}"), "unexpected closing brace:\n{rendered}");
 
         tokens::reset_text();
     }

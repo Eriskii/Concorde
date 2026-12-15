@@ -96,12 +96,28 @@ pub enum Ident {
     Local,
 }
 
-/// A function a shard lowered: its id there, its ops and blocks (`lo..hi` each) and what it is.
+/// A function a shard lowered: its id there, its ops and blocks (`lo..hi` each), what it is, and whether it belongs
+/// in the cold tail band (`#[cold]` or panic/oom/backtrace path) for deterministic hot/cold `__TEXT` page packing.
 pub struct FnRec {
     pub fid: u32,
     pub ops: (u32, u32),
     pub blocks: (u32, u32),
     pub ident: Ident,
+    pub is_cold: bool,
+}
+
+/// Deterministic cold-tail path classification for hot/cold `__TEXT` page packing (paired with `#[cold]`):
+/// isolates panic, slice-index error, OOM, and backtrace machinery at the tail of `__TEXT,__text` so hot code packs
+/// densely onto leading 16 KiB L1i/iTLB pages with 100% GPU == CPU byte-identity and `CONCORDE_CHAOS` determinism.
+#[inline]
+pub fn is_cold_def_path(path: &str) -> bool {
+    path.starts_with("core::panicking::")
+        || path.starts_with("std::panicking::")
+        || path.starts_with("alloc::raw_vec::handle_")
+        || path.starts_with("core::slice::index::slice_")
+        || path.starts_with("core::str::slice_error_")
+        || path.starts_with("std::backtrace_rs::")
+        || path.starts_with("std::sys::backtrace::")
 }
 
 /// What a shard hands to the merge: its module, the functions it lowered (in the order of their ops), those it only
@@ -230,8 +246,26 @@ fn merge_inner<T: Send>(
     for &(fid, s, r) in &base_lowered {
         put(s, r, fid);
     }
-    for (k, &(s, r)) in slots.iter().chain(&locals).enumerate() {
-        put(s, r, (base.funcs + k) as u32);
+    // Deterministic Hot/Cold `__TEXT` page packing: place all non-cold roots/claims/locals first in their exact
+    // canonical order, followed by the cold tail band (`#[cold]` + panic/oom/backtrace paths) in exact canonical order.
+    let mut slot_mf = vec![u32::MAX; slots.len()];
+    let mut next_k = 0usize;
+    for cold_band in [false, true] {
+        for (p, &(s, r)) in slots.iter().enumerate() {
+            if shards[s as usize].funcs[r as usize].is_cold == cold_band {
+                let mf = (base.funcs + next_k) as u32;
+                next_k += 1;
+                slot_mf[p] = mf;
+                put(s, r, mf);
+            }
+        }
+        for &(s, r) in &locals {
+            if shards[s as usize].funcs[r as usize].is_cold == cold_band {
+                let mf = (base.funcs + next_k) as u32;
+                next_k += 1;
+                put(s, r, mf);
+            }
+        }
     }
     let n_funcs = base.funcs + slots.len() + locals.len();
     if o as usize > out.ops.len() || n_funcs > out.func_first_op.len() || b as usize > out.block_first_op.len() {
@@ -257,8 +291,8 @@ fn merge_inner<T: Send>(
             out.block_first_op = buf;
         }
     }
-    let root_id = |i: u32| order.roots.get(i as usize).filter(|&&p| p != u32::MAX).map(|&p| base.funcs as u32 + p);
-    let claim_id = |g: u32| order.claims.get(g as usize).map(|&p| (base.funcs + order.n_roots) as u32 + p);
+    let root_id = |i: u32| order.roots.get(i as usize).filter(|&&p| p != u32::MAX).map(|&p| slot_mf[p as usize]);
+    let claim_id = |g: u32| order.claims.get(g as usize).map(|&p| slot_mf[order.n_roots + p as usize]);
     let mut shifts = vec![];
     for (sh, pl) in shards.iter().zip(&place) {
         let mut map = vec![u32::MAX; sh.m.n_funcs - base.funcs];
@@ -350,7 +384,7 @@ fn merge_inner<T: Send>(
         out.n_blocks = b as usize;
         out.measured = measured.map(Box::new);
         out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
-        return Ok((Merged { shifts, statics, missing, ext_calls }, aside));
+        return Ok((Merged { shifts, slot_mf, statics, missing, ext_calls }, aside));
     }
 
     // CPU twin: ops are copied on the warm shard worker pool while this thread lays out the data; then each worker
@@ -454,7 +488,7 @@ fn merge_inner<T: Send>(
     unsafe { measured.funcs.set_len(n_placed as usize) };
     out.measured = Some(Box::new(measured));
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
-    Ok((Merged { shifts, statics, missing, ext_calls }, aside))
+    Ok((Merged { shifts, slot_mf, statics, missing, ext_calls }, aside))
 }
 
 /// CPU twin fallback when `merge_data::layout` already produced `laid` (used if the GPU merge exceeds its Rule-0
@@ -535,6 +569,9 @@ fn cpu_copy_and_point(
 /// room to, the import check under way (`Opts::import_check`) and the positions of the `CallExt` ops, in order.
 pub struct Merged {
     pub shifts: Vec<Shift>,
+    /// Merged `FuncId` for each ordered slot (`0..order.n_roots` roots, then `order.n_roots..` claims) after
+    /// deterministic hot/cold `__TEXT` band packing.
+    pub slot_mf: Vec<u32>,
     pub statics: FxMap<u32, u32>,
     pub missing: Option<std::thread::JoinHandle<Vec<bool>>>,
     pub ext_calls: Vec<u32>,
@@ -683,4 +720,23 @@ fn point_data(cols: Cols, base: &Base, mp: &Maps, addrs: &[u32], addr_refs: &[u3
         }
     }
     misses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cold_def_path;
+
+    #[test]
+    fn cold_def_path_classifies_panic_oom_and_backtrace_prefixes_only() {
+        assert!(is_cold_def_path("core::panicking::panic_bounds_check"));
+        assert!(is_cold_def_path("std::panicking::begin_panic_handler"));
+        assert!(is_cold_def_path("alloc::raw_vec::handle_error"));
+        assert!(is_cold_def_path("core::slice::index::slice_end_index_len_fail"));
+        assert!(is_cold_def_path("core::str::slice_error_fail"));
+        assert!(is_cold_def_path("std::backtrace_rs::symbolize::resolve"));
+        assert!(is_cold_def_path("std::sys::backtrace::__rust_begin_short_backtrace"));
+        assert!(!is_cold_def_path("core::slice::<impl [T]>::binary_search_by"));
+        assert!(!is_cold_def_path("alloc::collections::btree::map::BTreeMap::get"));
+        assert!(!is_cold_def_path("hashbrown::raw::RawTable::find"));
+    }
 }

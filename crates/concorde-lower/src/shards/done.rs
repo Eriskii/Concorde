@@ -77,6 +77,7 @@ impl Shard<'_> {
         // for want of a canonical form.
         let owners = cx.owners.map(|o| o.0);
         let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
+        let mut cold_flag = vec![false; m.n_funcs];
         let (mut names, mut decl, mut keys) = (vec![], vec![], vec![]);
         for (k, f) in cx.fids.own_iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
             let root = (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(k.def))).flatten();
@@ -87,6 +88,11 @@ impl Shard<'_> {
             };
             ident[f.0 as usize - base.funcs] = id;
             if lowered[f.0 as usize] {
+                if k.kind == kind::ITEM
+                    && (crate::merge::is_cold_def_path(cx.path_str(k.def)) || cx.item_attr(k.def, "cold"))
+                {
+                    cold_flag[f.0 as usize] = true;
+                }
                 names.push((f.0, what_of(cx, k), is_user(cx, k)));
                 keys.push((f.0, k.clone()));
             } else {
@@ -101,6 +107,7 @@ impl Shard<'_> {
                 ops: sp.ops,
                 blocks: sp.blocks,
                 ident: if (sp.fid as usize) < base.funcs { Ident::Base } else { ident[sp.fid as usize - base.funcs] },
+                is_cold: cold_flag[sp.fid as usize],
             })
             .collect();
         let refs = self.cx.refs.take().map(|r| *r).unwrap_or_default();
@@ -219,7 +226,8 @@ pub(super) fn merged(
     };
     let (merged, (reached, statics, init_of, lowered)) =
         merge::merge(m, Some(ctx), base, &apps, &order, ro, opts.import_check, replay)?;
-    let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = (merged.shifts, merged.statics);
+    let (shifts, slot_mf, merged_statics): (Vec<Shift>, Vec<u32>, FxMap<u32, u32>) =
+        (merged.shifts, merged.slot_mf, merged.statics);
     let mut ext_calls = merged.ext_calls;
     if let Some(p) = prior {
         ext_calls = p.ext_calls.iter().copied().chain(ext_calls).collect();
@@ -286,10 +294,10 @@ pub(super) fn merged(
     }
     stubs.sort_by_key(|x| x.fid);
     st.stubs.extend(stubs);
-    // The roots' ids, in the roots' order.
+    // The roots' ids, in the roots' order (mapped through hot/cold `slot_mf`).
     for (f, &p) in root_fids.iter_mut().zip(&root_pos) {
         if p != u32::MAX {
-            *f = base.funcs as u32 + p;
+            *f = slot_mf[p as usize];
         }
     }
     st.root_fids.extend(root_fids);
@@ -312,8 +320,9 @@ pub(super) fn merged(
             for (g, f) in forms.iter().enumerate() {
                 by_hash.entry(form_hash(f)).or_default().push(g as u32);
             }
-            let claim_fid: Vec<u32> =
-                (0..claim_pos.len() as u32).map(|g| (base.funcs as u32 + n_roots) + claim_pos[g as usize]).collect();
+            let claim_fid: Vec<u32> = (0..claim_pos.len() as u32)
+                .map(|g| slot_mf[n_roots as usize + claim_pos[g as usize] as usize])
+                .collect();
             let logs = std::mem::take(&mut logs).into_iter().zip(shifts.iter().cloned()).collect();
             let statics = cx.statics.iter().chain(&merged_statics).map(|(&d, &o)| (d, o)).collect();
             let roots: Vec<(u32, u32)> = opts.roots.iter().copied().zip(st.root_fids.iter().copied()).collect();

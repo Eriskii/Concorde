@@ -87,7 +87,13 @@ impl Chk<'_> {
         // A projection that does not normalize in a crate with `specialization`: the solver does not normalize
         // through a `default impl`'s items (`<u32 as Marker>::A` from `default impl<T> Marker for T { type A = u8; }`
         // and an empty `impl Marker for u32 {}`), rule 518.
-        let spec = kind == ek::PROJ && !strict_all() && self.crate_feature(bi, "specialization");
+        let has_spec = if !self.lang.crate_flags.is_empty() {
+            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+            self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & cf::SPECIALIZATION != 0
+        } else {
+            self.crate_feature(bi, "specialization")
+        };
+        let spec = kind == ek::PROJ && !strict_all() && has_spec;
         let off = spec
             || (node != UNSET && self.body_of(node) == bi && self.lenient(bi, node))
             || (kind == ek::MISMATCH && self.alias_gap(bi, a, b));

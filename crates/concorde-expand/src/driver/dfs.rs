@@ -18,15 +18,14 @@
 //! was used yet, else from the wave where it is.
 
 use super::chain::{TokCall, item_calls_in};
-use super::jobs::{RuleJob, error_message};
+use super::jobs::{RuleJob, SyncSlotPtr, error_message};
 use super::outs::{MAX_CHAIN, Out};
 use super::*;
 use crate::builtins::Call;
 use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, plan_rules_in_with};
 use crate::isa::PS_NEEDS_HOST;
 use crate::plan::{Cols, DeferRec, SrcCols, write_plan_raw_in};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Provisional contexts: this bit, the lane in the bits from `W_SHIFT`, a running number below.
 const PROV: u32 = 1 << 31;
@@ -83,6 +82,10 @@ pub(crate) struct Lane {
     specs: Vec<Spec>,
     prov_spec: Vec<u32>,
     scr: ExpandScratch,
+    /// Reusable per-round replay tables (capacities stay warm across rounds).
+    place: Vec<u32>,
+    real: Vec<u32>,
+    bases: Vec<u32>,
     /// A nested call needs the host.
     host: bool,
 }
@@ -111,9 +114,10 @@ pub(super) enum Dfs {
     WavesFrom(usize),
 }
 
-/// A context: its real value (`real`: per lane, per provisional running number).
-fn map(real: &[Vec<u32>], c: u32) -> u32 {
-    if c & PROV != 0 { real[(c >> W_SHIFT & 0x7F) as usize][(c & LOCAL) as usize] } else { c }
+/// A context: its real value (`lanes[w].real`: per lane, per provisional running number).
+#[inline]
+fn map(lanes: &[Lane], c: u32) -> u32 {
+    if c & PROV != 0 { lanes[(c >> W_SHIFT & 0x7F) as usize].real[(c & LOCAL) as usize] } else { c }
 }
 
 impl Expander {
@@ -135,12 +139,16 @@ impl Expander {
         let span = concorde_cpu::trace::span_with(|| format!("rules: {} calls, depth first", jobs.len()));
         let n = jobs.len();
         let threads = self.pool.threads().clamp(1, 126);
-        let mut kept = std::mem::take(&mut self.lanes);
-        kept.resize_with(threads + 1, Lane::default);
-        kept.truncate(threads + 1);
-        let lanes: Vec<Mutex<Lane>> = kept.into_iter().map(|mut l| (l.clear(), Mutex::new(l)).1).collect();
-        // Per call: the worker that took it and its index in that worker's lane (packed `(id << 32) | s`).
-        let roots: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        let mut lanes = std::mem::take(&mut self.lanes);
+        lanes.resize_with(threads + 1, Lane::default);
+        lanes.truncate(threads + 1);
+        for l in &mut lanes {
+            l.clear();
+        }
+        // Per call: the worker that took it and its index in that worker's lane.
+        let mut roots: Vec<(usize, u32)> = vec![(0, 0); n];
+        let lane_ptr = SyncSlotPtr::new(lanes.as_mut_ptr());
+        let root_ptr = SyncSlotPtr::new(roots.as_mut_ptr());
         // Big arguments first: the longest jobs then do not start last.
         let mut order: Vec<u32> = (0..n as u32).collect();
         order.sort_unstable_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
@@ -149,8 +157,12 @@ impl Expander {
         {
             let this = &*self;
             let work = |id: usize| {
-                let id = id.min(threads - 1);
-                let mut lane = lanes[id].lock().unwrap();
+                if id >= threads {
+                    return;
+                }
+                // SAFETY: `Pool::run_claimed` assigns each active worker a distinct `id` in `0..threads` (`lanes` has
+                // `threads + 1` slots, and no other reference to `lanes` exists during `run_claimed`).
+                let lane = unsafe { lane_ptr.get_mut(id) };
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     if k >= n {
@@ -160,7 +172,8 @@ impl Expander {
                     let job = &jobs[j];
                     let w = (&mut *lane, id, job.scope, defer);
                     let s = this.expand_spec(w, Parent::Root, job.m, job.call, job.ctx_base, 0);
-                    roots[j].store(((id as u64) << 32) | s as u64, Ordering::Relaxed);
+                    // SAFETY: `order` is a permutation of `0..n` and each `k` is claimed once, so `roots[j]` is unique.
+                    unsafe { root_ptr.write(j, (id, s)) };
                 }
             };
             if n >= DFS_PAR_MIN && threads > 1 {
@@ -169,14 +182,11 @@ impl Expander {
                 work(0);
             }
         }
-        let mut lanes: Vec<Lane> = lanes.into_iter().map(|m| m.into_inner().unwrap()).collect();
         drop(span);
         let r = if lanes.iter().any(|l| l.host) {
             Dfs::Waves
         } else {
             let _span = concorde_cpu::trace::span("rules: replay");
-            let roots: Vec<(usize, u32)> =
-                roots.into_iter().map(|a| { let v = a.into_inner(); ((v >> 32) as usize, v as u32) }).collect();
             self.replay(jobs, &mut lanes, &roots, outs, st)
         };
         self.lanes = lanes;
@@ -298,22 +308,25 @@ impl Expander {
         st: &mut RoundStats,
     ) -> Dfs {
         let host_roots = roots.iter().any(|&(w, i)| matches!(lanes[w].specs[i as usize].planned, Some(SpecPlan::Host)));
-        // Per lane and call: its output's place; per lane and provisional context: its real one.
-        let mut place: Vec<Vec<u32>> = lanes.iter().map(|l| vec![NONE; l.specs.len()]).collect();
+        // Per lane and call: its output's place (reusing warm allocations inside each `Lane`).
+        for l in lanes.iter_mut() {
+            l.place.clear();
+            l.place.resize(l.specs.len(), NONE);
+        }
         let base = self.toks.len();
         let mut end = base;
         // The outputs to copy to their places, in order: (lane, call).
         let mut copies: Vec<(usize, u32)> = Vec::with_capacity(roots.len());
         for &(w, i) in roots {
             if let Some(SpecPlan::Done { n_tok, .. }) = &lanes[w].specs[i as usize].planned {
-                place[w][i as usize] = end as u32;
+                lanes[w].place[i as usize] = end as u32;
                 end += *n_tok as usize;
                 copies.push((w, i));
             }
         }
         if host_roots {
             // A call that needs the host is expanded after the wave's other outputs: they go to their places first.
-            self.copy_outputs(lanes, &place, &[], &copies, base, end);
+            self.copy_outputs(lanes, false, &copies, base, end);
             copies.clear();
         }
         // The first wave's records, in job order; the calls of the outputs of the ones that needed the host, depth
@@ -324,10 +337,10 @@ impl Expander {
         for (j, &(w, i)) in roots.iter().enumerate() {
             let job = &jobs[j];
             let args = (job.call.args.0 as u32, job.call.args.1 as u32);
+            let lo = lanes[w].place[i as usize];
             let s = &mut lanes[w].specs[i as usize];
             match s.planned.take().expect("a call of the first wave is planned") {
                 SpecPlan::Done { arm, n_tok, defers, stack } => {
-                    let lo = place[w][i as usize];
                     let mut o = Out::new(lo, lo + n_tok, job.node, job.m, arm, job.ctx_base, args);
                     (o.defers, o.stack) = (defers, stack);
                     (o.scope, o.chain_of, o.path_tok) = (job.scope, job.chain_of, job.call.path_tok);
@@ -370,90 +383,95 @@ impl Expander {
             // A nested call needs the host: the first wave is in place, the waves go on from its outputs.
             return Dfs::WavesFrom(first);
         }
-        place[extra] = vec![NONE; lanes[extra].specs.len()];
-        let mut real: Vec<Vec<u32>> = lanes.iter().map(|l| vec![0; l.prov_spec.len()]).collect();
-        // Per lane and call: the context base `Hygiene::begin` gave it (a macro without context classes takes none,
-        // so its base is not among `real`).
-        let mut bases: Vec<Vec<u32>> = lanes.iter().map(|l| vec![0; l.specs.len()]).collect();
         let base = self.toks.len();
         let mut end = if host_roots { base } else { end };
-        for depth in 1..=MAX_CHAIN {
-            if wave.is_empty() {
-                break;
+        let has_real = !wave.is_empty();
+        if has_real {
+            lanes[extra].place.clear();
+            lanes[extra].place.resize(lanes[extra].specs.len(), NONE);
+            for l in lanes.iter_mut() {
+                l.real.clear();
+                l.real.resize(l.prov_spec.len(), 0);
+                // Per lane and call: the context base `Hygiene::begin` gave it (a macro without context classes takes
+                // none, so its base is not among `real`).
+                l.bases.clear();
+                l.bases.resize(l.specs.len(), 0);
             }
-            // Contexts, in wave order.
-            for &(w, i) in &wave {
-                let s = &lanes[w].specs[i as usize];
-                let (path, call_ctx) = match s.parent {
-                    Parent::Spec(p) => (
-                        place[w][p as usize] + (s.path_tok - lanes[w].specs[p as usize].lo),
-                        map(&real, lanes[w].toks.ctx[s.path_tok as usize]),
-                    ),
-                    _ => (s.path_tok, self.toks.ctx[s.path_tok as usize]),
-                };
-                let opaque = self.prog.macros[s.m as usize][2] & crate::program::MF_OPAQUE != 0;
-                let transp = if opaque { crate::hygiene::TRANSP_OPAQUE } else { crate::hygiene::TRANSP_SEMI };
-                let classes = self.prog.macro_classes(s.m);
-                let b = self.hyg.begin(s.m, transp, classes, path, call_ctx).1;
-                bases[w][i as usize] = b;
-                for c in 0..classes.len() as u32 {
-                    real[w][(s.prov + c) as usize] = b + c;
+            for depth in 1..=MAX_CHAIN {
+                if wave.is_empty() {
+                    break;
                 }
-            }
-            if depth == MAX_CHAIN {
-                // The calls past the last wave: contexts only.
-                break;
-            }
-            let mut next = vec![];
-            for &(w, i) in &wave {
-                let lane = &mut lanes[w];
-                // Where the parent's text starts (in the buffer, as it will be) and its first token where it is now: a
-                // place in its text is the same offset from the start.
-                let (chain_of, from) = match lane.specs[i as usize].parent {
-                    Parent::Spec(p) => (place[w][p as usize], lane.specs[p as usize].lo),
-                    Parent::Out(x) => (outs[x as usize].lo, outs[x as usize].lo),
-                    Parent::Root => unreachable!("a nested call has a parent"),
-                };
-                let reloc = |t: u32| chain_of + (t - from);
-                let s = &mut lane.specs[i as usize];
-                match s.planned.take().expect("planned below the last wave") {
-                    SpecPlan::Done { arm, n_tok, defers, stack } => {
-                        let lo = end as u32;
-                        end += n_tok as usize;
-                        place[w][i as usize] = lo;
-                        let b = bases[w][i as usize];
-                        let mut o = Out::new(lo, end as u32, NONE, s.m, arm, b, (reloc(s.args.0), reloc(s.args.1)));
-                        (o.defers, o.stack) = (defers, stack);
-                        (o.scope, o.chain_of, o.path_tok) = (s.scope, chain_of, reloc(s.path_tok));
-                        outs.push(o);
-                        st.invocations += 1;
-                        copies.push((w, i));
-                        next.extend(s.kids.iter().map(|&k| (w, k)));
+                // Contexts, in wave order.
+                for &(w, i) in &wave {
+                    let (path, call_ctx, m, prov) = {
+                        let s = &lanes[w].specs[i as usize];
+                        let (path, call_ctx) = match s.parent {
+                            Parent::Spec(p) => (
+                                lanes[w].place[p as usize] + (s.path_tok - lanes[w].specs[p as usize].lo),
+                                map(lanes, lanes[w].toks.ctx[s.path_tok as usize]),
+                            ),
+                            _ => (s.path_tok, self.toks.ctx[s.path_tok as usize]),
+                        };
+                        (path, call_ctx, s.m, s.prov)
+                    };
+                    let opaque = self.prog.macros[m as usize][2] & crate::program::MF_OPAQUE != 0;
+                    let transp = if opaque { crate::hygiene::TRANSP_OPAQUE } else { crate::hygiene::TRANSP_SEMI };
+                    let classes = self.prog.macro_classes(m);
+                    let b = self.hyg.begin(m, transp, classes, path, call_ctx).1;
+                    lanes[w].bases[i as usize] = b;
+                    for c in 0..classes.len() as u32 {
+                        lanes[w].real[(prov + c) as usize] = b + c;
                     }
-                    SpecPlan::Fail(msg) => {
-                        self.diags.push(Diag { node: s.scope, msg });
-                        st.failed += 1;
-                    }
-                    SpecPlan::Host => unreachable!("a lane with a nested call that needs the host goes wave by wave"),
                 }
+                if depth == MAX_CHAIN {
+                    // The calls past the last wave: contexts only.
+                    break;
+                }
+                let mut next = vec![];
+                for &(w, i) in &wave {
+                    let lane = &mut lanes[w];
+                    // Where the parent's text starts (in the buffer, as it will be) and its first token where it is
+                    // now: a place in its text is the same offset from the start.
+                    let (chain_of, from) = match lane.specs[i as usize].parent {
+                        Parent::Spec(p) => (lane.place[p as usize], lane.specs[p as usize].lo),
+                        Parent::Out(x) => (outs[x as usize].lo, outs[x as usize].lo),
+                        Parent::Root => unreachable!("a nested call has a parent"),
+                    };
+                    let reloc = |t: u32| chain_of + (t - from);
+                    let b = lane.bases[i as usize];
+                    let s = &mut lane.specs[i as usize];
+                    match s.planned.take().expect("planned below the last wave") {
+                        SpecPlan::Done { arm, n_tok, defers, stack } => {
+                            let lo = end as u32;
+                            end += n_tok as usize;
+                            let mut o = Out::new(lo, end as u32, NONE, s.m, arm, b, (reloc(s.args.0), reloc(s.args.1)));
+                            (o.defers, o.stack) = (defers, stack);
+                            (o.scope, o.chain_of, o.path_tok) = (s.scope, chain_of, reloc(s.path_tok));
+                            outs.push(o);
+                            st.invocations += 1;
+                            copies.push((w, i));
+                            next.extend(s.kids.iter().map(|&k| (w, k)));
+                            lane.place[i as usize] = lo;
+                        }
+                        SpecPlan::Fail(msg) => {
+                            self.diags.push(Diag { node: s.scope, msg });
+                            st.failed += 1;
+                        }
+                        SpecPlan::Host => {
+                            unreachable!("a lane with a nested call that needs the host goes wave by wave")
+                        }
+                    }
+                }
+                wave = next;
             }
-            wave = next;
         }
-        self.copy_outputs(lanes, &place, &real, &copies, base, end);
+        self.copy_outputs(lanes, has_real, &copies, base, end);
         Dfs::Done
     }
 
     /// Copies the outputs `copies` (lane, call) from the lanes' scratch to their places `base..end` (the end of the
-    /// buffer), their provisional contexts made real (`real`).
-    fn copy_outputs(
-        &mut self,
-        lanes: &[Lane],
-        place: &[Vec<u32>],
-        real: &[Vec<u32>],
-        copies: &[(usize, u32)],
-        base: usize,
-        end: usize,
-    ) {
+    /// buffer), their provisional contexts made real (`lanes[w].real`).
+    fn copy_outputs(&mut self, lanes: &[Lane], has_real: bool, copies: &[(usize, u32)], base: usize, end: usize) {
         if end == base {
             return;
         }
@@ -467,7 +485,8 @@ impl Expander {
             let hi_j = (lo_j + COPY_BLOCK).min(copies.len());
             for &(w, i) in &copies[lo_j..hi_j] {
                 let s = &lanes[w].specs[i as usize];
-                let (from, to, n) = (s.lo as usize, place[w][i as usize] as usize - base, (s.hi - s.lo) as usize);
+                let (from, to, n) =
+                    (s.lo as usize, lanes[w].place[i as usize] as usize - base, (s.hi - s.lo) as usize);
                 let t = &lanes[w].toks;
                 // SAFETY: output owns its place `to..to + n` in the spare range (places come from a running sum).
                 unsafe {
@@ -479,10 +498,10 @@ impl Expander {
                     let ctx = cols.ctx.slice_mut(to, to + n);
                     // Wave-0 (`Parent::Root`) outputs were expanded directly with their real `ctx_base` and real
                     // arguments, so they never carry provisional `PROV` contexts.
-                    if real.is_empty() || lanes[w].prov_spec.is_empty() || matches!(s.parent, Parent::Root) {
+                    if !has_real || lanes[w].prov_spec.is_empty() || matches!(s.parent, Parent::Root) {
                         ctx.copy_from_slice(&t.ctx[from..from + n]);
                     } else {
-                        let lane_real = &real[w];
+                        let lane_real = &lanes[w].real;
                         for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
                             *d = if c & PROV != 0 {
                                 debug_assert_eq!((c >> W_SHIFT & 0x7F) as usize, w);

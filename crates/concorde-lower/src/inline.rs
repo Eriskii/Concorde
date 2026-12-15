@@ -11,7 +11,7 @@
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{Base, Fx, InlineFrame, Pl};
+use crate::fx::{Base, CloEnv, Fx, InlineFrame, Pl};
 use crate::shared::ab;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
@@ -24,12 +24,14 @@ const PM_MAX_DEPTH: usize = 4;
 const PURE_GETTER_MAX_NODES: usize = 10;
 const TINY_TAIL_MAX_NODES: usize = 16;
 const TIER1_MAX_NODES: usize = 24;
+const CLOSURE_MAX_NODES: usize = 32;
 const COMBINATOR_MAX_NODES: usize = 40;
 const TIER2_MAX_NODES: usize = 64;
 const TIER3_MAX_NODES: usize = 96;
 const CORE_MAX_DEPTH: usize = 2;
 const CORE_MAX_CALLER: usize = 320;
-const GENERIC_COMBINATOR_MAX_CALLER: usize = 192;
+const GENERIC_COMBINATOR_MAX_CALLER: usize = 256;
+const GENERIC_CLOSURE_MAX_CALLER: usize = 512;
 const CORE_COMBINATOR_MAX_CALLER: usize = 160;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
@@ -797,11 +799,11 @@ impl Fx<'_, '_, '_> {
         }
         let has_inline = (bits & ab::H_INLINE) != 0;
         let has_inline_always = (bits & ab::H_INLINE_ALWAYS) != 0;
-        // Demand-only user/Cargo-crate, small-generic (`<= 192`-node, depth 0), and small `core`/`alloc`
-        // (`<= 160`-node, depth 0, panic-free explicit `#[inline]` only) combinator elision in Default `-O0`.
+        // Demand-only user/Cargo-crate, small-generic (`<= 256`-node, depth < 2: unlocks `Range::next -> spec_next` &
+        // `Iter::next -> post_inc_start`), and small `core`/`alloc` (`<= 160`-node, depth 0) combinator elision.
         let user_combinator = policy.inline_user_combinator
             && ((self.inline_root_user && depth < 2)
-                || (depth == 0
+                || (depth < 2
                     && !self.args.is_empty()
                     && self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER)
                 || core_comb_only);
@@ -1195,6 +1197,628 @@ impl Fx<'_, '_, '_> {
             }
         }
     }
+
+    /// Attempts to inline a small, panic-free, loop-free, return-free, zero-drop closure body (`<= 32` nodes, e.g.
+    /// `|a, b| a + *b` in `Iterator::sum`, `|acc, &elt| f(acc, elt)` in `Copied::fold`, `hashbrown` `eq`/`hasher`)
+    /// directly into the caller (including generic loop functions like `slice::Iter::fold` and `RawTable::find`).
+    pub fn try_inline_closure(
+        &mut self,
+        clo_def: u32,
+        key_args: &[u32],
+        cty: u32,
+        env_pl: Pl,
+        vals: &[(V, u32)],
+        ret: u32,
+    ) -> R<Option<V>> {
+        let policy = self.cx.opt_policy();
+        let max_depth = policy.inline_max_depth as usize;
+        if max_depth == 0 {
+            return Ok(None);
+        }
+        let depth = self.inline_depth as usize;
+        if depth >= max_depth {
+            return Ok(None);
+        }
+        // At `depth == 0`, gate on user/Cargo callers or demand-instantiated generic callers (`Iter::fold`,
+        // `RawTable::find`, `BTreeMap`); at `depth > 0` the root caller was already gated and `depth < max_depth` bounds it.
+        if depth == 0 {
+            let caller_ok = if self.cx.is_pm_host || self.inline_root_user {
+                self.tb.body.kind.len() <= policy.inline_user_max_caller as usize
+            } else {
+                !self.args.is_empty()
+                    && self.tb.body.kind.len() <= (policy.inline_generic_max_caller as usize).max(GENERIC_CLOSURE_MAX_CALLER)
+            };
+            if !caller_ok {
+                return Ok(None);
+            }
+        }
+        if self.cx.ceval.mode
+            || self.coro.is_some()
+            || self.promote
+            || self.cx.small_reserve > 0
+            || self.cx.inh_ctx
+            || self.nounwind
+            || vals.len() > PM_MAX_PARAMS
+            || (self.become_call.is_some() && self.become_call == self.cur_call)
+            || inline_stack_has_def(&self.inline_frames, depth, clo_def)
+        {
+            return Ok(None);
+        }
+        let Some(&(owner, node)) = self.cx.sess.closures.get(&clo_def) else {
+            return Ok(None);
+        };
+        let Some(tb) = self.cx.sess.body(owner) else {
+            return Ok(None);
+        };
+        let Some(cl) = tb.closures.iter().find(|c| c.node == node).cloned() else {
+            return Ok(None);
+        };
+        if tb.body.flags[node as usize] & (k::F_ASYNC | k::F_GEN) != 0 {
+            return Ok(None);
+        }
+        // Skip `FnOnce` closures whose environment needs drop (otherwise `own_captures` is a guaranteed no-op).
+        if cl.kind == 2 && self.cx.needs_drop(cty) {
+            return Ok(None);
+        }
+        // Exact overflow-checks parity with `lower_closure` (incl. `#[rustc_inherit_overflow_checks]` closures).
+        let callee_ovf = self.cx.overflow_checks(&crate::inst::Key::new(crate::inst::kind::CLOSURE, clo_def, vec![]));
+        if callee_ovf != self.cx.ovf {
+            return Ok(None);
+        }
+        if cl.params.len() != vals.len() || self.cx.mono(cl.ret, key_args).ok() != Some(ret) {
+            return Ok(None);
+        }
+        for (&cp, &(_, pt)) in cl.params.iter().zip(vals.iter()) {
+            if self.cx.needs_drop(pt) || self.cx.mono(cp, key_args).ok() != Some(pt) {
+                return Ok(None);
+            }
+        }
+
+        let body = &tb.body;
+        let kids = body.kid_list(node);
+        let Some(&body_node) = kids.last() else {
+            return Ok(None);
+        };
+        let mut param_pats = [0u32; PM_MAX_PARAMS];
+        let mut n_params = 0usize;
+        for &c in &kids[..kids.len() - 1] {
+            if body.kind[c as usize] != k::PARAM {
+                continue;
+            }
+            if n_params >= PM_MAX_PARAMS {
+                return Ok(None);
+            }
+            let Some(&pat) = body.kid_list(c).first() else {
+                return Ok(None);
+            };
+            if !closure_param_pat_ok(body, pat) {
+                return Ok(None);
+            }
+            param_pats[n_params] = pat;
+            n_params += 1;
+        }
+        if n_params != vals.len() || !closure_subtree_inlineable(body, body_node) {
+            return Ok(None);
+        }
+        // Reject panic/backtrace calls, inline asm, and drop-bearing `let` locals inside the closure body.
+        // Under `inline_attr_tiny_only` (Default / Size modes), also verify every call/op in the closure is provably
+        // non-panicking (`closure_body_m9_safe`) so `m9` (`RUST_BACKTRACE=1`) never elides a closure stack frame.
+        let end = body.end(body_node) as usize;
+        for n in (body_node as usize)..end {
+            if body.kind[n] == k::STMT_LET {
+                let Some(&pat) = body.kid_list(n as u32).first() else { return Ok(None) };
+                let sym = body.payload[pat as usize];
+                if self.cx.f.syms.get(sym as usize).map(String::as_str) == Some("__concorde_asm_id") {
+                    return Ok(None);
+                }
+                let raw_ty = tb.pexp.get(pat as usize).copied().unwrap_or(0);
+                let raw_ty = if raw_ty == 0 { tb.ty.get(pat as usize).copied().unwrap_or(0) } else { raw_ty };
+                if raw_ty == 0 {
+                    return Ok(None);
+                }
+                let Ok(lty) = self.cx.mono(raw_ty, key_args) else { return Ok(None) };
+                if self.cx.needs_drop(lty) {
+                    return Ok(None);
+                }
+            }
+        }
+        if policy.inline_attr_tiny_only {
+            if !closure_body_m9_safe(self.cx, &tb, body_node, key_args, true) {
+                return Ok(None);
+            }
+        } else {
+            for n in (body_node as usize)..end {
+                match body.kind[n] {
+                    k::E_PATH => {
+                        let r = body.res[n];
+                        if res::class(r) == res::DEF && is_panic_or_backtrace_path(self.cx.path_str(res::payload(r))) {
+                            return Ok(None);
+                        }
+                    }
+                    k::E_METHOD => {
+                        if let Some(sym) = self.cx.f.syms.get(body.payload[n] as usize)
+                            && (sym.contains("panic")
+                                || sym.contains("unwrap")
+                                || sym.contains("expect")
+                                || sym.contains("backtrace"))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut offs = Vec::with_capacity(cl.caps.len());
+        if !cl.caps.is_empty() {
+            let ctl = self.tl(cty)?;
+            for i in 0..cl.caps.len() {
+                offs.push(self.field_off(&ctl, 0, i)?);
+            }
+        }
+
+        // Snapshot IR/builder counts before mutating `self.b.m` for clean fallback rollback on `Err`.
+        let saved_m = (self.b.m.n_ops, self.b.m.n_blocks, self.b.m.bound_words);
+        let saved_aux = (
+            self.flags.len(),
+            self.panics.len(),
+            self.pending_pads.len(),
+            self.far_ops.len(),
+            self.far_size,
+            self.far_align,
+            self.huge_ops.len(),
+            self.huge_size,
+            self.huge_align,
+            self.terminate,
+            self.sret_dst,
+            self.sc_call_dst,
+            self.cx.refs.as_ref().map_or(0, |r| r.log.len()),
+        );
+        let mut removed_built = [None; PM_MAX_PARAMS];
+        let mut n_removed_built = 0usize;
+
+        // Avoid taking `self.addr(env_pl)` for zero-capture closures (`|a, b| a + *b`) so caller slots stay unpoisoned.
+        let env_ptr = if cl.caps.is_empty() { 0 } else { self.addr(env_pl) };
+
+        let mut callee_locals: FxMap<u32, (Pl, u32)> = FxMap::default();
+        let mut complex_params: [(u32, Pl, u32); PM_MAX_PARAMS] =
+            [(0, Pl { b: Base::Fr(0), off: 0, meta: None }, 0); PM_MAX_PARAMS];
+        let mut n_complex = 0usize;
+        for (&pat, &(v, pt)) in param_pats[..n_params].iter().zip(vals.iter()) {
+            if let V::Mem(q) = v
+                && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
+            {
+                removed_built[n_removed_built] = Some(self.built_args.swap_remove(i));
+                n_removed_built += 1;
+            }
+            let simple_ident = body.kind[pat as usize] == k::PAT_IDENT
+                && body.res[pat as usize] == 0
+                && body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) == 0;
+            let tl = self.tl(pt)?;
+            let pl = if tl.size == 0 {
+                Pl { b: Base::Fr(0), off: 0, meta: None }
+            } else {
+                let addr = !simple_ident || param_slot_addressed(&tb, body_node, pat);
+                match v {
+                    V::Zst => Pl { b: Base::Fr(0), off: 0, meta: None },
+                    V::Sc(s, _) if !addr => Pl { b: Base::Fr(s), off: 0, meta: None },
+                    V::Mem(p) if !addr && p.meta.is_none() && matches!(p.b, Base::Fr(_) | Base::Far(_)) => p,
+                    other => {
+                        let p = self.obj(tl.size, tl.align);
+                        self.store_v(p, other, &tl);
+                        p
+                    }
+                }
+            };
+            if simple_ident {
+                callee_locals.insert(pat, (pl, pt));
+            } else {
+                complex_params[n_complex] = (pat, pl, pt);
+                n_complex += 1;
+            }
+        }
+
+        let ret_dst = match (self.sret_dst, self.sc_call_dst) {
+            (Some((t, d)), _) if t == ret => {
+                self.sret_dst = None;
+                Some(d)
+            }
+            (_, Some((t, s))) if t == ret => {
+                self.sc_call_dst = None;
+                Some(Pl { b: Base::Fr(s), off: 0, meta: None })
+            }
+            _ => None,
+        };
+
+        let saved_tb = std::mem::replace(&mut self.tb, tb);
+        let saved_args = std::mem::replace(&mut self.args, key_args.to_vec());
+        let saved_locals = std::mem::replace(&mut self.locals, callee_locals);
+        let saved_tmemo = std::mem::take(&mut self.tmemo);
+        let saved_lflag = std::mem::take(&mut self.lflag);
+        let saved_loops = std::mem::take(&mut self.loops);
+        let saved_clo = self.clo.replace(CloEnv { info: cl, env_ptr, offs });
+        let saved_move_cands = self.move_cands.take();
+        let saved_site = std::mem::replace(&mut self.site, body_node);
+        let saved_site_tok = self.site_tok.take();
+        let saved_caller_loc = self.caller_loc.take();
+        let saved_cur_call = self.cur_call.take();
+        let saved_become_call = self.become_call.take();
+        let saved_dest = self.dest.take();
+        let saved_sc_dest = self.sc_dest.take();
+        let saved_sret_dst = self.sret_dst.take();
+        let saved_sc_call_dst = self.sc_call_dst.take();
+        let saved_ext = (
+            self.extending,
+            self.place_ext,
+            self.term_block,
+            self.super_ext,
+            self.hold_temps,
+            self.promote_base,
+            self.tail_level.take(),
+            self.ext_at.take(),
+        );
+        let saved_edition = std::mem::replace(&mut self.edition, self.cx.edition_of(owner));
+        self.extending = false;
+        self.place_ext = false;
+        self.term_block = false;
+        self.super_ext = false;
+        self.hold_temps = false;
+        self.promote_base = false;
+
+        let scope_depth = self.scopes.len();
+        let marks = (self.temps.len(), self.arg_ents.len());
+        self.inline_frames[depth] =
+            InlineFrame { def: clo_def, ret_ty: ret, ret_dst, exit_blk: Block(0), scope_depth, marks };
+        self.inline_depth = (depth + 1) as u8;
+
+        self.push_scope();
+        let res = (|| -> R<V> {
+            for &(pat, pl, pt) in &complex_params[..n_complex] {
+                self.bind_param(pat, pl, pt)?;
+            }
+            let (v, _) = self.expr_dest(body_node, ret_dst)?;
+            self.flush_temps(marks.0)?;
+            self.pop_scope()?;
+            Ok(v)
+        })();
+        if res.is_err() {
+            self.temps.truncate(marks.0);
+            self.arg_ents.truncate(marks.1);
+            while self.scopes.len() > scope_depth {
+                self.pop_scope_quiet();
+            }
+        }
+
+        self.inline_depth = depth as u8;
+        self.edition = saved_edition;
+        (
+            self.extending,
+            self.place_ext,
+            self.term_block,
+            self.super_ext,
+            self.hold_temps,
+            self.promote_base,
+            self.tail_level,
+            self.ext_at,
+        ) = saved_ext;
+        self.sc_call_dst = saved_sc_call_dst;
+        self.sret_dst = saved_sret_dst;
+        self.sc_dest = saved_sc_dest;
+        self.dest = saved_dest;
+        self.become_call = saved_become_call;
+        self.cur_call = saved_cur_call;
+        self.caller_loc = saved_caller_loc;
+        self.site_tok = saved_site_tok;
+        self.site = saved_site;
+        self.move_cands = saved_move_cands;
+        self.clo = saved_clo;
+        self.loops = saved_loops;
+        self.lflag = saved_lflag;
+        self.tmemo = saved_tmemo;
+        self.locals = saved_locals;
+        self.args = saved_args;
+        self.tb = saved_tb;
+
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => {
+                self.b.m.block_first_op.as_mut_slice()[saved_m.1..self.b.m.n_blocks].fill(0);
+                (self.b.m.n_ops, self.b.m.n_blocks, self.b.m.bound_words) = saved_m;
+                self.flags.truncate(saved_aux.0);
+                self.panics.truncate(saved_aux.1);
+                if self.pending_pads.len() > saved_aux.2 {
+                    self.pending_pads.truncate(saved_aux.2);
+                    self.pads.retain(|_, b| (b.0 as usize) < saved_m.1);
+                }
+                self.far_ops.truncate(saved_aux.3);
+                self.far_size = saved_aux.4;
+                self.far_align = saved_aux.5;
+                self.huge_ops.truncate(saved_aux.6);
+                self.huge_size = saved_aux.7;
+                self.huge_align = saved_aux.8;
+                self.terminate = saved_aux.9;
+                self.sret_dst = saved_aux.10;
+                self.sc_call_dst = saved_aux.11;
+                if let Some(r) = self.cx.refs.as_mut() {
+                    r.log.truncate(saved_aux.12);
+                }
+                for p in removed_built[..n_removed_built].iter().flatten() {
+                    self.built_args.push(*p);
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Checks whether `t` (peeling references) is a primitive scalar whose `PartialEq`/`Ord`/`Equivalent` cannot panic.
+fn is_primitive_cmp_ty(cx: &mut crate::cx::Cx<'_>, mut t: u32) -> bool {
+    use concorde_ty::consts::tk;
+    while matches!(cx.tkind(t), tk::REF | tk::REF_MUT) {
+        let Some(pt) = cx.pointee(t) else {
+            return false;
+        };
+        t = pt;
+    }
+    matches!(cx.tkind(t), tk::INT | tk::UINT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT)
+}
+
+/// Checks whether resolving `def<args>` yields a provably non-panicking `core`/`alloc` item (never virtual `dyn`,
+/// never user code, never panicking helpers) so inlining a closure calling it cannot elide an `m9` backtrace frame.
+fn is_non_panicking_closure_call(cx: &mut crate::cx::Cx<'_>, def: u32, args: &[u32]) -> bool {
+    let concorde_ty::solve_cpu::Instance::Item { def: d, args: a } = cx.resolve_instance(def, args) else {
+        return false;
+    };
+    let path = cx.path_str(d);
+    if is_panic_or_backtrace_path(path) {
+        return false;
+    }
+    if !(path.starts_with("core::") || path.starts_with("alloc::")) {
+        return false;
+    }
+    if cx.cannot_unwind(d) {
+        return true;
+    }
+    let name = cx.name_str(d);
+    if name.starts_with("wrapping_")
+        || name.starts_with("saturating_")
+        || name.starts_with("rotate_")
+        || name.starts_with("count_")
+        || name.starts_with("leading_")
+        || name.starts_with("trailing_")
+        || matches!(
+            name,
+            "swap_bytes"
+                | "reverse_bits"
+                | "to_ne_bytes"
+                | "to_le_bytes"
+                | "to_be_bytes"
+                | "from_ne_bytes"
+                | "from_le_bytes"
+                | "from_be_bytes"
+                | "as_ptr"
+                | "as_mut_ptr"
+                | "len"
+                | "is_empty"
+                | "addr"
+                | "cast"
+                | "cast_const"
+                | "cast_mut"
+                | "is_null"
+                | "is_some"
+                | "is_none"
+                | "is_ok"
+                | "is_err"
+                | "as_ref"
+                | "as_mut"
+                | "copied"
+        )
+    {
+        return true;
+    }
+    matches!(name, "eq" | "ne" | "equivalent" | "cmp" | "partial_cmp" | "lt" | "le" | "gt" | "ge")
+        && !a.is_empty()
+        && a.iter().all(|&t| is_primitive_cmp_ty(cx, t))
+}
+
+/// Verifies that every op/call inside a closure body is `m9`-safe (no unchecked indexing/div/rem, no overloaded
+/// `Deref`, no virtual/user/panicking calls; allows 1-level forwarding to a non-panicking target closure such as
+/// `Copied::fold` -> `Sum::sum` `|a, b| a + b`, rejecting `map_fold` wrapping any panicking closure).
+fn closure_body_m9_safe(
+    cx: &mut crate::cx::Cx<'_>,
+    tb: &TypedBody,
+    body_node: u32,
+    key_args: &[u32],
+    allow_closure_fwd: bool,
+) -> bool {
+    use concorde_ty::consts::tk;
+    let body = &tb.body;
+    let end = body.end(body_node) as usize;
+    for n in (body_node as usize)..end {
+        if tb
+            .adj
+            .get(&(n as u32))
+            .is_some_and(|adjs| adjs.iter().any(|a| matches!(a, Adj::Deref { overloaded: true })))
+        {
+            return false;
+        }
+        match body.kind[n] {
+            k::E_INDEX => return false,
+            k::E_BINARY if matches!(body.flags[n] & k::F_OP_MASK, k::B_DIV | k::B_REM) => return false,
+            k::E_ASSIGN_OP if matches!(body.flags[n] & k::F_OP_MASK, k::B_DIV | k::B_REM) => return false,
+            k::E_PATH => {
+                let r = body.res[n];
+                if res::class(r) == res::DEF && is_panic_or_backtrace_path(cx.path_str(res::payload(r))) {
+                    return false;
+                }
+            }
+            k::E_CALL => {
+                let Some(&callee) = body.kid_list(n as u32).first() else {
+                    return false;
+                };
+                let raw_ct = tb.ty.get(callee as usize).copied().unwrap_or(0);
+                if raw_ct == 0 {
+                    return false;
+                }
+                let Ok(mut ct) = cx.mono(raw_ct, key_args) else {
+                    return false;
+                };
+                while matches!(cx.tkind(ct), tk::REF | tk::REF_MUT) {
+                    let Some(pt) = cx.pointee(ct) else {
+                        return false;
+                    };
+                    ct = pt;
+                }
+                match cx.tkind(ct) {
+                    tk::CLOSURE => {
+                        if !allow_closure_fwd {
+                            return false;
+                        }
+                        let e = cx.ent(ct);
+                        let sub_def = e[1];
+                        let sub_cargs = cx.list(e[2]);
+                        let sub_key_args = &sub_cargs[..sub_cargs.len().saturating_sub(3)];
+                        let Some(&(sub_owner, sub_node)) = cx.sess.closures.get(&sub_def) else {
+                            return false;
+                        };
+                        let Some(sub_tb) = cx.sess.body(sub_owner) else {
+                            return false;
+                        };
+                        let Some(&sub_body_node) = sub_tb.body.kid_list(sub_node).last() else {
+                            return false;
+                        };
+                        if !closure_subtree_inlineable(&sub_tb.body, sub_body_node)
+                            || !closure_body_m9_safe(cx, &sub_tb, sub_body_node, sub_key_args, false)
+                        {
+                            return false;
+                        }
+                    }
+                    tk::FN_DEF => {
+                        let e = cx.ent(ct);
+                        let fargs = cx.list(e[2]);
+                        if !is_non_panicking_closure_call(cx, e[1], &fargs) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            k::E_METHOD => {
+                let Some((def, raw_args)) = tb.callee.get(&(n as u32)) else {
+                    return false;
+                };
+                let Ok(margs) = raw_args.iter().map(|&x| cx.mono(x, key_args)).collect::<R<Vec<_>>>() else {
+                    return false;
+                };
+                if !is_non_panicking_closure_call(cx, *def, &margs) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Checks whether a closure parameter pattern is simple enough for inline binding (`x`, `&x`, `(a, b)`, `_`).
+fn closure_param_pat_ok(body: &concorde_check::ast::Body, pat: u32) -> bool {
+    let end = body.end(pat) as usize;
+    for n in (pat as usize)..end {
+        let kd = body.kind[n];
+        if is_syntax_only_kind(kd) {
+            continue;
+        }
+        match kd {
+            k::PAT_IDENT if body.res[n] == 0 && body.flags[n] & k::F_HAS_SUB == 0 => {}
+            k::PAT_REF | k::PAT_TUPLE | k::PAT_WILD | k::PAT_PAREN => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Checks whether a closure body subtree is small (`<= CLOSURE_MAX_NODES`), loop-free, return/try-free, and free of
+/// nested closures or special blocks.
+fn closure_subtree_inlineable(body: &concorde_check::ast::Body, body_node: u32) -> bool {
+    let end = body.end(body_node) as usize;
+    let mut count = 0usize;
+    for n in (body_node as usize)..end {
+        let kd = body.kind[n];
+        if is_syntax_only_kind(kd) {
+            continue;
+        }
+        count += 1;
+        if count > CLOSURE_MAX_NODES {
+            return false;
+        }
+        let fl = body.flags[n];
+        match kd {
+            k::E_BLOCK => {
+                if fl & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY | k::F_BLOCK_LABEL) != 0 {
+                    return false;
+                }
+            }
+            k::STMT_LET => {
+                if fl & k::F_SUPER != 0 || fl & k::F_LET_INIT == 0 || fl & k::F_LET_ELSE != 0 {
+                    return false;
+                }
+                let Some(&pat) = body.kid_list(n as u32).first() else {
+                    return false;
+                };
+                if body.kind[pat as usize] != k::PAT_IDENT
+                    || body.res[pat as usize] != 0
+                    || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
+                {
+                    return false;
+                }
+            }
+            k::ARM => {
+                if fl & k::F_HAS_GUARD != 0 {
+                    return false;
+                }
+            }
+            k::PAT_IDENT => {
+                if fl & k::F_HAS_SUB != 0 {
+                    return false;
+                }
+            }
+            k::STMT_EXPR
+            | k::STMT_SEMI
+            | k::E_PATH
+            | k::E_LIT
+            | k::E_PAREN
+            | k::E_FIELD
+            | k::E_TUPLE_FIELD
+            | k::E_REF
+            | k::E_UNARY
+            | k::E_BINARY
+            | k::E_CAST
+            | k::E_TUPLE
+            | k::E_STRUCT
+            | k::E_FIELD_INIT
+            | k::E_ARRAY
+            | k::E_INDEX
+            | k::E_CALL
+            | k::E_METHOD
+            | k::E_IF
+            | k::E_MATCH
+            | k::E_ASSIGN
+            | k::E_ASSIGN_OP
+            | k::PAT_WILD
+            | k::PAT_PATH
+            | k::PAT_TUPLE_STRUCT
+            | k::PAT_STRUCT
+            | k::PAT_FIELD
+            | k::PAT_TUPLE
+            | k::PAT_LIT
+            | k::PAT_PAREN
+            | k::PAT_REF
+            | k::PAT_REST => {}
+            _ => return false,
+        }
+    }
+    count > 0
 }
 
 #[cfg(test)]
@@ -1481,5 +2105,46 @@ mod tests {
         assert!(!is_safe_poly_ptr_builtin("core::any::TypeId::of"));
         assert!(!is_safe_poly_ptr_builtin("core::ptr::drop_in_place"));
         assert!(!is_safe_poly_ptr_builtin("core::mem::size_of"));
+    }
+
+    #[test]
+    fn closure_inline_classifier_accepts_tiny_arith_and_ref_pats_and_rejects_loops_returns_and_nested() {
+        // 1. `|a, &b| a + *b`: simple param, `&b` ref param, tiny binary expr body -> eligible!
+        let mut b = Body::default();
+        let root = b.push(k::E_CLOSURE, 0, 0, u32::MAX, [0, 0]);
+        let p0 = b.push(k::PARAM, 0, 0, root, [0, 0]);
+        let pat0 = b.push(k::PAT_IDENT, 0, 0, p0, [0, 0]);
+        close(&mut b, pat0);
+        close(&mut b, p0);
+        let p1 = b.push(k::PARAM, 0, 0, root, [0, 0]);
+        let pat1_ref = b.push(k::PAT_REF, 0, 0, p1, [0, 0]);
+        let pat1 = b.push(k::PAT_IDENT, 0, 0, pat1_ref, [0, 0]);
+        close(&mut b, pat1);
+        close(&mut b, pat1_ref);
+        close(&mut b, p1);
+        let bin = b.push(k::E_BINARY, k::B_ADD, 0, root, [0, 0]);
+        let lhs = local_ref(&mut b, bin, pat0);
+        close(&mut b, lhs);
+        let deref = b.push(k::E_UNARY, k::U_DEREF, 0, bin, [0, 0]);
+        let rhs = local_ref(&mut b, deref, pat1);
+        close(&mut b, rhs);
+        close(&mut b, deref);
+        close(&mut b, bin);
+        close(&mut b, root);
+        assert!(closure_param_pat_ok(&b, pat0));
+        assert!(closure_param_pat_ok(&b, pat1_ref));
+        assert!(closure_subtree_inlineable(&b, bin));
+
+        // 2. Reject early `return`, loops, and nested closures in closure body.
+        for bad_kind in [k::E_RETURN, k::E_LOOP, k::E_WHILE, k::E_FOR, k::E_CLOSURE] {
+            let mut b2 = Body::default();
+            let blk = b2.push(k::E_BLOCK, 0, 0, u32::MAX, [0, 0]);
+            let st = b2.push(k::STMT_EXPR, 0, 0, blk, [0, 0]);
+            let bad = b2.push(bad_kind, 0, 0, st, [0, 0]);
+            close(&mut b2, bad);
+            close(&mut b2, st);
+            close(&mut b2, blk);
+            assert!(!closure_subtree_inlineable(&b2, blk), "kind {bad_kind} must be rejected");
+        }
     }
 }

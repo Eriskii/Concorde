@@ -170,19 +170,64 @@ pub struct StreamStats {
     pub level_spans: Vec<(f64, f64)>,
 }
 
-/// Reads allowed at once.
-fn io_permits(threads: usize) -> usize {
-    threads.min(4)
+/// Reusable streaming-loader worker state pooled on [`Loader`].
+pub(crate) struct StreamWorkers {
+    pub lexw: Vec<Owned<LexWorker>>,
+    pub load_w: Vec<Owned<worker::LoadWorker>>,
 }
 
-fn resolve_roots(pending: Vec<Pending>) -> Result<Roots, String> {
-    let mut children = Vec::new();
-    let mut missing = Vec::new();
-    for p in pending {
-        debug_assert!(p.kind == PendKind::Root);
-        let (path, rel) = p.cands[0].clone();
-        match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => children.push(Child {
+impl StreamWorkers {
+    pub(crate) fn new(threads: usize) -> Self {
+        Self {
+            lexw: (0..threads).map(|_| Owned::new(LexWorker::new())).collect(),
+            load_w: (0..threads).map(|id| Owned::new(worker::LoadWorker::new(id))).collect(),
+        }
+    }
+
+    pub(crate) fn matches_threads(&self, threads: usize) -> bool {
+        self.lexw.len() == threads && self.load_w.len() == threads
+    }
+
+    /// Drops any transient per-file results held in `waiting` before parking in the pool.
+    pub(crate) fn clear_transient(&mut self) {
+        for lw in &mut self.load_w {
+            // SAFETY: `&mut self` guarantees exclusive access outside any active load.
+            unsafe { lw.get() }.clear_transient();
+        }
+    }
+
+    /// Clears all per-run state while keeping mapped buffers and allocations warm.
+    pub(crate) fn reset(&mut self) {
+        for (id, (lx, lw)) in self.lexw.iter_mut().zip(self.load_w.iter_mut()).enumerate() {
+            // SAFETY: `&mut self` guarantees exclusive access outside any active load.
+            unsafe {
+                let lx = lx.get();
+                lx.placed.clear();
+                lx.out.clear();
+                lx.map.clear();
+                lw.get().reset(id);
+            }
+        }
+    }
+}
+
+/// Reads allowed at once.
+fn io_permits(threads: usize) -> usize {
+    threads.min(12)
+}
+
+enum RootStat {
+    Ok(Child),
+    Missing(String),
+    Fatal(String),
+}
+
+fn stat_root(p: &Pending) -> RootStat {
+    debug_assert!(p.kind == PendKind::Root);
+    let (path, rel) = p.cands[0].clone();
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => match u32::try_from(m.len()) {
+            Ok(size) => RootStat::Ok(Child {
                 crate_id: p.crate_id,
                 kind: PendKind::Root,
                 module: p.module,
@@ -190,10 +235,49 @@ fn resolve_roots(pending: Vec<Pending>) -> Result<Roots, String> {
                 mpath: Vec::new(),
                 path,
                 rel,
-                size: u32::try_from(m.len()).map_err(|_| "files exceed 4 GiB".to_string())?,
+                size,
                 missing: None,
             }),
-            _ => missing.push(format!("{} not found", path.display())),
+            Err(_) => RootStat::Fatal("files exceed 4 GiB".to_string()),
+        },
+        _ => RootStat::Missing(format!("{} not found", path.display())),
+    }
+}
+
+fn resolve_roots(pool: &Pool, pending: Vec<Pending>) -> Result<Roots, String> {
+    let mut children = Vec::with_capacity(pending.len());
+    let mut missing = Vec::new();
+    if pending.len() <= 32 || pool.threads() <= 1 {
+        for p in &pending {
+            match stat_root(p) {
+                RootStat::Ok(c) => children.push(c),
+                RootStat::Missing(m) => missing.push(m),
+                RootStat::Fatal(e) => return Err(e),
+            }
+        }
+    } else {
+        let n = pending.len();
+        let t = pool.threads().min(n);
+        let slots: Vec<Owned<Option<RootStat>>> = (0..n).map(|_| Owned::new(None)).collect();
+        pool.broadcast(&|id| {
+            if id >= t {
+                return;
+            }
+            let lo = n * id / t;
+            let hi = n * (id + 1) / t;
+            for i in lo..hi {
+                let r = stat_root(&pending[i]);
+                // SAFETY: each thread writes strictly disjoint `lo..hi` slots.
+                unsafe { *slots[i].get() = Some(r) };
+            }
+        })?;
+        for slot in slots {
+            // SAFETY: `pool.broadcast` completed; `slot` is owned here.
+            match unsafe { slot.get().take() }.expect("root stat") {
+                RootStat::Ok(c) => children.push(c),
+                RootStat::Missing(m) => missing.push(m),
+                RootStat::Fatal(e) => return Err(e),
+            }
         }
     }
     if missing.is_empty() {
@@ -244,9 +328,9 @@ impl Loaded {
     /// Loads the std graph and the user crate (`roots`, the files of level 0) with the streaming loader.
     pub(crate) fn load_stream(&mut self, lo: &Loader, roots: Vec<Pending>) -> Result<StreamStats, StreamError> {
         let t0 = Instant::now();
-        let roots = resolve_roots(roots)?;
         let pool = lo.stream_pool();
         let threads = pool.threads();
+        let roots = resolve_roots(pool, roots)?;
         let n_libs = self.st.opts.libs.len();
         let max_files = if n_libs > 32 { MAX_FILES * 4 } else { MAX_FILES };
         let symbols_per_worker = if n_libs > 32 {
@@ -256,6 +340,7 @@ impl Loaded {
         } else {
             1_000
         };
+        let StreamWorkers { lexw, load_w } = lo.take_stream_workers(threads);
         let sh = Shared {
             opts: &self.st.opts,
             sets: &self.st.crate_cfg,
@@ -275,8 +360,8 @@ impl Loaded {
             tchain: Chain::new(max_files),
             nchain: Chain::new(max_files),
             results: Mutex::new(Vec::new()),
-            lexw: (0..threads).map(|_| Owned::new(LexWorker::new())).collect(),
-            load_w: (0..threads).map(|id| Owned::new(worker::LoadWorker::new(id))).collect(),
+            lexw,
+            load_w,
             ranked: Owned::new(Vec::new()),
             known: Known::reserved(),
             reserved: known::reserved_names(),
@@ -297,6 +382,9 @@ impl Loaded {
             let mut g = sh.graph.lock().unwrap();
             let jobs = g.advance();
             if let Some(e) = g.error.take() {
+                drop(g);
+                let Shared { lexw, load_w, .. } = sh;
+                lo.return_stream_workers(StreamWorkers { lexw, load_w });
                 return Err(StreamError::Fail(e));
             }
             sh.finished.store(g.done, Ordering::Release);
@@ -313,8 +401,11 @@ impl Loaded {
         if let Some(q) = qos_before {
             q.set_current();
         }
+        // On a worker panic (`r` is `Err`), drop `sh` inline without returning potentially dirty state to the pool.
         r.map_err(StreamError::Fail)?;
         if let Some(e) = sh.error.lock().unwrap().take() {
+            let Shared { lexw, load_w, .. } = sh;
+            lo.return_stream_workers(StreamWorkers { lexw, load_w });
             return Err(e);
         }
         let mut stats = stats.into_inner().unwrap();
@@ -322,15 +413,10 @@ impl Loaded {
         let new_symbols = sh.new_symbols.load(Ordering::Relaxed);
         let Shared { graph, results, lexw, load_w, .. } = sh;
         let graph = graph.into_inner().unwrap();
-        stats.level_spans = finish::tables(self, graph, results.into_inner().unwrap(), &lexw, &load_w, new_symbols)?;
-        // The workers' tables and buffers are megabytes of mappings whose release is not worth waiting for.
-        std::thread::Builder::new()
-            .name("concorde-load-reaper".into())
-            .spawn(move || {
-                concorde_cpu::Qos::Utility.set_current();
-                drop((lexw, load_w));
-            })
-            .map_err(|e| format!("spawn: {e}"))?;
+        let tables_res = finish::tables(self, graph, results.into_inner().unwrap(), &lexw, &load_w, new_symbols);
+        // Return the warm worker buffers to `Loader` (no detached reaper thread, no concurrent `munmap` contention).
+        lo.return_stream_workers(StreamWorkers { lexw, load_w });
+        stats.level_spans = tables_res?;
         stats.tables_ms = t_tables.elapsed().as_secs_f64() * 1e3;
         stats.job_ms = t0.elapsed().as_secs_f64() * 1e3;
         for l in FILE_LINES.lock().unwrap().drain(..) {

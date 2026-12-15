@@ -178,6 +178,87 @@ pub struct CoroFx {
     pub cty: u32,
 }
 
+/// Reusable per-shard heap collections pooled on [`Cx::fx_scratch`] across lowered functions.
+#[derive(Default)]
+pub struct FxScratch {
+    pub locals: FxMap<u32, (Pl, u32)>,
+    pub lflag: FxMap<u32, Slot>,
+    pub temps: Vec<DropEnt>,
+    pub or_sel: FxMap<u32, Slot>,
+    pub or_force: FxMap<u32, Slot>,
+    pub guard_ptrs: FxMap<u32, Slot>,
+    pub guard_aliased: Vec<u32>,
+    pub guard_refs: Vec<u32>,
+    pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
+    pub scopes: Vec<Vec<DropEnt>>,
+    pub free_scopes: Vec<Vec<DropEnt>>,
+    pub loops: Vec<LoopCx>,
+    pub flags: Vec<Slot>,
+    pub panics: Vec<crate::panic::PanicSite>,
+    pub far_ops: Vec<usize>,
+    pub huge_ops: Vec<usize>,
+    pub tmemo: FxMap<u32, u32>,
+    pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
+    pub box_temps: Vec<(Base, Pl, u32)>,
+    pub fields_only: Vec<Slot>,
+    pub open_temps: Vec<Slot>,
+    pub dropping: Vec<u32>,
+    pub part_flags: FxMap<Slot, Vec<(Vec<u32>, Slot)>>,
+    pub pads: FxMap<Vec<u32>, Block>,
+    pub pending_pads: Vec<(Block, Vec<DropEnt>)>,
+    pub arg_ents: Vec<DropEnt>,
+    pub or_alias: FxMap<u32, u32>,
+    pub level_stack: Vec<Option<u32>>,
+    pub built_args: Vec<Pl>,
+}
+
+impl FxScratch {
+    const MAX_FREE_SCOPES: usize = 16;
+
+    /// Clears every pooled collection while retaining warm heap capacity (and ensures `scopes` has 1 empty root vec).
+    pub fn clear_for_reuse(&mut self) {
+        self.locals.clear();
+        self.lflag.clear();
+        self.temps.clear();
+        self.or_sel.clear();
+        self.or_force.clear();
+        self.guard_ptrs.clear();
+        self.guard_aliased.clear();
+        self.guard_refs.clear();
+        self.cap_ents.clear();
+        while self.scopes.len() > 1 {
+            let mut s = self.scopes.pop().unwrap();
+            if self.free_scopes.len() < Self::MAX_FREE_SCOPES {
+                s.clear();
+                self.free_scopes.push(s);
+            }
+        }
+        if let Some(root) = self.scopes.first_mut() {
+            root.clear();
+        } else {
+            self.scopes.push(self.free_scopes.pop().unwrap_or_default());
+        }
+        self.loops.clear();
+        self.flags.clear();
+        self.panics.clear();
+        self.far_ops.clear();
+        self.huge_ops.clear();
+        self.tmemo.clear();
+        self.temp_moved.clear();
+        self.box_temps.clear();
+        self.fields_only.clear();
+        self.open_temps.clear();
+        self.dropping.clear();
+        self.part_flags.clear();
+        self.pads.clear();
+        self.pending_pads.clear();
+        self.arg_ents.clear();
+        self.or_alias.clear();
+        self.level_stack.clear();
+        self.built_args.clear();
+    }
+}
+
 pub struct Fx<'c, 'a, 'm> {
     pub cx: &'c mut Cx<'a>,
     pub b: FuncBuilder<'m>,
@@ -221,6 +302,7 @@ pub struct Fx<'c, 'a, 'm> {
     /// (and its binding) to the statement around the block (`let_stmt_in`).
     pub hold_temps: bool,
     pub scopes: Vec<Vec<DropEnt>>,
+    pub free_scopes: Vec<Vec<DropEnt>>,
     pub loops: Vec<LoopCx>,
     pub ret_ty: u32,
     pub sret: Option<Slot>,
@@ -365,72 +447,77 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             Box::new(CoroFx::colour())
         });
         let inline_root_user = cx.in_user_crates(tb.def);
+        let mut sc = cx.fx_scratch.take().unwrap_or_default();
+        if sc.scopes.is_empty() {
+            sc.scopes.push(Vec::new());
+        }
         Fx {
             cx,
             b,
             tb,
             args,
-            locals: FxMap::default(),
-            lflag: FxMap::default(),
-            temps: vec![],
+            locals: sc.locals,
+            lflag: sc.lflag,
+            temps: sc.temps,
             extending: false,
             place_ext: false,
             extend_to: 0,
             ext_at: None,
             reg_temp_flag: 0,
-            or_sel: FxMap::default(),
-            or_force: FxMap::default(),
+            or_sel: sc.or_sel,
+            or_force: sc.or_force,
             guard_bind: false,
-            guard_ptrs: FxMap::default(),
-            guard_aliased: vec![],
-            guard_refs: vec![],
-            cap_ents: vec![],
+            guard_ptrs: sc.guard_ptrs,
+            guard_aliased: sc.guard_aliased,
+            guard_refs: sc.guard_refs,
+            cap_ents: sc.cap_ents,
             super_ext: false,
             hold_temps: false,
-            scopes: vec![vec![]],
-            loops: vec![],
+            scopes: sc.scopes,
+            free_scopes: sc.free_scopes,
+            loops: sc.loops,
             ret_ty: 0,
             sret: None,
-            flags: vec![],
+            flags: sc.flags,
             init_blk,
             body_blk,
-            panics: vec![],
+            panics: sc.panics,
             caller_loc: None,
             site: u32::MAX,
             site_tok: None,
             far_size: 0,
             far_align: 16,
-            far_ops: vec![],
+            far_ops: sc.far_ops,
             huge_size: 0,
             huge_align: 16,
-            huge_ops: vec![],
-            tmemo: FxMap::default(),
+            huge_ops: sc.huge_ops,
+            tmemo: sc.tmemo,
             clo: None,
             promote: false,
-            temp_moved: FxMap::default(),
-            box_temps: Vec::new(),
-            fields_only: vec![],
-            open_temps: vec![],
+            temp_moved: sc.temp_moved,
+            box_temps: sc.box_temps,
+            fields_only: sc.fields_only,
+            open_temps: sc.open_temps,
             open_drop: false,
-            dropping: vec![],
+            dropping: sc.dropping,
             move_cands: None,
-            part_flags: FxMap::default(),
+            part_flags: sc.part_flags,
             unwinds,
             ent_seq: 0,
-            pads: FxMap::default(),
-            pending_pads: vec![],
+            pads: sc.pads,
+            pending_pads: sc.pending_pads,
             unwind_override: None,
-            arg_ents: vec![],
+            arg_ents: sc.arg_ents,
             become_call: None,
             cur_call: None,
             promote_base: false,
             or_roots: None,
-            or_alias: FxMap::default(),
+            or_alias: sc.or_alias,
             callee_nounwind: false,
             edition: 2024,
             tail_level: None,
             term_block: false,
-            level_stack: vec![],
+            level_stack: sc.level_stack,
             nounwind: false,
             terminate: [None; 2],
             coro,
@@ -438,7 +525,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sc_dest: None,
             sret_dst: None,
             sc_call_dst: None,
-            built_args: vec![],
+            built_args: sc.built_args,
             inline_frames: [InlineFrame::EMPTY; 4],
             inline_depth: 0,
             inline_root_user,
@@ -592,10 +679,10 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         if let Some(c) = self.coro.as_mut() {
             c.flag_slots = self.flags.clone();
         }
-        let flags = std::mem::take(&mut self.flags);
-        if !flags.is_empty() {
+        if !self.flags.is_empty() {
             let z = self.b.konst_new(TY_I8, 0);
-            for f in flags {
+            for i in 0..self.flags.len() {
+                let f = self.flags[i];
                 self.b.copy(TY_I8, f, z);
             }
         }
@@ -632,8 +719,46 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 }
             }
         }
+        self.return_scratch();
         self.b.finish();
         Ok(())
+    }
+
+    /// Returns this function's reusable collections back to `self.cx.fx_scratch` for subsequent functions on this shard.
+    pub fn return_scratch(&mut self) {
+        let mut sc = FxScratch {
+            locals: std::mem::take(&mut self.locals),
+            lflag: std::mem::take(&mut self.lflag),
+            temps: std::mem::take(&mut self.temps),
+            or_sel: std::mem::take(&mut self.or_sel),
+            or_force: std::mem::take(&mut self.or_force),
+            guard_ptrs: std::mem::take(&mut self.guard_ptrs),
+            guard_aliased: std::mem::take(&mut self.guard_aliased),
+            guard_refs: std::mem::take(&mut self.guard_refs),
+            cap_ents: std::mem::take(&mut self.cap_ents),
+            scopes: std::mem::take(&mut self.scopes),
+            free_scopes: std::mem::take(&mut self.free_scopes),
+            loops: std::mem::take(&mut self.loops),
+            flags: std::mem::take(&mut self.flags),
+            panics: std::mem::take(&mut self.panics),
+            far_ops: std::mem::take(&mut self.far_ops),
+            huge_ops: std::mem::take(&mut self.huge_ops),
+            tmemo: std::mem::take(&mut self.tmemo),
+            temp_moved: std::mem::take(&mut self.temp_moved),
+            box_temps: std::mem::take(&mut self.box_temps),
+            fields_only: std::mem::take(&mut self.fields_only),
+            open_temps: std::mem::take(&mut self.open_temps),
+            dropping: std::mem::take(&mut self.dropping),
+            part_flags: std::mem::take(&mut self.part_flags),
+            pads: std::mem::take(&mut self.pads),
+            pending_pads: std::mem::take(&mut self.pending_pads),
+            arg_ents: std::mem::take(&mut self.arg_ents),
+            or_alias: std::mem::take(&mut self.or_alias),
+            level_stack: std::mem::take(&mut self.level_stack),
+            built_args: std::mem::take(&mut self.built_args),
+        };
+        sc.clear_for_reuse();
+        self.cx.fx_scratch = Some(sc);
     }
 
     /// Branches to `blk` and continues in a fresh (so far unreachable) block.
@@ -663,14 +788,20 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 
     pub fn push_scope(&mut self) {
         self.level_stack.push(self.tail_level.take());
-        self.scopes.push(vec![]);
+        let mut s = self.free_scopes.pop().unwrap_or_default();
+        s.clear();
+        self.scopes.push(s);
     }
 
     /// Pops the innermost scope, dropping its locals (reverse order) on the fallthrough path. They stay entries while
     /// they are dropped, so a panic in one drop still drops the others (each drop clears its flag first).
     pub fn pop_scope(&mut self) -> R<()> {
-        let ents = self.scopes.last().cloned().unwrap_or_default();
-        self.drop_in_order(ents.iter().rev().copied())?;
+        if let Some(last) = self.scopes.last()
+            && !last.is_empty()
+        {
+            let ents = last.clone();
+            self.drop_in_order(ents.iter().rev().copied())?;
+        }
         self.pop_scope_quiet();
         Ok(())
     }
@@ -688,20 +819,29 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         Ok(())
     }
 
-    /// Pops the innermost scope without dropping anything.
-    pub fn pop_scope_quiet(&mut self) -> Vec<DropEnt> {
+    /// Pops the innermost scope without dropping anything, recycling its `Vec` into `free_scopes`.
+    pub fn pop_scope_quiet(&mut self) {
         self.tail_level = self.level_stack.pop().flatten();
-        let ents = self.scopes.pop().unwrap_or_default();
-        if self.coro.is_some() {
-            self.coro_scope_end(self.scopes.len(), &ents);
+        if let Some(mut ents) = self.scopes.pop() {
+            if self.coro.is_some() {
+                self.coro_scope_end(self.scopes.len(), &ents);
+            }
+            if self.free_scopes.len() < FxScratch::MAX_FREE_SCOPES {
+                ents.clear();
+                self.free_scopes.push(ents);
+            }
         }
-        ents
     }
 
     /// Pops a synthetic drop-ladder scope (`drop_fields`, `drop_elems`) without ending the dropped place's storage.
     pub fn pop_drop_scope(&mut self) {
         self.tail_level = self.level_stack.pop().flatten();
-        self.scopes.pop();
+        if let Some(mut ents) = self.scopes.pop()
+            && self.free_scopes.len() < FxScratch::MAX_FREE_SCOPES
+        {
+            ents.clear();
+            self.free_scopes.push(ents);
+        }
         if self.coro.is_some() {
             self.coro_scope_end(self.scopes.len(), &[]);
         }
@@ -718,5 +858,68 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         node: u32,
     ) -> LoopCx {
         LoopCx { label, brk, cont, res, depth, node, marks: (self.temps.len(), self.arg_ents.len()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fx_scratch_clear_for_reuse_clears_all_collections_and_retains_capacity() {
+        let mut sc = FxScratch::default();
+        sc.clear_for_reuse();
+        assert_eq!(sc.scopes.len(), 1);
+        assert!(sc.scopes[0].is_empty());
+
+        let pl = Pl { b: Base::Fr(16), off: 0, meta: None };
+        let de = DropEnt { pl, ty: 1, flag: 8, seq: 1, depth: 0 };
+        sc.locals.insert(1, (pl, 2));
+        sc.lflag.insert(1, 8);
+        sc.temps.push(de);
+        sc.or_sel.insert(3, 12);
+        sc.or_force.insert(4, 16);
+        sc.guard_ptrs.insert(5, 20);
+        sc.guard_aliased.push(6);
+        sc.guard_refs.push(7);
+        sc.cap_ents.push((8, vec![1], 24));
+        sc.scopes[0].push(de);
+        sc.scopes.push(vec![de]);
+        sc.scopes.push(vec![de, de]);
+        sc.flags.push(32);
+        sc.far_ops.push(4);
+        sc.huge_ops.push(5);
+        sc.tmemo.insert(10, 11);
+        sc.temp_moved.insert(8, vec![(0, 4)]);
+        sc.box_temps.push((Base::Fr(16), pl, 8));
+        sc.fields_only.push(8);
+        sc.open_temps.push(8);
+        sc.dropping.push(1);
+        sc.part_flags.insert(8, vec![(vec![0], 9)]);
+        sc.pads.insert(vec![1], Block(2));
+        sc.pending_pads.push((Block(2), vec![de]));
+        sc.arg_ents.push(de);
+        sc.or_alias.insert(12, 13);
+        sc.level_stack.push(Some(1));
+        sc.built_args.push(pl);
+
+        let locals_cap = sc.locals.capacity();
+        let flags_cap = sc.flags.capacity();
+        sc.clear_for_reuse();
+
+        assert!(sc.locals.is_empty() && sc.locals.capacity() >= locals_cap);
+        assert!(sc.lflag.is_empty() && sc.temps.is_empty() && sc.or_sel.is_empty() && sc.or_force.is_empty());
+        assert!(sc.guard_ptrs.is_empty() && sc.guard_aliased.is_empty() && sc.guard_refs.is_empty());
+        assert!(sc.cap_ents.is_empty() && sc.loops.is_empty() && sc.panics.is_empty());
+        assert!(sc.flags.is_empty() && sc.flags.capacity() >= flags_cap);
+        assert!(sc.far_ops.is_empty() && sc.huge_ops.is_empty() && sc.tmemo.is_empty());
+        assert!(sc.temp_moved.is_empty() && sc.box_temps.is_empty() && sc.fields_only.is_empty());
+        assert!(sc.open_temps.is_empty() && sc.dropping.is_empty() && sc.part_flags.is_empty());
+        assert!(sc.pads.is_empty() && sc.pending_pads.is_empty() && sc.arg_ents.is_empty());
+        assert!(sc.or_alias.is_empty() && sc.level_stack.is_empty() && sc.built_args.is_empty());
+        assert_eq!(sc.scopes.len(), 1);
+        assert!(sc.scopes[0].is_empty());
+        assert_eq!(sc.free_scopes.len(), 2, "extra inner scopes must recycle into free_scopes");
+        assert!(sc.free_scopes.iter().all(|v| v.is_empty()));
     }
 }

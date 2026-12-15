@@ -83,18 +83,26 @@ pub fn merge_symbols(sh: &Shared, id: usize) {
     // SAFETY: as above; the worker owns its map and its placed ranges.
     let (w, lw) = unsafe { (sh.lexw[id].get(), sh.load_w[id].get()) };
     let map = &w.map;
-    let (head, payload) = (sh.cols.head.raw(), sh.cols.payload.raw());
-    for &(nb, m) in &lw.placed_nodes {
-        let (nb, m) = (nb as usize, m as usize);
-        // SAFETY: this worker wrote these nodes and nobody else touches them in this phase.
-        let (heads, pay) = unsafe { (head.slice(nb, nb + m), payload.slice_mut(nb, nb + m)) };
-        for (p, &h) in pay.iter_mut().zip(heads) {
-            let class = match sh.ptable[(h & 0xff) as usize] {
-                3 => crate::payload::of((h & 0xffff) as u16, h >> 16) as u8,
-                c => c,
-            };
-            if class == 1 && *p != NONE {
-                *p = final_id(map, *p);
+    if !map.is_empty() {
+        let map_len = map.len();
+        let (head, payload) = (sh.cols.head.raw(), sh.cols.payload.raw());
+        for &(nb, m) in &lw.placed_nodes {
+            let (nb, m) = (nb as usize, m as usize);
+            // SAFETY: this worker wrote these nodes and nobody else touches them in this phase.
+            let (heads, pay) = unsafe { (head.slice(nb, nb + m), payload.slice_mut(nb, nb + m)) };
+            for i in 0..m {
+                let v = pay[i];
+                let k = v.wrapping_sub(LOCAL_TAG + FIRST_DYNAMIC);
+                if (k as usize) < map_len && v != NONE {
+                    let h = heads[i];
+                    let class = match sh.ptable[(h & 0xff) as usize] {
+                        3 => crate::payload::of((h & 0xffff) as u16, h >> 16) as u8,
+                        c => c,
+                    };
+                    if class == 1 {
+                        pay[i] = map[k as usize];
+                    }
+                }
             }
         }
     }
@@ -110,7 +118,7 @@ pub(super) fn tables(
     _load_w: &[Owned<LoadWorker>],
     new_symbols: usize,
 ) -> Result<Vec<(f64, f64)>, StreamError> {
-    results.sort_by_key(|r| r.idx);
+    results.sort_unstable_by_key(|r| r.idx);
     let n_files = g.files.len();
     if results.len() != n_files || results.iter().enumerate().any(|(i, r)| r.idx as usize != i) {
         return Err(StreamError::Fail(format!("internal: {} of {} files were placed", results.len(), n_files)));

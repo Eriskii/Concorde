@@ -39,7 +39,7 @@ impl Chk<'_> {
         // A closure with a `yield` of its own is a coroutine (`#[coroutine]`; static ones may borrow across yields).
         let coro = crate::coroutine::has_own_yield(b, n);
         // An `async` closure returns its body, an `async` block (`prep::flatten::mark_async_closures`).
-        let async_body = b.kids(n).last().is_some_and(|&c| crate::coroutine::is_closure_like(b, c));
+        let async_body = b.last_kid(n).is_some_and(|c| crate::coroutine::is_closure_like(b, c));
         if (b.fl(n) & k::F_ASYNC != 0 && !async_body) || (b.fl(n) & k::F_CL_STATIC != 0 && !coro) {
             return self.unsupported(bi, "async/static closure");
         }

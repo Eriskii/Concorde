@@ -3,8 +3,9 @@
 //! `value = addend + layout[field]` applied on the GPU (`cg_image_patch`), and each region is copied to
 //! `layout[field] + addend` by `cg_image_copy`. See `IR.md` for the layout.
 
+use crate::cpu::par_chunks;
 use crate::ir::ModuleBuf;
-use crate::macho_fixups::{DataPlan, ImportTable, PAGE, import_table, plan_data};
+use crate::macho_fixups::{DataPlan, ImportTable, PAGE, import_table, par_copy_bytes, plan_data};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 
@@ -206,66 +207,167 @@ fn export_trie(m: &ModuleBuf, funcs: Option<&Funcs>, at: u32) -> ExportTrie {
     ExportTrie { bytes, recs }
 }
 
-/// The symbol table (`LC_SYMTAB`): one local `N_SECT` symbol per function the image keeps that has a name
-/// (`ModuleBuf::names`), in code order, then the strings. It follows the chained fixups in `__LINKEDIT`.
-struct Syms {
-    /// The nlists, then the string table (16-aligned in all).
-    bytes: Vec<u8>,
+/// Planned symbol table (`LC_SYMTAB`): one local `N_SECT` symbol per live named function in code order.
+/// Separates size/layout planning from parallel in-place emission directly into `Image::blob`, avoiding an
+/// intermediate `~120 MB` `sy.bytes` allocation and two redundant copies on large binaries.
+struct SymPlan {
+    /// `(func_rank, smallest_func_id)` in ascending code order.
+    kept: Vec<(u32, u32)>,
+    /// Starting byte offset inside the string table for each chunk of `SYM_CHUNK` symbols.
+    chunk_str_bases: Vec<usize>,
     nsyms: u32,
     strsize: u32,
-    /// `R_SYM` records of the nlists' addresses, relative to `__LINKEDIT`.
-    recs: Vec<[u32; 4]>,
+    /// Total 16-aligned byte length of nlists + string table (`16` when `nsyms == 0`).
+    total_bytes: usize,
 }
 
-/// The symbols of the functions `funcs` keeps, for a symbol table at byte `at` of `__LINKEDIT`.
-fn symbols(m: &ModuleBuf, funcs: &Funcs, at: u32) -> Syms {
-    // (function, id) of each named function the image keeps, in code order (the first id of a function counts).
-    let ffo = &m.func_first_op.as_slice()[..m.n_funcs.min(m.names.len())];
-    let mut kept: Vec<(u32, u32)> = Vec::new();
-    let has_of_id = funcs.of_id.len() >= ffo.len();
-    for (id, (name, &first)) in m.names.iter().zip(ffo).enumerate() {
-        if name.is_empty() {
-            continue;
-        }
-        let r = if has_of_id {
-            let r = funcs.of_id[id];
-            if r != u32::MAX && funcs.starts[r as usize] == first { Some(r as usize) } else { None }
-        } else {
-            funcs.starts.binary_search(&first).ok()
-        };
-        if let Some(r) = r
-            && funcs.live[r]
-        {
-            kept.push((r as u32, id as u32));
-        }
+const SYM_CHUNK: usize = 2048;
+
+impl SymPlan {
+    fn empty() -> Self {
+        SymPlan { kept: Vec::new(), chunk_str_bases: Vec::new(), nsyms: 0, strsize: 0, total_bytes: 16 }
     }
-    kept.sort_unstable();
-    kept.dedup_by_key(|x| x.0);
+}
+
+/// Plans the symbol table of the functions `funcs` keeps (100% deterministic code order, smallest id per function).
+fn plan_symbols(m: &ModuleBuf, funcs: &Funcs) -> SymPlan {
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs.min(m.names.len())];
+    plan_symbols_raw(&m.names, ffo, funcs)
+}
+
+fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs) -> SymPlan {
+    let has_of_id = funcs.of_id.len() >= ffo.len();
+    let kept: Vec<(u32, u32)> = if has_of_id {
+        // O(N) bucket dedup: `id` increases monotonically, so the first hit per `r` is the smallest `id`, and scanning
+        // `0..funcs.starts.len()` yields ascending `r` order — bit-identical to `sort_unstable` + `dedup_by_key`.
+        let mut first_id = vec![u32::MAX; funcs.starts.len()];
+        let mut count = 0usize;
+        for (id, (name, &first)) in names.iter().zip(ffo).enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            let r = funcs.of_id[id];
+            if r != u32::MAX {
+                let ru = r as usize;
+                if funcs.starts[ru] == first && funcs.live[ru] && first_id[ru] == u32::MAX {
+                    first_id[ru] = id as u32;
+                    count += 1;
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(count);
+        for (r, &id) in first_id.iter().enumerate() {
+            if id != u32::MAX {
+                kept.push((r as u32, id));
+            }
+        }
+        kept
+    } else {
+        let mut kept: Vec<(u32, u32)> = Vec::new();
+        for (id, (name, &first)) in names.iter().zip(ffo).enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            if let Ok(r) = funcs.starts.binary_search(&first)
+                && funcs.live[r]
+            {
+                kept.push((r as u32, id as u32));
+            }
+        }
+        kept.sort_unstable();
+        kept.dedup_by_key(|x| x.0);
+        kept
+    };
     let nsyms = kept.len();
     if nsyms == 0 {
-        return Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] };
+        return SymPlan::empty();
+    }
+    let n_chunks = nsyms.div_ceil(SYM_CHUNK);
+    let mut chunk_lens = vec![0usize; n_chunks];
+    if nsyms >= 4096 {
+        let lens_base = chunk_lens.as_mut_ptr() as usize;
+        par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            for c in lo_c..hi_c {
+                let lo = c * SYM_CHUNK;
+                let hi = (lo + SYM_CHUNK).min(nsyms);
+                let mut sum = 0usize;
+                for &(_, id) in &kept[lo..hi] {
+                    sum += names[id as usize].len() + 1;
+                }
+                // SAFETY: chunk index `c` is uniquely owned by this worker.
+                unsafe { *(lens_base as *mut usize).add(c) = sum };
+            }
+        });
+    } else {
+        for (c, slot) in chunk_lens.iter_mut().enumerate() {
+            let lo = c * SYM_CHUNK;
+            let hi = (lo + SYM_CHUNK).min(nsyms);
+            *slot = kept[lo..hi].iter().map(|&(_, id)| names[id as usize].len() + 1).sum();
+        }
     }
     // The string table starts with " \0" (as ld64's), then each name and its NUL.
-    let strlen = 2 + kept.iter().map(|&(_, id)| m.names[id as usize].len() + 1).sum::<usize>();
-    let strsize = strlen.next_multiple_of(8);
-    let total = (16 * nsyms + strsize).next_multiple_of(16);
-    let mut bytes = vec![0u8; total];
-    let (syms, strs) = bytes.split_at_mut(16 * nsyms);
-    strs[0] = b' ';
-    let mut recs = Vec::with_capacity(nsyms);
-    let mut s = 2;
-    for (i, (nl, &(r, id))) in syms.as_chunks_mut::<16>().0.iter_mut().zip(&kept).enumerate() {
-        let name = m.names[id as usize].as_bytes();
-        // n_strx; n_type N_SECT (local), n_sect 1 (`__text`), n_desc 0; n_value `VM_BASE` plus the code offset, whose
-        // low half `R_SYM` fills in.
-        nl[0..4].copy_from_slice(&(s as u32).to_le_bytes());
-        nl[4..8].copy_from_slice(&[0x0E, 1, 0, 0]);
-        nl[12..16].copy_from_slice(&((VM_BASE >> 32) as u32).to_le_bytes());
-        recs.push([at + 16 * i as u32 + 8, crate::unwind::R_SYM, funcs.starts[r as usize], 0]);
-        strs[s..s + name.len()].copy_from_slice(name);
-        s += name.len() + 1;
+    let mut chunk_str_bases = Vec::with_capacity(n_chunks);
+    let mut strlen = 2usize;
+    for len in chunk_lens {
+        chunk_str_bases.push(strlen);
+        strlen += len;
     }
-    Syms { bytes, nsyms: nsyms as u32, strsize: strsize as u32, recs }
+    let strsize = strlen.next_multiple_of(8);
+    let total_bytes = (16 * nsyms + strsize).next_multiple_of(16);
+    SymPlan { kept, chunk_str_bases, nsyms: nsyms as u32, strsize: strsize as u32, total_bytes }
+}
+
+/// Writes the planned nlist + string table directly into pre-zeroed `dst` (at byte `at` of `__LINKEDIT`) and returns
+/// the `R_SYM` code-offset records, parallelizing across `shared_pool()` for `nsyms >= 4096`.
+fn write_symbols_into(m: &ModuleBuf, funcs: &Funcs, plan: &SymPlan, at: u32, dst: &mut [u8]) -> Vec<[u32; 4]> {
+    write_symbols_raw(&m.names, funcs, plan, at, dst)
+}
+
+fn write_symbols_raw(names: &[Box<str>], funcs: &Funcs, plan: &SymPlan, at: u32, dst: &mut [u8]) -> Vec<[u32; 4]> {
+    let nsyms = plan.kept.len();
+    assert!(dst.len() >= plan.total_bytes);
+    if nsyms == 0 {
+        return Vec::new();
+    }
+    let sym_bytes = 16 * nsyms;
+    dst[sym_bytes] = b' ';
+    let mut recs = vec![[0u32; 4]; nsyms];
+    let hi_vm = ((VM_BASE >> 32) as u32).to_le_bytes();
+    let write_chunk = |c: usize, syms_ptr: *mut u8, strs_ptr: *mut u8, recs_ptr: *mut [u32; 4]| {
+        let lo = c * SYM_CHUNK;
+        let hi = (lo + SYM_CHUNK).min(nsyms);
+        let mut s = plan.chunk_str_bases[c];
+        for (i, &(r, id)) in plan.kept[lo..hi].iter().enumerate() {
+            let idx = lo + i;
+            let name = names[id as usize].as_bytes();
+            // SAFETY: chunk `c` owns disjoint ranges `syms[lo*16..hi*16]`, `strs[base..base+len]`, and `recs[lo..hi]`.
+            unsafe {
+                let nl = syms_ptr.add(idx * 16);
+                std::ptr::copy_nonoverlapping((s as u32).to_le_bytes().as_ptr(), nl, 4);
+                std::ptr::copy_nonoverlapping([0x0Eu8, 1, 0, 0].as_ptr(), nl.add(4), 4);
+                std::ptr::copy_nonoverlapping(hi_vm.as_ptr(), nl.add(12), 4);
+                std::ptr::copy_nonoverlapping(name.as_ptr(), strs_ptr.add(s), name.len());
+                *recs_ptr.add(idx) = [at + 16 * idx as u32 + 8, crate::unwind::R_SYM, funcs.starts[r as usize], 0];
+            }
+            s += name.len() + 1;
+        }
+    };
+    let n_chunks = plan.chunk_str_bases.len();
+    let syms_base = dst.as_mut_ptr() as usize;
+    let strs_base = unsafe { dst.as_mut_ptr().add(sym_bytes) } as usize;
+    let recs_base = recs.as_mut_ptr() as usize;
+    if nsyms >= 4096 {
+        par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            for c in lo_c..hi_c {
+                write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut [u32; 4]);
+            }
+        });
+    } else {
+        for c in 0..n_chunks {
+            write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut [u32; 4]);
+        }
+    }
+    recs
 }
 
 /// Where the unwind tables went: after the rodata (16-aligned), `__unwind_info` then `__gcc_except_tab`.
@@ -397,7 +499,8 @@ fn header(
     exports_len: u32,
     d: &DataPlan,
     u: Option<UnwindSects>,
-    sy: &Syms,
+    nsyms: u32,
+    strsize: u32,
 ) {
     let ro = !m.rodata.is_empty();
     // `__unwind_info`, and `__gcc_except_tab` when some function has an LSDA.
@@ -501,12 +604,12 @@ fn header(
     w.u32(2); // LC_SYMTAB
     w.u32(24);
     w.patch(4, false, LF_LE_OFF, sym_off);
-    w.u32(sy.nsyms);
-    w.patch(4, false, LF_LE_OFF, sym_off + 16 * sy.nsyms);
-    w.u32(if sy.nsyms == 0 { 16 } else { sy.strsize });
+    w.u32(nsyms);
+    w.patch(4, false, LF_LE_OFF, sym_off + 16 * nsyms);
+    w.u32(if nsyms == 0 { 16 } else { strsize });
     w.u32(0xB); // LC_DYSYMTAB: every symbol is local
     w.u32(80);
-    for v in [0, sy.nsyms, sy.nsyms, 0, sy.nsyms, 0] {
+    for v in [0, nsyms, nsyms, 0, nsyms, 0] {
         w.u32(v);
     }
     w.buf.resize(w.buf.len() + 48, 0);
@@ -694,13 +797,8 @@ pub(crate) fn build_image_with_far(
     shape: &mut dyn FnMut(Shape, u64),
 ) -> Image {
     assert!(ident.len() < IDENT_MAX);
-    let mut blob = Vec::new();
-    let mut regions = Vec::new();
+    let mut regions = Vec::with_capacity(6);
     let mut patches = Vec::new();
-    let add = |blob: &mut Vec<u8>, regions: &mut Vec<[u32; 4]>, bytes: &[u8], field: u8, addend: u32| {
-        regions.push([blob.len() as u32, bytes.len() as u32, field as u32, addend]);
-        blob.extend_from_slice(bytes);
-    };
     // Every function when the caller did not say which the image keeps (only looked for when needed).
     let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
     let fs = funcs.or(all.as_ref());
@@ -732,9 +830,8 @@ pub(crate) fn build_image_with_far(
         lsda_len: p.bytes.len() as u32 - p.info_len,
     });
     // The header's length does not depend on the symbols (its load commands have fixed sizes): the shape is known.
-    let no_syms = Syms { bytes: vec![], nsyms: 0, strsize: 0, recs: vec![] };
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &plan, usects, &no_syms);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, 0, 0);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     let ro_pad = match &uplan {
         Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
@@ -747,71 +844,98 @@ pub(crate) fn build_image_with_far(
     shape(Shape { text_off, ro_pad, data_pad: plan.total, got_size, tvars_rel: plan.tvars_off }, le_bound);
 
     let sp = concorde_cpu::trace::span("image: symbols");
-    let sy = match fs {
-        Some(f) if !m.names.is_empty() => symbols(m, f, fixups_len + exports_len),
-        _ => Syms { bytes: vec![0; 16], nsyms: 0, strsize: 0, recs: vec![] },
+    let sym_plan = match fs {
+        Some(f) if !m.names.is_empty() => plan_symbols(m, f),
+        _ => SymPlan::empty(),
     };
     drop(sp);
-    wf.buf.extend_from_slice(&ex.bytes);
-    wf.buf.extend_from_slice(&sy.bytes);
-    let le_len = wf.buf.len() as u32;
+    let le_len = fixups_len + exports_len + sym_plan.total_bytes as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &plan, usects, &sy);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, sym_plan.nsyms, sym_plan.strsize);
     assert_eq!(((wh.buf.len() as u32) + 15) & !15, text_off, "the header's length depends on the symbols");
     wh.pad_to(4);
-    blob.reserve(
-        wh.buf.len() + wf.buf.len() + 20 + hash_off as usize + m.imports.len() * 8 + ro_pad as usize + plan.total as usize,
-    );
-    patches.append(&mut wh.patches);
-    add(&mut blob, &mut regions, &wh.buf, LF_ZERO, 0);
 
-    let base = blob.len();
+    // Pre-compute every region's exact offset inside one single pre-sized `blob` allocation so symbols are written
+    // in-place in parallel and large `rodata` / `unwind` / `data` regions copy once in parallel.
+    let hdr_len = wh.buf.len();
+    let le_start = hdr_len;
+    let cd_start = le_start + le_len as usize;
+    let mut wc = W { buf: Vec::new(), base: cd_start, patches: Vec::new() };
+    codedir(ident, hash_off, &mut wc);
+    let got_start = cd_start + wc.buf.len();
+    let got_len = m.imports.len() * 8;
+    let ro_start = got_start + got_len;
+    let has_ro = uplan.is_some() || ro_pad > 0;
+    let ro_region_len = if has_ro { ro_pad as usize } else { 0 };
+    let data_start = ro_start + ro_region_len;
+    let data_pad = plan.total;
+    let total_blob = data_start + data_pad as usize;
+    let mut blob = vec![0u8; total_blob];
+
+    patches.append(&mut wh.patches);
+    blob[..hdr_len].copy_from_slice(&wh.buf);
+    regions.push([0, hdr_len as u32, LF_ZERO as u32, 0]);
+
     for p in &mut wf.patches {
-        p[0] += base as u32;
+        p[0] += le_start as u32;
     }
     patches.append(&mut wf.patches);
-    add(&mut blob, &mut regions, &wf.buf, LF_LE_OFF, 0);
+    blob[le_start..le_start + fixups_len as usize].copy_from_slice(&wf.buf);
+    if !ex.bytes.is_empty() {
+        let ex_off = le_start + fixups_len as usize;
+        blob[ex_off..ex_off + exports_len as usize].copy_from_slice(&ex.bytes);
+    }
+    let sym_recs = match fs {
+        Some(f) if sym_plan.nsyms > 0 => {
+            let sym_off = le_start + (fixups_len + exports_len) as usize;
+            write_symbols_into(
+                m,
+                f,
+                &sym_plan,
+                fixups_len + exports_len,
+                &mut blob[sym_off..sym_off + sym_plan.total_bytes],
+            )
+        }
+        _ => Vec::new(),
+    };
+    regions.push([le_start as u32, le_len, LF_LE_OFF as u32, 0]);
 
-    let base = blob.len();
-    let mut wc = W { buf: Vec::new(), base, patches: Vec::new() };
-    codedir(ident, hash_off, &mut wc);
     patches.append(&mut wc.patches);
-    add(&mut blob, &mut regions, &wc.buf, LF_SIG_OFF, 0);
+    blob[cd_start..cd_start + wc.buf.len()].copy_from_slice(&wc.buf);
+    regions.push([cd_start as u32, wc.buf.len() as u32, LF_SIG_OFF as u32, 0]);
 
     if !m.imports.is_empty() {
         let n = m.imports.len() as u64;
-        let got_start = blob.len() as u32;
         for i in 0..n {
             let next = if i + 1 < n && (i + 1) % GOT_PER_PAGE != 0 { 2u64 } else { 0 };
-            blob.extend_from_slice(&(it.ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
+            let off = got_start + (i as usize) * 8;
+            blob[off..off + 8]
+                .copy_from_slice(&(it.ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
         }
-        regions.push([got_start, (n * 8) as u32, LF_GOT_OFF as u32, 0]);
+        regions.push([got_start as u32, got_len as u32, LF_GOT_OFF as u32, 0]);
     }
     let mut unwind_recs = if let Some(u) = uplan {
-        let ro_start = blob.len();
         let at = (ro_start + ubase as usize) as u32;
         patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
-        blob.extend_from_slice(&m.rodata);
-        blob.resize(ro_start + ubase as usize, 0);
-        blob.extend_from_slice(&u.bytes);
-        blob.resize(ro_start + ro_pad as usize, 0);
+        par_copy_bytes(&mut blob[ro_start..ro_start + m.rodata.len()], &m.rodata);
+        let u_off = ro_start + ubase as usize;
+        par_copy_bytes(&mut blob[u_off..u_off + u.bytes.len()], &u.bytes);
         regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
         u.recs
     } else {
         if ro_pad > 0 {
-            let ro_start = blob.len();
-            blob.extend_from_slice(&m.rodata);
-            blob.resize(ro_start + ro_pad as usize, 0);
+            par_copy_bytes(&mut blob[ro_start..ro_start + m.rodata.len()], &m.rodata);
             regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
         }
         Vec::new()
     };
+    unwind_recs.reserve(ex.recs.len() + sym_recs.len());
     unwind_recs.extend_from_slice(&ex.recs);
-    unwind_recs.extend_from_slice(&sy.recs);
-    let data_pad = plan.total;
+    unwind_recs.extend_from_slice(&sym_recs);
     if data_pad > 0 {
-        add(&mut blob, &mut regions, &plan.bytes, LF_DATA_OFF, 0);
+        par_copy_bytes(&mut blob[data_start..data_start + plan.bytes.len()], &plan.bytes);
+        regions.push([data_start as u32, data_pad, LF_DATA_OFF as u32, 0]);
     }
     let tvars_rel = plan.tvars_off;
     Image {
@@ -829,5 +953,88 @@ pub(crate) fn build_image_with_far(
         tvars_rel,
         unwind_recs,
         error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_symbol_table_matches_serial_reference_bit_for_bit() {
+        let n_funcs = 6_000usize;
+        let mut starts = Vec::with_capacity(n_funcs);
+        let mut live = Vec::with_capacity(n_funcs);
+        let mut ffo = Vec::with_capacity(n_funcs + 1);
+        let mut of_id = Vec::with_capacity(n_funcs + 1);
+        let mut names: Vec<Box<str>> = Vec::with_capacity(n_funcs + 1);
+        for i in 0..n_funcs {
+            let first = (i * 4) as u32;
+            starts.push(first);
+            live.push(i % 7 != 0);
+            ffo.push(first);
+            of_id.push(i as u32);
+            if i % 11 == 0 {
+                names.push(Box::from(""));
+            } else {
+                names.push(format!("concorde_sym_{i:05}_payload").into_boxed_str());
+            }
+        }
+        // Alias id pointing at function 1's `first_op`: must deduplicate to smaller id 1.
+        ffo.push(starts[1]);
+        of_id.push(1);
+        names.push(Box::from("duplicate_alias_must_not_win"));
+
+        let mut fs_with_of_id = Funcs::default();
+        fs_with_of_id.starts = starts.clone();
+        fs_with_of_id.live = live.clone();
+        fs_with_of_id.of_id = of_id;
+        let mut fs_no_of_id = Funcs::default();
+        fs_no_of_id.starts = starts.clone();
+        fs_no_of_id.live = live.clone();
+        let at = 0x1230u32;
+
+        // Serial reference implementation.
+        let mut kept: Vec<(u32, u32)> = Vec::new();
+        for (id, (name, &first)) in names.iter().zip(&ffo).enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            if let Ok(r) = starts.binary_search(&first)
+                && live[r]
+            {
+                kept.push((r as u32, id as u32));
+            }
+        }
+        kept.sort_unstable();
+        kept.dedup_by_key(|x| x.0);
+        let strlen = 2 + kept.iter().map(|&(_, id)| names[id as usize].len() + 1).sum::<usize>();
+        let strsize = strlen.next_multiple_of(8);
+        let total = (16 * kept.len() + strsize).next_multiple_of(16);
+        let mut ref_bytes = vec![0u8; total];
+        let (syms, strs) = ref_bytes.split_at_mut(16 * kept.len());
+        strs[0] = b' ';
+        let mut ref_recs = Vec::with_capacity(kept.len());
+        let mut s = 2;
+        for (i, (nl, &(r, id))) in syms.as_chunks_mut::<16>().0.iter_mut().zip(&kept).enumerate() {
+            let name = names[id as usize].as_bytes();
+            nl[0..4].copy_from_slice(&(s as u32).to_le_bytes());
+            nl[4..8].copy_from_slice(&[0x0E, 1, 0, 0]);
+            nl[12..16].copy_from_slice(&((VM_BASE >> 32) as u32).to_le_bytes());
+            ref_recs.push([at + 16 * i as u32 + 8, crate::unwind::R_SYM, starts[r as usize], 0]);
+            strs[s..s + name.len()].copy_from_slice(name);
+            s += name.len() + 1;
+        }
+
+        for fs in [&fs_with_of_id, &fs_no_of_id] {
+            let plan = plan_symbols_raw(&names, &ffo, fs);
+            assert!(plan.nsyms >= 4096, "expected >= 4096 live named symbols, got {}", plan.nsyms);
+            let mut par_bytes = vec![0u8; plan.total_bytes];
+            let par_recs = write_symbols_raw(&names, fs, &plan, at, &mut par_bytes);
+            assert_eq!(plan.nsyms as usize, kept.len());
+            assert_eq!(plan.strsize as usize, strsize);
+            assert_eq!(par_bytes, ref_bytes);
+            assert_eq!(par_recs, ref_recs);
+        }
     }
 }

@@ -102,6 +102,26 @@ impl LoadWorker {
             busy: Busy::default(),
         }
     }
+
+    /// Drops any transient per-file results waiting in `waiting` when returning to the pool.
+    pub(super) fn clear_transient(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// Resets all per-run state for reuse while keeping mapped bump regions and `FileParser` buffers warm.
+    pub(super) fn reset(&mut self, id: usize) {
+        self.id = id;
+        self.tok.reset();
+        self.nodes.reset();
+        self.keep.reset();
+        // `fp` and `task_fp` reset their own `counts`, `recs`, `s`, and `match_stack` on every `trees()` / `parse()`.
+        self.chunk_lex.placed.clear();
+        self.chunk_lex.out.clear();
+        self.chunk_lex.map.clear();
+        self.waiting.clear();
+        self.placed_nodes.clear();
+        self.busy = Busy::default();
+    }
 }
 
 /// The worker's whole run: files while there are any, then the symbol merge.
@@ -277,23 +297,32 @@ pub(super) fn keep_dense(sh: &Shared, lw: &mut LoadWorker, e: Entry, buf: &FileB
 fn place_ready(sh: &Shared, lw: &mut LoadWorker) -> usize {
     let t = Tick::now();
     let mut progressed = 0;
-    let list = std::mem::take(&mut lw.waiting);
-    let mut left = Vec::with_capacity(list.len());
-    for (mut e, buf) in list {
-        let before = e.tb.is_some();
-        match advance(sh, lw, &mut e, &buf) {
+    let mut list = std::mem::take(&mut lw.waiting);
+    let mut write = 0usize;
+    for read in 0..list.len() {
+        let before = list[read].0.tb.is_some();
+        let res = {
+            let (e, buf) = &mut list[read];
+            advance(sh, lw, e, buf)
+        };
+        match res {
             Ok(true) => progressed += 1,
             Ok(false) => {
-                progressed += (e.tb.is_some() != before) as usize;
-                left.push((e, buf));
+                progressed += (list[read].0.tb.is_some() != before) as usize;
+                if write != read {
+                    list.swap(write, read);
+                }
+                write += 1;
             }
             Err(()) => {
-                lw.waiting = left;
+                list.truncate(write);
+                lw.waiting = list;
                 return progressed + 1;
             }
         }
     }
-    lw.waiting = left;
+    list.truncate(write);
+    lw.waiting = list;
     if lw.waiting.is_empty() {
         lw.keep.reset();
     }

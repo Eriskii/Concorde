@@ -377,6 +377,8 @@ pub struct ChkScratch {
     pub(crate) deref_cache: FxMap<(u32, u32), u32>,
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
     pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
+    /// Per-worker self-validating cache mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)`.
+    pub(crate) infer_ty0: Vec<u32>,
     pub(crate) errs: Vec<crate::errors::RawErr>,
     pub(crate) tmp: ChkTmp,
 }
@@ -490,6 +492,8 @@ pub struct Chk<'w> {
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
     /// Per-body cache of read-only `probe::trait_applies` evaluations (`(body, trait_def, concrete_self) -> 0/1/2`).
     pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
+    /// Per-worker self-validating cache mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)`.
+    pub(crate) infer_ty0: Vec<u32>,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
     /// Reusable per-worker scratch buffers for setup & typed export.
@@ -507,8 +511,32 @@ impl<'w> Chk<'w> {
     pub fn unify_now(&mut self, a: u32, b: u32) -> bool {
         self.inf.unify_in(&mut self.s.tcx, a, b)
     }
+    /// Interns `INFER(v, class)`, bypassing `Tcx`'s hash table for `CLASS_ANY` (`class == 0`) via the per-worker
+    /// self-validating `infer_ty0` table.
+    #[inline]
+    pub(crate) fn vty_cached(&mut self, v: u32, class: u8) -> u32 {
+        if class == 0
+            && let Some(&tid) = self.infer_ty0.get(v as usize)
+            && tid != 0
+            && (tid as usize) < self.s.tcx.n_ents()
+            && self.s.tcx.as_infer(tid) == Some((v, 0))
+        {
+            return tid;
+        }
+        let tid = self.s.tcx.infer(v, class as u32);
+        if class == 0 {
+            let vu = v as usize;
+            if self.infer_ty0.len() <= vu {
+                self.infer_ty0.resize(vu + 1, 0);
+            }
+            self.infer_ty0[vu] = tid;
+        }
+        tid
+    }
+    #[inline]
     pub fn fresh(&mut self) -> u32 {
-        self.inf.fresh(&mut self.s.tcx, CLASS_ANY)
+        let v = self.inf.fresh_var(CLASS_ANY);
+        self.vty_cached(v, CLASS_ANY)
     }
     pub fn shallow(&mut self, t: u32) -> u32 {
         if t == UNSET || t & concorde_ty::consts::CONST_TAG != 0 {

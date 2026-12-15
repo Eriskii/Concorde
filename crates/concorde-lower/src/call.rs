@@ -589,11 +589,10 @@ impl Fx<'_, '_, '_> {
             tk::CLOSURE => {
                 let e = self.cx.ent(t);
                 let cargs = self.cx.list(e[2]);
-                let key = Key::new(kind::CLOSURE, e[1], cargs[..cargs.len() - 3].to_vec());
-                let f = self.cx.func_id(self.b.m, key);
-                let env = self.addr(pl);
-                let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
-                vals.extend(self.eval_args(argn)?);
+                let key_args = cargs[..cargs.len() - 3].to_vec();
+                // Preserve exact pre-arg `EV_BORROW` ordering in coroutines (where closure inlining is disabled).
+                let coro_env = self.coro.is_some().then(|| self.addr(pl));
+                let arg_vals = self.eval_args(argn)?;
                 // A `FnOnce` closure's body owns its environment (a temporary callee too: `make()()`).
                 if cargs[cargs.len() - 3] == concorde_ty::consts::ty::INT0 + 2 {
                     if t == t0 {
@@ -603,6 +602,14 @@ impl Fx<'_, '_, '_> {
                         self.note_move(callee);
                     }
                 }
+                if let Some(v) = self.try_inline_closure(e[1], &key_args, t, pl, &arg_vals, ret)? {
+                    return Ok(v);
+                }
+                let key = Key::new(kind::CLOSURE, e[1], key_args);
+                let f = self.cx.func_id(self.b.m, key);
+                let env = coro_env.unwrap_or_else(|| self.addr(pl));
+                let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
+                vals.extend(arg_vals);
                 self.emit_call(Target::Direct(f), &vals, ret)
             }
             tk::FN_DEF => {
@@ -1033,11 +1040,18 @@ impl Fx<'_, '_, '_> {
                     tk::CLOSURE if self.is_by_move(ret) => self.by_move_value(ret, spl, st, &avals),
                     tk::CLOSURE => {
                         let cl = self.cx.list(e[2]);
-                        let key = Key::new(kind::CLOSURE, e[1], cl[..cl.len() - 3].to_vec());
-                        let f = self.cx.func_id(self.b.m, key);
-                        let env = self.addr(spl);
-                        avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
-                        let v = self.emit_call(Target::Direct(f), &avals, ret)?;
+                        let key_args = cl[..cl.len() - 3].to_vec();
+                        let v = if let Some(v) =
+                            self.try_inline_closure(e[1], &key_args, st, spl, &avals, ret)?
+                        {
+                            v
+                        } else {
+                            let key = Key::new(kind::CLOSURE, e[1], key_args);
+                            let f = self.cx.func_id(self.b.m, key);
+                            let env = self.addr(spl);
+                            avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
+                            self.emit_call(Target::Direct(f), &avals, ret)?
+                        };
                         // (A `FnOnce` closure's body owns its environment; an `Fn` / `FnMut` one's is dropped here.)
                         if !by_ref && cl[cl.len() - 3] != concorde_ty::consts::ty::INT0 + 2 {
                             self.drop_value(spl, st)?;

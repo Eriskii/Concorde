@@ -5,17 +5,42 @@ use crate::cx::{Callee, Chk, pk};
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
+/// Last `PATH_SEG` child of `n` carrying `F_ANGLE`, skipping the final segment when `prefer_before_last` is true
+/// and the penultimate segment itself carries `F_ANGLE` (e.g. `Enum::<T>::Variant`).
+#[inline]
+fn path_angle_seg(b: &crate::ast::Body, n: u32, prefer_before_last: bool) -> Option<u32> {
+    let mut prev_seg = NONE;
+    let mut last_seg = NONE;
+    let mut last_angle_before_last = NONE;
+    let mut last_angle = NONE;
+    for c in b.children(n) {
+        if b.kind[c as usize] != k::PATH_SEG {
+            continue;
+        }
+        if last_seg != NONE && b.fl(last_seg) & k::F_ANGLE != 0 {
+            last_angle_before_last = last_seg;
+        }
+        prev_seg = last_seg;
+        last_seg = c;
+        if b.fl(c) & k::F_ANGLE != 0 {
+            last_angle = c;
+        }
+    }
+    let skip_last = prefer_before_last && prev_seg != NONE && b.fl(prev_seg) & k::F_ANGLE != 0;
+    let picked = if skip_last { last_angle_before_last } else { last_angle };
+    (picked != NONE).then_some(picked)
+}
+
 impl Chk<'_> {
     /// Explicit generic arguments on the segments of path `n`, last segment first that has any.
-    fn path_args(&mut self, bi: usize, n: u32, skip_last: bool) -> Vec<Option<u32>> {
-        let b = self.bodies[bi];
-        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
-        for &s in segs.iter().rev().skip(skip_last as usize) {
-            if b.fl(s) & k::F_ANGLE != 0 {
-                return self.seg_args(bi, s).unwrap_or_default();
+    fn path_args_or_fresh(&mut self, bi: usize, n: u32, adt: u32, prefer_before_last: bool) -> Vec<u32> {
+        match path_angle_seg(self.bodies[bi], n, prefer_before_last) {
+            Some(seg) => {
+                let given = self.seg_args(bi, seg).unwrap_or_default();
+                self.complete_args_infer(adt, &given)
             }
+            None => self.fresh_args(adt),
         }
-        vec![]
     }
 
     /// A const argument of fn `d` written as an expression of this body (`f::<{ [] }>()`, an anonymous const
@@ -83,33 +108,40 @@ impl Chk<'_> {
                         }
                         let own = self.w.gen_own[d as usize] as usize;
                         let off = args.len().saturating_sub(own);
-                        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+                        let (mut prev_seg, mut last_seg) = (NONE, NONE);
+                        for c in b.children(n) {
+                            if b.kind[c as usize] == k::PATH_SEG {
+                                prev_seg = last_seg;
+                                last_seg = c;
+                            }
+                        }
                         // The fn's own arguments are the last segment's; `Trait::<A>::method` gives the trait's
                         // (after `Self`) on the segment before (they were taken for the method's: `Extend::<(K,
                         // V)>::extend_reserve(self, n)` left the trait's argument to inference, which nothing decides).
-                        let mut given: Vec<(usize, Option<u32>)> = vec![];
-                        if let Some(&last) = segs.last()
-                            && b.fl(last) & k::F_ANGLE != 0
-                        {
-                            let la = self.seg_args(bi, last).unwrap_or_default();
-                            given.extend(la.into_iter().enumerate().map(|(i, a)| (off + i, a)));
-                        }
-                        if self.w.kind(d) == dk::ASSOC_FN
-                            && self.w.kind(self.w.parent(d)) == dk::TRAIT
-                            && segs.len() >= 2
-                            && b.fl(segs[segs.len() - 2]) & k::F_ANGLE != 0
-                        {
-                            let ta = self.seg_args(bi, segs[segs.len() - 2]).unwrap_or_default();
-                            given.extend(
-                                ta.into_iter().enumerate().filter(|&(i, _)| 1 + i < off).map(|(i, a)| (1 + i, a)),
-                            );
-                        }
-                        for &(j, a) in &given {
-                            if let (Some(a), Some(&v)) = (a, args.get(j)) {
-                                self.unify(v, a);
+                        let has_last_angle = last_seg != NONE && b.fl(last_seg) & k::F_ANGLE != 0;
+                        let has_trait_angle = prev_seg != NONE
+                            && b.fl(prev_seg) & k::F_ANGLE != 0
+                            && self.w.kind(d) == dk::ASSOC_FN
+                            && self.w.kind(self.w.parent(d)) == dk::TRAIT;
+                        if has_last_angle || has_trait_angle {
+                            let mut given: Vec<(usize, Option<u32>)> = vec![];
+                            if has_last_angle {
+                                let la = self.seg_args(bi, last_seg).unwrap_or_default();
+                                given.extend(la.into_iter().enumerate().map(|(i, a)| (off + i, a)));
                             }
+                            if has_trait_angle {
+                                let ta = self.seg_args(bi, prev_seg).unwrap_or_default();
+                                given.extend(
+                                    ta.into_iter().enumerate().filter(|&(i, _)| 1 + i < off).map(|(i, a)| (1 + i, a)),
+                                );
+                            }
+                            for &(j, a) in &given {
+                                if let (Some(a), Some(&v)) = (a, args.get(j)) {
+                                    self.unify(v, a);
+                                }
+                            }
+                            self.type_const_args(bi, d, off, &given, &args);
                         }
-                        self.type_const_args(bi, d, off, &given, &args);
                         let l = self.s.tcx.intern_list(&args);
                         let ft = self.mk(tk::FN_DEF, d, l);
                         self.unify(t, ft);
@@ -142,9 +174,7 @@ impl Chk<'_> {
                     }
                     dk::STRUCT | dk::VARIANT => {
                         let adt = self.adt_of(d);
-                        let given =
-                            self.path_args(bi, n, self.w.kind(d) == dk::VARIANT && self.has_angle_before_last(bi, n));
-                        let args = self.complete_args_infer(adt, &given);
+                        let args = self.path_args_or_fresh(bi, n, adt, self.w.kind(d) == dk::VARIANT);
                         match self.f.ctor[d as usize] {
                             0 => {
                                 let at = self.adt(adt, &args);
@@ -188,14 +218,11 @@ impl Chk<'_> {
         }
     }
 
-    fn has_angle_before_last(&self, bi: usize, n: u32) -> bool {
-        let b = self.bodies[bi];
-        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
-        segs.len() >= 2 && b.fl(segs[segs.len() - 2]) & k::F_ANGLE != 0
-    }
-
     /// Arguments of an ADT in an expression path: given ones, the rest fresh variables (defaults do not apply).
     pub fn complete_args_infer(&mut self, def: u32, given: &[Option<u32>]) -> Vec<u32> {
+        if given.is_empty() {
+            return self.fresh_args(def);
+        }
         let n = self.w.gen_total[def as usize] as usize;
         (0..n)
             .map(|i| match given.get(i).copied().flatten() {
@@ -216,8 +243,7 @@ impl Chk<'_> {
             res::DEF if rest == 0 && matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT | dk::UNION) => {
                 let d = res::payload(r);
                 let adt = self.adt_of(d);
-                let given = self.path_args(bi, pn, self.w.kind(d) == dk::VARIANT && self.has_angle_before_last(bi, pn));
-                let args = self.complete_args_infer(adt, &given);
+                let args = self.path_args_or_fresh(bi, pn, adt, self.w.kind(d) == dk::VARIANT);
                 (d, self.adt(adt, &args))
             }
             res::SELF_TY_ALIAS if rest == 0 && self.w.kind(res::payload(r)) == dk::IMPL => {
@@ -231,8 +257,7 @@ impl Chk<'_> {
             // aliased type, with the alias's arguments (the lowering takes the struct from the literal's type).
             res::DEF if rest == 0 && self.w.kind(res::payload(r)) == dk::TY_ALIAS => {
                 let al = res::payload(r);
-                let given = self.path_args(bi, pn, false);
-                let args = self.complete_args_infer(al, &given);
+                let args = self.path_args_or_fresh(bi, pn, al, false);
                 let at = self.s.tcx.subst(self.w.ty_of[al as usize], &args);
                 let at = self.norm_aliases(bi, at);
                 let at = self.shallow(at);
@@ -260,7 +285,7 @@ impl Chk<'_> {
         let facts = self.f;
         let fields: &[u32] = facts.fields.get(&def).map_or(&[], Vec::as_slice);
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
-        let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.kid_list(n).last().copied() } else { None };
+        let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.last_kid(n) } else { None };
         for c in b.children(n) {
             if Some(c) == base {
                 let bt = self.ty[self.g(bi, c) as usize];
@@ -274,10 +299,15 @@ impl Chk<'_> {
                         self.unsupported(bi, "unknown or numeric field in a struct literal");
                         continue;
                     };
-                    let ft = self.s.tcx.subst(self.w.ty_of[fd as usize], &args);
+                    let raw = self.w.ty_of[fd as usize];
+                    let ft = if self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                        raw
+                    } else {
+                        self.s.tcx.subst(raw, &args)
+                    };
                     let ft = self.norm_aliases(bi, ft);
                     let gc = self.g(bi, c);
-                    let vt = if b.fl(c) & k::F_FI_SHORTHAND != 0 {
+                    let (vt, site) = if b.fl(c) & k::F_FI_SHORTHAND != 0 {
                         let r = b.res[c as usize];
                         if res::class(r) == res::DEF {
                             // `S { decode_error_kind }`: a fn item, const or static typed like the path `E_PATH`
@@ -292,13 +322,13 @@ impl Chk<'_> {
                             self.unsupported(bi, "shorthand field init");
                             continue;
                         }
-                        self.ty[self.g(bi, res::payload(r)) as usize]
+                        (self.ty[self.g(bi, res::payload(r)) as usize], gc)
                     } else {
                         self.unify(self.ty[gc as usize], ft);
-                        let v = b.kid_list(c)[0];
-                        self.ty[self.g(bi, v) as usize]
+                        let v = b.first_kid(c).unwrap();
+                        let gv = self.g(bi, v);
+                        (self.ty[gv as usize], gv)
                     };
-                    let site = if b.fl(c) & k::F_FI_SHORTHAND != 0 { gc } else { self.g(bi, b.kid_list(c)[0]) };
                     self.coerce_site(bi, site, vt, ft);
                 }
                 k::E_PATH => {}
@@ -334,5 +364,55 @@ impl Chk<'_> {
 
     pub fn mk_alias(&mut self, item: u32, args: &[u32]) -> u32 {
         self.s.tcx.alias(item, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_angle_seg;
+    use crate::ast::{Body, NONE, k};
+
+    fn make_path(angles: &[bool]) -> (Body, Vec<u32>) {
+        let mut b = Body::default();
+        let p = b.push(k::E_PATH, 0, 0, NONE, [0, 0]);
+        let mut segs = Vec::with_capacity(angles.len());
+        for &ang in angles {
+            let s = b.push(k::PATH_SEG, if ang { k::F_ANGLE } else { 0 }, 0, p, [0, 0]);
+            b.size[s as usize] = 1;
+            segs.push(s);
+        }
+        b.size[p as usize] = b.len() as u32 - p;
+        (b, segs)
+    }
+
+    #[test]
+    fn path_angle_seg_matches_variant_and_struct_rules() {
+        let (b, _s) = make_path(&[false]);
+        assert_eq!(path_angle_seg(&b, 0, false), None);
+        assert_eq!(path_angle_seg(&b, 0, true), None);
+
+        let (b, s) = make_path(&[true]);
+        assert_eq!(path_angle_seg(&b, 0, false), Some(s[0]));
+        assert_eq!(path_angle_seg(&b, 0, true), Some(s[0]));
+
+        // `Enum::<T>::Variant`: penultimate has angle, last does not.
+        let (b, s) = make_path(&[true, false]);
+        assert_eq!(path_angle_seg(&b, 0, false), Some(s[0]));
+        assert_eq!(path_angle_seg(&b, 0, true), Some(s[0]));
+
+        // `Enum::<T>::Variant::<U>`: `prefer_before_last = true` picks `Enum::<T>`, `false` picks `Variant::<U>`.
+        let (b, s) = make_path(&[true, true]);
+        assert_eq!(path_angle_seg(&b, 0, false), Some(s[1]));
+        assert_eq!(path_angle_seg(&b, 0, true), Some(s[0]));
+
+        // `Enum::Variant::<U>`: penultimate has no angle, so both pick `Variant::<U>`.
+        let (b, s) = make_path(&[false, true]);
+        assert_eq!(path_angle_seg(&b, 0, false), Some(s[1]));
+        assert_eq!(path_angle_seg(&b, 0, true), Some(s[1]));
+
+        // `Mod::<T>::Enum::Variant`: penultimate has no angle, both pick `Mod::<T>`.
+        let (b, s) = make_path(&[true, false, false]);
+        assert_eq!(path_angle_seg(&b, 0, false), Some(s[0]));
+        assert_eq!(path_angle_seg(&b, 0, true), Some(s[0]));
     }
 }

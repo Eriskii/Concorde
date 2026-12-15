@@ -9,7 +9,7 @@ use crate::symbols::SymTab;
 use crate::toks::NONE;
 use concorde_cpu::{Pool, PoolConfig};
 use concorde_lex::cpu::{CpuLexer, SrcRegion};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// The loader's thread pool, created once per process (starting it overlaps file reading). The level-by-level
@@ -23,10 +23,13 @@ pub struct Loader {
     parser: OnceLock<Arc<dyn HeaderParser>>,
     /// A parser that is not the CPU one: the streaming loader cannot be used.
     custom_parser: bool,
+    /// Reusable streaming-loader worker state (`LexWorker` + `LoadWorker` megabyte buffers), checked out for one
+    /// `load_stream` run and returned on completion (zero reaper OS thread, warm mappings across runs).
+    stream_workers: Mutex<Option<crate::stream::StreamWorkers>>,
 }
 
-/// `threads` as a pool size. 0 honors pinned `Capabilities::global().cpu_threads` directly, or picks two thirds of
-/// discovered cores (at most 12) so the loader leaves headroom for Metal boot.
+/// `threads` as a pool size. 0 honors pinned `Capabilities::global().cpu_threads` directly, or leaves 2 cores of
+/// headroom for Metal boot (clamped to `[2.min(cores), 16]`).
 fn thread_count(threads: usize) -> usize {
     if threads != 0 {
         return threads;
@@ -36,7 +39,7 @@ fn thread_count(threads: usize) -> usize {
         caps.cpu_threads.max(1)
     } else {
         let cores = caps.cpu_threads.max(1);
-        (cores * 2 / 3).clamp(2.min(cores), 12)
+        (cores.saturating_sub(2)).clamp(2.min(cores), 16)
     }
 }
 
@@ -49,7 +52,7 @@ impl Loader {
     }
 
     /// `threads` threads in the pool, and in each of the level-by-level loader's two pools if they are started (0:
-    /// two thirds of the cores, at most 12, or exact pinned count).
+    /// `cores - 2` clamped to `2..=16`, or exact pinned count).
     pub fn new(threads: usize) -> Result<Self, String> {
         Ok(Self::build(thread_count(threads), thread_count(threads), None))
     }
@@ -81,12 +84,43 @@ impl Loader {
             lexer: OnceLock::new(),
             parser: cell,
             custom_parser,
+            stream_workers: Mutex::new(None),
         }
     }
 
     /// The streaming loader's pool.
     pub(crate) fn stream_pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// Checks out a clean set of streaming-loader workers (reusing pooled warm buffers if available and matching
+    /// `threads`; any mismatched set is dropped inline without spawning a detached OS thread).
+    pub(crate) fn take_stream_workers(&self, threads: usize) -> crate::stream::StreamWorkers {
+        let cached = self.stream_workers.lock().unwrap().take();
+        match cached {
+            Some(mut w) if w.matches_threads(threads) => {
+                w.reset();
+                w
+            }
+            Some(old) => {
+                drop(old);
+                crate::stream::StreamWorkers::new(threads)
+            }
+            None => crate::stream::StreamWorkers::new(threads),
+        }
+    }
+
+    /// Returns streaming-loader workers to the pool (keeping one warm set per `Loader`; any extra set from a
+    /// concurrent load is dropped cleanly inline).
+    pub(crate) fn return_stream_workers(&self, mut workers: crate::stream::StreamWorkers) {
+        workers.clear_transient();
+        let mut slot = self.stream_workers.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(workers);
+        } else {
+            drop(slot);
+            drop(workers);
+        }
     }
 
     /// The CPU lexer of the level-by-level loader (started on first use).
@@ -111,12 +145,14 @@ impl Loader {
     pub fn load(&self, opts: LoadOptions) -> Result<Loaded, String> {
         let t0 = Instant::now();
         let n_std = STD_GRAPH.len();
-        let mut crates = Vec::new();
-        let mut crate_cfg = Vec::new();
-        let mut roots: Vec<(u16, std::path::PathBuf)> = Vec::new();
+        let total_crates = n_std + opts.libs.len() + usize::from(opts.user.is_some());
+        let mut crates = Vec::with_capacity(total_crates);
+        let mut crate_cfg = Vec::with_capacity(total_crates);
+        let mut roots: Vec<(u16, std::path::PathBuf)> = Vec::with_capacity(total_crates);
         for (i, spec) in STD_GRAPH.iter().enumerate() {
-            crates.push(std_crate_row(spec));
-            crate_cfg.push(CfgSet::for_std_crate(spec));
+            let cfg = CfgSet::for_std_crate(spec);
+            crates.push(std_crate_row(spec, &cfg));
+            crate_cfg.push(cfg);
             let wanted = if graph::PROC_MACRO_CRATES.contains(&spec.name) {
                 opts.proc_macro
             } else if graph::TEST_CRATES.contains(&spec.name) {
@@ -132,15 +168,17 @@ impl Loader {
         for (i, lib) in opts.libs.iter().enumerate() {
             let id = (n_std + i) as u16;
             let deps = lib.externs.iter().map(|(n, l)| (n.clone(), (n_std + l) as u16));
-            crates.push(user_crate_row(&lib.krate, deps, lib.env.clone()));
-            crate_cfg.push(CfgSet::for_user_crate(lib.krate.debug, &lib.krate.features, &lib.krate.cfgs));
+            let cfg = CfgSet::for_user_crate(lib.krate.debug, &lib.krate.features, &lib.krate.cfgs);
+            crates.push(user_crate_row(&lib.krate, deps, lib.env.clone(), &cfg));
+            crate_cfg.push(cfg);
             roots.push((id, lib.krate.root.clone()));
         }
         let user_id = (n_std + opts.libs.len()) as u16;
         if let Some(u) = &opts.user {
             let deps = opts.user_externs.iter().map(|(n, l)| (n.clone(), (n_std + l) as u16));
-            crates.push(user_crate_row(u, deps, Vec::new()));
-            crate_cfg.push(CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs));
+            let cfg = CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs);
+            crates.push(user_crate_row(u, deps, Vec::new(), &cfg));
+            crate_cfg.push(cfg);
             roots.push((user_id, u.root.clone()));
         }
         let mut cap = opts.capacity;
@@ -235,7 +273,12 @@ impl Loader {
 /// The row of a user crate or a library compiled from source with it: the sysroot crates an `extern crate` may name
 /// (`libc` and `test` with `rustc_private` / `test`; a crate that is not loaded is left out later), then the libraries
 /// it names (`deps`).
-fn user_crate_row(u: &UserCrate, deps: impl Iterator<Item = (String, u16)>, env: Vec<(String, String)>) -> CrateRow {
+fn user_crate_row(
+    u: &UserCrate,
+    deps: impl Iterator<Item = (String, u16)>,
+    env: Vec<(String, String)>,
+    cfg: &CfgSet,
+) -> CrateRow {
     let sysroot = ["alloc", "compiler_builtins", "core", "libc", "panic_unwind", "proc_macro", "std", "test"];
     CrateRow {
         name: u.name.clone(),
@@ -245,11 +288,11 @@ fn user_crate_row(u: &UserCrate, deps: impl Iterator<Item = (String, u16)>, env:
         root_module: NONE,
         deps: sysroot.iter().map(|n| (n.to_string(), graph::crate_id(n).unwrap())).chain(deps).collect(),
         env,
-        cfgs: CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs).to_strings(),
+        cfgs: cfg.to_strings(),
     }
 }
 
-fn std_crate_row(spec: &CrateSpec) -> CrateRow {
+fn std_crate_row(spec: &CrateSpec, cfg: &CfgSet) -> CrateRow {
     CrateRow {
         name: spec.name.to_string(),
         edition: spec.edition,
@@ -258,7 +301,7 @@ fn std_crate_row(spec: &CrateSpec) -> CrateRow {
         root_module: NONE,
         deps: spec.deps.iter().map(|(n, c)| (n.to_string(), graph::crate_id(c).expect("known crate"))).collect(),
         env: spec.env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        cfgs: CfgSet::for_std_crate(spec).to_strings(),
+        cfgs: cfg.to_strings(),
     }
 }
 

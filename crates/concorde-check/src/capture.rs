@@ -77,7 +77,7 @@ impl<'w> Chk<'w> {
         if p != NONE
             && b.kind[p as usize] == k::STMT_LET
             && b.fl(p) & k::F_HAS_TY == 0
-            && b.kid_list(p).last() == Some(&c)
+            && b.last_kid(p) == Some(c)
         {
             return false;
         }
@@ -85,7 +85,7 @@ impl<'w> Chk<'w> {
             return true;
         }
         let p = b.parent[n as usize];
-        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.kids(p).first() != Some(&n)
+        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.first_kid(p) != Some(n)
     }
 
     pub fn analyze_captures(&mut self) {
@@ -115,7 +115,7 @@ impl<'w> Chk<'w> {
         if b.kind[n as usize] != k::E_CLOSURE || b.fl(n) & k::F_ASYNC == 0 || self.cl_info[&g].kind != 2 {
             return;
         }
-        let Some(&body) = b.kids(n).last().filter(|&&c| crate::coroutine::is_closure_like(b, c)) else { return };
+        let Some(body) = b.last_kid(n).filter(|&c| crate::coroutine::is_closure_like(b, c)) else { return };
         let owned: Vec<Place> =
             self.cl_info[&g].caps.iter().filter(|c| c.kind == VALUE).map(|c| c.place.clone()).collect();
         if !owned.is_empty() {

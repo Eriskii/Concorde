@@ -33,6 +33,9 @@ impl<'w> Chk<'w> {
         let mut last_mod = NONE;
         let mut last_base_scope: &'w [u32] = &[];
         let mut last_has_alias = false;
+        let mut last_tr_key: (u32, u32) = (NONE, NONE);
+        let mut last_tr_borrowed = false;
+        let mut last_tr_owned: Option<Vec<u32>> = None;
         let has_crate_flags = !lang.crate_flags.is_empty();
         for b in &bodies {
             let def = b.def;
@@ -94,98 +97,141 @@ impl<'w> Chk<'w> {
                 last_has_alias = ha;
                 (bs, ha)
             };
-            sc.tmp.extras.clear();
-            // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
-            if has_body_traits {
-                let mut o = def;
-                for _ in 0..16 {
-                    if o == NONE
+            let imp = w.generics_parent(def);
+            let par = w.parent(def);
+            let same_body_chain = par == imp
+                || (imp == NONE
+                    && (par == NONE
                         || !matches!(
-                            w.kind(o),
+                            w.kind(par),
                             dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC
-                        )
-                    {
+                        )));
+            let sibling_only = w.kind(def) != dk::TRAIT
+                && same_body_chain
+                && (!has_body_traits || !f.body_traits.contains_key(&def))
+                && !w.preds_of(def).iter().any(|pr| pr.kind == ppk::TRAIT && pr.a != 0);
+            let traits = if sibling_only && (m, imp) == last_tr_key && (last_tr_borrowed || last_tr_owned.is_some()) {
+                if last_tr_borrowed {
+                    std::borrow::Cow::Borrowed(base_scope)
+                } else {
+                    std::borrow::Cow::Owned(last_tr_owned.as_ref().unwrap().clone())
+                }
+            } else {
+                sc.tmp.extras.clear();
+                // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
+                if has_body_traits {
+                    let mut o = def;
+                    for _ in 0..16 {
+                        if o == NONE
+                            || !matches!(
+                                w.kind(o),
+                                dk::FN
+                                    | dk::ASSOC_FN
+                                    | dk::IMPL
+                                    | dk::TRAIT
+                                    | dk::CONST
+                                    | dk::ASSOC_CONST
+                                    | dk::STATIC
+                            )
+                        {
+                            break;
+                        }
+                        if let Some(ts) = f.body_traits.get(&o) {
+                            for &t in ts {
+                                if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
+                                    if w.kind(t) == dk::TRAIT_ALIAS {
+                                        has_alias = true;
+                                    }
+                                    sc.tmp.extras.push(t);
+                                }
+                            }
+                        }
+                        o = w.parent(o);
+                    }
+                }
+                // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
+                // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
+                if imp != NONE && w.kind(imp) == dk::IMPL {
+                    let tr = w.trait_of_impl(imp);
+                    if tr != NONE && base_scope.binary_search(&tr).is_err() && !sc.tmp.extras.contains(&tr) {
+                        sc.tmp.extras.push(tr);
+                    }
+                }
+                sc.tmp.bound_traits.clear();
+                let mut d = def;
+                for _ in 0..4 {
+                    if d == NONE {
                         break;
                     }
-                    if let Some(ts) = f.body_traits.get(&o) {
-                        for &t in ts {
-                            if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
-                                if w.kind(t) == dk::TRAIT_ALIAS {
-                                    has_alias = true;
-                                }
-                                sc.tmp.extras.push(t);
-                            }
+                    if w.kind(d) == dk::TRAIT && !sc.tmp.bound_traits.contains(&d) {
+                        sc.tmp.bound_traits.push(d);
+                    }
+                    for pr in w.preds_of(d) {
+                        if pr.kind == ppk::TRAIT && pr.a != 0 && !sc.tmp.bound_traits.contains(&pr.b) {
+                            sc.tmp.bound_traits.push(pr.b);
                         }
                     }
-                    o = w.parent(o);
+                    d = w.generics_parent(d);
                 }
-            }
-            // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
-            // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
-            let imp = w.generics_parent(def);
-            if imp != NONE && w.kind(imp) == dk::IMPL {
-                let tr = w.trait_of_impl(imp);
-                if tr != NONE && base_scope.binary_search(&tr).is_err() && !sc.tmp.extras.contains(&tr) {
-                    sc.tmp.extras.push(tr);
+                // Supertraits.
+                let mut i = 0;
+                while i < sc.tmp.bound_traits.len() && sc.tmp.bound_traits.len() < 64 {
+                    let t = sc.tmp.bound_traits[i];
+                    for pr in w.preds_of(t) {
+                        if pr.kind == ppk::TRAIT
+                            && pr.tags & ppk::TAG_SUPER != 0
+                            && !sc.tmp.bound_traits.contains(&pr.b)
+                        {
+                            sc.tmp.bound_traits.push(pr.b);
+                        }
+                    }
+                    i += 1;
                 }
-            }
-            sc.tmp.bound_traits.clear();
-            let mut d = def;
-            for _ in 0..4 {
-                if d == NONE {
-                    break;
-                }
-                if w.kind(d) == dk::TRAIT {
-                    sc.tmp.bound_traits.push(d);
-                }
-                for pr in w.preds_of(d) {
-                    if pr.kind == ppk::TRAIT && pr.a != 0 {
-                        sc.tmp.bound_traits.push(pr.b);
+                for &t in &sc.tmp.bound_traits {
+                    if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
+                        sc.tmp.extras.push(t);
                     }
                 }
-                d = w.generics_parent(d);
-            }
-            // Supertraits.
-            let mut i = 0;
-            while i < sc.tmp.bound_traits.len() && sc.tmp.bound_traits.len() < 64 {
-                let t = sc.tmp.bound_traits[i];
-                for pr in w.preds_of(t) {
-                    if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !sc.tmp.bound_traits.contains(&pr.b) {
-                        sc.tmp.bound_traits.push(pr.b);
-                    }
-                }
-                i += 1;
-            }
-            for &t in &sc.tmp.bound_traits {
-                if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
-                    sc.tmp.extras.push(t);
-                }
-            }
-            let traits = if !has_alias && sc.tmp.extras.is_empty() {
-                std::borrow::Cow::Borrowed(base_scope)
-            } else {
-                let mut v = Vec::with_capacity(base_scope.len() + sc.tmp.extras.len());
-                v.extend_from_slice(base_scope);
-                v.extend_from_slice(&sc.tmp.extras);
-                // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes
-                // `q.foo()` `Foo::foo`), through aliases of aliases.
-                if has_alias {
-                    let mut i = 0;
-                    while i < v.len() && v.len() < 4096 {
-                        let t = v[i];
-                        if w.kind(t) == dk::TRAIT_ALIAS {
-                            for pr in w.preds_of(t) {
-                                if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !v.contains(&pr.b) {
-                                    v.push(pr.b);
+                let out = if !has_alias && sc.tmp.extras.is_empty() {
+                    std::borrow::Cow::Borrowed(base_scope)
+                } else {
+                    let mut v = Vec::with_capacity(base_scope.len() + sc.tmp.extras.len());
+                    v.extend_from_slice(base_scope);
+                    v.extend_from_slice(&sc.tmp.extras);
+                    // A trait alias in scope brings the traits it names (`use inner::Bar` with `trait Bar = Foo;` makes
+                    // `q.foo()` `Foo::foo`), through aliases of aliases.
+                    if has_alias {
+                        let mut i = 0;
+                        while i < v.len() && v.len() < 4096 {
+                            let t = v[i];
+                            if w.kind(t) == dk::TRAIT_ALIAS {
+                                for pr in w.preds_of(t) {
+                                    if pr.kind == ppk::TRAIT && pr.tags & ppk::TAG_SUPER != 0 && !v.contains(&pr.b) {
+                                        v.push(pr.b);
+                                    }
                                 }
                             }
+                            i += 1;
                         }
-                        i += 1;
+                    }
+                    v.sort_unstable();
+                    v.dedup();
+                    std::borrow::Cow::Owned(v)
+                };
+                if sibling_only {
+                    last_tr_key = (m, imp);
+                    match &out {
+                        std::borrow::Cow::Borrowed(_) => {
+                            last_tr_borrowed = true;
+                            last_tr_owned = None;
+                        }
+                        std::borrow::Cow::Owned(v) => {
+                            last_tr_borrowed = false;
+                            last_tr_owned = Some(v.clone());
+                        }
                     }
                 }
-                v.sort_unstable();
-                v.dedup();
-                std::borrow::Cow::Owned(v)
+                out
             };
             let kr = bk.unwrap_or(u32::MAX);
             let edition = f.crate_edition.get(kr as usize).copied().unwrap_or(2024);
@@ -329,6 +375,7 @@ impl<'w> Chk<'w> {
             deref_cache: sc.deref_cache,
             proj_cache: sc.proj_cache,
             trait_eval_cache: sc.trait_eval_cache,
+            infer_ty0: sc.infer_ty0,
             errs: sc.errs,
             scratch_tmp: sc.tmp,
         }
@@ -380,6 +427,7 @@ impl<'w> Chk<'w> {
             deref_cache: self.deref_cache,
             proj_cache: self.proj_cache,
             trait_eval_cache: self.trait_eval_cache,
+            infer_ty0: self.infer_ty0,
             errs: self.errs,
             tmp: self.scratch_tmp,
         };
@@ -700,5 +748,17 @@ mod tests {
         assert_eq!(reuse_tb[0].bm, fresh_tb[0].bm);
         assert_eq!(reuse_tb[0].ret, fresh_tb[0].ret);
         assert_eq!(reuse_tb[0].errors, fresh_tb[0].errors);
+
+        // `infer_ty0` persists across waves on the same solver and self-validates cleanly when paired with a fresh solver.
+        let (_, sc2) = chk2.into_parts();
+        assert!(!sc2.infer_ty0.is_empty());
+        let mut chk3 = Chk::new_with_scratch(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_clean], sc2);
+        let t0 = chk3.vty_cached(0, 0);
+        assert_eq!(chk3.s.tcx.as_infer(t0), Some((0, 0)));
+        assert_eq!(chk3.vty_cached(0, 0), t0);
+        chk3.run();
+        let (swap_tb, swap_v) = chk3.typed_with_verdicts(false);
+        assert_eq!(swap_v, fresh_v);
+        assert_eq!(swap_tb[0].ty, fresh_tb[0].ty);
     }
 }

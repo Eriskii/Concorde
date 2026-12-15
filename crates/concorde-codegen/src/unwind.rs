@@ -17,8 +17,6 @@
 //! function's end). Every call is covered, those without a landing pad by an entry with none (the personality then
 //! continues unwinding: `_Unwind_Resume` itself is such a call).
 
-use std::sync::Mutex;
-
 use concorde_cpu::shared_pool;
 
 use crate::cpu::par_chunks;
@@ -112,17 +110,15 @@ const CHUNK: usize = 1 << 15;
 
 /// A piece's function starts, their landing-pad flags, and whether a landing pad comes before its first start.
 type Piece = (Vec<u32>, Vec<bool>, bool);
-/// One function's LSDA bytes and records.
-/// An LSDA's bytes, its records and the first call op whose landing pad names a block that does not exist.
-type Lsda = (Vec<u8>, Vec<[u32; 4]>, Option<u32>);
 
 /// The function starts (op indices of `Prologue`s, in order) and, per function, whether a call in it has a landing pad:
 /// pieces of the ops scanned in parallel, then joined in order.
 pub(crate) fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
     let pieces = ops.len().div_ceil(CHUNK);
-    let out: Vec<Mutex<Piece>> = (0..pieces).map(|_| Mutex::default()).collect();
+    let mut out: Vec<Piece> = (0..pieces).map(|_| (Vec::new(), Vec::new(), false)).collect();
+    let out_base = out.as_mut_ptr() as usize;
     par_chunks(shared_pool(), pieces, 1, &|lo, hi| {
-        for (c, slot) in out.iter().enumerate().take(hi).skip(lo) {
+        for c in lo..hi {
             let (mut st, mut fl, mut lead) = (Vec::new(), Vec::new(), false);
             let first = c * CHUNK;
             for (i, op) in ops[first..(first + CHUNK).min(ops.len())].iter().enumerate() {
@@ -136,12 +132,14 @@ pub(crate) fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
                     }
                 }
             }
-            *slot.lock().unwrap() = (st, fl, lead);
+            // SAFETY: chunk index `c` is uniquely owned by this worker.
+            unsafe { *(out_base as *mut Piece).add(c) = (st, fl, lead) };
         }
     });
-    let (mut starts, mut lsda) = (Vec::new(), Vec::<bool>::new());
-    for p in out {
-        let (st, fl, lead) = p.into_inner().unwrap();
+    let total_f: usize = out.iter().map(|p| p.0.len()).sum();
+    let mut starts = Vec::with_capacity(total_f);
+    let mut lsda = Vec::with_capacity(total_f);
+    for (st, fl, lead) in out {
         if lead && let Some(l) = lsda.last_mut() {
             *l = true;
         }
@@ -151,11 +149,22 @@ pub(crate) fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
     (starts, lsda)
 }
 
-/// The LSDA of the function of ops `s..e`, at offset 0 (record positions relative to it). Its last call site ends at op
-/// `end`, where the function ends in the image (the next function the image keeps, `strip.rs`).
-fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32, may_be_far: bool) -> Lsda {
-    // Call sites: (first op, landing pad word of `Op::b`).
-    let mut sites: Vec<(u32, u32)> = Vec::new();
+/// Appends the LSDA of the function of ops `s..e` into `lsda` and its code-offset records (relative to `lsda`'s start
+/// before this call, shifted by `rel_base`) into `recs`, returning the first call op whose landing pad names a block
+/// that does not exist (if any). Reuses `sites` across functions in a chunk to avoid per-function heap churn.
+#[allow(clippy::too_many_arguments)]
+fn push_lsda_of(
+    ops: &[Op],
+    blocks: &[u32],
+    s: u32,
+    e: u32,
+    end: u32,
+    may_be_far: bool,
+    sites: &mut Vec<(u32, u32)>,
+    lsda: &mut Vec<u8>,
+    recs: &mut Vec<[u32; 4]>,
+) -> Option<u32> {
+    sites.clear();
     let mut bound = 0u64;
     for i in s..e {
         let op = &ops[i as usize];
@@ -168,9 +177,8 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32, may_be_far: boo
     let w = bits.div_ceil(7).max(1) as usize;
     let catch = sites.iter().any(|x| x.1 & LPAD_CATCH != 0);
     let bad = sites.iter().find(|x| x.1 & !LPAD_CATCH != 0 && (x.1 & !LPAD_CATCH) as usize > blocks.len()).map(|x| x.0);
-    let mut lsda = vec![0xFF, 0xFF, 0x01];
-    let mut recs = Vec::with_capacity(3 * sites.len());
-    uleb(&mut lsda, (sites.len() * (3 * w + 1)) as u64);
+    lsda.extend_from_slice(&[0xFF, 0xFF, 0x01]);
+    uleb(lsda, (sites.len() * (3 * w + 1)) as u64);
     for (k, &(op0, v)) in sites.iter().enumerate() {
         let end = sites.get(k + 1).map_or(end, |x| x.0);
         let pos = lsda.len();
@@ -190,7 +198,7 @@ fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32, end: u32, may_be_far: boo
     if catch {
         lsda.extend_from_slice(&[0x01, 0x00]);
     }
-    (lsda, recs, bad)
+    bad
 }
 
 /// Builds the tables for `m` (which has a personality: `pers_at`, the data offset of the pointer to it), for the functions
@@ -255,28 +263,87 @@ pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Func
         info_len += 8 + 8 * cnt;
     }
 
-    // The LSDAs, after the info: built in parallel, then laid out in order.
-    let built: Vec<Mutex<Lsda>> = lsda_funcs.iter().map(|_| Mutex::default()).collect();
-    par_chunks(shared_pool(), lsda_funcs.len(), 64, &|lo, hi| {
-        for (slot, &fi) in built[lo..hi].iter().zip(&lsda_funcs[lo..hi]) {
-            *slot.lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi), kept_end[fi], may_be_far);
-        }
-    });
-    let mut lsda = Vec::new();
-    let mut lsda_at = Vec::with_capacity(lsda_funcs.len());
-    let mut recs = Vec::new();
+    // The LSDAs, after the info: built lock-free in chunks of 256 functions in parallel, then copied directly into `b`
+    // and `recs` (avoiding per-function `Mutex`es, per-function `Vec` churn, and an intermediate `lsda` buffer).
+    #[derive(Default)]
+    struct LsdaChunk {
+        bytes: Vec<u8>,
+        recs: Vec<[u32; 4]>,
+        rel_at: Vec<u32>,
+        bad_pad: Option<u32>,
+    }
+    const LSDA_CHUNK: usize = 256;
+    let n_chunks = lsda_funcs.len().div_ceil(LSDA_CHUNK);
+    let mut chunks: Vec<LsdaChunk> = (0..n_chunks).map(|_| LsdaChunk::default()).collect();
+    if n_chunks > 0 {
+        let chunks_base = chunks.as_mut_ptr() as usize;
+        par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            let mut sites = Vec::with_capacity(16);
+            for c in lo_c..hi_c {
+                let f_lo = c * LSDA_CHUNK;
+                let f_hi = (f_lo + LSDA_CHUNK).min(lsda_funcs.len());
+                let cnt = f_hi - f_lo;
+                let mut bytes = Vec::with_capacity(cnt * 24);
+                let mut recs = Vec::with_capacity(cnt * 6);
+                let mut rel_at = Vec::with_capacity(cnt);
+                let mut bad_pad = None;
+                for &fi in &lsda_funcs[f_lo..f_hi] {
+                    rel_at.push(bytes.len() as u32);
+                    let bad =
+                        push_lsda_of(ops, blocks, starts[fi], end_of(fi), kept_end[fi], may_be_far, &mut sites, &mut bytes, &mut recs);
+                    bad_pad = bad_pad.or(bad);
+                }
+                // SAFETY: chunk index `c` is uniquely owned by this worker.
+                unsafe {
+                    *(chunks_base as *mut LsdaChunk).add(c) = LsdaChunk { bytes, recs, rel_at, bad_pad };
+                }
+            }
+        });
+    }
+    let mut byte_bases = Vec::with_capacity(n_chunks);
+    let mut rec_bases = Vec::with_capacity(n_chunks);
+    let mut total_lsda = 0usize;
+    let mut total_lsda_recs = 0usize;
     let mut bad_pad = None;
-    for x in built {
-        let (bytes, rs, bad) = x.into_inner().unwrap();
-        bad_pad = bad_pad.or(bad);
-        let at = lsda.len() as u32;
-        lsda_at.push(at);
-        recs.extend(rs.into_iter().map(|r| [base + info_len + at + r[0], r[1], r[2], r[3]]));
-        lsda.extend_from_slice(&bytes);
+    for ch in &chunks {
+        bad_pad = bad_pad.or(ch.bad_pad);
+        byte_bases.push(total_lsda);
+        rec_bases.push(total_lsda_recs);
+        total_lsda += ch.bytes.len();
+        total_lsda_recs += ch.recs.len();
     }
 
-    let mut b = Vec::with_capacity(info_len as usize + lsda.len());
-    let mut patches = Vec::new();
+    let mut b = Vec::with_capacity(info_len as usize + total_lsda);
+    let mut patches = Vec::with_capacity(1 + lsda_funcs.len());
+    let mut recs = Vec::with_capacity(total_lsda_recs + n_pages + 1 + lsda_funcs.len() + ents.len());
+    if total_lsda_recs > 0 {
+        recs.resize(total_lsda_recs, [0; 4]);
+        let recs_base = recs.as_mut_ptr() as usize;
+        if n_chunks >= 4 {
+            par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+                for c in lo_c..hi_c {
+                    let ch = &chunks[c];
+                    let shift = base + info_len + byte_bases[c] as u32;
+                    let rb = rec_bases[c];
+                    // SAFETY: `[rb..rb + ch.recs.len())` is disjoint across chunks.
+                    unsafe {
+                        let dst = (recs_base as *mut [u32; 4]).add(rb);
+                        for (j, &r) in ch.recs.iter().enumerate() {
+                            *dst.add(j) = [shift + r[0], r[1], r[2], r[3]];
+                        }
+                    }
+                }
+            });
+        } else {
+            for (c, ch) in chunks.iter().enumerate() {
+                let shift = base + info_len + byte_bases[c] as u32;
+                let rb = rec_bases[c];
+                for (j, &r) in ch.recs.iter().enumerate() {
+                    recs[rb + j] = [shift + r[0], r[1], r[2], r[3]];
+                }
+            }
+        }
+    }
     let put = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
     let abs = |recs: &mut Vec<[u32; 4]>, b: &mut Vec<u8>, op: u32| {
         recs.push([base + b.len() as u32, R_ABS, op, 0]);
@@ -299,10 +366,15 @@ pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Func
     abs(&mut recs, &mut b, n);
     put(&mut b, 0);
     put(&mut b, lsda_index_off + 8 * lsda_before);
-    for (k, &fi) in lsda_funcs.iter().enumerate() {
-        abs(&mut recs, &mut b, starts[fi]);
-        patches.push([b.len() as u32, 4, LF_RO_OFF as u32, base + info_len + lsda_at[k]]);
-        put(&mut b, 0);
+    for (c, ch) in chunks.iter().enumerate() {
+        let f_lo = c * LSDA_CHUNK;
+        let b_base = base + info_len + byte_bases[c] as u32;
+        for (j, &rel) in ch.rel_at.iter().enumerate() {
+            let fi = lsda_funcs[f_lo + j];
+            abs(&mut recs, &mut b, starts[fi]);
+            patches.push([b.len() as u32, 4, LF_RO_OFF as u32, b_base + rel]);
+            put(&mut b, 0);
+        }
     }
     for p in 0..n_pages {
         let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
@@ -315,7 +387,33 @@ pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Func
         }
     }
     assert_eq!(b.len() as u32, info_len);
-    b.extend_from_slice(&lsda);
+    if total_lsda > 0 {
+        let tail_start = b.len();
+        b.resize(tail_start + total_lsda, 0);
+        if n_chunks >= 4 && total_lsda >= (256 << 10) {
+            let dst_base = b.as_mut_ptr() as usize;
+            par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+                for c in lo_c..hi_c {
+                    let ch = &chunks[c];
+                    if !ch.bytes.is_empty() {
+                        // SAFETY: `[tail_start + byte_bases[c]..]` is disjoint across chunks.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                ch.bytes.as_ptr(),
+                                (dst_base as *mut u8).add(tail_start + byte_bases[c]),
+                                ch.bytes.len(),
+                            );
+                        }
+                    }
+                }
+            });
+        } else {
+            for (c, ch) in chunks.iter().enumerate() {
+                let off = tail_start + byte_bases[c];
+                b[off..off + ch.bytes.len()].copy_from_slice(&ch.bytes);
+            }
+        }
+    }
     Plan { bytes: b, info_len, patches, recs, bad_pad }
 }
 

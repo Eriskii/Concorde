@@ -74,9 +74,9 @@ pub fn params_owner(b: &Body, n: u32) -> Option<u32> {
 /// The number of parameters `params_owner` `owner` moves into its coroutine (they are its first captures).
 pub fn param_count(b: &Body, owner: u32) -> usize {
     if owner == 0 {
-        b.first_of(0, k::PARAMS).map_or(0, |ps| b.kids(ps).len())
+        b.first_of(0, k::PARAMS).map_or(0, |ps| b.children(ps).filter(|&c| b.kind[c as usize] != k::ATTR).count())
     } else {
-        b.kids(owner).into_iter().filter(|&c| b.kind[c as usize] == k::PARAM).count()
+        b.children(owner).filter(|&c| b.kind[c as usize] == k::PARAM).count()
     }
 }
 
@@ -163,7 +163,7 @@ impl Chk<'_> {
         let Some(info) = info else {
             return self.unsupported(bi, "yield outside a coroutine");
         };
-        match b.kids(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME) {
+        match b.children(n).find(|&c| !matches!(b.kind[c as usize], k::ATTR | k::LIFETIME)) {
             Some(v) => {
                 let gv = self.g(bi, v);
                 let vt = self.ty[gv as usize];
@@ -193,7 +193,7 @@ impl Chk<'_> {
         if into_fut == u32::MAX || output == u32::MAX {
             return self.unsupported(bi, "await without IntoFuture / Future");
         }
-        let Some(&e) = b.kids(n).first() else { return self.unsupported(bi, "await shape") };
+        let Some(e) = b.first_kid(n) else { return self.unsupported(bi, "await shape") };
         let et = self.ty[self.g(bi, e) as usize];
         let fut = self.fresh();
         let a = self.mk_alias(into_fut, &[et]);

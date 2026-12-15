@@ -220,6 +220,7 @@ impl Graph {
                 path: c.path,
                 size: c.size,
                 offset,
+                priority: 0,
                 st,
             });
             progress = true;

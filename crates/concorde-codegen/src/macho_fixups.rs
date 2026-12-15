@@ -5,8 +5,33 @@
 //! Image layout: `[ m.data | __thread_vars (24 B per TLV) | __thread_data | __thread_bss (zeros) ]`, each part
 //! 16-aligned. Chain format `DYLD_CHAINED_PTR_64`, stride 4, one chain per 16 KiB page, sorted by offset.
 
+use crate::cpu::par_chunks;
 use crate::ir::{ModuleBuf, Reloc, RelocTarget};
 use crate::strip::{Funcs, tlv_ranges};
+
+/// Copies `src` into `dst` (same length), parallelizing in 1 MiB chunks on `shared_pool()` when `>= 2 MiB`.
+pub(crate) fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    const PAR_MIN: usize = 2 << 20;
+    const CHUNK: usize = 1 << 20;
+    if src.len() >= PAR_MIN {
+        let src_base = src.as_ptr() as usize;
+        let dst_base = dst.as_mut_ptr() as usize;
+        let len_all = src.len();
+        par_chunks(concorde_cpu::shared_pool(), len_all.div_ceil(CHUNK), 1, &|lo, hi| {
+            let s = src_base as *const u8;
+            let d = dst_base as *mut u8;
+            for k in lo..hi {
+                let at = k * CHUNK;
+                let len = (len_all - at).min(CHUNK);
+                // SAFETY: disjoint 1 MiB slices within `src` and `dst`.
+                unsafe { std::ptr::copy_nonoverlapping(s.add(at), d.add(at), len) };
+            }
+        });
+    } else if !src.is_empty() {
+        dst.copy_from_slice(src);
+    }
+}
 
 pub const PAGE: u32 = 0x4000;
 pub const TLV_DESC: u32 = 24;
@@ -70,8 +95,8 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
     let tbss_size = align16(m.tbss_len);
     let total = tbss_off + tbss_size;
     let mut bytes = vec![0u8; total as usize];
-    bytes[..m.data.len()].copy_from_slice(&m.data);
-    bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()].copy_from_slice(&m.tdata);
+    par_copy_bytes(&mut bytes[..m.data.len()], &m.data);
+    par_copy_bytes(&mut bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()], &m.tdata);
     // Prune rebase relocations inside dead-stripped data items and dead-stripped TLVs when `funcs` carries liveness.
     let items = &m.data_items;
     let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
@@ -111,13 +136,40 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
     };
     // (offset, is_rebase, index)
     // The template's pointers are rebases like the data image's (index past `m.relocs`).
-    let all: Vec<Reloc> = m
-        .relocs
-        .iter()
-        .copied()
-        .filter(|r| !item_dead(r.at) && !vfe_pruned(r))
-        .chain(m.tdata_relocs.iter().filter(|r| !tlv_dead(r.at)).map(|r| Reloc { at: tdata_off + r.at, ..*r }))
-        .collect();
+    let m_relocs = m.relocs.as_slice();
+    let mut all: Vec<Reloc> = if m_relocs.len() >= 16_384 && (prune_items || !vfe_dead.is_empty()) {
+        const RELOC_CHUNK: usize = 4096;
+        let n_chunks = m_relocs.len().div_ceil(RELOC_CHUNK);
+        let mut chunks: Vec<Vec<Reloc>> = (0..n_chunks).map(|_| Vec::new()).collect();
+        let chunks_base = chunks.as_mut_ptr() as usize;
+        par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            for c in lo_c..hi_c {
+                let lo = c * RELOC_CHUNK;
+                let hi = (lo + RELOC_CHUNK).min(m_relocs.len());
+                let mut local = Vec::with_capacity(hi - lo);
+                for &r in &m_relocs[lo..hi] {
+                    if !item_dead(r.at) && !vfe_pruned(&r) {
+                        local.push(r);
+                    }
+                }
+                // SAFETY: chunk index `c` is uniquely owned by this worker.
+                unsafe { *(chunks_base as *mut Vec<Reloc>).add(c) = local };
+            }
+        });
+        let kept_n: usize = chunks.iter().map(Vec::len).sum();
+        let mut v = Vec::with_capacity(kept_n + m.tdata_relocs.len());
+        for ch in chunks {
+            v.extend(ch);
+        }
+        v
+    } else {
+        m_relocs.iter().copied().filter(|r| !item_dead(r.at) && !vfe_pruned(r)).collect()
+    };
+    for r in &m.tdata_relocs {
+        if !tlv_dead(r.at) {
+            all.push(Reloc { at: tdata_off + r.at, ..*r });
+        }
+    }
     let mut fx: Vec<(u32, bool, usize)> = Vec::with_capacity(all.len() + m.tlvs.len());
     fx.extend(all.iter().enumerate().map(|(i, r)| (r.at, true, i)));
     fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));

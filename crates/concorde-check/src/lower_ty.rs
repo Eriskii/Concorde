@@ -64,6 +64,12 @@ impl Chk<'_> {
     /// Arguments of an ADT or alias `def` from explicit ones; missing ones take their default, else a fresh variable.
     pub fn complete_args(&mut self, def: u32, given: &[Option<u32>], infer_missing: bool) -> Vec<u32> {
         let n = self.w.gen_total[def as usize] as usize;
+        if n == 0 {
+            return Vec::new();
+        }
+        if given.is_empty() && infer_missing {
+            return self.fresh_args(def);
+        }
         let mut args: Vec<u32> = Vec::with_capacity(n);
         for i in 0..n {
             let is_const = self.is_const_arg(def, i);
@@ -125,15 +131,30 @@ impl Chk<'_> {
                 self.mk(tk::SLICE, t, 0)
             }
             k::TY_TUPLE => {
-                let es: Vec<u32> =
-                    b.children(n).collect::<Vec<_>>().into_iter().map(|c| self.lower_ty(bi, c)).collect();
-                self.tuple(&es)
+                let mut stack = [0u32; 8];
+                let mut heap = Vec::new();
+                let mut len = 0usize;
+                for c in b.children(n) {
+                    let lt = self.lower_ty(bi, c);
+                    if len < 8 {
+                        stack[len] = lt;
+                    } else {
+                        if len == 8 {
+                            heap.extend_from_slice(&stack);
+                        }
+                        heap.push(lt);
+                    }
+                    len += 1;
+                }
+                if len <= 8 { self.tuple(&stack[..len]) } else { self.tuple(&heap) }
             }
             k::TY_ARRAY => {
-                let kids: Vec<u32> = b.children(n).collect();
-                let t = self.lower_ty(bi, kids[0]);
-                let c = match kids.get(1) {
-                    Some(&l) => {
+                let mut it = b.children(n);
+                let c0 = it.next().unwrap();
+                let c1 = it.next();
+                let t = self.lower_ty(bi, c0);
+                let c = match c1 {
+                    Some(l) => {
                         let c = self.len_const(bi, l);
                         let expr = (b.kind[l as usize] == k::ARRAY_LEN).then(|| b.children(l).next()).flatten();
                         match expr {

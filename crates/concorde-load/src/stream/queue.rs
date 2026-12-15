@@ -21,13 +21,13 @@ pub struct JobQueue {
 
 /// Priority of a queued file: large files (`>= 64 KiB`, which otherwise dominate the lex/parse tail) and
 /// directory-owning hub files (`mod.rs`, `lib.rs`, which unlock child modules early) come first, largest first.
-fn job_priority(j: &Job) -> (bool, u32) {
+fn job_priority(j: &Job) -> u64 {
     let is_hub = j
         .path
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n == "mod.rs" || n == "lib.rs");
-    (is_hub || j.size >= (64 << 10), j.size)
+    (((is_hub || j.size >= (64 << 10)) as u64) << 32) | (j.size as u64)
 }
 
 impl JobQueue {
@@ -44,9 +44,13 @@ impl JobQueue {
         }
     }
 
-    pub fn push_all(&self, jobs: Vec<Job>) {
+    pub fn push_all(&self, mut jobs: Vec<Job>) {
         if jobs.is_empty() {
             return;
+        }
+        // Precompute priority outside the mutex so `start_read` / `pop_ready` do integer compares under the lock.
+        for j in &mut jobs {
+            j.priority = job_priority(j);
         }
         let n = jobs.len();
         self.to_read.lock().unwrap().extend(jobs);
@@ -67,7 +71,7 @@ impl JobQueue {
             let mut q = self.to_read.lock().unwrap();
             // LPT over the first `window` entries, prioritizing `mod.rs`/`lib.rs` hubs and large files: the placement
             // order (by file index) does not depend on the order files are read in.
-            let pick = (0..q.len().min(self.window)).max_by_key(|&i| (job_priority(&q[i]), std::cmp::Reverse(i)));
+            let pick = (0..q.len().min(self.window)).max_by_key(|&i| (q[i].priority, std::cmp::Reverse(i)));
             pick.and_then(|i| q.remove(i))
         };
         match job {
@@ -95,7 +99,7 @@ impl JobQueue {
         }
         let job = {
             let mut q = self.ready.lock().unwrap();
-            let pick = (0..q.len()).max_by_key(|&i| (job_priority(&q[i]), std::cmp::Reverse(i)));
+            let pick = (0..q.len()).max_by_key(|&i| (q[i].priority, std::cmp::Reverse(i)));
             pick.and_then(|i| q.remove(i))
         };
         if job.is_some() {

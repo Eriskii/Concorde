@@ -243,19 +243,55 @@ pub fn strip_marks(cx: &PassCx, class: &[u8]) {
 /// The positions in tokens `lo..hi` of `include!`-family names followed by `! ( "literal" )` (what `strip_pass` also
 /// finds), without marking anything. The streaming loader looks for them on a file's tokens before it is parsed.
 pub fn include_candidates(t: &Toks, known: &Known, lo: usize, hi: usize) -> Vec<u32> {
-    let incl = [known.id(K::Include), known.id(K::IncludeStr), known.id(K::IncludeBytes)];
+    let raw = [known.id(K::Include), known.id(K::IncludeStr), known.id(K::IncludeBytes)];
     let mut found = Vec::new();
-    if incl.iter().all(|&s| s == NONE) {
+    let Some(&first) = raw.iter().find(|&&s| s != NONE) else {
         return found;
-    }
+    };
+    let i0 = if raw[0] != NONE { raw[0] } else { first };
+    let i1 = if raw[1] != NONE { raw[1] } else { first };
+    let i2 = if raw[2] != NONE { raw[2] } else { first };
     let ident = TokenKind::Ident as u8;
-    for i in lo..hi {
-        if t.kind[i] == ident && incl.contains(&t.aux[i]) && t.is_punct(i + 1, b'!') && t.is_open(i + 2) {
+    let hi = hi.min(t.aux.len());
+    let mut i = lo;
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        // SAFETY: loads read `t.aux[i..i + 4]`, inside `lo..hi <= t.aux.len()`.
+        unsafe {
+            let (v0, v1, v2) = (vdupq_n_u32(i0), vdupq_n_u32(i1), vdupq_n_u32(i2));
+            let ptr = t.aux.as_ptr();
+            while i + 4 <= hi {
+                let v = vld1q_u32(ptr.add(i));
+                let m = vorrq_u32(vorrq_u32(vceqq_u32(v, v0), vceqq_u32(v, v1)), vceqq_u32(v, v2));
+                if vmaxvq_u32(m) != 0 {
+                    for idx in i..i + 4 {
+                        let a = t.aux[idx];
+                        if (a == i0 || a == i1 || a == i2)
+                            && t.kind[idx] == ident
+                            && t.is_punct(idx + 1, b'!')
+                            && t.is_open(idx + 2)
+                        {
+                            let lit = idx + 3;
+                            if t.str_value(lit).is_some() && t.close(idx + 2) == lit + 1 {
+                                found.push(idx as u32);
+                            }
+                        }
+                    }
+                }
+                i += 4;
+            }
+        }
+    }
+    while i < hi {
+        let a = t.aux[i];
+        if (a == i0 || a == i1 || a == i2) && t.kind[i] == ident && t.is_punct(i + 1, b'!') && t.is_open(i + 2) {
             let lit = i + 3;
             if t.str_value(lit).is_some() && t.close(i + 2) == lit + 1 {
                 found.push(i as u32);
             }
         }
+        i += 1;
     }
     found
 }

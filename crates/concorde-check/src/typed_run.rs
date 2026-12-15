@@ -721,12 +721,17 @@ pub fn run_typed_shared<'w>(
                 let heavy_first = w_idx < heavy_workers;
                 let ts = Instant::now();
                 let span = concorde_cpu::trace::span("check worker");
-                let mut solver = Some(Solver::new(w, shared.clone()));
+                // If `EnvLater` is already ready at worker start, build directly on its interner instead of cloning
+                // `shared` and throwing it away on chunk 0.
+                let (mut solver, mut on): (Option<Solver>, (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>)) =
+                    if let Some(Some((t, table))) = later.and_then(|l| l.get()) {
+                        (Some(Solver::with_envs(w, t.clone(), table.view())), (t, Some(table.view())))
+                    } else {
+                        (Some(Solver::new(w, shared.clone())), (shared, None))
+                    };
                 let mut scratch: Option<ChkScratch> = None;
                 let mut local: Vec<usize> = Vec::with_capacity(96);
                 *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
-                // The interner this worker's solver started from, and the env table it reads, if any.
-                let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
                 loop {
                     concorde_cpu::chaos::pause();
                     if let Some(j) = fin.try_pop() {
@@ -799,8 +804,12 @@ pub fn run_typed_shared<'w>(
                 let span = concorde_cpu::trace::span("check gpu feeder");
                 let mut solver: Option<Solver> = None;
                 let mut scratch: Option<ChkScratch> = None;
-                let mut gpu_tcx = co_check::GpuTcx::new(shared);
-                let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
+                let (mut gpu_tcx, mut on): (co_check::GpuTcx, (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>)) =
+                    if let Some(Some((t, table))) = later.and_then(|l| l.get()) {
+                        (co_check::GpuTcx::new(t), (t, Some(table.view())))
+                    } else {
+                        (co_check::GpuTcx::new(shared), (shared, None))
+                    };
                 loop {
                     concorde_cpu::chaos::pause();
                     if let Some(j) = fin.try_pop() {

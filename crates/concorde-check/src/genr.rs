@@ -25,15 +25,18 @@ impl Chk<'_> {
             for n in 0..b.len() as u32 {
                 let g = base + n;
                 let kd = b.kind[n as usize];
+                let mut c = 0u8;
                 if kd == k::E_LIT || kd == k::PAT_LIT {
-                    let c = match b.lit[n as usize] {
+                    c = match b.lit[n as usize] {
                         lit::INT if b.suffix[n as usize] == NONE => crate::infer::CLASS_INT,
                         lit::FLOAT if b.suffix[n as usize] == NONE => crate::infer::CLASS_FLOAT,
                         _ => 0,
                     };
-                    self.inf.class[g as usize] = c;
+                    if c != 0 {
+                        self.inf.class[g as usize] = c;
+                    }
                 }
-                self.ty[g as usize] = self.inf.vty(&mut self.s.tcx, g);
+                self.ty[g as usize] = self.vty_cached(g, c);
                 if is_pat_kind(kd) || kd == k::SELF_PARAM {
                     self.pexp[g as usize] = self.fresh();
                     self.bm[g as usize] = 255;
@@ -156,11 +159,11 @@ impl Chk<'_> {
     /// without a tail stays `()` or `!` (`fire_block`).
     fn loop_body_unit(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let Some(&body) = b.kid_list(n).last() else { return };
+        let Some(body) = b.last_kid(n) else { return };
         if b.kind[body as usize] != k::E_BLOCK {
             return;
         }
-        let has_tail = b.kid_list(body).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR);
+        let has_tail = b.last_kid(body).is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR);
         if has_tail {
             let gb = self.g(bi, body);
             self.tail_coerce[gb as usize] = true;
@@ -202,17 +205,18 @@ impl Chk<'_> {
             k::E_LIT => self.gen_lit(bi, n),
             // `x.use` (ergonomic_clones): the operand's type (a copy, a clone or the value moved).
             k::E_PAREN | k::E_USE => {
-                let kids = b.kid_list(n);
-                let c = tk_(self, kids[0]);
-                // `type_ascribe!(e, T)`: `e` has type `T` (rustc's `check_expr_with_hint` and `demand_eqtype`).
-                if kd == k::E_PAREN
-                    && b.fl(n) & k::F_ASCRIBE != 0
-                    && let Some(&tc) = kids.get(1)
-                {
-                    let tt = self.lower_ty(bi, tc);
-                    self.unify(t, tt);
+                if kd == k::E_PAREN && b.fl(n) & k::F_ASCRIBE != 0 {
+                    let kids = b.kid_list(n);
+                    let c = tk_(self, kids[0]);
+                    if let Some(&tc) = kids.get(1) {
+                        let tt = self.lower_ty(bi, tc);
+                        self.unify(t, tt);
+                    }
+                    self.unify(t, c)
+                } else {
+                    let c = tk_(self, b.first_kid(n).unwrap());
+                    self.unify(t, c)
                 }
-                self.unify(t, c)
             }
             k::E_PATH => {
                 let p = b.parent[n as usize];
@@ -296,10 +300,10 @@ impl Chk<'_> {
                 self.unify(lt, Self::usize_ty());
             }
             k::E_REF => {
-                let kids = b.kid_list(n);
-                let c = tk_(self, kids[0]);
+                let op = b.first_kid(n).unwrap();
+                let c = tk_(self, op);
                 if b.fl(n) & k::F_REF_RAW == 0 {
-                    self.ref_operand_expects(bi, kids[0]);
+                    self.ref_operand_expects(bi, op);
                 }
                 if b.fl(n) & k::F_REF_RAW != 0 {
                     let tt = self.mk(if b.fl(n) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }, c, 0);

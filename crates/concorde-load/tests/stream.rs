@@ -274,3 +274,46 @@ fn big_files_split_into_pieces_load_the_same() {
         assert_eq!(first_difference(&s, &u), None, "threads={threads}, unsplit");
     }
 }
+
+#[test]
+fn pooled_loader_reuses_workers_cleanly_across_loads() {
+    crash_report();
+    let root = tricky("stream_pool_reuse");
+    let lo = loader(8);
+    // 1. First load populates the worker pool; second load reuses the warm buffers.
+    let first = lo.load(user(&root, true, true)).unwrap();
+    let second = lo.load(user(&root, true, true)).unwrap();
+    assert!(first.stats.stream.is_some() && second.stats.stream.is_some());
+    assert_eq!(first_difference(&first, &second), None);
+    assert_eq!(digest(&first), digest(&second));
+
+    // 2. A smaller user-only load followed by a full std load on the same `Loader` stays bit-identical.
+    let small_a = lo.load(user(&root, false, true)).unwrap();
+    let small_b = lo.load(user(&root, false, false)).unwrap();
+    assert!(small_a.stats.stream.is_some());
+    assert_eq!(first_difference(&small_a, &small_b), None);
+
+    // 3. A fallback (mismatch) followed by a normal streaming load on the same `Loader` stays clean.
+    let fb = scratch("stream_pool_fallback");
+    write(
+        &fb,
+        "main.rs",
+        "struct S;\nimpl S {\n    #[cfg(any())]\n    fn dead() { include!(\"dead.rs\"); }\n}\nfn main() {}\n",
+    );
+    write(&fb, "dead.rs", "fn dead_included() {}\n");
+    let fell_back = lo.load(user(&fb, false, true)).unwrap();
+    assert!(fell_back.stats.stream.is_none());
+    let third = lo.load(user(&root, true, true)).unwrap();
+    assert!(third.stats.stream.is_some());
+    assert_eq!(first_difference(&first, &third), None);
+    assert_eq!(digest(&first), digest(&third));
+
+    // 4. Concurrent loads on the same `Loader` both succeed and match bit-for-bit.
+    let (c1, c2) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| lo.load(user(&root, false, true)).unwrap());
+        let h2 = s.spawn(|| lo.load(user(&root, false, true)).unwrap());
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    assert_eq!(first_difference(&small_b, &c1), None);
+    assert_eq!(first_difference(&small_b, &c2), None);
+}

@@ -52,6 +52,8 @@ pub struct Job {
     pub path: PathBuf,
     pub size: u32,
     pub offset: u32,
+    /// Precomputed scheduling priority for [`super::queue::JobQueue`] (hub/large flag in bit 32, size in low 32).
+    pub priority: u64,
     /// The directory state and module path declarations in the file are resolved with.
     pub st: Arc<FileState>,
 }

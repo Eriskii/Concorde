@@ -190,17 +190,28 @@ impl CfgSet {
 
     /// Entries as the textual `key` / `key=value` forms, in insertion order.
     pub fn to_strings(&self) -> Vec<String> {
-        self.ents
-            .iter()
-            .map(|&e| {
-                let (k, v) = self.parts(e);
-                let k = String::from_utf8_lossy(k);
-                match v {
-                    Some(v) => format!("{k}={}", String::from_utf8_lossy(v)),
-                    None => k.into_owned(),
+        let mut out = Vec::with_capacity(self.ents.len());
+        for &e in &self.ents {
+            let (k, v) = self.parts(e);
+            match (std::str::from_utf8(k), v) {
+                (Ok(ks), None) => out.push(ks.to_owned()),
+                (Ok(ks), Some(vb)) => match std::str::from_utf8(vb) {
+                    Ok(vs) => {
+                        let mut s = String::with_capacity(ks.len() + 1 + vs.len());
+                        s.push_str(ks);
+                        s.push('=');
+                        s.push_str(vs);
+                        out.push(s);
+                    }
+                    Err(_) => out.push(format!("{ks}={}", String::from_utf8_lossy(vb))),
+                },
+                (Err(_), None) => out.push(String::from_utf8_lossy(k).into_owned()),
+                (Err(_), Some(vb)) => {
+                    out.push(format!("{}={}", String::from_utf8_lossy(k), String::from_utf8_lossy(vb)));
                 }
-            })
-            .collect()
+            }
+        }
+        out
     }
 
     /// The cfgs every crate has: the target's.
@@ -214,6 +225,20 @@ impl CfgSet {
             s
         })
         .clone()
+    }
+
+    /// The target cfgs plus `DEBUG_CFG`.
+    fn target_debug() -> Self {
+        static BASE_DEBUG: std::sync::OnceLock<CfgSet> = std::sync::OnceLock::new();
+        BASE_DEBUG
+            .get_or_init(|| {
+                let mut s = Self::target();
+                for c in DEBUG_CFG {
+                    s.insert_str(c);
+                }
+                s
+            })
+            .clone()
     }
 
     /// The cfgs a std-graph crate is compiled with: the target's, its features and its build-script cfgs.
@@ -236,15 +261,17 @@ impl CfgSet {
             for c in TARGET_CFG.iter().filter(|&&c| c != "panic=unwind") {
                 s.insert_str(c);
             }
+            if debug {
+                for c in DEBUG_CFG {
+                    s.insert_str(c);
+                }
+            }
             s
+        } else if debug {
+            Self::target_debug()
         } else {
             Self::target()
         };
-        if debug {
-            for c in DEBUG_CFG {
-                s.insert_str(c);
-            }
-        }
         for f in features {
             s.insert(b"feature", Some(f.as_bytes()));
         }

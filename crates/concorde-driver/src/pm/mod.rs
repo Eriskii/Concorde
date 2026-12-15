@@ -265,6 +265,23 @@ fn pm_overflow_checks(graph: &Graph, pms: &[usize]) -> bool {
     }
 }
 
+/// Whether `CONCORDE_PM_DEBUG=1` explicitly requests unoptimized/overflow-checked proc-macro host builds.
+fn pm_debug_enabled() -> bool {
+    std::env::var_os("CONCORDE_PM_DEBUG").is_some_and(|v| v == "1")
+}
+
+/// Configures a non-shared (standalone) proc-macro host for fast execution (`OptPolicy::O2`, no overflow checks or
+/// debug assertions; local symbols stripped via `is_pm_host`) unless `pm_debug` is true (`CONCORDE_PM_DEBUG=1`).
+fn configure_standalone_host(host: &mut Cfg, pm_debug: bool) {
+    if !pm_debug {
+        host.opt_mode = concorde_lower::opt_mode::O2;
+        host.optimize = true;
+        host.overflow_checks = false;
+        host.debug_assertions = false;
+        host.ub_checks = false;
+    }
+}
+
 /// A macro host's sources, written to a scratch directory of the build's own: the server and a root that links the
 /// proc-macro crates `pms` of `graph` (`alias(j)` each) and serves their macros; with the host's build settings (the
 /// executable in the directory; `decls`: where its front sends the macro list). Returns the directory, the root and
@@ -292,6 +309,8 @@ fn host_sources(
         debug_assertions: false,
         ub_checks: false,
         overflow_checks: pm_overflow_checks(graph, pms),
+        optimize: cfg.optimize,
+        opt_mode: cfg.opt_mode,
         // A function of the host's crates that fails to compile becomes a stub that traps if called (as std's do):
         // a macro that reaches one stops the host, and the build fails naming the macro; one it never calls does not
         // keep the macros that work from running (the number is reported).
@@ -315,6 +334,7 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
     let t = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     let (scratch, _, mut host_cfg) = host_sources(cfg, graph, pms, Some(tx))?;
+    configure_standalone_host(&mut host_cfg, pm_debug_enabled());
     let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     // The host's files as its panic locations name them: under `concorde_pm_host/` (as a shared world's host,
     // `share.rs`), not the scratch directory, whose name changes from run to run (with it the host's executable).
@@ -481,5 +501,30 @@ mod tests {
             user: vec![(alias(0), 0), (alias(1), 1)],
         };
         assert!(used(&cyc, true).unwrap_err().contains("cyclic proc-macro dependency"));
+    }
+
+    #[test]
+    fn configure_standalone_host_enables_o2_and_honors_debug_override() {
+        let mut host = Cfg {
+            pm_host: true,
+            overflow_checks: true,
+            debug_assertions: true,
+            ub_checks: true,
+            opt_mode: concorde_lower::opt_mode::DEFAULT,
+            optimize: false,
+            ..Default::default()
+        };
+        configure_standalone_host(&mut host, true);
+        assert_eq!(host.opt_mode, concorde_lower::opt_mode::DEFAULT);
+        assert!(host.overflow_checks);
+        assert!(host.debug_assertions);
+        assert!(!host.optimize);
+
+        configure_standalone_host(&mut host, false);
+        assert_eq!(host.opt_mode, concorde_lower::opt_mode::O2);
+        assert!(host.optimize);
+        assert!(!host.overflow_checks);
+        assert!(!host.debug_assertions);
+        assert!(!host.ub_checks);
     }
 }

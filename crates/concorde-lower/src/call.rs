@@ -283,12 +283,16 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.trait_info_of(def, &args, &argn, ret)? {
                 return Ok(v);
             }
+            let seg = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG).copied();
+            if let Some(v) = self.try_fast_string_fmt(def, &args, &argn, ret, seg, rdst)? {
+                return Ok(v);
+            }
             let mut vals = self.eval_args(&argn)?;
             if let Some(sig) = self.splat_sig(def, &args)? {
                 self.splat_args(sig, &mut vals, true)?;
             }
             // rustc's `fn_span` of a method call starts at the method name.
-            if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
+            if let Some(seg) = seg {
                 self.site = seg;
             }
             return self.final_call(def, args, vals, ret, rdst);
@@ -329,6 +333,9 @@ impl Fx<'_, '_, '_> {
                     && self.cx.f.paths.get(e[1] as usize).is_some_and(|p| p.ends_with("intrinsics::write_box_via_move"))
                 {
                     return self.write_box_via_move(&rest);
+                }
+                if let Some(v) = self.try_fast_string_fmt(e[1], &args, &rest, ret, None, rdst)? {
+                    return Ok(v);
                 }
                 let mut vals = self.eval_args(&rest)?;
                 if let Some(sig) = self.splat_sig(e[1], &args)? {

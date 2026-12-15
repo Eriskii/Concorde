@@ -143,7 +143,7 @@ impl Expander {
         let roots: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
         // Big arguments first: the longest jobs then do not start last.
         let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
+        order.sort_unstable_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
         let next = AtomicUsize::new(0);
         let defer = self.opts.defer_bodies;
         {
@@ -458,10 +458,11 @@ impl Expander {
             return;
         }
         debug_assert_eq!(self.toks.len(), base);
+        let pool = self.pool;
         let cols = Cols::spare(&mut self.toks, end - base);
         const COPY_BLOCK: usize = 16;
         let n_blocks = copies.len().div_ceil(COPY_BLOCK);
-        self.par_each(n_blocks, copies.len(), |blk| {
+        Self::par_each_on(pool, n_blocks, copies.len(), |blk| {
             let lo_j = blk * COPY_BLOCK;
             let hi_j = (lo_j + COPY_BLOCK).min(copies.len());
             for &(w, i) in &copies[lo_j..hi_j] {
@@ -476,11 +477,19 @@ impl Expander {
                     cols.hi.slice_mut(to, to + n).copy_from_slice(&t.hi[from..from + n]);
                     cols.aux.slice_mut(to, to + n).copy_from_slice(&t.aux[from..from + n]);
                     let ctx = cols.ctx.slice_mut(to, to + n);
-                    if real.is_empty() || lanes[w].prov_spec.is_empty() {
+                    // Wave-0 (`Parent::Root`) outputs were expanded directly with their real `ctx_base` and real
+                    // arguments, so they never carry provisional `PROV` contexts.
+                    if real.is_empty() || lanes[w].prov_spec.is_empty() || matches!(s.parent, Parent::Root) {
                         ctx.copy_from_slice(&t.ctx[from..from + n]);
                     } else {
+                        let lane_real = &real[w];
                         for (d, &c) in ctx.iter_mut().zip(&t.ctx[from..from + n]) {
-                            *d = map(real, c);
+                            *d = if c & PROV != 0 {
+                                debug_assert_eq!((c >> W_SHIFT & 0x7F) as usize, w);
+                                lane_real[(c & LOCAL) as usize]
+                            } else {
+                                c
+                            };
                         }
                     }
                 }

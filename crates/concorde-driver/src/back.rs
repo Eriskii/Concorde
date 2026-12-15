@@ -69,7 +69,8 @@ pub(crate) fn back(
     let user = user_crate(&dump)?;
     let lib_ids = lib_crates(&world.ld, &cr.libs);
     let user_files = user_files(&world.ld);
-    let lib_krates = lib_krates(cfg, cr, user, &lib_ids);
+    let standalone_pm_no_ovf = cfg.pm_host && host.is_none_or(|h| !h.lowering) && !cfg.overflow_checks;
+    let lib_krates = lib_krates(cfg, cr, user, &lib_ids, standalone_pm_no_ovf);
     // Libraries outside Cargo's registry fail the build on type errors like the user crate; registry crates are
     // counted like std (docs/TYPES.md, rule 514).
     let own_libs: Vec<u32> = cr

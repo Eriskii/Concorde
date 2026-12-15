@@ -19,7 +19,7 @@
 //! the effects are applied in call order, so the tokens, contexts, symbols and source come out byte-identical to the
 //! serial order.
 
-use super::jobs::{Planned, RuleJob};
+use super::jobs::{Planned, RuleJob, SyncSlotPtr};
 use super::outs::Out;
 use super::*;
 use crate::builtins::{self, BuiltinPlan, Call};
@@ -42,6 +42,7 @@ struct BodyCall {
     call: Call,
     entry: u32,
     attr: u32,
+    has_docs: bool,
 }
 
 /// Contexts a builtin call takes (see `builtins::expand_builtin`): one for those that emit through `Emit`, none for
@@ -87,8 +88,6 @@ enum Found {
     Call(BodyCall),
 }
 
-type Std<T> = std::sync::Mutex<Vec<T>>;
-
 /// Macro nodes per unit of work of the resolution, and what one counts for in `Expander::par`'s threshold.
 const RESOLVE_BLOCK: usize = 64;
 const PAR_PER_BLOCK: usize = 16;
@@ -110,7 +109,7 @@ impl Expander {
                 && let Some((attr, m, args, entry)) = self.pm_body_attr(node as usize)
             {
                 let call = Call { node, args, path_tok: args.0 as u32 };
-                return Found::Call(BodyCall { node, m, call, entry, attr });
+                return Found::Call(BodyCall { node, m, call, entry, attr, has_docs: false });
             }
             let p = self.arena.parent[node as usize];
             if p != NONE && self.pm_in_held(p, &pm.body_targets) {
@@ -132,7 +131,10 @@ impl Expander {
                 if whole_stmt { crate::parse::ENTRY_STMTS } else { crate::parse::ENTRY_EXPR }
             }
         };
-        Found::Call(BodyCall { node, m, call, entry, attr: NONE })
+        let has_docs = self.macros[m as usize].builtin == 0
+            && !self.pm_is(m)
+            && self.has_docs(call.args.0, call.args.1);
+        Found::Call(BodyCall { node, m, call, entry, attr: NONE, has_docs })
     }
 
     /// Expands the macro invocations `nodes` (found in parsed bodies): one unit each, parsed with the entry of its
@@ -161,13 +163,21 @@ impl Expander {
                 }
             }
         } else {
-            // Resolved on the pool (nothing is written), then taken in node order.
-            let found: Vec<Std<Found>> = (0..nodes.len().div_ceil(RESOLVE_BLOCK)).map(|_| Default::default()).collect();
-            self.par_each(found.len(), found.len() * PAR_PER_BLOCK, |b| {
-                let block = &nodes[b * RESOLVE_BLOCK..((b + 1) * RESOLVE_BLOCK).min(nodes.len())];
-                *found[b].lock().unwrap() = block.iter().map(|&node| self.found(node)).collect();
+            // Resolved on the pool into disjoint slots (zero mutexes), then taken in node order.
+            let n = nodes.len();
+            let mut found: Vec<Found> = (0..n).map(|_| Found::Skip).collect();
+            let slot_ptr = SyncSlotPtr::new(found.as_mut_ptr());
+            let n_blocks = n.div_ceil(RESOLVE_BLOCK);
+            self.par_each(n_blocks, n_blocks * PAR_PER_BLOCK, |b| {
+                let lo_i = b * RESOLVE_BLOCK;
+                let hi_i = (lo_i + RESOLVE_BLOCK).min(n);
+                for idx in lo_i..hi_i {
+                    let f = self.found(nodes[idx]);
+                    // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `found`.
+                    unsafe { slot_ptr.write(idx, f) };
+                }
             });
-            for (node, f) in nodes.into_iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
+            for (node, f) in nodes.into_iter().zip(found) {
                 match f {
                     Found::Skip => {}
                     Found::Later => self.body_pending.push(node),
@@ -176,9 +186,9 @@ impl Expander {
             }
         }
         // Doc comments in `macro_rules!` arguments as `#[doc = ..]` attributes (`docs_as_attrs`), copied before the
-        // outputs (`lo..`, parsed below).
+        // outputs (`lo..`, parsed below). `has_docs` was computed in parallel during `found`.
         for c in calls.iter_mut() {
-            if self.has_docs(c.call.args.0, c.call.args.1) {
+            if c.has_docs {
                 let mut call = c.call;
                 self.docs_as_attrs(c.m, &mut call);
                 c.call = call;
@@ -362,7 +372,7 @@ impl Expander {
                 msg: format!("parse error in expansion: {} (token {})", e.message, e.token + lo as u32),
             });
         }
-        let base = self.append_parsed(parsed.arena.seg(), lo as u32, NONE);
+        let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), lo as u32, NONE);
         let first_exp = self.expansions.len();
         self.exp_of.reserve(jobs.len());
         self.expansions.reserve(jobs.len());
@@ -371,9 +381,9 @@ impl Expander {
             self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });
             self.exp_of.insert(node, idx);
         }
-        // The roots are the nodes the parser gave no parent (see `materialize_bodies`).
+        // The roots are the nodes the parser gave no parent (collected during `append_parsed_roots`).
         let mut piece = super::body::Piece::default();
-        for i in self.roots_from(base) {
+        for i in roots {
             let i = i as usize;
             let j = piece.of(&starts, self.arena.tok_lo[i]);
             self.arena.parent[i] = jobs[j].0;
@@ -450,33 +460,34 @@ impl Expander {
         // The builtins in the same pool job, blocks of them claimed as workers go (small blocks: a `format_args!`
         // takes microseconds to plan, and blocks of 64 kept an item round's few hundred builtins on four threads).
         const BLOCK: usize = 8;
-        let slots: Vec<std::sync::Mutex<Vec<CallPlan>>> =
-            (0..built.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
+        let n_blocks = built.len().div_ceil(BLOCK);
+        let mut built_plans: Vec<Option<CallPlan>> = (0..built.len()).map(|_| None).collect();
+        let slot_ptr = SyncSlotPtr::new(built_plans.as_mut_ptr());
         let claim = AtomicUsize::new(0);
         let work = || {
             loop {
                 let b = claim.fetch_add(1, Ordering::Relaxed);
-                if b >= slots.len() {
+                if b >= n_blocks {
                     break;
                 }
-                let out: Vec<CallPlan> = built[b * BLOCK..((b + 1) * BLOCK).min(built.len())]
-                    .iter()
-                    .map(|&i| {
-                        let c = &calls[i];
-                        let mut p = Box::new(BuiltinPlan::new(bases[i]));
-                        let r = builtins::plan_builtin(self, c.m, self.macros[c.m as usize].builtin, &c.call, &mut p);
-                        CallPlan::Builtin(p, r)
-                    })
-                    .collect();
-                *slots[b].lock().unwrap() = out;
+                let lo_k = b * BLOCK;
+                let hi_k = (lo_k + BLOCK).min(built.len());
+                for k in lo_k..hi_k {
+                    let i = built[k];
+                    let c = &calls[i];
+                    let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                    let r = builtins::plan_builtin(self, c.m, self.macros[c.m as usize].builtin, &c.call, &mut p);
+                    // SAFETY: block `b` exclusively owns `lo_k..hi_k` in `built_plans`.
+                    unsafe { slot_ptr.write(k, Some(CallPlan::Builtin(p, r))) };
+                }
             }
         };
         let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
         for (p, i) in self.plan_jobs_and(&jobs, false, built.len(), &work).into_iter().zip(which) {
             plans[i] = Some(CallPlan::Rules(p));
         }
-        for (p, &i) in slots.into_iter().flat_map(|m| m.into_inner().unwrap()).zip(&built) {
-            plans[i] = Some(p);
+        for (p, &i) in built_plans.into_iter().zip(&built) {
+            plans[i] = p;
         }
         (plans, bases)
     }
@@ -485,6 +496,9 @@ impl Expander {
     /// (contexts, symbols, source, tokens), but planned on the pool first and their outputs written together; an
     /// output record each is pushed to `outs`.
     pub(super) fn builtins_planned(&mut self, calls: &[(u32, u32, Call)], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        if calls.is_empty() {
+            return;
+        }
         // Plans for context bases predicted from the calls before (as `plan_calls` does).
         let mut next = self.hyg.ctx.len() as u32;
         let mut bases = Vec::with_capacity(calls.len());
@@ -495,23 +509,23 @@ impl Expander {
         self.syms.prepare(&self.src);
         // Blocks of 64 kept round 0's builtins on four threads (0.5 ms each).
         const BLOCK: usize = 8;
-        let slots: Vec<std::sync::Mutex<Vec<Option<CallPlan>>>> =
-            (0..calls.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
-        self.par_each(slots.len(), calls.len(), |b| {
-            let out = (b * BLOCK..((b + 1) * BLOCK).min(calls.len()))
-                .map(|i| {
-                    let (_, m, call) = calls[i];
-                    let id = self.macros[m as usize].builtin;
-                    (!builtins::is_item(id)).then(|| {
-                        let mut p = Box::new(BuiltinPlan::new(bases[i]));
-                        let r = builtins::plan_builtin(self, m, id, &call, &mut p);
-                        CallPlan::Builtin(p, r)
-                    })
-                })
-                .collect();
-            *slots[b].lock().unwrap() = out;
+        let n_blocks = calls.len().div_ceil(BLOCK);
+        let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
+        let slot_ptr = SyncSlotPtr::new(plans.as_mut_ptr());
+        self.par_each(n_blocks, calls.len(), |b| {
+            let lo_i = b * BLOCK;
+            let hi_i = (lo_i + BLOCK).min(calls.len());
+            for i in lo_i..hi_i {
+                let (_, m, call) = calls[i];
+                let id = self.macros[m as usize].builtin;
+                if !builtins::is_item(id) {
+                    let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                    let r = builtins::plan_builtin(self, m, id, &call, &mut p);
+                    // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `plans`.
+                    unsafe { slot_ptr.write(i, Some(CallPlan::Builtin(p, r))) };
+                }
+            }
         });
-        let plans = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
         let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(calls.len());
         let mut end = self.toks.len();
         for (&(node, m, call), plan) in calls.iter().zip(plans) {

@@ -165,14 +165,25 @@ impl Expander {
     /// Links the parse of staged bodies into the arena: the roots of piece `i` go under leaf `order[i]`; parse
     /// errors become diagnostics on the leaf.
     pub fn attach_bodies(&mut self, st: &StagedBodies, parsed: &crate::parse::Parsed) {
-        let base = self.append_parsed(parsed.arena.seg(), st.lo as u32, NONE);
-        self.link_bodies(st, base, &parsed.errors);
+        let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), st.lo as u32, NONE);
+        self.link_bodies_with_roots(st, base, &parsed.errors, roots);
     }
 
     /// The rest of `attach_bodies` for nodes appended to the arena from `base` on (global token indices, roots without
     /// a parent) by some other means: `errors` (relative to `st.lo`) become diagnostics, the roots go under their
     /// leaves, and the new nodes are scanned.
     pub fn link_bodies(&mut self, st: &StagedBodies, base: usize, errors: &[crate::parse::SynError]) {
+        let roots = self.roots_from(base);
+        self.link_bodies_with_roots(st, base, errors, roots);
+    }
+
+    fn link_bodies_with_roots(
+        &mut self,
+        st: &StagedBodies,
+        base: usize,
+        errors: &[crate::parse::SynError],
+        roots: Vec<u32>,
+    ) {
         let lo = st.lo;
         for e in errors {
             let node = st.order.get(e.file).copied().unwrap_or(NONE);
@@ -188,7 +199,7 @@ impl Expander {
         let mut piece = Piece::default();
         // One entry per staged leaf at most: reserved at once rather than grown (and rehashed) as the roots come.
         self.body_root.reserve(st.order.len());
-        for i in self.roots_from(base) {
+        for i in roots {
             let j = piece.of(&st.starts, self.arena.tok_lo[i as usize]);
             self.arena.parent[i as usize] = st.order[j];
             self.body_root.entry(st.order[j]).or_insert(i);

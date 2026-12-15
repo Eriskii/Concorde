@@ -437,6 +437,10 @@ fn measure_op_at(
     if op_i.code == OP_COPYN || op_i.code == OP_MEMCPY || id == tables::NO_STENCIL {
         return (id, w, false, false, 0);
     }
+    let drw = tables::direct_reg_words(&op_i, id);
+    if drw != tables::NO_DIRECT {
+        return (id, drw, false, false, 0);
+    }
     let skip = idx > 0 && !is_bit(bh, idx) && tab.can_forward(&ops[idx - 1], &op_i, id);
     let mov_d = tab.fill_d_mov(&op_i);
     let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)

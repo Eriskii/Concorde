@@ -388,11 +388,14 @@ pub(crate) fn user_files(ld: &concorde_load::Loaded) -> Vec<std::path::PathBuf> 
 }
 
 /// Crates lowering counts as user crates (`concorde_lower::Env::libs`): user crate first, then loaded libraries.
+/// When `disable_lib_ovf` is true (non-shared proc-macro host built without overflow checks), library crates inside
+/// the host also lower without overflow checks so `Logos`/`syn`/`quote`/`bevy_reflect_derive` run at `-O2` speed.
 pub(crate) fn lib_krates(
     cfg: &Cfg,
     cr: &Crates<'_>,
     user: u32,
     lib_ids: &[Option<u32>],
+    disable_lib_ovf: bool,
 ) -> std::sync::Arc<[concorde_lower::inst::LibKrate]> {
     let user_entry = concorde_lower::inst::LibKrate {
         krate: user,
@@ -407,7 +410,7 @@ pub(crate) fn lib_krates(
             krate: (*id)?,
             file: m.given.clone(),
             root: m.root.clone(),
-            overflow_checks: m.overflow_checks,
+            overflow_checks: if disable_lib_ovf { false } else { m.overflow_checks },
             disambiguator: crate::libs::disambiguator(&m.name, &m.metadata),
             optimize: cfg.optimize,
         })

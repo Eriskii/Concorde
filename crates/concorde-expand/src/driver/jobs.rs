@@ -12,12 +12,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
 #[derive(Clone, Copy)]
-struct SyncSlotPtr<T>(*mut T);
+pub(super) struct SyncSlotPtr<T>(*mut T);
 // SAFETY: each worker writes strictly disjoint indices of the backing allocation.
 unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
 impl<T> SyncSlotPtr<T> {
     #[inline]
-    unsafe fn write(&self, i: usize, v: T) {
+    pub(super) fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    #[inline]
+    pub(super) unsafe fn write(&self, i: usize, v: T) {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { *self.0.add(i) = v };
     }
@@ -98,11 +103,11 @@ impl Expander {
     ) -> Vec<Planned> {
         let n = jobs.len();
         let mut slots: Vec<Option<Planned>> = (0..n).map(|_| None).collect();
-        let slot_ptr = SyncSlotPtr(slots.as_mut_ptr());
+        let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
         let next = AtomicUsize::new(0);
         // Big arguments first: the longest jobs then do not start last.
         let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
+        order.sort_unstable_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
         let (prog, toks, src) = (&self.prog, &self.toks, &self.src);
         let work = |_id: usize| {
             with_worker_scratch(|scr| {

@@ -843,10 +843,12 @@ fn aligned_and_in_reach(slot: u32, kind_1_4: u8) -> bool {
 /// Conservative exact subset of `concorde_codegen::cpu::tables::Tables::can_forward` on integer/pointer ops.
 #[inline]
 fn exact_can_forward(prev: &Op, curr: &Op) -> bool {
-    if matches!(
-        curr.code,
-        OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_STORE | OP_STORE_IDX | OP_ATOMIC_STORE | OP_ARG
-    ) {
+    if (prev.flags & FLAG_REG_ONLY_D) != 0
+        || matches!(
+            curr.code,
+            OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_STORE | OP_STORE_IDX | OP_ATOMIC_STORE | OP_ARG
+        )
+    {
         return false;
     }
     let cons = gpr_cons_a_kind(curr);
@@ -856,6 +858,9 @@ fn exact_can_forward(prev: &Op, curr: &Op) -> bool {
 /// Conservative exact subset of `Tables::forward_b_mov` on integer/pointer ops.
 #[inline]
 fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
+    if (prev.flags & FLAG_REG_ONLY_D) != 0 {
+        return false;
+    }
     let (cons_b, field) = gpr_cons_b_kind(curr);
     field == 2
         && cons_b != 0
@@ -869,7 +874,7 @@ fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
 /// ptr `d`, `3` = `OP_LOAD_IDX` ptr `a`).
 #[inline]
 fn exact_can_forward_x9(prev: &Op, curr: &Op) -> u8 {
-    if gpr_fwd_prod_kind(prev) != 4 {
+    if (prev.flags & FLAG_REG_ONLY_D) != 0 || gpr_fwd_prod_kind(prev) != 4 {
         return 0;
     }
     if curr.code == OP_LOAD && prev.d == curr.a && aligned_and_in_reach(curr.a, 4) {

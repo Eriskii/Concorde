@@ -89,14 +89,23 @@ impl Expander {
     /// `resolve_call` of the nodes of `calls` that `take` takes (`None` for the others), on the pool for many.
     fn resolve_calls(&self, calls: &[u32], take: &(dyn Fn(u32) -> bool + Sync)) -> Vec<Option<u32>> {
         const BLOCK: usize = 64;
-        let blocks: Vec<std::sync::Mutex<Vec<Option<u32>>>> =
-            (0..calls.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
-        self.par_each(blocks.len(), calls.len() / 16, |b| {
-            let block = &calls[b * BLOCK..((b + 1) * BLOCK).min(calls.len())];
-            *blocks[b].lock().unwrap() =
-                block.iter().map(|&n| take(n).then(|| self.resolve_call(n)).flatten()).collect();
+        let n = calls.len();
+        let mut out: Vec<Option<u32>> = vec![None; n];
+        let slot_ptr = super::jobs::SyncSlotPtr::new(out.as_mut_ptr());
+        let n_blocks = n.div_ceil(BLOCK);
+        self.par_each(n_blocks, n / 16, |b| {
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(n);
+            for i in lo..hi {
+                let node = calls[i];
+                if take(node) {
+                    let r = self.resolve_call(node);
+                    // SAFETY: block `b` exclusively owns `lo..hi` in `out`.
+                    unsafe { slot_ptr.write(i, r) };
+                }
+            }
         });
-        blocks.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+        out
     }
 
     /// Expands one invocation on the CPU, appending its output tokens. With `ctx_base` the hygiene contexts were
@@ -320,24 +329,61 @@ impl Expander {
         let derives = std::mem::take(&mut self.derive_pending);
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
         // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
-        // round's outputs, so no copy sits in the range parsed below. Compute each live call's `Call` metadata once.
+        // round's outputs, so no copy sits in the range parsed below. Compute each live call's metadata, `has_docs`
+        // flag, and (when no attribute macros will mutate `dead` first) resolved macro id in one parallel pass.
         let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
+        let no_attrs = self.attr_pending.is_empty();
+        let pre_held = if no_attrs { self.pm_held_items() } else { Default::default() };
+        if no_attrs {
+            self.prescan_uses();
+        }
+        let n_calls = calls.len();
+        let mut call_meta: Vec<Option<Call>> = vec![None; n_calls];
+        let mut call_docs: Vec<bool> = vec![false; n_calls];
+        let mut pre_resolved: Vec<Option<u32>> = if no_attrs { vec![None; n_calls] } else { vec![] };
+        if n_calls > 0 {
+            const PREP_BLOCK: usize = 64;
+            let meta_ptr = super::jobs::SyncSlotPtr::new(call_meta.as_mut_ptr());
+            let docs_ptr = super::jobs::SyncSlotPtr::new(call_docs.as_mut_ptr());
+            let res_ptr = super::jobs::SyncSlotPtr::new(pre_resolved.as_mut_ptr());
+            let n_blocks = n_calls.div_ceil(PREP_BLOCK);
+            self.par_each(n_blocks, n_calls / 4, |b| {
+                let lo = b * PREP_BLOCK;
+                let hi = (lo + PREP_BLOCK).min(n_calls);
+                for idx in lo..hi {
+                    let node = calls[idx];
+                    if self.dead[node as usize] != 0 {
+                        continue;
+                    }
+                    if let Some(call) = self.call_of(node) {
+                        // SAFETY: block `b` exclusively owns `lo..hi`.
+                        unsafe { meta_ptr.write(idx, Some(call)) };
+                        let skip_docs = held_from != u16::MAX && self.crate_of(node) >= held_from;
+                        if !skip_docs && self.has_docs(call.args.0, call.args.1) {
+                            // SAFETY: block `b` exclusively owns `lo..hi`.
+                            unsafe { docs_ptr.write(idx, true) };
+                        }
+                    }
+                    if no_attrs && !self.pm_in_held(node, &pre_held) {
+                        let m = self.resolve_call(node);
+                        // SAFETY: block `b` exclusively owns `lo..hi` and `pre_resolved.len() == n_calls`.
+                        unsafe { res_ptr.write(idx, m) };
+                    }
+                }
+            });
+        }
         let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
-        let mut call_meta: Vec<Option<Call>> = Vec::with_capacity(calls.len());
-        for &node in &calls {
-            if self.dead[node as usize] != 0 {
-                call_meta.push(None);
+        for (idx, &node) in calls.iter().enumerate() {
+            if !call_docs[idx] {
                 continue;
             }
-            let Some(call) = self.call_of(node) else {
-                call_meta.push(None);
-                continue;
+            let Some(call) = call_meta[idx] else { continue };
+            let m = if no_attrs && !self.pm_in_held(node, &pre_held) {
+                pre_resolved[idx]
+            } else {
+                self.resolve_call(node)
             };
-            call_meta.push(Some(call));
-            if (held_from != u16::MAX && self.crate_of(node) >= held_from) || !self.has_docs(call.args.0, call.args.1) {
-                continue;
-            }
-            let Some(m) = self.resolve_call(node) else { continue };
+            let Some(m) = m else { continue };
             let mut c = call;
             self.docs_as_attrs(m, &mut c);
             if c.args != call.args {
@@ -358,11 +404,14 @@ impl Expander {
         // Proc macros (`crate::procmacro`) go last: a round expands them only when nothing else is left (so their
         // order does not depend on when the host comes up). Nothing inside an item an attribute macro will consume
         // expands before it.
-        let held = self.pm_held_items();
+        let held = if no_attrs { pre_held } else { self.pm_held_items() };
         let span = trace::span("expand: resolve calls");
-        // Resolved on the pool (nothing is written), then taken in order.
-        self.prescan_uses();
-        let resolved = self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held));
+        let resolved = if no_attrs {
+            pre_resolved
+        } else {
+            self.prescan_uses();
+            self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held))
+        };
         for ((node, m), meta) in calls.into_iter().zip(resolved).zip(call_meta) {
             if self.dead[node as usize] != 0 {
                 continue;

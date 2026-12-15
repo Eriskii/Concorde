@@ -4,20 +4,21 @@
 //! Events are applied serially in node order, so the result is the one a single pass would give.
 
 use super::defs::MacroDecl;
+use super::jobs::SyncSlotPtr;
 use super::*;
 use crate::arena::{Seg, k};
 use crate::cfg::CfgCx;
 use crate::program::Program;
 use concorde_cpu::RawSlice;
-use std::sync::Mutex;
 
 /// Nodes per chunk of the parallel passes.
 const CHUNK: usize = 8192;
 /// Fewer chunks than this are scanned on the calling thread.
 const PAR_CHUNKS: usize = 4;
 
-/// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, and classified events for one chunk.
-type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>);
+/// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, classified events, and `EXTERN_CRATE`/`USE_TREE`
+/// candidates for one chunk.
+type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>, Vec<u32>);
 
 #[derive(Clone, Copy)]
 enum Ev {
@@ -97,6 +98,95 @@ impl Expander {
         base
     }
 
+    /// Appends `seg` (parsed from a token slice starting at global token `tok_base`) to the arena and returns
+    /// `(first node index, root nodes where seg.parent == NONE)`, avoiding a second pass over `arena.parent` in
+    /// `roots_from`. Roots get `root_parent`.
+    pub(crate) fn append_parsed_roots(&mut self, seg: Seg<'_>, tok_base: u32, root_parent: u32) -> (usize, Vec<u32>) {
+        let base = self.arena.len();
+        let n = seg.len();
+        if n < 2 * CHUNK {
+            let mut roots = vec![];
+            for (idx, &p) in seg.parent.iter().enumerate() {
+                if p == NONE {
+                    roots.push((base + idx) as u32);
+                }
+            }
+            self.arena.append(seg, tok_base, root_parent);
+            return (base, roots);
+        }
+        let a = &mut self.arena;
+        a.head.reserve(n);
+        a.parent.reserve(n);
+        a.size.reserve(n);
+        a.tok_lo.reserve(n);
+        a.tok_hi.reserve(n);
+        a.payload.reserve(n);
+        // SAFETY: capacity was reserved; chunks write disjoint ranges of the spare capacity.
+        let (head, parent, size, tok_lo, tok_hi, payload) = unsafe {
+            (
+                RawSlice::new(a.head.as_mut_ptr().add(base), n),
+                RawSlice::new(a.parent.as_mut_ptr().add(base), n),
+                RawSlice::new(a.size.as_mut_ptr().add(base), n),
+                RawSlice::new(a.tok_lo.as_mut_ptr().add(base), n),
+                RawSlice::new(a.tok_hi.as_mut_ptr().add(base), n),
+                RawSlice::new(a.payload.as_mut_ptr().add(base), n),
+            )
+        };
+        let n_chunks = n.div_ceil(CHUNK);
+        let mut chunk_roots: Vec<Vec<u32>> = vec![vec![]; n_chunks];
+        let root_ptr = SyncSlotPtr::new(chunk_roots.as_mut_ptr());
+        self.pool.for_each_claimed(n_chunks, 0, |c| {
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(n);
+            let base32 = base as u32;
+            let mut local_roots = vec![];
+            // SAFETY: chunk `lo..hi` of each destination column and slot `c` of `chunk_roots` belong to this worker.
+            unsafe {
+                head.slice_mut(lo, hi).copy_from_slice(&seg.head[lo..hi]);
+                size.slice_mut(lo, hi).copy_from_slice(&seg.size[lo..hi]);
+                for (d, &s) in tok_lo.slice_mut(lo, hi).iter_mut().zip(&seg.tok_lo[lo..hi]) {
+                    *d = s.wrapping_add(tok_base);
+                }
+                for (d, &s) in tok_hi.slice_mut(lo, hi).iter_mut().zip(&seg.tok_hi[lo..hi]) {
+                    *d = s.wrapping_add(tok_base);
+                }
+                for (off, (d, &p)) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]).enumerate() {
+                    if p == NONE {
+                        *d = root_parent;
+                        local_roots.push((base + lo + off) as u32);
+                    } else {
+                        *d = p.wrapping_add(base32);
+                    }
+                }
+                let dp = payload.slice_mut(lo, hi);
+                if tok_base == 0 {
+                    dp.copy_from_slice(&seg.payload[lo..hi]);
+                } else {
+                    for ((&h, &pl), d) in seg.head[lo..hi].iter().zip(&seg.payload[lo..hi]).zip(dp.iter_mut()) {
+                        *d = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(tok_base) } else { pl };
+                    }
+                }
+                root_ptr.write(c, local_roots);
+            }
+        });
+        let a = &mut self.arena;
+        // SAFETY: every node of `base..base + n` was written.
+        unsafe {
+            a.head.set_len(base + n);
+            a.parent.set_len(base + n);
+            a.size.set_len(base + n);
+            a.tok_lo.set_len(base + n);
+            a.tok_hi.set_len(base + n);
+            a.payload.set_len(base + n);
+        }
+        let total_roots: usize = chunk_roots.iter().map(Vec::len).sum();
+        let mut roots = Vec::with_capacity(total_roots);
+        for r in chunk_roots {
+            roots.extend(r);
+        }
+        (base, roots)
+    }
+
     /// Applies `#[cfg]` to and scans the node ranges (whole subtrees), then, repeatedly, the files that `mod name;`
     /// declarations in them linked.
     pub(crate) fn kill_scan(&mut self, ranges: Vec<(usize, usize)>) {
@@ -114,16 +204,25 @@ impl Expander {
                 }
             }
             let n = chunks.len();
-            // Fused cfg + classify pass: one memory sweep over the arena chunks. Any events whose nodes (or derive
-            // attributes) are killed by this wave's `#[cfg]` results are filtered after `self.dead` is updated.
-            let results: Vec<Mutex<ScanResult>> = (0..n).map(|_| Mutex::new(Default::default())).collect();
-            self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
-                *results[c].lock().unwrap() = self.scan_chunk(chunks[c].0, chunks[c].1);
-            });
+            // Fused cfg + classify + use-prescan pass: one memory sweep over the arena chunks. Any events whose nodes
+            // (or derive attributes) are killed by this wave's `#[cfg]` results are filtered after `self.dead` updates.
+            let collect_uses = !linked_wave && ranges.len() == 1;
+            let results: Vec<ScanResult> = if n < PAR_CHUNKS {
+                chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses)).collect()
+            } else {
+                let mut out: Vec<ScanResult> = (0..n).map(|_| Default::default()).collect();
+                let slot_ptr = SyncSlotPtr::new(out.as_mut_ptr());
+                self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
+                    let r = self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses);
+                    // SAFETY: chunk `c` is claimed once and exclusively owns `out[c]`.
+                    unsafe { slot_ptr.write(c, r) };
+                });
+                out
+            };
             let mut any_kills = false;
             let mut evs: Vec<(u32, Ev)> = vec![];
-            for m in results {
-                let (ks, ds, es) = m.into_inner().unwrap();
+            let mut uses: Vec<u32> = vec![];
+            for (ks, ds, es, us) in results {
                 if !ks.is_empty() {
                     any_kills = true;
                     // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
@@ -136,6 +235,13 @@ impl Expander {
                 }
                 self.diags.extend(ds);
                 evs.extend(es);
+                if collect_uses {
+                    uses.extend(us);
+                }
+            }
+            if collect_uses {
+                let (lo, hi) = ranges[0];
+                self.record_scanned_uses(lo, hi, uses);
             }
             if linked_wave {
                 self.note_linked_uses(&ranges);
@@ -185,15 +291,23 @@ impl Expander {
     /// Compiles the definitions, on the pool if there are enough of them.
     fn compile_decls(&self, decls: &[&MacroDecl]) -> Vec<Result<Program, crate::compile::CompileError>> {
         let n = decls.len();
-        let slots: Vec<Mutex<Option<Result<Program, crate::compile::CompileError>>>> =
-            (0..n).map(|_| Mutex::new(None)).collect();
-        self.pool.for_each_claimed(n, 24, |j| *slots[j].lock().unwrap() = Some(self.compile_decl(decls[j])));
-        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+        if n < 24 {
+            return decls.iter().map(|d| self.compile_decl(d)).collect();
+        }
+        let mut slots: Vec<Option<Result<Program, crate::compile::CompileError>>> = (0..n).map(|_| None).collect();
+        let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
+        self.pool.for_each_claimed(n, 24, |j| {
+            let r = self.compile_decl(decls[j]);
+            // SAFETY: index `j` is claimed once and exclusively owns `slots[j]`.
+            unsafe { slot_ptr.write(j, Some(r)) };
+        });
+        slots.into_iter().map(Option::unwrap).collect()
     }
 
-    /// Fused `#[cfg]` evaluation and node classification over `lo..hi`, in node order.
-    fn scan_chunk(&self, lo: usize, hi: usize) -> ScanResult {
-        let (mut kills, mut diags, mut evs) = (vec![], vec![], vec![]);
+    /// Fused `#[cfg]` evaluation, node classification, and optional `EXTERN_CRATE`/`USE_TREE` collection over `lo..hi`,
+    /// in node order.
+    fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool) -> ScanResult {
+        let (mut kills, mut diags, mut evs, mut uses) = (vec![], vec![], vec![], vec![]);
         let a = &self.arena;
         // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[i]` on the ~2% of nodes with interesting
         // kinds, avoiding a second cache-line fetch on the ~98% of expression/path/type nodes.
@@ -276,10 +390,15 @@ impl Expander {
                         evs.push((i as u32, Ev::Invis));
                     }
                 }
+                k::EXTERN_CRATE | super::scope::USE_TREE => {
+                    if collect_uses {
+                        uses.push((lo + off) as u32);
+                    }
+                }
                 _ => {}
             }
         }
-        (kills, diags, evs)
+        (kills, diags, evs, uses)
     }
 
     /// Whether token `t` is the `doc` of a doc comment written as an attribute (`desugar_docs`: its span is the

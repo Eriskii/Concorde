@@ -12,6 +12,145 @@ struct Op {
 };
 
 constant uint NO_STENCIL = 0xFFFFu;
+constant uint NO_DIRECT = 0xFFu;
+
+// Register-cache slot `k in 1..=7` -> ARM64 GPR number: `1..=3 -> x12..x14` (intra-block caller-saved scratch),
+// `4..=7 -> x19..x22` (whole-function callee-saved).
+inline uint cache_reg(uint k) {
+    return (k <= 3u) ? (11u + k) : (15u + k);
+}
+
+// Direct register-patched ARM64 instruction count (`0`, `1`, or `3` words, else `NO_DIRECT`) when all operands of
+// `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x14` / `x19..x22`) and any output is
+// register-only (`FLAG_REG_ONLY_D = 0x1000`). Twin: `direct_reg_words` in `cpu/tables.rs`.
+inline uint direct_reg_words(Op op, uint id) {
+    if (id == NO_STENCIL) return NO_DIRECT;
+    uint flags = uint(op.flags);
+    uint ca = (flags >> 3u) & 7u;
+    if (ca == 0u) return NO_DIRECT;
+    uint cb = (flags >> 6u) & 7u;
+    uint fd = (flags >> 9u) & 7u;
+    bool reg_only = (flags & 0x1000u) != 0u;
+    uint ty = uint(op.ty);
+    switch (uint(op.code)) {
+        case OP_COPY:
+            if (fd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+                return (ca == fd) ? 0u : 1u;
+            }
+            return NO_DIRECT;
+        case OP_ADD: case OP_SUB: case OP_MUL:
+        case OP_AND: case OP_OR: case OP_XOR:
+        case OP_SHL: case OP_LSHR: case OP_ASHR:
+            return (cb != 0u && fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u)) ? 1u : NO_DIRECT;
+        case OP_ADDI: case OP_SUBI:
+            return (fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u) ? 1u : NO_DIRECT;
+        case OP_SHLI: case OP_LSHRI: case OP_ASHRI: {
+            uint width = (ty == 3u || ty == 7u) ? 64u : 32u;
+            return (fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < width) ? 1u : NO_DIRECT;
+        }
+        case OP_LOAD:
+            if (fd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+                uint s = (ty == 7u) ? 3u : ty;
+                return ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) ? 1u : NO_DIRECT;
+            }
+            return NO_DIRECT;
+        case OP_STORE:
+            if (cb != 0u && (ty <= 3u || ty == 7u)) {
+                uint s = (ty == 7u) ? 3u : ty;
+                return ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) ? 1u : NO_DIRECT;
+            }
+            return NO_DIRECT;
+        case OP_LOAD_IDX:
+            if (cb != 0u && fd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+                uint s = (ty == 7u) ? 3u : ty;
+                uint sub = flags & 7u;
+                return (sub == 0u || sub == s) ? 1u : NO_DIRECT;
+            }
+            return NO_DIRECT;
+        case OP_PTRIDX:
+            return (cb != 0u && fd != 0u && reg_only && ty == 3u && (flags & 7u) <= 4u) ? 1u : NO_DIRECT;
+        case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
+        case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE: {
+            bool is_signed = uint(op.code) >= OP_JMP_SLT;
+            bool ty_ok = is_signed ? (ty == 2u || ty == 3u) : (ty <= 3u || ty == 7u);
+            uint sub = flags & 7u;
+            return (ty_ok && ((sub == 0u && cb != 0u) || (sub == 1u && op.b < 4096u))) ? 3u : NO_DIRECT;
+        }
+        default:
+            return NO_DIRECT;
+    }
+}
+
+// Encodes word 0 of a direct-reg op (sole word for `drw == 1`, or leading `cmp` for `drw == 3` `OP_JMP_*`).
+// Twin: `direct_reg_word0` in `cpu/tables.rs`.
+inline uint direct_reg_word0(Op op) {
+    uint flags = uint(op.flags);
+    uint ra = cache_reg((flags >> 3u) & 7u);
+    uint rb = cache_reg((flags >> 6u) & 7u);
+    uint rd = cache_reg((flags >> 9u) & 7u);
+    bool wide = (op.ty == 3u || op.ty == 7u);
+    uint sf = wide ? (1u << 31u) : 0u;
+    switch (uint(op.code)) {
+        case OP_COPY:  return (wide ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u) | rd;
+        case OP_ADD:   return 0x0B000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_SUB:   return 0x4B000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_MUL:   return 0x1B007C00u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_AND:   return 0x0A000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_OR:    return 0x2A000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_XOR:   return 0x4A000000u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_SHL:   return 0x1AC02000u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_LSHR:  return 0x1AC02400u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_ASHR:  return 0x1AC02800u | sf | (rb << 16u) | (ra << 5u) | rd;
+        case OP_ADDI:  return 0x11000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
+        case OP_SUBI:  return 0x51000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
+        case OP_SHLI: {
+            uint width = wide ? 64u : 32u;
+            uint immr = (width - op.b) & (width - 1u);
+            uint imms = width - 1u - op.b;
+            return (wide ? 0xD3400000u : 0x53000000u) | (immr << 16u) | (imms << 10u) | (ra << 5u) | rd;
+        }
+        case OP_LSHRI: {
+            uint imms = wide ? 63u : 31u;
+            return (wide ? 0xD3400000u : 0x53000000u) | (op.b << 16u) | (imms << 10u) | (ra << 5u) | rd;
+        }
+        case OP_ASHRI: {
+            uint imms = wide ? 63u : 31u;
+            return (wide ? 0x93400000u : 0x13000000u) | (op.b << 16u) | (imms << 10u) | (ra << 5u) | rd;
+        }
+        case OP_LOAD: {
+            uint s = (op.ty == 7u) ? 3u : uint(op.ty);
+            return 0x39400000u | (s << 30u) | ((op.b >> s) << 10u) | (ra << 5u) | rd;
+        }
+        case OP_STORE: {
+            uint s = (op.ty == 7u) ? 3u : uint(op.ty);
+            return 0x39000000u | (s << 30u) | ((op.b >> s) << 10u) | (rb << 5u) | ra;
+        }
+        case OP_LOAD_IDX: {
+            uint s = (op.ty == 7u) ? 3u : uint(op.ty);
+            uint scaled = ((flags & 7u) != 0u) ? 1u : 0u;
+            return 0x38606800u | (s << 30u) | (rb << 16u) | (scaled << 12u) | (ra << 5u) | rd;
+        }
+        case OP_PTRIDX:
+            return 0x8B000000u | (rb << 16u) | ((flags & 7u) << 10u) | (ra << 5u) | rd;
+        case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
+        case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE:
+            return ((flags & 7u) == 0u)
+                ? (0x6B00001Fu | sf | (rb << 16u) | (ra << 5u))
+                : (0x7100001Fu | sf | (op.b << 10u) | (ra << 5u));
+        default:
+            return 0u;
+    }
+}
+
+// Inverted `b.<cond> .+8` word for direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_jmp_bcond`).
+inline uint direct_reg_jmp_bcond(uchar code) {
+    uint inv = (code == OP_JMP_EQ) ? 1u
+             : (code == OP_JMP_NE) ? 0u
+             : (code == OP_JMP_ULT) ? 2u
+             : (code == OP_JMP_ULE) ? 8u
+             : (code == OP_JMP_SLT) ? 10u : 12u;
+    return 0x54000040u | inv;
+}
 
 inline uint blob_lut(device const uint* blob, uint idx) {
     uint v = blob[blob[2] + (idx >> 1)];
@@ -91,7 +230,8 @@ inline uint op_prod_kind(device const uint* blob, Op op) {
     }
     if (op.code == OP_COPYN || op.code == OP_MEMCPY) return 0u;
     uint id = stencil_id(blob, op);
-    return (id == NO_STENCIL) ? 0u : ((blob[blob[3] + 2u * id + 1u] >> 16) & 7u);
+    if (id == NO_STENCIL || direct_reg_words(op, id) != NO_DIRECT) return 0u;
+    return (blob[blob[3] + 2u * id + 1u] >> 16) & 7u;
 }
 
 // Whether `curr` (stencil `curr_id`) can skip its leading `ldr{b,h,w,x,s,d} r0, [sp, #a]` because `prev` just stored
@@ -139,7 +279,7 @@ inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_
 inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
     if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) return false;
     uint next_id = stencil_id(blob, next);
-    if (next_id == NO_STENCIL) return false;
+    if (next_id == NO_STENCIL || direct_reg_words(next, next_id) != NO_DIRECT) return false;
     uint info1 = blob[blob[3] + 2u * next_id + 1u];
     bool dead_d = (curr.flags & 0x8000u) != 0u;
     if (can_forward(blob, curr, next, next_id)) {
@@ -185,12 +325,6 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
         return nb + 32ul <= cd || nb >= cd + 8ul;
     }
     return false;
-}
-
-// Register-cache slot `k in 1..=7` -> ARM64 GPR number: `1..=3 -> x12..x14` (intra-block caller-saved scratch),
-// `4..=7 -> x19..x22` (whole-function callee-saved).
-inline uint cache_reg(uint k) {
-    return (k <= 3u) ? (11u + k) : (15u + k);
 }
 
 // Register-cache mirror word `mov/uxtb/uxth r{rd}, r{src}` when `op` has `FLAG_FD_SHIFT` (bits 9..12) in `1..=7`

@@ -21,6 +21,19 @@ pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     unparsed_leaves_but(ex, from, &[])
 }
 
+/// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
+#[derive(Clone, Copy)]
+struct SyncSlotPtr<T>(*mut T);
+// SAFETY: each worker writes strictly disjoint indices of the backing allocation.
+unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
+impl<T> SyncSlotPtr<T> {
+    #[inline]
+    unsafe fn write(&self, i: usize, v: T) {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { *self.0.add(i) = v };
+    }
+}
+
 /// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id).
 fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
     let roots: concorde_cpu::FxSet<u32> = ex
@@ -32,12 +45,23 @@ fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
         .collect();
     let n = ex.arena.len().max(from);
     let chunks = (n - from).div_ceil(LEAF_CHUNK);
-    let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..chunks).map(|_| Default::default()).collect();
+    if chunks < 2 {
+        return leaves_in(ex, &roots, from, n);
+    }
+    let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
+    let slot_ptr = SyncSlotPtr(found.as_mut_ptr());
     ex.pool.for_each_claimed(chunks, 2, |c| {
         let lo = from + c * LEAF_CHUNK;
-        *found[c].lock().unwrap() = leaves_in(ex, &roots, lo, (lo + LEAF_CHUNK).min(n));
+        let v = leaves_in(ex, &roots, lo, (lo + LEAF_CHUNK).min(n));
+        // SAFETY: chunk `c` is claimed once and exclusively owns `found[c]`.
+        unsafe { slot_ptr.write(c, v) };
     });
-    found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+    let total: usize = found.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for v in found {
+        out.extend(v);
+    }
+    out
 }
 
 /// Whether the tokens of leaf `i` hold `macro_rules!`.

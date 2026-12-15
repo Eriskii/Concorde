@@ -8,7 +8,7 @@ use super::*;
 use crate::arena::k;
 
 /// `USE_TREE` (a kind the expander does not otherwise read) and its flags (`crates/concorde-syntax/AST.md`).
-const USE_TREE: u16 = 6;
+pub(super) const USE_TREE: u16 = 6;
 const F_GLOB: u32 = 1;
 const F_GROUP: u32 = 2;
 /// `NAME` (an `extern crate`'s alias).
@@ -1191,6 +1191,24 @@ impl Expander {
         }
     }
 
+    /// Feeds `EXTERN_CRATE` and `USE_TREE` candidates already collected during `kill_scan` over contiguous range
+    /// `lo..hi` straight into `renames`, advancing `r.ahead` so `prescan_uses` / `scan_uses_write` never rescan it.
+    pub(super) fn record_scanned_uses(&self, lo: usize, hi: usize, uses: Vec<u32>) {
+        if hi <= lo {
+            return;
+        }
+        let n = self.arena.len().min(self.dead.len());
+        if hi > n {
+            return;
+        }
+        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+        let start = r.upto.max(r.ahead);
+        if lo == start {
+            r.cands.extend(uses);
+            r.ahead = hi;
+        }
+    }
+
     /// Finds, on the pool, the nodes the scan of `use` leaves (`scan_uses`) will look at among the nodes it has not
     /// reached, when there are many: the first resolution that needs the renames otherwise scans them all on one
     /// thread, inside a pool job whose other workers wait for its lock (0.8 ms after the first body round's parse).
@@ -1206,16 +1224,21 @@ impl Expander {
         }
         let a = &self.arena;
         let chunks = (n - start).div_ceil(PRESCAN_CHUNK);
-        let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..chunks).map(|_| Default::default()).collect();
+        let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
+        let slot_ptr = super::jobs::SyncSlotPtr::new(found.as_mut_ptr());
         self.pool.for_each_claimed(chunks, 2, |ch| {
             let lo = start + ch * PRESCAN_CHUNK;
             let hi = (lo + PRESCAN_CHUNK).min(n);
-            *found[ch].lock().unwrap() =
-                (lo..hi).filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE)).map(|i| i as u32).collect();
+            let v: Vec<u32> = (lo..hi)
+                .filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE))
+                .map(|i| i as u32)
+                .collect();
+            // SAFETY: chunk `ch` is claimed once and exclusively owns `found[ch]`.
+            unsafe { slot_ptr.write(ch, v) };
         });
         let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
         for f in found {
-            r.cands.extend(f.into_inner().unwrap());
+            r.cands.extend(f);
         }
         r.ahead = n;
     }

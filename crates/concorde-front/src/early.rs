@@ -17,6 +17,25 @@ use concorde_expand::parse::{ENTRY_BLOCK, ENTRY_EXPR, Parsed, SynError};
 use concorde_expand::syntax_glue::Syn;
 use concorde_syntax::frags::{FragTokens, PendingFrags};
 
+/// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
+#[derive(Clone, Copy)]
+struct SyncSlotPtr<T>(*mut T);
+// SAFETY: each worker writes strictly disjoint indices of the backing allocation.
+unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
+impl<T> SyncSlotPtr<T> {
+    #[inline]
+    unsafe fn write(&self, i: usize, v: T) {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { *self.0.add(i) = v };
+    }
+}
+
+/// Completed GPU parse results and staging vectors moved to a tracked `Qos::Utility` drop thread (`ex.push_bg_drop`).
+struct SendDrop<T>(T);
+// SAFETY: every GPU command buffer has completed via `.finish()`, no other thread touches these values, and Metal
+// buffers may be released on any thread (same invariant as `world::Part`).
+unsafe impl<T> Send for SendDrop<T> {}
+
 /// Percent of `early` body tokens routed to the background CPU twin (the longest functions) so GPU deep parse depth
 /// drops dramatically and finishes well before `deferred` / `late` body batches submit.
 const EARLY_CPU_SHARE: usize = 32;
@@ -293,9 +312,39 @@ impl Early {
         if let Some(r) = room {
             r.join();
         }
-        let (base, first_roots) = assemble(ex, st, &src, &parts, &[be, bg, bc, bd, be_cpu]);
+        let blocks = [be, bg, bc, bd, be_cpu];
+        let (base, first_roots) = assemble(ex, st, &src, &parts, &blocks);
+        let errs = errors(st, &src, &parts);
         es.assemble_ms = assemble_early + t.elapsed().as_secs_f64() * 1e3;
-        Ok((base, first_roots, errors(st, &src, &parts), es))
+        drop(parts);
+        // Drop CPU parses synchronously so their `PageBuf`s return to `concorde_cpu::recycle` before `expand_in_bodies`.
+        drop((early_cpu, late_cpu));
+        if !concorde_cpu::is_beside() {
+            let bg_free = SendDrop((
+                early,
+                dparsed,
+                late_gpu,
+                blocks,
+                src,
+                self.pieces,
+                self.at,
+                self.cpu_at,
+                ckind,
+                cflags,
+                caux,
+                cstarts,
+                gpu_at,
+                cpu_at,
+                on_gpu,
+                on_cpu,
+                late,
+            ));
+            ex.push_bg_drop(std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop(bg_free);
+            }));
+        }
+        Ok((base, first_roots, errs, es))
     }
 }
 
@@ -491,7 +540,8 @@ impl<'a> Part<'a> {
         };
         // Per range of nodes, the first root of each piece met in it (pieces come in node order).
         let ranges = n.div_ceil(BLOCKS_RANGE);
-        let firsts: Vec<std::sync::Mutex<Vec<(usize, u32)>>> = (0..ranges).map(|_| Default::default()).collect();
+        let mut firsts: Vec<Vec<(usize, u32)>> = vec![vec![]; ranges];
+        let slot_ptr = SyncSlotPtr(firsts.as_mut_ptr());
         pool.for_each_claimed(ranges, 2, |r| {
             let mut out = vec![];
             let lo = r * BLOCKS_RANGE;
@@ -529,11 +579,12 @@ impl<'a> Part<'a> {
                 }
                 idx += 1;
             }
-            *firsts[r].lock().unwrap() = out;
+            // SAFETY: range `r` is claimed once and exclusively owns `firsts[r]`.
+            unsafe { slot_ptr.write(r, out) };
         });
         let mut first = vec![u32::MAX; pieces];
         for f in firsts {
-            for (p, i) in f.into_inner().unwrap() {
+            for (p, i) in f {
                 if first[p] == u32::MAX {
                     first[p] = i;
                 }

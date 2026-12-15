@@ -1858,13 +1858,16 @@ fn reg_cache_x12_x15_executes_and_matches_cpu_twin() {
         let s32 = b.konst_new(TY_I64, 777);
         b.op(OP_CONST, TY_I64, fd(2), s32, 32, 0);
 
-        // 2. Binary op reading `CA=1` (`x12=10`) & `CB=2` (`x13=32`), writing `FD=3 | FLAG_REG_ONLY_D` (`x14=42`).
+        // 2. Binary op reading `CA=1` (`x12=10`) & `CB=2` (`x13=32`), writing `FD=3 | FLAG_REG_ONLY_D` (`x14=42`)
+        //    via direct-reg `add x14, x12, x13` (does NOT write `x0` or `[sp, #s42]`).
         let s42 = b.konst_new(TY_I64, 555);
         b.op(OP_ADD, TY_I64, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, s42, s10, s32);
 
-        // 3. `skip == 1` (`can_forward` `S_A` from `r0 = 42`) COMBINED with `CB=1` (`S_B` from `x12 = 10`) -> 52.
+        // 3. `skip == 1` (`can_forward` `S_A` from `r0 = 42` via write-through `OP_ADD`) COMBINED with `CB=1` (`S_B` from `x12 = 10`) -> 52.
+        let s42_wt = b.slot(TY_I64);
+        b.op(OP_ADD, TY_I64, ca(1) | cb(2), s42_wt, s10, s32);
         let s52 = b.slot(TY_I64);
-        b.op(OP_ADD, TY_I64, cb(1), s52, s42, s10);
+        b.op(OP_ADD, TY_I64, cb(1), s52, s42_wt, s10);
 
         // 4. `mov_b != 0` (`S_B` from `r0 = 52`) COMBINED with `CA=3` (`S_A` from `x14 = 42`) -> `42 + 52 = 94`.
         let s94 = b.slot(TY_I64);
@@ -2838,4 +2841,298 @@ fn store_idx_all_types_scales_forwarding_and_cache_match_cpu_twin() {
     assert!(codesign_ok(&cp), "store_idx_strip: codesign");
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "store_idx_strip: ok={ok} out={out:?}");
+}
+
+/// Wave 25 Rule-0 test: direct 0w/1w/3w ARM64 register-patched instruction synthesis across `OP_COPY` (0w self-copy &
+/// 1w reg-reg), binary ALU (`ADD`/`SUB`/`MUL`/`AND`/`OR`/`XOR`/`SHL`/`LSHR`/`ASHR`, 32b & 64b), immediate ALU/shifts
+/// (`ADDI`/`SUBI`/`SHLI`/`LSHRI`/`ASHRI`, incl. shift `#0` and `#31`/`#63`), `OP_LOAD`/`OP_STORE` (`I8..=I64`, `PTR`),
+/// `OP_LOAD_IDX`, `OP_PTRIDX`, and 3w `OP_JMP_EQ..=OP_JMP_SLE` (`sub=0` reg-reg & `sub=1` `#imm12`, signed & unsigned).
+/// Also verifies `op_prod_kind == 0` (no stale `x0` forwarding after direct-reg), `can_skip_store == false` before
+/// direct-reg, exact `.text` word-count compression, execution (`"ok\n"`), `codesign`, and GPU == CPU byte-identity.
+#[test]
+fn direct_reg_1w_ops_shrink_text_execute_and_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    // 1. Standalone 1-function module to assert EXACT `.text` word count (8 words = 32 bytes!) of a direct-reg leaf.
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let p0 = b.slot(TY_I64);
+        let p1 = b.slot(TY_I64);
+        let t = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0); // 1w: mov x12, x0
+        b.op(OP_PARAM, TY_I64, 1 | fd(2) | FLAG_REG_ONLY_D, p1, 0, 0); // 1w: mov x13, x1
+        b.op(OP_COPY, TY_I64, ca(1) | fd(1) | FLAG_REG_ONLY_D, p0, p0, 0); // 0w!
+        b.op(OP_COPY, TY_I64, ca(1) | fd(3) | FLAG_REG_ONLY_D, t, p0, 0); // 1w: mov x14, x12
+        b.op(OP_ADD, TY_I64, ca(3) | cb(2) | fd(3) | FLAG_REG_ONLY_D, t, t, p1); // 1w: add x14, x14, x13
+        b.op(OP_ADDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, t, t, 5); // 1w: add x14, x14, #5
+        b.op(OP_SHLI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, t, t, 1); // 1w: lsl x14, x14, #1
+        b.op(OP_RETI, TY_I64, 1 | ca(3), 0, t, 0); // 2w: mov x0, x14; ret
+        b.finish();
+        ms.ops.as_mut_slice()[start].flags = 4;
+        ms.ops.as_mut_slice()[start].a = 0;
+
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/direct_leaf_size")).unwrap();
+        assert_eq!(tm.text_bytes, 8 * 4, "direct-reg leaf should be exactly 8 words (32 bytes)");
+        assert!(both(&ctx, &be, &cpu, &ms, "direct_leaf_exact").is_some(), "direct_leaf_exact compiles");
+    }
+
+    // 2. Full end-to-end execution + GPU == CPU twin module exercising every direct-reg opcode family & guard.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 8, blocks: 96 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let f_leaf = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // `f_leaf(a: i64, b: i64) -> i64 = ((a + b) + 5) << 1` (exact 8-word frameless direct-reg leaf).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_leaf, 0);
+        let p0 = b.slot(TY_I64);
+        let p1 = b.slot(TY_I64);
+        let t = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0);
+        b.op(OP_PARAM, TY_I64, 1 | fd(2) | FLAG_REG_ONLY_D, p1, 0, 0);
+        b.op(OP_COPY, TY_I64, ca(1) | fd(1) | FLAG_REG_ONLY_D, p0, p0, 0);
+        b.op(OP_COPY, TY_I64, ca(1) | fd(3) | FLAG_REG_ONLY_D, t, p0, 0);
+        b.op(OP_ADD, TY_I64, ca(3) | cb(2) | fd(3) | FLAG_REG_ONLY_D, t, t, p1);
+        b.op(OP_ADDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, t, t, 5);
+        b.op(OP_SHLI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, t, t, 1);
+        b.op(OP_RETI, TY_I64, 1 | ca(3), 0, t, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].flags = 4;
+        m.ops.as_mut_slice()[start].a = 0;
+    }
+
+    {
+        let main_start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        // A. Call `f_leaf(10, 6)` -> `((10 + 6) + 5) << 1 = 42`.
+        let k10 = b.konst_new(TY_I64, 10);
+        let k6 = b.konst_new(TY_I64, 6);
+        let got42 = b.call(f_leaf, &[(TY_I64, k10), (TY_I64, k6)], Some(TY_I64)).unwrap();
+        let ok_leaf = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_leaf.0, got42, 42);
+        b.br(trap);
+        b.place(ok_leaf);
+
+        // B. 64-bit binary ALU (`ADD`/`SUB`/`MUL`/`AND`/`OR`/`XOR`/`SHL`/`LSHR`/`ASHR`) + immediate ALU/shifts
+        //    (`ADDI`/`SUBI`/`SHLI #0,#3,#63`/`LSHRI #0,#2,#63`/`ASHRI #0,#2,#63`) using `x12..x14` + `x19..x22`.
+        let r1 = b.slot(TY_I64);
+        let r2 = b.slot(TY_I64);
+        let r3 = b.slot(TY_I64);
+        let r4 = b.slot(TY_I64);
+        let r5 = b.slot(TY_I64);
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, r1, 100, 0); // x12 = 100
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, r2, 37, 0); // x13 = 37
+        b.op(OP_SUB, TY_I64, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, r3, r1, r2); // x14 = 63
+        b.op(OP_MUL, TY_I64, ca(3) | cb(2) | fd(4) | FLAG_REG_ONLY_D, r4, r3, r2); // x19 = 63 * 37 = 2331
+        b.op(OP_AND, TY_I64, ca(4) | cb(3) | fd(5) | FLAG_REG_ONLY_D, r5, r4, r3); // x20 = 2331 & 63 = 27
+        b.op(OP_OR, TY_I64, ca(5) | cb(2) | fd(5) | FLAG_REG_ONLY_D, r5, r5, r2); // x20 = 27 | 37 = 63
+        b.op(OP_XOR, TY_I64, ca(5) | cb(1) | fd(5) | FLAG_REG_ONLY_D, r5, r5, r1); // x20 = 63 ^ 100 = 91
+        b.op(OP_SUBI, TY_I64, ca(5) | fd(5) | FLAG_REG_ONLY_D, r5, r5, 11); // x20 = 80
+        b.op(OP_ADDI, TY_I64, ca(5) | fd(5) | FLAG_REG_ONLY_D, r5, r5, 16); // x20 = 96
+        // Shifts: `96 << 2 = 384`, `384 >> 3 = 48`, `48 << 0 = 48`, `48 >> 0 = 48`, `-16 >>a 2 = -4`, `-4 >>a 63 = -1`.
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, r1, 2, 0); // x12 = 2
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, r2, 3, 0); // x13 = 3
+        b.op(OP_SHL, TY_I64, ca(5) | cb(1) | fd(5) | FLAG_REG_ONLY_D, r5, r5, r1); // x20 = 384
+        b.op(OP_LSHR, TY_I64, ca(5) | cb(2) | fd(5) | FLAG_REG_ONLY_D, r5, r5, r2); // x20 = 48
+        b.op(OP_SHLI, TY_I64, ca(5) | fd(5) | FLAG_REG_ONLY_D, r5, r5, 0); // x20 = 48 (shift #0)
+        b.op(OP_LSHRI, TY_I64, ca(5) | fd(5) | FLAG_REG_ONLY_D, r5, r5, 0); // x20 = 48 (shift #0)
+        b.op(OP_ASHRI, TY_I64, ca(5) | fd(5) | FLAG_REG_ONLY_D, r5, r5, 0); // x20 = 48 (shift #0)
+        let ok_alu64 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(5), ok_alu64.0, r5, 48); // 3w direct-reg imm12!
+        b.br(trap);
+        b.place(ok_alu64);
+
+        // Negative 64-bit `ASHR`, `ASHRI`, `SHLI #63`, `LSHRI #63`, and direct-reg signed `OP_JMP_SLT`/`OP_JMP_SLE`:
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, r1, (-16i64) as u32, ((-16i64) >> 32) as u32); // x12 = -16
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, r2, 2, 0); // x13 = 2
+        b.op(OP_ASHR, TY_I64, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, r3, r1, r2); // x14 = -4
+        let ok_slt64 = b.new_block();
+        b.op(OP_JMP_SLT, TY_I64, 1 | ca(3), ok_slt64.0, r3, 0); // -4 < 0 (3w direct-reg!)
+        b.br(trap);
+        b.place(ok_slt64);
+        b.op(OP_ASHRI, TY_I64, ca(3) | fd(4) | FLAG_REG_ONLY_D, r4, r3, 63); // x19 = -1
+        b.op(OP_SHLI, TY_I64, ca(4) | fd(5) | FLAG_REG_ONLY_D, r5, r4, 63); // x20 = 1 << 63 (i64::MIN)
+        b.op(OP_LSHRI, TY_I64, ca(5) | fd(5) | FLAG_REG_ONLY_D, r5, r5, 63); // x20 = 1
+        let ok_sh63 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(5), ok_sh63.0, r5, 1);
+        b.br(trap);
+        b.place(ok_sh63);
+        let ok_sle64 = b.new_block();
+        b.op(OP_JMP_SLE, TY_I64, ca(4) | cb(5), ok_sle64.0, r4, r5); // -1 <= 1 (3w direct-reg reg-reg!)
+        b.br(trap);
+        b.place(ok_sle64);
+
+        // C. 32-bit `TY_I32` binary ALU + immediate ALU/shifts (`SHLI #31`, `LSHRI #31`, `ASHRI #2/#31`) + `OP_COPY` + `OP_JMP_*`:
+        let w1 = b.slot(TY_I32);
+        let w2 = b.slot(TY_I32);
+        let w3 = b.slot(TY_I32);
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, w1, (-32i32) as u32, 0); // w12 = -32
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, w2, 3, 0); // w13 = 3
+        b.op(OP_ASHR, TY_I32, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, w3, w1, w2); // w14 = -4
+        b.op(OP_COPY, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, w3, w3, 0); // 0w self-copy
+        b.op(OP_COPY, TY_I32, ca(3) | fd(4) | FLAG_REG_ONLY_D, w1, w3, 0); // 1w mov w19, w14 (-4)
+        let ok_slt32 = b.new_block();
+        b.op(OP_JMP_SLT, TY_I32, ca(4) | cb(2), ok_slt32.0, w1, w2); // -4i32 < 3i32
+        b.br(trap);
+        b.place(ok_slt32);
+        b.op(OP_ASHRI, TY_I32, ca(4) | fd(4) | FLAG_REG_ONLY_D, w1, w1, 31); // w19 = -1i32 (0xFFFF_FFFF)
+        b.op(OP_SHLI, TY_I32, ca(4) | fd(5) | FLAG_REG_ONLY_D, w2, w1, 31); // w20 = 0x8000_0000
+        b.op(OP_LSHRI, TY_I32, ca(5) | fd(5) | FLAG_REG_ONLY_D, w2, w2, 31); // w20 = 1
+        b.op(OP_ADDI, TY_I32, ca(5) | fd(5) | FLAG_REG_ONLY_D, w2, w2, 41); // w20 = 42
+        b.op(OP_SUBI, TY_I32, ca(5) | fd(5) | FLAG_REG_ONLY_D, w2, w2, 2); // w20 = 40
+        let ok_w40 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(5), ok_w40.0, w2, 40);
+        b.br(trap);
+        b.place(ok_w40);
+
+        // D. `OP_LOAD`, `OP_STORE`, `OP_LOAD_IDX`, `OP_PTRIDX` direct 1-word ops across `I8/I16/I32/I64/PTR`
+        //    + `OP_JMP_NE`/`OP_JMP_ULT`/`OP_JMP_ULE` on narrow `I8`/`I16` and `TY_PTR`!
+        let buf = b.slot_bytes(64, 16);
+        let p_buf = b.slot(TY_PTR);
+        let p_off = b.slot(TY_PTR);
+        let idx = b.slot(TY_I64);
+        b.op(OP_FRAMEADDR, TY_PTR, fd(4) | FLAG_REG_ONLY_D, p_buf, buf, 0); // x19 = &buf[0]
+        // Store via direct-reg `OP_STORE` (`cb(4)` base ptr, `ca(1)` value) at non-zero aligned offsets:
+        let s_u8 = b.slot(TY_I8);
+        let s_u16 = b.slot(TY_I16);
+        let s_u32 = b.slot(TY_I32);
+        let s_u64 = b.slot(TY_I64);
+        b.op(OP_CONST, TY_I8, fd(1) | FLAG_REG_ONLY_D, s_u8, 0xAB, 0);
+        b.op(OP_STORE, TY_I8, cb(4) | ca(1), p_buf, s_u8, 3); // 1w: strb w12, [x19, #3]
+        b.op(OP_CONST, TY_I16, fd(1) | FLAG_REG_ONLY_D, s_u16, 0xBEEF, 0);
+        b.op(OP_STORE, TY_I16, cb(4) | ca(1), p_buf, s_u16, 6); // 1w: strh w12, [x19, #6]
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s_u32, 0x1234_5678, 0);
+        b.op(OP_STORE, TY_I32, cb(4) | ca(1), p_buf, s_u32, 12); // 1w: str w12, [x19, #12]
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s_u64, 0xCAFE_BABE, 0x0000_0007);
+        b.op(OP_STORE, TY_I64, cb(4) | ca(1), p_buf, s_u64, 24); // 1w: str x12, [x19, #24]
+        b.op(OP_STORE, TY_PTR, cb(4) | ca(4), p_buf, p_buf, 32); // 1w: str x19, [x19, #32]
+
+        // Load back via 1w direct-reg `OP_LOAD` + `OP_LOAD_IDX` + `OP_PTRIDX`:
+        let l_u8 = b.slot(TY_I8);
+        let l_u16 = b.slot(TY_I16);
+        let l_u32 = b.slot(TY_I32);
+        let l_u64 = b.slot(TY_I64);
+        let l_ptr = b.slot(TY_PTR);
+        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, l_u8, p_buf, 3); // 1w: ldrb w12, [x19, #3]
+        let ok_u8 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(1), ok_u8.0, l_u8, 0xAB); // 3w direct-reg!
+        b.br(trap);
+        b.place(ok_u8);
+        // `OP_LOAD_IDX` scaled `TY_I16` (`idx = 3`, `lsl #1` -> offset 6) + `OP_JMP_ULT` / `OP_JMP_ULE`:
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, idx, 3, 0);
+        b.op(OP_LOAD_IDX, TY_I16, 1 | ca(4) | cb(2) | fd(1) | FLAG_REG_ONLY_D, l_u16, p_buf, idx); // 1w: ldrh w12, [x19, x13, lsl #1]
+        b.op(OP_CONST, TY_I16, fd(3) | FLAG_REG_ONLY_D, s_u16, 0xBEEF, 0);
+        let ok_u16 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I16, ca(1) | cb(3), ok_u16.0, l_u16, s_u16);
+        b.br(trap);
+        b.place(ok_u16);
+        // `OP_LOAD_IDX` scaled `TY_I32` (`idx = 3`, `lsl #2` -> offset 12):
+        b.op(OP_LOAD_IDX, TY_I32, 2 | ca(4) | cb(2) | fd(1) | FLAG_REG_ONLY_D, l_u32, p_buf, idx); // 1w: ldr w12, [x19, x13, lsl #2]
+        b.op(OP_CONST, TY_I32, fd(3) | FLAG_REG_ONLY_D, s_u32, 0x1234_5678, 0);
+        let ok_u32 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, ca(1) | cb(3), ok_u32.0, l_u32, s_u32);
+        b.br(trap);
+        b.place(ok_u32);
+        // `OP_PTRIDX` (`sub = 3`, `idx = 3` -> `&buf[24]`) + 1w `OP_LOAD` `TY_I64`:
+        b.op(OP_PTRIDX, TY_I64, 3 | ca(4) | cb(2) | fd(5) | FLAG_REG_ONLY_D, p_off, p_buf, idx); // 1w: add x20, x19, x13, lsl #3
+        b.op(OP_LOAD, TY_I64, ca(5) | fd(1) | FLAG_REG_ONLY_D, l_u64, p_off, 0); // 1w: ldr x12, [x20, #0]
+        b.op(OP_CONST, TY_I64, fd(3) | FLAG_REG_ONLY_D, s_u64, 0xCAFE_BABE, 0x0000_0007);
+        let ok_u64 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, ca(1) | cb(3), ok_u64.0, l_u64, s_u64);
+        b.br(trap);
+        b.place(ok_u64);
+        // `OP_LOAD_IDX` unscaled `TY_PTR` (`idx = 32`, `sub = 0`) + `OP_JMP_NE` (`sub = 1`, `TY_PTR`, `!= 0`):
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, idx, 32, 0);
+        b.op(OP_LOAD_IDX, TY_PTR, ca(4) | cb(2) | fd(1) | FLAG_REG_ONLY_D, l_ptr, p_buf, idx); // 1w: ldr x12, [x19, x13]
+        let ok_ptr_nz = b.new_block();
+        b.op(OP_JMP_NE, TY_PTR, 1 | ca(1), ok_ptr_nz.0, l_ptr, 0);
+        b.br(trap);
+        b.place(ok_ptr_nz);
+        let ok_ptr_eq = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, ca(1) | cb(4), ok_ptr_eq.0, l_ptr, p_buf);
+        b.br(trap);
+        b.place(ok_ptr_eq);
+
+        // E. Guard 1 (`op_prod_kind == 0` for direct-reg): poison `x0` with `999`, run direct-reg `OP_ADD` into `x12`,
+        //    then run non-direct-reg `OP_ADDI` reading `[sp, #g_slot]` (which holds `77`, NOT `999` or `x12`!):
+        let g_slot = b.konst_new(TY_I64, 77); // stack slot = 77
+        let _poison_x0 = b.konst_new(TY_I64, 999); // x0 = 999
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, r1, 10, 0);
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, r2, 20, 0);
+        b.op(OP_ADD, TY_I64, ca(1) | cb(2) | fd(3) | FLAG_REG_ONLY_D, g_slot, r1, r2); // 1w direct-reg (`x14=30`, stack `g_slot` still 77!)
+        let g_read = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, g_read, g_slot, 1); // MUST reload `[sp, #g_slot]` = 77 -> 78 (NOT forward stale `x0`!)
+        let ok_g1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_g1.0, g_read, 78);
+        b.br(trap);
+        b.place(ok_g1);
+
+        // F. Guard 2 (`can_skip_store == false` before direct-reg): `OP_CONST | FLAG_DEAD_D` writes `[sp, #g2]` = 123,
+        //    immediately followed by direct-reg `OP_STORE` (`cb(4) | ca(1)`). Since `OP_STORE` is direct-reg and does
+        //    not consume `x0`, `OP_CONST` MUST keep its `str x0, [sp, #g2]`!
+        let g2 = b.konst_new(TY_I64, 555);
+        b.op(OP_CONST, TY_I64, FLAG_DEAD_D, g2, 123, 0);
+        b.op(OP_STORE, TY_I64, cb(4) | ca(1), p_buf, g2, 40); // direct-reg `str x12, [x19, #40]` (reads x12, NOT x0!)
+        let g2_read = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, g2_read, g2, 0); // reads `[sp, #g2]` -> must be 123 (NOT 555!)
+        let ok_g2 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_g2.0, g2_read, 123);
+        b.br(trap);
+        b.place(ok_g2);
+
+        // G. Guard 3 (narrow signed `OP_JMP_SLT` on `TY_I8` must NOT take direct-reg; `0xFF` = `-1i8 < 0`!).
+        let neg_i8 = b.konst_new(TY_I8, 0xFF);
+        let ok_i8s = b.new_block();
+        b.op(OP_JMP_SLT, TY_I8, 1 | ca(1), ok_i8s.0, neg_i8, 0); // stays on stencil (`ldrsb w0, [sp, #neg_i8]` -> -1 < 0)
+        b.br(trap);
+        b.place(ok_i8s);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 2, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[main_start].flags = 5;
+        m.ops.as_mut_slice()[main_start].a += 16;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "direct_reg_whole").expect("direct_reg_whole compiles");
+    assert!(codesign_ok(&path), "direct_reg_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "direct_reg_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/direct_reg_strip"), format!("{c}/direct_reg_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "direct_reg_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "direct_reg_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "direct_reg_strip: ok={ok} out={out:?}");
 }

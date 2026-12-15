@@ -41,20 +41,25 @@ kernel void cg_measure(
             atomic_fetch_max_explicit(&status[0], gid + 1u, memory_order_relaxed);
             w = 0u;
         } else {
-            w = stencil_words(blob, id);
-            bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
-                && ((dims.y & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
-            uint mov_d = fill_d_mov(blob, op);
-            bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
-                || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
-            if (can_prev && can_forward(blob, ops[gid - 1u], op, id)) {
-                w -= 1u;
-            }
-            if (mov_d != 0u) {
-                w += 1u;
-            }
-            if (skip_st) {
-                w -= 1u;
+            uint drw = direct_reg_words(op, id);
+            if (drw != NO_DIRECT) {
+                w = drw;
+            } else {
+                w = stencil_words(blob, id);
+                bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
+                    && ((dims.y & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
+                uint mov_d = fill_d_mov(blob, op);
+                bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+                    || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
+                if (can_prev && can_forward(blob, ops[gid - 1u], op, id)) {
+                    w -= 1u;
+                }
+                if (mov_d != 0u) {
+                    w += 1u;
+                }
+                if (skip_st) {
+                    w -= 1u;
+                }
             }
         }
     }

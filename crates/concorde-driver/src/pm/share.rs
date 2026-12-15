@@ -137,6 +137,13 @@ pub fn build(
     // directory, whose name changes from run to run. The program's lowering starts from the host's module (its
     // images included), and two builds of one program give one executable.
     host_cfg.file = HOST_SHOWN.into();
+    // The program's lowering takes the host's only with the same settings (`concorde_lower::prior::Settings`):
+    // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches and can
+    // therefore use `OptPolicy::O2` without overflow checks just like a standalone host.
+    let share_lowering = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
+    if !share_lowering {
+        configure_standalone_host(&mut host_cfg, pm_debug_enabled());
+    }
     let host_name = "concorde_pm_host".to_string();
     let root_manifest = Manifest {
         name: host_name.clone(),
@@ -190,10 +197,7 @@ pub fn build(
             let th = Instant::now();
             let _span = trace::span("proc-macro host (build and start, in the shared world)");
             let (tx, handed) = std::sync::mpsc::channel();
-            // The program's lowering takes the host's only with the same settings (`concorde_lower::prior::Settings`):
-            // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches.
-            let same = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
-            let ho = Handoff::new(tx, same);
+            let ho = Handoff::new(tx, share_lowering);
             let job = HostJob(front, side);
             let threads = cfg.threads;
             let h = std::thread::Builder::new()

@@ -32,6 +32,7 @@ const CORE_MAX_DEPTH: usize = 2;
 const CORE_MAX_CALLER: usize = 320;
 const GENERIC_COMBINATOR_MAX_CALLER: usize = 256;
 const GENERIC_CLOSURE_MAX_CALLER: usize = 512;
+const BTREE_MAX_CALLER: usize = 768;
 const CORE_COMBINATOR_MAX_CALLER: usize = 160;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
@@ -53,16 +54,38 @@ fn is_panic_or_backtrace_path(p: &str) -> bool {
     p.contains("panic") || p.contains("backtrace") || p.contains("unwrap_failed") || p.contains("expect_failed")
 }
 
+/// Whether `n` is `if false { ... }` (no `else`), e.g. an expanded `debug_assert!` when `debug_assertions` is off.
+#[inline]
+fn is_const_false_if(body: &concorde_check::ast::Body, n: u32) -> bool {
+    if body.kind[n as usize] != k::E_IF || body.flags[n as usize] & k::F_HAS_ELSE != 0 {
+        return false;
+    }
+    let Some(&cond) = body.kid_list(n).first() else {
+        return false;
+    };
+    let mut c = cond;
+    while body.kind[c as usize] == k::E_PAREN {
+        let Some(&inner) = body.kid_list(c).first() else {
+            return false;
+        };
+        c = inner;
+    }
+    body.kind[c as usize] == k::E_LIT
+        && body.lit[c as usize] == concorde_check::ast::lit::BOOL
+        && body.litval[c as usize] == 0
+}
+
 /// Checks whether a candidate non-`#[inline]` Tier-1 body calls or references any panic/backtrace/unwrap helper,
 /// keeping `m9` (`RUST_BACKTRACE=1`) panic call stacks 100% identical to `rustc`.
 fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
     let body = &tb.body;
     let mut n = 0usize;
     while n < body.len() {
-        // Zero-sized `const { assert!(...) }` runs strictly at compile time (`expr_ctl.rs` lowers it to `V::Zst`).
-        if body.kind[n] == k::E_BLOCK
+        // Zero-sized `const { assert!(...) }` and dead `if false { ... }` (`debug_assert!` when off) never run.
+        if (body.kind[n] == k::E_BLOCK
             && body.flags[n] & k::F_CONST != 0
-            && tb.ty.get(n).copied() == Some(concorde_ty::consts::ty::UNIT)
+            && tb.ty.get(n).copied() == Some(concorde_ty::consts::ty::UNIT))
+            || is_const_false_if(body, n as u32)
         {
             n = (body.end(n as u32) as usize).max(n + 1);
             continue;
@@ -546,11 +569,19 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool, bool) {
                     stack[top + 2] = else_blk;
                     top += 3;
                 } else {
-                    if body.kind[pat as usize] != k::PAT_IDENT
-                        || body.res[pat as usize] != 0
-                        || body.flags[pat as usize] & (k::F_HAS_SUB | k::F_PAT_REF) != 0
-                        || top >= stack.len()
-                    {
+                    let simple_ident = |p: u32| {
+                        body.kind[p as usize] == k::PAT_IDENT
+                            && body.res[p as usize] == 0
+                            && body.flags[p as usize] & (k::F_HAS_SUB | k::F_PAT_REF) == 0
+                    };
+                    let pat_ok = simple_ident(pat)
+                        || body.kind[pat as usize] == k::PAT_WILD
+                        || (body.kind[pat as usize] == k::PAT_TUPLE
+                            && body
+                                .kid_list(pat)
+                                .iter()
+                                .all(|&c| simple_ident(c) || body.kind[c as usize] == k::PAT_WILD));
+                    if !pat_ok || top >= stack.len() {
                         return (0, false, false, false);
                     }
                     stack[top] = init;
@@ -575,6 +606,9 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool, bool) {
                     return (0, false, false, false);
                 }
             }
+            k::E_IF if is_const_false_if(body, n) => {
+                // Dead `if false { ... }` (`debug_assert!` with `debug_assertions` off) is elided by `expr_ctl.rs`.
+            }
             k::E_PATH
             | k::E_LIT
             | k::E_PAREN
@@ -589,6 +623,7 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool, bool) {
             | k::E_FIELD_INIT
             | k::E_ARRAY
             | k::E_INDEX
+            | k::E_RANGE
             | k::E_CALL
             | k::E_METHOD
             | k::E_IF
@@ -767,14 +802,28 @@ impl Fx<'_, '_, '_> {
         if policy.inline_max_depth == 0 {
             return Ok(None);
         }
+        let is_btree_caller = !self.args.is_empty()
+            && self.cx.in_core_or_alloc(self.tb.def)
+            && self.cx.path_str(self.tb.def).starts_with("alloc::collections::btree::");
         let mut core_comb_only = false;
         let (max_inline_tier, max_depth, max_caller) = if self.cx.is_pm_host || self.inline_root_user {
             (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, policy.inline_user_max_caller as usize)
-        } else if !self.args.is_empty() && self.tb.body.kind.len() <= policy.inline_generic_max_caller as usize {
+        } else if !self.args.is_empty()
+            && self.tb.body.kind.len()
+                <= if is_btree_caller {
+                    (policy.inline_generic_max_caller as usize).max(BTREE_MAX_CALLER)
+                } else {
+                    policy.inline_generic_max_caller as usize
+                }
+        {
             (
                 policy.inline_attr_tier as u32,
                 policy.inline_max_depth as usize,
-                policy.inline_generic_max_caller as usize,
+                if is_btree_caller {
+                    (policy.inline_generic_max_caller as usize).max(BTREE_MAX_CALLER)
+                } else {
+                    policy.inline_generic_max_caller as usize
+                },
             )
         } else if policy.inline_core_small
             && self.cx.in_core_or_alloc(self.tb.def)
@@ -823,7 +872,7 @@ impl Fx<'_, '_, '_> {
             && ((self.inline_root_user && depth < 2)
                 || (depth < 2
                     && !self.args.is_empty()
-                    && self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER)
+                    && (is_btree_caller || self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER))
                 || core_comb_only);
         let btree_auto = !has_inline
             && !core_comb_only
@@ -908,10 +957,15 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let callee_tc = self.cx.track_caller(d);
+        let safe_tc_unchecked = callee_tc
+            && has_inline
+            && !info.has_panic
+            && self.cx.in_core_or_alloc(d)
+            && matches!(self.cx.name_str(d), "get_unchecked" | "get_unchecked_mut");
         // Match rustc -O0 backtrace frames (`m9`): inline `#[track_caller]` callees only when explicitly `#[inline(always)]`
-        // (e.g. `Option::unwrap`) or explicitly `#[inline]` on `is_pm_host`, forwarding caller `Location` (never inside
-        // Default `-O0` small `core`/`alloc` combinator elision).
-        if (callee_tc && (core_comb_only || !(has_inline && (self.cx.is_pm_host || has_inline_always))))
+        // (e.g. `Option::unwrap`), explicitly `#[inline]` on `is_pm_host`, or panic-free `core` `get_unchecked(_mut)`,
+        // forwarding caller `Location` (never inside Default `-O0` small `core`/`alloc` combinator elision).
+        if (callee_tc && (core_comb_only || !(has_inline && (self.cx.is_pm_host || has_inline_always || safe_tc_unchecked))))
             || (self.nounwind && !self.cx.cannot_unwind(d))
             || self.cx.legacy_const_generics(d).is_some()
         {
@@ -980,12 +1034,15 @@ impl Fx<'_, '_, '_> {
                 let Some(&pat) = body.kid_list(n as u32).first() else { return Ok(None) };
                 let pat_end = body.end(pat) as usize;
                 for p in (pat as usize)..pat_end {
-                    if body.kind[p] != k::PAT_IDENT || body.res[p] != 0 {
+                    let is_root = p == pat as usize;
+                    if (!is_root && body.kind[p] != k::PAT_IDENT) || body.res[p] != 0 {
                         continue;
                     }
-                    let sym = body.payload[p];
-                    if self.cx.f.syms.get(sym as usize).map(String::as_str) == Some("__concorde_asm_id") {
-                        return Ok(None);
+                    if body.kind[p] == k::PAT_IDENT {
+                        let sym = body.payload[p];
+                        if self.cx.f.syms.get(sym as usize).map(String::as_str) == Some("__concorde_asm_id") {
+                            return Ok(None);
+                        }
                     }
                     let raw_ty = tb.pexp.get(p).copied().unwrap_or(0);
                     let raw_ty = if raw_ty == 0 { tb.ty.get(p).copied().unwrap_or(0) } else { raw_ty };
@@ -1830,6 +1887,7 @@ fn closure_subtree_inlineable(body: &concorde_check::ast::Body, body_node: u32) 
             | k::E_FIELD_INIT
             | k::E_ARRAY
             | k::E_INDEX
+            | k::E_RANGE
             | k::E_CALL
             | k::E_METHOD
             | k::E_IF
@@ -2204,5 +2262,63 @@ mod tests {
             close(&mut b2, blk);
             assert!(!closure_subtree_inlineable(&b2, blk), "kind {bad_kind} must be rejected");
         }
+    }
+
+    #[test]
+    fn classify_body_accepts_dead_debug_assert_e_range_and_tuple_let() {
+        // `fn(x) { if false { panic_placeholder }; let (a, _) = x; ..a }`:
+        // Dead `if false` skips its body, `PAT_TUPLE` in `let`, and `E_RANGE` all classify cleanly as tier 1 combinator!
+        let mut b = Body::default();
+        let root = b.push(k::FN, 0, 0, u32::MAX, [0, 0]);
+        let params = b.push(k::PARAMS, 0, 0, root, [0, 0]);
+        let p0 = b.push(k::PARAM, 0, 0, params, [0, 0]);
+        let pat_x = b.push(k::PAT_IDENT, 0, 0, p0, [0, 0]);
+        close(&mut b, pat_x);
+        close(&mut b, p0);
+        close(&mut b, params);
+
+        let blk = b.push(k::E_BLOCK, 0, 0, root, [0, 0]);
+        // `if false { loop {} }` (dead `debug_assert!` shape — even a loop inside `if false` is skipped!)
+        let s_dbg = b.push(k::STMT_SEMI, 0, 0, blk, [0, 0]);
+        let e_if = b.push(k::E_IF, 0, 0, s_dbg, [0, 0]);
+        let cond = b.push(k::E_LIT, 0, 0, e_if, [0, 0]);
+        b.lit[cond as usize] = concorde_check::ast::lit::BOOL;
+        b.litval[cond as usize] = 0;
+        close(&mut b, cond);
+        let dead_blk = b.push(k::E_BLOCK, 0, 0, e_if, [0, 0]);
+        let dead_st = b.push(k::STMT_SEMI, 0, 0, dead_blk, [0, 0]);
+        let dead_loop = b.push(k::E_LOOP, 0, 0, dead_st, [0, 0]);
+        close(&mut b, dead_loop);
+        close(&mut b, dead_st);
+        close(&mut b, dead_blk);
+        close(&mut b, e_if);
+        close(&mut b, s_dbg);
+
+        // `let (a, _) = x;`
+        let s_let = b.push(k::STMT_LET, k::F_LET_INIT, 0, blk, [0, 0]);
+        let tup = b.push(k::PAT_TUPLE, 0, 0, s_let, [0, 0]);
+        let pat_a = b.push(k::PAT_IDENT, 0, 0, tup, [0, 0]);
+        close(&mut b, pat_a);
+        let pat_w = b.push(k::PAT_WILD, 0, 0, tup, [0, 0]);
+        close(&mut b, pat_w);
+        close(&mut b, tup);
+        let init = local_ref(&mut b, s_let, pat_x);
+        close(&mut b, init);
+        close(&mut b, s_let);
+
+        // `..a` (`E_RANGE`)
+        let s_tail = b.push(k::STMT_EXPR, 0, 0, blk, [0, 0]);
+        let rng = b.push(k::E_RANGE, 0, 0, s_tail, [0, 0]);
+        let r_a = local_ref(&mut b, rng, pat_a);
+        close(&mut b, r_a);
+        close(&mut b, rng);
+        close(&mut b, s_tail);
+        close(&mut b, blk);
+        close(&mut b, root);
+
+        let n = b.len();
+        let tb = TypedBody { body: b, ty: vec![0; n], pexp: vec![0; n], bm: vec![0; n], ..Default::default() };
+        assert!(is_const_false_if(&tb.body, e_if));
+        assert_eq!(classify_body_info(&tb), (1, false, false, true));
     }
 }

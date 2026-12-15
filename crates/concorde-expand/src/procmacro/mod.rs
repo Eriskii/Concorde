@@ -319,8 +319,13 @@ impl crate::driver::Expander {
         if self.pm.is_none() {
             return Err("proc macros: no host set up".into());
         }
+        let mut roots: Vec<u32> = Vec::with_capacity(stubs.len());
+        let mut texts: Vec<String> = Vec::with_capacity(stubs.len());
         for (stub, decls) in stubs {
             let root = self.crates.get(stub as usize).ok_or("proc macros: stub crate not loaded")?.root;
+            if self.exp_of.contains_key(&root) || roots.contains(&root) {
+                return Err("proc macros: a stub crate's root was expanded already".into());
+            }
             for (idx, d) in decls.iter().enumerate() {
                 let s = self.syms.intern(&mut self.src, d.name.as_bytes());
                 let pm = self.pm.as_mut().unwrap();
@@ -335,31 +340,66 @@ impl crate::driver::Expander {
             }
             let text = stub_text(&decls);
             self.pm.as_mut().unwrap().crates.insert(stub, decls);
-            if self.exp_of.contains_key(&root) {
-                return Err("proc macros: a stub crate's root was expanded already".into());
+            roots.push(root);
+            texts.push(text);
+        }
+        if !roots.is_empty() {
+            let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let ctxs = vec![0u32; texts.len()];
+            let ranges = self.add_synth_batch(&text_refs, &ctxs)?;
+            let first_exp = self.expansions.len();
+            self.expansions.reserve(roots.len());
+            self.exp_of.reserve(roots.len());
+            let mut parse_starts: Vec<u32> = Vec::with_capacity(roots.len());
+            let mut parse_map: Vec<usize> = Vec::with_capacity(roots.len());
+            for (j, &(lo, hi)) in ranges.iter().enumerate() {
+                let root = roots[j];
+                let idx = self.expansions.len() as u32;
+                self.expansions.push(Exp {
+                    node: root,
+                    macro_id: crate::arena::NONE,
+                    lo: lo as u32,
+                    hi: hi as u32,
+                    root: crate::arena::NONE,
+                    arm: 0,
+                    ctx_base: 0,
+                    args: (0, 0),
+                });
+                self.exp_of.insert(root, idx);
+                if lo < hi {
+                    parse_starts.push(lo as u32);
+                    parse_map.push(j);
+                }
             }
-            let (lo, hi) = self.add_synth_batch(&[text.as_str()], &[0])?[0];
-            let parsed = syn.parse_items(&self.toks, lo, hi, &[lo as u32])?;
-            for e in &parsed.errors {
-                let token = e.token + lo as u32;
-                let message = format!("proc-macro stub: {}", e.message);
-                self.syntax_errors.push(SyntaxError { token, call: crate::arena::NONE, message });
+            if !parse_starts.is_empty() {
+                let batch_lo = ranges[0].0;
+                let batch_hi = ranges.last().unwrap().1;
+                let parsed = syn.parse_items(&self.toks, batch_lo, batch_hi, &parse_starts)?;
+                for e in &parsed.errors {
+                    let token = e.token + batch_lo as u32;
+                    let message = format!("proc-macro stub: {}", e.message);
+                    self.syntax_errors.push(SyntaxError { token, call: crate::arena::NONE, message });
+                }
+                let (base, parsed_roots) =
+                    self.append_parsed_roots(parsed.arena.seg(), batch_lo as u32, crate::arena::NONE);
+                let mut cur = 0usize;
+                for r in parsed_roots {
+                    let tok = self.arena.tok_lo[r as usize];
+                    if parse_starts[cur] <= tok {
+                        while cur + 1 < parse_starts.len() && parse_starts[cur + 1] <= tok {
+                            cur += 1;
+                        }
+                    } else {
+                        cur = parse_starts.partition_point(|&s| s <= tok).saturating_sub(1);
+                    }
+                    let j = parse_map[cur];
+                    self.arena.parent[r as usize] = roots[j];
+                    if self.expansions[first_exp + j].root == crate::arena::NONE {
+                        self.expansions[first_exp + j].root = r;
+                    }
+                }
+                self.kill_scan(vec![(base, self.arena.len())]);
             }
-            let base = self.append_parsed(parsed.arena.seg(), lo as u32, root);
-            let out_root = if self.arena.len() > base { base as u32 } else { crate::arena::NONE };
-            let idx = self.expansions.len() as u32;
-            self.expansions.push(Exp {
-                node: root,
-                macro_id: crate::arena::NONE,
-                lo: lo as u32,
-                hi: hi as u32,
-                root: out_root,
-                arm: 0,
-                ctx_base: 0,
-                args: (0, 0),
-            });
-            self.exp_of.insert(root, idx);
-            self.kill_scan(vec![(base, self.arena.len())]);
         }
         self.attr_scan(scan);
         Ok(())

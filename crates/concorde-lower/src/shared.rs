@@ -131,7 +131,7 @@ pub struct Shared {
     pub prefix: OnceLock<crate::canon::Prefix>,
     /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
     pub consts: Stripes<crate::ceval_share::Shared>,
-    /// Lock-free 16,384-entry direct-mapped seqlock cache for 0/1-arg base trait resolutions (`Item` <= 2 args / `Virtual`).
+    /// Lock-free 65,536-entry write-once 2-probe cache for 0/1-arg base trait resolutions (`Item` <= 2 args / `Virtual`).
     pub fast_instances: FastInstCache,
     /// True once any 0/1-arg base instance overflowed `fast_instances` (`>= 3` args, `Shim`, `Unresolved`) into `base_instances`.
     pub has_base_fallback: AtomicBool,
@@ -189,13 +189,14 @@ impl<V: Clone> Stripes<V> {
     }
 }
 
-const INST_CACHE_BITS: usize = 14;
+const INST_CACHE_BITS: usize = 16;
 const INST_CACHE_LEN: usize = 1 << INST_CACHE_BITS;
 const INST_CACHE_MASK: usize = INST_CACHE_LEN - 1;
 
 #[repr(align(32))]
 struct FastInstSlot {
-    /// Even non-zero = published snapshot; odd = active writer; 0 = empty.
+    /// Monotonic write-once state: `0` = empty, `1` = writing (claimed via CAS), `2` = published forever.
+    /// Because a published slot is never overwritten, `get` needs only `seq.load(Acquire) == 2` with zero torn reads.
     seq: AtomicU64,
     key: AtomicU64,
     /// `(tag << 32) | def_or_method`: 1 = Item(0), 2 = Item(1), 3 = Item(2), 4 = Virtual.
@@ -204,7 +205,8 @@ struct FastInstSlot {
     val1: AtomicU64,
 }
 
-/// Lock-free 16,384-entry direct-mapped seqlock cache for 0/1-arg base trait resolutions (zero mutexes across shards).
+/// Lock-free 65,536-entry immutable write-once 2-probe cache for 0/1-arg base trait resolutions (zero mutexes, zero
+/// torn reads on ARM64 weak memory; collisions fall back cleanly to `Shared::base_instances`).
 pub struct FastInstCache {
     slots: Box<[FastInstSlot]>,
 }
@@ -229,22 +231,7 @@ impl FastInstCache {
     }
 
     #[inline]
-    pub fn get(&self, key: u64) -> Option<concorde_ty::solve_cpu::Instance> {
-        let slot = &self.slots[Self::idx(key)];
-        let s1 = slot.seq.load(Ordering::Acquire);
-        if s1 == 0 || (s1 & 1) != 0 {
-            return None;
-        }
-        let k = slot.key.load(Ordering::Relaxed);
-        if k != key {
-            return None;
-        }
-        let v0 = slot.val0.load(Ordering::Relaxed);
-        let v1 = slot.val1.load(Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Acquire);
-        if slot.seq.load(Ordering::Relaxed) != s1 {
-            return None;
-        }
+    fn decode(v0: u64, v1: u64) -> Option<concorde_ty::solve_cpu::Instance> {
         let tag = (v0 >> 32) as u32;
         let def = v0 as u32;
         match tag {
@@ -256,7 +243,27 @@ impl FastInstCache {
         }
     }
 
-    /// Attempts to publish `inst` under `key`; returns `false` only if `inst`'s shape does not fit the compact cache.
+    #[inline]
+    pub fn get(&self, key: u64) -> Option<concorde_ty::solve_cpu::Instance> {
+        let i0 = Self::idx(key);
+        let i1 = (i0 + 1) & INST_CACHE_MASK;
+        for idx in [i0, i1] {
+            let slot = &self.slots[idx];
+            let state = slot.seq.load(Ordering::Acquire);
+            if state == 0 {
+                // `seq` transitions strictly monotonically `0 -> 1 -> 2` and `put(key)` always tries `i0` first,
+                // so `key` can never have been placed in `i1` while `i0` is still `0`.
+                return None;
+            }
+            if state == 2 && slot.key.load(Ordering::Relaxed) == key {
+                return Self::decode(slot.val0.load(Ordering::Relaxed), slot.val1.load(Ordering::Relaxed));
+            }
+        }
+        None
+    }
+
+    /// Attempts to publish `inst` under `key` into one of its 2 probe slots; returns `false` if `inst`'s shape does
+    /// not fit or both probe slots are already claimed by other keys (caller falls back to `StripesU64`).
     #[inline]
     pub fn put(&self, key: u64, inst: &concorde_ty::solve_cpu::Instance) -> bool {
         let (v0, v1) = match inst {
@@ -271,20 +278,37 @@ impl FastInstCache {
             }
             _ => return false,
         };
-        let slot = &self.slots[Self::idx(key)];
-        let s = slot.seq.load(Ordering::Relaxed);
-        if (s & 1) != 0 {
-            return true;
+        let i0 = Self::idx(key);
+        let i1 = (i0 + 1) & INST_CACHE_MASK;
+        for idx in [i0, i1] {
+            let slot = &self.slots[idx];
+            let state = slot.seq.load(Ordering::Acquire);
+            if state == 2 {
+                if slot.key.load(Ordering::Relaxed) == key {
+                    return true;
+                }
+                continue;
+            }
+            if state == 1 {
+                continue;
+            }
+            match slot.seq.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    slot.key.store(key, Ordering::Relaxed);
+                    slot.val0.store(v0, Ordering::Relaxed);
+                    slot.val1.store(v1, Ordering::Relaxed);
+                    slot.seq.store(2, Ordering::Release);
+                    return true;
+                }
+                Err(2) => {
+                    if slot.key.load(Ordering::Relaxed) == key {
+                        return true;
+                    }
+                }
+                Err(_) => {}
+            }
         }
-        if slot.seq.compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_err() {
-            return true;
-        }
-        std::sync::atomic::fence(Ordering::Release);
-        slot.key.store(key, Ordering::Relaxed);
-        slot.val0.store(v0, Ordering::Relaxed);
-        slot.val1.store(v1, Ordering::Relaxed);
-        slot.seq.store(s.wrapping_add(2), Ordering::Release);
-        true
+        false
     }
 }
 
@@ -347,7 +371,7 @@ impl crate::cx::Cx<'_> {
                     self.inst_cache_1.insert(k, inst.clone());
                     return inst;
                 }
-                if self.sh.has_base_fallback.load(Ordering::Relaxed)
+                if self.sh.has_base_fallback.load(Ordering::Acquire)
                     && let Some(inst) = self.sh.base_instances.get(k)
                 {
                     self.inst_cache_1.insert(k, inst.clone());
@@ -365,7 +389,7 @@ impl crate::cx::Cx<'_> {
                 if shareable && !self.sh.fast_instances.put(k, &inst) {
                     self.sh.base_instances.put(k, inst.clone());
                     if !self.sh.has_base_fallback.load(Ordering::Relaxed) {
-                        self.sh.has_base_fallback.store(true, Ordering::Relaxed);
+                        self.sh.has_base_fallback.store(true, Ordering::Release);
                     }
                 }
             }
@@ -544,5 +568,71 @@ mod tests {
         assert_eq!(c.get(3), Some(i2));
         assert_eq!(c.get(4), None);
         assert_eq!(c.get(5), Some(v));
+    }
+
+    #[test]
+    fn fast_inst_cache_concurrent_collisions_never_tear() {
+        use concorde_ty::solve_cpu::Instance;
+        use std::sync::{Arc, Barrier};
+
+        // Construct 6 distinct keys that all collide on the exact same primary bucket `idx(k) == target_idx`,
+        // forcing 2-probe occupancy + StripesU64 fallback under 8-thread concurrent read/write pressure.
+        let target_idx = super::FastInstCache::idx(42);
+        let mut keys = Vec::new();
+        let mut cand = 1u64;
+        while keys.len() < 6 {
+            if super::FastInstCache::idx(cand) == target_idx {
+                keys.push(cand);
+            }
+            cand += 1;
+        }
+        let expected: Vec<(u64, Instance)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                let inst = match i % 4 {
+                    0 => Instance::Item { def: 1000 + i as u32, args: vec![] },
+                    1 => Instance::Item { def: 2000 + i as u32, args: vec![10 + i as u32] },
+                    2 => Instance::Item { def: 3000 + i as u32, args: vec![20 + i as u32, 30 + i as u32] },
+                    _ => Instance::Virtual { method: 4000 + i as u32, slot: i as u32 },
+                };
+                (k, inst)
+            })
+            .collect();
+
+        for _round in 0..32 {
+            let cache = Arc::new(super::FastInstCache::new());
+            let fallback = Arc::new(super::StripesU64::new());
+            let barrier = Arc::new(Barrier::new(8));
+            let expected = Arc::new(expected.clone());
+            std::thread::scope(|s| {
+                for tid in 0..8usize {
+                    let cache = Arc::clone(&cache);
+                    let fallback = Arc::clone(&fallback);
+                    let barrier = Arc::clone(&barrier);
+                    let expected = Arc::clone(&expected);
+                    s.spawn(move || {
+                        barrier.wait();
+                        for iter in 0..2000usize {
+                            let (k, ref want) = expected[(tid + iter) % expected.len()];
+                            if let Some(got) = cache.get(k) {
+                                assert_eq!(&got, want, "torn read detected on key {k}");
+                            } else if !cache.put(k, want) {
+                                fallback.put(k, want.clone());
+                            }
+                            if let Some(got) = cache.get(k) {
+                                assert_eq!(&got, want, "torn read after put on key {k}");
+                            } else if let Some(got) = fallback.get(k) {
+                                assert_eq!(&got, want, "fallback mismatch on key {k}");
+                            }
+                        }
+                    });
+                }
+            });
+            for (k, want) in expected.iter() {
+                let got = cache.get(*k).or_else(|| fallback.get(*k));
+                assert_eq!(got.as_ref(), Some(want), "key {k} must be retrievable from cache or fallback");
+            }
+        }
     }
 }

@@ -427,7 +427,7 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             let close_spacing = next_spacing(b, i);
             let inner = std::mem::replace(&mut cur, outer);
             push_tree(
-                Rc::make_mut(&mut cur),
+                Rc::get_mut(&mut cur).unwrap(),
                 Tree::Group { delim, open: span, close: span, open_spacing, close_spacing, stream: inner },
             );
             continue;
@@ -511,7 +511,7 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             return None;
         };
         let spacing = next_spacing(b, i);
-        push_tree(Rc::make_mut(&mut cur), Tree::Token(tok, spacing, span));
+        push_tree(Rc::get_mut(&mut cur).unwrap(), Tree::Token(tok, spacing, span));
     }
     if !stack.is_empty() {
         return None;

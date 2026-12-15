@@ -287,6 +287,9 @@ impl Fx<'_, '_, '_> {
             return None;
         }
         match self.nk(n) {
+            k::E_LIT if self.tb.body.lit[n as usize] == concorde_check::ast::lit::BOOL => {
+                Some(self.tb.body.litval[n as usize] != 0)
+            }
             k::E_PAREN => self.try_const_bool(self.kids(n)[0]),
             k::E_UNARY
                 if self.fl(n) & 3 == k::U_NOT && self.nty(n).ok() == Some(concorde_ty::consts::ty::BOOL) =>

@@ -63,7 +63,7 @@ pub fn get_stream(r: &mut R) -> Ts {
                 Tree::Token(Tok::Doc { inner, block, text }, sp, get_sp(r))
             }
         };
-        push_tree(Rc::make_mut(&mut cur), t);
+        push_tree(Rc::get_mut(&mut cur).unwrap(), t);
     }
     cur
 }
@@ -223,15 +223,19 @@ impl Server<'_> {
                     match tok {
                         Tok::Op(o) => {
                             let n = o.len();
-                            // A span as long as the operator is split per character; another is kept whole.
-                            let whole = span.hi >= span.lo && (span.hi - span.lo) as usize == n;
-                            for i in 0..n {
-                                let sp = if whole {
-                                    Sp { lo: span.lo + i as u32, hi: span.lo + i as u32 + 1, ..*span }
-                                } else {
-                                    *span
-                                };
-                                self.put_punct(w, o.at(i), if i + 1 == n { joint } else { true }, sp);
+                            if n == 1 {
+                                self.put_punct(w, o.at(0), joint, *span);
+                            } else {
+                                // A span as long as the operator is split per character; another is kept whole.
+                                let whole = span.hi >= span.lo && (span.hi - span.lo) as usize == n;
+                                for i in 0..n {
+                                    let sp = if whole {
+                                        Sp { lo: span.lo + i as u32, hi: span.lo + i as u32 + 1, ..*span }
+                                    } else {
+                                        *span
+                                    };
+                                    self.put_punct(w, o.at(i), if i + 1 == n { joint } else { true }, sp);
+                                }
                             }
                         }
                         Tok::Ident { sym, raw } => self.put_ident(w, sym, *raw, *span),
@@ -250,7 +254,7 @@ impl Server<'_> {
                             }
                             let sym = Txt::new(&escaped);
                             let mut stream = alloc_ts(3);
-                            let sv = Rc::make_mut(&mut stream);
+                            let sv = Rc::get_mut(&mut stream).unwrap();
                             sv.push(Tree::Token(Tok::Ident { sym: Txt::of("doc"), raw: false }, ALONE, *span));
                             sv.push(Tree::Token(Tok::Op(Op::ch(b'=')), ALONE, *span));
                             sv.push(Tree::Token(Tok::Lit { kind: lit::STR, hashes: 0, sym, suffix: None }, ALONE, *span));

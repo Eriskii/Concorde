@@ -125,31 +125,81 @@ impl Chk<'_> {
             return false;
         }
         let ng = self.w.gen_total[item as usize] as usize;
+        // Fast path for bare `self` (`Param(idx)`) and `&self` / `&mut self` (`&Param(idx)` / `&mut Param(idx)`):
+        // ~90% of Rust method signatures bind one parameter with zero unification scratch or canonicalization.
+        if adj != 0 && adj != UNSET && adj & CONST_TAG == 0 {
+            let tcx = &self.s.tcx;
+            let p0e = tcx.ent(input0);
+            if p0e[0] == tk::PARAM {
+                let idx = p0e[1] as usize;
+                if idx >= ng {
+                    return false;
+                }
+                if let Some(out) = out_pbind {
+                    out.clear();
+                    out.resize(ng, UNSET);
+                    out[idx] = adj;
+                }
+                return true;
+            }
+            if matches!(p0e[0], tk::REF | tk::REF_MUT) {
+                let ae = tcx.ent(adj);
+                if ae[0] == p0e[0] {
+                    let (inner_p, inner_t) = (p0e[1], ae[1]);
+                    if inner_p != 0
+                        && inner_p != UNSET
+                        && inner_p & CONST_TAG == 0
+                        && inner_t != 0
+                        && inner_t != UNSET
+                        && inner_t & CONST_TAG == 0
+                    {
+                        let ipe = tcx.ent(inner_p);
+                        if ipe[0] == tk::PARAM {
+                            let idx = ipe[1] as usize;
+                            if idx >= ng {
+                                return false;
+                            }
+                            if let Some(out) = out_pbind {
+                                out.clear();
+                                out.resize(ng, UNSET);
+                                out[idx] = inner_t;
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if self.s.tcx.arg_flags(adj) & tf::HAS_INFER == 0 {
+            let tcx = &self.s.tcx;
+            let st = &mut self.scratch_tmp.probe_ustate;
+            st.pbind.clear();
+            st.pbind.resize(ng, UNSET);
+            st.ivar.clear();
+            st.ipat.clear();
+            st.deferred.clear();
+            let matched = unify_args(tcx, &[input0], &[adj], st, false);
+            if matched && let Some(out) = out_pbind {
+                out.clear();
+                out.extend_from_slice(&st.pbind);
+            }
+            return matched;
+        }
         let mut st = std::mem::take(&mut self.scratch_tmp.probe_ustate);
         st.pbind.clear();
         st.pbind.resize(ng, UNSET);
         st.ivar.clear();
         st.ipat.clear();
         st.deferred.clear();
-        let ok = if self.s.tcx.arg_flags(adj) & tf::HAS_INFER == 0 {
-            let matched = unify_args(&self.s.tcx, &[input0], &[adj], &mut st, false);
-            if matched && let Some(out) = out_pbind {
-                out.clear();
-                out.extend_from_slice(&st.pbind);
+        let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
+        let ok = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false);
+        if ok && let Some(out) = out_pbind {
+            out.clear();
+            out.reserve(st.pbind.len());
+            for &t in &st.pbind {
+                out.push(if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) });
             }
-            matched
-        } else {
-            let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
-            let matched = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false);
-            if matched && let Some(out) = out_pbind {
-                out.clear();
-                out.reserve(st.pbind.len());
-                for &t in &st.pbind {
-                    out.push(if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) });
-                }
-            }
-            matched
-        };
+        }
         self.scratch_tmp.probe_ustate = st;
         ok
     }
@@ -322,47 +372,62 @@ impl Chk<'_> {
         all_for_name
             .iter()
             .copied()
-            .filter(|(t, _)| traits.binary_search(t).is_ok() || dyn_traits.contains(t))
+            .filter(|(t, _)| traits.binary_search(t).is_ok() || (!dyn_traits.is_empty() && dyn_traits.contains(t)))
             .collect()
     }
 
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
     pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
         let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
+        let facts = self.f;
         // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
         // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
-        let mut inh_all: Vec<(u32, u32)> = vec![];
+        let mut inh_all_vec: Vec<(u32, u32)> = Vec::new();
         let extra_steps = if self.bi[bi].arbitrary_self_types { self.receiver_steps(bi, &steps) } else { Vec::new() };
         // So are the methods of the where-clauses on a type parameter of the chain (rustc's
         // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
         // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
         // gives every `TypedValueParser` (clap's `AnyValueParser`).
-        let mut param_cands: Vec<(u32, u32, u32)> = vec![];
-        for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
-            let ss = self.shallow(s);
+        let mut param_cands: Vec<(u32, u32, u32)> = Vec::new();
+        let inh_all: &[(u32, u32)] = if steps.len() == 1 && extra_steps.is_empty() {
+            let ss = self.shallow(steps[0].0);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
-            for &c in self.f.inherent_methods.get(&(simp, name)).into_iter().flatten() {
-                if !inh_all.contains(&c) {
-                    inh_all.push(c);
-                }
-            }
             if self.kind(ss) == tk::PARAM {
                 for tr in self.param_bound_traits(bi, ss) {
-                    for &(t, item) in self.f.methods_by_name.get(&name).into_iter().flatten() {
+                    for &(t, item) in facts.methods_by_name.get(&name).into_iter().flatten() {
                         if t == tr && !param_cands.contains(&(t, item, ss)) {
                             param_cands.push((t, item, ss));
                         }
                     }
                 }
             }
-        }
+            facts.inherent_methods.get(&(simp, name)).map_or(&[], Vec::as_slice)
+        } else {
+            for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
+                let ss = self.shallow(s);
+                let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
+                for &c in facts.inherent_methods.get(&(simp, name)).into_iter().flatten() {
+                    if !inh_all_vec.contains(&c) {
+                        inh_all_vec.push(c);
+                    }
+                }
+                if self.kind(ss) == tk::PARAM {
+                    for tr in self.param_bound_traits(bi, ss) {
+                        for &(t, item) in facts.methods_by_name.get(&name).into_iter().flatten() {
+                            if t == tr && !param_cands.contains(&(t, item, ss)) {
+                                param_cands.push((t, item, ss));
+                            }
+                        }
+                    }
+                }
+            }
+            &inh_all_vec
+        };
         // Trait candidates are gathered lazily: ~70-80% of calls resolve to an inherent method at step 0 and never
         // need `traits_for` / `methods_by_name` lookup.
         let mut tcands_opt: Option<Vec<(u32, u32)>> = None;
         let mut unstable_pick: Option<Pick> = None;
         let pin_ergonomics = self.bi[bi].pin_ergonomics;
-        let mut inh_hits: Vec<u32> = Vec::new();
-        let mut unstable_hits: Vec<u32> = Vec::new();
         let mut hits: Vec<(u32, u32)> = Vec::new();
         let mut unproven: Vec<u32> = Vec::new();
         let mut pb: Vec<u32> = Vec::new();
@@ -381,11 +446,11 @@ impl Chk<'_> {
                 }
                 let adj = self.adjusted_ty(s, mode);
                 if !inh_all.is_empty() {
-                    inh_hits.clear();
+                    let (mut inh_first, mut inh_count) = (UNSET, 0u32);
                     // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
                     // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
-                    unstable_hits.clear();
-                    for &(_imp, item) in &inh_all {
+                    let (mut unst_first, mut unst_count) = (UNSET, 0u32);
+                    for &(_imp, item) in inh_all {
                         // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
                         // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
                         if !self.field_visible(bi, item) {
@@ -393,24 +458,32 @@ impl Chk<'_> {
                         }
                         if self.xform_matches_bool(item, adj) {
                             if self.unstable_here(bi, item) {
-                                unstable_hits.push(item);
+                                if unst_count == 0 {
+                                    unst_first = item;
+                                }
+                                unst_count += 1;
                             } else {
-                                inh_hits.push(item);
+                                if inh_count == 0 {
+                                    inh_first = item;
+                                }
+                                inh_count += 1;
                             }
                         }
                     }
-                    if inh_hits.is_empty() && !unstable_hits.is_empty() {
+                    if inh_count == 0 && unst_count > 0 {
                         let tcands = tcands_opt.get_or_insert_with(|| self.collect_tcands(bi, g, name, &steps));
                         let any_trait = tcands.iter().any(|&(tr, item)| {
                             self.xform_match_into(item, adj, Some(&mut pb)) && self.trait_applicable(bi, tr, &pb)
                         });
                         if !any_trait {
-                            std::mem::swap(&mut inh_hits, &mut unstable_hits);
+                            inh_first = unst_first;
+                            inh_count = unst_count;
                         }
                     }
-                    if let Some(&item) = inh_hits.first() {
+                    if inh_count > 0 {
+                        let item = inh_first;
                         // Several impls fit a receiver that still has unknowns: not decidable yet.
-                        if inh_hits.len() > 1
+                        if inh_count > 1
                             && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                             && self.phase < 1
                         {
@@ -423,7 +496,7 @@ impl Chk<'_> {
                         // split an internal node lost the edge (rule 465).
                         if self.phase < 1
                             && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                            && self.other_mode_fits(bi, s, mode, item, &inh_all)
+                            && self.other_mode_fits(bi, s, mode, item, inh_all)
                         {
                             return None;
                         }
@@ -627,8 +700,29 @@ impl Chk<'_> {
 
     /// Whether `sup` is a supertrait of the trait `sub` (transitively; not `sub` itself).
     pub fn is_supertrait(&self, sup: u32, sub: u32) -> bool {
-        let mut todo = vec![sub];
-        let mut seen: Vec<u32> = vec![];
+        let mut has_direct = false;
+        for pr in self.w.preds_of(sub) {
+            if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 {
+                if pr.b == sup {
+                    return true;
+                }
+                has_direct = true;
+            }
+        }
+        if !has_direct {
+            return false;
+        }
+        let mut todo: Vec<u32> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        for pr in self.w.preds_of(sub) {
+            if pr.kind == concorde_ty::consts::pk::TRAIT
+                && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0
+                && !seen.contains(&pr.b)
+            {
+                seen.push(pr.b);
+                todo.push(pr.b);
+            }
+        }
         while let Some(t) = todo.pop() {
             for pr in self.w.preds_of(t) {
                 if pr.kind == concorde_ty::consts::pk::TRAIT

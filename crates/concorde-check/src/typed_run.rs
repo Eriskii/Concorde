@@ -1066,4 +1066,157 @@ mod tests {
         drop(root);
         assert_eq!(done.load(Ordering::Acquire), 5);
     }
+
+    #[test]
+    fn env_later_concurrent_switchover_is_bit_identical() {
+        use super::{EnvLater, run_typed_beside};
+        use crate::ast::{Body, k, lit};
+        use crate::exec::Verdict;
+        use crate::facts::Facts;
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::{NONE, pk, tf, tk, ty};
+        use concorde_ty::interner::TyView;
+        use concorde_ty::solve_cpu::consts::LANG;
+        use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, LangDefs, Pred};
+        use concorde_ty::solve_cpu::{Tcx, World, simp_of};
+
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        let mut base = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
+        let u8_ty = ty::UINT0;
+        let args_u8 = base.intern_list(&[u8_ty]);
+        let self_param = base.mk(tk::PARAM, 0, 0);
+        let ref_self = base.mk(tk::REF, self_param, 0);
+        let args_ref_self = base.intern_list(&[ref_self]);
+        let fn_list = base.intern_list(&[0, u8_ty]);
+        let fn_ty = base.mk(tk::FN_PTR, fn_list, 0);
+        base.freeze();
+
+        let n_defs = 5usize;
+        let u8_simp = simp_of(&base, u8_ty);
+        let mut tseg = vec![[0, NONE, 0]; n_defs];
+        tseg[2] = [0, NONE, 1];
+        let mut pred_first = vec![0u32; n_defs];
+        let mut pred_count = vec![0u32; n_defs];
+        pred_first[2] = 0;
+        pred_count[2] = 1;
+        pred_first[4] = 1;
+        pred_count[4] = 1;
+        let mut ty_of = vec![0u32; n_defs];
+        ty_of[4] = fn_ty;
+        let w = World {
+            defs: vec![
+                DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 2, node: 0 },
+                DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 },
+                DefInfo { kind: dk::FN, parent: 0, name: 3, node: 0 },
+            ],
+            gen_total: vec![0, 1, 1, 0, 0],
+            gen_own: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            ty_of,
+            pred_first,
+            pred_count,
+            preds: vec![
+                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
+            ],
+            impls: vec![ImplRec {
+                def: 3,
+                trait_def: 2,
+                self_ty: u8_ty,
+                flags: 0,
+                simp: u8_simp,
+                tref: args_u8,
+                node: 0,
+                reservation: false,
+            }],
+            impl_trait: vec![NONE, NONE, NONE, 2, NONE],
+            tent: vec![[2, u8_simp, 0]],
+            tseg,
+            spec_parent: vec![NONE],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        let mut f = Facts {
+            syms: vec!["m".into(), "SupTr".into(), "MyTr".into(), "f".into()],
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        f.parents[4] = 0;
+
+        let mut b = Body { def: 4, ..Default::default() };
+        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
+        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
+        let fn_n = push(&mut b, k::FN, 0, 3, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
+        let lit_n = push(&mut b, k::E_LIT, 0, 0, stmt);
+        b.lit[lit_n as usize] = lit::INT;
+        b.litval[lit_n as usize] = 42;
+        close(&mut b, lit_n);
+        close(&mut b, stmt);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let bodies: Vec<Body> = (0..16).map(|_| b.clone()).collect();
+
+        // Run 1: EnvLater pre-filled before checking.
+        let pre_later = EnvLater::new();
+        let _ = pre_later.set(Some(crate::gpu::env::build_beside(&w, &base, &[4], 2)));
+        let (pre_run, pre_tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), 4, 4000, 1, Some(&pre_later));
+
+        // Run 2: EnvLater built concurrently beside workers (mid-run switchover).
+        let conc_later = EnvLater::new();
+        let (conc_run, conc_tcx) = std::thread::scope(|sc| {
+            let (w_r, base_r, later_r) = (&w, &base, &conc_later);
+            sc.spawn(move || {
+                crate::gpu::env::build_beside_then(w_r, base_r, &[4], 2, &|| false, &|t, env| {
+                    let _ = later_r.set(Some((t, env)));
+                });
+            });
+            run_typed_beside(&f, &w, &base, bodies, 4, 4000, 1, Some(&conc_later))
+        });
+
+        assert_eq!(pre_run.verdicts, vec![Verdict::Clean; 16]);
+        assert_eq!(pre_run.verdicts, conc_run.verdicts);
+        assert_eq!(pre_run.typed.len(), conc_run.typed.len());
+        for (a, b) in pre_run.typed.iter().zip(&conc_run.typed) {
+            assert_eq!(a.def, b.def);
+            assert_eq!(a.ty, b.ty);
+            assert_eq!(a.callee, b.callee);
+            assert_eq!(a.ty[lit_n as usize], u8_ty);
+        }
+        assert_eq!(pre_tcx.n_ents(), conc_tcx.n_ents());
+        assert_eq!(pre_tcx.pool_len(), conc_tcx.pool_len());
+        for id in 0..pre_tcx.n_ents() as u32 {
+            assert_eq!(pre_tcx.ent(id), conc_tcx.ent(id));
+        }
+        join_bg_drops();
+    }
 }

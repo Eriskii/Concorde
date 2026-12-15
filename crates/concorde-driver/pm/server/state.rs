@@ -106,6 +106,8 @@ impl Cache {
 /// Reusable per-expansion allocations kept across invocations in `serve()` (zero `malloc`/`free` per expansion).
 pub(super) struct Scratch {
     pub streams: Vec<Option<Ts>>,
+    /// Recycled `1`-based stream handle slots so long macros (e.g. `Logos`) keep `streams` tiny and L1-hot.
+    free_handles: Vec<u32>,
     spans: Spans,
     pub saved: Vec<Sp>,
     pub diags: Vec<Diag>,
@@ -117,6 +119,7 @@ impl Scratch {
     pub fn new() -> Scratch {
         Scratch {
             streams: Vec::with_capacity(256),
+            free_handles: Vec::with_capacity(256),
             spans: Spans::new(),
             saved: Vec::new(),
             diags: Vec::new(),
@@ -130,17 +133,30 @@ impl Scratch {
                 recycle_ts(ts);
             }
         }
+        self.free_handles.clear();
         self.spans.clear();
         self.saved.clear();
         self.diags.clear();
         self.reply.clear();
     }
 
+    pub fn alloc_handle(&mut self, ts: Ts) -> u32 {
+        if let Some(h) = self.free_handles.pop() {
+            self.streams[(h - 1) as usize] = Some(ts);
+            return h;
+        }
+        self.streams.push(Some(ts));
+        self.streams.len() as u32
+    }
+
     pub fn try_take_stream(&mut self, h: u32) -> Result<Ts, &'static str> {
-        self.streams
+        let ts = self
+            .streams
             .get_mut((h as usize).wrapping_sub(1))
             .and_then(Option::take)
-            .ok_or("proc-macro server: use-after-free in `proc_macro` handle")
+            .ok_or("proc-macro server: use-after-free in `proc_macro` handle")?;
+        self.free_handles.push(h);
+        Ok(ts)
     }
 }
 
@@ -167,8 +183,7 @@ impl<'a> Server<'a> {
 
     /// A new handle for `ts`.
     pub fn ts(&mut self, ts: Ts) -> u32 {
-        self.scratch.streams.push(Some(ts));
-        self.scratch.streams.len() as u32
+        self.scratch.alloc_handle(ts)
     }
 
     /// The stream of handle `h`, which ends.
@@ -279,14 +294,24 @@ struct Spans {
     all: Vec<Sp>,
     slots: Vec<u32>,
     mask: usize,
+    /// 1-entry MRU cache: consecutive tokens in `quote!`/`Logos`/`syn` almost always share the same `Sp`.
+    last_sp: Sp,
+    last_h: u32,
 }
 
 impl Spans {
     fn new() -> Spans {
-        Spans { all: Vec::with_capacity(256), slots: vec![0; 1024], mask: 1023 }
+        Spans {
+            all: Vec::with_capacity(256),
+            slots: vec![0; 1024],
+            mask: 1023,
+            last_sp: Sp { lo: 0, hi: 0, ctx: 0, file: u32::MAX },
+            last_h: 0,
+        }
     }
 
     fn clear(&mut self) {
+        self.last_h = 0;
         if !self.all.is_empty() {
             self.all.clear();
             // SAFETY: `self.slots` owns `self.slots.len()` `u32`s.
@@ -302,6 +327,9 @@ impl Spans {
     }
 
     fn get(&self, h: u32) -> Result<Sp, &'static str> {
+        if h == self.last_h && h != 0 {
+            return Ok(self.last_sp);
+        }
         let i = (h as usize).wrapping_sub(1);
         if i >= self.all.len() {
             return Err("proc-macro server: span handle unknown");
@@ -311,6 +339,9 @@ impl Spans {
     }
 
     fn intern(&mut self, s: Sp) -> u32 {
+        if self.last_h != 0 && self.last_sp == s {
+            return self.last_h;
+        }
         if (self.all.len() + 1) * 2 > self.mask + 1 {
             self.grow();
         }
@@ -326,11 +357,15 @@ impl Spans {
                 let h = self.all.len() as u32;
                 // SAFETY: as above (`slots` did not move).
                 unsafe { *(at as *mut u32) = h };
+                self.last_sp = s;
+                self.last_h = h;
                 return h;
             }
             // SAFETY: as above.
             let t = unsafe { *((all + (h as usize - 1) * std::mem::size_of::<Sp>()) as *const Sp) };
             if t.lo == s.lo && t.hi == s.hi && t.ctx == s.ctx && t.file == s.file {
+                self.last_sp = s;
+                self.last_h = h;
                 return h;
             }
             i = (i + 1) & self.mask;

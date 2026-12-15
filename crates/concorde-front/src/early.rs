@@ -552,6 +552,26 @@ impl<'a> Part<'a> {
             *cur
         };
         // Per range of nodes, the first root of each piece met in it (pieces come in node order).
+        const _: () = assert!(NONE == u32::MAX);
+        #[inline]
+        fn has_none_16(slice: &[u32], idx: usize) -> bool {
+            #[cfg(target_arch = "aarch64")]
+            if concorde_cpu::Capabilities::global().has_neon() {
+                use std::arch::aarch64::*;
+                // SAFETY: caller ensures `idx + 16 <= slice.len()`; NEON is standard on aarch64.
+                unsafe {
+                    let p = slice.as_ptr().add(idx);
+                    let m0 = vmaxq_u32(vld1q_u32(p), vld1q_u32(p.add(4)));
+                    let m1 = vmaxq_u32(vld1q_u32(p.add(8)), vld1q_u32(p.add(12)));
+                    return vmaxvq_u32(vmaxq_u32(m0, m1)) == NONE;
+                }
+            }
+            let mut any = false;
+            for &x in &slice[idx..idx + 16] {
+                any |= x == NONE;
+            }
+            any
+        }
         let ranges = n.div_ceil(BLOCKS_RANGE);
         let mut firsts: Vec<Vec<(usize, u32)>> = vec![vec![]; ranges];
         let slot_ptr = SyncSlotPtr(firsts.as_mut_ptr());
@@ -562,17 +582,9 @@ impl<'a> Part<'a> {
             let mut cur = self.at.partition_point(|&s| s <= tok_lo[lo]).saturating_sub(1).min(pieces - 1);
             let slice = &parent[lo..hi];
             let mut idx = 0;
-            while idx + 8 <= slice.len() {
-                let any = (slice[idx] == NONE)
-                    | (slice[idx + 1] == NONE)
-                    | (slice[idx + 2] == NONE)
-                    | (slice[idx + 3] == NONE)
-                    | (slice[idx + 4] == NONE)
-                    | (slice[idx + 5] == NONE)
-                    | (slice[idx + 6] == NONE)
-                    | (slice[idx + 7] == NONE);
-                if any {
-                    for k in idx..idx + 8 {
+            while idx + 16 <= slice.len() {
+                if has_none_16(slice, idx) {
+                    for k in idx..idx + 16 {
                         if slice[k] == NONE {
                             let p = piece_of(&mut cur, tok_lo[lo + k]);
                             if out.last().is_none_or(|&(q, _)| q != p) {
@@ -581,7 +593,7 @@ impl<'a> Part<'a> {
                         }
                     }
                 }
-                idx += 8;
+                idx += 16;
             }
             while idx < slice.len() {
                 if slice[idx] == NONE {

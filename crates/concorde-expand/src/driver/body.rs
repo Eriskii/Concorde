@@ -242,6 +242,26 @@ impl Expander {
     /// The nodes from `base` on that have no parent (the roots of a parse appended there), in order: found on the pool
     /// (a scan of millions of nodes after a body round), or directly on the calling thread for small segments.
     pub(super) fn roots_from(&self, base: usize) -> Vec<u32> {
+        const _: () = assert!(NONE == u32::MAX);
+        #[inline]
+        fn has_none_16(slice: &[u32], idx: usize) -> bool {
+            #[cfg(target_arch = "aarch64")]
+            if concorde_cpu::Capabilities::global().has_neon() {
+                use std::arch::aarch64::*;
+                // SAFETY: caller ensures `idx + 16 <= slice.len()`; NEON is standard on aarch64.
+                unsafe {
+                    let p = slice.as_ptr().add(idx);
+                    let m0 = vmaxq_u32(vld1q_u32(p), vld1q_u32(p.add(4)));
+                    let m1 = vmaxq_u32(vld1q_u32(p.add(8)), vld1q_u32(p.add(12)));
+                    return vmaxvq_u32(vmaxq_u32(m0, m1)) == NONE;
+                }
+            }
+            let mut any = false;
+            for &x in &slice[idx..idx + 16] {
+                any |= x == NONE;
+            }
+            any
+        }
         let parent = &self.arena.parent;
         let n = parent.len().saturating_sub(base);
         if n <= 2 * ROOTS_RANGE {
@@ -255,23 +275,15 @@ impl Expander {
             let slice = &parent[lo..hi];
             let mut out = vec![];
             let mut idx = 0;
-            while idx + 8 <= slice.len() {
-                let any = (slice[idx] == NONE)
-                    | (slice[idx + 1] == NONE)
-                    | (slice[idx + 2] == NONE)
-                    | (slice[idx + 3] == NONE)
-                    | (slice[idx + 4] == NONE)
-                    | (slice[idx + 5] == NONE)
-                    | (slice[idx + 6] == NONE)
-                    | (slice[idx + 7] == NONE);
-                if any {
-                    for k in idx..idx + 8 {
+            while idx + 16 <= slice.len() {
+                if has_none_16(slice, idx) {
+                    for k in idx..idx + 16 {
                         if slice[k] == NONE {
                             out.push((lo + k) as u32);
                         }
                     }
                 }
-                idx += 8;
+                idx += 16;
             }
             while idx < slice.len() {
                 if slice[idx] == NONE {

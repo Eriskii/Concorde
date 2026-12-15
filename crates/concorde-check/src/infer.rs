@@ -215,7 +215,14 @@ impl Infer {
         matches!(tcx.list(c & !CONST_TAG), &[ck::INFER, ..])
     }
 
+    #[inline]
     pub fn resolve(&self, tcx: &mut Tcx, t: u32) -> u32 {
+        if t == UNSET || t == 0 {
+            return t;
+        }
+        if t & CONST_TAG == 0 && tcx.flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
         tcx.resolve_all(t, &self.ivar)
     }
 

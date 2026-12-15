@@ -54,10 +54,12 @@ impl W<'_> {
         }
     }
     fn span(&mut self, s: PmSpan) {
-        self.u32(s.lo);
-        self.u32(s.hi);
-        self.u32(s.ctx);
-        self.u32(s.file);
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&s.lo.to_le_bytes());
+        b[4..8].copy_from_slice(&s.hi.to_le_bytes());
+        b[8..12].copy_from_slice(&s.ctx.to_le_bytes());
+        b[12..16].copy_from_slice(&s.file.to_le_bytes());
+        self.0.extend_from_slice(&b);
     }
     fn stream(&mut self, toks: &[PmTok]) {
         self.0.reserve(4 + toks.len().saturating_mul(28));
@@ -118,7 +120,14 @@ impl R<'_> {
         if self.u8()? == 0 { self.str().map(Some) } else { Ok(None) }
     }
     fn span(&mut self) -> Result<PmSpan, String> {
-        Ok(PmSpan { lo: self.u32()?, hi: self.u32()?, ctx: self.u32()?, file: self.u32()? })
+        let b = self.0.get(self.1..self.1 + 16).ok_or("proc-macro host: a short message")?;
+        self.1 += 16;
+        Ok(PmSpan {
+            lo: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            hi: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            ctx: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            file: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+        })
     }
     fn stream(&mut self) -> Result<Vec<PmTok>, String> {
         let n = self.u32()? as usize;

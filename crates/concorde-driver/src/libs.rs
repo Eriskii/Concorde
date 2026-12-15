@@ -78,55 +78,63 @@ pub fn disambiguator(name: &str, metadata: &[String]) -> u64 {
 }
 
 fn abs(p: &str) -> String {
+    if p.starts_with('/') && !p.ends_with('/') && !p.contains("/.") && !p.contains("//") {
+        return p.to_string();
+    }
     std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned())
 }
 
 impl Manifest {
     pub fn to_text(&self) -> String {
-        let mut s = String::with_capacity(4096);
-        s.push_str(MAGIC);
-        s.push('\n');
-        let mut line = |k: &str, v: &str| {
+        use std::fmt::Write as _;
+        fn line(s: &mut String, k: &str, v: &str) {
             s.push_str(k);
             s.push('\t');
             s.push_str(v);
             s.push('\n');
-        };
-        line("name", &self.name);
-        line("type", &self.crate_type);
-        line("edition", &self.edition.to_string());
-        line("root", &self.root.to_string_lossy());
-        line("given", &self.given);
-        line("overflow-checks", if self.overflow_checks { "1" } else { "0" });
+        }
+        let mut s = String::with_capacity(8192);
+        s.push_str(MAGIC);
+        s.push('\n');
+        line(&mut s, "name", &self.name);
+        line(&mut s, "type", &self.crate_type);
+        let _ = writeln!(s, "edition\t{}", self.edition);
+        line(&mut s, "root", &self.root.to_string_lossy());
+        line(&mut s, "given", &self.given);
+        line(&mut s, "overflow-checks", if self.overflow_checks { "1" } else { "0" });
         for c in &self.cfgs {
-            line("cfg", c);
+            line(&mut s, "cfg", c);
         }
         for (n, p) in &self.externs {
-            line(
-                "extern",
-                &match p {
-                    Some(p) => format!("{n}={p}"),
-                    None => n.clone(),
-                },
-            );
+            s.push_str("extern\t");
+            s.push_str(n);
+            if let Some(p) = p {
+                s.push('=');
+                s.push_str(p);
+            }
+            s.push('\n');
         }
         for d in &self.search {
-            line("search", d);
+            line(&mut s, "search", d);
         }
         for (k, v) in &self.env {
-            line("env", &format!("{k}={v}"));
+            s.push_str("env\t");
+            s.push_str(k);
+            s.push('=');
+            s.push_str(v);
+            s.push('\n');
         }
         for l in &self.link {
-            line("link", l);
+            line(&mut s, "link", l);
         }
         for d in &self.framework_search {
-            line("framework-search", d);
+            line(&mut s, "framework-search", d);
         }
         for f in &self.frameworks {
-            line("framework", f);
+            line(&mut s, "framework", f);
         }
         for m in &self.metadata {
-            line("metadata", m);
+            line(&mut s, "metadata", m);
         }
         s
     }
@@ -136,10 +144,15 @@ impl Manifest {
         if lines.next() != Some(MAGIC) {
             return Err("not a concorde library manifest".into());
         }
-        let mut m = Manifest::default();
+        let mut m = Manifest {
+            cfgs: Vec::with_capacity(16),
+            externs: Vec::with_capacity(8),
+            search: Vec::with_capacity(2),
+            env: Vec::with_capacity(64),
+            ..Default::default()
+        };
         for l in lines {
             let Some((k, v)) = l.split_once('\t') else { continue };
-            let pair = |v: &str| v.split_once('=').map(|(a, b)| (a.to_string(), b.to_string()));
             match k {
                 "name" => m.name = v.into(),
                 "type" => m.crate_type = v.into(),
@@ -148,12 +161,16 @@ impl Manifest {
                 "given" => m.given = v.into(),
                 "overflow-checks" => m.overflow_checks = v == "1",
                 "cfg" => m.cfgs.push(v.into()),
-                "extern" => m.externs.push(match pair(v) {
-                    Some((n, p)) => (n, Some(p)),
+                "extern" => m.externs.push(match v.split_once('=') {
+                    Some((n, p)) => (n.into(), Some(p.into())),
                     None => (v.into(), None),
                 }),
                 "search" => m.search.push(v.into()),
-                "env" => m.env.extend(pair(v)),
+                "env" => {
+                    if let Some((a, b)) = v.split_once('=') {
+                        m.env.push((a.into(), b.into()));
+                    }
+                }
                 "link" => m.link.push(v.into()),
                 "framework-search" => m.framework_search.push(v.into()),
                 "framework" => m.frameworks.push(v.into()),
@@ -200,16 +217,26 @@ pub fn crate_type(src: &str, given: Option<&str>) -> String {
 /// crate the program does not use).
 pub fn extern_crates(src: &str) -> Vec<String> {
     let mut v: Vec<String> = vec![];
-    if !src.contains("extern") {
+    if !src.contains("extern") || !src.contains("crate") {
         return v;
     }
-    let (mut prev2, mut prev1) = ("", "");
-    for w in src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()) {
-        if prev2 == "extern" && prev1 == "crate" && w != "self" && !v.iter().any(|x| x == w) {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut pos = 0;
+    while let Some(off) = src[pos..].find("extern") {
+        let at = pos + off;
+        let end = at + "extern".len();
+        pos = end;
+        if src[..at].chars().next_back().is_some_and(is_word) || src[end..].chars().next().is_some_and(is_word) {
+            continue;
+        }
+        let mut words = src[end..].split(|c: char| !is_word(c)).filter(|w| !w.is_empty());
+        if words.next() == Some("crate")
+            && let Some(w) = words.next()
+            && w != "self"
+            && !v.iter().any(|x| x == w)
+        {
             v.push(w.to_string());
         }
-        prev2 = prev1;
-        prev1 = w;
     }
     v
 }
@@ -235,7 +262,8 @@ pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
 /// Like `manifest_of`, reusing already-read root source text `src` (avoids reading `lib.rs` twice in `rustc.rs`).
 pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Manifest, String> {
     let name = crate_name(root, src, cfg.crate_name.as_deref());
-    let mut env: Vec<(String, String)> = cfg.env_set.clone();
+    let mut env: Vec<(String, String)> = Vec::with_capacity(cfg.env_set.len() + 80);
+    env.extend(cfg.env_set.iter().cloned());
     let n_set = env.len();
     for (k, v) in std::env::vars() {
         if !env[..n_set].iter().any(|e| e.0 == k) {
@@ -277,15 +305,23 @@ pub struct Graph {
 struct Walk<'a> {
     cfg: &'a Cfg,
     g: Graph,
-    /// A manifest's (or source's) canonical path -> its index.
+    /// A manifest's (or source's) canonical stem path -> its index.
     seen: FxMap<PathBuf, usize>,
+    /// Raw `--extern` / `-L` path -> its index (avoids repeating `canonicalize` syscalls across DAG edges).
+    raw_seen: FxMap<PathBuf, usize>,
 }
 
 impl Walk<'_> {
     /// The manifest at `path`: a manifest file, or a `.rs` source taken as a library with the main crate's settings.
     fn manifest(&self, path: &Path) -> Result<Manifest, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("--extern {}: {e}", path.display()))?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let bytes = std::fs::read(path).map_err(|e| format!("--extern {}: {e}", path.display()))?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            Err(e) => return Err(format!("--extern {}: {e}", path.display())),
+        };
         if text.starts_with(MAGIC) {
             return Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()));
         }
@@ -369,29 +405,40 @@ impl Walk<'_> {
                 }
             }
         }
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(wanted.len());
         for (n, path) in wanted {
-            // Cargo names a library `lib<name>-H.rmeta` to the libraries that depend on it (pipelining) and
-            // `lib<name>-H.rlib` to the binary: the same manifest, one crate (two made `syn`'s `ToTokens` impls a
-            // different trait from the program's `quote::ToTokens`).
-            let key = std::fs::canonicalize(&path).unwrap_or(path.clone());
-            let key = match key.extension().and_then(|e| e.to_str()) {
-                Some("rlib" | "rmeta") => key.with_extension(""),
-                _ => key,
-            };
-            let i = match self.seen.get(&key) {
-                Some(&i) => i,
-                None => {
-                    let m = self.manifest(&path)?;
-                    let i = self.g.libs.len();
-                    self.seen.insert(key, i);
-                    self.g.libs.push(m.clone());
-                    self.g.deps.push(vec![]);
-                    self.g.paths.push(path.clone());
-                    let cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
-                    let d = self.deps(&m.root, &m.externs, &m.search, cargo, depth + 1)?;
-                    self.g.deps[i] = d;
-                    i
+            let i = if let Some(&i) = self.raw_seen.get(&path) {
+                i
+            } else {
+                // Cargo names a library `lib<name>-H.rmeta` to the libraries that depend on it (pipelining) and
+                // `lib<name>-H.rlib` to the binary: the same manifest, one crate (two made `syn`'s `ToTokens` impls a
+                // different trait from the program's `quote::ToTokens`).
+                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let key = match key.extension().and_then(|e| e.to_str()) {
+                    Some("rlib" | "rmeta") => key.with_extension(""),
+                    _ => key,
+                };
+                match self.seen.get(&key) {
+                    Some(&i) => {
+                        self.raw_seen.insert(path, i);
+                        i
+                    }
+                    None => {
+                        let m = self.manifest(&path)?;
+                        let i = self.g.libs.len();
+                        self.seen.insert(key, i);
+                        self.raw_seen.insert(path.clone(), i);
+                        let cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
+                        let root = m.root.clone();
+                        let externs = m.externs.clone();
+                        let search = m.search.clone();
+                        self.g.libs.push(m);
+                        self.g.deps.push(vec![]);
+                        self.g.paths.push(path);
+                        let d = self.deps(&root, &externs, &search, cargo, depth + 1)?;
+                        self.g.deps[i] = d;
+                        i
+                    }
                 }
             };
             out.push((n, i));
@@ -402,7 +449,7 @@ impl Walk<'_> {
 
 /// The library graph of a build of `root` (the user crate's root file) with `cfg`'s `--extern`s and `-L`s.
 pub fn graph(root: &Path, cfg: &Cfg) -> Result<Graph, String> {
-    let mut w = Walk { cfg, g: Graph::default(), seen: FxMap::default() };
+    let mut w = Walk { cfg, g: Graph::default(), seen: FxMap::default(), raw_seen: FxMap::default() };
     let search: Vec<String> = cfg.lib_dirs.iter().map(|d| abs(d)).collect();
     let cargo = std::env::var_os("CARGO_PKG_NAME").is_some();
     w.g.user = w.deps(root, &cfg.externs, &search, cargo, 0)?;
@@ -452,5 +499,69 @@ mod tests {
         assert_eq!(crate_type(src, None), "rlib");
         assert_eq!(crate_type("", None), "bin");
         assert_eq!(extern_crates(src), ["a", "b"]);
+        assert!(extern_crates("extern \"C\" fn f() {}").is_empty());
+        assert_eq!(extern_crates("fn foo_extern() {} extern\n  crate  qux; extern crate qux;"), ["qux"]);
+        assert_eq!(abs("/a/b/libfoo.rmeta"), "/a/b/libfoo.rmeta");
+        assert_eq!(abs("/a/./b/../c"), "/a/b/../c");
+    }
+
+    #[test]
+    fn graph_dedups_rmeta_and_rlib_with_raw_seen_cache() {
+        let dir = std::env::temp_dir().join(format!("concorde-libs-dag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaf_rs = dir.join("leaf.rs");
+        let mid_rs = dir.join("mid.rs");
+        let main_rs = dir.join("main.rs");
+        std::fs::write(&leaf_rs, "pub fn leaf() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&mid_rs, "pub fn mid() -> i32 { leaf::leaf() }\n").unwrap();
+        std::fs::write(&main_rs, "fn main() { let _ = mid::mid() + leaf::leaf(); }\n").unwrap();
+
+        let leaf_m = Manifest {
+            name: "leaf".into(),
+            crate_type: "lib".into(),
+            edition: 2021,
+            root: std::fs::canonicalize(&leaf_rs).unwrap(),
+            given: leaf_rs.to_string_lossy().into_owned(),
+            env: vec![("CARGO_PKG_NAME".into(), "leaf".into())],
+            ..Default::default()
+        };
+        let leaf_rmeta = dir.join("libleaf-1.rmeta");
+        let leaf_rlib = dir.join("libleaf-1.rlib");
+        let leaf_txt = leaf_m.to_text();
+        std::fs::write(&leaf_rmeta, &leaf_txt).unwrap();
+        std::fs::write(&leaf_rlib, &leaf_txt).unwrap();
+
+        let mid_m = Manifest {
+            name: "mid".into(),
+            crate_type: "lib".into(),
+            edition: 2021,
+            root: std::fs::canonicalize(&mid_rs).unwrap(),
+            given: mid_rs.to_string_lossy().into_owned(),
+            externs: vec![("leaf".into(), Some(leaf_rmeta.to_string_lossy().into_owned()))],
+            env: vec![("CARGO_PKG_NAME".into(), "mid".into())],
+            ..Default::default()
+        };
+        let mid_rlib = dir.join("libmid-1.rlib");
+        std::fs::write(&mid_rlib, mid_m.to_text()).unwrap();
+
+        // Main depends on both `mid` (which depends on `libleaf-1.rmeta`) and `leaf` (`libleaf-1.rlib` twice):
+        // all three references to `leaf` must resolve to one single crate index in `g.libs`.
+        let cfg = Cfg {
+            externs: vec![
+                ("mid".into(), Some(mid_rlib.to_string_lossy().into_owned())),
+                ("leaf".into(), Some(leaf_rlib.to_string_lossy().into_owned())),
+                ("leaf_alias".into(), Some(leaf_rlib.to_string_lossy().into_owned())),
+            ],
+            ..Default::default()
+        };
+        let g = graph(&main_rs, &cfg).unwrap();
+        assert_eq!(g.libs.len(), 2);
+        let leaf_from_mid = g.deps[0][0].1;
+        let leaf_from_user = g.user[1].1;
+        let leaf_from_alias = g.user[2].1;
+        assert_eq!(leaf_from_mid, leaf_from_user);
+        assert_eq!(leaf_from_user, leaf_from_alias);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

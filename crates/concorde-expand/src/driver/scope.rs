@@ -176,17 +176,159 @@ impl ResolveCache {
     }
 }
 
-/// Per-worker memo of the most recent enclosing `E_BLOCK | MOD | FILE` ancestor's resolution context during a
-/// read-only parallel resolution batch (`prescan_uses` has already ensured `renames` is caught up).
+const MEMO_BARE_SLOTS: usize = 32;
+const MEMO_QUAL_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct BareSlot {
+    /// `0` = empty, `1` = bare `resolve_path`, `2` = `resolve_imported`.
+    tag: u8,
+    own: u16,
+    mod_node: u32,
+    inner_block: u32,
+    sym: u32,
+    /// `NONE` encodes `None`; otherwise `Some(val)`.
+    val: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct QualSlot {
+    /// `0` = empty; `2..=4` = segment count.
+    len: u8,
+    global: bool,
+    own: u16,
+    /// `u16::MAX` encodes `None`; otherwise `Some(dollar)`.
+    dollar: u16,
+    mod_node: u32,
+    segs: [u32; 4],
+    /// `NONE` encodes `None`; otherwise `Some(val)`.
+    val: u32,
+}
+
+/// Per-worker memo of the most recent enclosing `E_BLOCK | MOD | FILE` ancestor's resolution context and a small
+/// lock-free direct-mapped bare/qualified cache during a read-only parallel resolution batch (`prescan_uses` has
+/// already ensured `renames` is caught up).
 #[derive(Clone, Copy)]
 pub(crate) struct ResolveCtxMemo {
     anchor: u32,
     ctx: ((usize, u64), u16, u32, u32),
+    cache_epoch: Option<(usize, u64)>,
+    bare: [BareSlot; MEMO_BARE_SLOTS],
+    qual: [QualSlot; MEMO_QUAL_SLOTS],
 }
 
 impl Default for ResolveCtxMemo {
     fn default() -> Self {
-        ResolveCtxMemo { anchor: NONE, ctx: ((0, 0), 0, NONE, NONE) }
+        ResolveCtxMemo {
+            anchor: NONE,
+            ctx: ((0, 0), 0, NONE, NONE),
+            cache_epoch: None,
+            bare: [BareSlot::default(); MEMO_BARE_SLOTS],
+            qual: [QualSlot::default(); MEMO_QUAL_SLOTS],
+        }
+    }
+}
+
+impl ResolveCtxMemo {
+    #[inline]
+    fn sync_epoch(&mut self, epoch: (usize, u64)) {
+        match self.cache_epoch {
+            Some(e) if e == epoch => {}
+            None => self.cache_epoch = Some(epoch),
+            Some(_) => {
+                self.cache_epoch = Some(epoch);
+                self.bare = [BareSlot::default(); MEMO_BARE_SLOTS];
+                self.qual = [QualSlot::default(); MEMO_QUAL_SLOTS];
+            }
+        }
+    }
+
+    #[inline]
+    fn bare_idx(tag: u8, own: u16, mod_node: u32, sym: u32) -> usize {
+        let h = sym.wrapping_mul(0x9e37_79b1)
+            ^ mod_node.wrapping_mul(0x85eb_ca77)
+            ^ (((own as u32) << 8) | tag as u32);
+        ((h ^ (h >> 16)) as usize) & (MEMO_BARE_SLOTS - 1)
+    }
+
+    #[inline]
+    fn get_bare(&mut self, epoch: (usize, u64), tag: u8, key: (u16, u32, u32, u32)) -> Option<Option<u32>> {
+        self.sync_epoch(epoch);
+        let sl = self.bare[Self::bare_idx(tag, key.0, key.1, key.3)];
+        (sl.tag == tag && sl.sym == key.3 && sl.own == key.0 && sl.mod_node == key.1 && sl.inner_block == key.2)
+            .then(|| (sl.val != NONE).then_some(sl.val))
+    }
+
+    #[inline]
+    fn put_bare(&mut self, tag: u8, key: (u16, u32, u32, u32), val: Option<u32>) {
+        let idx = Self::bare_idx(tag, key.0, key.1, key.3);
+        self.bare[idx] = BareSlot {
+            tag,
+            own: key.0,
+            mod_node: key.1,
+            inner_block: key.2,
+            sym: key.3,
+            val: val.unwrap_or(NONE),
+        };
+    }
+
+    #[inline]
+    fn qual_idx(own: u16, mod_node: u32, dollar: u16, last: u32) -> usize {
+        let h = last.wrapping_mul(0x9e37_79b1)
+            ^ mod_node.wrapping_mul(0x85eb_ca77)
+            ^ (((own as u32) << 16) | dollar as u32);
+        ((h ^ (h >> 16)) as usize) & (MEMO_QUAL_SLOTS - 1)
+    }
+
+    #[inline]
+    fn get_qual(
+        &mut self,
+        epoch: (usize, u64),
+        own: u16,
+        mod_node: u32,
+        global: bool,
+        dollar: u16,
+        segs: &[(u32, u32)],
+    ) -> Option<Option<u32>> {
+        self.sync_epoch(epoch);
+        let sl = self.qual[Self::qual_idx(own, mod_node, dollar, segs[segs.len() - 1].0)];
+        if sl.len as usize == segs.len()
+            && sl.global == global
+            && sl.own == own
+            && sl.dollar == dollar
+            && sl.mod_node == mod_node
+            && segs.iter().enumerate().all(|(i, &(s, _))| sl.segs[i] == s)
+        {
+            Some((sl.val != NONE).then_some(sl.val))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn put_qual(
+        &mut self,
+        own: u16,
+        mod_node: u32,
+        global: bool,
+        dollar: u16,
+        segs: &[(u32, u32)],
+        val: Option<u32>,
+    ) {
+        let mut arr = [0u32; 4];
+        for (i, &(s, _)) in segs.iter().enumerate() {
+            arr[i] = s;
+        }
+        let idx = Self::qual_idx(own, mod_node, dollar, segs[segs.len() - 1].0);
+        self.qual[idx] = QualSlot {
+            len: segs.len() as u8,
+            global,
+            own,
+            dollar,
+            mod_node,
+            segs: arr,
+            val: val.unwrap_or(NONE),
+        };
     }
 }
 
@@ -498,10 +640,16 @@ impl Expander {
     }
 
     /// `resolve_path` for a path whose tokens are not in the expander's buffer (a nested call in a worker's scratch,
-    /// `dfs.rs`): `dollar` is the crate a leading `$crate` names (its token's context says so, which the caller
-    /// read).
-    pub(crate) fn resolve_path_with(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>) -> Option<u32> {
-        self.resolve_path_top(at, segs, false, dollar, None)
+    /// `dfs.rs`), reusing a per-worker resolution memo during a read-only parallel batch: `dollar` is the crate a
+    /// leading `$crate` names (its token's context says so, which the caller read).
+    pub(super) fn resolve_path_with_memo(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        dollar: Option<u16>,
+        memo: &mut ResolveCtxMemo,
+    ) -> Option<u32> {
+        self.resolve_path_top(at, segs, false, dollar, Some(memo))
     }
 
     /// Top-level resolution with epoch-keyed caching. Bare local `macro_rules!` / block `macro` 2.0 items are always
@@ -512,11 +660,11 @@ impl Expander {
         segs: &[(u32, u32)],
         global: bool,
         dollar: Option<u16>,
-        memo: Option<&mut ResolveCtxMemo>,
+        mut memo: Option<&mut ResolveCtxMemo>,
     ) -> Option<u32> {
         let last = segs.last()?.0;
         let bare = segs.len() == 1 && !global;
-        let (epoch, own, mod_node, inner_block) = match memo {
+        let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
             Some(m) => self.resolve_context_memo(at, m),
             None => self.resolve_context(at),
         };
@@ -525,11 +673,22 @@ impl Expander {
                 return Some(m);
             }
             let key = (own, mod_node, inner_block, last);
+            if let Some(m) = memo.as_deref_mut()
+                && let Some(hit) = m.get_bare(epoch, 1, key)
+            {
+                return hit;
+            }
             if let Some(hit) = self.resolve_cache.get_bare(epoch, key) {
+                if let Some(m) = memo {
+                    m.put_bare(1, key, hit);
+                }
                 return hit;
             }
             let res = self.resolve_path_in(at, segs, false, 0, &mut Vec::new(), None, true, true);
             self.resolve_cache.put_bare(epoch, key, res);
+            if let Some(m) = memo {
+                m.put_bare(1, key, res);
+            }
             return res;
         }
         let eff_dollar = if segs[0].0 == DOLLAR_CRATE {
@@ -544,12 +703,27 @@ impl Expander {
         } else {
             None
         };
+        let (k_own, k_mod) = if eff_dollar.is_some_and(|c| c != own) { (u16::MAX, NONE) } else { (own, mod_node) };
+        let memo_qual = segs.len() <= 4 && eff_dollar != Some(u16::MAX);
+        let d16 = eff_dollar.unwrap_or(u16::MAX);
+        if memo_qual
+            && let Some(m) = memo.as_deref_mut()
+            && let Some(hit) = m.get_qual(epoch, k_own, k_mod, global, d16, segs)
+        {
+            return hit;
+        }
         let key = QualKey::new(own, mod_node, global, eff_dollar, segs);
         if let Some(hit) = self.resolve_cache.get_qual(epoch, &key) {
+            if memo_qual && let Some(m) = memo {
+                m.put_qual(k_own, k_mod, global, d16, segs, hit);
+            }
             return hit;
         }
         let res = self.resolve_path_in(at, segs, global, 0, &mut Vec::new(), eff_dollar, true, false);
         self.resolve_cache.put_qual(epoch, key, res);
+        if memo_qual && let Some(m) = memo {
+            m.put_qual(k_own, k_mod, global, d16, segs, res);
+        }
         res
     }
 
@@ -681,18 +855,29 @@ impl Expander {
         self.resolve_imported_with(at, name, Some(memo))
     }
 
-    fn resolve_imported_with(&self, at: u32, name: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
-        let (epoch, own, mod_node, inner_block) = match memo {
+    fn resolve_imported_with(&self, at: u32, name: u32, mut memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
+        let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
             Some(m) => self.resolve_context_memo(at, m),
             None => self.resolve_context(at),
         };
         let key = (own, mod_node, inner_block, name);
+        if let Some(m) = memo.as_deref_mut()
+            && let Some(hit) = m.get_bare(epoch, 2, key)
+        {
+            return hit;
+        }
         if let Some(hit) = self.resolve_cache.get_imported(epoch, key) {
+            if let Some(m) = memo {
+                m.put_bare(2, key, hit);
+            }
             return hit;
         }
         let mut seen = vec![];
         let res = self.resolve_local_use(at, own, name, 0, &mut seen, true);
         self.resolve_cache.put_imported(epoch, key, res);
+        if let Some(m) = memo {
+            m.put_bare(2, key, res);
+        }
         res
     }
 

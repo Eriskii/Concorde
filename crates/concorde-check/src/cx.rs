@@ -544,6 +544,7 @@ impl<'w> Chk<'w> {
         }
         self.inf.shallow(&self.s.tcx, t)
     }
+    #[inline]
     pub fn resolve(&mut self, t: u32) -> u32 {
         self.inf.resolve(&mut self.s.tcx, t)
     }

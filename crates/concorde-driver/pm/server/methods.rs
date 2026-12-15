@@ -190,7 +190,7 @@ impl Server<'_> {
             11 => {
                 let t = self.get_tree(&mut r)?;
                 let mut ts = alloc_ts(2);
-                push_internal(std::rc::Rc::make_mut(&mut ts), t);
+                push_internal(std::rc::Rc::get_mut(&mut ts).unwrap(), t);
                 let h = self.ts(ts);
                 w.u32(h);
             }

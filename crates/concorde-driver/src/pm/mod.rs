@@ -790,6 +790,28 @@ mod tests {
         }
         assert_eq!(first_addrs, second_addrs, "warm TEXT chunks must be reused identically after reset_text");
 
+        // 6. `wire::copy` aligned/unaligned copies (0..=72 bytes) & `W::begin_frame`/`finish_frame`.
+        let mut src_buf = vec![0u8; 80];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let mut dst_buf = vec![0u8; 80];
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 72] {
+            dst_buf.fill(0);
+            wire::copy(src_buf.as_ptr() as usize, dst_buf.as_mut_ptr() as usize, n);
+            assert_eq!(&dst_buf[..n], &src_buf[..n], "aligned wire::copy failed for n={n}");
+            dst_buf.fill(0);
+            wire::copy(src_buf.as_ptr() as usize + 1, dst_buf.as_mut_ptr() as usize + 3, n);
+            assert_eq!(&dst_buf[3..3 + n], &src_buf[1..1 + n], "unaligned wire::copy failed for n={n}");
+        }
+        let mut fw = wire::W::with_capacity(64);
+        fw.begin_frame();
+        fw.u32(0x1234_5678);
+        fw.str("ok");
+        fw.finish_frame();
+        let frame = fw.as_slice();
+        assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize, frame.len() - 4);
+
         tokens::reset_text();
     }
 }

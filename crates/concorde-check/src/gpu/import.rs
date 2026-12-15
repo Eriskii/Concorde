@@ -129,13 +129,11 @@ impl<'a> Import<'a> {
     }
 
     fn konst(&mut self, dst: &mut Tcx, l: u32, d: u32) -> u32 {
-        self.list_with(dst, l, 1, d, |s, dst, i, e| {
-            let kind = s.src.list(l).first().copied().unwrap_or(0);
-            match (kind, i) {
-                (ck::VALUE, 1) => s.ty(dst, e, d + 1),
-                (ck::UNEVAL, 2) => s.args(dst, e, d + 1),
-                _ => e,
-            }
+        let kind = self.src.list(l).first().copied().unwrap_or(0);
+        self.list_with(dst, l, 1, d, |s, dst, i, e| match (kind, i) {
+            (ck::VALUE, 1) => s.ty(dst, e, d + 1),
+            (ck::UNEVAL, 2) => s.args(dst, e, d + 1),
+            _ => e,
         })
     }
 
@@ -144,18 +142,22 @@ impl<'a> Import<'a> {
         if l < self.p0 {
             return l;
         }
-        let src = self.src.list(l).to_vec();
-        let p = 2 + src[1] as usize;
-        let nargs = src[p] as usize;
+        if let Some(&x) = self.lists.get(&(l, 3)) {
+            return x;
+        }
+        let mut out = self.src.list(l).to_vec();
+        let p = 2 + out[1] as usize;
+        let nargs = out[p] as usize;
         let q = p + 1 + nargs;
-        let mut out = src.clone();
-        for i in 0..src.len() {
+        for (i, slot) in out.iter_mut().enumerate() {
             let is_arg = (i > p && i <= p + nargs) || (i > q && (i - q).is_multiple_of(2));
             if is_arg {
-                out[i] = self.arg(dst, src[i], d);
+                *slot = self.arg(dst, *slot, d);
             }
         }
-        dst.intern_list(&out)
+        let x = dst.intern_list(&out);
+        self.lists.insert((l, 3), x);
+        x
     }
 
     /// Rebuilds list `l` (used as `tag`: 0 arguments, 1 const, 2 fn signature) with `f` applied to each element.
@@ -173,9 +175,22 @@ impl<'a> Import<'a> {
         if let Some(&x) = self.lists.get(&(l, tag)) {
             return x;
         }
-        let src = self.src.list(l).to_vec();
-        let out: Vec<u32> = src.iter().enumerate().map(|(i, &e)| f(self, dst, i, e)).collect();
-        let x = dst.intern_list(&out);
+        let src = self.src.list(l);
+        let n = src.len();
+        let x = if n <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..n].copy_from_slice(src);
+            for (i, slot) in buf[..n].iter_mut().enumerate() {
+                *slot = f(self, dst, i, *slot);
+            }
+            dst.intern_list(&buf[..n])
+        } else {
+            let mut out = src.to_vec();
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = f(self, dst, i, *slot);
+            }
+            dst.intern_list(&out)
+        };
         self.lists.insert((l, tag), x);
         x
     }

@@ -634,30 +634,125 @@ impl Fx<'_, '_, '_> {
     /// on a smaller stack than the array). Its body's `assert_zero_valid::<T>()` runs first, as there (`init_check`:
     /// rustc's panic for a type zeroes do not make valid, `mem::zeroed::<&i32>()`).
     pub fn special_item(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        if !vals.is_empty() || args.len() != 1 || self.in_coro() {
+        if self.in_coro() {
             return Ok(None);
         }
-        let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
-            let d = self.cx.f.def("core::mem::zeroed");
-            d.filter(|&d| self.cx.w.kind(d) == dk::FN)
-        });
-        if Some(def) != zeroed {
-            return Ok(None);
-        }
-        self.init_check("assert_zero_valid", ret)?;
-        let tl = self.tl(ret)?;
-        if tl.size == 0 {
-            return Ok(Some(V::Zst));
-        }
-        let p = match self.sret_dst {
-            Some((t, d)) if t == ret => {
-                self.sret_dst = None;
-                d
+        if vals.is_empty() && args.len() == 1 {
+            let zeroed = *self.cx.zeroed_def.get_or_insert_with(|| {
+                let d = self.cx.f.def("core::mem::zeroed");
+                d.filter(|&d| self.cx.w.kind(d) == dk::FN)
+            });
+            if Some(def) != zeroed {
+                return Ok(None);
             }
-            _ => self.obj(tl.size, tl.align),
-        };
-        self.zero(p, tl.size);
-        Ok(Some(self.load_v(p, &tl)))
+            self.init_check("assert_zero_valid", ret)?;
+            let tl = self.tl(ret)?;
+            if tl.size == 0 {
+                return Ok(Some(V::Zst));
+            }
+            let p = match self.sret_dst {
+                Some((t, d)) if t == ret => {
+                    self.sret_dst = None;
+                    d
+                }
+                _ => self.obj(tl.size, tl.align),
+            };
+            self.zero(p, tl.size);
+            return Ok(Some(self.load_v(p, &tl)));
+        }
+        // Depth-independent 0-op/1-op fast paths for zero-panic transparent `core` primitives (`NonNull::as_ptr`,
+        // `NonNull::as_ref`/`as_mut`, `NonNull::cast`, `<[T]>::len`/`as_ptr`/`as_mut_ptr`, lossless `From<narrow>`):
+        // eliminates `bl` calls and `OP_FRAMEADDR` poisoning inside deeply inlined iterators (`BTreeMap`, `slice::Iter`).
+        if vals.len() != 1
+            || self.cx.ceval.mode
+            || !self.cx.in_core_or_alloc(def)
+            || self.cx.opt_policy().inline_max_depth == 0
+        {
+            return Ok(None);
+        }
+        let name = self.cx.name_str(def);
+        match name {
+            "as_ptr" | "as_mut_ptr" => {
+                let path = self.cx.path_str(def);
+                if name == "as_ptr" && path.starts_with("core::ptr::non_null::") {
+                    let vtl = self.tl(vals[0].1)?;
+                    let rtl = self.tl(ret)?;
+                    if vtl.size == 8 && rtl.size == 8 && vtl.sc == Some(TY_PTR) && rtl.sc == Some(TY_PTR) {
+                        let s = self.sc(vals[0].0, TY_PTR)?;
+                        return Ok(Some(V::Sc(s, TY_PTR)));
+                    }
+                } else if path.starts_with("core::slice::")
+                    && self.cx.pointee(vals[0].1).is_some_and(|p| self.cx.tkind(p) == tk::SLICE)
+                {
+                    let vtl = self.tl(vals[0].1)?;
+                    let rtl = self.tl(ret)?;
+                    if vtl.size == 16 && rtl.size == 8 && rtl.sc == Some(TY_PTR) {
+                        let (d, _) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                        return Ok(Some(V::Sc(d, TY_PTR)));
+                    }
+                }
+            }
+            "as_ref" | "as_mut" => {
+                if self.cx.path_str(def).starts_with("core::ptr::non_null::") {
+                    let vtl = self.tl(vals[0].1)?;
+                    let rtl = self.tl(ret)?;
+                    if vtl.size == 8
+                        && vtl.sc == Some(TY_PTR)
+                        && rtl.size == 8
+                        && rtl.sc == Some(TY_PTR)
+                        && self.cx.pointee(vals[0].1).is_some_and(|pt| self.tl(pt).is_ok_and(|ptl| ptl.size == 8))
+                    {
+                        let rptr = self.sc(vals[0].0, TY_PTR)?;
+                        let p = self.ld(Pl { b: Base::Ptr(rptr), off: 0, meta: None }, TY_PTR);
+                        return Ok(Some(V::Sc(p, TY_PTR)));
+                    }
+                }
+            }
+            "cast" => {
+                if self.cx.path_str(def).starts_with("core::ptr::non_null::") {
+                    let vtl = self.tl(vals[0].1)?;
+                    let rtl = self.tl(ret)?;
+                    if vtl.size == 8 && rtl.size == 8 && vtl.sc == Some(TY_PTR) && rtl.sc == Some(TY_PTR) {
+                        let s = self.sc(vals[0].0, TY_PTR)?;
+                        return Ok(Some(V::Sc(s, TY_PTR)));
+                    }
+                }
+            }
+            "len" => {
+                if self.cx.path_str(def).starts_with("core::slice::")
+                    && self.cx.pointee(vals[0].1).is_some_and(|p| self.cx.tkind(p) == tk::SLICE)
+                {
+                    let vtl = self.tl(vals[0].1)?;
+                    let rtl = self.tl(ret)?;
+                    if vtl.size == 16 && rtl.size == 8 && rtl.sc == Some(TY_I64) {
+                        if let (_, Some(m)) = self.ptr_parts(vals[0].0, vals[0].1)? {
+                            return Ok(Some(V::Sc(m, TY_I64)));
+                        }
+                    }
+                }
+            }
+            "from" => {
+                if self.cx.path_str(def).starts_with("core::convert::num::")
+                    && matches!(self.cx.tkind(vals[0].1), tk::INT | tk::UINT | tk::BOOL | tk::CHAR)
+                    && matches!(self.cx.tkind(ret), tk::INT | tk::UINT)
+                {
+                    if let (Some((from_ty, signed)), Some((to_ty, _))) =
+                        (self.cx.tint(vals[0].1), self.cx.tint(ret))
+                    {
+                        if crate::place::tsize(from_ty) <= crate::place::tsize(to_ty)
+                            && from_ty != TY_I128
+                            && to_ty != TY_I128
+                        {
+                            let s = self.sc(vals[0].0, from_ty)?;
+                            let d = self.int_conv(s, from_ty, to_ty, signed);
+                            return Ok(Some(V::Sc(d, to_ty)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 }
 

@@ -246,6 +246,10 @@ pub fn build_beside_then(
                             import_clause(&mut ims[t as usize], &mut dst, env[c as usize]);
                         }
                     }
+                    // Freeze `dst` into an immutable snapshot with a fresh `SharedGoalCache` isolated from `base`'s
+                    // (so pre-switchover workers on `base` never see post-env type IDs, while all post-switchover
+                    // workers clone `dst` lock-free via `Arc::clone` and share one `SharedGoalCache`).
+                    let dst = dst.clone();
                     let memos = ims.into_iter().map(Import::into_memo).collect();
                     let parts = parts.into_iter().map(|p| Mutex::new(Some(p))).collect();
                     let _ = imported.set(Imported { parts, memos, owner, dst: Mutex::new(Some(dst)) });
@@ -402,6 +406,11 @@ fn finish(sv: Solved, dst: &mut Tcx, defs: usize) -> EnvTable {
             import_clause(&mut ims[t], dst, env[c as usize]);
         }
     }
+    if dst.n_ents() > n0 || dst.pool_len() > p0 {
+        // Freeze into an immutable snapshot with a fresh `SharedGoalCache` so worker clones are lock-free and share
+        // cached base+env goals.
+        *dst = dst.clone();
+    }
     drop(span);
     let ims: Vec<Memo> = ims.into_iter().map(Import::into_memo).collect();
     let (parts, ims) = (&parts, &ims);
@@ -505,4 +514,128 @@ pub fn install(w: &mut World, t: EnvTable) -> EnvStats {
     w.envs = t.envs;
     w.env_of = t.env_of;
     t.stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build, build_beside};
+    use concorde_resolve::consts::dk;
+    use concorde_ty::consts::{NONE, pk, tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::consts::LANG;
+    use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, LangDefs, Pred};
+    use concorde_ty::solve_cpu::{Solver, Status, Tcx, World, simp_of};
+
+    #[test]
+    fn build_beside_and_build_freeze_tcx_and_share_goal_cache_isolated_from_base() {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        let mut base = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
+        let u8_ty = ty::UINT0;
+        let args_u8 = base.intern_list(&[u8_ty]);
+        let self_param = base.mk(tk::PARAM, 0, 0);
+        let ref_self = base.mk(tk::REF, self_param, 0);
+        let args_ref_self = base.intern_list(&[ref_self]);
+        base.freeze();
+        let (n0, p0) = (base.n_ents(), base.pool_len());
+
+        // Defs: 0=mod, 1=trait SupTr, 2=trait MyTr (super: &Self: SupTr), 3=impl MyTr for u8, 4=fn f where u8: MyTr.
+        let n_defs = 5usize;
+        let u8_simp = simp_of(&base, u8_ty);
+        let mut tseg = vec![[0, NONE, 0]; n_defs];
+        tseg[2] = [0, NONE, 1];
+        let mut pred_first = vec![0u32; n_defs];
+        let mut pred_count = vec![0u32; n_defs];
+        pred_first[2] = 0;
+        pred_count[2] = 1;
+        pred_first[4] = 1;
+        pred_count[4] = 1;
+        let w = World {
+            defs: vec![
+                DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 2, node: 0 },
+                DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 },
+                DefInfo { kind: dk::FN, parent: 0, name: 3, node: 0 },
+            ],
+            gen_total: vec![0, 1, 1, 0, 0],
+            gen_own: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            pred_first,
+            pred_count,
+            preds: vec![
+                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
+            ],
+            impls: vec![ImplRec {
+                def: 3,
+                trait_def: 2,
+                self_ty: u8_ty,
+                flags: 0,
+                simp: u8_simp,
+                tref: args_u8,
+                node: 0,
+                reservation: false,
+            }],
+            impl_trait: vec![NONE, NONE, NONE, 2, NONE],
+            tent: vec![[2, u8_simp, 0]],
+            tseg,
+            spec_parent: vec![NONE],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+
+        let (dst, table) = build_beside(&w, &base, &[4], 2);
+        assert!(dst.n_ents() > n0, "elaborating `&Self: SupTr` for `u8: MyTr` must intern `&u8`");
+        assert!(dst.pool_len() > p0, "elaborating `&Self: SupTr` must intern `[&u8]`");
+        // Frozen invariant: every newly imported type and list lives in `dst`'s immutable base tables.
+        assert!(dst.is_base_ty(dst.n_ents() as u32 - 1));
+        assert!(dst.is_base_list(dst.pool_len() as u32));
+
+        // Clones of `dst` share one `SharedGoalCache` lock-free.
+        let mut s1 = Solver::with_envs(&w, dst.clone(), table.view());
+        let mut s2 = Solver::with_envs(&w, dst.clone(), table.view());
+        let m1 = s1.eval(2, &[u8_ty], 0);
+        assert_eq!(m1.ans.status, Status::Ok);
+        let m2 = s2.eval(2, &[u8_ty], 0);
+        assert_eq!(m2.ans, m1.ans);
+        assert_eq!(s2.stats.root_hits, 1, "post-env clones must share SharedGoalCache");
+        assert_eq!(s2.stats.goals, 0, "shared cache hit must not drive solver goals");
+
+        // Isolation invariant: `base`'s `SharedGoalCache` must remain isolated from `dst`'s.
+        let mut s_base = Solver::new(&w, base.clone());
+        let mb = s_base.eval(2, &[u8_ty], 0);
+        assert_eq!(mb.ans, m1.ans);
+        assert_eq!(s_base.stats.root_hits, 0, "base SharedGoalCache must not read post-env cache");
+        assert!(s_base.stats.goals > 0);
+
+        // Synchronous `build` likewise freezes `tcx` and shares `SharedGoalCache` across clones.
+        let mut sync_tcx = base.clone();
+        let sync_table = build(&w, &mut sync_tcx, &[4], 2);
+        assert_eq!(sync_tcx.n_ents(), dst.n_ents());
+        assert_eq!(sync_tcx.pool_len(), dst.pool_len());
+        assert!(sync_tcx.is_base_ty(sync_tcx.n_ents() as u32 - 1));
+        let mut ss1 = Solver::with_envs(&w, sync_tcx.clone(), sync_table.view());
+        let mut ss2 = Solver::with_envs(&w, sync_tcx.clone(), sync_table.view());
+        assert_eq!(ss1.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+        assert_eq!(ss2.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+        assert_eq!(ss2.stats.root_hits, 1);
+        assert_eq!(ss2.stats.goals, 0);
+    }
 }

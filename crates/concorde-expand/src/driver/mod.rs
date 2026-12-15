@@ -14,7 +14,7 @@ mod chain;
 mod defer;
 mod defs;
 mod dfs;
-mod files;
+pub(crate) mod files;
 mod harness;
 pub(crate) mod jobs;
 mod merge;

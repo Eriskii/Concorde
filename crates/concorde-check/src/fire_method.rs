@@ -94,7 +94,9 @@ impl Chk<'_> {
             _ => 0,
         } | (full & concorde_ty::consts::fnh::VARIADIC);
         self.call_args(bi, g, args, &ins[1..], out, hdr);
-        self.args_wait_for_selection(n0, n1, ins[0]);
+        if n1 < self.pend.len() {
+            self.args_wait_for_selection(n0, n1, ins[0]);
+        }
         self.callee.insert(g, Callee { def: item, args: fargs });
         Fire::Done
     }

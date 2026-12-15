@@ -66,7 +66,12 @@ impl W {
     pub fn finish_frame(&mut self) {
         let n = (self.len - 4) as u32;
         let a = self.p as usize;
-        // SAFETY: `begin_frame` reserved at least 4 bytes at `self.p`.
+        // SAFETY: `begin_frame` reserved at least 4 bytes at `Vec`-aligned `self.p`.
+        #[cfg(target_endian = "little")]
+        if (a & 3) == 0 {
+            unsafe { *(a as *mut u32) = n };
+            return;
+        }
         unsafe {
             *(a as *mut u8) = n as u8;
             *((a + 1) as *mut u8) = (n >> 8) as u8;
@@ -203,7 +208,8 @@ impl W {
     }
 }
 
-/// Copies `n` bytes from address `src` to address `dst` (not overlapping): short runs one byte at a time.
+/// Copies `n` bytes from address `src` to address `dst` (not overlapping): 8-byte words when both pointers are
+/// 8-byte aligned (all `Buffer::rewrite` bridge replies), falling back to single-byte tail/unaligned copies.
 pub fn copy(src: usize, dst: usize, n: usize) {
     if n > 64 {
         // SAFETY: the callers' ranges are valid and apart.
@@ -211,6 +217,13 @@ pub fn copy(src: usize, dst: usize, n: usize) {
         return;
     }
     let mut i = 0;
+    if ((src | dst) & 7) == 0 {
+        while i + 8 <= n {
+            // SAFETY: both pointers are 8-byte aligned and in bounds.
+            unsafe { *((dst + i) as *mut u64) = *((src + i) as *const u64) };
+            i += 8;
+        }
+    }
     while i < n {
         // SAFETY: as above.
         unsafe { *((dst + i) as *mut u8) = *((src + i) as *const u8) };

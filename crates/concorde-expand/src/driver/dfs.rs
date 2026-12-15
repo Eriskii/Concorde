@@ -137,6 +137,7 @@ impl Expander {
     /// expanded depth first on the pool, then replayed in wave order (module comment), the records pushed to `outs`.
     pub(super) fn rules_depth_first(&mut self, jobs: &[RuleJob], outs: &mut Vec<Out>, st: &mut RoundStats) -> Dfs {
         let span = concorde_cpu::trace::span_with(|| format!("rules: {} calls, depth first", jobs.len()));
+        self.prescan_uses();
         let n = jobs.len();
         let threads = self.pool.threads().clamp(1, 126);
         let mut lanes = std::mem::take(&mut self.lanes);
@@ -163,6 +164,7 @@ impl Expander {
                 // SAFETY: `Pool::run_claimed` assigns each active worker a distinct `id` in `0..threads` (`lanes` has
                 // `threads + 1` slots, and no other reference to `lanes` exists during `run_claimed`).
                 let lane = unsafe { lane_ptr.get_mut(id) };
+                let mut memo = super::scope::ResolveCtxMemo::default();
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     if k >= n {
@@ -170,7 +172,7 @@ impl Expander {
                     }
                     let j = order[k] as usize;
                     let job = &jobs[j];
-                    let w = (&mut *lane, id, job.scope, defer);
+                    let w = (&mut *lane, id, job.scope, defer, &mut memo);
                     let s = this.expand_spec(w, Parent::Root, job.m, job.call, job.ctx_base, 0);
                     // SAFETY: `order` is a permutation of `0..n` and each `k` is claimed once, so `roots[j]` is unique.
                     unsafe { root_ptr.write(j, (id, s)) };
@@ -197,7 +199,7 @@ impl Expander {
     /// with provisional contexts. Returns its index in the lane, `None` if it is not one (a later round takes it, as
     /// the waves leave it).
     fn nested(&self, w: Worker, parent: Parent, c: &TokCall, depth: usize) -> Option<u32> {
-        let (lane, id, scope, defer) = w;
+        let (lane, id, scope, defer, memo) = w;
         let src: &Toks = match parent {
             Parent::Spec(_) => &lane.toks,
             _ => &self.toks,
@@ -210,7 +212,7 @@ impl Expander {
             DOLLAR_CRATE => Some(self.dollar_crate(src.ctx[c.segs[0].1 as usize], lane)?),
             _ => None,
         };
-        let m = self.resolve_path_with(scope, &c.segs, dollar)?;
+        let m = self.resolve_path_with_memo(scope, &c.segs, dollar, memo)?;
         // Builtins and proc-macro stubs (`pm_is`) cannot be expanded as `macro_rules!` in a DFS chain: leave them in
         // the parsed output so the round's builtin / proc-macro turn runs them.
         if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
@@ -220,13 +222,13 @@ impl Expander {
         lane.prov_spec.extend(std::iter::repeat_n(lane.specs.len() as u32, self.prog.macro_classes(m).len()));
         let call = Call { node: NONE, args: c.args, path_tok: c.path_tok };
         let base = PROV | (id as u32) << W_SHIFT | prov;
-        Some(self.expand_spec((lane, id, scope, defer), parent, m, call, base, depth))
+        Some(self.expand_spec((lane, id, scope, defer, memo), parent, m, call, base, depth))
     }
 
     /// Expands call `c` of macro `m` (`depth`: its wave; its text where `parent` says) with contexts from `ctx_base`
     /// into the lane's scratch, then the calls of its output. Returns its index in the lane.
     fn expand_spec(&self, w: Worker, parent: Parent, m: u32, c: Call, ctx_base: u32, depth: usize) -> u32 {
-        let (lane, id, scope, defer) = w;
+        let (lane, id, scope, defer, memo) = w;
         let idx = lane.specs.len() as u32;
         let prov = ctx_base & LOCAL;
         let args = (c.args.0 as u32, c.args.1 as u32);
@@ -289,7 +291,8 @@ impl Expander {
         let calls = item_calls_in(&lane.toks, lo, lo + n);
         let mut kids = Vec::with_capacity(calls.len());
         for k in calls {
-            if let Some(s) = self.nested((&mut *lane, id, scope, defer), Parent::Spec(idx), &k, depth + 1) {
+            if let Some(s) = self.nested((&mut *lane, id, scope, defer, &mut *memo), Parent::Spec(idx), &k, depth + 1)
+            {
                 kids.push(s);
             }
         }
@@ -363,8 +366,9 @@ impl Expander {
                             st.invocations += 1;
                             st.fallbacks += 1;
                             let lane = &mut lanes[extra];
+                            let mut memo = super::scope::ResolveCtxMemo::default();
                             for c in item_calls_in(&self.toks, lo, hi) {
-                                let wk = (&mut *lane, extra, job.scope, self.opts.defer_bodies);
+                                let wk = (&mut *lane, extra, job.scope, self.opts.defer_bodies, &mut memo);
                                 if let Some(k) = self.nested(wk, Parent::Out(x), &c, 1) {
                                     wave.push((extra, k));
                                 }
@@ -520,5 +524,5 @@ impl Expander {
 }
 
 /// What a lane's work needs: the lane (with its reusable scratch), the lane's id, the scope (the node of the first
-/// wave's output the calls descend from) and whether bodies are deferred.
-type Worker<'a> = (&'a mut Lane, usize, u32, bool);
+/// wave's output the calls descend from), whether bodies are deferred, and its per-worker resolution memo.
+type Worker<'a> = (&'a mut Lane, usize, u32, bool, &'a mut super::scope::ResolveCtxMemo);

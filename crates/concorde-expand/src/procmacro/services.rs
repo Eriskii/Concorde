@@ -14,8 +14,9 @@ pub(crate) struct Services<'a> {
 }
 
 /// Fast zero-lexer-allocation ASCII scanner for `TokenStream::from_str` (`Services::lex`), returning `None` to fall
-/// back to `CpuLexer::lex_blocking` on any non-ASCII byte, comment, lifetime/char, raw string/ident, escape, hex/octal/
-/// binary/float literal, or unusual character. Output is 100% identical to `lex_toks_slow`.
+/// back to `CpuLexer::lex_blocking` on any non-ASCII byte, comment, char literal, raw lifetime/string, escape, hex/
+/// octal/binary/float literal, or unusual character. Handles common ASCII lifetimes (`'a`, `'w`, `'static`, `'_`) and
+/// ASCII raw identifiers (`r#type`, `r#in`). Output is 100% identical to `lex_toks_slow`.
 fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, String>> {
     let b = text.as_bytes();
     let n = b.len();
@@ -31,7 +32,20 @@ fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, St
             continue;
         }
         let tok_lo = i;
-        let tok = if c.is_ascii_alphabetic() || c == b'_' {
+        let tok = if c == b'r'
+            && i + 2 < n
+            && b[i + 1] == b'#'
+            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
+        {
+            i += 3;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if i < n && b[i] >= 0x80 {
+                return None;
+            }
+            PmTok { tag: tag::IDENT, raw: true, text: text[tok_lo + 2..i].to_owned(), span, ..Default::default() }
+        } else if c.is_ascii_alphabetic() || c == b'_' {
             i += 1;
             while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
@@ -47,6 +61,23 @@ fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, St
                 return None;
             }
             PmTok { tag: tag::IDENT, text: s.to_owned(), span, ..Default::default() }
+        } else if c == b'\'' {
+            let j = i + 1;
+            if j >= n || !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
+                return None;
+            }
+            if b[j] == b'r' && j + 1 < n && b[j + 1] == b'#' {
+                return None;
+            }
+            let mut e = j + 1;
+            while e < n && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+                e += 1;
+            }
+            if e < n && (b[e] == b'\'' || b[e] >= 0x80) {
+                return None;
+            }
+            i = e;
+            PmTok { tag: tag::LIFETIME, text: text[j..e].to_owned(), span, ..Default::default() }
         } else if c.is_ascii_digit() {
             if c == b'0' && i + 1 < n && matches!(b[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
                 return None;
@@ -314,9 +345,14 @@ impl PmServices for Services<'_> {
         let start = f.start as usize;
         let lo = (s.lo as usize).clamp(start, ex.src.base.len());
         let before = &ex.src.base[start..lo];
-        let line = 1 + before.iter().filter(|&&b| b == b'\n').count() as u32;
+        let line = 1 + crate::driver::files::newlines(before) as u32;
         let last = before.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-        let col = 1 + String::from_utf8_lossy(&before[last..]).chars().count() as u32;
+        let tail = &before[last..];
+        let col = 1 + if tail.is_ascii() {
+            tail.len() as u32
+        } else {
+            String::from_utf8_lossy(tail).chars().count() as u32
+        };
         PmSpanInfo {
             file: ex.display_path(&f.path),
             local: Some(f.path.to_string_lossy().into_owned()),
@@ -507,6 +543,11 @@ mod tests {
             "pub",
             "::core::option::Option<usize>",
             "#[inline] pub fn foo<T>(x: &T) -> Result<u32, ()> { let y = 42_usize + 1 / 2; \"hello world\" }",
+            "fn query<'w, 's>(x: &'w r#type, y: &'static r#in) -> &'_ () { r#match }",
+            "'a",
+            "'static",
+            "'_",
+            "r#type",
             "a+b-c*d%e==f!=g<=h>=i&&j||k!l?m@n$o~p^q;",
             "-42u32",
             "0_i64",
@@ -521,11 +562,14 @@ mod tests {
             assert_eq!(fast, slow, "mismatch on `{s}`");
         }
         let fallback_cases = [
-            "r#type",
             "r\"raw\"",
+            "r#\"raw\"#",
             "b\"bytes\"",
             "c\"cstr\"",
-            "'a",
+            "'a'",
+            "'ab'",
+            "'r#foo",
+            "'0",
             "0x10",
             "1.5",
             "1e5",

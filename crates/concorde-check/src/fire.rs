@@ -142,7 +142,12 @@ impl Chk<'_> {
         let sol = if self.use_eval { self.s.eval(trait_def, r, env) } else { self.s.select(trait_def, r, env) };
         // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
         // obligations that held): rustc's fulfillment makes that progress too.
-        if matches!(sol.ans.status, Status::Ok | Status::Ambig) && apply {
+        if matches!(sol.ans.status, Status::Ok | Status::Ambig)
+            && apply
+            && !sol.vars.is_empty()
+            && sol.ans.binds != 0
+            && sol.ans.binds != UNSET
+        {
             let inf = &mut self.inf;
             for (v, t) in self.s.bindings_with(&sol, |class| inf.fresh_var(class as u8)) {
                 let vt = self.inf.vty(&mut self.s.tcx, v);
@@ -175,10 +180,21 @@ impl Chk<'_> {
         if w_preds.is_empty() {
             return;
         }
-        let mut ia = self.s.tcx.list(sol.ans.args).to_vec();
-        if ia.contains(&UNSET) {
+        // When every impl argument is concrete (no `HAS_INFER`), substituting into `w_preds` can never introduce
+        // inference variables, so zero nested projections or obligations can be open.
+        let mut any_infer = false;
+        for &a in self.s.tcx.list(sol.ans.args) {
+            if a == UNSET {
+                return;
+            }
+            if self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0 {
+                any_infer = true;
+            }
+        }
+        if !any_infer {
             return;
         }
+        let mut ia = self.s.tcx.list(sol.ans.args).to_vec();
         for a in &mut ia {
             *a = self.s.tcx.uncanon(*a, &sol.vars);
         }

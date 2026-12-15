@@ -510,7 +510,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // parser's buffers are faulted in on a thread of their own while the round expands (its parse 6.2 -> 3.9 ms on
     // the CPU, `examples/expand_timing.rs`).
     let tokens = nt * 2 / 5;
-    drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    ex.push_bg_drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
     room.join();
     // A program's proc macros are held back until the bodies that cannot depend on them are done (below): the
     // program's front runs while its macro host is still being built.

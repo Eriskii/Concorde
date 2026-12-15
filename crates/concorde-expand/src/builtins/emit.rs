@@ -66,7 +66,7 @@ impl BuiltinPlan {
     pub(crate) unsafe fn write_raw_rebased(
         &self,
         res: &[(u32, u32)],
-        src: &Toks,
+        src: crate::plan::SrcCols,
         dst: &crate::plan::Cols,
         at: usize,
         old_base: u32,
@@ -99,17 +99,10 @@ impl BuiltinPlan {
                     let (a, b) = (a as usize, b as usize);
                     let c = b - a;
                     if c > 0 {
-                        let e = d + c;
-                        // SAFETY: `d..e` is within `at..at + n_tok`, owned exclusively by this call.
-                        unsafe {
-                            dst.kind.slice_mut(d, e).copy_from_slice(&src.kind[a..b]);
-                            dst.flags.slice_mut(d, e).copy_from_slice(&src.flags[a..b]);
-                            dst.lo.slice_mut(d, e).copy_from_slice(&src.lo[a..b]);
-                            dst.hi.slice_mut(d, e).copy_from_slice(&src.hi[a..b]);
-                            dst.aux.slice_mut(d, e).copy_from_slice(&src.aux[a..b]);
-                            dst.ctx.slice_mut(d, e).copy_from_slice(&src.ctx[a..b]);
-                        }
-                        d = e;
+                        // SAFETY: `d..d + c` is within `at..at + n_tok`, owned exclusively by this call, and disjoint
+                        // from `src[a..b]`.
+                        unsafe { src.copy_to(dst, a, d, c) };
+                        d += c;
                     }
                 }
             }
@@ -121,7 +114,13 @@ impl BuiltinPlan {
     ///
     /// # Safety
     /// `at..at + n_tok` is in bounds of `dst`, written by this caller only, and every copied range is in `src`.
-    pub(crate) unsafe fn write_raw(&self, res: &[(u32, u32)], src: &Toks, dst: &crate::plan::Cols, at: usize) {
+    pub(crate) unsafe fn write_raw(
+        &self,
+        res: &[(u32, u32)],
+        src: crate::plan::SrcCols,
+        dst: &crate::plan::Cols,
+        at: usize,
+    ) {
         // SAFETY: the caller's contract.
         unsafe { self.write_raw_rebased(res, src, dst, at, 0, 0) }
     }
@@ -156,11 +155,11 @@ impl Expander {
     pub fn apply_builtin(&mut self, p: &mut BuiltinPlan) {
         let res = self.apply_effects(p);
         let (base, n) = (self.toks.len(), p.n_tok as usize);
-        let cols = crate::plan::Cols::spare(&mut self.toks, n);
-        // SAFETY: `n` tokens of spare capacity past `base` (`Cols::spare`), written by this call only; the copied
-        // ranges are tokens below `base`.
+        let (src, cols) = crate::plan::Cols::spare_with_src(&mut self.toks, n);
+        // SAFETY: `n` tokens of spare capacity past `base` (`Cols::spare_with_src`), written by this call only; the
+        // copied ranges are tokens below `base` read through `src`.
         unsafe {
-            p.write_raw(&res, &self.toks, &cols, 0);
+            p.write_raw(&res, src, &cols, 0);
             self.toks.set_len(base + n);
         }
     }

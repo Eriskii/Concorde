@@ -60,27 +60,39 @@ pub(super) fn symbols(
         }
         let mine: Vec<(Key, u32)> =
             cx.fids.iter().filter(|(_, f)| kept[f.0 as usize]).map(|(k, f)| (k.clone(), f.0)).collect();
-        // This context's functions (the base's: few), then the shards'.
-        for (k, f) in mine {
-            names[f as usize] = cx.symbol(&k);
+        // This context's functions (the base's: few, mangled in one shared SymCx without per-fn Arc clones),
+        // then the shards' in parallel on `concorde_cpu::shared_pool()`.
+        if !mine.is_empty() {
+            cx.sym_cx(|sc| {
+                for (k, f) in &mine {
+                    names[*f as usize] = sc.symbol(k);
+                }
+            });
         }
         if let Some(n) = namer {
             n.name(cx, &kept, &mut names);
         }
         // A prior lowering's functions: the symbols its executable has, else made here from their keys.
         if let (Some(p), Some(pn)) = (cx.prior, prior) {
-            for f in 0..p.prior.n_funcs.min(names.len()) {
+            let lim = p.prior.n_funcs.min(names.len());
+            let mut missing = Vec::new();
+            for f in 0..lim {
                 if !kept[f] || !names[f].is_empty() {
                     continue;
                 }
                 match pn.get(f).filter(|s| !s.is_empty()) {
                     Some(s) => names[f] = s.clone(),
-                    None => {
-                        if let Some(k) = p.key_of(f as u32, &mut cx.lc.tcx.solver.tcx) {
-                            names[f] = cx.symbol(&k);
+                    None => missing.push(f as u32),
+                }
+            }
+            if !missing.is_empty() {
+                cx.sym_cx(|sc| {
+                    for f in missing {
+                        if let Some(k) = p.key_of(f, sc.tcx) {
+                            names[f as usize] = sc.symbol(&k);
                         }
                     }
-                }
+                });
             }
         }
     }

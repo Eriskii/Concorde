@@ -568,18 +568,19 @@ impl Expander {
         }
         let base = self.toks.len();
         debug_assert_eq!(placed[0].0, base, "outputs placed from the buffer's end");
-        let cols: Cols = Cols::spare(&mut self.toks, end - base);
-        let (src, list) = (&self.toks, &*placed);
+        let pool = self.pool;
+        let (src, cols) = Cols::spare_with_src(&mut self.toks, end - base);
+        let list = &*placed;
         // Waking the pool costs tens of microseconds: small rounds are written here.
         const FLUSH_BLOCK: usize = 16;
         let n_blocks = list.len().div_ceil(FLUSH_BLOCK);
         let weight = if end - base >= FLUSH_PAR_TOKENS { list.len() } else { 0 };
-        self.par_each(n_blocks, weight, |blk| {
+        Self::par_each_on(pool, n_blocks, weight, |blk| {
             let lo_j = blk * FLUSH_BLOCK;
             let hi_j = (lo_j + FLUSH_BLOCK).min(list.len());
             for (at, w) in &list[lo_j..hi_j] {
                 // SAFETY: each output owns `at..` its size of the spare range (the places come from a running sum of
-                // the sizes, ending at `end`); the copied tokens are older than `base`.
+                // the sizes, ending at `end`); `src` reads only `0..base` from the same raw-pointer provenance.
                 unsafe {
                     match w {
                         Placed::Rules(plan, old_base, new_base) => {
@@ -596,7 +597,7 @@ impl Expander {
         unsafe { self.toks.set_len(end) };
         if placed.len() >= 2048 {
             let old = std::mem::take(placed);
-            std::thread::spawn(move || drop(old));
+            self.push_bg_drop(std::thread::spawn(move || drop(old)));
         } else {
             placed.clear();
         }

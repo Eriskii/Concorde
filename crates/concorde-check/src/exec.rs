@@ -414,7 +414,9 @@ fn attempt_typed<'w>(
     }
 }
 
-pub use crate::typed_run::{AfterImport, EnvLater, Shared, run_typed, run_typed_beside, run_typed_shared, warm_pool};
+pub use crate::typed_run::{
+    AfterImport, EnvLater, Shared, join_bg_drops, run_typed, run_typed_beside, run_typed_shared, warm_pool,
+};
 
 #[cfg(test)]
 mod tests {

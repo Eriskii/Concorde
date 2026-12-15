@@ -280,6 +280,7 @@ pub fn metal_defines() -> String {
         ("OP_ARG", OP_ARG),
         ("OP_STORE", OP_STORE),
         ("OP_ATOMIC_STORE", OP_ATOMIC_STORE),
+        ("OP_STORE_IDX", OP_STORE_IDX),
         ("K_LDST0", K_LDST0),
         ("K_LDST4", K_LDST4),
         ("K_ADD12", K_ADD12),

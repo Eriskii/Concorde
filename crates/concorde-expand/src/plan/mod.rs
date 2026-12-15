@@ -17,7 +17,7 @@ use crate::isa::*;
 use crate::program::Program;
 use crate::tok::*;
 use wrap::*;
-pub use write::{Cols, write_plan, write_plan_raw, write_plan_raw_in, write_plan_raw_kfa, write_plan_raw_rebased};
+pub use write::{Cols, SrcCols, write_plan, write_plan_raw, write_plan_raw_in, write_plan_raw_kfa, write_plan_raw_rebased};
 
 pub type PlanOp = [u32; 8];
 pub const CH: u32 = 64;

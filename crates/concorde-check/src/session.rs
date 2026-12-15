@@ -28,6 +28,16 @@ pub struct Session<'w> {
     pub closed: bool,
     /// Bodies of another world, rewritten into this one on first use (`body`; `remap::LazyBodies`).
     pub lazy: Option<Arc<crate::remap::LazyBodies>>,
+    /// True for the owning `Session::new` (joins checker background drop threads on drop), false for `Session::share`.
+    is_root: bool,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if self.is_root {
+            crate::exec::join_bg_drops();
+        }
+    }
 }
 
 /// `Session::check_sig_consts` without a session, for a thread of the check's own (`exec::run_typed_shared`'s
@@ -81,6 +91,7 @@ impl<'w> Session<'w> {
             ms: 0.0,
             closed: false,
             lazy: None,
+            is_root: true,
         }
     }
 
@@ -168,6 +179,7 @@ impl<'w> Session<'w> {
     /// its own `missing` set and counters.
     pub fn share(&self) -> Session<'w> {
         let mut s = Session::new(self.f, self.w);
+        s.is_root = false;
         s.typed = self.typed.clone();
         s.closures = self.closures.clone();
         s.sig_consts = self.sig_consts.clone();

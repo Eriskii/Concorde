@@ -30,6 +30,7 @@ const TIER3_MAX_NODES: usize = 96;
 const CORE_MAX_DEPTH: usize = 2;
 const CORE_MAX_CALLER: usize = 320;
 const GENERIC_COMBINATOR_MAX_CALLER: usize = 192;
+const CORE_COMBINATOR_MAX_CALLER: usize = 160;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
 const PM_MAX_BODY_KINDS: usize = 384;
@@ -503,6 +504,7 @@ impl Fx<'_, '_, '_> {
         if policy.inline_max_depth == 0 {
             return Ok(None);
         }
+        let mut core_comb_only = false;
         let (max_inline_tier, max_depth, max_caller) = if self.cx.is_pm_host || self.inline_root_user {
             (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, policy.inline_user_max_caller as usize)
         } else if !self.args.is_empty() && self.tb.body.kind.len() <= policy.inline_generic_max_caller as usize {
@@ -520,6 +522,13 @@ impl Fx<'_, '_, '_> {
                 (policy.inline_max_depth as usize).min(CORE_MAX_DEPTH),
                 CORE_MAX_CALLER,
             )
+        } else if policy.inline_user_combinator
+            && self.inline_depth == 0
+            && self.cx.in_core_or_alloc(self.tb.def)
+            && self.tb.body.kind.len() <= CORE_COMBINATOR_MAX_CALLER
+        {
+            core_comb_only = true;
+            (policy.inline_attr_tier as u32, 1, CORE_COMBINATOR_MAX_CALLER)
         } else {
             return Ok(None);
         };
@@ -545,13 +554,14 @@ impl Fx<'_, '_, '_> {
         }
         let has_inline = (bits & ab::H_INLINE) != 0;
         let has_inline_always = (bits & ab::H_INLINE_ALWAYS) != 0;
-        // Demand-only user/Cargo-crate & small-generic (`<= 192`-node, depth 0) combinator elision (`Iter::next`,
-        // `Option::map`/`and_then`, `NonNull::*`, `Range::next`) in Default `-O0` (`0.0 ms` on non-generic `std`, `m9` 5/5).
+        // Demand-only user/Cargo-crate, small-generic (`<= 192`-node, depth 0), and small `core`/`alloc`
+        // (`<= 160`-node, depth 0, panic-free explicit `#[inline]` only) combinator elision in Default `-O0`.
         let user_combinator = policy.inline_user_combinator
             && ((self.inline_root_user && depth < 2)
                 || (depth == 0
                     && !self.args.is_empty()
-                    && self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER));
+                    && self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER)
+                || core_comb_only);
         let (max_tier, need_tiny, allow_combinator, need_pure_getter) = if has_inline {
             if max_inline_tier == 0 {
                 return Ok(None);
@@ -562,7 +572,7 @@ impl Fx<'_, '_, '_> {
                 (max_inline_tier, policy.inline_attr_tiny_only, false, false)
             }
         } else {
-            if policy.inline_auto_mode == 0 {
+            if core_comb_only || policy.inline_auto_mode == 0 {
                 return Ok(None);
             }
             if bits & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL) != 0 {
@@ -578,6 +588,7 @@ impl Fx<'_, '_, '_> {
             if tier == 0
                 || tier > max_tier
                 || (need_tiny && !tiny_ok)
+                || (core_comb_only && !comb_ok)
                 || (allow_combinator && !tiny_ok && !comb_ok)
                 || (need_pure_getter && (bits & ab::LEAF_PURE_GETTER) == 0)
                 || (!has_inline && (bits & ab::LEAF_HAS_PANIC) != 0)
@@ -591,7 +602,10 @@ impl Fx<'_, '_, '_> {
             {
                 return Ok(None);
             }
-            if allow_combinator && is_panic_or_backtrace_path(self.cx.path_str(d)) {
+            if allow_combinator
+                && (is_panic_or_backtrace_path(self.cx.path_str(d))
+                    || (core_comb_only && is_panic_or_backtrace_path(self.cx.path_str(self.tb.def))))
+            {
                 return Ok(None);
             }
         } else {
@@ -610,6 +624,7 @@ impl Fx<'_, '_, '_> {
         if info.tier == 0
             || info.tier > max_tier
             || (need_tiny && !info.tiny_tail)
+            || (core_comb_only && !(info.combinator && !info.has_panic))
             || (allow_combinator && !info.tiny_tail && !(info.combinator && !info.has_panic))
             || (need_pure_getter && !info.pure_getter)
             || (!has_inline && info.has_panic)
@@ -618,8 +633,9 @@ impl Fx<'_, '_, '_> {
         }
         let callee_tc = self.cx.track_caller(d);
         // Match rustc -O0 backtrace frames (`m9`): inline `#[track_caller]` callees only when explicitly `#[inline(always)]`
-        // (e.g. `Option::unwrap`) or explicitly `#[inline]` on `is_pm_host`, forwarding caller `Location`.
-        if (callee_tc && !(has_inline && (self.cx.is_pm_host || has_inline_always)))
+        // (e.g. `Option::unwrap`) or explicitly `#[inline]` on `is_pm_host`, forwarding caller `Location` (never inside
+        // Default `-O0` small `core`/`alloc` combinator elision).
+        if (callee_tc && (core_comb_only || !(has_inline && (self.cx.is_pm_host || has_inline_always))))
             || (self.nounwind && !self.cx.cannot_unwind(d))
             || self.cx.legacy_const_generics(d).is_some()
         {

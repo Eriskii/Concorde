@@ -54,6 +54,9 @@ numbered! {
     // Scaled register-indexed load: `d = *(ty*)(ptr_slot(a) + (idx_slot(b) << sub))` for `sub in 0..=4` and
     // `ty in [I8, I16, I32, I64, F32, F64, PTR]`.
     OP_LOAD_IDX = 115,
+    // Scaled register-indexed store: `*(ty*)(ptr_slot(d) + (idx_slot(b) << sub)) = val_slot(a)` for `sub in 0..=4` and
+    // `ty in [I8, I16, I32, I64, F32, F64, PTR]`.
+    OP_STORE_IDX = 116,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

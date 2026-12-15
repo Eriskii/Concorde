@@ -8,7 +8,6 @@ use crate::builtins::Call;
 use crate::expand::{ExpandCaps, ExpandError, plan_rules_with, with_worker_scratch};
 use crate::isa::PS_NEEDS_HOST;
 use crate::plan::{Cols, PlanOut, write_plan_raw};
-use concorde_cpu::RawSlice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
@@ -67,14 +66,20 @@ impl Expander {
         }
     }
 
-    /// Runs `f(i)` for every `i` in `0..n`, claimed in order by the pool's threads, or on this thread alone if `weight`
-    /// jobs of work are not worth waking the pool (as `par`).
-    pub(crate) fn par_each(&self, n: usize, weight: usize, f: impl Fn(usize) + Sync) {
+    /// Runs `f(i)` for every `i` in `0..n`, claimed in order by `pool`'s threads, or on this thread alone if `weight`
+    /// jobs of work are not worth waking the pool.
+    pub(crate) fn par_each_on(pool: &concorde_cpu::Pool, n: usize, weight: usize, f: impl Fn(usize) + Sync) {
         if weight >= PAR_MIN {
-            self.pool.for_each_claimed(n, 0, f);
+            pool.for_each_claimed(n, 0, f);
         } else {
             (0..n).for_each(f);
         }
+    }
+
+    /// Runs `f(i)` for every `i` in `0..n`, claimed in order by the pool's threads, or on this thread alone if `weight`
+    /// jobs of work are not worth waking the pool (as `par`).
+    pub(crate) fn par_each(&self, n: usize, weight: usize, f: impl Fn(usize) + Sync) {
+        Self::par_each_on(self.pool, n, weight, f);
     }
 
     /// Matches and transcribes every job (no token is written); `defer` leaves template bodies out (`ExpandOptions`).
@@ -141,44 +146,18 @@ impl Expander {
         if total == 0 {
             return starts;
         }
-        let t = &mut self.toks;
-        t.kind.reserve(total);
-        t.flags.reserve(total);
-        t.lo.reserve(total);
-        t.hi.reserve(total);
-        t.aux.reserve(total);
-        t.ctx.reserve(total);
-        // SAFETY: the capacity was reserved above, the jobs write disjoint ranges of the spare capacity, and the
-        // sources (tokens below `base`) are not written while they run.
-        let cols = unsafe {
-            Cols {
-                kind: RawSlice::new(t.kind.as_mut_ptr().add(base), total),
-                flags: RawSlice::new(t.flags.as_mut_ptr().add(base), total),
-                lo: RawSlice::new(t.lo.as_mut_ptr().add(base), total),
-                hi: RawSlice::new(t.hi.as_mut_ptr().add(base), total),
-                aux: RawSlice::new(t.aux.as_mut_ptr().add(base), total),
-                ctx: RawSlice::new(t.ctx.as_mut_ptr().add(base), total),
-            }
-        };
+        let pool = self.pool;
+        let (src, cols) = Cols::spare_with_src(&mut self.toks, total);
         let n = planned.len();
-        let src = &self.toks;
         let starts_ref = &starts;
-        self.par_each(n, n, |j| {
+        Self::par_each_on(pool, n, n, |j| {
             if let Planned::Done { plan, .. } = &planned[j] {
-                // SAFETY: job `j` owns `starts[j]..starts[j] + plan.n_tok`.
+                // SAFETY: job `j` owns `starts[j]..starts[j] + plan.n_tok` in `cols`, disjoint from `src` (`0..base`).
                 unsafe { write_plan_raw(&plan.ops, src, &cols, starts_ref[j] as usize - base) };
             }
         });
-        let t = &mut self.toks;
         // SAFETY: every token of `base..base + total` was written by exactly one job.
-        unsafe {
-            t.kind.set_len(base + total);
-            t.flags.set_len(base + total);
-            t.lo.set_len(base + total);
-            t.hi.set_len(base + total);
-            t.aux.set_len(base + total);
-            t.ctx.set_len(base + total);
-        }
+        unsafe { self.toks.set_len(base + total) };
         starts
     }
 }

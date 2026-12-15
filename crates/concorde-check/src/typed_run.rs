@@ -28,7 +28,46 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
+use std::thread::JoinHandle;
 use std::time::Instant;
+
+fn bg_drops() -> &'static Mutex<Vec<JoinHandle<()>>> {
+    static BG_DROPS: OnceLock<Mutex<Vec<JoinHandle<()>>>> = OnceLock::new();
+    BG_DROPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Spawns a background drop task and tracks its handle so [`join_bg_drops`] (and root [`crate::session::Session`]
+/// drop) can join it before process exit, preventing allocator/atexit races on short builds.
+fn spawn_bg_drop(f: impl FnOnce() + Send + 'static) {
+    let mut finished = Vec::new();
+    {
+        let mut g = bg_drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < g.len() {
+            if g[i].is_finished() {
+                finished.push(g.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for h in finished {
+        let _ = h.join();
+    }
+    let h = std::thread::spawn(f);
+    bg_drops().lock().unwrap_or_else(|e| e.into_inner()).push(h);
+}
+
+/// Joins all pending background drop threads spawned by `run_typed` / `run_typed_shared`.
+pub fn join_bg_drops() {
+    let handles = {
+        let mut g = bg_drops().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+}
 
 /// A param env table built beside the check: its interner (the caller's plus the envs' types) and the table, or
 /// `None` if building it failed.
@@ -361,9 +400,9 @@ pub fn run_typed(
 ) -> TypedRun {
     let (r, new) = run_typed_beside(f, w, tcx, bodies, threads, max_nodes, max_bodies, None);
     // The interner the workers read is replaced by the one the chunks were imported into; freeing it is left to a
-    // thread of its own.
+    // tracked background thread (`join_bg_drops`).
     let old = std::mem::replace(tcx, new);
-    std::thread::spawn(move || drop(old));
+    spawn_bg_drop(move || drop(old));
     r
 }
 
@@ -884,17 +923,18 @@ pub fn run_typed_shared<'w>(
         0 => t0.elapsed().as_secs_f64() * 1e3,
         ns => ns as f64 / 1e6,
     };
-    // Every body was moved into its result or freed (only empty ones are left): what is left is dropped on a thread
-    // of its own (0.3 ms for std's 54k bodies, after the check's last chunk).
+    // Drop `gpu_graves` synchronously (1-2 tiny structs, never racing Obj-C/Metal atexit); free the workers' solvers,
+    // scratch pools, and emptied body shells on a tracked background thread joined by root `Session::drop` /
+    // `join_bg_drops` (0 ms wait once lowering finishes, 0 detached threads at exit).
     let graves = graves.into_inner().unwrap_or_else(|e| e.into_inner());
     let scratch_graves = scratch_graves.into_inner().unwrap_or_else(|e| e.into_inner());
     let gpu_graves = gpu_graves.into_inner().unwrap_or_else(|e| e.into_inner());
-    std::thread::spawn(move || {
+    drop(gpu_graves);
+    spawn_bg_drop(move || {
         concorde_cpu::Qos::Utility.set_current();
         let _span = concorde_cpu::trace::span("check: free the workers' solvers");
         drop(bodies);
         drop(scratch_graves);
-        drop(gpu_graves);
         drop(graves);
     });
     crate::gpu2::co_check::report_stats(n);
@@ -916,7 +956,7 @@ pub fn run_typed_shared<'w>(
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckPool, claim_heavy, warm_pool};
+    use super::{CheckPool, claim_heavy, join_bg_drops, spawn_bg_drop, warm_pool};
     use crate::gpu2::co_check;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -989,5 +1029,32 @@ mod tests {
             assert_eq!(ret, n * 10);
             assert_eq!(sum.load(Ordering::Relaxed), n * (n + 1) / 2);
         }
+    }
+
+    #[test]
+    fn bg_drops_are_joined_cleanly_on_join_and_root_session_drop() {
+        use std::sync::Arc;
+        let done = Arc::new(AtomicUsize::new(0));
+        for _ in 0..4 {
+            let d = done.clone();
+            spawn_bg_drop(move || {
+                d.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        join_bg_drops();
+        assert_eq!(done.load(Ordering::Acquire), 4);
+
+        // Root `Session` drop joins tracked background drops; `Session::share` does not.
+        let f = crate::facts::Facts::default();
+        let w = concorde_ty::solve_cpu::World::default();
+        let root = crate::session::Session::new(&f, &w);
+        let shared = root.share();
+        let d2 = done.clone();
+        spawn_bg_drop(move || {
+            d2.fetch_add(1, Ordering::AcqRel);
+        });
+        drop(shared);
+        drop(root);
+        assert_eq!(done.load(Ordering::Acquire), 5);
     }
 }

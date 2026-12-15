@@ -58,6 +58,7 @@ pub fn operands(op: &Op) -> Vec<Opnd> {
         OP_MEMCPY => vec![i(0, 8), i(1, 8)],
         OP_PTRIDX => vec![o(0, 8), i(1, 8), i(2, 8)],
         OP_LOAD_IDX => vec![o(0, t), i(1, 8), i(2, 8)],
+        OP_STORE_IDX => vec![i(0, 8), i(1, t), i(2, 8)],
         OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => vec![o(0, t), i(1, t), i(2, t)],
         OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => vec![o(0, t), i(1, t)],
         OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => vec![o(0, t), i(1, tsz(sub))],

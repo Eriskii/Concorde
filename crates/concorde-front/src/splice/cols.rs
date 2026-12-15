@@ -78,6 +78,29 @@ impl Prefault {
     }
 }
 
+/// A joinable background drop thread owned by `Merged`; joined explicitly at the end of `world_of` and on drop so no
+/// detached thread can outlive `front` and race process exit.
+#[derive(Default)]
+pub struct BgDrop(Option<std::thread::JoinHandle<()>>);
+
+impl BgDrop {
+    pub fn new(h: Option<std::thread::JoinHandle<()>>) -> Self {
+        BgDrop(h)
+    }
+
+    pub fn join(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for BgDrop {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
 /// What is known about the merged arena besides its columns (`Cols`, which the later stages take over).
 pub struct Merged {
     /// Nodes.
@@ -105,6 +128,8 @@ pub struct Merged {
     /// New node of the definition of every `macro_rules!` declared inside a body that was emitted (`local_rules`;
     /// `inputs::ctx_tables`: where such a macro's body sees the locals).
     pub local_rules_defs: FxMap<u32, u32>,
+    /// Background drop handle for splice temporaries (`walked`, `exp_at`, `dirty`, `rank`, `want`).
+    pub(crate) bg_drop: BgDrop,
 }
 
 impl Merged {

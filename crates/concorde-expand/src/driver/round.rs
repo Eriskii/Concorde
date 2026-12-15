@@ -519,10 +519,10 @@ impl Expander {
         // A big parse's buffers (round 0's, before the parser recycles them: 1 ms of unmapping) go on a thread of
         // their own.
         if st.nodes >= DROP_BESIDE_NODES {
-            std::thread::spawn(move || {
+            self.push_bg_drop(std::thread::spawn(move || {
                 let _span = trace::span("expand: drop parse (beside)");
                 drop(runs);
-            });
+            }));
         } else {
             drop(runs);
         }

@@ -18,7 +18,6 @@ use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, with_worker_scratch}
 use crate::isa::{MS_OK, PS_OK};
 use crate::matcher::match_arm;
 use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry, write_plan_raw};
-use concorde_cpu::RawSlice;
 use concorde_lex::cpu::CpuLexer;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -320,7 +319,7 @@ impl Expander {
         }
         st.hi = self.toks.len();
         if (plans.len() >= 1024 || lexed.is_some()) && !concorde_cpu::is_beside() {
-            drop(std::thread::spawn(move || drop((plans, lexed))));
+            self.push_bg_drop(std::thread::spawn(move || drop((plans, lexed))));
         }
         st
     }
@@ -628,43 +627,18 @@ impl Expander {
         total: usize,
     ) {
         let base = self.toks.len();
-        let t = &mut self.toks;
-        t.kind.reserve(total);
-        t.flags.reserve(total);
-        t.lo.reserve(total);
-        t.hi.reserve(total);
-        t.aux.reserve(total);
-        t.ctx.reserve(total);
-        // SAFETY: the capacity was reserved above, the pieces write disjoint ranges of the spare capacity, and the
-        // tokens they read (below `base`) are not written while they run.
-        let cols = unsafe {
-            Cols {
-                kind: RawSlice::new(t.kind.as_mut_ptr().add(base), total),
-                flags: RawSlice::new(t.flags.as_mut_ptr().add(base), total),
-                lo: RawSlice::new(t.lo.as_mut_ptr().add(base), total),
-                hi: RawSlice::new(t.hi.as_mut_ptr().add(base), total),
-                aux: RawSlice::new(t.aux.as_mut_ptr().add(base), total),
-                ctx: RawSlice::new(t.ctx.as_mut_ptr().add(base), total),
-            }
-        };
+        let (src, cols) = Cols::spare_with_src(&mut self.toks, total);
         let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         let n_blocks = pieces.len().div_ceil(WRITE_BLOCK);
-        let src = &self.toks;
         self.par_each(n_blocks, n_blocks, |blk| {
             for i in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(pieces.len()) {
                 let d = at[i] - base;
-                // SAFETY: piece `i` owns `d..at[i + 1] - base`.
+                // SAFETY: piece `i` owns `d..at[i + 1] - base` in `cols`, disjoint from `src` (`0..base`).
                 unsafe {
                     match pieces[i] {
                         Piece::Copy(a, b) => {
                             let (a, b) = (a as usize, b as usize);
-                            let e = d + b - a;
-                            cols.kind.slice_mut(d, e).copy_from_slice(&src.kind[a..b]);
-                            cols.flags.slice_mut(d, e).copy_from_slice(&src.flags[a..b]);
-                            cols.lo.slice_mut(d, e).copy_from_slice(&src.lo[a..b]);
-                            cols.hi.slice_mut(d, e).copy_from_slice(&src.hi[a..b]);
-                            cols.aux.slice_mut(d, e).copy_from_slice(&src.aux[a..b]);
-                            cols.ctx.slice_mut(d, e).copy_from_slice(&src.ctx[a..b]);
+                            src.copy_to(&cols, a, d, b - a);
                         }
                         Piece::Plan(_) => {
                             if let Some(p) = &plans[i] {

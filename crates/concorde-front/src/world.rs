@@ -164,7 +164,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     }
     tm.stage = ms(t);
     drop(span);
-    let (merged, cols) = upload::overlapped(tasks, || {
+    let (mut merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
         let _span = trace::span("front: splice");
         let r = splice::splice(&ex, &ld, &map, cols, limit);
@@ -244,6 +244,10 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         }
     };
     tm.side_wait = ms(w);
+    // Join splice/expander background drop and prefault threads now (they ran during the 25+ ms resolve/collect/side
+    // window, so joining costs ~0 ms and guarantees zero detached threads survive past `front`).
+    merged.bg_drop.join();
+    ex.join_bg_drops();
     tm.total = ms(t0);
     let diags = ex.diags.clone();
     let front = Front {
@@ -340,11 +344,11 @@ impl WorldRest {
     }
 
     /// The expander and the loader's output, which the front of a shared build goes on with (`run_shared`); the rest
-    /// is freed on a thread of its own.
+    /// is freed on a tracked background thread joined when the program's `front` finishes.
     pub fn into_front(self) -> (Expander, Loaded) {
-        let (corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred) = *self.0;
+        let (corpus, resolved, lowered, mut ex, ld, bodies, merged_old, deferred) = *self.0;
         let rest = Part((corpus, resolved, lowered, bodies, merged_old, deferred));
-        std::thread::spawn(move || drop(rest));
+        ex.push_bg_drop(std::thread::spawn(move || drop(rest)));
         (ex, ld)
     }
 }

@@ -174,7 +174,12 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
         ulong cd = ulong(curr.d);
         if (cx9 == 2u) {
             ulong na = ulong(next.a);
-            return na + 16ul <= cd || na >= cd + 8ul;
+            if (na + 16ul > cd && na < cd + 8ul) return false;
+            if (next.code == OP_STORE_IDX) {
+                ulong nb = ulong(next.b);
+                if (nb + 8ul > cd && nb < cd + 8ul) return false;
+            }
+            return true;
         }
         ulong nb = ulong(next.b);
         return nb + 32ul <= cd || nb >= cd + 8ul;
@@ -249,7 +254,7 @@ inline uint2 cache_replacements(Op op, uint info1) {
             uint rb = cache_reg(cb);
             rep_w1 = ((cons_b == 4u) ? 0xAA0003E1u : 0x2A0003E1u) | (rb << 16u);
         }
-    } else if (ca != 0u && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE) && (op.ty <= 3u || op.ty == 7u)) {
+    } else if (ca != 0u && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE || op.code == OP_STORE_IDX) && (op.ty <= 3u || op.ty == 7u)) {
         uint s = (op.ty == 3u || op.ty == 7u) ? 3u : uint(op.ty);
         if ((op.a & ((1u << s) - 1u)) == 0u && (op.a >> s) < 4096u) {
             uint ra = cache_reg(ca);

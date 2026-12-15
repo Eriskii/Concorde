@@ -96,7 +96,7 @@ impl Cx<'_> {
         self.sym_cx(|s| s.fixed_symbol(def))
     }
 
-    fn sym_cx<T>(&mut self, f: impl FnOnce(&mut SymCx) -> T) -> T {
+    pub(crate) fn sym_cx<T>(&mut self, f: impl FnOnce(&mut SymCx) -> T) -> T {
         let (closures, typed, lazy) = (self.sess.closures.clone(), self.sess.typed.clone(), self.sess.lazy.clone());
         let libs = self.libs.clone();
         let mut s = SymCx {

@@ -1,0 +1,213 @@
+# Hangar-18 "Alien Compiler" Roadmap (`ALIEN-TECH.md`)
+
+Concorde already breaks the central assumption of traditional toolchains (separate crate compilation, `.rlib`/`.o` bitcode walls, serial CPU linkers): it compiles the **entire closed crate graph** (`core`, `alloc`, `std`, all Cargo dependencies, and the root crate) simultaneously in unified Apple Silicon CPU+GPU memory and emits the final signed Mach-O directly on the Metal GPU with zero on-disk cache.
+
+**Waves 25–29** push that closed-world unified-memory architecture past human-compiler limits along two simultaneous axes — **compile-speed supremacy** (driving cold `std` toward the `~30–40 ms` hardware floor in [`docs/FLOOR.md`](FLOOR.md) and slashing 380-crate 3D Bevy) and **compiled artifact speed & size** (approaching `-O2` hot-loop performance and tiny Mach-O binaries *inside* Aggressive Default `-O0` mode, with `<= 0 ms` compile-time tax).
+
+### Non-Negotiable Invariants Across All 5 Moves
+1. **Zero on-disk compilation caches / zero background daemons** ([`docs/AGENTS.md`](AGENTS.md)): every run compiles from source.
+2. **Compile-speed supremacy in Default (`-O0`)**: no pass enters `OptPolicy::DEFAULT` unless its net compile-time cost is `<= 0 ms` (negative or neutral).
+3. **Rule-0 GPU == CPU Twin Lockstep** ([`docs/GPU-SAFETY.md`](GPU-SAFETY.md)): every Metal kernel has a bit-identical CPU twin, bounded command-buffer leases (`worst_ms <= TARGET_MS = 50 ms`), and `concorde-gpu.tripped` tripwire enforcement.
+4. **100% Soundness & Bit-Exact Determinism**: full un-erased type checking (`concorde-check`), full NLL borrow checking (`concorde-borrowck`), `m9` backtrace fidelity in Default mode, and identical output bytes across shard/thread counts (`CONCORDE_CHAOS`).
+
+---
+
+## Move 1 (Wave 25): Pre-Lowering Physical `ShapeKey` Polymorphization
+
+**Module hooks:** `crates/concorde-lower/src/{inst.rs, cx.rs, shared.rs, shards/claim.rs, mangle.rs, worklist/names.rs}`
+
+### The Problem
+Traditional monomorphization (`Key { kind, def, args, inh }` in `inst.rs`) lowers, merges, mangles, and deduplicates every distinct Rust type instantiation separately. Even with post-hoc parallel Safe IR ICF (`strip::fold_identical`), **30–60% of lowered functions** in generic-heavy codebases (e.g., `1.06M` lowered functions on 380-crate Bevy ECS) are physically identical clones over different pointer, reference, integer-newtype, or phantom-typed arguments (`Vec<*const A>`, `Vec<*const B>`, `Vec<&T>`, `NonNull<T>`, `slice::Iter<&T>`, `Option<NonNull<T>>`). Post-hoc ICF reclaims Mach-O bytes *after* paying the full lowering, shard-merge, reloc, and name-mangling cost.
+
+### Architectural Design: Pre-Lowering `ShapeKey` Canonicalization
+Type checking (`concorde-check`), trait solving (`concorde-ty`), and NLL borrow checking (`concorde-borrowck`) continue to run **100% un-erased** on full Rust types. Polymorphization happens strictly at the lowering worklist boundary **`Cx::func_id(key: Key)`** *before* shard claiming (`shards/claim.rs`) and *before* lowering the body:
+
+1. **Per-Def Eligibility Classification (computed once per `def`, cached in `Shared::poly_mask`):**
+   A generic `def` (`kind::ITEM`, `kind::CLOSURE`, `kind::CTOR`, `kind::VSHIM`, `kind::ONCE`) is eligible for `ShapeKey` erasure of generic parameter slot `i` if and only if:
+   - The body (and any inlined callee transitively) contains **no type-identity reflection** on param `i`: no `TypeId::of::<T>()`, `core::any::type_name::<T>()`, `core::any::type_name_of_val`, or `#[rustc_std_internal_symbol]` / `#[no_mangle]` / `#[export_name]` linkage.
+   - No `const` generic parameter in `args` participates in layout-divergent value computation (const args stay concrete in `ShapeKey` unless unused by the body).
+   - No `#[track_caller]` / panic-formatting string interpolates `type_name::<T>()`.
+   - Function-pointer identity safety: if a function's address is taken (`OP_FUNCADDR` / vtable slot) and its symbol is externally visible or compared for identity (`m.exports`), keep concrete `Key` unless `ShapeKey` preserves ABI + observable behavior (note: in Rust, distinct generic instantiations' function pointer equality is unspecified, though `m9` backtrace tests in Default mode require keeping concrete mangled names on panic-reachable frames or attaching a zero-cost alias entry in `Namer` when `!strip_local_syms`).
+
+2. **Physical `ShapeArg` Encoding (compact `u64` / small inline tuple):**
+   Each eligible type argument `T` in `Key::args` is canonicalized using already-cached `LayoutCx` (`concorde-layout`) and trait resolution (`Cx::resolve_instance`) into:
+   ```rust
+   pub struct PhysicalLayout {
+       pub size: u32,       // exact byte size (0 for ZST)
+       pub align_log2: u8,  // exact alignment power-of-two
+       pub abi_class: u8,   // Scalar(I8..I128/F32/F64/Ptr) | Pair(s0, s1) | Aggregate | Zst
+       pub niche_tag: u16,  // discriminant/niche encoding fingerprint (e.g. NonNull != *const)
+   }
+
+   pub struct ShapeKey {
+       pub kind: u8,
+       pub def: u32,
+       pub inh: bool,
+       pub shape_args: SmallVec<[ShapeArg; 4]>, // PhysicalLayout + DropGlueShapeId + concrete consts
+       pub callee_sig: u64,                     // FNV-64 hash of resolved trait-method FuncIds / DropGlue FuncIds
+   }
+   ```
+   - **Critical Soundness Rule — `ResolvedTraitCalleeTuple` (`callee_sig`):** Two types with identical `(size=8, align=8, abi=Ptr)` — e.g. `&Foo` vs `&Bar` — may dispatch to *different* trait impls (`Foo::cmp` vs `Bar::cmp`) or different drop glues (`drop_in_place::<Foo>` vs `drop_in_place::<Bar>`). Therefore, `ShapeKey` includes the canonical `FuncId`s (or `ShapeKey`s) of every trait method, associated const, and drop glue resolved from `def`'s `ParamEnv` predicates for `args`!
+   - When `def` has **no trait predicates** on `T` (or only marker traits `Sized`/`Send`/`Sync`/`Copy`/`Unpin`) and `needs_drop::<T>() == false` — which covers `NonNull<T>`, `*const T`/`*mut T`, `&T`, `Vec<Ptr>::len/as_ptr/push/reserve`, `slice::Iter<Ptr>`, `RawVec<Ptr>`, `ManuallyDrop<Ptr>` — the `ResolvedTraitCalleeTuple` is empty and **all pointer/reference instantiations collapse to a single `FuncId` on first encounter**.
+   - **Determinism across parallel shards:** `ShapeKey` depends purely on `(def, PhysicalLayout, const_vals, canonical_pred_keys)` — never on shard arrival order or local `FuncId` numbering! Canonical `FuncId` ordering during `merge.rs` remains 100% bit-identical under `CONCORDE_CHAOS`.
+
+3. **Expected Impact:**
+   - **Compile time:** `-20%` to `-40%` fewer lowered functions & ops on generic-heavy crates (`bevy_ecs`, 380-crate Bevy, `regex`, `indexmap`) -> directly accelerates `lower`, `merge`, `strip`, and `codegen` (strictly negative compile time!).
+   - **Binary size & L1i:** collapses redundant monomorphizations before `ModuleBuf` emission, shrinking `__TEXT,__text` and hot working set even before ICF runs.
+
+---
+
+## Move 2 (Waves 25–26): 2-Word Aggregate SROA + 1-Word 5-Bit Register-Patched GPU Stencils
+
+**Module hooks:** `crates/concorde-lower/src/{fx.rs, place.rs, aggr.rs, peephole.rs}`, `crates/concorde-codegen/src/{opcodes.rs, stencil_gen/{mod.rs, table.rs, ops_alu.rs, ops_mem.rs, ops_ctl.rs}, cpu/{tables.rs, emit.rs, mod.rs}, shaders/{cg_prelude.metal, cg_measure.metal, cg_emit.metal}}`
+
+### Part A — 2-Scalar Aggregate SROA (`concorde-lower/src/{fx.rs, place.rs, aggr.rs}`)
+In Rust, the hottest loop values are **2-scalar `<= 16 B` aggregates**: `&str`, `&[T]`, `&mut [T]`, `slice::Iter<'a, T>` (`(ptr, end)`), `Range<usize>` (`(start, end)`), `Option<u64>` / `Option<&T>`, `Result<u32, u32>`, and `(usize, usize)`. Today, storing or passing them emits `16 B` `OP_MEMCPY` / `OP_COPYN` into stack frames, poisoning both slots from scalar register caching (`peephole.rs` marks any `OP_COPYN`/`OP_FRAMEADDR` target aliased).
+
+**Design:**
+1. During `Fx` local allocation (`fx.rs` / `place.rs`), classify any non-address-taken local `L` whose `Layout` is a **2-scalar pair** `(ty0, off0, ty1, off1)` with `size <= 16` (`ty0, ty1 in {I8..I64, F32, F64, PTR}`, no overlapping union fields, never passed to `OP_FRAMEADDR` or raw-pointer cast):
+   - Represent `L` in `Fx::locals` as `LocalRepr::Pair(Slot, u8, Slot, u8)` — **two independent non-aliased scalar slots** `(slot_lo, slot_hi)`.
+2. **Lowering rules (`aggr.rs`, `place.rs`, `call.rs`):**
+   - **Field projection (`L.0` / `L.1`, `Option` tag/payload, fat-pointer `.ptr`/`.len`):** resolves directly to `V::Sc(slot_lo, ty0)` or `V::Sc(slot_hi, ty1)` with **zero offset math and zero `OP_LOAD`/`OP_STORE`**.
+   - **Aggregate copy (`L2 = L1`):** emits two scalar `OP_COPY` ops (`slot_lo2 = slot_lo1`, `slot_hi2 = slot_hi1`) instead of `OP_MEMCPY` — immediately eligible for copy propagation, coalescing, and register pinning!
+   - **ABI calls (`OP_PARAM` / `OP_ARG` / `OP_RETVAL`):** ARM64 AAPCS64 already passes `<= 16 B` 2-scalar structs in `(x0, x1)` (or `(d0, d1)` for HFA)! `OP_PARAM` lands directly into `(slot_lo, slot_hi)` and `OP_RET`/`OP_ARG` reads directly from `(slot_lo, slot_hi)` with zero stack roundtrip.
+   - **Escape fallback:** if a rare late expression takes `&L` (`Pl::Mem`), materialize `(slot_lo, slot_hi)` once into a lazily allocated 16 B stack spill slot and demote `L` to `LocalRepr::Mem` (zero compile-time pre-scan needed, or 1 linear AST pre-pass already done during `init_check` / `moves`).
+
+### Part B — Direct 1-Word 5-Bit Register-Patched GPU Stencils + `x19..x26` & `d8..d11`
+Today's Wave 17–24 register cache (`FLAG_CA_SHIFT`/`FLAG_CB_SHIFT`/`FLAG_FD_SHIFT`, `k in 1..=7` -> `x12..x14` + `x19..x22`) replaces `[sp, #slot]` loads with `mov x0, x19` / `mov x1, x20` and appends `mov x21, x0` — eliminating memory stalls, but still emitting **3–4 ARM64 words** (`mov x0, x19; mov x1, x20; add x0, x0, x1; mov x19, x0`) for a single register-to-register add!
+
+**Bit-Level Design (Rule-0 GPU == CPU Lockstep):**
+1. **Expand Callee-Saved Register File:**
+   - **8 integer callee-saved GPRs:** `x19..x26` (4-bit register tag `r in 1..=8` -> `18 + r`, alongside scratch `x12..x15` for intra-block values). Prologue/epilogue dynamically emits `stp`/`ldp` pairs only for the highest used pair (`0`, `1`, `2`, `3`, or `4` pairs: `{x19,x20}`, `{x21,x22}`, `{x23,x24}`, `{x25,x26}` — encoded in `OP_PROLOGUE.b` mask, matching `UNWIND_ARM64_MODE_FRAME` saved-register bitmap in `unwind.rs`!).
+   - **4 floating-point callee-saved FPRs:** `d8..d11` (`s8..s11` for `TY_F32`), saved/restored only when used in the function's FPR mask (`unwind.rs` compact unwind `D8..D11` bits).
+2. **3 New 5-Bit Register-Field Hole Kinds (`crates/concorde-codegen/src/opcodes.rs`):**
+   ```rust
+   K_RD = 19,  // patch ARM64 Rd field bits [4:0]   with (reg & 31)
+   K_RN = 20,  // patch ARM64 Rn field bits [9:5]   with (reg & 31) << 5
+   K_RM = 21,  // patch ARM64 Rm field bits [20:16] with (reg & 31) << 16
+   ```
+3. **1-Word Direct Reg-Reg Stencil Fast-Path (`cg_measure.metal`, `cg_emit.metal`, `cpu/emit.rs`):**
+   - For high-frequency ALU, immediate, compare+branch, move, and indexed load/store ops (`OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_AND`, `OP_OR`, `OP_XOR`, `OP_SHL`, `OP_LSHR`, `OP_ASHR`, `OP_ADDI`, `OP_SUBI`, `OP_ANDI`, `OP_ORI`, `OP_SHLI`, `OP_LSHRI`, `OP_ASHRI`, `OP_FADD`, `OP_FSUB`, `OP_FMUL`, `OP_FDIV`, `OP_ICMP_*`, `OP_JMP_*`, `OP_LOAD`, `OP_STORE`, `OP_LOAD_IDX`, `OP_STORE_IDX`, `OP_COPY`):
+   - Add a **direct-register stencil metadata bit** (`info1[29]`: `has_reg_fast`) and a 1-word (or 2-word for `OP_JMP_*`: `cmp rn, rm; b.cond target`) template word where `Rd`/`Rn`/`Rm` are zeroed (`0`) and patched directly via `| rd | (rn << 5) | (rm << 16)`!
+   - When an op's operands are all in live registers (`ca != 0`, `cb != 0` or immediate) and its destination is register-only (`fd != 0 && FLAG_REG_ONLY_D`) or forwarded (`FLAG_DEAD_D` -> `rd = 0`):
+     - `OP_ADD(x19, x19, x20)` emits **1 single 4-byte word**: `add x19, x19, x20` (`0x8B14_0273`)!
+     - `OP_ADDI(x19, x19, 1)` emits **1 single 4-byte word**: `add x19, x19, #1` (`0x9100_0673`)!
+     - `OP_JMP_ULT(x19, x20, blk)` emits **2 words**: `cmp x19, x20; b.lo blk`!
+     - `OP_LOAD_IDX(x21, x19, x20)` emits **1 single 4-byte word**: `ldr x21, [x19, x20, lsl #3]`!
+   - **Rule-0 Lockstep:** `cg_measure.metal` + `measure_op_at` compute the exact 1-word / 2-word count from the same `direct_reg_words(blob, op)` inline helper; `cg_emit.metal` + `emit_op_id` patch the exact same bits. Zero extra GPU passes, zero extra command buffers, **negative compile time** (3–4x fewer code bytes written and SHA-256 hashed!).
+
+4. **Expected Impact:**
+   - Tight inner loops (`vecsum`, `btree`, `qsort`, `sieve`, `sha256`, `regex` DFA loop, `Logos` state machine) shrink **3–4x in instruction count** and reach **`-O2`-class runtime speed** right inside Default `-O0` mode!
+
+---
+
+## Move 3 (Wave 27): `OptPolicy::O2` Proc-Macro Hosts + Zero-Copy Shared-Arena / `MAP_JIT` Host Execution
+
+**Module hooks:** `crates/concorde-driver/src/pm/{mod.rs, host.rs, hosts.rs, share.rs}`, `crates/concorde-driver/pm/server/`, `crates/concorde-driver/src/sched.rs`, `crates/concorde-expand/src/procmacro/`, `crates/concorde-codegen/src/compile/`
+
+### The Problem
+On real Cargo ecosystems (`p04_zerocopy`, `serde`, 380-crate Bevy with `#[derive(Logos)]`, `#[derive(Reflect)]`, `#[derive(Component)]`, `#[derive(ShaderType)]`), **proc-macro expansion (`front: expand`) dominates wall time** (`~3.5–4.5 s` on 380-crate Bevy):
+1. Macro hosts (`syn`, `quote`, `proc_macro2`, `Logos`, `bevy_reflect_derive`) still compile under debug-style defaults in some paths and pay stack-spill overhead across billions of token-tree iterations.
+2. Every host build writes a `48–66 MB` Mach-O executable to `/tmp/concorde-pm-*`, computes SHA-256 `LC_CODE_SIGNATURE`, spawns up to 16 child OS processes (`Hosts::start`), and serializes/deserializes millions of `PmTok`s over Unix pipes (`pm/host.rs::W::stream`).
+
+### Architectural Design (3 Staged Upgrades)
+1. **Stage 3A — `OptPolicy::O2` for Proc-Macro Hosts (`sched.rs`, `pm/mod.rs`):**
+   - Build proc-macro hosts (`cfg.pm_host == true`) with `opt_mode::O2` (`overflow_checks = false` unless `pm_overflow_checks` requires otherwise, full `x19..x26` + direct 1-word register stencils from Move 2, full Tier-3 Fat-LTO inlining, local symbols stripped).
+   - Host build time stays flat or drops (fewer ops emitted + local symbols stripped), while `Logos` / `syn` / `quote` / `bevy_reflect_derive` execution accelerates **2–3x** (`~3.4 s -> ~1.1–1.5 s` on Bevy!).
+2. **Stage 3B — Zero-Copy Shared-Memory Token Column Slices (`pm/host.rs`, `pm/server/wire.rs`, `concorde-expand/src/procmacro/`):**
+   - Instead of re-encoding `PmTok` structs into a `Vec<u8>` over pipes for every derive/attribute call:
+     - Map a single read-only anonymous shared region (`shm_open` / `mmap` or `mach_vm_remap` inherited fd) holding the front's already-flat `Expander::{toks, src, syms}` columns (`kind`, `lo`, `hi`, `aux`, `ctx`, `src.base`, `src.ext`).
+     - A proc-macro request sends only a **32-byte descriptor** `(macro_id, tok_lo, tok_hi, attr_lo, attr_hi, crate_id, env_epoch)`!
+     - The host's `proc_macro::TokenStream` wraps a lazy slice `(tok_lo..tok_hi)` backed directly by the shared columns (decoding `Ident`/`Literal` bytes on demand directly from `src`), and writes output tokens into a per-worker shared output ring buffer!
+   - Eliminates `O(tokens)` pipe serialization, `String` allocations per `Ident`, and kernel pipe copies in both directions.
+3. **Stage 3C — Direct In-Memory `MAP_ANON | MAP_JIT` Host Execution (`concorde-codegen`, `pm/share.rs`):**
+   - For trusted pure-Rust proc-macro hosts (with opt-in fallback to child process when a macro calls `std::process::exit`, mutates global env/cwd, or traps):
+     - Emit the host's code + rodata + data directly into an in-process `mmap(MAP_PRIVATE | MAP_ANON | MAP_JIT)` arena (`pthread_jit_write_protect_np(0)` during GPU/CPU emit -> `sys_icache_invalidate` -> `pthread_jit_write_protect_np(1)`), bind `libSystem` + native dylib imports in memory via `dlsym` directly into the GOT buffer, and execute proc-macro entrypoints directly on worker threads!
+     - **Eliminates:** writing `48–66 MB` Mach-O to disk, `4 KiB`-page SHA-256 `LC_CODE_SIGNATURE`, `posix_spawn` × 16 processes, `dyld` rebase/bind startup × 16, and all IPC syscalls!
+     - Safety guard: catch Rust panics (`catch_unwind`) and honor timeouts / `CONCORDE_PM_ISOLATE=1` child-process fallback seamlessly.
+
+---
+
+## Move 4 (Wave 28): GPU Prefix-Scan Brace-Tree Lexer + Single-Lease `concorde_gpu::stage` Relational Megakernel
+
+**Module hooks:** `crates/concorde-lex/src/{lexer.rs, stages.rs, shaders/}`, `crates/concorde-syntax/src/`, `crates/concorde-expand/src/driver/{dfs.rs, round.rs}`, `crates/concorde-front/src/{run.rs, chain.rs}`, `crates/concorde-gpu/src/stage.rs`, `crates/concorde-check/src/gpu/`
+
+### The Problem
+[`docs/FLOOR.md`](FLOOR.md) proves why today's CPU-bound front+check cannot go below `~110 ms` on cold `std`: sequential CPU token-skipping to locate `54.5k` body spans and `129k` item headers, multi-round item-expansion barriers, and per-stage host/GPU command-buffer boundaries (`front: load -> expand -> splice -> resolve -> header_paths -> collect -> body_paths -> tables -> check`).
+
+### Architectural Design: Toward the `~30–40 ms` Hardware Floor
+1. **GPU Parallel Prefix-Scan Brace-Tree Lexer (`concorde-lex`):**
+   - During the existing GPU lexing pass, tag every delimiter token (`{`, `}`, `(`, `)`, `[`, `]`) with `(depth_delta = +1 / -1, delim_kind)`.
+   - Run a **1-pass parallel exclusive prefix sum** over `depth_delta` to assign every token its exact nesting depth `D[i]`, followed by a parallel next-smaller-element / monotone-stack match kernel (or depth-bucketed radix sort by `(depth, tok_idx)`!) that computes **`match_close[open_idx]`** for every `{..}`, `(..)`, `[..]` pair across all `25.1 MB` of `std` in **`~0.8 ms`**!
+   - **Immediate payoff:**
+     - Header parsing (`concorde-syntax`) jumps straight over every function/const/static body `{ ... }` in **O(1)** (`i = match_close[i] + 1`) without scanning a single body token!
+     - All `54,516` function body spans `(body_lo, body_hi)` and `129,000` item headers are located in **`~1.8 ms` total** (vs `~15–20 ms` of sequential skipping + body staging)!
+     - Preserves bit-identical token stream & `front` digest (`cd64ddd14efd4a6f`).
+
+2. **Worker-Local Depth-First `macro_rules!` Expansion (`concorde-expand/src/driver/dfs.rs`):**
+   - Extend `dfs.rs` so that whenever a worker encounters a `macro_rules!` call whose definition is already resolved in the current scope (true for `>95%` of `std` + user invocations after Round 0), the worker expands nested calls **in worker-local scratch buffers** without hitting the global round barrier — cutting item expansion rounds from `7 -> 2` and body passes from `13 -> 3–4`.
+
+3. **Single-Lease `concorde_gpu::stage` Relational Megakernel (`concorde-front/src/chain.rs`, `concorde-gpu/src/stage.rs`, `concorde-check/src/gpu/`):**
+   - Today, `resolve -> header_paths -> collect -> body_paths` already chain in `chain.rs`, while `tables`, `method_probe`, `punify`, and `AdtLayout` bounce back to the CPU.
+   - Reformulate the bulk relational pipeline into **one persistent `concorde_gpu::stage::Program` lease** (bounded strictly under `safety::TARGET_MS = 50 ms` per lease, `~1 us/step` GPU-side `vm_gate` dispatch with zero host round trips):
+     ```
+     [GPU Lease 1: Front Relational]
+       lex_brace_scan -> parse_headers + parse_bodies (parallel!) -> resolve_headers
+       -> resolve_header_paths -> collect_defs_and_sigs -> resolve_body_paths (Op::RunSplit 55/45 GPU+CPU!)
+     [GPU Lease 2: Bulk Relational Type-Check + Layout]
+       method_probe (0.87 ms for 43k std calls!) -> bulk_punify (0.60 ms)
+       -> bulk_intern (3.0 ms) -> AdtLayout bulk pass
+     ```
+   - CPU cores work **in parallel** on file I/O, macro expansion, complex trait-solver fallback bodies, and lowering shard warm-up (`Op::RunSplit` 256-byte-aligned partitioning), driving cold `std` from `~175 ms` toward the **`~40–60 ms` practical hardware floor** (and beating `rustc`'s `160–270 ms` *incremental* debug rebuild with a full zero-cache cold rebuild!).
+
+---
+
+## Move 5 (Wave 29): Closed-World `std` Demand Specialization + `16 KiB` Hot/Cold Page Packing & Threadgroup-Fused `cg_emit`+SHA256
+
+**Module hooks:** `crates/concorde-lower/src/fmt.rs`, `crates/concorde-codegen/src/{strip.rs, compile/{mod.rs, stages.rs}, shaders/{cg_emit.metal, cg_link.metal}}`
+
+### Part A — Closed-World `format_args!` / `write!` / `println!` Demand Specialization (`concorde-lower/src/fmt.rs`)
+On `fmt` (`200k write!` into `String`), dynamic `core::fmt::Arguments` dispatch constructs `&[rt::Argument]` vtable-like `(ptr, fn(&T, &mut Formatter))` pairs, parses the template byte stream at runtime inside `core::fmt::write`, and pulls hundreds of `core::fmt::num::*` formatting functions into `__TEXT,__text` even for trivial `write!(s, "k={i}, v={x}\n")`.
+
+**Design (`crates/concorde-lower/src/fmt.rs`):**
+- Detect direct calls to `String::write_fmt` / `fmt::Write::write_fmt` (for `&mut String` / `io::Write` stdout) whose `E_FORMAT_ARGS` placeholders all have **default formatting flags** (`align == 0`, `width == None`, `precision == None`, `flags == 0`, `trait == Display`) and concrete primitive types (`&str`, `String`, `char`, `bool`, `u8..u64`, `i8..i64`, `usize`, `isize`):
+  - Lower literal pieces directly to `String::push_str` (1 memcpy + len bump, zero template parser!).
+  - Lower integer placeholders directly to a single tiny shared stack-buffer `itoa` helper (`[u8; 20]` on stack, fast div-by-100 lookup table, `push_str` of the slice) — **100% semantically identical** to `core::fmt::Display`!
+  - Fall back seamlessly to standard `core::fmt::Arguments` encoding for any custom `Display`/`Debug` impl or non-default width/precision/padding flags.
+- **Impact:** slashes `fmt` runtime **5–10x** AND lets `strip.rs` dead-strip hundreds of unreferenced `core::fmt` formatter functions out of `hello_m3` and small binaries!
+
+### Part B — BFS Hot-First `16 KiB` Apple-Silicon `__TEXT` Page Packing (`crates/concorde-codegen/src/strip.rs`)
+Apple Silicon uses **`16 KiB` VM/iTLB pages** and a `192 KiB` L1i cache per P-core. Packing functions in arbitrary shard-merge order interleaves cold panic/formatting/drop-glue code onto the same `16 KiB` pages as hot loops, wasting iTLB entries and L1i lines.
+
+**Design (`crates/concorde-codegen/src/strip.rs`):**
+- `strip::walk` *already* computes exact reachability via BFS from `entry_func` (`_main`) in `< 0.5 ms` before `cg_measure` / `cg_scan` assign virtual addresses!
+- Partition live functions into **two contiguous virtual-address bands** in `Funcs::order` (zero extra pass, `~0.05 ms` partition):
+  1. **Hot Band (BFS call-order from `_main`):** Caller immediately precedes its first non-cold callees, clustering hot call chains onto shared `16 KiB` L1i/iTLB pages.
+  2. **Cold Tail Band (16 KiB page-aligned start):** Every `#[cold]` function, `core::panicking::*`, `std::panicking::*`, `std::backtrace::*`, and functions reached *exclusively* from `LPAD_CATCH` / cleanup landing-pad blocks (`b != 0` in `OP_CALL`).
+- **Rule-0 & Determinism:** `Funcs::order` is purely a function of the deterministic BFS traversal; both GPU (`Backend`) and CPU (`CpuBackend`) consume the exact same ordered function table -> 100% byte-identical output!
+
+### Part C — Threadgroup-Fused `cg_emit` + `4 KiB` Mach-O `LC_CODE_SIGNATURE` SHA-256 (`shaders/{cg_emit.metal, cg_link.metal}`, `compile/stages.rs`)
+Today, GPU codegen emits the entire `__TEXT,__text` segment into unified memory (`cg_emit`, `~183–688 MB` on Bevy), drains the write, and then runs a separate **`cg_sha_pages`** kernel that **re-reads every single `4 KiB` page back from DRAM** to compute the `LC_CODE_SIGNATURE` CodeDirectory SHA-256 hashes (doubling memory bandwidth on giant binaries!).
+
+**Bit-Level Design:**
+- On Apple Silicon, Mach-O code-signature pages are **`4 KiB` (`1,024` ARM64 instruction words)**.
+- Add a page-aligned fused mode in `cg_emit` (activated whenever `__TEXT,__text` spans `>= 64` `4 KiB` pages):
+  1. Each Metal threadgroup (`256` threads) owns **one `4 KiB` output page** (`4,096` bytes in `threadgroup uint page_buf[1024]`, easily fitting inside Apple Silicon's `32 KiB` fast on-chip threadgroup SRAM!).
+  2. A tiny binary search over `op_off[]` (already prefix-summed by `cg_scan`!) finds the exact slice of ops `[op_lo, op_hi)` whose emitted words intersect `[page_word_lo, page_word_lo + 1024)`.
+  3. All `256` threads emit those ops' words **directly into `threadgroup uint page_buf[1024]`** (plus any page-straddling boundary words at `op_lo` and `op_hi - 1`), execute `threadgroup_barrier(mem_flags::mem_threadgroup)`, and:
+     - **Stream `page_buf[0..1024]` once to DRAM (`out_words`)** in coalesced `uint4` writes, AND
+     - **Immediately compute the page's SHA-256 digest directly from on-chip `page_buf` SRAM** (zero DRAM re-read!) and write the 32-byte hash straight into `code_dir_hashes[page_idx]`!
+  4. Non-`__text` pages (Mach-O header, `__const`, `__unwind_info`, `__DATA`, `__LINKEDIT`) continue through the tiny remaining `cg_sha_pages` dispatch (which is now `< 10%` of total file bytes).
+- **Rule-0 Lockstep:** `CpuBackend` emits the exact same `out_words` and `SHA-256(page)` bytes; tested via `cpu_twin.rs` with forced multi-page boundary-straddling ops (including `OP_CONST`, `OP_MEMCPY`, and `far_call` stubs crossing `4 KiB` page boundaries!).
+
+---
+
+## Summary Roadmap & Compounding Impact
+
+| Wave | Move | Primary Crates | Compile-Time Target | Artifact Speed / Size Target |
+|---|---|---|---|---|
+| **25** | Pre-Lowering `ShapeKey` Polymorphization | `concorde-lower` | **-20%..-40%** lowered fns (faster `lower`+`merge`+`cg`) | Smaller `__text`, hotter L1i before ICF |
+| **25–26** | 2-Word Aggregate SROA + 1-Word 5-Bit Reg-Patched Stencils (`x19..x26`, `d8..d11`) | `concorde-lower`, `concorde-codegen` | **<= 0 ms** (3–4x fewer emitted/hashed code bytes) | **-O2-class inner loops** inside Default `-O0` (`vecsum`/`btree`/`bench_compute`) |
+| **27** | `OptPolicy::O2` PM Hosts + Zero-Copy Shared Columns + `MAP_JIT` Host | `concorde-driver/pm`, `concorde-expand`, `concorde-codegen` | **-2..3 s** on 380-crate Bevy (`Logos`/`Reflect`), **-400 ms** on `p04_zerocopy` | Zero 48 MB host Mach-O disk write / pipe copy |
+| **28** | GPU Brace-Tree Lexer + Single-Lease `concorde_gpu::stage` Megakernel | `concorde-lex`, `concorde-front`, `concorde-gpu`, `concorde-check` | Cold `std` **`~175 ms -> ~40–60 ms`** hardware floor | Beats `rustc` *incremental* debug rebuild with 0 cache |
+| **29** | Demand-Specialized `fmt` + `16 KiB` Hot/Cold Packing + Fused `cg_emit`+SHA256 | `concorde-lower/fmt`, `concorde-codegen` | **-40%..50%** GPU codegen DRAM traffic on Bevy `C1`/`C2` | **5–10x** faster `fmt`, cleaner `16 KiB` L1i/iTLB pages |

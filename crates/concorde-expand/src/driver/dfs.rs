@@ -24,7 +24,7 @@ use super::*;
 use crate::builtins::Call;
 use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, plan_rules_in_with};
 use crate::isa::PS_NEEDS_HOST;
-use crate::plan::{Cols, DeferRec, write_plan_raw_in};
+use crate::plan::{Cols, DeferRec, SrcCols, write_plan_raw_in};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -259,14 +259,16 @@ impl Expander {
         };
         let lo = lane.toks.len();
         let n = lane.scr.plan.n_tok as usize;
-        let cols = Cols::spare(&mut lane.toks, n);
-        let args_src: &Toks = match parent {
-            Parent::Spec(_) => &lane.toks,
-            _ => &self.toks,
+        let (lane_src, cols) = Cols::spare_with_src(&mut lane.toks, n);
+        let def_src = SrcCols::of(&self.toks);
+        let args_src = match parent {
+            Parent::Spec(_) => lane_src,
+            _ => def_src,
         };
-        // SAFETY: `cols` is the scratch's spare capacity past its length, written by this plan alone; the sources are
-        // the expander's buffer (not written while the lanes are made) and the scratch below its length.
-        unsafe { write_plan_raw_in(&lane.scr.plan.ops, &self.toks, args_src, &cols, 0) };
+        // SAFETY: `cols` is the scratch's spare capacity past its length, written by this plan alone; `def_src` reads
+        // the expander's immutable buffer and `lane_src` reads `lane.toks` below `lo` from the same raw-pointer
+        // provenance as `cols`.
+        unsafe { write_plan_raw_in(&lane.scr.plan.ops, def_src, args_src, &cols, 0) };
         // SAFETY: the plan wrote all `n` tokens.
         unsafe { lane.toks.set_len(lo + n) };
         let defers = std::mem::take(&mut lane.scr.plan.defers);

@@ -21,7 +21,7 @@ mod order;
 mod place;
 mod types;
 
-pub use cols::{Cols, Merged, Prefault, local_rules};
+pub use cols::{BgDrop, Cols, Merged, Prefault, local_rules};
 
 use check::{find_unsupported, nested, unsupported};
 use order::ranks;
@@ -449,14 +449,15 @@ pub fn splice(
         }
         body_leaves.extend(w.leaves.iter().map(|&l| l + b));
     }
-    if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
-        drop(std::thread::spawn(move || {
+    let bg_drop = if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
+        BgDrop::new(Some(std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
             drop((walked, exp_at, dirty, rank, want));
-        }));
+        })))
     } else {
         drop(walked);
-    }
+        BgDrop::default()
+    };
     let n = total as usize;
     for c in [
         &mut cols.head,
@@ -487,6 +488,7 @@ pub fn splice(
         head_cap: head_cap.into_inner(),
         opaque_defs,
         local_rules_defs,
+        bg_drop,
     };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);

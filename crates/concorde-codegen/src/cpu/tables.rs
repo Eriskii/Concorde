@@ -223,7 +223,16 @@ impl Tables {
             let cd = curr.d as u64;
             if cx9 == 2 {
                 let na = next.a as u64;
-                return na + 16 <= cd || na >= cd + 8;
+                if na + 16 > cd && na < cd + 8 {
+                    return false;
+                }
+                if next.code == OP_STORE_IDX {
+                    let nb = next.b as u64;
+                    if nb + 8 > cd && nb < cd + 8 {
+                        return false;
+                    }
+                }
+                return true;
             }
             let nb = next.b as u64;
             return nb + 32 <= cd || nb >= cd + 8;
@@ -299,7 +308,10 @@ impl Tables {
                 let rb = cache_reg(cb);
                 rep_w1 = (if cons_b == 4 { 0xAA00_03E1 } else { 0x2A00_03E1 }) | (rb << 16);
             }
-        } else if ca != 0 && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE) && (op.ty <= 3 || op.ty == 7) {
+        } else if ca != 0
+            && (op.code == OP_STORE || op.code == OP_ATOMIC_STORE || op.code == OP_STORE_IDX)
+            && (op.ty <= 3 || op.ty == 7)
+        {
             let s = if op.ty == 3 || op.ty == 7 { 3 } else { op.ty as u32 };
             if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 {
                 let ra = cache_reg(ca);

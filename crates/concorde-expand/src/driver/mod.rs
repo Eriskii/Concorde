@@ -234,6 +234,39 @@ pub struct Expander {
     pub(crate) generic_assert: std::sync::OnceLock<Vec<bool>>,
     /// The workers' scratch of the depth-first rounds (`dfs.rs`), kept from round to round.
     pub(crate) lanes: Vec<dfs::Lane>,
+    /// Tracked background drop / prefault threads (joined explicitly before returning from `front` and on drop).
+    bg_drops: BgDrops,
+}
+
+/// Joinable background helper threads (memory drops, prefaults); joined automatically when dropped so no detached
+/// thread can outlive the expander and race process exit.
+#[derive(Default)]
+struct BgDrops(Vec<std::thread::JoinHandle<()>>);
+
+impl BgDrops {
+    fn push(&mut self, h: std::thread::JoinHandle<()>) {
+        let mut i = 0;
+        while i < self.0.len() {
+            if self.0[i].is_finished() {
+                let _ = self.0.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+        self.0.push(h);
+    }
+
+    fn join_all(&mut self) {
+        for h in self.0.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for BgDrops {
+    fn drop(&mut self) {
+        self.join_all();
+    }
 }
 
 pub struct ExpandInput {
@@ -323,7 +356,18 @@ impl Expander {
             attr_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
+            bg_drops: BgDrops::default(),
         }
+    }
+
+    /// Registers a background helper thread (drop / prefault) to be joined before `front` completes (and on drop).
+    pub fn push_bg_drop(&mut self, h: std::thread::JoinHandle<()>) {
+        self.bg_drops.push(h);
+    }
+
+    /// Joins all tracked background helper threads.
+    pub fn join_bg_drops(&mut self) {
+        self.bg_drops.join_all();
     }
 
     pub fn is_dead(&self, n: usize) -> bool {
@@ -392,6 +436,7 @@ impl Expander {
             attr_pending: vec![],
             generic_assert: self.generic_assert.clone(),
             lanes: vec![],
+            bg_drops: BgDrops::default(),
         }
     }
 

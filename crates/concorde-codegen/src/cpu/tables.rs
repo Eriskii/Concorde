@@ -87,7 +87,7 @@ impl Tables {
                 _ => 0,
             };
         }
-        if op.code == OP_COPYN || op.code == OP_MEMCPY {
+        if op.code == OP_COPYN || op.code == OP_MEMCPY || (op.code == OP_RETVAL && (op.flags & 7) == 1) {
             return 0;
         }
         let id = self.stencil_id(op);
@@ -245,16 +245,25 @@ impl Tables {
     }
 
     /// Register-cache mirror word `mov/uxtb/uxth r{rd}, r{src}` when `op` has a valid `unpack_fd` (`x12..x15` /
-    /// `x19..x26`) and either is a GPR `OP_PARAM` (`sub = 0..=7`) or produces a clean GPR scalar (`op_prod_kind` in
-    /// `1..=4`), else `0` (twin of `fill_d_mov` in `cg_prelude.metal`).
+    /// `x19..x26`) and is a GPR `OP_PARAM` (`sub = 0..=7`), GPR `OP_RETVAL` (`sub = 0` for `TY_I8..=TY_I64|TY_PTR`,
+    /// `sub = 1` for `TY_I64` `x1`), or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin of
+    /// `fill_d_mov` in `cg_prelude.metal`).
     #[inline]
     pub fn fill_d_mov(&self, op: &Op) -> u32 {
         let rd = cache_reg(unpack_fd(op.flags));
         if rd == 0 || op.code == OP_STORE_IDX {
             return 0;
         }
-        if op.code == OP_PARAM {
+        if op.code == OP_PARAM || op.code == OP_RETVAL {
             let src = (op.flags & 7) as u32;
+            if op.code == OP_RETVAL {
+                if src == 1 {
+                    return if op.ty == TY_I64 { 0xAA01_03E0 | rd } else { 0 };
+                }
+                if src != 0 {
+                    return 0;
+                }
+            }
             return match op.ty {
                 TY_I8 => 0x5300_1C00 | (src << 5) | rd,
                 TY_I16 => 0x5300_3C00 | (src << 5) | rd,

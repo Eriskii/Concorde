@@ -176,11 +176,14 @@ pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch:
                 let at = match copies.iter().position(|c| c.0 == off && c.1 == od.size) {
                     Some(k) => k,
                     None => {
-                        if next + od.size > scratch + SCRATCH {
+                        let align = if od.size <= 8 { 8 } else { 16 };
+                        let slot = (next + align - 1) & !(align - 1);
+                        let end_slot = slot + ((od.size + align - 1) & !(align - 1));
+                        if end_slot > scratch + SCRATCH {
                             return Err(format!("far slots: more than {SCRATCH} B of far operands in one run"));
                         }
-                        copies.push((off, od.size, next, false, false));
-                        next += (od.size + 15) & !15;
+                        copies.push((off, od.size, slot, false, false));
+                        next = end_slot;
                         copies.len() - 1
                     }
                 };

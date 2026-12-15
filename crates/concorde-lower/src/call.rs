@@ -20,11 +20,18 @@ pub enum Target {
 
 impl Fx<'_, '_, '_> {
     /// An 8-byte word holding the bytes of `v` (of `size` bytes), for the first argument register class.
-    fn word(&mut self, v: V, size: u32) -> R<Slot> {
+    pub(crate) fn word(&mut self, v: V, size: u32) -> R<Slot> {
         match v {
             V::Sc(s, ty) if size == 8 && ty != TY_I128 => Ok(s),
+            V::Sc(s, ty) if matches!(ty, TY_I8 | TY_I16 | TY_I32) => {
+                // Single clean `OP_ZEXT`: avoids 8B zero-init + partial-width store (6-cycle ARM64 partial-store-
+                // forwarding stall) and keeps `w` an unpoisoned 8-byte `TY_I64` slot.
+                let w = self.tmp(TY_I64);
+                self.b.op(OP_ZEXT, TY_I64, ty as u16, w, s, 0);
+                Ok(w)
+            }
             V::Sc(s, ty) => {
-                let w = self.b.slot(TY_I64);
+                let w = self.tmp(TY_I64);
                 let z = self.konst(TY_I64, 0);
                 self.b.copy(TY_I64, w, z);
                 // Through `st`: a narrow value has a shorter direct reach than the word slot it goes into.
@@ -32,23 +39,63 @@ impl Fx<'_, '_, '_> {
                 Ok(w)
             }
             V::Mem(p) => {
-                let w = self.b.slot(TY_I64);
-                if size < 8 {
-                    let z = self.konst(TY_I64, 0);
-                    self.b.copy(TY_I64, w, z);
+                let w = self.tmp(TY_I64);
+                match size {
+                    8 => {
+                        // Direct scalar load/copy into `w` avoids `OP_FRAMEADDR(w)` + `OP_MEMCPY` (crucial in
+                        // coroutines where `OP_FRAMEADDR` reads `w` without a preceding write in `coro_live.rs`).
+                        self.ld_into(p, TY_I64, w);
+                    }
+                    1 | 2 | 4 => {
+                        let narrow_ty = match size {
+                            1 => TY_I8,
+                            2 => TY_I16,
+                            _ => TY_I32,
+                        };
+                        let s = self.ld(p, narrow_ty);
+                        self.b.op(OP_ZEXT, TY_I64, narrow_ty as u16, w, s, 0);
+                    }
+                    _ => {
+                        if size < 8 {
+                            let z = self.konst(TY_I64, 0);
+                            self.b.copy(TY_I64, w, z);
+                        }
+                        self.copy(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, p, size);
+                    }
                 }
-                self.copy(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, p, size);
                 Ok(w)
             }
             V::Zst => Err("word of a ZST".into()),
         }
     }
 
-    fn dword(&mut self, v: V, size: u32) -> R<Slot> {
+    pub(crate) fn dword(&mut self, v: V, size: u32) -> R<Slot> {
         match v {
             V::Sc(s, TY_I128) => Ok(s),
+            V::Mem(p) if size == 16 => {
+                // Paired 8-byte `TY_I64` loads/copies into `w` and `w + 8`: avoids `OP_FRAMEADDR(w)` + `OP_MEMCPY`
+                // and keeps both halves clean `TY_I64` slots (and explicitly written for `coro_live.rs`).
+                let w = self.tmp(TY_I128);
+                self.ld_into(p, TY_I64, w);
+                self.ld_into(p.at(8), TY_I64, w + 8);
+                Ok(w)
+            }
+            V::Mem(p) if matches!(size, 9 | 10 | 12) => {
+                // Load lo 8 B directly into `w` and zero-extend hi 1/2/4 B into `w + 8` so both 8-byte halves stay
+                // clean `TY_I64` slots with zero partial-store-forwarding stall (e.g. 12 B `Option<StateID>`).
+                let hi_ty = match size {
+                    9 => TY_I8,
+                    10 => TY_I16,
+                    _ => TY_I32,
+                };
+                let w = self.tmp(TY_I128);
+                self.ld_into(p, TY_I64, w);
+                let hi = self.ld(p.at(8), hi_ty);
+                self.b.op(OP_ZEXT, TY_I64, hi_ty as u16, w + 8, hi, 0);
+                Ok(w)
+            }
             _ => {
-                let w = self.b.slot(TY_I128);
+                let w = self.tmp(TY_I128);
                 if size < 16 {
                     let z = self.konst(TY_I64, 0);
                     self.b.copy(TY_I64, w, z);
@@ -146,32 +193,37 @@ impl Fx<'_, '_, '_> {
             }
         }
         let rty = match rabi {
-            Abi::W8 => Some(TY_I64),
+            Abi::W8 => Some(match rtl.sc {
+                Some(ty) if matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR) => ty,
+                _ => TY_I64,
+            }),
             Abi::W16 => Some(TY_I128),
             _ => None,
         };
         if tail {
             return self.tail_call(target, &args, vals, ret, rpl, &arg_objs);
         }
-        // Forward 8-byte scalar call results directly into an alias-free `Base::Fr` destination slot (set by
-        // `final_call` after argument evaluation so nested helper calls cannot steal it).
+        // Forward GPR scalar call results (`TY_I8..=TY_I64 | TY_PTR`) directly into an alias-free `Base::Fr`
+        // destination slot (set by `final_call` after argument evaluation so nested helper calls cannot steal it).
         let direct_sc = if rabi == Abi::W8
             && let Some(ty) = rtl.sc
-            && tsize(ty) == 8
+            && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
             && let Some((t, s)) = self.sc_call_dst
             && t == ret
+            && s.is_multiple_of(tsize(ty))
+            && s + tsize(ty) <= crate::place::reach(ty)
         {
             self.sc_call_dst = None;
-            Some(s)
+            Some((s, ty))
         } else {
             None
         };
-        let r = if let Some(ds) = direct_sc {
+        let r = if let Some((ds, ty)) = direct_sc {
             match target {
                 Target::Direct(f) => self.with_pad(|b| b.call(f, &args, None)),
                 Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, None)),
             };
-            self.b.op(OP_RETVAL, TY_I64, 0, ds, 0, 0);
+            self.b.op(OP_RETVAL, ty, 0, ds, 0, 0);
             Some(ds)
         } else {
             match target {

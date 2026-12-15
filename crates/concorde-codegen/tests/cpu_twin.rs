@@ -4416,3 +4416,269 @@ fn direct_reg_store_idx_and_cached_index_fallback_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "w30_store_idx_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 31 Rule-0 test: `(OP_RETVAL, TY_I64, sub = 1)` high return word `x1`, 1-word register-only `OP_RETVAL`
+/// (`sub = 0` for `TY_I8..=TY_I64|TY_PTR` with `uxtb`/`uxth`/`mov`, `sub = 1` for `TY_I64` `mov x{rd}, x1`),
+/// `op_prod_kind == 0` guard on `sub = 1`, and split `TY_I128` 8-byte `param`/`params`/`args`/`result_slot`
+/// roundtrips (`u128` arithmetic + stack-passed `u128` + `&[u8]` fat-pointer slice), 100% GPU == CPU identical.
+#[test]
+fn retval_sub01_and_i128_pair_abi_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    // 1. Standalone module asserting exact 1-word `FLAG_REG_ONLY_D` emission for `OP_RETVAL` `sub = 0` & `sub = 1`.
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 4, blocks: 4 }).unwrap();
+        let f_noop = ms.declare_func();
+        let f_caller = ms.declare_func();
+        ms.entry_func = f_caller.0;
+        {
+            let start = ms.n_ops;
+            let mut b = FuncBuilder::new(&mut ms, f_noop, 0);
+            b.op(OP_RET, TY_I8, 1, 0, 0, 0); // 1w
+            b.finish();
+            ms.ops.as_mut_slice()[start].flags = 4; // 0w
+        }
+        {
+            let start = ms.n_ops;
+            let mut b = FuncBuilder::new(&mut ms, f_caller, 0);
+            let s = b.slot(TY_I64);
+            b.op(OP_CALL, TY_I64, 0, 0, f_noop.0, 0); // 1w
+            b.op(OP_RETVAL, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, s, 0, 0); // 1w: uxtb w12, w0
+            b.op(OP_RETVAL, TY_I16, pack_fd(2) | FLAG_REG_ONLY_D, s, 0, 0); // 1w: uxth w13, w0
+            b.op(OP_RETVAL, TY_I32, pack_fd(13) | FLAG_REG_ONLY_D, s, 0, 0); // 1w: mov w15, w0
+            b.op(OP_RETVAL, TY_I64, pack_fd(1) | FLAG_REG_ONLY_D, s, 0, 0); // 1w: mov x12, x0
+            b.op(OP_RETVAL, TY_PTR, pack_fd(2) | FLAG_REG_ONLY_D, s, 0, 0); // 1w: mov x13, x0
+            b.op(OP_RETVAL, TY_I64, 1 | pack_fd(13) | FLAG_REG_ONLY_D, s, 0, 0); // 1w: mov x15, x1
+            b.op(OP_RET, TY_I8, 1, 0, 0, 0); // 1w
+            b.finish();
+            ms.ops.as_mut_slice()[start].flags = 4; // 0w
+        }
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/w31_retval_size")).unwrap();
+        assert_eq!(tm.text_bytes, 9 * 4, "1w noop + (1w call + 6*1w reg-only OP_RETVAL + 1w ret) = 9 words");
+        assert!(both(&ctx, &be, &cpu, &ms, "w31_retval_exact").is_some(), "w31_retval_exact compiles");
+    }
+
+    // 2. End-to-end execution: `u128` reg + stack ABI, `&[u8]` fat-pointer slice, direct-reg `OP_RETVAL` `sub=0/1`,
+    //    and `op_prod_kind == 0` guard on `OP_RETVAL sub = 1`.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 16, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let data_bytes = m.add_rodata(&[10u8, 20, 30, 40, 50], 1); // sum = 150
+
+    let f_add128 = m.declare_func();
+    let f_stk128 = m.declare_func();
+    let f_make_slice = m.declare_func();
+    let f_sum_slice = m.declare_func();
+    let f_dirty = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    // `f_add128(a: u128, b: u128) -> u128 = a + b` (tests split `params(&[TY_I128, TY_I128])` + `TY_I128` add carry).
+    {
+        let mut b = FuncBuilder::new(&mut m, f_add128, 0);
+        let ps = b.params(&[TY_I128, TY_I128]);
+        let sum = b.bin_new(OP_ADD, TY_I128, ps[0], ps[1]);
+        b.ret_val(TY_I128, sum);
+        b.finish();
+    }
+
+    // `f_stk128(p0..p6: i64, s: u128) -> u128`: `s` spills to `Place::Stack(0)` (split `OP_ARGSTK`/`OP_PARAMSTK`).
+    {
+        let mut b = FuncBuilder::new(&mut m, f_stk128, 0);
+        let ps = b.params(&[TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I128]);
+        b.ret_val(TY_I128, ps[7]);
+        b.finish();
+    }
+
+    // `f_make_slice(base: ptr, len: i64) -> (ptr, len)` (packed in `TY_I128` return `x0:x1`).
+    {
+        let mut b = FuncBuilder::new(&mut m, f_make_slice, 0);
+        let ps = b.params(&[TY_PTR, TY_I64]);
+        let pair = b.slot(TY_I128);
+        b.copy(TY_PTR, pair, ps[0]);
+        b.copy(TY_I64, pair + 8, ps[1]);
+        b.ret_val(TY_I128, pair);
+        b.finish();
+    }
+
+    // `f_sum_slice(slice: (ptr, len)) -> i64`: receives via `b.param(TY_I128, 0)` (split `OP_PARAM`), sums `buf[0..len]`.
+    {
+        let mut b = FuncBuilder::new(&mut m, f_sum_slice, 0);
+        let sl = b.param(TY_I128, 0);
+        let ptr = sl;
+        let len = sl + 8;
+        let acc = b.konst_new(TY_I64, 0);
+        let idx = b.konst_new(TY_I64, 0);
+        let hdr = b.new_block();
+        let body = b.new_block();
+        let done = b.new_block();
+        b.br(hdr);
+        b.place(hdr);
+        b.op(OP_JMP_ULT, TY_I64, 0, body.0, idx, len);
+        b.br(done);
+        b.place(body);
+        let byte = b.slot(TY_I8);
+        b.op(OP_LOAD_IDX, TY_I8, 0, byte, ptr, idx);
+        let ext = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, 0, ext, byte, 0);
+        b.bin(OP_ADD, TY_I64, acc, acc, ext);
+        b.op(OP_ADDI, TY_I64, 0, idx, idx, 1);
+        b.br(hdr);
+        b.place(done);
+        b.ret_val(TY_I64, acc);
+        b.finish();
+    }
+
+    // `f_dirty() -> i64`: returns `0xDEAD_BEEF_1234_5678` in `x0` to test narrow `OP_RETVAL` zero-extension.
+    {
+        let mut b = FuncBuilder::new(&mut m, f_dirty, 0);
+        let v = b.konst_new(TY_I64, 0xDEAD_BEEF_1234_5678);
+        b.ret_val(TY_I64, v);
+        b.finish();
+    }
+
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 32); // 16 B outgoing stack arg for `f_stk128`
+        let trap = b.new_block();
+
+        let check_eq64 = |b: &mut FuncBuilder, got: u32, expect: u64| {
+            let exp = b.konst_new(TY_I64, expect);
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I64, 0, ok.0, got, exp);
+            b.br(trap);
+            b.place(ok);
+        };
+
+        // A1. `u128` reg ABI roundtrip with carry: `(u64::MAX, 1) + (2, 3) == (1, 5)`.
+        let a128 = b.slot(TY_I128);
+        let b128 = b.slot(TY_I128);
+        b.konst(TY_I64, a128, u64::MAX);
+        b.konst(TY_I64, a128 + 8, 1);
+        b.konst(TY_I64, b128, 2);
+        b.konst(TY_I64, b128 + 8, 3);
+        let r128 = b.call(f_add128, &[(TY_I128, a128), (TY_I128, b128)], Some(TY_I128)).unwrap();
+        check_eq64(&mut b, r128, 1);
+        check_eq64(&mut b, r128 + 8, 5);
+
+        // A2. Stack-passed `u128` (`Place::Stack(0)` -> split `OP_ARGSTK`/`OP_PARAMSTK`).
+        let z = b.konst_new(TY_I64, 0);
+        let s128 = b.slot(TY_I128);
+        b.konst(TY_I64, s128, 0x1111_2222_3333_4444);
+        b.konst(TY_I64, s128 + 8, 0x5555_6666_7777_8888);
+        let rs128 = b
+            .call(
+                f_stk128,
+                &[
+                    (TY_I64, z),
+                    (TY_I64, z),
+                    (TY_I64, z),
+                    (TY_I64, z),
+                    (TY_I64, z),
+                    (TY_I64, z),
+                    (TY_I64, z),
+                    (TY_I128, s128),
+                ],
+                Some(TY_I128),
+            )
+            .unwrap();
+        check_eq64(&mut b, rs128, 0x1111_2222_3333_4444);
+        check_eq64(&mut b, rs128 + 8, 0x5555_6666_7777_8888);
+
+        // B. `&[u8]` fat-pointer slice returned and passed as `TY_I128`.
+        let dp = b.slot(TY_PTR);
+        b.global_addr(dp, true, data_bytes);
+        let dlen = b.konst_new(TY_I64, 5);
+        let sl = b.call(f_make_slice, &[(TY_PTR, dp), (TY_I64, dlen)], Some(TY_I128)).unwrap();
+        let sum = b.call(f_sum_slice, &[(TY_I128, sl)], Some(TY_I64)).unwrap();
+        check_eq64(&mut b, sum, 150);
+
+        // C1. Register-only narrow `OP_RETVAL` (`TY_I8`, `TY_I16`, `TY_I32`) zero-extending dirty `x0`.
+        let r8 = b.slot(TY_I64);
+        b.op(OP_CALL, TY_I64, 0, 0, f_dirty.0, 0);
+        b.op(OP_RETVAL, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, r8, 0, 0); // uxtb w12, w0 -> 0x78
+        let r8_out = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, pack_ca(1), r8_out, r8, 0);
+        check_eq64(&mut b, r8_out, 0x78);
+
+        let r16 = b.slot(TY_I64);
+        b.op(OP_CALL, TY_I64, 0, 0, f_dirty.0, 0);
+        b.op(OP_RETVAL, TY_I16, pack_fd(13) | FLAG_REG_ONLY_D, r16, 0, 0); // uxth w15, w0 -> 0x5678
+        let r16_out = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, pack_ca(13), r16_out, r16, 0);
+        check_eq64(&mut b, r16_out, 0x5678);
+
+        let r32 = b.slot(TY_I64);
+        b.op(OP_CALL, TY_I64, 0, 0, f_dirty.0, 0);
+        b.op(OP_RETVAL, TY_I32, pack_fd(4) | FLAG_REG_ONLY_D, r32, 0, 0); // mov w19, w0 -> 0x1234_5678
+        let r32_out = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, pack_ca(4), r32_out, r32, 0);
+        check_eq64(&mut b, r32_out, 0x1234_5678);
+
+        // C2. Paired register-only `OP_RETVAL` `sub = 0` (`x19`) + `sub = 1` (`x25`, high 4-bit tag!).
+        let p_lo = b.slot(TY_I64);
+        let p_hi = b.slot(TY_I64);
+        b.op(OP_ARG, TY_I64, 0, 0, a128, 0);
+        b.op(OP_ARG, TY_I64, 1, 0, a128 + 8, 0);
+        b.op(OP_ARG, TY_I64, 2, 0, b128, 0);
+        b.op(OP_ARG, TY_I64, 3, 0, b128 + 8, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_add128.0, 0);
+        b.op(OP_RETVAL, TY_I64, pack_fd(4) | FLAG_REG_ONLY_D, p_lo, 0, 0); // mov x19, x0 -> 1
+        b.op(OP_RETVAL, TY_I64, 1 | pack_fd(11) | FLAG_REG_ONLY_D, p_hi, 0, 0); // mov x25, x1 -> 5
+        let lo_chk = b.slot(TY_I64);
+        let hi_chk = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, pack_ca(4), lo_chk, p_lo, 0);
+        b.op(OP_ADDI, TY_I64, pack_ca(11), hi_chk, p_hi, 0);
+        check_eq64(&mut b, lo_chk, 1);
+        check_eq64(&mut b, hi_chk, 5);
+
+        // C3. Negative `op_prod_kind == 0` guard on `OP_RETVAL sub = 1`: adjacent `OP_ADDI` MUST reload `[sp, #hi_s]`
+        //     (`x1 = 5`, result `15`), NEVER forward `x0 = 1` (which would give `11`)!
+        let hi_s = b.slot(TY_I64);
+        let hi_plus10 = b.slot(TY_I64);
+        b.op(OP_ARG, TY_I64, 0, 0, a128, 0);
+        b.op(OP_ARG, TY_I64, 1, 0, a128 + 8, 0);
+        b.op(OP_ARG, TY_I64, 2, 0, b128, 0);
+        b.op(OP_ARG, TY_I64, 3, 0, b128 + 8, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_add128.0, 0);
+        b.op(OP_RETVAL, TY_I64, 1, hi_s, 0, 0);
+        b.op(OP_ADDI, TY_I64, 0, hi_plus10, hi_s, 10);
+        check_eq64(&mut b, hi_plus10, 15);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 5, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6; // 4-pair frame (`x19..x26`) for `x19`/`x25`
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "w31_retval_whole").expect("w31_retval_whole compiles");
+    assert!(codesign_ok(&path), "w31_retval_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "w31_retval_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/w31_retval_strip"), format!("{c}/w31_retval_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "w31_retval_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "w31_retval_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "w31_retval_strip: ok={ok} out={out:?}");
+}

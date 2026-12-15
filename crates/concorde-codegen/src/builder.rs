@@ -271,14 +271,21 @@ impl<'m> FuncBuilder<'m> {
         self.op(OP_TRAP, TY_I8, 0, 0, 0, 0);
     }
 
-    /// Receive parameter register `k` (internal convention) into a new slot.
+    /// Receive parameter register `k` (internal convention) into a new slot. Splits `TY_I128` into two clean 8-byte
+    /// `TY_I64` ops (`k` -> `d`, `k + 1` -> `d + 8`) so 16-byte struct/slice-pair fields stay single-width.
     pub fn param(&mut self, ty: u8, k: u8) -> Slot {
         let d = self.slot(ty);
-        self.op(OP_PARAM, ty, k as u16, d, 0, 0);
+        if ty == TY_I128 {
+            self.op(OP_PARAM, TY_I64, k as u16, d, 0, 0);
+            self.op(OP_PARAM, TY_I64, (k + 1) as u16, d + 8, 0, 0);
+        } else {
+            self.op(OP_PARAM, ty, k as u16, d, 0, 0);
+        }
         d
     }
 
     /// Place call arguments: registers for the first 8 words (`OP_ARG`), then the outgoing stack area (`OP_ARGSTK`).
+    /// Splits `TY_I128` into two clean 8-byte `TY_I64` ops so 16-byte struct/slice-pair fields stay single-width.
     /// See `arg_places` for the assignment rule.
     fn args(&mut self, args: &[(u8, Slot)]) {
         let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
@@ -286,25 +293,50 @@ impl<'m> FuncBuilder<'m> {
         assert!(stack <= self.out_args, "call needs {stack} B of outgoing stack arguments, {} reserved", self.out_args);
         for (&(ty, s), pl) in args.iter().zip(places) {
             match pl {
-                Place::Reg(k) => self.op(OP_ARG, ty, k as u16, 0, s, 0),
-                Place::Stack(off) => self.op(OP_ARGSTK, ty, 0, 0, s, off),
+                Place::Reg(k) => {
+                    if ty == TY_I128 {
+                        self.op(OP_ARG, TY_I64, k as u16, 0, s, 0);
+                        self.op(OP_ARG, TY_I64, (k + 1) as u16, 0, s + 8, 0);
+                    } else {
+                        self.op(OP_ARG, ty, k as u16, 0, s, 0);
+                    }
+                }
+                Place::Stack(off) => {
+                    if ty == TY_I128 {
+                        self.op(OP_ARGSTK, TY_I64, 0, 0, s, off);
+                        self.op(OP_ARGSTK, TY_I64, 0, 0, s + 8, off + 8);
+                    } else {
+                        self.op(OP_ARGSTK, ty, 0, 0, s, off);
+                    }
+                }
             }
         }
     }
 
-    /// Receive all parameters of the internal convention (see `arg_places`) into new slots.
+    /// Receive all parameters of the internal convention (see `arg_places`) into new slots. Splits `TY_I128` into two
+    /// clean 8-byte `TY_I64` ops so 16-byte struct/slice-pair fields stay single-width.
     pub fn params(&mut self, tys: &[u8]) -> Vec<Slot> {
         let (places, _) = arg_places(tys);
         let mut slots: Vec<Slot> = tys.iter().map(|&t| self.slot(t)).collect();
         // Registers first (x0..x7 are live until saved); stack words use x16/x17 only.
         for (i, (&ty, pl)) in tys.iter().zip(&places).enumerate() {
             if let Place::Reg(k) = *pl {
-                self.op(OP_PARAM, ty, k as u16, slots[i], 0, 0);
+                if ty == TY_I128 {
+                    self.op(OP_PARAM, TY_I64, k as u16, slots[i], 0, 0);
+                    self.op(OP_PARAM, TY_I64, (k + 1) as u16, slots[i] + 8, 0, 0);
+                } else {
+                    self.op(OP_PARAM, ty, k as u16, slots[i], 0, 0);
+                }
             }
         }
         for (i, (&ty, pl)) in tys.iter().zip(&places).enumerate() {
             if let Place::Stack(off) = *pl {
-                self.op(OP_PARAMSTK, ty, 0, slots[i], 16 + off, 0);
+                if ty == TY_I128 {
+                    self.op(OP_PARAMSTK, TY_I64, 0, slots[i], 16 + off, 0);
+                    self.op(OP_PARAMSTK, TY_I64, 0, slots[i] + 8, 24 + off, 0);
+                } else {
+                    self.op(OP_PARAMSTK, ty, 0, slots[i], 16 + off, 0);
+                }
             }
         }
         std::mem::take(&mut slots)
@@ -342,11 +374,17 @@ impl<'m> FuncBuilder<'m> {
         self.result_slot(ret)
     }
 
-    /// The result of the call just made (`x0`, `x0:x1` for `I128`), if any, in a new slot.
+    /// The result of the call just made (`x0`, `x0:x1` split into two clean 8-byte `TY_I64` `OP_RETVAL`s for `I128`),
+    /// if any, in a new slot.
     fn result_slot(&mut self, ret: Option<u8>) -> Option<Slot> {
         ret.map(|ty| {
             let d = self.slot(ty);
-            self.op(OP_RETVAL, ty, 0, d, 0, 0);
+            if ty == TY_I128 {
+                self.op(OP_RETVAL, TY_I64, 0, d, 0, 0);
+                self.op(OP_RETVAL, TY_I64, 1, d + 8, 0, 0);
+            } else {
+                self.op(OP_RETVAL, ty, 0, d, 0, 0);
+            }
             d
         })
     }

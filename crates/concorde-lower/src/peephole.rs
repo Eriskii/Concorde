@@ -724,20 +724,31 @@ fn gpr_fwd_prod_kind(op: &Op) -> u8 {
         OP_PARAM if (op.flags & 7) == 0 => {
             if matches!(op.ty, TY_I64 | TY_PTR) { 4 } else { 0 }
         }
-        OP_RETVAL => {
+        OP_RETVAL if (op.flags & 7) == 0 => {
             if matches!(op.ty, TY_I64 | TY_PTR) { 4 } else { 0 }
         }
         _ => 0,
     }
 }
 
-/// Exact GPR `fill_d_mov` cache producer kind (`1..=4`, `0` ineligible) for `FLAG_FD_SHIFT` (`x12..x14`, `x19..x22`)
-/// and `FLAG_REG_ONLY_D`: extends `gpr_fwd_prod_kind` to ALL register-passed `OP_PARAM` `sub = 0..=7` (`TY_I8..=TY_I64`,
-/// `TY_PTR`), matching `Tables::fill_d_mov` and `cg_prelude.metal`.
+/// Exact GPR `fill_d_mov` cache producer kind (`1..=4`, `0` ineligible) for `FLAG_FD_SHIFT` (`x12..x15`, `x19..x26`)
+/// and `FLAG_REG_ONLY_D`: extends `gpr_fwd_prod_kind` to ALL register-passed `OP_PARAM` `sub = 0..=7` and `OP_RETVAL`
+/// (`sub = 0` for `TY_I8..=TY_I64 | TY_PTR`, `sub = 1` for `TY_I64` `x1`), matching `Tables::fill_d_mov` and
+/// `cg_prelude.metal`.
 #[inline]
 fn gpr_fill_d_kind(op: &Op) -> u8 {
     if op.code == OP_PARAM && (op.flags & 7) <= 7 {
         return int_kind_1_4(op.ty);
+    }
+    if op.code == OP_RETVAL {
+        let sub = op.flags & 7;
+        if sub == 0 {
+            return int_kind_1_4(op.ty);
+        }
+        if sub == 1 {
+            return if op.ty == TY_I64 { 4 } else { 0 };
+        }
+        return 0;
     }
     gpr_fwd_prod_kind(op)
 }
@@ -1210,7 +1221,7 @@ fn pin_callee_saved_slots(
         if idx > 1 && sc.is_head[idx] {
             has_multi_bb = true;
             worth_frame = true;
-            if bb0_end == new_len {
+            if sc.is_target[idx] && bb0_end == new_len {
                 bb0_end = idx;
             }
         }
@@ -1229,7 +1240,12 @@ fn pin_callee_saved_slots(
             }
             _ => {}
         }
-        if bb0_end == new_len && ends_bb(op.code) {
+        // Straight-line padless calls (`op.b == 0`) do not branch locally, so post-call `OP_RETVAL` stays in the
+        // entry dominator prefix `1..bb0_end` and earns `FLAG_REG_ONLY_D` (`1w` `mov r{pin}, r{0|1}`).
+        if bb0_end == new_len
+            && ends_bb(op.code)
+            && !(matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b == 0)
+        {
             bb0_end = idx + 1;
         }
     }
@@ -2472,11 +2488,13 @@ pub(crate) fn optimize_ops(
             }
         }
         sc.is_head[..w].fill(false);
+        sc.is_target[..w].fill(false);
         sc.is_head[0] = true;
         for &b in block_first_ops.iter() {
             let bi = b as usize;
             if bi >= fn_start && bi < fn_start + w {
                 sc.is_head[bi - fn_start] = true;
+                sc.is_target[bi - fn_start] = true;
             }
         }
         for i in 0..w.saturating_sub(1) {
@@ -2503,8 +2521,9 @@ pub(crate) fn optimize_ops(
         if ops[i].code == OP_FRAMEADDR && ops[i].a >= (1 << 24) {
             continue;
         }
-        // Non-`x0` / narrow `OP_PARAM` cannot forward via `r0`; leave clean for Pass F (`x12..x15`) + `FLAG_REG_ONLY_D`.
-        if ops[i].code == OP_PARAM && gpr_fwd_prod_kind(&ops[i]) == 0 {
+        // Non-`x0` / narrow `OP_PARAM` and `OP_RETVAL` (`sub=1` `x1` or narrow `sub=0`) cannot forward via `r0`;
+        // leave clean for Pass F (`x12..x15`) + `FLAG_REG_ONLY_D`.
+        if matches!(ops[i].code, OP_PARAM | OP_RETVAL) && gpr_fwd_prod_kind(&ops[i]) == 0 {
             continue;
         }
         let d = ops[i].d;
@@ -3751,5 +3770,73 @@ mod tests {
         assert_eq!((sdiv[3].code, sdiv[3].a), (OP_BR, 0));
         assert_eq!(sdiv[4].code, OP_SDIV);
         assert_eq!(sblocks, vec![4, 6]);
+    }
+
+    #[test]
+    fn op_retval_narrow_and_hi_x1_pin_and_cache_without_false_x0_forward() {
+        let mut sc = Scratch::default();
+        // 1. Entry padless `OP_CALL` -> `(OP_RETVAL, TY_I32, sub=0)` & `(OP_RETVAL, TY_I64, sub=1)` live across
+        //    subsequent calls: both pin to `x19`/`x20` with `FLAG_REG_ONLY_D` (`1w` `mov w19, w0` / `mov x20, x1`).
+        let mut pinned = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0),                             // 0
+            op(OP_CALL, TY_I64, 0, 1, 0),                                   // 1
+            Op { code: OP_RETVAL, ty: TY_I32, flags: 0, d: 16, a: 0, b: 0 }, // 2: w0 -> x19
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 }, // 3: x1 -> x20
+            Op { code: OP_ARG, ty: TY_I32, flags: 0, d: 0, a: 16, b: 0 },   // 4
+            Op { code: OP_ARG, ty: TY_I64, flags: 1, d: 0, a: 24, b: 0 },   // 5
+            op(OP_CALL, TY_I64, 0, 2, 0),                                   // 6
+            op(OP_ADD, TY_I32, 32, 16, 16),                                 // 7
+            Op { code: OP_ARG, ty: TY_I32, flags: 0, d: 0, a: 32, b: 0 },   // 8
+            op(OP_CALL, TY_I64, 0, 3, 0),                                   // 9
+            op(OP_ADD, TY_I64, 40, 24, 24),                                 // 10
+            op(OP_RETI, TY_I64, 0, 40, 0),                                  // 11
+        ];
+        let mut blocks = vec![];
+        let n = optimize_ops(&mut sc, &mut pinned, &mut blocks, 0, false, true);
+        assert_eq!(n, 12);
+        assert_eq!(pinned[2].flags & 7, 0);
+        assert_eq!(pinned[3].flags & 7, 1);
+        assert!(fd(pinned[2].flags) >= 4, "narrow OP_RETVAL(TY_I32, sub=0) must pin to x19..x26");
+        assert!(fd(pinned[3].flags) >= 4, "hi OP_RETVAL(TY_I64, sub=1) must pin to x19..x26");
+        assert_ne!(pinned[2].flags & FLAG_REG_ONLY_D, 0, "pinned OP_RETVAL(TY_I32) must earn FLAG_REG_ONLY_D");
+        assert_ne!(pinned[3].flags & FLAG_REG_ONLY_D, 0, "pinned OP_RETVAL(TY_I64, sub=1) must earn FLAG_REG_ONLY_D");
+        assert_eq!(ca(pinned[7].flags), fd(pinned[2].flags));
+        assert_eq!(ca(pinned[10].flags), fd(pinned[3].flags));
+
+        // 2. `(OP_RETVAL, TY_I64, sub=1)` (`x1`) MUST NEVER forward via `r0` (`x0`) or receive `FLAG_DEAD_D`;
+        //    instead Pass F caches it in `x12` with `FLAG_REG_ONLY_D` (`mov x12, x1`).
+        let mut hi_only = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0),                             // 0
+            op(OP_CALL, TY_I64, 0, 1, 0),                                   // 1
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 }, // 2: x1
+            op(OP_ADDI, TY_I64, 32, 24, 5),                                 // 3: single adjacent use
+            op(OP_RETI, TY_I64, 0, 32, 0),                                  // 4
+        ];
+        assert_eq!(gpr_fwd_prod_kind(&hi_only[2]), 0, "OP_RETVAL(sub=1) lives in x1, not x0");
+        assert!(!exact_can_forward(&hi_only[2], &hi_only[3]), "OP_RETVAL(sub=1) must never forward x0");
+        let hn = optimize_ops(&mut sc, &mut hi_only, &mut blocks, 0, false, true);
+        assert_eq!(hn, 5);
+        assert!(!has_dead_d(hi_only[2].flags), "OP_RETVAL(sub=1) must not get FLAG_DEAD_D");
+        assert_eq!(fd(hi_only[2].flags), 1, "OP_RETVAL(sub=1) must cache in x12");
+        assert_ne!(hi_only[2].flags & FLAG_REG_ONLY_D, 0, "OP_RETVAL(sub=1) must earn FLAG_REG_ONLY_D");
+        assert_eq!(ca(hi_only[3].flags), 1, "consumer must read OP_RETVAL(sub=1) from x12");
+
+        // 3. Narrow `(OP_RETVAL, TY_I8/TY_I16/TY_I32, sub=0)` adjacent to single consumer gets Pass F `x12` +
+        //    `FLAG_REG_ONLY_D` (`uxtb`/`uxth`/`mov w12, w0`), NOT `FLAG_DEAD_D`.
+        for ty in [TY_I8, TY_I16, TY_I32] {
+            let mut narrow = vec![
+                op(OP_PROLOGUE, TY_I64, 0, 128, 0),                         // 0
+                op(OP_CALL, TY_I64, 0, 1, 0),                               // 1
+                Op { code: OP_RETVAL, ty, flags: 0, d: 16, a: 0, b: 0 },    // 2
+                op(OP_ADDI, ty, 24, 16, 1),                                 // 3
+                op(OP_RETI, ty, 0, 24, 0),                                  // 4
+            ];
+            let nn = optimize_ops(&mut sc, &mut narrow, &mut blocks, 0, false, true);
+            assert_eq!(nn, 5);
+            assert!(!has_dead_d(narrow[2].flags), "narrow OP_RETVAL(ty={ty}) must not get FLAG_DEAD_D");
+            assert_eq!(fd(narrow[2].flags), 1, "narrow OP_RETVAL(ty={ty}) must cache in x12");
+            assert_ne!(narrow[2].flags & FLAG_REG_ONLY_D, 0, "narrow OP_RETVAL(ty={ty}) must earn FLAG_REG_ONLY_D");
+            assert_eq!(ca(narrow[3].flags), 1, "consumer must read narrow OP_RETVAL(ty={ty}) from x12");
+        }
     }
 }

@@ -230,6 +230,10 @@ pub fn define(g: &mut Gen) {
     a.br(16);
     g.def(OP_TAILCALLIND, TY_I64, 0, a);
     g.each_ty(OP_RETVAL, &ALL_TYS, |ty, a| stv(a, ty, 0, S_D));
+    // High 64-bit return word (`x1`): `(OP_RETVAL, TY_I64, sub = 1)`.
+    let mut a = Asm::new();
+    stv(&mut a, TY_I64, 1, S_D);
+    g.def(OP_RETVAL, TY_I64, 1, a);
     for &ty in &[TY_F32, TY_F64] {
         let mut a = Asm::new();
         a.stf(if ty == TY_F64 { 3 } else { 2 }, 0, SP, S_D);

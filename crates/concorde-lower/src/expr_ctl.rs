@@ -540,17 +540,58 @@ impl Fx<'_, '_, '_> {
         if let Some((v, _)) = v {
             match abi {
                 Abi::Zst => {}
-                Abi::W8 | Abi::W16 => {
-                    let p = self.v_place(v, &rtl);
-                    let (ty, w) = if abi == Abi::W8 { (TY_I64, 8) } else { (TY_I128, 16) };
-                    let tmp = self.b.slot_bytes(w, w);
-                    let z = self.konst(TY_I64, 0);
-                    self.b.copy(TY_I64, tmp, z);
-                    if w == 16 {
-                        self.b.copy(TY_I64, tmp + 8, z);
+                Abi::W8 => {
+                    let need_stage = drop
+                        && !(self.temps.is_empty()
+                            && self.arg_ents.is_empty()
+                            && self.scopes.iter().all(|s| s.is_empty()));
+                    if let Some(ty) = rtl.sc
+                        && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
+                    {
+                        // `OP_RETI` stencils cover `INT_TYS128` (not `TY_PTR`); `TY_I64` is identical 8-byte width.
+                        let reti_ty = if ty == TY_PTR { TY_I64 } else { ty };
+                        let s = match v {
+                            V::Sc(s, vty) if vty == ty && !need_stage => s,
+                            V::Sc(s, vty) if vty == ty => {
+                                let tmp = self.tmp(ty);
+                                self.b.copy(ty, tmp, s);
+                                tmp
+                            }
+                            _ => {
+                                let p = self.v_place(v, &rtl);
+                                self.ld(p, ty)
+                            }
+                        };
+                        staged = Some((reti_ty, s));
+                    } else {
+                        let w = self.word(v, rtl.size)?;
+                        let s = match v {
+                            V::Sc(s0, _) if need_stage && w == s0 => {
+                                let tmp = self.tmp(TY_I64);
+                                self.b.copy(TY_I64, tmp, w);
+                                tmp
+                            }
+                            _ => w,
+                        };
+                        staged = Some((TY_I64, s));
                     }
-                    self.copy(Pl { b: crate::fx::Base::Fr(tmp), off: 0, meta: None }, p, rtl.size);
-                    staged = Some((ty, tmp));
+                }
+                Abi::W16 => {
+                    let need_stage = drop
+                        && !(self.temps.is_empty()
+                            && self.arg_ents.is_empty()
+                            && self.scopes.iter().all(|s| s.is_empty()));
+                    let w = self.dword(v, rtl.size)?;
+                    let s = match v {
+                        V::Sc(s0, TY_I128) if need_stage && w == s0 => {
+                            let tmp = self.tmp(TY_I128);
+                            self.b.copy(TY_I64, tmp, w);
+                            self.b.copy(TY_I64, tmp + 8, w + 8);
+                            tmp
+                        }
+                        _ => w,
+                    };
+                    staged = Some((TY_I128, s));
                 }
                 Abi::Ind => {
                     let sret = self.sret.ok_or("sret missing")?;

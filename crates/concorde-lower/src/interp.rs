@@ -551,7 +551,11 @@ impl<'m> Interp<'m> {
                 }
                 OP_CALLEXT => self.ext(a)?,
                 OP_RETVAL => {
-                    let v = self.s.x[0] as u128 | (self.s.x[1] as u128) << 64;
+                    let v = if sub == 1 {
+                        self.s.x[1] as u128
+                    } else {
+                        self.s.x[0] as u128 | (self.s.x[1] as u128) << 64
+                    };
                     self.wr(ty, d, v)?;
                 }
                 OP_RETVALF => self.wr(ty, d, self.s.f[0] as u128)?,

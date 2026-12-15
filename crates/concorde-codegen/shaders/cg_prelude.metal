@@ -387,6 +387,7 @@ inline uint op_prod_kind(device const uint* blob, Op op) {
         return 0u;
     }
     if (op.code == OP_COPYN || op.code == OP_MEMCPY) return 0u;
+    if (op.code == OP_RETVAL && (uint(op.flags) & 7u) == 1u) return 0u;
     uint id = stencil_id(blob, op);
     if (id == NO_STENCIL || direct_reg_words(op, id) != NO_DIRECT) return 0u;
     return (blob[blob[3] + 2u * id + 1u] >> 16) & 7u;
@@ -486,13 +487,17 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
 }
 
 // Register-cache mirror word `mov/uxtb/uxth r{rd}, r{src}` when `op` has a valid `unpack_fd` (`x12..x15` / `x19..x26`)
-// and either is a GPR `OP_PARAM` (`sub = 0..=7`) or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0`
-// (twin: `Tables::fill_d_mov`).
+// and is a GPR `OP_PARAM` (`sub = 0..=7`), GPR `OP_RETVAL` (`sub = 0` for `TY_I8..=TY_I64|TY_PTR`, `sub = 1` for
+// `TY_I64` `x1`), or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin: `Tables::fill_d_mov`).
 inline uint fill_d_mov(device const uint* blob, Op op) {
     uint rd = cache_reg(unpack_fd(uint(op.flags)));
     if (rd == 0u || op.code == OP_STORE_IDX) return 0u;
-    if (op.code == OP_PARAM) {
+    if (op.code == OP_PARAM || op.code == OP_RETVAL) {
         uint src = uint(op.flags) & 7u;
+        if (op.code == OP_RETVAL) {
+            if (src == 1u) return (op.ty == 3u) ? (0xAA0103E0u | rd) : 0u;
+            if (src != 0u) return 0u;
+        }
         if (op.ty == 0u) return 0x53001C00u | (src << 5u) | rd;       // uxtb w{rd}, w{src}
         if (op.ty == 1u) return 0x53003C00u | (src << 5u) | rd;       // uxth w{rd}, w{src}
         if (op.ty == 2u) return 0x2A0003E0u | (src << 16u) | rd;      // mov  w{rd}, w{src}

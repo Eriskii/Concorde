@@ -23,6 +23,7 @@ use crate::fx::{Base, DropEnt, Fx, Pl};
 use concorde_codegen::far::operands;
 use concorde_codegen::ir::{Block, LPAD_CATCH, Op, Slot, op_bound};
 use concorde_codegen::opcodes::*;
+use concorde_cpu::FxSet;
 use concorde_layout::abi::{Integer, Niche, Primitive, WrappingRange};
 use concorde_layout::calc_coro::{CoroLayout, CoroShape, SavedLocal, coroutine_layout};
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -571,6 +572,48 @@ impl Analysis {
             v
         };
         let nu = units.len();
+        // Split 16-byte `TY_I128` ABI pairs (`OP_RETVAL sub=0/1`, `OP_PARAM`, `OP_PARAMSTK`) and 2-word `TY_I64`
+        // copies/loads create two 8-byte units `[d..d+8)` and `[d+8..d+16)`. Taking `&d` via `OP_FRAMEADDR(d)`
+        // reaches the entire 16-byte value, so both halves must escape and be read together.
+        let mut pair16: FxSet<u32> = FxSet::default();
+        for w in ops.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let is_pair = match (a.code, b.code) {
+                (OP_RETVAL, OP_RETVAL) => {
+                    a.ty == TY_I64 && b.ty == TY_I64 && (a.flags & 7) == 0 && (b.flags & 7) == 1 && b.d == a.d + 8
+                }
+                (OP_PARAM, OP_PARAM) => {
+                    a.ty == TY_I64
+                        && b.ty == TY_I64
+                        && (a.flags & 7) <= 6
+                        && (b.flags & 7) == (a.flags & 7) + 1
+                        && a.d.is_multiple_of(16)
+                        && b.d == a.d + 8
+                }
+                (OP_PARAMSTK, OP_PARAMSTK) => {
+                    a.ty == TY_I64
+                        && b.ty == TY_I64
+                        && a.d.is_multiple_of(16)
+                        && b.d == a.d + 8
+                        && b.a == a.a + 8
+                }
+                (OP_COPY, OP_COPY) => {
+                    a.ty == TY_I64 && b.ty == TY_I64 && a.d.is_multiple_of(8) && b.d == a.d + 8 && b.a == a.a + 8
+                }
+                (OP_LOAD, OP_LOAD) => {
+                    a.ty == TY_I64
+                        && b.ty == TY_I64
+                        && a.d.is_multiple_of(8)
+                        && b.d == a.d + 8
+                        && b.a == a.a
+                        && b.b == a.b + 8
+                }
+                _ => false,
+            };
+            if is_pair {
+                pair16.insert(a.d);
+            }
+        }
         // Per op: unit reads and writes; units whose address is taken (never constant); entry-defined units.
         let mut escaped = vec![false; nu];
         let mut entry_units = vec![false; nu];
@@ -606,7 +649,12 @@ impl Analysis {
                     }
                 }
                 OP_FRAMEADDR => {
-                    if let Some(u) = unit_at(op.a) {
+                    if pair16.contains(&op.a) {
+                        for u in units_in(op.a, 16) {
+                            escaped[u] = true;
+                            ou.reads.push(u as u32);
+                        }
+                    } else if let Some(u) = unit_at(op.a) {
                         escaped[u] = true;
                         ou.reads.push(u as u32);
                     }

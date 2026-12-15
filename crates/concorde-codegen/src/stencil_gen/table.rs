@@ -321,6 +321,7 @@ pub fn metal_defines() -> String {
         ("OP_TAILCALL", OP_TAILCALL),
         ("OP_PARAM", OP_PARAM),
         ("OP_ARG", OP_ARG),
+        ("OP_RETVAL", OP_RETVAL),
         ("OP_ATOMIC_STORE", OP_ATOMIC_STORE),
         ("OP_LOAD_IDX", OP_LOAD_IDX),
         ("OP_STORE_IDX", OP_STORE_IDX),

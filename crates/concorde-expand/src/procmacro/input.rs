@@ -49,23 +49,50 @@ impl Expander {
         PmSpan { lo, hi: self.toks.hi[i], ctx, file }
     }
 
-    /// Token `i` for the host (spacing filled in by the caller).
-    fn pm_tok(&self, i: usize) -> PmTok {
+    /// The span of token `i` using a 1-entry `(file_idx, start, end)` cache to avoid repeating `file_of_tok`'s
+    /// binary search on consecutive tokens from the same file.
+    #[inline]
+    fn pm_span_cached(&self, i: usize, file_cache: &mut (u32, u32, u32)) -> PmSpan {
+        let (lo, ctx) = (self.toks.lo[i], self.toks.ctx[i]);
+        // A token a proc macro made keeps the span it was given.
+        if lo >= EXT_BASE {
+            if let Some(sp) = self.pm.as_ref().and_then(|p| p.ext_span(lo)) {
+                return PmSpan { ctx, ..sp };
+            }
+            return PmSpan { lo, hi: self.toks.hi[i], ctx, file: NO_FILE };
+        }
+        let file = if lo >= file_cache.1 && lo < file_cache.2 {
+            file_cache.0
+        } else if self.files.is_empty() {
+            NO_FILE
+        } else {
+            let idx = self.files.partition_point(|f| f.start <= lo).max(1) - 1;
+            let start = if idx == 0 { 0 } else { self.files[idx].start };
+            let end = self.files.get(idx + 1).map_or(EXT_BASE, |f| f.start);
+            *file_cache = (idx as u32, start, end);
+            idx as u32
+        };
+        PmSpan { lo, hi: self.toks.hi[i], ctx, file }
+    }
+
+    /// Token `i` for the host, with its spacing and cached file span computed in one pass.
+    fn pm_tok(&self, i: usize, file_cache: &mut (u32, u32, u32)) -> PmTok {
         let t = &self.toks;
         let (kd, fl, aux) = (t.kind[i], t.flags[i], t.aux[i]);
-        let span = self.pm_span(i);
-        let text = || String::from_utf8_lossy(self.src.text(t.lo[i], t.hi[i])).into_owned();
+        let (tlo, thi) = (t.lo[i], t.hi[i]);
+        let span = self.pm_span_cached(i, file_cache);
+        let spacing = self.spacing_after(tlo, thi);
         match kd {
             kind::IDENT => {
-                let text = if aux == DOLLAR_CRATE { "$crate".to_string() } else { self.sym_text(aux) };
-                PmTok { tag: tag::IDENT, text, raw: fl & F_RAW != 0, span, ..Default::default() }
+                let text = if aux == DOLLAR_CRATE { "$crate".to_owned() } else { self.sym_text(aux) };
+                PmTok { tag: tag::IDENT, text, raw: fl & F_RAW != 0, spacing, span, ..Default::default() }
             }
             kind::LIFETIME => {
-                PmTok { tag: tag::LIFETIME, text: self.sym_text(aux), raw: fl & F_RAW != 0, span, ..Default::default() }
+                PmTok { tag: tag::LIFETIME, text: self.sym_text(aux), raw: fl & F_RAW != 0, spacing, span, ..Default::default() }
             }
             kind::PUNCT => {
-                let text = char::from_u32(aux).map_or_else(String::new, |c| c.to_string());
-                PmTok { tag: tag::OP, text, span, ..Default::default() }
+                let text = char::from_u32(aux).map_or_else(String::new, String::from);
+                PmTok { tag: tag::OP, text, spacing, span, ..Default::default() }
             }
             kind::OPEN_PAREN | kind::OPEN_BRACKET | kind::OPEN_BRACE => {
                 let d = match kd {
@@ -74,29 +101,47 @@ impl Expander {
                     kind::OPEN_BRACKET => delim::BRACKET,
                     _ => delim::BRACE,
                 };
-                PmTok { tag: tag::OPEN, kind: d, span, ..Default::default() }
+                PmTok { tag: tag::OPEN, kind: d, spacing, span, ..Default::default() }
             }
             kind::CLOSE_PAREN | kind::CLOSE_BRACKET | kind::CLOSE_BRACE => {
-                PmTok { tag: tag::CLOSE, span, ..Default::default() }
+                PmTok { tag: tag::CLOSE, spacing, span, ..Default::default() }
             }
             kind::DOC => {
-                let s = text();
+                let raw_bytes = self.src.text(tlo, thi);
+                let s = std::str::from_utf8(raw_bytes);
+                let owned;
+                let s: &str = match s {
+                    Ok(v) => v,
+                    Err(_) => {
+                        owned = String::from_utf8_lossy(raw_bytes);
+                        owned.as_ref()
+                    }
+                };
                 let block = fl & concorde_lex::TokenFlags::DOC_BLOCK != 0;
                 let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) };
                 PmTok {
                     tag: tag::DOC,
-                    text: body.unwrap_or("").to_string(),
+                    text: body.unwrap_or("").to_owned(),
                     raw: fl & concorde_lex::TokenFlags::DOC_INNER != 0,
                     block,
+                    spacing,
                     span,
                     ..Default::default()
                 }
             }
             _ => {
-                let s = text();
+                let raw_bytes = self.src.text(tlo, thi);
+                let owned;
+                let s: &str = match std::str::from_utf8(raw_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        owned = String::from_utf8_lossy(raw_bytes);
+                        owned.as_ref()
+                    }
+                };
                 let suffix = (aux != NO_SYM).then(|| self.sym_text(aux));
-                let (lk, hashes, sym) = literal_parts(lit_kind(kd), &s, suffix.as_ref().map_or(0, |x| x.len()));
-                PmTok { tag: tag::LIT, kind: lk, hashes, text: sym, suffix, span, ..Default::default() }
+                let (lk, hashes, sym) = literal_parts(lit_kind(kd), s, suffix.as_ref().map_or(0, String::len));
+                PmTok { tag: tag::LIT, kind: lk, hashes, text: sym, suffix, spacing, span, ..Default::default() }
             }
         }
     }
@@ -104,51 +149,51 @@ impl Expander {
     /// The tokens of `pieces` for the host, with rustc's spacing: `Alone` when whitespace (or a gap) follows a token in
     /// the source, else `Joint` before an operator and `JointHidden` before anything else.
     pub(crate) fn pm_tokens(&self, pieces: &[Piece]) -> Vec<PmTok> {
-        let mut out: Vec<(PmTok, usize)> = vec![];
+        let cap: usize = pieces
+            .iter()
+            .map(|p| match *p {
+                Piece::Run(lo, hi) => hi.saturating_sub(lo),
+                Piece::Attr { content: (lo, hi), .. } => hi.saturating_sub(lo) + 3,
+            })
+            .sum();
+        let mut out = Vec::with_capacity(cap);
+        let mut file_cache = (NO_FILE, u32::MAX, 0u32);
         for p in pieces {
             match *p {
                 Piece::Run(lo, hi) => {
                     for i in lo..hi {
-                        out.push((self.pm_tok(i), i));
+                        out.push(self.pm_tok(i, &mut file_cache));
                     }
                 }
                 Piece::Attr { pound, content: (lo, hi) } => {
                     // `#[content]`, with the `#`'s span (rustc gives the attribute it makes the `cfg_attr`'s).
-                    let span = self.pm_span(pound);
-                    let mut t =
-                        PmTok { tag: tag::OP, text: "#".into(), spacing: spacing::JOINT, span, ..Default::default() };
-                    out.push((t.clone(), usize::MAX));
-                    t = PmTok {
+                    let span = self.pm_span_cached(pound, &mut file_cache);
+                    out.push(PmTok {
+                        tag: tag::OP,
+                        text: "#".to_owned(),
+                        spacing: spacing::JOINT,
+                        span,
+                        ..Default::default()
+                    });
+                    out.push(PmTok {
                         tag: tag::OPEN,
                         kind: delim::BRACKET,
                         spacing: spacing::JOINT_HIDDEN,
                         span,
                         ..Default::default()
-                    };
-                    out.push((t, usize::MAX));
+                    });
                     for i in lo..hi {
-                        out.push((self.pm_tok(i), i));
+                        out.push(self.pm_tok(i, &mut file_cache));
                     }
-                    out.push((PmTok { tag: tag::CLOSE, span, ..Default::default() }, usize::MAX));
+                    out.push(PmTok { tag: tag::CLOSE, span, ..Default::default() });
                 }
             }
         }
-        for (t, i) in out.iter_mut() {
-            if *i != usize::MAX {
-                t.spacing = self.pm_spacing(*i);
-            }
-        }
-        out.into_iter().map(|x| x.0).collect()
+        out
     }
 
-    /// The spacing rustc's lexer gave token `i`, from the text after it where it was lexed (it stays with the token
-    /// wherever a macro moves it): `Alone` before whitespace, a comment or the end, `Joint` before punctuation,
-    /// `JointHidden` before anything else.
-    fn pm_spacing(&self, i: usize) -> u8 {
-        self.spacing_after(self.toks.lo[i], self.toks.hi[i])
-    }
-
-    /// The spacing of a token whose text is `lo..hi` in the sources, from the text after it (`pm_spacing`).
+    /// The spacing of a token whose text is `lo..hi` in the sources, from the text after it: `Alone` before
+    /// whitespace, a comment or the end, `Joint` before punctuation, `JointHidden` before anything else.
     pub(crate) fn spacing_after(&self, lo: u32, hi: u32) -> u8 {
         if lo >= hi {
             return spacing::ALONE;
@@ -197,15 +242,23 @@ impl Expander {
             }
             if a.kind(n) == k::ATTR && a.flags(n) & 1 == 0 {
                 let (clo, chi) = self.attr_content(n);
+                let is_cfg_attr =
+                    clo < chi && self.toks.kind[clo] == kind::IDENT && self.toks.aux[clo] == self.names.cfg_attr;
                 if n as u32 == drop_attr
-                    || (no_derive && a.parent[n] as usize == node && {
-                        let eff = self.attr_effective(n);
-                        !eff.is_empty() && eff.iter().all(|&(x, y)| self.derive_head(x, y).is_some())
-                    })
+                    || (no_derive && a.parent[n] as usize == node && !is_cfg_attr && self.derive_head(clo, chi).is_some())
                 {
                     edits.push((tl, th, vec![]));
-                } else if clo < chi && self.toks.kind[clo] == kind::IDENT && self.toks.aux[clo] == self.names.cfg_attr {
-                    edits.push((tl, th, self.attr_effective(n)));
+                } else if is_cfg_attr {
+                    let eff = self.attr_effective(n);
+                    if no_derive
+                        && a.parent[n] as usize == node
+                        && !eff.is_empty()
+                        && eff.iter().all(|&(x, y)| self.derive_head(x, y).is_some())
+                    {
+                        edits.push((tl, th, vec![]));
+                    } else {
+                        edits.push((tl, th, eff));
+                    }
                 }
                 n = a.end(n).max(n + 1);
                 continue;

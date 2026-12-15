@@ -80,6 +80,14 @@ impl Toks {
     pub fn is_empty(&self) -> bool {
         self.kind.is_empty()
     }
+    pub fn reserve(&mut self, additional: usize) {
+        self.kind.reserve(additional);
+        self.flags.reserve(additional);
+        self.lo.reserve(additional);
+        self.hi.reserve(additional);
+        self.aux.reserve(additional);
+        self.ctx.reserve(additional);
+    }
     pub fn push(&mut self, kind: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32) -> u32 {
         let i = self.kind.len() as u32;
         self.kind.push(kind);

@@ -16,7 +16,7 @@ mod defs;
 mod dfs;
 mod files;
 mod harness;
-mod jobs;
+pub(crate) mod jobs;
 mod merge;
 mod outs;
 mod round;
@@ -452,7 +452,11 @@ impl Expander {
     }
 
     pub fn sym_text(&self, s: u32) -> String {
-        String::from_utf8_lossy(self.syms.text(&self.src, s)).to_string()
+        let b = self.syms.text(&self.src, s);
+        match std::str::from_utf8(b) {
+            Ok(t) => t.to_owned(),
+            Err(_) => String::from_utf8_lossy(b).into_owned(),
+        }
     }
 
     /// Token range of the content of the `ATTR` node `a`: inside `#[` .. `]`.

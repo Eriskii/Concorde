@@ -20,9 +20,9 @@ inline uint cache_reg(uint k) {
     return (k <= 3u) ? (11u + k) : (15u + k);
 }
 
-// Direct register-patched ARM64 instruction count (`0`, `1`, or `3` words, else `NO_DIRECT`) when all operands of
-// `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x14` / `x19..x22`) and any output is
-// register-only (`FLAG_REG_ONLY_D = 0x1000`). Twin: `direct_reg_words` in `cpu/tables.rs`.
+// Direct register-patched ARM64 instruction count (`0`, `1`, `2`, `3`, or `4` words, else `NO_DIRECT`) when all
+// operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x14` / `x19..x22`) and any
+// scalar output is register-only (`FLAG_REG_ONLY_D = 0x1000`). Twin: `direct_reg_words` in `cpu/tables.rs`.
 inline uint direct_reg_words(Op op, uint id) {
     if (id == NO_STENCIL) return NO_DIRECT;
     uint flags = uint(op.flags);
@@ -44,10 +44,29 @@ inline uint direct_reg_words(Op op, uint id) {
             return (cb != 0u && fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u)) ? 1u : NO_DIRECT;
         case OP_ADDI: case OP_SUBI:
             return (fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u) ? 1u : NO_DIRECT;
+        case OP_ANDI: case OP_ORI: {
+            uint b = op.b;
+            bool imm_ok = b < 65536u && (b == 0u || (b & (b + 1u)) == 0u || (b & (b - 1u)) == 0u);
+            if (fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && imm_ok) {
+                return (op.code == OP_ORI && b == 0u && ca == fd) ? 0u : 1u;
+            }
+            return NO_DIRECT;
+        }
         case OP_SHLI: case OP_LSHRI: case OP_ASHRI: {
             uint width = (ty == 3u || ty == 7u) ? 64u : 32u;
             return (fd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < width) ? 1u : NO_DIRECT;
         }
+        case OP_NEG: case OP_NOT:
+            return (fd != 0u && reg_only && (ty == 2u || ty == 3u)) ? 1u : NO_DIRECT;
+        case OP_ZEXT:
+            return (fd != 0u && reg_only && ty >= 1u && ty <= 3u) ? 1u : NO_DIRECT;
+        case OP_SEXT:
+            return (fd != 0u && reg_only && (ty == 2u || ty == 3u)) ? 1u : NO_DIRECT;
+        case OP_TRUNC:
+            if (fd != 0u && reg_only && ty <= 3u) {
+                return (ty == 3u && ca == fd) ? 0u : 1u;
+            }
+            return NO_DIRECT;
         case OP_LOAD:
             if (fd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
                 uint s = (ty == 7u) ? 3u : ty;
@@ -69,6 +88,13 @@ inline uint direct_reg_words(Op op, uint id) {
             return NO_DIRECT;
         case OP_PTRIDX:
             return (cb != 0u && fd != 0u && reg_only && ty == 3u && (flags & 7u) <= 4u) ? 1u : NO_DIRECT;
+        case OP_ICMP_EQ: case OP_ICMP_NE: case OP_ICMP_ULT:
+        case OP_ICMP_ULE: case OP_ICMP_SLT: case OP_ICMP_SLE: {
+            bool is_signed = uint(op.code) >= OP_ICMP_SLT;
+            bool ty_ok = is_signed ? (ty == 2u || ty == 3u) : (ty <= 3u || ty == 7u);
+            uint sub = flags & 7u;
+            return (fd != 0u && reg_only && ty_ok && ((sub == 0u && cb != 0u) || (sub == 1u && op.b < 4096u))) ? 2u : NO_DIRECT;
+        }
         case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
         case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE: {
             bool is_signed = uint(op.code) >= OP_JMP_SLT;
@@ -76,12 +102,18 @@ inline uint direct_reg_words(Op op, uint id) {
             uint sub = flags & 7u;
             return (ty_ok && ((sub == 0u && cb != 0u) || (sub == 1u && op.b < 4096u))) ? 3u : NO_DIRECT;
         }
+        case OP_ADDOVF_U: case OP_ADDOVF_S: case OP_SUBOVF_U: case OP_SUBOVF_S:
+            if (cb != 0u && (ty == 2u || ty == 3u)) {
+                uint s = ty;
+                return ((op.d & ((1u << s) - 1u)) == 0u && op.d < 4096u - (1u << s)) ? 4u : NO_DIRECT;
+            }
+            return NO_DIRECT;
         default:
             return NO_DIRECT;
     }
 }
 
-// Encodes word 0 of a direct-reg op (sole word for `drw == 1`, or leading `cmp` for `drw == 3` `OP_JMP_*`).
+// Encodes word 0 of a direct-reg op (sole word for `drw == 1`, leading `cmp` for `drw == 2`/`3`, or `adds`/`subs` for `drw == 4`).
 // Twin: `direct_reg_word0` in `cpu/tables.rs`.
 inline uint direct_reg_word0(Op op) {
     uint flags = uint(op.flags);
@@ -103,6 +135,24 @@ inline uint direct_reg_word0(Op op) {
         case OP_ASHR:  return 0x1AC02800u | sf | (rb << 16u) | (ra << 5u) | rd;
         case OP_ADDI:  return 0x11000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
         case OP_SUBI:  return 0x51000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
+        case OP_ANDI:
+        case OP_ORI: {
+            if (op.b == 0u) {
+                return (op.code == OP_ANDI)
+                    ? (0x2A1F03E0u | sf | rd)
+                    : ((wide ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u) | rd);
+            }
+            uint base = (op.code == OP_ANDI)
+                ? (wide ? 0x92400000u : 0x12000000u)
+                : (wide ? 0xB2400000u : 0x32000000u);
+            if ((op.b & (op.b + 1u)) == 0u) {
+                uint imms = popcount(op.b) - 1u;
+                return base | (imms << 10u) | (ra << 5u) | rd;
+            }
+            uint width = wide ? 64u : 32u;
+            uint immr = (width - ctz(op.b)) & (width - 1u);
+            return base | (immr << 16u) | (ra << 5u) | rd;
+        }
         case OP_SHLI: {
             uint width = wide ? 64u : 32u;
             uint immr = (width - op.b) & (width - 1u);
@@ -117,6 +167,30 @@ inline uint direct_reg_word0(Op op) {
             uint imms = wide ? 63u : 31u;
             return (wide ? 0x93400000u : 0x13000000u) | (op.b << 16u) | (imms << 10u) | (ra << 5u) | rd;
         }
+        case OP_NEG:
+            return 0x4B0003E0u | sf | (ra << 16u) | rd;
+        case OP_NOT:
+            return 0x2A2003E0u | sf | (ra << 16u) | rd;
+        case OP_ZEXT: {
+            uint sub = flags & 7u;
+            if (sub == 0u) return 0x53001C00u | (ra << 5u) | rd;
+            if (sub == 1u) return 0x53003C00u | (ra << 5u) | rd;
+            return 0x2A0003E0u | (ra << 16u) | rd;
+        }
+        case OP_SEXT: {
+            uint sub = flags & 7u;
+            if (wide) {
+                uint imms = (sub == 0u) ? 7u : (sub == 1u) ? 15u : 31u;
+                return 0x93400000u | (imms << 10u) | (ra << 5u) | rd;
+            }
+            uint imms = (sub == 0u) ? 7u : 15u;
+            return 0x13000000u | (imms << 10u) | (ra << 5u) | rd;
+        }
+        case OP_TRUNC:
+            if (op.ty == 0u) return 0x53001C00u | (ra << 5u) | rd;
+            if (op.ty == 1u) return 0x53003C00u | (ra << 5u) | rd;
+            if (op.ty == 2u) return 0x2A0003E0u | (ra << 16u) | rd;
+            return 0xAA0003E0u | (ra << 16u) | rd;
         case OP_LOAD: {
             uint s = (op.ty == 7u) ? 3u : uint(op.ty);
             return 0x39400000u | (s << 30u) | ((op.b >> s) << 10u) | (ra << 5u) | rd;
@@ -132,24 +206,47 @@ inline uint direct_reg_word0(Op op) {
         }
         case OP_PTRIDX:
             return 0x8B000000u | (rb << 16u) | ((flags & 7u) << 10u) | (ra << 5u) | rd;
+        case OP_ICMP_EQ: case OP_ICMP_NE: case OP_ICMP_ULT:
+        case OP_ICMP_ULE: case OP_ICMP_SLT: case OP_ICMP_SLE:
         case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
         case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE:
             return ((flags & 7u) == 0u)
                 ? (0x6B00001Fu | sf | (rb << 16u) | (ra << 5u))
                 : (0x7100001Fu | sf | (op.b << 10u) | (ra << 5u));
+        case OP_ADDOVF_U: case OP_ADDOVF_S:
+            return 0x2B000000u | sf | (rb << 16u) | (ra << 5u);
+        case OP_SUBOVF_U: case OP_SUBOVF_S:
+            return 0x6B000000u | sf | (rb << 16u) | (ra << 5u);
         default:
             return 0u;
     }
 }
 
-// Inverted `b.<cond> .+8` word for direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_jmp_bcond`).
+// Inverted condition code for `OP_ICMP_EQ..=OP_ICMP_SLE` and `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_inv_cond`).
+inline uint direct_reg_inv_cond(uchar code) {
+    uint k = (uint(code) >= OP_JMP_EQ) ? (uint(code) - OP_JMP_EQ) : (uint(code) - OP_ICMP_EQ);
+    return (k == 0u) ? 1u
+         : (k == 1u) ? 0u
+         : (k == 2u) ? 2u
+         : (k == 3u) ? 8u
+         : (k == 4u) ? 10u : 12u;
+}
+
+// `cset w{rd}, <cond>` word for 2-word direct-reg `OP_ICMP_EQ..=OP_ICMP_SLE` (twin: `direct_reg_icmp_cset`).
+inline uint direct_reg_icmp_cset(Op op) {
+    uint rd = cache_reg((uint(op.flags) >> 9u) & 7u);
+    return 0x1A9F07E0u | (direct_reg_inv_cond(op.code) << 12u) | rd;
+}
+
+// Inverted `b.<cond> .+8` word for 3-word direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_jmp_bcond`).
 inline uint direct_reg_jmp_bcond(uchar code) {
-    uint inv = (code == OP_JMP_EQ) ? 1u
-             : (code == OP_JMP_NE) ? 0u
-             : (code == OP_JMP_ULT) ? 2u
-             : (code == OP_JMP_ULE) ? 8u
-             : (code == OP_JMP_SLT) ? 10u : 12u;
-    return 0x54000040u | inv;
+    return 0x54000040u | direct_reg_inv_cond(code);
+}
+
+// `cset w3, <ovf>` word for 4-word direct-reg `OP_ADDOVF_*`/`OP_SUBOVF_*` (twin: `direct_reg_ovf_cset`).
+inline uint direct_reg_ovf_cset(uchar code) {
+    return (code == OP_ADDOVF_U) ? 0x1A9F37E3u
+         : (code == OP_SUBOVF_U) ? 0x1A9F27E3u : 0x1A9F77E3u;
 }
 
 inline uint blob_lut(device const uint* blob, uint idx) {

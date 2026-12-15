@@ -69,26 +69,27 @@ impl Expander {
         }
         let mut p = Prep::default();
         self.pm_prep_attrs(&mut p);
-        if calls.len() >= 32 {
+        if calls.len() >= 16 {
             let _span = concorde_cpu::trace::span("pm_turn: prep bang inputs (parallel)");
-            const BLOCK: usize = 16;
-            let n_blocks = calls.len().div_ceil(BLOCK);
-            let slots: Vec<std::sync::Mutex<Vec<Option<Vec<PmTok>>>>> =
-                (0..n_blocks).map(|_| Default::default()).collect();
+            const BLOCK: usize = 8;
+            let n = calls.len();
+            let mut inputs: Vec<Option<Vec<PmTok>>> = (0..n).map(|_| None).collect();
+            let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(inputs.as_mut_ptr());
+            let n_blocks = n.div_ceil(BLOCK);
             let this: &Expander = &*self;
-            this.par_each(n_blocks, calls.len() * 4, |b| {
+            this.par_each(n_blocks, n * 4, |b| {
                 let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(calls.len());
-                *slots[b].lock().unwrap() = calls[lo..hi]
-                    .iter()
-                    .map(|&(_, m, ref call)| {
-                        this.pm_decl_ref(m)
-                            .is_some_and(|d| d.kind == BANG)
-                            .then(|| this.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]))
-                    })
-                    .collect();
+                let hi = (lo + BLOCK).min(n);
+                for idx in lo..hi {
+                    let (_, m, ref call) = calls[idx];
+                    let v = this
+                        .pm_decl_ref(m)
+                        .is_some_and(|d| d.kind == BANG)
+                        .then(|| this.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]));
+                    // SAFETY: block `b` exclusively owns `lo..hi` in `inputs`.
+                    unsafe { slot_ptr.write(idx, v) };
+                }
             });
-            let inputs = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
             for ((node, m, call), input) in calls.iter().zip(inputs) {
                 let step = self.pm_prep_bang_with(&mut p, *node, *m, call, input);
                 p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
@@ -99,35 +100,39 @@ impl Expander {
                 p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
             }
         }
-        if derives.len() >= 32 {
+        if derives.len() >= 8 {
             let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
             self.prescan_uses();
-            const BLOCK: usize = 16;
-            let n_blocks = derives.len().div_ceil(BLOCK);
+            const BLOCK: usize = 8;
+            let n = derives.len();
             type DerivePrep = (Vec<(u32, u32)>, Vec<PmTok>);
-            let slots: Vec<std::sync::Mutex<Vec<DerivePrep>>> = (0..n_blocks).map(|_| Default::default()).collect();
+            let mut prepped: Vec<DerivePrep> = (0..n).map(|_| (vec![], vec![])).collect();
+            let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(prepped.as_mut_ptr());
+            let n_blocks = n.div_ceil(BLOCK);
             let this: &Expander = &*self;
-            this.par_each(n_blocks, derives.len() * 4, |b| {
+            this.par_each(n_blocks, n * 8, |b| {
                 let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(derives.len());
-                *slots[b].lock().unwrap() = derives[lo..hi]
-                    .iter()
-                    .map(|&item| {
+                let hi = (lo + BLOCK).min(n);
+                for idx in lo..hi {
+                    let item = derives[idx];
+                    let pm_list: Vec<(u32, u32)> = this
+                        .custom_derives_of(item as usize)
+                        .into_iter()
+                        .filter_map(|(_, c, path_tok)| match c {
+                            Custom::Pm(m) => Some((m, path_tok)),
+                            Custom::Rules(_) => None,
+                        })
+                        .collect();
+                    let base_input = if pm_list.is_empty() {
+                        vec![]
+                    } else {
                         let pieces = this.pm_configured(item as usize, true, NO_NODE);
-                        let pm_list: Vec<(u32, u32)> = this
-                            .custom_derives_of(item as usize)
-                            .into_iter()
-                            .filter_map(|(_, c, path_tok)| match c {
-                                Custom::Pm(m) => Some((m, path_tok)),
-                                Custom::Rules(_) => None,
-                            })
-                            .collect();
-                        let base_input = if pm_list.is_empty() { vec![] } else { this.pm_tokens(&pieces) };
-                        (pm_list, base_input)
-                    })
-                    .collect();
+                        this.pm_tokens(&pieces)
+                    };
+                    // SAFETY: block `b` exclusively owns `lo..hi` in `prepped`.
+                    unsafe { slot_ptr.write(idx, (pm_list, base_input)) };
+                }
             });
-            let prepped = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
             for (&item, (pm_list, base_input)) in derives.iter().zip(prepped) {
                 let u = self.pm_finish_derive(&mut p, item, pm_list, base_input, false);
                 p.units.push(u);
@@ -258,7 +263,6 @@ impl Expander {
 
     /// `custom_derives` of one item, prepared: its proc-macro derives' jobs, in list order.
     fn pm_prep_derive(&mut self, p: &mut Prep, item: u32, eager: bool) -> Unit {
-        let pieces = self.pm_configured(item as usize, true, NO_NODE);
         let pm_list: Vec<(u32, u32)> = self
             .custom_derives_of(item as usize)
             .into_iter()
@@ -267,7 +271,12 @@ impl Expander {
                 Custom::Rules(_) => None,
             })
             .collect();
-        let base_input = if pm_list.is_empty() { vec![] } else { self.pm_tokens(&pieces) };
+        let base_input = if pm_list.is_empty() {
+            vec![]
+        } else {
+            let pieces = self.pm_configured(item as usize, true, NO_NODE);
+            self.pm_tokens(&pieces)
+        };
         self.pm_finish_derive(p, item, pm_list, base_input, eager)
     }
 
@@ -384,8 +393,7 @@ impl Expander {
         };
         let out = done.results[j].take().unwrap_or_else(|| Err("proc-macro host: an output taken twice".into()));
         let node = done.jobs[j].node;
-        let d = done.decls[j].clone();
-        let toks = self.pm_received(node, &d, out)?;
+        let toks = self.pm_received(node, &done.decls[j], out)?;
         self.pm_append(&toks, self.crate_of(node))
     }
 }

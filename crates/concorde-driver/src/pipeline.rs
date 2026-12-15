@@ -165,6 +165,9 @@ pub(crate) struct Crates<'a> {
     /// `<sysroot>/lib/rustlib/src/rust/`, stripped from std's paths.
     pub strip: String,
     pub libs: Vec<(usize, &'a crate::libs::Manifest)>,
+    /// Per entry in `libs` (empty when none): whether this crate belongs solely to a proc-macro host (never linked by
+    /// the target user program) and may lower with `overflow_checks = false, optimize = true` inside a shared world.
+    pub host_only_libs: Vec<bool>,
 }
 
 /// The front's options for the user crate `cr` and the libraries `libs` (with their dependencies, by index in
@@ -249,8 +252,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let used = crate::pm::used(&graph, cfg.pm_host)?;
     let shown = cfg.shown_path(&cfg.file);
     if !used.is_empty() && !cfg.pm_host {
-        let cr =
-            Crates { abs: abs.clone(), shown: shown.clone(), name: name.clone(), strip: strip.clone(), libs: vec![] };
+        let cr = Crates {
+            abs: abs.clone(),
+            shown: shown.clone(),
+            name: name.clone(),
+            strip: strip.clone(),
+            libs: vec![],
+            host_only_libs: vec![],
+        };
         if let Some(files) = crate::pm::share::build(cfg, t0, sc, cr, &user_src, &graph, &used)? {
             return Ok(files);
         }
@@ -266,7 +275,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     };
     let libs: Vec<(&crate::libs::Manifest, Vec<(String, usize)>)> =
         graph.libs.iter().zip(&graph.deps).map(|(m, d)| (m, d.clone())).collect();
-    let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect() };
+    let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };
     let mut opts = front_options(cfg, &cr, &user_src, &libs, graph.user.clone());
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
     if cfg.pm_host {
@@ -405,14 +414,15 @@ pub(crate) fn lib_krates(
         disambiguator: crate::libs::disambiguator(&cr.name, &cfg.metadata),
         optimize: cfg.optimize,
     };
-    let libs = cr.libs.iter().zip(lib_ids).filter_map(|((_, m), id)| {
+    let libs = cr.libs.iter().enumerate().zip(lib_ids).filter_map(|((pos, (_, m)), id)| {
+        let fast_host = disable_lib_ovf || cr.host_only_libs.get(pos).copied().unwrap_or(false);
         Some(concorde_lower::inst::LibKrate {
             krate: (*id)?,
             file: m.given.clone(),
             root: m.root.clone(),
-            overflow_checks: if disable_lib_ovf { false } else { m.overflow_checks },
+            overflow_checks: if fast_host { false } else { m.overflow_checks },
             disambiguator: crate::libs::disambiguator(&m.name, &m.metadata),
-            optimize: cfg.optimize,
+            optimize: fast_host || cfg.optimize,
         })
     });
     std::iter::once(user_entry).chain(libs).collect()

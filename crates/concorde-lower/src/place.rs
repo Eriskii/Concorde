@@ -165,6 +165,80 @@ impl Fx<'_, '_, '_> {
             if a == b {
                 return;
             }
+            // 2-word SROA: decompose aligned non-overlapping `<= 16 B` frame-to-frame copies into scalar `OP_COPY` ops
+            // so `&str`, `&[T]`, `slice::Iter<T>`, `Range<usize>`, `Option<u64>`, and `(usize, usize)` avoid `OP_COPYN`
+            // slot poisoning, copy-propagate/DCE dead temporaries, and pin into `x19..x22` + 1-word direct-reg ops.
+            let non_overlap = a.saturating_add(n) <= b || b.saturating_add(n) <= a;
+            if non_overlap && n <= 16 {
+                match n {
+                    16 if a.is_multiple_of(8)
+                        && b.is_multiple_of(8)
+                        && a + 16 <= reach(TY_I64)
+                        && b + 16 <= reach(TY_I64) =>
+                    {
+                        self.b.copy(TY_I64, a, b);
+                        self.b.copy(TY_I64, a + 8, b + 8);
+                        return;
+                    }
+                    12 if a.is_multiple_of(8)
+                        && b.is_multiple_of(8)
+                        && a + 12 <= reach(TY_I32)
+                        && b + 12 <= reach(TY_I32) =>
+                    {
+                        self.b.copy(TY_I64, a, b);
+                        self.b.copy(TY_I32, a + 8, b + 8);
+                        return;
+                    }
+                    12 if a.is_multiple_of(4)
+                        && b.is_multiple_of(4)
+                        && a + 12 <= reach(TY_I32)
+                        && b + 12 <= reach(TY_I32) =>
+                    {
+                        self.b.copy(TY_I32, a, b);
+                        self.b.copy(TY_I32, a + 4, b + 4);
+                        self.b.copy(TY_I32, a + 8, b + 8);
+                        return;
+                    }
+                    8 if a.is_multiple_of(8)
+                        && b.is_multiple_of(8)
+                        && a + 8 <= reach(TY_I64)
+                        && b + 8 <= reach(TY_I64) =>
+                    {
+                        self.b.copy(TY_I64, a, b);
+                        return;
+                    }
+                    8 if a.is_multiple_of(4)
+                        && b.is_multiple_of(4)
+                        && a + 8 <= reach(TY_I32)
+                        && b + 8 <= reach(TY_I32) =>
+                    {
+                        self.b.copy(TY_I32, a, b);
+                        self.b.copy(TY_I32, a + 4, b + 4);
+                        return;
+                    }
+                    4 if a.is_multiple_of(4)
+                        && b.is_multiple_of(4)
+                        && a + 4 <= reach(TY_I32)
+                        && b + 4 <= reach(TY_I32) =>
+                    {
+                        self.b.copy(TY_I32, a, b);
+                        return;
+                    }
+                    2 if a.is_multiple_of(2)
+                        && b.is_multiple_of(2)
+                        && a + 2 <= reach(TY_I16)
+                        && b + 2 <= reach(TY_I16) =>
+                    {
+                        self.b.copy(TY_I16, a, b);
+                        return;
+                    }
+                    1 if a + 1 <= reach(TY_I8) && b + 1 <= reach(TY_I8) => {
+                        self.b.copy(TY_I8, a, b);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if a < 4096 && b < 4096 && n <= 32768 {
                 self.b.op(OP_COPYN, TY_I8, 0, a, b, n);
                 return;

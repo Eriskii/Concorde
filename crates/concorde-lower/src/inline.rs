@@ -43,6 +43,7 @@ pub struct BodyInfo {
     pub tiny_tail: bool,
     pub pure_getter: bool,
     pub combinator: bool,
+    pub poly_ptr_leaf: bool,
 }
 
 #[inline]
@@ -78,11 +79,55 @@ fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
     false
 }
 
+/// Checks whether a `pure_getter` body is also eligible for pre-lowering thin-pointer polymorphization
+/// (`ab::POLY_PTR_LEAF`): zero predicates on self and parent impl, non-trait/non-exported/non-`#[track_caller]`,
+/// no `Adj::Unsize` vtable coercions, and every `E_PATH` resolves strictly to a local or struct/variant ctor.
+fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody) -> bool {
+    if (def as usize) >= cx.w.defs.len() {
+        return false;
+    }
+    if cx.w.pred_count.get(def as usize).copied().unwrap_or(1) != 0 {
+        return false;
+    }
+    let parent = cx.w.parent(def);
+    let pk = cx.w.kind(parent);
+    if pk == dk::TRAIT
+        || (pk == dk::IMPL
+            && (cx.w.pred_count.get(parent as usize).copied().unwrap_or(1) != 0
+                || cx.w.impl_trait.get(parent as usize).copied().unwrap_or(concorde_ty::consts::NONE)
+                    != concorde_ty::consts::NONE))
+    {
+        return false;
+    }
+    let _ = cx.item_attr(def, "no_mangle");
+    if cx.sh.bits(def) & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL | ab::H_INTRINSIC) != 0
+        || cx.track_caller(def)
+    {
+        return false;
+    }
+    if tb.adj.values().any(|adjs| adjs.iter().any(|a| matches!(a, Adj::Unsize))) {
+        return false;
+    }
+    let body = &tb.body;
+    for n in 0..body.len() {
+        if body.kind[n] == k::E_PATH {
+            let r = body.res[n];
+            match res::class(r) {
+                res::LOCAL => {}
+                res::DEF if matches!(cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 impl crate::cx::Cx<'_> {
     /// Cached per-def [`BodyInfo`] (`0` = ineligible, `1` = `<= 24` nodes, `2` = `<= 64` nodes, `3` = `<= 96` nodes;
     /// `tiny_tail` = single-tail, loop/return-free `<= 16`-node expression; `pure_getter` = call/branch/arithmetic/
-    /// index-free `<= 10`-node single-tail getter/wrapper; `combinator` = loop-free `<= 40`-node combinator).
-    pub fn inline_body_info(&self, def: u32, tb: &TypedBody) -> BodyInfo {
+    /// index-free `<= 10`-node single-tail getter/wrapper; `combinator` = loop-free `<= 40`-node combinator;
+    /// `poly_ptr_leaf` = predicate-free, call-free, non-exported pure-getter eligible for pointer polymorphization).
+    pub fn inline_body_info(&mut self, def: u32, tb: &TypedBody) -> BodyInfo {
         let bits = self.sh.bits(def);
         if bits & ab::LEAF_KNOWN != 0 {
             return BodyInfo {
@@ -91,10 +136,12 @@ impl crate::cx::Cx<'_> {
                 tiny_tail: (bits & ab::LEAF_TINY_TAIL) != 0,
                 pure_getter: (bits & ab::LEAF_PURE_GETTER) != 0,
                 combinator: (bits & ab::LEAF_COMBINATOR) != 0,
+                poly_ptr_leaf: (bits & ab::POLY_PTR_LEAF) != 0,
             };
         }
         let (tier, tiny_tail, pure_getter, combinator) = classify_body_info(tb);
         let has_panic = (tier == 1 || combinator) && !pure_getter && body_has_panic_or_backtrace(self, tb);
+        let poly_ptr_leaf = pure_getter && body_is_poly_ptr_leaf(self, def, tb);
         self.sh.set_bits(
             def,
             ab::LEAF_KNOWN
@@ -102,9 +149,10 @@ impl crate::cx::Cx<'_> {
                 | if has_panic { ab::LEAF_HAS_PANIC } else { 0 }
                 | if tiny_tail { ab::LEAF_TINY_TAIL } else { 0 }
                 | if pure_getter { ab::LEAF_PURE_GETTER } else { 0 }
-                | if combinator { ab::LEAF_COMBINATOR } else { 0 },
+                | if combinator { ab::LEAF_COMBINATOR } else { 0 }
+                | if poly_ptr_leaf { ab::POLY_PTR_LEAF } else { 0 },
         );
-        BodyInfo { tier, has_panic, tiny_tail, pure_getter, combinator }
+        BodyInfo { tier, has_panic, tiny_tail, pure_getter, combinator, poly_ptr_leaf }
     }
 }
 

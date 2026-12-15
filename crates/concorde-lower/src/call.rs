@@ -33,8 +33,10 @@ impl Fx<'_, '_, '_> {
             }
             V::Mem(p) => {
                 let w = self.b.slot(TY_I64);
-                let z = self.konst(TY_I64, 0);
-                self.b.copy(TY_I64, w, z);
+                if size < 8 {
+                    let z = self.konst(TY_I64, 0);
+                    self.b.copy(TY_I64, w, z);
+                }
                 self.copy(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, p, size);
                 Ok(w)
             }
@@ -47,9 +49,11 @@ impl Fx<'_, '_, '_> {
             V::Sc(s, TY_I128) => Ok(s),
             _ => {
                 let w = self.b.slot(TY_I128);
-                let z = self.konst(TY_I64, 0);
-                self.b.copy(TY_I64, w, z);
-                self.b.copy(TY_I64, w + 8, z);
+                if size < 16 {
+                    let z = self.konst(TY_I64, 0);
+                    self.b.copy(TY_I64, w, z);
+                    self.b.copy(TY_I64, w + 8, z);
+                }
                 let dst = Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None };
                 match v {
                     V::Sc(s, ty) => self.st(dst, ty, s),

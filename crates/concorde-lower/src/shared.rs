@@ -34,6 +34,9 @@ pub mod ab {
     /// Set alongside `LEAF_KNOWN` when the body is a `<= 40`-node loop-free combinator eligible for demand-only
     /// user/Cargo-crate explicit `#[inline]` elision in Default `-O0` (e.g. `Iter::next`, `Option::map`/`and_then`).
     pub const LEAF_COMBINATOR: u32 = 1 << 6;
+    /// Set alongside `LEAF_KNOWN` when a call-free, predicate-free, non-exported, non-`#[track_caller]` pure-getter
+    /// leaf is eligible for pre-lowering thin-pointer polymorphization (`*const T -> *const u8`, `&T -> &u8`, etc.).
+    pub const POLY_PTR_LEAF: u32 = 1 << 7;
     /// Extra header attributes cached under `ab::HEADER` (`#[rustc_std_internal_symbol]`, `#[inline(never)]`).
     pub const H_STD_INTERNAL: u32 = 1 << 8;
     pub const H_INLINE_NEVER: u32 = 1 << 9;

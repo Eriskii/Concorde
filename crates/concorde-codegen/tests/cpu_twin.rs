@@ -3136,3 +3136,308 @@ fn direct_reg_1w_ops_shrink_text_execute_and_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "direct_reg_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 26 Rule-0 test: direct 0w/1w/2w/4w ARM64 register-patched instruction synthesis for casts (`OP_ZEXT`,
+/// `OP_SEXT`, `OP_TRUNC`), unary (`OP_NEG`, `OP_NOT`), bitmask immediates (`OP_ANDI`/`OP_ORI`), 2w `OP_ICMP_EQ..=SLE`
+/// (`sub=0` & `sub=1`), and 4w checked-overflow `OP_ADDOVF_U`/`OP_SUBOVF_U`/`OP_ADDOVF_S`/`OP_SUBOVF_S` (`TY_I32` &
+/// `TY_I64`, both overflow and non-overflow). Verifies exact `.text` word count, `op_prod_kind == 0`, `can_skip_store`
+/// guard, execution (`"ok\n"`), `codesign`, and 100% GPU == CPU byte-identity (whole & stripped).
+#[test]
+fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let cb = |k: u16| k << FLAG_CB_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    // 1. Standalone module asserting exact `.text` word count (16 words = 64 bytes) across 0w/1w/2w/4w Wave 26 ops.
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let p0 = b.slot(TY_I8);
+        let s2 = b.slot(TY_I64);
+        let s3 = b.slot(TY_I64);
+        let s1 = b.slot(TY_I8);
+        let ovf = b.slot_bytes(16, 8);
+        b.op(OP_PARAM, TY_I8, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0); // 1w
+        b.op(OP_ZEXT, TY_I64, ca(1) | fd(2) | FLAG_REG_ONLY_D, s2, p0, 0); // 1w: uxtb w13, w12
+        b.op(OP_SEXT, TY_I64, ca(1) | fd(3) | FLAG_REG_ONLY_D, s3, p0, 0); // 1w: sxtb x14, w12
+        b.op(OP_TRUNC, TY_I16, 3 | ca(2) | fd(2) | FLAG_REG_ONLY_D, s2, s2, 0); // 1w: uxth w13, w13
+        b.op(OP_TRUNC, TY_I64, 3 | ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0); // 0w!
+        b.op(OP_NEG, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0); // 1w: neg x14, x14
+        b.op(OP_NOT, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0); // 1w: mvn x14, x14
+        b.op(OP_ANDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0xFF); // 1w: and x14, x14, #0xff
+        b.op(OP_ORI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0x8000); // 1w: orr x14, x14, #0x8000
+        b.op(OP_ORI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0); // 0w!
+        b.op(OP_ICMP_EQ, TY_I64, 1 | ca(3) | fd(1) | FLAG_REG_ONLY_D, s1, s3, 0); // 2w: cmp + cset
+        b.op(OP_ADDOVF_U, TY_I64, ca(2) | cb(3), ovf, s2, s3); // 4w: adds + cset + str + strb
+        b.op(OP_RETI, TY_I8, 1 | ca(1), 0, s1, 0); // 2w: mov w0, w12; ret
+        b.finish();
+        ms.ops.as_mut_slice()[start].flags = 4;
+        ms.ops.as_mut_slice()[start].a = 0;
+
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/direct_w26_size")).unwrap();
+        assert_eq!(tm.text_bytes, 16 * 4, "Wave 26 direct-reg sequence should be exactly 16 words (64 bytes)");
+        assert!(both(&ctx, &be, &cpu, &ms, "direct_w26_exact").is_some(), "direct_w26_exact compiles");
+    }
+
+    // 2. Full execution + GPU == CPU twin module exercising every Wave 26 direct-reg op, edge case, and guard.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 4, blocks: 128 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let main_start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let s8 = b.slot(TY_I8);
+        let s16 = b.slot(TY_I16);
+        let s32 = b.slot(TY_I32);
+        let s64 = b.slot(TY_I64);
+        let s64_b = b.slot(TY_I64);
+        let s32_b = b.slot(TY_I32);
+        let sb = b.slot(TY_I8);
+
+        // A. Casts: `OP_ZEXT` (`I8->I16/I32/I64`, `I16->I32/I64`, `I32->I64`), `OP_SEXT` (`I8/I16->I32`, `I8/I16/I32->I64`),
+        //    and `OP_TRUNC` (`I64->I8/I16/I32/I64` including 0w self-trunc).
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, 0x1234_FE80, 0xABCD_0000);
+        b.op(OP_TRUNC, TY_I8, 3 | ca(1) | fd(2) | FLAG_REG_ONLY_D, s8, s64, 0); // w13 = 0x80 (-128i8)
+        let ok1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(2), ok1.0, s8, 0x80);
+        b.br(trap);
+        b.place(ok1);
+        b.op(OP_ZEXT, TY_I64, ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s8, 0); // x14 = 128
+        let ok2 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(3), ok2.0, s64_b, 128);
+        b.br(trap);
+        b.place(ok2);
+        b.op(OP_SEXT, TY_I32, ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s8, 0); // w14 = -128i32
+        b.op(OP_ADDI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 128); // w14 = 0
+        let ok3 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(3), ok3.0, s32, 0);
+        b.br(trap);
+        b.place(ok3);
+        b.op(OP_SEXT, TY_I64, ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s8, 0); // x14 = -128i64
+        b.op(OP_ADDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 128); // x14 = 0
+        let ok4 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(3), ok4.0, s64_b, 0);
+        b.br(trap);
+        b.place(ok4);
+        b.op(OP_TRUNC, TY_I16, 3 | ca(1) | fd(2) | FLAG_REG_ONLY_D, s16, s64, 0); // w13 = 0xFE80 (-384i16)
+        b.op(OP_ZEXT, TY_I32, 1 | ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s16, 0); // w14 = 0xFE80
+        b.op(OP_SEXT, TY_I64, 1 | ca(2) | fd(4) | FLAG_REG_ONLY_D, s64_b, s16, 0); // x19 = -384i64
+        b.op(OP_ADDI, TY_I64, ca(4) | fd(4) | FLAG_REG_ONLY_D, s64_b, s64_b, 384); // x19 = 0
+        let ok5 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(4), ok5.0, s64_b, 0);
+        b.br(trap);
+        b.place(ok5);
+        b.op(OP_TRUNC, TY_I32, 3 | ca(1) | fd(2) | FLAG_REG_ONLY_D, s32, s64, 0); // w13 = 0x1234_FE80
+        b.op(OP_ZEXT, TY_I64, 2 | ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s32, 0); // x14 = 0x0000_0000_1234_FE80
+        b.op(OP_LSHRI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 32); // x14 = 0 (upper 32 bits zero!)
+        let ok6 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(3), ok6.0, s64_b, 0);
+        b.br(trap);
+        b.place(ok6);
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32, (-7i32) as u32, 0);
+        b.op(OP_SEXT, TY_I64, 2 | ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s32, 0); // x14 = -7i64
+        b.op(OP_TRUNC, TY_I64, 3 | ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 0); // 0w self-trunc
+        b.op(OP_ADDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 7);
+        let ok7 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(3), ok7.0, s64_b, 0);
+        b.br(trap);
+        b.place(ok7);
+
+        // B. Unary `OP_NEG` / `OP_NOT` + `OP_ANDI` / `OP_ORI` (32-bit & 64-bit, `#0`, low-run, single-bit, & `#5` fallback).
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 42, 0);
+        b.op(OP_NEG, TY_I32, ca(1) | fd(2) | FLAG_REG_ONLY_D, s32_b, s32, 0); // w13 = -42i32
+        b.op(OP_NOT, TY_I32, ca(2) | fd(2) | FLAG_REG_ONLY_D, s32_b, s32_b, 0); // w13 = ~(-42) = 41
+        b.op(OP_ORI, TY_I32, ca(2) | fd(2) | FLAG_REG_ONLY_D, s32_b, s32_b, 0x8000); // w13 = 0x8029
+        b.op(OP_ANDI, TY_I32, ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s32_b, 0x8000); // w14 = 0x8000
+        b.op(OP_LSHRI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 15); // w14 = 1
+        let ok8 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(3), ok8.0, s32, 1);
+        b.br(trap);
+        b.place(ok8);
+        b.op(OP_ANDI, TY_I32, ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s32_b, 0xFF); // w14 = 0x29 = 41
+        b.op(OP_ORI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 0); // 0w no-op
+        b.op(OP_ANDI, TY_I32, ca(3) | fd(4) | FLAG_REG_ONLY_D, s32_b, s32, 5); // non-bitmask #5 -> stencil! 41 & 5 = 1
+        let ok9 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(4), ok9.0, s32_b, 1);
+        b.br(trap);
+        b.place(ok9);
+        b.op(OP_ANDI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 0); // mov w14, wzr -> 0
+        let ok10 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(3), ok10.0, s32, 0);
+        b.br(trap);
+        b.place(ok10);
+
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, 100, 0);
+        b.op(OP_NEG, TY_I64, ca(1) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64, 0); // x13 = -100
+        b.op(OP_NOT, TY_I64, ca(2) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64_b, 0); // x13 = 99
+        b.op(OP_ORI, TY_I64, ca(2) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64_b, 0x8000); // 0x8063
+        b.op(OP_ANDI, TY_I64, ca(2) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64_b, 0x7F); // 99
+        let ok11 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(2), ok11.0, s64_b, 99);
+        b.br(trap);
+        b.place(ok11);
+
+        // C. 2-word direct-reg `OP_ICMP_EQ..=OP_ICMP_SLE` (`sub=0` reg-reg & `sub=1` `#imm12`, signed & unsigned, T & F).
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, (-5i64) as u32, ((-5i64) >> 32) as u32); // x12 = -5
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, 3, 0); // x13 = 3
+        let check_icmp = |b: &mut FuncBuilder<'_>, code: u8, ty: u8, flags: u16, a: u32, rhs: u32, want: u32| {
+            b.op(code, ty, flags | fd(4) | FLAG_REG_ONLY_D, sb, a, rhs);
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I8, 1 | ca(4), ok.0, sb, want);
+            b.br(trap);
+            b.place(ok);
+        };
+        check_icmp(&mut b, OP_ICMP_EQ, TY_I64, ca(1) | cb(2), s64, s64_b, 0);
+        check_icmp(&mut b, OP_ICMP_NE, TY_I64, ca(1) | cb(2), s64, s64_b, 1);
+        check_icmp(&mut b, OP_ICMP_ULT, TY_I64, ca(1) | cb(2), s64, s64_b, 0);
+        check_icmp(&mut b, OP_ICMP_ULE, TY_I64, ca(2) | cb(2), s64_b, s64_b, 1);
+        check_icmp(&mut b, OP_ICMP_SLT, TY_I64, ca(1) | cb(2), s64, s64_b, 1);
+        check_icmp(&mut b, OP_ICMP_SLE, TY_I64, ca(1) | cb(2), s64, s64_b, 1);
+        check_icmp(&mut b, OP_ICMP_SLT, TY_I64, 1 | ca(1), s64, 0, 1);
+        check_icmp(&mut b, OP_ICMP_EQ, TY_I64, 1 | ca(2), s64_b, 3, 1);
+        check_icmp(&mut b, OP_ICMP_ULT, TY_I64, 1 | ca(2), s64_b, 4, 1);
+        check_icmp(&mut b, OP_ICMP_ULE, TY_I64, 1 | ca(2), s64_b, 2, 0);
+        check_icmp(&mut b, OP_ICMP_SLE, TY_I64, 1 | ca(2), s64_b, 3, 1);
+
+        // D. 4-word direct-reg checked overflow `OP_ADDOVF_U`/`OP_SUBOVF_U`/`OP_ADDOVF_S`/`OP_SUBOVF_S` (`I32` & `I64`),
+        //    both non-overflow (`flag == 0`) AND overflow (`flag == 1`).
+        let ovf32 = b.slot_bytes(8, 4);
+        let ovf64 = b.slot_bytes(16, 8);
+        let p_ovf32 = b.slot(TY_PTR);
+        let p_ovf64 = b.slot(TY_PTR);
+        b.op(OP_FRAMEADDR, TY_PTR, fd(4) | FLAG_REG_ONLY_D, p_ovf32, ovf32, 0); // x19 = &ovf32
+        b.op(OP_FRAMEADDR, TY_PTR, fd(5) | FLAG_REG_ONLY_D, p_ovf64, ovf64, 0); // x20 = &ovf64
+
+        // D1. 32-bit `OP_ADDOVF_U`: `u32::MAX - 1 + 1 = u32::MAX (ovf=0)`, `u32::MAX + 1 = 0 (ovf=1)`.
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, u32::MAX - 1, 0);
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 1, 0);
+        b.op(OP_ADDOVF_U, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
+        b.op(OP_LOAD, TY_I32, ca(4) | fd(3) | FLAG_REG_ONLY_D, s32, p_ovf32, 0);
+        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
+        let ok_au32_0 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(1), ok_au32_0.0, sb, 0);
+        b.br(trap);
+        b.place(ok_au32_0);
+        // Now `w14 = u32::MAX`, `w13 = 1` -> `u32::MAX + 1` wraps to `0`, `ovf = 1`!
+        b.op(OP_ADDOVF_U, TY_I32, ca(3) | cb(2), ovf32, s32, s32_b);
+        b.op(OP_LOAD, TY_I32, ca(4) | fd(3) | FLAG_REG_ONLY_D, s32, p_ovf32, 0);
+        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
+        let ok_au32_1a = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(3), ok_au32_1a.0, s32, 0);
+        b.br(trap);
+        b.place(ok_au32_1a);
+        let ok_au32_1b = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(1), ok_au32_1b.0, sb, 1);
+        b.br(trap);
+        b.place(ok_au32_1b);
+
+        // D2. 32-bit `OP_SUBOVF_U`: `5 - 3 = 2 (ovf=0)`, `3 - 5 = -2u32 (ovf=1)`.
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 5, 0);
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 3, 0);
+        b.op(OP_SUBOVF_U, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
+        b.op(OP_LOAD, TY_I32, ca(4) | fd(3) | FLAG_REG_ONLY_D, s32, p_ovf32, 0);
+        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
+        let ok_su32_0 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I32, 1 | ca(3), ok_su32_0.0, s32, 2);
+        b.br(trap);
+        b.place(ok_su32_0);
+        let ok_su32_0f = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(1), ok_su32_0f.0, sb, 0);
+        b.br(trap);
+        b.place(ok_su32_0f);
+        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 3, 0);
+        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 5, 0);
+        b.op(OP_SUBOVF_U, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
+        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
+        let ok_su32_1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(1), ok_su32_1.0, sb, 1);
+        b.br(trap);
+        b.place(ok_su32_1);
+
+        // D3. 64-bit `OP_ADDOVF_S` & `OP_SUBOVF_S`: `i64::MAX + 1 (ovf=1)`, `i64::MIN - 1 (ovf=1)`, `10 + (-3) = 7 (ovf=0)`.
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, i64::MAX as u32, (i64::MAX >> 32) as u32);
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, 1, 0);
+        b.op(OP_ADDOVF_S, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b);
+        b.op(OP_LOAD, TY_I8, ca(5) | fd(3) | FLAG_REG_ONLY_D, sb, p_ovf64, 8);
+        let ok_as64_1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(3), ok_as64_1.0, sb, 1);
+        b.br(trap);
+        b.place(ok_as64_1);
+        b.op(OP_LOAD, TY_I64, ca(5) | fd(1) | FLAG_REG_ONLY_D, s64, p_ovf64, 0); // x12 = i64::MIN
+        b.op(OP_SUBOVF_S, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b); // i64::MIN - 1 -> ovf=1
+        b.op(OP_LOAD, TY_I8, ca(5) | fd(3) | FLAG_REG_ONLY_D, sb, p_ovf64, 8);
+        let ok_ss64_1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(3), ok_ss64_1.0, sb, 1);
+        b.br(trap);
+        b.place(ok_ss64_1);
+        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, 10, 0);
+        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, (-3i64) as u32, ((-3i64) >> 32) as u32);
+        b.op(OP_ADDOVF_S, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b); // 7, ovf=0
+        b.op(OP_LOAD, TY_I64, ca(5) | fd(3) | FLAG_REG_ONLY_D, s64, p_ovf64, 0);
+        b.op(OP_LOAD, TY_I8, ca(5) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf64, 8);
+        let ok_as64_0a = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1 | ca(3), ok_as64_0a.0, s64, 7);
+        b.br(trap);
+        b.place(ok_as64_0a);
+        let ok_as64_0b = b.new_block();
+        b.op(OP_JMP_EQ, TY_I8, 1 | ca(1), ok_as64_0b.0, sb, 0);
+        b.br(trap);
+        b.place(ok_as64_0b);
+
+        // E. Guard: `OP_CONST | FLAG_DEAD_D` immediately before direct-reg `OP_ADDOVF_U` MUST keep its store!
+        let g_keep = b.konst_new(TY_I64, 999);
+        b.op(OP_CONST, TY_I64, FLAG_DEAD_D, g_keep, 55, 0);
+        b.op(OP_ADDOVF_U, TY_I64, ca(3) | cb(2), ovf64, g_keep, s64_b);
+        let g_rd = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, g_rd, g_keep, 0);
+        let ok_gk = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_gk.0, g_rd, 55);
+        b.br(trap);
+        b.place(ok_gk);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 2, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[main_start].flags = 5;
+        m.ops.as_mut_slice()[main_start].a += 16;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "direct_w26_whole").expect("direct_w26_whole compiles");
+    assert!(codesign_ok(&path), "direct_w26_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "direct_w26_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/direct_w26_strip"), format!("{c}/direct_w26_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "direct_w26_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "direct_w26_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "direct_w26_strip: ok={ok} out={out:?}");
+}

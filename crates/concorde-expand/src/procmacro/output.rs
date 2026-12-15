@@ -7,23 +7,74 @@ use super::*;
 use crate::driver::Expander;
 use crate::tok::*;
 
+/// Writes the text of a literal (rustc's `literal_to_string`) into `out` without intermediate allocations.
+fn write_lit_text(out: &mut String, kind: u8, hashes: u8, sym: &str, suffix: Option<&str>) {
+    let push_hashes = |s: &mut String, n: u8| {
+        for _ in 0..n {
+            s.push('#');
+        }
+    };
+    match kind {
+        0 => {
+            out.push_str("b'");
+            out.push_str(sym);
+            out.push('\'');
+        }
+        1 => {
+            out.push('\'');
+            out.push_str(sym);
+            out.push('\'');
+        }
+        4 => {
+            out.push('"');
+            out.push_str(sym);
+            out.push('"');
+        }
+        5 => {
+            out.push('r');
+            push_hashes(out, hashes);
+            out.push('"');
+            out.push_str(sym);
+            out.push('"');
+            push_hashes(out, hashes);
+        }
+        6 => {
+            out.push_str("b\"");
+            out.push_str(sym);
+            out.push('"');
+        }
+        7 => {
+            out.push_str("br");
+            push_hashes(out, hashes);
+            out.push('"');
+            out.push_str(sym);
+            out.push('"');
+            push_hashes(out, hashes);
+        }
+        8 => {
+            out.push_str("c\"");
+            out.push_str(sym);
+            out.push('"');
+        }
+        9 => {
+            out.push_str("cr");
+            push_hashes(out, hashes);
+            out.push('"');
+            out.push_str(sym);
+            out.push('"');
+            push_hashes(out, hashes);
+        }
+        _ => out.push_str(sym),
+    }
+    if let Some(x) = suffix {
+        out.push_str(x);
+    }
+}
+
 /// The text of a literal (rustc's `literal_to_string`).
 pub fn lit_text(kind: u8, hashes: u8, sym: &str, suffix: Option<&str>) -> String {
-    let h = "#".repeat(hashes as usize);
-    let mut s = match kind {
-        0 => format!("b'{sym}'"),
-        1 => format!("'{sym}'"),
-        4 => format!("\"{sym}\""),
-        5 => format!("r{h}\"{sym}\"{h}"),
-        6 => format!("b\"{sym}\""),
-        7 => format!("br{h}\"{sym}\"{h}"),
-        8 => format!("c\"{sym}\""),
-        9 => format!("cr{h}\"{sym}\"{h}"),
-        _ => sym.to_string(),
-    };
-    if let Some(x) = suffix {
-        s.push_str(x);
-    }
+    let mut s = String::with_capacity(sym.len() + 4 + (hashes as usize) * 2 + suffix.map_or(0, str::len));
+    write_lit_text(&mut s, kind, hashes, sym, suffix);
     s
 }
 
@@ -49,23 +100,38 @@ impl Expander {
     /// spacing after them, else new text (followed by a space when the token is `Alone`), so the spacing a later macro
     /// sees is the one this macro gave (a macro that collects its input again makes every token `Alone`, as in rustc),
     /// whose place in the sources is recorded as the span's (`ext_site`: a panic's `Location`, `line!`).
-    fn pm_text(&mut self, s: PmSpan, text: &str, spacing: u8) -> (u32, u32) {
+    #[inline]
+    fn pm_text(&mut self, s: PmSpan, text: &str, spacing: u8, last_ext: &mut (u32, Option<PmSpan>)) -> (u32, u32) {
+        let bytes = text.as_bytes();
         let fits = s.lo <= s.hi
-            && (s.hi - s.lo) as usize == text.len()
+            && (s.hi - s.lo) as usize == bytes.len()
             && (if s.lo >= EXT_BASE {
                 ((s.hi - EXT_BASE) as usize) <= self.src.ext.len()
             } else {
                 (s.hi as usize) <= self.src.base.len()
             });
-        if fits && self.src.text(s.lo, s.hi) == text.as_bytes() && self.spacing_after(s.lo, s.hi) == spacing {
+        if fits && self.src.text(s.lo, s.hi) == bytes && self.spacing_after(s.lo, s.hi) == spacing {
             return (s.lo, s.hi);
         }
-        let (lo, hi) = self.src.add(text.as_bytes());
+        let lo = (EXT_BASE as usize + self.src.ext.len()) as u32;
+        let hi = lo + bytes.len() as u32;
+        self.src.ext.extend_from_slice(bytes);
         if spacing == spacing::ALONE {
-            self.src.add(b" ");
+            self.src.ext.push(b' ');
         }
         if let Some(pm) = self.pm.as_mut() {
-            let sp = if s.lo >= EXT_BASE { pm.ext_span(s.lo).map(|x| PmSpan { ctx: s.ctx, ..x }) } else { Some(s) };
+            let sp = if s.lo >= EXT_BASE {
+                let base_sp = if last_ext.0 == s.lo {
+                    last_ext.1
+                } else {
+                    let resolved = pm.ext_span(s.lo);
+                    *last_ext = (s.lo, resolved);
+                    resolved
+                };
+                base_sp.map(|x| PmSpan { ctx: s.ctx, ..x })
+            } else {
+                Some(s)
+            };
             if let Some(sp) = sp.filter(|x| x.file != NO_FILE) {
                 pm.ext_pos.push((lo, hi, sp));
             }
@@ -76,26 +142,38 @@ impl Expander {
     /// Appends a macro's output `toks` for a call in crate `krate`; returns the first and end token.
     pub(crate) fn pm_append(&mut self, toks: &[PmTok], krate: u16) -> Result<(usize, usize), String> {
         let start = self.toks.len();
-        let mut open: Vec<(u8, bool)> = vec![];
+        self.toks.reserve(toks.len());
+        self.src.ext.reserve(toks.len().saturating_mul(4));
+        let mut open: Vec<(u8, bool)> = Vec::with_capacity(16);
+        let mut scratch = String::with_capacity(64);
+        let mut last_ext: (u32, Option<PmSpan>) = (u32::MAX, None);
         for (j, t) in toks.iter().enumerate() {
             let ctx = t.span.ctx;
             let next_op = toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);
             match t.tag {
                 tag::IDENT => {
                     if t.text == "$crate" {
-                        let (lo, hi) = self.pm_text(t.span, "$crate", t.spacing);
+                        let (lo, hi) = self.pm_text(t.span, "$crate", t.spacing, &mut last_ext);
                         self.toks.push(kind::IDENT, 0, lo, hi, DOLLAR_CRATE, ctx);
                     } else {
                         let aux = self.syms.intern(&mut self.src, t.text.as_bytes());
-                        let text = if t.raw { format!("r#{}", t.text) } else { t.text.clone() };
-                        let (lo, hi) = self.pm_text(t.span, &text, t.spacing);
+                        let (lo, hi) = if t.raw {
+                            scratch.clear();
+                            scratch.push_str("r#");
+                            scratch.push_str(&t.text);
+                            self.pm_text(t.span, &scratch, t.spacing, &mut last_ext)
+                        } else {
+                            self.pm_text(t.span, &t.text, t.spacing, &mut last_ext)
+                        };
                         self.toks.push(kind::IDENT, if t.raw { F_RAW } else { 0 }, lo, hi, aux, ctx);
                     }
                 }
                 tag::LIFETIME => {
                     let aux = self.syms.intern(&mut self.src, t.text.as_bytes());
-                    let text = if t.raw { format!("'r#{}", t.text) } else { format!("'{}", t.text) };
-                    let (lo, hi) = self.pm_text(t.span, &text, t.spacing);
+                    scratch.clear();
+                    scratch.push_str(if t.raw { "'r#" } else { "'" });
+                    scratch.push_str(&t.text);
+                    let (lo, hi) = self.pm_text(t.span, &scratch, t.spacing, &mut last_ext);
                     self.toks.push(kind::LIFETIME, if t.raw { F_RAW } else { 0 }, lo, hi, aux, ctx);
                 }
                 tag::LIT => {
@@ -105,12 +183,13 @@ impl Expander {
                         self.toks.push(kind::PUNCT, 0, lo, hi, b'-' as u32, ctx);
                         sym = &sym[1..];
                     }
-                    let text = lit_text(t.kind, t.hashes, sym, t.suffix.as_deref());
+                    scratch.clear();
+                    write_lit_text(&mut scratch, t.kind, t.hashes, sym, t.suffix.as_deref());
                     let aux = match &t.suffix {
                         Some(x) => self.syms.intern(&mut self.src, x.as_bytes()),
                         None => NO_SYM,
                     };
-                    let (lo, hi) = self.pm_text(t.span, &text, t.spacing);
+                    let (lo, hi) = self.pm_text(t.span, &scratch, t.spacing, &mut last_ext);
                     self.toks.push(tok_kind(t.kind), 0, lo, hi, aux, ctx);
                 }
                 tag::OP => {
@@ -126,7 +205,8 @@ impl Expander {
                         } else {
                             t.span
                         };
-                        let (lo, hi) = self.pm_text(sp, s, if last { t.spacing } else { spacing::JOINT });
+                        let (lo, hi) =
+                            self.pm_text(sp, s, if last { t.spacing } else { spacing::JOINT }, &mut last_ext);
                         self.toks.push(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
                     }
                 }
@@ -137,8 +217,11 @@ impl Expander {
                         delim::BRACE => (kind::OPEN_BRACE, "{", false),
                         _ => (kind::OPEN_PAREN, "(", true),
                     };
-                    let (lo, hi) =
-                        if invis { self.src.add(b"(") } else { self.pm_text(t.span, text, spacing::JOINT_HIDDEN) };
+                    let (lo, hi) = if invis {
+                        self.src.add(b"(")
+                    } else {
+                        self.pm_text(t.span, text, spacing::JOINT_HIDDEN, &mut last_ext)
+                    };
                     self.toks.push(k, if invis { F_INVIS } else { 0 }, lo, hi, text.as_bytes()[0] as u32, ctx);
                     open.push((k, invis));
                 }
@@ -149,18 +232,36 @@ impl Expander {
                         kind::OPEN_BRACKET => (kind::CLOSE_BRACKET, "]"),
                         _ => (kind::CLOSE_BRACE, "}"),
                     };
-                    let (lo, hi) =
-                        if invis { self.src.add(b")") } else { self.pm_text(t.span, text, spacing::JOINT_HIDDEN) };
+                    let (lo, hi) = if invis {
+                        self.src.add(b")")
+                    } else {
+                        self.pm_text(t.span, text, spacing::JOINT_HIDDEN, &mut last_ext)
+                    };
                     self.toks.push(ck, if invis { F_INVIS } else { 0 }, lo, hi, text.as_bytes()[0] as u32, ctx);
                 }
                 _ => {
-                    let text = match (t.block, t.raw) {
-                        (false, false) => format!("///{}", t.text),
-                        (false, true) => format!("//!{}", t.text),
-                        (true, false) => format!("/**{}*/", t.text),
-                        (true, true) => format!("/*!{}*/", t.text),
-                    };
-                    let (lo, hi) = self.pm_text(t.span, &text, t.spacing);
+                    scratch.clear();
+                    match (t.block, t.raw) {
+                        (false, false) => {
+                            scratch.push_str("///");
+                            scratch.push_str(&t.text);
+                        }
+                        (false, true) => {
+                            scratch.push_str("//!");
+                            scratch.push_str(&t.text);
+                        }
+                        (true, false) => {
+                            scratch.push_str("/**");
+                            scratch.push_str(&t.text);
+                            scratch.push_str("*/");
+                        }
+                        (true, true) => {
+                            scratch.push_str("/*!");
+                            scratch.push_str(&t.text);
+                            scratch.push_str("*/");
+                        }
+                    }
+                    let (lo, hi) = self.pm_text(t.span, &scratch, t.spacing, &mut last_ext);
                     let mut fl = 0;
                     if t.raw {
                         fl |= concorde_lex::TokenFlags::DOC_INNER;

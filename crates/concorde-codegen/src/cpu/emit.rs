@@ -1,7 +1,8 @@
 //! Rust twin of `cg_emit.metal`: copy the stencil of one op to its words and patch the holes.
 
 use super::tables::{
-    NO_DIRECT, NO_STENCIL, Tables, const_plan, const_value, direct_reg_jmp_bcond, direct_reg_word0, direct_reg_words,
+    NO_DIRECT, NO_STENCIL, Tables, const_plan, const_value, direct_reg_icmp_cset, direct_reg_jmp_bcond,
+    direct_reg_ovf_cset, direct_reg_word0, direct_reg_words,
 };
 use crate::ir::Op;
 use crate::opcodes::*;
@@ -247,6 +248,9 @@ pub fn emit_op_id(
         if drw != NO_DIRECT {
             if drw == 1 {
                 out[0] = direct_reg_word0(op);
+            } else if drw == 2 {
+                out[0] = direct_reg_word0(op);
+                out[1] = direct_reg_icmp_cset(op);
             } else if drw == 3 {
                 let v = x.src_value(S_BLOCK_D as u32, op, pc0).unwrap_or_else(|| {
                     bad_id = true;
@@ -255,6 +259,12 @@ pub fn emit_op_id(
                 out[0] = direct_reg_word0(op);
                 out[1] = direct_reg_jmp_bcond(op.code);
                 out[2] = patch_word(0x1400_0000, K_B26 as u32, v, pc0 + 8, &mut bad);
+            } else if drw == 4 {
+                let s = op.ty as u32;
+                out[0] = direct_reg_word0(op);
+                out[1] = direct_reg_ovf_cset(op.code);
+                out[2] = 0x3900_03E0 | (s << 30) | ((op.d >> s) << 10);
+                out[3] = 0x3900_03E3 | ((op.d + (1u32 << s)) << 10);
             }
             return OpStatus { no_stencil: false, bad, bad_id };
         }

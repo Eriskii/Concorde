@@ -176,11 +176,20 @@ kernel void cg_emit(
         if (drw != NO_DIRECT) {
             if (drw == 1u) {
                 out[0] = direct_reg_word0(op);
+            } else if (drw == 2u) {
+                out[0] = direct_reg_word0(op);
+                out[1] = direct_reg_icmp_cset(op);
             } else if (drw == 3u) {
                 ulong v = first_addr(op.d, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
                 out[0] = direct_reg_word0(op);
                 out[1] = direct_reg_jmp_bcond(op.code);
                 out[2] = patch_word(0x14000000u, K_B26, v, pc0 + 8ul, bad);
+            } else if (drw == 4u) {
+                uint s = uint(op.ty);
+                out[0] = direct_reg_word0(op);
+                out[1] = direct_reg_ovf_cset(op.code);
+                out[2] = 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u);
+                out[3] = 0x390003E3u | ((op.d + (1u << s)) << 10u);
             }
         } else {
             bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u

@@ -12,17 +12,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
 #[derive(Clone, Copy)]
-pub(super) struct SyncSlotPtr<T>(*mut T);
+pub(crate) struct SyncSlotPtr<T>(*mut T);
 // SAFETY: each worker writes strictly disjoint indices of the backing allocation.
 unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
 impl<T> SyncSlotPtr<T> {
     #[inline]
-    pub(super) fn new(ptr: *mut T) -> Self {
+    pub(crate) fn new(ptr: *mut T) -> Self {
         Self(ptr)
     }
 
     #[inline]
-    pub(super) unsafe fn write(&self, i: usize, v: T) {
+    pub(crate) unsafe fn write(&self, i: usize, v: T) {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { *self.0.add(i) = v };
     }

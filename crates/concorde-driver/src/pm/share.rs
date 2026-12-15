@@ -110,6 +110,21 @@ fn world(graph: &Graph, pms: &[usize], host: &Graph, root: Manifest, dir: &Path)
     Ok(World { libs, host_root, pms: served, stubs, program, user: map(&graph.user) })
 }
 
+/// Per library index `i` in `0..host_root`, whether crate `i` belongs solely to the proc-macro host (not transitively
+/// linked by `program`). Host-only crates lower with `overflow_checks = false, optimize = true` while preserving
+/// `prior::Settings` and `OnPrior` reuse for `std` and all shared crates via `Key::inh` isolation.
+fn host_only_mask(host_root: usize, program: &[usize], libs: &[(Manifest, Vec<(String, usize)>)]) -> Vec<bool> {
+    let mut prog_reach = vec![false; libs.len()];
+    let mut stack: Vec<usize> = program.to_vec();
+    while let Some(c) = stack.pop() {
+        if c >= libs.len() || std::mem::replace(&mut prog_reach[c], true) {
+            continue;
+        }
+        stack.extend(libs[c].1.iter().map(|d| d.1));
+    }
+    (0..host_root).map(|i| !prog_reach[i]).collect()
+}
+
 /// Builds the program `cfg` names and the macro host of its proc-macro crates `pms` (`used`) in one world; `None` when
 /// the world cannot be shared (the caller builds the two worlds). Returns the user crate's source files.
 pub fn build(
@@ -162,7 +177,14 @@ pub fn build(
         PmSetup { host: Arc::new(Mutex::new(host)), crates: w.stubs.iter().map(|&(s, _)| (s, vec![])).collect() };
     let libs: Vec<(&Manifest, Vec<(String, usize)>)> = w.libs.iter().map(|(m, d)| (m, d.clone())).collect();
     let Crates { abs, shown, name, strip, .. } = cr;
-    let program = Crates { abs, shown, name, strip, libs: w.program.iter().map(|&i| (i, &w.libs[i].0)).collect() };
+    let program = Crates {
+        abs,
+        shown,
+        name,
+        strip,
+        libs: w.program.iter().map(|&i| (i, &w.libs[i].0)).collect(),
+        host_only_libs: vec![],
+    };
     let mut opts = front_options(cfg, &program, user_src, &libs, w.user.clone());
     // The host's crates: `proc_macro` and its dependency, the proc-macro crates (which get their macro lists).
     opts.proc_macro = true;
@@ -173,12 +195,14 @@ pub fn build(
 
     opts.share =
         Some(concorde_front::run::ShareOpts { host_root: w.host_root, stubs: w.stubs.clone(), own_bodies_only: true });
+    let host_only_libs = if pm_debug_enabled() { vec![] } else { host_only_mask(w.host_root, &w.program, &w.libs) };
     let host_cr = Crates {
         abs: root.clone(),
         shown: host_cfg.file.clone(),
         name: host_name,
         strip: program.strip.clone(),
         libs: (0..w.host_root).map(|i| (i, &w.libs[i].0)).collect(),
+        host_only_libs,
     };
     sc.stage("proc-macro host: its sources and graph (one world with this build)", ms(t));
     let t = Instant::now();
@@ -504,4 +528,30 @@ pub(crate) fn take_into(
     let k = st.sig_consts.len();
     sc.notes.push(format!("from the macro host: {n} typed bodies, {k} signature consts ({})", st.note));
     Ok(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_only_mask_excludes_program_and_transitive_shared_deps() {
+        // 0: unicode_ident (shared dep of both syn and program's shared_util)
+        // 1: shared_util (linked by both host and program, depends on 0)
+        // 2: syn (host-only, depends on 0)
+        // 3: logos_derive (host-only, depends on 2)
+        // 4: host_root
+        // 5: program_only (depends on 1)
+        let m = |name: &str| Manifest { name: name.into(), ..Default::default() };
+        let libs = vec![
+            (m("unicode_ident"), vec![]),
+            (m("shared_util"), vec![("unicode_ident".into(), 0)]),
+            (m("syn"), vec![("unicode_ident".into(), 0)]),
+            (m("logos_derive"), vec![("syn".into(), 2)]),
+            (m("concorde_pm_host"), vec![("logos_derive".into(), 3), ("shared_util".into(), 1)]),
+            (m("program_only"), vec![("shared_util".into(), 1)]),
+        ];
+        // Even if `program` only directly lists `[5]`, transitive dep closure catches `1` and `0`.
+        assert_eq!(host_only_mask(4, &[5], &libs), vec![false, false, true, true]);
+    }
 }

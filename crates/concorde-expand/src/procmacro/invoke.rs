@@ -99,11 +99,18 @@ impl Expander {
         false
     }
 
-    /// Borrows the proc-macro declaration behind stub macro `m` without allocating or cloning.
+    /// Borrows the proc-macro declaration behind stub macro `m` in O(1) without allocating or cloning.
+    #[inline]
     pub(crate) fn pm_decl_ref(&self, m: u32) -> Option<&PmDecl> {
         let pm = self.pm.as_ref()?;
         let info = self.macros.get(m as usize)?;
+        if info.crate_id < pm.stub_min || info.crate_id > pm.stub_max {
+            return None;
+        }
         let decls = pm.crates.get(&info.crate_id)?;
+        if let Some(&idx) = pm.decl_idx.get(&(info.crate_id, info.name)) {
+            return decls.get(idx);
+        }
         let name = self.syms.text(&self.src, info.name);
         decls.iter().find(|d| d.name.as_bytes() == name)
     }
@@ -495,15 +502,20 @@ impl Expander {
         };
         let prepped: Vec<Option<PrepItem>> = if batch.len() >= 16 {
             const BLOCK: usize = 8;
-            let n_blocks = batch.len().div_ceil(BLOCK);
-            let slots: Vec<std::sync::Mutex<Vec<Option<PrepItem>>>> =
-                (0..n_blocks).map(|_| Default::default()).collect();
-            this.par_each(n_blocks, batch.len() * 4, |b| {
+            let n = batch.len();
+            let mut out: Vec<Option<PrepItem>> = (0..n).map(|_| None).collect();
+            let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(out.as_mut_ptr());
+            let n_blocks = n.div_ceil(BLOCK);
+            this.par_each(n_blocks, n * 4, |b| {
                 let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(batch.len());
-                *slots[b].lock().unwrap() = batch[lo..hi].iter().map(prep_one).collect();
+                let hi = (lo + BLOCK).min(n);
+                for idx in lo..hi {
+                    let v = prep_one(&batch[idx]);
+                    // SAFETY: block `b` exclusively owns `lo..hi` in `out`.
+                    unsafe { slot_ptr.write(idx, v) };
+                }
             });
-            slots.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+            out
         } else {
             batch.iter().map(prep_one).collect()
         };

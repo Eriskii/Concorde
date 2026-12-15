@@ -2998,4 +2998,55 @@ mod tests {
         assert_eq!(n, 7);
         assert_eq!(clobbered_idx[5].code, OP_STORE);
     }
+
+    #[test]
+    fn peephole_sroa_two_word_copy_promotes_pairs_and_poisons_subword_overlaps() {
+        let mut sc = Scratch::default();
+        let mut blocks = vec![];
+
+        // 1. 16-byte `(u64, u64)` / `&[u8]` SROA: `2 x OP_COPY(TY_I64)` from `(16, 24)` -> `(32, 40)` copy-propagates,
+        //    DCEs BOTH dead 8-byte copy ops completely, and promotes the remaining leaf to frameless (`flags == 4`)!
+        let mut pair64 = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            op(OP_COPY, TY_I64, 32, 16, 0),
+            op(OP_COPY, TY_I64, 40, 24, 0),
+            op(OP_ADD, TY_I64, 48, 32, 40),
+            op(OP_RETI, TY_I64, 0, 48, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut pair64, &mut blocks, 0, false, true);
+        assert_eq!(n, 5, "dead 2-word SROA OP_COPY pair must copy-prop and DCE completely");
+        assert_eq!((pair64[3].code, pair64[3].a, pair64[3].b), (OP_ADD, 16, 24));
+        assert_eq!(pair64[0].flags, 4, "SROA 2-word pair leaf must promote to 0-word frameless prologue");
+
+        // 2a. `(u32, u32)` / `Option<u32>` 8-byte copy BEFORE 4-byte subword accesses at `+0` and `+4`:
+        //     `poison_range` MUST walk back across `0xFE` so BOTH `[16..24)` AND `[24..32)` are poisoned (no REG_ONLY_D)!
+        let mut subword_after = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
+            op(OP_COPY, TY_I64, 24, 16, 0),   // 8-byte write to [24..32) BEFORE 4-byte reads at 24 and 28!
+            op(OP_ADD, TY_I32, 32, 24, 28),   // 4-byte reads at 24 (+0) and 28 (+4)
+            op(OP_RETI, TY_I32, 0, 32, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut subword_after, &mut blocks, 0, false, true);
+        assert_eq!(n, 5, "mixed 8B/4B overlap must NOT copy-prop or DCE the 8-byte copy");
+        assert_eq!(subword_after[2].flags & FLAG_REG_ONLY_D, 0, "8B copy overlapping +4 read must NEVER be REG_ONLY_D");
+        assert_eq!(subword_after[0].flags, 0, "subword-overlapping 8B copy must stay framed");
+
+        // 2b. Reverse order: 4-byte writes at `+0` (16) and `+4` (20) BEFORE 8-byte copy from 16 -> 24:
+        //     `poison_range` MUST poison BOTH 16 and 20 so NEITHER 4-byte write gets REG_ONLY_D!
+        let mut subword_before = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            Op { code: OP_PARAM, ty: TY_I32, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I32, flags: 1, d: 20, a: 0, b: 0 },
+            op(OP_COPY, TY_I64, 24, 16, 0),   // 8-byte read of [16..24) AFTER 4-byte writes at 16 and 20!
+            op(OP_RETI, TY_I64, 0, 24, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut subword_before, &mut blocks, 0, false, true);
+        assert_eq!(n, 5);
+        assert_eq!(subword_before[1].flags & FLAG_REG_ONLY_D, 0, "4B write at +0 overlapping 8B copy must not be REG_ONLY_D");
+        assert_eq!(subword_before[2].flags & FLAG_REG_ONLY_D, 0, "4B write at +4 overlapping 8B copy must not be REG_ONLY_D");
+        assert_eq!(subword_before[0].flags, 0);
+    }
 }

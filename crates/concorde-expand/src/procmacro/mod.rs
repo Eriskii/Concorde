@@ -204,6 +204,12 @@ pub struct ProcMacros {
     pub host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
     /// Expander crate id of a stub crate -> its macros.
     pub crates: FxMap<u16, Vec<PmDecl>>,
+    /// Inclusive crate-id bounds of stub crates (`stub_min > stub_max` when empty) for 1-compare rejection of non-stub
+    /// crates (`core`/`alloc`/`std`) in `pm_decl_ref` / `pm_is`.
+    pub(crate) stub_min: u16,
+    pub(crate) stub_max: u16,
+    /// O(1) lookup `(stub_crate_id, interned_name_sym) -> index in crates[&stub_crate_id]`.
+    pub(crate) decl_idx: FxMap<(u16, u32), usize>,
     /// Symbols of the attribute macros' and the derives' names (a quick test before resolving a path).
     pub attr_names: FxSet<u32>,
     pub derive_names: FxSet<u32>,
@@ -256,11 +262,16 @@ impl crate::driver::Expander {
     ) {
         let mut attr_names = FxSet::default();
         let mut derive_names = FxSet::default();
+        let mut decl_idx = FxMap::default();
+        let (mut stub_min, mut stub_max) = (u16::MAX, 0u16);
         let mut ids: Vec<u16> = crates.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            for d in &crates[&id] {
+            stub_min = stub_min.min(id);
+            stub_max = stub_max.max(id);
+            for (idx, d) in crates[&id].iter().enumerate() {
                 let s = self.syms.intern(&mut self.src, d.name.as_bytes());
+                decl_idx.entry((id, s)).or_insert(idx);
                 match d.kind {
                     ATTR => attr_names.insert(s),
                     DERIVE => derive_names.insert(s),
@@ -271,6 +282,9 @@ impl crate::driver::Expander {
         self.pm = Some(Box::new(ProcMacros {
             host,
             crates,
+            stub_min,
+            stub_max,
+            decl_idx,
             attr_names,
             derive_names,
             body_targets: Default::default(),
@@ -307,9 +321,12 @@ impl crate::driver::Expander {
         }
         for (stub, decls) in stubs {
             let root = self.crates.get(stub as usize).ok_or("proc macros: stub crate not loaded")?.root;
-            for d in &decls {
+            for (idx, d) in decls.iter().enumerate() {
                 let s = self.syms.intern(&mut self.src, d.name.as_bytes());
                 let pm = self.pm.as_mut().unwrap();
+                pm.stub_min = pm.stub_min.min(stub);
+                pm.stub_max = pm.stub_max.max(stub);
+                pm.decl_idx.entry((stub, s)).or_insert(idx);
                 match d.kind {
                     ATTR => pm.attr_names.insert(s),
                     DERIVE => pm.derive_names.insert(s),

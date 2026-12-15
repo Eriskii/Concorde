@@ -13,8 +13,162 @@ pub(crate) struct Services<'a> {
     pub node: u32,
 }
 
+/// Fast zero-lexer-allocation ASCII scanner for `TokenStream::from_str` (`Services::lex`), returning `None` to fall
+/// back to `CpuLexer::lex_blocking` on any non-ASCII byte, comment, lifetime/char, raw string/ident, escape, hex/octal/
+/// binary/float literal, or unusual character. Output is 100% identical to `lex_toks_slow`.
+fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, String>> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out: Vec<PmTok> = Vec::with_capacity((n / 3).max(4));
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut prev_hi = usize::MAX;
+    while i < n {
+        let c = b[i];
+        // ASCII whitespace (`concorde_lex::cpu::cls`: `b' ' | 9..=13`).
+        if c == b' ' || (9..=13).contains(&c) {
+            i += 1;
+            continue;
+        }
+        let tok_lo = i;
+        let tok = if c.is_ascii_alphabetic() || c == b'_' {
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let s = &text[tok_lo..i];
+            if i < n
+                && matches!(b[i], b'"' | b'\'' | b'#')
+                && matches!(s, "r" | "b" | "c" | "br" | "cr" | "k")
+            {
+                return None;
+            }
+            if i < n && b[i] >= 0x80 {
+                return None;
+            }
+            PmTok { tag: tag::IDENT, text: s.to_owned(), span, ..Default::default() }
+        } else if c.is_ascii_digit() {
+            if c == b'0' && i + 1 < n && matches!(b[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                return None;
+            }
+            i += 1;
+            while i < n && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            if i < n && (b[i] == b'.' || b[i] == b'e' || b[i] == b'E' || b[i] >= 0x80) {
+                return None;
+            }
+            let num_end = i;
+            let suffix = if i < n && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                let suf_lo = i;
+                i += 1;
+                while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if i < n && b[i] >= 0x80 {
+                    return None;
+                }
+                Some(text[suf_lo..i].to_owned())
+            } else {
+                None
+            };
+            PmTok {
+                tag: tag::LIT,
+                kind: 2,
+                hashes: 0,
+                text: text[tok_lo..num_end].to_owned(),
+                suffix,
+                span,
+                ..Default::default()
+            }
+        } else if c == b'"' {
+            i += 1;
+            while i < n && b[i] != b'"' {
+                if b[i] == b'\\' || b[i] == b'\r' || b[i] >= 0x80 {
+                    return None;
+                }
+                i += 1;
+            }
+            if i >= n {
+                return None;
+            }
+            let str_end = i;
+            i += 1;
+            if i < n && (b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] >= 0x80) {
+                return None;
+            }
+            PmTok {
+                tag: tag::LIT,
+                kind: 4,
+                hashes: 0,
+                text: text[tok_lo + 1..str_end].to_owned(),
+                span,
+                ..Default::default()
+            }
+        } else if matches!(c, b'(' | b'[' | b'{') {
+            i += 1;
+            depth += 1;
+            let d = match c {
+                b'(' => delim::PAREN,
+                b'[' => delim::BRACKET,
+                _ => delim::BRACE,
+            };
+            PmTok { tag: tag::OPEN, kind: d, span, ..Default::default() }
+        } else if matches!(c, b')' | b']' | b'}') {
+            i += 1;
+            depth -= 1;
+            if depth < 0 {
+                return Some(Err(format!("unexpected closing delimiter: `{}`", &text[tok_lo..i])));
+            }
+            PmTok { tag: tag::CLOSE, span, ..Default::default() }
+        } else if c == b'/' {
+            if i + 1 < n && matches!(b[i + 1], b'/' | b'*') {
+                return None;
+            }
+            i += 1;
+            PmTok { tag: tag::OP, text: "/".to_owned(), span, ..Default::default() }
+        } else if matches!(
+            c,
+            b';' | b',' | b'.' | b'@' | b'#' | b'~' | b'?' | b':' | b'$' | b'=' | b'!' | b'<' | b'>' | b'-' | b'&'
+                | b'|' | b'+' | b'*' | b'^' | b'%'
+        ) {
+            if c == b'#' && i + 1 < n && matches!(b[i + 1], b'"' | b'#') {
+                return None;
+            }
+            i += 1;
+            PmTok { tag: tag::OP, text: text[tok_lo..i].to_owned(), span, ..Default::default() }
+        } else {
+            return None;
+        };
+        if let Some(prev) = out.last_mut() {
+            prev.spacing = if prev_hi == tok_lo {
+                if tok.tag == tag::OP { spacing::JOINT } else { spacing::JOINT_HIDDEN }
+            } else {
+                spacing::ALONE
+            };
+        }
+        prev_hi = i;
+        out.push(tok);
+    }
+    if let Some(last) = out.last_mut() {
+        last.spacing = spacing::ALONE;
+    }
+    if depth != 0 {
+        return Some(Err("unclosed delimiter".into()));
+    }
+    Some(Ok(out))
+}
+
 /// `text`'s tokens as `PmTok`s (spans `span`), or the lexer's complaint.
 fn lex_toks(ex: &mut Expander, text: &str, span: PmSpan) -> Result<Vec<PmTok>, String> {
+    if let Some(r) = lex_toks_ascii_fast(text, span) {
+        return r;
+    }
+    lex_toks_slow(ex, text, span)
+}
+
+/// Full `CpuLexer` path for `lex_toks` (handles non-ASCII, comments, raw strings/idents, lifetimes, chars, floats).
+fn lex_toks_slow(ex: &mut Expander, text: &str, span: PmSpan) -> Result<Vec<PmTok>, String> {
     let b = text.as_bytes();
     let out = ex.lexer_for(b.len()).lex_blocking(b, &[0, b.len() as u32])?;
     let n = out.token_count();
@@ -175,6 +329,13 @@ impl PmServices for Services<'_> {
     }
 
     fn ident(&mut self, text: &str) -> Option<String> {
+        let b = text.as_bytes();
+        if !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Some(text.to_owned());
+        }
         let v = lex_toks(self.ex, text, PmSpan::default()).ok()?;
         (v.len() == 1 && v[0].tag == tag::IDENT && !v[0].raw).then(|| text.to_string())
     }
@@ -324,4 +485,58 @@ fn invocation_end(ex: &Expander, lo: usize) -> usize {
         }
     }
     lo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::ExpandInput;
+
+    #[test]
+    fn ascii_fast_lex_matches_cpu_lexer_bit_for_bit() {
+        let mut ex = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(vec![]),
+            syms: Symbols::default(),
+            arena: crate::arena::Arena::default(),
+            crates: vec![],
+        });
+        let span = PmSpan { lo: 10, hi: 20, ctx: 3, file: 1 };
+        let fast_cases = [
+            "",
+            "pub",
+            "::core::option::Option<usize>",
+            "#[inline] pub fn foo<T>(x: &T) -> Result<u32, ()> { let y = 42_usize + 1 / 2; \"hello world\" }",
+            "a+b-c*d%e==f!=g<=h>=i&&j||k!l?m@n$o~p^q;",
+            "-42u32",
+            "0_i64",
+            "\"\"",
+            "(a[b{c}])",
+            "foo)",
+            "(unclosed",
+        ];
+        for s in fast_cases {
+            let fast = lex_toks_ascii_fast(s, span).expect("expected ASCII fast path");
+            let slow = lex_toks_slow(&mut ex, s, span);
+            assert_eq!(fast, slow, "mismatch on `{s}`");
+        }
+        let fallback_cases = [
+            "r#type",
+            "r\"raw\"",
+            "b\"bytes\"",
+            "c\"cstr\"",
+            "'a",
+            "0x10",
+            "1.5",
+            "1e5",
+            "0..10",
+            "\"esc\\n\"",
+            "// comment\nfoo",
+            "/* block */ bar",
+            "café",
+        ];
+        for s in fallback_cases {
+            assert!(lex_toks_ascii_fast(s, span).is_none(), "expected fallback on `{s}`");
+        }
+    }
 }

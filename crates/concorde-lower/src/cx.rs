@@ -350,6 +350,13 @@ impl<'a> Cx<'a> {
         if self.inh_ctx && !key.inh && self.takes_inh_ctx(&key) {
             key.inh = true;
         }
+        if key.kind == crate::inst::kind::ITEM
+            && !key.args.is_empty()
+            && (self.is_pm_host || self.opt_policy().icf)
+            && self.is_poly_ptr_leaf(key.def)
+        {
+            self.canonicalize_poly_ptr_args(&mut key.args);
+        }
         if let Some(&f) = self.fids.get(&key) {
             self.log_func(f);
             return f;
@@ -974,5 +981,139 @@ impl<'a> Cx<'a> {
     /// Logs a data item just made (`items`).
     pub fn log_item(&mut self, off: u32, len: usize, align: usize, kind: u8, who: u32) {
         self.items.push(crate::merge::Item { off, len: len as u32, align: align as u32, kind, who });
+    }
+
+    /// Cached check for pre-lowering thin-pointer polymorphization eligibility (`ab::POLY_PTR_LEAF`).
+    fn is_poly_ptr_leaf(&mut self, def: u32) -> bool {
+        use crate::shared::ab;
+        let bits = self.sh.bits(def);
+        if bits & ab::LEAF_KNOWN != 0 {
+            return (bits & ab::POLY_PTR_LEAF) != 0;
+        }
+        if (def as usize) >= self.w.defs.len() || self.w.pred_count.get(def as usize).copied().unwrap_or(1) != 0 {
+            return false;
+        }
+        let parent = self.w.parent(def);
+        let pk = self.w.kind(parent);
+        if pk == dk::TRAIT
+            || (pk == dk::IMPL
+                && (self.w.pred_count.get(parent as usize).copied().unwrap_or(1) != 0
+                    || self.w.impl_trait.get(parent as usize).copied().unwrap_or(concorde_ty::consts::NONE)
+                        != concorde_ty::consts::NONE))
+        {
+            return false;
+        }
+        let Some(tb) = self.sess.body(def) else {
+            return false;
+        };
+        self.inline_body_info(def, &tb).poly_ptr_leaf
+    }
+
+    fn is_concrete_sized_pointee(&mut self, pt: u32) -> bool {
+        use concorde_ty::consts::tk;
+        match self.tkind(pt) {
+            tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::PTR_CONST | tk::PTR_MUT | tk::REF
+            | tk::REF_MUT | tk::FN_PTR => true,
+            tk::ARRAY | tk::ADT | tk::TUPLE => self.tl(pt).is_ok_and(|x| x.l.is_sized()),
+            _ => false,
+        }
+    }
+
+    /// Canonicalizes sized thin pointer/reference generic arguments (`*const T -> *const u8`, `*mut T -> *mut u8`,
+    /// `&T -> &u8`, `&mut T -> &mut u8`) for call-free, predicate-free `POLY_PTR_LEAF` functions before `fids` lookup.
+    fn canonicalize_poly_ptr_args(&mut self, args: &mut [u32]) {
+        for a in args.iter_mut() {
+            let t = *a;
+            if t == 0 || (t & concorde_ty::consts::CONST_TAG) != 0 {
+                continue;
+            }
+            let kd = self.tkind(t);
+            if matches!(
+                kd,
+                concorde_ty::consts::tk::PTR_CONST
+                    | concorde_ty::consts::tk::PTR_MUT
+                    | concorde_ty::consts::tk::REF
+                    | concorde_ty::consts::tk::REF_MUT
+            ) && let Some(pt) = self.pointee(t)
+                && pt != concorde_ty::consts::ty::UINT0
+                && self.is_concrete_sized_pointee(pt)
+            {
+                *a = self.tcx().mk(kd, concorde_ty::consts::ty::UINT0, 0);
+            }
+        }
+    }
+}
+
+/// Pure helper mirroring `Cx::canonicalize_poly_ptr_args` for unit testing on a standalone `Tcx`.
+#[cfg(test)]
+fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, is_sized_adt: impl Fn(u32) -> bool) -> u32 {
+    use concorde_ty::consts::{CONST_TAG, tk, ty};
+    if t == 0 || (t & CONST_TAG) != 0 {
+        return t;
+    }
+    let e = tcx.ent(t);
+    let kd = e[0];
+    if !matches!(kd, tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT) {
+        return t;
+    }
+    let pt = e[1];
+    if pt == 0 || pt == ty::UINT0 {
+        return t;
+    }
+    let pt_kd = tcx.ent(pt)[0];
+    let sized = match pt_kd {
+        tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT
+        | tk::FN_PTR => true,
+        tk::ARRAY | tk::ADT | tk::TUPLE => is_sized_adt(pt),
+        _ => false,
+    };
+    if sized { tcx.mk(kd, ty::UINT0, 0) } else { t }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonicalize_poly_ptr_arg_in;
+    use concorde_ty::consts::{CONST_TAG, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::Tcx;
+
+    #[test]
+    fn poly_ptr_canonicalize_collapses_sized_thin_ptrs_and_preserves_fat_ptrs() {
+        let mut ents = vec![[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[ty::BOOL as usize] = [tk::BOOL, 0, 0, 0];
+        ents[ty::CHAR as usize] = [tk::CHAR, 0, 0, 0];
+        ents[ty::STR as usize] = [tk::STR, 0, 0, 0];
+        ents[ty::INT0 as usize] = [tk::INT, 0, 0, 0];
+        ents[(ty::INT0 + 3) as usize] = [tk::INT, 3, 0, 0]; // i64
+        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0]; // u8
+        ents[(ty::FLOAT0 + 2) as usize] = [tk::FLOAT, 2, 0, 0]; // f64
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+
+        let adt_sized = tcx.adt(100, &[]);
+        let adt_unsized = tcx.adt(101, &[]);
+        let slice_u8 = tcx.mk(tk::SLICE, ty::UINT0, 0);
+        let is_sized = |pt: u32| pt == adt_sized;
+
+        // Distinct sized thin pointers collapse to the exact same canonical `*const u8` / `&u8` / `*mut u8` / `&mut u8`.
+        let p_i64 = tcx.mk(tk::PTR_CONST, ty::INT0 + 3, 0);
+        let p_adt = tcx.mk(tk::PTR_CONST, adt_sized, 0);
+        let p_u8 = tcx.mk(tk::PTR_CONST, ty::UINT0, 0);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, p_i64, is_sized), p_u8);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, p_adt, is_sized), p_u8);
+
+        let r_f64 = tcx.mk(tk::REF, ty::FLOAT0 + 2, 0);
+        let r_adt = tcx.mk(tk::REF, adt_sized, 0);
+        let r_u8 = tcx.mk(tk::REF, ty::UINT0, 0);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, r_f64, is_sized), r_u8);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, r_adt, is_sized), r_u8);
+
+        // Fat pointers (`&str`, `&[u8]`, `*const UnsizedAdt`) and const args MUST NOT collapse!
+        let r_str = tcx.mk(tk::REF, ty::STR, 0);
+        let r_slice = tcx.mk(tk::REF, slice_u8, 0);
+        let p_unsized = tcx.mk(tk::PTR_CONST, adt_unsized, 0);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, r_str, is_sized), r_str);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, r_slice, is_sized), r_slice);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, p_unsized, is_sized), p_unsized);
+        assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, CONST_TAG | 42, is_sized), CONST_TAG | 42);
     }
 }

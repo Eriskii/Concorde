@@ -331,9 +331,9 @@ fn cache_reg(k: u32) -> u32 {
     if k <= 3 { 11 + k } else { 15 + k }
 }
 
-/// Direct register-patched ARM64 instruction count (`0`, `1`, or `3` words, else `NO_DIRECT`) when all operands of
-/// `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x14` / `x19..x22`) and any output is
-/// register-only (`FLAG_REG_ONLY_D`). Twin of `direct_reg_words` in `cg_prelude.metal`.
+/// Direct register-patched ARM64 instruction count (`0`, `1`, `2`, `3`, or `4` words, else `NO_DIRECT`) when all
+/// operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x14` / `x19..x22`) and any
+/// scalar output is register-only (`FLAG_REG_ONLY_D`). Twin of `direct_reg_words` in `cg_prelude.metal`.
 #[inline]
 pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
     if id == NO_STENCIL {
@@ -370,10 +370,35 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
                 NO_DIRECT
             }
         }
+        OP_ANDI | OP_ORI => {
+            let b = op.b;
+            let imm_ok = b < 65536 && (b == 0 || (b & (b + 1)) == 0 || (b & (b - 1)) == 0);
+            if fd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) && imm_ok {
+                if op.code == OP_ORI && b == 0 && ca == fd { 0 } else { 1 }
+            } else {
+                NO_DIRECT
+            }
+        }
         OP_SHLI | OP_LSHRI | OP_ASHRI => {
             let width = if ty == TY_I64 || ty == TY_PTR { 64u32 } else { 32u32 };
             if fd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) && op.b < width {
                 1
+            } else {
+                NO_DIRECT
+            }
+        }
+        OP_NEG | OP_NOT => {
+            if fd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64) { 1 } else { NO_DIRECT }
+        }
+        OP_ZEXT => {
+            if fd != 0 && reg_only && (TY_I16..=TY_I64).contains(&ty) { 1 } else { NO_DIRECT }
+        }
+        OP_SEXT => {
+            if fd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64) { 1 } else { NO_DIRECT }
+        }
+        OP_TRUNC => {
+            if fd != 0 && reg_only && ty <= TY_I64 {
+                if ty == TY_I64 && ca == fd { 0 } else { 1 }
             } else {
                 NO_DIRECT
             }
@@ -406,17 +431,35 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
         OP_PTRIDX => {
             if cb != 0 && fd != 0 && reg_only && ty == TY_I64 && (flags & 7) <= 4 { 1 } else { NO_DIRECT }
         }
+        OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_ICMP_SLT | OP_ICMP_SLE => {
+            let is_signed = op.code >= OP_ICMP_SLT;
+            let ty_ok = if is_signed { ty == TY_I32 || ty == TY_I64 } else { ty <= TY_I64 || ty == TY_PTR };
+            let sub = flags & 7;
+            if fd != 0 && reg_only && ty_ok && ((sub == 0 && cb != 0) || (sub == 1 && op.b < 4096)) {
+                2
+            } else {
+                NO_DIRECT
+            }
+        }
         OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
             let is_signed = op.code >= OP_JMP_SLT;
             let ty_ok = if is_signed { ty == TY_I32 || ty == TY_I64 } else { ty <= TY_I64 || ty == TY_PTR };
             let sub = flags & 7;
             if ty_ok && ((sub == 0 && cb != 0) || (sub == 1 && op.b < 4096)) { 3 } else { NO_DIRECT }
         }
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S => {
+            if cb != 0 && (ty == TY_I32 || ty == TY_I64) {
+                let s = ty as u32;
+                if (op.d & ((1u32 << s) - 1)) == 0 && op.d < 4096 - (1u32 << s) { 4 } else { NO_DIRECT }
+            } else {
+                NO_DIRECT
+            }
+        }
         _ => NO_DIRECT,
     }
 }
 
-/// Encodes word 0 of a direct-reg op (sole word for `drw == 1`, or leading `cmp` for `drw == 3` `OP_JMP_*`).
+/// Encodes word 0 of a direct-reg op (sole word for `drw == 1`, leading `cmp` for `drw == 2`/`3`, or `adds`/`subs` for `drw == 4`).
 /// Twin of `direct_reg_word0` in `cg_prelude.metal`.
 #[inline]
 pub fn direct_reg_word0(op: &Op) -> u32 {
@@ -439,6 +482,29 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
         OP_ASHR => 0x1AC0_2800 | sf | (rb << 16) | (ra << 5) | rd,
         OP_ADDI => 0x1100_0000 | sf | (op.b << 10) | (ra << 5) | rd,
         OP_SUBI => 0x5100_0000 | sf | (op.b << 10) | (ra << 5) | rd,
+        OP_ANDI | OP_ORI => {
+            if op.b == 0 {
+                return if op.code == OP_ANDI {
+                    0x2A1F_03E0 | sf | rd
+                } else {
+                    (if wide { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16) | rd
+                };
+            }
+            let base = if op.code == OP_ANDI {
+                if wide { 0x9240_0000 } else { 0x1200_0000 }
+            } else if wide {
+                0xB240_0000
+            } else {
+                0x3200_0000
+            };
+            if (op.b & (op.b + 1)) == 0 {
+                let imms = op.b.count_ones() - 1;
+                return base | (imms << 10) | (ra << 5) | rd;
+            }
+            let width = if wide { 64u32 } else { 32u32 };
+            let immr = (width - op.b.trailing_zeros()) & (width - 1);
+            base | (immr << 16) | (ra << 5) | rd
+        }
         OP_SHLI => {
             let width = if wide { 64u32 } else { 32u32 };
             let immr = (width - op.b) & (width - 1);
@@ -452,6 +518,39 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
         OP_ASHRI => {
             let imms = if wide { 63u32 } else { 31u32 };
             (if wide { 0x9340_0000 } else { 0x1300_0000 }) | (op.b << 16) | (imms << 10) | (ra << 5) | rd
+        }
+        OP_NEG => 0x4B00_03E0 | sf | (ra << 16) | rd,
+        OP_NOT => 0x2A20_03E0 | sf | (ra << 16) | rd,
+        OP_ZEXT => {
+            let sub = flags & 7;
+            if sub == 0 {
+                0x5300_1C00 | (ra << 5) | rd
+            } else if sub == 1 {
+                0x5300_3C00 | (ra << 5) | rd
+            } else {
+                0x2A00_03E0 | (ra << 16) | rd
+            }
+        }
+        OP_SEXT => {
+            let sub = flags & 7;
+            if wide {
+                let imms = if sub == 0 { 7u32 } else if sub == 1 { 15u32 } else { 31u32 };
+                0x9340_0000 | (imms << 10) | (ra << 5) | rd
+            } else {
+                let imms = if sub == 0 { 7u32 } else { 15u32 };
+                0x1300_0000 | (imms << 10) | (ra << 5) | rd
+            }
+        }
+        OP_TRUNC => {
+            if op.ty == TY_I8 {
+                0x5300_1C00 | (ra << 5) | rd
+            } else if op.ty == TY_I16 {
+                0x5300_3C00 | (ra << 5) | rd
+            } else if op.ty == TY_I32 {
+                0x2A00_03E0 | (ra << 16) | rd
+            } else {
+                0xAA00_03E0 | (ra << 16) | rd
+            }
         }
         OP_LOAD => {
             let s = if op.ty == TY_PTR { 3u32 } else { op.ty as u32 };
@@ -467,29 +566,55 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
             0x3860_6800 | (s << 30) | (rb << 16) | (scaled << 12) | (ra << 5) | rd
         }
         OP_PTRIDX => 0x8B00_0000 | (rb << 16) | ((flags & 7) << 10) | (ra << 5) | rd,
-        OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
+        OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_EQ | OP_JMP_NE
+        | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
             if (flags & 7) == 0 {
                 0x6B00_001F | sf | (rb << 16) | (ra << 5)
             } else {
                 0x7100_001F | sf | (op.b << 10) | (ra << 5)
             }
         }
+        OP_ADDOVF_U | OP_ADDOVF_S => 0x2B00_0000 | sf | (rb << 16) | (ra << 5),
+        OP_SUBOVF_U | OP_SUBOVF_S => 0x6B00_0000 | sf | (rb << 16) | (ra << 5),
         _ => 0,
     }
 }
 
-/// Inverted `b.<cond> .+8` word for direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin of `direct_reg_jmp_bcond`).
+/// Inverted condition code for `OP_ICMP_EQ..=OP_ICMP_SLE` and `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_inv_cond`).
+#[inline]
+fn direct_reg_inv_cond(code: u8) -> u32 {
+    let k = if code >= OP_JMP_EQ { code - OP_JMP_EQ } else { code - OP_ICMP_EQ };
+    match k {
+        0 => 1,
+        1 => 0,
+        2 => 2,
+        3 => 8,
+        4 => 10,
+        _ => 12,
+    }
+}
+
+/// `cset w{rd}, <cond>` word for 2-word direct-reg `OP_ICMP_EQ..=OP_ICMP_SLE` (twin: `direct_reg_icmp_cset`).
+#[inline]
+pub fn direct_reg_icmp_cset(op: &Op) -> u32 {
+    let rd = cache_reg(((op.flags as u32) >> FLAG_FD_SHIFT) & 7);
+    0x1A9F_07E0 | (direct_reg_inv_cond(op.code) << 12) | rd
+}
+
+/// Inverted `b.<cond> .+8` word for 3-word direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_jmp_bcond`).
 #[inline]
 pub fn direct_reg_jmp_bcond(code: u8) -> u32 {
-    let inv = match code {
-        OP_JMP_EQ => 1u32,
-        OP_JMP_NE => 0u32,
-        OP_JMP_ULT => 2u32,
-        OP_JMP_ULE => 8u32,
-        OP_JMP_SLT => 10u32,
-        _ => 12u32,
-    };
-    0x5400_0040 | inv
+    0x5400_0040 | direct_reg_inv_cond(code)
+}
+
+/// `cset w3, <ovf>` word for 4-word direct-reg `OP_ADDOVF_*`/`OP_SUBOVF_*` (twin: `direct_reg_ovf_cset`).
+#[inline]
+pub fn direct_reg_ovf_cset(code: u8) -> u32 {
+    match code {
+        OP_ADDOVF_U => 0x1A9F_37E3,
+        OP_SUBOVF_U => 0x1A9F_27E3,
+        _ => 0x1A9F_77E3,
+    }
 }
 
 #[inline]

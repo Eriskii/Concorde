@@ -6,6 +6,65 @@ use super::tokens::*;
 use super::wire::{R, W};
 use super::Io;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+/// Fast inline FxHash (`u64 * 0x517cc1b727220a95`) avoiding SipHash-1-3 and `RandomState` RNG overhead in `Cache`.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        while bytes.len() >= 8 {
+            let v = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let v = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 /// What the compiler says about a span (`span_info`).
 #[derive(Clone)]
@@ -34,13 +93,13 @@ pub(super) struct Stats {
 
 /// Immutable compiler answers cached across expansions in one host process (`span_info` and `span_parent`).
 pub(super) struct Cache {
-    pub info: HashMap<Sp, SpanInfo>,
-    pub parents: HashMap<u32, Option<Sp>>,
+    pub info: FxMap<Sp, SpanInfo>,
+    pub parents: FxMap<u32, Option<Sp>>,
 }
 
 impl Cache {
     pub fn new() -> Cache {
-        Cache { info: HashMap::new(), parents: HashMap::new() }
+        Cache { info: HashMap::with_hasher(FxBuildHasher), parents: HashMap::with_hasher(FxBuildHasher) }
     }
 }
 
@@ -66,18 +125,22 @@ impl Scratch {
     }
 
     pub fn reset(&mut self) {
-        self.streams.clear();
+        for slot in self.streams.drain(..) {
+            if let Some(ts) = slot {
+                recycle_ts(ts);
+            }
+        }
         self.spans.clear();
         self.saved.clear();
         self.diags.clear();
         self.reply.clear();
     }
 
-    pub fn take_stream(&mut self, h: u32) -> Ts {
+    pub fn try_take_stream(&mut self, h: u32) -> Result<Ts, &'static str> {
         self.streams
             .get_mut((h as usize).wrapping_sub(1))
             .and_then(Option::take)
-            .expect("use-after-free in `proc_macro` handle")
+            .ok_or("proc-macro server: use-after-free in `proc_macro` handle")
     }
 }
 
@@ -109,17 +172,27 @@ impl<'a> Server<'a> {
     }
 
     /// The stream of handle `h`, which ends.
-    pub fn take(&mut self, h: u32) -> Ts {
-        self.scratch.take_stream(h)
+    pub fn take(&mut self, h: u32) -> Result<Ts, &'static str> {
+        self.scratch.try_take_stream(h)
     }
 
     /// The stream of handle `h`, which stays.
-    pub fn get(&self, h: u32) -> Ts {
+    pub fn get(&self, h: u32) -> Result<Ts, &'static str> {
         self.scratch
             .streams
             .get((h as usize).wrapping_sub(1))
             .and_then(Clone::clone)
-            .expect("use-after-free in `proc_macro` handle")
+            .ok_or("proc-macro server: use-after-free in `proc_macro` handle")
+    }
+
+    /// Borrows the stream of handle `h` without bumping its `Rc` reference count.
+    pub fn get_ref(&self, h: u32) -> Result<&[Tree], &'static str> {
+        self.scratch
+            .streams
+            .get((h as usize).wrapping_sub(1))
+            .and_then(Option::as_deref)
+            .map(Vec::as_slice)
+            .ok_or("proc-macro server: use-after-free in `proc_macro` handle")
     }
 
     /// The handle of span `s`.
@@ -128,7 +201,7 @@ impl<'a> Server<'a> {
     }
 
     /// The span of handle `h`.
-    pub fn sp(&self, h: u32) -> Sp {
+    pub fn sp(&self, h: u32) -> Result<Sp, &'static str> {
         self.scratch.spans.get(h)
     }
 
@@ -175,28 +248,27 @@ impl<'a> Server<'a> {
         p
     }
 
-    pub fn span_info(&mut self, s: Sp) -> SpanInfo {
-        if let Some(i) = self.cache.info.get(&s) {
-            return i.clone();
+    pub fn span_info(&mut self, s: Sp) -> &SpanInfo {
+        if !self.cache.info.contains_key(&s) {
+            let w = self.begin_ask(2);
+            put_sp(w, s);
+            let b = self.send_ask();
+            let i = {
+                let mut r = R::new(&b);
+                SpanInfo {
+                    file: r.str().to_string(),
+                    local: r.opt_str().map(str::to_string),
+                    line: r.u32(),
+                    col: r.u32(),
+                    byte_lo: r.u32(),
+                    byte_hi: r.u32(),
+                    text: r.opt_str().map(str::to_string),
+                }
+            };
+            self.recycle_ask(b);
+            self.cache.info.insert(s, i);
         }
-        let w = self.begin_ask(2);
-        put_sp(w, s);
-        let b = self.send_ask();
-        let i = {
-            let mut r = R::new(&b);
-            SpanInfo {
-                file: r.str().to_string(),
-                local: r.opt_str().map(str::to_string),
-                line: r.u32(),
-                col: r.u32(),
-                byte_lo: r.u32(),
-                byte_hi: r.u32(),
-                text: r.opt_str().map(str::to_string),
-            }
-        };
-        self.recycle_ask(b);
-        self.cache.info.insert(s, i.clone());
-        i
+        self.cache.info.get(&s).unwrap()
     }
 }
 
@@ -229,13 +301,13 @@ impl Spans {
         (h ^ h >> 29) as usize
     }
 
-    fn get(&self, h: u32) -> Sp {
+    fn get(&self, h: u32) -> Result<Sp, &'static str> {
         let i = (h as usize).wrapping_sub(1);
         if i >= self.all.len() {
-            panic!("proc-macro server: span handle {h} unknown");
+            return Err("proc-macro server: span handle unknown");
         }
         // SAFETY: `i` is in `all`.
-        unsafe { *((self.all.as_ptr() as usize + i * std::mem::size_of::<Sp>()) as *const Sp) }
+        Ok(unsafe { *((self.all.as_ptr() as usize + i * std::mem::size_of::<Sp>()) as *const Sp) })
     }
 
     fn intern(&mut self, s: Sp) -> u32 {

@@ -271,6 +271,9 @@ impl<'w> Chk<'w> {
         sc.expect_at.clear();
         sc.opaque_vars.clear();
         sc.oblig_ok.clear();
+        sc.deref_cache.clear();
+        sc.proj_cache.clear();
+        sc.trait_eval_cache.clear();
         sc.errs.clear();
         Chk {
             f,
@@ -323,6 +326,9 @@ impl<'w> Chk<'w> {
             opaque_vars: sc.opaque_vars,
             ents0,
             oblig_ok: sc.oblig_ok,
+            deref_cache: sc.deref_cache,
+            proj_cache: sc.proj_cache,
+            trait_eval_cache: sc.trait_eval_cache,
             errs: sc.errs,
             scratch_tmp: sc.tmp,
         }
@@ -371,6 +377,9 @@ impl<'w> Chk<'w> {
             expect_at: self.expect_at,
             opaque_vars: self.opaque_vars,
             oblig_ok: self.oblig_ok,
+            deref_cache: self.deref_cache,
+            proj_cache: self.proj_cache,
+            trait_eval_cache: self.trait_eval_cache,
             errs: self.errs,
             tmp: self.scratch_tmp,
         };
@@ -664,6 +673,9 @@ mod tests {
         chk1.expect_at.insert(0, (ty::BOOL, true));
         chk1.coerce_to.insert(0, ty::BOOL);
         chk1.oblig_ok.insert((0, 1, ty::BOOL, super::UNSET), ());
+        chk1.deref_cache.insert((0, ty::BOOL), NONE);
+        chk1.proj_cache.insert((0, 1, ty::BOOL, super::UNSET), (ty::CHAR, false));
+        chk1.trait_eval_cache.insert((0, 1, ty::BOOL), 2);
         let _ = chk1.typed_with_verdicts(false);
         let (s1, sc) = chk1.into_parts();
 
@@ -674,6 +686,9 @@ mod tests {
                 && chk2.ref_expect.is_empty()
                 && chk2.expect_at.is_empty()
                 && chk2.oblig_ok.is_empty()
+                && chk2.deref_cache.is_empty()
+                && chk2.proj_cache.is_empty()
+                && chk2.trait_eval_cache.is_empty()
         );
         chk2.run();
         let (reuse_tb, reuse_v) = chk2.typed_with_verdicts(false);

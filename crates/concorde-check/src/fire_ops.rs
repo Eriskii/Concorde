@@ -32,7 +32,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let bse = b.kid_list(n)[0];
+        let bse = b.first_kid(n).unwrap();
         let bt = self.ty[(base + bse) as usize];
         let h = self.shallow(bt);
         if self.is_infer(h) {
@@ -46,9 +46,12 @@ impl Chk<'_> {
         let tuple = p.kind == pk::TUPLE_FIELD;
         let idx = b.litval[n as usize] as usize;
         let name = b.payload[n as usize];
-        let (steps, _) = self.autoderef(bi, rr);
-        for (si, &(s, _)) in steps.iter().enumerate() {
-            let s = self.shallow(s);
+        // Walk autoderef lazily step-by-step (matching `autoderef`'s 11-step bound) so a field found at step 0 or
+        // after a builtin `&T`/`&mut T` deref never allocates a `Vec` or probes `Deref::Target` on the owning struct.
+        let mut cur = rr;
+        let mut ov_mask = 0u16;
+        for si in 0..=10usize {
+            let s = self.shallow(cur);
             let e = self.ent(s);
             let ft = match e[0] {
                 tk::TUPLE if tuple => self.list_ref(e[1]).get(idx).copied(),
@@ -95,12 +98,24 @@ impl Chk<'_> {
                 _ => None,
             };
             if let Some(ft) = ft {
-                for &(_, ov) in steps.iter().take(si + 1).skip(1) {
-                    self.record_adj(base + bse, Adj::Deref { overloaded: ov });
+                for k in 1..=si {
+                    self.record_adj(base + bse, Adj::Deref { overloaded: (ov_mask & (1u16 << k)) != 0 });
                 }
                 let t = self.ty[p.node as usize];
                 self.unify(t, ft);
                 return Fire::Done;
+            }
+            if si == 10 || self.is_infer(s) {
+                break;
+            }
+            match self.deref_step(bi, s) {
+                Some((next, ov)) => {
+                    if ov {
+                        ov_mask |= 1u16 << (si + 1);
+                    }
+                    cur = self.resolve(next);
+                }
+                None => break,
             }
         }
         if self.phase >= 2 {
@@ -216,7 +231,7 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let base = self.bi[bi].base;
-        let op = self.bodies[bi].kid_list(p.node - base)[0];
+        let op = self.bodies[bi].first_kid(p.node - base).unwrap();
         let ot = self.ty[(base + op) as usize];
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let t = self.ty[p.node as usize];
@@ -256,7 +271,7 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let op = self.bodies[bi].kid_list(n)[0];
+        let op = self.bodies[bi].first_kid(n).unwrap();
         let ot = self.ty[(base + op) as usize];
         let t = self.ty[p.node as usize];
         let sk = self.scalar_kind(ot);

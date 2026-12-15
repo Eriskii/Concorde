@@ -411,8 +411,8 @@ impl Chk<'_> {
         // An `if` / `while` whose (first) condition, a `match` whose scrutinee, a `let` condition whose scrutinee
         // diverges (`if let _ = return x {}`): what runs first diverges.
         let first = match b.kind[e as usize] {
-            k::E_IF | k::E_MATCH => b.kid_list(e).first().copied(),
-            k::E_LET => b.kid_list(e).last().copied(),
+            k::E_IF | k::E_MATCH => b.first_kid(e),
+            k::E_LET => b.last_kid(e),
             _ => None,
         };
         if let Some(c) = first
@@ -428,7 +428,10 @@ impl Chk<'_> {
         if !strict || depth > 8 {
             return false;
         }
-        b.kid_list(e).into_iter().any(|c| {
+        b.children(e).any(|c| {
+            if b.kind[c as usize] == k::ATTR {
+                return false;
+            }
             let t = self.ty[(base + c) as usize];
             if t == concorde_ty::consts::UNSET || t == 0 {
                 return false;
@@ -447,11 +450,15 @@ impl Chk<'_> {
         let n = p.node - base;
         let mut unknown = false;
         let mut diverges = false;
-        for s in b.kid_list(n) {
+        for s in b.children(n) {
+            let sk = b.kind[s as usize];
+            if sk == crate::ast::k::ATTR {
+                continue;
+            }
             // An expression statement, or a `let` whose initializer diverges (`let _x: (String, !) = (.., return
             // v);`: rustc's divergence of the block).
-            let e = match b.kind[s as usize] {
-                crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR => Some(b.kid_list(s)[0]),
+            let e = match sk {
+                crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR => b.first_kid(s),
                 crate::ast::k::STMT_LET if b.fl(s) & crate::ast::k::F_LET_INIT != 0 => {
                     let kids = b.kid_list(s);
                     let pi = kids.iter().position(|&c| crate::cx::is_pat_kind(b.kind[c as usize]));
@@ -465,7 +472,7 @@ impl Chk<'_> {
             let sh = self.shallow(et);
             if self.kind(sh) == tk::NEVER || self.operand_diverges(bi, e, 0) {
                 diverges = true;
-            } else if self.is_infer(sh) && b.kind[s as usize] != crate::ast::k::STMT_LET {
+            } else if self.is_infer(sh) && sk != crate::ast::k::STMT_LET {
                 unknown = true;
             }
         }

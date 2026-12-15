@@ -11,10 +11,16 @@ pub struct CfgSet {
 
 impl CfgSet {
     pub fn from_lines<'a>(it: impl IntoIterator<Item = &'a str>) -> CfgSet {
-        let mut set = FxSet::default();
-        for l in it {
+        let iter = it.into_iter();
+        let mut set = FxSet::with_capacity_and_hasher(iter.size_hint().0, Default::default());
+        for l in iter {
             // `rustc --print cfg` writes `key="value"`; normalize to `key=value`.
-            set.insert(l.trim().replace('"', ""));
+            let t = l.trim();
+            if t.contains('"') {
+                set.insert(t.replace('"', ""));
+            } else {
+                set.insert(t.to_owned());
+            }
         }
         CfgSet { set }
     }
@@ -148,13 +154,15 @@ impl CfgCx<'_> {
 /// `major.minor` or `major.minor.patch` (rustc's `parse_version`; a pre-release or other suffix is not a version).
 fn parse_version(s: &str) -> Option<[u16; 3]> {
     let s = s.split(['-', ' ']).next()?;
-    let parts: Vec<&str> = s.split('.').collect();
-    if !(2..=3).contains(&parts.len()) {
+    let mut it = s.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    let patch = match it.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if it.next().is_some() {
         return None;
     }
-    let mut v = [0u16; 3];
-    for (i, p) in parts.iter().enumerate() {
-        v[i] = p.parse().ok()?;
-    }
-    Some(v)
+    Some([major, minor, patch])
 }

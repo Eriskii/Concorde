@@ -333,6 +333,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub inline_depth: u8,
     /// Whether the outermost function being lowered belongs to the user crate or a workspace library crate.
     pub inline_root_user: bool,
+    /// High-water mark of `Base::Fr` frame slot offsets allocated via `Fx::obj` / `Fx::tmp` (`place.rs` keeps
+    /// `17..=32 B` SROA objects in `Base::Fr` while `fr_top < 2048` to preserve narrow-slot `< 4096` reach).
+    pub(crate) fr_top: u32,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -346,6 +349,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         args: Vec<u32>,
     ) -> Self {
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
+        let fr_top = OUT_ARGS + cx.small_reserve;
         if cx.small_reserve > 0 {
             // The retry of a function with slots out of direct reach: what does not fit the pool is far
             // (`far::legalize`); the scratch area for that comes first, in reach.
@@ -438,6 +442,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             inline_frames: [InlineFrame::EMPTY; 4],
             inline_depth: 0,
             inline_root_user,
+            fr_top,
         }
     }
 

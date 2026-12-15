@@ -85,8 +85,9 @@ impl Early {
         }
         let t0 = std::time::Instant::now();
         let _span = concorde_cpu::trace::span("early body batch: gather + commit");
-        let mut all: Vec<(u32, u32, (u32, u32))> = vec![];
-        for leaf in unparsed_leaves(ex, 0) {
+        let leaves = unparsed_leaves(ex, 0);
+        let mut all: Vec<(u32, u32, (u32, u32))> = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
             let Some(entry) = entry_of(ex, leaf) else { continue };
             let (a, b) = (ex.arena.tok_lo[leaf as usize], ex.arena.tok_hi[leaf as usize]);
             all.push((leaf, entry, (a, b)));
@@ -102,7 +103,7 @@ impl Early {
         } else {
             vec![false; all.len()]
         };
-        let (mut gpu_ranges, mut gpu_entries) = (vec![], vec![]);
+        let (mut gpu_ranges, mut gpu_entries) = (Vec::with_capacity(all.len()), Vec::with_capacity(all.len()));
         let (mut cpu_ranges, mut cpu_entries) = (vec![], vec![]);
         let mut pieces = Vec::with_capacity(all.len());
         for (i, &(leaf, entry, range)) in all.iter().enumerate() {

@@ -281,7 +281,7 @@ pub fn emit_op_id(
         let skip_st = usize::from(skip_store);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
-        let (rep_w0, rep_w1) = x.t.cache_replacements(op, info1);
+        let (rep_w0, rep_w1, rep_w2) = x.t.cache_replacements(op, info1);
         let nw = ((info0 >> 16) & 0xFF) as usize;
         let end_w = nw - skip_st;
         let nh = (info0 >> 24) as usize;
@@ -289,13 +289,19 @@ pub fn emit_op_id(
         let body_len = if mov_b != 0 {
             out[0] = mov_b;
             out[1] = if rep_w0 != 0 { rep_w0 } else { b[sw] };
-            out[2..end_w].copy_from_slice(&b[sw + 2..sw + end_w]);
+            if end_w >= 3 {
+                out[2] = if rep_w2 != 0 { rep_w2 } else { b[sw + 2] };
+                out[3..end_w].copy_from_slice(&b[sw + 3..sw + end_w]);
+            }
             end_w
         } else if fwd_x9 {
             out[0] = 0xAA00_03E9;
             if end_w >= 2 {
                 out[1] = if rep_w1 != 0 { rep_w1 } else { b[sw + 1] };
-                out[2..end_w].copy_from_slice(&b[sw + 2..sw + end_w]);
+            }
+            if end_w >= 3 {
+                out[2] = if rep_w2 != 0 { rep_w2 } else { b[sw + 2] };
+                out[3..end_w].copy_from_slice(&b[sw + 3..sw + end_w]);
             }
             end_w
         } else {
@@ -307,8 +313,16 @@ pub fn emit_op_id(
                 if rep_w1 != 0 && end_w >= 2 {
                     out[1] = rep_w1;
                 }
-            } else if rep_w1 != 0 && end_w >= 2 {
-                out[0] = rep_w1;
+                if rep_w2 != 0 && end_w >= 3 {
+                    out[2] = rep_w2;
+                }
+            } else {
+                if rep_w1 != 0 && end_w >= 2 {
+                    out[0] = rep_w1;
+                }
+                if rep_w2 != 0 && end_w >= 3 {
+                    out[1] = rep_w2;
+                }
             }
             end_w - skip
         };
@@ -319,12 +333,12 @@ pub fn emit_op_id(
                 continue;
             }
             let dst_i = if mov_b != 0 {
-                if wi == 1 || (wi == 0 && rep_w0 != 0) {
+                if wi == 1 || (wi == 0 && rep_w0 != 0) || (wi == 2 && rep_w2 != 0) {
                     continue;
                 }
                 if wi == 0 { 1 } else { wi }
             } else if fwd_x9 {
-                if wi == 0 || (wi == 1 && rep_w1 != 0) {
+                if wi == 0 || (wi == 1 && rep_w1 != 0) || (wi == 2 && rep_w2 != 0) {
                     continue;
                 }
                 wi
@@ -336,6 +350,9 @@ pub fn emit_op_id(
                     continue;
                 }
                 if wi == 1 && rep_w1 != 0 {
+                    continue;
+                }
+                if wi == 2 && rep_w2 != 0 {
                     continue;
                 }
                 wi - skip

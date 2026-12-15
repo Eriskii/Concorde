@@ -245,13 +245,14 @@ type Shared<'a> = (&'a Expander, &'a [u32], &'a [u32], &'a [u64], &'a [AtomicU8]
 /// Walks one file's subtree on the calling worker.
 fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
     let (ex, exp_at, rank, want, dirty, globs) = *c;
-    let (rows, locals, decls, leaves) = (vec![], vec![], vec![], vec![]);
-    let (n, dead, items, bodies, glob_err) = (0, 0, 0, 0, NONE);
-    let mut cx =
-        Cx { ex, exp_at, rank, want, dirty, rows, n, locals, decls, dead, items, bodies, leaves, globs, glob_err };
     let root = ld.file_node[fi as usize];
     let i = root as usize;
     let a = &ex.arena;
+    let est = (a.size[i] as usize / 16).clamp(16, 4096);
+    let (rows, locals, decls, leaves) = (Vec::with_capacity(est), Vec::with_capacity(est), vec![], vec![]);
+    let (n, dead, items, bodies, glob_err) = (0, 0, 0, 0, NONE);
+    let mut cx =
+        Cx { ex, exp_at, rank, want, dirty, rows, n, locals, decls, dead, items, bodies, leaves, globs, glob_err };
     cx.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0, 1]);
     // A crate root's own expansion (the test harness, `Expander::expand_test_harness`): its items after the root's.
     let exp = exp_at[i];

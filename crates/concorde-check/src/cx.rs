@@ -374,6 +374,9 @@ pub struct ChkScratch {
     pub(crate) expect_at: FxMap<u32, (u32, bool)>,
     pub(crate) opaque_vars: Vec<u32>,
     pub(crate) oblig_ok: FxMap<(u32, u32, u32, u32), ()>,
+    pub(crate) deref_cache: FxMap<(u32, u32), u32>,
+    pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
+    pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
     pub(crate) errs: Vec<crate::errors::RawErr>,
     pub(crate) tmp: ChkTmp,
 }
@@ -481,6 +484,12 @@ pub struct Chk<'w> {
     /// Per-body cache of concrete trait obligations already proven `Status::Ok` with no side effects
     /// (`(body, trait_def, arg0_or_tagged_list, arg1_or_unset_or_len)`).
     pub(crate) oblig_ok: FxMap<(u32, u32, u32, u32), ()>,
+    /// Per-body cache of concrete overloaded `deref_step` results (`(body, t) -> target`, or `NONE` for no `Deref`).
+    pub(crate) deref_cache: FxMap<(u32, u32), u32>,
+    /// Per-body cache of concrete `fire_proj` solver answers (`oblig_ok_key -> (term, rigid)`).
+    pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
+    /// Per-body cache of read-only `probe::trait_applies` evaluations (`(body, trait_def, concrete_self) -> 0/1/2`).
+    pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
     /// Reusable per-worker scratch buffers for setup & typed export.

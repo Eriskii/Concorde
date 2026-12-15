@@ -267,11 +267,12 @@ fn expand(
         io.tx.u8(0);
         let ts = if r.u8() == 0 {
             let h = r.u32();
-            scratch.take_stream(h)
+            scratch.try_take_stream(h).expect("proc-macro host: invalid output stream handle")
         } else {
             empty()
         };
         put_stream(&mut io.tx, &ts);
+        recycle_ts(ts);
     } else {
         io.tx.u8(1);
         io.tx.opt_str(r.opt_str());

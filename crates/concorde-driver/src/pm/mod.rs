@@ -731,6 +731,65 @@ mod tests {
         assert!(rendered.contains("{\n    let first_long_identifier"), "unexpected layout:\n{rendered}");
         assert!(rendered.ends_with("\n}"), "unexpected closing brace:\n{rendered}");
 
+        // 4. `Ts` pool (`alloc_ts` / `recycle_ts` / `push_owned`) reuses both `RcBox` and `Vec<Tree>` capacity.
+        let mut ts1 = tokens::alloc_ts(16);
+        std::rc::Rc::make_mut(&mut ts1).push(Tree::Token(Tok::Op(tokens::Op::ch(b'+')), ALONE, sp));
+        let rc_ptr = std::rc::Rc::as_ptr(&ts1);
+        let vec_ptr = ts1.as_ptr();
+        tokens::recycle_ts(ts1);
+        let ts2 = tokens::alloc_ts(8);
+        assert_eq!(std::rc::Rc::as_ptr(&ts2), rc_ptr);
+        assert_eq!(ts2.as_ptr(), vec_ptr);
+        assert!(ts2.is_empty());
+        assert!(ts2.capacity() >= 16);
+
+        // Shared `Ts` (`strong_count > 1`) must NOT be recycled while another handle exists.
+        let mut ts_shared = tokens::alloc_ts(4);
+        std::rc::Rc::make_mut(&mut ts_shared).push(Tree::Token(Tok::Op(tokens::Op::ch(b'-')), ALONE, sp));
+        let shared_ptr = std::rc::Rc::as_ptr(&ts_shared);
+        let ts_keep = ts_shared.clone();
+        tokens::recycle_ts(ts_shared);
+        assert_eq!(ts_keep.len(), 1);
+        let other = tokens::alloc_ts(0);
+        assert_ne!(std::rc::Rc::as_ptr(&other), shared_ptr);
+        tokens::recycle_ts(other);
+        tokens::recycle_ts(ts_keep);
+
+        // Oversized `Ts` (`cap > 512`) is dropped instead of pooled.
+        let big = tokens::alloc_ts(600);
+        assert!(big.capacity() >= 600);
+        tokens::recycle_ts(big);
+        let after_big = tokens::alloc_ts(0);
+        assert!(after_big.capacity() <= 512);
+        tokens::recycle_ts(after_big);
+
+        // `push_owned` moves trees and recycles a uniquely owned `Ts` back to the pool.
+        let mut src = tokens::alloc_ts(4);
+        std::rc::Rc::make_mut(&mut src).push(Tree::Token(Tok::Op(tokens::Op::ch(b'*')), ALONE, sp));
+        let src_ptr = std::rc::Rc::as_ptr(&src);
+        let mut dst = Vec::new();
+        tokens::push_owned(&mut dst, src);
+        assert_eq!(dst.len(), 1);
+        let reused = tokens::alloc_ts(0);
+        assert_eq!(std::rc::Rc::as_ptr(&reused), src_ptr);
+        tokens::recycle_ts(reused);
+        tokens::recycle_ts(ts2);
+
+        // 5. `TEXT` bump arena retains warm 64 KiB chunks across `reset_text()` and handles empty `Txt::new("")`.
+        assert_eq!(tokens::Txt::new("").as_str(), "");
+        tokens::reset_text();
+        let slab = "a".repeat(16_000);
+        let mut first_addrs = Vec::new();
+        for _ in 0..8 {
+            first_addrs.push(tokens::Txt::new(&slab).as_str().as_ptr() as usize);
+        }
+        tokens::reset_text();
+        let mut second_addrs = Vec::new();
+        for _ in 0..8 {
+            second_addrs.push(tokens::Txt::new(&slab).as_str().as_ptr() as usize);
+        }
+        assert_eq!(first_addrs, second_addrs, "warm TEXT chunks must be reused identically after reset_text");
+
         tokens::reset_text();
     }
 }

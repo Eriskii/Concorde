@@ -156,7 +156,7 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     const ATTR_K: u32 = k::ATTR as u32;
                     for (i, &h) in a.head[o0..o1].iter().enumerate() {
                         head_or |= h;
-                        if (h & 0xFFFF) == ATTR_K && (h >> 16) & 1 == 0 {
+                        if (h & 0x1_FFFF) == ATTR_K {
                             let mut pl = a.payload[o0 + i];
                             if pl == concorde_lex::sym::S_CFG_ATTR {
                                 let mut tlo = a.tok_lo[o0 + i];

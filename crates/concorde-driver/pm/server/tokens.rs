@@ -61,18 +61,20 @@ unsafe extern "C" {
     fn free(p: *mut u8);
 }
 
-/// The expansion's text: chunks that never move (a `Txt` points into one), freed when the next expansion starts but
-/// the first, and texts too long for a chunk in allocations of their own.
+/// The expansion's text: chunks that never move (a `Txt` points into one), up to `MAX_WARM_CHUNKS` (`1 MiB`) kept
+/// warm across expansions and reused via `chunk_idx`, and texts too long for a chunk in allocations of their own.
 struct Text {
     at: usize,
     left: usize,
+    chunk_idx: usize,
     chunks: Vec<usize>,
     big: Vec<usize>,
 }
 
 const CHUNK: usize = 64 << 10;
+const MAX_WARM_CHUNKS: usize = 16;
 
-static mut TEXT: Text = Text { at: 0, left: 0, chunks: Vec::new(), big: Vec::new() };
+static mut TEXT: Text = Text { at: 0, left: 0, chunk_idx: 0, chunks: Vec::new(), big: Vec::new() };
 
 /// The text arena (the server runs on one thread: the bridge's clients run on the thread that calls them).
 fn text() -> &'static mut Text {
@@ -89,16 +91,22 @@ fn alloc(n: usize) -> usize {
     p
 }
 
-/// Frees the text of the last expansion (no stream outlives it), keeping its first chunk.
+/// Frees the text of the last expansion (no stream outlives it), keeping up to `MAX_WARM_CHUNKS` (`1 MiB`) warm.
 pub fn reset_text() {
     let t = text();
-    for p in t.big.drain(..).chain(t.chunks.drain(1.min(t.chunks.len())..)) {
+    let keep = MAX_WARM_CHUNKS.min(t.chunks.len());
+    for p in t.big.drain(..).chain(t.chunks.drain(keep..)) {
         // SAFETY: allocations of `alloc` that no `Txt` uses any more.
         unsafe { free(p as *mut u8) };
     }
     if let Some(&p) = t.chunks.first() {
         t.at = p;
         t.left = CHUNK;
+        t.chunk_idx = 1;
+    } else {
+        t.at = 0;
+        t.left = 0;
+        t.chunk_idx = 0;
     }
 }
 
@@ -113,6 +121,9 @@ impl Txt {
     /// `s` copied into the text arena.
     pub fn new(s: &str) -> Txt {
         let n = s.len();
+        if n == 0 {
+            return Txt::of("");
+        }
         let t = text();
         let a = if n > CHUNK / 4 {
             let p = alloc(n);
@@ -120,8 +131,16 @@ impl Txt {
             p
         } else {
             if t.left < n {
-                let p = alloc(CHUNK);
-                t.chunks.push(p);
+                let p = if t.chunk_idx < t.chunks.len() {
+                    let p = t.chunks[t.chunk_idx];
+                    t.chunk_idx += 1;
+                    p
+                } else {
+                    let p = alloc(CHUNK);
+                    t.chunks.push(p);
+                    t.chunk_idx = t.chunks.len();
+                    p
+                };
                 t.at = p;
                 t.left = CHUNK;
             }
@@ -253,8 +272,50 @@ pub enum Tree {
 
 pub type Ts = Rc<Vec<Tree>>;
 
+const MAX_POOLED_TS: usize = 1024;
+const MAX_POOLED_TS_CAP: usize = 512;
+
+struct TsPool {
+    free: Vec<Ts>,
+}
+
+static mut TS_POOL: TsPool = TsPool { free: Vec::new() };
+
+fn ts_pool() -> &'static mut TsPool {
+    // SAFETY: one thread, and callers keep no reference across calls.
+    unsafe { &mut *std::ptr::addr_of_mut!(TS_POOL) }
+}
+
+/// Allocates an empty `Ts` with at least `cap` capacity, reusing a pooled `Rc<Vec<Tree>>` when available.
+pub fn alloc_ts(cap: usize) -> Ts {
+    let pool = ts_pool();
+    if let Some(mut ts) = pool.free.pop() {
+        if cap > 0 {
+            if let Some(v) = Rc::get_mut(&mut ts) {
+                v.reserve(cap);
+            }
+        }
+        return ts;
+    }
+    Rc::new(if cap > 0 { Vec::with_capacity(cap) } else { Vec::new() })
+}
+
+/// Returns `ts` to the pool when uniquely owned (`strong_count == 1`) and `capacity <= 512`, reusing both the `RcBox`
+/// and its `Vec<Tree>` capacity with zero `malloc`/`free`.
+pub fn recycle_ts(mut ts: Ts) {
+    if Rc::strong_count(&ts) == 1 && ts.capacity() <= MAX_POOLED_TS_CAP {
+        if let Some(v) = Rc::get_mut(&mut ts) {
+            v.clear();
+            let pool = ts_pool();
+            if pool.free.len() < MAX_POOLED_TS {
+                pool.free.push(ts);
+            }
+        }
+    }
+}
+
 pub fn empty() -> Ts {
-    Rc::new(Vec::new())
+    alloc_ts(0)
 }
 
 /// rustc's `Token::glue`: the token `a` followed jointly by `b` forms, if any.
@@ -331,18 +392,19 @@ pub fn push_stream(v: &mut Vec<Tree>, s: &Ts) {
     v.extend(it.cloned());
 }
 
-/// `TokenStream::push_stream` of a stream nothing else may hold: its trees moved, not copied, when nothing does.
-pub fn push_owned(v: &mut Vec<Tree>, s: Ts) {
+/// `TokenStream::push_stream` of a stream nothing else may hold: its trees moved, not copied, and its empty
+/// `Rc<Vec<Tree>>` returned to the pool when uniquely owned.
+pub fn push_owned(v: &mut Vec<Tree>, mut s: Ts) {
     v.reserve(s.len());
-    match Rc::try_unwrap(s) {
-        Ok(s) => {
-            let mut it = s.into_iter();
-            if let Some(first) = it.next() {
-                push_tree(v, first);
-            }
-            v.extend(it);
+    if let Some(sv) = Rc::get_mut(&mut s) {
+        let mut it = sv.drain(..);
+        if let Some(first) = it.next() {
+            push_tree(v, first);
         }
-        Err(s) => push_stream(v, &s),
+        v.extend(it);
+        recycle_ts(s);
+    } else {
+        push_stream(v, &s);
     }
 }
 

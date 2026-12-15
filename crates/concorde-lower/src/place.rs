@@ -27,8 +27,61 @@ impl Pl {
     }
 }
 
+/// Maximum `Base::Fr` frame high-water mark for promoting `17..=32 B` (`align <= 16`) structs/enums into direct
+/// frame slots (`Base::Fr`) instead of `Base::Far` (preserves `< 4096` byte/halfword reach and `COLOUR_MIN` colouring).
+const FR_SROA32_LIMIT: u32 = 2048;
+
+/// Decomposes a non-overlapping `<= 32 B` word-multiple copy into 1..=8 aligned `(offset, ir_ty)` scalar chunks.
+/// Returns `None` for non-word sizes (`3, 5, 6, 7, 9..`) or unaligned offsets so callers fall back to `OP_COPYN`/`OP_MEMCPY`.
+fn sroa_copy_chunks(n: u32, align8: bool, align4: bool, align2: bool) -> Option<([(u32, u8); 8], usize)> {
+    let mut out = [(0u32, 0u8); 8];
+    let mut k = 0usize;
+    match n {
+        32 | 28 | 24 | 20 | 16 | 12 | 8 => {
+            if align8 {
+                let mut off = 0u32;
+                while off + 8 <= n {
+                    out[k] = (off, TY_I64);
+                    k += 1;
+                    off += 8;
+                }
+                if off + 4 == n {
+                    out[k] = (off, TY_I32);
+                    k += 1;
+                }
+                Some((out, k))
+            } else if align4 {
+                let mut off = 0u32;
+                while off < n {
+                    out[k] = (off, TY_I32);
+                    k += 1;
+                    off += 4;
+                }
+                Some((out, k))
+            } else {
+                None
+            }
+        }
+        4 if align4 => {
+            out[0] = (0, TY_I32);
+            Some((out, 1))
+        }
+        2 if align2 => {
+            out[0] = (0, TY_I16);
+            Some((out, 1))
+        }
+        1 => {
+            out[0] = (0, TY_I8);
+            Some((out, 1))
+        }
+        _ => None,
+    }
+}
+
 impl Fx<'_, '_, '_> {
-    /// A fresh frame object: a slot for at most 16 bytes, else in the far area.
+    /// A fresh frame object: a direct `Base::Fr` slot for `<= 16 B` (or `17..=32 B` with `align <= 16` in non-coro
+    /// functions while `fr_top < 2048` so 3/4-word structs like `Vec<T>`, `String`, `regex::Match`, `BTreeMap::Handle`,
+    /// `regex_automata::Input` avoid `OP_FRAMEADDR`/`OP_MEMCPY` and participate in SROA/`x19..x26` pinning), else `Base::Far`.
     pub fn obj(&mut self, size: u32, align: u32) -> Pl {
         let align = align.max(1);
         // In a coroutine body an object lives in the coroutine when it is live across a suspension, else in the frame
@@ -57,19 +110,23 @@ impl Fx<'_, '_, '_> {
             self.huge_align = self.huge_align.max(a);
             return Pl { b: Base::Huge(o.min(u32::MAX as u64) as u32), off: 0, meta: None };
         }
-        if size > 16 {
+        if size > 32 || (size > 16 && (align > 16 || self.fr_top >= FR_SROA32_LIMIT || self.coro.is_some())) {
             let a = align.max(8);
             let o = (self.far_size + a - 1) & !(a - 1);
             self.far_size = o + size;
             self.far_align = self.far_align.max(a);
             return Pl { b: Base::Far(o), off: 0, meta: None };
         }
-        let o = self.b.slot_bytes(size.max(1), if size >= 8 { align.max(8) } else { align });
+        let sz = size.max(1);
+        let o = self.b.slot_bytes(sz, if size >= 8 { align.max(8) } else { align });
+        self.fr_top = self.fr_top.max(o.saturating_add(sz));
         Pl { b: Base::Fr(o), off: 0, meta: None }
     }
 
     pub fn tmp(&mut self, ty: u8) -> Slot {
-        self.b.slot(ty)
+        let s = self.b.slot(ty);
+        self.fr_top = self.fr_top.max(s.saturating_add(tsize(ty)));
+        s
     }
 
     pub fn konst(&mut self, ty: u8, v: u64) -> Slot {
@@ -165,83 +222,80 @@ impl Fx<'_, '_, '_> {
             if a == b {
                 return;
             }
-            // 2-word SROA: decompose aligned non-overlapping `<= 16 B` frame-to-frame copies into scalar `OP_COPY` ops
-            // so `&str`, `&[T]`, `slice::Iter<T>`, `Range<usize>`, `Option<u64>`, and `(usize, usize)` avoid `OP_COPYN`
-            // slot poisoning, copy-propagate/DCE dead temporaries, and pin into `x19..x22` + 1-word direct-reg ops.
+            // 3/4-word SROA: decompose aligned non-overlapping `<= 32 B` frame-to-frame copies into scalar `OP_COPY`
+            // ops so `Vec<T>`, `String`, `regex::Match`, `regex_automata::Input`, `BTreeMap::Handle`, `&str`, `&[T]`,
+            // `Range<usize>`, and `Option<T>` avoid `OP_COPYN` poisoning, copy-prop/DCE, and pin into `x19..x26`.
             let non_overlap = a.saturating_add(n) <= b || b.saturating_add(n) <= a;
-            if non_overlap && n <= 16 {
-                match n {
-                    16 if a.is_multiple_of(8)
-                        && b.is_multiple_of(8)
-                        && a + 16 <= reach(TY_I64)
-                        && b + 16 <= reach(TY_I64) =>
-                    {
-                        self.b.copy(TY_I64, a, b);
-                        self.b.copy(TY_I64, a + 8, b + 8);
-                        return;
-                    }
-                    12 if a.is_multiple_of(8)
-                        && b.is_multiple_of(8)
-                        && a + 12 <= reach(TY_I32)
-                        && b + 12 <= reach(TY_I32) =>
-                    {
-                        self.b.copy(TY_I64, a, b);
-                        self.b.copy(TY_I32, a + 8, b + 8);
-                        return;
-                    }
-                    12 if a.is_multiple_of(4)
-                        && b.is_multiple_of(4)
-                        && a + 12 <= reach(TY_I32)
-                        && b + 12 <= reach(TY_I32) =>
-                    {
-                        self.b.copy(TY_I32, a, b);
-                        self.b.copy(TY_I32, a + 4, b + 4);
-                        self.b.copy(TY_I32, a + 8, b + 8);
-                        return;
-                    }
-                    8 if a.is_multiple_of(8)
-                        && b.is_multiple_of(8)
-                        && a + 8 <= reach(TY_I64)
-                        && b + 8 <= reach(TY_I64) =>
-                    {
-                        self.b.copy(TY_I64, a, b);
-                        return;
-                    }
-                    8 if a.is_multiple_of(4)
-                        && b.is_multiple_of(4)
-                        && a + 8 <= reach(TY_I32)
-                        && b + 8 <= reach(TY_I32) =>
-                    {
-                        self.b.copy(TY_I32, a, b);
-                        self.b.copy(TY_I32, a + 4, b + 4);
-                        return;
-                    }
-                    4 if a.is_multiple_of(4)
-                        && b.is_multiple_of(4)
-                        && a + 4 <= reach(TY_I32)
-                        && b + 4 <= reach(TY_I32) =>
-                    {
-                        self.b.copy(TY_I32, a, b);
-                        return;
-                    }
-                    2 if a.is_multiple_of(2)
-                        && b.is_multiple_of(2)
-                        && a + 2 <= reach(TY_I16)
-                        && b + 2 <= reach(TY_I16) =>
-                    {
-                        self.b.copy(TY_I16, a, b);
-                        return;
-                    }
-                    1 if a + 1 <= reach(TY_I8) && b + 1 <= reach(TY_I8) => {
-                        self.b.copy(TY_I8, a, b);
-                        return;
-                    }
-                    _ => {}
+            if non_overlap
+                && n <= 32
+                && let Some((chunks, count)) = sroa_copy_chunks(
+                    n,
+                    a.is_multiple_of(8) && b.is_multiple_of(8),
+                    a.is_multiple_of(4) && b.is_multiple_of(4),
+                    a.is_multiple_of(2) && b.is_multiple_of(2),
+                )
+                && chunks[..count]
+                    .iter()
+                    .all(|&(off, ty)| a + off + tsize(ty) <= reach(ty) && b + off + tsize(ty) <= reach(ty))
+            {
+                for &(off, ty) in &chunks[..count] {
+                    self.b.copy(ty, a + off, b + off);
                 }
+                return;
             }
             if a < 4096 && b < 4096 && n <= 32768 {
                 self.b.op(OP_COPYN, TY_I8, 0, a, b, n);
                 return;
+            }
+        }
+        // `Base::Ptr <-> Base::Fr` SROA (`*x8_sret = val`, `*mut_ref = val`, `val = *ptr`, `slice[i]`):
+        // decompose `<= 32 B` aligned copies directly into 1..=8 `OP_STORE`/`OP_LOAD` ops with ZERO `OP_FRAMEADDR`
+        // and ZERO `OP_MEMCPY` so the frame struct stays unpoisoned and pins in `x19..x26`!
+        if !self.in_coro() && n <= 32 {
+            match (dst.b, src.b) {
+                (Base::Ptr(p), Base::Fr(f)) if p.is_multiple_of(8) && p + 8 <= reach(TY_PTR) => {
+                    let (f_base, p_base) = (f + src.off, dst.off);
+                    if let Some((chunks, count)) = sroa_copy_chunks(
+                        n,
+                        f_base.is_multiple_of(8) && p_base.is_multiple_of(8),
+                        f_base.is_multiple_of(4) && p_base.is_multiple_of(4),
+                        f_base.is_multiple_of(2) && p_base.is_multiple_of(2),
+                    ) && chunks[..count].iter().all(|&(off, ty)| {
+                        let sz = tsize(ty);
+                        f_base + off + sz <= reach(ty) && (p_base + off) / sz < 4096
+                    }) {
+                        for &(off, ty) in &chunks[..count] {
+                            self.b.store(ty, p, f_base + off, p_base + off);
+                        }
+                        return;
+                    }
+                }
+                (Base::Fr(f), Base::Ptr(p)) if p.is_multiple_of(8) && p + 8 <= reach(TY_PTR) => {
+                    let (f_base, p_base) = (f + dst.off, src.off);
+                    if let Some((chunks, count)) = sroa_copy_chunks(
+                        n,
+                        f_base.is_multiple_of(8) && p_base.is_multiple_of(8),
+                        f_base.is_multiple_of(4) && p_base.is_multiple_of(4),
+                        f_base.is_multiple_of(2) && p_base.is_multiple_of(2),
+                    ) && chunks[..count].iter().all(|&(off, ty)| {
+                        let sz = tsize(ty);
+                        f_base + off + sz <= reach(ty) && (p_base + off) / sz < 4096
+                    }) {
+                        // Guard `x = *x.next` where `p` itself resides inside the destination frame range `[f_base..f_base+n)`.
+                        let ptr = if count > 1 && p + 8 > f_base && p < f_base + n {
+                            let tmp = self.tmp(TY_PTR);
+                            self.b.copy(TY_PTR, tmp, p);
+                            tmp
+                        } else {
+                            p
+                        };
+                        for &(off, ty) in &chunks[..count] {
+                            self.b.load(ty, f_base + off, ptr, p_base + off);
+                        }
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
         if let (Base::Ptr(a), Base::Ptr(b)) = (dst.b, src.b)
@@ -326,5 +380,35 @@ impl Fx<'_, '_, '_> {
             Pl { b: Base::Ptr(d), off: 0, meta: None }
         };
         Ok((ptr, inner))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sroa_copy_chunks_covers_1_to_32_aligned_sizes_and_rejects_unaligned_or_odd() {
+        for &n in &[1u32, 2, 4, 8, 12, 16, 20, 24, 28, 32] {
+            let (chunks, k) = sroa_copy_chunks(n, true, true, true).expect("8-aligned word-multiple must decompose");
+            let mut covered = 0u32;
+            for &(off, ty) in &chunks[..k] {
+                let sz = tsize(ty);
+                assert_eq!(off, covered, "chunks must be contiguous for n={n}");
+                assert_eq!(off % sz, 0, "chunk offset must be naturally aligned for n={n}");
+                covered += sz;
+            }
+            assert_eq!(covered, n);
+        }
+        assert_eq!(sroa_copy_chunks(24, true, true, true).unwrap().1, 3, "24 B 8-aligned -> 3 x TY_I64");
+        assert_eq!(sroa_copy_chunks(32, true, true, true).unwrap().1, 4, "32 B 8-aligned -> 4 x TY_I64");
+        assert_eq!(sroa_copy_chunks(20, true, true, true).unwrap().1, 3, "20 B 8-aligned -> 8+8+4");
+        assert_eq!(sroa_copy_chunks(28, true, true, true).unwrap().1, 4, "28 B 8-aligned -> 8+8+8+4");
+        assert_eq!(sroa_copy_chunks(24, false, true, true).unwrap().1, 6, "24 B 4-aligned -> 6 x TY_I32");
+        assert_eq!(sroa_copy_chunks(32, false, true, true).unwrap().1, 8, "32 B 4-aligned -> 8 x TY_I32");
+        assert!(sroa_copy_chunks(24, false, false, true).is_none());
+        assert!(sroa_copy_chunks(3, true, true, true).is_none());
+        assert!(sroa_copy_chunks(6, true, true, true).is_none());
+        assert!(sroa_copy_chunks(36, true, true, true).is_none());
     }
 }

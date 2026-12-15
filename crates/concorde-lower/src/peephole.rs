@@ -771,6 +771,19 @@ fn gpr_cons_a_kind(op: &Op) -> u8 {
     }
 }
 
+/// Whether `op` is an `OP_STORE_IDX` whose 3rd input (`op.b`, `TY_I64` index) can be served from `FD` (`pack_fd(k)`).
+/// `OP_STORE_IDX` never writes a frame slot (`gpr_fill_d_kind == 0`), so `FD` is free to hold the cached index reg
+/// (`1w` direct-reg `str` when `CA`, `CB`, and `FD` are all cached, or `mov x16, x{ri}` in stencil fallback).
+#[inline]
+fn store_idx_cons_fd_ok(op: &Op) -> bool {
+    op.code == OP_STORE_IDX
+        && matches!(op.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
+        && {
+            let sub = (op.flags & 7) as u8;
+            sub == 0 || sub == TY_LOG2[op.ty as usize]
+        }
+}
+
 /// Exact GPR `FLAG_CB_SHIFT` consumer `(kind, field)` (`field == 2` for `op.b`, `field == 0` for `OP_STORE` /
 /// `OP_STORE_IDX` / `OP_ATOMIC_STORE` pointer `op.d`, `(0, 0)` ineligible), matching `Tables::cache_replacements`.
 #[inline]
@@ -1293,6 +1306,12 @@ fn pin_callee_saved_slots(
                 sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
             }
         }
+        if store_idx_cons_fd_ok(op) {
+            let s = op.b as usize;
+            if s < max_off && sc.clean_size(op.b, max_off) == 8 && aligned_and_in_reach(op.b, 4) {
+                sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+            }
+        }
         if op.code == OP_TLSADDR {
             seg_id += 1;
         }
@@ -1390,6 +1409,15 @@ fn pin_callee_saved_slots(
                 }
             }
         }
+        if store_idx_cons_fd_ok(op) {
+            let b_slot = op.b;
+            for (idx, &(slot, kind, _)) in pinned.iter().enumerate().take(n_pin) {
+                if slot == b_slot && kind == 4 {
+                    op.flags |= pack_fd(PIN_TAGS[idx]);
+                    break;
+                }
+            }
+        }
         if op.code == OP_PARAM || op_writes_single_scalar_d(op) {
             let d_slot = op.d;
             for (idx, &(slot, kind, reg_only)) in pinned.iter().enumerate().take(n_pin) {
@@ -1426,6 +1454,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
             | OP_STORE | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT
             | OP_ICMP_EQ..=OP_ICMP_SLE | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_BR_OVF | OP_RET
             | OP_RETI => true,
+            OP_STORE_IDX => store_idx_cons_fd_ok(op),
             OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S => {
                 matches!(op.flags & 7, 2 | 3) && matches!(op.ty, TY_I32 | TY_I64)
             }
@@ -1445,7 +1474,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
                 return;
             }
         }
-        // 2. Verify zero stack reads: every input slot must be served from `x12..x15` (`CA`/`CB`) or adjacent forwarding.
+        // 2. Verify zero stack reads: every input slot must be served from `x12..x15` (`CA`/`CB`/`FD`) or adjacent forwarding.
         let ca = unpack_ca(op.flags);
         let cb = unpack_cb(op.flags);
         let prev_ok = i > 1 && !is_head[i];
@@ -1461,7 +1490,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
                     } else if op.code == OP_LOAD_IDX {
                         (is_scratch_tag(ca) && aligned_and_in_reach(op.a, 4))
                             || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 3)
-                    } else if op.code == OP_STORE {
+                    } else if matches!(op.code, OP_STORE | OP_STORE_IDX) {
                         let ak = gpr_cons_a_kind(op);
                         is_scratch_tag(ca) && ak != 0 && aligned_and_in_reach(op.a, ak)
                     } else {
@@ -1471,14 +1500,18 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
                     }
                 }
                 2 => {
-                    let (bk, bf) = gpr_cons_b_kind(op);
-                    bf == 2
-                        && bk != 0
-                        && aligned_and_in_reach(op.b, bk)
-                        && (is_scratch_tag(cb) || (prev_ok && exact_forward_b_mov(&ops[i - 1], op)))
+                    if store_idx_cons_fd_ok(op) {
+                        is_scratch_tag(unpack_fd(op.flags)) && aligned_and_in_reach(op.b, 4)
+                    } else {
+                        let (bk, bf) = gpr_cons_b_kind(op);
+                        bf == 2
+                            && bk != 0
+                            && aligned_and_in_reach(op.b, bk)
+                            && (is_scratch_tag(cb) || (prev_ok && exact_forward_b_mov(&ops[i - 1], op)))
+                    }
                 }
                 0 => {
-                    op.code == OP_STORE
+                    matches!(op.code, OP_STORE | OP_STORE_IDX)
                         && aligned_and_in_reach(op.d, 4)
                         && (is_scratch_tag(cb) || (prev_ok && exact_can_forward_x9(&ops[i - 1], op) == 2))
                 }
@@ -2000,9 +2033,9 @@ pub(crate) fn optimize_ops(
         }
         match op.code {
             OP_FRAMEADDR => {
-                // `Base::Fr` objects are <= 16 B (`place.rs`); conservatively poison `[a, a+16)`.
+                // `Base::Fr` objects are <= 32 B (`place.rs`); conservatively poison `[a, a+32)`.
                 let lo = op.a as usize;
-                sc.poison_range(lo, lo.saturating_add(16), max_off);
+                sc.poison_range(lo, lo.saturating_add(32), max_off);
             }
             OP_COPYN => {
                 let n = op.b.max(1) as usize;
@@ -2475,6 +2508,11 @@ pub(crate) fn optimize_ops(
             continue;
         }
         let d = ops[i].d;
+        // Do not stamp `FLAG_DEAD_D` when consumed as `OP_STORE_IDX.b`: `OP_STORE_IDX` does not forward `r0` to `b`,
+        // so leaving it for Pass F lets `b` get `x12..x15` + `FLAG_REG_ONLY_D` and `1w` direct-reg `OP_STORE_IDX` (`FD`).
+        if store_idx_cons_fd_ok(&ops[i + 1]) && ops[i + 1].b == d {
+            continue;
+        }
         if sc.clean_size(d, max_off) != 0 && sc.reads[d as usize] == 1 && count_slot_reads(&ops[i + 1], d) == 1 {
             ops[i].flags |= FLAG_DEAD_D;
         }
@@ -2548,6 +2586,15 @@ pub(crate) fn optimize_ops(
                 }
             }
         }
+        if store_idx_cons_fd_ok(&ops[i]) && unpack_fd(ops[i].flags) == 0 {
+            let idx_slot = ops[i].b;
+            for k in 0..4 {
+                if reg_slot[k] == idx_slot && reg_kind[k] == 4 {
+                    ops[i].flags |= pack_fd(SCRATCH_TAGS[k]);
+                    break;
+                }
+            }
+        }
         // 2. Invalidate any cached scratch register whose slot is written by `ops[i]`.
         let (acc, n) = op_accesses(&ops[i]);
         for a in &acc[..n] {
@@ -2611,6 +2658,9 @@ pub(crate) fn optimize_ops(
                 }
                 let (jbk, jbf) = gpr_cons_b_kind(&ops[j]);
                 if jbk == prod && slot_of(&ops[j], jbf) == d {
+                    c += 1;
+                }
+                if prod == 4 && store_idx_cons_fd_ok(&ops[j]) && ops[j].b == d {
                     c += 1;
                 }
                 bb_cacheable += c.min(j_reads);
@@ -2758,23 +2808,26 @@ mod tests {
 
     #[test]
     fn peephole_preserves_frameaddr_escaped_slots() {
-        // Slot 16 has its address taken (`OP_FRAMEADDR` escapes `[16..32)`), so `OP_CONST 16, 42` MUST NOT be DCE'd
-        // or stamped `FLAG_DEAD_D` / `FLAG_REG_ONLY_D`; slots 32 and 40 ARE clean single-use adjacent temps.
+        // Slot 16 has its address taken (`OP_FRAMEADDR` escapes 32 B `[16..48)`), so `OP_CONST 16, 42` AND
+        // `OP_CONST 32, 99` (3rd word of a 24/32 B `Base::Fr` struct!) MUST NOT be DCE'd or stamped
+        // `FLAG_DEAD_D` / `FLAG_REG_ONLY_D`; slots 48 and 56 (outside `[16..48)`) ARE clean single-use adjacent temps.
         let mut sc = Scratch::default();
         let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PROLOGUE, TY_I64, 0, 80, 0),
             op(OP_CONST, TY_I64, 16, 42, 0),
-            op(OP_FRAMEADDR, TY_PTR, 32, 16, 0),
-            op(OP_LOAD, TY_I64, 40, 32, 0),
-            op(OP_RETI, TY_I64, 0, 40, 0),
+            op(OP_CONST, TY_I64, 32, 99, 0),
+            op(OP_FRAMEADDR, TY_PTR, 48, 16, 0),
+            op(OP_LOAD, TY_I64, 56, 48, 0),
+            op(OP_RETI, TY_I64, 0, 56, 0),
         ];
         let mut blocks = vec![];
         let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(new_len, 5);
+        assert_eq!(new_len, 6);
         assert_eq!(ops[0].flags, 0, "OP_FRAMEADDR must prevent frameless promotion");
         assert_eq!(ops[1], op(OP_CONST, TY_I64, 16, 42, 0));
-        assert_eq!(ops[2].flags & FLAG_DEAD_D, FLAG_DEAD_D);
-        assert_eq!(ops[3].flags & FLAG_DEAD_D, FLAG_DEAD_D);
+        assert_eq!(ops[2], op(OP_CONST, TY_I64, 32, 99, 0));
+        assert!(has_dead_d(ops[3].flags));
+        assert!(has_dead_d(ops[4].flags));
     }
 
     #[test]
@@ -3314,8 +3367,9 @@ mod tests {
         let mut blocks = vec![];
 
         // 1. `slice[idx] = val + 1`: `OP_PTRIDX(sh=3, base, idx)` + intervening pure `OP_ADDI` + `OP_STORE(d=t, a=v2, b=0)`
-        //    fuses into `OP_STORE_IDX(sh=3, d=base, a=v2, b=idx)`, caches `d` via `CB` and `a` via `CA`, keeps `idx`
-        //    materialized on stack (NO `FLAG_REG_ONLY_D` on `idx`!), and keeps prologue framed (`flags == 0`).
+        //    fuses into `OP_STORE_IDX(sh=3, d=base, a=v2, b=idx)`, caches `d` via `CB`, `a` via `CA`, AND `b` (index)
+        //    via `FD` (NO `FLAG_REG_ONLY_D` or `FLAG_DEAD_D` on `OP_STORE_IDX`!), marks `idx` `FLAG_REG_ONLY_D`, and
+        //    promotes the entire leaf to 0-word frameless (`flags == 4`) with 1-word direct-reg `str`!
         let mut fused = vec![
             op(OP_PROLOGUE, TY_I64, 0, 96, 0),
             Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
@@ -3332,8 +3386,53 @@ mod tests {
         assert_eq!((fused[5].ty, fused[5].flags & 7, fused[5].d, fused[5].a, fused[5].b), (TY_I64, 3, 16, 48, 24));
         assert_ne!(cb(fused[5].flags), 0, "OP_STORE_IDX base pointer `d` must be served from CB cache reg");
         assert_ne!(ca(fused[5].flags), 0, "OP_STORE_IDX stored value `a` must be served from CA cache reg");
-        assert_eq!(fused[2].flags & FLAG_REG_ONLY_D, 0, "OP_STORE_IDX index `b` reads [sp, #b] so must not be REG_ONLY_D");
-        assert_eq!(fused[0].flags, 0, "OP_STORE_IDX reads [sp, #b] so must not promote to frameless leaf");
+        assert_ne!(fd(fused[5].flags), 0, "OP_STORE_IDX index `b` must be served from FD cache reg for 1w str");
+        assert_eq!(fused[5].flags & FLAG_REG_ONLY_D, 0, "OP_STORE_IDX must never carry FLAG_REG_ONLY_D");
+        assert!(!has_dead_d(fused[5].flags), "OP_STORE_IDX must never carry FLAG_DEAD_D");
+        assert_ne!(fused[2].flags & FLAG_REG_ONLY_D, 0, "OP_STORE_IDX index `b` is 100% cached via FD -> REG_ONLY_D");
+        assert_eq!((fused[0].flags, fused[0].a), (4, 0), "1w direct-reg OP_STORE_IDX leaf must promote to frameless");
+
+        // 1b. Guard: mismatched scale (`sh = 4` on `TY_I64` where `TY_LOG2 == 3`) must NOT use `FD` for `b`, keeps
+        //     `idx` materialized on stack (`FLAG_REG_ONLY_D == 0`), and keeps prologue framed (`flags == 0`).
+        let mut mismatched = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
+            Op { code: OP_PTRIDX, ty: TY_I64, flags: 4, d: 40, a: 16, b: 24 },
+            op(OP_STORE, TY_I64, 40, 32, 0),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut mismatched, &mut blocks, 0, false, true);
+        assert_eq!(n, 6);
+        assert_eq!((mismatched[4].code, mismatched[4].flags & 7), (OP_STORE_IDX, 4));
+        assert_eq!(fd(mismatched[4].flags), 0, "mismatched scale must not stamp FD on OP_STORE_IDX");
+        assert_eq!(mismatched[2].flags & FLAG_REG_ONLY_D, 0);
+        assert_eq!(mismatched[0].flags, 0);
+
+        // 1c. Multi-BB loop (`for i in 0..n { dst[i] = i; } dst[0]`): `base` and `i` pin in `x19..x26` with
+        //     `FLAG_REG_ONLY_D`, and `OP_STORE_IDX` receives `CA`, `CB`, AND `FD` all from pinned `x19..x26`!
+        let mut store_loop = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
+            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 }, // base @ 16
+            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 }, // n @ 24
+            op(OP_CONST, TY_I64, 32, 0, 0),                                 // i @ 32 = 0
+            // Block 0 (loop head = op 4)
+            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 40, a: 16, b: 32 },
+            op(OP_STORE, TY_I64, 40, 32, 0),
+            op(OP_ADDI, TY_I64, 32, 32, 1),
+            op(OP_JMP_ULT, TY_I64, 0, 32, 24),
+            op(OP_LOAD, TY_I64, 48, 16, 0),
+            op(OP_RETI, TY_I64, 0, 48, 0),
+        ];
+        let mut sl_blocks = vec![4u32];
+        let n = optimize_ops(&mut sc, &mut store_loop, &mut sl_blocks, 0, false, true);
+        assert_eq!(n, 9);
+        assert_eq!((store_loop[4].code, store_loop[4].flags & 7), (OP_STORE_IDX, 3));
+        assert!(ca(store_loop[4].flags) >= 4 && cb(store_loop[4].flags) >= 4 && fd(store_loop[4].flags) >= 4);
+        assert_eq!(ca(store_loop[4].flags), fd(store_loop[4].flags), "dst[i] = i must read `i` from same pinned reg");
+        assert_ne!(store_loop[3].flags & FLAG_REG_ONLY_D, 0, "loop counter `i` must be 100% REG_ONLY_D");
+        assert_ne!(store_loop[5].flags & FLAG_REG_ONLY_D, 0, "loop `i += 1` must be 100% REG_ONLY_D");
 
         // 2. Guard: `TY_I128` has no `OP_STORE_IDX` stencil -> must NOT fuse.
         let mut i128_store = vec![

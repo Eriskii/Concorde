@@ -14,26 +14,49 @@ pub(super) fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> 
     if parent[0] != NONE || size[0] as usize != n {
         return Err(0);
     }
-    // The ends of the open subtrees, innermost last, with their nodes. Leaf nodes (`size == 1`) close immediately on
-    // the next index and never need pushing.
-    let mut open: Vec<(usize, usize)> = Vec::with_capacity(64);
-    open.push((0, n));
+    // Open subtrees `(global_parent, end_idx)`, stack-allocated for nesting depth <= 64 (zero heap allocs per file)
+    // with the top cached in registers so the ~60% leaf nodes (`size == 1`) verify in one comparison.
+    let mut stack = [(0u32, 0usize); 64];
+    let mut overflow: Vec<(u32, usize)> = Vec::new();
+    let mut len = 1usize;
+    let mut top_p = b;
+    let mut top_e = n;
+    stack[0] = (top_p, top_e);
     for j in 1..n {
         let s = size[j] as usize;
+        if s == 1 && j < top_e {
+            if parent[j] != top_p {
+                return Err(j);
+            }
+            continue;
+        }
         if s == 0 {
             return Err(j);
         }
         let end = j + s;
-        while open.last().is_some_and(|&(_, e)| e <= j) {
-            open.pop();
+        while len > 0 && top_e <= j {
+            len -= 1;
+            if len > 0 {
+                (top_p, top_e) = if len <= stack.len() { stack[len - 1] } else { overflow[len - 1 - stack.len()] };
+            }
         }
-        match open.last() {
-            Some(&(p, e)) if end <= e && parent[j] == b + p as u32 => {
-                if s > 1 {
-                    open.push((j, end));
+        if len == 0 || end > top_e || parent[j] != top_p {
+            return Err(j);
+        }
+        if s > 1 {
+            top_p = b + j as u32;
+            top_e = end;
+            if len < stack.len() {
+                stack[len] = (top_p, top_e);
+            } else {
+                let oi = len - stack.len();
+                if oi < overflow.len() {
+                    overflow[oi] = (top_p, top_e);
+                } else {
+                    overflow.push((top_p, top_e));
                 }
             }
-            _ => return Err(j),
+            len += 1;
         }
     }
     Ok(())

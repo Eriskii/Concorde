@@ -10,7 +10,7 @@ use concorde_ty::solve_cpu::Status;
 
 /// Whether closure `n` has a parameter without a type annotation (whose type the expected signature gives).
 fn untyped_params(b: &crate::ast::Body, n: u32) -> bool {
-    b.kid_list(n).into_iter().any(|c| b.kind[c as usize] == k::PARAM && b.fl(c) & k::F_HAS_TY == 0)
+    b.children(n).any(|c| b.kind[c as usize] == k::PARAM && b.fl(c) & k::F_HAS_TY == 0)
 }
 
 impl Chk<'_> {
@@ -536,7 +536,7 @@ impl Chk<'_> {
                 let (ins, out) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
                 self.call_args(bi, p.node, args, &ins, out, l[0]);
                 if let Some(last) = steps.iter().rposition(|&ov| ov) {
-                    let callee = base + self.bodies[bi].kid_list(p.node - base)[0];
+                    let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
                     for &ov in &steps[..=last] {
                         self.record_adj(callee, Adj::Deref { overloaded: ov });
                     }
@@ -556,7 +556,7 @@ impl Chk<'_> {
                     };
                     self.call_args(bi, p.node, args, &ins, out, hdr);
                     if let Some(last) = steps.iter().rposition(|&ov| ov) {
-                        let callee = base + self.bodies[bi].kid_list(p.node - base)[0];
+                        let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
                         for &ov in &steps[..=last] {
                             self.record_adj(callee, Adj::Deref { overloaded: ov });
                         }
@@ -592,7 +592,7 @@ impl Chk<'_> {
         // The callee's derefs up to its last overloaded one are its adjustments (the lowering applies them, then
         // peels the rest).
         if let Some(last) = steps.iter().rposition(|&ov| ov) {
-            let callee = base + self.bodies[bi].kid_list(p.node - base)[0];
+            let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
             for &ov in &steps[..=last] {
                 self.record_adj(callee, Adj::Deref { overloaded: ov });
             }

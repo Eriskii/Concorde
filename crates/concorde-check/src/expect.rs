@@ -446,7 +446,7 @@ impl Chk<'_> {
                 // An argument of a call or method call (checked against its formal input type: `call((Box::new(|_|
                 // ()),))` against `(Box<dyn Fn(i32)>,)`) or a field's value in a struct literal (rustc's
                 // `check_argument_types`, `check_expr_struct_fields`).
-                k::E_CALL | k::E_METHOD if b.kid_list(p).first() != Some(&c) => return true,
+                k::E_CALL | k::E_METHOD if b.first_kid(p) != Some(c) => return true,
                 k::E_FIELD_INIT => return true,
                 // The value of an assignment, checked against the place's type (rustc's `check_expr_assign`):
                 // crossbeam's `select!` writes `sel[i] = (r, i, ptr)` with `r: &Receiver<T>` into a
@@ -460,10 +460,10 @@ impl Chk<'_> {
                     });
                     return kids.get(1) == Some(&c) && !destructures;
                 }
-                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
+                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.last_kid(p) == Some(c),
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
-                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kid_list(blk).last() != Some(&p) {
+                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.last_kid(blk) != Some(p) {
                         return false;
                     }
                     if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
@@ -474,7 +474,7 @@ impl Chk<'_> {
                     if cl != NONE
                         && b.kind[cl as usize] == k::E_CLOSURE
                         && b.fl(cl) & k::F_CL_RET != 0
-                        && b.kid_list(cl).last() == Some(&blk)
+                        && b.last_kid(cl) == Some(blk)
                     {
                         return true;
                     }
@@ -493,26 +493,26 @@ impl Chk<'_> {
                 // An element of an array literal after the first is checked against the element type the ones
                 // before it decided (rustc's `check_expr_array`: `[("a", f as fn()), ("b", g)]` reifies `g`); the first
                 // has the array's expectation.
-                k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
+                k::E_ARRAY if b.first_kid(p) != Some(c) => return true,
                 k::E_ARRAY => c = p,
                 // The operand of a borrow has the expected referent (rustc's `check_expr_addr_of`: `&[(1, &[7, 8])]`
                 // against `&[(u64, &[u8])]` checks the array, then the tuples, against it).
                 k::E_REF if b.fl(p) & k::F_REF_RAW == 0 => c = p,
                 // An element of a tuple that has an expected type (rustc's `check_expr_tup`), a repeat's element.
                 k::E_TUPLE => c = p,
-                k::E_REPEAT if b.kids(p).first() == Some(&c) => c = p,
+                k::E_REPEAT if b.first_kid(p) == Some(c) => c = p,
                 // The body of a closure given as an argument, when it ends in a call: its `Fn*` bound gives the return
                 // type it is checked against, which rustc deduces before it checks the body, so the call's arguments
                 // have their expected inputs (rule 1050). (Not a tuple or array body: rustc's expectation then is
                 // mostly the bound's unknown output, and its elements coerce to nothing.)
                 k::E_CLOSURE => {
-                    return b.kid_list(p).last() == Some(&c) && Self::closure_is_arg(b, p) && Self::ends_in_call(b, c);
+                    return b.last_kid(p) == Some(c) && Self::closure_is_arg(b, p) && Self::ends_in_call(b, c);
                 }
                 // The initializer of a const or static has the declared type.
                 _ if p == 0 && b.parent[0] == NONE && b.kind[0] != k::E_CLOSURE => return true,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
-                k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
-                k::ARM if b.kid_list(p).last() == Some(&c) => {
+                k::E_IF if b.first_kid(p) != Some(c) => c = p,
+                k::ARM if b.last_kid(p) == Some(c) => {
                     let m = b.parent[p as usize];
                     if m == NONE {
                         return false;
@@ -532,8 +532,8 @@ impl Chk<'_> {
             match b.kind[n as usize] {
                 k::E_CALL | k::E_METHOD => return true,
                 k::E_BLOCK if b.fl(n) & k::F_TRY == 0 && Self::coro_block_flavor(b, n).is_none() => {
-                    match b.kid_list(n).last() {
-                        Some(&s) if b.kind[s as usize] == k::STMT_EXPR => n = b.unparen(b.kid_list(s)[0]),
+                    match b.last_kid(n) {
+                        Some(s) if b.kind[s as usize] == k::STMT_EXPR => n = b.unparen(b.first_kid(s).unwrap()),
                         _ => return false,
                     }
                 }
@@ -551,7 +551,7 @@ impl Chk<'_> {
             c = p;
             p = b.parent[p as usize];
         }
-        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.kid_list(p).first() != Some(&c)
+        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.first_kid(p) != Some(c)
     }
 
     /// Expression `e` is checked against the known type `t` (rustc's `ExpectHasType`: an annotated `let`'s initializer,
@@ -565,7 +565,7 @@ impl Chk<'_> {
         let ge = self.g(bi, e);
         let has_arms = match b.kind[e as usize] {
             k::E_IF => b.fl(e) & k::F_HAS_ELSE != 0,
-            k::E_MATCH => b.kid_list(e).len() > 1,
+            k::E_MATCH => b.has_two_kids(e),
             // Without a `break` a `loop` is `!`, which coerces to anything.
             k::E_LOOP => self.has_break[ge as usize],
             // A plain, `const`, or labeled block (not a coroutine or `try` one): a labeled one coerces its tail anyway.

@@ -4173,3 +4173,246 @@ fn direct_reg_jmpz_jmpnz_execute_and_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "w29_jmpz_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 30 Rule-0 test: 1-word direct-register `OP_STORE_IDX` (`str{b,h,,} w/x{ra}, [x{rb}, x{ri}{, lsl #s}]`,
+/// with `CA` = value `op.a`, `CB` = base ptr `op.d`, `FD` = index `op.b`) across `TY_I8`, `TY_I16`, `TY_I32`,
+/// `TY_I64`, `TY_PTR` (scaled & unscaled, low & high 4-bit register tags), PLUS stencil-fallback `rep_w2`
+/// (`mov x16, x{ri}`) with poisoned stack index slots proving `[sp, #b]` is never read when `FD != 0`, and 100%
+/// GPU == CPU byte-identity (whole & stripped).
+#[test]
+fn direct_reg_store_idx_and_cached_index_fallback_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    // 1. Standalone leaf module asserting exact 1-word emission for all 9 direct-reg `OP_STORE_IDX` shapes.
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 2, blocks: 4 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let p_base = b.slot(TY_PTR);
+        let p_idx = b.slot(TY_I64);
+        let p_val = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_PTR, pack_fd(1) | FLAG_REG_ONLY_D, p_base, 0, 0); // 1w: mov x12, x0
+        b.op(OP_PARAM, TY_I64, 1 | pack_fd(2) | FLAG_REG_ONLY_D, p_idx, 0, 0); // 1w: mov x13, x1
+        b.op(OP_PARAM, TY_I64, 2 | pack_fd(13) | FLAG_REG_ONLY_D, p_val, 0, 0); // 1w: mov x15, x2
+        let regs = pack_ca(13) | pack_cb(1) | pack_fd(2);
+        for (ty, sub) in [
+            (TY_I8, 0u16),
+            (TY_I16, 0),
+            (TY_I16, 1),
+            (TY_I32, 0),
+            (TY_I32, 2),
+            (TY_I64, 0),
+            (TY_I64, 3),
+            (TY_PTR, 0),
+            (TY_PTR, 3),
+        ] {
+            b.op(OP_STORE_IDX, ty, sub | regs, p_base, p_val, p_idx); // 1w each
+        }
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0); // 1w: ret
+        b.finish();
+        ms.ops.as_mut_slice()[start].flags = 4; // frameless 0w prologue
+
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/w30_store_idx_size")).unwrap();
+        assert_eq!(tm.text_bytes, 13 * 4, "0w pro + 3w params + 9*1w direct OP_STORE_IDX + 1w ret = 13 words");
+        assert!(both(&ctx, &be, &cpu, &ms, "w30_store_idx_exact").is_some(), "w30_store_idx_exact compiles");
+    }
+
+    // 2. End-to-end execution: direct-reg `1w` `OP_STORE_IDX` + poisoned-stack `rep_w2` fallback + GPU == CPU twin.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 32 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+
+    let f_test = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_test, 0);
+        let trap = b.new_block();
+        let buf = b.slot_bytes(64, 8);
+        let base_s = b.slot(TY_PTR);
+        b.frame_addr(base_s, buf);
+        // Zero all 64 bytes of `buf` via 8 stores.
+        let z64 = b.konst_new(TY_I64, 0);
+        for off in (0..64u32).step_by(8) {
+            b.store(TY_I64, base_s, z64, off);
+        }
+
+        // Cache `base` in both low `k=1` (`x12`) and high 4-bit callee-saved `k=11` (`x25`).
+        let base_1 = b.slot(TY_PTR);
+        let base_11 = b.slot(TY_PTR);
+        b.op(OP_COPY, TY_PTR, pack_fd(1) | FLAG_REG_ONLY_D, base_1, base_s, 0);
+        b.op(OP_COPY, TY_PTR, pack_fd(11) | FLAG_REG_ONLY_D, base_11, base_s, 0);
+
+        let v_reg = b.slot(TY_I64);
+        let i_reg = b.slot(TY_I64);
+
+        // A1. `TY_I8`, `sub=0`, `ca=13(x15)`, `cb=11(x25)`, `fd=2(x13)` -> `buf[3] = 0x5A`
+        b.op(OP_CONST, TY_I8, pack_fd(13) | FLAG_REG_ONLY_D, v_reg, 0x5A, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(2) | FLAG_REG_ONLY_D, i_reg, 3, 0);
+        b.op(OP_STORE_IDX, TY_I8, pack_ca(13) | pack_cb(11) | pack_fd(2), base_11, v_reg, i_reg);
+
+        // A2. `TY_I16`, `sub=0` (unscaled byte 4), `ca=4(x19)`, `cb=1(x12)`, `fd=12(x26)` -> `0x1234`
+        b.op(OP_CONST, TY_I16, pack_fd(4) | FLAG_REG_ONLY_D, v_reg, 0x1234, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(12) | FLAG_REG_ONLY_D, i_reg, 4, 0);
+        b.op(OP_STORE_IDX, TY_I16, pack_ca(4) | pack_cb(1) | pack_fd(12), base_1, v_reg, i_reg);
+
+        // A3. `TY_I16`, `sub=1` (scaled idx 3 -> byte 6), `ca=13(x15)`, `cb=11(x25)`, `fd=4(x19)` -> `0x5678`
+        b.op(OP_CONST, TY_I16, pack_fd(13) | FLAG_REG_ONLY_D, v_reg, 0x5678, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(4) | FLAG_REG_ONLY_D, i_reg, 3, 0);
+        b.op(OP_STORE_IDX, TY_I16, 1 | pack_ca(13) | pack_cb(11) | pack_fd(4), base_11, v_reg, i_reg);
+
+        // A4. `TY_I32`, `sub=0` (unscaled byte 8), `ca=2(x13)`, `cb=11(x25)`, `fd=13(x15)` -> `0x1122_3344`
+        b.op(OP_CONST, TY_I32, pack_fd(2) | FLAG_REG_ONLY_D, v_reg, 0x1122_3344, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(13) | FLAG_REG_ONLY_D, i_reg, 8, 0);
+        b.op(OP_STORE_IDX, TY_I32, pack_ca(2) | pack_cb(11) | pack_fd(13), base_11, v_reg, i_reg);
+
+        // A5. `TY_I32`, `sub=2` (scaled idx 3 -> byte 12), `ca=12(x26)`, `cb=1(x12)`, `fd=3(x14)` -> `0x5566_7788`
+        b.op(OP_CONST, TY_I32, pack_fd(12) | FLAG_REG_ONLY_D, v_reg, 0x5566_7788, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(3) | FLAG_REG_ONLY_D, i_reg, 3, 0);
+        b.op(OP_STORE_IDX, TY_I32, 2 | pack_ca(12) | pack_cb(1) | pack_fd(3), base_1, v_reg, i_reg);
+
+        // A6. `TY_I64`, `sub=0` (unscaled byte 16), `ca=4(x19)`, `cb=11(x25)`, `fd=13(x15)` -> `0x1122_3344_5566_7788`
+        b.op(OP_CONST, TY_I64, pack_fd(4) | FLAG_REG_ONLY_D, v_reg, 0x5566_7788, 0x1122_3344);
+        b.op(OP_CONST, TY_I64, pack_fd(13) | FLAG_REG_ONLY_D, i_reg, 16, 0);
+        b.op(OP_STORE_IDX, TY_I64, pack_ca(4) | pack_cb(11) | pack_fd(13), base_11, v_reg, i_reg);
+
+        // A7. `TY_I64`, `sub=3` (scaled idx 3 -> byte 24), `ca=13(x15)`, `cb=1(x12)`, `fd=12(x26)` -> `0x0102_0304_0506_0708`
+        b.op(OP_CONST, TY_I64, pack_fd(13) | FLAG_REG_ONLY_D, v_reg, 0x0506_0708, 0x0102_0304);
+        b.op(OP_CONST, TY_I64, pack_fd(12) | FLAG_REG_ONLY_D, i_reg, 3, 0);
+        b.op(OP_STORE_IDX, TY_I64, 3 | pack_ca(13) | pack_cb(1) | pack_fd(12), base_1, v_reg, i_reg);
+
+        // A8. `TY_PTR`, `sub=3` (scaled idx 4 -> byte 32) and `sub=0` (unscaled byte 40) -> store `base`
+        b.op(OP_CONST, TY_I64, pack_fd(4) | FLAG_REG_ONLY_D, i_reg, 4, 0);
+        b.op(OP_STORE_IDX, TY_PTR, 3 | pack_ca(11) | pack_cb(1) | pack_fd(4), base_1, base_11, i_reg);
+        b.op(OP_CONST, TY_I64, pack_fd(2) | FLAG_REG_ONLY_D, i_reg, 40, 0);
+        b.op(OP_STORE_IDX, TY_PTR, pack_ca(1) | pack_cb(11) | pack_fd(2), base_11, base_1, i_reg);
+
+        // B. Stencil-fallback `rep_w2` (`mov x16, x{ri}`) tests with POISONED `[sp, #poison_idx] = 0x7FFF_0000`!
+        //    If `ldr x16, [sp, #poison_idx]` were NOT replaced by `mov x16, x{ri}`, storing to `[base + 0x7FFF_0000*s]`
+        //    would immediately SIGSEGV.
+        let poison_idx = b.konst_new(TY_I64, 0x7FFF_0000);
+
+        // B1. ONLY `FD` (`k=12 -> x26`) cached (`CA=0`, `CB=0`, `TY_I32 sub=2`, idx 12 -> byte 48): `0xABCD_1234`
+        let v_b1 = b.konst_new(TY_I32, 0xABCD_1234);
+        b.op(OP_CONST, TY_I64, pack_fd(12) | FLAG_REG_ONLY_D, poison_idx, 12, 0);
+        b.op(OP_STORE_IDX, TY_I32, 2 | pack_fd(12), base_s, v_b1, poison_idx);
+
+        // B2. `fwd_x9` (`OP_COPY` producing `base_tmp` immediately before `OP_STORE_IDX`) + `FD` (`k=13 -> x15`) cached
+        //     (`CA=0`, `CB=0`, `TY_I32 sub=2`, idx 13 -> byte 52): `0xDEAD_BEEF`
+        let v_b2 = b.konst_new(TY_I32, 0xDEAD_BEEF);
+        b.op(OP_CONST, TY_I64, pack_fd(13) | FLAG_REG_ONLY_D, poison_idx, 13, 0);
+        let base_fwd = b.slot(TY_PTR);
+        b.op(OP_COPY, TY_PTR, 0, base_fwd, base_s, 0);
+        b.op(OP_STORE_IDX, TY_I32, 2 | pack_fd(13), base_fwd, v_b2, poison_idx);
+
+        // B3. 5-word mismatched-scale stencil (`TY_I8 sub=3` -> `lsl #3`, idx 7 -> byte 56) with `CA` + `CB` + `FD` ALL
+        //     cached (`direct_reg_words == NO_DIRECT`, all three `rep_w0`/`rep_w1`/`rep_w2` fire + `fill_d_mov == 0`!):
+        b.op(OP_CONST, TY_I8, pack_fd(2) | FLAG_REG_ONLY_D, v_reg, 0x77, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(3) | FLAG_REG_ONLY_D, poison_idx, 7, 0);
+        b.op(OP_STORE_IDX, TY_I8, 3 | pack_ca(2) | pack_cb(11) | pack_fd(3), base_11, v_reg, poison_idx);
+
+        // B4. `CB` + `FD` cached (`CA=0`, `TY_I16 sub=1`, idx 29 -> byte 58): `0xBEEF`
+        let v_b4 = b.konst_new(TY_I16, 0xBEEF);
+        b.op(OP_CONST, TY_I64, pack_fd(4) | FLAG_REG_ONLY_D, poison_idx, 29, 0);
+        b.op(OP_STORE_IDX, TY_I16, 1 | pack_cb(11) | pack_fd(4), base_11, v_b4, poison_idx);
+
+        // B5. `TY_F32 sub=2` (`CA=0`, `CB=0`, `FD=12 -> x26`, idx 15 -> byte 60): `0x3F80_0000` (`1.0f32`)
+        let v_b5 = b.konst_new(TY_F32, 0x3F80_0000);
+        b.op(OP_CONST, TY_I64, pack_fd(12) | FLAG_REG_ONLY_D, poison_idx, 15, 0);
+        b.op(OP_STORE_IDX, TY_F32, 2 | pack_fd(12), base_s, v_b5, poison_idx);
+
+        // Verify every written value in `buf[0..64]`.
+        let check_u64 = |b: &mut FuncBuilder, base_s: u32, off: u32, expect: u64| {
+            let got = b.slot(TY_I64);
+            b.load(TY_I64, got, base_s, off);
+            let exp = b.konst_new(TY_I64, expect);
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I64, 0, ok.0, got, exp);
+            b.br(trap);
+            b.place(ok);
+        };
+        let check_u32 = |b: &mut FuncBuilder, base_s: u32, off: u32, expect: u32| {
+            let got = b.slot(TY_I32);
+            b.load(TY_I32, got, base_s, off);
+            let exp = b.konst_new(TY_I32, expect as u64);
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I32, 0, ok.0, got, exp);
+            b.br(trap);
+            b.place(ok);
+        };
+        // Byte 0..8: [0, 0, 0, 0x5A, 0x34, 0x12, 0x78, 0x56] = 0x5678_1234_5A00_0000
+        check_u64(&mut b, base_s, 0, 0x5678_1234_5A00_0000);
+        check_u32(&mut b, base_s, 8, 0x1122_3344);
+        check_u32(&mut b, base_s, 12, 0x5566_7788);
+        check_u64(&mut b, base_s, 16, 0x1122_3344_5566_7788);
+        check_u64(&mut b, base_s, 24, 0x0102_0304_0506_0708);
+        for off in [32u32, 40] {
+            let got = b.slot(TY_PTR);
+            b.load(TY_PTR, got, base_s, off);
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I64, 0, ok.0, got, base_s);
+            b.br(trap);
+            b.place(ok);
+        }
+        check_u32(&mut b, base_s, 48, 0xABCD_1234);
+        check_u32(&mut b, base_s, 52, 0xDEAD_BEEF);
+        // Byte 56..64: [0x77, 0x00, 0xEF, 0xBE, 0x00, 0x00, 0x80, 0x3F] = 0x3F80_0000_BEEF_0077
+        check_u64(&mut b, base_s, 56, 0x3F80_0000_BEEF_0077);
+
+        let ok_ret = b.konst_new(TY_I64, 0);
+        b.op(OP_RETI, TY_I64, 5, 0, ok_ret, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6; // 4-pair frame (`x19..x26`) for `x19`/`x25`/`x26`
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        let r = b.call(f_test, &[], Some(TY_I64)).unwrap();
+        let ok = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok.0, r, 0);
+        b.br(trap);
+        b.place(ok);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.place(trap);
+        b.trap();
+        b.finish();
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "w30_store_idx_whole").expect("w30_store_idx_whole compiles");
+    assert!(codesign_ok(&path), "w30_store_idx_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "w30_store_idx_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/w30_store_idx_strip"), format!("{c}/w30_store_idx_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "w30_store_idx_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "w30_store_idx_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "w30_store_idx_strip: ok={ok} out={out:?}");
+}

@@ -539,9 +539,10 @@ impl Expander {
             let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
             let mut u = Vec::new();
             for q in t0..t1 {
-                let (kd, a) = (okind[q], oaux[q]);
+                let a = oaux[q];
                 if a >= first_dyn
-                    && is_sym(kd, a)
+                    && a != NO_SYM
+                    && is_sym(okind[q], a)
                     && sym_known[a as usize].is_none()
                     && seen_gen[a as usize] != gen_id
                 {
@@ -663,14 +664,18 @@ impl Expander {
                             cols.ctx.slice_mut(d, e).fill(c);
                             let map = &ls.map;
                             let crate_sym = ls.crate_sym;
-                            for (off, q) in (t0..t1).enumerate() {
-                                let dst = d + off;
-                                let (kd, a) = (okind[q], oaux[q]);
+                            let dlo = cols.lo.slice_mut(d, e);
+                            let dhi = cols.hi.slice_mut(d, e);
+                            let daux = cols.aux.slice_mut(d, e);
+                            for (dst, &src_lo) in dlo.iter_mut().zip(&olo[t0..t1]) {
+                                *dst = src_lo + shift;
+                            }
+                            for (dst, &src_hi) in dhi.iter_mut().zip(&ohi[t0..t1]) {
+                                *dst = src_hi + shift;
+                            }
+                            for ((&kd, &a), dst) in okind[t0..t1].iter().zip(&oaux[t0..t1]).zip(daux.iter_mut()) {
                                 let a = if is_sym(kd, a) { map[a as usize] } else { a };
-                                let a = if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a };
-                                cols.lo.set(dst, olo[q] + shift);
-                                cols.hi.set(dst, ohi[q] + shift);
-                                cols.aux.set(dst, a);
+                                *dst = if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a };
                             }
                         }
                     }

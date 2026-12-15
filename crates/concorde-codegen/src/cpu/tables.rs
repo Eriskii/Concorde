@@ -250,7 +250,7 @@ impl Tables {
     #[inline]
     pub fn fill_d_mov(&self, op: &Op) -> u32 {
         let rd = cache_reg(unpack_fd(op.flags));
-        if rd == 0 {
+        if rd == 0 || op.code == OP_STORE_IDX {
             return 0;
         }
         if op.code == OP_PARAM {
@@ -271,11 +271,11 @@ impl Tables {
     }
 
     /// Zero-word-delta `x12..x15` / `x19..x26` register-cache operand replacements for a stencil op: returns
-    /// `(rep_w0, rep_w1)` replacing word 0 / word 1 `ldr` with `mov` when `unpack_ca` / `unpack_cb` maps to a valid
-    /// cache register and the replaced slot is aligned and in direct reach (twin of `cache_replacements` in
-    /// `cg_prelude.metal`).
+    /// `(rep_w0, rep_w1, rep_w2)` replacing word 0 / word 1 / word 2 `ldr` with `mov` when `unpack_ca` / `unpack_cb`
+    /// / `unpack_fd` (`OP_STORE_IDX` index `op.b`) maps to a valid cache register and the replaced slot is aligned and
+    /// in direct reach (twin of `cache_replacements` in `cg_prelude.metal`).
     #[inline]
-    pub fn cache_replacements(&self, op: &Op, info1: u32) -> (u32, u32) {
+    pub fn cache_replacements(&self, op: &Op, info1: u32) -> (u32, u32, u32) {
         let ra = cache_reg(unpack_ca(op.flags));
         let rb = cache_reg(unpack_cb(op.flags));
         let cons = (info1 >> 19) & 7;
@@ -317,7 +317,14 @@ impl Tables {
                 rep_w1 = (if s == 3 { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16);
             }
         }
-        (rep_w0, rep_w1)
+        let mut rep_w2 = 0u32;
+        if op.code == OP_STORE_IDX {
+            let ri = cache_reg(unpack_fd(op.flags));
+            if ri != 0 && (op.b & 7) == 0 && (op.b >> 3) < 4096 {
+                rep_w2 = 0xAA00_03F0 | (ri << 16);
+            }
+        }
+        (rep_w0, rep_w1, rep_w2)
     }
 }
 
@@ -422,6 +429,15 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
         }
         OP_LOAD_IDX => {
             if rb != 0 && rd != 0 && reg_only && (ty <= TY_I64 || ty == TY_PTR) {
+                let s = if ty == TY_PTR { 3u32 } else { ty as u32 };
+                let sub = flags & 7;
+                if sub == 0 || sub == s { 1 } else { NO_DIRECT }
+            } else {
+                NO_DIRECT
+            }
+        }
+        OP_STORE_IDX => {
+            if rb != 0 && rd != 0 && (ty <= TY_I64 || ty == TY_PTR) {
                 let s = if ty == TY_PTR { 3u32 } else { ty as u32 };
                 let sub = flags & 7;
                 if sub == 0 || sub == s { 1 } else { NO_DIRECT }
@@ -577,6 +593,11 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
             let s = if op.ty == TY_PTR { 3u32 } else { op.ty as u32 };
             let scaled = u32::from((flags & 7) != 0);
             0x3860_6800 | (s << 30) | (rb << 16) | (scaled << 12) | (ra << 5) | rd
+        }
+        OP_STORE_IDX => {
+            let s = if op.ty == TY_PTR { 3u32 } else { op.ty as u32 };
+            let scaled = u32::from((flags & 7) != 0);
+            0x3820_6800 | (s << 30) | (rd << 16) | (scaled << 12) | (rb << 5) | ra
         }
         OP_PTRIDX => 0x8B00_0000 | (rb << 16) | ((flags & 7) << 10) | (ra << 5) | rd,
         OP_JMPNZ => 0x3400_0040 | ra,

@@ -313,45 +313,111 @@ pub(super) fn pack_image_size(img: &Image) -> usize {
 
 /// Pack blob | regions | patches | relocs | unwind_recs (each 16-aligned) straight into `dst` (unified-memory scratch
 /// buffer, avoiding an intermediate `Vec<u8>` copy). When `remap` is `Some`, remaps unwind record op indices on the
-/// fly for live-op compaction. Returns `(blob_len, regions_off, patches_off, relocs_off, unwind_off)`.
+/// fly for live-op compaction. Parallelizes large `blob` copies and `relocs`/`unwind_recs` packing across
+/// `shared_pool()` (100% deterministic, bit-identical to serial). Returns `(blob_len, regions_off, patches_off,
+/// relocs_off, unwind_off)`.
 pub(super) fn pack_image_into(
     img: &Image,
     dst: &mut [u8],
-    remap: Option<&dyn Fn(u32) -> u32>,
+    remap: Option<&(dyn Fn(u32) -> u32 + Sync)>,
 ) -> (usize, usize, usize, usize, usize) {
     let blob_len = img.blob.len().next_multiple_of(16);
-    dst[..img.blob.len()].copy_from_slice(&img.blob);
+    let regions_off = blob_len;
+    let patches_off = regions_off + img.regions.len() * 16;
+    let relocs_off = patches_off + img.patches.len() * 16;
+    let unwind_off = relocs_off + img.relocs.len() * 16;
+    let end_pos = unwind_off + img.unwind_recs.len() * 16;
+    assert!(dst.len() >= end_pos + 16);
+
+    const BLOB_PAR_MIN: usize = 4 << 20;
+    const BLOB_CHUNK: usize = 1 << 20;
+    if img.blob.len() >= BLOB_PAR_MIN {
+        let src_base = img.blob.as_ptr() as usize;
+        let dst_base = dst.as_mut_ptr() as usize;
+        let blen = img.blob.len();
+        crate::cpu::par_chunks(concorde_cpu::shared_pool(), blen.div_ceil(BLOB_CHUNK), 1, &|lo, hi| {
+            let src = src_base as *const u8;
+            let out = dst_base as *mut u8;
+            for k in lo..hi {
+                let at = k * BLOB_CHUNK;
+                let len = (blen - at).min(BLOB_CHUNK);
+                // SAFETY: disjoint 1 MiB slices within `img.blob` and `dst[..blen]`.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(at), out.add(at), len) };
+            }
+        });
+    } else {
+        dst[..img.blob.len()].copy_from_slice(&img.blob);
+    }
     dst[img.blob.len()..blob_len].fill(0);
-    let mut pos = blob_len;
-    let put = |dst: &mut [u8], pos: &mut usize, r: [u32; 4]| {
-        for w in r {
-            dst[*pos..*pos + 4].copy_from_slice(&w.to_le_bytes());
-            *pos += 4;
+
+    #[inline]
+    unsafe fn put_rec(p: *mut u8, r: [u32; 4]) {
+        for (k, w) in r.into_iter().enumerate() {
+            let bytes = w.to_le_bytes();
+            // SAFETY: caller guarantees `p..p+16` is valid and uniquely owned.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(k * 4), 4) };
         }
-    };
-    let regions_off = pos;
-    for &r in &img.regions {
-        put(dst, &mut pos, r);
     }
-    let patches_off = pos;
-    for &p in &img.patches {
-        put(dst, &mut pos, p);
+
+    let dst_base = dst.as_mut_ptr() as usize;
+    // SAFETY: `regions_off` and `patches_off` are disjoint and within `dst[..relocs_off]`.
+    unsafe {
+        let out = dst_base as *mut u8;
+        for (i, &r) in img.regions.iter().enumerate() {
+            put_rec(out.add(regions_off + i * 16), r);
+        }
+        for (i, &p) in img.patches.iter().enumerate() {
+            put_rec(out.add(patches_off + i * 16), p);
+        }
     }
-    let relocs_off = pos;
-    for &r in &img.relocs {
-        put(dst, &mut pos, r);
-    }
-    let unwind_off = pos;
-    for &(mut r) in &img.unwind_recs {
-        if let Some(map) = remap {
-            r[2] = map(r[2]);
-            if (r[1] & 0xFF) == crate::unwind::R_DIFF {
-                r[3] = map(r[3]);
+
+    if img.relocs.len() + img.unwind_recs.len() >= 16_384 {
+        let pool = concorde_cpu::shared_pool();
+        if !img.relocs.is_empty() {
+            let relocs = img.relocs.as_slice();
+            crate::cpu::par_chunks(pool, relocs.len(), 4096, &|lo, hi| {
+                let out = dst_base as *mut u8;
+                for (j, &r) in relocs[lo..hi].iter().enumerate() {
+                    // SAFETY: disjoint 16-byte slots within `dst[relocs_off..unwind_off]`.
+                    unsafe { put_rec(out.add(relocs_off + (lo + j) * 16), r) };
+                }
+            });
+        }
+        if !img.unwind_recs.is_empty() {
+            let recs = img.unwind_recs.as_slice();
+            crate::cpu::par_chunks(pool, recs.len(), 4096, &|lo, hi| {
+                let out = dst_base as *mut u8;
+                for (j, &(mut r)) in recs[lo..hi].iter().enumerate() {
+                    if let Some(map) = remap {
+                        r[2] = map(r[2]);
+                        if (r[1] & 0xFF) == crate::unwind::R_DIFF {
+                            r[3] = map(r[3]);
+                        }
+                    }
+                    // SAFETY: disjoint 16-byte slots within `dst[unwind_off..end_pos]`.
+                    unsafe { put_rec(out.add(unwind_off + (lo + j) * 16), r) };
+                }
+            });
+        }
+    } else {
+        // SAFETY: disjoint 16-byte slots within `dst[relocs_off..end_pos]`.
+        unsafe {
+            let out = dst_base as *mut u8;
+            for (i, &r) in img.relocs.iter().enumerate() {
+                put_rec(out.add(relocs_off + i * 16), r);
+            }
+            for (i, &(mut r)) in img.unwind_recs.iter().enumerate() {
+                if let Some(map) = remap {
+                    r[2] = map(r[2]);
+                    if (r[1] & 0xFF) == crate::unwind::R_DIFF {
+                        r[3] = map(r[3]);
+                    }
+                }
+                put_rec(out.add(unwind_off + i * 16), r);
             }
         }
-        put(dst, &mut pos, r);
     }
-    dst[pos..pos + 16].fill(0);
+    dst[end_pos..end_pos + 16].fill(0);
     (img.blob.len(), regions_off, patches_off, relocs_off, unwind_off)
 }
 

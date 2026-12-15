@@ -356,8 +356,8 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
     if i == n {
         return Some(empty());
     }
-    let mut stack: Vec<(u8, u8, Vec<Tree>)> = Vec::new();
-    let mut cur: Vec<Tree> = Vec::with_capacity((n / 4).max(4));
+    let mut stack: Vec<(u8, u8, Ts)> = Vec::new();
+    let mut cur: Ts = alloc_ts((n / 4).max(4));
     while i < n {
         let c = b[i];
         if is_ws(c) {
@@ -409,7 +409,7 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             };
             i += 1;
             let open_spacing = next_spacing(b, i);
-            let outer = std::mem::replace(&mut cur, Vec::with_capacity(8));
+            let outer = std::mem::replace(&mut cur, alloc_ts(8));
             stack.push((delim, open_spacing, outer));
             continue;
         }
@@ -427,8 +427,8 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             let close_spacing = next_spacing(b, i);
             let inner = std::mem::replace(&mut cur, outer);
             push_tree(
-                &mut cur,
-                Tree::Group { delim, open: span, close: span, open_spacing, close_spacing, stream: Rc::new(inner) },
+                Rc::make_mut(&mut cur),
+                Tree::Group { delim, open: span, close: span, open_spacing, close_spacing, stream: inner },
             );
             continue;
         }
@@ -511,10 +511,10 @@ pub fn lex_stream(s: &str, span: Sp) -> Option<Ts> {
             return None;
         };
         let spacing = next_spacing(b, i);
-        push_tree(&mut cur, Tree::Token(tok, spacing, span));
+        push_tree(Rc::make_mut(&mut cur), Tree::Token(tok, spacing, span));
     }
     if !stack.is_empty() {
         return None;
     }
-    Some(Rc::new(cur))
+    Some(cur)
 }

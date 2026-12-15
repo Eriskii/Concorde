@@ -144,13 +144,45 @@ impl Body {
         }
         out
     }
+    /// First non-attribute child of `n` without constructing a `Kids` buffer.
+    #[inline]
+    pub fn first_kid(&self, n: u32) -> Option<u32> {
+        self.children(n).find(|&c| self.kind[c as usize] != k::ATTR)
+    }
+    /// Last non-attribute child of `n` without constructing a `Kids` buffer.
+    #[inline]
+    pub fn last_kid(&self, n: u32) -> Option<u32> {
+        let mut last = None;
+        for c in self.children(n) {
+            if self.kind[c as usize] != k::ATTR {
+                last = Some(c);
+            }
+        }
+        last
+    }
+    /// Whether `n` has at least two non-attribute children, stopping at the second.
+    #[inline]
+    pub fn has_two_kids(&self, n: u32) -> bool {
+        let mut seen = false;
+        for c in self.children(n) {
+            if self.kind[c as usize] != k::ATTR {
+                if seen {
+                    return true;
+                }
+                seen = true;
+            }
+        }
+        false
+    }
     pub fn fl(&self, n: u32) -> u32 {
         self.flags[n as usize]
     }
     /// `n` with the parentheses around it peeled: the expression they hold.
+    #[inline]
     pub fn unparen(&self, mut n: u32) -> u32 {
         while self.kind[n as usize] == k::E_PAREN {
-            n = self.kid_list(n)[0];
+            let Some(c) = self.first_kid(n) else { break };
+            n = c;
         }
         n
     }
@@ -257,5 +289,45 @@ impl Iterator for Children<'_> {
         let c = self.c;
         self.c += self.b.size[c as usize].max(1);
         Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Body, NONE, k};
+
+    #[test]
+    fn kid_helpers_skip_attrs_and_match_kid_list() {
+        let mut b = Body::default();
+        let blk = b.push(k::E_BLOCK, 0, 0, NONE, [0, 0]);
+        let a0 = b.push(k::ATTR, 0, 0, blk, [0, 0]);
+        b.size[a0 as usize] = 1;
+        let mut reals = Vec::new();
+        for i in 0..10u32 {
+            let s = b.push(k::STMT_SEMI, 0, i, blk, [0, 0]);
+            b.size[s as usize] = 1;
+            reals.push(s);
+        }
+        let a_end = b.push(k::ATTR, 0, 0, blk, [0, 0]);
+        b.size[a_end as usize] = 1;
+        b.size[blk as usize] = b.len() as u32 - blk;
+
+        let kl = b.kid_list(blk);
+        assert_eq!(&*kl, reals.as_slice());
+        assert_eq!(b.first_kid(blk), Some(reals[0]));
+        assert_eq!(b.last_kid(blk), Some(*reals.last().unwrap()));
+        assert!(b.has_two_kids(blk));
+
+        // Paren wrapping a single expr with a leading attribute.
+        let p0 = b.push(k::E_PAREN, 0, 0, NONE, [0, 0]);
+        let pa = b.push(k::ATTR, 0, 0, p0, [0, 0]);
+        b.size[pa as usize] = 1;
+        let inner = b.push(k::E_LIT, 0, 7, p0, [0, 0]);
+        b.size[inner as usize] = 1;
+        b.size[p0 as usize] = b.len() as u32 - p0;
+        assert_eq!(b.first_kid(p0), Some(inner));
+        assert_eq!(b.last_kid(p0), Some(inner));
+        assert!(!b.has_two_kids(p0));
+        assert_eq!(b.unparen(p0), inner);
     }
 }

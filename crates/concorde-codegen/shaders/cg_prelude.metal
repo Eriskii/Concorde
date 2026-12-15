@@ -112,6 +112,13 @@ inline uint direct_reg_words(Op op, uint id) {
                 return (sub == 0u || sub == s) ? 1u : NO_DIRECT;
             }
             return NO_DIRECT;
+        case OP_STORE_IDX:
+            if (rb != 0u && rd != 0u && (ty <= 3u || ty == 7u)) {
+                uint s = (ty == 7u) ? 3u : ty;
+                uint sub = flags & 7u;
+                return (sub == 0u || sub == s) ? 1u : NO_DIRECT;
+            }
+            return NO_DIRECT;
         case OP_PTRIDX:
             return (rb != 0u && rd != 0u && reg_only && ty == 3u && (flags & 7u) <= 4u) ? 1u : NO_DIRECT;
         case OP_ICMP_EQ: case OP_ICMP_NE: case OP_ICMP_ULT:
@@ -240,6 +247,11 @@ inline uint direct_reg_word0(Op op) {
             uint s = (op.ty == 7u) ? 3u : uint(op.ty);
             uint scaled = ((flags & 7u) != 0u) ? 1u : 0u;
             return 0x38606800u | (s << 30u) | (rb << 16u) | (scaled << 12u) | (ra << 5u) | rd;
+        }
+        case OP_STORE_IDX: {
+            uint s = (op.ty == 7u) ? 3u : uint(op.ty);
+            uint scaled = ((flags & 7u) != 0u) ? 1u : 0u;
+            return 0x38206800u | (s << 30u) | (rd << 16u) | (scaled << 12u) | (rb << 5u) | ra;
         }
         case OP_PTRIDX:
             return 0x8B000000u | (rb << 16u) | ((flags & 7u) << 10u) | (ra << 5u) | rd;
@@ -478,7 +490,7 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
 // (twin: `Tables::fill_d_mov`).
 inline uint fill_d_mov(device const uint* blob, Op op) {
     uint rd = cache_reg(unpack_fd(uint(op.flags)));
-    if (rd == 0u) return 0u;
+    if (rd == 0u || op.code == OP_STORE_IDX) return 0u;
     if (op.code == OP_PARAM) {
         uint src = uint(op.flags) & 7u;
         if (op.ty == 0u) return 0x53001C00u | (src << 5u) | rd;       // uxtb w{rd}, w{src}
@@ -493,9 +505,10 @@ inline uint fill_d_mov(device const uint* blob, Op op) {
 }
 
 // Zero-word-delta `x12..x15` / `x19..x26` register-cache operand replacements for a stencil op: returns
-// `uint2(rep_w0, rep_w1)` replacing word 0 / word 1 `ldr` with `mov` when `unpack_ca` / `unpack_cb` maps to a valid
-// cache register and the replaced slot is aligned and in direct reach (twin: `Tables::cache_replacements`).
-inline uint2 cache_replacements(Op op, uint info1) {
+// `uint3(rep_w0, rep_w1, rep_w2)` replacing word 0 / word 1 / word 2 `ldr` with `mov` when `unpack_ca` / `unpack_cb`
+// / `unpack_fd` (`OP_STORE_IDX` index `op.b`) maps to a valid cache register and the replaced slot is aligned and in
+// direct reach (twin: `Tables::cache_replacements`).
+inline uint3 cache_replacements(Op op, uint info1) {
     uint flags = uint(op.flags);
     uint ra = cache_reg(unpack_ca(flags));
     uint rb = cache_reg(unpack_cb(flags));
@@ -537,5 +550,12 @@ inline uint2 cache_replacements(Op op, uint info1) {
             rep_w1 = ((s == 3u) ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u);
         }
     }
-    return uint2(rep_w0, rep_w1);
+    uint rep_w2 = 0u;
+    if (op.code == OP_STORE_IDX) {
+        uint ri = cache_reg(unpack_fd(flags));
+        if (ri != 0u && (op.b & 7u) == 0u && (op.b >> 3u) < 4096u) {
+            rep_w2 = 0xAA0003F0u | (ri << 16u);
+        }
+    }
+    return uint3(rep_w0, rep_w1, rep_w2);
 }

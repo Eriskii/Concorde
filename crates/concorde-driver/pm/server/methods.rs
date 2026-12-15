@@ -31,27 +31,31 @@ fn is_ascii_ident(s: &str) -> bool {
 
 impl Server<'_> {
     /// A concatenation's base: the stream of the handle that follows (which ends), or a new one.
-    fn base(&mut self, r: &mut R) -> Ts {
+    fn base(&mut self, r: &mut R) -> Result<Ts, &'static str> {
         match r.u8() {
             0 => {
                 let h = r.u32();
                 self.take(h)
             }
-            _ => empty(),
+            _ => Ok(empty()),
         }
     }
 
-    fn get_diag(&mut self, r: &mut R, depth: u32) {
+    fn get_diag(&mut self, r: &mut R, depth: u32) -> Result<(), &'static str> {
         let level = r.u8();
         let msg = r.str().to_string();
         let n = r.usize();
-        let spans: Vec<Sp> = (0..n).map(|_| r.u32()).map(|h| self.sp(h)).collect();
+        let mut spans: Vec<Sp> = Vec::with_capacity(n);
+        for _ in 0..n {
+            spans.push(self.sp(r.u32())?);
+        }
         // Children follow their parent, one level further down (`note:`, `help:`).
         self.scratch.diags.push(Diag { level: if depth > 0 && level == 0 { 2 } else { level }, msg, spans });
         let kids = r.usize();
         for _ in 0..kids {
-            self.get_diag(r, depth + 1);
+            self.get_diag(r, depth + 1)?;
         }
+        Ok(())
     }
 }
 
@@ -61,26 +65,16 @@ impl bridge::Dispatch for Server<'_> {
         // The answer is written over the last one's (a buffer per call cost an allocation and a free each).
         let mut w = std::mem::replace(&mut self.scratch.reply, W::none());
         w.clear();
-        let this = std::panic::AssertUnwindSafe((&mut *self, &mut w));
-        let r = std::panic::catch_unwind(move || {
-            let this = this;
-            let (s, w) = this.0;
-            s.method(req, w)
-        });
+        let r = self.method(req, &mut w);
         if let (Some(t), Some(st)) = (t, self.stats.as_mut()) {
             let m = (req.first().copied().unwrap_or(0) as usize).min(31);
             st.calls[m] += 1;
             st.ns[m] += t.elapsed().as_nanos() as u64;
         }
-        if let Err(e) = r {
-            let msg = e
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| e.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
+        if let Err(msg) = r {
             w.clear();
             w.u8(1);
-            w.opt_str(Some(&format!("proc-macro server: {msg}")));
+            w.opt_str(Some(msg));
         }
         self.scratch.reply = w;
         self.scratch.reply.as_slice()
@@ -89,10 +83,11 @@ impl bridge::Dispatch for Server<'_> {
 
 impl Server<'_> {
     /// One bridge method (`with_api!`'s order); the answer is `Ok` and the method's value.
-    fn method(&mut self, req: &[u8], w: &mut W) {
+    fn method(&mut self, req: &[u8], w: &mut W) -> Result<(), &'static str> {
         let mut r = R::new(req);
         w.u8(0);
-        match r.u8() {
+        let op = r.u8();
+        match op {
             // injected_env_var
             0 => {
                 let k = r.str();
@@ -127,23 +122,24 @@ impl Server<'_> {
                 }
             }
             // emit_diagnostic
-            4 => self.get_diag(&mut r, 0),
+            4 => self.get_diag(&mut r, 0)?,
             // ts_drop
             5 => {
                 let h = r.u32();
-                self.take(h);
+                let ts = self.take(h)?;
+                recycle_ts(ts);
             }
             // ts_clone
             6 => {
-                let ts = self.get(r.u32());
+                let ts = self.get(r.u32())?;
                 let h = self.ts(ts);
                 w.u32(h);
             }
             // ts_is_empty
-            7 => w.bool(self.get(r.u32()).is_empty()),
+            7 => w.bool(self.get_ref(r.u32())?.is_empty()),
             // ts_expand_expr: the compiler expands the expression's macro calls; a literal is the only success
             8 => {
-                let ts = self.get(r.u32());
+                let ts = self.get(r.u32())?;
                 let q = self.begin_ask(5);
                 put_stream(q, &ts);
                 let b = self.send_ask();
@@ -189,23 +185,23 @@ impl Server<'_> {
                 }
             }
             // ts_to_string
-            10 => w.str(&print::to_string(&self.get(r.u32()))),
+            10 => w.str(&print::to_string(self.get_ref(r.u32())?)),
             // ts_from_token_tree
             11 => {
-                let t = self.get_tree(&mut r);
-                let mut v = vec![];
-                push_internal(&mut v, t);
-                let h = self.ts(std::rc::Rc::new(v));
+                let t = self.get_tree(&mut r)?;
+                let mut ts = alloc_ts(2);
+                push_internal(std::rc::Rc::make_mut(&mut ts), t);
+                let h = self.ts(ts);
                 w.u32(h);
             }
             // ts_concat_trees: the base extended in place when nothing else holds it
             12 => {
-                let mut ts = self.base(&mut r);
+                let mut ts = self.base(&mut r)?;
                 let v = std::rc::Rc::make_mut(&mut ts);
                 let n = r.usize();
                 v.reserve(n);
                 for _ in 0..n {
-                    let t = self.get_tree(&mut r);
+                    let t = self.get_tree(&mut r)?;
                     push_internal(v, t);
                 }
                 let h = self.ts(ts);
@@ -213,12 +209,12 @@ impl Server<'_> {
             }
             // ts_concat_streams
             13 => {
-                let mut ts = self.base(&mut r);
+                let mut ts = self.base(&mut r)?;
                 let v = std::rc::Rc::make_mut(&mut ts);
                 let n = r.usize();
                 for _ in 0..n {
                     let h = r.u32();
-                    let s = self.take(h);
+                    let s = self.take(h)?;
                     push_owned(v, s);
                 }
                 let h = self.ts(ts);
@@ -227,20 +223,21 @@ impl Server<'_> {
             // ts_into_trees
             14 => {
                 let h = r.u32();
-                let ts = self.take(h);
+                let ts = self.take(h)?;
                 let n = client_count(&ts);
                 w.reserve(8 + n.saturating_mul(20));
                 w.usize(n);
                 self.put_client_trees(w, &ts);
+                recycle_ts(ts);
             }
             // span_debug
             15 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 w.str(&format!("#{} bytes({}..{})", s.ctx, s.lo, s.hi));
             }
             // span_parent: the invocation of the macro whose expansion made the span's context
             16 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 match self.parent(s) {
                     Some(p) => {
                         w.u8(0);
@@ -252,7 +249,7 @@ impl Server<'_> {
             }
             // span_source: the parents up to a span of the source itself
             17 => {
-                let mut s = self.sp(r.u32());
+                let mut s = self.sp(r.u32())?;
                 // Each parent is an earlier expansion's invocation: the chain ends (bounded all the same).
                 for _ in 0..4096 {
                     match self.parent(s) {
@@ -265,43 +262,41 @@ impl Server<'_> {
             }
             // span_byte_range
             18 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 let i = self.span_info(s);
                 w.usize(i.byte_lo as usize);
                 w.usize(i.byte_hi as usize);
             }
             // span_start, span_end
             19 | 20 => {
-                let tag = req[0];
-                let s = self.sp(r.u32());
-                let at = if tag == 19 { s.lo } else { s.hi };
+                let s = self.sp(r.u32())?;
+                let at = if op == 19 { s.lo } else { s.hi };
                 let h = self.span(Sp { lo: at, hi: at, ..s });
                 w.u32(h);
             }
             // span_line
             21 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 w.usize(self.span_info(s).line as usize);
             }
             // span_column
             22 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 w.usize(self.span_info(s).col as usize);
             }
             // span_file
             23 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 w.str(&self.span_info(s).file);
             }
             // span_local_file
             24 => {
-                let s = self.sp(r.u32());
-                let i = self.span_info(s);
-                w.opt_str(i.local.as_deref());
+                let s = self.sp(r.u32())?;
+                w.opt_str(self.span_info(s).local.as_deref());
             }
             // span_join
             25 => {
-                let (a, b) = (self.sp(r.u32()), self.sp(r.u32()));
+                let (a, b) = (self.sp(r.u32())?, self.sp(r.u32())?);
                 if a.file == b.file && a.file != u32::MAX {
                     w.u8(0);
                     let h = self.span(a.to(b));
@@ -312,7 +307,7 @@ impl Server<'_> {
             }
             // span_subspan
             26 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 let len = s.hi.saturating_sub(s.lo) as usize;
                 let bound = |r: &mut R, inc: usize, unb: usize| -> Option<usize> {
                     match r.u8() {
@@ -334,25 +329,24 @@ impl Server<'_> {
             }
             // span_resolved_at
             27 => {
-                let (s, at) = (self.sp(r.u32()), self.sp(r.u32()));
+                let (s, at) = (self.sp(r.u32())?, self.sp(r.u32())?);
                 let h = self.span(Sp { ctx: at.ctx, ..s });
                 w.u32(h);
             }
             // span_source_text
             28 => {
-                let s = self.sp(r.u32());
-                let i = self.span_info(s);
-                w.opt_str(i.text.as_deref());
+                let s = self.sp(r.u32())?;
+                w.opt_str(self.span_info(s).text.as_deref());
             }
             // span_save_span
             29 => {
-                let s = self.sp(r.u32());
+                let s = self.sp(r.u32())?;
                 self.scratch.saved.push(s);
                 w.usize(self.scratch.saved.len() - 1);
             }
             // span_recover_proc_macro_span
             30 => {
-                let s = self.scratch.saved[r.usize()];
+                let s = *self.scratch.saved.get(r.usize()).ok_or("proc-macro server: saved span index out of bounds")?;
                 let h = self.span(s);
                 w.u32(h);
             }
@@ -378,5 +372,6 @@ impl Server<'_> {
                 }
             }
         }
+        Ok(())
     }
 }

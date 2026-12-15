@@ -19,8 +19,8 @@ pub fn get_sp(r: &mut R) -> Sp {
 /// A stream from the compiler.
 pub fn get_stream(r: &mut R) -> Ts {
     let n = r.u32() as usize;
-    let mut stack: Vec<(u8, u8, Sp, Vec<Tree>)> = Vec::with_capacity(8);
-    let mut cur: Vec<Tree> = Vec::with_capacity(n);
+    let mut stack: Vec<(u8, u8, Sp, Ts)> = Vec::with_capacity(8);
+    let mut cur: Ts = alloc_ts(n);
     for _ in 0..n {
         let tag = r.u8();
         let t = match tag {
@@ -47,7 +47,7 @@ pub fn get_stream(r: &mut R) -> Ts {
             }
             4 => {
                 let (delim, sp) = (r.u8(), r.u8());
-                stack.push((delim, sp, get_sp(r), std::mem::replace(&mut cur, Vec::with_capacity(8))));
+                stack.push((delim, sp, get_sp(r), std::mem::replace(&mut cur, alloc_ts(8))));
                 continue;
             }
             5 => {
@@ -55,7 +55,7 @@ pub fn get_stream(r: &mut R) -> Ts {
                 let close = get_sp(r);
                 let (delim, open_spacing, open, outer) = stack.pop().expect("proc-macro host: unbalanced stream");
                 let inner = std::mem::replace(&mut cur, outer);
-                Tree::Group { delim, open, close, open_spacing, close_spacing: sp, stream: Rc::new(inner) }
+                Tree::Group { delim, open, close, open_spacing, close_spacing: sp, stream: inner }
             }
             _ => {
                 let (inner, block, text) = (r.bool(), r.bool(), Txt::new(r.str()));
@@ -63,9 +63,9 @@ pub fn get_stream(r: &mut R) -> Ts {
                 Tree::Token(Tok::Doc { inner, block, text }, sp, get_sp(r))
             }
         };
-        push_tree(&mut cur, t);
+        push_tree(Rc::make_mut(&mut cur), t);
     }
-    Rc::new(cur)
+    cur
 }
 
 fn count(ts: &[Tree]) -> u32 {
@@ -139,26 +139,26 @@ fn put_trees(w: &mut W, ts: &[Tree]) {
 
 impl Server<'_> {
     /// A client tree from the bridge (a group's stream by its handle, which ends).
-    pub fn get_tree(&mut self, r: &mut R) -> Client {
-        match r.u8() {
+    pub fn get_tree(&mut self, r: &mut R) -> Result<Client, &'static str> {
+        Ok(match r.u8() {
             0 => {
                 let delim = r.u8();
                 let stream = if r.u8() == 0 {
                     let h = r.u32();
-                    Some(self.take(h))
+                    Some(self.take(h)?)
                 } else {
                     None
                 };
                 let (open, close, _entire) = (r.u32(), r.u32(), r.u32());
-                Client::Group { delim, stream, open: self.sp(open), close: self.sp(close) }
+                Client::Group { delim, stream, open: self.sp(open)?, close: self.sp(close)? }
             }
             1 => {
                 let (ch, joint, span) = (r.u8(), r.bool(), r.u32());
-                Client::Punct { ch, joint, span: self.sp(span) }
+                Client::Punct { ch, joint, span: self.sp(span)? }
             }
             2 => {
                 let (sym, raw, span) = (Txt::new(r.str()), r.bool(), r.u32());
-                Client::Ident { sym, raw, span: self.sp(span) }
+                Client::Ident { sym, raw, span: self.sp(span)? }
             }
             _ => {
                 let kind = r.u8();
@@ -166,9 +166,9 @@ impl Server<'_> {
                 let sym = Txt::new(r.str());
                 let suffix = r.opt_str().map(Txt::new);
                 let span = r.u32();
-                Client::Lit { kind, hashes, sym, suffix, span: self.sp(span) }
+                Client::Lit { kind, hashes, sym, suffix, span: self.sp(span)? }
             }
-        }
+        })
     }
 
     pub fn put_lit(&mut self, w: &mut W, kind: u8, hashes: u8, sym: &str, suffix: Option<&str>, span: Sp) {
@@ -249,16 +249,16 @@ impl Server<'_> {
                                 escaped.extend(ch.escape_debug());
                             }
                             let sym = Txt::new(&escaped);
-                            let stream = vec![
-                                Tree::Token(Tok::Ident { sym: Txt::of("doc"), raw: false }, ALONE, *span),
-                                Tree::Token(Tok::Op(Op::ch(b'=')), ALONE, *span),
-                                Tree::Token(Tok::Lit { kind: lit::STR, hashes: 0, sym, suffix: None }, ALONE, *span),
-                            ];
+                            let mut stream = alloc_ts(3);
+                            let sv = Rc::make_mut(&mut stream);
+                            sv.push(Tree::Token(Tok::Ident { sym: Txt::of("doc"), raw: false }, ALONE, *span));
+                            sv.push(Tree::Token(Tok::Op(Op::ch(b'=')), ALONE, *span));
+                            sv.push(Tree::Token(Tok::Lit { kind: lit::STR, hashes: 0, sym, suffix: None }, ALONE, *span));
                             self.put_punct(w, b'#', false, *span);
                             if *inner {
                                 self.put_punct(w, b'!', false, *span);
                             }
-                            self.put_group(w, BRACKET, Rc::new(stream), *span, *span);
+                            self.put_group(w, BRACKET, stream, *span, *span);
                         }
                     }
                 }

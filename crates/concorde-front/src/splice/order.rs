@@ -15,6 +15,7 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
     let n = ex.expansions.len();
     let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
     let root_exp = RootMap::new(n, roots);
+    let min_root = root_exp.min_key;
     // Parent expansion (the one whose output holds the call); NONE for a call in a source file. Walks up the arena
     // from every call, so it is cut over a few threads (`PARENT_THREADS`; the order of the result does not depend on
     // them).
@@ -22,7 +23,8 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
         let mut x = e.node;
         while x != NONE {
             let p = ex.arena.parent[x as usize];
-            if p != NONE
+            if x >= min_root
+                && p != NONE
                 && let Some(pe) = root_exp.get(x)
             {
                 return pe;
@@ -65,12 +67,17 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
         *c += 1;
     }
     for p in 0..=n {
-        kids[start[p] as usize..start[p + 1] as usize].sort_by_key(|&i| ex.expansions[i as usize].node);
+        let (lo, hi) = (start[p] as usize, start[p + 1] as usize);
+        if hi - lo > 1 {
+            // `kids` was filled in ascending `i = 0..n` order, so `(node, i)` is 100% identical to stable `sort_by_key`.
+            kids[lo..hi].sort_unstable_by_key(|&i| (ex.expansions[i as usize].node, i));
+        }
     }
     // Pre-order walk with an explicit stack of (parent slot, next child position).
     let mut rank = vec![NONE; n];
     let mut next = 0u32;
-    let mut stack = vec![(n, start[n])];
+    let mut stack = Vec::with_capacity(64);
+    stack.push((n, start[n]));
     while let Some(top) = stack.last_mut() {
         let (p, at) = *top;
         if at == start[p + 1] {
@@ -88,8 +95,8 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
     rank
 }
 
-/// Threads of `ranks`' walks up the arena.
-const PARENT_THREADS: usize = 8;
+/// Threads of `ranks`' walks up the arena (capped at 4 so it overlaps `dirty_and_exp_at` without oversubscribing).
+const PARENT_THREADS: usize = 4;
 
 /// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
 /// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).
@@ -97,13 +104,17 @@ struct RootMap {
     keys: Vec<u32>,
     vals: Vec<u32>,
     mask: usize,
+    min_key: u32,
 }
 
 impl RootMap {
     fn new(max_items: usize, items: impl Iterator<Item = (u32, u32)>) -> RootMap {
         let cap = (max_items * 2).next_power_of_two().max(16);
-        let mut m = RootMap { keys: vec![NONE; cap], vals: vec![NONE; cap], mask: cap - 1 };
+        let mut m = RootMap { keys: vec![NONE; cap], vals: vec![NONE; cap], mask: cap - 1, min_key: u32::MAX };
         for (k, v) in items {
+            if k < m.min_key {
+                m.min_key = k;
+            }
             let mut s = m.slot(k);
             while m.keys[s] != NONE && m.keys[s] != k {
                 s = (s + 1) & m.mask;

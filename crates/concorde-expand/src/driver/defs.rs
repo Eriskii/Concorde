@@ -75,14 +75,19 @@ impl Expander {
     /// Attribute contents of `n` after resolving `cfg_attr`, as token ranges.
     pub fn effective_attrs(&self, n: usize) -> Vec<(usize, usize)> {
         let mut out = vec![];
-        let cr = self.crate_of(n as u32) as usize;
+        let mut cr: Option<usize> = None;
         let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
         for c in self.arena.children(n) {
             if self.arena.kind(c) != k::ATTR || self.arena.flags(c) & 1 != 0 {
                 continue;
             }
             let (lo, hi) = self.attr_content(c);
-            self.push_attr(&cx, cr, lo, hi, &mut out);
+            if lo < hi && self.toks.kind[lo] == kind::IDENT && self.toks.aux[lo] == self.names.cfg_attr && lo + 1 < hi {
+                let cr = *cr.get_or_insert_with(|| self.crate_of(n as u32) as usize);
+                self.push_attr(&cx, cr, lo, hi, &mut out);
+            } else {
+                out.push((lo, hi));
+            }
         }
         out
     }
@@ -133,26 +138,48 @@ impl Expander {
     pub(super) fn macro_decl(&self, node: usize) -> Option<MacroDecl> {
         let a = &self.arena;
         let kind_ = a.kind(node);
-        let delims: Vec<usize> = a.children(node).filter(|&c| a.kind(c) == k::DELIM).collect();
-        if delims.is_empty() {
-            return None;
+        let macro2 = kind_ == k::MACRO2;
+        let (mut d0, mut d1, mut n_delims) = (None, None, 0usize);
+        let mut exported = macro2;
+        let mut builtin_attr = None;
+        for c in a.children(node) {
+            let ck = a.kind(c);
+            if ck == k::DELIM {
+                if n_delims == 0 {
+                    d0 = Some(c);
+                } else if n_delims == 1 {
+                    d1 = Some(c);
+                }
+                n_delims += 1;
+            } else if ck == k::ATTR {
+                let p = a.payload[c];
+                if p == self.names.macro_export {
+                    exported = true;
+                } else if builtin_attr.is_none() && p == self.names.builtin_macro {
+                    builtin_attr = Some(c);
+                }
+            }
         }
+        let d0 = d0?;
         let inner = |d: usize| (a.tok_lo[d] as usize + 1, a.tok_hi[d] as usize - 1);
-        let rules = if kind_ == k::MACRO2 && delims.len() == 2 {
-            Rules::Single { args: inner(delims[0]), body: inner(delims[1]) }
+        let rules = if macro2 && n_delims == 2 {
+            Rules::Single { args: inner(d0), body: inner(d1.unwrap()) }
         } else {
-            let (lo, hi) = inner(delims[0]);
+            let (lo, hi) = inner(d0);
             Rules::Body { lo, hi }
         };
-        Some(MacroDecl {
-            node: node as u32,
-            name: a.payload[node],
-            crate_id: self.crate_of(node as u32),
-            macro2: kind_ == k::MACRO2,
-            rules,
-            exported: kind_ == k::MACRO2 || self.node_has_attr(node, self.names.macro_export),
-            builtin: self.builtin_of(node),
-        })
+        let crate_id = self.crate_of(node as u32);
+        let name = a.payload[node];
+        let builtin = if macro2 && self.crates[crate_id as usize].name == "core" {
+            match self.syms.text(&self.src, name) {
+                b"field_of" => crate::builtins::BI_FIELD_OF,
+                b"type_ascribe" => crate::builtins::BI_TYPE_ASCRIBE,
+                _ => self.builtin_of_attr(node, builtin_attr),
+            }
+        } else {
+            self.builtin_of_attr(node, builtin_attr)
+        };
+        Some(MacroDecl { node: node as u32, name, crate_id, macro2, rules, exported, builtin })
     }
 
     /// Whether the `macro` definition `node` carries `#[rustc_macro_transparency = "semiopaque"]` (or the older
@@ -253,33 +280,20 @@ impl Expander {
         }
     }
 
-    /// The builtin id of a definition carrying `#[rustc_builtin_macro]` (0 if it has none), or of core's `macro
-    /// field_of` (its body is `builtin # field_of(..)`, builtin syntax in type position: `builtins::types::field_of`)
-    /// and `macro type_ascribe` (`builtin # type_ascribe(..)`: `builtins::types::type_ascribe`).
-    fn builtin_of(&self, node: usize) -> u32 {
-        if self.arena.kind(node) == k::MACRO2 && self.crates[self.crate_of(node as u32) as usize].name == "core" {
-            match self.sym_text(self.arena.payload[node]).as_str() {
-                "field_of" => return crate::builtins::BI_FIELD_OF,
-                "type_ascribe" => return crate::builtins::BI_TYPE_ASCRIBE,
-                _ => {}
-            }
-        }
-        for c in self.arena.children(node) {
-            if self.arena.kind(c) == k::ATTR && self.arena.payload[c] == self.names.builtin_macro {
-                let (lo, hi) = self.attr_content(c);
-                // `rustc_builtin_macro` or `rustc_builtin_macro(name, ..)`.
-                let name = if hi > lo + 2
-                    && self.toks.kind[lo + 1] == kind::OPEN_PAREN
-                    && self.toks.kind[lo + 2] == kind::IDENT
-                {
-                    self.sym_text(self.toks.aux[lo + 2])
-                } else {
-                    self.sym_text(self.arena.payload[node])
-                };
-                return crate::builtins::builtin_id(&name);
-            }
-        }
-        0
+    /// The builtin id of a definition carrying `#[rustc_builtin_macro]` (0 if it has none).
+    fn builtin_of_attr(&self, node: usize, attr: Option<usize>) -> u32 {
+        let Some(c) = attr else { return 0 };
+        let (lo, hi) = self.attr_content(c);
+        // `rustc_builtin_macro` or `rustc_builtin_macro(name, ..)`.
+        let sym = if hi > lo + 2
+            && self.toks.kind[lo + 1] == kind::OPEN_PAREN
+            && self.toks.kind[lo + 2] == kind::IDENT
+        {
+            self.toks.aux[lo + 2]
+        } else {
+            self.arena.payload[node]
+        };
+        std::str::from_utf8(self.syms.text(&self.src, sym)).map_or(0, crate::builtins::builtin_id)
     }
 
     /// Scans nodes `lo..hi` (whole subtrees, cfg already applied): registers definitions, queues invocations and

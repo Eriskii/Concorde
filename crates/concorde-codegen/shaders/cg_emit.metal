@@ -208,9 +208,10 @@ kernel void cg_emit(
             bool fwd_x9 = (skip == 0u && mov_b == 0u && can_prev) && can_forward_x9(blob, ops[gid - 1u], op, id);
             uint info0 = blob[blob[3] + 2u * id];
             uint info1 = blob[blob[3] + 2u * id + 1u];
-            uint2 reps = cache_replacements(op, info1);
+            uint3 reps = cache_replacements(op, info1);
             uint rep_w0 = reps.x;
             uint rep_w1 = reps.y;
+            uint rep_w2 = reps.z;
             uint nw = (info0 >> 16) & 0xFFu;
             uint end_w = nw - skip_st;
             uint nh = info0 >> 24;
@@ -219,22 +220,30 @@ kernel void cg_emit(
             if (mov_b != 0u) {
                 out[0] = mov_b;
                 out[1] = (rep_w0 != 0u) ? rep_w0 : sw[0];
-                for (uint i = 2u; i < end_w; i++) out[i] = sw[i];
+                if (end_w >= 3u) {
+                    out[2] = (rep_w2 != 0u) ? rep_w2 : sw[2];
+                }
+                for (uint i = 3u; i < end_w; i++) out[i] = sw[i];
                 body_len = end_w;
             } else if (fwd_x9) {
                 out[0] = 0xAA0003E9u;
                 if (end_w >= 2u) {
                     out[1] = (rep_w1 != 0u) ? rep_w1 : sw[1];
                 }
-                for (uint i = 2u; i < end_w; i++) out[i] = sw[i];
+                if (end_w >= 3u) {
+                    out[2] = (rep_w2 != 0u) ? rep_w2 : sw[2];
+                }
+                for (uint i = 3u; i < end_w; i++) out[i] = sw[i];
                 body_len = end_w;
             } else {
                 for (uint i = skip; i < end_w; i++) out[i - skip] = sw[i];
                 if (skip == 0u) {
                     if (rep_w0 != 0u && end_w >= 1u) out[0] = rep_w0;
                     if (rep_w1 != 0u && end_w >= 2u) out[1] = rep_w1;
-                } else if (rep_w1 != 0u && end_w >= 2u) {
-                    out[0] = rep_w1;
+                    if (rep_w2 != 0u && end_w >= 3u) out[2] = rep_w2;
+                } else {
+                    if (rep_w1 != 0u && end_w >= 2u) out[0] = rep_w1;
+                    if (rep_w2 != 0u && end_w >= 3u) out[1] = rep_w2;
                 }
                 body_len = end_w - skip;
             }
@@ -245,15 +254,16 @@ kernel void cg_emit(
                 if (wi >= end_w) continue;
                 uint dst_i;
                 if (mov_b != 0u) {
-                    if (wi == 1u || (wi == 0u && rep_w0 != 0u)) continue;
+                    if (wi == 1u || (wi == 0u && rep_w0 != 0u) || (wi == 2u && rep_w2 != 0u)) continue;
                     dst_i = (wi == 0u) ? 1u : wi;
                 } else if (fwd_x9) {
-                    if (wi == 0u || (wi == 1u && rep_w1 != 0u)) continue;
+                    if (wi == 0u || (wi == 1u && rep_w1 != 0u) || (wi == 2u && rep_w2 != 0u)) continue;
                     dst_i = wi;
                 } else {
                     if (wi < skip) continue;
                     if (wi == 0u && rep_w0 != 0u) continue;
                     if (wi == 1u && rep_w1 != 0u) continue;
+                    if (wi == 2u && rep_w2 != 0u) continue;
                     dst_i = wi - skip;
                 }
                 uint kind = (h >> 8) & 0xFFu;

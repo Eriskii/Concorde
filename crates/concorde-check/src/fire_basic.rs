@@ -29,7 +29,7 @@ impl Chk<'_> {
         let bi = self.body_of(g);
         let b = self.bodies[bi];
         let n = g - self.bi[bi].base;
-        b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+        b.last_kid(n).is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR)
     }
 
     /// Global node of a block's tail expression (`None` if the block has no tail expression).
@@ -42,7 +42,7 @@ impl Chk<'_> {
             .children(n)
             .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
             .last()?;
-        (b.kind[last as usize] == k::STMT_EXPR).then(|| base + b.kid_list(last)[0])
+        (b.kind[last as usize] == k::STMT_EXPR).then(|| base + b.first_kid(last).unwrap())
     }
 
     pub fn record_adj(&mut self, node: u32, a: Adj) {
@@ -69,9 +69,9 @@ impl Chk<'_> {
         let mut n = g - self.bi[bi].base;
         for _ in 0..16 {
             match b.kind[n as usize] {
-                k::E_PAREN => n = b.kid_list(n)[0],
-                k::E_BLOCK => match b.kid_list(n).last() {
-                    Some(&s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.kid_list(s)[0],
+                k::E_PAREN => n = b.first_kid(n).unwrap(),
+                k::E_BLOCK => match b.last_kid(n) {
+                    Some(s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.first_kid(s).unwrap(),
                     _ => return false,
                 },
                 k::E_PATH => {
@@ -201,17 +201,41 @@ impl Chk<'_> {
                 if e[1] == self.lang.boxed {
                     return self.list_ref(e[2]).first().map(|&x| (x, false));
                 }
-                self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
+                let concrete = t != 0
+                    && t != NONE
+                    && t & concorde_ty::consts::CONST_TAG == 0
+                    && self.s.tcx.flags(t) & concorde_ty::consts::tf::HAS_INFER == 0;
+                if concrete && let Some(&cached) = self.deref_cache.get(&(bi as u32, t)) {
+                    return (cached != NONE).then_some((cached, true));
+                }
+                let res = self.solve_proj(bi, self.lang.deref_target, &[t]).ok();
+                if concrete {
+                    self.deref_cache.insert((bi as u32, t), res.unwrap_or(NONE));
+                }
+                res.map(|x| (x, true))
             }
             // A type parameter, a rigid projection or an opaque type whose where-clauses (bounds) make it `Deref`:
             // `<P as Deref>::Target` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`, `Pin::as_ref`'s `&*self.pointer`;
             // PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`: it was unified with the target, and
             // `Pin::deref_mut` returned the address of the pointer; zerocopy's `b.len()` on `b: &impl ByteSlice`,
             // `trait ByteSlice: Deref<Target = [u8]>`).
-            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE
-                if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok =>
-            {
-                self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE => {
+                let concrete = t != 0
+                    && t != NONE
+                    && t & concorde_ty::consts::CONST_TAG == 0
+                    && self.s.tcx.flags(t) & concorde_ty::consts::tf::HAS_INFER == 0;
+                if concrete && let Some(&cached) = self.deref_cache.get(&(bi as u32, t)) {
+                    return (cached != NONE).then_some((cached, true));
+                }
+                let res = if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok {
+                    self.solve_proj(bi, self.lang.deref_target, &[t]).ok()
+                } else {
+                    None
+                };
+                if concrete {
+                    self.deref_cache.insert((bi as u32, t), res.unwrap_or(NONE));
+                }
+                res.map(|x| (x, true))
             }
             _ => None,
         }
@@ -273,6 +297,16 @@ impl Chk<'_> {
                 if !self.adt_drops_autos(from, to) {
                     self.unify(from, to);
                 }
+                return Fire::Done;
+            }
+        }
+        // Fast path: `&T -> &T`, `&mut T -> &mut T`, or `&mut T -> &T` with identical concrete pointee (no infer vars):
+        // pure reborrow (`Deref + Borrow`), skipping `coerce_ref_ref`'s checks and redundant `unify(a, a)`.
+        if matches!((fk, tk_), (tk::REF, tk::REF) | (tk::REF_MUT, tk::REF | tk::REF_MUT)) {
+            let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
+            if a == b && self.s.tcx.arg_flags(a) & concorde_ty::consts::tf::HAS_INFER == 0 {
+                self.coerce_to.insert(p.node, p.b);
+                self.record_reborrow(p.node, tk_ == tk::REF_MUT);
                 return Fire::Done;
             }
         }
@@ -1120,16 +1154,60 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let e = self.ent(p.a);
-        let args = self.list(e[2]);
-        if self.head(args[0]).is_none() {
+        let n_args = self.list_ref(e[2]).len();
+        let arg0 = self.list_ref(e[2])[0];
+        if self.head(arg0).is_none() {
             return Fire::Wait;
         }
-        let ra = self.resolved(&args);
-        let fp = Self::hash_resolved(&ra);
+        let mut ra_stack = [0u32; 8];
+        let ra_heap: Vec<u32>;
+        let mut concrete = true;
+        let ra: &[u32] = if n_args <= 8 {
+            for j in 0..n_args {
+                let t = self.list_ref(e[2])[j];
+                let r = if t == concorde_ty::consts::UNSET || t == NONE {
+                    concrete = false;
+                    t
+                } else if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0 {
+                    t
+                } else {
+                    let r = self.resolve(t);
+                    if self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                        concrete = false;
+                    }
+                    r
+                };
+                ra_stack[j] = r;
+            }
+            &ra_stack[..n_args]
+        } else {
+            let args = self.list(e[2]);
+            ra_heap = self.resolved(&args);
+            concrete = ra_heap.iter().all(|&r| {
+                r != concorde_ty::consts::UNSET
+                    && r != NONE
+                    && self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER == 0
+            });
+            &ra_heap
+        };
+        let pkey = if concrete {
+            let k = self.oblig_ok_key(bi, e[1], ra, e[2]);
+            if let Some(k) = k
+                && let Some(&(term, rigid)) = self.proj_cache.get(&k)
+            {
+                let term = if rigid { term } else { self.norm_aliases(bi, term) };
+                self.unify(p.b, term);
+                return Fire::Done;
+            }
+            k
+        } else {
+            None
+        };
+        let fp = Self::hash_resolved(ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
-        let res = self.solve_proj_resolved(bi, e[1], &ra);
+        let res = self.solve_proj_resolved(bi, e[1], ra);
         match res {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
@@ -1137,9 +1215,24 @@ impl Chk<'_> {
                 // The same item on other arguments is no answer yet (`<Filter<I, P> as Iterator>::Item` is `<I as
                 // Iterator>::Item`, which an item bound may normalize: gimli's `RegisterRuleMap::from_iter`).
                 let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1] && {
-                    let targs = self.list(self.ent(term)[2]);
-                    self.resolved(&targs) == ra
+                    let tl = self.ent(term)[2];
+                    let tn = self.list_ref(tl).len();
+                    tn == ra.len() && (0..tn).all(|j| {
+                        let a = self.list_ref(tl)[j];
+                        let ar = if a == concorde_ty::consts::UNSET
+                            || a == NONE
+                            || self.s.tcx.arg_flags(a) & concorde_ty::consts::tf::HAS_INFER == 0
+                        {
+                            a
+                        } else {
+                            self.resolve(a)
+                        };
+                        ar == ra[j]
+                    })
                 };
+                if let Some(k) = pkey {
+                    self.proj_cache.insert(k, (term, rigid));
+                }
                 let term = if rigid { term } else { self.norm_aliases(bi, term) };
                 self.unify(p.b, term);
                 Fire::Done
@@ -1163,11 +1256,12 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let mut x = b.kid_list(n)[0];
+        let first_op = b.first_kid(n).unwrap();
+        let mut x = first_op;
         loop {
             match b.kind[x as usize] {
-                k::E_PAREN => x = b.kid_list(x)[0],
-                k::E_UNARY if matches!(b.fl(x) & 3, k::U_NEG | k::U_NOT) => x = b.kid_list(x)[0],
+                k::E_PAREN => x = b.first_kid(x).unwrap(),
+                k::E_UNARY if matches!(b.fl(x) & 3, k::U_NEG | k::U_NOT) => x = b.first_kid(x).unwrap(),
                 _ => break,
             }
         }
@@ -1182,7 +1276,7 @@ impl Chk<'_> {
         // and the source's an unknown pointee the target's (`NonNull::dangling().as_ptr() as _` into `*const T`).
         if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
-            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            let from = self.shallow(self.ty[(base + first_op) as usize]);
             // (Also when the target's pointee is unknown only in part: `v as *const R<_>` before `v`'s binding is
             // typed would be done without relating the pointees.)
             if self.is_unresolved_var(from) && self.phase == 0 && self.has_vars(tp) {
@@ -1245,7 +1339,7 @@ impl Chk<'_> {
         // `test as fn(i32)` with `fn test<T>(t: T)`: the cast reifies, so the item's signature is the pointer's; and
         // the pointer's holes are the item's (`field_i as fn(_) -> _`, `Self::method as extern "C" fn(_, _, _) -> _`).
         if self.kind(target) == tk::FN_PTR {
-            let op = base + b.kid_list(n)[0];
+            let op = base + first_op;
             let from = self.shallow(self.ty[op as usize]);
             // Wait when the operand's type is still unresolved (e.g. type-relative `Self::method` pending
             // `pk::PATHREL`) so reification / closure coercion runs once it resolves instead of leaving `_` holes.
@@ -1278,7 +1372,7 @@ impl Chk<'_> {
         // the array's (rustc coerces first: tests/ui `into-iter-on-arrays-lint` left `Iter<_>`).
         if matches!(self.kind(target), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
-            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            let from = self.shallow(self.ty[(base + first_op) as usize]);
             if self.kind(tp) == tk::SLICE
                 && matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
             {
@@ -1308,7 +1402,7 @@ impl Chk<'_> {
         // other cast takes an ADT target), so it unifies, or with a `CoerceUnsized` ADT gives a slice argument the
         // array argument's element type, as rustc's cast check coerces first.
         if self.kind(target) == tk::ADT {
-            let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
+            let from = self.shallow(self.ty[(base + first_op) as usize]);
             if self.is_infer(from) && self.phase == 0 {
                 return Fire::Wait;
             }
@@ -1346,7 +1440,7 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let op = self.bodies[bi].kid_list(n)[0];
+        let op = self.bodies[bi].first_kid(n).unwrap();
         let ot = self.ty[(base + op) as usize];
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let e = self.ent(h);
@@ -1934,5 +2028,120 @@ mod tests {
         assert_eq!(chk.cl_info.get(&cl).map(|i| i.kind), Some(1), "Deferred<F: FnMut()>(|| ()) must infer FnMut");
         let (_, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
+    }
+
+    #[test]
+    fn reborrow_fast_path_and_per_body_deref_proj_caches() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let u32_ty = ty::UINT0 + 2;
+        let ref_str = tcx.mk(tk::REF, ty::STR, 0);
+        let ref_mut_u32 = tcx.mk(tk::REF_MUT, u32_ty, 0);
+        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+        let s_adt = tcx.mk(tk::ADT, 1, empty);
+        let fn_sig = {
+            let l = tcx.intern_list(&[0, ty::UNIT]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=struct S, 2=fn f0(), 3=fn f1(), 4=assoc type Target
+        let n_defs = 5usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        w.defs[2] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[3] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[4] = DefInfo { kind: dk::ASSOC_TY, parent: 0, name: 0, node: 0 };
+        w.ty_of[2] = fn_sig;
+        w.ty_of[3] = fn_sig;
+
+        let f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE; n_defs],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_features: vec![vec![]],
+            crate_edition: vec![2024],
+            ..Default::default()
+        };
+        let mut lang = Lang::new(&f);
+        lang.deref_target = 4;
+
+        let make_body = |def: u32| {
+            let mut b = Body { def, ..Default::default() };
+            let n0 = b.push(k::E_TUPLE, 0, 0, NONE, [0, 0]);
+            b.size[n0 as usize] = 1;
+            let n1 = b.push(k::E_TUPLE, 0, 0, NONE, [0, 0]);
+            b.size[n1 as usize] = 1;
+            let n2 = b.push(k::E_TUPLE, 0, 0, NONE, [0, 0]);
+            b.size[n2 as usize] = 1;
+            b
+        };
+        let b0 = make_body(2);
+        let b1 = make_body(3);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b0, &b1]);
+
+        // Concrete same-pointee `&T -> &T`, `&mut T -> &mut T`, `&mut T -> &T` fast path records reborrow + coerce_to.
+        chk.push(crate::cx::pk::COERCE, 0, 0, ref_str, ref_str, crate::cx::cm::PLAIN);
+        chk.push(crate::cx::pk::COERCE, 0, 1, ref_mut_u32, ref_mut_u32, crate::cx::cm::PLAIN);
+        chk.push(crate::cx::pk::COERCE, 0, 2, ref_mut_u32, ref_u32, crate::cx::cm::PLAIN);
+        assert_eq!(chk.fire_coerce(0), crate::fire::Fire::Done);
+        assert_eq!(chk.fire_coerce(1), crate::fire::Fire::Done);
+        assert_eq!(chk.fire_coerce(2), crate::fire::Fire::Done);
+        assert_eq!(
+            chk.adj.get(&0).map(Vec::as_slice),
+            Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: false }][..])
+        );
+        assert_eq!(
+            chk.adj.get(&1).map(Vec::as_slice),
+            Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: true }][..])
+        );
+        assert_eq!(
+            chk.adj.get(&2).map(Vec::as_slice),
+            Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: false }][..])
+        );
+        assert_eq!(chk.coerce_to.get(&0).copied(), Some(ref_str));
+        assert_eq!(chk.coerce_to.get(&1).copied(), Some(ref_mut_u32));
+        assert_eq!(chk.coerce_to.get(&2).copied(), Some(ref_u32));
+
+        // Per-body `deref_cache`: first call invokes solver, second call in body 0 hits cache (0 solver calls),
+        // while body 1 misses (strictly per-body isolation!).
+        let c0 = chk.stats.solver_calls;
+        assert_eq!(chk.deref_step(0, s_adt), None);
+        let c1 = chk.stats.solver_calls;
+        assert!(c1 > c0);
+        assert_eq!(chk.deref_step(0, s_adt), None);
+        assert_eq!(chk.stats.solver_calls, c1);
+        assert_eq!(chk.deref_step(1, s_adt), None);
+        assert!(chk.stats.solver_calls > c1);
+
+        // Per-body `proj_cache`: cached concrete projection serves `fire_proj` with 0 solver calls.
+        let alias = chk.s.tcx.alias(4, &[s_adt]);
+        let v_out = chk.fresh();
+        let pk = chk.oblig_ok_key(0, 4, &[s_adt], chk.ent(alias)[2]).unwrap();
+        chk.proj_cache.insert(pk, (u32_ty, false));
+        let idx = chk.pend.len();
+        chk.push(crate::cx::pk::PROJ, 0, NONE, alias, v_out, 0);
+        let calls_before = chk.stats.solver_calls;
+        assert_eq!(chk.fire_proj(idx), crate::fire::Fire::Done);
+        assert_eq!(chk.stats.solver_calls, calls_before);
+        chk.inf.drain(&mut chk.s.tcx);
+        assert_eq!(chk.resolve(v_out), u32_ty);
     }
 }

@@ -217,6 +217,27 @@ impl Chk<'_> {
     /// `trait_applicable` with whether the evaluation proved it (`Some(true)`) or found it only ambiguous.
     fn trait_applies(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Option<bool> {
         let ng = self.w.gen_total[tr as usize] as usize;
+        let cache_key = if (ng == 1
+            || (ng == 2 && pbind.get(1).copied().unwrap_or(UNSET) == UNSET && !self.is_const_arg(tr, 1)))
+            && let Some(&a0) = pbind.first()
+            && a0 != UNSET
+            && a0 != NONE
+            && a0 & CONST_TAG == 0
+            && self.s.tcx.flags(a0) & tf::HAS_INFER == 0
+            && self.kind(a0) != tk::CLOSURE
+        {
+            let k = (bi as u32, tr, a0);
+            if let Some(&cached) = self.trait_eval_cache.get(&k) {
+                return match cached {
+                    2 => Some(true),
+                    1 => Some(false),
+                    _ => None,
+                };
+            }
+            Some(k)
+        } else {
+            None
+        };
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
         let st = if ng <= 8 {
             let mut args = [0u32; 8];
@@ -249,11 +270,20 @@ impl Chk<'_> {
             self.use_eval = false;
             ans.status
         };
-        match st {
+        let out = match st {
             Status::Ok => Some(true),
             Status::Ambig => Some(false),
             _ => None,
+        };
+        if let Some(k) = cache_key {
+            let code = match out {
+                Some(true) => 2,
+                Some(false) => 1,
+                None => 0,
+            };
+            self.trait_eval_cache.insert(k, code);
         }
+        out
     }
 
     /// Collects trait method candidates in scope (plus `dyn` principal/supertraits of `steps`) for `name`.

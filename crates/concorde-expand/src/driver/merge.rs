@@ -309,6 +309,27 @@ impl Expander {
     fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool) -> ScanResult {
         let (mut kills, mut diags, mut evs, mut uses) = (vec![], vec![], vec![], vec![]);
         let a = &self.arena;
+        // Consecutive `#[cfg]` attributes in an 8K-node chunk usually share an enclosing `FILE` or `MOD`; cache its
+        // crate id to avoid walking to the crate root + hashing `root_crate` on every `#[cfg]`.
+        let mut cached_anc = NONE;
+        let mut cached_cr = 0usize;
+        let mut crate_of_cached = |i: usize| -> usize {
+            let mut anc = a.parent[i];
+            while anc != NONE && !matches!(a.kind(anc as usize), k::FILE | k::MOD) {
+                anc = a.parent[anc as usize];
+            }
+            if anc != NONE {
+                if anc == cached_anc {
+                    return cached_cr;
+                }
+                let cr = self.crate_of(anc) as usize;
+                cached_anc = anc;
+                cached_cr = cr;
+                cr
+            } else {
+                self.crate_of(i as u32) as usize
+            }
+        };
         // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[i]` on the ~2% of nodes with interesting
         // kinds, avoiding a second cache-line fetch on the ~98% of expression/path/type nodes.
         for (off, &h) in a.head[lo..hi].iter().enumerate() {
@@ -338,7 +359,7 @@ impl Expander {
                         // `cfg ( pred )`
                         if chi > clo + 2 {
                             let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
-                            let cr = self.crate_of(i as u32) as usize;
+                            let cr = crate_of_cached(i);
                             match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
                                 Ok(false) => {
                                     let (target, end) = self.cfg_target(i);

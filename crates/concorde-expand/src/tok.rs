@@ -188,10 +188,17 @@ pub const NUM_TEXTS: u32 = 1024;
 
 impl Source {
     pub fn new(base: Vec<u8>) -> Source {
-        let mut ext = Vec::new();
-        for i in 0..NUM_TEXTS {
-            ext.extend_from_slice(i.to_string().as_bytes());
-        }
+        static NUM_EXT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let ext = NUM_EXT
+            .get_or_init(|| {
+                let mut v = Vec::with_capacity(3072);
+                for i in 0..NUM_TEXTS {
+                    use std::io::Write;
+                    let _ = write!(&mut v, "{i}");
+                }
+                v
+            })
+            .clone();
         Source { base, ext }
     }
     #[inline]

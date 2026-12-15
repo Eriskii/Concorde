@@ -178,19 +178,44 @@ impl VarRes {
     }
 
     /// `tcx.resolve_all(t, ivar)`.
+    #[inline]
     fn resolve(&mut self, tcx: &mut Tcx, ivar: &[u32], t: u32) -> u32 {
         if t == UNSET || t == 0 || t & CONST_TAG != 0 {
             return tcx.resolve_all(t, ivar);
         }
+        let Some((v, _)) = tcx.as_infer(t) else {
+            return if tcx.flags(t) & tf::HAS_INFER == 0 { t } else { tcx.resolve_all(t, ivar) };
+        };
+        let vu = v as usize;
+        if vu >= ivar.len() || vu >= self.memo.len() {
+            // Not a variable of the table: unbound, as for `resolve_all`.
+            return t;
+        }
+        let m = self.memo[vu];
+        if m != UNSET {
+            return m;
+        }
+        let b = ivar[vu];
+        if b == UNSET {
+            return t;
+        }
+        if b & CONST_TAG == 0 && tcx.flags(b) & tf::HAS_INFER == 0 {
+            self.memo[vu] = b;
+            return b;
+        }
+        self.resolve_slow(tcx, ivar, t, v, b)
+    }
+
+    #[cold]
+    fn resolve_slow(&mut self, tcx: &mut Tcx, ivar: &[u32], t: u32, v0: u32, mut x: u32) -> u32 {
         self.path.clear();
-        let mut x = t;
+        self.path.push(v0);
         let r = loop {
             let Some((v, _)) = tcx.as_infer(x) else {
-                break if tcx.flags(x) & tf::HAS_INFER == 0 { x } else { tcx.resolve_all(x, ivar) };
+                break if tcx.arg_flags(x) & tf::HAS_INFER == 0 { x } else { tcx.resolve_all(x, ivar) };
             };
             let v = v as usize;
             if v >= ivar.len() || v >= self.memo.len() {
-                // Not a variable of the table: unbound, as for `resolve_all`.
                 break x;
             }
             if self.memo[v] != UNSET {
@@ -329,6 +354,7 @@ impl Chk<'_> {
         };
         let has_never_to = !self.never_to.is_empty();
         let has_deleg = !self.f.deleg.is_empty();
+        let has_cc = !cc.map.is_empty();
         for bi in 0..n_bodies {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
@@ -358,8 +384,12 @@ impl Chk<'_> {
                             t = r;
                         }
                     }
-                    let t = self.norm_now(bi, t);
-                    let t = cc.complete(&mut self.s.tcx, t);
+                    if self.s.tcx.arg_flags(t) & tf::HAS_PROJ != 0 {
+                        t = self.norm_now(bi, t);
+                    }
+                    if has_cc {
+                        t = cc.complete(&mut self.s.tcx, t);
+                    }
                     tb.ty[l] = t;
                     let fl = self.s.tcx.flags(t);
                     if fl & (tf::HAS_ERROR | tf::HAS_INFER) != 0
@@ -375,20 +405,30 @@ impl Chk<'_> {
                 }
                 let pexp_g = self.pexp[g];
                 if pexp_g != UNSET {
-                    let t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, pexp_g);
-                    let t = self.norm_now(bi, t);
-                    tb.pexp[l] = cc.complete(&mut self.s.tcx, t);
+                    let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, pexp_g);
+                    if self.s.tcx.arg_flags(t) & tf::HAS_PROJ != 0 {
+                        t = self.norm_now(bi, t);
+                    }
+                    if has_cc {
+                        t = cc.complete(&mut self.s.tcx, t);
+                    }
+                    tb.pexp[l] = t;
                 }
             }
-            tb.params = if cc.map.is_empty() {
+            tb.params = if !has_cc {
                 std::mem::take(&mut self.bi[bi].params)
             } else {
                 let ps = std::mem::take(&mut self.bi[bi].params);
                 ps.into_iter().map(|t| cc.complete(&mut self.s.tcx, t)).collect()
             };
-            let rr = self.resolve(self.bi[bi].ret);
-            let rr = self.norm_now(bi, rr);
-            tb.ret = cc.complete(&mut self.s.tcx, rr);
+            let mut rr = self.resolve(self.bi[bi].ret);
+            if self.s.tcx.arg_flags(rr) & tf::HAS_PROJ != 0 {
+                rr = self.norm_now(bi, rr);
+            }
+            if has_cc {
+                rr = cc.complete(&mut self.s.tcx, rr);
+            }
+            tb.ret = rr;
             let mut found = if errs_by_body.is_empty() { Vec::new() } else { std::mem::take(&mut errs_by_body[bi]) };
             if found.is_empty() && tb.unsupported.is_none() && err.is_none() && left.is_none() {
                 verdicts.push(Verdict::Clean);
@@ -440,9 +480,14 @@ impl Chk<'_> {
                 let bi = self.body_of(g);
                 let mut args = c.args;
                 for a in args.iter_mut() {
-                    let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, *a);
-                    let r = self.norm_now(bi, r);
-                    *a = cc.complete(&mut self.s.tcx, r);
+                    let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, *a);
+                    if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
+                        r = self.norm_now(bi, r);
+                    }
+                    if has_cc {
+                        r = cc.complete(&mut self.s.tcx, r);
+                    }
+                    *a = r;
                 }
                 let l = g - self.bi[bi].base;
                 out[bi].callee.insert(l, (c.def, args));
@@ -465,9 +510,13 @@ impl Chk<'_> {
                 if !out[bi].adj.contains_key(&l) {
                     continue;
                 }
-                let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
-                let r = self.norm_now(bi, r);
-                let r = cc.complete(&mut self.s.tcx, r);
+                let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
+                if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
+                    r = self.norm_now(bi, r);
+                }
+                if has_cc {
+                    r = cc.complete(&mut self.s.tcx, r);
+                }
                 out[bi].coerce_to.insert(l, r);
             }
             self.coerce_to = coerce_to;
@@ -519,5 +568,62 @@ impl Chk<'_> {
         self.scratch_tmp.cc_has = cc.has;
         self.scratch_tmp.cc_kids = cc.kids;
         (out, verdicts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VarRes;
+    use concorde_ty::consts::{UNSET, tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::Tcx;
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    #[test]
+    fn var_res_fast_paths_match_resolve_all() {
+        let mut tcx = base_tcx();
+        let v0 = tcx.infer(0, 0);
+        let v1 = tcx.infer(1, 0);
+        let v2 = tcx.infer(2, 0);
+        let v3 = tcx.infer(3, 0);
+        let v4 = tcx.infer(4, 0);
+        let ref_v1 = tcx.mk(tk::REF, v1, 0);
+        let ref_char = tcx.mk(tk::REF, ty::CHAR, 0);
+        let ivar = [
+            UNSET,    // 0: unbound
+            ty::CHAR, // 1: 1-hop concrete
+            v3,       // 2 -> 3 -> 1 -> char (multi-hop)
+            v1,       // 3 -> 1 -> char
+            ref_v1,   // 4 -> &?1 -> &char (composite with infer)
+        ];
+        let mut vr = VarRes::from_scratch(ivar.len(), Vec::new(), Vec::new());
+        for &t in &[ty::BOOL, v0, v1, v1, v2, v3, v4, ref_v1, ref_char] {
+            let got = vr.resolve(&mut tcx, &ivar, t);
+            let want = tcx.resolve_all(t, &ivar);
+            assert_eq!(got, want, "VarRes::resolve mismatch for type {t}");
+        }
+        assert_eq!(vr.memo[0], UNSET, "unbound var must not be memoized");
+        assert_eq!(vr.memo[1], ty::CHAR);
+        assert_eq!(vr.memo[2], ty::CHAR);
+        assert_eq!(vr.memo[4], ref_char);
     }
 }

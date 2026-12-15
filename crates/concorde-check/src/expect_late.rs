@@ -30,10 +30,10 @@ impl Chk<'_> {
             k::E_BLOCK => {
                 b.fl(o) & k::F_TRY == 0
                     && Self::coro_block_flavor(b, o).is_none()
-                    && b.kid_list(o).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+                    && b.last_kid(o).is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR)
             }
             k::E_IF => b.fl(o) & k::F_HAS_ELSE != 0,
-            k::E_MATCH => b.kid_list(o).len() > 1,
+            k::E_MATCH => b.has_two_kids(o),
             _ => false,
         };
         if ok {
@@ -61,7 +61,7 @@ impl Chk<'_> {
         let (b, base, n) = self.unparen_at(g);
         b.kind[n as usize] == k::E_REF
             && b.fl(n) & k::F_REF_RAW == 0
-            && self.ref_expect.contains_key(&(base + b.unparen(b.kid_list(n)[0])))
+            && b.first_kid(n).is_some_and(|c| self.ref_expect.contains_key(&(base + b.unparen(c))))
     }
 
     /// A call (through parentheses) whose arguments waited for its expected output (rule 782) meets an unsizing site
@@ -87,8 +87,8 @@ impl Chk<'_> {
             {
                 break;
             }
-            match b.kid_list(root).last() {
-                Some(&s) if b.kind[s as usize] == k::STMT_EXPR => root = b.unparen(b.kid_list(s)[0]),
+            match b.last_kid(root) {
+                Some(s) if b.kind[s as usize] == k::STMT_EXPR => root = b.unparen(b.first_kid(s).unwrap()),
                 _ => break,
             }
         }
@@ -177,9 +177,13 @@ impl Chk<'_> {
     /// arguments waited for an expected output that never comes, the closure's body for its return type; the
     /// arguments go first, so the body coerces to `Box<dyn Tr>`. Returns whether anything was released.
     pub(crate) fn release_first_waits(&mut self) -> bool {
+        if self.alive.is_empty() {
+            return false;
+        }
         // (Body, node, item) of each body's earliest waiting site.
         let mut first: Vec<(u32, u32, usize)> = vec![];
-        for i in 0..self.pend.len() {
+        for k in 0..self.alive.len() {
+            let i = self.alive[k] as usize;
             let q = self.pend[i];
             if !q.alive || q.kind != pk::COERCE || q.node == NONE || !self.waits_for_expectation(i) {
                 continue;
@@ -248,7 +252,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let n = g - self.bi[bi].base;
         let p = b.parent[n as usize];
-        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.kid_list(p).first() != Some(&n)
+        p != NONE && matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) && b.first_kid(p) != Some(n)
     }
 
     /// Global node `g` with the parentheses around it peeled.

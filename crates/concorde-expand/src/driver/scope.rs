@@ -176,6 +176,20 @@ impl ResolveCache {
     }
 }
 
+/// Per-worker memo of the most recent enclosing `E_BLOCK | MOD | FILE` ancestor's resolution context during a
+/// read-only parallel resolution batch (`prescan_uses` has already ensured `renames` is caught up).
+#[derive(Clone, Copy)]
+pub(super) struct ResolveCtxMemo {
+    anchor: u32,
+    ctx: ((usize, u64), u16, u32, u32),
+}
+
+impl Default for ResolveCtxMemo {
+    fn default() -> Self {
+        ResolveCtxMemo { anchor: NONE, ctx: ((0, 0), 0, NONE, NONE) }
+    }
+}
+
 /// New nodes worth a pool job for `prescan_uses` (a serial scan takes about 0.5 ns a node).
 const PRESCAN_MIN: usize = 1 << 17;
 /// Nodes per unit of work of `prescan_uses`.
@@ -426,6 +440,15 @@ impl Expander {
 
     /// Resolves the macro called by the `MACRO_CALL` node `call`.
     pub fn resolve_call(&self, call: u32) -> Option<u32> {
+        self.resolve_call_with(call, None)
+    }
+
+    /// `resolve_call` reusing a per-worker ancestor context memo during a read-only parallel resolution batch.
+    pub(super) fn resolve_call_memo(&self, call: u32, memo: &mut ResolveCtxMemo) -> Option<u32> {
+        self.resolve_call_with(call, Some(memo))
+    }
+
+    fn resolve_call_with(&self, call: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
         let a = &self.arena;
         let global = a.flags(call as usize) & crate::arena::F_GLOBAL != 0;
         let mut stack = [(0u32, 0u32); 8];
@@ -451,7 +474,7 @@ impl Expander {
             Some(v) => v,
             None => &stack[..len],
         };
-        self.resolve_path(call, segs, global)
+        self.resolve_path_top(call, segs, global, None, memo)
     }
 
     /// Resolves a macro path as written at the position of node `at`: `segs` are `(name, first token)` of its
@@ -460,22 +483,32 @@ impl Expander {
     /// name no definition has may be a `use` rename of one (`use std::unreachable as never;`, `pub use m::a as b;`):
     /// the renamed path is resolved instead.
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
-        self.resolve_path_top(at, segs, global, None)
+        self.resolve_path_top(at, segs, global, None, None)
     }
 
     /// `resolve_path` for a path whose tokens are not in the expander's buffer (a nested call in a worker's scratch,
     /// `dfs.rs`): `dollar` is the crate a leading `$crate` names (its token's context says so, which the caller
     /// read).
     pub(crate) fn resolve_path_with(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>) -> Option<u32> {
-        self.resolve_path_top(at, segs, false, dollar)
+        self.resolve_path_top(at, segs, false, dollar, None)
     }
 
     /// Top-level resolution with epoch-keyed caching. Bare local `macro_rules!` / block `macro` 2.0 items are always
     /// checked first (before the cache) so textual `doc_before` ordering is 100% exact.
-    fn resolve_path_top(&self, at: u32, segs: &[(u32, u32)], global: bool, dollar: Option<u16>) -> Option<u32> {
+    fn resolve_path_top(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        global: bool,
+        dollar: Option<u16>,
+        memo: Option<&mut ResolveCtxMemo>,
+    ) -> Option<u32> {
         let last = segs.last()?.0;
         let bare = segs.len() == 1 && !global;
-        let (epoch, own, mod_node, inner_block) = self.resolve_context(at);
+        let (epoch, own, mod_node, inner_block) = match memo {
+            Some(m) => self.resolve_context_memo(at, m),
+            None => self.resolve_context(at),
+        };
         if bare {
             if let Some(m) = self.resolve_bare_local(at, own, last) {
                 return Some(m);
@@ -539,6 +572,28 @@ impl Expander {
         });
         let own = self.root_crate.get(&root).copied().unwrap_or(0);
         ((self.macros.len(), rev), own, mod_node, inner_block)
+    }
+
+    /// Cached `resolve_context`: consecutive calls inside the same `E_BLOCK | MOD | FILE` during a read-only parallel
+    /// resolution batch reuse the ancestor walk and skip `renames.read()` + `root_crate` lookups.
+    fn resolve_context_memo(&self, at: u32, memo: &mut ResolveCtxMemo) -> ((usize, u64), u16, u32, u32) {
+        let a = &self.arena;
+        if a.kind(at as usize) != k::E_BLOCK {
+            let mut anc = a.parent[at as usize];
+            while anc != NONE && !matches!(a.kind(anc as usize), k::E_BLOCK | k::MOD | k::FILE) {
+                anc = a.parent[anc as usize];
+            }
+            if anc != NONE {
+                if memo.anchor == anc {
+                    return memo.ctx;
+                }
+                let ctx = self.resolve_context(at);
+                memo.anchor = anc;
+                memo.ctx = ctx;
+                return ctx;
+            }
+        }
+        self.resolve_context(at)
     }
 
     /// The nearest `mod` item around node `n`, else its crate's root.
@@ -961,7 +1016,12 @@ impl Expander {
         let prefix = &segs[..segs.len().saturating_sub(1)];
         let skip_first = rc.is_some_and(|c| {
             let Some(&(first, _)) = prefix.first() else { return false };
-            if first == DOLLAR_CRATE {
+            if first == DOLLAR_CRATE
+                || matches!(
+                    first,
+                    concorde_lex::sym::KW_CRATE | concorde_lex::sym::KW_SELF_LOWER | concorde_lex::sym::KW_SUPER
+                )
+            {
                 return true;
             }
             let s = String::from_utf8_lossy(self.syms.text(&self.src, first));
@@ -975,6 +1035,10 @@ impl Expander {
             .copied()
             .filter(|&(s, _)| {
                 s != DOLLAR_CRATE
+                    && !matches!(
+                        s,
+                        concorde_lex::sym::KW_CRATE | concorde_lex::sym::KW_SELF_LOWER | concorde_lex::sym::KW_SUPER
+                    )
                     && !matches!(
                         String::from_utf8_lossy(self.syms.text(&self.src, s)).as_ref(),
                         "crate" | "self" | "super"
@@ -1209,38 +1273,50 @@ impl Expander {
         }
     }
 
+    /// Ensures `self.renames` is caught up with the arena (used on the calling thread before parallel resolution so
+    /// workers never contend on `renames.write()`).
+    fn ensure_renames(&self) {
+        let n = self.arena.len().min(self.dead.len());
+        {
+            let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
+            if r.upto >= n && r.relink.is_empty() {
+                return;
+            }
+        }
+        self.scan_uses_write();
+    }
+
     /// Finds, on the pool, the nodes the scan of `use` leaves (`scan_uses`) will look at among the nodes it has not
-    /// reached, when there are many: the first resolution that needs the renames otherwise scans them all on one
-    /// thread, inside a pool job whose other workers wait for its lock (0.8 ms after the first body round's parse).
-    /// Not from inside a pool job.
+    /// reached, when there are many, then catches `renames` up on the calling thread so subsequent parallel resolution
+    /// workers never serialize on `renames.write()`. Not from inside a pool job.
     pub(crate) fn prescan_uses(&self) {
         let start = {
             let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
             r.upto.max(r.ahead)
         };
         let n = self.arena.len().min(self.dead.len());
-        if n < start + PRESCAN_MIN {
-            return;
+        if n >= start + PRESCAN_MIN {
+            let a = &self.arena;
+            let chunks = (n - start).div_ceil(PRESCAN_CHUNK);
+            let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
+            let slot_ptr = super::jobs::SyncSlotPtr::new(found.as_mut_ptr());
+            self.pool.for_each_claimed(chunks, 2, |ch| {
+                let lo = start + ch * PRESCAN_CHUNK;
+                let hi = (lo + PRESCAN_CHUNK).min(n);
+                let v: Vec<u32> = (lo..hi)
+                    .filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE))
+                    .map(|i| i as u32)
+                    .collect();
+                // SAFETY: chunk `ch` is claimed once and exclusively owns `found[ch]`.
+                unsafe { slot_ptr.write(ch, v) };
+            });
+            let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+            for f in found {
+                r.cands.extend(f);
+            }
+            r.ahead = n;
         }
-        let a = &self.arena;
-        let chunks = (n - start).div_ceil(PRESCAN_CHUNK);
-        let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
-        let slot_ptr = super::jobs::SyncSlotPtr::new(found.as_mut_ptr());
-        self.pool.for_each_claimed(chunks, 2, |ch| {
-            let lo = start + ch * PRESCAN_CHUNK;
-            let hi = (lo + PRESCAN_CHUNK).min(n);
-            let v: Vec<u32> = (lo..hi)
-                .filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE))
-                .map(|i| i as u32)
-                .collect();
-            // SAFETY: chunk `ch` is claimed once and exclusively owns `found[ch]`.
-            unsafe { slot_ptr.write(ch, v) };
-        });
-        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
-        for f in found {
-            r.cands.extend(f);
-        }
-        r.ahead = n;
+        self.ensure_renames();
     }
 
     /// The full path of a `USE_TREE` leaf: the segments of the trees it is nested in, then its own; and whether it
@@ -1290,15 +1366,22 @@ impl Expander {
                 .map(|&(_, c)| c)
                 .or_else(|| self.crate_by_name.get(name).copied())
         };
-        let first_cow = String::from_utf8_lossy(self.syms.text(&self.src, first));
-        let direct = match first_cow.as_ref() {
-            "crate" | "self" | "super" => Some(own),
-            // An `extern crate` alias (`_serde::__require_serde_not_serde_core!()` after `extern crate serde as
-            // _serde;`: serde's no-op, not serde_core's `compile_error!` that ron's dependency on serde_core gave).
-            name => by_name(name).or_else(|| {
-                self.extern_alias(own, first)
-                    .and_then(|a| by_name(String::from_utf8_lossy(self.syms.text(&self.src, a)).as_ref()))
-            }),
+        let direct = if matches!(
+            first,
+            concorde_lex::sym::KW_CRATE | concorde_lex::sym::KW_SELF_LOWER | concorde_lex::sym::KW_SUPER
+        ) {
+            Some(own)
+        } else {
+            let first_cow = String::from_utf8_lossy(self.syms.text(&self.src, first));
+            match first_cow.as_ref() {
+                "crate" | "self" | "super" => Some(own),
+                // An `extern crate` alias (`_serde::__require_serde_not_serde_core!()` after `extern crate serde as
+                // _serde;`: serde's no-op, not serde_core's `compile_error!` that ron's dependency on serde_core gave).
+                name => by_name(name).or_else(|| {
+                    self.extern_alias(own, first)
+                        .and_then(|a| by_name(String::from_utf8_lossy(self.syms.text(&self.src, a)).as_ref()))
+                }),
+            }
         };
         if direct.is_some() || depth >= 4 {
             return direct;

@@ -112,7 +112,8 @@ impl Vis<'_, '_> {
         let pt = self.ty(n);
         let e = self.c.ent(pt);
         if let (Some(bp), tk::ADT) = (self.cat(base), e[0]) {
-            let fields = self.c.f.fields.get(&e[1]).cloned().unwrap_or_default();
+            let facts = self.c.f;
+            let fields: &[u32] = facts.fields.get(&e[1]).map_or(&[], Vec::as_slice);
             for (i, f) in fields.iter().enumerate() {
                 if named.contains(&self.c.w.defs[*f as usize].name) {
                     continue;

@@ -205,17 +205,24 @@ fn job_weight(job: &PmJob, decls: &[(u32, PmDecl)]) -> usize {
     base.saturating_mul(mult)
 }
 
+/// Number of hosts pre-spawned at `Hosts::start`: keeps small turns (`1..=4` invocations, e.g. unit tests and
+/// single-macro crates) from spawning 16 OS processes while large turns lazily grow up to `size()` on demand.
+fn initial_hosts(size: usize) -> usize {
+    size.min(4)
+}
+
 impl Hosts {
-    /// Starts the hosts of `exe` and waits for the first: the remaining `size - 1` hosts start immediately on a
-    /// background thread so all hosts are already spawned by the time the first proc-macro turn begins.
+    /// Starts the hosts of `exe` and waits for the first: up to `initial_hosts(size)` hosts warm up immediately on a
+    /// background thread, and `expand_many` grows lazily up to `size` whenever a turn has more jobs.
     /// `env` is what `proc_macro::tracked::env_var` sees first (`--env-set`); `crates` holds per-crate Cargo envs.
     pub fn start(exe: &std::path::Path, env: &[(String, String)], crates: CrateEnvs) -> Result<Hosts, String> {
         let first = Host::spawn(exe)?;
         let (exe, env, size) = (exe.to_path_buf(), env.to_vec(), size());
         let mut h = Hosts { hosts: vec![first], ready: vec![false], arriving: None, planned: 1, exe, env, crates, size };
         h.handshake(0)?;
-        if size > 1 {
-            h.grow(size);
+        let warm = initial_hosts(size);
+        if warm > 1 {
+            h.grow(warm);
         }
         Ok(h)
     }
@@ -787,5 +794,14 @@ mod tests {
         assert_eq!(turn.take_next(), Some(3));
         assert_eq!(turn.take_next(), None);
         assert!(!turn.has_pending());
+    }
+
+    #[test]
+    fn initial_hosts_caps_eager_prewarm_at_four() {
+        assert_eq!(initial_hosts(1), 1);
+        assert_eq!(initial_hosts(2), 2);
+        assert_eq!(initial_hosts(4), 4);
+        assert_eq!(initial_hosts(8), 4);
+        assert_eq!(initial_hosts(16), 4);
     }
 }

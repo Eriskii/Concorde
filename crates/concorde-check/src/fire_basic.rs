@@ -14,7 +14,7 @@ impl Chk<'_> {
     fn points_to_unsized(&mut self, t: u32) -> bool {
         let p = match self.kind(t) {
             tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => self.ent(t)[1],
-            tk::ADT => match self.list(self.ent(t)[2]).first() {
+            tk::ADT => match self.list_ref(self.ent(t)[2]).first() {
                 Some(&a) => a,
                 None => return false,
             },
@@ -199,8 +199,7 @@ impl Chk<'_> {
             tk::REF | tk::REF_MUT => Some((e[1], false)),
             tk::ADT => {
                 if e[1] == self.lang.boxed {
-                    let a = self.list(e[2]);
-                    return a.first().map(|&x| (x, false));
+                    return self.list_ref(e[2]).first().map(|&x| (x, false));
                 }
                 self.solve_proj(bi, self.lang.deref_target, &[t]).ok().map(|x| (x, true))
             }
@@ -225,9 +224,59 @@ impl Chk<'_> {
         if self.is_infer(from) {
             return self.coerce_unknown_source(i, from);
         }
-        self.coerce_to.insert(p.node, p.b);
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
+        // Fast path: identical non-coercing types (primitives, tuples, arrays, params, ADTs, fn ptrs) need no
+        // adjustment and no unification.
+        if from == to
+            && matches!(
+                fk,
+                tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::TUPLE
+                    | tk::ARRAY
+                    | tk::PARAM
+                    | tk::FOREIGN
+                    | tk::ADT
+                    | tk::FN_PTR
+            )
+        {
+            if self.adj.contains_key(&p.node) {
+                self.coerce_to.insert(p.node, p.b);
+            }
+            return Fire::Done;
+        }
+        // Fast path: two scalar/tuple/array/param/foreign types always unify directly with no adjustment.
+        if matches!(
+            fk,
+            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::PARAM | tk::FOREIGN
+        ) && matches!(
+            tk_,
+            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::PARAM | tk::FOREIGN
+        ) {
+            if self.adj.contains_key(&p.node) {
+                self.coerce_to.insert(p.node, p.b);
+            }
+            self.unify(from, to);
+            return Fire::Done;
+        }
+        // Fast path: same non-`Pin`, non-`CoerceUnsized` ADT (`Option`, `Result`, `Vec`, `String`, structs, enums).
+        if fk == tk::ADT && tk_ == tk::ADT {
+            let (ef, et) = (self.ent(from), self.ent(to));
+            if ef[1] == et[1] && ef[1] != self.lang.pin && !self.adt_coerces(ef[1]) {
+                if self.adj.contains_key(&p.node) {
+                    self.coerce_to.insert(p.node, p.b);
+                }
+                if !self.adt_drops_autos(from, to) {
+                    self.unify(from, to);
+                }
+                return Fire::Done;
+            }
+        }
+        self.coerce_to.insert(p.node, p.b);
         // (Off by default: `label_break_value.rs` meets it with a block whose `!` was decided early.)
         if tk_ == tk::NEVER && fk != tk::NEVER {
             // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
@@ -263,7 +312,11 @@ impl Chk<'_> {
         }
         // pin_ergonomics: `&mut T` / `&T` to `Pin<&mut T>` / `Pin<&T>` and back, `Pin<&mut T>` to `Pin<&T>` (the same
         // pointer: no adjustment).
-        if let Some((a, b)) = self.pin_coerce(from, to) {
+        if (fk == tk::ADT || tk_ == tk::ADT)
+            && self.lang.pin != NONE
+            && self.lang.pin != 0
+            && let Some((a, b)) = self.pin_coerce(from, to)
+        {
             self.unify(a, b);
             return Fire::Done;
         }
@@ -899,13 +952,13 @@ impl Chk<'_> {
         if ef[1] != et[1] || ef[1] != pin || pin == crate::ast::NONE {
             return None;
         }
-        let (x, y) = (*self.list(ef[2]).first()?, *self.list(et[2]).first()?);
+        let (x, y) = (*self.list_ref(ef[2]).first()?, *self.list_ref(et[2]).first()?);
         let (x, y) = (self.shallow(x), self.shallow(y));
         let (ex, ey) = (self.ent(x), self.ent(y));
         if ex[0] != tk::ADT || ey[0] != tk::ADT || ex[1] != ey[1] {
             return None;
         }
-        let (px, py) = (*self.list(ex[2]).first()?, *self.list(ey[2]).first()?);
+        let (px, py) = (*self.list_ref(ex[2]).first()?, *self.list_ref(ey[2]).first()?);
         let (px, py) = (self.shallow(px), self.shallow(py));
         let to_dyn = self.kind(py) == tk::DYN && self.kind(px) != tk::DYN;
         // `Pin<Box<[T; N]>>` to `Pin<Box<[T]>>` (futures' `Box::pin([])` into a pinned boxed slice).
@@ -938,14 +991,21 @@ impl Chk<'_> {
     /// unified).
     pub fn adt_drops_autos(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
-        if ef[1] != et[1] {
+        if ef[1] != et[1] || ef[2] == et[2] {
             return false;
         }
-        let (af, at) = (self.list(ef[2]), self.list(et[2]));
-        if af.is_empty() || af.len() != at.len() || !self.drops_autos(af[0], at[0]) {
+        let (a0, b0, n) = {
+            let (af, at) = (self.list_ref(ef[2]), self.list_ref(et[2]));
+            if af.is_empty() || af.len() != at.len() {
+                return false;
+            }
+            (af[0], at[0], af.len())
+        };
+        if !self.drops_autos(a0, b0) {
             return false;
         }
-        for (&x, &y) in af.iter().zip(&at).skip(1) {
+        for k in 1..n {
+            let (x, y) = (self.list_ref(ef[2])[k], self.list_ref(et[2])[k]);
             self.unify(x, y);
         }
         true
@@ -981,7 +1041,11 @@ impl Chk<'_> {
     /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
     /// Whether `from: CoerceShared<to>` holds (the unstable `reborrow`).
     fn coerces_shared(&mut self, bi: usize, from: u32, to: u32) -> bool {
-        let tr = self.f.lookup("core::marker::CoerceShared");
+        let tr = if self.lang.coerce_shared != 0 {
+            self.lang.coerce_shared
+        } else {
+            self.f.lookup("core::marker::CoerceShared")
+        };
         tr != u32::MAX && self.solve_trait(bi, tr, &[from, to], false) == Status::Ok
     }
 
@@ -990,9 +1054,8 @@ impl Chk<'_> {
         if ef[0] != tk::ADT || et[0] != tk::ADT || ef[1] != et[1] || !self.adt_coerces(ef[1]) {
             return false;
         }
-        let (af, at) = (self.list(ef[2]), self.list(et[2]));
-        match (af.first(), at.first()) {
-            (Some(&x), Some(&y)) => {
+        match (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied()) {
+            (Some(x), Some(y)) => {
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
                 (self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN)
                     || self.is_struct_unsize(sx, sy)
@@ -1010,9 +1073,8 @@ impl Chk<'_> {
         if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
             return false;
         }
-        let (af, at) = (self.list(ef[2]), self.list(et[2]));
-        match (af.first(), at.first()) {
-            (Some(&x), Some(&y)) => {
+        match (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied()) {
+            (Some(x), Some(y)) => {
                 let tail = self.struct_tail(x);
                 self.is_unresolved_var(tail) && self.unsized_tail(y)
             }
@@ -1026,9 +1088,8 @@ impl Chk<'_> {
         if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
             return false;
         }
-        let (af, at) = (self.list(ef[2]), self.list(et[2]));
-        match (af.first(), at.first()) {
-            (Some(&x), Some(&y)) => {
+        match (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied()) {
+            (Some(x), Some(y)) => {
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
                 self.kind(sx) == tk::ARRAY && self.kind(sy) == tk::SLICE
             }
@@ -1039,10 +1100,16 @@ impl Chk<'_> {
     /// Input types and output of a tuple-struct / tuple-variant constructor with `args` (the ADT's arguments).
     pub fn ctor_sig(&mut self, bi: usize, d: u32, args: &[u32]) -> Option<(Vec<u32>, u32)> {
         let adt = self.adt_of(d);
-        let fields = self.f.fields.get(&d).cloned().unwrap_or_default();
-        let mut ins = vec![];
-        for f in fields {
-            let t = self.s.tcx.subst(self.w.ty_of[f as usize], args);
+        let facts = self.f;
+        let fields: &[u32] = facts.fields.get(&d).map_or(&[], Vec::as_slice);
+        let mut ins = Vec::with_capacity(fields.len());
+        for &f in fields {
+            let raw = self.w.ty_of[f as usize];
+            let t = if self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                raw
+            } else {
+                self.s.tcx.subst(raw, args)
+            };
             ins.push(self.norm_aliases(bi, t));
         }
         let out = self.adt(adt, args);
@@ -1286,20 +1353,28 @@ impl Chk<'_> {
         if e[0] != tk::ADT || (e[1] != self.lang.option && e[1] != self.lang.result) {
             // Any other `Try` type: the output is `<T as Try>::Output`.
             let out = self.fresh();
-            let alias = self.mk_alias(self.f.lookup("core::ops::try_trait::Try::Output"), &[h]);
+            let try_out = if self.lang.try_output != 0 {
+                self.lang.try_output
+            } else {
+                self.f.lookup("core::ops::try_trait::Try::Output")
+            };
+            let alias = self.mk_alias(try_out, &[h]);
             self.push_proj(bi, alias, out);
             let t = self.ty[p.node as usize];
             self.unify(t, out);
             self.diverging.push((out, bi as u32));
             return Fire::Done;
         }
-        let args = self.list(e[2]);
+        let (arg0, arg1) = {
+            let args = self.list_ref(e[2]);
+            (args[0], args.get(1).copied().unwrap_or(0))
+        };
         let t = self.ty[p.node as usize];
-        self.unify(t, args[0]);
+        self.unify(t, arg0);
         // The target (a closure's return type) not known yet: its error type meets the operand's once it is, as
         // rustc's `FromResidual` obligation waits for it (winnow's `dispatch!` closure: `peek(any).parse_next(i)?`
         // with the closure's `Result<_, ErrMode<ContextError>>` from its match arms; rule 701).
-        if e[1] == self.lang.result && self.phase == 0 && self.has_vars(args[1]) {
+        if e[1] == self.lang.result && self.phase == 0 && self.has_vars(arg1) {
             let ret = self.try_target_of(bi, n);
             if self.is_unresolved_var(ret) {
                 return Fire::Wait;
@@ -1307,19 +1382,19 @@ impl Chk<'_> {
         }
         // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
         // else decides (`Err(())?;`) falls back to `()`.
-        if self.is_unresolved_var(args[0]) {
-            self.diverging.push((args[0], bi as u32));
+        if self.is_unresolved_var(arg0) {
+            self.diverging.push((arg0, bi as u32));
         }
         if e[1] == self.lang.result {
             let ret = self.try_target_of(bi, n);
             let r = self.shallow(ret);
             let re = self.ent(r);
             if re[0] == tk::ADT && re[1] == self.lang.result {
-                let ra = self.list(re[2]);
-                let ev = self.shallow(ra[1]);
+                let ra1 = self.list_ref(re[2])[1];
+                let ev = self.shallow(ra1);
                 if self.is_infer(ev) {
-                    self.unify(ev, args[1]);
-                } else if self.has_vars(args[1]) {
+                    self.unify(ev, arg1);
+                } else if self.has_vars(arg1) {
                     // Wait through phase 0 before emitting `F: From<?E>`: if an operand's own bounds (e.g.
                     // `F: FnMut(..) -> Result<T, E>` in gimli's `DwarfPackage::load`) bind `?E = E`, emitting
                     // `E: From<?E>` prematurely hits a `where E: From<Error>` param-env clause and binds `?E = Error`.
@@ -1333,7 +1408,7 @@ impl Chk<'_> {
                     // From<T> for T`).
                     let from = self.lang.from;
                     if from != u32::MAX {
-                        let l = self.s.tcx.intern_list(&[ev, args[1]]);
+                        let l = self.s.tcx.intern_list(&[ev, arg1]);
                         self.push(pk::OBLIG, bi, NONE, from, l, 0);
                     }
                 }

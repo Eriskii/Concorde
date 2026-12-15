@@ -67,6 +67,21 @@ pub fn define(g: &mut Gen) {
     a.raw(0xA97F_4FB4, "ldp x20, x19, [x29, #-16]");
     epilogue(&mut a);
     g.def(OP_RET, TY_I8, 3, a);
+    // Variant 4: restore 3 callee-saved pairs (`x19..x24`; paired with `OP_PROLOGUE TY_PTR` variant 4/5).
+    let mut a = Asm::new();
+    a.raw(0xA97D_5FB8, "ldp x24, x23, [x29, #-48]");
+    a.raw(0xA97E_57B6, "ldp x22, x21, [x29, #-32]");
+    a.raw(0xA97F_4FB4, "ldp x20, x19, [x29, #-16]");
+    epilogue(&mut a);
+    g.def(OP_RET, TY_I8, 4, a);
+    // Variant 5: restore 4 callee-saved pairs (`x19..x26`; paired with `OP_PROLOGUE TY_PTR` variant 6/7).
+    let mut a = Asm::new();
+    a.raw(0xA97C_67BA, "ldp x26, x25, [x29, #-64]");
+    a.raw(0xA97D_5FB8, "ldp x24, x23, [x29, #-48]");
+    a.raw(0xA97E_57B6, "ldp x22, x21, [x29, #-32]");
+    a.raw(0xA97F_4FB4, "ldp x20, x19, [x29, #-16]");
+    epilogue(&mut a);
+    g.def(OP_RET, TY_I8, 5, a);
     g.each_ty(OP_RETI, &INT_TYS128, |ty, a| {
         ldv(a, ty, Ext::Zero, 0, S_A);
         epilogue(a);
@@ -87,6 +102,21 @@ pub fn define(g: &mut Gen) {
         a.raw(0xA97F_4FB4, "ldp x20, x19, [x29, #-16]");
         epilogue(&mut a);
         g.def(OP_RETI, ty, 3, a);
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        a.raw(0xA97D_5FB8, "ldp x24, x23, [x29, #-48]");
+        a.raw(0xA97E_57B6, "ldp x22, x21, [x29, #-32]");
+        a.raw(0xA97F_4FB4, "ldp x20, x19, [x29, #-16]");
+        epilogue(&mut a);
+        g.def(OP_RETI, ty, 4, a);
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        a.raw(0xA97C_67BA, "ldp x26, x25, [x29, #-64]");
+        a.raw(0xA97D_5FB8, "ldp x24, x23, [x29, #-48]");
+        a.raw(0xA97E_57B6, "ldp x22, x21, [x29, #-32]");
+        a.raw(0xA97F_4FB4, "ldp x20, x19, [x29, #-16]");
+        epilogue(&mut a);
+        g.def(OP_RETI, ty, 5, a);
     }
     let mut a = Asm::new();
     a.brk(1);

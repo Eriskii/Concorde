@@ -13,6 +13,7 @@ pub(super) enum Wrap {
     Angle,
 }
 
+#[inline]
 pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> Wrap {
     let n = hi - lo;
     let v = t.view();
@@ -29,6 +30,15 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
         }
         // `1 as $t << n`: the invisible group ends the type (twin: `plan.metal`).
         FK_TY if flags & VF_LT_AFTER != 0 && n > 0 => Wrap::Paren,
+        // Without a trailing `::` (`VF_PATH_PREFIX == 0`), a `ty` fragment never needs angle brackets and only needs
+        // invisible parens for `dyn`/`impl`/`for` types — skipping `ty::skip_path`, `<` scan, and `group_end`.
+        FK_TY if flags & VF_PATH_PREFIX == 0 => {
+            if n > 0 && t.kind[lo] == kind::IDENT && matches!(t.aux[lo], KW_DYN | KW_IMPL | KW_FOR) {
+                Wrap::Paren
+            } else {
+                Wrap::None
+            }
+        }
         FK_TY => {
             let rec = Rec { v, end: hi };
             let plain = n > 0
@@ -37,17 +47,7 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
                 && ty::skip_path(&rec, lo) == hi as u32;
             let generic = (lo..hi).any(|i| t.kind[i] == kind::PUNCT && t.aux[i] == b'<' as u32);
             let group = n > 0 && kind::is_open(t.kind[lo]) && group_end(&v, lo, hi) == hi - 1;
-            if plain && !generic || group {
-                Wrap::None
-            } else if flags & VF_PATH_PREFIX != 0 {
-                Wrap::Angle
-            } else if plain {
-                Wrap::None
-            } else if n > 0 && matches!(t.aux[lo], KW_DYN | KW_IMPL | KW_FOR) && t.kind[lo] == kind::IDENT {
-                Wrap::Paren
-            } else {
-                Wrap::None
-            }
+            if plain && !generic || group { Wrap::None } else { Wrap::Angle }
         }
         FK_LITERAL if n == 2 && t.kind[lo] == kind::PUNCT => Wrap::Paren,
         FK_VIS if n == 0 && flags & VF_EMPTY_GROUP != 0 => Wrap::Paren,
@@ -57,6 +57,7 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
 
 /// Whether tokens `lo`, `lo + 1` are an empty invisible group (an empty `vis` passed on: `skip_vis`). GPU twin:
 /// `empty_group` in `plan.metal`.
+#[inline]
 pub(super) fn empty_group(t: &Toks, lo: usize) -> bool {
     lo + 1 < t.kind.len()
         && t.kind[lo] == kind::OPEN_PAREN

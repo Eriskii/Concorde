@@ -207,14 +207,14 @@ impl Chk<'_> {
     /// The types the arguments of the call at global node `g` coerce to, for the formal inputs `ins` and output `out`:
     /// where the call has an expected type, the expected inputs (`expected_inputs`) that are sized (rustc's
     /// `rvalue_hint`: `Box::new(x)` against `Box<dyn Tr>` expects no `dyn Tr` of `x`), each formal input equated with
-    /// its expected one; the formal inputs otherwise.
-    pub fn arg_targets(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) -> (Vec<u32>, Vec<Option<u32>>) {
-        let mut targets = ins.to_vec();
-        let mut rvalue = vec![None; ins.len()];
+    /// Like [`arg_targets`](Self::arg_targets), returning `None` with zero allocations when no argument has an
+    /// expectation-derived target (the common case when `out` has no inference variables or the call has no
+    /// expectation).
+    pub(crate) fn arg_targets_opt(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) -> Option<(Vec<u32>, Vec<Option<u32>>)> {
         if ins.is_empty() || self.s.tcx.arg_flags(out) & tf::HAS_INFER == 0 {
-            return (targets, rvalue);
+            return None;
         }
-        let Some((raw, exp)) = self.expectation_of(bi, g) else { return (targets, rvalue) };
+        let (raw, exp) = self.expectation_of(bi, g)?;
         // An opaque return type in its defining body expects nothing (rustc's `expected_inputs_for_expected_output`
         // returns none for it): the variable that stands for it, bound or not.
         if !self.opaque_vars.is_empty() {
@@ -222,13 +222,15 @@ impl Chk<'_> {
             let held = self.var_in(raw, &[], &|w| ov.contains(&w));
             self.opaque_vars = ov;
             if held {
-                return (targets, rvalue);
+                return None;
             }
         }
         // The call's own equalities so far (its receiver's adjusted type, its turbofish) go in first: rustc relates the
         // output as instantiated with them.
         self.inf.drain_own(&mut self.s.tcx);
-        let Some(ie) = self.expected_inputs(out, exp, ins) else { return (targets, rvalue) };
+        let ie = self.expected_inputs(out, exp, ins)?;
+        let mut targets = ins.to_vec();
+        let mut rvalue = vec![None; ins.len()];
         for (j, e) in ie.into_iter().enumerate() {
             let Some(e) = e else { continue };
             if self.unsized_tail(e) {
@@ -239,7 +241,13 @@ impl Chk<'_> {
             self.unify(ins[j], e);
             targets[j] = e;
         }
-        (targets, rvalue)
+        Some((targets, rvalue))
+    }
+
+    /// Expected coercion targets for the arguments of call `g`, and for any unsized-tail expected input (`rvalue`)
+    /// its expected one; the formal inputs otherwise.
+    pub fn arg_targets(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) -> (Vec<u32>, Vec<Option<u32>>) {
+        self.arg_targets_opt(bi, g, ins, out).unwrap_or_else(|| (ins.to_vec(), vec![None; ins.len()]))
     }
 
     /// Relates the formal output `out` to the expected type `exp` without binding anything (rustc's snapshot) and returns,

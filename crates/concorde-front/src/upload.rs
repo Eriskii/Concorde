@@ -8,7 +8,6 @@
 use concorde_expand::driver::Expander;
 use concorde_expand::tok::EXT_BASE;
 use concorde_gpu::{GpuBuffer, MetalContext, PendingBatch, ops};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One chunk of a copy.
@@ -27,13 +26,14 @@ pub fn workers() -> usize {
     }
 }
 
-fn drain(slots: &[Mutex<Option<Task<'_>>>], next: &AtomicUsize) {
+fn drain(slots: Dst<Option<Task<'_>>>, len: usize, next: &AtomicUsize) {
     loop {
         let i = next.fetch_add(1, Ordering::Relaxed);
-        if i >= slots.len() {
+        if i >= len {
             break;
         }
-        if let Some(t) = slots[i].lock().unwrap().take() {
+        // SAFETY: `next.fetch_add(1)` claims each index `i < len` at most once across all threads.
+        if let Some(t) = unsafe { slots.take(i) } {
             t();
         }
     }
@@ -43,15 +43,17 @@ fn drain(slots: &[Mutex<Option<Task<'_>>>], next: &AtomicUsize) {
 pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
     // Cap helper threads to 4 so copies saturate memory bandwidth without oversubscribing `ex.pool` during `splice`.
     let n = workers().min(tasks.len()).min(4);
-    let slots: Vec<Mutex<Option<Task<'_>>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let mut slots: Vec<Option<Task<'a>>> = tasks.into_iter().map(Some).collect();
+    let len = slots.len();
+    let ptr = Dst(slots.as_mut_ptr());
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..n {
-            s.spawn(|| drain(&slots, &next));
+            s.spawn(|| drain(ptr, len, &next));
         }
         let r = main();
         // The main thread helps with what is left.
-        drain(&slots, &next);
+        drain(ptr, len, &next);
         r
     })
 }
@@ -64,9 +66,12 @@ pub fn par(tasks: Vec<Task<'_>>) {
         }
         return;
     }
-    let slots: Vec<Mutex<Option<Task<'_>>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
-    concorde_cpu::shared_pool().for_each_claimed(slots.len(), 0, |i| {
-        if let Some(t) = slots[i].lock().unwrap().take() {
+    let mut slots: Vec<Option<Task<'_>>> = tasks.into_iter().map(Some).collect();
+    let len = slots.len();
+    let ptr = Dst(slots.as_mut_ptr());
+    concorde_cpu::shared_pool().for_each_claimed(len, 0, |i| {
+        // SAFETY: `for_each_claimed` hands each index `i` in `0..len` to at most one worker.
+        if let Some(t) = unsafe { ptr.take(i) } {
             t();
         }
     });
@@ -322,8 +327,14 @@ pub fn interleave<'a>(mut cols: Vec<(usize, Vec<Task<'a>>)>) -> Vec<Task<'a>> {
 }
 
 /// A raw destination shared by tasks that fill disjoint parts of it.
-#[derive(Clone, Copy)]
 pub struct Dst<T>(pub *mut T);
+impl<T> Clone for Dst<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Dst<T> {}
 unsafe impl<T> Send for Dst<T> {}
 unsafe impl<T> Sync for Dst<T> {}
 
@@ -332,5 +343,13 @@ impl<T> Dst<T> {
     pub unsafe fn write(&self, i: usize, v: T) {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { *self.0.add(i) = v };
+    }
+}
+
+impl<T> Dst<Option<T>> {
+    #[inline]
+    pub unsafe fn take(&self, i: usize) -> Option<T> {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { (*self.0.add(i)).take() }
     }
 }

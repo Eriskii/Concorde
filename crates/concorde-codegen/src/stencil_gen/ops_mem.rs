@@ -170,6 +170,34 @@ pub fn define(g: &mut Gen) {
     a.raw(0xA93F_4FB4, "stp x20, x19, [x29, #-16]");
     a.raw(0xA93E_57B6, "stp x22, x21, [x29, #-32]");
     g.def(OP_PROLOGUE, TY_I64, 7, a);
+    // Extended callee-saved prologues on `TY_PTR` (O(1) `stencil_id` lookup, `sub != 0`):
+    // - `TY_PTR sub 3`: frame < 16 MiB + 1 pair (`x19..x20`, caller adds `+16` to `a`).
+    // - `TY_PTR sub 4`: frame < 16 MiB + 3 pairs (`x19..x24`, caller adds `+48` to `a`).
+    // - `TY_PTR sub 5`: frame < 4 KiB  + 3 pairs (`x19..x24`, caller adds `+48` to `a`).
+    // - `TY_PTR sub 6`: frame < 4 KiB  + 4 pairs (`x19..x26`, caller adds `+64` to `a`).
+    // - `TY_PTR sub 7`: frame < 16 MiB + 4 pairs (`x19..x26`, caller adds `+64` to `a`).
+    for (sub, big, pairs) in [(3u8, true, 1u8), (4, true, 3), (5, false, 3), (6, false, 4), (7, true, 4)] {
+        let mut a = Asm::new();
+        a.push_frame();
+        a.mov_sp_from(FP, SP);
+        if big {
+            a.sub_hole(SP, SP, false, K_ADD12_LO, S_A);
+            a.sub_hole(SP, SP, true, K_ADD12_HI, S_A);
+        } else {
+            a.sub_hole(SP, SP, false, K_ADD12, S_A);
+        }
+        a.raw(0xA93F_4FB4, "stp x20, x19, [x29, #-16]");
+        if pairs >= 2 {
+            a.raw(0xA93E_57B6, "stp x22, x21, [x29, #-32]");
+        }
+        if pairs >= 3 {
+            a.raw(0xA93D_5FB8, "stp x24, x23, [x29, #-48]");
+        }
+        if pairs >= 4 {
+            a.raw(0xA93C_67BA, "stp x26, x25, [x29, #-64]");
+        }
+        g.def(OP_PROLOGUE, TY_PTR, sub, a);
+    }
     let mut a = Asm::new();
     a.push_frame();
     a.mov_sp_from(FP, SP);

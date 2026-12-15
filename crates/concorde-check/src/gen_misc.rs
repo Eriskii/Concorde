@@ -257,10 +257,11 @@ impl Chk<'_> {
         let adt = self.ent(at)[1];
         let args = self.list(self.ent(at)[2]);
         self.register_fn_preds(bi, adt, &args);
-        let fields = self.f.fields.get(&def).cloned().unwrap_or_default();
+        let facts = self.f;
+        let fields: &[u32] = facts.fields.get(&def).map_or(&[], Vec::as_slice);
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
         let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.kid_list(n).last().copied() } else { None };
-        for c in b.children(n).collect::<Vec<_>>() {
+        for c in b.children(n) {
             if Some(c) == base {
                 let bt = self.ty[self.g(bi, c) as usize];
                 self.unify(bt, at);
@@ -268,7 +269,7 @@ impl Chk<'_> {
             }
             match b.kind[c as usize] {
                 k::E_FIELD_INIT => {
-                    let fd = b.field_pos(c, &fields, |f| self.w.defs[f as usize].name).map(|i| fields[i]);
+                    let fd = b.field_pos(c, fields, |f| self.w.defs[f as usize].name).map(|i| fields[i]);
                     let Some(fd) = fd else {
                         self.unsupported(bi, "unknown or numeric field in a struct literal");
                         continue;

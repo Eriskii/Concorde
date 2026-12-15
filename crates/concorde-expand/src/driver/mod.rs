@@ -451,6 +451,12 @@ impl Expander {
         }
     }
 
+    /// The crate id of a crate root `FILE` node, if `root` is one.
+    #[inline]
+    pub fn root_crate_of(&self, root: u32) -> Option<u16> {
+        self.root_crate.get(&root).copied()
+    }
+
     pub fn sym_text(&self, s: u32) -> String {
         let b = self.syms.text(&self.src, s);
         match std::str::from_utf8(b) {

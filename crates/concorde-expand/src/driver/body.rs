@@ -248,12 +248,46 @@ impl Expander {
             return (base..parent.len()).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
         }
         let ranges = n.div_ceil(ROOTS_RANGE);
-        let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..ranges).map(|_| Default::default()).collect();
+        let mut found: Vec<Vec<u32>> = vec![vec![]; ranges];
+        let slot_ptr = super::jobs::SyncSlotPtr::new(found.as_mut_ptr());
         self.pool.for_each_claimed(ranges, 2, |r| {
             let (lo, hi) = (base + r * ROOTS_RANGE, (base + (r + 1) * ROOTS_RANGE).min(parent.len()));
-            *found[r].lock().unwrap() = (lo..hi).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
+            let slice = &parent[lo..hi];
+            let mut out = vec![];
+            let mut idx = 0;
+            while idx + 8 <= slice.len() {
+                let any = (slice[idx] == NONE)
+                    | (slice[idx + 1] == NONE)
+                    | (slice[idx + 2] == NONE)
+                    | (slice[idx + 3] == NONE)
+                    | (slice[idx + 4] == NONE)
+                    | (slice[idx + 5] == NONE)
+                    | (slice[idx + 6] == NONE)
+                    | (slice[idx + 7] == NONE);
+                if any {
+                    for k in idx..idx + 8 {
+                        if slice[k] == NONE {
+                            out.push((lo + k) as u32);
+                        }
+                    }
+                }
+                idx += 8;
+            }
+            while idx < slice.len() {
+                if slice[idx] == NONE {
+                    out.push((lo + idx) as u32);
+                }
+                idx += 1;
+            }
+            // SAFETY: range `r` is claimed once and exclusively owns `found[r]`.
+            unsafe { slot_ptr.write(r, out) };
         });
-        found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+        let total: usize = found.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for v in found {
+            out.extend(v);
+        }
+        out
     }
 
     /// Parses the given body leaves and expands every macro invocation in them, transitively.
@@ -296,9 +330,16 @@ impl Expander {
             self.run(syn, 64)?;
             drop(span);
             st.items_ms += t.elapsed().as_secs_f64() * 1e3;
-            let (todo, keep): (Vec<u32>, Vec<u32>) =
-                std::mem::take(&mut self.body_pending).into_iter().partition(|&n| n as usize >= first_seg);
-            self.body_pending = keep;
+            let todo = if self.body_pending.is_empty() {
+                break;
+            } else if first_seg == 0 || self.body_pending.iter().all(|&n| n as usize >= first_seg) {
+                std::mem::take(&mut self.body_pending)
+            } else {
+                let (todo, keep): (Vec<u32>, Vec<u32>) =
+                    std::mem::take(&mut self.body_pending).into_iter().partition(|&n| n as usize >= first_seg);
+                self.body_pending = keep;
+                todo
+            };
             if todo.is_empty() {
                 break;
             }

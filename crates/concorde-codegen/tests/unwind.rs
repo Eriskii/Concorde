@@ -128,18 +128,24 @@ fn callee_saved_x19_x22_compact_unwind_encodings() {
     use concorde_codegen::ir::Caps;
     use concorde_codegen::opcodes::*;
     use concorde_codegen::unwind::{
-        ENC_FRAME, ENC_FRAME_X19_X20, ENC_FRAME_X21_X22, ENC_FRAMELESS, ENC_LSDA, ENC_PERSONALITY1,
+        ENC_FRAME, ENC_FRAME_X19_X20, ENC_FRAME_X21_X22, ENC_FRAME_X23_X24, ENC_FRAME_X25_X26, ENC_FRAMELESS,
+        ENC_LSDA, ENC_PERSONALITY1,
     };
 
     let ctx = MetalContext::empty().unwrap();
-    let mut m = concorde_codegen::ir::ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+    let mut m = concorde_codegen::ir::ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 16, blocks: 32 }).unwrap();
     let pers = m.declare_func();
     let f_frameless = m.declare_func();
     let f_p1 = m.declare_func();
+    let f_p1_big = m.declare_func();
     let f_p2_small = m.declare_func();
     let f_p2_big = m.declare_func();
-    let f_p2_lsda = m.declare_func();
-    m.entry_func = f_p2_lsda.0;
+    let f_p3_small = m.declare_func();
+    let f_p3_big = m.declare_func();
+    let f_p4_small = m.declare_func();
+    let f_p4_big = m.declare_func();
+    let f_p4_lsda = m.declare_func();
+    m.entry_func = f_p4_lsda.0;
     m.set_personality(pers);
 
     // pers: normal ENC_FRAME
@@ -158,16 +164,20 @@ fn callee_saved_x19_x22_compact_unwind_encodings() {
         m.ops.as_mut_slice()[s].flags = 4;
         m.ops.as_mut_slice()[s].a = 0;
     }
-    // f_p1: sub = 5 -> ENC_FRAME | ENC_FRAME_X19_X20
-    {
+    // f_p1 (TY_I64 sub 5) + f_p1_big (TY_PTR sub 3): coalesce into ONE ENC_FRAME | X19_X20 entry!
+    for (f, ty, sub, extra) in [(f_p1, TY_I64, 5u16, 0u32), (f_p1_big, TY_PTR, 3u16, 4096u32)] {
         let s = m.n_ops;
-        let mut b = FuncBuilder::new(&mut m, f_p1, 0);
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        if extra > 0 {
+            let _ = b.slot_bytes(extra, 16);
+        }
         b.op(OP_RET, TY_I8, 2, 0, 0, 0);
         b.finish();
-        m.ops.as_mut_slice()[s].flags = 5;
+        m.ops.as_mut_slice()[s].ty = ty;
+        m.ops.as_mut_slice()[s].flags = sub;
         m.ops.as_mut_slice()[s].a += 16;
     }
-    // f_p2_small (sub = 6) + f_p2_big (sub = 7): coalesce into ONE ENC_FRAME | X19_X20 | X21_X22 entry!
+    // f_p2_small (TY_I64 sub 6) + f_p2_big (TY_I64 sub 7): coalesce into ONE ENC_FRAME | X19_X20 | X21_X22 entry!
     for (f, sub, extra) in [(f_p2_small, 6u16, 0u32), (f_p2_big, 7u16, 4096u32)] {
         let s = m.n_ops;
         let mut b = FuncBuilder::new(&mut m, f, 0);
@@ -179,35 +189,60 @@ fn callee_saved_x19_x22_compact_unwind_encodings() {
         m.ops.as_mut_slice()[s].flags = sub;
         m.ops.as_mut_slice()[s].a += 32;
     }
-    // f_p2_lsda: sub = 6 + landing pad -> ENC_FRAME | X19_X20 | X21_X22 | ENC_LSDA | ENC_PERSONALITY1
+    // f_p3_small (TY_PTR sub 5) + f_p3_big (TY_PTR sub 4): coalesce into ONE 3-pair X19..X24 entry!
+    for (f, sub, extra) in [(f_p3_small, 5u16, 0u32), (f_p3_big, 4u16, 4096u32)] {
+        let s = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        if extra > 0 {
+            let _ = b.slot_bytes(extra, 16);
+        }
+        b.op(OP_RET, TY_I8, 4, 0, 0, 0);
+        b.finish();
+        m.ops.as_mut_slice()[s].ty = TY_PTR;
+        m.ops.as_mut_slice()[s].flags = sub;
+        m.ops.as_mut_slice()[s].a += 48;
+    }
+    // f_p4_small (TY_PTR sub 6) + f_p4_big (TY_PTR sub 7): coalesce into ONE 4-pair X19..X26 entry!
+    for (f, sub, extra) in [(f_p4_small, 6u16, 0u32), (f_p4_big, 7u16, 4096u32)] {
+        let s = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        if extra > 0 {
+            let _ = b.slot_bytes(extra, 16);
+        }
+        b.op(OP_RET, TY_I8, 5, 0, 0, 0);
+        b.finish();
+        m.ops.as_mut_slice()[s].ty = TY_PTR;
+        m.ops.as_mut_slice()[s].flags = sub;
+        m.ops.as_mut_slice()[s].a += 64;
+    }
+    // f_p4_lsda: TY_PTR sub 6 + landing pad -> ENC_FRAME | X19..X26 | ENC_LSDA | ENC_PERSONALITY1
     {
         let s = m.n_ops;
-        let mut b = FuncBuilder::new(&mut m, f_p2_lsda, 0);
+        let mut b = FuncBuilder::new(&mut m, f_p4_lsda, 0);
         let pad = b.new_block();
         b.unwind = pad.0 + 1;
         b.call(f_p1, &[], None);
         b.unwind = 0;
         let rc = b.konst_new(TY_I32, 0);
-        b.op(OP_RETI, TY_I32, 3, 0, rc, 0);
+        b.op(OP_RETI, TY_I32, 5, 0, rc, 0);
         b.place(pad);
         b.trap();
         b.finish();
+        m.ops.as_mut_slice()[s].ty = TY_PTR;
         m.ops.as_mut_slice()[s].flags = 6;
-        m.ops.as_mut_slice()[s].a += 32;
+        m.ops.as_mut_slice()[s].a += 64;
     }
 
     let (img, _) = CpuBackend::new().compile_bytes(&m, "unwind_x19").unwrap();
     let (ents, lsda) = entries(img.bytes());
     let encs: Vec<u32> = ents.iter().map(|e| e.1).collect();
+    let p1 = ENC_FRAME | ENC_FRAME_X19_X20;
+    let p2 = p1 | ENC_FRAME_X21_X22;
+    let p3 = p2 | ENC_FRAME_X23_X24;
+    let p4 = p3 | ENC_FRAME_X25_X26;
     assert_eq!(
         encs,
-        vec![
-            ENC_FRAME,
-            ENC_FRAMELESS,
-            ENC_FRAME | ENC_FRAME_X19_X20,
-            ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
-            ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_LSDA | ENC_PERSONALITY1,
-        ],
+        vec![ENC_FRAME, ENC_FRAMELESS, p1, p2, p3, p4, p4 | ENC_LSDA | ENC_PERSONALITY1],
         "unexpected compact unwind encodings: {encs:x?}"
     );
     assert_eq!(lsda.len(), 1);

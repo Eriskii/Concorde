@@ -36,23 +36,16 @@ impl<T> SyncSlotPtr<T> {
 
 /// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id).
 fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
-    let roots: concorde_cpu::FxSet<u32> = ex
-        .crates
-        .iter()
-        .enumerate()
-        .filter(|(c, _)| !skip.get(*c).copied().unwrap_or(false))
-        .map(|c| c.1.root)
-        .collect();
     let n = ex.arena.len().max(from);
     let chunks = (n - from).div_ceil(LEAF_CHUNK);
     if chunks < 2 {
-        return leaves_in(ex, &roots, from, n);
+        return leaves_in(ex, skip, from, n);
     }
     let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
     let slot_ptr = SyncSlotPtr(found.as_mut_ptr());
     ex.pool.for_each_claimed(chunks, 2, |c| {
         let lo = from + c * LEAF_CHUNK;
-        let v = leaves_in(ex, &roots, lo, (lo + LEAF_CHUNK).min(n));
+        let v = leaves_in(ex, skip, lo, (lo + LEAF_CHUNK).min(n));
         // SAFETY: chunk `c` is claimed once and exclusively owns `found[c]`.
         unsafe { slot_ptr.write(c, v) };
     });
@@ -67,37 +60,61 @@ fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
 /// Whether the tokens of leaf `i` hold `macro_rules!`.
 fn declares_macro(ex: &Expander, i: usize) -> bool {
     let (lo, hi) = (ex.arena.tok_lo[i] as usize, (ex.arena.tok_hi[i] as usize).min(ex.toks.len()));
+    let end = hi.saturating_sub(1);
+    if lo >= end {
+        return false;
+    }
     let t = &ex.toks;
-    (lo..hi.saturating_sub(1)).any(|j| {
-        t.kind[j] == concorde_expand::tok::kind::IDENT
-            && t.aux[j] == concorde_lex::sym::MACRO_RULES
-            && t.kind[j + 1] == concorde_expand::tok::kind::PUNCT
-            && t.aux[j + 1] == b'!' as u32
-    })
+    for (off, &aux) in t.aux[lo..end].iter().enumerate() {
+        if aux == concorde_lex::sym::MACRO_RULES {
+            let j = lo + off;
+            if t.kind[j] == concorde_expand::tok::kind::IDENT
+                && t.kind[j + 1] == concorde_expand::tok::kind::PUNCT
+                && t.aux[j + 1] == b'!' as u32
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Nodes per unit of work of `unparsed_leaves`.
 const LEAF_CHUNK: usize = 1 << 13;
 
 /// `unparsed_leaves` among the nodes `lo..hi`.
-fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usize) -> Vec<u32> {
+fn leaves_in(ex: &Expander, skip: &[bool], lo: usize, hi: usize) -> Vec<u32> {
     let a = &ex.arena;
     let has_body_roots = !ex.body_root.is_empty();
+    let in_roots = |r: u32| -> bool {
+        if skip.is_empty() {
+            ex.root_crate_of(r).is_some()
+        } else {
+            ex.root_crate_of(r).is_some_and(|c| !skip.get(c as usize).copied().unwrap_or(false))
+        }
+    };
     let mut out = vec![];
     // Contiguous methods/consts inside an `impl` or `mod` share the same ancestor `p = a.parent[owner]`; cache its
-    // liveness + root membership to avoid repeating the ancestor walk and `FxSet` lookup for every body leaf.
+    // liveness + root membership to avoid repeating the ancestor walk and root lookup for every body leaf.
     let mut cached_p = NONE;
     let mut cached_ok = false;
-    for i in lo..hi {
-        let kd = a.kind(i);
+    for (off, &h) in a.head[lo..hi].iter().enumerate() {
+        let kd = (h & 0xFFFF) as u16;
         // An array length, discriminant or const argument of a header that declares a macro (`[u8; { macro_rules!
         // m { .. } m!() }]`): its macros are visible to the bodies (a `#[macro_export]` one in the whole crate), so it
         // is parsed with them; the others wait for the checker (`prepare_sig_consts`).
-        let anon =
-            (concorde_syntax::ast::ARRAY_LEN..=concorde_syntax::ast::CONST_ARG).contains(&kd) && declares_macro(ex, i);
-        if !(matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT) || anon)
-            || (has_body_roots && ex.body_root.contains_key(&(i as u32)))
-        {
+        let anon = match kd {
+            k::FN_BODY | concorde_syntax::ast::CONST_INIT => false,
+            concorde_syntax::ast::ARRAY_LEN..=concorde_syntax::ast::CONST_ARG => {
+                if !declares_macro(ex, lo + off) {
+                    continue;
+                }
+                true
+            }
+            _ => continue,
+        };
+        let i = lo + off;
+        if has_body_roots && ex.body_root.contains_key(&(i as u32)) {
             continue;
         }
         let owner = a.parent[i];
@@ -111,7 +128,7 @@ fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usi
         }
         let p = a.parent[owner as usize];
         let live_in_crate = if p == NONE {
-            roots.contains(&owner)
+            in_roots(owner)
         } else if p == cached_p {
             cached_ok
         } else {
@@ -126,7 +143,7 @@ fn leaves_in(ex: &Expander, roots: &concorde_cpu::FxSet<u32>, lo: usize, hi: usi
                 n = a.parent[n as usize];
                 steps += 1;
             }
-            let res = live && ex.dead[n as usize] == 0 && roots.contains(&n);
+            let res = live && ex.dead[n as usize] == 0 && in_roots(n);
             cached_p = p;
             cached_ok = res;
             res

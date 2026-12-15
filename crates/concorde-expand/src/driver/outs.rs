@@ -1,10 +1,9 @@
 //! The expansions of a round as records (`Out`), and the `macro_rules!` invocations of a round expanded on the pool.
 
 use super::chain::TokCall;
-use super::jobs::{Planned, RuleJob};
+use super::jobs::{Planned, RuleJob, SyncSlotPtr};
 use super::*;
 use crate::builtins::Call;
-use std::sync::Mutex;
 
 /// Longest chain of nested calls expanded in one round (waves, the first included).
 pub(super) const MAX_CHAIN: usize = 64;
@@ -161,12 +160,15 @@ impl Expander {
     fn chained_jobs(&mut self, wave: &[Out]) -> Vec<RuleJob> {
         let _span = concorde_cpu::trace::span("rules: chained calls");
         let mut jobs = vec![];
-        let found: Vec<Mutex<Vec<TokCall>>> = (0..wave.len()).map(|_| Mutex::new(vec![])).collect();
+        let mut found: Vec<Vec<TokCall>> = (0..wave.len()).map(|_| Vec::new()).collect();
+        let slot_ptr = SyncSlotPtr::new(found.as_mut_ptr());
         self.par_each(wave.len(), wave.len(), |x| {
-            *found[x].lock().unwrap() = self.item_calls(wave[x].lo as usize, wave[x].hi as usize);
+            let v = self.item_calls(wave[x].lo as usize, wave[x].hi as usize);
+            // SAFETY: index `x` is claimed once and exclusively owns `found[x]`.
+            unsafe { slot_ptr.write(x, v) };
         });
         for (o, calls) in wave.iter().zip(found) {
-            for c in calls.into_inner().unwrap() {
+            for c in calls {
                 // Doc comments in the arguments become attributes in a copy (`docs_as_attrs`), which cannot go
                 // between this round's outputs: a later round expands the call.
                 if self.has_docs(c.args.0, c.args.1) {

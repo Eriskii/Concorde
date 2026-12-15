@@ -3,9 +3,46 @@
 
 use crate::cx::{Adj, Chk};
 use concorde_resolve::consts::dk;
-use concorde_ty::consts::{NONE, UNSET, tk};
-use concorde_ty::solve_cpu::Status;
-use concorde_ty::solve_cpu::unify::{UState, unify_args};
+use concorde_ty::consts::{CONST_TAG, NONE, UNSET, tf, tk};
+use concorde_ty::solve_cpu::unify::unify_args;
+use concorde_ty::solve_cpu::{Status, Tcx};
+
+/// Fast read-only structural prefilter matching `unify_args(&[p], &[canon(t)])`: rejects mismatched receiver heads
+/// (`&self` vs `T`, `&mut self` vs `&T`, `Box<Self>` vs `Vec<T>`) before canonicalizing `t` or touching `UState`.
+#[inline]
+fn xform_head_may_match(tcx: &Tcx, p: u32, t: u32, depth: u8) -> bool {
+    if p == t {
+        return true;
+    }
+    if p == 0 || t == 0 || p == UNSET || t == UNSET || (p ^ t) & CONST_TAG != 0 {
+        return true;
+    }
+    let (pe, te) = (tcx.ent(p), tcx.ent(t));
+    if matches!(pe[0], tk::PARAM | tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+        || matches!(te[0], tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+    {
+        return true;
+    }
+    if pe[0] != te[0] {
+        return false;
+    }
+    match pe[0] {
+        tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::SLICE if depth < 2 => {
+            xform_head_may_match(tcx, pe[1], te[1], depth + 1)
+        }
+        tk::ADT
+        | tk::FN_DEF
+        | tk::CLOSURE
+        | tk::ALIAS_OPAQUE
+        | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE
+        | tk::FOREIGN
+        | tk::INT
+        | tk::UINT
+        | tk::FLOAT => pe[1] == te[1],
+        _ => true,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Pick {
@@ -25,7 +62,8 @@ pub struct Pick {
 impl Chk<'_> {
     /// Autoderef chain of a resolved type: `(type, produced by an overloaded deref)`, plus whether it ended at an unknown.
     pub fn autoderef(&mut self, bi: usize, t: u32) -> (Vec<(u32, bool)>, bool) {
-        let mut steps = vec![(t, false)];
+        let mut steps = Vec::with_capacity(4);
+        steps.push((t, false));
         let mut cur = t;
         let mut stuck = false;
         for _ in 0..10 {
@@ -67,33 +105,63 @@ impl Chk<'_> {
         }
     }
 
-    /// Does the method `item` (a `self` fn) accept a receiver of type `adj`? Returns the scratch bindings
-    /// (`pbind` in the caller's variables) when it does.
-    fn xform_matches(&mut self, item: u32, adj: u32) -> Option<Vec<u32>> {
+    /// Does the method `item` (a `self` fn) accept a receiver of type `adj`? Writes the scratch bindings
+    /// (`pbind` in the caller's variables) into `out_pbind` when requested and matched.
+    fn xform_match_into(&mut self, item: u32, adj: u32, out_pbind: Option<&mut Vec<u32>>) -> bool {
         let sig = self.w.ty_of[item as usize];
         if sig == 0 || self.kind(sig) != tk::FN_PTR {
-            return None;
+            return false;
         }
         let l = self.s.tcx.list(self.ent(sig)[1]);
         if l.len() < 2 {
-            return None;
+            return false;
         }
         let input0 = l[1];
         // A projection that stays rigid (`<P as Pattern>::Searcher`) is an opaque type: only a bare `Self` accepts it.
         if matches!(self.kind(adj), tk::ALIAS_PROJ | tk::ALIAS_OPAQUE) && self.kind(input0) != tk::PARAM {
-            return None;
+            return false;
         }
-        let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
-        let mut st = UState::new(self.w.gen_total[item as usize] as usize);
-        if !unify_args(&self.s.tcx, &[input0], &canon, &mut st, false) {
-            return None;
+        if !xform_head_may_match(&self.s.tcx, input0, adj, 0) {
+            return false;
         }
-        for t in &mut st.pbind {
-            if *t != UNSET {
-                *t = self.s.tcx.uncanon(*t, &vars);
+        let ng = self.w.gen_total[item as usize] as usize;
+        let mut st = std::mem::take(&mut self.scratch_tmp.probe_ustate);
+        st.pbind.clear();
+        st.pbind.resize(ng, UNSET);
+        st.ivar.clear();
+        st.ipat.clear();
+        st.deferred.clear();
+        let ok = if self.s.tcx.arg_flags(adj) & tf::HAS_INFER == 0 {
+            let matched = unify_args(&self.s.tcx, &[input0], &[adj], &mut st, false);
+            if matched && let Some(out) = out_pbind {
+                out.clear();
+                out.extend_from_slice(&st.pbind);
             }
-        }
-        Some(st.pbind)
+            matched
+        } else {
+            let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
+            let matched = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false);
+            if matched && let Some(out) = out_pbind {
+                out.clear();
+                out.reserve(st.pbind.len());
+                for &t in &st.pbind {
+                    out.push(if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) });
+                }
+            }
+            matched
+        };
+        self.scratch_tmp.probe_ustate = st;
+        ok
+    }
+
+    #[inline]
+    fn xform_matches_bool(&mut self, item: u32, adj: u32) -> bool {
+        self.xform_match_into(item, adj, None)
+    }
+
+    fn xform_matches(&mut self, item: u32, adj: u32) -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        self.xform_match_into(item, adj, Some(&mut out)).then_some(out)
     }
 
     /// `Pin<&T>` for a `Pin<&mut T>` (pin_ergonomics' reborrow of a pinned receiver, rustc's `ReborrowPin`).
@@ -128,13 +196,14 @@ impl Chk<'_> {
         hit: (u32, u32),
         tcands: &[(u32, u32)],
     ) -> bool {
+        let mut pb = Vec::new();
         for (sj, &(s, _)) in steps.iter().enumerate().skip(si) {
             let first = if sj == si { mode + 1 } else { 0 };
             for m2 in first..3 {
                 let adj2 = self.adjusted_ty(s, m2);
                 for &(tr, item) in tcands {
                     if (tr, item) != hit
-                        && let Some(pb) = self.xform_matches(item, adj2)
+                        && self.xform_match_into(item, adj2, Some(&mut pb))
                         && self.trait_applicable(bi, tr, &pb)
                     {
                         return true;
@@ -187,19 +256,21 @@ impl Chk<'_> {
         }
     }
 
-    /// `steps`: the autoderef chain of `recv`, if the caller made it already.
-    pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
-        let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
+    /// Collects trait method candidates in scope (plus `dyn` principal/supertraits of `steps`) for `name`.
+    fn collect_tcands(&mut self, bi: usize, g: u32, name: u32, steps: &[(u32, bool)]) -> Vec<(u32, u32)> {
+        let facts = self.f;
+        let Some(all_for_name) = facts.methods_by_name.get(&name) else {
+            return Vec::new();
+        };
         // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
         // the trait is in scope (rustc's object candidates).
         let mut dyn_traits: Vec<u32> = Vec::new();
-        for &(s, _) in &steps {
+        for &(s, _) in steps {
             let ss = self.shallow(s);
             if self.kind(ss) != tk::DYN {
                 continue;
             }
-            let l = self.list(self.ent(ss)[1]);
-            let p = concorde_ty::solve_cpu::tcx::dyn_parts(&l).principal;
+            let p = concorde_ty::solve_cpu::tcx::dyn_parts(self.list_ref(self.ent(ss)[1])).principal;
             let mut todo = vec![p];
             let mut seen = vec![];
             while let Some(t) = todo.pop() {
@@ -217,20 +288,17 @@ impl Chk<'_> {
                 }
             }
         }
-        let tcands: Vec<(u32, u32)> = {
-            let traits = self.traits_for(bi, g);
-            self.f
-                .methods_by_name
-                .get(&name)
-                .map(|v| {
-                    v.iter()
-                        .copied()
-                        .filter(|(t, _)| traits.binary_search(t).is_ok() || dyn_traits.contains(t))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        // Methods of the principal trait of a `dyn` receiver count like inherent ones (in scope or not).
+        let traits = self.traits_for(bi, g);
+        all_for_name
+            .iter()
+            .copied()
+            .filter(|(t, _)| traits.binary_search(t).is_ok() || dyn_traits.contains(t))
+            .collect()
+    }
+
+    /// `steps`: the autoderef chain of `recv`, if the caller made it already.
+    pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
+        let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
         // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
         // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
         let mut inh_all: Vec<(u32, u32)> = vec![];
@@ -258,8 +326,16 @@ impl Chk<'_> {
                 }
             }
         }
+        // Trait candidates are gathered lazily: ~70-80% of calls resolve to an inherent method at step 0 and never
+        // need `traits_for` / `methods_by_name` lookup.
+        let mut tcands_opt: Option<Vec<(u32, u32)>> = None;
         let mut unstable_pick: Option<Pick> = None;
         let pin_ergonomics = self.bi[bi].pin_ergonomics;
+        let mut inh_hits: Vec<u32> = Vec::new();
+        let mut unstable_hits: Vec<u32> = Vec::new();
+        let mut hits: Vec<(u32, u32)> = Vec::new();
+        let mut unproven: Vec<u32> = Vec::new();
+        let mut pb: Vec<u32> = Vec::new();
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
             // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
@@ -274,62 +350,68 @@ impl Chk<'_> {
                     continue;
                 }
                 let adj = self.adjusted_ty(s, mode);
-                let mut inh_hits = vec![];
-                // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
-                // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
-                let mut unstable_hits = vec![];
-                for &(_imp, item) in &inh_all {
-                    // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
-                    // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
-                    if !self.field_visible(bi, item) {
-                        continue;
-                    }
-                    if self.xform_matches(item, adj).is_some() {
-                        if self.unstable_here(bi, item) {
-                            unstable_hits.push(item);
-                        } else {
-                            inh_hits.push(item);
+                if !inh_all.is_empty() {
+                    inh_hits.clear();
+                    // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
+                    // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
+                    unstable_hits.clear();
+                    for &(_imp, item) in &inh_all {
+                        // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
+                        // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
+                        if !self.field_visible(bi, item) {
+                            continue;
+                        }
+                        if self.xform_matches_bool(item, adj) {
+                            if self.unstable_here(bi, item) {
+                                unstable_hits.push(item);
+                            } else {
+                                inh_hits.push(item);
+                            }
                         }
                     }
-                }
-                if inh_hits.is_empty() && !unstable_hits.is_empty() {
-                    let any_trait = tcands.iter().any(|&(tr, item)| {
-                        self.xform_matches(item, adj).is_some_and(|pb| self.trait_applicable(bi, tr, &pb))
-                    });
-                    if !any_trait {
-                        inh_hits = unstable_hits;
+                    if inh_hits.is_empty() && !unstable_hits.is_empty() {
+                        let tcands = tcands_opt.get_or_insert_with(|| self.collect_tcands(bi, g, name, &steps));
+                        let any_trait = tcands.iter().any(|&(tr, item)| {
+                            self.xform_match_into(item, adj, Some(&mut pb)) && self.trait_applicable(bi, tr, &pb)
+                        });
+                        if !any_trait {
+                            std::mem::swap(&mut inh_hits, &mut unstable_hits);
+                        }
                     }
-                }
-                if let Some(&item) = inh_hits.first() {
-                    // Several impls fit a receiver that still has unknowns: not decidable yet.
-                    if inh_hits.len() > 1
-                        && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                        && self.phase < 1
-                    {
-                        return None;
+                    if let Some(&item) = inh_hits.first() {
+                        // Several impls fit a receiver that still has unknowns: not decidable yet.
+                        if inh_hits.len() > 1
+                            && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                            && self.phase < 1
+                        {
+                            return None;
+                        }
+                        // One impl fits by value only through the receiver's unknowns while another fits it autoref'd:
+                        // rustc has checked the receiver by then, so which one applies is not known yet. Alloc's
+                        // `insertion_edge.insert_fit(k, v, edge)` on `Handle<NodeRef<_, K, V, ?N>, Edge>` took the leaf
+                        // impl's `insert_fit(self, ..)` over the internal one's `(&mut self, ..)`: every `BTreeMap` that
+                        // split an internal node lost the edge (rule 465).
+                        if self.phase < 1
+                            && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
+                            && self.other_mode_fits(bi, s, mode, item, &inh_all)
+                        {
+                            return None;
+                        }
+                        return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                     }
-                    // One impl fits by value only through the receiver's unknowns while another fits it autoref'd:
-                    // rustc has checked the receiver by then, so which one applies is not known yet. Alloc's
-                    // `insertion_edge.insert_fit(k, v, edge)` on `Handle<NodeRef<_, K, V, ?N>, Edge>` took the leaf
-                    // impl's `insert_fit(self, ..)` over the internal one's `(&mut self, ..)`: every `BTreeMap` that
-                    // split an internal node lost the edge (rule 465).
-                    if self.phase < 1
-                        && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                        && self.other_mode_fits(bi, s, mode, item, &inh_all)
-                    {
-                        return None;
-                    }
-                    return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                 }
                 // (Their `Self` is that parameter: `self.endian()` on `&mut Self` is not `<&mut Self as Reader>`.)
                 for &(tr, item, param) in &param_cands {
-                    if self
-                        .xform_matches(item, adj)
-                        .is_some_and(|pb| pb.first().is_some_and(|&x| self.shallow(x) == param))
+                    if self.xform_match_into(item, adj, Some(&mut pb))
+                        && pb.first().is_some_and(|&x| self.shallow(x) == param)
                     {
                         let pbind = vec![];
                         return Some(Pick { item, step: si, mode, adjusted: adj, trait_: Some(tr), steps, pbind });
                     }
+                }
+                let tcands = tcands_opt.get_or_insert_with(|| self.collect_tcands(bi, g, name, &steps));
+                if tcands.is_empty() {
+                    continue;
                 }
                 // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
                 // candidate of an array before 2021, nor of a boxed slice before 2024: `array.into_iter()` iterates by
@@ -338,13 +420,13 @@ impl Chk<'_> {
                     let ed = self.edition(bi);
                     (ed < 2021 && self.kind(ss) == tk::ARRAY) || (ed < 2024 && self.is_boxed_slice(ss))
                 };
-                let mut hits: Vec<(u32, u32)> = vec![];
-                let mut unproven = vec![];
-                for &(tr, item) in &tcands {
+                hits.clear();
+                unproven.clear();
+                for &(tr, item) in tcands.iter() {
                     if skip_into_iter && tr == self.lang.into_iterator {
                         continue;
                     }
-                    if let Some(pb) = self.xform_matches(item, adj)
+                    if self.xform_match_into(item, adj, Some(&mut pb))
                         && let Some(proven) = self.trait_applies(bi, tr, &pb)
                     {
                         // A trait method matching `&?A` with `Self = ?A` (an unresolved general infer var, e.g.
@@ -372,7 +454,7 @@ impl Chk<'_> {
                     && !unproven.is_empty()
                     && self.phase < 1
                     && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                    && self.later_trait_fits(bi, &steps, si, mode, hits[0], &tcands)
+                    && self.later_trait_fits(bi, &steps, si, mode, hits[0], tcands)
                 {
                     return None;
                 }
@@ -429,7 +511,7 @@ impl Chk<'_> {
         for m2 in mode + 1..3 {
             let adj2 = self.adjusted_ty(s, m2);
             for &(_imp, it) in inh {
-                if it != item && self.field_visible(bi, it) && self.xform_matches(it, adj2).is_some() {
+                if it != item && self.field_visible(bi, it) && self.xform_matches_bool(it, adj2) {
                     return true;
                 }
             }
@@ -599,5 +681,100 @@ impl Chk<'_> {
             self.record_adj(node, Adj::Deref { overloaded: false });
             self.record_adj(node, Adj::Borrow { mutable: m });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xform_head_may_match;
+    use concorde_ty::consts::{tf, tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::Tcx;
+    use concorde_ty::solve_cpu::unify::{UState, unify_args};
+
+    fn base_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
+    }
+
+    #[test]
+    fn xform_head_prefilter_never_rejects_unifiable_pair() {
+        let mut tcx = base_tcx();
+        let u8_ty = ty::UINT0;
+        let u32_ty = ty::UINT0 + 2;
+        let i32_ty = ty::INT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let inf0 = tcx.infer(0, 0);
+        let inf_int = tcx.infer(1, 1);
+        let ref_u8 = tcx.mk(tk::REF, u8_ty, 0);
+        let ref_mut_u8 = tcx.mk(tk::REF_MUT, u8_ty, 0);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let ref_mut_p0 = tcx.mk(tk::REF_MUT, p0, 0);
+        let ref_inf = tcx.mk(tk::REF, inf0, 0);
+        let adt_a_u8 = tcx.adt(10, &[u8_ty]);
+        let adt_a_p0 = tcx.adt(10, &[p0]);
+        let adt_b_u8 = tcx.adt(11, &[u8_ty]);
+        let ref_adt_a_p0 = tcx.mk(tk::REF, adt_a_p0, 0);
+        let ref_adt_b_u8 = tcx.mk(tk::REF, adt_b_u8, 0);
+        let sl_u8 = tcx.mk(tk::SLICE, u8_ty, 0);
+        let sl_p0 = tcx.mk(tk::SLICE, p0, 0);
+        let ref_sl_p0 = tcx.mk(tk::REF, sl_p0, 0);
+        let ref_sl_u8 = tcx.mk(tk::REF, sl_u8, 0);
+
+        let universe = [
+            ty::BOOL,
+            u8_ty,
+            u32_ty,
+            i32_ty,
+            ty::ERROR,
+            p0,
+            inf0,
+            inf_int,
+            ref_u8,
+            ref_mut_u8,
+            ref_p0,
+            ref_mut_p0,
+            ref_inf,
+            adt_a_u8,
+            adt_a_p0,
+            adt_b_u8,
+            ref_adt_a_p0,
+            ref_adt_b_u8,
+            sl_u8,
+            ref_sl_p0,
+            ref_sl_u8,
+        ];
+        for &pat in &universe {
+            for &arg in &universe {
+                let (canon, _) = tcx.canonicalize(&[arg]);
+                let mut st = UState::new(2);
+                let unified = unify_args(&tcx, &[pat], &canon, &mut st, false);
+                let may = xform_head_may_match(&tcx, pat, arg, 0);
+                if unified {
+                    assert!(may, "prefilter rejected unifiable pair pat={pat} arg={arg}");
+                }
+            }
+        }
+        // Confirm common mode/ADT mismatches are rejected without touching `canonicalize` / `UState`.
+        assert!(!xform_head_may_match(&tcx, ref_p0, adt_a_u8, 0));
+        assert!(!xform_head_may_match(&tcx, ref_mut_p0, ref_u8, 0));
+        assert!(!xform_head_may_match(&tcx, adt_a_p0, adt_b_u8, 0));
+        assert!(!xform_head_may_match(&tcx, ref_adt_a_p0, ref_adt_b_u8, 0));
+        assert!(!xform_head_may_match(&tcx, u8_ty, u32_ty, 0));
     }
 }

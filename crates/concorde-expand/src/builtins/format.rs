@@ -59,8 +59,8 @@ fn parse_template(
     named: &[(String, usize)],
     captures: &mut Vec<String>,
 ) -> Result<Vec<Piece>, String> {
-    let ch: Vec<char> = tpl.chars().collect();
-    let (mut pieces, mut lit, mut i, mut next) = (vec![], String::new(), 0, 0u32);
+    let bytes = tpl.as_bytes();
+    let (mut pieces, mut lit, mut i, mut next) = (vec![], String::new(), 0usize, 0u32);
     // Resolves an argument name to its index, adding an implicit capture if needed.
     let by_name = |n: &str, captures: &mut Vec<String>| -> u32 {
         if let Some((_, k)) = named.iter().find(|(x, _)| x == n) {
@@ -72,27 +72,36 @@ fn parse_template(
         });
         (n_explicit + named.len() + p) as u32
     };
-    while i < ch.len() {
-        match ch[i] {
-            '{' if ch.get(i + 1) == Some(&'{') => {
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b'}' {
+            i += 1;
+        }
+        if i > start {
+            lit.push_str(&tpl[start..i]);
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' if bytes.get(i + 1) == Some(&b'{') => {
                 lit.push('{');
                 i += 2;
             }
-            '}' if ch.get(i + 1) == Some(&'}') => {
+            b'}' if bytes.get(i + 1) == Some(&b'}') => {
                 lit.push('}');
                 i += 2;
             }
-            '}' => return Err("invalid format string: unmatched `}` found".into()),
-            '{' => {
-                let end = ch[i..]
+            b'}' => return Err("invalid format string: unmatched `}` found".into()),
+            b'{' => {
+                let rel_end = bytes[i + 1..]
                     .iter()
-                    .position(|&c| c == '}')
-                    .ok_or("invalid format string: expected `}` but string was terminated")?
-                    + i;
-                let body: String = ch[i + 1..end].iter().collect();
-                let (arg, spec) = body.split_once(':').unwrap_or((body.as_str(), ""));
+                    .position(|&b| b == b'}')
+                    .ok_or("invalid format string: expected `}` but string was terminated")?;
+                let end = i + 1 + rel_end;
+                let body = &tpl[i + 1..end];
+                let (arg, spec) = body.split_once(':').unwrap_or((body, ""));
                 let arg = arg.trim();
-                let mut s: Vec<char> = spec.chars().collect();
                 let mut p = Placeholder {
                     arg: 0,
                     trait_: FmtTrait::Display,
@@ -102,78 +111,104 @@ fn parse_template(
                     width: Count::None,
                     precision: Count::None,
                 };
-                let al = |c: char| match c {
-                    '<' => 1,
-                    '^' => 2,
-                    '>' => 3,
-                    _ => 0,
-                };
-                if s.len() >= 2 && al(s[1]) != 0 {
-                    p.fill = s[0];
-                    p.align = al(s[1]);
-                    s.drain(..2);
-                } else if !s.is_empty() && al(s[0]) != 0 {
-                    p.align = al(s[0]);
-                    s.remove(0);
+                if spec == "?" {
+                    p.trait_ = FmtTrait::Debug;
+                } else if !spec.is_empty() {
+                    let mut s = spec;
+                    let al = |c: char| match c {
+                        '<' => 1,
+                        '^' => 2,
+                        '>' => 3,
+                        _ => 0,
+                    };
+                    let mut chars = s.chars();
+                    let c0 = chars.next();
+                    let c1 = chars.next();
+                    if let (Some(fill), Some(align_c)) = (c0, c1)
+                        && al(align_c) != 0
+                    {
+                        p.fill = fill;
+                        p.align = al(align_c);
+                        s = chars.as_str();
+                    } else if let Some(align_c) = c0
+                        && al(align_c) != 0
+                    {
+                        p.align = al(align_c);
+                        s = &s[1..];
+                    }
+                    for (c, bit) in [('+', 1), ('-', 2), ('#', 4)] {
+                        if let Some(rest) = s.strip_prefix(c) {
+                            p.flags |= bit;
+                            s = rest;
+                        }
+                    }
+                    if let Some(rest) = s.strip_prefix('0')
+                        && !rest.starts_with('$')
+                    {
+                        p.flags |= 8;
+                        s = rest;
+                    }
+                    // `count := integer | argument '$'`, `argument := integer | identifier`: `{:02x}` is width 2 then `x`.
+                    let count = |s: &mut &str, captures: &mut Vec<String>| -> Count {
+                        let dig_end = s.bytes().take_while(u8::is_ascii_digit).count();
+                        if dig_end > 0 {
+                            let digits = &s[..dig_end];
+                            let rest = &s[dig_end..];
+                            let n = digits.parse().unwrap_or(u32::MAX);
+                            return if let Some(after) = rest.strip_prefix('$') {
+                                *s = after;
+                                Count::Arg(n)
+                            } else {
+                                *s = rest;
+                                Count::Lit(n)
+                            };
+                        }
+                        let word_end = s
+                            .char_indices()
+                            .take_while(|&(_, c)| c.is_alphanumeric() || c == '_')
+                            .last()
+                            .map_or(0, |(idx, c)| idx + c.len_utf8());
+                        if word_end > 0
+                            && let Some(after) = s[word_end..].strip_prefix('$')
+                        {
+                            let word = &s[..word_end];
+                            *s = after;
+                            return Count::Arg(by_name(word, captures));
+                        }
+                        Count::None
+                    };
+                    p.width = count(&mut s, captures);
+                    if let Some(rest) = s.strip_prefix('.') {
+                        s = rest;
+                        if let Some(rest) = s.strip_prefix('*') {
+                            s = rest;
+                            p.precision = Count::Arg(next);
+                            next += 1;
+                        } else {
+                            p.precision = count(&mut s, captures);
+                        }
+                    }
+                    p.trait_ = match s {
+                        "" => FmtTrait::Display,
+                        "?" => FmtTrait::Debug,
+                        "x?" => {
+                            p.flags |= 16;
+                            FmtTrait::Debug
+                        }
+                        "X?" => {
+                            p.flags |= 32;
+                            FmtTrait::Debug
+                        }
+                        "e" => FmtTrait::LowerExp,
+                        "E" => FmtTrait::UpperExp,
+                        "o" => FmtTrait::Octal,
+                        "p" => FmtTrait::Pointer,
+                        "b" => FmtTrait::Binary,
+                        "x" => FmtTrait::LowerHex,
+                        "X" => FmtTrait::UpperHex,
+                        t => return Err(format!("unknown format trait `{t}`")),
+                    };
                 }
-                for (c, bit) in [('+', 1), ('-', 2), ('#', 4)] {
-                    if s.first() == Some(&c) {
-                        p.flags |= bit;
-                        s.remove(0);
-                    }
-                }
-                if s.first() == Some(&'0') && s.get(1) != Some(&'$') {
-                    p.flags |= 8;
-                    s.remove(0);
-                }
-                // `count := integer | argument '$'`, `argument := integer | identifier`: `{:02x}` is width 2 then `x`.
-                let count = |s: &mut Vec<char>, captures: &mut Vec<String>| -> Count {
-                    let digits: String = s.iter().take_while(|c| c.is_ascii_digit()).collect();
-                    if !digits.is_empty() {
-                        let dollar = s.get(digits.len()) == Some(&'$');
-                        s.drain(..digits.len() + dollar as usize);
-                        let n = digits.parse().unwrap_or(u32::MAX);
-                        return if dollar { Count::Arg(n) } else { Count::Lit(n) };
-                    }
-                    let word: String = s.iter().take_while(|c| c.is_alphanumeric() || **c == '_').collect();
-                    if !word.is_empty() && s.get(word.len()) == Some(&'$') {
-                        s.drain(..word.len() + 1);
-                        return Count::Arg(by_name(&word, captures));
-                    }
-                    Count::None
-                };
-                p.width = count(&mut s, captures);
-                if s.first() == Some(&'.') {
-                    s.remove(0);
-                    if s.first() == Some(&'*') {
-                        s.remove(0);
-                        p.precision = Count::Arg(next);
-                        next += 1;
-                    } else {
-                        p.precision = count(&mut s, captures);
-                    }
-                }
-                let ty: String = s.iter().collect();
-                p.trait_ = match ty.as_str() {
-                    "" => FmtTrait::Display,
-                    "?" => FmtTrait::Debug,
-                    "x?" => {
-                        p.flags |= 16;
-                        FmtTrait::Debug
-                    }
-                    "X?" => {
-                        p.flags |= 32;
-                        FmtTrait::Debug
-                    }
-                    "e" => FmtTrait::LowerExp,
-                    "E" => FmtTrait::UpperExp,
-                    "o" => FmtTrait::Octal,
-                    "p" => FmtTrait::Pointer,
-                    "b" => FmtTrait::Binary,
-                    "x" => FmtTrait::LowerHex,
-                    "X" => FmtTrait::UpperHex,
-                    t => return Err(format!("unknown format trait `{t}`")),
-                };
                 p.arg = if arg.is_empty() {
                     next += 1;
                     next - 1
@@ -188,10 +223,7 @@ fn parse_template(
                 pieces.push(Piece::Arg(p));
                 i = end + 1;
             }
-            c => {
-                lit.push(c);
-                i += 1;
-            }
+            _ => unreachable!(),
         }
     }
     if !lit.is_empty() {
@@ -230,8 +262,11 @@ fn parse_call(ex: &Expander, call: &Call, lo: usize, hi: usize, id: u32) -> Resu
             positional.push((a, b));
         }
     }
-    let names: Vec<(String, usize)> =
-        named.iter().enumerate().map(|(k, (n, _))| (n.clone(), positional.len() + k)).collect();
+    let names: Vec<(String, usize)> = if named.is_empty() {
+        Vec::new()
+    } else {
+        named.iter().enumerate().map(|(k, (n, _))| (n.clone(), positional.len() + k)).collect()
+    };
     let mut tpl_text = tpl;
     if id == BI_FORMAT_ARGS_NL {
         tpl_text.push('\n');

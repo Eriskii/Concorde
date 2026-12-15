@@ -11,9 +11,9 @@
 //! them and run side by side, and their outputs applied in invocation order (`concorde-expand` `procmacro/turn.rs`).
 //!
 //! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), `CONCORDE_PM_HOSTS` (the
-//! most host processes a round runs on, default half the cores; `1` for macros that keep state between invocations),
-//! and as dev aids `CONCORDE_PM_LOG` (each invocation, its input, time, host and requests; each turn; the host's
-//! bridge calls and its server's time per method), `CONCORDE_PM_TIMINGS` (the host build's scoreboard), and
+//! most host processes a round runs on, default `cpu_threads.clamp(1, 16)`; `1` for macros that keep state between
+//! invocations), and as dev aids `CONCORDE_PM_LOG` (each invocation, its input, time, host and requests; each turn;
+//! the host's bridge calls and its server's time per method), `CONCORDE_PM_TIMINGS` (the host build's scoreboard), and
 //! `CONCORDE_PM_KEEP` (keep the scratch directory: host sources and executable, stub roots).
 
 pub mod host;
@@ -32,6 +32,7 @@ use std::time::Instant;
 const SERVER: &[(&str, &str)] = &[
     ("server.rs", include_str!("../../pm/server.rs")),
     ("server/bridge.rs", include_str!("../../pm/server/bridge.rs")),
+    ("server/lex.rs", include_str!("../../pm/server/lex.rs")),
     ("server/methods.rs", include_str!("../../pm/server/methods.rs")),
     ("server/print.rs", include_str!("../../pm/server/print.rs")),
     ("server/state.rs", include_str!("../../pm/server/state.rs")),
@@ -475,6 +476,20 @@ fn prune(g: &mut Graph) -> Vec<Option<usize>> {
 }
 
 #[cfg(test)]
+#[allow(warnings)]
+#[path = "../../pm/server/wire.rs"]
+mod wire;
+
+#[cfg(test)]
+#[allow(warnings)]
+#[path = "../../pm/server/tokens.rs"]
+mod tokens;
+
+#[cfg(test)]
+#[path = "../../pm/server/lex.rs"]
+mod lex;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -526,5 +541,129 @@ mod tests {
         assert!(!host.overflow_checks);
         assert!(!host.debug_assertions);
         assert!(!host.ub_checks);
+    }
+
+    #[test]
+    fn pm_server_lex_literal_and_stream_fast_path() {
+        use super::tokens::{ALONE, BRACE, BRACKET, JOINT, JOINT_HIDDEN, PAREN, Sp, Tok, Tree, lit};
+
+        assert!(SERVER.iter().any(|(path, _)| *path == "server/lex.rs"));
+
+        // 1. Literal::from_str fast path: unambiguous ASCII literals.
+        assert_eq!(lex::lex_literal("0"), Some((lit::INTEGER, 0, "0", None)));
+        assert_eq!(lex::lex_literal(" -42 "), Some((lit::INTEGER, 0, "-42", None)));
+        assert_eq!(lex::lex_literal("1_000_u64"), Some((lit::INTEGER, 0, "1_000_", Some("u64"))));
+        assert_eq!(lex::lex_literal("0xff"), Some((lit::INTEGER, 0, "0xff", None)));
+        assert_eq!(lex::lex_literal("0xff_u32"), Some((lit::INTEGER, 0, "0xff_", Some("u32"))));
+        assert_eq!(lex::lex_literal("0b1010_u8"), Some((lit::INTEGER, 0, "0b1010_", Some("u8"))));
+        assert_eq!(lex::lex_literal("0o755"), Some((lit::INTEGER, 0, "0o755", None)));
+        assert_eq!(lex::lex_literal("3.14"), Some((lit::FLOAT, 0, "3.14", None)));
+        assert_eq!(lex::lex_literal("-3.14f64"), Some((lit::FLOAT, 0, "-3.14", Some("f64"))));
+        assert_eq!(lex::lex_literal("\"hello world\""), Some((lit::STR, 0, "hello world", None)));
+        assert_eq!(lex::lex_literal("b\"abc\""), Some((lit::BYTE_STR, 0, "abc", None)));
+        assert_eq!(lex::lex_literal("'x'"), Some((lit::CHAR, 0, "x", None)));
+        assert_eq!(lex::lex_literal("b'Z'"), Some((lit::BYTE, 0, "Z", None)));
+
+        // Literal fallbacks -> None (compiler handles escapes, raw/C strings, exponents, errors, non-ASCII).
+        for fallback in [
+            "",
+            "   ",
+            "- 42",
+            "0x",
+            "0x_u32",
+            "0X10",
+            "0b2",
+            "0b1e2",
+            "0o8",
+            "1.",
+            "1e5",
+            "3.14e-2",
+            "\"a\\nb\"",
+            "\"a\rb\"",
+            "\"hi\"suf",
+            "r\"raw\"",
+            "r#\"raw\"#",
+            "br\"raw\"",
+            "c\"cstr\"",
+            "'\\n'",
+            "b'\\x00'",
+            "\"caf\u{00e9}\"",
+            "1 + 2",
+            "foo",
+        ] {
+            assert_eq!(lex::lex_literal(fallback), None, "expected literal fallback for {fallback:?}");
+        }
+
+        // 2. TokenStream::from_str fast path: spacing, operator gluing, groups, lifetimes, literals, plain `//`.
+        let sp = Sp { lo: 1, hi: 2, ctx: 3, file: 4 };
+        assert!(lex::lex_stream("", sp).unwrap().is_empty());
+        assert!(lex::lex_stream("  \t\n  // plain comment\n", sp).unwrap().is_empty());
+
+        let path = lex::lex_stream("std::vec::Vec<'a, u32>", sp).unwrap();
+        assert_eq!(path.len(), 10);
+        assert!(matches!(path[0], Tree::Token(Tok::Ident { sym, raw: false }, JOINT, _) if sym.as_str() == "std"));
+        assert!(matches!(path[1], Tree::Token(Tok::Op(op), JOINT_HIDDEN, _) if op.as_str() == "::"));
+        assert!(matches!(path[2], Tree::Token(Tok::Ident { sym, raw: false }, JOINT, _) if sym.as_str() == "vec"));
+        assert!(matches!(path[3], Tree::Token(Tok::Op(op), JOINT_HIDDEN, _) if op.as_str() == "::"));
+        assert!(matches!(path[4], Tree::Token(Tok::Ident { sym, raw: false }, JOINT, _) if sym.as_str() == "Vec"));
+        assert!(matches!(path[5], Tree::Token(Tok::Op(op), JOINT_HIDDEN, _) if op.as_str() == "<"));
+        assert!(matches!(path[6], Tree::Token(Tok::Lifetime { name, raw: false }, JOINT, _) if name.as_str() == "a"));
+        assert!(matches!(path[7], Tree::Token(Tok::Op(op), ALONE, _) if op.as_str() == ","));
+        assert!(matches!(path[8], Tree::Token(Tok::Ident { sym, raw: false }, JOINT, _) if sym.as_str() == "u32"));
+        assert!(matches!(path[9], Tree::Token(Tok::Op(op), ALONE, _) if op.as_str() == ">"));
+
+        // Glued 3-char ops, ranges, method call on int/float, nested delimiters.
+        let expr = lex::lex_stream("fn f(x: [u8; 4]) -> bool { x[0..=2]; 0.foo(); 0.0.bar(); a>>=1 }", sp).unwrap();
+        assert!(expr.iter().any(|t| matches!(t, Tree::Group { delim, .. } if *delim == PAREN)));
+        assert!(expr.iter().any(|t| matches!(t, Tree::Token(Tok::Op(op), _, _) if op.as_str() == "->")));
+        let Some(Tree::Group { delim: d_brace, open_spacing, close_spacing, stream: body, .. }) = expr.last() else {
+            panic!("expected trailing brace group");
+        };
+        assert_eq!(*d_brace, BRACE);
+        assert_eq!(*open_spacing, ALONE);
+        assert_eq!(*close_spacing, ALONE);
+        assert!(body.iter().any(|t| matches!(t, Tree::Group { delim, .. } if *delim == BRACKET)));
+        assert!(body.iter().any(|t| matches!(t, Tree::Token(Tok::Op(op), _, _) if op.as_str() == ">>=")));
+
+        // `#![allow(unused)]`, plain strings/chars/byte literals work in-process.
+        let attr = lex::lex_stream("#![allow(unused)] \"hi\" b\"yo\" 'a' b'z' 0xff_u16", sp).unwrap();
+        assert!(matches!(attr[0], Tree::Token(Tok::Op(op), JOINT, _) if op.as_str() == "#"));
+        assert!(matches!(attr[1], Tree::Token(Tok::Op(op), JOINT_HIDDEN, _) if op.as_str() == "!"));
+        assert!(matches!(attr[2], Tree::Group { delim, .. } if delim == BRACKET));
+
+        // Stream fallbacks -> None (doc comments, block comments, raw/C/escape/exponent/unbalanced/shebang/non-ASCII).
+        for fallback in [
+            "/// outer doc\nfn f() {}",
+            "//! inner doc\nfn f() {}",
+            "/* block */ fn f() {}",
+            "r#type",
+            "r\"raw\"",
+            "br\"raw\"",
+            "c\"cstr\"",
+            "cr#\"raw\"#",
+            "k#gen",
+            "\"esc\\n\"",
+            "'\\n'",
+            "'ab'",
+            "'r#a",
+            "1e5",
+            "1.",
+            "0x",
+            "0b2",
+            "0o8",
+            "(]",
+            "(",
+            ")",
+            "#!/usr/bin/env rust\nfn main() {}",
+            "\"caf\u{00e9}\"",
+            "##",
+            "#\"hi\"",
+            "`tick`",
+            "\\",
+        ] {
+            assert!(lex::lex_stream(fallback, sp).is_none(), "expected stream fallback for {fallback:?}");
+        }
+
+        tokens::reset_text();
     }
 }

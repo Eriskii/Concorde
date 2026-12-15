@@ -253,7 +253,7 @@ impl Chk<'_> {
         // Variants through an enum alias.
         if self.kind(sr) == tk::ADT {
             let e = self.ent(sr);
-            if let Some(vs) = self.f.variants.get(&e[1]).cloned()
+            if let Some(vs) = self.f.variants.get(&e[1])
                 && let Some(&v) = vs.iter().find(|&&v| self.w.defs[v as usize].name == name)
             {
                 let args = self.list(e[2]);

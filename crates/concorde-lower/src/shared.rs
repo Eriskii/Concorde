@@ -142,6 +142,18 @@ pub struct Shared {
     /// Diagnostic origin chain for any instance queued with an unresolved `tk::INFER` type argument (`cx.rs`).
     /// Never locked on normal concrete builds.
     pub infer_origin: std::sync::Mutex<crate::FxMap<(u8, u32, u64), String>>,
+    /// Dynamically verified `alloc::string::String` byte-buffer layout `(ptr_off, cap_off, len_off)` and
+    /// `String::reserve(&mut self, usize)` def for zero-call direct `String` formatting (`fmt.rs`).
+    pub string_fast_layout: OnceLock<Option<StringFastLayout>>,
+}
+
+/// Verified field layout of `alloc::string::String` (`Vec<u8>`) + `String::reserve` def for direct buffer formatting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StringFastLayout {
+    pub ptr_off: u32,
+    pub cap_off: u32,
+    pub len_off: u32,
+    pub reserve_def: u32,
 }
 
 /// A map from words to values, in stripes with a lock each (a key is asked for by one or a few shards, rarely at once).
@@ -410,6 +422,7 @@ impl Shared {
             base_instances: StripesU64::new(),
             instances: Stripes::new(),
             infer_origin: Default::default(),
+            string_fast_layout: OnceLock::new(),
         }
     }
 

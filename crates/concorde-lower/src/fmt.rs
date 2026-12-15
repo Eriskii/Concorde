@@ -8,18 +8,42 @@ use crate::R;
 use crate::expr::V;
 use crate::fx::{Base, Fx, Pl};
 use crate::inst::Key;
+use crate::shared::StringFastLayout;
 use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 use concorde_expand::builtins::format::{Count, FmtTrait, Piece, Placeholder};
-use concorde_ty::consts::tk;
-use concorde_ty::solve_cpu::Instance;
+use concorde_layout::abi::{Integer, Primitive, Scalar};
+use concorde_layout::data::BackendRepr;
+use concorde_layout::tycx::{AdtKind, Kind};
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::{tk, ty};
+use concorde_ty::solve_cpu::world::NS_VALUE;
+use concorde_ty::solve_cpu::{Instance, simp_of};
 
 const WIDTH_FLAG: u32 = 1 << 27;
 const PRECISION_FLAG: u32 = 1 << 28;
 const ALIGN_UNKNOWN: u32 = 3 << 29;
 const FAST_FMT_MAX_PIECES: usize = 24;
 const FAST_FMT_MAX_INTS: usize = 8;
+const DIRECT_FMT_MAX_CONST_BYTES: u64 = 1 << 20;
+const DEC_PAIRS: &[u8; 200] = b"\
+    00010203040506070809\
+    10111213141516171819\
+    20212223242526272829\
+    30313233343536373839\
+    40414243444546474849\
+    50515253545556575859\
+    60616263646566676869\
+    70717273747576777879\
+    80818283848586878889\
+    90919293949596979899";
+
+#[derive(Clone, Copy)]
+enum MaxNeed {
+    Const(u64),
+    Slot(Slot),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FastArgKind {
@@ -51,6 +75,62 @@ fn placeholder_fast_ok(p: &Placeholder, kind: FastArgKind) -> bool {
             p.trait_ == FmtTrait::Display
         }
     }
+}
+
+/// Compile-time upper bound on bytes written by a non-string placeholder (`Bool` or `Int`); returns `None` for
+/// dynamic-length `Str`/`String` or fallback `Char`.
+#[inline]
+fn placeholder_max_const_bytes(p: &Placeholder, kind: FastArgKind) -> Option<u64> {
+    match kind {
+        FastArgKind::Bool { .. } => Some(5),
+        FastArgKind::Int { ir_ty, signed, .. } => match p.trait_ {
+            FmtTrait::LowerHex | FmtTrait::UpperHex => Some(match ir_ty {
+                TY_I8 => 2,
+                TY_I16 => 4,
+                TY_I32 => 8,
+                _ => 16,
+            }),
+            FmtTrait::Display => Some(match (ir_ty, signed) {
+                (TY_I8, false) => 3,
+                (TY_I8, true) => 4,
+                (TY_I16, false) => 5,
+                (TY_I16, true) => 6,
+                (TY_I32, false) => 10,
+                (TY_I32, true) => 11,
+                _ => 20,
+            }),
+            _ => None,
+        },
+        FastArgKind::Str { .. } | FastArgKind::String { .. } | FastArgKind::Char { .. } => None,
+    }
+}
+
+/// Splits a short literal (`<= 16` B) into descending little-endian `(offset, ir_ty, value)` chunks (`8 -> 4 -> 2 -> 1`).
+/// Descending order from offset 0 guarantees every chunk's offset is naturally aligned to its store width for ARM64
+/// scaled `str` immediates (`K_LDST*`).
+fn lit_le_chunks(bytes: &[u8]) -> Vec<(u32, u8, u64)> {
+    let mut out = Vec::with_capacity(4);
+    let mut off = 0usize;
+    let n = bytes.len();
+    while n - off >= 8 {
+        let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        out.push((off as u32, TY_I64, v));
+        off += 8;
+    }
+    if n - off >= 4 {
+        let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64;
+        out.push((off as u32, TY_I32, v));
+        off += 4;
+    }
+    if n - off >= 2 {
+        let v = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as u64;
+        out.push((off as u32, TY_I16, v));
+        off += 2;
+    }
+    if n - off == 1 {
+        out.push((off as u32, TY_I8, bytes[off] as u64));
+    }
+    out
 }
 
 fn trait_path(t: FmtTrait) -> &'static str {
@@ -383,27 +463,48 @@ impl Fx<'_, '_, '_> {
         }
         let mut n_ints = 0usize;
         let mut need_string_deref = false;
+        let mut has_char = false;
+        let mut const_bytes = 0u64;
+        let mut const_overflow = false;
         for piece in &rec.pieces {
-            if let Piece::Arg(p) = piece {
-                let Some(&ak) = arg_kinds.get(p.arg as usize) else {
-                    return Ok(None);
-                };
-                if !placeholder_fast_ok(p, ak) {
-                    return Ok(None);
-                }
-                match ak {
-                    FastArgKind::Int { .. } => {
-                        n_ints += 1;
-                        if n_ints > FAST_FMT_MAX_INTS {
-                            return Ok(None);
+            match piece {
+                Piece::Lit(s) => match const_bytes.checked_add(s.len() as u64) {
+                    Some(v) => const_bytes = v,
+                    None => const_overflow = true,
+                },
+                Piece::Arg(p) => {
+                    let Some(&ak) = arg_kinds.get(p.arg as usize) else {
+                        return Ok(None);
+                    };
+                    if !placeholder_fast_ok(p, ak) {
+                        return Ok(None);
+                    }
+                    if let Some(b) = placeholder_max_const_bytes(p, ak) {
+                        match const_bytes.checked_add(b) {
+                            Some(v) => const_bytes = v,
+                            None => const_overflow = true,
                         }
                     }
-                    FastArgKind::String { .. } => need_string_deref = true,
-                    _ => {}
+                    match ak {
+                        FastArgKind::Int { .. } => {
+                            n_ints += 1;
+                            if n_ints > FAST_FMT_MAX_INTS {
+                                return Ok(None);
+                            }
+                        }
+                        FastArgKind::String { .. } => need_string_deref = true,
+                        FastArgKind::Char { .. } => has_char = true,
+                        _ => {}
+                    }
                 }
             }
         }
-        let string_deref_tr = if need_string_deref {
+        let direct_layout = if !has_char && !const_overflow && const_bytes <= DIRECT_FMT_MAX_CONST_BYTES {
+            self.string_fast_layout(string_ty)?
+        } else {
+            None
+        };
+        let string_deref_tr = if direct_layout.is_none() && need_string_deref {
             let deref_tr = self.cx.sess.lang.deref;
             if deref_tr == 0 {
                 return Ok(None);
@@ -449,7 +550,7 @@ impl Fx<'_, '_, '_> {
         let str_ty = self.cx.tcx().mk(tk::STR, 0, 0);
         let ref_str_ty = self.cx.tcx().mk(tk::REF, str_ty, 0);
         let ref_string_ty = self.cx.tcx().mk(tk::REF, string_ty, 0);
-        let char_ty = concorde_ty::consts::ty::CHAR;
+        let char_ty = ty::CHAR;
 
         let mut owned_buf: Option<(Pl, usize)> = None;
         let buf_ptr = match buf_ptr_opt {
@@ -478,94 +579,108 @@ impl Fx<'_, '_, '_> {
             None
         };
 
-        // 3. Emit each template piece directly into `String`.
-        for piece in &rec.pieces {
-            match piece {
-                Piece::Lit(s) => {
-                    if !s.is_empty() {
-                        self.fast_push_lit(buf_ptr, s.as_bytes(), write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
+        // 3. Emit template pieces directly into `String`: zero-call single-reserve buffer write when `String` layout
+        //    is verified and no `Char` placeholder is present; otherwise fall back to `<String as Write>::write_str`.
+        if let Some(layout) = direct_layout {
+            self.emit_direct_string_fmt(
+                layout,
+                buf_ptr,
+                ref_mut_string_ty,
+                &rec.pieces,
+                &arg_kinds,
+                &arg_pls,
+                const_bytes,
+                int_buf_ptr,
+            )?;
+        } else {
+            for piece in &rec.pieces {
+                match piece {
+                    Piece::Lit(s) => {
+                        if !s.is_empty() {
+                            self.fast_push_lit(buf_ptr, s.as_bytes(), write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
+                        }
                     }
-                }
-                Piece::Arg(p) => {
-                    let idx = p.arg as usize;
-                    let pl = arg_pls[idx];
-                    match arg_kinds[idx] {
-                        FastArgKind::Str { n_derefs } => {
-                            let (data, len) = if n_derefs == 0 {
-                                let len = pl.meta.ok_or("unsized str format arg without metadata")?;
-                                (self.addr(pl), len)
-                            } else {
-                                let fp = self.peel_thin_refs(pl, n_derefs - 1);
-                                self.load_fat(fp)
-                            };
-                            let sv = self.fat_v(data, len);
-                            self.call_def(
-                                write_str_tr,
-                                vec![string_ty],
-                                vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
-                                fmt_result_ty,
-                            )?;
-                        }
-                        FastArgKind::String { n_derefs } => {
-                            let sp = self.peel_thin_refs(pl, n_derefs);
-                            let sptr = self.addr(sp);
-                            let sv = self.call_def(
-                                string_deref_tr.unwrap(),
-                                vec![string_ty],
-                                vec![(V::Sc(sptr, TY_PTR), ref_string_ty)],
-                                ref_str_ty,
-                            )?;
-                            self.call_def(
-                                write_str_tr,
-                                vec![string_ty],
-                                vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
-                                fmt_result_ty,
-                            )?;
-                        }
-                        FastArgKind::Bool { n_derefs } => {
-                            let bp = self.peel_thin_refs(pl, n_derefs);
-                            let b = self.ld(bp, TY_I8);
-                            let false_blk = self.b.new_block();
-                            let done_blk = self.b.new_block();
-                            self.b.jmp_z(b, false_blk);
-                            self.fast_push_lit(buf_ptr, b"true", write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
-                            self.goto(done_blk);
-                            self.b.place(false_blk);
-                            self.fast_push_lit(buf_ptr, b"false", write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
-                            self.goto(done_blk);
-                            self.b.place(done_blk);
-                        }
-                        FastArgKind::Char { n_derefs } => {
-                            let cp = self.peel_thin_refs(pl, n_derefs);
-                            let ch = self.ld(cp, TY_I32);
-                            self.call_def(
-                                write_char_tr,
-                                vec![string_ty],
-                                vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (V::Sc(ch, TY_I32), char_ty)],
-                                fmt_result_ty,
-                            )?;
-                        }
-                        FastArgKind::Int { ir_ty, signed, n_derefs } => {
-                            let ip = self.peel_thin_refs(pl, n_derefs);
-                            let val = self.ld(ip, ir_ty);
-                            let radix_hex = match p.trait_ {
-                                FmtTrait::LowerHex => Some(false),
-                                FmtTrait::UpperHex => Some(true),
-                                _ => None,
-                            };
-                            self.fast_push_int(
-                                buf_ptr,
-                                int_buf_ptr.unwrap(),
-                                val,
-                                ir_ty,
-                                signed,
-                                radix_hex,
-                                write_str_tr,
-                                string_ty,
-                                ref_mut_string_ty,
-                                ref_str_ty,
-                                fmt_result_ty,
-                            )?;
+                    Piece::Arg(p) => {
+                        let idx = p.arg as usize;
+                        let pl = arg_pls[idx];
+                        match arg_kinds[idx] {
+                            FastArgKind::Str { n_derefs } => {
+                                let (data, len) = if n_derefs == 0 {
+                                    let len = pl.meta.ok_or("unsized str format arg without metadata")?;
+                                    (self.addr(pl), len)
+                                } else {
+                                    let fp = self.peel_thin_refs(pl, n_derefs - 1);
+                                    self.load_fat(fp)
+                                };
+                                let sv = self.fat_v(data, len);
+                                self.call_def(
+                                    write_str_tr,
+                                    vec![string_ty],
+                                    vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
+                                    fmt_result_ty,
+                                )?;
+                            }
+                            FastArgKind::String { n_derefs } => {
+                                let sp = self.peel_thin_refs(pl, n_derefs);
+                                let sptr = self.addr(sp);
+                                let sv = self.call_def(
+                                    string_deref_tr.unwrap(),
+                                    vec![string_ty],
+                                    vec![(V::Sc(sptr, TY_PTR), ref_string_ty)],
+                                    ref_str_ty,
+                                )?;
+                                self.call_def(
+                                    write_str_tr,
+                                    vec![string_ty],
+                                    vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
+                                    fmt_result_ty,
+                                )?;
+                            }
+                            FastArgKind::Bool { n_derefs } => {
+                                let bp = self.peel_thin_refs(pl, n_derefs);
+                                let b = self.ld(bp, TY_I8);
+                                let false_blk = self.b.new_block();
+                                let done_blk = self.b.new_block();
+                                self.b.jmp_z(b, false_blk);
+                                self.fast_push_lit(buf_ptr, b"true", write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
+                                self.goto(done_blk);
+                                self.b.place(false_blk);
+                                self.fast_push_lit(buf_ptr, b"false", write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
+                                self.goto(done_blk);
+                                self.b.place(done_blk);
+                            }
+                            FastArgKind::Char { n_derefs } => {
+                                let cp = self.peel_thin_refs(pl, n_derefs);
+                                let ch = self.ld(cp, TY_I32);
+                                self.call_def(
+                                    write_char_tr,
+                                    vec![string_ty],
+                                    vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (V::Sc(ch, TY_I32), char_ty)],
+                                    fmt_result_ty,
+                                )?;
+                            }
+                            FastArgKind::Int { ir_ty, signed, n_derefs } => {
+                                let ip = self.peel_thin_refs(pl, n_derefs);
+                                let val = self.ld(ip, ir_ty);
+                                let radix_hex = match p.trait_ {
+                                    FmtTrait::LowerHex => Some(false),
+                                    FmtTrait::UpperHex => Some(true),
+                                    _ => None,
+                                };
+                                self.fast_push_int(
+                                    buf_ptr,
+                                    int_buf_ptr.unwrap(),
+                                    val,
+                                    ir_ty,
+                                    signed,
+                                    radix_hex,
+                                    write_str_tr,
+                                    string_ty,
+                                    ref_mut_string_ty,
+                                    ref_str_ty,
+                                    fmt_result_ty,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -583,6 +698,618 @@ impl Fx<'_, '_, '_> {
             self.set_variant(rpl, ret, 0)?;
             Ok(Some(self.load_v(rpl, &rtl)))
         }
+    }
+
+    /// Returns the dynamically verified `alloc::string::String` byte-buffer layout `(ptr_off, cap_off, len_off)` and
+    /// `String::reserve` def (computed once per build and cached in `Shared`).
+    fn string_fast_layout(&mut self, string_ty: u32) -> R<Option<StringFastLayout>> {
+        if let Some(&cached) = self.cx.sh.string_fast_layout.get() {
+            return Ok(cached);
+        }
+        let computed = self.resolve_string_fast_layout(string_ty)?;
+        let _ = self.cx.sh.string_fast_layout.set(computed);
+        Ok(computed)
+    }
+
+    /// Collects `(field_name, byte_offset, field_ty)` for every non-ZST field of a single-variant struct `t`.
+    fn named_non_zst_fields(&mut self, t: u32) -> R<Option<Vec<(String, u32, u32)>>> {
+        if self.cx.tkind(t) != tk::ADT {
+            return Ok(None);
+        }
+        if !matches!(self.cx.kind_of(t), Kind::Adt(a) if a.kind == AdtKind::Struct && a.variants.len() == 1) {
+            return Ok(None);
+        }
+        let def = self.cx.ent(t)[1];
+        let Some(fdefs) = self.cx.f.fields.get(&def).cloned() else {
+            return Ok(None);
+        };
+        let ftys = self.field_tys(t, 0)?;
+        if fdefs.len() != ftys.len() {
+            return Ok(None);
+        }
+        let tl = self.tl(t)?;
+        let mut out = Vec::new();
+        for (fi, (&fd, &ft)) in fdefs.iter().zip(&ftys).enumerate() {
+            let ftl = self.tl(ft)?;
+            if ftl.size == 0 {
+                continue;
+            }
+            let off = self.field_off(&tl, 0, fi)?;
+            out.push((self.cx.name_str(fd).to_string(), off, ft));
+        }
+        Ok(Some(out))
+    }
+
+    /// Unwraps nested 8-byte single-non-ZST-field wrapper structs (`Unique<u8> -> NonNull<u8> -> *const u8`,
+    /// `Cap -> UsizeNoHighBit -> usize`) verifying offset `0` and `(size=8, align=8)` at every step.
+    fn unwrap_single_field_leaf(&mut self, mut t: u32) -> R<Option<u32>> {
+        for _ in 0..8 {
+            let tl = self.tl(t)?;
+            if tl.size != 8 || tl.align != 8 {
+                return Ok(None);
+            }
+            if self.cx.tkind(t) != tk::ADT {
+                return Ok(Some(t));
+            }
+            if !matches!(self.cx.kind_of(t), Kind::Adt(a) if a.kind == AdtKind::Struct && a.variants.len() == 1) {
+                return Ok(None);
+            }
+            let tys = self.field_tys(t, 0)?;
+            let mut non_zst: Option<(usize, u32)> = None;
+            for (fi, &ft) in tys.iter().enumerate() {
+                if self.tl(ft)?.size == 0 {
+                    continue;
+                }
+                if non_zst.is_some() {
+                    return Ok(None);
+                }
+                non_zst = Some((fi, ft));
+            }
+            let Some((fi, ft)) = non_zst else {
+                return Ok(None);
+            };
+            if self.field_off(&tl, 0, fi)? != 0 {
+                return Ok(None);
+            }
+            t = ft;
+        }
+        Ok(None)
+    }
+
+    /// Resolves inherent `alloc::string::String::reserve(&mut self, additional: usize) -> ()`.
+    fn find_string_reserve(&mut self, string_ty: u32) -> R<Option<u32>> {
+        let simp = simp_of(self.cx.tcx(), string_ty);
+        let Some(recs) = self.cx.f.inherent.get(&simp).cloned() else {
+            return Ok(None);
+        };
+        let Some(sym) = self.cx.f.syms.iter().position(|s| s == "reserve") else {
+            return Ok(None);
+        };
+        let key = NS_VALUE | ((sym as u32) & 0x7FFF_FFFF);
+        for r in recs {
+            let imp = self.cx.w.impls[r as usize].def;
+            if self.cx.w.gen_total[imp as usize] != 0 {
+                continue;
+            }
+            let Some(&item) = self.cx.w.assoc.get(&(imp, key)) else {
+                continue;
+            };
+            if self.cx.w.kind(item) != dk::ASSOC_FN || self.cx.w.gen_total[item as usize] != 0 {
+                continue;
+            }
+            let sig = self.cx.w.ty_of[item as usize];
+            if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+                continue;
+            }
+            let sig = self.cx.mono(sig, &[])?;
+            let sig_l = self.cx.ent(sig)[1];
+            let l = self.cx.list(sig_l);
+            if l.len() != 4 {
+                continue;
+            }
+            let ret_is_unit = if l[3] == ty::UNIT {
+                true
+            } else if self.cx.tkind(l[3]) == tk::TUPLE {
+                let u_l = self.cx.ent(l[3])[1];
+                self.cx.list(u_l).is_empty()
+            } else {
+                false
+            };
+            if self.cx.tkind(l[1]) == tk::REF_MUT
+                && self.cx.pointee(l[1]) == Some(string_ty)
+                && self.cx.tint(l[2]) == Some((TY_I64, false))
+                && ret_is_unit
+            {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Dynamically discovers `(ptr_off, cap_off, len_off)` of `alloc::string::String` (`Vec<u8>`) via `LayoutCx`
+    /// without hardcoding struct field order, and verifies `String::reserve(&mut self, usize)` exists.
+    fn resolve_string_fast_layout(&mut self, string_ty: u32) -> R<Option<StringFastLayout>> {
+        let stl = self.tl(string_ty)?;
+        if stl.size != 24 || stl.align != 8 {
+            return Ok(None);
+        }
+        // `String { vec: Vec<u8> }`.
+        let Some(s_fields) = self.named_non_zst_fields(string_ty)? else {
+            return Ok(None);
+        };
+        if s_fields.len() != 1 || s_fields[0].0 != "vec" {
+            return Ok(None);
+        }
+        let (off_vec, vec_ty) = (s_fields[0].1, s_fields[0].2);
+
+        // `Vec<u8> { buf: RawVec<u8>, len: usize }`.
+        let Some(v_fields) = self.named_non_zst_fields(vec_ty)? else {
+            return Ok(None);
+        };
+        if v_fields.len() != 2 {
+            return Ok(None);
+        }
+        let Some((_, off_buf, buf_ty)) = v_fields.iter().find(|f| f.0 == "buf") else {
+            return Ok(None);
+        };
+        let (off_buf, buf_ty) = (*off_buf, *buf_ty);
+        let Some((_, off_len, len_ty)) = v_fields.iter().find(|f| f.0 == "len") else {
+            return Ok(None);
+        };
+        let (off_len, len_ty) = (*off_len, *len_ty);
+        if self.cx.tint(len_ty) != Some((TY_I64, false)) {
+            return Ok(None);
+        }
+
+        // `RawVec<u8> { inner: RawVecInner, .. }` or direct `RawVec { ptr, cap, .. }`.
+        let Some(b_fields) = self.named_non_zst_fields(buf_ty)? else {
+            return Ok(None);
+        };
+        let (base_off, r_fields) = if b_fields.len() == 1 && b_fields[0].0 == "inner" {
+            let Some(inner_fields) = self.named_non_zst_fields(b_fields[0].2)? else {
+                return Ok(None);
+            };
+            (off_vec + off_buf + b_fields[0].1, inner_fields)
+        } else {
+            (off_vec + off_buf, b_fields)
+        };
+        if r_fields.len() != 2 {
+            return Ok(None);
+        }
+        let Some((_, off_ptr, ptr_ty)) = r_fields.iter().find(|f| f.0 == "ptr") else {
+            return Ok(None);
+        };
+        let (off_ptr, ptr_ty) = (*off_ptr, *ptr_ty);
+        let Some((_, off_cap, cap_ty)) = r_fields.iter().find(|f| f.0 == "cap") else {
+            return Ok(None);
+        };
+        let (off_cap, cap_ty) = (*off_cap, *cap_ty);
+
+        // Verify `ptr` unwraps to a raw pointer and `cap` unwraps to an unshifted `0`-based `usize` (`UsizeNoHighBit`).
+        let Some(ptr_leaf) = self.unwrap_single_field_leaf(ptr_ty)? else {
+            return Ok(None);
+        };
+        if !matches!(self.cx.tkind(ptr_leaf), tk::PTR_CONST | tk::PTR_MUT) {
+            return Ok(None);
+        }
+        let Some(cap_leaf) = self.unwrap_single_field_leaf(cap_ty)? else {
+            return Ok(None);
+        };
+        if self.cx.tint(cap_leaf) != Some((TY_I64, false)) {
+            return Ok(None);
+        }
+        let cap_tl = self.tl(cap_ty)?;
+        let cap_is_unshifted_usize = matches!(
+            cap_tl.l.backend_repr,
+            BackendRepr::Scalar(Scalar::Initialized {
+                value: Primitive::Int(Integer::I64, false),
+                valid_range,
+            }) if valid_range.start == 0
+        );
+        if !cap_is_unshifted_usize {
+            return Ok(None);
+        }
+
+        let ptr_off = base_off + off_ptr;
+        let cap_off = base_off + off_cap;
+        let len_off = off_vec + off_len;
+        if ptr_off >= 24
+            || cap_off >= 24
+            || len_off >= 24
+            || ptr_off % 8 != 0
+            || cap_off % 8 != 0
+            || len_off % 8 != 0
+            || ptr_off == cap_off
+            || ptr_off == len_off
+            || cap_off == len_off
+        {
+            return Ok(None);
+        }
+        let Some(reserve_def) = self.find_string_reserve(string_ty)? else {
+            return Ok(None);
+        };
+        Ok(Some(StringFastLayout { ptr_off, cap_off, len_off, reserve_def }))
+    }
+
+    /// Zero-call single-reserve direct buffer formatting into `alloc::string::String`:
+    /// 1. Pre-loads dynamic `Str`/`String` `(ptr, len)` pairs and computes `max_need = const_bytes + sum(dyn_lens)`.
+    /// 2. Checks `cur_cap - cur_len < max_need` -> cold `String::reserve(buf_ptr, max_need)`.
+    /// 3. Loads post-reserve `data_ptr`, writes every literal/bool/str/int directly into `data_ptr + cur_len` with
+    ///    zero function calls on the hot path, and writes `buf_ptr.len` once at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_direct_string_fmt(
+        &mut self,
+        layout: StringFastLayout,
+        buf_ptr: Slot,
+        ref_mut_string_ty: u32,
+        pieces: &[Piece],
+        arg_kinds: &[FastArgKind],
+        arg_pls: &[Pl],
+        const_bytes: u64,
+        int_buf_ptr: Option<Slot>,
+    ) -> R<()> {
+        let mut preloaded_strs: Vec<Option<(Slot, Slot)>> = vec![None; arg_pls.len()];
+        let mut dyn_lens: Vec<Slot> = Vec::new();
+        for piece in pieces {
+            if let Piece::Arg(p) = piece {
+                let idx = p.arg as usize;
+                match arg_kinds[idx] {
+                    FastArgKind::Str { n_derefs } => {
+                        let pair = match preloaded_strs[idx] {
+                            Some(x) => x,
+                            None => {
+                                let pl = arg_pls[idx];
+                                let x = if n_derefs == 0 {
+                                    let len = pl.meta.ok_or("unsized str format arg without metadata")?;
+                                    (self.addr(pl), len)
+                                } else {
+                                    let fp = self.peel_thin_refs(pl, n_derefs - 1);
+                                    self.load_fat(fp)
+                                };
+                                preloaded_strs[idx] = Some(x);
+                                x
+                            }
+                        };
+                        dyn_lens.push(pair.1);
+                    }
+                    FastArgKind::String { n_derefs } => {
+                        let pair = match preloaded_strs[idx] {
+                            Some(x) => x,
+                            None => {
+                                let sp = self.peel_thin_refs(arg_pls[idx], n_derefs);
+                                let sptr = self.addr(sp);
+                                let data = self.tmp(TY_PTR);
+                                self.b.load(TY_PTR, data, sptr, layout.ptr_off);
+                                let len = self.tmp(TY_I64);
+                                self.b.load(TY_I64, len, sptr, layout.len_off);
+                                preloaded_strs[idx] = Some((data, len));
+                                (data, len)
+                            }
+                        };
+                        dyn_lens.push(pair.1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if const_bytes == 0 && dyn_lens.is_empty() {
+            return Ok(());
+        }
+
+        let max_need = if dyn_lens.is_empty() {
+            MaxNeed::Const(const_bytes)
+        } else {
+            let mut acc = dyn_lens[0];
+            for &l in &dyn_lens[1..] {
+                acc = self.b.bin_new(OP_ADD, TY_I64, acc, l);
+            }
+            if const_bytes > 0 {
+                if const_bytes < 4096 {
+                    let sum = self.tmp(TY_I64);
+                    self.b.imm(OP_ADDI, TY_I64, sum, acc, const_bytes as u32);
+                    acc = sum;
+                } else {
+                    let c = self.konst(TY_I64, const_bytes);
+                    acc = self.b.bin_new(OP_ADD, TY_I64, acc, c);
+                }
+            }
+            MaxNeed::Slot(acc)
+        };
+
+        // Single capacity check -> cold `String::reserve(buf_ptr, max_need)` only when `cap - len < max_need`.
+        let cur_len = self.tmp(TY_I64);
+        self.b.load(TY_I64, cur_len, buf_ptr, layout.len_off);
+        let cur_cap = self.tmp(TY_I64);
+        self.b.load(TY_I64, cur_cap, buf_ptr, layout.cap_off);
+        let rem = self.b.bin_new(OP_SUB, TY_I64, cur_cap, cur_len);
+        let grow_blk = self.b.new_block();
+        let fast_blk = self.b.new_block();
+        match max_need {
+            MaxNeed::Const(n) if n < 4096 => {
+                self.b.op(OP_JMP_ULT, TY_I64, 1, grow_blk.0, rem, n as u32);
+            }
+            MaxNeed::Const(n) => {
+                let c = self.konst(TY_I64, n);
+                self.b.jmp_cmp(OP_JMP_ULT, TY_I64, rem, c, grow_blk);
+            }
+            MaxNeed::Slot(s) => {
+                self.b.jmp_cmp(OP_JMP_ULT, TY_I64, rem, s, grow_blk);
+            }
+        }
+        self.goto(fast_blk);
+
+        self.b.place(grow_blk);
+        let need_slot = match max_need {
+            MaxNeed::Const(n) => self.konst(TY_I64, n),
+            MaxNeed::Slot(s) => s,
+        };
+        let usize_ty = ty::UINT0 + 5;
+        self.call_def(
+            layout.reserve_def,
+            vec![],
+            vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (V::Sc(need_slot, TY_I64), usize_ty)],
+            ty::UNIT,
+        )?;
+        self.goto(fast_blk);
+
+        // Hot path: load `data_ptr` AFTER `grow_blk` merges (reserve may reallocate), write every piece directly,
+        // and update `buf_ptr.len` once at the end.
+        self.b.place(fast_blk);
+        let data_ptr = self.tmp(TY_PTR);
+        self.b.load(TY_PTR, data_ptr, buf_ptr, layout.ptr_off);
+        let dst = self.tmp(TY_PTR);
+        self.b.bin(OP_ADD, TY_I64, dst, data_ptr, cur_len);
+
+        for piece in pieces {
+            match piece {
+                Piece::Lit(s) => {
+                    if !s.is_empty() {
+                        self.emit_direct_lit(dst, s.as_bytes());
+                    }
+                }
+                Piece::Arg(p) => {
+                    let idx = p.arg as usize;
+                    match arg_kinds[idx] {
+                        FastArgKind::Str { .. } | FastArgKind::String { .. } => {
+                            let (src, len) = preloaded_strs[idx].unwrap();
+                            self.emit_direct_copy_str(dst, src, len);
+                        }
+                        FastArgKind::Bool { n_derefs } => {
+                            let bp = self.peel_thin_refs(arg_pls[idx], n_derefs);
+                            let b = self.ld(bp, TY_I8);
+                            let false_blk = self.b.new_block();
+                            let done_blk = self.b.new_block();
+                            self.b.jmp_z(b, false_blk);
+                            self.emit_direct_lit(dst, b"true");
+                            self.goto(done_blk);
+                            self.b.place(false_blk);
+                            self.emit_direct_lit(dst, b"false");
+                            self.goto(done_blk);
+                            self.b.place(done_blk);
+                        }
+                        FastArgKind::Int { ir_ty, signed, n_derefs } => {
+                            let ip = self.peel_thin_refs(arg_pls[idx], n_derefs);
+                            let val = self.ld(ip, ir_ty);
+                            let radix_hex = match p.trait_ {
+                                FmtTrait::LowerHex => Some(false),
+                                FmtTrait::UpperHex => Some(true),
+                                _ => None,
+                            };
+                            self.emit_direct_int(dst, int_buf_ptr.unwrap(), val, ir_ty, signed, radix_hex);
+                        }
+                        FastArgKind::Char { .. } => unreachable!("Char uses write_char_tr fallback"),
+                    }
+                }
+            }
+        }
+
+        let new_len = self.b.bin_new(OP_SUB, TY_I64, dst, data_ptr);
+        self.b.store(TY_I64, buf_ptr, new_len, layout.len_off);
+        Ok(())
+    }
+
+    /// Writes constant literal bytes directly to `dst` and advances `dst += bytes.len()`.
+    /// Uses direct little-endian `OP_STORE` chunks for `<= 16` B (zero rodata, zero calls), inline `OP_MEMCPY` for
+    /// `17..=256` B, and `_memcpy` for larger literals.
+    fn emit_direct_lit(&mut self, dst: Slot, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() <= 16 {
+            for (off, ir_ty, val) in lit_le_chunks(bytes) {
+                let c = self.konst(ir_ty, val);
+                self.b.store(ir_ty, dst, c, off);
+            }
+        } else {
+            let off = self.cx.rodata(self.b.m, bytes);
+            let src = self.tmp(TY_PTR);
+            self.b.global_addr(src, true, off);
+            if bytes.len() <= 256 {
+                self.b.op(OP_MEMCPY, TY_I8, 0, dst, src, bytes.len() as u32);
+            } else {
+                let len = self.konst(TY_I64, bytes.len() as u64);
+                let imp = self.b.m.import("_memcpy");
+                self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, len)], None);
+            }
+        }
+        if bytes.len() < 4096 {
+            self.b.imm(OP_ADDI, TY_I64, dst, dst, bytes.len() as u32);
+        } else {
+            let l = self.konst(TY_I64, bytes.len() as u64);
+            self.b.bin(OP_ADD, TY_I64, dst, dst, l);
+        }
+    }
+
+    /// Copies dynamic `len` bytes from `src` into `dst` and advances `dst += len`:
+    /// - `len == 0`: skips cleanly without dereferencing `src` or `dst`.
+    /// - `1..=64` B: zero-call inline byte loop (`ldrb`/`strb`, pinned in registers).
+    /// - `> 64` B: libc `_memcpy(dst, src, len)`.
+    fn emit_direct_copy_str(&mut self, dst: Slot, src: Slot, len: Slot) {
+        let loop_init = self.b.new_block();
+        let loop_blk = self.b.new_block();
+        let done_blk = self.b.new_block();
+        self.b.op(OP_JMP_EQ, TY_I64, 1, done_blk.0, len, 0);
+        self.b.op(OP_JMP_ULE, TY_I64, 1, loop_init.0, len, 64);
+
+        let imp = self.b.m.import("_memcpy");
+        self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, len)], None);
+        self.b.bin(OP_ADD, TY_I64, dst, dst, len);
+        self.goto(done_blk);
+
+        self.b.place(loop_init);
+        let s_cur = self.tmp(TY_PTR);
+        self.b.copy(TY_I64, s_cur, src);
+        let s_end = self.b.bin_new(OP_ADD, TY_I64, src, len);
+        self.goto(loop_blk);
+
+        self.b.place(loop_blk);
+        let ch8 = self.tmp(TY_I8);
+        self.b.load(TY_I8, ch8, s_cur, 0);
+        self.b.store(TY_I8, dst, ch8, 0);
+        self.b.imm(OP_ADDI, TY_I64, s_cur, s_cur, 1);
+        self.b.imm(OP_ADDI, TY_I64, dst, dst, 1);
+        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, s_cur, s_end, loop_blk);
+        self.goto(done_blk);
+
+        self.b.place(done_blk);
+    }
+
+    /// Formats an integer backwards into `[p..end_p]` (where `end_p = int_buf_ptr + 24`, max 20 bytes written),
+    /// using 2-digit-at-a-time decimal lookup (`DEC_PAIRS`) to halve `UDIV` count, and returns start pointer `p`.
+    fn emit_int_into_buf(
+        &mut self,
+        end_p: Slot,
+        val: Slot,
+        ir_ty: u8,
+        signed: bool,
+        radix_hex: Option<bool>,
+    ) -> Slot {
+        let u = self.tmp(TY_I64);
+        let is_signed_dec = signed && radix_hex.is_none();
+        if ir_ty == TY_I64 {
+            self.b.copy(TY_I64, u, val);
+        } else {
+            self.b.op(if is_signed_dec { OP_SEXT } else { OP_ZEXT }, TY_I64, ir_ty as u16, u, val, 0);
+        }
+        let is_neg = if is_signed_dec {
+            let neg_flag = self.tmp(TY_I8);
+            self.b.konst(TY_I8, neg_flag, 0);
+            let neg_blk = self.b.new_block();
+            let after_neg = self.b.new_block();
+            self.b.op(OP_JMP_SLT, TY_I64, 1, neg_blk.0, u, 0);
+            self.goto(after_neg);
+            self.b.place(neg_blk);
+            self.b.konst(TY_I8, neg_flag, 1);
+            self.b.op(OP_NEG, TY_I64, 0, u, u, 0);
+            self.goto(after_neg);
+            self.b.place(after_neg);
+            Some(neg_flag)
+        } else {
+            None
+        };
+
+        let p = self.tmp(TY_PTR);
+        self.b.copy(TY_I64, p, end_p);
+        if let Some(upper) = radix_hex {
+            let hex_off = self.cx.rodata(self.b.m, if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" });
+            let hex_tbl = self.tmp(TY_PTR);
+            self.b.global_addr(hex_tbl, true, hex_off);
+            let loop_blk = self.b.new_block();
+            self.goto(loop_blk);
+            self.b.place(loop_blk);
+            self.b.imm(OP_SUBI, TY_I64, p, p, 1);
+            let nib = self.tmp(TY_I64);
+            self.b.imm(OP_ANDI, TY_I64, nib, u, 15);
+            let hp = self.tmp(TY_PTR);
+            self.b.op(OP_PTRIDX, TY_I64, 0, hp, hex_tbl, nib);
+            let ch8 = self.tmp(TY_I8);
+            self.b.load(TY_I8, ch8, hp, 0);
+            self.b.store(TY_I8, p, ch8, 0);
+            self.b.imm(OP_LSHRI, TY_I64, u, u, 4);
+            self.b.op(OP_JMP_NE, TY_I64, 1, loop_blk.0, u, 0);
+        } else {
+            let pairs_off = self.cx.rodata(self.b.m, DEC_PAIRS);
+            let pairs_tbl = self.tmp(TY_PTR);
+            self.b.global_addr(pairs_tbl, true, pairs_off);
+            let hundred = self.konst(TY_I64, 100);
+            let loop_blk = self.b.new_block();
+            let tail_blk = self.b.new_block();
+            let one_blk = self.b.new_block();
+            let digits_done = self.b.new_block();
+
+            self.b.op(OP_JMP_ULT, TY_I64, 1, tail_blk.0, u, 100);
+            self.goto(loop_blk);
+
+            self.b.place(loop_blk);
+            let q = self.b.bin_new(OP_UDIV, TY_I64, u, hundred);
+            let q100 = self.b.bin_new(OP_MUL, TY_I64, q, hundred);
+            let rem = self.b.bin_new(OP_SUB, TY_I64, u, q100);
+            self.b.imm(OP_SUBI, TY_I64, p, p, 2);
+            let pp = self.tmp(TY_PTR);
+            self.b.op(OP_PTRIDX, TY_I64, 1, pp, pairs_tbl, rem);
+            let pair = self.tmp(TY_I16);
+            self.b.load(TY_I16, pair, pp, 0);
+            self.b.store(TY_I16, p, pair, 0);
+            self.b.copy(TY_I64, u, q);
+            self.b.op(OP_JMP_ULT, TY_I64, 1, tail_blk.0, u, 100);
+            self.goto(loop_blk);
+
+            self.b.place(tail_blk);
+            self.b.op(OP_JMP_ULT, TY_I64, 1, one_blk.0, u, 10);
+            self.b.imm(OP_SUBI, TY_I64, p, p, 2);
+            let tp = self.tmp(TY_PTR);
+            self.b.op(OP_PTRIDX, TY_I64, 1, tp, pairs_tbl, u);
+            let tpair = self.tmp(TY_I16);
+            self.b.load(TY_I16, tpair, tp, 0);
+            self.b.store(TY_I16, p, tpair, 0);
+            self.goto(digits_done);
+
+            self.b.place(one_blk);
+            self.b.imm(OP_SUBI, TY_I64, p, p, 1);
+            let ch = self.tmp(TY_I64);
+            self.b.imm(OP_ADDI, TY_I64, ch, u, b'0' as u32);
+            let ch8 = self.tmp(TY_I8);
+            self.b.op(OP_TRUNC, TY_I8, 0, ch8, ch, 0);
+            self.b.store(TY_I8, p, ch8, 0);
+            self.goto(digits_done);
+
+            self.b.place(digits_done);
+        }
+
+        if let Some(neg_flag) = is_neg {
+            let skip_minus = self.b.new_block();
+            self.b.jmp_z(neg_flag, skip_minus);
+            self.b.imm(OP_SUBI, TY_I64, p, p, 1);
+            let minus = self.konst(TY_I8, b'-' as u64);
+            self.b.store(TY_I8, p, minus, 0);
+            self.goto(skip_minus);
+            self.b.place(skip_minus);
+        }
+        p
+    }
+
+    /// Writes an integer directly into `dst` (zero function calls) and advances `dst`.
+    fn emit_direct_int(
+        &mut self,
+        dst: Slot,
+        int_buf_ptr: Slot,
+        val: Slot,
+        ir_ty: u8,
+        signed: bool,
+        radix_hex: Option<bool>,
+    ) {
+        let end_p = self.tmp(TY_PTR);
+        self.b.imm(OP_ADDI, TY_I64, end_p, int_buf_ptr, 24);
+        let p = self.emit_int_into_buf(end_p, val, ir_ty, signed, radix_hex);
+        let copy_blk = self.b.new_block();
+        self.goto(copy_blk);
+        self.b.place(copy_blk);
+        let ch8 = self.tmp(TY_I8);
+        self.b.load(TY_I8, ch8, p, 0);
+        self.b.store(TY_I8, dst, ch8, 0);
+        self.b.imm(OP_ADDI, TY_I64, p, p, 1);
+        self.b.imm(OP_ADDI, TY_I64, dst, dst, 1);
+        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, p, end_p, copy_blk);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -625,86 +1352,10 @@ impl Fx<'_, '_, '_> {
         ref_str_ty: u32,
         fmt_result_ty: u32,
     ) -> R<()> {
-        let u = self.tmp(TY_I64);
-        let is_signed_dec = signed && radix_hex.is_none();
-        if ir_ty == TY_I64 {
-            self.b.copy(TY_I64, u, val);
-        } else {
-            self.b.op(if is_signed_dec { OP_SEXT } else { OP_ZEXT }, TY_I64, ir_ty as u16, u, val, 0);
-        }
-        let is_neg = if is_signed_dec {
-            let neg_flag = self.tmp(TY_I8);
-            self.b.konst(TY_I8, neg_flag, 0);
-            let neg_blk = self.b.new_block();
-            let after_neg = self.b.new_block();
-            self.b.op(OP_JMP_SLT, TY_I64, 1, neg_blk.0, u, 0);
-            self.goto(after_neg);
-            self.b.place(neg_blk);
-            self.b.konst(TY_I8, neg_flag, 1);
-            self.b.op(OP_NEG, TY_I64, 0, u, u, 0);
-            self.goto(after_neg);
-            self.b.place(after_neg);
-            Some(neg_flag)
-        } else {
-            None
-        };
-
-        let pos = self.tmp(TY_I64);
-        self.b.konst(TY_I64, pos, 24);
-        let loop_blk = self.b.new_block();
-        if let Some(upper) = radix_hex {
-            let hex_off = self.cx.rodata(self.b.m, if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" });
-            let hex_tbl = self.tmp(TY_PTR);
-            self.b.global_addr(hex_tbl, true, hex_off);
-            self.goto(loop_blk);
-            self.b.place(loop_blk);
-            let nib = self.tmp(TY_I64);
-            self.b.imm(OP_ANDI, TY_I64, nib, u, 15);
-            let hp = self.tmp(TY_PTR);
-            self.b.op(OP_PTRIDX, TY_I64, 0, hp, hex_tbl, nib);
-            let ch8 = self.tmp(TY_I8);
-            self.b.load(TY_I8, ch8, hp, 0);
-            self.b.imm(OP_SUBI, TY_I64, pos, pos, 1);
-            let p = self.tmp(TY_PTR);
-            self.b.op(OP_PTRIDX, TY_I64, 0, p, int_buf_ptr, pos);
-            self.b.store(TY_I8, p, ch8, 0);
-            self.b.imm(OP_LSHRI, TY_I64, u, u, 4);
-            self.b.op(OP_JMP_NE, TY_I64, 1, loop_blk.0, u, 0);
-        } else {
-            let ten = self.konst(TY_I64, 10);
-            self.goto(loop_blk);
-            self.b.place(loop_blk);
-            let q = self.b.bin_new(OP_UDIV, TY_I64, u, ten);
-            let q10 = self.b.bin_new(OP_MUL, TY_I64, q, ten);
-            let rem = self.b.bin_new(OP_SUB, TY_I64, u, q10);
-            let ch = self.tmp(TY_I64);
-            self.b.imm(OP_ADDI, TY_I64, ch, rem, b'0' as u32);
-            let ch8 = self.tmp(TY_I8);
-            self.b.op(OP_TRUNC, TY_I8, 0, ch8, ch, 0);
-            self.b.imm(OP_SUBI, TY_I64, pos, pos, 1);
-            let p = self.tmp(TY_PTR);
-            self.b.op(OP_PTRIDX, TY_I64, 0, p, int_buf_ptr, pos);
-            self.b.store(TY_I8, p, ch8, 0);
-            self.b.copy(TY_I64, u, q);
-            self.b.op(OP_JMP_NE, TY_I64, 1, loop_blk.0, u, 0);
-        }
-
-        if let Some(neg_flag) = is_neg {
-            let skip_minus = self.b.new_block();
-            self.b.jmp_z(neg_flag, skip_minus);
-            self.b.imm(OP_SUBI, TY_I64, pos, pos, 1);
-            let minus = self.konst(TY_I8, b'-' as u64);
-            let p = self.tmp(TY_PTR);
-            self.b.op(OP_PTRIDX, TY_I64, 0, p, int_buf_ptr, pos);
-            self.b.store(TY_I8, p, minus, 0);
-            self.goto(skip_minus);
-            self.b.place(skip_minus);
-        }
-
-        let start = self.tmp(TY_PTR);
-        self.b.op(OP_PTRIDX, TY_I64, 0, start, int_buf_ptr, pos);
-        let c24 = self.konst(TY_I64, 24);
-        let len = self.b.bin_new(OP_SUB, TY_I64, c24, pos);
+        let end_p = self.tmp(TY_PTR);
+        self.b.imm(OP_ADDI, TY_I64, end_p, int_buf_ptr, 24);
+        let start = self.emit_int_into_buf(end_p, val, ir_ty, signed, radix_hex);
+        let len = self.b.bin_new(OP_SUB, TY_I64, end_p, start);
         let sv = self.fat_v(start, len);
         self.call_def(
             write_str_tr,
@@ -750,5 +1401,44 @@ mod tests {
         let mut alt = mk_ph(FmtTrait::LowerHex);
         alt.flags = 4; // `#`
         assert!(!placeholder_fast_ok(&alt, int_k), "alternate `#` flag must fall back to core::fmt");
+    }
+
+    #[test]
+    fn direct_fmt_lit_le_chunks_roundtrip_and_align_every_length_0_to_16() {
+        for len in 0..=16usize {
+            let src: Vec<u8> = (0..len).map(|i| b'a' + (i as u8)).collect();
+            let chunks = lit_le_chunks(&src);
+            let mut dst = vec![0u8; len];
+            for (off, ir_ty, val) in chunks {
+                let sz = 1usize << TY_LOG2[ir_ty as usize];
+                assert_eq!(off as usize % sz, 0, "ARM64 scaled store offset must be naturally aligned");
+                let bytes = val.to_le_bytes();
+                dst[off as usize..off as usize + sz].copy_from_slice(&bytes[..sz]);
+            }
+            assert_eq!(dst, src, "LE chunks must reconstruct exact literal bytes for len={len}");
+        }
+    }
+
+    #[test]
+    fn direct_fmt_placeholder_max_const_bytes_covers_worst_case_bounds() {
+        let cases = [
+            (FmtTrait::Display, FastArgKind::Bool { n_derefs: 0 }, Some(5)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I8, signed: false, n_derefs: 0 }, Some(3)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I8, signed: true, n_derefs: 0 }, Some(4)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I16, signed: false, n_derefs: 0 }, Some(5)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I16, signed: true, n_derefs: 0 }, Some(6)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I32, signed: false, n_derefs: 0 }, Some(10)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I32, signed: true, n_derefs: 0 }, Some(11)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I64, signed: false, n_derefs: 0 }, Some(20)),
+            (FmtTrait::Display, FastArgKind::Int { ir_ty: TY_I64, signed: true, n_derefs: 0 }, Some(20)),
+            (FmtTrait::LowerHex, FastArgKind::Int { ir_ty: TY_I8, signed: true, n_derefs: 0 }, Some(2)),
+            (FmtTrait::UpperHex, FastArgKind::Int { ir_ty: TY_I64, signed: false, n_derefs: 0 }, Some(16)),
+            (FmtTrait::Display, FastArgKind::Str { n_derefs: 1 }, None),
+            (FmtTrait::Display, FastArgKind::String { n_derefs: 0 }, None),
+            (FmtTrait::Display, FastArgKind::Char { n_derefs: 0 }, None),
+        ];
+        for (tr, kind, want) in cases {
+            assert_eq!(placeholder_max_const_bytes(&mk_ph(tr), kind), want);
+        }
     }
 }

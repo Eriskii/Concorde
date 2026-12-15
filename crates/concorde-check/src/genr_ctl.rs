@@ -31,7 +31,7 @@ impl Chk<'_> {
             }
             // `c"..."`: `&'static CStr`.
             lit::CSTR => {
-                let d = self.f.lookup("core::ffi::c_str::CStr");
+                let d = if self.lang.cstr != 0 { self.lang.cstr } else { self.f.lookup("core::ffi::c_str::CStr") };
                 if d == u32::MAX {
                     return self.unsupported(bi, "C string literal without core::ffi::CStr");
                 }
@@ -53,23 +53,38 @@ impl Chk<'_> {
 
     pub fn gen_block(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
+        let mut last_non_attr = None;
+        let mut last_stmt = None;
+        let mut n_stmt_expr = 0u32;
+        for c in b.children(n) {
+            let ck = b.kind[c as usize];
+            if ck != k::ATTR {
+                last_non_attr = Some(c);
+                if matches!(ck, k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI) {
+                    last_stmt = Some(c);
+                    if ck == k::STMT_EXPR {
+                        n_stmt_expr += 1;
+                    }
+                }
+            }
+        }
         // A plain block with a tail in an expected position (an argument, a field's value, an array element: rule
         // 781) coerces its tail to its type, which the position's coercion site decides first.
         let gn = self.g(bi, n);
+        let coro = Self::coro_block_flavor(b, n);
         if !self.tail_coerce[gn as usize]
             && b.fl(n) & k::F_TRY == 0
-            && Self::coro_block_flavor(b, n).is_none()
-            && b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+            && coro.is_none()
+            && last_non_attr.is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR)
             && self.in_expected_position(bi, n)
         {
             self.tail_coerce[gn as usize] = true;
             self.ref_expect.insert(gn, ());
         }
-        let mut t = self.ty[self.g(bi, n) as usize];
+        let mut t = self.ty[gn as usize];
         if b.fl(n) & (k::F_UNSAFE | k::F_CONST) != 0 && b.fl(n) & (k::F_BLOCK_LABEL | k::F_TRY) != 0 {
             self.unsupported(bi, "block form");
         }
-        let coro = Self::coro_block_flavor(b, n);
         if let Some(fl) = coro {
             // The node is the coroutine; `t` is the block's own value, its return type.
             t = self.gen_coro_block(bi, n, fl);
@@ -77,12 +92,7 @@ impl Chk<'_> {
         if b.fl(n) & k::F_TRY != 0 {
             t = self.gen_try_block(bi, n, t);
         }
-        let stmts: Vec<u32> = b
-            .kid_list(n)
-            .into_iter()
-            .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
-            .collect();
-        let tail = stmts.last().copied().filter(|&c| b.kind[c as usize] == k::STMT_EXPR);
+        let tail = last_stmt.filter(|&c| b.kind[c as usize] == k::STMT_EXPR);
         let labeled = b.fl(n) & k::F_BLOCK_LABEL != 0;
         match tail {
             Some(s) => {
@@ -165,15 +175,19 @@ impl Chk<'_> {
                     // The block's own `()` or `!` coerces to the return type (a `return` may have decided it), at
                     // its last statement.
                     // (A `let` counts by its initializer: `let _x: (String, !) = (.., return v);` diverges.)
-                    let last = stmts.iter().rev().find_map(|&s| {
-                        if b.kind[s as usize] != k::STMT_LET {
-                            return Some(b.kids(s)[0]);
-                        }
-                        let kids = b.kid_list(s);
-                        let pi = kids.iter().position(|&c| is_pat_kind(b.kind[c as usize]))?;
-                        let ii = pi + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize;
-                        (b.fl(s) & k::F_LET_INIT != 0).then(|| kids.get(ii).copied()).flatten()
-                    });
+                    let last = b
+                        .children(n)
+                        .filter(|&s| matches!(b.kind[s as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
+                        .filter_map(|s| {
+                            if b.kind[s as usize] != k::STMT_LET {
+                                return Some(b.kid_list(s)[0]);
+                            }
+                            let kids = b.kid_list(s);
+                            let pi = kids.iter().position(|&c| is_pat_kind(b.kind[c as usize]))?;
+                            let ii = pi + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize;
+                            (b.fl(s) & k::F_LET_INIT != 0).then(|| kids.get(ii).copied()).flatten()
+                        })
+                        .last();
                     match last {
                         Some(e) => {
                             let bv = self.fresh();
@@ -187,11 +201,13 @@ impl Chk<'_> {
             }
         }
         // Non-tail expression statements without `;` must be `()`.
-        for &s in &stmts {
-            if b.kind[s as usize] == k::STMT_EXPR && Some(s) != tail {
-                let e = b.kid_list(s)[0];
-                let et = self.ty[self.g(bi, e) as usize];
-                self.coerce_site(bi, self.g(bi, e), et, ty::UNIT);
+        if n_stmt_expr > u32::from(tail.is_some()) {
+            for s in b.children(n) {
+                if b.kind[s as usize] == k::STMT_EXPR && Some(s) != tail {
+                    let e = b.kid_list(s)[0];
+                    let et = self.ty[self.g(bi, e) as usize];
+                    self.coerce_site(bi, self.g(bi, e), et, ty::UNIT);
+                }
             }
         }
     }
@@ -200,10 +216,12 @@ impl Chk<'_> {
     /// `r: Try<Output = v>`; a `?` inside returns its residual into `r` (`try_target_of`).
     fn gen_try_block(&mut self, bi: usize, _n: u32, r: u32) -> u32 {
         let v = self.fresh();
-        let tr = self.f.lookup("core::ops::try_trait::Try");
+        let tr = if self.lang.try_ != 0 { self.lang.try_ } else { self.f.lookup("core::ops::try_trait::Try") };
         let l = self.s.tcx.intern_list(&[r]);
         self.push(pk::OBLIG, bi, NONE, tr, l, 0);
-        let alias = self.mk_alias(self.f.lookup("core::ops::try_trait::Try::Output"), &[r]);
+        let out_item =
+            if self.lang.try_output != 0 { self.lang.try_output } else { self.f.lookup("core::ops::try_trait::Try::Output") };
+        let alias = self.mk_alias(out_item, &[r]);
         self.push_proj(bi, alias, v);
         v
     }

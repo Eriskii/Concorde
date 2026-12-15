@@ -244,8 +244,8 @@ impl Chk<'_> {
         let e = self.ent(st);
         let found = match e[0] {
             tk::TUPLE if v == u64::MAX => index(self, None, f).map(|fi| (0, fi)),
-            tk::ADT => match self.f.variants.get(&e[1]).cloned() {
-                Some(vs) if v != u64::MAX => index(self, Some(&vs), v as u32)
+            tk::ADT => match self.f.variants.get(&e[1]) {
+                Some(vs) if v != u64::MAX => index(self, Some(vs), v as u32)
                     .and_then(|vi| Some((vi, index(self, self.f.fields.get(vs.get(vi as usize)?), f)?))),
                 None if v == u64::MAX => index(self, self.f.fields.get(&e[1]), f).map(|fi| (0, fi)),
                 _ => None,

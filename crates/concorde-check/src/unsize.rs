@@ -212,7 +212,7 @@ impl Chk<'_> {
     /// `Unsize` selection registers it, so the impl decides the variables (`impl Foo for [u8; 2]`).
     pub fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
         if self.kind(from) == tk::CLOSURE {
-            let tr = self.f.lookup("core::marker::Unsize");
+            let tr = if self.lang.unsize != 0 { self.lang.unsize } else { self.f.lookup("core::marker::Unsize") };
             let st = if tr != u32::MAX {
                 self.use_eval = true;
                 let st = self.solve_trait(bi, tr, &[from, to], true);

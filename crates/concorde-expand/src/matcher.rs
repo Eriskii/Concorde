@@ -53,6 +53,7 @@ fn fail(status: u32) -> MatchOut {
     MatchOut { status, head: LOG_NIL }
 }
 
+#[inline]
 fn push_log(s: &mut MatchScratch, prev: u32, tag: u32, id: u32, lo: u32, hi: u32) -> Option<u32> {
     if s.log.len() >= s.caps.log {
         return None;
@@ -121,6 +122,7 @@ fn closure(prog: &Program, s: &mut MatchScratch, base: u32, pc: u32, link: u32, 
 }
 
 /// `def` holds the macro's definition (a literal of the matcher is compared with its token there); `t` the arguments.
+#[inline]
 fn token_matches(prog: &Program, i: &Ins, t: &Toks, def: &Toks, src: &Source, pos: usize, g: usize) -> bool {
     let k = t.kind[pos];
     match op(i) {
@@ -192,6 +194,66 @@ pub fn match_arm_in(
             pos += 1;
         }
         let at_end = pos == hi;
+        // Fast path for the ~85-90% of matcher steps with a single active thread: skips `s.nxt` clear/swap,
+        // `s.stamp` writes, unnecessary `s.epoch` increments, and non-punct `glue_len` calls.
+        if s.cur.len() == 1 {
+            let (pc, link) = s.cur[0];
+            let i = prog.code[pc as usize];
+            let opc = op(&i);
+            if at_end {
+                return match opc {
+                    M_END => MatchOut { status: MS_OK, head: link },
+                    M_FRAG | M_TOKI | M_TOKL | M_TOKLT | M_TOKP | M_OPEN | M_CLOSE => fail(MS_FAIL),
+                    _ => fail(MS_BAD_PROGRAM),
+                };
+            }
+            let (next_pc, next_link, next_pos) = match opc {
+                M_END => return fail(MS_FAIL),
+                M_FRAG => {
+                    if !frag::may_begin(i[2], &rec, pos) {
+                        return fail(MS_FAIL);
+                    }
+                    let e = frag::recognize(i[2], &rec, pos);
+                    if e == NONE {
+                        return fail(MS_FAIL);
+                    }
+                    let Some(l) = push_log(s, link, EV_FRAG, i[1], pos as u32, e) else {
+                        return fail(MS_OVER_LOG);
+                    };
+                    (pc + 1, l, e as usize)
+                }
+                M_TOKI | M_TOKL | M_TOKLT | M_TOKP | M_OPEN | M_CLOSE => {
+                    let g = if opc == M_TOKP || (opc == M_TOKL && t.kind[pos] == kind::PUNCT) {
+                        glue_len(&rec.v, pos, hi)
+                    } else {
+                        1
+                    };
+                    if !token_matches(prog, &i, t, def, src, pos, g) {
+                        return fail(MS_FAIL);
+                    }
+                    (pc + 1, link, pos + g)
+                }
+                _ => return fail(MS_BAD_PROGRAM),
+            };
+            let ix = next_pc.wrapping_sub(base) as usize;
+            if ix >= ARM_MAX_PC {
+                return fail(MS_BAD_PROGRAM);
+            }
+            if !matches!(op(&prog.code[next_pc as usize]), M_JMP | M_SPLIT | M_ITER) {
+                // `s.cur` already holds 1 thread (`s.caps.threads >= 1`); every future `closure` call bumps `s.epoch`
+                // first, so updating `s.cur[0]` directly without touching `s.stamp` is equivalent.
+                s.cur[0] = (next_pc, next_link);
+            } else {
+                s.cur.clear();
+                s.epoch += 1;
+                let st = closure(prog, s, base, next_pc, next_link, true);
+                if st != MS_OK {
+                    return fail(st);
+                }
+            }
+            pos = next_pos;
+            continue;
+        }
         let g = if at_end { 0 } else { glue_len(&rec.v, pos, hi) };
         s.nxt.clear();
         s.epoch += 1;

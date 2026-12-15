@@ -69,14 +69,14 @@ fn builtin_ctxs(id: u32) -> u32 {
 enum CallPlan {
     Rules(Planned),
     /// A builtin's plan, and whether it failed (its effects up to the failure are applied all the same).
-    Builtin(Box<BuiltinPlan>, Result<(), String>),
+    Builtin(BuiltinPlan, Result<(), String>),
 }
 
 /// An output placed at the end of the token buffer, to be written by `flush`: its first token and what it is (a
 /// rule plan or a builtin plan with its resolved texts and `(old_base, new_base)` context rebase applied in parallel).
 pub(super) enum Placed {
     Rules(PlanOut, u32, u32),
-    Builtin(Box<BuiltinPlan>, Vec<(u32, u32)>, u32, u32),
+    Builtin(BuiltinPlan, Vec<(u32, u32)>, u32, u32),
 }
 
 /// What a macro node of a round is: dead or expanded already, a call whose macro is not defined yet, or a call.
@@ -94,7 +94,7 @@ const PAR_PER_BLOCK: usize = 16;
 
 impl Expander {
     /// Macro node `node` of a round (read-only: the round's nodes are resolved on the pool).
-    fn found(&self, node: u32) -> Found {
+    fn found(&self, node: u32, memo: &mut super::scope::ResolveCtxMemo) -> Found {
         if self.dead[node as usize] != 0 || self.exp_of.contains_key(&node) {
             return Found::Skip;
         }
@@ -116,7 +116,7 @@ impl Expander {
                 return Found::Later;
             }
         }
-        let Some(m) = self.resolve_call(node) else { return Found::Later };
+        let Some(m) = self.resolve_call_memo(node, memo) else { return Found::Later };
         if held && self.pm_is(m) {
             return Found::Later;
         }
@@ -155,8 +155,9 @@ impl Expander {
         self.prescan_uses();
         let mut calls: Vec<BodyCall> = vec![];
         if nodes.len() < 4 * RESOLVE_BLOCK {
+            let mut memo = super::scope::ResolveCtxMemo::default();
             for node in nodes {
-                match self.found(node) {
+                match self.found(node, &mut memo) {
                     Found::Skip => {}
                     Found::Later => self.body_pending.push(node),
                     Found::Call(c) => calls.push(c),
@@ -171,8 +172,9 @@ impl Expander {
             self.par_each(n_blocks, n_blocks * PAR_PER_BLOCK, |b| {
                 let lo_i = b * RESOLVE_BLOCK;
                 let hi_i = (lo_i + RESOLVE_BLOCK).min(n);
+                let mut memo = super::scope::ResolveCtxMemo::default();
                 for idx in lo_i..hi_i {
-                    let f = self.found(nodes[idx]);
+                    let f = self.found(nodes[idx], &mut memo);
                     // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `found`.
                     unsafe { slot_ptr.write(idx, f) };
                 }
@@ -475,7 +477,7 @@ impl Expander {
                 for k in lo_k..hi_k {
                     let i = built[k];
                     let c = &calls[i];
-                    let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                    let mut p = BuiltinPlan::new(bases[i]);
                     let r = builtins::plan_builtin(self, c.m, self.macros[c.m as usize].builtin, &c.call, &mut p);
                     // SAFETY: block `b` exclusively owns `lo_k..hi_k` in `built_plans`.
                     unsafe { slot_ptr.write(k, Some(CallPlan::Builtin(p, r))) };
@@ -519,7 +521,7 @@ impl Expander {
                 let (_, m, call) = calls[i];
                 let id = self.macros[m as usize].builtin;
                 if !builtins::is_item(id) {
-                    let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                    let mut p = BuiltinPlan::new(bases[i]);
                     let r = builtins::plan_builtin(self, m, id, &call, &mut p);
                     // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `plans`.
                     unsafe { slot_ptr.write(i, Some(CallPlan::Builtin(p, r))) };

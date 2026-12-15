@@ -5,6 +5,7 @@
 //! positions) goes back over the pipe while a macro runs.
 
 mod bridge;
+mod lex;
 mod methods;
 mod print;
 mod state;

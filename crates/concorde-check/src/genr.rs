@@ -191,18 +191,18 @@ impl Chk<'_> {
 
     pub fn gen_node(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let g = self.g(bi, n);
-        let t = self.ty[g as usize];
         let kd = b.kind[n as usize];
-        let kids = b.kid_list(n);
-        let tk_ = |s: &Self, c: u32| s.ty[(s.bi[bi].base + c) as usize];
         if is_pat_kind(kd) {
             return self.gen_pat(bi, n);
         }
+        let g = self.g(bi, n);
+        let t = self.ty[g as usize];
+        let tk_ = |s: &Self, c: u32| s.ty[(s.bi[bi].base + c) as usize];
         match kd {
             k::E_LIT => self.gen_lit(bi, n),
             // `x.use` (ergonomic_clones): the operand's type (a copy, a clone or the value moved).
             k::E_PAREN | k::E_USE => {
+                let kids = b.kid_list(n);
                 let c = tk_(self, kids[0]);
                 // `type_ascribe!(e, T)`: `e` has type `T` (rustc's `check_expr_with_hint` and `demand_eqtype`).
                 if kd == k::E_PAREN
@@ -229,22 +229,39 @@ impl Chk<'_> {
                 // `(&[T], &[U], &[T])`, `(argc, argv.cast())` against `(isize, *const *const c_char)`), as in rustc's
                 // `check_expr_tuple`; one that may coerce (a pointer, a fn item, a box) waits for that type in the
                 // first phase, others unify at once (`fire_coerce`). Literals unify at once.
+                let kids = b.kid_list(n);
                 let expected = self.in_expected_position(bi, n);
-                let mut es = vec![];
-                for &c in &kids {
-                    let ct = tk_(self, c);
-                    if expected && b.kind[c as usize] != k::E_LIT {
-                        let e = self.fresh();
-                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
-                        es.push(e);
-                    } else {
-                        es.push(ct);
+                let tt = if kids.len() <= 8 {
+                    let mut es = [0u32; 8];
+                    for (idx, &c) in kids.iter().enumerate() {
+                        let ct = tk_(self, c);
+                        es[idx] = if expected && b.kind[c as usize] != k::E_LIT {
+                            let e = self.fresh();
+                            self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
+                            e
+                        } else {
+                            ct
+                        };
                     }
-                }
-                let tt = self.tuple(&es);
+                    self.tuple(&es[..kids.len()])
+                } else {
+                    let mut es = Vec::with_capacity(kids.len());
+                    for &c in &kids {
+                        let ct = tk_(self, c);
+                        if expected && b.kind[c as usize] != k::E_LIT {
+                            let e = self.fresh();
+                            self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
+                            es.push(e);
+                        } else {
+                            es.push(ct);
+                        }
+                    }
+                    self.tuple(&es)
+                };
                 self.unify(t, tt)
             }
             k::E_ARRAY => {
+                let kids = b.kid_list(n);
                 let e = self.fresh();
                 // Elements wait for an expected element type (`let a: [&dyn T; 2] = [&x, &y]`) before the first one
                 // fixes the element type by unification. Without an expectation (`let a = ["ab", "c"];`) nothing will
@@ -263,6 +280,7 @@ impl Chk<'_> {
                 // The element is a coercion site to the element type, which waits for an expected one like an array
                 // element's (rustc's `check_expr_repeat` coerces it to the expectation: `[r; 2]` against `[&dyn Foo;
                 // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
+                let kids = b.kid_list(n);
                 let ct = tk_(self, kids[0]);
                 let e = self.fresh();
                 self.push(pk::COERCE, bi, self.g(bi, kids[0]), ct, e, cm::EXPECT);
@@ -278,6 +296,7 @@ impl Chk<'_> {
                 self.unify(lt, Self::usize_ty());
             }
             k::E_REF => {
+                let kids = b.kid_list(n);
                 let c = tk_(self, kids[0]);
                 if b.fl(n) & k::F_REF_RAW == 0 {
                     self.ref_operand_expects(bi, kids[0]);
@@ -313,12 +332,14 @@ impl Chk<'_> {
                 }
                 match kd {
                     k::E_WHILE => {
+                        let kids = b.kid_list(n);
                         let c = kids[kids.len() - 2];
                         let ct = tk_(self, c);
                         self.unify(ct, ty::BOOL);
                     }
                     k::E_FOR => self.gen_for(bi, n),
                     k::E_ASSIGN => {
+                        let kids = b.kid_list(n);
                         let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
                         self.coerce_site(bi, self.g(bi, kids[1]), r, l);
                         // rustc checks the place first: a value that may coerce waits for the place's type
@@ -330,6 +351,7 @@ impl Chk<'_> {
                 }
             }
             k::E_LET => {
+                let kids = b.kid_list(n);
                 self.unify(t, ty::BOOL);
                 let st = tk_(self, kids[1]);
                 self.unify(self.pexp[self.g(bi, kids[0]) as usize], st);
@@ -349,6 +371,7 @@ impl Chk<'_> {
             k::E_BINARY => {
                 let op = b.fl(n) & k::F_OP_MASK;
                 if op >= k::B_AND {
+                    let kids = b.kid_list(n);
                     let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
                     self.unify(l, ty::BOOL);
                     self.unify(r, ty::BOOL);
@@ -358,7 +381,9 @@ impl Chk<'_> {
                 }
             }
             k::E_CAST => {
-                let target = b.kid_list(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
+                let target = b
+                    .children(n)
+                    .find(|&c| b.kind[c as usize] != k::ATTR && (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
                 if let Some(tc) = target {
                     let tt = self.lower_ty(bi, tc);
                     self.unify(t, tt);
@@ -383,6 +408,7 @@ impl Chk<'_> {
                     let tt = self.adt(d, &[]);
                     self.unify(t, tt);
                 } else {
+                    let kids = b.kid_list(n);
                     let e = self.fresh();
                     for &c in &kids {
                         let ct = tk_(self, c);

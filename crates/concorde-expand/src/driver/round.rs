@@ -96,10 +96,11 @@ impl Expander {
         self.par_each(n_blocks, n / 16, |b| {
             let lo = b * BLOCK;
             let hi = (lo + BLOCK).min(n);
+            let mut memo = super::scope::ResolveCtxMemo::default();
             for i in lo..hi {
                 let node = calls[i];
                 if take(node) {
-                    let r = self.resolve_call(node);
+                    let r = self.resolve_call_memo(node, &mut memo);
                     // SAFETY: block `b` exclusively owns `lo..hi` in `out`.
                     unsafe { slot_ptr.write(i, r) };
                 }
@@ -350,6 +351,7 @@ impl Expander {
             self.par_each(n_blocks, n_calls / 4, |b| {
                 let lo = b * PREP_BLOCK;
                 let hi = (lo + PREP_BLOCK).min(n_calls);
+                let mut memo = super::scope::ResolveCtxMemo::default();
                 for idx in lo..hi {
                     let node = calls[idx];
                     if self.dead[node as usize] != 0 {
@@ -365,7 +367,7 @@ impl Expander {
                         }
                     }
                     if no_attrs && !self.pm_in_held(node, &pre_held) {
-                        let m = self.resolve_call(node);
+                        let m = self.resolve_call_memo(node, &mut memo);
                         // SAFETY: block `b` exclusively owns `lo..hi` and `pre_resolved.len() == n_calls`.
                         unsafe { res_ptr.write(idx, m) };
                     }

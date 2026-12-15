@@ -37,19 +37,27 @@ impl Chk<'_> {
             self.stats.mismatches += 1;
             self.type_err(bi, ek::ARGS, g, args.len() as u32, ins.len() as u32);
         }
+        if args.is_empty() {
+            let t = self.ty[g as usize];
+            self.unify(t, out);
+            return;
+        }
         // A call in an expected position (an argument, a field's value, ..: rule 782) whose input `?T` is in its output:
         // rustc coerces the argument to the input its expected output gives (`gid(Some(gbox(d)))` against
         // `Option<Box<dyn Tr>>`: `Some`'s argument to `Box<dyn Tr>`). Where the expected type is known already, rule
         // 720 gives the targets; rule 782 makes the arguments wait for an expected type that comes later.
         let expected = self.in_expected_position(bi, g - base);
         // Each argument coerces to its expected input where the call has an expectation (rule 720).
-        let (targets, rvalue) = self.arg_targets(bi, g, ins, out);
-        let ins = &targets[..];
+        let opt_targets = self.arg_targets_opt(bi, g, ins, out);
+        let (ins, rvalue): (&[u32], &[Option<u32>]) = match &opt_targets {
+            Some((t, r)) => (t.as_slice(), r.as_slice()),
+            None => (ins, &[]),
+        };
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
             let at = self.ty[ga as usize];
             if let Some(&inp) = ins.get(j) {
-                if let Some(e) = rvalue[j] {
+                if let Some(Some(e)) = rvalue.get(j).copied() {
                     self.expect_at.insert(ga, (e, true));
                 }
                 self.coerce_site(bi, ga, at, inp);
@@ -59,23 +67,27 @@ impl Chk<'_> {
                 // for its expected output to decide `?T` (rule 782, as an expected type known now does: rule 720).
                 // Not with `?T` in another input, which rustc checks in order: std's `Box::into_raw(mem::replace(&mut
                 // self.0, Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.
-                let to_out = self.pointee_is_output(inp, out);
-                let c = if self.shared_pointee(ins, j) {
-                    if to_out { cm::POINTEE_SHARED_OUT } else { cm::SHARED_POINTEE }
-                } else if to_out {
-                    if expected {
+                if self.s.tcx.arg_flags(inp) & concorde_ty::consts::tf::HAS_INFER != 0 {
+                    let to_out = self.pointee_is_output(inp, out);
+                    let c = if self.shared_pointee(ins, j) {
+                        if to_out { cm::POINTEE_SHARED_OUT } else { cm::SHARED_POINTEE }
+                    } else if to_out {
+                        if expected {
+                            self.ref_expect.insert(g, ());
+                        }
+                        cm::POINTEE_OUT
+                    } else if self.decided_earlier(ins, j) {
+                        cm::DECIDED_EARLIER
+                    } else if expected && self.input_in_output(inp, out) {
                         self.ref_expect.insert(g, ());
+                        cm::ARG_EXPECTED
+                    } else {
+                        cm::PLAIN
+                    };
+                    if c != cm::PLAIN {
+                        self.pend.last_mut().unwrap().c = c;
                     }
-                    cm::POINTEE_OUT
-                } else if self.decided_earlier(ins, j) {
-                    cm::DECIDED_EARLIER
-                } else if expected && self.input_in_output(inp, out) {
-                    self.ref_expect.insert(g, ());
-                    cm::ARG_EXPECTED
-                } else {
-                    cm::PLAIN
-                };
-                self.pend.last_mut().unwrap().c = c;
+                }
             }
         }
         let t = self.ty[g as usize];
@@ -132,7 +144,18 @@ impl Chk<'_> {
         let e = self.ent(h);
         match e[0] {
             tk::FN_DEF => {
-                let fargs = self.list(e[2]);
+                let mut fargs_stack = [0u32; 8];
+                let fargs_heap: Vec<u32>;
+                let fargs: &[u32] = {
+                    let s = self.list_ref(e[2]);
+                    if s.len() <= 8 {
+                        fargs_stack[..s.len()].copy_from_slice(s);
+                        &fargs_stack[..s.len()]
+                    } else {
+                        fargs_heap = s.to_vec();
+                        &fargs_heap
+                    }
+                };
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
                 // A delegated fn's call of a callee that takes `self`, with a target: the target's tail is the
                 // receiver, adjusted toward the callee alone (`prep/deleg.rs`).
@@ -195,7 +218,7 @@ impl Chk<'_> {
                         }
                     }
                 }
-                let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
+                let sig = if ctor { self.ctor_sig(bi, e[1], fargs) } else { self.inst_sig(bi, e[1], fargs) };
                 let Some((ins, out)) = sig else { return Fire::Done };
                 let variadic = !ctor && self.is_variadic(e[1]);
                 if let Some(p) = pick {
@@ -225,7 +248,12 @@ impl Chk<'_> {
                 let hdr = if variadic { hdr | concorde_ty::consts::fnh::VARIADIC } else { hdr };
                 // `#[rustc_legacy_const_generics(1)]` (`vshrn_n_u16(a, 4)`): the arguments at those positions are the
                 // fn's const generic arguments, typed as its const parameters (the lowering evaluates them).
-                let legacy = if ctor { None } else { self.f.legacy_const.get(&e[1]).cloned() };
+                let facts = self.f;
+                let legacy: Option<&[u32]> = if ctor || facts.legacy_const.is_empty() {
+                    None
+                } else {
+                    facts.legacy_const.get(&e[1]).map(Vec::as_slice)
+                };
                 let kept: Vec<u32>;
                 let args = match legacy {
                     // (Only in that form: `foo::<{ 1 + 1 }>(a, b)` passes the inputs alone.)
@@ -285,15 +313,38 @@ impl Chk<'_> {
                 Fire::Done
             }
             tk::FN_PTR => {
-                let l = self.list(e[1]);
-                let (ins, out) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
-                self.call_args(bi, g, args, &ins, out, l[0]);
+                let mut l_stack = [0u32; 10];
+                let l_heap: Vec<u32>;
+                let l: &[u32] = {
+                    let s = self.list_ref(e[1]);
+                    if s.len() <= 10 {
+                        l_stack[..s.len()].copy_from_slice(s);
+                        &l_stack[..s.len()]
+                    } else {
+                        l_heap = s.to_vec();
+                        &l_heap
+                    }
+                };
+                self.call_args(bi, g, args, &l[1..l.len() - 1], l[l.len() - 1], l[0]);
                 Fire::Done
             }
             tk::CLOSURE => {
-                let a = self.list(e[2]);
-                let sig = a[a.len() - 2];
-                let sl = self.list(self.ent(sig)[1]);
+                let sig = {
+                    let a = self.list_ref(e[2]);
+                    a[a.len() - 2]
+                };
+                let mut sl_stack = [0u32; 10];
+                let sl_heap: Vec<u32>;
+                let sl: &[u32] = {
+                    let s = self.list_ref(self.ent(sig)[1]);
+                    if s.len() <= 10 {
+                        sl_stack[..s.len()].copy_from_slice(s);
+                        &sl_stack[..s.len()]
+                    } else {
+                        sl_heap = s.to_vec();
+                        &sl_heap
+                    }
+                };
                 self.call_args(bi, g, args, &sl[1..sl.len() - 1], sl[sl.len() - 1], 0);
                 Fire::Done
             }
@@ -326,9 +377,20 @@ impl Chk<'_> {
                 Some(l[1..l.len() - 1].to_vec())
             }
             tk::FN_DEF => {
-                let fargs = self.list(e[2]);
+                let mut fargs_stack = [0u32; 8];
+                let fargs_heap: Vec<u32>;
+                let fargs: &[u32] = {
+                    let s = self.list_ref(e[2]);
+                    if s.len() <= 8 {
+                        fargs_stack[..s.len()].copy_from_slice(s);
+                        &fargs_stack[..s.len()]
+                    } else {
+                        fargs_heap = s.to_vec();
+                        &fargs_heap
+                    }
+                };
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
+                let sig = if ctor { self.ctor_sig(bi, e[1], fargs) } else { self.inst_sig(bi, e[1], fargs) };
                 sig.map(|(ins, _)| ins)
             }
             tk::CLOSURE => {

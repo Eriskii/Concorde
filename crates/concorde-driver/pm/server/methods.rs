@@ -5,7 +5,7 @@ use super::state::{Diag, Server};
 use super::stream::{get_stream, put_sp, put_stream};
 use super::tokens::*;
 use super::wire::{R, W};
-use super::{bridge, print};
+use super::{bridge, lex, print};
 
 /// Whether `s` is a plain ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`): guaranteed to lex as a single non-raw
 /// `Ident` token without Unicode normalization or a pipe round-trip to the compiler.
@@ -22,38 +22,6 @@ fn is_ascii_ident(s: &str) -> bool {
     while i < b.len() {
         let c = b[i];
         if !((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_') {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Whether `s` is empty or ASCII whitespace only (` `, `\t`, `\n`, `\x0b`, `\x0c`, `\r`).
-fn is_ascii_ws(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c != b' ' && (c < 9 || c > 13) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Whether `s` is a plain unsuffixed ASCII decimal integer literal (`-?[0-9][0-9_]*`).
-fn is_ascii_dec_int(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = if !b.is_empty() && b[0] == b'-' { 1 } else { 0 };
-    if i >= b.len() || b[i] < b'0' || b[i] > b'9' {
-        return false;
-    }
-    i += 1;
-    while i < b.len() {
-        let c = b[i];
-        if !((c >= b'0' && c <= b'9') || c == b'_') {
             return false;
         }
         i += 1;
@@ -135,10 +103,10 @@ impl Server<'_> {
             // literal_from_str
             3 => {
                 let s = r.str();
-                if is_ascii_dec_int(s) {
+                if let Some((kind, hashes, sym, suffix)) = lex::lex_literal(s) {
                     w.u8(0);
                     let cs = self.call_site;
-                    self.put_lit(w, lit::INTEGER, 0, s, None, cs);
+                    self.put_lit(w, kind, hashes, sym, suffix, cs);
                 } else {
                     self.begin_ask(1).str(s);
                     let b = self.send_ask();
@@ -195,18 +163,12 @@ impl Server<'_> {
             // ts_from_str
             9 => {
                 let s = r.str();
-                if is_ascii_ws(s) {
+                let cs = self.call_site;
+                if let Some(ts) = lex::lex_stream(s, cs) {
                     w.u8(0);
-                    let h = self.ts(empty());
-                    w.u32(h);
-                } else if is_ascii_ident(s) {
-                    w.u8(0);
-                    let cs = self.call_site;
-                    let ts = std::rc::Rc::new(vec![Tree::Token(Tok::Ident { sym: Txt::new(s), raw: false }, ALONE, cs)]);
                     let h = self.ts(ts);
                     w.u32(h);
                 } else {
-                    let cs = self.call_site;
                     let q = self.begin_ask(0);
                     q.str(s);
                     put_sp(q, cs);

@@ -49,6 +49,13 @@ pub struct Lang {
     pub sized: u32,
     /// `core::pin::Pin` (pin_ergonomics' `&pin` types, coercions and receivers).
     pub pin: u32,
+    pub index_output: u32,
+    pub neg_output: u32,
+    pub not_output: u32,
+    pub try_output: u32,
+    pub coerce_shared: u32,
+    pub unsize: u32,
+    pub cstr: u32,
     /// Precomputed per-crate feature bitflags (`cf::*`), avoiding per-body linear scans of `Facts::crate_features`.
     pub crate_flags: Vec<u8>,
     /// ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), computed once per run.
@@ -171,6 +178,13 @@ impl Lang {
             boxed: l("alloc::boxed::Box"),
             sized: l("core::marker::Sized"),
             pin: l("core::pin::Pin"),
+            index_output: item("core::ops::index::Index", "Output"),
+            neg_output: item("core::ops::arith::Neg", "Output"),
+            not_output: item("core::ops::bit::Not", "Output"),
+            try_output: item("core::ops::try_trait::Try", "Output"),
+            coerce_shared: l("core::marker::CoerceShared"),
+            unsize: l("core::marker::Unsize"),
+            cstr: l("core::ffi::c_str::CStr"),
             crate_flags,
             coerce_adts: std::sync::OnceLock::new(),
         }
@@ -313,6 +327,7 @@ pub(crate) struct ChkTmp {
     pub(crate) cc_kids: Vec<u32>,
     pub(crate) cc_map: FxMap<u32, (u32, u32)>,
     pub(crate) cc_memo: FxMap<u32, u32>,
+    pub(crate) probe_ustate: concorde_ty::solve_cpu::unify::UState,
 }
 
 /// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating

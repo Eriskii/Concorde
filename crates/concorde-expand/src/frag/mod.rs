@@ -22,48 +22,61 @@ pub struct Rec<'a> {
     pub end: usize,
 }
 
+#[inline]
 pub(crate) fn reserved(s: u32) -> bool {
     s < UNDERSCORE
 }
 
 impl Rec<'_> {
+    #[inline]
     pub fn k(&self, i: usize) -> u8 {
         if i < self.end { self.v.kind[i] } else { 255 }
     }
+    #[inline]
     pub fn kw(&self, i: usize, s: u32) -> bool {
         i < self.end && self.v.kind[i] == kind::IDENT && self.v.aux[i] == s && self.v.flags[i] & F_RAW == 0
     }
+    #[inline]
     pub fn ident(&self, i: usize) -> bool {
         self.k(i) == kind::IDENT
     }
     /// A raw identifier (`r#struct`): never a keyword.
+    #[inline]
     pub fn raw(&self, i: usize) -> bool {
         self.ident(i) && self.v.flags[i] & F_RAW != 0
     }
+    #[inline]
     pub fn p(&self, i: usize, c: u8) -> bool {
         i < self.end && self.v.kind[i] == kind::PUNCT && self.v.aux[i] == c as u32
     }
+    #[inline]
     pub fn joint(&self, i: usize) -> bool {
         i < self.end && self.v.flags[i] & F_JOINT != 0
     }
     /// Two punctuation tokens `a b` written without a space.
+    #[inline]
     pub fn p2(&self, i: usize, a: u8, b: u8) -> bool {
         self.p(i, a) && self.joint(i) && self.p(i + 1, b)
     }
+    #[inline]
     pub fn open(&self, i: usize) -> bool {
         kind::is_open(self.k(i))
     }
+    #[inline]
     pub fn ge(&self, i: usize) -> usize {
         group_end(&self.v, i, self.end)
     }
     /// Index after the group opened at `i`, or `NONE` if it does not close.
+    #[inline]
     pub fn after_group(&self, i: usize) -> u32 {
         let c = self.ge(i);
         if c >= self.end { NONE } else { c as u32 + 1 }
     }
+    #[inline]
     pub fn lit(&self, i: usize) -> bool {
         kind::is_lit(self.k(i))
     }
+    #[inline]
     pub fn lifetime(&self, i: usize) -> bool {
         self.k(i) == kind::LIFETIME
     }

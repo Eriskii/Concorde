@@ -384,7 +384,8 @@ impl Chk<'_> {
                     self.unify(pt, at);
                     a
                 };
-                let fields = self.f.fields.get(&d).cloned().unwrap_or_default();
+                let facts = self.f;
+                let fields: &[u32] = facts.fields.get(&d).map_or(&[], Vec::as_slice);
                 let ftys: Vec<u32> = fields
                     .iter()
                     .map(|&f| {
@@ -400,7 +401,7 @@ impl Chk<'_> {
                         if b.kind[c as usize] != k::PAT_FIELD {
                             continue;
                         }
-                        let Some(fi) = b.field_pos(c, &fields, |f| self.w.defs[f as usize].name) else {
+                        let Some(fi) = b.field_pos(c, fields, |f| self.w.defs[f as usize].name) else {
                             self.unsupported(bi, "pattern field");
                             continue;
                         };

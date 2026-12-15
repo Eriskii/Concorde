@@ -2006,11 +2006,11 @@ fn reg_cache_random_flags_gpu_matches_cpu_twin() {
     let n_ops = m.n_ops;
     for op in &mut m.ops.as_mut_slice()[..n_ops] {
         let r = next_u64();
-        let ca = ((r & 7) as u16) << FLAG_CA_SHIFT;
-        let cb = (((r >> 3) & 7) as u16) << FLAG_CB_SHIFT;
-        let fd = (((r >> 6) & 7) as u16) << FLAG_FD_SHIFT;
-        let reg_only = if (r >> 9) & 1 != 0 { FLAG_REG_ONLY_D } else { 0 };
-        let dead_d = if (r >> 10) & 1 != 0 { FLAG_DEAD_D } else { 0 };
+        let ca = pack_ca((r & 15) as u16);
+        let cb = pack_cb(((r >> 4) & 15) as u16);
+        let fd = pack_fd(((r >> 8) & 15) as u16);
+        let reg_only = if (r >> 12) & 1 != 0 { FLAG_REG_ONLY_D } else { 0 };
+        let dead_d = if (r >> 13) & 1 != 0 { FLAG_DEAD_D } else { 0 };
         op.flags = (op.flags & 7) | ca | cb | fd | reg_only | dead_d;
     }
     m.bound_words = m.ops().iter().map(|op| op_bound(op) as u64).sum();
@@ -3648,4 +3648,370 @@ fn br_ovf_scalar_adds_subs_execute_and_match_cpu_twin() {
     assert!(codesign_ok(&cp), "br_ovf_strip: codesign");
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "br_ovf_strip: ok={ok} out={out:?}");
+}
+
+/// Wave 28 Rule-0 test: 12-GPR register cache (`x12..x15` via `k = 1..=3, 13` + `x19..x26` via `k = 4..=7, 9..=12`
+/// using zero-size-cost high bits `FLAG_CA_HI`/`FLAG_CB_HI`/`FLAG_FD_HI` + `has_dead_d`), 3-pair & 4-pair `OP_PROLOGUE`
+/// (`TY_PTR sub 3/4/5/6/7`), `OP_RET`/`OP_RETI` (`sub 4/5`), `1w` direct-reg `OP_PTRIDX`, and live `libunwind` stack
+/// unwinding through 3-pair (`0x0400_0007`) and 4-pair (`0x0400_000F`) frames preserving ALL 8 callee-saved `x19..x26`.
+#[test]
+fn callee_saved_x19_x26_and_x15_ptridx_execute_and_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::{Caps, LPAD_CATCH};
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    // 1. Standalone module asserting exact `.text` size of `TY_PTR sub=6` + `x15`/`x23`/`x26` + `1w` `OP_PTRIDX` + `RETI sub=5`.
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 2, blocks: 4 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let p0 = b.slot(TY_PTR);
+        let p1 = b.slot(TY_I64);
+        let out = b.slot(TY_PTR);
+        b.op(OP_PARAM, TY_PTR, pack_fd(13) | FLAG_REG_ONLY_D, p0, 0, 0); // 1w: mov x15, x0
+        b.op(OP_PARAM, TY_I64, 1 | pack_fd(9) | FLAG_REG_ONLY_D, p1, 0, 0); // 1w: mov x23, x1
+        b.op(OP_PTRIDX, TY_I64, 3 | pack_ca(13) | pack_cb(9) | pack_fd(12) | FLAG_REG_ONLY_D, out, p0, p1); // 1w: add x26, x15, x23, lsl #3
+        b.op(OP_RETI, TY_I64, 5 | pack_ca(12), 0, out, 0); // 8w: mov x0, x26 + 4 ldp + mov sp, x29 + ldp x29, x30 + ret
+        b.finish();
+        ms.ops.as_mut_slice()[start].ty = TY_PTR;
+        ms.ops.as_mut_slice()[start].flags = 6; // 7w: push_frame + mov fp, sp + sub sp + 4 stp
+        ms.ops.as_mut_slice()[start].a += 64;
+
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/w28_ptridx_size")).unwrap();
+        assert_eq!(tm.text_bytes, 18 * 4, "7w pro + 1w p0 + 1w p1 + 1w ptridx + 8w reti5 = 18 words (72 bytes)");
+        assert!(both(&ctx, &be, &cpu, &ms, "w28_ptridx_exact").is_some(), "w28_ptridx_exact compiles");
+    }
+
+    // 2. Full end-to-end execution + live `libunwind` unwinding through 3-pair & 4-pair frames + GPU == CPU twin!
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 16, blocks: 64 }).unwrap();
+    let write = m.import("_write");
+    let u_raise = m.import("__Unwind_RaiseException");
+    let u_get_ip = m.import("__Unwind_GetIP");
+    let u_set_gr = m.import("__Unwind_SetGR");
+    let u_set_ip = m.import("__Unwind_SetIP");
+    let msg = m.add_rodata(b"ok\n", 1);
+
+    let pers = m.declare_func();
+    let f_clobber_4p = m.declare_func();
+    let f_3p = m.declare_func();
+    let f_big_1p = m.declare_func();
+    let f_big_3p = m.declare_func();
+    let f_big_4p = m.declare_func();
+    let f_loop8 = m.declare_func();
+    let f_mid4 = m.declare_func();
+    let f_mid3 = m.declare_func();
+    let f_catcher = m.declare_func();
+    let main = m.declare_func();
+    m.entry_func = main.0;
+    m.set_personality(pers);
+
+    // Minimal Itanium EH personality for `f_catcher`: returns `_URC_HANDLER_FOUND` (6) in search phase, and installs
+    // `ip + 4` (right past the 1-word `b trap` after `bl f_mid3`) with `_URC_INSTALL_CONTEXT` (7) in cleanup phase.
+    {
+        let mut b = FuncBuilder::new(&mut m, pers, 0);
+        let actions = b.param(TY_I32, 1);
+        let exc = b.param(TY_PTR, 3);
+        let uctx = b.param(TY_PTR, 4);
+        let one = b.konst_new(TY_I32, 1);
+        let is_search = b.bin_new(OP_AND, TY_I32, actions, one);
+        let cleanup = b.new_block();
+        b.jmp_z(is_search, cleanup);
+        let found = b.konst_new(TY_I32, 6);
+        b.ret_val(TY_I32, found);
+        b.place(cleanup);
+        let ip = b.call_ext(u_get_ip, &[(TY_PTR, uctx)], Some(TY_I64)).unwrap();
+        let lp = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, lp, ip, 4);
+        let reg0 = b.konst_new(TY_I32, 0);
+        b.call_ext(u_set_gr, &[(TY_PTR, uctx), (TY_I32, reg0), (TY_PTR, exc)], None);
+        b.call_ext(u_set_ip, &[(TY_PTR, uctx), (TY_I64, lp)], None);
+        let install = b.konst_new(TY_I32, 7);
+        b.ret_val(TY_I32, install);
+        b.finish();
+    }
+
+    // `f_clobber_4p(v: i64) -> i64 = v + 1`: saves/restores ALL 4 pairs (`x19..x26`) and clobbers `x15` + `x19..x26`!
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_clobber_4p, 0);
+        let pv = b.slot(TY_I64);
+        let tmp = b.slot(TY_I64);
+        let out = b.slot(TY_I64);
+        b.op(OP_PARAM, TY_I64, pack_fd(13) | FLAG_REG_ONLY_D, pv, 0, 0); // x15 = v
+        for (i, k) in [4u16, 5, 6, 7, 9, 10, 11, 12].into_iter().enumerate() {
+            b.op(OP_CONST, TY_I64, pack_fd(k) | FLAG_REG_ONLY_D, tmp, 0xDEAD_0000 + i as u32, 0);
+        }
+        b.op(OP_ADDI, TY_I64, pack_ca(13) | pack_fd(12) | FLAG_REG_ONLY_D, out, pv, 1);
+        b.op(OP_RETI, TY_I64, 5 | pack_ca(12), 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6;
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    // `f_3p() -> i64`: uses 3 pairs (`x19..x24`, `TY_PTR sub 5` / `RETI sub 4`) across `call f_clobber_4p` -> sum `21`.
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_3p, 0);
+        let s: Vec<u32> = (0..6).map(|_| b.slot(TY_I64)).collect();
+        let ks = [4u16, 5, 6, 7, 9, 10];
+        for (i, &k) in ks.iter().enumerate() {
+            b.op(OP_CONST, TY_I64, pack_fd(k) | FLAG_REG_ONLY_D, s[i], (i + 1) as u32, 0);
+        }
+        let arg0 = b.konst_new(TY_I64, 9);
+        let r = b.call(f_clobber_4p, &[(TY_I64, arg0)], Some(TY_I64)).unwrap(); // returns 10
+        let acc = b.slot(TY_I64);
+        b.op(OP_ADD, TY_I64, pack_ca(4) | pack_cb(5) | pack_fd(4) | FLAG_REG_ONLY_D, s[0], s[0], s[1]);
+        b.op(OP_ADD, TY_I64, pack_ca(4) | pack_cb(6) | pack_fd(4) | FLAG_REG_ONLY_D, s[0], s[0], s[2]);
+        b.op(OP_ADD, TY_I64, pack_ca(4) | pack_cb(7) | pack_fd(4) | FLAG_REG_ONLY_D, s[0], s[0], s[3]);
+        b.op(OP_ADD, TY_I64, pack_ca(4) | pack_cb(9) | pack_fd(4) | FLAG_REG_ONLY_D, s[0], s[0], s[4]);
+        b.op(OP_ADD, TY_I64, pack_ca(4) | pack_cb(10) | pack_fd(4) | FLAG_REG_ONLY_D, s[0], s[0], s[5]);
+        b.op(OP_ADD, TY_I64, pack_ca(4), acc, s[0], r); // 21 + 10 = 31
+        b.op(OP_RETI, TY_I64, 4, 0, acc, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 5;
+        m.ops.as_mut_slice()[start].a += 48;
+    }
+
+    // Big-frame (`>= 4 KiB`) 1-pair (`TY_PTR sub 3`), 3-pair (`TY_PTR sub 4`), and 4-pair (`TY_PTR sub 7`) checks.
+    for (f, pro_sub, ret_sub, pad_b, k_hi) in [
+        (f_big_1p, 3u16, 2u16, 16u32, 5u16),  // x20
+        (f_big_3p, 4u16, 4u16, 48u32, 10u16), // x24
+        (f_big_4p, 7u16, 5u16, 64u32, 12u16), // x26
+    ] {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let s = b.slot(TY_I64);
+        let _big = b.slot_bytes(4096, 16);
+        b.op(OP_CONST, TY_I64, pack_fd(k_hi) | FLAG_REG_ONLY_D, s, 40, 0);
+        let arg = b.konst_new(TY_I64, 1);
+        let r = b.call(f_clobber_4p, &[(TY_I64, arg)], Some(TY_I64)).unwrap(); // 2
+        let out = b.slot(TY_I64);
+        b.op(OP_ADD, TY_I64, pack_ca(k_hi), out, s, r); // 40 + 2 = 42
+        b.op(OP_RETI, TY_I64, ret_sub, 0, out, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = pro_sub;
+        m.ops.as_mut_slice()[start].a += pad_b;
+    }
+
+    // `f_loop8(n: i64) -> i64`: pins ALL 8 callee-saved regs `x19..x26` (`k = 4..=7, 9..=12`) across loop iterations
+    // AND `call f_clobber_4p`, plus uses `x15` (`k = 13`) + `1w` direct-reg `OP_PTRIDX` to read a stack array!
+    // Array `arr = [10, 20, 30, 40]`, `n = 4`: each iter adds `arr[i] + c1(1) + c2(2) + c3(3) + c4(4) + c5(5) = arr[i] + 15`.
+    // Total for `n = 4`: `(10+20+30+40) + 4 * 15 = 100 + 60 = 160`!
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_loop8, 0);
+        let arr = b.slot_bytes(32, 8);
+        let s_base = b.slot(TY_PTR); // k=4 (x19)
+        let s_i = b.slot(TY_I64);    // k=5 (x20)
+        let s_n = b.slot(TY_I64);    // k=6 (x21)
+        let s_acc = b.slot(TY_I64);  // k=7 (x22)
+        let s_c1 = b.slot(TY_I64);   // k=9 (x23)
+        let s_c2 = b.slot(TY_I64);   // k=10 (x24)
+        let s_c3 = b.slot(TY_I64);   // k=11 (x25)
+        let s_c4 = b.slot(TY_I64);   // k=12 (x26)
+        let s_elem_p = b.slot(TY_PTR); // k=13 (x15)
+        let s_val = b.slot(TY_I64);  // k=1 (x12)
+        let hdr = b.new_block();
+        let done = b.new_block();
+
+        b.op(OP_PARAM, TY_I64, pack_fd(6) | FLAG_REG_ONLY_D, s_n, 0, 0);
+        b.op(OP_FRAMEADDR, TY_PTR, pack_fd(4) | FLAG_REG_ONLY_D, s_base, arr, 0);
+        for (idx, val) in [10u32, 20, 30, 40].into_iter().enumerate() {
+            b.op(OP_CONST, TY_I64, pack_fd(1) | FLAG_REG_ONLY_D, s_val, val, 0);
+            b.op(OP_STORE, TY_I64, pack_cb(4) | pack_ca(1), s_base, s_val, (idx * 8) as u32);
+        }
+        b.op(OP_CONST, TY_I64, pack_fd(5) | FLAG_REG_ONLY_D, s_i, 0, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(7) | FLAG_REG_ONLY_D, s_acc, 0, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(9) | FLAG_REG_ONLY_D, s_c1, 1, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(10) | FLAG_REG_ONLY_D, s_c2, 2, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(11) | FLAG_REG_ONLY_D, s_c3, 3, 0);
+        b.op(OP_CONST, TY_I64, pack_fd(12) | FLAG_REG_ONLY_D, s_c4, 9, 0); // 1+2+3+9 = 15
+
+        b.place(hdr);
+        b.op(OP_JMP_ULE, TY_I64, pack_ca(6) | pack_cb(5), done.0, s_n, s_i);
+        // 1w `OP_PTRIDX`: `x15 = x19 + (x20 << 3)` then 1w `OP_LOAD`: `x12 = *x15`!
+        b.op(OP_PTRIDX, TY_I64, 3 | pack_ca(4) | pack_cb(5) | pack_fd(13) | FLAG_REG_ONLY_D, s_elem_p, s_base, s_i);
+        b.op(OP_LOAD, TY_I64, pack_ca(13) | pack_fd(1) | FLAG_REG_ONLY_D, s_val, s_elem_p, 0);
+        b.op(OP_ADD, TY_I64, pack_ca(7) | pack_cb(1) | pack_fd(7) | FLAG_REG_ONLY_D, s_acc, s_acc, s_val);
+        b.op(OP_ADD, TY_I64, pack_ca(7) | pack_cb(9) | pack_fd(7) | FLAG_REG_ONLY_D, s_acc, s_acc, s_c1);
+        b.op(OP_ADD, TY_I64, pack_ca(7) | pack_cb(10) | pack_fd(7) | FLAG_REG_ONLY_D, s_acc, s_acc, s_c2);
+        b.op(OP_ADD, TY_I64, pack_ca(7) | pack_cb(11) | pack_fd(7) | FLAG_REG_ONLY_D, s_acc, s_acc, s_c3);
+        b.op(OP_ADD, TY_I64, pack_ca(7) | pack_cb(12) | pack_fd(7) | FLAG_REG_ONLY_D, s_acc, s_acc, s_c4);
+        // Call `f_clobber_4p(i)` -> returns `i + 1` while clobbering all of `x19..x26`!
+        b.op(OP_ARG, TY_I64, pack_ca(5), 0, s_i, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_clobber_4p.0, 0);
+        b.op(OP_RETVAL, TY_I64, pack_fd(5) | FLAG_REG_ONLY_D, s_i, 0, 0);
+        b.br(hdr);
+
+        b.place(done);
+        b.op(OP_RETI, TY_I64, 5 | pack_ca(7), 0, s_acc, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6;
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    // Live `libunwind` stack-unwind chain: `f_catcher (4p + LSDA) -> f_mid3 (3p) -> f_mid4 (4p) -> _Unwind_RaiseException`.
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_mid4, 0);
+        let p_exc = b.param(TY_PTR, 0);
+        let tmp = b.slot(TY_I64);
+        for (i, k) in [4u16, 5, 6, 7, 9, 10, 11, 12].into_iter().enumerate() {
+            b.op(OP_CONST, TY_I64, pack_fd(k) | FLAG_REG_ONLY_D, tmp, 0xAAAA_0000 + i as u32, 0);
+        }
+        b.call_ext(u_raise, &[(TY_PTR, p_exc)], None);
+        b.op(OP_RET, TY_I8, 5, 0, 0, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6;
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_mid3, 0);
+        let p_exc = b.param(TY_PTR, 0);
+        let tmp = b.slot(TY_I64);
+        for (i, k) in [4u16, 5, 6, 7, 9, 10].into_iter().enumerate() {
+            b.op(OP_CONST, TY_I64, pack_fd(k) | FLAG_REG_ONLY_D, tmp, 0xBBBB_0000 + i as u32, 0);
+        }
+        b.call(f_mid4, &[(TY_PTR, p_exc)], None);
+        b.op(OP_RET, TY_I8, 4, 0, 0, 0);
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 5;
+        m.ops.as_mut_slice()[start].a += 48;
+    }
+    // `f_catcher() -> i64`: populates ALL 8 `x19..x26` with `[11, 22, 33, 44, 55, 66, 77, 88]` (sum = 396), invokes
+    // `f_mid3(&exc)` with a catching landing pad, and sums all 8 registers AFTER `libunwind` restores them!
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, f_catcher, 0);
+        let exc = b.slot_bytes(32, 8);
+        let p_exc = b.slot(TY_PTR);
+        b.frame_addr(p_exc, exc);
+        let cls = b.konst_new(TY_I64, 0x5255_5354_0000_0001);
+        let zero = b.konst_new(TY_I64, 0);
+        b.store(TY_I64, p_exc, cls, 0);
+        b.store(TY_I64, p_exc, zero, 8);
+        b.store(TY_I64, p_exc, zero, 16);
+        b.store(TY_I64, p_exc, zero, 24);
+        let regs: Vec<u32> = (0..8).map(|_| b.slot(TY_I64)).collect();
+        let ks = [4u16, 5, 6, 7, 9, 10, 11, 12];
+        for (i, &k) in ks.iter().enumerate() {
+            b.op(OP_CONST, TY_I64, pack_fd(k) | FLAG_REG_ONLY_D, regs[i], ((i + 1) * 11) as u32, 0);
+        }
+        let pad = b.new_block();
+        let trap = b.new_block();
+        b.op(OP_ARG, TY_PTR, 0, 0, p_exc, 0);
+        b.op(OP_CALL, TY_I64, 0, 0, f_mid3.0, (pad.0 + 1) | LPAD_CATCH);
+        b.br(trap); // 4 bytes: `_Unwind_GetIP(ctx) + 4` jumps directly to `pad`!
+        b.place(pad);
+        for i in 1..8 {
+            b.op(
+                OP_ADD,
+                TY_I64,
+                pack_ca(4) | pack_cb(ks[i]) | pack_fd(4) | FLAG_REG_ONLY_D,
+                regs[0],
+                regs[0],
+                regs[i],
+            );
+        }
+        b.op(OP_RETI, TY_I64, 5 | pack_ca(4), 0, regs[0], 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6;
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    // `main`: calls all test functions + checks `has_dead_d` guard on `pack_fd(9)` (bit 15 = 1, `fd_lo = 1`, write-through!).
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let r_3p = b.call(f_3p, &[], Some(TY_I64)).unwrap();
+        let ok1 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok1.0, r_3p, 31);
+        b.br(trap);
+        b.place(ok1);
+
+        for f in [f_big_1p, f_big_3p, f_big_4p] {
+            let r = b.call(f, &[], Some(TY_I64)).unwrap();
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I64, 1, ok.0, r, 42);
+            b.br(trap);
+            b.place(ok);
+        }
+
+        let n4 = b.konst_new(TY_I64, 4);
+        let r_l8 = b.call(f_loop8, &[(TY_I64, n4)], Some(TY_I64)).unwrap();
+        let ok_l8 = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_l8.0, r_l8, 160);
+        b.br(trap);
+        b.place(ok_l8);
+
+        let r_uw = b.call(f_catcher, &[], Some(TY_I64)).unwrap();
+        let ok_uw = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_uw.0, r_uw, 396);
+        b.br(trap);
+        b.place(ok_uw);
+
+        // `has_dead_d` guard: `pack_fd(9)` has bit 15 (`0x8000`) SET (`FLAG_FD_HI`), WITHOUT `FLAG_REG_ONLY_D`.
+        // Following `OP_ADDI` reads `[sp, #wt]` (forwarding `x0`) and writes a DIFFERENT slot `wt2`, so `can_skip_store`
+        // MUST see `has_dead_d == false` and KEEP `OP_CONST`'s store to `[sp, #wt]`!
+        let wt = b.konst_new(TY_I64, 999);
+        b.op(OP_CONST, TY_I64, pack_fd(9), wt, 77, 0); // bit 15 = FLAG_FD_HI (NOT FLAG_DEAD_D!)
+        let wt2 = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, wt2, wt, 1); // forwards `x0`, writes `wt2 != wt`
+        let _clobber_x0 = b.konst_new(TY_I64, 555);
+        let wt_reload = b.slot(TY_I64);
+        b.op(OP_ADDI, TY_I64, 0, wt_reload, wt, 0); // reloads `[sp, #wt]` -> must be 77 (NOT 999!)
+        let ok_wt = b.new_block();
+        b.op(OP_JMP_EQ, TY_I64, 1, ok_wt.0, wt_reload, 77);
+        b.br(trap);
+        b.place(ok_wt);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 4, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        // `main` touches `k = 9` (`x23`) in the `has_dead_d` guard, so use 3-pair `TY_PTR sub 5` / `RETI sub 4`!
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 5;
+        m.ops.as_mut_slice()[start].a += 48;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "w28_x19_x26_whole").expect("w28_x19_x26_whole compiles");
+    assert!(codesign_ok(&path), "w28_x19_x26_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "w28_x19_x26_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/w28_x19_x26_strip"), format!("{c}/w28_x19_x26_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "w28_x19_x26_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "w28_x19_x26_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "w28_x19_x26_strip: ok={ok} out={out:?}");
 }

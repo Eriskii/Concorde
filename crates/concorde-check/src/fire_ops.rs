@@ -51,9 +51,9 @@ impl Chk<'_> {
             let s = self.shallow(s);
             let e = self.ent(s);
             let ft = match e[0] {
-                tk::TUPLE if tuple => self.list(e[1]).get(idx).copied(),
+                tk::TUPLE if tuple => self.list_ref(e[1]).get(idx).copied(),
                 tk::ADT => {
-                    let fields = self.f.fields.get(&e[1]).cloned().unwrap_or_default();
+                    let fields: &[u32] = self.f.fields.get(&e[1]).map_or(&[], Vec::as_slice);
                     // `.0` names a field of a tuple struct only; a field not visible here is skipped, and the
                     // autoderef goes on (`boxed.0` on a `Box<Tuple>` is the tuple's, not the box's private field).
                     let fd = if tuple {
@@ -63,8 +63,24 @@ impl Chk<'_> {
                     };
                     let fd = fd.filter(|&f| self.field_visible(bi, f));
                     fd.map(|f| {
-                        let args = self.list(e[2]);
-                        let t = self.s.tcx.subst(self.w.ty_of[f as usize], &args);
+                        let raw = self.w.ty_of[f as usize];
+                        let t = if self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                            raw
+                        } else {
+                            let mut a_stack = [0u32; 8];
+                            let a_heap: Vec<u32>;
+                            let args: &[u32] = {
+                                let s = self.list_ref(e[2]);
+                                if s.len() <= 8 {
+                                    a_stack[..s.len()].copy_from_slice(s);
+                                    &a_stack[..s.len()]
+                                } else {
+                                    a_heap = s.to_vec();
+                                    &a_heap
+                                }
+                            };
+                            self.s.tcx.subst(raw, args)
+                        };
                         // A field type without inference variables is normalized now: a projection that stays rigid
                         // (`ArrayVec<S::Stack>` with `S: UnwindContextStorage<T>`, gimli's `UnwindContext`) is the
                         // field's type itself, not a variable bound to it a round later, after an index or a method
@@ -173,7 +189,12 @@ impl Chk<'_> {
                         self.unify(it, idx_ty);
                     }
                     let out = self.fresh();
-                    let alias = self.mk_alias(self.f.lookup("core::ops::index::Index::Output"), &[s, idx_ty]);
+                    let idx_out = if self.lang.index_output != 0 {
+                        self.lang.index_output
+                    } else {
+                        self.f.lookup("core::ops::index::Index::Output")
+                    };
+                    let alias = self.mk_alias(idx_out, &[s, idx_ty]);
                     self.push_proj(bi, alias, out);
                     self.unify(t, out);
                     for &(_, ov) in steps.iter().take(si + 1).skip(1) {
@@ -246,9 +267,19 @@ impl Chk<'_> {
         }
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let (tr, item) = if is_neg {
-            (self.lang.neg, self.f.lookup("core::ops::arith::Neg::Output"))
+            let out = if self.lang.neg_output != 0 {
+                self.lang.neg_output
+            } else {
+                self.f.lookup("core::ops::arith::Neg::Output")
+            };
+            (self.lang.neg, out)
         } else {
-            (self.lang.not, self.f.lookup("core::ops::bit::Not::Output"))
+            let out = if self.lang.not_output != 0 {
+                self.lang.not_output
+            } else {
+                self.f.lookup("core::ops::bit::Not::Output")
+            };
+            (self.lang.not, out)
         };
         let _ = self.solve_trait(bi, tr, &[h], true);
         let out = self.fresh();

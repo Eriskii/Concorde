@@ -38,12 +38,15 @@ pub mod kind {
     pub const DOC: u8 = 19;
     pub const ERROR: u8 = 20;
 
+    #[inline]
     pub fn is_lit(k: u8) -> bool {
         (LIT_INT..=LIT_RAW_C_STR).contains(&k)
     }
+    #[inline]
     pub fn is_open(k: u8) -> bool {
         k == OPEN_PAREN || k == OPEN_BRACKET || k == OPEN_BRACE
     }
+    #[inline]
     pub fn is_close(k: u8) -> bool {
         k == CLOSE_PAREN || k == CLOSE_BRACKET || k == CLOSE_BRACE
     }
@@ -74,9 +77,11 @@ pub struct Toks {
 }
 
 impl Toks {
+    #[inline]
     pub fn len(&self) -> usize {
         self.kind.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.kind.is_empty()
     }
@@ -142,6 +147,7 @@ impl Toks {
         self.aux.extend_from_within(a..b);
         self.ctx.extend_from_within(a..b);
     }
+    #[inline]
     pub fn view(&self) -> TokView<'_> {
         TokView { kind: &self.kind, flags: &self.flags, aux: &self.aux }
     }
@@ -188,6 +194,7 @@ impl Source {
         }
         Source { base, ext }
     }
+    #[inline]
     pub fn text(&self, lo: u32, hi: u32) -> &[u8] {
         if lo >= EXT_BASE {
             &self.ext[(lo - EXT_BASE) as usize..(hi - EXT_BASE) as usize]
@@ -379,6 +386,7 @@ impl Symbols {
 }
 
 /// Index of the delimiter closing the group opened at `pos`, or `end` if it does not close before `end`.
+#[inline]
 pub fn group_end(v: &TokView, pos: usize, end: usize) -> usize {
     let mut depth = 0i32;
     let mut i = pos;
@@ -398,6 +406,7 @@ pub fn group_end(v: &TokView, pos: usize, end: usize) -> usize {
 }
 
 /// Number of tokens of the glued operator at `pos` (1 for anything else), by rustc's gluing rules.
+#[inline]
 pub fn glue_len(v: &TokView, pos: usize, end: usize) -> usize {
     if v.kind[pos] != kind::PUNCT || v.flags[pos] & F_JOINT == 0 || pos + 1 >= end || v.kind[pos + 1] != kind::PUNCT {
         return 1;

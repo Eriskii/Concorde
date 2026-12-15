@@ -303,7 +303,7 @@ impl Expander {
         let base = self.toks.len();
         let mut end = base;
         // The outputs to copy to their places, in order: (lane, call).
-        let mut copies: Vec<(usize, u32)> = vec![];
+        let mut copies: Vec<(usize, u32)> = Vec::with_capacity(roots.len());
         for &(w, i) in roots {
             if let Some(SpecPlan::Done { n_tok, .. }) = &lanes[w].specs[i as usize].planned {
                 place[w][i as usize] = end as u32;

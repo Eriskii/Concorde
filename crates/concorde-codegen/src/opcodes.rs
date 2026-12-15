@@ -70,21 +70,64 @@ pub const N_OPCODES: usize = 128;
 // Variant selection rules (per opcode).
 numbered! { RULE_FLAGS = 0, RULE_B12 = 1 }
 
-/// Register-cache fields in `Op::flags` (bits 3..=12, selecting `k in 1..=3 -> x12..x14` / `w12..w14` intra-block
-/// caller-saved scratch or `k in 4..=7 -> x19..x22` / `w19..w22` whole-function callee-saved registers; `0` = none):
-/// - `FLAG_CA_SHIFT` (bits 3..6): cached `S_A` operand (`cons` / `cons_x9 == 1|3` / `OP_ARG` / `OP_STORE` value).
-/// - `FLAG_CB_SHIFT` (bits 6..9): cached `S_B` operand (`cons_b`) or `S_D` pointer (`cons_x9 == 2`).
-/// - `FLAG_FD_SHIFT` (bits 9..12): mirror produced `w0`/`x0` (or `OP_PARAM` `r{0..7}`) into `cache_reg(k)`.
+/// Register-cache fields in `Op::flags` (4-bit tags `k in 1..=7, 9..=13`; `0` = none; `8, 14, 15` invalid):
+/// - `1..=3 -> x12..x14`, `13 -> x15` (4 intra-block caller-saved scratch registers).
+/// - `4..=7 -> x19..x22`, `9..=12 -> x23..x26` (8 whole-function callee-saved registers).
+/// - `FLAG_CA_SHIFT` (bits 3..6) + `FLAG_CA_HI` (bit 13): cached `S_A` operand.
+/// - `FLAG_CB_SHIFT` (bits 6..9) + `FLAG_CB_HI` (bit 14): cached `S_B` operand or `S_D` pointer (`cons_x9 == 2`).
+/// - `FLAG_FD_SHIFT` (bits 9..12) + `FLAG_FD_HI` (bit 15 when `fd_lo != 0`): mirror produced value into `cache_reg(k)`.
 /// - `FLAG_REG_ONLY_D` (bit 12): when `fill_d` is active, omit the trailing `str` to `[sp, #d]` (dead in memory).
 pub const FLAG_CA_SHIFT: u16 = 3;
 pub const FLAG_CB_SHIFT: u16 = 6;
 pub const FLAG_FD_SHIFT: u16 = 9;
 pub const FLAG_REG_ONLY_D: u16 = 0x1000;
+pub const FLAG_CA_HI: u16 = 0x2000;
+pub const FLAG_CB_HI: u16 = 0x4000;
+pub const FLAG_FD_HI: u16 = 0x8000;
 
-/// Hint bit in `Op::flags` indicating `op.d` is a single-use non-aliased scalar temp whose sole read is at the
-/// immediately following op (`ops[i + 1]`). Codegen elides `op`'s trailing store whenever `ops[i + 1]` consumes `op.d`
-/// directly from `r0` via `S_A`, `S_B`, or `x9` forwarding.
+/// Hint bit in `Op::flags` (bit 15 when `((flags >> FLAG_FD_SHIFT) & 7) == 0`) indicating `op.d` is a single-use
+/// non-aliased scalar temp whose sole read is at the immediately following op (`ops[i + 1]`). Codegen elides `op`'s
+/// trailing store whenever `ops[i + 1]` consumes `op.d` directly from `r0` via `S_A`, `S_B`, or `x9` forwarding.
+/// Use `has_dead_d(flags)` so `FLAG_FD_HI` (`fd_lo != 0 && bit 15 == 1`) is never misread as `FLAG_DEAD_D`.
 pub const FLAG_DEAD_D: u16 = 0x8000;
+
+#[inline]
+pub const fn pack_ca(k: u16) -> u16 {
+    ((k & 7) << FLAG_CA_SHIFT) | ((k & 8) << 10)
+}
+
+#[inline]
+pub const fn pack_cb(k: u16) -> u16 {
+    ((k & 7) << FLAG_CB_SHIFT) | ((k & 8) << 11)
+}
+
+#[inline]
+pub const fn pack_fd(k: u16) -> u16 {
+    ((k & 7) << FLAG_FD_SHIFT) | ((k & 8) << 12)
+}
+
+#[inline]
+pub const fn unpack_ca(flags: u16) -> u32 {
+    let lo = ((flags >> FLAG_CA_SHIFT) & 7) as u32;
+    if lo == 0 { 0 } else { lo | (((flags >> 10) & 8) as u32) }
+}
+
+#[inline]
+pub const fn unpack_cb(flags: u16) -> u32 {
+    let lo = ((flags >> FLAG_CB_SHIFT) & 7) as u32;
+    if lo == 0 { 0 } else { lo | (((flags >> 11) & 8) as u32) }
+}
+
+#[inline]
+pub const fn unpack_fd(flags: u16) -> u32 {
+    let lo = ((flags >> FLAG_FD_SHIFT) & 7) as u32;
+    if lo == 0 { 0 } else { lo | (((flags >> 12) & 8) as u32) }
+}
+
+#[inline]
+pub const fn has_dead_d(flags: u16) -> bool {
+    (flags & FLAG_DEAD_D) != 0 && ((flags >> FLAG_FD_SHIFT) & 7) == 0
+}
 
 // Hole kinds: how a 32-bit instruction word is patched with a 64-bit value `v`.
 numbered! {

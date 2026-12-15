@@ -29,6 +29,7 @@ const TIER2_MAX_NODES: usize = 64;
 const TIER3_MAX_NODES: usize = 96;
 const CORE_MAX_DEPTH: usize = 2;
 const CORE_MAX_CALLER: usize = 320;
+const GENERIC_COMBINATOR_MAX_CALLER: usize = 192;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
 const PM_MAX_BODY_KINDS: usize = 384;
@@ -544,9 +545,13 @@ impl Fx<'_, '_, '_> {
         }
         let has_inline = (bits & ab::H_INLINE) != 0;
         let has_inline_always = (bits & ab::H_INLINE_ALWAYS) != 0;
-        // Demand-only user/Cargo-crate combinator elision (`Iter::next`, `Option::map`/`and_then`, `Range::next`)
-        // in Default `-O0` (`0.0 ms` compile cost on `std`, 100% `m9` backtrace-safe).
-        let user_combinator = policy.inline_user_combinator && self.inline_root_user && depth < 2;
+        // Demand-only user/Cargo-crate & small-generic (`<= 192`-node, depth 0) combinator elision (`Iter::next`,
+        // `Option::map`/`and_then`, `NonNull::*`, `Range::next`) in Default `-O0` (`0.0 ms` on non-generic `std`, `m9` 5/5).
+        let user_combinator = policy.inline_user_combinator
+            && ((self.inline_root_user && depth < 2)
+                || (depth == 0
+                    && !self.args.is_empty()
+                    && self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER));
         let (max_tier, need_tiny, allow_combinator, need_pure_getter) = if has_inline {
             if max_inline_tier == 0 {
                 return Ok(None);

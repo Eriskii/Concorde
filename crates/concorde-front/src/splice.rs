@@ -161,7 +161,7 @@ impl Cx<'_> {
         // An expanded type macro of a header: its output in place, except for a pattern type (see `pattern_type`).
         let mut base = None;
         if kd == k::TY_MACRO
-            && let Some(roots) = self.exp_roots(old)
+            && let Some(mut roots) = self.exp_roots(old)
         {
             if !self.is_pattern_type(exp) {
                 for r in roots {
@@ -170,7 +170,7 @@ impl Cx<'_> {
                 return;
             }
             if !self.in_impl_header(parent) {
-                base = roots.first().copied();
+                base = roots.next();
             }
         }
         // A delegated fn is an `FN` (`deleg.rs`).
@@ -289,7 +289,7 @@ pub fn splice(
         let h = s.spawn(|| ranks(ex));
         let mut exp_at = Vec::<u32>::with_capacity(n_old);
         {
-            const FILL_BLOCK: usize = 1 << 16;
+            const FILL_BLOCK: usize = 1 << 14;
             let dst = concorde_cpu::RawSlice::new(exp_at.as_mut_ptr(), n_old);
             ex.pool.for_each_claimed(n_old.div_ceil(FILL_BLOCK), 2, |b| {
                 let lo = b * FILL_BLOCK;
@@ -402,7 +402,7 @@ pub fn splice(
             let j = by_size[k];
             let (c, b, w) = (order[j].0, base[j], &walked[j]);
             // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
-            let st = unsafe { place(ex, c, w, b, &dst) };
+            let (st, any_pin) = unsafe { place(ex, c, w, b, &dst) };
             cfg_attr.lock().unwrap().add(&st);
             // SAFETY: as above; the range was just written.
             let (head, parent, size, flags) = unsafe {
@@ -413,7 +413,7 @@ pub fn splice(
                 bad.fetch_min(b as usize + at, Ordering::Relaxed);
                 return;
             }
-            if let Some(at) = find_unsupported(head, parent, b as usize) {
+            if any_pin && let Some(at) = find_unsupported(head, parent, b as usize) {
                 unsup.fetch_min(b as usize + at, Ordering::Relaxed);
             }
             head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
@@ -449,7 +449,14 @@ pub fn splice(
         }
         body_leaves.extend(w.leaves.iter().map(|&l| l + b));
     }
-    drop(walked);
+    if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
+        drop(std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop((walked, exp_at, dirty, rank, want));
+        }));
+    } else {
+        drop(walked);
+    }
     let n = total as usize;
     for c in [
         &mut cols.head,

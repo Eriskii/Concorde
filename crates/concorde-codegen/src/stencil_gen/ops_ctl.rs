@@ -4,8 +4,8 @@
 //! `sp` fixed for the whole body. Conditional branches are always long: `b.<inverse> .+8; b target` (reach +-128 MiB).
 
 use super::asm::*;
-use super::ops_int::{emit_cmp, ldv, stv};
-use super::{ALL_TYS, Gen, INT_TYS128};
+use super::ops_int::{CMP_IMM_UTYS, emit_cmp, emit_cmp_imm, ldv, stv};
+use super::{ALL_TYS, Gen, INT_TYS, INT_TYS128};
 use crate::opcodes::*;
 
 fn epilogue(a: &mut Asm) {
@@ -31,6 +31,14 @@ pub fn define(g: &mut Gen) {
             a.b_cond_skip(c ^ 1, 2);
             a.b_hole(S_BLOCK_D);
         });
+        let imm_tys: &[u8] = if i < 4 { &CMP_IMM_UTYS } else { &INT_TYS };
+        for &ty in imm_tys {
+            let mut a = Asm::new();
+            let c = emit_cmp_imm(&mut a, ty, i as u8);
+            a.b_cond_skip(c ^ 1, 2);
+            a.b_hole(S_BLOCK_D);
+            g.def(code, ty, 1, a);
+        }
     }
     let mut a = Asm::new();
     epilogue(&mut a);

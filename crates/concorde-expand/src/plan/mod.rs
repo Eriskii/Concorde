@@ -269,7 +269,7 @@ fn run(
                     Ok(r) => r,
                     Err(e) => return lookup_err(e),
                 };
-                let fk = prog.bind_info(arm, i[1]).frag;
+                let fk = tab.binfo[i[1] as usize].frag;
                 // An empty `vis` another macro passed on (`VF_EMPTY_GROUP`, the invisible group `skip_vis` matched) is
                 // empty again: nothing (pin-project-lite's `$proj_vis fn project` of a private struct), or a new group
                 // before a closing delimiter.

@@ -62,7 +62,27 @@ fn push_log(s: &mut MatchScratch, prev: u32, tag: u32, id: u32, lo: u32, hi: u32
 }
 
 /// Adds the epsilon closure of `(pc, link)` to `s.nxt` (or `s.cur` when `into_cur`).
+#[inline]
 fn closure(prog: &Program, s: &mut MatchScratch, base: u32, pc: u32, link: u32, into_cur: bool) -> u32 {
+    // Fast path for non-epsilon instructions (common deterministic token-by-token matching): skip `s.stk` completely.
+    let ix0 = pc.wrapping_sub(base) as usize;
+    if ix0 >= ARM_MAX_PC {
+        return MS_BAD_PROGRAM;
+    }
+    if s.stamp[ix0] == s.epoch {
+        return MS_OK;
+    }
+    let i0 = prog.code[pc as usize];
+    let op0 = op(&i0);
+    if !matches!(op0, M_JMP | M_SPLIT | M_ITER) {
+        s.stamp[ix0] = s.epoch;
+        let list = if into_cur { &mut s.cur } else { &mut s.nxt };
+        if list.len() >= s.caps.threads {
+            return MS_OVER_THREADS;
+        }
+        list.push((pc, link));
+        return MS_OK;
+    }
     s.stk.clear();
     s.stk.push((pc, link));
     while let Some((pc, link)) = s.stk.pop() {

@@ -253,6 +253,11 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
             out[2] = i(2, t);
             3
         }
+        OP_ICMP_EQ..=OP_ICMP_SLE if sub == 1 => {
+            out[0] = o(0, 1);
+            out[1] = i(1, t);
+            2
+        }
         OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => {
             out[0] = o(0, 1);
             out[1] = i(1, t);
@@ -261,6 +266,10 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
         }
         OP_JMPNZ | OP_JMPZ => {
             out[0] = i(1, 1);
+            1
+        }
+        OP_JMP_EQ..=OP_JMP_SLE if sub == 1 => {
+            out[0] = i(1, t);
             1
         }
         OP_JMP_EQ..=OP_JMP_SLE => {
@@ -549,13 +558,22 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
         OP_ATOMIC_STORE if op.ty != TY_I128 => (4, 0),
         OP_PTRIDX => (4, 2),
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDOVF_U
-        | OP_SUBOVF_U | OP_MULOVF_U | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE
-        | OP_JMP_ULT | OP_JMP_ULE => {
+        | OP_SUBOVF_U | OP_MULOVF_U => {
             let k = int_kind_1_4(op.ty);
             if k != 0 { (k, 2) } else { (0, 0) }
         }
-        OP_SDIV | OP_SREM | OP_ASHR | OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S | OP_ICMP_SLT | OP_ICMP_SLE
-        | OP_JMP_SLT | OP_JMP_SLE => match op.ty {
+        OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE
+            if (op.flags & 7) == 0 =>
+        {
+            let k = int_kind_1_4(op.ty);
+            if k != 0 { (k, 2) } else { (0, 0) }
+        }
+        OP_SDIV | OP_SREM | OP_ASHR | OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S => match op.ty {
+            TY_I32 => (3, 2),
+            TY_I64 => (4, 2),
+            _ => (0, 0),
+        },
+        OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE if (op.flags & 7) == 0 => match op.ty {
             TY_I32 => (3, 2),
             TY_I64 => (4, 2),
             _ => (0, 0),
@@ -564,12 +582,31 @@ fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
     }
 }
 
-/// Fuses intra-BB `OP_ICMP_*` (clean single-read bool `d`) + `OP_JMPZ`/`OP_JMPNZ` into `OP_JMP_EQ..=OP_JMP_SLE`.
+/// Whether unsigned immediate `v` is valid for `OP_ICMP_*` / `OP_JMP_*` `sub = 1` (`K_ADD12` `#imm12`, `0..4096`)
+/// without altering sign-extension or width semantics.
+#[inline]
+fn cmp_imm_ok(code: u8, ty: u8, v: u64) -> bool {
+    let signed = matches!(code, OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE);
+    match (ty, signed) {
+        (TY_I8, false) => v < 256,
+        (TY_I8, true) => v < 128,
+        (TY_I16 | TY_I32 | TY_I64, _) => v < 4096,
+        (TY_PTR, false) => v < 4096,
+        _ => false,
+    }
+}
+
+/// Fuses intra-BB `OP_ICMP_*` (clean single-read bool `d`, `sub = 0` or `sub = 1`) + `OP_JMPZ`/`OP_JMPNZ` into
+/// `OP_JMP_EQ..=OP_JMP_SLE`, also folding swapped LHS constants (e.g. `10 <= x` + `JMPZ` -> `OP_JMP_ULT sub=1 #10`).
 fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
     let len = ops.len();
     for i in 1..len {
         let code = ops[i].code;
         if !(OP_ICMP_EQ..=OP_ICMP_SLE).contains(&code) || !matches!(ops[i].ty, TY_I8..=TY_I64 | TY_PTR) {
+            continue;
+        }
+        let sub = ops[i].flags & 7;
+        if sub > 1 {
             continue;
         }
         let d = ops[i].d;
@@ -594,22 +631,60 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         let blk = ops[j].b;
         let cmp_ty = if ops[i].ty == TY_PTR { TY_I64 } else { ops[i].ty };
         let (a, b) = (ops[i].a, ops[i].b);
-        let (fused_code, lhs, rhs) = if jcode == OP_JMPNZ {
-            (OP_JMP_EQ + (code - OP_ICMP_EQ), a, b)
+        let (fused_code, mut fused_flags, lhs, mut rhs) = if sub == 1 {
+            if jcode == OP_JMPNZ {
+                (OP_JMP_EQ + (code - OP_ICMP_EQ), 1u16, a, b)
+            } else {
+                match code {
+                    OP_ICMP_EQ => (OP_JMP_NE, 1u16, a, b),
+                    OP_ICMP_NE => (OP_JMP_EQ, 1u16, a, b),
+                    _ => continue,
+                }
+            }
+        } else if jcode == OP_JMPNZ {
+            (OP_JMP_EQ + (code - OP_ICMP_EQ), 0u16, a, b)
         } else {
             match code {
-                OP_ICMP_EQ => (OP_JMP_NE, a, b),
-                OP_ICMP_NE => (OP_JMP_EQ, a, b),
-                OP_ICMP_ULT => (OP_JMP_ULE, b, a),
-                OP_ICMP_ULE => (OP_JMP_ULT, b, a),
-                OP_ICMP_SLT => (OP_JMP_SLE, b, a),
-                _ => (OP_JMP_SLT, b, a),
+                OP_ICMP_EQ => (OP_JMP_NE, 0u16, a, b),
+                OP_ICMP_NE => (OP_JMP_EQ, 0u16, a, b),
+                OP_ICMP_ULT => (OP_JMP_ULE, 0u16, b, a),
+                OP_ICMP_ULE => (OP_JMP_ULT, 0u16, b, a),
+                OP_ICMP_SLT => (OP_JMP_SLE, 0u16, b, a),
+                _ => (OP_JMP_SLT, 0u16, b, a),
             }
         };
+        // If `OP_JMPZ` swapped a former LHS constant onto `rhs`, fold directly to `OP_JMP_* sub=1` so Pass C DCE
+        // removes the `OP_CONST` (e.g. range patterns `lo <= x` -> `OP_JMP_ULT sub=1, x, #lo`).
+        if fused_flags == 0
+            && (rhs as usize) < max_off
+            && sc.clean_size(rhs, max_off) == tsz(cmp_ty) as u8
+            && sc.writes[rhs as usize] == 1
+        {
+            let mut k = i;
+            while k > 1 {
+                if sc.is_head[k] {
+                    break;
+                }
+                k -= 1;
+                if ops[k].code == OP_CONST
+                    && ops[k].d == rhs
+                    && matches!(ops[k].ty, TY_I8..=TY_I64 | TY_PTR)
+                    && tsz(ops[k].ty) == tsz(cmp_ty)
+                {
+                    let v = ops[k].a as u64 | ((ops[k].b as u64) << 32);
+                    if cmp_imm_ok(fused_code, cmp_ty, v) {
+                        sc.reads[rhs as usize] = sc.reads[rhs as usize].saturating_sub(1);
+                        fused_flags = 1;
+                        rhs = v as u32;
+                    }
+                    break;
+                }
+            }
+        }
         ops[i] = NOP;
         sc.reads[d as usize] = 0;
         sc.writes[d as usize] = sc.writes[d as usize].saturating_sub(1);
-        ops[j] = Op { code: fused_code, ty: cmp_ty, flags: 0, d: blk, a: lhs, b: rhs };
+        ops[j] = Op { code: fused_code, ty: cmp_ty, flags: fused_flags, d: blk, a: lhs, b: rhs };
     }
 }
 
@@ -1572,41 +1647,41 @@ pub(crate) fn optimize_ops(
             *op = NOP;
             continue;
         }
-        // Fold `OP_CONST` + `OP_ADD`/`OP_SUB`/`OP_AND`/`OP_OR` into immediate forms (`TY_I8..=TY_I64`).
-        if matches!(op.ty, TY_I8..=TY_I64) {
+        // Fold `OP_CONST` into immediate arithmetic/shift/compare forms (`TY_I8..=TY_I64 | TY_PTR`).
+        if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let sz = tsz(op.ty) as u8;
             let get_const = |s: u32| -> Option<u64> {
                 let si = s as usize;
                 (si < max_off && sc.const_epoch[si] == bb_ep && sc.slot_sz[si] == sz).then(|| sc.const_val[si])
             };
             match op.code {
-                OP_ADD => {
+                OP_ADD if op.ty != TY_PTR => {
                     if let Some(v) = get_const(op.b).filter(|&v| v <= u32::MAX as u64) {
                         *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     } else if let Some(v) = get_const(op.a).filter(|&v| v <= u32::MAX as u64) {
                         *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
                     }
                 }
-                OP_SUB => {
+                OP_SUB if op.ty != TY_PTR => {
                     if let Some(v) = get_const(op.b).filter(|&v| v <= u32::MAX as u64) {
                         *op = Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     }
                 }
-                OP_AND => {
+                OP_AND if op.ty != TY_PTR => {
                     if let Some(v) = get_const(op.b).filter(|&v| v < 65536) {
                         *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     } else if let Some(v) = get_const(op.a).filter(|&v| v < 65536) {
                         *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
                     }
                 }
-                OP_OR => {
+                OP_OR if op.ty != TY_PTR => {
                     if let Some(v) = get_const(op.b).filter(|&v| v < 65536) {
                         *op = Op { code: OP_ORI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     } else if let Some(v) = get_const(op.a).filter(|&v| v < 65536) {
                         *op = Op { code: OP_ORI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
                     }
                 }
-                OP_SHL | OP_LSHR | OP_ASHR => {
+                OP_SHL | OP_LSHR | OP_ASHR if op.ty != TY_PTR => {
                     let bits = (sz as u64) * 8;
                     if let Some(v) = get_const(op.b).filter(|&v| v < bits) {
                         let code = match op.code {
@@ -1615,6 +1690,18 @@ pub(crate) fn optimize_ops(
                             _ => OP_ASHRI,
                         };
                         *op = Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                    }
+                }
+                OP_ICMP_EQ..=OP_ICMP_SLE | OP_JMP_EQ..=OP_JMP_SLE if (op.flags & 7) == 0 => {
+                    if let Some(v) = get_const(op.b).filter(|&v| cmp_imm_ok(op.code, op.ty, v)) {
+                        op.flags = (op.flags & !7) | 1;
+                        op.b = v as u32;
+                    } else if matches!(op.code, OP_ICMP_EQ | OP_ICMP_NE | OP_JMP_EQ | OP_JMP_NE)
+                        && let Some(v) = get_const(op.a).filter(|&v| cmp_imm_ok(op.code, op.ty, v))
+                    {
+                        op.a = op.b;
+                        op.b = v as u32;
+                        op.flags = (op.flags & !7) | 1;
                     }
                 }
                 _ => {}
@@ -1659,7 +1746,7 @@ pub(crate) fn optimize_ops(
                     sc.const_val[di] = sc.const_val[ai];
                 }
             }
-        } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64) {
+        } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let dsz = sc.clean_size(op.d, max_off);
             if dsz != 0 && dsz == tsz(op.ty) as u8 {
                 let di = op.d as usize;
@@ -1688,6 +1775,10 @@ pub(crate) fn optimize_ops(
             }
         }
     }
+    // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` (incl. `sub=1` `#imm12` and swapped LHS constants) BEFORE backward DCE so
+    // any newly dead `OP_CONST` is compacted out too.
+    coalesce_dest_copies(sc, ops, max_off);
+    fuse_icmp_jmp(sc, ops, max_off);
     // Backward pure-scalar DCE.
     for i in (1..len).rev() {
         let op = ops[i];
@@ -1709,10 +1800,8 @@ pub(crate) fn optimize_ops(
             ops[i] = NOP;
         }
     }
-    // Second coalescing sweep for any `t = expr; dst = copy t` pairs newly exposed by Pass B / DCE.
+    // Second coalescing sweep for any `t = expr; dst = copy t` pairs newly exposed by DCE.
     coalesce_dest_copies(sc, ops, max_off);
-    // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` into a single `OP_JMP_EQ..=OP_JMP_SLE` before compaction & reg caching.
-    fuse_icmp_jmp(sc, ops, max_off);
 
     // --- Pass D: In-place `OP_NOP` compaction + `block_first_op` remapping ---
     let new_len = if ops[1..len].iter().any(|o| o.code == OP_NOP) {
@@ -2399,5 +2488,82 @@ mod tests {
         let n = optimize_ops(&mut sc, &mut bad, &mut blocks, 0, false, true);
         assert_eq!(n, 5);
         assert_eq!(bad[3].code, OP_SHL);
+    }
+
+    #[test]
+    fn fold_const_icmp_and_jmp_imm12_handles_rhs_lhs_swaps_and_signed_bounds() {
+        let mut sc = Scratch::default();
+        let mut blocks = vec![];
+
+        // 1. Enum tag `tag == 3; jmpz fail` -> `OP_JMP_NE sub=1, tag, #3` + `OP_CONST` DCE'd + frameless leaf!
+        let mut tag_eq = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I8, 16, 0, 0),
+            op(OP_CONST, TY_I8, 24, 3, 0),
+            op(OP_ICMP_EQ, TY_I8, 32, 16, 24),
+            op(OP_JMPZ, TY_I8, 0, 32, 7),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut tag_eq, &mut blocks, 0, false, true);
+        assert_eq!(n, 4, "OP_CONST + OP_ICMP_EQ must fold into OP_JMP_NE sub=1 and compact out");
+        assert_eq!(tag_eq[2].code, OP_JMP_NE);
+        assert_eq!(tag_eq[2].flags & 7, 1);
+        assert_eq!((tag_eq[2].d, tag_eq[2].a, tag_eq[2].b), (7, 16, 3));
+        assert_eq!(cb(tag_eq[2].flags), 0, "sub=1 immediate op.b must never get CB register tag");
+        assert_eq!(tag_eq[0].flags, 4, "register-only #imm12 tag check must promote to frameless leaf");
+
+        // 2. LHS constant `0 == ptr; jmpz fail` -> commuted `OP_JMP_NE sub=1, ptr, #0`!
+        let mut ptr_null = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_PTR, 16, 0, 0),
+            op(OP_CONST, TY_PTR, 24, 0, 0),
+            op(OP_ICMP_EQ, TY_PTR, 32, 24, 16),
+            op(OP_JMPZ, TY_I8, 0, 32, 9),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut ptr_null, &mut blocks, 0, false, true);
+        assert_eq!(n, 4);
+        assert_eq!((ptr_null[2].code, ptr_null[2].ty, ptr_null[2].flags & 7), (OP_JMP_NE, TY_I64, 1));
+        assert_eq!((ptr_null[2].d, ptr_null[2].a, ptr_null[2].b), (9, 16, 0));
+
+        // 3. Range lower bound `10 <= x; jmpz fail` -> swapped `OP_JMP_ULT sub=1, x, #10` + `OP_CONST` DCE'd!
+        let mut range_lo = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I64, 16, 0, 0),
+            op(OP_CONST, TY_I64, 24, 10, 0),
+            op(OP_ICMP_ULE, TY_I64, 32, 24, 16),
+            op(OP_JMPZ, TY_I8, 0, 32, 5),
+            op(OP_RET, TY_I8, 0, 0, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut range_lo, &mut blocks, 0, false, true);
+        assert_eq!(n, 4, "swapped LHS const in fuse_icmp_jmp must fold to sub=1 and DCE OP_CONST");
+        assert_eq!((range_lo[2].code, range_lo[2].flags & 7), (OP_JMP_ULT, 1));
+        assert_eq!((range_lo[2].d, range_lo[2].a, range_lo[2].b), (5, 16, 10));
+
+        // 4. Signed `TY_I8` `SLT` with `200` (`-56i8`, >= 128) must NOT fold to `sub=1`; with `42` (< 128) MUST fold
+        //    with `gpr_cons_a_kind == 0` and `gpr_cons_b_kind == 0`.
+        let mut s8_neg = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I8, 16, 0, 0),
+            op(OP_CONST, TY_I8, 24, 200, 0),
+            op(OP_ICMP_SLT, TY_I8, 32, 16, 24),
+            op(OP_RETI, TY_I8, 0, 32, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut s8_neg, &mut blocks, 0, false, true);
+        assert_eq!(n, 5);
+        assert_eq!(s8_neg[3].flags & 7, 0, "TY_I8 signed negative const >= 128 must not fold to sub=1");
+
+        let mut s8_pos = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
+            op(OP_PARAM, TY_I8, 16, 0, 0),
+            op(OP_CONST, TY_I8, 24, 42, 0),
+            op(OP_ICMP_SLT, TY_I8, 32, 16, 24),
+            op(OP_RETI, TY_I8, 0, 32, 0),
+        ];
+        let n = optimize_ops(&mut sc, &mut s8_pos, &mut blocks, 0, false, true);
+        assert_eq!(n, 4);
+        assert_eq!((s8_pos[2].code, s8_pos[2].flags & 7, s8_pos[2].b), (OP_ICMP_SLT, 1, 42));
+        assert_eq!(gpr_cons_a_kind(&s8_pos[2]), 0, "signed TY_I8 sub=1 uses Ext::SignW so CA must be 0");
+        assert_eq!(gpr_cons_b_kind(&s8_pos[2]), (0, 0), "sub=1 immediate op.b must have CB == 0");
     }
 }

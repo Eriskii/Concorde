@@ -797,13 +797,34 @@ impl Cx<'_> {
     }
 
     /// No `UnsafeCell` inside (rustc's `Freeze`), as far as the layout's fields show.
+    /// Whether `t` is `Freeze` (contains no `UnsafeCell`), lock-free cached for frozen base types on `Shared`.
     pub fn freeze(&mut self, t: u32) -> bool {
-        match self.kind_of(t) {
+        const KNOWN: u8 = 1 << 4;
+        const VAL: u8 = 1 << 5;
+        let sh_idx = self.lc.tcx.shared_index(t);
+        if let Some(i) = sh_idx
+            && let Some(v) = self
+                .sh
+                .needs_drop
+                .get()
+                .and_then(|a| a.get(i))
+                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            && v & KNOWN != 0
+        {
+            return v & VAL != 0;
+        }
+        let r = match self.kind_of(t) {
             Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
             Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
             Kind::Array(e, _) => self.freeze(e),
             _ => true,
+        };
+        if let Some(i) = sh_idx
+            && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
+        {
+            slot.fetch_or(KNOWN | if r { VAL } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         }
+        r
     }
 
     /// Whether the unsized tail of `t` is a trait object (its alignment is known only from the vtable).
@@ -854,17 +875,10 @@ impl Cx<'_> {
         }
     }
 
-    /// Whether `t` is `Copy`.
+    /// Whether `t` is `Copy`, lock-free cached across all shards for frozen base types on `Shared`.
     pub fn is_copy(&mut self, t: u32) -> bool {
-        let copy = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
-        self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok
-    }
-
-    /// Does dropping a value of `t` run any code?
-    pub fn needs_drop(&mut self, t: u32) -> bool {
-        if let Some(&r) = self.nd.get(&t) {
-            return r;
-        }
+        const KNOWN: u8 = 1 << 2;
+        const VAL: u8 = 1 << 3;
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(i) = sh_idx
             && let Some(v) = self
@@ -872,11 +886,39 @@ impl Cx<'_> {
                 .needs_drop
                 .get()
                 .and_then(|a| a.get(i))
-                .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
-            && v != 0
+                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            && v & KNOWN != 0
         {
-            let r = v == 2;
-            self.nd.insert(t, r);
+            return v & VAL != 0;
+        }
+        let copy = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
+        let r = self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok;
+        if let Some(i) = sh_idx
+            && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
+        {
+            slot.fetch_or(KNOWN | if r { VAL } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// Does dropping a value of `t` run any code? Checks the lock-free `Shared` base-type bitset first (1 `Relaxed`
+    /// load, zero HashMap probe) before touching per-shard `self.nd`.
+    pub fn needs_drop(&mut self, t: u32) -> bool {
+        const KNOWN: u8 = 1 << 0;
+        const VAL: u8 = 1 << 1;
+        let sh_idx = self.lc.tcx.shared_index(t);
+        if let Some(i) = sh_idx
+            && let Some(v) = self
+                .sh
+                .needs_drop
+                .get()
+                .and_then(|a| a.get(i))
+                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            && v & KNOWN != 0
+        {
+            return v & VAL != 0;
+        }
+        if let Some(&r) = self.nd.get(&t) {
             return r;
         }
         self.nd.insert(t, false);
@@ -901,7 +943,7 @@ impl Cx<'_> {
         if let Some(i) = sh_idx
             && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
         {
-            slot.store(if r { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+            slot.fetch_or(KNOWN | if r { VAL } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         }
         r
     }

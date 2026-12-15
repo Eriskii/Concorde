@@ -18,7 +18,7 @@
 //!   prefix are resolved once per build instead of once per shard.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Attribute bits (`Shared::attr_bits`).
 pub mod ab {
@@ -119,7 +119,8 @@ pub struct Shared {
     pub layouts: OnceLock<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
     /// Per base type (`t < shared_below`): `0` = unknown, `1` = `fix_shapes` made no edits, `2` = needed fix.
     pub clean_shapes: OnceLock<Box<[AtomicU8]>>,
-    /// Per base type (`t < shared_below`): `0` = unknown, `1` = `needs_drop == false`, `2` = `needs_drop == true`.
+    /// Per base type (`t < shared_below`): bit-packed `AtomicU8` flags (`ty.rs`):
+    /// bits 0..2 = `needs_drop`, bits 2..4 = `is_copy`, bits 4..6 = `freeze` (`KNOWN` + `VAL` each).
     pub needs_drop: OnceLock<Box<[AtomicU8]>>,
     /// 64-stripe shared layout cache for shard-local monomorphized types (`t >= shared_below`) keyed by canonical form.
     pub canon_layouts: Stripes<concorde_layout::L>,
@@ -127,7 +128,11 @@ pub struct Shared {
     pub prefix: OnceLock<crate::canon::Prefix>,
     /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
     pub consts: Stripes<crate::ceval_share::Shared>,
-    /// Zero-alloc 64-stripe shared cache for 0-arg and 1-arg base trait instances (`((item as u64) << 32) | arg0`).
+    /// Lock-free 16,384-entry direct-mapped seqlock cache for 0/1-arg base trait resolutions (`Item` <= 2 args / `Virtual`).
+    pub fast_instances: FastInstCache,
+    /// True once any 0/1-arg base instance overflowed `fast_instances` (`>= 3` args, `Shim`, `Unresolved`) into `base_instances`.
+    pub has_base_fallback: AtomicBool,
+    /// Fallback 64-stripe cache for 0/1-arg base trait instances that don't fit `fast_instances`.
     pub base_instances: StripesU64<concorde_ty::solve_cpu::Instance>,
     /// Resolved multi-arg trait instances whose input and output arguments lie in the shared prefix, by `[item, args..]`.
     pub instances: Stripes<concorde_ty::solve_cpu::Instance>,
@@ -166,6 +171,105 @@ impl<V: Clone> Stripes<V> {
         if !g.contains_key(key) {
             g.insert(key.into(), v);
         }
+    }
+}
+
+const INST_CACHE_BITS: usize = 14;
+const INST_CACHE_LEN: usize = 1 << INST_CACHE_BITS;
+const INST_CACHE_MASK: usize = INST_CACHE_LEN - 1;
+
+#[repr(align(32))]
+struct FastInstSlot {
+    /// Even non-zero = published snapshot; odd = active writer; 0 = empty.
+    seq: AtomicU64,
+    key: AtomicU64,
+    /// `(tag << 32) | def_or_method`: 1 = Item(0), 2 = Item(1), 3 = Item(2), 4 = Virtual.
+    val0: AtomicU64,
+    /// Item: `(arg1 << 32) | arg0`; Virtual: `slot as u64`.
+    val1: AtomicU64,
+}
+
+/// Lock-free 16,384-entry direct-mapped seqlock cache for 0/1-arg base trait resolutions (zero mutexes across shards).
+pub struct FastInstCache {
+    slots: Box<[FastInstSlot]>,
+}
+
+impl FastInstCache {
+    fn new() -> Self {
+        Self {
+            slots: (0..INST_CACHE_LEN)
+                .map(|_| FastInstSlot {
+                    seq: AtomicU64::new(0),
+                    key: AtomicU64::new(0),
+                    val0: AtomicU64::new(0),
+                    val1: AtomicU64::new(0),
+                })
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn idx(key: u64) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - INST_CACHE_BITS)) as usize & INST_CACHE_MASK
+    }
+
+    #[inline]
+    pub fn get(&self, key: u64) -> Option<concorde_ty::solve_cpu::Instance> {
+        let slot = &self.slots[Self::idx(key)];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        let k = slot.key.load(Ordering::Relaxed);
+        if k != key {
+            return None;
+        }
+        let v0 = slot.val0.load(Ordering::Relaxed);
+        let v1 = slot.val1.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        let tag = (v0 >> 32) as u32;
+        let def = v0 as u32;
+        match tag {
+            1 => Some(concorde_ty::solve_cpu::Instance::Item { def, args: Vec::new() }),
+            2 => Some(concorde_ty::solve_cpu::Instance::Item { def, args: vec![v1 as u32] }),
+            3 => Some(concorde_ty::solve_cpu::Instance::Item { def, args: vec![v1 as u32, (v1 >> 32) as u32] }),
+            4 => Some(concorde_ty::solve_cpu::Instance::Virtual { method: def, slot: v1 as u32 }),
+            _ => None,
+        }
+    }
+
+    /// Attempts to publish `inst` under `key`; returns `false` only if `inst`'s shape does not fit the compact cache.
+    #[inline]
+    pub fn put(&self, key: u64, inst: &concorde_ty::solve_cpu::Instance) -> bool {
+        let (v0, v1) = match inst {
+            concorde_ty::solve_cpu::Instance::Item { def, args } if args.len() <= 2 => {
+                let tag = (1 + args.len()) as u64;
+                let a0 = args.first().copied().unwrap_or(0) as u64;
+                let a1 = args.get(1).copied().unwrap_or(0) as u64;
+                ((tag << 32) | (*def as u64), (a1 << 32) | a0)
+            }
+            concorde_ty::solve_cpu::Instance::Virtual { method, slot } => {
+                ((4u64 << 32) | (*method as u64), *slot as u64)
+            }
+            _ => return false,
+        };
+        let slot = &self.slots[Self::idx(key)];
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return true;
+        }
+        if slot.seq.compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return true;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        slot.key.store(key, Ordering::Relaxed);
+        slot.val0.store(v0, Ordering::Relaxed);
+        slot.val1.store(v1, Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        true
     }
 }
 
@@ -223,11 +327,17 @@ impl crate::cx::Cx<'_> {
                 return inst.clone();
             }
             let shared_p = self.shares().filter(|&p| crate::ceval_share::old_args(p, args));
-            if shared_p.is_some()
-                && let Some(inst) = self.sh.base_instances.get(k)
-            {
-                self.inst_cache_1.insert(k, inst.clone());
-                return inst;
+            if shared_p.is_some() {
+                if let Some(inst) = self.sh.fast_instances.get(k) {
+                    self.inst_cache_1.insert(k, inst.clone());
+                    return inst;
+                }
+                if self.sh.has_base_fallback.load(Ordering::Relaxed)
+                    && let Some(inst) = self.sh.base_instances.get(k)
+                {
+                    self.inst_cache_1.insert(k, inst.clone());
+                    return inst;
+                }
             }
             let inst = self.resolve_instance_uncached(item, args);
             if let Some(p) = shared_p {
@@ -237,8 +347,11 @@ impl crate::cx::Cx<'_> {
                     }
                     Instance::Virtual { .. } | Instance::Unresolved(..) => true,
                 };
-                if shareable {
+                if shareable && !self.sh.fast_instances.put(k, &inst) {
                     self.sh.base_instances.put(k, inst.clone());
+                    if !self.sh.has_base_fallback.load(Ordering::Relaxed) {
+                        self.sh.has_base_fallback.store(true, Ordering::Relaxed);
+                    }
                 }
             }
             self.inst_cache_1.insert(k, inst.clone());
@@ -289,6 +402,8 @@ impl Shared {
             canon_layouts: Stripes::new(),
             prefix: OnceLock::new(),
             consts: Stripes::new(),
+            fast_instances: FastInstCache::new(),
+            has_base_fallback: AtomicBool::new(false),
             base_instances: StripesU64::new(),
             instances: Stripes::new(),
             infer_origin: Default::default(),
@@ -392,5 +507,26 @@ mod tests {
                 assert_eq!(fast, slow, "lo {lo} hi {hi}");
             }
         }
+    }
+
+    #[test]
+    fn fast_inst_cache_roundtrips_items_and_virtuals_lock_free() {
+        use concorde_ty::solve_cpu::Instance;
+        let c = super::FastInstCache::new();
+        let i0 = Instance::Item { def: 11, args: vec![] };
+        let i1 = Instance::Item { def: 22, args: vec![101] };
+        let i2 = Instance::Item { def: 33, args: vec![201, 202] };
+        let i3 = Instance::Item { def: 44, args: vec![1, 2, 3] };
+        let v = Instance::Virtual { method: 55, slot: 4 };
+        assert!(c.put(1, &i0));
+        assert!(c.put(2, &i1));
+        assert!(c.put(3, &i2));
+        assert!(!c.put(4, &i3), "3-arg Item must fall back to StripesU64");
+        assert!(c.put(5, &v));
+        assert_eq!(c.get(1), Some(i0));
+        assert_eq!(c.get(2), Some(i1));
+        assert_eq!(c.get(3), Some(i2));
+        assert_eq!(c.get(4), None);
+        assert_eq!(c.get(5), Some(v));
     }
 }

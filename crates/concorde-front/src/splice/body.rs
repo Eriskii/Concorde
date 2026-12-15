@@ -7,7 +7,7 @@
 //! skips such nodes (its `dead` input), while the ancestors of a nested item stay visible so the item is lowered.
 
 use super::{Cx, Queue, flag};
-use concorde_expand::arena::NONE;
+use concorde_expand::arena::{Arena, NONE};
 use concorde_syntax::ast as k;
 use std::cmp::Reverse;
 
@@ -19,22 +19,45 @@ fn is_item(kind: u16) -> bool {
     ((k::MOD..=k::MACRO2).contains(&kind) && kind != k::FILE) || kind == k::MACRO_CALL || kind == k::REUSE
 }
 
-impl Cx<'_> {
+/// Zero-allocation iterator over the contiguous root nodes of a macro expansion under `parent`.
+#[derive(Clone, Copy)]
+pub(super) struct ExpRoots<'a> {
+    arena: &'a Arena,
+    parent: u32,
+    cur: u32,
+}
+
+impl Iterator for ExpRoots<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        let r = self.cur;
+        if r == NONE || (r as usize) >= self.arena.len() {
+            return None;
+        }
+        let ru = r as usize;
+        if self.arena.parent[ru] != self.parent {
+            return None;
+        }
+        let sz = self.arena.size[ru];
+        if sz == 0 {
+            return None;
+        }
+        self.cur = r.saturating_add(sz);
+        Some(r)
+    }
+}
+
+impl<'a> Cx<'a> {
     /// The roots of the expansion of macro node `i` (contiguous, each with `i` as its parent), if it was expanded.
-    pub(super) fn exp_roots(&self, i: u32) -> Option<Vec<u32>> {
+    #[inline]
+    pub(super) fn exp_roots(&self, i: u32) -> Option<ExpRoots<'a>> {
         let e = self.exp_at[i as usize];
         if e == NONE {
             return None;
         }
-        let a = &self.ex.arena;
-        let mut r = self.ex.expansions[e as usize].root;
-        let mut out = vec![];
-        // A root of size 0 (an empty parse of the expansion) would never advance.
-        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i && a.size[r as usize] != 0 {
-            out.push(r);
-            r = r.saturating_add(a.size[r as usize]);
-        }
-        Some(out)
+        Some(ExpRoots { arena: &self.ex.arena, parent: i, cur: self.ex.expansions[e as usize].root })
     }
 
     /// The expansion of item `i` if its output is a list of statements (an attribute macro or custom derive on an
@@ -82,16 +105,20 @@ impl Cx<'_> {
             if let Some(e) = stmts
                 && ex.expansions[e as usize].macro_id != NONE
             {
-                for r in self.exp_roots(i).unwrap_or_default() {
-                    self.body(r, parent);
+                if let Some(roots) = self.exp_roots(i) {
+                    for r in roots {
+                        self.body(r, parent);
+                    }
                 }
                 return;
             }
             let mut q = Queue::new();
             self.item(i, parent, &mut q);
             self.drain(q, parent);
-            if stmts.is_some() {
-                for r in self.exp_roots(i).unwrap_or_default() {
+            if stmts.is_some()
+                && let Some(roots) = self.exp_roots(i)
+            {
+                for r in roots {
                     self.body(r, parent);
                 }
             }
@@ -124,7 +151,7 @@ impl Cx<'_> {
             if let (Some(m), None) = (inner.next(), inner.next())
                 && a.kind(m) == k::E_MACRO
                 && let Some(roots) = self.exp_roots(m as u32)
-                && roots.iter().all(|&r| is_stmt(a.kind(r as usize)))
+                && roots.clone().all(|r| is_stmt(a.kind(r as usize)))
             {
                 let before = self.rows.len();
                 for r in roots {

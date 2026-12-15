@@ -2374,3 +2374,143 @@ fn multi_arg_frameless_and_callee_saved_x19_x22_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "x19_x22_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 22 Rule-0 test: immediate `#imm12` (`sub = 1`, `0..4096`) compare (`OP_ICMP_*`) and compare-and-branch
+/// (`OP_JMP_*`) across all 6 conditions (`EQ/NE/ULT/ULE/SLT/SLE`), all widths (`I8/I16/I32/I64/PTR`, including signed
+/// negative `i8`/`i16` values and boundary immediates `0`/`4095`), `CA` (`x12`/`x19`) register caching, `cons == 0`
+/// guard on narrow signed `SLT`/`SLE`, and 100% GPU == CPU byte-identity.
+#[test]
+fn cmp_and_jmp_imm12_all_conds_widths_and_cache_match_cpu_twin() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    let ca = |k: u16| k << FLAG_CA_SHIFT;
+    let fd = |k: u16| k << FLAG_FD_SHIFT;
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 4, blocks: 128 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let main_start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let assert_icmp = |b: &mut FuncBuilder, code: u8, ty: u8, flags: u16, lhs: u32, imm: u32, expect: bool| {
+            let c = b.slot(TY_I8);
+            b.op(code, ty, 1 | flags | FLAG_DEAD_D, c, lhs, imm);
+            if expect {
+                b.jmp_z(c, trap);
+            } else {
+                b.jmp_nz(c, trap);
+            }
+        };
+        let assert_jmp = |b: &mut FuncBuilder, code: u8, ty: u8, flags: u16, lhs: u32, imm: u32, expect: bool| {
+            let ok = b.new_block();
+            if expect {
+                b.op(code, ty, 1 | flags, ok.0, lhs, imm);
+                b.br(trap);
+            } else {
+                b.op(code, ty, 1 | flags, trap.0, lhs, imm);
+                b.br(ok);
+            }
+            b.place(ok);
+        };
+
+        // 1. `TY_I8` signed negative `-5` (`0xFB = 251u8`):
+        //    - unsigned `ULT/ULE 10` are FALSE (`251 >= 10`), `EQ 251` is TRUE, `NE 0` is TRUE.
+        //    - signed `SLT/SLE 10` and `SLT/SLE 0` are TRUE (`-5 < 0`), even if `CA=1` (`w12 = 251` unsigned!) is set
+        //      because `sub=1` signed `TY_I8` uses `ldrsb` (`cons == 0`, must NOT substitute zero-ext `w12`)!
+        let s_neg5 = b.slot(TY_I8);
+        b.op(OP_CONST, TY_I8, fd(1), s_neg5, 0xFB, 0);
+        assert_icmp(&mut b, OP_ICMP_EQ, TY_I8, ca(1), s_neg5, 251, true);
+        assert_icmp(&mut b, OP_ICMP_NE, TY_I8, ca(1), s_neg5, 0, true);
+        assert_icmp(&mut b, OP_ICMP_ULT, TY_I8, ca(1), s_neg5, 10, false);
+        assert_icmp(&mut b, OP_ICMP_ULE, TY_I8, ca(1), s_neg5, 251, true);
+        assert_icmp(&mut b, OP_ICMP_SLT, TY_I8, ca(1), s_neg5, 0, true);
+        assert_icmp(&mut b, OP_ICMP_SLE, TY_I8, ca(1), s_neg5, 10, true);
+        assert_jmp(&mut b, OP_JMP_EQ, TY_I8, ca(1), s_neg5, 251, true);
+        assert_jmp(&mut b, OP_JMP_NE, TY_I8, ca(1), s_neg5, 251, false);
+        assert_jmp(&mut b, OP_JMP_ULT, TY_I8, ca(1), s_neg5, 252, true);
+        assert_jmp(&mut b, OP_JMP_ULE, TY_I8, ca(1), s_neg5, 250, false);
+        assert_jmp(&mut b, OP_JMP_SLT, TY_I8, ca(1), s_neg5, 0, true);
+        assert_jmp(&mut b, OP_JMP_SLE, TY_I8, ca(1), s_neg5, 0, true);
+
+        // 2. `TY_I16` signed negative `-200` (`0xFF38 = 65336u16`): `SLT 0` true, `ULT 4095` false.
+        let s_neg200 = b.konst_new(TY_I16, (-200i16) as u16 as u64);
+        assert_icmp(&mut b, OP_ICMP_SLT, TY_I16, 0, s_neg200, 0, true);
+        assert_icmp(&mut b, OP_ICMP_SLE, TY_I16, 0, s_neg200, 4095, true);
+        assert_icmp(&mut b, OP_ICMP_ULT, TY_I16, 0, s_neg200, 4095, false);
+        assert_jmp(&mut b, OP_JMP_SLT, TY_I16, 0, s_neg200, 1, true);
+        assert_jmp(&mut b, OP_JMP_ULE, TY_I16, 0, s_neg200, 4095, false);
+
+        // 3. `TY_I32` signed negative `-1` (`0xFFFF_FFFF`) and `4095` boundary in callee-saved `x19` (`k = 4`):
+        let s_m1 = b.slot(TY_I32);
+        b.op(OP_CONST, TY_I32, fd(4) | FLAG_REG_ONLY_D, s_m1, 0xFFFF_FFFF, 0);
+        assert_icmp(&mut b, OP_ICMP_SLT, TY_I32, ca(4), s_m1, 0, true);
+        assert_icmp(&mut b, OP_ICMP_ULT, TY_I32, ca(4), s_m1, 4095, false);
+        assert_jmp(&mut b, OP_JMP_SLE, TY_I32, ca(4), s_m1, 0, true);
+        let s_4095 = b.slot(TY_I32);
+        b.op(OP_CONST, TY_I32, fd(4) | FLAG_REG_ONLY_D, s_4095, 4095, 0);
+        assert_icmp(&mut b, OP_ICMP_EQ, TY_I32, ca(4), s_4095, 4095, true);
+        assert_icmp(&mut b, OP_ICMP_ULT, TY_I32, ca(4), s_4095, 4095, false);
+        assert_icmp(&mut b, OP_ICMP_ULE, TY_I32, ca(4), s_4095, 4095, true);
+        assert_jmp(&mut b, OP_JMP_EQ, TY_I32, ca(4), s_4095, 4095, true);
+
+        // 4. `TY_I64` negative `-1` and `42` in `x19` (`k = 4`):
+        let s_i64_m1 = b.slot(TY_I64);
+        b.op(OP_CONST, TY_I64, fd(4) | FLAG_REG_ONLY_D, s_i64_m1, 0xFFFF_FFFF, 0xFFFF_FFFF);
+        assert_icmp(&mut b, OP_ICMP_SLT, TY_I64, ca(4), s_i64_m1, 0, true);
+        assert_icmp(&mut b, OP_ICMP_ULT, TY_I64, ca(4), s_i64_m1, 1, false);
+        assert_jmp(&mut b, OP_JMP_SLT, TY_I64, ca(4), s_i64_m1, 100, true);
+        let s_i64_42 = b.slot(TY_I64);
+        b.op(OP_CONST, TY_I64, fd(4) | FLAG_REG_ONLY_D, s_i64_42, 42, 0);
+        assert_jmp(&mut b, OP_JMP_EQ, TY_I64, ca(4), s_i64_42, 42, true);
+        assert_jmp(&mut b, OP_JMP_SLE, TY_I64, ca(4), s_i64_42, 42, true);
+        assert_jmp(&mut b, OP_JMP_SLT, TY_I64, ca(4), s_i64_42, 42, false);
+
+        // 5. `TY_PTR` (`EQ/NE/ULT/ULE` against null `0` and non-null `4095`):
+        let s_null = b.slot(TY_PTR);
+        b.op(OP_CONST, TY_PTR, fd(4) | FLAG_REG_ONLY_D, s_null, 0, 0);
+        assert_icmp(&mut b, OP_ICMP_EQ, TY_PTR, ca(4), s_null, 0, true);
+        assert_icmp(&mut b, OP_ICMP_NE, TY_PTR, ca(4), s_null, 0, false);
+        assert_jmp(&mut b, OP_JMP_EQ, TY_PTR, ca(4), s_null, 0, true);
+        assert_jmp(&mut b, OP_JMP_ULT, TY_PTR, ca(4), s_null, 1, true);
+        assert_jmp(&mut b, OP_JMP_ULE, TY_PTR, ca(4), s_null, 0, true);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 2, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[main_start].flags = 5;
+        m.ops.as_mut_slice()[main_start].a += 16;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "cmp_imm12_whole").expect("cmp_imm12_whole compiles");
+    assert!(codesign_ok(&path), "cmp_imm12_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "cmp_imm12_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/cmp_imm12_strip"), format!("{c}/cmp_imm12_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "cmp_imm12_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "cmp_imm12_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "cmp_imm12_strip: ok={ok} out={out:?}");
+}

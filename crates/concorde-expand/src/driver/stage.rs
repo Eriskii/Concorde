@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::bindings::Tables;
-use crate::expand::{ExpandCaps, ExpandError, ExpandScratch};
+use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, with_worker_scratch};
 use crate::isa::{MS_OK, PS_OK};
 use crate::matcher::match_arm;
 use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry, write_plan_raw};
@@ -350,29 +350,30 @@ impl Expander {
             (0..n_blocks).map(|_| Mutex::new(Vec::new())).collect();
         let next = AtomicUsize::new(0);
         let work = |_id: usize| {
-            let mut scr = ExpandScratch::default();
-            loop {
-                let b = next.fetch_add(1, Ordering::Relaxed);
-                if b >= n_blocks {
-                    break;
-                }
-                let g_lo = b * GROUP_BLOCK;
-                let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
-                let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
-                for &(lo, hi) in &groups[g_lo..g_hi] {
-                    let e = self.expansions[jobs[lo].0 as usize];
-                    let tab = self.match_expansion(&e, &mut scr);
-                    for &(_, i) in &jobs[lo..hi] {
-                        let Piece::Plan(d) = pieces[i] else { unreachable!() };
-                        let r = match &tab {
-                            Ok(()) => self.plan_region(d, &e, &scr.tab),
-                            Err(msg) => Err(msg.clone()),
-                        };
-                        local.push((i, r));
+            with_worker_scratch(|scr| {
+                loop {
+                    let b = next.fetch_add(1, Ordering::Relaxed);
+                    if b >= n_blocks {
+                        break;
                     }
+                    let g_lo = b * GROUP_BLOCK;
+                    let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
+                    let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
+                    for &(lo, hi) in &groups[g_lo..g_hi] {
+                        let e = self.expansions[jobs[lo].0 as usize];
+                        let tab = self.match_expansion(&e, scr);
+                        for &(_, i) in &jobs[lo..hi] {
+                            let Piece::Plan(d) = pieces[i] else { unreachable!() };
+                            let r = match &tab {
+                                Ok(()) => self.plan_region(d, &e, &scr.tab),
+                                Err(msg) => Err(msg.clone()),
+                            };
+                            local.push((i, r));
+                        }
+                    }
+                    *blocks[b].lock().unwrap() = local;
                 }
-                *blocks[b].lock().unwrap() = local;
-            }
+            });
         };
         self.par(groups.len(), &work);
         let mut out: Vec<Option<PlanOut>> = (0..pieces.len()).map(|_| None).collect();

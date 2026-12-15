@@ -59,16 +59,20 @@ pub(super) fn dirty(ex: &Expander, exp_at: &[u32]) -> (Vec<AtomicU8>, bool) {
 }
 
 /// Old nodes per unit of work of `dirty`.
-const DIRTY_BLOCK: usize = 1 << 15;
+const DIRTY_BLOCK: usize = 1 << 13;
 
 /// Writes one file's rows and runs at `b` of the columns `dst` (head, parent, size, tok_lo, tok_hi, payload, old,
-/// flags), applying `cfg_attr` to each node (`c`: the file's crate).
+/// flags), applying `cfg_attr` to each node (`c`: the file's crate). Also returns whether any written node had a pin
+/// syntax flag bit (`F_SELF_PIN | F_TY_PIN`), letting the caller skip the second `find_unsupported` scan over `head`
+/// on clean files.
 ///
 /// # Safety
 /// `b..b + w.n` of every column is in bounds and written by this call only.
-pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[Dst<u32>; 8]) -> CfgAttrStats {
+pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[Dst<u32>; 8]) -> (CfgAttrStats, bool) {
+    const PIN_MASK: u32 = (concorde_syntax::ast::F_SELF_PIN | concorde_syntax::ast::F_TY_PIN) << 16;
     let a = &ex.arena;
     let mut st = CfgAttrStats::default();
+    let mut head_or = 0u32;
     let mut at = b as usize;
     let (d0, d1, d2, d3, d4, d5, d6, d7) =
         (dst[0].0, dst[1].0, dst[2].0, dst[3].0, dst[4].0, dst[5].0, dst[6].0, dst[7].0);
@@ -82,6 +86,7 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
         let flags = r[7];
         // First node of the row (or single emitted node).
         let head = r[0];
+        head_or |= head;
         let parent = if r[1] == NONE { NONE } else { r[1] + b };
         let size = r[2];
         let mut tok_lo = r[3];
@@ -124,6 +129,7 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     }
                     const ATTR_K: u32 = k::ATTR as u32;
                     for (i, &h) in a.head[o0..o1].iter().enumerate() {
+                        head_or |= h;
                         if (h & 0xFFFF) == ATTR_K && (h >> 16) & 1 == 0 {
                             let mut pl = a.payload[o0 + i];
                             if pl == concorde_lex::sym::S_CFG_ATTR {
@@ -140,6 +146,7 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                 for j in 1..len {
                     let o = (base_old + j) as usize;
                     let head = a.head[o];
+                    head_or |= head;
                     let parent = a.parent[o].wrapping_add(par_shift);
                     let size = a.size[o];
                     let mut tok_lo = a.tok_lo[o];
@@ -162,13 +169,13 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
             }
         }
     }
-    st
+    (st, head_or & PIN_MASK != 0)
 }
 
 /// The type paths and trait bounds of one file's nodes (`head`, `size`, `flags` of its placed range) that lie under
 /// one of its body `leaves` (ascending local numbers) and are not flagged `NOT_HEADER`: every record the header pass
 /// can write for the file's bodies is one of them (its walk visits the nodes of each body once and counts such nodes
-/// only).
+/// only, skipping entire `NOT_HEADER` subtrees by `size[j]`).
 pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u32]) -> usize {
     use concorde_syntax::ast::{TRAIT_BOUND, TY_PATH};
     if leaves.is_empty() {
@@ -194,8 +201,10 @@ pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u3
             if kd == TY_PATH || kd == TRAIT_BOUND {
                 n += 1;
             }
+            j += 1;
+        } else {
+            j += (size[j] as usize).max(1);
         }
-        j += 1;
     }
     n
 }

@@ -54,9 +54,18 @@ pub fn rebase(x: u32, base_len: u32) -> u32 {
 }
 
 pub fn well_known() -> WellKnown {
-    let mut w = WellKnown::from_lookup(preseeded);
-    w.syms[wk::DOLLAR_CRATE] = DOLLAR_CRATE;
-    w
+    static WK: std::sync::OnceLock<WellKnown> = std::sync::OnceLock::new();
+    WK.get_or_init(|| {
+        let mut w = WellKnown::from_lookup(preseeded);
+        w.syms[wk::DOLLAR_CRATE] = DOLLAR_CRATE;
+        w
+    })
+    .clone()
+}
+
+fn ty_well_known() -> TyWellKnown {
+    static TYWK: std::sync::OnceLock<TyWellKnown> = std::sync::OnceLock::new();
+    TYWK.get_or_init(|| TyWellKnown::from_lookup(preseeded)).clone()
 }
 
 fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
@@ -271,7 +280,7 @@ pub fn stage(
         crates,
         mod_files: m.mod_files.clone(),
         wk: well_known(),
-        tywk: TyWellKnown::from_lookup(preseeded),
+        tywk: ty_well_known(),
         n_symbols: ex.syms.len(),
         base_len: tb.base_len,
     })

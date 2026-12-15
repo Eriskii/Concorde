@@ -14,7 +14,7 @@ use concorde_expand::driver::Expander;
 pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
     let n = ex.expansions.len();
     let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
-    let root_exp = RootMap::new(roots);
+    let root_exp = RootMap::new(n, roots);
     // Parent expansion (the one whose output holds the call); NONE for a call in a source file. Walks up the arena
     // from every call, so it is cut over a few threads (`PARENT_THREADS`; the order of the result does not depend on
     // them).
@@ -89,7 +89,7 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
 }
 
 /// Threads of `ranks`' walks up the arena.
-const PARENT_THREADS: usize = 4;
+const PARENT_THREADS: usize = 8;
 
 /// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
 /// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).
@@ -100,9 +100,8 @@ struct RootMap {
 }
 
 impl RootMap {
-    fn new(items: impl Iterator<Item = (u32, u32)>) -> RootMap {
-        let items: Vec<(u32, u32)> = items.collect();
-        let cap = (items.len() * 2).next_power_of_two().max(16);
+    fn new(max_items: usize, items: impl Iterator<Item = (u32, u32)>) -> RootMap {
+        let cap = (max_items * 2).next_power_of_two().max(16);
         let mut m = RootMap { keys: vec![NONE; cap], vals: vec![NONE; cap], mask: cap - 1 };
         for (k, v) in items {
             let mut s = m.slot(k);

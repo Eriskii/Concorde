@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::builtins::Call;
-use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, plan_rules_with};
+use crate::expand::{ExpandCaps, ExpandError, plan_rules_with, with_worker_scratch};
 use crate::isa::PS_NEEDS_HOST;
 use crate::plan::{Cols, PlanOut, write_plan_raw};
 use concorde_cpu::RawSlice;
@@ -87,23 +87,25 @@ impl Expander {
         order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
         let (prog, toks, src) = (&self.prog, &self.toks, &self.src);
         let work = |_id: usize| {
-            let mut scr = ExpandScratch::default();
-            loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= n {
-                    break;
+            with_worker_scratch(|scr| {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= n {
+                        break;
+                    }
+                    let j = order[k] as usize;
+                    let job = &jobs[j];
+                    let caps = ExpandCaps::default();
+                    let r =
+                        plan_rules_with(prog, job.m, toks, src, job.call.args, job.ctx_base, scr, caps, None, defer);
+                    let p = match r {
+                        Ok((arm, plan)) => Planned::Done { arm, plan },
+                        Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
+                        Err(e) => Planned::Fail(error_message(e)),
+                    };
+                    *slots[j].lock().unwrap() = Some(p);
                 }
-                let j = order[k] as usize;
-                let job = &jobs[j];
-                let caps = ExpandCaps::default();
-                let r = plan_rules_with(prog, job.m, toks, src, job.call.args, job.ctx_base, &mut scr, caps, None, defer);
-                let p = match r {
-                    Ok((arm, plan)) => Planned::Done { arm, plan },
-                    Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
-                    Err(e) => Planned::Fail(error_message(e)),
-                };
-                *slots[j].lock().unwrap() = Some(p);
-            }
+            });
             also();
         };
         self.par(n + also_n, &work);

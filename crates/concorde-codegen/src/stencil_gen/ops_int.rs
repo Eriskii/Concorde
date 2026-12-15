@@ -293,6 +293,28 @@ pub fn emit_cmp(a: &mut Asm, ty: u8, kind: u8) -> u32 {
     }
 }
 
+/// Emit load + immediate compare (`0..4096` in `S_B`, `K_ADD12`) for kind (0 eq, 1 ne, 2 ult, 3 ule, 4 slt, 5 sle);
+/// returns the condition that holds when the comparison is true.
+pub fn emit_cmp_imm(a: &mut Asm, ty: u8, kind: u8) -> u32 {
+    let signed = kind >= 4;
+    let s = sz(ty);
+    let e = if signed { sext_for(ty) } else { Ext::Zero };
+    ldv(a, ty, e, 0, S_A);
+    a.addsub_imm(true, true, s == 3, ZR, 0, 0, false);
+    a.hole(K_ADD12, S_B);
+    match kind {
+        0 => EQ,
+        1 => NE,
+        2 => LO,
+        3 => LS,
+        4 => LT,
+        _ => LE,
+    }
+}
+
+/// Types supporting immediate `#imm12` compare (`sub = 1`): unsigned/eq includes `TY_PTR`, signed uses `INT_TYS`.
+pub const CMP_IMM_UTYS: [u8; 5] = [TY_I8, TY_I16, TY_I32, TY_I64, TY_PTR];
+
 fn compares(g: &mut Gen) {
     for (i, code) in
         [OP_ICMP_EQ, OP_ICMP_NE, OP_ICMP_ULT, OP_ICMP_ULE, OP_ICMP_SLT, OP_ICMP_SLE].into_iter().enumerate()
@@ -302,6 +324,14 @@ fn compares(g: &mut Gen) {
             a.cset(0, c);
             a.st(0, 0, SP, S_D);
         });
+        let imm_tys: &[u8] = if i < 4 { &CMP_IMM_UTYS } else { &INT_TYS };
+        for &ty in imm_tys {
+            let mut a = Asm::new();
+            let c = emit_cmp_imm(&mut a, ty, i as u8);
+            a.cset(0, c);
+            a.st(0, 0, SP, S_D);
+            g.def(code, ty, 1, a);
+        }
     }
 }
 

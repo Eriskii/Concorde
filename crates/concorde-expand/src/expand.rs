@@ -35,6 +35,22 @@ impl ExpandScratch {
     }
 }
 
+/// Runs `f` with a thread-local reusable `ExpandScratch` (avoiding per-round heap allocations and `stamp` zeroing on
+/// persistent pool workers), falling back to a fresh scratch only if re-entrantly borrowed.
+pub fn with_worker_scratch<R>(f: impl FnOnce(&mut ExpandScratch) -> R) -> R {
+    thread_local! {
+        static WORKER_SCR: std::cell::RefCell<ExpandScratch> = std::cell::RefCell::new(ExpandScratch::default());
+    }
+    WORKER_SCR.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut scr = ExpandScratch::default();
+            f(&mut scr)
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpandError {
     /// No arm matched; the status of each arm.

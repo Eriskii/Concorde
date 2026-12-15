@@ -36,8 +36,7 @@ impl Fx<'_, '_, '_> {
     /// The local is (re)initialized whole: its flag is set and no part of it is moved out.
     pub fn set_local_flag(&mut self, node: u32) {
         if let Some(&f) = self.lflag.get(&node) {
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, f, one);
+            self.set_flag(f, 1);
             self.clear_parts(f, &[]);
         }
     }
@@ -178,8 +177,7 @@ impl Fx<'_, '_, '_> {
 
     pub fn set_flag_for(&mut self, lhs: u32) {
         if let Some(flag) = self.cap_ent_flag(lhs) {
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, one);
+            self.set_flag(flag, 1);
             return;
         }
         if self.nk(lhs) == k::E_PATH
@@ -226,13 +224,9 @@ impl Fx<'_, '_, '_> {
         self.drop_value(pl, ty)
     }
 
-    /// Registers a temporary at `pl` that needs drop: dropped by its statement (`temps`), or, while a `let`
-    /// initializer extends it (`extending`), at the end of the `let`'s scope (`extend_to`), after its bindings (`ext_at`
-    /// keeps the extended temporaries before the bindings' entries). Its flag is left in `reg_temp_flag`.
     pub fn reg_temp(&mut self, pl: Pl, ty: u32) {
         let flag = self.flag_slot();
-        let one = self.konst(TY_I8, 1);
-        self.b.copy(TY_I8, flag, one);
+        self.set_flag(flag, 1);
         let e = self.new_ent(pl, ty, flag);
         self.reg_temp_flag = flag;
         if self.extending {
@@ -292,14 +286,19 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
-    /// A part of a temporary box's contents (at `off`, `size` bytes) was moved out: its drop drops the rest of the
-    /// contents, then frees it (`drop_unmoved`; the parts are kept as `BOX_PART | off` beside the `(u32::MAX, 0)` that
-    /// makes the box's own drop only free it).
+    fn find_temp_flag(&self, p: Pl) -> Option<concorde_codegen::ir::Slot> {
+        self.temps
+            .iter()
+            .chain(self.scopes.iter().flatten())
+            .rev()
+            .find(|e| e.pl.b == p.b && e.pl.off == p.off)
+            .map(|e| e.flag)
+    }
+
+    /// A part of a temporary box's contents was moved out: drop the rest of its contents, then free it.
     pub fn note_temp_box_part_move(&mut self, p: Pl, off: u32, size: u32) {
-        let hit =
-            self.temps.iter().chain(self.scopes.iter().flatten()).rev().find(|e| e.pl.b == p.b && e.pl.off == p.off);
-        if let Some(e) = hit {
-            let moved = self.temp_moved.entry(e.flag).or_default();
+        if let Some(flag) = self.find_temp_flag(p) {
+            let moved = self.temp_moved.entry(flag).or_default();
             if !moved.contains(&(u32::MAX, 0)) {
                 moved.push((u32::MAX, 0));
             }
@@ -307,28 +306,27 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// A temporary box whose contents were moved out (`make_boxed_fn()()` through `call_once`): its drop only frees
-    /// it.
+    /// A temporary box whose contents were moved out: its drop only frees it.
     pub fn note_temp_box_move(&mut self, p: Pl) {
-        let hit =
-            self.temps.iter().chain(self.scopes.iter().flatten()).rev().find(|e| e.pl.b == p.b && e.pl.off == p.off);
-        if let Some(e) = hit {
-            let flag = e.flag;
+        if let Some(flag) = self.find_temp_flag(p) {
             self.temp_moved.entry(flag).or_default().push((u32::MAX, 0));
         }
     }
 
-    /// Runs the drop glue of the value at `pl`.
-    pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
-        if !self.cx.needs_drop(ty) {
-            return Ok(());
-        }
-        let f = self.cx.func_id(self.b.m, Key::new(kind::DROP, ty, vec![]));
+    fn call_drop_fn(&mut self, f: FuncId, pl: Pl) {
         let a = self.addr(pl);
         match pl.meta {
             Some(m) => self.with_pad(|b| b.call(f, &[(TY_PTR, a), (TY_I64, m)], None)),
             None => self.with_pad(|b| b.call(f, &[(TY_PTR, a)], None)),
         };
+    }
+
+    /// Runs the drop glue of the value at `pl`.
+    pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
+        if self.cx.needs_drop(ty) {
+            let f = self.cx.func_id(self.b.m, Key::new(kind::DROP, ty, vec![]));
+            self.call_drop_fn(f, pl);
+        }
         Ok(())
     }
 
@@ -367,19 +365,14 @@ impl Fx<'_, '_, '_> {
             let (ip, it) = self.box_deref(pl, t)?;
             self.drop_value(ip, it)?;
         }
-        // When the program unwinds, a panic in `Drop::drop` or in a field's drop still drops the fields after it
-        // (rustc's drop elaboration): while they are dropped in order, each is a drop entry behind a flag.
         if self.unwinds
             && let Some(fields) = self.fields_to_drop(pl, t)?
             && (fields.len() > 1 || (!fields.is_empty() && self.cx.has_drop_impl(t)))
         {
             self.push_scope();
+            let si = self.scopes.len() - 1;
             for &(fp, ft) in fields.iter().rev() {
-                let flag = self.flag_slot();
-                let one = self.konst(TY_I8, 1);
-                self.b.copy(TY_I8, flag, one);
-                let e = self.new_ent(fp, ft, flag);
-                self.scopes.last_mut().unwrap().push(e);
+                self.push_scope_ent(si, fp, ft);
             }
             self.drop_impl(pl, t)?;
             let ents = self.scopes.last().unwrap().clone();
@@ -389,19 +382,15 @@ impl Fx<'_, '_, '_> {
             self.pop_drop_scope();
             return Ok(());
         }
-        // An enum's fields (its variant's) are dropped after its `Drop::drop` also when that unwinds: one entry for
-        // all of them.
+        // An enum's fields are dropped after its `Drop::drop` even when that unwinds.
         if self.unwinds
             && self.cx.has_drop_impl(t)
             && matches!(self.cx.kind_of(t), Kind::Adt(a) if a.variants.len() > 1)
         {
             self.push_scope();
-            let flag = self.flag_slot();
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, one);
+            let si = self.scopes.len() - 1;
+            let (flag, e) = self.push_scope_ent(si, pl, t);
             self.fields_only.push(flag);
-            let e = self.new_ent(pl, t, flag);
-            self.scopes.last_mut().unwrap().push(e);
             self.drop_impl(pl, t)?;
             self.drop_ent(e)?;
             self.pop_drop_scope();
@@ -457,11 +446,7 @@ impl Fx<'_, '_, '_> {
                 return Err("Drop impl not resolved".into());
             };
             let f = self.cx.func_id(self.b.m, Key::item(def, args));
-            let a = self.addr(pl);
-            match pl.meta {
-                Some(mm) => self.with_pad(|b| b.call(f, &[(TY_PTR, a), (TY_I64, mm)], None)),
-                None => self.with_pad(|b| b.call(f, &[(TY_PTR, a)], None)),
-            };
+            self.call_drop_fn(f, pl);
         }
         Ok(())
     }

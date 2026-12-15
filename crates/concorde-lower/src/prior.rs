@@ -196,6 +196,56 @@ impl OnPrior {
         self.inv_ty.get(e as usize).copied().filter(|&h| h != UNSET)
     }
 
+    /// Rewrites a `Tcx` list's words according to `lk` via caller-supplied def/arg/sublist mappers.
+    fn map_list<C>(
+        ctx: &mut C,
+        words: &[u32],
+        lk: Lk,
+        mut map_def: impl FnMut(&mut C, u32) -> Option<u32>,
+        mut map_arg: impl FnMut(&mut C, u32) -> Option<u32>,
+        mut map_args: impl FnMut(&mut C, u32) -> Option<u32>,
+    ) -> Option<Vec<u32>> {
+        let mut w = words.to_vec();
+        match lk {
+            Lk::Args => {
+                for x in &mut w {
+                    *x = map_arg(ctx, *x)?;
+                }
+            }
+            Lk::FnPtr => {
+                for x in w.iter_mut().skip(1) {
+                    *x = map_arg(ctx, *x)?;
+                }
+            }
+            Lk::Dyn => {
+                let p = dyn_parts(words);
+                if p.binds.end > words.len() {
+                    return None;
+                }
+                w[0] = map_def(ctx, words[0])?;
+                for j in 2..p.args.start.saturating_sub(1) {
+                    w[j] = map_def(ctx, words[j])?;
+                }
+                for j in p.args.clone() {
+                    w[j] = map_arg(ctx, words[j])?;
+                }
+                for j in p.binds.clone().step_by(2) {
+                    w[j] = map_def(ctx, words[j])?;
+                    w[j + 1] = map_arg(ctx, words[j + 1])?;
+                }
+            }
+            Lk::Words => {}
+            Lk::Const => match words.first().copied() {
+                Some(ck::VALUE) if words.len() > 1 => w[1] = map_arg(ctx, words[1])?,
+                Some(ck::UNEVAL) if words.len() > 2 && words[2] != 0 && words[2] != UNSET => {
+                    w[2] = map_args(ctx, words[2])?;
+                }
+                _ => {}
+            },
+        }
+        Some(w)
+    }
+
     /// The prior's list with the words of this world's list `l` (read as `lk`), if it has one.
     fn host_list(&self, tcx: &Tcx, l: u32, lk: Lk, d: u32) -> Option<u32> {
         if l == 0 || l == UNSET || l == EMPTY_LIST {
@@ -208,49 +258,14 @@ impl OnPrior {
         if words.is_empty() {
             return Some(EMPTY_LIST);
         }
-        let mut w: Vec<u32> = Vec::with_capacity(words.len());
-        match lk {
-            Lk::Args => {
-                for &e in words {
-                    w.push(self.host_arg(tcx, e, d)?);
-                }
-            }
-            Lk::FnPtr => {
-                w.push(words[0]);
-                for &e in &words[1..] {
-                    w.push(self.host_arg(tcx, e, d)?);
-                }
-            }
-            Lk::Dyn => {
-                w.extend_from_slice(words);
-                let p = dyn_parts(words);
-                if p.binds.end > words.len() {
-                    return None;
-                }
-                w[0] = self.host_def(words[0])?;
-                for j in 2..p.args.start.saturating_sub(1) {
-                    w[j] = self.host_def(words[j])?;
-                }
-                for j in p.args.clone() {
-                    w[j] = self.host_arg(tcx, words[j], d)?;
-                }
-                for j in p.binds.clone().step_by(2) {
-                    w[j] = self.host_def(words[j])?;
-                    w[j + 1] = self.host_arg(tcx, words[j + 1], d)?;
-                }
-            }
-            Lk::Words => w.extend_from_slice(words),
-            Lk::Const => {
-                w.extend_from_slice(words);
-                match words[0] {
-                    ck::VALUE if words.len() > 1 => w[1] = self.host_arg(tcx, words[1], d)?,
-                    ck::UNEVAL if words.len() > 2 && words[2] != 0 && words[2] != UNSET => {
-                        w[2] = self.host_list(tcx, words[2], Lk::Args, d + 1)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let w = Self::map_list(
+            &mut (),
+            words,
+            lk,
+            |_, def| self.host_def(def),
+            |_, e| self.host_arg(tcx, e, d),
+            |_, sub| self.host_list(tcx, sub, Lk::Args, d + 1),
+        )?;
         self.prior.tcx.lookup_list(&w)
     }
 
@@ -259,38 +274,15 @@ impl OnPrior {
         if l == 0 || l == UNSET || l == EMPTY_LIST {
             return Some(l);
         }
-        let src = &self.prior.tcx;
-        let words = src.list(l).to_vec();
-        let mut w = words.clone();
-        match lk {
-            Lk::Args => {
-                for (x, &e) in w.iter_mut().zip(&words) {
-                    *x = self.arg_here(dst, e)?;
-                }
-            }
-            Lk::FnPtr => {
-                for (x, &e) in w.iter_mut().zip(&words).skip(1) {
-                    *x = self.arg_here(dst, e)?;
-                }
-            }
-            Lk::Dyn => {
-                let p = dyn_parts(&words);
-                for j in p.args.clone() {
-                    w[j] = self.arg_here(dst, words[j])?;
-                }
-                for j in p.binds.clone().step_by(2) {
-                    w[j + 1] = self.arg_here(dst, words[j + 1])?;
-                }
-            }
-            Lk::Words => {}
-            Lk::Const => match words.first().copied() {
-                Some(ck::VALUE) if words.len() > 1 => w[1] = self.arg_here(dst, words[1])?,
-                Some(ck::UNEVAL) if words.len() > 2 && words[2] != 0 && words[2] != UNSET => {
-                    w[2] = self.list_here(dst, words[2], Lk::Args)?
-                }
-                _ => {}
-            },
-        }
+        let words = self.prior.tcx.list(l).to_vec();
+        let w = Self::map_list(
+            dst,
+            &words,
+            lk,
+            |_, d| Some(d),
+            |dst, e| self.arg_here(dst, e),
+            |dst, sub| self.list_here(dst, sub, Lk::Args),
+        )?;
         Some(dst.intern_list(&w))
     }
 

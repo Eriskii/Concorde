@@ -208,13 +208,9 @@ impl Op {
 
     pub fn new(s: &[u8]) -> Op {
         let n = s.len();
-        if n == 0 || n > 3 {
-            panic!("proc-macro server: an operator of {n} characters");
-        }
+        assert!(n > 0 && n <= 3, "proc-macro server: an operator of {n} characters");
         let mut b = [0u8; 3];
-        for (i, &c) in s.iter().enumerate() {
-            b[i] = c;
-        }
+        b[..n].copy_from_slice(s);
         Op { b, n: n as u8 }
     }
 
@@ -275,21 +271,16 @@ pub type Ts = Rc<Vec<Tree>>;
 const MAX_POOLED_TS: usize = 1024;
 const MAX_POOLED_TS_CAP: usize = 512;
 
-struct TsPool {
-    free: Vec<Ts>,
-}
+static mut TS_POOL: Vec<Ts> = Vec::new();
 
-static mut TS_POOL: TsPool = TsPool { free: Vec::new() };
-
-fn ts_pool() -> &'static mut TsPool {
+fn ts_pool() -> &'static mut Vec<Ts> {
     // SAFETY: one thread, and callers keep no reference across calls.
     unsafe { &mut *std::ptr::addr_of_mut!(TS_POOL) }
 }
 
 /// Allocates an empty `Ts` with at least `cap` capacity, reusing a pooled `Rc<Vec<Tree>>` when available.
 pub fn alloc_ts(cap: usize) -> Ts {
-    let pool = ts_pool();
-    if let Some(mut ts) = pool.free.pop() {
+    if let Some(mut ts) = ts_pool().pop() {
         if cap > 0 {
             if let Some(v) = Rc::get_mut(&mut ts) {
                 v.reserve(cap);
@@ -300,15 +291,14 @@ pub fn alloc_ts(cap: usize) -> Ts {
     Rc::new(if cap > 0 { Vec::with_capacity(cap) } else { Vec::new() })
 }
 
-/// Returns `ts` to the pool when uniquely owned (`strong_count == 1`) and `capacity <= 512`, reusing both the `RcBox`
-/// and its `Vec<Tree>` capacity with zero `malloc`/`free`.
+/// Returns `ts` to the pool when uniquely owned (`strong_count == 1`) and `capacity <= 512`.
 pub fn recycle_ts(mut ts: Ts) {
     if Rc::strong_count(&ts) == 1 && ts.capacity() <= MAX_POOLED_TS_CAP {
         if let Some(v) = Rc::get_mut(&mut ts) {
             v.clear();
             let pool = ts_pool();
-            if pool.free.len() < MAX_POOLED_TS {
-                pool.free.push(ts);
+            if pool.len() < MAX_POOLED_TS {
+                pool.push(ts);
             }
         }
     }

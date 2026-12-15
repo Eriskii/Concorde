@@ -224,19 +224,22 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    fn deref_ref_pl(&mut self, pl: Pl, ty: u32, msg: &str) -> R<(Pl, u32)> {
+        let pt = self.cx.pointee(ty).ok_or(msg)?;
+        let tl = self.tl(ty)?;
+        let v = self.load_v(pl, &tl);
+        let (d, m) = self.ptr_parts(v, ty)?;
+        Ok((Pl { b: Base::Ptr(d), off: 0, meta: m }, pt))
+    }
+
     pub fn peel(&mut self, pat: u32, mut pl: Pl, mut ty: u32) -> R<(Pl, u32)> {
         let over = self.tb.pderef.get(&pat).copied().unwrap_or(0);
         for i in 0..self.tb.padj.get(&pat).copied().unwrap_or(0) {
             if over >> i & 1 != 0 {
                 (pl, ty) = self.deref_pat_step(pl, ty, over >> 31 != 0)?;
-                continue;
+            } else {
+                (pl, ty) = self.deref_ref_pl(pl, ty, "pattern peels a non-reference")?;
             }
-            let pt = self.cx.pointee(ty).ok_or("pattern peels a non-reference")?;
-            let tl = self.tl(ty)?;
-            let v = self.load_v(pl, &tl);
-            let (d, m) = self.ptr_parts(v, ty)?;
-            pl = Pl { b: Base::Ptr(d), off: 0, meta: m };
-            ty = pt;
         }
         Ok((pl, ty))
     }
@@ -359,34 +362,25 @@ impl Fx<'_, '_, '_> {
             k::PAT_LIT => self.test_lit(pat, pl, ty, fail),
             k::PAT_RANGE => self.test_range(pat, pl, ty, fail),
             k::PAT_REF => {
-                let pt = self.cx.pointee(ty).ok_or("`&` pattern on a non-reference")?;
-                let tl = self.tl(ty)?;
-                let v = self.load_v(pl, &tl);
-                let (d, m) = self.ptr_parts(v, ty)?;
-                self.test_pat(self.kids(pat)[0], Pl { b: Base::Ptr(d), off: 0, meta: m }, pt, fail)
+                let (rp, pt) = self.deref_ref_pl(pl, ty, "`&` pattern on a non-reference")?;
+                self.test_pat(self.kids(pat)[0], rp, pt, fail)
             }
-            k::PAT_TUPLE => {
-                let tys = self.field_tys(ty, 0)?;
-                let pats = self.kids(pat);
-                for (p, fi) in self.positional(&pats, tys.len()) {
-                    let fp = self.field_pl(pl, ty, 0, fi)?;
-                    let fp = self.tail_meta(fp, pl, tys[fi]);
-                    self.test_pat(p, fp, tys[fi], fail)?;
-                }
-                Ok(())
-            }
-            k::PAT_TUPLE_STRUCT => {
-                let def = match self.pat_def(pat) {
-                    Some(d) => d,
-                    None if self.cx.tkind(ty) == tk::ADT && self.cx.w.kind(self.cx.ent(ty)[1]) == dk::STRUCT => {
-                        self.cx.ent(ty)[1]
-                    }
-                    None => return Err("tuple-struct pattern path".into()),
+            k::PAT_TUPLE | k::PAT_TUPLE_STRUCT => {
+                let (vi, pats) = if self.nk(pat) == k::PAT_TUPLE {
+                    (0, self.kids(pat).to_vec())
+                } else {
+                    let def = match self.pat_def(pat) {
+                        Some(d) => d,
+                        None if self.cx.tkind(ty) == tk::ADT && self.cx.w.kind(self.cx.ent(ty)[1]) == dk::STRUCT => {
+                            self.cx.ent(ty)[1]
+                        }
+                        None => return Err("tuple-struct pattern path".into()),
+                    };
+                    let vi = self.cx.variant_of_def(def);
+                    self.test_variant(pl, ty, vi, fail)?;
+                    (vi, self.sub_pats(pat))
                 };
-                let vi = self.cx.variant_of_def(def);
-                self.test_variant(pl, ty, vi, fail)?;
                 let tys = self.field_tys(ty, vi)?;
-                let pats = self.sub_pats(pat);
                 for (p, fi) in self.positional(&pats, tys.len()) {
                     let fp = self.field_pl(pl, ty, vi, fi)?;
                     let fp = self.tail_meta(fp, pl, tys[fi]);
@@ -466,6 +460,22 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    fn test_scalar_eq(&mut self, ty: u32, sty: u8, a: Slot, c: Slot, fail: Block) -> R<()> {
+        if self.is_f16(ty) || self.is_f128(ty) {
+            let crate::expr::V::Sc(eq, _) = self.compare(k::B_EQ, ty, a, c)? else {
+                return Err("comparison".into());
+            };
+            self.b.jmp_z(eq, fail);
+        } else if sty == TY_F32 || sty == TY_F64 {
+            let eq = self.b.cmp_new(OP_FCMP_EQ, sty, a, c);
+            self.b.jmp_z(eq, fail);
+        } else {
+            let sty = if sty == TY_PTR { TY_I64 } else { sty };
+            self.b.jmp_cmp(OP_JMP_NE, sty, a, c, fail);
+        }
+        Ok(())
+    }
+
     fn test_path_pat(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         let def = self.pat_def(pat).ok_or("path pattern")?;
         match self.cx.w.kind(def) {
@@ -477,30 +487,11 @@ impl Fx<'_, '_, '_> {
                 let tl = self.tl(ty)?;
                 let v = self.const_value(def, pat, ty)?;
                 match tl.sc {
-                    // Integers, `char`, `bool`, raw and fn pointers: the bits; floats: `==`.
                     Some(sty) if !matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) => {
                         let c = self.sc(v, sty)?;
                         let a = self.ld(pl, sty);
-                        // `f16` / `f128` (their bits): `==` too (`0.0` matches `-0.0`).
-                        if self.is_f16(ty) || self.is_f128(ty) {
-                            let crate::expr::V::Sc(eq, _) = self.compare(k::B_EQ, ty, a, c)? else {
-                                return Err("comparison".into());
-                            };
-                            self.b.jmp_z(eq, fail);
-                        } else if sty == TY_F32 || sty == TY_F64 {
-                            let eq = self.tmp(TY_I8);
-                            self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
-                            self.b.jmp_z(eq, fail);
-                        } else {
-                            // A raw pointer constant (getrandom's `Self::UNINIT` arm) compares as the word it is.
-                            let sty = if sty == TY_PTR { TY_I64 } else { sty };
-                            self.b.jmp_cmp(OP_JMP_NE, sty, a, c, fail);
-                        }
-                        Ok(())
+                        self.test_scalar_eq(ty, sty, a, c, fail)
                     }
-                    // Aggregates and references: rustc turns a structural-match constant into a pattern of its value
-                    // (references compared by what they point to, `&str` and slices by contents), which for such
-                    // types (derived `PartialEq`) is what `PartialEq::eq` computes.
                     _ => self.test_eq_value(pl, ty, v, fail),
                 }
             }
@@ -576,38 +567,16 @@ impl Fx<'_, '_, '_> {
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
         let c = self.lit_slot(pat, sty)?;
         let a = self.ld(pl, sty);
-        if self.is_f128(ty) {
-            let eq = self.compare_f128(k::B_EQ, a, c)?;
-            let eq = self.sc(eq, TY_I8)?;
-            self.b.jmp_z(eq, fail);
-            return Ok(());
-        }
-        // `f16` compares as the `f32` it widens to exactly (`-0.0` matches `0.0`).
-        let (sty, a, c) =
-            if self.is_f16(ty) { (TY_F32, self.half_to(a, TY_F32), self.half_to(c, TY_F32)) } else { (sty, a, c) };
-        if sty == TY_F32 || sty == TY_F64 {
-            let eq = self.tmp(TY_I8);
-            self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
-            self.b.jmp_z(eq, fail);
-        } else {
-            let sty = if sty == TY_PTR { TY_I64 } else { sty };
-            self.b.jmp_cmp(OP_JMP_NE, sty, a, c, fail);
-        }
-        Ok(())
+        self.test_scalar_eq(ty, sty, a, c, fail)
     }
 
     /// A byte string literal pattern (`b"abc"`) against `[u8; N]`, `&[u8; N]`, `[u8]` or `&[u8]`: the length (for
     /// slices), then the bytes.
     fn test_bytes_lit(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
-        let (place, t) = match self.cx.tkind(ty) {
-            tk::REF | tk::REF_MUT => {
-                let pt = self.cx.pointee(ty).ok_or("byte string pattern")?;
-                let tl = self.tl(ty)?;
-                let v = self.load_v(pl, &tl);
-                let (d, m) = self.ptr_parts(v, ty)?;
-                (Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt)
-            }
-            _ => (pl, ty),
+        let (place, t) = if matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) {
+            self.deref_ref_pl(pl, ty, "byte string pattern")?
+        } else {
+            (pl, ty)
         };
         let len = match self.cx.tkind(t) {
             tk::ARRAY => None,
@@ -637,12 +606,7 @@ impl Fx<'_, '_, '_> {
             let p = self.tmp(TY_PTR);
             self.b.global_addr(p, true, ro);
             let imp = self.b.m.import("_memcmp");
-            self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
-            self.b.op(OP_ARG, TY_PTR, 1, 0, p, 0);
-            self.b.op(OP_ARG, TY_I64, 2, 0, l, 0);
-            self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
-            let r = self.tmp(TY_I32);
-            self.b.op(OP_RETVAL, TY_I32, 0, r, 0, 0);
+            let r = self.b.call_ext(imp, &[(TY_PTR, d), (TY_PTR, p), (TY_I64, l)], Some(TY_I32)).unwrap();
             let z = self.konst(TY_I32, 0);
             self.b.jmp_cmp(OP_JMP_NE, TY_I32, r, z, fail);
         }

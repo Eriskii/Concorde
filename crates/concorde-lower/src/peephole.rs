@@ -208,162 +208,48 @@ fn reach(size: u32) -> u32 {
 /// Zero-allocation slot operand descriptor matching `concorde_codegen::far::operands` exactly.
 fn op_accesses(op: &Op) -> ([Access; 3], usize) {
     let z = Access { field: 0, size: 0, input: true, lim: 0 };
-    let mut out = [z; 3];
     let t = tsz(op.ty);
     let sub = (op.flags & 7) as u8;
     let i = |field, size| Access { field, size, input: true, lim: reach(size) };
     let o = |field, size| Access { field, size, input: false, lim: reach(size) };
     let pair = |field, size| Access { field, size, input: false, lim: 4096 };
-    let n = match op.code {
+    let a1 = |x| ([x, z, z], 1);
+    let a2 = |x, y| ([x, y, z], 2);
+    let a3 = |x, y, w| ([x, y, w], 3);
+    match op.code {
         OP_CONST | OP_GLOBALADDR | OP_FUNCADDR | OP_FRAMEADDR | OP_TLSADDR | OP_PARAMADDR => {
-            out[0] = o(0, if op.code == OP_CONST { t } else { 8 });
-            1
+            a1(o(0, if op.code == OP_CONST { t } else { 8 }))
         }
-        OP_COPY | OP_TRUNC => {
-            out[0] = o(0, t);
-            out[1] = i(1, t);
-            2
+        OP_COPY | OP_TRUNC | OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => {
+            a2(o(0, t), i(1, t))
         }
-        OP_LOAD | OP_ATOMIC_LOAD => {
-            out[0] = o(0, t);
-            out[1] = i(1, 8);
-            2
-        }
-        OP_LOAD_IDX => {
-            out[0] = o(0, t);
-            out[1] = i(1, 8);
-            out[2] = i(2, 8);
-            3
-        }
-        OP_STORE | OP_ATOMIC_STORE => {
-            out[0] = i(0, 8);
-            out[1] = i(1, t);
-            2
-        }
-        OP_STORE_IDX => {
-            out[0] = i(0, 8);
-            out[1] = i(1, t);
-            out[2] = i(2, 8);
-            3
-        }
-        OP_MEMCPY => {
-            out[0] = i(0, 8);
-            out[1] = i(1, 8);
-            2
-        }
-        OP_PTRIDX => {
-            out[0] = o(0, 8);
-            out[1] = i(1, 8);
-            out[2] = i(2, 8);
-            3
-        }
-        OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => {
-            out[0] = o(0, t);
-            out[1] = i(1, t);
-            out[2] = i(2, t);
-            3
-        }
-        OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => {
-            out[0] = o(0, t);
-            out[1] = i(1, t);
-            2
-        }
-        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => {
-            out[0] = o(0, t);
-            out[1] = i(1, tsz(sub));
-            2
-        }
-        OP_FPTOSI | OP_FPTOUI => {
-            out[0] = o(0, t);
-            out[1] = i(1, if sub == 0 { 4 } else { 8 });
-            2
-        }
-        OP_FPEXT => {
-            out[0] = o(0, 8);
-            out[1] = i(1, 4);
-            2
-        }
-        OP_FPTRUNC => {
-            out[0] = o(0, 4);
-            out[1] = i(1, 8);
-            2
-        }
-        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 2 => {
-            out[0] = o(0, t);
-            out[1] = i(1, t);
-            out[2] = i(2, t);
-            3
-        }
-        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => {
-            out[0] = o(0, t);
-            out[1] = i(1, t);
-            2
-        }
-        OP_ADDOVF_U..=OP_MULOVF_S => {
-            out[0] = pair(0, t + 1);
-            out[1] = i(1, t);
-            out[2] = i(2, t);
-            3
-        }
-        OP_ICMP_EQ..=OP_ICMP_SLE if sub == 1 => {
-            out[0] = o(0, 1);
-            out[1] = i(1, t);
-            2
-        }
-        OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => {
-            out[0] = o(0, 1);
-            out[1] = i(1, t);
-            out[2] = i(2, t);
-            3
-        }
-        OP_JMPNZ | OP_JMPZ => {
-            out[0] = i(1, 1);
-            1
-        }
-        OP_JMP_EQ..=OP_JMP_SLE if sub == 1 => {
-            out[0] = i(1, t);
-            1
-        }
-        OP_JMP_EQ..=OP_JMP_SLE => {
-            out[0] = i(1, t);
-            out[1] = i(2, t);
-            2
-        }
-        OP_RETI => {
-            out[0] = i(1, t);
-            1
-        }
-        OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_RETVAL | OP_RETVALF => {
-            out[0] = o(0, t);
-            1
-        }
-        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => {
-            out[0] = i(1, t);
-            1
-        }
-        OP_CALLIND | OP_TAILCALLIND | OP_VLD | OP_ZLD => {
-            out[0] = i(1, 8);
-            1
-        }
-        OP_VST | OP_ZST => {
-            out[0] = i(0, 8);
-            1
-        }
-        OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => {
-            out[0] = o(0, t);
-            out[1] = i(1, 8);
-            out[2] = i(2, t);
-            3
-        }
-        OP_ATOMIC_CAS => {
-            out[0] = pair(0, t + 1);
-            out[1] = i(1, 8);
-            out[2] = Access { field: 2, size: 2 * t, input: true, lim: 4096 };
-            3
-        }
-        _ => 0,
-    };
-    (out, n)
+        OP_LOAD | OP_ATOMIC_LOAD => a2(o(0, t), i(1, 8)),
+        OP_LOAD_IDX => a3(o(0, t), i(1, 8), i(2, 8)),
+        OP_STORE | OP_ATOMIC_STORE => a2(i(0, 8), i(1, t)),
+        OP_STORE_IDX => a3(i(0, 8), i(1, t), i(2, 8)),
+        OP_MEMCPY => a2(i(0, 8), i(1, 8)),
+        OP_PTRIDX => a3(o(0, 8), i(1, 8), i(2, 8)),
+        OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => a3(o(0, t), i(1, t), i(2, t)),
+        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => a2(o(0, t), i(1, tsz(sub))),
+        OP_FPTOSI | OP_FPTOUI => a2(o(0, t), i(1, if sub == 0 { 4 } else { 8 })),
+        OP_FPEXT => a2(o(0, 8), i(1, 4)),
+        OP_FPTRUNC => a2(o(0, 4), i(1, 8)),
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 2 => a3(o(0, t), i(1, t), i(2, t)),
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => a2(o(0, t), i(1, t)),
+        OP_ADDOVF_U..=OP_MULOVF_S => a3(pair(0, t + 1), i(1, t), i(2, t)),
+        OP_ICMP_EQ..=OP_ICMP_SLE if sub == 1 => a2(o(0, 1), i(1, t)),
+        OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => a3(o(0, 1), i(1, t), i(2, t)),
+        OP_JMPNZ | OP_JMPZ => a1(i(1, 1)),
+        OP_JMP_EQ..=OP_JMP_SLE if sub == 1 => a1(i(1, t)),
+        OP_JMP_EQ..=OP_JMP_SLE => a2(i(1, t), i(2, t)),
+        OP_RETI | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => a1(i(1, t)),
+        OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_RETVAL | OP_RETVALF => a1(o(0, t)),
+        OP_CALLIND | OP_TAILCALLIND | OP_VLD | OP_ZLD => a1(i(1, 8)),
+        OP_VST | OP_ZST => a1(i(0, 8)),
+        OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => a3(o(0, t), i(1, 8), i(2, t)),
+        OP_ATOMIC_CAS => a3(pair(0, t + 1), i(1, 8), Access { field: 2, size: 2 * t, input: true, lim: 4096 }),
+        _ => ([z; 3], 0),
+    }
 }
 
 #[inline]
@@ -516,6 +402,19 @@ fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
     sc.reads[..max_off].fill(0);
 }
 
+#[inline]
+fn next_non_nop(ops: &[Op], stop: &[bool], from: usize) -> Option<usize> {
+    for j in from..ops.len() {
+        if stop[j] {
+            return None;
+        }
+        if ops[j].code != OP_NOP {
+            return Some(j);
+        }
+    }
+    None
+}
+
 /// Coalesces intra-BB `t = expr; dst = copy t` (and `t = OP_ADDOVF/SUBOVF(sub=2|3); OP_BR_OVF panic_blk; dst = copy t`
 /// when `panic_blk` traps without reading `dst`) into `dst = expr; NOP`.
 fn coalesce_dest_copies(
@@ -535,36 +434,11 @@ fn coalesce_dest_copies(
         if d1_sz == 0 || sc.reads[d1 as usize] != 1 {
             continue;
         }
-        // Find the next non-NOP op in the SAME basic block (never cross a block head, even on a DCE'd NOP).
-        let mut next = None;
-        for j in (i + 1)..len {
-            if sc.is_head[j] {
-                break;
-            }
-            if ops[j].code != OP_NOP {
-                next = Some(j);
-                break;
-            }
-        }
-        let Some(j) = next else { continue };
+        let Some(j) = next_non_nop(ops, &sc.is_head, i + 1) else { continue };
         // Fallthrough copy after `OP_ADDOVF/SUBOVF(sub=2|3); OP_BR_OVF panic_blk; dst = copy t`.
         let copy_idx = if is_scalar_ovf_op(&ops[i]) && ops[j].code == OP_BR_OVF {
-            let mut k = None;
-            for m in (j + 1)..len {
-                if sc.is_target[m] {
-                    break;
-                }
-                if ops[m].code != OP_NOP {
-                    k = Some(m);
-                    break;
-                }
-            }
-            let Some(m) = k else { continue };
-            if ops[m].code != OP_COPY || ops[m].a != d1 || ops[m].d == d1 {
-                continue;
-            }
-            let d2 = ops[m].d;
-            if sc.clean_size(d2, max_off) != d1_sz {
+            let Some(m) = next_non_nop(ops, &sc.is_target, j + 1) else { continue };
+            if ops[m].code != OP_COPY || ops[m].a != d1 || ops[m].d == d1 || sc.clean_size(ops[m].d, max_off) != d1_sz {
                 continue;
             }
             let pb = ops[j].b;
@@ -579,7 +453,7 @@ fn coalesce_dest_copies(
             else {
                 continue;
             };
-            if !block_traps_without_reading(ops, pb_start, d2) {
+            if !block_traps_without_reading(ops, pb_start, ops[m].d) {
                 continue;
             }
             m
@@ -692,6 +566,26 @@ fn int_kind_1_4(ty: u8) -> u8 {
     }
 }
 
+#[inline]
+fn kind_32_64(ty: u8) -> u8 {
+    match ty {
+        TY_I32 => 3,
+        TY_I64 => 4,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn sz_to_kind(sz: u8) -> u8 {
+    match sz {
+        1 => 1,
+        2 => 2,
+        4 => 3,
+        8 => 4,
+        _ => 0,
+    }
+}
+
 /// Exact GPR `r0` store-to-load forwarding producer kind (`1` byte-clean `w0`, `2` half-clean `w0`, `3` zero-ext
 /// `w0`, `4` `x0`, `0` ineligible), matching `concorde_codegen::cpu::tables::Tables::op_prod_kind`.
 #[inline]
@@ -699,9 +593,7 @@ fn gpr_fwd_prod_kind(op: &Op) -> u8 {
     match op.code {
         OP_CONST | OP_COPY | OP_LOAD | OP_LOAD_IDX | OP_TRUNC => int_kind_1_4(op.ty),
         // Guard `OP_FRAMEADDR` with `a >= 1 << 24` because `FuncBuilder::finish` rewrites `op.flags = 1` on those.
-        OP_FRAMEADDR => {
-            if op.a < (1 << 24) { 4 } else { 0 }
-        }
+        OP_FRAMEADDR => u8::from(op.a < (1 << 24)) * 4,
         OP_GLOBALADDR | OP_FUNCADDR | OP_PARAMADDR | OP_PTRIDX => 4,
         OP_ZEXT => match op.ty {
             TY_I16 => 2,
@@ -710,26 +602,11 @@ fn gpr_fwd_prod_kind(op: &Op) -> u8 {
             _ => 0,
         },
         // `OP_SEXT` uses `ldrs* x0`, `OP_NOT` uses 64-bit `orn x0`: only `TY_I64` produces clean `prod == 4`.
-        OP_SEXT | OP_NOT => {
-            if op.ty == TY_I64 { 4 } else { 0 }
-        }
+        OP_SEXT | OP_NOT => u8::from(op.ty == TY_I64) * 4,
         OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => 1,
-        OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG => match op.ty {
-            TY_I32 => 3,
-            TY_I64 => 4,
-            _ => 0,
-        },
-        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if matches!(op.flags & 7, 2 | 3) => match op.ty {
-            TY_I32 => 3,
-            TY_I64 => 4,
-            _ => 0,
-        },
-        OP_PARAM if (op.flags & 7) == 0 => {
-            if matches!(op.ty, TY_I64 | TY_PTR) { 4 } else { 0 }
-        }
-        OP_RETVAL if (op.flags & 7) == 0 => {
-            if matches!(op.ty, TY_I64 | TY_PTR) { 4 } else { 0 }
-        }
+        OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG => kind_32_64(op.ty),
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if matches!(op.flags & 7, 2 | 3) => kind_32_64(op.ty),
+        OP_PARAM | OP_RETVAL if (op.flags & 7) == 0 => u8::from(matches!(op.ty, TY_I64 | TY_PTR)) * 4,
         _ => 0,
     }
 }
@@ -740,20 +617,15 @@ fn gpr_fwd_prod_kind(op: &Op) -> u8 {
 /// `cg_prelude.metal`.
 #[inline]
 fn gpr_fill_d_kind(op: &Op) -> u8 {
-    if op.code == OP_PARAM && (op.flags & 7) <= 7 {
-        return int_kind_1_4(op.ty);
+    match op.code {
+        OP_PARAM if (op.flags & 7) <= 7 => int_kind_1_4(op.ty),
+        OP_RETVAL => match op.flags & 7 {
+            0 => int_kind_1_4(op.ty),
+            1 => u8::from(op.ty == TY_I64) * 4,
+            _ => 0,
+        },
+        _ => gpr_fwd_prod_kind(op),
     }
-    if op.code == OP_RETVAL {
-        let sub = op.flags & 7;
-        if sub == 0 {
-            return int_kind_1_4(op.ty);
-        }
-        if sub == 1 {
-            return if op.ty == TY_I64 { 4 } else { 0 };
-        }
-        return 0;
-    }
-    gpr_fwd_prod_kind(op)
 }
 
 /// Exact GPR `FLAG_CA_SHIFT` consumer kind (`1..=4` for `op.a`, `0` ineligible), matching
@@ -775,11 +647,7 @@ fn gpr_cons_a_kind(op: &Op) -> u8 {
         | OP_JMP_ULE => int_kind_1_4(op.ty),
         // Signed narrow ops use `ldrsb`/`ldrsh` (`cons == 0`); 32/64-bit use unsigned `ldr w0`/`x0`.
         OP_SDIV | OP_SREM | OP_ASHR | OP_ASHRI | OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S | OP_ICMP_SLT
-        | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE => match op.ty {
-            TY_I32 => 3,
-            TY_I64 => 4,
-            _ => 0,
-        },
+        | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE => kind_32_64(op.ty),
         OP_JMPNZ | OP_JMPZ => 1,
         _ => 0,
     }
@@ -797,8 +665,7 @@ fn narrow_bitwise_direct_ok(op: &Op) -> bool {
         OP_AND | OP_OR | OP_XOR => unpack_cb(op.flags) != 0,
         OP_ANDI | OP_ORI | OP_XORI => {
             let b = op.b;
-            let max_b = if op.ty == TY_I8 { 256u32 } else { 65536u32 };
-            b < max_b && (b == 0 || (b & (b + 1)) == 0 || (b & (b - 1)) == 0)
+            b < if op.ty == TY_I8 { 256 } else { 65536 } && (b == 0 || (b & (b + 1)) == 0 || (b & (b - 1)) == 0)
         }
         OP_LSHRI => op.b < if op.ty == TY_I8 { 8 } else { 16 },
         _ => false,
@@ -806,55 +673,35 @@ fn narrow_bitwise_direct_ok(op: &Op) -> bool {
 }
 
 /// Whether `op` is an `OP_STORE_IDX` whose 3rd input (`op.b`, `TY_I64` index) can be served from `FD` (`pack_fd(k)`).
-/// `OP_STORE_IDX` never writes a frame slot (`gpr_fill_d_kind == 0`), so `FD` is free to hold the cached index reg
-/// (`1w` direct-reg `str` when `CA`, `CB`, and `FD` are all cached, or `mov x16, x{ri}` in stencil fallback).
 #[inline]
 fn store_idx_cons_fd_ok(op: &Op) -> bool {
+    let sub = (op.flags & 7) as u8;
     op.code == OP_STORE_IDX
         && matches!(op.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
-        && {
-            let sub = (op.flags & 7) as u8;
-            sub == 0 || sub == TY_LOG2[op.ty as usize]
-        }
+        && (sub == 0 || sub == TY_LOG2[op.ty as usize])
 }
 
 /// Exact GPR `FLAG_CB_SHIFT` consumer `(kind, field)` (`field == 2` for `op.b`, `field == 0` for `OP_STORE` /
 /// `OP_STORE_IDX` / `OP_ATOMIC_STORE` pointer `op.d`, `(0, 0)` ineligible), matching `Tables::cache_replacements`.
 #[inline]
 fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
+    let f2 = |k| if k != 0 { (k, 2) } else { (0, 0) };
     match op.code {
         OP_STORE | OP_STORE_IDX => (4, 0),
         OP_ATOMIC_STORE if op.ty != TY_I128 => (4, 0),
         OP_PTRIDX | OP_LOAD_IDX => (4, 2),
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_MULOVF_U => {
-            let k = int_kind_1_4(op.ty);
-            if k != 0 { (k, 2) } else { (0, 0) }
+            f2(int_kind_1_4(op.ty))
         }
-        OP_ADDOVF_U | OP_SUBOVF_U if (op.flags & 7) != 3 => {
-            let k = int_kind_1_4(op.ty);
-            if k != 0 { (k, 2) } else { (0, 0) }
-        }
+        OP_ADDOVF_U | OP_SUBOVF_U if (op.flags & 7) != 3 => f2(int_kind_1_4(op.ty)),
         OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE
             if (op.flags & 7) == 0 =>
         {
-            let k = int_kind_1_4(op.ty);
-            if k != 0 { (k, 2) } else { (0, 0) }
+            f2(int_kind_1_4(op.ty))
         }
-        OP_SDIV | OP_SREM | OP_ASHR | OP_MULOVF_S => match op.ty {
-            TY_I32 => (3, 2),
-            TY_I64 => (4, 2),
-            _ => (0, 0),
-        },
-        OP_ADDOVF_S | OP_SUBOVF_S if (op.flags & 7) != 3 => match op.ty {
-            TY_I32 => (3, 2),
-            TY_I64 => (4, 2),
-            _ => (0, 0),
-        },
-        OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE if (op.flags & 7) == 0 => match op.ty {
-            TY_I32 => (3, 2),
-            TY_I64 => (4, 2),
-            _ => (0, 0),
-        },
+        OP_SDIV | OP_SREM | OP_ASHR | OP_MULOVF_S => f2(kind_32_64(op.ty)),
+        OP_ADDOVF_S | OP_SUBOVF_S if (op.flags & 7) != 3 => f2(kind_32_64(op.ty)),
+        OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE if (op.flags & 7) == 0 => f2(kind_32_64(op.ty)),
         _ => (0, 0),
     }
 }
@@ -902,29 +749,16 @@ fn eval_const_cmp(kind: u8, ty: u8, va: u64, vb: u64, is_imm: bool) -> bool {
 fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
     let len = ops.len();
     for i in 1..len {
-        let code = ops[i].code;
-        if !(OP_ICMP_EQ..=OP_ICMP_SLE).contains(&code) || !matches!(ops[i].ty, TY_I8..=TY_I64 | TY_PTR) {
+        let (code, sub, d) = (ops[i].code, ops[i].flags & 7, ops[i].d);
+        if !(OP_ICMP_EQ..=OP_ICMP_SLE).contains(&code)
+            || !matches!(ops[i].ty, TY_I8..=TY_I64 | TY_PTR)
+            || sub > 1
+            || sc.clean_size(d, max_off) != 1
+            || sc.reads[d as usize] != 1
+        {
             continue;
         }
-        let sub = ops[i].flags & 7;
-        if sub > 1 {
-            continue;
-        }
-        let d = ops[i].d;
-        if sc.clean_size(d, max_off) != 1 || sc.reads[d as usize] != 1 {
-            continue;
-        }
-        let mut next = None;
-        for j in (i + 1)..len {
-            if sc.is_head[j] {
-                break;
-            }
-            if ops[j].code != OP_NOP {
-                next = Some(j);
-                break;
-            }
-        }
-        let Some(j) = next else { continue };
+        let Some(j) = next_non_nop(ops, &sc.is_head, i + 1) else { continue };
         let jcode = ops[j].code;
         let (jmp_idx, zext_kill, jump_if_true, blk) = if matches!(jcode, OP_JMPNZ | OP_JMPZ) && ops[j].a == d {
             (j, None, jcode == OP_JMPNZ, ops[j].b)
@@ -935,26 +769,15 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             && sc.clean_size(ops[j].d, max_off) == 8
             && sc.reads[ops[j].d as usize] == 1
         {
-            // Fold `OP_ICMP_* -> OP_ZEXT(TY_I8 -> TY_I64) -> OP_JMP_EQ/NE sub=1 #0/#1` (emitted by branchless
-            // 2-variant niche `Option<&T>` / `Option<NonNull<T>>` tag checks) directly into one `OP_JMP_*`.
+            // Fold `OP_ICMP_* -> OP_ZEXT(I8->I64) -> OP_JMP_EQ/NE sub=1 #0/#1` (niche 2-variant `Option` checks).
             let z = ops[j].d;
-            let mut next2 = None;
-            for k in (j + 1)..len {
-                if sc.is_head[k] {
-                    break;
-                }
+            let Some(k) = ((j + 1)..len).take_while(|&k| !sc.is_head[k]).find(|&k| {
                 let kc = ops[k].code;
-                if kc == OP_NOP
-                    || (kc == OP_CONST
-                        && sc.clean_size(ops[k].d, max_off) != 0
-                        && sc.reads[ops[k].d as usize] == 0)
-                {
-                    continue;
-                }
-                next2 = Some(k);
-                break;
-            }
-            let Some(k) = next2 else { continue };
+                kc != OP_NOP
+                    && !(kc == OP_CONST && sc.clean_size(ops[k].d, max_off) != 0 && sc.reads[ops[k].d as usize] == 0)
+            }) else {
+                continue;
+            };
             if !matches!(ops[k].code, OP_JMP_EQ | OP_JMP_NE)
                 || (ops[k].flags & 7) != 1
                 || ops[k].ty != TY_I64
@@ -963,48 +786,40 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             {
                 continue;
             }
-            let jit = (ops[k].code == OP_JMP_EQ) == (ops[k].b == 1);
-            (k, Some((j, z)), jit, ops[k].d)
+            (k, Some((j, z)), (ops[k].code == OP_JMP_EQ) == (ops[k].b == 1), ops[k].d)
         } else {
             continue;
         };
         let cmp_ty = if ops[i].ty == TY_PTR { TY_I64 } else { ops[i].ty };
         let (a, b) = (ops[i].a, ops[i].b);
-        let (fused_code, mut fused_flags, lhs, mut rhs) = if sub == 1 {
-            if jump_if_true {
-                (OP_JMP_EQ + (code - OP_ICMP_EQ), 1u16, a, b)
-            } else {
-                match code {
-                    OP_ICMP_EQ => (OP_JMP_NE, 1u16, a, b),
-                    OP_ICMP_NE => (OP_JMP_EQ, 1u16, a, b),
-                    _ => continue,
-                }
+        let (fused_code, mut fused_flags, lhs, mut rhs) = if jump_if_true {
+            (OP_JMP_EQ + (code - OP_ICMP_EQ), sub, a, b)
+        } else if sub == 1 {
+            match code {
+                OP_ICMP_EQ => (OP_JMP_NE, 1, a, b),
+                OP_ICMP_NE => (OP_JMP_EQ, 1, a, b),
+                _ => continue,
             }
-        } else if jump_if_true {
-            (OP_JMP_EQ + (code - OP_ICMP_EQ), 0u16, a, b)
         } else {
             match code {
-                OP_ICMP_EQ => (OP_JMP_NE, 0u16, a, b),
-                OP_ICMP_NE => (OP_JMP_EQ, 0u16, a, b),
-                OP_ICMP_ULT => (OP_JMP_ULE, 0u16, b, a),
-                OP_ICMP_ULE => (OP_JMP_ULT, 0u16, b, a),
-                OP_ICMP_SLT => (OP_JMP_SLE, 0u16, b, a),
-                _ => (OP_JMP_SLT, 0u16, b, a),
+                OP_ICMP_EQ => (OP_JMP_NE, 0, a, b),
+                OP_ICMP_NE => (OP_JMP_EQ, 0, a, b),
+                OP_ICMP_ULT => (OP_JMP_ULE, 0, b, a),
+                OP_ICMP_ULE => (OP_JMP_ULT, 0, b, a),
+                OP_ICMP_SLT => (OP_JMP_SLE, 0, b, a),
+                _ => (OP_JMP_SLT, 0, b, a),
             }
         };
-        // If `OP_JMPZ` swapped a former LHS constant onto `rhs`, fold directly to `OP_JMP_* sub=1` so Pass C DCE
-        // removes the `OP_CONST` (e.g. range patterns `lo <= x` -> `OP_JMP_ULT sub=1, x, #lo`).
+        // If `OP_JMPZ` swapped a former LHS constant onto `rhs`, fold directly to `OP_JMP_* sub=1`.
         if fused_flags == 0
             && (rhs as usize) < max_off
             && sc.clean_size(rhs, max_off) == tsz(cmp_ty) as u8
             && sc.writes[rhs as usize] == 1
         {
-            let mut k = i;
-            while k > 1 {
-                if sc.is_head[k] {
+            for k in (1..i).rev() {
+                if sc.is_head[k + 1] {
                     break;
                 }
-                k -= 1;
                 if ops[k].code == OP_CONST
                     && ops[k].d == rhs
                     && matches!(ops[k].ty, TY_I8..=TY_I64 | TY_PTR)
@@ -1079,26 +894,22 @@ fn fuse_ptridx_mem(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             if next.code == OP_NOP {
                 continue;
             }
-            if next.code == OP_LOAD
-                && (next.flags & 7) == 0
-                && next.a == t
+            let fused = if (next.flags & 7) == 0
                 && next.b == 0
                 && matches!(next.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_F32 | TY_F64 | TY_PTR)
             {
-                ops[j] = Op { code: OP_LOAD_IDX, ty: next.ty, flags: sh, d: next.d, a: base, b: idx };
-                ops[i] = NOP;
-                sc.reads[t as usize] = 0;
-                sc.writes[t as usize] = sc.writes[t as usize].saturating_sub(1);
-                break;
-            }
-            if next.code == OP_STORE
-                && (next.flags & 7) == 0
-                && next.d == t
-                && next.b == 0
-                && next.a != t
-                && matches!(next.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_F32 | TY_F64 | TY_PTR)
-            {
-                ops[j] = Op { code: OP_STORE_IDX, ty: next.ty, flags: sh, d: base, a: next.a, b: idx };
+                if next.code == OP_LOAD && next.a == t {
+                    Some(Op { code: OP_LOAD_IDX, ty: next.ty, flags: sh, d: next.d, a: base, b: idx })
+                } else if next.code == OP_STORE && next.d == t && next.a != t {
+                    Some(Op { code: OP_STORE_IDX, ty: next.ty, flags: sh, d: base, a: next.a, b: idx })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(fop) = fused {
+                ops[j] = fop;
                 ops[i] = NOP;
                 sc.reads[t as usize] = 0;
                 sc.writes[t as usize] = sc.writes[t as usize].saturating_sub(1);
@@ -1345,13 +1156,7 @@ fn pin_callee_saved_slots(
             } else if sc.pin_seg[si] != seg_id {
                 sc.pin_seg[si] = u32::MAX;
             }
-            let kind = match sz {
-                1 => 1,
-                2 => 2,
-                4 => 3,
-                8 => 4,
-                _ => 0,
-            };
+            let kind = sz_to_kind(sz);
             if !a.input {
                 let is_scalar_d_write = op.code == OP_PARAM || op_writes_single_scalar_d(op);
                 if a.field != 0
@@ -1367,32 +1172,19 @@ fn pin_callee_saved_slots(
                 sc.pin_bb0[si] = 2;
             }
         }
-        let cak = gpr_cons_a_kind(op);
-        if cak != 0 {
-            let s = op.a as usize;
-            if s < max_off
-                && sc.clean_size(op.a, max_off) == (1u8 << (cak - 1))
-                && aligned_and_in_reach(op.a, cak)
-            {
+        let mut add_cached = |slot: u32, k: u8| {
+            let s = slot as usize;
+            if k != 0 && s < max_off && sc.clean_size(slot, max_off) == (1u8 << (k - 1)) && aligned_and_in_reach(slot, k) {
                 sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
             }
-        }
+        };
+        add_cached(op.a, gpr_cons_a_kind(op));
         let (cbk, cbf) = gpr_cons_b_kind(op);
         if cbk != 0 {
-            let b_slot = slot_of(op, cbf);
-            let s = b_slot as usize;
-            if s < max_off
-                && sc.clean_size(b_slot, max_off) == (1u8 << (cbk - 1))
-                && aligned_and_in_reach(b_slot, cbk)
-            {
-                sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
-            }
+            add_cached(slot_of(op, cbf), cbk);
         }
         if store_idx_cons_fd_ok(op) {
-            let s = op.b as usize;
-            if s < max_off && sc.clean_size(op.b, max_off) == 8 && aligned_and_in_reach(op.b, 4) {
-                sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
-            }
+            add_cached(op.b, 4);
         }
         if op.code == OP_TLSADDR {
             seg_id += 1;
@@ -1405,17 +1197,11 @@ fn pin_callee_saved_slots(
         if sc.slot_epoch[s] != ep || sc.pin_bad[s] == ep || sc.pin_seg[s] != u32::MAX {
             continue;
         }
-        let sz = sc.slot_sz[s];
-        let kind = match sz {
-            1 => 1u8,
-            2 => 2,
-            4 => 3,
-            8 => 4,
-            _ => continue,
-        };
-        let writes = sc.writes[s];
-        let reads = sc.reads[s];
-        let cached = sc.pin_cached[s];
+        let kind = sz_to_kind(sc.slot_sz[s]);
+        if kind == 0 {
+            continue;
+        }
+        let (writes, reads, cached) = (sc.writes[s], sc.reads[s], sc.pin_cached[s]);
         if writes == 0 || cached < 2 || writes.saturating_add(cached) < min_ops || !aligned_and_in_reach(s as u32, kind)
         {
             continue;
@@ -1435,81 +1221,44 @@ fn pin_callee_saved_slots(
         pinned[i] = (slot, kind, reg_only);
     }
 
-    let ret_sub: u16 = match n_pin {
-        1..=2 => {
-            ops[0].a = old_a + 16;
-            if ops[0].a < 4096 {
-                ops[0].ty = TY_I64;
-                ops[0].flags = 5;
-            } else {
-                ops[0].ty = TY_PTR;
-                ops[0].flags = 3;
-            }
-            2
-        }
-        3..=4 => {
-            ops[0].a = old_a + 32;
-            ops[0].ty = TY_I64;
-            ops[0].flags = if ops[0].a < 4096 { 6 } else { 7 };
-            3
-        }
-        5..=6 => {
-            ops[0].a = old_a + 48;
-            ops[0].ty = TY_PTR;
-            ops[0].flags = if ops[0].a < 4096 { 5 } else { 4 };
-            4
-        }
-        _ => {
-            ops[0].a = old_a + 64;
-            ops[0].ty = TY_PTR;
-            ops[0].flags = if ops[0].a < 4096 { 6 } else { 7 };
-            5
-        }
+    let (add_bytes, pty, pflags, ret_sub) = match n_pin {
+        1..=2 => (16, if old_a + 16 < 4096 { TY_I64 } else { TY_PTR }, if old_a + 16 < 4096 { 5 } else { 3 }, 2u16),
+        3..=4 => (32, TY_I64, if old_a + 32 < 4096 { 6 } else { 7 }, 3),
+        5..=6 => (48, TY_PTR, if old_a + 48 < 4096 { 5 } else { 4 }, 4),
+        _ => (64, TY_PTR, if old_a + 64 < 4096 { 6 } else { 7 }, 5),
     };
+    ops[0].a = old_a + add_bytes;
+    ops[0].ty = pty;
+    ops[0].flags = pflags;
 
+    let find_pin = |slot: u32, want_kind: u8| -> Option<(u16, bool)> {
+        (want_kind != 0)
+            .then(|| pinned[..n_pin].iter().position(|&(s, k, _)| s == slot && k == want_kind))
+            .flatten()
+            .map(|idx| (PIN_TAGS[idx], pinned[idx].2))
+    };
     for op in &mut ops[1..new_len] {
         if matches!(op.code, OP_RET | OP_RETI) {
             op.flags = (op.flags & !7) | ret_sub;
         }
-        let cak = gpr_cons_a_kind(op);
-        if cak != 0 {
-            let a_slot = op.a;
-            for (idx, &(slot, kind, _)) in pinned.iter().enumerate().take(n_pin) {
-                if slot == a_slot && kind == cak {
-                    op.flags |= pack_ca(PIN_TAGS[idx]);
-                    break;
-                }
-            }
+        if let Some((tag, _)) = find_pin(op.a, gpr_cons_a_kind(op)) {
+            op.flags |= pack_ca(tag);
         }
         let (cbk, cbf) = gpr_cons_b_kind(op);
-        if cbk != 0 {
-            let b_slot = slot_of(op, cbf);
-            for (idx, &(slot, kind, _)) in pinned.iter().enumerate().take(n_pin) {
-                if slot == b_slot && kind == cbk {
-                    op.flags |= pack_cb(PIN_TAGS[idx]);
-                    break;
-                }
-            }
+        if let Some((tag, _)) = find_pin(slot_of(op, cbf), cbk) {
+            op.flags |= pack_cb(tag);
         }
-        if store_idx_cons_fd_ok(op) {
-            let b_slot = op.b;
-            for (idx, &(slot, kind, _)) in pinned.iter().enumerate().take(n_pin) {
-                if slot == b_slot && kind == 4 {
-                    op.flags |= pack_fd(PIN_TAGS[idx]);
-                    break;
-                }
-            }
+        if store_idx_cons_fd_ok(op)
+            && let Some((tag, _)) = find_pin(op.b, 4)
+        {
+            op.flags |= pack_fd(tag);
         }
-        if op.code == OP_PARAM || op_writes_single_scalar_d(op) {
-            let d_slot = op.d;
-            for (idx, &(slot, kind, reg_only)) in pinned.iter().enumerate().take(n_pin) {
-                if slot == d_slot && gpr_fill_d_kind(op) == kind {
-                    op.flags |= pack_fd(PIN_TAGS[idx]);
-                    if reg_only {
-                        op.flags |= FLAG_REG_ONLY_D;
-                    }
-                    break;
-                }
+        if (op.code == OP_PARAM || op_writes_single_scalar_d(op))
+            && let Some((tag, reg_only)) = find_pin(op.d, gpr_fill_d_kind(op))
+        {
+            op.flags |= pack_fd(tag);
+            if reg_only {
+                op.flags |= FLAG_REG_ONLY_D;
             }
         }
     }
@@ -1615,6 +1364,53 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
     }
 }
 
+/// Runs `run_range(state, lo..hi)` over `0..len` in parallel chunks and merges per-thread states into `acc`.
+fn par_chunks<L, A>(
+    len: usize,
+    chunk: usize,
+    min_par: usize,
+    mut acc: A,
+    init: impl Fn() -> L + Sync,
+    run_range: impl Fn(&mut L, usize, usize) + Sync,
+    merge: impl Fn(&mut A, L) + Sync,
+) -> A
+where
+    A: Send,
+{
+    let pool = concorde_cpu::shared_pool();
+    if len <= min_par || pool.threads() <= 1 {
+        let mut local = init();
+        run_range(&mut local, 0, len);
+        merge(&mut acc, local);
+        return acc;
+    }
+    let next = AtomicUsize::new(0);
+    let acc = Mutex::new(acc);
+    pool.run(&|_| {
+        let mut local = init();
+        loop {
+            let lo = next.fetch_add(chunk, Ordering::Relaxed);
+            if lo >= len {
+                break;
+            }
+            run_range(&mut local, lo, (lo + chunk).min(len));
+        }
+        merge(&mut acc.lock().unwrap_or_else(|e| e.into_inner()), local);
+    });
+    acc.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mark_block_targets(sc: &mut Scratch, block_first_ops: &[u32], fn_start: usize, len: usize) {
+    sc.is_head[0] = true;
+    for &b in block_first_ops {
+        let bi = b as usize;
+        if bi >= fn_start && bi < fn_start + len {
+            sc.is_head[bi - fn_start] = true;
+            sc.is_target[bi - fn_start] = true;
+        }
+    }
+}
+
 /// Disjoint mutable op-buffer pointer for parallel `optimize_reachable` (each live function owns `ops[s..e]`).
 #[derive(Clone, Copy)]
 struct OpsPtr(*mut Op);
@@ -1645,6 +1441,29 @@ fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
     out.dedup();
 }
 
+/// Strips `op.b = 0` on direct `OP_CALL` ops targeting provably `!may_unwind` callees; returns whether any pad remains.
+fn strip_fn_pads(fops: &mut [Op], of_id: &[u32], nf: usize, may_unwind: &[bool]) -> bool {
+    let mut still_has_pad = false;
+    for op in fops.iter_mut() {
+        if op.b & !LPAD_CATCH == 0 {
+            continue;
+        }
+        match op.code {
+            OP_CALL => {
+                let cr = of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                if cr != u32::MAX && (cr as usize) < nf && !may_unwind[cr as usize] {
+                    op.b = 0;
+                } else {
+                    still_has_pad = true;
+                }
+            }
+            OP_CALLIND | OP_CALLEXT => still_has_pad = true,
+            _ => {}
+        }
+    }
+    still_has_pad
+}
+
 /// Pure slice implementation of whole-program bottom-up `nounwind` LSDA pruning (unit-testable without `MetalContext`).
 #[cfg(test)]
 pub(crate) fn prune_nounwind_lsdas_slice(ops: &mut [Op], plan: &mut Funcs) -> usize {
@@ -1653,107 +1472,14 @@ pub(crate) fn prune_nounwind_lsdas_slice(ops: &mut [Op], plan: &mut Funcs) -> us
     if nf == 0 || !plan.live.iter().zip(&plan.pads).any(|(&l, &p)| l && p) {
         return 0;
     }
-
-    let mut may_unwind = vec![false; nf];
-    let mut worklist: Vec<usize> = Vec::new();
-    let mut edges: Vec<(u32, u32)> = Vec::new();
-    let mut fn_callees: Vec<u32> = Vec::new();
-
-    for r in 0..nf {
-        if !plan.live[r] {
-            continue;
-        }
-        let s = plan.starts[r] as usize;
-        let e = plan.end(r, n_ops) as usize;
-        fn_callees.clear();
-        let mut intrinsic = false;
-        for op in &ops[s..e] {
-            match op.code {
-                OP_CALLIND | OP_TAILCALLIND | OP_CALLEXT | OP_INSN => {
-                    intrinsic = true;
-                    break;
-                }
-                OP_CALL | OP_TAILCALL => {
-                    let cr = plan.of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
-                    if cr == u32::MAX || (cr as usize) >= nf || !plan.live[cr as usize] {
-                        intrinsic = true;
-                        break;
-                    }
-                    if (cr as usize) != r {
-                        fn_callees.push(cr);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if intrinsic {
-            may_unwind[r] = true;
-            worklist.push(r);
-        } else if !fn_callees.is_empty() {
-            fn_callees.sort_unstable();
-            fn_callees.dedup();
-            for &cr in &fn_callees {
-                edges.push((cr, r as u32));
-            }
-        }
-    }
-
-    // Build flat CSR reverse call graph `(callee -> callers)` with zero hash maps.
-    let mut rev_off = vec![0u32; nf + 1];
-    for &(callee, _) in &edges {
-        rev_off[callee as usize + 1] += 1;
-    }
-    for i in 0..nf {
-        rev_off[i + 1] += rev_off[i];
-    }
-    let mut cur = rev_off[..nf].to_vec();
-    let mut rev_callers = vec![0u32; edges.len()];
-    for &(callee, caller) in &edges {
-        let idx = cur[callee as usize] as usize;
-        rev_callers[idx] = caller;
-        cur[callee as usize] += 1;
-    }
-
-    while let Some(u) = worklist.pop() {
-        let lo = rev_off[u] as usize;
-        let hi = rev_off[u + 1] as usize;
-        for &caller in &rev_callers[lo..hi] {
-            let c = caller as usize;
-            if !may_unwind[c] {
-                may_unwind[c] = true;
-                worklist.push(c);
-            }
-        }
-    }
-
+    let may_unwind = compute_may_unwind(ops, plan);
     let mut pruned = 0usize;
     for r in 0..nf {
         if !plan.live[r] || !plan.pads[r] {
             continue;
         }
-        let s = plan.starts[r] as usize;
-        let e = plan.end(r, n_ops) as usize;
-        let mut still_has_pad = false;
-        for op in &mut ops[s..e] {
-            if op.b & !LPAD_CATCH == 0 {
-                continue;
-            }
-            match op.code {
-                OP_CALL => {
-                    let cr = plan.of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
-                    if cr != u32::MAX && (cr as usize) < nf && !may_unwind[cr as usize] {
-                        op.b = 0;
-                    } else {
-                        still_has_pad = true;
-                    }
-                }
-                OP_CALLIND | OP_CALLEXT => {
-                    still_has_pad = true;
-                }
-                _ => {}
-            }
-        }
-        if !still_has_pad {
+        let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
+        if !strip_fn_pads(&mut ops[s..e], &plan.of_id, nf, &may_unwind) {
             plan.pads[r] = false;
             pruned += 1;
         }
@@ -1805,35 +1531,20 @@ fn compute_may_unwind(ops: &[Op], plan: &Funcs) -> Vec<bool> {
         }
     };
 
-    const SCAN_CHUNK: usize = 128;
-    let pool = concorde_cpu::shared_pool();
-    let (intr, edge_chunks) = if live_rs.len() <= SCAN_CHUNK * 2 || pool.threads() <= 1 {
-        let mut intr = Vec::new();
-        let mut edges = Vec::new();
-        scan_slice(&live_rs, &mut intr, &mut edges);
-        (intr, vec![edges])
-    } else {
-        let next = AtomicUsize::new(0);
-        let acc = Mutex::new((Vec::<usize>::new(), Vec::<Vec<(u32, u32)>>::new()));
-        pool.run(&|_| {
-            let mut my_intr = Vec::new();
-            let mut my_edges = Vec::new();
-            loop {
-                let lo = next.fetch_add(SCAN_CHUNK, Ordering::Relaxed);
-                if lo >= live_rs.len() {
-                    break;
-                }
-                let hi = (lo + SCAN_CHUNK).min(live_rs.len());
-                scan_slice(&live_rs[lo..hi], &mut my_intr, &mut my_edges);
+    let (intr, edge_chunks) = par_chunks(
+        live_rs.len(),
+        128,
+        256,
+        (Vec::<usize>::new(), Vec::<Vec<(u32, u32)>>::new()),
+        || (Vec::new(), Vec::new()),
+        |l, lo, hi| scan_slice(&live_rs[lo..hi], &mut l.0, &mut l.1),
+        |g, (intr, edges)| {
+            g.0.extend(intr);
+            if !edges.is_empty() {
+                g.1.push(edges);
             }
-            let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
-            g.0.extend(my_intr);
-            if !my_edges.is_empty() {
-                g.1.push(my_edges);
-            }
-        });
-        acc.into_inner().unwrap_or_else(|e| e.into_inner())
-    };
+        },
+    );
 
     let mut may_unwind = vec![false; nf];
     let mut worklist = Vec::with_capacity(intr.len());
@@ -1945,31 +1656,12 @@ pub fn optimize_and_prune_reachable(
             let e = end_of(r);
             // SAFETY: live functions' `[s, e)` ranges in `plan.starts` are strictly sorted and non-overlapping.
             let fops = unsafe { std::slice::from_raw_parts_mut(ops_ptr.p().add(s), e - s) };
-            let mut still_has_pad = false;
-            if strip_pads {
-                for op in fops.iter_mut() {
-                    if op.b & !LPAD_CATCH == 0 {
-                        continue;
-                    }
-                    match op.code {
-                        OP_CALL => {
-                            let cr = of_id.get(op.a as usize).copied().unwrap_or(u32::MAX);
-                            if cr != u32::MAX && (cr as usize) < nf && !may_unwind_ref[cr as usize] {
-                                op.b = 0;
-                            } else {
-                                still_has_pad = true;
-                            }
-                        }
-                        OP_CALLIND | OP_CALLEXT => still_has_pad = true,
-                        _ => {}
-                    }
+            let still_has_pad = strip_pads && strip_fn_pads(fops, of_id, nf, may_unwind_ref);
+            if strip_pads && !run_peep {
+                if !still_has_pad {
+                    meta_updates.push((r, u32::MAX, false));
                 }
-                if !run_peep {
-                    if !still_has_pad {
-                        meta_updates.push((r, u32::MAX, false));
-                    }
-                    continue;
-                }
+                continue;
             }
             fops[0].d = 0;
             if fops.len() <= 2 {
@@ -2003,42 +1695,23 @@ pub fn optimize_and_prune_reachable(
         }
     };
 
-    const CHUNK: usize = 32;
-    let pool = concorde_cpu::shared_pool();
-    let (total_delta, all_updates, all_meta) = if todo.len() <= CHUNK || pool.threads() <= 1 {
-        let mut sc = Scratch::default();
-        let mut d = 0i64;
-        let mut u = Vec::new();
-        let mut mu = Vec::new();
-        run_range(&mut sc, 0, todo.len(), &mut d, &mut u, &mut mu);
-        (d, vec![u], vec![mu])
-    } else {
-        let next = AtomicUsize::new(0);
-        let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()));
-        pool.run(&|_| {
-            let mut sc = Scratch::default();
-            let mut my_delta = 0i64;
-            let mut my_updates = Vec::new();
-            let mut my_meta = Vec::new();
-            loop {
-                let lo = next.fetch_add(CHUNK, Ordering::Relaxed);
-                if lo >= todo.len() {
-                    break;
-                }
-                let hi = (lo + CHUNK).min(todo.len());
-                run_range(&mut sc, lo, hi, &mut my_delta, &mut my_updates, &mut my_meta);
+    let (total_delta, all_updates, all_meta) = par_chunks(
+        todo.len(),
+        32,
+        32,
+        (0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()),
+        || (Scratch::default(), 0i64, Vec::new(), Vec::new()),
+        |l, lo, hi| run_range(&mut l.0, lo, hi, &mut l.1, &mut l.2, &mut l.3),
+        |g, (_, d, u, mu)| {
+            g.0 += d;
+            if !u.is_empty() {
+                g.1.push(u);
             }
-            let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
-            g.0 += my_delta;
-            if !my_updates.is_empty() {
-                g.1.push(my_updates);
+            if !mu.is_empty() {
+                g.2.push(mu);
             }
-            if !my_meta.is_empty() {
-                g.2.push(my_meta);
-            }
-        });
-        acc.into_inner().unwrap_or_else(|e| e.into_inner())
-    };
+        },
+    );
 
     let bfo_mut = m.block_first_op.as_mut_slice();
     for chunk in all_updates {
@@ -2100,14 +1773,7 @@ pub(crate) fn optimize_ops(
         return len;
     }
     sc.begin_fn(max_off, len);
-    sc.is_head[0] = true;
-    for &b in block_first_ops.iter() {
-        let bi = b as usize;
-        if bi >= fn_start && bi < fn_start + len {
-            sc.is_head[bi - fn_start] = true;
-            sc.is_target[bi - fn_start] = true;
-        }
-    }
+    mark_block_targets(sc, block_first_ops, fn_start, len);
     // Pass A0: fuse checked `OP_ADDOVF/SUBOVF(sub=0)` + `OP_JMPNZ` -> scalar-dest `sub=2` + `OP_BR_OVF` before Pass A.
     fuse_ovf_jmp(sc, ops, max_off);
     let ep = sc.epoch;
@@ -2206,23 +1872,14 @@ pub(crate) fn optimize_ops(
             continue;
         }
         // Fold intra-BB `p1 = OP_ADDI(base, off1)` directly into `OP_LOAD [p1 + off2]` / `OP_STORE [p1 + off2]`.
-        if op.code == OP_LOAD {
-            let pi = op.a as usize;
+        if matches!(op.code, OP_LOAD | OP_STORE) {
+            let pf = if op.code == OP_LOAD { 1 } else { 0 };
+            let pi = slot_of(op, pf) as usize;
             if pi < max_off && sc.addi_epoch[pi] == bb_ep {
                 let base = sc.addi_base[pi];
                 let new_off = (op.b as u64).saturating_add(sc.addi_off[pi] as u64);
                 if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
-                    op.a = base;
-                    op.b = new_off as u32;
-                }
-            }
-        } else if op.code == OP_STORE {
-            let pi = op.d as usize;
-            if pi < max_off && sc.addi_epoch[pi] == bb_ep {
-                let base = sc.addi_base[pi];
-                let new_off = (op.b as u64).saturating_add(sc.addi_off[pi] as u64);
-                if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
-                    op.d = base;
+                    *slot_mut(op, pf) = base;
                     op.b = new_off as u32;
                 }
             }
@@ -2230,9 +1887,13 @@ pub(crate) fn optimize_ops(
         // Fold `OP_CONST` into immediate arithmetic/shift/compare forms (`TY_I8..=TY_I64 | TY_PTR`).
         if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let sz = tsz(op.ty) as u8;
+            let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
             let get_const = |s: u32| -> Option<u64> {
                 let si = s as usize;
                 (si < max_off && sc.const_epoch[si] == bb_ep && sc.slot_sz[si] == sz).then(|| sc.const_val[si])
+            };
+            let copy_or_nop = |d: u32, a: u32, ty: u8| {
+                if d == a { NOP } else { Op { code: OP_COPY, ty, flags: 0, d, a, b: 0 } }
             };
             match op.code {
                 OP_ADD if op.ty != TY_PTR => {
@@ -2248,7 +1909,6 @@ pub(crate) fn optimize_ops(
                     }
                 }
                 OP_AND | OP_OR | OP_XOR if op.ty != TY_PTR => {
-                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
                     let lim = if op.ty == TY_I8 { 256u64 } else { 65536u64 };
                     let imm_code = match op.code {
                         OP_AND => OP_ANDI,
@@ -2262,40 +1922,29 @@ pub(crate) fn optimize_ops(
                     }
                 }
                 OP_SHL | OP_LSHR | OP_ASHR if op.ty != TY_PTR => {
-                    let bits = (sz as u64) * 8;
-                    if let Some(v) = get_const(op.b).filter(|&v| v < bits) {
-                        if v == 0 {
-                            *op = if op.d == op.a {
-                                NOP
-                            } else {
-                                Op { code: OP_COPY, ty: op.ty, flags: 0, d: op.d, a: op.a, b: 0 }
-                            };
+                    if let Some(v) = get_const(op.b).filter(|&v| v < (sz as u64) * 8) {
+                        *op = if v == 0 {
+                            copy_or_nop(op.d, op.a, op.ty)
                         } else {
                             let code = match op.code {
                                 OP_SHL => OP_SHLI,
                                 OP_LSHR => OP_LSHRI,
                                 _ => OP_ASHRI,
                             };
-                            *op = Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
-                        }
+                            Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 }
+                        };
                     }
                 }
                 OP_UDIV if op.ty != TY_PTR => {
-                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
                     if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0 && v.is_power_of_two()) {
                         *op = if v == 1 {
-                            if op.d == op.a {
-                                NOP
-                            } else {
-                                Op { code: OP_COPY, ty: op.ty, flags: 0, d: op.d, a: op.a, b: 0 }
-                            }
+                            copy_or_nop(op.d, op.a, op.ty)
                         } else {
                             Op { code: OP_LSHRI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v.trailing_zeros() }
                         };
                     }
                 }
                 OP_UREM if op.ty != TY_PTR => {
-                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
                     if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0 && v.is_power_of_two()) {
                         if v == 1 {
                             *op = Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 };
@@ -2305,49 +1954,34 @@ pub(crate) fn optimize_ops(
                     }
                 }
                 OP_MUL if op.ty != TY_PTR => {
-                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
                     let pow2 = get_const(op.b)
                         .map(|x| (x & mask, op.a))
                         .filter(|&(v, _)| v == 0 || v.is_power_of_two())
-                        .or_else(|| {
-                            get_const(op.a)
-                                .map(|x| (x & mask, op.b))
-                                .filter(|&(v, _)| v == 0 || v.is_power_of_two())
-                        });
+                        .or_else(|| get_const(op.a).map(|x| (x & mask, op.b)).filter(|&(v, _)| v == 0 || v.is_power_of_two()));
                     if let Some((v, other)) = pow2 {
-                        *op = if v == 0 {
-                            Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 }
-                        } else if v == 1 {
-                            if op.d == other {
-                                NOP
-                            } else {
-                                Op { code: OP_COPY, ty: op.ty, flags: 0, d: op.d, a: other, b: 0 }
-                            }
-                        } else {
-                            Op { code: OP_SHLI, ty: op.ty, flags: 0, d: op.d, a: other, b: v.trailing_zeros() }
+                        *op = match v {
+                            0 => Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 },
+                            1 => copy_or_nop(op.d, other, op.ty),
+                            _ => Op { code: OP_SHLI, ty: op.ty, flags: 0, d: op.d, a: other, b: v.trailing_zeros() },
                         };
                     }
                 }
                 OP_ICMP_EQ..=OP_ICMP_SLE | OP_JMP_EQ..=OP_JMP_SLE if matches!(op.flags & 7, 0 | 1) => {
-                    let is_imm = (op.flags & 7) == 1;
-                    let is_jmp = op.code >= OP_JMP_EQ;
+                    let (is_imm, is_jmp) = ((op.flags & 7) == 1, op.code >= OP_JMP_EQ);
                     let kind = if is_jmp { op.code - OP_JMP_EQ } else { op.code - OP_ICMP_EQ };
-                    let va = get_const(op.a);
-                    let vb = if is_imm { Some(op.b as u64) } else { get_const(op.b) };
+                    let (va, vb) = (get_const(op.a), if is_imm { Some(op.b as u64) } else { get_const(op.b) });
                     if let (Some(va), Some(vb)) = (va, vb) {
                         let res = eval_const_cmp(kind, op.ty, va, vb, is_imm);
-                        if is_jmp {
-                            if res {
-                                *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.d, b: 0 };
-                                dead_tail = true;
-                            } else {
-                                *op = NOP;
-                                if i + 1 < len && !sc.is_target[i + 1] {
-                                    sc.is_head[i + 1] = false;
-                                }
-                            }
-                        } else {
+                        if !is_jmp {
                             *op = Op { code: OP_CONST, ty: TY_I8, flags: 0, d: op.d, a: res as u32, b: 0 };
+                        } else if res {
+                            *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.d, b: 0 };
+                            dead_tail = true;
+                        } else {
+                            *op = NOP;
+                            if i + 1 < len && !sc.is_target[i + 1] {
+                                sc.is_head[i + 1] = false;
+                            }
                         }
                     } else if !is_imm {
                         if let Some(v) = vb.filter(|&v| cmp_imm_ok(op.code, op.ty, v)) {
@@ -2364,8 +1998,7 @@ pub(crate) fn optimize_ops(
                 }
                 OP_JMPZ | OP_JMPNZ if op.ty == TY_I8 => {
                     if let Some(va) = get_const(op.a) {
-                        let taken = if op.code == OP_JMPZ { (va & 0xff) == 0 } else { (va & 0xff) != 0 };
-                        if taken {
+                        if (op.code == OP_JMPZ) == ((va & 0xff) == 0) {
                             *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.b, b: 0 };
                             dead_tail = true;
                         } else {
@@ -2376,20 +2009,18 @@ pub(crate) fn optimize_ops(
                         }
                     }
                 }
-                OP_ADDOVF_U | OP_ADDOVF_S if (op.flags & 7) == 2 && matches!(op.ty, TY_I32 | TY_I64) => {
+                OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S
+                    if (op.flags & 7) == 2 && matches!(op.ty, TY_I32 | TY_I64) =>
+                {
                     if let Some(v) = get_const(op.b).filter(|&v| v < 4096) {
                         op.flags = (op.flags & !7) | 3;
                         op.b = v as u32;
-                    } else if let Some(v) = get_const(op.a).filter(|&v| v < 4096) {
+                    } else if matches!(op.code, OP_ADDOVF_U | OP_ADDOVF_S)
+                        && let Some(v) = get_const(op.a).filter(|&v| v < 4096)
+                    {
                         op.a = op.b;
                         op.b = v as u32;
                         op.flags = (op.flags & !7) | 3;
-                    }
-                }
-                OP_SUBOVF_U | OP_SUBOVF_S if (op.flags & 7) == 2 && matches!(op.ty, TY_I32 | TY_I64) => {
-                    if let Some(v) = get_const(op.b).filter(|&v| v < 4096) {
-                        op.flags = (op.flags & !7) | 3;
-                        op.b = v as u32;
                     }
                 }
                 _ => {}
@@ -2397,6 +2028,19 @@ pub(crate) fn optimize_ops(
         }
         // Invalidate overwritten slots.
         let (acc2, n2) = op_accesses(op);
+        let invalidate = |active: &mut Vec<u32>, epochs: &mut [u32], srcs: &[u32], w: u32| {
+            active.retain(|&k| {
+                let ki = k as usize;
+                if epochs[ki] != bb_ep {
+                    false
+                } else if srcs[ki] == w {
+                    epochs[ki] = 0;
+                    false
+                } else {
+                    true
+                }
+            });
+        };
         for a in &acc2[..n2] {
             if !a.input {
                 let w = slot_of(op, a.field);
@@ -2406,28 +2050,8 @@ pub(crate) fn optimize_ops(
                     sc.const_epoch[wi] = 0;
                     sc.addi_epoch[wi] = 0;
                 }
-                sc.copy_active.retain(|&k| {
-                    let ki = k as usize;
-                    if sc.copy_epoch[ki] != bb_ep {
-                        false
-                    } else if sc.copy_src[ki] == w {
-                        sc.copy_epoch[ki] = 0;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                sc.addi_active.retain(|&k| {
-                    let ki = k as usize;
-                    if sc.addi_epoch[ki] != bb_ep {
-                        false
-                    } else if sc.addi_base[ki] == w {
-                        sc.addi_epoch[ki] = 0;
-                        false
-                    } else {
-                        true
-                    }
-                });
+                invalidate(&mut sc.copy_active, &mut sc.copy_epoch, &sc.copy_src, w);
+                invalidate(&mut sc.addi_active, &mut sc.addi_epoch, &sc.addi_base, w);
             }
         }
         // Record new intra-BB copy / constant / pointer-offset facts on clean scalar slots.
@@ -2557,14 +2181,7 @@ pub(crate) fn optimize_ops(
         }
         sc.is_head[..w].fill(false);
         sc.is_target[..w].fill(false);
-        sc.is_head[0] = true;
-        for &b in block_first_ops.iter() {
-            let bi = b as usize;
-            if bi >= fn_start && bi < fn_start + w {
-                sc.is_head[bi - fn_start] = true;
-                sc.is_target[bi - fn_start] = true;
-            }
-        }
+        mark_block_targets(sc, block_first_ops, fn_start, w);
         for i in 0..w.saturating_sub(1) {
             if ends_bb(ops[i].code) {
                 sc.is_head[i + 1] = true;
@@ -2615,21 +2232,13 @@ pub(crate) fn optimize_ops(
     if !unlimited && new_len > 1024 {
         return new_len;
     }
-    let mut reg_slot = [u32::MAX; 4];
-    let mut reg_kind = [0u8; 4];
-    let mut reg_pinned_until = [0usize; 4];
-    let mut cur_bb_end = 1usize;
-    let mut skip_bb = false;
+    let (mut reg_slot, mut reg_kind, mut reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
+    let (mut cur_bb_end, mut skip_bb) = (1usize, false);
     for i in 1..new_len {
         if sc.is_head[i] || i >= cur_bb_end {
-            reg_slot = [u32::MAX; 4];
-            reg_kind = [0u8; 4];
-            reg_pinned_until = [0usize; 4];
+            (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
             let mut e = i;
-            while e < new_len {
-                if e > i && sc.is_head[e] {
-                    break;
-                }
+            while e < new_len && !(e > i && sc.is_head[e]) {
                 let c = ops[e].code;
                 if c == OP_TLSADDR || c == OP_INSN {
                     break;
@@ -2646,45 +2255,32 @@ pub(crate) fn optimize_ops(
             continue;
         }
         if ops[i].code == OP_TLSADDR || ops[i].code == OP_INSN {
-            reg_slot = [u32::MAX; 4];
-            reg_kind = [0u8; 4];
-            reg_pinned_until = [0usize; 4];
+            (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
             continue;
         }
-        // 1. Satisfy `CA` (`op.a`) and `CB` (`op.b` or `OP_STORE`/`OP_STORE_IDX`/`OP_ATOMIC_STORE` ptr `op.d`) from
-        //    `x12..x15`, preserving any whole-function `x19..x26` tags already stamped by Pass D2.
-        if unpack_ca(ops[i].flags) == 0 {
-            let ca_kind = gpr_cons_a_kind(&ops[i]);
-            if ca_kind != 0 {
-                let a_slot = ops[i].a;
-                for k in 0..4 {
-                    if reg_slot[k] == a_slot && reg_kind[k] == ca_kind {
-                        ops[i].flags |= pack_ca(SCRATCH_TAGS[k]);
-                        break;
-                    }
-                }
-            }
+        // 1. Satisfy `CA`/`CB`/`OP_STORE_IDX.b` (`FD`) from `x12..x15`, preserving Pass D2 `x19..x26` tags.
+        let find_scratch = |slot: u32, want_kind: u8| -> Option<u16> {
+            (want_kind != 0)
+                .then(|| (0..4).find(|&k| reg_slot[k] == slot && reg_kind[k] == want_kind))
+                .flatten()
+                .map(|k| SCRATCH_TAGS[k])
+        };
+        if unpack_ca(ops[i].flags) == 0
+            && let Some(tag) = find_scratch(ops[i].a, gpr_cons_a_kind(&ops[i]))
+        {
+            ops[i].flags |= pack_ca(tag);
         }
         if unpack_cb(ops[i].flags) == 0 {
             let (cb_kind, cb_field) = gpr_cons_b_kind(&ops[i]);
-            if cb_kind != 0 {
-                let b_slot = slot_of(&ops[i], cb_field);
-                for k in 0..4 {
-                    if reg_slot[k] == b_slot && reg_kind[k] == cb_kind {
-                        ops[i].flags |= pack_cb(SCRATCH_TAGS[k]);
-                        break;
-                    }
-                }
+            if let Some(tag) = find_scratch(slot_of(&ops[i], cb_field), cb_kind) {
+                ops[i].flags |= pack_cb(tag);
             }
         }
-        if store_idx_cons_fd_ok(&ops[i]) && unpack_fd(ops[i].flags) == 0 {
-            let idx_slot = ops[i].b;
-            for k in 0..4 {
-                if reg_slot[k] == idx_slot && reg_kind[k] == 4 {
-                    ops[i].flags |= pack_fd(SCRATCH_TAGS[k]);
-                    break;
-                }
-            }
+        if store_idx_cons_fd_ok(&ops[i])
+            && unpack_fd(ops[i].flags) == 0
+            && let Some(tag) = find_scratch(ops[i].b, 4)
+        {
+            ops[i].flags |= pack_fd(tag);
         }
         // 2. Invalidate any cached scratch register whose slot is written by `ops[i]`.
         let (acc, n) = op_accesses(&ops[i]);
@@ -2693,17 +2289,13 @@ pub(crate) fn optimize_ops(
                 let w = slot_of(&ops[i], a.field);
                 for k in 0..4 {
                     if reg_slot[k] == w {
-                        reg_slot[k] = u32::MAX;
-                        reg_kind[k] = 0;
-                        reg_pinned_until[k] = 0;
+                        (reg_slot[k], reg_kind[k], reg_pinned_until[k]) = (u32::MAX, 0, 0);
                     }
                 }
             }
         }
         if ends_bb(ops[i].code) {
-            reg_slot = [u32::MAX; 4];
-            reg_kind = [0u8; 4];
-            reg_pinned_until = [0usize; 4];
+            (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
             continue;
         }
         // 3. Allocate a scratch cache register (`x12..x15`) for `ops[i].d` when not pinned to `x19..x26` or `FLAG_DEAD_D`.
@@ -2711,55 +2303,33 @@ pub(crate) fn optimize_ops(
             continue;
         }
         let mut prod = gpr_fill_d_kind(&ops[i]);
-        let require_reg_only = if prod == 0 && narrow_bitwise_direct_ok(&ops[i]) {
+        let require_reg_only = prod == 0 && narrow_bitwise_direct_ok(&ops[i]);
+        if require_reg_only {
             prod = int_kind_1_4(ops[i].ty);
-            true
-        } else {
-            false
-        };
-        if prod == 0 {
-            continue;
         }
         let d = ops[i].d;
-        if sc.clean_size(d, max_off) == 0 {
+        if prod == 0 || sc.clean_size(d, max_off) == 0 {
             continue;
         }
-        // Scan forward in the same BB to measure intra-BB reads, cacheable reads, last use, and same-BB redefinition.
-        let mut bb_uses = 0u32;
-        let mut bb_cacheable = 0u32;
-        let mut first_use = usize::MAX;
-        let mut last_use = 0usize;
-        let mut redefined_in_bb = false;
+        // Scan forward in the same BB for intra-BB reads, cacheable reads, last use, and same-BB redefinition.
+        let (mut bb_uses, mut bb_cacheable, mut first_use, mut last_use, mut redefined_in_bb) =
+            (0u32, 0u32, usize::MAX, 0usize, false);
         for j in (i + 1)..cur_bb_end {
             let (j_acc, j_n) = op_accesses(&ops[j]);
-            let mut j_reads = 0u32;
-            let mut j_writes_d = false;
+            let (mut j_reads, mut j_writes_d) = (0u32, false);
             for a in &j_acc[..j_n] {
                 if slot_of(&ops[j], a.field) == d {
-                    if a.input {
-                        j_reads += 1;
-                    } else {
-                        j_writes_d = true;
-                    }
+                    if a.input { j_reads += 1; } else { j_writes_d = true; }
                 }
             }
             if j_reads > 0 {
                 bb_uses += j_reads;
-                if first_use == usize::MAX {
-                    first_use = j;
-                }
+                if first_use == usize::MAX { first_use = j; }
                 last_use = j;
-                let mut c = 0u32;
-                if gpr_cons_a_kind(&ops[j]) == prod && ops[j].a == d {
-                    c += 1;
-                }
                 let (jbk, jbf) = gpr_cons_b_kind(&ops[j]);
-                if jbk == prod && slot_of(&ops[j], jbf) == d {
-                    c += 1;
-                }
-                if prod == 4 && store_idx_cons_fd_ok(&ops[j]) && ops[j].b == d {
-                    c += 1;
-                }
+                let c = u32::from(gpr_cons_a_kind(&ops[j]) == prod && ops[j].a == d)
+                    + u32::from(jbk == prod && slot_of(&ops[j], jbf) == d)
+                    + u32::from(prod == 4 && store_idx_cons_fd_ok(&ops[j]) && ops[j].b == d);
                 bb_cacheable += c.min(j_reads);
             }
             if j_writes_d {
@@ -2770,24 +2340,16 @@ pub(crate) fn optimize_ops(
         if bb_cacheable == 0 {
             continue;
         }
-        // `FLAG_REG_ONLY_D` omits `str r0, [sp, #d]` ONLY when every read of this definition is satisfied from the
-        // cached register (which we pin until `last_use` so it can never be evicted before its final read!).
+        // `FLAG_REG_ONLY_D` omits `str` only when every read of this def is served from the pinned register.
         let reg_only = bb_uses == bb_cacheable
             && (redefined_in_bb || (sc.writes[d as usize] == 1 && bb_uses == sc.reads[d as usize]));
         if require_reg_only && !reg_only {
             continue;
         }
         // Pick a free register, else an unpinned dead register, else the unpinned register with the furthest next use.
-        let mut chosen: Option<usize> = None;
-        for k in 0..4 {
-            if reg_slot[k] == u32::MAX {
-                chosen = Some(k);
-                break;
-            }
-        }
+        let mut chosen = (0..4).find(|&k| reg_slot[k] == u32::MAX);
         if chosen.is_none() {
-            let mut best_k = None;
-            let mut best_next = 0usize;
+            let (mut best_k, mut best_next) = (None, 0usize);
             for k in 0..4 {
                 if i < reg_pinned_until[k] {
                     continue;
@@ -2804,14 +2366,11 @@ pub(crate) fn optimize_ops(
                         break;
                     }
                 }
-                if next_use == usize::MAX {
-                    best_k = Some(k);
-                    best_next = usize::MAX;
-                    break;
-                }
                 if next_use > best_next {
-                    best_next = next_use;
-                    best_k = Some(k);
+                    (best_next, best_k) = (next_use, Some(k));
+                    if next_use == usize::MAX {
+                        break;
+                    }
                 }
             }
             // Only evict a still-live register if `d` is needed sooner (or `reg_only` saves a store + >=2 loads).
@@ -2822,13 +2381,8 @@ pub(crate) fn optimize_ops(
             }
         }
         if let Some(k) = chosen {
-            reg_slot[k] = d;
-            reg_kind[k] = prod;
-            reg_pinned_until[k] = if reg_only { last_use } else { 0 };
-            ops[i].flags |= pack_fd(SCRATCH_TAGS[k]);
-            if reg_only {
-                ops[i].flags |= FLAG_REG_ONLY_D;
-            }
+            (reg_slot[k], reg_kind[k], reg_pinned_until[k]) = (d, prod, if reg_only { last_use } else { 0 });
+            ops[i].flags |= pack_fd(SCRATCH_TAGS[k]) | if reg_only { FLAG_REG_ONLY_D } else { 0 };
         }
     }
 
@@ -2842,168 +2396,97 @@ pub(crate) fn optimize_ops(
 mod tests {
     use super::*;
 
-    fn op(code: u8, ty: u8, d: u32, a: u32, b: u32) -> Op {
-        Op { code, ty, flags: 0, d, a, b }
-    }
-
-    fn ca(flags: u16) -> u16 {
-        unpack_ca(flags) as u16
-    }
-
-    fn cb(flags: u16) -> u16 {
-        unpack_cb(flags) as u16
-    }
-
-    fn fd(flags: u16) -> u16 {
-        unpack_fd(flags) as u16
+    fn op(code: u8, ty: u8, d: u32, a: u32, b: u32) -> Op { Op { code, ty, flags: 0, d, a, b } }
+    fn opf(code: u8, ty: u8, flags: u16, d: u32, a: u32, b: u32) -> Op { Op { code, ty, flags, d, a, b } }
+    fn pro(sz: u32) -> Op { op(OP_PROLOGUE, TY_I64, 0, sz, 0) }
+    fn prm(i: u16, ty: u8, d: u32) -> Op { opf(OP_PARAM, ty, i, d, 0, 0) }
+    fn kn(ty: u8, d: u32, v: u32) -> Op { op(OP_CONST, ty, d, v, 0) }
+    fn cp(ty: u8, d: u32, a: u32) -> Op { op(OP_COPY, ty, d, a, 0) }
+    fn call(f: u32) -> Op { op(OP_CALL, TY_I64, 0, f, 0) }
+    fn ret() -> Op { op(OP_RET, TY_I8, 0, 0, 0) }
+    fn reti(ty: u8, a: u32) -> Op { op(OP_RETI, ty, 0, a, 0) }
+    fn ca(flags: u16) -> u16 { unpack_ca(flags) as u16 }
+    fn cb(flags: u16) -> u16 { unpack_cb(flags) as u16 }
+    fn fd(flags: u16) -> u16 { unpack_fd(flags) as u16 }
+    fn opt(sc: &mut Scratch, ops: &mut [Op]) -> usize { optimize_ops(sc, ops, &mut [], 0, false, true) }
+    fn opt_b(sc: &mut Scratch, ops: &mut [Op], blocks: &mut [u32], fn_start: usize) -> usize {
+        optimize_ops(sc, ops, blocks, fn_start, false, true)
     }
 
     #[test]
     fn peephole_propagates_copies_folds_addi_dces_and_compacts_nops_with_block_remap() {
-        // 0: prologue; 1: param -> s0(16); 2: s1(24) = copy s0; 3: c(32) = const 7; 4: s2(40) = add s1, c; 5: reti s2
-        // Block table has a block at op 2 (DCE'd NOP -> must remap to surviving op 2 = OP_ADDI!) and trailing empty
-        // block at op 6 (`fn_end` -> must remap to `new_len = 4`!).
         let mut sc = Scratch::default();
         let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            op(OP_COPY, TY_I64, 24, 16, 0),
-            op(OP_CONST, TY_I64, 32, 7, 0),
-            op(OP_ADD, TY_I64, 40, 24, 32),
-            op(OP_RETI, TY_I64, 0, 40, 0),
+            pro(64), prm(0, TY_I64, 16), cp(TY_I64, 24, 16), kn(TY_I64, 32, 7),
+            op(OP_ADD, TY_I64, 40, 24, 32), reti(TY_I64, 40),
         ];
-        // Note: place block at op 1 (param), op 3 (DCE'd const), and op 6 (fn_end); ops 2 & 3 are in the same BB when
-        // no block head splits copy/const from add, so test block remap with an extra block at op 5 (`OP_RETI`) & 6.
-        let mut blocks = vec![101u32, 105u32, 106u32];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 100, false, true);
-        assert_eq!(new_len, 4, "2 dead ops (copy + const) must be compacted out");
-        assert_eq!(blocks, vec![101, 103, 104], "block_first_op must remap past removed NOPs and fn_end");
-        assert_eq!(ops[2].code, OP_ADDI);
-        assert_eq!((ops[2].d, ops[2].a, ops[2].b), (40, 16, 7));
-        assert_eq!(ops[3].code, OP_RETI);
-        assert_eq!(ops[3].a, 40);
+        let mut blocks = vec![101u32, 105, 106];
+        assert_eq!(opt_b(&mut sc, &mut ops, &mut blocks, 100), 4);
+        assert_eq!(blocks, vec![101, 103, 104]);
+        assert_eq!((ops[2].code, ops[2].d, ops[2].a, ops[2].b), (OP_ADDI, 40, 16, 7));
+        assert_eq!((ops[3].code, ops[3].a), (OP_RETI, 40));
     }
 
     #[test]
     fn peephole_coalesces_destination_copy_into_loop_increment() {
-        // `tmp(24) = addi i(16), 1; i(16) = copy tmp(24); reti i(16)` -> `i(16) = addi i(16), 1; reti i(16)`
         let mut sc = Scratch::default();
-        let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 48, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            op(OP_ADDI, TY_I64, 24, 16, 1),
-            op(OP_COPY, TY_I64, 16, 24, 0),
-            op(OP_RETI, TY_I64, 0, 16, 0),
-        ];
-        let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(new_len, 4, "redundant copy after ADDI must be coalesced and compacted");
-        assert_eq!(ops[2].code, OP_ADDI);
-        assert_eq!((ops[2].d, ops[2].a, ops[2].b), (16, 16, 1));
-        assert_eq!(ops[3].code, OP_RETI);
-        assert_eq!(ops[3].a, 16);
-        assert_eq!((ops[0].flags, ops[0].a), (4, 0), "register-only leaf must promote to frameless prologue");
-        assert_eq!(ops[3].flags & 7, 1, "frameless leaf must promote OP_RETI to sub=1");
+        let mut ops = vec![pro(48), prm(0, TY_I64, 16), op(OP_ADDI, TY_I64, 24, 16, 1), cp(TY_I64, 16, 24), reti(TY_I64, 16)];
+        assert_eq!(opt(&mut sc, &mut ops), 4);
+        assert_eq!((ops[2].code, ops[2].d, ops[2].a, ops[2].b), (OP_ADDI, 16, 16, 1));
+        assert_eq!((ops[3].code, ops[3].a, ops[3].flags & 7, ops[0].flags, ops[0].a), (OP_RETI, 16, 1, 4, 0));
     }
 
     #[test]
     fn peephole_preserves_frameaddr_escaped_slots() {
-        // Slot 16 has its address taken (`OP_FRAMEADDR` escapes 32 B `[16..48)`), so `OP_CONST 16, 42` AND
-        // `OP_CONST 32, 99` (3rd word of a 24/32 B `Base::Fr` struct!) MUST NOT be DCE'd or stamped
-        // `FLAG_DEAD_D` / `FLAG_REG_ONLY_D`; slots 48 and 56 (outside `[16..48)`) ARE clean single-use adjacent temps.
         let mut sc = Scratch::default();
         let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 80, 0),
-            op(OP_CONST, TY_I64, 16, 42, 0),
-            op(OP_CONST, TY_I64, 32, 99, 0),
-            op(OP_FRAMEADDR, TY_PTR, 48, 16, 0),
-            op(OP_LOAD, TY_I64, 56, 48, 0),
-            op(OP_RETI, TY_I64, 0, 56, 0),
+            pro(80), kn(TY_I64, 16, 42), kn(TY_I64, 32, 99),
+            op(OP_FRAMEADDR, TY_PTR, 48, 16, 0), op(OP_LOAD, TY_I64, 56, 48, 0), reti(TY_I64, 56),
         ];
-        let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(new_len, 6);
-        assert_eq!(ops[0].flags, 0, "OP_FRAMEADDR must prevent frameless promotion");
-        assert_eq!(ops[1], op(OP_CONST, TY_I64, 16, 42, 0));
-        assert_eq!(ops[2], op(OP_CONST, TY_I64, 32, 99, 0));
-        assert!(has_dead_d(ops[3].flags));
-        assert!(has_dead_d(ops[4].flags));
+        assert_eq!(opt(&mut sc, &mut ops), 6);
+        assert_eq!((ops[0].flags, ops[1], ops[2]), (0, kn(TY_I64, 16, 42), kn(TY_I64, 32, 99)));
+        assert!(has_dead_d(ops[3].flags) && has_dead_d(ops[4].flags));
     }
 
     #[test]
     fn reg_cache_x12_x15_stamps_fd_reg_only_ca_cb_and_resets_on_clobbers() {
         let mut sc = Scratch::default();
         let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 80, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_LOAD, TY_I64, 24, 16, 0),
-            op(OP_ADD, TY_I64, 32, 24, 16),
-            op(OP_STORE, TY_I64, 16, 32, 0),
-            op(OP_ADDI, TY_I64, 40, 24, 5),
-            op(OP_TLSADDR, TY_PTR, 48, 0, 0),
-            op(OP_ADD, TY_I64, 56, 40, 48),
-            op(OP_RETI, TY_I64, 0, 56, 0),
+            pro(80), prm(0, TY_PTR, 16), op(OP_LOAD, TY_I64, 24, 16, 0), op(OP_ADD, TY_I64, 32, 24, 16),
+            op(OP_STORE, TY_I64, 16, 32, 0), op(OP_ADDI, TY_I64, 40, 24, 5), op(OP_TLSADDR, TY_PTR, 48, 0, 0),
+            op(OP_ADD, TY_I64, 56, 40, 48), reti(TY_I64, 56),
         ];
-        let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(new_len, 9);
-        assert_eq!(ops[0].flags, 0, "OP_TLSADDR must prevent frameless promotion");
-        assert_eq!(fd(ops[1].flags), 1);
-        assert_ne!(ops[1].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(ca(ops[2].flags), 1);
-        assert_eq!(fd(ops[2].flags), 2);
-        assert_ne!(ops[2].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(ca(ops[3].flags), 2);
-        assert_eq!(cb(ops[3].flags), 1);
-        assert_ne!(ops[3].flags & FLAG_DEAD_D, 0);
-        assert_eq!(cb(ops[4].flags), 1);
-        assert_eq!(ca(ops[5].flags), 2);
-        assert_eq!(fd(ops[5].flags), 0);
-        assert_eq!(ops[5].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(ca(ops[7].flags), 0);
-        assert_eq!(cb(ops[7].flags), 0);
+        assert_eq!(opt(&mut sc, &mut ops), 9);
+        assert_eq!((ops[0].flags, fd(ops[1].flags), ca(ops[2].flags), fd(ops[2].flags)), (0, 1, 1, 2));
+        assert!(ops[1].flags & FLAG_REG_ONLY_D != 0 && ops[2].flags & FLAG_REG_ONLY_D != 0);
+        assert_eq!((ca(ops[3].flags), cb(ops[3].flags), ops[3].flags & FLAG_DEAD_D != 0), (2, 1, true));
+        assert_eq!((cb(ops[4].flags), ca(ops[5].flags), fd(ops[5].flags), ops[5].flags & FLAG_REG_ONLY_D), (1, 2, 0, 0));
+        assert_eq!((ca(ops[7].flags), cb(ops[7].flags)), (0, 0));
     }
 
     #[test]
     fn reg_cache_pins_reg_only_values_against_eviction_and_guards_block_heads() {
         let mut sc = Scratch::default();
         let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),
-            op(OP_CONST, TY_I64, 16, 10, 0),
-            op(OP_CONST, TY_I64, 24, 20, 0),
-            op(OP_CONST, TY_I64, 32, 30, 0),
-            op(OP_CONST, TY_I64, 40, 40, 0),
-            op(OP_LOAD, TY_I64, 48, 16, 0),
-            op(OP_MUL, TY_I64, 56, 24, 32),
-            op(OP_MUL, TY_I64, 64, 40, 48),
-            op(OP_MUL, TY_I64, 72, 16, 24),
-            op(OP_MUL, TY_I64, 80, 32, 40),
-            op(OP_ADD, TY_I64, 88, 56, 64),
-            op(OP_ADD, TY_I64, 96, 72, 80),
-            op(OP_ADD, TY_I64, 104, 88, 96),
-            op(OP_ADD, TY_I64, 112, 104, 48),
-            op(OP_RETI, TY_I64, 0, 112, 0),
+            pro(128), kn(TY_I64, 16, 10), kn(TY_I64, 24, 20), kn(TY_I64, 32, 30), kn(TY_I64, 40, 40),
+            op(OP_LOAD, TY_I64, 48, 16, 0), op(OP_MUL, TY_I64, 56, 24, 32), op(OP_MUL, TY_I64, 64, 40, 48),
+            op(OP_MUL, TY_I64, 72, 16, 24), op(OP_MUL, TY_I64, 80, 32, 40), op(OP_ADD, TY_I64, 88, 56, 64),
+            op(OP_ADD, TY_I64, 96, 72, 80), op(OP_ADD, TY_I64, 104, 88, 96), op(OP_ADD, TY_I64, 112, 104, 48),
+            reti(TY_I64, 112),
         ];
-        let mut blocks = vec![];
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(new_len, 15);
-        assert_eq!(ops[0].flags, 0, "spilled slots must prevent frameless promotion");
+        assert_eq!(opt(&mut sc, &mut ops), 15);
+        assert_eq!(ops[0].flags, 0);
         for r in 1..=3 {
-            assert_eq!(fd(ops[r].flags), r as u16);
-            assert_ne!(ops[r].flags & FLAG_REG_ONLY_D, 0);
+            assert_eq!((fd(ops[r].flags), ops[r].flags & FLAG_REG_ONLY_D != 0), (r as u16, true));
         }
-        assert_eq!(fd(ops[4].flags), 13, "4th value takes 4th scratch reg x15 (k=13)");
-        assert_ne!(ops[4].flags & FLAG_REG_ONLY_D, 0);
-        assert!(!has_dead_d(ops[4].flags), "k=13 sets FLAG_FD_HI (bit 15) and must not be read as FLAG_DEAD_D");
-        assert_eq!(fd(ops[5].flags), 0, "5th value spills when all 4 scratch regs x12..x15 are pinned");
-        assert_eq!(ops[5].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!((ca(ops[8].flags), cb(ops[8].flags)), (1, 2));
-        assert_eq!((ca(ops[9].flags), cb(ops[9].flags)), (3, 13));
+        assert_eq!((fd(ops[4].flags), ops[4].flags & FLAG_REG_ONLY_D != 0, has_dead_d(ops[4].flags)), (13, true, false));
+        assert_eq!((fd(ops[5].flags), ops[5].flags & FLAG_REG_ONLY_D, ca(ops[8].flags), cb(ops[8].flags), ca(ops[9].flags), cb(ops[9].flags)), (0, 0, 1, 2, 3, 13));
     }
 
     #[test]
     fn fuse_icmp_jmp_fuses_and_inverts_all_comparisons_and_ptr_ty() {
-        let cases = [
+        let mut sc = Scratch::default();
+        for (ic, ty, jc, wc, wty, wa, wb) in [
             (OP_ICMP_EQ, TY_I64, OP_JMPZ, OP_JMP_NE, TY_I64, 16, 24),
             (OP_ICMP_NE, TY_PTR, OP_JMPZ, OP_JMP_EQ, TY_I64, 16, 24),
             (OP_ICMP_ULT, TY_I64, OP_JMPZ, OP_JMP_ULE, TY_I64, 24, 16),
@@ -3011,201 +2494,90 @@ mod tests {
             (OP_ICMP_SLT, TY_I64, OP_JMPZ, OP_JMP_SLE, TY_I64, 24, 16),
             (OP_ICMP_SLE, TY_I64, OP_JMPZ, OP_JMP_SLT, TY_I64, 24, 16),
             (OP_ICMP_ULT, TY_PTR, OP_JMPNZ, OP_JMP_ULT, TY_I64, 16, 24),
-        ];
-        let mut sc = Scratch::default();
-        for (ic, ty, jc, want_code, want_ty, want_a, want_b) in cases {
-            let mut ops = vec![
-                op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-                op(OP_PARAM, ty, 16, 0, 0),
-                Op { code: OP_PARAM, ty, flags: 1, d: 24, a: 0, b: 0 },
-                op(ic, ty, 32, 16, 24),
-                op(jc, TY_I8, 0, 32, 7),
-                op(OP_RET, TY_I8, 0, 0, 0),
-            ];
+        ] {
+            let mut ops = vec![pro(64), prm(0, ty, 16), prm(1, ty, 24), op(ic, ty, 32, 16, 24), op(jc, TY_I8, 0, 32, 7), ret()];
             let mut blocks = vec![5];
-            let new_len = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-            assert_eq!(new_len, 5, "ICMP + JMP must fuse into 1 op and compact out");
-            assert_eq!(ops[3].code, want_code);
-            assert_eq!(ops[3].ty, want_ty);
-            assert_eq!((ops[3].d, ops[3].a, ops[3].b), (7, want_a, want_b));
-            assert_eq!(blocks, vec![4], "block_first_op after fused ICMP must shift left by 1");
+            assert_eq!(opt_b(&mut sc, &mut ops, &mut blocks, 0), 5);
+            assert_eq!((ops[3].code, ops[3].ty, ops[3].d, ops[3].a, ops[3].b, blocks), (wc, wty, 7, wa, wb, vec![4]));
         }
     }
 
     #[test]
     fn frameless_leaf_promotes_multi_arg_and_narrow_param_leaves_and_rejects_calls() {
         let mut sc = Scratch::default();
-        // 1. Register-only leaf: `fn get_field(p: &S) -> u64 { p.f1 }` (`param 0 -> load [p+8] -> reti`).
-        let mut leaf = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 192, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_LOAD, TY_I64, 24, 16, 8),
-            op(OP_RETI, TY_I64, 0, 24, 0),
-        ];
-        let mut blocks = vec![];
-        let n = optimize_ops(&mut sc, &mut leaf, &mut blocks, 0, false, true);
-        assert_eq!(n, 4);
-        assert_eq!((leaf[0].flags, leaf[0].a), (4, 0), "register-only leaf must get frameless prologue");
-        assert_eq!(leaf[3].flags & 7, 1, "register-only leaf must get frameless OP_RETI(sub=1)");
+        let mut leaf = vec![pro(192), prm(0, TY_PTR, 16), op(OP_LOAD, TY_I64, 24, 16, 8), reti(TY_I64, 24)];
+        assert_eq!(opt(&mut sc, &mut leaf), 4);
+        assert_eq!((leaf[0].flags, leaf[0].a, leaf[3].flags & 7), (4, 0, 1));
 
-        // 2. Non-leaf containing `OP_CALL` must stay framed (`flags == 0`).
-        let mut with_call = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 192, 0),
-            op(OP_CALL, TY_I64, 0, 3, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let _ = optimize_ops(&mut sc, &mut with_call, &mut blocks, 0, false, true);
-        assert_eq!(with_call[0].flags, 0);
-        assert_eq!(with_call[2].flags, 0);
+        let mut with_call = vec![pro(192), call(3), ret()];
+        let _ = opt(&mut sc, &mut with_call);
+        assert_eq!((with_call[0].flags, with_call[2].flags), (0, 0));
 
-        // 3. Multi-arg leaf (`OP_PARAM k=0, 1, 2` incl. narrow `TY_I8`) promotes to 0-word frameless leaf!
         let mut three_param = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 192, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I8, flags: 2, d: 32, a: 0, b: 0 },
-            op(OP_ADD, TY_I64, 40, 16, 24),
-            Op { code: OP_ZEXT, ty: TY_I64, flags: TY_I8 as u16, d: 48, a: 32, b: 0 },
-            op(OP_ADD, TY_I64, 56, 40, 48),
-            op(OP_RETI, TY_I64, 0, 56, 0),
+            pro(192), prm(0, TY_I64, 16), prm(1, TY_I64, 24), prm(2, TY_I8, 32),
+            op(OP_ADD, TY_I64, 40, 16, 24), opf(OP_ZEXT, TY_I64, TY_I8 as u16, 48, 32, 0),
+            op(OP_ADD, TY_I64, 56, 40, 48), reti(TY_I64, 56),
         ];
-        let _ = optimize_ops(&mut sc, &mut three_param, &mut blocks, 0, false, true);
-        assert_eq!((three_param[0].flags, three_param[0].a), (4, 0), "3-arg leaf must promote to frameless");
-        assert_eq!(fd(three_param[1].flags), 1);
-        assert_ne!(three_param[1].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(fd(three_param[2].flags), 2);
-        assert_ne!(three_param[2].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(fd(three_param[3].flags), 3);
-        assert_ne!(three_param[3].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(three_param[7].flags & 7, 1, "3-arg frameless leaf must get OP_RETI(sub=1)");
+        let _ = opt(&mut sc, &mut three_param);
+        assert_eq!((three_param[0].flags, three_param[0].a, three_param[7].flags & 7), (4, 0, 1));
+        for k in 1..=3 {
+            assert_eq!((fd(three_param[k].flags), three_param[k].flags & FLAG_REG_ONLY_D != 0), (k as u16, true));
+        }
     }
 
     #[test]
     fn callee_saved_x19_x22_pins_hot_loop_and_call_crossing_slots_cleanly() {
         let mut sc = Scratch::default();
-        // 1. Multi-BB loop with 2 hot slots (`i` @ 16, `sum` @ 24) + `OP_CALL` + `OP_ADDOVF_U`:
-        //    both initialized in BB 0 and 100% cached -> 1 pair (`sub=5`, `a=64+16=80`, `RETI sub=2`, `FLAG_REG_ONLY_D`)!
         let mut loop2 = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),               // i = arg0 (BB0 init)
-            op(OP_CONST, TY_I64, 24, 0, 0),               // sum = 0 (BB0 init)
-            op(OP_JMP_EQ, TY_I64, 1, 16, 24),             // BB1 head at op 3: loop header
-            op(OP_CALL, TY_I64, 0, 7, 0),                 // call crosses loop (x19/x20 survive!)
-            op(OP_ADDOVF_U, TY_I64, 32, 24, 16),          // reads sum & i from x19/x20!
-            op(OP_COPY, TY_I64, 24, 32, 0),               // writes sum (slot 32 is clean, wait: 32 is pair -> copy)
-            op(OP_ADDI, TY_I64, 16, 16, 1),               // writes i -> FD=x19/x20
-            op(OP_BR, TY_I8, 0, 0, 0),
-            op(OP_RETI, TY_I64, 0, 24, 0),                // BB2 head at op 9: return sum (reads x19/x20!)
+            pro(64), prm(0, TY_I64, 16), kn(TY_I64, 24, 0), op(OP_JMP_EQ, TY_I64, 1, 16, 24),
+            call(7), op(OP_ADDOVF_U, TY_I64, 32, 24, 16), cp(TY_I64, 24, 32),
+            op(OP_ADDI, TY_I64, 16, 16, 1), op(OP_BR, TY_I8, 0, 0, 0), reti(TY_I64, 24),
         ];
-        let mut blocks = vec![3, 9];
-        let n = optimize_ops(&mut sc, &mut loop2, &mut blocks, 0, false, true);
-        assert_eq!(n, 10);
-        assert_eq!((loop2[0].flags, loop2[0].a), (5, 80), "2 pinned slots < 4 KiB -> prologue sub=5, a+16");
-        assert_eq!(loop2[9].flags & 7, 2, "1 pair -> OP_RETI sub=2");
-        let i_reg = fd(loop2[1].flags);
-        let s_reg = fd(loop2[2].flags);
+        assert_eq!(opt_b(&mut sc, &mut loop2, &mut [3, 9], 0), 10);
+        assert_eq!((loop2[0].flags, loop2[0].a, loop2[9].flags & 7), (5, 80, 2));
+        let (i_reg, s_reg) = (fd(loop2[1].flags), fd(loop2[2].flags));
         assert!((4..=5).contains(&i_reg) && (4..=5).contains(&s_reg) && i_reg != s_reg);
-        assert_ne!(loop2[1].flags & FLAG_REG_ONLY_D, 0, "BB0-init 100%-cached slot i must set FLAG_REG_ONLY_D");
-        assert_ne!(loop2[2].flags & FLAG_REG_ONLY_D, 0, "BB0-init 100%-cached slot sum must set FLAG_REG_ONLY_D");
-        assert_eq!(ca(loop2[5].flags), s_reg, "OP_ADDOVF_U must consume sum from callee-saved register");
-        assert_eq!(cb(loop2[5].flags), i_reg, "OP_ADDOVF_U must consume i from callee-saved register");
-        assert_eq!(ca(loop2[9].flags), s_reg, "OP_RETI(sub=2) must consume sum from callee-saved register");
+        assert!(loop2[1].flags & FLAG_REG_ONLY_D != 0 && loop2[2].flags & FLAG_REG_ONLY_D != 0);
+        assert_eq!((ca(loop2[5].flags), cb(loop2[5].flags), ca(loop2[9].flags)), (s_reg, i_reg, s_reg));
 
-        // 2. Large frame (`old_a = 4096`) with 1 pinned slot -> must use 1-pair `TY_PTR sub=3`, `a=4096+16`, `RETI sub=2`!
-        let mut big = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 4096, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            op(OP_CALL, TY_I64, 0, 1, 0),
-            op(OP_ADDI, TY_I64, 16, 16, 1),
-            op(OP_ADD, TY_I64, 24, 16, 16),
-            op(OP_RETI, TY_I64, 0, 24, 0),
-        ];
-        let mut b2 = vec![];
-        let _ = optimize_ops(&mut sc, &mut big, &mut b2, 0, false, true);
-        assert_eq!(
-            (big[0].ty, big[0].flags, big[0].a),
-            (TY_PTR, 3, 4112),
-            "frame >= 4096 with 1 pinned slot must use 1-pair TY_PTR prologue sub=3 (+16 B)"
-        );
-        assert_eq!(big[5].flags & 7, 2, "1-pair prologue must pair with OP_RETI sub=2");
-        assert_eq!(fd(big[1].flags), 4);
+        let mut big = vec![pro(4096), prm(0, TY_I64, 16), call(1), op(OP_ADDI, TY_I64, 16, 16, 1), op(OP_ADD, TY_I64, 24, 16, 16), reti(TY_I64, 24)];
+        let _ = opt(&mut sc, &mut big);
+        assert_eq!((big[0].ty, big[0].flags, big[0].a, big[5].flags & 7, fd(big[1].flags)), (TY_PTR, 3, 4112, 2, 4));
 
-        // 3. Function with `OP_TAILCALL` must NOT pin `x19..x22` (stays `prologue flags == 0`).
-        let mut tc = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            op(OP_CALL, TY_I64, 0, 1, 0),
-            op(OP_ADDI, TY_I64, 16, 16, 1),
-            op(OP_ADD, TY_I64, 24, 16, 16),
-            op(OP_TAILCALL, TY_I64, 0, 2, 0),
-        ];
-        let _ = optimize_ops(&mut sc, &mut tc, &mut b2, 0, false, true);
-        assert_eq!(tc[0].flags, 0, "OP_TAILCALL must disable x19..x22 pinning");
+        let mut tc = vec![pro(64), prm(0, TY_I64, 16), call(1), op(OP_ADDI, TY_I64, 16, 16, 1), op(OP_ADD, TY_I64, 24, 16, 16), op(OP_TAILCALL, TY_I64, 0, 2, 0)];
+        let _ = opt(&mut sc, &mut tc);
+        assert_eq!(tc[0].flags, 0);
     }
 
     #[test]
     fn collect_referenced_blocks_tracks_branches_and_landing_pads_and_tail_nop_compaction() {
         let mut ops = vec![
-            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 1, a: 64, b: 0 },
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            op(OP_COPY, TY_I64, 24, 16, 0),
-            op(OP_CONST, TY_I64, 32, 1, 0),
-            op(OP_ICMP_EQ, TY_I64, 40, 24, 32),
-            op(OP_JMPZ, TY_I8, 0, 40, 10),
-            op(OP_CALL, TY_I64, 0, 5, (11 + 1) | LPAD_CATCH),
-            op(OP_BR, TY_I8, 0, 12, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
+            op(OP_PROLOGUE, TY_I64, 1, 64, 0), prm(0, TY_I64, 16), cp(TY_I64, 24, 16), kn(TY_I64, 32, 1),
+            op(OP_ICMP_EQ, TY_I64, 40, 24, 32), op(OP_JMPZ, TY_I8, 0, 40, 10),
+            op(OP_CALL, TY_I64, 0, 5, (11 + 1) | LPAD_CATCH), op(OP_BR, TY_I8, 0, 12, 0), ret(),
         ];
         let mut bids = Vec::new();
         collect_referenced_blocks(&ops, &mut bids);
         assert_eq!(bids, vec![10, 11, 12]);
-        // Simulate `optimize_reachable` tail-NOP padding + block remapping at `fn_start = 50`.
-        let mut bops = vec![57u32, 58u32, 58u32];
+        let mut bops = vec![57u32, 58, 58];
         let mut sc = Scratch::default();
         ops[0].d = 0;
-        let new_len = optimize_ops(&mut sc, &mut ops, &mut bops, 50, false, true);
+        let new_len = opt_b(&mut sc, &mut ops, &mut bops, 50);
         ops[new_len..].fill(NOP);
-        assert!(new_len < ops.len(), "copy + fused ICMP must shrink live ops and pad tail with NOPs");
-        assert!(ops[new_len..].iter().all(|o| o.code == OP_NOP));
-        // Block 10 originally targeted op 57 (`OP_BR`), which shifted left by the exact number of compacted ops.
+        assert!(new_len < ops.len() && ops[new_len..].iter().all(|o| o.code == OP_NOP));
         let shift = (ops.len() - new_len) as u32;
         assert_eq!(bops, vec![57 - shift, 58 - shift, 58 - shift]);
     }
 
     #[test]
     fn prune_nounwind_lsdas_strips_nounwind_calls_and_preserves_unwinding_paths() {
-        // Functions:
-        // r0 (fid 0): pure leaf (`cannot_unwind`)
-        // r1 (fid 1): calls r0 directly -> transitive `cannot_unwind`
-        // r2 (fid 2): calls r1 with landing pad -> pad MUST be stripped & `plan.pads[2]` cleared!
-        // r3 (fid 3): calls `OP_CALLEXT` -> intrinsic `may_unwind`
-        // r4 (fid 4): calls r3 directly -> transitive `may_unwind`
-        // r5 (fid 5): calls r1 (pad 10) AND r4 (pad 11) -> r1's pad stripped, r4's pad kept, `plan.pads[5]` stays true!
         let mut ops = vec![
-            // r0 @ 0..2
-            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-            // r1 @ 2..5
-            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
-            op(OP_CALL, TY_I64, 0, 0, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-            // r2 @ 5..8
-            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
-            op(OP_CALL, TY_I64, 0, 1, 8),
-            op(OP_RET, TY_I8, 0, 0, 0),
-            // r3 @ 8..11
-            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
-            op(OP_CALLEXT, TY_I64, 0, 0, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-            // r4 @ 11..14
-            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
-            op(OP_CALL, TY_I64, 0, 3, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-            // r5 @ 14..18
-            op(OP_PROLOGUE, TY_I64, 0, 32, 0),
-            op(OP_CALL, TY_I64, 0, 1, 10),
-            op(OP_CALL, TY_I64, 0, 4, 11),
-            op(OP_RET, TY_I8, 0, 0, 0),
+            pro(32), ret(),
+            pro(32), call(0), ret(),
+            pro(32), op(OP_CALL, TY_I64, 0, 1, 8), ret(),
+            pro(32), op(OP_CALLEXT, TY_I64, 0, 0, 0), ret(),
+            pro(32), call(3), ret(),
+            pro(32), op(OP_CALL, TY_I64, 0, 1, 10), op(OP_CALL, TY_I64, 0, 4, 11), ret(),
         ];
         let mut plan = Funcs::default();
         plan.starts = vec![0, 2, 5, 8, 11, 14];
@@ -3213,806 +2585,275 @@ mod tests {
         plan.live = vec![true; 6];
         plan.words = vec![u32::MAX; 6];
         plan.of_id = vec![0, 1, 2, 3, 4, 5];
-        let pruned = prune_nounwind_lsdas_slice(&mut ops, &mut plan);
-        assert_eq!(pruned, 1, "only r2 loses all landing pads");
-        assert_eq!(ops[6].b, 0, "r2's call to transitive-nounwind r1 must strip pad");
-        assert!(!plan.pads[2], "r2 must clear plan.pads[2] so LSDA is omitted and ICF is unlocked");
-        assert_eq!(ops[15].b, 0, "r5's call to nounwind r1 must strip pad even though r5 still unwinds");
-        assert_eq!(ops[16].b, 11, "r5's call to may-unwind r4 must preserve landing pad");
-        assert!(plan.pads[5], "r5 must retain plan.pads[5] == true");
-        // Verify parallel `compute_may_unwind` matches exact bottom-up semantics.
+        assert_eq!(prune_nounwind_lsdas_slice(&mut ops, &mut plan), 1);
+        assert_eq!((ops[6].b, plan.pads[2], ops[15].b, ops[16].b, plan.pads[5]), (0, false, 0, 11, true));
         assert_eq!(compute_may_unwind(&ops, &plan), vec![false, false, false, true, true, true]);
     }
 
     #[test]
     fn peephole_folds_constant_shifts_within_bitwidth() {
         let mut sc = Scratch::default();
-        for (src_code, dst_code, ty, amt) in [
-            (OP_SHL, OP_SHLI, TY_I64, 3u32),
-            (OP_LSHR, OP_LSHRI, TY_I32, 7u32),
-            (OP_ASHR, OP_ASHRI, TY_I64, 63u32),
-        ] {
-            let mut ops = vec![
-                op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-                op(OP_PARAM, ty, 16, 0, 0),
-                op(OP_CONST, ty, 24, amt, 0),
-                op(src_code, ty, 32, 16, 24),
-                op(OP_RETI, ty, 0, 32, 0),
-            ];
-            let mut blocks = vec![];
-            let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-            assert_eq!(n, 4, "constant shift must fold and DCE OP_CONST");
-            assert_eq!(ops[2].code, dst_code);
-            assert_eq!((ops[2].a, ops[2].b), (16, amt));
+        for (src, dst, ty, amt) in [(OP_SHL, OP_SHLI, TY_I64, 3u32), (OP_LSHR, OP_LSHRI, TY_I32, 7), (OP_ASHR, OP_ASHRI, TY_I64, 63)] {
+            let mut ops = vec![pro(64), prm(0, ty, 16), kn(ty, 24, amt), op(src, ty, 32, 16, 24), reti(ty, 32)];
+            assert_eq!(opt(&mut sc, &mut ops), 4);
+            assert_eq!((ops[2].code, ops[2].a, ops[2].b), (dst, 16, amt));
         }
-        // Out-of-range shift amount (`>= 32` for `TY_I32`) must NOT fold to `OP_SHLI`.
-        let mut bad = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I32, 16, 0, 0),
-            op(OP_CONST, TY_I32, 24, 32, 0),
-            op(OP_SHL, TY_I32, 32, 16, 24),
-            op(OP_RETI, TY_I32, 0, 32, 0),
-        ];
-        let mut blocks = vec![];
-        let n = optimize_ops(&mut sc, &mut bad, &mut blocks, 0, false, true);
-        assert_eq!(n, 5);
-        assert_eq!(bad[3].code, OP_SHL);
+        let mut bad = vec![pro(64), prm(0, TY_I32, 16), kn(TY_I32, 24, 32), op(OP_SHL, TY_I32, 32, 16, 24), reti(TY_I32, 32)];
+        assert_eq!((opt(&mut sc, &mut bad), bad[3].code), (5, OP_SHL));
     }
 
     #[test]
     fn fold_const_icmp_and_jmp_imm12_handles_rhs_lhs_swaps_and_signed_bounds() {
         let mut sc = Scratch::default();
-        let mut blocks = vec![];
+        let mut tag_eq = vec![pro(64), prm(0, TY_I8, 16), kn(TY_I8, 24, 3), op(OP_ICMP_EQ, TY_I8, 32, 16, 24), op(OP_JMPZ, TY_I8, 0, 32, 7), ret()];
+        assert_eq!(opt(&mut sc, &mut tag_eq), 4);
+        assert_eq!((tag_eq[2].code, tag_eq[2].flags & 7, tag_eq[2].d, tag_eq[2].a, tag_eq[2].b, cb(tag_eq[2].flags), tag_eq[0].flags), (OP_JMP_NE, 1, 7, 16, 3, 0, 4));
 
-        // 1. Enum tag `tag == 3; jmpz fail` -> `OP_JMP_NE sub=1, tag, #3` + `OP_CONST` DCE'd + frameless leaf!
-        let mut tag_eq = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I8, 16, 0, 0),
-            op(OP_CONST, TY_I8, 24, 3, 0),
-            op(OP_ICMP_EQ, TY_I8, 32, 16, 24),
-            op(OP_JMPZ, TY_I8, 0, 32, 7),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut tag_eq, &mut blocks, 0, false, true);
-        assert_eq!(n, 4, "OP_CONST + OP_ICMP_EQ must fold into OP_JMP_NE sub=1 and compact out");
-        assert_eq!(tag_eq[2].code, OP_JMP_NE);
-        assert_eq!(tag_eq[2].flags & 7, 1);
-        assert_eq!((tag_eq[2].d, tag_eq[2].a, tag_eq[2].b), (7, 16, 3));
-        assert_eq!(cb(tag_eq[2].flags), 0, "sub=1 immediate op.b must never get CB register tag");
-        assert_eq!(tag_eq[0].flags, 4, "register-only #imm12 tag check must promote to frameless leaf");
+        let mut ptr_null = vec![pro(64), prm(0, TY_PTR, 16), kn(TY_PTR, 24, 0), op(OP_ICMP_EQ, TY_PTR, 32, 24, 16), op(OP_JMPZ, TY_I8, 0, 32, 9), ret()];
+        assert_eq!(opt(&mut sc, &mut ptr_null), 4);
+        assert_eq!((ptr_null[2].code, ptr_null[2].ty, ptr_null[2].flags & 7, ptr_null[2].d, ptr_null[2].a, ptr_null[2].b), (OP_JMP_NE, TY_I64, 1, 9, 16, 0));
 
-        // 2. LHS constant `0 == ptr; jmpz fail` -> commuted `OP_JMP_NE sub=1, ptr, #0`!
-        let mut ptr_null = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_CONST, TY_PTR, 24, 0, 0),
-            op(OP_ICMP_EQ, TY_PTR, 32, 24, 16),
-            op(OP_JMPZ, TY_I8, 0, 32, 9),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut ptr_null, &mut blocks, 0, false, true);
-        assert_eq!(n, 4);
-        assert_eq!((ptr_null[2].code, ptr_null[2].ty, ptr_null[2].flags & 7), (OP_JMP_NE, TY_I64, 1));
-        assert_eq!((ptr_null[2].d, ptr_null[2].a, ptr_null[2].b), (9, 16, 0));
+        let mut range_lo = vec![pro(64), prm(0, TY_I64, 16), kn(TY_I64, 24, 10), op(OP_ICMP_ULE, TY_I64, 32, 24, 16), op(OP_JMPZ, TY_I8, 0, 32, 5), ret()];
+        assert_eq!(opt(&mut sc, &mut range_lo), 4);
+        assert_eq!((range_lo[2].code, range_lo[2].flags & 7, range_lo[2].d, range_lo[2].a, range_lo[2].b), (OP_JMP_ULT, 1, 5, 16, 10));
 
-        // 3. Range lower bound `10 <= x; jmpz fail` -> swapped `OP_JMP_ULT sub=1, x, #10` + `OP_CONST` DCE'd!
-        let mut range_lo = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I64, 16, 0, 0),
-            op(OP_CONST, TY_I64, 24, 10, 0),
-            op(OP_ICMP_ULE, TY_I64, 32, 24, 16),
-            op(OP_JMPZ, TY_I8, 0, 32, 5),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut range_lo, &mut blocks, 0, false, true);
-        assert_eq!(n, 4, "swapped LHS const in fuse_icmp_jmp must fold to sub=1 and DCE OP_CONST");
-        assert_eq!((range_lo[2].code, range_lo[2].flags & 7), (OP_JMP_ULT, 1));
-        assert_eq!((range_lo[2].d, range_lo[2].a, range_lo[2].b), (5, 16, 10));
+        let mut s8_neg = vec![pro(64), prm(0, TY_I8, 16), kn(TY_I8, 24, 200), op(OP_ICMP_SLT, TY_I8, 32, 16, 24), reti(TY_I8, 32)];
+        assert_eq!((opt(&mut sc, &mut s8_neg), s8_neg[3].flags & 7), (5, 0));
 
-        // 4. Signed `TY_I8` `SLT` with `200` (`-56i8`, >= 128) must NOT fold to `sub=1`; with `42` (< 128) MUST fold
-        //    with `gpr_cons_a_kind == 0` and `gpr_cons_b_kind == 0`.
-        let mut s8_neg = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I8, 16, 0, 0),
-            op(OP_CONST, TY_I8, 24, 200, 0),
-            op(OP_ICMP_SLT, TY_I8, 32, 16, 24),
-            op(OP_RETI, TY_I8, 0, 32, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut s8_neg, &mut blocks, 0, false, true);
-        assert_eq!(n, 5);
-        assert_eq!(s8_neg[3].flags & 7, 0, "TY_I8 signed negative const >= 128 must not fold to sub=1");
-
-        let mut s8_pos = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_I8, 16, 0, 0),
-            op(OP_CONST, TY_I8, 24, 42, 0),
-            op(OP_ICMP_SLT, TY_I8, 32, 16, 24),
-            op(OP_RETI, TY_I8, 0, 32, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut s8_pos, &mut blocks, 0, false, true);
-        assert_eq!(n, 4);
-        assert_eq!((s8_pos[2].code, s8_pos[2].flags & 7, s8_pos[2].b), (OP_ICMP_SLT, 1, 42));
-        assert_eq!(gpr_cons_a_kind(&s8_pos[2]), 0, "signed TY_I8 sub=1 uses Ext::SignW so CA must be 0");
-        assert_eq!(gpr_cons_b_kind(&s8_pos[2]), (0, 0), "sub=1 immediate op.b must have CB == 0");
+        let mut s8_pos = vec![pro(64), prm(0, TY_I8, 16), kn(TY_I8, 24, 42), op(OP_ICMP_SLT, TY_I8, 32, 16, 24), reti(TY_I8, 32)];
+        assert_eq!(opt(&mut sc, &mut s8_pos), 4);
+        assert_eq!((s8_pos[2].code, s8_pos[2].flags & 7, s8_pos[2].b, gpr_cons_a_kind(&s8_pos[2]), gpr_cons_b_kind(&s8_pos[2])), (OP_ICMP_SLT, 1, 42, 0, (0, 0)));
     }
 
     #[test]
     fn peephole_folds_addi_pointer_offsets_into_load_and_store_and_dces_addi() {
         let mut sc = Scratch::default();
-        let mut blocks = vec![];
-
-        // 1. Chained `p1 = p + 8; p2 = p1 + 16; v = load [p2 + 8]; store [p1 + 24], v` folds both onto `p + 32`,
-        //    DCEs both `OP_ADDI`s, and promotes to a 0-word frameless leaf!
         let mut chained = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_ADDI, TY_I64, 24, 16, 8),
-            op(OP_ADDI, TY_I64, 32, 24, 16),
-            op(OP_LOAD, TY_I64, 40, 32, 8),
-            op(OP_STORE, TY_I64, 24, 40, 24),
-            op(OP_RETI, TY_I64, 0, 40, 0),
+            pro(64), prm(0, TY_PTR, 16), op(OP_ADDI, TY_I64, 24, 16, 8), op(OP_ADDI, TY_I64, 32, 24, 16),
+            op(OP_LOAD, TY_I64, 40, 32, 8), op(OP_STORE, TY_I64, 24, 40, 24), reti(TY_I64, 40),
         ];
-        let n = optimize_ops(&mut sc, &mut chained, &mut blocks, 0, false, true);
-        assert_eq!(n, 5, "both chained OP_ADDI ops must fold into load/store and compact out");
-        assert_eq!((chained[2].code, chained[2].a, chained[2].b), (OP_LOAD, 16, 32));
-        assert_eq!((chained[3].code, chained[3].d, chained[3].b), (OP_STORE, 16, 32));
-        assert_eq!(chained[0].flags, 4, "folded register-only load+store leaf must promote to frameless");
+        assert_eq!(opt(&mut sc, &mut chained), 5);
+        assert_eq!((chained[2].code, chained[2].a, chained[2].b, chained[3].code, chained[3].d, chained[3].b, chained[0].flags), (OP_LOAD, 16, 32, OP_STORE, 16, 32, 4));
 
-        // 2. Overwriting `base` invalidates `addi` fact: `p1 = p + 8; p = p + 16; v = load [p1 + 0]` must NOT fold!
-        let mut clobbered = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_ADDI, TY_I64, 24, 16, 8),
-            op(OP_ADDI, TY_I64, 16, 16, 16),
-            op(OP_LOAD, TY_I64, 32, 24, 0),
-            op(OP_RETI, TY_I64, 0, 32, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut clobbered, &mut blocks, 0, false, true);
-        assert_eq!(n, 6);
+        let mut clobbered = vec![pro(64), prm(0, TY_PTR, 16), op(OP_ADDI, TY_I64, 24, 16, 8), op(OP_ADDI, TY_I64, 16, 16, 16), op(OP_LOAD, TY_I64, 32, 24, 0), reti(TY_I64, 32)];
+        assert_eq!(opt(&mut sc, &mut clobbered), 6);
         assert_eq!((clobbered[4].code, clobbered[4].a, clobbered[4].b), (OP_LOAD, 24, 0));
 
-        // 3. Unaligned offset (`4` for `TY_I64`) and out-of-reach offset (`32768` for `TY_I64`) must NOT fold.
-        let mut unaligned = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_ADDI, TY_I64, 24, 16, 4),
-            op(OP_LOAD, TY_I64, 32, 24, 0),
-            op(OP_RETI, TY_I64, 0, 32, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut unaligned, &mut blocks, 0, false, true);
-        assert_eq!(n, 5);
-        assert_eq!((unaligned[3].code, unaligned[3].a, unaligned[3].b), (OP_LOAD, 24, 0));
-
-        let mut too_far = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            op(OP_PARAM, TY_PTR, 16, 0, 0),
-            op(OP_ADDI, TY_I64, 24, 16, 32768),
-            op(OP_LOAD, TY_I64, 32, 24, 0),
-            op(OP_RETI, TY_I64, 0, 32, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut too_far, &mut blocks, 0, false, true);
-        assert_eq!(n, 5);
-        assert_eq!((too_far[3].code, too_far[3].a, too_far[3].b), (OP_LOAD, 24, 0));
+        for bad_off in [4u32, 32768] {
+            let mut ops = vec![pro(64), prm(0, TY_PTR, 16), op(OP_ADDI, TY_I64, 24, 16, bad_off), op(OP_LOAD, TY_I64, 32, 24, 0), reti(TY_I64, 32)];
+            assert_eq!((opt(&mut sc, &mut ops), ops[3].code, ops[3].a, ops[3].b), (5, OP_LOAD, 24, 0));
+        }
     }
 
     #[test]
     fn peephole_fuses_ptridx_and_load_into_load_idx_frameless_leaf() {
         let mut sc = Scratch::default();
-        let mut blocks = vec![];
+        let mut fused = vec![pro(64), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), opf(OP_PTRIDX, TY_I64, 3, 32, 16, 24), op(OP_LOAD, TY_I64, 40, 32, 0), reti(TY_I64, 40)];
+        assert_eq!(opt(&mut sc, &mut fused), 5);
+        assert_eq!((fused[3].code, fused[3].ty, fused[3].flags & 7, fused[3].d, fused[3].a, fused[3].b), (OP_LOAD_IDX, TY_I64, 3, 40, 16, 24));
+        assert!(ca(fused[3].flags) != 0 && cb(fused[3].flags) != 0 && (fused[0].flags, fused[4].flags & 7) == (4, 1));
 
-        // 1. `fn get(p: *const u64, idx: usize) -> u64`: `OP_PTRIDX(sh=3) + OP_LOAD(0)` -> `OP_LOAD_IDX(sh=3)`
-        //    with `CA`/`CB` in `x12..x14`, `OP_PROLOGUE(sub=4)` (0 words), and `OP_RETI(sub=1)`!
-        let mut fused = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
-            op(OP_LOAD, TY_I64, 40, 32, 0),
-            op(OP_RETI, TY_I64, 0, 40, 0),
+        for (ty, sh, off) in [(TY_I128, 4u16, 0u32), (TY_I64, 3, 8)] {
+            let mut ops = vec![pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), opf(OP_PTRIDX, TY_I64, sh, 32, 16, 24), op(OP_LOAD, ty, 48, 32, off), reti(ty, 48)];
+            assert_eq!((opt(&mut sc, &mut ops), ops[4].code), (6, OP_LOAD));
+        }
+        let mut clobbered = vec![
+            pro(64), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), opf(OP_PTRIDX, TY_I64, 3, 32, 16, 24),
+            op(OP_ADDI, TY_I64, 24, 24, 1), op(OP_LOAD, TY_I64, 40, 32, 0), op(OP_ADD, TY_I64, 48, 40, 24), reti(TY_I64, 48),
         ];
-        let n = optimize_ops(&mut sc, &mut fused, &mut blocks, 0, false, true);
-        assert_eq!(n, 5, "OP_PTRIDX + OP_LOAD must fuse into OP_LOAD_IDX and compact out");
-        assert_eq!(fused[3].code, OP_LOAD_IDX);
-        assert_eq!((fused[3].ty, fused[3].flags & 7, fused[3].d, fused[3].a, fused[3].b), (TY_I64, 3, 40, 16, 24));
-        assert_ne!(ca(fused[3].flags), 0, "OP_LOAD_IDX base pointer must be served from CA cache reg");
-        assert_ne!(cb(fused[3].flags), 0, "OP_LOAD_IDX index must be served from CB cache reg");
-        assert_eq!(fused[0].flags, 4, "OP_LOAD_IDX leaf must promote to 0-word frameless prologue");
-        assert_eq!(fused[4].flags & 7, 1, "OP_LOAD_IDX leaf must promote to frameless OP_RETI sub=1");
-
-        // 2. Guard: `TY_I128` has no `OP_LOAD_IDX` stencil -> must NOT fuse.
-        let mut i128_load = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 4, d: 32, a: 16, b: 24 },
-            op(OP_LOAD, TY_I128, 48, 32, 0),
-            op(OP_RETI, TY_I128, 0, 48, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut i128_load, &mut blocks, 0, false, true);
-        assert_eq!(n, 6);
-        assert_eq!(i128_load[4].code, OP_LOAD);
-
-        // 3. Guard: non-zero `OP_LOAD.b` must NOT fuse.
-        let mut nonzero_off = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
-            op(OP_LOAD, TY_I64, 40, 32, 8),
-            op(OP_RETI, TY_I64, 0, 40, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut nonzero_off, &mut blocks, 0, false, true);
-        assert_eq!(n, 6);
-        assert_eq!(nonzero_off[4].code, OP_LOAD);
-
-        // 4. Guard: clobbered `idx` between `OP_PTRIDX` and `OP_LOAD` must NOT fuse.
-        let mut clobbered_idx = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 64, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
-            op(OP_ADDI, TY_I64, 24, 24, 1),
-            op(OP_LOAD, TY_I64, 40, 32, 0),
-            op(OP_ADD, TY_I64, 48, 40, 24),
-            op(OP_RETI, TY_I64, 0, 48, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut clobbered_idx, &mut blocks, 0, false, true);
-        assert_eq!(n, 8);
-        assert_eq!(clobbered_idx[5].code, OP_LOAD);
+        assert_eq!((opt(&mut sc, &mut clobbered), clobbered[5].code), (8, OP_LOAD));
     }
 
     #[test]
     fn peephole_fuses_ptridx_and_store_into_store_idx_with_ca_cb_and_guards() {
         let mut sc = Scratch::default();
-        let mut blocks = vec![];
-
-        // 1. `slice[idx] = val + 1`: `OP_PTRIDX(sh=3, base, idx)` + intervening pure `OP_ADDI` + `OP_STORE(d=t, a=v2, b=0)`
-        //    fuses into `OP_STORE_IDX(sh=3, d=base, a=v2, b=idx)`, caches `d` via `CB`, `a` via `CA`, AND `b` (index)
-        //    via `FD` (NO `FLAG_REG_ONLY_D` or `FLAG_DEAD_D` on `OP_STORE_IDX`!), marks `idx` `FLAG_REG_ONLY_D`, and
-        //    promotes the entire leaf to 0-word frameless (`flags == 4`) with 1-word direct-reg `str`!
         let mut fused = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 40, a: 16, b: 24 },
-            op(OP_ADDI, TY_I64, 48, 32, 1),
-            op(OP_STORE, TY_I64, 40, 48, 0),
-            op(OP_RETI, TY_I64, 0, 48, 0),
+            pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), prm(2, TY_I64, 32),
+            opf(OP_PTRIDX, TY_I64, 3, 40, 16, 24), op(OP_ADDI, TY_I64, 48, 32, 1), op(OP_STORE, TY_I64, 40, 48, 0), reti(TY_I64, 48),
         ];
-        let n = optimize_ops(&mut sc, &mut fused, &mut blocks, 0, false, true);
-        assert_eq!(n, 7, "OP_PTRIDX + OP_STORE must fuse into OP_STORE_IDX across intervening compute");
-        assert_eq!(fused[5].code, OP_STORE_IDX);
-        assert_eq!((fused[5].ty, fused[5].flags & 7, fused[5].d, fused[5].a, fused[5].b), (TY_I64, 3, 16, 48, 24));
-        assert_ne!(cb(fused[5].flags), 0, "OP_STORE_IDX base pointer `d` must be served from CB cache reg");
-        assert_ne!(ca(fused[5].flags), 0, "OP_STORE_IDX stored value `a` must be served from CA cache reg");
-        assert_ne!(fd(fused[5].flags), 0, "OP_STORE_IDX index `b` must be served from FD cache reg for 1w str");
-        assert_eq!(fused[5].flags & FLAG_REG_ONLY_D, 0, "OP_STORE_IDX must never carry FLAG_REG_ONLY_D");
-        assert!(!has_dead_d(fused[5].flags), "OP_STORE_IDX must never carry FLAG_DEAD_D");
-        assert_ne!(fused[2].flags & FLAG_REG_ONLY_D, 0, "OP_STORE_IDX index `b` is 100% cached via FD -> REG_ONLY_D");
-        assert_eq!((fused[0].flags, fused[0].a), (4, 0), "1w direct-reg OP_STORE_IDX leaf must promote to frameless");
+        assert_eq!(opt(&mut sc, &mut fused), 7);
+        assert_eq!((fused[5].code, fused[5].ty, fused[5].flags & 7, fused[5].d, fused[5].a, fused[5].b), (OP_STORE_IDX, TY_I64, 3, 16, 48, 24));
+        assert!(cb(fused[5].flags) != 0 && ca(fused[5].flags) != 0 && fd(fused[5].flags) != 0);
+        assert_eq!((fused[5].flags & FLAG_REG_ONLY_D, has_dead_d(fused[5].flags), fused[2].flags & FLAG_REG_ONLY_D != 0, fused[0].flags, fused[0].a), (0, false, true, 4, 0));
 
-        // 1b. Guard: mismatched scale (`sh = 4` on `TY_I64` where `TY_LOG2 == 3`) must NOT use `FD` for `b`, keeps
-        //     `idx` materialized on stack (`FLAG_REG_ONLY_D == 0`), and keeps prologue framed (`flags == 0`).
-        let mut mismatched = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 4, d: 40, a: 16, b: 24 },
-            op(OP_STORE, TY_I64, 40, 32, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut mismatched, &mut blocks, 0, false, true);
-        assert_eq!(n, 6);
-        assert_eq!((mismatched[4].code, mismatched[4].flags & 7), (OP_STORE_IDX, 4));
-        assert_eq!(fd(mismatched[4].flags), 0, "mismatched scale must not stamp FD on OP_STORE_IDX");
-        assert_eq!(mismatched[2].flags & FLAG_REG_ONLY_D, 0);
-        assert_eq!(mismatched[0].flags, 0);
+        let mut mismatched = vec![pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), prm(2, TY_I64, 32), opf(OP_PTRIDX, TY_I64, 4, 40, 16, 24), op(OP_STORE, TY_I64, 40, 32, 0), ret()];
+        assert_eq!(opt(&mut sc, &mut mismatched), 6);
+        assert_eq!((mismatched[4].code, mismatched[4].flags & 7, fd(mismatched[4].flags), mismatched[2].flags & FLAG_REG_ONLY_D, mismatched[0].flags), (OP_STORE_IDX, 4, 0, 0, 0));
 
-        // 1c. Multi-BB loop (`for i in 0..n { dst[i] = i; } dst[0]`): `base` and `i` pin in `x19..x26` with
-        //     `FLAG_REG_ONLY_D`, and `OP_STORE_IDX` receives `CA`, `CB`, AND `FD` all from pinned `x19..x26`!
         let mut store_loop = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 }, // base @ 16
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 }, // n @ 24
-            op(OP_CONST, TY_I64, 32, 0, 0),                                 // i @ 32 = 0
-            // Block 0 (loop head = op 4)
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 40, a: 16, b: 32 },
-            op(OP_STORE, TY_I64, 40, 32, 0),
-            op(OP_ADDI, TY_I64, 32, 32, 1),
-            op(OP_JMP_ULT, TY_I64, 0, 32, 24),
-            op(OP_LOAD, TY_I64, 48, 16, 0),
-            op(OP_RETI, TY_I64, 0, 48, 0),
+            pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), kn(TY_I64, 32, 0),
+            opf(OP_PTRIDX, TY_I64, 3, 40, 16, 32), op(OP_STORE, TY_I64, 40, 32, 0),
+            op(OP_ADDI, TY_I64, 32, 32, 1), op(OP_JMP_ULT, TY_I64, 0, 32, 24), op(OP_LOAD, TY_I64, 48, 16, 0), reti(TY_I64, 48),
         ];
-        let mut sl_blocks = vec![4u32];
-        let n = optimize_ops(&mut sc, &mut store_loop, &mut sl_blocks, 0, false, true);
-        assert_eq!(n, 9);
+        assert_eq!(opt_b(&mut sc, &mut store_loop, &mut [4], 0), 9);
         assert_eq!((store_loop[4].code, store_loop[4].flags & 7), (OP_STORE_IDX, 3));
-        assert!(ca(store_loop[4].flags) >= 4 && cb(store_loop[4].flags) >= 4 && fd(store_loop[4].flags) >= 4);
-        assert_eq!(ca(store_loop[4].flags), fd(store_loop[4].flags), "dst[i] = i must read `i` from same pinned reg");
-        assert_ne!(store_loop[3].flags & FLAG_REG_ONLY_D, 0, "loop counter `i` must be 100% REG_ONLY_D");
-        assert_ne!(store_loop[5].flags & FLAG_REG_ONLY_D, 0, "loop `i += 1` must be 100% REG_ONLY_D");
+        assert!(ca(store_loop[4].flags) >= 4 && cb(store_loop[4].flags) >= 4 && fd(store_loop[4].flags) >= 4 && ca(store_loop[4].flags) == fd(store_loop[4].flags));
+        assert!(store_loop[3].flags & FLAG_REG_ONLY_D != 0 && store_loop[5].flags & FLAG_REG_ONLY_D != 0);
 
-        // 2. Guard: `TY_I128` has no `OP_STORE_IDX` stencil -> must NOT fuse.
-        let mut i128_store = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 4, d: 32, a: 16, b: 24 },
-            op(OP_STORE, TY_I128, 32, 48, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut i128_store, &mut blocks, 0, false, true);
-        assert_eq!(n, 6);
-        assert_eq!(i128_store[4].code, OP_STORE);
-
-        // 3. Guard: non-zero `OP_STORE.b` must NOT fuse.
-        let mut nonzero_off = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 40, a: 16, b: 24 },
-            op(OP_STORE, TY_I64, 40, 32, 8),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut nonzero_off, &mut blocks, 0, false, true);
-        assert_eq!(n, 7);
-        assert_eq!(nonzero_off[5].code, OP_STORE);
-
-        // 4. Guard: clobbered `idx` between `OP_PTRIDX` and `OP_STORE` must NOT fuse.
-        let mut clobbered_idx = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PTRIDX, ty: TY_I64, flags: 3, d: 32, a: 16, b: 24 },
-            op(OP_ADDI, TY_I64, 24, 24, 1),
-            op(OP_STORE, TY_I64, 32, 24, 0),
-            op(OP_RET, TY_I8, 0, 0, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut clobbered_idx, &mut blocks, 0, false, true);
-        assert_eq!(n, 7);
-        assert_eq!(clobbered_idx[5].code, OP_STORE);
+        let mut i128_st = vec![pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), opf(OP_PTRIDX, TY_I64, 4, 32, 16, 24), op(OP_STORE, TY_I128, 32, 48, 0), ret()];
+        assert_eq!((opt(&mut sc, &mut i128_st), i128_st[4].code), (6, OP_STORE));
+        let mut nz_off = vec![pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), prm(2, TY_I64, 32), opf(OP_PTRIDX, TY_I64, 3, 40, 16, 24), op(OP_STORE, TY_I64, 40, 32, 8), ret()];
+        assert_eq!((opt(&mut sc, &mut nz_off), nz_off[5].code), (7, OP_STORE));
+        let mut clob = vec![pro(96), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), opf(OP_PTRIDX, TY_I64, 3, 32, 16, 24), op(OP_ADDI, TY_I64, 24, 24, 1), op(OP_STORE, TY_I64, 32, 24, 0), ret()];
+        assert_eq!((opt(&mut sc, &mut clob), clob[5].code), (7, OP_STORE));
     }
 
     #[test]
     fn peephole_sroa_two_word_copy_promotes_pairs_and_poisons_subword_overlaps() {
         let mut sc = Scratch::default();
-        let mut blocks = vec![];
-
-        // 1. 16-byte `(u64, u64)` / `&[u8]` SROA: `2 x OP_COPY(TY_I64)` from `(16, 24)` -> `(32, 40)` copy-propagates,
-        //    DCEs BOTH dead 8-byte copy ops completely, and promotes the remaining leaf to frameless (`flags == 4`)!
-        let mut pair64 = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            op(OP_COPY, TY_I64, 32, 16, 0),
-            op(OP_COPY, TY_I64, 40, 24, 0),
-            op(OP_ADD, TY_I64, 48, 32, 40),
-            op(OP_RETI, TY_I64, 0, 48, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut pair64, &mut blocks, 0, false, true);
-        assert_eq!(n, 5, "dead 2-word SROA OP_COPY pair must copy-prop and DCE completely");
-        assert_eq!((pair64[3].code, pair64[3].a, pair64[3].b), (OP_ADD, 16, 24));
-        assert_eq!(pair64[0].flags, 4, "SROA 2-word pair leaf must promote to 0-word frameless prologue");
-
-        // 2a. `(u32, u32)` / `Option<u32>` 8-byte copy BEFORE 4-byte subword accesses at `+0` and `+4`:
-        //     `poison_range` MUST walk back across `0xFE` so BOTH `[16..24)` AND `[24..32)` are poisoned (no REG_ONLY_D)!
-        let mut subword_after = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
-            op(OP_COPY, TY_I64, 24, 16, 0),   // 8-byte write to [24..32) BEFORE 4-byte reads at 24 and 28!
-            op(OP_ADD, TY_I32, 32, 24, 28),   // 4-byte reads at 24 (+0) and 28 (+4)
-            op(OP_RETI, TY_I32, 0, 32, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut subword_after, &mut blocks, 0, false, true);
-        assert_eq!(n, 5, "mixed 8B/4B overlap must NOT copy-prop or DCE the 8-byte copy");
-        assert_eq!(subword_after[2].flags & FLAG_REG_ONLY_D, 0, "8B copy overlapping +4 read must NEVER be REG_ONLY_D");
-        assert_eq!(subword_after[0].flags, 0, "subword-overlapping 8B copy must stay framed");
-
-        // 2b. Reverse order: 4-byte writes at `+0` (16) and `+4` (20) BEFORE 8-byte copy from 16 -> 24:
-        //     `poison_range` MUST poison BOTH 16 and 20 so NEITHER 4-byte write gets REG_ONLY_D!
-        let mut subword_before = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),
-            Op { code: OP_PARAM, ty: TY_I32, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I32, flags: 1, d: 20, a: 0, b: 0 },
-            op(OP_COPY, TY_I64, 24, 16, 0),   // 8-byte read of [16..24) AFTER 4-byte writes at 16 and 20!
-            op(OP_RETI, TY_I64, 0, 24, 0),
-        ];
-        let n = optimize_ops(&mut sc, &mut subword_before, &mut blocks, 0, false, true);
-        assert_eq!(n, 5);
-        assert_eq!(subword_before[1].flags & FLAG_REG_ONLY_D, 0, "4B write at +0 overlapping 8B copy must not be REG_ONLY_D");
-        assert_eq!(subword_before[2].flags & FLAG_REG_ONLY_D, 0, "4B write at +4 overlapping 8B copy must not be REG_ONLY_D");
-        assert_eq!(subword_before[0].flags, 0);
+        let mut pair64 = vec![pro(96), prm(0, TY_I64, 16), prm(1, TY_I64, 24), cp(TY_I64, 32, 16), cp(TY_I64, 40, 24), op(OP_ADD, TY_I64, 48, 32, 40), reti(TY_I64, 48)];
+        assert_eq!((opt(&mut sc, &mut pair64), pair64[3].code, pair64[3].a, pair64[3].b, pair64[0].flags), (5, OP_ADD, 16, 24, 4));
+        let mut sw_after = vec![pro(96), prm(0, TY_I64, 16), cp(TY_I64, 24, 16), op(OP_ADD, TY_I32, 32, 24, 28), reti(TY_I32, 32)];
+        assert_eq!((opt(&mut sc, &mut sw_after), sw_after[2].flags & FLAG_REG_ONLY_D, sw_after[0].flags), (5, 0, 0));
+        let mut sw_before = vec![pro(96), prm(0, TY_I32, 16), prm(1, TY_I32, 20), cp(TY_I64, 24, 16), reti(TY_I64, 24)];
+        assert_eq!((opt(&mut sc, &mut sw_before), sw_before[1].flags & FLAG_REG_ONLY_D, sw_before[2].flags & FLAG_REG_ONLY_D, sw_before[0].flags), (5, 0, 0, 0));
     }
 
     #[test]
     fn peephole_fuses_checked_ovf_into_scalar_sub2_sub3_br_ovf_and_pins_x19() {
         let mut sc = Scratch::default();
-
-        // 1. Real Default `-O0` checked loop (`sum += i; i += 1; if i < n goto loop`) with diverging `panic_blk`:
-        //    - `sum += i` -> `OP_ADDOVF_U(sub=2, d=sum, a=sum, b=i)` + `OP_BR_OVF(sub=0)` + `x19..x22` `FLAG_REG_ONLY_D`!
-        //    - `i += 1` -> `OP_ADDOVF_U(sub=3, d=i, a=i, b=#1)` + `OP_BR_OVF(sub=0)` + `OP_CONST 1` DCE'd + `FLAG_REG_ONLY_D`!
-        //    - Both intermediate `OP_COPY` ops coalesced & compacted out!
-        // Block 0 = loop head (op 4), Block 1 = panic_blk (op 14).
         let mut loop_ovf = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),            // 0
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: n @ 16
-            op(OP_CONST, TY_I64, 24, 0, 0),                // 2: i @ 24 = 0
-            op(OP_CONST, TY_I64, 32, 0, 0),                // 3: sum @ 32 = 0
-            // --- block 0 (loop head = op 4) ---
-            op(OP_ADDOVF_U, TY_I64, 48, 32, 24),           // 4: pair @ 48..57 = sum + i
-            op(OP_JMPNZ, TY_I8, 0, 56, 1),                 // 5: if pair.1 -> panic_blk (1)
-            op(OP_COPY, TY_I64, 32, 48, 0),                // 6: sum = pair.0
-            op(OP_CONST, TY_I64, 64, 1, 0),                // 7: one @ 64 = 1
-            op(OP_ADDOVF_U, TY_I64, 80, 24, 64),           // 8: pair2 @ 80..89 = i + 1
-            op(OP_JMPNZ, TY_I8, 0, 88, 1),                 // 9: if pair2.1 -> panic_blk (1)
-            op(OP_COPY, TY_I64, 24, 80, 0),                // 10: i = pair2.0
-            op(OP_JMP_ULT, TY_I64, 0, 24, 16),             // 11: if i < n -> loop (0)
-            op(OP_RETI, TY_I64, 0, 32, 0),                 // 12: return sum
-            // --- block 1 (panic_blk = op 13) ---
-            op(OP_TRAP, TY_I8, 0, 0, 0),                   // 13
+            pro(128), prm(0, TY_I64, 16), kn(TY_I64, 24, 0), kn(TY_I64, 32, 0),
+            op(OP_ADDOVF_U, TY_I64, 48, 32, 24), op(OP_JMPNZ, TY_I8, 0, 56, 1), cp(TY_I64, 32, 48),
+            kn(TY_I64, 64, 1), op(OP_ADDOVF_U, TY_I64, 80, 24, 64), op(OP_JMPNZ, TY_I8, 0, 88, 1),
+            cp(TY_I64, 24, 80), op(OP_JMP_ULT, TY_I64, 0, 24, 16), reti(TY_I64, 32), op(OP_TRAP, TY_I8, 0, 0, 0),
         ];
-        let mut blocks = vec![4u32, 13u32];
-        let n = optimize_ops(&mut sc, &mut loop_ovf, &mut blocks, 0, false, true);
-        // Compacted out: op 6 (`sum = copy`), op 7 (`const 1`), op 10 (`i = copy`) -> 14 - 3 = 11 ops!
-        assert_eq!(n, 11, "both pair copies and OP_CONST 1 must coalesce/DCE out");
-        // Op 4: `sum += i` (`OP_ADDOVF_U sub=2, d=32, a=32, b=24`) + `x19..x22` `FLAG_REG_ONLY_D`!
-        assert_eq!((loop_ovf[4].code, loop_ovf[4].flags & 7), (OP_ADDOVF_U, 2));
-        assert_eq!((loop_ovf[4].d, loop_ovf[4].a, loop_ovf[4].b), (32, 32, 24));
-        assert!(fd(loop_ovf[4].flags) >= 4 && (loop_ovf[4].flags & FLAG_REG_ONLY_D) != 0);
-        assert!(ca(loop_ovf[4].flags) >= 4 && cb(loop_ovf[4].flags) >= 4);
+        let mut blocks = vec![4u32, 13];
+        assert_eq!(opt_b(&mut sc, &mut loop_ovf, &mut blocks, 0), 11);
+        assert_eq!((loop_ovf[4].code, loop_ovf[4].flags & 7, loop_ovf[4].d, loop_ovf[4].a, loop_ovf[4].b), (OP_ADDOVF_U, 2, 32, 32, 24));
+        assert!(fd(loop_ovf[4].flags) >= 4 && loop_ovf[4].flags & FLAG_REG_ONLY_D != 0 && ca(loop_ovf[4].flags) >= 4 && cb(loop_ovf[4].flags) >= 4);
         assert_eq!((loop_ovf[5].code, loop_ovf[5].flags & 7, loop_ovf[5].b), (OP_BR_OVF, 0, 1));
-        // Op 6: `i += #1` (`OP_ADDOVF_U sub=3, d=24, a=24, b=1`) + `CB == 0` + `x19..x22` `FLAG_REG_ONLY_D`!
-        assert_eq!((loop_ovf[6].code, loop_ovf[6].flags & 7), (OP_ADDOVF_U, 3));
-        assert_eq!((loop_ovf[6].d, loop_ovf[6].a, loop_ovf[6].b), (24, 24, 1));
-        assert!(fd(loop_ovf[6].flags) >= 4 && (loop_ovf[6].flags & FLAG_REG_ONLY_D) != 0);
-        assert!(ca(loop_ovf[6].flags) >= 4 && cb(loop_ovf[6].flags) == 0);
-        assert_eq!((loop_ovf[7].code, loop_ovf[7].flags & 7, loop_ovf[7].b), (OP_BR_OVF, 0, 1));
-        assert_eq!(blocks, vec![4, 10], "block_first_ops must remap panic_blk from 13 -> 10");
+        assert_eq!((loop_ovf[6].code, loop_ovf[6].flags & 7, loop_ovf[6].d, loop_ovf[6].a, loop_ovf[6].b), (OP_ADDOVF_U, 3, 24, 24, 1));
+        assert!(fd(loop_ovf[6].flags) >= 4 && loop_ovf[6].flags & FLAG_REG_ONLY_D != 0 && ca(loop_ovf[6].flags) >= 4 && cb(loop_ovf[6].flags) == 0);
+        assert_eq!((loop_ovf[7].code, loop_ovf[7].flags & 7, loop_ovf[7].b, blocks), (OP_BR_OVF, 0, 1, vec![4, 10]));
 
-        // 2. Guard: user `let (v, ovf) = a.overflowing_sub(1); if ovf { return a; } a = v; return a;`
-        //    `ovf_blk` reads & returns `a`, so `OP_COPY(a, v)` MUST NOT coalesce into `OP_SUBOVF_U.d = a`!
         let mut user_ovf = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 96, 0),             // 0
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: a @ 16
-            op(OP_CONST, TY_I64, 24, 1, 0),                // 2: one @ 24
-            op(OP_SUBOVF_U, TY_I64, 32, 16, 24),           // 3: pair @ 32..41 = a - 1
-            op(OP_JMPNZ, TY_I8, 0, 40, 0),                 // 4: if pair.1 -> ovf_blk (0)
-            op(OP_COPY, TY_I64, 16, 32, 0),                // 5: a = pair.0
-            op(OP_RETI, TY_I64, 0, 16, 0),                 // 6: return a
-            // --- block 0 (ovf_blk = op 7): returns ORIGINAL `a`! ---
-            op(OP_RETI, TY_I64, 0, 16, 0),                 // 7
+            pro(96), prm(0, TY_I64, 16), kn(TY_I64, 24, 1), op(OP_SUBOVF_U, TY_I64, 32, 16, 24),
+            op(OP_JMPNZ, TY_I8, 0, 40, 0), cp(TY_I64, 16, 32), reti(TY_I64, 16), reti(TY_I64, 16),
         ];
-        let mut ublocks = vec![7u32];
-        let n = optimize_ops(&mut sc, &mut user_ovf, &mut ublocks, 0, false, true);
-        // `const 1` folds into `sub=3` and compacts out (8 -> 7 ops), `OP_COPY(16, 32)` MUST survive!
-        assert_eq!(n, 7);
-        assert_eq!((user_ovf[2].code, user_ovf[2].flags & 7, user_ovf[2].d), (OP_SUBOVF_U, 3, 32));
-        assert_eq!((user_ovf[3].code, user_ovf[3].flags & 7), (OP_BR_OVF, 1));
-        assert_eq!((user_ovf[4].code, user_ovf[4].d, user_ovf[4].a), (OP_COPY, 16, 32));
+        assert_eq!(opt_b(&mut sc, &mut user_ovf, &mut [7], 0), 7);
+        assert_eq!((user_ovf[2].code, user_ovf[2].flags & 7, user_ovf[2].d, user_ovf[3].code, user_ovf[3].flags & 7, user_ovf[4].code, user_ovf[4].d, user_ovf[4].a), (OP_SUBOVF_U, 3, 32, OP_BR_OVF, 1, OP_COPY, 16, 32));
     }
 
     #[test]
     fn callee_saved_x19_x26_and_x15_scratch_pack_4bit_tags_without_dead_d_collision() {
         let mut sc = Scratch::default();
-
-        // 1. 8-slot hot loop -> 4 callee-saved pairs (`x19..x26`, tags `4..=7, 9..=12`), `OP_PROLOGUE(TY_PTR, sub=6, +64B)`,
-        //    `OP_RETI(sub=5)`, and bit 15 (`FLAG_FD_HI`) on `k in 9..=12` MUST NEVER be misread as `FLAG_DEAD_D`!
-        let mut loop8 = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 3, d: 40, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 4, d: 48, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 5, d: 56, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 6, d: 64, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 7, d: 72, a: 0, b: 0 },
-            // Block 0 (loop head = op 9)
-            op(OP_CALL, TY_I64, 0, 7, 0),
-            op(OP_ADD, TY_I64, 16, 16, 24),
-            op(OP_ADD, TY_I64, 24, 24, 32),
-            op(OP_ADD, TY_I64, 32, 32, 40),
-            op(OP_ADD, TY_I64, 40, 40, 48),
-            op(OP_ADD, TY_I64, 48, 48, 56),
-            op(OP_ADD, TY_I64, 56, 56, 64),
-            op(OP_ADD, TY_I64, 64, 64, 72),
-            op(OP_ADD, TY_I64, 72, 72, 16),
-            op(OP_JMP_ULT, TY_I64, 0, 16, 72),
-            op(OP_RETI, TY_I64, 0, 16, 0),
-        ];
-        let mut blocks8 = vec![9u32];
-        let n8 = optimize_ops(&mut sc, &mut loop8, &mut blocks8, 0, false, true);
-        assert_eq!(n8, 20);
-        assert_eq!(
-            (loop8[0].ty, loop8[0].flags, loop8[0].a),
-            (TY_PTR, 6, 192),
-            "8 pinned slots < 4 KiB -> TY_PTR prologue sub=6, a+64"
-        );
-        assert_eq!(loop8[19].flags & 7, 5, "8 pinned slots -> OP_RETI sub=5");
+        let make_loop = |k: usize| {
+            let mut v = vec![pro(128)];
+            v.extend((0..k).map(|i| prm(i as u16, TY_I64, 16 + 8 * i as u32)));
+            v.push(call(7));
+            v.extend((0..k).map(|i| op(OP_ADD, TY_I64, 16 + 8 * i as u32, 16 + 8 * i as u32, 16 + 8 * ((i + 1) % k) as u32)));
+            v.extend([op(OP_JMP_ULT, TY_I64, 0, 16, 16 + 8 * (k as u32 - 1)), reti(TY_I64, 16)]);
+            v
+        };
+        let mut loop8 = make_loop(8);
+        assert_eq!(opt_b(&mut sc, &mut loop8, &mut [9], 0), 20);
+        assert_eq!((loop8[0].ty, loop8[0].flags, loop8[0].a, loop8[19].flags & 7), (TY_PTR, 6, 192, 5));
         let mut param_tags: Vec<u16> = (1..=8).map(|i| fd(loop8[i].flags)).collect();
         param_tags.sort_unstable();
-        assert_eq!(param_tags, vec![4, 5, 6, 7, 9, 10, 11, 12], "all 8 callee-saved tags x19..x26 must be assigned");
+        assert_eq!(param_tags, vec![4, 5, 6, 7, 9, 10, 11, 12]);
         for i in 1..=8 {
-            assert_ne!(loop8[i].flags & FLAG_REG_ONLY_D, 0);
-            assert!(!has_dead_d(loop8[i].flags), "FLAG_FD_HI on pinned tags 9..=12 must not collide with FLAG_DEAD_D");
+            assert!(loop8[i].flags & FLAG_REG_ONLY_D != 0 && !has_dead_d(loop8[i].flags));
             if fd(loop8[i].flags) >= 9 {
                 assert_ne!(loop8[i].flags & FLAG_FD_HI, 0);
             }
         }
-        assert!(ca(loop8[19].flags) >= 4, "OP_RETI must read pinned slot 16 directly from callee-saved reg");
+        assert!(ca(loop8[19].flags) >= 4);
 
-        // 2. 6-slot hot loop -> 3 callee-saved pairs (`x19..x24`), `OP_PROLOGUE(TY_PTR, sub=5, +48B)`, `OP_RETI(sub=4)`.
-        let mut loop6 = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 3, d: 40, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 4, d: 48, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 5, d: 56, a: 0, b: 0 },
-            op(OP_CALL, TY_I64, 0, 7, 0),
-            op(OP_ADD, TY_I64, 16, 16, 24),
-            op(OP_ADD, TY_I64, 24, 24, 32),
-            op(OP_ADD, TY_I64, 32, 32, 40),
-            op(OP_ADD, TY_I64, 40, 40, 48),
-            op(OP_ADD, TY_I64, 48, 48, 56),
-            op(OP_ADD, TY_I64, 56, 56, 16),
-            op(OP_JMP_ULT, TY_I64, 0, 16, 56),
-            op(OP_RETI, TY_I64, 0, 16, 0),
-        ];
-        let mut blocks6 = vec![7u32];
-        let n6 = optimize_ops(&mut sc, &mut loop6, &mut blocks6, 0, false, true);
-        assert_eq!(n6, 16);
-        assert_eq!((loop6[0].ty, loop6[0].flags, loop6[0].a), (TY_PTR, 5, 176));
-        assert_eq!(loop6[15].flags & 7, 4);
+        let mut loop6 = make_loop(6);
+        assert_eq!((opt_b(&mut sc, &mut loop6, &mut [7], 0), loop6[0].ty, loop6[0].flags, loop6[0].a, loop6[15].flags & 7), (16, TY_PTR, 5, 176, 4));
 
-        // 3. 4-arg frameless leaf using 4th scratch register `x15` (`k = 13`): promotes to `OP_PROLOGUE(sub=4, a=0)`!
         let mut leaf4 = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 32, a: 0, b: 0 },
-            Op { code: OP_PARAM, ty: TY_I64, flags: 3, d: 40, a: 0, b: 0 },
-            op(OP_ADD, TY_I64, 48, 16, 24),
-            op(OP_ADD, TY_I64, 56, 48, 32),
-            op(OP_ADD, TY_I64, 64, 56, 40),
-            op(OP_RETI, TY_I64, 0, 64, 0),
+            pro(128), prm(0, TY_I64, 16), prm(1, TY_I64, 24), prm(2, TY_I64, 32), prm(3, TY_I64, 40),
+            op(OP_ADD, TY_I64, 48, 16, 24), op(OP_ADD, TY_I64, 56, 48, 32), op(OP_ADD, TY_I64, 64, 56, 40), reti(TY_I64, 64),
         ];
-        let mut blocks4 = vec![];
-        let n4 = optimize_ops(&mut sc, &mut leaf4, &mut blocks4, 0, false, true);
-        assert_eq!(n4, 9);
-        assert_eq!((leaf4[0].ty, leaf4[0].flags, leaf4[0].a), (TY_I64, 4, 0), "4-arg leaf must promote to frameless");
-        assert_eq!(leaf4[8].flags & 7, 1);
-        assert_eq!(fd(leaf4[4].flags), 13, "4th arg must use x15 (k=13)");
-        assert_ne!(leaf4[4].flags & FLAG_REG_ONLY_D, 0);
-        assert!(!has_dead_d(leaf4[4].flags), "x15 (k=13) sets FLAG_FD_HI and must not be read as FLAG_DEAD_D");
-        assert_eq!(cb(leaf4[7].flags), 13, "OP_ADD must consume 4th arg from CB=13 (x15)");
+        assert_eq!(opt(&mut sc, &mut leaf4), 9);
+        assert_eq!((leaf4[0].ty, leaf4[0].flags, leaf4[0].a, leaf4[8].flags & 7, fd(leaf4[4].flags), cb(leaf4[7].flags)), (TY_I64, 4, 0, 1, 13, 13));
+        assert!(leaf4[4].flags & FLAG_REG_ONLY_D != 0 && !has_dead_d(leaf4[4].flags));
         assert!(has_dead_d(leaf4[5].flags) && has_dead_d(leaf4[6].flags) && has_dead_d(leaf4[7].flags));
     }
 
     #[test]
     fn peephole_strength_reduces_pow2_udiv_urem_mul_and_folds_const_branches() {
         let mut sc = Scratch::default();
-
-        // 1. Checked unsigned `x / 8` + `y % 16` + `z * 4` + checked `x << 13`:
-        //    Dead `jmp_eq(8, 0)` and `jmp_ult(63, 13)` fold to NOP, all dead constants DCE out,
-        //    `UDIV 8 -> LSHRI 3`, `UREM 16 -> ANDI 15`, `MUL 4 -> SHLI 2`, `SHL 13 -> SHLI 13`!
         let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 160, 0),            // 0
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: x
-            op(OP_CONST, TY_I64, 24, 8, 0),                // 2: d = 8
-            op(OP_CONST, TY_I64, 32, 0, 0),                // 3: zero = 0
-            op(OP_JMP_EQ, TY_I64, 0, 24, 32),              // 4: if 8 == 0 goto panic (dead!)
-            op(OP_UDIV, TY_I64, 40, 16, 24),               // 5: x / 8 -> LSHRI 3
-            op(OP_CONST, TY_I64, 48, 16, 0),               // 6: 16
-            op(OP_UREM, TY_I64, 56, 40, 48),               // 7: % 16 -> ANDI 15
-            op(OP_CONST, TY_I64, 64, 4, 0),                // 8: 4
-            op(OP_MUL, TY_I64, 72, 56, 64),                // 9: * 4 -> SHLI 2
-            op(OP_CONST, TY_I64, 80, 63, 0),               // 10: lim = 63
-            op(OP_CONST, TY_I64, 88, 13, 0),               // 11: sh = 13
-            op(OP_JMP_ULT, TY_I64, 0, 80, 88),             // 12: if 63 < 13 goto panic (dead!)
-            op(OP_SHL, TY_I64, 96, 72, 88),                // 13: << 13 -> SHLI 13
-            op(OP_RETI, TY_I64, 0, 96, 0),                 // 14
+            pro(160), prm(0, TY_I64, 16), kn(TY_I64, 24, 8), kn(TY_I64, 32, 0), op(OP_JMP_EQ, TY_I64, 0, 24, 32),
+            op(OP_UDIV, TY_I64, 40, 16, 24), kn(TY_I64, 48, 16), op(OP_UREM, TY_I64, 56, 40, 48), kn(TY_I64, 64, 4),
+            op(OP_MUL, TY_I64, 72, 56, 64), kn(TY_I64, 80, 63), kn(TY_I64, 88, 13), op(OP_JMP_ULT, TY_I64, 0, 80, 88),
+            op(OP_SHL, TY_I64, 96, 72, 88), reti(TY_I64, 96),
         ];
-        let mut blocks = vec![];
-        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(n, 7, "all 6 dead consts and 2 dead panic branches must fold and compact out");
-        assert_eq!((ops[2].code, ops[2].b), (OP_LSHRI, 3));
-        assert_eq!((ops[3].code, ops[3].b), (OP_ANDI, 15));
-        assert_eq!((ops[4].code, ops[4].b), (OP_SHLI, 2));
-        assert_eq!((ops[5].code, ops[5].b), (OP_SHLI, 13));
-        assert_eq!((ops[0].flags, ops[0].a), (4, 0), "straight-line strength-reduced leaf promotes to frameless");
+        assert_eq!(opt(&mut sc, &mut ops), 7);
+        assert_eq!((ops[2].code, ops[2].b, ops[3].code, ops[3].b, ops[4].code, ops[4].b, ops[5].code, ops[5].b, ops[0].flags, ops[0].a), (OP_LSHRI, 3, OP_ANDI, 15, OP_SHLI, 2, OP_SHLI, 13, 4, 0));
 
-        // 2. Signed checked `x / 10` (divisor from const slot): `10 == 0` -> NOP, `10 != -1 -> ok` -> `OP_BR(ok)`,
-        //    dead `MIN` check in unreachable tail before `ok` compacts out cleanly!
         let mut sdiv = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),            // 0
-            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 }, // 1: x
-            op(OP_CONST, TY_I64, 24, 10, 0),               // 2: r = 10
-            op(OP_CONST, TY_I64, 32, 0, 0),                // 3: zero = 0
-            op(OP_JMP_EQ, TY_I64, 1, 24, 32),              // 4: if 10 == 0 goto panic(1) -> NOP
-            Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 40, a: u32::MAX, b: u32::MAX }, // 5: m1 = -1
-            op(OP_JMP_NE, TY_I64, 0, 24, 40),              // 6: if 10 != -1 goto ok(0) -> OP_BR(0)
-            Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 48, a: 0, b: 0x8000_0000 }, // 7: MIN (dead tail!)
-            op(OP_JMP_EQ, TY_I64, 1, 16, 48),              // 8: if x == MIN goto panic(1) (dead tail!)
-            // Block 0 (`ok` = op 9)
-            op(OP_SDIV, TY_I64, 56, 16, 24),               // 9
-            op(OP_RETI, TY_I64, 0, 56, 0),                 // 10
-            // Block 1 (`panic` = op 11)
-            op(OP_TRAP, TY_I8, 0, 0, 0),                   // 11
+            pro(128), prm(0, TY_I64, 16), kn(TY_I64, 24, 10), kn(TY_I64, 32, 0), op(OP_JMP_EQ, TY_I64, 1, 24, 32),
+            op(OP_CONST, TY_I64, 40, u32::MAX, u32::MAX), op(OP_JMP_NE, TY_I64, 0, 24, 40),
+            op(OP_CONST, TY_I64, 48, 0, 0x8000_0000), op(OP_JMP_EQ, TY_I64, 1, 16, 48),
+            op(OP_SDIV, TY_I64, 56, 16, 24), reti(TY_I64, 56), op(OP_TRAP, TY_I8, 0, 0, 0),
         ];
-        let mut sblocks = vec![9u32, 11u32];
-        let sn = optimize_ops(&mut sc, &mut sdiv, &mut sblocks, 0, false, true);
-        // Surviving ops: prologue(0), param(1), const 10(2), br ok(3), sdiv(4), reti(5), trap(6) = 7 ops!
-        assert_eq!(sn, 7, "zero/m1/MIN dead checks and constants must compact out");
-        assert_eq!((sdiv[3].code, sdiv[3].a), (OP_BR, 0));
-        assert_eq!(sdiv[4].code, OP_SDIV);
-        assert_eq!(sblocks, vec![4, 6]);
+        let mut sblocks = vec![9u32, 11];
+        assert_eq!(opt_b(&mut sc, &mut sdiv, &mut sblocks, 0), 7);
+        assert_eq!((sdiv[3].code, sdiv[3].a, sdiv[4].code, sblocks), (OP_BR, 0, OP_SDIV, vec![4, 6]));
     }
 
     #[test]
     fn op_retval_narrow_and_hi_x1_pin_and_cache_without_false_x0_forward() {
         let mut sc = Scratch::default();
-        // 1. Entry padless `OP_CALL` -> `(OP_RETVAL, TY_I32, sub=0)` & `(OP_RETVAL, TY_I64, sub=1)` live across
-        //    subsequent calls: both pin to `x19`/`x20` with `FLAG_REG_ONLY_D` (`1w` `mov w19, w0` / `mov x20, x1`).
         let mut pinned = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),                             // 0
-            op(OP_CALL, TY_I64, 0, 1, 0),                                   // 1
-            Op { code: OP_RETVAL, ty: TY_I32, flags: 0, d: 16, a: 0, b: 0 }, // 2: w0 -> x19
-            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 }, // 3: x1 -> x20
-            Op { code: OP_ARG, ty: TY_I32, flags: 0, d: 0, a: 16, b: 0 },   // 4
-            Op { code: OP_ARG, ty: TY_I64, flags: 1, d: 0, a: 24, b: 0 },   // 5
-            op(OP_CALL, TY_I64, 0, 2, 0),                                   // 6
-            op(OP_ADD, TY_I32, 32, 16, 16),                                 // 7
-            Op { code: OP_ARG, ty: TY_I32, flags: 0, d: 0, a: 32, b: 0 },   // 8
-            op(OP_CALL, TY_I64, 0, 3, 0),                                   // 9
-            op(OP_ADD, TY_I64, 40, 24, 24),                                 // 10
-            op(OP_RETI, TY_I64, 0, 40, 0),                                  // 11
+            pro(128), call(1), op(OP_RETVAL, TY_I32, 16, 0, 0), opf(OP_RETVAL, TY_I64, 1, 24, 0, 0),
+            op(OP_ARG, TY_I32, 0, 16, 0), opf(OP_ARG, TY_I64, 1, 0, 24, 0), call(2),
+            op(OP_ADD, TY_I32, 32, 16, 16), op(OP_ARG, TY_I32, 0, 32, 0), call(3),
+            op(OP_ADD, TY_I64, 40, 24, 24), reti(TY_I64, 40),
         ];
-        let mut blocks = vec![];
-        let n = optimize_ops(&mut sc, &mut pinned, &mut blocks, 0, false, true);
-        assert_eq!(n, 12);
-        assert_eq!(pinned[2].flags & 7, 0);
-        assert_eq!(pinned[3].flags & 7, 1);
-        assert!(fd(pinned[2].flags) >= 4, "narrow OP_RETVAL(TY_I32, sub=0) must pin to x19..x26");
-        assert!(fd(pinned[3].flags) >= 4, "hi OP_RETVAL(TY_I64, sub=1) must pin to x19..x26");
-        assert_ne!(pinned[2].flags & FLAG_REG_ONLY_D, 0, "pinned OP_RETVAL(TY_I32) must earn FLAG_REG_ONLY_D");
-        assert_ne!(pinned[3].flags & FLAG_REG_ONLY_D, 0, "pinned OP_RETVAL(TY_I64, sub=1) must earn FLAG_REG_ONLY_D");
-        assert_eq!(ca(pinned[7].flags), fd(pinned[2].flags));
-        assert_eq!(ca(pinned[10].flags), fd(pinned[3].flags));
+        assert_eq!(opt(&mut sc, &mut pinned), 12);
+        assert_eq!((pinned[2].flags & 7, pinned[3].flags & 7), (0, 1));
+        assert!(fd(pinned[2].flags) >= 4 && fd(pinned[3].flags) >= 4 && pinned[2].flags & FLAG_REG_ONLY_D != 0 && pinned[3].flags & FLAG_REG_ONLY_D != 0);
+        assert_eq!((ca(pinned[7].flags), ca(pinned[10].flags)), (fd(pinned[2].flags), fd(pinned[3].flags)));
 
-        // 2. `(OP_RETVAL, TY_I64, sub=1)` (`x1`) MUST NEVER forward via `r0` (`x0`) or receive `FLAG_DEAD_D`;
-        //    instead Pass F caches it in `x12` with `FLAG_REG_ONLY_D` (`mov x12, x1`).
-        let mut hi_only = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),                             // 0
-            op(OP_CALL, TY_I64, 0, 1, 0),                                   // 1
-            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 }, // 2: x1
-            op(OP_ADDI, TY_I64, 32, 24, 5),                                 // 3: single adjacent use
-            op(OP_RETI, TY_I64, 0, 32, 0),                                  // 4
-        ];
-        assert_eq!(gpr_fwd_prod_kind(&hi_only[2]), 0, "OP_RETVAL(sub=1) lives in x1, not x0");
-        assert!(!exact_can_forward(&hi_only[2], &hi_only[3]), "OP_RETVAL(sub=1) must never forward x0");
-        let hn = optimize_ops(&mut sc, &mut hi_only, &mut blocks, 0, false, true);
-        assert_eq!(hn, 5);
-        assert!(!has_dead_d(hi_only[2].flags), "OP_RETVAL(sub=1) must not get FLAG_DEAD_D");
-        assert_eq!(fd(hi_only[2].flags), 1, "OP_RETVAL(sub=1) must cache in x12");
-        assert_ne!(hi_only[2].flags & FLAG_REG_ONLY_D, 0, "OP_RETVAL(sub=1) must earn FLAG_REG_ONLY_D");
-        assert_eq!(ca(hi_only[3].flags), 1, "consumer must read OP_RETVAL(sub=1) from x12");
+        let mut hi_only = vec![pro(128), call(1), opf(OP_RETVAL, TY_I64, 1, 24, 0, 0), op(OP_ADDI, TY_I64, 32, 24, 5), reti(TY_I64, 32)];
+        assert_eq!((gpr_fwd_prod_kind(&hi_only[2]), exact_can_forward(&hi_only[2], &hi_only[3])), (0, false));
+        assert_eq!(opt(&mut sc, &mut hi_only), 5);
+        assert_eq!((has_dead_d(hi_only[2].flags), fd(hi_only[2].flags), ca(hi_only[3].flags), hi_only[2].flags & FLAG_REG_ONLY_D != 0), (false, 1, 1, true));
 
-        // 3. Narrow `(OP_RETVAL, TY_I8/TY_I16/TY_I32, sub=0)` adjacent to single consumer gets Pass F `x12` +
-        //    `FLAG_REG_ONLY_D` (`uxtb`/`uxth`/`mov w12, w0`), NOT `FLAG_DEAD_D`.
         for ty in [TY_I8, TY_I16, TY_I32] {
-            let mut narrow = vec![
-                op(OP_PROLOGUE, TY_I64, 0, 128, 0),                         // 0
-                op(OP_CALL, TY_I64, 0, 1, 0),                               // 1
-                Op { code: OP_RETVAL, ty, flags: 0, d: 16, a: 0, b: 0 },    // 2
-                op(OP_ADDI, ty, 24, 16, 1),                                 // 3
-                op(OP_RETI, ty, 0, 24, 0),                                  // 4
-            ];
-            let nn = optimize_ops(&mut sc, &mut narrow, &mut blocks, 0, false, true);
-            assert_eq!(nn, 5);
-            assert!(!has_dead_d(narrow[2].flags), "narrow OP_RETVAL(ty={ty}) must not get FLAG_DEAD_D");
-            assert_eq!(fd(narrow[2].flags), 1, "narrow OP_RETVAL(ty={ty}) must cache in x12");
-            assert_ne!(narrow[2].flags & FLAG_REG_ONLY_D, 0, "narrow OP_RETVAL(ty={ty}) must earn FLAG_REG_ONLY_D");
-            assert_eq!(ca(narrow[3].flags), 1, "consumer must read narrow OP_RETVAL(ty={ty}) from x12");
+            let mut narrow = vec![pro(128), call(1), op(OP_RETVAL, ty, 16, 0, 0), op(OP_ADDI, ty, 24, 16, 1), reti(ty, 24)];
+            assert_eq!(opt(&mut sc, &mut narrow), 5);
+            assert_eq!((has_dead_d(narrow[2].flags), fd(narrow[2].flags), ca(narrow[3].flags), narrow[2].flags & FLAG_REG_ONLY_D != 0), (false, 1, 1, true));
         }
     }
 
     #[test]
     fn fuse_icmp_zext_jmp_folds_niche_option_branch() {
         let mut sc = Scratch::default();
-        // `c = OP_ICMP_NE(ptr, #0); z = OP_ZEXT(TY_I8 -> TY_I64, c); OP_JMP_EQ(z, #1, blk)`
-        // (emitted by branchless `Option<&T>` `if let Some(...)`) must collapse into one `OP_JMP_NE(ptr, #0, blk)`.
-        for (jmp_code, imm, want_code) in [
-            (OP_JMP_EQ, 1u32, OP_JMP_NE),
-            (OP_JMP_NE, 0u32, OP_JMP_NE),
-            (OP_JMP_EQ, 0u32, OP_JMP_EQ),
-            (OP_JMP_NE, 1u32, OP_JMP_EQ),
-        ] {
+        for (jmp_code, imm, want_code) in [(OP_JMP_EQ, 1u32, OP_JMP_NE), (OP_JMP_NE, 0, OP_JMP_NE), (OP_JMP_EQ, 0, OP_JMP_EQ), (OP_JMP_NE, 1, OP_JMP_EQ)] {
             let mut ops = vec![
-                op(OP_PROLOGUE, TY_I64, 0, 128, 0),                                   // 0
-                op(OP_PARAM, TY_I64, 16, 0, 0),                                       // 1: ptr
-                op(OP_CONST, TY_I64, 24, 0, 0),                                       // 2: #0
-                op(OP_ICMP_NE, TY_I64, 32, 16, 24),                                   // 3: c = ptr != 0
-                Op { code: OP_ZEXT, ty: TY_I64, flags: TY_I8 as u16, d: 40, a: 32, b: 0 }, // 4: z = zext(c)
-                op(OP_CONST, TY_I64, 48, imm, 0),                                     // 5: #imm
-                op(jmp_code, TY_I64, 0, 40, 48),                                      // 6: jmp if z ==/!= #imm -> blk 0
-                op(OP_CONST, TY_I64, 56, 7, 0),                                       // 7
-                op(OP_RETI, TY_I64, 0, 56, 0),                                        // 8
-                op(OP_CONST, TY_I64, 56, 9, 0),                                       // 9 (blk 0)
-                op(OP_RETI, TY_I64, 0, 56, 0),                                        // 10
+                pro(128), prm(0, TY_I64, 16), kn(TY_I64, 24, 0), op(OP_ICMP_NE, TY_I64, 32, 16, 24),
+                opf(OP_ZEXT, TY_I64, TY_I8 as u16, 40, 32, 0), kn(TY_I64, 48, imm), op(jmp_code, TY_I64, 0, 40, 48),
+                kn(TY_I64, 56, 7), reti(TY_I64, 56), kn(TY_I64, 56, 9), reti(TY_I64, 56),
             ];
-            let mut blocks = vec![9u32];
-            let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-            assert!(
-                !ops[..n].iter().any(|o| matches!(o.code, OP_ICMP_EQ..=OP_ICMP_SLE | OP_ZEXT)),
-                "icmp + zext must be eliminated for jmp_code={jmp_code} imm={imm}: {:?}",
-                &ops[..n]
-            );
-            let jmp = ops[..n].iter().find(|o| o.code == want_code).expect("fused OP_JMP_* must exist");
-            assert_eq!(jmp.flags & 7, 1, "fused jump must fold #0 into immediate sub=1");
-            assert_eq!(jmp.a, 16);
-            assert_eq!(jmp.b, 0);
+            let n = opt_b(&mut sc, &mut ops, &mut [9], 0);
+            assert!(!ops[..n].iter().any(|o| matches!(o.code, OP_ICMP_EQ..=OP_ICMP_SLE | OP_ZEXT)));
+            let jmp = ops[..n].iter().find(|o| o.code == want_code).expect("fused OP_JMP_*");
+            assert_eq!((jmp.flags & 7, jmp.a, jmp.b), (1, 16, 0));
         }
     }
 
     #[test]
     fn dce_eliminates_dead_globaladdr_and_funcaddr_and_preserves_live() {
         let mut sc = Scratch::default();
-        let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0),    // 0
-            op(OP_GLOBALADDR, TY_PTR, 16, 0x10, 0), // 1: dead Location::caller()
-            op(OP_FUNCADDR, TY_PTR, 24, 3, 0),      // 2: dead fn ptr
-            op(OP_GLOBALADDR, TY_PTR, 32, 0x20, 0), // 3: live global
-            op(OP_RETI, TY_I64, 0, 32, 0),          // 4
-        ];
-        let mut blocks = vec![];
-        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(n, 3, "dead GLOBALADDR and FUNCADDR must be DCE'd: {:?}", &ops[..n]);
-        assert_eq!(ops[1].code, OP_GLOBALADDR);
-        assert_eq!(ops[1].a, 0x20);
-        assert_eq!(ops[2].code, OP_RETI);
+        let mut ops = vec![pro(128), op(OP_GLOBALADDR, TY_PTR, 16, 0x10, 0), op(OP_FUNCADDR, TY_PTR, 24, 3, 0), op(OP_GLOBALADDR, TY_PTR, 32, 0x20, 0), reti(TY_I64, 32)];
+        assert_eq!((opt(&mut sc, &mut ops), ops[1].code, ops[1].a, ops[2].code), (3, OP_GLOBALADDR, 0x20, OP_RETI));
     }
 
     #[test]
     fn narrow_bitwise_and_xori_earn_direct_reg_only_d() {
         let mut sc = Scratch::default();
-        // 1. `!bool` (`OP_XOR TY_I8, a, #1`) folds to `OP_XORI TY_I8, #1` and earns `CA + FD | FLAG_REG_ONLY_D`
-        //    (1w direct-reg `eor w{rd}, w{ra}, #1`) and promotes to a frameless leaf!
-        let mut ops = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0), // 0
-            op(OP_PARAM, TY_I8, 16, 0, 0),      // 1: bool arg -> w12
-            op(OP_CONST, TY_I8, 24, 1, 0),      // 2: #1 (folded into OP_XORI and DCE'd)
-            op(OP_XOR, TY_I8, 32, 16, 24),      // 3: !arg -> OP_XORI TY_I8, #1 -> w13 (REG_ONLY_D)
-            op(OP_RETI, TY_I8, 0, 32, 0),       // 4: return !arg
-        ];
-        let mut blocks = vec![];
-        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
-        assert_eq!(n, 4, "OP_CONST #1 must fold into OP_XORI and DCE: {:?}", &ops[..n]);
-        assert_eq!(ops[2].code, OP_XORI);
-        assert_eq!(ops[2].b, 1);
-        assert_ne!(ca(ops[2].flags), 0, "OP_XORI must consume cached CA");
-        assert_ne!(fd(ops[2].flags), 0, "OP_XORI TY_I8 must allocate FD");
-        assert_ne!(ops[2].flags & FLAG_REG_ONLY_D, 0, "OP_XORI TY_I8 must earn FLAG_REG_ONLY_D");
-        assert_eq!(ops[0].a, 0, "frameless leaf must promote `!bool` to 0-byte frame");
+        let mut ops = vec![pro(128), prm(0, TY_I8, 16), kn(TY_I8, 24, 1), op(OP_XOR, TY_I8, 32, 16, 24), reti(TY_I8, 32)];
+        assert_eq!((opt(&mut sc, &mut ops), ops[2].code, ops[2].b, ops[0].a), (4, OP_XORI, 1, 0));
+        assert!(ca(ops[2].flags) != 0 && fd(ops[2].flags) != 0 && ops[2].flags & FLAG_REG_ONLY_D != 0);
 
-        // 2. `TY_I8` `OP_AND` + `OP_LSHRI` earn `FLAG_REG_ONLY_D` when inputs & outputs are cacheable, and do NOT
-        //    stamp `FD` when `!reg_only` (non-cacheable escape).
-        let mut ops2 = vec![
-            op(OP_PROLOGUE, TY_I64, 0, 128, 0), // 0
-            op(OP_PARAM, TY_I8, 16, 0, 0),      // 1: a -> w12
-            op(OP_PARAM, TY_I8, 24, 1, 0),      // 2: b -> w13
-            op(OP_AND, TY_I8, 32, 16, 24),      // 3: c = a & b -> 1w direct-reg
-            op(OP_LSHRI, TY_I8, 40, 32, 3),     // 4: d = c >> 3 -> 1w direct-reg
-            op(OP_RETI, TY_I8, 0, 40, 0),       // 5
-        ];
-        let n2 = optimize_ops(&mut sc, &mut ops2, &mut blocks, 0, false, true);
-        assert_eq!(n2, 6);
-        assert_ne!(ops2[3].flags & FLAG_REG_ONLY_D, 0, "TY_I8 OP_AND must earn FLAG_REG_ONLY_D");
-        assert_ne!(ops2[4].flags & FLAG_REG_ONLY_D, 0, "TY_I8 OP_LSHRI must earn FLAG_REG_ONLY_D");
-        assert_eq!(ops2[0].a, 0, "frameless leaf must promote narrow bitwise chain");
+        let mut ops2 = vec![pro(128), prm(0, TY_I8, 16), prm(0, TY_I8, 24), op(OP_AND, TY_I8, 32, 16, 24), op(OP_LSHRI, TY_I8, 40, 32, 3), reti(TY_I8, 40)];
+        assert_eq!(opt(&mut sc, &mut ops2), 6);
+        assert!(ops2[3].flags & FLAG_REG_ONLY_D != 0 && ops2[4].flags & FLAG_REG_ONLY_D != 0 && ops2[0].a == 0);
     }
 }

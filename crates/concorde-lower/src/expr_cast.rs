@@ -73,21 +73,13 @@ impl Fx<'_, '_, '_> {
             self.reinit_variants(op);
         }
         self.extending = saved;
-        let a = self.addr(pl);
         let _ = t;
-        Ok(match pl.meta {
-            Some(m) => self.fat_v(a, m),
-            None => V::Sc(a, TY_PTR),
-        })
+        Ok(self.ptr_v(pl))
     }
 
-    /// The place `&op` borrows, lowered where it stands (`promoted`: rustc promotes it, but `promoted_const` did not
-    /// place it).
+    /// The place `&op` borrows, lowered where it stands.
     fn ref_operand(&mut self, op: u32, promoted: bool) -> R<(Pl, u32)> {
         Ok(match self.adjusted(op)? {
-            // The referent of `&rvalue` in an initializer, or of `&<constant expression>` anywhere (rustc's promotion),
-            // lives in the data image: it outlives the frame and is never dropped. (It is stored on every run; the
-            // bytes are the same each time.)
             St::Vl(v, t) if self.promote || promoted => (self.promoted_place(v, t)?, t),
             St::P(pl, t) if promoted => {
                 let tl = self.tl(t)?;
@@ -98,11 +90,17 @@ impl Fx<'_, '_, '_> {
         })
     }
 
-    /// The place of the promoted constant `op` (of type `t`, after its adjustments) as rustc has it: its value is
-    /// evaluated at compile time (`Cx::eval_promoted`) and placed in the data image once per content (`Cx::install`;
-    /// the merge keeps one copy per content), so `&0u8` twice is one address and nothing is stored at run time. `None`
-    /// in a const or static initializer and during const evaluation (`promote`: the value is stored where it is made),
-    /// for a zero-sized value (its alignment), and when the evaluation fails (the value is computed where it stands).
+    fn install_promoted(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, size: u32) -> R<Option<Pl>> {
+        if cv.bytes.len() != size as usize {
+            return Ok(None);
+        }
+        let off = self.cx.install(self.b.m, cv)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
+    }
+
+    /// Evaluates and installs promoted constant `op` once per content in the data image.
     pub(crate) fn promoted_const(&mut self, op: u32, t: u32) -> R<Option<Pl>> {
         if self.promote || self.cx.ceval.mode {
             return Ok(None);
@@ -113,20 +111,10 @@ impl Fx<'_, '_, '_> {
         }
         let args = self.args.clone();
         let Ok(cv) = self.cx.eval_promoted(self.tb.def, op, &args, t) else { return Ok(None) };
-        if cv.bytes.len() != tl.size as usize {
-            return Ok(None);
-        }
-        let off = self.cx.install(self.b.m, &cv)?;
-        let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, false, off);
-        Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
+        self.install_promoted(&cv, tl.size)
     }
 
-    /// A const borrowed by its adjustments (`TEST_DATA.len()`, `CONST == x`: an autoref), as rustc promotes the borrow
-    /// of a constant: the place of its value in the data image (`Cx::install`, once per content), not a copy in the
-    /// frame (a 32 MiB array made the frame too big for the back end, tests/ui `mir/mir_heavy_promoted.rs`). `None`
-    /// where `promoted_const` places nothing, for a value that needs drop or has interior mutability (rustc promotes
-    /// neither), and when the evaluation fails.
+    /// Promotes a borrowed constant item into the data image rather than copying it into the frame.
     pub(crate) fn promoted_borrowed_const(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
         if self.promote || self.cx.ceval.mode || self.nk(n) != k::E_PATH {
             return Ok(None);
@@ -145,13 +133,9 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let t = self.nty(n)?;
-        // (A `Deref` before the borrow is an array's step to its slice: of anything else, it leaves the value.)
         let derefs = self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Deref { .. })));
-        if (derefs && self.cx.tkind(t) != tk::ARRAY)
-            || self.cx.needs_drop(t)
-            || !self.cx.freeze(t)
-            || self.tl(t)?.size == 0
-        {
+        let size = self.tl(t)?.size;
+        if (derefs && self.cx.tkind(t) != tk::ARRAY) || self.cx.needs_drop(t) || !self.cx.freeze(t) || size == 0 {
             return Ok(None);
         }
         let args = match self.tb.callee.get(&n).cloned() {
@@ -161,18 +145,11 @@ impl Fx<'_, '_, '_> {
         if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == dk::TRAIT {
             return Ok(None);
         }
-        let (d, a) = match self.cx.resolve_instance(def, &args) {
-            concorde_ty::solve_cpu::Instance::Item { def, args } => (def, args),
-            _ => return Ok(None),
+        let concorde_ty::solve_cpu::Instance::Item { def: d, args: a } = self.cx.resolve_instance(def, &args) else {
+            return Ok(None);
         };
         let Ok(cv) = self.cx.eval_key(Key::item(d, a), t) else { return Ok(None) };
-        if cv.bytes.len() != self.tl(t)?.size as usize {
-            return Ok(None);
-        }
-        let off = self.cx.install(self.b.m, &cv)?;
-        let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, false, off);
-        Ok(Some((Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, t)))
+        Ok(self.install_promoted(&cv, size)?.map(|pl| (pl, t)))
     }
 
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
@@ -313,18 +290,15 @@ impl Fx<'_, '_, '_> {
             } else {
                 return Ok(None);
             }
-            let a = self.addr(pl);
             if self.fits_ty(t, tp) {
-                return Ok(Some(match pl.meta {
-                    Some(m) => self.fat_v(a, m),
-                    None => V::Sc(a, TY_PTR),
-                }));
+                return Ok(Some(self.ptr_v(pl)));
             }
             // `[T; N]` reached for a `[T]` target.
             if self.cx.tkind(t) == tk::ARRAY && self.cx.tkind(tp) == tk::SLICE {
                 let (et, n) = self.array_parts(t)?;
                 let te = self.cx.ent(tp)[1];
                 if self.fits_ty(et, te) {
+                    let a = self.addr(pl);
                     let m = self.konst(TY_I64, n);
                     return Ok(Some(self.fat_v(a, m)));
                 }

@@ -38,6 +38,26 @@ pub struct FileResult {
     pub span: (u64, u64),
 }
 
+impl Default for FileResult {
+    fn default() -> Self {
+        Self {
+            idx: 0,
+            tb: 0,
+            nb: 0,
+            n: 0,
+            m: 0,
+            err: NONE,
+            root: false,
+            mod_nodes: Vec::new(),
+            branches: Vec::new(),
+            diags: Vec::new(),
+            cfg_errors: 0,
+            doc_skipped: 0,
+            span: (0, 0),
+        }
+    }
+}
+
 /// A file whose columns are not all in place yet: the token columns wait for the token place, the arena and the
 /// marks for the node place.
 pub(super) struct Entry {
@@ -255,25 +275,7 @@ pub(super) fn advance(sh: &Shared, lw: &mut LoadWorker, e: &mut Entry, buf: &Fil
     e.res.span.1 = Tick::now().since(sh.tick0);
     e.res.tb = tb;
     e.res.nb = nb;
-    let res = std::mem::replace(
-        &mut e.res,
-        FileResult {
-            idx: 0,
-            tb: 0,
-            nb: 0,
-            n: 0,
-            m: 0,
-            err: NONE,
-            root: false,
-            mod_nodes: Vec::new(),
-            branches: Vec::new(),
-            diags: Vec::new(),
-            cfg_errors: 0,
-            doc_skipped: 0,
-            span: (0, 0),
-        },
-    );
-    sh.results.lock().unwrap().push(res);
+    sh.results.lock().unwrap().push(std::mem::take(&mut e.res));
     Ok(true)
 }
 

@@ -25,6 +25,26 @@ struct Fixture {
     claim_pos: Vec<u32>,
 }
 
+fn add_fn(
+    m: &mut ModuleBuf,
+    funcs: &mut Vec<FnRec>,
+    fid: u32,
+    ident: Ident,
+    is_cold: bool,
+    f: impl FnOnce(&mut ModuleBuf),
+) {
+    let (op0, blk0) = (m.n_ops as u32, m.n_blocks as u32);
+    m.func_first_op.as_mut_slice()[fid as usize] = op0;
+    f(m);
+    funcs.push(FnRec { fid, ops: (op0, m.n_ops as u32), blocks: (blk0, m.n_blocks as u32), ident, is_cold });
+}
+
+fn push_ops(m: &mut ModuleBuf, list: &[(u8, u8, u16, u32, u32, u32)]) {
+    for &(code, ty, flags, d, a, b) in list {
+        m.push(op(code, ty, flags, d, a, b));
+    }
+}
+
 /// Builds a multi-shard merge fixture exercising every rewritten opcode, landing pads (cleanup & catch), cross-function
 /// block refs, base/new/deduplicated rodata & data items, extern-static GlobalAddr, empty functions, relocations, and
 /// `bound_words`.
@@ -33,40 +53,27 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
     let mut base_mod = ModuleBuf::new(ctx, caps).unwrap();
 
     // Base function 0 (already lowered in base) + base function 1 (declared in base, lowered by shard 0).
-    let base_f0 = base_mod.declare_func();
-    let base_f1 = base_mod.declare_func();
+    let (base_f0, base_f1) = (base_mod.declare_func(), base_mod.declare_func());
     let base_ro = base_mod.add_rodata(b"base_ro\0", 1);
     let base_data = base_mod.add_data(&[1, 2, 3, 4, 5, 6, 7, 8], 8);
     let base_imp = base_mod.import("_write");
     let base_blk = base_mod.new_block();
     base_mod.func_first_op.as_mut_slice()[base_f0.0 as usize] = 0;
     base_mod.place_block(base_blk);
-    base_mod.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
-    base_mod.push(op(OP_RET, TY_I64, 0, 0, 0, 0));
+    push_ops(&mut base_mod, &[(OP_PROLOGUE, TY_I64, 0, 0, 0, 0), (OP_RET, TY_I64, 0, 0, 0, 0)]);
     base_mod.entry_func = base_f0.0;
 
-    let base = Base::of(&base_mod);
-    let sbase = Base { ops: 0, blocks: 0, ..base };
+    let sbase = Base { ops: 0, blocks: 0, ..Base::of(&base_mod) };
 
     // --- Shard 0 ---
-    // Lowers: Ident::Base (base_f1), Ident::Root(1), Ident::Claim(0), plus an empty Ident::Local.
-    // Declares: Ident::Root(0) (lowered by shard 1) and Ident::Claim(1) (lowered by shard 1).
     let mut m0 = merge::fork(ctx, &base_mod, caps).unwrap();
-    let s0_root1 = m0.declare_func();
-    let s0_claim0 = m0.declare_func();
-    let s0_empty = m0.declare_func();
-    let s0_decl_root0 = m0.declare_func();
-    let s0_decl_claim1 = m0.declare_func();
-
-    let s0_imp_a = m0.import("_puts");
-    let s0_imp_ext_static = m0.import("_errno_sym");
-    let s0_ro_shared = m0.add_rodata(b"shared_str\0", 1);
-    let s0_ro_own = m0.add_rodata(b"shard0_only\0", 1);
-    let s0_data_static = m0.add_data(&[0xAA; 16], 8);
-    let s0_data_content = m0.add_data(&[0xBB; 16], 8);
+    let (s0_root1, s0_claim0, s0_empty, s0_decl_root0, s0_decl_claim1) =
+        (m0.declare_func(), m0.declare_func(), m0.declare_func(), m0.declare_func(), m0.declare_func());
+    let (s0_imp_a, s0_imp_ext_static) = (m0.import("_puts"), m0.import("_errno_sym"));
+    let (s0_ro_shared, s0_ro_own) = (m0.add_rodata(b"shared_str\0", 1), m0.add_rodata(b"shard0_only\0", 1));
+    let (s0_data_static, s0_data_content) = (m0.add_data(&[0xAA; 16], 8), m0.add_data(&[0xBB; 16], 8));
     m0.add_reloc(s0_data_content, RelocTarget::Func(s0_decl_root0), 0);
     m0.add_reloc(s0_data_content + 8, RelocTarget::Rodata(s0_ro_shared), 0);
-
     let items0 = vec![
         Item { off: s0_ro_shared, len: 11, align: 1, kind: ik::RO, who: 0 },
         Item { off: s0_ro_own, len: 12, align: 1, kind: ik::RO, who: 0 },
@@ -75,105 +82,80 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
     ];
 
     let mut funcs0 = Vec::new();
-
     // Fn 0a: Ident::Base (base_f1)
-    {
-        let op0 = m0.n_ops as u32;
-        let blk0 = m0.n_blocks as u32;
-        let b0 = m0.new_block();
-        let b1 = m0.new_block();
-        let b_pad = m0.new_block();
-        m0.func_first_op.as_mut_slice()[base_f1.0 as usize] = op0;
-        m0.place_block(b0);
-        m0.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
-        // Call base func, own func, declared cross-shard func (with cleanup & catch landing pads).
-        m0.push(op(OP_CALL, TY_I64, 0, 0, base_f0.0, 0));
-        m0.push(op(OP_CALL, TY_I64, 0, 0, s0_decl_root0.0, b_pad.0 + 1));
-        m0.push(op(OP_CALLIND, TY_I64, 0, 0, 16, (b_pad.0 + 1) | LPAD_CATCH));
-        m0.push(op(OP_CALLEXT, TY_I64, 0, 0, s0_imp_a.0, b_pad.0 + 1));
-        m0.push(op(OP_CALLEXT, TY_I64, 0, 0, base_imp.0, 0));
-        m0.push(op(OP_FUNCADDR, TY_PTR, 0, 8, s0_decl_claim1.0, 0));
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 0, 8, base_data, 0));
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 0, 8, s0_data_static + 4, 0)); // interior data offset
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 1, 8, base_ro, 0));
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 1, 8, s0_ro_shared + 2, 0)); // interior rodata offset
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 2, 8, s0_imp_ext_static.0, 0)); // extern static import
+    add_fn(&mut m0, &mut funcs0, base_f1.0, Ident::Base, false, |m| {
+        let (b0, b1, b_pad) = (m.new_block(), m.new_block(), m.new_block());
+        m.place_block(b0);
+        push_ops(
+            m,
+            &[
+                (OP_PROLOGUE, TY_I64, 0, 0, 0, 0),
+                (OP_CALL, TY_I64, 0, 0, base_f0.0, 0),
+                (OP_CALL, TY_I64, 0, 0, s0_decl_root0.0, b_pad.0 + 1),
+                (OP_CALLIND, TY_I64, 0, 0, 16, (b_pad.0 + 1) | LPAD_CATCH),
+                (OP_CALLEXT, TY_I64, 0, 0, s0_imp_a.0, b_pad.0 + 1),
+                (OP_CALLEXT, TY_I64, 0, 0, base_imp.0, 0),
+                (OP_FUNCADDR, TY_PTR, 0, 8, s0_decl_claim1.0, 0),
+                (OP_GLOBALADDR, TY_PTR, 0, 8, base_data, 0),
+                (OP_GLOBALADDR, TY_PTR, 0, 8, s0_data_static + 4, 0),
+                (OP_GLOBALADDR, TY_PTR, 1, 8, base_ro, 0),
+                (OP_GLOBALADDR, TY_PTR, 1, 8, s0_ro_shared + 2, 0),
+                (OP_GLOBALADDR, TY_PTR, 2, 8, s0_imp_ext_static.0, 0),
+            ],
+        );
         if inject_missing_data {
-            m0.push(op(OP_GLOBALADDR, TY_PTR, 0, 8, 999_999, 0)); // outside every data item
+            m.push(op(OP_GLOBALADDR, TY_PTR, 0, 8, 999_999, 0));
         }
-        m0.push(op(OP_JMPNZ, TY_I64, 0, 0, 8, b1.0));
-        m0.push(op(OP_JMPZ, TY_I64, 0, 0, 8, b_pad.0));
-        m0.push(op(OP_BR, TY_I64, 0, 0, b1.0, 0));
-        m0.place_block(b1);
-        m0.push(op(OP_JMP_EQ, TY_I64, 0, b_pad.0, 8, 16));
-        m0.push(op(OP_JMP_NE, TY_I64, 0, b1.0, 8, 16));
-        m0.push(op(OP_JMP_ULT, TY_I64, 0, b1.0, 8, 16));
-        m0.push(op(OP_JMP_ULE, TY_I64, 0, b1.0, 8, 16));
-        m0.push(op(OP_JMP_SLT, TY_I64, 0, b1.0, 8, 16));
-        m0.push(op(OP_JMP_SLE, TY_I64, 0, b_pad.0, 8, 16));
-        m0.push(op(OP_TAILCALL, TY_I64, 0, 0, s0_claim0.0, 0));
-        m0.place_block(b_pad);
-        m0.push(op(OP_TRAP, TY_I8, 0, 0, 0, 0));
-        funcs0.push(FnRec {
-            fid: base_f1.0,
-            ops: (op0, m0.n_ops as u32),
-            blocks: (blk0, m0.n_blocks as u32),
-            ident: Ident::Base,
-            is_cold: false,
-        });
-    }
-
+        push_ops(m, &[(OP_JMPNZ, TY_I64, 0, 0, 8, b1.0), (OP_JMPZ, TY_I64, 0, 0, 8, b_pad.0), (OP_BR, TY_I64, 0, 0, b1.0, 0)]);
+        m.place_block(b1);
+        push_ops(
+            m,
+            &[
+                (OP_JMP_EQ, TY_I64, 0, b_pad.0, 8, 16),
+                (OP_JMP_NE, TY_I64, 0, b1.0, 8, 16),
+                (OP_JMP_ULT, TY_I64, 0, b1.0, 8, 16),
+                (OP_JMP_ULE, TY_I64, 0, b1.0, 8, 16),
+                (OP_JMP_SLT, TY_I64, 0, b1.0, 8, 16),
+                (OP_JMP_SLE, TY_I64, 0, b_pad.0, 8, 16),
+                (OP_TAILCALL, TY_I64, 0, 0, s0_claim0.0, 0),
+            ],
+        );
+        m.place_block(b_pad);
+        m.push(op(OP_TRAP, TY_I8, 0, 0, 0, 0));
+    });
     // Fn 0b: Empty local function (0 ops, 0 blocks) to stress binary search on duplicate cumulative offsets.
-    {
-        let op0 = m0.n_ops as u32;
-        let blk0 = m0.n_blocks as u32;
-        m0.func_first_op.as_mut_slice()[s0_empty.0 as usize] = op0;
-        funcs0.push(FnRec { fid: s0_empty.0, ops: (op0, op0), blocks: (blk0, blk0), ident: Ident::Local, is_cold: false });
-    }
-
-    // Fn 0c: Ident::Root(1) with a cross-function block reference to `funcs0[0]`'s first block AND to `base_blk`,
-    // plus an unplaced block (`block_first_op == 0 < op0`) to verify both GPU and CPU write `u32::MAX`.
-    {
-        let op0 = m0.n_ops as u32;
-        let blk0 = m0.n_blocks as u32;
-        let b0 = m0.new_block();
-        let _b_unplaced = m0.new_block();
-        m0.func_first_op.as_mut_slice()[s0_root1.0 as usize] = op0;
-        m0.place_block(b0);
-        m0.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
-        m0.push(op(OP_BR, TY_I64, 0, 0, funcs0[0].blocks.0, 0)); // cross-function block ref
-        m0.push(op(OP_BR, TY_I64, 0, 0, base_blk.0, 0)); // base block ref (note: base.blocks == 0 in sbase)
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 1, 8, s0_ro_own, 0));
-        m0.push(op(OP_RET, TY_I64, 0, 0, 0, 0));
-        funcs0.push(FnRec {
-            fid: s0_root1.0,
-            ops: (op0, m0.n_ops as u32),
-            blocks: (blk0, m0.n_blocks as u32),
-            ident: Ident::Root(1),
-            is_cold: false,
-        });
-    }
-
+    add_fn(&mut m0, &mut funcs0, s0_empty.0, Ident::Local, false, |_| {});
+    // Fn 0c: Ident::Root(1) with cross-function block ref, base block ref, and an unplaced block (`u32::MAX`).
+    let f0_blk0 = funcs0[0].blocks.0;
+    add_fn(&mut m0, &mut funcs0, s0_root1.0, Ident::Root(1), false, |m| {
+        let b0 = m.new_block();
+        let _b_unplaced = m.new_block();
+        m.place_block(b0);
+        push_ops(
+            m,
+            &[
+                (OP_PROLOGUE, TY_I64, 0, 0, 0, 0),
+                (OP_BR, TY_I64, 0, 0, f0_blk0, 0),
+                (OP_BR, TY_I64, 0, 0, base_blk.0, 0),
+                (OP_GLOBALADDR, TY_PTR, 1, 8, s0_ro_own, 0),
+                (OP_RET, TY_I64, 0, 0, 0, 0),
+            ],
+        );
+    });
     // Fn 0d: Ident::Claim(0)
-    {
-        let op0 = m0.n_ops as u32;
-        let blk0 = m0.n_blocks as u32;
-        let b0 = m0.new_block();
-        m0.func_first_op.as_mut_slice()[s0_claim0.0 as usize] = op0;
-        m0.place_block(b0);
-        m0.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
-        m0.push(op(OP_ADD, TY_I64, 0, 8, 16, 24));
-        m0.push(op(OP_GLOBALADDR, TY_PTR, 0, 8, s0_data_content, 0));
-        m0.push(op(OP_RET, TY_I64, 0, 0, 0, 0));
-        funcs0.push(FnRec {
-            fid: s0_claim0.0,
-            ops: (op0, m0.n_ops as u32),
-            blocks: (blk0, m0.n_blocks as u32),
-            ident: Ident::Claim(0),
-            is_cold: false,
-        });
-    }
-
+    add_fn(&mut m0, &mut funcs0, s0_claim0.0, Ident::Claim(0), false, |m| {
+        let b0 = m.new_block();
+        m.place_block(b0);
+        push_ops(
+            m,
+            &[
+                (OP_PROLOGUE, TY_I64, 0, 0, 0, 0),
+                (OP_ADD, TY_I64, 0, 8, 16, 24),
+                (OP_GLOBALADDR, TY_PTR, 0, 8, s0_data_content, 0),
+                (OP_RET, TY_I64, 0, 0, 0, 0),
+            ],
+        );
+    });
     let prep0 = merge_data::prepare(&m0, &sbase, &items0).unwrap();
     let app0 = Appendix {
         m: m0,
@@ -184,68 +166,50 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
     };
 
     // --- Shard 1 ---
-    // Lowers: Ident::Root(0), Ident::Claim(1).
-    // Declares: Ident::Root(1), Ident::Claim(0).
     let mut m1 = merge::fork(ctx, &base_mod, caps).unwrap();
-    let s1_root0 = m1.declare_func();
-    let s1_claim1 = m1.declare_func();
-    let s1_decl_root1 = m1.declare_func();
-    let s1_decl_claim0 = m1.declare_func();
-
-    let s1_imp_b = m1.import("_abort");
-    let s1_imp_a = m1.import("_puts");
+    let (s1_root0, s1_claim1, s1_decl_root1, s1_decl_claim0) =
+        (m1.declare_func(), m1.declare_func(), m1.declare_func(), m1.declare_func());
+    let (s1_imp_b, s1_imp_a) = (m1.import("_abort"), m1.import("_puts"));
     let s1_ro_shared = m1.add_rodata(b"shared_str\0", 1); // deduplicated with shard 0
     let s1_data_owned = m1.add_data(&[0xCC; 8], 8);
     let items1 = vec![
         Item { off: s1_ro_shared, len: 11, align: 1, kind: ik::RO, who: 0 },
         Item { off: s1_data_owned, len: 8, align: 8, kind: ik::OWNED, who: s1_root0.0 },
     ];
-
     let mut funcs1 = Vec::new();
-    {
-        let op0 = m1.n_ops as u32;
-        let blk0 = m1.n_blocks as u32;
-        let b0 = m1.new_block();
-        let b1 = m1.new_block();
-        m1.func_first_op.as_mut_slice()[s1_root0.0 as usize] = op0;
-        m1.place_block(b0);
-        m1.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
-        m1.push(op(OP_CALL, TY_I64, 0, 0, s1_decl_root1.0, 0));
-        m1.push(op(OP_CALL, TY_I64, 0, 0, s1_decl_claim0.0, 0));
-        m1.push(op(OP_CALLEXT, TY_I64, 0, 0, s1_imp_b.0, 0));
-        m1.push(op(OP_CALLEXT, TY_I64, 0, 0, s1_imp_a.0, 0));
-        m1.push(op(OP_GLOBALADDR, TY_PTR, 1, 8, s1_ro_shared, 0));
-        m1.push(op(OP_GLOBALADDR, TY_PTR, 0, 8, s1_data_owned, 0));
-        m1.push(op(OP_BR, TY_I64, 0, 0, b1.0, 0));
-        m1.place_block(b1);
-        m1.push(op(OP_RET, TY_I64, 0, 0, 0, 0));
-        funcs1.push(FnRec {
-            fid: s1_root0.0,
-            ops: (op0, m1.n_ops as u32),
-            blocks: (blk0, m1.n_blocks as u32),
-            ident: Ident::Root(0),
-            is_cold: true, // cold root must pack into the cold tail band identically on GPU & CPU
-        });
-    }
-    {
-        let op0 = m1.n_ops as u32;
-        let blk0 = m1.n_blocks as u32;
-        let b0 = m1.new_block();
-        m1.func_first_op.as_mut_slice()[s1_claim1.0 as usize] = op0;
-        m1.place_block(b0);
-        m1.push(op(OP_PROLOGUE, TY_I64, 0, 0, 0, 0));
-        m1.push(op(OP_FUNCADDR, TY_PTR, 0, 8, s1_root0.0, 0));
-        m1.push(op(OP_TLSADDR, TY_PTR, 0, 8, 0, 0));
-        m1.push(op(OP_RET, TY_I64, 0, 0, 0, 0));
-        funcs1.push(FnRec {
-            fid: s1_claim1.0,
-            ops: (op0, m1.n_ops as u32),
-            blocks: (blk0, m1.n_blocks as u32),
-            ident: Ident::Claim(1),
-            is_cold: false,
-        });
-    }
-
+    // Cold root must pack into the cold tail band identically on GPU & CPU.
+    add_fn(&mut m1, &mut funcs1, s1_root0.0, Ident::Root(0), true, |m| {
+        let (b0, b1) = (m.new_block(), m.new_block());
+        m.place_block(b0);
+        push_ops(
+            m,
+            &[
+                (OP_PROLOGUE, TY_I64, 0, 0, 0, 0),
+                (OP_CALL, TY_I64, 0, 0, s1_decl_root1.0, 0),
+                (OP_CALL, TY_I64, 0, 0, s1_decl_claim0.0, 0),
+                (OP_CALLEXT, TY_I64, 0, 0, s1_imp_b.0, 0),
+                (OP_CALLEXT, TY_I64, 0, 0, s1_imp_a.0, 0),
+                (OP_GLOBALADDR, TY_PTR, 1, 8, s1_ro_shared, 0),
+                (OP_GLOBALADDR, TY_PTR, 0, 8, s1_data_owned, 0),
+                (OP_BR, TY_I64, 0, 0, b1.0, 0),
+            ],
+        );
+        m.place_block(b1);
+        m.push(op(OP_RET, TY_I64, 0, 0, 0, 0));
+    });
+    add_fn(&mut m1, &mut funcs1, s1_claim1.0, Ident::Claim(1), false, |m| {
+        let b0 = m.new_block();
+        m.place_block(b0);
+        push_ops(
+            m,
+            &[
+                (OP_PROLOGUE, TY_I64, 0, 0, 0, 0),
+                (OP_FUNCADDR, TY_PTR, 0, 8, s1_root0.0, 0),
+                (OP_TLSADDR, TY_PTR, 0, 8, 0, 0),
+                (OP_RET, TY_I64, 0, 0, 0, 0),
+            ],
+        );
+    });
     let prep1 = merge_data::prepare(&m1, &sbase, &items1).unwrap();
     let app1 = Appendix {
         m: m1,
@@ -255,13 +219,7 @@ fn build_fixture(ctx: &MetalContext, inject_missing_data: bool) -> Fixture {
         prep: prep1,
     };
 
-    Fixture {
-        base_mod,
-        sbase,
-        shards: vec![app0, app1],
-        root_pos: vec![0, 1],
-        claim_pos: vec![1, 0], // deliberately reversed order vs claim index
-    }
+    Fixture { base_mod, sbase, shards: vec![app0, app1], root_pos: vec![0, 1], claim_pos: vec![1, 0] }
 }
 
 fn clone_out(ctx: &MetalContext, src: &ModuleBuf) -> ModuleBuf {

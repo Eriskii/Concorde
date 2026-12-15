@@ -218,12 +218,6 @@ impl<'w> Solver<'w> {
         (tcx, Owned(Box::new((None, nodes, cache, raw, envs, want, def_envs, opaque_envs))))
     }
 
-    /// A solver with an empty interner, no envs and no cache, never asked anything: a cheap stand-in to swap into
-    /// a checker while its real solver (shared by several chunks of one worker) serves another chunk.
-    pub fn stand_in(w: &'w World) -> Solver<'w> {
-        Solver::new(w, Tcx::from_view(crate::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1))
-    }
-
     pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {
         self.envs.push(Env { clauses });
         (self.table.envs.len() + self.envs.len()) as u32
@@ -676,31 +670,23 @@ impl<'w> Solver<'w> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util::{def, imp, tcx};
     use super::*;
     use crate::consts::{NONE, tk, ty};
-    use crate::interner::TyView;
     use crate::solve_cpu::consts::lk;
-    use crate::solve_cpu::world::{DefInfo, ImplRec};
     use concorde_resolve::consts::dk;
 
     #[test]
     fn shared_goal_cache_shares_base_goals_and_isolates_krate() {
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0]; // u8
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let mut tcx = tcx();
         let u8_ty = ty::UINT0;
         let args_u8 = tcx.intern_list(&[u8_ty]);
         tcx.freeze();
-
         let u8_simp = super::super::assemble::simp_of(&tcx, u8_ty);
-        // Defs: 0 mod, 1 trait Sized, 2 trait MyTr, 3 impl MyTr for u8 (in crate 1).
-        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
-        let defs = vec![def(dk::MOD, NONE), def(dk::TRAIT, 0), def(dk::TRAIT, 0), def(dk::IMPL, 0)];
+        let defs = vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 0), def(dk::TRAIT, 0, 0), def(dk::IMPL, 0, 0)];
         let n = defs.len();
-        let mut lang = vec![0u8; n];
-        lang[1] = lk::SIZED as u8;
-        let mut tseg = vec![[0, NONE, 0]; n];
-        tseg[2] = [0, NONE, 1];
+        let (mut lang, mut tseg) = (vec![0u8; n], vec![[0, NONE, 0]; n]);
+        (lang[1], tseg[2]) = (lk::SIZED as u8, [0, NONE, 1]);
         let mut w = World {
             defs,
             gen_total: vec![0, 1, 1, 0],
@@ -710,18 +696,8 @@ mod tests {
             ty_of: vec![0; n],
             pred_first: vec![0; n],
             pred_count: vec![0; n],
-            impls: vec![ImplRec {
-                def: 3,
-                trait_def: 2,
-                self_ty: u8_ty,
-                flags: 0,
-                simp: u8_simp,
-                tref: args_u8,
-                node: 0,
-                reservation: false,
-            }],
+            impls: vec![imp(&tcx, 3, 2, u8_ty, args_u8, 0)],
             impl_krate: vec![1],
-            // Bitset per crate: crate 0 sees only crate 0 (bit 0); crate 1 sees crates 0 and 1 (bits 0..1).
             crate_deps: vec![vec![0b01u64], vec![0b11u64]],
             impl_trait: vec![NONE, NONE, NONE, 2],
             tent: vec![[2, u8_simp, 0]],
@@ -730,26 +706,16 @@ mod tests {
         };
         w.lang_def[lk::SIZED as usize - 1] = 1;
 
-        // Trivial < 4-step goals (`u8: Sized`, 3 steps) are cost-gated out of `SharedGoalCache`.
-        let mut s1 = Solver::new(&w, tcx.clone());
-        let mut s2 = Solver::new(&w, tcx.clone());
-        let r1 = s1.eval(1, &[u8_ty], 0);
-        assert_eq!(r1.ans.status, Status::Ok);
-        assert!(s1.stats.steps < 4);
-        assert_eq!(tcx.shared_goals.len(), 0);
+        let (mut s1, mut s2) = (Solver::new(&w, tcx.clone()), Solver::new(&w, tcx.clone()));
+        assert_eq!(s1.eval(1, &[u8_ty], 0).ans.status, Status::Ok);
+        assert!(s1.stats.steps < 4 && tcx.shared_goals.len() == 0);
 
-        // Non-trivial >= 4-step impl goal (`u8: MyTr`, 5 steps) IS cached and shared across frozen clones.
         let steps0 = s1.stats.steps;
         let m1 = s1.eval(2, &[u8_ty], 0);
-        assert_eq!(m1.ans.status, Status::Ok);
-        assert!(s1.stats.steps - steps0 >= 4);
-        assert_eq!(tcx.shared_goals.len(), 1);
-        let m2 = s2.eval(2, &[u8_ty], 0);
-        assert_eq!(m2.ans, m1.ans);
-        assert_eq!(s2.stats.root_hits, 1);
-        assert_eq!(s2.stats.goals, 0);
+        assert!(m1.ans.status == Status::Ok && s1.stats.steps - steps0 >= 4 && tcx.shared_goals.len() == 1);
+        assert_eq!(s2.eval(2, &[u8_ty], 0).ans, m1.ans);
+        assert_eq!((s2.stats.root_hits, s2.stats.goals), (1, 0));
 
-        // Crate visibility isolation: crate 1 sees `impl MyTr for u8` (Ok, cached), crate 0 does not (No).
         s1.set_krate(Some(1));
         assert_eq!(s1.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
         assert_eq!(tcx.shared_goals.len(), 2);
@@ -758,10 +724,8 @@ mod tests {
         let mut s3 = Solver::new(&w, tcx.clone());
         s3.set_krate(Some(1));
         assert_eq!(s3.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
-        assert_eq!(s3.stats.root_hits, 1);
-        assert_eq!(s3.stats.goals, 0);
+        assert_eq!((s3.stats.root_hits, s3.stats.goals), (1, 0));
 
-        // Non-base type interned privately on s1 is never cached into `SharedGoalCache`.
         let priv_ty = s1.tcx.mk(tk::SLICE, u8_ty, 0);
         assert!(!s1.tcx.is_base_ty(priv_ty));
         assert_eq!(s1.eval(1, &[priv_ty], 0).ans.status, Status::No);

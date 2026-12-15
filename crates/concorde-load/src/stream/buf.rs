@@ -98,25 +98,8 @@ views! {
 impl FileBuf {
     /// No arrays at all.
     pub fn null() -> FileBuf {
-        FileBuf {
-            n: 0,
-            m: 0,
-            kind: std::ptr::null_mut(),
-            flags: std::ptr::null_mut(),
-            lo: std::ptr::null_mut(),
-            hi: std::ptr::null_mut(),
-            aux: std::ptr::null_mut(),
-            class: std::ptr::null_mut(),
-            tm: std::ptr::null_mut(),
-            strip: std::ptr::null_mut(),
-            head: std::ptr::null_mut(),
-            parent: std::ptr::null_mut(),
-            size: std::ptr::null_mut(),
-            tok_lo: std::ptr::null_mut(),
-            tok_hi: std::ptr::null_mut(),
-            payload: std::ptr::null_mut(),
-            mark: std::ptr::null_mut(),
-        }
+        // SAFETY: `FileBuf` consists solely of `usize` and raw pointers, for which all-zeros is valid (0 / null).
+        unsafe { std::mem::zeroed() }
     }
 
     /// The token arrays with room for `cap` tokens in `b` (the arena arrays are not allocated yet).
@@ -164,41 +147,32 @@ impl FileBuf {
     pub fn copy_part(&self, b: &mut Bump, tokens: bool) -> Option<FileBuf> {
         let (n, m) = (self.n, self.m);
         let mut out = FileBuf { n, m, ..FileBuf::null() };
+        /// # Safety
+        /// `src` holds `count` readable `T`s disjoint from `b`.
+        unsafe fn dup<T: Copy>(b: &mut Bump, src: *const T, count: usize) -> Option<*mut T> {
+            let dst = b.alloc::<T>(count)?;
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, count) };
+            Some(dst)
+        }
         // SAFETY: both sides hold `n` / `m` elements of each array and do not overlap (different allocations).
         unsafe {
-            let cp = |from: *const u8, to: *mut u8, bytes: usize| std::ptr::copy_nonoverlapping(from, to, bytes);
             if tokens {
-                out.kind = b.alloc(n)?;
-                out.flags = b.alloc(n)?;
-                out.lo = b.alloc(n)?;
-                out.hi = b.alloc(n)?;
-                out.aux = b.alloc(n)?;
-                out.class = b.alloc(n)?;
-                out.tm = b.alloc(n)?;
-                cp(self.kind, out.kind, n);
-                cp(self.flags, out.flags, n);
-                cp(self.lo.cast(), out.lo.cast(), 4 * n);
-                cp(self.hi.cast(), out.hi.cast(), 4 * n);
-                cp(self.aux.cast(), out.aux.cast(), 4 * n);
-                cp(self.class, out.class, n);
-                cp(self.tm.cast(), out.tm.cast(), 4 * n);
+                out.kind = dup(b, self.kind, n)?;
+                out.flags = dup(b, self.flags, n)?;
+                out.lo = dup(b, self.lo, n)?;
+                out.hi = dup(b, self.hi, n)?;
+                out.aux = dup(b, self.aux, n)?;
+                out.class = dup(b, self.class, n)?;
+                out.tm = dup(b, self.tm, n)?;
             }
-            out.strip = b.alloc(n)?;
-            out.head = b.alloc(m)?;
-            out.parent = b.alloc(m)?;
-            out.size = b.alloc(m)?;
-            out.tok_lo = b.alloc(m)?;
-            out.tok_hi = b.alloc(m)?;
-            out.payload = b.alloc(m)?;
-            out.mark = b.alloc(m)?;
-            cp(self.strip, out.strip, n);
-            cp(self.head.cast(), out.head.cast(), 4 * m);
-            cp(self.parent.cast(), out.parent.cast(), 4 * m);
-            cp(self.size.cast(), out.size.cast(), 4 * m);
-            cp(self.tok_lo.cast(), out.tok_lo.cast(), 4 * m);
-            cp(self.tok_hi.cast(), out.tok_hi.cast(), 4 * m);
-            cp(self.payload.cast(), out.payload.cast(), 4 * m);
-            cp(self.mark, out.mark, m);
+            out.strip = dup(b, self.strip, n)?;
+            out.head = dup(b, self.head, m)?;
+            out.parent = dup(b, self.parent, m)?;
+            out.size = dup(b, self.size, m)?;
+            out.tok_lo = dup(b, self.tok_lo, m)?;
+            out.tok_hi = dup(b, self.tok_hi, m)?;
+            out.payload = dup(b, self.payload, m)?;
+            out.mark = dup(b, self.mark, m)?;
         }
         Some(out)
     }

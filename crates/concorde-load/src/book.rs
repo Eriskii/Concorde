@@ -71,24 +71,14 @@ impl Loaded {
                 if inline || m.flags & mflag::CFG_FALSE != 0 {
                     continue;
                 }
-                if m.flags & mflag::LAZY != 0 {
-                    self.st.lazy.push(LazyEntry {
-                        module: id,
-                        crate_id,
-                        cands: m.cands.clone(),
-                        path: m.path.clone(),
-                        done: false,
-                    });
-                } else {
-                    next.push(Pending {
-                        crate_id,
-                        module: id,
-                        kind: PendKind::Module,
-                        cands: m.cands.clone(),
-                        includer: NONE,
-                        path: m.path.clone(),
-                    });
-                }
+                next.push(Pending {
+                    crate_id,
+                    module: id,
+                    kind: PendKind::Module,
+                    cands: m.cands.clone(),
+                    includer: NONE,
+                    path: m.path.clone(),
+                });
             }
             for b in &found.branches {
                 let g = |v: u32| if v == NONE { NONE } else { v };

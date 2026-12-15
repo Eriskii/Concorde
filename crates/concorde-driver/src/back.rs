@@ -26,6 +26,12 @@ pub(crate) struct BackOut {
     pub typed: Option<HostTyped>,
 }
 
+macro_rules! world_refs {
+    ($w:expr, $ctx:expr, $bodies:expr) => {
+        WorldRefs { corpus: &$w.corpus, resolved: &$w.resolved, ctx: $ctx, bodies: $bodies, merged_old: &$w.merged_old }
+    };
+}
+
 /// Everything after the front: tables, bodies, type check, lowering, and code generation for `cr`.
 pub(crate) fn back(
     cfg: &Cfg,
@@ -44,7 +50,6 @@ pub(crate) fn back(
         front.digest().iter().for_each(|l| eprintln!("[hash] front: {l}"));
     }
     sc.notes.push(format!("front: {}", front.timings.report()));
-    FRONT_CTX_US.store((front.timings.ctx * 1e3) as u64, Relaxed);
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;
@@ -96,9 +101,9 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side, true);
+    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side);
     env_phase.mark_tables_done();
-    let (mut tables, mut src, mut flat_ahead, bodies, block_uses) = tables_r?;
+    let (mut tables, mut src, mut flat_ahead, bodies) = tables_r?;
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }
@@ -134,23 +139,10 @@ pub(crate) fn back(
     let span_prep = trace::span("bodies prep");
     let beside = world.bodies.is_some();
     let flat = {
-        let refs = WorldRefs {
-            corpus: &world.corpus,
-            resolved: &world.resolved,
-            ctx: &world.ctx,
-            bodies: world.bodies.as_ref(),
-            merged_old: &world.merged_old,
-        };
+        let refs = world_refs!(world, &world.ctx, world.bodies.as_ref());
         let (br, old) = (world.bodies.as_ref().filter(|_| beside), &world.merged_old);
         match (br, flat_ahead.take()) {
-            (Some(b), Some((flat, true))) => {
-                match block_uses {
-                    Some(u) => tables.add_block_uses(&dump, sw, u),
-                    None => tables.add_body_records(&dump, sw, Some(b)),
-                }
-                Ok(flat)
-            }
-            (Some(b), Some((flat, false))) => {
+            (Some(b), Some(flat)) => {
                 let (ix, ()) = sched.co_run(
                     || tables.add_body_records(&dump, sw, Some(b)),
                     move || concorde_check::prep::records::leaf_index(b, old),
@@ -170,7 +162,7 @@ pub(crate) fn back(
                 src.leaf_rec = ix;
                 flat
             }
-            (None, Some((flat, _))) => Ok(flat),
+            (None, Some(flat)) => Ok(flat),
             (None, None) => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
         }
     };
@@ -195,13 +187,7 @@ pub(crate) fn back(
         eprintln!("[hash] front: {}", concorde_front::digest::body_paths_line(b));
     }
     let (batch, checked) = {
-        let refs = WorldRefs {
-            corpus: &world.corpus,
-            resolved: &world.resolved,
-            ctx: &world.ctx,
-            bodies: world.bodies.as_ref(),
-            merged_old: &world.merged_old,
-        };
+        let refs = world_refs!(world, &world.ctx, world.bodies.as_ref());
         let facts = &tables.facts;
         let mut batch = flat.and_then(|f| resolve_flat(f, &world.ex, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -345,17 +331,11 @@ pub(crate) fn back(
         }
     }
     drop(batch);
-    let (bck, mut keep_alive) = sched.start_borrowck(
-        cfg,
-        host.is_none() && !cfg.pm_host && !cfg.no_borrowck,
-        ordered,
-        &tr.verdicts,
-        &p.facts,
-        &p.sworld,
-        &p.tcx,
-        &dump,
-        own,
-    );
+    let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
+        crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
+    } else {
+        (None, ordered)
+    };
     drop(tr);
 
     let t = Instant::now();
@@ -364,7 +344,7 @@ pub(crate) fn back(
     sess.fill_shared(by_def, closures);
     sess.lazy = taken.lazy;
     sess.put_sig_consts(taken.sig_consts);
-    let sig = sig?;
+    sig?;
     drop(span_sess);
     let span = trace::span("signature consts: check");
     let sig = match sig_done {
@@ -372,8 +352,7 @@ pub(crate) fn back(
             sess.put_sig_consts(done);
             vec![]
         }
-        None if sig.is_empty() => sig_left.unwrap_or_default(),
-        None => sig,
+        None => sig_left.unwrap_or_default(),
     };
     let n_sig = sig.len() + sess.sig_consts.len();
     sess.check_sig_consts(&mut p.tcx, sig);
@@ -392,14 +371,7 @@ pub(crate) fn back(
     };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
-    let refs = WorldRefs {
-        corpus: &world.corpus,
-        resolved: &world.resolved,
-        ctx: &world.ctx,
-        bodies: None,
-        merged_old: &world.merged_old,
-    };
-    let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
+    let prov = Provider { ex: &world.ex, refs: world_refs!(world, &world.ctx, None), dump: &dump, src: &src };
     let shards = if cfg.build_script { LOWER_SHARDS.min(cfg.threads.max(1)) } else { LOWER_SHARDS };
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
     let typed_out = keep.then(|| {
@@ -468,13 +440,7 @@ pub(crate) fn back(
             } else {
                 (|| -> Result<_, String> {
                     let ctx = concorde_gpu::MetalContext::empty()?;
-                    let refs = WorldRefs {
-                        corpus: &world.corpus,
-                        resolved: &world.resolved,
-                        ctx: &ctx,
-                        bodies: world.bodies.as_ref(),
-                        merged_old: &world.merged_old,
-                    };
+                    let refs = world_refs!(world, &ctx, world.bodies.as_ref());
                     let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
                     let tcx = prior_a.tcx.clone();
                     let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
@@ -543,11 +509,10 @@ pub(crate) fn back(
 
     let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
     if bck.as_ref().is_some_and(|b| !b.is_finished()) {
-        // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place), then
-        // join right after `codegen` (removing the binary on borrow error in `Mode::On`).
+        // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
         let cg_res = crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake);
-        let bck_res = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file);
+        let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file);
         let bck_bodies = match (cg_res, bck_res) {
             (Err(e), _) => return Err(e),
             (Ok(()), Err(e)) => {
@@ -561,27 +526,16 @@ pub(crate) fn back(
         }
         drop(dump);
         let teardown = Teardown { bodies: keep_alive, fn_by_tok: std::mem::take(&mut src.fn_by_tok) };
-        crate::generate::finish_teardown(
-            cfg.threads,
-            keep || cfg.pm_host,
-            world,
-            p.facts,
-            p.sworld,
-            lowered,
-            teardown,
-        );
+        crate::generate::finish_teardown(cfg.threads, keep || cfg.pm_host, world, p.facts, p.sworld, lowered, teardown);
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
-    let bck_bodies = sched.finish_borrowck(bck, sc, &world.ex, &p.facts, &cfg.file)?;
+    let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file)?;
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }
     drop(dump);
     let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
-    let teardown = Teardown {
-        bodies: keep_alive,
-        fn_by_tok: std::mem::take(&mut src.fn_by_tok),
-    };
+    let teardown = Teardown { bodies: keep_alive, fn_by_tok: std::mem::take(&mut src.fn_by_tok) };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, keep, typed })
 }

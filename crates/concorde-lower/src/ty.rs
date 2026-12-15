@@ -27,14 +27,8 @@ pub struct TL {
 
 pub fn prim_ir(p: Primitive) -> u8 {
     match p {
-        Primitive::Int(i, _) => match i {
-            Integer::I8 => TY_I8,
-            Integer::I16 => TY_I16,
-            Integer::I32 => TY_I32,
-            Integer::I64 => TY_I64,
-            Integer::I128 => TY_I128,
-        },
-        // `f16` and `f128` move as their bits (the IR has no arithmetic for them; the ops that would need it fail).
+        Primitive::Int(i, _) => crate::coro_live::int_ir(i),
+        // `f16` and `f128` move as their bits.
         Primitive::Float(f) => match f.size() {
             2 => TY_I16,
             4 => TY_F32,
@@ -111,35 +105,26 @@ impl Cx<'_> {
                     }
                 }
                 if let Ok(tb) = self.body_of(g) {
-                    let mut hidden = tb.ret;
-                    if let Some(h) = self.opaque_at(dout, tb.ret, e[1]) {
-                        hidden = h;
-                    } else if let Some(h) = self.async_output_opaque(dout, tb.ret, e[1]) {
-                        hidden = h;
-                    }
+                    let hidden = self.hidden_opaque(Some(dout), tb.ret, e[1]);
                     let h = self.tcx().subst(hidden, &ga);
                     return self.reveal(h);
                 }
             }
             let tb = self.body_of(f)?;
-            let mut hidden = tb.ret;
-            if let Some(dout) = decl_out {
-                if let Some(h) = self.opaque_at(dout, tb.ret, e[1]) {
-                    hidden = h;
-                } else if let Some(h) = self.async_output_opaque(dout, tb.ret, e[1]) {
-                    hidden = h;
-                }
-            }
+            let hidden = self.hidden_opaque(decl_out, tb.ret, e[1]);
             let h = self.tcx().subst(hidden, &args);
             return self.reveal(h);
         }
         let mut kids = vec![];
         self.tcx().kids(t, &mut kids);
-        let mut new = vec![];
-        for k in kids {
-            new.push(self.reveal(k)?);
-        }
+        let new: Vec<u32> = kids.into_iter().map(|k| self.reveal(k)).collect::<R<_>>()?;
         Ok(self.tcx().rebuild(t, &new))
+    }
+
+    fn hidden_opaque(&mut self, decl_out: Option<u32>, ret: u32, op: u32) -> u32 {
+        decl_out
+            .and_then(|d| self.opaque_at(d, ret, op).or_else(|| self.async_output_opaque(d, ret, op)))
+            .unwrap_or(ret)
     }
 
     /// Field types that hold an opaque type (only a type alias `impl Trait` can: `Inner::Captured(LazyLock<Capture,
@@ -231,15 +216,13 @@ impl Cx<'_> {
     fn discriminants(&mut self, def: u32) -> R<Vec<u128>> {
         let it = self.lc.tcx.table().adts.get(&def).ok_or("no ADT")?.repr.discr_type();
         let bits = it.integer().size() * 8;
-        let t = match (it.integer(), it.is_signed()) {
-            (Integer::I8, s) => [ty::UINT0, ty::INT0][s as usize],
-            (Integer::I16, s) => [ty::UINT0, ty::INT0][s as usize] + 1,
-            (Integer::I32, s) => [ty::UINT0, ty::INT0][s as usize] + 2,
-            (Integer::I64, s) => {
-                [ty::UINT0, ty::INT0][s as usize]
-                    + if matches!(it, concorde_layout::abi::IntegerType::Pointer(_)) { 5 } else { 3 }
-            }
-            (Integer::I128, s) => [ty::UINT0, ty::INT0][s as usize] + 4,
+        let base = if it.is_signed() { ty::INT0 } else { ty::UINT0 };
+        let t = base + match it.integer() {
+            Integer::I8 => 0,
+            Integer::I16 => 1,
+            Integer::I32 => 2,
+            Integer::I64 => if matches!(it, concorde_layout::abi::IntegerType::Pointer(_)) { 5 } else { 3 },
+            Integer::I128 => 4,
         };
         let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
         let vars = self.f.variants.get(&def).cloned().ok_or("enum without variants")?;
@@ -562,102 +545,77 @@ impl Cx<'_> {
         .unwrap_or_else(|_| format!("type#{t}"))
     }
 
-    /// rustc's `type_name` of fn item `def` (arguments `args`) when an impl is among its parents: an impl's method is
-    /// `owner_name`'s; a fn declared inside one (`fn f` in `impl<M> S<M> { fn m() { fn f() {} } }`) has no arguments for
-    /// the impl, which prints with `_` for them: `krate::S<_>::m::f`. `None` without an impl.
+    fn fmt_type_args(&mut self, args: &[u32], depth: u32) -> String {
+        if args.is_empty() {
+            return String::new();
+        }
+        let v: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
+        format!("<{}>", v.join(", "))
+    }
+
+    fn impl_head_name(&mut self, self_ty: u32, trait_def: u32, tref: u32, subst: &[u32], depth: u32) -> String {
+        let st = self.tcx().subst(self_ty, subst);
+        let head = self.type_name_at(st, depth + 1);
+        if trait_def != concorde_ty::consts::NONE && tref != 0 {
+            let tl = self.tcx().list(tref).to_vec();
+            let ta = self.tcx().subst_all(&tl, subst);
+            let targs = self.fmt_type_args(ta.get(1..).unwrap_or(&[]), depth);
+            return format!("<{head} as {}{targs}>", self.path(trait_def));
+        }
+        head
+    }
+
     fn impl_item_name(&mut self, def: u32, args: &[u32], depth: u32) -> Option<String> {
-        use concorde_resolve::consts::dk;
         let mut chain = vec![def];
         let mut p = self.w.parent(def);
-        // A trait's method named through the trait: `<krate::S as krate::Tr>::m`.
         if p != concorde_ty::consts::UNSET && p != concorde_ty::consts::NONE && self.w.kind(p) == dk::TRAIT {
             let n = (self.w.gen_total[p as usize] as usize).min(args.len());
-            let names: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
-            let self_name = names.first()?.clone();
-            let targs = if n > 1 { format!("<{}>", names[1..n].join(", ")) } else { String::new() };
-            let own = if args.len() > n { format!("<{}>", names[n..].join(", ")) } else { String::new() };
+            let self_name = self.type_name_at(*args.first()?, depth + 1);
+            let (targs, own) = (self.fmt_type_args(&args[1..n], depth), self.fmt_type_args(&args[n..], depth));
             return Some(format!("<{self_name} as {}{targs}>::{}{own}", self.path(p), self.name_of(def)));
         }
         for _ in 0..16 {
-            if p == concorde_ty::consts::UNSET || p == concorde_ty::consts::NONE {
+            if p == concorde_ty::consts::UNSET || p == concorde_ty::consts::NONE || self.w.kind(p) == dk::MOD {
                 return None;
             }
             if self.w.kind(p) == dk::IMPL {
                 break;
             }
-            if self.w.kind(p) == dk::MOD {
-                return None;
-            }
             chain.push(p);
             p = self.w.parent(p);
         }
-        if self.w.kind(p) != dk::IMPL {
-            return None;
-        }
-        if chain.len() == 1 {
-            return Some(self.owner_name(def, args, depth));
-        }
-        let (self_ty, trait_def, tref) =
-            self.w.impls.iter().find(|r| r.def == p).map(|r| (r.self_ty, r.trait_def, r.tref))?;
+        if self.w.kind(p) != dk::IMPL { return None; }
+        if chain.len() == 1 { return Some(self.owner_name(def, args, depth)); }
+        let (self_ty, trait_def, tref) = self.w.impls.iter().find(|r| r.def == p).map(|r| (r.self_ty, r.trait_def, r.tref))?;
         let infer = self.tcx().mk(tk::INFER, 0, 0);
         let holes = vec![infer; self.w.gen_total[p as usize] as usize];
-        let st = self.tcx().subst(self_ty, &holes);
-        let mut head = self.type_name_at(st, depth + 1);
-        if trait_def != concorde_ty::consts::NONE && tref != 0 {
-            let tl = self.tcx().list(tref).to_vec();
-            let ta = self.tcx().subst_all(&tl, &holes);
-            let v: Vec<String> = ta.get(1..).unwrap_or(&[]).iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
-            let targs = if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) };
-            head = format!("<{head} as {}{targs}>", self.path(trait_def));
-        }
+        let mut head = self.impl_head_name(self_ty, trait_def, tref, &holes, depth);
         for &d in chain.iter().rev() {
             head.push_str("::");
             head.push_str(&self.name_of(d));
         }
-        // A fn declared in a body inherits no generics: its arguments are its own.
-        if !args.is_empty() {
-            let v: Vec<String> = args.iter().map(|&a| self.type_name_at(a, depth + 1)).collect();
-            head.push_str(&format!("<{}>", v.join(", ")));
-        }
+        head.push_str(&self.fmt_type_args(args, depth));
         Some(head)
     }
 
-    /// rustc's `type_name` path of fn `def` with its arguments `args` (parents first): `krate::f<u8>`, an inherent
-    /// method `krate::S<u8>::m`, a trait impl's `<krate::S as krate::T>::m`.
     fn owner_name(&mut self, def: u32, args: &[u32], depth: u32) -> String {
         if depth > 8 {
             return self.path(def);
         }
-        let arg_names = |cx: &mut Self, l: &[u32]| -> String {
-            let v: Vec<String> = l.iter().map(|&a| cx.type_name_at(a, depth + 1)).collect();
-            if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) }
-        };
         let parent = self.w.parent(def);
-        let imp = (parent != concorde_ty::consts::UNSET && self.w.kind(parent) == concorde_resolve::consts::dk::IMPL)
+        let imp = (parent != concorde_ty::consts::UNSET && self.w.kind(parent) == dk::IMPL)
             .then(|| self.w.impls.iter().find(|r| r.def == parent).map(|r| (r.self_ty, r.trait_def, r.tref)))
             .flatten();
         let Some((self_ty, trait_def, tref)) = imp else {
-            let own = arg_names(self, args);
-            // A fn declared inside an impl's fn (a closure's owner): named through the impl (`krate::S<_>::m::f`).
             let k = if parent == concorde_ty::consts::UNSET { u32::MAX } else { self.w.kind(parent) };
-            if !matches!(k, concorde_resolve::consts::dk::IMPL | concorde_resolve::consts::dk::TRAIT)
-                && let Some(name) = self.impl_item_name(def, args, depth)
-            {
+            if !matches!(k, dk::IMPL | dk::TRAIT) && let Some(name) = self.impl_item_name(def, args, depth) {
                 return name;
             }
-            return format!("{}{own}", self.path(def));
+            return format!("{}{}", self.path(def), self.fmt_type_args(args, depth));
         };
         let np = (self.w.gen_total[parent as usize] as usize).min(args.len());
-        let st = self.tcx().subst(self_ty, &args[..np]);
-        let mut head = self.type_name_at(st, depth + 1);
-        if trait_def != concorde_ty::consts::NONE && tref != 0 {
-            let tl = self.tcx().list(tref).to_vec();
-            let ta = self.tcx().subst_all(&tl, &args[..np]);
-            let targs = arg_names(self, ta.get(1..).unwrap_or(&[]));
-            head = format!("<{head} as {}{targs}>", self.path(trait_def));
-        }
-        let own = arg_names(self, &args[np..]);
-        format!("{head}::{}{own}", self.name_of(def))
+        let head = self.impl_head_name(self_ty, trait_def, tref, &args[..np], depth);
+        format!("{head}::{}{}", self.name_of(def), self.fmt_type_args(&args[np..], depth))
     }
 
     pub fn show(&mut self, t: u32) -> String {
@@ -667,14 +625,23 @@ impl Cx<'_> {
             .unwrap_or_else(|_| format!("type#{t}"))
     }
 
+    fn cache_tl(&mut self, t: u32, l: concorde_layout::L) -> Rc<TL> {
+        let sc = match l.backend_repr {
+            BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
+            _ => None,
+        };
+        let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
+        self.tls.insert(t, x.clone());
+        x
+    }
+
     pub fn tl(&mut self, t: u32) -> R<Rc<TL>> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
         let k = self.tkind(t);
         let compound = matches!(k, tk::ADT | tk::TUPLE | tk::ARRAY | tk::SLICE | tk::CLOSURE);
-        // Fast-path: for base types (`t < shared_below`) whose layout is already in the lock-free shared `LayoutTable`
-        // and whose ADT shapes are known clean (or non-compound), skip `fix_shapes` and `measure_coros` entirely.
+        // Fast-path: frozen base types already in shared `LayoutTable` with clean ADT shapes.
         if self.coro.placeholders.is_empty()
             && let Some(i) = self.lc.tcx.shared_index(t)
             && let Some(l) = self.lc.table.as_ref().and_then(|tb| tb.get(i).cloned())
@@ -689,29 +656,18 @@ impl Cx<'_> {
                         .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1));
             if clean {
                 self.lc.insert_cached(t, l.clone());
-                let sc = match l.backend_repr {
-                    BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
-                    _ => None,
-                };
-                let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
-                self.tls.insert(t, x.clone());
-                return Ok(x);
+                return Ok(self.cache_tl(t, l));
             }
         }
         if compound {
             self.fix_shapes(t)?;
             self.measure_coros(t)?;
         }
-        // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
-        // pointer suits any element the slice is used as.
+        // `&[]` whose element type the checker left open (`[_; 0]`): zero bytes, strictest alignment.
         if k == tk::ARRAY {
             let e = self.ent(t);
             let len = self.list(e[2]);
-            if self.tkind(e[1]) == tk::INFER
-                && len.len() >= 3
-                && len[0] == concorde_ty::consts::ck::VALUE
-                && len[2] == 0
-            {
+            if self.tkind(e[1]) == tk::INFER && len.len() >= 3 && len[0] == concorde_ty::consts::ck::VALUE && len[2] == 0 {
                 let z = self.tcx().mk(tk::ARRAY, ty::UINT0 + 4, e[2]);
                 let x = self.tl(z)?;
                 self.tls.insert(t, x.clone());
@@ -719,7 +675,6 @@ impl Cx<'_> {
             }
         }
         // 64-stripe canonical layout cache strictly for shard-local monomorphized ADTs (`t >= shared_below`).
-        // Non-ADT compounds (tuples, arrays, slices, closures) compute locally in ~10 ns without lock traffic.
         let mut canon_ok = false;
         if k == tk::ADT
             && self.coro.placeholders.is_empty()
@@ -728,36 +683,22 @@ impl Cx<'_> {
             && let Some(p) = self.shares()
             && self.tcx().coro_of(t).is_none()
         {
-            let mut buf = std::mem::take(&mut self.canon_buf);
-            let mut again = std::mem::take(&mut self.canon_again);
+            let (mut buf, mut again) = (std::mem::take(&mut self.canon_buf), std::mem::take(&mut self.canon_again));
             canon_ok = crate::canon::canon_ty_into(&self.lc.tcx.solver.tcx, p, t, &mut buf, &mut again);
-            self.canon_buf = buf;
-            self.canon_again = again;
+            (self.canon_buf, self.canon_again) = (buf, again);
             if canon_ok && let Some(l) = self.sh.canon_layouts.get(&self.canon_buf) {
                 self.lc.insert_cached(t, l.clone());
-                let sc = match l.backend_repr {
-                    BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
-                    _ => None,
-                };
-                let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
-                self.tls.insert(t, x.clone());
-                return Ok(x);
+                return Ok(self.cache_tl(t, l));
             }
         }
         let l = self.lc.layout_of(t).map_err(|e| format!("layout of {}: {e:?}", self.show(t)))?;
         if canon_ok && self.coro.placeholders.is_empty() {
             self.sh.canon_layouts.put(&self.canon_buf, l.clone());
         }
-        let sc = match l.backend_repr {
-            BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),
-            _ => None,
-        };
-        let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
         if !self.coro.placeholders.is_empty() {
             self.coro.placeholder_tls.push(t);
         }
-        self.tls.insert(t, x.clone());
-        Ok(x)
+        Ok(self.cache_tl(t, l))
     }
 
     /// `(pointee, mutable)` of a reference or raw pointer.
@@ -796,22 +737,24 @@ impl Cx<'_> {
         self.lc.tcx.kind(t)
     }
 
-    /// No `UnsafeCell` inside (rustc's `Freeze`), as far as the layout's fields show.
+    #[inline]
+    fn shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8) -> Option<bool> {
+        let v = self.sh.needs_drop.get()?.get(sh_idx?)?.load(std::sync::atomic::Ordering::Relaxed);
+        (v & known != 0).then(|| v & val != 0)
+    }
+
+    #[inline]
+    fn set_shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8, r: bool) {
+        if let Some(slot) = sh_idx.and_then(|i| self.sh.needs_drop.get()?.get(i)) {
+            slot.fetch_or(known | if r { val } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Whether `t` is `Freeze` (contains no `UnsafeCell`), lock-free cached for frozen base types on `Shared`.
     pub fn freeze(&mut self, t: u32) -> bool {
-        const KNOWN: u8 = 1 << 4;
-        const VAL: u8 = 1 << 5;
         let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(i) = sh_idx
-            && let Some(v) = self
-                .sh
-                .needs_drop
-                .get()
-                .and_then(|a| a.get(i))
-                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-            && v & KNOWN != 0
-        {
-            return v & VAL != 0;
+        if let Some(r) = self.shared_flag(sh_idx, 1 << 4, 1 << 5) {
+            return r;
         }
         let r = match self.kind_of(t) {
             Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
@@ -819,11 +762,7 @@ impl Cx<'_> {
             Kind::Array(e, _) => self.freeze(e),
             _ => true,
         };
-        if let Some(i) = sh_idx
-            && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
-        {
-            slot.fetch_or(KNOWN | if r { VAL } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.set_shared_flag(sh_idx, 1 << 4, 1 << 5, r);
         r
     }
 
@@ -877,46 +816,21 @@ impl Cx<'_> {
 
     /// Whether `t` is `Copy`, lock-free cached across all shards for frozen base types on `Shared`.
     pub fn is_copy(&mut self, t: u32) -> bool {
-        const KNOWN: u8 = 1 << 2;
-        const VAL: u8 = 1 << 3;
         let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(i) = sh_idx
-            && let Some(v) = self
-                .sh
-                .needs_drop
-                .get()
-                .and_then(|a| a.get(i))
-                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-            && v & KNOWN != 0
-        {
-            return v & VAL != 0;
+        if let Some(r) = self.shared_flag(sh_idx, 1 << 2, 1 << 3) {
+            return r;
         }
         let copy = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
         let r = self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok;
-        if let Some(i) = sh_idx
-            && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
-        {
-            slot.fetch_or(KNOWN | if r { VAL } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.set_shared_flag(sh_idx, 1 << 2, 1 << 3, r);
         r
     }
 
-    /// Does dropping a value of `t` run any code? Checks the lock-free `Shared` base-type bitset first (1 `Relaxed`
-    /// load, zero HashMap probe) before touching per-shard `self.nd`.
+    /// Does dropping a value of `t` run any code? Checks the lock-free `Shared` base-type bitset first.
     pub fn needs_drop(&mut self, t: u32) -> bool {
-        const KNOWN: u8 = 1 << 0;
-        const VAL: u8 = 1 << 1;
         let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(i) = sh_idx
-            && let Some(v) = self
-                .sh
-                .needs_drop
-                .get()
-                .and_then(|a| a.get(i))
-                .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-            && v & KNOWN != 0
-        {
-            return v & VAL != 0;
+        if let Some(r) = self.shared_flag(sh_idx, 1 << 0, 1 << 1) {
+            return r;
         }
         if let Some(&r) = self.nd.get(&t) {
             return r;
@@ -927,7 +841,6 @@ impl Cx<'_> {
             Kind::Array(e, n) => n != Some(0) && self.needs_drop(e),
             Kind::Slice(e) => self.needs_drop(e),
             Kind::Tuple(v) | Kind::Closure(v) => v.into_iter().any(|x| self.needs_drop(x)),
-            // A coroutine's drop runs its body's drop path (`coro.rs`).
             Kind::Coroutine(..) => true,
             Kind::Adt(a) => {
                 let e = self.ent(t);
@@ -940,11 +853,7 @@ impl Cx<'_> {
             _ => false,
         };
         self.nd.insert(t, r);
-        if let Some(i) = sh_idx
-            && let Some(slot) = self.sh.needs_drop.get().and_then(|a| a.get(i))
-        {
-            slot.fetch_or(KNOWN | if r { VAL } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.set_shared_flag(sh_idx, 1 << 0, 1 << 1, r);
         r
     }
 

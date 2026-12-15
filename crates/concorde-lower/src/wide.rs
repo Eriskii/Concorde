@@ -248,11 +248,7 @@ impl Fx<'_, '_, '_> {
         let (r0, r1, r2, r3) = (w(self, s0), w(self, s1), w(self, s2), w(self, s3));
         (self.join(r0, r1), self.join(r2, r3))
     }
-}
-
-impl Fx<'_, '_, '_> {
-    /// `x as f32/f64` for a 128-bit integer: compiler-rt's `__floattisf` & co in libSystem (round to nearest, ties to
-    /// even, as `as` does).
+    /// `x as f32/f64` for a 128-bit integer via compiler-rt's `__floattisf` & co.
     pub fn wide_to_float(&mut self, x: Slot, signed: bool, f: u8) -> Slot {
         let name = match (signed, f == TY_F32) {
             (true, true) => "___floattisf",
@@ -268,8 +264,7 @@ impl Fx<'_, '_, '_> {
         d
     }
 
-    /// `x as i128/u128` for a float: Rust's saturating cast (NaN is 0, out-of-range values the nearest bound), with
-    /// `__fixdfti` & co for the values in range (they truncate toward zero).
+    /// `x as i128/u128` for a float: Rust's saturating cast using `__fixdfti` & co for in-range values.
     pub fn float_to_wide(&mut self, x: Slot, f: u8, signed: bool) -> Slot {
         let d = self.tmp(TY_I128);
         let lim = |v: f64| if f == TY_F32 { (v as f32).to_bits() as u64 } else { v.to_bits() };
@@ -278,28 +273,18 @@ impl Fx<'_, '_, '_> {
         let (hb, lb) = (self.konst(f, hi_bound), self.konst(f, lo_bound));
         let (nan, high, low, call, done) =
             (self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block());
-        let unord = self.tmp(TY_I8);
-        self.b.bin(OP_FCMP_NE, f, unord, x, x);
-        self.b.jmp_nz(unord, nan);
-        let ge = self.tmp(TY_I8);
-        self.b.bin(OP_FCMP_GE, f, ge, x, hb);
-        self.b.jmp_nz(ge, high);
-        let le = self.tmp(TY_I8);
-        self.b.bin(OP_FCMP_LE, f, le, x, lb);
-        self.b.jmp_nz(le, low);
+        for (op, rhs, dst) in [(OP_FCMP_NE, x, nan), (OP_FCMP_GE, hb, high), (OP_FCMP_LE, lb, low)] {
+            let c = self.b.cmp_new(op, f, x, rhs);
+            self.b.jmp_nz(c, dst);
+        }
         self.goto(call);
-        self.b.place(nan);
-        let z = self.konst128(0);
-        self.b.copy(TY_I128, d, z);
-        self.goto(done);
-        self.b.place(high);
-        let mx = self.konst128(if signed { i128::MAX as u128 } else { u128::MAX });
-        self.b.copy(TY_I128, d, mx);
-        self.goto(done);
-        self.b.place(low);
-        let mn = self.konst128(if signed { i128::MIN as u128 } else { 0 });
-        self.b.copy(TY_I128, d, mn);
-        self.goto(done);
+        let (mx, mn) = if signed { (i128::MAX as u128, i128::MIN as u128) } else { (u128::MAX, 0) };
+        for (blk, val) in [(nan, 0u128), (high, mx), (low, mn)] {
+            self.b.place(blk);
+            let k = self.konst128(val);
+            self.b.copy(TY_I128, d, k);
+            self.goto(done);
+        }
         self.b.place(call);
         let name = match (signed, f == TY_F32) {
             (true, true) => "___fixsfti",

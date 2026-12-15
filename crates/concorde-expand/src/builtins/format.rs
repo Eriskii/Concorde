@@ -364,10 +364,8 @@ fn flatten(ex: &Expander, call: &Call, mut pieces: Vec<Piece>, args: &mut Vec<Ar
     Ok(pieces)
 }
 
-/// The arguments `lo..hi` and builtin of a `format_args!`, `format_args_nl!` or `const_format_args!` call that is
-/// the whole expression `a..b` (through parentheses, invisible ones too, and `&`, `&mut`).
-fn inner_call(ex: &Expander, call: &Call, mut a: usize, mut b: usize) -> Option<(usize, usize, u32)> {
-    let t = &ex.toks;
+/// Strips enclosing parentheses (including invisible groups) and leading `&` / `&mut` tokens from `a..b`.
+fn unwrap_parens_and_refs(t: &Toks, mut a: usize, mut b: usize) -> (usize, usize) {
     loop {
         if b > a + 1 && t.kind[a] == kind::OPEN_PAREN && group_end(&t.view(), a, b) == b - 1 {
             (a, b) = (a + 1, b - 1);
@@ -378,9 +376,16 @@ fn inner_call(ex: &Expander, call: &Call, mut a: usize, mut b: usize) -> Option<
                 a += 1;
             }
         } else {
-            break;
+            return (a, b);
         }
     }
+}
+
+/// The arguments `lo..hi` and builtin of a `format_args!`, `format_args_nl!` or `const_format_args!` call that is
+/// the whole expression `a..b` (through parentheses, invisible ones too, and `&`, `&mut`).
+fn inner_call(ex: &Expander, call: &Call, a: usize, b: usize) -> Option<(usize, usize, u32)> {
+    let t = &ex.toks;
+    let (a, b) = unwrap_parens_and_refs(t, a, b);
     // `[::] seg (:: seg)* ! ( .. )`
     let mut i = a;
     let global = i + 1 < b && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32;
@@ -455,57 +460,26 @@ fn inline_literals(ex: &Expander, pieces: Vec<Piece>, args: &[Arg]) -> (Vec<Piec
     }
     // An inlined argument another placeholder (or a width or precision) still uses stays.
     let mut keep: Vec<bool> = inlined.iter().map(|&i| !i).collect();
-    let mut used = |a: u32| {
-        if let Some(k) = keep.get_mut(a as usize) {
+    for_all_indexes(&mut out, |a| {
+        if let Some(k) = keep.get_mut(*a as usize) {
             *k = true;
         }
-    };
-    for piece in &out {
-        if let Piece::Arg(p) = piece {
-            used(p.arg);
-            for c in [p.width, p.precision] {
-                if let Count::Arg(a) = c {
-                    used(a);
-                }
-            }
-        }
-    }
+    });
     let mut map = vec![0u32; n];
     let mut next = 0;
     for (k, m) in map.iter_mut().enumerate() {
         *m = next;
         next += keep[k] as u32;
     }
-    for piece in &mut out {
-        if let Piece::Arg(p) = piece {
-            p.arg = map[p.arg as usize];
-            for c in [&mut p.width, &mut p.precision] {
-                if let Count::Arg(a) = c {
-                    *a = map[*a as usize];
-                }
-            }
-        }
-    }
+    for_all_indexes(&mut out, |a| *a = map[*a as usize]);
     (out, keep)
 }
 
 /// The text a literal argument `a..b` is inlined as (`inline_literals`): a string literal's value, an integer
 /// literal's decimal value if it fits its suffix's type (`i32` without one), through parentheses and `&`.
-fn literal_text(ex: &Expander, mut a: usize, mut b: usize) -> Option<String> {
+fn literal_text(ex: &Expander, a: usize, b: usize) -> Option<String> {
     let t = &ex.toks;
-    loop {
-        if b > a + 1 && t.kind[a] == kind::OPEN_PAREN && group_end(&t.view(), a, b) == b - 1 {
-            (a, b) = (a + 1, b - 1);
-        } else if b > a + 1 && t.kind[a] == kind::PUNCT && t.aux[a] == b'&' as u32 && t.flags[a] & F_JOINT == 0 {
-            a += 1;
-            if a + 1 < b && t.kind[a] == kind::IDENT && t.aux[a] == concorde_lex::sym::KW_MUT && t.flags[a] & F_RAW == 0
-            {
-                a += 1;
-            }
-        } else {
-            break;
-        }
-    }
+    let (a, b) = unwrap_parens_and_refs(t, a, b);
     if b != a + 1 {
         return None;
     }

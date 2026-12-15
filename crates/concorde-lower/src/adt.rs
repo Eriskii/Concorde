@@ -68,53 +68,36 @@ impl Fx<'_, '_, '_> {
         let raw = self.ld(pl.at(toff), ir);
         let t64 = self.zext64(raw, ir);
         match *tag_encoding {
-            TagEncoding::Direct if ir == TY_I128 => {
-                // A 128-bit tag (`repr(u128)`): compared at its width.
-                let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("tagged non-ADT".into()) };
-                let res = self.tmp(TY_I64);
-                let done = self.b.new_block();
-                for (i, &d) in adt.discrs.iter().enumerate() {
-                    let next = self.b.new_block();
-                    let cd = self.konst128(d);
-                    self.b.jmp_cmp(OP_JMP_NE, TY_I128, raw, cd, next);
-                    let ci = self.konst(TY_I64, i as u64);
-                    self.b.copy(TY_I64, res, ci);
-                    self.goto(done);
-                    self.b.place(next);
-                }
-                self.enter(done);
-                Ok(res)
-            }
             TagEncoding::Direct => {
                 let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("tagged non-ADT".into()) };
                 let sz = tsize(ir) as u64 * 8;
                 let mask = if sz >= 64 { u64::MAX } else { (1u64 << sz) - 1 };
-                if adt.discrs.iter().enumerate().all(|(i, &d)| d as u64 & mask == i as u64) {
-                    return Ok(t64);
-                }
-                // Contiguous-offset non-128-bit enums (e.g. `core::cmp::Ordering`: `-1, 0, 1` -> `raw + 1`):
-                // decode in 1 wrapping add/sub with zero branches or basic blocks.
-                if ir != TY_I128 && adt.discrs.len() >= 2 {
-                    let base = adt.discrs[0] as u64 & mask;
-                    if adt.discrs.iter().enumerate().all(|(i, &d)| base.wrapping_add(i as u64) & mask == (d as u64) & mask)
-                    {
-                        let shifted = self.tmp(ir);
-                        if base == mask {
-                            let one = self.konst(ir, 1);
-                            self.b.bin(OP_ADD, ir, shifted, raw, one);
-                        } else {
-                            let bc = self.konst(ir, base);
-                            self.b.bin(OP_SUB, ir, shifted, raw, bc);
+                if ir != TY_I128 {
+                    if adt.discrs.iter().enumerate().all(|(i, &d)| d as u64 & mask == i as u64) {
+                        return Ok(t64);
+                    }
+                    // Contiguous-offset enums (e.g. `Ordering`: `-1, 0, 1` -> `raw + 1`): 1 wrapping add/sub.
+                    if adt.discrs.len() >= 2 {
+                        let base = adt.discrs[0] as u64 & mask;
+                        if adt.discrs.iter().enumerate().all(|(i, &d)| base.wrapping_add(i as u64) & mask == d as u64 & mask) {
+                            let shifted = if base == mask {
+                                let one = self.konst(ir, 1);
+                                self.b.bin_new(OP_ADD, ir, raw, one)
+                            } else {
+                                let bc = self.konst(ir, base);
+                                self.b.bin_new(OP_SUB, ir, raw, bc)
+                            };
+                            return Ok(self.zext64(shifted, ir));
                         }
-                        return Ok(self.zext64(shifted, ir));
                     }
                 }
+                let (cmp_ty, lhs) = if ir == TY_I128 { (TY_I128, raw) } else { (TY_I64, t64) };
                 let res = self.tmp(TY_I64);
                 let done = self.b.new_block();
                 for (i, &d) in adt.discrs.iter().enumerate() {
                     let next = self.b.new_block();
-                    let cd = self.konst(TY_I64, d as u64 & mask);
-                    self.b.jmp_cmp(OP_JMP_NE, TY_I64, t64, cd, next);
+                    let cd = if ir == TY_I128 { self.konst128(d) } else { self.konst(TY_I64, d as u64 & mask) };
+                    self.b.jmp_cmp(OP_JMP_NE, cmp_ty, lhs, cd, next);
                     let ci = self.konst(TY_I64, i as u64);
                     self.b.copy(TY_I64, res, ci);
                     self.goto(done);
@@ -124,62 +107,37 @@ impl Fx<'_, '_, '_> {
                 Ok(res)
             }
             TagEncoding::Niche { untagged_variant, niche_variants: (lo, hi), niche_start } => {
-                // At the tag's width: a 128-bit niche (`Option<NonZero<u128>>`) compared on its low 64 bits took
-                // `1 << 64` for `None` (and made `u128::ilog2` panic there).
                 let wide = ir == TY_I128;
                 let nstart = if wide { self.konst128(niche_start) } else { self.konst(ir, niche_start as u64) };
                 if !wide {
-                    // Branchless 0-block decode for all `<= 64`-bit niches (`Option<&T>`, `Option<NonNull<T>>`,
-                    // `Option<Box<T>>`, `Option<NonZero<T>>`, `Result<NonNull<T>, E>`): collapses with `fuse_icmp_jmp`
-                    // into a single `cbz`/`cbnz` on `if let Some(...)` / `while let Some(...)`.
-                    if lo == hi {
-                        if lo == 0 && untagged_variant == 1 {
-                            let c = self.b.cmp_new(OP_ICMP_NE, ir, raw, nstart);
-                            return Ok(self.zext64(c, TY_I8));
-                        }
-                        if lo == 1 && untagged_variant == 0 {
-                            let c = self.b.cmp_new(OP_ICMP_EQ, ir, raw, nstart);
-                            return Ok(self.zext64(c, TY_I8));
-                        }
-                        let eq = self.b.cmp_new(OP_ICMP_EQ, ir, raw, nstart);
-                        let eq64 = self.zext64(eq, TY_I8);
-                        let mask = self.tmp(TY_I64);
-                        self.b.op(OP_NEG, TY_I64, 0, mask, eq64, 0);
-                        let diff = self.konst(TY_I64, (lo ^ untagged_variant) as u64);
-                        let masked = self.tmp(TY_I64);
-                        self.b.bin(OP_AND, TY_I64, masked, diff, mask);
-                        let u = self.konst(TY_I64, untagged_variant as u64);
-                        let res = self.tmp(TY_I64);
-                        self.b.bin(OP_XOR, TY_I64, res, u, masked);
-                        return Ok(res);
+                    // Branchless decode for `<= 64`-bit niches (folds into `cbz`/`cbnz` via `fuse_icmp_jmp`).
+                    if lo == hi && ((lo == 0 && untagged_variant == 1) || (lo == 1 && untagged_variant == 0)) {
+                        let c = self.b.cmp_new(if lo == 0 { OP_ICMP_NE } else { OP_ICMP_EQ }, ir, raw, nstart);
+                        return Ok(self.zext64(c, TY_I8));
                     }
-                    let rel = self.tmp(ir);
-                    self.b.bin(OP_SUB, ir, rel, raw, nstart);
-                    let rel64 = self.zext64(rel, ir);
-                    let span = self.konst(TY_I64, (hi - lo) as u64);
-                    let in_niche = self.b.cmp_new(OP_ICMP_ULE, TY_I64, rel64, span);
+                    let u = self.konst(TY_I64, untagged_variant as u64);
+                    let (in_niche, diff) = if lo == hi {
+                        (self.b.cmp_new(OP_ICMP_EQ, ir, raw, nstart), self.konst(TY_I64, (lo ^ untagged_variant) as u64))
+                    } else {
+                        let rel = self.b.bin_new(OP_SUB, ir, raw, nstart);
+                        let rel64 = self.zext64(rel, ir);
+                        let span = self.konst(TY_I64, (hi - lo) as u64);
+                        let hit = self.b.cmp_new(OP_ICMP_ULE, TY_I64, rel64, span);
+                        let niche_v = if lo == 0 {
+                            rel64
+                        } else {
+                            let lo_c = self.konst(TY_I64, lo as u64);
+                            self.b.bin_new(OP_ADD, TY_I64, rel64, lo_c)
+                        };
+                        (hit, self.b.bin_new(OP_XOR, TY_I64, niche_v, u))
+                    };
                     let in64 = self.zext64(in_niche, TY_I8);
                     let mask = self.tmp(TY_I64);
                     self.b.op(OP_NEG, TY_I64, 0, mask, in64, 0);
-                    let niche_v = if lo == 0 {
-                        rel64
-                    } else {
-                        let lo_c = self.konst(TY_I64, lo as u64);
-                        let nv = self.tmp(TY_I64);
-                        self.b.bin(OP_ADD, TY_I64, nv, rel64, lo_c);
-                        nv
-                    };
-                    let u = self.konst(TY_I64, untagged_variant as u64);
-                    let diff = self.tmp(TY_I64);
-                    self.b.bin(OP_XOR, TY_I64, diff, niche_v, u);
-                    let masked = self.tmp(TY_I64);
-                    self.b.bin(OP_AND, TY_I64, masked, diff, mask);
-                    let res = self.tmp(TY_I64);
-                    self.b.bin(OP_XOR, TY_I64, res, u, masked);
-                    return Ok(res);
+                    let masked = self.b.bin_new(OP_AND, TY_I64, diff, mask);
+                    return Ok(self.b.bin_new(OP_XOR, TY_I64, u, masked));
                 }
-                let rel = self.tmp(ir);
-                self.b.bin(OP_SUB, ir, rel, raw, nstart);
+                let rel = self.b.bin_new(OP_SUB, ir, raw, nstart);
                 let rel64 = self.zext64(rel, ir);
                 let span = self.konst128((hi - lo) as u128);
                 let res = self.tmp(TY_I64);
@@ -216,30 +174,19 @@ impl Fx<'_, '_, '_> {
         let Variants::Multiple { tag, tag_encoding, .. } = &tl.l.variants else { return Ok(()) };
         let toff = self.tag_off(&tl)?;
         let ir = Self::tag_ir(*tag);
-        let val = match *tag_encoding {
+        let val: u128 = match *tag_encoding {
             TagEncoding::Direct => {
                 let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("tagged non-ADT".into()) };
-                if ir == TY_I128 {
-                    let c = self.konst128(adt.discrs[vi]);
-                    self.st(pl.at(toff), ir, c);
-                    return Ok(());
-                }
-                adt.discrs[vi] as u64
+                adt.discrs[vi]
             }
             TagEncoding::Niche { untagged_variant, niche_variants: (lo, _), niche_start } => {
                 if vi == untagged_variant {
                     return Ok(());
                 }
-                let v = niche_start.wrapping_add((vi - lo) as u128);
-                if ir == TY_I128 {
-                    let c = self.konst128(v);
-                    self.st(pl.at(toff), ir, c);
-                    return Ok(());
-                }
-                v as u64
+                niche_start.wrapping_add((vi - lo) as u128)
             }
         };
-        let c = self.konst(ir, val);
+        let c = if ir == TY_I128 { self.konst128(val) } else { self.konst(ir, val as u64) };
         self.st(pl.at(toff), ir, c);
         Ok(())
     }

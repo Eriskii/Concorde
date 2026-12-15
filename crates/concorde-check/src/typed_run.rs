@@ -120,23 +120,6 @@ impl Shared {
         self.by_def.insert(tb.def, tb.clone());
         self.ordered.push(tb);
     }
-
-    /// From results in body order (the GPU check's), moved into their `Arc`s on `threads` threads.
-    pub fn of(mut typed: Vec<TypedBody>, threads: usize) -> Shared {
-        let per = typed.len().div_ceil(threads.max(1)).max(1);
-        let arcs: Vec<Arc<TypedBody>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = typed
-                .chunks_mut(per)
-                .map(|c| sc.spawn(move || c.iter_mut().map(|tb| Arc::new(std::mem::take(tb))).collect::<Vec<_>>()))
-                .collect();
-            hs.into_iter().flat_map(|h| h.join().expect("arc thread")).collect()
-        });
-        let mut s = Shared::with_capacity(arcs.len());
-        for tb in arcs {
-            s.add(tb);
-        }
-        s
-    }
 }
 
 /// The bodies being checked, for the threads that read and then empty them chunk by chunk.
@@ -714,6 +697,51 @@ pub fn run_typed_shared<'w>(
             &check_ns,
         );
         let (graves, scratch_graves, gpu_graves) = (&graves, &scratch_graves, &gpu_graves);
+        fn switch_env<'u, 'a>(
+            w: &'u World,
+            later: Option<&'u EnvLater>,
+            graves: &Mutex<Vec<concorde_ty::solve_cpu::Owned>>,
+            on: &mut (&'u Tcx, Option<concorde_ty::solve_cpu::EnvTable<'u>>),
+            solver: &mut Option<Solver<'a>>,
+            scratch: &mut Option<ChkScratch>,
+        ) -> Option<&'u Tcx>
+        where
+            'u: 'a,
+        {
+            if on.1.is_some() {
+                return None;
+            }
+            let Some(Some((t, table))) = later.and_then(|l| l.get()) else { return None };
+            let s = Solver::with_envs(w, t.clone(), table.view());
+            // (The solver it replaces is freed after the check, not here: `graves`.)
+            if let Some(old) = solver.replace(s) {
+                graves.lock().unwrap().push(old.into_owned());
+            }
+            if let Some(sc) = scratch.as_mut() {
+                sc.infer_ty0.clear();
+            }
+            *on = (t, Some(table.view()));
+            Some(t)
+        }
+        fn finish_worker(
+            solver: Option<Solver<'_>>,
+            scratch: Option<ChkScratch>,
+            graves: &Mutex<Vec<concorde_ty::solve_cpu::Owned>>,
+            scratch_graves: &Mutex<Vec<ChkScratch>>,
+            left: &AtomicUsize,
+            check_ns: &AtomicU64,
+            t0: Instant,
+        ) {
+            if let Some(s) = solver {
+                graves.lock().unwrap().push(s.into_owned());
+            }
+            if let Some(sc) = scratch {
+                scratch_graves.lock().unwrap().push(sc);
+            }
+            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
         let worker = |w_idx: usize| {
             if w_idx < threads {
                 // Only `heavy_workers` (`<= threads / 2`) drain LPT `heavy` chunks first; the rest immediately sweep
@@ -748,21 +776,11 @@ pub fn run_typed_shared<'w>(
                     let Some(c) = next_c else {
                         break;
                     };
-                    if on.1.is_none()
-                        && let Some(Some((t, table))) = later.and_then(|l| l.get())
-                    {
+                    if on.1.is_none() {
                         let ts = Instant::now();
-                        let _span = concorde_cpu::trace::span("check: a solver with the env table");
-                        let s = Solver::with_envs(w, t.clone(), table.view());
-                        // (The solver it replaces is freed after the check, not here: `graves`.)
-                        if let Some(old) = solver.replace(s) {
-                            graves.lock().unwrap().push(old.into_owned());
+                        if switch_env(w, later, graves, &mut on, &mut solver, &mut scratch).is_some() {
+                            *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                         }
-                        if let Some(sc) = scratch.as_mut() {
-                            sc.infer_ty0.clear();
-                        }
-                        on = (t, Some(table.view()));
-                        *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     }
                     let span = concorde_cpu::trace::span("check chunk");
                     let r = ranges[c].clone();
@@ -789,20 +807,8 @@ pub fn run_typed_shared<'w>(
                     // The chunk, and those after it already checked, if it is the next to import.
                     icx.run();
                 }
-                if let Some(s) = solver.take() {
-                    graves.lock().unwrap().push(s.into_owned());
-                }
-                if let Some(sc) = scratch.take() {
-                    scratch_graves.lock().unwrap().push(sc);
-                }
-                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
+                finish_worker(solver, scratch, graves, scratch_graves, left, check_ns, t0);
                 drop(span);
-                // The chunks still to finish.
-                while let Some(j) = fin.pop_wait() {
-                    fin.run(j);
-                }
             } else {
                 let span = concorde_cpu::trace::span("check gpu feeder");
                 let mut solver: Option<Solver> = None;
@@ -831,19 +837,9 @@ pub fn run_typed_shared<'w>(
                     if claimed.is_empty() {
                         break;
                     }
-                    if on.1.is_none()
-                        && let Some(Some((t, table))) = later.and_then(|l| l.get())
-                    {
-                        let s = Solver::with_envs(w, t.clone(), table.view());
-                        if let Some(old) = solver.replace(s) {
-                            graves.lock().unwrap().push(old.into_owned());
-                        }
-                        if let Some(sc) = scratch.as_mut() {
-                            sc.infer_ty0.clear();
-                        }
+                    if let Some(t) = switch_env(w, later, graves, &mut on, &mut solver, &mut scratch) {
                         let old_gpu = std::mem::replace(&mut gpu_tcx, co_check::GpuTcx::new(t));
                         gpu_graves.lock().unwrap().push(old_gpu);
-                        on = (t, Some(table.view()));
                     }
                     // SAFETY: every chunk `c` in `claimed` was exclusively claimed via `states[c]` CAS; no other
                     // thread reads or writes its bodies until its results are placed in `slots` below.
@@ -874,20 +870,13 @@ pub fn run_typed_shared<'w>(
                     }
                     icx.run();
                 }
-                if let Some(s) = solver.take() {
-                    graves.lock().unwrap().push(s.into_owned());
-                }
-                if let Some(sc) = scratch.take() {
-                    scratch_graves.lock().unwrap().push(sc);
-                }
                 gpu_graves.lock().unwrap().push(gpu_tcx);
-                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    check_ns.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
+                finish_worker(solver, scratch, graves, scratch_graves, left, check_ns, t0);
                 drop(span);
-                while let Some(j) = fin.pop_wait() {
-                    fin.run(j);
-                }
+            }
+            // The chunks still to finish.
+            while let Some(j) = fin.pop_wait() {
+                fin.run(j);
             }
         };
         CheckPool::global().run(n_workers, &worker, || {
@@ -1078,105 +1067,49 @@ mod tests {
         use super::{EnvLater, run_typed_beside};
         use crate::ast::{Body, k, lit};
         use crate::exec::Verdict;
-        use crate::facts::Facts;
+        use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, impl_rec, push};
         use concorde_resolve::consts::dk;
-        use concorde_ty::consts::{NONE, pk, tf, tk, ty};
-        use concorde_ty::interner::TyView;
-        use concorde_ty::solve_cpu::consts::LANG;
-        use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, LangDefs, Pred};
-        use concorde_ty::solve_cpu::{Tcx, World, simp_of};
+        use concorde_ty::consts::{NONE, pk, tk, ty};
+        use concorde_ty::solve_cpu::simp_of;
+        use concorde_ty::solve_cpu::world::Pred;
 
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        let mut base = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
+        let mut base = base_tcx();
         let u8_ty = ty::UINT0;
         let args_u8 = base.intern_list(&[u8_ty]);
         let self_param = base.mk(tk::PARAM, 0, 0);
         let ref_self = base.mk(tk::REF, self_param, 0);
         let args_ref_self = base.intern_list(&[ref_self]);
-        let fn_list = base.intern_list(&[0, u8_ty]);
-        let fn_ty = base.mk(tk::FN_PTR, fn_list, 0);
+        let fn_ty = fn_sig(&mut base, &[], u8_ty);
         base.freeze();
 
-        let n_defs = 5usize;
         let u8_simp = simp_of(&base, u8_ty);
-        let mut tseg = vec![[0, NONE, 0]; n_defs];
-        tseg[2] = [0, NONE, 1];
-        let mut pred_first = vec![0u32; n_defs];
-        let mut pred_count = vec![0u32; n_defs];
-        pred_first[2] = 0;
-        pred_count[2] = 1;
-        pred_first[4] = 1;
-        pred_count[4] = 1;
-        let mut ty_of = vec![0u32; n_defs];
-        ty_of[4] = fn_ty;
-        let w = World {
-            defs: vec![
-                DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 2, node: 0 },
-                DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 },
-                DefInfo { kind: dk::FN, parent: 0, name: 3, node: 0 },
-            ],
-            gen_total: vec![0, 1, 1, 0, 0],
-            gen_own: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            ty_of,
-            pred_first,
-            pred_count,
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
-            ],
-            impls: vec![ImplRec {
-                def: 3,
-                trait_def: 2,
-                self_ty: u8_ty,
-                flags: 0,
-                simp: u8_simp,
-                tref: args_u8,
-                node: 0,
-                reservation: false,
-            }],
-            impl_trait: vec![NONE, NONE, NONE, 2, NONE],
-            tent: vec![[2, u8_simp, 0]],
-            tseg,
-            spec_parent: vec![NONE],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        let mut f = Facts {
-            syms: vec!["m".into(), "SupTr".into(), "MyTr".into(), "f".into()],
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
-        f.parents[4] = 0;
+        let mut w = empty_world(5);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 1),
+            def(dk::TRAIT, 0, 2),
+            def(dk::IMPL, 0, 0),
+            def(dk::FN, 0, 3),
+        ];
+        w.gen_total = vec![0, 1, 1, 0, 0];
+        w.ty_of[4] = fn_ty;
+        w.pred_first[2] = 0;
+        w.pred_count[2] = 1;
+        w.pred_first[4] = 1;
+        w.pred_count[4] = 1;
+        w.preds = vec![
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
+        ];
+        w.impls.push(impl_rec(3, 2, u8_ty, u8_simp, args_u8));
+        w.impl_trait[3] = 2;
+        w.tent = vec![[2, u8_simp, 0]];
+        w.tseg[2] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["m".into(), "SupTr".into(), "MyTr".into(), "f".into()];
 
         let mut b = Body { def: 4, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
         let fn_n = push(&mut b, k::FN, 0, 3, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         close(&mut b, params_n);

@@ -35,30 +35,22 @@ struct Entry {
     size: isize,
 }
 
-fn push_spaces(dst: &mut String, n: isize) {
-    if n <= 0 {
-        return;
-    }
-    const SPACES: &str = "                                ";
-    let mut rem = n as usize;
+fn push_repeat(dst: &mut String, pat: &str, mut rem: usize) {
     while rem > 0 {
-        let take = rem.min(SPACES.len());
-        dst.push_str(&SPACES[..take]);
+        let take = rem.min(pat.len());
+        dst.push_str(&pat[..take]);
         rem -= take;
     }
 }
 
+fn push_spaces(dst: &mut String, n: isize) {
+    if n > 0 {
+        push_repeat(dst, "                                ", n as usize);
+    }
+}
+
 fn push_hashes(dst: &mut String, hashes: u8) {
-    if hashes == 0 {
-        return;
-    }
-    const HASHES: &str = "################";
-    let mut rem = hashes as usize;
-    while rem > 0 {
-        let take = rem.min(HASHES.len());
-        dst.push_str(&HASHES[..take]);
-        rem -= take;
-    }
+    push_repeat(dst, "################", hashes as usize);
 }
 
 /// Estimates the rendered byte length of `ts` (`ts.len() * 6` plus nested groups up to depth 4) to pre-size `out`.
@@ -167,15 +159,22 @@ impl Printer {
         self.right_total += blank;
     }
 
-    fn word_str(&mut self, s: &str) {
+    fn word_buf(&mut self, tok: Option<&Tok>, s: &str) {
         if self.scan.is_empty() {
             push_spaces(&mut self.out, self.pending);
             self.pending = 0;
-            self.out.push_str(s);
-            self.space -= s.len() as isize;
+            let before = self.out.len();
+            match tok {
+                Some(t) => write_tok(&mut self.out, t),
+                None => self.out.push_str(s),
+            }
+            self.space -= (self.out.len() - before) as isize;
         } else {
             let lo = self.words.len();
-            self.words.push_str(s);
+            match tok {
+                Some(t) => write_tok(&mut self.words, t),
+                None => self.words.push_str(s),
+            }
             let hi = self.words.len();
             let n = (hi - lo) as isize;
             self.push(Token::Str(lo as u32, hi as u32), n);
@@ -184,22 +183,12 @@ impl Printer {
         }
     }
 
+    fn word_str(&mut self, s: &str) {
+        self.word_buf(None, s);
+    }
+
     fn word_tok(&mut self, tok: &Tok) {
-        if self.scan.is_empty() {
-            push_spaces(&mut self.out, self.pending);
-            self.pending = 0;
-            let before = self.out.len();
-            write_tok(&mut self.out, tok);
-            self.space -= (self.out.len() - before) as isize;
-        } else {
-            let lo = self.words.len();
-            write_tok(&mut self.words, tok);
-            let hi = self.words.len();
-            let n = (hi - lo) as isize;
-            self.push(Token::Str(lo as u32, hi as u32), n);
-            self.right_total += n;
-            self.check_stream();
-        }
+        self.word_buf(Some(tok), "");
     }
 
     fn check_stream(&mut self) {
@@ -341,58 +330,11 @@ impl Printer {
 fn is_reserved(s: &str) -> bool {
     matches!(
         s,
-        "_" | "as"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-            | "abstract"
-            | "become"
-            | "box"
-            | "do"
-            | "final"
-            | "macro"
-            | "override"
-            | "priv"
-            | "typeof"
-            | "unsized"
-            | "virtual"
-            | "yield"
-            | "async"
-            | "await"
-            | "dyn"
-            | "try"
-            | "$crate"
+        "_" | "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false" | "fn" | "for"
+            | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return"
+            | "self" | "Self" | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use" | "where"
+            | "while" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv" | "typeof"
+            | "unsized" | "virtual" | "yield" | "async" | "await" | "dyn" | "try" | "$crate"
     )
 }
 
@@ -406,85 +348,41 @@ fn op_is(t: &Tree, c: u8) -> bool {
 
 /// rustc's `space_between`: whether two adjacent trees are printed with a space (when the first is `Alone`).
 fn space_between(a: &Tree, b: &Tree) -> bool {
-    if let Tree::Token(Tok::Doc { block: false, .. }, _, _) = a {
-        return false;
-    }
-    if op_is(a, b'.') && !is_punct(b) {
-        return false;
-    }
-    if op_is(a, b'$') {
-        if let Tree::Token(Tok::Ident { .. }, _, _) = b {
-            return false;
-        }
-    }
-    if (op_is(b, b',') || op_is(b, b';') || op_is(b, b'.')) && !is_punct(a) {
-        return false;
-    }
-    if let (Tree::Token(Tok::Ident { sym, raw }, _, _), Tree::Group { delim: PAREN, .. }) = (a, b) {
-        if !is_reserved(sym) || matches!(sym.as_str(), "fn" | "Self" | "pub") || *raw {
-            return false;
-        }
-    }
-    // IDENT + `!`: `println!()`, but `if !x` keeps its space.
-    if let Tree::Token(Tok::Ident { sym, raw }, _, _) = a {
-        if op_is(b, b'!') && (!is_reserved(sym) || *raw) {
-            return false;
-        }
-    }
-    if op_is(a, b'#') {
-        if let Tree::Group { delim: BRACKET, .. } = b {
-            return false;
-        }
-    }
-    true
+    !matches!(a, Tree::Token(Tok::Doc { block: false, .. }, _, _))
+        && !(op_is(a, b'.') && !is_punct(b))
+        && !(op_is(a, b'$') && matches!(b, Tree::Token(Tok::Ident { .. }, _, _)))
+        && !((op_is(b, b',') || op_is(b, b';') || op_is(b, b'.')) && !is_punct(a))
+        && !matches!(
+            (a, b),
+            (Tree::Token(Tok::Ident { sym, raw }, _, _), Tree::Group { delim: PAREN, .. })
+                if *raw || !is_reserved(sym) || matches!(sym.as_str(), "fn" | "Self" | "pub")
+        )
+        && !matches!(a, Tree::Token(Tok::Ident { sym, raw }, _, _) if op_is(b, b'!') && (*raw || !is_reserved(sym)))
+        && !(op_is(a, b'#') && matches!(b, Tree::Group { delim: BRACKET, .. }))
 }
 
 /// Appends a literal's source spelling directly into `dst` without intermediate allocations.
 fn write_lit(dst: &mut String, kind: u8, hashes: u8, sym: &str, suffix: Option<&str>) {
     match kind {
-        lit::BYTE => {
-            dst.push_str("b'");
+        lit::BYTE | lit::CHAR | lit::STR | lit::BYTE_STR | lit::C_STR => {
+            let (pre, q) = match kind {
+                lit::BYTE => ("b'", '\''),
+                lit::CHAR => ("'", '\''),
+                lit::STR => ("\"", '"'),
+                lit::BYTE_STR => ("b\"", '"'),
+                _ => ("c\"", '"'),
+            };
+            dst.push_str(pre);
             dst.push_str(sym);
-            dst.push('\'');
+            dst.push(q);
         }
-        lit::CHAR => {
-            dst.push('\'');
-            dst.push_str(sym);
-            dst.push('\'');
-        }
-        lit::STR => {
-            dst.push('"');
-            dst.push_str(sym);
-            dst.push('"');
-        }
-        lit::STR_RAW => {
-            dst.push('r');
-            push_hashes(dst, hashes);
-            dst.push('"');
-            dst.push_str(sym);
-            dst.push('"');
-            push_hashes(dst, hashes);
-        }
-        lit::BYTE_STR => {
-            dst.push_str("b\"");
-            dst.push_str(sym);
-            dst.push('"');
-        }
-        lit::BYTE_STR_RAW => {
-            dst.push_str("br");
-            push_hashes(dst, hashes);
-            dst.push('"');
-            dst.push_str(sym);
-            dst.push('"');
-            push_hashes(dst, hashes);
-        }
-        lit::C_STR => {
-            dst.push_str("c\"");
-            dst.push_str(sym);
-            dst.push('"');
-        }
-        lit::C_STR_RAW => {
-            dst.push_str("cr");
+        lit::STR_RAW | lit::BYTE_STR_RAW | lit::C_STR_RAW => {
+            let pre = match kind {
+                lit::STR_RAW => "r",
+                lit::BYTE_STR_RAW => "br",
+                _ => "cr",
+            };
+            dst.push_str(pre);
             push_hashes(dst, hashes);
             dst.push('"');
             dst.push_str(sym);
@@ -508,34 +406,22 @@ fn write_tok(dst: &mut String, t: &Tok) {
             dst.push_str(sym);
         }
         Tok::Lifetime { name, raw } => {
-            dst.push('\'');
-            if *raw {
-                dst.push_str("r#");
-            }
+            dst.push_str(if *raw { "'r#" } else { "'" });
             dst.push_str(name);
         }
         Tok::Lit { kind, hashes, sym, suffix } => write_lit(dst, *kind, *hashes, sym, suffix.as_deref()),
         Tok::Op(s) => dst.push_str(s.as_str()),
-        Tok::Doc { inner, block, text } => match (*block, *inner) {
-            (false, false) => {
-                dst.push_str("///");
-                dst.push_str(text);
-            }
-            (false, true) => {
-                dst.push_str("//!");
-                dst.push_str(text);
-            }
-            (true, false) => {
-                dst.push_str("/**");
-                dst.push_str(text);
-                dst.push_str("*/");
-            }
-            (true, true) => {
-                dst.push_str("/*!");
-                dst.push_str(text);
-                dst.push_str("*/");
-            }
-        },
+        Tok::Doc { inner, block, text } => {
+            let (pre, suf) = match (*block, *inner) {
+                (false, false) => ("///", ""),
+                (false, true) => ("//!", ""),
+                (true, false) => ("/**", "*/"),
+                (true, true) => ("/*!", "*/"),
+            };
+            dst.push_str(pre);
+            dst.push_str(text);
+            dst.push_str(suf);
+        }
     }
 }
 

@@ -46,9 +46,13 @@ pub(crate) fn module_hash(m: &concorde_codegen::ir::ModuleBuf) -> u64 {
     column(&parts)
 }
 
-/// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed
-/// param envs and the typed results, to check that a change to the scheduling of the env table or the check leaves
-/// them byte-identical.
+fn tcx_hashes(tcx: &concorde_ty::solve_cpu::Tcx) -> (u64, u64) {
+    let (mut s_ents, mut s_pool) = (DefaultHasher::new(), DefaultHasher::new());
+    tcx.hash_tables(&mut s_ents, &mut s_pool);
+    (s_ents.finish(), s_pool.finish())
+}
+
+/// `CONCORDE_BODY_HASH=1`: hashes of interner, installed param envs, and typed results.
 pub(crate) fn fingerprint<'a>(
     at: &str,
     tcx: &concorde_ty::solve_cpu::Tcx,
@@ -58,9 +62,7 @@ pub(crate) fn fingerprint<'a>(
     if !body_hash() {
         return;
     }
-    let (mut s_ents, mut s_pool) = (DefaultHasher::new(), DefaultHasher::new());
-    tcx.hash_tables(&mut s_ents, &mut s_pool);
-    let (ents, pool) = (s_ents.finish(), s_pool.finish());
+    let (ents, pool) = tcx_hashes(tcx);
     let mut env_of: Vec<(u32, u32)> = w.env_of.iter().map(|(&k, &v)| (k, v)).collect();
     env_of.sort_unstable();
     let mut s_envs = DefaultHasher::new();
@@ -71,14 +73,13 @@ pub(crate) fn fingerprint<'a>(
         n += 1;
         hash_typed(tb, &mut s);
     }
-    let res = s.finish();
     solver_overflows(at);
     eprintln!(
-        "[hash] {at}: types {} {ents:016x} pool {} {pool:016x} envs {} {envs:016x} typed {} {res:016x}",
+        "[hash] {at}: types {} {ents:016x} pool {} {pool:016x} envs {} {envs:016x} typed {n} {:016x}",
         tcx.n_ents(),
         tcx.pool_len(),
         w.envs.len(),
-        n
+        s.finish()
     );
 }
 
@@ -123,9 +124,7 @@ fn results_hash(
     dst: &concorde_ty::solve_cpu::Tcx,
 ) -> u64 {
     let mut s = DefaultHasher::new();
-    let (mut s_ents, mut s_pool) = (DefaultHasher::new(), DefaultHasher::new());
-    dst.hash_tables(&mut s_ents, &mut s_pool);
-    (s_ents.finish(), s_pool.finish()).hash(&mut s);
+    tcx_hashes(dst).hash(&mut s);
     for tb in &sh.ordered {
         hash_typed(tb, &mut s);
         hash_sorted(tb.padj.iter(), &mut s);
@@ -279,43 +278,25 @@ pub(crate) fn lower_repeat(
     lo: &concorde_lower::Opts,
 ) {
     let Some((n, counts)) = repeat_spec("CONCORDE_LOWER_REPEAT", lo.shards) else { return };
-    let (mut walls, mut cpus) = (vec![], vec![]);
-    let mut seen: Vec<u64> = vec![];
+    let (mut walls, mut cpus, mut seen) = (vec![], vec![], vec![]);
     for (i, shards) in counts.iter().flat_map(|&s| std::iter::repeat_n(s, n)).enumerate() {
         let e = concorde_lower::Env {
-            facts: env.facts,
-            sworld: env.sworld,
-            dump: env.dump,
             tcx: env.tcx.clone(),
-            user_krate: env.user_krate,
             user_file: env.user_file.clone(),
             libs: env.libs.clone(),
-            panic_abort: env.panic_abort,
-            overflow_checks: env.overflow_checks,
-            ctx: env.ctx,
             adts: env.adts.clone(),
             prior: None,
             ahead: None,
+            ..*env
         };
         let Ok(m) = ModuleBuf::new(ctx, LOWER_CAPS) else { return };
-        let o = concorde_lower::Opts {
-            roots: lo.roots.clone(),
-            keep_going: lo.keep_going,
-            shards,
-            threads: lo.threads,
-            import_check: lo.import_check,
-            keep: false,
-            opt_mode: lo.opt_mode,
-        };
-        let c0 = cpu_ms();
-        let t0 = Instant::now();
-        let r = concorde_lower::lower_all(e, sess.share(), prov, m, &o);
-        let wall = t0.elapsed().as_secs_f64() * 1e3;
-        let cpu = cpu_ms() - c0;
-        let Ok((m, ls)) = r else {
+        let o = concorde_lower::Opts { roots: lo.roots.clone(), shards, keep: false, ..*lo };
+        let (c0, t0) = (cpu_ms(), Instant::now());
+        let Ok((m, ls)) = concorde_lower::lower_all(e, sess.share(), prov, m, &o) else {
             eprintln!("[lower repeat] run {i} failed");
             return;
         };
+        let (wall, cpu) = (ms(t0), cpu_ms() - c0);
         let shard = ls.stages.iter().find(|x| x.0.contains("shards")).map_or(0.0, |x| x.1);
         let hash = module_hash(&m);
         let new = !seen.contains(&hash);
@@ -323,8 +304,7 @@ pub(crate) fn lower_repeat(
             seen.push(hash);
         }
         eprintln!(
-            "[lower repeat] run {i} ({shards} shards): {wall:.2} ms (shards {shard:.2}), cpu {cpu:.1} ms, {} ops, hash \
-             {hash:016x}{}",
+            "[lower repeat] run {i} ({shards} shards): {wall:.2} ms (shards {shard:.2}), cpu {cpu:.1} ms, {} ops, hash {hash:016x}{}",
             m.n_ops,
             if new && seen.len() > 1 { " DIFFERENT" } else { "" }
         );
@@ -336,8 +316,7 @@ pub(crate) fn lower_repeat(
     if !walls.is_empty() {
         let ((w0, wm, _), (c0, cm, _)) = (spread(&mut walls), spread(&mut cpus));
         eprintln!(
-            "[lower repeat] wall min {w0:.2} median {wm:.2} ms, cpu min {c0:.1} median {cm:.1} ms, {} runs, {} distinct \
-             hashes",
+            "[lower repeat] wall min {w0:.2} median {wm:.2} ms, cpu min {c0:.1} median {cm:.1} ms, {} runs, {} distinct hashes",
             walls.len(),
             seen.len()
         );

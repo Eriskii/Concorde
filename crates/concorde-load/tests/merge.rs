@@ -9,10 +9,5 @@ use support::{assert_equals_one_shot, load};
 
 #[test]
 fn eager_columns_equal_one_shot_lex_and_parse() {
-    assert_equals_one_shot(&load(0, |o| o.lazy = false));
-}
-
-#[test]
-fn lazy_columns_equal_one_shot_lex_and_parse() {
-    assert_equals_one_shot(&load(0, |o| o.lazy = true));
+    assert_equals_one_shot(&load(0, |_| {}));
 }

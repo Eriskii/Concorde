@@ -243,31 +243,13 @@ its field (at most 4,099 iterations, the twin too). `Backend::compile` computes 
 unwind records, the longest thread per stage) and fails, naming the limit, above `TARGET_MS` instead of submitting. It
 checks the load class only; in the conservative class its throughput side would be 4x: not checked.
 
-### concorde-expand (GPU expander: opt-in, gated)
+### concorde-check (GPU-first data-parallel kernels)
 
-| kernel | loops and bounds | worst |
-| --- | --- | --- |
-| `exp_match` | jobs per thread `ceil(n / 2048)`, arms, the match loop (`L + 1,024`), closures of up to 2,048 pops per step, recognizers to the end of the arguments; **no fuel** | unbounded (one job of 32 tokens: 540 ms) |
-| `exp_plan` | `PLAN_FUEL` = 2^24 per job, its inner loops uncounted | over 3.9 s per job |
-| `exp_write` | at most 64 words per thread | n x 1,024 threads: 12 ms at 40k jobs |
-
-Fixes: a `GpuFuel` per thread (cap 2^16, 4,096 free, pool 2^25) charged by every loop, a job that runs out falls back to
-the CPU (as any job without `PS_OK` does); `PLAN_FUEL` down to 2^14 with its inner loops charged.
-
-### concorde-check (GPU-first data-parallel kernels: off the default path)
-
-The old unbounded host-roundtrip lockstep and resident-drain kernels were deleted. The surviving data-parallel kernels
-(`gpu::punify` and `gpu2::{intern, probe}`, `tests/gpu2.rs`, `docs/GPU-FIRST.md`) charge every loop step of every thread
-to one `GpuFuel` with no free steps, from a pool per command buffer, and check each buffer's worst case in the
-conservative class before commit (at most 45 ms, else the twin runs instead):
+The old unbounded host-roundtrip lockstep, resident-drain, and standalone `gpu2::{intern, probe}` prototypes were deleted. The live data-parallel kernels (`gpu::punify` + `gpu2::co_check`, `docs/GPU-FIRST.md`) charge every loop step of every thread to bounded `GpuFuel` from a pool per command buffer, and check each buffer's worst case in the conservative class before commit (at most 45 ms, else the twin runs instead):
 
 | kernel | loops and bounds | worst case |
 | --- | --- | --- |
 | `chk_punify` (parallel unification) | bounded union-find & composite pair pass; order-dependent bodies marked for exact redo | checked per batch; std hello 0.60 ms |
-| `g2i_base`, `g2i_resolve`, `g2i_insert`, `g2i_emit` (bulk interning) | hash, probe and compare loops, cap `intern_metal::CAP` = 128 steps a thread (std: at most 11 probe and compare steps plus 10 words), probes at most 64, words at most 64; pool twice an over-estimate from the input (std: 9.3M of 23.8M taken) | checked: caps of every dispatch in a row (2 + 2 x levels) at 500 ns, the pool derated 4x, two scans in the load class; std hello 28.7 ms |
-| `g2i_fill`, `g2i_canon`, `g2i_mark`, `g2i_ids` | none | in the above |
-| `g2i_plan` (one thread) | the levels, at most 64 | in the above |
-| `g2p_probe` (method probing) | chain (10), binary searches, candidates (64 each), matcher (512 a test, stack 48), all charged; cap `probe_metal::CAP` = 2,048 (std: at most 321), pool 256 a call (std: 3.3M of 11.0M) | checked per buffer of calls; std hello one buffer, 12.5 ms |
 
 ### concorde-ty (collect: default)
 

@@ -1,26 +1,7 @@
-//! rustc's command line, for Cargo (`RUSTC=path/to/concorde cargo build`; docs/ARCHITECTURE.md, "Cargo"):
-//! `concorde rustc ARGS`, or `concorde ARGS` whenever the first argument is not one of concorde's own commands.
-//!
-//! - `-V` / `-vV`: rustc 1.99.1's version lines (the verbose form adds a `concorde:` line naming this executable, so
-//!   that Cargo, which hashes them into its fingerprints and `-C metadata`, never takes rustc's artifacts for ours).
-//! - `--print ..`: `cfg`, `sysroot`, `file-names`, `crate-name`, `split-debuginfo`, `target-libdir`, `host-tuple`,
-//!   `target-list`, `deployment-target`, as rustc prints them; a print request ends the run, as in rustc.
-//! - A library (`--crate-type lib`, `rlib`, ...) compiles nothing and touches no GPU: its manifest (`libs.rs`) is
-//!   written under every name its `--emit` asks for (`lib<name><extra>.rlib` for `link`, `.rmeta` for `metadata`), its
-//!   `.d` dep-info lists every source file of the crate (the loader's walk of its modules alone, cfgs applied), and
-//!   `--json=artifacts` gets rustc's artifact notifications (Cargo's pipelining waits for the `metadata` one).
-//! - A binary (`--crate-type bin`, `--test`) is the usual build of the whole graph from source; its dep-info lists its
-//!   own crate's files.
-//! - `-C metadata` (each crate's own, recorded in its manifest) becomes the crate's disambiguator in symbols, so two
-//!   crates of one name (two versions, or a dependency named like a crate of the std graph) never share a symbol.
-//! - A stable compiler: `#![feature]` in a crate root is error E0554 unless `RUSTC_BOOTSTRAP` allows it for the crate
-//!   (what build scripts' nightly probes test).
-//! - `--error-format=json`: the build's error as a JSON diagnostic Cargo renders.
-//!
-//! - `-C strip=symbols` / `-C strip=true`: strips local `LC_SYMTAB` symbols (`CONCORDE_STRIP_SYMS=1`).
-//!
-//! Everything else rustc takes (`--check-cfg`, `--cap-lints`, `-C debuginfo`, `-C incremental`, lints,
-//! `--diagnostic-width`, ...) is accepted and changes nothing here.
+//! rustc-compatible CLI for Cargo (`RUSTC=path/to/concorde cargo build`; `docs/ARCHITECTURE.md`, "Cargo"):
+//! `-V`/`-vV`, `--print ..`, library manifest + `.d` dep-info + `--json=artifacts` pipelining, binary/test builds,
+//! `-C metadata` crate disambiguators, `#![feature]` E0554 gate (`RUSTC_BOOTSTRAP`), `--error-format=json`, and
+//! `-C strip=symbols|true`.
 
 use crate::libs;
 use crate::pipeline::Cfg;
@@ -36,98 +17,29 @@ const HOST: &str = "aarch64-apple-darwin";
 /// What `rustc --print cfg` prints for this target besides `debug_assertions`, `panic` and `proc_macro` (rustc
 /// 1.99.1's list: the unstable cfgs of `concorde_load::cfgset::TARGET_CFG` are not shown).
 const PRINT_CFG: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"aarch64\"",
-    "target_endian=\"little\"",
-    "target_env=\"\"",
-    "target_family=\"unix\"",
-    "target_feature=\"aes\"",
-    "target_feature=\"crc\"",
-    "target_feature=\"dit\"",
-    "target_feature=\"dotprod\"",
-    "target_feature=\"dpb\"",
-    "target_feature=\"dpb2\"",
-    "target_feature=\"fcma\"",
-    "target_feature=\"fhm\"",
-    "target_feature=\"flagm\"",
-    "target_feature=\"fp16\"",
-    "target_feature=\"frintts\"",
-    "target_feature=\"jsconv\"",
-    "target_feature=\"lor\"",
-    "target_feature=\"lse\"",
-    "target_feature=\"neon\"",
-    "target_feature=\"paca\"",
-    "target_feature=\"pacg\"",
-    "target_feature=\"pan\"",
-    "target_feature=\"pmuv3\"",
-    "target_feature=\"ras\"",
-    "target_feature=\"rcpc\"",
-    "target_feature=\"rcpc2\"",
-    "target_feature=\"rdm\"",
-    "target_feature=\"sb\"",
-    "target_feature=\"sha2\"",
-    "target_feature=\"sha3\"",
-    "target_feature=\"ssbs\"",
-    "target_feature=\"vh\"",
-    "target_has_atomic=\"128\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"macos\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"apple\"",
-    "unix",
+    "target_abi=\"\"", "target_arch=\"aarch64\"", "target_endian=\"little\"", "target_env=\"\"",
+    "target_family=\"unix\"", "target_feature=\"aes\"", "target_feature=\"crc\"", "target_feature=\"dit\"",
+    "target_feature=\"dotprod\"", "target_feature=\"dpb\"", "target_feature=\"dpb2\"", "target_feature=\"fcma\"",
+    "target_feature=\"fhm\"", "target_feature=\"flagm\"", "target_feature=\"fp16\"", "target_feature=\"frintts\"",
+    "target_feature=\"jsconv\"", "target_feature=\"lor\"", "target_feature=\"lse\"", "target_feature=\"neon\"",
+    "target_feature=\"paca\"", "target_feature=\"pacg\"", "target_feature=\"pan\"", "target_feature=\"pmuv3\"",
+    "target_feature=\"ras\"", "target_feature=\"rcpc\"", "target_feature=\"rcpc2\"", "target_feature=\"rdm\"",
+    "target_feature=\"sb\"", "target_feature=\"sha2\"", "target_feature=\"sha3\"", "target_feature=\"ssbs\"",
+    "target_feature=\"vh\"", "target_has_atomic=\"128\"", "target_has_atomic=\"16\"", "target_has_atomic=\"32\"",
+    "target_has_atomic=\"64\"", "target_has_atomic=\"8\"", "target_has_atomic=\"ptr\"",
+    "target_has_atomic_primitive_alignment=\"128\"", "target_has_atomic_primitive_alignment=\"16\"",
+    "target_has_atomic_primitive_alignment=\"32\"", "target_has_atomic_primitive_alignment=\"64\"",
+    "target_has_atomic_primitive_alignment=\"8\"", "target_has_atomic_primitive_alignment=\"ptr\"",
+    "target_os=\"macos\"", "target_pointer_width=\"64\"", "target_vendor=\"apple\"", "unix",
 ];
 
 /// rustc's options that take a value (as the next argument, after `=` for the long ones, or glued to the short ones).
 const WITH_VALUE: &[&str] = &[
-    "-o",
-    "-L",
-    "-l",
-    "-C",
-    "-Z",
-    "-A",
-    "-W",
-    "-D",
-    "-F",
-    "--cfg",
-    "--check-cfg",
-    "--crate-name",
-    "--crate-type",
-    "--edition",
-    "--emit",
-    "--print",
-    "--out-dir",
-    "--extern",
-    "--cap-lints",
-    "--error-format",
-    "--json",
-    "--color",
-    "--target",
-    "--remap-path-prefix",
-    "--remap-path-scope",
-    "--env-set",
-    "--diagnostic-width",
-    "--sysroot",
-    "--explain",
-    "--codegen",
-    "--allow",
-    "--warn",
-    "--deny",
-    "--forbid",
-    "--force-warn",
-    "--extern-location",
-    "--crate-attr",
-    "--unpretty",
-    "--units",
+    "-o", "-L", "-l", "-C", "-Z", "-A", "-W", "-D", "-F", "--cfg", "--check-cfg", "--crate-name", "--crate-type",
+    "--edition", "--emit", "--print", "--out-dir", "--extern", "--cap-lints", "--error-format", "--json", "--color",
+    "--target", "--remap-path-prefix", "--remap-path-scope", "--env-set", "--diagnostic-width", "--sysroot",
+    "--explain", "--codegen", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--extern-location",
+    "--crate-attr", "--unpretty", "--units",
 ];
 
 /// Whether the command line is rustc's: `concorde rustc ..`, or a first argument that is not a concorde command.
@@ -200,16 +112,10 @@ impl Report {
 
     /// An error as rustc reports it: a JSON diagnostic (Cargo prints its `rendered` text), or `error: ..` on stderr.
     pub fn error(&self, msg: &str) {
-        let (code, msg) = match msg.strip_prefix("E0554: ") {
-            Some(m) => (Some("E0554"), m),
-            None => (None, msg),
-        };
-        let head = match code {
-            Some(c) => format!("error[{c}]"),
-            None => "error".to_string(),
-        };
+        let (code, msg) = msg.strip_prefix("E0554: ").map_or((None, msg), |m| (Some("E0554"), m));
+        let head = code.map_or_else(|| "error".to_string(), |c| format!("error[{c}]"));
         if self.json {
-            let code = code.map_or("null".to_string(), |c| format!("{{\"code\":\"{c}\",\"explanation\":null}}"));
+            let code = code.map_or_else(|| "null".to_string(), |c| format!("{{\"code\":\"{c}\",\"explanation\":null}}"));
             eprintln!(
                 "{{\"$message_type\":\"diagnostic\",\"message\":{},\"code\":{code},\"level\":\"error\",\"spans\":[],\
                  \"children\":[],\"rendered\":{}}}",
@@ -345,15 +251,8 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
 }
 
 const PRINTS: &[&str] = &[
-    "cfg",
-    "crate-name",
-    "deployment-target",
-    "file-names",
-    "host-tuple",
-    "split-debuginfo",
-    "sysroot",
-    "target-libdir",
-    "target-list",
+    "cfg", "crate-name", "deployment-target", "file-names", "host-tuple", "split-debuginfo", "sysroot",
+    "target-libdir", "target-list",
 ];
 
 /// The rustc command line `args` (without the program name): a job to run, or what it printed.
@@ -591,24 +490,19 @@ fn crate_files(m: &libs::Manifest, root_src: &str) -> Result<(Vec<PathBuf>, Vec<
 /// A Makefile-style dep-info file, as rustc writes it: one rule per output naming every source, then an empty rule per
 /// source (so that a deleted file does not break `make`).
 pub fn write_dep_info(path: &Path, targets: &[PathBuf], files: &[PathBuf], data: &[PathBuf]) -> Result<(), String> {
+    use std::fmt::Write as _;
     let esc = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
-    let mut deps: Vec<String> = files.iter().chain(data).map(|p| esc(p)).collect();
     let mut seen: concorde_cpu::FxSet<String> = concorde_cpu::FxSet::default();
-    deps.retain(|d| seen.insert(d.clone()));
+    let deps: Vec<String> = files.iter().chain(data).map(|p| esc(p)).filter(|d| seen.insert(d.clone())).collect();
     let all = deps.join(" ");
     let mut s = String::with_capacity((targets.len() + 2) * (all.len() + 64));
     for t in std::iter::once(path).chain(targets.iter().map(PathBuf::as_path)) {
-        s.push_str(&esc(t));
-        s.push_str(": ");
-        s.push_str(&all);
-        s.push_str("\n\n");
+        let _ = writeln!(s, "{}: {all}\n", esc(t));
     }
     for d in &deps {
-        s.push_str(d);
-        s.push_str(":\n");
+        let _ = writeln!(s, "{d}:");
     }
-    let mut f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -627,21 +521,10 @@ mod tests {
         assert_eq!(input(&v(&["--cfg", "feature=\"x\"", "-L", "d", "-Cfoo=1", "m.rs"])).as_deref(), Some("m.rs"));
         assert_eq!(list(&v(&["--crate-type", "lib,rlib", "--crate-type=bin"]), "--crate-type"), ["lib", "rlib", "bin"]);
         for flags in [
-            &["--fast", "m.rs"][..],
-            &["--fast", "--no-borrowck", "m.rs"],
-            &["-O0", "m.rs"],
-            &["-O", "m.rs"],
-            &["-O1", "m.rs"],
-            &["-O2", "m.rs"],
-            &["-O3", "m.rs"],
-            &["-O4", "m.rs"],
-            &["-Os", "m.rs"],
-            &["-Oz", "m.rs"],
-            &["-C", "opt-level=5", "m.rs"],
-            &["-C", "opt-level=max", "m.rs"],
-            &["-C", "opt-level=fast", "m.rs"],
-            &["-C", "opt-level=s", "m.rs"],
-            &["-C", "opt-level=z", "m.rs"],
+            &["--fast", "m.rs"][..], &["--fast", "--no-borrowck", "m.rs"], &["-O0", "m.rs"], &["-O", "m.rs"],
+            &["-O1", "m.rs"], &["-O2", "m.rs"], &["-O3", "m.rs"], &["-O4", "m.rs"], &["-Os", "m.rs"], &["-Oz", "m.rs"],
+            &["-C", "opt-level=5", "m.rs"], &["-C", "opt-level=max", "m.rs"], &["-C", "opt-level=fast", "m.rs"],
+            &["-C", "opt-level=s", "m.rs"], &["-C", "opt-level=z", "m.rs"],
         ] {
             assert_eq!(input(&v(flags)).as_deref(), Some("m.rs"), "flags={flags:?}");
         }

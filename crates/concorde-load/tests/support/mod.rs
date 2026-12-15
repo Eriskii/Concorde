@@ -182,7 +182,6 @@ pub fn digest(ld: &Loaded) -> u64 {
         h.words(&[c.root_file, c.root_module]);
     }
     h.words(&[ld.stats.cfg_errors, ld.stats.doc_includes_skipped, ld.n_tokens as u32, ld.n_nodes as u32]);
-    h.words(&ld.lazy_modules());
     h.0
 }
 
@@ -231,62 +230,7 @@ pub fn first_difference(a: &Loaded, b: &Loaded) -> Option<String> {
     found
 }
 
-/// Test-only: reports a crash (SIGSEGV, SIGBUS) from inside the process, then exits. (Attaching a debugger to a test
-/// is not an option here.) It prints, with raw `write` calls only (the heap may be what is broken), the faulting
-/// address, the program counter and the frame-pointer chain as offsets into the executable, which `nm -n` on the
-/// test binary turns into function names. Call once at the start of a test.
+/// Test-only: installs the shared crash handler so SIGSEGV/SIGBUS print faulting PC/frames before exiting.
 pub fn crash_report() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    unsafe extern "C" {
-        fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
-    }
-    fn out(label: &str, v: usize) {
-        let mut buf = [0u8; 64];
-        let mut n = 0;
-        for &b in label.as_bytes() {
-            buf[n] = b;
-            n += 1;
-        }
-        buf[n] = b'0';
-        buf[n + 1] = b'x';
-        n += 2;
-        for shift in (0..16).rev() {
-            buf[n] = b"0123456789abcdef"[(v >> (shift * 4)) & 15];
-            n += 1;
-        }
-        buf[n] = b'\n';
-        unsafe { libc::write(2, buf.as_ptr().cast(), n + 1) };
-    }
-    extern "C" fn handler(_sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
-        unsafe {
-            let slide = _dyld_get_image_vmaddr_slide(0) as usize;
-            out("crash: fault address ", (*info).si_addr() as usize);
-            out("crash: image slide   ", slide);
-            // arm64: the saved state of the interrupted thread.
-            let uc = ctx.cast::<libc::ucontext_t>();
-            let ss = &(*(*uc).uc_mcontext).__ss;
-            out("crash: pc            ", ss.__pc as usize - slide);
-            out("crash: lr            ", ss.__lr as usize - slide);
-            let mut fp = ss.__fp as usize;
-            for _ in 0..12 {
-                if fp == 0 || !fp.is_multiple_of(8) {
-                    break;
-                }
-                let frame = fp as *const usize;
-                out("crash: caller        ", (*frame.add(1)).wrapping_sub(slide));
-                fp = *frame;
-            }
-            libc::_exit(139);
-        }
-    }
-    ONCE.call_once(|| unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handler as *const () as usize;
-        sa.sa_flags = libc::SA_SIGINFO;
-        libc::sigemptyset(&mut sa.sa_mask);
-        for sig in [libc::SIGSEGV, libc::SIGBUS] {
-            libc::sigaction(sig, &sa, std::ptr::null_mut());
-        }
-    });
+    concorde_cpu::crash::install();
 }

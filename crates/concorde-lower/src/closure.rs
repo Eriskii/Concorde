@@ -128,8 +128,7 @@ impl Fx<'_, '_, '_> {
             },
             _ => (whole, 0),
         };
-        let c = self.konst(TY_I8, set);
-        self.b.copy(TY_I8, flag, c);
+        self.set_flag(flag, set);
     }
 
     /// In a `FnOnce` closure body, a move out of the place `v`.`projs`, which is (a part of) one of its by-value
@@ -140,8 +139,7 @@ impl Fx<'_, '_, '_> {
         let Some((_, cp, flag)) = hit else { return false };
         let (f, set) =
             if path.len() == cp.len() { (flag, 0) } else { (self.temp_part_flag(flag, &path[cp.len()..]), 1) };
-        let c = self.konst(TY_I8, set);
-        self.b.copy(TY_I8, f, c);
+        self.set_flag(f, set);
         true
     }
 
@@ -159,8 +157,21 @@ impl Fx<'_, '_, '_> {
         Ok(d)
     }
 
-    /// A non-capturing closure as a fn pointer: takes the closure's parameters (no environment) and calls its body
-    /// with a pointer to an empty environment.
+    fn load_vals(&mut self, pls: &[Pl], pts: &[u32]) -> R<Vec<(V, u32)>> {
+        pls.iter().zip(pts).map(|(&pl, &t)| {
+            let tl = self.tl(t)?;
+            Ok((self.load_v(pl, &tl), t))
+        }).collect()
+    }
+
+    fn finish_shim_call(mut self, target: Key, vals: &[(V, u32)], ret: u32) -> R<()> {
+        let f = self.cx.func_id(self.b.m, target);
+        let v = self.emit_call(crate::call::Target::Direct(f), vals, ret)?;
+        self.emit_return(Some((v, ret)))?;
+        self.finish()
+    }
+
+    /// A non-capturing closure as a fn pointer: calls its body with a pointer to an empty environment.
     pub fn lower_reify_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let (owner, node) = *cx.sess.closures.get(&key.def).ok_or("unknown closure")?;
         let tb = cx.body_of(owner)?;
@@ -178,18 +189,11 @@ impl Fx<'_, '_, '_> {
         let env = fx.obj(0, 1);
         let env = fx.addr(env);
         let mut vals = vec![(V::Sc(env, TY_PTR), fx.cx.tcx().mk(tk::PTR_MUT, cty, 0))];
-        for (pl, &t) in pls.into_iter().zip(&pts) {
-            let tl = fx.tl(t)?;
-            vals.push((fx.load_v(pl, &tl), t));
-        }
-        let f = fx.cx.func_id(fx.b.m, Key::new(kind::CLOSURE, key.def, key.args));
-        let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
-        fx.emit_return(Some((v, ret)))?;
-        fx.finish()
+        vals.extend(fx.load_vals(&pls, &pts)?);
+        fx.finish_shim_call(Key::new(kind::CLOSURE, key.def, key.args), &vals, ret)
     }
 
-    /// `kind::TRACK`: the `#[track_caller]` fn `key` called with the parameters and the location of its definition
-    /// (where the item starts, after its attributes: rustc's `def_span`).
+    /// `kind::TRACK`: calls a `#[track_caller]` fn with its definition site's `Location`.
     pub fn lower_track_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let def = key.def;
         let tb = cx.body_of(def)?;
@@ -199,26 +203,17 @@ impl Fx<'_, '_, '_> {
         let pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
         let pls = fx.incoming(&pts, ret)?;
         fx.begin_body();
-        let mut vals = vec![];
-        for (pl, &t) in pls.into_iter().zip(&pts) {
-            let tl = fx.tl(t)?;
-            vals.push((fx.load_v(pl, &tl), t));
-        }
+        let mut vals = fx.load_vals(&pls, &pts)?;
         let byte = fx.def_site_byte();
         let at = fx.cx.line_col(byte);
         let off = fx.cx.location_data(fx.b.m, at)?;
         let p = fx.tmp(TY_PTR);
         fx.b.global_addr(p, false, off);
         vals.push((V::Sc(p, TY_PTR), fx.cx.loc_ref_ty()?));
-        let f = fx.cx.func_id(fx.b.m, Key::item(def, key.args));
-        let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
-        fx.emit_return(Some((v, ret)))?;
-        fx.finish()
+        fx.finish_shim_call(Key::item(def, key.args), &vals, ret)
     }
 
-    /// `kind::VSHIM`: rustc's `VTableShim` of the method `key`, which takes `self` by value: a virtual call passes a
-    /// pointer to the object's data (and the caller's location last when the trait declaration tracks, as the method
-    /// then does); the shim moves the value out of it and calls the method.
+    /// `kind::VSHIM`: `VTableShim` for by-value `self` methods (loads `self` from the incoming pointer).
     pub fn lower_vtable_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let def = key.def;
         let tb = cx.body_of(def)?;
@@ -235,20 +230,12 @@ impl Fx<'_, '_, '_> {
         fx.begin_body();
         let data = fx.ld(pls[0], TY_PTR);
         let stl = fx.tl(self_ty)?;
-        let mut vals = vec![(fx.load_v(Pl { b: Base::Ptr(data), off: 0, meta: None }, &stl), self_ty)];
-        for (pl, &t) in pls[1..].iter().zip(&pts[1..]) {
-            let tl = fx.tl(t)?;
-            vals.push((fx.load_v(*pl, &tl), t));
-        }
-        let f = fx.cx.func_id(fx.b.m, Key::item(def, key.args));
-        let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
-        fx.emit_return(Some((v, ret)))?;
-        fx.finish()
+        let mut vals = vec![(fx.load_v(fx.deref_slot(data), &stl), self_ty)];
+        vals.extend(fx.load_vals(&pls[1..], &pts[1..])?);
+        fx.finish_shim_call(Key::item(def, key.args), &vals, ret)
     }
 
-    /// `kind::VIRT`: the trait method `key` of a `dyn Tr` as a fn pointer (rustc's `ReifyShim` of the `Virtual`
-    /// instance): takes the method's parameters (`Self` the object) and makes the virtual call, through the receiver's
-    /// vtable slot.
+    /// `kind::VIRT`: `ReifyShim` of a virtual trait method on `dyn Tr`.
     pub fn lower_virtual_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let sig = cx.w.ty_of[key.def as usize];
         if sig == 0 || cx.tkind(sig) != tk::FN_PTR {
@@ -264,11 +251,7 @@ impl Fx<'_, '_, '_> {
         let pts = l[1..l.len() - 1].to_vec();
         let pls = fx.incoming(&pts, ret)?;
         fx.begin_body();
-        let mut vals = vec![];
-        for (pl, &t) in pls.into_iter().zip(&pts) {
-            let tl = fx.tl(t)?;
-            vals.push((fx.load_v(pl, &tl), t));
-        }
+        let vals = fx.load_vals(&pls, &pts)?;
         let v = fx.call_def(key.def, key.args, vals, ret)?;
         fx.emit_return(Some((v, ret)))?;
         fx.finish()
@@ -452,11 +435,7 @@ impl Fx<'_, '_, '_> {
                 } else {
                     self.coro.as_mut().unwrap().cap_local.insert(i, local);
                     if self.cx.needs_drop(pt) {
-                        let flag = self.flag_slot();
-                        let one = self.konst(TY_I8, 1);
-                        self.b.copy(TY_I8, flag, one);
-                        let e = self.new_ent(local, pt, flag);
-                        self.scopes[0].push(e);
+                        let (flag, _) = self.push_scope_ent(0, local, pt);
                         self.lflag.insert(cap.var, flag);
                         self.declare_parts(cap.var, flag);
                     }
@@ -477,23 +456,26 @@ impl Fx<'_, '_, '_> {
             if !self.cx.needs_drop(pt) {
                 continue;
             }
-            let flag = self.flag_slot();
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, one);
             let pl = self.cap_field(env_ptr, offs, i);
-            let e = self.new_ent(pl, pt, flag);
-            self.scopes[0].push(e);
+            let (flag, e) = self.push_scope_ent(0, pl, pt);
             ents.push((i, e));
             if cap.projs.is_empty() {
                 self.lflag.insert(cap.var, flag);
                 self.declare_parts(cap.var, flag);
             } else if let Some(p) = self.cap_path(cap.var, &cap.projs) {
-                // Moves out of it (`let x = s.a;` with `s.a` captured) clear its flag (`note_move_at`).
                 let v = self.binding_root(cap.var);
                 self.cap_ents.push((v, p, flag));
             }
         }
         Ok(ents)
+    }
+
+    pub(crate) fn push_scope_ent(&mut self, scope: usize, pl: Pl, ty: u32) -> (Slot, DropEnt) {
+        let flag = self.flag_slot();
+        self.set_flag(flag, 1);
+        let e = self.new_ent(pl, ty, flag);
+        self.scopes[scope].push(e);
+        (flag, e)
     }
 
     /// The place of capture `i` of the closure whose environment `env_ptr` points at (field offsets `offs`); in a
@@ -506,18 +488,13 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Node `n` (a binding, or a parameter an `async fn` moves into its future whole) names the incoming place, owned
-    /// by the body's outermost scope.
+    /// Node `n` names the incoming place, owned by the body's outermost scope.
     pub fn bind_whole(&mut self, n: u32, pl: Pl, t: u32) {
         self.locals.insert(n, (pl, t));
         if self.cx.needs_drop(t) {
-            let flag = self.flag_slot();
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, one);
+            let (flag, _) = self.push_scope_ent(0, pl, t);
             self.lflag.insert(n, flag);
             self.declare_parts(n, flag);
-            let e = self.new_ent(pl, t, flag);
-            self.scopes[0].push(e);
         }
     }
 
@@ -531,14 +508,8 @@ impl Fx<'_, '_, '_> {
             self.bind_whole(pat, pl, t);
             return Ok(());
         }
-        // A pattern parameter is a hidden local holding the argument (`let pat = arg;`): its bindings move parts out
-        // of it, and what they leave is dropped after them (rustc declares it before the bindings).
         let origin = if self.cx.needs_drop(t) {
-            let flag = self.flag_slot();
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, one);
-            let e = self.new_ent(pl, t, flag);
-            self.scopes[0].push(e);
+            let (flag, _) = self.push_scope_ent(0, pl, t);
             Some(crate::pat::Origin::Temp(flag, t, Some(vec![])))
         } else {
             None

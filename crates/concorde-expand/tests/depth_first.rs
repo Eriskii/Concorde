@@ -4,25 +4,75 @@ mod support;
 use concorde_expand::driver::{CrateInfo, ExpandInput, Expander};
 use concorde_expand::syntax_glue::Syn;
 
-fn rounds(code: &str, depth_first: bool) -> Expander {
+fn single_crate(name: &str, edition: u16, code: &str) -> (Expander, Syn) {
     let (toks, src, syms) = support::lex(code);
     let mut syn = Syn::new(2).unwrap();
     let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let mut ex = Expander::new(ExpandInput {
+    let ex = Expander::new(ExpandInput {
         toks,
         src,
         syms,
         arena: p.arena.into_arena(),
-        crates: vec![CrateInfo {
-            name: "t".into(),
-            edition: 2024,
-            root: 0,
+        crates: vec![CrateInfo { name: name.into(), edition, root: 0, cfg: Default::default(), env: vec![], deps: vec![] }],
+    });
+    (ex, syn)
+}
+
+fn multi_crate(files: &[&str], crates: &[(&str, u16, usize, &[(&str, u16)])]) -> (Expander, Syn, Vec<u32>) {
+    let mut bytes = Vec::new();
+    let mut fs = vec![0u32];
+    for f in files {
+        bytes.extend_from_slice(f.as_bytes());
+        fs.push(bytes.len() as u32);
+    }
+    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(2).unwrap();
+    let starts: Vec<u32> = (0..files.len()).map(|i| out.file_token_start[i]).collect();
+    let p = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let mut roots = vec![0u32];
+    for _ in 1..files.len() {
+        roots.push(arena.end(*roots.last().unwrap() as usize) as u32);
+    }
+    let crate_infos = crates
+        .iter()
+        .map(|&(name, edition, root_idx, deps)| CrateInfo {
+            name: name.into(),
+            edition,
+            root: roots[root_idx],
             cfg: Default::default(),
             env: vec![],
-            deps: vec![],
-        }],
+            deps: deps.iter().map(|&(d, id)| (d.into(), id)).collect(),
+        })
+        .collect();
+    let ex = Expander::new(ExpandInput {
+        toks,
+        src: concorde_expand::tok::Source::new(bytes),
+        syms,
+        arena,
+        crates: crate_infos,
     });
+    (ex, syn, roots)
+}
+
+fn has_struct(ex: &Expander, name: &str) -> bool {
+    (0..ex.arena.len())
+        .any(|i| ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == name)
+}
+
+fn fn_body_leaves(ex: &Expander) -> Vec<u32> {
+    (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
+        .map(|i| i as u32)
+        .collect()
+}
+
+fn rounds(code: &str, depth_first: bool) -> Expander {
+    let (mut ex, mut syn) = single_crate("t", 2024, code);
     ex.opts.depth_first = depth_first;
     ex.start();
     ex.run(&mut syn, 16).unwrap();
@@ -88,43 +138,7 @@ fn depth_first_on_the_pool_equals_the_waves() {
 
 /// Multi-crate helper: lex and parse two crate roots (`c0` with no deps, `c1` depending on `c0`).
 fn two_crates(name0: &str, code0: &str, name1: &str, code1: &str) -> (Expander, Syn) {
-    let mut bytes = code0.as_bytes().to_vec();
-    let split = bytes.len() as u32;
-    bytes.extend_from_slice(code1.as_bytes());
-    let fs = [0u32, split, bytes.len() as u32];
-    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
-    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
-    let f1_tok = out.file_token_start[1];
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0, f1_tok]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let arena = p.arena.into_arena();
-    let root1 = arena.end(0) as u32;
-    let ex = Expander::new(ExpandInput {
-        toks,
-        src: concorde_expand::tok::Source::new(bytes),
-        syms,
-        arena,
-        crates: vec![
-            CrateInfo {
-                name: name0.into(),
-                edition: 2021,
-                root: 0,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: name1.into(),
-                edition: 2021,
-                root: root1,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![(name0.into(), 0)],
-            },
-        ],
-    });
+    let (ex, syn, _) = multi_crate(&[code0, code1], &[(name0, 2021, 0, &[]), (name1, 2021, 1, &[(name0, 0)])]);
     (ex, syn)
 }
 
@@ -210,10 +224,7 @@ fn macro_rules_chain_defers_proc_macro_stub() {
         ex.start();
         ex.run(&mut syn, 16).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1, "depth_first={depth_first}: proc-macro host must run paste!");
-        let has_point = (0..ex.arena.len()).any(|i| {
-            ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == "Point"
-        });
-        assert!(has_point, "depth_first={depth_first}: struct Point must be present in the expanded arena");
+        assert!(has_struct(&ex, "Point"), "depth_first={depth_first}: struct Point must be present in the expanded arena");
     }
 }
 
@@ -258,13 +269,9 @@ fn same_name_macros_in_sibling_modules() {
     "#;
     let ex = rounds(code, true);
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
-    let has = |name: &str| {
-        (0..ex.arena.len())
-            .any(|i| ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == name)
-    };
-    assert!(has("FromDe"), "de::impls should expand de's foreach_map");
-    assert!(has("FromSer"), "ser::impls should expand ser's foreach_map");
-    assert!(has("DupSer"), "ser::dup should expand ser's foreach_map");
+    assert!(has_struct(&ex, "FromDe"), "de::impls should expand de's foreach_map");
+    assert!(has_struct(&ex, "FromSer"), "ser::impls should expand ser's foreach_map");
+    assert!(has_struct(&ex, "DupSer"), "ser::dup should expand ser's foreach_map");
 }
 
 /// Local module re-exports of cross-crate macro aliases (`bevy_utils`: `pub mod cfg { pub(crate) use
@@ -309,14 +316,10 @@ fn local_module_reexported_macro_aliases() {
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
-    let has = |name: &str| {
-        (0..ex.arena.len())
-            .any(|i| ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == name)
-    };
-    assert!(has("FromPlain"), "cfg::alloc! must resolve through plain use in mod cfg");
-    assert!(has("FromGlob"), "cfg::arc! must resolve through glob use in mod cfg");
-    assert!(has("FromSubPlain"), "sub::cfg::alloc! must resolve through plain use in mod cfg");
-    assert!(has("FromSubGlob"), "sub::cfg::arc! must resolve through glob use in mod cfg");
+    assert!(has_struct(&ex, "FromPlain"), "cfg::alloc! must resolve through plain use in mod cfg");
+    assert!(has_struct(&ex, "FromGlob"), "cfg::arc! must resolve through glob use in mod cfg");
+    assert!(has_struct(&ex, "FromSubPlain"), "sub::cfg::alloc! must resolve through plain use in mod cfg");
+    assert!(has_struct(&ex, "FromSubGlob"), "sub::cfg::arc! must resolve through glob use in mod cfg");
 }
 
 /// Proc-macro output tokens carry synthesized `EXT_BASE` byte offsets whose real source span is recorded in
@@ -490,30 +493,10 @@ fn f12(a: u16, b: u16) -> u16 {
     result
 }
 "#;
-    let (toks, src, syms) = support::lex(code);
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src,
-        syms,
-        arena: p.arena.into_arena(),
-        crates: vec![CrateInfo {
-            name: "half_asm_test".into(),
-            edition: 2021,
-            root: 0,
-            cfg: Default::default(),
-            env: vec![],
-            deps: vec![],
-        }],
-    });
+    let (mut ex, mut syn) = single_crate("half_asm_test", 2021, code);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
-    let leaves: Vec<u32> = (0..ex.arena.len())
-        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
-        .map(|i| i as u32)
-        .collect();
+    let leaves = fn_body_leaves(&ex);
     let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
     assert_eq!(bs.invocations, 12);
     assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
@@ -565,30 +548,10 @@ fn bad(x: u64) {
     unsafe { asm!("bogus_insn {0}", in(reg) x); }
 }
 "#;
-    let (toks, src, syms) = support::lex(code);
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src,
-        syms,
-        arena: p.arena.into_arena(),
-        crates: vec![CrateInfo {
-            name: "asm_edge_test".into(),
-            edition: 2021,
-            root: 0,
-            cfg: Default::default(),
-            env: vec![],
-            deps: vec![],
-        }],
-    });
+    let (mut ex, mut syn) = single_crate("asm_edge_test", 2021, code);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
-    let leaves: Vec<u32> = (0..ex.arena.len())
-        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
-        .map(|i| i as u32)
-        .collect();
+    let leaves = fn_body_leaves(&ex);
     let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
     assert_eq!(bs.invocations, 2);
     assert_eq!(bs.failed, 1, "expected bogus_insn to fail; diags: {:?}", ex.diags);
@@ -649,30 +612,10 @@ fn cteq_dit_neon(a: u128, b: u128) -> u64 {
     mask
 }
 "#;
-    let (toks, src, syms) = support::lex(code);
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src,
-        syms,
-        arena: p.arena.into_arena(),
-        crates: vec![CrateInfo {
-            name: "asm_extra_test".into(),
-            edition: 2021,
-            root: 0,
-            cfg: Default::default(),
-            env: vec![],
-            deps: vec![],
-        }],
-    });
+    let (mut ex, mut syn) = single_crate("asm_extra_test", 2021, code);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
-    let leaves: Vec<u32> = (0..ex.arena.len())
-        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
-        .map(|i| i as u32)
-        .collect();
+    let leaves = fn_body_leaves(&ex);
     let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
     assert_eq!(bs.invocations, 18);
     assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
@@ -721,30 +664,10 @@ macro_rules! wrap {
              (concat!(sel_data!(foo{i}), '\\0'), stringify!(bar{i}), wrap!({i})) }}\n"
         ));
     }
-    let (toks, src, syms) = support::lex(&code);
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src,
-        syms,
-        arena: p.arena.into_arena(),
-        crates: vec![CrateInfo {
-            name: "eager_rebase_test".into(),
-            edition: 2021,
-            root: 0,
-            cfg: Default::default(),
-            env: vec![],
-            deps: vec![],
-        }],
-    });
+    let (mut ex, mut syn) = single_crate("eager_rebase_test", 2021, &code);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
-    let leaves: Vec<u32> = (0..ex.arena.len())
-        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::FN_BODY && ex.dead[i] == 0)
-        .map(|i| i as u32)
-        .collect();
+    let leaves = fn_body_leaves(&ex);
     let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
     // All 240 body macro calls (80 eager concat + 80 stringify + 80 wrap) must finish in 1 planning pass (no replan!).
     assert_eq!(bs.planned_passes, 1, "expected 1 planning pass without replanning, got {}", bs.planned_passes);
@@ -853,56 +776,16 @@ fn explicit_use_shadows_dep_macro_export_select_biased() {
             }
         }
     "#;
-    let mut bytes = crossbeam.as_bytes().to_vec();
-    let split1 = bytes.len() as u32;
-    bytes.extend_from_slice(futures_util.as_bytes());
-    let split2 = bytes.len() as u32;
-    bytes.extend_from_slice(bevy_asset.as_bytes());
-    let fs = [0u32, split1, split2, bytes.len() as u32];
-    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
-    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
-    let f1_tok = out.file_token_start[1];
-    let f2_tok = out.file_token_start[2];
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0, f1_tok, f2_tok]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let arena = p.arena.into_arena();
-    let root1 = arena.end(0) as u32;
-    let root2 = arena.end(root1 as usize) as u32;
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src: concorde_expand::tok::Source::new(bytes),
-        syms,
-        arena,
-        crates: vec![
-            CrateInfo {
-                name: "crossbeam_channel".into(),
-                edition: 2021,
-                root: 0,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "futures_util".into(),
-                edition: 2021,
-                root: root1,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "bevy_asset".into(),
-                edition: 2024,
-                root: root2,
-                cfg: Default::default(),
-                env: vec![],
-                // crossbeam_channel intentionally listed BEFORE futures_util, matching bevy_asset/Cargo.toml.
-                deps: vec![("crossbeam_channel".into(), 0), ("futures_util".into(), 1)],
-            },
+    let (mut ex, mut syn, roots) = multi_crate(
+        &[crossbeam, futures_util, bevy_asset],
+        &[
+            ("crossbeam_channel", 2021, 0, &[]),
+            ("futures_util", 2021, 1, &[]),
+            // crossbeam_channel intentionally listed BEFORE futures_util, matching bevy_asset/Cargo.toml.
+            ("bevy_asset", 2024, 2, &[("crossbeam_channel", 0), ("futures_util", 1)]),
         ],
-    });
+    );
+    let root2 = roots[2];
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     assert!(ex.diags.is_empty(), "item-round diags: {:?}", ex.diags);
@@ -1039,66 +922,16 @@ fn module_reexport_explicit_shadows_glob_and_private_sibling_use() {
             }
         }
     "#;
-    let mut bytes = encase.as_bytes().to_vec();
-    let s1 = bytes.len() as u32;
-    bytes.extend_from_slice(bevy_encase_derive.as_bytes());
-    let s2 = bytes.len() as u32;
-    bytes.extend_from_slice(bevy_render.as_bytes());
-    let s3 = bytes.len() as u32;
-    bytes.extend_from_slice(bevy_anti_alias.as_bytes());
-    let fs = [0u32, s1, s2, s3, bytes.len() as u32];
-    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
-    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn
-        .parse(&toks, 0, toks.len(), &[0, out.file_token_start[1], out.file_token_start[2], out.file_token_start[3]])
-        .unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let arena = p.arena.into_arena();
-    let r1 = arena.end(0) as u32;
-    let r2 = arena.end(r1 as usize) as u32;
-    let r3 = arena.end(r2 as usize) as u32;
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src: concorde_expand::tok::Source::new(bytes),
-        syms,
-        arena,
-        crates: vec![
-            CrateInfo {
-                name: "encase".into(),
-                edition: 2021,
-                root: 0,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "bevy_encase_derive".into(),
-                edition: 2021,
-                root: r1,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "bevy_render".into(),
-                edition: 2024,
-                root: r2,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![("encase".into(), 0), ("bevy_encase_derive".into(), 1)],
-            },
-            CrateInfo {
-                name: "bevy_anti_alias".into(),
-                edition: 2024,
-                root: r3,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![("bevy_render".into(), 2)],
-            },
+    let (mut ex, mut syn, roots) = multi_crate(
+        &[encase, bevy_encase_derive, bevy_render, bevy_anti_alias],
+        &[
+            ("encase", 2021, 0, &[]),
+            ("bevy_encase_derive", 2021, 1, &[]),
+            ("bevy_render", 2024, 2, &[("encase", 0), ("bevy_encase_derive", 1)]),
+            ("bevy_anti_alias", 2024, 3, &[("bevy_render", 2)]),
         ],
-    });
+    );
+    let r3 = roots[3];
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     let leaves = ex.body_leaves(r3);
@@ -1156,58 +989,15 @@ fn attr_scan_and_late_linked_submodules_keep_crate_renames() {
         // 9: late.rs (preloaded, linked only after Round 0 emits `pub mod late;`)
         "#[macro_export]\nmacro_rules! __late_kw { ($name:ident) => { pub struct $name; }; }\npub use __late_kw as late_kw;\nlate_kw!(LateGenerated);\n",
     ];
-    let mut bytes = Vec::new();
-    let mut fs = vec![0u32];
-    for f in files {
-        bytes.extend_from_slice(f.as_bytes());
-        fs.push(bytes.len() as u32);
-    }
-    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
-    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
-    let mut syn = Syn::new(2).unwrap();
-    let starts: Vec<u32> = (0..files.len()).map(|i| out.file_token_start[i]).collect();
-    let p = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let arena = p.arena.into_arena();
-    let mut roots = vec![0u32];
-    for _ in 1..files.len() {
-        let prev = *roots.last().unwrap() as usize;
-        roots.push(arena.end(prev) as u32);
-    }
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src: concorde_expand::tok::Source::new(bytes),
-        syms,
-        arena,
-        crates: vec![
-            CrateInfo {
-                name: "core".into(),
-                edition: 2024,
-                root: roots[0],
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "pm_stub".into(),
-                edition: 2024,
-                root: roots[1],
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "icu_locale_core".into(),
-                edition: 2024,
-                root: roots[2],
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![("core".into(), 0), ("pm_stub".into(), 1)],
-            },
+    let (mut ex, mut syn, roots) = multi_crate(
+        &files,
+        &[
+            ("core", 2024, 0, &[]),
+            ("pm_stub", 2024, 1, &[]),
+            ("icu_locale_core", 2024, 2, &[("core", 0), ("pm_stub", 1)]),
         ],
-    });
-    let mod_roots = roots.clone();
+    );
+    let mod_roots = roots;
     ex.mod_resolver = Some(ModResolver::new(move |ex, mod_node| {
         let name = ex.sym_text(ex.arena.payload[mod_node as usize]);
         match name.as_str() {
@@ -1229,13 +1019,8 @@ fn attr_scan_and_late_linked_submodules_keep_crate_renames() {
     assert_eq!(ex.pending_calls(), 0, "all macro calls must resolve; diags: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
     assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
-    let has_struct = |target: &str| {
-        (0..ex.arena.len()).any(|i| {
-            ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == target
-        })
-    };
-    assert!(has_struct("RegionalSubdivision"), "RegionalSubdivision must expand from 3-hop struct_keyword!");
-    assert!(has_struct("LateGenerated"), "LateGenerated must expand from macro-linked preloaded submodule");
+    assert!(has_struct(&ex, "RegionalSubdivision"), "RegionalSubdivision must expand from 3-hop struct_keyword!");
+    assert!(has_struct(&ex, "LateGenerated"), "LateGenerated must expand from macro-linked preloaded submodule");
 }
 
 /// Regression for Bevy 0.20.1 (`sysinfo-0.39.6/src/common/mod.rs:57-117`):
@@ -1278,13 +1063,8 @@ fn transcriber_preserves_doc_comments_for_nested_macros() {
         assert_eq!(ex.pending_calls(), 0, "depth_first={depth_first}: unresolved calls; diags: {:?}", ex.diags);
         assert!(ex.diags.is_empty(), "depth_first={depth_first}: unexpected diagnostics: {:?}", ex.diags);
         assert!(ex.syntax_errors.is_empty(), "depth_first={depth_first}: unexpected syntax errors: {:?}", ex.syntax_errors);
-        let has_struct = |target: &str| {
-            (0..ex.arena.len()).any(|i| {
-                ex.arena.kind(i) == concorde_expand::arena::k::STRUCT && ex.sym_text(ex.arena.payload[i]) == target
-            })
-        };
-        assert!(has_struct("Uid"), "depth_first={depth_first}: Uid must be generated by uid! -> xid!");
-        assert!(has_struct("Gid"), "depth_first={depth_first}: Gid must be generated by gid! -> xid!");
+        assert!(has_struct(&ex, "Uid"), "depth_first={depth_first}: Uid must be generated by uid! -> xid!");
+        assert!(has_struct(&ex, "Gid"), "depth_first={depth_first}: Gid must be generated by gid! -> xid!");
     }
     same(code);
 }
@@ -1327,53 +1107,15 @@ fn dollar_crate_submodule_reexport_does_not_self_loop_memoffset() {
             offset_of!(Header, tag)
         }
     "#;
-    let mut bytes = Vec::new();
-    let mut fs = vec![0u32];
-    for s in [core_src, memoffset_src, user_src] {
-        bytes.extend_from_slice(s.as_bytes());
-        fs.push(bytes.len() as u32);
-    }
-    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
-    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0, out.file_token_start[1], out.file_token_start[2]]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let arena = p.arena.into_arena();
-    let r1 = arena.end(0) as u32;
-    let r2 = arena.end(r1 as usize) as u32;
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src: concorde_expand::tok::Source::new(bytes),
-        syms,
-        arena,
-        crates: vec![
-            CrateInfo {
-                name: "core".into(),
-                edition: 2024,
-                root: 0,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "memoffset".into(),
-                edition: 2021,
-                root: r1,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![("core".into(), 0)],
-            },
-            CrateInfo {
-                name: "user".into(),
-                edition: 2024,
-                root: r2,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![("core".into(), 0), ("memoffset".into(), 1)],
-            },
+    let (mut ex, mut syn, roots) = multi_crate(
+        &[core_src, memoffset_src, user_src],
+        &[
+            ("core", 2024, 0, &[]),
+            ("memoffset", 2021, 1, &[("core", 0)]),
+            ("user", 2024, 2, &[("core", 0), ("memoffset", 1)]),
         ],
-    });
+    );
+    let r2 = roots[2];
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     let leaves = ex.body_leaves(r2);
@@ -1394,24 +1136,7 @@ fn body_macro_recursion_limit_terminates() {
         }
         fn f() { spin!(); }
     "#;
-    let (toks, src, syms) = support::lex(code);
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src,
-        syms,
-        arena: p.arena.into_arena(),
-        crates: vec![CrateInfo {
-            name: "t".into(),
-            edition: 2024,
-            root: 0,
-            cfg: Default::default(),
-            env: vec![],
-            deps: vec![],
-        }],
-    });
+    let (mut ex, mut syn) = single_crate("t", 2024, code);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     let leaves = ex.body_leaves(0);
@@ -1463,54 +1188,15 @@ fn resolve_cache_invalidates_on_late_use_and_respects_block_shadowing() {
             }
         }
     "#;
-    let mut bytes = dep_a.as_bytes().to_vec();
-    let s1 = bytes.len() as u32;
-    bytes.extend_from_slice(dep_b.as_bytes());
-    let s2 = bytes.len() as u32;
-    bytes.extend_from_slice(user.as_bytes());
-    let fs = [0u32, s1, s2, bytes.len() as u32];
-    let out = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
-    let toks = concorde_expand::tok::Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-    let syms = concorde_expand::tok::Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
-    let (f1_tok, f2_tok) = (out.file_token_start[1], out.file_token_start[2]);
-    let mut syn = Syn::new(2).unwrap();
-    let p = syn.parse(&toks, 0, toks.len(), &[0, f1_tok, f2_tok]).unwrap();
-    assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let arena = p.arena.into_arena();
-    let r1 = arena.end(0) as u32;
-    let r2 = arena.end(r1 as usize) as u32;
-    let mut ex = Expander::new(ExpandInput {
-        toks,
-        src: concorde_expand::tok::Source::new(bytes),
-        syms,
-        arena,
-        crates: vec![
-            CrateInfo {
-                name: "dep_a".into(),
-                edition: 2024,
-                root: 0,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "dep_b".into(),
-                edition: 2024,
-                root: r1,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![],
-            },
-            CrateInfo {
-                name: "user".into(),
-                edition: 2024,
-                root: r2,
-                cfg: Default::default(),
-                env: vec![],
-                deps: vec![("dep_a".into(), 0), ("dep_b".into(), 1)],
-            },
+    let (mut ex, mut syn, roots) = multi_crate(
+        &[dep_a, dep_b, user],
+        &[
+            ("dep_a", 2024, 0, &[]),
+            ("dep_b", 2024, 1, &[]),
+            ("user", 2024, 2, &[("dep_a", 0), ("dep_b", 1)]),
         ],
-    });
+    );
+    let r2 = roots[2];
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     assert!(ex.diags.is_empty(), "item diags: {:?}", ex.diags);

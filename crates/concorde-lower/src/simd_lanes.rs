@@ -95,11 +95,7 @@ impl Fx<'_, '_, '_> {
         }
         let vt = vals[0].1;
         let (et, n) = self.vec_shape(vt)?;
-        let mut ins = vec![];
-        for &(v, t) in vals {
-            let tl = self.tl(t)?;
-            ins.push(self.v_place(v, &tl));
-        }
+        let ins: Vec<Pl> = vals.iter().map(|&(v, t)| { let tl = self.tl(t)?; Ok(self.v_place(v, &tl)) }).collect::<R<_>>()?;
         if op == "bitmask" {
             return self.simd_bitmask(ins[0], et, n, ret).map(Some);
         }
@@ -183,40 +179,26 @@ impl Fx<'_, '_, '_> {
         self.st(out, TY_I64, acc);
         Ok(self.load_v(out, &rtl))
     }
-}
-
-impl Fx<'_, '_, '_> {
-    /// `maximumNumber(a, b)` / `minimumNumber(a, b)` of two float lanes (IEEE 754-2019, rustc's
-    /// `simd_maximum_number_nsz`, `simd_fmax`, and the scalar `maximum_number_nsz_f64` of `f64::max`): a NaN operand,
-    /// quiet or signaling, yields the other; of two equal operands the bits of both meet (`and` for the maximum, `or`
-    /// for the minimum), so of two zeros `max` is `+0.0` and `min` is `-0.0`, as AArch64's `fmaxnm` / `fminnm` that
-    /// rustc's builds use (`0.0f64.max(-0.0)` is `0.0`; core's fallback body gives the second operand, `-0.0`).
-    /// (libm's `fmax` / `fmin` gave a NaN for a signaling one.)
+    /// `maximumNumber(a, b)` / `minimumNumber(a, b)` of two float lanes (IEEE 754-2019, matching AArch64 `fmaxnm`/`fminnm`).
     pub fn lane_fmax(&mut self, max: bool, fty: u8, a: Slot, b: Slot) -> Slot {
         let d = self.tmp(fty);
         self.b.copy(fty, d, a);
         let (take_b, done) = (self.b.new_block(), self.b.new_block());
-        let nan_a = self.tmp(TY_I8);
-        self.b.bin(OP_FCMP_NE, fty, nan_a, a, a);
+        let nan_a = self.b.cmp_new(OP_FCMP_NE, fty, a, a);
         self.b.jmp_nz(nan_a, take_b);
-        let nan_b = self.tmp(TY_I8);
-        self.b.bin(OP_FCMP_NE, fty, nan_b, b, b);
+        let nan_b = self.b.cmp_new(OP_FCMP_NE, fty, b, b);
         self.b.jmp_nz(nan_b, done);
-        let better = self.tmp(TY_I8);
-        self.b.bin(if max { OP_FCMP_GT } else { OP_FCMP_LT }, fty, better, b, a);
+        let better = self.b.cmp_new(if max { OP_FCMP_GT } else { OP_FCMP_LT }, fty, b, a);
         self.b.jmp_nz(better, take_b);
-        let same = self.tmp(TY_I8);
-        self.b.bin(OP_FCMP_EQ, fty, same, a, b);
+        let same = self.b.cmp_new(OP_FCMP_EQ, fty, a, b);
         self.b.jmp_z(same, done);
         // Equal (`+0.0` and `-0.0` among them): the bits of both meet.
-        let ity = if fty == TY_F32 { TY_I32 } else { TY_I64 };
-        let w = if fty == TY_F32 { 4 } else { 8 };
+        let (ity, w) = if fty == TY_F32 { (TY_I32, 4) } else { (TY_I64, 8) };
         let p = self.obj(2 * w, w);
         self.st(p, fty, a);
         self.st(p.at(w), fty, b);
         let (x, y) = (self.ld(p, ity), self.ld(p.at(w), ity));
-        let z = self.tmp(ity);
-        self.b.bin(if max { OP_AND } else { OP_OR }, ity, z, x, y);
+        let z = self.b.bin_new(if max { OP_AND } else { OP_OR }, ity, x, y);
         self.st(p, ity, z);
         let r = self.ld(p, fty);
         self.b.copy(fty, d, r);
@@ -226,40 +208,23 @@ impl Fx<'_, '_, '_> {
         self.enter(done);
         d
     }
-}
 
-impl Fx<'_, '_, '_> {
-    /// The lane-wise memory and mask intrinsics: `simd_select_bitmask`, `simd_gather`, `simd_scatter`,
-    /// `simd_masked_load`, `simd_masked_store`, and the pointer-lane ones (`simd_cast_ptr`,
-    /// `simd_expose_provenance`, `simd_with_exposed_provenance`: the same bits; `simd_arith_offset`).
+    /// Lane-wise memory, mask, and pointer intrinsics (`simd_select_bitmask`, `simd_gather`/`scatter`, `simd_masked_*`, `simd_*_ptr`/`arith_offset`).
     fn simd_memory(&mut self, op: &str, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
         if !matches!(
             op,
-            "select_bitmask"
-                | "gather"
-                | "scatter"
-                | "masked_load"
-                | "masked_store"
-                | "cast_ptr"
-                | "expose_provenance"
-                | "with_exposed_provenance"
-                | "arith_offset"
+            "select_bitmask" | "gather" | "scatter" | "masked_load" | "masked_store"
+                | "cast_ptr" | "expose_provenance" | "with_exposed_provenance" | "arith_offset"
         ) {
             return Ok(None);
         }
-        let mut ins = vec![];
-        for &(v, t) in vals {
-            let tl = self.tl(t)?;
-            ins.push(self.v_place(v, &tl));
-        }
-        // The vector whose lanes the result (or the store) has: the last argument, or the only one.
-        let (data, dt) = match op {
-            // `simd_select_bitmask(mask, yes, no)`: `no` where a bit is clear.
-            "select_bitmask" => (2usize, vals[2].1),
-            "gather" | "scatter" => (0, vals[0].1),
-            "masked_load" | "masked_store" => (vals.len() - 1, vals[vals.len() - 1].1),
-            _ => (0, vals[0].1),
+        let ins: Vec<Pl> = vals.iter().map(|&(v, t)| { let tl = self.tl(t)?; Ok(self.v_place(v, &tl)) }).collect::<R<_>>()?;
+        let data = match op {
+            "select_bitmask" => 2usize,
+            "masked_load" | "masked_store" => vals.len() - 1,
+            _ => 0,
         };
+        let dt = vals[data].1;
         let (et, n) = self.vec_shape(dt)?;
         let etl = self.tl(et)?;
         let ety = etl.sc.ok_or("simd lane of a non-scalar")?;
@@ -276,36 +241,24 @@ impl Fx<'_, '_, '_> {
                 let pointee = self.cx.pointee(pt).ok_or("simd_arith_offset of non-pointers")?;
                 let sz = self.tl(pointee)?.size;
                 for i in 0..n as u32 {
-                    let p = self.ld(ins[0].at(8 * i), TY_PTR);
-                    let k = self.ld(ins[1].at(8 * i), TY_I64);
+                    let (p, k) = (self.ld(ins[0].at(8 * i), TY_PTR), self.ld(ins[1].at(8 * i), TY_I64));
                     let q = self.scaled_ptr(p, k, sz);
                     self.st(out.at(8 * i), TY_PTR, q);
                 }
             }
             _ => {
-                // The mask: lanes of a vector (all ones or zero), or the bits of an integer / byte array.
-                let mask_i = if op == "select_bitmask" {
-                    0
-                } else if op == "gather" || op == "scatter" {
-                    2
-                } else {
-                    0
-                };
-                let mt = vals[mask_i].1;
-                let mshape = self.vec_shape(mt).ok();
-                let mtl = self.tl(mt)?;
+                let mask_i = if matches!(op, "gather" | "scatter") { 2 } else { 0 };
+                let mshape = self.vec_shape(vals[mask_i].1).ok();
                 for i in 0..n {
                     let bit = match mshape {
                         Some((mte, _)) if op != "select_bitmask" => {
                             let ml = self.tl(mte)?;
                             let mty = ml.sc.ok_or("mask lane")?;
-                            let x = self.ld(ins[mask_i].at(i as u32 * ml.size), mty);
-                            let z = self.konst(mty, 0);
+                            let (x, z) = (self.ld(ins[mask_i].at(i as u32 * ml.size), mty), self.konst(mty, 0));
                             self.b.cmp_new(OP_ICMP_NE, mty, x, z)
                         }
                         _ => {
-                            let byte = self.ld(ins[mask_i].at((i / 8) as u32).at(0), TY_I8);
-                            let _ = &mtl;
+                            let byte = self.ld(ins[mask_i].at((i / 8) as u32), TY_I8);
                             let sh = self.tmp(TY_I8);
                             self.b.imm(OP_LSHRI, TY_I8, sh, byte, (i % 8) as u32);
                             let one = self.konst(TY_I8, 1);
@@ -320,21 +273,22 @@ impl Fx<'_, '_, '_> {
                             let y = self.ld(ins[1].at(off), ety);
                             self.st(out.at(off), ety, y);
                         }
-                        "gather" => {
+                        "gather" | "scatter" => {
                             let p = self.ld(ins[1].at(8 * i as u32), TY_PTR);
-                            let x = self.ld(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, ety);
-                            self.st(out.at(off), ety, x);
-                        }
-                        "scatter" => {
-                            let p = self.ld(ins[1].at(8 * i as u32), TY_PTR);
-                            let x = self.ld(ins[0].at(off), ety);
-                            self.st(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, ety, x);
+                            let at = self.deref_slot(p);
+                            if op == "gather" {
+                                let x = self.ld(at, ety);
+                                self.st(out.at(off), ety, x);
+                            } else {
+                                let x = self.ld(ins[0].at(off), ety);
+                                self.st(at, ety, x);
+                            }
                         }
                         "masked_load" | "masked_store" => {
                             let base = self.ld(ins[1], TY_PTR);
                             let iv = self.konst(TY_I64, i);
                             let p = self.scaled_ptr(base, iv, etl.size);
-                            let at = Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None };
+                            let at = self.deref_slot(p);
                             if op == "masked_load" {
                                 let x = self.ld(at, ety);
                                 self.st(out.at(off), ety, x);
@@ -350,9 +304,6 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
-        if stores {
-            return Ok(Some(V::Zst));
-        }
-        Ok(Some(self.load_v(out, &rtl)))
+        Ok(Some(if stores { V::Zst } else { self.load_v(out, &rtl) }))
     }
 }

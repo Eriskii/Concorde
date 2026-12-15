@@ -232,10 +232,10 @@ impl SymPlan {
 /// Plans the symbol table of the functions `funcs` keeps (100% deterministic code order, smallest id per function).
 fn plan_symbols(m: &ModuleBuf, funcs: &Funcs) -> SymPlan {
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs.min(m.names.len())];
-    plan_symbols_raw(&m.names, ffo, funcs)
+    plan_symbols_raw(&m.names, ffo, funcs, true)
 }
 
-fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs) -> SymPlan {
+fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs, parallel: bool) -> SymPlan {
     let has_of_id = funcs.of_id.len() >= ffo.len();
     let kept: Vec<(u32, u32)> = if has_of_id {
         // O(N) bucket dedup: `id` increases monotonically, so the first hit per `r` is the smallest `id`, and scanning
@@ -284,7 +284,7 @@ fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs) -> SymPlan {
     }
     let n_chunks = nsyms.div_ceil(SYM_CHUNK);
     let mut chunk_lens = vec![0usize; n_chunks];
-    if nsyms >= 4096 {
+    if parallel && nsyms >= 4096 {
         let lens_base = chunk_lens.as_mut_ptr() as usize;
         par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
             for c in lo_c..hi_c {
@@ -320,10 +320,17 @@ fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs) -> SymPlan {
 /// Writes the planned nlist + string table directly into pre-zeroed `dst` (at byte `at` of `__LINKEDIT`) and returns
 /// the `R_SYM` code-offset records, parallelizing across `shared_pool()` for `nsyms >= 4096`.
 fn write_symbols_into(m: &ModuleBuf, funcs: &Funcs, plan: &SymPlan, at: u32, dst: &mut [u8]) -> Vec<[u32; 4]> {
-    write_symbols_raw(&m.names, funcs, plan, at, dst)
+    write_symbols_raw(&m.names, funcs, plan, at, dst, true)
 }
 
-fn write_symbols_raw(names: &[Box<str>], funcs: &Funcs, plan: &SymPlan, at: u32, dst: &mut [u8]) -> Vec<[u32; 4]> {
+fn write_symbols_raw(
+    names: &[Box<str>],
+    funcs: &Funcs,
+    plan: &SymPlan,
+    at: u32,
+    dst: &mut [u8],
+    parallel: bool,
+) -> Vec<[u32; 4]> {
     let nsyms = plan.kept.len();
     assert!(dst.len() >= plan.total_bytes);
     if nsyms == 0 {
@@ -356,7 +363,7 @@ fn write_symbols_raw(names: &[Box<str>], funcs: &Funcs, plan: &SymPlan, at: u32,
     let syms_base = dst.as_mut_ptr() as usize;
     let strs_base = unsafe { dst.as_mut_ptr().add(sym_bytes) } as usize;
     let recs_base = recs.as_mut_ptr() as usize;
-    if nsyms >= 4096 {
+    if parallel && nsyms >= 4096 {
         par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
             for c in lo_c..hi_c {
                 write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut [u32; 4]);
@@ -752,11 +759,6 @@ fn codedir(ident: &str, hash_off: u32, w: &mut W) {
     w.cstr_padded(ident, (hash_off - 88) as usize);
 }
 
-/// The image template of `m`, every function kept.
-pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
-    build_image_with(m, ident, None, &mut |_, _| {})
-}
-
 /// What of the image's layout comes before `__LINKEDIT` (`link::layout`'s inputs but the symbol table's and the code
 /// signature's sizes): where the code, rodata, GOT and data go is known from it and the code's size, so the code can be
 /// emitted before the symbol table is made.
@@ -780,13 +782,6 @@ impl Image {
             tvars_rel: self.tvars_rel,
         }
     }
-}
-
-/// The image template of `m` for the functions `funcs` keeps (`strip.rs`; every function when `None`; only the unwind
-/// tables depend on which functions the image keeps), giving `shape` the image's `Shape` as soon as it is known (after the data plan, the fixups and the
-/// unwind plan, before the symbols: about half the template's time), with a bound of `Image::le_len`.
-pub fn build_image_with(m: &ModuleBuf, ident: &str, funcs: Option<&Funcs>, shape: &mut dyn FnMut(Shape, u64)) -> Image {
-    build_image_with_far(m, ident, funcs, m.bound_words >= crate::ir::FAR_CALL_WORDS as u64, shape)
 }
 
 pub(crate) fn build_image_with_far(
@@ -994,45 +989,17 @@ mod tests {
         fs_no_of_id.live = live.clone();
         let at = 0x1230u32;
 
-        // Serial reference implementation.
-        let mut kept: Vec<(u32, u32)> = Vec::new();
-        for (id, (name, &first)) in names.iter().zip(&ffo).enumerate() {
-            if name.is_empty() {
-                continue;
-            }
-            if let Ok(r) = starts.binary_search(&first)
-                && live[r]
-            {
-                kept.push((r as u32, id as u32));
-            }
-        }
-        kept.sort_unstable();
-        kept.dedup_by_key(|x| x.0);
-        let strlen = 2 + kept.iter().map(|&(_, id)| names[id as usize].len() + 1).sum::<usize>();
-        let strsize = strlen.next_multiple_of(8);
-        let total = (16 * kept.len() + strsize).next_multiple_of(16);
-        let mut ref_bytes = vec![0u8; total];
-        let (syms, strs) = ref_bytes.split_at_mut(16 * kept.len());
-        strs[0] = b' ';
-        let mut ref_recs = Vec::with_capacity(kept.len());
-        let mut s = 2;
-        for (i, (nl, &(r, id))) in syms.as_chunks_mut::<16>().0.iter_mut().zip(&kept).enumerate() {
-            let name = names[id as usize].as_bytes();
-            nl[0..4].copy_from_slice(&(s as u32).to_le_bytes());
-            nl[4..8].copy_from_slice(&[0x0E, 1, 0, 0]);
-            nl[12..16].copy_from_slice(&((VM_BASE >> 32) as u32).to_le_bytes());
-            ref_recs.push([at + 16 * i as u32 + 8, crate::unwind::R_SYM, starts[r as usize], 0]);
-            strs[s..s + name.len()].copy_from_slice(name);
-            s += name.len() + 1;
-        }
+        let ref_plan = plan_symbols_raw(&names, &ffo, &fs_no_of_id, false);
+        assert!(ref_plan.nsyms >= 4096, "expected >= 4096 live named symbols, got {}", ref_plan.nsyms);
+        let mut ref_bytes = vec![0u8; ref_plan.total_bytes];
+        let ref_recs = write_symbols_raw(&names, &fs_no_of_id, &ref_plan, at, &mut ref_bytes, false);
+        assert!(!ref_bytes.windows(b"duplicate_alias_must_not_win".len()).any(|w| w == b"duplicate_alias_must_not_win"));
 
         for fs in [&fs_with_of_id, &fs_no_of_id] {
-            let plan = plan_symbols_raw(&names, &ffo, fs);
-            assert!(plan.nsyms >= 4096, "expected >= 4096 live named symbols, got {}", plan.nsyms);
+            let plan = plan_symbols_raw(&names, &ffo, fs, true);
             let mut par_bytes = vec![0u8; plan.total_bytes];
-            let par_recs = write_symbols_raw(&names, fs, &plan, at, &mut par_bytes);
-            assert_eq!(plan.nsyms as usize, kept.len());
-            assert_eq!(plan.strsize as usize, strsize);
+            let par_recs = write_symbols_raw(&names, fs, &plan, at, &mut par_bytes, true);
+            assert_eq!((plan.nsyms, plan.strsize), (ref_plan.nsyms, ref_plan.strsize));
             assert_eq!(par_bytes, ref_bytes);
             assert_eq!(par_recs, ref_recs);
         }

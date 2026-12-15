@@ -519,32 +519,15 @@ pub fn install(w: &mut World, t: EnvTable) -> EnvStats {
 #[cfg(test)]
 mod tests {
     use super::{build, build_beside};
+    use crate::test_util::{base_tcx, def, empty_world, impl_rec};
     use concorde_resolve::consts::dk;
-    use concorde_ty::consts::{NONE, pk, tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::consts::LANG;
-    use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, LangDefs, Pred};
-    use concorde_ty::solve_cpu::{Solver, Status, Tcx, World, simp_of};
+    use concorde_ty::consts::{NONE, pk, tk, ty};
+    use concorde_ty::solve_cpu::world::Pred;
+    use concorde_ty::solve_cpu::{Solver, Status, Tcx, simp_of};
 
     #[test]
     fn build_beside_and_build_freeze_tcx_and_share_goal_cache_isolated_from_base() {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        let mut base = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
+        let mut base = base_tcx();
         let u8_ty = ty::UINT0;
         let args_u8 = base.intern_list(&[u8_ty]);
         let self_param = base.mk(tk::PARAM, 0, 0);
@@ -554,61 +537,26 @@ mod tests {
         let (n0, p0) = (base.n_ents(), base.pool_len());
 
         // Defs: 0=mod, 1=trait SupTr, 2=trait MyTr (super: &Self: SupTr), 3=impl MyTr for u8, 4=fn f where u8: MyTr.
-        let n_defs = 5usize;
         let u8_simp = simp_of(&base, u8_ty);
-        let mut tseg = vec![[0, NONE, 0]; n_defs];
-        tseg[2] = [0, NONE, 1];
-        let mut pred_first = vec![0u32; n_defs];
-        let mut pred_count = vec![0u32; n_defs];
-        pred_first[2] = 0;
-        pred_count[2] = 1;
-        pred_first[4] = 1;
-        pred_count[4] = 1;
-        let w = World {
-            defs: vec![
-                DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 2, node: 0 },
-                DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 },
-                DefInfo { kind: dk::FN, parent: 0, name: 3, node: 0 },
-            ],
-            gen_total: vec![0, 1, 1, 0, 0],
-            gen_own: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            pred_first,
-            pred_count,
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
-            ],
-            impls: vec![ImplRec {
-                def: 3,
-                trait_def: 2,
-                self_ty: u8_ty,
-                flags: 0,
-                simp: u8_simp,
-                tref: args_u8,
-                node: 0,
-                reservation: false,
-            }],
-            impl_trait: vec![NONE, NONE, NONE, 2, NONE],
-            tent: vec![[2, u8_simp, 0]],
-            tseg,
-            spec_parent: vec![NONE],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
+        let mut w = empty_world(5);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 1), def(dk::TRAIT, 0, 2), def(dk::IMPL, 0, 0), def(dk::FN, 0, 3)];
+        (w.gen_total[1], w.gen_total[2]) = (1, 1);
+        (w.pred_first[2], w.pred_count[2], w.pred_first[4], w.pred_count[4]) = (0, 1, 1, 1);
+        w.preds = vec![
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
+        ];
+        w.impls.push(impl_rec(3, 2, u8_ty, u8_simp, args_u8));
+        w.impl_trait[3] = 2;
+        w.tent = vec![[2, u8_simp, 0]];
+        w.tseg[2] = [0, NONE, 1];
 
         let (dst, table) = build_beside(&w, &base, &[4], 2);
         assert!(dst.n_ents() > n0, "elaborating `&Self: SupTr` for `u8: MyTr` must intern `&u8`");
         assert!(dst.pool_len() > p0, "elaborating `&Self: SupTr` must intern `[&u8]`");
-        // Frozen invariant: every newly imported type and list lives in `dst`'s immutable base tables.
         assert!(dst.is_base_ty(dst.n_ents() as u32 - 1));
         assert!(dst.is_base_list(dst.pool_len() as u32));
 
-        // Clones of `dst` share one `SharedGoalCache` lock-free.
         let mut s1 = Solver::with_envs(&w, dst.clone(), table.view());
         let mut s2 = Solver::with_envs(&w, dst.clone(), table.view());
         let m1 = s1.eval(2, &[u8_ty], 0);
@@ -618,68 +566,31 @@ mod tests {
         assert_eq!(s2.stats.root_hits, 1, "post-env clones must share SharedGoalCache");
         assert_eq!(s2.stats.goals, 0, "shared cache hit must not drive solver goals");
 
-        // Isolation invariant: `base`'s `SharedGoalCache` must remain isolated from `dst`'s.
         let mut s_base = Solver::new(&w, base.clone());
         let mb = s_base.eval(2, &[u8_ty], 0);
         assert_eq!(mb.ans, m1.ans);
         assert_eq!(s_base.stats.root_hits, 0, "base SharedGoalCache must not read post-env cache");
         assert!(s_base.stats.goals > 0);
 
-        // Synchronous `build` likewise freezes `tcx` and shares `SharedGoalCache` across clones.
         let mut sync_tcx = base.clone();
         let sync_table = build(&w, &mut sync_tcx, &[4], 2);
-        assert_eq!(sync_tcx.n_ents(), dst.n_ents());
-        assert_eq!(sync_tcx.pool_len(), dst.pool_len());
+        assert_eq!((sync_tcx.n_ents(), sync_tcx.pool_len()), (dst.n_ents(), dst.pool_len()));
         assert!(sync_tcx.is_base_ty(sync_tcx.n_ents() as u32 - 1));
         let mut ss1 = Solver::with_envs(&w, sync_tcx.clone(), sync_table.view());
         let mut ss2 = Solver::with_envs(&w, sync_tcx.clone(), sync_table.view());
         assert_eq!(ss1.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
         assert_eq!(ss2.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
-        assert_eq!(ss2.stats.root_hits, 1);
-        assert_eq!(ss2.stats.goals, 0);
+        assert_eq!((ss2.stats.root_hits, ss2.stats.goals), (1, 0));
     }
 
     #[test]
     fn try_from_fn_env_clauses_match_solver_new_bit_for_bit() {
         use concorde_ty::solve_cpu::goal::Clause;
 
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        let mut base = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
-
-        // Defs:
-        // 0: mod
-        // 1: trait FnOnce<Args> { type Output; }
-        // 2: assoc_ty FnOnce::Output
-        // 3: trait FnMut<Args>: FnOnce<Args>
-        // 4: trait FromResidual<R>
-        // 5: trait Try: FromResidual<<Self as Try>::Residual> { type Output; type Residual; }
-        // 6: assoc_ty Try::Output
-        // 7: assoc_ty Try::Residual
-        // 8: fn try_from_fn<T, N, R, F> where F: FnMut<(usize,)>, <F as FnOnce<(usize,)>>::Output = R,
-        //                                     R: Try, <R as Try>::Output = T
-        let p_self = base.mk(tk::PARAM, 0, 0);
-        let p_args = base.mk(tk::PARAM, 1, 1);
-        let p_t = base.mk(tk::PARAM, 0, 10);
-        let p_r = base.mk(tk::PARAM, 2, 12);
-        let p_f = base.mk(tk::PARAM, 3, 13);
-        let usize_ty = ty::UINT0 + 5;
-        let tup_usize_args = base.intern_list(&[usize_ty]);
-        let tup_usize = base.mk(tk::TUPLE, tup_usize_args, 0);
+        let mut base = base_tcx();
+        let (p_self, p_args) = (base.mk(tk::PARAM, 0, 0), base.mk(tk::PARAM, 1, 1));
+        let (p_t, p_r, p_f) = (base.mk(tk::PARAM, 0, 10), base.mk(tk::PARAM, 2, 12), base.mk(tk::PARAM, 3, 13));
+        let tup_usize = base.tuple(&[ty::UINT0 + 5]);
 
         let fnmut_super_args = base.intern_list(&[p_self, p_args]);
         let self_try_args = base.intern_list(&[p_self]);
@@ -693,81 +604,59 @@ mod tests {
         let r_res_proj = base.mk(tk::ALIAS_PROJ, 7, r_try_args);
         base.freeze();
 
-        let n_defs = 9usize;
-        let mut pred_first = vec![0u32; n_defs];
-        let mut pred_count = vec![0u32; n_defs];
-        pred_first[3] = 0;
-        pred_count[3] = 1;
-        pred_first[5] = 1;
-        pred_count[5] = 1;
-        pred_first[8] = 2;
-        pred_count[8] = 4;
-        let w = World {
-            defs: vec![
-                DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 },
-                DefInfo { kind: dk::ASSOC_TY, parent: 1, name: 2, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 3, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 4, node: 0 },
-                DefInfo { kind: dk::TRAIT, parent: 0, name: 5, node: 0 },
-                DefInfo { kind: dk::ASSOC_TY, parent: 5, name: 6, node: 0 },
-                DefInfo { kind: dk::ASSOC_TY, parent: 5, name: 7, node: 0 },
-                DefInfo { kind: dk::FN, parent: 0, name: 8, node: 0 },
-            ],
-            gen_total: vec![0, 2, 2, 2, 2, 1, 1, 1, 4],
-            gen_own: vec![0, 2, 0, 2, 2, 1, 0, 0, 4],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            pred_first,
-            pred_count,
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: fnmut_super_args, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: try_super_args, b: 4 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: f_fn_args, b: 3 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: f_out_proj, b: p_r },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: r_try_args, b: 5 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: r_out_proj, b: p_t },
-            ],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
+        let mut w = empty_world(9);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 1),
+            def(dk::ASSOC_TY, 1, 2),
+            def(dk::TRAIT, 0, 3),
+            def(dk::TRAIT, 0, 4),
+            def(dk::TRAIT, 0, 5),
+            def(dk::ASSOC_TY, 5, 6),
+            def(dk::ASSOC_TY, 5, 7),
+            def(dk::FN, 0, 8),
+        ];
+        w.gen_total = vec![0, 2, 2, 2, 2, 1, 1, 1, 4];
+        w.gen_own = vec![0, 2, 0, 2, 2, 1, 0, 0, 4];
+        (w.pred_first[3], w.pred_count[3]) = (0, 1);
+        (w.pred_first[5], w.pred_count[5]) = (1, 1);
+        (w.pred_first[8], w.pred_count[8]) = (2, 4);
+        w.preds = vec![
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: fnmut_super_args, b: 1 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: try_super_args, b: 4 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: f_fn_args, b: 3 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: f_out_proj, b: p_r },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: r_try_args, b: 5 },
+            Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: r_out_proj, b: p_t },
+        ];
 
         let (dst, beside_tab) = build_beside(&w, &base, &[8], 2);
         let mut sync_tcx = base.clone();
         let sync_tab = build(&w, &mut sync_tcx, &[8], 2);
-        assert_eq!(sync_tcx.n_ents(), dst.n_ents());
-        assert_eq!(sync_tcx.pool_len(), dst.pool_len());
+        assert_eq!((sync_tcx.n_ents(), sync_tcx.pool_len()), (dst.n_ents(), dst.pool_len()));
         assert_eq!(sync_tab.envs, beside_tab.envs);
 
         let mut s_new = Solver::new(&w, base.clone());
         let direct_clauses = s_new.env_clauses(8);
-        let env_idx = *beside_tab.env_of.get(&8).expect("try_from_fn env") as usize;
-        let table_clauses = &beside_tab.envs[env_idx];
+        let table_clauses = &beside_tab.envs[*beside_tab.env_of.get(&8).expect("try_from_fn env") as usize];
         assert_eq!(table_clauses.len(), direct_clauses.len());
 
         fn same_ty(ta: &Tcx, a: u32, tb: &Tcx, b: u32) -> bool {
-            let ea = ta.ent(a);
-            let eb = tb.ent(b);
-            if ea[0] != eb[0] {
-                return false;
-            }
-            match ea[0] {
-                tk::TUPLE => ea[2] == eb[2] && same_list(ta, ea[1], tb, eb[1]),
-                tk::ADT | tk::ALIAS_PROJ | tk::FN_DEF | tk::CLOSURE => {
-                    ea[1] == eb[1] && same_list(ta, ea[2], tb, eb[2])
+            let (ea, eb) = (ta.ent(a), tb.ent(b));
+            ea[0] == eb[0]
+                && match ea[0] {
+                    tk::TUPLE => ea[2] == eb[2] && same_list(ta, ea[1], tb, eb[1]),
+                    tk::ADT | tk::ALIAS_PROJ | tk::FN_DEF | tk::CLOSURE => {
+                        ea[1] == eb[1] && same_list(ta, ea[2], tb, eb[2])
+                    }
+                    tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
+                        ea[2] == eb[2] && same_ty(ta, ea[1], tb, eb[1])
+                    }
+                    _ => ea[1] == eb[1] && ea[2] == eb[2],
                 }
-                tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
-                    ea[2] == eb[2] && same_ty(ta, ea[1], tb, eb[1])
-                }
-                _ => ea[1] == eb[1] && ea[2] == eb[2],
-            }
         }
         fn same_list(ta: &Tcx, a: u32, tb: &Tcx, b: u32) -> bool {
-            let la = ta.list(a);
-            let lb = tb.list(b);
+            let (la, lb) = (ta.list(a), tb.list(b));
             la.len() == lb.len() && la.iter().zip(lb).all(|(&x, &y)| same_ty(ta, x, tb, y))
         }
         for (&tc, &dc) in table_clauses.iter().zip(&direct_clauses) {
@@ -785,24 +674,16 @@ mod tests {
             }
         }
 
-        // Both `Solver::with_envs` and `Solver::new` must normalize `<R as Try>::Output` -> `T`,
-        // `<F as FnOnce<(usize,)>>::Output` -> `R`, and prove `R: Try`, `R: FromResidual<R::Residual>`, and `F: FnOnce`.
         let mut s_env = Solver::with_envs(&w, dst.clone(), beside_tab.view());
-        let e_tab = s_env.env_of_def(8);
-        let e_new = s_new.env_of_def(8);
-        let sol = s_env.project(6, &[p_r], e_tab);
-        assert_eq!(s_env.term(&sol), p_t);
-        let sol = s_new.project(6, &[p_r], e_new);
-        assert_eq!(s_new.term(&sol), p_t);
-        let sol = s_env.project(2, &[p_f, tup_usize], e_tab);
-        assert_eq!(s_env.term(&sol), p_r);
-        let sol = s_new.project(2, &[p_f, tup_usize], e_new);
-        assert_eq!(s_new.term(&sol), p_r);
-        assert_eq!(s_env.eval(5, &[p_r], e_tab).ans.status, Status::Ok);
-        assert_eq!(s_new.eval(5, &[p_r], e_new).ans.status, Status::Ok);
-        assert_eq!(s_env.eval(4, &[p_r, r_res_proj], e_tab).ans.status, Status::Ok);
-        assert_eq!(s_new.eval(4, &[p_r, r_res_proj], e_new).ans.status, Status::Ok);
-        assert_eq!(s_env.eval(1, &[p_f, tup_usize], e_tab).ans.status, Status::Ok);
-        assert_eq!(s_new.eval(1, &[p_f, tup_usize], e_new).ans.status, Status::Ok);
+        let (e_tab, e_new) = (s_env.env_of_def(8), s_new.env_of_def(8));
+        for (item, args, expect) in [(6, &[p_r][..], p_t), (2, &[p_f, tup_usize][..], p_r)] {
+            let s1 = s_env.project(item, args, e_tab);
+            let s2 = s_new.project(item, args, e_new);
+            assert_eq!((s_env.term(&s1), s_new.term(&s2)), (expect, expect));
+        }
+        for (tr, args) in [(5, &[p_r][..]), (4, &[p_r, r_res_proj][..]), (1, &[p_f, tup_usize][..])] {
+            assert_eq!(s_env.eval(tr, args, e_tab).ans.status, Status::Ok);
+            assert_eq!(s_new.eval(tr, args, e_new).ans.status, Status::Ok);
+        }
     }
 }

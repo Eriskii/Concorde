@@ -24,56 +24,30 @@ struct Toks {
 }
 
 impl Toks {
-    fn peek(&self) -> &str {
-        self.t.get(self.i).map_or("", |s| s.as_str())
-    }
-
-    fn peek2(&self) -> &str {
-        self.t.get(self.i + 1).map_or("", |s| s.as_str())
-    }
-
+    fn peek(&self) -> &str { self.t.get(self.i).map_or("", String::as_str) }
+    fn peek2(&self) -> &str { self.t.get(self.i + 1).map_or("", String::as_str) }
     fn next(&mut self) -> String {
         let s = self.peek().to_string();
         self.i += 1;
         s
     }
-
     fn eat(&mut self, s: &str) -> bool {
         let hit = self.peek() == s;
-        if hit {
-            self.i += 1;
-        }
+        self.i += hit as usize;
         hit
     }
-
     fn expect(&mut self, s: &str) -> R<()> {
         if self.eat(s) { Ok(()) } else { Err(format!("offset_of: expected `{s}`, found `{}`", self.peek())) }
     }
-
-    /// `::` (two `:` tokens, or one).
     fn eat_path_sep(&mut self) -> bool {
-        if self.peek() == "::" {
-            self.i += 1;
-            return true;
-        }
-        if self.peek() == ":" && self.peek2() == ":" {
-            self.i += 2;
-            return true;
-        }
-        false
+        let n = if self.peek() == "::" { 1 } else if self.peek() == ":" && self.peek2() == ":" { 2 } else { 0 };
+        self.i += n;
+        n > 0
     }
-
-    /// A lifetime (`'a`, or `'` then `a`).
     fn eat_lifetime(&mut self) -> bool {
-        if self.peek() == "'" {
-            self.i += 2;
-            return true;
-        }
-        if self.peek().starts_with('\'') {
-            self.i += 1;
-            return true;
-        }
-        false
+        let n = if self.peek() == "'" { 2 } else if self.peek().starts_with('\'') { 1 } else { 0 };
+        self.i += n;
+        n > 0
     }
 }
 
@@ -126,8 +100,7 @@ impl Fx<'_, '_, '_> {
         let mut it = fields.iter();
         while let Some(name) = it.next() {
             let tl = self.tl(t)?;
-            // On an enum the name is a variant's, then its field's (offset_of_enum).
-            let vi = match self.cx.kind_of(t) {
+            let (vi, fname) = match self.cx.kind_of(t) {
                 Kind::Adt(a) if a.kind == AdtKind::Enum => {
                     let def = self.cx.ent(t)[1];
                     let vs = self.cx.f.variants.get(&def).cloned().unwrap_or_default();
@@ -135,15 +108,11 @@ impl Fx<'_, '_, '_> {
                         .iter()
                         .position(|&v| self.cx.name_str(v) == *name)
                         .ok_or_else(|| format!("offset_of: no variant {name}"))?;
-                    let field = it.next().ok_or("offset_of: a variant without a field")?;
-                    let (fi, ft) = self.offset_of_field(t, vi, field)?;
-                    off += self.field_off(&tl, vi, fi)? as u64;
-                    t = ft;
-                    continue;
+                    (vi, it.next().ok_or("offset_of: a variant without a field")?)
                 }
-                _ => 0,
+                _ => (0, name),
             };
-            let (fi, ft) = self.offset_of_field(t, vi, name)?;
+            let (fi, ft) = self.offset_of_field(t, vi, fname)?;
             off += self.field_off(&tl, vi, fi)? as u64;
             t = ft;
         }
@@ -391,22 +360,17 @@ impl Fx<'_, '_, '_> {
                 p.ends_with(&tail) || p.starts_with(&pre) || alt.iter().any(|a| p.starts_with(a))
             });
         }
-        if cands.len() > 1 {
-            let same: Vec<u32> =
-                cands.iter().copied().filter(|&d| self.cx.f.krate.get(d as usize).copied() == krate).collect();
-            if !same.is_empty() {
-                cands = same;
+        let narrow = |cands: &mut Vec<u32>, keep: &dyn Fn(u32) -> bool| {
+            if cands.len() > 1 {
+                let same: Vec<u32> = cands.iter().copied().filter(|&d| keep(d)).collect();
+                if !same.is_empty() {
+                    *cands = same;
+                }
             }
-        }
-        if cands.len() > 1 {
-            let same: Vec<u32> =
-                cands.iter().copied().filter(|&d| self.cx.f.module_of.get(d as usize).copied() == module).collect();
-            if !same.is_empty() {
-                cands = same;
-            }
-        }
-        // A name the prelude brings (`Option`, `Result`, `Vec`, `String`, `Box`): its item over the aliases of that
-        // name (`io::Result`, `fmt::Result`).
+        };
+        narrow(&mut cands, &|d| self.cx.f.krate.get(d as usize).copied() == krate);
+        narrow(&mut cands, &|d| self.cx.f.module_of.get(d as usize).copied() == module);
+        // Prelude items (`Option`, `Result`, `Vec`, `String`, `Box`) win over same-named aliases.
         if cands.len() > 1 && names.len() == 1 {
             const PRELUDE: &[&str] =
                 &["core::option::", "core::result::", "alloc::vec::", "alloc::string::", "alloc::boxed::"];

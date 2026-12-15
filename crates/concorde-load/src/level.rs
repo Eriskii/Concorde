@@ -190,7 +190,6 @@ impl Loaded {
                 known: &known,
                 syms: crate::walk::SymSpans::Arrays { lo: lex.sym_lo(), hi: lex.sym_hi() },
                 strip,
-                lazy: self.st.opts.lazy,
             };
             let threads = if st.tokens < merge::SMALL_TOKENS { 1 } else { pool.threads() };
             let found: Mutex<Vec<(usize, Found)>> = Mutex::new(Vec::new());

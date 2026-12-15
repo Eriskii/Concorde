@@ -55,40 +55,36 @@ impl Claims {
         }
     }
 
-    /// The claim index of `words` (pre-hashed as `hash`), and `Some(arc)` when this call made the claim (the first to
-    /// ask for it). Hits allocate nothing.
     fn claim_slice(&self, hash: u64, words: &[u32]) -> (u32, Option<Arc<[u32]>>) {
+        let alloc = || {
+            let g = self.next.fetch_add(1, Ordering::Relaxed);
+            let arc: Arc<[u32]> = Arc::from(words);
+            self.forms.set(g, arc.clone());
+            (g, arc)
+        };
         let mut t = self.stripes[hash as usize % STRIPES].0.lock().unwrap();
         match t.entry(hash) {
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                if let Bucket::One(w, prev_g) = o.get() {
+            std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                Bucket::One(w, prev_g) => {
                     if w.as_ref() == words {
                         return (*prev_g, None);
                     }
                     let (prev, prev_g) = (w.clone(), *prev_g);
-                    let g = self.next.fetch_add(1, Ordering::Relaxed);
-                    let arc: Arc<[u32]> = Arc::from(words);
-                    self.forms.set(g, arc.clone());
+                    let (g, arc) = alloc();
                     *o.get_mut() = Bucket::Many(vec![(prev, prev_g), (arc.clone(), g)]);
-                    return (g, Some(arc));
+                    (g, Some(arc))
                 }
-                if let Bucket::Many(v) = o.get_mut() {
+                Bucket::Many(v) => {
                     if let Some(&(_, g)) = v.iter().find(|(w, _)| w.as_ref() == words) {
                         return (g, None);
                     }
-                    let g = self.next.fetch_add(1, Ordering::Relaxed);
-                    let arc: Arc<[u32]> = Arc::from(words);
-                    self.forms.set(g, arc.clone());
+                    let (g, arc) = alloc();
                     v.push((arc.clone(), g));
                     (g, Some(arc))
-                } else {
-                    unreachable!()
                 }
-            }
+            },
             std::collections::hash_map::Entry::Vacant(v) => {
-                let g = self.next.fetch_add(1, Ordering::Relaxed);
-                let arc: Arc<[u32]> = Arc::from(words);
-                self.forms.set(g, arc.clone());
+                let (g, arc) = alloc();
                 v.insert(Bucket::One(arc.clone(), g));
                 (g, Some(arc))
             }

@@ -388,68 +388,27 @@ impl Solver<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util::{def, imp, tcx};
     use super::*;
     use crate::consts::{NONE, ty};
-    use crate::interner::TyView;
-    use crate::solve_cpu::world::{DefInfo, ImplRec, World};
+    use crate::solve_cpu::world::{Pred, World};
     use concorde_resolve::consts::dk;
 
-    /// Whole-program impl-leakage regression (`miniz_oxide` vs `serde_json`): crate 0 (`core`) defines
-    /// `impl PartialEq<u32> for u32`, crate 1 (`miniz_oxide`) depends only on crate 0, and crate 2 (`serde_json`)
-    /// depends on crate 0 and defines `impl PartialEq<Value> for u32`. Solving `u32: PartialEq<?0>` with
-    /// `cur_krate = Some(1)` must filter out crate 2's impl and bind `?0 = u32` (`Status::Ok`), while
-    /// `Some(2)` and `None` see both impls (`Status::Ambig`).
     #[test]
     fn downstream_impl_is_filtered_by_crate_visibility() {
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[(ty::UINT0 + 2) as usize] = [tk::UINT, 2, 0, 0];
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let mut tcx = tcx();
         let u32_ty = ty::UINT0 + 2;
-
-        // Defs: 0 mod, 1 trait PartialEq<Rhs>, 2 struct Value, 3 impl PartialEq<u32> for u32 (crate 0),
-        //       4 impl PartialEq<Value> for u32 (crate 2).
         let value_ty = tcx.adt(2, &[]);
-        let tref_u32 = tcx.intern_list(&[u32_ty, u32_ty]);
-        let tref_val = tcx.intern_list(&[u32_ty, value_ty]);
+        let (tref_u32, tref_val) = (tcx.intern_list(&[u32_ty, u32_ty]), tcx.intern_list(&[u32_ty, value_ty]));
         let simp_u32 = simp_of(&tcx, u32_ty);
-
-        let def = |kind| DefInfo { kind, parent: 0, ..Default::default() };
         let w = World {
-            defs: vec![
-                DefInfo { kind: dk::MOD, parent: NONE, ..Default::default() },
-                def(dk::TRAIT),
-                def(dk::STRUCT),
-                def(dk::IMPL),
-                def(dk::IMPL),
-            ],
+            defs: vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 0), def(dk::STRUCT, 0, 0), def(dk::IMPL, 0, 0), def(dk::IMPL, 0, 0)],
             gen_total: vec![0, 2, 0, 0, 0],
             gen_own: vec![0, 2, 0, 0, 0],
             pred_first: vec![0; 5],
             pred_count: vec![0; 5],
-            impls: vec![
-                ImplRec {
-                    def: 3,
-                    trait_def: 1,
-                    self_ty: u32_ty,
-                    flags: 0,
-                    simp: simp_u32,
-                    tref: tref_u32,
-                    node: 0,
-                    reservation: false,
-                },
-                ImplRec {
-                    def: 4,
-                    trait_def: 1,
-                    self_ty: u32_ty,
-                    flags: 0,
-                    simp: simp_u32,
-                    tref: tref_val,
-                    node: 0,
-                    reservation: false,
-                },
-            ],
+            impls: vec![imp(&tcx, 3, 1, u32_ty, tref_u32, 0), imp(&tcx, 4, 1, u32_ty, tref_val, 0)],
             impl_krate: vec![0, 2],
-            // crate 0 -> {0}, crate 1 -> {0, 1}, crate 2 -> {0, 2}
             crate_deps: vec![vec![0b001], vec![0b011], vec![0b101]],
             impl_trait: vec![NONE, NONE, NONE, 1, 1],
             tent: vec![[1, simp_u32, 0], [1, simp_u32, 1]],
@@ -457,74 +416,47 @@ mod tests {
             spec_parent: vec![NONE; 2],
             ..Default::default()
         };
-
         let mut s = Solver::new(&w, tcx);
         let rv = s.tcx.infer(9, 0);
-
-        // Default (`None`): both impls visible -> Ambig.
         assert_eq!(s.eval(1, &[u32_ty, rv], 0).ans.status, Status::Ambig);
-
-        // Upstream crate 1 (`miniz_oxide`): crate 2's impl is invisible -> Ok, ?9 = u32.
-        s.set_krate(Some(1));
-        let sol = s.eval(1, &[u32_ty, rv], 0);
-        assert_eq!(sol.ans.status, Status::Ok);
-        assert_eq!(s.bindings(&sol), vec![(9, u32_ty)]);
-
-        // Downstream crate 2 (`serde_json`): cache cleared on crate switch, both impls visible -> Ambig.
-        s.set_krate(Some(2));
-        assert_eq!(s.eval(1, &[u32_ty, rv], 0).ans.status, Status::Ambig);
-
-        // Back to crate 1: Ok again.
-        s.set_krate(Some(1));
-        let sol2 = s.eval(1, &[u32_ty, rv], 0);
-        assert_eq!(sol2.ans.status, Status::Ok);
-        assert_eq!(s.bindings(&sol2), vec![(9, u32_ty)]);
+        for (kr, want_ok) in [(1, true), (2, false), (1, true)] {
+            s.set_krate(Some(kr));
+            let sol = s.eval(1, &[u32_ty, rv], 0);
+            assert_eq!(sol.ans.status, if want_ok { Status::Ok } else { Status::Ambig });
+            if want_ok {
+                assert_eq!(s.bindings(&sol), vec![(9, u32_ty)]);
+            }
+        }
     }
 
-    /// `alloc/src/boxed/iter.rs` + `bitvec::vec::iter::extend` regression:
-    /// `impl<T> !Iterator for &mut Box<[T]>` must NOT reject `&mut <I as IntoIterator>::IntoIter: Iterator` (where
-    /// `match_impl` only defers `Box<[T]> == <I as IntoIterator>::IntoIter`) or `&mut ?0: Iterator` (where `match_impl`
-    /// constrains `?0 = Box<[T]>`), while still rejecting concrete `&mut Box<[u8]>: Iterator`.
     #[test]
     fn negative_impl_does_not_reject_rigid_proj_or_open_infer_var() {
-        use crate::solve_cpu::world::Pred;
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let mut tcx = tcx();
         let u8_ty = ty::UINT0;
-
-        // Defs:
-        // 0 mod, 1 trait Iterator, 2 trait IntoIterator, 3 assoc_ty IntoIterator::IntoIter,
-        // 4 struct Box<T>,
-        // 5 impl<Y: Iterator> Iterator for &mut Y,
-        // 6 impl<T> !Iterator for &mut Box<[T]>,
-        // 7 impl<X: Iterator> IntoIterator for X, 8 assoc_ty (impl 7)::IntoIter = X,
-        // 9 fn test_zip<I: IntoIterator>.
         let p0 = tcx.mk(tk::PARAM, 0, 1);
         let ref_mut_p0 = tcx.mk(tk::REF_MUT, p0, 0);
         let slice_p0 = tcx.mk(tk::SLICE, p0, 0);
         let box_slice_p0 = tcx.adt(4, &[slice_p0]);
         let ref_mut_box_slice_p0 = tcx.mk(tk::REF_MUT, box_slice_p0, 0);
-
         let slice_u8 = tcx.mk(tk::SLICE, u8_ty, 0);
         let box_slice_u8 = tcx.adt(4, &[slice_u8]);
         let ref_mut_box_slice_u8 = tcx.mk(tk::REF_MUT, box_slice_u8, 0);
-
         let i_into_iter = tcx.alias(3, &[p0]);
         let ref_mut_i_into_iter = tcx.mk(tk::REF_MUT, i_into_iter, 0);
-
-        let tref_iter_refmut = tcx.intern_list(&[ref_mut_p0]);
-        let tref_neg_iter_box = tcx.intern_list(&[ref_mut_box_slice_p0]);
-        let tref_into_blanket = tcx.intern_list(&[p0]);
-        let pred_p0 = tcx.intern_list(&[p0]);
-        let pred_into_iter_proj = tcx.intern_list(&[i_into_iter]);
-
+        let (tref_iter_refmut, tref_neg_iter_box, tref_into_blanket, pred_p0, pred_into_iter_proj) = (
+            tcx.intern_list(&[ref_mut_p0]),
+            tcx.intern_list(&[ref_mut_box_slice_p0]),
+            tcx.intern_list(&[p0]),
+            tcx.intern_list(&[p0]),
+            tcx.intern_list(&[i_into_iter]),
+        );
         let simp_refmut = simp_of(&tcx, ref_mut_p0);
-        let def = |kind, parent, name| DefInfo { kind, parent, name, ..Default::default() };
         let mut assoc = super::super::tcx::FxMap::default();
         assoc.insert((7, super::super::world::NS_TYPE | 42), 8);
         let mut trait_tys = super::super::tcx::FxMap::default();
         trait_tys.insert(2, vec![3]);
+        let mut imp_blanket = imp(&tcx, 7, 2, p0, tref_into_blanket, 0);
+        imp_blanket.simp = u32::MAX;
         let w = World {
             defs: vec![
                 def(dk::MOD, NONE, 0),
@@ -544,46 +476,15 @@ mod tests {
             pred_first: vec![0, 0, 0, 0, 1, 1, 2, 2, 3, 3],
             pred_count: vec![0, 0, 0, 1, 0, 1, 0, 1, 0, 1],
             preds: vec![
-                // def 3 (IntoIterator::IntoIter): item bound `<Self as IntoIterator>::IntoIter: Iterator`
                 Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: pred_into_iter_proj, b: 1 },
-                // def 5 (impl Iterator for &mut Y): Y: Iterator
                 Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p0, b: 1 },
-                // def 7 (impl IntoIterator for X): X: Iterator
                 Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p0, b: 1 },
-                // def 9 (fn test_zip<I: IntoIterator>): I: IntoIterator
                 Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p0, b: 2 },
             ],
             impls: vec![
-                ImplRec {
-                    def: 5,
-                    trait_def: 1,
-                    self_ty: ref_mut_p0,
-                    flags: 0,
-                    simp: simp_refmut,
-                    tref: tref_iter_refmut,
-                    node: 0,
-                    reservation: false,
-                },
-                ImplRec {
-                    def: 6,
-                    trait_def: 1,
-                    self_ty: ref_mut_box_slice_p0,
-                    flags: iflag::NEG,
-                    simp: simp_refmut,
-                    tref: tref_neg_iter_box,
-                    node: 0,
-                    reservation: false,
-                },
-                ImplRec {
-                    def: 7,
-                    trait_def: 2,
-                    self_ty: p0,
-                    flags: 0,
-                    simp: u32::MAX,
-                    tref: tref_into_blanket,
-                    node: 0,
-                    reservation: false,
-                },
+                imp(&tcx, 5, 1, ref_mut_p0, tref_iter_refmut, 0),
+                imp(&tcx, 6, 1, ref_mut_box_slice_p0, tref_neg_iter_box, iflag::NEG),
+                imp_blanket,
             ],
             impl_trait: vec![NONE, NONE, NONE, NONE, NONE, 1, 1, 2, NONE, NONE],
             tent: vec![[1, simp_refmut, 0], [1, simp_refmut, 1], [2, u32::MAX, 2]],
@@ -593,22 +494,13 @@ mod tests {
             trait_tys,
             ..Default::default()
         };
-
         let mut s = Solver::new(&w, tcx);
         let env = s.env_of_def(9);
-
-        // 1. `&mut <I as IntoIterator>::IntoIter: Iterator` must hold (not killed by `!Iterator for &mut Box<[T]>`).
         assert_eq!(s.eval(1, &[ref_mut_i_into_iter], env).ans.status, Status::Ok);
-
-        // 2. `<&mut <I as IntoIterator>::IntoIter as IntoIterator>::IntoIter` normalizes to `&mut <I as IntoIterator>::IntoIter`.
         let proj = s.project(3, &[ref_mut_i_into_iter], env);
         assert_eq!(proj.ans.status, Status::Ok);
         assert_eq!(s.term(&proj), ref_mut_i_into_iter);
-
-        // 3. Concrete `&mut Box<[u8]>: Iterator` is still rejected by the negative impl.
         assert_eq!(s.eval(1, &[ref_mut_box_slice_u8], env).ans.status, Status::No);
-
-        // 4. Open `&mut ?0: Iterator` is Ambig (not killed with Status::No by `!Iterator for &mut Box<[T]>`).
         let open_y = s.tcx.infer(5, 0);
         let ref_mut_open = s.tcx.mk(tk::REF_MUT, open_y, 0);
         assert_eq!(s.eval(1, &[ref_mut_open], env).ans.status, Status::Ambig);

@@ -23,7 +23,7 @@ mod stream;
 pub mod symbols;
 pub mod toks;
 pub mod walk;
-pub use driver::{LazyStats, Loader};
+pub use driver::Loader;
 pub use output::{Capacity, LibCrate, LoadOptions, Loaded, UserCrate};
 pub use stream::{StreamStats, gpu_lex_files_count, prewarm_gpu_lexer, warm_gpu_lexer};
 

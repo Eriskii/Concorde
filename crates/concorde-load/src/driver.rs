@@ -14,7 +14,7 @@ use std::time::Instant;
 
 /// The loader's thread pool, created once per process (starting it overlaps file reading). The level-by-level
 /// loader's own pools (a lexer and a header parser, each with its own spinning threads) are only started if that
-/// loader runs (`LoadOptions::stream` off, a custom parser, `Loaded::load_lazy`, or the fallback).
+/// loader runs (`LoadOptions::stream` off, a custom parser, or the fallback).
 pub struct Loader {
     pool: Pool,
     lex_threads: usize,
@@ -214,10 +214,8 @@ impl Loader {
                 opts,
                 crate_cfg,
                 file_cx: Vec::new(),
-                lazy: Vec::new(),
                 name_fixups: Vec::new(),
                 inflight: None,
-                syms_indexed: true,
             },
         };
         let stream = ld.st.opts.stream && !self.custom_parser;
@@ -305,15 +303,6 @@ fn std_crate_row(spec: &CrateSpec, cfg: &CfgSet) -> CrateRow {
     }
 }
 
-/// What a `load_lazy` call added.
-#[derive(Clone, Debug, Default)]
-pub struct LazyStats {
-    pub files: usize,
-    pub tokens: usize,
-    pub nodes: usize,
-    pub ms: f64,
-}
-
 impl Loaded {
     fn run_levels(&mut self, lo: &Loader, mut pending: Vec<Pending>) -> Result<(), String> {
         while !pending.is_empty() {
@@ -336,35 +325,5 @@ impl Loaded {
             }
         }
         self.st.name_fixups = left;
-    }
-
-    /// Modules recorded as lazy and not read yet (`core_arch`, `core_simd`).
-    pub fn lazy_modules(&self) -> Vec<u32> {
-        self.st.lazy.iter().filter(|l| !l.done).map(|l| l.module).collect()
-    }
-
-    /// Reads a lazy module and everything below it, appending to the columns (earlier indices do not change).
-    /// Does nothing if it was loaded already.
-    pub fn load_lazy(&mut self, lo: &Loader, module: u32) -> Result<LazyStats, String> {
-        let t0 = Instant::now();
-        let Some(e) = self.st.lazy.iter_mut().find(|l| l.module == module && !l.done) else {
-            return Ok(LazyStats::default());
-        };
-        if !self.st.syms_indexed {
-            let src = &self.src.bytes()[..self.src_len];
-            self.syms.rebuild_index(src);
-            self.st.syms_indexed = true;
-        }
-        e.done = true;
-        let (crate_id, cands, path) = (e.crate_id, e.cands.clone(), e.path.clone());
-        let before = (self.files.len(), self.n_tokens, self.n_nodes);
-        let pending = vec![Pending { crate_id, module, kind: PendKind::Module, cands, includer: NONE, path }];
-        self.run_levels(lo, pending)?;
-        Ok(LazyStats {
-            files: self.files.len() - before.0,
-            tokens: self.n_tokens - before.1,
-            nodes: self.n_nodes - before.2,
-            ms: t0.elapsed().as_secs_f64() * 1e3,
-        })
     }
 }

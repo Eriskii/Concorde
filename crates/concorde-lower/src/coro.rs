@@ -1,21 +1,5 @@
-//! Coroutines: `#[coroutine]` closures, `async` blocks and fns, `gen` blocks (`concorde_ty::consts::coro`).
-//!
-//! A coroutine value is laid out as rustc lays it out (`concorde_layout::calc_coro`): its upvars, a tag (the state) and
-//! the locals saved across suspension points, overlapping per point. Its body is one function (`kind::CORO`) taking
-//! `(self, resume argument, mode)`:
-//! - An object of the body (locals, temporaries, awaited futures) that is live across a suspension point lives in the
-//!   coroutine, any other one in the frame; the slots live across a suspension point (values in flight, drop flags)
-//!   are saved into the coroutine when the body suspends there and restored when it resumes (`coro_live.rs`).
-//! - State 0 is unresumed, 1 returned, 2 poisoned (a panic unwound out of it), `3 + k` suspended at suspend point k.
-//! - Mode 0 resumes: it dispatches on the state and goes on after suspend point k (a `yield` has the resume argument as
-//!   its value). Mode 1 drops: the entries live at suspend point k (unresumed: the by-value captures) are dropped, as a
-//!   panic there would drop them.
-//! - `yield v` returns `CoroutineState::Yielded(v)` (`Some(v)` for `gen`), the body's value `Complete(r)` (`None`,
-//!   `Poll::Ready(r)`), and `.await` returns `Poll::Pending` while the awaited future is pending.
-//!
-//! What the body saves comes from its lowering, so before a shard first lays out a coroutine type it lowers that
-//! coroutine's body into a scratch module to measure it (`Cx::measure_coros`); lowering is deterministic, and the real
-//! lowering checks it saves the same.
+//! Coroutines: `#[coroutine]` closures, `async` blocks/fns, `gen` blocks (`concorde_ty::consts::coro`).
+//! State 0 = unresumed, 1 = returned, 2 = poisoned, `3 + k` = suspended at point `k`; mode 0 resumes, mode 1 drops.
 
 use crate::R;
 use crate::abi::Abi;
@@ -147,10 +131,11 @@ impl Cx<'_> {
             }
             let mut shape = self.coro.last.take().ok_or("a coroutine body that measured nothing")?;
             if used_placeholder.is_some() && self.coro.placeholders.is_empty() {
-                // Fixed-point verify with the real shape while `lc.table` is still detached: a valid
-                // `Box::pin(self_fn()).await` converges immediately (or in 2 passes if the real size crosses the 16B
-                // ABI threshold), whereas an invalid self-containing `self_fn().await` grows strictly on every pass
-                // and is rejected.
+                let evict = |cx: &mut Self| {
+                    cx.lc.tcx.coro_body.remove(&x);
+                    cx.tls.remove(&x);
+                    cx.lc.remove_cached(x);
+                };
                 let mut converged = false;
                 for _ in 0..2 {
                     self.lc.tcx.coro_body.insert(x, shape.clone());
@@ -161,9 +146,7 @@ impl Cx<'_> {
                     let vr = self.scratch_lower(key.clone());
                     self.coro.verifying = None;
                     if let Err(e) = vr {
-                        self.lc.tcx.coro_body.remove(&x);
-                        self.tls.remove(&x);
-                        self.lc.remove_cached(x);
+                        evict(self);
                         if let Some(tb) = self.coro.saved_table.take() {
                             self.lc.table = Some(tb);
                         }
@@ -180,9 +163,7 @@ impl Cx<'_> {
                     self.lc.table = Some(tb);
                 }
                 if !converged {
-                    self.lc.tcx.coro_body.remove(&x);
-                    self.tls.remove(&x);
-                    self.lc.remove_cached(x);
+                    evict(self);
                     return Err(format!("the coroutine {} holds itself", self.show(x)));
                 }
             } else {
@@ -295,17 +276,12 @@ impl Fx<'_, '_, '_> {
             && !fx.cx.is_unsized(t)
         {
             let p = fx.ld(local, TY_PTR);
-            let pl = Pl { b: Base::Ptr(p), off: 0, meta: None };
-            if fx.cx.needs_async_drop(t) {
-                fx.async_drop_value(pl, t)?;
-            } else {
-                fx.drop_value(pl, t)?;
-            }
+            let pl = Pl::ptr(p);
+            if fx.cx.needs_async_drop(t) { fx.async_drop_value(pl, t)?; } else { fx.drop_value(pl, t)?; }
             fx.emit_return(Some((V::Zst, c.ret)))?;
             return fx.finish();
         }
         let body = if fx.nk(node) == k::E_CLOSURE {
-            // The first resume argument binds the parameter (a copy: the parameter is the next resume's).
             let kids = fx.kids(node);
             if let Some(&pn) = kids.iter().find(|&&c| fx.nk(c) == k::PARAM) {
                 let p = fx.coro_arg_copy()?;
@@ -321,10 +297,7 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
-    /// The by-move future of an `async` closure (`kind::CORO_MOVE`, `coro::CL_MOVE`): it owns the closure and the call's
-    /// arguments (its upvars), and when first resumed calls the closure's body on them (by reference; a `FnOnce`
-    /// closure by value) and awaits the future that returns. It drops the closure after that future (rustc's by-move
-    /// body drops the captures it took after its locals); unresumed, the closure, then the arguments.
+    /// By-move future of an `async` closure (`kind::CORO_MOVE`): owns closure and call args, calls body, awaits future.
     pub fn lower_coro_move(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let (tb, node, cty) = cx.coro_of_key(&key)?;
         let owner = tb.def;
@@ -334,20 +307,17 @@ impl Fx<'_, '_, '_> {
         let [clo_ty, args_ty] = ups[..] else { return Err("by-move future without (closure, args)".into()) };
         let (_, _, c) = fx.coro_begin(cty, node)?;
         let (cpl, apl) = (Pl { b: Base::Obj(0), off: 0, meta: None }, Pl { b: Base::Obj(1), off: 0, meta: None });
-        // Unresumed, the arguments are dropped first (rustc's by-move body: the call's arguments, then the captures).
         let mut ents = vec![];
         for (pl, t) in [(apl, args_ty), (cpl, clo_ty)] {
             if fx.cx.needs_drop(t) {
                 let flag = fx.flag_slot();
-                let one = fx.konst(TY_I8, 1);
-                fx.b.copy(TY_I8, flag, one);
+                fx.set_flag(flag, 1);
                 let e = fx.new_ent(pl, t, flag);
                 fx.scopes[0].push(e);
                 ents.push(e);
             }
         }
         fx.cf_mut().start_ents = ents.clone();
-        // The arguments move into the call; a `FnOnce` closure's body owns its environment.
         let e = fx.cx.ent(clo_ty);
         let cargs = fx.cx.list(e[2]);
         let once = cargs[cargs.len() - 3] == ty::INT0 + 2;
@@ -376,23 +346,14 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
-    /// The parameters, the coroutine state (`CoroFx`) and the entry of a coroutine body lowering of type `cty`
-    /// (`node`: where its resumed-after panics point). Returns the coroutine pointer, the upvars' offsets (unused: a
-    /// coroutine body reaches its upvars as objects, `Fx::cap_field`) and the coroutine's parts; code emitted next runs
-    /// when it starts (state 0).
     fn coro_begin(&mut self, cty: u32, node: u32) -> R<(concorde_codegen::ir::Slot, Vec<u32>, Coro)> {
         let c = self.cx.tcx().coro_of(cty).ok_or("not a coroutine")?;
         let state_ty = self.cx.coro_state_ty(c)?;
         self.ret_ty = state_ty;
-        // The analysis at the end rebuilds the control flow from the blocks placed (`coro_live.rs`).
         self.b.placed = Some(vec![]);
-        // Parameters: [sret], self, the resume argument, the mode.
-        let rabi = self.abi_of_ty(state_ty)?;
-        let aabi = self.abi_of_ty(c.resume)?;
+        let (rabi, aabi) = (self.abi_of_ty(state_ty)?, self.abi_of_ty(c.resume)?);
         let mut irtys = vec![];
-        if rabi == Abi::Ind {
-            irtys.push(TY_PTR);
-        }
+        if rabi == Abi::Ind { irtys.push(TY_PTR); }
         irtys.push(TY_PTR);
         match aabi {
             Abi::Zst => {}
@@ -410,8 +371,8 @@ impl Fx<'_, '_, '_> {
         let env = slots[si];
         si += 1;
         let arg = match aabi {
-            Abi::Zst => Pl { b: Base::Ptr(env), off: 0, meta: None },
-            Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
+            Abi::Zst => Pl::ptr(env),
+            Abi::Ind => Pl::ptr(slots[si]),
             _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
         };
         if aabi != Abi::Zst {
@@ -582,34 +543,31 @@ impl Fx<'_, '_, '_> {
         self.cf_mut().tag_ops.push(i);
     }
 
+    /// Builds variant `vi` of enum `ty` with optional single payload field.
+    fn coro_enum_val(&mut self, ty: u32, vi: usize, payload: Option<(V, u32)>) -> R<V> {
+        let tl = self.tl(ty)?;
+        let p = self.obj(tl.size, tl.align);
+        self.set_variant(p, ty, vi)?;
+        if let Some((v, t)) = payload {
+            let fp = self.field_pl(p, ty, vi, 0)?;
+            let ftl = self.tl(t)?;
+            self.store_v(fp, v, &ftl);
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
     /// An `async gen` body's `Poll::Ready(Some(v))` (`Some(v)`), or `Poll::Ready(None)` (`None`).
     fn coro_ready_opt(&mut self, v: Option<(V, u32)>) -> R<V> {
         let st = self.cf().state_ty;
         let opt = *self.cx.targs(st).first().ok_or("async gen state without Option")?;
-        let tl = self.tl(opt)?;
-        let p = self.obj(tl.size, tl.align);
-        self.set_variant(p, opt, v.is_some() as usize)?;
-        if let Some((v, t)) = v {
-            let fp = self.field_pl(p, opt, 1, 0)?;
-            let ftl = self.tl(t)?;
-            self.store_v(fp, v, &ftl);
-        }
-        let ov = self.load_v(p, &tl);
+        let ov = self.coro_enum_val(opt, v.is_some() as usize, v)?;
         self.coro_state_value(0, Some((ov, opt)))
     }
 
     /// A value of the body's result type (`CoroutineState` / `Poll` / `Option`): variant `vi` with `payload`.
     fn coro_state_value(&mut self, vi: usize, payload: Option<(V, u32)>) -> R<V> {
         let st = self.cf().state_ty;
-        let tl = self.tl(st)?;
-        let p = self.obj(tl.size, tl.align);
-        self.set_variant(p, st, vi)?;
-        if let Some((v, t)) = payload {
-            let fp = self.field_pl(p, st, vi, 0)?;
-            let ftl = self.tl(t)?;
-            self.store_v(fp, v, &ftl);
-        }
-        Ok(self.load_v(p, &tl))
+        self.coro_enum_val(st, vi, payload)
     }
 
     /// Suspends: records the live entries (the drop path of this point), stores state `3 + k`, saves what is live (the
@@ -690,18 +648,13 @@ impl Fx<'_, '_, '_> {
         );
         let alias = self.cx.tcx().alias(into_ty, &[et]);
         let fut = self.cx.norm(alias)?;
-        // In a block's tail before 2024, the `into_future` result is a temporary of the enclosing scope: rustc's unwind
-        // chains of the calls from here on end with its storage, below the block's locals, so they share no drop with
-        // earlier ones (which decides the drop flags a coroutine keeps). A marker entry that drops nothing (its flag is
-        // never set) stands for it.
         if let Some(depth) = self.tail_level {
             let flag = self.flag_slot();
-            let mut e = self.new_ent(Pl { b: Base::Ptr(self.cf().env), off: 0, meta: None }, ty::UNIT, flag);
+            let mut e = self.new_ent(Pl::ptr(self.cf().env), ty::UNIT, flag);
             e.depth = depth;
             self.temps.push(e);
         }
         let fv = self.call_def(into_future, vec![et], vec![(v, et)], fut)?;
-        // The awaited future: a local of the `await` expression, dropped when it is done.
         self.push_scope();
         let ftl = self.tl(fut)?;
         let aw = self.obj(ftl.size, ftl.align);
@@ -709,8 +662,7 @@ impl Fx<'_, '_, '_> {
         self.store_v(aw, fv, &ftl);
         if self.cx.needs_drop(fut) {
             let flag = self.flag_slot();
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, one);
+            self.set_flag(flag, 1);
             let ent = self.new_ent(aw, fut, flag);
             self.scopes.last_mut().unwrap().push(ent);
         }
@@ -779,17 +731,16 @@ impl Fx<'_, '_, '_> {
         let drop_blk = self.b.new_block();
         self.b.jmp_cmp(OP_JMP_NE, TY_I64, mode, zero, drop_blk);
         self.jmp_state(st, kc, tag, UNRESUMED, start);
-        // Resumed after completion or a panic: rustc's panics (a `gen` block keeps returning `None`, an `async gen`
-        // one `Ready(None)`), without a pad.
+        // Resumed after completion or a panic: rustc's panics (a `gen`/`async gen` keeps returning `None`/`Ready(None)`).
         let (done, poisoned) = match flavor {
-            coro::PLAIN => ("panic_const_coroutine_resumed", "panic_const_coroutine_resumed_panic"),
-            coro::ASYNC => ("panic_const_async_fn_resumed", "panic_const_async_fn_resumed_panic"),
-            coro::ASYNC_GEN => ("", "panic_const_async_gen_fn_resumed_panic"),
-            _ => ("", "panic_const_gen_fn_none_panic"),
+            coro::PLAIN => ("panic_const::panic_const_coroutine_resumed", "panic_const::panic_const_coroutine_resumed_panic"),
+            coro::ASYNC => ("panic_const::panic_const_async_fn_resumed", "panic_const::panic_const_async_fn_resumed_panic"),
+            coro::ASYNC_GEN => ("", "panic_const::panic_const_async_gen_fn_resumed_panic"),
+            _ => ("", "panic_const::panic_const_gen_fn_none_panic"),
         };
         let saved = self.unwind_override.replace(0);
-        let pb = self.panic_block(const_path(poisoned), &[]);
-        let db = if done.is_empty() { None } else { Some(self.panic_block(const_path(done), &[])) };
+        let pb = self.panic_block(poisoned, &[]);
+        let db = (!done.is_empty()).then(|| self.panic_block(done, &[]));
         self.unwind_override = saved;
         self.jmp_state(st, kc, tag, POISONED, pb);
         let none_blk = self.b.new_block();
@@ -892,17 +843,5 @@ impl Fx<'_, '_, '_> {
         self.b.ret();
         self.b.block();
         Ok(())
-    }
-}
-
-/// The path under `core::panicking` of a `panic_const` lang item fn.
-fn const_path(name: &str) -> &'static str {
-    match name {
-        "panic_const_coroutine_resumed" => "panic_const::panic_const_coroutine_resumed",
-        "panic_const_coroutine_resumed_panic" => "panic_const::panic_const_coroutine_resumed_panic",
-        "panic_const_async_fn_resumed" => "panic_const::panic_const_async_fn_resumed",
-        "panic_const_async_fn_resumed_panic" => "panic_const::panic_const_async_fn_resumed_panic",
-        "panic_const_async_gen_fn_resumed_panic" => "panic_const::panic_const_async_gen_fn_resumed_panic",
-        _ => "panic_const::panic_const_gen_fn_none_panic",
     }
 }

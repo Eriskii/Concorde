@@ -54,6 +54,16 @@ fn bsearch_partition_order(keys: &[u64]) -> Vec<u64> {
 }
 
 impl Fx<'_, '_, '_> {
+    fn eval_stmt_expr(&mut self, e: u32) -> R<()> {
+        let (v, t) = self.expr_t(e)?;
+        if self.cx.needs_drop(t) {
+            let tl = self.tl(t)?;
+            let p = self.v_place(v, &tl);
+            self.reg_temp(p, t);
+        }
+        Ok(())
+    }
+
     pub fn stmt(&mut self, c: u32) -> R<()> {
         let mark = self.temps.len();
         self.coro_stmt_begin();
@@ -61,30 +71,16 @@ impl Fx<'_, '_, '_> {
             k::STMT_LET => self.let_stmt(c)?,
             k::STMT_EXPR | k::STMT_SEMI => {
                 let kids = self.kids(c);
-                if kids.is_empty() {
-                    // Empty macro expansion in statement position.
-                } else if kids.iter().any(|&k_| matches!(self.nk(k_), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI)) {
+                if kids.iter().any(|&k_| matches!(self.nk(k_), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI)) {
                     for k_ in kids {
                         if matches!(self.nk(k_), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI) {
                             self.stmt(k_)?;
                         } else {
-                            let (v, t) = self.expr_t(k_)?;
-                            if self.cx.needs_drop(t) {
-                                let tl = self.tl(t)?;
-                                let p = self.v_place(v, &tl);
-                                self.reg_temp(p, t);
-                            }
+                            self.eval_stmt_expr(k_)?;
                         }
                     }
-                } else {
-                    let e = kids[0];
-                    let (v, t) = self.expr_t(e)?;
-                    // (A zero-sized value with drop glue, `B;` for a unit struct with a `Drop` impl, is dropped too.)
-                    if self.cx.needs_drop(t) {
-                        let tl = self.tl(t)?;
-                        let p = self.v_place(v, &tl);
-                        self.reg_temp(p, t);
-                    }
+                } else if let Some(&e) = kids.first() {
+                    self.eval_stmt_expr(e)?;
                 }
             }
             kd => return Err(format!("unsupported statement {}", concorde_check::ast::k::kind_name(kd))),
@@ -275,8 +271,18 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Declares the bindings of a `let` pattern without an initializer (identifiers inside tuples and parentheses).
+    /// Declares the bindings of a `let` pattern without an initializer.
     fn declare_uninit(&mut self, pat: u32) -> R<()> {
+        let declare_names = |fx: &mut Self, p: u32| -> R<Vec<(u32, u32)>> {
+            let mut names = vec![];
+            fx.pat_names(p, &mut names);
+            for &(_, node) in &names {
+                let t = fx.nty(node)?;
+                let r = fx.binding_root(node);
+                fx.declare_local(r, t)?;
+            }
+            Ok(names)
+        };
         match self.nk(pat) {
             k::PAT_IDENT if self.tb.body.res[pat as usize] == 0 && self.fl(pat) & k::F_HAS_SUB == 0 => {
                 let t = self.nty(pat)?;
@@ -284,16 +290,9 @@ impl Fx<'_, '_, '_> {
             }
             k::PAT_TUPLE | k::PAT_PAREN => self.kids(pat).into_iter().try_for_each(|p| self.declare_uninit(p)),
             k::PAT_WILD => Ok(()),
-            // `let (x, Ok(y) | Err(y));`: the first alternative's bindings, in its order, which the others' share.
             k::PAT_OR => {
                 let alts = self.kids(pat);
-                let mut first = vec![];
-                self.pat_names(alts[0], &mut first);
-                for &(_, node) in &first {
-                    let t = self.nty(node)?;
-                    let r = self.binding_root(node);
-                    self.declare_local(r, t)?;
-                }
+                let first = declare_names(self, alts[0])?;
                 for &a in &alts[1..] {
                     let mut names = vec![];
                     self.pat_names(a, &mut names);
@@ -308,18 +307,7 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(())
             }
-            // `let Type { field: _, .. };` (memoffset's field check) and other irrefutable patterns: their bindings
-            // (often none) are declared, uninitialized.
-            k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF => {
-                let mut names = vec![];
-                self.pat_names(pat, &mut names);
-                for (_, node) in names {
-                    let t = self.nty(node)?;
-                    let r = self.binding_root(node);
-                    self.declare_local(r, t)?;
-                }
-                Ok(())
-            }
+            k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF => declare_names(self, pat).map(|_| ()),
             kd => Err(format!("`let` without an initializer binds a {} pattern", k::kind_name(kd))),
         }
     }
@@ -426,26 +414,24 @@ impl Fx<'_, '_, '_> {
             && matches!(ir_ty, TY_I8 | TY_I16 | TY_I32 | TY_I64)
         {
             BSearchMode::Int { ir_ty, signed }
-        } else if kd == tk::ADT && self.cx.w.kind(self.cx.ent(sty)[1]) == dk::ENUM {
-            let tl = self.tl(sty)?;
-            if matches!(tl.l.variants, concorde_layout::data::Variants::Multiple { .. }) {
-                BSearchMode::Enum { enum_ty: sty, peel_ref: false }
-            } else {
-                return Ok(None);
-            }
-        } else if matches!(kd, tk::REF | tk::REF_MUT)
-            && let Some(pt) = self.cx.pointee(sty)
-            && self.cx.tkind(pt) == tk::ADT
-            && self.cx.w.kind(self.cx.ent(pt)[1]) == dk::ENUM
-        {
-            let tl = self.tl(pt)?;
-            if matches!(tl.l.variants, concorde_layout::data::Variants::Multiple { .. }) {
-                BSearchMode::Enum { enum_ty: pt, peel_ref: true }
-            } else {
-                return Ok(None);
-            }
         } else {
-            return Ok(None);
+            let (enum_ty, peel_ref) = if kd == tk::ADT {
+                (sty, false)
+            } else if matches!(kd, tk::REF | tk::REF_MUT)
+                && let Some(pt) = self.cx.pointee(sty)
+                && self.cx.tkind(pt) == tk::ADT
+            {
+                (pt, true)
+            } else {
+                return Ok(None);
+            };
+            let ed = self.cx.ent(enum_ty)[1];
+            if self.cx.w.kind(ed) != dk::ENUM
+                || !matches!(self.tl(enum_ty)?.l.variants, concorde_layout::data::Variants::Multiple { .. })
+            {
+                return Ok(None);
+            }
+            BSearchMode::Enum { enum_ty, peel_ref }
         };
 
         let mut seen: FxMap<u64, bool> = FxMap::default();
@@ -573,14 +559,13 @@ impl Fx<'_, '_, '_> {
 
     /// Extracts `(0, variant_index)` keys for an enum arm; returns `Some(has_inner)` or `None` if ineligible.
     fn extract_enum_keys(&self, pat: u32, peel_ref: bool, out: &mut Vec<(i64, u64)>) -> Option<bool> {
-        let want_adj = if peel_ref { 1u32 } else { 0u32 };
-        let check_adj = |node: u32| -> bool {
-            self.tb.padj.get(&node).copied().unwrap_or(0) == want_adj
-                && self.tb.pderef.get(&node).copied().unwrap_or(0) == 0
-        };
+        let want_adj = u32::from(peel_ref);
         match self.nk(pat) {
-            k::PAT_PATH => {
-                if !check_adj(pat) {
+            kd @ (k::PAT_PATH | k::PAT_IDENT | k::PAT_TUPLE_STRUCT | k::PAT_STRUCT) => {
+                if (kd == k::PAT_IDENT && self.tb.body.res[pat as usize] == 0)
+                    || self.tb.padj.get(&pat).copied().unwrap_or(0) != want_adj
+                    || self.tb.pderef.get(&pat).copied().unwrap_or(0) != 0
+                {
                     return None;
                 }
                 let d = self.pat_def(pat)?;
@@ -588,29 +573,7 @@ impl Fx<'_, '_, '_> {
                     return None;
                 }
                 out.push((0, self.cx.variant_of_def(d) as u64));
-                Some(false)
-            }
-            k::PAT_IDENT => {
-                if self.tb.body.res[pat as usize] == 0 || !check_adj(pat) {
-                    return None;
-                }
-                let d = self.pat_def(pat)?;
-                if self.cx.w.kind(d) != dk::VARIANT {
-                    return None;
-                }
-                out.push((0, self.cx.variant_of_def(d) as u64));
-                Some(false)
-            }
-            k::PAT_TUPLE_STRUCT | k::PAT_STRUCT => {
-                if !check_adj(pat) {
-                    return None;
-                }
-                let d = self.pat_def(pat)?;
-                if self.cx.w.kind(d) != dk::VARIANT {
-                    return None;
-                }
-                out.push((0, self.cx.variant_of_def(d) as u64));
-                Some(true)
+                Some(matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT))
             }
             k::PAT_OR => {
                 if self.tb.padj.get(&pat).copied().unwrap_or(0) != 0 || self.pat_binds(pat) {
@@ -620,8 +583,7 @@ impl Fx<'_, '_, '_> {
                 if kids.is_empty() {
                     return None;
                 }
-                for c in kids {
-                    let mut sub = c;
+                for mut sub in kids {
                     while self.nk(sub) == k::PAT_PAREN {
                         if self.tb.padj.get(&sub).copied().unwrap_or(0) != 0 {
                             return None;
@@ -641,37 +603,36 @@ impl Fx<'_, '_, '_> {
     /// Emits a balanced 3-way binary-search decision tree (`< mid` -> left, `== mid` -> arm, `> mid` -> fallthrough
     /// right) over strictly sorted `entries`, jumping to `default_blk` on miss.
     fn emit_bsearch_tree(&mut self, val: Slot, ir_ty: u8, signed: bool, entries: &[(i64, u64, Block)], default_blk: Block) {
-        match entries {
-            [] => self.goto(default_blk),
-            &[(_, raw, target)] => {
+        if entries.len() <= 2 {
+            for &(_, raw, target) in entries {
                 let c = self.konst(ir_ty, raw);
                 self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c, target);
-                self.goto(default_blk);
             }
-            &[(_, r0, t0), (_, r1, t1)] => {
-                let c0 = self.konst(ir_ty, r0);
-                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c0, t0);
-                let c1 = self.konst(ir_ty, r1);
-                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c1, t1);
-                self.goto(default_blk);
-            }
-            _ => {
-                let mid = entries.len() / 2;
-                let (_, raw_mid, target_mid) = entries[mid];
-                let left_blk = self.b.new_block();
-                let c_mid = self.konst(ir_ty, raw_mid);
-                let lt = if signed { OP_JMP_SLT } else { OP_JMP_ULT };
-                self.b.jmp_cmp(lt, ir_ty, val, c_mid, left_blk);
-                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c_mid, target_mid);
-                self.emit_bsearch_tree(val, ir_ty, signed, &entries[mid + 1..], default_blk);
-                self.b.place(left_blk);
-                self.emit_bsearch_tree(val, ir_ty, signed, &entries[..mid], default_blk);
-            }
+            self.goto(default_blk);
+            return;
         }
+        let mid = entries.len() / 2;
+        let (_, raw_mid, target_mid) = entries[mid];
+        let left_blk = self.b.new_block();
+        let c_mid = self.konst(ir_ty, raw_mid);
+        let lt = if signed { OP_JMP_SLT } else { OP_JMP_ULT };
+        self.b.jmp_cmp(lt, ir_ty, val, c_mid, left_blk);
+        self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c_mid, target_mid);
+        self.emit_bsearch_tree(val, ir_ty, signed, &entries[mid + 1..], default_blk);
+        self.b.place(left_blk);
+        self.emit_bsearch_tree(val, ir_ty, signed, &entries[..mid], default_blk);
     }
 
-    /// Lowers one arm reached from `emit_bsearch_tree`: skips redundant `test_pat` when `!has_inner`, otherwise tests
-    /// inner sub-patterns with `fail = after_run`, then binds and lowers the arm body identically to `match_arm`.
+    fn finish_arm_body(&mut self, body: u32, dst: Option<crate::fx::Pl>, end: Block) -> R<()> {
+        let mark = self.temps.len();
+        self.term_into(body, dst)?;
+        self.flush_temps(mark)?;
+        self.pop_scope()?;
+        self.goto(end);
+        Ok(())
+    }
+
+    /// Lowers one arm reached from `emit_bsearch_tree`: skips redundant `test_pat` when `!has_inner`.
     #[allow(clippy::too_many_arguments)]
     fn match_arm_bsearch(
         &mut self,
@@ -685,8 +646,7 @@ impl Fx<'_, '_, '_> {
         after_run: Block,
         has_inner: bool,
     ) -> R<()> {
-        let ak = self.kids(arm);
-        let body = *ak.last().unwrap();
+        let body = *self.kids(arm).last().unwrap();
         if has_inner {
             self.test_pat(pat, pl, sty, after_run)?;
         }
@@ -695,16 +655,10 @@ impl Fx<'_, '_, '_> {
         }
         self.push_scope();
         self.bind_pat(pat, pl, sty, origin)?;
-        let mark = self.temps.len();
-        self.term_into(body, dst)?;
-        self.flush_temps(mark)?;
-        self.pop_scope()?;
-        self.goto(end);
-        Ok(())
+        self.finish_arm_body(body, dst, end)
     }
 
-    /// Arm `arm` of a match with pattern `pat` (the arm's, or one alternative of it): its test, guard, bindings and
-    /// body (into `dst`, then to `end`); to the next candidate when it does not apply.
+    /// Arm `arm` of a match with pattern `pat` (or one alternative of it): test, guard, bindings, body.
     #[allow(clippy::too_many_arguments)]
     fn match_arm(
         &mut self,
@@ -718,58 +672,43 @@ impl Fx<'_, '_, '_> {
     ) -> R<()> {
         let ak = self.kids(arm);
         let body = *ak.last().unwrap();
-        {
-            let next = self.b.new_block();
-            let guarded = self.fl(arm) & k::F_HAS_GUARD != 0;
-            // A guard that fails for one alternative of an or-pattern tries the next one (rustc's candidates, the
-            // last or-pattern's alternatives first): the arm is tested with each combination of alternatives in turn.
-            let retry = if guarded { self.or_retry(pat) } else { None };
-            let fail = match &retry {
-                Some((_, _, advance)) => *advance,
-                None => next,
-            };
-            self.test_pat(pat, pl, sty, fail)?;
-            if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
-                self.forget_variants(*v, path, pat, sty);
-            }
-            self.push_scope();
-            let g0 = self.scopes.last().unwrap().len();
-            if guarded {
-                self.guard(pat, pl, sty, ak[1], fail)?;
-            }
-            let c0 = self.scopes.last().unwrap().len();
-            let r = self.bind_pat(pat, pl, sty, origin.clone());
-            self.guard_refs.clear();
-            r?;
-            // The arm's bindings come before what an `if let` guard bound and kept (dropped after them).
-            if c0 > g0 {
-                let s = self.scopes.last_mut().unwrap();
-                let arm: Vec<_> = s.drain(c0..).collect();
-                s.splice(g0..g0, arm);
-            }
-            // An arm is a terminating scope: the temporaries of an arm that is an expression (not a block) are
-            // dropped at its end, before its bindings.
-            let mark = self.temps.len();
-            self.term_into(body, dst)?;
-            self.flush_temps(mark)?;
-            self.pop_scope()?;
-            self.goto(end);
-            if let Some((ors, top, advance)) = retry {
-                // The next combination: the last or-pattern's alternative first, wrapping into the one before it.
-                self.b.place(advance);
-                for &(or, s, n) in ors.iter().rev() {
-                    self.or_force.remove(&or);
-                    let one = self.konst(TY_I64, 1);
-                    self.b.bin(OP_ADD, TY_I64, s, s, one);
-                    let nv = self.konst(TY_I64, n);
-                    self.b.jmp_cmp(OP_JMP_ULT, TY_I64, s, nv, top);
-                    let z = self.konst(TY_I64, 0);
-                    self.b.copy(TY_I64, s, z);
-                }
-                self.goto(next);
-            }
-            self.b.place(next);
+        let next = self.b.new_block();
+        let guarded = self.fl(arm) & k::F_HAS_GUARD != 0;
+        let retry = if guarded { self.or_retry(pat) } else { None };
+        let fail = retry.as_ref().map_or(next, |(_, _, advance)| *advance);
+        self.test_pat(pat, pl, sty, fail)?;
+        if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
+            self.forget_variants(*v, path, pat, sty);
         }
+        self.push_scope();
+        let g0 = self.scopes.last().unwrap().len();
+        if guarded {
+            self.guard(pat, pl, sty, ak[1], fail)?;
+        }
+        let c0 = self.scopes.last().unwrap().len();
+        let r = self.bind_pat(pat, pl, sty, origin);
+        self.guard_refs.clear();
+        r?;
+        if c0 > g0 {
+            let s = self.scopes.last_mut().unwrap();
+            let arm: Vec<_> = s.drain(c0..).collect();
+            s.splice(g0..g0, arm);
+        }
+        self.finish_arm_body(body, dst, end)?;
+        if let Some((ors, top, advance)) = retry {
+            self.b.place(advance);
+            for &(or, s, n) in ors.iter().rev() {
+                self.or_force.remove(&or);
+                let one = self.konst(TY_I64, 1);
+                self.b.bin(OP_ADD, TY_I64, s, s, one);
+                let nv = self.konst(TY_I64, n);
+                self.b.jmp_cmp(OP_JMP_ULT, TY_I64, s, nv, top);
+                let z = self.konst(TY_I64, 0);
+                self.b.copy(TY_I64, s, z);
+            }
+            self.goto(next);
+        }
+        self.b.place(next);
         Ok(())
     }
 
@@ -932,8 +871,7 @@ impl Fx<'_, '_, '_> {
         self.push_scope();
         if self.cx.needs_drop(iter_ty) {
             let flag = self.flag_slot();
-            let on = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, flag, on);
+            self.set_flag(flag, 1);
             let e = self.new_ent(ip, iter_ty, flag);
             self.scopes.last_mut().unwrap().push(e);
         }

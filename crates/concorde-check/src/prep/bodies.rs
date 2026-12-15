@@ -94,36 +94,26 @@ pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
         }
         out
     };
-    if n < 65_536 {
-        let hits = scan(0, n);
-        let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(hits.len(), Default::default());
-        for (tok, idx) in hits {
-            fn_by_tok.insert(tok, idx);
-        }
-        return fn_by_tok;
-    }
-    const PIECES: usize = 4;
-    let per = n.div_ceil(PIECES);
-    let scan_ref = &scan;
-    let parts: Vec<Vec<(u32, u32)>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (1..PIECES)
-            .map(|p| {
-                let lo = (p * per).min(n);
-                let hi = ((p + 1) * per).min(n);
-                sc.spawn(move || scan_ref(lo, hi))
-            })
-            .collect();
-        let mut out = Vec::with_capacity(PIECES);
-        out.push(scan_ref(0, per.min(n)));
-        out.extend(hs.into_iter().map(|h| h.join().expect("items_by_tok chunk")));
-        out
-    });
-    let total: usize = parts.iter().map(|v| v.len()).sum();
+    let parts: Vec<Vec<(u32, u32)>> = if n < 65_536 {
+        vec![scan(0, n)]
+    } else {
+        const PIECES: usize = 4;
+        let per = n.div_ceil(PIECES);
+        let scan_ref = &scan;
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (1..PIECES)
+                .map(|p| sc.spawn(move || scan_ref((p * per).min(n), ((p + 1) * per).min(n))))
+                .collect();
+            let mut out = Vec::with_capacity(PIECES);
+            out.push(scan_ref(0, per.min(n)));
+            out.extend(hs.into_iter().map(|h| h.join().expect("items_by_tok chunk")));
+            out
+        })
+    };
+    let total: usize = parts.iter().map(Vec::len).sum();
     let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total, Default::default());
     for part in parts {
-        for (tok, idx) in part {
-            fn_by_tok.insert(tok, idx);
-        }
+        fn_by_tok.extend(part);
     }
     fn_by_tok
 }
@@ -249,6 +239,16 @@ pub fn resolve_flat(
         // Fused pass: body stats + `wk` check + record/block-trait attachment on warm pool threads with one reusable
         // `by_old` scratch buffer per worker (zero per-body heap allocation, no intermediate `work`/`got` vecs).
         (None, Some(br)) => {
+            #[derive(Default)]
+            struct ChunkSummary {
+                inner_items: usize,
+                bodies_with_items: usize,
+                unexpanded: usize,
+                q: usize,
+                unresolved: usize,
+                has_wk: bool,
+                cpu: Vec<usize>,
+            }
             const REC_CHUNK: usize = 128;
             let n = out.bodies.len();
             let leaf_rec = &src.leaf_rec;
@@ -257,13 +257,13 @@ pub fn resolve_flat(
             let has_blocks = !facts.block_traits.is_empty();
             let n_chunks = n.div_ceil(REC_CHUNK);
             let n_threads = threads.max(1).min(n_chunks.max(1));
-            if n_threads == 1 {
-                let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
-                for (i, (b, &leaf)) in out.bodies.iter_mut().zip(leaf_of.iter()).enumerate() {
-                    out.inner_items += b.n_items as usize;
-                    out.bodies_with_items += (b.n_items > 0) as usize;
-                    out.unexpanded += b.n_unexpanded as usize;
-                    has_wk |= b.wk;
+            let apply_slice = |base: usize, bs: &mut [Body], ls: &[u32], buf: &mut Vec<(u32, u32)>| {
+                let mut sum = ChunkSummary::default();
+                for (j, (b, &leaf)) in bs.iter_mut().zip(ls.iter()).enumerate() {
+                    sum.inner_items += b.n_items as usize;
+                    sum.bodies_with_items += (b.n_items > 0) as usize;
+                    sum.unexpanded += b.n_unexpanded as usize;
+                    sum.has_wk |= b.wk;
                     if let Some(&t) = leaf_rec.get(&leaf) {
                         let recs = br.of(t as usize);
                         let blocks = if has_blocks {
@@ -271,23 +271,18 @@ pub fn resolve_flat(
                         } else {
                             &[][..]
                         };
-                        q += recs.len();
-                        unresolved += super::records::apply_with_buf(b, recs, blocks, merged_old, defs, &mut buf);
+                        sum.q += recs.len();
+                        sum.unresolved += super::records::apply_with_buf(b, recs, blocks, merged_old, defs, buf);
                     } else {
-                        cpu.push(i);
+                        sum.cpu.push(base + j);
                     }
                 }
+                sum
+            };
+            let parts: Vec<ChunkSummary> = if n_threads == 1 {
+                let mut buf = Vec::with_capacity(256);
+                vec![apply_slice(0, &mut out.bodies, &leaf_of, &mut buf)]
             } else {
-                #[derive(Default)]
-                struct ChunkSummary {
-                    inner_items: usize,
-                    bodies_with_items: usize,
-                    unexpanded: usize,
-                    q: usize,
-                    unresolved: usize,
-                    has_wk: bool,
-                    cpu: Vec<usize>,
-                }
                 let work =
                     std::sync::Mutex::new(out.bodies.chunks_mut(REC_CHUNK).zip(leaf_of.chunks(REC_CHUNK)).enumerate());
                 let results: std::sync::Mutex<Vec<(usize, ChunkSummary)>> =
@@ -297,28 +292,7 @@ pub fn resolve_flat(
                     let mut local: Vec<(usize, ChunkSummary)> = Vec::new();
                     loop {
                         let Some((ci, (bodies_c, leaves_c))) = work.lock().unwrap().next() else { break };
-                        let base = ci * REC_CHUNK;
-                        let mut sum = ChunkSummary::default();
-                        for (j, (b, &leaf)) in bodies_c.iter_mut().zip(leaves_c.iter()).enumerate() {
-                            sum.inner_items += b.n_items as usize;
-                            sum.bodies_with_items += (b.n_items > 0) as usize;
-                            sum.unexpanded += b.n_unexpanded as usize;
-                            sum.has_wk |= b.wk;
-                            if let Some(&t) = leaf_rec.get(&leaf) {
-                                let recs = br.of(t as usize);
-                                let blocks = if has_blocks {
-                                    facts.block_traits.get(&b.def).map_or(&[][..], Vec::as_slice)
-                                } else {
-                                    &[][..]
-                                };
-                                sum.q += recs.len();
-                                sum.unresolved +=
-                                    super::records::apply_with_buf(b, recs, blocks, merged_old, defs, &mut buf);
-                            } else {
-                                sum.cpu.push(base + j);
-                            }
-                        }
-                        local.push((ci, sum));
+                        local.push((ci, apply_slice(ci * REC_CHUNK, bodies_c, leaves_c, &mut buf)));
                     }
                     if !local.is_empty() {
                         results.lock().unwrap().extend(local);
@@ -326,15 +300,16 @@ pub fn resolve_flat(
                 });
                 let mut parts = results.into_inner().unwrap();
                 parts.sort_unstable_by_key(|p| p.0);
-                for (_, p) in parts {
-                    out.inner_items += p.inner_items;
-                    out.bodies_with_items += p.bodies_with_items;
-                    out.unexpanded += p.unexpanded;
-                    q += p.q;
-                    unresolved += p.unresolved;
-                    has_wk |= p.has_wk;
-                    cpu.extend(p.cpu);
-                }
+                parts.into_iter().map(|(_, p)| p).collect()
+            };
+            for p in parts {
+                out.inner_items += p.inner_items;
+                out.bodies_with_items += p.bodies_with_items;
+                out.unexpanded += p.unexpanded;
+                q += p.q;
+                unresolved += p.unresolved;
+                has_wk |= p.has_wk;
+                cpu.extend(p.cpu);
             }
             out.ms.push(("resolve: GPU body records onto the flat bodies [cpu, threads]", ms(t)));
         }
@@ -606,34 +581,7 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> 
 /// `par_map` on scoped threads of its own: for long jobs beside other users of the process's pool (the bodies
 /// flattened ahead, beside the front's last stages), which a job on the pool would make wait.
 pub fn par_map_threads<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = threads.max(1).min(items.len().div_ceil(BLOCK).max(1));
-    if threads == 1 {
-        return items.iter().map(f).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let n_blocks = items.len().div_ceil(BLOCK);
-    let (f, next) = (&f, &next);
-    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(move || {
-                    let mut done = vec![];
-                    loop {
-                        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if b >= n_blocks {
-                            break;
-                        }
-                        let hi = ((b + 1) * BLOCK).min(items.len());
-                        done.push((b, items[b * BLOCK..hi].iter().map(f).collect::<Vec<R>>()));
-                    }
-                    done
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
-    });
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
+    par_blocks_on(true, items, threads, BLOCK, f).into_iter().flatten().collect()
 }
 
 /// `f` over `items` (mutably) on up to `threads` threads, in blocks taken as workers go; results in order.

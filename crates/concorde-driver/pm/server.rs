@@ -77,43 +77,23 @@ impl Io {
                 got += take;
                 continue;
             }
-            if dst.len() - got >= self.rx.len() {
-                match self.input.read(&mut dst[got..]) {
-                    Ok(0) => {
-                        if eof_ok && got == 0 {
-                            return false;
-                        }
-                        panic!("proc-macro host: a short message");
+            let direct = dst.len() - got >= self.rx.len();
+            let res = if direct { self.input.read(&mut dst[got..]) } else { self.input.read(&mut self.rx) };
+            match res {
+                Ok(0) => {
+                    if eof_ok && got == 0 {
+                        return false;
                     }
-                    Ok(k) => got += k,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        if eof_ok && got == 0 {
-                            return false;
-                        }
-                        panic!("proc-macro host: a short message");
-                    }
+                    panic!("proc-macro host: a short message");
                 }
-            } else {
-                match self.input.read(&mut self.rx) {
-                    Ok(0) => {
-                        if eof_ok && got == 0 {
-                            return false;
-                        }
-                        panic!("proc-macro host: a short message");
-                    }
-                    Ok(k) => {
-                        self.rx_pos = 0;
-                        self.rx_len = k;
-                    }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        if eof_ok && got == 0 {
-                            return false;
-                        }
-                        panic!("proc-macro host: a short message");
-                    }
+                Ok(k) if direct => got += k,
+                Ok(k) => {
+                    self.rx_pos = 0;
+                    self.rx_len = k;
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) if eof_ok && got == 0 => return false,
+                Err(_) => panic!("proc-macro host: a short message"),
             }
         }
         true
@@ -175,19 +155,16 @@ pub fn serve(decls: Vec<Decl>) {
             }
             b'K' => {
                 let n = r.u32();
-                let mut next: Vec<(String, String)> = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    next.push((r.str().to_string(), r.str().to_string()));
-                }
+                let next: Vec<(String, String)> = (0..n).map(|_| (r.str().to_string(), r.str().to_string())).collect();
                 for old in &crate_keys {
                     if !next.iter().any(|e| &e.0 == old) {
                         std::env::remove_var(old);
                     }
                 }
                 crate_keys.clear();
-                for (k, v) in &next {
-                    std::env::set_var(k, v);
-                    crate_keys.push(k.clone());
+                for (k, v) in next {
+                    std::env::set_var(&k, &v);
+                    crate_keys.push(k);
                 }
             }
             b'E' => {

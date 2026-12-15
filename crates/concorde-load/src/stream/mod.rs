@@ -288,15 +288,13 @@ fn resolve_roots(pool: &Pool, pending: Vec<Pending>) -> Result<Roots, String> {
 }
 
 impl Loaded {
-    /// Starts faulting in what a load of the std graph touches (`LoadOptions::lazy` or not), on two threads, unless
-    /// the load is small.
+    /// Starts faulting in what a load of the std graph touches, on two threads, unless the load is small.
     fn start_prefault(&self) -> Option<prefault::Prefault> {
         if !self.st.opts.std {
             return None;
         }
         // What the std graph of core, alloc and std needs: tokens, nodes and source bytes (3% to spare).
-        let (tokens, nodes, src) =
-            if self.st.opts.lazy { (2_300_000, 480_000, 17_600_000) } else { (3_850_000, 740_000, 26_000_000) };
+        let (tokens, nodes, src) = (3_850_000, 740_000, 26_000_000);
         let c = &self.cols;
         // `(address, bytes)` of the first `elems` elements of a column, within its capacity.
         fn col<T: Copy>(c: &crate::columns::Col<T>, elems: usize) -> (usize, usize) {

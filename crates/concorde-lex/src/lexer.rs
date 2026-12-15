@@ -23,7 +23,7 @@ use concorde_gpu::{CommandBatch, GpuBuffer, LibrarySpec, MetalContext};
 
 use crate::output::LexOutput;
 use crate::slots::{CHUNK_BYTES, slot_table};
-use crate::stages::{RANGE, Run, STAGES};
+use crate::stages::{RANGE, Run};
 use crate::sym;
 use crate::unicode::CLASS_TABLE;
 
@@ -56,13 +56,6 @@ pub fn specs() -> [LibrarySpec<'static>; 2] {
         LibrarySpec { label: "concorde-lex/lex", sources: LEX_SOURCES, kernels: LEX_KERNELS },
         LibrarySpec { label: "concorde-lex/intern", sources: INTERN_SOURCES, kernels: INTERN_KERNELS },
     ]
-}
-
-/// GPU time of one stage when run in its own command buffer (see `Lexer::lex_staged`).
-#[derive(Debug, Clone)]
-pub struct StageTime {
-    pub name: &'static str,
-    pub gpu_ms: f64,
 }
 
 /// Sizes of the buffers whose needed size is only known after lexing. The defaults are generous for real Rust
@@ -163,9 +156,7 @@ impl Lexer {
         limits: LexLimits,
     ) -> Result<LexOutput, String> {
         let run = self.prepare(ctx, src, file_start, limits)?;
-        for stage in STAGES {
-            run.encode_stage(ctx, batch, stage)?;
-        }
+        run.encode(ctx, batch);
         Ok(run.into_output())
     }
 
@@ -233,26 +224,6 @@ impl Lexer {
             ctx.upload_slice(&cpu.status())?,
         );
         Ok((out, 0.0))
-    }
-
-    /// Like `encode`, but runs every stage in its own command buffer and reports each one's GPU time. For
-    /// per-kernel breakdowns; the sum is a little above one fused batch because stages no longer overlap at their
-    /// edges.
-    pub fn lex_staged(
-        &self,
-        ctx: &MetalContext,
-        src: &GpuBuffer<u8>,
-        file_start: &[u32],
-    ) -> Result<(LexOutput, Vec<StageTime>), String> {
-        let limits = LexLimits::for_source(file_start.last().copied().unwrap_or(0) as usize);
-        let run = self.prepare(ctx, src, file_start, limits)?;
-        let mut times = Vec::new();
-        for stage in STAGES {
-            let batch = ctx.begin_batch()?;
-            run.encode_stage(ctx, &batch, stage)?;
-            times.push(StageTime { name: stage.name(), gpu_ms: batch.commit_and_wait()? });
-        }
-        Ok((run.into_output(), times))
     }
 
     fn prepare<'a>(

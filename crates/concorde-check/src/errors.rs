@@ -82,17 +82,30 @@ pub struct TypeErr {
 pub const MAX_PER_BODY: usize = 8;
 
 impl Chk<'_> {
+    #[inline]
+    pub(crate) fn crate_flag(&self, bi: usize, flag: u8) -> Option<bool> {
+        if self.lang.crate_flags.is_empty() {
+            return None;
+        }
+        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+        Some(self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & flag != 0)
+    }
+
+    fn origin_loc(&self, o: u32) -> Option<(usize, u32)> {
+        let (bi, node) = match o {
+            UNSET => return None,
+            o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
+            g => (self.body_of(g), g),
+        };
+        (bi < self.bi.len()).then_some((bi, node))
+    }
+
     /// Records a type error of body `bi` at global node `node` (`UNSET`: the body's); one of a lenient group as such.
     pub fn type_err(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
         // A projection that does not normalize in a crate with `specialization`: the solver does not normalize
         // through a `default impl`'s items (`<u32 as Marker>::A` from `default impl<T> Marker for T { type A = u8; }`
         // and an empty `impl Marker for u32 {}`), rule 518.
-        let has_spec = if !self.lang.crate_flags.is_empty() {
-            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-            self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & cf::SPECIALIZATION != 0
-        } else {
-            self.crate_feature(bi, "specialization")
-        };
+        let has_spec = self.crate_flag(bi, cf::SPECIALIZATION).unwrap_or_else(|| self.crate_feature(bi, "specialization"));
         let spec = kind == ek::PROJ && !strict_all() && has_spec;
         let off = spec
             || (node != UNSET && self.body_of(node) == bi && self.lenient(bi, node))
@@ -127,12 +140,7 @@ impl Chk<'_> {
         if !self.inf.fails.is_empty() {
             let mut fails = std::mem::take(&mut self.inf.fails);
             for &(o, a, b) in &fails {
-                let (bi, node) = match o {
-                    UNSET => continue,
-                    o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
-                    g => (self.body_of(g), g),
-                };
-                if bi < self.bi.len() {
+                if let Some((bi, node)) = self.origin_loc(o) {
                     self.type_err(bi, ek::MISMATCH, node, a, b);
                 }
             }
@@ -146,14 +154,7 @@ impl Chk<'_> {
         if !self.inf.gaps.is_empty() {
             let mut gaps = std::mem::take(&mut self.inf.gaps);
             for &(o, a, b) in &gaps {
-                let (bi, node) = match o {
-                    UNSET => continue,
-                    o if o & ORG_BODY != 0 => ((o & !ORG_BODY) as usize, UNSET),
-                    g => (self.body_of(g), g),
-                };
-                if bi >= self.bi.len() {
-                    continue;
-                }
+                let Some((bi, node)) = self.origin_loc(o) else { continue };
                 if strict_all() {
                     self.type_err(bi, ek::MISMATCH, node, a, b);
                 } else if self.errs.iter().filter(|e| e.body == bi as u32 && e.kind & ek::LENIENT != 0).count()
@@ -214,13 +215,10 @@ impl Chk<'_> {
         let mut n = g - self.bi[bi].base;
         // A reference pattern under the unstable `ref_pat_eat_one_layer_2024(_structural)`, which lets `&` / `&mut`
         // match an inherited reference (`Some(&mut x)` against `&mut Some(0)`): the checker has its stable rules only.
-        let ref_pat_2024 = if !self.lang.crate_flags.is_empty() {
-            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-            self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & cf::REF_PAT_2024 != 0
-        } else {
+        let ref_pat_2024 = self.crate_flag(bi, cf::REF_PAT_2024).unwrap_or_else(|| {
             self.crate_feature(bi, "ref_pat_eat_one_layer_2024")
                 || self.crate_feature(bi, "ref_pat_eat_one_layer_2024_structural")
-        };
+        });
         if b.kind[n as usize] == k::PAT_REF && ref_pat_2024 {
             return true;
         }
@@ -245,12 +243,8 @@ impl Chk<'_> {
     /// elaborate a trait alias's where-clauses (`x: &impl SendEqAlias<i32>` with `trait SendEqAlias<T> = Send where T:
     /// PartialEq<Self>` makes `22_i32 == *x` select `PartialEq<i32>`), off by default (rule 501).
     fn alias_gap(&mut self, bi: usize, a: u32, b: u32) -> bool {
-        let has_trait_alias = if !self.lang.crate_flags.is_empty() {
-            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-            self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & cf::TRAIT_ALIAS != 0
-        } else {
-            self.crate_feature(bi, "trait_alias")
-        };
+        let has_trait_alias =
+            self.crate_flag(bi, cf::TRAIT_ALIAS).unwrap_or_else(|| self.crate_feature(bi, "trait_alias"));
         if strict_all() || !has_trait_alias {
             return false;
         }

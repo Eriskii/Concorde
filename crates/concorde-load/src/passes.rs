@@ -154,6 +154,15 @@ pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
     }
 }
 
+/// Whether token `i` (known to be an `include!`-family identifier) is followed by `! ( "literal" )`.
+#[inline]
+fn is_include_call(t: &Toks, i: usize) -> bool {
+    t.is_punct(i + 1, b'!') && t.is_open(i + 2) && {
+        let lit = i + 3;
+        t.str_value(lit).is_some() && t.close(i + 2) == lit + 1
+    }
+}
+
 /// Marks doc comments and inert attributes in tokens `lo..hi` and returns the positions of `include!`-family
 /// names followed by `! ( "literal" )`.
 pub fn strip_pass(cx: &PassCx, lo: usize, hi: usize) -> Vec<u32> {
@@ -174,11 +183,8 @@ pub fn strip_pass(cx: &PassCx, lo: usize, hi: usize) -> Vec<u32> {
                     s.fetch_or(mark::INERT, Relaxed);
                 }
             }
-        } else if kd == ident && any_incl && incl.contains(&t.aux[i]) && t.is_punct(i + 1, b'!') && t.is_open(i + 2) {
-            let lit = i + 3;
-            if t.str_value(lit).is_some() && t.close(i + 2) == lit + 1 {
-                found.push(i as u32);
-            }
+        } else if kd == ident && any_incl && incl.contains(&t.aux[i]) && is_include_call(t, i) {
+            found.push(i as u32);
         }
     }
     found
@@ -267,15 +273,8 @@ pub fn include_candidates(t: &Toks, known: &Known, lo: usize, hi: usize) -> Vec<
                 if vmaxvq_u32(m) != 0 {
                     for idx in i..i + 4 {
                         let a = t.aux[idx];
-                        if (a == i0 || a == i1 || a == i2)
-                            && t.kind[idx] == ident
-                            && t.is_punct(idx + 1, b'!')
-                            && t.is_open(idx + 2)
-                        {
-                            let lit = idx + 3;
-                            if t.str_value(lit).is_some() && t.close(idx + 2) == lit + 1 {
-                                found.push(idx as u32);
-                            }
+                        if (a == i0 || a == i1 || a == i2) && t.kind[idx] == ident && is_include_call(t, idx) {
+                            found.push(idx as u32);
                         }
                     }
                 }
@@ -285,11 +284,8 @@ pub fn include_candidates(t: &Toks, known: &Known, lo: usize, hi: usize) -> Vec<
     }
     while i < hi {
         let a = t.aux[i];
-        if (a == i0 || a == i1 || a == i2) && t.kind[i] == ident && t.is_punct(i + 1, b'!') && t.is_open(i + 2) {
-            let lit = i + 3;
-            if t.str_value(lit).is_some() && t.close(i + 2) == lit + 1 {
-                found.push(i as u32);
-            }
+        if (a == i0 || a == i1 || a == i2) && t.kind[i] == ident && is_include_call(t, i) {
+            found.push(i as u32);
         }
         i += 1;
     }

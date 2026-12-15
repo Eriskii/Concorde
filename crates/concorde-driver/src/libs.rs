@@ -115,48 +115,29 @@ impl Manifest {
         line(&mut s, "root", &self.root.to_string_lossy());
         line(&mut s, "given", &self.given);
         line(&mut s, "overflow-checks", if self.overflow_checks { "1" } else { "0" });
-        for c in &self.cfgs {
-            line(&mut s, "cfg", c);
+        for (k, vs) in [
+            ("cfg", &self.cfgs),
+            ("search", &self.search),
+            ("link", &self.link),
+            ("framework-search", &self.framework_search),
+            ("framework", &self.frameworks),
+            ("metadata", &self.metadata),
+        ] {
+            for v in vs {
+                line(&mut s, k, v);
+            }
         }
         for (n, p) in &self.externs {
-            s.push_str("extern\t");
-            s.push_str(n);
-            if let Some(p) = p {
-                s.push('=');
-                s.push_str(p);
-            }
-            s.push('\n');
-        }
-        for d in &self.search {
-            line(&mut s, "search", d);
+            let _ = match p {
+                Some(p) => writeln!(s, "extern\t{n}={p}"),
+                None => writeln!(s, "extern\t{n}"),
+            };
         }
         for (k, v) in &self.env {
-            s.push_str("env\t");
-            s.push_str(k);
-            s.push('=');
-            s.push_str(v);
-            s.push('\n');
-        }
-        for l in &self.link {
-            line(&mut s, "link", l);
-        }
-        for d in &self.framework_search {
-            line(&mut s, "framework-search", d);
-        }
-        for f in &self.frameworks {
-            line(&mut s, "framework", f);
-        }
-        for m in &self.metadata {
-            line(&mut s, "metadata", m);
+            let _ = writeln!(s, "env\t{k}={v}");
         }
         if let Some((t, pm)) = self.sysroot_externs {
-            let tag = match (t, pm) {
-                (false, false) => "0",
-                (true, false) => "t",
-                (false, true) => "p",
-                (true, true) => "tp",
-            };
-            line(&mut s, "sysroot-externs", tag);
+            line(&mut s, "sysroot-externs", match (t, pm) { (false, false) => "0", (true, false) => "t", (false, true) => "p", (true, true) => "tp" });
         }
         s
     }
@@ -264,6 +245,12 @@ pub fn extern_crates(src: &str) -> Vec<String> {
     v
 }
 
+/// Pre-scanned `(extern crate test, extern crate proc_macro)` flags from a crate root's source text.
+pub fn sysroot_extern_flags(src: &str) -> (bool, bool) {
+    let ex = extern_crates(src);
+    (ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro"))
+}
+
 /// The library step: the manifest of `cfg.file` as a crate of type `ty`, written to `cfg.out`.
 pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
     let m = manifest_of(cfg, ty)?;
@@ -294,8 +281,6 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
         }
     }
     env.sort_unstable();
-    let ex = extern_crates(src);
-    let sysroot_externs = Some((ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro")));
     let m = Manifest {
         name,
         crate_type: ty.to_string(),
@@ -311,7 +296,7 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
         framework_search: cfg.framework_dirs.iter().map(|d| abs(d)).collect(),
         frameworks: cfg.frameworks.clone(),
         metadata: cfg.metadata.clone(),
-        sysroot_externs,
+        sysroot_externs: Some(sysroot_extern_flags(src)),
     };
     Ok(m)
 }
@@ -354,8 +339,6 @@ impl Walk<'_> {
         if path.extension().is_some_and(|e| e == "rs") {
             let root = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let c = self.cfg;
-            let ex = extern_crates(&text);
-            let sysroot_externs = Some((ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro")));
             return Ok(Manifest {
                 name: crate_name(&root, &text, None),
                 crate_type: "lib".into(),
@@ -367,9 +350,8 @@ impl Walk<'_> {
                 search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
                 framework_search: c.framework_dirs.iter().map(|d| abs(d)).collect(),
                 frameworks: c.frameworks.clone(),
-                // Compiled with the program, in its environment.
                 env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
-                sysroot_externs,
+                sysroot_externs: Some(sysroot_extern_flags(&text)),
                 ..Default::default()
             });
         }

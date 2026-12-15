@@ -121,7 +121,6 @@ crates/
   concorde-codegen   copy-and-patch ARM64 (compacted dead-stripped GPU path default + byte-identical CPU twin), Mach-O writer, signing
   concorde-driver    the `concorde` binary: the stages of a build, rustc's command line, libraries, proc macros
   concorde-oracle    rustc's own expansion, resolution, type and mono facts as text (FORMAT.md)
-  concorde-testkit   corpora (rust-src, tests/ui, crates), the rustc differential runner, reports
 ```
 
 Each crate's shaders live in `crates/<name>/shaders/`, registered into the shared `MetalContext` by a `register`

@@ -56,7 +56,6 @@ pub struct Graph {
     pub modules: Vec<ModuleRow>,
     /// Id of the first module row of each file's declarations.
     pub first_module: Vec<u32>,
-    pub lazy: Vec<LazyEntry>,
     /// `(module, name)` of modules a macro declares (no name token).
     pub name_fixups: Vec<(u32, String)>,
     /// `(module, worker, worker-local symbol)` of the others.
@@ -89,7 +88,6 @@ impl Graph {
             file_start: vec![0],
             modules,
             first_module: Vec::new(),
-            lazy: Vec::new(),
             name_fixups: Vec::new(),
             mod_names: Vec::new(),
             data: Vec::new(),
@@ -315,16 +313,6 @@ impl Graph {
             });
             let _ = k;
             if inline || m.flags & mflag::CFG_FALSE != 0 {
-                continue;
-            }
-            if m.flags & mflag::LAZY != 0 {
-                self.lazy.push(LazyEntry {
-                    module: id,
-                    crate_id,
-                    cands: m.cands.clone(),
-                    path: m.path.clone(),
-                    done: false,
-                });
                 continue;
             }
             let Some(mut child) = kid else { continue };

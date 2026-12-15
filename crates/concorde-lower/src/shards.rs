@@ -1,25 +1,5 @@
-//! Lowering on several threads, without rounds. Every function is lowered once, by one of the shards, and the merged
-//! module is the same on every run, for any shard or thread count: which shard lowered what depends on timing, so the
-//! merge places every function and data item by what it is (`merge.rs`, `merge_data.rs`).
-//!
-//! Each shard has its own lowering state, copied from the starting state (`main` and the `#[panic_handler]` declared,
-//! nothing lowered: instance table, worklist, interner; the ADT table is shared) with fresh caches, and its own copy of
-//! the module, and runs on a thread of its own until no work is left anywhere (`claim.rs`); the threads are started in
-//! a tree (`FAN`). The roots are one queue all shards take runs of consecutive roots from, long runs first and short
-//! ones last; shard 0 also takes the starting worklist (what the entry calls). A root is only declared where it is
-//! referenced (`Cx::owners`). An instance (a generic instance, closure, drop glue, shim) is claimed by the first shard
-//! to need it, in a set shared by all shards and keyed by canonical form (`canon.rs`): that shard queues it and lowers
-//! it next (its caller's types, layouts and solver answers are warm there); every other shard only declares it. A
-//! shard with nothing left takes another's oldest claims (reading the instance's key back from its canonical form into
-//! its own interner, `canon::decanon`). An instance without a canonical form (none in std) is lowered by each shard
-//! that needs it.
-//!
-//! `merge.rs` then lays the shards' modules out after the base; every reference to a function a shard only declared
-//! goes to the copy of the shard that lowered it. What `main` reaches (the stubs among it, and the statics initialized
-//! before `main`, in phase A's order) comes from replaying the shards' reference logs from the entry (`refs.rs`).
-//!
-//! What shards share is read-only while they run (facts, solver world, dump, expander arena, typed bodies, ADT table),
-//! except the claims and the queues of work (`claim.rs`).
+//! Parallel shard lowering without rounds: each shard clones `Cx` in O(1) via frozen `BaseMap`/`Tcx`, claims
+//! roots and generic instances by canonical form (`claim.rs`, `canon.rs`), and merges deterministically (`merge.rs`).
 
 use crate::R;
 use crate::canon::Prefix;
@@ -251,26 +231,27 @@ impl ShardWorkers {
         }
     }
 
-    /// Pre-spawns at least `n` persistent worker threads (`SHARD_STACK` each) in a tree so they are already parked and
-    /// warm before lowering starts. Safe and idempotent if called concurrently or repeatedly.
-    fn warm(&self, n: usize) {
-        if n == 0 {
-            return;
-        }
+    fn ensure_spawned(&self, n: usize) -> u64 {
         let (lo, start_epoch) = {
             let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
             let old = g.spawned;
-            if n <= old {
-                return;
+            if n > old {
+                g.spawned = n;
             }
-            g.spawned = n;
             (old, g.epoch)
         };
-        self.spawn_range(lo, n, start_epoch);
+        if n > lo {
+            self.spawn_range(lo, n, start_epoch);
+        }
+        start_epoch
     }
 
-    /// Runs `body(0..n)` on `n` persistent worker threads while the calling thread executes `on_wait()`, waiting for
-    /// all `n` workers to finish before returning (even if `on_wait` unwinds).
+    fn warm(&self, n: usize) {
+        if n > 0 {
+            self.ensure_spawned(n);
+        }
+    }
+
     fn run(&self, n: usize, body: &(dyn Fn(usize) + Sync), on_wait: impl FnOnce()) {
         struct FinishGuard<'a>(&'a WorkerState);
         impl Drop for FinishGuard<'_> {
@@ -283,25 +264,12 @@ impl ShardWorkers {
             }
         }
         let _run_guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (lo, start_epoch) = {
-            let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-            let old = g.spawned;
-            if n > old {
-                g.spawned = n;
-            }
-            (old, g.epoch)
-        };
-        if n > lo {
-            self.spawn_range(lo, n, start_epoch);
-        }
+        let start_epoch = self.ensure_spawned(n);
         let job_addr = (&body as *const &(dyn Fn(usize) + Sync)) as usize;
         let _finish = FinishGuard(&self.state);
         {
             let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-            g.active = n;
-            g.remaining = n;
-            g.job = job_addr;
-            g.epoch = start_epoch + 1;
+            (g.active, g.remaining, g.job, g.epoch) = (n, n, job_addr, start_epoch + 1);
             self.state.wake.notify_all();
         }
         on_wait();

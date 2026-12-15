@@ -113,7 +113,6 @@ impl<'a> Work<'a> {
             known: &self.sh.known,
             syms: self.syms,
             strip: self.strip,
-            lazy: self.sh.opts.lazy,
         }
     }
 
@@ -166,7 +165,7 @@ impl<'a> Work<'a> {
             .mods
             .iter()
             .map(|m| {
-                let loads = m.flags & (mflag::INLINE | mflag::CFG_FALSE | mflag::LAZY) == 0 && !m.cands.is_empty();
+                let loads = m.flags & (mflag::INLINE | mflag::CFG_FALSE) == 0 && !m.cands.is_empty();
                 loads.then(|| stat_child(&m.cands, job.crate_id, PendKind::Module, NONE, NONE, &m.path))
             })
             .collect();
@@ -236,44 +235,41 @@ impl<'a> Work<'a> {
         trees: &FileTrees,
         stitched: Option<super::split::Stitched>,
     ) -> Result<FileParse, String> {
+        let alloc_arena = |buf: &mut FileBuf, lw_nodes: &mut super::buf::Bump, m: usize| -> Result<FileArena<'_>, String> {
+            lw_nodes.reset();
+            lw_nodes.reserve((m * 28 + 256).max(4 << 20))?;
+            buf.alloc_arena(lw_nodes, m).expect("reserved");
+            // SAFETY: freshly allocated, `m` entries each, nothing else uses them.
+            let s = |p: *mut u32| unsafe { std::slice::from_raw_parts_mut(p, m) };
+            Ok(FileArena {
+                head: s(buf.head),
+                parent: s(buf.parent),
+                size: s(buf.size),
+                tok_lo: s(buf.tok_lo),
+                tok_hi: s(buf.tok_hi),
+                payload: s(buf.payload),
+            })
+        };
+        if let Some(st) = stitched {
+            let m = st.head.len();
+            let arena = alloc_arena(&mut self.buf, &mut lw.nodes, m)?;
+            arena.head.copy_from_slice(&st.head);
+            arena.parent.copy_from_slice(&st.parent);
+            arena.size.copy_from_slice(&st.size);
+            arena.tok_lo.copy_from_slice(&st.tok_lo);
+            arena.tok_hi.copy_from_slice(&st.tok_hi);
+            arena.payload.copy_from_slice(&st.payload);
+            return Ok(FileParse { n_nodes: m, error: None });
+        }
         let parser = super::parser()?;
         // SAFETY: the arrays hold `n` entries and are not written during the parse.
         let (class, tm) = unsafe { (self.buf.class(), self.buf.tm()) };
         let toks = unsafe {
             FileTokens { kind: self.buf.kind(), flags: self.buf.flags(), lo: self.buf.lo(), aux: self.buf.aux() }
         };
-        if let Some(st) = stitched {
-            let m = st.head.len();
-            let lw_nodes = &mut lw.nodes;
-            lw_nodes.reset();
-            lw_nodes.reserve((m * 28 + 256).max(4 << 20))?;
-            self.buf.alloc_arena(lw_nodes, m).expect("reserved");
-            // SAFETY: freshly allocated, `m` entries each, nothing else uses them.
-            let s = |p: *mut u32| unsafe { std::slice::from_raw_parts_mut(p, m) };
-            s(self.buf.head).copy_from_slice(&st.head);
-            s(self.buf.parent).copy_from_slice(&st.parent);
-            s(self.buf.size).copy_from_slice(&st.size);
-            s(self.buf.tok_lo).copy_from_slice(&st.tok_lo);
-            s(self.buf.tok_hi).copy_from_slice(&st.tok_hi);
-            s(self.buf.payload).copy_from_slice(&st.payload);
-            return Ok(FileParse { n_nodes: m, error: None });
-        }
         let parsed = fp.parse(parser, &toks, class, tm, trees)?;
-        let m = parsed.n_nodes;
-        let lw_nodes = &mut lw.nodes;
-        lw_nodes.reset();
-        lw_nodes.reserve((m * 28 + 256).max(4 << 20))?;
-        self.buf.alloc_arena(lw_nodes, m).expect("reserved");
-        // SAFETY: freshly allocated, `m` entries each, nothing else uses them.
-        let s = |p: *mut u32| unsafe { std::slice::from_raw_parts_mut(p, m) };
-        fp.write_arena(&mut FileArena {
-            head: s(self.buf.head),
-            parent: s(self.buf.parent),
-            size: s(self.buf.size),
-            tok_lo: s(self.buf.tok_lo),
-            tok_hi: s(self.buf.tok_hi),
-            payload: s(self.buf.payload),
-        });
+        let mut arena = alloc_arena(&mut self.buf, &mut lw.nodes, parsed.n_nodes)?;
+        fp.write_arena(&mut arena);
         Ok(parsed)
     }
 }

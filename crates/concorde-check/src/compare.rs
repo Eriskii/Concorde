@@ -285,10 +285,6 @@ impl Report {
                 }
             }
         }
-        // Oracle adjustments we did not record at all.
-        for (kk, steps) in &o.adjusts {
-            let _ = (kk, steps);
-        }
         all_exact &= self.closures(path, r, o);
         if all_exact {
             self.bodies_exact += 1;

@@ -68,16 +68,6 @@ impl SymTab {
         self.cap
     }
 
-    /// Inserts the symbols `FIRST_DYNAMIC..count()` into the hash table (for a table whose symbols were numbered
-    /// by the streaming loader, which does not maintain it).
-    pub fn rebuild_index(&self, src: &[u8]) {
-        for id in FIRST_DYNAMIC as usize..self.count() {
-            // SAFETY: the spans are written (the merge did) and nobody else touches the table.
-            let (lo, hi) = unsafe { (*self.sym_lo.as_ptr().add(id), *self.sym_hi.as_ptr().add(id)) };
-            self.insert_new(id as u32, hash_bytes(&src[lo as usize..hi as usize]), lo, hi);
-        }
-    }
-
     /// Records `n` more symbols (after their ids were handed out and inserted).
     pub fn add_count(&self, n: usize) {
         self.count.fetch_add(n, Ordering::AcqRel);

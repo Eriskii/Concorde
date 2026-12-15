@@ -212,21 +212,25 @@ impl<'a> Remap<'a> {
     /// `body` after `all_types` and `ty` of every tagged const `unmapped_consts` found: only lookups, so bodies can be
     /// rewritten on several threads at once.
     pub fn body_mapped(&self, tb: &mut TypedBody) {
-        crate::merge::rewrite(tb, &mut |t| {
-            if t == 0 || t == UNSET {
-                t
-            } else if t & CONST_TAG != 0 {
-                let l = t & !CONST_TAG;
-                if l == 0 || l == EMPTY_LIST {
-                    return t;
-                }
-                CONST_TAG | self.lists[&((l as u64) << 3 | Lk::Const as u64)]
-            } else {
-                self.tys.get(t as usize).copied().unwrap_or(t)
-            }
-        });
-        Remap::defs_of(self.defs, tb);
+        rewrite_mapped(&self.tys, &self.lists, self.defs, tb);
     }
+}
+
+fn rewrite_mapped(tys: &[u32], lists: &FxMap<u64, u32>, defs: &DefMap, tb: &mut TypedBody) {
+    crate::merge::rewrite(tb, &mut |t| {
+        if t == 0 || t == UNSET {
+            t
+        } else if t & CONST_TAG != 0 {
+            let l = t & !CONST_TAG;
+            if l == 0 || l == EMPTY_LIST {
+                return t;
+            }
+            CONST_TAG | lists[&((l as u64) << 3 | Lk::Const as u64)]
+        } else {
+            tys.get(t as usize).copied().unwrap_or(t)
+        }
+    });
+    Remap::defs_of(defs, tb);
 }
 
 /// A finished remap (`Remap::freeze`): the source's types and lists in the destination, and its defs.
@@ -244,20 +248,7 @@ impl Frozen {
 
     /// `Remap::body_mapped`.
     pub fn body_mapped(&self, tb: &mut TypedBody) {
-        crate::merge::rewrite(tb, &mut |t| {
-            if t == 0 || t == UNSET {
-                t
-            } else if t & CONST_TAG != 0 {
-                let l = t & !CONST_TAG;
-                if l == 0 || l == EMPTY_LIST {
-                    return t;
-                }
-                CONST_TAG | self.lists[&((l as u64) << 3 | Lk::Const as u64)]
-            } else {
-                self.tys.get(t as usize).copied().unwrap_or(t)
-            }
-        });
-        Remap::defs_of(&self.defs, tb);
+        rewrite_mapped(&self.tys, &self.lists, &self.defs, tb);
     }
 }
 

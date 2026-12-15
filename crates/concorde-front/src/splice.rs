@@ -347,6 +347,14 @@ pub fn splice(
     let mut old = Vec::<u32>::with_capacity(n_old);
     let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
     let walked_ptr = Dst(walked.as_mut_ptr());
+    let run_pass1 = || {
+        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+            let j = by_size[k];
+            let w = emit(&shared, ld, order[j].1);
+            // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
+            unsafe { walked_ptr.write(j, Some(w)) };
+        });
+    };
     if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
         let old_addr = old.as_mut_ptr() as usize;
         let touch_len = if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 };
@@ -360,26 +368,21 @@ pub fn splice(
                     unsafe { std::ptr::write_volatile(ptr.add(idx), 0) };
                 }
             });
-            ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-                let j = by_size[k];
-                let w = emit(&shared, ld, order[j].1);
-                // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
-                unsafe { walked_ptr.write(j, Some(w)) };
-            });
+            run_pass1();
         });
     } else {
-        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-            let j = by_size[k];
-            let w = emit(&shared, ld, order[j].1);
-            // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
-            unsafe { walked_ptr.write(j, Some(w)) };
-        });
+        run_pass1();
     }
     let walked: Vec<Walked> = walked.into_iter().map(|w| w.expect("every file walked")).collect();
+    let loc_str = |o: usize| {
+        ex.arena
+            .tok_lo
+            .get(o)
+            .and_then(|&t| ex.locate(t as usize))
+            .map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()))
+    };
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
-        let at = ex.arena.tok_lo.get(g as usize).and_then(|&t| ex.locate(t as usize));
-        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
-        return Err(format!("unsupported: glob fn delegation whose trait is not found by its name{at}"));
+        return Err(format!("unsupported: glob fn delegation whose trait is not found by its name{}", loc_str(g as usize)));
     }
     let n_bodies: usize = walked.iter().map(|w| w.bodies).sum();
     let mut base = Vec::with_capacity(order.len());
@@ -441,18 +444,14 @@ pub fn splice(
     let bad = bad.into_inner();
     if bad != usize::MAX {
         let o = old[bad] as usize;
-        let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
-        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
-        return Err(format!("splice: node {bad} (kind {}) does not nest in its parent{at}", ex.arena.kind(o)));
+        return Err(format!("splice: node {bad} (kind {}) does not nest in its parent{}", ex.arena.kind(o), loc_str(o)));
     }
     let unsup = unsup.into_inner();
     if unsup != usize::MAX {
         let o = old[unsup] as usize;
         let what =
             unsupported(ex.arena.head[o]).unwrap_or("pin ergonomics (`&pin mut T` / `&pin const T` in a signature)");
-        let at = ex.arena.tok_lo.get(o).and_then(|&t| ex.locate(t as usize));
-        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
-        return Err(format!("unsupported: {what}{at}"));
+        return Err(format!("unsupported: {what}{}", loc_str(o)));
     }
     let deads: Vec<usize> = walked.iter().map(|w| w.dead).collect();
     let total_decls: usize = walked.iter().map(|w| w.decls.len()).sum();

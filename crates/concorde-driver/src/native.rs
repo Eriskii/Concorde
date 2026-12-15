@@ -1,19 +1,6 @@
-//! Native dynamic libraries and macOS `.framework`s besides libSystem: `-l NAME`, `-l framework=NAME`, `-L`, `-F`,
-//! and user/library crates' `#[link(name = "..")]` / `#[link(name = "..", kind = "framework")]` attributes.
-//!
-//! - On-disk dylibs and frameworks (found in `-L`/`-F` or `/usr/lib`) are never loaded into the compiler: their
-//!   exported symbols are parsed from their Mach-O export trie (`LC_DYLD_EXPORTS_TRIE` / `LC_DYLD_INFO(_ONLY)`).
-//! - macOS 11+ dyld-shared-cache system frameworks (`/System/Library/Frameworks/<Name>.framework/<Name>`,
-//!   `/Library/Frameworks`, `/System/Library/PrivateFrameworks`) and system dylibs (`/usr/lib/lib<Name>.dylib`, e.g.
-//!   `objc`, `iconv`, `z`, `c++`, `resolv`, `bsm`) do not exist as files on disk (`Path::exists()` is false): we probe
-//!   them directly with `dlopen(RTLD_LAZY | RTLD_LOCAL)`, record their canonical install path (`_dyld_get_image_name`)
-//!   into `ModuleBuf::dylibs` (`LC_LOAD_DYLIB` ordinals 2, 3, ...), and inspect their live in-memory export trie (plus
-//!   transitive `LC_REEXPORT_DYLIB`s) so two-level namespace symbol bindings always target the exact exporting image.
-//! - Static archives (`.a`, e.g. `-l static=blake3_neon` compiled by `cc` into `OUT_DIR`) are converted once into a
-//!   cached, atomically-written, ad-hoc-signed wrapper dylib (`lib<name>.<hash>.concorde.dylib`) via
-//!   `/usr/bin/clang -dynamiclib -Xlinker -force_load -Xlinker <archive> -Xlinker -undefined -Xlinker dynamic_lookup`,
-//!   then linked through the normal `LC_LOAD_DYLIB` + export-trie path (supporting both Rust -> C calls and C -> Rust
-//!   callbacks against `LC_DYLD_EXPORTS_TRIE`).
+//! Native dynamic libraries, static archives (`.a` -> cached wrapper dylib via `clang`), and macOS `.framework`s
+//! beyond libSystem (`-l`, `-L`, `-F`, and `#[link(name = "..", kind = "framework")]`). Resolves on-disk export tries
+//! and macOS 11+ dyld-shared-cache in-memory tries (plus transitive `LC_REEXPORT_DYLIB`s).
 
 use concorde_check::facts::Facts;
 use concorde_cpu::FxSet;
@@ -96,48 +83,41 @@ fn parse_link_framework_attrs(toks: &[String]) -> Vec<String> {
     let mut out = vec![];
     let mut i = 0;
     while i + 1 < toks.len() {
-        if toks[i] == "link" && toks[i + 1] == "(" {
-            let mut depth = 1usize;
-            let start = i + 2;
-            let mut j = start;
-            while j < toks.len() && depth > 0 {
-                match toks[j].as_str() {
-                    "(" => depth += 1,
-                    ")" => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            let inner = &toks[start..j.saturating_sub(1)];
-            let (mut name, mut is_fw) = (None, false);
-            let mut k = 0;
-            while k + 2 < inner.len() {
-                if inner[k + 1] == "="
-                    && let Some(val) = unquote_str(&inner[k + 2])
-                {
-                    if inner[k] == "name" {
-                        name = Some(val.to_string());
-                    } else if inner[k] == "kind" && val == "framework" {
-                        is_fw = true;
-                    }
-                    k += 3;
-                    continue;
-                }
-                k += 1;
-            }
-            if is_fw && let Some(n) = name {
-                out.push(n);
-            }
-            i = j;
-        } else {
+        if toks[i] != "link" || toks[i + 1] != "(" {
             i += 1;
+            continue;
         }
+        let (mut depth, start, mut j) = (1usize, i + 2, i + 2);
+        while j < toks.len() && depth > 0 {
+            depth = match toks[j].as_str() {
+                "(" => depth + 1,
+                ")" => depth - 1,
+                _ => depth,
+            };
+            j += 1;
+        }
+        let inner = &toks[start..j.saturating_sub(1)];
+        let (mut name, mut is_fw, mut k) = (None, false, 0);
+        while k + 2 < inner.len() {
+            if inner[k + 1] == "="
+                && let Some(val) = inner[k + 2].strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            {
+                if inner[k] == "name" {
+                    name = Some(val.to_string());
+                } else if inner[k] == "kind" && val == "framework" {
+                    is_fw = true;
+                }
+                k += 3;
+                continue;
+            }
+            k += 1;
+        }
+        if is_fw && let Some(n) = name {
+            out.push(n);
+        }
+        i = j;
     }
     out
-}
-
-fn unquote_str(tok: &str) -> Option<&str> {
-    tok.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
 }
 
 /// The native libraries and frameworks of a program, in bind-ordinal order (2, 3, ..), and what each exports.
@@ -151,9 +131,8 @@ pub struct NativeLibs {
 enum Exports {
     /// Exported symbol names (with leading underscore) parsed from an on-disk Mach-O's export trie.
     Trie(FxSet<String>),
-    /// A dyld-shared-cache image loaded via `dlopen`: its `dlopen` handle plus zero-copy `(ptr, len)` views of its
-    /// own `LC_DYLD_EXPORTS_TRIE` (`direct`, checked first so direct owners win over umbrella re-exports) and any
-    /// transitive `LC_REEXPORT_DYLIB` tries (`reexports`, checked second).
+    /// Dyld-shared-cache image loaded via `dlopen`: handle plus zero-copy `(ptr, len)` views of its own export trie
+    /// (`direct`) and transitive `LC_REEXPORT_DYLIB` tries (`reexports`).
     Shared { handle: usize, direct: Option<(usize, usize)>, reexports: Vec<(usize, usize)> },
 }
 
@@ -167,10 +146,7 @@ impl NativeLibs {
         framework_dirs: &[String],
     ) -> Result<NativeLibs, String> {
         let mut out = NativeLibs::default();
-        for name in names {
-            if is_system_lib(name) {
-                continue;
-            }
+        for name in names.iter().filter(|n| !is_system_lib(n)) {
             out.add_dylib(name, dirs)?;
         }
         for name in frameworks {
@@ -179,48 +155,52 @@ impl NativeLibs {
         Ok(out)
     }
 
-    fn add_on_disk_dylib(&mut self, path: String) -> Result<(), String> {
+    fn push_image(&mut self, path: String, exports: Exports) {
+        if !self.paths.contains(&path) {
+            self.paths.push(path);
+            self.exports.push(exports);
+        }
+    }
+
+    fn add_on_disk(&mut self, path: String, fallback_dlopen: bool) -> Result<(), String> {
         if self.paths.contains(&path) {
             return Ok(());
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
-        let exports = Exports::Trie(export_names(&bytes).map_err(|e| format!("{path}: {e}"))?);
-        self.paths.push(path);
-        self.exports.push(exports);
+        let exports = match export_names(&bytes) {
+            Ok(names) => Exports::Trie(names),
+            Err(e) if !fallback_dlopen => return Err(format!("{path}: {e}")),
+            Err(_) => dlopen_shared(&path)?
+                .map(|(_, e)| e)
+                .ok_or_else(|| format!("{path}: no export trie and dlopen failed"))?,
+        };
+        self.push_image(path, exports);
         Ok(())
     }
 
     fn add_dylib(&mut self, name: &str, dirs: &[String]) -> Result<(), String> {
         let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
-            let path = p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
-            return self.add_on_disk_dylib(path);
+            return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false);
         }
-        // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/` so bundled static
-        // archives (e.g. `blake3_neon`, bundled `sqlite3`/`z`) take precedence over macOS system dylibs.
+        // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/`.
         let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
-            let dylib = static_archive_to_dylib(&p)?;
-            return self.add_on_disk_dylib(dylib);
+            return self.add_on_disk(static_archive_to_dylib(&p)?, false);
         }
-        // System dylibs in `/usr/lib`: may be on disk or only in the macOS 11+ dyld shared cache (`dlopen` works even
-        // when `Path::exists()` is false). Try `lib<name>.dylib`, then versioned `lib<name>.A.dylib` fallback.
-        let mut candidates = vec![format!("/usr/lib/{file}")];
+        let mut cands = vec![format!("/usr/lib/{file}")];
         if !name.ends_with(".dylib") {
-            candidates.push(format!("/usr/lib/lib{name}.A.dylib"));
+            cands.push(format!("/usr/lib/lib{name}.A.dylib"));
         }
-        for cand in &candidates {
+        for cand in &cands {
             if self.paths.iter().any(|p| image_matches(cand, p)) {
                 return Ok(());
             }
             if Path::new(cand).is_file() {
-                return self.add_on_disk_dylib(cand.clone());
+                return self.add_on_disk(cand.clone(), false);
             }
             if let Some((canon, exports)) = dlopen_shared(cand)? {
-                if !self.paths.contains(&canon) {
-                    self.paths.push(canon);
-                    self.exports.push(exports);
-                }
+                self.push_image(canon, exports);
                 return Ok(());
             }
         }
@@ -229,55 +209,30 @@ impl NativeLibs {
 
     fn add_framework(&mut self, name: &str, framework_dirs: &[String], lib_dirs: &[String]) -> Result<(), String> {
         let rel = format!("{name}.framework/{name}");
-        let mut candidates: Vec<String> = vec![];
-        for d in framework_dirs.iter().chain(lib_dirs.iter()) {
+        let mut cands: Vec<String> = vec![];
+        let dirs = framework_dirs.iter().chain(lib_dirs).map(String::as_str).chain(SYSTEM_FRAMEWORK_DIRS.iter().copied());
+        for d in dirs {
             let c = Path::new(d).join(&rel).to_string_lossy().into_owned();
-            if !candidates.contains(&c) {
-                candidates.push(c);
+            if !cands.contains(&c) {
+                cands.push(c);
             }
         }
-        for d in SYSTEM_FRAMEWORK_DIRS {
-            let c = format!("{d}/{rel}");
-            if !candidates.contains(&c) {
-                candidates.push(c);
-            }
-        }
-        for cand in &candidates {
+        for cand in &cands {
             if self.paths.iter().any(|p| image_matches(cand, p)) {
                 return Ok(());
             }
             if Path::new(cand).is_file() {
                 let path = Path::new(cand).canonicalize().map_or_else(|_| cand.clone(), |p| p.to_string_lossy().into_owned());
-                if self.paths.contains(&path) {
-                    return Ok(());
-                }
-                let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
-                let exports = match export_names(&bytes) {
-                    Ok(names) => Exports::Trie(names),
-                    Err(_) => match dlopen_shared(&path)? {
-                        Some((_, e)) => e,
-                        None => return Err(format!("{path}: no export trie and dlopen failed")),
-                    },
-                };
-                self.paths.push(path);
-                self.exports.push(exports);
-                return Ok(());
+                return self.add_on_disk(path, true);
             }
-            // macOS 11+ system frameworks live in the dyld shared cache (`Path::exists()` is false, `dlopen` succeeds).
-            // Skip probing non-existent paths inside user `-L`/`-F` build directories (e.g. `target/*/deps`).
             if is_shared_cache_path(cand)
                 && let Some((canon, exports)) = dlopen_shared(cand)?
             {
-                if !self.paths.contains(&canon) {
-                    self.paths.push(canon);
-                    self.exports.push(exports);
-                }
+                self.push_image(canon, exports);
                 return Ok(());
             }
         }
-        Err(format!(
-            "could not find macOS framework `{name}` ({rel} in -F/-L directories or /System/Library/Frameworks)"
-        ))
+        Err(format!("could not find macOS framework `{name}` ({rel} in -F/-L directories or /System/Library/Frameworks)"))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -334,76 +289,54 @@ impl NativeLibs {
     }
 }
 
-/// Converts a static archive (`lib<name>.a`) into a cached, atomically-written, ad-hoc-signed Mach-O wrapper dylib
-/// (`lib<name>.<hash>.concorde.dylib`) using `/usr/bin/clang -dynamiclib -Xlinker -force_load`. Uses `-undefined
-/// dynamic_lookup` so both system/framework references and C -> Rust callbacks (resolved against the executable's
-/// `LC_DYLD_EXPORTS_TRIE`) bind cleanly at load time.
+/// Converts a static archive (`lib<name>.a`) into a cached, atomically-written wrapper dylib via `/usr/bin/clang`.
 fn static_archive_to_dylib(archive: &Path) -> Result<String, String> {
     let canon = archive.canonicalize().unwrap_or_else(|_| archive.to_path_buf());
     let meta = std::fs::metadata(&canon).map_err(|e| format!("reading {}: {e}", canon.display()))?;
-    let len = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0u128, |d| d.as_nanos());
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0u128, |d| d.as_nanos());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0100_0000_01b3);
+    for chunk in [canon.to_string_lossy().as_bytes(), &meta.len().to_le_bytes(), &mtime.to_le_bytes()] {
+        for &b in chunk {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
-    };
-    mix(canon.to_string_lossy().as_bytes());
-    mix(&len.to_le_bytes());
-    mix(&mtime.to_le_bytes());
+    }
     let raw_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("static");
     let stem = raw_name.strip_suffix(".a").unwrap_or(raw_name);
     let stem = stem.strip_prefix("lib").unwrap_or(stem);
     let dylib_name = format!("lib{stem}.{h:016x}.concorde.dylib");
     let primary_dir = canon.parent().map(Path::to_path_buf);
-    if let Some(dir) = &primary_dir {
+    let fallback_dir = std::env::temp_dir().join("concorde-static-libs");
+    for dir in primary_dir.iter().chain(std::iter::once(&fallback_dir)) {
         let p = dir.join(&dylib_name);
         if p.is_file() {
             return Ok(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned());
         }
     }
-    let fallback_dir = std::env::temp_dir().join("concorde-static-libs");
-    let fb = fallback_dir.join(&dylib_name);
-    if fb.is_file() {
-        return Ok(fb.canonicalize().unwrap_or(fb).to_string_lossy().into_owned());
-    }
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!("{dylib_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_name = format!("{dylib_name}.tmp.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let out_dir = match primary_dir {
         Some(dir) if std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&tmp_name)).is_ok() => {
             let _ = std::fs::remove_file(dir.join(&tmp_name));
             dir
         }
         _ => {
-            std::fs::create_dir_all(&fallback_dir)
-                .map_err(|e| format!("creating {}: {e}", fallback_dir.display()))?;
+            std::fs::create_dir_all(&fallback_dir).map_err(|e| format!("creating {}: {e}", fallback_dir.display()))?;
             fallback_dir
         }
     };
     let final_dir = out_dir.canonicalize().unwrap_or(out_dir);
-    let final_path = final_dir.join(&dylib_name);
-    let tmp_path = final_dir.join(&tmp_name);
+    let (final_path, tmp_path) = (final_dir.join(&dylib_name), final_dir.join(&tmp_name));
     let final_str = final_path.to_string_lossy().into_owned();
     let out = std::process::Command::new("/usr/bin/clang")
         .args(["-dynamiclib", "-arch", "arm64", "-Xlinker", "-force_load", "-Xlinker"])
         .arg(&canon)
-        .args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup", "-install_name"])
-        .arg(&final_str)
-        .arg("-o")
+        .args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup", "-install_name", &final_str, "-o"])
         .arg(&tmp_path)
         .output()
         .map_err(|e| format!("invoking /usr/bin/clang for {}: {e}", canon.display()))?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp_path);
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("linking static archive `{}` into dylib failed: {}", canon.display(), err.trim()));
+        return Err(format!("linking static archive `{}` into dylib failed: {}", canon.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -494,23 +427,17 @@ fn inspect_loaded_image(req: &str) -> (String, Option<(usize, usize)>, Vec<(usiz
         return (req.to_string(), None, vec![]);
     };
     let canon = images[root_idx].0.to_string();
-    let (direct, root_reexports) = parse_in_memory_macho(images[root_idx].1, images[root_idx].2);
-    let mut reexports = vec![];
-    let mut visited: FxSet<usize> = FxSet::default();
-    visited.insert(root_idx);
-    let mut queue = vec![];
-    for target in root_reexports {
-        if let Some(j) = images.iter().position(|(n, _, _)| image_matches(&target, n)) {
-            queue.push(j);
-        }
-    }
+    let (mut direct, mut reexports) = (None, vec![]);
+    let mut visited = FxSet::default();
+    let mut queue = vec![root_idx];
     while let Some(idx) = queue.pop() {
         if !visited.insert(idx) || visited.len() > 64 {
             continue;
         }
-        let (_, hdr, slide) = &images[idx];
-        let (trie, more) = parse_in_memory_macho(*hdr, *slide);
-        if let Some(t) = trie {
+        let (trie, more) = parse_in_memory_macho(images[idx].1, images[idx].2);
+        if idx == root_idx {
+            direct = trie;
+        } else if let Some(t) = trie {
             reexports.push(t);
         }
         for target in more {
@@ -532,16 +459,8 @@ fn inspect_loaded_image(req: &str) -> (String, Option<(usize, usize)>, Vec<(usiz
 #[cfg(target_vendor = "apple")]
 fn parse_in_memory_macho(hdr: *const u8, slide: isize) -> (Option<(usize, usize)>, Vec<String>) {
     // SAFETY: `hdr` is a live `mach_header_64` mapped by dyld for the lifetime of the process.
-    let read_u32 = |off: usize| -> u32 {
-        let mut b = [0u8; 4];
-        unsafe { std::ptr::copy_nonoverlapping(hdr.add(off), b.as_mut_ptr(), 4) };
-        u32::from_le_bytes(b)
-    };
-    let read_u64 = |off: usize| -> u64 {
-        let mut b = [0u8; 8];
-        unsafe { std::ptr::copy_nonoverlapping(hdr.add(off), b.as_mut_ptr(), 8) };
-        u64::from_le_bytes(b)
-    };
+    let read_u32 = |off: usize| u32::from_le(unsafe { (hdr.add(off) as *const u32).read_unaligned() });
+    let read_u64 = |off: usize| u64::from_le(unsafe { (hdr.add(off) as *const u64).read_unaligned() });
     if read_u32(0) != 0xFEED_FACF {
         return (None, vec![]);
     }
@@ -790,16 +709,15 @@ mod tests {
         .expect("macos shared cache libs and frameworks");
         // Ordinals 2..=11 correspond to the 4 dylibs + 6 frameworks in order.
         assert_eq!(libs.paths.len(), 10);
-        assert_eq!(libs.ordinal_of("_objc_msgSend"), Some(2));
-        assert_eq!(libs.ordinal_of("_inflate"), Some(3));
-        assert_eq!(libs.ordinal_of("_iconv_open"), Some(4));
-        assert_eq!(libs.ordinal_of("_res_9_init"), Some(5));
-        assert_eq!(libs.ordinal_of("_MTLCreateSystemDefaultDevice"), Some(6));
-        assert_eq!(libs.ordinal_of("_CFRelease"), Some(7));
-        assert_eq!(libs.ordinal_of("_NSApplicationMain"), Some(8));
-        assert_eq!(libs.ordinal_of("_OBJC_CLASS_$_CAMetalLayer"), Some(9));
-        assert_eq!(libs.ordinal_of("_AudioObjectGetPropertyData"), Some(10));
-        assert_eq!(libs.ordinal_of("_CGMainDisplayID"), Some(11));
+        for (i, sym) in [
+            "_objc_msgSend", "_inflate", "_iconv_open", "_res_9_init", "_MTLCreateSystemDefaultDevice", "_CFRelease",
+            "_NSApplicationMain", "_OBJC_CLASS_$_CAMetalLayer", "_AudioObjectGetPropertyData", "_CGMainDisplayID",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(libs.ordinal_of(sym), Some(i as u8 + 2), "sym={sym}");
+        }
         // Umbrella framework re-export (`Cocoa` -> `AppKit`).
         let cocoa = NativeLibs::find(&[], &[], &toks(&["Cocoa"]), &[]).expect("Cocoa framework");
         assert_eq!(cocoa.ordinal_of("_NSApplicationMain"), Some(2));
@@ -830,38 +748,16 @@ mod tests {
         let d = std::env::temp_dir().join(format!("concorde-native-static-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let c_file = d.join("test_static.c");
-        let o_file = d.join("test_static.o");
-        let a_file = d.join("libconcorde_test_static.a");
-        std::fs::write(
-            &c_file,
-            "extern int rust_cb(int);\nint concorde_static_add(int a, int b) { return rust_cb(a) + b; }\n",
-        )
-        .unwrap();
-        let st = std::process::Command::new("/usr/bin/clang")
-            .args(["-arch", "arm64", "-c"])
-            .arg(&c_file)
-            .arg("-o")
-            .arg(&o_file)
-            .status()
-            .expect("clang -c");
-        assert!(st.success(), "clang -c failed");
-        let st = std::process::Command::new("/usr/bin/ar")
-            .args(["rcs"])
-            .arg(&a_file)
-            .arg(&o_file)
-            .status()
-            .expect("ar rcs");
-        assert!(st.success(), "ar rcs failed");
+        let (c_file, o_file, a_file) = (d.join("test_static.c"), d.join("test_static.o"), d.join("libconcorde_test_static.a"));
+        std::fs::write(&c_file, "extern int rust_cb(int);\nint concorde_static_add(int a, int b) { return rust_cb(a) + b; }\n").unwrap();
+        assert!(std::process::Command::new("/usr/bin/clang").args(["-arch", "arm64", "-c"]).arg(&c_file).arg("-o").arg(&o_file).status().expect("clang -c").success());
+        assert!(std::process::Command::new("/usr/bin/ar").args(["rcs"]).arg(&a_file).arg(&o_file).status().expect("ar rcs").success());
         let dir = d.to_string_lossy().into_owned();
-        let libs = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[])
-            .expect("static archive linked into dylib");
+        let libs = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[]).expect("static archive linked into dylib");
         assert_eq!(libs.paths.len(), 1);
         assert!(libs.paths[0].ends_with(".concorde.dylib"), "unexpected path: {}", libs.paths[0]);
         assert_eq!(libs.ordinal_of("_concorde_static_add"), Some(2));
-        // Second call hits the on-disk cached dylib at the exact same path.
-        let libs2 = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[])
-            .expect("cached static archive dylib");
+        let libs2 = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[]).expect("cached static archive dylib");
         assert_eq!(libs2.paths, libs.paths);
         assert_eq!(libs2.ordinal_of("_concorde_static_add"), Some(2));
         let _ = std::fs::remove_dir_all(&d);

@@ -2,7 +2,7 @@
 //! its explicit glob stack, `lex_lookup`, the extern prelude, visibility. Statement for statement as in the shaders.
 
 use super::{Meter, class};
-use crate::consts::{NONE, NS_TYPE, PUBLIC, fuel, ovf, res, seg, st, wk};
+use crate::consts::{NONE, NS_TYPE, PUBLIC, fuel, ovf, res, st, wk};
 use crate::tables::Resolved;
 
 pub const LK_ABSENT: u32 = 0;
@@ -412,98 +412,4 @@ impl<'a> Tab<'a> {
         }
         if weak { look(LK_WEAK, 0, 0, 0) } else { look(LK_ABSENT, 0, 0, 0) }
     }
-}
-
-/// `walk_prefix` (`lookup.metal`), counting its segments in `m.total` (`twin::steps`): its status (0 ok, 1
-/// undetermined, 2 failed) and container.
-#[allow(clippy::too_many_arguments)]
-pub fn walk_prefix(
-    t: &Tab<'_>,
-    segw: &[u32],
-    m0: u32,
-    cr: u32,
-    is2015: bool,
-    ignore: u32,
-    own: [u32; 3],
-    o: &mut u32,
-    m: &mut Meter,
-) -> (u32, u32) {
-    let (mut cur, mut ext_only, mut roots) = (NONE, false, true);
-    for (i, &w) in segw.iter().enumerate() {
-        m.total += 1;
-        if roots {
-            if i == 0 && w == seg::ROOT {
-                if is2015 {
-                    cur = t.croot[cr as usize]
-                } else {
-                    ext_only = true
-                }
-                roots = false;
-                continue;
-            }
-            if i == 0 && w == seg::CRATE {
-                cur = t.croot[cr as usize];
-                roots = false;
-                continue;
-            }
-            if i == 0 && w & 0xFF00_0000 == seg::DOLLAR {
-                cur = t.croot[(w & 0xFF_FFFF) as usize];
-                roots = false;
-                continue;
-            }
-            if i == 0 && w == seg::SELF_MOD {
-                cur = m0;
-                continue;
-            }
-            if w == seg::SUPER && (i == 0 || cur != NONE) {
-                let p = t.cinfo[if cur == NONE { m0 } else { cur } as usize][1];
-                if p == NONE {
-                    return (2, NONE);
-                }
-                cur = p;
-                continue;
-            }
-        }
-        roots = false;
-        if w >= seg::SPECIAL {
-            return (2, NONE);
-        }
-        let def = |c2: u32| look(LK_FOUND, res::make(res::DEF, t.croot_def[c2 as usize]), PUBLIC, 0);
-        let mut r: Look;
-        if cur == NONE {
-            if ext_only {
-                let c2 = t.ext_find(cr, w, m);
-                r = if c2 == NONE { look(LK_ABSENT, 0, 0, 0) } else { def(c2) };
-            } else if is2015 {
-                let root = t.croot[cr as usize];
-                r = t.look_in(root, NS_TYPE, w, ignore, own, root, o, m);
-                if r.status == LK_ABSENT {
-                    let c2 = t.ext_find(cr, w, m);
-                    if c2 != NONE {
-                        r = def(c2);
-                    }
-                }
-            } else {
-                r = t.lex_lookup(m0, cr, NS_TYPE, w, ignore, own, o, m);
-            }
-        } else {
-            r = t.look_in(cur, NS_TYPE, w, ignore, own, m0, o, m);
-            if r.status == LK_FOUND && !t.vis_accessible(r.vis, m0, o, m) {
-                r = look(LK_ABSENT, 0, 0, 0);
-            }
-        }
-        if r.status == LK_INDET || r.status == LK_WEAK {
-            return (1, NONE);
-        }
-        if r.status == LK_ABSENT || res::class(r.res) != res::DEF {
-            return (2, NONE);
-        }
-        let cc = t.d1[res::payload(r.res) as usize][1];
-        if cc == NONE {
-            return (2, NONE);
-        }
-        cur = cc;
-        ext_only = false;
-    }
-    (0, cur)
 }

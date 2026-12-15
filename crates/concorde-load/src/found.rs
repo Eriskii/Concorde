@@ -20,8 +20,6 @@ pub const PENDING_NODE: u32 = u32::MAX - 1;
 pub mod mflag {
     /// `mod x { .. }`: its items are in the declaring file.
     pub const INLINE: u8 = 1;
-    /// Recorded but not read (see `graph::LAZY_MODULES`); loadable with `Loaded::load_lazy`.
-    pub const LAZY: u8 = 2;
     /// Its `#[cfg]` is false: not read, its contents do not exist.
     pub const CFG_FALSE: u8 = 4;
     /// Declared inside a `cfg_if!` / `cfg_select!` branch, so there is no `MOD` node in the arena.

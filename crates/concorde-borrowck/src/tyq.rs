@@ -92,125 +92,66 @@ pub struct Tys<'a> {
     pub drop_adts: &'a FxMap<u32, ()>,
 }
 
-/// The ADTs with lifetime parameters that have a `Drop` impl: dropping a value of one uses what it borrows (rustc's
-/// drop-liveness; std's containers mark their `Drop` `#[may_dangle]` and have no lifetime parameters of their own).
-pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> FxMap<u32, ()> {
-    let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
-    if drop == 0 || drop == u32::MAX {
-        return FxMap::default();
+/// Iterates every impl of lang-item trait `lk` whose `self_ty` is an `ADT`, calling `f(adt_def, impl_idx)`.
+fn for_trait_adt_impls(w: &World, ents: &[[u32; 4]], lk: u32, mut f: impl FnMut(u32, u32)) {
+    let tr = w.lang_def[lk as usize - 1];
+    if tr == 0 || tr == u32::MAX {
+        return;
     }
-    if let Some(&seg) = w.tseg.get(drop as usize)
+    let mut visit = |idx: u32, self_ty: u32| {
+        if let Some(&e) = ents.get(self_ty as usize)
+            && e[0] == tk::ADT
+        {
+            f(e[1], idx);
+        }
+    };
+    if let Some(&seg) = w.tseg.get(tr as usize)
         && seg[0] < seg[2]
         && (seg[2] as usize) <= w.tent.len()
     {
-        let slice = &w.tent[seg[0] as usize..seg[2] as usize];
-        let mut m: FxMap<u32, ()> = FxMap::with_capacity_and_hasher(slice.len().min(lifetimes.len()), Default::default());
-        for entry in slice {
-            let r = &w.impls[entry[2] as usize];
-            if (r.self_ty as usize) < ents.len() {
-                let e = ents[r.self_ty as usize];
-                if e[0] == tk::ADT && lifetimes.contains_key(&e[1]) {
-                    m.insert(e[1], ());
-                }
+        for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+            let idx = entry[2];
+            visit(idx, w.impls[idx as usize].self_ty);
+        }
+    } else {
+        for (i, r) in w.impls.iter().enumerate() {
+            if r.trait_def == tr {
+                visit(i as u32, r.self_ty);
             }
         }
-        return m;
     }
+}
+
+/// The ADTs with lifetime parameters that have a `Drop` impl: dropping a value of one uses what it borrows (rustc's
+/// drop-liveness; std's containers mark their `Drop` `#[may_dangle]` and have no lifetime parameters of their own).
+pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> FxMap<u32, ()> {
     let mut m: FxMap<u32, ()> = FxMap::default();
-    for r in &w.impls {
-        if r.trait_def != drop || r.self_ty as usize >= ents.len() {
-            continue;
+    for_trait_adt_impls(w, ents, concorde_ty::solve_cpu::consts::lk::DROP, |adt, _| {
+        if lifetimes.contains_key(&adt) {
+            m.insert(adt, ());
         }
-        let e = ents[r.self_ty as usize];
-        if e[0] == tk::ADT && lifetimes.contains_key(&e[1]) {
-            m.insert(e[1], ());
-        }
-    }
+    });
     m
 }
 
 /// All ADTs with a `Drop` impl (excluding `boxed` = `Box<T, A>`, whose contents may be moved out): moving a projection
 /// out of a value of one of these is `E0509`, and values of these types are not implicitly rvalue-promoted.
 pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()> {
-    let drop = w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
-    if drop == 0 || drop == u32::MAX {
-        return FxMap::default();
-    }
-    if let Some(&seg) = w.tseg.get(drop as usize)
-        && seg[0] < seg[2]
-        && (seg[2] as usize) <= w.tent.len()
-    {
-        let slice = &w.tent[seg[0] as usize..seg[2] as usize];
-        let mut m: FxMap<u32, ()> = FxMap::with_capacity_and_hasher(slice.len(), Default::default());
-        for entry in slice {
-            let r = &w.impls[entry[2] as usize];
-            if (r.self_ty as usize) < ents.len() {
-                let e = ents[r.self_ty as usize];
-                if e[0] == tk::ADT && e[1] != boxed {
-                    m.insert(e[1], ());
-                }
-            }
-        }
-        return m;
-    }
     let mut m: FxMap<u32, ()> = FxMap::default();
-    for r in &w.impls {
-        if r.trait_def != drop || r.self_ty as usize >= ents.len() {
-            continue;
+    for_trait_adt_impls(w, ents, concorde_ty::solve_cpu::consts::lk::DROP, |adt, _| {
+        if adt != boxed {
+            m.insert(adt, ());
         }
-        let e = ents[r.self_ty as usize];
-        if e[0] == tk::ADT && e[1] != boxed {
-            m.insert(e[1], ());
-        }
-    }
+    });
     m
 }
 
 /// The `Copy` impls of `w` by the ADT their self type names.
 pub fn copy_impls(w: &World, ents: &[[u32; 4]]) -> FxMap<u32, Vec<u32>> {
-    use std::collections::hash_map::Entry;
-    let copy = w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
-    if copy == 0 || copy == u32::MAX {
-        return FxMap::default();
-    }
-    if let Some(&seg) = w.tseg.get(copy as usize)
-        && seg[0] < seg[2]
-        && (seg[2] as usize) <= w.tent.len()
-    {
-        let slice = &w.tent[seg[0] as usize..seg[2] as usize];
-        let mut m: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(slice.len(), Default::default());
-        for entry in slice {
-            let idx = entry[2];
-            let r = &w.impls[idx as usize];
-            if (r.self_ty as usize) < ents.len() {
-                let e = ents[r.self_ty as usize];
-                if e[0] == tk::ADT {
-                    match m.entry(e[1]) {
-                        Entry::Vacant(v) => {
-                            v.insert(vec![idx]);
-                        }
-                        Entry::Occupied(mut o) => o.get_mut().push(idx),
-                    }
-                }
-            }
-        }
-        return m;
-    }
     let mut m: FxMap<u32, Vec<u32>> = FxMap::default();
-    for (i, r) in w.impls.iter().enumerate() {
-        if r.trait_def != copy || r.self_ty as usize >= ents.len() {
-            continue;
-        }
-        let e = ents[r.self_ty as usize];
-        if e[0] == tk::ADT {
-            match m.entry(e[1]) {
-                Entry::Vacant(v) => {
-                    v.insert(vec![i as u32]);
-                }
-                Entry::Occupied(mut o) => o.get_mut().push(i as u32),
-            }
-        }
-    }
+    for_trait_adt_impls(w, ents, concorde_ty::solve_cpu::consts::lk::COPY, |adt, idx| {
+        m.entry(adt).or_default().push(idx);
+    });
     m
 }
 

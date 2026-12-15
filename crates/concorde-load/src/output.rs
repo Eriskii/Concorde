@@ -63,8 +63,7 @@ pub struct LoadOptions {
     pub user_externs: Vec<(String, usize)>,
     /// Load the std graph (default). Without it only the user crate is read (for tools and tests).
     pub std: bool,
-    /// Record `core_arch` / `core_simd` without reading them (`graph::LAZY_MODULES`). Off by default: a build compiles
-    /// the whole std graph; for tools and tests that do not need those modules.
+    /// Reserved compatibility flag (always loads the full graph eagerly).
     pub lazy: bool,
     /// Also read the Markdown behind `#[doc = include_str!(..)]` (documentation text nothing compiles).
     pub doc_includes: bool,
@@ -155,7 +154,7 @@ pub struct ModuleRow {
     pub decl_node: u32,
     pub decl_tok: u32,
     /// The file holding the module's items: its own file for file modules, the declaring file for inline ones;
-    /// `NONE` while a lazy module is unread and for cfg-false modules.
+    /// `NONE` for cfg-false modules.
     pub body_file: u32,
     /// `found::mflag` bits.
     pub flags: u8,
@@ -212,20 +211,16 @@ pub struct LoadStats {
     pub stream: Option<crate::stream::StreamStats>,
 }
 
-/// Everything the loader keeps to continue (lazy modules).
+/// Internal loader state kept during a load.
 pub(crate) struct State {
     pub opts: LoadOptions,
     pub crate_cfg: Vec<CfgSet>,
     pub file_cx: Vec<FileState>,
-    pub lazy: Vec<LazyEntry>,
     /// Modules whose name has no symbol yet (declared by a macro): `(module id, name)`, resolved when every level
     /// that could mention the name is in.
     pub name_fixups: Vec<(u32, String)>,
     /// The placement of the previous level, still running on the parser's pool.
     pub inflight: Option<Inflight>,
-    /// Whether `syms` has its hash index (the streaming loader does not build it; a later level-by-level load of a
-    /// lazy module needs it).
-    pub syms_indexed: bool,
 }
 
 /// A level being placed in the global columns by a background thread (see `Loaded::finish_merge`).
@@ -241,15 +236,6 @@ pub(crate) struct Inflight {
 pub(crate) struct FileState {
     pub dir: DirCtx,
     pub path: Vec<String>,
-}
-
-/// A recorded lazy module waiting for `Loaded::load_lazy`.
-pub(crate) struct LazyEntry {
-    pub module: u32,
-    pub crate_id: u16,
-    pub cands: Vec<(PathBuf, Option<String>)>,
-    pub path: Vec<String>,
-    pub done: bool,
 }
 
 /// The token, arena and symbol columns.
@@ -324,51 +310,22 @@ pub struct Loaded {
     pub(crate) st: State,
 }
 
+macro_rules! col_accessors {
+    ($($name:ident: $ty:ty, $len:ident;)*) => {
+        $(
+            pub fn $name(&self) -> &[$ty] {
+                self.cols.$name.head(self.$len)
+            }
+        )*
+    };
+}
+
 impl Loaded {
-    pub fn kind(&self) -> &[u8] {
-        self.cols.kind.head(self.n_tokens)
-    }
-    pub fn flags(&self) -> &[u8] {
-        self.cols.flags.head(self.n_tokens)
-    }
-    pub fn lo(&self) -> &[u32] {
-        self.cols.lo.head(self.n_tokens)
-    }
-    pub fn hi(&self) -> &[u32] {
-        self.cols.hi.head(self.n_tokens)
-    }
-    pub fn aux(&self) -> &[u32] {
-        self.cols.aux.head(self.n_tokens)
-    }
-    pub fn class(&self) -> &[u8] {
-        self.cols.class.head(self.n_tokens)
-    }
-    pub fn tree_match(&self) -> &[u32] {
-        self.cols.tree_match.head(self.n_tokens)
-    }
-    pub fn strip(&self) -> &[u8] {
-        self.cols.strip.head(self.n_tokens)
-    }
-    pub fn head(&self) -> &[u32] {
-        self.cols.head.head(self.n_nodes)
-    }
-    pub fn parent(&self) -> &[u32] {
-        self.cols.parent.head(self.n_nodes)
-    }
-    pub fn size(&self) -> &[u32] {
-        self.cols.size.head(self.n_nodes)
-    }
-    pub fn tok_lo(&self) -> &[u32] {
-        self.cols.tok_lo.head(self.n_nodes)
-    }
-    pub fn tok_hi(&self) -> &[u32] {
-        self.cols.tok_hi.head(self.n_nodes)
-    }
-    pub fn payload(&self) -> &[u32] {
-        self.cols.payload.head(self.n_nodes)
-    }
-    pub fn mark(&self) -> &[u8] {
-        self.cols.mark.head(self.n_nodes)
+    col_accessors! {
+        kind: u8, n_tokens; flags: u8, n_tokens; lo: u32, n_tokens; hi: u32, n_tokens;
+        aux: u32, n_tokens; class: u8, n_tokens; tree_match: u32, n_tokens; strip: u8, n_tokens;
+        head: u32, n_nodes; parent: u32, n_nodes; size: u32, n_nodes;
+        tok_lo: u32, n_nodes; tok_hi: u32, n_nodes; payload: u32, n_nodes; mark: u8, n_nodes;
     }
     pub fn sym_lo(&self) -> &[u32] {
         self.syms.sym_lo.head(self.syms.count())

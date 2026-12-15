@@ -70,6 +70,21 @@ pub(crate) struct Lowered {
     pub link_frameworks: Vec<String>,
 }
 
+fn spawn_teardown<'s>(
+    scope: &'s std::thread::Scope<'s, '_>,
+    threads: usize,
+    teardown: Teardown,
+    drop_rest: Option<DropRest>,
+    sworld: concorde_ty::solve_cpu::World,
+) {
+    let Teardown { bodies, fn_by_tok } = teardown;
+    drop_bodies_parallel(bodies, threads, scope);
+    if let Some(r) = drop_rest {
+        scope.spawn(move || r.free());
+    }
+    scope.spawn(move || drop((sworld, fn_by_tok)));
+}
+
 /// Code generation of the `lowered` module; for the macro host of a shared world (`typed_out`), its expander and
 /// loader's output go back to the front (returned with the Metal context), and its lowering and module go into
 /// `typed_out` for the program's lowering to start from.
@@ -90,30 +105,17 @@ pub(crate) fn generate(
     let prior = lowered.ls.prior.take().filter(|_| keep);
     let mut undo = prior.as_ref().map(|_| crate::codegen::Undo::default());
     if !keep && !cfg.pm_host {
-        // Top-level one-shot CLI process exits right after `main()`: shut down any proc-macro host handles cleanly,
-        // run `codegen` with zero background teardown-thread memory contention, and let the OS reclaim pure in-memory
-        // arenas on exit.
         drop(world.ex.pm.take());
         let (mut gpu, rest) = world.into_parts();
-        let Teardown { bodies, fn_by_tok } = teardown;
         let r = codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake);
-        std::mem::forget((bodies, rest, sworld, facts, fn_by_tok, lowered));
+        std::mem::forget((teardown, rest, sworld, facts, lowered));
         r?;
         return Ok((None, None));
     }
     let (mut gpu, rest) = world.into_parts();
-    let (kept, drop_rest) = if keep {
-        (Some(rest.into_front()), None)
-    } else {
-        (None, Some(DropRest(rest)))
-    };
-    let Teardown { bodies, fn_by_tok } = teardown;
+    let (kept, drop_rest) = if keep { (Some(rest.into_front()), None) } else { (None, Some(DropRest(rest))) };
     std::thread::scope(|scope| {
-        drop_bodies_parallel(bodies, cfg.threads, scope);
-        if let Some(r) = drop_rest {
-            scope.spawn(move || r.free());
-        }
-        scope.spawn(move || drop((sworld, fn_by_tok)));
+        spawn_teardown(scope, cfg.threads, teardown, drop_rest, sworld);
         codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, undo.as_mut(), awake)
     })?;
     let Lowered { mut m, .. } = lowered;
@@ -121,8 +123,7 @@ pub(crate) fn generate(
         u.apply(&mut m);
         t.lowered = Some((p, m));
     }
-    let kept = kept.map(|(ex, ld)| (gpu, ld, ex));
-    Ok((kept, typed_out))
+    Ok((kept.map(|(ex, ld)| (gpu, ld, ex)), typed_out))
 }
 
 /// Finishes teardown after `codegen` when borrowck overlapped across it: frees in parallel on in-process host builds
@@ -143,20 +144,17 @@ pub(crate) fn finish_teardown(
         return;
     }
     let (_gpu, rest) = world.into_parts();
-    let drop_rest = DropRest(rest);
-    let Teardown { bodies, fn_by_tok } = teardown;
-    std::thread::scope(|scope| {
-        drop_bodies_parallel(bodies, threads, scope);
-        scope.spawn(move || drop_rest.free());
-        scope.spawn(move || drop((sworld, fn_by_tok)));
-    });
+    std::thread::scope(|scope| spawn_teardown(scope, threads, teardown, Some(DropRest(rest)), sworld));
     drop((facts, lowered));
 }
 
-/// Code generation, link and signature of the `lowered` module into `cfg.out`, with the scoreboard's account of
-/// lowering's stubs and of what the back end rejected (`undo`: what it changed in the module is recorded, for a later
-/// lowering that starts from it). Drains any back-end `awake` lease concurrently with codegen and releases the GPU
-/// flock once idle.
+fn dedup_strs<'a>(it: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut seen = concorde_cpu::FxSet::default();
+    it.into_iter().filter(|s| seen.insert(s.as_str())).cloned().collect()
+}
+
+/// Generates, links, and codesigns `lowered.m`, recording stubs/rejections (`undo` records mutations for shared-world
+/// host reuse), draining `awake` concurrently, and releasing the GPU lock once idle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn codegen(
     cfg: &Cfg,
@@ -194,27 +192,12 @@ pub(crate) fn codegen(
             None
         };
         let cg = || {
-            // The `-l`s, `-L`s, `-F`s, and `#[link(..., kind = "framework")]`s of the user and library crates (deduped
-            // so large multi-crate Cargo builds do not pass dozens of duplicate `target/*/deps` paths).
-            let dedup = |it: Vec<String>| -> Vec<String> {
-                let mut seen = concorde_cpu::FxSet::default();
-                it.into_iter().filter(|s| seen.insert(s.clone())).collect()
-            };
-            let names = dedup(
-                cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs).cloned().collect(),
+            let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+            let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+            let frameworks = dedup_strs(
+                cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(&link_frameworks),
             );
-            let dirs = dedup(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)).cloned().collect());
-            let frameworks = dedup(
-                cfg.frameworks
-                    .iter()
-                    .chain(cr.libs.iter().flat_map(|m| &m.1.frameworks))
-                    .chain(&link_frameworks)
-                    .cloned()
-                    .collect(),
-            );
-            let fw_dirs = dedup(
-                cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)).cloned().collect(),
-            );
+            let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
             let libs = crate::native::NativeLibs::find(&names, &dirs, &frameworks, &fw_dirs)?;
             let mut rejected =
                 crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?;

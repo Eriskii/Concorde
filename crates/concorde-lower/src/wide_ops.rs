@@ -34,8 +34,7 @@ impl Fx<'_, '_, '_> {
             }
             (_, false) => {
                 // Overflowed iff `l != 0 && d / l != r`.
-                let zero8 = self.konst(TY_I8, 0);
-                self.b.copy(TY_I8, flag, zero8);
+                self.set_flag(flag, 0);
                 let done = self.b.new_block();
                 self.b.jmp_cmp(OP_JMP_EQ, ty, l, z, done);
                 let q = self.libcall128("___udivti3", &[(ty, d), (ty, l)]);
@@ -43,25 +42,20 @@ impl Fx<'_, '_, '_> {
                 self.enter(done);
             }
             _ => {
-                // The magnitudes' full product: overflow iff it has high bits, or its low half exceeds `i128::MAX`
-                // (`2^127` is `i128::MIN` when the result is negative).
                 let (ua, sa) = self.abs128(l, z);
                 let (ub, sb) = self.abs128(r, z);
                 let (lo, hi) = self.carrying_mul_add128(ua, ub, z, z);
                 let neg = self.b.bin_new(OP_XOR, TY_I8, sa, sb);
-                let one = self.konst(TY_I8, 1);
-                self.b.copy(TY_I8, flag, one);
+                self.set_flag(flag, 1);
                 let done = self.b.new_block();
                 self.b.jmp_cmp(OP_JMP_NE, ty, hi, z, done);
                 let small = self.b.new_block();
                 self.b.jmp_cmp(OP_JMP_SLE, ty, z, lo, small);
-                // `lo >= 2^127`: fine only as `-2^127`.
                 let mn = self.konst128(1 << 127);
                 self.b.jmp_cmp(OP_JMP_NE, ty, lo, mn, done);
                 self.b.jmp_z(neg, done);
                 self.enter(small);
-                let zero8 = self.konst(TY_I8, 0);
-                self.b.copy(TY_I8, flag, zero8);
+                self.set_flag(flag, 0);
                 self.enter(done);
             }
         }
@@ -70,27 +64,13 @@ impl Fx<'_, '_, '_> {
 
     /// The 128-bit forms of the arithmetic intrinsics; `None` for other names or widths.
     pub fn intrinsic128(&mut self, name: &str, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        const NAMES: [&str; 18] = [
-            "add_with_overflow",
-            "sub_with_overflow",
-            "mul_with_overflow",
-            "saturating_add",
-            "saturating_sub",
-            "unchecked_shl",
-            "unchecked_shr",
-            "rotate_left",
-            "rotate_right",
-            "unchecked_div",
-            "unchecked_rem",
-            "exact_div",
-            "ctpop",
-            "ctlz",
-            "ctlz_nonzero",
-            "cttz",
-            "cttz_nonzero",
-            "bswap",
+        const NAMES: [&str; 19] = [
+            "add_with_overflow", "sub_with_overflow", "mul_with_overflow",
+            "saturating_add", "saturating_sub", "unchecked_shl", "unchecked_shr",
+            "rotate_left", "rotate_right", "unchecked_div", "unchecked_rem", "exact_div",
+            "ctpop", "ctlz", "ctlz_nonzero", "cttz", "cttz_nonzero", "bswap", "bitreverse",
         ];
-        if !NAMES.contains(&name) && name != "bitreverse" {
+        if !NAMES.contains(&name) {
             return Ok(None);
         }
         let Some(&(v0, t0)) = vals.first() else { return Ok(None) };

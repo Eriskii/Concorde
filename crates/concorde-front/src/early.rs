@@ -10,25 +10,13 @@
 //! contiguous, ordered by token, and depend on its tokens and entry only.
 
 use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves};
+use crate::upload::Dst;
 use concorde_cpu::{FxMap, RawSlice};
 use concorde_expand::arena::{Arena, NONE, k};
 use concorde_expand::driver::{Expander, StagedBodies};
 use concorde_expand::parse::{ENTRY_BLOCK, ENTRY_EXPR, Parsed, SynError};
 use concorde_expand::syntax_glue::Syn;
 use concorde_syntax::frags::{FragTokens, PendingFrags};
-
-/// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
-#[derive(Clone, Copy)]
-struct SyncSlotPtr<T>(*mut T);
-// SAFETY: each worker writes strictly disjoint indices of the backing allocation.
-unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
-impl<T> SyncSlotPtr<T> {
-    #[inline]
-    unsafe fn write(&self, i: usize, v: T) {
-        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
-        unsafe { *self.0.add(i) = v };
-    }
-}
 
 /// Completed GPU parse results and staging vectors moved to a tracked `Qos::Utility` drop thread (`ex.push_bg_drop`).
 struct SendDrop<T>(T);
@@ -400,32 +388,31 @@ fn late_cpu_share_pct(has_deferred: bool) -> usize {
     if workers >= 12 { base } else { (base * workers / 12).clamp(15, base) }
 }
 
-/// The tokens `ranges` of the expander's buffer gathered into plain CPU vectors in parallel on `ex.pool`.
-fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>, usize) {
+fn gather_starts(ranges: &[(u32, u32)]) -> (Vec<u32>, usize) {
     let mut starts = Vec::with_capacity(ranges.len());
     let mut n = 0usize;
     for &(a, b) in ranges {
         starts.push(n as u32);
         n += (b - a) as usize;
     }
-    if n == 0 {
-        return (vec![], vec![], vec![], starts, 0);
-    }
-    let mut kind_v = Vec::<u8>::with_capacity(n);
-    let mut flags_v = Vec::<u8>::with_capacity(n);
-    let mut aux_v = Vec::<u32>::with_capacity(n);
-    let (kind, flags, aux) = (
-        RawSlice::new(kind_v.as_mut_ptr(), n),
-        RawSlice::new(flags_v.as_mut_ptr(), n),
-        RawSlice::new(aux_v.as_mut_ptr(), n),
-    );
+    (starts, n)
+}
+
+fn gather_into(
+    ex: &Expander,
+    ranges: &[(u32, u32)],
+    starts: &[u32],
+    kind: RawSlice<u8>,
+    flags: RawSlice<u8>,
+    aux: RawSlice<u32>,
+) {
     let t = &ex.toks;
     const BLOCK: usize = 64;
     ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
         for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
             let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
             let (d, e) = (starts[i] as usize, starts[i] as usize + (b - a));
-            // SAFETY: range `i` owns `d..e` of the `n` elements reserved above.
+            // SAFETY: range `i` owns `d..e` of the destination columns, which hold `n` tokens.
             unsafe {
                 kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]);
                 flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]);
@@ -433,6 +420,23 @@ fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u3
             }
         }
     });
+}
+
+/// The tokens `ranges` of the expander's buffer gathered into plain CPU vectors in parallel on `ex.pool`.
+fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>, usize) {
+    let (starts, n) = gather_starts(ranges);
+    if n == 0 {
+        return (vec![], vec![], vec![], starts, 0);
+    }
+    let (mut kind_v, mut flags_v, mut aux_v) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    gather_into(
+        ex,
+        ranges,
+        &starts,
+        RawSlice::new(kind_v.as_mut_ptr(), n),
+        RawSlice::new(flags_v.as_mut_ptr(), n),
+        RawSlice::new(aux_v.as_mut_ptr(), n),
+    );
     // SAFETY: every element in `0..n` was written by exactly one range above.
     unsafe {
         kind_v.set_len(n);
@@ -449,32 +453,16 @@ fn gather(
     ctx: &concorde_gpu::MetalContext,
     ranges: &[(u32, u32)],
 ) -> Result<(FragTokens, Vec<u32>, usize), String> {
-    let mut starts = Vec::with_capacity(ranges.len());
-    let mut n = 0usize;
-    for &(a, b) in ranges {
-        starts.push(n as u32);
-        n += (b - a) as usize;
-    }
+    let (starts, n) = gather_starts(ranges);
     let mut toks = FragTokens::alloc(ctx, n)?;
-    let (kind, flags, aux) = (
+    gather_into(
+        ex,
+        ranges,
+        &starts,
         RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
         RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),
         RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
     );
-    let t = &ex.toks;
-    const BLOCK: usize = 64;
-    ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
-        for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
-            let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
-            let (d, e) = (starts[i] as usize, starts[i] as usize + (b - a));
-            // SAFETY: range `i` owns `d..e` of the columns, which hold `n` tokens.
-            unsafe {
-                kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]);
-                flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]);
-                aux.slice_mut(d, e).copy_from_slice(&t.aux[a..b]);
-            }
-        }
-    });
     Ok((toks, starts, n))
 }
 
@@ -574,35 +562,32 @@ impl<'a> Part<'a> {
         }
         let ranges = n.div_ceil(BLOCKS_RANGE);
         let mut firsts: Vec<Vec<(usize, u32)>> = vec![vec![]; ranges];
-        let slot_ptr = SyncSlotPtr(firsts.as_mut_ptr());
+        let slot_ptr = Dst(firsts.as_mut_ptr());
         pool.for_each_claimed(ranges, 2, |r| {
             let mut out = vec![];
             let lo = r * BLOCKS_RANGE;
             let hi = (lo + BLOCKS_RANGE).min(n);
             let mut cur = self.at.partition_point(|&s| s <= tok_lo[lo]).saturating_sub(1).min(pieces - 1);
             let slice = &parent[lo..hi];
+            let mut record = |k: usize| {
+                if slice[k] == NONE {
+                    let p = piece_of(&mut cur, tok_lo[lo + k]);
+                    if out.last().is_none_or(|&(q, _)| q != p) {
+                        out.push((p, (lo + k) as u32));
+                    }
+                }
+            };
             let mut idx = 0;
             while idx + 16 <= slice.len() {
                 if has_none_16(slice, idx) {
                     for k in idx..idx + 16 {
-                        if slice[k] == NONE {
-                            let p = piece_of(&mut cur, tok_lo[lo + k]);
-                            if out.last().is_none_or(|&(q, _)| q != p) {
-                                out.push((p, (lo + k) as u32));
-                            }
-                        }
+                        record(k);
                     }
                 }
                 idx += 16;
             }
-            while idx < slice.len() {
-                if slice[idx] == NONE {
-                    let p = piece_of(&mut cur, tok_lo[lo + idx]);
-                    if out.last().is_none_or(|&(q, _)| q != p) {
-                        out.push((p, (lo + idx) as u32));
-                    }
-                }
-                idx += 1;
+            for k in idx..slice.len() {
+                record(k);
             }
             // SAFETY: range `r` is claimed once and exclusively owns `firsts[r]`.
             unsafe { slot_ptr.write(r, out) };

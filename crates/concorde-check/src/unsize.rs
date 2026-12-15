@@ -287,33 +287,11 @@ impl Chk<'_> {
 mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Chk, Lang, cm, pk};
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, def, empty_facts, empty_world, fn_sig};
     use concorde_resolve::consts::dk;
-    use concorde_ty::consts::{coro, tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::consts::{LANG, lk};
-    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs};
-    use concorde_ty::solve_cpu::{Solver, Tcx, World};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::consts::{coro, tk, ty};
+    use concorde_ty::solve_cpu::Solver;
+    use concorde_ty::solve_cpu::consts::lk;
 
     /// Regression for `bevy_asset::loader::{impl#0}::load`:
     /// `Pin<Box<async move { Ok(x.into()) }>> -> Pin<Box<dyn SubFuture<Output = Result<Foo, Bar>>>>`
@@ -324,7 +302,6 @@ mod tests {
         let mut tcx = base_tcx();
         // Defs: 0=mod, 1=Pin<P>, 2=Box<T>, 3=Result<T, E>, 4=Foo, 5=Bar,
         //       6=Future, 7=Future::Output, 8=SubFuture, 9=fn load, 10=coro_def
-        let n_defs = 11usize;
         let foo_ty = tcx.adt(4, &[]);
         let bar_ty = tcx.adt(5, &[]);
         let res_foo_bar = tcx.adt(3, &[foo_ty, bar_ty]);
@@ -333,29 +310,13 @@ mod tests {
         let dyn_sub = tcx.mk(tk::DYN, dyn_list, 0);
         let box_dyn = tcx.adt(2, &[dyn_sub]);
         let pin_box_dyn = tcx.adt(1, &[box_dyn]);
-        let fn_list = tcx.intern_list(&[0, pin_box_dyn]);
-        let fn_ty = tcx.mk(tk::FN_PTR, fn_list, 0);
+        let fn_ty = fn_sig(&mut tcx, &[], pin_box_dyn);
         tcx.freeze();
 
-        let mut lang_def = LangDefs([NONE; LANG.len()]);
-        lang_def.0[lk::FUTURE as usize - 1] = 6;
-        lang_def.0[lk::FUTURE_OUTPUT as usize - 1] = 7;
-
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def,
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        let mut w = empty_world(11);
+        w.lang_def.0[lk::FUTURE as usize - 1] = 6;
+        w.lang_def.0[lk::FUTURE_OUTPUT as usize - 1] = 7;
+        w.defs[0] = def(dk::MOD, NONE, 0);
         for (d, kind, parent, gen_t) in [
             (1, dk::STRUCT, 0, 1),
             (2, dk::STRUCT, 0, 1),
@@ -368,26 +329,14 @@ mod tests {
             (9, dk::FN, 0, 0),
             (10, dk::STRUCT, 0, 0),
         ] {
-            w.defs[d] = DefInfo { kind, parent, name: 0, node: 0 };
+            w.defs[d] = def(kind, parent, 0);
             w.gen_total[d] = gen_t;
         }
         w.lang[6] = lk::FUTURE as u8;
         w.lang[7] = lk::FUTURE_OUTPUT as u8;
         w.ty_of[9] = fn_ty;
 
-        let mut f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
-        f.parents[9] = 0;
-
+        let f = empty_facts(&w);
         let mut b = Body { def: 9, ..Default::default() };
         let fn_n = b.push(k::FN, 0, 0, NONE, [0, 0]);
         let blk = b.push(k::E_BLOCK, 0, 0, fn_n, [0, 0]);
@@ -399,8 +348,7 @@ mod tests {
         lang.boxed = 2;
         lang.result = 3;
 
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.inf.set_body(0);
 
         // Build `Coro` with `ret = ?ret`, where `?ret` is unified with `Result<?ok, Bar>`.

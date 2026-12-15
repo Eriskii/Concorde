@@ -7,28 +7,6 @@ use super::tokens::*;
 use super::wire::{R, W};
 use super::{bridge, lex, print};
 
-/// Whether `s` is a plain ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`): guaranteed to lex as a single non-raw
-/// `Ident` token without Unicode normalization or a pipe round-trip to the compiler.
-fn is_ascii_ident(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() {
-        return false;
-    }
-    let c0 = b[0];
-    if !((c0 >= b'a' && c0 <= b'z') || (c0 >= b'A' && c0 <= b'Z') || c0 == b'_') {
-        return false;
-    }
-    let mut i = 1;
-    while i < b.len() {
-        let c = b[i];
-        if !((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_') {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 impl Server<'_> {
     /// A concatenation's base: the stream of the handle that follows (which ends), or a new one.
     fn base(&mut self, r: &mut R) -> Result<Ts, &'static str> {
@@ -39,6 +17,18 @@ impl Server<'_> {
             }
             _ => Ok(empty()),
         }
+    }
+
+    #[inline]
+    fn put_ts_h(&mut self, w: &mut W, ts: Ts) {
+        let h = self.ts(ts);
+        w.u32(h);
+    }
+
+    #[inline]
+    fn put_sp_h(&mut self, w: &mut W, s: Sp) {
+        let h = self.span(s);
+        w.u32(h);
     }
 
     fn get_diag(&mut self, r: &mut R, depth: u32) -> Result<(), &'static str> {
@@ -108,8 +98,7 @@ impl Server<'_> {
                     {
                         let mut a = R::new(&b);
                         if a.u8() == 0 {
-                            let (kind, hashes, sym) = (a.u8(), a.u8(), a.str());
-                            let suffix = a.opt_str();
+                            let (kind, hashes, sym, suffix) = (a.u8(), a.u8(), a.str(), a.opt_str());
                             w.u8(0);
                             let cs = self.call_site;
                             self.put_lit(w, kind, hashes, sym, suffix, cs);
@@ -125,31 +114,26 @@ impl Server<'_> {
             4 => self.get_diag(&mut r, 0)?,
             // ts_drop
             5 => {
-                let h = r.u32();
-                let ts = self.take(h)?;
+                let ts = self.take(r.u32())?;
                 recycle_ts(ts);
             }
             // ts_clone
             6 => {
                 let ts = self.get(r.u32())?;
-                let h = self.ts(ts);
-                w.u32(h);
+                self.put_ts_h(w, ts);
             }
             // ts_is_empty
             7 => w.bool(self.get_ref(r.u32())?.is_empty()),
             // ts_expand_expr: the compiler expands the expression's macro calls; a literal is the only success
             8 => {
                 let ts = self.get(r.u32())?;
-                let q = self.begin_ask(5);
-                put_stream(q, &ts);
+                put_stream(self.begin_ask(5), &ts);
                 let b = self.send_ask();
                 {
                     let mut a = R::new(&b);
                     if a.u8() == 0 {
-                        let out = get_stream(&mut a);
                         w.u8(0);
-                        let h = self.ts(out);
-                        w.u32(h);
+                        self.put_ts_h(w, get_stream(&mut a));
                     } else {
                         w.u8(1);
                     }
@@ -158,12 +142,10 @@ impl Server<'_> {
             }
             // ts_from_str
             9 => {
-                let s = r.str();
-                let cs = self.call_site;
+                let (s, cs) = (r.str(), self.call_site);
                 if let Some(ts) = lex::lex_stream(s, cs) {
                     w.u8(0);
-                    let h = self.ts(ts);
-                    w.u32(h);
+                    self.put_ts_h(w, ts);
                 } else {
                     let q = self.begin_ask(0);
                     q.str(s);
@@ -172,10 +154,8 @@ impl Server<'_> {
                     {
                         let mut a = R::new(&b);
                         if a.u8() == 0 {
-                            let ts = get_stream(&mut a);
                             w.u8(0);
-                            let h = self.ts(ts);
-                            w.u32(h);
+                            self.put_ts_h(w, get_stream(&mut a));
                         } else {
                             w.u8(1);
                             w.str(a.str());
@@ -191,8 +171,7 @@ impl Server<'_> {
                 let t = self.get_tree(&mut r)?;
                 let mut ts = alloc_ts(2);
                 push_internal(std::rc::Rc::get_mut(&mut ts).unwrap(), t);
-                let h = self.ts(ts);
-                w.u32(h);
+                self.put_ts_h(w, ts);
             }
             // ts_concat_trees: the base extended in place when nothing else holds it
             12 => {
@@ -206,14 +185,12 @@ impl Server<'_> {
                         push_internal(v, t);
                     }
                 }
-                let h = self.ts(ts);
-                w.u32(h);
+                self.put_ts_h(w, ts);
             }
             // ts_concat_streams: adopts the first non-empty stream in O(1) when base is empty, skipping empty inputs
             13 => {
                 let mut ts = self.base(&mut r)?;
-                let n = r.usize();
-                let mut i = 0;
+                let (n, mut i) = (r.usize(), 0);
                 while i < n && ts.is_empty() {
                     let s = self.take(r.u32())?;
                     i += 1;
@@ -236,13 +213,11 @@ impl Server<'_> {
                         }
                     }
                 }
-                let h = self.ts(ts);
-                w.u32(h);
+                self.put_ts_h(w, ts);
             }
             // ts_into_trees
             14 => {
-                let h = r.u32();
-                let ts = self.take(h)?;
+                let ts = self.take(r.u32())?;
                 if ts.is_empty() {
                     w.usize(0);
                 } else {
@@ -264,8 +239,7 @@ impl Server<'_> {
                 match self.parent(s) {
                     Some(p) => {
                         w.u8(0);
-                        let h = self.span(p);
-                        w.u32(h);
+                        self.put_sp_h(w, p);
                     }
                     None => w.u8(1),
                 }
@@ -273,57 +247,42 @@ impl Server<'_> {
             // span_source: the parents up to a span of the source itself
             17 => {
                 let mut s = self.sp(r.u32())?;
-                // Each parent is an earlier expansion's invocation: the chain ends (bounded all the same).
                 for _ in 0..4096 {
                     match self.parent(s) {
                         Some(p) => s = p,
                         None => break,
                     }
                 }
-                let h = self.span(s);
-                w.u32(h);
+                self.put_sp_h(w, s);
             }
-            // span_byte_range
-            18 => {
+            // span_byte_range, span_line, span_column, span_file, span_local_file, span_source_text
+            18 | 21..=24 | 28 => {
                 let s = self.sp(r.u32())?;
                 let i = self.span_info(s);
-                w.usize(i.byte_lo as usize);
-                w.usize(i.byte_hi as usize);
+                match op {
+                    18 => {
+                        w.usize(i.byte_lo as usize);
+                        w.usize(i.byte_hi as usize);
+                    }
+                    21 => w.usize(i.line as usize),
+                    22 => w.usize(i.col as usize),
+                    23 => w.str(&i.file),
+                    24 => w.opt_str(i.local.as_deref()),
+                    _ => w.opt_str(i.text.as_deref()),
+                }
             }
             // span_start, span_end
             19 | 20 => {
                 let s = self.sp(r.u32())?;
                 let at = if op == 19 { s.lo } else { s.hi };
-                let h = self.span(Sp { lo: at, hi: at, ..s });
-                w.u32(h);
-            }
-            // span_line
-            21 => {
-                let s = self.sp(r.u32())?;
-                w.usize(self.span_info(s).line as usize);
-            }
-            // span_column
-            22 => {
-                let s = self.sp(r.u32())?;
-                w.usize(self.span_info(s).col as usize);
-            }
-            // span_file
-            23 => {
-                let s = self.sp(r.u32())?;
-                w.str(&self.span_info(s).file);
-            }
-            // span_local_file
-            24 => {
-                let s = self.sp(r.u32())?;
-                w.opt_str(self.span_info(s).local.as_deref());
+                self.put_sp_h(w, Sp { lo: at, hi: at, ..s });
             }
             // span_join
             25 => {
                 let (a, b) = (self.sp(r.u32())?, self.sp(r.u32())?);
                 if a.file == b.file && a.file != u32::MAX {
                     w.u8(0);
-                    let h = self.span(a.to(b));
-                    w.u32(h);
+                    self.put_sp_h(w, a.to(b));
                 } else {
                     w.u8(1);
                 }
@@ -339,13 +298,10 @@ impl Server<'_> {
                         _ => Some(unb),
                     }
                 };
-                let start = bound(&mut r, 0, 0);
-                let end = bound(&mut r, 1, len);
-                match (start, end) {
+                match (bound(&mut r, 0, 0), bound(&mut r, 1, len)) {
                     (Some(a), Some(b)) if a < b && b <= len => {
                         w.u8(0);
-                        let h = self.span(Sp { lo: s.lo + a as u32, hi: s.lo + b as u32, ..s });
-                        w.u32(h);
+                        self.put_sp_h(w, Sp { lo: s.lo + a as u32, hi: s.lo + b as u32, ..s });
                     }
                     _ => w.u8(1),
                 }
@@ -353,13 +309,7 @@ impl Server<'_> {
             // span_resolved_at
             27 => {
                 let (s, at) = (self.sp(r.u32())?, self.sp(r.u32())?);
-                let h = self.span(Sp { ctx: at.ctx, ..s });
-                w.u32(h);
-            }
-            // span_source_text
-            28 => {
-                let s = self.sp(r.u32())?;
-                w.opt_str(self.span_info(s).text.as_deref());
+                self.put_sp_h(w, Sp { ctx: at.ctx, ..s });
             }
             // span_save_span
             29 => {
@@ -370,13 +320,12 @@ impl Server<'_> {
             // span_recover_proc_macro_span
             30 => {
                 let s = *self.scratch.saved.get(r.usize()).ok_or("proc-macro server: saved span index out of bounds")?;
-                let h = self.span(s);
-                w.u32(h);
+                self.put_sp_h(w, s);
             }
             // symbol_normalize_and_validate_ident
             _ => {
                 let s = r.str();
-                if is_ascii_ident(s) {
+                if lex::is_ascii_ident(s) {
                     w.u8(0);
                     w.str(s);
                 } else {

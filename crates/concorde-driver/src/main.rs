@@ -1,23 +1,6 @@
-//! `concorde build file.rs -o out [--timings] [--units SPEC] [--edition N] [--cfg NAME[="VALUE"]]... [--test] [-O]
-//! [-C OPT[=VALUE]]... [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T]`: the whole crate graph
-//! the program links, compiled on every run (front half over the full std graph, every body parsed,
-//! resolved and type-checked, every non-generic function and every generic instance they need lowered, CPU code
-//! generator), ending in a signed Mach-O executable. Of rustc's codegen options, `panic=abort`, `opt-level` (`-O`),
-//! `debug-assertions` and `overflow-checks` change what is built (the last three: the user crate's
-//! `debug_assertions`, `overflow_checks` and `ub_checks` cfgs and its arithmetic's overflow checks); the others are
-//! accepted and ignored. `--test` builds the program as `rustc --test` does: cfg `test`, and libtest's harness, which
-//! runs the `#[test]` fns, as the entry point (`concorde_expand`'s `expand_test_harness`).
-//!
-//! A library (`--crate-type lib`, `rlib`, `dylib`, ..., or `#![crate_type = ".."]`) is not compiled on its own: its
-//! build writes a manifest naming its sources and settings (`libs.rs`), and every program that links it compiles it
-//! from source with the rest (`--extern name=manifest`, `--extern name=lib.rs`, or `-L dir` for `extern crate name;`).
-//!
-//! `concorde rustc ARGS`, or `concorde ARGS` whenever the first argument is not a command: rustc's command line, which is
-//! what Cargo runs as `$RUSTC` (`rustc.rs`).
-//!
-//! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
-//! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
-//! top failure reasons and what was emitted.
+//! Concorde compiler driver: `concorde build ...`, `concorde scoreboard [file.rs]`, and rustc-compatible
+//! `concorde [rustc] ARGS` (`rustc.rs`, invoked by Cargo as `$RUSTC`). Compiles the full linked crate graph from
+//! source (libraries write manifests via `libs.rs`) into a signed Mach-O executable.
 
 mod back;
 mod bodies;
@@ -171,31 +154,38 @@ fn default_threads() -> usize {
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 
-/// The raw values of a short flag given as `-X value` or `-Xvalue`, in order.
-fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+fn opt_values(args: &[String], name: &str, eq_only: bool) -> Vec<String> {
     let mut v = vec![];
     let mut i = 0;
     while i < args.len() {
-        let val = if args[i] == flag {
+        let val = if args[i] == name {
             i += 1;
             args.get(i).cloned()
+        } else if eq_only {
+            args[i].strip_prefix(name).and_then(|s| s.strip_prefix('=')).map(str::to_string)
         } else {
-            args[i].strip_prefix(flag).filter(|s| !s.is_empty()).map(str::to_string)
+            args[i].strip_prefix(name).filter(|s| !s.is_empty()).map(str::to_string)
         };
-        if let Some(val) = val {
-            v.push(val);
-        }
+        v.extend(val);
         i += 1;
     }
     v
 }
 
+/// The raw values of a short flag given as `-X value` or `-Xvalue`, in order.
+fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+    opt_values(args, flag, false)
+}
+
+/// The values of a long option given as `--name value` or `--name=value`, in order.
+fn long_values(args: &[String], name: &str) -> Vec<String> {
+    opt_values(args, name, true)
+}
+
 /// Parses `-L [KIND=]DIR` and `-F DIR` into `(lib_dirs, framework_dirs)`. Note that `-F` is also rustc's `--forbid`
-/// lint flag, so `-F` values are treated as framework search directories only when they look like paths or exist as
-/// directories on disk.
+/// lint flag, so `-F` values are treated as framework search directories only when they look like paths or exist on disk.
 fn parse_lib_search(args: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut lib_dirs = vec![];
-    let mut framework_dirs = vec![];
+    let (mut lib_dirs, mut framework_dirs) = (vec![], vec![]);
     for val in flag_values(args, "-L") {
         match val.split_once('=') {
             Some(("framework", dir)) => framework_dirs.push(dir.to_string()),
@@ -203,51 +193,22 @@ fn parse_lib_search(args: &[String]) -> (Vec<String>, Vec<String>) {
             None => lib_dirs.push(val),
         }
     }
-    for val in flag_values(args, "-F") {
-        if val.contains('/') || std::path::Path::new(&val).is_dir() {
-            framework_dirs.push(val);
-        }
-    }
+    framework_dirs.extend(flag_values(args, "-F").into_iter().filter(|v| v.contains('/') || std::path::Path::new(v).is_dir()));
     (lib_dirs, framework_dirs)
 }
 
-/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (stripping modifiers and `:rename`/`:weak`;
-/// ignoring `link-arg` and `raw-dylib` directives).
+/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (ignoring `link-arg` and `raw-dylib`).
 fn parse_link_libs(args: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut libs = vec![];
-    let mut frameworks = vec![];
+    let (mut libs, mut frameworks) = (vec![], vec![]);
     for val in flag_values(args, "-l") {
-        let (kind, rest) = match val.split_once('=') {
-            Some((k, x)) => (k.split(':').next().unwrap_or(k), x),
-            None => ("", val.as_str()),
-        };
+        let (kind, rest) = val.split_once('=').map_or(("", val.as_str()), |(k, x)| (k.split(':').next().unwrap_or(k), x));
         if matches!(kind, "link-arg" | "raw-dylib") {
             continue;
         }
         let name = rest.split(':').next().unwrap_or(rest).to_string();
-        if kind == "framework" {
-            frameworks.push(name);
-        } else {
-            libs.push(name);
-        }
+        if kind == "framework" { frameworks.push(name); } else { libs.push(name); }
     }
     (libs, frameworks)
-}
-
-/// The values of a long option given as `--name value` or `--name=value`, in order.
-fn long_values(args: &[String], name: &str) -> Vec<String> {
-    let mut v = vec![];
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == name {
-            i += 1;
-            v.extend(args.get(i).cloned());
-        } else if let Some(x) = args[i].strip_prefix(name).and_then(|x| x.strip_prefix('=')) {
-            v.push(x.to_string());
-        }
-        i += 1;
-    }
-    v
 }
 
 /// `--extern [modifiers:]name[=path]` as `(name, path)` (the modifiers, `priv`, `noprelude`, ..., change nothing here).
@@ -473,60 +434,49 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+fn exit_rustc(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+fn dispatch_rustc(rargs: &[String]) -> (pipeline::Cfg, rustc::Outputs) {
+    match rustc::job(rargs) {
+        Ok(rustc::Job::Exit(code)) => exit_rustc(code),
+        Ok(rustc::Job::Build(cfg, out)) => (*cfg, out),
+        Err((report, e)) => {
+            report.error(&e);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // Fast path for non-program rustc invocations (Cargo's `--crate-type lib/rlib/proc-macro` manifests, `--print`,
-    // `-vV`): skips GPU boot handshake, crash signal installation, and trace sampler startup.
-    let rustc_mode = rustc::wanted(&args);
-    let rustc_args = rustc_mode.then(|| rustc::args_of(&args));
+    // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
+    let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));
     if let Some(rargs) = rustc_args.as_deref()
         && !rustc::builds_program(rargs)
     {
-        match rustc::job(rargs) {
-            Ok(rustc::Job::Exit(code)) => {
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
-                std::process::exit(code);
-            }
-            Ok(rustc::Job::Build(cfg, out)) => {
-                let t0 = std::time::Instant::now();
-                apply_units(&args);
-                apply_strip_symbols(rargs, is_cargo_build_script(rargs));
-                concorde_gpu::boot::main_entered();
-                concorde_cpu::crash::install();
-                return run(*cfg, None, Some(out), t0);
-            }
-            Err((report, e)) => {
-                report.error(&e);
-                std::process::exit(1);
-            }
-        }
+        let (cfg, out) = dispatch_rustc(rargs);
+        let t0 = std::time::Instant::now();
+        apply_units(&args);
+        apply_strip_symbols(rargs, is_cargo_build_script(rargs));
+        concorde_gpu::boot::main_entered();
+        concorde_cpu::crash::install();
+        return run(cfg, None, Some(out), t0);
     }
     apply_units(&args);
     let strip_args = rustc_args.as_deref().unwrap_or(&args);
     apply_strip_symbols(strip_args, rustc_args.is_some() && is_cargo_build_script(strip_args));
-    // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
     concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
-    // A report on stderr if the process dies of a fault (`CONCORDE_CRASH_TRACE=1` names the frames).
     concorde_cpu::crash::install();
-    // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
     concorde_cpu::trace::mark("main");
     concorde_cpu::trace::start_sampler();
-    // rustc's command line (`RUSTC=concorde cargo build`): program builds run below, then write rustc's outputs.
     if let Some(rargs) = rustc_args.as_deref() {
-        match rustc::job(rargs) {
-            Ok(rustc::Job::Exit(code)) => {
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
-                std::process::exit(code);
-            }
-            Ok(rustc::Job::Build(cfg, out)) => return run(*cfg, None, Some(out), t0),
-            Err((report, e)) => {
-                report.error(&e);
-                std::process::exit(1);
-            }
-        }
+        let (cfg, out) = dispatch_rustc(rargs);
+        return run(cfg, None, Some(out), t0);
     }
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
     let file_arg = args.get(2..).and_then(rustc::input).filter(|a| a != "-");
@@ -640,33 +590,11 @@ mod tests {
     #[test]
     fn parses_link_libs_and_frameworks() {
         let a = args(&[
-            "-l",
-            "objc",
-            "-l",
-            "dylib=z",
-            "-l",
-            "framework=AppKit",
-            "-lframework=Metal:weak",
-            "-l",
-            "framework:+weak=QuartzCore",
-            "-l",
-            "static=foo:bar",
-            "-l",
-            "dylib=system_blocks",
-            "-l",
-            "link-arg=-ObjC",
-            "-l",
-            "raw-dylib=kernel32",
-            "-L",
-            "native=/tmp/lib",
-            "-L",
-            "native=/usr/lib/system",
-            "-L",
-            "framework=/opt/Frameworks",
-            "-F",
-            "/Library/Frameworks",
-            "-F",
-            "unsafe_code",
+            "-l", "objc", "-l", "dylib=z", "-l", "framework=AppKit", "-lframework=Metal:weak",
+            "-l", "framework:+weak=QuartzCore", "-l", "static=foo:bar", "-l", "dylib=system_blocks",
+            "-l", "link-arg=-ObjC", "-l", "raw-dylib=kernel32", "-L", "native=/tmp/lib",
+            "-L", "native=/usr/lib/system", "-L", "framework=/opt/Frameworks",
+            "-F", "/Library/Frameworks", "-F", "unsafe_code",
         ]);
         let (libs, frameworks) = parse_link_libs(&a);
         assert_eq!(libs, vec!["objc", "z", "foo", "system_blocks"]);
@@ -678,52 +606,39 @@ mod tests {
 
     #[test]
     fn parses_strip_symbols_option() {
-        assert!(codegen_opts(&args(&["-C", "strip=symbols"])).strip_symbols());
-        assert!(codegen_opts(&args(&["-Cstrip=symbols"])).strip_symbols());
-        assert!(codegen_opts(&args(&["-C", "strip=true"])).strip_symbols());
-        assert!(codegen_opts(&args(&["--codegen", "strip=symbols"])).strip_symbols());
-        assert!(codegen_opts(&args(&["--codegen=strip=symbols"])).strip_symbols());
-        assert!(codegen_opts(&args(&["--fast"])).strip_symbols());
-        assert!(codegen_opts(&args(&["-Oz"])).strip_symbols());
-        assert!(codegen_opts(&args(&["-C", "opt-level=fast"])).strip_symbols());
-        assert!(codegen_opts(&args(&["-C", "opt-level=z"])).strip_symbols());
-        assert!(!codegen_opts(&args(&["--fast", "-C", "strip=none"])).strip_symbols());
-        assert!(!codegen_opts(&args(&["-C", "strip=debuginfo"])).strip_symbols());
-        assert!(!codegen_opts(&args(&["-C", "strip=none"])).strip_symbols());
-        assert!(!codegen_opts(&args(&["-C", "strip=symbols", "-C", "strip=none"])).strip_symbols());
-        assert!(!codegen_opts(&args(&["-O", "-C", "opt-level=2"])).strip_symbols());
+        for on in [
+            &["-C", "strip=symbols"][..], &["-Cstrip=symbols"], &["-C", "strip=true"],
+            &["--codegen", "strip=symbols"], &["--codegen=strip=symbols"], &["--fast"],
+            &["-Oz"], &["-C", "opt-level=fast"], &["-C", "opt-level=z"],
+        ] {
+            assert!(codegen_opts(&args(on)).strip_symbols(), "expected strip on for {on:?}");
+        }
+        for off in [
+            &["--fast", "-C", "strip=none"][..], &["-C", "strip=debuginfo"], &["-C", "strip=none"],
+            &["-C", "strip=symbols", "-C", "strip=none"], &["-O", "-C", "opt-level=2"],
+        ] {
+            assert!(!codegen_opts(&args(off)).strip_symbols(), "expected strip off for {off:?}");
+        }
     }
 
     #[test]
     fn parses_opt_mode_ladder_and_defaults() {
         use concorde_lower::opt_mode;
-        let check = |a: &[&str], want_mode: u8, want_dbg: bool, want_opt: bool| {
+        for (a, want_mode, want_dbg, want_opt) in [
+            (&[][..], opt_mode::DEFAULT, true, false), (&["-O0"], opt_mode::DEFAULT, true, false),
+            (&["-C", "opt-level=0"], opt_mode::DEFAULT, true, false), (&["--fast"], opt_mode::FAST, true, false),
+            (&["-C", "opt-level=fast"], opt_mode::FAST, true, false), (&["-O1"], opt_mode::O1, false, true),
+            (&["-O2"], opt_mode::O2, false, true), (&["-O"], opt_mode::O3, false, true),
+            (&["-O3"], opt_mode::O3, false, true), (&["-Os"], opt_mode::OS, false, true),
+            (&["-C", "opt-level=s"], opt_mode::OS, false, true), (&["-Oz"], opt_mode::OZ, false, true),
+            (&["-C", "opt-level=z"], opt_mode::OZ, false, true), (&["-O4"], 4, false, true),
+            (&["-C", "opt-level=5"], 5, false, true), (&["-C", "opt-level=max"], 250, false, true),
+            (&["-O999"], 250, false, true), (&["-O3", "--fast"], opt_mode::FAST, true, false),
+            (&["--fast", "-O2"], opt_mode::O2, false, true),
+        ] {
             let c = cfg_of(&args(a), 2021);
-            assert_eq!(c.opt_mode, want_mode, "args={a:?}");
-            assert_eq!(c.debug_assertions, want_dbg, "args={a:?}");
-            assert_eq!(c.overflow_checks, want_dbg, "args={a:?}");
-            assert_eq!(c.optimize, want_opt, "args={a:?}");
-        };
-        check(&[], opt_mode::DEFAULT, true, false);
-        check(&["-O0"], opt_mode::DEFAULT, true, false);
-        check(&["-C", "opt-level=0"], opt_mode::DEFAULT, true, false);
-        check(&["--fast"], opt_mode::FAST, true, false);
-        check(&["-C", "opt-level=fast"], opt_mode::FAST, true, false);
-        check(&["-O1"], opt_mode::O1, false, true);
-        check(&["-O2"], opt_mode::O2, false, true);
-        check(&["-O"], opt_mode::O3, false, true);
-        check(&["-O3"], opt_mode::O3, false, true);
-        check(&["-Os"], opt_mode::OS, false, true);
-        check(&["-C", "opt-level=s"], opt_mode::OS, false, true);
-        check(&["-Oz"], opt_mode::OZ, false, true);
-        check(&["-C", "opt-level=z"], opt_mode::OZ, false, true);
-        check(&["-O4"], 4, false, true);
-        check(&["-C", "opt-level=5"], 5, false, true);
-        check(&["-C", "opt-level=max"], 250, false, true);
-        check(&["-O999"], 250, false, true);
-        check(&["-O3", "--fast"], opt_mode::FAST, true, false);
-        check(&["--fast", "-O2"], opt_mode::O2, false, true);
-
+            assert_eq!((c.opt_mode, c.debug_assertions, c.overflow_checks, c.optimize), (want_mode, want_dbg, want_dbg, want_opt), "args={a:?}");
+        }
         assert!(!cfg_of(&args(&["--fast"]), 2021).no_borrowck);
         assert!(cfg_of(&args(&["--fast", "--no-borrowck"]), 2021).no_borrowck);
     }

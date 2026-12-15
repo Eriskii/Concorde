@@ -13,14 +13,12 @@
 #![allow(clippy::too_many_arguments)]
 
 mod bodies;
-mod header;
 mod heads;
 mod item_path;
 mod locals;
 mod look;
 mod paths;
 mod scope;
-pub mod steps;
 
 use crate::input::ArenaView;
 use crate::tables::Resolved;

@@ -102,11 +102,7 @@ impl Fx<'_, '_, '_> {
             let rest = self.b.slot(TY_PTR);
             self.b.imm(OP_ADDI, TY_I64, rest, base, etl.size);
             let n_ = self.konst(TY_I64, (len - 1) * etl.size as u64);
-            let imp = self.b.m.import("_memset");
-            self.b.op(OP_ARG, TY_PTR, 0, 0, rest, 0);
-            self.b.op(OP_ARG, TY_I8, 1, 0, byte, 0);
-            self.b.op(OP_ARG, TY_I64, 2, 0, n_, 0);
-            self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+            self.emit_memset(rest, byte, n_);
         } else if len <= 8 {
             for i in 1..len as u32 {
                 self.copy(p.at(i * etl.size), p, etl.size);
@@ -369,23 +365,17 @@ impl Fx<'_, '_, '_> {
             lit::STR | lit::BYTESTR | lit::CSTR => {
                 let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
                 let mut bytes = self.tb.body.lits[off..off + len].to_vec();
-                // `c"..."` is a `&CStr`: the bytes and their NUL, the length counting it.
                 if class == lit::CSTR {
                     bytes.push(0);
-                    let ro = self.cx.rodata(self.b.m, &bytes);
-                    let p = self.tmp(TY_PTR);
-                    self.b.global_addr(p, true, ro);
-                    let l = self.konst(TY_I64, bytes.len() as u64);
-                    return Ok(self.fat_v(p, l));
                 }
                 let ro = self.cx.rodata(self.b.m, &bytes);
                 let p = self.tmp(TY_PTR);
                 self.b.global_addr(p, true, ro);
-                if class == lit::STR {
-                    let l = self.konst(TY_I64, len as u64);
-                    Ok(self.fat_v(p, l))
-                } else {
+                if class == lit::BYTESTR {
                     Ok(V::Sc(p, TY_PTR))
+                } else {
+                    let l = self.konst(TY_I64, bytes.len() as u64);
+                    Ok(self.fat_v(p, l))
                 }
             }
             c => Err(format!("literal class {c}")),

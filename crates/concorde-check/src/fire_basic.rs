@@ -1102,52 +1102,35 @@ impl Chk<'_> {
         tr != u32::MAX && self.solve_trait(bi, tr, &[from, to], false) == Status::Ok
     }
 
-    fn is_unsize_adt(&mut self, from: u32, to: u32) -> bool {
+    /// First type arguments `(x, y)` when `from` and `to` are instances of the same `CoerceUnsized` ADT.
+    fn coerce_adt_first_args(&self, from: u32, to: u32) -> Option<(u32, u32)> {
         let (ef, et) = (self.ent(from), self.ent(to));
         if ef[0] != tk::ADT || et[0] != tk::ADT || ef[1] != et[1] || !self.adt_coerces(ef[1]) {
-            return false;
+            return None;
         }
-        match (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied()) {
-            (Some(x), Some(y)) => {
-                let (sx, sy) = (self.shallow(x), self.shallow(y));
-                (self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN)
-                    || self.is_struct_unsize(sx, sy)
-                    || self.is_upcast(sx, sy)
-            }
-            _ => false,
-        }
+        Some((*self.list_ref(ef[2]).first()?, *self.list_ref(et[2]).first()?))
+    }
+
+    fn is_unsize_adt(&mut self, from: u32, to: u32) -> bool {
+        let Some((x, y)) = self.coerce_adt_first_args(from, to) else { return false };
+        let (sx, sy) = (self.shallow(x), self.shallow(y));
+        (self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN) || self.is_struct_unsize(sx, sy) || self.is_upcast(sx, sy)
     }
 
     /// The same ADT whose first argument's tail is still a variable on the source side and unsized (a slice, `str`,
     /// `dyn`, a struct ending in one) on the target side: the coercion may be an unsizing (`Box<[T; N]>` to
     /// `Box<[T]>`, `Box<S<A16>>` to `Box<S<dyn Tr>>`), so it waits for the source.
     fn waits_for_unsize_source(&mut self, from: u32, to: u32) -> bool {
-        let (ef, et) = (self.ent(from), self.ent(to));
-        if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
-            return false;
-        }
-        match (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied()) {
-            (Some(x), Some(y)) => {
-                let tail = self.struct_tail(x);
-                self.is_unresolved_var(tail) && self.unsized_tail(y)
-            }
-            _ => false,
-        }
+        let Some((x, y)) = self.coerce_adt_first_args(from, to) else { return false };
+        let tail = self.struct_tail(x);
+        self.is_unresolved_var(tail) && self.unsized_tail(y)
     }
 
     /// `Box<[T; N]>` to `Box<[T]>` (a smart pointer of an array to the same of a slice).
     fn is_array_unsize_adt(&mut self, from: u32, to: u32) -> bool {
-        let (ef, et) = (self.ent(from), self.ent(to));
-        if ef[1] != et[1] || !self.adt_coerces(ef[1]) {
-            return false;
-        }
-        match (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied()) {
-            (Some(x), Some(y)) => {
-                let (sx, sy) = (self.shallow(x), self.shallow(y));
-                self.kind(sx) == tk::ARRAY && self.kind(sy) == tk::SLICE
-            }
-            _ => false,
-        }
+        let Some((x, y)) = self.coerce_adt_first_args(from, to) else { return false };
+        let (sx, sy) = (self.shallow(x), self.shallow(y));
+        self.kind(sx) == tk::ARRAY && self.kind(sy) == tk::SLICE
     }
 
     /// Input types and output of a tuple-struct / tuple-variant constructor with `args` (the ADT's arguments).
@@ -1560,32 +1543,11 @@ mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Chk, Lang};
     use crate::exec::Verdict;
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, impl_rec, push};
     use concorde_resolve::consts::{dk, res};
     use concorde_ty::consts::{fnh, tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, NS_VALUE};
-    use concorde_ty::solve_cpu::{Solver, Tcx, World, simp_of};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::solve_cpu::world::NS_VALUE;
+    use concorde_ty::solve_cpu::{Solver, simp_of};
 
     /// Regression for `objc2::declare_class!` (`winit::platform_impl::macos::app_state::ApplicationDelegate`):
     /// `Self::method as extern "C" fn(_, _, _) -> _` must wait in `fire_cast` while `Self::method` is still pending
@@ -1594,79 +1556,34 @@ mod tests {
     fn pathrel_method_cast_to_fn_ptr_with_infer_holes() {
         let mut tcx = base_tcx();
         let empty = tcx.intern_list(&[]);
-        let u8_ty = ty::UINT0;
-        let u16_ty = ty::UINT0 + 1;
-        let u32_ty = ty::UINT0 + 2;
+        let (u8_ty, u16_ty, u32_ty) = (ty::UINT0, ty::UINT0 + 1, ty::UINT0 + 2);
         let app_ty = tcx.mk(tk::ADT, 1, empty);
-        let c_hdr = 1 << fnh::ABI_SHIFT;
-        let method_list = tcx.intern_list(&[c_hdr, u8_ty, u16_ty, u32_ty, ty::BOOL]);
+        let method_list = tcx.intern_list(&[1 << fnh::ABI_SHIFT, u8_ty, u16_ty, u32_ty, ty::BOOL]);
         let method_ty = tcx.mk(tk::FN_PTR, method_list, 0);
-        let reg_list = tcx.intern_list(&[0, ty::UNIT]);
-        let reg_ty = tcx.mk(tk::FN_PTR, reg_list, 0);
+        let reg_ty = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=struct App, 2=impl App, 3=fn App::handler(u8, u16, u32) -> bool, 4=fn App::register()
-        let n_defs = 5usize;
         let sym_handler = 0u32;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            spec_parent: vec![NONE; 1],
-            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
-        w.defs[2] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
+        let mut w = empty_world(5);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::STRUCT, 0, 0);
+        w.defs[2] = def(dk::IMPL, 0, 0);
         w.ty_of[2] = app_ty;
-        w.defs[3] = DefInfo { kind: dk::ASSOC_FN, parent: 2, name: sym_handler, node: 0 };
+        w.defs[3] = def(dk::ASSOC_FN, 2, sym_handler);
         w.ty_of[3] = method_ty;
-        w.defs[4] = DefInfo { kind: dk::ASSOC_FN, parent: 2, name: 1, node: 0 };
+        w.defs[4] = def(dk::ASSOC_FN, 2, 1);
         w.ty_of[4] = reg_ty;
-
         let simp = simp_of(&tcx, app_ty);
-        w.impls.push(ImplRec {
-            def: 2,
-            trait_def: NONE,
-            self_ty: app_ty,
-            flags: 0,
-            simp,
-            tref: 0,
-            node: 0,
-            reservation: false,
-        });
+        w.impls.push(impl_rec(2, NONE, app_ty, simp, 0));
         w.assoc.insert((2, NS_VALUE | sym_handler), 3);
 
-        let mut f = Facts {
-            syms: vec!["handler".into(), "register".into()],
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        let mut f = empty_facts(&w);
+        f.syms = vec!["handler".into(), "register".into()];
         f.inherent.insert(simp, vec![0]);
-        f.parents[2] = 0;
-        f.parents[3] = 2;
-        f.parents[4] = 2;
 
-        // Build AST for `fn register() { Self::handler as extern "C" fn(_, _, _) -> _; }`.
+        // `fn register() { Self::handler as extern "C" fn(_, _, _) -> _; }`
         let mut b = Body { def: 4, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 1, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         close(&mut b, params_n);
@@ -1684,15 +1601,12 @@ mod tests {
             let hole = push(&mut b, k::TY_INFER, 0, 0, fn_ptr_ty);
             close(&mut b, hole);
         }
-        close(&mut b, fn_ptr_ty);
-        close(&mut b, cast_n);
-        close(&mut b, stmt);
-        close(&mut b, blk);
-        close(&mut b, fn_n);
+        for n in [fn_ptr_ty, cast_n, stmt, blk, fn_n] {
+            close(&mut b, n);
+        }
 
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
@@ -1707,101 +1621,50 @@ mod tests {
     #[test]
     fn try_result_with_wrapped_infer_err_emits_from_oblig() {
         let mut tcx = base_tcx();
-        let i32_ty = ty::INT0 + 2;
-        let u32_ty = ty::UINT0 + 2;
+        let (i32_ty, u32_ty) = (ty::INT0 + 2, ty::UINT0 + 2);
         let p0 = tcx.mk(tk::PARAM, 0, 0);
-        let wrap_p0_args = tcx.intern_list(&[p0]);
-        let wrap_p0 = tcx.mk(tk::ADT, 2, wrap_p0_args);
-        let wrap_u32_args = tcx.intern_list(&[u32_ty]);
-        let wrap_u32 = tcx.mk(tk::ADT, 2, wrap_u32_args);
-        let res_p0_args = tcx.intern_list(&[i32_ty, wrap_p0]);
-        let res_p0 = tcx.mk(tk::ADT, 1, res_p0_args);
-        let res_u32_args = tcx.intern_list(&[i32_ty, wrap_u32]);
-        let res_u32 = tcx.mk(tk::ADT, 1, res_u32_args);
+        let wrap_p0 = tcx.adt(2, &[p0]);
+        let wrap_u32 = tcx.adt(2, &[u32_ty]);
+        let res_p0 = tcx.adt(1, &[i32_ty, wrap_p0]);
+        let res_u32 = tcx.adt(1, &[i32_ty, wrap_u32]);
         let from_tref = tcx.intern_list(&[p0, p0]);
-        let make_list = tcx.intern_list(&[0, res_p0]);
-        let make_sig = tcx.mk(tk::FN_PTR, make_list, 0);
-        let test_list = tcx.intern_list(&[0, res_u32]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let make_sig = fn_sig(&mut tcx, &[], res_p0);
+        let test_sig = fn_sig(&mut tcx, &[], res_u32);
         tcx.freeze();
 
         // Defs: 0=mod, 1=enum Result<T, E>, 2=struct Wrap<E>, 3=trait From<T>, 4=impl<T> From<T> for T,
         //       5=fn make<E>() -> Result<i32, Wrap<E>>, 6=fn test() -> Result<i32, Wrap<u32>>,
         //       7=variant Result::Ok, 8=field Ok.0 (Param(0))
-        let n_defs = 9usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            spec_parent: vec![NONE; 1],
-            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
-        w.gen_total[1] = 2;
-        w.gen_own[1] = 2;
-        w.defs[2] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
-        w.gen_total[2] = 1;
-        w.gen_own[2] = 1;
-        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        let mut w = empty_world(9);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::ENUM, 0, 0);
+        (w.gen_total[1], w.gen_own[1]) = (2, 2);
+        w.defs[2] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[2], w.gen_own[2]) = (1, 1);
+        w.defs[3] = def(dk::TRAIT, 0, 0);
         w.gen_total[3] = 2;
-        w.defs[4] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
-        w.gen_total[4] = 1;
-        w.gen_own[4] = 1;
-        w.impl_trait[4] = 3;
-        w.ty_of[4] = p0;
-        w.defs[5] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
-        w.gen_total[5] = 1;
-        w.gen_own[5] = 1;
-        w.ty_of[5] = make_sig;
-        w.defs[6] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[4] = def(dk::IMPL, 0, 0);
+        (w.gen_total[4], w.gen_own[4], w.impl_trait[4], w.ty_of[4]) = (1, 1, 3, p0);
+        w.defs[5] = def(dk::FN, 0, 0);
+        (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (1, 1, make_sig);
+        w.defs[6] = def(dk::FN, 0, 0);
         w.ty_of[6] = test_sig;
-        w.defs[7] = DefInfo { kind: dk::VARIANT, parent: 1, name: 0, node: 0 };
+        w.defs[7] = def(dk::VARIANT, 1, 0);
         w.gen_total[7] = 2;
-        w.defs[8] = DefInfo { kind: dk::FIELD, parent: 7, name: 0, node: 0 };
+        w.defs[8] = def(dk::FIELD, 7, 0);
         w.ty_of[8] = p0;
 
         let simp_blanket = simp_of(&tcx, p0);
-        w.impls.push(ImplRec {
-            def: 4,
-            trait_def: 3,
-            self_ty: p0,
-            flags: 0,
-            simp: simp_blanket,
-            tref: from_tref,
-            node: 0,
-            reservation: false,
-        });
+        w.impls.push(impl_rec(4, 3, p0, simp_blanket, from_tref));
         w.tent = vec![[3, simp_blanket, 0]];
         w.tseg[3] = [0, 0, 1];
 
-        let mut f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        let mut f = empty_facts(&w);
         f.ctor[7] = 1;
         f.fields.insert(7, vec![8]);
 
-        // Build AST for `fn test() -> Result<i32, Wrap<u32>> { Ok(make()?) }`.
+        // `fn test() -> Result<i32, Wrap<u32>> { Ok(make()?) }`
         let mut b = Body { def: 6, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 0, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         close(&mut b, params_n);
@@ -1815,26 +1678,17 @@ mod tests {
         let make_call = push(&mut b, k::E_CALL, 0, 0, try_n);
         let make_path = push(&mut b, k::E_PATH, 0, 0, make_call);
         b.res[make_path as usize] = res::make(res::DEF, 5);
-        close(&mut b, make_path);
-        close(&mut b, make_call);
-        close(&mut b, try_n);
-        close(&mut b, ok_call);
-        close(&mut b, stmt);
-        close(&mut b, blk);
-        close(&mut b, fn_n);
+        for n in [make_path, make_call, try_n, ok_call, stmt, blk, fn_n] {
+            close(&mut b, n);
+        }
 
         let mut lang = Lang::new(&f);
-        lang.result = 1;
-        lang.from = 3;
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        (lang.result, lang.from) = (1, 3);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
-        assert_eq!(
-            typed[0].ty[make_call as usize], res_u32,
-            "`make()?` must bind `?E = u32` inside `Wrap<?E>` via `From`"
-        );
+        assert_eq!(typed[0].ty[make_call as usize], res_u32, "`make()?` must bind `?E = u32` inside `Wrap<?E>` via `From`");
     }
 
     /// Regressions for `alloc::vec::in_place_collect::{impl#1}::from_iter` (fn-item reification through `const { if .. }`)
@@ -1845,61 +1699,27 @@ mod tests {
         use crate::cx::Adj;
 
         let mut tcx = base_tcx();
-        let fn_list = tcx.intern_list(&[0, ty::UNIT]);
-        let fn_ptr = tcx.mk(tk::FN_PTR, fn_list, 0);
-        let div_list = tcx.intern_list(&[0, ty::NEVER]);
-        let div_sig = tcx.mk(tk::FN_PTR, div_list, 0);
-        let test_list = tcx.intern_list(&[0, fn_ptr]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let fn_ptr = fn_sig(&mut tcx, &[], ty::UNIT);
+        let div_sig = fn_sig(&mut tcx, &[], ty::NEVER);
+        let test_sig = fn_sig(&mut tcx, &[], fn_ptr);
         tcx.freeze();
 
         // Defs: 0=mod, 1=fn f1(), 2=fn f2(), 3=fn diverge() -> !, 4=fn test() -> fn()
-        let n_defs = 5usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        let mut w = empty_world(5);
+        w.defs[0] = def(dk::MOD, NONE, 0);
         for d in 1..=4 {
-            w.defs[d] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+            w.defs[d] = def(dk::FN, 0, 0);
         }
-        w.ty_of[1] = fn_ptr;
-        w.ty_of[2] = fn_ptr;
-        w.ty_of[3] = div_sig;
-        w.ty_of[4] = test_sig;
-
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        (w.ty_of[1], w.ty_of[2], w.ty_of[3], w.ty_of[4]) = (fn_ptr, fn_ptr, div_sig, test_sig);
+        let f = empty_facts(&w);
 
         // `fn test() -> fn() { if true {} else { { diverge() } }; const { if true { f1 } else { f2 } } }`
         let mut b = Body { def: 4, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 0, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         close(&mut b, params_n);
         let body_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
 
-        // Statement 1: `if true {} else { { diverge() } };`
         let s1 = push(&mut b, k::STMT_SEMI, 0, 0, body_blk);
         let if_div = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, s1);
         let c1 = push(&mut b, k::E_LIT, 0, 0, if_div);
@@ -1914,16 +1734,10 @@ mod tests {
         let div_call = push(&mut b, k::E_CALL, 0, 0, inner_div_st);
         let div_path = push(&mut b, k::E_PATH, 0, 0, div_call);
         b.res[div_path as usize] = res::make(res::DEF, 3);
-        close(&mut b, div_path);
-        close(&mut b, div_call);
-        close(&mut b, inner_div_st);
-        close(&mut b, inner_div);
-        close(&mut b, outer_div_st);
-        close(&mut b, outer_div);
-        close(&mut b, if_div);
-        close(&mut b, s1);
+        for n in [div_path, div_call, inner_div_st, inner_div, outer_div_st, outer_div, if_div, s1] {
+            close(&mut b, n);
+        }
 
-        // Tail: `const { if true { f1 } else { f2 } }`
         let tail_st = push(&mut b, k::STMT_EXPR, 0, 0, body_blk);
         let const_blk = push(&mut b, k::E_BLOCK, k::F_CONST, 0, tail_st);
         let const_st = push(&mut b, k::STMT_EXPR, 0, 0, const_blk);
@@ -1931,30 +1745,24 @@ mod tests {
         let c2 = push(&mut b, k::E_LIT, 0, 0, if_fn);
         b.lit[c2 as usize] = lit::BOOL;
         close(&mut b, c2);
-        let arm1 = push(&mut b, k::E_BLOCK, 0, 0, if_fn);
-        let arm1_st = push(&mut b, k::STMT_EXPR, 0, 0, arm1);
-        let f1_path = push(&mut b, k::E_PATH, 0, 0, arm1_st);
-        b.res[f1_path as usize] = res::make(res::DEF, 1);
-        close(&mut b, f1_path);
-        close(&mut b, arm1_st);
-        close(&mut b, arm1);
-        let arm2 = push(&mut b, k::E_BLOCK, 0, 0, if_fn);
-        let arm2_st = push(&mut b, k::STMT_EXPR, 0, 0, arm2);
-        let f2_path = push(&mut b, k::E_PATH, 0, 0, arm2_st);
-        b.res[f2_path as usize] = res::make(res::DEF, 2);
-        close(&mut b, f2_path);
-        close(&mut b, arm2_st);
-        close(&mut b, arm2);
-        close(&mut b, if_fn);
-        close(&mut b, const_st);
-        close(&mut b, const_blk);
-        close(&mut b, tail_st);
-        close(&mut b, body_blk);
-        close(&mut b, fn_n);
+        let mut arm_fn = |d: u32| {
+            let arm = push(&mut b, k::E_BLOCK, 0, 0, if_fn);
+            let st = push(&mut b, k::STMT_EXPR, 0, 0, arm);
+            let p = push(&mut b, k::E_PATH, 0, 0, st);
+            b.res[p as usize] = res::make(res::DEF, d);
+            for n in [p, st, arm] {
+                close(&mut b, n);
+            }
+            (arm, p)
+        };
+        let (arm1, f1_path) = arm_fn(1);
+        let (arm2, f2_path) = arm_fn(2);
+        for n in [if_fn, const_st, const_blk, tail_st, body_blk, fn_n] {
+            close(&mut b, n);
+        }
 
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
@@ -1973,59 +1781,31 @@ mod tests {
     #[test]
     fn tuple_struct_ctor_fn_mut_bound_infers_closure_kind_fn_mut() {
         use concorde_ty::consts::pk as ppk;
-        use concorde_ty::solve_cpu::consts::{LANG, lk};
-        use concorde_ty::solve_cpu::world::{LangDefs, Pred};
+        use concorde_ty::solve_cpu::consts::lk;
+        use concorde_ty::solve_cpu::world::Pred;
 
         let mut tcx = base_tcx();
         let p0 = tcx.mk(tk::PARAM, 0, 0);
         let fn_mut_args = tcx.intern_list(&[p0, ty::UNIT]);
-        let test_list = tcx.intern_list(&[0, ty::UNIT]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=struct Deferred<F: FnMut()>(F), 2=field 0: F, 3=trait FnMut<Args>, 4=fn test()
-        let n_defs = 5usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            preds: vec![Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fn_mut_args, b: 3 }],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
-        w.gen_total[1] = 1;
-        w.gen_own[1] = 1;
-        w.pred_first[1] = 0;
-        w.pred_count[1] = 1;
-        w.defs[2] = DefInfo { kind: dk::FIELD, parent: 1, name: 0, node: 0 };
+        let mut w = empty_world(5);
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fn_mut_args, b: 3 });
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[1], w.gen_own[1], w.pred_first[1], w.pred_count[1]) = (1, 1, 0, 1);
+        w.defs[2] = def(dk::FIELD, 1, 0);
         w.ty_of[2] = p0;
-        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.defs[3] = def(dk::TRAIT, 0, 0);
         w.gen_total[3] = 2;
         w.lang[3] = lk::FN_MUT as u8;
         w.lang_def[lk::FN_MUT as usize - 1] = 3;
-        w.defs[4] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[4] = def(dk::FN, 0, 0);
         w.ty_of[4] = test_sig;
 
-        let mut f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        let mut f = empty_facts(&w);
         for name in ["m", "Deferred", "0", "FnMut", "test"] {
             f.paths.push_child(NONE, name);
         }
@@ -2033,9 +1813,6 @@ mod tests {
         f.fields.insert(1, vec![2]);
 
         let mut b = Body { def: 4, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 0, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         close(&mut b, params_n);
@@ -2047,17 +1824,13 @@ mod tests {
         close(&mut b, path);
         let cl = push(&mut b, k::E_CLOSURE, 0, 0, call);
         let cl_body = push(&mut b, k::E_TUPLE, 0, 0, cl);
-        close(&mut b, cl_body);
-        close(&mut b, cl);
-        close(&mut b, call);
-        close(&mut b, stmt);
-        close(&mut b, blk);
-        close(&mut b, fn_n);
+        for n in [cl_body, cl, call, stmt, blk, fn_n] {
+            close(&mut b, n);
+        }
 
         let mut lang = Lang::new(&f);
         lang.fn_mut = 3;
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         assert_eq!(chk.cl_info.get(&cl).map(|i| i.kind), Some(1), "Deferred<F: FnMut()>(|| ()) must infer FnMut");
         let (_, verdicts) = chk.typed_with_verdicts(false);
@@ -2073,71 +1846,38 @@ mod tests {
         let ref_mut_u32 = tcx.mk(tk::REF_MUT, u32_ty, 0);
         let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
         let s_adt = tcx.mk(tk::ADT, 1, empty);
-        let fn_sig = {
-            let l = tcx.intern_list(&[0, ty::UNIT]);
-            tcx.mk(tk::FN_PTR, l, 0)
-        };
+        let sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=struct S, 2=fn f0(), 3=fn f1(), 4=assoc type Target
-        let n_defs = 5usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
-        w.defs[2] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
-        w.defs[3] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
-        w.defs[4] = DefInfo { kind: dk::ASSOC_TY, parent: 0, name: 0, node: 0 };
-        w.ty_of[2] = fn_sig;
-        w.ty_of[3] = fn_sig;
+        let mut w = empty_world(5);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::STRUCT, 0, 0);
+        w.defs[2] = def(dk::FN, 0, 0);
+        w.defs[3] = def(dk::FN, 0, 0);
+        w.defs[4] = def(dk::ASSOC_TY, 0, 0);
+        (w.ty_of[2], w.ty_of[3]) = (sig, sig);
 
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        let f = empty_facts(&w);
         let mut lang = Lang::new(&f);
         lang.deref_target = 4;
 
-        let make_body = |def: u32| {
-            let mut b = Body { def, ..Default::default() };
-            let n0 = b.push(k::E_TUPLE, 0, 0, NONE, [0, 0]);
-            b.size[n0 as usize] = 1;
-            let n1 = b.push(k::E_TUPLE, 0, 0, NONE, [0, 0]);
-            b.size[n1 as usize] = 1;
-            let n2 = b.push(k::E_TUPLE, 0, 0, NONE, [0, 0]);
-            b.size[n2 as usize] = 1;
+        let make_body = |d: u32| {
+            let mut b = Body { def: d, ..Default::default() };
+            for _ in 0..3 {
+                let n = push(&mut b, k::E_TUPLE, 0, 0, NONE);
+                b.size[n as usize] = 1;
+            }
             b
         };
-        let b0 = make_body(2);
-        let b1 = make_body(3);
+        let (b0, b1) = (make_body(2), make_body(3));
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b0, &b1]);
 
-        // Concrete same-pointee `&T -> &T`, `&mut T -> &mut T`, `&mut T -> &T` fast path records reborrow + coerce_to.
-        chk.push(crate::cx::pk::COERCE, 0, 0, ref_str, ref_str, crate::cx::cm::PLAIN);
-        chk.push(crate::cx::pk::COERCE, 0, 1, ref_mut_u32, ref_mut_u32, crate::cx::cm::PLAIN);
-        chk.push(crate::cx::pk::COERCE, 0, 2, ref_mut_u32, ref_u32, crate::cx::cm::PLAIN);
-        assert_eq!(chk.fire_coerce(0), crate::fire::Fire::Done);
-        assert_eq!(chk.fire_coerce(1), crate::fire::Fire::Done);
-        assert_eq!(chk.fire_coerce(2), crate::fire::Fire::Done);
+        for (i, (from, to)) in [(ref_str, ref_str), (ref_mut_u32, ref_mut_u32), (ref_mut_u32, ref_u32)].into_iter().enumerate() {
+            chk.push(crate::cx::pk::COERCE, 0, i as u32, from, to, crate::cx::cm::PLAIN);
+            assert_eq!(chk.fire_coerce(i), crate::fire::Fire::Done);
+            assert_eq!(chk.coerce_to.get(&(i as u32)).copied(), Some(to));
+        }
         assert_eq!(
             chk.adj.get(&0).map(Vec::as_slice),
             Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: false }][..])
@@ -2150,12 +1890,7 @@ mod tests {
             chk.adj.get(&2).map(Vec::as_slice),
             Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: false }][..])
         );
-        assert_eq!(chk.coerce_to.get(&0).copied(), Some(ref_str));
-        assert_eq!(chk.coerce_to.get(&1).copied(), Some(ref_mut_u32));
-        assert_eq!(chk.coerce_to.get(&2).copied(), Some(ref_u32));
 
-        // Per-body `deref_cache`: first call invokes solver, second call in body 0 hits cache (0 solver calls),
-        // while body 1 misses (strictly per-body isolation!).
         let c0 = chk.stats.solver_calls;
         assert_eq!(chk.deref_step(0, s_adt), None);
         let c1 = chk.stats.solver_calls;
@@ -2165,7 +1900,6 @@ mod tests {
         assert_eq!(chk.deref_step(1, s_adt), None);
         assert!(chk.stats.solver_calls > c1);
 
-        // Per-body `proj_cache`: cached concrete projection serves `fire_proj` with 0 solver calls.
         let alias = chk.s.tcx.alias(4, &[s_adt]);
         let v_out = chk.fresh();
         let pk = chk.oblig_ok_key(0, 4, &[s_adt], chk.ent(alias)[2]).unwrap();

@@ -79,17 +79,21 @@ impl Chk<'_> {
         h
     }
 
-    /// Normalizes `<args[0] as Trait<..>>::item` with resolved args: the term (in the caller's variables) or `None`.
-    pub fn solve_proj(&mut self, bi: usize, item: u32, args: &[u32]) -> Result<u32, Status> {
+    fn with_resolved<R>(&mut self, args: &[u32], f: impl FnOnce(&mut Self, &[u32]) -> R) -> R {
         if args.len() <= 8 {
             let mut buf = [0u32; 8];
             for (i, &t) in args.iter().enumerate() {
                 buf[i] = if t == UNSET || t == NONE { t } else { self.resolve(t) };
             }
-            return self.solve_proj_resolved(bi, item, &buf[..args.len()]);
+            return f(self, &buf[..args.len()]);
         }
         let r = self.resolved(args);
-        self.solve_proj_resolved(bi, item, &r)
+        f(self, &r)
+    }
+
+    /// Normalizes `<args[0] as Trait<..>>::item` with resolved args: the term (in the caller's variables) or `None`.
+    pub fn solve_proj(&mut self, bi: usize, item: u32, args: &[u32]) -> Result<u32, Status> {
+        self.with_resolved(args, |s, r| s.solve_proj_resolved(bi, item, r))
     }
 
     /// `solve_proj` with `r` resolved already (`resolved`).
@@ -123,15 +127,7 @@ impl Chk<'_> {
 
     /// `solve_trait` with the whole answer (why an `Err` is one).
     pub fn solve_trait_ans(&mut self, bi: usize, trait_def: u32, args: &[u32], apply: bool) -> Answer {
-        if args.len() <= 8 {
-            let mut buf = [0u32; 8];
-            for (i, &t) in args.iter().enumerate() {
-                buf[i] = if t == UNSET || t == NONE { t } else { self.resolve(t) };
-            }
-            return self.solve_trait_resolved_ans(bi, trait_def, &buf[..args.len()], apply);
-        }
-        let r = self.resolved(args);
-        self.solve_trait_resolved_ans(bi, trait_def, &r, apply)
+        self.with_resolved(args, |s, r| s.solve_trait_resolved_ans(bi, trait_def, r, apply))
     }
 
     /// `solve_trait_ans` with `r` resolved already.
@@ -431,30 +427,23 @@ impl Chk<'_> {
             k::E_LET => b.last_kid(e),
             _ => None,
         };
+        let child_diverges = |s: &mut Self, c: u32| {
+            let t = s.ty[(base + c) as usize];
+            if t == UNSET || t == 0 {
+                return false;
+            }
+            let sh = s.shallow(t);
+            s.kind(sh) == tk::NEVER || s.operand_diverges(bi, c, depth + 1)
+        };
         if let Some(c) = first
             && depth <= 8
         {
-            let t = self.ty[(base + c) as usize];
-            if t == concorde_ty::consts::UNSET || t == 0 {
-                return false;
-            }
-            let sh = self.shallow(t);
-            return self.kind(sh) == tk::NEVER || self.operand_diverges(bi, c, depth + 1);
+            return child_diverges(self, c);
         }
         if !strict || depth > 8 {
             return false;
         }
-        b.children(e).any(|c| {
-            if b.kind[c as usize] == k::ATTR {
-                return false;
-            }
-            let t = self.ty[(base + c) as usize];
-            if t == concorde_ty::consts::UNSET || t == 0 {
-                return false;
-            }
-            let sh = self.shallow(t);
-            self.kind(sh) == tk::NEVER || self.operand_diverges(bi, c, depth + 1)
-        })
+        b.children(e).any(|c| b.kind[c as usize] != k::ATTR && child_diverges(self, c))
     }
 
     pub fn fire_block(&mut self, i: usize) -> Fire {
@@ -514,33 +503,11 @@ mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Chk, Lang};
     use crate::exec::Verdict;
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
     use concorde_resolve::consts::{dk, res};
-    use concorde_ty::consts::{CONST_TAG, ck, tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::consts::{LANG, lk};
-    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs};
-    use concorde_ty::solve_cpu::{Solver, Status, Tcx, World};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::consts::{CONST_TAG, ck, tk, ty};
+    use concorde_ty::solve_cpu::consts::lk;
+    use concorde_ty::solve_cpu::{Solver, Status};
 
     /// Regression for `wgpu_core::pipeline_cache::read_u32` (`self.read_array().map(u32::from_be_bytes)`):
     /// solving `FN_DEF(u32::from_be_bytes): FnOnce(([u8; ?N],))` via `CandKind::Builtin` must bind `?N = 4`
@@ -549,66 +516,34 @@ mod tests {
     fn builtin_fn_once_binds_const_array_len() {
         let mut tcx = base_tcx();
         let empty = tcx.intern_list(&[]);
-        let u8_ty = ty::UINT0;
-        let u32_ty = ty::UINT0 + 2;
-        let usize_ty = ty::UINT0 + 5;
+        let (u8_ty, u32_ty, usize_ty) = (ty::UINT0, ty::UINT0 + 2, ty::UINT0 + 5);
         let c4_raw = tcx.intern_list(&[ck::VALUE, usize_ty, 4, 0]);
         let arr4 = tcx.mk(tk::ARRAY, u8_ty, c4_raw);
-        let from_be_list = tcx.intern_list(&[0, arr4, u32_ty]);
-        let from_be_sig = tcx.mk(tk::FN_PTR, from_be_list, 0);
+        let from_be_sig = fn_sig(&mut tcx, &[arr4], u32_ty);
         let fn_def_ty = tcx.mk(tk::FN_DEF, 2, empty);
-        let test_list = tcx.intern_list(&[0, ty::UNIT]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=trait FnOnce<Args>, 2=fn from_be_bytes([u8; 4]) -> u32, 3=fn test()
-        let n_defs = 4usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
-        w.gen_total[1] = 2;
-        w.lang[1] = lk::FN_ONCE as u8;
+        let mut w = empty_world(4);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        (w.gen_total[1], w.lang[1]) = (2, lk::FN_ONCE as u8);
         w.lang_def[lk::FN_ONCE as usize - 1] = 1;
-        w.defs[2] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[2] = def(dk::FN, 0, 0);
         w.ty_of[2] = from_be_sig;
-        w.defs[3] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[3] = def(dk::FN, 0, 0);
         w.ty_of[3] = test_sig;
 
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
-
+        let f = empty_facts(&w);
         let b = Body { def: 3, ..Default::default() };
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
 
         let cn = chk.fresh_const();
         let arr_n = chk.mk(tk::ARRAY, u8_ty, cn & !CONST_TAG);
         let arg_tup = chk.tuple(&[arr_n]);
-        let st = chk.solve_trait(0, 1, &[fn_def_ty, arg_tup], true);
-        assert_eq!(st, Status::Ok);
+        assert_eq!(chk.solve_trait(0, 1, &[fn_def_ty, arg_tup], true), Status::Ok);
         chk.inf.drain(&mut chk.s.tcx);
         assert_eq!(chk.resolve(cn), CONST_TAG | c4_raw, "builtin FnOnce must bind const array length `?N = 4`");
     }
@@ -619,64 +554,34 @@ mod tests {
     #[test]
     fn builtin_fn_once_tuple_variant_binds_ctor_const_and_arg_ty() {
         let mut tcx = base_tcx();
-        let u32_ty = ty::UINT0 + 2;
-        let usize_ty = ty::UINT0 + 5;
+        let (u32_ty, usize_ty) = (ty::UINT0 + 2, ty::UINT0 + 5);
         let c1_raw = tcx.intern_list(&[ck::VALUE, usize_ty, 1, 0]);
         let cp0_raw = tcx.intern_list(&[ck::PARAM, 0, 0, 0]);
-        let field_ty = tcx.mk(tk::ARRAY, u32_ty, cp0_raw); // `[u32; N]`
-        let test_list = tcx.intern_list(&[0, ty::UNIT]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let field_ty = tcx.mk(tk::ARRAY, u32_ty, cp0_raw);
+        let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=trait FnOnce<Args>, 2=enum ConcreteInt<const N: usize>,
         //       3=variant ConcreteInt::U32, 4=field U32.0 ([u32; N]), 5=fn test()
-        let n_defs = 6usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
-        w.gen_total[1] = 2;
-        w.lang[1] = lk::FN_ONCE as u8;
+        let mut w = empty_world(6);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        (w.gen_total[1], w.lang[1]) = (2, lk::FN_ONCE as u8);
         w.lang_def[lk::FN_ONCE as usize - 1] = 1;
-        w.defs[2] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
-        w.gen_total[2] = 1;
-        w.gen_own[2] = 1;
-        w.defs[3] = DefInfo { kind: dk::VARIANT, parent: 2, name: 0, node: 0 };
+        w.defs[2] = def(dk::ENUM, 0, 0);
+        (w.gen_total[2], w.gen_own[2]) = (1, 1);
+        w.defs[3] = def(dk::VARIANT, 2, 0);
         w.gen_total[3] = 1;
-        w.defs[4] = DefInfo { kind: dk::FIELD, parent: 3, name: 0, node: 0 };
+        w.defs[4] = def(dk::FIELD, 3, 0);
         w.ty_of[4] = field_ty;
         w.fields.insert(3, vec![4]);
-        w.defs[5] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[5] = def(dk::FN, 0, 0);
         w.ty_of[5] = test_sig;
 
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
-
+        let f = empty_facts(&w);
         let b = Body { def: 5, ..Default::default() };
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
 
         let cn = chk.fresh_const();
         let ctor_args = chk.s.tcx.intern_list(&[cn]);
@@ -686,8 +591,7 @@ mod tests {
         let arg_tup = chk.tuple(&[arr_1]);
 
         chk.use_eval = true;
-        let st = chk.solve_trait(0, 1, &[ctor_ty, arg_tup], true);
-        assert_eq!(st, Status::Ok);
+        assert_eq!(chk.solve_trait(0, 1, &[ctor_ty, arg_tup], true), Status::Ok);
         chk.inf.drain(&mut chk.s.tcx);
         assert_eq!(chk.resolve(elem_v), u32_ty, "tuple variant FnOnce must bind element type `?T = u32`");
         assert_eq!(chk.resolve(cn), CONST_TAG | c1_raw, "tuple variant FnOnce must bind ctor const `?N = 1`");
@@ -702,65 +606,32 @@ mod tests {
         let mut tcx = base_tcx();
         let u32_ty = ty::UINT0 + 2;
         let param_t = tcx.mk(tk::PARAM, 0, 0);
-        let u32_list = tcx.intern_list(&[u32_ty]);
-        let opt_u32 = tcx.mk(tk::ADT, 1, u32_list);
-        let test_list = tcx.intern_list(&[0, ty::BOOL, u32_ty, ty::UNIT]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let opt_u32 = tcx.adt(1, &[u32_ty]);
+        let test_sig = fn_sig(&mut tcx, &[ty::BOOL, u32_ty], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=enum Option<T>, 2=variant Some(T), 3=field Some.0, 4=variant None, 5=fn test(c: bool, x: u32)
-        let n_defs = 6usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
-        w.gen_total[1] = 1;
-        w.gen_own[1] = 1;
-        w.defs[2] = DefInfo { kind: dk::VARIANT, parent: 1, name: 0, node: 0 };
+        let mut w = empty_world(6);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::ENUM, 0, 0);
+        (w.gen_total[1], w.gen_own[1]) = (1, 1);
+        w.defs[2] = def(dk::VARIANT, 1, 0);
         w.gen_total[2] = 1;
-        w.defs[3] = DefInfo { kind: dk::FIELD, parent: 2, name: 0, node: 0 };
+        w.defs[3] = def(dk::FIELD, 2, 0);
         w.ty_of[3] = param_t;
         w.fields.insert(2, vec![3]);
-        w.defs[4] = DefInfo { kind: dk::VARIANT, parent: 1, name: 0, node: 0 };
+        w.defs[4] = def(dk::VARIANT, 1, 0);
         w.gen_total[4] = 1;
-        w.defs[5] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        w.defs[5] = def(dk::FN, 0, 0);
         w.ty_of[5] = test_sig;
 
-        let mut f = Facts {
-            syms: vec!["'error".into()],
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
-        f.ctor[2] = 1;
-        f.ctor[4] = 0;
+        let mut f = empty_facts(&w);
+        f.syms = vec!["'error".into()];
+        (f.ctor[2], f.ctor[4]) = (1, 0);
         f.fields.insert(2, vec![3]);
-        f.parents[2] = 1;
-        f.parents[4] = 1;
 
         // `fn test(c: bool, x: u32) { let _error = 'error: { if c { break 'error Some(x); } break 'error None; }; }`
         let mut b = Body { def: 5, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 0, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
@@ -798,13 +669,9 @@ mod tests {
         close(&mut b, some_path);
         let x_path = push(&mut b, k::E_PATH, 0, 0, some_call);
         b.res[x_path as usize] = res::make(res::LOCAL, p1_pat);
-        close(&mut b, x_path);
-        close(&mut b, some_call);
-        close(&mut b, brk1);
-        close(&mut b, then_st);
-        close(&mut b, then_blk);
-        close(&mut b, if_n);
-        close(&mut b, if_st);
+        for n in [x_path, some_call, brk1, then_st, then_blk, if_n, if_st] {
+            close(&mut b, n);
+        }
 
         let brk2_st = push(&mut b, k::STMT_SEMI, 0, 0, label_blk);
         let brk2 = push(&mut b, k::E_BREAK, 0, 0, brk2_st);
@@ -812,18 +679,12 @@ mod tests {
         close(&mut b, brk2_lt);
         let none_path = push(&mut b, k::E_PATH, 0, 0, brk2);
         b.res[none_path as usize] = res::make(res::DEF, 4);
-        close(&mut b, none_path);
-        close(&mut b, brk2);
-        close(&mut b, brk2_st);
-
-        close(&mut b, label_blk);
-        close(&mut b, let_st);
-        close(&mut b, fn_blk);
-        close(&mut b, fn_n);
+        for n in [none_path, brk2, brk2_st, label_blk, let_st, fn_blk, fn_n] {
+            close(&mut b, n);
+        }
 
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);

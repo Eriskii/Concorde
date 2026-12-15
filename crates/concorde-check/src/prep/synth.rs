@@ -797,9 +797,8 @@ pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx
 #[cfg(test)]
 mod tests {
     use super::*;
-    use concorde_ty::consts::{CONST_TAG, ck, tf};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::world::DefInfo;
+    use crate::test_util::{base_tcx, def, empty_world};
+    use concorde_ty::consts::{CONST_TAG, ck};
 
     #[derive(Default)]
     struct MockDump {
@@ -844,27 +843,6 @@ mod tests {
         }
     }
 
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        ents.push([tk::PARAM, 0, 0, tf::HAS_PARAM]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
-
     /// Regression for `bevy_ecs::observer::system_param::{impl#1}::propagate`:
     /// nested `E: Outer<Assoc: Inner<Gat<'t> = Target<C, E::Assoc, T>>>` where `Gat` is a lifetime-only GAT on
     /// supertrait `Base` of `Inner` must emit `<<E as Outer>::Assoc as Base>::Gat = Target<C, E::Assoc, T>`,
@@ -872,6 +850,7 @@ mod tests {
     #[test]
     fn nested_assoc_bound_lifetime_only_gat_equality_emits_proj() {
         let mut tcx = base_tcx();
+        assert_eq!(tcx.mk(tk::PARAM, 0, 0), ty::SELF_PARAM);
         let param_e = tcx.mk(tk::PARAM, 1, 10);
         let param_t = tcx.mk(tk::PARAM, 2, 11);
         let const_c = tcx.intern_list(&[ck::PARAM, 0, 12]) | CONST_TAG;
@@ -881,30 +860,16 @@ mod tests {
         let super_list = tcx.intern_list(&[ty::SELF_PARAM]);
         let inner_tref = tcx.intern_list(&[ty::ERROR]);
 
-        let n_defs = 8usize;
         let (sym_assoc, sym_gat, sym_ty_gat) = (0u32, 1u32, 2u32);
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 }; // Outer
-        w.defs[2] = DefInfo { kind: dk::ASSOC_TY, parent: 1, name: sym_assoc, node: 0 };
-        w.defs[3] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 }; // Base
-        w.defs[4] = DefInfo { kind: dk::ASSOC_TY, parent: 3, name: sym_gat, node: 0 };
-        w.defs[5] = DefInfo { kind: dk::ASSOC_TY, parent: 3, name: sym_ty_gat, node: 0 };
-        w.defs[6] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 }; // Inner: Base
-        w.defs[7] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 }; // Target
+        let mut w = empty_world(8);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0); // Outer
+        w.defs[2] = def(dk::ASSOC_TY, 1, sym_assoc);
+        w.defs[3] = def(dk::TRAIT, 0, 0); // Base
+        w.defs[4] = def(dk::ASSOC_TY, 3, sym_gat);
+        w.defs[5] = def(dk::ASSOC_TY, 3, sym_ty_gat);
+        w.defs[6] = def(dk::TRAIT, 0, 0); // Inner: Base
+        w.defs[7] = def(dk::STRUCT, 0, 0); // Target
         w.assoc.insert((1, NS_TYPE | sym_assoc), 2);
         w.assoc.insert((3, NS_TYPE | sym_gat), 4);
         w.assoc.insert((3, NS_TYPE | sym_ty_gat), 5);

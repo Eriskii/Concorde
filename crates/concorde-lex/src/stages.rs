@@ -1,4 +1,4 @@
-//! The kernel sequence of one lex, as stages that can run fused in one command buffer or one per command buffer.
+//! The kernel sequence of one lex, encoded into a single command buffer.
 
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext};
 
@@ -8,59 +8,6 @@ use crate::sym;
 
 /// Tokens per range in the symbol ranking passes; matches `RANGE` in `intern.metal`.
 pub(crate) const RANGE: u32 = 128;
-
-#[derive(Clone, Copy)]
-pub(crate) enum Stage {
-    Starts,
-    Count,
-    Chain,
-    FileScan,
-    Emit,
-    Plan,
-    TableInit,
-    Preseed,
-    Insert,
-    RankCount,
-    RankScan,
-    RankAssign,
-    Final,
-}
-
-pub(crate) const STAGES: [Stage; 13] = [
-    Stage::Starts,
-    Stage::Count,
-    Stage::Chain,
-    Stage::FileScan,
-    Stage::Emit,
-    Stage::Plan,
-    Stage::TableInit,
-    Stage::Preseed,
-    Stage::Insert,
-    Stage::RankCount,
-    Stage::RankScan,
-    Stage::RankAssign,
-    Stage::Final,
-];
-
-impl Stage {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Stage::Starts => "lex_starts",
-            Stage::Count => "lex_p1 (count)",
-            Stage::Chain => "lex_chain",
-            Stage::FileScan => "slot offsets scan",
-            Stage::Emit => "lex_emit",
-            Stage::Plan => "plan",
-            Stage::TableInit => "symtab init",
-            Stage::Preseed => "symtab preseed",
-            Stage::Insert => "intern insert",
-            Stage::RankCount => "rank count",
-            Stage::RankScan => "rank scan",
-            Stage::RankAssign => "rank assign",
-            Stage::Final => "intern final",
-        }
-    }
-}
 
 pub(crate) struct Run<'a> {
     pub(crate) lexer: &'a Lexer,
@@ -133,114 +80,100 @@ impl Run<'_> {
         b.dispatch_threads(threads, 32);
     }
 
-    pub(crate) fn encode_stage(&self, ctx: &MetalContext, b: &CommandBatch, stage: Stage) -> Result<(), String> {
+    pub(crate) fn encode(&self, ctx: &MetalContext, b: &CommandBatch) {
         let lx = self.lexer;
-        let slots = |name: &str| {
-            b.bind_pipeline(ctx.pipeline(name));
-        };
         let cap = self.cap as u32;
-        match stage {
-            Stage::Starts => self.lex_main(ctx, b, 0, self.n_slots),
-            Stage::Count => self.lex_main(ctx, b, 1, self.n_slots),
-            Stage::Chain => self.lex_main(ctx, b, 2, self.n_files),
-            Stage::FileScan => {
-                slots("lex_scan_tg");
-                b.set_buffer(0, &self.slot_cnt);
-                b.set_buffer_offset(1, &self.params, 4);
-                b.set_bytes(2, &1u32);
-                b.set_buffer(3, &self.out.n_tokens);
-                b.dispatch_threadgroups(1, 1024);
-            }
-            Stage::Emit => self.lex_main(ctx, b, 3, self.n_slots),
-            Stage::Plan => {
-                slots("lex_plan");
-                b.set_buffer(0, &self.out.n_tokens);
-                b.set_buffer(1, &self.plan);
-                b.set_bytes(2, &RANGE);
-                b.set_buffer(3, &self.out.status);
-                b.set_bytes(4, &(self.out.token_capacity as u32));
-                b.dispatch_threads(1, 1);
-            }
-            Stage::TableInit => {
-                slots("lex_tab_init");
-                b.set_buffer(0, &self.tab_ref);
-                b.set_buffer(1, &self.tab_first);
-                b.set_buffer(2, &self.tab_id);
-                b.set_bytes(3, &cap);
-                b.dispatch_threads(self.cap, 256);
-            }
-            Stage::Preseed => {
-                slots("lex_preseed");
-                b.set_buffer(0, self.src);
-                b.set_buffer(1, &lx.pre_text);
-                b.set_buffer(2, &lx.pre_off);
-                b.set_buffer(3, &self.tab_ref);
-                b.set_buffer(4, &self.tab_id);
-                b.set_buffer(5, &self.out.sym_lo);
-                b.set_buffer(6, &self.out.sym_hi);
-                b.set_buffer(7, &self.out.status);
-                b.set_bytes(8, &cap);
-                b.dispatch_threads(sym::FIRST_DYNAMIC as usize, 64);
-            }
-            Stage::Insert => {
-                slots("lex_intern_insert");
-                b.set_buffer(0, self.src);
-                b.set_buffer(1, &lx.pre_text);
-                b.set_buffer(2, &lx.pre_off);
-                b.set_buffer(3, &self.out.kind);
-                b.set_buffer(4, &self.out.hi);
-                b.set_buffer(5, &self.out.aux);
-                b.set_buffer(6, &self.out.n_tokens);
-                b.set_buffer(7, &self.tab_ref);
-                b.set_buffer(8, &self.tab_first);
-                b.set_buffer(9, &self.tok_slot);
-                b.set_buffer(10, &self.out.status);
-                b.set_bytes(11, &cap);
-                b.dispatch_threadgroups_indirect(&self.plan, 0, 256);
-            }
-            Stage::RankCount => {
-                slots("lex_rank_count");
-                b.set_buffer(0, &self.out.kind);
-                b.set_buffer(1, &self.out.aux);
-                b.set_buffer(2, &self.tok_slot);
-                b.set_buffer(3, &self.tab_first);
-                b.set_buffer(4, &self.tab_id);
-                b.set_buffer(5, &self.out.n_tokens);
-                b.set_buffer(6, &self.range_cnt);
-                b.dispatch_threadgroups_indirect(&self.plan, 3, 256);
-            }
-            Stage::RankScan => {
-                slots("lex_scan_tg");
-                b.set_buffer(0, &self.range_cnt);
-                b.set_buffer(1, &self.out.n_tokens);
-                b.set_bytes(2, &RANGE);
-                b.set_buffer_offset(3, &self.out.status, 4);
-                b.dispatch_threadgroups(1, 1024);
-            }
-            Stage::RankAssign => {
-                slots("lex_rank_assign");
-                b.set_buffer(0, &self.out.kind);
-                b.set_buffer(1, &self.out.hi);
-                b.set_buffer(2, &self.out.aux);
-                b.set_buffer(3, &self.tok_slot);
-                b.set_buffer(4, &self.tab_first);
-                b.set_buffer(5, &self.tab_id);
-                b.set_buffer(6, &self.out.n_tokens);
-                b.set_buffer(7, &self.range_cnt);
-                b.set_buffer(8, &self.out.sym_lo);
-                b.set_buffer(9, &self.out.sym_hi);
-                b.dispatch_threadgroups_indirect(&self.plan, 3, 256);
-            }
-            Stage::Final => {
-                slots("lex_intern_final");
-                b.set_buffer(0, &self.out.kind);
-                b.set_buffer(1, &self.out.aux);
-                b.set_buffer(2, &self.tok_slot);
-                b.set_buffer(3, &self.tab_id);
-                b.set_buffer(4, &self.out.n_tokens);
-                b.dispatch_threadgroups_indirect(&self.plan, 0, 256);
-            }
-        }
-        Ok(())
+        self.lex_main(ctx, b, 0, self.n_slots); // starts
+        self.lex_main(ctx, b, 1, self.n_slots); // count
+        self.lex_main(ctx, b, 2, self.n_files); // chain
+
+        b.bind_pipeline(ctx.pipeline("lex_scan_tg")); // slot offsets scan
+        b.set_buffer(0, &self.slot_cnt);
+        b.set_buffer_offset(1, &self.params, 4);
+        b.set_bytes(2, &1u32);
+        b.set_buffer(3, &self.out.n_tokens);
+        b.dispatch_threadgroups(1, 1024);
+
+        self.lex_main(ctx, b, 3, self.n_slots); // emit
+
+        b.bind_pipeline(ctx.pipeline("lex_plan"));
+        b.set_buffer(0, &self.out.n_tokens);
+        b.set_buffer(1, &self.plan);
+        b.set_bytes(2, &RANGE);
+        b.set_buffer(3, &self.out.status);
+        b.set_bytes(4, &(self.out.token_capacity as u32));
+        b.dispatch_threads(1, 1);
+
+        b.bind_pipeline(ctx.pipeline("lex_tab_init"));
+        b.set_buffer(0, &self.tab_ref);
+        b.set_buffer(1, &self.tab_first);
+        b.set_buffer(2, &self.tab_id);
+        b.set_bytes(3, &cap);
+        b.dispatch_threads(self.cap, 256);
+
+        b.bind_pipeline(ctx.pipeline("lex_preseed"));
+        b.set_buffer(0, self.src);
+        b.set_buffer(1, &lx.pre_text);
+        b.set_buffer(2, &lx.pre_off);
+        b.set_buffer(3, &self.tab_ref);
+        b.set_buffer(4, &self.tab_id);
+        b.set_buffer(5, &self.out.sym_lo);
+        b.set_buffer(6, &self.out.sym_hi);
+        b.set_buffer(7, &self.out.status);
+        b.set_bytes(8, &cap);
+        b.dispatch_threads(sym::FIRST_DYNAMIC as usize, 64);
+
+        b.bind_pipeline(ctx.pipeline("lex_intern_insert"));
+        b.set_buffer(0, self.src);
+        b.set_buffer(1, &lx.pre_text);
+        b.set_buffer(2, &lx.pre_off);
+        b.set_buffer(3, &self.out.kind);
+        b.set_buffer(4, &self.out.hi);
+        b.set_buffer(5, &self.out.aux);
+        b.set_buffer(6, &self.out.n_tokens);
+        b.set_buffer(7, &self.tab_ref);
+        b.set_buffer(8, &self.tab_first);
+        b.set_buffer(9, &self.tok_slot);
+        b.set_buffer(10, &self.out.status);
+        b.set_bytes(11, &cap);
+        b.dispatch_threadgroups_indirect(&self.plan, 0, 256);
+
+        b.bind_pipeline(ctx.pipeline("lex_rank_count"));
+        b.set_buffer(0, &self.out.kind);
+        b.set_buffer(1, &self.out.aux);
+        b.set_buffer(2, &self.tok_slot);
+        b.set_buffer(3, &self.tab_first);
+        b.set_buffer(4, &self.tab_id);
+        b.set_buffer(5, &self.out.n_tokens);
+        b.set_buffer(6, &self.range_cnt);
+        b.dispatch_threadgroups_indirect(&self.plan, 3, 256);
+
+        b.bind_pipeline(ctx.pipeline("lex_scan_tg")); // rank scan
+        b.set_buffer(0, &self.range_cnt);
+        b.set_buffer(1, &self.out.n_tokens);
+        b.set_bytes(2, &RANGE);
+        b.set_buffer_offset(3, &self.out.status, 4);
+        b.dispatch_threadgroups(1, 1024);
+
+        b.bind_pipeline(ctx.pipeline("lex_rank_assign"));
+        b.set_buffer(0, &self.out.kind);
+        b.set_buffer(1, &self.out.hi);
+        b.set_buffer(2, &self.out.aux);
+        b.set_buffer(3, &self.tok_slot);
+        b.set_buffer(4, &self.tab_first);
+        b.set_buffer(5, &self.tab_id);
+        b.set_buffer(6, &self.out.n_tokens);
+        b.set_buffer(7, &self.range_cnt);
+        b.set_buffer(8, &self.out.sym_lo);
+        b.set_buffer(9, &self.out.sym_hi);
+        b.dispatch_threadgroups_indirect(&self.plan, 3, 256);
+
+        b.bind_pipeline(ctx.pipeline("lex_intern_final"));
+        b.set_buffer(0, &self.out.kind);
+        b.set_buffer(1, &self.out.aux);
+        b.set_buffer(2, &self.tok_slot);
+        b.set_buffer(3, &self.tab_id);
+        b.set_buffer(4, &self.out.n_tokens);
+        b.dispatch_threadgroups_indirect(&self.plan, 0, 256);
     }
 }

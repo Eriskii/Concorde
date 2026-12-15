@@ -1,12 +1,5 @@
-//! Compile-time values of consts (`TYPES.md`, T5), for what types need: array lengths that name a const
-//! (`[0u8; MAX_DEC_N]`). The checker writes such a length as `[UNEVAL, const def, args, 1]`; `mono` replaces it by
-//! its value.
-//!
-//! A const is evaluated by lowering its initializer instance (and everything it calls) into a scratch module with
-//! the ordinary lowering, then running it with the IR interpreter (`interp.rs`). The per-module state of `Cx` (the
-//! instance table, worklist, rodata and data interning) is set aside meanwhile, so evaluation can nest. Scratch modules
-//! and interpreter stacks are reused (`Scratch`), and an anonymous const that does not use its owner's generic
-//! arguments is evaluated once, not once per instance of the owner.
+//! Compile-time const evaluation (`TYPES.md`, T5): lowers initializer instances into recycled scratch modules and
+//! runs them with `interp.rs`, setting aside per-module `Cx` state so evaluations can nest.
 
 use crate::R;
 use crate::abi::Abi;
@@ -138,36 +131,21 @@ pub struct CVal {
 }
 
 /// What a pointer in a `CVal` points at.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CTarget {
     Func(Key),
     /// A byte string in rodata.
     Ro(Rc<Vec<u8>>),
     /// A static's room (its def).
     Static(u32),
-    /// Memory of its own that is immutable data wherever the value is placed: a vtable, a `Location`, a const's value.
+    /// Immutable data shared by content: vtable, `Location`, const value.
     Mem(Rc<CVal>),
-    /// Memory the evaluation made: the referent of a `&rvalue` of the initializer (a promoted constant of a const, the
-    /// `&mut [..]` or `&AtomicU8::new(0)` of a static), a const heap allocation. Shared by content in a const's value
-    /// (immutable), but each static's own (`Cx::static_value`).
+    /// Evaluation-owned memory (`&rvalue`, const heap): shared in consts, per-static in statics.
     Own(Rc<CVal>),
 }
 
 /// What an evaluation that stopped for a const evaluated first returns (`Scratch::need`).
 const NEEDED: &str = "const eval: stopped for a const evaluated first";
-
-impl CTarget {
-    /// The same target (its memory shared).
-    fn share(&self) -> CTarget {
-        match self {
-            CTarget::Func(k) => CTarget::Func(k.clone()),
-            CTarget::Ro(b) => CTarget::Ro(b.clone()),
-            CTarget::Static(d) => CTarget::Static(*d),
-            CTarget::Mem(c) => CTarget::Mem(c.clone()),
-            CTarget::Own(c) => CTarget::Own(c.clone()),
-        }
-    }
-}
 
 /// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
 fn recycle(mut m: ModuleBuf) -> ModuleBuf {
@@ -227,15 +205,8 @@ impl Cx<'_> {
         self.eval_key(Key::item(d, a), t)
     }
 
-    /// The bytes of the anonymous const at `node` of `owner`'s body, of type `t`, with the owner's `args` (dropped
-    /// when the const does not use them, so that every instance of the owner shares one evaluation).
-    pub fn eval_anon(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
-        if node & SIG_BIT == 0
-            && let Some(n) = self.inferred_len(owner, node, args)?
-        {
-            return Ok(Rc::new(CVal { bytes: n.to_le_bytes().to_vec(), align: 8, ptrs: vec![] }));
-        }
-        let mut a = vec![node];
+    fn eval_anon_tagged(&mut self, owner: u32, node: u32, tagged: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        let mut a = vec![tagged];
         if !args.is_empty() {
             let generic = match self.ceval.generic.get(&(owner, node)) {
                 Some(&g) => g,
@@ -252,24 +223,18 @@ impl Cx<'_> {
         self.eval_key(Key::new(crate::inst::kind::ANON_CONST, owner, a), t)
     }
 
-    /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after its adjustments), with the
-    /// owner's `args` (dropped when it does not use them): rustc's promoted constant, evaluated at compile time.
-    pub fn eval_promoted(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
-        let mut a = vec![PROMOTED_BIT | node];
-        if !args.is_empty() {
-            let generic = match self.ceval.generic.get(&(owner, node)) {
-                Some(&g) => g,
-                None => {
-                    let g = self.anon_is_generic(owner, node);
-                    self.ceval.generic.insert((owner, node), g);
-                    g
-                }
-            };
-            if generic {
-                a.extend_from_slice(args);
-            }
+    /// The bytes of the anonymous const at `node` of `owner`'s body, of type `t`, with the owner's `args` (dropped
+    /// when the const does not use them, so every instance shares one evaluation).
+    pub fn eval_anon(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        if node & SIG_BIT == 0 && let Some(n) = self.inferred_len(owner, node, args)? {
+            return Ok(Rc::new(CVal { bytes: n.to_le_bytes().to_vec(), align: 8, ptrs: vec![] }));
         }
-        self.eval_key(Key::new(crate::inst::kind::ANON_CONST, owner, a), t)
+        self.eval_anon_tagged(owner, node, node, args, t)
+    }
+
+    /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after adjustments).
+    pub fn eval_promoted(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        self.eval_anon_tagged(owner, node, PROMOTED_BIT | node, args, t)
     }
 
     /// The count `_` of an array repeat `[x; _]` (panic_unwind's `private: [ptr::null(); _]`), which the checker leaves
@@ -350,9 +315,8 @@ impl Cx<'_> {
         Ok(tb)
     }
 
-    /// Lowers instance `key` alone into a scratch module and discards it (whatever it declares, queues or logs stays
-    /// there): measuring a function's lowering (`coro.rs`, a coroutine's body area).
-    pub(crate) fn scratch_lower(&mut self, key: Key) -> R<()> {
+    /// Runs `f` against an isolated scratch `ModuleBuf` (growing on capacity panic and recycling the default-sized one).
+    fn with_scratch_mod<T>(&mut self, mut f: impl FnMut(&mut Self, &mut ModuleBuf) -> R<T>) -> R<T> {
         for scale in [1usize, 4, 16] {
             let mut m = if scale == 1 {
                 match self.ceval.modules.pop() {
@@ -362,42 +326,45 @@ impl Cx<'_> {
             } else {
                 ModuleBuf::new(self.prov.refs.ctx, scratch_caps_scaled(scale))?
             };
-            // It unwinds as the program does (`worklist.rs` gives a program that links std a personality): landing pads
-            // take frame slots.
-            if self.f.def("std::sys::personality::gcc::rust_eh_personality").is_some() {
-                m.personality = Some((concorde_codegen::ir::FuncId(0), 0));
-            }
             let mut st = ModState::default();
             self.swap_state(&mut st);
-            let owners = self.owners.take();
-            let prior = self.prior.take();
-            let refs = self.refs.take();
-            let deferred = self.deferred.take();
-            let cur_fn = self.cur_fn;
-            // A function being lowered again with a narrow-slot pool (`Fx::lower_key`) must not give the measured one a pool.
+            let (owners, prior, refs) = (self.owners.take(), self.prior.take(), self.refs.take());
             let reserve = std::mem::take(&mut self.small_reserve);
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let f = self.func_id(&mut m, key.clone());
-                Fx::lower_key(self, &mut m, &key, f)
-            }));
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &mut m)));
             self.small_reserve = reserve;
-            self.cur_fn = cur_fn;
-            self.deferred = deferred;
-            self.owners = owners;
-            self.prior = prior;
-            self.refs = refs;
+            (self.owners, self.prior, self.refs) = (owners, prior, refs);
             self.swap_state(&mut st);
             m.personality = None;
             if scale == 1 {
                 self.ceval.modules.push(recycle(m));
             }
-            match r {
+            match attempt {
                 Ok(res) => return res,
                 Err(p) if scale < 16 && is_cap_panic(&p) => continue,
                 Err(p) => std::panic::resume_unwind(p),
             }
         }
         unreachable!()
+    }
+
+    /// Lowers instance `key` alone into a scratch module and discards it (measuring a coroutine's body area).
+    pub(crate) fn scratch_lower(&mut self, key: Key) -> R<()> {
+        let has_eh = self.f.def("std::sys::personality::gcc::rust_eh_personality").is_some();
+        let (deferred, cur_fn) = (self.deferred.take(), self.cur_fn);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.with_scratch_mod(|cx, m| {
+                if has_eh {
+                    m.personality = Some((concorde_codegen::ir::FuncId(0), 0));
+                }
+                let f = cx.func_id(m, key.clone());
+                Fx::lower_key(cx, m, &key, f)
+            })
+        }));
+        (self.deferred, self.cur_fn) = (deferred, cur_fn);
+        match r {
+            Ok(res) => res,
+            Err(p) => std::panic::resume_unwind(p),
+        }
     }
 
     /// The value of const instance `key` of type `t`. The outermost evaluation keeps an explicit stack: when a nested
@@ -515,52 +482,19 @@ impl Cx<'_> {
         }
         let tl = self.tl(t)?;
         let key_s = key.clone();
-        let mut r = None;
-        for scale in [1usize, 4, 16] {
-            let mut m = if scale == 1 {
-                match self.ceval.modules.pop() {
-                    Some(m) => m,
-                    None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
-                }
-            } else {
-                ModuleBuf::new(self.prov.refs.ctx, scratch_caps_scaled(scale))?
-            };
-            let mut st = ModState::default();
-            self.swap_state(&mut st);
-            // The scratch module lowers everything the run calls itself: no other shard's copy exists in it, and its
-            // references are not the program's (`refs.rs`).
-            let owners = self.owners.take();
-            let prior = self.prior.take();
-            let refs = self.refs.take();
-            self.const_active.push(ckey.clone());
-            let mode = std::mem::replace(&mut self.ceval.mode, true);
-            let reserve = std::mem::take(&mut self.small_reserve);
-            // (What the scratch module addresses is not what the function being lowered addresses.)
-            let static_refs = self.static_refs.len();
-            // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
-            let attempt =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key.clone(), &tl)));
-            self.small_reserve = reserve;
-            self.ceval.mode = mode;
-            self.static_refs.truncate(static_refs);
-            self.const_active.pop();
-            self.owners = owners;
-            self.prior = prior;
-            self.refs = refs;
-            self.swap_state(&mut st);
-            if scale == 1 {
-                self.ceval.modules.push(recycle(m));
-            }
-            match attempt {
-                Ok(res) => {
-                    r = Some(res);
-                    break;
-                }
-                Err(p) if scale < 16 && is_cap_panic(&p) => continue,
-                Err(p) => std::panic::resume_unwind(p),
-            }
-        }
-        let r = r.unwrap();
+        self.const_active.push(ckey.clone());
+        let mode = std::mem::replace(&mut self.ceval.mode, true);
+        let static_refs = self.static_refs.len();
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.with_scratch_mod(|cx, m| cx.eval_in(m, key.clone(), &tl))
+        }));
+        self.ceval.mode = mode;
+        self.static_refs.truncate(static_refs);
+        self.const_active.pop();
+        let r = match attempt {
+            Ok(res) => res,
+            Err(p) => std::panic::resume_unwind(p),
+        };
         // (Stopped for a const evaluated first: not a failure.)
         if self.ceval.need.is_some() {
             return Err(NEEDED.into());
@@ -690,7 +624,7 @@ impl Cx<'_> {
         let off = m.add_data(bytes, align);
         self.log_item(off, bytes.len(), align, crate::merge::ik::CONTENT, 0);
         self.ceval.installed.insert(id, (v.clone(), off));
-        self.relocate(m, off, v)?;
+        self.relocate_into(m, off, v, false)?;
         Ok(off)
     }
 
@@ -811,16 +745,11 @@ impl Cx<'_> {
         let o = off as usize;
         let room = m.data.get_mut(o..o + v.bytes.len()).ok_or("a static's value does not fit its room")?;
         room.copy_from_slice(&v.bytes);
-        self.relocate(m, off, v)
-    }
-
-    /// The relocations of `v`'s pointers, `v` being at data offset `off` of `m`.
-    fn relocate(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>) -> R<()> {
         self.relocate_into(m, off, v, false)
     }
 
-    /// `relocate`, or with `tdata` the pointers of a thread-local's initial value at offset `off` of the template.
-    pub(crate) fn relocate_into(&mut self, m: &mut ModuleBuf, off: u32, v: &Rc<CVal>, tdata: bool) -> R<()> {
+    /// Emits relocations for `v`'s pointers into `m`'s data (or `tdata` for a thread-local template).
+    pub(crate) fn relocate_into(&mut self, m: &mut ModuleBuf, off: u32, v: &CVal, tdata: bool) -> R<()> {
         use concorde_codegen::ir::RelocTarget;
         for (at, t, add) in &v.ptrs {
             let target = match t {
@@ -845,8 +774,7 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// `t` with every const that names a const item or is an anonymous const replaced by its value (array lengths);
-    /// `args` are the generic arguments of the instance whose types are being made concrete.
+    /// Evaluates const items and anonymous consts inside type/const `t` with generic arguments `args`.
     pub fn eval_consts(&mut self, t: u32, args: &[u32]) -> R<u32> {
         if t == 0 || t == u32::MAX || !self.has_uneval(t) {
             return Ok(t);
@@ -857,112 +785,68 @@ impl Cx<'_> {
         }
         let r = if t & CONST_TAG != 0 {
             let l = self.list(t & !CONST_TAG);
-            // A const of a type other than an integer, `bool`, `char` or float (`adt_const_params`: `&'static str`,
-            // `&'static [u8]`) stays unevaluated, with the arguments it is evaluated with, and is evaluated where its
-            // parameter is used (`Fx::const_param_value`): its value is not a word.
-            // The value's type word: `usize` for integers (the header lowering's literals are), `bool` for a bool
-            // (the header's `true` / `false`: `impl BitOr<HasIterator<true>> for HasIterator<false>` must match).
-            let mut vty = ty::UINT0 + 5;
-            let mut is_signed = false;
-            let value = if l.len() == 4 && l[0] == ck::UNEVAL && l[3] == CONST_ITEM {
-                let cargs = if l[2] == 0 { vec![] } else { self.list(l[2]) };
-                let ct = self.w.ty_of[l[1] as usize];
-                match self.mono(ct, &cargs) {
-                    Ok(ct) if !plain_scalar(self.tkind(ct)) => None,
-                    r => {
-                        if let Ok(ct) = r {
-                            if ct == ty::BOOL {
-                                vty = ty::BOOL;
-                            }
-                            is_signed = self.tkind(ct) == concorde_ty::consts::tk::INT;
+            // Non-scalar consts (`adt_const_params`) stay `UNEVAL` for `Fx::const_param_value`.
+            let evaled: Option<(Rc<CVal>, u32)> = if l.len() == 4 && l[0] == ck::UNEVAL {
+                match l[3] & 3 {
+                    _ if l[3] == CONST_ITEM => {
+                        let cargs = if l[2] == 0 { vec![] } else { self.list(l[2]) };
+                        let ct = self.w.ty_of[l[1] as usize];
+                        match self.mono(ct, &cargs) {
+                            Ok(ct) if !plain_scalar(self.tkind(ct)) => None,
+                            r => Some((self.eval_const(l[1], &cargs)?, r.unwrap_or(ty::UINT0 + 5))),
                         }
-                        Some(self.eval_const(l[1], &cargs)?)
                     }
-                }
-            } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON && l[2] != 0 && l[2] != UNSET {
-                // (Kept with its arguments, below.)
-                None
-            } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == ANON {
-                match self.anon_arg_ty(l[1], l[3] >> 2, args) {
-                    Some(ct) if !plain_scalar(self.tkind(ct)) => {
-                        let generic = !args.is_empty() && self.anon_is_generic(l[1], l[3] >> 2);
-                        let own = if generic { self.tcx().intern_list(args) } else { UNSET };
-                        let kept = CONST_TAG | self.tcx().intern_list(&[ck::UNEVAL, l[1], own, l[3]]);
-                        self.evald.insert((t, al), kept);
-                        return Ok(kept);
-                    }
-                    ct => {
-                        if let Some(ct) = ct {
-                            if ct == ty::BOOL {
-                                vty = ty::BOOL;
-                            }
-                            is_signed = self.tkind(ct) == concorde_ty::consts::tk::INT;
+                    ANON if l[2] != 0 && l[2] != UNSET => None,
+                    ANON => match self.anon_arg_ty(l[1], l[3] >> 2, args) {
+                        Some(ct) if !plain_scalar(self.tkind(ct)) => {
+                            let generic = !args.is_empty() && self.anon_is_generic(l[1], l[3] >> 2);
+                            let own = if generic { self.tcx().intern_list(args) } else { UNSET };
+                            let kept = CONST_TAG | self.tcx().intern_list(&[ck::UNEVAL, l[1], own, l[3]]);
+                            self.evald.insert((t, al), kept);
+                            return Ok(kept);
                         }
-                        Some(self.eval_anon(l[1], l[3] >> 2, args, ct.unwrap_or(ty::UINT0 + 5))?)
+                        ct => {
+                            let et = ct.unwrap_or(ty::UINT0 + 5);
+                            Some((self.eval_anon(l[1], l[3] >> 2, args, et)?, et))
+                        }
+                    },
+                    SIG_ANON => {
+                        let own = (l[2] != 0 && l[2] != UNSET)
+                            .then(|| self.list(l[2]).into_iter().map(|a| self.eval_consts(a, args)).collect::<R<Vec<_>>>())
+                            .transpose()?;
+                        let eargs = own.as_deref().unwrap_or(args);
+                        let mut et = ty::UINT0 + 5;
+                        if let Ok(tb) = self.sig_const_body(l[1], l[3] >> 2)
+                            && let Some(blk) =
+                                tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK)
+                            && tb.ty[blk as usize] != 0
+                            && let Ok(mt) = self.mono(tb.ty[blk as usize], eargs)
+                            && plain_scalar(self.tkind(mt))
+                        {
+                            et = mt;
+                        }
+                        Some((self.eval_anon(l[1], SIG_BIT | l[3] >> 2, eargs, et)?, et))
                     }
+                    _ => None,
                 }
-            } else if l.len() == 4 && l[0] == ck::UNEVAL && l[3] & 3 == SIG_ANON {
-                // A generic fn's carries its arguments (the caller's, substituted into the signature); others take
-                // the instance's.
-                // (Those arguments may name anonymous consts of the instance: `make_array::<{ N * 2 }>()`.)
-                let own = if l[2] != 0 && l[2] != concorde_ty::consts::UNSET {
-                    let mut v = vec![];
-                    for a in self.list(l[2]) {
-                        v.push(self.eval_consts(a, args)?);
-                    }
-                    Some(v)
-                } else {
-                    None
-                };
-                let eargs = own.as_deref().unwrap_or(args);
-                let mut et = ty::UINT0 + 5;
-                if let Ok(tb) = self.sig_const_body(l[1], l[3] >> 2)
-                    && let Some(blk) =
-                        tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK)
-                {
-                    let bt = tb.ty[blk as usize];
-                    if bt != 0
-                        && let Ok(mt) = self.mono(bt, eargs)
-                        && plain_scalar(self.tkind(mt))
-                    {
-                        et = mt;
-                    }
-                }
-                if et == ty::BOOL {
-                    vty = ty::BOOL;
-                }
-                is_signed = self.tkind(et) == concorde_ty::consts::tk::INT;
-                Some(self.eval_anon(l[1], SIG_BIT | l[3] >> 2, eargs, et)?)
             } else {
                 None
             };
-            if let Some(v) = value {
+            if let Some((v, et)) = evaled {
+                let (vty, is_signed) =
+                    (if et == ty::BOOL { ty::BOOL } else { ty::UINT0 + 5 }, self.tkind(et) == concorde_ty::consts::tk::INT);
                 let v = &v.bytes;
                 if v.len() == 16 {
-                    let mut b = [0u8; 16];
-                    b.copy_from_slice(v);
-                    let x = u128::from_le_bytes(b);
+                    let x = u128::from_le_bytes(v.as_slice().try_into().unwrap());
                     let fits64 = if is_signed { (x as i64) as i128 == x as i128 } else { x >> 64 == 0 };
-                    if fits64 {
-                        let n = x as u64;
-                        CONST_TAG | self.tcx().intern_list(&[ck::VALUE, vty, n as u32, (n >> 32) as u32])
+                    let words: &[u32] = if fits64 {
+                        &[ck::VALUE, vty, x as u32, (x >> 32) as u32]
                     } else {
-                        CONST_TAG
-                            | self.tcx().intern_list(&[
-                                ck::VALUE,
-                                ty::UINT0 + 4,
-                                x as u32,
-                                (x >> 32) as u32,
-                                (x >> 64) as u32,
-                                (x >> 96) as u32,
-                            ])
-                    }
-                } else {
-                    let fill = if is_signed && !v.is_empty() && v.len() < 8 && v[v.len() - 1] & 0x80 != 0 {
-                        0xFF
-                    } else {
-                        0
+                        &[ck::VALUE, ty::UINT0 + 4, x as u32, (x >> 32) as u32, (x >> 64) as u32, (x >> 96) as u32]
                     };
+                    CONST_TAG | self.tcx().intern_list(words)
+                } else {
+                    let fill = if is_signed && !v.is_empty() && v.len() < 8 && v[v.len() - 1] & 0x80 != 0 { 0xFF } else { 0 };
                     let mut b = [fill; 8];
                     let k = v.len().min(8);
                     b[..k].copy_from_slice(&v[..k]);
@@ -978,10 +862,7 @@ impl Cx<'_> {
             if kids.is_empty() {
                 t
             } else {
-                let mut new = Vec::with_capacity(kids.len());
-                for &k in &kids {
-                    new.push(self.eval_consts(k, args)?);
-                }
+                let new: Vec<u32> = kids.iter().map(|&k| self.eval_consts(k, args)).collect::<R<_>>()?;
                 if new == kids { t } else { self.tcx().rebuild(t, &new) }
             }
         };
@@ -989,9 +870,6 @@ impl Cx<'_> {
         Ok(r)
     }
 
-    /// Whether `t` holds an unevaluated const anywhere (`eval_consts` returns any other type as it is), by type, cached:
-    /// most types hold none, and answering that without interning the arguments or walking the type again took most of
-    /// `eval_consts`' time.
     fn has_uneval(&mut self, t: u32) -> bool {
         if t == 0 || t == u32::MAX {
             return false;
@@ -1011,15 +889,12 @@ impl Cx<'_> {
         b
     }
 
-    /// Array lengths and generic arguments in ADT field types that the header lowering left as `ERROR(const-expr)`
-    /// (`TypeId { data: [*const (); 16 / size_of::<*const ()>()] }`): before a layout, each ADT reachable from `t`
-    /// gets its field types with those consts evaluated (signature consts owned by the field), and the layout
-    /// engine's shape of it is replaced.
+    /// Evaluates unevaluated array lengths/generic args in ADT fields reachable from `root` before layout.
     pub fn fix_shapes(&mut self, root: u32) -> R<()> {
-        if let Some(cs) = self.sh.clean_shapes.get()
-            && let Some(slot) = cs.get(root as usize)
-            && slot.load(std::sync::atomic::Ordering::Acquire) == 1
-        {
+        let is_clean = |cx: &Self, id: u32| {
+            cx.sh.clean_shapes.get().and_then(|cs| cs.get(id as usize)).is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1)
+        };
+        if is_clean(self, root) {
             return Ok(());
         }
         let mut stack = vec![root];
@@ -1029,15 +904,10 @@ impl Cx<'_> {
                 continue;
             }
             if !self.shapes_seen.insert(t) {
-                if self.shapes_fixed.contains(&t) {
-                    any_fixed = true;
-                }
+                if self.shapes_fixed.contains(&t) { any_fixed = true; }
                 continue;
             }
-            if let Some(cs) = self.sh.clean_shapes.get()
-                && let Some(slot) = cs.get(t as usize)
-                && slot.load(std::sync::atomic::Ordering::Acquire) == 1
-            {
+            if is_clean(self, t) {
                 continue;
             }
             match self.tcx().kind(t) {
@@ -1050,28 +920,19 @@ impl Cx<'_> {
                 }
                 concorde_ty::consts::tk::CLOSURE => {
                     let e = self.ent(t);
-                    if let Some(&ups) = self.tcx().list(e[2]).last() {
-                        stack.push(ups);
-                    }
+                    if let Some(&ups) = self.tcx().list(e[2]).last() { stack.push(ups); }
                     continue;
                 }
                 _ => continue,
             }
-            let kk = concorde_layout::TyCx::kind(&mut self.lc.tcx, t);
-            let concorde_layout::tycx::Kind::Adt(a) = kk else { continue };
-            let bad = |cx: &mut Self, ft: u32| unevaluated(cx.tcx(), ft);
+            let concorde_layout::tycx::Kind::Adt(a) = concorde_layout::TyCx::kind(&mut self.lc.tcx, t) else { continue };
             let mut fixed: Option<Vec<Vec<u32>>> = None;
             let e = self.ent(t);
             let (def, args) = (e[1], self.list(e[2]));
             for (vi, v) in a.variants.iter().enumerate() {
                 for (fi, &ft) in v.iter().enumerate() {
-                    if !bad(self, ft) {
-                        continue;
-                    }
-                    let owner = match self.f.variants.get(&def) {
-                        Some(vs) => vs.get(vi).copied().unwrap_or(def),
-                        None => def,
-                    };
+                    if !unevaluated(self.tcx(), ft) { continue; }
+                    let owner = self.f.variants.get(&def).and_then(|vs| vs.get(vi).copied()).unwrap_or(def);
                     let fd = *self.f.fields.get(&owner).and_then(|fs| fs.get(fi)).ok_or("field def")?;
                     let nt = self.field_ty_evaluated(fd, &args)?;
                     fixed.get_or_insert_with(|| a.variants.clone())[vi][fi] = nt;
@@ -1089,12 +950,8 @@ impl Cx<'_> {
             };
             stack.extend(a.variants.iter().flatten().copied());
         }
-        if any_fixed {
-            self.shapes_fixed.insert(root);
-        }
-        if let Some(cs) = self.sh.clean_shapes.get()
-            && let Some(slot) = cs.get(root as usize)
-        {
+        if any_fixed { self.shapes_fixed.insert(root); }
+        if let Some(slot) = self.sh.clean_shapes.get().and_then(|cs| cs.get(root as usize)) {
             slot.store(if any_fixed { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
         }
         Ok(())
@@ -1281,7 +1138,7 @@ impl Cx<'_> {
                     CTarget::Mem(self.valtree_copy(&sv, depth + 1)?)
                 }
                 CTarget::Mem(c) | CTarget::Own(c) => CTarget::Mem(self.valtree_copy(c, depth + 1)?),
-                other => other.share(),
+                other => other.clone(),
             };
             ptrs.push((*at, nt, *off));
         }
@@ -1323,7 +1180,7 @@ impl Cx<'_> {
                     };
                     let mut bytes = v.bytes.clone();
                     bytes.extend_from_slice(&n.to_le_bytes());
-                    let ptrs = v.ptrs.iter().map(|(a, t, o)| (*a, t.share(), *o)).collect();
+                    let ptrs = v.ptrs.iter().map(|(a, t, o)| (*a, t.clone(), *o)).collect();
                     return Ok(Rc::new(CVal { bytes, align: 8, ptrs }));
                 }
                 self.eval_anon(l[1], node, &own, t)

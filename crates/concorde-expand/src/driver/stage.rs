@@ -132,7 +132,7 @@ impl StagePart {
         self.plans = plans;
     }
 
-    /// `deferred`, with the plans not put in yet.
+    /// The deferred template bodies, in piece order, with `plans` not put in yet.
     pub fn deferred_with<'a>(&'a self, plans: &'a [Option<PlanOut>]) -> Vec<(u32, &'a PlanOut)> {
         self.pieces
             .iter()
@@ -140,12 +140,6 @@ impl StagePart {
             .filter(|(_, p)| matches!(p, Piece::Plan(_)))
             .filter_map(|(i, _)| plans[i].as_ref().map(|plan| (self.st.order[i], plan)))
             .collect()
-    }
-
-    /// The deferred template bodies, in piece order: their leaf and plan (the tokens `write_stage` will write for
-    /// them, `plan::write_plan_raw`).
-    pub fn deferred(&self) -> Vec<(u32, &PlanOut)> {
-        self.deferred_with(&self.plans)
     }
 }
 
@@ -160,26 +154,14 @@ impl Expander {
     /// The first half of `stage_bodies`: every piece planned (deferred bodies transcribed to plans, derived ones
     /// generated and lexed) and laid out; nothing is written to the token buffer yet.
     pub fn plan_stage(&mut self, leaves: &[u32]) -> Result<StagePlan, String> {
-        self.plan_stage_settled(leaves, &mut || {})
-    }
-
-    /// `plan_stage`, calling `settle` before it writes the token buffer after all: when it falls back to the serial
-    /// path (a deferred body listed twice), which stages everything at once. A caller
-    /// that has another thread fault in the buffer's spare capacity meanwhile (`concorde-front`'s rooms) stops it there.
-    pub fn plan_stage_settled(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePlan, String> {
-        let part = self.plan_stage_part(leaves, settle)?;
-        self.plan_stage_rest(part)
-    }
-
-    /// The first half of `plan_stage_settled`: the pieces, and the plans of the deferred template bodies
-    /// (`StagePart::deferred`), before the derived bodies are generated and lexed (`plan_stage_rest`). Nothing is
-    /// written to the token buffer unless the serial path stages everything (then `StagePart::deferred` is empty).
-    pub fn plan_stage_part(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePart, String> {
-        let mut part = self.stage_pieces(leaves, settle)?;
+        let mut part = self.stage_pieces(leaves, &mut || {})?;
         if part.done.is_none() {
             part.plans = self.plan_deferred_bodies(&part)?;
         }
-        Ok(part)
+        self.syms.prepare(&self.src);
+        let dtexts = self.derived_texts(&part)?;
+        let lexed = self.lex_derived_texts(dtexts)?;
+        self.plan_stage_rest_lexed(part, lexed)
     }
 
     /// The deferred template bodies' plans of `part` (`stage_pieces`), for `StagePart::set_plans`: read-only, so the
@@ -268,13 +250,6 @@ impl Expander {
         }
         drop(span);
         Ok(StagePart { st, pieces, plans: vec![], done: None })
-    }
-
-    /// The second half of `plan_stage_settled`: the derived bodies generated and lexed, and the layout.
-    pub fn plan_stage_rest(&mut self, part: StagePart) -> Result<StagePlan, String> {
-        self.syms.prepare(&self.src);
-        let lexed = self.derived_lexed(&part)?;
-        self.plan_stage_rest_lexed(part, lexed)
     }
 
     /// `plan_stage_rest` with the derived bodies generated and lexed already (`derived_lexed`, which may run on
@@ -565,13 +540,6 @@ impl Expander {
         Ok(DerivedLexed { which, n_texts, bytes, fs, out: Some(out), sym_known, unknowns })
     }
 
-    /// The deferred derived bodies of `part`'s pieces generated on the pool and lexed in one call (read-only), for
-    /// `plan_stage_rest_lexed`.
-    pub fn derived_lexed(&self, part: &StagePart) -> Result<DerivedLexed, String> {
-        let dtexts = self.derived_texts(part)?;
-        self.lex_derived_texts(dtexts)
-    }
-
     /// Adds the derived bodies' text and new symbols in piece order (as `derive_body_tokens` does one body at a
     /// time) and prepares `LexedStage` so `write_pieces` writes tokens directly into `self.toks` with no intermediate
     /// copy. Sets the text and token range of each `Piece::Lexed`.
@@ -580,51 +548,41 @@ impl Expander {
         let Some(out) = out else { return Ok(None) };
         let n_syms = out.symbol_count();
         let mut map: Vec<u32> = (0..n_syms as u32).collect();
-        let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
+        let mut interned = vec![false; n_syms];
+        for (a, &known) in sym_known.iter().enumerate() {
+            if let Some(id) = known {
+                map[a] = id;
+                interned[a] = true;
+            }
+        }
         // Per text: `(shift, ctx_base)` for the parallel write + edition-mark pass in `write_pieces`.
-        let mut shift_ctx: Vec<(u32, u32)> = vec![(0, 0); n_texts];
+        let mut shift_ctx: Vec<(u32, u32)> = Vec::with_capacity(n_texts);
+        for (j, &wi) in which.iter().enumerate() {
+            let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
+            let Piece::Lexed { d, .. } = pieces[wi] else { unreachable!() };
+            shift_ctx.push((0, self.expansions[self.deferred[d].exp as usize].ctx_base));
+            pieces[wi] = Piece::Lexed { d, text: j, t0, t1 };
+        }
+        let add_run = |src: &mut Source, shift_ctx: &mut [(u32, u32)], lo: usize, hi: usize| {
+            let (run_base, _) = src.add(&bytes[fs[lo] as usize..fs[hi] as usize]);
+            let run_shift = run_base - fs[lo];
+            for s in &mut shift_ctx[lo..hi] {
+                s.0 = run_shift;
+            }
+        };
         if unknowns.is_empty() {
-            for (a, &known) in sym_known.iter().enumerate() {
-                if let Some(id) = known {
-                    map[a] = id;
-                }
-            }
-            let (run_base, _) = self.src.add(&bytes);
-            for j in 0..n_texts {
-                let (t0, t1) = tok_range(j);
-                let Piece::Lexed { d, .. } = pieces[which[j]] else { unreachable!() };
-                let ctx_base = self.expansions[self.deferred[d].exp as usize].ctx_base;
-                shift_ctx[j] = (run_base, ctx_base);
-                pieces[which[j]] = Piece::Lexed { d, text: j, t0, t1 };
-            }
+            add_run(&mut self.src, &mut shift_ctx, 0, n_texts);
         } else {
-            let mut interned = vec![false; n_syms];
-            for (a, &known) in sym_known.iter().enumerate() {
-                if let Some(id) = known {
-                    map[a] = id;
-                    interned[a] = true;
-                }
-            }
             // Reserve once so `self.src.ext` never reallocates; batch contiguous runs of texts that intern no new
             // symbol into one `src.add`, preserving byte-for-byte identical source offsets and symbol ids.
             self.src.ext.reserve(bytes.len());
             let mut run_lo = 0usize;
-            for j in 0..n_texts {
-                let (t0, t1) = tok_range(j);
-                let Piece::Lexed { d, .. } = pieces[which[j]] else { unreachable!() };
-                let ctx_base = self.expansions[self.deferred[d].exp as usize].ctx_base;
-                shift_ctx[j] = (0, ctx_base);
-                pieces[which[j]] = Piece::Lexed { d, text: j, t0, t1 };
-                let needs_intern = unknowns[j].iter().any(|&a| !interned[a as usize]);
-                if !needs_intern {
+            for (j, unk) in unknowns.iter().enumerate() {
+                if !unk.iter().any(|&a| !interned[a as usize]) {
                     continue;
                 }
-                let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[j + 1] as usize]);
-                let run_shift = run_base - fs[run_lo];
-                for s in &mut shift_ctx[run_lo..=j] {
-                    s.0 = run_shift;
-                }
-                for &a in &unknowns[j] {
+                add_run(&mut self.src, &mut shift_ctx, run_lo, j + 1);
+                for &a in unk {
                     if !interned[a as usize] {
                         interned[a as usize] = true;
                         let s = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
@@ -634,11 +592,7 @@ impl Expander {
                 run_lo = j + 1;
             }
             if run_lo < n_texts {
-                let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[n_texts] as usize]);
-                let run_shift = run_base - fs[run_lo];
-                for s in &mut shift_ctx[run_lo..n_texts] {
-                    s.0 = run_shift;
-                }
+                add_run(&mut self.src, &mut shift_ctx, run_lo, n_texts);
             }
         }
         let crate_sym = self.syms.find(&self.src, b"__concorde_crate");

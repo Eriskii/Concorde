@@ -93,15 +93,8 @@ pub fn merge_symbols(sh: &Shared, id: usize) {
             for i in 0..m {
                 let v = pay[i];
                 let k = v.wrapping_sub(LOCAL_TAG + FIRST_DYNAMIC);
-                if (k as usize) < map_len && v != NONE {
-                    let h = heads[i];
-                    let class = match sh.ptable[(h & 0xff) as usize] {
-                        3 => crate::payload::of((h & 0xffff) as u16, h >> 16) as u8,
-                        c => c,
-                    };
-                    if class == 1 {
-                        pay[i] = map[k as usize];
-                    }
+                if (k as usize) < map_len && v != NONE && crate::payload::class_of(&sh.ptable, heads[i]) == 1 {
+                    pay[i] = map[k as usize];
                 }
             }
         }
@@ -175,12 +168,10 @@ pub(super) fn tables(
     ld.src_len = g.src_len as usize;
     ld.data = g.data;
     ld.st.file_cx = g.file_cx.into_iter().map(|a| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone())).collect();
-    ld.st.lazy = g.lazy;
     ld.st.name_fixups = g.name_fixups;
     for (c, f) in g.root_files {
         ld.crates[c as usize].root_file = f;
     }
-    ld.st.syms_indexed = false;
     ld.resolve_names_by_scan();
     let n_levels = g.level_sizes.len();
     let mut level_stats: Vec<LevelStats> = g

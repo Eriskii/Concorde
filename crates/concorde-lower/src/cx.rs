@@ -125,116 +125,64 @@ pub struct Cx<'a> {
     pub lc: LayoutCx<HeaderCx<'a>>,
     pub tls: FxMap<u32, Rc<TL>>,
     pub nd: FxMap<u32, bool>,
-    /// `needs_async_drop` by type.
     pub nad: FxMap<u32, bool>,
     pub fids: BaseMap<Key, FuncId>,
     pub queue: Vec<Key>,
     pub strs: BaseMap<Vec<u8>, u32>,
     pub vtables: BaseMap<(u32, u32), u32>,
     pub statics: BaseMap<u32, u32>,
-    /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`, but for those
-    /// whose value is data.
+    /// Statics in discovery order: `(def, data offset, type)`.
     pub static_list: Vec<(u32, u32, u32)>,
-    /// The statics whose room holds their value, evaluated at compile time (`Cx::static_value`); `None` in a scratch
-    /// module, whose statics get their values from the const evaluator (`ceval.rs`).
+    /// Statics initialized as compile-time data (`None` in scratch modules).
     pub static_vals: Option<BaseMap<u32, ()>>,
     pub user_krate: u32,
-    /// The library crates compiled with it (`Env::libs`).
     pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
-    /// Bytes `Fx::new` reserves for narrow slots (a retry of a function with too many slots; 0 normally).
     pub small_reserve: u32,
-    /// The user's root file as named on the command line (for `Location`s).
     pub user_file: String,
-    /// `-C panic=abort` (`Env::panic_abort`).
     pub panic_abort: bool,
-    /// `-C overflow-checks` (`Env::overflow_checks`).
     pub user_ovf: bool,
-    /// Standalone proc-macro host binary (`!opts.keep && user_file.contains("concorde-pm-")`): enables wider
-    /// `#[inline]` inlining (`inline.rs`) to accelerate `-O0` host execution without affecting normal builds.
     pub is_pm_host: bool,
-    /// Whole-world optimization mode (`Opts::opt_mode`, mapped to [`crate::OptPolicy`] via `Cx::opt_policy`).
     pub opt_mode: u8,
-    /// Whether the function being lowered checks its arithmetic for overflow (`Fx::lower_key`: `overflow_checks`);
-    /// off, `+`, `-`, `*` and unary `-` wrap and shifts take their amount modulo the width, as rustc's MIR without
-    /// overflow assertions.
+    /// Overflow checks active for the current function (`Cx::overflow_checks`).
     pub ovf: bool,
-    /// Whether the crate that instantiates the function being lowered has overflow checks other than the user
-    /// crate's (`inherit_ctx`): the generic and inheriting std instances it requests are marked (`Key::inh`).
     pub inh_ctx: bool,
-    /// The exported fns of the user crate and its libraries by symbol (`exported_fn`), once looked up.
     pub exported: Option<FxMap<String, u32>>,
-    /// The `#[panic_handler]` fn (what `panic_impl` calls).
     pub panic_handler: Option<u32>,
-    /// The trait of each trait impl (for inherited `#[track_caller]`).
     pub impl_trait: FxMap<u32, u32>,
-    /// `def_at`'s answers, and `loc_ref_ty`'s.
     pub fixed_defs: FxMap<(&'static str, &'static str), Option<u32>>,
     pub loc_ref: Option<u32>,
-    /// What every context of the build shares (`shared.rs`): attribute bits per def, line tables, the EII table.
     pub sh: std::sync::Arc<crate::shared::Shared>,
-    /// `Location` constants: (file, line, column) -> data offset (`Cx::location_data`).
     pub locs: BaseMap<(u32, u32, u32), u32>,
-    /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
     pub const_vals: FxMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
-    /// Consts being evaluated (a cycle is an error, not a stack overflow).
     pub const_active: Vec<(u32, u32, Vec<u32>)>,
     pub evald: FxMap<(u32, u32), u32>,
-    /// Whether a type holds an unevaluated const (`has_uneval`).
     pub uneval: FxMap<u32, bool>,
-    /// Types whose ADT shapes `fix_shapes` looked at, and the tiny subset whose shapes actually needed const patching.
     pub shapes_seen: concorde_cpu::FxSet<u32>,
     pub shapes_fixed: concorde_cpu::FxSet<u32>,
-    /// Reusable scratch buffers for canonical type lookup in `Shared::canon_layouts`.
     pub canon_buf: Vec<u32>,
     pub canon_again: FxMap<u32, u32>,
     pub bodies: usize,
     pub check_ms: f64,
-    /// The `#[global_allocator]` static, once looked up.
     pub global_alloc: Option<Option<u32>>,
-    /// `core::mem::zeroed`, once looked up (`Fx::special_item`).
     pub zeroed_def: Option<Option<u32>>,
-    /// The function being lowered is lowered again for colouring (`colour.rs`), and the largest far area of a function
-    /// finished since `Fx::lower_key` began (what decides that).
     pub colour_retry: bool,
     pub far_peak: u32,
-    /// Per fn def, whether it cannot unwind (`cannot_unwind`).
     pub nounwind: FxMap<u32, bool>,
-    /// In a phase-B shard (`shards.rs`): the roots and this shard's index. A root is only declared where it is
-    /// referenced (`ext_funcs`; it is lowered from the shared queue of root blocks, by whichever shard takes it), and
-    /// the merge sends references to the copy that was lowered.
+    /// Phase-B shard `(root_index, shard_index)`; `None` unsharded / during const eval.
     pub owners: Option<(&'a RootIndex, u32)>,
-    /// Functions declared for roots, in id order.
     pub ext_funcs: Vec<FuncId>,
-    /// In a shard (`shards.rs`): instances first referenced here, declared but not queued: the shard claims them
-    /// (`shards/claim.rs`).
     pub deferred: Option<Vec<(FuncId, Key)>>,
-    /// The references each lowered function makes, logged for `refs::replay` (sharded lowering only).
     pub refs: Option<Box<crate::refs::Refs>>,
-    /// Scratch modules and stacks for const evaluation, and which anonymous consts are generic (`ceval.rs`).
     pub ceval: crate::ceval::Scratch,
-    /// The data items made in the module, in order (`merge_data.rs`), and the function being lowered (`u32::MAX`:
-    /// none), which owns the promoted constants made meanwhile.
     pub items: Vec<crate::merge::Item>,
     pub cur_fn: u32,
-    /// Instance currently being lowered (`(kind, def, infer_args_hash)`) and whether its args hold `tk::INFER`, used
-    /// solely to trace the root caller if a `HAS_INFER` instance fails lowering.
     pub cur_key_tag: (u8, u32, u64),
     pub cur_has_infer: bool,
-    /// Phase A (unsharded): the statics each function addresses, `(function, static def)` in order, for the order of
-    /// the static initializers (`refs::init_order`).
     pub static_refs: Vec<(u32, u32)>,
-    /// Coroutine layouts (`coro.rs`): types scanned for coroutines, coroutines being measured, the body area the last
-    /// lowered coroutine body measured.
     pub coro: crate::coro::CoroCx,
-    /// What naming the instances looks up more than once (`mangle.rs`).
     pub mangle: crate::mangle::Cache,
-    /// Per-shard lock-free L1 cache for 0-arg and 1-arg `resolve_instance` (`((item as u64) << 32) | arg0`).
     pub inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
-    /// Per-shard reusable `Fx` collection pool (zero-lock, recycled across lowered functions to eliminate per-fn
-    /// `malloc`/`free` churn).
     pub fx_scratch: Option<crate::fx::FxScratch>,
-    /// A prior lowering of the same world whose module this one starts from (`prior.rs`): a key it lowered is its
-    /// function. Set aside during const evaluation (a scratch module holds none of its functions).
     pub prior: Option<&'a crate::prior::OnPrior>,
 }
 
@@ -836,15 +784,7 @@ impl<'a> Cx<'a> {
         let c = self.item_attr_node(def, name).or_else(|| {
             self.item_attr_nodes(def, "unsafe").find(|&c| self.attr_text(c).split_whitespace().any(|w| w == name))
         })?;
-        let ast = &self.prov.refs.corpus.parsed.ast;
-        let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
-        let ex = self.prov.ex;
-        // Token by token: a macro's transcription (`concat!("..nxv", $elt, "i1")`) has tokens from several places.
-        let mut text = String::new();
-        for t in lo..hi {
-            text.push_str(&String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(t)?, *ex.toks.hi.get(t)?)));
-            text.push(' ');
-        }
+        let text = self.attr_text(c);
         // `link_name = concat!("llvm..nxv", 2, "i1")` (core_arch's SVE predicate conversions, made by a macro).
         if let Some(i) = text.find("concat") {
             let inner = text[i + 6..].trim_start().strip_prefix('!')?.trim_start().strip_prefix('(')?;

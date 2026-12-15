@@ -196,10 +196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "concorde-testkit"
-version = "0.1.0"
-
-[[package]]
 name = "concorde-ty"
 version = "0.1.0"
 dependencies = [

@@ -1,14 +1,4 @@
-//! Symbol names: rustc's v0 mangling (`_R..`), the default of rustc 1.99 on this target, so that std's symbolizer
-//! names the frames of our executables' backtraces as it names those of rustc's builds (`docs/LOWER.md`, "Symbols").
-//!
-//! An instance's symbol spells its def path (crate root, modules, items, impls as `<T>` / `<T as Trait>`, a trait's own
-//! items as `<T as Trait>::f`, closure-like expressions as `{closure#N}`, shims as `{shim:reify#0}`) with its generic
-//! arguments (trailing ones equal to their defaults left out), and backreferences for the paths and types it repeats,
-//! as `rustc_symbol_mangling::v0` does. What std prints of it in a short backtrace (`{:#}`: no crate hashes) is what it
-//! prints for rustc's symbol. What differs, and shows only in full backtraces or `nm`: impls carry no disambiguators,
-//! nor do the std graph's crate roots (a library's or the program's root has its `-C metadata`'s, so two crates of one
-//! name never share a symbol), the instantiating crate is left out, and late-bound regions are erased (`for<'a> fn(&'a u8)` is
-//! `fn(&u8)`, as everywhere in the checker).
+//! Rust v0 symbol mangling (`_R..`) for backtrace parity with rustc 1.99 (`docs/LOWER.md`, "Symbols").
 
 use crate::cx::Cx;
 use crate::inst::{Key, kind};
@@ -461,7 +451,6 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                     self.path(dip, &[key.def]);
                 }
             }
-            // A constructor: rustc's `DefPathData::Ctor` under the struct or variant (printed as the struct or variant).
             kind::CTOR => {
                 self.sc.out.push_str("Nc");
                 self.path(key.def, &key.args);
@@ -472,24 +461,12 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 self.path(key.def, key.args.get(1..).unwrap_or(&[]));
                 self.ident(0, "");
             }
-            // A closure as a fn pointer: rustc's `ClosureOnceShim`, `<{closure} as FnOnce<(A,)>>::call_once`.
             kind::REIFY => self.reify(key),
-            // A `#[track_caller]` fn as a fn pointer or vtable slot, or a `dyn Tr` method as a fn pointer: rustc's
-            // `ReifyShim`, `f::{shim:reify#0}`.
-            kind::TRACK | kind::VIRT => {
+            kind::TRACK | kind::VIRT | kind::VSHIM => {
                 self.sc.out.push_str("NS");
                 self.path(key.def, &key.args);
-                self.ident(0, "reify");
+                self.ident(0, if key.kind == kind::VSHIM { "vtable" } else { "reify" });
             }
-            // A by-value `self` method's vtable slot: rustc's `VTableShim`, `<T as Tr>::f::{shim:vtable#0}`.
-            kind::VSHIM => {
-                self.sc.out.push_str("NS");
-                self.path(key.def, &key.args);
-                self.ident(0, "vtable");
-            }
-            // A vtable's `call_once` of a fn item or closure: rustc's `VTableShim` around the shim,
-            // `<F as FnOnce<A>>::call_once::{shim:vtable#0}`. `call` and `call_mut` are the shims themselves, and so is
-            // any of a fn pointer (rustc's `FnPtrShim`, which calls through generic `F: Fn*` code also use).
             kind::ONCE
                 if self.cx.def_name(key.def) == "call_once"
                     && key.args.first().is_some_and(|&t| self.cx.ent(t)[0] != tk::FN_PTR) =>
@@ -706,18 +683,14 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
     }
 
-    /// `N C <parent> [dis] 0` per closure-like level: the owner's path, then `{closure#N}` for each.
     fn closure_path(&mut self, def: u32, args: &[u32]) {
         let Some(&(owner, node)) = self.cx.closures.get(&def) else {
             self.sc.out.push_str("C7closure");
             return;
         };
-        let chain = self.cx.closure_chain(owner, node);
+        let mut chain = self.cx.closure_chain(owner, node);
         if chain.is_empty() {
-            self.sc.out.push_str("NC");
-            self.path(owner, args);
-            self.ident(0, "");
-            return;
+            chain.push(0);
         }
         for _ in &chain {
             self.sc.out.push_str("NC");
@@ -737,10 +710,18 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
     }
 
+    /// Writes `ty(x)` with `act` set to kid `i`'s bound regions when `here` is non-empty.
+    fn kid_ty(&mut self, here: &Bound, i: u32, x: u32) {
+        if here.is_empty() {
+            self.ty(x);
+        } else {
+            self.at_kid(here, i, |m| m.ty(x));
+        }
+    }
+
     fn ty(&mut self, t: u32) {
         let e = self.cx.ent(t);
         let k = e[0];
-        // The bound regions below `t`: the caller's, and those of its own binder (`binder.rs`), which `F` / `D` open.
         let mut here = std::mem::take(&mut self.act);
         let outer = self.nbound;
         let mut count = 0;
@@ -751,32 +732,29 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 count = count.max(v + 1);
             }
         }
-        if !here.is_empty() {
-            // Not shared with a backreference: the same type elsewhere may bind other regions.
-            self.ty_bound(t, e, here, count);
-            self.nbound = outer;
-            return;
-        }
-        let basic = match k {
-            tk::BOOL => "b",
-            tk::CHAR => "c",
-            tk::STR => "e",
-            tk::NEVER => "z",
-            tk::INT => ["a", "s", "l", "x", "n", "i"].get(e[1] as usize).copied().unwrap_or("p"),
-            tk::UINT => ["h", "t", "m", "y", "o", "j"].get(e[1] as usize).copied().unwrap_or("p"),
-            tk::FLOAT => ["C3f16", "f", "d", "C4f128"].get(e[1] as usize).copied().unwrap_or("p"),
-            tk::TUPLE if self.cx.tcx.list(e[1]).is_empty() => "u",
-            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE | tk::TUPLE => "",
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::FOREIGN | tk::FN_PTR | tk::DYN => "",
-            _ => "p",
-        };
-        if !basic.is_empty() {
-            self.sc.out.push_str(basic);
-            return;
-        }
-        if let Some(&at) = self.sc.types.get(&t) {
-            self.backref(at);
-            return;
+        let is_bound = !here.is_empty();
+        if !is_bound {
+            let basic = match k {
+                tk::BOOL => "b",
+                tk::CHAR => "c",
+                tk::STR => "e",
+                tk::NEVER => "z",
+                tk::INT => ["a", "s", "l", "x", "n", "i"].get(e[1] as usize).copied().unwrap_or("p"),
+                tk::UINT => ["h", "t", "m", "y", "o", "j"].get(e[1] as usize).copied().unwrap_or("p"),
+                tk::FLOAT => ["C3f16", "f", "d", "C4f128"].get(e[1] as usize).copied().unwrap_or("p"),
+                tk::TUPLE if self.cx.tcx.list(e[1]).is_empty() => "u",
+                tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE | tk::TUPLE
+                | tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::FOREIGN | tk::FN_PTR | tk::DYN => "",
+                _ => "p",
+            };
+            if !basic.is_empty() {
+                self.sc.out.push_str(basic);
+                return;
+            }
+            if let Some(&at) = self.sc.types.get(&t) {
+                self.backref(at);
+                return;
+            }
         }
         if self.bounded() {
             self.sc.out.push('p');
@@ -792,159 +770,109 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                     tk::PTR_CONST => 'P',
                     _ => 'O',
                 });
-                self.ty(e[1]);
-            }
-            tk::ARRAY => {
-                self.sc.out.push('A');
-                self.ty(e[1]);
-                self.konst(e[2]);
-            }
-            tk::SLICE => {
-                self.sc.out.push('S');
-                self.ty(e[1]);
-            }
-            tk::TUPLE => {
-                self.sc.out.push('T');
-                let l = self.take_list(e[1]);
-                for &x in &l {
-                    self.ty(x);
-                }
-                self.give(l);
-                self.sc.out.push('E');
-            }
-            tk::ADT | tk::FN_DEF => {
-                let a = self.take_list(e[2]);
-                self.path(e[1], &a);
-                self.give(a);
-            }
-            tk::CLOSURE => {
-                let a = self.take_list(e[2]);
-                self.closure_path(e[1], &a[..a.len().saturating_sub(3)]);
-                self.give(a);
-            }
-            tk::FOREIGN => self.path(e[1], &[]),
-            tk::FN_PTR => self.fn_sig(e[1], None),
-            _ => self.dyn_ty(e[1]),
-        }
-        self.depth -= 1;
-        self.sc.types.insert(t, at);
-    }
-
-    /// `ty` of a type with bound regions below it (`here`; `count` of them its own binder's): written out, without
-    /// backreferences.
-    fn ty_bound(&mut self, t: u32, e: [u32; 4], here: Vec<(u32, Vec<u32>)>, count: u32) {
-        if self.bounded() {
-            self.sc.out.push('p');
-            return;
-        }
-        self.depth += 1;
-        let k = e[0];
-        match k {
-            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => {
-                self.sc.out.push(match k {
-                    tk::REF => 'R',
-                    tk::REF_MUT => 'Q',
-                    tk::PTR_CONST => 'P',
-                    _ => 'O',
-                });
-                if matches!(k, tk::REF | tk::REF_MUT)
+                if is_bound
+                    && matches!(k, tk::REF | tk::REF_MUT)
                     && let Some(v) = slot_var(&here, concorde_ty::binder::R)
                 {
                     self.lifetime(Some(v));
                 }
-                self.at_kid(&here, 0, |m| m.ty(e[1]));
+                self.kid_ty(&here, 0, e[1]);
             }
             tk::ARRAY => {
                 self.sc.out.push('A');
-                self.at_kid(&here, 0, |m| m.ty(e[1]));
+                self.kid_ty(&here, 0, e[1]);
                 self.konst(e[2]);
             }
             tk::SLICE => {
                 self.sc.out.push('S');
-                self.at_kid(&here, 0, |m| m.ty(e[1]));
+                self.kid_ty(&here, 0, e[1]);
             }
             tk::TUPLE => {
                 self.sc.out.push('T');
                 let l = self.take_list(e[1]);
                 for (i, &x) in l.iter().enumerate() {
-                    self.at_kid(&here, i as u32, |m| m.ty(x));
+                    self.kid_ty(&here, i as u32, x);
                 }
                 self.give(l);
                 self.sc.out.push('E');
             }
             tk::ADT | tk::FN_DEF => {
                 let a = self.take_list(e[2]);
-                self.pact = here;
-                self.path_uncached(e[1], &a);
-                self.pact.clear();
+                if is_bound {
+                    self.pact = here;
+                    self.path_uncached(e[1], &a);
+                    self.pact.clear();
+                } else {
+                    self.path(e[1], &a);
+                }
                 self.give(a);
             }
-            tk::FN_PTR => {
-                self.nbound += count;
-                self.fn_sig(e[1], Some((&here, count)));
-            }
-            tk::DYN => {
-                self.nbound += count;
-                self.dyn_ty_bound(e[1], &here, count);
-            }
-            _ => {
-                // No region slot of these kinds is recorded: written as usual.
-                self.depth -= 1;
-                let _ = t;
-                return self.ty_plain(e);
-            }
-        }
-        self.depth -= 1;
-    }
-
-    /// `ty`'s writing of a type with nothing bound below it, without the backreference (`ty_bound`'s other kinds).
-    fn ty_plain(&mut self, e: [u32; 4]) {
-        match e[0] {
             tk::CLOSURE => {
                 let a = self.take_list(e[2]);
                 self.closure_path(e[1], &a[..a.len().saturating_sub(3)]);
                 self.give(a);
             }
             tk::FOREIGN => self.path(e[1], &[]),
+            tk::FN_PTR => {
+                self.nbound += count;
+                self.fn_sig(e[1], is_bound.then_some((here.as_slice(), count)));
+            }
+            tk::DYN => {
+                self.nbound += count;
+                self.dyn_ty(e[1], is_bound.then_some((here.as_slice(), count)));
+            }
             _ => self.sc.out.push('p'),
+        }
+        self.depth -= 1;
+        if is_bound {
+            self.nbound = outer;
+        } else {
+            self.sc.types.insert(t, at);
         }
     }
 
-    /// `dyn_ty` with a binder and bound regions: `D G<count - 1> <principal> .. E <region bound>`.
-    fn dyn_ty_bound(&mut self, list: u32, here: &Bound, count: u32) {
+    /// `D [G<count - 1>] <principal [bindings]> <autos> E <region bound>`.
+    fn dyn_ty(&mut self, list: u32, bound: Option<(&Bound, u32)>) {
         let l = self.take_list(list);
         let p = dyn_parts(&l);
         self.sc.out.push('D');
-        self.binder(count);
+        if let Some((_, count)) = bound {
+            self.binder(count);
+        }
         if p.principal != NONE && p.principal != 0 {
-            // The principal's arguments are the object's kids `0..`, its bindings' terms the kids after them.
             let nargs = p.args.len() as u32;
             let mut pargs = vec![ty::ERROR];
             pargs.extend_from_slice(&l[p.args.clone()]);
-            // Kid i < nargs of the object is argument i + 1 of the principal's path (after `Self`); its lifetime slots
-            // are the path's; the binding terms (kids from nargs) and the region bound are written below.
-            let r = concorde_ty::binder::R;
-            let shifted: Vec<(u32, Vec<u32>)> = here
-                .iter()
-                .filter_map(|(v, st)| match st[0] {
-                    s0 if s0 & r == 0 && s0 < nargs => {
-                        let mut st = st.clone();
-                        st[0] += 1;
-                        Some((*v, st))
-                    }
-                    s0 if s0 & r != 0 && s0 != concorde_ty::binder::R_BOUND && st.len() == 1 => Some((*v, st.clone())),
-                    _ => None,
-                })
-                .collect();
-            self.pact = shifted;
-            self.path_uncached(p.principal, &pargs);
-            self.pact.clear();
+            if let Some((here, _)) = bound {
+                let r = concorde_ty::binder::R;
+                self.pact = here
+                    .iter()
+                    .filter_map(|(v, st)| match st[0] {
+                        s0 if s0 & r == 0 && s0 < nargs => {
+                            let mut st = st.clone();
+                            st[0] += 1;
+                            Some((*v, st))
+                        }
+                        s0 if s0 & r != 0 && s0 != concorde_ty::binder::R_BOUND && st.len() == 1 => {
+                            Some((*v, st.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.path_uncached(p.principal, &pargs);
+                self.pact.clear();
+            } else {
+                self.path(p.principal, &pargs);
+            }
             for (j, b) in l[p.binds.clone()].chunks(2).enumerate() {
                 self.sc.out.push('p');
                 let name = self.cx.def_name(b[0]);
                 self.ident(0, name);
                 let term = b[1];
-                self.at_kid(here, nargs + j as u32, |m| m.arg(term));
+                match bound {
+                    Some((here, _)) => self.at_kid(here, nargs + j as u32, |m| m.arg(term)),
+                    None => self.arg(term),
+                }
             }
         }
         let mut autos: Vec<(usize, u32)> = l[p.autos.clone()]
@@ -960,12 +888,13 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
         self.give(l);
         self.sc.out.push('E');
-        let rb = slot_var(here, concorde_ty::binder::R_BOUND);
-        self.lifetime(rb);
+        match bound {
+            Some((here, _)) => self.lifetime(slot_var(here, concorde_ty::binder::R_BOUND)),
+            None => self.sc.out.push_str("L_"),
+        }
     }
 
-    /// `F [G <count - 1>] [U] [K <abi>] <inputs> [v] E <output>`; `bound`: the bound regions of the signature's binder
-    /// (`here`, which `at_kid` hands each part) and their count.
+    /// `F [G <count - 1>] [U] [K <abi>] <inputs> [v] E <output>`.
     fn fn_sig(&mut self, list: u32, bound: Option<(&Bound, u32)>) {
         let l = self.take_list(list);
         let hdr = l[0];
@@ -999,37 +928,6 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         self.sc.out.push('E');
         part(self, n - 1, l[n]);
         self.give(l);
-    }
-
-    /// `D <principal [bindings]> <autos> E L_`.
-    fn dyn_ty(&mut self, list: u32) {
-        let l = self.take_list(list);
-        let p = dyn_parts(&l);
-        self.sc.out.push('D');
-        if p.principal != NONE && p.principal != 0 {
-            let mut pargs = vec![ty::ERROR];
-            pargs.extend_from_slice(&l[p.args.clone()]);
-            self.path(p.principal, &pargs);
-            for b in l[p.binds.clone()].chunks(2) {
-                self.sc.out.push('p');
-                let name = self.cx.def_name(b[0]);
-                self.ident(0, name);
-                self.arg(b[1]);
-            }
-        }
-        let mut autos: Vec<(usize, u32)> = l[p.autos.clone()]
-            .iter()
-            .map(|&d| {
-                let path = self.cx.f.paths.get(d as usize).map_or("", |s| s.as_str());
-                (AUTO_ORDER.iter().position(|&a| a == path).unwrap_or(AUTO_ORDER.len()), d)
-            })
-            .collect();
-        autos.sort_unstable();
-        for (_, d) in autos {
-            self.path(d, &[]);
-        }
-        self.give(l);
-        self.sc.out.push_str("EL_");
     }
 
     /// `<type> [n]<hex digits>_` of an integer, `bool` or `char` value; `p` for any other const.

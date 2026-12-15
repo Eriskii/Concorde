@@ -96,13 +96,7 @@ impl Fx<'_, '_, '_> {
                 let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
                 let vi = self.cx.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
-                let fields: Vec<(u32, usize, bool)> =
-                    self.struct_fields(pat, def)
-                        .into_iter()
-                        .map(|(c, fi)| {
-                            if self.fl(c) & k::F_SHORTHAND != 0 { (c, fi, true) } else { (self.kids(c)[0], fi, false) }
-                        })
-                        .collect();
+                let fields = self.pat_struct_fields(pat, def);
                 self.bind_fields(pl, ty, vi, &tys, fields.into_iter(), origin, path)
             }
             k::PAT_SLICE => self.bind_slice(pat, pl, ty, origin, path),
@@ -193,18 +187,7 @@ impl Fx<'_, '_, '_> {
                     _ => {
                         let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
                         let vi = self.cx.variant_of_def(def);
-                        let fs = self.struct_fields(pat, def);
-                        let subs = fs
-                            .into_iter()
-                            .map(|(c, fi)| {
-                                if self.fl(c) & k::F_SHORTHAND != 0 {
-                                    (c, fi, true)
-                                } else {
-                                    (self.kids(c)[0], fi, false)
-                                }
-                            })
-                            .collect();
-                        (vi, subs)
+                        (vi, self.pat_struct_fields(pat, def))
                     }
                 };
                 if self.is_enum(ty) {
@@ -230,21 +213,28 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    fn pat_struct_fields(&mut self, pat: u32, def: u32) -> Vec<(u32, usize, bool)> {
+        self.struct_fields(pat, def)
+            .into_iter()
+            .map(|(c, fi)| if self.fl(c) & k::F_SHORTHAND != 0 { (c, fi, true) } else { (self.kids(c)[0], fi, false) })
+            .collect()
+    }
+
+    fn bind_ref(&mut self, node: u32, pl: Pl, ty: u32, mutable: bool) -> R<()> {
+        let rt = self.cx.tcx().mk(if mutable { tk::REF_MUT } else { tk::REF }, ty, 0);
+        let v = self.ptr_v(pl);
+        let tl = self.tl(rt)?;
+        let lp = self.binding_local(node, rt)?;
+        self.store_v(lp, v, &tl);
+        Ok(())
+    }
+
     /// The binding `node` of the captured place `var` + `projs` (`bind_captured`).
     fn bind_captured_var(&mut self, node: u32, var: u32, projs: &[PK], ty: u32) -> R<()> {
         let (pl, _) = self.capture_prefix(var, projs)?.ok_or("a binding of a place the closure did not capture")?;
         let bm = self.binding_mode(node, ty)?;
         if bm == 1 || bm == 2 {
-            let rt = self.cx.tcx().mk(if bm == 2 { tk::REF_MUT } else { tk::REF }, ty, 0);
-            let a = self.addr(pl);
-            let v = match pl.meta {
-                Some(m) => self.fat_v(a, m),
-                None => crate::expr::V::Sc(a, TY_PTR),
-            };
-            let tl = self.tl(rt)?;
-            let lp = self.binding_local(node, rt)?;
-            self.store_v(lp, v, &tl);
-            return Ok(());
+            return self.bind_ref(node, pl, ty, bm == 2);
         }
         let tl = self.tl(ty)?;
         let lp = self.binding_local(node, ty)?;
@@ -256,8 +246,7 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
-    /// Each name of the or-pattern `pat` binds one local in every alternative: links the later alternatives' bindings
-    /// to the first's where the alias table does not.
+    /// Links each or-pattern's later alternative bindings to the first alternative's binding.
     pub fn or_link(&mut self, pat: u32) {
         let alts = self.kids(pat);
         let mut first = vec![];
@@ -278,44 +267,28 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// An or-pattern's bindings: the alternative that matched (`test_pat` recorded it) binds; none binds when no
-    /// alternative has bindings.
+    /// Binds whichever alternative of an or-pattern matched.
     fn bind_or(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
         self.or_link(pat);
-        {
-            {
-                let alts = self.kids(pat);
-                let Some(&sel) = self.or_sel.get(&pat) else {
-                    // An irrefutable one nothing tested (`let (Ok(y) | Err(y)) = x;`): the first alternative that
-                    // matches binds (the last one without a test).
-                    let end = self.b.new_block();
-                    for (i, &a) in alts.iter().enumerate() {
-                        if i + 1 < alts.len() {
-                            let next = self.b.new_block();
-                            self.test_pat(a, pl, ty, next)?;
-                            self.bind_at(a, pl, ty, origin, path)?;
-                            self.goto(end);
-                            self.b.place(next);
-                        } else {
-                            self.bind_at(a, pl, ty, origin, path)?;
-                        }
-                    }
-                    self.enter(end);
-                    return Ok(());
-                };
-                let end = self.b.new_block();
-                for (i, &a) in alts.iter().enumerate() {
-                    let next = self.b.new_block();
-                    let c = self.konst(TY_I64, i as u64);
-                    self.b.jmp_cmp(OP_JMP_NE, TY_I64, sel, c, next);
-                    self.bind_at(a, pl, ty, origin, path)?;
-                    self.goto(end);
-                    self.b.place(next);
-                }
-                self.enter(end);
-                Ok(())
+        let alts = self.kids(pat);
+        let sel = self.or_sel.get(&pat).copied();
+        let end = self.b.new_block();
+        for (i, &a) in alts.iter().enumerate() {
+            let next = if sel.is_some() || i + 1 < alts.len() { Some(self.b.new_block()) } else { None };
+            if let Some(s) = sel {
+                let c = self.konst(TY_I64, i as u64);
+                self.b.jmp_cmp(OP_JMP_NE, TY_I64, s, c, next.unwrap());
+            } else if let Some(nx) = next {
+                self.test_pat(a, pl, ty, nx)?;
+            }
+            self.bind_at(a, pl, ty, origin, path)?;
+            if let Some(nx) = next {
+                self.goto(end);
+                self.b.place(nx);
             }
         }
+        self.enter(end);
+        Ok(())
     }
 
     /// Binds the field patterns `(pattern, field index, shorthand)` of variant `vi` of the value at `pl`.
@@ -472,17 +445,9 @@ impl Fx<'_, '_, '_> {
     fn bind_var_at(&mut self, node: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &[u32]) -> R<()> {
         let bm = self.binding_mode(node, ty)?;
         if self.guard_bind && bm == 0 {
-            // In a match guard a by-value binding names the matched place (rustc binds it by reference until the guard
-            // succeeds): nothing moves yet, and a failed guard leaves the value where it is.
+            // In a match guard a by-value binding aliases the matched place until the guard succeeds.
             let root = self.binding_root(node);
-            let slot = match self.guard_ptrs.get(&root) {
-                Some(&s) => s,
-                None => {
-                    let s = self.b.slot(TY_PTR);
-                    self.guard_ptrs.insert(root, s);
-                    s
-                }
-            };
+            let slot = *self.guard_ptrs.entry(root).or_insert_with(|| self.b.slot(TY_PTR));
             let a = self.addr(pl);
             self.b.copy(TY_PTR, slot, a);
             self.locals.insert(root, (Pl { b: Base::Ptr(slot), off: 0, meta: None }, ty));
@@ -490,16 +455,7 @@ impl Fx<'_, '_, '_> {
             return Ok(());
         }
         if bm == 1 || bm == 2 {
-            let rt = self.cx.tcx().mk(if bm == 2 { tk::REF_MUT } else { tk::REF }, ty, 0);
-            let a = self.addr(pl);
-            let v = match pl.meta {
-                Some(m) => self.fat_v(a, m),
-                None => crate::expr::V::Sc(a, TY_PTR),
-            };
-            let tl = self.tl(rt)?;
-            let lp = self.binding_local(node, rt)?;
-            self.store_v(lp, v, &tl);
-            return Ok(());
+            return self.bind_ref(node, pl, ty, bm == 2);
         }
         let tl = self.tl(ty)?;
         let lp = self.binding_local(node, ty)?;

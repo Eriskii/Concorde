@@ -77,3 +77,12 @@ pub fn table() -> [u8; 256] {
     }
     t
 }
+
+/// Payload class for a packed node `head` (0 plain, 1 symbol, 2 token), using `ptable`.
+#[inline]
+pub fn class_of(ptable: &[u8; 256], head: u32) -> u8 {
+    match ptable[(head & 0xff) as usize] {
+        3 => of((head & 0xffff) as u16, head >> 16) as u8,
+        c => c,
+    }
+}

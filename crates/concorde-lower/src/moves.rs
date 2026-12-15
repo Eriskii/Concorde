@@ -104,10 +104,16 @@ impl Fx<'_, '_, '_> {
         self.cx.w.kind(d) == concorde_resolve::consts::dk::UNION
     }
 
-    /// Per local, the paths a value expression of the body may move out of (an over-approximation: a flag that is
-    /// never set changes nothing).
     fn scan_moves(&mut self) -> FxMap<u32, Vec<Vec<u32>>> {
         let mut out: FxMap<u32, Vec<Vec<u32>>> = FxMap::default();
+        let push_path = |out: &mut FxMap<u32, Vec<Vec<u32>>>, v: u32, p: Vec<u32>| {
+            if !p.is_empty() {
+                let e = out.entry(v).or_default();
+                if !e.contains(&p) {
+                    e.push(p);
+                }
+            }
+        };
         let n_nodes = self.tb.body.kind.len() as u32;
         for n in 0..n_nodes {
             let kd = self.nk(n);
@@ -115,9 +121,6 @@ impl Fx<'_, '_, '_> {
             if !(kd == k::E_FIELD || kd == k::E_TUPLE_FIELD || is_deref || kd == k::E_CALL) {
                 continue;
             }
-            // Borrowed, projected further, assigned to, or a method receiver taken by reference: not a move of this
-            // place. A receiver without adjustments, or found through boxes, is passed by value (`self.a =
-            // self.a.with(x)` moves `self.a` out, and the assignment then must not drop it again).
             let adjs = self.tb.adj.get(&n);
             if adjs.is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { .. }))) {
                 continue;
@@ -129,9 +132,7 @@ impl Fx<'_, '_, '_> {
                     k::E_REF => continue,
                     k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_ASSIGN | k::E_ASSIGN_OP if first => continue,
                     k::E_METHOD
-                        if first
-                            && adjs
-                                .is_some_and(|a| a.iter().any(|x| !matches!(x, Adj::Deref { overloaded: false }))) =>
+                        if first && adjs.is_some_and(|a| a.iter().any(|x| !matches!(x, Adj::Deref { overloaded: false }))) =>
                     {
                         continue;
                     }
@@ -140,34 +141,24 @@ impl Fx<'_, '_, '_> {
                 }
             }
             if kd == k::E_CALL {
-                // A boxed callable called (`call_once` moves the contents out).
                 let callee = self.kids(n)[0];
                 if let Ok(ct) = self.nty(callee)
                     && self.cx.box_inner(ct).is_some()
                     && let Some((v, mut path)) = self.move_path(callee)
                 {
                     path.push(BOX_STEP);
-                    let e = out.entry(v).or_default();
-                    if !e.contains(&path) {
-                        e.push(path);
-                    }
+                    push_path(&mut out, v, path);
                 }
                 continue;
             }
             let Ok(t) = self.nty(n) else { continue };
-            if !self.cx.needs_drop(t) {
-                continue;
-            }
-            if let Some((v, path)) = self.move_path_adj(n)
-                && !path.is_empty()
+            if self.cx.needs_drop(t)
+                && let Some((v, path)) = self.move_path_adj(n)
             {
-                let e = out.entry(v).or_default();
-                if !e.contains(&path) {
-                    e.push(path);
-                }
+                push_path(&mut out, v, path);
             }
         }
-        // Struct update syntax: the fields a literal takes from a base that is a place of a local (`S { a, ..s }`).
+        // Struct update syntax: fields taken from a local base (`S { a, ..s }`).
         for n in 0..n_nodes {
             if self.nk(n) != k::E_STRUCT || self.fl(n) & k::F_HAS_BASE == 0 {
                 continue;
@@ -177,11 +168,8 @@ impl Fx<'_, '_, '_> {
             let Some((v, prefix)) = self.move_path(b) else { continue };
             let Ok(t) = self.nty(n) else { continue };
             let Kind::Adt(a) = self.cx.kind_of(t) else { continue };
-            if a.variants.len() != 1 {
-                continue;
-            }
-            let def = self.cx.ent(t)[1];
-            let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+            if a.variants.len() != 1 { continue; }
+            let fields = self.cx.f.fields.get(&self.cx.ent(t)[1]).cloned().unwrap_or_default();
             let given: Vec<usize> = kids[1..]
                 .iter()
                 .filter(|&&c| c != b && self.nk(c) == k::E_FIELD_INIT)
@@ -189,35 +177,24 @@ impl Fx<'_, '_, '_> {
                 .collect();
             for fi in 0..fields.len() {
                 let ft = a.variants[0].get(fi).copied().unwrap_or(0);
-                if given.contains(&fi) || ft == 0 || !self.cx.needs_drop(ft) {
-                    continue;
-                }
+                if given.contains(&fi) || ft == 0 || !self.cx.needs_drop(ft) { continue; }
                 let mut p = prefix.clone();
                 p.push(fi as u32);
-                let e = out.entry(v).or_default();
-                if !e.contains(&p) {
-                    e.push(p);
-                }
+                push_path(&mut out, v, p);
             }
         }
-        // Captures by value of parts of a local (2021's disjoint captures: `move || s.a`).
+        // Disjoint value captures (`move || s.a`).
         let tb = self.tb.clone();
         for cl in &tb.closures {
-            for cap in cl.caps.iter().filter(|c| c.kind == concorde_check::capture_place::VALUE && !c.projs.is_empty())
-            {
-                let Ok(pt) = self.mono(cap.place_ty) else { continue };
-                if !self.cx.needs_drop(pt) {
-                    continue;
-                }
-                if let Some(p) = self.cap_path(cap.var, &cap.projs) {
-                    let e = out.entry(self.binding_root(cap.var)).or_default();
-                    if !p.is_empty() && !e.contains(&p) {
-                        e.push(p);
-                    }
+            for cap in cl.caps.iter().filter(|c| c.kind == concorde_check::capture_place::VALUE && !c.projs.is_empty()) {
+                if self.mono(cap.place_ty).is_ok_and(|pt| self.cx.needs_drop(pt))
+                    && let Some(p) = self.cap_path(cap.var, &cap.projs)
+                {
+                    push_path(&mut out, self.binding_root(cap.var), p);
                 }
             }
         }
-        // Pattern bindings by value out of a place of a local (`let (a, _) = t;`, `match x.f { Some(v) => .. }`).
+        // By-value pattern bindings out of a local place.
         for n in 0..n_nodes {
             let kids = self.kids(n);
             let (pats, scr): (Vec<u32>, u32) = match self.nk(n) {
@@ -225,24 +202,17 @@ impl Fx<'_, '_, '_> {
                     (vec![kids[0]], kids[if self.fl(n) & k::F_HAS_TY != 0 { 2 } else { 1 }])
                 }
                 k::E_LET => (vec![kids[0]], kids[1]),
-                k::E_MATCH => {
-                    (kids[1..].iter().filter(|&&a| self.nk(a) == k::ARM).map(|&a| self.kids(a)[0]).collect(), kids[0])
-                }
+                k::E_MATCH => (kids[1..].iter().filter(|&&a| self.nk(a) == k::ARM).map(|&a| self.kids(a)[0]).collect(), kids[0]),
                 _ => continue,
             };
             let Some((v, prefix)) = self.move_path(scr) else { continue };
-            let Ok(t) = self.ety(scr) else { continue };
-            let Ok(vt) = self.nty(v) else { continue };
+            let (Ok(t), Ok(vt)) = (self.ety(scr), self.nty(v)) else { continue };
             for p in pats {
-                let mut path = prefix.clone();
-                let mut found = vec![];
+                let (mut path, mut found) = (prefix.clone(), vec![]);
                 self.scan_pat(p, t, &mut path, &mut found);
                 for mut f in found {
                     f.truncate(self.whole_len(vt, &f));
-                    let e = out.entry(v).or_default();
-                    if !f.is_empty() && !e.contains(&f) {
-                        e.push(f);
-                    }
+                    push_path(&mut out, v, f);
                 }
             }
         }
@@ -445,39 +415,30 @@ impl Fx<'_, '_, '_> {
         self.part_flags.insert(whole, v);
     }
 
-    /// A mutable borrow or raw address of the place expression `n`: if it is a part of a local, the variants a `match`
-    /// forgot under it count as there again (rustc's `MaybeInitializedPlaces` makes every path under a mutably borrowed
-    /// or raw-addressed place maybe-initialized, #90752: `opt.insert(x)` after `match opt { None => .. }`).
+    fn set_part_flags(&mut self, whole: Slot, val: u64, pred: impl Fn(&[u32]) -> bool) {
+        let fs: Vec<Slot> = self
+            .part_flags
+            .get(&whole)
+            .map(|parts| parts.iter().filter(|(q, _)| pred(q)).map(|&(_, f)| f).collect())
+            .unwrap_or_default();
+        for f in fs {
+            self.set_flag(f, val);
+        }
+    }
+
+    /// A mutable borrow or raw address of the place expression `n`: variants forgotten under it count as live again.
     pub fn reinit_variants(&mut self, n: u32) {
         if self.part_flags.is_empty() {
             return;
         }
         let Some((v, path)) = self.move_path(n) else { return };
         let Some(&whole) = self.lflag.get(&v) else { return };
-        let fs: Vec<Slot> = self
-            .part_flags
-            .get(&whole)
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter(|(q, _)| {
-                        q.starts_with(&path) && q.last().is_some_and(|&s| s != BOX_STEP && s & VAR_STEP != 0)
-                    })
-                    .map(|&(_, f)| f)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for f in fs {
-            let z = self.konst(TY_I8, 0);
-            self.b.copy(TY_I8, f, z);
-        }
+        self.set_part_flags(whole, 0, |q| {
+            q.starts_with(&path) && q.last().is_some_and(|&s| s != BOX_STEP && s & VAR_STEP != 0)
+        });
     }
 
-    /// The arm of a `match` on the place at `path` of local `v` (of enum type) that pattern `pat` names a variant of
-    /// is entered: the other variants' paths count as moved out, as rustc's drop elaboration has it (its
-    /// `MaybeInitializedPlaces` forgets them along the switch's edges), so a variant written later behind the local's
-    /// back (through a raw pointer: `issue-90752-raw-ptr-shenanigans`) is not dropped where the paths say it is not
-    /// there. A whole assignment to the local initializes them again.
+    /// Arm of a `match` on enum local `v` at `path`: other variants' paths count as moved out (`MaybeInitializedPlaces`).
     pub fn forget_variants(&mut self, v: u32, path: &[u32], pat: u32, ty: u32) {
         let mut p = pat;
         while self.nk(p) == k::PAT_PAREN {
@@ -493,27 +454,13 @@ impl Fx<'_, '_, '_> {
         }
         let vi = self.cx.variant_of_def(def) as u32;
         let Some(&whole) = self.lflag.get(&v) else { return };
-        let fs: Vec<Slot> = self
-            .part_flags
-            .get(&whole)
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter(|(q, _)| {
-                        q.len() == path.len() + 1
-                            && q.starts_with(path)
-                            && q[path.len()] & VAR_STEP != 0
-                            && q[path.len()] != BOX_STEP
-                            && q[path.len()] != VAR_STEP | vi
-                    })
-                    .map(|&(_, f)| f)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for f in fs {
-            let one = self.konst(TY_I8, 1);
-            self.b.copy(TY_I8, f, one);
-        }
+        self.set_part_flags(whole, 1, |q| {
+            q.len() == path.len() + 1
+                && q.starts_with(path)
+                && q[path.len()] & VAR_STEP != 0
+                && q[path.len()] != BOX_STEP
+                && q[path.len()] != VAR_STEP | vi
+        });
     }
 
     /// The flag of part `path` of the temporary with drop flag `whole` (made on first use: a temporary is matched
@@ -534,36 +481,20 @@ impl Fx<'_, '_, '_> {
         self.part_flags.get(&whole)?.iter().find(|(p, _)| p == path).map(|&(_, f)| f)
     }
 
-    /// A value was moved out of the place expression `n` names: a part of a local sets the part's flag. Returns
-    /// whether it did (otherwise the caller treats it as a move of the whole local or of a temporary).
     pub fn note_part_move(&mut self, n: u32) -> bool {
         let Some((v, path)) = self.move_path_adj(n) else { return false };
-        if path.is_empty() {
-            return false;
-        }
-        match self.part_flag(v, &path) {
-            Some(f) => {
-                let one = self.konst(TY_I8, 1);
-                self.b.copy(TY_I8, f, one);
-                true
-            }
-            None => false,
-        }
+        if path.is_empty() { return false; }
+        let Some(f) = self.part_flag(v, &path) else { return false };
+        self.set_flag(f, 1);
+        true
     }
 
-    /// The contents of the box that expression `n` (at place `bp`) names were moved out (a `call_once` through it):
-    /// the box is freed without dropping them.
     pub fn note_box_contents_moved(&mut self, n: u32, bp: Pl) {
         match self.move_path(n) {
             Some((v, mut path)) => {
                 path.push(BOX_STEP);
                 match self.part_flag(v, &path) {
-                    Some(f) => {
-                        let one = self.konst(TY_I8, 1);
-                        self.b.copy(TY_I8, f, one);
-                    }
-                    // Not a part the scan saw: the box is not dropped at all (it leaks, its contents are not dropped
-                    // twice).
+                    Some(f) => self.set_flag(f, 1),
                     None => self.note_move(n),
                 }
             }
@@ -571,18 +502,9 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Clears the part flags of the local with drop flag `whole` whose paths start with `prefix` (the parts are
-    /// initialized again).
+    /// Clears the part flags of the local with drop flag `whole` whose paths start with `prefix`.
     pub fn clear_parts(&mut self, whole: Slot, prefix: &[u32]) {
-        let fs: Vec<Slot> = self
-            .part_flags
-            .get(&whole)
-            .map(|v| v.iter().filter(|(p, _)| p.starts_with(prefix)).map(|&(_, f)| f).collect())
-            .unwrap_or_default();
-        for f in fs {
-            let z = self.konst(TY_I8, 0);
-            self.b.copy(TY_I8, f, z);
-        }
+        self.set_part_flags(whole, 0, |p| p.starts_with(prefix));
     }
 
     /// Drops the value at `pl` of type `t` (path `prefix` of a local whose part flags are `parts`), leaving out the
@@ -714,10 +636,7 @@ impl Fx<'_, '_, '_> {
                         let c = self.b.cmp_new(OP_ICMP_EQ, TY_I8, moved, z);
                         self.b.copy(TY_I8, flag, c);
                     }
-                    None => {
-                        let one = self.konst(TY_I8, 1);
-                        self.b.copy(TY_I8, flag, one);
-                    }
+                    None => self.set_flag(flag, 1),
                 }
                 let d = path.len();
                 let deeper: Vec<(Vec<u32>, Slot)> = parts
@@ -735,8 +654,7 @@ impl Fx<'_, '_, '_> {
         }
         for (j, (p, t, mut path)) in seq.into_iter().enumerate() {
             if let Some(e) = ladder[j] {
-                let z = self.konst(TY_I8, 0);
-                self.b.copy(TY_I8, e.flag, z);
+                self.set_flag(e.flag, 0);
                 self.temps.retain(|x| x.seq != e.seq);
             }
             self.drop_parts(p, t, &mut path, parts)?;

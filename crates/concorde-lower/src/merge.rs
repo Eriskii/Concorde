@@ -269,27 +269,18 @@ fn merge_inner<T: Send>(
     }
     let n_funcs = base.funcs + slots.len() + locals.len();
     if o as usize > out.ops.len() || n_funcs > out.func_first_op.len() || b as usize > out.block_first_op.len() {
-        let Some(ctx) = ctx else {
-            return Err("merged module capacity exceeded".into());
-        };
-        if o as usize > out.ops.len() {
-            let cap = (o as usize + (1 << 16)).next_power_of_two();
-            let mut buf = ctx.alloc_buffer::<Op>(cap)?;
-            buf.as_mut_slice()[..out.n_ops].copy_from_slice(&out.ops.as_slice()[..out.n_ops]);
-            out.ops = buf;
+        let Some(ctx) = ctx else { return Err("merged module capacity exceeded".into()) };
+        fn grow<T: Copy>(ctx: &concorde_gpu::MetalContext, buf: &mut concorde_gpu::GpuBuffer<T>, used: usize, need: usize, pad: usize) -> Result<(), String> {
+            if need > buf.len() {
+                let mut next = ctx.alloc_buffer::<T>((need + pad).next_power_of_two())?;
+                next.as_mut_slice()[..used].copy_from_slice(&buf.as_slice()[..used]);
+                *buf = next;
+            }
+            Ok(())
         }
-        if n_funcs > out.func_first_op.len() {
-            let cap = (n_funcs + (1 << 12)).next_power_of_two();
-            let mut buf = ctx.alloc_buffer::<u32>(cap)?;
-            buf.as_mut_slice()[..out.n_funcs].copy_from_slice(&out.func_first_op.as_slice()[..out.n_funcs]);
-            out.func_first_op = buf;
-        }
-        if b as usize > out.block_first_op.len() {
-            let cap = (b as usize + (1 << 14)).next_power_of_two();
-            let mut buf = ctx.alloc_buffer::<u32>(cap)?;
-            buf.as_mut_slice()[..out.n_blocks].copy_from_slice(&out.block_first_op.as_slice()[..out.n_blocks]);
-            out.block_first_op = buf;
-        }
+        grow(ctx, &mut out.ops, out.n_ops, o as usize, 1 << 16)?;
+        grow(ctx, &mut out.func_first_op, out.n_funcs, n_funcs, 1 << 12)?;
+        grow(ctx, &mut out.block_first_op, out.n_blocks, b as usize, 1 << 14)?;
     }
     let root_id = |i: u32| order.roots.get(i as usize).filter(|&&p| p != u32::MAX).map(|&p| slot_mf[p as usize]);
     let claim_id = |g: u32| order.claims.get(g as usize).map(|&p| slot_mf[order.n_roots + p as usize]);
@@ -330,10 +321,8 @@ fn merge_inner<T: Send>(
             f(&names)
         })
     });
-    // GPU fast-path: lay out data, commit one Rule-0 bounded Metal command buffer rewriting all shards' ops, blocks,
-    // and function starts directly into `out`, overlapping `beside` (`refs::replay` + `Namer`) from the start.
-    if let Some(gpu_ctx) = ctx.filter(|_| use_gpu) {
-        let span = concorde_cpu::trace::span("merge: data and ops (gpu)");
+    let (statics, misses, ext_calls, measured, aside) = if let Some(gpu_ctx) = ctx.filter(|_| use_gpu) {
+        let _span = concorde_cpu::trace::span("merge: data and ops (gpu)");
         let (gpu_res, aside) = std::thread::scope(|sc| {
             let shifts_ref = &shifts;
             let aside = sc.spawn(move || beside(shifts_ref, n_funcs));
@@ -341,14 +330,8 @@ fn merge_inner<T: Send>(
                 let (laid, statics) = {
                     let _s = concorde_cpu::trace::span("merge: data layout");
                     crate::merge_data::layout(
-                        &mut out.data,
-                        &mut out.relocs,
-                        &mut out.data_items,
-                        &mut out.vtable_method_relocs,
-                        &base,
-                        shards,
-                        &shifts,
-                        ro,
+                        &mut out.data, &mut out.relocs, &mut out.data_items, &mut out.vtable_method_relocs,
+                        &base, shards, &shifts, ro,
                     )?
                 };
                 let pending = {
@@ -363,119 +346,55 @@ fn merge_inner<T: Send>(
                     if !overflow {
                         return Ok((statics, misses, ext_calls, None));
                     }
-                    let (misses, ext_calls, measured) =
-                        cpu_copy_and_point(out, &base, shards, &place, &seq, &shifts, &imports, &laid, o, n_placed);
-                    return Ok((statics, misses, ext_calls, Some(measured)));
                 }
                 let (misses, ext_calls, measured) =
-                    cpu_copy_and_point(out, &base, shards, &place, &seq, &shifts, &imports, &laid, o, n_placed);
+                    cpu_copy_and_point(out, &base, shards, &place, &seq, &shifts, &imports, o, n_placed, || Some(&laid[..]), || {});
                 Ok((statics, misses, ext_calls, Some(measured)))
             })();
             (res, aside.join())
         });
-        drop(span);
-        let aside = aside.map_err(|_| "lowering shards: the work beside the merge panicked".to_string())?;
         let (statics, misses, ext_calls, measured) = gpu_res?;
-        if misses > 0 {
-            return Err(format!("lowering shards: {misses} data addresses in no data item"));
-        }
-        out.n_ops = o as usize;
-        out.n_funcs = n_funcs;
-        out.n_blocks = b as usize;
-        out.measured = measured.map(Box::new);
-        out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
-        return Ok((Merged { shifts, slot_mf, statics, missing, ext_calls }, aside));
-    }
-
-    // CPU twin: ops are copied on the warm shard worker pool while this thread lays out the data; then each worker
-    // points its functions' data addresses at the merged data.
-    let span = concorde_cpu::trace::span("merge: data and ops");
-    // What the copy threads measure for the back end (`Measured`): every op they write and every function they place.
-    let lo = out.n_ops as u32;
-    // Every placed function is written by exactly one copy thread: the list is reserved here and gets its length once
-    // every thread is done.
-    let mut measured = Measured { lo, hi: o, funcs: Vec::with_capacity(n_placed as usize), refs: vec![] };
-    let stencils = StencilCheck::new();
-    let cols = Cols {
-        ops: out.ops.as_mut_slice().as_mut_ptr(),
-        funcs: out.func_first_op.as_mut_slice().as_mut_ptr(),
-        blocks: out.block_first_op.as_mut_slice().as_mut_ptr(),
-        measured: measured.funcs.as_mut_ptr(),
-    };
-    let srcs: Vec<(Src, &[u32])> = shards
-        .iter()
-        .map(|sh| {
-            let m = &sh.m;
-            ((&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]), &m.func_first_op.as_slice()[..m.n_funcs])
-        })
-        .collect();
-    let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
-    let (data, relocs, items, vtable_method_relocs) =
-        (&mut out.data, &mut out.relocs, &mut out.data_items, &mut out.vtable_method_relocs);
-    let (statics, misses, ext_calls, aside) = std::thread::scope(|sc| {
-        let shifts = &shifts;
-        let aside = sc.spawn(move || beside(shifts, n_funcs));
-        // (The shards' functions, not their modules: Metal buffers are not shared with other threads.)
-        let fns: Vec<&[FnRec]> = shards.iter().map(|sh| &sh.funcs[..]).collect();
-        let results: Vec<std::sync::Mutex<Option<(usize, Vec<u32>, Vec<u32>)>>> =
-            (0..fns.len()).map(|_| std::sync::Mutex::new(None)).collect();
-        let copy_body = |s: usize| {
-            let span = concorde_cpu::trace::span("merge: copy ops");
-            let ctx = CopyCx {
-                base: &base,
-                funcs: fns[s],
-                pl: &place[s],
-                sf: &shifts[s],
-                imports: &imports[s],
-                src: &srcs[s].0,
-                ffo: srcs[s].1,
-                stencils: &stencils,
-                seq: &seq[s][..],
-                shard: s as u32,
-            };
-            let mut c = copy_ops(cols, &ctx);
-            drop(span);
-            let span = concorde_cpu::trace::span("merge: wait for the data layout");
-            let laid = maps.wait();
-            drop(span);
-            let _span = concorde_cpu::trace::span("merge: point data");
-            let misses = match laid {
-                Some(maps) => point_data(cols, &base, &maps[s], &c.addrs, &c.addr_refs, &mut c.refs),
-                None => 0,
-            };
-            *results[s].lock().unwrap_or_else(|e| e.into_inner()) = Some((misses, c.exts, c.refs));
-        };
-        let mut statics: Result<FxMap<u32, u32>, String> = Ok(FxMap::default());
-        crate::shards::run_workers(fns.len(), &copy_body, || {
-            // (A panic here must still release the copy workers, which wait for the maps.)
-            let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _span = concorde_cpu::trace::span("merge: data layout");
-                crate::merge_data::layout(data, relocs, items, vtable_method_relocs, &base, shards, shifts, ro)
-            }))
-            .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
-            let (laid, st) = match laid {
-                Ok((m, st)) => (Some(m), Ok(st)),
-                Err(e) => (None, Err(e)),
-            };
-            statics = st;
-            let _ = maps.set(laid);
+        (statics, misses, ext_calls, measured, aside)
+    } else {
+        // CPU twin: copy ops on warm workers while laying out data, then point data addresses.
+        let _span = concorde_cpu::trace::span("merge: data and ops");
+        let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
+        let (data, relocs, items, vtable_method_relocs) =
+            (&mut out.data, &mut out.relocs, &mut out.data_items, &mut out.vtable_method_relocs);
+        let (out_ops, out_ffo, out_bfo, lo) = (
+            out.ops.as_mut_slice().as_mut_ptr(),
+            out.func_first_op.as_mut_slice().as_mut_ptr(),
+            out.block_first_op.as_mut_slice().as_mut_ptr(),
+            out.n_ops as u32,
+        );
+        let (statics, misses, ext_calls, measured, aside) = std::thread::scope(|sc| {
+            let shifts_ref = &shifts;
+            let aside = sc.spawn(move || beside(shifts_ref, n_funcs));
+            let mut statics: Result<FxMap<u32, u32>, String> = Ok(FxMap::default());
+            let (misses, ext_calls, measured) = cpu_copy_raw(
+                (out_ops, out_ffo, out_bfo), lo, o, n_placed, &base, shards, &place, &seq, shifts_ref, &imports,
+                || {
+                    let _s = concorde_cpu::trace::span("merge: wait for the data layout");
+                    maps.wait().as_deref()
+                },
+                || {
+                    let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _s = concorde_cpu::trace::span("merge: data layout");
+                        crate::merge_data::layout(data, relocs, items, vtable_method_relocs, &base, shards, shifts_ref, ro)
+                    }))
+                    .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
+                    let (laid, st) = match laid {
+                        Ok((m, st)) => (Some(m), Ok(st)),
+                        Err(e) => (None, Err(e)),
+                    };
+                    statics = st;
+                    let _ = maps.set(laid);
+                },
+            );
+            (statics, misses, ext_calls, measured, aside.join())
         });
-        let (mut misses, mut exts) = (0, vec![]);
-        for r in results {
-            match r.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                Some((n, e, r)) => {
-                    misses += n;
-                    exts.extend(e);
-                    measured.refs.push(r);
-                }
-                None => misses += 1,
-            }
-        }
-        exts.sort_unstable();
-        (statics, misses, exts, aside.join())
-    });
-    drop(span);
-    let statics = statics?;
+        (statics?, misses, ext_calls, Some(measured), aside)
+    };
     let aside = aside.map_err(|_| "lowering shards: the work beside the merge panicked".to_string())?;
     if misses > 0 {
         return Err(format!("lowering shards: {misses} data addresses in no data item"));
@@ -483,18 +402,13 @@ fn merge_inner<T: Send>(
     out.n_ops = o as usize;
     out.n_funcs = n_funcs;
     out.n_blocks = b as usize;
-    // SAFETY: every copy thread finished without a panic (`misses` counts one), and together they wrote every placed
-    // function (see `measured` above).
-    unsafe { measured.funcs.set_len(n_placed as usize) };
-    out.measured = Some(Box::new(measured));
+    out.measured = measured.map(Box::new);
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
     Ok((Merged { shifts, slot_mf, statics, missing, ext_calls }, aside))
 }
 
-/// CPU twin fallback when `merge_data::layout` already produced `laid` (used if the GPU merge exceeds its Rule-0
-/// budget or overflows `ext_calls`).
 #[allow(clippy::too_many_arguments)]
-fn cpu_copy_and_point(
+fn cpu_copy_and_point<'a>(
     out: &mut ModuleBuf,
     base: &Base,
     shards: &[Appendix],
@@ -502,50 +416,64 @@ fn cpu_copy_and_point(
     seq: &[Vec<u32>],
     shifts: &[Shift],
     imports: &[Vec<u32>],
-    laid: &[Maps],
     hi_op: u32,
     n_placed: u32,
+    get_laid: impl Fn() -> Option<&'a [Maps]> + Sync,
+    on_wait: impl FnOnce(),
 ) -> (usize, Vec<u32>, Measured) {
-    let lo = out.n_ops as u32;
+    let ptrs = (
+        out.ops.as_mut_slice().as_mut_ptr(),
+        out.func_first_op.as_mut_slice().as_mut_ptr(),
+        out.block_first_op.as_mut_slice().as_mut_ptr(),
+    );
+    cpu_copy_raw(ptrs, out.n_ops as u32, hi_op, n_placed, base, shards, place, seq, shifts, imports, get_laid, on_wait)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_copy_raw<'a>(
+    (ops, funcs, blocks): (*mut Op, *mut u32, *mut u32),
+    lo: u32,
+    hi_op: u32,
+    n_placed: u32,
+    base: &Base,
+    shards: &[Appendix],
+    place: &[Vec<Place>],
+    seq: &[Vec<u32>],
+    shifts: &[Shift],
+    imports: &[Vec<u32>],
+    get_laid: impl Fn() -> Option<&'a [Maps]> + Sync,
+    on_wait: impl FnOnce(),
+) -> (usize, Vec<u32>, Measured) {
     let mut measured = Measured { lo, hi: hi_op, funcs: Vec::with_capacity(n_placed as usize), refs: vec![] };
     let stencils = StencilCheck::new();
-    let cols = Cols {
-        ops: out.ops.as_mut_slice().as_mut_ptr(),
-        funcs: out.func_first_op.as_mut_slice().as_mut_ptr(),
-        blocks: out.block_first_op.as_mut_slice().as_mut_ptr(),
-        measured: measured.funcs.as_mut_ptr(),
-    };
+    let cols = Cols { ops, funcs, blocks, measured: measured.funcs.as_mut_ptr() };
     let srcs: Vec<(Src, &[u32])> = shards
         .iter()
         .map(|sh| {
             let m = &sh.m;
-            (
-                (&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]),
-                &m.func_first_op.as_slice()[..m.n_funcs],
-            )
+            ((&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]), &m.func_first_op.as_slice()[..m.n_funcs])
         })
         .collect();
     let fns: Vec<&[FnRec]> = shards.iter().map(|sh| &sh.funcs[..]).collect();
     let results: Vec<std::sync::Mutex<Option<(usize, Vec<u32>, Vec<u32>)>>> =
         (0..fns.len()).map(|_| std::sync::Mutex::new(None)).collect();
     let body = |s: usize| {
+        let sp = concorde_cpu::trace::span("merge: copy ops");
         let ctx = CopyCx {
-            base,
-            funcs: fns[s],
-            pl: &place[s],
-            sf: &shifts[s],
-            imports: &imports[s],
-            src: &srcs[s].0,
-            ffo: srcs[s].1,
-            stencils: &stencils,
-            seq: &seq[s][..],
-            shard: s as u32,
+            base, funcs: fns[s], pl: &place[s], sf: &shifts[s], imports: &imports[s],
+            src: &srcs[s].0, ffo: srcs[s].1, stencils: &stencils, seq: &seq[s][..], shard: s as u32,
         };
         let mut c = copy_ops(cols, &ctx);
-        let misses = point_data(cols, base, &laid[s], &c.addrs, &c.addr_refs, &mut c.refs);
+        drop(sp);
+        let laid = get_laid();
+        let _sp = concorde_cpu::trace::span("merge: point data");
+        let misses = match laid {
+            Some(maps) => point_data(cols, base, &maps[s], &c.addrs, &c.addr_refs, &mut c.refs),
+            None => 0,
+        };
         *results[s].lock().unwrap_or_else(|e| e.into_inner()) = Some((misses, c.exts, c.refs));
     };
-    crate::shards::run_workers(fns.len(), &body, || {});
+    crate::shards::run_workers(fns.len(), &body, on_wait);
     let (mut misses, mut exts) = (0, vec![]);
     for r in results {
         match r.into_inner().unwrap_or_else(|e| e.into_inner()) {

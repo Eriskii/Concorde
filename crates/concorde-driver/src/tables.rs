@@ -4,7 +4,7 @@
 use crate::pipeline::{Cfg, Side};
 use crate::score::Score;
 use concorde_check::prep::{
-    BlockUses, BodySrc, Early, Flat, Picked, Tables, WorldRefs, prepare_flat_ahead, prepare_world_tables_beside,
+    BodySrc, Early, Flat, Picked, Tables, WorldRefs, prepare_flat_ahead, prepare_world_tables_beside,
 };
 use concorde_cpu::trace;
 use concorde_ty::dump::Dump;
@@ -26,15 +26,12 @@ impl<'a> PrepRo<'a> {
 unsafe impl Send for PrepRo<'_> {}
 
 /// What `tables_and_sources` gives back.
-pub(crate) type Fetched =
-    (Tables, BodySrc, Option<(Flat, bool)>, Option<concorde_resolve::bodies::BodyRes>, Option<BlockUses>);
+pub(crate) type Fetched = (Tables, BodySrc, Option<Flat>, Option<concorde_resolve::bodies::BodyRes>);
 
 /// What the driver picks of the tables: per crate whether the program links it, and the defs with a body.
 pub(crate) type Pick = (Vec<bool>, Vec<u32>);
 
-/// The tables (`concorde_check::prep`), the body sources, the bodies flattened and taken beside `world.body_paths()`
-/// and the tables when `ahead` is true (records applied right after in `back.rs`), and every body's paths fetched on
-/// this thread (for `World::bodies`).
+/// Builds solver tables alongside `BodySrc`, `prepare_flat_ahead`, and `world.body_paths()`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn tables_and_sources(
     cfg: &Cfg,
@@ -45,25 +42,20 @@ pub(crate) fn tables_and_sources(
     early: &Early<Pick>,
     pick: impl FnOnce(&concorde_check::facts::Facts, &SWorld) -> Pick + Send,
     side: Side,
-    ahead: bool,
 ) -> Result<Fetched, String> {
-    let (pre, items) = side;
-    if let Some(pre) = &pre {
-        sc.notes.push(format!(
-            "flattened {} bodies ahead, beside the front's last stages: {:.1} ms",
-            pre.len(),
-            pre.ms
-        ));
+    let (mut pre, items) = side;
+    if let Some(p) = &pre {
+        sc.notes.push(format!("flattened {} bodies ahead, beside the front's last stages: {:.1} ms", p.len(), p.ms));
     }
-    let (mut pre, mut items) = (pre, Some(items));
+    let mut items = Some(items);
     let mut made_src = None;
-    let picked: Picked<(Vec<bool>, Vec<u32>)> = std::sync::OnceLock::new();
+    let picked: Picked<Pick> = std::sync::OnceLock::new();
     let mut flat_ahead = None;
     let fetch = || {
         let s = trace::span("tables: BodySrc (beside the tables)");
         let mut made = BodySrc::with_items(world, items.take());
         drop(s);
-        let bodies = if ahead && let Ok(src) = made.as_mut() {
+        let bodies = if let Ok(src) = made.as_mut() {
             src.pre = pre.take();
             let ro = PrepRo(world, &*src);
             let picked_r = &picked;
@@ -83,24 +75,17 @@ pub(crate) fn tables_and_sources(
                     prepare_flat_ahead(&w.ex, &refs, src_r, info, defs, threads, None)
                 });
                 let bodies = world.body_paths();
-                let flat_res = h.join().expect("prepare_flat_ahead thread");
-                (bodies, flat_res)
+                (bodies, h.join().expect("prepare_flat_ahead thread"))
             });
-            flat_ahead = flat_res.map(|(f, _)| (f, false));
+            flat_ahead = flat_res.map(|(f, _)| f);
             bodies
         } else {
-            if let Ok(src) = made.as_mut() {
-                src.pre = pre.take();
-            }
             world.body_paths()
         };
         made_src = Some(made);
         bodies
     };
-    let picked_ref = ahead.then_some(&picked);
     let (tables, bodies) =
-        prepare_world_tables_beside(world, dump, strips, cfg.threads, fetch, early, picked_ref, pick);
-    let bodies = bodies?;
-    let src = made_src.expect("the tables' fetch ran")?;
-    Ok((tables, src, flat_ahead, bodies, None))
+        prepare_world_tables_beside(world, dump, strips, cfg.threads, fetch, early, Some(&picked), pick);
+    Ok((tables, made_src.expect("the tables' fetch ran")?, flat_ahead, bodies?))
 }

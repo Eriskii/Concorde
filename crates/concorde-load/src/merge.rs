@@ -10,11 +10,12 @@ use crate::parser::Parsed;
 use crate::payload;
 use crate::symbols::{NEW, SymTab};
 use crate::toks::NONE;
+use concorde_cpu::Barrier;
 use concorde_lex::cpu::{CpuLexOutput, Pool};
 use concorde_lex::sym::FIRST_DYNAMIC;
 use concorde_lex::token::NO_SYM;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub struct MergeIn<'a> {
     pub lex: &'a CpuLexOutput,
@@ -71,47 +72,14 @@ pub fn par(r: &dyn Runner, threads: usize, f: &(dyn Fn(usize) + Sync)) {
     if threads <= 1 { f(0) } else { r.run(f) }
 }
 
-/// A spin barrier among the threads of one `run`.
-pub struct SpinBarrier {
-    n: usize,
-    count: AtomicUsize,
-    generation: AtomicUsize,
-}
-
-impl SpinBarrier {
-    pub fn new(n: usize) -> Self {
-        Self { n, count: AtomicUsize::new(0), generation: AtomicUsize::new(0) }
-    }
-
-    pub fn wait(&self) {
-        if self.n <= 1 {
-            return;
-        }
-        let g = self.generation.load(Acquire);
-        if self.count.fetch_add(1, AcqRel) + 1 == self.n {
-            self.count.store(0, Relaxed);
-            self.generation.fetch_add(1, Release);
-            return;
-        }
-        let mut spins = 0u32;
-        while self.generation.load(Acquire) == g {
-            spins += 1;
-            if spins < 1 << 12 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-}
-
 /// Phase A and B of the symbol merge (call between barriers): look up the level's symbols in the global table,
 /// number the new ones and insert them. `new_counts` has one slot per thread; `map` has one slot per local symbol.
 #[allow(clippy::too_many_arguments)]
 fn symbols(
     id: usize,
     threads: usize,
-    barrier: &SpinBarrier,
+    barrier: &Barrier,
+    abort: &AtomicBool,
     inp: &MergeIn,
     syms: &SymTab,
     map: &SymMap,
@@ -136,7 +104,7 @@ fn symbols(
         new += (g == NEW) as u32;
     }
     new_counts[id].store(new, Relaxed);
-    barrier.wait();
+    barrier.wait(abort);
     let mut next = syms.count() as u32 + (0..id).map(|i| new_counts[i].load(Relaxed)).sum::<u32>();
     for (s, hash) in hashes.iter().enumerate().take(b).skip(a) {
         let l = FIRST_DYNAMIC as usize + s;
@@ -176,15 +144,16 @@ pub fn merge(run: &dyn Runner, cols: &Columns, syms: &SymTab, inp: &MergeIn) -> 
     }
     syms.reserve_more(n_dyn)?;
     let threads = if n_tok < SMALL_TOKENS { 1 } else { run.threads() };
-    let barrier = SpinBarrier::new(threads);
+    let barrier = Barrier::new(threads);
+    let abort = AtomicBool::new(false);
     let map = SymMap((0..n_syms).map(|_| AtomicU32::new(0)).collect());
     let hashes: Vec<AtomicU64> = (0..n_dyn).map(|_| AtomicU64::new(0)).collect();
     let new_counts: Vec<AtomicU32> = (0..threads).map(|_| AtomicU32::new(0)).collect();
     let ptable = payload::table();
     let (lx, ps) = (inp.lex, inp.parsed);
     par(run, threads, &|id| {
-        symbols(id, threads, &barrier, inp, syms, &map, &hashes, &new_counts);
-        barrier.wait();
+        symbols(id, threads, &barrier, &abort, inp, syms, &map, &hashes, &new_counts);
+        barrier.wait(&abort);
         // Tokens.
         let (a, b) = span(id, threads, n_tok);
         let (dk, df, dl, dh, da, dc, dm) = (
@@ -250,12 +219,7 @@ fn copy_arena(
         let ydst = out(&cols.payload).slice_mut(o + a, o + b);
         for (i, d) in ydst.iter_mut().enumerate() {
             let (head, v) = (ps.head()[a + i], ps.payload()[a + i]);
-            let class = match ptable[(head & 0xff) as usize] {
-                3 => payload::of((head & 0xffff) as u16, head >> 16) as u8,
-                c => c,
-            };
-            // `payload::of` numbers Plain, Sym, Tok as 0, 1, 2 like the table.
-            *d = match class {
+            *d = match payload::class_of(ptable, head) {
                 1 if v != NONE => map.get(v),
                 2 if v != NONE => v + tb,
                 _ => v,

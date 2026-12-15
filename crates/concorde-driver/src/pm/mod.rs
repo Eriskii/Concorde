@@ -1,20 +1,8 @@
-//! Proc macros in a program's build (docs/ARCHITECTURE.md, "Proc macros"). A build whose library graph holds
-//! proc-macro crates (manifests of `--crate-type proc-macro`) builds the *macro host* from source: the std graph,
-//! `proc_macro`, the proc-macro crates with their own libraries, and a generated root (`host.rs`) whose `main` serves
-//! the macros (the server, `pm/server.rs`, compiled into it). The host is built on a thread of its own and started; as
-//! soon as its build has listed the macros the program's build starts beside it, each proc-macro crate a stub crate
-//! naming its macros (`stub_N.rs`), so the expander finds them and sends their invocations to the host (`host.rs`
-//! here), which they wait for. A host's own build is built the same way when its crates use proc macros themselves (a
-//! proc-macro crate that derives with another, or uses a library that does): those get a host of their own.
+//! Proc-macro host orchestration (`docs/ARCHITECTURE.md`, "Proc macros"): builds and runs one or more host processes
+//! (`hosts.rs`) from source (`pm/server.rs` + proc-macro crates) and replaces proc-macro crates in the target graph
+//! with stubs (`stub_N.rs`).
 //!
-//! The host runs as several processes of its executable (`hosts.rs`): a round's proc-macro invocations are dealt to
-//! them and run side by side, and their outputs applied in invocation order (`concorde-expand` `procmacro/turn.rs`).
-//!
-//! Environment: `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a request may take, default 120), `CONCORDE_PM_HOSTS` (the
-//! most host processes a round runs on, default `cpu_threads.clamp(1, 16)`; `1` for macros that keep state between
-//! invocations), and as dev aids `CONCORDE_PM_LOG` (each invocation, its input, time, host and requests; each turn;
-//! the host's bridge calls and its server's time per method), `CONCORDE_PM_TIMINGS` (the host build's scoreboard), and
-//! `CONCORDE_PM_KEEP` (keep the scratch directory: host sources and executable, stub roots).
+//! Env: `CONCORDE_PROC_MACRO_TIMEOUT`, `CONCORDE_PM_HOSTS`, `CONCORDE_PM_LOG`, `CONCORDE_PM_TIMINGS`, `CONCORDE_PM_KEEP`.
 
 pub mod host;
 pub mod hosts;
@@ -41,8 +29,21 @@ const SERVER: &[(&str, &str)] = &[
     ("server/wire.rs", include_str!("../../pm/server/wire.rs")),
 ];
 
+fn clear_stub_manifest(m: &mut Manifest, stub: PathBuf) {
+    m.root = stub;
+    m.externs.clear();
+    m.search.clear();
+    m.link.clear();
+    m.framework_search.clear();
+    m.frameworks.clear();
+}
+
 pub fn is_pm(m: &Manifest) -> bool {
     m.crate_type == "proc-macro"
+}
+
+fn decl_sigs(decls: &[(u32, PmDecl)]) -> Vec<(u32, u8, String)> {
+    decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect()
 }
 
 /// A directory of the build's own (host sources, host executable, stub roots), removed with it.
@@ -387,9 +388,8 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
                 }
             };
             let r = r.and_then(|_| hosts::Hosts::start(&exe, &env, crate_envs)).and_then(|h| {
-                let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
                 match sh.listed.get() {
-                    Some(l) if *l != has => Err("the proc-macro host lists other macros than its build".into()),
+                    Some(l) if *l != decl_sigs(h.decls()) => Err("the proc-macro host lists other macros than its build".into()),
                     _ => Ok(h),
                 }
             });
@@ -414,7 +414,7 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
         }
     };
     let list_ms = t.elapsed().as_secs_f64() * 1e3;
-    let _ = shared.listed.set(listed.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect());
+    let _ = shared.listed.set(decl_sigs(&listed));
     let mut by_crate: Vec<Vec<PmDecl>> = vec![vec![]; pms.len()];
     for (k, d) in listed {
         if let Some(v) = by_crate.get_mut(k as usize) {
@@ -430,33 +430,20 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             // compiles (`graph.deps`, e.g. `bevy_render_macros -> bevy_extract_macros`). Keep the real crate at `i`
             // for `graph.user` / `pm_host_crates` and add a dedicated stub crate `s` for all `graph.deps` edges.
             let mut m = graph.libs[i].clone();
-            m.root = stub;
-            m.externs.clear();
-            m.search.clear();
-            m.link.clear();
-            m.framework_search.clear();
-            m.frameworks.clear();
+            clear_stub_manifest(&mut m, stub);
             m.metadata.push("__concorde_pm_stub".into());
             let s = graph.libs.len();
             graph.libs.push(m);
             graph.deps.push(vec![]);
             graph.paths.push(graph.paths[i].clone());
-            for deps in &mut graph.deps {
-                for (_, dep) in deps {
-                    if *dep == i {
-                        *dep = s;
-                    }
+            for (_, dep) in graph.deps.iter_mut().flatten() {
+                if *dep == i {
+                    *dep = s;
                 }
             }
             stub_idx.push(s);
         } else {
-            let m = &mut graph.libs[i];
-            m.root = stub;
-            m.externs.clear();
-            m.search.clear();
-            m.link.clear();
-            m.framework_search.clear();
-            m.frameworks.clear();
+            clear_stub_manifest(&mut graph.libs[i], stub);
             graph.deps[i].clear();
             stub_idx.push(i);
         }
@@ -599,63 +586,41 @@ mod tests {
         use super::tokens::{ALONE, BRACE, BRACKET, JOINT, JOINT_HIDDEN, PAREN, Sp, Tok, Tree, lit};
 
         assert!(SERVER.iter().any(|(path, _)| *path == "server/lex.rs"));
+        assert!(lex::is_ascii_ident("foo_1"));
+        assert!(!lex::is_ascii_ident("") && !lex::is_ascii_ident("1a") && !lex::is_ascii_ident("a-b"));
 
         // 1. Literal::from_str fast path: unambiguous ASCII literals.
-        assert_eq!(lex::lex_literal("0"), Some((lit::INTEGER, 0, "0", None)));
-        assert_eq!(lex::lex_literal(" -42 "), Some((lit::INTEGER, 0, "-42", None)));
-        assert_eq!(lex::lex_literal("1_000_u64"), Some((lit::INTEGER, 0, "1_000_", Some("u64"))));
-        assert_eq!(lex::lex_literal("0xff"), Some((lit::INTEGER, 0, "0xff", None)));
-        assert_eq!(lex::lex_literal("0xff_u32"), Some((lit::INTEGER, 0, "0xff_", Some("u32"))));
-        assert_eq!(lex::lex_literal("0b1010_u8"), Some((lit::INTEGER, 0, "0b1010_", Some("u8"))));
-        assert_eq!(lex::lex_literal("0o755"), Some((lit::INTEGER, 0, "0o755", None)));
-        assert_eq!(lex::lex_literal("3.14"), Some((lit::FLOAT, 0, "3.14", None)));
-        assert_eq!(lex::lex_literal("-3.14f64"), Some((lit::FLOAT, 0, "-3.14", Some("f64"))));
-        assert_eq!(lex::lex_literal("\"hello world\""), Some((lit::STR, 0, "hello world", None)));
-        assert_eq!(lex::lex_literal("\"a\\nb\\r\\t\\\\\\\"\\'\\0\\x7f\""), Some((lit::STR, 0, "a\\nb\\r\\t\\\\\\\"\\'\\0\\x7f", None)));
-        assert_eq!(lex::lex_literal("b\"abc\""), Some((lit::BYTE_STR, 0, "abc", None)));
-        assert_eq!(lex::lex_literal("b\"a\\n\\x00\\xff\""), Some((lit::BYTE_STR, 0, "a\\n\\x00\\xff", None)));
-        assert_eq!(lex::lex_literal("'x'"), Some((lit::CHAR, 0, "x", None)));
-        assert_eq!(lex::lex_literal("'\\n'"), Some((lit::CHAR, 0, "\\n", None)));
-        assert_eq!(lex::lex_literal("'\\''"), Some((lit::CHAR, 0, "\\'", None)));
-        assert_eq!(lex::lex_literal("'\\x7f'"), Some((lit::CHAR, 0, "\\x7f", None)));
-        assert_eq!(lex::lex_literal("b'Z'"), Some((lit::BYTE, 0, "Z", None)));
-        assert_eq!(lex::lex_literal("b'\\x00'"), Some((lit::BYTE, 0, "\\x00", None)));
-        assert_eq!(lex::lex_literal("b'\\xff'"), Some((lit::BYTE, 0, "\\xff", None)));
+        for (input, want) in [
+            ("0", (lit::INTEGER, 0, "0", None)),
+            (" -42 ", (lit::INTEGER, 0, "-42", None)),
+            ("1_000_u64", (lit::INTEGER, 0, "1_000_", Some("u64"))),
+            ("0xff", (lit::INTEGER, 0, "0xff", None)),
+            ("0xff_u32", (lit::INTEGER, 0, "0xff_", Some("u32"))),
+            ("0b1010_u8", (lit::INTEGER, 0, "0b1010_", Some("u8"))),
+            ("0o755", (lit::INTEGER, 0, "0o755", None)),
+            ("3.14", (lit::FLOAT, 0, "3.14", None)),
+            ("-3.14f64", (lit::FLOAT, 0, "-3.14", Some("f64"))),
+            ("\"hello world\"", (lit::STR, 0, "hello world", None)),
+            ("\"a\\nb\\r\\t\\\\\\\"\\'\\0\\x7f\"", (lit::STR, 0, "a\\nb\\r\\t\\\\\\\"\\'\\0\\x7f", None)),
+            ("b\"abc\"", (lit::BYTE_STR, 0, "abc", None)),
+            ("b\"a\\n\\x00\\xff\"", (lit::BYTE_STR, 0, "a\\n\\x00\\xff", None)),
+            ("'x'", (lit::CHAR, 0, "x", None)),
+            ("'\\n'", (lit::CHAR, 0, "\\n", None)),
+            ("'\\''", (lit::CHAR, 0, "\\'", None)),
+            ("'\\x7f'", (lit::CHAR, 0, "\\x7f", None)),
+            ("b'Z'", (lit::BYTE, 0, "Z", None)),
+            ("b'\\x00'", (lit::BYTE, 0, "\\x00", None)),
+            ("b'\\xff'", (lit::BYTE, 0, "\\xff", None)),
+        ] {
+            assert_eq!(lex::lex_literal(input), Some(want), "input={input:?}");
+        }
 
         // Literal fallbacks -> None (compiler handles non-ASCII, \u{}, \x80..ff in char/str, raw/C strings, exponents, errors).
         for fallback in [
-            "",
-            "   ",
-            "- 42",
-            "0x",
-            "0x_u32",
-            "0X10",
-            "0b2",
-            "0b1e2",
-            "0o8",
-            "1.",
-            "1e5",
-            "3.14e-2",
-            "\"a\rb\"",
-            "\"\\x80\"",
-            "\"\\xff\"",
-            "\"\\u{41}\"",
-            "\"\\a\"",
-            "\"a\\\nb\"",
-            "\"hi\"suf",
-            "r\"raw\"",
-            "r#\"raw\"#",
-            "br\"raw\"",
-            "c\"cstr\"",
-            "'\\x80'",
-            "'\\xff'",
-            "'\\u{41}'",
-            "'\\a'",
-            "b'\\u{41}'",
-            "b'\\a'",
-            "\"caf\u{00e9}\"",
-            "1 + 2",
-            "foo",
+            "", "   ", "- 42", "0x", "0x_u32", "0X10", "0b2", "0b1e2", "0o8", "1.", "1e5", "3.14e-2", "\"a\rb\"",
+            "\"\\x80\"", "\"\\xff\"", "\"\\u{41}\"", "\"\\a\"", "\"a\\\nb\"", "\"hi\"suf", "r\"raw\"", "r#\"raw\"#",
+            "br\"raw\"", "c\"cstr\"", "'\\x80'", "'\\xff'", "'\\u{41}'", "'\\a'", "b'\\u{41}'", "b'\\a'",
+            "\"caf\u{00e9}\"", "1 + 2", "foo",
         ] {
             assert_eq!(lex::lex_literal(fallback), None, "expected literal fallback for {fallback:?}");
         }
@@ -717,45 +682,12 @@ mod tests {
 
         // Stream fallbacks -> None (doc comments, forbidden r#, raw/C strings, \u{}, \x80..ff in char/str, unbalanced, shebang, non-ASCII).
         for fallback in [
-            "/// outer doc\nfn f() {}",
-            "//! inner doc\nfn f() {}",
-            "/** outer block doc */ fn f() {}",
-            "/*! inner block doc */ fn f() {}",
-            "/**/ fn f() {}",
-            "/* unterminated",
-            "/*/",
-            "r#self",
-            "r#super",
-            "r#crate",
-            "r#Self",
-            "r#_",
-            "r\"raw\"",
-            "r#\"raw\"#",
-            "br\"raw\"",
-            "c\"cstr\"",
-            "cr#\"raw\"#",
-            "k#gen",
-            "\"\\x80\"",
-            "\"\\u{41}\"",
-            "'\\x80'",
-            "'\\u{41}'",
-            "'a'suf",
-            "'ab'",
-            "'r#a",
-            "1e5",
-            "1.",
-            "0x",
-            "0b2",
-            "0o8",
-            "(]",
-            "(",
-            ")",
-            "#!/usr/bin/env rust\nfn main() {}",
-            "\"caf\u{00e9}\"",
-            "##",
-            "#\"hi\"",
-            "`tick`",
-            "\\",
+            "/// outer doc\nfn f() {}", "//! inner doc\nfn f() {}", "/** outer block doc */ fn f() {}",
+            "/*! inner block doc */ fn f() {}", "/**/ fn f() {}", "/* unterminated", "/*/", "r#self", "r#super",
+            "r#crate", "r#Self", "r#_", "r\"raw\"", "r#\"raw\"#", "br\"raw\"", "c\"cstr\"", "cr#\"raw\"#", "k#gen",
+            "\"\\x80\"", "\"\\u{41}\"", "'\\x80'", "'\\u{41}'", "'a'suf", "'ab'", "'r#a", "1e5", "1.", "0x", "0b2",
+            "0o8", "(]", "(", ")", "#!/usr/bin/env rust\nfn main() {}", "\"caf\u{00e9}\"", "##", "#\"hi\"",
+            "`tick`", "\\",
         ] {
             assert!(lex::lex_stream(fallback, sp).is_none(), "expected stream fallback for {fallback:?}");
         }
@@ -781,26 +713,21 @@ mod tests {
         // 4. `Ts` pool (`alloc_ts` / `recycle_ts` / `push_owned`) reuses both `RcBox` and `Vec<Tree>` capacity.
         let mut ts1 = tokens::alloc_ts(16);
         std::rc::Rc::make_mut(&mut ts1).push(Tree::Token(Tok::Op(tokens::Op::ch(b'+')), ALONE, sp));
-        let rc_ptr = std::rc::Rc::as_ptr(&ts1);
-        let vec_ptr = ts1.as_ptr();
+        let (rc_ptr, vec_ptr) = (std::rc::Rc::as_ptr(&ts1), ts1.as_ptr());
         tokens::recycle_ts(ts1);
         let ts2 = tokens::alloc_ts(8);
-        assert_eq!(std::rc::Rc::as_ptr(&ts2), rc_ptr);
-        assert_eq!(ts2.as_ptr(), vec_ptr);
-        assert!(ts2.is_empty());
-        assert!(ts2.capacity() >= 16);
+        assert_eq!((std::rc::Rc::as_ptr(&ts2), ts2.as_ptr()), (rc_ptr, vec_ptr));
+        assert!(ts2.is_empty() && ts2.capacity() >= 16);
 
-        // Shared `Ts` (`strong_count > 1`) must NOT be recycled while another handle exists.
+        // Shared `Ts` (`strong_count > 1`) is not recycled while another handle exists.
         let mut ts_shared = tokens::alloc_ts(4);
         std::rc::Rc::make_mut(&mut ts_shared).push(Tree::Token(Tok::Op(tokens::Op::ch(b'-')), ALONE, sp));
-        let shared_ptr = std::rc::Rc::as_ptr(&ts_shared);
-        let ts_keep = ts_shared.clone();
+        let (shared_ptr, ts_keep) = (std::rc::Rc::as_ptr(&ts_shared), ts_shared.clone());
         tokens::recycle_ts(ts_shared);
-        assert_eq!(ts_keep.len(), 1);
         let other = tokens::alloc_ts(0);
+        assert_eq!(ts_keep.len(), 1);
         assert_ne!(std::rc::Rc::as_ptr(&other), shared_ptr);
-        tokens::recycle_ts(other);
-        tokens::recycle_ts(ts_keep);
+        for t in [other, ts_keep] { tokens::recycle_ts(t); }
 
         // Oversized `Ts` (`cap > 512`) is dropped instead of pooled.
         let big = tokens::alloc_ts(600);
@@ -810,34 +737,22 @@ mod tests {
         assert!(after_big.capacity() <= 512);
         tokens::recycle_ts(after_big);
 
-        // `push_owned` moves trees and recycles a uniquely owned `Ts` back to the pool (both non-gluing & gluing + Group).
+        // `push_owned` moves trees and recycles a uniquely owned `Ts` (both non-gluing and gluing + Group).
         let mut src = tokens::alloc_ts(4);
         std::rc::Rc::make_mut(&mut src).push(Tree::Token(Tok::Op(tokens::Op::ch(b'*')), ALONE, sp));
         let src_ptr = std::rc::Rc::as_ptr(&src);
         let mut dst = Vec::new();
         tokens::push_owned(&mut dst, src);
-        assert_eq!(dst.len(), 1);
         let reused = tokens::alloc_ts(0);
-        assert_eq!(std::rc::Rc::as_ptr(&reused), src_ptr);
-        tokens::recycle_ts(reused);
-        tokens::recycle_ts(ts2);
+        assert_eq!((dst.len(), std::rc::Rc::as_ptr(&reused)), (1, src_ptr));
+        for t in [reused, ts2] { tokens::recycle_ts(t); }
 
-        // Gluing `push_owned` (`:` + `:` -> `::`) followed by a `Tree::Group` moves the group cleanly and recycles `Ts`.
         let mut glued = vec![Tree::Token(Tok::Op(tokens::Op::ch(b':')), JOINT, sp)];
         let inner = lex::lex_stream("ok", sp).unwrap();
         let mut rhs = tokens::alloc_ts(4);
-        {
-            let rv = std::rc::Rc::get_mut(&mut rhs).unwrap();
-            rv.push(Tree::Token(Tok::Op(tokens::Op::ch(b':')), JOINT_HIDDEN, sp));
-            rv.push(Tree::Group {
-                delim: PAREN,
-                open: sp,
-                close: sp,
-                open_spacing: ALONE,
-                close_spacing: ALONE,
-                stream: inner,
-            });
-        }
+        let rv = std::rc::Rc::get_mut(&mut rhs).unwrap();
+        rv.push(Tree::Token(Tok::Op(tokens::Op::ch(b':')), JOINT_HIDDEN, sp));
+        rv.push(Tree::Group { delim: PAREN, open: sp, close: sp, open_spacing: ALONE, close_spacing: ALONE, stream: inner });
         let rhs_ptr = std::rc::Rc::as_ptr(&rhs);
         tokens::push_owned(&mut glued, rhs);
         assert_eq!(glued.len(), 2);
@@ -851,22 +766,13 @@ mod tests {
         assert_eq!(tokens::Txt::new("").as_str(), "");
         tokens::reset_text();
         let slab = "a".repeat(16_000);
-        let mut first_addrs = Vec::new();
-        for _ in 0..8 {
-            first_addrs.push(tokens::Txt::new(&slab).as_str().as_ptr() as usize);
-        }
+        let first_addrs: Vec<usize> = (0..8).map(|_| tokens::Txt::new(&slab).as_str().as_ptr() as usize).collect();
         tokens::reset_text();
-        let mut second_addrs = Vec::new();
-        for _ in 0..8 {
-            second_addrs.push(tokens::Txt::new(&slab).as_str().as_ptr() as usize);
-        }
+        let second_addrs: Vec<usize> = (0..8).map(|_| tokens::Txt::new(&slab).as_str().as_ptr() as usize).collect();
         assert_eq!(first_addrs, second_addrs, "warm TEXT chunks must be reused identically after reset_text");
 
         // 6. `wire::copy` aligned/unaligned copies (0..=72 bytes) & `W::begin_frame`/`finish_frame`.
-        let mut src_buf = vec![0u8; 80];
-        for (i, b) in src_buf.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-        }
+        let src_buf: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
         let mut dst_buf = vec![0u8; 80];
         for n in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 72] {
             dst_buf.fill(0);
@@ -885,25 +791,15 @@ mod tests {
         assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize, frame.len() - 4);
 
         // 7. `W::put_punct_raw` & `W::put_group_raw` encode bit-identically to sequential field writes.
-        let mut w_raw = wire::W::with_capacity(64);
-        let mut w_ref = wire::W::with_capacity(64);
+        let (mut w_raw, mut w_ref) = (wire::W::with_capacity(64), wire::W::with_capacity(64));
         w_raw.put_punct_raw(b'+', true, 0x0102_0304);
-        w_ref.u8(1);
-        w_ref.u8(b'+');
-        w_ref.bool(true);
-        w_ref.u32(0x0102_0304);
+        w_ref.u8(1); w_ref.u8(b'+'); w_ref.bool(true); w_ref.u32(0x0102_0304);
         assert_eq!(w_raw.as_slice(), w_ref.as_slice());
 
-        w_raw.clear();
-        w_ref.clear();
+        w_raw.clear(); w_ref.clear();
         w_raw.put_group_raw(PAREN, 7, 11, 13, 17);
-        w_ref.u8(0);
-        w_ref.u8(PAREN);
-        w_ref.u8(0);
-        w_ref.u32(7);
-        w_ref.u32(11);
-        w_ref.u32(13);
-        w_ref.u32(17);
+        w_ref.u8(0); w_ref.u8(PAREN); w_ref.u8(0);
+        for v in [7, 11, 13, 17] { w_ref.u32(v); }
         assert_eq!(w_raw.as_slice(), w_ref.as_slice());
 
         tokens::reset_text();

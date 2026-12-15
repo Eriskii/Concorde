@@ -49,9 +49,8 @@ impl SigBeside {
 pub struct SigGive<'a>(pub &'a SigBeside);
 
 impl SigGive<'_> {
-    pub fn hand(self, bodies: Vec<concorde_check::ast::Body>) -> Vec<concorde_check::ast::Body> {
+    pub fn hand(self, bodies: Vec<concorde_check::ast::Body>) {
         let _ = self.0.bodies.set(std::sync::Mutex::new(Some(bodies)));
-        vec![]
     }
 }
 

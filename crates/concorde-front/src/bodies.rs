@@ -4,6 +4,7 @@
 
 use crate::early::Early;
 use crate::run::ms;
+use crate::upload::Dst;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::{BodyStats, Expander};
 use concorde_expand::parse::FragParser;
@@ -21,19 +22,6 @@ pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     unparsed_leaves_but(ex, from, &[])
 }
 
-/// Raw pointer to disjoint worker output slots (`T: Send`, each index written at most once).
-#[derive(Clone, Copy)]
-struct SyncSlotPtr<T>(*mut T);
-// SAFETY: each worker writes strictly disjoint indices of the backing allocation.
-unsafe impl<T: Send> Sync for SyncSlotPtr<T> {}
-impl<T> SyncSlotPtr<T> {
-    #[inline]
-    unsafe fn write(&self, i: usize, v: T) {
-        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
-        unsafe { *self.0.add(i) = v };
-    }
-}
-
 /// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id).
 fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
     let n = ex.arena.len().max(from);
@@ -42,7 +30,7 @@ fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool]) -> Vec<u32> {
         return leaves_in(ex, skip, from, n);
     }
     let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
-    let slot_ptr = SyncSlotPtr(found.as_mut_ptr());
+    let slot_ptr = Dst(found.as_mut_ptr());
     ex.pool.for_each_claimed(chunks, 2, |c| {
         let lo = from + c * LEAF_CHUNK;
         let v = leaves_in(ex, skip, lo, (lo + LEAF_CHUNK).min(n));

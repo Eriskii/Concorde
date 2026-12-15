@@ -81,6 +81,29 @@ impl Arena<'_> {
             Some(x)
         })
     }
+
+    fn strip_parens(&self, mut t: u32) -> u32 {
+        while self.kind(t) == k::TY_PAREN {
+            match self.kids(t).next() {
+                Some(c) => t = c,
+                None => break,
+            }
+        }
+        t
+    }
+
+    /// `(lifetime_node, pointee_node)` of a `k::TY_REF` node.
+    fn ref_parts(&self, t: u32) -> (Option<u32>, Option<u32>) {
+        let (mut lt, mut inner) = (None, None);
+        for c in self.kids(t) {
+            if self.kind(c) == k::LIFETIME {
+                lt.get_or_insert(c);
+            } else {
+                inner.get_or_insert(c);
+            }
+        }
+        (lt, inner)
+    }
 }
 
 const A_NAMED: u64 = 1 << 32;
@@ -121,6 +144,27 @@ impl W<'_, '_> {
         }
     }
 
+    fn use_bound_atoms(&mut self, ub: u32, out: &mut Vec<u64>) {
+        let ar = self.ar;
+        for c in ar.kids(ub) {
+            match ar.kind(c) {
+                k::LIFETIME => {
+                    let a = self.lifetime(Some(c));
+                    out.push(a);
+                }
+                k::PATH_SEG => {
+                    let s = ar.payload(c);
+                    if s == ar.sym_self {
+                        out.extend_from_slice(&self.sc.self_atoms);
+                    } else if self.sc.params.contains(&s) {
+                        out.push(A_PARAM | s as u64);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The atoms type syntax `t` names (lifetimes, type parameters, `Self`'s), into `out`.
     fn atoms(&mut self, t: u32, out: &mut Vec<u64>) {
         if self.budget == 0 {
@@ -130,17 +174,7 @@ impl W<'_, '_> {
         let ar = self.ar;
         match ar.kind(t) {
             k::TY_REF => {
-                let mut lt = None;
-                let mut inner = None;
-                for c in ar.kids(t) {
-                    if ar.kind(c) == k::LIFETIME {
-                        if lt.is_none() {
-                            lt = Some(c);
-                        }
-                    } else if inner.is_none() {
-                        inner = Some(c);
-                    }
-                }
+                let (lt, inner) = ar.ref_parts(t);
                 let a = self.lifetime(lt);
                 out.push(a);
                 if let Some(inner) = inner {
@@ -152,23 +186,7 @@ impl W<'_, '_> {
                 if ar.kind(t) == k::TY_IMPL
                     && let Some(ub) = ar.kids(t).find(|&b| ar.kind(b) == k::USE_BOUND)
                 {
-                    for c in ar.kids(ub) {
-                        match ar.kind(c) {
-                            k::LIFETIME => {
-                                let a = self.lifetime(Some(c));
-                                out.push(a);
-                            }
-                            k::PATH_SEG => {
-                                let s = ar.payload(c);
-                                if s == ar.sym_self {
-                                    out.extend_from_slice(&self.sc.self_atoms);
-                                } else if self.sc.params.contains(&s) {
-                                    out.push(A_PARAM | s as u64);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    self.use_bound_atoms(ub, out);
                     return;
                 }
                 for b in ar.kids(t) {
@@ -428,45 +446,37 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     // Each flow with what justifies it: a type parameter (or `Self`) it goes through, or 0 (a lifetime: always).
     let mut raw: Vec<(Flow, u64)> = vec![];
     let via = |x: u64| if x & !0xFFFF_FFFF == A_PARAM || x == A_SELF { x } else { 0 };
+    let mut push_flows = |a: u64, dst: u8, db: u8, skip: Option<usize>| {
+        for (i, inp) in inputs.iter().enumerate() {
+            if skip == Some(i) {
+                continue;
+            }
+            if let Some(t) = inp.top
+                && reaches(&sc, t, a)
+            {
+                raw.push(([i as u8, TOP, dst, db], via(t)));
+            }
+            let sb = if inp.top.is_some() { INNER } else { ALL };
+            for &x in &inp.inner {
+                if reaches(&sc, x, a) {
+                    raw.push(([i as u8, sb, dst, db], via(x)));
+                }
+            }
+        }
+    };
     if let Some(rt) = ret {
         let (otop, oinner) = output_atoms(&mut wk, rt, &elided_to, &sc, edition_2024);
         for (bucket, atoms) in [(TOP, otop), (INNER, oinner)] {
             for a in atoms {
-                for (i, inp) in inputs.iter().enumerate() {
-                    if let Some(t) = inp.top
-                        && reaches(&sc, t, a)
-                    {
-                        raw.push(([i as u8, TOP, OUT, bucket], via(t)));
-                    }
-                    for &x in &inp.inner {
-                        if reaches(&sc, x, a) {
-                            raw.push(([i as u8, if inp.top.is_some() { INNER } else { ALL }, OUT, bucket], via(x)));
-                        }
-                    }
-                }
+                push_flows(a, OUT, bucket, None);
             }
         }
     }
     // Into the contents of a `&mut` input: what another input names that the contents name too.
     for (j, inp) in inputs.iter().enumerate() {
-        if !inp.mutable {
-            continue;
-        }
-        for &a in &inp.inner {
-            for (i, src) in inputs.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                if let Some(t) = src.top
-                    && reaches(&sc, t, a)
-                {
-                    raw.push(([i as u8, TOP, j as u8, INNER], via(t)));
-                }
-                for &x in &src.inner {
-                    if reaches(&sc, x, a) {
-                        raw.push(([i as u8, if src.top.is_some() { INNER } else { ALL }, j as u8, INNER], via(x)));
-                    }
-                }
+        if inp.mutable {
+            for &a in &inp.inner {
+                push_flows(a, j as u8, INNER, Some(j));
             }
         }
     }
@@ -561,25 +571,9 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
 
 fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
     let ar = wk.ar;
-    let mut t = t;
-    while ar.kind(t) == k::TY_PAREN {
-        match ar.kids(t).next() {
-            Some(c) => t = c,
-            None => break,
-        }
-    }
+    let t = ar.strip_parens(t);
     if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
-        let mut lt = None;
-        let mut x = None;
-        for c in ar.kids(t) {
-            if ar.kind(c) == k::LIFETIME {
-                if lt.is_none() {
-                    lt = Some(c);
-                }
-            } else if x.is_none() {
-                x = Some(c);
-            }
-        }
+        let (lt, x) = ar.ref_parts(t);
         let top = wk.lifetime(lt);
         let mut inner = vec![];
         if let Some(x) = x {
@@ -617,13 +611,7 @@ fn output_atoms(
         }
         o
     };
-    let mut t = rt;
-    while ar.kind(t) == k::TY_PAREN {
-        match ar.kids(t).next() {
-            Some(c) => t = c,
-            None => break,
-        }
-    }
+    let t = ar.strip_parens(rt);
     // An `impl Trait` output captures every input in edition 2024 (all lifetimes in scope); before, the type
     // parameters in scope and the lifetimes its bounds name.
     let opaque = |wk: &mut W<'_, '_>, x: u32| -> Vec<u64> {
@@ -631,20 +619,7 @@ fn output_atoms(
             // Precise capturing `impl Tr + use<'a, T>`: only the listed lifetimes and type parameters are captured.
             if let Some(ub) = ar.kids(x).find(|&b| ar.kind(b) == k::USE_BOUND) {
                 let mut v = vec![];
-                for c in ar.kids(ub) {
-                    match ar.kind(c) {
-                        k::LIFETIME => v.push(wk.lifetime(Some(c))),
-                        k::PATH_SEG => {
-                            let s = ar.payload(c);
-                            if s == ar.sym_self {
-                                v.extend_from_slice(&sc.self_atoms);
-                            } else if sc.params.contains(&s) {
-                                v.push(A_PARAM | s as u64);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                wk.use_bound_atoms(ub, &mut v);
                 return v;
             }
             // With a lifetime bound (`impl Tr + 'a`), only that lifetime is what the value needs live (rustc's liveness
@@ -673,17 +648,7 @@ fn output_atoms(
         return (fix(v), vec![]);
     }
     if ar.kind(t) == k::TY_REF {
-        let mut lt = None;
-        let mut x = None;
-        for c in ar.kids(t) {
-            if ar.kind(c) == k::LIFETIME {
-                if lt.is_none() {
-                    lt = Some(c);
-                }
-            } else if x.is_none() {
-                x = Some(c);
-            }
-        }
+        let (lt, x) = ar.ref_parts(t);
         let top = wk.lifetime(lt);
         let mut inner = vec![];
         if let Some(x) = x {
@@ -790,16 +755,11 @@ pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
             {
                 let fl = ar.flags(p);
                 if fl & k::F_TYPED != 0 {
-                    let Some(mut t) = ar.kids(p).filter(|&x| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(x))).last()
+                    let Some(t) = ar.kids(p).filter(|&x| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(x))).last()
                     else {
                         return 0;
                     };
-                    while ar.kind(t) == k::TY_PAREN {
-                        match ar.kids(t).next() {
-                            Some(inner) => t = inner,
-                            None => break,
-                        }
-                    }
+                    let t = ar.strip_parens(t);
                     if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
                         return 1 + (ar.flags(t) & k::F_PTR_MUT != 0) as u8;
                     }
@@ -851,11 +811,6 @@ impl Sigs {
         def: u32,
         edition_2024: bool,
     ) -> std::sync::Arc<Sig> {
-        if let Some(s) = self.map.get(&def) {
-            return s.clone();
-        }
-        let s = shared.sig_cached(cx, def, edition_2024);
-        self.map.insert(def, s.clone());
-        s
+        self.map.entry(def).or_insert_with(|| shared.sig_cached(cx, def, edition_2024)).clone()
     }
 }

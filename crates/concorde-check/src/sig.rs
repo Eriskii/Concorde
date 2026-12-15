@@ -497,33 +497,12 @@ impl Chk<'_> {
 #[cfg(test)]
 mod tests {
     use crate::cx::{Chk, Lang};
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, def, empty_facts, empty_world, fn_sig};
     use concorde_resolve::consts::dk;
-    use concorde_ty::consts::{NONE, pk as ppk, tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::consts::{LANG, lk};
-    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs, Pred};
-    use concorde_ty::solve_cpu::{Solver, Tcx, World};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::consts::{NONE, pk as ppk, tk, ty};
+    use concorde_ty::solve_cpu::Solver;
+    use concorde_ty::solve_cpu::consts::lk;
+    use concorde_ty::solve_cpu::world::Pred;
 
     #[test]
     fn oblig_ok_dedup_and_trivial_copy_clone_fast_path() {
@@ -535,51 +514,29 @@ mod tests {
         let ref_mut_u8 = tcx.mk(tk::REF_MUT, ty::UINT0, 0);
         let ptr_u8 = tcx.mk(tk::PTR_CONST, ty::UINT0, 0);
         let ptr_mut_u8 = tcx.mk(tk::PTR_MUT, ty::UINT0, 0);
-        let fn_ptr = {
-            let l = tcx.intern_list(&[0, ty::UNIT]);
-            tcx.mk(tk::FN_PTR, l, 0)
-        };
+        let fn_ptr = fn_sig(&mut tcx, &[], ty::UNIT);
         let adt_ty = tcx.adt(4, &[]);
         let three_list = tcx.intern_list(&[ty::BOOL, ty::CHAR, ty::UINT0]);
         tcx.freeze();
 
         // Defs: 0=mod, 1=Copy trait, 2=UserTrait, 3=fn<T: Copy + UserTrait>, 4=struct S
-        let n_defs = 5usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0, 1, 1, 1, 0],
-            gen_own: vec![0, 1, 1, 1, 0],
-            ty_of: vec![0; n_defs],
-            lang: vec![0, lk::COPY as u8, 0, 0, 0],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0, 0, 0, 0, 2],
-            pred_count: vec![0, 0, 0, 2, 0],
-            preds: vec![
-                Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: copy_pred_args, b: 1 },
-                Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: tr_pred_args, b: 2 },
-            ],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
-        w.defs[2] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
-        w.defs[3] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
-        w.defs[4] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
+        let mut w = empty_world(5);
+        w.gen_total = vec![0, 1, 1, 1, 0];
+        w.gen_own = vec![0, 1, 1, 1, 0];
+        w.lang = vec![0, lk::COPY as u8, 0, 0, 0];
+        w.pred_first = vec![0, 0, 0, 0, 2];
+        w.pred_count = vec![0, 0, 0, 2, 0];
+        w.preds = vec![
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: copy_pred_args, b: 1 },
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: tr_pred_args, b: 2 },
+        ];
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        w.defs[2] = def(dk::TRAIT, 0, 0);
+        w.defs[3] = def(dk::FN, 0, 0);
+        w.defs[4] = def(dk::STRUCT, 0, 0);
 
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_edition: vec![2024],
-            crate_features: vec![vec![]],
-            ..Default::default()
-        };
+        let f = empty_facts(&w);
         let mut lang = Lang::new(&f);
         lang.option = 4; // Simulate loaded `core`.
 

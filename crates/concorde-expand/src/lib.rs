@@ -9,7 +9,6 @@ pub mod derive;
 pub mod driver;
 pub mod expand;
 pub mod frag;
-pub mod gpu;
 pub mod hygiene;
 pub mod isa;
 pub mod matcher;

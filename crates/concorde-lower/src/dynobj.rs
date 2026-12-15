@@ -362,28 +362,29 @@ impl Fx<'_, '_, '_> {
         self.cx.norm(alias)
     }
 
+    fn call_ref_place(&mut self, tr: u32, name: &str, targs: Vec<u32>, args: Vec<(V, u32)>, rt: u32) -> R<Pl> {
+        let f = self.cx.trait_fn(tr, name)?;
+        let r = self.call_def(f, targs, args, rt)?;
+        let (d, m) = self.ptr_parts(r, rt)?;
+        Ok(Pl { b: Base::Ptr(d), off: 0, meta: m })
+    }
+
     /// `*Deref::deref(&place)`: the target type and the place it names.
     pub fn overloaded_deref(&mut self, pl: Pl, t: u32, want_mut: bool) -> R<(u32, Pl)> {
         let lang = self.cx.sess.lang.clone();
         let target = self.overloaded_deref_ty(t)?;
         let (tr, name) = if want_mut { (lang.deref_mut, "deref_mut") } else { (lang.deref, "deref") };
-        let f = self.cx.trait_fn(tr, name)?;
         let (rt, selfref) = (self.ref_ty(target, want_mut), self.ref_ty(t, want_mut));
         let arg = self.ptr_v(pl);
-        let r = self.call_def(f, vec![t], vec![(arg, selfref)], rt)?;
-        let (d, m) = self.ptr_parts(r, rt)?;
-        Ok((target, Pl { b: Base::Ptr(d), off: 0, meta: m }))
+        Ok((target, self.call_ref_place(tr, name, vec![t], vec![(arg, selfref)], rt)?))
     }
 
     pub fn index_call(&mut self, bp: Pl, bt: u32, iv: V, it: u32, et: u32, want_mut: bool) -> R<Pl> {
         let lang = self.cx.sess.lang.clone();
         let (tr, name) = if want_mut { (lang.index_mut, "index_mut") } else { (lang.index, "index") };
-        let f = self.cx.trait_fn(tr, name)?;
         let (rt, selfref) = (self.ref_ty(et, want_mut), self.ref_ty(bt, want_mut));
         let base = self.ptr_v(bp);
-        let r = self.call_def(f, vec![bt, it], vec![(base, selfref), (iv, it)], rt)?;
-        let (d, m) = self.ptr_parts(r, rt)?;
-        Ok(Pl { b: Base::Ptr(d), off: 0, meta: m })
+        self.call_ref_place(tr, name, vec![bt, it], vec![(base, selfref), (iv, it)], rt)
     }
 
     pub fn overloaded_binary(&mut self, n: u32, op: u32, l: u32, r: u32, lt: u32, rt: u32) -> R<V> {

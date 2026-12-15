@@ -130,27 +130,15 @@ impl Fx<'_, '_, '_> {
                 let (y, n) = (self.v_place(vals[1].0, &ytl), self.v_place(vals[2].0, &ytl));
                 let (ma, ya, na, o) = (self.addr(m), self.addr(y), self.addr(n), self.addr(out));
                 self.b.zld(true, 0, ma, 0);
-                match kind {
-                    Sv::Pred => {
-                        self.b.zld(true, 1, ya, 0);
-                        self.b.zld(true, 2, na, 0);
-                        self.b.insn(SEL_P0);
-                        self.b.zst(true, 0, o, 0);
-                    }
-                    Sv::Vec { lanes, .. } => {
-                        let csize = match 16 / lanes as u32 {
-                            1 => 0,
-                            2 => 1,
-                            4 => 2,
-                            _ => 3,
-                        };
-                        self.b.zld(false, 1, ya, 0);
-                        self.b.zld(false, 2, na, 0);
-                        self.b.insn(SEL_Z0 | csize << 22);
-                        self.b.zst(false, 0, o, 0);
-                    }
+                let (is_pred, insn) = match kind {
+                    Sv::Pred => (true, SEL_P0),
+                    Sv::Vec { lanes, .. } => (false, SEL_Z0 | (16 / lanes as u32).trailing_zeros().min(3) << 22),
                     Sv::Tuple => return Err("simd_select of an SVE tuple".into()),
-                }
+                };
+                self.b.zld(is_pred, 1, ya, 0);
+                self.b.zld(is_pred, 2, na, 0);
+                self.b.insn(insn);
+                self.b.zst(is_pred, 0, o, 0);
                 Ok(Some(self.load_v(out, &rtl)))
             }
             _ if self.sv(t0).is_some() || self.sv(ret).is_some() => {

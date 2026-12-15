@@ -277,32 +277,10 @@ mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Chk, Lang};
     use crate::exec::Verdict;
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
     use concorde_resolve::consts::{dk, res};
-    use concorde_ty::consts::{tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::world::DefInfo;
-    use concorde_ty::solve_cpu::{Solver, Tcx, World};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::consts::{tk, ty};
+    use concorde_ty::solve_cpu::Solver;
 
     /// Regression for `rustix::backend::event::syscalls::select`:
     /// `if c { &x } else { null() }` (without outer type annotation) must LUB-coerce `&u32` and `*const ?T`
@@ -314,54 +292,25 @@ mod tests {
         let ptr_u32 = tcx.mk(tk::PTR_CONST, u32_ty, 0);
         let param_t = tcx.mk(tk::PARAM, 0, 0);
         let ptr_t = tcx.mk(tk::PTR_CONST, param_t, 0);
-        let null_list = tcx.intern_list(&[0, ptr_t]);
-        let null_sig = tcx.mk(tk::FN_PTR, null_list, 0);
-        let test_list = tcx.intern_list(&[0, ty::BOOL, u32_ty, ty::UNIT]);
-        let test_sig = tcx.mk(tk::FN_PTR, test_list, 0);
+        let null_sig = fn_sig(&mut tcx, &[], ptr_t);
+        let test_sig = fn_sig(&mut tcx, &[ty::BOOL, u32_ty], ty::UNIT);
         tcx.freeze();
 
         // Defs: 0=mod, 1=fn null<T>() -> *const T, 2=fn test(c: bool, x: u32)
-        let n_defs = 3usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+        let mut w = empty_world(3);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::FN, 0, 0);
         w.gen_total[1] = 1;
         w.gen_own[1] = 1;
         w.ty_of[1] = null_sig;
-        w.defs[2] = DefInfo { kind: dk::FN, parent: 0, name: 1, node: 0 };
+        w.defs[2] = def(dk::FN, 0, 1);
         w.ty_of[2] = test_sig;
 
-        let f = Facts {
-            syms: vec!["null".into(), "test".into()],
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        let mut f = empty_facts(&w);
+        f.syms = vec!["null".into(), "test".into()];
 
         // Build AST for `fn test(c: bool, x: u32) { if c { &x } else { null() }; }`.
         let mut b = Body { def: 2, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 1, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
@@ -404,8 +353,7 @@ mod tests {
         close(&mut b, fn_n);
 
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);

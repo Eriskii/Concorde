@@ -6,7 +6,7 @@ use crate::arena::ArenaView;
 use crate::attrs::{self, Attr};
 use crate::cfgset::CfgSet;
 use crate::found::{Found, Parent, RawMod, mflag};
-use crate::graph::{CrateId, LAZY_MODULES, MACRO_MODULES};
+use crate::graph::{CrateId, MACRO_MODULES};
 use crate::known::{K, Known};
 use crate::modpath::DirCtx;
 use crate::toks::{NONE, Toks};
@@ -52,7 +52,6 @@ pub struct Level<'a> {
     pub syms: SymSpans<'a>,
     /// This batch's slice of the global token `strip` column.
     pub strip: &'a [AtomicU8],
-    pub lazy: bool,
 }
 
 /// The module a walk is currently inside.
@@ -80,7 +79,7 @@ impl FileCx<'_> {
     }
 
     /// Records a `mod` declaration and returns its index in `found.mods`. `inline` modules and cfg-false ones get no
-    /// candidates; a lazy file module keeps its (single, `#[path]`) candidate for `load_lazy`.
+    /// candidates.
     #[allow(clippy::too_many_arguments)]
     pub fn add_mod(
         &self,
@@ -104,13 +103,6 @@ impl FileCx<'_> {
             flags |= mflag::CFG_FALSE;
         } else if !inline {
             cands = cur.dir.file_candidates(&name, path_attr);
-            let is_lazy = self.lv.lazy
-                && LAZY_MODULES
-                    .iter()
-                    .any(|(c, p)| *c == self.crate_id && p.iter().copied().eq(path.iter().map(String::as_str)));
-            if is_lazy {
-                flags |= mflag::LAZY;
-            }
         }
         found.mods.push(RawMod {
             parent: cur.parent,

@@ -3,14 +3,14 @@
 use crate::R;
 use crate::abi::Abi;
 use crate::expr::V;
-use crate::fx::{Fx, Pl};
+use crate::fx::{Base, Fx, Pl};
 use crate::inst::{Key, kind};
 use crate::place::tsize;
 use concorde_check::ast::k;
 use concorde_codegen::ir::{FuncId, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::dk;
-use concorde_ty::consts::tk;
+use concorde_ty::consts::{tk, ty as tyc};
 use concorde_ty::solve_cpu::Instance;
 
 pub enum Target {
@@ -18,14 +18,31 @@ pub enum Target {
     Indirect(Slot),
 }
 
+fn fr_pl(s: Slot) -> Pl {
+    Pl { b: Base::Fr(s), off: 0, meta: None }
+}
+
+fn narrow_ty(sz: u32) -> u8 {
+    match sz {
+        1 => TY_I8,
+        2 => TY_I16,
+        _ => TY_I32,
+    }
+}
+
 impl Fx<'_, '_, '_> {
+    fn zext_load_into(&mut self, p: Pl, sz: u32, dst: Slot) {
+        let ty = narrow_ty(sz);
+        let s = self.ld(p, ty);
+        self.b.op(OP_ZEXT, TY_I64, ty as u16, dst, s, 0);
+    }
+
     /// An 8-byte word holding the bytes of `v` (of `size` bytes), for the first argument register class.
     pub(crate) fn word(&mut self, v: V, size: u32) -> R<Slot> {
         match v {
             V::Sc(s, ty) if size == 8 && ty != TY_I128 => Ok(s),
             V::Sc(s, ty) if matches!(ty, TY_I8 | TY_I16 | TY_I32) => {
-                // Single clean `OP_ZEXT`: avoids 8B zero-init + partial-width store (6-cycle ARM64 partial-store-
-                // forwarding stall) and keeps `w` an unpoisoned 8-byte `TY_I64` slot.
+                // Single `OP_ZEXT`: avoids 8B zero-init + partial-width store stall and keeps `w` unpoisoned.
                 let w = self.tmp(TY_I64);
                 self.b.op(OP_ZEXT, TY_I64, ty as u16, w, s, 0);
                 Ok(w)
@@ -35,32 +52,22 @@ impl Fx<'_, '_, '_> {
                 let z = self.konst(TY_I64, 0);
                 self.b.copy(TY_I64, w, z);
                 // Through `st`: a narrow value has a shorter direct reach than the word slot it goes into.
-                self.st(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, ty, s);
+                self.st(fr_pl(w), ty, s);
                 Ok(w)
             }
             V::Mem(p) => {
                 let w = self.tmp(TY_I64);
                 match size {
                     8 => {
-                        // Direct scalar load/copy into `w` avoids `OP_FRAMEADDR(w)` + `OP_MEMCPY` (crucial in
-                        // coroutines where `OP_FRAMEADDR` reads `w` without a preceding write in `coro_live.rs`).
                         self.ld_into(p, TY_I64, w);
                     }
-                    1 | 2 | 4 => {
-                        let narrow_ty = match size {
-                            1 => TY_I8,
-                            2 => TY_I16,
-                            _ => TY_I32,
-                        };
-                        let s = self.ld(p, narrow_ty);
-                        self.b.op(OP_ZEXT, TY_I64, narrow_ty as u16, w, s, 0);
-                    }
+                    1 | 2 | 4 => self.zext_load_into(p, size, w),
                     _ => {
                         if size < 8 {
                             let z = self.konst(TY_I64, 0);
                             self.b.copy(TY_I64, w, z);
                         }
-                        self.copy(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, p, size);
+                        self.copy(fr_pl(w), p, size);
                     }
                 }
                 Ok(w)
@@ -72,26 +79,14 @@ impl Fx<'_, '_, '_> {
     pub(crate) fn dword(&mut self, v: V, size: u32) -> R<Slot> {
         match v {
             V::Sc(s, TY_I128) => Ok(s),
-            V::Mem(p) if size == 16 => {
-                // Paired 8-byte `TY_I64` loads/copies into `w` and `w + 8`: avoids `OP_FRAMEADDR(w)` + `OP_MEMCPY`
-                // and keeps both halves clean `TY_I64` slots (and explicitly written for `coro_live.rs`).
+            V::Mem(p) if matches!(size, 9 | 10 | 12 | 16) => {
                 let w = self.tmp(TY_I128);
                 self.ld_into(p, TY_I64, w);
-                self.ld_into(p.at(8), TY_I64, w + 8);
-                Ok(w)
-            }
-            V::Mem(p) if matches!(size, 9 | 10 | 12) => {
-                // Load lo 8 B directly into `w` and zero-extend hi 1/2/4 B into `w + 8` so both 8-byte halves stay
-                // clean `TY_I64` slots with zero partial-store-forwarding stall (e.g. 12 B `Option<StateID>`).
-                let hi_ty = match size {
-                    9 => TY_I8,
-                    10 => TY_I16,
-                    _ => TY_I32,
-                };
-                let w = self.tmp(TY_I128);
-                self.ld_into(p, TY_I64, w);
-                let hi = self.ld(p.at(8), hi_ty);
-                self.b.op(OP_ZEXT, TY_I64, hi_ty as u16, w + 8, hi, 0);
+                if size == 16 {
+                    self.ld_into(p.at(8), TY_I64, w + 8);
+                } else {
+                    self.zext_load_into(p.at(8), size - 8, w + 8);
+                }
                 Ok(w)
             }
             _ => {
@@ -101,13 +96,29 @@ impl Fx<'_, '_, '_> {
                     self.b.copy(TY_I64, w, z);
                     self.b.copy(TY_I64, w + 8, z);
                 }
-                let dst = Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None };
                 match v {
-                    V::Sc(s, ty) => self.st(dst, ty, s),
-                    V::Mem(p) => self.copy(dst, p, size),
+                    V::Sc(s, ty) => self.st(fr_pl(w), ty, s),
+                    V::Mem(p) => self.copy(fr_pl(w), p, size),
                     V::Zst => return Err("dword of a ZST".into()),
                 }
                 Ok(w)
+            }
+        }
+    }
+
+    fn call_target(&mut self, target: Target, args: &[(u8, Slot)], rty: Option<u8>, padded: bool) -> Option<Slot> {
+        match (target, padded) {
+            (Target::Direct(f), true) => self.with_pad(|b| b.call(f, args, rty)),
+            (Target::Indirect(p), true) => self.with_pad(|b| b.call_ind(p, args, rty)),
+            (Target::Direct(f), false) => self.b.call(f, args, rty),
+            (Target::Indirect(p), false) => self.b.call_ind(p, args, rty),
+        }
+    }
+
+    fn note_arg_objs(&mut self, arg_objs: &[u32]) {
+        if self.colouring() {
+            for &o in arg_objs {
+                self.coro_event(crate::coro_live::EV_USE, o);
             }
         }
     }
@@ -122,16 +133,11 @@ impl Fx<'_, '_, '_> {
             self.become_call = None;
         }
         let mut args: Vec<(u8, Slot)> = vec![];
-        let rpl = if tail
-            && rabi == Abi::Ind
-            && let Some(sret) = self.sret
-        {
-            // The callee writes the result where this function's caller wants it.
+        let mut arg_objs: Vec<u32> = vec![];
+        let rpl = if tail && rabi == Abi::Ind && let Some(sret) = self.sret {
             args.push((TY_PTR, sret));
             None
         } else if rabi == Abi::Ind {
-            // The callee writes the result there (`EV_DEF`: not a borrow that outlives the call): where `call_node`
-            // wants it, else an object of its own.
             let p = match self.sret_dst {
                 Some((t, d)) if t == ret => {
                     self.sret_dst = None;
@@ -139,43 +145,34 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => self.obj(rtl.size, rtl.align),
             };
-            let a = self.addr_as(p, crate::coro_live::EV_DEF);
-            args.push((TY_PTR, a));
+            args.push((TY_PTR, self.addr_as(p, crate::coro_live::EV_DEF)));
+            if let Base::Obj(o) = p.b {
+                arg_objs.push(o);
+            }
             Some(p)
         } else {
             None
         };
-        // (When colouring, the objects of by-pointer arguments and of the result: the call reads and writes them,
-        // `colour.rs`.)
-        let mut arg_objs: Vec<u32> = vec![];
-        if let Some(Pl { b: crate::fx::Base::Obj(o), .. }) = rpl {
-            arg_objs.push(o);
-        }
         for &(v, t) in vals {
             let tl = self.tl(t)?;
             match Abi::of(&tl) {
                 Abi::Zst => {}
                 Abi::W8 => args.push((TY_I64, self.word(v, tl.size)?)),
                 Abi::W16 => args.push((TY_I128, self.dword(v, tl.size)?)),
-                // An argument `eval_args` built in an object of its own is the callee's copy already.
-                Abi::Ind
-                    if let V::Mem(q) = v
-                        && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q)) =>
-                {
-                    self.built_args.swap_remove(i);
-                    let a = self.addr_as(q, crate::coro_live::EV_USE);
-                    args.push((TY_PTR, a));
-                    if let crate::fx::Base::Obj(o) = q.b {
-                        arg_objs.push(o);
-                    }
-                }
                 Abi::Ind => {
-                    // A copy the callee owns: it reads it during the call (`EV_USE`).
-                    let p = self.obj(tl.size, tl.align);
-                    self.store_v(p, v, &tl);
-                    let a = self.addr_as(p, crate::coro_live::EV_USE);
-                    args.push((TY_PTR, a));
-                    if let crate::fx::Base::Obj(o) = p.b {
+                    // Reuse an argument `eval_args` already built in its own object; else copy into one.
+                    let p = if let V::Mem(q) = v
+                        && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
+                    {
+                        self.built_args.swap_remove(i);
+                        q
+                    } else {
+                        let p = self.obj(tl.size, tl.align);
+                        self.store_v(p, v, &tl);
+                        p
+                    };
+                    args.push((TY_PTR, self.addr_as(p, crate::coro_live::EV_USE)));
+                    if let Base::Obj(o) = p.b {
                         arg_objs.push(o);
                     }
                 }
@@ -185,12 +182,12 @@ impl Fx<'_, '_, '_> {
             if a.0 != TY_I8 && a.1 % tsize(a.0).min(8) != 0 {
                 return Err(format!(
                     "misaligned call argument {i} (slot {}, ir type {}) of value {:?} type {}",
-                    a.1,
-                    a.0,
-                    vals.get(i),
-                    vals.get(i).map(|v| self.cx.show(v.1)).unwrap_or_default()
+                    a.1, a.0, vals.get(i), vals.get(i).map(|v| self.cx.show(v.1)).unwrap_or_default()
                 ));
             }
+        }
+        if tail {
+            return self.tail_call(target, &args, vals, ret, rpl, &arg_objs);
         }
         let rty = match rabi {
             Abi::W8 => Some(match rtl.sc {
@@ -200,11 +197,7 @@ impl Fx<'_, '_, '_> {
             Abi::W16 => Some(TY_I128),
             _ => None,
         };
-        if tail {
-            return self.tail_call(target, &args, vals, ret, rpl, &arg_objs);
-        }
-        // Forward GPR scalar call results (`TY_I8..=TY_I64 | TY_PTR`) directly into an alias-free `Base::Fr`
-        // destination slot (set by `final_call` after argument evaluation so nested helper calls cannot steal it).
+        // Forward GPR scalar call results directly into an alias-free `Base::Fr` destination slot.
         let direct_sc = if rabi == Abi::W8
             && let Some(ty) = rtl.sc
             && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
@@ -219,23 +212,13 @@ impl Fx<'_, '_, '_> {
             None
         };
         let r = if let Some((ds, ty)) = direct_sc {
-            match target {
-                Target::Direct(f) => self.with_pad(|b| b.call(f, &args, None)),
-                Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, None)),
-            };
+            self.call_target(target, &args, None, true);
             self.b.op(OP_RETVAL, ty, 0, ds, 0, 0);
             Some(ds)
         } else {
-            match target {
-                Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
-                Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
-            }
+            self.call_target(target, &args, rty, true)
         };
-        if self.colouring() {
-            for o in arg_objs {
-                self.coro_event(crate::coro_live::EV_USE, o);
-            }
-        }
+        self.note_arg_objs(&arg_objs);
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
             self.b.block();
@@ -244,23 +227,20 @@ impl Fx<'_, '_, '_> {
         Ok(match (rabi, r) {
             (Abi::Zst, _) => V::Zst,
             (Abi::Ind, _) => V::Mem(rpl.unwrap()),
-            (Abi::W8, Some(s)) | (Abi::W16, Some(s)) => match rtl.sc {
-                // The result register's slot is word-sized; a narrower value read from it in place must be within
-                // that narrower type's direct reach, else it moves to a slot of its own.
+            (Abi::W8 | Abi::W16, Some(s)) => match rtl.sc {
+                // Word-sized result slot: a narrower value outside its direct reach moves to a slot of its own.
                 Some(ty) if tsize(ty) < 8 && s + tsize(ty) > crate::place::reach(ty) => {
-                    V::Sc(self.ld(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }, ty), ty)
+                    V::Sc(self.ld(fr_pl(s), ty), ty)
                 }
                 Some(ty) => V::Sc(s, ty),
-                None => V::Mem(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
+                None => V::Mem(fr_pl(s)),
             },
             _ => V::Zst,
         })
     }
 
-    /// The call of `become f(..)`, its arguments marshalled: every live local and temporary is dropped, then the call
-    /// replaces this frame (`TailCall`: the arguments in registers, the result where this function's caller wants
-    /// it). When an argument lives in this frame (a by-pointer copy, a stack word) or the result would, it is an
-    /// ordinary call (without a landing pad: the drops are done) whose result is returned.
+    /// `become f(..)` with arguments marshalled: drop live locals/temps, then `TailCall` (or ordinary call + return
+    /// when any argument or the result lives in this frame).
     fn tail_call(
         &mut self,
         target: Target,
@@ -291,23 +271,12 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         let saved = self.unwind_override.replace(0);
-        let r = match target {
-            Target::Direct(f) => self.b.call(f, args, rty),
-            Target::Indirect(p) => self.b.call_ind(p, args, rty),
-        };
+        let r = self.call_target(target, args, rty, false);
         self.unwind_override = saved;
-        // (When colouring, the call reads its arguments' objects and writes its result's: `emit_call`.)
-        if self.colouring() {
-            for &o in arg_objs {
-                self.coro_event(crate::coro_live::EV_USE, o);
-            }
-        }
+        self.note_arg_objs(arg_objs);
         let v = match (rabi, r, rpl) {
             (Abi::Ind, _, Some(p)) => V::Mem(p),
-            (Abi::W8 | Abi::W16, Some(s), _) => {
-                let p = Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None };
-                self.load_v(p, &rtl)
-            }
+            (Abi::W8 | Abi::W16, Some(s), _) => self.load_v(fr_pl(s), &rtl),
             _ => V::Zst,
         };
         self.emit_ret_value(Some((v, ret)), false)?;
@@ -344,9 +313,7 @@ impl Fx<'_, '_, '_> {
                 return Ok(v);
             }
             let mut vals = self.eval_args(&argn)?;
-            if let Some(sig) = self.splat_sig(def, &args)? {
-                self.splat_args(sig, &mut vals, true)?;
-            }
+            self.maybe_splat(def, &args, &mut vals, true)?;
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(seg) = seg {
                 self.site = seg;
@@ -359,13 +326,10 @@ impl Fx<'_, '_, '_> {
         match self.cx.tkind(ct) {
             tk::FN_DEF => {
                 let e = self.cx.ent(ct);
-                // An LLVM intrinsic of core_arch: its immediates are read from the argument nodes (`llvm.rs`).
                 if let Some(v) = self.arch_call(e[1], argn, ret)? {
                     return Ok(v);
                 }
                 let mut args = self.cx.list(e[2]);
-                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish, which gives
-                // every const argument a value: the checker leaves the legacy form's without one).
                 let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
                 let open = args.iter().any(|&c| {
                     c & concorde_ty::consts::CONST_TAG != 0
@@ -380,9 +344,7 @@ impl Fx<'_, '_, '_> {
                 }
                 let rest: Vec<u32> =
                     argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a).collect();
-                if let Some(d) = rdst
-                    && matches!(self.cx.w.kind(e[1]), dk::STRUCT | dk::VARIANT)
-                {
+                if let Some(d) = rdst && matches!(self.cx.w.kind(e[1]), dk::STRUCT | dk::VARIANT) {
                     return self.ctor_into(e[1], ret, &rest, d);
                 }
                 if rest.len() == 2
@@ -394,9 +356,7 @@ impl Fx<'_, '_, '_> {
                     return Ok(v);
                 }
                 let mut vals = self.eval_args(&rest)?;
-                if let Some(sig) = self.splat_sig(e[1], &args)? {
-                    self.splat_args(sig, &mut vals, false)?;
-                }
+                self.maybe_splat(e[1], &args, &mut vals, false)?;
                 self.final_call(e[1], args, vals, ret, rdst)
             }
             tk::FN_PTR => {
@@ -404,9 +364,7 @@ impl Fx<'_, '_, '_> {
                 let p = self.sc(cv, TY_PTR)?;
                 let mut vals = self.eval_args(argn)?;
                 self.splat_args(ct, &mut vals, false)?;
-                // A call through `F: Fn*` that `F = fn(..)` makes (the checked callee is not a fn pointer itself):
-                // rustc's `FnPtrShim`, a function of its own (`<fn() as FnOnce<()>>::call_once` in backtraces), the
-                // vtable entry's shim given the pointer's place (`lower_once_shim`).
+                // `F: Fn*` with `F = fn(..)`: rustc's `FnPtrShim` (`lower_once_shim`).
                 let raw = self.tb.ty[callee as usize];
                 if self.cx.tkind(raw) != tk::FN_PTR
                     && let Some((def, a)) = self.tb.callee.get(&n).cloned()
@@ -486,21 +444,17 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(bp, &btl))
     }
 
-    /// `#[rustc_splat]` (`fnh::SPLAT_SHIFT` in the callee's signature `sig`, a `FN_PTR` type): the arguments at the
-    /// splatted input's place, one per element of its tuple, become that tuple, which the callee takes. A method call's
-    /// splatted `self` is its receiver itself (`method`).
-    /// The signature of fn `def` with `args` when it has a `#[rustc_splat]` input (`None`, without substituting, for
-    /// the others).
-    fn splat_sig(&mut self, def: u32, args: &[u32]) -> R<Option<u32>> {
+    fn maybe_splat(&mut self, def: u32, args: &[u32], vals: &mut Vec<(V, u32)>, method: bool) -> R<()> {
         let t = self.cx.w.ty_of.get(def as usize).copied().unwrap_or(0);
         if t == 0 || self.cx.tkind(t) != tk::FN_PTR {
-            return Ok(None);
+            return Ok(());
         }
         let lid = self.cx.ent(t)[1];
         if concorde_ty::consts::fnh::splat(self.cx.tcx().list(lid)[0]).is_none() {
-            return Ok(None);
+            return Ok(());
         }
-        self.cx.mono(t, args).map(Some)
+        let sig = self.cx.mono(t, args)?;
+        self.splat_args(sig, vals, method)
     }
 
     fn splat_args(&mut self, sig: u32, vals: &mut Vec<(V, u32)>, method: bool) -> R<()> {
@@ -602,23 +556,14 @@ impl Fx<'_, '_, '_> {
                         self.note_move(callee);
                     }
                 }
-                if let Some(v) = self.try_inline_closure(e[1], &key_args, t, pl, &arg_vals, ret)? {
-                    return Ok(v);
-                }
-                let key = Key::new(kind::CLOSURE, e[1], key_args);
-                let f = self.cx.func_id(self.b.m, key);
-                let env = coro_env.unwrap_or_else(|| self.addr(pl));
-                let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
-                vals.extend(arg_vals);
-                self.emit_call(Target::Direct(f), &vals, ret)
+                // `emit_closure_call` always returns `Ok(Some(_))`, so return `R<V>` directly.
+                self.emit_closure_call(e[1], key_args, t, pl, coro_env, arg_vals, ret)
             }
             tk::FN_DEF => {
                 let e = self.cx.ent(t);
                 let args = self.cx.list(e[2]);
                 let mut vals = self.eval_args(argn)?;
-                if let Some(sig) = self.splat_sig(e[1], &args)? {
-                    self.splat_args(sig, &mut vals, false)?;
-                }
+                self.maybe_splat(e[1], &args, &mut vals, false)?;
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
@@ -630,15 +575,12 @@ impl Fx<'_, '_, '_> {
             tk::DYN => {
                 let (def, args) = self.tb.callee.get(&n).cloned().ok_or("dyn call without a callee")?;
                 let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
-                // The checker may name the call on a box or reference of the object (`<Box<dyn Fn()> as Fn>::call`),
-                // which forwards to the object's method: call that one directly.
+                // A call named on a box/ref of the object forwards directly to the object's method.
                 if let Some(a0) = args.first_mut() {
                     *a0 = t;
                 }
                 let def = self.dyn_call_method(t, def)?;
-                if let Some(bp) = owned_box
-                    && self.cx.name_str(def) == "call_once"
-                {
+                if let Some(bp) = owned_box && self.cx.name_str(def) == "call_once" {
                     self.note_box_contents_moved(callee, bp);
                 }
                 let slot = match self.cx.resolve_instance(def, &args) {
@@ -648,23 +590,17 @@ impl Fx<'_, '_, '_> {
                     }
                     other => {
                         let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
-                        return Err(format!(
-                            "dyn call of {} <{}> is not virtual: {other:?}",
-                            self.cx.path(def),
-                            a.join(", ")
-                        ));
+                        return Err(format!("dyn call of {} <{}> is not virtual: {other:?}", self.cx.path(def), a.join(", ")));
                     }
                 };
                 let data = self.addr(pl);
                 let meta = pl.meta.ok_or("dyn place without a vtable")?;
-                let mut vals = vec![(V::Sc(data, TY_PTR), 0)];
-                vals[0].1 = self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0);
+                let mut vals = vec![(V::Sc(data, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0))];
                 vals.extend(self.eval_args(argn)?);
                 let fp = self.vtable_fn(meta, slot);
                 self.emit_call(Target::Indirect(fp), &vals, ret)
             }
-            // A type with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`; a reference, above): the impl's
-            // `extern "rust-call"` method, the arguments as one tuple.
+            // A type with its own `Fn*` impls: `extern "rust-call"` method with arguments packed as one tuple.
             tk::ADT | tk::REF | tk::REF_MUT if own_ref_impl || self.cx.tkind(t) == tk::ADT => {
                 let (def, args) = self.tb.callee.get(&n).cloned().ok_or("call of a struct without a callee")?;
                 let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
@@ -696,6 +632,25 @@ impl Fx<'_, '_, '_> {
             }
             _ => Err(format!("call of a value of type {}", self.cx.show(t))),
         }
+    }
+
+    fn emit_closure_call(
+        &mut self,
+        def: u32,
+        key_args: Vec<u32>,
+        clo_ty: u32,
+        pl: Pl,
+        coro_env: Option<Slot>,
+        mut arg_vals: Vec<(V, u32)>,
+        ret: u32,
+    ) -> R<V> {
+        if let Some(v) = self.try_inline_closure(def, &key_args, clo_ty, pl, &arg_vals, ret)? {
+            return Ok(v);
+        }
+        let f = self.cx.func_id(self.b.m, Key::new(kind::CLOSURE, def, key_args));
+        let env = coro_env.unwrap_or_else(|| self.addr(pl));
+        arg_vals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, clo_ty, 0)));
+        self.emit_call(Target::Direct(f), &arg_vals, ret)
     }
 
     /// In a closure, a callee `f: &mut F` of the enclosing fn that the closure captured only behind the reference
@@ -918,8 +873,7 @@ impl Fx<'_, '_, '_> {
                 let (d, vt) = self.dyn_receiver(recv, rt)?;
                 let fp = self.vtable_fn(vt, slot);
                 let mut v2 = vals.clone();
-                v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0));
-                // A method whose trait declaration tracks takes the caller's location through the vtable too.
+                v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0));
                 if self.cx.track_caller(def) {
                     let loc = self.caller_arg()?;
                     v2.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
@@ -937,14 +891,10 @@ impl Fx<'_, '_, '_> {
     fn shim_call(&mut self, method: u32, args: &[u32], builtin: &str, vals: Vec<(V, u32)>, ret: u32) -> R<V> {
         let name = self.cx.name_of(method);
         match builtin {
-            // `Clone::clone` of a builtin Copy type (tuples, arrays, fn pointers, closures): a bitwise copy.
             "clone" if name == "clone" => {
-                let (v, rt) = vals[0];
-                let (d, _) = self.ptr_parts(v, rt)?;
+                let (d, _) = self.ptr_parts(vals[0].0, vals[0].1)?;
                 let tl = self.tl(ret)?;
-                let p = Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: None };
-                let dst = self.obj(tl.size, tl.align);
-                // A tuple or closure that is not `Copy` clones its fields (a closure capturing a `String`).
+                let (p, dst) = (Pl::ptr(d), self.obj(tl.size, tl.align));
                 let fields = match self.cx.tkind(ret) {
                     tk::TUPLE => {
                         let l = self.cx.ent(ret)[1];
@@ -967,24 +917,20 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(self.load_v(dst, &tl))
             }
-            // `Clone::clone_from(&mut self, source: &Self)` of a builtin Copy/tuple/closure type: `*self = source.clone()`.
             "clone" if name == "clone_from" => {
                 let st = args[0];
                 let tl = self.tl(st)?;
                 if tl.size == 0 {
                     return Ok(V::Zst);
                 }
-                let (dv, dt) = vals[0];
-                let (sv, srt) = vals[1];
-                let (dd, _) = self.ptr_parts(dv, dt)?;
-                let (sd, _) = self.ptr_parts(sv, srt)?;
-                let dst = Pl { b: crate::fx::Base::Ptr(dd), off: 0, meta: None };
-                let src = Pl { b: crate::fx::Base::Ptr(sd), off: 0, meta: None };
+                let (dd, _) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                let (sd, _) = self.ptr_parts(vals[1].0, vals[1].1)?;
+                let (dst, src) = (Pl::ptr(dd), Pl::ptr(sd));
                 if self.cx.is_copy(st) {
                     self.copy(dst, src, tl.size);
                 } else {
                     let clone_m = self.cx.trait_fn(self.cx.w.parent(method), "clone")?;
-                    let cv = self.call_def(clone_m, vec![st], vec![(sv, srt)], st)?;
+                    let cv = self.call_def(clone_m, vec![st], vec![vals[1]], st)?;
                     let old = self.obj(tl.size, tl.align);
                     self.copy(old, dst, tl.size);
                     self.store_v(dst, cv, &tl);
@@ -994,16 +940,9 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(V::Zst)
             }
-            // `FnPtr::addr` of a fn pointer (by value): the pointer itself, as `*const ()`.
-            "fn_ptr_addr" if name == "addr" => {
-                let v = self.sc(vals[0].0, TY_PTR)?;
-                Ok(V::Sc(v, TY_PTR))
-            }
-            // `Fn*::call*` of a fn pointer / fn item (`f.call((x,))`, `FnOnce::call_once(f, args)`), or `call_once` of a
-            // closure by value: the arguments tuple untupled.
+            "fn_ptr_addr" if name == "addr" => Ok(V::Sc(self.sc(vals[0].0, TY_PTR)?, TY_PTR)),
             "fn_ptr" | "closure_once" if vals.len() == 2 => {
-                let (sv, sty) = vals[0];
-                let (tv, tt) = vals[1];
+                let ((sv, sty), (tv, tt)) = (vals[0], vals[1]);
                 let st = args[0];
                 let ttl = self.tl(tt)?;
                 let tp = self.v_place(tv, &ttl);
@@ -1013,19 +952,15 @@ impl Fx<'_, '_, '_> {
                     let ftl = self.tl(ft)?;
                     avals.push((self.load_v(fp, &ftl), ft));
                 }
-                // The value itself, in memory (`call`/`call_mut` take it by reference).
                 let by_ref = sty != st;
                 let spl = if by_ref {
-                    let (d, _) = self.ptr_parts(sv, sty)?;
-                    Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: None }
+                    Pl::ptr(self.ptr_parts(sv, sty)?.0)
                 } else {
                     let stl = self.tl(st)?;
                     self.v_place(sv, &stl)
                 };
                 let e = self.cx.ent(st);
                 match self.cx.tkind(st) {
-                    // rustc's `FnPtrShim`: a function of its own (`<fn() as FnOnce<()>>::call_once`, a frame in
-                    // backtraces), the vtable entry's shim (`lower_once_shim`), given the pointer's place.
                     tk::FN_PTR => {
                         let f = self.cx.func_id(self.b.m, Key::new(kind::ONCE, method, args.to_vec()));
                         let p = self.addr(spl);
@@ -1036,24 +971,12 @@ impl Fx<'_, '_, '_> {
                         let a = self.cx.list(e[2]);
                         self.call_def(e[1], a, avals, ret)
                     }
-                    // The closure moves (or is copied) into its by-move future.
                     tk::CLOSURE if self.is_by_move(ret) => self.by_move_value(ret, spl, st, &avals),
                     tk::CLOSURE => {
                         let cl = self.cx.list(e[2]);
                         let key_args = cl[..cl.len() - 3].to_vec();
-                        let v = if let Some(v) =
-                            self.try_inline_closure(e[1], &key_args, st, spl, &avals, ret)?
-                        {
-                            v
-                        } else {
-                            let key = Key::new(kind::CLOSURE, e[1], key_args);
-                            let f = self.cx.func_id(self.b.m, key);
-                            let env = self.addr(spl);
-                            avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
-                            self.emit_call(Target::Direct(f), &avals, ret)?
-                        };
-                        // (A `FnOnce` closure's body owns its environment; an `Fn` / `FnMut` one's is dropped here.)
-                        if !by_ref && cl[cl.len() - 3] != concorde_ty::consts::ty::INT0 + 2 {
+                        let v = self.emit_closure_call(e[1], key_args, st, spl, None, avals, ret)?;
+                        if !by_ref && cl[cl.len() - 3] != tyc::INT0 + 2 {
                             self.drop_value(spl, st)?;
                         }
                         Ok(v)
@@ -1061,7 +984,6 @@ impl Fx<'_, '_, '_> {
                     _ => Err(format!("shim {builtin} for {}", self.cx.show(st))),
                 }
             }
-            // `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine: its shim (`coro.rs`).
             "coroutine" => {
                 let key = self.cx.coro_key(args[0], kind::CORO_SHIM);
                 let f = self.cx.func_id(self.b.m, key);
@@ -1268,12 +1190,23 @@ impl Fx<'_, '_, '_> {
         use crate::cabi::CClass;
         let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
         let imp = self.b.m.import(&name);
-        // Every argument is made ready (loads, conversions, copies of aggregates) before the first register is set:
-        // the ops that move them into registers touch only their own register (`IR.md`, "Machine instructions").
-        // `(op, type, register or stack offset, slot, byte offset)`.
+        // `(op, type, register or stack offset, slot, byte offset or packed flag)`.
         let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];
         let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
         let align_stk = |stk: u32, align: u32| (stk + align - 1) & !(align - 1);
+        let push_stk = |moves: &mut Vec<(u8, u8, u32, Slot, u32)>, stk: &mut u32, ty: u8, s: Slot, sz: u32, packed: u32| {
+            *stk = align_stk(*stk, sz);
+            moves.push((OP_ARGSTK, ty, *stk, s, packed));
+            *stk += sz;
+        };
+        let push_gpr = |moves: &mut Vec<(u8, u8, u32, Slot, u32)>, ni: &mut u32, stk: &mut u32, ty: u8, s: Slot| {
+            if *ni < 8 {
+                moves.push((OP_ARG, ty, *ni, s, 0));
+                *ni += 1;
+            } else {
+                push_stk(moves, stk, ty, s, 8, 1);
+            }
+        };
         let fixed = self.variadic_fixed(def);
         for (i, &(v, t)) in vals.iter().enumerate() {
             if fixed.is_some_and(|n| i >= n) {
@@ -1281,34 +1214,20 @@ impl Fx<'_, '_, '_> {
             }
             let tl = self.tl(t)?;
             let Some(ty) = tl.sc else {
-                // An aggregate (`cabi.rs`), following Apple `aarch64-apple-darwin` ABI: composites never split across
-                // registers and stack; non-HFA composites on the stack are 8-byte aligned and 8-byte multiples, while
-                // HFAs pack by element alignment (`4` for `f32`, `8` for `f64`).
+                // Apple `aarch64-apple-darwin` ABI: composites never split across regs and stack.
                 match self.c_class(t)? {
                     CClass::Ignore => {}
                     CClass::Words(n) => {
                         let p = self.c_copy(v, t)?;
-                        if ni + n <= 8 {
-                            for k in 0..n {
-                                let w = self.tmp(TY_I64);
-                                self.b.load(TY_I64, w, p, 8 * k);
-                                moves.push((OP_ARG, TY_I64, ni, w, 0));
-                                ni += 1;
-                            }
-                        } else {
-                            ni = 8;
-                            stk = align_stk(stk, 8);
-                            for k in 0..n {
-                                let w = self.tmp(TY_I64);
-                                self.b.load(TY_I64, w, p, 8 * k);
-                                moves.push((OP_ARGSTK, TY_I64, stk, w, 1));
-                                stk += 8;
-                            }
+                        if ni + n > 8 { ni = 8; }
+                        for k in 0..n {
+                            let w = self.tmp(TY_I64);
+                            self.b.load(TY_I64, w, p, 8 * k);
+                            push_gpr(&mut moves, &mut ni, &mut stk, TY_I64, w);
                         }
                     }
                     CClass::Hfa(fty, n) => {
-                        let p = self.c_copy(v, t)?;
-                        let w = if fty == TY_F32 { 4 } else { 8 };
+                        let (p, w) = (self.c_copy(v, t)?, if fty == TY_F32 { 4 } else { 8 });
                         if nf + n <= 8 {
                             for k in 0..n {
                                 moves.push((OP_VLD, fty, nf, p, w * k));
@@ -1316,25 +1235,16 @@ impl Fx<'_, '_, '_> {
                             }
                         } else {
                             nf = 8;
-                            stk = align_stk(stk, w);
                             for k in 0..n {
                                 let f = self.tmp(fty);
                                 self.b.load(fty, f, p, w * k);
-                                moves.push((OP_ARGSTK, fty, stk, f, 1));
-                                stk += w;
+                                push_stk(&mut moves, &mut stk, fty, f, w, 1);
                             }
                         }
                     }
                     CClass::Indirect => {
                         let p = self.c_copy(v, t)?;
-                        if ni < 8 {
-                            moves.push((OP_ARG, TY_PTR, ni, p, 0));
-                            ni += 1;
-                        } else {
-                            stk = align_stk(stk, 8);
-                            moves.push((OP_ARGSTK, TY_PTR, stk, p, 1));
-                            stk += 8;
-                        }
+                        push_gpr(&mut moves, &mut ni, &mut stk, TY_PTR, p);
                     }
                 }
                 continue;
@@ -1346,10 +1256,7 @@ impl Fx<'_, '_, '_> {
                         moves.push((OP_ARGF, ty, nf, s, 0));
                         nf += 1;
                     } else {
-                        let sz = if ty == TY_F32 { 4 } else { 8 };
-                        stk = align_stk(stk, sz);
-                        moves.push((OP_ARGSTK, ty, stk, s, 1));
-                        stk += sz;
+                        push_stk(&mut moves, &mut stk, ty, s, if ty == TY_F32 { 4 } else { 8 }, 1);
                     }
                 }
                 TY_I8 | TY_I16 | TY_I32 => {
@@ -1358,26 +1265,12 @@ impl Fx<'_, '_, '_> {
                         moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s, 0));
                         ni += 1;
                     } else {
-                        // On Apple `aarch64-apple-darwin`, plain scalars, C-like enums, and `#[repr(transparent)]`
-                        // wrappers pack to their natural width/alignment on the stack, whereas non-transparent
-                        // composite structs/tuples occupy an 8-byte-aligned 8-byte slot.
-                        let composite = match self.cx.kind_of(t) {
-                            concorde_layout::tycx::Kind::Adt(a) => {
-                                !a.repr.transparent && a.kind != concorde_layout::AdtKind::Enum
-                            }
-                            concorde_layout::tycx::Kind::Tuple(_) => true,
-                            _ => false,
-                        };
-                        if composite {
-                            stk = align_stk(stk, 8);
-                            moves.push((OP_ARGSTK, ty, stk, s, 0));
-                            stk += 8;
-                        } else {
-                            let sz = tsize(ty);
-                            stk = align_stk(stk, sz);
-                            moves.push((OP_ARGSTK, ty, stk, s, 1));
-                            stk += sz;
-                        }
+                        let composite = matches!(
+                            self.cx.kind_of(t),
+                            concorde_layout::tycx::Kind::Adt(a) if !a.repr.transparent && a.kind != concorde_layout::AdtKind::Enum
+                        ) || matches!(self.cx.kind_of(t), concorde_layout::tycx::Kind::Tuple(_));
+                        let (sz, packed) = if composite { (8, 0) } else { (tsize(ty), 1) };
+                        push_stk(&mut moves, &mut stk, ty, s, sz, packed);
                     }
                 }
                 TY_I128 => {
@@ -1386,37 +1279,20 @@ impl Fx<'_, '_, '_> {
                         ni += 2;
                     } else {
                         ni = 8;
-                        stk = align_stk(stk, 16);
-                        moves.push((OP_ARGSTK, ty, stk, s, 1));
-                        stk += 16;
+                        push_stk(&mut moves, &mut stk, ty, s, 16, 1);
                     }
                 }
-                _ => {
-                    if ni < 8 {
-                        moves.push((OP_ARG, ty, ni, s, 0));
-                        ni += 1;
-                    } else {
-                        stk = align_stk(stk, 8);
-                        moves.push((OP_ARGSTK, ty, stk, s, 1));
-                        stk += 8;
-                    }
-                }
+                _ => push_gpr(&mut moves, &mut ni, &mut stk, ty, s),
             }
         }
         if stk > crate::fx::OUT_ARGS {
             return Err("C call with more stack arguments than reserved".into());
         }
-        // A C-variadic fn (`printf(fmt, ...)`): Apple arm64 passes the variadic part on the stack, 8 bytes per
-        // argument after C's default promotions (`f32` to `f64`, narrow integers to `int`), starting at an 8-byte
-        // aligned offset after any named stack arguments.
         if let Some(n) = fixed {
             self.variadic_args(&vals[n.min(vals.len())..], align_stk(stk, 8))?;
         }
-        // An aggregate result: in registers, stored to a temporary after the call, or in memory the callee writes
-        // through `x8` (`OP_ARGS` with `(TY_PTR, flags = 0)` loads `x8` directly without taking a GP arg register).
         let rtl = self.tl(ret)?;
         let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.c_class(ret)?) } else { None };
-        // (Its address is taken before the call: nothing may run between the call and the moves out of its registers.)
         let rmem = match rclass {
             Some(CClass::Ignore) | None => None,
             Some(_) => {
@@ -1434,7 +1310,6 @@ impl Fx<'_, '_, '_> {
                 _ => self.b.op(op, ty, at as u16, 0, s, 0),
             }
         }
-        // A `C-unwind` callee may unwind into this frame (a foreign exception, `_Unwind_RaiseException`): it gets a pad.
         let pad = match self.cx.abi_name(def) {
             Some("C-unwind" | "system-unwind") => self.unwind_pad(),
             _ => 0,
@@ -1465,11 +1340,7 @@ impl Fx<'_, '_, '_> {
         }
         let Some(ty) = rtl.sc else { return Ok(V::Zst) };
         let d = self.tmp(ty);
-        if ty == TY_F32 || ty == TY_F64 {
-            self.b.op(OP_RETVALF, ty, 0, d, 0, 0);
-        } else {
-            self.b.op(OP_RETVAL, ty, 0, d, 0, 0);
-        }
+        self.b.op(if ty == TY_F32 || ty == TY_F64 { OP_RETVALF } else { OP_RETVAL }, ty, 0, d, 0, 0);
         Ok(V::Sc(d, ty))
     }
 
@@ -1479,15 +1350,13 @@ impl Fx<'_, '_, '_> {
             return Err("reify of a non-fn-item".into());
         }
         let e = self.cx.ent(t);
-        let args = self.cx.list(e[2]);
-        let def = e[1];
+        let (def, args) = (e[1], self.cx.list(e[2]));
         let key = if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
             Key::new(kind::CTOR, def, args)
         } else {
             match self.cx.resolve_instance(def, &args) {
                 Instance::Item { def, args } if self.cx.track_caller(def) => Key::new(kind::TRACK, def, args),
                 Instance::Item { def, args } => Key::item(def, args),
-                // A method of a `dyn Tr` (`<dyn Tr>::m`, `Tr::m` with `Self = dyn Tr`): a shim that calls the slot.
                 Instance::Virtual { method, .. } => {
                     self.cx.sh.mark_virt_called(method);
                     Key::new(kind::VIRT, def, args)
@@ -1500,8 +1369,4 @@ impl Fx<'_, '_, '_> {
         self.b.func_addr(d, f);
         Ok(d)
     }
-}
-
-fn ty_unit() -> u32 {
-    concorde_ty::consts::ty::UNIT
 }

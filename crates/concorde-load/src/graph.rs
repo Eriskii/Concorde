@@ -247,10 +247,6 @@ pub fn crate_id(name: &str) -> Option<CrateId> {
     STD_GRAPH.iter().position(|c| c.name == name).map(|i| i as CrateId)
 }
 
-/// Modules that are recorded but not read until something asks for them: `(crate, module path from the crate
-/// root)`. `core::arch` re-exports `core_arch` (stdarch) and `core::simd` re-exports `core_simd` (portable-simd).
-pub static LAZY_MODULES: &[(CrateId, &[&str])] = &[(CORE, &["core_arch"]), (CORE, &["core_simd"])];
-
 /// `mod` declarations that an item-position macro invocation expands to, for the macros of the std graph that do
 /// it: `(crate, macro name, modules)`. libc's `prelude!()` declares `mod types;` at each call site. Only these
 /// are known; a `macro_rules!` in a user crate that declares modules is not followed (needs macro expansion).

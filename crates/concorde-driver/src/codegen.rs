@@ -111,238 +111,36 @@ fn libsystem_handle() -> usize {
     })
 }
 
-/// Core symbols guaranteed present in macOS `/usr/lib/libSystem.B.dylib` (post leading-`_` strip), skipping `dlsym`.
-#[cfg(test)]
-const KNOWN_LIBSYSTEM: &[&str] = &[
-    "malloc",
-    "free",
-    "realloc",
-    "calloc",
-    "posix_memalign",
-    "memcpy",
-    "memmove",
-    "memset",
-    "memcmp",
-    "memchr",
-    "bcmp",
-    "strlen",
-    "strnlen",
-    "strcmp",
-    "strncmp",
-    "abort",
-    "_exit",
-    "exit",
-    "write",
-    "read",
-    "pread",
-    "pwrite",
-    "open",
-    "close",
-    "fstat",
-    "stat",
-    "lstat",
-    "lseek",
-    "fcntl",
-    "ioctl",
-    "dup",
-    "dup2",
-    "pipe",
-    "poll",
-    "mmap",
-    "munmap",
-    "mprotect",
-    "madvise",
-    "sysconf",
-    "sysctl",
-    "sysctlbyname",
-    "getpid",
-    "getuid",
-    "geteuid",
-    "getgid",
-    "getegid",
-    "getcwd",
-    "getenv",
-    "setenv",
-    "unsetenv",
-    "sigaction",
-    "sigaltstack",
-    "pthread_create",
-    "pthread_join",
-    "pthread_detach",
-    "pthread_self",
-    "pthread_mutex_init",
-    "pthread_mutex_destroy",
-    "pthread_mutex_lock",
-    "pthread_mutex_trylock",
-    "pthread_mutex_unlock",
-    "pthread_mutexattr_init",
-    "pthread_mutexattr_settype",
-    "pthread_mutexattr_destroy",
-    "pthread_cond_init",
-    "pthread_cond_destroy",
-    "pthread_cond_wait",
-    "pthread_cond_timedwait",
-    "pthread_cond_signal",
-    "pthread_cond_broadcast",
-    "pthread_rwlock_rdlock",
-    "pthread_rwlock_wrlock",
-    "pthread_rwlock_unlock",
-    "pthread_rwlock_destroy",
-    "pthread_key_create",
-    "pthread_key_delete",
-    "pthread_getspecific",
-    "pthread_setspecific",
-    "pthread_attr_init",
-    "pthread_attr_destroy",
-    "pthread_attr_setstacksize",
-    "clock_gettime",
-    "gettimeofday",
-    "nanosleep",
-    "sched_yield",
-    "dlopen",
-    "dlsym",
-    "dlclose",
-    "dladdr",
-    "backtrace",
-    "backtrace_symbols",
-    "__error",
-    "_tlv_bootstrap",
-    "_Unwind_Resume",
-    "_Unwind_RaiseException",
-    "_Unwind_DeleteException",
-    "_Unwind_GetIP",
-    "_Unwind_SetIP",
-    "_Unwind_GetGR",
-    "_Unwind_SetGR",
-    "_Unwind_GetRegionStart",
-    "_Unwind_GetLanguageSpecificData",
-    "_Unwind_GetIPInfo",
-    "_Unwind_Backtrace",
-    "mach_absolute_time",
-    "mach_timebase_info",
-    "os_unfair_lock_lock",
-    "os_unfair_lock_unlock",
-    "os_unfair_lock_trylock",
-    "arc4random_buf",
-    "getentropy",
-];
-
-fn is_known_libsystem(sym: &str) -> bool {
-    matches!(
-        sym,
-        "malloc"
-            | "free"
-            | "realloc"
-            | "calloc"
-            | "posix_memalign"
-            | "memcpy"
-            | "memmove"
-            | "memset"
-            | "memcmp"
-            | "memchr"
-            | "bcmp"
-            | "strlen"
-            | "strnlen"
-            | "strcmp"
-            | "strncmp"
-            | "abort"
-            | "_exit"
-            | "exit"
-            | "write"
-            | "read"
-            | "pread"
-            | "pwrite"
-            | "open"
-            | "close"
-            | "fstat"
-            | "stat"
-            | "lstat"
-            | "lseek"
-            | "fcntl"
-            | "ioctl"
-            | "dup"
-            | "dup2"
-            | "pipe"
-            | "poll"
-            | "mmap"
-            | "munmap"
-            | "mprotect"
-            | "madvise"
-            | "sysconf"
-            | "sysctl"
-            | "sysctlbyname"
-            | "getpid"
-            | "getuid"
-            | "geteuid"
-            | "getgid"
-            | "getegid"
-            | "getcwd"
-            | "getenv"
-            | "setenv"
-            | "unsetenv"
-            | "sigaction"
-            | "sigaltstack"
-            | "pthread_create"
-            | "pthread_join"
-            | "pthread_detach"
-            | "pthread_self"
-            | "pthread_mutex_init"
-            | "pthread_mutex_destroy"
-            | "pthread_mutex_lock"
-            | "pthread_mutex_trylock"
-            | "pthread_mutex_unlock"
-            | "pthread_mutexattr_init"
-            | "pthread_mutexattr_settype"
-            | "pthread_mutexattr_destroy"
-            | "pthread_cond_init"
-            | "pthread_cond_destroy"
-            | "pthread_cond_wait"
-            | "pthread_cond_timedwait"
-            | "pthread_cond_signal"
-            | "pthread_cond_broadcast"
-            | "pthread_rwlock_rdlock"
-            | "pthread_rwlock_wrlock"
-            | "pthread_rwlock_unlock"
-            | "pthread_rwlock_destroy"
-            | "pthread_key_create"
-            | "pthread_key_delete"
-            | "pthread_getspecific"
-            | "pthread_setspecific"
-            | "pthread_attr_init"
-            | "pthread_attr_destroy"
-            | "pthread_attr_setstacksize"
-            | "clock_gettime"
-            | "gettimeofday"
-            | "nanosleep"
-            | "sched_yield"
-            | "dlopen"
-            | "dlsym"
-            | "dlclose"
-            | "dladdr"
-            | "backtrace"
-            | "backtrace_symbols"
-            | "__error"
-            | "_tlv_bootstrap"
-            | "_Unwind_Resume"
-            | "_Unwind_RaiseException"
-            | "_Unwind_DeleteException"
-            | "_Unwind_GetIP"
-            | "_Unwind_SetIP"
-            | "_Unwind_GetGR"
-            | "_Unwind_SetGR"
-            | "_Unwind_GetRegionStart"
-            | "_Unwind_GetLanguageSpecificData"
-            | "_Unwind_GetIPInfo"
-            | "_Unwind_Backtrace"
-            | "mach_absolute_time"
-            | "mach_timebase_info"
-            | "os_unfair_lock_lock"
-            | "os_unfair_lock_unlock"
-            | "os_unfair_lock_trylock"
-            | "arc4random_buf"
-            | "getentropy"
-    )
+macro_rules! libsystem_syms {
+    ($($s:literal),* $(,)?) => {
+        /// Core symbols guaranteed present in macOS `/usr/lib/libSystem.B.dylib` (post leading-`_` strip), skipping `dlsym`.
+        fn is_known_libsystem(sym: &str) -> bool {
+            matches!(sym, $($s)|*)
+        }
+        #[cfg(test)]
+        const KNOWN_LIBSYSTEM: &[&str] = &[$($s),*];
+    };
 }
+
+libsystem_syms!(
+    "malloc", "free", "realloc", "calloc", "posix_memalign", "memcpy", "memmove", "memset", "memcmp", "memchr", "bcmp",
+    "strlen", "strnlen", "strcmp", "strncmp", "abort", "_exit", "exit", "write", "read", "pread", "pwrite", "open",
+    "close", "fstat", "stat", "lstat", "lseek", "fcntl", "ioctl", "dup", "dup2", "pipe", "poll", "mmap", "munmap",
+    "mprotect", "madvise", "sysconf", "sysctl", "sysctlbyname", "getpid", "getuid", "geteuid", "getgid", "getegid",
+    "getcwd", "getenv", "setenv", "unsetenv", "sigaction", "sigaltstack", "pthread_create", "pthread_join",
+    "pthread_detach", "pthread_self", "pthread_mutex_init", "pthread_mutex_destroy", "pthread_mutex_lock",
+    "pthread_mutex_trylock", "pthread_mutex_unlock", "pthread_mutexattr_init", "pthread_mutexattr_settype",
+    "pthread_mutexattr_destroy", "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_wait",
+    "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast", "pthread_rwlock_rdlock",
+    "pthread_rwlock_wrlock", "pthread_rwlock_unlock", "pthread_rwlock_destroy", "pthread_key_create",
+    "pthread_key_delete", "pthread_getspecific", "pthread_setspecific", "pthread_attr_init", "pthread_attr_destroy",
+    "pthread_attr_setstacksize", "clock_gettime", "gettimeofday", "nanosleep", "sched_yield", "dlopen", "dlsym",
+    "dlclose", "dladdr", "backtrace", "backtrace_symbols", "__error", "_tlv_bootstrap", "_Unwind_Resume",
+    "_Unwind_RaiseException", "_Unwind_DeleteException", "_Unwind_GetIP", "_Unwind_SetIP", "_Unwind_GetGR",
+    "_Unwind_SetGR", "_Unwind_GetRegionStart", "_Unwind_GetLanguageSpecificData", "_Unwind_GetIPInfo",
+    "_Unwind_Backtrace", "mach_absolute_time", "mach_timebase_info", "os_unfair_lock_lock", "os_unfair_lock_unlock",
+    "os_unfair_lock_trylock", "arc4random_buf", "getentropy",
+);
 
 fn is_missing_sym(h: usize, name: &str) -> bool {
     let sym = name.strip_prefix('_').unwrap_or(name);

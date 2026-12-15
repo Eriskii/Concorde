@@ -1,6 +1,6 @@
 //! The streaming loader against the level-by-level one: every column and table must be identical, on the std graph
-//! (lazy and eager) and on user trees that stress discovery on tokens, and a tree whose discovery on tokens is wrong
-//! must make the streaming load fall back (not load a file rustc would not).
+//! and on user trees that stress discovery on tokens, and a tree whose discovery on tokens is wrong must make the
+//! streaming load fall back (not load a file rustc would not).
 
 mod support;
 
@@ -14,10 +14,9 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
-fn std_opts(lazy: bool) -> LoadOptions {
+fn std_opts(doc_includes: bool) -> LoadOptions {
     let mut o = LoadOptions::new(library());
-    o.lazy = lazy;
-    o.doc_includes = !lazy;
+    o.doc_includes = doc_includes;
     o
 }
 
@@ -32,12 +31,12 @@ fn both(threads: usize, mk: impl Fn() -> LoadOptions) -> (Loaded, Loaded) {
 #[test]
 fn std_graph_loads_the_same_both_ways() {
     crash_report();
-    for lazy in [true, false] {
-        let (s, l) = both(8, || std_opts(lazy));
-        assert!(s.stats.stream.is_some(), "lazy={lazy}: the streaming load fell back");
+    for doc_includes in [false, true] {
+        let (s, l) = both(8, || std_opts(doc_includes));
+        assert!(s.stats.stream.is_some(), "doc_includes={doc_includes}: the streaming load fell back");
         assert!(l.stats.stream.is_none());
-        assert_eq!(first_difference(&s, &l), None, "lazy={lazy}");
-        assert_eq!(digest(&s), digest(&l), "lazy={lazy}");
+        assert_eq!(first_difference(&s, &l), None, "doc_includes={doc_includes}");
+        assert_eq!(digest(&s), digest(&l), "doc_includes={doc_includes}");
         // Same tables, not just the same digest.
         assert_eq!(s.file_start, l.file_start);
         assert_eq!(s.modules.len(), l.modules.len());

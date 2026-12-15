@@ -12,60 +12,34 @@ use crate::R;
 use concorde_codegen::ir::{ModuleBuf, Op, RelocTarget};
 use concorde_codegen::opcodes::*;
 
-// The fake addresses of each kind of memory: distinct, aligned to 2^36 and odd-looking, so that a value a const
-// evaluates to tells its pointers from its integers by their region (`Word`; an integer that equals one is implausible,
-// and rustc's const evaluation rejects pointer-to-integer conversions).
+/// Fake addresses for each memory kind, distinct and aligned to 2^36 so evaluated words distinguish pointers from ints.
 const RO_BASE: u64 = 0x0000_6F10_0000_0000;
 const DATA_BASE: u64 = 0x0000_6F20_0000_0000;
 const STACK_BASE: u64 = 0x0000_6F30_0000_0000;
-/// Allocation `i` of the const heap (`const_allocate`) is at `HEAP_BASE + (i << HEAP_SHIFT)`.
 const HEAP_BASE: u64 = 0x0000_6F40_0000_0000;
 const HEAP_SHIFT: u32 = 24;
 const FUNC_BASE: u64 = 0x0000_6F50_0000_0000;
-/// A promoted zero-sized value's address in const evaluation is `ZST_BASE + align`: an allocation of its own for
-/// `ptr_guaranteed_cmp`, and the integer `align` (as at run time) in an evaluated value.
+/// Promoted ZST address (`ZST_BASE + align`) for `ptr_guaranteed_cmp`, converted back to `align` in results.
 pub const ZST_BASE: u64 = 0x0000_6F60_0000_0000;
 const REGION: u64 = 1 << 36;
-/// The stack's fake addresses end at `STACK_TOP`; its memory covers the top `mem.len()` bytes below: `STACK_SIZE` at
-/// first, grown (doubled, the contents kept at the top) up to `STACK_MAX` when a frame or a result needs more (a
-/// `[u8; 32 << 20]` built in a const's frame, tests/ui `mir/mir_heavy_promoted.rs`). No evaluation of std hello's
-/// grows it; a new stack is zeroed memory, so a larger first size costs every new one (the shards make about 60:
-/// at 8 MiB each, about 3% of lowering's CPU went to zeroing them).
 const STACK_SIZE: usize = 256 << 10;
-/// The page size (`stack_ahead`).
 const PAGE: usize = 16 << 10;
 const STACK_MAX: usize = 256 << 20;
 const STACK_TOP: u64 = STACK_BASE + STACK_MAX as u64;
 const STEP_BUDGET: u64 = 50_000_000;
 
-/// The fake address of rodata offset `o`.
-pub fn ro_addr(o: u32) -> u64 {
-    RO_BASE + o as u64
-}
-
-/// The fake address of data offset `o`.
-pub fn data_addr(o: u32) -> u64 {
-    DATA_BASE + o as u64
-}
-
-/// The fake address of const heap allocation `i`.
-pub fn heap_addr(i: u32) -> u64 {
-    HEAP_BASE + ((i as u64) << HEAP_SHIFT)
-}
+pub fn ro_addr(o: u32) -> u64 { RO_BASE + o as u64 }
+pub fn data_addr(o: u32) -> u64 { DATA_BASE + o as u64 }
+pub fn heap_addr(i: u32) -> u64 { HEAP_BASE + ((i as u64) << HEAP_SHIFT) }
 
 /// What a pointer-sized word of memory is, by its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Word {
     Int(u64),
-    /// Rodata offset.
     Ro(u32),
-    /// Data image offset.
     Data(u32),
-    /// Const heap allocation and offset in it.
     Heap(u32, u32),
-    /// Function id and offset.
     Func(u32, u32),
-    /// The address of a promoted zero-sized value (its alignment at run time).
     Zst(u64),
     Stack,
 }
@@ -93,12 +67,17 @@ struct Frame {
     caller_sp: u64,
 }
 
-/// The fake address a relocation of the data image holds.
 fn fake_addr(r: &concorde_codegen::ir::Reloc) -> u64 {
     match r.target {
         RelocTarget::Rodata(o) => RO_BASE + (o + r.addend) as u64,
         RelocTarget::Data(o) => DATA_BASE + (o + r.addend) as u64,
         RelocTarget::Func(f) => FUNC_BASE + f.0 as u64 * 16 + r.addend as u64,
+    }
+}
+
+fn patch_relocs(data: &mut [u8], m: &ModuleBuf, lo: usize, hi: usize) {
+    for r in m.relocs.iter().filter(|r| (lo..hi).contains(&(r.at as usize))) {
+        data[r.at as usize..r.at as usize + 8].copy_from_slice(&fake_addr(r).to_le_bytes());
     }
 }
 
@@ -185,17 +164,12 @@ impl State {
         }
     }
 
-    /// Resumes at the op that stopped the last run (`need_static`), whose static now has its value at data offset
-    /// `off` (`len` bytes) of `m`: the bytes and their pointers are copied into the image.
     pub fn resume_with_static(&mut self, m: &ModuleBuf, off: u32, len: u32) {
         self.pc = self.op_pc;
         let (lo, hi) = (off as usize, (off + len) as usize);
         if hi <= self.data.len() {
             self.data[lo..hi].copy_from_slice(&m.data[lo..hi]);
-            for r in m.relocs.iter().filter(|r| (lo..hi).contains(&(r.at as usize))) {
-                let v = fake_addr(r);
-                self.data[r.at as usize..r.at as usize + 8].copy_from_slice(&v.to_le_bytes());
-            }
+            patch_relocs(&mut self.data, m, lo, hi);
         }
     }
 
@@ -266,16 +240,11 @@ fn sext(v: u128, ty: u8) -> i128 {
 }
 
 impl<'m> Interp<'m> {
-    /// `ready(f)`: whether function `f` has its code in `m`.
     pub fn new(m: &'m ModuleBuf, s: &'m mut State, ready: &'m dyn Fn(u32) -> bool) -> Interp<'m> {
-        // Data added since the last run (statics, `Location`s), with its pointers at their fake addresses.
         let old = s.data.len();
         if m.data.len() > old {
             s.data.extend_from_slice(&m.data[old..]);
-            for r in m.relocs.iter().filter(|r| r.at as usize >= old) {
-                let v = fake_addr(r);
-                s.data[r.at as usize..r.at as usize + 8].copy_from_slice(&v.to_le_bytes());
-            }
+            patch_relocs(&mut s.data, m, old, usize::MAX);
         }
         Interp { m, ops: m.ops(), s, ready }
     }
@@ -415,15 +384,17 @@ impl<'m> Interp<'m> {
                     self.wr(TY_PTR, d, (base + a as u64) as u128)?;
                 }
                 OP_FUNCADDR => self.wr(TY_PTR, d, (FUNC_BASE + a as u64 * 16) as u128)?,
-                OP_LOAD => {
+                OP_LOAD | OP_ATOMIC_LOAD => {
                     let p = self.rd(TY_PTR, a)? as u64;
-                    let v = self.read(p + b as u64, size(ty))?;
+                    let off = if op.code == OP_LOAD { b as u64 } else { 0 };
+                    let v = self.read(p + off, size(ty))?;
                     self.wr(ty, d, v)?;
                 }
-                OP_STORE => {
+                OP_STORE | OP_ATOMIC_STORE => {
                     let p = self.rd(TY_PTR, d)? as u64;
+                    let off = if op.code == OP_STORE { b as u64 } else { 0 };
                     let v = self.rd(ty, a)?;
-                    self.write(p + b as u64, size(ty), v & mask(ty))?;
+                    self.write(p + off, size(ty), v & mask(ty))?;
                 }
                 OP_MEMCPY => {
                     let (dp, sp) = (self.rd(TY_PTR, d)? as u64, self.rd(TY_PTR, a)? as u64);
@@ -572,16 +543,6 @@ impl<'m> Interp<'m> {
                     let v = self.read(self.s.fp + a as u64, size(ty))?;
                     self.wr(ty, d, v)?;
                 }
-                OP_ATOMIC_LOAD => {
-                    let p = self.rd(TY_PTR, a)? as u64;
-                    let v = self.read(p, size(ty))?;
-                    self.wr(ty, d, v)?;
-                }
-                OP_ATOMIC_STORE => {
-                    let p = self.rd(TY_PTR, d)? as u64;
-                    let v = self.rd(ty, a)?;
-                    self.write(p, size(ty), v)?;
-                }
                 OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => {
                     let p = self.rd(TY_PTR, a)? as u64;
                     let (old, x) = (self.read(p, size(ty))?, self.rd(ty, b)?);
@@ -593,20 +554,8 @@ impl<'m> Interp<'m> {
                         OP_FETCH_OR => old | x,
                         OP_FETCH_XOR => old ^ x,
                         OP_FETCH_NAND => !(old & x),
-                        OP_FETCH_SMAX => {
-                            if sext(old, ty) >= sext(x, ty) {
-                                old
-                            } else {
-                                x
-                            }
-                        }
-                        OP_FETCH_SMIN => {
-                            if sext(old, ty) <= sext(x, ty) {
-                                old
-                            } else {
-                                x
-                            }
-                        }
+                        OP_FETCH_SMAX => if sext(old, ty) >= sext(x, ty) { old } else { x },
+                        OP_FETCH_SMIN => if sext(old, ty) <= sext(x, ty) { old } else { x },
                         OP_FETCH_UMAX => old.max(x),
                         _ => old.min(x),
                     };
@@ -715,12 +664,11 @@ impl<'m> Interp<'m> {
                 self.wr(TY_I8, d, r as u128)?;
             }
             OP_SITOFP | OP_UITOFP => {
-                let v = self.rd(sub, a)?;
-                let x = if op.code == OP_SITOFP { sext(v, sub) as f64 } else { v as f64 };
+                let (v, sg) = (self.rd(sub, a)?, op.code == OP_SITOFP);
                 let r = if ty == TY_F32 {
-                    (if op.code == OP_SITOFP { sext(v, sub) as f32 } else { v as f32 }).to_bits() as u128
+                    (if sg { sext(v, sub) as f32 } else { v as f32 }).to_bits() as u128
                 } else {
-                    x.to_bits() as u128
+                    (if sg { sext(v, sub) as f64 } else { v as f64 }).to_bits() as u128
                 };
                 self.wr(ty, d, r)?;
             }
@@ -862,12 +810,8 @@ fn ovf(code: u8, ty: u8, x: u128, y: u128) -> (u128, bool) {
             let r = ux.checked_mul(uy);
             (ux.wrapping_mul(uy), r.is_none_or(|r| r > m))
         }
-        OP_ADDOVF_S => {
-            let r = sx + sy;
-            (r as u128, r < smin || r > smax)
-        }
-        OP_SUBOVF_S => {
-            let r = sx - sy;
+        OP_ADDOVF_S | OP_SUBOVF_S => {
+            let r = if code == OP_ADDOVF_S { sx + sy } else { sx - sy };
             (r as u128, r < smin || r > smax)
         }
         _ => match sx.checked_mul(sy) {

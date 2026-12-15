@@ -127,15 +127,7 @@ pub fn place_arena(cols: &Columns, b: &FileBuf, tb: usize, nb: usize, ptable: &[
         }
         let (heads, pay) = (b.head(), b.payload());
         for ((o, &v), &h) in out(cols.payload.raw(), nb, m).iter_mut().zip(pay).zip(heads) {
-            *o = if v == NONE {
-                NONE
-            } else {
-                let class = match ptable[(h & 0xff) as usize] {
-                    3 => payload::of((h & 0xffff) as u16, h >> 16) as u8,
-                    c => c,
-                };
-                if class == 2 { v + t } else { v }
-            };
+            *o = if v != NONE && payload::class_of(ptable, h) == 2 { v + t } else { v };
         }
     }
     Ok(())

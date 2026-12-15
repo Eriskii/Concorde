@@ -1,17 +1,6 @@
-//! A program and its macro host in one world (docs/ARCHITECTURE.md, "Proc macros"): one front for the std graph, the
-//! host's crates and the program's (`concorde_front::run_shared`), so the std graph is loaded, expanded and parsed once.
-//! The world's libraries are the host's first (its own libraries, the proc-macro crates among them, its generated
-//! root), then the program's (its libraries and a stub crate per proc-macro crate, whose macros the front fills in
-//! from the host's list); the user crate is the program's. The host's world is every crate up to its root: the front
-//! hands it over once the host's crates are expanded and every body that cannot see a proc macro's output is parsed,
-//! and its back end (`back.rs`, on a thread of its own) builds the host, which is started; the front then expands the
-//! program's proc macros on it and returns the whole world, whose back end builds the program. The host's back end hands
-//! the front its context, loader output and expander once the host's executable is written (`back::Handoff`), and
-//! lowers the rest of the world beside the program's front for the program's lowering to start from. A library both
-//! use is one crate of the host's part.
-//!
-//! What it does not take (the caller builds the two worlds of `mod.rs` instead): a host whose crates use proc macros
-//! of their own (a host of the host), and `--test` builds.
+//! Shared-world proc-macro host + program build (`concorde_front::run_shared`): compiles `std`, host crates, and
+//! program crates in one world, builds the host once its crates expand, reuses its typed bodies (`concorde_check::remap`)
+//! and lowered module (`concorde_lower::prior`). Falls back to `mod.rs` for nested proc-macro hosts or `--test`.
 
 use super::*;
 use crate::back::{Handed, Handoff, back};
@@ -78,12 +67,7 @@ fn world(graph: &Graph, pms: &[usize], host: &Graph, root: Manifest, dir: &Path)
             let stub = dir.join(format!("stub_{j}.rs"));
             write(&stub, STUB)?;
             let mut m = graph.libs[i].clone();
-            m.root = stub;
-            m.externs.clear();
-            m.search.clear();
-            m.link.clear();
-            m.framework_search.clear();
-            m.frameworks.clear();
+            clear_stub_manifest(&mut m, stub);
             at[i] = Some(libs.len());
             stubs.push((libs.len(), j));
             libs.push((m, vec![]));
@@ -261,16 +245,9 @@ pub fn build(
             };
             host_thread = Some(h);
             host_typed = typed;
-            // The front listed the macros (`Options::pm_decls`) before it handed the host's world over.
-            let listed: Vec<(u32, u8, String)> = rx
-                .try_recv()
-                .map_err(|_| "proc-macro host: its macro list was not made")?
-                .into_iter()
-                .map(|(k, d)| (k, d.kind, d.name))
-                .collect();
+            let listed = rx.try_recv().map_err(|_| "proc-macro host: its macro list was not made")?;
             let h = hosts::Hosts::start(&exe, &cfg.env_set, crate_envs)?;
-            let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
-            if has != listed {
+            if decl_sigs(h.decls()) != decl_sigs(&listed) {
                 return Err("the proc-macro host lists other macros than its build".into());
             }
             *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Ready(Box::new(h));
@@ -351,34 +328,24 @@ pub(crate) fn take_typed(
         (None, Some(t)) => t,
         (None, None) => return Err("shared world: the macro host's interner was not kept".into()),
     };
-    let mut at: FxMap<(u32, u32), u32> =
-        FxMap::with_capacity_and_hasher(sw.defs.len().saturating_sub(n_real as usize), Default::default());
-    for d in n_real..sw.defs.len() as u32 {
-        let x = &sw.defs[d as usize];
-        at.insert((x.parent, x.node), d);
-    }
+    let at: FxMap<(u32, u32), u32> = (n_real..sw.defs.len() as u32)
+        .map(|d| {
+            let x = &sw.defs[d as usize];
+            ((x.parent, x.node), d)
+        })
+        .collect();
     let synth: Vec<u32> = h.synth.iter().map(|k| at.get(k).copied().unwrap_or(UNSET)).collect();
     let (typed, sigs) = (&**h_typed, &**h_sigs);
-    // The host's closures (in its bodies and in its interner's closure types) move to numbers reserved here.
     let in_types = (0..src.n_ents() as u32).map(|t| src.ent(t)).filter(|e| e[0] == tk::CLOSURE).map(|e| e[1]);
     let in_bodies = typed.values().chain(sigs.values()).flat_map(|tb| tb.closures.iter().map(|c| c.def));
-    let top = in_types.chain(in_bodies).filter(|&c| c >= h.n_defs && c != UNSET).max();
-    let span = top.map_or(0, |m| m + 1 - h.n_defs);
+    let span = in_types.chain(in_bodies).filter(|&c| c >= h.n_defs && c != UNSET).max().map_or(0, |m| m + 1 - h.n_defs);
     let base = sw.defs.len() as u32 + concorde_check::closure::reserve_closures(span);
     let dm = DefMap { n_real: h.n_real, n_defs: h.n_defs, synth, closure_base: base };
     let mut rm = Remap::new(src, tcx, &dm);
-    // Every type of the host's interner, in id order (on this thread: what is new to this interner is interned in a
-    // fixed order); then the bodies are rewritten on pooled workers with lookups only.
     let t0 = Instant::now();
     rm.all_types();
     let types_ms = ms(t0);
-    // The host's bodies stay shared with its lowering's sessions: each is copied while it is rewritten.
-    let mut bodies: Vec<(u32, &TypedBody)> = Vec::with_capacity(defs.len());
-    for &d in defs {
-        if let Some(tb) = typed.get(&d) {
-            bodies.push((d, &**tb));
-        }
-    }
+    let bodies: Vec<(u32, &TypedBody)> = defs.iter().filter_map(|&d| typed.get(&d).map(|tb| (d, &**tb))).collect();
     let mut sigs: Vec<((u32, u32), &TypedBody)> = sigs.iter().map(|(k, tb)| (*k, &**tb)).collect();
     sigs.sort_unstable_by_key(|x| x.0);
     // Tagged consts no type holds (rare): scanned on `shared_pool()` with zero fresh OS thread spawns.
@@ -408,35 +375,24 @@ pub(crate) fn take_typed(
     }
     let scan_ms = ms(t1);
     let t2 = Instant::now();
+    let remap_sig = |(k, tb): ((u32, u32), &TypedBody)| {
+        let mut tb = tb.clone();
+        rm.body_mapped(&mut tb);
+        (k, Arc::new(tb))
+    };
     let sig_bodies: Vec<((u32, u32), Arc<TypedBody>)> = if sigs.len() < 64 {
-        sigs.iter()
-            .map(|&(k, tb)| {
-                let mut tb = tb.clone();
-                rm.body_mapped(&mut tb);
-                (k, Arc::new(tb))
-            })
-            .collect()
+        sigs.iter().copied().map(remap_sig).collect()
     } else {
-        let sig_chunk = 32usize;
-        let n_sig = sigs.len().div_ceil(sig_chunk);
-        let out_chunks: Vec<Mutex<Vec<((u32, u32), Arc<TypedBody>)>>> =
-            (0..n_sig).map(|_| Mutex::new(Vec::new())).collect();
+        const SIG_CHUNK: usize = 32;
+        let n_sig = sigs.len().div_ceil(SIG_CHUNK);
+        let out_chunks: Vec<Mutex<Vec<((u32, u32), Arc<TypedBody>)>>> = (0..n_sig).map(|_| Mutex::new(Vec::new())).collect();
         concorde_cpu::shared_pool().for_each_claimed(n_sig, 2, |ci| {
-            let lo = ci * sig_chunk;
-            let hi = (lo + sig_chunk).min(sigs.len());
-            let mut v = Vec::with_capacity(hi - lo);
-            for &(k, tb) in &sigs[lo..hi] {
-                let mut tb = tb.clone();
-                rm.body_mapped(&mut tb);
-                v.push((k, Arc::new(tb)));
-            }
-            *out_chunks[ci].lock().unwrap_or_else(|e| e.into_inner()) = v;
+            let lo = ci * SIG_CHUNK;
+            let hi = (lo + SIG_CHUNK).min(sigs.len());
+            *out_chunks[ci].lock().unwrap_or_else(|e| e.into_inner()) =
+                sigs[lo..hi].iter().copied().map(remap_sig).collect();
         });
-        let mut res = Vec::with_capacity(sigs.len());
-        for m in out_chunks {
-            res.extend(m.into_inner().unwrap_or_else(|e| e.into_inner()));
-        }
-        res
+        out_chunks.into_iter().flat_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
     };
     if rm.missing > 0 {
         return Err(format!("shared world: {} opaque types of the macro host have no counterpart here", rm.missing));

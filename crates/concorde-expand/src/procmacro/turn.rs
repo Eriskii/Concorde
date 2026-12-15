@@ -113,7 +113,7 @@ impl Expander {
             }
         } else {
             for (node, m, call) in calls {
-                let step = self.pm_prep_bang(&mut p, *node, *m, call);
+                let step = self.pm_prep_bang_with(&mut p, *node, *m, call, None);
                 p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
             }
         }
@@ -135,28 +135,7 @@ impl Expander {
                 let mut memo = crate::driver::scope::ResolveCtxMemo::default();
                 for idx in lo..hi {
                     let item = derives[idx];
-                    let customs = this.custom_derives_of_with(item as usize, Some(&mut memo));
-                    let mut pm_list = Vec::with_capacity(customs.len());
-                    let mut custom_idxs = Vec::with_capacity(customs.len());
-                    for (k, c, path_tok) in customs {
-                        custom_idxs.push(k);
-                        if let Custom::Pm(m) = c {
-                            pm_list.push((m, path_tok));
-                        }
-                    }
-                    let inputs = if pm_list.is_empty() {
-                        vec![]
-                    } else {
-                        let pieces = this.pm_configured(item as usize, true, NO_NODE);
-                        let base_input = this.pm_tokens(&pieces);
-                        let m_len = pm_list.len();
-                        let mut v = Vec::with_capacity(m_len);
-                        for _ in 1..m_len {
-                            v.push(base_input.clone());
-                        }
-                        v.push(base_input);
-                        v
-                    };
+                    let (custom_idxs, pm_list, inputs) = this.pm_derive_inputs(item, Some(&mut memo));
                     let bgen = generate_with_custom(this, item, defer_bodies, &custom_idxs);
                     // SAFETY: block `b` exclusively owns `lo..hi` in `prepped`.
                     unsafe { slot_ptr.write(idx, (pm_list, inputs, bgen)) };
@@ -170,28 +149,7 @@ impl Expander {
         } else if !derives.is_empty() {
             let mut memo = crate::driver::scope::ResolveCtxMemo::default();
             for (slot, &item) in derives.iter().enumerate() {
-                let customs = self.custom_derives_of_with(item as usize, Some(&mut memo));
-                let mut pm_list = Vec::with_capacity(customs.len());
-                let mut custom_idxs = Vec::with_capacity(customs.len());
-                for (k, c, path_tok) in customs {
-                    custom_idxs.push(k);
-                    if let Custom::Pm(m) = c {
-                        pm_list.push((m, path_tok));
-                    }
-                }
-                let inputs = if pm_list.is_empty() {
-                    vec![]
-                } else {
-                    let pieces = self.pm_configured(item as usize, true, NO_NODE);
-                    let base_input = self.pm_tokens(&pieces);
-                    let m_len = pm_list.len();
-                    let mut v = Vec::with_capacity(m_len);
-                    for _ in 1..m_len {
-                        v.push(base_input.clone());
-                    }
-                    v.push(base_input);
-                    v
-                };
+                let (custom_idxs, pm_list, inputs) = self.pm_derive_inputs(item, Some(&mut memo));
                 builtin_gens.push(generate_with_custom(self, item, defer_bodies, &custom_idxs));
                 let u = self.pm_finish_derive(&mut p, item, pm_list, inputs, false, Some(slot));
                 p.units.push(u);
@@ -205,20 +163,12 @@ impl Expander {
             // Overlap CPU builtin-derive lexing with proc-macro host execution over the bridge pipes.
             std::thread::scope(|sc| {
                 let lex_h = sc.spawn(move || lex_batched_builtins(builtin_gens, lex_threads));
-                let host = self.pm.as_ref().expect("proc macros set up").host.clone();
-                self.pm.as_mut().unwrap().invocations += p.jobs.len();
-                let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
-                let mut cx = super::services::Services { ex: self, node: NO_NODE };
-                let res = h.expand_many(&p.jobs, &mut cx);
+                let res = self.pm_expand_many(&p.jobs);
                 let b = lex_h.join().expect("builtin derive lex thread panicked");
                 (res, Some(b))
             })
         } else {
-            let host = self.pm.as_ref().expect("proc macros set up").host.clone();
-            self.pm.as_mut().unwrap().invocations += p.jobs.len();
-            let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cx = super::services::Services { ex: self, node: NO_NODE };
-            (h.expand_many(&p.jobs, &mut cx), None)
+            (self.pm_expand_many(&p.jobs), None)
         };
         let (mut builtin_toks, mut builtin_bytes) = (0usize, 0usize);
         if let Some(b) = builtins.as_mut() {
@@ -326,13 +276,8 @@ impl Expander {
     fn pm_prep_attr(&mut self, p: &mut Prep, item: u32, attr: u32, m: u32, (lo, hi): (usize, usize)) -> (Step, u32) {
         let n = item as usize;
         let Some(d) = self.pm_decl(m) else { return (Step::Failed("not a proc macro".into()), 0) };
-        let (_, _, path_end) = self.pm_attr_path(lo, hi);
         let g = self.pm_begin(m, lo as u32, hi as u32);
-        let attr_toks = if path_end < hi && crate::tok::kind::is_open(self.toks.kind[path_end]) {
-            self.pm_tokens(&[input::Piece::Run(path_end + 1, hi - 1)])
-        } else {
-            Vec::new()
-        };
+        let attr_toks = self.pm_attr_args(lo, hi);
         let pieces = self.pm_configured(n, false, attr);
         let input = self.pm_tokens(&pieces);
         // The item is consumed: nothing inside it is expanded any more.
@@ -361,34 +306,39 @@ impl Expander {
         p.job(d, PmJob { index, globals: g, attr: None, input, node })
     }
 
-    /// `pm_bang`, prepared.
-    fn pm_prep_bang(&mut self, p: &mut Prep, node: u32, m: u32, call: &Call) -> Step {
-        self.pm_prep_bang_with(p, node, m, call, None)
-    }
-
-    /// `custom_derives` of one item, prepared: its proc-macro derives' jobs, in list order.
-    fn pm_prep_derive(&mut self, p: &mut Prep, item: u32, eager: bool) -> Unit {
-        let pm_list: Vec<(u32, u32)> = self
-            .custom_derives_of(item as usize)
-            .into_iter()
-            .filter_map(|(_, c, path_tok)| match c {
-                Custom::Pm(m) => Some((m, path_tok)),
-                Custom::Rules(_) => None,
-            })
-            .collect();
+    /// Collects custom derive indices, proc-macro derive targets, and their cloned configured input token streams.
+    fn pm_derive_inputs(
+        &self,
+        item: u32,
+        memo: Option<&mut crate::driver::scope::ResolveCtxMemo>,
+    ) -> (Vec<u32>, Vec<(u32, u32)>, Vec<Vec<PmTok>>) {
+        let customs = self.custom_derives_of_with(item as usize, memo);
+        let mut custom_idxs = Vec::with_capacity(customs.len());
+        let mut pm_list = Vec::with_capacity(customs.len());
+        for (k, c, path_tok) in customs {
+            custom_idxs.push(k);
+            if let Custom::Pm(m) = c {
+                pm_list.push((m, path_tok));
+            }
+        }
         let inputs = if pm_list.is_empty() {
             vec![]
         } else {
             let pieces = self.pm_configured(item as usize, true, NO_NODE);
-            let base_input = self.pm_tokens(&pieces);
-            let m_len = pm_list.len();
-            let mut v = Vec::with_capacity(m_len);
-            for _ in 1..m_len {
-                v.push(base_input.clone());
+            let base = self.pm_tokens(&pieces);
+            let mut v = Vec::with_capacity(pm_list.len());
+            for _ in 1..pm_list.len() {
+                v.push(base.clone());
             }
-            v.push(base_input);
+            v.push(base);
             v
         };
+        (custom_idxs, pm_list, inputs)
+    }
+
+    /// `custom_derives` of one item, prepared: its proc-macro derives' jobs, in list order.
+    fn pm_prep_derive(&mut self, p: &mut Prep, item: u32, eager: bool) -> Unit {
+        let (_, pm_list, inputs) = self.pm_derive_inputs(item, None);
         self.pm_finish_derive(p, item, pm_list, inputs, eager, None)
     }
 

@@ -391,11 +391,7 @@ impl Fx<'_, '_, '_> {
             }
             Adj::Reify => {
                 let (_, t) = self.state_value(st, None)?;
-                let tgt = self.tb.coerce_to.get(&n).copied();
-                let tgt = match tgt {
-                    Some(x) => self.mono(x)?,
-                    None => t,
-                };
+                let tgt = self.coerce_target_or(n, t)?;
                 let p = self.fn_item_ptr(t)?;
                 Ok(St::Vl(V::Sc(p, TY_PTR), tgt))
             }
@@ -408,20 +404,21 @@ impl Fx<'_, '_, '_> {
             }
             Adj::MutToConst => {
                 let (v, t) = self.state_value(st, None)?;
-                let tgt = match self.tb.coerce_to.get(&n).copied() {
-                    Some(x) => self.mono(x)?,
-                    None => t,
-                };
+                let tgt = self.coerce_target_or(n, t)?;
                 Ok(St::Vl(v, tgt))
             }
             Adj::NeverToAny => {
-                let tgt = match self.tb.coerce_to.get(&n).copied() {
-                    Some(x) => self.mono(x)?,
-                    None => ty::UNIT,
-                };
+                let tgt = self.coerce_target_or(n, ty::UNIT)?;
                 let v = self.undef(tgt)?;
                 Ok(St::Vl(v, tgt))
             }
+        }
+    }
+
+    fn coerce_target_or(&mut self, n: u32, fallback: u32) -> R<u32> {
+        match self.tb.coerce_to.get(&n).copied() {
+            Some(x) => self.mono(x),
+            None => Ok(fallback),
         }
     }
 
@@ -511,13 +508,7 @@ impl Fx<'_, '_, '_> {
 
     /// The scalar destination slot `expr_dest` gave node `n` (once), or a fresh temp slot.
     pub fn take_sc_dest(&mut self, n: u32, ty: u8) -> Slot {
-        match self.sc_dest {
-            Some((m, s, dt)) if m == n && dt == ty => {
-                self.sc_dest = None;
-                s
-            }
-            _ => self.tmp(ty),
-        }
+        self.take_sc_dest_opt(n, ty).unwrap_or_else(|| self.tmp(ty))
     }
 
     /// The scalar destination slot `expr_dest` gave node `n` (once) if its IR type matches `ty`.

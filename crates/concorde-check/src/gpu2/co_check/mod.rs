@@ -181,15 +181,11 @@ fn gpu_svc() -> &'static Mutex<(Sender<Job>, u64)> {
     })
 }
 
-/// Runs a batch of `PIn` drains on the persistent `check-co-gpu` Metal thread (started lazily on first use).
-pub fn run_gpu_batch(ents: Vec<[u32; 4]>, pool: Vec<u32>, drains: Vec<PIn>) -> Reply {
-    let (rtx, rrx) = channel();
-    {
-        let mut guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
-        guard.1 = 0;
-        guard.0.send((0, ents, 0, pool, drains, rtx)).map_err(|e| e.to_string())?;
-    }
-    rrx.recv().map_err(|e| e.to_string())?
+fn export_gpu_part(tcx: &Tcx, base: Base, closure_min: u32, k: usize, mut tb: TypedBody) -> Part {
+    let mut ex = Export::new(tcx, base);
+    ex.closure_min = closure_min;
+    ex.body(&mut tb);
+    Part { idx: vec![k], typed: vec![tb], verdicts: vec![Verdict::Clean], delta: ex.finish(), body_later: true }
 }
 
 fn run_gpu_batch_inc(state: &mut GpuTcx, drains: Vec<PIn>) -> Reply {
@@ -287,20 +283,11 @@ pub(crate) fn check_chunks_hybrid<'w>(
             st.rounds_total = 1;
             // Each GPU-packed body starts its local `ivar` numbering from 0 (sharing `tk::INFER` ids in `gpu_tcx`),
             // so each GPU body uses its own `Export` stamp (`MEMO` is thread-local and reused without reallocating).
-            let mut parts = Vec::with_capacity(part.len());
-            for (k, tb) in gpu_bodies.into_iter().enumerate() {
-                let mut tb = tb.unwrap();
-                let mut ex = Export::new(&gpu_state.tcx, base);
-                ex.closure_min = closure_min;
-                ex.body(&mut tb);
-                parts.push(Part {
-                    idx: vec![k],
-                    typed: vec![tb],
-                    verdicts: vec![Verdict::Clean],
-                    delta: ex.finish(),
-                    body_later: true,
-                });
-            }
+            let parts = gpu_bodies
+                .into_iter()
+                .enumerate()
+                .map(|(k, tb)| export_gpu_part(&gpu_state.tcx, base, closure_min, k, tb.unwrap()))
+                .collect();
             out.push((c, (parts, st)));
             continue;
         }
@@ -376,17 +363,8 @@ fn finish_mixed_chunk<'w>(
             }
             let mut k = 0usize;
             while k < part.len() {
-                if let Some(mut tb) = gpu_bodies[k].take() {
-                    let mut ex = Export::new(gpu_tcx, base);
-                    ex.closure_min = closure_min;
-                    ex.body(&mut tb);
-                    parts.push(Part {
-                        idx: vec![k],
-                        typed: vec![tb],
-                        verdicts: vec![Verdict::Clean],
-                        delta: ex.finish(),
-                        body_later: true,
-                    });
+                if let Some(tb) = gpu_bodies[k].take() {
+                    parts.push(export_gpu_part(gpu_tcx, base, closure_min, k, tb));
                     k += 1;
                 } else {
                     let mut ex = Export::new(&s.tcx, base);
@@ -407,17 +385,8 @@ fn finish_mixed_chunk<'w>(
         }
         Err(_) => {
             for k in 0..part.len() {
-                if let Some(mut tb) = gpu_bodies[k].take() {
-                    let mut ex = Export::new(gpu_tcx, base);
-                    ex.closure_min = closure_min;
-                    ex.body(&mut tb);
-                    parts.push(Part {
-                        idx: vec![k],
-                        typed: vec![tb],
-                        verdicts: vec![Verdict::Clean],
-                        delta: ex.finish(),
-                        body_later: true,
-                    });
+                if let Some(tb) = gpu_bodies[k].take() {
+                    parts.push(export_gpu_part(gpu_tcx, base, closure_min, k, tb));
                 } else {
                     let (mut ps, st) = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, scratch, &[k], panics);
                     stats.merge(&st);

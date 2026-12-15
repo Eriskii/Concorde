@@ -194,35 +194,23 @@ const INST_CACHE_LEN: usize = 1 << INST_CACHE_BITS;
 const INST_CACHE_MASK: usize = INST_CACHE_LEN - 1;
 
 #[repr(align(32))]
+#[derive(Default)]
 struct FastInstSlot {
     /// Monotonic write-once state: `0` = empty, `1` = writing (claimed via CAS), `2` = published forever.
-    /// Because a published slot is never overwritten, `get` needs only `seq.load(Acquire) == 2` with zero torn reads.
     seq: AtomicU64,
     key: AtomicU64,
-    /// `(tag << 32) | def_or_method`: 1 = Item(0), 2 = Item(1), 3 = Item(2), 4 = Virtual.
     val0: AtomicU64,
-    /// Item: `(arg1 << 32) | arg0`; Virtual: `slot as u64`.
     val1: AtomicU64,
 }
 
-/// Lock-free 65,536-entry immutable write-once 2-probe cache for 0/1-arg base trait resolutions (zero mutexes, zero
-/// torn reads on ARM64 weak memory; collisions fall back cleanly to `Shared::base_instances`).
+/// Lock-free 65,536-entry immutable write-once 2-probe cache for 0/1-arg base trait resolutions.
 pub struct FastInstCache {
     slots: Box<[FastInstSlot]>,
 }
 
 impl FastInstCache {
     fn new() -> Self {
-        Self {
-            slots: (0..INST_CACHE_LEN)
-                .map(|_| FastInstSlot {
-                    seq: AtomicU64::new(0),
-                    key: AtomicU64::new(0),
-                    val0: AtomicU64::new(0),
-                    val1: AtomicU64::new(0),
-                })
-                .collect(),
-        }
+        Self { slots: (0..INST_CACHE_LEN).map(|_| FastInstSlot::default()).collect() }
     }
 
     #[inline]
@@ -359,6 +347,10 @@ impl crate::cx::Cx<'_> {
         if parent == UNSET || self.w.kind(parent) != dk::TRAIT {
             return Instance::Item { def: item, args: args.to_vec() };
         }
+        let inst_shareable = |p: crate::canon::Prefix, inst: &Instance| match inst {
+            Instance::Item { args, .. } | Instance::Shim { args, .. } => crate::ceval_share::old_args(p, args),
+            Instance::Virtual { .. } | Instance::Unresolved(..) => true,
+        };
         if args.len() <= 1 {
             let arg0 = args.first().copied().unwrap_or(u32::MAX);
             let k = ((item as u64) << 32) | (arg0 as u64);
@@ -366,31 +358,22 @@ impl crate::cx::Cx<'_> {
                 return inst.clone();
             }
             let shared_p = self.shares().filter(|&p| crate::ceval_share::old_args(p, args));
-            if shared_p.is_some() {
-                if let Some(inst) = self.sh.fast_instances.get(k) {
-                    self.inst_cache_1.insert(k, inst.clone());
-                    return inst;
-                }
-                if self.sh.has_base_fallback.load(Ordering::Acquire)
-                    && let Some(inst) = self.sh.base_instances.get(k)
-                {
-                    self.inst_cache_1.insert(k, inst.clone());
-                    return inst;
-                }
+            if shared_p.is_some()
+                && let Some(inst) = self.sh.fast_instances.get(k).or_else(|| {
+                    self.sh.has_base_fallback.load(Ordering::Acquire).then(|| self.sh.base_instances.get(k)).flatten()
+                })
+            {
+                self.inst_cache_1.insert(k, inst.clone());
+                return inst;
             }
             let inst = self.resolve_instance_uncached(item, args);
-            if let Some(p) = shared_p {
-                let shareable = match &inst {
-                    Instance::Item { args, .. } | Instance::Shim { args, .. } => {
-                        crate::ceval_share::old_args(p, args)
-                    }
-                    Instance::Virtual { .. } | Instance::Unresolved(..) => true,
-                };
-                if shareable && !self.sh.fast_instances.put(k, &inst) {
-                    self.sh.base_instances.put(k, inst.clone());
-                    if !self.sh.has_base_fallback.load(Ordering::Relaxed) {
-                        self.sh.has_base_fallback.store(true, Ordering::Release);
-                    }
+            if let Some(p) = shared_p
+                && inst_shareable(p, &inst)
+                && !self.sh.fast_instances.put(k, &inst)
+            {
+                self.sh.base_instances.put(k, inst.clone());
+                if !self.sh.has_base_fallback.load(Ordering::Relaxed) {
+                    self.sh.has_base_fallback.store(true, Ordering::Release);
                 }
             }
             self.inst_cache_1.insert(k, inst.clone());
@@ -416,11 +399,7 @@ impl crate::cx::Cx<'_> {
             return inst;
         }
         let inst = self.resolve_instance_uncached(item, args);
-        let shareable = match &inst {
-            Instance::Item { args, .. } | Instance::Shim { args, .. } => crate::ceval_share::old_args(p, args),
-            Instance::Virtual { .. } | Instance::Unresolved(..) => true,
-        };
-        if shareable {
+        if inst_shareable(p, &inst) {
             self.sh.instances.put(key, inst.clone());
         }
         inst

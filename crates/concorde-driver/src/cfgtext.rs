@@ -172,19 +172,23 @@ mod tests {
     #[test]
     fn features_through_cfg_attr() {
         let cfgs = vec!["feature=std".to_string(), "debug_assertions".to_string()];
-        assert!(attr_enables_feature("feature(error_generic_member_access)", &cfgs));
-        assert!(!attr_enables_feature("cfg_attr(docsrs, feature(doc_cfg))", &cfgs));
-        assert!(attr_enables_feature("cfg_attr(feature = \"std\", feature(x))", &cfgs));
-        assert!(attr_enables_feature("cfg_attr(all(unix, target_os = \"macos\"), allow(x), feature(y))", &cfgs));
-        assert!(!attr_enables_feature("cfg_attr(not(debug_assertions), feature(y))", &cfgs));
-        assert!(!attr_enables_feature("cfg_attr(any(), feature(y))", &cfgs));
-        assert!(!attr_enables_feature("no_std", &cfgs));
-        assert!(!attr_enables_feature("doc = \"feature(x)\"", &cfgs));
-        assert!(!attr_enables_feature("cfg_attr(docsrs, doc(cfg(feature = \"x\")))", &cfgs));
-        assert!(!attr_enables_feature("allow(clippy::feature)", &cfgs));
-        // Non-ASCII / multi-byte UTF-8 punctuation (e.g. `⚠️` in `document-features`'s `#![doc = self_test!(...)]`).
-        assert!(!attr_enables_feature("doc = \"⚠️\"", &cfgs));
-        assert!(!attr_enables_feature("doc = self_test!(/** ## ⚠️ Can lead to explosions */)", &cfgs));
-        assert!(attr_enables_feature("cfg_attr(feature = \"std\", doc = \"🚀\", feature(x))", &cfgs));
+        for (attr, want) in [
+            ("feature(error_generic_member_access)", true),
+            ("cfg_attr(docsrs, feature(doc_cfg))", false),
+            ("cfg_attr(feature = \"std\", feature(x))", true),
+            ("cfg_attr(all(unix, target_os = \"macos\"), allow(x), feature(y))", true),
+            ("cfg_attr(not(debug_assertions), feature(y))", false),
+            ("cfg_attr(any(), feature(y))", false),
+            ("no_std", false),
+            ("doc = \"feature(x)\"", false),
+            ("cfg_attr(docsrs, doc(cfg(feature = \"x\")))", false),
+            ("allow(clippy::feature)", false),
+            // Non-ASCII / multi-byte UTF-8 punctuation (e.g. `⚠️` in `document-features`'s `#![doc = self_test!(...)]`).
+            ("doc = \"⚠️\"", false),
+            ("doc = self_test!(/** ## ⚠️ Can lead to explosions */)", false),
+            ("cfg_attr(feature = \"std\", doc = \"🚀\", feature(x))", true),
+        ] {
+            assert_eq!(attr_enables_feature(attr, &cfgs), want, "attr={attr}");
+        }
     }
 }

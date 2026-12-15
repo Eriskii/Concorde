@@ -37,22 +37,12 @@ struct Finished {
     counts: [usize; 3],
 }
 
-/// The shards' const-eval scratch, modules, reference logs and counts once merged, the claims and the base's copy,
-/// sent to the thread that frees them.
+/// The shards' const-eval scratch, modules, reference logs and counts once merged, sent to the thread that frees them.
+#[allow(dead_code)]
 struct Dead(Vec<crate::ceval::Scratch>, Vec<Appendix>, Vec<Refs>, Vec<Stats>, Pool, ClaimOrder, ModuleBuf);
 
-impl Dead {
-    fn dispose(self) {
-        let Self(a, b, c, d, e, f, g) = self;
-        drop((a, b, c, d, e, f, g));
-    }
-}
-
-// SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more: the merge
-// copied what it needed from the modules, and the graves were taken out of contexts that are never used again.
+// SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more.
 unsafe impl Send for Dead {}
-
-// SAFETY: as for `Job`: the module, the context and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
 
 impl Shard<'_> {
@@ -345,12 +335,9 @@ pub(super) fn merged(
     let namer = Namer::new(named, shifts);
     let dead = Dead(cevals, apps, logs, spans, pool, claim_order, bm);
     std::thread::spawn(move || {
-        // At the pool workers' class (`Utility`): at `Background` it often had not run when the process ended (code
-        // generation takes about 6 ms), and what it had not freed went to the kernel's teardown at exit (docs/SPEED.md,
-        // "Exit").
         concorde_cpu::Qos::Utility.set_current();
         let _s = trace::span("lower: free the shards' scratch and modules");
-        dead.dispose();
+        drop(dead);
     });
     Ok(Lowered { names, inits, namer, kept })
 }

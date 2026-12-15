@@ -119,6 +119,16 @@ fn sig_fits(sig: &str, ours: &[String], ret: &str) -> bool {
         && ps.iter().zip(ours).all(|(&p, o)| p == o || (p == "i" && (o == "x" || o.starts_with('v'))))
 }
 
+fn split_vec_class(c: &str, total: u32) -> R<(u8, u32)> {
+    match c.split_once('x') {
+        Some((_, n)) => {
+            let n = n.parse::<u8>().map_err(|_| "bad class")?;
+            Ok((n, total / n as u32))
+        }
+        None => Ok((1, total)),
+    }
+}
+
 /// Bytes of an SVE vector and predicate register in a value (`concorde_layout::calc_union::scalable_type`).
 const ZBYTES: u32 = 256;
 
@@ -285,12 +295,7 @@ impl Fx<'_, '_, '_> {
                 _ => {
                     let p = self.v_place(v, &tl);
                     let a = self.addr_deferred(p, crate::coro_live::EV_USE);
-                    let (n, each) = match c.split_once('x') {
-                        Some((_, n)) => {
-                            (n.parse::<u8>().map_err(|_| "bad class")?, tl.size / n.parse::<u32>().unwrap())
-                        }
-                        None => (1, tl.size),
-                    };
+                    let (n, each) = split_vec_class(c, tl.size)?;
                     for k in 0..n {
                         let off = k as u32 * each;
                         match c.as_bytes()[0] {
@@ -324,16 +329,14 @@ impl Fx<'_, '_, '_> {
         }
         Ok(Some(match rc.as_str() {
             "-" => V::Zst,
-            "x" => {
-                let ty = rtl.sc.ok_or("integer result of an aggregate type")?;
+            "x" | "s" | "d" => {
+                let (op, ty) = match rc.as_str() {
+                    "s" => (OP_RETVALF, TY_F32),
+                    "d" => (OP_RETVALF, TY_F64),
+                    _ => (OP_RETVAL, rtl.sc.ok_or("integer result of an aggregate type")?),
+                };
                 let d = self.tmp(ty);
-                self.b.op(OP_RETVAL, ty, 0, d, 0, 0);
-                V::Sc(d, ty)
-            }
-            "s" | "d" => {
-                let ty = if rc == "s" { TY_F32 } else { TY_F64 };
-                let d = self.tmp(ty);
-                self.b.op(OP_RETVALF, ty, 0, d, 0, 0);
+                self.b.op(op, ty, 0, d, 0, 0);
                 V::Sc(d, ty)
             }
             "m16" => {
@@ -343,14 +346,8 @@ impl Fx<'_, '_, '_> {
             }
             c => {
                 let (p, a) = out.ok_or("result without a place")?;
-                let (n, each) = match c.split_once('x') {
-                    Some((_, n)) => {
-                        let n = n.parse::<u32>().map_err(|_| "bad class")?;
-                        (n, rtl.size / n)
-                    }
-                    None => (1, rtl.size),
-                };
-                for k in 0..n as u8 {
+                let (n, each) = split_vec_class(c, rtl.size)?;
+                for k in 0..n {
                     match c.as_bytes()[0] {
                         b'h' => self.b.vst(TY_I16, k, a, 0),
                         b'v' => self.b.vst(if each == 8 { TY_I64 } else { TY_I128 }, k, a, k as u32 * each),

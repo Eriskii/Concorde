@@ -459,30 +459,19 @@ impl HashOut {
 /// Returns `None` if a branch names an out-of-range block or a call carries a landing pad.
 #[inline]
 fn normalize_op(mut op: Op, s: u32, active_end: u32, bfo: &[u32]) -> Option<Op> {
-    match op.code {
-        OP_BR => {
-            let t = *bfo.get(op.a as usize)?;
-            if t < s || t > active_end {
-                return None;
-            }
-            op.a = t - s;
-        }
-        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => {
-            let t = *bfo.get(op.b as usize)?;
-            if t < s || t > active_end {
-                return None;
-            }
-            op.b = t - s;
-        }
-        OP_JMP_EQ..=OP_JMP_SLE => {
-            let t = *bfo.get(op.d as usize)?;
-            if t < s || t > active_end {
-                return None;
-            }
-            op.d = t - s;
-        }
+    let slot = match op.code {
+        OP_BR => Some(&mut op.a),
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(&mut op.b),
+        OP_JMP_EQ..=OP_JMP_SLE => Some(&mut op.d),
         OP_CALL | OP_CALLIND | OP_CALLEXT if op.b != 0 => return None,
-        _ => {}
+        _ => None,
+    };
+    if let Some(bid) = slot {
+        let t = *bfo.get(*bid as usize)?;
+        if t < s || t > active_end {
+            return None;
+        }
+        *bid = t - s;
     }
     Some(op)
 }
@@ -517,27 +506,14 @@ fn funcs_equal(ops: &[Op], bfo: &[u32], s1: usize, s2: usize, len: usize) -> boo
 #[inline]
 fn fast_sig(ops: &[Op], s: usize, active_end: usize) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
-    let len = (active_end - s) as u64;
-    let p = ops[s];
-    let mut h = len.wrapping_mul(K);
-    let pw0 = (p.code as u64) | ((p.ty as u64) << 8) | ((p.flags as u64) << 16) | ((p.d as u64) << 32);
-    let pw1 = (p.a as u64) | ((p.b as u64) << 32);
-    h = (h.rotate_left(5) ^ pw0).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ pw1).wrapping_mul(K);
-    if active_end - s >= 2 {
-        let f = ops[s + 1];
-        let fw = (f.code as u64) | ((f.ty as u64) << 8) | ((f.flags as u64) << 16);
-        h = (h.rotate_left(5) ^ fw).wrapping_mul(K);
-    }
-    if active_end - s >= 3 {
-        let l = ops[active_end - 1];
-        let lw = (l.code as u64) | ((l.ty as u64) << 8) | ((l.flags as u64) << 16);
-        h = (h.rotate_left(5) ^ lw).wrapping_mul(K);
-    }
-    if active_end - s >= 4 {
-        let mid = ops[s + ((active_end - s) >> 1)];
-        let mw = (mid.code as u64) | ((mid.ty as u64) << 8) | ((mid.flags as u64) << 16);
-        h = (h.rotate_left(5) ^ mw).wrapping_mul(K);
+    let n = active_end - s;
+    let mut h = hash_op((n as u64).wrapping_mul(K), ops[s]);
+    for &(min_n, idx) in &[(2, s + 1), (3, active_end - 1), (4, s + (n >> 1))] {
+        if n >= min_n {
+            let o = ops[idx];
+            let w = (o.code as u64) | ((o.ty as u64) << 8) | ((o.flags as u64) << 16);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
     }
     h
 }

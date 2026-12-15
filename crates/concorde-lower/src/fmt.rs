@@ -6,7 +6,7 @@
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{Base, Fx, Pl};
+use crate::fx::{Fx, Pl};
 use crate::inst::Key;
 use crate::shared::StringFastLayout;
 use concorde_check::ast::k;
@@ -27,17 +27,8 @@ const ALIGN_UNKNOWN: u32 = 3 << 29;
 const FAST_FMT_MAX_PIECES: usize = 24;
 const FAST_FMT_MAX_INTS: usize = 8;
 const DIRECT_FMT_MAX_CONST_BYTES: u64 = 1 << 20;
-const DEC_PAIRS: &[u8; 200] = b"\
-    00010203040506070809\
-    10111213141516171819\
-    20212223242526272829\
-    30313233343536373839\
-    40414243444546474849\
-    50515253545556575859\
-    60616263646566676869\
-    70717273747576777879\
-    80818283848586878889\
-    90919293949596979899";
+const DEC_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849\
+5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 #[derive(Clone, Copy)]
 enum MaxNeed {
@@ -105,30 +96,36 @@ fn placeholder_max_const_bytes(p: &Placeholder, kind: FastArgKind) -> Option<u64
     }
 }
 
+#[derive(Clone, Copy)]
+struct WriteStrCtx {
+    buf_ptr: Slot,
+    write_str_tr: u32,
+    string_ty: u32,
+    ref_mut_string_ty: u32,
+    ref_str_ty: u32,
+    fmt_result_ty: u32,
+}
+
+#[inline]
+fn radix_hex(tr: FmtTrait) -> Option<bool> {
+    match tr {
+        FmtTrait::LowerHex => Some(false),
+        FmtTrait::UpperHex => Some(true),
+        _ => None,
+    }
+}
+
 /// Splits a short literal (`<= 16` B) into descending little-endian `(offset, ir_ty, value)` chunks (`8 -> 4 -> 2 -> 1`).
-/// Descending order from offset 0 guarantees every chunk's offset is naturally aligned to its store width for ARM64
-/// scaled `str` immediates (`K_LDST*`).
 fn lit_le_chunks(bytes: &[u8]) -> Vec<(u32, u8, u64)> {
     let mut out = Vec::with_capacity(4);
     let mut off = 0usize;
-    let n = bytes.len();
-    while n - off >= 8 {
-        let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-        out.push((off as u32, TY_I64, v));
-        off += 8;
-    }
-    if n - off >= 4 {
-        let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64;
-        out.push((off as u32, TY_I32, v));
-        off += 4;
-    }
-    if n - off >= 2 {
-        let v = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as u64;
-        out.push((off as u32, TY_I16, v));
-        off += 2;
-    }
-    if n - off == 1 {
-        out.push((off as u32, TY_I8, bytes[off] as u64));
+    for &(sz, ir_ty) in &[(8usize, TY_I64), (4, TY_I32), (2, TY_I16), (1, TY_I8)] {
+        while bytes.len() - off >= sz {
+            let mut buf = [0u8; 8];
+            buf[..sz].copy_from_slice(&bytes[off..off + sz]);
+            out.push((off as u32, ir_ty, u64::from_le_bytes(buf)));
+            off += sz;
+        }
     }
     out
 }
@@ -206,6 +203,28 @@ fn push_placeholder(out: &mut Vec<u8>, p: &Placeholder, count_entry: &dyn Fn(u32
 }
 
 impl Fx<'_, '_, '_> {
+    fn rodata_ptr(&mut self, bytes: &[u8]) -> Slot {
+        let off = self.cx.rodata(self.b.m, bytes);
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, true, off);
+        p
+    }
+
+    fn ld_at(&mut self, ty: u8, base: Slot, off: u32) -> Slot {
+        let t = self.tmp(ty);
+        self.b.load(ty, t, base, off);
+        t
+    }
+
+    fn add_const_i64(&mut self, dst: Slot, src: Slot, n: u64) {
+        if n < 4096 {
+            self.b.imm(OP_ADDI, TY_I64, dst, src, n as u32);
+        } else {
+            let c = self.konst(TY_I64, n);
+            self.b.bin(OP_ADD, TY_I64, dst, src, c);
+        }
+    }
+
     pub fn format_args(&mut self, n: u32) -> R<V> {
         let rec_i = self.tb.body.payload[n as usize] as usize;
         let rec = self.cx.prov.ex.formats.get(rec_i).cloned().ok_or("format_args record missing")?;
@@ -217,9 +236,7 @@ impl Fx<'_, '_, '_> {
             rec.pieces.iter().filter_map(|p| if let Piece::Arg(a) = p { Some(a) } else { None }).collect();
         if phs.is_empty() {
             let s: String = rec.pieces.iter().map(|p| if let Piece::Lit(l) = p { l.as_str() } else { "" }).collect();
-            let off = self.cx.rodata(self.b.m, s.as_bytes());
-            let p = self.tmp(TY_PTR);
-            self.b.global_addr(p, true, off);
+            let p = self.rodata_ptr(s.as_bytes());
             self.st(f_tpl, TY_PTR, p);
             let a = self.konst(TY_I64, (s.len() as u64) << 1 | 1);
             self.st(f_args, TY_I64, a);
@@ -227,7 +244,7 @@ impl Fx<'_, '_, '_> {
         }
         // The arguments, borrowed in order (temporaries live to the end of the statement).
         let kids = self.kids(n);
-        let mut argp: Vec<(Slot, u32)> = vec![];
+        let mut argp: Vec<(Slot, u32)> = Vec::with_capacity(kids.len());
         for &c in &kids {
             let (pl, at) = self.place_adj(c)?;
             argp.push((self.addr(pl), at));
@@ -235,9 +252,7 @@ impl Fx<'_, '_, '_> {
         let mut counts: Vec<u32> = vec![];
         for p in &phs {
             for c in [&p.width, &p.precision] {
-                if let Count::Arg(a) = *c
-                    && !counts.contains(&a)
-                {
+                if let Count::Arg(a) = *c && !counts.contains(&a) {
                     counts.push(a);
                 }
             }
@@ -258,14 +273,12 @@ impl Fx<'_, '_, '_> {
         let arg_t = self.cx.tcx().adt(arg_def, &[]);
         let atl = self.tl(arg_t)?;
         let ty_t = self.field_tys(arg_t, 0)?[0];
-        let m = n_ph + counts.len();
-        let arr = self.obj(atl.size * m as u32, atl.align);
+        let arr = self.obj(atl.size * (n_ph + counts.len()) as u32, atl.align);
         let arr_p = self.addr(arr);
         for (i, p) in phs.iter().enumerate() {
             let (vp, vt) = *argp.get(p.arg as usize).ok_or("format argument index out of range")?;
             let f = self.fmt_fn(p.trait_, vt)?;
-            let e = Pl { b: Base::Ptr(arr_p), off: atl.size * i as u32, meta: None };
-            let tp = self.field_pl(e, arg_t, 0, 0)?;
+            let tp = self.field_pl(Pl::ptr(arr_p).at(atl.size * i as u32), arg_t, 0, 0)?;
             self.set_variant(tp, ty_t, 0)?;
             let (fv, ff) = (self.field_pl(tp, ty_t, 0, 0)?, self.field_pl(tp, ty_t, 0, 1)?);
             self.st(fv, TY_PTR, vp);
@@ -273,17 +286,13 @@ impl Fx<'_, '_, '_> {
         }
         for (k, &a) in counts.iter().enumerate() {
             let (vp, _) = *argp.get(a as usize).ok_or("format count index out of range")?;
-            let v = self.tmp(TY_I16);
-            self.b.load(TY_I16, v, vp, 0);
-            let e = Pl { b: Base::Ptr(arr_p), off: atl.size * (n_ph + k) as u32, meta: None };
-            let tp = self.field_pl(e, arg_t, 0, 0)?;
+            let v = self.ld_at(TY_I16, vp, 0);
+            let tp = self.field_pl(Pl::ptr(arr_p).at(atl.size * (n_ph + k) as u32), arg_t, 0, 0)?;
             self.set_variant(tp, ty_t, 1)?;
             let fc = self.field_pl(tp, ty_t, 1, 0)?;
             self.st(fc, TY_I16, v);
         }
-        let off = self.cx.rodata(self.b.m, &tpl);
-        let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, true, off);
+        let p = self.rodata_ptr(&tpl);
         self.st(f_tpl, TY_PTR, p);
         self.st(f_args, TY_PTR, arr_p);
         Ok(self.load_v(out, &tl))
@@ -293,8 +302,7 @@ impl Fx<'_, '_, '_> {
     fn fmt_fn(&mut self, tr: FmtTrait, t: u32) -> R<Slot> {
         let path = trait_path(tr);
         let td = self.cx.f.def(path).ok_or_else(|| format!("no {path}"))?;
-        let fns = self.cx.w.trait_fns.get(&td).cloned().unwrap_or_default();
-        let m = fns.into_iter().find(|&d| self.cx.name_str(d) == "fmt").ok_or_else(|| format!("no {path}::fmt"))?;
+        let m = self.cx.trait_fn(td, "fmt")?;
         let key = match self.cx.resolve_instance(m, &[t]) {
             Instance::Item { def, args } => Key::item(def, args),
             other => return Err(format!("{path}::fmt for {}: {other:?}", self.cx.show(t))),
@@ -305,47 +313,34 @@ impl Fx<'_, '_, '_> {
         Ok(d)
     }
 
-    /// Classifies an argument expression's adjusted monomorphic type for closed-world fast `String` formatting.
     fn classify_fast_fmt_arg(&mut self, mut ty: u32, string_ty: u32) -> Option<FastArgKind> {
         let mut n_derefs = 0u8;
         while matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) {
-            let pt = self.cx.pointee(ty)?;
+            ty = self.cx.pointee(ty)?;
             n_derefs = n_derefs.checked_add(1)?;
-            ty = pt;
         }
-        let kd = self.cx.tkind(ty);
-        if kd == tk::STR {
-            return Some(FastArgKind::Str { n_derefs });
+        match self.cx.tkind(ty) {
+            tk::STR => Some(FastArgKind::Str { n_derefs }),
+            _ if ty == string_ty => Some(FastArgKind::String { n_derefs }),
+            tk::BOOL => Some(FastArgKind::Bool { n_derefs }),
+            tk::CHAR => Some(FastArgKind::Char { n_derefs }),
+            _ => self
+                .cx
+                .tint(ty)
+                .filter(|&(ir_ty, _)| matches!(ir_ty, TY_I8 | TY_I16 | TY_I32 | TY_I64))
+                .map(|(ir_ty, signed)| FastArgKind::Int { ir_ty, signed, n_derefs }),
         }
-        if ty == string_ty {
-            return Some(FastArgKind::String { n_derefs });
-        }
-        if kd == tk::BOOL {
-            return Some(FastArgKind::Bool { n_derefs });
-        }
-        if kd == tk::CHAR {
-            return Some(FastArgKind::Char { n_derefs });
-        }
-        if let Some((ir_ty, signed)) = self.cx.tint(ty)
-            && matches!(ir_ty, TY_I8 | TY_I16 | TY_I32 | TY_I64)
-        {
-            return Some(FastArgKind::Int { ir_ty, signed, n_derefs });
-        }
-        None
     }
 
-    /// Peels `k` thin pointer/reference indirections starting from place `pl`, returning the place of the target.
     fn peel_thin_refs(&mut self, pl: Pl, k: u8) -> Pl {
         if k == 0 {
             return pl;
         }
         let mut p = self.ld(pl, TY_PTR);
         for _ in 1..k {
-            let next = self.tmp(TY_PTR);
-            self.b.load(TY_PTR, next, p, 0);
-            p = next;
+            p = self.ld_at(TY_PTR, p, 0);
         }
-        Pl { b: Base::Ptr(p), off: 0, meta: None }
+        Pl::ptr(p)
     }
 
     /// Peels `E_PAREN` without adjustments to check if `node` is an `E_FORMAT_ARGS` expression.
@@ -389,14 +384,11 @@ impl Fx<'_, '_, '_> {
         if !is_write_fmt && !is_format_fn {
             return Ok(None);
         }
-        let fmt_node = match self.unwrap_format_args(if is_write_fmt { argn[1] } else { argn[0] }) {
-            Some(n) => n,
-            None => return Ok(None),
-        };
-        let Some(write_tr) = self.cx.f.def("core::fmt::Write") else {
-            return Ok(None);
-        };
-        let Some(string_def) = self.cx.f.def("alloc::string::String") else {
+        let (Some(fmt_node), Some(write_tr), Some(string_def)) = (
+            self.unwrap_format_args(if is_write_fmt { argn[1] } else { argn[0] }),
+            self.cx.f.def("core::fmt::Write"),
+            self.cx.f.def("alloc::string::String"),
+        ) else {
             return Ok(None);
         };
         let string_ty = self.cx.tcx().adt(string_def, &[]);
@@ -409,11 +401,9 @@ impl Fx<'_, '_, '_> {
             let is_str_impl = if def == write_fmt_tr {
                 args.first().copied().is_some_and(|a0| a0 == string_ty || a0 == ref_mut_string_ty)
             } else {
-                matches!(self.cx.resolve_instance(write_fmt_tr, &[string_ty]), Instance::Item { def: d, .. } if d == def)
-                    || matches!(
-                        self.cx.resolve_instance(write_fmt_tr, &[ref_mut_string_ty]),
-                        Instance::Item { def: d, .. } if d == def
-                    )
+                [string_ty, ref_mut_string_ty]
+                    .iter()
+                    .any(|&t| matches!(self.cx.resolve_instance(write_fmt_tr, &[t]), Instance::Item { def: d, .. } if d == def))
             };
             if !is_str_impl {
                 return Ok(None);
@@ -428,44 +418,32 @@ impl Fx<'_, '_, '_> {
             };
             (derefs, ret)
         } else {
-            let Some(fmt_fn_def) = self.cx.f.def("alloc::fmt::format") else {
+            let (Some(fmt_fn_def), Some(res_def), Some(err_def)) = (
+                self.cx.f.def("alloc::fmt::format"),
+                self.cx.f.def("core::result::Result"),
+                self.cx.f.def("core::fmt::Error"),
+            ) else {
                 return Ok(None);
             };
             if def != fmt_fn_def || ret != string_ty {
                 return Ok(None);
             }
-            let Some(res_def) = self.cx.f.def("core::result::Result") else {
-                return Ok(None);
-            };
-            let Some(err_def) = self.cx.f.def("core::fmt::Error") else {
-                return Ok(None);
-            };
-            let unit_ty = self.cx.tcx().tuple(&[]);
-            let err_ty = self.cx.tcx().adt(err_def, &[]);
+            let (unit_ty, err_ty) = (self.cx.tcx().tuple(&[]), self.cx.tcx().adt(err_def, &[]));
             (0u8, self.cx.tcx().adt(res_def, &[unit_ty, err_ty]))
         };
 
         let rec_i = self.tb.body.payload[fmt_node as usize] as usize;
-        let Some(rec) = self.cx.prov.ex.formats.get(rec_i).cloned() else {
+        let Some(rec) = self.cx.prov.ex.formats.get(rec_i).filter(|r| r.pieces.len() <= FAST_FMT_MAX_PIECES).cloned() else {
             return Ok(None);
         };
-        if rec.pieces.len() > FAST_FMT_MAX_PIECES {
-            return Ok(None);
-        }
         let kids = self.kids(fmt_node);
         let mut arg_kinds = Vec::with_capacity(kids.len());
         for &c in &kids {
             let at = self.ety(c)?;
-            let Some(ak) = self.classify_fast_fmt_arg(at, string_ty) else {
-                return Ok(None);
-            };
+            let Some(ak) = self.classify_fast_fmt_arg(at, string_ty) else { return Ok(None) };
             arg_kinds.push(ak);
         }
-        let mut n_ints = 0usize;
-        let mut need_string_deref = false;
-        let mut has_char = false;
-        let mut const_bytes = 0u64;
-        let mut const_overflow = false;
+        let (mut n_ints, mut need_string_deref, mut has_char, mut const_bytes, mut const_overflow) = (0usize, false, false, 0u64, false);
         for piece in &rec.pieces {
             match piece {
                 Piece::Lit(s) => match const_bytes.checked_add(s.len() as u64) {
@@ -473,12 +451,9 @@ impl Fx<'_, '_, '_> {
                     None => const_overflow = true,
                 },
                 Piece::Arg(p) => {
-                    let Some(&ak) = arg_kinds.get(p.arg as usize) else {
+                    let Some(&ak) = arg_kinds.get(p.arg as usize).filter(|&&ak| placeholder_fast_ok(p, ak)) else {
                         return Ok(None);
                     };
-                    if !placeholder_fast_ok(p, ak) {
-                        return Ok(None);
-                    }
                     if let Some(b) = placeholder_max_const_bytes(p, ak) {
                         match const_bytes.checked_add(b) {
                             Some(v) => const_bytes = v,
@@ -488,9 +463,7 @@ impl Fx<'_, '_, '_> {
                     match ak {
                         FastArgKind::Int { .. } => {
                             n_ints += 1;
-                            if n_ints > FAST_FMT_MAX_INTS {
-                                return Ok(None);
-                            }
+                            if n_ints > FAST_FMT_MAX_INTS { return Ok(None); }
                         }
                         FastArgKind::String { .. } => need_string_deref = true,
                         FastArgKind::Char { .. } => has_char = true,
@@ -505,37 +478,26 @@ impl Fx<'_, '_, '_> {
             None
         };
         let string_deref_tr = if direct_layout.is_none() && need_string_deref {
-            let deref_tr = self.cx.sess.lang.deref;
-            if deref_tr == 0 {
-                return Ok(None);
-            }
-            Some(self.cx.trait_fn(deref_tr, "deref")?)
+            if self.cx.sess.lang.deref == 0 { return Ok(None); }
+            Some(self.cx.trait_fn(self.cx.sess.lang.deref, "deref")?)
         } else {
             None
         };
         let default_fn = if is_format_fn {
-            let Some(default_tr) = self.cx.f.def("core::default::Default") else {
-                return Ok(None);
-            };
+            let Some(default_tr) = self.cx.f.def("core::default::Default") else { return Ok(None) };
             Some(self.cx.trait_fn(default_tr, "default")?)
         } else {
             None
         };
 
-        // --- All preconditions verified: emit zero-overhead direct lowering preserving exact Rust eval order! ---
-        // 1. For `write_fmt`, evaluate receiver first (before format arguments); for `format!`, evaluate format
-        //    arguments first (before creating the result `String`).
-        let mut buf_ptr_opt: Option<Slot> = None;
-        if is_write_fmt {
+        // 1. `write_fmt`: receiver before format args; `format!`: format args before creating result `String`.
+        let buf_ptr_opt = if is_write_fmt {
             let (rv, _) = self.expr_t(argn[0])?;
-            let mut p = self.sc(rv, TY_PTR)?;
-            if n_buf_derefs == 1 {
-                let p2 = self.tmp(TY_PTR);
-                self.b.load(TY_PTR, p2, p, 0);
-                p = p2;
-            }
-            buf_ptr_opt = Some(p);
-        }
+            let p = self.sc(rv, TY_PTR)?;
+            Some(if n_buf_derefs == 1 { self.ld_at(TY_PTR, p, 0) } else { p })
+        } else {
+            None
+        };
 
         // 2. Evaluate all format argument expressions once, left-to-right.
         let mut arg_pls = Vec::with_capacity(kids.len());
@@ -582,43 +544,21 @@ impl Fx<'_, '_, '_> {
         // 3. Emit template pieces directly into `String`: zero-call single-reserve buffer write when `String` layout
         //    is verified and no `Char` placeholder is present; otherwise fall back to `<String as Write>::write_str`.
         if let Some(layout) = direct_layout {
-            self.emit_direct_string_fmt(
-                layout,
-                buf_ptr,
-                ref_mut_string_ty,
-                &rec.pieces,
-                &arg_kinds,
-                &arg_pls,
-                const_bytes,
-                int_buf_ptr,
-            )?;
+            self.emit_direct_string_fmt(layout, buf_ptr, ref_mut_string_ty, &rec.pieces, &arg_kinds, &arg_pls, const_bytes, int_buf_ptr)?;
         } else {
+            let wctx = WriteStrCtx { buf_ptr, write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty };
             for piece in &rec.pieces {
                 match piece {
-                    Piece::Lit(s) => {
-                        if !s.is_empty() {
-                            self.fast_push_lit(buf_ptr, s.as_bytes(), write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
-                        }
-                    }
+                    Piece::Lit(s) if !s.is_empty() => self.fast_push_lit(wctx, s.as_bytes())?,
+                    Piece::Lit(_) => {}
                     Piece::Arg(p) => {
                         let idx = p.arg as usize;
                         let pl = arg_pls[idx];
                         match arg_kinds[idx] {
                             FastArgKind::Str { n_derefs } => {
-                                let (data, len) = if n_derefs == 0 {
-                                    let len = pl.meta.ok_or("unsized str format arg without metadata")?;
-                                    (self.addr(pl), len)
-                                } else {
-                                    let fp = self.peel_thin_refs(pl, n_derefs - 1);
-                                    self.load_fat(fp)
-                                };
+                                let (data, len) = self.load_str_arg(pl, n_derefs)?;
                                 let sv = self.fat_v(data, len);
-                                self.call_def(
-                                    write_str_tr,
-                                    vec![string_ty],
-                                    vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
-                                    fmt_result_ty,
-                                )?;
+                                self.emit_write_str(wctx, sv)?;
                             }
                             FastArgKind::String { n_derefs } => {
                                 let sp = self.peel_thin_refs(pl, n_derefs);
@@ -629,25 +569,12 @@ impl Fx<'_, '_, '_> {
                                     vec![(V::Sc(sptr, TY_PTR), ref_string_ty)],
                                     ref_str_ty,
                                 )?;
-                                self.call_def(
-                                    write_str_tr,
-                                    vec![string_ty],
-                                    vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
-                                    fmt_result_ty,
-                                )?;
+                                self.emit_write_str(wctx, sv)?;
                             }
                             FastArgKind::Bool { n_derefs } => {
                                 let bp = self.peel_thin_refs(pl, n_derefs);
                                 let b = self.ld(bp, TY_I8);
-                                let false_blk = self.b.new_block();
-                                let done_blk = self.b.new_block();
-                                self.b.jmp_z(b, false_blk);
-                                self.fast_push_lit(buf_ptr, b"true", write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
-                                self.goto(done_blk);
-                                self.b.place(false_blk);
-                                self.fast_push_lit(buf_ptr, b"false", write_str_tr, string_ty, ref_mut_string_ty, ref_str_ty, fmt_result_ty)?;
-                                self.goto(done_blk);
-                                self.b.place(done_blk);
+                                self.emit_bool_fmt(b, |fx| fx.fast_push_lit(wctx, b"true"), |fx| fx.fast_push_lit(wctx, b"false"))?;
                             }
                             FastArgKind::Char { n_derefs } => {
                                 let cp = self.peel_thin_refs(pl, n_derefs);
@@ -662,24 +589,7 @@ impl Fx<'_, '_, '_> {
                             FastArgKind::Int { ir_ty, signed, n_derefs } => {
                                 let ip = self.peel_thin_refs(pl, n_derefs);
                                 let val = self.ld(ip, ir_ty);
-                                let radix_hex = match p.trait_ {
-                                    FmtTrait::LowerHex => Some(false),
-                                    FmtTrait::UpperHex => Some(true),
-                                    _ => None,
-                                };
-                                self.fast_push_int(
-                                    buf_ptr,
-                                    int_buf_ptr.unwrap(),
-                                    val,
-                                    ir_ty,
-                                    signed,
-                                    radix_hex,
-                                    write_str_tr,
-                                    string_ty,
-                                    ref_mut_string_ty,
-                                    ref_str_ty,
-                                    fmt_result_ty,
-                                )?;
+                                self.fast_push_int(wctx, int_buf_ptr.unwrap(), val, ir_ty, signed, radix_hex(p.trait_))?;
                             }
                         }
                     }
@@ -713,16 +623,12 @@ impl Fx<'_, '_, '_> {
 
     /// Collects `(field_name, byte_offset, field_ty)` for every non-ZST field of a single-variant struct `t`.
     fn named_non_zst_fields(&mut self, t: u32) -> R<Option<Vec<(String, u32, u32)>>> {
-        if self.cx.tkind(t) != tk::ADT {
+        if self.cx.tkind(t) != tk::ADT
+            || !matches!(self.cx.kind_of(t), Kind::Adt(a) if a.kind == AdtKind::Struct && a.variants.len() == 1)
+        {
             return Ok(None);
         }
-        if !matches!(self.cx.kind_of(t), Kind::Adt(a) if a.kind == AdtKind::Struct && a.variants.len() == 1) {
-            return Ok(None);
-        }
-        let def = self.cx.ent(t)[1];
-        let Some(fdefs) = self.cx.f.fields.get(&def).cloned() else {
-            return Ok(None);
-        };
+        let Some(fdefs) = self.cx.f.fields.get(&self.cx.ent(t)[1]).cloned() else { return Ok(None) };
         let ftys = self.field_tys(t, 0)?;
         if fdefs.len() != ftys.len() {
             return Ok(None);
@@ -730,18 +636,14 @@ impl Fx<'_, '_, '_> {
         let tl = self.tl(t)?;
         let mut out = Vec::new();
         for (fi, (&fd, &ft)) in fdefs.iter().zip(&ftys).enumerate() {
-            let ftl = self.tl(ft)?;
-            if ftl.size == 0 {
-                continue;
+            if self.tl(ft)?.size != 0 {
+                out.push((self.cx.name_str(fd).to_string(), self.field_off(&tl, 0, fi)?, ft));
             }
-            let off = self.field_off(&tl, 0, fi)?;
-            out.push((self.cx.name_str(fd).to_string(), off, ft));
         }
         Ok(Some(out))
     }
 
-    /// Unwraps nested 8-byte single-non-ZST-field wrapper structs (`Unique<u8> -> NonNull<u8> -> *const u8`,
-    /// `Cap -> UsizeNoHighBit -> usize`) verifying offset `0` and `(size=8, align=8)` at every step.
+    /// Unwraps nested 8-byte single-non-ZST-field wrapper structs verifying offset `0` and `(size=8, align=8)`.
     fn unwrap_single_field_leaf(&mut self, mut t: u32) -> R<Option<u32>> {
         for _ in 0..8 {
             let tl = self.tl(t)?;
@@ -754,20 +656,13 @@ impl Fx<'_, '_, '_> {
             if !matches!(self.cx.kind_of(t), Kind::Adt(a) if a.kind == AdtKind::Struct && a.variants.len() == 1) {
                 return Ok(None);
             }
-            let tys = self.field_tys(t, 0)?;
-            let mut non_zst: Option<(usize, u32)> = None;
-            for (fi, &ft) in tys.iter().enumerate() {
-                if self.tl(ft)?.size == 0 {
-                    continue;
-                }
-                if non_zst.is_some() {
-                    return Ok(None);
-                }
+            let mut non_zst = None;
+            for (fi, &ft) in self.field_tys(t, 0)?.iter().enumerate() {
+                if self.tl(ft)?.size == 0 { continue; }
+                if non_zst.is_some() { return Ok(None); }
                 non_zst = Some((fi, ft));
             }
-            let Some((fi, ft)) = non_zst else {
-                return Ok(None);
-            };
+            let Some((fi, ft)) = non_zst else { return Ok(None) };
             if self.field_off(&tl, 0, fi)? != 0 {
                 return Ok(None);
             }
@@ -779,46 +674,38 @@ impl Fx<'_, '_, '_> {
     /// Resolves inherent `alloc::string::String::reserve(&mut self, additional: usize) -> ()`.
     fn find_string_reserve(&mut self, string_ty: u32) -> R<Option<u32>> {
         let simp = simp_of(self.cx.tcx(), string_ty);
-        let Some(recs) = self.cx.f.inherent.get(&simp).cloned() else {
-            return Ok(None);
-        };
-        let Some(sym) = self.cx.f.syms.iter().position(|s| s == "reserve") else {
+        let (Some(recs), Some(sym)) =
+            (self.cx.f.inherent.get(&simp).cloned(), self.cx.f.syms.iter().position(|s| s == "reserve"))
+        else {
             return Ok(None);
         };
         let key = NS_VALUE | ((sym as u32) & 0x7FFF_FFFF);
         for r in recs {
             let imp = self.cx.w.impls[r as usize].def;
-            if self.cx.w.gen_total[imp as usize] != 0 {
-                continue;
-            }
-            let Some(&item) = self.cx.w.assoc.get(&(imp, key)) else {
+            let Some(&item) = (self.cx.w.gen_total[imp as usize] == 0).then(|| self.cx.w.assoc.get(&(imp, key))).flatten() else {
                 continue;
             };
-            if self.cx.w.kind(item) != dk::ASSOC_FN || self.cx.w.gen_total[item as usize] != 0 {
-                continue;
-            }
             let sig = self.cx.w.ty_of[item as usize];
-            if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+            if self.cx.w.kind(item) != dk::ASSOC_FN
+                || self.cx.w.gen_total[item as usize] != 0
+                || sig == 0
+                || self.cx.tkind(sig) != tk::FN_PTR
+            {
                 continue;
             }
             let sig = self.cx.mono(sig, &[])?;
             let sig_l = self.cx.ent(sig)[1];
             let l = self.cx.list(sig_l);
-            if l.len() != 4 {
-                continue;
-            }
-            let ret_is_unit = if l[3] == ty::UNIT {
-                true
-            } else if self.cx.tkind(l[3]) == tk::TUPLE {
-                let u_l = self.cx.ent(l[3])[1];
-                self.cx.list(u_l).is_empty()
-            } else {
-                false
-            };
-            if self.cx.tkind(l[1]) == tk::REF_MUT
+            let ret_unit = l.len() == 4
+                && (l[3] == ty::UNIT
+                    || (self.cx.tkind(l[3]) == tk::TUPLE && {
+                        let ul = self.cx.ent(l[3])[1];
+                        self.cx.tcx().list(ul).is_empty()
+                    }));
+            if ret_unit
+                && self.cx.tkind(l[1]) == tk::REF_MUT
                 && self.cx.pointee(l[1]) == Some(string_ty)
                 && self.cx.tint(l[2]) == Some((TY_I64, false))
-                && ret_is_unit
             {
                 return Ok(Some(item));
             }
@@ -826,108 +713,52 @@ impl Fx<'_, '_, '_> {
         Ok(None)
     }
 
-    /// Dynamically discovers `(ptr_off, cap_off, len_off)` of `alloc::string::String` (`Vec<u8>`) via `LayoutCx`
-    /// without hardcoding struct field order, and verifies `String::reserve(&mut self, usize)` exists.
+    /// Dynamically discovers `(ptr_off, cap_off, len_off)` of `alloc::string::String` via `LayoutCx`.
     fn resolve_string_fast_layout(&mut self, string_ty: u32) -> R<Option<StringFastLayout>> {
         let stl = self.tl(string_ty)?;
         if stl.size != 24 || stl.align != 8 {
             return Ok(None);
         }
-        // `String { vec: Vec<u8> }`.
-        let Some(s_fields) = self.named_non_zst_fields(string_ty)? else {
-            return Ok(None);
-        };
-        if s_fields.len() != 1 || s_fields[0].0 != "vec" {
-            return Ok(None);
-        }
+        let find_field = |fs: &[(String, u32, u32)], name: &str| fs.iter().find(|f| f.0 == name).map(|f| (f.1, f.2));
+        let Some(s_fields) = self.named_non_zst_fields(string_ty)? else { return Ok(None) };
+        if s_fields.len() != 1 || s_fields[0].0 != "vec" { return Ok(None); }
         let (off_vec, vec_ty) = (s_fields[0].1, s_fields[0].2);
-
-        // `Vec<u8> { buf: RawVec<u8>, len: usize }`.
-        let Some(v_fields) = self.named_non_zst_fields(vec_ty)? else {
+        let Some(v_fields) = self.named_non_zst_fields(vec_ty)? else { return Ok(None) };
+        let (Some((off_buf, buf_ty)), Some((off_len, len_ty))) = (find_field(&v_fields, "buf"), find_field(&v_fields, "len")) else {
             return Ok(None);
         };
-        if v_fields.len() != 2 {
-            return Ok(None);
-        }
-        let Some((_, off_buf, buf_ty)) = v_fields.iter().find(|f| f.0 == "buf") else {
-            return Ok(None);
-        };
-        let (off_buf, buf_ty) = (*off_buf, *buf_ty);
-        let Some((_, off_len, len_ty)) = v_fields.iter().find(|f| f.0 == "len") else {
-            return Ok(None);
-        };
-        let (off_len, len_ty) = (*off_len, *len_ty);
-        if self.cx.tint(len_ty) != Some((TY_I64, false)) {
-            return Ok(None);
-        }
-
-        // `RawVec<u8> { inner: RawVecInner, .. }` or direct `RawVec { ptr, cap, .. }`.
-        let Some(b_fields) = self.named_non_zst_fields(buf_ty)? else {
-            return Ok(None);
-        };
+        if v_fields.len() != 2 || self.cx.tint(len_ty) != Some((TY_I64, false)) { return Ok(None); }
+        let Some(b_fields) = self.named_non_zst_fields(buf_ty)? else { return Ok(None) };
         let (base_off, r_fields) = if b_fields.len() == 1 && b_fields[0].0 == "inner" {
-            let Some(inner_fields) = self.named_non_zst_fields(b_fields[0].2)? else {
-                return Ok(None);
-            };
-            (off_vec + off_buf + b_fields[0].1, inner_fields)
+            let Some(inner) = self.named_non_zst_fields(b_fields[0].2)? else { return Ok(None) };
+            (off_vec + off_buf + b_fields[0].1, inner)
         } else {
             (off_vec + off_buf, b_fields)
         };
-        if r_fields.len() != 2 {
-            return Ok(None);
-        }
-        let Some((_, off_ptr, ptr_ty)) = r_fields.iter().find(|f| f.0 == "ptr") else {
+        let (Some((off_ptr, ptr_ty)), Some((off_cap, cap_ty))) = (find_field(&r_fields, "ptr"), find_field(&r_fields, "cap")) else {
             return Ok(None);
         };
-        let (off_ptr, ptr_ty) = (*off_ptr, *ptr_ty);
-        let Some((_, off_cap, cap_ty)) = r_fields.iter().find(|f| f.0 == "cap") else {
+        if r_fields.len() != 2 { return Ok(None); }
+        let (Some(ptr_leaf), Some(cap_leaf)) = (self.unwrap_single_field_leaf(ptr_ty)?, self.unwrap_single_field_leaf(cap_ty)?) else {
             return Ok(None);
         };
-        let (off_cap, cap_ty) = (*off_cap, *cap_ty);
-
-        // Verify `ptr` unwraps to a raw pointer and `cap` unwraps to an unshifted `0`-based `usize` (`UsizeNoHighBit`).
-        let Some(ptr_leaf) = self.unwrap_single_field_leaf(ptr_ty)? else {
-            return Ok(None);
-        };
-        if !matches!(self.cx.tkind(ptr_leaf), tk::PTR_CONST | tk::PTR_MUT) {
-            return Ok(None);
-        }
-        let Some(cap_leaf) = self.unwrap_single_field_leaf(cap_ty)? else {
-            return Ok(None);
-        };
-        if self.cx.tint(cap_leaf) != Some((TY_I64, false)) {
-            return Ok(None);
-        }
-        let cap_tl = self.tl(cap_ty)?;
-        let cap_is_unshifted_usize = matches!(
-            cap_tl.l.backend_repr,
-            BackendRepr::Scalar(Scalar::Initialized {
-                value: Primitive::Int(Integer::I64, false),
-                valid_range,
-            }) if valid_range.start == 0
-        );
-        if !cap_is_unshifted_usize {
-            return Ok(None);
-        }
-
-        let ptr_off = base_off + off_ptr;
-        let cap_off = base_off + off_cap;
-        let len_off = off_vec + off_len;
-        if ptr_off >= 24
-            || cap_off >= 24
-            || len_off >= 24
-            || ptr_off % 8 != 0
-            || cap_off % 8 != 0
-            || len_off % 8 != 0
-            || ptr_off == cap_off
-            || ptr_off == len_off
-            || cap_off == len_off
+        if !matches!(self.cx.tkind(ptr_leaf), tk::PTR_CONST | tk::PTR_MUT)
+            || self.cx.tint(cap_leaf) != Some((TY_I64, false))
+            || !matches!(
+                self.tl(cap_ty)?.l.backend_repr,
+                BackendRepr::Scalar(Scalar::Initialized { value: Primitive::Int(Integer::I64, false), valid_range })
+                    if valid_range.start == 0
+            )
         {
             return Ok(None);
         }
-        let Some(reserve_def) = self.find_string_reserve(string_ty)? else {
+        let (ptr_off, cap_off, len_off) = (base_off + off_ptr, base_off + off_cap, off_vec + off_len);
+        if [ptr_off, cap_off, len_off].iter().any(|&o| o >= 24 || o % 8 != 0)
+            || ptr_off == cap_off || ptr_off == len_off || cap_off == len_off
+        {
             return Ok(None);
-        };
+        }
+        let Some(reserve_def) = self.find_string_reserve(string_ty)? else { return Ok(None) };
         Ok(Some(StringFastLayout { ptr_off, cap_off, len_off, reserve_def }))
     }
 
@@ -953,42 +784,19 @@ impl Fx<'_, '_, '_> {
         for piece in pieces {
             if let Piece::Arg(p) = piece {
                 let idx = p.arg as usize;
-                match arg_kinds[idx] {
-                    FastArgKind::Str { n_derefs } => {
-                        let pair = match preloaded_strs[idx] {
-                            Some(x) => x,
-                            None => {
-                                let pl = arg_pls[idx];
-                                let x = if n_derefs == 0 {
-                                    let len = pl.meta.ok_or("unsized str format arg without metadata")?;
-                                    (self.addr(pl), len)
-                                } else {
-                                    let fp = self.peel_thin_refs(pl, n_derefs - 1);
-                                    self.load_fat(fp)
-                                };
-                                preloaded_strs[idx] = Some(x);
-                                x
-                            }
-                        };
-                        dyn_lens.push(pair.1);
+                let pair = match (preloaded_strs[idx], arg_kinds[idx]) {
+                    (Some(x), FastArgKind::Str { .. } | FastArgKind::String { .. }) => Some(x),
+                    (None, FastArgKind::Str { n_derefs }) => Some(self.load_str_arg(arg_pls[idx], n_derefs)?),
+                    (None, FastArgKind::String { n_derefs }) => {
+                        let sp = self.peel_thin_refs(arg_pls[idx], n_derefs);
+                        let sptr = self.addr(sp);
+                        Some((self.ld_at(TY_PTR, sptr, layout.ptr_off), self.ld_at(TY_I64, sptr, layout.len_off)))
                     }
-                    FastArgKind::String { n_derefs } => {
-                        let pair = match preloaded_strs[idx] {
-                            Some(x) => x,
-                            None => {
-                                let sp = self.peel_thin_refs(arg_pls[idx], n_derefs);
-                                let sptr = self.addr(sp);
-                                let data = self.tmp(TY_PTR);
-                                self.b.load(TY_PTR, data, sptr, layout.ptr_off);
-                                let len = self.tmp(TY_I64);
-                                self.b.load(TY_I64, len, sptr, layout.len_off);
-                                preloaded_strs[idx] = Some((data, len));
-                                (data, len)
-                            }
-                        };
-                        dyn_lens.push(pair.1);
-                    }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(pair) = pair {
+                    preloaded_strs[idx] = Some(pair);
+                    dyn_lens.push(pair.1);
                 }
             }
         }
@@ -1004,37 +812,25 @@ impl Fx<'_, '_, '_> {
                 acc = self.b.bin_new(OP_ADD, TY_I64, acc, l);
             }
             if const_bytes > 0 {
-                if const_bytes < 4096 {
-                    let sum = self.tmp(TY_I64);
-                    self.b.imm(OP_ADDI, TY_I64, sum, acc, const_bytes as u32);
-                    acc = sum;
-                } else {
-                    let c = self.konst(TY_I64, const_bytes);
-                    acc = self.b.bin_new(OP_ADD, TY_I64, acc, c);
-                }
+                let sum = self.tmp(TY_I64);
+                self.add_const_i64(sum, acc, const_bytes);
+                acc = sum;
             }
             MaxNeed::Slot(acc)
         };
 
         // Single capacity check -> cold `String::reserve(buf_ptr, max_need)` only when `cap - len < max_need`.
-        let cur_len = self.tmp(TY_I64);
-        self.b.load(TY_I64, cur_len, buf_ptr, layout.len_off);
-        let cur_cap = self.tmp(TY_I64);
-        self.b.load(TY_I64, cur_cap, buf_ptr, layout.cap_off);
+        let cur_len = self.ld_at(TY_I64, buf_ptr, layout.len_off);
+        let cur_cap = self.ld_at(TY_I64, buf_ptr, layout.cap_off);
         let rem = self.b.bin_new(OP_SUB, TY_I64, cur_cap, cur_len);
-        let grow_blk = self.b.new_block();
-        let fast_blk = self.b.new_block();
+        let (grow_blk, fast_blk) = (self.b.new_block(), self.b.new_block());
         match max_need {
-            MaxNeed::Const(n) if n < 4096 => {
-                self.b.op(OP_JMP_ULT, TY_I64, 1, grow_blk.0, rem, n as u32);
-            }
+            MaxNeed::Const(n) if n < 4096 => self.b.op(OP_JMP_ULT, TY_I64, 1, grow_blk.0, rem, n as u32),
             MaxNeed::Const(n) => {
                 let c = self.konst(TY_I64, n);
                 self.b.jmp_cmp(OP_JMP_ULT, TY_I64, rem, c, grow_blk);
             }
-            MaxNeed::Slot(s) => {
-                self.b.jmp_cmp(OP_JMP_ULT, TY_I64, rem, s, grow_blk);
-            }
+            MaxNeed::Slot(s) => self.b.jmp_cmp(OP_JMP_ULT, TY_I64, rem, s, grow_blk),
         }
         self.goto(fast_blk);
 
@@ -1043,30 +839,24 @@ impl Fx<'_, '_, '_> {
             MaxNeed::Const(n) => self.konst(TY_I64, n),
             MaxNeed::Slot(s) => s,
         };
-        let usize_ty = ty::UINT0 + 5;
         self.call_def(
             layout.reserve_def,
             vec![],
-            vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (V::Sc(need_slot, TY_I64), usize_ty)],
+            vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (V::Sc(need_slot, TY_I64), ty::UINT0 + 5)],
             ty::UNIT,
         )?;
         self.goto(fast_blk);
 
-        // Hot path: load `data_ptr` AFTER `grow_blk` merges (reserve may reallocate), write every piece directly,
-        // and update `buf_ptr.len` once at the end.
+        // Hot path: load `data_ptr` AFTER `grow_blk` merges (reserve may reallocate), write pieces, update len once.
         self.b.place(fast_blk);
-        let data_ptr = self.tmp(TY_PTR);
-        self.b.load(TY_PTR, data_ptr, buf_ptr, layout.ptr_off);
+        let data_ptr = self.ld_at(TY_PTR, buf_ptr, layout.ptr_off);
         let dst = self.tmp(TY_PTR);
         self.b.bin(OP_ADD, TY_I64, dst, data_ptr, cur_len);
 
         for piece in pieces {
             match piece {
-                Piece::Lit(s) => {
-                    if !s.is_empty() {
-                        self.emit_direct_lit(dst, s.as_bytes());
-                    }
-                }
+                Piece::Lit(s) if !s.is_empty() => self.emit_direct_lit(dst, s.as_bytes()),
+                Piece::Lit(_) => {}
                 Piece::Arg(p) => {
                     let idx = p.arg as usize;
                     match arg_kinds[idx] {
@@ -1077,25 +867,12 @@ impl Fx<'_, '_, '_> {
                         FastArgKind::Bool { n_derefs } => {
                             let bp = self.peel_thin_refs(arg_pls[idx], n_derefs);
                             let b = self.ld(bp, TY_I8);
-                            let false_blk = self.b.new_block();
-                            let done_blk = self.b.new_block();
-                            self.b.jmp_z(b, false_blk);
-                            self.emit_direct_lit(dst, b"true");
-                            self.goto(done_blk);
-                            self.b.place(false_blk);
-                            self.emit_direct_lit(dst, b"false");
-                            self.goto(done_blk);
-                            self.b.place(done_blk);
+                            self.emit_bool_fmt(b, |fx| { fx.emit_direct_lit(dst, b"true"); Ok(()) }, |fx| { fx.emit_direct_lit(dst, b"false"); Ok(()) })?;
                         }
                         FastArgKind::Int { ir_ty, signed, n_derefs } => {
                             let ip = self.peel_thin_refs(arg_pls[idx], n_derefs);
                             let val = self.ld(ip, ir_ty);
-                            let radix_hex = match p.trait_ {
-                                FmtTrait::LowerHex => Some(false),
-                                FmtTrait::UpperHex => Some(true),
-                                _ => None,
-                            };
-                            self.emit_direct_int(dst, int_buf_ptr.unwrap(), val, ir_ty, signed, radix_hex);
+                            self.emit_direct_int(dst, int_buf_ptr.unwrap(), val, ir_ty, signed, radix_hex(p.trait_));
                         }
                         FastArgKind::Char { .. } => unreachable!("Char uses write_char_tr fallback"),
                     }
@@ -1109,8 +886,6 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Writes constant literal bytes directly to `dst` and advances `dst += bytes.len()`.
-    /// Uses direct little-endian `OP_STORE` chunks for `<= 16` B (zero rodata, zero calls), inline `OP_MEMCPY` for
-    /// `17..=256` B, and `_memcpy` for larger literals.
     fn emit_direct_lit(&mut self, dst: Slot, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -1121,9 +896,7 @@ impl Fx<'_, '_, '_> {
                 self.b.store(ir_ty, dst, c, off);
             }
         } else {
-            let off = self.cx.rodata(self.b.m, bytes);
-            let src = self.tmp(TY_PTR);
-            self.b.global_addr(src, true, off);
+            let src = self.rodata_ptr(bytes);
             if bytes.len() <= 256 {
                 self.b.op(OP_MEMCPY, TY_I8, 0, dst, src, bytes.len() as u32);
             } else {
@@ -1132,22 +905,12 @@ impl Fx<'_, '_, '_> {
                 self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, len)], None);
             }
         }
-        if bytes.len() < 4096 {
-            self.b.imm(OP_ADDI, TY_I64, dst, dst, bytes.len() as u32);
-        } else {
-            let l = self.konst(TY_I64, bytes.len() as u64);
-            self.b.bin(OP_ADD, TY_I64, dst, dst, l);
-        }
+        self.add_const_i64(dst, dst, bytes.len() as u64);
     }
 
-    /// Copies dynamic `len` bytes from `src` into `dst` and advances `dst += len`:
-    /// - `len == 0`: skips cleanly without dereferencing `src` or `dst`.
-    /// - `1..=64` B: zero-call inline byte loop (`ldrb`/`strb`, pinned in registers).
-    /// - `> 64` B: libc `_memcpy(dst, src, len)`.
+    /// Copies dynamic `len` bytes from `src` into `dst` and advances `dst += len` (inline byte loop `<= 64` B, else `_memcpy`).
     fn emit_direct_copy_str(&mut self, dst: Slot, src: Slot, len: Slot) {
-        let loop_init = self.b.new_block();
-        let loop_blk = self.b.new_block();
-        let done_blk = self.b.new_block();
+        let (loop_init, done_blk) = (self.b.new_block(), self.b.new_block());
         self.b.op(OP_JMP_EQ, TY_I64, 1, done_blk.0, len, 0);
         self.b.op(OP_JMP_ULE, TY_I64, 1, loop_init.0, len, 64);
 
@@ -1160,30 +923,24 @@ impl Fx<'_, '_, '_> {
         let s_cur = self.tmp(TY_PTR);
         self.b.copy(TY_I64, s_cur, src);
         let s_end = self.b.bin_new(OP_ADD, TY_I64, src, len);
-        self.goto(loop_blk);
-
-        self.b.place(loop_blk);
-        let ch8 = self.tmp(TY_I8);
-        self.b.load(TY_I8, ch8, s_cur, 0);
-        self.b.store(TY_I8, dst, ch8, 0);
-        self.b.imm(OP_ADDI, TY_I64, s_cur, s_cur, 1);
-        self.b.imm(OP_ADDI, TY_I64, dst, dst, 1);
-        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, s_cur, s_end, loop_blk);
+        self.emit_byte_copy_loop(s_cur, dst, s_end);
         self.goto(done_blk);
-
         self.b.place(done_blk);
     }
 
-    /// Formats an integer backwards into `[p..end_p]` (where `end_p = int_buf_ptr + 24`, max 20 bytes written),
-    /// using 2-digit-at-a-time decimal lookup (`DEC_PAIRS`) to halve `UDIV` count, and returns start pointer `p`.
-    fn emit_int_into_buf(
-        &mut self,
-        end_p: Slot,
-        val: Slot,
-        ir_ty: u8,
-        signed: bool,
-        radix_hex: Option<bool>,
-    ) -> Slot {
+    fn emit_byte_copy_loop(&mut self, cur: Slot, dst: Slot, end: Slot) {
+        let loop_blk = self.b.new_block();
+        self.goto(loop_blk);
+        self.b.place(loop_blk);
+        let ch8 = self.ld_at(TY_I8, cur, 0);
+        self.b.store(TY_I8, dst, ch8, 0);
+        self.b.imm(OP_ADDI, TY_I64, cur, cur, 1);
+        self.b.imm(OP_ADDI, TY_I64, dst, dst, 1);
+        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, cur, end, loop_blk);
+    }
+
+    /// Formats an integer backwards into `[p..end_p]` (`DEC_PAIRS` 2-digit decimal lookup) and returns `p`.
+    fn emit_int_into_buf(&mut self, end_p: Slot, val: Slot, ir_ty: u8, signed: bool, radix_hex: Option<bool>) -> Slot {
         let u = self.tmp(TY_I64);
         let is_signed_dec = signed && radix_hex.is_none();
         if ir_ty == TY_I64 {
@@ -1191,11 +948,9 @@ impl Fx<'_, '_, '_> {
         } else {
             self.b.op(if is_signed_dec { OP_SEXT } else { OP_ZEXT }, TY_I64, ir_ty as u16, u, val, 0);
         }
-        let is_neg = if is_signed_dec {
-            let neg_flag = self.tmp(TY_I8);
-            self.b.konst(TY_I8, neg_flag, 0);
-            let neg_blk = self.b.new_block();
-            let after_neg = self.b.new_block();
+        let is_neg = is_signed_dec.then(|| {
+            let neg_flag = self.konst(TY_I8, 0);
+            let (neg_blk, after_neg) = (self.b.new_block(), self.b.new_block());
             self.b.op(OP_JMP_SLT, TY_I64, 1, neg_blk.0, u, 0);
             self.goto(after_neg);
             self.b.place(neg_blk);
@@ -1203,17 +958,13 @@ impl Fx<'_, '_, '_> {
             self.b.op(OP_NEG, TY_I64, 0, u, u, 0);
             self.goto(after_neg);
             self.b.place(after_neg);
-            Some(neg_flag)
-        } else {
-            None
-        };
+            neg_flag
+        });
 
         let p = self.tmp(TY_PTR);
         self.b.copy(TY_I64, p, end_p);
         if let Some(upper) = radix_hex {
-            let hex_off = self.cx.rodata(self.b.m, if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" });
-            let hex_tbl = self.tmp(TY_PTR);
-            self.b.global_addr(hex_tbl, true, hex_off);
+            let hex_tbl = self.rodata_ptr(if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" });
             let loop_blk = self.b.new_block();
             self.goto(loop_blk);
             self.b.place(loop_blk);
@@ -1222,21 +973,22 @@ impl Fx<'_, '_, '_> {
             self.b.imm(OP_ANDI, TY_I64, nib, u, 15);
             let hp = self.tmp(TY_PTR);
             self.b.op(OP_PTRIDX, TY_I64, 0, hp, hex_tbl, nib);
-            let ch8 = self.tmp(TY_I8);
-            self.b.load(TY_I8, ch8, hp, 0);
+            let ch8 = self.ld_at(TY_I8, hp, 0);
             self.b.store(TY_I8, p, ch8, 0);
             self.b.imm(OP_LSHRI, TY_I64, u, u, 4);
             self.b.op(OP_JMP_NE, TY_I64, 1, loop_blk.0, u, 0);
         } else {
-            let pairs_off = self.cx.rodata(self.b.m, DEC_PAIRS);
-            let pairs_tbl = self.tmp(TY_PTR);
-            self.b.global_addr(pairs_tbl, true, pairs_off);
+            let pairs_tbl = self.rodata_ptr(DEC_PAIRS);
             let hundred = self.konst(TY_I64, 100);
-            let loop_blk = self.b.new_block();
-            let tail_blk = self.b.new_block();
-            let one_blk = self.b.new_block();
-            let digits_done = self.b.new_block();
-
+            let (loop_blk, tail_blk, one_blk, digits_done) =
+                (self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block());
+            let write_pair = |fx: &mut Self, idx: Slot| {
+                fx.b.imm(OP_SUBI, TY_I64, p, p, 2);
+                let pp = fx.tmp(TY_PTR);
+                fx.b.op(OP_PTRIDX, TY_I64, 1, pp, pairs_tbl, idx);
+                let pair = fx.ld_at(TY_I16, pp, 0);
+                fx.b.store(TY_I16, p, pair, 0);
+            };
             self.b.op(OP_JMP_ULT, TY_I64, 1, tail_blk.0, u, 100);
             self.goto(loop_blk);
 
@@ -1244,24 +996,14 @@ impl Fx<'_, '_, '_> {
             let q = self.b.bin_new(OP_UDIV, TY_I64, u, hundred);
             let q100 = self.b.bin_new(OP_MUL, TY_I64, q, hundred);
             let rem = self.b.bin_new(OP_SUB, TY_I64, u, q100);
-            self.b.imm(OP_SUBI, TY_I64, p, p, 2);
-            let pp = self.tmp(TY_PTR);
-            self.b.op(OP_PTRIDX, TY_I64, 1, pp, pairs_tbl, rem);
-            let pair = self.tmp(TY_I16);
-            self.b.load(TY_I16, pair, pp, 0);
-            self.b.store(TY_I16, p, pair, 0);
+            write_pair(self, rem);
             self.b.copy(TY_I64, u, q);
             self.b.op(OP_JMP_ULT, TY_I64, 1, tail_blk.0, u, 100);
             self.goto(loop_blk);
 
             self.b.place(tail_blk);
             self.b.op(OP_JMP_ULT, TY_I64, 1, one_blk.0, u, 10);
-            self.b.imm(OP_SUBI, TY_I64, p, p, 2);
-            let tp = self.tmp(TY_PTR);
-            self.b.op(OP_PTRIDX, TY_I64, 1, tp, pairs_tbl, u);
-            let tpair = self.tmp(TY_I16);
-            self.b.load(TY_I16, tpair, tp, 0);
-            self.b.store(TY_I16, p, tpair, 0);
+            write_pair(self, u);
             self.goto(digits_done);
 
             self.b.place(one_blk);
@@ -1272,7 +1014,6 @@ impl Fx<'_, '_, '_> {
             self.b.op(OP_TRUNC, TY_I8, 0, ch8, ch, 0);
             self.b.store(TY_I8, p, ch8, 0);
             self.goto(digits_done);
-
             self.b.place(digits_done);
         }
 
@@ -1288,82 +1029,58 @@ impl Fx<'_, '_, '_> {
         p
     }
 
-    /// Writes an integer directly into `dst` (zero function calls) and advances `dst`.
-    fn emit_direct_int(
-        &mut self,
-        dst: Slot,
-        int_buf_ptr: Slot,
-        val: Slot,
-        ir_ty: u8,
-        signed: bool,
-        radix_hex: Option<bool>,
-    ) {
+    fn emit_direct_int(&mut self, dst: Slot, int_buf_ptr: Slot, val: Slot, ir_ty: u8, signed: bool, radix_hex: Option<bool>) {
         let end_p = self.tmp(TY_PTR);
         self.b.imm(OP_ADDI, TY_I64, end_p, int_buf_ptr, 24);
         let p = self.emit_int_into_buf(end_p, val, ir_ty, signed, radix_hex);
-        let copy_blk = self.b.new_block();
-        self.goto(copy_blk);
-        self.b.place(copy_blk);
-        let ch8 = self.tmp(TY_I8);
-        self.b.load(TY_I8, ch8, p, 0);
-        self.b.store(TY_I8, dst, ch8, 0);
-        self.b.imm(OP_ADDI, TY_I64, p, p, 1);
-        self.b.imm(OP_ADDI, TY_I64, dst, dst, 1);
-        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, p, end_p, copy_blk);
+        self.emit_byte_copy_loop(p, dst, end_p);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fast_push_lit(
-        &mut self,
-        buf_ptr: Slot,
-        bytes: &[u8],
-        write_str_tr: u32,
-        string_ty: u32,
-        ref_mut_string_ty: u32,
-        ref_str_ty: u32,
-        fmt_result_ty: u32,
-    ) -> R<()> {
-        let off = self.cx.rodata(self.b.m, bytes);
-        let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, true, off);
-        let len = self.konst(TY_I64, bytes.len() as u64);
-        let sv = self.fat_v(p, len);
+    fn load_str_arg(&mut self, pl: Pl, n_derefs: u8) -> R<(Slot, Slot)> {
+        if n_derefs == 0 {
+            let len = pl.meta.ok_or("unsized str format arg without metadata")?;
+            Ok((self.addr(pl), len))
+        } else {
+            let fp = self.peel_thin_refs(pl, n_derefs - 1);
+            Ok(self.load_fat(fp))
+        }
+    }
+
+    fn emit_bool_fmt(&mut self, b: Slot, on_true: impl FnOnce(&mut Self) -> R<()>, on_false: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        let (false_blk, done_blk) = (self.b.new_block(), self.b.new_block());
+        self.b.jmp_z(b, false_blk);
+        on_true(self)?;
+        self.goto(done_blk);
+        self.b.place(false_blk);
+        on_false(self)?;
+        self.goto(done_blk);
+        self.b.place(done_blk);
+        Ok(())
+    }
+
+    fn emit_write_str(&mut self, w: WriteStrCtx, sv: V) -> R<()> {
         self.call_def(
-            write_str_tr,
-            vec![string_ty],
-            vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
-            fmt_result_ty,
+            w.write_str_tr,
+            vec![w.string_ty],
+            vec![(V::Sc(w.buf_ptr, TY_PTR), w.ref_mut_string_ty), (sv, w.ref_str_ty)],
+            w.fmt_result_ty,
         )?;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fast_push_int(
-        &mut self,
-        buf_ptr: Slot,
-        int_buf_ptr: Slot,
-        val: Slot,
-        ir_ty: u8,
-        signed: bool,
-        radix_hex: Option<bool>,
-        write_str_tr: u32,
-        string_ty: u32,
-        ref_mut_string_ty: u32,
-        ref_str_ty: u32,
-        fmt_result_ty: u32,
-    ) -> R<()> {
+    fn fast_push_lit(&mut self, w: WriteStrCtx, bytes: &[u8]) -> R<()> {
+        let (p, len) = (self.rodata_ptr(bytes), self.konst(TY_I64, bytes.len() as u64));
+        let sv = self.fat_v(p, len);
+        self.emit_write_str(w, sv)
+    }
+
+    fn fast_push_int(&mut self, w: WriteStrCtx, int_buf_ptr: Slot, val: Slot, ir_ty: u8, signed: bool, radix_hex: Option<bool>) -> R<()> {
         let end_p = self.tmp(TY_PTR);
         self.b.imm(OP_ADDI, TY_I64, end_p, int_buf_ptr, 24);
         let start = self.emit_int_into_buf(end_p, val, ir_ty, signed, radix_hex);
         let len = self.b.bin_new(OP_SUB, TY_I64, end_p, start);
         let sv = self.fat_v(start, len);
-        self.call_def(
-            write_str_tr,
-            vec![string_ty],
-            vec![(V::Sc(buf_ptr, TY_PTR), ref_mut_string_ty), (sv, ref_str_ty)],
-            fmt_result_ty,
-        )?;
-        Ok(())
+        self.emit_write_str(w, sv)
     }
 }
 

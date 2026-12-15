@@ -11,16 +11,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU32};
 
 /// The VM page size (16 KiB on Apple Silicon).
-pub fn page_size() -> usize {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static CACHED: AtomicUsize = AtomicUsize::new(0);
-    let mut v = CACHED.load(Ordering::Relaxed);
-    if v == 0 {
-        v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        CACHED.store(v, Ordering::Relaxed);
-    }
-    v
-}
+pub use concorde_cpu::page_size;
 
 /// A zero-filled column of up to `cap` elements of a plain-data type (valid when all zero).
 pub struct Col<T: Copy> {

@@ -29,6 +29,30 @@ fn is_type(kind: u16) -> bool {
     (k::TY_PATH..=k::TY_TYPEOF).contains(&kind)
 }
 
+#[inline(always)]
+fn ty_kids_have_candidate(tcx: &Tcx, kd: u32, a: u32, b: u32, mut check: impl FnMut(u32) -> bool) -> bool {
+    match kd {
+        tk::ERROR => true,
+        tk::TUPLE => tcx.list(a).iter().any(|&c| check(c)),
+        tk::ARRAY => check(a) || is_expr(tcx, CONST_TAG | b),
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => check(a),
+        tk::FN_DEF
+        | tk::CLOSURE
+        | tk::ADT
+        | tk::ALIAS_PROJ
+        | tk::ALIAS_OPAQUE
+        | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE => b != 0 && b != concorde_ty::consts::UNSET && tcx.list(b).iter().any(|&c| check(c)),
+        tk::FN_PTR => tcx.list(a)[1..].iter().any(|&c| check(c)),
+        tk::DYN => {
+            let l = tcx.list(a);
+            let p = concorde_ty::solve_cpu::tcx::dyn_parts(l);
+            l[p.args].iter().any(|&c| check(c)) || l[p.binds].chunks(2).any(|pair| check(pair[1]))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`),
 /// inspected directly without per-node `Vec` allocations.
 fn has_candidate(tcx: &Tcx, t: u32) -> bool {
@@ -36,34 +60,7 @@ fn has_candidate(tcx: &Tcx, t: u32) -> bool {
         return false;
     }
     let [kd, a, b, _] = tcx.ent(t);
-    match kd {
-        tk::ERROR => true,
-        tk::TUPLE => tcx.list(a).iter().any(|&c| arg_has_candidate(tcx, c)),
-        tk::ARRAY => has_candidate(tcx, a) || is_expr(tcx, CONST_TAG | b),
-        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => has_candidate(tcx, a),
-        tk::FN_DEF
-        | tk::CLOSURE
-        | tk::ADT
-        | tk::ALIAS_PROJ
-        | tk::ALIAS_OPAQUE
-        | tk::ALIAS_INHERENT
-        | tk::ALIAS_FREE => {
-            b != 0 && b != concorde_ty::consts::UNSET && tcx.list(b).iter().any(|&c| arg_has_candidate(tcx, c))
-        }
-        tk::FN_PTR => tcx.list(a)[1..].iter().any(|&c| arg_has_candidate(tcx, c)),
-        tk::DYN => {
-            let l = tcx.list(a);
-            let p = concorde_ty::solve_cpu::tcx::dyn_parts(l);
-            l[p.args].iter().any(|&c| arg_has_candidate(tcx, c))
-                || l[p.binds].chunks(2).any(|pair| arg_has_candidate(tcx, pair[1]))
-        }
-        _ => false,
-    }
-}
-
-#[inline]
-fn arg_has_candidate(tcx: &Tcx, c: u32) -> bool {
-    if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) }
+    ty_kids_have_candidate(tcx, kd, a, b, |c| if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) })
 }
 
 fn has_candidate_memo(tcx: &Tcx, t: u32, memo: &mut [u8]) -> bool {
@@ -93,30 +90,9 @@ fn has_candidate_memo(tcx: &Tcx, t: u32, memo: &mut [u8]) -> bool {
     }
     // Mark in-progress as false to guard against any unexpected cycle.
     memo[t as usize] = 1;
-    let check_arg = |c: u32, memo: &mut [u8]| {
+    let hit = ty_kids_have_candidate(tcx, kd, a, b, |c| {
         if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate_memo(tcx, c, memo) }
-    };
-    let hit = match kd {
-        tk::ERROR => true,
-        tk::TUPLE => tcx.list(a).iter().any(|&c| check_arg(c, memo)),
-        tk::ARRAY => has_candidate_memo(tcx, a, memo) || is_expr(tcx, CONST_TAG | b),
-        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => has_candidate_memo(tcx, a, memo),
-        tk::FN_DEF
-        | tk::CLOSURE
-        | tk::ADT
-        | tk::ALIAS_PROJ
-        | tk::ALIAS_OPAQUE
-        | tk::ALIAS_INHERENT
-        | tk::ALIAS_FREE => b != 0 && b != concorde_ty::consts::UNSET && tcx.list(b).iter().any(|&c| check_arg(c, memo)),
-        tk::FN_PTR => tcx.list(a)[1..].iter().any(|&c| check_arg(c, memo)),
-        tk::DYN => {
-            let l = tcx.list(a);
-            let p = concorde_ty::solve_cpu::tcx::dyn_parts(l);
-            l[p.args].iter().any(|&c| check_arg(c, memo))
-                || l[p.binds].chunks(2).any(|pair| check_arg(pair[1], memo))
-        }
-        _ => false,
-    };
+    });
     memo[t as usize] = if hit { 2 } else { 1 };
     hit
 }
@@ -304,10 +280,7 @@ impl Rw<'_, '_> {
             if s.values_only
                 && let Some(v) = const_item_value(s.d, s.w, tcx, it)
             {
-                return Some(
-                    CONST_TAG
-                        | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32]),
-                );
+                return Some(usize_value(tcx, v));
             }
             Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]))
         };
@@ -1016,28 +989,8 @@ fn opaque_bound_consts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use concorde_ty::consts::{tf, ty};
-    use concorde_ty::interner::TyView;
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use crate::test_util::base_tcx;
+    use concorde_ty::consts::ty;
 
     /// Regression for `wgpu_core::command::render` (`type AttachmentDataVec<T> = ArrayVec<T, MAX_TOTAL_ATTACHMENTS>`):
     /// generic type aliases whose body was rewritten to hold `ck::UNEVAL` must substitute use-site arguments (and any

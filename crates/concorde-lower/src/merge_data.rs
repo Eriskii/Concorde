@@ -62,17 +62,17 @@ fn find(items: &[(u32, u32, u32)], base: usize, o: u32) -> u32 {
 }
 
 impl Maps {
-    pub fn ro(&self, base: &Base, o: u32) -> u32 {
-        find(&self.ro, base.rodata, o)
-    }
-    pub fn data(&self, base: &Base, o: u32) -> u32 {
-        find(&self.data, base.data, o)
-    }
-    pub(crate) fn ro_spots(&self) -> &[(u32, u32, u32)] {
-        &self.ro
-    }
-    pub(crate) fn data_spots(&self) -> &[(u32, u32, u32)] {
-        &self.data
+    pub fn ro(&self, base: &Base, o: u32) -> u32 { find(&self.ro, base.rodata, o) }
+    pub fn data(&self, base: &Base, o: u32) -> u32 { find(&self.data, base.data, o) }
+    pub(crate) fn ro_spots(&self) -> &[(u32, u32, u32)] { &self.ro }
+    pub(crate) fn data_spots(&self) -> &[(u32, u32, u32)] { &self.data }
+}
+
+fn align_pad(buf: &mut Vec<u8>, align: u32) {
+    let a = align.max(1) as usize;
+    let rem = buf.len() % a;
+    if rem != 0 {
+        buf.resize(buf.len() + (a - rem), 0);
     }
 }
 
@@ -87,32 +87,18 @@ fn untarget((k, x): Target) -> RelocTarget {
     }
 }
 
-/// A relocation in an item: offset in the item, merged target, addend.
 type Rel = (u32, Target, u32);
-
-/// A `Target` kind for a relocation to another new data item of the same shard (its index among the shard's data
-/// items), before it is placed.
 const NEW: u8 = 3;
-
-/// An immutable data item's content: alignment, bytes, relocations in merged terms.
 type Content<'a> = (u32, &'a [u8], &'a [Rel]);
 
-/// A key hashed once, ahead: its hash, then what it is compared by.
 #[derive(Clone, Copy)]
 struct Pre<K>(u64, K);
-
 impl<K: PartialEq> PartialEq for Pre<K> {
-    fn eq(&self, o: &Self) -> bool {
-        self.0 == o.0 && self.1 == o.1
-    }
+    fn eq(&self, o: &Self) -> bool { self.0 == o.0 && self.1 == o.1 }
 }
-
 impl<K: Eq> Eq for Pre<K> {}
-
 impl<K> std::hash::Hash for Pre<K> {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        h.write_u64(self.0)
-    }
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { h.write_u64(self.0) }
 }
 
 /// What the merge needs of a shard's items, worked out on the shard's thread (`prepare`): per item, a hash of what it
@@ -197,9 +183,7 @@ pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, St
     let mut at = vec![0u32; uniq.len()];
     for &u in &order {
         let (_, align, bytes) = uniq[u as usize];
-        while !out.rodata.len().is_multiple_of(align.max(1) as usize) {
-            out.rodata.push(0);
-        }
+        align_pad(&mut out.rodata, align);
         at[u as usize] = out.rodata.len() as u32;
         out.rodata.extend_from_slice(bytes);
     }
@@ -402,9 +386,7 @@ pub fn layout(
         let x = &uniq[u as usize];
         let (s, i) = (x.at.0 as usize, x.at.1 as usize);
         let (it, _, r) = &dsets[s].0[i];
-        while !data.len().is_multiple_of(it.align.max(1) as usize) {
-            data.push(0);
-        }
+        align_pad(data, it.align);
         let o = data.len() as u32;
         data.extend_from_slice(bytes_of(s, it));
         items.push((o, it.len));
@@ -458,9 +440,7 @@ pub fn layout(
         let mut kat = vec![0u32; keys.len()];
         for &k in &korder {
             let (_, bytes, align, rels) = &keys[k as usize];
-            while !data.len().is_multiple_of((*align).max(1) as usize) {
-                data.push(0);
-            }
+            align_pad(data, *align);
             let o = data.len() as u32;
             data.extend_from_slice(bytes);
             items.push((o, bytes.len() as u32));

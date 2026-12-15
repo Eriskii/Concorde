@@ -30,23 +30,9 @@ pub struct LexOutput {
     pub(crate) keep: Vec<GpuBuffer<u32>>,
 }
 
-/// How the source was chunked and how many chunks began inside a string or comment (diagnostics for benchmarks).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ChunkStats {
-    pub slots: usize,
-    /// Chunks whose entry state was not clean, by kind: string, block comment, raw string, char literal.
-    pub entered_inside: [usize; 4],
-    /// Bytes of those chunks, which the chain kernel lexes a second time, serially per file.
-    pub recounted_bytes: usize,
-    /// The most bytes recounted in one file: the chain kernel's serial critical path.
-    pub max_file_recounted_bytes: usize,
-    /// Index of that file.
-    pub max_file: usize,
-}
-
 impl LexOutput {
     /// Wraps token and symbol columns made elsewhere (a host-side loader plus expander) so that tools written against
-    /// `LexOutput` read them. `status` is `[0, n_dynamic_symbols, 0, 0]`; `chunk_stats` is not available.
+    /// `LexOutput` read them. `status` is `[0, n_dynamic_symbols, 0, 0]`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_columns(
         kind: GpuBuffer<u8>,
@@ -74,29 +60,6 @@ impl LexOutput {
             symbol_table_capacity: 0,
             keep: Vec::new(),
         }
-    }
-
-    /// Chunk statistics. Valid after the batch completed.
-    pub fn chunk_stats(&self) -> ChunkStats {
-        let (slot_lo, starts, ends, entry) =
-            (self.keep[1].as_slice(), self.keep[3].as_slice(), self.keep[4].as_slice(), self.keep[7].as_slice());
-        let mut st = ChunkStats { slots: starts.len(), ..Default::default() };
-        for (file, w) in slot_lo.windows(2).enumerate() {
-            let mut file_bytes = 0;
-            for k in w[0] as usize..w[1] as usize {
-                let cls = (entry[k * 4] & 0xFF) as usize;
-                if starts[k] != u32::MAX && cls != 0 {
-                    st.entered_inside[cls - 1] += 1;
-                    file_bytes += (ends[k] - starts[k]) as usize;
-                }
-            }
-            st.recounted_bytes += file_bytes;
-            if file_bytes > st.max_file_recounted_bytes {
-                st.max_file_recounted_bytes = file_bytes;
-                st.max_file = file;
-            }
-        }
-        st
     }
 
     /// Number of tokens. Valid after the batch completed.

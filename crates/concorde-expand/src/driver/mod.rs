@@ -35,7 +35,7 @@ pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
 pub use harness::HarnessCfg;
 pub(crate) use outs::{LastExpand, Out};
-pub use round::{BatchOut, RoundStats, RuleBackend};
+pub use round::RoundStats;
 pub use stage::{DerivedLexed, DerivedTexts, StagePart, StagePlan};
 
 #[derive(Clone)]

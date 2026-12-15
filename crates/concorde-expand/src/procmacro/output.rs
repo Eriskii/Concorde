@@ -9,62 +9,34 @@ use crate::tok::*;
 
 /// Writes the text of a literal (rustc's `literal_to_string`) into `out` without intermediate allocations.
 fn write_lit_text(out: &mut String, kind: u8, hashes: u8, sym: &str, suffix: Option<&str>) {
-    let push_hashes = |s: &mut String, n: u8| {
-        for _ in 0..n {
-            s.push('#');
-        }
+    let spec = match kind {
+        0 => Some(("b", '\'', false)),
+        1 => Some(("", '\'', false)),
+        4 => Some(("", '"', false)),
+        5 => Some(("r", '"', true)),
+        6 => Some(("b", '"', false)),
+        7 => Some(("br", '"', true)),
+        8 => Some(("c", '"', false)),
+        9 => Some(("cr", '"', true)),
+        _ => None,
     };
-    match kind {
-        0 => {
-            out.push_str("b'");
-            out.push_str(sym);
-            out.push('\'');
+    if let Some((prefix, quote, raw)) = spec {
+        out.push_str(prefix);
+        if raw {
+            for _ in 0..hashes {
+                out.push('#');
+            }
         }
-        1 => {
-            out.push('\'');
-            out.push_str(sym);
-            out.push('\'');
+        out.push(quote);
+        out.push_str(sym);
+        out.push(quote);
+        if raw {
+            for _ in 0..hashes {
+                out.push('#');
+            }
         }
-        4 => {
-            out.push('"');
-            out.push_str(sym);
-            out.push('"');
-        }
-        5 => {
-            out.push('r');
-            push_hashes(out, hashes);
-            out.push('"');
-            out.push_str(sym);
-            out.push('"');
-            push_hashes(out, hashes);
-        }
-        6 => {
-            out.push_str("b\"");
-            out.push_str(sym);
-            out.push('"');
-        }
-        7 => {
-            out.push_str("br");
-            push_hashes(out, hashes);
-            out.push('"');
-            out.push_str(sym);
-            out.push('"');
-            push_hashes(out, hashes);
-        }
-        8 => {
-            out.push_str("c\"");
-            out.push_str(sym);
-            out.push('"');
-        }
-        9 => {
-            out.push_str("cr");
-            push_hashes(out, hashes);
-            out.push('"');
-            out.push_str(sym);
-            out.push('"');
-            push_hashes(out, hashes);
-        }
-        _ => out.push_str(sym),
+    } else {
+        out.push_str(sym);
     }
     if let Some(x) = suffix {
         out.push_str(x);
@@ -326,34 +298,19 @@ impl Expander {
                 }
                 _ => {
                     scratch.clear();
-                    match (t.block, t.raw) {
-                        (false, false) => {
-                            scratch.push_str("///");
-                            scratch.push_str(&t.text);
-                        }
-                        (false, true) => {
-                            scratch.push_str("//!");
-                            scratch.push_str(&t.text);
-                        }
-                        (true, false) => {
-                            scratch.push_str("/**");
-                            scratch.push_str(&t.text);
-                            scratch.push_str("*/");
-                        }
-                        (true, true) => {
-                            scratch.push_str("/*!");
-                            scratch.push_str(&t.text);
-                            scratch.push_str("*/");
-                        }
+                    scratch.push_str(match (t.block, t.raw) {
+                        (false, false) => "///",
+                        (false, true) => "//!",
+                        (true, false) => "/**",
+                        (true, true) => "/*!",
+                    });
+                    scratch.push_str(&t.text);
+                    if t.block {
+                        scratch.push_str("*/");
                     }
                     let (lo, hi) = pm_text_in(src, pm.as_deref_mut(), t.span, &scratch, t.spacing, &mut last_ext);
-                    let mut fl = 0;
-                    if t.raw {
-                        fl |= concorde_lex::TokenFlags::DOC_INNER;
-                    }
-                    if t.block {
-                        fl |= concorde_lex::TokenFlags::DOC_BLOCK;
-                    }
+                    let fl = (if t.raw { concorde_lex::TokenFlags::DOC_INNER } else { 0 })
+                        | (if t.block { concorde_lex::TokenFlags::DOC_BLOCK } else { 0 });
                     push_tok!(kind::DOC, fl, lo, hi, 0, ctx);
                 }
             }

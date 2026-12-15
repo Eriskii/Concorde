@@ -76,37 +76,39 @@ impl Fx<'_, '_, '_> {
             }
             Kind::Adt(a) if a.variants.len() == 1 && !self.c_union(t) => {
                 let fts = self.field_tys(t, 0)?;
-                for (i, f) in fts.into_iter().enumerate() {
-                    let off = self.field_off(&tl, 0, i)?;
-                    if !self.float_leaves(f, base + off, out, depth + 1)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(!out.is_empty())
+                self.tuple_or_struct_leaves(&tl, fts, base, out, depth)
             }
-            Kind::Tuple(fts) => {
-                for (i, f) in fts.into_iter().enumerate() {
-                    let off = self.field_off(&tl, 0, i)?;
-                    if !self.float_leaves(f, base + off, out, depth + 1)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(!out.is_empty())
-            }
+            Kind::Tuple(fts) => self.tuple_or_struct_leaves(&tl, fts, base, out, depth),
             _ => Ok(false),
         }
+    }
+
+    fn tuple_or_struct_leaves(
+        &mut self,
+        tl: &crate::ty::TL,
+        fts: Vec<u32>,
+        base: u32,
+        out: &mut Vec<(u32, u8)>,
+        depth: u32,
+    ) -> R<bool> {
+        for (i, f) in fts.into_iter().enumerate() {
+            let off = self.field_off(tl, 0, i)?;
+            if !self.float_leaves(f, base + off, out, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(!out.is_empty())
     }
 
     fn c_union(&mut self, t: u32) -> bool {
         self.tl(t).is_ok_and(|tl| matches!(tl.l.fields, FieldsShape::Union(_)))
     }
 
-    /// The value `v` of aggregate type `t` in a zeroed temporary of at least 16 bytes (words past its size read
-    /// zeros): its address.
     pub fn c_copy(&mut self, v: V, t: u32) -> R<Slot> {
         let tl = self.tl(t)?;
-        let p = self.obj(tl.size.max(16).next_multiple_of(8), tl.align.max(8));
-        self.zero(p, tl.size.max(16).next_multiple_of(8));
+        let sz = tl.size.max(16).next_multiple_of(8);
+        let p = self.obj(sz, tl.align.max(8));
+        self.zero(p, sz);
         self.store_v(p, v, &tl);
         Ok(self.addr_deferred(p, crate::coro_live::EV_USE))
     }

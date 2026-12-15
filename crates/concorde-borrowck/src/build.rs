@@ -179,6 +179,37 @@ impl SharedCache {
         c
     }
 
+    /// Fast-path `carries` check: decides primitives/refs/aliases in O(1), falling back to `carries_cached`.
+    #[inline]
+    pub fn carries_fast(&self, cx: &Cx<'_>, t: u32, memo: &mut FxMap<u32, bool>) -> bool {
+        if !cx.tys.ok(t) {
+            return false;
+        }
+        match cx.tys.ents[t as usize][0] {
+            tk::REF | tk::REF_MUT => true,
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::NEVER
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::STR
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::DYN
+            | tk::FOREIGN
+            | tk::PARAM
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE
+            | tk::INFER
+            | tk::ERROR => false,
+            _ => self.carries_cached(cx, t, memo),
+        }
+    }
+
     #[inline]
     pub fn copy_cached(&self, cx: &Cx<'_>, t: u32, memo: &mut FxMap<u32, Copyness>) -> bool {
         let i = t as usize;
@@ -421,49 +452,10 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
         }
     };
     let no_carry = |t: u32, carry_memo: &mut FxMap<u32, bool>| -> bool {
-        if t == 0 || !cx.tys.ok(t) {
-            return true;
-        }
-        let e = cx.tys.ents[t as usize];
-        match e[0] {
-            tk::REF | tk::REF_MUT => false,
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::STR
-            | tk::FN_DEF
-            | tk::FN_PTR
-            | tk::DYN
-            | tk::FOREIGN
-            | tk::PARAM
-            | tk::ALIAS_PROJ
-            | tk::ALIAS_INHERENT
-            | tk::ALIAS_FREE
-            | tk::INFER
-            | tk::ERROR => true,
-            _ => !shared.carries_cached(cx, t, carry_memo),
-        }
+        t == 0 || !shared.carries_fast(cx, t, carry_memo)
     };
-    let is_scalar = |t: u32| -> bool {
-        matches!(
-            cx.tys.kind(t),
-            tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::PTR_CONST | tk::PTR_MUT | tk::NEVER
-        )
-    };
-    let alias_root = |mut d: u32| -> u32 {
-        for _ in 0..64 {
-            match b.alias.get(d as usize) {
-                Some(&a) if a != concorde_check::ast::NONE => d = a,
-                _ => break,
-            }
-        }
-        d
-    };
+    let is_scalar = |t: u32| -> bool { is_scalar_ty(cx, t) };
+    let alias_root = |d: u32| -> u32 { alias_root_in(&b.alias, d) };
     let is_mut_local_lhs = |lhs: u32| -> bool {
         if b.kind[lhs as usize] != k::E_PATH {
             return false;
@@ -888,33 +880,7 @@ impl B<'_, '_> {
 
     #[inline]
     pub fn carries(&mut self, t: u32) -> bool {
-        if !self.cx.tys.ok(t) {
-            return false;
-        }
-        match self.cx.tys.ents[t as usize][0] {
-            tk::REF | tk::REF_MUT => return true,
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::STR
-            | tk::FN_DEF
-            | tk::FN_PTR
-            | tk::DYN
-            | tk::FOREIGN
-            | tk::PARAM
-            | tk::ALIAS_PROJ
-            | tk::ALIAS_INHERENT
-            | tk::ALIAS_FREE
-            | tk::INFER
-            | tk::ERROR => return false,
-            _ => {}
-        }
-        self.shared.carries_cached(self.cx, t, self.carry_memo)
+        self.shared.carries_fast(self.cx, t, self.carry_memo)
     }
 
     #[inline]
@@ -954,16 +920,7 @@ impl B<'_, '_> {
 
     /// Every loan value `src` holds (bucket `sb`: TOP, INNER or ALL) flows into value `dst`'s bucket `db`.
     pub fn flow(&mut self, src: u32, sb: u8, dst: u32, db: u8) {
-        if src == NONE || dst == NONE {
-            return;
-        }
-        let dbs: &[u8] = if db == ALL { &[TOP, INNER] } else { std::slice::from_ref(&db) };
-        let sbs: &[u8] = if sb == ALL { &[TOP, INNER] } else { std::slice::from_ref(&sb) };
-        for &s in sbs {
-            for &d in dbs {
-                self.edge(Ir::slot(src, s), Ir::slot(dst, d));
-            }
-        }
+        push_flow(&mut self.ir.edges, src, sb, dst, db);
     }
 
     /// `src`'s loans into `dst`, bucket for bucket.
@@ -1028,19 +985,7 @@ impl B<'_, '_> {
 
     #[inline]
     pub fn alias_root(&self, node: u32) -> u32 {
-        let al = &self.tb.body.alias;
-        let Some(&a) = al.get(node as usize) else { return node };
-        if a == concorde_check::ast::NONE {
-            return node;
-        }
-        let mut d = a;
-        for _ in 0..63 {
-            match al.get(d as usize) {
-                Some(&next) if next != concorde_check::ast::NONE => d = next,
-                _ => break,
-            }
-        }
-        d
+        alias_root_in(&self.tb.body.alias, node)
     }
 
     pub fn place_id(&mut self, p: &Place) -> u32 {
@@ -1297,18 +1242,7 @@ impl B<'_, '_> {
                         (false, _) => acc::BORROW,
                     };
                     self.pt(op::ACCESS, id, kind, node);
-                    let loan = self.ir.loans.len() as u32;
-                    self.ir.loans.push(Loan {
-                        place: id,
-                        mutable,
-                        two_phase: two_phase.is_some(),
-                        node,
-                        slot: Ir::slot(t, TOP),
-                    });
-                    self.pt(op::LOAN, loan, 0, node);
-                    if let Some(call) = two_phase {
-                        self.pending.push((loan, call));
-                    }
+                    self.push_loan(id, mutable, two_phase, node, t);
                 } else if self.is_fn_body
                     && matches!(p.root, Root::Temp(_))
                     && !p.through_ptr()
@@ -1449,21 +1383,7 @@ impl B<'_, '_> {
                 }
                 k::E_CALL => {
                     let Some(&callee) = self.tb.body.kid_list(p).first() else { return false };
-                    let r = self.tb.body.res[callee as usize];
-                    let chosen = self.tb.callee.get(&callee).or_else(|| self.tb.callee.get(&p)).map(|c| c.0);
-                    let ct = self.cx.tys.ent(self.nty(callee));
-                    let def = chosen
-                        .or_else(|| (ct[0] == tk::FN_DEF).then_some(ct[1]))
-                        .or_else(|| {
-                            (concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::DEF
-                                && self.tb.body.rest[callee as usize] & concorde_resolve::consts::pf::REST_MASK == 0)
-                                .then(|| concorde_resolve::consts::res::payload(r))
-                        });
-                    let is_ctor = (concorde_resolve::consts::res::class(r)
-                        == concorde_resolve::consts::res::SELF_CTOR
-                        && chosen.is_none())
-                        || def.is_some_and(|d| matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT));
-                    if !is_ctor {
+                    if !self.call_callee(p, callee, false).1 {
                         return false;
                     }
                 }
@@ -1474,16 +1394,10 @@ impl B<'_, '_> {
         false
     }
 
-    fn add_temp_loan(&mut self, ty: u32, kind: TempKind, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
-        let tmp = self.add_temp_local(ty, kind);
-        match kind {
-            TempKind::Stmt => self.stmt_temps.push(tmp),
-            _ => self.declare(tmp),
-        }
-        let id = self.place_id(&Place::local(tmp));
+    fn push_loan(&mut self, place: u32, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
         let loan = self.ir.loans.len() as u32;
         self.ir.loans.push(Loan {
-            place: id,
+            place,
             mutable,
             two_phase: two_phase.is_some(),
             node,
@@ -1493,6 +1407,16 @@ impl B<'_, '_> {
         if let Some(call) = two_phase {
             self.pending.push((loan, call));
         }
+    }
+
+    fn add_temp_loan(&mut self, ty: u32, kind: TempKind, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
+        let tmp = self.add_temp_local(ty, kind);
+        match kind {
+            TempKind::Stmt => self.stmt_temps.push(tmp),
+            _ => self.declare(tmp),
+        }
+        let id = self.place_id(&Place::local(tmp));
+        self.push_loan(id, mutable, two_phase, node, t);
     }
 
     /// What a new reference `t` to place `p` holds: a borrow of owned data holds the data's loans; a reborrow
@@ -1734,4 +1658,46 @@ impl B<'_, '_> {
 /// Whether `kd` is a pattern kind.
 pub(crate) fn is_pat(kd: u16) -> bool {
     (k::PAT_WILD..=k::PAT_CONST).contains(&kd)
+}
+
+#[inline]
+pub(crate) fn is_scalar_ty(cx: &Cx<'_>, t: u32) -> bool {
+    matches!(
+        cx.tys.kind(t),
+        tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::PTR_CONST | tk::PTR_MUT | tk::NEVER
+    )
+}
+
+#[inline]
+pub(crate) fn alias_root_in(al: &[u32], node: u32) -> u32 {
+    let Some(&a) = al.get(node as usize) else { return node };
+    if a == concorde_check::ast::NONE {
+        return node;
+    }
+    let mut d = a;
+    for _ in 0..63 {
+        match al.get(d as usize) {
+            Some(&next) if next != concorde_check::ast::NONE => d = next,
+            _ => break,
+        }
+    }
+    d
+}
+
+#[inline]
+pub(crate) fn push_flow(edges: &mut Vec<(u32, u32)>, src: u32, sb: u8, dst: u32, db: u8) {
+    if src == NONE || dst == NONE {
+        return;
+    }
+    let dbs: &[u8] = if db == ALL { &[TOP, INNER] } else { std::slice::from_ref(&db) };
+    let sbs: &[u8] = if sb == ALL { &[TOP, INNER] } else { std::slice::from_ref(&sb) };
+    for &s in sbs {
+        for &d in dbs {
+            let from = Ir::slot(src, s);
+            let to = Ir::slot(dst, d);
+            if from != to {
+                edges.push((from, to));
+            }
+        }
+    }
 }

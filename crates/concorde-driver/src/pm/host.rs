@@ -21,13 +21,21 @@ pub struct W<'a>(pub &'a mut Vec<u8>);
 
 /// Appends one length-prefixed frame (`u32` byte length + payload written by `f`) directly into `buf` with zero
 /// intermediate allocations or copies.
-fn frame_into(buf: &mut Vec<u8>, f: impl FnOnce(&mut W<'_>)) {
+fn try_frame_into<E>(buf: &mut Vec<u8>, f: impl FnOnce(&mut W<'_>) -> Result<(), E>) -> Result<(), E> {
     let start = buf.len();
     buf.extend_from_slice(&[0u8; 4]);
     let mut w = W(buf);
-    f(&mut w);
+    f(&mut w)?;
     let len = (buf.len() - start - 4) as u32;
     buf[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+fn frame_into(buf: &mut Vec<u8>, f: impl FnOnce(&mut W<'_>)) {
+    let _ = try_frame_into(buf, |w| -> Result<(), ()> {
+        f(w);
+        Ok(())
+    });
 }
 
 impl W<'_> {
@@ -54,12 +62,10 @@ impl W<'_> {
         }
     }
     fn span(&mut self, s: PmSpan) {
-        let mut b = [0u8; 16];
-        b[0..4].copy_from_slice(&s.lo.to_le_bytes());
-        b[4..8].copy_from_slice(&s.hi.to_le_bytes());
-        b[8..12].copy_from_slice(&s.ctx.to_le_bytes());
-        b[12..16].copy_from_slice(&s.file.to_le_bytes());
-        self.0.extend_from_slice(&b);
+        self.0.reserve(16);
+        for v in [s.lo, s.hi, s.ctx, s.file] {
+            self.u32(v);
+        }
     }
     fn stream(&mut self, toks: &[PmTok]) {
         self.0.reserve(4 + toks.len().saturating_mul(28));
@@ -94,40 +100,29 @@ impl W<'_> {
 
 pub struct R<'a>(pub &'a [u8], pub usize);
 
-impl R<'_> {
+const SHORT_MSG: &str = "proc-macro host: a short message";
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let b = self.0.get(self.1..self.1 + n).ok_or(SHORT_MSG)?;
+        self.1 += n;
+        Ok(b)
+    }
     fn u8(&mut self) -> Result<u8, String> {
-        let v = *self.0.get(self.1).ok_or("proc-macro host: a short message")?;
-        self.1 += 1;
-        Ok(v)
+        Ok(self.take(1)?[0])
     }
     fn u32(&mut self) -> Result<u32, String> {
-        let b = self.0.get(self.1..self.1 + 4).ok_or("proc-macro host: a short message")?;
-        self.1 += 4;
-        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn str(&mut self) -> Result<String, String> {
-        let b = self.0.get(self.1..self.1 + 8).ok_or("proc-macro host: a short message")?;
-        let n = u64::from_le_bytes(b.try_into().unwrap()) as usize;
-        self.1 += 8;
-        let s = self.0.get(self.1..self.1 + n).ok_or("proc-macro host: a short message")?;
-        self.1 += n;
-        Ok(match std::str::from_utf8(s) {
-            Ok(valid) => valid.to_owned(),
-            Err(_) => String::from_utf8_lossy(s).into_owned(),
-        })
+        let n = u64::from_le_bytes(self.take(8)?.try_into().unwrap()) as usize;
+        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
     fn opt_str(&mut self) -> Result<Option<String>, String> {
         if self.u8()? == 0 { self.str().map(Some) } else { Ok(None) }
     }
     fn span(&mut self) -> Result<PmSpan, String> {
-        let b = self.0.get(self.1..self.1 + 16).ok_or("proc-macro host: a short message")?;
-        self.1 += 16;
-        Ok(PmSpan {
-            lo: u32::from_le_bytes(b[0..4].try_into().unwrap()),
-            hi: u32::from_le_bytes(b[4..8].try_into().unwrap()),
-            ctx: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            file: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-        })
+        Ok(PmSpan { lo: self.u32()?, hi: self.u32()?, ctx: self.u32()?, file: self.u32()? })
     }
     fn stream(&mut self) -> Result<Vec<PmTok>, String> {
         let n = self.u32()? as usize;
@@ -255,18 +250,10 @@ impl Host {
         self.rx_msg = msg;
         parsed?;
         self.tx.clear();
-        frame_into(&mut self.tx, |w| {
-            w.u8(b'V');
-            w.u32(env.len() as u32);
-            for (k, v) in env {
-                w.str(k);
-                w.str(v);
-            }
-        });
+        Self::encode_env(&mut self.tx, b'V', env);
         self.flush_tx()
     }
 
-    /// The descriptor the host's answers come on (`poll`).
     pub(super) fn fd(&self) -> i32 {
         self.out.as_raw_fd()
     }
@@ -275,14 +262,13 @@ impl Host {
         self.timeout
     }
 
-    /// The name of macro `index`, for messages.
     pub(super) fn name(&self, index: u32) -> String {
         self.decls.get(index as usize).map_or(String::new(), |d| format!("`{}`", d.1.name))
     }
 
-    fn encode_crate_env(buf: &mut Vec<u8>, env: &[(String, String)]) {
+    fn encode_env(buf: &mut Vec<u8>, tag: u8, env: &[(String, String)]) {
         frame_into(buf, |w| {
-            w.u8(b'K');
+            w.u8(tag);
             w.u32(env.len() as u32);
             for (k, v) in env {
                 w.str(k);
@@ -307,7 +293,7 @@ impl Host {
     }
 
     /// Sends an optional per-crate Cargo environment update (`b'K'`, only when switching crates) and the macro
-    /// invocation (`b'E'`) in a single framed `write_all` syscall with zero intermediate allocations.
+    /// invocation (`b'E'`) in a single framed `write_all` syscall.
     pub(super) fn send_job_with_env(
         &mut self,
         crate_idx: usize,
@@ -317,30 +303,28 @@ impl Host {
         attr: Option<&[PmTok]>,
         input: &[PmTok],
     ) -> Result<(), String> {
-        self.tx.clear();
-        let switched = self.last_crate != Some(crate_idx);
-        if switched {
-            Self::encode_crate_env(&mut self.tx, env);
-        }
-        Self::encode_job(&mut self.tx, index, g, attr, input);
-        self.flush_tx()?;
-        if switched {
-            self.last_crate = Some(crate_idx);
-        }
-        Ok(())
+        self.send_job(Some((crate_idx, env)), index, g, attr, input)
     }
 
-    /// Sends an invocation: macro `index`, the expansion's spans, an attribute's arguments, the input.
-    pub(super) fn send_job(
+    fn send_job(
         &mut self,
+        crate_env: Option<(usize, &[(String, String)])>,
         index: u32,
         g: [PmSpan; 3],
         attr: Option<&[PmTok]>,
         input: &[PmTok],
     ) -> Result<(), String> {
         self.tx.clear();
+        let switched = crate_env.filter(|&(c, _)| self.last_crate != Some(c));
+        if let Some((_, env)) = switched {
+            Self::encode_env(&mut self.tx, b'K', env);
+        }
         Self::encode_job(&mut self.tx, index, g, attr, input);
-        self.flush_tx()
+        self.flush_tx()?;
+        if let Some((c, _)) = switched {
+            self.last_crate = Some(c);
+        }
+        Ok(())
     }
 
     /// An answer the host sent (`recv_into`, its tag read): `Ok` an output (`O`), `Err` a request of the compiler
@@ -369,14 +353,7 @@ impl Host {
     /// Answers the request `m` (`C`, its first byte) directly into `self.tx` and flushes in one `write_all`.
     pub(super) fn answer(&mut self, m: &[u8], cx: &mut dyn PmServices) -> Result<(), String> {
         self.tx.clear();
-        let start = self.tx.len();
-        self.tx.extend_from_slice(&[0u8; 4]);
-        {
-            let mut w = W(&mut self.tx);
-            Self::serve(&mut R(m, 1), &mut w, cx)?;
-        }
-        let len = (self.tx.len() - start - 4) as u32;
-        self.tx[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        try_frame_into(&mut self.tx, |w| Self::serve(&mut R(m, 1), w, cx))?;
         self.flush_tx()
     }
 
@@ -390,8 +367,7 @@ impl Host {
 
     fn send(&mut self, b: &[u8]) -> Result<(), String> {
         self.tx.clear();
-        self.tx.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        self.tx.extend_from_slice(b);
+        frame_into(&mut self.tx, |w| w.0.extend_from_slice(b));
         self.flush_tx()
     }
 
@@ -439,23 +415,17 @@ impl Host {
                 }
                 return Err(self.died());
             }
-            if buf.len() - got >= self.rx.len() {
-                match self.out.read(&mut buf[got..]) {
-                    Ok(0) => return Err(self.died()),
-                    Ok(k) => got += k,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return Err(self.died()),
+            let direct = buf.len() - got >= self.rx.len();
+            let res = if direct { self.out.read(&mut buf[got..]) } else { self.out.read(&mut self.rx) };
+            match res {
+                Ok(0) => return Err(self.died()),
+                Ok(k) if direct => got += k,
+                Ok(k) => {
+                    self.rx_pos = 0;
+                    self.rx_len = k;
                 }
-            } else {
-                match self.out.read(&mut self.rx) {
-                    Ok(0) => return Err(self.died()),
-                    Ok(k) => {
-                        self.rx_pos = 0;
-                        self.rx_len = k;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return Err(self.died()),
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(self.died()),
             }
         }
         Ok(())
@@ -464,65 +434,34 @@ impl Host {
     /// Answers one request the host made while a macro runs, writing directly into `w`.
     fn serve(r: &mut R, w: &mut W<'_>, cx: &mut dyn PmServices) -> Result<(), String> {
         match r.u8()? {
-            0 => {
-                let text = r.str()?;
-                let span = r.span()?;
-                match cx.lex(&text, span) {
-                    Ok(t) => {
-                        w.u8(0);
-                        w.stream(&t);
-                    }
-                    Err(e) => {
-                        w.u8(1);
-                        w.str(&e);
-                    }
-                }
-            }
+            0 => match cx.lex(&r.str()?, r.span()?) {
+                Ok(t) => { w.u8(0); w.stream(&t); }
+                Err(e) => { w.u8(1); w.str(&e); }
+            },
             1 => match cx.literal(&r.str()?) {
                 Ok((kind, hashes, sym, suffix)) => {
-                    w.u8(0);
-                    w.u8(kind);
-                    w.u8(hashes);
-                    w.str(&sym);
-                    w.opt_str(suffix.as_deref());
+                    w.u8(0); w.u8(kind); w.u8(hashes); w.str(&sym); w.opt_str(suffix.as_deref());
                 }
-                Err(e) => {
-                    w.u8(1);
-                    w.str(&e);
-                }
+                Err(e) => { w.u8(1); w.str(&e); }
             },
             2 => {
                 let i = cx.span_info(r.span()?);
-                w.str(&i.file);
-                w.opt_str(i.local.as_deref());
-                w.u32(i.line);
-                w.u32(i.col);
-                w.u32(i.byte_lo);
-                w.u32(i.byte_hi);
+                w.str(&i.file); w.opt_str(i.local.as_deref());
+                for v in [i.line, i.col, i.byte_lo, i.byte_hi] {
+                    w.u32(v);
+                }
                 w.opt_str(i.text.as_deref());
             }
-            5 => {
-                let toks = r.stream()?;
-                match cx.expand_expr(&toks) {
-                    Some(t) => {
-                        w.u8(0);
-                        w.stream(&t);
-                    }
-                    None => w.u8(1),
-                }
-            }
             4 => match cx.span_parent(r.span()?) {
-                Some(s) => {
-                    w.u8(0);
-                    w.span(s);
-                }
+                Some(s) => { w.u8(0); w.span(s); }
+                None => w.u8(1),
+            },
+            5 => match cx.expand_expr(&r.stream()?) {
+                Some(t) => { w.u8(0); w.stream(&t); }
                 None => w.u8(1),
             },
             _ => match cx.ident(&r.str()?) {
-                Some(s) => {
-                    w.u8(0);
-                    w.str(&s);
-                }
+                Some(s) => { w.u8(0); w.str(&s); }
                 None => w.u8(1),
             },
         }
@@ -561,10 +500,7 @@ impl Host {
             eprintln!("[pm] {name} attr {:?} input {}", attr.map(|a| a.len()), text.join(" "));
         }
         let t0 = Instant::now();
-        match crate_env {
-            Some((c, env)) => self.send_job_with_env(c, env, index, g, attr, input)?,
-            None => self.send_job(index, g, attr, input)?,
-        }
+        self.send_job(crate_env, index, g, attr, input)?;
         let deadline = Instant::now() + self.timeout;
         let mut asks = 0;
         let mut msg = std::mem::take(&mut self.rx_msg);
@@ -663,7 +599,7 @@ mod tests {
         ];
         let env = vec![("CARGO_PKG_NAME".into(), "demo".into())];
         let mut buf = Vec::with_capacity(IO_BUF_CAP);
-        Host::encode_crate_env(&mut buf, &env);
+        Host::encode_env(&mut buf, b'K', &env);
         Host::encode_job(&mut buf, 7, [sp, sp, sp], None, &toks);
 
         // Decode frame 1 (`b'K'`).

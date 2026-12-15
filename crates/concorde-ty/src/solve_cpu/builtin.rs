@@ -438,167 +438,96 @@ impl Solver<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Solver;
     use super::super::goal::Status;
-    use super::super::world::{DefInfo, World};
-    use super::super::{Solver, Tcx};
+    use super::super::test_util::{def, tcx};
+    use super::super::world::World;
     use super::*;
-    use crate::consts::{EMPTY_LIST, NONE};
-    use crate::interner::TyView;
+    use crate::consts::NONE;
 
-    /// Concrete DST structs without generic parameters (`OsStr` -> `Slice` -> `[u8]`), tuples ending in them
-    /// (`(u8, OsStr)`), extern-type wrappers (`ExternWrap` -> `FOREIGN`), and sized wrappers over `?Sized` params
-    /// (`PtrWrap<T: ?Sized>(*const T)`).
     #[test]
     fn concrete_dst_sized_and_metadata() {
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
-        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0];
-        ents[ty::UNIT as usize] = [tk::TUPLE, EMPTY_LIST, 0, 0];
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
-        let u8_ty = ty::UINT0;
-        let usize_ty = ty::UINT0 + 5;
-        let slice_u8 = tcx.mk(tk::SLICE, u8_ty, 0);
-        let t_param = tcx.mk(tk::PARAM, 0, 0);
+        let mut tcx = tcx();
+        let (u8_ty, usize_ty) = (ty::UINT0, ty::UINT0 + 5);
+        let (slice_u8, t_param) = (tcx.mk(tk::SLICE, u8_ty, 0), tcx.mk(tk::PARAM, 0, 0));
         let ptr_t = tcx.mk(tk::PTR_CONST, t_param, 0);
-
-        // Defs:
-        // 0 mod, 1 Sized, 2 MetaSized, 3 Pointee, 4 Pointee::Metadata,
-        // 5 Slice { 6: [u8] }, 7 OsStr { 8: Slice },
-        // 9 ExternTy (foreign), 10 ExternWrap { 11: ExternTy },
-        // 12 PtrWrap<T> { 13: *const T }.
-        let slice_adt = tcx.adt(5, &[]);
-        let os_str_adt = tcx.adt(7, &[]);
-        let tup_os_str = tcx.tuple(&[u8_ty, os_str_adt]);
-        let extern_ty = tcx.mk(tk::FOREIGN, 9, 0);
-        let extern_wrap = tcx.adt(10, &[]);
-        let ptr_wrap_os_str = tcx.adt(12, &[os_str_adt]);
-
-        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
+        let (slice_adt, os_str_adt, extern_ty, extern_wrap) =
+            (tcx.adt(5, &[]), tcx.adt(7, &[]), tcx.mk(tk::FOREIGN, 9, 0), tcx.adt(10, &[]));
+        let (tup_os_str, ptr_wrap_os_str) = (tcx.tuple(&[u8_ty, os_str_adt]), tcx.adt(12, &[os_str_adt]));
         let defs = vec![
-            def(dk::MOD, NONE),
-            def(dk::TRAIT, 0),
-            def(dk::TRAIT, 0),
-            def(dk::TRAIT, 0),
-            def(dk::ASSOC_TY, 3),
-            def(dk::STRUCT, 0),
-            def(dk::FIELD, 5),
-            def(dk::STRUCT, 0),
-            def(dk::FIELD, 7),
-            def(dk::FOREIGN_TY, 0),
-            def(dk::STRUCT, 0),
-            def(dk::FIELD, 10),
-            def(dk::STRUCT, 0),
-            def(dk::FIELD, 12),
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 3, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::FIELD, 5, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::FIELD, 7, 0),
+            def(dk::FOREIGN_TY, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::FIELD, 10, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::FIELD, 12, 0),
         ];
         let n = defs.len();
-        let mut lang = vec![0u8; n];
-        lang[1] = lk::SIZED as u8;
-        lang[2] = lk::META_SIZED as u8;
-        lang[3] = lk::POINTEE as u8;
-        lang[4] = lk::METADATA_TYPE as u8;
-        let mut ty_of = vec![0u32; n];
-        ty_of[6] = slice_u8;
-        ty_of[8] = slice_adt;
-        ty_of[11] = extern_ty;
-        ty_of[13] = ptr_t;
-        let mut gen_total = vec![0u32; n];
-        gen_total[1] = 1;
-        gen_total[2] = 1;
-        gen_total[3] = 1;
-        gen_total[4] = 1;
+        let (mut lang, mut ty_of, mut gen_total) = (vec![0u8; n], vec![0u32; n], vec![0u32; n]);
+        for (i, l) in [(1, lk::SIZED), (2, lk::META_SIZED), (3, lk::POINTEE), (4, lk::METADATA_TYPE)] {
+            lang[i] = l as u8;
+            gen_total[i] = 1;
+        }
         gen_total[12] = 1;
-        let mut w = World {
-            defs,
-            gen_total,
-            gen_own: vec![0; n],
-            lang,
-            ty_of,
-            pred_first: vec![0; n],
-            pred_count: vec![0; n],
-            ..Default::default()
-        };
-        w.lang_def[lk::SIZED as usize - 1] = 1;
-        w.lang_def[lk::META_SIZED as usize - 1] = 2;
-        w.lang_def[lk::POINTEE as usize - 1] = 3;
-        w.lang_def[lk::METADATA_TYPE as usize - 1] = 4;
-        w.fields.insert(5, vec![6]);
-        w.fields.insert(7, vec![8]);
-        w.fields.insert(10, vec![11]);
-        w.fields.insert(12, vec![13]);
-
+        (ty_of[6], ty_of[8], ty_of[11], ty_of[13]) = (slice_u8, slice_adt, extern_ty, ptr_t);
+        let mut w = World { defs, gen_total, gen_own: vec![0; n], lang, ty_of, pred_first: vec![0; n], pred_count: vec![0; n], ..Default::default() };
+        for (i, l) in [(1, lk::SIZED), (2, lk::META_SIZED), (3, lk::POINTEE), (4, lk::METADATA_TYPE)] {
+            w.lang_def[l as usize - 1] = i;
+        }
+        for (s, f) in [(5, 6), (7, 8), (10, 11), (12, 13)] {
+            w.fields.insert(s, vec![f]);
+        }
         let mut s = Solver::new(&w, tcx);
-        assert_eq!(s.eval(1, &[os_str_adt], 0).ans.status, Status::No);
-        assert_eq!(s.eval(2, &[os_str_adt], 0).ans.status, Status::Ok);
-        let meta = s.project(4, &[os_str_adt], 0);
-        assert_eq!(meta.ans.status, Status::Ok);
-        assert_eq!(s.term(&meta), usize_ty);
-
-        assert_eq!(s.eval(1, &[tup_os_str], 0).ans.status, Status::No);
-        assert_eq!(s.eval(2, &[tup_os_str], 0).ans.status, Status::Ok);
-        let tmeta = s.project(4, &[tup_os_str], 0);
-        assert_eq!(tmeta.ans.status, Status::Ok);
-        assert_eq!(s.term(&tmeta), usize_ty);
-
-        assert_eq!(s.eval(1, &[extern_wrap], 0).ans.status, Status::No);
-        assert_eq!(s.eval(2, &[extern_wrap], 0).ans.status, Status::No);
-
-        assert_eq!(s.eval(1, &[ptr_wrap_os_str], 0).ans.status, Status::Ok);
-        assert_eq!(s.eval(2, &[ptr_wrap_os_str], 0).ans.status, Status::Ok);
-        let pmeta = s.project(4, &[ptr_wrap_os_str], 0);
-        assert_eq!(pmeta.ans.status, Status::Ok);
-        assert_eq!(s.term(&pmeta), ty::UNIT);
+        for (t, sized, meta_sized, meta_ty) in [
+            (os_str_adt, Status::No, Status::Ok, Some(usize_ty)),
+            (tup_os_str, Status::No, Status::Ok, Some(usize_ty)),
+            (extern_wrap, Status::No, Status::No, None),
+            (ptr_wrap_os_str, Status::Ok, Status::Ok, Some(ty::UNIT)),
+        ] {
+            assert_eq!(s.eval(1, &[t], 0).ans.status, sized);
+            assert_eq!(s.eval(2, &[t], 0).ans.status, meta_sized);
+            if let Some(expect) = meta_ty {
+                let m = s.project(4, &[t], 0);
+                assert_eq!(m.ans.status, Status::Ok);
+                assert_eq!(s.term(&m), expect);
+            }
+        }
     }
 
-    /// `naga::proc::constant_evaluator::math` regression: tuple variant (`enum ConcreteInt<const N: usize> { U32([u32; N]) }`)
-    /// and tuple struct (`struct Wrap<T>(T)`) constructors used as `FN_DEF` satisfy `FnOnce` (binding argument
-    /// inference vars) and normalize `FnOnce::Output` to the ADT.
     #[test]
     fn tuple_variant_and_struct_ctor_fn_sig_and_fnonce() {
         use crate::consts::{CONST_TAG, ck};
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[(ty::UINT0 + 2) as usize] = [tk::UINT, 2, 0, 0];
-        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0];
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
-        let u32_ty = ty::UINT0 + 2;
-        let usize_ty = ty::UINT0 + 5;
+        let mut tcx = tcx();
+        let (u32_ty, usize_ty) = (ty::UINT0 + 2, ty::UINT0 + 5);
         let n_param_const = CONST_TAG | tcx.intern_list(&[ck::PARAM, 0, 0, 0]);
         let c1_raw = tcx.intern_list(&[ck::VALUE, usize_ty, 1, 0]);
         let c1_const = CONST_TAG | c1_raw;
-        let arr_u32_n = tcx.mk(tk::ARRAY, u32_ty, n_param_const & !CONST_TAG);
-        let arr_u32_1 = tcx.mk(tk::ARRAY, u32_ty, c1_raw);
-        let t_param = tcx.mk(tk::PARAM, 0, 0);
-
-        // Defs:
-        // 0 mod, 1 trait FnOnce<Args>, 2 assoc_ty FnOnce::Output,
-        // 3 enum ConcreteInt<const N: usize>, 4 variant ConcreteInt::U32, 5 field 0 ([u32; N]),
-        // 6 struct Wrap<T>, 7 field 0 (T).
-        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
+        let (arr_u32_n, arr_u32_1, t_param) =
+            (tcx.mk(tk::ARRAY, u32_ty, n_param_const & !CONST_TAG), tcx.mk(tk::ARRAY, u32_ty, c1_raw), tcx.mk(tk::PARAM, 0, 0));
         let defs = vec![
-            def(dk::MOD, NONE),
-            def(dk::TRAIT, 0),
-            def(dk::ASSOC_TY, 1),
-            def(dk::ENUM, 0),
-            def(dk::VARIANT, 3),
-            def(dk::FIELD, 4),
-            def(dk::STRUCT, 0),
-            def(dk::FIELD, 6),
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, 0),
+            def(dk::ENUM, 0, 0),
+            def(dk::VARIANT, 3, 0),
+            def(dk::FIELD, 4, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::FIELD, 6, 0),
         ];
         let n = defs.len();
-        let mut lang = vec![0u8; n];
-        lang[1] = lk::FN_ONCE as u8;
-        lang[2] = lk::FN_ONCE_OUTPUT as u8;
-        let mut ty_of = vec![0u32; n];
-        ty_of[5] = arr_u32_n;
-        ty_of[7] = t_param;
-        let mut gen_total = vec![0u32; n];
-        gen_total[1] = 2;
-        gen_total[2] = 2;
-        gen_total[3] = 1;
-        gen_total[4] = 1;
-        gen_total[6] = 1;
+        let (mut lang, mut ty_of) = (vec![0u8; n], vec![0u32; n]);
+        (lang[1], lang[2], ty_of[5], ty_of[7]) = (lk::FN_ONCE as u8, lk::FN_ONCE_OUTPUT as u8, arr_u32_n, t_param);
         let mut w = World {
             defs,
-            gen_total,
+            gen_total: vec![0, 2, 2, 1, 1, 0, 1, 0],
             gen_own: vec![0; n],
             lang,
             ty_of,
@@ -606,38 +535,28 @@ mod tests {
             pred_count: vec![0; n],
             ..Default::default()
         };
-        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
-        w.lang_def[lk::FN_ONCE_OUTPUT as usize - 1] = 2;
-        w.fields.insert(3, vec![4]);
-        w.fields.insert(4, vec![5]);
-        w.fields.insert(6, vec![7]);
-
+        (w.lang_def[lk::FN_ONCE as usize - 1], w.lang_def[lk::FN_ONCE_OUTPUT as usize - 1]) = (1, 2);
+        for (p, c) in [(3, 4), (4, 5), (6, 7)] {
+            w.fields.insert(p, vec![c]);
+        }
         let u32_ctor_args = tcx.intern_list(&[c1_const]);
-        let fn_def_variant = tcx.mk(tk::FN_DEF, 4, u32_ctor_args);
-        let concrete_int_1 = tcx.adt(3, &[c1_const]);
-
+        let (fn_def_variant, concrete_int_1) = (tcx.mk(tk::FN_DEF, 4, u32_ctor_args), tcx.adt(3, &[c1_const]));
         let wrap_args = tcx.intern_list(&[u32_ty]);
-        let fn_def_struct = tcx.mk(tk::FN_DEF, 6, wrap_args);
-        let wrap_u32 = tcx.adt(6, &[u32_ty]);
+        let (fn_def_struct, wrap_u32) = (tcx.mk(tk::FN_DEF, 6, wrap_args), tcx.adt(6, &[u32_ty]));
 
         let mut s = Solver::new(&w, tcx);
         assert_eq!(s.fn_sig_io(fn_def_variant), Some((vec![arr_u32_1], concrete_int_1)));
         assert_eq!(s.fn_sig_io(fn_def_struct), Some((vec![u32_ty], wrap_u32)));
-
         let elem_v = s.tcx.infer(10, 0);
         let arr_v_1 = s.tcx.mk(tk::ARRAY, elem_v, c1_raw);
         let arg_tup = s.tcx.tuple(&[arr_v_1]);
         let sol = s.eval(1, &[fn_def_variant, arg_tup], 0);
         assert_eq!(sol.ans.status, Status::Ok);
         assert_eq!(s.bindings(&sol), vec![(10, u32_ty)]);
-
-        let out = s.project(2, &[fn_def_variant, arg_tup], 0);
-        assert_eq!(out.ans.status, Status::Ok);
-        assert_eq!(s.term(&out), concrete_int_1);
-
-        let wrap_arg_tup = s.tcx.tuple(&[u32_ty]);
-        let wout = s.project(2, &[fn_def_struct, wrap_arg_tup], 0);
-        assert_eq!(wout.ans.status, Status::Ok);
-        assert_eq!(s.term(&wout), wrap_u32);
+        for (callee, args, expect) in [(fn_def_variant, arg_tup, concrete_int_1), (fn_def_struct, s.tcx.tuple(&[u32_ty]), wrap_u32)] {
+            let out = s.project(2, &[callee, args], 0);
+            assert_eq!(out.ans.status, Status::Ok);
+            assert_eq!(s.term(&out), expect);
+        }
     }
 }

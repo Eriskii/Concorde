@@ -422,12 +422,8 @@ fn stitch(
             s.size.push(p.size[j]);
             s.tok_lo.push(p.tok_lo[j] + tb);
             s.tok_hi.push(p.tok_hi[j] + tb);
-            let class = match ptable[(h & 0xff) as usize] {
-                3 => crate::payload::of((h & 0xffff) as u16, h >> 16) as u8,
-                c => c,
-            };
             let v = p.payload[j];
-            s.payload.push(if class == 2 && v != NONE { v + tb } else { v });
+            s.payload.push(if v != NONE && crate::payload::class_of(ptable, h) == 2 { v + tb } else { v });
         }
     }
     s.size[0] = m as u32;

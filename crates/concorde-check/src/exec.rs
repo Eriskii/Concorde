@@ -25,24 +25,7 @@ pub struct Run {
     pub panics: usize,
 }
 
-pub fn chunks(bodies: &[Body], max_nodes: usize, max_bodies: usize) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = vec![];
-    let (mut cur, mut n) = (vec![], 0usize);
-    for (i, b) in bodies.iter().enumerate() {
-        if !cur.is_empty() && (n + b.len() > max_nodes || cur.len() >= max_bodies) {
-            out.push(std::mem::take(&mut cur));
-            n = 0;
-        }
-        n += b.len();
-        cur.push(i);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// Like [`chunks`], also splitting on crate boundaries so every chunk checks bodies of a single crate and
+/// Splits bodies on crate boundaries and node/body caps so every chunk checks bodies of a single crate and
 /// `Solver::set_krate` never clears the solver cache mid-chunk.
 pub(crate) fn chunks_by_krate(bodies: &[Body], krate: &[u32], max_nodes: usize, max_bodies: usize) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = vec![];

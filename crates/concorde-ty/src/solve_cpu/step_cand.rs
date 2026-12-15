@@ -608,90 +608,42 @@ impl Solver<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::assemble::simp_of;
-    use super::super::world::{DefInfo, ImplRec, Pred, World};
-    use super::super::{Solver, Tcx};
+    use super::super::Solver;
+    use super::super::test_util::{def, imp, tcx};
+    use super::super::world::{Pred, World};
     use super::*;
     use crate::consts::{NONE, ck, ty};
-    use crate::interner::TyView;
     use concorde_resolve::consts::dk;
 
-    /// `gltf::mesh::util::colors` pattern: `impl<U, T> Normalize<[T; 3]> for [U; 3] where U: Normalize<T>` with
-    /// multiple `Normalize` impls for `u8` (`f32`, `f64`). Evaluating `[u8; 3]: Normalize<?42>` is `Ambig`, but
-    /// `bindings_with` propagates `[?fresh; 3]` so the caller learns the outer array shape while `bindings` safely
-    /// omits existential bindings.
     #[test]
     fn ambig_cand_reports_existential_structural_binding() {
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
-        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0];
-        ents[(ty::FLOAT0 + 1) as usize] = [tk::FLOAT, 1, 0, 0];
-        ents[(ty::FLOAT0 + 2) as usize] = [tk::FLOAT, 2, 0, 0];
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
-
-        let u8_ty = ty::UINT0;
-        let f32_ty = ty::FLOAT0 + 1;
-        let f64_ty = ty::FLOAT0 + 2;
+        let mut tcx = tcx();
+        let (u8_ty, f32_ty, f64_ty) = (ty::UINT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2);
         let c3 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 3, 0]);
-        let u_param = tcx.mk(tk::PARAM, 0, 1);
-        let t_param = tcx.mk(tk::PARAM, 1, 2);
-        let arr_u_3 = tcx.mk(tk::ARRAY, u_param, c3);
-        let arr_t_3 = tcx.mk(tk::ARRAY, t_param, c3);
-        let arr_u8_3 = tcx.mk(tk::ARRAY, u8_ty, c3);
-
-        // Defs: 0 mod, 1 trait Normalize<T>, 2 impl Normalize<f32> for u8, 3 impl Normalize<f64> for u8,
-        // 4 impl<U, T> Normalize<[T; 3]> for [U; 3] where U: Normalize<T>.
-        let tref_f32 = tcx.intern_list(&[u8_ty, f32_ty]);
-        let tref_f64 = tcx.intern_list(&[u8_ty, f64_ty]);
-        let tref_arr = tcx.intern_list(&[arr_u_3, arr_t_3]);
-        let pred_u_norm_t = tcx.intern_list(&[u_param, t_param]);
-
-        let simp_u8 = simp_of(&tcx, u8_ty);
-        let simp_arr = simp_of(&tcx, arr_u_3);
-        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
-        let defs = vec![
-            def(dk::MOD, NONE),
-            def(dk::TRAIT, 0),
-            def(dk::IMPL, 0),
-            def(dk::IMPL, 0),
-            def(dk::IMPL, 0),
-        ];
+        let (u_param, t_param) = (tcx.mk(tk::PARAM, 0, 1), tcx.mk(tk::PARAM, 1, 2));
+        let (arr_u_3, arr_t_3, arr_u8_3) =
+            (tcx.mk(tk::ARRAY, u_param, c3), tcx.mk(tk::ARRAY, t_param, c3), tcx.mk(tk::ARRAY, u8_ty, c3));
+        let (tref_f32, tref_f64, tref_arr, pred_u_norm_t) = (
+            tcx.intern_list(&[u8_ty, f32_ty]),
+            tcx.intern_list(&[u8_ty, f64_ty]),
+            tcx.intern_list(&[arr_u_3, arr_t_3]),
+            tcx.intern_list(&[u_param, t_param]),
+        );
         let impls = vec![
-            ImplRec {
-                def: 2,
-                trait_def: 1,
-                self_ty: u8_ty,
-                flags: 0,
-                simp: simp_u8,
-                tref: tref_f32,
-                node: 0,
-                reservation: false,
-            },
-            ImplRec {
-                def: 3,
-                trait_def: 1,
-                self_ty: u8_ty,
-                flags: 0,
-                simp: simp_u8,
-                tref: tref_f64,
-                node: 0,
-                reservation: false,
-            },
-            ImplRec {
-                def: 4,
-                trait_def: 1,
-                self_ty: arr_u_3,
-                flags: 0,
-                simp: simp_arr,
-                tref: tref_arr,
-                node: 0,
-                reservation: false,
-            },
+            imp(&tcx, 2, 1, u8_ty, tref_f32, 0),
+            imp(&tcx, 3, 1, u8_ty, tref_f64, 0),
+            imp(&tcx, 4, 1, arr_u_3, tref_arr, 0),
         ];
-        let mut tent = vec![[1, simp_u8, 0], [1, simp_u8, 1], [1, simp_arr, 2]];
+        let mut tent: Vec<_> = impls.iter().enumerate().map(|(i, im)| [im.trait_def, im.simp, i as u32]).collect();
         tent.sort_unstable();
         let w = World {
-            defs,
+            defs: vec![
+                def(dk::MOD, NONE, 0),
+                def(dk::TRAIT, 0, 0),
+                def(dk::IMPL, 0, 0),
+                def(dk::IMPL, 0, 0),
+                def(dk::IMPL, 0, 0),
+            ],
             gen_total: vec![0, 2, 0, 0, 2],
             gen_own: vec![0, 2, 0, 0, 2],
             pred_first: vec![0, 0, 0, 0, 0],
@@ -710,7 +662,6 @@ mod tests {
         let sol = s.eval(1, &[arr_u8_3, goal_v], 0);
         assert_eq!(sol.ans.status, Status::Ambig);
         assert!(s.bindings(&sol).is_empty(), "plain bindings() must skip existential response vars");
-
         let mut next_var = 100u32;
         let bs = s.bindings_with(&sol, |class| {
             assert_eq!(class, 0);
@@ -720,140 +671,60 @@ mod tests {
         });
         assert_eq!(next_var, 101);
         let want_fresh = s.tcx.infer(100, 0);
-        let want_arr = s.tcx.mk(tk::ARRAY, want_fresh, c3);
-        assert_eq!(bs, vec![(42, want_arr)]);
+        assert_eq!(bs, vec![(42, s.tcx.mk(tk::ARRAY, want_fresh, c3))]);
     }
 
-    /// `alloc::vec::spec_extend` regression test: `impl<T, I: Iter> SpecExtend<T, I> for Vec<T>` + specialized
-    /// `impl<T, B: Alloc> SpecExtend<T, IntoIter<T, B>> for Vec<T>`. When querying `Vec<u8>: SpecExtend<u8, ?0>` with
-    /// an unconstrained `?0`, both impls are `Ambig`, so `spec_winnow` must NOT drop the general impl in favor of the
-    /// specialized `IntoIter` impl (which would hijack `?0` to `IntoIter<u8, ?fresh>`).
     #[test]
     fn spec_winnow_does_not_hijack_open_goal_var_with_ambig_specialized_impl() {
-        let mut ents = [[0u32; 4]; ty::N_PRESEEDED as usize];
-        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
-        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let mut tcx = tcx();
         let u8_ty = ty::UINT0;
-
-        // Defs:
-        // 0 mod, 1 trait Iter, 2 trait Alloc, 3 struct Vec<T>, 4 struct IntoIter<T, B>,
-        // 5 trait SpecExtend<T, I>,
-        // 6 impl<T, B: Alloc> Iter for IntoIter<T, B>,
-        // 7 impl<T, I: Iter> SpecExtend<T, I> for Vec<T>,
-        // 8 impl<T, B: Alloc> SpecExtend<T, IntoIter<T, B>> for Vec<T>,
-        // 9 struct Global, 10 impl Alloc for Global, 11 struct OtherAlloc, 12 impl Alloc for OtherAlloc.
-        let p0 = tcx.mk(tk::PARAM, 0, 1);
-        let p1 = tcx.mk(tk::PARAM, 1, 2);
-        let vec_p0 = tcx.adt(3, &[p0]);
-        let vec_u8 = tcx.adt(3, &[u8_ty]);
-        let into_iter_p0_p1 = tcx.adt(4, &[p0, p1]);
-        let global_adt = tcx.adt(9, &[]);
-        let other_alloc = tcx.adt(11, &[]);
+        let (p0, p1) = (tcx.mk(tk::PARAM, 0, 1), tcx.mk(tk::PARAM, 1, 2));
+        let (vec_p0, vec_u8, ii_p0_p1) = (tcx.adt(3, &[p0]), tcx.adt(3, &[u8_ty]), tcx.adt(4, &[p0, p1]));
+        let (global_adt, other_alloc) = (tcx.adt(9, &[]), tcx.adt(11, &[]));
         let into_iter_u8_global = tcx.adt(4, &[u8_ty, global_adt]);
-
-        let tref_iter_ii = tcx.intern_list(&[into_iter_p0_p1]);
-        let tref_se_gen = tcx.intern_list(&[vec_p0, p0, p1]);
-        let tref_se_spec = tcx.intern_list(&[vec_p0, p0, into_iter_p0_p1]);
-        let tref_alloc_global = tcx.intern_list(&[global_adt]);
-        let tref_alloc_other = tcx.intern_list(&[other_alloc]);
-        let pred_p1_alloc = tcx.intern_list(&[p1]);
-        let pred_p1_iter = tcx.intern_list(&[p1]);
-
-        let simp_ii = simp_of(&tcx, into_iter_p0_p1);
-        let simp_vec = simp_of(&tcx, vec_p0);
-        let simp_global = simp_of(&tcx, global_adt);
-        let simp_other = simp_of(&tcx, other_alloc);
-
-        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
-        let defs = vec![
-            def(dk::MOD, NONE),
-            def(dk::TRAIT, 0),
-            def(dk::TRAIT, 0),
-            def(dk::STRUCT, 0),
-            def(dk::STRUCT, 0),
-            def(dk::TRAIT, 0),
-            def(dk::IMPL, 0),
-            def(dk::IMPL, 0),
-            def(dk::IMPL, 0),
-            def(dk::STRUCT, 0),
-            def(dk::IMPL, 0),
-            def(dk::STRUCT, 0),
-            def(dk::IMPL, 0),
-        ];
+        let (tref_iter_ii, tref_se_gen, tref_se_spec, tref_alloc_g, tref_alloc_o, pred_p1) = (
+            tcx.intern_list(&[ii_p0_p1]),
+            tcx.intern_list(&[vec_p0, p0, p1]),
+            tcx.intern_list(&[vec_p0, p0, ii_p0_p1]),
+            tcx.intern_list(&[global_adt]),
+            tcx.intern_list(&[other_alloc]),
+            tcx.intern_list(&[p1]),
+        );
         let impls = vec![
-            ImplRec {
-                def: 6,
-                trait_def: 1,
-                self_ty: into_iter_p0_p1,
-                flags: 0,
-                simp: simp_ii,
-                tref: tref_iter_ii,
-                node: 0,
-                reservation: false,
-            },
-            ImplRec {
-                def: 7,
-                trait_def: 5,
-                self_ty: vec_p0,
-                flags: 0,
-                simp: simp_vec,
-                tref: tref_se_gen,
-                node: 0,
-                reservation: false,
-            },
-            ImplRec {
-                def: 8,
-                trait_def: 5,
-                self_ty: vec_p0,
-                flags: 0,
-                simp: simp_vec,
-                tref: tref_se_spec,
-                node: 0,
-                reservation: false,
-            },
-            ImplRec {
-                def: 10,
-                trait_def: 2,
-                self_ty: global_adt,
-                flags: 0,
-                simp: simp_global,
-                tref: tref_alloc_global,
-                node: 0,
-                reservation: false,
-            },
-            ImplRec {
-                def: 12,
-                trait_def: 2,
-                self_ty: other_alloc,
-                flags: 0,
-                simp: simp_other,
-                tref: tref_alloc_other,
-                node: 0,
-                reservation: false,
-            },
+            imp(&tcx, 6, 1, ii_p0_p1, tref_iter_ii, 0),
+            imp(&tcx, 7, 5, vec_p0, tref_se_gen, 0),
+            imp(&tcx, 8, 5, vec_p0, tref_se_spec, 0),
+            imp(&tcx, 10, 2, global_adt, tref_alloc_g, 0),
+            imp(&tcx, 12, 2, other_alloc, tref_alloc_o, 0),
         ];
-        let mut tent = vec![
-            [1, simp_ii, 0],
-            [2, simp_global, 3],
-            [2, simp_other, 4],
-            [5, simp_vec, 1],
-            [5, simp_vec, 2],
-        ];
+        let mut tent: Vec<_> = impls.iter().enumerate().map(|(i, im)| [im.trait_def, im.simp, i as u32]).collect();
         tent.sort_unstable();
         let mut tseg = vec![[NONE; 3]; 13];
-        tseg[1] = [0, NONE, 1];
-        tseg[2] = [1, NONE, 3];
-        tseg[5] = [3, NONE, 5];
+        (tseg[1], tseg[2], tseg[5]) = ([0, NONE, 1], [1, NONE, 3], [3, NONE, 5]);
         let w = World {
-            defs,
+            defs: vec![
+                def(dk::MOD, NONE, 0),
+                def(dk::TRAIT, 0, 0),
+                def(dk::TRAIT, 0, 0),
+                def(dk::STRUCT, 0, 0),
+                def(dk::STRUCT, 0, 0),
+                def(dk::TRAIT, 0, 0),
+                def(dk::IMPL, 0, 0),
+                def(dk::IMPL, 0, 0),
+                def(dk::IMPL, 0, 0),
+                def(dk::STRUCT, 0, 0),
+                def(dk::IMPL, 0, 0),
+                def(dk::STRUCT, 0, 0),
+                def(dk::IMPL, 0, 0),
+            ],
             gen_total: vec![0, 1, 1, 1, 2, 3, 2, 2, 2, 0, 0, 0, 0],
             gen_own: vec![0, 1, 1, 1, 2, 3, 2, 2, 2, 0, 0, 0, 0],
             pred_first: vec![0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3],
             pred_count: vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
             preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1_alloc, b: 2 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1_iter, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1_alloc, b: 2 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1, b: 2 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1, b: 1 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1, b: 2 },
             ],
             impls,
             impl_trait: vec![NONE, NONE, NONE, NONE, NONE, NONE, 1, 5, 5, NONE, 2, NONE, 2],
@@ -871,8 +742,6 @@ mod tests {
             s.bindings_with(&sol, |_| panic!("must not hijack open ?I with specialized IntoIter")).is_empty(),
             "ambiguous SpecExtend<u8, ?I> must stay unbound"
         );
-
-        // Once the iterator IS concrete `IntoIter<u8, Global>`, specialization still picks the specialized impl (rec 2).
         let sol_ok = s.eval(5, &[vec_u8, u8_ty, into_iter_u8_global], 0);
         assert_eq!(sol_ok.ans.status, Status::Ok);
         assert_eq!(sol_ok.ans.rec, 2);

@@ -18,8 +18,8 @@ pub mod token;
 mod unicode;
 
 pub use auto::{AutoLexOutput, GPU_MIN_BYTES, lex_auto};
-pub use lexer::{INTERN_KERNELS, LEX_KERNELS, LexLimits, Lexer, StageTime, specs};
-pub use output::{ChunkStats, LexOutput};
+pub use lexer::{INTERN_KERNELS, LEX_KERNELS, LexLimits, Lexer, specs};
+pub use output::LexOutput;
 pub use token::{TokenFlags, TokenKind, error_code, mark_edition};
 
 /// Metal header with the token kind, flag, error code and pre-seeded symbol constants. Paste it in front of any

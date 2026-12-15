@@ -73,28 +73,10 @@ impl Fx<'_, '_, '_> {
                 ("sub", true) => OP_FSUB,
                 ("mul", true) => OP_FMUL,
                 ("div", true) => OP_FDIV,
-                ("div", false) => {
-                    if signed {
-                        OP_SDIV
-                    } else {
-                        OP_UDIV
-                    }
-                }
-                ("rem", false) => {
-                    if signed {
-                        OP_SREM
-                    } else {
-                        OP_UREM
-                    }
-                }
+                ("div", false) => if signed { OP_SDIV } else { OP_UDIV },
+                ("rem", false) => if signed { OP_SREM } else { OP_UREM },
                 ("shl", false) => OP_SHL,
-                ("shr", false) => {
-                    if signed {
-                        OP_ASHR
-                    } else {
-                        OP_LSHR
-                    }
-                }
+                ("shr", false) => if signed { OP_ASHR } else { OP_LSHR },
                 _ => return None,
             })
         };
@@ -278,20 +260,8 @@ impl Fx<'_, '_, '_> {
                 match red {
                     "add" | "mul" | "and" | "or" | "xor" | "all" | "any" => {
                         let code = match red {
-                            "add" => {
-                                if float {
-                                    OP_FADD
-                                } else {
-                                    OP_ADD
-                                }
-                            }
-                            "mul" => {
-                                if float {
-                                    OP_FMUL
-                                } else {
-                                    OP_MUL
-                                }
-                            }
+                            "add" => if float { OP_FADD } else { OP_ADD },
+                            "mul" => if float { OP_FMUL } else { OP_MUL },
                             "and" | "all" => OP_AND,
                             "or" | "any" => OP_OR,
                             _ => OP_XOR,
@@ -299,24 +269,14 @@ impl Fx<'_, '_, '_> {
                         self.b.bin(code, ety, acc, acc, x);
                     }
                     "max" | "min" if float => {
-                        // `f32::max`'s rule (a NaN lane is ignored), as LLVM's `fmaxnm` reduction.
                         let r = self.lane_fmax(red == "max", ety, acc, x);
                         self.b.copy(ety, acc, r);
                     }
                     "max" | "min" => {
                         let keep = self.b.new_block();
-                        let code = match (red, signed) {
-                            ("max", true) => OP_JMP_SLE,
-                            ("max", false) => OP_JMP_ULE,
-                            (_, true) => OP_JMP_SLE,
-                            _ => OP_JMP_ULE,
-                        };
-                        // max: keep acc when x <= acc; min: keep acc when acc <= x.
-                        if red == "max" {
-                            self.b.jmp_cmp(code, ety, x, acc, keep);
-                        } else {
-                            self.b.jmp_cmp(code, ety, acc, x, keep);
-                        }
+                        let code = if signed { OP_JMP_SLE } else { OP_JMP_ULE };
+                        let (l, r) = if red == "max" { (x, acc) } else { (acc, x) };
+                        self.b.jmp_cmp(code, ety, l, r, keep);
                         self.b.copy(ety, acc, x);
                         self.enter(keep);
                     }
@@ -324,11 +284,8 @@ impl Fx<'_, '_, '_> {
                 }
             }
             if matches!(red, "all" | "any") {
-                // Mask lanes are all ones or zero: the result is a `bool`.
                 let z = self.konst(ety, 0);
-                let d = self.tmp(TY_I8);
-                self.b.bin(OP_ICMP_NE, ety, d, acc, z);
-                return Ok(Some(V::Sc(d, TY_I8)));
+                return Ok(Some(V::Sc(self.b.cmp_new(OP_ICMP_NE, ety, acc, z), TY_I8)));
             }
             return Ok(Some(V::Sc(acc, ety)));
         }

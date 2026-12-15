@@ -209,24 +209,17 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                 if let Some(Tok::Word(name)) = t.get(i + 1) {
                     if cfg_test && !include_tests {
                         if t.get(i + 2) == Some(&Tok::Punct(b'{')) {
-                            // Skip the entire `#[cfg(test)] mod name { ... }` body.
                             let mut d = 1usize;
                             i += 3;
                             while i < t.len() && d > 0 {
-                                match &t[i] {
-                                    Tok::Punct(b'{') => d += 1,
-                                    Tok::Punct(b'}') => d -= 1,
-                                    _ => {}
-                                }
+                                d = match &t[i] { Tok::Punct(b'{') => d + 1, Tok::Punct(b'}') => d - 1, _ => d };
                                 i += 1;
                             }
-                            path_attr = None;
-                            cfg_test = false;
-                            continue;
+                        } else {
+                            i += 1;
                         }
                         path_attr = None;
                         cfg_test = false;
-                        i += 1;
                         continue;
                     }
                     let name = name.strip_prefix("r#").unwrap_or(name);
@@ -337,6 +330,13 @@ fn walk_crate(root: &Path, root_src: String, include_tests: bool) -> (Vec<(PathB
 mod tests {
     use super::*;
 
+    fn rel_sorted(base: &Path, paths: impl Iterator<Item = impl AsRef<Path>>) -> Vec<String> {
+        let mut out: Vec<String> =
+            paths.map(|p| p.as_ref().strip_prefix(base).unwrap().to_string_lossy().into_owned()).collect();
+        out.sort();
+        out
+    }
+
     #[test]
     fn non_ascii_outside_words() {
         let t = tokens("\u{feff}fn main() { let s = \"a😃b\"; /* 🤔 */ x\u{85}y; 'é'; ünï_1; foo_é; r####\"a\"####; r#####\"b\"##### }");
@@ -344,7 +344,6 @@ mod tests {
         assert_eq!(words, ["fn", "main", "let", "s", "x", "y", "ünï_1", "foo_é"]);
         let strs: Vec<&str> = t.iter().filter_map(|t| if let Tok::Str(s) = t { Some(*s) } else { None }).collect();
         assert_eq!(strs, ["a😃b", "a", "b"]);
-        // Fast skip returns empty for files containing neither `mod` nor `include`.
         assert_eq!(children(Path::new("."), Path::new("."), "pub fn add(a: i32, b: i32) -> i32 { a + b }", true), (vec![], vec![]));
     }
 
@@ -352,28 +351,18 @@ mod tests {
     fn finds_module_files() {
         let d = std::env::temp_dir().join(format!("concorde-modwalk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("a/b")).unwrap();
-        std::fs::create_dir_all(d.join("c")).unwrap();
-        std::fs::create_dir_all(d.join("inl/deep")).unwrap();
-        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
-        w(
-            "lib.rs",
-            "// mod commented;\nmod a; #[cfg(x)] mod c;\n#[path = \"other.rs\"] mod renamed;\n\
-             mod inl { mod deep; }\nconst S: &str = \"mod fake;\"; fn f() { let r = r#\"mod raw;\"#; }",
-        );
-        w("a.rs", "pub mod b; extern crate one;");
-        w("a/b.rs", "extern crate two;");
-        w("c/mod.rs", "mod d;");
-        w("c/d.rs", "");
-        w("other.rs", "");
-        w("inl/deep.rs", "");
-        let files: Vec<String> = crate_files(&d.join("lib.rs"))
-            .iter()
-            .map(|f| f.0.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
-            .collect();
-        let mut sorted = files.clone();
-        sorted.sort();
-        assert_eq!(sorted, ["a.rs", "a/b.rs", "c/d.rs", "c/mod.rs", "inl/deep.rs", "lib.rs", "other.rs"], "{files:?}");
+        for sub in ["a/b", "c", "inl/deep"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        for (p, s) in [
+            ("lib.rs", "// mod commented;\nmod a; #[cfg(x)] mod c;\n#[path = \"other.rs\"] mod renamed;\nmod inl { mod deep; }\nconst S: &str = \"mod fake;\"; fn f() { let r = r#\"mod raw;\"#; }"),
+            ("a.rs", "pub mod b; extern crate one;"), ("a/b.rs", "extern crate two;"), ("c/mod.rs", "mod d;"),
+            ("c/d.rs", ""), ("other.rs", ""), ("inl/deep.rs", ""),
+        ] {
+            std::fs::write(d.join(p), s).unwrap();
+        }
+        let found = crate_files(&d.join("lib.rs"));
+        assert_eq!(rel_sorted(&d, found.iter().map(|f| &f.0)), ["a.rs", "a/b.rs", "c/d.rs", "c/mod.rs", "inl/deep.rs", "lib.rs", "other.rs"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -387,22 +376,11 @@ mod tests {
             "mod real;\n#[cfg(test)]\nmod missing_tests;\n#[cfg(test)]\nmod tests;\n\
              #[cfg(all(test, feature = \"std\"))]\nmod inline_t { mod sub; }\n\
              #[path = \"does_not_exist.rs\"]\n#[cfg(windows)]\nmod win;\n",
-        )
-        .unwrap();
+        ).unwrap();
         std::fs::write(d.join("real.rs"), "").unwrap();
         std::fs::write(d.join("tests/mod.rs"), "").unwrap();
-        let mut no_test: Vec<String> = crate_files_filtered(&d.join("lib.rs"), false)
-            .iter()
-            .map(|f| f.0.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
-            .collect();
-        no_test.sort();
-        assert_eq!(no_test, ["lib.rs", "real.rs"]);
-        let mut with_test: Vec<String> = crate_files_filtered(&d.join("lib.rs"), true)
-            .iter()
-            .map(|f| f.0.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
-            .collect();
-        with_test.sort();
-        assert_eq!(with_test, ["lib.rs", "real.rs", "tests/mod.rs"]);
+        assert_eq!(rel_sorted(&d, crate_files_filtered(&d.join("lib.rs"), false).iter().map(|f| &f.0)), ["lib.rs", "real.rs"]);
+        assert_eq!(rel_sorted(&d, crate_files_filtered(&d.join("lib.rs"), true).iter().map(|f| &f.0)), ["lib.rs", "real.rs", "tests/mod.rs"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -412,22 +390,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let root_src = "mod sub;\ninclude!(\"inc.rs\");\nconst B: &[u8] = include_bytes!(\"missing.bin\");\n";
-        std::fs::write(d.join("lib.rs"), root_src).unwrap();
-        std::fs::write(d.join("inc.rs"), "mod from_inc;\nconst S: &str = include_str!(\"hello.txt\");\n").unwrap();
-        std::fs::write(d.join("from_inc.rs"), "").unwrap();
-        std::fs::write(d.join("hello.txt"), "hi").unwrap();
-        std::fs::write(d.join("sub.rs"), "mod leaf;\nconst D: &[u8] = include_bytes!(\"blob.bin\");\n").unwrap();
-        std::fs::write(d.join("sub/leaf.rs"), "").unwrap();
+        for (p, s) in [
+            ("lib.rs", root_src),
+            ("inc.rs", "mod from_inc;\nconst S: &str = include_str!(\"hello.txt\");\n"),
+            ("from_inc.rs", ""), ("hello.txt", "hi"),
+            ("sub.rs", "mod leaf;\nconst D: &[u8] = include_bytes!(\"blob.bin\");\n"),
+            ("sub/leaf.rs", ""),
+        ] {
+            std::fs::write(d.join(p), s).unwrap();
+        }
         std::fs::write(d.join("blob.bin"), [1u8, 2, 3]).unwrap();
         let (files, data) = crate_files_with_data(&d.join("lib.rs"), Some(root_src), false);
-        let mut files: Vec<String> =
-            files.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect();
-        files.sort();
-        let mut data: Vec<String> =
-            data.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect();
-        data.sort();
-        assert_eq!(files, ["from_inc.rs", "inc.rs", "lib.rs", "sub.rs", "sub/leaf.rs"]);
-        assert_eq!(data, ["blob.bin", "hello.txt"]);
+        assert_eq!(rel_sorted(&d, files.iter()), ["from_inc.rs", "inc.rs", "lib.rs", "sub.rs", "sub/leaf.rs"]);
+        assert_eq!(rel_sorted(&d, data.iter()), ["blob.bin", "hello.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

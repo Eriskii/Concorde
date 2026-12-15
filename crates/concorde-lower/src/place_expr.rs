@@ -198,27 +198,23 @@ impl Fx<'_, '_, '_> {
         if kind == VALUE {
             Ok(Some((field, pt)))
         } else if self.cx.is_unsized(pt) {
-            // A borrow of an unsized place is a fat pointer (`&dyn Debug`, `&[T]`).
             let (d, m) = self.load_fat(field);
             Ok(Some((Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }, pt)))
         } else {
             let _ = field_ty;
             let p = self.ld(field, TY_PTR);
-            Ok(Some((Pl { b: Base::Ptr(p), off: 0, meta: None }, pt)))
+            Ok(Some((Pl::ptr(p), pt)))
         }
     }
 
     pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
         let t = self.cx.static_ty(def)?;
-        // An extern static the program does not define is a library's data symbol: its address is bound by dyld
-        // (`GlobalAddr` of its import).
-        if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local")
-        {
+        if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local") {
             let name = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
             let imp = self.b.m.import(&format!("_{name}"));
             let p = self.tmp(TY_PTR);
             self.b.got_addr(p, imp);
-            return Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t));
+            return Ok((Pl::ptr(p), t));
         }
         let off = self.cx.static_data(self.b.m, def, t)?;
         let p = if off & crate::item::TLV != 0 {
@@ -228,7 +224,7 @@ impl Fx<'_, '_, '_> {
             self.b.global_addr(p, false, off);
             p
         };
-        Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t))
+        Ok((Pl::ptr(p), t))
     }
 
     /// The place of a field's or index's base `base`, a temporary for a value: extended only when the place is under a
@@ -278,7 +274,7 @@ impl Fx<'_, '_, '_> {
             let tl = self.tl(et)?;
             let base = self.addr(bp);
             let p = self.scaled_ptr(base, idx, tl.size);
-            return Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, et));
+            return Ok((Pl::ptr(p), et));
         }
         // Overloaded: `*Index::index(&base, idx)`, located at the brackets (the token before the index).
         let (iv, _) = self.expr_t(kids[1])?;
@@ -331,8 +327,7 @@ impl Fx<'_, '_, '_> {
             self.b.op(OP_PTRIDX, TY_I64, size.trailing_zeros() as u16, d, base, idx);
         } else {
             let sz = self.konst(TY_I64, size as u64);
-            let off = self.tmp(TY_I64);
-            self.b.bin(OP_MUL, TY_I64, off, idx, sz);
+            let off = self.b.bin_new(OP_MUL, TY_I64, idx, sz);
             self.b.bin(OP_ADD, TY_I64, d, base, off);
         }
         d

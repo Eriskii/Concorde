@@ -22,48 +22,30 @@ pub fn get_stream(r: &mut R) -> Ts {
     let mut stack: Vec<(u8, u8, Sp, Ts)> = Vec::with_capacity(8);
     let mut cur: Ts = alloc_ts(n);
     for _ in 0..n {
-        let tag = r.u8();
-        let t = match tag {
-            0 => {
-                let (sym, raw) = (Txt::new(r.str()), r.bool());
-                let sp = r.u8();
-                Tree::Token(Tok::Ident { sym, raw }, sp, get_sp(r))
-            }
-            1 => {
-                let (name, raw) = (Txt::new(r.str()), r.bool());
-                let sp = r.u8();
-                Tree::Token(Tok::Lifetime { name, raw }, sp, get_sp(r))
-            }
-            2 => {
-                let (kind, hashes, sym) = (r.u8(), r.u8(), Txt::new(r.str()));
-                let suffix = r.opt_str().map(Txt::new);
-                let sp = r.u8();
-                Tree::Token(Tok::Lit { kind, hashes, sym, suffix }, sp, get_sp(r))
-            }
-            3 => {
-                let op = Op::new(r.str().as_bytes());
-                let sp = r.u8();
-                Tree::Token(Tok::Op(op), sp, get_sp(r))
-            }
+        let tok = match r.u8() {
+            0 => Tok::Ident { sym: Txt::new(r.str()), raw: r.bool() },
+            1 => Tok::Lifetime { name: Txt::new(r.str()), raw: r.bool() },
+            2 => Tok::Lit { kind: r.u8(), hashes: r.u8(), sym: Txt::new(r.str()), suffix: r.opt_str().map(Txt::new) },
+            3 => Tok::Op(Op::new(r.str().as_bytes())),
             4 => {
                 let (delim, sp) = (r.u8(), r.u8());
                 stack.push((delim, sp, get_sp(r), std::mem::replace(&mut cur, alloc_ts(8))));
                 continue;
             }
             5 => {
-                let sp = r.u8();
-                let close = get_sp(r);
+                let (close_spacing, close) = (r.u8(), get_sp(r));
                 let (delim, open_spacing, open, outer) = stack.pop().expect("proc-macro host: unbalanced stream");
-                let inner = std::mem::replace(&mut cur, outer);
-                Tree::Group { delim, open, close, open_spacing, close_spacing: sp, stream: inner }
+                let stream = std::mem::replace(&mut cur, outer);
+                push_tree(
+                    Rc::get_mut(&mut cur).unwrap(),
+                    Tree::Group { delim, open, close, open_spacing, close_spacing, stream },
+                );
+                continue;
             }
-            _ => {
-                let (inner, block, text) = (r.bool(), r.bool(), Txt::new(r.str()));
-                let sp = r.u8();
-                Tree::Token(Tok::Doc { inner, block, text }, sp, get_sp(r))
-            }
+            _ => Tok::Doc { inner: r.bool(), block: r.bool(), text: Txt::new(r.str()) },
         };
-        push_tree(Rc::get_mut(&mut cur).unwrap(), t);
+        let (sp, span) = (r.u8(), get_sp(r));
+        push_tree(Rc::get_mut(&mut cur).unwrap(), Tree::Token(tok, sp, span));
     }
     cur
 }

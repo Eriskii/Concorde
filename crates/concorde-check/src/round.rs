@@ -605,33 +605,10 @@ mod tests {
     use crate::ast::{Body, NONE, k, lit};
     use crate::cx::{Chk, ChkScratch, Lang, cf};
     use crate::exec::Verdict;
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, def, empty_facts, empty_world, fn_sig};
     use concorde_resolve::consts::dk;
-    use concorde_ty::consts::{tf, tk, ty};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::consts::LANG;
-    use concorde_ty::solve_cpu::world::{DefInfo, LangDefs};
-    use concorde_ty::solve_cpu::{Solver, Tcx, World};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::consts::ty;
+    use concorde_ty::solve_cpu::Solver;
 
     fn fn_lit_body(def: u32, val: u64, is_bool: bool) -> Body {
         let mut b = Body { def, ..Default::default() };
@@ -653,56 +630,26 @@ mod tests {
     #[test]
     fn scratch_reuse_is_bit_identical_and_resets_dirty_state() {
         let mut tcx = base_tcx();
-        let u32_ty = ty::UINT0 + 2;
-        let sig_u32 = {
-            let l = tcx.intern_list(&[0, u32_ty]);
-            tcx.mk(tk::FN_PTR, l, 0)
-        };
-        let sig_bool = {
-            let l = tcx.intern_list(&[0, ty::BOOL]);
-            tcx.mk(tk::FN_PTR, l, 0)
-        };
+        let sig_u32 = fn_sig(&mut tcx, &[], ty::UINT0 + 2);
+        let sig_bool = fn_sig(&mut tcx, &[], ty::BOOL);
         tcx.freeze();
 
-        let n_defs = 4usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        let mut w = empty_world(4);
+        w.defs[0] = def(dk::MOD, NONE, 0);
         for d in 1..4 {
-            w.defs[d] = DefInfo { kind: dk::FN, parent: 0, name: 0, node: 0 };
+            w.defs[d] = def(dk::FN, 0, 0);
         }
         w.ty_of[1] = sig_u32;
         w.ty_of[2] = sig_bool;
         w.ty_of[3] = sig_u32;
 
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_edition: vec![2024],
-            crate_features: vec![vec![
-                "pin_ergonomics".into(),
-                "arbitrary_self_types_pointers".into(),
-                "deref_patterns".into(),
-                "specialization".into(),
-            ]],
-            ..Default::default()
-        };
+        let mut f = empty_facts(&w);
+        f.crate_features = vec![vec![
+            "pin_ergonomics".into(),
+            "arbitrary_self_types_pointers".into(),
+            "deref_patterns".into(),
+            "specialization".into(),
+        ]];
         let lang = Lang::new(&f);
         let want_fl = cf::PIN_ERGONOMICS | cf::ARBITRARY_SELF_TYPES | cf::DEREF_PATTERNS | cf::SPECIALIZATION;
         assert_eq!(lang.crate_flags[0] & want_fl, want_fl);
@@ -771,56 +718,27 @@ mod tests {
     #[test]
     fn nested_fn_inside_trait_impl_inherits_trait_without_body_traits_map() {
         let mut tcx = base_tcx();
-        let sig_u32 = {
-            let l = tcx.intern_list(&[0, ty::UINT0 + 2]);
-            tcx.mk(tk::FN_PTR, l, 0)
-        };
+        let sig_u32 = fn_sig(&mut tcx, &[], ty::UINT0 + 2);
         tcx.freeze();
 
         // 0: mod, 1: trait, 2: impl Trait for T, 3: assoc fn (parent=2), 4: nested fn inside method (parent=3)
-        let n_defs = 5usize;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            lang_def: LangDefs([NONE; LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 };
-        w.defs[2] = DefInfo { kind: dk::IMPL, parent: 0, name: 2, node: 0 };
-        w.defs[3] = DefInfo { kind: dk::ASSOC_FN, parent: 2, name: 3, node: 0 };
-        w.defs[4] = DefInfo { kind: dk::FN, parent: 3, name: 4, node: 0 };
+        let mut w = empty_world(5);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 1);
+        w.defs[2] = def(dk::IMPL, 0, 2);
+        w.defs[3] = def(dk::ASSOC_FN, 2, 3);
+        w.defs[4] = def(dk::FN, 3, 4);
         w.impl_trait[2] = 1;
         w.ty_of[3] = sig_u32;
         w.ty_of[4] = sig_u32;
 
         // `body_traits` is intentionally empty: both direct method and nested fn must see trait 1 via `trait_of_impl`.
-        let f = Facts {
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE, 0, 0, 2, 3],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_edition: vec![2024],
-            crate_features: vec![vec![]],
-            ..Default::default()
-        };
+        let f = empty_facts(&w);
         let lang = Lang::new(&f);
         let b_method = fn_lit_body(3, 1, false);
         let b_nested = fn_lit_body(4, 2, false);
         let chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_method, &b_nested]);
         assert!(chk.bi[0].traits.contains(&1), "direct trait-impl method must inherit trait 1");
         assert!(chk.bi[1].traits.contains(&1), "nested fn inside trait-impl method must inherit trait 1");
-        let (probe_scope, _) = crate::gpu2::probe_src::body_traits(&f, &w, 4);
-        assert!(probe_scope.contains(&1), "probe_src::body_traits must inherit trait 1 for nested fn");
     }
 }

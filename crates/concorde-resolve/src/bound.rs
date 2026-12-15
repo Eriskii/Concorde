@@ -41,11 +41,6 @@ impl Bound {
         safety::branchy_buffer_ms(&self.caps, 0, self.pool)
     }
 
-    /// The worst case with one more looping dispatch of `cap` steps and `pool` more steps of pool.
-    pub fn ms_with(&self, cap: u32, pool: u64) -> f64 {
-        self.ms() + safety::branchy_buffer_ms(&[cap as u64], 0, pool)
-    }
-
     /// `Err` if the worst case is over `safety::TARGET_MS` (the buffer must not be committed).
     pub fn check(&self) -> Result<(), String> {
         let ms = self.ms();

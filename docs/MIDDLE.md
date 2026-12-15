@@ -25,7 +25,7 @@ everything").
 | lowering: every non-generic body and every needed instance | `concorde-lower` | CPU, 16 shards | 40 | `docs/LOWER.md` |
 | codegen, link, sign | `concorde-codegen` | CPU | 6 | `concorde-codegen/IR.md` |
 
-Off by default, kept for GPU-first work (their twin tests stay green): the data-parallel GPU checker kernels (`concorde_check::gpu::punify`, `concorde_check::gpu2`), the GPU codegen back end (`CONCORDE_CG=gpu`), and the GPU macro expander (`CONCORDE_GPU_UNBOUNDED=1`). The GPU lexer (`concorde-lex`) is time-bounded by construction; `concorde_gpu::stage` and `concorde_gpu::awake` provide the bounded GPU stage interpreter and keep-awake lease.
+Live GPU stages include the data-parallel GPU checker (`concorde_check::gpu::punify`, `concorde_check::gpu2::co_check`), the default GPU codegen back end (`concorde-codegen`, CPU twin via `--units no-gpu`), the bounded GPU borrow checker (`concorde-borrowck`), and the bounded GPU lexer (`concorde-lex`). `concorde_gpu::stage` and `concorde_gpu::awake` provide the bounded GPU stage interpreter and keep-awake lease.
 
 ## Crates and their contracts
 
@@ -40,7 +40,7 @@ included. Output: one token buffer and one header arena for all files, the crate
 (dead and inert nodes and tokens), and the symbol table, numbered exactly as one lex and parse of the final file list
 would number them.
 
-### concorde-expand (CPU; a Metal interpreter is opt-in)
+### concorde-expand (CPU)
 
 - **Macro definitions** compile once into bytecode: a matcher NFA over token trees whose fragment specifiers call
   flat recognizers, and a transcriber.

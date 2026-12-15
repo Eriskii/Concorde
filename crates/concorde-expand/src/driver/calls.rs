@@ -288,22 +288,8 @@ impl Expander {
                     r
                 } else if self.macros[c.m as usize].builtin != 0 {
                     match plans[i].take() {
-                        Some(CallPlan::Builtin(mut p, r)) if !eager(&r) => {
-                            let old_base = p.base;
-                            let new_base = if p.begin.is_some() {
-                                let nb = self.hyg.ctx.len() as u32;
-                                p.base = nb;
-                                nb
-                            } else {
-                                old_base
-                            };
-                            let res = self.apply_effects(&mut p);
-                            // A failed call's tokens are dropped (as an expansion in place truncates them).
-                            r.map(|()| {
-                                end += p.n_tok as usize;
-                                placed.push((start, Placed::Builtin(p, res, old_base, new_base)));
-                                0
-                            })
+                        Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
+                            self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
                         }
                         _ => {
                             // Not planned (`cfg_select!`, `include!`, the `asm!`s) or eager macro arguments: in place.
@@ -533,21 +519,8 @@ impl Expander {
         for (&(node, m, call), plan) in calls.iter().zip(plans) {
             let start = end;
             let r = match plan {
-                Some(CallPlan::Builtin(mut p, r)) if !eager(&r) => {
-                    let old_base = p.base;
-                    let new_base = if p.begin.is_some() {
-                        let nb = self.hyg.ctx.len() as u32;
-                        p.base = nb;
-                        nb
-                    } else {
-                        old_base
-                    };
-                    let res = self.apply_effects(&mut p);
-                    r.map(|()| {
-                        end += p.n_tok as usize;
-                        placed.push((start, Placed::Builtin(p, res, old_base, new_base)));
-                        0
-                    })
+                Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
+                    self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
                 }
                 _ => {
                     // Not planned (the item-position builtins) or planned for another context base: in place.
@@ -574,6 +547,31 @@ impl Expander {
             }
         }
         self.flush(&mut placed, end);
+    }
+
+    /// Applies a pre-planned builtin's side effects and queues its tokens at `start` (or drops them on error).
+    fn commit_builtin_plan(
+        &mut self,
+        mut p: BuiltinPlan,
+        r: Result<(), String>,
+        start: usize,
+        end: &mut usize,
+        placed: &mut Vec<(usize, Placed)>,
+    ) -> Result<u32, String> {
+        let old_base = p.base;
+        let new_base = if p.begin.is_some() {
+            let nb = self.hyg.ctx.len() as u32;
+            p.base = nb;
+            nb
+        } else {
+            old_base
+        };
+        let res = self.apply_effects(&mut p);
+        r.map(|()| {
+            *end += p.n_tok as usize;
+            placed.push((start, Placed::Builtin(p, res, old_base, new_base)));
+            0
+        })
     }
 
     /// Writes the outputs `placed` (each at its first token; together the buffer's tokens up to `end`) in parallel,

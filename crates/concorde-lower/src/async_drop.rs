@@ -9,7 +9,7 @@ use crate::R;
 use crate::call::Target;
 use crate::cx::Cx;
 use crate::expr::V;
-use crate::fx::{Base, Fx, Pl};
+use crate::fx::{Fx, Pl};
 use crate::inst::Key;
 use concorde_codegen::opcodes::*;
 use concorde_layout::data::Variants;
@@ -130,7 +130,7 @@ impl Fx<'_, '_, '_> {
                 self.goto(done);
                 self.b.place(body);
                 let p = self.scaled_ptr(base, i, size);
-                self.drop_async_or_sync(Pl { b: Base::Ptr(p), off: 0, meta: None }, e)?;
+                self.drop_async_or_sync(Pl::ptr(p), e)?;
                 self.b.bin(OP_ADD, TY_I64, i, i, one);
                 self.goto(head);
                 self.b.place(done);

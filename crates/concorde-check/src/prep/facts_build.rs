@@ -563,34 +563,25 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
         std::iter::once(first).chain(hs.into_iter().map(|h| h.join().expect("method index shard"))).collect()
     });
     // The shards' lists of one key together, sorted once at the end.
+    fn merge_sorted<K: Eq + std::hash::Hash, V: Ord>(dst: &mut FxMap<K, Vec<V>>, src: FxMap<K, Vec<V>>) {
+        for (k, v) in src {
+            match dst.entry(k) {
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                Entry::Occupied(mut e) => e.get_mut().extend(v),
+            }
+        }
+    }
     let by_cap: usize = parts.iter().map(|p| p.0.len()).sum();
     let inh_cap: usize = parts.iter().map(|p| p.1.len()).sum();
     let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(by_cap, Default::default());
     let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     for (b, i) in parts {
-        for (k, v) in b {
-            match by_name.entry(k) {
-                Entry::Vacant(e) => {
-                    e.insert(v);
-                }
-                Entry::Occupied(mut e) => e.get_mut().extend(v),
-            }
-        }
-        for (k, v) in i {
-            match inherent.entry(k) {
-                Entry::Vacant(e) => {
-                    e.insert(v);
-                }
-                Entry::Occupied(mut e) => e.get_mut().extend(v),
-            }
-        }
+        merge_sorted(&mut by_name, b);
+        merge_sorted(&mut inherent, i);
     }
-    for v in by_name.values_mut() {
-        if v.len() > 1 {
-            v.sort_unstable();
-        }
-    }
-    for v in inherent.values_mut() {
+    for v in by_name.values_mut().chain(inherent.values_mut()) {
         if v.len() > 1 {
             v.sort_unstable();
         }

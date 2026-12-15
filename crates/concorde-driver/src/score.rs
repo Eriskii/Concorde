@@ -188,21 +188,35 @@ impl Score {
         *self.fails[stage].entry(reason_key(&why)).or_insert(0) += 1;
     }
 
-    /// What lowering's stats `ls` add to the scoreboard (with the roots' kinds, `root_const`, by root in
-    /// `Stats::root_fids` order), in a score of its own: made beside codegen, then merged with `take_lowering`.
-    pub fn of_lowering(ls: &Stats, root_const: Vec<bool>) -> Score {
-        let mut s = Score { root_kind: ls.root_fids.iter().copied().zip(root_const).collect(), ..Default::default() };
-        s.ok = ls.ok;
-        s.stubbed = ls.stubbed;
-        s.reach_funcs = ls.reach_funcs;
-        s.reach_statics = ls.reach_statics;
-        s.all_statics = ls.all_statics;
-        s.data_statics = ls.data_statics;
-        for z in &ls.tls_zeroed {
-            s.reach_examples.push(format!("thread-local starts zeroed: {z}"));
+    fn note_reach(&mut self, full: bool, entry: impl FnOnce() -> String) {
+        self.reach_stubs += 1;
+        let want_ex = full && self.reach_examples.len() < 8;
+        if self.first_reach_stub.is_none() || want_ex {
+            let s = entry();
+            if self.first_reach_stub.is_none() {
+                self.first_reach_stub = Some(s.clone());
+            }
+            if want_ex {
+                self.reach_examples.push(s);
+            }
         }
+    }
+
+    /// What lowering's stats `ls` add to the scoreboard, built beside codegen and merged via `take_lowering`.
+    pub fn of_lowering(ls: &Stats, root_const: Vec<bool>) -> Score {
+        let mut s = Score {
+            root_kind: ls.root_fids.iter().copied().zip(root_const).collect(),
+            ok: ls.ok,
+            stubbed: ls.stubbed,
+            reach_funcs: ls.reach_funcs,
+            reach_statics: ls.reach_statics,
+            all_statics: ls.all_statics,
+            data_statics: ls.data_statics,
+            reach_examples: ls.tls_zeroed.iter().map(|z| format!("thread-local starts zeroed: {z}")).collect(),
+            ..Default::default()
+        };
         if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
-            let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
+            let v: Vec<String> = ls.stubs.iter().map(|st| format!("lower\t{}\t{}", st.name, st.reason)).collect();
             fail_list(&v, false);
         }
         for st in &ls.stubs {
@@ -211,17 +225,9 @@ impl Score {
                 s.roots_stubbed[c as usize] += 1;
             }
             if st.reachable {
-                s.reach_stubs += 1;
-                if s.first_reach_stub.is_none() {
-                    s.first_reach_stub = Some(format!("{}: {}", st.name, st.reason));
-                }
-                if s.reach_examples.len() < 8 {
-                    s.reach_examples.push(format!("{}: {}", st.name, st.reason));
-                }
+                s.note_reach(true, || format!("{}: {}", st.name, st.reason));
             }
-            if st.user {
-                s.user_stubs += 1;
-            }
+            s.user_stubs += st.user as usize;
         }
         s
     }
@@ -250,29 +256,17 @@ impl Score {
         self.user_stubs += l.user_stubs;
     }
 
-    /// Fast path when no scoreboard is printed (`!cfg.timings && !cfg.keep_going`): counts only reachable lowering
-    /// stubs and records the first reachable stub's name and reason (zero cost when `reach_stubs == 0`).
+    /// Fast path when no scoreboard is printed: counts only reachable lowering stubs and records the first.
     pub fn take_lowering_reach(&mut self, ls: &Stats) {
-        for st in &ls.stubs {
-            if st.reachable {
-                self.reach_stubs += 1;
-                if self.first_reach_stub.is_none() {
-                    self.first_reach_stub = Some(format!("{}: {}", st.name, st.reason));
-                }
-            }
+        for st in ls.stubs.iter().filter(|st| st.reachable) {
+            self.note_reach(false, || format!("{}: {}", st.name, st.reason));
         }
     }
 
-    /// Fast path when no scoreboard is printed: counts only reachable back-end rejections and records the first
-    /// reachable rejection's name and reason (zero cost when `reach_stubs == 0`).
+    /// Fast path when no scoreboard is printed: counts only reachable back-end rejections and records the first.
     pub fn take_rejected_reach(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
-        for r in rj {
-            if ls.reachable.get(r.func) == Some(&true) {
-                self.reach_stubs += 1;
-                if self.first_reach_stub.is_none() {
-                    self.first_reach_stub = Some(format!("{}: {}", ls.name(r.func, paths), r.reason));
-                }
-            }
+        for r in rj.iter().filter(|r| ls.reachable.get(r.func) == Some(&true)) {
+            self.note_reach(false, || format!("{}: {}", ls.name(r.func, paths), r.reason));
         }
     }
 
@@ -281,21 +275,17 @@ impl Score {
         if self.reach_stubs == 0 {
             return None;
         }
-        let n = self.reach_stubs;
-        Some(match (host, self.first_reach_stub.as_deref()) {
-            (true, Some(first)) => format!(
-                "concorde: warning: {n} functions the proc-macro host reaches failed to compile and abort if called (first: {first})"
-            ),
-            (true, None) => format!(
-                "concorde: warning: {n} functions the proc-macro host reaches failed to compile and abort if called"
-            ),
-            (false, Some(first)) => format!(
-                "concorde: warning: {n} functions reachable from main failed to compile and abort if called (first: {first}; --timings lists all)"
-            ),
-            (false, None) => format!(
-                "concorde: warning: {n} functions reachable from main failed to compile and abort if called (--timings lists why)"
-            ),
-        })
+        let who = if host { "the proc-macro host reaches" } else { "reachable from main" };
+        let tail = match (host, self.first_reach_stub.as_deref()) {
+            (true, Some(first)) => format!(" (first: {first})"),
+            (true, None) => String::new(),
+            (false, Some(first)) => format!(" (first: {first}; --timings lists all)"),
+            (false, None) => " (--timings lists why)".into(),
+        };
+        Some(format!(
+            "concorde: warning: {} functions {who} failed to compile and abort if called{tail}",
+            self.reach_stubs
+        ))
     }
 
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
@@ -311,22 +301,10 @@ impl Score {
                 self.roots_stubbed[c as usize] += 1;
             }
             self.codegen_stubs += 1;
-            let reachable = ls.reachable.get(r.func) == Some(&true);
-            if reachable {
-                self.reach_stubs += 1;
-                if self.first_reach_stub.is_none() || self.reach_examples.len() < 8 {
-                    let entry = format!("{}: {}", ls.name(r.func, paths), r.reason);
-                    if self.first_reach_stub.is_none() {
-                        self.first_reach_stub = Some(entry.clone());
-                    }
-                    if self.reach_examples.len() < 8 {
-                        self.reach_examples.push(entry);
-                    }
-                }
+            if ls.reachable.get(r.func) == Some(&true) {
+                self.note_reach(true, || format!("{}: {}", ls.name(r.func, paths), r.reason));
             }
-            if ls.user.get(r.func) == Some(&true) {
-                self.user_stubs += 1;
-            }
+            self.user_stubs += (ls.user.get(r.func) == Some(&true)) as usize;
         }
     }
 
@@ -344,61 +322,23 @@ impl Score {
         for n in &self.notes {
             e(format!("  {n}"));
         }
-        let fns = self.with_body - self.with_body_consts;
-        e("  bodies (every def with a body in the linked crates)".into());
-        e(format!(
-            "    total          {:>7}   (fns {fns}, const/static initializers {}; {} more declared without a body)",
-            self.with_body, self.with_body_consts, self.no_body
-        ));
-        e(format!("    parsed         {:>7}   {}", self.parsed, pct(self.parsed, self.with_body)));
-        e(format!(
-            "    prepared       {:>7}   {}   ({} macro calls expanded, {} bodies with a failed expansion; {} path queries, {} unresolved)",
-            self.prepared,
-            pct(self.prepared, self.with_body),
-            self.invocations,
-            self.expand_failed,
-            self.queries,
-            self.unresolved
-        ));
-        e(format!(
-            "    inner items    {:>7}   items declared inside {} bodies (defs of their own: their bodies are counted above); {} macro calls left unexpanded",
-            self.inner_items, self.bodies_with_items, self.unexpanded
-        ));
-        e(format!(
-            "    type-checked   {:>7}   clean {} = {} of all bodies ({} of checked)",
-            self.checked,
-            self.clean,
-            pct(self.clean, self.with_body),
-            pct(self.clean, self.checked)
-        ));
-        let roots_fns = self.roots - self.roots_consts;
-        let ok_fns = roots_fns - self.roots_stubbed[0];
-        let ok_consts = self.roots_consts - self.roots_stubbed[1];
-        e(format!(
-            "    lowered        {:>7}   of {} non-generic ({}): fns {ok_fns}/{roots_fns}, const/static initializers {ok_consts}/{}",
-            ok_fns + ok_consts,
-            self.roots,
-            pct(ok_fns + ok_consts, self.roots),
-            self.roots_consts
-        ));
+        let (fns, roots_fns) = (self.with_body - self.with_body_consts, self.roots - self.roots_consts);
+        let (ok_fns, ok_consts) = (roots_fns - self.roots_stubbed[0], self.roots_consts - self.roots_stubbed[1]);
         let stubbed: usize = self.stubbed.iter().sum::<usize>() + self.codegen_stubs;
-        e(format!(
-            "    stubbed        {:>7}   functions (all kinds) that trap if called; reachable from main {}, in the user crate {}",
-            stubbed, self.reach_stubs, self.user_stubs
-        ));
+        e("  bodies (every def with a body in the linked crates)".into());
+        e(format!("    total          {:>7}   (fns {fns}, const/static initializers {}; {} more declared without a body)", self.with_body, self.with_body_consts, self.no_body));
+        e(format!("    parsed         {:>7}   {}", self.parsed, pct(self.parsed, self.with_body)));
+        e(format!("    prepared       {:>7}   {}   ({} macro calls expanded, {} bodies with a failed expansion; {} path queries, {} unresolved)", self.prepared, pct(self.prepared, self.with_body), self.invocations, self.expand_failed, self.queries, self.unresolved));
+        e(format!("    inner items    {:>7}   items declared inside {} bodies (defs of their own: their bodies are counted above); {} macro calls left unexpanded", self.inner_items, self.bodies_with_items, self.unexpanded));
+        e(format!("    type-checked   {:>7}   clean {} = {} of all bodies ({} of checked)", self.checked, self.clean, pct(self.clean, self.with_body), pct(self.clean, self.checked)));
+        e(format!("    lowered        {:>7}   of {} non-generic ({}): fns {ok_fns}/{roots_fns}, const/static initializers {ok_consts}/{}", ok_fns + ok_consts, self.roots, pct(ok_fns + ok_consts, self.roots), self.roots_consts));
+        e(format!("    stubbed        {:>7}   functions (all kinds) that trap if called; reachable from main {}, in the user crate {}", stubbed, self.reach_stubs, self.user_stubs));
         e("  instances (lowered ok / stubbed)".into());
         for c in 0..class::N {
             e(format!("    {:<28} {:>7} / {}", class::NAMES[c], self.ok[c], self.stubbed[c]));
         }
         e(format!("    rejected by the back end     {:>7}   (lowered, then stubbed in place)", self.codegen_stubs));
-        e(format!(
-            "    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main",
-            self.reach_funcs,
-            self.reach_statics,
-            self.all_statics,
-            self.data_statics,
-            self.reach_statics - self.data_statics
-        ));
+        e(format!("    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main", self.reach_funcs, self.reach_statics, self.all_statics, self.data_statics, self.reach_statics - self.data_statics));
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();
             e(format!("  failures: {st} ({n})"));

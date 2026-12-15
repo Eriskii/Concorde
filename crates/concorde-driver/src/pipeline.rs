@@ -16,68 +16,41 @@ pub struct Cfg {
     pub out: String,
     pub timings: bool,
     pub dump_ir: bool,
-    /// `-C panic=abort`: the user crate has `cfg(panic = "abort")` and a panic aborts (`panic_abort`).
+    /// `-C panic=abort`, `-C debug-assertions`, `-C overflow-checks`, `-Z ub-checks`, `-C opt-level`, `--no-borrowck`.
     pub panic_abort: bool,
-    /// `-C debug-assertions` (default: on at `opt-level=0`): the user crate's `debug_assertions` and `ub_checks` cfgs.
     pub debug_assertions: bool,
-    /// `-C overflow-checks` (default: as debug assertions): the user crate's `overflow_checks` cfg, and whether the
-    /// arithmetic of its functions and of std's `#[rustc_inherit_overflow_checks]` ones checks for overflow.
     pub overflow_checks: bool,
-    /// `-Z ub-checks` (default: as debug assertions): the user crate's `ub_checks` cfg.
     pub ub_checks: bool,
-    /// `-C opt-level` in `1..=254` (`-O`, `-O1..3,s,z,4+`): what LLVM's optimizations make observable (`LibKrate::optimize`).
     pub optimize: bool,
-    /// Optimization mode passed to lowering (`concorde_lower::opt_mode::*`: `0` = Aggressive Default `-O0`, `1..=3` =
-    /// `-O1..3`, `4..=250` = `-O4+` intense, `253`/`254` = `-Os`/`-Oz`, `255` = `--fast`).
     pub opt_mode: u8,
-    /// `--no-borrowck`: explicitly skip NLL borrow checking (for raw unchecked prototyping; `--fast` alone keeps
-    /// borrowck ON).
     pub no_borrowck: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
-    /// The user crate's edition and extra `--cfg`s.
     pub edition: u16,
     pub cfgs: Vec<String>,
-    /// `--test`: the user crate is built as rustc builds a test (cfg `test`, libtest's harness as the entry, libtest
-    /// compiled with the std graph); with `-Z panic-abort-tests` too (`Some(true)`), under `-C panic=abort` the
-    /// harness runs each test in a child process.
+    /// `--test` (`Some(true)` with `-Z panic-abort-tests`).
     pub test: Option<bool>,
-    /// Native library search directories (`-L`) and libraries (`-l`, besides the user crate's `#[link]`s). The
-    /// directories are also where `extern crate name;` finds a library's manifest (`libs.rs`).
     pub lib_dirs: Vec<String>,
     pub libs: Vec<String>,
-    /// macOS framework search directories (`-L framework=DIR`, `-F DIR`) and frameworks (`-l framework=NAME`,
-    /// besides `#[link(name = "..", kind = "framework")]` attributes).
     pub framework_dirs: Vec<String>,
     pub frameworks: Vec<String>,
-    /// `--extern name[=path]`: library crates compiled from source with this one (`libs.rs`).
     pub externs: Vec<(String, Option<String>)>,
-    /// `--crate-name`, `--crate-type`, `--out-dir` (where a library's manifest goes) and `--env-set` (`env!`).
     pub crate_name: Option<String>,
     pub crate_type: Option<String>,
     pub out_dir: Option<String>,
     pub env_set: Vec<(String, String)>,
-    /// `--remap-path-prefix FROM=TO` (the last matching one applies) and `--remap-path-scope` (`macro` or `all`, the
-    /// default, makes `file!` and panic locations show the remapped path).
     pub remap: Vec<(String, String)>,
     pub remap_scope: Option<String>,
-    /// `-C metadata`: the user crate's disambiguator in symbols (`libs::disambiguator`).
     pub metadata: Vec<String>,
     pub threads: usize,
-    /// This is an unpinned Cargo `build_script_build` compilation: caps worker threads/shards and releases the
-    /// cross-process GPU lock after `front` (using CPU check + CPU codegen) so 6 concurrent build scripts pipeline
-    /// cleanly instead of piling up on the GPU lock and thrashing cores.
+    /// Unpinned Cargo `build_script_build` (caps threads/shards and releases GPU lock after `front`).
     pub build_script: bool,
-    /// This is the build of a proc-macro host (`pm.rs`): its proc-macro crates get their macro lists, and their
-    /// macros are not run.
     pub pm_host: bool,
-    /// A host's build: where the macro list goes once its front has made it (`concorde_front::Options::pm_decls`).
     pub pm_decls: Option<std::sync::mpsc::Sender<Vec<(u32, concorde_expand::procmacro::PmDecl)>>>,
 }
 
 impl Cfg {
-    /// `path` (as named on the command line) as `file!` and panic locations show it: rustc's `--remap-path-prefix`
-    /// applied to the path as given, when the scope includes macros.
+    /// `path` as `file!` and panic locations show it after `--remap-path-prefix` (when scope includes macros).
     pub fn shown_path(&self, path: &str) -> String {
         let in_scope =
             self.remap_scope.as_deref().is_none_or(|s| s.split(',').any(|x| matches!(x.trim(), "macro" | "all")));
@@ -87,17 +60,15 @@ impl Cfg {
         path.to_string()
     }
 
-    /// The crate's `--cfg`s plus the cfgs its codegen options imply (`panic="abort"`, `debug_assertions`,
-    /// `overflow_checks`, `ub_checks`).
+    /// The crate's `--cfg`s plus the cfgs its codegen options imply.
     pub fn user_cfgs(&self) -> Vec<String> {
-        self.cfgs
-            .iter()
-            .cloned()
-            .chain(self.panic_abort.then(|| "panic=abort".to_string()))
-            .chain(self.debug_assertions.then(|| "debug_assertions".to_string()))
-            .chain(self.overflow_checks.then(|| "overflow_checks".to_string()))
-            .chain(self.ub_checks.then(|| "ub_checks".to_string()))
-            .collect()
+        let flags = [
+            (self.panic_abort, "panic=abort"),
+            (self.debug_assertions, "debug_assertions"),
+            (self.overflow_checks, "overflow_checks"),
+            (self.ub_checks, "ub_checks"),
+        ];
+        self.cfgs.iter().cloned().chain(flags.into_iter().filter(|f| f.0).map(|f| f.1.to_string())).collect()
     }
 }
 
@@ -105,13 +76,8 @@ pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Phase B of lowering runs in at most this many shards, one per thread. The output does not depend on it (nor on the
-/// thread count): the merge places everything by key (docs/LOWER.md).
+/// Phase B of lowering runs in at most this many shards, one per thread.
 pub(crate) const LOWER_SHARDS: usize = 16;
-
-/// The front's wait for its Metal context in the last build of this process (us): the GPU lock's wait, if another
-/// process held it (the macro host's build reports it).
-pub static FRONT_CTX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The build of a proc-macro host (`pm.rs`): its stages, with what failed to compile reported.
 pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
@@ -212,41 +178,27 @@ pub(crate) fn front_options(
         .collect();
     opts.libs_given = libs.iter().map(|(m, _)| m.given.clone()).collect();
     opts.user_externs = user_externs;
-    // A program that links libtest (`extern crate test;`, for `test::black_box`, or built with `--test`, which runs
-    // it through libtest's harness) compiles it too. The program's module files count (`extern crate test;` in a
-    // `#[path]` module of `numbers-arithmetic/saturating-float-casts.rs` left `test` unresolved).
     let mut user_files: Option<Vec<(std::path::PathBuf, String)>> = None;
     let names = |src: &str, name: &str| crate::libs::extern_crates(src).iter().any(|n| n == name);
     let mut in_user = |name: &str| {
         names(user_src, name)
             || user_files.get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs)).iter().any(|f| names(&f.1, name))
     };
-    let mut lib_has_test = false;
-    let mut lib_has_pm = false;
-    let need_test = cfg.test.is_none() && !in_user("test");
-    let need_pm = !in_user("proc_macro");
+    let (mut need_test, mut need_pm) = (cfg.test.is_none() && !in_user("test"), !in_user("proc_macro"));
     if need_test || need_pm {
         for (m, _) in libs {
-            let (t, pm) = match m.sysroot_externs {
-                Some(flags) => flags,
-                None => match std::fs::read_to_string(&m.root) {
-                    Ok(s) => {
-                        let ex = crate::libs::extern_crates(&s);
-                        (ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro"))
-                    }
-                    Err(_) => (false, false),
-                },
-            };
-            lib_has_test |= t;
-            lib_has_pm |= pm;
-            if (!need_test || lib_has_test) && (!need_pm || lib_has_pm) {
+            let (t, pm) = m.sysroot_externs.unwrap_or_else(|| {
+                std::fs::read_to_string(&m.root).map_or((false, false), |s| crate::libs::sysroot_extern_flags(&s))
+            });
+            need_test &= !t;
+            need_pm &= !pm;
+            if !need_test && !need_pm {
                 break;
             }
         }
     }
-    opts.test = !need_test || lib_has_test;
-    // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
-    opts.proc_macro = !need_pm || lib_has_pm;
+    opts.test = !need_test;
+    opts.proc_macro = !need_pm;
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     opts
 }

@@ -297,23 +297,29 @@ impl Prep<'_> {
         let room = fuel::room(&[cap]).max(1);
         let share = fuel::PREP_CLASSIFY.share(n as u64, lim.wide);
         let k = share.div_ceil(room).clamp(1, 64) as usize;
-        if k == 1 {
-            sub.fit(ctx, it, b, &fuel::PREP_CLASSIFY)?;
-            let wflag = ctx.scratch::<u32>(b, n)?;
-            let pflag = ctx.scratch::<u32>(b, n)?;
-            let oflag = ctx.scratch::<u32>(b, n)?;
-            thr(ctx, b, "ty_classify", n, |b| {
+        let dispatch = |b: &CommandBatch,
+                        wflag: &GpuBuffer<u32>,
+                        pflag: &GpuBuffer<u32>,
+                        oflag: &GpuBuffer<u32>,
+                        base: usize,
+                        len: usize| {
+            thr(ctx, b, "ty_classify", len, |b| {
                 b.set_buffer(0, a.head);
                 b.set_buffer(1, a.parent);
                 b.set_buffer(2, a.size);
                 b.set_buffer(3, dead);
-                b.set_buffer(4, &wflag);
-                b.set_buffer(5, &pflag);
-                b.set_buffer(6, &oflag);
+                b.set_buffer(4, wflag);
+                b.set_buffer(5, pflag);
+                b.set_buffer(6, oflag);
                 b.set_bytes(7, &pp);
-                b.set_bytes(8, &0u32);
+                b.set_bytes(8, &(base as u32));
                 it.bind_fuel(b, "ty_classify");
             });
+        };
+        if k == 1 {
+            sub.fit(ctx, it, b, &fuel::PREP_CLASSIFY)?;
+            let (wflag, pflag, oflag) = (ctx.scratch::<u32>(b, n)?, ctx.scratch::<u32>(b, n)?, ctx.scratch::<u32>(b, n)?);
+            dispatch(b, &wflag, &pflag, &oflag, 0, n);
             compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
             drop(wflag);
             compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
@@ -321,9 +327,8 @@ impl Prep<'_> {
             compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
             drop(oflag);
         } else {
-            let wflag = ctx.alloc_buffer::<u32>(n)?;
-            let pflag = ctx.alloc_buffer::<u32>(n)?;
-            let oflag = ctx.alloc_buffer::<u32>(n)?;
+            let (wflag, pflag, oflag) =
+                (ctx.alloc_buffer::<u32>(n)?, ctx.alloc_buffer::<u32>(n)?, ctx.alloc_buffer::<u32>(n)?);
             let per = n.div_ceil(k).max(1);
             let part_group = fuel::Group {
                 name: fuel::PREP_CLASSIFY.name,
@@ -337,25 +342,11 @@ impl Prep<'_> {
                     break;
                 }
                 sub.fit(ctx, it, b, &part_group)?;
-                thr(ctx, b, "ty_classify", len, |b| {
-                    b.set_buffer(0, a.head);
-                    b.set_buffer(1, a.parent);
-                    b.set_buffer(2, a.size);
-                    b.set_buffer(3, dead);
-                    b.set_buffer(4, &wflag);
-                    b.set_buffer(5, &pflag);
-                    b.set_buffer(6, &oflag);
-                    b.set_bytes(7, &pp);
-                    b.set_bytes(8, &(base as u32));
-                    it.bind_fuel(b, "ty_classify");
-                });
+                dispatch(b, &wflag, &pflag, &oflag, base, len);
             }
             compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
-            drop(wflag);
             compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
-            drop(pflag);
             compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
-            drop(oflag);
         }
         thr(ctx, b, "ty_clamp", 1, |b| {
             b.set_buffer(0, &l.cw);

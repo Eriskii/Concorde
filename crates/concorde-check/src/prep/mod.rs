@@ -602,8 +602,20 @@ fn body_traits(
     // Also in a const's or static's body: displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
     // for E { .. } }` calls `a.__displaydoc_display()` in the impl.
     let defs = dump.defs.as_slice();
+    let scan_range = |slice: &[concorde_resolve::output::Def]| -> Vec<(u32, u32)> {
+        let mut pairs = Vec::new();
+        for d in slice {
+            if d.kind == dk::TRAIT && d.parent != NONE {
+                let p = defs[d.parent as usize];
+                if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                    pairs.push((p.id, d.id));
+                }
+            }
+        }
+        pairs
+    };
     let pool = concorde_cpu::shared_pool();
-    if defs.len() >= 16_384 && pool.threads() > 1 {
+    let trait_pairs: Vec<Vec<(u32, u32)>> = if defs.len() >= 16_384 && pool.threads() > 1 {
         const CHUNK: usize = 8192;
         let n_chunks = defs.len().div_ceil(CHUNK);
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -615,17 +627,7 @@ fn body_traits(
                 if ci >= n_chunks {
                     break;
                 }
-                let lo = ci * CHUNK;
-                let hi = (lo + CHUNK).min(defs.len());
-                let mut pairs = Vec::new();
-                for d in &defs[lo..hi] {
-                    if d.kind == dk::TRAIT && d.parent != NONE {
-                        let p = defs[d.parent as usize];
-                        if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
-                            pairs.push((p.id, d.id));
-                        }
-                    }
-                }
+                let pairs = scan_range(&defs[ci * CHUNK..((ci + 1) * CHUNK).min(defs.len())]);
                 if !pairs.is_empty() {
                     local.push((ci, pairs));
                 }
@@ -636,17 +638,13 @@ fn body_traits(
         });
         let mut parts = found.into_inner().unwrap();
         parts.sort_unstable_by_key(|p| p.0);
-        for (_, pairs) in parts {
-            for (p_id, t_id) in pairs {
-                push(&mut out, p_id, t_id);
-            }
-        }
+        parts.into_iter().map(|(_, p)| p).collect()
     } else {
-        for d in defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
-            let p = defs[d.parent as usize];
-            if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
-                push(&mut out, p.id, d.id);
-            }
+        vec![scan_range(defs)]
+    };
+    for pairs in trait_pairs {
+        for (p_id, t_id) in pairs {
+            push(&mut out, p_id, t_id);
         }
     }
     let size = dump.c.parsed.ast.size.as_slice();

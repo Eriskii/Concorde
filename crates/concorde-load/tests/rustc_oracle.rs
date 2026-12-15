@@ -253,15 +253,9 @@ fn rustc_files() -> BTreeMap<String, (BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     by
 }
 
-fn is_lazy_path(p: &Path) -> bool {
-    let s = p.to_string_lossy();
-    s.contains("/stdarch/") || s.contains("/portable-simd/crates/core_simd/")
-}
-
-fn check_file_sets(lazy: bool, proc_macro: bool) {
+fn check_file_sets(proc_macro: bool) {
     let theirs = rustc_files();
     let ld = load(0, |o| {
-        o.lazy = lazy;
         o.proc_macro = proc_macro;
         o.doc_includes = true;
     });
@@ -275,17 +269,16 @@ fn check_file_sets(lazy: bool, proc_macro: bool) {
         if !proc_macro && (name == "proc_macro" || name == "rustc_literal_escaper") {
             continue;
         }
-        let expect: BTreeSet<PathBuf> = rs.iter().filter(|p| !lazy || !is_lazy_path(p)).cloned().collect();
         let got = mine.get(name).cloned().unwrap_or_default();
-        let missing: Vec<_> = expect.difference(&got).collect();
-        let extra: Vec<_> = got.difference(&expect).collect();
+        let missing: Vec<_> = rs.difference(&got).collect();
+        let extra: Vec<_> = got.difference(rs).collect();
         assert!(
             missing.is_empty() && extra.is_empty(),
             "{name}: rustc reads but not loaded: {missing:?}; loaded but rustc does not: {extra:?}"
         );
         total += got.len();
     }
-    eprintln!("lazy={lazy} proc_macro={proc_macro}: {total} files match across {} crates", mine.len());
+    eprintln!("proc_macro={proc_macro}: {total} files match across {} crates", mine.len());
     // Data files (include_str!/include_bytes!): everything loaded is something rustc read, and what it read that
     // we did not is only documentation built from `concat!`/macro arguments.
     let all_other: BTreeSet<PathBuf> = theirs.values().flat_map(|(_, o)| o.iter().cloned()).collect();
@@ -293,7 +286,7 @@ fn check_file_sets(lazy: bool, proc_macro: bool) {
         assert!(all_other.contains(&normalize(&d.path)), "loaded {} but rustc did not read it", d.path.display());
     }
     let loaded: BTreeSet<PathBuf> = ld.data.iter().map(|d| normalize(&d.path)).collect();
-    let unmatched: Vec<_> = all_other.difference(&loaded).filter(|p| !lazy || !is_lazy_path(p)).collect();
+    let unmatched: Vec<_> = all_other.difference(&loaded).collect();
     for p in &unmatched {
         assert!(p.to_string_lossy().contains("/ffi/c_"), "data file rustc read but not loaded: {}", p.display());
     }
@@ -302,17 +295,12 @@ fn check_file_sets(lazy: bool, proc_macro: bool) {
 
 #[test]
 fn eager_load_reads_exactly_the_files_rustc_reads() {
-    check_file_sets(false, false);
-}
-
-#[test]
-fn lazy_load_reads_those_minus_stdarch_and_portable_simd() {
-    check_file_sets(true, false);
+    check_file_sets(false);
 }
 
 #[test]
 fn proc_macro_graph_matches_too() {
-    check_file_sets(false, true);
+    check_file_sets(true);
 }
 
 #[test]

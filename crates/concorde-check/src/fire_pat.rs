@@ -29,6 +29,22 @@ impl Chk<'_> {
         self.unify(t, bt);
     }
 
+    fn pat_binding_mode(&self, bi: usize, f: u32, m: u8) -> u8 {
+        if f & k::F_PAT_REF != 0 {
+            if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
+        } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
+            // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
+            // &Foo(0)` binds a `u8`; 2024 rejects it).
+            0
+        } else {
+            m
+        }
+    }
+
+    fn pat_can_default(&mut self, bi: usize, n: u32, x: u32, min_phase: u8) -> bool {
+        self.phase >= min_phase && !self.pat_hold && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x))
+    }
+
     pub fn fire_pat(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
@@ -47,24 +63,11 @@ impl Chk<'_> {
         let rr = b.res[n as usize];
         let binding = kd == k::PAT_IDENT && (rr == 0 || res::class(rr) != res::DEF);
         if binding {
-            let f = b.fl(n);
-            let mode = if f & k::F_PAT_REF != 0 {
-                if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
-            } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
-                // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
-                // &Foo(0)` binds a `u8`; 2024 rejects it).
-                0
-            } else {
-                m
-            };
+            let mode = self.pat_binding_mode(bi, b.fl(n), m);
             self.bind_node(g, x, mode);
             if b.size[n as usize] > 1 {
                 for c in b.children(n) {
                     self.set_child(bi, c, x, m);
-                    if b.kind[c as usize] == k::PAT_REST {
-                        // `rest @ ..`: the binding is a slice of the element type.
-                        self.rest_binding(bi, g, x, mode);
-                    }
                 }
             }
             return Fire::Done;
@@ -87,11 +90,7 @@ impl Chk<'_> {
             k::PAT_REF => {
                 let xs = match self.head(x) {
                     Some(h) => h,
-                    None if never
-                        || (self.phase >= 1
-                            && !self.pat_hold
-                            && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x))) =>
-                    {
+                    None if never || self.pat_can_default(bi, n, x, 1) => {
                         let inner = self.fresh();
                         let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
                         self.unify(x, r);
@@ -143,13 +142,7 @@ impl Chk<'_> {
         // (The diverging variable of a `!` scrutinee is the patterns' to decide: they do not wait for it.)
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if never
-                || (self.phase > u8::from(dp)
-                    && !self.pat_hold
-                    && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x))) =>
-            {
-                self.shallow(x)
-            }
+            None if never || self.pat_can_default(bi, n, x, 1 + u8::from(dp)) => self.shallow(x),
             None => return Fire::Wait,
         };
         // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
@@ -404,13 +397,7 @@ impl Chk<'_> {
                         };
                         let gc = self.g(bi, c);
                         if b.fl(c) & k::F_SHORTHAND != 0 {
-                            let fm = if b.fl(c) & k::F_PAT_REF != 0 {
-                                if b.fl(c) & k::F_PAT_MUT != 0 { 2 } else { 1 }
-                            } else if b.fl(c) & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
-                                0
-                            } else {
-                                mode
-                            };
+                            let fm = self.pat_binding_mode(bi, b.fl(c), mode);
                             self.bind_node(gc, ftys[fi], fm);
                         } else if let Some(&sub) = b.kid_list(c).first() {
                             self.set_child(bi, sub, ftys[fi], mode);
@@ -459,37 +446,24 @@ impl Chk<'_> {
                 }
                 self.unify(t, pt);
             }
-            // `deref!(p)` (`deref_patterns`): `p` matches `<T as Deref>::Target` of the matched `T` in the same binding
-            // mode; lowering derefs a `Box` as `box p` does and calls `Deref::deref` / `DerefMut::deref_mut` otherwise.
-            k::PAT_BOX if b.fl(n) & k::F_PAT_DEREF != 0 => {
+            // `deref!(p)` (`deref_patterns`) and `box p` (`box_patterns`): peel `Deref::Target` or `Box<T>`.
+            k::PAT_BOX => {
+                let is_deref = b.fl(n) & k::F_PAT_DEREF != 0;
                 let inner = match self.kind(pt) {
                     tk::INFER => return Fire::Wait,
-                    tk::ADT => match self.deref_step(bi, pt) {
+                    tk::ADT if is_deref => match self.deref_step(bi, pt) {
                         Some((x, _)) => x,
                         None => {
                             self.stats.mismatches += 1;
                             return Fire::Done;
                         }
                     },
+                    tk::ADT if !is_deref && self.ent(pt)[1] == self.lang.boxed => self.list(self.ent(pt)[2])[0],
                     _ => {
                         self.stats.mismatches += 1;
-                        return Fire::Done;
-                    }
-                };
-                if let Some(&c) = kids.first() {
-                    self.set_child(bi, c, inner, mode);
-                }
-                self.unify(t, pt);
-            }
-            // `box p` (`box_patterns`): the matched type is a `Box<T>`, and `p` matches `T` in the same binding mode
-            // (a box pattern peels references like the others: rustc's `AdjustMode::Peel`).
-            k::PAT_BOX => {
-                let inner = match self.kind(pt) {
-                    tk::ADT if self.ent(pt)[1] == self.lang.boxed => self.list(self.ent(pt)[2])[0],
-                    tk::INFER => return Fire::Wait,
-                    _ => {
-                        self.stats.mismatches += 1;
-                        self.type_err(bi, ek::PAT, g, pt, 0);
+                        if !is_deref {
+                            self.type_err(bi, ek::PAT, g, pt, 0);
+                        }
                         return Fire::Done;
                     }
                 };
@@ -511,13 +485,7 @@ impl Chk<'_> {
                     // `Vec2: Into<[f32; 2]>` in `bevy_shape::inset::Rhombus::inset`): once earlier statements and
                     // slice/reference scrutinees have had their chance (`phase >= 1 && !pat_hold`), constrain the
                     // scrutinee to `[?elem; N]` so `Into<[?elem; N]>` resolves.
-                    tk::INFER
-                        if !has_rest
-                            && (never
-                                || (self.phase >= 1
-                                    && !self.pat_hold
-                                    && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x)))) =>
-                    {
+                    tk::INFER if !has_rest && (never || self.pat_can_default(bi, n, x, 1)) => {
                         let elem = self.fresh();
                         let l = self.const_usize(kids.len() as u64);
                         let at = self.mk(tk::ARRAY, elem, l);
@@ -534,7 +502,7 @@ impl Chk<'_> {
                 // An array whose length is not a value yet (a callee's `const N`: `tokens.last_chunk()` against
                 // `Some([a, b])`) takes the pattern's length when the pattern has no `..` (rustc's
                 // `check_array_pat_len`: the pattern's array type is equated with the expected one).
-                if self.kind(pt) == tk::ARRAY && !has_rest && self.array_len_value(pt).is_none() {
+                if self.kind(pt) == tk::ARRAY && !has_rest && self.array_len_of(pt).is_none() {
                     let l = self.const_usize(kids.len() as u64);
                     let at = self.mk(tk::ARRAY, e, l);
                     self.unify(pt, at);
@@ -549,7 +517,7 @@ impl Chk<'_> {
                     if rest_binding(c) {
                         // `rest @ ..` binds a sub-slice; of an array, an array of the remaining length (by value it
                         // owns those elements: `let [first, rest @ ..] = a` moves `[D; 3]`).
-                        let sl = match self.array_len_value(pt) {
+                        let sl = match self.array_len_of(pt) {
                             Some(len) => {
                                 let fixed = kids.iter().filter(|&&x| x != c).count() as u64;
                                 let l = self.const_usize(len.saturating_sub(fixed));
@@ -557,12 +525,7 @@ impl Chk<'_> {
                             }
                             None => self.mk(tk::SLICE, e, 0),
                         };
-                        let gc = self.g(bi, c);
-                        let pe = self.pexp[gc as usize];
-                        let _ = pe;
-                        self.bm[gc as usize] = mode;
-                        let pe2 = self.pexp[gc as usize];
-                        self.unify(pe2, sl);
+                        self.set_child(bi, c, sl, mode);
                     }
                 }
                 self.unify(t, pt);
@@ -573,8 +536,6 @@ impl Chk<'_> {
         }
         Fire::Done
     }
-
-    fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
 
     /// The diverging variable a top-level pattern `n` (under `|` and parentheses only) of a `match` arm, a `let` or a
     /// `let` condition is checked against when its matched type `x` is `!`: rustc's `demand_scrutinee_type` /
@@ -652,11 +613,7 @@ impl Chk<'_> {
     /// Whether the crate of body `bi` enables `deref_patterns`.
     #[inline]
     pub fn deref_patterns(&self, bi: usize) -> bool {
-        if !self.lang.crate_flags.is_empty() {
-            let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
-            return self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & crate::cx::cf::DEREF_PATTERNS != 0;
-        }
-        self.crate_feature(bi, "deref_patterns")
+        self.crate_flag(bi, crate::cx::cf::DEREF_PATTERNS).unwrap_or_else(|| self.crate_feature(bi, "deref_patterns"))
     }
 
     /// Whether the crate of body `bi` enables the feature `name`.
@@ -725,16 +682,6 @@ impl Chk<'_> {
             stack.extend(b.kid_list(n).iter().copied().filter(|&c| crate::cx::is_pat_kind(b.kind[c as usize])));
         }
         false
-    }
-
-    /// The length of an array type whose length is a known value.
-    fn array_len_value(&self, t: u32) -> Option<u64> {
-        if self.kind(t) != tk::ARRAY {
-            return None;
-        }
-        let l = self.ent(t)[2];
-        let c = self.s.tcx.list(l & !concorde_ty::consts::CONST_TAG);
-        (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
     }
 
     /// Relates positional sub-patterns to element types, honouring a `..` at index `rest`.

@@ -20,7 +20,7 @@ pub(crate) enum Piece {
 type Edit = (usize, usize, Vec<(usize, usize)>);
 
 /// `kind` of a literal token as the bridge's `LitKind`.
-fn lit_kind(k: u8) -> u8 {
+pub(super) fn lit_kind(k: u8) -> u8 {
     match k {
         kind::LIT_BYTE => 0,
         kind::LIT_CHAR => 1,
@@ -133,16 +133,7 @@ impl Expander {
                 PmTok { tag: tag::CLOSE, spacing, span, ..Default::default() }
             }
             kind::DOC => {
-                let raw_bytes = self.src.text(tlo, thi);
-                let s = std::str::from_utf8(raw_bytes);
-                let owned;
-                let s: &str = match s {
-                    Ok(v) => v,
-                    Err(_) => {
-                        owned = String::from_utf8_lossy(raw_bytes);
-                        owned.as_ref()
-                    }
-                };
+                let s = String::from_utf8_lossy(self.src.text(tlo, thi));
                 let block = fl & concorde_lex::TokenFlags::DOC_BLOCK != 0;
                 let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) };
                 PmTok {
@@ -156,17 +147,9 @@ impl Expander {
                 }
             }
             _ => {
-                let raw_bytes = self.src.text(tlo, thi);
-                let owned;
-                let s: &str = match std::str::from_utf8(raw_bytes) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        owned = String::from_utf8_lossy(raw_bytes);
-                        owned.as_ref()
-                    }
-                };
+                let s = String::from_utf8_lossy(self.src.text(tlo, thi));
                 let suffix = (aux != NO_SYM).then(|| self.sym_text(aux));
-                let (lk, hashes, sym) = literal_parts(lit_kind(kd), s, suffix.as_ref().map_or(0, String::len));
+                let (lk, hashes, sym) = literal_parts(lit_kind(kd), &s, suffix.as_ref().map_or(0, String::len));
                 PmTok { tag: tag::LIT, kind: lk, hashes, text: sym, suffix, spacing, span, ..Default::default() }
             }
         }

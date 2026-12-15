@@ -102,18 +102,18 @@ pub fn prepare_flat_ahead(
         let n = flat.out.bodies.len();
         let n_chunks = n.div_ceil(REC_CHUNK);
         let n_threads = threads.max(1).min(n_chunks.max(1));
-        let got: Vec<Option<(usize, usize)>> = if n_threads == 1 {
-            let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
-            flat.out
-                .bodies
-                .iter_mut()
-                .zip(flat.leaf_of.iter().copied())
+        let apply_slice = |bs: &mut [Body], ls: &[u32], buf: &mut Vec<(u32, u32)>| -> Vec<Option<(usize, usize)>> {
+            bs.iter_mut()
+                .zip(ls.iter().copied())
                 .map(|(b, leaf)| {
                     let ti = *leaf_rec.get(&leaf)? as usize;
                     let recs = br.of(ti);
-                    Some((recs.len(), super::records::apply_with_buf(b, recs, &[], merged_old, defs_info, &mut buf)))
+                    Some((recs.len(), super::records::apply_with_buf(b, recs, &[], merged_old, defs_info, buf)))
                 })
                 .collect()
+        };
+        let got: Vec<Option<(usize, usize)>> = if n_threads == 1 {
+            apply_slice(&mut flat.out.bodies, &flat.leaf_of, &mut Vec::with_capacity(256))
         } else {
             let work = std::sync::Mutex::new(
                 flat.out.bodies.chunks_mut(REC_CHUNK).zip(flat.leaf_of.chunks(REC_CHUNK)).enumerate(),
@@ -125,19 +125,7 @@ pub fn prepare_flat_ahead(
                 let mut local = Vec::new();
                 loop {
                     let Some((ci, (bodies_c, leaves_c))) = work.lock().unwrap().next() else { break };
-                    let chunk_got: Vec<Option<(usize, usize)>> = bodies_c
-                        .iter_mut()
-                        .zip(leaves_c.iter().copied())
-                        .map(|(b, leaf)| {
-                            let ti = *leaf_rec.get(&leaf)? as usize;
-                            let recs = br.of(ti);
-                            Some((
-                                recs.len(),
-                                super::records::apply_with_buf(b, recs, &[], merged_old, defs_info, &mut buf),
-                            ))
-                        })
-                        .collect();
-                    local.push((ci, chunk_got));
+                    local.push((ci, apply_slice(bodies_c, leaves_c, &mut buf)));
                 }
                 if !local.is_empty() {
                     results.lock().unwrap().extend(local);

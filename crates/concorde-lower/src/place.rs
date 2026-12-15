@@ -22,6 +22,9 @@ pub fn reach(ty: u8) -> u32 {
 }
 
 impl Pl {
+    pub fn ptr(ptr: Slot) -> Pl {
+        Pl { b: Base::Ptr(ptr), off: 0, meta: None }
+    }
     pub fn at(self, off: u32) -> Pl {
         Pl { off: self.off + off, meta: None, ..self }
     }
@@ -36,46 +39,32 @@ const FR_SROA32_LIMIT: u32 = 2048;
 fn sroa_copy_chunks(n: u32, align8: bool, align4: bool, align2: bool) -> Option<([(u32, u8); 8], usize)> {
     let mut out = [(0u32, 0u8); 8];
     let mut k = 0usize;
+    let push = |out: &mut [(u32, u8); 8], k: &mut usize, off: u32, ty: u8| {
+        out[*k] = (off, ty);
+        *k += 1;
+    };
     match n {
-        32 | 28 | 24 | 20 | 16 | 12 | 8 => {
-            if align8 {
-                let mut off = 0u32;
-                while off + 8 <= n {
-                    out[k] = (off, TY_I64);
-                    k += 1;
-                    off += 8;
-                }
-                if off + 4 == n {
-                    out[k] = (off, TY_I32);
-                    k += 1;
-                }
-                Some((out, k))
-            } else if align4 {
-                let mut off = 0u32;
-                while off < n {
-                    out[k] = (off, TY_I32);
-                    k += 1;
-                    off += 4;
-                }
-                Some((out, k))
-            } else {
-                None
+        32 | 28 | 24 | 20 | 16 | 12 | 8 if align8 => {
+            let mut off = 0u32;
+            while off + 8 <= n {
+                push(&mut out, &mut k, off, TY_I64);
+                off += 8;
+            }
+            if off + 4 == n {
+                push(&mut out, &mut k, off, TY_I32);
             }
         }
-        4 if align4 => {
-            out[0] = (0, TY_I32);
-            Some((out, 1))
+        32 | 28 | 24 | 20 | 16 | 12 | 8 if align4 => {
+            for off in (0..n).step_by(4) {
+                push(&mut out, &mut k, off, TY_I32);
+            }
         }
-        2 if align2 => {
-            out[0] = (0, TY_I16);
-            Some((out, 1))
-        }
-        1 => {
-            out[0] = (0, TY_I8);
-            Some((out, 1))
-        }
-        _ => None,
+        4 if align4 => push(&mut out, &mut k, 0, TY_I32),
+        2 if align2 => push(&mut out, &mut k, 0, TY_I16),
+        1 => push(&mut out, &mut k, 0, TY_I8),
+        _ => return None,
     }
+    Some((out, k))
 }
 
 impl Fx<'_, '_, '_> {
@@ -248,54 +237,43 @@ impl Fx<'_, '_, '_> {
                 return;
             }
         }
-        // `Base::Ptr <-> Base::Fr` SROA (`*x8_sret = val`, `*mut_ref = val`, `val = *ptr`, `slice[i]`):
-        // decompose `<= 32 B` aligned copies directly into 1..=8 `OP_STORE`/`OP_LOAD` ops with ZERO `OP_FRAMEADDR`
-        // and ZERO `OP_MEMCPY` so the frame struct stays unpoisoned and pins in `x19..x26`!
+        // `Base::Ptr <-> Base::Fr` SROA: decompose aligned `<= 32 B` copies into scalar loads/stores.
         if !self.in_coro() && n <= 32 {
-            match (dst.b, src.b) {
-                (Base::Ptr(p), Base::Fr(f)) if p.is_multiple_of(8) && p + 8 <= reach(TY_PTR) => {
-                    let (f_base, p_base) = (f + src.off, dst.off);
-                    if let Some((chunks, count)) = sroa_copy_chunks(
-                        n,
-                        f_base.is_multiple_of(8) && p_base.is_multiple_of(8),
-                        f_base.is_multiple_of(4) && p_base.is_multiple_of(4),
-                        f_base.is_multiple_of(2) && p_base.is_multiple_of(2),
-                    ) && chunks[..count].iter().all(|&(off, ty)| {
-                        let sz = tsize(ty);
-                        f_base + off + sz <= reach(ty) && (p_base + off) / sz < 4096
-                    }) {
-                        for &(off, ty) in &chunks[..count] {
-                            self.b.store(ty, p, f_base + off, p_base + off);
-                        }
-                        return;
+            let pair = match (dst.b, src.b) {
+                (Base::Ptr(p), Base::Fr(f)) => Some((true, p, f + src.off, dst.off)),
+                (Base::Fr(f), Base::Ptr(p)) => Some((false, p, f + dst.off, src.off)),
+                _ => None,
+            };
+            if let Some((is_store, p, f_base, p_base)) = pair
+                && p.is_multiple_of(8)
+                && p + 8 <= reach(TY_PTR)
+                && let Some((chunks, count)) = sroa_copy_chunks(
+                    n,
+                    f_base.is_multiple_of(8) && p_base.is_multiple_of(8),
+                    f_base.is_multiple_of(4) && p_base.is_multiple_of(4),
+                    f_base.is_multiple_of(2) && p_base.is_multiple_of(2),
+                )
+                && chunks[..count].iter().all(|&(off, ty)| {
+                    let sz = tsize(ty);
+                    f_base + off + sz <= reach(ty) && (p_base + off) / sz < 4096
+                })
+            {
+                // Guard `x = *x.next` where `p` resides inside the destination frame range `[f_base..f_base+n)`.
+                let ptr = if !is_store && count > 1 && p + 8 > f_base && p < f_base + n {
+                    let tmp = self.tmp(TY_PTR);
+                    self.b.copy(TY_PTR, tmp, p);
+                    tmp
+                } else {
+                    p
+                };
+                for &(off, ty) in &chunks[..count] {
+                    if is_store {
+                        self.b.store(ty, ptr, f_base + off, p_base + off);
+                    } else {
+                        self.b.load(ty, f_base + off, ptr, p_base + off);
                     }
                 }
-                (Base::Fr(f), Base::Ptr(p)) if p.is_multiple_of(8) && p + 8 <= reach(TY_PTR) => {
-                    let (f_base, p_base) = (f + dst.off, src.off);
-                    if let Some((chunks, count)) = sroa_copy_chunks(
-                        n,
-                        f_base.is_multiple_of(8) && p_base.is_multiple_of(8),
-                        f_base.is_multiple_of(4) && p_base.is_multiple_of(4),
-                        f_base.is_multiple_of(2) && p_base.is_multiple_of(2),
-                    ) && chunks[..count].iter().all(|&(off, ty)| {
-                        let sz = tsize(ty);
-                        f_base + off + sz <= reach(ty) && (p_base + off) / sz < 4096
-                    }) {
-                        // Guard `x = *x.next` where `p` itself resides inside the destination frame range `[f_base..f_base+n)`.
-                        let ptr = if count > 1 && p + 8 > f_base && p < f_base + n {
-                            let tmp = self.tmp(TY_PTR);
-                            self.b.copy(TY_PTR, tmp, p);
-                            tmp
-                        } else {
-                            p
-                        };
-                        for &(off, ty) in &chunks[..count] {
-                            self.b.load(ty, f_base + off, ptr, p_base + off);
-                        }
-                        return;
-                    }
-                }
-                _ => {}
+                return;
             }
         }
         if let (Base::Ptr(a), Base::Ptr(b)) = (dst.b, src.b)
@@ -309,18 +287,25 @@ impl Fx<'_, '_, '_> {
         self.b.op(OP_MEMCPY, TY_I8, 0, d, s, n);
     }
 
+    pub(crate) fn emit_memset(&mut self, dst: Slot, byte: Slot, len: Slot) {
+        let imp = self.b.m.import("_memset");
+        self.b.op(OP_ARG, TY_PTR, 0, 0, dst, 0);
+        self.b.op(OP_ARG, TY_I8, 1, 0, byte, 0);
+        self.b.op(OP_ARG, TY_I64, 2, 0, len, 0);
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+    }
+
+    pub(crate) fn set_flag(&mut self, f: Slot, v: u64) {
+        let c = self.konst(TY_I8, v);
+        self.b.copy(TY_I8, f, c);
+    }
+
     pub fn zero(&mut self, p: Pl, n: u32) {
-        // (A large value with `memset`: one store per word is code the size of the value. Not in a coroutine body,
-        // whose analysis sees each store.)
         if n > 256 && !self.in_coro() {
             let a = self.addr_as(p, self.write_kind(p, n));
             let z = self.konst(TY_I8, 0);
             let len = self.konst(TY_I64, n as u64);
-            let imp = self.b.m.import("_memset");
-            self.b.op(OP_ARG, TY_PTR, 0, 0, a, 0);
-            self.b.op(OP_ARG, TY_I8, 1, 0, z, 0);
-            self.b.op(OP_ARG, TY_I64, 2, 0, len, 0);
-            self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+            self.emit_memset(a, z, len);
             return;
         }
         let mut off = 0;

@@ -339,15 +339,17 @@ impl Fx<'_, '_, '_> {
                 (root as usize..end).any(|i| body.kind[i] == k::E_BLOCK && body.flags[i] & k::F_CONST != 0)
             });
             if !dead_has_const {
-                if val {
-                    self.term_into(kids[1], dst)?;
-                    return Ok(self.finish_result(dst, &tl));
-                } else if has_else {
-                    self.term_into(kids[2], dst)?;
-                    return Ok(self.finish_result(dst, &tl));
-                } else {
-                    return Ok(V::Zst);
-                }
+                return match (val, has_else) {
+                    (true, _) => {
+                        self.term_into(kids[1], dst)?;
+                        Ok(self.finish_result(dst, &tl))
+                    }
+                    (false, true) => {
+                        self.term_into(kids[2], dst)?;
+                        Ok(self.finish_result(dst, &tl))
+                    }
+                    (false, false) => Ok(V::Zst),
+                };
             }
         }
         let end = self.b.new_block();
@@ -356,21 +358,16 @@ impl Fx<'_, '_, '_> {
             let (then, next) = (self.b.new_block(), self.b.new_block());
             self.push_scope();
             let mark = self.temps.len();
-            // A plain condition is a terminating scope: its temporaries are dropped before either branch. An `if let`'s
-            // live on past the bindings: to the end of the then-block or before the `else` in 2024, to the end of the
-            // whole `if`/`else` (the enclosing statement's) before 2024.
             let is_let = self.has_let(cond);
             if is_let {
                 self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
             }
-            // The condition is not an extending context; the branches are.
             let ext = std::mem::replace(&mut self.extending, false);
             let r = self.cond_jump(cond, then, next);
             self.extending = ext;
             self.tail_level = None;
             r?;
             let ents = self.temps[mark..].to_vec();
-            // What the lets of a chain bound before a later condition failed is dropped on the way to `else`.
             let binds = self.scopes.last().unwrap().clone();
             self.b.place(then);
             if !is_let {
@@ -380,8 +377,6 @@ impl Fx<'_, '_, '_> {
             self.term_into(blk, dst)?;
             let late = is_let && self.node_edition(n) < 2024;
             if is_let && !late {
-                // 2024: each `let` of a chain is a scope of its own: its bindings, then its scrutinee's temporaries,
-                // the last `let`'s first (creation order, newest first).
                 let s = self.scopes.last().unwrap().clone();
                 self.drop_ents(&by_seq(&s, &ents))?;
                 self.pop_scope_quiet();
@@ -399,9 +394,6 @@ impl Fx<'_, '_, '_> {
         }
         if has_else {
             self.term_into(*kids.last().unwrap(), dst)?;
-        } else if let Some(d) = dst {
-            // `if` without `else` has type `()`: nothing to store.
-            let _ = d;
         }
         self.enter(end);
         Ok(self.finish_result(dst, &tl))
@@ -602,17 +594,13 @@ impl Fx<'_, '_, '_> {
         // A value being made in the sret place when the function returns early (`return` inside the value returned:
         // `Ok(Foo { x: Bar(..), a: return Err(..) })`) is dropped before the result is stored there.
         let mut late = None;
+        let need_stage = drop
+            && !(self.temps.is_empty() && self.arg_ents.is_empty() && self.scopes.iter().all(|s| s.is_empty()));
         if let Some((v, _)) = v {
             match abi {
                 Abi::Zst => {}
                 Abi::W8 => {
-                    let need_stage = drop
-                        && !(self.temps.is_empty()
-                            && self.arg_ents.is_empty()
-                            && self.scopes.iter().all(|s| s.is_empty()));
-                    if let Some(ty) = rtl.sc
-                        && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
-                    {
+                    if let Some(ty) = rtl.sc && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR) {
                         // `OP_RETI` stencils cover `INT_TYS128` (not `TY_PTR`); `TY_I64` is identical 8-byte width.
                         let reti_ty = if ty == TY_PTR { TY_I64 } else { ty };
                         let s = match v {
@@ -642,10 +630,6 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 Abi::W16 => {
-                    let need_stage = drop
-                        && !(self.temps.is_empty()
-                            && self.arg_ents.is_empty()
-                            && self.scopes.iter().all(|s| s.is_empty()));
                     let w = self.dword(v, rtl.size)?;
                     let s = match v {
                         V::Sc(s0, TY_I128) if need_stage && w == s0 => {
@@ -750,9 +734,7 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(op, &otl))
     }
 
-    /// Zero-`bl` direct lowering for `Option<T>? -> Option<U>` and same-error `Result<T, E>? -> Result<U, E>`,
-    /// bypassing `Try::branch`, `FromResidual::from_residual`, `ControlFlow` temporaries, and `Try::Output`/`Residual`
-    /// normalization while preserving exact drop order and `m9` backtrace semantics.
+    /// Zero-`bl` direct lowering for `Option<T>? -> Option<U>` and same-error `Result<T, E>? -> Result<U, E>`.
     fn try_expr_direct_fast(&mut self, v: V, t: u32) -> R<Option<V>> {
         if self.in_coro()
             || self.cx.ceval.mode
@@ -769,110 +751,68 @@ impl Fx<'_, '_, '_> {
         if self.cx.tkind(t) != tk::ADT || self.cx.tkind(ret_t) != tk::ADT {
             return Ok(None);
         }
-        let def = self.cx.ent(t)[1];
-        if def != self.cx.ent(ret_t)[1] {
+        let (te, re) = (self.cx.ent(t), self.cx.ent(ret_t));
+        if te[1] != re[1] {
             return Ok(None);
         }
-        let path = self.cx.path_str(def);
-        if path == "core::option::Option" {
-            let lid = self.cx.ent(t)[2];
-            let ok_t = {
-                let l = self.cx.list(lid);
-                if l.len() == 1 { l[0] } else { 0 }
-            };
-            if ok_t == 0 {
-                return Ok(None);
-            }
-            let tl = self.tl(t)?;
-            let ret_tl = self.tl(ret_t)?;
-            let otl = self.tl(ok_t)?;
-            if tl.l.uninhabited
-                || ret_tl.l.uninhabited
-                || otl.l.uninhabited
-                || !matches!(&tl.l.variants, Variants::Multiple { .. })
-                || !matches!(&ret_tl.l.variants, Variants::Multiple { .. })
-            {
-                return Ok(None);
-            }
-            let cp = self.v_place(v, &tl);
-            let vi = self.variant_index(cp, t)?;
-            let one = self.konst(TY_I64, 1);
-            let (cont, brk) = (self.b.new_block(), self.b.new_block());
-            self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, one, cont);
-            self.goto(brk);
-            self.b.place(brk);
-            let rr = if ret_tl.l.size == 0 {
-                V::Zst
-            } else {
-                let rp = self.obj(ret_tl.size, ret_tl.align);
-                self.set_variant(rp, ret_t, 0)?;
-                self.load_v(rp, &ret_tl)
-            };
-            if self.inline_depth > 0 {
-                self.emit_inline_return_val(Some(rr))?;
-            } else {
-                self.emit_return(Some((rr, ret_t)))?;
-            }
-            self.b.place(cont);
-            let op = self.field_pl(cp, t, 1, 0)?;
-            return Ok(Some(self.load_v(op, &otl)));
-        }
-        if path == "core::result::Result" {
-            let lid = self.cx.ent(t)[2];
-            let (ok_t, err_t) = {
-                let l = self.cx.list(lid);
-                if l.len() == 2 { (l[0], l[1]) } else { (0, 0) }
-            };
-            let ret_lid = self.cx.ent(ret_t)[2];
-            let ret_err_t = {
-                let l = self.cx.list(ret_lid);
-                if l.len() == 2 { l[1] } else { 0 }
-            };
-            if ok_t == 0 || err_t == 0 || err_t != ret_err_t {
-                return Ok(None);
-            }
-            let tl = self.tl(t)?;
-            let ret_tl = self.tl(ret_t)?;
-            let otl = self.tl(ok_t)?;
-            let etl = self.tl(err_t)?;
-            if tl.l.uninhabited
-                || ret_tl.l.uninhabited
-                || otl.l.uninhabited
-                || etl.l.uninhabited
-                || !matches!(&tl.l.variants, Variants::Multiple { .. })
-                || !matches!(&ret_tl.l.variants, Variants::Multiple { .. })
-            {
-                return Ok(None);
-            }
-            let cp = self.v_place(v, &tl);
-            let vi = self.variant_index(cp, t)?;
-            let zero = self.konst(TY_I64, 0);
-            let (cont, brk) = (self.b.new_block(), self.b.new_block());
-            self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, zero, cont);
-            self.goto(brk);
-            self.b.place(brk);
-            let rr = if ret_tl.l.size == 0 {
-                V::Zst
-            } else {
-                let rp = self.obj(ret_tl.size, ret_tl.align);
-                if etl.size > 0 {
-                    let src_err = self.field_pl(cp, t, 1, 0)?;
-                    let dst_err = self.field_pl(rp, ret_t, 1, 0)?;
-                    self.copy(dst_err, src_err, etl.size);
+        let (ok_var, err_var, ok_t, err_t) = match self.cx.path_str(te[1]) {
+            "core::option::Option" => {
+                let l = self.cx.list(te[2]);
+                if l.len() != 1 {
+                    return Ok(None);
                 }
-                self.set_variant(rp, ret_t, 1)?;
-                self.load_v(rp, &ret_tl)
-            };
-            if self.inline_depth > 0 {
-                self.emit_inline_return_val(Some(rr))?;
-            } else {
-                self.emit_return(Some((rr, ret_t)))?;
+                (1usize, 0usize, l[0], None)
             }
-            self.b.place(cont);
-            let op = self.field_pl(cp, t, 0, 0)?;
-            return Ok(Some(self.load_v(op, &otl)));
+            "core::result::Result" => {
+                let (l, rl) = (self.cx.list(te[2]), self.cx.list(re[2]));
+                if l.len() != 2 || rl.len() != 2 || l[1] != rl[1] {
+                    return Ok(None);
+                }
+                (0usize, 1usize, l[0], Some(l[1]))
+            }
+            _ => return Ok(None),
+        };
+        let (tl, ret_tl, otl) = (self.tl(t)?, self.tl(ret_t)?, self.tl(ok_t)?);
+        let etl = match err_t {
+            Some(et) => Some(self.tl(et)?),
+            None => None,
+        };
+        if tl.l.uninhabited
+            || ret_tl.l.uninhabited
+            || otl.l.uninhabited
+            || etl.as_ref().is_some_and(|e| e.l.uninhabited)
+            || !matches!(&tl.l.variants, Variants::Multiple { .. })
+            || !matches!(&ret_tl.l.variants, Variants::Multiple { .. })
+        {
+            return Ok(None);
         }
-        Ok(None)
+        let cp = self.v_place(v, &tl);
+        let vi = self.variant_index(cp, t)?;
+        let ok_tag = self.konst(TY_I64, ok_var as u64);
+        let (cont, brk) = (self.b.new_block(), self.b.new_block());
+        self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, ok_tag, cont);
+        self.goto(brk);
+        self.b.place(brk);
+        let rr = if ret_tl.l.size == 0 {
+            V::Zst
+        } else {
+            let rp = self.obj(ret_tl.size, ret_tl.align);
+            if let Some(etl) = etl && etl.size > 0 {
+                let src_err = self.field_pl(cp, t, err_var, 0)?;
+                let dst_err = self.field_pl(rp, ret_t, err_var, 0)?;
+                self.copy(dst_err, src_err, etl.size);
+            }
+            self.set_variant(rp, ret_t, err_var)?;
+            self.load_v(rp, &ret_tl)
+        };
+        if self.inline_depth > 0 {
+            self.emit_inline_return_val(Some(rr))?;
+        } else {
+            self.emit_return(Some((rr, ret_t)))?;
+        }
+        self.b.place(cont);
+        let op = self.field_pl(cp, t, ok_var, 0)?;
+        Ok(Some(self.load_v(op, &otl)))
     }
 }
 

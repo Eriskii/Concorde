@@ -9,6 +9,26 @@
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 
+#[inline(always)]
+unsafe fn put_u32_at(a: usize, v: u32) {
+    unsafe {
+        *(a as *mut u8) = v as u8;
+        *((a + 1) as *mut u8) = (v >> 8) as u8;
+        *((a + 2) as *mut u8) = (v >> 16) as u8;
+        *((a + 3) as *mut u8) = (v >> 24) as u8;
+    }
+}
+
+#[inline(always)]
+unsafe fn get_u32_at(a: usize) -> u32 {
+    unsafe {
+        *(a as *const u8) as u32
+            | (*((a + 1) as *const u8) as u32) << 8
+            | (*((a + 2) as *const u8) as u32) << 16
+            | (*((a + 3) as *const u8) as u32) << 24
+    }
+}
+
 /// A growing message.
 pub struct W {
     p: *mut u8,
@@ -72,12 +92,7 @@ impl W {
             unsafe { *(a as *mut u32) = n };
             return;
         }
-        unsafe {
-            *(a as *mut u8) = n as u8;
-            *((a + 1) as *mut u8) = (n >> 8) as u8;
-            *((a + 2) as *mut u8) = (n >> 16) as u8;
-            *((a + 3) as *mut u8) = (n >> 24) as u8;
-        }
+        unsafe { put_u32_at(a, n) };
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -131,35 +146,18 @@ impl W {
 
     pub fn u32(&mut self, v: u32) {
         let a = self.room(4);
-        // SAFETY: `room` made the bytes.
-        unsafe {
-            *(a as *mut u8) = v as u8;
-            *((a + 1) as *mut u8) = (v >> 8) as u8;
-            *((a + 2) as *mut u8) = (v >> 16) as u8;
-            *((a + 3) as *mut u8) = (v >> 24) as u8;
-        }
+        // SAFETY: `room` made 4 bytes.
+        unsafe { put_u32_at(a, v) };
     }
 
     pub fn u32x4(&mut self, v0: u32, v1: u32, v2: u32, v3: u32) {
         let a = self.room(16);
         // SAFETY: `room` made 16 bytes.
         unsafe {
-            *(a as *mut u8) = v0 as u8;
-            *((a + 1) as *mut u8) = (v0 >> 8) as u8;
-            *((a + 2) as *mut u8) = (v0 >> 16) as u8;
-            *((a + 3) as *mut u8) = (v0 >> 24) as u8;
-            *((a + 4) as *mut u8) = v1 as u8;
-            *((a + 5) as *mut u8) = (v1 >> 8) as u8;
-            *((a + 6) as *mut u8) = (v1 >> 16) as u8;
-            *((a + 7) as *mut u8) = (v1 >> 24) as u8;
-            *((a + 8) as *mut u8) = v2 as u8;
-            *((a + 9) as *mut u8) = (v2 >> 8) as u8;
-            *((a + 10) as *mut u8) = (v2 >> 16) as u8;
-            *((a + 11) as *mut u8) = (v2 >> 24) as u8;
-            *((a + 12) as *mut u8) = v3 as u8;
-            *((a + 13) as *mut u8) = (v3 >> 8) as u8;
-            *((a + 14) as *mut u8) = (v3 >> 16) as u8;
-            *((a + 15) as *mut u8) = (v3 >> 24) as u8;
+            put_u32_at(a, v0);
+            put_u32_at(a + 4, v1);
+            put_u32_at(a + 8, v2);
+            put_u32_at(a + 12, v3);
         }
     }
 
@@ -168,14 +166,8 @@ impl W {
         let v = v as u64;
         // SAFETY: `room` made 8 bytes.
         unsafe {
-            *(a as *mut u8) = v as u8;
-            *((a + 1) as *mut u8) = (v >> 8) as u8;
-            *((a + 2) as *mut u8) = (v >> 16) as u8;
-            *((a + 3) as *mut u8) = (v >> 24) as u8;
-            *((a + 4) as *mut u8) = (v >> 32) as u8;
-            *((a + 5) as *mut u8) = (v >> 40) as u8;
-            *((a + 6) as *mut u8) = (v >> 48) as u8;
-            *((a + 7) as *mut u8) = (v >> 56) as u8;
+            put_u32_at(a, v as u32);
+            put_u32_at(a + 4, (v >> 32) as u32);
         }
     }
 
@@ -215,10 +207,7 @@ impl W {
             *(a as *mut u8) = 1;
             *((a + 1) as *mut u8) = ch;
             *((a + 2) as *mut u8) = joint as u8;
-            *((a + 3) as *mut u8) = span_h as u8;
-            *((a + 4) as *mut u8) = (span_h >> 8) as u8;
-            *((a + 5) as *mut u8) = (span_h >> 16) as u8;
-            *((a + 6) as *mut u8) = (span_h >> 24) as u8;
+            put_u32_at(a + 3, span_h);
         }
     }
 
@@ -230,22 +219,10 @@ impl W {
             *(a as *mut u8) = 0;
             *((a + 1) as *mut u8) = delim;
             *((a + 2) as *mut u8) = 0;
-            *((a + 3) as *mut u8) = stream_h as u8;
-            *((a + 4) as *mut u8) = (stream_h >> 8) as u8;
-            *((a + 5) as *mut u8) = (stream_h >> 16) as u8;
-            *((a + 6) as *mut u8) = (stream_h >> 24) as u8;
-            *((a + 7) as *mut u8) = open as u8;
-            *((a + 8) as *mut u8) = (open >> 8) as u8;
-            *((a + 9) as *mut u8) = (open >> 16) as u8;
-            *((a + 10) as *mut u8) = (open >> 24) as u8;
-            *((a + 11) as *mut u8) = close as u8;
-            *((a + 12) as *mut u8) = (close >> 8) as u8;
-            *((a + 13) as *mut u8) = (close >> 16) as u8;
-            *((a + 14) as *mut u8) = (close >> 24) as u8;
-            *((a + 15) as *mut u8) = entire as u8;
-            *((a + 16) as *mut u8) = (entire >> 8) as u8;
-            *((a + 17) as *mut u8) = (entire >> 16) as u8;
-            *((a + 18) as *mut u8) = (entire >> 24) as u8;
+            put_u32_at(a + 3, stream_h);
+            put_u32_at(a + 7, open);
+            put_u32_at(a + 11, close);
+            put_u32_at(a + 15, entire);
         }
     }
 }
@@ -308,53 +285,20 @@ impl<'a> R<'a> {
 
     pub fn u32(&mut self) -> u32 {
         let a = self.take(4);
-        // SAFETY: as `u8`.
-        unsafe {
-            *(a as *const u8) as u32
-                | (*((a + 1) as *const u8) as u32) << 8
-                | (*((a + 2) as *const u8) as u32) << 16
-                | (*((a + 3) as *const u8) as u32) << 24
-        }
+        // SAFETY: `take` checked 4 bytes are in the message.
+        unsafe { get_u32_at(a) }
     }
 
     pub fn u32x4(&mut self) -> [u32; 4] {
         let a = self.take(16);
         // SAFETY: `take` checked 16 bytes are in the message.
-        unsafe {
-            let v0 = *(a as *const u8) as u32
-                | (*((a + 1) as *const u8) as u32) << 8
-                | (*((a + 2) as *const u8) as u32) << 16
-                | (*((a + 3) as *const u8) as u32) << 24;
-            let v1 = *((a + 4) as *const u8) as u32
-                | (*((a + 5) as *const u8) as u32) << 8
-                | (*((a + 6) as *const u8) as u32) << 16
-                | (*((a + 7) as *const u8) as u32) << 24;
-            let v2 = *((a + 8) as *const u8) as u32
-                | (*((a + 9) as *const u8) as u32) << 8
-                | (*((a + 10) as *const u8) as u32) << 16
-                | (*((a + 11) as *const u8) as u32) << 24;
-            let v3 = *((a + 12) as *const u8) as u32
-                | (*((a + 13) as *const u8) as u32) << 8
-                | (*((a + 14) as *const u8) as u32) << 16
-                | (*((a + 15) as *const u8) as u32) << 24;
-            [v0, v1, v2, v3]
-        }
+        unsafe { [get_u32_at(a), get_u32_at(a + 4), get_u32_at(a + 8), get_u32_at(a + 12)] }
     }
 
     pub fn usize(&mut self) -> usize {
         let a = self.take(8);
         // SAFETY: `take` checked 8 bytes are in the message.
-        unsafe {
-            let lo = *(a as *const u8) as u64
-                | (*((a + 1) as *const u8) as u64) << 8
-                | (*((a + 2) as *const u8) as u64) << 16
-                | (*((a + 3) as *const u8) as u64) << 24;
-            let hi = *((a + 4) as *const u8) as u64
-                | (*((a + 5) as *const u8) as u64) << 8
-                | (*((a + 6) as *const u8) as u64) << 16
-                | (*((a + 7) as *const u8) as u64) << 24;
-            (lo | hi << 32) as usize
-        }
+        unsafe { (get_u32_at(a) as u64 | (get_u32_at(a + 4) as u64) << 32) as usize }
     }
 
     /// Bytes as a string's are encoded: their length, then themselves.

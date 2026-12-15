@@ -103,6 +103,14 @@ impl Fx<'_, '_, '_> {
         self.call_def(e[1], fargs, cv, ret)
     }
 
+    fn store_pair(&mut self, rtl: &crate::ty::TL, ty0: u8, v0: concorde_codegen::ir::Slot, ty1: u8, v1: concorde_codegen::ir::Slot) -> R<Pl> {
+        let out = self.obj(rtl.size, rtl.align);
+        let (o0, o1) = (self.field_off(rtl, 0, 0)?, self.field_off(rtl, 0, 1)?);
+        self.st(out.at(o0), ty0, v0);
+        self.st(out.at(o1), ty1, v1);
+        Ok(out)
+    }
+
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
         if self.cx.ceval.mode
             && let Some(v) = self.ceval_intrinsic(name, &vals, ret)?
@@ -296,72 +304,50 @@ impl Fx<'_, '_, '_> {
                 };
                 let p = self.b.pair_slot(ty);
                 self.b.bin(code, ty, p, a, b);
-                let out = self.obj(rtl.size, rtl.align);
                 let v = self.ld(Pl { b: Base::Fr(p), off: 0, meta: None }, ty);
                 let f = self.ld(Pl { b: Base::Fr(p), off: crate::place::tsize(ty), meta: None }, TY_I8);
-                let off1 = self.field_off(&rtl, 0, 1)?;
-                let off0 = self.field_off(&rtl, 0, 0)?;
-                self.st(out.at(off0), ty, v);
-                self.st(out.at(off1), TY_I8, f);
-                Ok(V::Mem(out))
+                Ok(V::Mem(self.store_pair(&rtl, ty, v, TY_I8, f)?))
             }
-            // `copy_nonoverlapping(src, dst, n)` and `copy` (may overlap); the volatile pair takes `(dst, src, n)`.
             "copy_nonoverlapping" | "copy" | "volatile_copy_memory" | "volatile_copy_nonoverlapping_memory" => {
                 let tl = self.tl(targs[0])?;
                 let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let (s, d) = if name.starts_with("volatile") { (b, a) } else { (a, b) };
                 let sz = self.konst(TY_I64, tl.size as u64);
                 let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
-                let overlap = matches!(name, "copy" | "volatile_copy_memory");
-                let imp = self.b.m.import(if overlap { "_memmove" } else { "_memcpy" });
-                self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
-                self.b.op(OP_ARG, TY_PTR, 1, 0, s, 0);
-                self.b.op(OP_ARG, TY_I64, 2, 0, bytes, 0);
-                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                let imp = self.b.m.import(if matches!(name, "copy" | "volatile_copy_memory") { "_memmove" } else { "_memcpy" });
+                self.b.call_ext(imp, &[(TY_PTR, d), (TY_PTR, s), (TY_I64, bytes)], None);
                 Ok(V::Zst)
             }
-            // `memcmp`'s sign: negative, zero or positive.
             "compare_bytes" => {
                 let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let imp = self.b.m.import("_memcmp");
-                let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
-                Ok(V::Sc(r, TY_I32))
+                Ok(V::Sc(self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap(), TY_I32))
             }
-            // `raw_eq::<T>(a, b)`: the bytes of two values compared (`[u8; N] == [u8; N]`).
             "raw_eq" => {
                 let tl = self.tl(targs[0])?;
                 if tl.size == 0 {
                     return Ok(V::Sc(self.konst(TY_I8, 1), TY_I8));
                 }
-                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
-                let n = self.konst(TY_I64, tl.size as u64);
+                let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, self.konst(TY_I64, tl.size as u64));
                 let imp = self.b.m.import("_memcmp");
                 let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
                 let z = self.konst(TY_I32, 0);
-                let d = self.tmp(TY_I8);
-                self.b.bin(OP_ICMP_EQ, TY_I32, d, r, z);
-                Ok(V::Sc(d, TY_I8))
+                Ok(V::Sc(self.b.cmp_new(OP_ICMP_EQ, TY_I32, r, z), TY_I8))
             }
             "write_bytes" | "volatile_set_memory" => {
                 let tl = self.tl(targs[0])?;
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let sz = self.konst(TY_I64, tl.size as u64);
                 let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
-                let imp = self.b.m.import("_memset");
-                self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
-                self.b.op(OP_ARG, TY_I8, 1, 0, v, 0);
-                self.b.op(OP_ARG, TY_I64, 2, 0, bytes, 0);
-                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                self.emit_memset(d, v, bytes);
                 Ok(V::Zst)
             }
             "offset" | "arith_offset" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("offset of a non-pointer")?;
                 let tl = self.tl(pt)?;
                 let (p, n) = (sc(self, 0)?, sc(self, 1)?);
-                let n64 = {
-                    let (ty, signed) = self.cx.tint(vals[1].1).ok_or("offset count")?;
-                    self.int_conv(n, ty, TY_I64, signed)
-                };
+                let (ty, signed) = self.cx.tint(vals[1].1).ok_or("offset count")?;
+                let n64 = self.int_conv(n, ty, TY_I64, signed);
                 Ok(V::Sc(self.scaled_ptr(p, n64, tl.size), TY_PTR))
             }
             "drop_in_place" => {
@@ -372,33 +358,27 @@ impl Fx<'_, '_, '_> {
             }
             "discriminant_value" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("discriminant_value")?;
-                // Only an enum and a coroutine (its state) have one: any other type's discriminant is 0 (rustc;
-                // `mem::discriminant(&1)`).
                 let is_enum = (self.cx.tkind(pt) == tk::ADT
                     && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM)
                     || self.cx.tcx().coro_of(pt).is_some();
+                let (ty, _) = self.cx.tint(ret).ok_or("discriminant type")?;
                 if !is_enum {
-                    let (ty, _) = self.cx.tint(ret).ok_or("discriminant type")?;
                     return Ok(V::Sc(self.konst(ty, 0), ty));
                 }
-                let d = sc(self, 0)?;
-                let (s, sty) = self.discr_value(Pl { b: Base::Ptr(d), off: 0, meta: None }, pt)?;
-                let (ty, _) = self.cx.tint(ret).ok_or("discriminant type")?;
+                let p = Pl::ptr(sc(self, 0)?);
+                let (s, sty) = self.discr_value(p, pt)?;
                 Ok(V::Sc(self.int_conv(s, sty, ty, false), ty))
             }
-            // A vtable's words 1 and 2 (after the drop glue): the size and the alignment of the type behind it.
             "vtable_size" | "vtable_align" => {
-                let p = sc(self, 0)?;
-                let off = if name == "vtable_size" { 8 } else { 16 };
-                Ok(V::Sc(self.ld(Pl { b: Base::Ptr(p), off, meta: None }, TY_I64), TY_I64))
+                let p = Pl::ptr(sc(self, 0)?).at(if name == "vtable_size" { 8 } else { 16 });
+                Ok(V::Sc(self.ld(p, TY_I64), TY_I64))
             }
             "ptr_metadata" => {
                 if rtl.size == 0 {
                     return Ok(V::Zst);
                 }
                 let (_, m) = self.ptr_parts(vals[0].0, vals[0].1)?;
-                let m = m.ok_or("metadata of a thin pointer")?;
-                Ok(V::Sc(m, TY_I64))
+                Ok(V::Sc(m.ok_or("metadata of a thin pointer")?, TY_I64))
             }
             "aggregate_raw_ptr" => {
                 let d = sc(self, 0)?;
@@ -410,43 +390,37 @@ impl Fx<'_, '_, '_> {
                     }
                 }
             }
-            // `VaList::next_arg`: the argument at the list's pointer (16-aligned for a 16-byte one), which then moves
-            // past it (8 bytes per argument, 16 for those: Apple arm64's variadic arguments, `Fx::variadic_args`).
             "va_arg" => {
-                let ap = sc(self, 0)?;
-                let lp = Pl { b: Base::Ptr(ap), off: 0, meta: None };
+                let lp = Pl::ptr(sc(self, 0)?);
                 let cur = self.ld(lp, TY_PTR);
                 let tl = self.tl(ret)?;
                 let step = if tl.size > 8 { 16 } else { 8 };
                 let cur = if step == 16 {
                     let t = self.tmp(TY_PTR);
-                    self.b.op(OP_ADDI, TY_I64, 0, t, cur, 15);
+                    self.b.imm(OP_ADDI, TY_I64, t, cur, 15);
                     let m = self.konst(TY_I64, !15u64);
-                    let r = self.tmp(TY_PTR);
-                    self.b.op(OP_AND, TY_I64, 0, r, t, m);
-                    r
+                    self.b.bin_new(OP_AND, TY_I64, t, m)
                 } else {
                     cur
                 };
-                let v = self.load_v(Pl { b: Base::Ptr(cur), off: 0, meta: None }, &tl);
+                let v = self.load_v(Pl::ptr(cur), &tl);
                 let next = self.tmp(TY_PTR);
-                self.b.op(OP_ADDI, TY_I64, 0, next, cur, step);
+                self.b.imm(OP_ADDI, TY_I64, next, cur, step);
                 self.st(lp, TY_PTR, next);
                 Ok(v)
             }
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
-                let p = sc(self, 0)?;
+                let src = Pl::ptr(sc(self, 0)?);
                 let tl = self.tl(ret)?;
-                let src = Pl { b: Base::Ptr(p), off: 0, meta: None };
                 let dst = self.obj(tl.size, tl.align);
                 self.copy(dst, src, tl.size);
                 Ok(self.load_v(dst, &tl))
             }
             "write_via_move" | "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
-                let p = sc(self, 0)?;
+                let dst = Pl::ptr(sc(self, 0)?);
                 let (v, t) = vals[1];
                 let tl = self.tl(t)?;
-                self.store_v(Pl { b: Base::Ptr(p), off: 0, meta: None }, v, &tl);
+                self.store_v(dst, v, &tl);
                 Ok(V::Zst)
             }
             "size_of_val" | "min_align_of_val" | "align_of_val" => {
@@ -461,7 +435,6 @@ impl Fx<'_, '_, '_> {
                 let (sz, al) = self.size_align_of_val(t, m)?;
                 Ok(V::Sc(if name == "size_of_val" { sz } else { al }, TY_I64))
             }
-            // `ptr & mask`, keeping the pointer's metadata.
             "ptr_mask" => {
                 let (v, t) = vals[0];
                 let (d, m) = self.ptr_parts(v, t)?;
@@ -491,8 +464,7 @@ impl Fx<'_, '_, '_> {
             "typed_swap_nonoverlapping" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("swap pointer")?;
                 let tl = self.tl(pt)?;
-                let (x, y) = (sc(self, 0)?, sc(self, 1)?);
-                let (xp, yp) = (Pl { b: Base::Ptr(x), off: 0, meta: None }, Pl { b: Base::Ptr(y), off: 0, meta: None });
+                let (xp, yp) = (Pl::ptr(sc(self, 0)?), Pl::ptr(sc(self, 1)?));
                 let tmp = self.obj(tl.size, tl.align);
                 self.copy(tmp, xp, tl.size);
                 self.copy(xp, yp, tl.size);
@@ -503,42 +475,32 @@ impl Fx<'_, '_, '_> {
             // `a * b + c + d` at twice the width: `(low as unsigned, high)`.
             "carrying_mul_add" => {
                 let (ty, signed) = self.cx.tint(vals[0].1).ok_or("carrying_mul_add of a non-integer")?;
-                if ty == TY_I128 {
+                let (lo, hi) = if ty == TY_I128 {
                     if signed {
                         return Err("i128 carrying_mul_add is not supported yet".into());
                     }
                     let (a, b, c, d) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?, sc(self, 3)?);
-                    let (lo, hi) = self.carrying_mul_add128(a, b, c, d);
-                    let out = self.obj(rtl.size, rtl.align);
-                    let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
-                    self.st(out.at(o0), ty, lo);
-                    self.st(out.at(o1), ty, hi);
-                    return Ok(self.load_v(out, &rtl));
-                }
-                let wide = if ty == TY_I64 { TY_I128 } else { TY_I64 };
-                let mut acc = None;
-                let xs: Vec<_> = (0..4).map(|i| sc(self, i)).collect::<R<Vec<_>>>()?;
-                let w: Vec<_> = xs.iter().map(|&x| self.int_conv(x, ty, wide, signed)).collect();
-                let p = self.b.bin_new(OP_MUL, wide, w[0], w[1]);
-                for &x in &w[2..] {
-                    let base = acc.unwrap_or(p);
-                    acc = Some(self.b.bin_new(OP_ADD, wide, base, x));
-                }
-                let r = acc.unwrap_or(p);
-                let lo = self.int_conv(r, wide, ty, false);
-                let hi = if wide == TY_I128 {
-                    let h = self.tmp(TY_I64);
-                    self.b.copy(TY_I64, h, r + 8);
-                    h
+                    self.carrying_mul_add128(a, b, c, d)
                 } else {
-                    let sh = self.konst(TY_I64, crate::expr_ops::bits(ty) as u64);
-                    let h = self.b.bin_new(if signed { OP_ASHR } else { OP_LSHR }, TY_I64, r, sh);
-                    self.int_conv(h, TY_I64, ty, false)
+                    let wide = if ty == TY_I64 { TY_I128 } else { TY_I64 };
+                    let xs: Vec<_> = (0..4).map(|i| sc(self, i)).collect::<R<Vec<_>>>()?;
+                    let w: Vec<_> = xs.iter().map(|&x| self.int_conv(x, ty, wide, signed)).collect();
+                    let p = self.b.bin_new(OP_MUL, wide, w[0], w[1]);
+                    let s1 = self.b.bin_new(OP_ADD, wide, p, w[2]);
+                    let r = self.b.bin_new(OP_ADD, wide, s1, w[3]);
+                    let lo = self.int_conv(r, wide, ty, false);
+                    let hi = if wide == TY_I128 {
+                        let h = self.tmp(TY_I64);
+                        self.b.copy(TY_I64, h, r + 8);
+                        h
+                    } else {
+                        let sh = self.konst(TY_I64, crate::expr_ops::bits(ty) as u64);
+                        let h = self.b.bin_new(if signed { OP_ASHR } else { OP_LSHR }, TY_I64, r, sh);
+                        self.int_conv(h, TY_I64, ty, false)
+                    };
+                    (lo, hi)
                 };
-                let out = self.obj(rtl.size, rtl.align);
-                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
-                self.st(out.at(o0), ty, lo);
-                self.st(out.at(o1), ty, hi);
+                let out = self.store_pair(&rtl, ty, lo, ty, hi)?;
                 Ok(self.load_v(out, &rtl))
             }
             // `slice_get_unchecked::<ItemPtr, SlicePtr, T>(slice, i)`: the address of element `i`.
@@ -707,10 +669,7 @@ impl Fx<'_, '_, '_> {
                 let ((p, _), (old, ty), (new, _)) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let (res, ok) = self.b.atomic_cas(ty, ord, p, old, new);
                 let rtl = self.tl(ret)?;
-                let out = self.obj(rtl.size, rtl.align);
-                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
-                self.st(out.at(o0), ty, res);
-                self.st(out.at(o1), TY_I8, ok);
+                let out = self.store_pair(&rtl, ty, res, TY_I8, ok)?;
                 Ok(self.load_v(out, &rtl))
             }
             _ => Err(format!("intrinsic `atomic_{op}` is not supported yet")),

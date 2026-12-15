@@ -529,6 +529,13 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
     let mnem = mnem_raw.to_ascii_lowercase();
     let ops: Vec<&str> = if rest.is_empty() { vec![] } else { rest.split(',').map(str::trim).collect() };
 
+    let need = |n: usize| -> Result<(), String> {
+        (ops.len() == n).then_some(()).ok_or_else(|| format!("expected {n} operands in `{line}`"))
+    };
+    let fp = |i: usize| parse_fp_reg(ops[i]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[i]));
+    let vec_r = |i: usize| parse_vec_reg(ops[i]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[i]));
+    let gp = |i: usize| parse_gp_reg(ops[i]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[i]));
+
     match mnem.as_str() {
         ".inst" | ".word" => {
             if ops.len() != 1 {
@@ -554,23 +561,15 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             if ops.len() != 1 {
                 return Err(format!("expected barrier option in `{line}`"));
             }
-            let crm: u32 = match ops[0].to_ascii_lowercase().as_str() {
-                "oshld" => 0b0001,
-                "oshst" => 0b0010,
-                "osh" => 0b0011,
-                "nshld" => 0b0101,
-                "nshst" => 0b0110,
-                "nsh" => 0b0111,
-                "ishld" => 0b1001,
-                "ishst" => 0b1010,
-                "ish" => 0b1011,
-                "ld" => 0b1101,
-                "st" => 0b1110,
-                "sy" => 0b1111,
-                _ => return Err(format!("unsupported AArch64 barrier option `{}` in `{line}`", ops[0])),
-            };
-            let base = if mnem == "dmb" { 0xD503_30BF } else { 0xD503_309F };
-            Ok(base | (crm << 8))
+            const BARRIERS: [(&str, u32); 12] = [
+                ("oshld", 1), ("oshst", 2), ("osh", 3), ("nshld", 5), ("nshst", 6), ("nsh", 7),
+                ("ishld", 9), ("ishst", 10), ("ish", 11), ("ld", 13), ("st", 14), ("sy", 15),
+            ];
+            let crm = BARRIERS
+                .iter()
+                .find_map(|&(k, v)| ops[0].eq_ignore_ascii_case(k).then_some(v))
+                .ok_or_else(|| format!("unsupported AArch64 barrier option `{}` in `{line}`", ops[0]))?;
+            Ok((if mnem == "dmb" { 0xD503_30BF } else { 0xD503_309F }) | (crm << 8))
         }
         "brk" => {
             if ops.len() != 1 {
@@ -583,23 +582,16 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(0xD420_0000 | (imm << 5))
         }
         "fcvt" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
-            let (dp, rd) = parse_fp_reg(ops[0]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[0]))?;
-            let (sp, rn) = parse_fp_reg(ops[1]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[1]))?;
+            need(2)?;
+            let ((dp, rd), (sp, rn)) = (fp(0)?, fp(1)?);
             if dp == sp {
                 return Err(format!("fcvt source and destination precisions must differ in `{line}`"));
             }
             Ok(0x1E22_4000 | (fp_type(sp) << 22) | (fp_type(dp) << 15) | (rn << 5) | rd)
         }
         "fmul" | "fdiv" | "fadd" | "fsub" => {
-            if ops.len() != 3 {
-                return Err(format!("expected 3 operands in `{line}`"));
-            }
-            let (dp, rd) = parse_fp_reg(ops[0]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[0]))?;
-            let (np, rn) = parse_fp_reg(ops[1]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[1]))?;
-            let (mp, rm) = parse_fp_reg(ops[2]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[2]))?;
+            need(3)?;
+            let ((dp, rd), (np, rn), (mp, rm)) = (fp(0)?, fp(1)?, fp(2)?);
             if dp != np || dp != mp {
                 return Err(format!("mismatched fp register precisions in `{line}`"));
             }
@@ -612,13 +604,8 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(base | (fp_type(dp) << 22) | (rm << 16) | (rn << 5) | rd)
         }
         "fmadd" | "fmsub" | "fnmadd" | "fnmsub" => {
-            if ops.len() != 4 {
-                return Err(format!("expected 4 operands in `{line}`"));
-            }
-            let (dp, rd) = parse_fp_reg(ops[0]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[0]))?;
-            let (np, rn) = parse_fp_reg(ops[1]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[1]))?;
-            let (mp, rm) = parse_fp_reg(ops[2]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[2]))?;
-            let (ap, ra) = parse_fp_reg(ops[3]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[3]))?;
+            need(4)?;
+            let ((dp, rd), (np, rn), (mp, rm), (ap, ra)) = (fp(0)?, fp(1)?, fp(2)?, fp(3)?);
             if dp != np || dp != mp || dp != ap {
                 return Err(format!("mismatched fp register precisions in `{line}`"));
             }
@@ -631,11 +618,8 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(base | (fp_type(dp) << 22) | (rm << 16) | (ra << 10) | (rn << 5) | rd)
         }
         "fsqrt" | "frintn" | "frintp" | "frintm" | "frintz" | "frinta" | "frintx" | "frinti" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
-            let (dp, rd) = parse_fp_reg(ops[0]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[0]))?;
-            let (np, rn) = parse_fp_reg(ops[1]).ok_or_else(|| format!("invalid fp reg `{}` in `{line}`", ops[1]))?;
+            need(2)?;
+            let ((dp, rd), (np, rn)) = (fp(0)?, fp(1)?);
             if dp != np {
                 return Err(format!("mismatched fp register precisions in `{line}`"));
             }
@@ -652,11 +636,8 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(base | (fp_type(dp) << 22) | (rn << 5) | rd)
         }
         "fcvtl" | "fcvtl2" | "fcvtn" | "fcvtn2" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
-            let (rd, da) = parse_vec_reg(ops[0]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[0]))?;
-            let (rn, na) = parse_vec_reg(ops[1]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[1]))?;
+            need(2)?;
+            let ((rd, da), (rn, na)) = (vec_r(0)?, vec_r(1)?);
             let base: u32 = match (mnem.as_str(), da, na) {
                 ("fcvtl", "4s", "4h") => 0x0E21_7800,
                 ("fcvtl", "2d", "2s") => 0x0E61_7800,
@@ -671,12 +652,8 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(base | (rn << 5) | rd)
         }
         "cmeq" | "and" => {
-            if ops.len() != 3 {
-                return Err(format!("expected 3 operands in `{line}`"));
-            }
-            let (rd, da) = parse_vec_reg(ops[0]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[0]))?;
-            let (rn, na) = parse_vec_reg(ops[1]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[1]))?;
-            let (rm, ma) = parse_vec_reg(ops[2]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[2]))?;
+            need(3)?;
+            let ((rd, da), (rn, na), (rm, ma)) = (vec_r(0)?, vec_r(1)?, vec_r(2)?);
             if da != na || da != ma {
                 return Err(format!("mismatched vector arrangements in `{line}`"));
             }
@@ -690,11 +667,8 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(base | (rm << 16) | (rn << 5) | rd)
         }
         "shrn" => {
-            if ops.len() != 3 {
-                return Err(format!("expected 3 operands in `{line}`"));
-            }
-            let (rd, da) = parse_vec_reg(ops[0]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[0]))?;
-            let (rn, na) = parse_vec_reg(ops[1]).ok_or_else(|| format!("invalid vector reg `{}` in `{line}`", ops[1]))?;
+            need(3)?;
+            let ((rd, da), (rn, na)) = (vec_r(0)?, vec_r(1)?);
             let shift = parse_imm_u32(ops[2]).ok_or_else(|| format!("invalid shift immediate in `{line}`"))?;
             let esize: u32 = match (da, na) {
                 ("8b", "8h") => 8,
@@ -705,104 +679,72 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             if shift == 0 || shift > esize {
                 return Err(format!("shrn shift out of range in `{line}`"));
             }
-            let imm = (esize << 1) - shift;
-            Ok(0x0F00_8400 | (imm << 16) | (rn << 5) | rd)
+            Ok(0x0F00_8400 | (((esize << 1) - shift) << 16) | (rn << 5) | rd)
         }
         "mov" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
-            let (is64_d, rd) = parse_gp_reg(ops[0]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[0]))?;
-            let (is64_m, rm) = parse_gp_reg(ops[1]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[1]))?;
+            need(2)?;
+            let ((is64_d, rd), (is64_m, rm)) = (gp(0)?, gp(1)?);
             if is64_d != is64_m {
                 return Err(format!("mismatched register widths in `{line}`"));
             }
-            let base = if is64_d { 0xAA00_03E0 } else { 0x2A00_03E0 };
-            Ok(base | (rm << 16) | rd)
+            Ok((if is64_d { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (rm << 16) | rd)
         }
         "fmov" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
+            need(2)?;
             if let (Some((dp, rd)), Some((sp, rn))) = (parse_fp_reg(ops[0]), parse_fp_reg(ops[1])) {
                 if dp != sp {
                     return Err(format!("mismatched fp widths in `{line}`"));
                 }
                 return Ok(0x1E20_4000 | (fp_type(dp) << 22) | (rn << 5) | rd);
             }
-            if let (Some((dp, rd)), Some((is64, rn))) = (parse_fp_reg(ops[0]), parse_gp_reg(ops[1])) {
-                let base = match (dp, is64) {
-                    ('s', false) => 0x1E27_0000,
-                    ('d', true) => 0x9E67_0000,
-                    ('h', false) => 0x1EE7_0000,
-                    _ => return Err(format!("unsupported fmov register pair in `{line}`")),
-                };
-                return Ok(base | (rn << 5) | rd);
-            }
-            if let (Some((is64, rd)), Some((sp, rn))) = (parse_gp_reg(ops[0]), parse_fp_reg(ops[1])) {
-                let base = match (sp, is64) {
-                    ('s', false) => 0x1E26_0000,
-                    ('d', true) => 0x9E66_0000,
-                    ('h', false) => 0x1EE6_0000,
-                    _ => return Err(format!("unsupported fmov register pair in `{line}`")),
-                };
-                return Ok(base | (rn << 5) | rd);
-            }
-            Err(format!("unsupported fmov operands in `{line}`"))
+            let xfer = match (parse_fp_reg(ops[0]), parse_gp_reg(ops[1]), parse_gp_reg(ops[0]), parse_fp_reg(ops[1])) {
+                (Some((p, rd)), Some((is64, rn)), _, _) => Some((p, is64, 0x0001_0000u32, rn, rd)),
+                (_, _, Some((is64, rd)), Some((p, rn))) => Some((p, is64, 0u32, rn, rd)),
+                _ => None,
+            };
+            let Some((p, is64, dir_bit, rn, rd)) = xfer else {
+                return Err(format!("unsupported fmov operands in `{line}`"));
+            };
+            let base = match (p, is64) {
+                ('s', false) => 0x1E26_0000,
+                ('d', true) => 0x9E66_0000,
+                ('h', false) => 0x1EE6_0000,
+                _ => return Err(format!("unsupported fmov register pair in `{line}`")),
+            };
+            Ok(base | dir_bit | (rn << 5) | rd)
         }
         "add" | "sub" => {
-            if ops.len() != 3 {
-                return Err(format!("expected 3 operands in `{line}`"));
-            }
-            let (is64_d, rd) = parse_gp_reg(ops[0]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[0]))?;
-            let (is64_n, rn) = parse_gp_reg(ops[1]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[1]))?;
+            need(3)?;
+            let ((is64_d, rd), (is64_n, rn)) = (gp(0)?, gp(1)?);
             if is64_d != is64_n {
                 return Err(format!("mismatched register widths in `{line}`"));
             }
+            let hi_bits = (if is64_d { 0x8000_0000 } else { 0 }) | (if mnem == "sub" { 0x4000_0000 } else { 0 });
             if let Some((is64_m, rm)) = parse_gp_reg(ops[2]) {
                 if is64_m != is64_d {
                     return Err(format!("mismatched register widths in `{line}`"));
                 }
-                let base = match (mnem.as_str(), is64_d) {
-                    ("add", true) => 0x8B00_0000,
-                    ("add", false) => 0x0B00_0000,
-                    ("sub", true) => 0xCB00_0000,
-                    _ => 0x4B00_0000,
-                };
-                return Ok(base | (rm << 16) | (rn << 5) | rd);
+                return Ok(0x0B00_0000 | hi_bits | (rm << 16) | (rn << 5) | rd);
             }
             if let Some(imm) = parse_imm_u32(ops[2]) {
                 if imm >= (1 << 12) {
                     return Err(format!("immediate out of 12-bit range in `{line}`"));
                 }
-                let base = match (mnem.as_str(), is64_d) {
-                    ("add", true) => 0x9100_0000,
-                    ("add", false) => 0x1100_0000,
-                    ("sub", true) => 0xD100_0000,
-                    _ => 0x5100_0000,
-                };
-                return Ok(base | (imm << 10) | (rn << 5) | rd);
+                return Ok(0x1100_0000 | hi_bits | (imm << 10) | (rn << 5) | rd);
             }
             Err(format!("invalid third operand `{}` in `{line}`", ops[2]))
         }
         "mul" => {
-            if ops.len() != 3 {
-                return Err(format!("expected 3 operands in `{line}`"));
-            }
-            let (is64_d, rd) = parse_gp_reg(ops[0]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[0]))?;
-            let (is64_n, rn) = parse_gp_reg(ops[1]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[1]))?;
-            let (is64_m, rm) = parse_gp_reg(ops[2]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[2]))?;
+            need(3)?;
+            let ((is64_d, rd), (is64_n, rn), (is64_m, rm)) = (gp(0)?, gp(1)?, gp(2)?);
             if is64_d != is64_n || is64_d != is64_m {
                 return Err(format!("mismatched register widths in `{line}`"));
             }
-            let base = if is64_d { 0x9B00_7C00 } else { 0x1B00_7C00 };
-            Ok(base | (rm << 16) | (rn << 5) | rd)
+            Ok((if is64_d { 0x9B00_7C00 } else { 0x1B00_7C00 }) | (rm << 16) | (rn << 5) | rd)
         }
         "mrs" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
-            let (is64, rd) = parse_gp_reg(ops[0]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[0]))?;
+            need(2)?;
+            let (is64, rd) = gp(0)?;
             if !is64 {
                 return Err(format!("mrs destination must be 64-bit x-register in `{line}`"));
             }
@@ -819,9 +761,7 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             Ok(base | rd)
         }
         "msr" => {
-            if ops.len() != 2 {
-                return Err(format!("expected 2 operands in `{line}`"));
-            }
+            need(2)?;
             let sysreg = ops[0].to_ascii_lowercase();
             if sysreg == "dit"
                 && let Some(imm) = parse_imm_u32(ops[1])
@@ -831,7 +771,7 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
                 }
                 return Ok(0xD503_405F | (imm << 8));
             }
-            let (is64, rn) = parse_gp_reg(ops[1]).ok_or_else(|| format!("invalid gp reg `{}` in `{line}`", ops[1]))?;
+            let (is64, rn) = gp(1)?;
             if !is64 {
                 return Err(format!("msr source must be 64-bit x-register in `{line}`"));
             }
@@ -858,23 +798,12 @@ fn fp_type(prec: char) -> u32 {
 
 fn parse_gp_reg(s: &str) -> Option<(bool, u32)> {
     let s = s.trim();
-    if s.eq_ignore_ascii_case("xzr") {
-        return Some((true, 31));
+    for (name, res) in [("xzr", (true, 31)), ("wzr", (false, 31)), ("fp", (true, 29)), ("lr", (true, 30))] {
+        if s.eq_ignore_ascii_case(name) {
+            return Some(res);
+        }
     }
-    if s.eq_ignore_ascii_case("wzr") {
-        return Some((false, 31));
-    }
-    if s.eq_ignore_ascii_case("fp") {
-        return Some((true, 29));
-    }
-    if s.eq_ignore_ascii_case("lr") {
-        return Some((true, 30));
-    }
-    let b = s.as_bytes();
-    if b.len() < 2 {
-        return None;
-    }
-    let is64 = match b[0].to_ascii_lowercase() {
+    let is64 = match s.as_bytes().first()?.to_ascii_lowercase() {
         b'x' => true,
         b'w' => false,
         _ => return None,
@@ -885,11 +814,7 @@ fn parse_gp_reg(s: &str) -> Option<(bool, u32)> {
 
 fn parse_fp_reg(s: &str) -> Option<(char, u32)> {
     let s = s.trim();
-    let b = s.as_bytes();
-    if b.len() < 2 {
-        return None;
-    }
-    let p = b[0].to_ascii_lowercase() as char;
+    let p = s.as_bytes().first()?.to_ascii_lowercase() as char;
     if !matches!(p, 'h' | 's' | 'd') {
         return None;
     }
@@ -899,24 +824,14 @@ fn parse_fp_reg(s: &str) -> Option<(char, u32)> {
 
 fn parse_vec_reg(s: &str) -> Option<(u32, &'static str)> {
     let (reg, arr) = s.trim().split_once('.')?;
-    let b = reg.as_bytes();
-    if b.len() < 2 || b[0].to_ascii_lowercase() != b'v' {
+    if reg.as_bytes().first()?.to_ascii_lowercase() != b'v' {
         return None;
     }
     let n: u32 = reg[1..].parse().ok()?;
     if n >= 32 {
         return None;
     }
-    let arr = match arr.to_ascii_lowercase().as_str() {
-        "8b" => "8b",
-        "16b" => "16b",
-        "4h" => "4h",
-        "8h" => "8h",
-        "2s" => "2s",
-        "4s" => "4s",
-        "2d" => "2d",
-        _ => return None,
-    };
+    let arr = ["8b", "16b", "4h", "8h", "2s", "4s", "2d"].into_iter().find(|a| a.eq_ignore_ascii_case(arr))?;
     Some((n, arr))
 }
 
@@ -959,28 +874,17 @@ fn emit_asm_block(
     let punct = |ex: &mut Expander, c: char, joint: bool| {
         ex.toks.push(kind::PUNCT, if joint { F_JOINT } else { 0 }, span.0, span.1, c as u32, 0);
     };
-    let colons = |ex: &mut Expander| {
-        punct(ex, ':', true);
-        punct(ex, ':', false);
-    };
-    let open = |ex: &mut Expander, c: char| {
+    let delim = |ex: &mut Expander, c: char| {
         let k = match c {
             '(' => kind::OPEN_PAREN,
-            '[' => kind::OPEN_BRACKET,
-            _ => kind::OPEN_BRACE,
-        };
-        ex.toks.push(k, 0, span.0, span.1, c as u32, 0);
-    };
-    let close = |ex: &mut Expander, c: char| {
-        let k = match c {
             ')' => kind::CLOSE_PAREN,
-            ']' => kind::CLOSE_BRACKET,
+            '{' => kind::OPEN_BRACE,
             _ => kind::CLOSE_BRACE,
         };
         ex.toks.push(k, 0, span.0, span.1, c as u32, 0);
     };
 
-    open(ex, '{');
+    delim(ex, '{');
 
     // `let __concorde_asm_id: usize = <asm_idx>;`
     ident(ex, "let");
@@ -996,15 +900,15 @@ fn emit_asm_block(
     ident(ex, "let");
     ident(ex, "_");
     punct(ex, '=', false);
-    open(ex, '(');
+    delim(ex, '(');
     for &(a, b) in in_exprs {
         punct(ex, '&', false);
-        open(ex, '(');
+        delim(ex, '(');
         ex.toks.copy_range(a, b);
-        close(ex, ')');
+        delim(ex, ')');
         punct(ex, ',', false);
     }
-    close(ex, ')');
+    delim(ex, ')');
     punct(ex, ';', false);
 
     // `<out_j> = unsafe { ::core::mem::MaybeUninit::uninit().assume_init() };`
@@ -1012,24 +916,21 @@ fn emit_asm_block(
         ex.toks.copy_range(a, b);
         punct(ex, '=', false);
         ident(ex, "unsafe");
-        open(ex, '{');
-        colons(ex);
-        ident(ex, "core");
-        colons(ex);
-        ident(ex, "mem");
-        colons(ex);
-        ident(ex, "MaybeUninit");
-        colons(ex);
-        ident(ex, "uninit");
-        open(ex, '(');
-        close(ex, ')');
+        delim(ex, '{');
+        for seg in ["core", "mem", "MaybeUninit", "uninit"] {
+            punct(ex, ':', true);
+            punct(ex, ':', false);
+            ident(ex, seg);
+        }
+        delim(ex, '(');
+        delim(ex, ')');
         punct(ex, '.', false);
         ident(ex, "assume_init");
-        open(ex, '(');
-        close(ex, ')');
-        close(ex, '}');
+        delim(ex, '(');
+        delim(ex, ')');
+        delim(ex, '}');
         punct(ex, ';', false);
     }
 
-    close(ex, '}');
+    delim(ex, '}');
 }

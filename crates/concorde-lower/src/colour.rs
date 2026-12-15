@@ -227,14 +227,7 @@ fn colour_conflicts(
         }
         live
     };
-    let mut preds: Vec<Vec<usize>> = vec![vec![]; nb];
-    for b in 0..nb {
-        for &(_, t) in &edges[b] {
-            if !preds[t].contains(&b) {
-                preds[t].push(b);
-            }
-        }
-    }
+    let preds = crate::coro_live::build_preds(nb, &edges);
     let mut live_in: Vec<Vec<u64>> = vec![vec![0; w]; nb];
     let mut work: Vec<usize> = (0..nb).collect();
     let mut queued = vec![true; nb];

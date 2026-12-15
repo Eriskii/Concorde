@@ -1,14 +1,6 @@
-//! The macro hosts of a build: the first, started once the host is built, and more processes of the same executable,
-//! started for a proc-macro turn with several invocations (`PmHost::expand_many`), so the turn takes about its longest
-//! host's share instead of the sum of its invocations.
-//!
-//! The turn's invocations are dealt in order, each to the host with the least input so far, so a host runs its share in
-//! invocation order and the dealing depends only on the turn. The requests a macro makes of the compiler are answered
-//! as they come, but those that change the compiler's state (`changes_state`: `expand_expr`) wait until every earlier
-//! invocation has its output: they are answered in invocation order, whatever the hosts' timing. The lowest
-//! invocation without an output never waits, so the turn ends. A macro that keeps state between invocations (a counter
-//! in a `static`) sees only its host's share of them: `CONCORDE_PM_HOSTS=1` runs every invocation on one host, in
-//! order.
+//! Parallel proc-macro host pool (`PmHost::expand_many`): dynamically dispatches invocations LPT-first across up to
+//! `CONCORDE_PM_HOSTS` processes (default `cpu_threads.clamp(1, 16)`), serializing `changes_state` (`expand_expr`)
+//! requests in invocation order so results are deterministic.
 
 use super::host::Host;
 use crate::libs::Graph;
@@ -80,13 +72,11 @@ impl CrateEnvs {
                 Some(found)
             });
         let raw_dir = manifest_dir.unwrap_or_else(|| root.parent().unwrap_or(root).to_path_buf());
-        let dir = if let Some(cached) = canon_cache.get(&raw_dir) {
-            cached.clone()
-        } else {
+        let dir = canon_cache.get(&raw_dir).cloned().unwrap_or_else(|| {
             let c = std::fs::canonicalize(&raw_dir).unwrap_or_else(|_| raw_dir.clone());
             canon_cache.insert(raw_dir, c.clone());
             c
-        };
+        });
         CrateEntry { dir, env }
     }
 
@@ -357,39 +347,19 @@ impl PmHost for Hosts {
     fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
         let job_crates: Vec<usize> = jobs.iter().map(|j| self.crates.crate_for_span(j.globals[1], cx)).collect();
         let n = self.size.min(jobs.len());
-        if n <= 1 {
-            return self.expand_many_single(jobs, &job_crates, cx);
+        if n > 1 {
+            self.grow(n);
+            let n = n.min(self.planned);
+            if n > 1 {
+                let decls = &self.hosts[0].decls;
+                return Turn::new(jobs, &job_crates, decls, n).run(self, cx);
+            }
         }
-        self.grow(n);
-        let n = n.min(self.planned);
-        if n <= 1 {
-            return self.expand_many_single(jobs, &job_crates, cx);
-        }
-        let decls = &self.hosts[0].decls;
-        Turn::new(jobs, &job_crates, decls, n).run(self, cx)
-    }
-}
-
-impl Hosts {
-    fn expand_many_single(
-        &mut self,
-        jobs: &[PmJob],
-        job_crates: &[usize],
-        cx: &mut dyn PmServices,
-    ) -> Vec<Result<PmOut, String>> {
         jobs.iter()
-            .zip(job_crates)
+            .zip(&job_crates)
             .map(|(j, &c)| {
                 cx.set_node(j.node);
-                self.hosts[0].expand_with_env(
-                    c,
-                    self.crates.env_of(c),
-                    j.index,
-                    j.globals,
-                    j.attr.as_deref(),
-                    &j.input,
-                    cx,
-                )
+                self.hosts[0].expand_with_env(c, self.crates.env_of(c), j.index, j.globals, j.attr.as_deref(), &j.input, cx)
             })
             .collect()
     }
@@ -481,6 +451,12 @@ impl<'a> Turn<'a> {
         None
     }
 
+    fn advance_prefix(&mut self) {
+        while self.prefix < self.jobs.len() && self.res[self.prefix].is_some() {
+            self.prefix += 1;
+        }
+    }
+
     fn run(mut self, all: &mut Hosts, cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
         let n = self.cur.len();
         let t0 = Instant::now();
@@ -499,34 +475,28 @@ impl<'a> Turn<'a> {
             if let Some(e) = all.arrivals(None) {
                 self.unstarted(all, n, &e);
             }
-            // Feed any idle ready host (e.g. if `arrivals` reduced `live` or another host failed).
+            let nh = n.min(all.hosts.len());
             if self.has_pending() {
-                for h in 0..n.min(all.hosts.len()) {
+                for h in 0..nh {
                     if !self.dead[h] && all.ready[h] && self.cur[h].is_none() {
                         self.next(h, &mut all.hosts[h], &all.crates);
                     }
                 }
             }
-            // The state-changing request of the lowest job without an output (its host is running it).
-            for h in 0..n.min(all.hosts.len()) {
+            for h in 0..nh {
                 if self.parked[h].is_some() && self.cur[h].as_ref().map(|r| r.job) == Some(self.prefix) {
                     let m = self.parked[h].take().unwrap();
                     self.answer(h, &mut all.hosts[h], &m, cx);
                 }
             }
             let more = self.has_pending();
-            // The hosts running a job (but those waiting for their turn), and those starting while work remains.
-            let who: Vec<usize> = (0..n.min(all.hosts.len()))
-                .filter(|&h| {
-                    !self.dead[h]
-                        && ((self.cur[h].is_some() && self.parked[h].is_none()) || (!all.ready[h] && more))
-                })
+            let who: Vec<usize> = (0..nh)
+                .filter(|&h| !self.dead[h] && ((self.cur[h].is_some() && self.parked[h].is_none()) || (!all.ready[h] && more)))
                 .collect();
             let coming = more && all.hosts.len() < n && all.arriving.is_some();
             if who.is_empty() {
                 if !coming {
-                    // Fallback: if all other hosts died leaving a single parked host, unpark the lowest-job one.
-                    if let Some(h) = (0..n.min(all.hosts.len()))
+                    if let Some(h) = (0..nh)
                         .filter(|&h| !self.dead[h] && self.parked[h].is_some())
                         .min_by_key(|&h| self.cur[h].as_ref().map_or(usize::MAX, |r| r.job))
                     {
@@ -608,16 +578,12 @@ impl<'a> Turn<'a> {
                             eprintln!("[pm] {name} (invocation {j} of {}) on host {h}: {ms:.3} ms", self.jobs.len());
                         }
                         self.res[j] = Some(Ok(out));
-                        while self.prefix < self.jobs.len() && self.res[self.prefix].is_some() {
-                            self.prefix += 1;
-                        }
+                        self.advance_prefix();
                         self.next(h, &mut hosts[h], crates);
                     }
                 }
             }
-            while self.prefix < self.jobs.len() && self.res[self.prefix].is_some() {
-                self.prefix += 1;
-            }
+            self.advance_prefix();
         }
         if self.log {
             let (ms, k) = (t0.elapsed().as_secs_f64() * 1e3, self.jobs.len());
@@ -723,30 +689,25 @@ mod tests {
     fn resolves_per_crate_cargo_manifest_dir() {
         let tmp = std::env::temp_dir().join(format!("concorde-pm-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let ws_root = tmp.join("ws");
-        let app_dir = ws_root.join("crates/bevy_app");
-        let fallback_dir = tmp.join("ext_crate");
-        std::fs::create_dir_all(ws_root.join("src")).unwrap();
-        std::fs::create_dir_all(app_dir.join("src")).unwrap();
-        std::fs::create_dir_all(fallback_dir.join("src/nested")).unwrap();
-        std::fs::write(ws_root.join("Cargo.toml"), "[package]\nname=\"probe_b\"\n").unwrap();
-        std::fs::write(app_dir.join("Cargo.toml"), "[package]\nname=\"bevy_app\"\n").unwrap();
-        std::fs::write(fallback_dir.join("Cargo.toml"), "[package]\nname=\"ext_crate\"\n").unwrap();
-        let user_src = ws_root.join("src/main.rs");
-        let app_lib = app_dir.join("src/lib.rs");
-        let app_sched = app_dir.join("src/main_schedule.rs");
-        let ext_file = fallback_dir.join("src/nested/mod.rs");
+        let (ws_root, app_dir, fallback_dir) = (tmp.join("ws"), tmp.join("ws/crates/bevy_app"), tmp.join("ext_crate"));
+        for (dir, sub, pkg) in [(&ws_root, "src", "probe_b"), (&app_dir, "src", "bevy_app"), (&fallback_dir, "src/nested", "ext_crate")] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname=\"{pkg}\"\n")).unwrap();
+        }
+        let (user_src, app_lib, app_sched, ext_file) = (
+            ws_root.join("src/main.rs"), app_dir.join("src/lib.rs"), app_dir.join("src/main_schedule.rs"),
+            fallback_dir.join("src/nested/mod.rs"),
+        );
         for f in [&user_src, &app_lib, &app_sched, &ext_file] {
             std::fs::write(f, "").unwrap();
         }
-        // Ancestor Cargo.toml discovery from nested source file.
         assert_eq!(find_cargo_manifest_dir(&ext_file).unwrap(), fallback_dir);
 
         let mut graph = Graph::default();
         graph.libs.push(Manifest {
             name: "bevy_app".into(),
             crate_type: "lib".into(),
-            root: app_lib.clone(),
+            root: app_lib,
             env: vec![
                 ("CARGO_MANIFEST_DIR".into(), app_dir.to_string_lossy().into_owned()),
                 ("CARGO_PKG_NAME".into(), "bevy_app".into()),
@@ -754,39 +715,27 @@ mod tests {
             ],
             ..Default::default()
         });
-        let cfg = Cfg {
-            env_set: vec![("CARGO_MANIFEST_DIR".into(), ws_root.to_string_lossy().into_owned())],
-            ..Default::default()
-        };
+        let cfg = Cfg { env_set: vec![("CARGO_MANIFEST_DIR".into(), ws_root.to_string_lossy().into_owned())], ..Default::default() };
         let mut envs = CrateEnvs::from_graph(&cfg, &user_src, &graph);
         let mut parents = FxMap::default();
-        // Macro expansion context 7 inside `bevy_ecs` (file 2) whose call site is `app_sched` (file 1).
         parents.insert(7, PmSpan { lo: 0, hi: 1, ctx: 0, file: 1 });
         let mut cx = FakeServices {
-            files: vec![
-                user_src.to_string_lossy().into_owned(),
-                app_sched.to_string_lossy().into_owned(),
-                ext_file.to_string_lossy().into_owned(),
-            ],
+            files: [&user_src, &app_sched, &ext_file].map(|p| p.to_string_lossy().into_owned()).to_vec(),
             parents,
         };
-        let i_user = envs.crate_for_span(PmSpan { lo: 0, hi: 1, ctx: 0, file: 0 }, &mut cx);
-        let i_app = envs.crate_for_span(PmSpan { lo: 0, hi: 1, ctx: 0, file: 1 }, &mut cx);
-        let i_macro_in_app = envs.crate_for_span(PmSpan { lo: 0, hi: 1, ctx: 7, file: 2 }, &mut cx);
-        let i_ext = envs.crate_for_span(PmSpan { lo: 0, hi: 1, ctx: 0, file: 2 }, &mut cx);
+        let sp = |ctx, file| PmSpan { lo: 0, hi: 1, ctx, file };
+        let (i_user, i_app, i_macro_in_app, i_ext) = (
+            envs.crate_for_span(sp(0, 0), &mut cx), envs.crate_for_span(sp(0, 1), &mut cx),
+            envs.crate_for_span(sp(7, 2), &mut cx), envs.crate_for_span(sp(0, 2), &mut cx),
+        );
         assert_ne!(i_user, i_app);
         assert_eq!(i_app, i_macro_in_app);
-        let get = |idx: usize, key: &str| {
-            envs.env_of(idx).iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-        };
+        let get = |idx: usize, key: &str| envs.env_of(idx).iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
         assert_eq!(get(i_app, "CARGO_PKG_NAME"), Some("bevy_app"));
         assert_eq!(get(i_app, "CARGO_MANIFEST_DIR"), Some(app_dir.to_string_lossy().as_ref()));
         assert_eq!(get(i_app, "UNRELATED_ENV"), None);
         assert_eq!(get(i_user, "CARGO_MANIFEST_DIR"), Some(ws_root.to_string_lossy().as_ref()));
-        assert_eq!(
-            get(i_ext, "CARGO_MANIFEST_DIR"),
-            Some(std::fs::canonicalize(&fallback_dir).unwrap().to_string_lossy().as_ref())
-        );
+        assert_eq!(get(i_ext, "CARGO_MANIFEST_DIR"), Some(std::fs::canonicalize(&fallback_dir).unwrap().to_string_lossy().as_ref()));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

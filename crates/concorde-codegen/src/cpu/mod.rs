@@ -255,161 +255,84 @@ fn set_bit(bits: &mut [u32], idx: usize) {
     bits[idx >> 5] |= 1u32 << (idx & 31);
 }
 
+#[inline(always)]
+fn mark_op_targets(ops: &[crate::ir::Op], bfo: &[u32], lo: usize, hi: usize, range: std::ops::Range<usize>, mut mark: impl FnMut(usize)) {
+    for op in &ops[lo..hi] {
+        if let Some(bid) = named_block(op)
+            && let Some(&t) = bfo.get(bid as usize)
+            && range.contains(&(t as usize))
+        {
+            mark(t as usize);
+        }
+    }
+}
+
 /// 1-bit-per-op bitset marking op 0, referenced branch/landing-pad targets, and live function starts (matching
 /// `compile/mod.rs` bit-for-bit, ignoring dead/unsealed `block_first_op` entries).
 fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
     let ops = m.ops();
     let n = ops.len();
     let nwords = n.div_ceil(32).max(1);
+    let mut bits = vec![0u32; nwords];
     if n == 0 {
-        return vec![0u32; nwords];
-    }
-    let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
-    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
-    if n < 65536 {
-        let mut bits = vec![0u32; nwords];
-        bits[0] |= 1;
-        match funcs {
-            Some(fs) => {
-                if fs.of_id.len() == m.n_funcs {
-                    for (&o, &r) in ffo.iter().zip(&fs.of_id) {
-                        if (o as usize) < n && (r == u32::MAX || fs.live[r as usize]) {
-                            set_bit(&mut bits, o as usize);
-                        }
-                    }
-                } else {
-                    for &o in ffo {
-                        if (o as usize) < n && fs.holder(o).is_none_or(|r| fs.live[r]) {
-                            set_bit(&mut bits, o as usize);
-                        }
-                    }
-                }
-                let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
-                for op in &ops[..pre] {
-                    if let Some(bid) = named_block(op)
-                        && let Some(&t) = bfo.get(bid as usize)
-                        && (t as usize) < n
-                    {
-                        set_bit(&mut bits, t as usize);
-                    }
-                }
-                for (r, &live) in fs.live.iter().enumerate() {
-                    let (s, e) = (fs.starts[r] as usize, fs.end(r, n) as usize);
-                    if live {
-                        for op in &ops[s..e] {
-                            if let Some(bid) = named_block(op)
-                                && let Some(&t) = bfo.get(bid as usize)
-                                && (t as usize) < n
-                            {
-                                set_bit(&mut bits, t as usize);
-                            }
-                        }
-                    } else {
-                        for op in &ops[s..e] {
-                            if let Some(bid) = named_block(op)
-                                && let Some(&t) = bfo.get(bid as usize)
-                                && (s..e).contains(&(t as usize))
-                            {
-                                set_bit(&mut bits, t as usize);
-                            }
-                        }
-                    }
-                }
-            }
-            None => {
-                for &o in ffo {
-                    if (o as usize) < n {
-                        set_bit(&mut bits, o as usize);
-                    }
-                }
-                for op in ops {
-                    if let Some(bid) = named_block(op)
-                        && let Some(&t) = bfo.get(bid as usize)
-                        && (t as usize) < n
-                    {
-                        set_bit(&mut bits, t as usize);
-                    }
-                }
-            }
-        }
         return bits;
     }
-
-    let mut bits = vec![0u32; nwords];
-    bits[0] = 1;
-    let bits_base = Shared(bits.as_mut_ptr());
-    let mark = |idx: usize| {
-        // SAFETY: `bits` is `u32`-aligned, exclusively owned for the duration of `block_heads`, and `idx < n` so
-        // `idx >> 5 < nwords`. All concurrent accesses go through `AtomicU32::fetch_or`.
-        unsafe {
-            AtomicU32::from_ptr(bits_base.p().add(idx >> 5)).fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
-        }
-    };
+    bits[0] |= 1;
+    let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     match funcs {
         Some(fs) => {
             if fs.of_id.len() == m.n_funcs {
                 for (&o, &r) in ffo.iter().zip(&fs.of_id) {
                     if (o as usize) < n && (r == u32::MAX || fs.live[r as usize]) {
-                        mark(o as usize);
+                        set_bit(&mut bits, o as usize);
                     }
                 }
             } else {
                 for &o in ffo {
                     if (o as usize) < n && fs.holder(o).is_none_or(|r| fs.live[r]) {
-                        mark(o as usize);
+                        set_bit(&mut bits, o as usize);
                     }
                 }
             }
             let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
-            for op in &ops[..pre] {
-                if let Some(bid) = named_block(op)
-                    && let Some(&t) = bfo.get(bid as usize)
-                    && (t as usize) < n
-                {
-                    mark(t as usize);
-                }
-            }
-            par_chunks(pool, fs.starts.len(), 256, &|lo, hi| {
-                for r in lo..hi {
+            mark_op_targets(ops, bfo, 0, pre, 0..n, |t| set_bit(&mut bits, t));
+            if n < 65536 {
+                for (r, &live) in fs.live.iter().enumerate() {
                     let (s, e) = (fs.starts[r] as usize, fs.end(r, n) as usize);
-                    if fs.live[r] {
-                        for op in &ops[s..e] {
-                            if let Some(bid) = named_block(op)
-                                && let Some(&t) = bfo.get(bid as usize)
-                                && (t as usize) < n
-                            {
-                                mark(t as usize);
-                            }
-                        }
-                    } else {
-                        for op in &ops[s..e] {
-                            if let Some(bid) = named_block(op)
-                                && let Some(&t) = bfo.get(bid as usize)
-                                && (s..e).contains(&(t as usize))
-                            {
-                                mark(t as usize);
-                            }
-                        }
-                    }
+                    let lim = if live { 0..n } else { s..e };
+                    mark_op_targets(ops, bfo, s, e, lim, |t| set_bit(&mut bits, t));
                 }
-            });
+            } else {
+                let bits_base = Shared(bits.as_mut_ptr());
+                par_chunks(pool, fs.starts.len(), 256, &|lo, hi| {
+                    for r in lo..hi {
+                        let (s, e) = (fs.starts[r] as usize, fs.end(r, n) as usize);
+                        let lim = if fs.live[r] { 0..n } else { s..e };
+                        mark_op_targets(ops, bfo, s, e, lim, |t| unsafe {
+                            AtomicU32::from_ptr(bits_base.p().add(t >> 5))
+                                .fetch_or(1u32 << (t & 31), Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
         }
         None => {
             for &o in ffo {
                 if (o as usize) < n {
-                    mark(o as usize);
+                    set_bit(&mut bits, o as usize);
                 }
             }
-            par_chunks(pool, n, 16384, &|lo, hi| {
-                for op in &ops[lo..hi] {
-                    if let Some(bid) = named_block(op)
-                        && let Some(&t) = bfo.get(bid as usize)
-                        && (t as usize) < n
-                    {
-                        mark(t as usize);
-                    }
-                }
-            });
+            if n < 65536 {
+                mark_op_targets(ops, bfo, 0, n, 0..n, |t| set_bit(&mut bits, t));
+            } else {
+                let bits_base = Shared(bits.as_mut_ptr());
+                par_chunks(pool, n, 16384, &|lo, hi| {
+                    mark_op_targets(ops, bfo, lo, hi, 0..n, |t| unsafe {
+                        AtomicU32::from_ptr(bits_base.p().add(t >> 5)).fetch_or(1u32 << (t & 31), Ordering::Relaxed);
+                    });
+                });
+            }
         }
     }
     bits

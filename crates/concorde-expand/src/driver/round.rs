@@ -5,25 +5,7 @@ use crate::builtins::{self, Call};
 use crate::expand::{ExpandError, expand_rules_full_with};
 use crate::parse::FragParser;
 use crate::program::MF_OPAQUE;
-use crate::program::Program;
 use concorde_cpu::trace;
-
-/// Expands a batch of `macro_rules!` invocations (see `gpu::GpuBackend`).
-pub trait RuleBackend {
-    /// `jobs`: `(macro id, argument token range)`, with the hygiene context base of each. Outputs are appended to
-    /// `toks`; the result is `(arm, lo, hi)` of each job's output or `None` when the CPU has to do it.
-    fn expand_batch(
-        &mut self,
-        prog: &Program,
-        src: &Source,
-        toks: &mut Toks,
-        jobs: &[(u32, (u32, u32))],
-        ctx_bases: &[u32],
-    ) -> Result<Vec<Option<BatchOut>>, String>;
-}
-
-/// `(arm, lo, hi)` of one job's output tokens.
-pub type BatchOut = (u32, u32, u32);
 
 #[derive(Clone, Debug, Default)]
 pub struct RoundStats {
@@ -65,25 +47,6 @@ impl Expander {
     /// Expansions still waiting (no macro resolved yet for them).
     pub fn pending_calls(&self) -> usize {
         self.pending.len() + self.derive_pending.len()
-    }
-
-    fn call_of(&self, node: u32) -> Option<Call> {
-        let a = &self.arena;
-        let (mut first_seg, mut delim) = (None, None);
-        for c in a.children(node as usize) {
-            let kd = a.kind(c);
-            if kd == crate::arena::k::DELIM {
-                delim = Some(c);
-            } else if first_seg.is_none() && kd == crate::arena::k::PATH_SEG {
-                first_seg = Some(c);
-            }
-        }
-        let (delim, first_seg) = (delim?, first_seg?);
-        Some(Call {
-            node,
-            args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1),
-            path_tok: a.tok_lo[first_seg],
-        })
     }
 
     /// `resolve_call` of the nodes of `calls` that `take` takes (`None` for the others), on the pool for many.
@@ -308,16 +271,6 @@ impl Expander {
 
     /// One round on the CPU. Returns `None` when nothing was expandable.
     pub fn round(&mut self, syn: &mut dyn FragParser) -> Result<Option<RoundStats>, String> {
-        self.round_with(syn, None)
-    }
-
-    /// One round; with a backend the `macro_rules!` invocations are expanded in one batch (the builtins and derives
-    /// always run on the CPU, as do the invocations the backend hands back).
-    pub fn round_with(
-        &mut self,
-        syn: &mut dyn FragParser,
-        mut backend: Option<&mut dyn RuleBackend>,
-    ) -> Result<Option<RoundStats>, String> {
         if self.pending.is_empty()
             && self.derive_pending.is_empty()
             && self.attr_pending.is_empty()
@@ -357,7 +310,7 @@ impl Expander {
                     if self.dead[node as usize] != 0 {
                         continue;
                     }
-                    if let Some(call) = self.call_of(node) {
+                    if let Some(call) = self.call_of_node(node) {
                         // SAFETY: block `b` exclusively owns `lo..hi`.
                         unsafe { meta_ptr.write(idx, Some(call)) };
                         let skip_docs = held_from != u16::MAX && self.crate_of(node) >= held_from;
@@ -441,38 +394,7 @@ impl Expander {
         drop(span);
         let tr = std::time::Instant::now();
         let span = trace::span("expand: macro_rules");
-        if let Some(b) = backend.as_mut() {
-            let bases: Vec<u32> = rules.iter().map(|(_, m, call)| self.begin_rules(*m, call)).collect();
-            let jobs: Vec<(u32, (u32, u32))> =
-                rules.iter().map(|(_, m, c)| (*m, (c.args.0 as u32, c.args.1 as u32))).collect();
-            let res = b.expand_batch(&self.prog, &self.src, &mut self.toks, &jobs, &bases)?;
-            for (j, (node, m, call)) in rules.iter().enumerate() {
-                match res[j] {
-                    Some((arm, lo, hi)) => {
-                        let args = (call.args.0 as u32, call.args.1 as u32);
-                        outs.push(Out::new(lo, hi, *node, *m, arm, bases[j], args));
-                        st.invocations += 1;
-                    }
-                    None => {
-                        // The backend could not do it (a capacity, `${concat}`, or no arm matched): the CPU path
-                        // either succeeds or reports the failure.
-                        let start = self.toks.len();
-                        match self.expand_call(*m, call, Some(bases[j]), false) {
-                            Ok(arm) => {
-                                outs.push(self.out_of(start, *node, *m, arm));
-                                st.invocations += 1;
-                                st.fallbacks += 1;
-                            }
-                            Err(msg) => {
-                                self.truncate_toks(start);
-                                self.diags.push(Diag { node: *node, msg });
-                                st.failed += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if !rules.is_empty() {
+        if !rules.is_empty() {
             self.rules_on_cpu(&rules, &mut outs, &mut st);
         }
         let rules_end = std::time::Instant::now();
@@ -708,29 +630,14 @@ impl Expander {
     }
 
     pub(crate) fn truncate_toks(&mut self, n: usize) {
-        self.toks.kind.truncate(n);
-        self.toks.flags.truncate(n);
-        self.toks.lo.truncate(n);
-        self.toks.hi.truncate(n);
-        self.toks.aux.truncate(n);
-        self.toks.ctx.truncate(n);
+        self.toks.truncate(n);
     }
 
     /// Rounds until nothing is left to expand or `max_rounds` is reached.
     pub fn run(&mut self, syn: &mut dyn FragParser, max_rounds: usize) -> Result<usize, String> {
-        self.run_with(syn, max_rounds, None)
-    }
-
-    pub fn run_with(
-        &mut self,
-        syn: &mut dyn FragParser,
-        max_rounds: usize,
-        mut backend: Option<&mut dyn RuleBackend>,
-    ) -> Result<usize, String> {
         let mut n = 0;
         while n < max_rounds {
-            let b = backend.as_mut().map(|b| &mut **b as &mut dyn RuleBackend);
-            if self.round_with(syn, b)?.is_none() {
+            if self.round(syn)?.is_none() {
                 break;
             }
             n += 1;

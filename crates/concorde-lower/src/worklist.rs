@@ -79,108 +79,40 @@ pub struct OptPolicy {
 }
 
 impl OptPolicy {
+    const OPT_BASE: Self = Self {
+        peephole: true, peephole_unlimited: false, nounwind_lsda: true, icf: true, vfe: true,
+        strip_local_syms: false, inline_attr_tier: 3, inline_attr_tiny_only: false, inline_user_combinator: false,
+        inline_auto_mode: 2, inline_core_small: true, inline_max_depth: 4,
+        inline_user_max_caller: 3072, inline_generic_max_caller: 3072,
+    };
+
     /// Derives the pass policy for `(mode, is_pm_host)`.
     pub const fn for_mode(mode: u8, is_pm_host: bool) -> Self {
         if is_pm_host {
-            return Self {
-                peephole: true,
-                peephole_unlimited: true,
-                nounwind_lsda: true,
-                icf: true,
-                vfe: true,
-                strip_local_syms: true,
-                inline_attr_tier: 3,
-                inline_attr_tiny_only: false,
-                inline_user_combinator: false,
-                inline_auto_mode: 2,
-                inline_core_small: true,
-                inline_max_depth: 4,
-                inline_user_max_caller: 3072,
-                inline_generic_max_caller: 3072,
-            };
+            return Self { peephole_unlimited: true, strip_local_syms: true, ..Self::OPT_BASE };
         }
         match mode {
             opt_mode::FAST => Self {
-                peephole: false,
-                peephole_unlimited: false,
-                nounwind_lsda: false,
-                icf: false,
-                vfe: false,
-                strip_local_syms: false,
-                inline_attr_tier: 0,
-                inline_attr_tiny_only: true,
-                inline_user_combinator: false,
-                inline_auto_mode: 0,
-                inline_core_small: false,
-                inline_max_depth: 0,
-                inline_user_max_caller: 0,
-                inline_generic_max_caller: 0,
+                peephole: false, peephole_unlimited: false, nounwind_lsda: false, icf: false, vfe: false,
+                strip_local_syms: false, inline_attr_tier: 0, inline_attr_tiny_only: true,
+                inline_user_combinator: false, inline_auto_mode: 0, inline_core_small: false,
+                inline_max_depth: 0, inline_user_max_caller: 0, inline_generic_max_caller: 0,
             },
             opt_mode::DEFAULT => Self {
-                peephole: true,
-                peephole_unlimited: false,
-                nounwind_lsda: true,
-                icf: true,
-                vfe: true,
-                strip_local_syms: false,
-                inline_attr_tier: 1,
-                inline_attr_tiny_only: true,
-                inline_user_combinator: true,
-                inline_auto_mode: 1,
-                inline_core_small: false,
-                inline_max_depth: 3,
-                inline_user_max_caller: 1024,
-                inline_generic_max_caller: 256,
+                inline_attr_tier: 1, inline_attr_tiny_only: true, inline_user_combinator: true,
+                inline_auto_mode: 1, inline_core_small: false, inline_max_depth: 3,
+                inline_user_max_caller: 1024, inline_generic_max_caller: 256, ..Self::OPT_BASE
             },
             opt_mode::OS | opt_mode::OZ => Self {
-                peephole: true,
-                peephole_unlimited: false,
-                nounwind_lsda: true,
-                icf: true,
-                vfe: true,
-                strip_local_syms: false,
-                inline_attr_tier: 1,
-                inline_attr_tiny_only: true,
-                inline_user_combinator: false,
-                inline_auto_mode: 1,
-                inline_core_small: true,
-                inline_max_depth: 2,
-                inline_user_max_caller: 1024,
-                inline_generic_max_caller: 512,
+                inline_attr_tier: 1, inline_attr_tiny_only: true, inline_auto_mode: 1,
+                inline_max_depth: 2, inline_user_max_caller: 1024, inline_generic_max_caller: 512, ..Self::OPT_BASE
             },
             opt_mode::O1 => Self {
-                peephole: true,
-                peephole_unlimited: false,
-                nounwind_lsda: true,
-                icf: true,
-                vfe: true,
-                strip_local_syms: false,
-                inline_attr_tier: 2,
-                inline_attr_tiny_only: false,
-                inline_user_combinator: false,
-                inline_auto_mode: 2,
-                inline_core_small: true,
-                inline_max_depth: 3,
-                inline_user_max_caller: 2048,
-                inline_generic_max_caller: 2048,
+                inline_attr_tier: 2, inline_max_depth: 3,
+                inline_user_max_caller: 2048, inline_generic_max_caller: 2048, ..Self::OPT_BASE
             },
             // `O2`, `O3`, and post-release `INTENSE_MIN..=250` (`-O4+` maps cleanly to `O3` today).
-            _ => Self {
-                peephole: true,
-                peephole_unlimited: false,
-                nounwind_lsda: true,
-                icf: true,
-                vfe: true,
-                strip_local_syms: false,
-                inline_attr_tier: 3,
-                inline_attr_tiny_only: false,
-                inline_user_combinator: false,
-                inline_auto_mode: 2,
-                inline_core_small: true,
-                inline_max_depth: 4,
-                inline_user_max_caller: 3072,
-                inline_generic_max_caller: 3072,
-            },
+            _ => Self::OPT_BASE,
         }
     }
 }
@@ -402,8 +334,8 @@ pub fn lower_all<'a>(
             }
             match kd {
                 dk::FOREIGN_MOD => fm.push(d),
-                dk::FN => {
-                    if ph.is_none() && cx.has_attr(d, "panic_handler") {
+                dk::FN | dk::ASSOC_FN | dk::STATIC => {
+                    if kd == dk::FN && ph.is_none() && cx.has_attr(d, "panic_handler") {
                         ph = Some(d);
                     }
                     if !cx.is_foreign(d)
@@ -413,14 +345,6 @@ pub fn lower_all<'a>(
                     {
                         ec.push(d);
                     }
-                }
-                dk::ASSOC_FN | dk::STATIC
-                    if !cx.is_foreign(d)
-                        && (cx.item_attr(d, "no_mangle")
-                            || cx.item_attr(d, "export_name")
-                            || cx.item_attr(d, "unsafe")) =>
-                {
-                    ec.push(d);
                 }
                 _ => {}
             }

@@ -155,38 +155,19 @@ impl Big {
         b.trim();
         b
     }
-    fn trim(&mut self) {
-        while self.0.last() == Some(&0) {
-            self.0.pop();
-        }
+    fn trim(&mut self) { while self.0.last() == Some(&0) { self.0.pop(); } }
+    fn bits(&self) -> u32 { self.0.last().map_or(0, |&w| 32 * (self.0.len() as u32 - 1) + 32 - w.leading_zeros()) }
+    fn is_zero(&self) -> bool { self.0.is_empty() }
+    fn cmp(&self, o: &Big) -> std::cmp::Ordering {
+        self.0.len().cmp(&o.0.len()).then_with(|| self.0.iter().rev().cmp(o.0.iter().rev()))
     }
-    fn bits(&self) -> u32 {
-        self.0.last().map_or(0, |&w| 32 * (self.0.len() as u32 - 1) + 32 - w.leading_zeros())
-    }
-    fn mul_small(&mut self, m: u32) {
-        let mut carry = 0u64;
-        for w in &mut self.0 {
-            let x = *w as u64 * m as u64 + carry;
-            *w = x as u32;
-            carry = x >> 32;
-        }
-        if carry != 0 {
-            self.0.push(carry as u32);
-        }
-    }
-    fn add_small(&mut self, a: u32) {
+    fn mul_add_small(&mut self, m: u32, a: u32) {
         let mut carry = a as u64;
         for w in &mut self.0 {
-            let x = *w as u64 + carry;
-            *w = x as u32;
-            carry = x >> 32;
-            if carry == 0 {
-                return;
-            }
+            let x = *w as u64 * m as u64 + carry;
+            (*w, carry) = (x as u32, x >> 32);
         }
-        if carry != 0 {
-            self.0.push(carry as u32);
-        }
+        if carry != 0 { self.0.push(carry as u32); }
     }
     fn shl(&self, n: u32) -> Big {
         let (words, bits) = ((n / 32) as usize, n % 32);
@@ -201,9 +182,6 @@ impl Big {
         b.trim();
         b
     }
-    fn cmp(&self, o: &Big) -> std::cmp::Ordering {
-        self.0.len().cmp(&o.0.len()).then_with(|| self.0.iter().rev().cmp(o.0.iter().rev()))
-    }
     fn sub(&mut self, o: &Big) {
         let mut borrow = 0i64;
         for i in 0..self.0.len() {
@@ -213,15 +191,11 @@ impl Big {
         }
         self.trim();
     }
-    fn is_zero(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
-/// `round(num / den)` to an integer of at most 115 bits, ties to even: `(quotient, exact)`.
+/// `round(num / den)` to an integer of at most 115 bits, ties to even.
 fn div_round(num: &Big, den: &Big) -> u128 {
-    let mut rem = num.clone();
-    let mut q = 0u128;
+    let (mut rem, mut q) = (num.clone(), 0u128);
     for i in (0..=116u32).rev() {
         let d = den.shl(i);
         if rem.cmp(&d) != std::cmp::Ordering::Less {
@@ -229,17 +203,14 @@ fn div_round(num: &Big, den: &Big) -> u128 {
             q |= 1 << i;
         }
     }
-    let twice = rem.shl(1);
-    match twice.cmp(den) {
+    match rem.shl(1).cmp(den) {
         std::cmp::Ordering::Greater => q + 1,
         std::cmp::Ordering::Equal if q & 1 == 1 => q + 1,
         _ => q,
     }
 }
 
-/// The bits of the decimal float literal `text` (digits, `.`, exponent, `_`, a type suffix) as the IEEE binary
-/// format with `mant` stored mantissa bits and `exp` exponent bits, rounded to nearest, ties to even; `None` when the
-/// text is not a decimal literal.
+/// IEEE binary bits of decimal float literal `text` (`mant` mantissa bits, `exp` exponent bits, round-to-nearest-even).
 pub fn float_bits(text: &str, mant: u32, exp: u32) -> Option<u128> {
     let t: String = text.chars().filter(|&c| c != '_').collect();
     let t = t.trim_end_matches("f128").trim_end_matches("f16").trim_end_matches("f32").trim_end_matches("f64");
@@ -250,46 +221,26 @@ pub fn float_bits(text: &str, mant: u32, exp: u32) -> Option<u128> {
     let (int, frac) = body.split_once('.').unwrap_or((body, ""));
     let mut num = Big::from_u64(0);
     for c in int.chars().chain(frac.chars()) {
-        num.mul_small(10);
-        num.add_small(c.to_digit(10)?);
+        num.mul_add_small(10, c.to_digit(10)?);
     }
     let e10 = e10 - frac.len() as i64;
-    if num.is_zero() {
-        return Some(0);
-    }
+    if num.is_zero() { return Some(0); }
     let mut den = Big::from_u64(1);
-    let p = |b: &mut Big, n: i64| {
-        for _ in 0..n {
-            b.mul_small(10);
-        }
-    };
-    if e10 >= 0 {
-        p(&mut num, e10);
-    } else {
-        p(&mut den, -e10);
-    }
+    let target = if e10 >= 0 { &mut num } else { &mut den };
+    for _ in 0..e10.abs() { target.mul_add_small(10, 0); }
     let bias = (1i64 << (exp - 1)) - 1;
-    // k = floor(log2(num / den)).
     let mut k = num.bits() as i64 - den.bits() as i64;
     let ge = if k >= 0 { num.cmp(&den.shl(k as u32)) } else { num.shl((-k) as u32).cmp(&den) };
-    if ge == std::cmp::Ordering::Less {
-        k -= 1;
-    }
-    let kk = k.max(1 - bias);
-    // m = round(num / den * 2^(mant - kk)).
+    if ge == std::cmp::Ordering::Less { k -= 1; }
+    let mut kk = k.max(1 - bias);
     let s = mant as i64 - kk;
     let mut m = if s >= 0 { div_round(&num.shl(s as u32), &den) } else { div_round(&num, &den.shl((-s) as u32)) };
-    let mut kk = kk;
     if m >> (mant + 1) != 0 {
         m >>= 1;
         kk += 1;
     }
-    if kk > bias {
-        return Some(((1u128 << exp) - 1) << mant);
-    }
-    if m >> mant == 0 {
-        return Some(m);
-    }
+    if kk > bias { return Some(((1u128 << exp) - 1) << mant); }
+    if m >> mant == 0 { return Some(m); }
     Some((((kk + bias) as u128) << mant) | (m & ((1u128 << mant) - 1)))
 }
 

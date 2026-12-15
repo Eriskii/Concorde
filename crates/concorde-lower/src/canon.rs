@@ -340,8 +340,22 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
     canon_key_with(tcx, &p, key)
 }
 
-/// Writes the canonical form of `key` into `out` (reusing `out` and `again` across calls to avoid per-key allocations),
-/// returning `true` when `key` has a canonical form.
+fn canon_into(
+    tcx: &Tcx,
+    p: Prefix,
+    out: &mut Vec<u32>,
+    again: &mut FxMap<u32, u32>,
+    f: impl FnOnce(&mut W<'_, '_, Prefix>) -> Option<()>,
+) -> bool {
+    out.clear();
+    again.clear();
+    let mut w = W { tcx, o: &p, out: std::mem::take(out), again: std::mem::take(again), hashes: None, top: false };
+    let ok = f(&mut w).is_some();
+    (*out, *again) = (w.out, w.again);
+    ok
+}
+
+/// Writes the canonical form of `key` into `out` (reusing `out` and `again`), returning `true` on success.
 pub(crate) fn canon_key_into(
     tcx: &Tcx,
     p: Prefix,
@@ -349,20 +363,7 @@ pub(crate) fn canon_key_into(
     out: &mut Vec<u32>,
     again: &mut FxMap<u32, u32>,
 ) -> bool {
-    out.clear();
-    again.clear();
-    let mut w = W {
-        tcx,
-        o: &p,
-        out: std::mem::take(out),
-        again: std::mem::take(again),
-        hashes: None,
-        top: false,
-    };
-    let ok = write_key(&mut w, key).is_some();
-    *out = w.out;
-    *again = w.again;
-    ok
+    canon_into(tcx, p, out, again, |w| write_key(w, key))
 }
 
 /// Writes the canonical form of concrete type `t` into `out` (reusing `out` and `again`), returning `true` on success.
@@ -373,20 +374,7 @@ pub(crate) fn canon_ty_into(
     out: &mut Vec<u32>,
     again: &mut FxMap<u32, u32>,
 ) -> bool {
-    out.clear();
-    again.clear();
-    let mut w = W {
-        tcx,
-        o: &p,
-        out: std::mem::take(out),
-        again: std::mem::take(again),
-        hashes: None,
-        top: false,
-    };
-    let ok = w.ty(t, 0).is_some();
-    *out = w.out;
-    *again = w.again;
-    ok
+    canon_into(tcx, p, out, again, |w| w.ty(t, 0))
 }
 
 /// `canon_key` with the old ids and the defs named by `o` (`prior.rs`: a key of one world in the terms of another's

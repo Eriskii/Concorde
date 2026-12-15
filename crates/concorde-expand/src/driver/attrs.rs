@@ -61,6 +61,25 @@ impl Expander {
         !self.derive_rule_names.is_empty() || self.pm.as_ref().is_some_and(|p| !p.derive_names.is_empty())
     }
 
+    /// Fast pre-filter for `k::ATTR` node `c`: rejects single-segment outer attributes (`#[inline]`, `#[doc = ..]`,
+    /// `#[allow(..)]`, `#[derive(..)]`) in 2 instructions before scanning all tokens inside the attribute.
+    #[inline]
+    fn attr_maybe_matches(&self, c: usize, pred: impl Fn(u32) -> bool) -> bool {
+        let a = &self.arena;
+        let (tlo, thi) = (a.tok_lo[c] as usize, (a.tok_hi[c] as usize).min(self.toks.len()));
+        if a.flags(c) & 1 == 0
+            && tlo + 2 < thi
+            && self.toks.kind[tlo + 2] == kind::IDENT
+            && (tlo + 3 >= thi
+                || !(self.toks.kind[tlo + 3] == kind::PUNCT && self.toks.aux[tlo + 3] == b':' as u32))
+        {
+            let head = self.toks.aux[tlo + 2];
+            head == self.names.cfg_attr || pred(head)
+        } else {
+            (tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && pred(self.toks.aux[i]))
+        }
+    }
+
     /// The first attribute of item `n` that invokes an attribute macro: `(attribute node, macro, the content's token
     /// range)`.
     pub(crate) fn attr_macro_of(&self, n: usize) -> Option<(u32, Custom, (usize, usize))> {
@@ -76,24 +95,11 @@ impl Expander {
         if a.size[n] <= 1 {
             return None;
         }
-        let tlen = self.toks.len();
         for c in a.children(n) {
             if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 || self.dead[c] != 0 {
                 continue;
             }
-            // Fast reject single-segment outer attributes (`#[inline]`, `#[doc = ...]`, `#[derive(...)]`, `#[allow(..)]`)
-            // in 2 instructions instead of scanning all tokens inside the attribute.
-            let (tlo, thi) = (a.tok_lo[c] as usize, (a.tok_hi[c] as usize).min(tlen));
-            if tlo + 2 < thi
-                && self.toks.kind[tlo + 2] == kind::IDENT
-                && (tlo + 3 >= thi
-                    || !(self.toks.kind[tlo + 3] == kind::PUNCT && self.toks.aux[tlo + 3] == b':' as u32))
-            {
-                let head = self.toks.aux[tlo + 2];
-                if head != self.names.cfg_attr && !self.attr_name(head) {
-                    continue;
-                }
-            } else if !(tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && self.attr_name(self.toks.aux[i])) {
+            if !self.attr_maybe_matches(c, |s| self.attr_name(s)) {
                 continue;
             }
             for (lo, hi) in self.attr_effective(c) {
@@ -162,7 +168,6 @@ impl Expander {
             let (mut found, mut targets) = (vec![], vec![]);
             let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
             let a = &self.arena;
-            let tlen = self.toks.len();
             let mut memo = super::scope::ResolveCtxMemo::default();
             // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[n]` on the ~4% of nodes that are items or
             // `k::ATTR`, avoiding a second cache-line fetch on expression/path/type nodes.
@@ -185,24 +190,8 @@ impl Expander {
                     && let Some(attr_names) = pm_attrs
                 {
                     let n = lo + off;
-                    if self.dead[n] != 0 {
-                        continue;
-                    }
-                    // Fast pre-check before touching `pm_attr_target` / `pm_body_attr`: reject single-segment non-matching
-                    // attributes (`#[inline]`, `#[allow(..)]`, `#[doc = ..]`, `#[cfg(..)]`) in 2 instructions.
-                    let (tlo, thi) = (a.tok_lo[n] as usize, (a.tok_hi[n] as usize).min(tlen));
-                    let maybe_match = if a.flags(n) & 1 == 0
-                        && tlo + 2 < thi
-                        && self.toks.kind[tlo + 2] == kind::IDENT
-                        && (tlo + 3 >= thi
-                            || !(self.toks.kind[tlo + 3] == kind::PUNCT && self.toks.aux[tlo + 3] == b':' as u32))
-                    {
-                        let head = self.toks.aux[tlo + 2];
-                        head == self.names.cfg_attr || attr_names.contains(&head)
-                    } else {
-                        (tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && attr_names.contains(&self.toks.aux[i]))
-                    };
-                    if maybe_match
+                    if self.dead[n] == 0
+                        && self.attr_maybe_matches(n, |s| attr_names.contains(&s))
                         && let Some(t) = self.pm_attr_target(n)
                         && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
                     {

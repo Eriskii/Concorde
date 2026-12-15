@@ -220,6 +220,26 @@ fn is_near_call(op: &Op) -> bool {
     matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
 }
 
+/// Scans `slice` (from a module of `n` ops), setting block-head bits in `bh` and accumulating
+/// `(bound_words, max_copy, copy_chunks, near_calls)`.
+fn scan_ops_bh(slice: &[Op], n: usize, orig_blocks: &[u32], bh: &mut [u32], acc: &mut (u64, u32, u64, u64)) {
+    for op in slice {
+        acc.0 += op_bound(op) as u64;
+        if op.code == OP_COPYN || op.code == OP_MEMCPY {
+            acc.1 = acc.1.max(op.b);
+            acc.2 += crate::ir::copy_chunks(op.b) as u64;
+        } else if is_near_call(op) {
+            acc.3 += 1;
+        }
+        if let Some(bid) = crate::cpu::named_block(op)
+            && let Some(&t) = orig_blocks.get(bid as usize)
+            && (t as usize) < n
+        {
+            set_bit(bh, t as usize);
+        }
+    }
+}
+
 /// Fills the 1-bit-per-op `op_live` mask and `block_head` bitset (from live ops' branch/landing-pad targets and live
 /// function starts) and returns tight live `(bound_words, max_copy, total_copy_chunks, near_calls)`.
 fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -> (u64, u32, u64, u64) {
@@ -231,29 +251,11 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
     if n > 0 {
         bh[0] |= 1;
     }
-    let mut bound_words = 0u64;
-    let mut max_copy = 0u32;
-    let mut copy_chunks = 0u64;
-    let mut near_calls = 0u64;
+    let mut acc = (0u64, 0u32, 0u64, 0u64);
     let mut scan_range = |lo: usize, hi: usize| {
-        if lo >= hi {
-            return;
-        }
-        set_bits(bits, lo, hi);
-        for op in &ops[lo..hi] {
-            bound_words += op_bound(op) as u64;
-            if op.code == OP_COPYN || op.code == OP_MEMCPY {
-                max_copy = max_copy.max(op.b);
-                copy_chunks += crate::ir::copy_chunks(op.b) as u64;
-            } else if is_near_call(op) {
-                near_calls += 1;
-            }
-            if let Some(bid) = crate::cpu::named_block(op)
-                && let Some(&t) = orig_blocks.get(bid as usize)
-                && (t as usize) < n
-            {
-                set_bit(bh, t as usize);
-            }
+        if lo < hi {
+            set_bits(bits, lo, hi);
+            scan_ops_bh(&ops[lo..hi], n, orig_blocks, bh, &mut acc);
         }
     };
     let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
@@ -277,7 +279,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
             }
         }
     }
-    (bound_words, max_copy, copy_chunks, near_calls)
+    acc
 }
 
 #[inline]
@@ -326,6 +328,88 @@ impl CompactMap {
     }
 }
 
+#[derive(Default)]
+struct CompactStats {
+    bound_words: u64,
+    max_copy: u32,
+    copy_chunks: u64,
+    near_calls: u64,
+    blocks: Vec<u32>,
+    branch_ops: Vec<u32>,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compact_span(
+    ops: &[Op],
+    orig_blocks: &[u32],
+    cmap: &CompactMap,
+    live_ops: usize,
+    lo: u32,
+    hi: u32,
+    clo: u32,
+    dst: &mut [Op],
+    stats: &mut CompactStats,
+    record_branch_ops: bool,
+    mut mark_bh: impl FnMut(usize),
+) {
+    let n = ops.len() as u32;
+    dst.copy_from_slice(&ops[lo as usize..hi as usize]);
+    for (j, op) in dst.iter_mut().enumerate() {
+        stats.bound_words += op_bound(op) as u64;
+        if op.code == OP_COPYN || op.code == OP_MEMCPY {
+            stats.max_copy = stats.max_copy.max(op.b);
+            stats.copy_chunks += crate::ir::copy_chunks(op.b) as u64;
+        } else if is_near_call(op) {
+            stats.near_calls += 1;
+        }
+        if let Some(slot) = branch_block_mut(op) {
+            let bid = *slot as usize;
+            if bid >= orig_blocks.len() {
+                *slot = u32::MAX;
+            } else {
+                let orig_o = orig_blocks[bid];
+                let comp_o = if orig_o >= n {
+                    u32::MAX
+                } else if orig_o >= lo && orig_o < hi {
+                    let co = clo + (orig_o - lo);
+                    if (co as usize) < live_ops {
+                        mark_bh(co as usize);
+                    }
+                    co
+                } else {
+                    if let Some(co) = cmap.map_live_op(orig_o)
+                        && (co as usize) < live_ops
+                    {
+                        mark_bh(co as usize);
+                    }
+                    cmap.map_op(orig_o)
+                };
+                let nb = stats.blocks.len() as u32;
+                stats.blocks.push(comp_o);
+                if record_branch_ops {
+                    stats.branch_ops.push(clo + j as u32);
+                }
+                *slot = nb;
+            }
+        } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
+            let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
+            if let Some(&orig_o) = orig_blocks.get(bid) {
+                let comp_o = if orig_o >= lo && orig_o < hi {
+                    Some(clo + (orig_o - lo))
+                } else {
+                    cmap.map_live_op(orig_o)
+                };
+                if let Some(co) = comp_o
+                    && (co as usize) < live_ops
+                {
+                    mark_bh(co as usize);
+                }
+            }
+        }
+    }
+}
+
 /// Compacts the kept prefix and live functions of `m` into `c_ops[..live_ops]`, remaps function starts into
 /// `c_func_first[..m.n_funcs]` and live branch targets into a dense `c_blocks` vector, fills `bh` (1-bit-per-op
 /// `block_head` bitset for store-to-load forwarding in O(live) with zero dead-block scans), and computes tight
@@ -368,113 +452,35 @@ fn compact_live(
 
     let orig_blocks = &m.block_first_op.as_slice()[..m.n_blocks];
     let (c_blocks, bound_words, max_copy, copy_chunks, near_calls) = if live_ops >= 65_536 && cmap.spans.len() >= 128 {
-        #[derive(Default)]
-        struct CompactChunk {
-            bound_words: u64,
-            max_copy: u32,
-            copy_chunks: u64,
-            near_calls: u64,
-            blocks: Vec<u32>,
-            branch_ops: Vec<u32>,
-        }
         const SPANS_CHUNK: usize = 256;
         let pool = concorde_cpu::shared_pool();
         let n_chunks = cmap.spans.len().div_ceil(SPANS_CHUNK);
-        let mut chunks: Vec<CompactChunk> = (0..n_chunks).map(|_| CompactChunk::default()).collect();
-        let c_ops_base = c_ops.as_mut_ptr() as usize;
-        let bh_base = bh.as_mut_ptr() as usize;
-        let chunks_base = chunks.as_mut_ptr() as usize;
-        let set_bh = |idx: usize| {
-            // SAFETY: `bh` is `u32`-aligned, exclusively borrowed for the duration of `par_chunks`, and `idx < live_ops`.
-            unsafe {
-                AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
-                    .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
-            }
-        };
+        let mut chunks: Vec<CompactStats> = (0..n_chunks).map(|_| CompactStats::default()).collect();
+        let (c_ops_base, bh_base, chunks_base) =
+            (c_ops.as_mut_ptr() as usize, bh.as_mut_ptr() as usize, chunks.as_mut_ptr() as usize);
         crate::cpu::par_chunks(pool, n_chunks, 1, &|lo_c, hi_c| {
             for c in lo_c..hi_c {
                 let s_lo = c * SPANS_CHUNK;
                 let s_hi = (s_lo + SPANS_CHUNK).min(cmap.spans.len());
-                let mut bw = 0u64;
-                let mut mc = 0u32;
-                let mut cc = 0u64;
-                let mut nc = 0u64;
-                let mut l_blocks = Vec::new();
-                let mut b_ops = Vec::new();
+                let mut stats = CompactStats::default();
                 for &(lo, hi, clo) in &cmap.spans[s_lo..s_hi] {
-                    let len = (hi - lo) as usize;
-                    // SAFETY: `cmap.spans` ranges `[clo..clo + len)` are strictly disjoint across spans.
-                    let dst = unsafe { std::slice::from_raw_parts_mut((c_ops_base as *mut Op).add(clo as usize), len) };
-                    dst.copy_from_slice(&ops[lo as usize..hi as usize]);
-                    for (j, op) in dst.iter_mut().enumerate() {
-                        bw += op_bound(op) as u64;
-                        if op.code == OP_COPYN || op.code == OP_MEMCPY {
-                            mc = mc.max(op.b);
-                            cc += crate::ir::copy_chunks(op.b) as u64;
-                        } else if is_near_call(op) {
-                            nc += 1;
+                    // SAFETY: `cmap.spans` ranges `[clo..clo + (hi - lo))` are strictly disjoint across spans.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((c_ops_base as *mut Op).add(clo as usize), (hi - lo) as usize)
+                    };
+                    compact_span(ops, orig_blocks, &cmap, live_ops, lo, hi, clo, dst, &mut stats, true, |idx| {
+                        // SAFETY: `bh` is `u32`-aligned, exclusively borrowed during `par_chunks`, and `idx < live_ops`.
+                        unsafe {
+                            AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
+                                .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
                         }
-                        if let Some(slot) = branch_block_mut(op) {
-                            let bid = *slot as usize;
-                            if bid >= orig_blocks.len() {
-                                *slot = u32::MAX;
-                            } else {
-                                let orig_o = orig_blocks[bid];
-                                let comp_o = if orig_o >= n as u32 {
-                                    u32::MAX
-                                } else if orig_o >= lo && orig_o < hi {
-                                    let co = clo + (orig_o - lo);
-                                    if (co as usize) < live_ops {
-                                        set_bh(co as usize);
-                                    }
-                                    co
-                                } else {
-                                    if let Some(co) = cmap.map_live_op(orig_o)
-                                        && (co as usize) < live_ops
-                                    {
-                                        set_bh(co as usize);
-                                    }
-                                    cmap.map_op(orig_o)
-                                };
-                                let nb = l_blocks.len() as u32;
-                                l_blocks.push(comp_o);
-                                b_ops.push(clo + j as u32);
-                                *slot = nb;
-                            }
-                        } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
-                            let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
-                            if let Some(&orig_o) = orig_blocks.get(bid) {
-                                let comp_o = if orig_o >= lo && orig_o < hi {
-                                    Some(clo + (orig_o - lo))
-                                } else {
-                                    cmap.map_live_op(orig_o)
-                                };
-                                if let Some(co) = comp_o
-                                    && (co as usize) < live_ops
-                                {
-                                    set_bh(co as usize);
-                                }
-                            }
-                        }
-                    }
+                    });
                 }
                 // SAFETY: chunk index `c` is uniquely owned by this worker.
-                unsafe {
-                    *(chunks_base as *mut CompactChunk).add(c) = CompactChunk {
-                        bound_words: bw,
-                        max_copy: mc,
-                        copy_chunks: cc,
-                        near_calls: nc,
-                        blocks: l_blocks,
-                        branch_ops: b_ops,
-                    };
-                }
+                unsafe { *(chunks_base as *mut CompactStats).add(c) = stats };
             }
         });
-        let mut bound_words = 0u64;
-        let mut max_copy = 0u32;
-        let mut copy_chunks = 0u64;
-        let mut near_calls = 0u64;
+        let (mut bound_words, mut max_copy, mut copy_chunks, mut near_calls) = (0u64, 0u32, 0u64, 0u64);
         let mut block_bases = Vec::with_capacity(n_chunks);
         let mut total_blocks = 0usize;
         for ch in &chunks {
@@ -489,8 +495,7 @@ fn compact_live(
         let c_blocks_base = c_blocks.as_mut_ptr() as usize;
         crate::cpu::par_chunks(pool, n_chunks, 4, &|lo_c, hi_c| {
             for c in lo_c..hi_c {
-                let ch = &chunks[c];
-                let base = block_bases[c];
+                let (ch, base) = (&chunks[c], block_bases[c]);
                 if !ch.blocks.is_empty() {
                     // SAFETY: `[base..base + ch.blocks.len())` is disjoint across chunks.
                     unsafe {
@@ -514,67 +519,14 @@ fn compact_live(
         });
         (c_blocks, bound_words, max_copy, copy_chunks, near_calls)
     } else {
-        let mut c_blocks = Vec::with_capacity(live_ops / 4);
-        let mut bound_words = 0u64;
-        let mut max_copy = 0u32;
-        let mut copy_chunks = 0u64;
-        let mut near_calls = 0u64;
+        let mut stats = CompactStats { blocks: Vec::with_capacity(live_ops / 4), ..Default::default() };
         for &(lo, hi, clo) in &cmap.spans {
-            let len = (hi - lo) as usize;
-            let dst = &mut c_ops[clo as usize..clo as usize + len];
-            dst.copy_from_slice(&ops[lo as usize..hi as usize]);
-            for op in dst.iter_mut() {
-                bound_words += op_bound(op) as u64;
-                if op.code == OP_COPYN || op.code == OP_MEMCPY {
-                    max_copy = max_copy.max(op.b);
-                    copy_chunks += crate::ir::copy_chunks(op.b) as u64;
-                } else if is_near_call(op) {
-                    near_calls += 1;
-                }
-                if let Some(slot) = branch_block_mut(op) {
-                    let bid = *slot as usize;
-                    if bid >= orig_blocks.len() {
-                        *slot = u32::MAX;
-                    } else {
-                        let orig_o = orig_blocks[bid];
-                        let comp_o = if orig_o >= n as u32 {
-                            u32::MAX
-                        } else if orig_o >= lo && orig_o < hi {
-                            let co = clo + (orig_o - lo);
-                            if (co as usize) < live_ops {
-                                set_bit(bh, co as usize);
-                            }
-                            co
-                        } else {
-                            if let Some(co) = cmap.map_live_op(orig_o)
-                                && (co as usize) < live_ops
-                            {
-                                set_bit(bh, co as usize);
-                            }
-                            cmap.map_op(orig_o)
-                        };
-                        let nb = c_blocks.len() as u32;
-                        c_blocks.push(comp_o);
-                        *slot = nb;
-                    }
-                } else if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
-                    let bid = ((op.b & !LPAD_CATCH) - 1) as usize;
-                    if let Some(&orig_o) = orig_blocks.get(bid) {
-                        let comp_o = if orig_o >= lo && orig_o < hi {
-                            Some(clo + (orig_o - lo))
-                        } else {
-                            cmap.map_live_op(orig_o)
-                        };
-                        if let Some(co) = comp_o
-                            && (co as usize) < live_ops
-                        {
-                            set_bit(bh, co as usize);
-                        }
-                    }
-                }
-            }
+            let dst = &mut c_ops[clo as usize..clo as usize + (hi - lo) as usize];
+            compact_span(ops, orig_blocks, &cmap, live_ops, lo, hi, clo, dst, &mut stats, false, |idx| {
+                set_bit(bh, idx);
+            });
         }
-        (c_blocks, bound_words, max_copy, copy_chunks, near_calls)
+        (stats.blocks, stats.bound_words, stats.max_copy, stats.copy_chunks, stats.near_calls)
     };
 
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
@@ -749,6 +701,56 @@ impl Backend {
         Ok(())
     }
 
+    /// Chunked `cg_measure` + `encode_scan_chunked` across command buffers capped at `budget` ms.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_measure_scan_chunked(
+        &self,
+        ctx: &MetalContext,
+        ops: &GpuBuffer<Op>,
+        sizes: &GpuBuffer<u32>,
+        op_off: &GpuBuffer<u32>,
+        total: &mut GpuBuffer<u32>,
+        status: &GpuBuffer<u32>,
+        op_live: &GpuBuffer<u32>,
+        block_head: &GpuBuffer<u32>,
+        n_ops: usize,
+        n_scan: usize,
+        strip: bool,
+        far_calls: bool,
+        budget: f64,
+        pending: &mut Vec<concorde_gpu::PendingBatch>,
+        gpu_busy_ms: &mut f64,
+        gpu_wall_ms: &mut f64,
+        max_cb_ms: &mut f64,
+    ) -> Result<(), String> {
+        let m_cap = stages::chunk_cap(budget, 6, 6);
+        let mut lo = 0usize;
+        while lo < n_ops {
+            let hi = (lo + m_cap).min(n_ops);
+            let cb_ms = stages::steps_ms((hi - lo) as u64 * 6, 6);
+            concorde_gpu::safety::check_budget("cg_measure", cb_ms)?;
+            *max_cb_ms = (*max_cb_ms).max(cb_ms);
+            let b = ctx.begin_batch()?;
+            self.encode_measure_range(
+                ctx,
+                ops,
+                sizes,
+                status,
+                op_live,
+                block_head,
+                n_ops,
+                strip,
+                far_calls,
+                lo,
+                hi - lo,
+                &b,
+            );
+            pending.push(b.commit());
+            lo = hi;
+        }
+        self.encode_scan_chunked(ctx, sizes, op_off, total, n_scan, budget, pending, gpu_busy_ms, gpu_wall_ms, max_cb_ms)
+    }
+
     /// Compile `m` into an executable at `path`, keeping every function. One command buffer, one wait.
     pub fn compile(&self, ctx: &MetalContext, m: &ModuleBuf, path: &str, touch: bool) -> Result<CompileTimes, String> {
         self.compile_inner(ctx, m, path, touch, false)
@@ -868,25 +870,10 @@ impl Backend {
                                 set_bit(bh, o as usize);
                             }
                         }
-                        let mut mc = 0u32;
-                        let mut cc = 0u64;
-                        let mut nc = 0u64;
-                        for o in m.ops() {
-                            if o.code == OP_COPYN || o.code == OP_MEMCPY {
-                                mc = mc.max(o.b);
-                                cc += crate::ir::copy_chunks(o.b) as u64;
-                            } else if is_near_call(o) {
-                                nc += 1;
-                            }
-                            if let Some(bid) = crate::cpu::named_block(o)
-                                && let Some(&t) = orig_blocks.get(bid as usize)
-                                && (t as usize) < n
-                            {
-                                set_bit(bh, t as usize);
-                            }
-                        }
+                        let mut acc = (0u64, 0u32, 0u64, 0u64);
+                        scan_ops_bh(m.ops(), n, orig_blocks, bh, &mut acc);
                         let _ = ensure_cap(sc_op_live, ctx, 1)?;
-                        (None, n, n, m.n_blocks, false, m.bound_words, mc, cc, nc)
+                        (None, n, n, m.n_blocks, false, m.bound_words, acc.1, acc.2, acc.3)
                     };
                 Ok((
                     cmap,
@@ -979,45 +966,26 @@ impl Backend {
                 )?;
                 probe_pending.push(b.commit());
             } else {
-                let probe_res: Result<(), String> = (|| {
-                    let m_cap = stages::chunk_cap(budget, 6, 6);
-                    let mut lo = 0usize;
-                    while lo < n_ops {
-                        let hi = (lo + m_cap).min(n_ops);
-                        concorde_gpu::safety::check_budget("cg_measure", stages::steps_ms((hi - lo) as u64 * 6, 6))?;
-                        let b = ctx.begin_batch()?;
-                        self.encode_measure_range(
-                            ctx,
-                            ops_ref,
-                            &*sizes,
-                            &*status,
-                            sc_op_live.as_ref().unwrap(),
-                            sc_block_head.as_ref().unwrap(),
-                            n_ops,
-                            gpu_strip,
-                            false,
-                            lo,
-                            hi - lo,
-                            &b,
-                        );
-                        probe_pending.push(b.commit());
-                        lo = hi;
-                    }
-                    let mut dummy_max = 0.0f64;
-                    self.encode_scan_chunked(
-                        ctx,
-                        &*sizes,
-                        &*op_off,
-                        total,
-                        n_scan,
-                        budget,
-                        &mut probe_pending,
-                        &mut tm.gpu_busy_ms,
-                        &mut tm.gpu_wall_ms,
-                        &mut dummy_max,
-                    )?;
-                    Ok(())
-                })();
+                let mut dummy_max = 0.0f64;
+                let probe_res = self.encode_measure_scan_chunked(
+                    ctx,
+                    ops_ref,
+                    &*sizes,
+                    &*op_off,
+                    total,
+                    &*status,
+                    sc_op_live.as_ref().unwrap(),
+                    sc_block_head.as_ref().unwrap(),
+                    n_ops,
+                    n_scan,
+                    gpu_strip,
+                    false,
+                    budget,
+                    &mut probe_pending,
+                    &mut tm.gpu_busy_ms,
+                    &mut tm.gpu_wall_ms,
+                    &mut dummy_max,
+                );
                 if let Err(e) = probe_res {
                     for p in probe_pending {
                         let _ = p.wait();
@@ -1165,39 +1133,21 @@ impl Backend {
             let mut max_cb_ms = 0.0f64;
             let res: Result<(), String> = (|| {
                 if !pre_measured {
-                    let m_cap = stages::chunk_cap(budget, 6, 6);
-                    let mut lo = 0usize;
-                    while lo < n_ops {
-                        let hi = (lo + m_cap).min(n_ops);
-                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 6, 6);
-                        concorde_gpu::safety::check_budget("cg_measure", cb_ms)?;
-                        max_cb_ms = max_cb_ms.max(cb_ms);
-                        let b = ctx.begin_batch()?;
-                        self.encode_measure_range(
-                            ctx,
-                            bufs.ops,
-                            bufs.sizes,
-                            bufs.status,
-                            bufs.op_live,
-                            bufs.block_head,
-                            n_ops,
-                            bufs.strip,
-                            bufs.far_calls,
-                            lo,
-                            hi - lo,
-                            &b,
-                        );
-                        pending.push(b.commit());
-                        lo = hi;
-                    }
                     // Owned handle to the shared `total` buffer so chunked scan can write the final sum.
                     let mut total_w = bufs.total.reinterpret::<u32>();
-                    self.encode_scan_chunked(
+                    self.encode_measure_scan_chunked(
                         ctx,
+                        bufs.ops,
                         bufs.sizes,
                         bufs.op_off,
                         &mut total_w,
+                        bufs.status,
+                        bufs.op_live,
+                        bufs.block_head,
+                        n_ops,
                         n_scan,
+                        bufs.strip,
+                        bufs.far_calls,
                         budget,
                         &mut pending,
                         &mut tm.gpu_busy_ms,
@@ -1205,12 +1155,41 @@ impl Backend {
                         &mut max_cb_ms,
                     )?;
                 }
-                let mut submit = |label: &str, cb_ms: f64, b: concorde_gpu::CommandBatch| -> Result<(), String> {
+                fn submit_cb(
+                    pending: &mut Vec<concorde_gpu::PendingBatch>,
+                    max_cb_ms: &mut f64,
+                    label: &str,
+                    cb_ms: f64,
+                    b: concorde_gpu::CommandBatch,
+                ) -> Result<(), String> {
                     concorde_gpu::safety::check_budget(label, cb_ms)?;
-                    max_cb_ms = max_cb_ms.max(cb_ms);
+                    *max_cb_ms = (*max_cb_ms).max(cb_ms);
                     pending.push(b.commit());
                     Ok(())
-                };
+                }
+                #[allow(clippy::too_many_arguments)]
+                fn submit_uniform(
+                    ctx: &MetalContext,
+                    budget: f64,
+                    label: &str,
+                    total: usize,
+                    per_item: u64,
+                    long: u64,
+                    mut enc: impl FnMut(usize, usize, &concorde_gpu::CommandBatch),
+                    pending: &mut Vec<concorde_gpu::PendingBatch>,
+                    max_cb_ms: &mut f64,
+                ) -> Result<(), String> {
+                    let cap = stages::chunk_cap(budget, per_item, long);
+                    let mut lo = 0usize;
+                    while lo < total {
+                        let hi = (lo + cap).min(total);
+                        let b = ctx.begin_batch()?;
+                        enc(lo, hi - lo, &b);
+                        submit_cb(pending, max_cb_ms, label, stages::steps_ms((hi - lo) as u64 * per_item, long), b)?;
+                        lo = hi;
+                    }
+                    Ok(())
+                }
                 {
                     let head_ms = stages::steps_ms(zero_words + bufs.n_patches as u64 * 4 + 16, 16);
                     let b = ctx.begin_batch()?;
@@ -1225,21 +1204,19 @@ impl Backend {
                     }
                     self.encode(ctx, m, &bufs, Stage::Layout, &b)?;
                     self.encode(ctx, m, &bufs, Stage::ImagePatch, &b)?;
-                    submit("cg_layout", head_ms, b)?;
+                    submit_cb(&mut pending, &mut max_cb_ms, "cg_layout", head_ms, b)?;
                 }
-                let copy_words = blob_len / 4;
-                if copy_words > 0 {
-                    let c_cap = stages::chunk_cap(budget, 6, 48);
-                    let mut lo = 0usize;
-                    while lo < copy_words {
-                        let hi = (lo + c_cap).min(copy_words);
-                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 6, 48);
-                        let b = ctx.begin_batch()?;
-                        self.encode_image_copy_range(ctx, &bufs, lo, hi - lo, &b);
-                        submit("cg_image_copy", cb_ms, b)?;
-                        lo = hi;
-                    }
-                }
+                submit_uniform(
+                    ctx,
+                    budget,
+                    "cg_image_copy",
+                    blob_len / 4,
+                    6,
+                    48,
+                    |lo, cnt, b| self.encode_image_copy_range(ctx, &bufs, lo, cnt, b),
+                    &mut pending,
+                    &mut max_cb_ms,
+                )?;
                 if n_ops > 0 {
                     let emit_per_op = 5 + self.stencil_steps;
                     let emit_long = ((max_copy >> 5) as u64 + 7).max(emit_per_op);
@@ -1249,8 +1226,7 @@ impl Backend {
                     while lo < n_ops {
                         let (hi, c_steps) = if total_copy_chunks > 0 {
                             let max_steps = stages::budget_steps(budget, emit_long);
-                            let mut hi = lo;
-                            let mut steps = 0u64;
+                            let (mut hi, mut steps) = (lo, 0u64);
                             while hi < n_ops && hi - lo < e_cap {
                                 let op = &ops_slice[hi];
                                 let add = emit_per_op
@@ -1270,49 +1246,45 @@ impl Backend {
                             let hi = (lo + e_cap).min(n_ops);
                             (hi, (hi - lo) as u64 * emit_per_op)
                         };
-                        let cb_ms = stages::steps_ms(c_steps, emit_long);
                         let b = ctx.begin_batch()?;
                         self.encode_emit_range(ctx, m, &bufs, lo, hi - lo, &b);
-                        submit("cg_emit", cb_ms, b)?;
+                        submit_cb(&mut pending, &mut max_cb_ms, "cg_emit", stages::steps_ms(c_steps, emit_long), b)?;
                         lo = hi;
                     }
                 }
-                if bufs.n_relocs > 0 {
-                    let r_cap = stages::chunk_cap(budget, 3, 12);
-                    let mut lo = 0usize;
-                    while lo < bufs.n_relocs {
-                        let hi = (lo + r_cap).min(bufs.n_relocs);
-                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 3, 12);
-                        let b = ctx.begin_batch()?;
-                        self.encode_reloc_range(ctx, m, &bufs, lo, hi - lo, &b);
-                        submit("cg_reloc", cb_ms, b)?;
-                        lo = hi;
-                    }
-                }
-                if bufs.n_unwind > 0 {
-                    let u_cap = stages::chunk_cap(budget, 12, 12);
-                    let mut lo = 0usize;
-                    while lo < bufs.n_unwind {
-                        let hi = (lo + u_cap).min(bufs.n_unwind);
-                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 12, 12);
-                        let b = ctx.begin_batch()?;
-                        self.encode_unwind_range(ctx, &bufs, lo, hi - lo, &b);
-                        submit("cg_unwind", cb_ms, b)?;
-                        lo = hi;
-                    }
-                }
-                if bufs.out_pages > 0 {
-                    let s_cap = stages::chunk_cap(budget, 66, 66);
-                    let mut lo = 0usize;
-                    while lo < bufs.out_pages {
-                        let hi = (lo + s_cap).min(bufs.out_pages);
-                        let cb_ms = stages::steps_ms((hi - lo) as u64 * 66, 66);
-                        let b = ctx.begin_batch()?;
-                        self.encode_sha_range(ctx, &bufs, lo, hi - lo, &b);
-                        submit("cg_sha_pages", cb_ms, b)?;
-                        lo = hi;
-                    }
-                }
+                submit_uniform(
+                    ctx,
+                    budget,
+                    "cg_reloc",
+                    bufs.n_relocs,
+                    3,
+                    12,
+                    |lo, cnt, b| self.encode_reloc_range(ctx, m, &bufs, lo, cnt, b),
+                    &mut pending,
+                    &mut max_cb_ms,
+                )?;
+                submit_uniform(
+                    ctx,
+                    budget,
+                    "cg_unwind",
+                    bufs.n_unwind,
+                    12,
+                    12,
+                    |lo, cnt, b| self.encode_unwind_range(ctx, &bufs, lo, cnt, b),
+                    &mut pending,
+                    &mut max_cb_ms,
+                )?;
+                submit_uniform(
+                    ctx,
+                    budget,
+                    "cg_sha_pages",
+                    bufs.out_pages,
+                    66,
+                    66,
+                    |lo, cnt, b| self.encode_sha_range(ctx, &bufs, lo, cnt, b),
+                    &mut pending,
+                    &mut max_cb_ms,
+                )?;
                 Ok(())
             })();
             if let Err(e) = res {

@@ -251,19 +251,7 @@ fn lex_toks_slow(ex: &mut Expander, text: &str, span: PmSpan) -> Result<Vec<PmTo
             kind::ERROR => return Err(format!("cannot lex `{s}`")),
             k => {
                 let suffix_len = if aux[i] != NO_SYM { suffix_len(k, s) } else { 0 };
-                let lk = match k {
-                    kind::LIT_BYTE => 0,
-                    kind::LIT_CHAR => 1,
-                    kind::LIT_INT => 2,
-                    kind::LIT_FLOAT => 3,
-                    kind::LIT_STR => 4,
-                    kind::LIT_RAW_STR => 5,
-                    kind::LIT_BYTE_STR => 6,
-                    kind::LIT_RAW_BYTE_STR => 7,
-                    kind::LIT_C_STR => 8,
-                    _ => 9,
-                };
-                let (lk, hashes, sym) = super::input::literal_parts(lk, s, suffix_len);
+                let (lk, hashes, sym) = super::input::literal_parts(super::input::lit_kind(k), s, suffix_len);
                 t.tag = tag::LIT;
                 t.kind = lk;
                 t.hashes = hashes;

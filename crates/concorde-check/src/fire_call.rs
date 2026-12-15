@@ -8,6 +8,18 @@ use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::Status;
 
+/// Copies `s` into `stack` when it fits, else into `heap`, detaching its lifetime from `self.s.tcx`.
+#[inline]
+pub(crate) fn copy_list<'a, const N: usize>(s: &[u32], stack: &'a mut [u32; N], heap: &'a mut Vec<u32>) -> &'a [u32] {
+    if s.len() <= N {
+        stack[..s.len()].copy_from_slice(s);
+        &stack[..s.len()]
+    } else {
+        *heap = s.to_vec();
+        heap.as_slice()
+    }
+}
+
 /// Whether closure `n` has a parameter without a type annotation (whose type the expected signature gives).
 fn untyped_params(b: &crate::ast::Body, n: u32) -> bool {
     b.children(n).any(|c| b.kind[c as usize] == k::PARAM && b.fl(c) & k::F_HAS_TY == 0)
@@ -144,18 +156,8 @@ impl Chk<'_> {
         let e = self.ent(h);
         match e[0] {
             tk::FN_DEF => {
-                let mut fargs_stack = [0u32; 8];
-                let fargs_heap: Vec<u32>;
-                let fargs: &[u32] = {
-                    let s = self.list_ref(e[2]);
-                    if s.len() <= 8 {
-                        fargs_stack[..s.len()].copy_from_slice(s);
-                        &fargs_stack[..s.len()]
-                    } else {
-                        fargs_heap = s.to_vec();
-                        &fargs_heap
-                    }
-                };
+                let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
+                let fargs = copy_list(self.list_ref(e[2]), &mut fargs_stack, &mut fargs_heap);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
                 // A delegated fn's call of a callee that takes `self`, with a target: the target's tail is the
                 // receiver, adjusted toward the callee alone (`prep/deleg.rs`).
@@ -313,18 +315,8 @@ impl Chk<'_> {
                 Fire::Done
             }
             tk::FN_PTR => {
-                let mut l_stack = [0u32; 10];
-                let l_heap: Vec<u32>;
-                let l: &[u32] = {
-                    let s = self.list_ref(e[1]);
-                    if s.len() <= 10 {
-                        l_stack[..s.len()].copy_from_slice(s);
-                        &l_stack[..s.len()]
-                    } else {
-                        l_heap = s.to_vec();
-                        &l_heap
-                    }
-                };
+                let (mut l_stack, mut l_heap) = ([0u32; 10], Vec::new());
+                let l = copy_list(self.list_ref(e[1]), &mut l_stack, &mut l_heap);
                 self.call_args(bi, g, args, &l[1..l.len() - 1], l[l.len() - 1], l[0]);
                 Fire::Done
             }
@@ -333,18 +325,8 @@ impl Chk<'_> {
                     let a = self.list_ref(e[2]);
                     a[a.len() - 2]
                 };
-                let mut sl_stack = [0u32; 10];
-                let sl_heap: Vec<u32>;
-                let sl: &[u32] = {
-                    let s = self.list_ref(self.ent(sig)[1]);
-                    if s.len() <= 10 {
-                        sl_stack[..s.len()].copy_from_slice(s);
-                        &sl_stack[..s.len()]
-                    } else {
-                        sl_heap = s.to_vec();
-                        &sl_heap
-                    }
-                };
+                let (mut sl_stack, mut sl_heap) = ([0u32; 10], Vec::new());
+                let sl = copy_list(self.list_ref(self.ent(sig)[1]), &mut sl_stack, &mut sl_heap);
                 self.call_args(bi, g, args, &sl[1..sl.len() - 1], sl[sl.len() - 1], 0);
                 Fire::Done
             }
@@ -377,18 +359,8 @@ impl Chk<'_> {
                 Some(l[1..l.len() - 1].to_vec())
             }
             tk::FN_DEF => {
-                let mut fargs_stack = [0u32; 8];
-                let fargs_heap: Vec<u32>;
-                let fargs: &[u32] = {
-                    let s = self.list_ref(e[2]);
-                    if s.len() <= 8 {
-                        fargs_stack[..s.len()].copy_from_slice(s);
-                        &fargs_stack[..s.len()]
-                    } else {
-                        fargs_heap = s.to_vec();
-                        &fargs_heap
-                    }
-                };
+                let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
+                let fargs = copy_list(self.list_ref(e[2]), &mut fargs_stack, &mut fargs_heap);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
                 let sig = if ctor { self.ctor_sig(bi, e[1], fargs) } else { self.inst_sig(bi, e[1], fargs) };
                 sig.map(|(ins, _)| ins.to_vec())

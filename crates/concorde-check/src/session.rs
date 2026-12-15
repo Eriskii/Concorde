@@ -103,6 +103,16 @@ impl<'w> Session<'w> {
         }
     }
 
+    fn run_wave(&mut self, tcx: &mut Tcx, bodies: &[crate::ast::Body]) -> Vec<TypedBody> {
+        let t = std::mem::replace(tcx, self.spare.take().expect("spare interner"));
+        let refs: Vec<&crate::ast::Body> = bodies.iter().collect();
+        let mut chk = Chk::new(self.f, self.w, Solver::new(self.w, t), &self.lang, refs);
+        chk.run();
+        let out = chk.typed();
+        self.spare = Some(std::mem::replace(tcx, chk.into_solver().tcx));
+        out
+    }
+
     /// Checks the anonymous consts of signatures (`prep::prepare_sig_consts`) as one wave and keeps them by
     /// `(fn, header node)`: their `def` is the fn they belong to, so they cannot live in `typed`.
     pub fn check_sig_consts(&mut self, tcx: &mut Tcx, bodies: Vec<crate::ast::Body>) {
@@ -110,18 +120,8 @@ impl<'w> Session<'w> {
             return;
         }
         let keys: Vec<(u32, u32)> = bodies.iter().map(|b| (b.def, b.sig_len)).collect();
-        let t = std::mem::replace(tcx, self.spare.take().expect("spare interner"));
-        let refs: Vec<&crate::ast::Body> = bodies.iter().collect();
-        let solver = Solver::new(self.w, t);
-        let mut chk = Chk::new(self.f, self.w, solver, &self.lang, refs);
-        chk.run();
-        let out = chk.typed();
-        let solver = chk.into_solver();
-        self.spare = Some(std::mem::replace(tcx, solver.tcx));
-        let map = Arc::make_mut(&mut self.sig_consts);
-        for (k, tb) in keys.into_iter().zip(out) {
-            map.insert(k, Arc::new(tb));
-        }
+        let out = self.run_wave(tcx, &bodies);
+        Arc::make_mut(&mut self.sig_consts).extend(keys.into_iter().zip(out.into_iter().map(Arc::new)));
     }
 
     /// Takes the results of `check_sig_consts_on` (the signature consts checked elsewhere, into the interner this
@@ -164,7 +164,7 @@ impl<'w> Session<'w> {
         self.closed = true;
     }
 
-    /// `fill` with results already shared and mapped (`exec::run_typed_shared`, `Shared::of`).
+    /// `fill` with results already shared and mapped (`exec::run_typed_shared`).
     pub fn fill_shared(&mut self, by_def: FxMap<u32, Arc<TypedBody>>, closures: FxMap<u32, (u32, u32)>) {
         if self.typed.is_empty() && self.closures.is_empty() {
             (self.typed, self.closures) = (Arc::new(by_def), Arc::new(closures));
@@ -194,14 +194,7 @@ impl<'w> Session<'w> {
             return;
         }
         let t0 = std::time::Instant::now();
-        let t = std::mem::replace(tcx, self.spare.take().expect("spare interner"));
-        let refs: Vec<&crate::ast::Body> = bodies.iter().collect();
-        let solver = Solver::new(self.w, t);
-        let mut chk = Chk::new(self.f, self.w, solver, &self.lang, refs);
-        chk.run();
-        let out = chk.typed();
-        let solver = chk.into_solver();
-        self.spare = Some(std::mem::replace(tcx, solver.tcx));
+        let out = self.run_wave(tcx, &bodies);
         let (map, clos) = (Arc::make_mut(&mut self.typed), Arc::make_mut(&mut self.closures));
         for tb in out {
             for c in &tb.closures {

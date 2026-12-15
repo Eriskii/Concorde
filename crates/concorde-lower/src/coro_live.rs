@@ -374,24 +374,24 @@ impl Fx<'_, '_, '_> {
     fn coro_patch(&mut self, flow: &Flow, an: &Analysis, lay: &CoroLayout) -> R<()> {
         let c = self.coro.as_ref().unwrap();
         let (env, n_up) = (c.env, c.n_up as usize);
-        let FieldsShapeOffsets(up_offs) = FieldsShapeOffsets::of(&lay.layout);
+        let up_offs = match &lay.layout.fields {
+            concorde_layout::data::FieldsShape::Arbitrary { offsets, .. } => offsets.as_slice(),
+            _ => &[],
+        };
         // Frame room for the objects nothing saves, one area.
         let mut fr = vec![u32::MAX; c.objs.len()];
         let mut area = 0u32;
         for (o, ob) in c.objs.iter().enumerate().skip(n_up + 1) {
             if an.obj_local[o] == u32::MAX {
-                let a = ob.align.max(1);
-                area = area.next_multiple_of(a);
+                area = area.next_multiple_of(ob.align.max(1));
                 fr[o] = area;
                 area += ob.size;
             }
         }
         let base = if area > 0 { self.b.slot_bytes(area.max(32), 16) } else { 0 };
         let c = self.coro.as_ref().unwrap();
-        let addr_ops = c.addr_ops.clone();
-        let tag_ops = c.tag_ops.clone();
+        let (addr_ops, tag_ops, zero) = (c.addr_ops.clone(), c.tag_ops.clone(), c.zero);
         let tag_ty = int_ir(lay.tag);
-        let zero = c.zero;
         let ops = self.b.m.ops.as_mut_slice();
         let mut bound = self.b.m.bound_words as i64;
         let mut put = |ops: &mut [Op], i: usize, new: Op| {
@@ -406,8 +406,7 @@ impl Fx<'_, '_, '_> {
             } else if o == n_up {
                 Op { code: OP_ADDI, ty: TY_I64, flags: 0, d, a: env, b: lay.tag_offset as u32 + off }
             } else if an.obj_local[o] != u32::MAX {
-                let at = lay.local_offsets[an.obj_local[o] as usize] as u32;
-                Op { code: OP_ADDI, ty: TY_I64, flags: 0, d, a: env, b: at + off }
+                Op { code: OP_ADDI, ty: TY_I64, flags: 0, d, a: env, b: lay.local_offsets[an.obj_local[o] as usize] as u32 + off }
             } else {
                 Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d, a: base + fr[o] + off, b: 0 }
             };
@@ -420,33 +419,26 @@ impl Fx<'_, '_, '_> {
             let i = flow.base + i;
             let new = match f {
                 Fold::NotTaken => Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 },
-                Fold::Taken => {
-                    let (_, t) = (ops[i].a, ops[i].b);
-                    Op { code: OP_JMPZ, ty: TY_I8, flags: 0, d: 0, a: zero, b: t }
-                }
+                Fold::Taken => Op { code: OP_JMPZ, ty: TY_I8, flags: 0, d: 0, a: zero, b: ops[i].b },
             };
             put(ops, i, new);
         }
         self.b.m.bound_words = bound as u64;
         // Save what is live at each suspension point; restore it where it resumes and before its drop path.
         let c = self.coro.as_ref().unwrap();
-        let (saves, restores, resumes, drops) =
-            (c.saves.clone(), c.restores.clone(), c.resumes.clone(), c.drop_paths.clone());
-        let tmp = c.scratch[0];
+        let (saves, restores, resumes, drops, tmp) =
+            (c.saves.clone(), c.restores.clone(), c.resumes.clone(), c.drop_paths.clone(), c.scratch[0]);
         for k in 0..saves.len() {
             let units: Vec<(Unit, u64)> = an.saved_units[k]
                 .iter()
                 .map(|&u| (an.units[u], lay.local_offsets[an.unit_local[u] as usize]))
                 .collect();
-            self.b.place(saves[k].0);
-            for &(u, at) in &units {
-                self.move_unit(u, env, at, tmp, true);
-            }
-            self.b.br(saves[k].1);
-            for (blk, to) in [(restores[k].0, resumes[k]), (restores[k].1, drops[k])] {
+            for (blk, to, save) in
+                [(saves[k].0, saves[k].1, true), (restores[k].0, resumes[k], false), (restores[k].1, drops[k], false)]
+            {
                 self.b.place(blk);
                 for &(u, at) in &units {
-                    self.move_unit(u, env, at, tmp, false);
+                    self.move_unit(u, env, at, tmp, save);
                 }
                 self.b.br(to);
             }
@@ -459,8 +451,7 @@ impl Fx<'_, '_, '_> {
     fn move_unit(&mut self, u: Unit, env: Slot, at: u64, tmp: Slot, save: bool) {
         let mut done = 0;
         while done < u.size {
-            let left = u.size - done;
-            let (ty, n) = match left {
+            let (ty, n) = match u.size - done {
                 16.. if (u.off + done).is_multiple_of(16) && u.size == 16 => (TY_I128, 16),
                 8.. => (TY_I64, 8),
                 4.. => (TY_I32, 4),
@@ -474,18 +465,6 @@ impl Fx<'_, '_, '_> {
                 self.b.load(ty, u.off + done, tmp, 0);
             }
             done += n;
-        }
-    }
-}
-
-/// The upvar and tag offsets of a coroutine layout (its outer fields).
-struct FieldsShapeOffsets(Vec<u64>);
-
-impl FieldsShapeOffsets {
-    fn of(l: &concorde_layout::Layout) -> Self {
-        match &l.fields {
-            concorde_layout::data::FieldsShape::Arbitrary { offsets, .. } => FieldsShapeOffsets(offsets.clone()),
-            _ => FieldsShapeOffsets(vec![]),
         }
     }
 }
@@ -572,46 +551,23 @@ impl Analysis {
             v
         };
         let nu = units.len();
-        // Split 16-byte `TY_I128` ABI pairs (`OP_RETVAL sub=0/1`, `OP_PARAM`, `OP_PARAMSTK`) and 2-word `TY_I64`
-        // copies/loads create two 8-byte units `[d..d+8)` and `[d+8..d+16)`. Taking `&d` via `OP_FRAMEADDR(d)`
-        // reaches the entire 16-byte value, so both halves must escape and be read together.
+        // Split 16-byte `TY_I128` ABI pairs and 2-word `TY_I64` copies/loads create two 8-byte units; taking `&d`
+        // via `OP_FRAMEADDR(d)` reaches all 16 bytes, so both halves must escape and be read together.
         let mut pair16: FxSet<u32> = FxSet::default();
         for w in ops.windows(2) {
             let (a, b) = (w[0], w[1]);
-            let is_pair = match (a.code, b.code) {
-                (OP_RETVAL, OP_RETVAL) => {
-                    a.ty == TY_I64 && b.ty == TY_I64 && (a.flags & 7) == 0 && (b.flags & 7) == 1 && b.d == a.d + 8
+            if a.code == b.code && a.ty == TY_I64 && b.ty == TY_I64 && b.d == a.d + 8 {
+                let is_pair = match a.code {
+                    OP_RETVAL => (a.flags & 7) == 0 && (b.flags & 7) == 1,
+                    OP_PARAM => (a.flags & 7) <= 6 && (b.flags & 7) == (a.flags & 7) + 1 && a.d.is_multiple_of(16),
+                    OP_PARAMSTK => a.d.is_multiple_of(16) && b.a == a.a + 8,
+                    OP_COPY => a.d.is_multiple_of(8) && b.a == a.a + 8,
+                    OP_LOAD => a.d.is_multiple_of(8) && b.a == a.a && b.b == a.b + 8,
+                    _ => false,
+                };
+                if is_pair {
+                    pair16.insert(a.d);
                 }
-                (OP_PARAM, OP_PARAM) => {
-                    a.ty == TY_I64
-                        && b.ty == TY_I64
-                        && (a.flags & 7) <= 6
-                        && (b.flags & 7) == (a.flags & 7) + 1
-                        && a.d.is_multiple_of(16)
-                        && b.d == a.d + 8
-                }
-                (OP_PARAMSTK, OP_PARAMSTK) => {
-                    a.ty == TY_I64
-                        && b.ty == TY_I64
-                        && a.d.is_multiple_of(16)
-                        && b.d == a.d + 8
-                        && b.a == a.a + 8
-                }
-                (OP_COPY, OP_COPY) => {
-                    a.ty == TY_I64 && b.ty == TY_I64 && a.d.is_multiple_of(8) && b.d == a.d + 8 && b.a == a.a + 8
-                }
-                (OP_LOAD, OP_LOAD) => {
-                    a.ty == TY_I64
-                        && b.ty == TY_I64
-                        && a.d.is_multiple_of(8)
-                        && b.d == a.d + 8
-                        && b.a == a.a
-                        && b.b == a.b + 8
-                }
-                _ => false,
-            };
-            if is_pair {
-                pair16.insert(a.d);
             }
         }
         // Per op: unit reads and writes; units whose address is taken (never constant); entry-defined units.
@@ -696,18 +652,45 @@ impl Analysis {
         sin[entry] = Some(vec![Val::Top; nu]);
         let mut work = vec![entry];
         let mut visits = vec![0usize; nb];
-        let decide = |st: &[Val], op: &Op, unit_at: &dyn Fn(u32) -> Option<usize>| -> Option<Fold> {
-            if !matches!(op.code, OP_JMPZ | OP_JMPNZ) {
-                return None;
+        let mut walk_bb = |b: usize, st: &mut [Val], on_op: &mut dyn FnMut(usize, Option<Fold>, &[usize], &[Val])| -> usize {
+            let (s, e) = flow.blocks[b];
+            for i in s..e {
+                let op = &ops[i];
+                match op.code {
+                    OP_CONST if op.ty == TY_I8 => {
+                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
+                            st[u] = Val::C(op.a as u8);
+                        }
+                    }
+                    OP_COPY if op.ty == TY_I8 => {
+                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
+                            st[u] = unit_at(op.a).filter(|&a| tracked[a]).map_or(Val::Top, |a| st[a]);
+                        }
+                    }
+                    _ => {
+                        for &(u, _) in &per_op[i].writes {
+                            st[u as usize] = Val::Top;
+                        }
+                    }
+                }
+                let fold = matches!(op.code, OP_JMPZ | OP_JMPNZ)
+                    .then(|| unit_at(op.a).filter(|&u| tracked[u]))
+                    .flatten()
+                    .and_then(|u| match st[u] {
+                        Val::C(v) => Some(if (v == 0) == (op.code == OP_JMPZ) { Fold::Taken } else { Fold::NotTaken }),
+                        Val::Top => None,
+                    });
+                let (to, term) = Flow::exit(op);
+                tg.clear();
+                if let Some(id) = to && fold != Some(Fold::NotTaken) {
+                    flow.targets(id, &mut tg);
+                }
+                on_op(i, fold, &tg, st);
+                if term || fold == Some(Fold::Taken) {
+                    return i + 1;
+                }
             }
-            let u = unit_at(op.a)?;
-            if !tracked[u] {
-                return None;
-            }
-            match st[u] {
-                Val::C(v) => Some(if (v == 0) == (op.code == OP_JMPZ) { Fold::Taken } else { Fold::NotTaken }),
-                Val::Top => None,
-            }
+            e
         };
         while let Some(b) = work.pop() {
             visits[b] += 1;
@@ -715,59 +698,22 @@ impl Analysis {
                 return Err("coroutine analysis: constant propagation does not settle".into());
             }
             let mut st = sin[b].clone().unwrap();
-            let (s, e) = flow.blocks[b];
-            for i in s..e {
-                let op = &ops[i];
-                // Transfer.
-                match op.code {
-                    OP_CONST if op.ty == TY_I8 => {
-                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
-                            st[u] = Val::C(op.a as u8);
+            walk_bb(b, &mut st, &mut |_, _, targets, st| {
+                for &t in targets {
+                    let ch = match &mut sin[t] {
+                        None => {
+                            sin[t] = Some(st.to_vec());
+                            true
                         }
-                    }
-                    OP_COPY if op.ty == TY_I8 => {
-                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
-                            st[u] = unit_at(op.a).filter(|&a| tracked[a]).map_or(Val::Top, |a| st[a]);
-                        }
-                    }
-                    _ => {
-                        for &(u, _) in &per_op[i].writes {
-                            st[u as usize] = Val::Top;
-                        }
+                        Some(x) => x.iter_mut().zip(st).fold(false, |ch, (a, &bv)| {
+                            if *a != bv && *a != Val::Top { *a = Val::Top; true } else { ch }
+                        }),
+                    };
+                    if ch && !work.contains(&t) {
+                        work.push(t);
                     }
                 }
-                let fold = decide(&st, op, &unit_at);
-                let (to, term) = Flow::exit(op);
-                if let Some(id) = to
-                    && fold != Some(Fold::NotTaken)
-                {
-                    flow.targets(id, &mut tg);
-                    for &t in &tg {
-                        let ch = match &mut sin[t] {
-                            None => {
-                                sin[t] = Some(st.clone());
-                                true
-                            }
-                            Some(x) => {
-                                let mut ch = false;
-                                for (a, &bv) in x.iter_mut().zip(&st) {
-                                    if *a != bv && *a != Val::Top {
-                                        *a = Val::Top;
-                                        ch = true;
-                                    }
-                                }
-                                ch
-                            }
-                        };
-                        if ch && !work.contains(&t) {
-                            work.push(t);
-                        }
-                    }
-                }
-                if term || fold == Some(Fold::Taken) {
-                    break;
-                }
-            }
+            });
         }
         // The decided branches, and per block the ops that run and the edges out (relative op, target block).
         let mut folds: FxMap<usize, Fold> = FxMap::default();
@@ -775,47 +721,16 @@ impl Analysis {
         let mut stop = vec![0usize; nb];
         for b in 0..nb {
             let Some(mut st) = sin[b].clone() else { continue };
-            let (s, e) = flow.blocks[b];
-            stop[b] = e;
-            for i in s..e {
-                let op = &ops[i];
-                match op.code {
-                    OP_CONST if op.ty == TY_I8 => {
-                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
-                            st[u] = Val::C(op.a as u8);
-                        }
-                    }
-                    OP_COPY if op.ty == TY_I8 => {
-                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
-                            st[u] = unit_at(op.a).filter(|&a| tracked[a]).map_or(Val::Top, |a| st[a]);
-                        }
-                    }
-                    _ => {
-                        for &(u, _) in &per_op[i].writes {
-                            st[u as usize] = Val::Top;
-                        }
-                    }
-                }
-                let fold = decide(&st, op, &unit_at);
+            stop[b] = walk_bb(b, &mut st, &mut |i, fold, targets, _| {
                 if let Some(f) = fold {
                     folds.insert(i, f);
                 }
-                let (to, term) = Flow::exit(op);
-                if let Some(id) = to
-                    && fold != Some(Fold::NotTaken)
-                {
-                    flow.targets(id, &mut tg);
-                    for &t in &tg {
-                        edges[b].push((i, t));
-                    }
+                for &t in targets {
+                    edges[b].push((i, t));
                 }
-                if term || fold == Some(Fold::Taken) {
-                    stop[b] = i + 1;
-                    break;
-                }
-            }
+            });
         }
-        let reached: Vec<bool> = sin.iter().map(|s| s.is_some()).collect();
+        let reached: Vec<bool> = sin.iter().map(Option::is_some).collect();
 
         // 2. Forward: objects that need storage, borrowed objects, objects whose storage may have ended.
         let w = n_objs.div_ceil(64).max(1);
@@ -935,14 +850,7 @@ impl Analysis {
             }
             live
         };
-        let mut preds: Vec<Vec<usize>> = vec![vec![]; nb];
-        for b in 0..nb {
-            for &(_, t) in &edges[b] {
-                if !preds[t].contains(&b) {
-                    preds[t].push(b);
-                }
-            }
-        }
+        let preds = build_preds(nb, &edges);
         while let Some(b) = work.pop() {
             visits[b] += 1;
             if visits[b] > MAX_VISITS * 8 {
@@ -1039,42 +947,35 @@ impl Analysis {
             f.sort_unstable();
             variant_fields.push(f);
         }
-        // 5. Storage conflicts: saved objects needed at the same point; slot units conflict with everything (always
-        // live, as rustc's drop flags).
+        // 5. Storage conflicts: saved objects needed at the same point; slot units conflict with everything.
         let mut conflicts = vec![0u64; (n * n).div_ceil(64)];
         for a in 0..n {
             for b in 0..n {
                 if a >= n_saved_objs || b >= n_saved_objs {
-                    let i = a * n + b;
-                    conflicts[i / 64] |= 1 << (i % 64);
+                    set(&mut conflicts, a * n + b);
                 }
             }
         }
         let saved_list: Vec<usize> = (fixed..n_objs).filter(|&o| any_obj[o]).collect();
         if !saved_list.is_empty() {
-            let observe = |rs: &[u64], conflicts: &mut Vec<u64>| {
+            let observe = |rs: &[u64], conflicts: &mut [u64]| {
                 let cur: Vec<usize> = saved_list.iter().copied().filter(|&o| bit(rs, o)).collect();
                 for &a in &cur {
                     for &b in &cur {
-                        let i = obj_local[a] as usize * n + obj_local[b] as usize;
-                        conflicts[i / 64] |= 1 << (i % 64);
+                        set(conflicts, obj_local[a] as usize * n + obj_local[b] as usize);
                     }
                 }
             };
             for b in 0..nb {
-                let Some(rs0) = rs_in[b].clone() else { continue };
-                let (s, _) = flow.blocks[b];
-                let (mut rs, mut bo, mut dd) = (rs0, bo_in[b].clone(), dd_in[b].clone());
-                let mut pend = vec![0u64; w];
-                // (As rustc, at each op after its early effects and at the block's end, not at its entry: a landing
-                // pad's entry joins states its storage-ending marker cuts down.)
-                for i in s..stop[b] {
-                    if evs[i].is_empty() {
-                        continue;
+                let Some(mut rs) = rs_in[b].clone() else { continue };
+                let (mut bo, mut dd, mut pend) = (bo_in[b].clone(), dd_in[b].clone(), vec![0u64; w]);
+                // (As rustc, after each op's early effects and at block end, not at entry: pads cut down joins.)
+                for i in flow.blocks[b].0..stop[b] {
+                    if !evs[i].is_empty() {
+                        step(i, &mut rs, &mut bo, &mut dd, &mut pend);
+                        observe(&rs, &mut conflicts);
+                        after(i, &mut rs, &bo, &mut pend);
                     }
-                    step(i, &mut rs, &mut bo, &mut dd, &mut pend);
-                    observe(&rs, &mut conflicts);
-                    after(i, &mut rs, &bo, &mut pend);
                 }
                 observe(&rs, &mut conflicts);
             }
@@ -1117,4 +1018,16 @@ impl Analysis {
             shape: CoroShape { locals, variant_fields, conflicts },
         })
     }
+}
+
+pub(crate) fn build_preds(nb: usize, edges: &[Vec<(usize, usize)>]) -> Vec<Vec<usize>> {
+    let mut preds: Vec<Vec<usize>> = vec![vec![]; nb];
+    for (b, es) in edges.iter().enumerate() {
+        for &(_, t) in es {
+            if !preds[t].contains(&b) {
+                preds[t].push(b);
+            }
+        }
+    }
+    preds
 }

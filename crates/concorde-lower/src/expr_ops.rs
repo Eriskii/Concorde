@@ -158,20 +158,25 @@ impl Fx<'_, '_, '_> {
         self.int_lit_u64(n, ty).filter(|&v| v <= u32::MAX as u64).map(|v| v as u32)
     }
 
-    /// Whether literal RHS `imm` statically guarantees panic-free division, remainder, or shift on `(ty, signed)`.
-    #[inline]
-    fn const_div_rem_shift_ok(op: u32, ty: u8, signed: bool, imm: u64) -> bool {
-        if ty > TY_I64 {
-            return false;
+    /// Returns `(ir_ty, signed, imm)` if `op` with literal `rhs` can emit panic-free const div/rem/shift.
+    fn const_div_rem_shift_args(&mut self, op: u32, lt: u32, rt: u32, rhs: u32) -> Option<(u8, bool, u64)> {
+        if !matches!(op, k::B_DIV | k::B_REM | k::B_SHL | k::B_SHR)
+            || (lt != rt && !matches!(op, k::B_SHL | k::B_SHR))
+        {
+            return None;
         }
-        match op {
+        let (ty, signed) = self.cx.tint(lt).filter(|&(t, _)| t <= TY_I64)?;
+        let (rty, _) = self.cx.tint(rt).filter(|&(t, _)| t <= TY_I64)?;
+        let imm = self.int_lit_u64(rhs, rty)?;
+        let ok = match op {
             k::B_SHL | k::B_SHR => imm < bits(ty) as u64,
             k::B_DIV | k::B_REM => {
                 let all_ones = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
                 imm != 0 && (!signed || imm != all_ones)
             }
             _ => false,
-        }
+        };
+        ok.then_some((ty, signed, imm))
     }
 
     /// Emits panic-free constant division, remainder (with power-of-two `OP_LSHRI`/`OP_ANDI` strength reduction for
@@ -451,36 +456,25 @@ impl Fx<'_, '_, '_> {
                 k::B_BITXOR => (OP_XORI, bit_lim),
                 _ => (0, 0),
             };
-            if code != 0 {
-                if let Some(imm) = self.int_lit_u32(kids[1], ty).filter(|&v| v <= lim) {
-                    let (lv, _) = self.expr_t(kids[0])?;
-                    let l = self.sc(lv, ty)?;
-                    let d = self.take_sc_dest(n, ty);
-                    self.b.imm(code, ty, d, l, imm);
-                    return Ok(V::Sc(d, ty));
-                }
-                if op != k::B_SUB
-                    && let Some(imm) = self.int_lit_u32(kids[0], ty).filter(|&v| v <= lim)
-                {
-                    let (rv, _) = self.expr_t(kids[1])?;
-                    let r = self.sc(rv, ty)?;
-                    let d = self.take_sc_dest(n, ty);
-                    self.b.imm(code, ty, d, r, imm);
-                    return Ok(V::Sc(d, ty));
-                }
+            if code != 0
+                && let Some((other, imm)) = self
+                    .int_lit_u32(kids[1], ty)
+                    .filter(|&v| v <= lim)
+                    .map(|imm| (kids[0], imm))
+                    .or_else(|| {
+                        (op != k::B_SUB)
+                            .then(|| self.int_lit_u32(kids[0], ty).filter(|&v| v <= lim).map(|imm| (kids[1], imm)))
+                            .flatten()
+                    })
+            {
+                let (ov, _) = self.expr_t(other)?;
+                let s = self.sc(ov, ty)?;
+                let d = self.take_sc_dest(n, ty);
+                self.b.imm(code, ty, d, s, imm);
+                return Ok(V::Sc(d, ty));
             }
         }
-        // Direct panic-free constant division/remainder (with unsigned power-of-two shift/mask strength reduction)
-        // and constant in-range shift (`x << C`, `x >> C` with `C < bits(ty)` -> 1-op `OP_SHLI`/`OP_LSHRI`/`OP_ASHRI`).
-        if matches!(op, k::B_DIV | k::B_REM | k::B_SHL | k::B_SHR)
-            && (lt == rt || matches!(op, k::B_SHL | k::B_SHR))
-            && let Some((ty, signed)) = self.cx.tint(lt)
-            && ty <= TY_I64
-            && let Some((rty, _)) = self.cx.tint(rt)
-            && rty <= TY_I64
-            && let Some(imm) = self.int_lit_u64(kids[1], rty)
-            && Self::const_div_rem_shift_ok(op, ty, signed, imm)
-        {
+        if let Some((ty, signed, imm)) = self.const_div_rem_shift_args(op, lt, rt, kids[1]) {
             let (lv, _) = self.expr_t(kids[0])?;
             let l = self.sc(lv, ty)?;
             let d = self.take_sc_dest(n, ty);
@@ -509,8 +503,7 @@ impl Fx<'_, '_, '_> {
             self.b.place(ne_blk);
             // Different addresses: `==` is false, `!=` true, the others order by address.
             if op == k::B_EQ || op == k::B_NE {
-                let c = self.konst(TY_I8, (op == k::B_NE) as u64);
-                self.b.copy(TY_I8, res, c);
+                self.set_flag(res, (op == k::B_NE) as u64);
             } else {
                 self.b.copy(TY_I8, res, ba);
             }
@@ -548,13 +541,8 @@ impl Fx<'_, '_, '_> {
         self.b.copy(TY_I8, res, ls);
         self.flush_temps(mark)?;
         let (rhs, done) = (self.b.new_block(), self.b.new_block());
-        if is_and {
-            self.b.jmp_nz(ls, rhs);
-            self.goto(done);
-        } else {
-            self.b.jmp_z(ls, rhs);
-            self.goto(done);
-        }
+        if is_and { self.b.jmp_nz(ls, rhs) } else { self.b.jmp_z(ls, rhs) };
+        self.goto(done);
         self.b.place(rhs);
         let (rv, _) = self.expr_t(r)?;
         let rs = self.sc(rv, TY_I8)?;
@@ -604,8 +592,7 @@ impl Fx<'_, '_, '_> {
                 let np = self.obj(tl.size, tl.align);
                 self.store_v(np, v, &tl);
                 let flag = self.flag_slot();
-                let one = self.konst(TY_I8, 1);
-                self.b.copy(TY_I8, flag, one);
+                self.set_flag(flag, 1);
                 let e = self.new_ent(np, t, flag);
                 self.temps.push(e);
                 Some((np, e))
@@ -614,8 +601,7 @@ impl Fx<'_, '_, '_> {
             };
             self.drop_assigned(kids[0], pl, pt)?;
             if let Some((np, e)) = pending {
-                let z = self.konst(TY_I8, 0);
-                self.b.copy(TY_I8, e.flag, z);
+                self.set_flag(e.flag, 0);
                 self.temps.retain(|x| x.seq != e.seq);
                 v = self.load_v(np, &tl);
             }
@@ -809,15 +795,7 @@ impl Fx<'_, '_, '_> {
         {
             return self.overloaded_assign_op(op, kids[0], kids[1], lt, rt);
         }
-        if matches!(op, k::B_DIV | k::B_REM | k::B_SHL | k::B_SHR)
-            && (lt == rt || matches!(op, k::B_SHL | k::B_SHR))
-            && let Some((ty, signed)) = self.cx.tint(lt)
-            && ty <= TY_I64
-            && let Some((rty, _)) = self.cx.tint(rt)
-            && rty <= TY_I64
-            && let Some(imm) = self.int_lit_u64(kids[1], rty)
-            && Self::const_div_rem_shift_ok(op, ty, signed, imm)
-        {
+        if let Some((ty, signed, imm)) = self.const_div_rem_shift_args(op, lt, rt, kids[1]) {
             let (pl, _) = self.place_adj(kids[0])?;
             let l = self.ld(pl, ty);
             let d = self.tmp(ty);

@@ -138,16 +138,11 @@ impl<'m> Fx<'_, '_, 'm> {
             let (v, t) = self.arg_value(a)?;
             if self.unwinds && i + 1 < nodes.len() && self.cx.needs_drop(t) {
                 let pl = match v {
-                    V::Mem(p) => Some(p),
-                    V::Sc(s, _) => Some(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
-                    V::Zst => Some(self.obj(0, 1)),
+                    V::Mem(p) => p,
+                    V::Sc(s, _) => Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None },
+                    V::Zst => self.obj(0, 1),
                 };
-                if let Some(pl) = pl {
-                    // Always initialized: a constant 1 is its flag.
-                    let one = self.konst(TY_I8, 1);
-                    let e = self.new_ent(pl, t, one);
-                    self.arg_ents.push(e);
-                }
+                self.hold_part(pl, t, false);
             }
             vals.push((v, t));
         }

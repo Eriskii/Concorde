@@ -152,40 +152,6 @@ impl PhaseSched {
         }
     }
 
-    /// Starts parallel NLL borrow checking beside session setup and lowering on non-macro-host builds, returning the
-    /// handle plus any `ordered` bodies kept alive by the caller when borrowck does not run.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_borrowck(
-        &self,
-        cfg: &Cfg,
-        run: bool,
-        ordered: Vec<Arc<concorde_check::typed::TypedBody>>,
-        verdicts: &[concorde_check::exec::Verdict],
-        facts: &concorde_check::facts::Facts,
-        sw: &concorde_ty::solve_cpu::World,
-        tcx: &concorde_ty::solve_cpu::Tcx,
-        dump: &concorde_ty::dump::Dump<'_>,
-        own: Vec<u32>,
-    ) -> (Option<crate::borrowck::Running>, Vec<Arc<concorde_check::typed::TypedBody>>) {
-        if !run {
-            return (None, ordered);
-        }
-        crate::borrowck::start(cfg, *self, ordered, verdicts, facts, sw, tcx, dump, own)
-    }
-
-    /// Joins the parallel borrow check before `dump`/`world`/`facts` are dropped and before codegen starts, returning
-    /// the owned `TypedBody` vector so the caller can parallel-drop it beside codegen.
-    pub(crate) fn finish_borrowck(
-        &self,
-        bck: Option<crate::borrowck::Running>,
-        sc: &mut crate::score::Score,
-        ex: &Expander,
-        facts: &concorde_check::facts::Facts,
-        user_file: &str,
-    ) -> Result<Vec<Arc<concorde_check::typed::TypedBody>>, String> {
-        crate::borrowck::finish(bck, sc, ex, facts, user_file)
-    }
-
     /// Runs `cpu` concurrently beside `driver` when the machine has spare capacity (`can_overlap`), else sequentially.
     pub(crate) fn co_run<A: Send, B>(&self, driver: impl FnOnce() -> B, cpu: impl FnOnce() -> A + Send) -> (A, B) {
         if self.can_overlap() {
@@ -264,7 +230,7 @@ pub(crate) struct CoCheckOut {
     pub shared: Shared,
     pub new_tcx: concorde_ty::solve_cpu::Tcx,
     pub adts: (concorde_layout::AdtTable, f64),
-    pub sig: Result<Vec<concorde_check::ast::Body>, String>,
+    pub sig: Result<(), String>,
     pub sig_done: Option<crate::sig::SigTyped>,
     pub sig_left: Option<Vec<concorde_check::ast::Body>>,
     pub ahead: Ahead,

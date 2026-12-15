@@ -177,6 +177,38 @@ impl Expander {
         self.pm_received(node, d, out)
     }
 
+    /// Runs a batch of proc-macro jobs on the host and counts their invocations.
+    pub(super) fn pm_expand_many(&mut self, jobs: &[PmJob]) -> Vec<Result<PmOut, String>> {
+        let host = self.pm.as_ref().expect("proc macros set up").host.clone();
+        self.pm.as_mut().unwrap().invocations += jobs.len();
+        let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = Services { ex: self, node: NO_NODE };
+        h.expand_many(jobs, &mut cx)
+    }
+
+    /// The token stream of an attribute's arguments (`#[attr(args)]` -> `args`; `#[attr]` -> empty).
+    pub(super) fn pm_attr_args(&self, lo: usize, hi: usize) -> Vec<PmTok> {
+        let (_, _, path_end) = self.pm_attr_path(lo, hi);
+        if path_end < hi && kind::is_open(self.toks.kind[path_end]) {
+            self.pm_tokens(&[Piece::Run(path_end + 1, hi - 1)])
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Marks a body attribute target and its sibling attribute dead and removes it from `pm.body_targets`.
+    fn pm_kill_body_attr(&mut self, node: u32, attr: u32) {
+        let end = self.arena.end(node as usize);
+        self.dead[node as usize + 1..end].fill(1);
+        let attr_end = self.arena.end(attr as usize);
+        if !(node as usize..end).contains(&(attr as usize)) {
+            self.dead[attr as usize..attr_end].fill(1);
+        }
+        if let Some(pm) = self.pm.as_mut() {
+            pm.body_targets.remove(&node);
+        }
+    }
+
     /// What the host made of an invocation of `d` at `node`: the output tokens, or the error (reported as `pm_run`
     /// says).
     pub(super) fn pm_received(
@@ -303,15 +335,8 @@ impl Expander {
     pub(crate) fn pm_attr(&mut self, item: u32, attr: u32, m: u32, (lo, hi): (usize, usize)) -> Result<Out, String> {
         let n = item as usize;
         let d = self.pm_decl(m).ok_or("not a proc macro")?;
-        let (_, _, path_end) = self.pm_attr_path(lo, hi);
-        // `#[attr(args)]`: the arguments inside the delimiters; `#[attr]`: none.
-        let args = if path_end < hi && kind::is_open(self.toks.kind[path_end]) {
-            vec![super::input::Piece::Run(path_end + 1, hi - 1)]
-        } else {
-            vec![]
-        };
         let g = self.pm_begin(m, lo as u32, hi as u32);
-        let attr_toks = self.pm_tokens(&args);
+        let attr_toks = self.pm_attr_args(lo, hi);
         let pieces = self.pm_configured(n, false, attr);
         let input = self.pm_tokens(&pieces);
         // The item is consumed: nothing inside it is expanded any more.
@@ -473,25 +498,10 @@ impl Expander {
         if d.kind != ATTR {
             return Err(format!("`{}` is not an attribute macro", d.name));
         }
-        let (_, _, path_end) = self.pm_attr_path(lo, hi);
-        let args = if path_end < hi && kind::is_open(self.toks.kind[path_end]) {
-            vec![super::input::Piece::Run(path_end + 1, hi - 1)]
-        } else {
-            vec![]
-        };
         let g = self.pm_begin(m, lo as u32, hi as u32);
-        let attr_toks = self.pm_tokens(&args);
+        let attr_toks = self.pm_attr_args(lo, hi);
         let input = self.pm_tokens(&self.pm_configured(node as usize, false, attr));
-        // Consumed: nothing inside it expands any more; an expression's attribute (its sibling) goes with it.
-        let end = self.arena.end(node as usize);
-        self.dead[node as usize + 1..end].fill(1);
-        let attr_end = self.arena.end(attr as usize);
-        if !(node as usize..end).contains(&(attr as usize)) {
-            self.dead[attr as usize..attr_end].fill(1);
-        }
-        if let Some(pm) = self.pm.as_mut() {
-            pm.body_targets.remove(&node);
-        }
+        self.pm_kill_body_attr(node, attr);
         let out = self.pm_run(node, &d, g, Some(attr_toks), input)?;
         self.pm_append(&out, self.crate_of(node)).map(|_| ())
     }
@@ -516,20 +526,14 @@ impl Expander {
                 if d.kind != BANG {
                     return None;
                 }
-                let input = this.pm_tokens(&[super::input::Piece::Run(call.args.0, call.args.1)]);
+                let input = this.pm_tokens(&[Piece::Run(call.args.0, call.args.1)]);
                 (call.path_tok, call.args.1 as u32, None, input)
             } else {
                 if d.kind != ATTR {
                     return None;
                 }
                 let (lo, hi) = call.args;
-                let (_, _, path_end) = this.pm_attr_path(lo, hi);
-                let args = if path_end < hi && kind::is_open(this.toks.kind[path_end]) {
-                    vec![super::input::Piece::Run(path_end + 1, hi - 1)]
-                } else {
-                    vec![]
-                };
-                let attr_toks = this.pm_tokens(&args);
+                let attr_toks = this.pm_attr_args(lo, hi);
                 let input = this.pm_tokens(&this.pm_configured(node as usize, false, attr));
                 (lo as u32, hi as u32, Some(attr_toks), input)
             };
@@ -569,13 +573,7 @@ impl Expander {
         if jobs.is_empty() {
             return results;
         }
-        let host = self.pm.as_ref().expect("proc macros set up").host.clone();
-        self.pm.as_mut().unwrap().invocations += jobs.len();
-        let mut raw = {
-            let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cx = Services { ex: self, node: NO_NODE };
-            h.expand_many(&jobs, &mut cx)
-        };
+        let mut raw = self.pm_expand_many(&jobs);
         if raw.len() != jobs.len() {
             raw = (0..jobs.len()).map(|_| Err("proc-macro host: outputs missing".into())).collect();
         }
@@ -595,15 +593,7 @@ impl Expander {
         out: Result<PmOut, String>,
     ) -> Result<(), String> {
         if attr != NO_NODE {
-            let end = self.arena.end(node as usize);
-            self.dead[node as usize + 1..end].fill(1);
-            let attr_end = self.arena.end(attr as usize);
-            if !(node as usize..end).contains(&(attr as usize)) {
-                self.dead[attr as usize..attr_end].fill(1);
-            }
-            if let Some(pm) = self.pm.as_mut() {
-                pm.body_targets.remove(&node);
-            }
+            self.pm_kill_body_attr(node, attr);
         }
         let toks = self.pm_received(node, &decl, out)?;
         self.pm_append(&toks, self.crate_of(node)).map(|_| ())

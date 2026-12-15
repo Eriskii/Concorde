@@ -48,7 +48,7 @@ impl Places<'_> {
 
     /// The place of node `n` of `b` (the nearest node up the tree that has a token; `NONE`: the body's first such
     /// node).
-    fn node(&self, b: &Body, n: u32) -> Option<String> {
+    pub(crate) fn node(&self, b: &Body, n: u32) -> Option<String> {
         let mut x = n;
         for _ in 0..4096 {
             if x == NONE || x as usize >= b.len() {
@@ -93,36 +93,24 @@ pub struct Found {
     pub node_kind: &'static str,
 }
 
-/// A `Found` with only node `n` of `tb` filled in.
-fn of_node(tb: &TypedBody, n: u32) -> Found {
-    let node_kind = tb.body.kind.get(n as usize).map_or("-", |&k| concorde_syntax::ast::kind_name(k));
-    Found { def: tb.def, kind: 0, msg: String::new(), at: None, node: n, node_kind }
+fn make_found(tb: &TypedBody, places: &Places, kind: u8, msg: String, node: u32) -> Found {
+    let node_kind = tb.body.kind.get(node as usize).map_or("-", |&k| concorde_syntax::ast::kind_name(k));
+    Found { def: tb.def, kind, msg, at: places.node(&tb.body, node), node, node_kind }
 }
 
 /// The errors of a typed body that is not clean (its verdict's when the body carries none).
 fn of_body(places: &Places, tb: &TypedBody, v: &Verdict) -> Vec<Found> {
-    let mut out: Vec<Found> = tb
-        .errors
-        .iter()
-        .map(|e| Found {
-            def: tb.def,
-            kind: e.kind,
-            msg: e.msg.clone(),
-            at: places.node(&tb.body, e.node),
-            ..of_node(tb, e.node)
-        })
-        .collect();
+    let mut out: Vec<Found> =
+        tb.errors.iter().map(|e| make_found(tb, places, e.kind, e.msg.clone(), e.node)).collect();
     if out.is_empty() && *v != Verdict::Clean {
         let (kind, msg) = match v {
             Verdict::Unsupported(u) => (ek::UNSUPPORTED, format!("unsupported: {u}")),
             Verdict::TypeError(m) => (ek::MISMATCH, m.clone()),
             Verdict::ErrorType(k) => (ek::ERROR_TYPE, format!("this {k} has an error type")),
-            Verdict::InferLeft(k) => {
-                (ek::INFER_LEFT, format!("type annotations needed: this {k} has an undecided type"))
-            }
+            Verdict::InferLeft(k) => (ek::INFER_LEFT, format!("type annotations needed: this {k} has an undecided type")),
             Verdict::Clean => unreachable!(),
         };
-        out.push(Found { def: tb.def, kind, msg, at: places.node(&tb.body, NONE), ..of_node(tb, NONE) });
+        out.push(make_found(tb, places, kind, msg, NONE));
     }
     out
 }

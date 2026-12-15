@@ -405,32 +405,10 @@ mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Adj, Chk, Lang};
     use crate::exec::Verdict;
-    use crate::facts::Facts;
+    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
     use concorde_resolve::consts::{dk, res};
     use concorde_ty::consts::{tf, tk};
-    use concorde_ty::interner::TyView;
-    use concorde_ty::solve_cpu::world::DefInfo;
-    use concorde_ty::solve_cpu::{Solver, Tcx, World};
-
-    fn base_tcx() -> Tcx {
-        let mut ents = vec![[0u32; 4]];
-        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
-            ents.push([k_, 0, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::INT, i, 0, 0]);
-        }
-        for i in 0..6 {
-            ents.push([tk::UINT, i, 0, 0]);
-        }
-        for i in 0..4 {
-            ents.push([tk::FLOAT, i, 0, 0]);
-        }
-        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
-        ents.push([tk::TUPLE, 1, 0, 0]);
-        let pool = vec![0u32];
-        Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len())
-    }
+    use concorde_ty::solve_cpu::Solver;
 
     /// Regression for `parley::style::font::{impl#0}::empty`:
     /// `Self::List(Cow::Borrowed(&[]))` must defer unifying `&[?E; 0]` with `&?B` until `Self::List`
@@ -439,8 +417,7 @@ mod tests {
     fn self_variant_cow_borrowed_empty_array_unsizes_to_slice() {
         let mut tcx = base_tcx();
         let empty = tcx.intern_list(&[]);
-        // Defs:
-        // 0=mod, 1=struct FontVariation, 2=enum Cow<B>, 3=variant Cow::Borrowed, 4=field Borrowed.0 (&B),
+        // Defs: 0=mod, 1=struct FontVariation, 2=enum Cow<B>, 3=variant Cow::Borrowed, 4=field Borrowed.0 (&B),
         // 5=enum FontVariations, 6=variant FontVariations::List, 7=field List.0 (Cow<[FontVariation]>),
         // 8=impl FontVariations, 9=fn empty() -> FontVariations
         let fv_item_ty = tcx.mk(tk::ADT, 1, empty);
@@ -450,73 +427,42 @@ mod tests {
         let param_b = tcx.mk(tk::PARAM, 0, 1);
         let ref_param_b = tcx.mk(tk::REF, param_b, 0);
         let fvs_ty = tcx.mk(tk::ADT, 5, empty);
-        let fn_list = tcx.intern_list(&[0, fvs_ty]);
-        let fn_ty = tcx.mk(tk::FN_PTR, fn_list, 0);
+        let fn_ty = fn_sig(&mut tcx, &[], fvs_ty);
         tcx.freeze();
 
-        let n_defs = 11usize;
         let sym_list = 0u32;
-        let mut w = World {
-            defs: vec![DefInfo::default(); n_defs],
-            gen_total: vec![0; n_defs],
-            gen_own: vec![0; n_defs],
-            ty_of: vec![0; n_defs],
-            lang: vec![0; n_defs],
-            dflags: vec![0; n_defs],
-            pred_first: vec![0; n_defs],
-            pred_count: vec![0; n_defs],
-            impl_trait: vec![NONE; n_defs],
-            tseg: vec![[0, NONE, 0]; n_defs],
-            spec_parent: vec![],
-            lang_def: concorde_ty::solve_cpu::world::LangDefs([NONE; concorde_ty::solve_cpu::consts::LANG.len()]),
-            ..Default::default()
-        };
-        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
-        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 0, node: 0 };
-        w.defs[2] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
+        let mut w = empty_world(11);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::STRUCT, 0, 0);
+        w.defs[2] = def(dk::ENUM, 0, 0);
         w.gen_total[2] = 1;
         w.gen_own[2] = 1;
-        w.defs[3] = DefInfo { kind: dk::VARIANT, parent: 2, name: 0, node: 0 };
+        w.defs[3] = def(dk::VARIANT, 2, 0);
         w.gen_total[3] = 1;
-        w.defs[4] = DefInfo { kind: dk::FIELD, parent: 3, name: 0, node: 0 };
+        w.defs[4] = def(dk::FIELD, 3, 0);
         w.ty_of[4] = ref_param_b;
-        w.defs[5] = DefInfo { kind: dk::ENUM, parent: 0, name: 0, node: 0 };
-        w.defs[6] = DefInfo { kind: dk::VARIANT, parent: 5, name: sym_list, node: 0 };
-        w.defs[7] = DefInfo { kind: dk::FIELD, parent: 6, name: 0, node: 0 };
+        w.defs[5] = def(dk::ENUM, 0, 0);
+        w.defs[6] = def(dk::VARIANT, 5, sym_list);
+        w.defs[7] = def(dk::FIELD, 6, 0);
         w.ty_of[7] = cow_slice;
-        w.defs[8] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: 0 };
+        w.defs[8] = def(dk::IMPL, 0, 0);
         w.ty_of[8] = fvs_ty;
-        w.defs[9] = DefInfo { kind: dk::FN, parent: 8, name: 2, node: 0 };
+        w.defs[9] = def(dk::FN, 8, 2);
         w.ty_of[9] = fn_ty;
         // Register CoerceUnsized with no impls so `Cow` is not treated as a CoerceUnsized pointer.
-        w.defs[10] = DefInfo { kind: dk::TRAIT, parent: 0, name: 0, node: 0 };
+        w.defs[10] = def(dk::TRAIT, 0, 0);
         w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1] = 10;
 
-        let mut f = Facts {
-            syms: vec!["List".into(), "B".into(), "empty".into()],
-            ctor: vec![2; n_defs],
-            has_self: vec![false; n_defs],
-            module_of: vec![0; n_defs],
-            parents: vec![NONE; n_defs],
-            gen_total: w.gen_total.clone(),
-            krate: vec![0; n_defs],
-            crate_features: vec![vec![]],
-            crate_edition: vec![2024],
-            ..Default::default()
-        };
+        let mut f = empty_facts(&w);
+        f.syms = vec!["List".into(), "B".into(), "empty".into()];
         f.ctor[3] = 1;
         f.ctor[6] = 1;
         f.fields.insert(3, vec![4]);
         f.fields.insert(6, vec![7]);
         f.variants.insert(5, vec![6]);
-        f.parents[8] = 0;
-        f.parents[9] = 8;
 
         // Build AST for `fn empty() -> FontVariations { Self::List(Cow::Borrowed(&[])) }`.
         let mut b = Body { def: 9, ..Default::default() };
-        let push = |b: &mut Body, kind, flags, payload, parent| b.push(kind, flags, payload, parent, [0, 0]);
-        let close = |b: &mut Body, n: u32| b.size[n as usize] = b.len() as u32 - n;
-
         let fn_n = push(&mut b, k::FN, 0, 2, NONE);
         let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
         close(&mut b, params_n);
@@ -544,8 +490,7 @@ mod tests {
         close(&mut b, fn_n);
 
         let lang = Lang::new(&f);
-        let solver = Solver::new(&w, tcx);
-        let mut chk = Chk::new(&f, &w, solver, &lang, vec![&b]);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);

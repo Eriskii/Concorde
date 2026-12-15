@@ -76,7 +76,7 @@ the cores and the GPU. What does not depend on a stage's end runs beside it:
   (`CONCORDE_CG=cpu` forces the CPU twin). When fewer than half of the ops are live (`live_ops * 2 < m.n_ops`, e.g.
   ~18k of 2.4M ops on `std` hello), `Backend` compacts only the live ops, dense branch targets, function starts, and
   unwind record indices into persistent `Scratch` Metal buffers (`concorde_gpu::ensure_cap`), dispatching ~130x fewer
-  GPU threads with zero per-call `MTLBuffer` churn on repeated compiles; outputs `<= 32 MiB` emit into a reusable
+  GPU threads with zero per-call `MTLBuffer` churn on repeated compiles; outputs `<= 512 MiB` emit into a reusable
   unified-memory `GpuBuffer` and flush via parallel `pwrite`s (avoiding `MAP_SHARED` vnode wiring and `touch` faults).
   Dense modules keep the 1-bit `op_live` bitmask path. Any live function rejected by the GPU falls through seamlessly
   to the CPU stub-and-retry loop.
@@ -207,11 +207,10 @@ and the ones the tools, gates.sh and docs/AGENTS.md use.
 
 **Safety and limits** (never loosened to make something pass): `CONCORDE_GPU_MAX_MS` (a command buffer's GPU time
 limit), `CONCORDE_GPU_ABORT_MS` (the wait that aborts the process), `CONCORDE_GPU_LOCK` (the cross-process GPU lock;
-never `0`), `CONCORDE_GPU_UNBOUNDED=1` (allows the GPU expander while not yet time-bounded),
-the fuel limits (docs/GPU-SAFETY.md), `CONCORDE_MAX_RSS_MB` (the driver aborts past this much memory, default 10240),
-`CONCORDE_PROC_MACRO_TIMEOUT` (seconds a macro host may take to answer, default 120), `CONCORDE_PM_HOSTS` (the most
-macro host processes a round's proc macros run on, default half the cores; `1` for macros that keep state between
-invocations).
+never `0`), the fuel limits (docs/GPU-SAFETY.md), `CONCORDE_MAX_RSS_MB` (the driver aborts past this much memory,
+default 10240), `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a macro host may take to answer, default 120),
+`CONCORDE_PM_HOSTS` (the most macro host processes a round's proc macros run on, default half the cores; `1` for macros
+that keep state between invocations).
 
 **Hardware capabilities & backend selection:** `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`,
 `cpu:16`, `gpu`, `no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery

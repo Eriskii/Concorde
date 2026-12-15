@@ -43,16 +43,13 @@ impl Fx<'_, '_, '_> {
                 if signed {
                     // overflow upward when b > 0 for add (or b < 0 for sub).
                     let z = self.konst(ty, 0);
-                    let neg = self.tmp(TY_I8);
-                    self.b.bin(OP_ICMP_SLT, ty, neg, b, z);
+                    let neg = self.b.cmp_new(OP_ICMP_SLT, ty, b, z);
                     let (up, down) = (self.b.new_block(), self.b.new_block());
                     let go_down = if add {
                         neg
                     } else {
-                        let n2 = self.tmp(TY_I8);
                         let one = self.konst(TY_I8, 1);
-                        self.b.bin(OP_XOR, TY_I8, n2, neg, one);
-                        n2
+                        self.b.bin_new(OP_XOR, TY_I8, neg, one)
                     };
                     self.b.jmp_nz(go_down, down);
                     self.goto(up);
@@ -72,13 +69,9 @@ impl Fx<'_, '_, '_> {
             "three_way_compare" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);
                 let (ty, signed) = self.cx.tint(vals[0].1).ok_or("int")?;
-                let (lt, gt) = (self.tmp(TY_I8), self.tmp(TY_I8));
                 let code = if signed { OP_ICMP_SLT } else { OP_ICMP_ULT };
-                self.b.bin(code, ty, lt, a, b);
-                self.b.bin(code, ty, gt, b, a);
-                let r = self.tmp(TY_I8);
-                self.b.bin(OP_SUB, TY_I8, r, gt, lt);
-                Ok(V::Sc(r, TY_I8))
+                let (lt, gt) = (self.b.cmp_new(code, ty, a, b), self.b.cmp_new(code, ty, b, a));
+                Ok(V::Sc(self.b.bin_new(OP_SUB, TY_I8, gt, lt), TY_I8))
             }
             "rotate_left" | "rotate_right" => {
                 let (a, b) = (sc(self, 0)?, sc(self, 1)?);

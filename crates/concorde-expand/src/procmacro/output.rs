@@ -133,7 +133,16 @@ impl Expander {
                 Some(s)
             };
             if let Some(sp) = sp.filter(|x| x.file != NO_FILE) {
-                pm.ext_pos.push((lo, hi, sp));
+                // Coalesce contiguous synthesized runs with the same `PmSpan` (common across `quote!` outputs),
+                // keeping `ext_span(lo)` exact while shrinking `ext_pos` by ~10-30x.
+                if let Some(last) = pm.ext_pos.last_mut()
+                    && last.2 == sp
+                    && lo <= last.1 + 1
+                {
+                    last.1 = hi;
+                } else {
+                    pm.ext_pos.push((lo, hi, sp));
+                }
             }
         }
         (lo, hi)

@@ -53,10 +53,11 @@ fn apply_units(args: &[String]) {
     }
 }
 
-/// Honors `--fast`, `-Oz`, `-C opt-level=fast|z`, and `-C strip=symbols|true` by setting `CONCORDE_STRIP_SYMS=1`
-/// (when unset) before worker threads start so local `LC_SYMTAB` symbols are stripped automatically.
-fn apply_strip_symbols(args: &[String]) {
-    if codegen_opts(args).strip_symbols() && std::env::var_os("CONCORDE_STRIP_SYMS").is_none() {
+/// Honors `--fast`, `-Oz`, `-C opt-level=fast|z`, `-C strip=symbols|true`, and unpinned Cargo `build_script_build`
+/// defaults by setting `CONCORDE_STRIP_SYMS=1` (when unset) before worker threads start so local `LC_SYMTAB` symbols
+/// are stripped automatically unless `-C strip=none|false|debuginfo` opts out.
+fn apply_strip_symbols(args: &[String], build_script: bool) {
+    if codegen_opts(args).effective_strip_symbols(build_script) && std::env::var_os("CONCORDE_STRIP_SYMS").is_none() {
         // SAFETY: called strictly single-threaded in `wants_gpu()` (`__mod_init_func`) or in `main()` before
         // `concorde_gpu::boot::main_entered()` releases boot threads or spawns any worker threads.
         unsafe { std::env::set_var("CONCORDE_STRIP_SYMS", "1") };
@@ -88,13 +89,14 @@ fn wants_gpu() -> bool {
         if !rustc::builds_program(&rargs) {
             return false;
         }
+        let bs = is_cargo_build_script(&rargs);
         apply_units(&args);
-        apply_strip_symbols(&rargs);
+        apply_strip_symbols(&rargs, bs);
         let caps = concorde_cpu::Capabilities::global();
         if !caps.has_gpu() {
             return false;
         }
-        if is_cargo_build_script(&rargs) {
+        if bs {
             // Cap global `cpu_threads` to 3..=4 before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`)
             // spawns so concurrent Cargo `build_script_build` processes share CPU cleanly without 288-thread thrash.
             let mut bs_caps = caps;
@@ -126,7 +128,7 @@ fn wants_gpu() -> bool {
         return false;
     }
     apply_units(&args);
-    apply_strip_symbols(&args);
+    apply_strip_symbols(&args, false);
     concorde_cpu::Capabilities::global().has_gpu()
 }
 
@@ -325,9 +327,25 @@ impl CodegenOpts {
         self.last(name).map(|v| !matches!(v, Some("n" | "no" | "off" | "false")))
     }
 
+    /// Whether the command line explicitly passed `-O*`, `--fast`, or `-C opt-level=...`.
+    fn has_explicit_opt_level(&self) -> bool {
+        self.last("opt-level").is_some()
+    }
+
     /// The active optimization mode (`concorde_lower::opt_mode::*`, last `-O*` / `--fast` / `-C opt-level=...` wins).
     fn opt_mode(&self) -> u8 {
         parse_opt_mode(self.last("opt-level").flatten())
+    }
+
+    /// The effective optimization mode: explicit `-O*` / `--fast` / `-C opt-level=...` always wins; unpinned Cargo
+    /// `build_script_build` compilations with no explicit opt flag default to `opt_mode::FAST` (full typeck + NLL
+    /// borrowck remain on, skipping heavy peephole/ICF/symbol-mangling on throwaway build scripts).
+    fn effective_opt_mode(&self, build_script: bool) -> u8 {
+        if build_script && !self.has_explicit_opt_level() {
+            concorde_lower::opt_mode::FAST
+        } else {
+            self.opt_mode()
+        }
     }
 
     /// rustc's default: debug assertions on in Default (`-O0`) and `--fast`, off in `1..=254` (`-O1..3,s,z,4+`).
@@ -343,13 +361,22 @@ impl CodegenOpts {
     }
 
     /// Whether local `LC_SYMTAB` symbols should be stripped: explicit `-C strip=symbols|true`, or automatically in
-    /// `--fast` / `-Oz` (`-C opt-level=fast|z`), unless `-C strip=none|false|debuginfo` explicitly opts out.
-    fn strip_symbols(&self) -> bool {
+    /// `--fast` / `-Oz` / unpinned Cargo `build_script_build` (when no opt flag was given), unless
+    /// `-C strip=none|false|debuginfo` explicitly opts out.
+    fn effective_strip_symbols(&self, build_script: bool) -> bool {
         match self.last("strip") {
             Some(Some("symbols" | "true")) => true,
             Some(Some("none" | "false" | "debuginfo")) => false,
-            _ => matches!(self.opt_mode(), concorde_lower::opt_mode::FAST | concorde_lower::opt_mode::OZ),
+            _ => matches!(
+                self.effective_opt_mode(build_script),
+                concorde_lower::opt_mode::FAST | concorde_lower::opt_mode::OZ
+            ),
         }
+    }
+
+    #[cfg(test)]
+    fn strip_symbols(&self) -> bool {
+        self.effective_strip_symbols(false)
     }
 }
 
@@ -389,7 +416,7 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
             default_threads()
         }
     });
-    let opt_mode = cg.opt_mode();
+    let opt_mode = cg.effective_opt_mode(build_script);
     pipeline::Cfg {
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
@@ -463,7 +490,7 @@ fn main() {
             Ok(rustc::Job::Build(cfg, out)) => {
                 let t0 = std::time::Instant::now();
                 apply_units(&args);
-                apply_strip_symbols(rargs);
+                apply_strip_symbols(rargs, is_cargo_build_script(rargs));
                 concorde_gpu::boot::main_entered();
                 concorde_cpu::crash::install();
                 return run(*cfg, None, Some(out), t0);
@@ -475,7 +502,8 @@ fn main() {
         }
     }
     apply_units(&args);
-    apply_strip_symbols(rustc_args.as_deref().unwrap_or(&args));
+    let strip_args = rustc_args.as_deref().unwrap_or(&args);
+    apply_strip_symbols(strip_args, rustc_args.is_some() && is_cargo_build_script(strip_args));
     // The boot constructor's threads (device creation, the helpers) wait for this: dyld is done with the process start.
     concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
@@ -697,5 +725,31 @@ mod tests {
 
         assert!(!cfg_of(&args(&["--fast"]), 2021).no_borrowck);
         assert!(cfg_of(&args(&["--fast", "--no-borrowck"]), 2021).no_borrowck);
+    }
+
+    #[test]
+    fn build_script_defaults_to_fast_and_strips_symbols_unless_overridden() {
+        use concorde_lower::opt_mode;
+        // Unpinned Cargo build script with no explicit opt flag -> FAST + strip symbols.
+        let plain = codegen_opts(&args(&["--crate-name", "build_script_build", "build.rs"]));
+        assert!(!plain.has_explicit_opt_level());
+        assert_eq!(plain.effective_opt_mode(true), opt_mode::FAST);
+        assert!(plain.effective_strip_symbols(true));
+        // Non-build-script stays DEFAULT and unstripped.
+        assert_eq!(plain.effective_opt_mode(false), opt_mode::DEFAULT);
+        assert!(!plain.effective_strip_symbols(false));
+        // Explicit `-C strip=none` opts out of stripping on build scripts while keeping FAST.
+        let no_strip = codegen_opts(&args(&["--crate-name", "build_script_build", "-C", "strip=none", "build.rs"]));
+        assert_eq!(no_strip.effective_opt_mode(true), opt_mode::FAST);
+        assert!(!no_strip.effective_strip_symbols(true));
+        // Explicit `-O0` / `-C opt-level=0` / `-O2` overrides build-script FAST default.
+        let explicit_o0 = codegen_opts(&args(&["--crate-name", "build_script_build", "-C", "opt-level=0", "build.rs"]));
+        assert!(explicit_o0.has_explicit_opt_level());
+        assert_eq!(explicit_o0.effective_opt_mode(true), opt_mode::DEFAULT);
+        assert!(!explicit_o0.effective_strip_symbols(true));
+        let explicit_o2 = codegen_opts(&args(&["--crate-name", "build_script_build", "-O2", "build.rs"]));
+        assert!(explicit_o2.has_explicit_opt_level());
+        assert_eq!(explicit_o2.effective_opt_mode(true), opt_mode::O2);
+        assert!(!explicit_o2.effective_strip_symbols(true));
     }
 }

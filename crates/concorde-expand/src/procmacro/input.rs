@@ -194,7 +194,25 @@ impl Expander {
 
     /// The spacing of a token whose text is `lo..hi` in the sources, from the text after it: `Alone` before
     /// whitespace, a comment or the end, `Joint` before punctuation, `JointHidden` before anything else.
+    #[inline]
     pub(crate) fn spacing_after(&self, lo: u32, hi: u32) -> u8 {
+        const SLASH: u8 = 3;
+        const LUT: [u8; 256] = {
+            let mut t = [spacing::JOINT_HIDDEN; 256];
+            t[b' ' as usize] = spacing::ALONE;
+            t[b'\t' as usize] = spacing::ALONE;
+            t[b'\n' as usize] = spacing::ALONE;
+            t[b'\x0C' as usize] = spacing::ALONE;
+            t[b'\r' as usize] = spacing::ALONE;
+            let punct = b"~!@#$%^&*-=+|;:,.<>?";
+            let mut i = 0;
+            while i < punct.len() {
+                t[punct[i] as usize] = spacing::JOINT;
+                i += 1;
+            }
+            t[b'/' as usize] = SLASH;
+            t
+        };
         if lo >= hi {
             return spacing::ALONE;
         }
@@ -203,12 +221,16 @@ impl Expander {
         } else {
             self.src.base.get(hi as usize..).unwrap_or(&[])
         };
-        match rest.first() {
-            None => spacing::ALONE,
-            Some(c) if c.is_ascii_whitespace() => spacing::ALONE,
-            Some(b'/') if matches!(rest.get(1), Some(b'/') | Some(b'*')) => spacing::ALONE,
-            Some(c) if b"~!@#$%^&*-=+|;:,.<>/?".contains(c) => spacing::JOINT,
-            Some(_) => spacing::JOINT_HIDDEN,
+        let Some(&c) = rest.first() else {
+            return spacing::ALONE;
+        };
+        let cls = LUT[c as usize];
+        if cls != SLASH {
+            cls
+        } else if matches!(rest.get(1), Some(b'/') | Some(b'*')) {
+            spacing::ALONE
+        } else {
+            spacing::JOINT
         }
     }
 

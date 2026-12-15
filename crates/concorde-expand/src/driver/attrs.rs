@@ -81,9 +81,19 @@ impl Expander {
             if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 || self.dead[c] != 0 {
                 continue;
             }
-            // A quick test first: some identifier of the attribute is the name of an attribute macro.
+            // Fast reject single-segment outer attributes (`#[inline]`, `#[doc = ...]`, `#[derive(...)]`, `#[allow(..)]`)
+            // in 2 instructions instead of scanning all tokens inside the attribute.
             let (tlo, thi) = (a.tok_lo[c] as usize, (a.tok_hi[c] as usize).min(tlen));
-            if !(tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && self.attr_name(self.toks.aux[i])) {
+            if tlo + 2 < thi
+                && self.toks.kind[tlo + 2] == kind::IDENT
+                && (tlo + 3 >= thi
+                    || !(self.toks.kind[tlo + 3] == kind::PUNCT && self.toks.aux[tlo + 3] == b':' as u32))
+            {
+                let head = self.toks.aux[tlo + 2];
+                if head != self.names.cfg_attr && !self.attr_name(head) {
+                    continue;
+                }
+            } else if !(tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && self.attr_name(self.toks.aux[i])) {
                 continue;
             }
             for (lo, hi) in self.attr_effective(c) {
@@ -178,10 +188,21 @@ impl Expander {
                     if self.dead[n] != 0 {
                         continue;
                     }
-                    // Fast pre-check before touching `pm_attr_target` / `pm_body_attr`: skip attributes containing no
-                    // identifier that matches any proc-macro attribute name.
+                    // Fast pre-check before touching `pm_attr_target` / `pm_body_attr`: reject single-segment non-matching
+                    // attributes (`#[inline]`, `#[allow(..)]`, `#[doc = ..]`, `#[cfg(..)]`) in 2 instructions.
                     let (tlo, thi) = (a.tok_lo[n] as usize, (a.tok_hi[n] as usize).min(tlen));
-                    if (tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && attr_names.contains(&self.toks.aux[i]))
+                    let maybe_match = if a.flags(n) & 1 == 0
+                        && tlo + 2 < thi
+                        && self.toks.kind[tlo + 2] == kind::IDENT
+                        && (tlo + 3 >= thi
+                            || !(self.toks.kind[tlo + 3] == kind::PUNCT && self.toks.aux[tlo + 3] == b':' as u32))
+                    {
+                        let head = self.toks.aux[tlo + 2];
+                        head == self.names.cfg_attr || attr_names.contains(&head)
+                    } else {
+                        (tlo..thi).any(|i| self.toks.kind[i] == kind::IDENT && attr_names.contains(&self.toks.aux[i]))
+                    };
+                    if maybe_match
                         && let Some(t) = self.pm_attr_target(n)
                         && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
                     {
@@ -400,7 +421,7 @@ impl Expander {
         self.custom_derives_of_with(item, None)
     }
 
-    fn custom_derives_of_with(
+    pub(crate) fn custom_derives_of_with(
         &self,
         item: usize,
         mut memo: Option<&mut super::scope::ResolveCtxMemo>,

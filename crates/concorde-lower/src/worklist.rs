@@ -128,7 +128,7 @@ impl OptPolicy {
                 inline_user_combinator: true,
                 inline_auto_mode: 1,
                 inline_core_small: false,
-                inline_max_depth: 2,
+                inline_max_depth: 3,
                 inline_user_max_caller: 1024,
                 inline_generic_max_caller: 256,
             },

@@ -179,7 +179,7 @@ impl ResolveCache {
 /// Per-worker memo of the most recent enclosing `E_BLOCK | MOD | FILE` ancestor's resolution context during a
 /// read-only parallel resolution batch (`prescan_uses` has already ensured `renames` is caught up).
 #[derive(Clone, Copy)]
-pub(super) struct ResolveCtxMemo {
+pub(crate) struct ResolveCtxMemo {
     anchor: u32,
     ctx: ((usize, u64), u16, u32, u32),
 }

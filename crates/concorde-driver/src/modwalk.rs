@@ -18,14 +18,14 @@ enum Tok<'a> {
 
 fn tokens(src: &str) -> Vec<Tok<'_>> {
     let b = src.as_bytes();
-    let mut v = vec![];
+    let mut v = Vec::with_capacity(b.len() / 6);
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
         } else if b[i..].starts_with(b"//") {
-            i = src[i..].find('\n').map_or(b.len(), |k| i + k);
+            i = b[i + 2..].iter().position(|&x| x == b'\n').map_or(b.len(), |k| i + 2 + k);
         } else if b[i..].starts_with(b"/*") {
             let mut depth = 0usize;
             while i < b.len() {
@@ -42,10 +42,22 @@ fn tokens(src: &str) -> Vec<Tok<'_>> {
                     i += 1;
                 }
             }
-        } else if (c == b'r' || c == b'b') && raw_str_start(b, i).is_some() {
-            let (hashes, body) = raw_str_start(b, i).unwrap_or((0, i));
-            let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-            let end = b[body..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |k| body + k);
+        } else if (c == b'r' || c == b'b')
+            && let Some((hashes, body)) = raw_str_start(b, i)
+        {
+            const CLOSE_SMALL: &[u8] = b"\"####";
+            let owned;
+            let close: &[u8] = if hashes <= 4 {
+                &CLOSE_SMALL[..1 + hashes]
+            } else {
+                owned = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect::<Vec<u8>>();
+                &owned
+            };
+            let end = if close.len() == 1 {
+                b[body..].iter().position(|&x| x == b'"').map_or(b.len(), |k| body + k)
+            } else {
+                b[body..].windows(close.len()).position(|w| w == close).map_or(b.len(), |k| body + k)
+            };
             v.push(Tok::Str(&src[body..end]));
             i = (end + close.len()).min(b.len());
         } else if c == b'"' {
@@ -57,15 +69,30 @@ fn tokens(src: &str) -> Vec<Tok<'_>> {
             i = k + 1;
         } else if c == b'\'' {
             // A char literal (`'x'`, `'\n'`, `'"'`) or a lifetime (`'a`): only the former is skipped as a unit.
-            let close = if b.get(i + 1) == Some(&b'\\') { b[i + 2..].iter().position(|&x| x == b'\'') } else { None };
-            // The character after the quote, by its UTF-8 length (`'é'` is four bytes).
-            let n = src[i + 1..].chars().next().map_or(1, char::len_utf8);
-            i = match close {
-                Some(k) => i + 3 + k,
-                None if b.get(i + 1 + n) == Some(&b'\'') => i + 2 + n,
-                None => i + 1,
-            };
-        } else if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
+            let next = b.get(i + 1).copied();
+            if next == Some(b'\\') {
+                i = match b[i + 2..].iter().position(|&x| x == b'\'') {
+                    Some(k) => i + 3 + k,
+                    None => i + 1,
+                };
+            } else {
+                let n = match next {
+                    Some(x) if x < 0x80 => 1,
+                    _ => src[i + 1..].chars().next().map_or(1, char::len_utf8),
+                };
+                i = if b.get(i + 1 + n) == Some(&b'\'') { i + 2 + n } else { i + 1 };
+            }
+        } else if c.is_ascii_alphanumeric() || c == b'_' {
+            let mut k = i + 1;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                k += 1;
+            }
+            if k < b.len() && b[k] >= 0x80 {
+                k = src[k..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(src.len(), |d| k + d);
+            }
+            v.push(Tok::Word(&src[i..k]));
+            i = k;
+        } else if c >= 0x80 {
             let k = src[i..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(src.len(), |k| i + k);
             if k > i {
                 v.push(Tok::Word(&src[i..k]));
@@ -125,6 +152,10 @@ fn is_cfg_test_attr(t: &[Tok<'_>], at: usize) -> bool {
 /// named by a file with text `src` (`file_dir`: the file's parent directory, for `include*!` paths; `mod_dir`: where
 /// its own module's children live). When `include_tests` is false, `#[cfg(test)]` modules are skipped.
 fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) {
+    // Fast path: every child source or data file requires either a `mod` item or an `include*!` macro.
+    if !src.contains("mod") && !src.contains("include") {
+        return (vec![], vec![]);
+    }
     let t = tokens(src);
     let mut out = vec![];
     let mut data = vec![];
@@ -308,9 +339,13 @@ mod tests {
 
     #[test]
     fn non_ascii_outside_words() {
-        let t = tokens("\u{feff}fn main() { let s = \"a😃b\"; /* 🤔 */ x\u{85}y; 'é'; ünï_1 }");
+        let t = tokens("\u{feff}fn main() { let s = \"a😃b\"; /* 🤔 */ x\u{85}y; 'é'; ünï_1; foo_é; r####\"a\"####; r#####\"b\"##### }");
         let words: Vec<&str> = t.iter().filter_map(|t| if let Tok::Word(w) = t { Some(*w) } else { None }).collect();
-        assert_eq!(words, ["fn", "main", "let", "s", "x", "y", "ünï_1"]);
+        assert_eq!(words, ["fn", "main", "let", "s", "x", "y", "ünï_1", "foo_é"]);
+        let strs: Vec<&str> = t.iter().filter_map(|t| if let Tok::Str(s) = t { Some(*s) } else { None }).collect();
+        assert_eq!(strs, ["a😃b", "a", "b"]);
+        // Fast skip returns empty for files containing neither `mod` nor `include`.
+        assert_eq!(children(Path::new("."), Path::new("."), "pub fn add(a: i32, b: i32) -> i32 { a + b }", true), (vec![], vec![]));
     }
 
     #[test]

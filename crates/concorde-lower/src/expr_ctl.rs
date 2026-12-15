@@ -279,12 +279,73 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// Evaluates a side-effect-free compile-time boolean condition (e.g. `T::IS_ZST`, `!T::IS_ZST`, or a bool
+    /// `ASSOC_CONST`/`CONST`) so `if_expr` can elide dead monomorphization branches (`slice::Iter::next`, `Vec`,
+    /// `BTreeMap`, `hashbrown`).
+    fn try_const_bool(&mut self, n: u32) -> Option<bool> {
+        if self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) {
+            return None;
+        }
+        match self.nk(n) {
+            k::E_PAREN => self.try_const_bool(self.kids(n)[0]),
+            k::E_UNARY
+                if self.fl(n) & 3 == k::U_NOT && self.nty(n).ok() == Some(concorde_ty::consts::ty::BOOL) =>
+            {
+                Some(!self.try_const_bool(self.kids(n)[0])?)
+            }
+            k::E_PATH if self.nty(n).ok() == Some(concorde_ty::consts::ty::BOOL) => {
+                use concorde_resolve::consts::dk;
+                let (d, a) = self.tb.callee.get(&n).cloned()?;
+                if !matches!(self.cx.w.kind(d), dk::CONST | dk::ASSOC_CONST) {
+                    return None;
+                }
+                if self.cx.in_core_or_alloc(d) && self.cx.name_str(d) == "IS_ZST" && a.len() == 1 {
+                    let ty = self.mono(a[0]).ok()?;
+                    return Some(self.tl(ty).ok()?.size == 0);
+                }
+                let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>().ok()?;
+                let concorde_ty::solve_cpu::Instance::Item { def: rd, args: ra } =
+                    self.cx.resolve_instance(d, &args)
+                else {
+                    return None;
+                };
+                let cv = self.cx.eval_const(rd, &ra).ok()?;
+                (cv.bytes.len() == 1).then(|| cv.bytes[0] != 0)
+            }
+            _ => None,
+        }
+    }
+
     pub fn if_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let (dst, tl) = self.result_dst_at(n, t)?;
         let kids = self.kids(n);
         let has_else = self.fl(n) & k::F_HAS_ELSE != 0;
         let npairs = if has_else { (kids.len() - 1) / 2 } else { kids.len() / 2 };
+        if npairs == 1
+            && !self.in_coro()
+            && !self.cx.ceval.mode
+            && !self.has_let(kids[0])
+            && let Some(val) = self.try_const_bool(kids[0])
+        {
+            let dead = if val { has_else.then(|| kids[2]) } else { Some(kids[1]) };
+            let dead_has_const = dead.is_some_and(|root| {
+                let body = &self.tb.body;
+                let end = body.end(root) as usize;
+                (root as usize..end).any(|i| body.kind[i] == k::E_BLOCK && body.flags[i] & k::F_CONST != 0)
+            });
+            if !dead_has_const {
+                if val {
+                    self.term_into(kids[1], dst)?;
+                    return Ok(self.finish_result(dst, &tl));
+                } else if has_else {
+                    self.term_into(kids[2], dst)?;
+                    return Ok(self.finish_result(dst, &tl));
+                } else {
+                    return Ok(V::Zst);
+                }
+            }
+        }
         let end = self.b.new_block();
         for i in 0..npairs {
             let (cond, blk) = (kids[2 * i], kids[2 * i + 1]);

@@ -20,7 +20,7 @@ pub(crate) mod jobs;
 mod merge;
 mod outs;
 mod round;
-mod scope;
+pub(crate) mod scope;
 mod stage;
 
 use crate::arena::{Arena, NONE, k};

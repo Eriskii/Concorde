@@ -209,8 +209,12 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
 
 pub(crate) fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs, may_be_far: bool) -> Plan {
     let ops = m.ops();
-    let n = ops.len() as u32;
     let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    plan_raw(ops, blocks, base, pers_at, funcs, may_be_far)
+}
+
+fn plan_raw(ops: &[Op], blocks: &[u32], base: u32, pers_at: u32, funcs: &Funcs, may_be_far: bool) -> Plan {
+    let n = ops.len() as u32;
     let (starts, has, live) = (&funcs.starts, &funcs.pads, &funcs.live);
     let end_of = |i: usize| starts.get(i + 1).copied().unwrap_or(n);
     // Where each function ends in the image: the first op of the next function it keeps.
@@ -450,5 +454,200 @@ pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32 + Sync, l: &[u64
         par_chunks(shared_pool(), recs.len(), 2048, &run_range);
     } else {
         run_range(0, recs.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serial reference implementation of `plan_raw` for bit-for-bit verification of the parallel chunked path.
+    fn plan_serial_ref(ops: &[Op], blocks: &[u32], base: u32, pers_at: u32, funcs: &Funcs, may_be_far: bool) -> Plan {
+        let n = ops.len() as u32;
+        let (starts, has, live) = (&funcs.starts, &funcs.pads, &funcs.live);
+        let end_of = |i: usize| starts.get(i + 1).copied().unwrap_or(n);
+        let mut kept_end = vec![n; starts.len()];
+        let mut next = n;
+        for i in (0..starts.len()).rev() {
+            kept_end[i] = next;
+            if live[i] {
+                next = starts[i];
+            }
+        }
+        let mut ents: Vec<(u32, u32)> = Vec::new();
+        for (i, &s) in starts.iter().enumerate().filter(|&(i, _)| live[i]) {
+            let (ty, sub) = ops
+                .get(s as usize)
+                .filter(|op| op.code == OP_PROLOGUE)
+                .map_or((TY_I64, 0u16), |op| (op.ty, op.flags & 7));
+            let base_enc = match (ty, sub) {
+                (TY_I64, 4) if !has[i] => ENC_FRAMELESS,
+                (TY_I64, 5) | (TY_PTR, 3) => ENC_FRAME | ENC_FRAME_X19_X20,
+                (TY_I64, 6 | 7) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
+                (TY_PTR, 4 | 5) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24,
+                (TY_PTR, 6 | 7) => {
+                    ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24 | ENC_FRAME_X25_X26
+                }
+                _ => ENC_FRAME,
+            };
+            if has[i] {
+                ents.push((s, base_enc | ENC_LSDA | ENC_PERSONALITY1));
+            } else if ents.last().is_none_or(|e| e.1 != base_enc) {
+                ents.push((s, base_enc));
+            }
+        }
+        let lsda_funcs: Vec<usize> = (0..starts.len()).filter(|&i| has[i] && live[i]).collect();
+        let n_pages = ents.len().div_ceil(PAGE_ENTRIES);
+        let pers_off = 28u32;
+        let index_off = pers_off + 4;
+        let lsda_index_off = index_off + 12 * (n_pages as u32 + 1);
+        let pages_off = lsda_index_off + 8 * lsda_funcs.len() as u32;
+        let mut page_offs = Vec::with_capacity(n_pages);
+        let mut info_len = pages_off;
+        for p in 0..n_pages {
+            page_offs.push(info_len);
+            let cnt = (ents.len() - p * PAGE_ENTRIES).min(PAGE_ENTRIES) as u32;
+            info_len += 8 + 8 * cnt;
+        }
+        let mut lsda = Vec::new();
+        let mut lsda_at = Vec::with_capacity(lsda_funcs.len());
+        let mut recs = Vec::new();
+        let mut sites = Vec::new();
+        let mut bad_pad = None;
+        for &fi in &lsda_funcs {
+            let at = lsda.len() as u32;
+            lsda_at.push(at);
+            let mut one_bytes = Vec::new();
+            let mut one_recs = Vec::new();
+            let bad = push_lsda_of(
+                ops,
+                blocks,
+                starts[fi],
+                end_of(fi),
+                kept_end[fi],
+                may_be_far,
+                &mut sites,
+                &mut one_bytes,
+                &mut one_recs,
+            );
+            bad_pad = bad_pad.or(bad);
+            recs.extend(one_recs.into_iter().map(|r| [base + info_len + at + r[0], r[1], r[2], r[3]]));
+            lsda.extend_from_slice(&one_bytes);
+        }
+        let mut b = Vec::with_capacity(info_len as usize + lsda.len());
+        let mut patches = Vec::new();
+        let put = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        let abs = |recs: &mut Vec<[u32; 4]>, b: &mut Vec<u8>, op: u32| {
+            recs.push([base + b.len() as u32, R_ABS, op, 0]);
+            b.extend_from_slice(&[0; 4]);
+        };
+        for v in [1, pers_off, 0, pers_off, 1, index_off, n_pages as u32 + 1] {
+            put(&mut b, v);
+        }
+        patches.push([b.len() as u32, 4, LF_DATA_OFF as u32, pers_at]);
+        put(&mut b, 0);
+        let mut lsda_before = 0u32;
+        for p in 0..n_pages {
+            let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
+            abs(&mut recs, &mut b, page[0].0);
+            put(&mut b, page_offs[p]);
+            put(&mut b, lsda_index_off + 8 * lsda_before);
+            lsda_before += page.iter().filter(|e| e.1 & ENC_LSDA != 0).count() as u32;
+        }
+        abs(&mut recs, &mut b, n);
+        put(&mut b, 0);
+        put(&mut b, lsda_index_off + 8 * lsda_before);
+        for (k, &fi) in lsda_funcs.iter().enumerate() {
+            abs(&mut recs, &mut b, starts[fi]);
+            patches.push([b.len() as u32, 4, LF_RO_OFF as u32, base + info_len + lsda_at[k]]);
+            put(&mut b, 0);
+        }
+        for p in 0..n_pages {
+            let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
+            put(&mut b, UNWIND_SECOND_LEVEL_REGULAR);
+            b.extend_from_slice(&8u16.to_le_bytes());
+            b.extend_from_slice(&(page.len() as u16).to_le_bytes());
+            for &(op, enc) in page {
+                abs(&mut recs, &mut b, op);
+                put(&mut b, enc);
+            }
+        }
+        b.extend_from_slice(&lsda);
+        Plan { bytes: b, info_len, patches, recs, bad_pad }
+    }
+
+    #[test]
+    fn parallel_unwind_plan_matches_serial_reference_bit_for_bit() {
+        let n_funcs = 2_400usize;
+        let mut ops = Vec::with_capacity(n_funcs * 24);
+        let mut blocks = Vec::with_capacity(n_funcs * 4);
+        let mut starts = Vec::with_capacity(n_funcs);
+        let mut pads = Vec::with_capacity(n_funcs);
+        let mut live = Vec::with_capacity(n_funcs);
+
+        for i in 0..n_funcs {
+            let s = ops.len() as u32;
+            starts.push(s);
+            let (pty, psub) = match i % 5 {
+                0 => (TY_I64, 4u16),
+                1 => (TY_I64, 5),
+                2 => (TY_I64, 6),
+                3 => (TY_PTR, 5),
+                _ => (TY_PTR, 6),
+            };
+            ops.push(Op { code: OP_PROLOGUE, ty: pty, flags: psub, d: 0, a: 64, b: 0 });
+            let has_pad = i % 8 != 0;
+            pads.push(has_pad);
+            live.push(i % 9 != 0);
+            if has_pad {
+                // 24 alternating call sites (cleanup, no-pad, catch) -> >320 KiB total LSDA bytes across 8+ chunks.
+                let pad_clean = blocks.len() as u32 + 1;
+                blocks.push(s + 1);
+                let pad_catch = (blocks.len() as u32 + 1) | LPAD_CATCH;
+                blocks.push(s + 2);
+                for k in 0..24u32 {
+                    let b = match k % 3 {
+                        0 => pad_clean,
+                        1 => 0,
+                        _ => pad_catch,
+                    };
+                    ops.push(Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 0, b });
+                }
+            } else {
+                ops.push(Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 });
+            }
+            ops.push(Op { code: OP_RET, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 });
+        }
+
+        // Verify `functions()` matches exact starts & pads across multiple `CHUNK`s too.
+        let (f_starts, f_pads) = functions(&ops);
+        assert_eq!(f_starts, starts);
+        assert_eq!(f_pads, pads);
+
+        let mut fs = Funcs::default();
+        fs.starts = starts;
+        fs.pads = pads;
+        fs.live = live;
+
+        for may_be_far in [false, true] {
+            let par = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, may_be_far);
+            let ser = plan_serial_ref(&ops, &blocks, 0x2000, 0x100, &fs, may_be_far);
+            assert!(par.bytes.len() - par.info_len as usize >= (256 << 10), "must exercise parallel LSDA copy");
+            assert_eq!(par.info_len, ser.info_len);
+            assert_eq!(par.bad_pad, ser.bad_pad);
+            assert_eq!(par.patches, ser.patches);
+            assert_eq!(par.recs, ser.recs);
+            assert_eq!(par.bytes, ser.bytes);
+        }
+
+        // Verify deterministic `bad_pad` reporting picks the earliest live call op with an invalid block id.
+        let bad_idx = ops.iter().position(|op| op.code == OP_CALL && op.b != 0).unwrap();
+        let orig_b = ops[bad_idx].b;
+        ops[bad_idx].b = (blocks.len() as u32) + 99;
+        let par_bad = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false);
+        let ser_bad = plan_serial_ref(&ops, &blocks, 0x2000, 0x100, &fs, false);
+        assert_eq!(par_bad.bad_pad, ser_bad.bad_pad);
+        assert!(par_bad.bad_pad.is_some());
+        ops[bad_idx].b = orig_b;
     }
 }

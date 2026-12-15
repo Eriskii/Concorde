@@ -252,40 +252,50 @@ pub struct Symbols {
     index: Option<SymIndex>,
 }
 
-/// Text -> id: an open-addressing table of ids (no key is stored: the text is compared in place). Building it for
-/// the 60k symbols of core + alloc + std takes 0.5 ms; a `HashMap<Vec<u8>, u32>` took 5.
+/// Text -> id: an open-addressing table of `(hash32 << 32) | id` (no key is stored; the 32-bit hash tag rejects
+/// collisions without chasing `lo`/`hi`/`src.base` cache lines).
 #[derive(Clone)]
 struct SymIndex {
-    slots: Vec<u32>,
+    slots: Vec<u64>,
     mask: usize,
     n: usize,
 }
 
-const EMPTY: u32 = u32::MAX;
+const EMPTY_SLOT: u64 = u64::MAX;
 
-fn text_hash(b: &[u8]) -> usize {
+#[inline]
+fn text_hash(b: &[u8]) -> u32 {
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ b.len() as u64;
-    for c in b.chunks(8) {
+    let mut chunks = b.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
         let mut w = [0u8; 8];
-        w[..c.len()].copy_from_slice(c);
+        w[..rem.len()].copy_from_slice(rem);
         h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    (h ^ (h >> 32)) as usize
+    (h ^ (h >> 32)) as u32
 }
 
 /// Inserts `id` into `ix` unless a symbol with the same text is there (`text` gives a symbol's text).
+#[inline]
 fn insert_with<'a>(text: impl Fn(u32) -> &'a [u8], ix: &mut SymIndex, id: u32) {
     let t = text(id);
-    let mut i = text_hash(t) & ix.mask;
+    let h = text_hash(t);
+    let tag = (h as u64) << 32;
+    let mut i = (h as usize) & ix.mask;
     loop {
-        let other = ix.slots[i];
-        if other == EMPTY {
-            ix.slots[i] = id;
+        let slot = ix.slots[i];
+        if slot == EMPTY_SLOT {
+            ix.slots[i] = tag | (id as u64);
             ix.n += 1;
             return;
         }
         // The first id with a text wins (`r#fn` and `fn` are one symbol, pre-seeded ones that never occur too).
-        if text(other) == t {
+        if (slot & 0xFFFF_FFFF_0000_0000) == tag && text(slot as u32) == t {
             return;
         }
         i = (i + 1) & ix.mask;
@@ -320,28 +330,31 @@ impl Symbols {
     pub fn peek(&self, src: &Source, text: &[u8]) -> Option<u32> {
         self.lookup(src, text, self.index.as_ref()?)
     }
+    #[inline]
     fn lookup(&self, src: &Source, text: &[u8], ix: &SymIndex) -> Option<u32> {
-        let mut i = text_hash(text) & ix.mask;
+        let h = text_hash(text);
+        let tag = (h as u64) << 32;
+        let mut i = (h as usize) & ix.mask;
         loop {
-            let id = ix.slots[i];
-            if id == EMPTY {
+            let slot = ix.slots[i];
+            if slot == EMPTY_SLOT {
                 return None;
             }
-            if self.text(src, id) == text {
-                return Some(id);
+            if (slot & 0xFFFF_FFFF_0000_0000) == tag {
+                let id = slot as u32;
+                if self.text(src, id) == text {
+                    return Some(id);
+                }
             }
             i = (i + 1) & ix.mask;
         }
-    }
-    fn insert(&self, src: &Source, ix: &mut SymIndex, id: u32) {
-        insert_with(|id| self.text(src, id), ix, id);
     }
     fn build(&self, src: &Source) -> SymIndex {
         self.build_with(|id| self.text(src, id))
     }
     fn build_with<'a>(&self, text: impl Fn(u32) -> &'a [u8]) -> SymIndex {
         let cap = (self.lo.len() * 2 + 4096).next_power_of_two();
-        let mut ix = SymIndex { slots: vec![EMPTY; cap], mask: cap - 1, n: 0 };
+        let mut ix = SymIndex { slots: vec![EMPTY_SLOT; cap], mask: cap - 1, n: 0 };
         for id in 0..self.lo.len() as u32 {
             insert_with(&text, &mut ix, id);
         }
@@ -374,20 +387,40 @@ impl Symbols {
     /// Id of the symbol with this text, creating it (text appended to the source extension) if it is new.
     pub fn intern(&mut self, src: &mut Source, text: &[u8]) -> u32 {
         self.ensure_index(src);
-        if let Some(id) = self.peek(src, text) {
-            return id;
+        let h = text_hash(text);
+        let tag = (h as u64) << 32;
+        let ix = self.index.as_ref().unwrap();
+        let mut i = (h as usize) & ix.mask;
+        loop {
+            let slot = ix.slots[i];
+            if slot == EMPTY_SLOT {
+                break;
+            }
+            if (slot & 0xFFFF_FFFF_0000_0000) == tag {
+                let id = slot as u32;
+                if self.text(src, id) == text {
+                    return id;
+                }
+            }
+            i = (i + 1) & ix.mask;
         }
         let (lo, hi) = src.add(text);
         let id = self.lo.len() as u32;
         self.lo.push(lo);
         self.hi.push(hi);
-        let mut ix = self.index.take().unwrap();
-        if (ix.n + 1) * 2 > ix.slots.len() {
-            ix = self.build(src);
-        } else {
-            self.insert(src, &mut ix, id);
+        let need_grow = {
+            let ix = self.index.as_mut().unwrap();
+            if (ix.n + 1) * 2 > ix.slots.len() {
+                true
+            } else {
+                ix.slots[i] = tag | (id as u64);
+                ix.n += 1;
+                false
+            }
+        };
+        if need_grow {
+            self.index = Some(self.build(src));
         }
-        self.index = Some(ix);
         id
     }
 }

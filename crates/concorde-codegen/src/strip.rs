@@ -307,8 +307,35 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
     let is_vfe_dead = |at: u32, target: RelocTarget| {
         !vfe_dead.is_empty() && matches!(target, RelocTarget::Func(_)) && vfe_dead.binary_search(&at).is_ok()
     };
-    let mut rels: Vec<(u32, RelocTarget)> =
-        m.relocs.iter().filter(|r| !is_vfe_dead(r.at, r.target)).map(|r| (r.at, r.target)).collect();
+    let m_relocs = m.relocs.as_slice();
+    let mut rels: Vec<(u32, RelocTarget)> = if m_relocs.len() >= 16_384 && !vfe_dead.is_empty() {
+        const REL_CHUNK: usize = 4096;
+        let n_chunks = m_relocs.len().div_ceil(REL_CHUNK);
+        let mut chunks: Vec<Vec<(u32, RelocTarget)>> = (0..n_chunks).map(|_| Vec::new()).collect();
+        let chunks_base = chunks.as_mut_ptr() as usize;
+        par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            for c in lo_c..hi_c {
+                let lo = c * REL_CHUNK;
+                let hi = (lo + REL_CHUNK).min(m_relocs.len());
+                let mut local = Vec::with_capacity(hi - lo);
+                for r in &m_relocs[lo..hi] {
+                    if !is_vfe_dead(r.at, r.target) {
+                        local.push((r.at, r.target));
+                    }
+                }
+                // SAFETY: chunk index `c` is uniquely owned by this worker.
+                unsafe { *(chunks_base as *mut Vec<(u32, RelocTarget)>).add(c) = local };
+            }
+        });
+        let total_r: usize = chunks.iter().map(Vec::len).sum();
+        let mut v = Vec::with_capacity(total_r);
+        for ch in chunks {
+            v.extend(ch);
+        }
+        v
+    } else {
+        m_relocs.iter().filter(|r| !is_vfe_dead(r.at, r.target)).map(|r| (r.at, r.target)).collect()
+    };
     if !rels.is_sorted_by_key(|r| r.0) {
         rels.sort_by_key(|r| r.0);
     }
@@ -543,13 +570,24 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     for &(_, f) in &m.exports {
         pin(f);
     }
+    let m_relocs = m.relocs.as_slice();
     let vfe_dead = &plan.vfe_dead;
-    for r in m
-        .relocs
-        .iter()
-        .filter(|r| vfe_dead.is_empty() || vfe_dead.binary_search(&r.at).is_err())
-        .chain(&m.tdata_relocs)
-    {
+    let pin_relocs = |lo: usize, hi: usize| {
+        for r in &m_relocs[lo..hi] {
+            if let RelocTarget::Func(f) = r.target
+                && (vfe_dead.is_empty() || vfe_dead.binary_search(&r.at).is_err())
+                && let Some(slot) = pinned_fid.get(f.0 as usize)
+            {
+                slot.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    if m_relocs.len() >= 16_384 {
+        par_chunks(shared_pool(), m_relocs.len(), 4096, &pin_relocs);
+    } else {
+        pin_relocs(0, m_relocs.len());
+    }
+    for r in &m.tdata_relocs {
         if let RelocTarget::Func(f) = r.target {
             pin(f.0);
         }
@@ -583,61 +621,55 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
         scan_funcaddr(0, live_rs.len());
     }
 
-    // Reverse index `r -> [fid...]` in CSR form (O(n_funcs), zero per-function Vecs) and per-function pin flags.
+    // Per-function pin flags (O(n_funcs), zero CSR allocation).
     let ffo = &m.func_first_op.as_slice()[..n_funcs];
     let mut pinned_r = vec![false; nf];
-    let mut counts = vec![0u32; nf];
     for (fid, &r_u32) in plan.of_id.iter().enumerate() {
         if r_u32 == u32::MAX {
             continue;
         }
         let r = r_u32 as usize;
-        if r >= nf {
-            continue;
-        }
-        if pinned_fid[fid].load(Ordering::Relaxed) || ffo[fid] != plan.starts[r] {
+        if r < nf && (pinned_fid[fid].load(Ordering::Relaxed) || ffo[fid] != plan.starts[r]) {
             pinned_r[r] = true;
-        }
-        counts[r] += 1;
-    }
-    let mut fid_off = Vec::with_capacity(nf + 1);
-    let mut acc = 0usize;
-    for &c in &counts {
-        fid_off.push(acc);
-        acc += c as usize;
-    }
-    fid_off.push(acc);
-    let mut cursor = fid_off[..nf].to_vec();
-    let mut fid_list = vec![0u32; acc];
-    for (fid, &r_u32) in plan.of_id.iter().enumerate() {
-        if r_u32 == u32::MAX {
-            continue;
-        }
-        let r = r_u32 as usize;
-        if r < nf {
-            fid_list[cursor[r]] = fid as u32;
-            cursor[r] += 1;
         }
     }
 
-    // O(1) pre-filter by `(active_len, prologue, first/mid/last op tags)`: skips full body hashing on >85% of unique
-    // functions with zero false negatives.
+    // Parallel `active_end` + O(1) `fast_sig` pre-filter across live functions (eliminates cold `ops` cache misses
+    // from the serial hash-table probe; zero false negatives, 100% deterministic ascending `r` order).
+    let mut pre_sigs = vec![(0u64, 0u32); live_rs.len()];
+    let pre_out = HashOut(pre_sigs.as_mut_ptr());
+    let compute_sigs = |lo: usize, hi: usize| {
+        for i in lo..hi {
+            let r = live_rs[i];
+            let s = plan.starts[r] as usize;
+            let e = plan.end(r, n_ops) as usize;
+            if plan.pads[r] || pinned_r[r] || s >= e || ops[s].code != OP_PROLOGUE {
+                continue;
+            }
+            let mut active_end = e;
+            while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
+                active_end -= 1;
+            }
+            let sig = fast_sig(ops, s, active_end);
+            // SAFETY: each chunk writes its own disjoint index `i`.
+            unsafe { *pre_out.p().add(i) = (sig, active_end as u32) };
+        }
+    };
+    if live_rs.len() >= 1024 {
+        par_chunks(shared_pool(), live_rs.len(), 256, &compute_sigs);
+    } else {
+        compute_sigs(0, live_rs.len());
+    }
+
     let mut elig_meta: Vec<(usize, usize)> = Vec::with_capacity(live_rs.len());
     let mut sig_first: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(live_rs.len(), Default::default());
     let mut need_hash: Vec<bool> = Vec::with_capacity(live_rs.len());
-    for r in live_rs {
-        let s = plan.starts[r] as usize;
-        let e = plan.end(r, n_ops) as usize;
-        if plan.pads[r] || pinned_r[r] || s >= e || ops[s].code != OP_PROLOGUE {
+    for (&r, &(sig, active_end)) in live_rs.iter().zip(&pre_sigs) {
+        if active_end == 0 {
             continue;
         }
-        let mut active_end = e;
-        while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
-            active_end -= 1;
-        }
         let idx = elig_meta.len() as u32;
-        elig_meta.push((r, active_end));
-        let sig = fast_sig(ops, s, active_end);
+        elig_meta.push((r, active_end as usize));
         match sig_first.get(&sig) {
             None => {
                 sig_first.insert(sig, idx);
@@ -719,14 +751,21 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     if folds.is_empty() {
         return 0;
     }
-    let ffo_mut = m.func_first_op.as_mut_slice();
+    let mut remap_r = vec![u32::MAX; nf];
     for &(r2, r1) in &folds {
-        let target_start = plan.starts[r1];
-        for &fid in &fid_list[fid_off[r2]..fid_off[r2 + 1]] {
-            ffo_mut[fid as usize] = target_start;
-            plan.of_id[fid as usize] = r1 as u32;
-        }
+        remap_r[r2] = r1 as u32;
         plan.live[r2] = false;
+    }
+    let ffo_mut = m.func_first_op.as_mut_slice();
+    for (fid, r_slot) in plan.of_id.iter_mut().enumerate() {
+        let r = *r_slot;
+        if r != u32::MAX && (r as usize) < nf {
+            let r1 = remap_r[r as usize];
+            if r1 != u32::MAX {
+                ffo_mut[fid] = plan.starts[r1 as usize];
+                *r_slot = r1;
+            }
+        }
     }
     folds.len()
 }

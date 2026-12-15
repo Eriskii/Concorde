@@ -25,7 +25,7 @@ const PURE_GETTER_MAX_NODES: usize = 10;
 const TINY_TAIL_MAX_NODES: usize = 16;
 const TIER1_MAX_NODES: usize = 24;
 const CLOSURE_MAX_NODES: usize = 32;
-const COMBINATOR_MAX_NODES: usize = 40;
+const COMBINATOR_MAX_NODES: usize = 64;
 const TIER2_MAX_NODES: usize = 64;
 const TIER3_MAX_NODES: usize = 96;
 const CORE_MAX_DEPTH: usize = 2;
@@ -57,7 +57,16 @@ fn is_panic_or_backtrace_path(p: &str) -> bool {
 /// keeping `m9` (`RUST_BACKTRACE=1`) panic call stacks 100% identical to `rustc`.
 fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
     let body = &tb.body;
-    for n in 0..body.len() {
+    let mut n = 0usize;
+    while n < body.len() {
+        // Zero-sized `const { assert!(...) }` runs strictly at compile time (`expr_ctl.rs` lowers it to `V::Zst`).
+        if body.kind[n] == k::E_BLOCK
+            && body.flags[n] & k::F_CONST != 0
+            && tb.ty.get(n).copied() == Some(concorde_ty::consts::ty::UNIT)
+        {
+            n = (body.end(n as u32) as usize).max(n + 1);
+            continue;
+        }
         match body.kind[n] {
             k::E_PATH => {
                 let r = body.res[n];
@@ -77,6 +86,7 @@ fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
             }
             _ => {}
         }
+        n += 1;
     }
     false
 }
@@ -485,6 +495,14 @@ fn classify_body_info(tb: &TypedBody) -> (u32, bool, bool, bool) {
         let fl = body.flags[n as usize];
         match kd {
             k::E_BLOCK => {
+                // Zero-sized `const { assert!(...) }` (e.g. `alloc::collections::btree::node::Handle::descend`) is a
+                // pure compile-time check (`expr_ctl.rs` lowers it to `V::Zst`) — treat as a 1-node no-op.
+                if fl & k::F_CONST != 0
+                    && fl & (k::F_ASYNC | k::F_GEN | k::F_TRY | k::F_BLOCK_LABEL) == 0
+                    && tb.ty.get(n as usize).copied() == Some(concorde_ty::consts::ty::UNIT)
+                {
+                    continue;
+                }
                 if fl & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY | k::F_BLOCK_LABEL) != 0 {
                     return (0, false, false, false);
                 }
@@ -807,12 +825,21 @@ impl Fx<'_, '_, '_> {
                     && !self.args.is_empty()
                     && self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER)
                 || core_comb_only);
+        let btree_auto = !has_inline
+            && !core_comb_only
+            && policy.inline_auto_mode == 1
+            && depth < 2
+            && self.cx.in_core_or_alloc(d)
+            && self.cx.path_str(d).starts_with("alloc::collections::btree::");
         let (max_tier, need_tiny, allow_combinator, need_pure_getter) = if has_inline {
             if max_inline_tier == 0 {
                 return Ok(None);
             }
             if policy.inline_attr_tiny_only && user_combinator {
-                (max_inline_tier.max(2), false, true, false)
+                // Keep non-generic `core`/`alloc` (`core_comb_only`) capped at tier 1 (`<= 24` nodes) so `std`
+                // compile time stays `<= 0 ms`, while user/generic callers allow up to tier 2 (`<= 64`, `Iter::next`).
+                let cap = if core_comb_only { max_inline_tier } else { max_inline_tier.max(2) };
+                (cap, false, true, false)
             } else {
                 (max_inline_tier, policy.inline_attr_tiny_only, false, false)
             }
@@ -823,7 +850,11 @@ impl Fx<'_, '_, '_> {
             if bits & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL) != 0 {
                 return Ok(None);
             }
-            (1u32, false, false, policy.inline_auto_mode == 1)
+            if btree_auto {
+                (2u32, false, true, false)
+            } else {
+                (1u32, false, false, policy.inline_auto_mode == 1)
+            }
         };
         // Fast-reject cached ineligible callees before touching def name/path strings (95%+ of repeated calls).
         if bits & ab::LEAF_KNOWN != 0 {
@@ -1617,7 +1648,7 @@ fn is_non_panicking_closure_call(cx: &mut crate::cx::Cx<'_>, def: u32, args: &[u
     {
         return true;
     }
-    matches!(name, "eq" | "ne" | "equivalent" | "cmp" | "partial_cmp" | "lt" | "le" | "gt" | "ge")
+    matches!(name, "eq" | "ne" | "equivalent" | "borrow" | "cmp" | "partial_cmp" | "lt" | "le" | "gt" | "ge")
         && !a.is_empty()
         && a.iter().all(|&t| is_primitive_cmp_ty(cx, t))
 }
@@ -1976,17 +2007,44 @@ mod tests {
             "18-node single-tail -> tier 1 + combinator (not tiny_tail)"
         );
         assert_eq!(
-            classify_body_info(&make_chain(18)),
+            classify_body_info(&make_chain(30)),
             (2, false, false, true),
-            "38-node loop-free body -> tier 2 + combinator (<= 40)"
+            "62-node loop-free body -> tier 2 + combinator (<= 64, incl. slice::Iter::next)"
         );
         assert_eq!(
-            classify_body_info(&make_chain(20)),
-            (2, false, false, false),
-            "42-node body -> tier 2, not combinator (> 40)"
+            classify_body_info(&make_chain(32)),
+            (3, false, false, false),
+            "66-node body -> tier 3, not combinator (> 64)"
         );
         assert_eq!(classify_body(&make_chain(40)), 3, "82 nodes -> tier 3 (<= 96)");
         assert_eq!(classify_body(&make_chain(50)), 0, "102 nodes -> tier 0 (> 96)");
+
+        // ZST `const { assert!(...) }` (`F_CONST` + `ty::UNIT`, e.g. `btree::node::Handle::descend`) counts as a
+        // 1-node compile-time no-op so the surrounding tiny body stays `combinator == true`.
+        let mut cb = Body::default();
+        let cr = cb.push(k::FN, 0, 0, u32::MAX, [0, 0]);
+        let cp = cb.push(k::PARAMS, 0, 0, cr, [0, 0]);
+        let cs = cb.push(k::SELF_PARAM, 0, 0, cp, [0, 0]);
+        close(&mut cb, cs);
+        close(&mut cb, cp);
+        let cblk = cb.push(k::E_BLOCK, 0, 0, cr, [0, 0]);
+        let cst0 = cb.push(k::STMT_SEMI, 0, 0, cblk, [0, 0]);
+        let ccblk = cb.push(k::E_BLOCK, k::F_CONST, 0, cst0, [0, 0]);
+        let cinner = cb.push(k::E_PATH, 0, 0, ccblk, [0, 0]);
+        close(&mut cb, cinner);
+        close(&mut cb, ccblk);
+        close(&mut cb, cst0);
+        let cst1 = cb.push(k::STMT_EXPR, 0, 0, cblk, [0, 0]);
+        let cret = local_ref(&mut cb, cst1, cs);
+        close(&mut cb, cret);
+        close(&mut cb, cst1);
+        close(&mut cb, cblk);
+        close(&mut cb, cr);
+        let cn = cb.len();
+        let mut cty = vec![0; cn];
+        cty[ccblk as usize] = concorde_ty::consts::ty::UNIT;
+        let ctb = TypedBody { body: cb, ty: cty, pexp: vec![0; cn], bm: vec![0; cn], ..Default::default() };
+        assert_eq!(classify_body_info(&ctb), (1, false, false, true));
 
         // Pure field getter `fn get(&self) -> T { &self.f }` (4 nodes) -> `(1, true, true, true)`.
         let mut gb = Body::default();

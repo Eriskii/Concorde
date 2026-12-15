@@ -88,41 +88,47 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     ]);
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
     let text = ld.src();
-    let (mut crates, files, resolver) = std::thread::scope(|s| {
-        s.spawn(|| syms.prepare_over(text));
-        let meta = s.spawn(|| {
-            let crates: Vec<CrateInfo> = map
-                .to_load
-                .iter()
-                .map(|&c| {
-                    let row = &ld.crates[c as usize];
-                    CrateInfo {
-                        name: row.name.clone(),
-                        edition: row.edition,
-                        root: ld.file_node[row.root_file as usize],
-                        cfg: CfgSet::from_lines(row.cfgs.iter().map(String::as_str)),
-                        env: row.env.clone(),
-                        deps: row
-                            .deps
-                            .iter()
-                            .filter(|(_, t)| map.to_ex[*t as usize] != NONE)
-                            .map(|(n, t)| (n.clone(), map.to_ex[*t as usize] as u16))
-                            .collect(),
-                    }
-                })
-                .collect();
-            let files: Vec<FileMeta> = ld
-                .files
-                .iter()
-                .enumerate()
-                .map(|(f, r)| FileMeta { path: r.path.clone(), start: ld.file_start[f] })
-                .collect();
-            let resolver = ModResolver::new(mod_resolver(ld));
-            (crates, files, resolver)
-        });
-        upload::par(tasks);
-        meta.join().expect("adapt metadata thread panicked")
-    });
+    let mut crates = Vec::new();
+    let mut files = Vec::new();
+    let mut resolver = None;
+    // Run symbol indexing, crate/file metadata, and mod-resolver construction on `shared_pool()` alongside the column
+    // copies (zero OS thread spawns, and `mod_resolver` overlaps with `crates + files` on 422-crate Bevy graphs).
+    let mut all_tasks: Vec<upload::Task<'_>> = Vec::with_capacity(tasks.len() + 3);
+    all_tasks.push(Box::new(|| syms.prepare_over(text)));
+    all_tasks.push(Box::new(|| {
+        crates = map
+            .to_load
+            .iter()
+            .map(|&c| {
+                let row = &ld.crates[c as usize];
+                CrateInfo {
+                    name: row.name.clone(),
+                    edition: row.edition,
+                    root: ld.file_node[row.root_file as usize],
+                    cfg: CfgSet::from_lines(row.cfgs.iter().map(String::as_str)),
+                    env: row.env.clone(),
+                    deps: row
+                        .deps
+                        .iter()
+                        .filter(|(_, t)| map.to_ex[*t as usize] != NONE)
+                        .map(|(n, t)| (n.clone(), map.to_ex[*t as usize] as u16))
+                        .collect(),
+                }
+            })
+            .collect();
+        files = ld
+            .files
+            .iter()
+            .enumerate()
+            .map(|(f, r)| FileMeta { path: r.path.clone(), start: ld.file_start[f] })
+            .collect();
+    }));
+    all_tasks.push(Box::new(|| {
+        resolver = Some(ModResolver::new(mod_resolver(ld)));
+    }));
+    all_tasks.extend(tasks);
+    upload::par(all_tasks);
+    let resolver = resolver.expect("adapt mod resolver");
     let toks = Toks {
         kind: kind.finish(),
         flags: flags.finish(),

@@ -8,6 +8,8 @@
 mod batch;
 mod impls;
 
+pub(crate) use batch::{Gen, generate_with_custom};
+
 use crate::arena::{NONE, k};
 use crate::builtins::*;
 use crate::driver::Expander;

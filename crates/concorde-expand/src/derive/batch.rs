@@ -17,19 +17,27 @@ pub(crate) struct Gen {
 
 type GenSlot = Option<Result<Option<Gen>, String>>;
 
-/// Text of the derived impls of `item` (`None`: no derive on it).
-pub(crate) fn generate(ex: &Expander, item: u32, mode: BodyMode) -> Result<Option<Gen>, String> {
+/// Text of the derived impls of `item` (`None`: no derive on it), skipping indices in `custom` (which were already
+/// classified by `custom_derives_of_with`).
+pub(crate) fn generate_with_custom(
+    ex: &Expander,
+    item: u32,
+    defer_bodies: bool,
+    custom: &[u32],
+) -> Result<Option<Gen>, String> {
+    let mode = if defer_bodies { BodyMode::Marker } else { BodyMode::Eager };
     let list = derive_list(ex, item as usize);
     if list.is_empty() {
         return Ok(None);
+    }
+    // Fast path: if every derive on `item` is custom (e.g. `#[derive(Component, Reflect)]`), skip `item_info`.
+    if (0..list.len() as u32).all(|k| custom.contains(&k)) {
+        return Ok(Some(Gen { text: String::new(), bodies: vec![] }));
     }
     let info = item_info(ex, item as usize);
     let has_copy = list.iter().any(|(n, _)| n == "Copy");
     let mut text = String::new();
     let mut bodies = vec![];
-    // Custom derives (proc macros, the derive rules of a `macro_rules!`) are not builtins: their outputs follow
-    // (`driver/attrs.rs`).
-    let custom: Vec<u32> = ex.custom_derives_of(item as usize).iter().map(|x| x.0).collect();
     for (k, (name, is_const)) in list.iter().enumerate() {
         if custom.contains(&(k as u32)) {
             continue;
@@ -47,7 +55,18 @@ pub(crate) fn generate(ex: &Expander, item: u32, mode: BodyMode) -> Result<Optio
     Ok(Some(Gen { text, bodies }))
 }
 
+/// Text of the derived impls of `item` (`None`: no derive on it).
+pub(crate) fn generate(ex: &Expander, item: u32, mode: BodyMode) -> Result<Option<Gen>, String> {
+    let custom: Vec<u32> = ex.custom_derives_of(item as usize).iter().map(|x| x.0).collect();
+    generate_with_custom(ex, item, mode == BodyMode::Marker, &custom)
+}
+
 impl Expander {
+    /// Macro id of the `Clone` builtin derive (whose crate `$crate` refers to in builtin derive outputs).
+    pub(crate) fn bi_clone_macro(&self) -> u32 {
+        self.macros.iter().position(|m| m.builtin == BI_CLONE).unwrap_or(0) as u32
+    }
+
     /// Expands the derives of `items` (queued items, none dead), appending one output per item that has any.
     pub(crate) fn derives_on_cpu(&mut self, items: &[u32], outs: &mut Vec<Out>) -> usize {
         let mode = if self.opts.defer_bodies { BodyMode::Marker } else { BodyMode::Eager };
@@ -79,7 +98,7 @@ impl Expander {
             return failed;
         }
         // The derive macros are builtins defined in core; their crate is the one `$crate` means.
-        let macro_id = self.macros.iter().position(|m| m.builtin == BI_CLONE).unwrap_or(0) as u32;
+        let macro_id = self.bi_clone_macro();
         let ctxs: Vec<u32> = who
             .iter()
             .map(|&(item, _)| {

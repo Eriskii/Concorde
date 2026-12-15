@@ -222,14 +222,17 @@ impl Report {
     }
 
     /// rustc's notice that an output is written (`--json=artifacts`): Cargo starts the crates that need only this
-    /// crate's metadata when it reads the `metadata` one.
+    /// crate's metadata when it reads the `metadata` one, so flush stderr immediately after writing each notice.
     fn artifact(&self, path: &Path, emit: &str) {
         if self.artifacts {
             let p = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-            eprintln!(
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
                 "{{\"$message_type\":\"artifact\",\"artifact\":{},\"emit\":\"{emit}\"}}",
                 json_str(&p.to_string_lossy())
             );
+            let _ = err.flush();
         }
     }
 }

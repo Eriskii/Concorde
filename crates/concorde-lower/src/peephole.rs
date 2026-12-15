@@ -903,14 +903,52 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         }
         let Some(j) = next else { continue };
         let jcode = ops[j].code;
-        if !matches!(jcode, OP_JMPNZ | OP_JMPZ) || ops[j].a != d {
+        let (jmp_idx, zext_kill, jump_if_true, blk) = if matches!(jcode, OP_JMPNZ | OP_JMPZ) && ops[j].a == d {
+            (j, None, jcode == OP_JMPNZ, ops[j].b)
+        } else if jcode == OP_ZEXT
+            && ops[j].ty == TY_I64
+            && (ops[j].flags & 7) == TY_I8 as u16
+            && ops[j].a == d
+            && sc.clean_size(ops[j].d, max_off) == 8
+            && sc.reads[ops[j].d as usize] == 1
+        {
+            // Fold `OP_ICMP_* -> OP_ZEXT(TY_I8 -> TY_I64) -> OP_JMP_EQ/NE sub=1 #0/#1` (emitted by branchless
+            // 2-variant niche `Option<&T>` / `Option<NonNull<T>>` tag checks) directly into one `OP_JMP_*`.
+            let z = ops[j].d;
+            let mut next2 = None;
+            for k in (j + 1)..len {
+                if sc.is_head[k] {
+                    break;
+                }
+                let kc = ops[k].code;
+                if kc == OP_NOP
+                    || (kc == OP_CONST
+                        && sc.clean_size(ops[k].d, max_off) != 0
+                        && sc.reads[ops[k].d as usize] == 0)
+                {
+                    continue;
+                }
+                next2 = Some(k);
+                break;
+            }
+            let Some(k) = next2 else { continue };
+            if !matches!(ops[k].code, OP_JMP_EQ | OP_JMP_NE)
+                || (ops[k].flags & 7) != 1
+                || ops[k].ty != TY_I64
+                || ops[k].a != z
+                || ops[k].b > 1
+            {
+                continue;
+            }
+            let jit = (ops[k].code == OP_JMP_EQ) == (ops[k].b == 1);
+            (k, Some((j, z)), jit, ops[k].d)
+        } else {
             continue;
-        }
-        let blk = ops[j].b;
+        };
         let cmp_ty = if ops[i].ty == TY_PTR { TY_I64 } else { ops[i].ty };
         let (a, b) = (ops[i].a, ops[i].b);
         let (fused_code, mut fused_flags, lhs, mut rhs) = if sub == 1 {
-            if jcode == OP_JMPNZ {
+            if jump_if_true {
                 (OP_JMP_EQ + (code - OP_ICMP_EQ), 1u16, a, b)
             } else {
                 match code {
@@ -919,7 +957,7 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
                     _ => continue,
                 }
             }
-        } else if jcode == OP_JMPNZ {
+        } else if jump_if_true {
             (OP_JMP_EQ + (code - OP_ICMP_EQ), 0u16, a, b)
         } else {
             match code {
@@ -962,7 +1000,12 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         ops[i] = NOP;
         sc.reads[d as usize] = 0;
         sc.writes[d as usize] = sc.writes[d as usize].saturating_sub(1);
-        ops[j] = Op { code: fused_code, ty: cmp_ty, flags: fused_flags, d: blk, a: lhs, b: rhs };
+        if let Some((zi, z)) = zext_kill {
+            ops[zi] = NOP;
+            sc.reads[z as usize] = 0;
+            sc.writes[z as usize] = sc.writes[z as usize].saturating_sub(1);
+        }
+        ops[jmp_idx] = Op { code: fused_code, ty: cmp_ty, flags: fused_flags, d: blk, a: lhs, b: rhs };
     }
 }
 
@@ -3837,6 +3880,44 @@ mod tests {
             assert_eq!(fd(narrow[2].flags), 1, "narrow OP_RETVAL(ty={ty}) must cache in x12");
             assert_ne!(narrow[2].flags & FLAG_REG_ONLY_D, 0, "narrow OP_RETVAL(ty={ty}) must earn FLAG_REG_ONLY_D");
             assert_eq!(ca(narrow[3].flags), 1, "consumer must read narrow OP_RETVAL(ty={ty}) from x12");
+        }
+    }
+
+    #[test]
+    fn fuse_icmp_zext_jmp_folds_niche_option_branch() {
+        let mut sc = Scratch::default();
+        // `c = OP_ICMP_NE(ptr, #0); z = OP_ZEXT(TY_I8 -> TY_I64, c); OP_JMP_EQ(z, #1, blk)`
+        // (emitted by branchless `Option<&T>` `if let Some(...)`) must collapse into one `OP_JMP_NE(ptr, #0, blk)`.
+        for (jmp_code, imm, want_code) in [
+            (OP_JMP_EQ, 1u32, OP_JMP_NE),
+            (OP_JMP_NE, 0u32, OP_JMP_NE),
+            (OP_JMP_EQ, 0u32, OP_JMP_EQ),
+            (OP_JMP_NE, 1u32, OP_JMP_EQ),
+        ] {
+            let mut ops = vec![
+                op(OP_PROLOGUE, TY_I64, 0, 128, 0),                                   // 0
+                op(OP_PARAM, TY_I64, 16, 0, 0),                                       // 1: ptr
+                op(OP_CONST, TY_I64, 24, 0, 0),                                       // 2: #0
+                op(OP_ICMP_NE, TY_I64, 32, 16, 24),                                   // 3: c = ptr != 0
+                Op { code: OP_ZEXT, ty: TY_I64, flags: TY_I8 as u16, d: 40, a: 32, b: 0 }, // 4: z = zext(c)
+                op(OP_CONST, TY_I64, 48, imm, 0),                                     // 5: #imm
+                op(jmp_code, TY_I64, 0, 40, 48),                                      // 6: jmp if z ==/!= #imm -> blk 0
+                op(OP_CONST, TY_I64, 56, 7, 0),                                       // 7
+                op(OP_RETI, TY_I64, 0, 56, 0),                                        // 8
+                op(OP_CONST, TY_I64, 56, 9, 0),                                       // 9 (blk 0)
+                op(OP_RETI, TY_I64, 0, 56, 0),                                        // 10
+            ];
+            let mut blocks = vec![9u32];
+            let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
+            assert!(
+                !ops[..n].iter().any(|o| matches!(o.code, OP_ICMP_EQ..=OP_ICMP_SLE | OP_ZEXT)),
+                "icmp + zext must be eliminated for jmp_code={jmp_code} imm={imm}: {:?}",
+                &ops[..n]
+            );
+            let jmp = ops[..n].iter().find(|o| o.code == want_code).expect("fused OP_JMP_* must exist");
+            assert_eq!(jmp.flags & 7, 1, "fused jump must fold #0 into immediate sub=1");
+            assert_eq!(jmp.a, 16);
+            assert_eq!(jmp.b, 0);
         }
     }
 }

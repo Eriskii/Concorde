@@ -426,6 +426,7 @@ impl Tcx {
     }
 
     /// Flags of an argument: a type's flags, or those of a const.
+    #[inline]
     pub fn arg_flags(&self, e: u32) -> u32 {
         if e == UNSET || e == 0 {
             0

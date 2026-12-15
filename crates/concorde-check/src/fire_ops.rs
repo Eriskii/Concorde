@@ -88,7 +88,9 @@ impl Chk<'_> {
                         // (`ArrayVec<S::Stack>` with `S: UnwindContextStorage<T>`, gimli's `UnwindContext`) is the
                         // field's type itself, not a variable bound to it a round later, after an index or a method
                         // on it had typed `<?X as ArrayLike>::Item` and kept it unnormalized.
-                        if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0 {
+                        if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_PROJ == 0 {
+                            t
+                        } else if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0 {
                             self.norm_now(bi, t)
                         } else {
                             self.norm_aliases(bi, t)
@@ -126,6 +128,7 @@ impl Chk<'_> {
     }
 
     /// Is the field def `f` visible in body `bi` (its module restriction is an ancestor of the body's def)?
+    #[inline]
     pub fn field_visible(&self, bi: usize, f: u32) -> bool {
         let Some(&m) = self.f.field_vis.get(&f) else { return true };
         let mut d = self.bi[bi].def;
@@ -189,11 +192,7 @@ impl Chk<'_> {
                 let v = self.fresh();
                 if self.solve_trait(bi, self.lang.index, &[s, v], true) == Status::Ok {
                     // (rustc checks the index without an expectation, then coerces it.)
-                    let had = self.expect_at.contains_key(&(base + kids[1]));
-                    self.coerce_site(bi, base + kids[1], it, v);
-                    if !had {
-                        self.expect_at.remove(&(base + kids[1]));
-                    }
+                    self.push(pk::COERCE, bi, base + kids[1], it, v, crate::cx::cm::PLAIN);
                     (idx_ty, st) = (v, Status::Ok);
                 }
             }

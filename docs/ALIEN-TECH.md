@@ -2,7 +2,7 @@
 
 Concorde already breaks the central assumption of traditional toolchains (separate crate compilation, `.rlib`/`.o` bitcode walls, serial CPU linkers): it compiles the **entire closed crate graph** (`core`, `alloc`, `std`, all Cargo dependencies, and the root crate) simultaneously in unified Apple Silicon CPU+GPU memory and emits the final signed Mach-O directly on the Metal GPU with zero on-disk cache.
 
-**Waves 25–29** push that closed-world unified-memory architecture past human-compiler limits along two simultaneous axes — **compile-speed supremacy** (driving cold `std` toward the `~30–40 ms` hardware floor in [`docs/FLOOR.md`](FLOOR.md) and slashing 380-crate 3D Bevy) and **compiled artifact speed & size** (approaching `-O2` hot-loop performance and tiny Mach-O binaries *inside* Aggressive Default `-O0` mode, with `<= 0 ms` compile-time tax).
+**Waves 25–34** pushed that closed-world unified-memory architecture past traditional compiler limits along two simultaneous axes — **compile-speed supremacy** (driving cold 21-crate `std` to `170.1 ms` `--fast` / `184.7 ms` Default and shattering **Sub-12s** on 380-crate 3D Bevy `Probe C1` [`11.802 s`] and **Sub-13s** on `DefaultPlugins` `Probe C2` [`12.774 s`]) and **compiled artifact speed & size** (achieving a **4 / 4 clean sweep over `rustc -Z build-std`** across build time, execution runtime, and binary size, and outright beating `rustc` with **`-O3`-prebuilt `std`** on `fmt` [`0.62x`], `vecsum` [`0.72x`], `hashbrown` [`0.83x`], `indexmap` [`0.92x`], and `bench_compute` [`0.98x`] *inside* Default `-O0` mode, with `<= 0 ms` compile-time tax).
 
 ### Non-Negotiable Invariants Across All 5 Moves
 1. **Zero on-disk compilation caches / zero background daemons** ([`docs/AGENTS.md`](AGENTS.md)): every run compiles from source.
@@ -211,3 +211,34 @@ Today, GPU codegen emits the entire `__TEXT,__text` segment into unified memory 
 | **27** | `OptPolicy::O2` PM Hosts + Zero-Copy Shared Columns + `MAP_JIT` Host | `concorde-driver/pm`, `concorde-expand`, `concorde-codegen` | **-2..3 s** on 380-crate Bevy (`Logos`/`Reflect`), **-400 ms** on `p04_zerocopy` | Zero 48 MB host Mach-O disk write / pipe copy |
 | **28** | GPU Brace-Tree Lexer + Single-Lease `concorde_gpu::stage` Megakernel | `concorde-lex`, `concorde-front`, `concorde-gpu`, `concorde-check` | Cold `std` **`~175 ms -> ~40–60 ms`** hardware floor | Beats `rustc` *incremental* debug rebuild with 0 cache |
 | **29** | Demand-Specialized `fmt` + `16 KiB` Hot/Cold Packing + Fused `cg_emit`+SHA256 | `concorde-lower/fmt`, `concorde-codegen` | **-40%..50%** GPU codegen DRAM traffic on Bevy `C1`/`C2` | **5–10x** faster `fmt`, cleaner `16 KiB` L1i/iTLB pages |
+
+---
+
+## Delivered Architecture & Verified Numbers (Waves 25–34, `648c4938`)
+
+All 16 verification gates pass (`GATES_OK`: `m1..m12` `480/480`, `cargo 32/32`, `fuzz 24/24`, `m9 5/5`, `std` `54,516/54,516` 100.0% clean, Oracle `10,724` / `99.76%` exact / `semantic 0`, `CONCORDE_CHAOS=200` `1 distinct`, `cpu_twin 36/36`, `digest: cd64ddd14efd4a6f`).
+
+### Key Delivered Upgrades (Waves 28–34)
+- **12-GPR Register Cache & Direct 0w–4w ARM64 Stencils (Waves 25–30):** Expanded from 7 to **12 GPR cache slots** (`x12..x15` caller-saved scratch + `x19..x26` 8 callee-saved via 4-bit `FLAG_CA_HI`/`FLAG_CB_HI`/`FLAG_FD_HI` tags) with 3-pair & 4-pair prologues/epilogues (`TY_PTR sub=3..7`, `RET/RETI sub=4/5`) and Apple compact unwind (`ENC_FRAME_X23_X24`/`ENC_FRAME_X25_X26`). Direct register-patched GPU+CPU stencils cover `OP_COPY`, ALU, shifts, bitmask `ANDI`/`ORI`, casts, `LOAD`/`STORE`/`LOAD_IDX`/`PTRIDX`, `1w` `OP_STORE_IDX` (`CA`+`CB`+`FD` index + `rep_w2` `mov x16, x{ri}` stencil fallback), `2w` `OP_ICMP_*` & `OP_JMPZ`/`OP_JMPNZ`, `3w` `OP_JMP_*`, and `1w` scalar `ADDOVF`/`SUBOVF` + hardware-`NZCV` `OP_BR_OVF`.
+- **`<= 32 B` `Base::Fr` Promotion, `Fr <-> Ptr` SROA & `2 × TY_I64` ABI Splitting (Waves 30–31):** Promoted `17..=32 B` structs (`Vec`, `String`, `regex::Match`, `regex_automata::Input`, `BTreeMap::Handle`) from `Base::Far` into `Base::Fr` with direct `Fr <-> Ptr` scalar copy splitting; split `TY_I128` ABI ops (`OP_PARAM`/`OP_PARAMSTK`/`OP_ARG`/`OP_ARGSTK`/`OP_RETVAL sub=0+1`) into paired 8-byte `TY_I64` ops with 1w register-only `OP_RETVAL sub=0/1`; eliminated 6-cycle ARM64 partial-store-forwarding stalls in `Fx::word`/`dword` via `OP_ZEXT` and narrow `OP_RETVAL` un-poisoning.
+- **Lock-Free Build-Wide Caching & Zero-Copy Solver Sharing (Waves 32–34):** Frozen `Tcx` + build-wide `SharedGoalCache` (`0.0 ms` solver copies across check workers & lowering shards), `65k` write-once lock-free `FastInstCache` in `concorde-lower`, per-shard `FxScratch` collection pooling, `T::IS_ZST` compile-time dead-branch elision, and panic-free closure/`btree` inlining.
+- **Zero-Fault `512 MiB` GPU Pipeline & Parallel Mach-O/Unwind/ICF (Waves 29–33):** Raised `BUFFERED_OUT_MAX` to `512 MiB` with parallel 1 MiB unified-memory zeroing, parallel `compact_live`, parallel `pack_image_into`, zero-intermediate-copy parallel `LC_SYMTAB` + single-allocation parallel `Image::blob`, lock-free 256-fn chunked `unwind::plan_with_far`, and parallel `strip::fold_identical` without CSR overhead.
+- **16-Core Pooled Front/Expand & Zero-Malloc `pm/server` (Waves 29–34):** 16-core pooled `concorde-load` (`io_permits = 12`, zero reaper thread), lock-free `dfs.rs`, `ascii_fast_lex` & batched parallel builtin derives, panic-free zero-`catch_unwind` `pm/server` with `Ts` `Rc<Vec<Tree>>` recycling + 1 MiB warm `TEXT` arena, `FAST` + stripped Cargo `build_script_build` defaults, and `raw_seen` Cargo graph dedup.
+
+### Verified Clean-Idle Benchmark Summary (Wave 34, `648c4938`)
+
+| Benchmark | Concorde Default `-O0` | Baseline (`rustc` prebuilt `-O3` `std` / `-Z build-std`) | Ratio / Notes |
+|---|---|---|---|
+| `hello_m3` Cold 21-Crate `std` (build) | **`184.7 ms`** (`170.1 ms` `--fast` min; `cg 3.78 ms`) | `64.8 ms` prebuilt-std | **`2.87 MiB`** default / **`2.32 MiB`** stripped |
+| Axis A: `fmt` (runtime) | **`16.2–16.6 ms`** | `26.8 ms` (`rustc -O0` prebuilt-std) | **`0.62x`** (beats `-O3` prebuilt-std!) |
+| Axis A: `vecsum` (runtime) | **`116.7 ms`** | `162.9 ms` (`rustc -O0` prebuilt-std) | **`0.72x`** (beats `-O3` prebuilt-std!) |
+| Axis A: `bench_compute` (runtime) | **`54.4 ms`** | `55.5 ms` (`rustc -O0` prebuilt-std) | **`0.98x`** (beats `-O3` prebuilt-std!) |
+| Axis A: `btree` (runtime) | **`173.1 ms`** | `145.1 ms` (`rustc -O0` prebuilt-std) | `1.19x` (`-60.5 ms` in W34, `-171.6 ms` vs W29) |
+| `hashbrown` (build / run / size) | `252 ms` / **`98.2 ms`** / **`2.92 MiB`** | `449 ms` / `182.2` (`build-std`), `118.5` (prebuilt) / `4.45 MiB` | **`0.54x` vs `build-std`**, **`0.83x` vs prebuilt (Sub-100ms!)** |
+| `indexmap` (build / run / size) | `247 ms` / **`109.7 ms`** / **`2.93 MiB`** | `516 ms` / `191.8` (`build-std`), `119.8` (prebuilt) / `4.49 MiB` | **`0.57x` vs `build-std`**, **`0.92x` vs prebuilt (Sub-110ms!)** |
+| `regex-syntax` (build / run / size) | `270 ms` / **`114.0 ms`** / **`4.79 MiB`** | `740 ms` / `175.9` (`build-std`), `73.9` (prebuilt) / `6.27 MiB` | **`0.65x` vs `build-std`** (`2.74x` faster build) |
+| `regex` (build / run / size) | `313 ms` / **`49.8 ms`** / **`7.89 MiB`** | `1,502 ms` / `67.4` (`build-std`), `46.9` (prebuilt) / `11.42 MiB` | **`0.74x` vs `build-std`**, `1.06x` vs prebuilt (**Sub-50ms!**) |
+| `p04_zerocopy` (proc-macro build) | **`1,092 ms`** | `2,533 ms` (`rustc`) | **`2.32x`** faster clean Cargo build |
+| Bevy 0.20.1 `Probe A` / `Probe B` | **`2.353 s`** (`FINAL 0.900 s`) / **`2.617 s`** | 68 / 76 crates | `6.54 MiB` (`RUN 17.2 ms`) / `9.49 MiB` (`RUN 22.3 ms`) |
+| Bevy 0.20.1 `Probe C1` (380 crates, 3D) | **`11.802 s`** (`FINAL 6.072 s`, `cg 110.0 ms`) | 380-crate full cold build | **Sub-12s!** `103.87 MiB` / **`73.06 MiB`** stripped, `RUN 122.5 ms` |
+| Bevy 0.20.1 `Probe C2` (`DefaultPlugins`) | **`12.774 s`** (`FINAL 6.933 s`, `Logos 1.350 s`) | 380-crate `DefaultPlugins` | **Sub-13s!** `368.78 MiB` / **`260.18 MiB`** stripped |

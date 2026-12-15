@@ -244,12 +244,16 @@ impl Infer {
     }
 
     /// Queues `a = b` for the next drain, as a pair of the current body.
+    #[inline]
     pub fn push(&mut self, a: u32, b: u32) {
         self.push_for(a, b, self.cur_body);
     }
 
     /// Queues `a = b` as a pair of the current body with origin `org` (a deferred pair's, `Infer::deferred_org`).
     pub fn push_org(&mut self, a: u32, b: u32, org: u32) {
+        if a == b {
+            return;
+        }
         self.push(a, b);
         if let Some(o) = self.eq_org.last_mut() {
             *o = org;
@@ -257,7 +261,11 @@ impl Infer {
     }
 
     /// Queues `a = b` as a pair of body `body`.
+    #[inline]
     pub fn push_for(&mut self, a: u32, b: u32, body: u32) {
+        if a == b {
+            return;
+        }
         self.eqs.push((a, b));
         self.eq_body.push(body);
         self.eq_org.push(self.org(body));
@@ -427,8 +435,9 @@ impl Infer {
                 ok = false;
                 self.fail(tcx, o, p, t);
             }
-            for _ in before..self.eqs.len() {
-                self.eq_org.push(o);
+            let after = self.eqs.len();
+            if after > before {
+                self.eq_org.resize(after, o);
             }
         }
         self.queue_drained();
@@ -586,7 +595,9 @@ impl Infer {
                     return false;
                 }
                 for i in (0..lp.len()).rev() {
-                    self.eqs.push((lp[i], lt[i]));
+                    if lp[i] != lt[i] {
+                        self.eqs.push((lp[i], lt[i]));
+                    }
                 }
                 return true;
             }
@@ -600,7 +611,9 @@ impl Infer {
                     return false;
                 }
                 for i in (0..lp.len()).rev() {
-                    self.eqs.push((lp[i], lt[i]));
+                    if lp[i] != lt[i] {
+                        self.eqs.push((lp[i], lt[i]));
+                    }
                 }
                 return true;
             }
@@ -610,7 +623,9 @@ impl Infer {
                     return false;
                 }
                 for i in (1..lp.len()).rev() {
-                    self.eqs.push((lp[i], lt[i]));
+                    if lp[i] != lt[i] {
+                        self.eqs.push((lp[i], lt[i]));
+                    }
                 }
                 return true;
             }

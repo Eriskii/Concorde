@@ -227,6 +227,8 @@ impl Expander {
         let mut items = std::mem::take(&mut self.attr_pending);
         items.sort_unstable();
         items.dedup();
+        self.prescan_uses();
+        let mut memo = crate::driver::scope::ResolveCtxMemo::default();
         let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
         for item in items {
             let n = item as usize;
@@ -237,7 +239,7 @@ impl Expander {
                 self.attr_pending.push(item);
                 continue;
             }
-            let Some((attr, Custom::Pm(m), content)) = self.attr_macro_of(n) else {
+            let Some((attr, Custom::Pm(m), content)) = self.attr_macro_of_with(n, Some(&mut memo)) else {
                 self.attr_pending.push(item);
                 continue;
             };

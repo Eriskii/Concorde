@@ -877,7 +877,7 @@ impl Fx<'_, '_, '_> {
         let btree_auto = !has_inline
             && !core_comb_only
             && policy.inline_auto_mode == 1
-            && depth < 2
+            && depth < max_depth
             && self.cx.in_core_or_alloc(d)
             && self.cx.path_str(d).starts_with("alloc::collections::btree::");
         let (max_tier, need_tiny, allow_combinator, need_pure_getter) = if has_inline {
@@ -900,7 +900,7 @@ impl Fx<'_, '_, '_> {
                 return Ok(None);
             }
             if btree_auto {
-                (2u32, false, true, false)
+                (if depth < 2 { 2u32 } else { 1u32 }, false, true, false)
             } else {
                 (1u32, false, false, policy.inline_auto_mode == 1)
             }

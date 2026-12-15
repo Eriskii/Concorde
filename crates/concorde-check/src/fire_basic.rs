@@ -168,10 +168,19 @@ impl Chk<'_> {
         } else {
             0
         };
-        let mut l = vec![head];
-        l.extend(ins);
-        l.push(out);
-        let lid = self.s.tcx.intern_list(&l);
+        let lid = if ins.len() <= 8 {
+            let mut l = [0u32; 10];
+            l[0] = head;
+            l[1..1 + ins.len()].copy_from_slice(&ins);
+            l[1 + ins.len()] = out;
+            self.s.tcx.intern_list(&l[..ins.len() + 2])
+        } else {
+            let mut l = Vec::with_capacity(ins.len() + 2);
+            l.push(head);
+            l.extend_from_slice(&ins);
+            l.push(out);
+            self.s.tcx.intern_list(&l)
+        };
         Some(self.mk(tk::FN_PTR, lid, 0))
     }
 
@@ -400,10 +409,20 @@ impl Chk<'_> {
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
                 let sig = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) };
                 if let Some((ins, out)) = sig {
-                    let mut l = vec![self.s.tcx.list(self.ent(to)[1])[0]];
-                    l.extend(ins);
-                    l.push(out);
-                    let lid = self.s.tcx.intern_list(&l);
+                    let head = self.s.tcx.list(self.ent(to)[1])[0];
+                    let lid = if ins.len() <= 8 {
+                        let mut l = [0u32; 10];
+                        l[0] = head;
+                        l[1..1 + ins.len()].copy_from_slice(&ins);
+                        l[1 + ins.len()] = out;
+                        self.s.tcx.intern_list(&l[..ins.len() + 2])
+                    } else {
+                        let mut l = Vec::with_capacity(ins.len() + 2);
+                        l.push(head);
+                        l.extend_from_slice(&ins);
+                        l.push(out);
+                        self.s.tcx.intern_list(&l)
+                    };
                     let fp = self.mk(tk::FN_PTR, lid, 0);
                     self.unify(fp, to);
                 }
@@ -1132,20 +1151,35 @@ impl Chk<'_> {
     }
 
     /// Input types and output of a tuple-struct / tuple-variant constructor with `args` (the ADT's arguments).
-    pub fn ctor_sig(&mut self, bi: usize, d: u32, args: &[u32]) -> Option<(Vec<u32>, u32)> {
+    pub fn ctor_sig(&mut self, bi: usize, d: u32, args: &[u32]) -> Option<(crate::sig::SigIns, u32)> {
         let adt = self.adt_of(d);
         let facts = self.f;
         let fields: &[u32] = facts.fields.get(&d).map_or(&[], Vec::as_slice);
-        let mut ins = Vec::with_capacity(fields.len());
-        for &f in fields {
-            let raw = self.w.ty_of[f as usize];
-            let t = if self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
-                raw
-            } else {
-                self.s.tcx.subst(raw, args)
-            };
-            ins.push(self.norm_aliases(bi, t));
-        }
+        let ins = if fields.len() <= 8 {
+            let mut buf = [0u32; 8];
+            for (j, &f) in fields.iter().enumerate() {
+                let raw = self.w.ty_of[f as usize];
+                let t = if args.is_empty() || self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                    raw
+                } else {
+                    self.s.tcx.subst(raw, args)
+                };
+                buf[j] = self.norm_aliases(bi, t);
+            }
+            crate::sig::SigIns::Inline(buf, fields.len() as u8)
+        } else {
+            let mut v = Vec::with_capacity(fields.len());
+            for &f in fields {
+                let raw = self.w.ty_of[f as usize];
+                let t = if args.is_empty() || self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                    raw
+                } else {
+                    self.s.tcx.subst(raw, args)
+                };
+                v.push(self.norm_aliases(bi, t));
+            }
+            crate::sig::SigIns::Heap(v)
+        };
         let out = self.adt(adt, args);
         Some((ins, out))
     }

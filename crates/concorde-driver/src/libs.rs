@@ -22,8 +22,18 @@ const SYSROOT: &[&str] =
 /// Whether `root` (a library's root source) is in Cargo's registry cache (`$CARGO_HOME/registry/src/..`): a published
 /// crate, which compiles with rustc.
 pub fn in_registry(root: &Path) -> bool {
-    let c: Vec<_> = root.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    c.windows(2).any(|w| w[0] == "registry" && w[1] == "src")
+    let mut prev_registry = false;
+    for c in root.components() {
+        if let std::path::Component::Normal(s) = c {
+            if prev_registry && s == "src" {
+                return true;
+            }
+            prev_registry = s == "registry";
+        } else {
+            prev_registry = false;
+        }
+    }
+    false
 }
 
 /// One library crate as its manifest describes it.
@@ -55,6 +65,9 @@ pub struct Manifest {
     pub frameworks: Vec<String>,
     /// `-C metadata` values: the crate's disambiguator in symbols (`disambiguator`).
     pub metadata: Vec<String>,
+    /// Pre-scanned `(extern crate test, extern crate proc_macro)` flags from the crate root so `pipeline::front_options`
+    /// never re-reads hundreds of library root `.rs` files from disk (`None` falls back to reading `root` once).
+    pub sysroot_externs: Option<(bool, bool)>,
 }
 
 /// The disambiguator of a crate named `name` built with `-C metadata` values `metadata` (rustc's `StableCrateId` plays
@@ -136,6 +149,15 @@ impl Manifest {
         for m in &self.metadata {
             line(&mut s, "metadata", m);
         }
+        if let Some((t, pm)) = self.sysroot_externs {
+            let tag = match (t, pm) {
+                (false, false) => "0",
+                (true, false) => "t",
+                (false, true) => "p",
+                (true, true) => "tp",
+            };
+            line(&mut s, "sysroot-externs", tag);
+        }
         s
     }
 
@@ -175,6 +197,7 @@ impl Manifest {
                 "framework-search" => m.framework_search.push(v.into()),
                 "framework" => m.frameworks.push(v.into()),
                 "metadata" => m.metadata.push(v.into()),
+                "sysroot-externs" => m.sysroot_externs = Some((v.contains('t'), v.contains('p'))),
                 _ => {}
             }
         }
@@ -271,6 +294,8 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
         }
     }
     env.sort_unstable();
+    let ex = extern_crates(src);
+    let sysroot_externs = Some((ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro")));
     let m = Manifest {
         name,
         crate_type: ty.to_string(),
@@ -286,6 +311,7 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
         framework_search: cfg.framework_dirs.iter().map(|d| abs(d)).collect(),
         frameworks: cfg.frameworks.clone(),
         metadata: cfg.metadata.clone(),
+        sysroot_externs,
     };
     Ok(m)
 }
@@ -328,6 +354,8 @@ impl Walk<'_> {
         if path.extension().is_some_and(|e| e == "rs") {
             let root = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let c = self.cfg;
+            let ex = extern_crates(&text);
+            let sysroot_externs = Some((ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro")));
             return Ok(Manifest {
                 name: crate_name(&root, &text, None),
                 crate_type: "lib".into(),
@@ -341,6 +369,7 @@ impl Walk<'_> {
                 frameworks: c.frameworks.clone(),
                 // Compiled with the program, in its environment.
                 env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
+                sysroot_externs,
                 ..Default::default()
             });
         }
@@ -477,9 +506,19 @@ mod tests {
             framework_search: vec!["/Library/Frameworks".into()],
             frameworks: vec!["Metal".into(), "AppKit".into()],
             metadata: vec!["0123abcd".into()],
+            sysroot_externs: Some((true, false)),
         };
         assert_eq!(Manifest::parse(&m.to_text()).unwrap(), m);
+        for flags in [None, Some((false, false)), Some((true, false)), Some((false, true)), Some((true, true))] {
+            let mut m2 = m.clone();
+            m2.sysroot_externs = flags;
+            assert_eq!(Manifest::parse(&m2.to_text()).unwrap(), m2);
+        }
         assert!(Manifest::parse("fn main() {}").is_err());
+        assert!(in_registry(Path::new("/Users/x/.cargo/registry/src/index.crates.io/foo/src/lib.rs")));
+        assert!(in_registry(Path::new("/a/registry/registry/src/foo.rs")));
+        assert!(!in_registry(Path::new("/Users/x/src/registry/lib.rs")));
+        assert!(!in_registry(Path::new("/Users/x/project/src/lib.rs")));
     }
 
     #[test]

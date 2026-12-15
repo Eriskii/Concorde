@@ -763,7 +763,7 @@ mod tests {
         assert!(after_big.capacity() <= 512);
         tokens::recycle_ts(after_big);
 
-        // `push_owned` moves trees and recycles a uniquely owned `Ts` back to the pool.
+        // `push_owned` moves trees and recycles a uniquely owned `Ts` back to the pool (both non-gluing & gluing + Group).
         let mut src = tokens::alloc_ts(4);
         std::rc::Rc::make_mut(&mut src).push(Tree::Token(Tok::Op(tokens::Op::ch(b'*')), ALONE, sp));
         let src_ptr = std::rc::Rc::as_ptr(&src);
@@ -774,6 +774,31 @@ mod tests {
         assert_eq!(std::rc::Rc::as_ptr(&reused), src_ptr);
         tokens::recycle_ts(reused);
         tokens::recycle_ts(ts2);
+
+        // Gluing `push_owned` (`:` + `:` -> `::`) followed by a `Tree::Group` moves the group cleanly and recycles `Ts`.
+        let mut glued = vec![Tree::Token(Tok::Op(tokens::Op::ch(b':')), JOINT, sp)];
+        let inner = lex::lex_stream("ok", sp).unwrap();
+        let mut rhs = tokens::alloc_ts(4);
+        {
+            let rv = std::rc::Rc::get_mut(&mut rhs).unwrap();
+            rv.push(Tree::Token(Tok::Op(tokens::Op::ch(b':')), JOINT_HIDDEN, sp));
+            rv.push(Tree::Group {
+                delim: PAREN,
+                open: sp,
+                close: sp,
+                open_spacing: ALONE,
+                close_spacing: ALONE,
+                stream: inner,
+            });
+        }
+        let rhs_ptr = std::rc::Rc::as_ptr(&rhs);
+        tokens::push_owned(&mut glued, rhs);
+        assert_eq!(glued.len(), 2);
+        assert!(matches!(glued[0], Tree::Token(Tok::Op(op), JOINT_HIDDEN, _) if op.as_str() == "::"));
+        assert!(matches!(glued[1], Tree::Group { delim: PAREN, .. }));
+        let rhs_reused = tokens::alloc_ts(0);
+        assert_eq!(std::rc::Rc::as_ptr(&rhs_reused), rhs_ptr);
+        tokens::recycle_ts(rhs_reused);
 
         // 5. `TEXT` bump arena retains warm 64 KiB chunks across `reset_text()` and handles empty `Txt::new("")`.
         assert_eq!(tokens::Txt::new("").as_str(), "");

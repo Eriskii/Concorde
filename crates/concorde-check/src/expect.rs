@@ -35,10 +35,11 @@ impl Chk<'_> {
         let mut n = g - base;
         // What each expression on the way up takes of its parent's expectation: 0 the same, 1 the element of an array or
         // slice, 2 + i the tuple element i, 1 << 31 the referent of a reference or raw pointer.
-        let mut steps: Vec<u32> = vec![];
+        let mut steps = [0u32; 32];
+        let mut n_steps = 0usize;
         for _ in 0..32 {
             if let Some(&(t, rvalue)) = self.expect_at.get(&(base + n)) {
-                return self.project_expectation(t, rvalue, &steps).map(|r| (t, r));
+                return self.project_expectation(t, rvalue, &steps[..n_steps]).map(|r| (t, r));
             }
             let p = b.parent[n as usize];
             if p == NONE || p as usize >= b.len() {
@@ -89,11 +90,13 @@ impl Chk<'_> {
                 // An element of an array literal, the element of a repeat expression (not its count): rustc's
                 // `check_expr_array` / `check_expr_repeat` expect the expected array's element type.
                 k::E_ARRAY => {
-                    steps.push(1);
+                    steps[n_steps] = 1;
+                    n_steps += 1;
                     n = p;
                 }
                 k::E_REPEAT if b.kid_list(p).first() == Some(&n) => {
-                    steps.push(1);
+                    steps[n_steps] = 1;
+                    n_steps += 1;
                     n = p;
                 }
                 // `check_expr_break`: a `break` value expects its loop's or labeled block's expected type (rule 1047).
@@ -107,12 +110,14 @@ impl Chk<'_> {
                 // `check_expr_tuple`: element `i` expects the expected tuple's element `i`.
                 k::E_TUPLE => {
                     let i = b.kid_list(p).iter().position(|&c| c == n)?;
-                    steps.push(2 + i as u32);
+                    steps[n_steps] = 2 + i as u32;
+                    n_steps += 1;
                     n = p;
                 }
                 // `check_expr_addr_of`: the operand expects the expected reference's referent.
                 k::E_REF if b.fl(p) & k::F_REF_RAW == 0 => {
-                    steps.push(1 << 31);
+                    steps[n_steps] = 1 << 31;
+                    n_steps += 1;
                     n = p;
                 }
                 _ => return None,
@@ -177,8 +182,35 @@ impl Chk<'_> {
     /// to tell.
     pub(crate) fn var_in(&self, t: u32, extra: &[(u32, u32)], hit: &dyn Fn(u32) -> bool) -> bool {
         let tcx = &self.s.tcx;
-        let (mut stack, mut kids) = (vec![t], vec![]);
-        let mut n = 0;
+        let mut cur = t;
+        let mut n = 0usize;
+        loop {
+            n += 1;
+            if n > MAX_STEPS {
+                return true;
+            }
+            if cur == UNSET || cur == 0 || cur & CONST_TAG != 0 || tcx.flags(cur) & tf::HAS_INFER == 0 {
+                return false;
+            }
+            if let Some((w, _)) = tcx.as_infer(cur) {
+                if hit(w) {
+                    return true;
+                }
+                let b = self.bound_in(w, extra);
+                if b == UNSET {
+                    return false;
+                }
+                cur = b;
+                continue;
+            }
+            let e = tcx.ent(cur);
+            if matches!(e[0], tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::SLICE) {
+                cur = e[1];
+                continue;
+            }
+            break;
+        }
+        let (mut stack, mut kids) = (vec![cur], vec![]);
         while let Some(x) = stack.pop() {
             n += 1;
             if n > MAX_STEPS {
@@ -211,7 +243,10 @@ impl Chk<'_> {
     /// expectation-derived target (the common case when `out` has no inference variables or the call has no
     /// expectation).
     pub(crate) fn arg_targets_opt(&mut self, bi: usize, g: u32, ins: &[u32], out: u32) -> Option<(Vec<u32>, Vec<Option<u32>>)> {
-        if ins.is_empty() || self.s.tcx.arg_flags(out) & tf::HAS_INFER == 0 {
+        if ins.is_empty()
+            || self.s.tcx.arg_flags(out) & tf::HAS_INFER == 0
+            || !ins.iter().any(|&x| self.s.tcx.arg_flags(x) & tf::HAS_INFER != 0)
+        {
             return None;
         }
         let (raw, exp) = self.expectation_of(bi, g)?;

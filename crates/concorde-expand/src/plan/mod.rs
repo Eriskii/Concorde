@@ -125,6 +125,7 @@ impl Entry {
 }
 
 impl P<'_> {
+    #[inline]
     fn push(&mut self, w0: u32, a: u32, b: u32, c: u32, ctx: u32, len: u32) -> bool {
         if self.out.ops.len() >= self.cap {
             self.out.status = PS_OVER_OPS;
@@ -134,10 +135,12 @@ impl P<'_> {
         self.out.n_tok += len;
         true
     }
+    #[inline]
     fn copy(&mut self, opc: u32, lo: u32, len: u32, ctx: u32) -> bool {
         self.copy_with(opc, lo, len, ctx, 0)
     }
     /// `copy`, with `last` (`PF_ALONE` or 0) on the op that ends the run.
+    #[inline]
     fn copy_with(&mut self, opc: u32, mut lo: u32, mut len: u32, ctx: u32, last: u32) -> bool {
         if len == 0 {
             return true;
@@ -279,31 +282,52 @@ fn run(
                     Err(e) => return lookup_err(e),
                 };
                 let fk = tab.binfo[i[1] as usize].frag;
-                // An empty `vis` another macro passed on (`VF_EMPTY_GROUP`, the invisible group `skip_vis` matched) is
-                // empty again: nothing (pin-project-lite's `$proj_vis fn project` of a private struct), or a new group
-                // before a closing delimiter.
-                if fk == FK_VIS && hi == lo + 2 && wrap::empty_group(t, lo as usize) {
-                    hi = lo;
-                }
-                let w = wrap_for(fk, flags(&i), t, lo as usize, hi as usize);
-                let at = lo.min(t.len() as u32 - 1);
-                match w {
-                    Wrap::None => {}
-                    Wrap::Paren => {
-                        ok!(p.emit(kind::OPEN_PAREN, F_INVIS, t.lo[at as usize], t.lo[at as usize], b'(' as u32, 0))
+                // Fast path for fragments that are never wrapped (`ident`, `tt`, `lifetime`, `block`): skips
+                // `empty_group`, `wrap_for`, and wrapper emission checks.
+                if matches!(fk, FK_IDENT | FK_TT | FK_LIFETIME | FK_BLOCK) {
+                    let alone = if fk != FK_TT { PF_ALONE } else { 0 };
+                    ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
+                } else {
+                    // An empty `vis` another macro passed on (`VF_EMPTY_GROUP`, the invisible group `skip_vis` matched)
+                    // is empty again: nothing (pin-project-lite's `$proj_vis fn project` of a private struct), or a new
+                    // group before a closing delimiter.
+                    if fk == FK_VIS && hi == lo + 2 && wrap::empty_group(t, lo as usize) {
+                        hi = lo;
                     }
-                    Wrap::Angle => ok!(p.emit_punct(b'<', at)),
-                }
-                // rustc's substitution is `Alone` (an `NtIdent`, or the invisible group around a fragment): the
-                // fragment's last token says so, unless invisible parentheses (whose close is `Alone`) wrap it.
-                let alone = if fk != FK_TT && !matches!(w, Wrap::Paren) { PF_ALONE } else { 0 };
-                ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
-                match w {
-                    Wrap::None => {}
-                    Wrap::Paren => {
-                        ok!(p.emit(kind::CLOSE_PAREN, F_INVIS, t.lo[at as usize], t.lo[at as usize], b')' as u32, 0))
+                    let w = wrap_for(fk, flags(&i), t, lo as usize, hi as usize);
+                    let at = lo.min(t.len() as u32 - 1);
+                    match w {
+                        Wrap::None => {}
+                        Wrap::Paren => {
+                            ok!(p.emit(
+                                kind::OPEN_PAREN,
+                                F_INVIS,
+                                t.lo[at as usize],
+                                t.lo[at as usize],
+                                b'(' as u32,
+                                0
+                            ))
+                        }
+                        Wrap::Angle => ok!(p.emit_punct(b'<', at)),
                     }
-                    Wrap::Angle => ok!(p.emit_punct(b'>', at)),
+                    // rustc's substitution is `Alone` (an `NtIdent`, or the invisible group around a fragment): the
+                    // fragment's last token says so, unless invisible parentheses (whose close is `Alone`) wrap it.
+                    let alone = if !matches!(w, Wrap::Paren) { PF_ALONE } else { 0 };
+                    ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
+                    match w {
+                        Wrap::None => {}
+                        Wrap::Paren => {
+                            ok!(p.emit(
+                                kind::CLOSE_PAREN,
+                                F_INVIS,
+                                t.lo[at as usize],
+                                t.lo[at as usize],
+                                b')' as u32,
+                                0
+                            ))
+                        }
+                        Wrap::Angle => ok!(p.emit_punct(b'>', at)),
+                    }
                 }
             }
             T_REP => {

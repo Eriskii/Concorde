@@ -6,6 +6,38 @@ use concorde_resolve::consts::dk;
 use concorde_ty::consts::{NONE, pk as ppk, tf, tk};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::fold::{Fold, Folder};
+use std::ops::Deref;
+
+/// Stack-inline parameter list for `inst_sig` / `ctor_sig` (zero heap allocation for `<= 8` inputs).
+pub enum SigIns {
+    Inline([u32; 8], u8),
+    Heap(Vec<u32>),
+}
+
+impl SigIns {
+    #[inline]
+    pub fn from_slice(s: &[u32]) -> SigIns {
+        if s.len() <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..s.len()].copy_from_slice(s);
+            SigIns::Inline(buf, s.len() as u8)
+        } else {
+            SigIns::Heap(s.to_vec())
+        }
+    }
+}
+
+impl Deref for SigIns {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            SigIns::Inline(buf, len) => &buf[..*len as usize],
+            SigIns::Heap(v) => v.as_slice(),
+        }
+    }
+}
 
 struct AliasToVar<'a> {
     inf: &'a mut crate::infer::Infer,
@@ -206,23 +238,42 @@ impl Chk<'_> {
     }
 
     /// `(inputs, output)` of the fn `def` with `args` substituted and projections normalized.
-    pub fn inst_sig(&mut self, bi: usize, def: u32, args: &[u32]) -> Option<(Vec<u32>, u32)> {
+    pub fn inst_sig(&mut self, bi: usize, def: u32, args: &[u32]) -> Option<(SigIns, u32)> {
         let t = self.w.ty_of[def as usize];
         if t == 0 || self.kind(t) != tk::FN_PTR || self.s.tcx.flags(t) & tf::HAS_UNSUPPORTED != 0 {
             self.unsupported(bi, "fn signature not lowered");
             return None;
         }
-        let t = self.s.tcx.subst(t, args);
+        let t = if !args.is_empty() && self.s.tcx.flags(t) & tf::HAS_PARAM != 0 {
+            self.s.tcx.subst(t, args)
+        } else {
+            t
+        };
         if self.s.tcx.flags(t) & tf::HAS_PROJ == 0 {
             let l = self.s.tcx.list(self.ent(t)[1]);
             let n = l.len();
-            return Some((l[1..n - 1].to_vec(), l[n - 1]));
+            return Some((SigIns::from_slice(&l[1..n - 1]), l[n - 1]));
         }
-        let l = self.list(self.ent(t)[1]);
-        let n = l.len();
+        let lid = self.ent(t)[1];
+        let n = self.s.tcx.list(lid).len();
+        let n_in = n - 2;
+        if n_in <= 8 {
+            let mut buf = [0u32; 8];
+            let raw_out = {
+                let l = self.s.tcx.list(lid);
+                buf[..n_in].copy_from_slice(&l[1..n - 1]);
+                l[n - 1]
+            };
+            for x in &mut buf[..n_in] {
+                *x = self.norm_aliases(bi, *x);
+            }
+            let out = self.norm_aliases(bi, raw_out);
+            return Some((SigIns::Inline(buf, n_in as u8), out));
+        }
+        let l = self.list(lid);
         let ins: Vec<u32> = l[1..n - 1].iter().map(|&x| self.norm_aliases(bi, x)).collect();
         let out = self.norm_aliases(bi, l[n - 1]);
-        Some((ins, out))
+        Some((SigIns::Heap(ins), out))
     }
 
     /// Queues the obligations of `def` (and its parents) with `args`.

@@ -32,6 +32,9 @@ impl Chk<'_> {
     /// Does impl `imp`'s self type (parameters free) unify with `s` (a resolved type)?
     pub fn impl_matches(&mut self, imp: u32, s: u32) -> bool {
         let pat = self.w.ty_of[imp as usize];
+        if pat == s && pat != 0 && pat != concorde_ty::consts::UNSET && self.s.tcx.flags(pat) & tf::HAS_PARAM == 0 {
+            return true;
+        }
         if !crate::probe::xform_head_may_match(&self.s.tcx, pat, s, 0) {
             return false;
         }

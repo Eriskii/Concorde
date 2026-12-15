@@ -360,11 +360,11 @@ fn glue_ops(x: &Op, y: &Op) -> Option<Op> {
     Some(Op { b: v, n: 3 })
 }
 
-/// `TokenStream::push_tree`: a token after a joint one is glued to it when the two form one.
-pub fn push_tree(v: &mut Vec<Tree>, t: Tree) {
+/// Whether `v`'s last tree and `first` form a glued token; if so, glues them in place on `v` and returns `true`.
+fn try_glue_last(v: &mut Vec<Tree>, first: &Tree) -> bool {
     let n = v.len();
     if n > 0 {
-        if let Tree::Token(tok, spacing, span) = &t {
+        if let Tree::Token(tok, spacing, span) = first {
             // The last tree, by address (`Vec::last` is a chain of calls in the host's code).
             // SAFETY: `n - 1` is in `v`, which nothing else borrows.
             let last =
@@ -373,35 +373,60 @@ pub fn push_tree(v: &mut Vec<Tree>, t: Tree) {
                 if *sp == JOINT || *sp == JOINT_HIDDEN {
                     if let Some(g) = glue(l, tok) {
                         *last = Tree::Token(g, *spacing, lspan.to(*span));
-                        return;
+                        return true;
                     }
                 }
             }
         }
     }
-    v.push(t);
+    false
+}
+
+/// `TokenStream::push_tree`: a token after a joint one is glued to it when the two form one.
+pub fn push_tree(v: &mut Vec<Tree>, t: Tree) {
+    if !try_glue_last(v, &t) {
+        v.push(t);
+    }
 }
 
 /// `TokenStream::push_stream`.
 pub fn push_stream(v: &mut Vec<Tree>, s: &Ts) {
-    v.reserve(s.len());
-    let mut it = s.iter();
-    if let Some(first) = it.next() {
-        push_tree(v, first.clone());
+    if s.is_empty() {
+        return;
     }
-    v.extend(it.cloned());
+    if try_glue_last(v, &s[0]) {
+        v.extend_from_slice(&s[1..]);
+    } else {
+        v.extend_from_slice(s);
+    }
 }
 
-/// `TokenStream::push_stream` of a stream nothing else may hold: its trees moved, not copied, and its empty
-/// `Rc<Vec<Tree>>` returned to the pool when uniquely owned.
+/// `TokenStream::push_stream` of a stream nothing else may hold: its trees bulk-moved via `append` /
+/// `copy_nonoverlapping` (zero element-by-element `Drain`), and its empty `Rc<Vec<Tree>>` returned to the pool.
 pub fn push_owned(v: &mut Vec<Tree>, mut s: Ts) {
-    v.reserve(s.len());
+    if s.is_empty() {
+        recycle_ts(s);
+        return;
+    }
     if let Some(sv) = Rc::get_mut(&mut s) {
-        let mut it = sv.drain(..);
-        if let Some(first) = it.next() {
-            push_tree(v, first);
+        if try_glue_last(v, &sv[0]) {
+            let rest = sv.len() - 1;
+            if rest > 0 {
+                v.reserve(rest);
+                let dst_len = v.len();
+                // SAFETY: `sv[0]` matched `Tree::Token` (all fields `Copy`, no `Drop` glue), and `sv[1..]` are
+                // valid initialized `Tree`s moved into `v[dst_len..]` before setting `sv.len = 0`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sv.as_ptr().add(1), v.as_mut_ptr().add(dst_len), rest);
+                    v.set_len(dst_len + rest);
+                    sv.set_len(0);
+                }
+            } else {
+                sv.clear();
+            }
+        } else {
+            v.append(sv);
         }
-        v.extend(it);
         recycle_ts(s);
     } else {
         push_stream(v, &s);

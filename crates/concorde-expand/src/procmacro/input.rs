@@ -49,14 +49,35 @@ impl Expander {
         PmSpan { lo, hi: self.toks.hi[i], ctx, file }
     }
 
-    /// The span of token `i` using a 1-entry `(file_idx, start, end)` cache to avoid repeating `file_of_tok`'s
-    /// binary search on consecutive tokens from the same file.
+    /// The span of token `i` using a 1-entry `(file_idx, start, end)` cache and a 1-entry `(ext_lo, ext_hi, ext_sp)`
+    /// cache to avoid repeating binary searches on consecutive tokens from the same file or proc-macro output run.
     #[inline]
-    fn pm_span_cached(&self, i: usize, file_cache: &mut (u32, u32, u32)) -> PmSpan {
+    fn pm_span_cached(
+        &self,
+        i: usize,
+        file_cache: &mut (u32, u32, u32),
+        ext_cache: &mut (u32, u32, Option<PmSpan>),
+    ) -> PmSpan {
         let (lo, ctx) = (self.toks.lo[i], self.toks.ctx[i]);
         // A token a proc macro made keeps the span it was given.
         if lo >= EXT_BASE {
-            if let Some(sp) = self.pm.as_ref().and_then(|p| p.ext_span(lo)) {
+            let sp = if lo >= ext_cache.0 && lo < ext_cache.1 {
+                ext_cache.2
+            } else if let Some(pm) = self.pm.as_ref() {
+                let idx = pm.ext_pos.partition_point(|e| e.0 <= lo).checked_sub(1);
+                if let Some((a, b, sp)) = idx.map(|k| pm.ext_pos[k])
+                    && a <= lo
+                    && lo < b.max(a + 1)
+                {
+                    *ext_cache = (a, b.max(a + 1), Some(sp));
+                    Some(sp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(sp) = sp {
                 return PmSpan { ctx, ..sp };
             }
             return PmSpan { lo, hi: self.toks.hi[i], ctx, file: NO_FILE };
@@ -75,12 +96,17 @@ impl Expander {
         PmSpan { lo, hi: self.toks.hi[i], ctx, file }
     }
 
-    /// Token `i` for the host, with its spacing and cached file span computed in one pass.
-    fn pm_tok(&self, i: usize, file_cache: &mut (u32, u32, u32)) -> PmTok {
+    /// Token `i` for the host, with its spacing and cached file/ext span computed in one pass.
+    fn pm_tok(
+        &self,
+        i: usize,
+        file_cache: &mut (u32, u32, u32),
+        ext_cache: &mut (u32, u32, Option<PmSpan>),
+    ) -> PmTok {
         let t = &self.toks;
         let (kd, fl, aux) = (t.kind[i], t.flags[i], t.aux[i]);
         let (tlo, thi) = (t.lo[i], t.hi[i]);
-        let span = self.pm_span_cached(i, file_cache);
+        let span = self.pm_span_cached(i, file_cache, ext_cache);
         let spacing = self.spacing_after(tlo, thi);
         match kd {
             kind::IDENT => {
@@ -158,16 +184,17 @@ impl Expander {
             .sum();
         let mut out = Vec::with_capacity(cap);
         let mut file_cache = (NO_FILE, u32::MAX, 0u32);
+        let mut ext_cache: (u32, u32, Option<PmSpan>) = (u32::MAX, 0, None);
         for p in pieces {
             match *p {
                 Piece::Run(lo, hi) => {
                     for i in lo..hi {
-                        out.push(self.pm_tok(i, &mut file_cache));
+                        out.push(self.pm_tok(i, &mut file_cache, &mut ext_cache));
                     }
                 }
                 Piece::Attr { pound, content: (lo, hi) } => {
                     // `#[content]`, with the `#`'s span (rustc gives the attribute it makes the `cfg_attr`'s).
-                    let span = self.pm_span_cached(pound, &mut file_cache);
+                    let span = self.pm_span_cached(pound, &mut file_cache, &mut ext_cache);
                     out.push(PmTok {
                         tag: tag::OP,
                         text: "#".to_owned(),
@@ -183,7 +210,7 @@ impl Expander {
                         ..Default::default()
                     });
                     for i in lo..hi {
-                        out.push(self.pm_tok(i, &mut file_cache));
+                        out.push(self.pm_tok(i, &mut file_cache, &mut ext_cache));
                     }
                     out.push(PmTok { tag: tag::CLOSE, span, ..Default::default() });
                 }

@@ -428,14 +428,43 @@ impl Symbols {
 /// Index of the delimiter closing the group opened at `pos`, or `end` if it does not close before `end`.
 #[inline]
 pub fn group_end(v: &TokView, pos: usize, end: usize) -> usize {
+    const _: () = assert!(
+        kind::OPEN_PAREN == 13
+            && kind::CLOSE_PAREN == 14
+            && kind::OPEN_BRACKET == 15
+            && kind::CLOSE_BRACKET == 16
+            && kind::OPEN_BRACE == 17
+            && kind::CLOSE_BRACE == 18
+    );
     let mut depth = 0i32;
     let mut i = pos;
+    let kinds = v.kind;
+    #[cfg(target_arch = "aarch64")]
+    let (neon, neon_end) = (concorde_cpu::Capabilities::global().has_neon(), end.min(kinds.len()));
     while i < end {
-        let k = v.kind[i];
-        if kind::is_open(k) {
-            depth += 1;
-        } else if kind::is_close(k) {
-            depth -= 1;
+        #[cfg(target_arch = "aarch64")]
+        if neon && depth > 0 && i + 16 <= neon_end {
+            use std::arch::aarch64::*;
+            // SAFETY: `i + 16 <= neon_end <= kinds.len()` and NEON is standard on aarch64.
+            unsafe {
+                let lo = vdupq_n_u8(kind::OPEN_PAREN);
+                let lim = vdupq_n_u8(6);
+                while i + 16 <= neon_end {
+                    let blk = vld1q_u8(kinds.as_ptr().add(i));
+                    let mask = vcltq_u8(vsubq_u8(blk, lo), lim);
+                    if vmaxvq_u8(mask) != 0 {
+                        break;
+                    }
+                    i += 16;
+                }
+            }
+            if i >= end {
+                break;
+            }
+        }
+        let d = kinds[i].wrapping_sub(kind::OPEN_PAREN);
+        if d < 6 {
+            depth += 1 - 2 * ((d & 1) as i32);
             if depth == 0 {
                 return i;
             }
@@ -479,4 +508,59 @@ pub fn glue_len(v: &TokView, pos: usize, end: usize) -> usize {
         }
     }
     2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group_end_scalar(v: &TokView, pos: usize, end: usize) -> usize {
+        let mut depth = 0i32;
+        for i in pos..end {
+            let k = v.kind[i];
+            if kind::is_open(k) {
+                depth += 1;
+            } else if kind::is_close(k) {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+        }
+        end
+    }
+
+    #[test]
+    fn group_end_neon_matches_scalar() {
+        let mut kinds = Vec::new();
+        kinds.push(kind::OPEN_BRACE);
+        for _ in 0..37 {
+            kinds.push(kind::IDENT);
+        }
+        kinds.push(kind::OPEN_PAREN);
+        for _ in 0..19 {
+            kinds.push(kind::PUNCT);
+        }
+        kinds.push(kind::OPEN_BRACKET);
+        kinds.push(kind::CLOSE_BRACKET);
+        for _ in 0..16 {
+            kinds.push(kind::DOC);
+        }
+        kinds.push(kind::CLOSE_PAREN);
+        for _ in 0..53 {
+            kinds.push(kind::LIT_INT);
+        }
+        kinds.push(kind::CLOSE_BRACE);
+        kinds.push(kind::IDENT);
+        let flags = vec![0u8; kinds.len()];
+        let aux = vec![0u32; kinds.len()];
+        let v = TokView { kind: &kinds, flags: &flags, aux: &aux };
+        for pos in 0..kinds.len() {
+            if kind::is_open(kinds[pos]) {
+                for end in pos..=kinds.len() {
+                    assert_eq!(group_end(&v, pos, end), group_end_scalar(&v, pos, end), "pos={pos} end={end}");
+                }
+            }
+        }
+    }
 }

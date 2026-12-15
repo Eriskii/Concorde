@@ -12,7 +12,7 @@ impl Solver<'_> {
     /// another goal's opaque types with variables (`open_envs`) is replaced, not extended: its clauses are in that
     /// goal's variable numbering.
     pub(crate) fn env_with_opaques(&mut self, env: u32, elems: &[u32]) -> u32 {
-        let env = self.open_envs.get(&env).copied().unwrap_or(env);
+        let env = if self.open_envs.is_empty() { env } else { self.open_envs.get(&env).copied().unwrap_or(env) };
         if elems.iter().all(|&e| self.tcx.arg_flags(e) & tf::HAS_OPAQUE == 0) {
             return env;
         }

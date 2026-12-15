@@ -227,11 +227,32 @@ pub(crate) fn front_options(
         names(user_src, name)
             || user_files.get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs)).iter().any(|f| names(&f.1, name))
     };
-    let lib_names =
-        |name: &str| libs.iter().any(|(m, _)| std::fs::read_to_string(&m.root).is_ok_and(|s| names(&s, name)));
-    opts.test = cfg.test.is_some() || in_user("test") || lib_names("test");
+    let mut lib_has_test = false;
+    let mut lib_has_pm = false;
+    let need_test = cfg.test.is_none() && !in_user("test");
+    let need_pm = !in_user("proc_macro");
+    if need_test || need_pm {
+        for (m, _) in libs {
+            let (t, pm) = match m.sysroot_externs {
+                Some(flags) => flags,
+                None => match std::fs::read_to_string(&m.root) {
+                    Ok(s) => {
+                        let ex = crate::libs::extern_crates(&s);
+                        (ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro"))
+                    }
+                    Err(_) => (false, false),
+                },
+            };
+            lib_has_test |= t;
+            lib_has_pm |= pm;
+            if (!need_test || lib_has_test) && (!need_pm || lib_has_pm) {
+                break;
+            }
+        }
+    }
+    opts.test = !need_test || lib_has_test;
     // `extern crate proc_macro;` (a program may link it; it panics outside of a proc macro) loads it too.
-    opts.proc_macro = in_user("proc_macro") || lib_names("proc_macro");
+    opts.proc_macro = !need_pm || lib_has_pm;
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     opts
 }
@@ -370,12 +391,17 @@ pub(crate) fn lib_crates(ld: &concorde_load::Loaded, libs: &[(usize, &crate::lib
     let loaded =
         |c: &concorde_load::output::CrateRow| c.root_file != u32::MAX && ld.file_node[c.root_file as usize] != u32::MAX;
     let n_std = concorde_load::graph::STD_GRAPH.len();
-    libs.iter()
-        .map(|&(i, _)| {
-            let id = n_std + i;
-            ld.crates.get(id).filter(|c| loaded(c)).map(|_| ld.crates[..id].iter().filter(|c| loaded(c)).count() as u32)
-        })
-        .collect()
+    let mut rank = Vec::with_capacity(ld.crates.len());
+    let mut count = 0u32;
+    for c in &ld.crates {
+        if loaded(c) {
+            rank.push(Some(count));
+            count += 1;
+        } else {
+            rank.push(None);
+        }
+    }
+    libs.iter().map(|&(i, _)| rank.get(n_std + i).copied().flatten()).collect()
 }
 
 /// The crate index of the user crate: the last one the loader added.

@@ -197,25 +197,44 @@ impl Server<'_> {
             // ts_concat_trees: the base extended in place when nothing else holds it
             12 => {
                 let mut ts = self.base(&mut r)?;
-                let v = std::rc::Rc::make_mut(&mut ts);
                 let n = r.usize();
-                v.reserve(n);
-                for _ in 0..n {
-                    let t = self.get_tree(&mut r)?;
-                    push_internal(v, t);
+                if n > 0 {
+                    let v = std::rc::Rc::make_mut(&mut ts);
+                    v.reserve(n);
+                    for _ in 0..n {
+                        let t = self.get_tree(&mut r)?;
+                        push_internal(v, t);
+                    }
                 }
                 let h = self.ts(ts);
                 w.u32(h);
             }
-            // ts_concat_streams
+            // ts_concat_streams: adopts the first non-empty stream in O(1) when base is empty, skipping empty inputs
             13 => {
                 let mut ts = self.base(&mut r)?;
-                let v = std::rc::Rc::make_mut(&mut ts);
                 let n = r.usize();
-                for _ in 0..n {
-                    let h = r.u32();
-                    let s = self.take(h)?;
-                    push_owned(v, s);
+                let mut i = 0;
+                while i < n && ts.is_empty() {
+                    let s = self.take(r.u32())?;
+                    i += 1;
+                    if s.is_empty() {
+                        recycle_ts(s);
+                    } else {
+                        recycle_ts(ts);
+                        ts = s;
+                    }
+                }
+                if i < n {
+                    let v = std::rc::Rc::make_mut(&mut ts);
+                    while i < n {
+                        let s = self.take(r.u32())?;
+                        i += 1;
+                        if s.is_empty() {
+                            recycle_ts(s);
+                        } else {
+                            push_owned(v, s);
+                        }
+                    }
                 }
                 let h = self.ts(ts);
                 w.u32(h);

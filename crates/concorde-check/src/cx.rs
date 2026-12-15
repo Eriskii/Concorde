@@ -501,13 +501,16 @@ pub struct Chk<'w> {
 }
 
 impl<'w> Chk<'w> {
+    #[inline]
     pub fn body_of(&self, g: u32) -> usize {
         self.bi.partition_point(|b| b.base <= g) - 1
     }
+    #[inline]
     pub fn unify(&mut self, a: u32, b: u32) {
         self.inf.push(a, b);
     }
     /// Unifies now, draining the current body's queued pairs (never another body's).
+    #[inline]
     pub fn unify_now(&mut self, a: u32, b: u32) -> bool {
         self.inf.unify_in(&mut self.s.tcx, a, b)
     }
@@ -538,6 +541,7 @@ impl<'w> Chk<'w> {
         let v = self.inf.fresh_var(CLASS_ANY);
         self.vty_cached(v, CLASS_ANY)
     }
+    #[inline]
     pub fn shallow(&mut self, t: u32) -> u32 {
         if t == UNSET || t & concorde_ty::consts::CONST_TAG != 0 {
             return t;
@@ -552,9 +556,11 @@ impl<'w> Chk<'w> {
     pub fn const_is_var(&self, c: u32) -> bool {
         self.inf.const_unbound(&self.s.tcx, c)
     }
+    #[inline]
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
         self.s.tcx.mk(kind, a, b)
     }
+    #[inline]
     pub fn ref_(&mut self, t: u32, m: bool) -> u32 {
         self.s.tcx.mk(if m { tk::REF_MUT } else { tk::REF }, t, 0)
     }
@@ -571,9 +577,11 @@ impl<'w> Chk<'w> {
     pub fn adt(&mut self, d: u32, a: &[u32]) -> u32 {
         self.s.tcx.adt(d, a)
     }
+    #[inline]
     pub fn kind(&self, t: u32) -> u32 {
         if t == UNSET || t == 0 || t & concorde_ty::consts::CONST_TAG != 0 { 0 } else { self.s.tcx.kind(t) }
     }
+    #[inline]
     pub fn ent(&self, t: u32) -> [u32; 4] {
         if t == UNSET || t == 0 || t & concorde_ty::consts::CONST_TAG != 0 { [0, 0, 0, 0] } else { self.s.tcx.ent(t) }
     }
@@ -605,6 +613,7 @@ impl<'w> Chk<'w> {
 
     /// The node an error of pending item `i` is reported at: its own, else the node whose generation or item made it.
     /// The index of body `body`'s `k`-th pending item, if it has that many (`by_body`).
+    #[inline]
     pub fn body_item(&self, body: u32, k: usize) -> Option<usize> {
         self.by_body.get(body as usize).and_then(|v| v.get(k)).map(|&j| j as usize)
     }
@@ -620,12 +629,15 @@ impl<'w> Chk<'w> {
             self.bi[bi].unsupported_node = if g != UNSET && self.body_of(g) == bi { g } else { UNSET };
         }
     }
+    #[inline]
     pub fn usize_ty() -> u32 {
         ty::UINT0 + 5
     }
+    #[inline]
     pub fn is_infer(&self, t: u32) -> bool {
         self.kind(t) == tk::INFER
     }
+    #[inline]
     pub fn node_kind(&self, g: u32) -> u16 {
         let b = self.body_of(g);
         self.bodies[b].kind[(g - self.bi[b].base) as usize]

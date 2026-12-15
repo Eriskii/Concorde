@@ -581,9 +581,17 @@ impl Expander {
         let span = trace::span("expand: link outputs");
         let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
         let mut i = base;
+        let mut cur_start = 0usize;
         while i < self.arena.len() {
             let tl = self.arena.tok_lo[i];
-            let j = starts.partition_point(|&s| s <= tl) - 1;
+            if starts[cur_start] <= tl {
+                while cur_start + 1 < starts.len() && starts[cur_start + 1] <= tl {
+                    cur_start += 1;
+                }
+            } else {
+                cur_start = starts.partition_point(|&s| s <= tl) - 1;
+            }
+            let j = cur_start;
             if outs[j].chain_of == NONE {
                 self.arena.parent[i] = outs[j].node;
             }
@@ -599,18 +607,49 @@ impl Expander {
                 root_of[j] = root as u32;
             }
         }
-        // One scan of each parent's tree finds all the calls it holds.
+        // One scan of each parent's tree finds all the calls it holds. Chained item calls sit at the top level of
+        // the output `FILE` root (`a.children(r)`), so check direct children first (skipping `impl`/`fn` bodies in
+        // O(1) via `size` and avoiding per-parent `FxMap` allocations), falling back to a full subtree scan only if
+        // any call was not a direct child.
         let mut by_parent: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
         for (j, o) in outs.iter().enumerate() {
             if o.chain_of != NONE {
                 by_parent.entry(starts.partition_point(|&s| s <= o.chain_of) - 1).or_default().push(j);
             }
         }
+        let mut direct: Vec<(u32, u32)> = Vec::new();
         for (pj, js) in by_parent {
-            let mut nodes: concorde_cpu::FxMap<u32, u32> = Default::default();
-            if root_of[pj] != NONE {
+            direct.clear();
+            let r_opt = (root_of[pj] != NONE).then_some(root_of[pj] as usize);
+            if let Some(r) = r_opt {
                 let a = &self.arena;
-                let r = root_of[pj] as usize;
+                for n in a.children(r) {
+                    if a.kind(n) == crate::arena::k::MACRO_CALL
+                        && let Some(c) = a.children(n).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)
+                    {
+                        direct.push((a.tok_lo[c], n as u32));
+                    }
+                }
+            }
+            let all_direct = r_opt.is_some()
+                && js.iter().all(|&j| {
+                    let pt = outs[j].path_tok;
+                    direct.iter().any(|&(t, _)| t == pt)
+                });
+            if all_direct {
+                for j in js {
+                    let pt = outs[j].path_tok;
+                    let node = direct.iter().rev().find(|&&(t, _)| t == pt).unwrap().1;
+                    outs[j].node = node;
+                    if root_of[j] != NONE {
+                        self.arena.parent[root_of[j] as usize] = node;
+                    }
+                }
+                continue;
+            }
+            let mut nodes: concorde_cpu::FxMap<u32, u32> = Default::default();
+            if let Some(r) = r_opt {
+                let a = &self.arena;
                 for n in r..a.end(r) {
                     if a.kind(n) == crate::arena::k::MACRO_CALL
                         && let Some(c) = a.children(n).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)

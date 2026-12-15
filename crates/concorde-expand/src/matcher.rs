@@ -10,6 +10,7 @@ use crate::frag::{self, Rec};
 use crate::isa::*;
 use crate::program::Program;
 use crate::tok::*;
+use concorde_lex::sym::UNDERSCORE;
 
 /// Capacity of the closure stack (pairs); overflow is reported as `MS_OVER_THREADS`.
 pub const STK_CAP: usize = 128;
@@ -64,28 +65,44 @@ fn push_log(s: &mut MatchScratch, prev: u32, tag: u32, id: u32, lo: u32, hi: u32
 
 /// Adds the epsilon closure of `(pc, link)` to `s.nxt` (or `s.cur` when `into_cur`).
 #[inline]
-fn closure(prog: &Program, s: &mut MatchScratch, base: u32, pc: u32, link: u32, into_cur: bool) -> u32 {
-    // Fast path for non-epsilon instructions (common deterministic token-by-token matching): skip `s.stk` completely.
-    let ix0 = pc.wrapping_sub(base) as usize;
-    if ix0 >= ARM_MAX_PC {
-        return MS_BAD_PROGRAM;
-    }
-    if s.stamp[ix0] == s.epoch {
-        return MS_OK;
-    }
-    let i0 = prog.code[pc as usize];
-    let op0 = op(&i0);
-    if !matches!(op0, M_JMP | M_SPLIT | M_ITER) {
-        s.stamp[ix0] = s.epoch;
-        let list = if into_cur { &mut s.cur } else { &mut s.nxt };
-        if list.len() >= s.caps.threads {
-            return MS_OVER_THREADS;
+fn closure(prog: &Program, s: &mut MatchScratch, base: u32, mut pc: u32, mut link: u32, into_cur: bool) -> u32 {
+    // Stackless fast path for non-epsilon ops and `M_JMP` / `M_ITER` chains (hits every `$(...)*` iteration):
+    // only falls through to `s.stk` when an actual `M_SPLIT` forks threads.
+    loop {
+        let ix = pc.wrapping_sub(base) as usize;
+        if ix >= ARM_MAX_PC {
+            return MS_BAD_PROGRAM;
         }
-        list.push((pc, link));
-        return MS_OK;
+        if s.stamp[ix] == s.epoch {
+            return MS_OK;
+        }
+        s.stamp[ix] = s.epoch;
+        let i = prog.code[pc as usize];
+        match op(&i) {
+            M_JMP => pc = i[1],
+            M_ITER => match push_log(s, link, EV_ITER, i[1], 0, 0) {
+                Some(l) => {
+                    pc += 1;
+                    link = l;
+                }
+                None => return MS_OVER_LOG,
+            },
+            M_SPLIT => {
+                s.stk.clear();
+                s.stk.push((i[2], link));
+                s.stk.push((i[1], link));
+                break;
+            }
+            _ => {
+                let list = if into_cur { &mut s.cur } else { &mut s.nxt };
+                if list.len() >= s.caps.threads {
+                    return MS_OVER_THREADS;
+                }
+                list.push((pc, link));
+                return MS_OK;
+            }
+        }
     }
-    s.stk.clear();
-    s.stk.push((pc, link));
     while let Some((pc, link)) = s.stk.pop() {
         let ix = pc.wrapping_sub(base) as usize;
         if ix >= ARM_MAX_PC {
@@ -174,20 +191,68 @@ pub fn match_arm_in(
     hi: usize,
     s: &mut MatchScratch,
 ) -> MatchOut {
+    if s.caps.threads == 0 {
+        return fail(MS_OVER_THREADS);
+    }
     let base = prog.arms[arm as usize][0];
+    let mut pos = lo;
+    // Doc comments are stripped before expansion: skip any leading ones once before inspecting the arm's first op.
+    while pos < hi && t.kind[pos] == kind::DOC {
+        pos += 1;
+    }
+    // Instant first-token reject before mutating `MatchScratch` (`s.log`, `s.cur`, `s.epoch`, `s.stamp`): eliminates
+    // scratch churn on non-matching arms of multi-arm `macro_rules!` (`all_tuples!`, `glam`, `serde`, `bytemuck`).
+    let i0 = prog.code[base as usize];
+    let op0 = op(&i0);
+    match op0 {
+        M_END => {
+            return if pos == hi { MatchOut { status: MS_OK, head: LOG_NIL } } else { fail(MS_FAIL) };
+        }
+        M_TOKI => {
+            if pos == hi
+                || t.kind[pos] != kind::IDENT
+                || t.aux[pos] != i0[1]
+                || ((t.flags[pos] & F_RAW != 0) as u32 != i0[2])
+            {
+                return fail(MS_FAIL);
+            }
+        }
+        M_OPEN => {
+            if pos == hi || t.kind[pos] != kind::OPEN_PAREN + 2 * i0[1] as u8 || t.flags[pos] & F_INVIS != 0 {
+                return fail(MS_FAIL);
+            }
+        }
+        M_TOKP => {
+            if pos == hi || t.kind[pos] != kind::PUNCT || t.aux[pos] != i0[1] {
+                return fail(MS_FAIL);
+            }
+        }
+        M_FRAG => match i0[2] {
+            FK_IDENT if pos == hi || t.kind[pos] != kind::IDENT || t.aux[pos] == UNDERSCORE => {
+                return fail(MS_FAIL);
+            }
+            FK_LIFETIME if pos == hi || t.kind[pos] != kind::LIFETIME => return fail(MS_FAIL),
+            FK_BLOCK if pos == hi || t.kind[pos] != kind::OPEN_BRACE => return fail(MS_FAIL),
+            _ => {}
+        },
+        _ => {}
+    }
     s.log.clear();
     s.cur.clear();
     if s.epoch > 1 << 30 {
         s.stamp.fill(0);
         s.epoch = 0;
     }
-    s.epoch += 1;
-    let st = closure(prog, s, base, base, LOG_NIL, true);
-    if st != MS_OK {
-        return fail(st);
+    if !matches!(op0, M_JMP | M_SPLIT | M_ITER) {
+        s.cur.push((base, LOG_NIL));
+    } else {
+        s.epoch += 1;
+        let st = closure(prog, s, base, base, LOG_NIL, true);
+        if st != MS_OK {
+            return fail(st);
+        }
     }
     let rec = Rec { v: t.view(), end: hi };
-    let mut pos = lo;
     loop {
         // Doc comments are stripped before expansion: the matcher does not see them.
         while pos < hi && t.kind[pos] == kind::DOC {
@@ -210,10 +275,45 @@ pub fn match_arm_in(
             let (next_pc, next_link, next_pos) = match opc {
                 M_END => return fail(MS_FAIL),
                 M_FRAG => {
-                    if !frag::may_begin(i[2], &rec, pos) {
-                        return fail(MS_FAIL);
-                    }
-                    let e = frag::recognize(i[2], &rec, pos);
+                    let e = match i[2] {
+                        FK_IDENT => {
+                            if t.kind[pos] != kind::IDENT || t.aux[pos] == UNDERSCORE {
+                                return fail(MS_FAIL);
+                            }
+                            pos as u32 + 1
+                        }
+                        FK_LIFETIME => {
+                            if t.kind[pos] != kind::LIFETIME {
+                                return fail(MS_FAIL);
+                            }
+                            pos as u32 + 1
+                        }
+                        FK_BLOCK => {
+                            if t.kind[pos] != kind::OPEN_BRACE {
+                                return fail(MS_FAIL);
+                            }
+                            rec.after_group(pos)
+                        }
+                        FK_TT => {
+                            let k = t.kind[pos];
+                            if kind::is_close(k) {
+                                return fail(MS_FAIL);
+                            }
+                            if kind::is_open(k) {
+                                rec.after_group(pos)
+                            } else if k == kind::PUNCT && t.flags[pos] & F_JOINT != 0 {
+                                (pos + glue_len(&rec.v, pos, hi)) as u32
+                            } else {
+                                pos as u32 + 1
+                            }
+                        }
+                        fk => {
+                            if !frag::may_begin(fk, &rec, pos) {
+                                return fail(MS_FAIL);
+                            }
+                            frag::recognize(fk, &rec, pos)
+                        }
+                    };
                     if e == NONE {
                         return fail(MS_FAIL);
                     }
@@ -223,7 +323,10 @@ pub fn match_arm_in(
                     (pc + 1, l, e as usize)
                 }
                 M_TOKI | M_TOKL | M_TOKLT | M_TOKP | M_OPEN | M_CLOSE => {
-                    let g = if opc == M_TOKP || (opc == M_TOKL && t.kind[pos] == kind::PUNCT) {
+                    let g = if (opc == M_TOKP || opc == M_TOKL)
+                        && t.kind[pos] == kind::PUNCT
+                        && t.flags[pos] & F_JOINT != 0
+                    {
                         glue_len(&rec.v, pos, hi)
                     } else {
                         1
@@ -235,26 +338,57 @@ pub fn match_arm_in(
                 }
                 _ => return fail(MS_BAD_PROGRAM),
             };
-            let ix = next_pc.wrapping_sub(base) as usize;
-            if ix >= ARM_MAX_PC {
-                return fail(MS_BAD_PROGRAM);
-            }
-            if !matches!(op(&prog.code[next_pc as usize]), M_JMP | M_SPLIT | M_ITER) {
-                // `s.cur` already holds 1 thread (`s.caps.threads >= 1`); every future `closure` call bumps `s.epoch`
-                // first, so updating `s.cur[0]` directly without touching `s.stamp` is equivalent.
-                s.cur[0] = (next_pc, next_link);
-            } else {
-                s.cur.clear();
-                s.epoch += 1;
-                let st = closure(prog, s, base, next_pc, next_link, true);
-                if st != MS_OK {
-                    return fail(st);
+            let mut cur_pc = next_pc;
+            let mut cur_link = next_link;
+            let mut hops = 0u32;
+            let mut saw_iter = false;
+            loop {
+                let ix = cur_pc.wrapping_sub(base) as usize;
+                if ix >= ARM_MAX_PC {
+                    return fail(MS_BAD_PROGRAM);
+                }
+                let ni = prog.code[cur_pc as usize];
+                match op(&ni) {
+                    M_JMP if hops < 8 => {
+                        cur_pc = ni[1];
+                        hops += 1;
+                    }
+                    M_ITER if !saw_iter && hops < 8 => match push_log(s, cur_link, EV_ITER, ni[1], 0, 0) {
+                        Some(l) => {
+                            cur_pc += 1;
+                            cur_link = l;
+                            hops += 1;
+                            saw_iter = true;
+                        }
+                        None => return fail(MS_OVER_LOG),
+                    },
+                    M_JMP | M_SPLIT | M_ITER => {
+                        s.cur.clear();
+                        s.epoch += 1;
+                        let st = closure(prog, s, base, cur_pc, cur_link, true);
+                        if st != MS_OK {
+                            return fail(st);
+                        }
+                        break;
+                    }
+                    _ => {
+                        // `s.cur` already holds 1 thread (`s.caps.threads >= 1`); every future `closure` call bumps
+                        // `s.epoch` first, so updating `s.cur[0]` directly without touching `s.stamp` is equivalent.
+                        s.cur[0] = (cur_pc, cur_link);
+                        break;
+                    }
                 }
             }
             pos = next_pos;
             continue;
         }
-        let g = if at_end { 0 } else { glue_len(&rec.v, pos, hi) };
+        let g = if at_end {
+            0
+        } else if t.kind[pos] == kind::PUNCT && t.flags[pos] & F_JOINT != 0 {
+            glue_len(&rec.v, pos, hi)
+        } else {
+            1
+        };
         s.nxt.clear();
         s.epoch += 1;
         let (mut n_bb, mut bb, mut n_eof, mut eof_link) = (0u32, (0u32, 0u32), 0u32, LOG_NIL);

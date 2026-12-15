@@ -12,7 +12,8 @@ use super::shared_cache::{SharedEntry, SharedKey};
 use super::stats::Stats;
 use super::tcx::{FxMap, Tcx};
 use super::world::World;
-use crate::consts::UNSET;
+use crate::consts::{UNSET, tf};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum St {
@@ -521,7 +522,12 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let (canon, vars) = self.tcx.canonicalize(elems);
+        let (canon, vars): (Cow<'_, [u32]>, Vec<u32>) = if elems.iter().all(|&e| self.tcx.arg_flags(e) & tf::HAS_INFER == 0) {
+            (Cow::Borrowed(elems), Vec::new())
+        } else {
+            let (c, v) = self.tcx.canonicalize(elems);
+            (Cow::Owned(c), v)
+        };
         // Over the canonical arguments: the bounds of an opaque type whose arguments hold variables bind the goal's
         // variables (`opt(one(b'+'))`'s `impl Parser<I, Option<O>, E>`, its `I` still the caller's variable).
         let env = self.env_with_opaques(env, &canon);
@@ -578,9 +584,15 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let (canon, vars) = self.tcx.canonicalize(&[ty]);
+        let (canon_ty, vars) = if self.tcx.arg_flags(ty) & tf::HAS_INFER == 0 {
+            (ty, Vec::new())
+        } else {
+            let (c, v) = self.tcx.canonicalize(&[ty]);
+            (c[0], v)
+        };
+        let canon = [canon_ty];
         let env = self.env_with_opaques(env, &canon);
-        let key = Key([w0, canon[0], env, 0]);
+        let key = Key([w0, canon_ty, env, 0]);
         let local_hit = self.cache.get(&key).is_some_and(|&g| self.nodes[g as usize].st == St::Done);
         let sk = if local_hit { None } else { self.shared_key(w0, env, &canon) };
         if let Some(ref k) = sk

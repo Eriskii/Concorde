@@ -54,6 +54,8 @@ pub struct Delta {
     /// After each body: how many types and lists the delta held. The import goes body by body (a body's lists that
     /// no type of it holds, const arguments, go in at its end), so the ids do not depend on where chunks end.
     pub body_ends: Vec<(u32, u32)>,
+    /// Per body in the chunk: whether `Export::body` saw any non-base type/const or closure needing `Map::body`.
+    pub body_needs_fix: Vec<bool>,
 }
 
 impl Delta {
@@ -111,6 +113,8 @@ pub struct Export<'a> {
     /// Closure stand-in defs (those from this number on) met in the exported types, in order: a body's closures that
     /// its result does not list (it gave up before capture analysis) are numbered right after its listed ones.
     pub closure_min: u32,
+    /// Whether the current body referenced any non-base type or const list.
+    touched: bool,
 }
 
 impl<'a> Export<'a> {
@@ -123,7 +127,7 @@ impl<'a> Export<'a> {
         memo.stamp += 1;
         memo.seen.clear();
         memo.vars.clear();
-        Export { tcx, base, memo, d, closure_min: u32::MAX }
+        Export { tcx, base, memo, d, closure_min: u32::MAX, touched: false }
     }
 
     /// The delta; the memo goes back to the thread for its next export.
@@ -134,9 +138,9 @@ impl<'a> Export<'a> {
     }
 
     /// A type or tagged const of the worker's interner, as a virtual id.
-    #[inline]
+    #[inline(always)]
     pub fn ty(&mut self, t: u32) -> u32 {
-        if t < self.base.n_types {
+        if t < self.base.n_types || t == UNSET {
             return t;
         }
         self.ty_slow(t)
@@ -147,8 +151,13 @@ impl<'a> Export<'a> {
             return t;
         }
         if t & CONST_TAG != 0 {
-            return CONST_TAG | self.list(t & !CONST_TAG, Lk::Const);
+            let vl = self.list(t & !CONST_TAG, Lk::Const);
+            if vl > self.base.pool && vl != UNSET {
+                self.touched = true;
+            }
+            return CONST_TAG | vl;
         }
+        self.touched = true;
         let i = (t - self.base.n_types) as usize;
         if let Some(v) = Memo::get(&self.memo.tys, self.memo.stamp, i) {
             return v;
@@ -256,9 +265,11 @@ impl<'a> Export<'a> {
     /// Rewrites every type id of `tb` into virtual ids (and records its closures).
     pub fn body(&mut self, tb: &mut TypedBody) {
         self.memo.vars.clear();
+        self.touched = false;
         let s0 = self.memo.seen.len();
+        let base_n = self.base.n_types;
         let mut keys = std::mem::take(&mut self.memo.keys);
-        rewrite_ordered(tb, &mut keys, &mut |t| self.ty(t));
+        rewrite_ordered_with_base(tb, &mut keys, base_n, &mut |t| self.ty(t));
         self.memo.keys = keys;
         self.d.closures.extend(tb.closures.iter().map(|c| c.def));
         for i in s0..self.memo.seen.len() {
@@ -268,11 +279,14 @@ impl<'a> Export<'a> {
             }
         }
         self.d.body_ends.push((self.d.tys.len() as u32, self.d.lists.len() as u32));
+        self.d.body_needs_fix.push(self.touched || !tb.closures.is_empty());
     }
 }
 
 /// Applies `f` to every type id a typed body holds, walking maps in sorted node order using `keys`.
-fn rewrite_ordered(tb: &mut TypedBody, keys: &mut Vec<u32>, f: &mut impl FnMut(u32) -> u32) {
+/// When `base_n > 0`, maps whose entries are all `< base_n` (or `UNSET`) skip key sorting and hash lookups because
+/// `Export::ty` is the identity on base types.
+fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u32, f: &mut impl FnMut(u32) -> u32) {
     for t in &mut tb.ty {
         *t = f(*t);
     }
@@ -289,7 +303,7 @@ fn rewrite_ordered(tb: &mut TypedBody, keys: &mut Vec<u32>, f: &mut impl FnMut(u
                 *a = f(*a);
             }
         }
-    } else {
+    } else if base_n == 0 || tb.callee.values().any(|c| c.1.iter().any(|&a| a >= base_n && a != UNSET)) {
         keys.clear();
         keys.extend(tb.callee.keys().copied());
         keys.sort_unstable();
@@ -303,7 +317,7 @@ fn rewrite_ordered(tb: &mut TypedBody, keys: &mut Vec<u32>, f: &mut impl FnMut(u
         for t in tb.coerce_to.values_mut() {
             *t = f(*t);
         }
-    } else {
+    } else if base_n == 0 || tb.coerce_to.values().any(|&t| t >= base_n && t != UNSET) {
         keys.clear();
         keys.extend(tb.coerce_to.keys().copied());
         keys.sort_unstable();
@@ -349,7 +363,7 @@ fn rewrite_unordered(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
 /// depend on which bodies share the chunk.
 pub(crate) fn rewrite(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     let mut keys = Vec::new();
-    rewrite_ordered(tb, &mut keys, f);
+    rewrite_ordered_with_base(tb, &mut keys, 0, f);
 }
 
 /// `rewrite`'s walk, reading only: every type id a typed body holds.
@@ -392,12 +406,15 @@ pub struct Map {
     lists: Vec<u32>,
     /// Old closure def -> renumbered def.
     pub closures: FxMap<u32, u32>,
+    /// Per body in the chunk: `false` guarantees every type id in that body is already a base id and it has no
+    /// closures, so `Map::body_at` can skip scanning it entirely.
+    body_needs_fix: Vec<bool>,
 }
 
 impl Map {
     #[inline(always)]
     pub fn fix(&self, v: u32) -> u32 {
-        if v < self.base.n_types {
+        if v < self.base.n_types || v == UNSET {
             return v;
         }
         self.fix_slow(v)
@@ -427,6 +444,16 @@ impl Map {
                 }
             }
         }
+    }
+
+    /// Rewrites body `pos` of this chunk, skipping the scan completely when `Export::body` proved it used only base
+    /// types and no closures.
+    #[inline]
+    pub fn body_at(&self, pos: usize, tb: &mut TypedBody) {
+        if self.body_needs_fix.get(pos) == Some(&false) {
+            return;
+        }
+        self.body(tb);
     }
 }
 
@@ -501,6 +528,15 @@ impl<'a> Import<'a> {
     }
 
     fn chunk_at(&mut self, d: &Delta) -> Map {
+        if d.tys.is_empty() && d.lists.is_empty() && d.closures.is_empty() {
+            return Map {
+                base: self.base,
+                tys: Vec::new(),
+                lists: Vec::new(),
+                closures: FxMap::default(),
+                body_needs_fix: Vec::new(),
+            };
+        }
         let mut closures = if d.closures.is_empty() {
             FxMap::default()
         } else {
@@ -515,6 +551,7 @@ impl<'a> Import<'a> {
             tys: vec![UNSET; d.tys.len()],
             lists: vec![UNSET; d.lists.len()],
             closures,
+            body_needs_fix: d.body_needs_fix.clone(),
         };
         // Every entry is mapped on first use (memoized), body by body: a body's types in order, then its lists no type
         // pulled in.
@@ -600,17 +637,26 @@ impl<'a> Import<'a> {
         let (lk, src) = d.list(i);
         let direct = match lk {
             Lk::Words => true,
-            Lk::Args => src.iter().all(|&e| e < self.base.n_types),
-            Lk::FnPtr => src[1..].iter().all(|&e| e < self.base.n_types),
+            Lk::Args => src.iter().all(|&e| e < self.base.n_types || e == UNSET),
+            Lk::FnPtr => src[1..].iter().all(|&e| e < self.base.n_types || e == UNSET),
             Lk::Const => match src.first().copied() {
-                Some(ck::VALUE) if src.len() > 1 => src[1] < self.base.n_types,
-                Some(ck::UNEVAL) if src.len() > 2 => src[2] <= self.base.pool,
+                Some(ck::VALUE) if src.len() > 1 => src[1] < self.base.n_types || src[1] == UNSET,
+                Some(ck::UNEVAL) if src.len() > 2 => src[2] <= self.base.pool || src[2] == UNSET,
                 _ => true,
             },
             Lk::Dyn => false,
         };
         if direct {
             let r = self.dst.intern_list(src);
+            m.lists[i] = r;
+            return r;
+        }
+        if lk == Lk::Args && src.len() <= 8 {
+            let mut buf = [0u32; 8];
+            for (j, &e) in src.iter().enumerate() {
+                buf[j] = self.ty(d, m, e);
+            }
+            let r = self.dst.intern_list(&buf[..src.len()]);
             m.lists[i] = r;
             return r;
         }
@@ -715,5 +761,74 @@ mod tests {
             (dst.to_ents_vec(), dst.to_pool_vec(), tb2.ty, tb2.ret, tc.ty)
         };
         assert_eq!(run(&da, &ta), run(&db, &tb));
+    }
+
+    #[test]
+    fn body_needs_fix_and_empty_delta_match_full_body_rewrite() {
+        let ents = [[0; 4], [tk::BOOL, 0, 0, 0], [tk::UINT, 0, 0, 0]];
+        let base_tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let base = Base::of(&base_tcx);
+
+        // 1. Empty delta chunk fast path.
+        let mut w_empty = base_tcx.clone();
+        let mut tb_empty = TypedBody { ty: vec![0, 1, 2, UNSET], pexp: vec![0, UNSET, 1, 2], ret: 1, ..Default::default() };
+        tb_empty.callee.insert(10, (5, vec![1, 2]));
+        tb_empty.callee.insert(2, (6, vec![2, UNSET]));
+        tb_empty.coerce_to.insert(8, 1);
+        tb_empty.coerce_to.insert(3, 2);
+        let mut ex_empty = Export::new(&w_empty, base);
+        ex_empty.body(&mut tb_empty);
+        let d_empty = ex_empty.finish();
+        assert!(d_empty.tys.is_empty() && d_empty.lists.is_empty() && d_empty.closures.is_empty());
+        assert_eq!(d_empty.body_needs_fix, vec![false]);
+        let mut dst_empty = base_tcx.clone();
+        let m_empty = Import::new(&mut dst_empty, base, 1000).chunk(&d_empty);
+        let mut tb_e_ref = tb_empty.clone();
+        m_empty.body_at(0, &mut tb_empty);
+        m_empty.body(&mut tb_e_ref);
+        assert_eq!(tb_empty.ty, tb_e_ref.ty);
+        assert_eq!(tb_empty.callee, tb_e_ref.callee);
+        assert_eq!(tb_empty.coerce_to, tb_e_ref.coerce_to);
+
+        // 2. Mixed chunk: body 0 base-only, body 1 new types + UNSET + multi-callee, body 2 base-only + closure.
+        let new_slice = w_empty.mk(tk::SLICE, 2, 0);
+        let new_ref = w_empty.mk(tk::REF, new_slice, 0);
+        let mut b0 = TypedBody { ty: vec![1, 2, 0, UNSET], ret: 2, ..Default::default() };
+        b0.callee.insert(5, (10, vec![1, 2]));
+        b0.callee.insert(1, (11, vec![2]));
+        let mut b1 = TypedBody { ty: vec![new_ref, UNSET, 1, new_slice], ret: new_slice, ..Default::default() };
+        b1.callee.insert(7, (12, vec![new_ref, UNSET]));
+        b1.callee.insert(2, (13, vec![new_slice]));
+        b1.coerce_to.insert(4, new_ref);
+        b1.coerce_to.insert(1, 2);
+        let mut b2 = TypedBody {
+            ty: vec![1, 2],
+            ret: 1,
+            closures: vec![ClosT { def: 5000, node: 0, kind: 0, caps: vec![], ty: 1, params: vec![2], ret: 1 }],
+            ..Default::default()
+        };
+
+        let mut ex = Export::new(&w_empty, base);
+        ex.body(&mut b0);
+        ex.body(&mut b1);
+        ex.body(&mut b2);
+        let d = ex.finish();
+        assert_eq!(d.body_needs_fix, vec![false, true, true]);
+
+        // Pre-populate destination with a decoy type so destination IDs differ from virtual IDs.
+        let mut dst = base_tcx.clone();
+        dst.mk(tk::PTR_CONST, 1, 0);
+        let m = Import::new(&mut dst, base, 1000).chunk(&d);
+        let (mut r0, mut r1, mut r2) = (b0.clone(), b1.clone(), b2.clone());
+        m.body_at(0, &mut b0);
+        m.body_at(1, &mut b1);
+        m.body_at(2, &mut b2);
+        m.body(&mut r0);
+        m.body(&mut r1);
+        m.body(&mut r2);
+        assert_eq!((b0.ty, b0.ret, b0.callee), (r0.ty, r0.ret, r0.callee));
+        assert_eq!((b1.ty, b1.ret, b1.callee, b1.coerce_to), (r1.ty, r1.ret, r1.callee, r1.coerce_to));
+        assert_eq!((b2.ty, b2.closures[0].def), (r2.ty, r2.closures[0].def));
+        assert_eq!(b2.closures[0].def, 1000);
     }
 }

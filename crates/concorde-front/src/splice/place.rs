@@ -140,7 +140,6 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                 let o1 = o0 + rem;
                 // SAFETY: `at..at + rem` is in `b..b + w.n` (owned by this call), and `o0..o1` is in `a`.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(a.head.as_ptr().add(o0), d0.add(at), rem);
                     std::ptr::copy_nonoverlapping(a.size.as_ptr().add(o0), d2.add(at), rem);
                     std::ptr::copy_nonoverlapping(a.tok_lo.as_ptr().add(o0), d3.add(at), rem);
                     std::ptr::copy_nonoverlapping(a.tok_hi.as_ptr().add(o0), d4.add(at), rem);
@@ -153,8 +152,11 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     for (i, dst) in std::slice::from_raw_parts_mut(d6.add(at), rem).iter_mut().enumerate() {
                         *dst = (o0 + i) as u32;
                     }
+                    // Fused single pass over `a.head[o0..o1]`: copy to `d0`, accumulate `head_or`, and apply `cfg_attr`.
                     const ATTR_K: u32 = k::ATTR as u32;
-                    for (i, &h) in a.head[o0..o1].iter().enumerate() {
+                    let dst_head = std::slice::from_raw_parts_mut(d0.add(at), rem);
+                    for (i, (&h, dh)) in a.head[o0..o1].iter().zip(dst_head.iter_mut()).enumerate() {
+                        *dh = h;
                         head_or |= h;
                         if (h & 0x1_FFFF) == ATTR_K {
                             let mut pl = a.payload[o0 + i];

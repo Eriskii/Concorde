@@ -14,10 +14,27 @@
 use super::*;
 use concorde_lex::sym::{KW_MACRO, MACRO_RULES};
 
+/// Inline-first path segments for `TokCall` (0 heap allocations for paths up to 4 segments).
+pub(crate) enum CallSegs {
+    Inline([(u32, u32); 4], u8),
+    Heap(Vec<(u32, u32)>),
+}
+
+impl std::ops::Deref for CallSegs {
+    type Target = [(u32, u32)];
+    #[inline]
+    fn deref(&self) -> &[(u32, u32)] {
+        match self {
+            CallSegs::Inline(a, n) => &a[..*n as usize],
+            CallSegs::Heap(v) => v,
+        }
+    }
+}
+
 /// An item-position macro call found in output tokens.
 pub(crate) struct TokCall {
     /// `(name, token)` of the path segments.
-    pub segs: Vec<(u32, u32)>,
+    pub segs: CallSegs,
     /// Argument tokens, inside the delimiters.
     pub args: (usize, usize),
     /// First token of the path.
@@ -69,9 +86,13 @@ pub(crate) fn item_calls_in(t: &Toks, lo: usize, hi: usize) -> Vec<TokCall> {
             i += 1;
             continue;
         }
-        if item_start && k == kind::IDENT {
-            // Scan path segments without allocating until `path!{..}` is confirmed (skips allocating on every
-            // `pub`/`fn`/`struct`/`impl`/`use`/`const` item keyword).
+        if item_start
+            && k == kind::IDENT
+            && i + 1 < hi
+            && t.kind[i + 1] == kind::PUNCT
+            && matches!(t.aux[i + 1] as u8, b'!' | b':')
+        {
+            // Scan path segments without allocating until `path!{..}` is confirmed.
             let mut j = i;
             let mut n_segs = 0usize;
             while j < hi && t.kind[j] == kind::IDENT {
@@ -89,12 +110,23 @@ pub(crate) fn item_calls_in(t: &Toks, lo: usize, hi: usize) -> Vec<TokCall> {
                     return vec![];
                 }
                 if !attr {
-                    let mut segs = Vec::with_capacity(n_segs);
-                    let mut p = i;
-                    for _ in 0..n_segs {
-                        segs.push((t.aux[p], p as u32));
-                        p += 3;
-                    }
+                    let segs = if n_segs <= 4 {
+                        let mut arr = [(0u32, 0u32); 4];
+                        let mut p = i;
+                        for slot in arr.iter_mut().take(n_segs) {
+                            *slot = (t.aux[p], p as u32);
+                            p += 3;
+                        }
+                        CallSegs::Inline(arr, n_segs as u8)
+                    } else {
+                        let mut v = Vec::with_capacity(n_segs);
+                        let mut p = i;
+                        for _ in 0..n_segs {
+                            v.push((t.aux[p], p as u32));
+                            p += 3;
+                        }
+                        CallSegs::Heap(v)
+                    };
                     calls.push(TokCall { segs, args: (j + 2, close), path_tok: i as u32 });
                 }
                 i = close + 1;

@@ -27,9 +27,6 @@ pub fn on_gpu_for(_build_script: bool) -> bool {
     cg_gpu_enabled(concorde_cpu::Capabilities::global().has_gpu(), env.as_deref())
 }
 
-/// Threads that look the imports up in libSystem.
-const IMPORT_THREADS: usize = 8;
-
 /// Code generation runs before giving up (every run stubs all the functions the previous one rejected).
 const MAX_RUNS: usize = 4;
 
@@ -97,24 +94,294 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize, undo: &mut Option<&mut
     }
 }
 
-/// Imports libSystem (with what it re-exports) does not define, of `names` (lowering asks this beside its merge:
-/// `Opts::import_check`).
-pub fn missing_of(names: &[String]) -> Vec<bool> {
-    let lib = CString::new("/usr/lib/libSystem.B.dylib").unwrap();
-    // SAFETY: libSystem is loaded in every process; RTLD_NOLOAD only returns a handle to it.
-    let h = unsafe { libc::dlopen(lib.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY) } as usize;
-    let missing = |name: &String| {
-        let Ok(c) = CString::new(name.strip_prefix('_').unwrap_or(name)) else { return true };
-        // SAFETY: a symbol lookup in a loaded image.
-        h != 0 && unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) }.is_null()
-    };
-    // A lookup that misses searches every library libSystem re-exports (~8 us); thousands of them run on threads.
-    let chunk = names.len().div_ceil(IMPORT_THREADS).max(64);
-    std::thread::scope(|s| {
-        let hs: Vec<_> =
-            names.chunks(chunk).map(|c| s.spawn(move || c.iter().map(missing).collect::<Vec<bool>>())).collect();
-        hs.into_iter().flat_map(|h| h.join().expect("import lookups")).collect()
+/// Cached handle to `/usr/lib/libSystem.B.dylib` (already loaded in every macOS process).
+fn libsystem_handle() -> usize {
+    static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HANDLE.get_or_init(|| {
+        // SAFETY: libSystem is loaded in every process; RTLD_NOLOAD only returns a handle to it.
+        unsafe { libc::dlopen(c"/usr/lib/libSystem.B.dylib".as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY) as usize }
     })
+}
+
+/// Core symbols guaranteed present in macOS `/usr/lib/libSystem.B.dylib` (post leading-`_` strip), skipping `dlsym`.
+#[cfg(test)]
+const KNOWN_LIBSYSTEM: &[&str] = &[
+    "malloc",
+    "free",
+    "realloc",
+    "calloc",
+    "posix_memalign",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "memchr",
+    "bcmp",
+    "strlen",
+    "strnlen",
+    "strcmp",
+    "strncmp",
+    "abort",
+    "_exit",
+    "exit",
+    "write",
+    "read",
+    "pread",
+    "pwrite",
+    "open",
+    "close",
+    "fstat",
+    "stat",
+    "lstat",
+    "lseek",
+    "fcntl",
+    "ioctl",
+    "dup",
+    "dup2",
+    "pipe",
+    "poll",
+    "mmap",
+    "munmap",
+    "mprotect",
+    "madvise",
+    "sysconf",
+    "sysctl",
+    "sysctlbyname",
+    "getpid",
+    "getuid",
+    "geteuid",
+    "getgid",
+    "getegid",
+    "getcwd",
+    "getenv",
+    "setenv",
+    "unsetenv",
+    "sigaction",
+    "sigaltstack",
+    "pthread_create",
+    "pthread_join",
+    "pthread_detach",
+    "pthread_self",
+    "pthread_mutex_init",
+    "pthread_mutex_destroy",
+    "pthread_mutex_lock",
+    "pthread_mutex_trylock",
+    "pthread_mutex_unlock",
+    "pthread_mutexattr_init",
+    "pthread_mutexattr_settype",
+    "pthread_mutexattr_destroy",
+    "pthread_cond_init",
+    "pthread_cond_destroy",
+    "pthread_cond_wait",
+    "pthread_cond_timedwait",
+    "pthread_cond_signal",
+    "pthread_cond_broadcast",
+    "pthread_rwlock_rdlock",
+    "pthread_rwlock_wrlock",
+    "pthread_rwlock_unlock",
+    "pthread_rwlock_destroy",
+    "pthread_key_create",
+    "pthread_key_delete",
+    "pthread_getspecific",
+    "pthread_setspecific",
+    "pthread_attr_init",
+    "pthread_attr_destroy",
+    "pthread_attr_setstacksize",
+    "clock_gettime",
+    "gettimeofday",
+    "nanosleep",
+    "sched_yield",
+    "dlopen",
+    "dlsym",
+    "dlclose",
+    "dladdr",
+    "backtrace",
+    "backtrace_symbols",
+    "__error",
+    "_tlv_bootstrap",
+    "_Unwind_Resume",
+    "_Unwind_RaiseException",
+    "_Unwind_DeleteException",
+    "_Unwind_GetIP",
+    "_Unwind_SetIP",
+    "_Unwind_GetGR",
+    "_Unwind_SetGR",
+    "_Unwind_GetRegionStart",
+    "_Unwind_GetLanguageSpecificData",
+    "_Unwind_GetIPInfo",
+    "_Unwind_Backtrace",
+    "mach_absolute_time",
+    "mach_timebase_info",
+    "os_unfair_lock_lock",
+    "os_unfair_lock_unlock",
+    "os_unfair_lock_trylock",
+    "arc4random_buf",
+    "getentropy",
+];
+
+fn is_known_libsystem(sym: &str) -> bool {
+    matches!(
+        sym,
+        "malloc"
+            | "free"
+            | "realloc"
+            | "calloc"
+            | "posix_memalign"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "memchr"
+            | "bcmp"
+            | "strlen"
+            | "strnlen"
+            | "strcmp"
+            | "strncmp"
+            | "abort"
+            | "_exit"
+            | "exit"
+            | "write"
+            | "read"
+            | "pread"
+            | "pwrite"
+            | "open"
+            | "close"
+            | "fstat"
+            | "stat"
+            | "lstat"
+            | "lseek"
+            | "fcntl"
+            | "ioctl"
+            | "dup"
+            | "dup2"
+            | "pipe"
+            | "poll"
+            | "mmap"
+            | "munmap"
+            | "mprotect"
+            | "madvise"
+            | "sysconf"
+            | "sysctl"
+            | "sysctlbyname"
+            | "getpid"
+            | "getuid"
+            | "geteuid"
+            | "getgid"
+            | "getegid"
+            | "getcwd"
+            | "getenv"
+            | "setenv"
+            | "unsetenv"
+            | "sigaction"
+            | "sigaltstack"
+            | "pthread_create"
+            | "pthread_join"
+            | "pthread_detach"
+            | "pthread_self"
+            | "pthread_mutex_init"
+            | "pthread_mutex_destroy"
+            | "pthread_mutex_lock"
+            | "pthread_mutex_trylock"
+            | "pthread_mutex_unlock"
+            | "pthread_mutexattr_init"
+            | "pthread_mutexattr_settype"
+            | "pthread_mutexattr_destroy"
+            | "pthread_cond_init"
+            | "pthread_cond_destroy"
+            | "pthread_cond_wait"
+            | "pthread_cond_timedwait"
+            | "pthread_cond_signal"
+            | "pthread_cond_broadcast"
+            | "pthread_rwlock_rdlock"
+            | "pthread_rwlock_wrlock"
+            | "pthread_rwlock_unlock"
+            | "pthread_rwlock_destroy"
+            | "pthread_key_create"
+            | "pthread_key_delete"
+            | "pthread_getspecific"
+            | "pthread_setspecific"
+            | "pthread_attr_init"
+            | "pthread_attr_destroy"
+            | "pthread_attr_setstacksize"
+            | "clock_gettime"
+            | "gettimeofday"
+            | "nanosleep"
+            | "sched_yield"
+            | "dlopen"
+            | "dlsym"
+            | "dlclose"
+            | "dladdr"
+            | "backtrace"
+            | "backtrace_symbols"
+            | "__error"
+            | "_tlv_bootstrap"
+            | "_Unwind_Resume"
+            | "_Unwind_RaiseException"
+            | "_Unwind_DeleteException"
+            | "_Unwind_GetIP"
+            | "_Unwind_SetIP"
+            | "_Unwind_GetGR"
+            | "_Unwind_SetGR"
+            | "_Unwind_GetRegionStart"
+            | "_Unwind_GetLanguageSpecificData"
+            | "_Unwind_GetIPInfo"
+            | "_Unwind_Backtrace"
+            | "mach_absolute_time"
+            | "mach_timebase_info"
+            | "os_unfair_lock_lock"
+            | "os_unfair_lock_unlock"
+            | "os_unfair_lock_trylock"
+            | "arc4random_buf"
+            | "getentropy"
+    )
+}
+
+fn is_missing_sym(h: usize, name: &str) -> bool {
+    let sym = name.strip_prefix('_').unwrap_or(name);
+    if is_known_libsystem(sym) {
+        return false;
+    }
+    if h == 0 {
+        return false;
+    }
+    let bytes = sym.as_bytes();
+    if bytes.contains(&0) {
+        return true;
+    }
+    if bytes.len() < 256 {
+        let mut buf = [0u8; 256];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `h` is a loaded libSystem handle and `buf` is NUL-terminated.
+        unsafe { libc::dlsym(h as *mut libc::c_void, buf.as_ptr() as *const libc::c_char) }.is_null()
+    } else {
+        let Ok(c) = CString::new(bytes) else { return true };
+        // SAFETY: as above.
+        unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) }.is_null()
+    }
+}
+
+/// Imports libSystem (with what it re-exports) does not define, of `names` (lowering asks this beside its merge:
+/// `Opts::import_check`). Runs inline for small lists (`<= 64`) and on `concorde_cpu::shared_pool()` for larger
+/// lists with zero fresh OS thread spawns and stack-buffered NUL-terminated `dlsym` lookups.
+pub fn missing_of(names: &[String]) -> Vec<bool> {
+    let h = libsystem_handle();
+    if names.len() <= 64 {
+        return names.iter().map(|n| is_missing_sym(h, n)).collect();
+    }
+    let out: Vec<std::sync::atomic::AtomicBool> =
+        (0..names.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let chunk = 32usize;
+    let n_chunks = names.len().div_ceil(chunk);
+    concorde_cpu::shared_pool().for_each_claimed(n_chunks, 2, |ci| {
+        let lo = ci * chunk;
+        let hi = (lo + chunk).min(names.len());
+        for i in lo..hi {
+            if is_missing_sym(h, &names[i]) {
+                out[i].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    out.into_iter().map(std::sync::atomic::AtomicBool::into_inner).collect()
 }
 
 /// Binds the imports libSystem lacks to the native library `libs` that exports them (`ModuleBuf::import_lib`), stubs
@@ -286,7 +553,7 @@ pub fn compile(
 
 #[cfg(test)]
 mod tests {
-    use super::cg_gpu_enabled;
+    use super::*;
 
     #[test]
     fn codegen_gpu_defaults_on_and_honors_cpu_override() {
@@ -295,5 +562,39 @@ mod tests {
         assert!(!cg_gpu_enabled(true, Some("cpu")));
         assert!(!cg_gpu_enabled(false, None));
         assert!(!cg_gpu_enabled(false, Some("gpu")));
+    }
+
+    #[test]
+    fn missing_of_whitelist_and_parallel_pool_match_dlsym() {
+        let h = libsystem_handle();
+        assert_ne!(h, 0, "libSystem handle must be available on macOS");
+        // Every whitelisted symbol must actually resolve non-null via raw `dlsym`.
+        for &sym in KNOWN_LIBSYSTEM {
+            assert!(is_known_libsystem(sym), "missing from is_known_libsystem: {sym}");
+            let c = CString::new(sym).unwrap();
+            // SAFETY: valid handle & NUL-terminated C string.
+            let p = unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) };
+            assert!(!p.is_null(), "whitelisted symbol `{sym}` not found in libSystem.B.dylib");
+        }
+        // Small (inline) batch: known, unknown, >=256-byte long name, interior NUL.
+        let long_missing = format!("_{}", "x".repeat(300));
+        let small = vec![
+            "_malloc".to_string(),
+            "__Unwind_Resume".to_string(),
+            "__concorde_nonexistent_sym_xyz".to_string(),
+            long_missing.clone(),
+            "bad\0sym".to_string(),
+        ];
+        assert_eq!(missing_of(&small), vec![false, false, true, true, true]);
+        // Large (> 64) batch exercises `concorde_cpu::shared_pool().for_each_claimed`.
+        let mut large: Vec<String> = KNOWN_LIBSYSTEM.iter().map(|s| format!("_{s}")).collect();
+        large.push("__concorde_nonexistent_sym_par".to_string());
+        large.push(long_missing);
+        assert!(large.len() > 64);
+        let res = missing_of(&large);
+        assert_eq!(res.len(), large.len());
+        assert!(res[..KNOWN_LIBSYSTEM.len()].iter().all(|&m| !m));
+        assert!(res[KNOWN_LIBSYSTEM.len()]);
+        assert!(res[KNOWN_LIBSYSTEM.len() + 1]);
     }
 }

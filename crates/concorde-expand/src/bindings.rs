@@ -101,23 +101,23 @@ impl Tables {
             return Ok(());
         }
         order.clear();
+        self.nit[..nr].fill(0);
         let mut l = head;
         while l != LOG_NIL {
             order.push(l);
-            l = log[l as usize][0];
+            let entry = log[l as usize];
+            if entry[1] >> 24 == EV_ITER {
+                self.nit[(entry[1] & 0xFFFFFF) as usize] += 1;
+            }
+            l = entry[0];
         }
         order.reverse();
-        self.nit[..nr].fill(0);
-        for &e in order.iter() {
-            let w = log[e as usize][1];
-            if w >> 24 == EV_ITER {
-                self.nit[(w & 0xFFFFFF) as usize] += 1;
-            }
-        }
+        let mut rep_par = [0xFFu32; MAX_REPS];
         let (mut c_total, mut b_total) = (0usize, 0usize);
         for r in 0..nr {
             self.cbase[r] = c_total as u32;
             let p = prog.rep_parent(arm, r as u32);
+            rep_par[r] = p;
             c_total += if p == 0xFF { 1 } else { self.nit[p as usize] as usize };
         }
         for x in 0..nb {
@@ -141,7 +141,7 @@ impl Tables {
             let [_, w, lo, hi] = log[e as usize];
             let id = (w & 0xFFFFFF) as usize;
             if w >> 24 == EV_ITER {
-                let p = prog.rep_parent(arm, id as u32);
+                let p = rep_par[id];
                 let pg = if p == 0xFF { 0 } else { self.cur[p as usize] };
                 let g = self.cnt[id];
                 self.cnt[id] += 1;
@@ -172,9 +172,21 @@ impl Tables {
     /// The captured token range of `x` at transcriber indices `idx`.
     #[inline]
     pub fn lookup(&self, _prog: &Program, x: u32, idx: &[u32]) -> Result<[u32; 2], LookupErr> {
-        let m = self.binfo[x as usize].depth;
+        let bi = &self.binfo[x as usize];
+        let m = bi.depth;
         if m == 0 {
             return Ok(self.bval[self.bbase[x as usize] as usize]);
+        }
+        if m == 1 {
+            let Some(&i0) = idx.first() else {
+                return Err(LookupErr::NotRepeating);
+            };
+            let ix = self.cbase[bi.chain[0] as usize] as usize;
+            if i0 >= self.ccount[ix] {
+                return Err(LookupErr::Index);
+            }
+            let g = self.cfirst[ix] + i0;
+            return Ok(self.bval[(self.bbase[x as usize] as usize) + g as usize]);
         }
         let mut g = 0;
         for k in 0..m {
@@ -194,10 +206,15 @@ impl Tables {
     /// repeating at that depth.
     #[inline]
     pub fn iter_count(&self, _prog: &Program, x: u32, idx: &[u32]) -> Result<Option<u32>, LookupErr> {
-        let m = self.binfo[x as usize].depth;
+        let bi = &self.binfo[x as usize];
+        let m = bi.depth;
         let t = idx.len() as u32;
         if t >= m {
             return Ok(None);
+        }
+        if t == 0 {
+            let ix = self.cbase[bi.chain[0] as usize] as usize;
+            return Ok(Some(self.ccount[ix]));
         }
         let mut g = 0;
         for k in 0..t {

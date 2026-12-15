@@ -384,14 +384,19 @@ impl Chk<'_> {
                             t = r;
                         }
                     }
-                    if self.s.tcx.arg_flags(t) & tf::HAS_PROJ != 0 {
+                    let mut fl = self.s.tcx.flags(t);
+                    if fl & tf::HAS_PROJ != 0 {
                         t = self.norm_now(bi, t);
+                        fl = self.s.tcx.flags(t);
                     }
                     if has_cc {
-                        t = cc.complete(&mut self.s.tcx, t);
+                        let t2 = cc.complete(&mut self.s.tcx, t);
+                        if t2 != t {
+                            t = t2;
+                            fl = self.s.tcx.flags(t);
+                        }
                     }
                     tb.ty[l] = t;
-                    let fl = self.s.tcx.flags(t);
                     if fl & (tf::HAS_ERROR | tf::HAS_INFER) != 0
                         && err.is_none()
                         && crate::exec::typed_node(self.bodies[bi], l as u32)

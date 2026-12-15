@@ -67,7 +67,7 @@ impl Expander {
         self.attr_macro_of_with(n, None)
     }
 
-    fn attr_macro_of_with(
+    pub(crate) fn attr_macro_of_with(
         &self,
         n: usize,
         mut memo: Option<&mut super::scope::ResolveCtxMemo>,

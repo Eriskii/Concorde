@@ -92,6 +92,23 @@ impl Fx<'_, '_, '_> {
                 if adt.discrs.iter().enumerate().all(|(i, &d)| d as u64 & mask == i as u64) {
                     return Ok(t64);
                 }
+                // Contiguous-offset non-128-bit enums (e.g. `core::cmp::Ordering`: `-1, 0, 1` -> `raw + 1`):
+                // decode in 1 wrapping add/sub with zero branches or basic blocks.
+                if ir != TY_I128 && adt.discrs.len() >= 2 {
+                    let base = adt.discrs[0] as u64 & mask;
+                    if adt.discrs.iter().enumerate().all(|(i, &d)| base.wrapping_add(i as u64) & mask == (d as u64) & mask)
+                    {
+                        let shifted = self.tmp(ir);
+                        if base == mask {
+                            let one = self.konst(ir, 1);
+                            self.b.bin(OP_ADD, ir, shifted, raw, one);
+                        } else {
+                            let bc = self.konst(ir, base);
+                            self.b.bin(OP_SUB, ir, shifted, raw, bc);
+                        }
+                        return Ok(self.zext64(shifted, ir));
+                    }
+                }
                 let res = self.tmp(TY_I64);
                 let done = self.b.new_block();
                 for (i, &d) in adt.discrs.iter().enumerate() {
@@ -111,17 +128,63 @@ impl Fx<'_, '_, '_> {
                 // `1 << 64` for `None` (and made `u128::ilog2` panic there).
                 let wide = ir == TY_I128;
                 let nstart = if wide { self.konst128(niche_start) } else { self.konst(ir, niche_start as u64) };
+                if !wide {
+                    // Branchless 0-block decode for all `<= 64`-bit niches (`Option<&T>`, `Option<NonNull<T>>`,
+                    // `Option<Box<T>>`, `Option<NonZero<T>>`, `Result<NonNull<T>, E>`): collapses with `fuse_icmp_jmp`
+                    // into a single `cbz`/`cbnz` on `if let Some(...)` / `while let Some(...)`.
+                    if lo == hi {
+                        if lo == 0 && untagged_variant == 1 {
+                            let c = self.b.cmp_new(OP_ICMP_NE, ir, raw, nstart);
+                            return Ok(self.zext64(c, TY_I8));
+                        }
+                        if lo == 1 && untagged_variant == 0 {
+                            let c = self.b.cmp_new(OP_ICMP_EQ, ir, raw, nstart);
+                            return Ok(self.zext64(c, TY_I8));
+                        }
+                        let eq = self.b.cmp_new(OP_ICMP_EQ, ir, raw, nstart);
+                        let eq64 = self.zext64(eq, TY_I8);
+                        let mask = self.tmp(TY_I64);
+                        self.b.op(OP_NEG, TY_I64, 0, mask, eq64, 0);
+                        let diff = self.konst(TY_I64, (lo ^ untagged_variant) as u64);
+                        let masked = self.tmp(TY_I64);
+                        self.b.bin(OP_AND, TY_I64, masked, diff, mask);
+                        let u = self.konst(TY_I64, untagged_variant as u64);
+                        let res = self.tmp(TY_I64);
+                        self.b.bin(OP_XOR, TY_I64, res, u, masked);
+                        return Ok(res);
+                    }
+                    let rel = self.tmp(ir);
+                    self.b.bin(OP_SUB, ir, rel, raw, nstart);
+                    let rel64 = self.zext64(rel, ir);
+                    let span = self.konst(TY_I64, (hi - lo) as u64);
+                    let in_niche = self.b.cmp_new(OP_ICMP_ULE, TY_I64, rel64, span);
+                    let in64 = self.zext64(in_niche, TY_I8);
+                    let mask = self.tmp(TY_I64);
+                    self.b.op(OP_NEG, TY_I64, 0, mask, in64, 0);
+                    let niche_v = if lo == 0 {
+                        rel64
+                    } else {
+                        let lo_c = self.konst(TY_I64, lo as u64);
+                        let nv = self.tmp(TY_I64);
+                        self.b.bin(OP_ADD, TY_I64, nv, rel64, lo_c);
+                        nv
+                    };
+                    let u = self.konst(TY_I64, untagged_variant as u64);
+                    let diff = self.tmp(TY_I64);
+                    self.b.bin(OP_XOR, TY_I64, diff, niche_v, u);
+                    let masked = self.tmp(TY_I64);
+                    self.b.bin(OP_AND, TY_I64, masked, diff, mask);
+                    let res = self.tmp(TY_I64);
+                    self.b.bin(OP_XOR, TY_I64, res, u, masked);
+                    return Ok(res);
+                }
                 let rel = self.tmp(ir);
                 self.b.bin(OP_SUB, ir, rel, raw, nstart);
                 let rel64 = self.zext64(rel, ir);
-                let span = if wide { self.konst128((hi - lo) as u128) } else { self.konst(TY_I64, (hi - lo) as u64) };
+                let span = self.konst128((hi - lo) as u128);
                 let res = self.tmp(TY_I64);
                 let (is_niche, other, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-                if wide {
-                    self.b.jmp_cmp(OP_JMP_ULE, TY_I128, rel, span, is_niche);
-                } else {
-                    self.b.jmp_cmp(OP_JMP_ULE, TY_I64, rel64, span, is_niche);
-                }
+                self.b.jmp_cmp(OP_JMP_ULE, TY_I128, rel, span, is_niche);
                 self.goto(other);
                 self.b.place(is_niche);
                 let lo_c = self.konst(TY_I64, lo as u64);

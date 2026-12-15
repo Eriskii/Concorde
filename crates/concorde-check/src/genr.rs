@@ -180,12 +180,7 @@ impl Chk<'_> {
     /// (`fire_basic.rs`, `arm_lub`). The arms' type is no expectation of the arm (it may be another arm's type): an arm
     /// has the `if` / `match`'s own (`expectation_of`).
     pub fn coerce_arm(&mut self, bi: usize, node: u32, from: u32, to: u32) {
-        let had = self.expect_at.contains_key(&node);
-        self.coerce_site(bi, node, from, to);
-        self.pend.last_mut().unwrap().c = cm::ARM;
-        if !had {
-            self.expect_at.remove(&node);
-        }
+        self.push(pk::COERCE, bi, node, from, to, cm::ARM);
     }
 
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {

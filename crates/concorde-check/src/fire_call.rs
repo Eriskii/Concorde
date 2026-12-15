@@ -391,7 +391,7 @@ impl Chk<'_> {
                 };
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
                 let sig = if ctor { self.ctor_sig(bi, e[1], fargs) } else { self.inst_sig(bi, e[1], fargs) };
-                sig.map(|(ins, _)| ins)
+                sig.map(|(ins, _)| ins.to_vec())
             }
             tk::CLOSURE => {
                 let a = self.list(e[2]);

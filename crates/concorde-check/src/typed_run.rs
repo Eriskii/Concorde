@@ -244,8 +244,8 @@ impl Finish<'_> {
         let lo = self.ranges[j.c].start;
         let mut arcs = Vec::with_capacity(self.ranges[j.c].len());
         for (m, idx, typed, later) in j.parts {
-            for (k, mut tb) in idx.into_iter().zip(typed) {
-                m.body(&mut tb);
+            for (pos, (k, mut tb)) in idx.into_iter().zip(typed).enumerate() {
+                m.body_at(pos, &mut tb);
                 // SAFETY: a body of chunk `j.c` (`k` indexes the chunk), which its worker no longer reads (it handed the
                 // chunk's results over) and no other thread touches (one job per chunk).
                 let b = std::mem::take(unsafe { &mut *self.bodies.0.add(lo + k) });

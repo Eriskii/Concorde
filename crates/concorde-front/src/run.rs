@@ -574,7 +574,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
-            let size = crate::world::NextTail::size_after(&ex);
+            let size = crate::world::NextTail::size_after(&ex, &ld);
             let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, awake.take(), side)?;
             let tw = Instant::now();
             // The whole world's buffers, made while the host's back end runs (`NextTail`).
@@ -588,6 +588,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             tail = next.finish(&ctx);
             map = CrateMap::new(&ld);
             tm.host = ms(tw);
+            // Restart `PageBuf` recycling for all post-host proc-macro rounds, item rounds, and body parses.
+            recycling = Some(Recycling::start());
         }
         let _span = trace::span("front: proc macros and the rounds after them");
         // From here on the program's build is the one that matters.

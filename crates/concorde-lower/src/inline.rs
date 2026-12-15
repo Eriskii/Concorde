@@ -32,7 +32,7 @@ const CORE_MAX_DEPTH: usize = 2;
 const CORE_MAX_CALLER: usize = 320;
 const GENERIC_COMBINATOR_MAX_CALLER: usize = 256;
 const GENERIC_CLOSURE_MAX_CALLER: usize = 512;
-const BTREE_MAX_CALLER: usize = 768;
+const BTREE_MAX_CALLER: usize = 1536;
 const CORE_COMBINATOR_MAX_CALLER: usize = 160;
 const PM_MAX_PARAMS: usize = 6;
 const PM_MAX_STMTS: usize = 18;
@@ -845,13 +845,19 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         };
         let depth = self.inline_depth as usize;
+        let btree_callee = self.cx.in_core_or_alloc(d) && self.cx.path_str(d).starts_with("alloc::collections::btree::");
+        let eff_max_depth = if btree_callee && !core_comb_only && policy.inline_auto_mode == 1 {
+            max_depth.max(4).min(self.inline_frames.len())
+        } else {
+            max_depth
+        };
         if self.cx.ceval.mode
             || self.coro.is_some()
             || self.promote
             || self.cx.small_reserve > 0
             || self.cx.inh_ctx
             || vals.len() > PM_MAX_PARAMS
-            || depth >= max_depth
+            || depth >= eff_max_depth
             || self.tb.body.kind.len() > max_caller
             || (self.become_call.is_some() && self.become_call == self.cur_call)
             || inline_stack_has_def(&self.inline_frames, depth, d)
@@ -877,9 +883,8 @@ impl Fx<'_, '_, '_> {
         let btree_auto = !has_inline
             && !core_comb_only
             && policy.inline_auto_mode == 1
-            && depth < max_depth
-            && self.cx.in_core_or_alloc(d)
-            && self.cx.path_str(d).starts_with("alloc::collections::btree::");
+            && depth < eff_max_depth
+            && btree_callee;
         let (max_tier, need_tiny, allow_combinator, need_pure_getter) = if has_inline {
             if max_inline_tier == 0 {
                 return Ok(None);

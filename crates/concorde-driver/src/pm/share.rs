@@ -24,7 +24,6 @@ use concorde_codegen::ir::ModuleBuf;
 use concorde_lower::prior::{OnPrior, Prior};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The macro host's root file as the host's `Location`s and scoreboard name it (`build`).
@@ -70,7 +69,7 @@ fn world(graph: &Graph, pms: &[usize], host: &Graph, root: Manifest, dir: &Path)
         }
         stack.extend(graph.deps[i].iter().map(|d| d.1));
     }
-    let by_path: HashMap<&PathBuf, usize> = host.paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
+    let by_path: FxMap<&PathBuf, usize> = host.paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
     let mut at: Vec<Option<usize>> = vec![None; n];
     let mut stubs = vec![];
     let mut fresh = vec![];
@@ -168,6 +167,7 @@ pub fn build(
         given: host_cfg.file.clone(),
         cfgs: host_cfg.user_cfgs(),
         overflow_checks: host_cfg.overflow_checks,
+        sysroot_externs: Some((false, true)),
         ..Default::default()
     };
     let w = world(graph, pms, &host_graph, root_manifest, &dir)?;
@@ -210,7 +210,6 @@ pub fn build(
     // Time of the front until the host's world was handed over, and the host's build and start.
     let mut host_at = (0.0, 0.0);
     let mut host_typed = None;
-    let mut crate_envs = Some(hosts::CrateEnvs::from_graph(cfg, &program.abs, graph));
     let (host_cfg, host_cr) = (&host_cfg, &host_cr);
     // The host's back end runs on a thread of its own: it hands the program's front what it goes on with once the
     // host's executable is written (`back::Handoff`), and may lower on for the program's build meanwhile.
@@ -248,6 +247,8 @@ pub fn build(
                     }
                 })
                 .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
+            // Build per-crate Cargo envs while `host_thread` runs the host's back end (0 ms critical path).
+            let crate_envs = hosts::CrateEnvs::from_graph(cfg, &program.abs, graph);
             let r = handed.recv();
             let Handed { back: kept, typed } = match r {
                 Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}"))?,
@@ -265,7 +266,7 @@ pub fn build(
                 .into_iter()
                 .map(|(k, d)| (k, d.kind, d.name))
                 .collect();
-            let h = hosts::Hosts::start(&exe, &cfg.env_set, crate_envs.take().unwrap_or_default())?;
+            let h = hosts::Hosts::start(&exe, &cfg.env_set, crate_envs)?;
             let has: Vec<(u32, u8, String)> = h.decls().iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect();
             if has != listed {
                 return Err("the proc-macro host lists other macros than its build".into());
@@ -348,12 +349,12 @@ pub(crate) fn take_typed(
         (None, Some(t)) => t,
         (None, None) => return Err("shared world: the macro host's interner was not kept".into()),
     };
-    let at: FxMap<(u32, u32), u32> = (n_real..sw.defs.len() as u32)
-        .map(|d| {
-            let x = &sw.defs[d as usize];
-            ((x.parent, x.node), d)
-        })
-        .collect();
+    let mut at: FxMap<(u32, u32), u32> =
+        FxMap::with_capacity_and_hasher(sw.defs.len().saturating_sub(n_real as usize), Default::default());
+    for d in n_real..sw.defs.len() as u32 {
+        let x = &sw.defs[d as usize];
+        at.insert((x.parent, x.node), d);
+    }
     let synth: Vec<u32> = h.synth.iter().map(|k| at.get(k).copied().unwrap_or(UNSET)).collect();
     let (typed, sigs) = (&**h_typed, &**h_sigs);
     // The host's closures (in its bodies and in its interner's closure types) move to numbers reserved here.
@@ -365,34 +366,36 @@ pub(crate) fn take_typed(
     let dm = DefMap { n_real: h.n_real, n_defs: h.n_defs, synth, closure_base: base };
     let mut rm = Remap::new(src, tcx, &dm);
     // Every type of the host's interner, in id order (on this thread: what is new to this interner is interned in a
-    // fixed order); then the bodies are rewritten on threads with lookups only.
+    // fixed order); then the bodies are rewritten on pooled workers with lookups only.
     let t0 = Instant::now();
     rm.all_types();
     let types_ms = ms(t0);
     // The host's bodies stay shared with its lowering's sessions: each is copied while it is rewritten.
-    let bodies: Vec<(u32, &TypedBody)> = defs.iter().filter_map(|&d| typed.get(&d).map(|tb| (d, &**tb))).collect();
+    let mut bodies: Vec<(u32, &TypedBody)> = Vec::with_capacity(defs.len());
+    for &d in defs {
+        if let Some(tb) = typed.get(&d) {
+            bodies.push((d, &**tb));
+        }
+    }
     let mut sigs: Vec<((u32, u32), &TypedBody)> = sigs.iter().map(|(k, tb)| (*k, &**tb)).collect();
     sigs.sort_unstable_by_key(|x| x.0);
-    let threads = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
-    let per = bodies.len().div_ceil(threads).max(1);
-    // Tagged consts no type holds (rare): interned here first.
+    // Tagged consts no type holds (rare): scanned on `shared_pool()` with zero fresh OS thread spawns.
     let t1 = Instant::now();
-    let mut extra: Vec<u32> = std::thread::scope(|s| {
-        let rm = &rm;
-        let hs: Vec<_> = bodies
-            .chunks(per)
-            .map(|c| {
-                s.spawn(move || {
-                    let mut out = vec![];
-                    for (_, tb) in c {
-                        rm.unmapped_consts(tb, &mut out);
-                    }
-                    out
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().expect("remap scan thread")).collect()
+    let extra_lock = Mutex::new(Vec::<u32>::new());
+    let scan_chunk = 256usize;
+    let n_scan = bodies.len().div_ceil(scan_chunk);
+    concorde_cpu::shared_pool().for_each_claimed(n_scan, 2, |ci| {
+        let lo = ci * scan_chunk;
+        let hi = (lo + scan_chunk).min(bodies.len());
+        let mut local = Vec::new();
+        for &(_, tb) in &bodies[lo..hi] {
+            rm.unmapped_consts(tb, &mut local);
+        }
+        if !local.is_empty() {
+            extra_lock.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+        }
     });
+    let mut extra = extra_lock.into_inner().unwrap_or_else(|e| e.into_inner());
     for (_, tb) in &sigs {
         rm.unmapped_consts(tb, &mut extra);
     }
@@ -403,14 +406,36 @@ pub(crate) fn take_typed(
     }
     let scan_ms = ms(t1);
     let t2 = Instant::now();
-    let sig_bodies: Vec<((u32, u32), Arc<TypedBody>)> = sigs
-        .iter()
-        .map(|&(k, tb)| {
-            let mut tb = tb.clone();
-            rm.body_mapped(&mut tb);
-            (k, Arc::new(tb))
-        })
-        .collect();
+    let sig_bodies: Vec<((u32, u32), Arc<TypedBody>)> = if sigs.len() < 64 {
+        sigs.iter()
+            .map(|&(k, tb)| {
+                let mut tb = tb.clone();
+                rm.body_mapped(&mut tb);
+                (k, Arc::new(tb))
+            })
+            .collect()
+    } else {
+        let sig_chunk = 32usize;
+        let n_sig = sigs.len().div_ceil(sig_chunk);
+        let out_chunks: Vec<Mutex<Vec<((u32, u32), Arc<TypedBody>)>>> =
+            (0..n_sig).map(|_| Mutex::new(Vec::new())).collect();
+        concorde_cpu::shared_pool().for_each_claimed(n_sig, 2, |ci| {
+            let lo = ci * sig_chunk;
+            let hi = (lo + sig_chunk).min(sigs.len());
+            let mut v = Vec::with_capacity(hi - lo);
+            for &(k, tb) in &sigs[lo..hi] {
+                let mut tb = tb.clone();
+                rm.body_mapped(&mut tb);
+                v.push((k, Arc::new(tb)));
+            }
+            *out_chunks[ci].lock().unwrap_or_else(|e| e.into_inner()) = v;
+        });
+        let mut res = Vec::with_capacity(sigs.len());
+        for m in out_chunks {
+            res.extend(m.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        res
+    };
     if rm.missing > 0 {
         return Err(format!("shared world: {} opaque types of the macro host have no counterpart here", rm.missing));
     }
@@ -418,12 +443,17 @@ pub(crate) fn take_typed(
     let frozen = rm.freeze();
     // The bodies themselves are rewritten when lowering first reads one (`LazyBodies`): it reads few (generic fns,
     // consts, closures' owners), the host's lowering having the rest; the closures they define are listed now.
-    let mut closures = vec![];
+    let mut closures = Vec::with_capacity(bodies.len() / 8);
+    let mut verdicts = Vec::with_capacity(bodies.len());
+    let mut typed_defs = Vec::with_capacity(bodies.len());
     for &(d, tb) in &bodies {
-        closures.extend(tb.closures.iter().map(|c| (frozen.defs.def(c.def), (d, c.node))));
+        for c in &tb.closures {
+            closures.push((frozen.defs.def(c.def), (d, c.node)));
+        }
+        verdicts.push(h_verdicts.get(&d).cloned().unwrap_or(Verdict::Clean));
+        typed_defs.push(d);
     }
-    let verdicts = bodies.iter().map(|(d, _)| h_verdicts.get(d).cloned().unwrap_or(Verdict::Clean)).collect();
-    let typed = bodies.iter().map(|x| x.0).collect();
+    let typed = typed_defs;
     let rewrite_ms = ms(t2);
     // The host's lowering, for the program's to start from (`concorde_lower::prior`).
     let tys = frozen.types().to_vec();

@@ -227,6 +227,12 @@ impl Packer<'_> {
             {
                 return true;
             }
+            if self.w.kind(d) == dk::IMPL {
+                let tr = self.w.trait_of_impl(d);
+                if tr != NONE && cands.iter().any(|&(c, _)| c == tr) {
+                    return true;
+                }
+            }
             if (d as usize) < self.w.pred_first.len()
                 && self.w.preds_of(d).iter().any(|pr| {
                     pr.kind == concorde_ty::consts::pk::TRAIT

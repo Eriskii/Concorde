@@ -199,14 +199,16 @@ impl Shared {
     }
 }
 
-/// Run `f(lo, hi)` over `0..n` in chunks of `chunk`, distributed dynamically over the pool.
+/// Run `f(lo, hi)` over `0..n` in chunks of `chunk`, distributed dynamically over the pool via `run_claimed` (so short
+/// or oversubscribed jobs return as soon as the caller + active workers drain the queue without waiting for sleeping
+/// workers to wake up).
 pub(crate) fn par_chunks(pool: &Pool, n: usize, chunk: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     if n <= chunk || pool.threads() == 1 {
         f(0, n);
         return;
     }
     let next = AtomicUsize::new(0);
-    pool.run(&|_| {
+    pool.run_claimed(&|_| {
         loop {
             let lo = next.fetch_add(chunk, Ordering::Relaxed);
             if lo >= n {
@@ -333,10 +335,15 @@ fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
         return bits;
     }
 
-    let abits: Vec<AtomicU32> = (0..nwords).map(|_| AtomicU32::new(0)).collect();
-    abits[0].fetch_or(1, Ordering::Relaxed);
+    let mut bits = vec![0u32; nwords];
+    bits[0] = 1;
+    let bits_base = Shared(bits.as_mut_ptr());
     let mark = |idx: usize| {
-        abits[idx >> 5].fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+        // SAFETY: `bits` is `u32`-aligned, exclusively owned for the duration of `block_heads`, and `idx < n` so
+        // `idx >> 5 < nwords`. All concurrent accesses go through `AtomicU32::fetch_or`.
+        unsafe {
+            AtomicU32::from_ptr(bits_base.p().add(idx >> 5)).fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+        }
     };
     match funcs {
         Some(fs) => {
@@ -405,7 +412,7 @@ fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
             });
         }
     }
-    abits.into_iter().map(AtomicU32::into_inner).collect()
+    bits
 }
 
 /// `(stencil_id, words, skip_first, skip_store, mov_d)` for `ops[idx]` inside `..end` under store-to-load forwarding,
@@ -508,11 +515,15 @@ impl CpuBackend {
         let nf = fs.starts.len();
         let pre = fs.starts.first().map_or(n, |&s| s as usize);
         let range = |r: usize| (fs.starts[r] as usize, fs.end(r, n) as usize);
+        let may_be_far = m.bound_words >= self.far_threshold as u64 || (n > 0 && m.bound_words == 0);
         let mut words = vec![0u32; nf];
         {
             let wp = Shared(words.as_mut_ptr());
             par_chunks(pool, nf, 64, &|lo, hi| {
                 for r in lo..hi {
+                    if !may_be_far && !fs.live[r] {
+                        continue;
+                    }
                     let (s, e) = range(r);
                     let w: u32 = (s..e).map(|idx| measure_op_at(ops, tab, bh, idx, e, far_calls).1).sum();
                     unsafe { *wp.p().add(r) = w };
@@ -539,9 +550,14 @@ impl CpuBackend {
                     (0..(o as usize).min(pre)).map(|i| measure_op_at(ops, tab, bh, i, pre, far_calls).1).sum()
                 }
                 r => {
-                    let e = fs.end(r, n) as usize;
-                    (fs.starts[r] as usize..o as usize)
-                        .fold(base[r], |b, i| b.wrapping_add(measure_op_at(ops, tab, bh, i, e, far_calls).1))
+                    let s = fs.starts[r] as usize;
+                    if o as usize == s || (!may_be_far && !fs.live[r]) {
+                        base[r]
+                    } else {
+                        let e = fs.end(r, n) as usize;
+                        (s..o as usize)
+                            .fold(base[r], |b, i| b.wrapping_add(measure_op_at(ops, tab, bh, i, e, far_calls).1))
+                    }
                 }
             })
             .collect();

@@ -63,7 +63,11 @@ impl PreFlat {
             })
             .collect();
         let flat = par_map_threads(&pairs, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
-        let index = pairs.iter().enumerate().map(|(i, &p)| (p, i as u32)).collect();
+        let mut index =
+            concorde_cpu::FxMap::with_capacity_and_hasher(pairs.len().saturating_add(pairs.len() >> 2), Default::default());
+        for (i, &p) in pairs.iter().enumerate() {
+            index.insert(p, i as u32);
+        }
         let slots = flat.into_iter().map(|b| Mutex::new(Some(b))).collect();
         let check = std::env::var_os("CONCORDE_EARLY_FLATTEN").is_some_and(|v| v == "check");
         PreFlat { index, slots, ms: t.elapsed().as_secs_f64() * 1e3, check, ..Default::default() }

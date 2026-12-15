@@ -206,6 +206,48 @@ impl W {
             None => self.u8(1),
         }
     }
+
+    /// Encodes a client `Punct` tree (`tag=1, ch, joint, span_h`) in a single 7-byte `room(7)` write.
+    pub fn put_punct_raw(&mut self, ch: u8, joint: bool, span_h: u32) {
+        let a = self.room(7);
+        // SAFETY: `room(7)` reserved 7 bytes at `a`.
+        unsafe {
+            *(a as *mut u8) = 1;
+            *((a + 1) as *mut u8) = ch;
+            *((a + 2) as *mut u8) = joint as u8;
+            *((a + 3) as *mut u8) = span_h as u8;
+            *((a + 4) as *mut u8) = (span_h >> 8) as u8;
+            *((a + 5) as *mut u8) = (span_h >> 16) as u8;
+            *((a + 6) as *mut u8) = (span_h >> 24) as u8;
+        }
+    }
+
+    /// Encodes a client `Group` tree (`tag=0, delim, Some=0, stream_h, open, close, entire`) in a single `room(19)`.
+    pub fn put_group_raw(&mut self, delim: u8, stream_h: u32, open: u32, close: u32, entire: u32) {
+        let a = self.room(19);
+        // SAFETY: `room(19)` reserved 19 bytes at `a`.
+        unsafe {
+            *(a as *mut u8) = 0;
+            *((a + 1) as *mut u8) = delim;
+            *((a + 2) as *mut u8) = 0;
+            *((a + 3) as *mut u8) = stream_h as u8;
+            *((a + 4) as *mut u8) = (stream_h >> 8) as u8;
+            *((a + 5) as *mut u8) = (stream_h >> 16) as u8;
+            *((a + 6) as *mut u8) = (stream_h >> 24) as u8;
+            *((a + 7) as *mut u8) = open as u8;
+            *((a + 8) as *mut u8) = (open >> 8) as u8;
+            *((a + 9) as *mut u8) = (open >> 16) as u8;
+            *((a + 10) as *mut u8) = (open >> 24) as u8;
+            *((a + 11) as *mut u8) = close as u8;
+            *((a + 12) as *mut u8) = (close >> 8) as u8;
+            *((a + 13) as *mut u8) = (close >> 16) as u8;
+            *((a + 14) as *mut u8) = (close >> 24) as u8;
+            *((a + 15) as *mut u8) = entire as u8;
+            *((a + 16) as *mut u8) = (entire >> 8) as u8;
+            *((a + 17) as *mut u8) = (entire >> 16) as u8;
+            *((a + 18) as *mut u8) = (entire >> 24) as u8;
+        }
+    }
 }
 
 /// Copies `n` bytes from address `src` to address `dst` (not overlapping): 8-byte words when both pointers are

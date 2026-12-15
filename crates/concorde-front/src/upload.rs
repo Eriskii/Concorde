@@ -137,11 +137,19 @@ impl TokBufs {
         (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.src])
     }
 
-    /// Exactly the size of `ex`'s tokens and sources: truncated, or allocated again if `ex` outgrew the room.
+    /// Exactly the size of `ex`'s tokens and sources: truncated, or allocated again (only the columns that outgrew)
+    /// so pre-faulted resident buffers are preserved when only `src` or only token columns outgrow.
     pub fn fit(mut self, ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
         let (n, src) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len());
-        if self.kind.len() < n || self.src.len() < src {
-            self = TokBufs::alloc_cap(ctx, n, src)?;
+        if self.kind.len() < n {
+            self.kind = ctx.alloc_buffer(n)?;
+            self.aux = ctx.alloc_buffer(n)?;
+            self.lo = ctx.alloc_buffer(n)?;
+            self.hi = ctx.alloc_buffer(n)?;
+            self.tok_ctx = ctx.alloc_buffer(n)?;
+        }
+        if self.src.len() < src {
+            self.src = ctx.alloc_buffer(src)?;
         }
         for c in [&mut self.aux, &mut self.lo, &mut self.hi, &mut self.tok_ctx] {
             c.truncate(n);

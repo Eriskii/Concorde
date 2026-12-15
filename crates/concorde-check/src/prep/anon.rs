@@ -678,9 +678,16 @@ pub(super) fn anon_consts(
     let ty_of = w.ty_of.as_slice();
     let impls_slice = w.impls.as_slice();
     let defs_slice = dump.defs.as_slice();
-    let scan_trefs = || {
+    let scan_impls = || {
         let mut tref_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
+        let mut self_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
         for (ri, r) in impls_slice.iter().enumerate() {
+            if r.def != u32::MAX {
+                let st = ty_of.get(r.def as usize).copied().unwrap_or(0);
+                if st != 0 && memo.get(st as usize) == Some(&2) {
+                    self_recs.entry(r.def).or_default().push(ri);
+                }
+            }
             if r.tref != 0
                 && r.tref != u32::MAX
                 && tcx_ref.list(r.tref).iter().skip(1).any(|&a| {
@@ -690,7 +697,7 @@ pub(super) fn anon_consts(
                 tref_recs.entry(r.def).or_default().push(ri);
             }
         }
-        tref_recs
+        (tref_recs, self_recs)
     };
     fn filter_defs<'a>(
         slice: &'a [concorde_resolve::output::Def],
@@ -713,12 +720,12 @@ pub(super) fn anon_consts(
             })
             .collect()
     }
-    let (tref_recs, mut cands) = if threads > 1 && defs_slice.len() >= 16_384 {
+    let ((tref_recs, self_recs), mut cands) = if threads > 1 && defs_slice.len() >= 16_384 {
         let parts = threads.min(8);
         let per = defs_slice.len().div_ceil(parts);
         let kinds_ref = &kinds;
         std::thread::scope(|sc| {
-            let th_tref = sc.spawn(scan_trefs);
+            let th_impls = sc.spawn(scan_impls);
             let mut it = defs_slice.chunks(per);
             let first = it.next().unwrap();
             let hs: Vec<_> =
@@ -727,11 +734,11 @@ pub(super) fn anon_consts(
             for h in hs {
                 cands.extend(h.join().expect("anon cands chunk"));
             }
-            let tref_recs = th_tref.join().expect("anon tref_recs");
-            (tref_recs, cands)
+            let impl_maps = th_impls.join().expect("anon impl_maps");
+            (impl_maps, cands)
         })
     } else {
-        (scan_trefs(), filter_defs(defs_slice, &kinds, ty_of, tcx_ref, memo))
+        (scan_impls(), filter_defs(defs_slice, &kinds, ty_of, tcx_ref, memo))
     };
     if !tref_recs.is_empty() {
         let mut extra_impls: Vec<&concorde_resolve::output::Def> = Vec::new();
@@ -854,7 +861,7 @@ pub(super) fn anon_consts(
             // An impl's self type is also its record's, and the first argument of its trait ref.
             if def.kind == dk::IMPL {
                 impl_self.insert(def.id, (t, nt));
-                for rec in w.impls.iter_mut().filter(|r| r.def == def.id) {
+                let update_rec = |rec: &mut concorde_ty::solve_cpu::world::ImplRec, tcx: &mut Tcx| {
                     if rec.self_ty == t {
                         rec.self_ty = nt;
                     }
@@ -872,6 +879,15 @@ pub(super) fn anon_consts(
                         // An inherent impl's header without errors (`impl RawBytesULE<{ size_of::<u16>() }>`): no
                         // error left for the user crate's header check (`errors::of_headers`).
                         rec.flags &= !concorde_ty::index::iflag::ERROR;
+                    }
+                };
+                if let Some(ris) = self_recs.get(&def.id) {
+                    for &ri in ris {
+                        update_rec(&mut w.impls[ri], tcx);
+                    }
+                } else {
+                    for rec in w.impls.iter_mut().filter(|r| r.def == def.id) {
+                        update_rec(rec, tcx);
                     }
                 }
             }

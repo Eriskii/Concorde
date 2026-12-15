@@ -33,18 +33,20 @@ impl<'a> Flattener<'a> {
         }
     }
 
-    fn mentions(&self, node: usize, needle: &str) -> bool {
+    fn mentions(&self, node: usize, needle: &[u8]) -> bool {
         let a = &self.ex.arena;
         let t = &self.ex.toks;
         let (lo, hi) = (a.tok_lo[node] as usize, a.tok_hi[node] as usize);
-        (lo..hi.min(t.lo.len())).any(|i| String::from_utf8_lossy(self.ex.src.text(t.lo[i], t.hi[i])) == needle)
+        let nlen = needle.len() as u32;
+        (lo..hi.min(t.lo.len()))
+            .any(|i| t.hi[i].saturating_sub(t.lo[i]) == nlen && self.ex.src.text(t.lo[i], t.hi[i]) == needle)
     }
 
     fn is_ub_check(&self, stmt: usize) -> bool {
         let a = &self.ex.arena;
         let Some(inner) = a.children(stmt).find(|&c| a.kind(c) != k::ATTR) else { return false };
         if a.kind(inner) == xk::E_MACRO {
-            return self.mentions(inner, "assert_unsafe_precondition");
+            return self.mentions(inner, b"assert_unsafe_precondition");
         }
         if a.kind(inner) != k::E_IF {
             return false;
@@ -53,8 +55,14 @@ impl<'a> Flattener<'a> {
         let (lo, hi) = (a.tok_lo[cond] as usize, a.tok_hi[cond] as usize);
         let t = &self.ex.toks;
         (lo..hi.min(t.lo.len())).any(|i| {
-            let s = String::from_utf8_lossy(self.ex.src.text(t.lo[i], t.hi[i]));
-            s.contains("check_language_ub") || s.contains("check_library_ub")
+            if (t.hi[i].saturating_sub(t.lo[i]) as usize) < 16 {
+                return false;
+            }
+            let b = self.ex.src.text(t.lo[i], t.hi[i]);
+            b == b"check_language_ub"
+                || b == b"check_library_ub"
+                || b.windows(16).any(|w| w == b"check_library_ub")
+                || b.windows(17).any(|w| w == b"check_language_ub")
         })
     }
 
@@ -79,23 +87,12 @@ impl<'a> Flattener<'a> {
     /// The value of literal token `tok` of class `c` (see `Body::lits`).
     fn lit_value(&mut self, tok: u32, c: u8) -> u64 {
         let t = &self.ex.toks;
-        let text = self.ex.src.text(t.lo[tok as usize], t.hi[tok as usize]).to_vec();
+        let text = self.ex.src.text(t.lo[tok as usize], t.hi[tok as usize]);
         match c {
-            lit::INT => self.int_value(tok),
+            lit::INT => parse_int_lit(text),
             // A macro-made `true` (`cfg!(..)`) carries the call's span: its symbol says which it is.
             lit::BOOL => (t.aux[tok as usize] == concorde_lex::sym::KW_TRUE || text == b"true") as u64,
-            lit::FLOAT => {
-                let s = String::from_utf8_lossy(&text).replace('_', "");
-                let end = s
-                    .char_indices()
-                    .find(|&(i, ch)| {
-                        ch.is_ascii_alphabetic()
-                            && !(matches!(ch, 'e' | 'E')
-                                && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
-                    })
-                    .map_or(s.len(), |x| x.0);
-                s[..end].parse::<f64>().unwrap_or(f64::NAN).to_bits()
-            }
+            lit::FLOAT => parse_float_lit(text),
             lit::CHAR | lit::BYTE => {
                 let inner = &text[if c == lit::BYTE { 2 } else { 1 }..];
                 let (v, _) = unescape_one(inner);
@@ -112,9 +109,16 @@ impl<'a> Flattener<'a> {
                 // `\n` there, raw or not.
                 let crlf = |i: usize| inner[i] == b'\r' && inner.get(i + 1) == Some(&b'\n');
                 if raw {
-                    let lits = &mut self.b.lits;
-                    lits.extend((0..inner.len()).filter(|&i| !crlf(i)).map(|i| inner[i]));
+                    if !inner.contains(&b'\r') {
+                        self.b.lits.extend_from_slice(inner);
+                    } else {
+                        let lits = &mut self.b.lits;
+                        lits.extend((0..inner.len()).filter(|&i| !crlf(i)).map(|i| inner[i]));
+                    }
+                } else if inner.iter().all(|&b| b < 0x80 && b != b'\\' && b != b'\r') {
+                    self.b.lits.extend_from_slice(inner);
                 } else {
+                    self.b.lits.reserve(inner.len());
                     let mut i = 0;
                     while i < inner.len() {
                         if crlf(i) {
@@ -131,6 +135,8 @@ impl<'a> Flattener<'a> {
                         let (v, n) = unescape_one(&inner[i..]);
                         if inner[i] == b'\\' && inner.get(i + 1) == Some(&b'x') && c != lit::STR {
                             self.b.lits.push(v as u8);
+                        } else if v < 0x80 {
+                            self.b.lits.push(v as u8);
                         } else {
                             let ch = char::from_u32(v).unwrap_or('?');
                             let mut buf = [0u8; 4];
@@ -144,24 +150,6 @@ impl<'a> Flattener<'a> {
             }
             _ => 0,
         }
-    }
-
-    fn int_value(&self, tok: u32) -> u64 {
-        let t = &self.ex.toks;
-        let (lo, hi) = (t.lo[tok as usize] as usize, t.hi[tok as usize] as usize);
-        let bytes = self.ex.src.text(lo as u32, hi as u32);
-        let s: String = String::from_utf8_lossy(bytes).replace('_', "");
-        let (digits, radix) = if let Some(r) = s.strip_prefix("0x") {
-            (r, 16)
-        } else if let Some(r) = s.strip_prefix("0b") {
-            (r, 2)
-        } else if let Some(r) = s.strip_prefix("0o") {
-            (r, 8)
-        } else {
-            (&s[..], 10)
-        };
-        let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
-        u64::from_str_radix(&digits[..end], radix).unwrap_or(u64::MAX)
     }
 
     /// The roots of the expansion of macro node `i`, if it was expanded.
@@ -205,7 +193,7 @@ impl<'a> Flattener<'a> {
         }
         let a = &ex.arena;
         let kd = a.kind(i);
-        if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {
+        if kd == xk::STMT_MACRO && self.mentions(i, b"assert_unsafe_precondition") {
             return;
         }
         if kd == k::E_FOR && a.flags(i) & k::F_FOR_AWAIT != 0 {
@@ -317,10 +305,21 @@ impl<'a> Flattener<'a> {
         }
         // `m!(..);` as a statement: the expansion is a list of statements that replaces this statement.
         if matches!(kd, k::STMT_SEMI | k::STMT_EXPR) {
-            let inner: Vec<usize> = a.children(i).filter(|&c| a.kind(c) != k::ATTR).collect();
-            if inner.len() == 1
-                && a.kind(inner[0]) == xk::E_MACRO
-                && let Some(roots) = self.exp_roots(inner[0])
+            let mut inner = None;
+            let mut n_inner = 0usize;
+            for c in a.children(i) {
+                if a.kind(c) != k::ATTR {
+                    n_inner += 1;
+                    if n_inner > 1 {
+                        break;
+                    }
+                    inner = Some(c);
+                }
+            }
+            if n_inner == 1
+                && let Some(c0) = inner
+                && a.kind(c0) == xk::E_MACRO
+                && let Some(roots) = self.exp_roots(c0)
                 && roots.iter().all(|&r| is_stmt(a.kind(r)) || is_item(a.kind(r)))
             {
                 let before = self.b.len();
@@ -347,15 +346,21 @@ impl<'a> Flattener<'a> {
         if kd == k::E_TUPLE_FIELD {
             let tok = a.payload[i];
             let t = &ex.toks;
-            let txt = String::from_utf8_lossy(ex.src.text(t.lo[tok as usize], t.hi[tok as usize])).to_string();
+            let bytes = ex.src.text(t.lo[tok as usize], t.hi[tok as usize]);
             let fl = a.flags(i);
-            let part = if let Some((x, y)) = txt.split_once('.') {
-                if fl & k::F_TF_SECOND != 0 { y } else { x }
-            } else {
-                &txt[..]
+            let part = match bytes.iter().position(|&b| b == b'.') {
+                Some(dot) => {
+                    if fl & k::F_TF_SECOND != 0 {
+                        &bytes[dot + 1..]
+                    } else {
+                        &bytes[..dot]
+                    }
+                }
+                None => bytes,
             };
+            let end = part.iter().rposition(|b| b.is_ascii_digit()).map_or(0, |p| p + 1);
             self.b.litval[me as usize] =
-                part.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(u64::MAX);
+                std::str::from_utf8(&part[..end]).ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         }
         // A numeric field name (`S { 1: x }`, the pattern `S { 0: a, .. }`): its number plus one (`Body::field_pos`).
         let num_tok = match kd {
@@ -474,8 +479,10 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
         let psp = f.span(ps);
         let pn = f.b.push(k::PARAMS, 0, NONE, 0, psp);
         // A parameter `#[cfg]` removed is not one (the signature leaves it out too).
-        let params: Vec<usize> = a.children(ps).filter(|&p| ex.dead.get(p).is_none_or(|&d| d == 0)).collect();
-        for p in params {
+        for p in a.children(ps) {
+            if ex.dead.get(p).is_some_and(|&d| d != 0) {
+                continue;
+            }
             if a.kind(p) == k::SELF_PARAM {
                 let s = f.span(p);
                 let me = f.b.push(k::SELF_PARAM, a.flags(p), a.payload[p], pn, s);
@@ -585,12 +592,88 @@ pub fn mark_async_closures(b: &mut Body) {
     }
 }
 
+/// Zero-allocation integer literal parser matching `u64::from_str_radix` after `_` removal and suffix trim.
+fn parse_int_lit(bytes: &[u8]) -> u64 {
+    let (digits, radix) = if let Some(r) = bytes.strip_prefix(b"0x") {
+        (r, 16u64)
+    } else if let Some(r) = bytes.strip_prefix(b"0b") {
+        (r, 2u64)
+    } else if let Some(r) = bytes.strip_prefix(b"0o") {
+        (r, 8u64)
+    } else {
+        (bytes, 10u64)
+    };
+    let mut val = 0u64;
+    let mut any = false;
+    for &b in digits {
+        if b == b'_' {
+            continue;
+        }
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            b'A'..=b'F' => (b - b'A' + 10) as u64,
+            _ => break,
+        };
+        if d >= radix {
+            break;
+        }
+        any = true;
+        let Some(next) = val.checked_mul(radix).and_then(|v| v.checked_add(d)) else {
+            return u64::MAX;
+        };
+        val = next;
+    }
+    if any { val } else { u64::MAX }
+}
+
+fn parse_float_str(s: &str) -> u64 {
+    let end = s
+        .char_indices()
+        .find(|&(i, ch)| {
+            ch.is_ascii_alphabetic()
+                && !(matches!(ch, 'e' | 'E')
+                    && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
+        })
+        .map_or(s.len(), |x| x.0);
+    s[..end].parse::<f64>().unwrap_or(f64::NAN).to_bits()
+}
+
+fn parse_float_lit(text: &[u8]) -> u64 {
+    let mut buf = [0u8; 64];
+    let stripped = if !text.contains(&b'_') {
+        Some(text)
+    } else if text.len() <= buf.len() {
+        let mut n = 0usize;
+        for &b in text {
+            if b != b'_' {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        Some(&buf[..n])
+    } else {
+        None
+    };
+    if let Some(bytes) = stripped
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return parse_float_str(s);
+    }
+    let s = String::from_utf8_lossy(text).replace('_', "");
+    parse_float_str(&s)
+}
+
 /// One (possibly escaped) character at the start of `b`: its code point (or byte for `\x` escapes) and bytes consumed.
 fn unescape_one(b: &[u8]) -> (u32, usize) {
-    if b.first() != Some(&b'\\') {
+    let Some(&first) = b.first() else { return (0, 1) };
+    if first != b'\\' {
+        if first < 0x80 {
+            return (first as u32, 1);
+        }
         let s = String::from_utf8_lossy(&b[..b.len().min(4)]);
         let ch = s.chars().next().unwrap_or('\0');
-        let n = if b.is_empty() { 0 } else { ch.len_utf8().min(b.len()) };
+        let n = ch.len_utf8().min(b.len());
         return (ch as u32, n.max(1));
     }
     match b.get(1) {
@@ -727,5 +810,37 @@ mod tests {
         f3.emit(blk, NONE);
         assert_eq!(f3.b.kind[0], k::E_BLOCK);
         assert!(f3.b.kid_list(0).is_empty(), "stmt wrapping cfg-stripped paren must be omitted");
+    }
+
+    #[test]
+    fn parse_int_float_and_unescape_fast_paths() {
+        assert_eq!(parse_int_lit(b"0"), 0);
+        assert_eq!(parse_int_lit(b"42_u32"), 42);
+        assert_eq!(parse_int_lit(b"1_000_000usize"), 1_000_000);
+        assert_eq!(parse_int_lit(b"0x_DEAD_BEEF_u64"), 0xDEAD_BEEF);
+        assert_eq!(parse_int_lit(b"0b1010_0101u8"), 0b1010_0101);
+        assert_eq!(parse_int_lit(b"0o77_u32"), 0o77);
+        assert_eq!(parse_int_lit(b"0b102"), 2);
+        assert_eq!(parse_int_lit(b"0x1g"), 1);
+        assert_eq!(parse_int_lit(b"0X10"), 0);
+        assert_eq!(parse_int_lit(b"0x"), u64::MAX);
+        assert_eq!(parse_int_lit(b"0x_u32"), u64::MAX);
+        assert_eq!(parse_int_lit(b"18446744073709551615u64"), u64::MAX);
+        assert_eq!(parse_int_lit(b"0x1_0000_0000_0000_0000"), u64::MAX);
+        assert_eq!(parse_int_lit(b"340282366920938463463374607431768211455u128"), u64::MAX);
+
+        assert_eq!(parse_float_lit(b"3.5"), 3.5f64.to_bits());
+        assert_eq!(parse_float_lit(b"1_000.25_f64"), 1000.25f64.to_bits());
+        assert_eq!(parse_float_lit(b"1e-3f32"), 1e-3f64.to_bits());
+        assert_eq!(parse_float_lit(b"2.5E+2_f64"), 250.0f64.to_bits());
+        let long = b"0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_1.5f64";
+        assert!(long.len() > 64);
+        assert_eq!(parse_float_lit(long), 1.5f64.to_bits());
+
+        assert_eq!(unescape_one(b"abc"), (b'a' as u32, 1));
+        assert_eq!(unescape_one("éx".as_bytes()), ('é' as u32, 2));
+        assert_eq!(unescape_one(b"\\n"), (10, 2));
+        assert_eq!(unescape_one(b"\\x7f"), (0x7f, 4));
+        assert_eq!(unescape_one(b"\\u{1_F600}"), (0x1F600, 10));
     }
 }

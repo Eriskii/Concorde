@@ -63,7 +63,6 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
     }
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     f.has_self = has_self_all(d, head, size);
-    let mut pos_in: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 12, Default::default());
     let mut tuple_ctors: Vec<u32> = Vec::with_capacity(n / 32);
     for def in &d.defs {
         let id = def.id;
@@ -108,14 +107,15 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
         }
         if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
             let p = def.parent;
-            let pos = pos_in.entry(p).or_insert(0);
+            let pd = f.param_defs.entry(p).or_default();
+            let pos = pd.len() as u32;
+            pd.push(id);
             let (own, total) = generics(d, p);
             let own_off = total.saturating_sub(own);
             let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
-            f.param_index.insert(id, own_off + self_off + *pos);
-            f.param_defs.entry(p).or_default().push(id);
+            f.param_index.insert(id, own_off + self_off + pos);
             if def.kind == dk::CONST_PARAM {
-                f.const_params.entry(p).or_default().push(own_off + self_off + *pos);
+                f.const_params.entry(p).or_default().push(own_off + self_off + pos);
                 if def.node != NONE {
                     let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
                     while ch < end {
@@ -154,7 +154,6 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
                     f.param_default.insert(id, t);
                 }
             }
-            *pos += 1;
         }
     }
     (f, tuple_ctors)
@@ -292,6 +291,40 @@ pub(super) fn outer_attrs(parsed: &Parsed, node: u32) -> Vec<Vec<String>> {
     out
 }
 
+/// Advances past an attribute group `#[ .. ]` / `#![ .. ]` starting at `t`, populating `out` only when it is an
+/// outer `#[unstable(..)]` group. Returns `(next_tok, is_unstable)`.
+fn skip_or_unstable_attr<'a>(p: Toks<'a>, t: usize, end: usize, out: &mut Vec<&'a [u8]>) -> Option<(usize, bool)> {
+    if t >= end || p.get(t) != b"#" {
+        return None;
+    }
+    let mut i = t + 1;
+    let mut inner = false;
+    if i < end && p.get(i) == b"!" {
+        inner = true;
+        i += 1;
+    }
+    if i >= end || p.get(i) != b"[" {
+        return None;
+    }
+    if !inner && i + 1 < end && p.get(i + 1) == b"unstable" {
+        return attr_toks(p, t, end, out).map(|next| (next, true));
+    }
+    let mut depth = 0i32;
+    let limit = (i + 257 - inner as usize).min(end);
+    while i < limit {
+        match p.get(i) {
+            b"[" | b"(" | b"{" => depth += 1,
+            b"]" | b")" | b"}" => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+        if depth == 0 {
+            return Some((i, false));
+        }
+    }
+    None
+}
+
 /// The feature of an outer `#[unstable(feature = "..", ..)]` group (`toks` from `attr_toks`).
 fn unstable_feature(toks: &[&[u8]]) -> Option<String> {
     if toks.first().is_none_or(|x| *x != b"[") || toks.get(1).is_none_or(|x| *x != b"unstable") {
@@ -336,8 +369,8 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                         t += 1;
                         continue;
                     }
-                    let Some(next) = attr_toks(p, t, n_tok, &mut toks) else { break };
-                    if let Some(ft) = unstable_feature(&toks) {
+                    let Some((next, is_unstable)) = skip_or_unstable_attr(p, t, n_tok, &mut toks) else { break };
+                    if is_unstable && let Some(ft) = unstable_feature(&toks) {
                         found = Some(ft);
                     }
                     t = next;
@@ -356,7 +389,10 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                         break;
                     }
                     let Some(hash) = attr_before(p, end) else { break };
-                    if attr_toks(p, hash, n_tok, &mut toks).is_some()
+                    if hash + 2 < n_tok
+                        && p.get(hash + 1) == b"["
+                        && p.get(hash + 2) == b"unstable"
+                        && attr_toks(p, hash, n_tok, &mut toks).is_some()
                         && let Some(ft) = unstable_feature(&toks)
                     {
                         found = Some(ft);

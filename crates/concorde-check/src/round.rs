@@ -106,7 +106,7 @@ impl<'w> Chk<'w> {
                             w.kind(par),
                             dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC
                         )));
-            let sibling_only = w.kind(def) != dk::TRAIT
+            let sibling_only = !matches!(w.kind(def), dk::TRAIT | dk::IMPL)
                 && same_body_chain
                 && (!has_body_traits || !f.body_traits.contains_key(&def))
                 && !w.preds_of(def).iter().any(|pr| pr.kind == ppk::TRAIT && pr.a != 0);
@@ -118,36 +118,42 @@ impl<'w> Chk<'w> {
                 }
             } else {
                 sc.tmp.extras.clear();
-                // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
-                if has_body_traits {
-                    let mut o = def;
-                    for _ in 0..16 {
-                        if o == NONE
-                            || !matches!(
-                                w.kind(o),
-                                dk::FN
-                                    | dk::ASSOC_FN
-                                    | dk::IMPL
-                                    | dk::TRAIT
-                                    | dk::CONST
-                                    | dk::ASSOC_CONST
-                                    | dk::STATIC
-                            )
-                        {
-                            break;
-                        }
-                        if let Some(ts) = f.body_traits.get(&o) {
-                            for &t in ts {
-                                if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
-                                    if w.kind(t) == dk::TRAIT_ALIAS {
-                                        has_alias = true;
-                                    }
-                                    sc.tmp.extras.push(t);
+                // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`),
+                // plus any enclosing trait impl's implemented trait via `World::trait_of_impl` (kept out of
+                // `Facts::body_traits` to avoid ~100k redundant map entries).
+                let mut o = def;
+                for _ in 0..16 {
+                    if o == NONE
+                        || !matches!(
+                            w.kind(o),
+                            dk::FN
+                                | dk::ASSOC_FN
+                                | dk::IMPL
+                                | dk::TRAIT
+                                | dk::CONST
+                                | dk::ASSOC_CONST
+                                | dk::STATIC
+                        )
+                    {
+                        break;
+                    }
+                    if has_body_traits && let Some(ts) = f.body_traits.get(&o) {
+                        for &t in ts {
+                            if base_scope.binary_search(&t).is_err() && !sc.tmp.extras.contains(&t) {
+                                if w.kind(t) == dk::TRAIT_ALIAS {
+                                    has_alias = true;
                                 }
+                                sc.tmp.extras.push(t);
                             }
                         }
-                        o = w.parent(o);
                     }
+                    if w.kind(o) == dk::IMPL {
+                        let tr = w.trait_of_impl(o);
+                        if tr != NONE && base_scope.binary_search(&tr).is_err() && !sc.tmp.extras.contains(&tr) {
+                            sc.tmp.extras.push(tr);
+                        }
+                    }
+                    o = w.parent(o);
                 }
                 // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
                 // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
@@ -760,5 +766,61 @@ mod tests {
         let (swap_tb, swap_v) = chk3.typed_with_verdicts(false);
         assert_eq!(swap_v, fresh_v);
         assert_eq!(swap_tb[0].ty, fresh_tb[0].ty);
+    }
+
+    #[test]
+    fn nested_fn_inside_trait_impl_inherits_trait_without_body_traits_map() {
+        let mut tcx = base_tcx();
+        let sig_u32 = {
+            let l = tcx.intern_list(&[0, ty::UINT0 + 2]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        tcx.freeze();
+
+        // 0: mod, 1: trait, 2: impl Trait for T, 3: assoc fn (parent=2), 4: nested fn inside method (parent=3)
+        let n_defs = 5usize;
+        let mut w = World {
+            defs: vec![DefInfo::default(); n_defs],
+            gen_total: vec![0; n_defs],
+            gen_own: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            pred_first: vec![0; n_defs],
+            pred_count: vec![0; n_defs],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 };
+        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 };
+        w.defs[2] = DefInfo { kind: dk::IMPL, parent: 0, name: 2, node: 0 };
+        w.defs[3] = DefInfo { kind: dk::ASSOC_FN, parent: 2, name: 3, node: 0 };
+        w.defs[4] = DefInfo { kind: dk::FN, parent: 3, name: 4, node: 0 };
+        w.impl_trait[2] = 1;
+        w.ty_of[3] = sig_u32;
+        w.ty_of[4] = sig_u32;
+
+        // `body_traits` is intentionally empty: both direct method and nested fn must see trait 1 via `trait_of_impl`.
+        let f = Facts {
+            ctor: vec![2; n_defs],
+            has_self: vec![false; n_defs],
+            module_of: vec![0; n_defs],
+            parents: vec![NONE, 0, 0, 2, 3],
+            gen_total: w.gen_total.clone(),
+            krate: vec![0; n_defs],
+            crate_edition: vec![2024],
+            crate_features: vec![vec![]],
+            ..Default::default()
+        };
+        let lang = Lang::new(&f);
+        let b_method = fn_lit_body(3, 1, false);
+        let b_nested = fn_lit_body(4, 2, false);
+        let chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_method, &b_nested]);
+        assert!(chk.bi[0].traits.contains(&1), "direct trait-impl method must inherit trait 1");
+        assert!(chk.bi[1].traits.contains(&1), "nested fn inside trait-impl method must inherit trait 1");
+        let (probe_scope, _) = crate::gpu2::probe_src::body_traits(&f, &w, 4);
+        assert!(probe_scope.contains(&1), "probe_src::body_traits must inherit trait 1 for nested fn");
     }
 }

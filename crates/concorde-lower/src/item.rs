@@ -776,9 +776,16 @@ impl Fx<'_, '_, '_> {
                     if is_slice || is_str {
                         let vtl = self.tl(vals[0].1)?;
                         let rtl = self.tl(ret)?;
-                        if vtl.size == 16 && rtl.size == 8 && rtl.sc == Some(TY_I64) {
+                        if vtl.l.size == 16 && rtl.l.size == 8 && rtl.sc == Some(TY_I64) {
                             if let (_, Some(m)) = self.ptr_parts(vals[0].0, vals[0].1)? {
                                 return Ok(Some(V::Sc(m, TY_I64)));
+                            }
+                        }
+                    } else if path.starts_with("alloc::vec::") {
+                        if let Some(len) = self.vec_len_fast(vals[0].0, vals[0].1)? {
+                            let rtl = self.tl(ret)?;
+                            if rtl.l.size == 8 && rtl.sc == Some(TY_I64) {
+                                return Ok(Some(V::Sc(len, TY_I64)));
                             }
                         }
                     }
@@ -792,26 +799,67 @@ impl Fx<'_, '_, '_> {
                     if is_slice || is_str {
                         let vtl = self.tl(vals[0].1)?;
                         let rtl = self.tl(ret)?;
-                        if vtl.size == 16 && rtl.size == 1 && rtl.sc == Some(TY_I8) {
+                        if vtl.l.size == 16 && rtl.l.size == 1 && rtl.sc == Some(TY_I8) {
                             if let (_, Some(m)) = self.ptr_parts(vals[0].0, vals[0].1)? {
                                 let z = self.konst(TY_I64, 0);
                                 let c = self.b.cmp_new(OP_ICMP_EQ, TY_I64, m, z);
                                 return Ok(Some(V::Sc(c, TY_I8)));
                             }
                         }
+                    } else if path.starts_with("alloc::vec::") {
+                        let rtl = self.tl(ret)?;
+                        if rtl.l.size == 1 && rtl.sc == Some(TY_I8) {
+                            if let Some(len) = self.vec_len_fast(vals[0].0, vals[0].1)? {
+                                let z = self.konst(TY_I64, 0);
+                                let c = self.b.cmp_new(OP_ICMP_EQ, TY_I64, len, z);
+                                return Ok(Some(V::Sc(c, TY_I8)));
+                            }
+                        }
                     }
                 }
-                "as_bytes" => {
-                    if self.cx.path_str(def).starts_with("core::str::")
-                        && self.cx.pointee(vals[0].1).is_some_and(|p| self.cx.tkind(p) == tk::STR)
-                        && self.cx.pointee(ret).is_some_and(|p| self.cx.tkind(p) == tk::SLICE)
-                    {
+                "as_bytes" | "from_utf8_unchecked" => {
+                    let path = self.cx.path_str(def);
+                    let ok = if name == "as_bytes" {
+                        path.starts_with("core::str::")
+                            && self.cx.pointee(vals[0].1).is_some_and(|p| self.cx.tkind(p) == tk::STR)
+                            && self.cx.pointee(ret).is_some_and(|p| self.cx.tkind(p) == tk::SLICE)
+                    } else {
+                        path == "core::str::converts::from_utf8_unchecked"
+                            && self.cx.pointee(vals[0].1).is_some_and(|p| self.cx.tkind(p) == tk::SLICE)
+                            && self.cx.pointee(ret).is_some_and(|p| self.cx.tkind(p) == tk::STR)
+                    };
+                    if ok {
                         let vtl = self.tl(vals[0].1)?;
                         let rtl = self.tl(ret)?;
-                        if vtl.size == 16 && rtl.size == 16 {
+                        if vtl.l.size == 16 && rtl.l.size == 16 {
                             if let (d, Some(m)) = self.ptr_parts(vals[0].0, vals[0].1)? {
                                 return Ok(Some(self.fat_v(d, m)));
                             }
+                        }
+                    }
+                }
+                "len_utf8" => {
+                    if self.cx.path_str(def).starts_with("core::char::")
+                        && matches!(self.cx.tkind(vals[0].1), tk::CHAR | tk::UINT)
+                    {
+                        let vtl = self.tl(vals[0].1)?;
+                        let rtl = self.tl(ret)?;
+                        if vtl.l.size == 4 && vtl.sc == Some(TY_I32) && rtl.l.size == 8 && rtl.sc == Some(TY_I64) {
+                            let c = self.sc(vals[0].0, TY_I32)?;
+                            let k1 = self.konst(TY_I32, 0x80);
+                            let k2 = self.konst(TY_I32, 0x800);
+                            let k3 = self.konst(TY_I32, 0x10000);
+                            let g1 = self.b.cmp_new(OP_ICMP_ULE, TY_I32, k1, c);
+                            let g2 = self.b.cmp_new(OP_ICMP_ULE, TY_I32, k2, c);
+                            let g3 = self.b.cmp_new(OP_ICMP_ULE, TY_I32, k3, c);
+                            let s12 = self.tmp(TY_I8);
+                            self.b.bin(OP_ADD, TY_I8, s12, g1, g2);
+                            let s123 = self.tmp(TY_I8);
+                            self.b.bin(OP_ADD, TY_I8, s123, s12, g3);
+                            let one = self.konst(TY_I8, 1);
+                            let total = self.tmp(TY_I8);
+                            self.b.bin(OP_ADD, TY_I8, total, s123, one);
+                            return Ok(Some(V::Sc(self.zext64(total, TY_I8), TY_I64)));
                         }
                     }
                 }
@@ -907,7 +955,18 @@ impl Fx<'_, '_, '_> {
                 }
                 "from" => {
                     let path = self.cx.path_str(def);
-                    if (path.starts_with("core::convert::num::") || path.starts_with("core::char::convert::"))
+                    if path.starts_with("core::ptr::non_null::") {
+                        let vtl = self.tl(vals[0].1)?;
+                        let rtl = self.tl(ret)?;
+                        if vtl.l.size == 8 && rtl.l.size == 8 && vtl.sc == Some(TY_PTR) && rtl.sc == Some(TY_PTR) {
+                            let s = self.sc(vals[0].0, TY_PTR)?;
+                            return Ok(Some(V::Sc(s, TY_PTR)));
+                        } else if vtl.l.size == 16 && rtl.l.size == 16 && self.cx.is_fat(vals[0].1) {
+                            if let (d, Some(m)) = self.ptr_parts(vals[0].0, vals[0].1)? {
+                                return Ok(Some(self.fat_v(d, m)));
+                            }
+                        }
+                    } else if (path.starts_with("core::convert::num::") || path.starts_with("core::char::convert::"))
                         && matches!(self.cx.tkind(vals[0].1), tk::INT | tk::UINT | tk::BOOL | tk::CHAR)
                         && matches!(self.cx.tkind(ret), tk::INT | tk::UINT)
                     {
@@ -1058,85 +1117,84 @@ impl Fx<'_, '_, '_> {
                         }
                     }
                 }
+                "get" | "get_mut" => {
+                    let path = self.cx.path_str(def);
+                    if path.starts_with("core::slice::index::") {
+                        if let Some(v) = self.slice_get_checked_fast(vals[1], vals[0], ret)? {
+                            return Ok(Some(v));
+                        }
+                    } else if path.starts_with("core::slice::") {
+                        if let Some(v) = self.slice_get_checked_fast(vals[0], vals[1], ret)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
                 "get_unchecked" | "get_unchecked_mut" => {
-                    if self.cx.path_str(def).starts_with("core::slice::index::") {
-                        if let Some(sl_ty) = self.cx.pointee(vals[1].1) {
-                            if self.cx.tkind(sl_ty) == tk::SLICE {
-                                let v1tl = self.tl(vals[1].1)?;
-                                if v1tl.size == 16 {
-                                    let elem = self.cx.ent(sl_ty)[1];
+                    let path = self.cx.path_str(def);
+                    if path.starts_with("core::slice::index::") {
+                        if let Some(v) = self.slice_get_unchecked_fast(vals[1], vals[0], ret)? {
+                            return Ok(Some(v));
+                        }
+                    } else if path.starts_with("core::slice::") {
+                        if let Some(v) = self.slice_get_unchecked_fast(vals[0], vals[1], ret)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
+                "replace" => {
+                    let path = self.cx.path_str(def);
+                    if (path == "core::mem::replace" || path == "core::ptr::replace")
+                        && vals[1].1 == ret
+                        && !self.cx.needs_drop(ret)
+                    {
+                        let v0tl = self.tl(vals[0].1)?;
+                        let rtl = self.tl(ret)?;
+                        if v0tl.l.size == 8 && v0tl.sc == Some(TY_PTR) {
+                            if rtl.l.size == 0 {
+                                return Ok(Some(V::Zst));
+                            }
+                            if let Some(rty) = rtl.sc {
+                                if rty != TY_I128 {
+                                    let p = self.sc(vals[0].0, TY_PTR)?;
+                                    let new_v = self.sc(vals[1].0, rty)?;
+                                    let pl = Pl { b: Base::Ptr(p), off: 0, meta: None };
+                                    let old = self.ld(pl, rty);
+                                    self.st(pl, rty, new_v);
+                                    return Ok(Some(V::Sc(old, rty)));
+                                }
+                            } else if rtl.l.size <= 32 {
+                                let p = self.sc(vals[0].0, TY_PTR)?;
+                                let pl = Pl { b: Base::Ptr(p), off: 0, meta: None };
+                                let old_obj = self.obj(rtl.size, rtl.align);
+                                self.copy(old_obj, pl, rtl.size);
+                                self.store_v(pl, vals[1].0, &rtl);
+                                return Ok(Some(V::Mem(old_obj)));
+                            }
+                        }
+                    }
+                }
+                "swap" => {
+                    if vals[0].1 == vals[1].1 && self.cx.path_str(def) == "core::mem::swap" {
+                        let v0tl = self.tl(vals[0].1)?;
+                        let rtl = self.tl(ret)?;
+                        if rtl.l.size == 0 && v0tl.l.size == 8 && v0tl.sc == Some(TY_PTR) {
+                            if let Some(elem) = self.cx.pointee(vals[0].1) {
+                                if !self.cx.needs_drop(elem) {
                                     let etl = self.tl(elem)?;
-                                    let v0tl = self.tl(vals[0].1)?;
-                                    let rtl = self.tl(ret)?;
-                                    if self.cx.tkind(vals[0].1) == tk::UINT
-                                        && v0tl.size == 8
-                                        && v0tl.sc == Some(TY_I64)
-                                        && rtl.size == 8
-                                        && rtl.sc == Some(TY_PTR)
-                                    {
-                                        let (base, _) = self.ptr_parts(vals[1].0, vals[1].1)?;
-                                        if etl.size == 0 {
-                                            return Ok(Some(V::Sc(base, TY_PTR)));
-                                        }
-                                        let idx = self.sc(vals[0].0, TY_I64)?;
-                                        return Ok(Some(V::Sc(self.scaled_ptr(base, idx, etl.size), TY_PTR)));
+                                    if etl.l.size == 0 {
+                                        return Ok(Some(V::Zst));
                                     }
-                                    if self.cx.tkind(vals[0].1) == tk::ADT
-                                        && rtl.size == 16
-                                        && self.cx.pointee(ret) == Some(sl_ty)
-                                    {
-                                        let adt_def = self.cx.ent(vals[0].1)[1];
-                                        let adt_path = self.cx.path_str(adt_def);
-                                        if adt_path == "core::ops::range::Range" && v0tl.size == 16 {
-                                            let lid = self.cx.ent(vals[0].1)[2];
-                                            let idx_ty = {
-                                                let aargs = self.cx.list(lid);
-                                                (aargs.len() == 1).then(|| aargs[0])
-                                            };
-                                            let idx_ok = idx_ty.is_some_and(|t| {
-                                                self.cx.tkind(t) == tk::UINT && self.tl(t).is_ok_and(|tl| tl.size == 8)
-                                            });
-                                            if idx_ok {
-                                                if let FieldsShape::Arbitrary { offsets, .. } = &v0tl.l.fields {
-                                                    if offsets.len() == 2 {
-                                                        let (o0, o1) = (offsets[0] as u32, offsets[1] as u32);
-                                                        let rp = self.v_place(vals[0].0, &v0tl);
-                                                        let start = self.ld(Pl { b: rp.b, off: rp.off + o0, meta: None }, TY_I64);
-                                                        let end = self.ld(Pl { b: rp.b, off: rp.off + o1, meta: None }, TY_I64);
-                                                        let (base, _) = self.ptr_parts(vals[1].0, vals[1].1)?;
-                                                        let new_len = self.tmp(TY_I64);
-                                                        self.b.bin(OP_SUB, TY_I64, new_len, end, start);
-                                                        let new_ptr = if etl.size == 0 {
-                                                            base
-                                                        } else {
-                                                            self.scaled_ptr(base, start, etl.size)
-                                                        };
-                                                        return Ok(Some(self.fat_v(new_ptr, new_len)));
-                                                    }
-                                                }
-                                            }
-                                        } else if adt_path == "core::ops::range::RangeTo"
-                                            && v0tl.size == 8
-                                            && v0tl.sc == Some(TY_I64)
-                                        {
-                                            let end = self.sc(vals[0].0, TY_I64)?;
-                                            let (base, _) = self.ptr_parts(vals[1].0, vals[1].1)?;
-                                            return Ok(Some(self.fat_v(base, end)));
-                                        } else if adt_path == "core::ops::range::RangeFrom"
-                                            && v0tl.size == 8
-                                            && v0tl.sc == Some(TY_I64)
-                                        {
-                                            let start = self.sc(vals[0].0, TY_I64)?;
-                                            if let (base, Some(len)) = self.ptr_parts(vals[1].0, vals[1].1)? {
-                                                let new_len = self.tmp(TY_I64);
-                                                self.b.bin(OP_SUB, TY_I64, new_len, len, start);
-                                                let new_ptr = if etl.size == 0 {
-                                                    base
-                                                } else {
-                                                    self.scaled_ptr(base, start, etl.size)
-                                                };
-                                                return Ok(Some(self.fat_v(new_ptr, new_len)));
-                                            }
+                                    if let Some(ety) = etl.sc {
+                                        if ety != TY_I128 {
+                                            let pa = self.sc(vals[0].0, TY_PTR)?;
+                                            let pb = self.sc(vals[1].0, TY_PTR)?;
+                                            let pla = Pl { b: Base::Ptr(pa), off: 0, meta: None };
+                                            let plb = Pl { b: Base::Ptr(pb), off: 0, meta: None };
+                                            let va = self.ld(pla, ety);
+                                            let vb = self.ld(plb, ety);
+                                            self.st(pla, ety, vb);
+                                            self.st(plb, ety, va);
+                                            return Ok(Some(V::Zst));
                                         }
                                     }
                                 }
@@ -1144,7 +1202,263 @@ impl Fx<'_, '_, '_> {
                         }
                     }
                 }
+                "write" => {
+                    if self.cx.path_str(def) == "core::ptr::write" && !self.cx.needs_drop(vals[1].1) {
+                        let v0tl = self.tl(vals[0].1)?;
+                        let v1tl = self.tl(vals[1].1)?;
+                        let rtl = self.tl(ret)?;
+                        if rtl.l.size == 0 && v0tl.l.size == 8 && v0tl.sc == Some(TY_PTR) {
+                            if v1tl.l.size == 0 {
+                                return Ok(Some(V::Zst));
+                            }
+                            if let Some(vty) = v1tl.sc {
+                                if vty != TY_I128 {
+                                    let p = self.sc(vals[0].0, TY_PTR)?;
+                                    let val = self.sc(vals[1].0, vty)?;
+                                    self.st(Pl { b: Base::Ptr(p), off: 0, meta: None }, vty, val);
+                                    return Ok(Some(V::Zst));
+                                }
+                            } else if v1tl.l.size <= 16 {
+                                let p = self.sc(vals[0].0, TY_PTR)?;
+                                self.store_v(Pl { b: Base::Ptr(p), off: 0, meta: None }, vals[1].0, &v1tl);
+                                return Ok(Some(V::Zst));
+                            }
+                        }
+                    }
+                }
+                "from_raw_parts" | "from_raw_parts_mut" | "slice_from_raw_parts" | "slice_from_raw_parts_mut" => {
+                    let path = self.cx.path_str(def);
+                    if (path.starts_with("core::slice::raw::") || path.starts_with("core::ptr::"))
+                        && self.cx.pointee(ret).is_some_and(|p| self.cx.tkind(p) == tk::SLICE)
+                    {
+                        let v0tl = self.tl(vals[0].1)?;
+                        let v1tl = self.tl(vals[1].1)?;
+                        let rtl = self.tl(ret)?;
+                        if v0tl.l.size == 8
+                            && v0tl.sc == Some(TY_PTR)
+                            && v1tl.l.size == 8
+                            && v1tl.sc == Some(TY_I64)
+                            && rtl.l.size == 16
+                        {
+                            let p = self.sc(vals[0].0, TY_PTR)?;
+                            let l = self.sc(vals[1].0, TY_I64)?;
+                            return Ok(Some(self.fat_v(p, l)));
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn vec_len_fast(&mut self, v: V, ty: u32) -> R<Option<Slot>> {
+        let Some(vec_ty) = self.cx.pointee(ty) else { return Ok(None) };
+        if self.cx.tkind(vec_ty) != tk::ADT {
+            return Ok(None);
+        }
+        let vec_def = self.cx.ent(vec_ty)[1];
+        if self.cx.path_str(vec_def) != "alloc::vec::Vec" {
+            return Ok(None);
+        }
+        let vtl = self.tl(ty)?;
+        if vtl.l.size != 8 || vtl.sc != Some(TY_PTR) {
+            return Ok(None);
+        }
+        let ftys = self.field_tys(vec_ty, 0)?;
+        if ftys.len() != 2 || self.cx.tkind(ftys[1]) != tk::UINT || self.tl(ftys[1])?.l.size != 8 {
+            return Ok(None);
+        }
+        let vec_tl = self.tl(vec_ty)?;
+        let off = self.field_off(&vec_tl, 0, 1)?;
+        let p = self.sc(v, TY_PTR)?;
+        Ok(Some(self.ld(Pl { b: Base::Ptr(p), off, meta: None }, TY_I64)))
+    }
+
+    fn slice_get_checked_fast(&mut self, slice: (V, u32), index: (V, u32), ret: u32) -> R<Option<V>> {
+        let Some(sl_ty) = self.cx.pointee(slice.1) else { return Ok(None) };
+        if self.cx.tkind(sl_ty) != tk::SLICE {
+            return Ok(None);
+        }
+        let sl_ptr_tl = self.tl(slice.1)?;
+        if sl_ptr_tl.l.size != 16 {
+            return Ok(None);
+        }
+        let elem = self.cx.ent(sl_ty)[1];
+        let etl = self.tl(elem)?;
+        if etl.l.size > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let idx_tl = self.tl(index.1)?;
+        let rtl = self.tl(ret)?;
+        let is_zero_niche_opt = matches!(
+            &rtl.l.variants,
+            Variants::Multiple {
+                tag_encoding: TagEncoding::Niche { untagged_variant: 1, niche_variants: (0, 0), niche_start: 0 },
+                variants,
+                ..
+            } if variants.len() == 2 && variants[1].field_offsets.first() == Some(&0)
+        );
+        if !is_zero_niche_opt {
+            return Ok(None);
+        }
+        if self.cx.tkind(index.1) == tk::UINT
+            && idx_tl.l.size == 8
+            && idx_tl.sc == Some(TY_I64)
+            && rtl.l.size == 8
+            && rtl.sc == Some(TY_PTR)
+        {
+            if let (base, Some(len)) = self.ptr_parts(slice.0, slice.1)? {
+                let idx = self.sc(index.0, TY_I64)?;
+                let in_bounds = self.b.cmp_new(OP_ICMP_ULT, TY_I64, idx, len);
+                let elem_ptr = if etl.l.size == 0 { base } else { self.scaled_ptr(base, idx, etl.l.size as u32) };
+                let in64 = self.zext64(in_bounds, TY_I8);
+                let mask = self.tmp(TY_I64);
+                self.b.op(OP_NEG, TY_I64, 0, mask, in64, 0);
+                let out = self.tmp(TY_PTR);
+                self.b.bin(OP_AND, TY_I64, out, elem_ptr, mask);
+                return Ok(Some(V::Sc(out, TY_PTR)));
+            }
+            return Ok(None);
+        }
+        if self.cx.tkind(index.1) == tk::ADT
+            && rtl.l.size == 16
+            && matches!(&rtl.l.fields, FieldsShape::Arbitrary { offsets, .. } if offsets.first() == Some(&0))
+        {
+            let adt_def = self.cx.ent(index.1)[1];
+            let adt_path = self.cx.path_str(adt_def);
+            if adt_path == "core::ops::range::Range" && idx_tl.l.size == 16 {
+                let lid = self.cx.ent(index.1)[2];
+                let idx_ty = {
+                    let aargs = self.cx.list(lid);
+                    (aargs.len() == 1).then(|| aargs[0])
+                };
+                let idx_ok =
+                    idx_ty.is_some_and(|t| self.cx.tkind(t) == tk::UINT && self.tl(t).is_ok_and(|tl| tl.l.size == 8));
+                if idx_ok {
+                    if let FieldsShape::Arbitrary { offsets, .. } = &idx_tl.l.fields {
+                        if offsets.len() == 2 {
+                            let (o0, o1) = (offsets[0] as u32, offsets[1] as u32);
+                            if let (base, Some(len)) = self.ptr_parts(slice.0, slice.1)? {
+                                let rp = self.v_place(index.0, &idx_tl);
+                                let start = self.ld(Pl { b: rp.b, off: rp.off + o0, meta: None }, TY_I64);
+                                let end = self.ld(Pl { b: rp.b, off: rp.off + o1, meta: None }, TY_I64);
+                                let ok1 = self.b.cmp_new(OP_ICMP_ULE, TY_I64, start, end);
+                                let ok2 = self.b.cmp_new(OP_ICMP_ULE, TY_I64, end, len);
+                                let in_bounds = self.tmp(TY_I8);
+                                self.b.bin(OP_AND, TY_I8, in_bounds, ok1, ok2);
+                                let in64 = self.zext64(in_bounds, TY_I8);
+                                let mask = self.tmp(TY_I64);
+                                self.b.op(OP_NEG, TY_I64, 0, mask, in64, 0);
+                                let new_ptr =
+                                    if etl.l.size == 0 { base } else { self.scaled_ptr(base, start, etl.l.size as u32) };
+                                let out_ptr = self.tmp(TY_PTR);
+                                self.b.bin(OP_AND, TY_I64, out_ptr, new_ptr, mask);
+                                let new_len = self.tmp(TY_I64);
+                                self.b.bin(OP_SUB, TY_I64, new_len, end, start);
+                                return Ok(Some(self.fat_v(out_ptr, new_len)));
+                            }
+                        }
+                    }
+                }
+            } else if adt_path == "core::ops::range::RangeTo" && idx_tl.l.size == 8 && idx_tl.sc == Some(TY_I64) {
+                if let (base, Some(len)) = self.ptr_parts(slice.0, slice.1)? {
+                    let end = self.sc(index.0, TY_I64)?;
+                    let in_bounds = self.b.cmp_new(OP_ICMP_ULE, TY_I64, end, len);
+                    let in64 = self.zext64(in_bounds, TY_I8);
+                    let mask = self.tmp(TY_I64);
+                    self.b.op(OP_NEG, TY_I64, 0, mask, in64, 0);
+                    let out_ptr = self.tmp(TY_PTR);
+                    self.b.bin(OP_AND, TY_I64, out_ptr, base, mask);
+                    return Ok(Some(self.fat_v(out_ptr, end)));
+                }
+            } else if adt_path == "core::ops::range::RangeFrom" && idx_tl.l.size == 8 && idx_tl.sc == Some(TY_I64) {
+                if let (base, Some(len)) = self.ptr_parts(slice.0, slice.1)? {
+                    let start = self.sc(index.0, TY_I64)?;
+                    let in_bounds = self.b.cmp_new(OP_ICMP_ULE, TY_I64, start, len);
+                    let in64 = self.zext64(in_bounds, TY_I8);
+                    let mask = self.tmp(TY_I64);
+                    self.b.op(OP_NEG, TY_I64, 0, mask, in64, 0);
+                    let new_ptr = if etl.l.size == 0 { base } else { self.scaled_ptr(base, start, etl.l.size as u32) };
+                    let out_ptr = self.tmp(TY_PTR);
+                    self.b.bin(OP_AND, TY_I64, out_ptr, new_ptr, mask);
+                    let new_len = self.tmp(TY_I64);
+                    self.b.bin(OP_SUB, TY_I64, new_len, len, start);
+                    return Ok(Some(self.fat_v(out_ptr, new_len)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn slice_get_unchecked_fast(&mut self, slice: (V, u32), index: (V, u32), ret: u32) -> R<Option<V>> {
+        let Some(sl_ty) = self.cx.pointee(slice.1) else { return Ok(None) };
+        if self.cx.tkind(sl_ty) != tk::SLICE {
+            return Ok(None);
+        }
+        let sl_ptr_tl = self.tl(slice.1)?;
+        if sl_ptr_tl.l.size != 16 {
+            return Ok(None);
+        }
+        let elem = self.cx.ent(sl_ty)[1];
+        let etl = self.tl(elem)?;
+        if etl.l.size > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let idx_tl = self.tl(index.1)?;
+        let rtl = self.tl(ret)?;
+        if self.cx.tkind(index.1) == tk::UINT
+            && idx_tl.l.size == 8
+            && idx_tl.sc == Some(TY_I64)
+            && rtl.l.size == 8
+            && rtl.sc == Some(TY_PTR)
+        {
+            let (base, _) = self.ptr_parts(slice.0, slice.1)?;
+            if etl.l.size == 0 {
+                return Ok(Some(V::Sc(base, TY_PTR)));
+            }
+            let idx = self.sc(index.0, TY_I64)?;
+            return Ok(Some(V::Sc(self.scaled_ptr(base, idx, etl.l.size as u32), TY_PTR)));
+        }
+        if self.cx.tkind(index.1) == tk::ADT && rtl.l.size == 16 && self.cx.pointee(ret) == Some(sl_ty) {
+            let adt_def = self.cx.ent(index.1)[1];
+            let adt_path = self.cx.path_str(adt_def);
+            if adt_path == "core::ops::range::Range" && idx_tl.l.size == 16 {
+                let lid = self.cx.ent(index.1)[2];
+                let idx_ty = {
+                    let aargs = self.cx.list(lid);
+                    (aargs.len() == 1).then(|| aargs[0])
+                };
+                let idx_ok =
+                    idx_ty.is_some_and(|t| self.cx.tkind(t) == tk::UINT && self.tl(t).is_ok_and(|tl| tl.l.size == 8));
+                if idx_ok {
+                    if let FieldsShape::Arbitrary { offsets, .. } = &idx_tl.l.fields {
+                        if offsets.len() == 2 {
+                            let (o0, o1) = (offsets[0] as u32, offsets[1] as u32);
+                            let rp = self.v_place(index.0, &idx_tl);
+                            let start = self.ld(Pl { b: rp.b, off: rp.off + o0, meta: None }, TY_I64);
+                            let end = self.ld(Pl { b: rp.b, off: rp.off + o1, meta: None }, TY_I64);
+                            let (base, _) = self.ptr_parts(slice.0, slice.1)?;
+                            let new_len = self.tmp(TY_I64);
+                            self.b.bin(OP_SUB, TY_I64, new_len, end, start);
+                            let new_ptr =
+                                if etl.l.size == 0 { base } else { self.scaled_ptr(base, start, etl.l.size as u32) };
+                            return Ok(Some(self.fat_v(new_ptr, new_len)));
+                        }
+                    }
+                }
+            } else if adt_path == "core::ops::range::RangeTo" && idx_tl.l.size == 8 && idx_tl.sc == Some(TY_I64) {
+                let end = self.sc(index.0, TY_I64)?;
+                let (base, _) = self.ptr_parts(slice.0, slice.1)?;
+                return Ok(Some(self.fat_v(base, end)));
+            } else if adt_path == "core::ops::range::RangeFrom" && idx_tl.l.size == 8 && idx_tl.sc == Some(TY_I64) {
+                let start = self.sc(index.0, TY_I64)?;
+                if let (base, Some(len)) = self.ptr_parts(slice.0, slice.1)? {
+                    let new_len = self.tmp(TY_I64);
+                    self.b.bin(OP_SUB, TY_I64, new_len, len, start);
+                    let new_ptr = if etl.l.size == 0 { base } else { self.scaled_ptr(base, start, etl.l.size as u32) };
+                    return Ok(Some(self.fat_v(new_ptr, new_len)));
+                }
             }
         }
         Ok(None)

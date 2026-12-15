@@ -837,6 +837,28 @@ mod tests {
         let frame = fw.as_slice();
         assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize, frame.len() - 4);
 
+        // 7. `W::put_punct_raw` & `W::put_group_raw` encode bit-identically to sequential field writes.
+        let mut w_raw = wire::W::with_capacity(64);
+        let mut w_ref = wire::W::with_capacity(64);
+        w_raw.put_punct_raw(b'+', true, 0x0102_0304);
+        w_ref.u8(1);
+        w_ref.u8(b'+');
+        w_ref.bool(true);
+        w_ref.u32(0x0102_0304);
+        assert_eq!(w_raw.as_slice(), w_ref.as_slice());
+
+        w_raw.clear();
+        w_ref.clear();
+        w_raw.put_group_raw(PAREN, 7, 11, 13, 17);
+        w_ref.u8(0);
+        w_ref.u8(PAREN);
+        w_ref.u8(0);
+        w_ref.u32(7);
+        w_ref.u32(11);
+        w_ref.u32(13);
+        w_ref.u32(17);
+        assert_eq!(w_raw.as_slice(), w_ref.as_slice());
+
         tokens::reset_text();
     }
 }

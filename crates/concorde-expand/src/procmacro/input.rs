@@ -223,42 +223,7 @@ impl Expander {
     /// whitespace, a comment or the end, `Joint` before punctuation, `JointHidden` before anything else.
     #[inline]
     pub(crate) fn spacing_after(&self, lo: u32, hi: u32) -> u8 {
-        const SLASH: u8 = 3;
-        const LUT: [u8; 256] = {
-            let mut t = [spacing::JOINT_HIDDEN; 256];
-            t[b' ' as usize] = spacing::ALONE;
-            t[b'\t' as usize] = spacing::ALONE;
-            t[b'\n' as usize] = spacing::ALONE;
-            t[b'\x0C' as usize] = spacing::ALONE;
-            t[b'\r' as usize] = spacing::ALONE;
-            let punct = b"~!@#$%^&*-=+|;:,.<>?";
-            let mut i = 0;
-            while i < punct.len() {
-                t[punct[i] as usize] = spacing::JOINT;
-                i += 1;
-            }
-            t[b'/' as usize] = SLASH;
-            t
-        };
-        if lo >= hi {
-            return spacing::ALONE;
-        }
-        let rest: &[u8] = if hi >= EXT_BASE {
-            self.src.ext.get((hi - EXT_BASE) as usize..).unwrap_or(&[])
-        } else {
-            self.src.base.get(hi as usize..).unwrap_or(&[])
-        };
-        let Some(&c) = rest.first() else {
-            return spacing::ALONE;
-        };
-        let cls = LUT[c as usize];
-        if cls != SLASH {
-            cls
-        } else if matches!(rest.get(1), Some(b'/') | Some(b'*')) {
-            spacing::ALONE
-        } else {
-            spacing::JOINT
-        }
+        spacing_after_src(&self.src, lo, hi)
     }
 
     /// The tokens of `node` as pieces. `deep` (a derive's input, configured as rustc's `cfg_eval` does): dead subtrees
@@ -332,6 +297,48 @@ impl Expander {
             pieces.push(Piece::Run(at, hi));
         }
         pieces
+    }
+}
+
+/// The spacing of a token whose text is `lo..hi` in `src`, from the text after it: `Alone` before whitespace, a
+/// comment or the end, `Joint` before punctuation, `JointHidden` before anything else.
+#[inline]
+pub(super) fn spacing_after_src(src: &Source, lo: u32, hi: u32) -> u8 {
+    const SLASH: u8 = 3;
+    const LUT: [u8; 256] = {
+        let mut t = [spacing::JOINT_HIDDEN; 256];
+        t[b' ' as usize] = spacing::ALONE;
+        t[b'\t' as usize] = spacing::ALONE;
+        t[b'\n' as usize] = spacing::ALONE;
+        t[b'\x0C' as usize] = spacing::ALONE;
+        t[b'\r' as usize] = spacing::ALONE;
+        let punct = b"~!@#$%^&*-=+|;:,.<>?";
+        let mut i = 0;
+        while i < punct.len() {
+            t[punct[i] as usize] = spacing::JOINT;
+            i += 1;
+        }
+        t[b'/' as usize] = SLASH;
+        t
+    };
+    if lo >= hi {
+        return spacing::ALONE;
+    }
+    let rest: &[u8] = if hi >= EXT_BASE {
+        src.ext.get((hi - EXT_BASE) as usize..).unwrap_or(&[])
+    } else {
+        src.base.get(hi as usize..).unwrap_or(&[])
+    };
+    let Some(&c) = rest.first() else {
+        return spacing::ALONE;
+    };
+    let cls = LUT[c as usize];
+    if cls != SLASH {
+        cls
+    } else if matches!(rest.get(1), Some(b'/') | Some(b'*')) {
+        spacing::ALONE
+    } else {
+        spacing::JOINT
     }
 }
 

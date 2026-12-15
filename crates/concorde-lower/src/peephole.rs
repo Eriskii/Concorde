@@ -635,6 +635,8 @@ fn is_pure_scalar_def(op: &Op) -> bool {
             op.code,
             OP_CONST
                 | OP_COPY
+                | OP_GLOBALADDR
+                | OP_FUNCADDR
                 | OP_TRUNC
                 | OP_ZEXT
                 | OP_SEXT
@@ -3919,5 +3921,23 @@ mod tests {
             assert_eq!(jmp.a, 16);
             assert_eq!(jmp.b, 0);
         }
+    }
+
+    #[test]
+    fn dce_eliminates_dead_globaladdr_and_funcaddr_and_preserves_live() {
+        let mut sc = Scratch::default();
+        let mut ops = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0),    // 0
+            op(OP_GLOBALADDR, TY_PTR, 16, 0x10, 0), // 1: dead Location::caller()
+            op(OP_FUNCADDR, TY_PTR, 24, 3, 0),      // 2: dead fn ptr
+            op(OP_GLOBALADDR, TY_PTR, 32, 0x20, 0), // 3: live global
+            op(OP_RETI, TY_I64, 0, 32, 0),          // 4
+        ];
+        let mut blocks = vec![];
+        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
+        assert_eq!(n, 3, "dead GLOBALADDR and FUNCADDR must be DCE'd: {:?}", &ops[..n]);
+        assert_eq!(ops[1].code, OP_GLOBALADDR);
+        assert_eq!(ops[1].a, 0x20);
+        assert_eq!(ops[2].code, OP_RETI);
     }
 }

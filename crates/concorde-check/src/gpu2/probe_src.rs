@@ -32,6 +32,12 @@ pub fn body_traits(f: &Facts, w: &World, def: u32) -> (Vec<u32>, Vec<u32>) {
         if let Some(ts) = f.body_traits.get(&o) {
             scope.extend(ts.iter().copied().filter(|t| !scope.contains(t)).collect::<Vec<_>>());
         }
+        if w.kind(o) == dk::IMPL {
+            let tr = w.trait_of_impl(o);
+            if tr != NONE && !scope.contains(&tr) {
+                scope.push(tr);
+            }
+        }
         o = w.parent(o);
     }
     let mut i = 0;

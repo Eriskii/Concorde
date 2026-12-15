@@ -71,16 +71,33 @@ impl Expander {
         let Some(pm) = self.pm.as_ref() else { return Default::default() };
         // The items waiting for an attribute proc macro (`attrs.rs`; a `macro_rules!` attribute's are expanded at the
         // start of every round) and the statements and expressions waiting for one.
-        let items = self.attr_pending.iter().copied().filter(|&i| {
-            self.dead[i as usize] == 0
-                && !self.exp_of.contains_key(&i)
-                && matches!(self.attr_macro_of(i as usize), Some((_, crate::driver::attrs::Custom::Pm(_), _)))
-        });
-        let targets =
-            pm.body_targets.iter().copied().filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i));
+        let mut out = concorde_cpu::FxSet::default();
+        if !self.attr_pending.is_empty() {
+            let mut memo = crate::driver::scope::ResolveCtxMemo::default();
+            for &i in &self.attr_pending {
+                if self.dead[i as usize] == 0
+                    && !self.exp_of.contains_key(&i)
+                    && matches!(
+                        self.attr_macro_of_with(i as usize, Some(&mut memo)),
+                        Some((_, crate::driver::attrs::Custom::Pm(_), _))
+                    )
+                {
+                    out.insert(i);
+                }
+            }
+        }
+        for &i in &pm.body_targets {
+            if self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i) {
+                out.insert(i);
+            }
+        }
         // The roots of the held crates (`pm_hold_crates`): everything in them is below one.
-        let roots = self.crates.iter().skip(pm.held_from as usize).map(|c| c.root).filter(|&r| r != NO_NODE);
-        items.chain(targets).chain(roots).collect()
+        for c in self.crates.iter().skip(pm.held_from as usize) {
+            if c.root != NO_NODE {
+                out.insert(c.root);
+            }
+        }
+        out
     }
 
     /// Whether `node` is one of `held` or inside one.
@@ -243,16 +260,30 @@ impl Expander {
     }
 
     /// The path of an attribute's content `lo..hi` (`a::b` before its arguments): `(segments, global, end)`.
-    pub(crate) fn pm_attr_path(&self, lo: usize, hi: usize) -> (Vec<(u32, u32)>, bool, usize) {
+    pub(crate) fn pm_attr_path(&self, lo: usize, hi: usize) -> (crate::driver::chain::CallSegs, bool, usize) {
+        use crate::driver::chain::CallSegs;
         let t = &self.toks;
-        let mut segs = vec![];
+        let mut stack = [(0u32, 0u32); 4];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<(u32, u32)>> = None;
         let mut i = lo;
         let global = i + 1 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32;
         if global {
             i += 2;
         }
         while i < hi && t.kind[i] == kind::IDENT {
-            segs.push((t.aux[i], i as u32));
+            let seg = (t.aux[i], i as u32);
+            if let Some(v) = heap.as_mut() {
+                v.push(seg);
+            } else if len < stack.len() {
+                stack[len] = seg;
+                len += 1;
+            } else {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&stack);
+                v.push(seg);
+                heap = Some(v);
+            }
             i += 1;
             if i + 2 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.kind[i + 1] == kind::PUNCT {
                 i += 2;
@@ -260,6 +291,10 @@ impl Expander {
                 break;
             }
         }
+        let segs = match heap {
+            Some(v) => CallSegs::Heap(v),
+            None => CallSegs::Inline(stack, len as u8),
+        };
         (segs, global, i)
     }
 

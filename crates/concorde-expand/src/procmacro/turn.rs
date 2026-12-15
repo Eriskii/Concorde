@@ -183,21 +183,39 @@ impl Expander {
                 p.units.push(u);
             }
         }
-        let mut results: Vec<Option<Result<PmOut, String>>> = if p.jobs.is_empty() {
-            vec![]
+        let lex_threads = self.pool.threads();
+        let (raw_results, mut builtins) = if p.jobs.is_empty() {
+            let b = (!builtin_gens.is_empty()).then(|| lex_batched_builtins(builtin_gens, lex_threads));
+            (vec![], b)
+        } else if !builtin_gens.is_empty() {
+            // Overlap CPU builtin-derive lexing with proc-macro host execution over the bridge pipes.
+            std::thread::scope(|sc| {
+                let lex_h = sc.spawn(move || lex_batched_builtins(builtin_gens, lex_threads));
+                let host = self.pm.as_ref().expect("proc macros set up").host.clone();
+                self.pm.as_mut().unwrap().invocations += p.jobs.len();
+                let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cx = super::services::Services { ex: self, node: NO_NODE };
+                let res = h.expand_many(&p.jobs, &mut cx);
+                let b = lex_h.join().expect("builtin derive lex thread panicked");
+                (res, Some(b))
+            })
         } else {
             let host = self.pm.as_ref().expect("proc macros set up").host.clone();
             self.pm.as_mut().unwrap().invocations += p.jobs.len();
             let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
             let mut cx = super::services::Services { ex: self, node: NO_NODE };
-            h.expand_many(&p.jobs, &mut cx).into_iter().map(Some).collect()
+            (h.expand_many(&p.jobs, &mut cx), None)
         };
+        if let Some(b) = builtins.as_mut() {
+            b.bi_clone = self.bi_clone_macro();
+        }
+        let mut results: Vec<Option<Result<PmOut, String>>> = raw_results.into_iter().map(Some).collect();
         if results.len() != p.jobs.len() {
             results = (0..p.jobs.len()).map(|_| Some(Err("proc-macro host: outputs missing".into()))).collect();
         }
-        let builtins = (!builtin_gens.is_empty()).then(|| self.build_batched_builtins(builtin_gens));
+        let (pre_syms, pre_ranges) = self.pre_resolve_pm_syms(&results);
         let Prep { jobs, decls, units } = p;
-        let mut done = Done { jobs, decls, results, builtins };
+        let mut done = Done { jobs, decls, results, builtins, pre_syms, pre_ranges };
         for u in units {
             self.pm_apply(u, &mut done, outs, st);
         }
@@ -354,60 +372,68 @@ impl Expander {
         Unit::Derive { item, steps, eager, builtin }
     }
 
-    /// Lexes all non-empty builtin derive texts of a `pm_turn` in one single `CpuLexer::lex_blocking` call.
-    fn build_batched_builtins(&mut self, builtin_gens: Vec<Result<Option<Gen>, String>>) -> BatchedBuiltins {
-        let _span = concorde_cpu::trace::span("pm_turn: lex batched builtin derives");
-        let total: usize =
-            builtin_gens.iter().filter_map(|r| r.as_ref().ok().and_then(|o| o.as_ref())).map(|g| g.text.len()).sum();
-        let mut bytes = Vec::with_capacity(total);
-        let mut fs = vec![0u32];
-        let mut entries: Vec<Option<Result<Option<(Option<usize>, Vec<u32>)>, String>>> =
-            Vec::with_capacity(builtin_gens.len());
-        for gen_res in builtin_gens {
-            match gen_res {
-                Ok(Some(Gen { text, bodies })) => {
-                    if text.is_empty() {
-                        entries.push(Some(Ok(Some((None, bodies)))));
-                    } else {
-                        let lex_idx = fs.len() - 1;
-                        bytes.extend_from_slice(text.as_bytes());
-                        fs.push(bytes.len() as u32);
-                        entries.push(Some(Ok(Some((Some(lex_idx), bodies)))));
-                    }
-                }
-                Ok(None) => entries.push(Some(Ok(None))),
-                Err(e) => entries.push(Some(Err(e))),
+    /// Resolves already-known identifiers, lifetimes, and literal suffixes across all `PmOut` streams in parallel
+    /// (read-only `syms.peek`) into one flat table so `pm_append_with_syms` skips serial hash probes on ~99% of tokens
+    /// while preserving exact serial interning order for genuinely new symbols.
+    fn pre_resolve_pm_syms(
+        &mut self,
+        results: &[Option<Result<PmOut, String>>],
+    ) -> (Vec<u32>, Vec<(usize, usize)>) {
+        let mut total = 0usize;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(results.len());
+        for r in results {
+            let len = r
+                .as_ref()
+                .and_then(|o| o.as_ref().ok())
+                .and_then(|p| p.tokens.as_ref().ok())
+                .map_or(0, Vec::len);
+            ranges.push((total, total + len));
+            total += len;
+        }
+        if total < 4096 {
+            return (Vec::new(), Vec::new());
+        }
+        let _span = concorde_cpu::trace::span("pm_turn: pre-resolve output symbols (parallel)");
+        self.syms.prepare(&self.src);
+        const CHUNK: usize = 2048;
+        let mut chunks: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(total.div_ceil(CHUNK) + results.len());
+        for (j, &(lo, hi)) in ranges.iter().enumerate() {
+            let len = hi - lo;
+            let mut off = 0usize;
+            while off < len {
+                let end = (off + CHUNK).min(len);
+                chunks.push((j, off, end, lo + off));
+                off = end;
             }
         }
-        let (lexed, sym_map, lex_crate_sym, lex_body_sym) = if bytes.is_empty() {
-            (Ok(None), vec![], None, None)
-        } else {
-            match self.lexer_for(bytes.len()).lex_blocking(&bytes, &fs) {
-                Ok(out) => {
-                    let n_syms = out.symbol_count();
-                    let first_dyn = FIRST_DYNAMIC as usize;
-                    let mut sym_map = vec![NO_NODE; n_syms];
-                    for (i, slot) in sym_map.iter_mut().enumerate().take(first_dyn.min(n_syms)) {
-                        *slot = i as u32;
-                    }
-                    let (slo, shi) = (out.sym_lo(), out.sym_hi());
-                    let mut lex_crate_sym = None;
-                    let mut lex_body_sym = None;
-                    for a in first_dyn..n_syms {
-                        let s = &bytes[slo[a] as usize..shi[a] as usize];
-                        if s == b"__concorde_crate" {
-                            lex_crate_sym = Some(a as u32);
-                        } else if s == b"__concorde_body" {
-                            lex_body_sym = Some(a as u32);
-                        }
-                    }
-                    (Ok(Some(out)), sym_map, lex_crate_sym, lex_body_sym)
-                }
-                Err(e) => (Err(e), vec![], None, None),
+        let mut buf: Vec<u32> = Vec::with_capacity(total);
+        let dst = concorde_cpu::RawSlice::new(buf.as_mut_ptr(), total);
+        let this: &Expander = &*self;
+        this.par_each(chunks.len(), total / 64, |ci| {
+            let (j, off, end, base) = chunks[ci];
+            let toks = results[j]
+                .as_ref()
+                .and_then(|o| o.as_ref().ok())
+                .and_then(|p| p.tokens.as_ref().ok())
+                .expect("chunk belongs to Ok tokens");
+            // SAFETY: chunks partition `0..total` into disjoint slices of `buf`'s reserved capacity.
+            let out = unsafe { dst.slice_mut(base, base + (end - off)) };
+            for (slot, t) in out.iter_mut().zip(&toks[off..end]) {
+                *slot = match t.tag {
+                    tag::IDENT if t.text != "$crate" => this.syms.peek(&this.src, t.text.as_bytes()).unwrap_or(NO_SYM),
+                    tag::LIFETIME => this.syms.peek(&this.src, t.text.as_bytes()).unwrap_or(NO_SYM),
+                    tag::LIT => t
+                        .suffix
+                        .as_deref()
+                        .and_then(|s| this.syms.peek(&this.src, s.as_bytes()))
+                        .unwrap_or(NO_SYM),
+                    _ => NO_SYM,
+                };
             }
-        };
-        let bi_clone = self.bi_clone_macro();
-        BatchedBuiltins { bytes, fs, lexed, sym_map, lex_crate_sym, lex_body_sym, bi_clone, entries }
+        });
+        // SAFETY: every index in `0..total` was written by exactly one chunk above.
+        unsafe { buf.set_len(total) };
+        (buf, ranges)
     }
 
     /// Appends one pre-lexed builtin derive from `BatchedBuiltins` in exact `derives_on_cpu` order.
@@ -569,7 +595,7 @@ impl Expander {
         }
     }
 
-    /// A step's output appended (`pm_received`, `pm_append`): its token range.
+    /// A step's output appended (`pm_received`, `pm_append_with_syms`): its token range.
     fn pm_output(&mut self, s: Step, done: &mut Done) -> Result<(usize, usize), String> {
         let j = match s {
             Step::Job(j) => j,
@@ -578,8 +604,75 @@ impl Expander {
         let out = done.results[j].take().unwrap_or_else(|| Err("proc-macro host: an output taken twice".into()));
         let node = done.jobs[j].node;
         let toks = self.pm_received(node, &done.decls[j], out)?;
-        self.pm_append(&toks, self.crate_of(node))
+        let pre = done.pre_ranges.get(j).map(|&(lo, hi)| &done.pre_syms[lo..hi]);
+        self.pm_append_with_syms(&toks, pre, self.crate_of(node))
     }
+}
+
+/// Lexes all non-empty builtin derive texts of a `pm_turn` in one single `CpuLexer::lex_blocking` call (independent
+/// of `&Expander`, so it overlaps with `PmHost::expand_many`).
+fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads: usize) -> BatchedBuiltins {
+    let _span = concorde_cpu::trace::span("pm_turn: lex batched builtin derives");
+    let total: usize =
+        builtin_gens.iter().filter_map(|r| r.as_ref().ok().and_then(|o| o.as_ref())).map(|g| g.text.len()).sum();
+    let mut bytes = Vec::with_capacity(total);
+    let mut fs = vec![0u32];
+    let mut entries: Vec<Option<Result<Option<(Option<usize>, Vec<u32>)>, String>>> =
+        Vec::with_capacity(builtin_gens.len());
+    for gen_res in builtin_gens {
+        match gen_res {
+            Ok(Some(Gen { text, bodies })) => {
+                if text.is_empty() {
+                    entries.push(Some(Ok(Some((None, bodies)))));
+                } else {
+                    let lex_idx = fs.len() - 1;
+                    bytes.extend_from_slice(text.as_bytes());
+                    fs.push(bytes.len() as u32);
+                    entries.push(Some(Ok(Some((Some(lex_idx), bodies)))));
+                }
+            }
+            Ok(None) => entries.push(Some(Ok(None))),
+            Err(e) => entries.push(Some(Err(e))),
+        }
+    }
+    let (lexed, sym_map, lex_crate_sym, lex_body_sym) = if bytes.is_empty() {
+        (Ok(None), vec![], None, None)
+    } else {
+        let lex_res = if bytes.len() < 16_384 || threads <= 1 {
+            concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs)
+        } else {
+            static PM_BUILTIN_LEXER: std::sync::OnceLock<concorde_lex::cpu::CpuLexer> = std::sync::OnceLock::new();
+            let lexer = PM_BUILTIN_LEXER.get_or_init(|| {
+                let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(4).clamp(2, 4);
+                concorde_lex::cpu::CpuLexer::new(n)
+            });
+            lexer.lex_blocking(&bytes, &fs)
+        };
+        match lex_res {
+            Ok(out) => {
+                let n_syms = out.symbol_count();
+                let first_dyn = FIRST_DYNAMIC as usize;
+                let mut sym_map = vec![NO_NODE; n_syms];
+                for (i, slot) in sym_map.iter_mut().enumerate().take(first_dyn.min(n_syms)) {
+                    *slot = i as u32;
+                }
+                let (slo, shi) = (out.sym_lo(), out.sym_hi());
+                let mut lex_crate_sym = None;
+                let mut lex_body_sym = None;
+                for a in first_dyn..n_syms {
+                    let s = &bytes[slo[a] as usize..shi[a] as usize];
+                    if s == b"__concorde_crate" {
+                        lex_crate_sym = Some(a as u32);
+                    } else if s == b"__concorde_body" {
+                        lex_body_sym = Some(a as u32);
+                    }
+                }
+                (Ok(Some(out)), sym_map, lex_crate_sym, lex_body_sym)
+            }
+            Err(e) => (Err(e), vec![], None, None),
+        }
+    };
+    BatchedBuiltins { bytes, fs, lexed, sym_map, lex_crate_sym, lex_body_sym, bi_clone: NO_NODE, entries }
 }
 
 /// What the host made of the turn's jobs, taken as the expansions are made.
@@ -588,4 +681,6 @@ struct Done {
     decls: Vec<PmDecl>,
     results: Vec<Option<Result<PmOut, String>>>,
     builtins: Option<BatchedBuiltins>,
+    pre_syms: Vec<u32>,
+    pre_ranges: Vec<(usize, usize)>,
 }

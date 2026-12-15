@@ -184,23 +184,15 @@ impl Server<'_> {
 
     /// A group as a client tree: its stream by a new handle.
     fn put_group(&mut self, w: &mut W, delim: u8, stream: Ts, open: Sp, close: Sp) {
-        w.u8(0);
-        w.u8(delim);
-        w.u8(0);
         let h = self.ts(stream);
-        w.u32(h);
-        let (o, c, e) = (self.span(open), self.span(close), self.span(open.to(close)));
-        w.u32(o);
-        w.u32(c);
-        w.u32(e);
+        let o = self.span(open);
+        let (c, e) = if open == close { (o, o) } else { (self.span(close), self.span(open.to(close))) };
+        w.put_group_raw(delim, h, o, c, e);
     }
 
     fn put_punct(&mut self, w: &mut W, ch: u8, joint: bool, span: Sp) {
-        w.u8(1);
-        w.u8(ch);
-        w.bool(joint);
         let h = self.span(span);
-        w.u32(h);
+        w.put_punct_raw(ch, joint, h);
     }
 
     fn put_ident(&mut self, w: &mut W, sym: &str, raw: bool, span: Sp) {

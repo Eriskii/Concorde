@@ -243,10 +243,14 @@ impl Server<'_> {
             14 => {
                 let h = r.u32();
                 let ts = self.take(h)?;
-                let n = client_count(&ts);
-                w.reserve(8 + n.saturating_mul(20));
-                w.usize(n);
-                self.put_client_trees(w, &ts);
+                if ts.is_empty() {
+                    w.usize(0);
+                } else {
+                    let n = client_count(&ts);
+                    w.reserve(8 + n.saturating_mul(20));
+                    w.usize(n);
+                    self.put_client_trees(w, &ts);
+                }
                 recycle_ts(ts);
             }
             // span_debug

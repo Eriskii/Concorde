@@ -10,7 +10,7 @@
 pub(crate) mod attrs;
 mod body;
 mod calls;
-mod chain;
+pub(crate) mod chain;
 mod defer;
 mod defs;
 mod dfs;

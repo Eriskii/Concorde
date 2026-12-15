@@ -13,7 +13,7 @@
 use super::host::Host;
 use crate::libs::Graph;
 use crate::pipeline::Cfg;
-use concorde_cpu::FxMap;
+use concorde_cpu::{FxMap, FxSet};
 use concorde_expand::procmacro::{NO_FILE, PmDecl, PmHost, PmJob, PmOut, PmServices, PmSpan, PmTok, changes_state};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,12 @@ pub struct CrateEnvs {
 }
 
 impl CrateEnvs {
-    fn build_entry(root: &Path, raw_env: &[(String, String)], extra: &[(String, String)]) -> CrateEntry {
+    fn build_entry(
+        root: &Path,
+        raw_env: &[(String, String)],
+        extra: &[(String, String)],
+        canon_cache: &mut FxMap<PathBuf, PathBuf>,
+    ) -> CrateEntry {
         let mut env: Vec<(String, String)> =
             raw_env.iter().filter(|(k, _)| is_crate_env_key(k)).cloned().collect();
         for (k, v) in extra {
@@ -75,22 +80,34 @@ impl CrateEnvs {
                 Some(found)
             });
         let raw_dir = manifest_dir.unwrap_or_else(|| root.parent().unwrap_or(root).to_path_buf());
-        let dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+        let dir = if let Some(cached) = canon_cache.get(&raw_dir) {
+            cached.clone()
+        } else {
+            let c = std::fs::canonicalize(&raw_dir).unwrap_or_else(|_| raw_dir.clone());
+            canon_cache.insert(raw_dir, c.clone());
+            c
+        };
         CrateEntry { dir, env }
     }
 
     /// Builds the per-crate environment table for the user crate (`user_root`) and every library in `graph`.
     pub fn from_graph(cfg: &Cfg, user_root: &Path, graph: &Graph) -> CrateEnvs {
+        let mut canon_cache: FxMap<PathBuf, PathBuf> =
+            FxMap::with_capacity_and_hasher(graph.libs.len() + 1, Default::default());
         let user_env: Vec<(String, String)> = std::env::vars().collect();
-        let user_entry = Self::build_entry(user_root, &user_env, &cfg.env_set);
+        let user_entry = Self::build_entry(user_root, &user_env, &cfg.env_set, &mut canon_cache);
         let user_dir = user_entry.dir.clone();
-        let mut entries = vec![user_entry];
+        let mut seen_dirs: FxSet<PathBuf> =
+            FxSet::with_capacity_and_hasher(graph.libs.len() + 1, Default::default());
+        seen_dirs.insert(user_dir.clone());
+        let mut entries = Vec::with_capacity(graph.libs.len() + 1);
+        entries.push(user_entry);
         for m in &graph.libs {
             if !cfg.pm_host && super::is_pm(m) {
                 continue;
             }
-            let e = Self::build_entry(&m.root, &m.env, &[]);
-            if !entries.iter().any(|x| x.dir == e.dir) {
+            let e = Self::build_entry(&m.root, &m.env, &[], &mut canon_cache);
+            if seen_dirs.insert(e.dir.clone()) {
                 entries.push(e);
             }
         }

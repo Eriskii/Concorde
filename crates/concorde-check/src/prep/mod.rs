@@ -257,13 +257,13 @@ impl Tables {
 
     /// `add_body_records` with the block `use`s of the records made already (`block_uses_beside`, which needs neither
     /// the tables nor the solver world: a caller makes them while the tables are built).
-    pub fn add_block_uses(&mut self, dump: &Dump<'_>, sworld: &SWorld, mut uses: BlockUses) {
+    pub fn add_block_uses(&mut self, dump: &Dump<'_>, _sworld: &SWorld, mut uses: BlockUses) {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
         let ix = self.ix.take().expect("prepare_world_tables_beside made the scope index");
         ix.resolve_block_uses(&mut uses, dump);
         let globbed: Vec<(u32, u32)> = uses.globs.iter().map(|&(o, _, c)| (dump.defs[o as usize].module, c)).collect();
         let exported = ix.exported(&globbed);
-        (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
+        (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, &uses, &exported);
     }
 }
 
@@ -341,7 +341,6 @@ fn tables<
     let globbed = |u: &facts_build::BlockUses, d: &Dump<'_>| {
         u.globs.iter().map(|&(o, _, c)| (d.defs[o as usize].module, c)).collect::<Vec<(u32, u32)>>()
     };
-    let cell = early.as_ref().map(|e| e.0);
     let (facts, own, fm, made, ix_later) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
@@ -509,11 +508,6 @@ fn tables<
                 (f, o, fm, Some(made))
             }
         };
-        let sworld = match (&own, cell) {
-            (Some((s, _)), _) => s,
-            (None, Some(c)) => &c.get().expect("the tables put the solver world").0,
-            (None, None) => unreachable!("the solver world is kept or put"),
-        };
         let _sp = span("prepare_world tail: join scopes, body_traits");
         let (scopes, ix, uses, exported) = scopes.join().unwrap();
         if records_later {
@@ -521,7 +515,7 @@ fn tables<
             return (facts, own, fm, made, Some(ix));
         }
         let (uses, exported) = uses.zip(exported).expect("the block uses of the world's records");
-        (facts.body_traits, facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
+        (facts.body_traits, facts.block_traits) = body_traits(dump, &uses, &exported);
         facts.scope_traits = scopes;
         (facts, own, fm, made, None)
     });
@@ -579,13 +573,14 @@ impl<'a> WorldRefs<'a> {
 #[allow(clippy::type_complexity)]
 fn body_traits(
     dump: &Dump<'_>,
-    w: &SWorld,
     uses: &facts_build::BlockUses,
     exported: &concorde_ty::solve_cpu::tcx::FxMap<(u32, u32), Vec<u32>>,
 ) -> (concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>>) {
     use std::collections::hash_map::Entry;
-    // Pre-size for the trait impls (1.25x headroom keeps load <= ~70% and avoids ~12-15 rehashes on Bevy).
-    let out_cap = w.impls.len().saturating_add(w.impls.len() >> 2);
+    // Trait impls are read directly via `World::trait_of_impl` (flat `Vec<u32>` built by `SWorld::build`), so
+    // `Facts::body_traits` only holds the sparse set of body-local traits and block-use imports (~tens/hundreds
+    // instead of ~100k impls).
+    let out_cap = uses.traits.len() + uses.globs.len() + 64;
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> =
         concorde_ty::solve_cpu::tcx::FxMap::with_capacity_and_hasher(out_cap, Default::default());
     let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> =
@@ -672,9 +667,6 @@ fn body_traits(
                 push(&mut out, d.id, t);
             }
         }
-    }
-    for im in w.impls.iter().filter(|im| im.trait_def != NONE && im.def != NONE) {
-        push(&mut out, im.def, im.trait_def);
     }
     (out, blocks)
 }

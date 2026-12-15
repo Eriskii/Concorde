@@ -24,14 +24,18 @@ kernel void cg_measure(
     uint w;
     if (op.code == OP_CONST) {
         w = op_words(blob, op);
-        uint mov_d = fill_d_mov(blob, op);
-        bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
-            || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
-        if (mov_d != 0u) {
-            w += 1u;
-        }
-        if (skip_st) {
+        if (const_direct_reg(op) != 0u) {
             w -= 1u;
+        } else {
+            uint mov_d = fill_d_mov(blob, op);
+            bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+                || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
+            if (mov_d != 0u) {
+                w += 1u;
+            }
+            if (skip_st) {
+                w -= 1u;
+            }
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
         w = op_words(blob, op);

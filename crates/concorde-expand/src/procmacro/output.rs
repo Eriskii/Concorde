@@ -178,7 +178,7 @@ impl Expander {
         let Expander { toks: out_toks, src, syms, pm, crates, .. } = self;
         let start = out_toks.len();
         out_toks.reserve(add);
-        src.ext.reserve(toks.len().saturating_mul(4));
+        src.ext.reserve(toks.len().saturating_mul(6));
         // SAFETY: `add` elements were reserved past `start` on every column; `out_toks` is not resized until `set_len`.
         let (kp, fp, lp, hp, ap, cp) = unsafe {
             (

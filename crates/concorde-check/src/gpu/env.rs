@@ -638,4 +638,171 @@ mod tests {
         assert_eq!(ss2.stats.root_hits, 1);
         assert_eq!(ss2.stats.goals, 0);
     }
+
+    #[test]
+    fn try_from_fn_env_clauses_match_solver_new_bit_for_bit() {
+        use concorde_ty::solve_cpu::goal::Clause;
+
+        let mut ents = vec![[0u32; 4]];
+        for k_ in [tk::BOOL, tk::CHAR, tk::STR, tk::NEVER] {
+            ents.push([k_, 0, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::INT, i, 0, 0]);
+        }
+        for i in 0..6 {
+            ents.push([tk::UINT, i, 0, 0]);
+        }
+        for i in 0..4 {
+            ents.push([tk::FLOAT, i, 0, 0]);
+        }
+        ents.push([tk::ERROR, 0, 0, tf::HAS_ERROR]);
+        ents.push([tk::TUPLE, 1, 0, 0]);
+        let pool = vec![0u32];
+        let mut base = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
+
+        // Defs:
+        // 0: mod
+        // 1: trait FnOnce<Args> { type Output; }
+        // 2: assoc_ty FnOnce::Output
+        // 3: trait FnMut<Args>: FnOnce<Args>
+        // 4: trait FromResidual<R>
+        // 5: trait Try: FromResidual<<Self as Try>::Residual> { type Output; type Residual; }
+        // 6: assoc_ty Try::Output
+        // 7: assoc_ty Try::Residual
+        // 8: fn try_from_fn<T, N, R, F> where F: FnMut<(usize,)>, <F as FnOnce<(usize,)>>::Output = R,
+        //                                     R: Try, <R as Try>::Output = T
+        let p_self = base.mk(tk::PARAM, 0, 0);
+        let p_args = base.mk(tk::PARAM, 1, 1);
+        let p_t = base.mk(tk::PARAM, 0, 10);
+        let p_r = base.mk(tk::PARAM, 2, 12);
+        let p_f = base.mk(tk::PARAM, 3, 13);
+        let usize_ty = ty::UINT0 + 5;
+        let tup_usize_args = base.intern_list(&[usize_ty]);
+        let tup_usize = base.mk(tk::TUPLE, tup_usize_args, 0);
+
+        let fnmut_super_args = base.intern_list(&[p_self, p_args]);
+        let self_try_args = base.intern_list(&[p_self]);
+        let self_res = base.mk(tk::ALIAS_PROJ, 7, self_try_args);
+        let try_super_args = base.intern_list(&[p_self, self_res]);
+
+        let f_fn_args = base.intern_list(&[p_f, tup_usize]);
+        let f_out_proj = base.mk(tk::ALIAS_PROJ, 2, f_fn_args);
+        let r_try_args = base.intern_list(&[p_r]);
+        let r_out_proj = base.mk(tk::ALIAS_PROJ, 6, r_try_args);
+        let r_res_proj = base.mk(tk::ALIAS_PROJ, 7, r_try_args);
+        base.freeze();
+
+        let n_defs = 9usize;
+        let mut pred_first = vec![0u32; n_defs];
+        let mut pred_count = vec![0u32; n_defs];
+        pred_first[3] = 0;
+        pred_count[3] = 1;
+        pred_first[5] = 1;
+        pred_count[5] = 1;
+        pred_first[8] = 2;
+        pred_count[8] = 4;
+        let w = World {
+            defs: vec![
+                DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: 0 },
+                DefInfo { kind: dk::ASSOC_TY, parent: 1, name: 2, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 3, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 4, node: 0 },
+                DefInfo { kind: dk::TRAIT, parent: 0, name: 5, node: 0 },
+                DefInfo { kind: dk::ASSOC_TY, parent: 5, name: 6, node: 0 },
+                DefInfo { kind: dk::ASSOC_TY, parent: 5, name: 7, node: 0 },
+                DefInfo { kind: dk::FN, parent: 0, name: 8, node: 0 },
+            ],
+            gen_total: vec![0, 2, 2, 2, 2, 1, 1, 1, 4],
+            gen_own: vec![0, 2, 0, 2, 2, 1, 0, 0, 4],
+            lang: vec![0; n_defs],
+            dflags: vec![0; n_defs],
+            ty_of: vec![0; n_defs],
+            pred_first,
+            pred_count,
+            preds: vec![
+                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: fnmut_super_args, b: 1 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: try_super_args, b: 4 },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: f_fn_args, b: 3 },
+                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: f_out_proj, b: p_r },
+                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: r_try_args, b: 5 },
+                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: r_out_proj, b: p_t },
+            ],
+            impl_trait: vec![NONE; n_defs],
+            tseg: vec![[0, NONE, 0]; n_defs],
+            lang_def: LangDefs([NONE; LANG.len()]),
+            ..Default::default()
+        };
+
+        let (dst, beside_tab) = build_beside(&w, &base, &[8], 2);
+        let mut sync_tcx = base.clone();
+        let sync_tab = build(&w, &mut sync_tcx, &[8], 2);
+        assert_eq!(sync_tcx.n_ents(), dst.n_ents());
+        assert_eq!(sync_tcx.pool_len(), dst.pool_len());
+        assert_eq!(sync_tab.envs, beside_tab.envs);
+
+        let mut s_new = Solver::new(&w, base.clone());
+        let direct_clauses = s_new.env_clauses(8);
+        let env_idx = *beside_tab.env_of.get(&8).expect("try_from_fn env") as usize;
+        let table_clauses = &beside_tab.envs[env_idx];
+        assert_eq!(table_clauses.len(), direct_clauses.len());
+
+        fn same_ty(ta: &Tcx, a: u32, tb: &Tcx, b: u32) -> bool {
+            let ea = ta.ent(a);
+            let eb = tb.ent(b);
+            if ea[0] != eb[0] {
+                return false;
+            }
+            match ea[0] {
+                tk::TUPLE => ea[2] == eb[2] && same_list(ta, ea[1], tb, eb[1]),
+                tk::ADT | tk::ALIAS_PROJ | tk::FN_DEF | tk::CLOSURE => {
+                    ea[1] == eb[1] && same_list(ta, ea[2], tb, eb[2])
+                }
+                tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
+                    ea[2] == eb[2] && same_ty(ta, ea[1], tb, eb[1])
+                }
+                _ => ea[1] == eb[1] && ea[2] == eb[2],
+            }
+        }
+        fn same_list(ta: &Tcx, a: u32, tb: &Tcx, b: u32) -> bool {
+            let la = ta.list(a);
+            let lb = tb.list(b);
+            la.len() == lb.len() && la.iter().zip(lb).all(|(&x, &y)| same_ty(ta, x, tb, y))
+        }
+        for (&tc, &dc) in table_clauses.iter().zip(&direct_clauses) {
+            match (tc, dc) {
+                (Clause::Trait { trait_def: ta, args: aa }, Clause::Trait { trait_def: tb, args: ab }) => {
+                    assert_eq!(ta, tb);
+                    assert!(same_list(&dst, aa, &s_new.tcx, ab));
+                }
+                (Clause::Proj { item: ia, args: aa, term: xa }, Clause::Proj { item: ib, args: ab, term: xb }) => {
+                    assert_eq!(ia, ib);
+                    assert!(same_list(&dst, aa, &s_new.tcx, ab));
+                    assert!(same_ty(&dst, xa, &s_new.tcx, xb));
+                }
+                _ => panic!("clause kind mismatch: {tc:?} vs {dc:?}"),
+            }
+        }
+
+        // Both `Solver::with_envs` and `Solver::new` must normalize `<R as Try>::Output` -> `T`,
+        // `<F as FnOnce<(usize,)>>::Output` -> `R`, and prove `R: Try`, `R: FromResidual<R::Residual>`, and `F: FnOnce`.
+        let mut s_env = Solver::with_envs(&w, dst.clone(), beside_tab.view());
+        let e_tab = s_env.env_of_def(8);
+        let e_new = s_new.env_of_def(8);
+        let sol = s_env.project(6, &[p_r], e_tab);
+        assert_eq!(s_env.term(&sol), p_t);
+        let sol = s_new.project(6, &[p_r], e_new);
+        assert_eq!(s_new.term(&sol), p_t);
+        let sol = s_env.project(2, &[p_f, tup_usize], e_tab);
+        assert_eq!(s_env.term(&sol), p_r);
+        let sol = s_new.project(2, &[p_f, tup_usize], e_new);
+        assert_eq!(s_new.term(&sol), p_r);
+        assert_eq!(s_env.eval(5, &[p_r], e_tab).ans.status, Status::Ok);
+        assert_eq!(s_new.eval(5, &[p_r], e_new).ans.status, Status::Ok);
+        assert_eq!(s_env.eval(4, &[p_r, r_res_proj], e_tab).ans.status, Status::Ok);
+        assert_eq!(s_new.eval(4, &[p_r, r_res_proj], e_new).ans.status, Status::Ok);
+        assert_eq!(s_env.eval(1, &[p_f, tup_usize], e_tab).ans.status, Status::Ok);
+        assert_eq!(s_new.eval(1, &[p_f, tup_usize], e_new).ans.status, Status::Ok);
+    }
 }

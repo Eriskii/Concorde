@@ -374,25 +374,42 @@ impl Expander {
         self.dead[n] != 0
     }
 
-    /// A copy of what the expander has made (its token and node columns, sources, symbols, hygiene, macro, crate and
-    /// expansion records, `format_args!` records, files), for readers that go on while the expander does: the macro
-    /// host's lowering of a shared world, beside the program's front (concorde-driver `pm/share.rs`). It has no
-    /// proc-macro host (no proc macro has run in a world whose lowering reads it: `site_of` answers the same), no
-    /// module resolver and no lexers; it is not meant to expand anything. About 12 ms for the std graph (235 MB).
+    /// A copy of the read-only tables lowering reads (`toks`, `src`, `syms`, `arena`, `dead`, `hyg`, `macros`,
+    /// `crates`, `formats`, `inline_asms`, `files`), for readers that go on while the expander does: the macro host's
+    /// lowering of a shared world, beside the program's front (concorde-driver `pm/share.rs`). Skips expansion-only
+    /// tables (`prog`, `syms.index`, macro/expansion maps) and clones the large column arrays across 3 scoped threads.
     pub fn reading_copy(&self) -> Expander {
+        let (toks, arena, (src, dead, hyg, syms)) = if self.arena.len() >= (1 << 16) {
+            std::thread::scope(|s| {
+                let h_toks = s.spawn(|| self.toks.clone());
+                let h_arena = s.spawn(|| self.arena.clone());
+                let rest = (self.src.clone(), self.dead.clone(), self.hyg.clone(), self.syms.clone_tables());
+                (
+                    h_toks.join().expect("reading_copy toks panicked"),
+                    h_arena.join().expect("reading_copy arena panicked"),
+                    rest,
+                )
+            })
+        } else {
+            (
+                self.toks.clone(),
+                self.arena.clone(),
+                (self.src.clone(), self.dead.clone(), self.hyg.clone(), self.syms.clone_tables()),
+            )
+        };
         Expander {
-            toks: self.toks.clone(),
-            src: self.src.clone(),
-            syms: self.syms.clone(),
-            arena: self.arena.clone(),
-            dead: self.dead.clone(),
-            hyg: self.hyg.clone(),
-            prog: self.prog.clone(),
+            toks,
+            src,
+            syms,
+            arena,
+            dead,
+            hyg,
+            prog: Program::default(),
             macros: self.macros.clone(),
             crates: self.crates.clone(),
             names: self.names,
-            expansions: self.expansions.clone(),
-            exp_of: self.exp_of.clone(),
+            expansions: vec![],
+            exp_of: Default::default(),
             diags: vec![],
             syntax_errors: vec![],
             stats: vec![],
@@ -402,10 +419,10 @@ impl Expander {
             opts: self.opts,
             pool: self.pool,
             last: LastExpand::default(),
-            deferred: self.deferred.clone(),
-            defer_stack: self.defer_stack.clone(),
-            materialized: self.materialized.clone(),
-            body_root: self.body_root.clone(),
+            deferred: vec![],
+            defer_stack: vec![],
+            materialized: Default::default(),
+            body_root: Default::default(),
             body_pending: vec![],
             files: self.files.clone(),
             user_root: self.user_root.clone(),
@@ -415,23 +432,23 @@ impl Expander {
             resolve_cache: Default::default(),
             root_crate: self.root_crate.clone(),
             crate_by_name: self.crate_by_name.clone(),
-            by_name: self.by_name.clone(),
-            local_defs: self.local_defs.clone(),
-            exports: self.exports.clone(),
+            by_name: Default::default(),
+            local_defs: Default::default(),
+            exports: Default::default(),
             pending: vec![],
             derive_pending: vec![],
             scr: ExpandScratch::default(),
             mod_resolver: None,
             scanned: self.scanned,
-            linked: self.linked.clone(),
-            unlinked: self.unlinked.clone(),
+            linked: vec![],
+            unlinked: vec![],
             n_loaded: self.n_loaded,
-            mod_root: self.mod_root.clone(),
+            mod_root: Default::default(),
             lexer: None,
             lexer1: None,
             pm: None,
-            attr_rule_names: self.attr_rule_names.clone(),
-            derive_rule_names: self.derive_rule_names.clone(),
+            attr_rule_names: Default::default(),
+            derive_rule_names: Default::default(),
             attr_names_scanned: self.attr_names_scanned,
             attr_pending: vec![],
             generic_assert: self.generic_assert.clone(),

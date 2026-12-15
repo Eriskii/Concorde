@@ -113,7 +113,9 @@ pub(super) fn int_tests(c: &mut Ck) {
                     c.check(format!("{name} ty{ty} {a:#x} {imm}"), ty, d, r & m);
                 }
                 if imm <= 0xFFFF {
-                    for (code, name, r) in [(OP_ANDI, "andi", a & k), (OP_ORI, "ori", a | k)] {
+                    for (code, name, r) in
+                        [(OP_ANDI, "andi", a & k), (OP_ORI, "ori", a | k), (OP_XORI, "xori", a ^ k)]
+                    {
                         let sa = c.put(ty, 0, a);
                         let d = c.s(ty, 2);
                         c.b.op(code, ty, 0, d, sa, imm);

@@ -512,7 +512,7 @@ pub struct Stability {
 /// dump beside the solver world (`method_indices`).
 pub fn facts_world(f: &mut Facts, w: &SWorld, methods: MethodIndices) {
     f.gen_total = w.gen_total.clone();
-    f.inherent.reserve(w.impls.len() / 2);
+    f.inherent.reserve(w.impls.len() / 8);
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
@@ -525,11 +525,10 @@ pub fn facts_world(f: &mut Facts, w: &SWorld, methods: MethodIndices) {
 pub type MethodIndices = (FxMap<u32, Vec<(u32, u32)>>, FxMap<(u32, u32), Vec<(u32, u32)>>);
 
 /// The method indices from the dump alone: the rows the solver world's impl records and associated items
-/// (`World::build`) come from, the index's impl records and the associated items of traits and impls by (parent,
-/// namespace and name), the last def of a key winning. So they are made on a thread of their own beside the solver
-/// world.
+/// (`World::build`) come from, the index's impl records and the associated fns of traits and impls by (parent, name),
+/// the last def of a key winning. So they are made on a thread of their own beside the solver world.
 pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
-    use concorde_ty::solve_cpu::world::{NS_TYPE as W_NS_TYPE, NS_VALUE};
+    use std::collections::hash_map::Entry;
     let ix = &d.l.index;
     let n_impls = ix.n_impls.as_slice()[0] as usize;
     let (r0, r1) = (&ix.irec0.as_slice()[..n_impls], &ix.irec1.as_slice()[..n_impls]);
@@ -537,27 +536,26 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     // In shards by parent on threads of their own: a key of the associated items is (parent, name), so each shard's
     // map is the whole map's part for its parents.
     const SHARDS: u32 = 4;
+    let inh_cap = n_impls / (2 * SHARDS as usize) + 16;
     // The shards read the dump's def list and arrays only (`super::Ro`).
     let dr = super::Ro(d);
     let shard = move |s: u32| -> MethodIndices {
         // The whole wrapper moves in (a closure would capture only the field it names).
         let dump = dr;
         let d = dump.0;
-        let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(d.defs.len() / 16, Default::default());
+        let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(d.defs.len() / 32, Default::default());
         for def in &d.defs {
-            if def.parent == NONE || def.parent % SHARDS != s {
+            if def.kind != dk::ASSOC_FN || def.parent == NONE || def.parent % SHARDS != s {
                 continue;
             }
             let pk = d.defs[def.parent as usize].kind;
-            if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && (pk == dk::TRAIT || pk == dk::IMPL)
-            {
-                let ns = if def.kind == dk::ASSOC_TY { W_NS_TYPE } else { NS_VALUE };
-                assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
+            if pk == dk::TRAIT || pk == dk::IMPL {
+                assoc.insert((def.parent, def.name & 0x7FFF_FFFF), def.id);
             }
         }
         let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0])).filter(|i| i.0 % SHARDS == s);
         let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
-        method_indices_of(impls, assoc.into_iter(), |x| d.defs[x as usize].kind, has_self)
+        method_indices_of(impls, assoc.into_iter(), inh_cap, |x| d.defs[x as usize].kind, has_self)
     };
     let parts: Vec<MethodIndices> = std::thread::scope(|sc| {
         let hs: Vec<_> = (1..SHARDS).map(|s| sc.spawn(move || shard(s))).collect();
@@ -571,41 +569,56 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     for (b, i) in parts {
         for (k, v) in b {
-            by_name.entry(k).or_default().extend(v);
+            match by_name.entry(k) {
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                Entry::Occupied(mut e) => e.get_mut().extend(v),
+            }
         }
         for (k, v) in i {
-            inherent.entry(k).or_default().extend(v);
+            match inherent.entry(k) {
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                Entry::Occupied(mut e) => e.get_mut().extend(v),
+            }
         }
     }
     for v in by_name.values_mut() {
-        v.sort_unstable();
+        if v.len() > 1 {
+            v.sort_unstable();
+        }
     }
     for v in inherent.values_mut() {
-        v.sort_unstable();
+        if v.len() > 1 {
+            v.sort_unstable();
+        }
     }
     (by_name, inherent)
 }
 
-/// The method indices from the impl records (def, trait, simplified self type) and the associated items (unsorted; the
+/// The method indices from the impl records (def, trait, simplified self type) and the associated fns (unsorted; the
 /// caller merges shards and sorts once).
 fn method_indices_of(
     impls: impl Iterator<Item = (u32, u32, u32)>,
     assoc: impl Iterator<Item = ((u32, u32), u32)>,
+    inh_cap: usize,
     kind: impl Fn(u32) -> u32,
     has_self: impl Fn(u32) -> bool,
 ) -> MethodIndices {
-    let (mut by_name, mut inherent): MethodIndices = Default::default();
-    let mut inh_simp: FxMap<u32, u32> = FxMap::default();
+    let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap / 2, Default::default());
+    let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
+    let mut inh_simp: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     for (def, trait_def, simp) in impls {
         if trait_def == NONE && simp != u32::MAX && def != NONE {
             inh_simp.insert(def, simp);
         }
     }
-    for ((parent, key), item) in assoc {
-        if kind(item) != dk::ASSOC_FN || !has_self(item) {
+    for ((parent, name), item) in assoc {
+        if !has_self(item) {
             continue;
         }
-        let name = key & 0x7FFF_FFFF;
         if kind(parent) == dk::TRAIT {
             by_name.entry(name).or_default().push((parent, item));
         } else if let Some(&simp) = inh_simp.get(&parent) {
@@ -731,14 +744,15 @@ fn fn_modules_of(defs: &[concorde_resolve::output::Def]) -> FxSet<u32> {
 /// Built before the body records exist; the traits that the glob `use`s of blocks bring (`exported`) are read from it
 /// once they do.
 pub struct ScopeIndex {
-    /// Container -> `(trait_def, vis)` for explicit trait / trait-alias entries.
-    explicit: FxMap<u32, Vec<(u32, u32)>>,
+    /// Container index -> `(trait_def, vis)` for explicit trait / trait-alias entries.
+    explicit: Vec<Vec<(u32, u32)>>,
     /// `(container, name) -> def` for `NS_TYPE` entries naming modules or traits (resolving block-local `use` aliases).
     type_entries: FxMap<(u32, u32), u32>,
-    /// Container -> `(target_cidx, vis)` for glob imports.
-    globs: FxMap<u32, Vec<(u32, u32)>>,
+    /// Container index -> `(target_cidx, vis)` for glob imports.
+    globs: Vec<Vec<(u32, u32)>>,
     prelude: FxMap<u32, u32>,
-    crate_of_module: FxMap<u32, u32>,
+    /// Container index -> owning crate (`NONE` if unknown).
+    crate_of_module: Vec<u32>,
     /// Crate -> root container index.
     crate_root: FxMap<u32, u32>,
     /// Container index -> enclosing module container index (`NONE` for crate roots).
@@ -747,15 +761,21 @@ pub struct ScopeIndex {
 
 impl ScopeIndex {
     pub fn new(r: &Resolved, d: &Dump<'_>) -> ScopeIndex {
-        let mut explicit: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
-        let mut type_entries: FxMap<(u32, u32), u32> = FxMap::default();
+        let n_conts = r.n(slot::CONTS);
+        let mut explicit: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_conts];
+        let mut type_entries: FxMap<(u32, u32), u32> =
+            FxMap::with_capacity_and_hasher(d.defs.len() / 4, Default::default());
         for (c, ns, name, rs, vis) in r.entries() {
             if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
                 let dd = res::payload(rs);
                 // A trait alias brings the traits it names (`Chk::new` puts them in scope).
                 if let Some(def) = d.defs.get(dd as usize) {
                     if matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS) {
-                        explicit.entry(c).or_default().push((dd, vis));
+                        let cu = c as usize;
+                        if cu >= explicit.len() {
+                            explicit.resize_with(cu + 1, Vec::new);
+                        }
+                        explicit[cu].push((dd, vis));
                     }
                     if matches!(def.kind, dk::MOD | dk::TRAIT | dk::TRAIT_ALIAS) {
                         type_entries.insert((c, name), dd);
@@ -763,7 +783,7 @@ impl ScopeIndex {
                 }
             }
         }
-        let mut globs: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
+        let mut globs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_conts];
         let mut prelude: FxMap<u32, u32> = FxMap::default();
         for im in r.imports() {
             if im.flags & imp::GLOB == 0 || im.res[0] == 0 || im.res[0] == ABSENT {
@@ -773,21 +793,27 @@ impl ScopeIndex {
             if im.flags & imp::PRELUDE != 0 {
                 prelude.insert(im.krate, target);
             } else {
-                globs.entry(im.module).or_default().push((target, im.vis));
+                let cu = im.module as usize;
+                if cu >= globs.len() {
+                    globs.resize_with(cu + 1, Vec::new);
+                }
+                globs[cu].push((target, im.vis));
             }
         }
-        let mut crate_of_module: FxMap<u32, u32> =
-            FxMap::with_capacity_and_hasher(d.defs.len() / 16, Default::default());
+        let mut crate_of_module: Vec<u32> = vec![NONE; n_conts];
         let mut crate_root: FxMap<u32, u32> = FxMap::default();
         for x in &d.defs {
             if x.cidx != NONE {
-                crate_of_module.insert(x.cidx, x.krate);
+                let cu = x.cidx as usize;
+                if cu >= crate_of_module.len() {
+                    crate_of_module.resize(cu + 1, NONE);
+                }
+                crate_of_module[cu] = x.krate;
                 if x.parent == NONE {
                     crate_root.insert(x.krate, x.cidx);
                 }
             }
         }
-        let n_conts = r.n(slot::CONTS);
         let cont_parent: Vec<u32> = r.cinfo.as_slice()[..n_conts].iter().map(|x| x[1]).collect();
         ScopeIndex { explicit, type_entries, globs, prelude, crate_of_module, crate_root, cont_parent }
     }
@@ -800,7 +826,7 @@ impl ScopeIndex {
         if let Some(&dd) = self.type_entries.get(&(c, name)) {
             return Some(dd);
         }
-        for &(g, _) in self.globs.get(&c).into_iter().flatten() {
+        for &(g, _) in self.globs.get(c as usize).map_or(&[][..], Vec::as_slice) {
             if let Some(dd) = self.lookup_type(g, name, seen) {
                 return Some(dd);
             }
@@ -930,12 +956,12 @@ impl ScopeIndex {
         if !seen.insert((c, via)) {
             return;
         }
-        for &(dd, vis) in self.explicit.get(&c).into_iter().flatten() {
+        for &(dd, vis) in self.explicit.get(c as usize).map_or(&[][..], Vec::as_slice) {
             if self.accessible(vis, from) && (via == from || self.accessible(vis, via)) {
                 out.push(dd);
             }
         }
-        for &(g, gvis) in self.globs.get(&c).into_iter().flatten() {
+        for &(g, gvis) in self.globs.get(c as usize).map_or(&[][..], Vec::as_slice) {
             if self.accessible(gvis, from) && (via == from || self.accessible(gvis, via)) {
                 self.visible(g, c, from, seen, out);
             }
@@ -970,7 +996,7 @@ impl ScopeIndex {
                 let mut set: Vec<u32> = Vec::with_capacity(64);
                 local_seen.clear();
                 self.visible(m, m, m, &mut local_seen, &mut set);
-                if let Some(&kr) = self.crate_of_module.get(&m) {
+                if let Some(kr) = self.crate_of_module.get(m as usize).copied().filter(|&kr| kr != NONE) {
                     if let Some(p) = crate_pre.get(&kr) {
                         set.extend_from_slice(p);
                     }
@@ -1218,31 +1244,28 @@ mod tests {
     fn scope_index_respects_visibility_across_glob_reexports() {
         // Containers: 0=crate root, 1=render, 2=mesh, 3=light, 4=secret_prelude, 5=mesh::tests
         let cont_parent = vec![NONE, 0, 1, 1, NONE, 2];
-        let mut explicit: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
-        explicit.insert(
-            2,
-            vec![
-                (100, 2),      // private `use RelationshipSourceCollection;`
-                (102, PUBLIC), // `pub trait PubMeshTrait`
-                (103, 1),      // `pub(super) trait SuperMeshTrait`
-                (104, 0),      // `pub(crate) trait CrateMeshTrait`
-            ],
-        );
-        explicit.insert(4, vec![(101, PUBLIC)]); // `pub trait SecretTrait`
+        let mut explicit: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 6];
+        explicit[2] = vec![
+            (100, 2),      // private `use RelationshipSourceCollection;`
+            (102, PUBLIC), // `pub trait PubMeshTrait`
+            (103, 1),      // `pub(super) trait SuperMeshTrait`
+            (104, 0),      // `pub(crate) trait CrateMeshTrait`
+        ];
+        explicit[4] = vec![(101, PUBLIC)]; // `pub trait SecretTrait`
 
-        let mut globs: FxMap<u32, Vec<(u32, u32)>> = FxMap::default();
-        globs.insert(0, vec![(1, PUBLIC)]); // `pub use render::*;`
-        globs.insert(1, vec![(2, PUBLIC)]); // `pub use mesh::*;`
-        globs.insert(2, vec![(4, 2)]); // private `use secret_prelude::*;`
-        globs.insert(3, vec![(0, 3)]); // private `use crate::*;` in `light`
-        globs.insert(5, vec![(2, 5)]); // private `use super::*;` in `mesh::tests`
+        let mut globs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 6];
+        globs[0] = vec![(1, PUBLIC)]; // `pub use render::*;`
+        globs[1] = vec![(2, PUBLIC)]; // `pub use mesh::*;`
+        globs[2] = vec![(4, 2)]; // private `use secret_prelude::*;`
+        globs[3] = vec![(0, 3)]; // private `use crate::*;` in `light`
+        globs[5] = vec![(2, 5)]; // private `use super::*;` in `mesh::tests`
 
         let ix = ScopeIndex {
             explicit,
             type_entries: FxMap::default(),
             globs,
             prelude: FxMap::default(),
-            crate_of_module: FxMap::default(),
+            crate_of_module: vec![NONE; 6],
             crate_root: FxMap::default(),
             cont_parent,
         };

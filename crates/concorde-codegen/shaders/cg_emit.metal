@@ -108,6 +108,7 @@ kernel void cg_emit(
     if (op.code == OP_CONST) {
         uint count; bool neg, wide;
         const_plan(op, count, neg, wide);
+        uint direct_rd = const_direct_reg(op);
         ulong v = const_value(op);
         uint nch = wide ? 4u : 2u;
         uint skip = neg ? 0xFFFFu : 0u;
@@ -116,28 +117,31 @@ kernel void cg_emit(
             uint c = uint((v >> (16u * k)) & 0xFFFFul);
             if (c == skip) continue;
             if (n == 0u) {
-                out[0] = neg ? movw(0x92800000u, 0x12800000u, wide, (~c) & 0xFFFFu, k)
-                             : movw(0xD2800000u, 0x52800000u, wide, c, k);
+                out[0] = (neg ? movw(0x92800000u, 0x12800000u, wide, (~c) & 0xFFFFu, k)
+                              : movw(0xD2800000u, 0x52800000u, wide, c, k)) | direct_rd;
             } else {
-                out[n] = movw(0xF2800000u, 0x72800000u, wide, c, k);
+                out[n] = movw(0xF2800000u, 0x72800000u, wide, c, k) | direct_rd;
             }
             n++;
         }
         if (n == 0u) {
-            out[0] = neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u) : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u);
+            out[0] = (neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u)
+                          : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u)) | direct_rd;
             n = 1u;
         }
-        uint mov_d = fill_d_mov(blob, op);
-        bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
-            || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
-        if (!skip_st) {
-            uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
-            if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
-            out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
-            n++;
-        }
-        if (mov_d != 0u) {
-            out[n] = mov_d;
+        if (direct_rd == 0u) {
+            uint mov_d = fill_d_mov(blob, op);
+            bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+                || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
+            if (!skip_st) {
+                uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
+                if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
+                out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+                n++;
+            }
+            if (mov_d != 0u) {
+                out[n] = mov_d;
+            }
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
         uint n = op.b;

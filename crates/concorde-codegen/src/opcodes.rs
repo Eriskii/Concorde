@@ -61,6 +61,9 @@ numbered! {
     // `OP_ADDOVF_*`/`OP_SUBOVF_*` (`sub = 2` reg-reg or `sub = 3` `#imm12`): `sub = 0` unsigned add (`HS` -> skip `LO`),
     // `sub = 1` unsigned sub (`LO` -> skip `HS`), `sub = 2` signed add/sub (`VS` -> skip `VC`).
     OP_BR_OVF = 117,
+    // Bitwise XOR with 16-bit immediate (`b < 65536`; `1w` direct-reg `eor w/x{rd}, w/x{ra}, #imm` for bitmask `b`,
+    // `0w`/`1w` `mov` for `b == 0`).
+    OP_XORI = 118,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

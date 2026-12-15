@@ -263,7 +263,7 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
             out[2] = i(2, t);
             3
         }
-        OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => {
+        OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => {
             out[0] = o(0, t);
             out[1] = i(1, t);
             2
@@ -652,6 +652,7 @@ fn is_pure_scalar_def(op: &Op) -> bool {
                 | OP_LSHR
                 | OP_ASHR
                 | OP_ADDI..=OP_ASHRI
+                | OP_XORI
                 | OP_ICMP_EQ..=OP_ICMP_SLE
                 | OP_FADD..=OP_FSQRT
                 | OP_FCMP_EQ..=OP_FCMP_GE
@@ -713,7 +714,7 @@ fn gpr_fwd_prod_kind(op: &Op) -> u8 {
             if op.ty == TY_I64 { 4 } else { 0 }
         }
         OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => 1,
-        OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG => match op.ty {
+        OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG => match op.ty {
             TY_I32 => 3,
             TY_I64 => 4,
             _ => 0,
@@ -769,7 +770,7 @@ fn gpr_cons_a_kind(op: &Op) -> u8 {
         },
         OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_PTRIDX => 4,
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDI
-        | OP_SUBI | OP_ANDI | OP_ORI | OP_SHLI | OP_LSHRI | OP_NEG | OP_NOT | OP_ADDOVF_U | OP_SUBOVF_U
+        | OP_SUBI | OP_ANDI | OP_ORI | OP_XORI | OP_SHLI | OP_LSHRI | OP_NEG | OP_NOT | OP_ADDOVF_U | OP_SUBOVF_U
         | OP_MULOVF_U | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT
         | OP_JMP_ULE => int_kind_1_4(op.ty),
         // Signed narrow ops use `ldrsb`/`ldrsh` (`cons == 0`); 32/64-bit use unsigned `ldr w0`/`x0`.
@@ -781,6 +782,26 @@ fn gpr_cons_a_kind(op: &Op) -> u8 {
         },
         OP_JMPNZ | OP_JMPZ => 1,
         _ => 0,
+    }
+}
+
+/// Whether `op` is a `TY_I8`/`TY_I16` bitwise or logical-right-shift op whose inputs (`CA` / `CB`) are already
+/// cached and whose immediate satisfies codegen's `1w` direct-reg rules (`Tables::direct_reg_words`), so Pass F
+/// may stamp `FD | FLAG_REG_ONLY_D` when `reg_only` holds (never when `!reg_only`, since stencil `fill_d_mov == 0`).
+#[inline]
+fn narrow_bitwise_direct_ok(op: &Op) -> bool {
+    if !matches!(op.ty, TY_I8 | TY_I16) || unpack_ca(op.flags) == 0 {
+        return false;
+    }
+    match op.code {
+        OP_AND | OP_OR | OP_XOR => unpack_cb(op.flags) != 0,
+        OP_ANDI | OP_ORI | OP_XORI => {
+            let b = op.b;
+            let max_b = if op.ty == TY_I8 { 256u32 } else { 65536u32 };
+            b < max_b && (b == 0 || (b & (b + 1)) == 0 || (b & (b - 1)) == 0)
+        }
+        OP_LSHRI => op.b < if op.ty == TY_I8 { 8 } else { 16 },
+        _ => false,
     }
 }
 
@@ -1512,7 +1533,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
         }
         let allowed = match op.code {
             OP_CONST | OP_COPY | OP_TRUNC | OP_ZEXT | OP_SEXT | OP_GLOBALADDR | OP_FUNCADDR | OP_LOAD | OP_LOAD_IDX
-            | OP_STORE | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_NEG | OP_NOT
+            | OP_STORE | OP_PTRIDX | OP_ADD..=OP_SREM | OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG | OP_NOT
             | OP_ICMP_EQ..=OP_ICMP_SLE | OP_BR | OP_JMPNZ | OP_JMPZ | OP_JMP_EQ..=OP_JMP_SLE | OP_BR_OVF | OP_RET
             | OP_RETI => true,
             OP_STORE_IDX => store_idx_cons_fd_ok(op),
@@ -1529,7 +1550,9 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
         // 1. Verify zero stack writes: any output slot must be provably elided by `FLAG_REG_ONLY_D` or `can_skip_store`.
         if n > 0 && !acc[0].input {
             let fd = unpack_fd(op.flags);
-            let reg_only_ok = is_scratch_tag(fd) && (op.flags & FLAG_REG_ONLY_D) != 0 && gpr_fill_d_kind(op) != 0;
+            let reg_only_ok = is_scratch_tag(fd)
+                && (op.flags & FLAG_REG_ONLY_D) != 0
+                && (gpr_fill_d_kind(op) != 0 || narrow_bitwise_direct_ok(op));
             let skip_ok = i + 1 < new_len && !is_head[i + 1] && exact_can_skip_store(op, &ops[i + 1]);
             if !reg_only_ok && !skip_ok {
                 return;
@@ -2224,18 +2247,18 @@ pub(crate) fn optimize_ops(
                         *op = Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
                     }
                 }
-                OP_AND if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).filter(|&v| v < 65536) {
-                        *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
-                    } else if let Some(v) = get_const(op.a).filter(|&v| v < 65536) {
-                        *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
-                    }
-                }
-                OP_OR if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).filter(|&v| v < 65536) {
-                        *op = Op { code: OP_ORI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
-                    } else if let Some(v) = get_const(op.a).filter(|&v| v < 65536) {
-                        *op = Op { code: OP_ORI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
+                OP_AND | OP_OR | OP_XOR if op.ty != TY_PTR => {
+                    let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+                    let lim = if op.ty == TY_I8 { 256u64 } else { 65536u64 };
+                    let imm_code = match op.code {
+                        OP_AND => OP_ANDI,
+                        OP_OR => OP_ORI,
+                        _ => OP_XORI,
+                    };
+                    if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v < lim) {
+                        *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                    } else if let Some(v) = get_const(op.a).map(|x| x & mask).filter(|&v| v < lim) {
+                        *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
                     }
                 }
                 OP_SHL | OP_LSHR | OP_ASHR if op.ty != TY_PTR => {
@@ -2566,9 +2589,13 @@ pub(crate) fn optimize_ops(
         if ops[i].code == OP_FRAMEADDR && ops[i].a >= (1 << 24) {
             continue;
         }
-        // Non-`x0` / narrow `OP_PARAM` and `OP_RETVAL` (`sub=1` `x1` or narrow `sub=0`) cannot forward via `r0`;
-        // leave clean for Pass F (`x12..x15`) + `FLAG_REG_ONLY_D`.
-        if matches!(ops[i].code, OP_PARAM | OP_RETVAL) && gpr_fwd_prod_kind(&ops[i]) == 0 {
+        // Non-`x0` / narrow `OP_PARAM`, `OP_RETVAL`, and `TY_I8`/`TY_I16` bitwise/shift ops cannot forward via `r0`;
+        // leave clean for Pass F (`x12..x15`) + `FLAG_REG_ONLY_D` (`1w` direct-reg synthesis).
+        if matches!(
+            ops[i].code,
+            OP_PARAM | OP_RETVAL | OP_AND | OP_OR | OP_XOR | OP_ANDI | OP_ORI | OP_XORI | OP_LSHRI
+        ) && gpr_fwd_prod_kind(&ops[i]) == 0
+        {
             continue;
         }
         let d = ops[i].d;
@@ -2683,7 +2710,13 @@ pub(crate) fn optimize_ops(
         if has_dead_d(ops[i].flags) || unpack_fd(ops[i].flags) != 0 {
             continue;
         }
-        let prod = gpr_fill_d_kind(&ops[i]);
+        let mut prod = gpr_fill_d_kind(&ops[i]);
+        let require_reg_only = if prod == 0 && narrow_bitwise_direct_ok(&ops[i]) {
+            prod = int_kind_1_4(ops[i].ty);
+            true
+        } else {
+            false
+        };
         if prod == 0 {
             continue;
         }
@@ -2741,6 +2774,9 @@ pub(crate) fn optimize_ops(
         // cached register (which we pin until `last_use` so it can never be evicted before its final read!).
         let reg_only = bb_uses == bb_cacheable
             && (redefined_in_bb || (sc.writes[d as usize] == 1 && bb_uses == sc.reads[d as usize]));
+        if require_reg_only && !reg_only {
+            continue;
+        }
         // Pick a free register, else an unpinned dead register, else the unpinned register with the furthest next use.
         let mut chosen: Option<usize> = None;
         for k in 0..4 {
@@ -3939,5 +3975,44 @@ mod tests {
         assert_eq!(ops[1].code, OP_GLOBALADDR);
         assert_eq!(ops[1].a, 0x20);
         assert_eq!(ops[2].code, OP_RETI);
+    }
+
+    #[test]
+    fn narrow_bitwise_and_xori_earn_direct_reg_only_d() {
+        let mut sc = Scratch::default();
+        // 1. `!bool` (`OP_XOR TY_I8, a, #1`) folds to `OP_XORI TY_I8, #1` and earns `CA + FD | FLAG_REG_ONLY_D`
+        //    (1w direct-reg `eor w{rd}, w{ra}, #1`) and promotes to a frameless leaf!
+        let mut ops = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0), // 0
+            op(OP_PARAM, TY_I8, 16, 0, 0),      // 1: bool arg -> w12
+            op(OP_CONST, TY_I8, 24, 1, 0),      // 2: #1 (folded into OP_XORI and DCE'd)
+            op(OP_XOR, TY_I8, 32, 16, 24),      // 3: !arg -> OP_XORI TY_I8, #1 -> w13 (REG_ONLY_D)
+            op(OP_RETI, TY_I8, 0, 32, 0),       // 4: return !arg
+        ];
+        let mut blocks = vec![];
+        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true);
+        assert_eq!(n, 4, "OP_CONST #1 must fold into OP_XORI and DCE: {:?}", &ops[..n]);
+        assert_eq!(ops[2].code, OP_XORI);
+        assert_eq!(ops[2].b, 1);
+        assert_ne!(ca(ops[2].flags), 0, "OP_XORI must consume cached CA");
+        assert_ne!(fd(ops[2].flags), 0, "OP_XORI TY_I8 must allocate FD");
+        assert_ne!(ops[2].flags & FLAG_REG_ONLY_D, 0, "OP_XORI TY_I8 must earn FLAG_REG_ONLY_D");
+        assert_eq!(ops[0].a, 0, "frameless leaf must promote `!bool` to 0-byte frame");
+
+        // 2. `TY_I8` `OP_AND` + `OP_LSHRI` earn `FLAG_REG_ONLY_D` when inputs & outputs are cacheable, and do NOT
+        //    stamp `FD` when `!reg_only` (non-cacheable escape).
+        let mut ops2 = vec![
+            op(OP_PROLOGUE, TY_I64, 0, 128, 0), // 0
+            op(OP_PARAM, TY_I8, 16, 0, 0),      // 1: a -> w12
+            op(OP_PARAM, TY_I8, 24, 1, 0),      // 2: b -> w13
+            op(OP_AND, TY_I8, 32, 16, 24),      // 3: c = a & b -> 1w direct-reg
+            op(OP_LSHRI, TY_I8, 40, 32, 3),     // 4: d = c >> 3 -> 1w direct-reg
+            op(OP_RETI, TY_I8, 0, 40, 0),       // 5
+        ];
+        let n2 = optimize_ops(&mut sc, &mut ops2, &mut blocks, 0, false, true);
+        assert_eq!(n2, 6);
+        assert_ne!(ops2[3].flags & FLAG_REG_ONLY_D, 0, "TY_I8 OP_AND must earn FLAG_REG_ONLY_D");
+        assert_ne!(ops2[4].flags & FLAG_REG_ONLY_D, 0, "TY_I8 OP_LSHRI must earn FLAG_REG_ONLY_D");
+        assert_eq!(ops2[0].a, 0, "frameless leaf must promote narrow bitwise chain");
     }
 }

@@ -326,6 +326,21 @@ impl Hosts {
     }
 }
 
+impl Drop for Hosts {
+    fn drop(&mut self) {
+        if let Some(rx) = self.arriving.take() {
+            while let Ok(r) = rx.try_recv() {
+                if let Ok(h) = r {
+                    self.hosts.push(h);
+                }
+            }
+        }
+        for h in &mut self.hosts {
+            h.kill_now();
+        }
+    }
+}
+
 impl PmHost for Hosts {
     fn expand(
         &mut self,

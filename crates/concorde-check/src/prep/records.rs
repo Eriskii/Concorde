@@ -72,31 +72,88 @@ pub fn add_blocks(b: &mut Body, blocks: &[(u32, u32)], merged_old: &[u32]) {
 }
 
 /// Populates `buf` with the flat nodes of `b` sorted by the expander node each was made from, reusing `buf`'s
-/// allocation across bodies. Non-macro bodies are already flattened in expander-arena order, so the pre-sorted check
-/// avoids `sort_unstable()` on the common path while producing the exact same ordering (since `i` is strictly
-/// increasing, `o >= prev` guarantees `(o, i)` is strictly sorted).
-fn fill_by_old(b: &Body, buf: &mut Vec<(u32, u32)>) {
+/// allocation across bodies. Returns `true` when every `old` key in `buf` is unique (enabling the monotonic cursor
+/// fast path in `apply_with_buf` with bit-identical results to full binary search).
+fn fill_by_old(b: &Body, buf: &mut Vec<(u32, u32)>) -> bool {
     buf.clear();
     let mut sorted = true;
+    let mut unique = true;
     let mut prev = 0u32;
+    let mut has_prev = false;
     for (i, &o) in b.old.iter().enumerate() {
         if o != NONE {
-            if o < prev {
-                sorted = false;
+            if has_prev {
+                if o < prev {
+                    sorted = false;
+                } else if o == prev {
+                    unique = false;
+                }
             }
             prev = o;
+            has_prev = true;
             buf.push((o, i as u32));
         }
     }
     if !sorted {
         buf.sort_unstable();
+        unique = buf.windows(2).all(|w| w[0].0 != w[1].0);
     }
+    unique
 }
 
 /// The flat node of arena node `arena_node` (`by_old`: filled by `fill_by_old`).
+#[inline]
 fn flat_of(by_old: &[(u32, u32)], merged_old: &[u32], arena_node: u32) -> Option<u32> {
     let o = *merged_old.get(arena_node as usize)?;
     by_old.binary_search_by_key(&o, |x| x.0).ok().map(|j| by_old[j].1)
+}
+
+/// Monotonic-cursor variant of `flat_of` for unique-key `by_old` slices (common case: records walk the body in
+/// ascending arena order, hitting within a few entries of `*cur` without a full binary search).
+#[inline]
+fn flat_of_hint(by_old: &[(u32, u32)], merged_old: &[u32], arena_node: u32, cur: &mut usize) -> Option<u32> {
+    let o = *merged_old.get(arena_node as usize)?;
+    let n = by_old.len();
+    let i = *cur;
+    if i < n {
+        let cur_o = by_old[i].0;
+        if cur_o == o {
+            return Some(by_old[i].1);
+        }
+        if cur_o < o {
+            let hi = (i + 8).min(n);
+            for (k, &(ko, v)) in by_old[i + 1..hi].iter().enumerate() {
+                if ko >= o {
+                    *cur = i + 1 + k;
+                    return (ko == o).then_some(v);
+                }
+            }
+            if hi < n {
+                return match by_old[hi..].binary_search_by_key(&o, |x| x.0) {
+                    Ok(j) => {
+                        *cur = hi + j;
+                        Some(by_old[hi + j].1)
+                    }
+                    Err(j) => {
+                        *cur = hi + j;
+                        None
+                    }
+                };
+            }
+            *cur = n;
+            return None;
+        }
+    }
+    match by_old.binary_search_by_key(&o, |x| x.0) {
+        Ok(j) => {
+            *cur = j;
+            Some(by_old[j].1)
+        }
+        Err(j) => {
+            *cur = j;
+            None
+        }
+    }
 }
 
 /// Like `apply`, reusing `buf` across bodies to avoid per-body heap allocation.
@@ -113,7 +170,7 @@ pub(super) fn apply_with_buf(
     }
     let kind = |d: u32| defs.get(d as usize).map_or(0, |x| x.kind);
     let parent = |d: u32| defs.get(d as usize).map_or(NONE, |x| x.parent);
-    fill_by_old(b, buf);
+    let unique = fill_by_old(b, buf);
     let by_old = buf.as_slice();
     let flat = |arena_node: u32| flat_of(by_old, merged_old, arena_node);
     for &(blk, t) in blocks {
@@ -122,9 +179,12 @@ pub(super) fn apply_with_buf(
         }
     }
     let mut unresolved = 0;
+    let mut cur = 0usize;
     for r in recs {
         // Nodes flatten leaves out (items inside the body and their headers, undefined-behavior checks) have none.
-        let Some(n) = flat(r[0]) else { continue };
+        let Some(n) = (if unique { flat_of_hint(by_old, merged_old, r[0], &mut cur) } else { flat(r[0]) }) else {
+            continue;
+        };
         let nu = n as usize;
         let mut rv = r[1];
         let mut rest = r[2] & pf::REST_MASK;
@@ -220,5 +280,23 @@ mod tests {
                 assert_eq!(ix.get(&merged_old[leaf as usize]), Some(&(t as u32)));
             }
         }
+    }
+
+    #[test]
+    fn flat_of_hint_matches_binary_search_for_all_orders() {
+        let mut b = Body::default();
+        b.old = (0..40u32).map(|i| if i % 4 == 0 { NONE } else { i * 3 }).collect();
+        let mut buf = Vec::new();
+        assert!(fill_by_old(&b, &mut buf));
+        let merged_old: Vec<u32> = (0..140u32).collect();
+        // Mix ascending, repeated, >8-stride jumps, missing keys, and backward jumps.
+        let queries = [3, 6, 6, 9, 10, 45, 99, 100, 117, 130, 15, 3, 117, 0];
+        let mut cur = 0usize;
+        for q in queries {
+            assert_eq!(flat_of_hint(&buf, &merged_old, q, &mut cur), flat_of(&buf, &merged_old, q));
+        }
+        // Duplicates report `unique == false` so `apply_with_buf` falls back to `flat_of`.
+        b.old.push(6);
+        assert!(!fill_by_old(&b, &mut buf));
     }
 }

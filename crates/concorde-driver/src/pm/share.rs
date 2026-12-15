@@ -153,10 +153,10 @@ pub fn build(
     host_cfg.file = HOST_SHOWN.into();
     // The program's lowering takes the host's only with the same settings (`concorde_lower::prior::Settings`):
     // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches and can
-    // therefore use `OptPolicy::O2` without overflow checks just like a standalone host.
+    // therefore use `OptPolicy::O1` (or `O2` for heavy proc-macro suites) without overflow checks.
     let share_lowering = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
     if !share_lowering {
-        configure_standalone_host(&mut host_cfg, pm_debug_enabled());
+        configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
     }
     let host_name = "concorde_pm_host".to_string();
     let root_manifest = Manifest {
@@ -186,6 +186,7 @@ pub fn build(
         host_only_libs: vec![],
     };
     let mut opts = front_options(cfg, &program, user_src, &libs, w.user.clone());
+    let program_uses_proc_macro = opts.proc_macro;
     // The host's crates: `proc_macro` and its dependency, the proc-macro crates (which get their macro lists).
     opts.proc_macro = true;
     opts.pm = Some(setup);
@@ -195,7 +196,8 @@ pub fn build(
 
     opts.share =
         Some(concorde_front::run::ShareOpts { host_root: w.host_root, stubs: w.stubs.clone(), own_bodies_only: true });
-    let host_only_libs = if pm_debug_enabled() { vec![] } else { host_only_mask(w.host_root, &w.program, &w.libs) };
+    let host_only = host_only_mask(w.host_root, &w.program, &w.libs);
+    let host_only_libs = if pm_debug_enabled() { vec![] } else { host_only.clone() };
     let host_cr = Crates {
         abs: root.clone(),
         shown: host_cfg.file.clone(),
@@ -220,7 +222,7 @@ pub fn build(
             let th = Instant::now();
             let _span = trace::span("proc-macro host (build and start, in the shared world)");
             let (tx, handed) = std::sync::mpsc::channel();
-            let ho = Handoff::new(tx, share_lowering);
+            let ho = Handoff::new(tx, share_lowering, host_only.clone(), program_uses_proc_macro);
             let job = HostJob(front, side);
             let threads = cfg.threads;
             let h = std::thread::Builder::new()

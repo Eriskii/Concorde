@@ -4682,3 +4682,228 @@ fn retval_sub01_and_i128_pair_abi_match_cpu_twin() {
     let (ok, out) = run(&cp);
     assert!(ok && out == "ok\n", "w31_retval_strip: ok={ok} out={out:?}");
 }
+
+/// Wave 37: direct-reg `movz/movn/movk rd, #imm` `OP_CONST` (`2w -> 1w`, `op_prod_kind == 0` guard), `1w` direct-reg
+/// `TY_I8`/`TY_I16` `OP_AND`/`OP_OR`/`OP_XOR`/`OP_ANDI`/`OP_ORI`/`OP_LSHRI`, and `OP_XORI` (`!bool` `4w -> 1w` /
+/// `0w` `^ 0` / fallback stencil for non-bitmask immediates) — exact word count, execution, and GPU == CPU bit-identity.
+#[test]
+fn direct_reg_const_and_narrow_bitwise_xori_twin_and_execute() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::opcodes::*;
+
+    let mut ctx = MetalContext::empty().expect("Metal");
+    let (be, _) = Backend::new(&mut ctx, None).expect("build shaders");
+    let cpu = CpuBackend::new();
+    let cpu_strip = CpuBackend::new().dead_strip(true);
+
+    // 1. Exact instruction word count verification (100% direct-reg hits, zero redundant `mov rd, r0` or stack stores).
+    {
+        let mut ms = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 4, blocks: 8 }).unwrap();
+        let f = ms.declare_func();
+        ms.entry_func = f.0;
+        let start = ms.n_ops;
+        let mut b = FuncBuilder::new(&mut ms, f, 0);
+        let s = b.slot(TY_I64);
+        // Direct-reg `OP_CONST` (`count` words only: 1 + 1 + 1 + 1 + 2 + 4 = 10 words).
+        b.op(OP_CONST, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, s, 0x55, 0); // 1w
+        b.op(OP_CONST, TY_I16, pack_fd(2) | FLAG_REG_ONLY_D, s, 0xBEEF, 0); // 1w
+        b.op(OP_CONST, TY_I32, pack_fd(13) | FLAG_REG_ONLY_D, s, 0, 0); // 1w
+        b.op(OP_CONST, TY_I32, pack_fd(4) | FLAG_REG_ONLY_D, s, 0xFFFF_FFFF, 0); // 1w (movn)
+        b.op(OP_CONST, TY_I32, pack_fd(5) | FLAG_REG_ONLY_D, s, 0x1234_5678, 0); // 2w (movz + movk)
+        b.op(OP_CONST, TY_I64, pack_fd(11) | FLAG_REG_ONLY_D, s, 0x89AB_CDEF, 0x0123_4567); // 4w
+        // `TY_I8` & `TY_I16` `1w` direct-reg `OP_AND`/`OP_OR`/`OP_XOR` (6 words).
+        let rf = pack_ca(1) | pack_cb(2) | pack_fd(3) | FLAG_REG_ONLY_D;
+        for ty in [TY_I8, TY_I16] {
+            b.op(OP_AND, ty, rf, s, s, s); // 1w
+            b.op(OP_OR, ty, rf, s, s, s); // 1w
+            b.op(OP_XOR, ty, rf, s, s, s); // 1w
+        }
+        // `OP_ANDI`/`OP_ORI`/`OP_XORI` across `TY_I8`..`TY_I64` (8 words; `b == 0 && ra == rd` is 0w).
+        b.op(OP_ANDI, TY_I8, pack_ca(1) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 0x0F); // 1w
+        b.op(OP_ORI, TY_I8, pack_ca(1) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 0x80); // 1w
+        b.op(OP_XORI, TY_I8, pack_ca(1) | pack_fd(1) | FLAG_REG_ONLY_D, s, s, 1); // 1w (!bool)
+        b.op(OP_XORI, TY_I8, pack_ca(1) | pack_fd(1) | FLAG_REG_ONLY_D, s, s, 0); // 0w
+        b.op(OP_XORI, TY_I8, pack_ca(1) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 0); // 1w (mov)
+        b.op(OP_ANDI, TY_I16, pack_ca(2) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 0); // 1w (mov wzr)
+        b.op(OP_ORI, TY_I16, pack_ca(2) | pack_fd(2) | FLAG_REG_ONLY_D, s, s, 0); // 0w
+        b.op(OP_XORI, TY_I16, pack_ca(2) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 0x8000); // 1w
+        b.op(OP_XORI, TY_I32, pack_ca(4) | pack_fd(5) | FLAG_REG_ONLY_D, s, s, 0xFF); // 1w
+        b.op(OP_XORI, TY_I64, pack_ca(11) | pack_fd(11) | FLAG_REG_ONLY_D, s, s, 0xFFFF); // 1w
+        // `TY_I8` & `TY_I16` `1w` direct-reg `OP_LSHRI` (3 words).
+        b.op(OP_LSHRI, TY_I8, pack_ca(1) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 3); // 1w
+        b.op(OP_LSHRI, TY_I8, pack_ca(1) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 7); // 1w
+        b.op(OP_LSHRI, TY_I16, pack_ca(2) | pack_fd(3) | FLAG_REG_ONLY_D, s, s, 15); // 1w
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0); // 1w
+        b.finish();
+        ms.ops.as_mut_slice()[start].flags = 4; // 0w prologue
+        let (_, c) = dirs();
+        let tm = cpu.compile(&ms, &format!("{c}/w37_size")).unwrap();
+        assert_eq!(tm.text_bytes, 28 * 4, "expected exact 28 words for direct-reg OP_CONST + narrow bitwise + OP_XORI");
+        assert!(both(&ctx, &be, &cpu, &ms, "w37_exact").is_some(), "w37_exact compiles");
+    }
+
+    // 2. End-to-end execution + `op_prod_kind == 0` guard + fallback stencil cases + GPU == CPU bit-identity.
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 4, blocks: 64 }).unwrap();
+    let write = m.import("_write");
+    let msg = m.add_rodata(b"ok\n", 1);
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+
+        let check_eq64 = |b: &mut FuncBuilder, got: u32, expect: u64| {
+            let exp = b.konst_new(TY_I64, expect);
+            let ok = b.new_block();
+            b.op(OP_JMP_EQ, TY_I64, 0, ok.0, got, exp);
+            b.br(trap);
+            b.place(ok);
+        };
+        let check_reg = |b: &mut FuncBuilder, k: u16, expect: u64| {
+            let tmp = b.slot(TY_I64);
+            let dummy = b.slot(TY_I64);
+            b.op(OP_ADDI, TY_I64, pack_ca(k), tmp, dummy, 0);
+            check_eq64(b, tmp, expect);
+        };
+
+        let s = b.slot(TY_I64);
+        // A. Direct-reg `OP_CONST` across all integer/ptr types and widths (`1w`/`2w`/`4w`, `movz`/`movn`/`movk`).
+        b.op(OP_CONST, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, s, 0xFFFF_FFAB, 0);
+        check_reg(&mut b, 1, 0xAB);
+        b.op(OP_CONST, TY_I16, pack_fd(2) | FLAG_REG_ONLY_D, s, 0xDEAD_BEEF, 0);
+        check_reg(&mut b, 2, 0xBEEF);
+        b.op(OP_CONST, TY_I32, pack_fd(13) | FLAG_REG_ONLY_D, s, 0, 0);
+        check_reg(&mut b, 13, 0);
+        b.op(OP_CONST, TY_I32, pack_fd(4) | FLAG_REG_ONLY_D, s, 0xFFFF_FFFF, 0);
+        check_reg(&mut b, 4, 0xFFFF_FFFF);
+        b.op(OP_CONST, TY_I32, pack_fd(5) | FLAG_REG_ONLY_D, s, 0x1234_5678, 0);
+        check_reg(&mut b, 5, 0x1234_5678);
+        b.op(OP_CONST, TY_I64, pack_fd(11) | FLAG_REG_ONLY_D, s, 0xFFFF_FFFF, 0xFFFF_FFFF);
+        check_reg(&mut b, 11, u64::MAX);
+        b.op(OP_CONST, TY_I64, pack_fd(11) | FLAG_REG_ONLY_D, s, 0x89AB_CDEF, 0x0123_4567);
+        check_reg(&mut b, 11, 0x0123_4567_89AB_CDEF);
+        b.op(OP_CONST, TY_PTR, pack_fd(12) | FLAG_REG_ONLY_D, s, 0x5566_7788, 0x1122_3344);
+        check_reg(&mut b, 12, 0x1122_3344_5566_7788);
+
+        // B. Negative `op_prod_kind == 0` guard on direct-reg `OP_CONST`:
+        //    `[sp, #s_mem]` = `0x1111_2222`, `x0` = `0x9999`, direct-reg `OP_CONST` writes `x19 = 0xDEAD_BEEF` with
+        //    `d = s_mem`; immediately following stencil `OP_ADDI` (`a = s_mem`) MUST reload `[sp, #s_mem]` (not `x0`!).
+        let s_mem = b.slot(TY_I64);
+        let s_other = b.slot(TY_I64);
+        let s_res = b.slot(TY_I64);
+        b.konst(TY_I64, s_mem, 0x1111_2222);
+        b.konst(TY_I64, s_other, 0x9999);
+        b.op(OP_CONST, TY_I64, pack_fd(4) | FLAG_REG_ONLY_D, s_mem, 0xDEAD_BEEF, 0);
+        b.op(OP_ADDI, TY_I64, 0, s_res, s_mem, 1);
+        check_eq64(&mut b, s_res, 0x1111_2223);
+        check_reg(&mut b, 4, 0xDEAD_BEEF);
+
+        // C. `TY_I8` `1w` direct-reg `OP_AND`/`OP_OR`/`OP_XOR`/`OP_ANDI`/`OP_ORI`/`OP_XORI`/`OP_LSHRI` (clean zero-ext).
+        b.op(OP_CONST, TY_I8, pack_fd(4) | FLAG_REG_ONLY_D, s, 0xA5, 0);
+        b.op(OP_CONST, TY_I8, pack_fd(5) | FLAG_REG_ONLY_D, s, 0x3C, 0);
+        b.op(OP_AND, TY_I8, pack_ca(4) | pack_cb(5) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, s);
+        check_reg(&mut b, 6, 0xA5 & 0x3C);
+        b.op(OP_OR, TY_I8, pack_ca(4) | pack_cb(5) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, s);
+        check_reg(&mut b, 6, 0xA5 | 0x3C);
+        b.op(OP_XOR, TY_I8, pack_ca(4) | pack_cb(5) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, s);
+        check_reg(&mut b, 6, 0xA5 ^ 0x3C);
+        b.op(OP_ANDI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0x0F);
+        check_reg(&mut b, 6, 0x05);
+        b.op(OP_ANDI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0);
+        check_reg(&mut b, 6, 0);
+        b.op(OP_ORI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0x10);
+        check_reg(&mut b, 6, 0xB5);
+        b.op(OP_XORI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0x80);
+        check_reg(&mut b, 6, 0x25);
+        b.op(OP_XORI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0xFF);
+        check_reg(&mut b, 6, 0x5A);
+        b.op(OP_XORI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0);
+        check_reg(&mut b, 6, 0xA5);
+        // `!bool` (`x ^ 1`) in `1w` direct-reg `OP_XORI`: `0 -> 1 -> 0`.
+        b.op(OP_CONST, TY_I8, pack_fd(6) | FLAG_REG_ONLY_D, s, 0, 0);
+        b.op(OP_XORI, TY_I8, pack_ca(6) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 1);
+        check_reg(&mut b, 6, 1);
+        b.op(OP_XORI, TY_I8, pack_ca(6) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 1);
+        check_reg(&mut b, 6, 0);
+        // `TY_I8` `OP_LSHRI` (`b = 0, 3, 7`).
+        b.op(OP_LSHRI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0);
+        check_reg(&mut b, 6, 0xA5);
+        b.op(OP_LSHRI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 3);
+        check_reg(&mut b, 6, 0xA5 >> 3);
+        b.op(OP_LSHRI, TY_I8, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 7);
+        check_reg(&mut b, 6, 1);
+
+        // D. `TY_I16` `1w` direct-reg bitwise + `OP_XORI` + `OP_LSHRI`.
+        b.op(OP_CONST, TY_I16, pack_fd(4) | FLAG_REG_ONLY_D, s, 0xBEEF, 0);
+        b.op(OP_CONST, TY_I16, pack_fd(5) | FLAG_REG_ONLY_D, s, 0x0F0F, 0);
+        b.op(OP_AND, TY_I16, pack_ca(4) | pack_cb(5) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, s);
+        check_reg(&mut b, 6, 0xBEEF & 0x0F0F);
+        b.op(OP_OR, TY_I16, pack_ca(4) | pack_cb(5) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, s);
+        check_reg(&mut b, 6, 0xBEEF | 0x0F0F);
+        b.op(OP_XOR, TY_I16, pack_ca(4) | pack_cb(5) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, s);
+        check_reg(&mut b, 6, 0xBEEF ^ 0x0F0F);
+        b.op(OP_XORI, TY_I16, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0x8000);
+        check_reg(&mut b, 6, 0x3EEF);
+        b.op(OP_XORI, TY_I16, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0xFFFF);
+        check_reg(&mut b, 6, 0x4110);
+        b.op(OP_LSHRI, TY_I16, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 15);
+        check_reg(&mut b, 6, 1);
+
+        // E. `TY_I32`/`TY_I64` direct-reg `OP_XORI` + non-bitmask fallback stencils (`b = 0x5555`, `TY_I8 b = 0x105`).
+        b.op(OP_CONST, TY_I32, pack_fd(4) | FLAG_REG_ONLY_D, s, 0x1234_5678, 0);
+        b.op(OP_XORI, TY_I32, pack_ca(4) | pack_fd(6) | FLAG_REG_ONLY_D, s, s, 0xFF);
+        check_reg(&mut b, 6, 0x1234_5687);
+        b.op(OP_XORI, TY_I32, pack_ca(4) | pack_fd(4) | FLAG_REG_ONLY_D, s, s, 0); // 0w
+        check_reg(&mut b, 4, 0x1234_5678);
+
+        b.op(OP_CONST, TY_I64, pack_fd(11) | FLAG_REG_ONLY_D, s, 0x89AB_CDEF, 0x0123_4567);
+        b.op(OP_XORI, TY_I64, pack_ca(11) | pack_fd(12) | FLAG_REG_ONLY_D, s, s, 0x8000);
+        check_reg(&mut b, 12, 0x0123_4567_89AB_CDEF ^ 0x8000);
+        b.op(OP_XORI, TY_I64, pack_ca(11) | pack_fd(12) | FLAG_REG_ONLY_D, s, s, 0xFFFF);
+        check_reg(&mut b, 12, 0x0123_4567_89AB_CDEF ^ 0xFFFF);
+
+        // Non-bitmask `OP_XORI` (`b = 0x5555`) + `TY_I8` `b = 0x105` (>= 256) fall back cleanly to stencils.
+        let s_fb = b.konst_new(TY_I64, 0x0123_4567_89AB_CDEF);
+        let s_fb_out = b.slot(TY_I64);
+        b.op(OP_XORI, TY_I64, 0, s_fb_out, s_fb, 0x5555);
+        check_eq64(&mut b, s_fb_out, 0x0123_4567_89AB_CDEF ^ 0x5555);
+
+        let s_b8 = b.konst_new(TY_I8, 0xA5);
+        let s_b8_out = b.slot(TY_I8);
+        let s_b8_ext = b.slot(TY_I64);
+        b.op(OP_XORI, TY_I8, 0, s_b8_out, s_b8, 0x105);
+        b.op(OP_ZEXT, TY_I64, 0, s_b8_ext, s_b8_out, 0);
+        check_eq64(&mut b, s_b8_ext, (0xA5 ^ 0x05) as u64);
+
+        let fd_out = b.konst_new(TY_I32, 1);
+        let ptr = b.slot(TY_PTR);
+        b.global_addr(ptr, true, msg);
+        let n = b.konst_new(TY_I64, 3);
+        b.call_ext(write, &[(TY_I32, fd_out), (TY_PTR, ptr), (TY_I64, n)], None);
+        let rc = b.konst_new(TY_I32, 0);
+        b.op(OP_RETI, TY_I32, 5, 0, rc, 0);
+        b.place(trap);
+        b.trap();
+        b.finish();
+        m.ops.as_mut_slice()[start].ty = TY_PTR;
+        m.ops.as_mut_slice()[start].flags = 6; // 4-pair frame (`x19..x26`)
+        m.ops.as_mut_slice()[start].a += 64;
+    }
+
+    let (path, _) = both(&ctx, &be, &cpu, &m, "w37_const_xori_whole").expect("w37_const_xori_whole compiles");
+    assert!(codesign_ok(&path), "w37_const_xori_whole: codesign");
+    let (ok, out) = run(&path);
+    assert!(ok && out == "ok\n", "w37_const_xori_whole: ok={ok} out={out:?}");
+
+    let (g, c) = dirs();
+    let (gp, cp) = (format!("{g}/w37_const_xori_strip"), format!("{c}/w37_const_xori_strip"));
+    be.compile_stripped(&ctx, &m, &gp, true).unwrap();
+    cpu_strip.compile(&m, &cp).unwrap();
+    assert_eq!(std::fs::read(&gp).unwrap(), std::fs::read(&cp).unwrap(), "w37_const_xori_strip: GPU vs CPU differ");
+    assert!(codesign_ok(&cp), "w37_const_xori_strip: codesign");
+    let (ok, out) = run(&cp);
+    assert!(ok && out == "ok\n", "w37_const_xori_strip: ok={ok} out={out:?}");
+}

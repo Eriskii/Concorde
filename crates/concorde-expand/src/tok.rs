@@ -306,6 +306,10 @@ impl Symbols {
     pub fn new(lo: Vec<u32>, hi: Vec<u32>) -> Symbols {
         Symbols { lo, hi, index: None }
     }
+    /// Clones only the `(lo, hi)` tables without the interning hash index (rebuilt lazily on demand).
+    pub fn clone_tables(&self) -> Symbols {
+        Symbols { lo: self.lo.clone(), hi: self.hi.clone(), index: None }
+    }
     pub fn len(&self) -> usize {
         self.lo.len()
     }

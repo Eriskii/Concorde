@@ -94,10 +94,11 @@ fn imm_ops(g: &mut Gen) {
             g.def(code, ty, 1, a);
         }
     }
-    // AndI/OrI: immediate < 65536. Shifts: immediate < width.
+    // AndI/OrI/XorI: immediate < 65536. Shifts: immediate < width.
     for (code, name, ext, chk) in [
         (OP_ANDI, "and", Ext::Zero, true),
         (OP_ORI, "orr", Ext::Zero, true),
+        (OP_XORI, "eor", Ext::Zero, true),
         (OP_SHLI, "lslv", Ext::Zero, false),
         (OP_LSHRI, "lsrv", Ext::Zero, false),
         (OP_ASHRI, "asrv", Ext::SignW, false),

@@ -69,6 +69,10 @@ pub(crate) fn back(
     let user = user_crate(&dump)?;
     let lib_ids = lib_crates(&world.ld, &cr.libs);
     let user_files = user_files(&world.ld);
+    let pass2_skip = host.filter(|h| h.lowering).map(|h| {
+        let names: Vec<&str> = world.corpus.specs.iter().map(|s| s.name.as_str()).collect();
+        pass2_skip_crates(&names, user, &lib_ids, &h.host_only_libs, h.program_uses_proc_macro)
+    });
     let standalone_pm_no_ovf = cfg.pm_host && host.is_none_or(|h| !h.lowering) && !cfg.overflow_checks;
     let lib_krates = lib_krates(cfg, cr, user, &lib_ids, standalone_pm_no_ovf);
     // Libraries outside Cargo's registry fail the build on type errors like the user crate; registry crates are
@@ -92,7 +96,7 @@ pub(crate) fn back(
         }
         (linked, defs)
     };
-    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side, from_host.is_none());
+    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side, true);
     env_phase.mark_tables_done();
     let (mut tables, mut src, mut flat_ahead, bodies, block_uses) = tables_r?;
     if let Some(b) = bodies {
@@ -318,18 +322,29 @@ pub(crate) fn back(
         show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
     }
     // Type errors in the user crate and its path libraries fail the build (docs/TYPES.md, rules 240-259).
-    let places = crate::errors::Places { ex: &world.ex, merged_old: &world.merged_old, user_file: &cfg.file };
     let own: Vec<u32> = std::iter::once(user).chain(own_libs).collect();
-    let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
-    let failing =
-        crate::errors::of_build(&places, &p.facts, &p.sworld, &p.tcx, &batch.fails, &ordered, &tr.verdicts, &own, names);
-    drop(batch);
-    if !failing.is_empty() {
-        if !cfg.keep_going {
-            return Err(crate::errors::report(&failing, &p.facts));
+    if !(cfg.pm_host && cfg.keep_going && !cfg.timings) {
+        let places = crate::errors::Places { ex: &world.ex, merged_old: &world.merged_old, user_file: &cfg.file };
+        let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
+        let failing = crate::errors::of_build(
+            &places,
+            &p.facts,
+            &p.sworld,
+            &p.tcx,
+            &batch.fails,
+            &ordered,
+            &tr.verdicts,
+            &own,
+            names,
+        );
+        if !failing.is_empty() {
+            if !cfg.keep_going {
+                return Err(crate::errors::report(&failing, &p.facts));
+            }
+            sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
         }
-        sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
     }
+    drop(batch);
     let (bck, mut keep_alive) = sched.start_borrowck(
         cfg,
         host.is_none() && !cfg.pm_host && !cfg.no_borrowck,
@@ -403,17 +418,17 @@ pub(crate) fn back(
         let lo_a = lw.opts(vec![], shards, ho.lowering);
         let span = trace::span("lower (what the macro host's main reaches)");
         let ex = &world.ex;
-        let (ex_copy, ra) = sched.co_run(
-            || concorde_lower::lower_all(env_a, sess.share(), prov, m, &lo_a),
-            || {
-                ex_copy.or_else(|| {
-                    ho.lowering.then(|| {
-                        let _s = trace::span("the expander copied, for the host's lowering of everything");
-                        ex.reading_copy()
-                    })
-                })
-            },
-        );
+        let (ex_copy, ra) = if ex_copy.is_some() || !ho.lowering {
+            (ex_copy, concorde_lower::lower_all(env_a, sess.share(), prov, m, &lo_a))
+        } else {
+            sched.co_run(
+                || concorde_lower::lower_all(env_a, sess.share(), prov, m, &lo_a),
+                || {
+                    let _s = trace::span("the expander copied, for the host's lowering of everything");
+                    Some(ex.reading_copy())
+                },
+            )
+        };
         drop(span);
         let (ma, mut lsa) = ra?;
         sc.stage("lower (what main reaches; the rest beside the program's front) [cpu, shards]", ms(t));
@@ -429,37 +444,50 @@ pub(crate) fn back(
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
         let Lowered { m: mut ma, .. } = a;
-        if let Some(u) = undo {
-            u.apply(&mut ma);
-        }
         if !ho.send(Ok(Handed { back: (world.ctx, world.ld, world.ex), typed })) {
             return Err("proc-macro host: its back end handed over twice".into());
         }
         if let (Some(ex), Some(prior_a)) = (ex_copy, prior_a) {
+            if let Some(u) = undo {
+                u.apply(&mut ma);
+            }
+            // Only pre-lower non-generic roots the target program actually links (`std` + shared libs), skipping all
+            // host-only proc-macro crates (`syn`, `quote`, `proc-macro2`, `*_derive`, `proc_macro`, `concorde_pm_host`).
+            let pass2_roots: Vec<u32> = match pass2_skip.as_deref() {
+                Some(skip) => roots
+                    .into_iter()
+                    .filter(|&d| p.facts.krate.get(d as usize).is_none_or(|&k| !skip.get(k as usize).copied().unwrap_or(false)))
+                    .collect(),
+                None => roots,
+            };
             let t = Instant::now();
             let shards = (shards / 2).max(2);
             let span = trace::span("lower (the macro host's, the rest: for the program's)");
-            let r = (|| {
-                let ctx = concorde_gpu::MetalContext::empty()?;
-                let refs = WorldRefs {
-                    corpus: &world.corpus,
-                    resolved: &world.resolved,
-                    ctx: &ctx,
-                    bodies: world.bodies.as_ref(),
-                    merged_old: &world.merged_old,
-                };
-                let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
-                let tcx = prior_a.tcx.clone();
-                let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
-                let env = lw.env(tcx, &ctx, adts.0, prior, None);
-                let lo = concorde_lower::Opts { import_check: None, ..lw.opts(roots, shards, true) };
-                let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
-                let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
-                if ls.prior_funcs == 0 {
-                    return Err("proc-macro host: its lowering of the rest did not start from the first part".into());
-                }
-                Ok((prior, m))
-            })();
+            let r: Result<_, String> = if pass2_roots.is_empty() {
+                Ok((prior_a, ma))
+            } else {
+                (|| -> Result<_, String> {
+                    let ctx = concorde_gpu::MetalContext::empty()?;
+                    let refs = WorldRefs {
+                        corpus: &world.corpus,
+                        resolved: &world.resolved,
+                        ctx: &ctx,
+                        bodies: world.bodies.as_ref(),
+                        merged_old: &world.merged_old,
+                    };
+                    let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
+                    let tcx = prior_a.tcx.clone();
+                    let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
+                    let env = lw.env(tcx, &ctx, adts.0, prior, None);
+                    let lo = concorde_lower::Opts { import_check: None, ..lw.opts(pass2_roots, shards, true) };
+                    let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
+                    let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
+                    if ls.prior_funcs == 0 {
+                        return Err("proc-macro host: its lowering of the rest did not start from the first part".into());
+                    }
+                    Ok((prior, m))
+                })()
+            };
             drop(span);
             sc.notes.push(format!("lowering of the rest, beside the program's front: {:.1} ms", ms(t)));
             let _ = pending_tx.send(r.map(|(prior, m)| HostLowered(prior, m)));
@@ -467,8 +495,11 @@ pub(crate) fn back(
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
     let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
-    let root_const: Vec<bool> =
-        if cfg.timings || cfg.keep_going { roots.iter().map(|&d| is_const(&p.sworld, d)).collect() } else { vec![] };
+    let root_const: Vec<bool> = if cfg.timings || (cfg.keep_going && !cfg.pm_host) {
+        roots.iter().map(|&d| is_const(&p.sworld, d)).collect()
+    } else {
+        vec![]
+    };
     let lo = lw.opts(roots, shards, keep);
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
@@ -553,4 +584,68 @@ pub(crate) fn back(
     };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, keep, typed })
+}
+
+/// Per-crate skip mask for a shared-world macro host's second lowering pass: excludes the host's generated root
+/// (`user`), every host-only library not transitively linked by the target program (`host_only_libs`), and sysroot
+/// `proc_macro` unless the target program links it.
+fn pass2_skip_crates(
+    crate_names: &[&str],
+    user: u32,
+    lib_ids: &[Option<u32>],
+    host_only_libs: &[bool],
+    program_uses_proc_macro: bool,
+) -> Vec<bool> {
+    let mut skip = vec![false; crate_names.len()];
+    if let Some(slot) = skip.get_mut(user as usize) {
+        *slot = true;
+    }
+    for (&id, &host_only) in lib_ids.iter().zip(host_only_libs) {
+        if host_only
+            && let Some(k) = id
+            && let Some(slot) = skip.get_mut(k as usize)
+        {
+            *slot = true;
+        }
+    }
+    if !program_uses_proc_macro {
+        let n_sysroot = lib_ids.iter().flatten().copied().min().unwrap_or(user).min(user) as usize;
+        for (k, &name) in crate_names[..n_sysroot.min(crate_names.len())].iter().enumerate() {
+            if name == "proc_macro" {
+                skip[k] = true;
+            }
+        }
+    }
+    skip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pass2_skip_crates;
+
+    #[test]
+    fn pass2_skip_crates_excludes_host_only_root_and_unused_proc_macro() {
+        // 0: core, 1: std, 2: proc_macro (sysroot)
+        // 3: shared_dep (linked by both), 4: syn (host-only), 5: zerocopy_derive (host-only)
+        // 6: concorde_pm_host (user)
+        let names = ["core", "std", "proc_macro", "shared_dep", "syn", "zerocopy_derive", "concorde_pm_host"];
+        let lib_ids = [Some(3), Some(4), Some(5)];
+        let host_only = [false, true, true];
+
+        assert_eq!(
+            pass2_skip_crates(&names, 6, &lib_ids, &host_only, false),
+            vec![false, false, true, false, true, true, true]
+        );
+        // When the target program itself links `proc_macro`, keep sysroot `proc_macro` in pass 2.
+        assert_eq!(
+            pass2_skip_crates(&names, 6, &lib_ids, &host_only, true),
+            vec![false, false, false, false, true, true, true]
+        );
+        // A shared library literally named `"proc_macro"` after sysroot is governed only by `host_only_libs`.
+        let names_shadow = ["core", "std", "proc_macro", "proc_macro", "concorde_pm_host"];
+        assert_eq!(
+            pass2_skip_crates(&names_shadow, 4, &[Some(3)], &[false], false),
+            vec![false, false, true, false, true]
+        );
+    }
 }

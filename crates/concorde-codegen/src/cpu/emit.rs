@@ -1,8 +1,8 @@
 //! Rust twin of `cg_emit.metal`: copy the stencil of one op to its words and patch the holes.
 
 use super::tables::{
-    NO_DIRECT, NO_STENCIL, Tables, const_plan, const_value, direct_reg_icmp_cset, direct_reg_jmp_bcond,
-    direct_reg_ovf_cset, direct_reg_word0, direct_reg_words,
+    NO_DIRECT, NO_STENCIL, Tables, const_direct_reg, const_plan, const_value, direct_reg_icmp_cset,
+    direct_reg_jmp_bcond, direct_reg_ovf_cset, direct_reg_word0, direct_reg_words,
 };
 use crate::ir::Op;
 use crate::opcodes::*;
@@ -159,6 +159,7 @@ pub fn emit_op_id(
     let (mut bad, mut bad_id) = (false, false);
     if op.code == OP_CONST {
         let (_, neg, wide) = const_plan(op);
+        let direct_rd = const_direct_reg(op);
         let v = const_value(op);
         let nch = if wide { 4 } else { 2 };
         let skip = if neg { 0xFFFF } else { 0 };
@@ -168,7 +169,7 @@ pub fn emit_op_id(
             if c == skip {
                 continue;
             }
-            out[n] = if n == 0 {
+            out[n] = (if n == 0 {
                 if neg {
                     movw(0x9280_0000, 0x1280_0000, wide, (!c) & 0xFFFF, k)
                 } else {
@@ -176,32 +177,34 @@ pub fn emit_op_id(
                 }
             } else {
                 movw(0xF280_0000, 0x7280_0000, wide, c, k)
-            };
+            }) | direct_rd;
             n += 1;
         }
         if n == 0 {
-            out[0] = if neg {
+            out[0] = (if neg {
                 movw(0x9280_0000, 0x1280_0000, wide, 0, 0)
             } else {
                 movw(0xD280_0000, 0x5280_0000, wide, 0, 0)
-            };
+            }) | direct_rd;
             n = 1;
         }
-        if !skip_store {
-            let s = match op.ty {
-                0 => 0,
-                1 => 1,
-                2 | 5 => 2,
-                _ => 3,
-            };
-            if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
-                bad = true;
+        if direct_rd == 0 {
+            if !skip_store {
+                let s = match op.ty {
+                    0 => 0,
+                    1 => 1,
+                    2 | 5 => 2,
+                    _ => 3,
+                };
+                if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
+                    bad = true;
+                }
+                out[n] = 0x3900_0000 | (s << 30) | ((op.d >> s) << 10) | (31 << 5);
+                n += 1;
             }
-            out[n] = 0x3900_0000 | (s << 30) | ((op.d >> s) << 10) | (31 << 5);
-            n += 1;
-        }
-        if mov_d != 0 {
-            out[n] = mov_d;
+            if mov_d != 0 {
+                out[n] = mov_d;
+            }
         }
     } else if op.code == OP_COPYN || op.code == OP_MEMCPY {
         let n = op.b;

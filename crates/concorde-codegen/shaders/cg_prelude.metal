@@ -46,6 +46,15 @@ inline uint cache_reg(uint k) {
     return 0u;
 }
 
+// Cache register `rd` (`12..=15` / `19..=26`) when `OP_CONST` writes directly into `w/x{rd}` via `movz`/`movn`/`movk`
+// with zero stack store and zero `mov rd, r0` (omitting `r0` entirely), else `0`. Twin: `const_direct_reg`.
+inline uint const_direct_reg(Op op) {
+    if (op.code == OP_CONST && (uint(op.flags) & 0x1000u) != 0u && (op.ty <= 3u || op.ty == 7u)) {
+        return cache_reg(unpack_fd(uint(op.flags)));
+    }
+    return 0u;
+}
+
 // Direct register-patched ARM64 instruction count (`0`, `1`, `2`, `3`, or `4` words, else `NO_DIRECT`) when all
 // operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x15` / `x19..x26`) and any
 // scalar output is register-only (`FLAG_REG_ONLY_D = 0x1000`). Twin: `direct_reg_words` in `cpu/tables.rs`.
@@ -65,22 +74,28 @@ inline uint direct_reg_words(Op op, uint id) {
             }
             return NO_DIRECT;
         case OP_ADD: case OP_SUB: case OP_MUL:
-        case OP_AND: case OP_OR: case OP_XOR:
         case OP_SHL: case OP_LSHR: case OP_ASHR:
             return (rb != 0u && rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u)) ? 1u : NO_DIRECT;
+        case OP_AND: case OP_OR: case OP_XOR:
+            return (rb != 0u && rd != 0u && reg_only && (ty <= 3u || ty == 7u)) ? 1u : NO_DIRECT;
         case OP_ADDI: case OP_SUBI:
             return (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u) ? 1u : NO_DIRECT;
-        case OP_ANDI: case OP_ORI: {
+        case OP_ANDI: case OP_ORI: case OP_XORI: {
             uint b = op.b;
-            bool imm_ok = b < 65536u && (b == 0u || (b & (b + 1u)) == 0u || (b & (b - 1u)) == 0u);
-            if (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && imm_ok) {
-                return (op.code == OP_ORI && b == 0u && ra == rd) ? 0u : 1u;
+            uint max_b = (ty == 0u) ? 256u : 65536u;
+            bool imm_ok = b < max_b && (b == 0u || (b & (b + 1u)) == 0u || (b & (b - 1u)) == 0u);
+            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u) && imm_ok) {
+                return ((op.code == OP_ORI || op.code == OP_XORI) && b == 0u && ra == rd) ? 0u : 1u;
             }
             return NO_DIRECT;
         }
-        case OP_SHLI: case OP_LSHRI: case OP_ASHRI: {
+        case OP_SHLI: case OP_ASHRI: {
             uint width = (ty == 3u || ty == 7u) ? 64u : 32u;
             return (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < width) ? 1u : NO_DIRECT;
+        }
+        case OP_LSHRI: {
+            uint max_sh = (ty == 0u) ? 8u : (ty == 1u) ? 16u : (ty == 2u) ? 32u : (ty == 3u || ty == 7u) ? 64u : 0u;
+            return (rd != 0u && reg_only && max_sh != 0u && op.b < max_sh) ? 1u : NO_DIRECT;
         }
         case OP_NEG: case OP_NOT:
             return (rd != 0u && reg_only && (ty == 2u || ty == 3u)) ? 1u : NO_DIRECT;
@@ -180,7 +195,8 @@ inline uint direct_reg_word0(Op op) {
         case OP_ADDI:  return 0x11000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
         case OP_SUBI:  return 0x51000000u | sf | (op.b << 10u) | (ra << 5u) | rd;
         case OP_ANDI:
-        case OP_ORI: {
+        case OP_ORI:
+        case OP_XORI: {
             if (op.b == 0u) {
                 return (op.code == OP_ANDI)
                     ? (0x2A1F03E0u | sf | rd)
@@ -188,7 +204,9 @@ inline uint direct_reg_word0(Op op) {
             }
             uint base = (op.code == OP_ANDI)
                 ? (wide ? 0x92400000u : 0x12000000u)
-                : (wide ? 0xB2400000u : 0x32000000u);
+                : (op.code == OP_ORI)
+                    ? (wide ? 0xB2400000u : 0x32000000u)
+                    : (wide ? 0xD2400000u : 0x52000000u);
             if ((op.b & (op.b + 1u)) == 0u) {
                 uint imms = popcount(op.b) - 1u;
                 return base | (imms << 10u) | (ra << 5u) | rd;
@@ -380,6 +398,7 @@ inline uint fwd_scale(uint kind) {
 
 inline uint op_prod_kind(device const uint* blob, Op op) {
     if (op.code == OP_CONST) {
+        if (const_direct_reg(op) != 0u) return 0u;
         if (op.ty == 0u) return 1u;
         if (op.ty == 1u) return 2u;
         if (op.ty == 2u || op.ty == 5u) return 3u;

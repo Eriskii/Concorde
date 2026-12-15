@@ -8,6 +8,7 @@ use crate::ty::TL;
 use concorde_check::ast::{NONE, k};
 use concorde_codegen::ir::Block;
 use concorde_codegen::opcodes::*;
+use concorde_layout::data::Variants;
 use concorde_ty::consts::tk;
 use std::rc::Rc;
 
@@ -686,8 +687,11 @@ impl Fx<'_, '_, '_> {
 impl Fx<'_, '_, '_> {
     /// `e?`: `match Try::branch(e) { Continue(v) => v, Break(r) => return FromResidual::from_residual(r) }`.
     pub fn try_expr(&mut self, n: u32) -> R<V> {
-        let lang = self.cx.sess.lang.clone();
         let (v, t) = self.expr_t(self.kids(n)[0])?;
+        if let Some(out) = self.try_expr_direct_fast(v, t)? {
+            return Ok(out);
+        }
+        let lang = self.cx.sess.lang.clone();
         let out_alias = self.cx.f.lookup("core::ops::try_trait::Try::Output");
         let res_alias = self.cx.f.lookup("core::ops::try_trait::Try::Residual");
         let (oa, ra) = (self.cx.tcx().alias(out_alias, &[t]), self.cx.tcx().alias(res_alias, &[t]));
@@ -744,6 +748,131 @@ impl Fx<'_, '_, '_> {
         let op = self.field_pl(cp, cf_t, 0, 0)?;
         let otl = self.tl(out_t)?;
         Ok(self.load_v(op, &otl))
+    }
+
+    /// Zero-`bl` direct lowering for `Option<T>? -> Option<U>` and same-error `Result<T, E>? -> Result<U, E>`,
+    /// bypassing `Try::branch`, `FromResidual::from_residual`, `ControlFlow` temporaries, and `Try::Output`/`Residual`
+    /// normalization while preserving exact drop order and `m9` backtrace semantics.
+    fn try_expr_direct_fast(&mut self, v: V, t: u32) -> R<Option<V>> {
+        if self.in_coro()
+            || self.cx.ceval.mode
+            || self.cx.opt_policy().inline_max_depth == 0
+            || self.loops.iter().any(|l| l.label == TRY_LABEL)
+        {
+            return Ok(None);
+        }
+        let ret_t = if self.inline_depth > 0 {
+            self.inline_frames[self.inline_depth as usize - 1].ret_ty
+        } else {
+            self.ret_ty
+        };
+        if self.cx.tkind(t) != tk::ADT || self.cx.tkind(ret_t) != tk::ADT {
+            return Ok(None);
+        }
+        let def = self.cx.ent(t)[1];
+        if def != self.cx.ent(ret_t)[1] {
+            return Ok(None);
+        }
+        let path = self.cx.path_str(def);
+        if path == "core::option::Option" {
+            let lid = self.cx.ent(t)[2];
+            let ok_t = {
+                let l = self.cx.list(lid);
+                if l.len() == 1 { l[0] } else { 0 }
+            };
+            if ok_t == 0 {
+                return Ok(None);
+            }
+            let tl = self.tl(t)?;
+            let ret_tl = self.tl(ret_t)?;
+            let otl = self.tl(ok_t)?;
+            if tl.l.uninhabited
+                || ret_tl.l.uninhabited
+                || otl.l.uninhabited
+                || !matches!(&tl.l.variants, Variants::Multiple { .. })
+                || !matches!(&ret_tl.l.variants, Variants::Multiple { .. })
+            {
+                return Ok(None);
+            }
+            let cp = self.v_place(v, &tl);
+            let vi = self.variant_index(cp, t)?;
+            let one = self.konst(TY_I64, 1);
+            let (cont, brk) = (self.b.new_block(), self.b.new_block());
+            self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, one, cont);
+            self.goto(brk);
+            self.b.place(brk);
+            let rr = if ret_tl.l.size == 0 {
+                V::Zst
+            } else {
+                let rp = self.obj(ret_tl.size, ret_tl.align);
+                self.set_variant(rp, ret_t, 0)?;
+                self.load_v(rp, &ret_tl)
+            };
+            if self.inline_depth > 0 {
+                self.emit_inline_return_val(Some(rr))?;
+            } else {
+                self.emit_return(Some((rr, ret_t)))?;
+            }
+            self.b.place(cont);
+            let op = self.field_pl(cp, t, 1, 0)?;
+            return Ok(Some(self.load_v(op, &otl)));
+        }
+        if path == "core::result::Result" {
+            let lid = self.cx.ent(t)[2];
+            let (ok_t, err_t) = {
+                let l = self.cx.list(lid);
+                if l.len() == 2 { (l[0], l[1]) } else { (0, 0) }
+            };
+            let ret_lid = self.cx.ent(ret_t)[2];
+            let ret_err_t = {
+                let l = self.cx.list(ret_lid);
+                if l.len() == 2 { l[1] } else { 0 }
+            };
+            if ok_t == 0 || err_t == 0 || err_t != ret_err_t {
+                return Ok(None);
+            }
+            let tl = self.tl(t)?;
+            let ret_tl = self.tl(ret_t)?;
+            let otl = self.tl(ok_t)?;
+            let etl = self.tl(err_t)?;
+            if tl.l.uninhabited
+                || ret_tl.l.uninhabited
+                || otl.l.uninhabited
+                || etl.l.uninhabited
+                || !matches!(&tl.l.variants, Variants::Multiple { .. })
+                || !matches!(&ret_tl.l.variants, Variants::Multiple { .. })
+            {
+                return Ok(None);
+            }
+            let cp = self.v_place(v, &tl);
+            let vi = self.variant_index(cp, t)?;
+            let zero = self.konst(TY_I64, 0);
+            let (cont, brk) = (self.b.new_block(), self.b.new_block());
+            self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, zero, cont);
+            self.goto(brk);
+            self.b.place(brk);
+            let rr = if ret_tl.l.size == 0 {
+                V::Zst
+            } else {
+                let rp = self.obj(ret_tl.size, ret_tl.align);
+                if etl.size > 0 {
+                    let src_err = self.field_pl(cp, t, 1, 0)?;
+                    let dst_err = self.field_pl(rp, ret_t, 1, 0)?;
+                    self.copy(dst_err, src_err, etl.size);
+                }
+                self.set_variant(rp, ret_t, 1)?;
+                self.load_v(rp, &ret_tl)
+            };
+            if self.inline_depth > 0 {
+                self.emit_inline_return_val(Some(rr))?;
+            } else {
+                self.emit_return(Some((rr, ret_t)))?;
+            }
+            self.b.place(cont);
+            let op = self.field_pl(cp, t, 0, 0)?;
+            return Ok(Some(self.load_v(op, &otl)));
+        }
+        Ok(None)
     }
 }
 

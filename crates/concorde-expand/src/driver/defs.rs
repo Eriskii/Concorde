@@ -325,7 +325,48 @@ impl Expander {
     }
 
     pub(super) fn has_derive(&self, n: usize) -> bool {
-        self.effective_attrs(n).iter().any(|&(lo, hi)| self.derive_head(lo, hi).is_some())
+        let a = &self.arena;
+        let t = &self.toks;
+        let mut cr: Option<usize> = None;
+        let mut tmp: Vec<(usize, usize)> = Vec::new();
+        for c in a.children(n) {
+            if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 {
+                continue;
+            }
+            let (lo, hi) = self.attr_content(c);
+            if lo >= hi {
+                continue;
+            }
+            if t.kind[lo] == kind::IDENT {
+                let sym = t.aux[lo];
+                if sym == self.names.cfg_attr && lo + 1 < hi {
+                    let cx = CfgCx { t, src: &self.src, syms: &self.syms };
+                    let cr = *cr.get_or_insert_with(|| self.crate_of(n as u32) as usize);
+                    tmp.clear();
+                    self.push_attr(&cx, cr, lo, hi, &mut tmp);
+                    if tmp.iter().any(|&(x, y)| self.derive_head(x, y).is_some()) {
+                        return true;
+                    }
+                    continue;
+                }
+                if lo + 1 < hi && kind::is_open(t.kind[lo + 1]) {
+                    if sym == self.names.derive || sym == self.names.derive_const {
+                        return true;
+                    }
+                    continue;
+                }
+                if lo + 1 >= hi
+                    || !(t.kind[lo + 1] == kind::IDENT
+                        || (t.kind[lo + 1] == kind::PUNCT && t.aux[lo + 1] == b':' as u32))
+                {
+                    continue;
+                }
+            }
+            if self.derive_head(lo, hi).is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// The name token of a `derive` / `derive_const` attribute's content `lo..hi`: `derive(..)`, or a path to it as

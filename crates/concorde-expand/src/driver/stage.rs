@@ -527,31 +527,41 @@ impl Expander {
         let n_syms = out.symbol_count();
         let mut sym_known: Vec<Option<u32>> = vec![None; n_syms];
         let (sym_lo, sym_hi) = (out.sym_lo(), out.sym_hi());
+        let mut any_unknown = false;
         for a in (first_dyn as usize)..n_syms {
             let text = &bytes[sym_lo[a] as usize..sym_hi[a] as usize];
-            sym_known[a] = self.syms.peek(&self.src, text);
-        }
-        let (okind, oaux) = (out.kind(), out.aux());
-        let mut seen_gen = vec![0u32; n_syms];
-        let mut unknowns = Vec::with_capacity(n_texts);
-        for j in 0..n_texts {
-            let gen_id = (j + 1) as u32;
-            let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
-            let mut u = Vec::new();
-            for q in t0..t1 {
-                let a = oaux[q];
-                if a >= first_dyn
-                    && a != NO_SYM
-                    && is_sym(okind[q], a)
-                    && sym_known[a as usize].is_none()
-                    && seen_gen[a as usize] != gen_id
-                {
-                    seen_gen[a as usize] = gen_id;
-                    u.push(a);
-                }
+            let k = self.syms.peek(&self.src, text);
+            if k.is_none() {
+                any_unknown = true;
             }
-            unknowns.push(u);
+            sym_known[a] = k;
         }
+        let unknowns = if !any_unknown {
+            Vec::new()
+        } else {
+            let (okind, oaux) = (out.kind(), out.aux());
+            let mut seen_gen = vec![0u32; n_syms];
+            let mut unknowns = Vec::with_capacity(n_texts);
+            for j in 0..n_texts {
+                let gen_id = (j + 1) as u32;
+                let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
+                let mut u = Vec::new();
+                for q in t0..t1 {
+                    let a = oaux[q];
+                    if a >= first_dyn
+                        && a != NO_SYM
+                        && is_sym(okind[q], a)
+                        && sym_known[a as usize].is_none()
+                        && seen_gen[a as usize] != gen_id
+                    {
+                        seen_gen[a as usize] = gen_id;
+                        u.push(a);
+                    }
+                }
+                unknowns.push(u);
+            }
+            unknowns
+        };
         Ok(DerivedLexed { which, n_texts, bytes, fs, out: Some(out), sym_known, unknowns })
     }
 
@@ -570,49 +580,65 @@ impl Expander {
         let Some(out) = out else { return Ok(None) };
         let n_syms = out.symbol_count();
         let mut map: Vec<u32> = (0..n_syms as u32).collect();
-        let mut interned = vec![false; n_syms];
-        for (a, &known) in sym_known.iter().enumerate() {
-            if let Some(id) = known {
-                map[a] = id;
-                interned[a] = true;
-            }
-        }
         let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
-        // Reserve once so `self.src.ext` never reallocates; batch contiguous runs of texts that intern no new symbol
-        // into one `src.add`, preserving byte-for-byte identical source offsets and symbol ids.
-        self.src.ext.reserve(bytes.len());
         // Per text: `(shift, ctx_base)` for the parallel write + edition-mark pass in `write_pieces`.
         let mut shift_ctx: Vec<(u32, u32)> = vec![(0, 0); n_texts];
-        let mut run_lo = 0usize;
-        for j in 0..n_texts {
-            let (t0, t1) = tok_range(j);
-            let Piece::Lexed { d, .. } = pieces[which[j]] else { unreachable!() };
-            let ctx_base = self.expansions[self.deferred[d].exp as usize].ctx_base;
-            shift_ctx[j] = (0, ctx_base);
-            pieces[which[j]] = Piece::Lexed { d, text: j, t0, t1 };
-            let needs_intern = unknowns[j].iter().any(|&a| !interned[a as usize]);
-            if !needs_intern {
-                continue;
-            }
-            let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[j + 1] as usize]);
-            let run_shift = run_base - fs[run_lo];
-            for s in &mut shift_ctx[run_lo..=j] {
-                s.0 = run_shift;
-            }
-            for &a in &unknowns[j] {
-                if !interned[a as usize] {
-                    interned[a as usize] = true;
-                    let s = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
-                    map[a as usize] = self.syms.intern(&mut self.src, s);
+        if unknowns.is_empty() {
+            for (a, &known) in sym_known.iter().enumerate() {
+                if let Some(id) = known {
+                    map[a] = id;
                 }
             }
-            run_lo = j + 1;
-        }
-        if run_lo < n_texts {
-            let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[n_texts] as usize]);
-            let run_shift = run_base - fs[run_lo];
-            for s in &mut shift_ctx[run_lo..n_texts] {
-                s.0 = run_shift;
+            let (run_base, _) = self.src.add(&bytes);
+            for j in 0..n_texts {
+                let (t0, t1) = tok_range(j);
+                let Piece::Lexed { d, .. } = pieces[which[j]] else { unreachable!() };
+                let ctx_base = self.expansions[self.deferred[d].exp as usize].ctx_base;
+                shift_ctx[j] = (run_base, ctx_base);
+                pieces[which[j]] = Piece::Lexed { d, text: j, t0, t1 };
+            }
+        } else {
+            let mut interned = vec![false; n_syms];
+            for (a, &known) in sym_known.iter().enumerate() {
+                if let Some(id) = known {
+                    map[a] = id;
+                    interned[a] = true;
+                }
+            }
+            // Reserve once so `self.src.ext` never reallocates; batch contiguous runs of texts that intern no new
+            // symbol into one `src.add`, preserving byte-for-byte identical source offsets and symbol ids.
+            self.src.ext.reserve(bytes.len());
+            let mut run_lo = 0usize;
+            for j in 0..n_texts {
+                let (t0, t1) = tok_range(j);
+                let Piece::Lexed { d, .. } = pieces[which[j]] else { unreachable!() };
+                let ctx_base = self.expansions[self.deferred[d].exp as usize].ctx_base;
+                shift_ctx[j] = (0, ctx_base);
+                pieces[which[j]] = Piece::Lexed { d, text: j, t0, t1 };
+                let needs_intern = unknowns[j].iter().any(|&a| !interned[a as usize]);
+                if !needs_intern {
+                    continue;
+                }
+                let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[j + 1] as usize]);
+                let run_shift = run_base - fs[run_lo];
+                for s in &mut shift_ctx[run_lo..=j] {
+                    s.0 = run_shift;
+                }
+                for &a in &unknowns[j] {
+                    if !interned[a as usize] {
+                        interned[a as usize] = true;
+                        let s = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
+                        map[a as usize] = self.syms.intern(&mut self.src, s);
+                    }
+                }
+                run_lo = j + 1;
+            }
+            if run_lo < n_texts {
+                let (run_base, _) = self.src.add(&bytes[fs[run_lo] as usize..fs[n_texts] as usize]);
+                let run_shift = run_base - fs[run_lo];
+                for s in &mut shift_ctx[run_lo..n_texts] {
+                    s.0 = run_shift;
+                }
             }
         }
         let crate_sym = self.syms.find(&self.src, b"__concorde_crate");

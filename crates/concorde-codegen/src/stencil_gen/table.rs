@@ -290,6 +290,7 @@ pub fn metal_defines() -> String {
         ("OP_SUBI", OP_SUBI),
         ("OP_ANDI", OP_ANDI),
         ("OP_ORI", OP_ORI),
+        ("OP_XORI", OP_XORI),
         ("OP_SHLI", OP_SHLI),
         ("OP_LSHRI", OP_LSHRI),
         ("OP_ASHRI", OP_ASHRI),

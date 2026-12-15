@@ -79,6 +79,9 @@ impl Tables {
     #[inline]
     pub fn op_prod_kind(&self, op: &Op) -> u32 {
         if op.code == OP_CONST {
+            if const_direct_reg(op) != 0 {
+                return 0;
+            }
             return match op.ty {
                 TY_I8 => 1,
                 TY_I16 => 2,
@@ -348,6 +351,18 @@ fn cache_reg(k: u32) -> u32 {
     }
 }
 
+/// Cache register `rd` (`12..=15` / `19..=26`) when `OP_CONST` writes directly into `w/x{rd}` via `movz`/`movn`/`movk`
+/// with zero stack store and zero `mov rd, r0` (omitting `r0` entirely), else `0`. Twin of `const_direct_reg` in
+/// `cg_prelude.metal`.
+#[inline]
+pub fn const_direct_reg(op: &Op) -> u32 {
+    if op.code == OP_CONST && (op.flags & FLAG_REG_ONLY_D) != 0 && (op.ty <= TY_I64 || op.ty == TY_PTR) {
+        cache_reg(unpack_fd(op.flags))
+    } else {
+        0
+    }
+}
+
 /// Direct register-patched ARM64 instruction count (`0`, `1`, `2`, `3`, or `4` words, else `NO_DIRECT`) when all
 /// operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x15` / `x19..x26`) and any
 /// scalar output is register-only (`FLAG_REG_ONLY_D`). Twin of `direct_reg_words` in `cg_prelude.metal`.
@@ -373,12 +388,15 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
                 NO_DIRECT
             }
         }
-        OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_ASHR => {
+        OP_ADD | OP_SUB | OP_MUL | OP_SHL | OP_LSHR | OP_ASHR => {
             if rb != 0 && rd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) {
                 1
             } else {
                 NO_DIRECT
             }
+        }
+        OP_AND | OP_OR | OP_XOR => {
+            if rb != 0 && rd != 0 && reg_only && (ty <= TY_I64 || ty == TY_PTR) { 1 } else { NO_DIRECT }
         }
         OP_ADDI | OP_SUBI => {
             if rd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) && op.b < 4096 {
@@ -387,22 +405,33 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
                 NO_DIRECT
             }
         }
-        OP_ANDI | OP_ORI => {
+        OP_ANDI | OP_ORI | OP_XORI => {
             let b = op.b;
-            let imm_ok = b < 65536 && (b == 0 || (b & (b + 1)) == 0 || (b & (b - 1)) == 0);
-            if rd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) && imm_ok {
-                if op.code == OP_ORI && b == 0 && ra == rd { 0 } else { 1 }
+            let max_b = if ty == TY_I8 { 256u32 } else { 65536u32 };
+            let imm_ok = b < max_b && (b == 0 || (b & (b + 1)) == 0 || (b & (b - 1)) == 0);
+            if rd != 0 && reg_only && (ty <= TY_I64 || ty == TY_PTR) && imm_ok {
+                if (op.code == OP_ORI || op.code == OP_XORI) && b == 0 && ra == rd { 0 } else { 1 }
             } else {
                 NO_DIRECT
             }
         }
-        OP_SHLI | OP_LSHRI | OP_ASHRI => {
+        OP_SHLI | OP_ASHRI => {
             let width = if ty == TY_I64 || ty == TY_PTR { 64u32 } else { 32u32 };
             if rd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) && op.b < width {
                 1
             } else {
                 NO_DIRECT
             }
+        }
+        OP_LSHRI => {
+            let max_sh = match ty {
+                TY_I8 => 8u32,
+                TY_I16 => 16u32,
+                TY_I32 => 32u32,
+                TY_I64 | TY_PTR => 64u32,
+                _ => 0u32,
+            };
+            if rd != 0 && reg_only && max_sh != 0 && op.b < max_sh { 1 } else { NO_DIRECT }
         }
         OP_NEG | OP_NOT => {
             if rd != 0 && reg_only && (ty == TY_I32 || ty == TY_I64) { 1 } else { NO_DIRECT }
@@ -520,7 +549,7 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
         OP_ASHR => 0x1AC0_2800 | sf | (rb << 16) | (ra << 5) | rd,
         OP_ADDI => 0x1100_0000 | sf | (op.b << 10) | (ra << 5) | rd,
         OP_SUBI => 0x5100_0000 | sf | (op.b << 10) | (ra << 5) | rd,
-        OP_ANDI | OP_ORI => {
+        OP_ANDI | OP_ORI | OP_XORI => {
             if op.b == 0 {
                 return if op.code == OP_ANDI {
                     0x2A1F_03E0 | sf | rd
@@ -530,10 +559,12 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
             }
             let base = if op.code == OP_ANDI {
                 if wide { 0x9240_0000 } else { 0x1200_0000 }
+            } else if op.code == OP_ORI {
+                if wide { 0xB240_0000 } else { 0x3200_0000 }
             } else if wide {
-                0xB240_0000
+                0xD240_0000
             } else {
-                0x3200_0000
+                0x5200_0000
             };
             if (op.b & (op.b + 1)) == 0 {
                 let imms = op.b.count_ones() - 1;

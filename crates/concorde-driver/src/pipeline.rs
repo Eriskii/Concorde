@@ -127,11 +127,8 @@ pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, Str
 pub(crate) fn host_report(cfg: &Cfg, sc: &Score, err: Option<&String>) {
     if cfg.timings {
         sc.print(&cfg.file, err);
-    } else if sc.reach_stubs > 0 {
-        eprintln!(
-            "concorde: warning: {} functions the proc-macro host reaches failed to compile and abort if called",
-            sc.reach_stubs
-        );
+    } else if let Some(msg) = sc.reach_stub_warning(true) {
+        eprintln!("{msg}");
     }
 }
 
@@ -147,11 +144,8 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
     }
     if cfg.timings || (cfg.keep_going && r.is_err()) {
         sc.print(&cfg.file, r.as_ref().err());
-    } else if sc.reach_stubs > 0 {
-        eprintln!(
-            "concorde: warning: {} functions reachable from main failed to compile and abort if called (--timings lists why)",
-            sc.reach_stubs
-        );
+    } else if let Some(msg) = sc.reach_stub_warning(false) {
+        eprintln!("{msg}");
     }
     r
 }

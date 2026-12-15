@@ -342,14 +342,39 @@ pub fn splice(
     let mut by_size: Vec<usize> = (0..order.len()).collect();
     by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
     // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept in disjoint lock-free slots.
+    // Concurrently prefault `old` on one `Qos::Utility` helper thread so Pass 2 never contends across 16 workers on
+    // XNU's per-VM-object page-fault lock.
+    let mut old = Vec::<u32>::with_capacity(n_old);
     let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
     let walked_ptr = Dst(walked.as_mut_ptr());
-    ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-        let j = by_size[k];
-        let w = emit(&shared, ld, order[j].1);
-        // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
-        unsafe { walked_ptr.write(j, Some(w)) };
-    });
+    if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
+        let old_addr = old.as_mut_ptr() as usize;
+        let touch_len = if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 };
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                let step = (concorde_cpu::page_size() / std::mem::size_of::<u32>()).max(1);
+                let ptr = old_addr as *mut u32;
+                for idx in (0..touch_len).step_by(step) {
+                    // SAFETY: `idx < touch_len <= old.capacity()` and Pass 1 does not access `old`; scope joins before Pass 2.
+                    unsafe { std::ptr::write_volatile(ptr.add(idx), 0) };
+                }
+            });
+            ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+                let j = by_size[k];
+                let w = emit(&shared, ld, order[j].1);
+                // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
+                unsafe { walked_ptr.write(j, Some(w)) };
+            });
+        });
+    } else {
+        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+            let j = by_size[k];
+            let w = emit(&shared, ld, order[j].1);
+            // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
+            unsafe { walked_ptr.write(j, Some(w)) };
+        });
+    }
     let walked: Vec<Walked> = walked.into_iter().map(|w| w.expect("every file walked")).collect();
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
         let at = ex.arena.tok_lo.get(g as usize).and_then(|&t| ex.locate(t as usize));
@@ -368,8 +393,10 @@ pub fn splice(
     if total as usize > cols.cap() {
         return Err(format!("splice: {total} nodes for columns of {} (subtree sizes overlap)", cols.cap()));
     }
+    if old.capacity() < total as usize {
+        old.reserve(total as usize);
+    }
     // Pass 2: every file's rows and runs written in place.
-    let mut old = Vec::<u32>::with_capacity(total as usize);
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     let head_cap = AtomicUsize::new(0);
     // The first node (lowest) of a file whose nodes do not nest.

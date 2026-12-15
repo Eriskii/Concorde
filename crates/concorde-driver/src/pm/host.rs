@@ -180,6 +180,7 @@ pub struct Host {
     rx_msg: Vec<u8>,
     /// Last crate environment index sent to this host (`b'K'`); `None` before the first invocation.
     last_crate: Option<usize>,
+    killed: bool,
     timeout: Duration,
     /// `(proc-macro crate index, decl)` in the host's numbering.
     pub decls: Vec<(u32, PmDecl)>,
@@ -219,6 +220,7 @@ impl Host {
             rx_len: 0,
             rx_msg: Vec::with_capacity(IO_BUF_CAP),
             last_crate: None,
+            killed: false,
             timeout: Duration::from_secs(secs),
             decls: vec![],
         })
@@ -618,10 +620,21 @@ impl PmHost for Host {
     }
 }
 
+impl Host {
+    /// Signals shutdown and kills the child process immediately without waiting, so `Hosts::drop` can terminate all
+    /// host processes in parallel before reaping them.
+    pub(crate) fn kill_now(&mut self) {
+        if !self.killed {
+            self.killed = true;
+            let _ = self.send(b"Q");
+            let _ = self.child.kill();
+        }
+    }
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.send(b"Q");
-        let _ = self.child.kill();
+        self.kill_now();
         let _ = self.child.wait();
     }
 }

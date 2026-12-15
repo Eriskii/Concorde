@@ -40,12 +40,10 @@ pub(crate) struct Tail {
     pub tb: upload::TokBufs,
     pub reserve: Option<concorde_ty::Reserve>,
     pub warm: Option<(concorde_gpu::PendingBatch, concorde_gpu::PendingBatch)>,
-    /// The splice's room: an upper bound of the arena it makes.
-    pub est: usize,
 }
 
 /// Upper bound on spliced column capacity for `ex`: includes headroom for synthesized `mod_root` `ITEM_LIST` nodes
-/// and glob fn-delegation nodes so `splice` never fails when macro-heavy graphs exceed the initial `est`.
+/// and glob fn-delegation nodes so `splice` never fails when macro-heavy graphs exceed the initial estimate.
 fn splice_need(ex: &Expander) -> usize {
     ex.arena.len() + ex.mod_root.len() + (ex.arena.len() / 16).max(4096)
 }
@@ -59,7 +57,6 @@ impl Tail {
             tb: upload::TokBufs::alloc(ctx, ex)?,
             reserve: Some(concorde_ty::Reserve::new(ctx, n)?),
             warm: None,
-            est: n,
         })
     }
 }
@@ -73,7 +70,7 @@ impl Tail {
 pub(crate) struct NextTail(std::thread::JoinHandle<Result<SendTail, String>>);
 
 /// The parts of a `Tail` on their way from the thread that made them.
-struct SendTail(splice::Cols, upload::TokBufs, concorde_ty::Reserve, usize);
+struct SendTail(splice::Cols, upload::TokBufs, concorde_ty::Reserve);
 
 // SAFETY: Metal buffers (atomic reference counts, usable from any thread), moved whole; the context they were allocated
 // with stays on the thread that made them.
@@ -106,20 +103,20 @@ impl NextTail {
             let cols = splice::Cols::alloc(&ctx, n_cap)?.prefault_async(n_touch);
             let tb = upload::TokBufs::alloc_cap(&ctx, nt_cap, ns_cap)?.prefault_async(nt_touch, ns_touch);
             let reserve = concorde_ty::Reserve::new(&ctx, n_cap)?;
-            let t = SendTail(cols.join(), tb.join(), reserve, n_cap);
+            let t = SendTail(cols.join(), tb.join(), reserve);
             Ok(t)
         }))
     }
 
     /// The buffers (their residency started on `ctx`), or `None` (`Tail::fresh` then).
     pub(crate) fn finish(self, ctx: &MetalContext) -> Option<Tail> {
-        let SendTail(cols, tb, reserve, est) = self.0.join().ok()?.ok()?;
+        let SendTail(cols, tb, reserve) = self.0.join().ok()?.ok()?;
         let (tw, tbytes) = tb.columns();
         let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
         let warm = upload::make_resident(ctx, &words, &tbytes, &[]).ok()?;
         let warm_tables = upload::make_resident(ctx, &[], &[], reserve.buffers()).ok()?;
         drop(words);
-        Some(Tail { cols, tb, reserve: Some(reserve), warm: Some((warm, warm_tables)), est })
+        Some(Tail { cols, tb, reserve: Some(reserve), warm: Some((warm, warm_tables)) })
     }
 }
 
@@ -143,7 +140,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
 ) -> Result<(Front, R), String> {
     // The crates spliced (`..limit`, all with `None`), and the first crate whose bodies get their paths (all with `None`).
     let (limit, own) = crates;
-    let Tail { cols, tb, reserve, warm, est } = tail;
+    let Tail { cols, tb, reserve, warm } = tail;
     let mut reserve = reserve;
     let unresolved_calls = ex.pending_calls();
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread
@@ -155,12 +152,14 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         warm.wait()?;
         warm_tables.wait()?;
     }
-    // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
-    // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
-    // them. Skipped when `CONCORDE_DEFER_GPU_LOCK=1` is set so the GPU lock isn't acquired until `resolve`.
+    // The resolver's limit-sized tables, for a tight upper bound of the spliced arena (`need`, not the oversized
+    // pre-allocation `est`), made resident while the CPU splices (the GPU is idle then): otherwise the resolver's
+    // first command buffer waits for them. Skipped when `CONCORDE_DEFER_GPU_LOCK=1` is set so the GPU lock isn't
+    // acquired until `resolve`.
     let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let need = splice_need(&ex);
-    let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, est.max(need), ex.crates.len() + 1)?;
+    let n_crates_res = limit.unwrap_or(ex.crates.len()).min(ex.crates.len()) + 1;
+    let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, need, n_crates_res)?;
     let resolve_warm = if defer_gpu_lock {
         None
     } else {

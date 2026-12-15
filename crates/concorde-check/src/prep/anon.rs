@@ -74,9 +74,25 @@ fn has_candidate_memo(tcx: &Tcx, t: u32, memo: &mut [u8]) -> bool {
     if m != 0 {
         return m == 2;
     }
+    let [kd, a, b, _] = tcx.ent(t);
+    if matches!(
+        kd,
+        tk::BOOL
+            | tk::CHAR
+            | tk::STR
+            | tk::NEVER
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::FOREIGN
+            | tk::PARAM
+            | tk::INFER
+    ) {
+        memo[t as usize] = 1;
+        return false;
+    }
     // Mark in-progress as false to guard against any unexpected cycle.
     memo[t as usize] = 1;
-    let [kd, a, b, _] = tcx.ent(t);
     let check_arg = |c: u32, memo: &mut [u8]| {
         if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate_memo(tcx, c, memo) }
     };
@@ -720,7 +736,7 @@ pub(super) fn anon_consts(
             })
             .collect()
     }
-    let ((tref_recs, self_recs), mut cands) = if threads > 1 && defs_slice.len() >= 16_384 {
+    let ((tref_recs, self_recs), mut cands) = if threads > 1 && defs_slice.len() >= 131_072 {
         let parts = threads.min(8);
         let per = defs_slice.len().div_ceil(parts);
         let kinds_ref = &kinds;
@@ -866,13 +882,14 @@ pub(super) fn anon_consts(
                         rec.self_ty = nt;
                     }
                     if rec.tref != 0 && rec.tref != u32::MAX {
-                        let mut l = tcx.list(rec.tref).to_vec();
-                        if l.first() == Some(&t) {
+                        let replaced = tcx.list(rec.tref).first() == Some(&t);
+                        if replaced {
+                            let mut l = tcx.list(rec.tref).to_vec();
                             l[0] = nt;
                             rec.tref = tcx.intern_list(&l);
                         }
                         // A header without errors now takes part in selection.
-                        if l.iter().all(|&x| x & CONST_TAG != 0 || !has_candidate(tcx, x)) {
+                        if tcx.list(rec.tref).iter().all(|&x| x & CONST_TAG != 0 || !has_candidate(tcx, x)) {
                             rec.flags &= !concorde_ty::index::iflag::ERROR;
                         }
                     } else if !has_candidate(tcx, nt) {

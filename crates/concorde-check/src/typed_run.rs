@@ -758,6 +758,9 @@ pub fn run_typed_shared<'w>(
                         if let Some(old) = solver.replace(s) {
                             graves.lock().unwrap().push(old.into_owned());
                         }
+                        if let Some(sc) = scratch.as_mut() {
+                            sc.infer_ty0.clear();
+                        }
                         on = (t, Some(table.view()));
                         *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     }
@@ -834,6 +837,9 @@ pub fn run_typed_shared<'w>(
                         let s = Solver::with_envs(w, t.clone(), table.view());
                         if let Some(old) = solver.replace(s) {
                             graves.lock().unwrap().push(old.into_owned());
+                        }
+                        if let Some(sc) = scratch.as_mut() {
+                            sc.infer_ty0.clear();
                         }
                         let old_gpu = std::mem::replace(&mut gpu_tcx, co_check::GpuTcx::new(t));
                         gpu_graves.lock().unwrap().push(old_gpu);

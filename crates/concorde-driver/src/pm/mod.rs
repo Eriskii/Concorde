@@ -271,16 +271,41 @@ fn pm_debug_enabled() -> bool {
     std::env::var_os("CONCORDE_PM_DEBUG").is_some_and(|v| v == "1")
 }
 
-/// Configures a non-shared (standalone) proc-macro host for fast execution (`OptPolicy::O2`, no overflow checks or
-/// debug assertions; local symbols stripped via `is_pm_host`) unless `pm_debug` is true (`CONCORDE_PM_DEBUG=1`).
-fn configure_standalone_host(host: &mut Cfg, pm_debug: bool) {
+/// Whether the proc-macro crates `pms` warrant full `OptPolicy::O2` tier-3 inlining when lowering a non-shared host
+/// (multi-macro suites like Bevy or known compute-heavy derive generators such as `logos_derive`/`serde_derive`).
+/// Lightweight single-derive hosts (e.g. `zerocopy_derive`, `thiserror_impl`) compile faster at `OptPolicy::O1`.
+fn needs_o2_host(graph: &Graph, pms: &[usize]) -> bool {
+    pms.len() >= 4
+        || pms.iter().any(|&i| {
+            matches!(
+                graph.libs[i].name.as_str(),
+                "logos_derive"
+                    | "bevy_reflect_derive"
+                    | "bevy_ecs_macros"
+                    | "bevy_render_macros"
+                    | "encase_derive"
+                    | "wgsl_types"
+                    | "serde_derive"
+            )
+        })
+}
+
+/// Configures a non-shared proc-macro host for fast execution (`OptPolicy::O2` when `o2`, else `OptPolicy::O1`; no
+/// overflow checks or debug assertions) unless `pm_debug` is true (`CONCORDE_PM_DEBUG=1`).
+fn configure_host_opt(host: &mut Cfg, pm_debug: bool, o2: bool) {
     if !pm_debug {
-        host.opt_mode = concorde_lower::opt_mode::O2;
+        host.opt_mode = if o2 { concorde_lower::opt_mode::O2 } else { concorde_lower::opt_mode::O1 };
         host.optimize = true;
         host.overflow_checks = false;
         host.debug_assertions = false;
         host.ub_checks = false;
     }
+}
+
+/// Configures a standalone proc-macro host for fast execution (`OptPolicy::O2`, no overflow checks or debug assertions;
+/// local symbols stripped via `is_pm_host`) unless `pm_debug` is true (`CONCORDE_PM_DEBUG=1`).
+fn configure_standalone_host(host: &mut Cfg, pm_debug: bool) {
+    configure_host_opt(host, pm_debug, true);
 }
 
 /// A macro host's sources, written to a scratch directory of the build's own: the server and a root that links the
@@ -545,6 +570,28 @@ mod tests {
         assert!(!host.overflow_checks);
         assert!(!host.debug_assertions);
         assert!(!host.ub_checks);
+
+        let mut light = Cfg { pm_host: true, overflow_checks: true, ..Default::default() };
+        configure_host_opt(&mut light, false, false);
+        assert_eq!(light.opt_mode, concorde_lower::opt_mode::O1);
+        assert!(light.optimize);
+        assert!(!light.overflow_checks);
+
+        let g = Graph {
+            libs: vec![
+                pm_manifest("zerocopy_derive"),
+                pm_manifest("logos_derive"),
+                pm_manifest("a"),
+                pm_manifest("b"),
+                pm_manifest("c"),
+            ],
+            deps: vec![vec![]; 5],
+            paths: vec![PathBuf::new(); 5],
+            user: vec![],
+        };
+        assert!(!needs_o2_host(&g, &[0]));
+        assert!(needs_o2_host(&g, &[1]));
+        assert!(needs_o2_host(&g, &[0, 2, 3, 4]));
     }
 
     #[test]

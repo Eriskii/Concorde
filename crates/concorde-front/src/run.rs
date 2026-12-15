@@ -346,7 +346,6 @@ fn finish_tail(
     ctx: &MetalContext,
     pending: &mut Option<(splice::Prefault, upload::PrefaultToks, Option<concorde_gpu::PendingBatch>)>,
     reserve: &mut Option<concorde_ty::Reserve>,
-    est: usize,
     tail: &mut Option<Tail>,
 ) -> Result<(), String> {
     let Some((prefault, prefault_toks, warm_tables)) = pending.take() else {
@@ -363,7 +362,7 @@ fn finish_tail(
         }
         None => None,
     };
-    *tail = Some(Tail { cols, tb, reserve: reserve.take(), warm, est });
+    *tail = Some(Tail { cols, tb, reserve: reserve.take(), warm });
     Ok(())
 }
 
@@ -556,7 +555,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let room = Some((ld.n_tokens / 2, ld.n_nodes * 2));
             let skip = ex.pm_dependent_crates();
             crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, &mut || {
-                finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)
+                finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
             })?;
             tm.bodies = ms(tb);
         }
@@ -571,7 +570,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             tm.expand = ms(t) - tm.bodies;
             // The parser's dropped buffers are not kept past the host's world.
             drop(recycling.take());
-            finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
+            finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
             let size = crate::world::NextTail::size_after(&ex, &ld);
@@ -623,7 +622,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
         let room = (!pm_split).then_some((ld.n_tokens / 2, ld.n_nodes * 2));
         crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], &mut || {
-            finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)
+            finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
         })?;
         tm.bodies += ms(t);
         syntax_errors(&ex)?;
@@ -633,7 +632,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         ex.clean_entry_points(krate);
     }
     drop(recycling);
-    finish_tail(&ctx, &mut pending_tail, &mut reserve, est, &mut tail)?;
+    finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
     let tail = match tail.take() {
         Some(t) => t,
         None => Tail::fresh(&ctx, &ex)?,

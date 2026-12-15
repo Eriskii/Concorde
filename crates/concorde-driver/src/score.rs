@@ -40,6 +40,8 @@ pub struct Score {
     pub ok: [usize; class::N],
     pub stubbed: [usize; class::N],
     pub reach_stubs: usize,
+    /// First reachable stub (`"{name}: {reason}"`) for zero-cost 1-line warnings when `reach_stubs > 0`.
+    pub first_reach_stub: Option<String>,
     /// Functions lowered fine but rejected by the back end (stubbed in place).
     pub codegen_stubs: usize,
     pub user_stubs: usize,
@@ -210,6 +212,9 @@ impl Score {
             }
             if st.reachable {
                 s.reach_stubs += 1;
+                if s.first_reach_stub.is_none() {
+                    s.first_reach_stub = Some(format!("{}: {}", st.name, st.reason));
+                }
                 if s.reach_examples.len() < 8 {
                     s.reach_examples.push(format!("{}: {}", st.name, st.reason));
                 }
@@ -238,19 +243,59 @@ impl Score {
             self.roots_stubbed[i] += l.roots_stubbed[i];
         }
         self.reach_stubs += l.reach_stubs;
+        if self.first_reach_stub.is_none() {
+            self.first_reach_stub = l.first_reach_stub;
+        }
         self.reach_examples.extend(l.reach_examples);
         self.user_stubs += l.user_stubs;
     }
 
     /// Fast path when no scoreboard is printed (`!cfg.timings && !cfg.keep_going`): counts only reachable lowering
-    /// stubs without normalizing strings, allocating maps, or spawning a scoreboard thread.
+    /// stubs and records the first reachable stub's name and reason (zero cost when `reach_stubs == 0`).
     pub fn take_lowering_reach(&mut self, ls: &Stats) {
-        self.reach_stubs += ls.stubs.iter().filter(|s| s.reachable).count();
+        for st in &ls.stubs {
+            if st.reachable {
+                self.reach_stubs += 1;
+                if self.first_reach_stub.is_none() {
+                    self.first_reach_stub = Some(format!("{}: {}", st.name, st.reason));
+                }
+            }
+        }
     }
 
-    /// Fast path when no scoreboard is printed: counts only reachable back-end rejections without allocating.
-    pub fn take_rejected_reach(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats) {
-        self.reach_stubs += rj.iter().filter(|r| ls.reachable.get(r.func) == Some(&true)).count();
+    /// Fast path when no scoreboard is printed: counts only reachable back-end rejections and records the first
+    /// reachable rejection's name and reason (zero cost when `reach_stubs == 0`).
+    pub fn take_rejected_reach(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
+        for r in rj {
+            if ls.reachable.get(r.func) == Some(&true) {
+                self.reach_stubs += 1;
+                if self.first_reach_stub.is_none() {
+                    self.first_reach_stub = Some(format!("{}: {}", ls.name(r.func, paths), r.reason));
+                }
+            }
+        }
+    }
+
+    /// One-line warning emitted when `reach_stubs > 0` without `--timings`, naming the first reachable stub.
+    pub fn reach_stub_warning(&self, host: bool) -> Option<String> {
+        if self.reach_stubs == 0 {
+            return None;
+        }
+        let n = self.reach_stubs;
+        Some(match (host, self.first_reach_stub.as_deref()) {
+            (true, Some(first)) => format!(
+                "concorde: warning: {n} functions the proc-macro host reaches failed to compile and abort if called (first: {first})"
+            ),
+            (true, None) => format!(
+                "concorde: warning: {n} functions the proc-macro host reaches failed to compile and abort if called"
+            ),
+            (false, Some(first)) => format!(
+                "concorde: warning: {n} functions reachable from main failed to compile and abort if called (first: {first}; --timings lists all)"
+            ),
+            (false, None) => format!(
+                "concorde: warning: {n} functions reachable from main failed to compile and abort if called (--timings lists why)"
+            ),
+        })
     }
 
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
@@ -269,8 +314,14 @@ impl Score {
             let reachable = ls.reachable.get(r.func) == Some(&true);
             if reachable {
                 self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 {
-                    self.reach_examples.push(format!("{}: {}", ls.name(r.func, paths), r.reason));
+                if self.first_reach_stub.is_none() || self.reach_examples.len() < 8 {
+                    let entry = format!("{}: {}", ls.name(r.func, paths), r.reason);
+                    if self.first_reach_stub.is_none() {
+                        self.first_reach_stub = Some(entry.clone());
+                    }
+                    if self.reach_examples.len() < 8 {
+                        self.reach_examples.push(entry);
+                    }
                 }
             }
             if ls.user.get(r.func) == Some(&true) {
@@ -388,5 +439,94 @@ impl Score {
             None => "yes".into(),
         };
         e(format!("  runnable: {runnable}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::Rejected;
+    use concorde_lower::{Stub, worklist::What};
+
+    fn stub(name: &str, reason: &str, reachable: bool, fid: u32) -> Stub {
+        Stub { class: class::FN, reason: reason.into(), reachable, user: false, name: name.into(), fid }
+    }
+
+    #[test]
+    fn first_reach_stub_zero_when_only_unreachable_stubs() {
+        let ls = Stats {
+            stubs: vec![stub("dead::a", "unsupported op", false, 0)],
+            reachable: vec![false, false],
+            what: vec![What::NONE, What::NONE],
+            ..Default::default()
+        };
+        let paths = DefPaths::default();
+        let mut sc = Score::default();
+        sc.take_lowering_reach(&ls);
+        sc.take_rejected_reach(&[Rejected { func: 1, reason: "bad imm".into() }], &ls, &paths);
+        assert_eq!(sc.reach_stubs, 0);
+        assert_eq!(sc.first_reach_stub, None);
+        assert_eq!(sc.reach_stub_warning(false), None);
+        assert_eq!(sc.reach_stub_warning(true), None);
+    }
+
+    #[test]
+    fn first_reach_stub_fast_path_captures_first_lowering_and_rejection() {
+        let mut paths = DefPaths::default();
+        paths.push_child(u32::MAX, "core::array::try_from_fn");
+        let ls = Stats {
+            stubs: vec![
+                stub("dead::ignored", "never reached", false, 0),
+                stub("core::array::try_from_fn", "unresolved try output", true, 1),
+                stub("core::ops::second", "second stub", true, 2),
+            ],
+            reachable: vec![false, true, true],
+            what: vec![What::NONE, What { kind: 0, def: 0, owner: u32::MAX }, What::NONE],
+            ..Default::default()
+        };
+        let mut sc = Score::default();
+        sc.take_lowering_reach(&ls);
+        assert_eq!(sc.reach_stubs, 2);
+        assert_eq!(sc.first_reach_stub.as_deref(), Some("core::array::try_from_fn: unresolved try output"));
+        let w_prog = sc.reach_stub_warning(false).unwrap();
+        assert!(w_prog.contains("2 functions reachable from main"));
+        assert!(w_prog.contains("(first: core::array::try_from_fn: unresolved try output; --timings lists all)"));
+        let w_host = sc.reach_stub_warning(true).unwrap();
+        assert!(w_host.contains("2 functions the proc-macro host reaches"));
+        assert!(w_host.contains("(first: core::array::try_from_fn: unresolved try output)"));
+
+        // When lowering had zero reachable stubs, a reachable codegen rejection populates `first_reach_stub`.
+        let ls_rej = Stats {
+            reachable: vec![false, true],
+            what: vec![What::NONE, What { kind: 0, def: 0, owner: u32::MAX }],
+            ..Default::default()
+        };
+        let mut sc2 = Score::default();
+        sc2.take_lowering_reach(&ls_rej);
+        sc2.take_rejected_reach(
+            &[
+                Rejected { func: 0, reason: "unreachable".into() },
+                Rejected { func: 1, reason: "stencil missing".into() },
+            ],
+            &ls_rej,
+            &paths,
+        );
+        assert_eq!(sc2.reach_stubs, 1);
+        assert_eq!(sc2.first_reach_stub.as_deref(), Some("core::array::try_from_fn: stencil missing"));
+    }
+
+    #[test]
+    fn first_reach_stub_full_path_skips_tls_zeroed_notes() {
+        let ls = Stats {
+            tls_zeroed: vec!["std::tls::FOO: non-const init".into()],
+            stubs: vec![stub("std::ops::try_fold", "missing proj", true, 3)],
+            ..Default::default()
+        };
+        let l = Score::of_lowering(&ls, vec![]);
+        let mut sc = Score::default();
+        sc.take_lowering(l);
+        assert_eq!(sc.reach_stubs, 1);
+        assert_eq!(sc.first_reach_stub.as_deref(), Some("std::ops::try_fold: missing proj"));
+        assert_eq!(sc.reach_examples[0], "thread-local starts zeroed: std::tls::FOO: non-const init");
     }
 }

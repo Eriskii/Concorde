@@ -177,8 +177,10 @@ pub(crate) fn codegen(
     let t = Instant::now();
     let span = trace::span("codegen");
     // Only build the full scoreboard (normalizing 3.7k+ stub strings into maps) when it will actually be printed or
-    // dumped (`--timings`, `--keep-going`, or `CONCORDE_FAIL_LIST`); normal builds only need `sc.reach_stubs`.
-    let want_score = cfg.timings || cfg.keep_going || std::env::var_os("CONCORDE_FAIL_LIST").is_some();
+    // dumped (`--timings`, non-host `--keep-going`, or `CONCORDE_FAIL_LIST`); normal and proc-macro host builds only
+    // need `sc.reach_stubs` + `sc.first_reach_stub` (`host_report` only prints the scoreboard under `CONCORDE_PM_TIMINGS`).
+    let want_score =
+        cfg.timings || (cfg.keep_going && !cfg.pm_host) || std::env::var_os("CONCORDE_FAIL_LIST").is_some();
     let (cg, lowered) = std::thread::scope(|scope| {
         if let Some(a) = awake {
             scope.spawn(move || drop(a));
@@ -246,7 +248,7 @@ pub(crate) fn codegen(
     if want_score {
         sc.take_rejected(&rejected, ls, paths);
     } else {
-        sc.take_rejected_reach(&rejected, ls);
+        sc.take_rejected_reach(&rejected, ls, paths);
     }
     let who = if used_gpu { "gpu" } else { "cpu" };
     sc.stage(&format!("codegen + link + sign ({who})"), ms(t));

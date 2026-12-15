@@ -93,7 +93,7 @@ pub fn random_module(ctx: &MetalContext, seed: u64, p: &Params) -> Result<Module
                 }
                 OP_MEMCPY => b = rng.below(300) as u32,
                 OP_ADDI | OP_SUBI => b = if rng.below(2) == 0 { rng.below(4096) as u32 } else { rng.next_u64() as u32 },
-                OP_ANDI | OP_ORI => b = rng.below(65536) as u32,
+                OP_ANDI | OP_ORI | OP_XORI => b = rng.below(65536) as u32,
                 OP_SHLI | OP_LSHRI | OP_ASHRI => b = rng.below(8) as u32,
                 _ => {}
             }

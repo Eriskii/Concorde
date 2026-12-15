@@ -438,9 +438,13 @@ impl<'m> Interp<'m> {
                     let v = self.arith(op.code, ty, x, y)?;
                     self.wr(ty, d, v)?;
                 }
-                OP_ADDI..=OP_ASHRI => {
+                OP_ADDI..=OP_ASHRI | OP_XORI => {
                     let x = self.rd(ty, a)?;
-                    let code = [OP_ADD, OP_SUB, OP_AND, OP_OR, OP_SHL, OP_LSHR, OP_ASHR][(op.code - OP_ADDI) as usize];
+                    let code = if op.code == OP_XORI {
+                        OP_XOR
+                    } else {
+                        [OP_ADD, OP_SUB, OP_AND, OP_OR, OP_SHL, OP_LSHR, OP_ASHR][(op.code - OP_ADDI) as usize]
+                    };
                     let v = self.arith(code, ty, x, b as u128)?;
                     self.wr(ty, d, v)?;
                 }

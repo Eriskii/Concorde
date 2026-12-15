@@ -218,41 +218,120 @@ fn ctx_tables_into(ex: &Expander, m: &Merged, out: &mut [u32]) {
     let (crates_out, rest) = out.split_at_mut(n);
     let (opaque_out, rest) = rest.split_at_mut(n);
     let (strip_out, defs_out) = rest.split_at_mut(n);
-    for (c, dst) in crates_out.iter_mut().enumerate() {
-        let cr = ex.hyg.dollar_crate_macro(c as u32).map_or(NONE, |m| ex.macros[m as usize].crate_id as u32);
-        // A context of a crate that is not spliced (the program's, in the host's world of a shared build) has no
-        // tokens in the arena; it names no crate here.
-        *dst = if cr != NONE && cr < n_crates { cr } else { NONE };
-    }
-    for c in 0..n {
-        let d = ex.hyg.ctx[c];
-        opaque_out[c] = if c == 0 {
-            NONE
-        } else if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
-            let mac = ex.hyg.expn.get(d.expn as usize).and_then(|e| ex.macros.get(e.macro_id as usize));
-            mac.and_then(|mi| m.opaque_defs.get(&mi.def_node)).copied().unwrap_or(NONE)
-        } else if (d.parent as usize) < c {
-            opaque_out[d.parent as usize]
+    // Precompute dense per-macro tables once over `ex.macros` (~3K entries) to eliminate all hash lookups from the
+    // `O(n_ctx)` passes below.
+    let mac_crate: Vec<u32> = ex
+        .macros
+        .iter()
+        .map(|mi| {
+            let cr = mi.crate_id as u32;
+            if cr < n_crates { cr } else { NONE }
+        })
+        .collect();
+    let has_opaque = !m.opaque_defs.is_empty();
+    let mac_opaque: Vec<u32> = if has_opaque {
+        ex.macros.iter().map(|mi| m.opaque_defs.get(&mi.def_node).copied().unwrap_or(NONE)).collect()
+    } else {
+        Vec::new()
+    };
+    let local = crate::splice::local_rules(ex);
+    let has_local = !local.is_empty();
+    let mac_local: Vec<(bool, u32)> = if has_local {
+        let local_set: concorde_cpu::FxSet<u32> = local.into_iter().collect();
+        ex.macros
+            .iter()
+            .map(|mi| {
+                let is_loc = local_set.contains(&mi.def_node);
+                let def = if is_loc { m.local_rules_defs.get(&mi.def_node).copied().unwrap_or(NONE) } else { NONE };
+                (is_loc, def)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ctxs = &ex.hyg.ctx;
+    let expns = &ex.hyg.expn;
+    let fill_chunk = |lo: usize,
+                      hi: usize,
+                      cr_dst: &mut [u32],
+                      op_dst: Option<&mut [u32]>,
+                      st_dst: &mut [u32],
+                      df_dst: &mut [u32]| {
+        if let Some(op) = op_dst {
+            op.fill(NONE);
+        }
+        if !has_local {
+            st_dst.fill(NONE);
+            df_dst.fill(NONE);
+            for (off, dst) in cr_dst.iter_mut().enumerate() {
+                let c = lo + off;
+                *dst = if c == 0 {
+                    NONE
+                } else {
+                    let mid = expns[ctxs[c].expn as usize].macro_id as usize;
+                    mac_crate[mid]
+                };
+            }
         } else {
-            NONE
-        };
+            for off in 0..(hi - lo) {
+                let c = lo + off;
+                if c == 0 {
+                    cr_dst[off] = NONE;
+                    st_dst[off] = NONE;
+                    df_dst[off] = NONE;
+                    continue;
+                }
+                let d = ctxs[c];
+                let expn_mid = expns.get(d.expn as usize).map(|e| e.macro_id as usize);
+                cr_dst[off] = expn_mid.and_then(|mid| mac_crate.get(mid).copied()).unwrap_or(NONE);
+                if d.transp == concorde_expand::hygiene::TRANSP_SEMI
+                    && let Some((true, def_new)) = expn_mid.and_then(|mid| mac_local.get(mid).copied())
+                {
+                    st_dst[off] = d.parent;
+                    df_dst[off] = def_new;
+                } else {
+                    st_dst[off] = NONE;
+                    df_dst[off] = NONE;
+                }
+            }
+        }
+    };
+    const CTX_CHUNK: usize = 8192;
+    if n >= 2 * CTX_CHUNK && ex.pool.threads() > 1 {
+        let cr_raw = concorde_cpu::RawSlice::new(crates_out.as_mut_ptr(), n);
+        let op_raw = concorde_cpu::RawSlice::new(opaque_out.as_mut_ptr(), n);
+        let st_raw = concorde_cpu::RawSlice::new(strip_out.as_mut_ptr(), n);
+        let df_raw = concorde_cpu::RawSlice::new(defs_out.as_mut_ptr(), n);
+        let n_chunks = n.div_ceil(CTX_CHUNK);
+        ex.pool.for_each_claimed(n_chunks, 0, |b| {
+            let lo = b * CTX_CHUNK;
+            let hi = (lo + CTX_CHUNK).min(n);
+            // SAFETY: chunks partition `0..n` disjointly across the 4 non-overlapping output slices.
+            unsafe {
+                let op_opt = if !has_opaque { Some(op_raw.slice_mut(lo, hi)) } else { None };
+                fill_chunk(lo, hi, cr_raw.slice_mut(lo, hi), op_opt, st_raw.slice_mut(lo, hi), df_raw.slice_mut(lo, hi));
+            }
+        });
+    } else {
+        let op_opt = (!has_opaque).then_some(&mut *opaque_out);
+        fill_chunk(0, n, crates_out, op_opt, strip_out, defs_out);
     }
-    let local: concorde_cpu::FxSet<u32> = crate::splice::local_rules(ex).into_iter().collect();
-    if local.is_empty() {
-        strip_out.fill(NONE);
-        defs_out.fill(NONE);
-        return;
-    }
-    for c in 0..n {
-        let d = ex.hyg.ctx[c];
-        let mac = ex.hyg.expn.get(d.expn as usize).and_then(|e| ex.macros.get(e.macro_id as usize));
-        let def = mac.map_or(NONE, |mi| mi.def_node);
-        if c != 0 && d.transp == concorde_expand::hygiene::TRANSP_SEMI && local.contains(&def) {
-            strip_out[c] = d.parent;
-            defs_out[c] = m.local_rules_defs.get(&def).copied().unwrap_or(NONE);
-        } else {
-            strip_out[c] = NONE;
-            defs_out[c] = NONE;
+    if has_opaque {
+        for c in 0..n {
+            let d = ctxs[c];
+            opaque_out[c] = if c == 0 {
+                NONE
+            } else if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
+                expns
+                    .get(d.expn as usize)
+                    .and_then(|e| mac_opaque.get(e.macro_id as usize))
+                    .copied()
+                    .unwrap_or(NONE)
+            } else if (d.parent as usize) < c {
+                opaque_out[d.parent as usize]
+            } else {
+                NONE
+            };
         }
     }
 }

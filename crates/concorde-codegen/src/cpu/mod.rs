@@ -430,6 +430,9 @@ fn measure_op_at(
     let (id, mut w) = tab.op_id_words(&op_i);
     let can_next = idx + 1 < end && !is_bit(bh, idx + 1);
     if op_i.code == OP_CONST {
+        if tables::const_direct_reg(&op_i) != 0 {
+            return (id, w - 1, false, true, 0);
+        }
         let mov_d = tab.fill_d_mov(&op_i);
         let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
             || (can_next && tab.can_skip_store(&op_i, &ops[idx + 1]));

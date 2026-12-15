@@ -119,17 +119,17 @@ impl Expander {
         }
         let defer_bodies = self.opts.defer_bodies;
         let mut builtin_gens: Vec<Result<Option<Gen>, String>> = Vec::with_capacity(derives.len());
-        if derives.len() >= 8 {
+        if derives.len() >= 4 {
             let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
             self.prescan_uses();
-            const BLOCK: usize = 8;
+            const BLOCK: usize = 4;
             let n = derives.len();
-            type DerivePrep = (Vec<(u32, u32)>, Vec<PmTok>, Result<Option<Gen>, String>);
+            type DerivePrep = (Vec<(u32, u32)>, Vec<Vec<PmTok>>, Result<Option<Gen>, String>);
             let mut prepped: Vec<DerivePrep> = (0..n).map(|_| (vec![], vec![], Ok(None))).collect();
             let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(prepped.as_mut_ptr());
             let n_blocks = n.div_ceil(BLOCK);
             let this: &Expander = &*self;
-            this.par_each(n_blocks, n * 8, |b| {
+            this.par_each(n_blocks, n * 16, |b| {
                 let lo = b * BLOCK;
                 let hi = (lo + BLOCK).min(n);
                 let mut memo = crate::driver::scope::ResolveCtxMemo::default();
@@ -144,20 +144,27 @@ impl Expander {
                             pm_list.push((m, path_tok));
                         }
                     }
-                    let base_input = if pm_list.is_empty() {
+                    let inputs = if pm_list.is_empty() {
                         vec![]
                     } else {
                         let pieces = this.pm_configured(item as usize, true, NO_NODE);
-                        this.pm_tokens(&pieces)
+                        let base_input = this.pm_tokens(&pieces);
+                        let m_len = pm_list.len();
+                        let mut v = Vec::with_capacity(m_len);
+                        for _ in 1..m_len {
+                            v.push(base_input.clone());
+                        }
+                        v.push(base_input);
+                        v
                     };
                     let bgen = generate_with_custom(this, item, defer_bodies, &custom_idxs);
                     // SAFETY: block `b` exclusively owns `lo..hi` in `prepped`.
-                    unsafe { slot_ptr.write(idx, (pm_list, base_input, bgen)) };
+                    unsafe { slot_ptr.write(idx, (pm_list, inputs, bgen)) };
                 }
             });
-            for (slot, (&item, (pm_list, base_input, bgen))) in derives.iter().zip(prepped).enumerate() {
+            for (slot, (&item, (pm_list, inputs, bgen))) in derives.iter().zip(prepped).enumerate() {
                 builtin_gens.push(bgen);
-                let u = self.pm_finish_derive(&mut p, item, pm_list, base_input, false, Some(slot));
+                let u = self.pm_finish_derive(&mut p, item, pm_list, inputs, false, Some(slot));
                 p.units.push(u);
             }
         } else if !derives.is_empty() {
@@ -172,14 +179,21 @@ impl Expander {
                         pm_list.push((m, path_tok));
                     }
                 }
-                let base_input = if pm_list.is_empty() {
+                let inputs = if pm_list.is_empty() {
                     vec![]
                 } else {
                     let pieces = self.pm_configured(item as usize, true, NO_NODE);
-                    self.pm_tokens(&pieces)
+                    let base_input = self.pm_tokens(&pieces);
+                    let m_len = pm_list.len();
+                    let mut v = Vec::with_capacity(m_len);
+                    for _ in 1..m_len {
+                        v.push(base_input.clone());
+                    }
+                    v.push(base_input);
+                    v
                 };
                 builtin_gens.push(generate_with_custom(self, item, defer_bodies, &custom_idxs));
-                let u = self.pm_finish_derive(&mut p, item, pm_list, base_input, false, Some(slot));
+                let u = self.pm_finish_derive(&mut p, item, pm_list, inputs, false, Some(slot));
                 p.units.push(u);
             }
         }
@@ -206,14 +220,45 @@ impl Expander {
             let mut cx = super::services::Services { ex: self, node: NO_NODE };
             (h.expand_many(&p.jobs, &mut cx), None)
         };
+        let (mut builtin_toks, mut builtin_bytes) = (0usize, 0usize);
         if let Some(b) = builtins.as_mut() {
             b.bi_clone = self.bi_clone_macro();
+            if let Ok(Some(out)) = &b.lexed {
+                builtin_toks = out.kind().len();
+                builtin_bytes = b.bytes.len();
+                self.syms.prepare(&self.src);
+                let (slo, shi) = (out.sym_lo(), out.sym_hi());
+                let first_dyn = FIRST_DYNAMIC as usize;
+                for a in first_dyn..out.symbol_count().min(b.sym_map.len()) {
+                    let s = &b.bytes[slo[a] as usize..shi[a] as usize];
+                    if let Some(id) = self.syms.peek(&self.src, s) {
+                        b.sym_map[a] = id;
+                    }
+                }
+            }
         }
         let mut results: Vec<Option<Result<PmOut, String>>> = raw_results.into_iter().map(Some).collect();
         if results.len() != p.jobs.len() {
             results = (0..p.jobs.len()).map(|_| Some(Err("proc-macro host: outputs missing".into()))).collect();
         }
         let (pre_syms, pre_ranges) = self.pre_resolve_pm_syms(&results);
+        let total_pm_toks: usize = if let Some(&(_, hi)) = pre_ranges.last() {
+            hi
+        } else {
+            results
+                .iter()
+                .filter_map(|r| r.as_ref()?.as_ref().ok()?.tokens.as_ref().ok())
+                .map(Vec::len)
+                .sum()
+        };
+        let add_toks = builtin_toks + total_pm_toks + total_pm_toks / 8;
+        let add_bytes = builtin_bytes + total_pm_toks.saturating_mul(6);
+        if add_toks > 0 {
+            self.toks.reserve(add_toks);
+        }
+        if add_bytes > 0 {
+            self.src.ext.reserve(add_bytes);
+        }
         let Prep { jobs, decls, units } = p;
         let mut done = Done { jobs, decls, results, builtins, pre_syms, pre_ranges };
         for u in units {
@@ -282,13 +327,12 @@ impl Expander {
         let n = item as usize;
         let Some(d) = self.pm_decl(m) else { return (Step::Failed("not a proc macro".into()), 0) };
         let (_, _, path_end) = self.pm_attr_path(lo, hi);
-        let args = if path_end < hi && crate::tok::kind::is_open(self.toks.kind[path_end]) {
-            vec![input::Piece::Run(path_end + 1, hi - 1)]
-        } else {
-            vec![]
-        };
         let g = self.pm_begin(m, lo as u32, hi as u32);
-        let attr_toks = self.pm_tokens(&args);
+        let attr_toks = if path_end < hi && crate::tok::kind::is_open(self.toks.kind[path_end]) {
+            self.pm_tokens(&[input::Piece::Run(path_end + 1, hi - 1)])
+        } else {
+            Vec::new()
+        };
         let pieces = self.pm_configured(n, false, attr);
         let input = self.pm_tokens(&pieces);
         // The item is consumed: nothing inside it is expanded any more.
@@ -332,40 +376,40 @@ impl Expander {
                 Custom::Rules(_) => None,
             })
             .collect();
-        let base_input = if pm_list.is_empty() {
+        let inputs = if pm_list.is_empty() {
             vec![]
         } else {
             let pieces = self.pm_configured(item as usize, true, NO_NODE);
-            self.pm_tokens(&pieces)
+            let base_input = self.pm_tokens(&pieces);
+            let m_len = pm_list.len();
+            let mut v = Vec::with_capacity(m_len);
+            for _ in 1..m_len {
+                v.push(base_input.clone());
+            }
+            v.push(base_input);
+            v
         };
-        self.pm_finish_derive(p, item, pm_list, base_input, eager, None)
+        self.pm_finish_derive(p, item, pm_list, inputs, eager, None)
     }
 
-    /// Allocates hygiene contexts sequentially in exact derive order for an item whose `pm_list` and `base_input`
-    /// were already prepared.
+    /// Allocates hygiene contexts sequentially in exact derive order for an item whose `pm_list` and per-derive
+    /// `inputs` were already prepared (in parallel for batched turns).
     fn pm_finish_derive(
         &mut self,
         p: &mut Prep,
         item: u32,
         pm_list: Vec<(u32, u32)>,
-        base_input: Vec<PmTok>,
+        inputs: Vec<Vec<PmTok>>,
         eager: bool,
         builtin: Option<usize>,
     ) -> Unit {
         let mut steps = Vec::with_capacity(pm_list.len());
-        let last = pm_list.len().saturating_sub(1);
-        let mut base_input = Some(base_input);
-        for (idx, (m, path_tok)) in pm_list.into_iter().enumerate() {
+        for ((m, path_tok), input) in pm_list.into_iter().zip(inputs) {
             let Some(d) = self.pm_decl(m) else {
                 steps.push(Step::Failed("not a proc macro".into()));
                 continue;
             };
             let g = self.pm_begin(m, path_tok, path_tok);
-            let input = if idx == last {
-                base_input.take().unwrap_or_default()
-            } else {
-                base_input.as_ref().unwrap().clone()
-            };
             let index = d.index;
             steps.push(p.job(d, PmJob { index, globals: g, attr: None, input, node: item }));
         }
@@ -465,49 +509,77 @@ impl Expander {
                     }
                 };
                 let (b0, b1) = (batched.fs[j] as usize, batched.fs[j + 1] as usize);
-                let (base, _) = self.src.add(&batched.bytes[b0..b1]);
-                let shift = base.wrapping_sub(batched.fs[j]);
                 let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
-                let lo = self.toks.len();
-                self.toks.reserve(t1 - t0);
+                let count = t1 - t0;
                 let (okind, oflags, olo, ohi, oaux) = (out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
                 let (osym_lo, osym_hi) = (out.sym_lo(), out.sym_hi());
                 let mut derive_defers = Vec::with_capacity(bodies.len());
                 let mut body_k = 0usize;
-                for q in t0..t1 {
-                    let kd = okind[q];
-                    let raw_a = oaux[q];
-                    let aux = if kd == kind::IDENT || kd == kind::LIFETIME || (kind::is_lit(kd) && raw_a != NO_SYM) {
-                        let mapped = if (raw_a as usize) < batched.sym_map.len() {
-                            let cached = batched.sym_map[raw_a as usize];
-                            if cached != NO_NODE {
-                                cached
+                let lo = {
+                    let Expander { toks: out_toks, src, syms, .. } = self;
+                    let (base, _) = src.add(&batched.bytes[b0..b1]);
+                    let shift = base.wrapping_sub(batched.fs[j]);
+                    let lo = out_toks.len();
+                    out_toks.reserve(count);
+                    // SAFETY: `count` elements were reserved past `lo` on all 6 columns; `out_toks` is not resized
+                    // until `set_len`.
+                    let (kp, fp, lp, hp, ap, cp) = unsafe {
+                        (
+                            out_toks.kind.as_mut_ptr().add(lo),
+                            out_toks.flags.as_mut_ptr().add(lo),
+                            out_toks.lo.as_mut_ptr().add(lo),
+                            out_toks.hi.as_mut_ptr().add(lo),
+                            out_toks.aux.as_mut_ptr().add(lo),
+                            out_toks.ctx.as_mut_ptr().add(lo),
+                        )
+                    };
+                    for off in 0..count {
+                        let q = t0 + off;
+                        let kd = okind[q];
+                        let raw_a = oaux[q];
+                        let aux = if kd == kind::IDENT || kd == kind::LIFETIME || (kind::is_lit(kd) && raw_a != NO_SYM) {
+                            let mapped = if (raw_a as usize) < batched.sym_map.len() {
+                                let cached = batched.sym_map[raw_a as usize];
+                                if cached != NO_NODE {
+                                    cached
+                                } else {
+                                    let s = &batched.bytes
+                                        [osym_lo[raw_a as usize] as usize..osym_hi[raw_a as usize] as usize];
+                                    let id = syms.intern(src, s);
+                                    batched.sym_map[raw_a as usize] = id;
+                                    id
+                                }
                             } else {
-                                let s =
-                                    &batched.bytes[osym_lo[raw_a as usize] as usize..osym_hi[raw_a as usize] as usize];
-                                let id = self.syms.intern(&mut self.src, s);
-                                batched.sym_map[raw_a as usize] = id;
-                                id
+                                raw_a
+                            };
+                            if kd == kind::IDENT && Some(raw_a) == batched.lex_crate_sym {
+                                DOLLAR_CRATE
+                            } else {
+                                mapped
                             }
                         } else {
                             raw_a
                         };
-                        if kd == kind::IDENT && Some(raw_a) == batched.lex_crate_sym {
-                            DOLLAR_CRATE
-                        } else {
-                            mapped
+                        if !bodies.is_empty() && kd == kind::IDENT && Some(raw_a) == batched.lex_body_sym && off > 0 {
+                            derive_defers.push(((lo + off) as u32 - 1, bodies[body_k]));
+                            body_k += 1;
                         }
-                    } else {
-                        raw_a
-                    };
-                    if !bodies.is_empty() && kd == kind::IDENT && Some(raw_a) == batched.lex_body_sym && q > t0 {
-                        derive_defers.push(((lo + (q - t0)) as u32 - 1, bodies[body_k]));
-                        body_k += 1;
+                        // SAFETY: `off < count` and `count` elements were reserved past `lo` on all 6 columns.
+                        unsafe {
+                            *kp.add(off) = kd;
+                            *fp.add(off) = oflags[q];
+                            *lp.add(off) = olo[q].wrapping_add(shift);
+                            *hp.add(off) = ohi[q].wrapping_add(shift);
+                            *ap.add(off) = aux;
+                            *cp.add(off) = ctx;
+                        }
                     }
-                    self.toks.push(kd, oflags[q], olo[q].wrapping_add(shift), ohi[q].wrapping_add(shift), aux, ctx);
-                }
+                    // SAFETY: all `count` tokens in `lo..lo + count` were initialized across all 6 columns.
+                    unsafe { out_toks.set_len(lo + count) };
+                    lo
+                };
                 debug_assert_eq!(body_k, bodies.len());
-                let hi = self.toks.len();
+                let hi = lo + count;
                 self.mark_derive_edition(item, lo, hi);
                 let mut o = Out::new(lo as u32, hi as u32, item, NO_NODE, 0, ctx, (0, 0));
                 o.derive_defers = derive_defers;

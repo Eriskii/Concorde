@@ -18,15 +18,24 @@ use std::time::Instant;
 
 /// Shared-world macro host handoff (`pm/share.rs`): once the host's `main`-reachable executable is written, it hands
 /// back the Metal context, loader output, expander, and typed bodies (`Handed`), then lowers the rest beside the
-/// program's front when `lowering` is true.
+/// program's front when `lowering` is true (skipping host-only crates the program does not link).
 pub(crate) struct Handoff {
     tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Result<Handed, String>>>>,
     pub lowering: bool,
+    /// Per entry in `host_cr.libs`: whether that crate is host-only (not transitively linked by `program`).
+    pub host_only_libs: Vec<bool>,
+    /// Whether the target program itself links `proc_macro`.
+    pub program_uses_proc_macro: bool,
 }
 
 impl Handoff {
-    pub(crate) fn new(tx: std::sync::mpsc::Sender<Result<Handed, String>>, lowering: bool) -> Handoff {
-        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering }
+    pub(crate) fn new(
+        tx: std::sync::mpsc::Sender<Result<Handed, String>>,
+        lowering: bool,
+        host_only_libs: Vec<bool>,
+        program_uses_proc_macro: bool,
+    ) -> Handoff {
+        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering, host_only_libs, program_uses_proc_macro }
     }
 
     /// Hands `h` over once (`false` if already sent).

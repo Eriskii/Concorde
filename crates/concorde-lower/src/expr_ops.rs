@@ -107,8 +107,7 @@ impl Fx<'_, '_, '_> {
         let a = self.sc(v, ty)?;
         let d = self.take_sc_dest(n, ty);
         if self.cx.tkind(t) == tk::BOOL {
-            let one = self.konst(TY_I8, 1);
-            self.b.bin(OP_XOR, TY_I8, d, a, one);
+            self.b.imm(OP_XORI, TY_I8, d, a, 1);
         } else {
             self.b.op(OP_NOT, ty, 0, d, a, 0);
         }
@@ -430,9 +429,10 @@ impl Fx<'_, '_, '_> {
             return self.overloaded_binary(n, op, kids[0], kids[1], lt, rt);
         }
         // Direct immediate fast-path: emit `OP_ADDI`/`OP_SUBI` (unchecked `TY_I8..=TY_I64`, `imm <= u32::MAX`) and
-        // `OP_ANDI`/`OP_ORI` (`TY_I8..=TY_I64`, `imm < 65536`) without allocating a temp slot + `OP_CONST`.
+        // `OP_ANDI`/`OP_ORI`/`OP_XORI` (`TY_I8..=TY_I64`, `imm < 256` for `TY_I8`, `< 65536` otherwise) without
+        // allocating a temp slot + `OP_CONST`.
         if lt == rt
-            && matches!(op, k::B_ADD | k::B_SUB | k::B_BITAND | k::B_BITOR)
+            && matches!(op, k::B_ADD | k::B_SUB | k::B_BITAND | k::B_BITOR | k::B_BITXOR)
             && let Some((ty, _)) = self.cx.tint(lt)
             && ty <= TY_I64
         {
@@ -442,11 +442,13 @@ impl Fx<'_, '_, '_> {
             } else {
                 self.cx.ovf
             };
+            let bit_lim = if ty == TY_I8 { 255 } else { 65535 };
             let (code, lim) = match op {
                 k::B_ADD if !ovf => (OP_ADDI, u32::MAX),
                 k::B_SUB if !ovf => (OP_SUBI, u32::MAX),
-                k::B_BITAND => (OP_ANDI, 65535),
-                k::B_BITOR => (OP_ORI, 65535),
+                k::B_BITAND => (OP_ANDI, bit_lim),
+                k::B_BITOR => (OP_ORI, bit_lim),
+                k::B_BITXOR => (OP_XORI, bit_lim),
                 _ => (0, 0),
             };
             if code != 0 {

@@ -464,6 +464,8 @@ pub(crate) struct CountBufs {
     pub(crate) counts: GpuBuffer<u32>,
     /// `BST_FUEL` if a walk ran out of fuel, then the pass's pool, then the pool each part arms it with.
     pub(crate) cstat: GpuBuffer<u32>,
+    /// The pool value each part arms `cstat[1]` with (passed via `set_bytes` to `res_arm` for 256-byte alignment).
+    pub(crate) value: u32,
     /// The bodies' nodes (what the shares scale with) and the kernel's cap.
     pub(crate) nodes: u64,
     pub(crate) cap: u32,
@@ -492,6 +494,7 @@ pub(crate) fn count_bufs(
         leaves: ctx.upload_slice(&list)?,
         counts: ctx.alloc_zeroed::<u32>(2 * nb + 2)?,
         cstat: ctx.upload_slice(&[0u32, value, value])?,
+        value,
         nodes,
         cap: capv,
     };
@@ -515,7 +518,7 @@ pub(crate) fn encode_count(
         batch.bind_pipeline(ctx.pipeline("res_arm"));
         batch.set_buffer_offset(0, &b.cstat, 4);
         batch.set_buffer_offset(1, &b.cstat, 4);
-        batch.set_buffer_offset(2, &b.cstat, 8);
+        batch.set_bytes(2, &b.value);
         batch.dispatch_threads(1, 1);
     }
     batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));

@@ -76,13 +76,23 @@ impl Resolved {
             b.set_buffer(28, pb);
             b.set_buffer(29, flags);
         })?;
-        // The merge, over the scanned record count at `counts[nb]`: about 2.2 steps a record on the std graph.
+        // The merge, over the scanned record count at `counts[nb]`: copy into a 1-word buffer so `constant uint& total`
+        // at buffer 6 is bound at offset 0 (256-byte aligned for `MTLGPUFamilyMac2`).
+        let n_rec = ctx.alloc_zeroed::<u32>(1)?;
+        {
+            let b = g.batch();
+            b.bind_pipeline(ctx.pipeline("ops_copy_u32"));
+            b.set_buffer_offset(0, &bufs.counts, nb * 4);
+            b.set_buffer(1, &n_rec);
+            b.set_bytes(2, &1u32);
+            b.dispatch_threads(1, 1);
+        }
         let share = (pool::MARGIN * pool::MERGE).saturating_mul(cap as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
         let merge_n = cap.max(1);
         g.threads_parts("res_body_merge", merge_n, 64, cap::MERGE, share, |b, part, parts| {
             let per = merge_n.div_ceil(parts as usize).max(1);
             self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
-            b.set_buffer_offset(6, &bufs.counts, nb * 4);
+            b.set_buffer(6, &n_rec);
             b.set_bytes(8, &((part as usize * per) as u32));
         })?;
         let sent = g.finish()?.into_iter().map(|s| (s, stat.reinterpret::<u32>())).collect();

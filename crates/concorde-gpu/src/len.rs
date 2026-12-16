@@ -38,7 +38,8 @@ impl<'a> Len<'a> {
         Len::Device { count, at: 0, capacity }
     }
 
-    /// The count is `count[at]` on the GPU; `capacity` bounds it.
+    /// The count is `count[at]` on the GPU; `capacity` bounds it. `at` must be a multiple of 64 (`at * 4` is
+    /// 256-byte aligned) so `constant uint&` bindings satisfy `MTLGPUFamilyMac2` / `Apple Paravirtual device`.
     pub fn device_at(count: &'a GpuBuffer<u32>, at: usize, capacity: usize) -> Self {
         Len::Device { count, at, capacity }
     }
@@ -72,7 +73,14 @@ impl<'a> Len<'a> {
     pub(crate) fn bind(&self, batch: &CommandBatch, index: usize) {
         match *self {
             Len::Host(n) => batch.set_bytes(index, &(n as u32)),
-            Len::Device { count, at, .. } => batch.set_buffer_offset(index, count, at * 4),
+            Len::Device { count, at, .. } => {
+                let byte_offset = at * 4;
+                assert!(
+                    byte_offset.is_multiple_of(256),
+                    "Len::Device constant buffer offset {byte_offset} must be 256-byte aligned"
+                );
+                batch.set_buffer_offset(index, count, byte_offset);
+            }
         }
     }
 }
@@ -112,11 +120,17 @@ pub(crate) fn levels_for(capacity: usize, per_group: usize) -> usize {
     levels
 }
 
+/// Words per level in `Chain::args` (512 bytes = two 256-byte `constant`-aligned slots: indirect grid `[groups, 1, 1]`
+/// at `+0` and `aux_len` at `+64`), satisfying `MTLGPUFamilyMac2` 256-byte `constant` buffer offset alignment.
+const CHAIN_STRIDE: usize = 128;
+const CHAIN_AUX_OFF: usize = 64;
+
 /// Grids and lengths of a `per_group`-ary tree: level `l` processes `len(l)` items in `grid(l)` groups, and
 /// `len(l + 1)` equals level `l`'s group count. Level 0 is the original length.
 pub(crate) struct Chain<'a, 'b> {
     orig: Len<'a>,
-    /// Device lengths only: `[groups, 1, 1, groups * mult]` per level, written by `ops_plan_chain`.
+    /// Device lengths only: per level `l`, `[groups, 1, 1]` at `l * 128` and `groups * mult` at `l * 128 + 64`,
+    /// written by `ops_plan_chain`.
     args: Option<Scratch<'b, u32>>,
     per_group: usize,
     mult: usize,
@@ -125,7 +139,7 @@ pub(crate) struct Chain<'a, 'b> {
 }
 
 /// Plans `levels` levels over `len`. For Device lengths this encodes one planning dispatch, unless a single group
-/// suffices and `mult == 0`. `mult` scales the extra fourth word of each Device record (`groups * mult`, see
+/// suffices and `mult == 0`. `mult` scales the derived count word of each Device record (`groups * mult`, see
 /// `aux_len`), e.g. a histogram length per tile; pass 0 when unused. Host lengths encode nothing.
 pub(crate) fn plan_chain<'a, 'b>(
     ctx: &MetalContext,
@@ -142,7 +156,7 @@ pub(crate) fn plan_chain<'a, 'b>(
     }
     let mut args = None;
     if len.is_device() && (mult > 0 || caps[0].div_ceil(per_group) > 1) {
-        let buf = ctx.scratch::<u32>(batch, levels * 4)?;
+        let buf = ctx.scratch::<u32>(batch, levels * CHAIN_STRIDE)?;
         batch.bind_pipeline(ctx.pipeline("ops_plan_chain"));
         len.bind(batch, 0);
         batch.set_bytes(1, &[per_group as u32, levels as u32, mult as u32, caps[0] as u32]);
@@ -159,7 +173,7 @@ impl Chain<'_, '_> {
         match (l, &self.args) {
             (0, _) => self.orig,
             (_, None) => Len::Host(self.caps[l]),
-            (_, Some(args)) => Len::Device { count: args, at: (l - 1) * 4, capacity: self.caps[l] },
+            (_, Some(args)) => Len::Device { count: args, at: (l - 1) * CHAIN_STRIDE, capacity: self.caps[l] },
         }
     }
 
@@ -167,7 +181,7 @@ impl Chain<'_, '_> {
     pub(crate) fn grid(&self, l: usize) -> Grid<'_> {
         let cap_groups = self.caps[l].div_ceil(self.per_group);
         match (&self.args, self.orig.is_device()) {
-            (Some(args), true) if cap_groups > 1 => Grid::Indirect { args, at: l * 4 },
+            (Some(args), true) if cap_groups > 1 => Grid::Indirect { args, at: l * CHAIN_STRIDE },
             (_, true) => Grid::Direct(cap_groups.max(1)),
             _ => Grid::Direct(cap_groups),
         }
@@ -177,7 +191,7 @@ impl Chain<'_, '_> {
     pub(crate) fn aux_len(&self, l: usize) -> Len<'_> {
         let cap = self.caps[l].div_ceil(self.per_group) * self.mult;
         match &self.args {
-            Some(args) => Len::Device { count: args, at: l * 4 + 3, capacity: cap },
+            Some(args) => Len::Device { count: args, at: l * CHAIN_STRIDE + CHAIN_AUX_OFF, capacity: cap },
             None => Len::Host(cap),
         }
     }

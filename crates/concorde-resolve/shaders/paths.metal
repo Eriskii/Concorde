@@ -301,7 +301,7 @@ kernel void res_paths(
     device uint*        pflags    [[buffer(27)]],
     constant Params&    P         [[buffer(28)]],
     device const uint4* crates    [[buffer(29)]],
-    device const uint*  cnt       [[buffer(BUF_N)]],   // cnt[0] = paths, cnt[1] = defs (adjacent count slots)
+    device const uint*  cnt       [[buffer(BUF_N)]],   // cnt[0] = paths, cnt[SLOT_STRIDE] = defs (adjacent aligned slots)
     uint tid [[thread_position_in_grid]]
 ) {
     // Part `P.part` of the paths (dispatched over all of them: the threads past its share return).
@@ -312,7 +312,7 @@ kernel void res_paths(
     RFuel ovf = rfuel(pool, RCAP(P, PATHS));
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
-    uint n_defs = cnt[1];
+    uint n_defs = cnt[SLOT_STRIDE];
     uint node = pnode[p];
     // The enclosing def (or FILE), and whether the path sits inside a body or in the header of an item declared inside
     // one (block-local names are in scope there: the body resolver resolves it, `res_body_paths`). CPU twin:

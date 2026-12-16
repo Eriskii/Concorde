@@ -9,7 +9,11 @@ pub const TG: usize = 256;
 pub fn bind_len(b: &CommandBatch, index: usize, n: Len<'_>) {
     match n {
         Len::Host(v) => b.set_bytes(index, &(v as u32)),
-        Len::Device { count, at, .. } => b.set_buffer_offset(index, count, at * 4),
+        Len::Device { count, at, .. } => {
+            let off = at * 4;
+            assert!(off.is_multiple_of(256), "concorde-ty constant buffer offset {off} must be 256-byte aligned");
+            b.set_buffer_offset(index, count, off);
+        }
     }
 }
 

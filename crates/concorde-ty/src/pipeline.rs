@@ -249,13 +249,13 @@ impl Prep<'_> {
         ops::encode_fill_u32(ctx, b, &l.gident, n, NONE)?;
         ops::encode_fill_u32(ctx, b, &l.dof, n, NONE)?;
         ops::encode_fill_u32(ctx, b, &l.lang_tok, n, NONE)?;
-        let paths = Len::device_at(&r.counts, slot::PATHS, r.limits.paths);
+        let paths = Len::device_at(&r.counts_aligned, slot::PATHS * slot::STRIDE, r.limits.paths);
         let launch = Launch::plan(ctx, b, paths)?;
         launch.run(ctx, b, "ty_pathmap", 2, |b| {
             b.set_buffer(0, &r.pnode);
             b.set_buffer(1, &l.ppos);
         });
-        let defs = Len::device_at(&r.counts, slot::DEFS, r.limits.defs);
+        let defs = Len::device_at(&r.counts_aligned, slot::DEFS * slot::STRIDE, r.limits.defs);
         let dl = Launch::plan(ctx, b, defs)?;
         dl.run(ctx, b, "ty_defmap", 2, |b| {
             b.set_buffer(0, &r.d0);

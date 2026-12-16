@@ -1,9 +1,10 @@
 // The stage interpreter's gate (`concorde_gpu::stage`, docs/MEGAKERNEL.md "The stage interpreter"). A lease is one
 // command buffer of slots; slot s hosts op `at.x` of the program and is a one-thread `vm_gate` followed (for a run op)
-// by the op's kernel, dispatched indirectly from `args[4 * s ..]`. The gate runs the op only if the program counter is
-// at it: it writes the op's thread groups and its clamped item count (`args[4 * s + 3]`, which the kernel binds as its
-// count), or zero groups, and moves the program counter. A loop op enters its body while its word is non-zero and fewer
-// than `max` iterations ran, else jumps past the body. No loop here: every gate is a few loads and stores.
+// by the op's kernel, dispatched indirectly from `args[128 * s ..]`. The gate runs the op only if the program counter
+// is at it: it writes the op's thread groups and its clamped item count (`args[128 * s + 64]`, 256-byte aligned for
+// `MTLGPUFamilyMac2` `constant uint&` bindings), or zero groups, and moves the program counter. A loop op enters its
+// body while its word is non-zero and fewer than `max` iterations ran, else jumps past the body. No loop here: every
+// gate is a few loads and stores.
 //
 // `stage.rs` has the gate's CPU twin (`Program::gate`).
 
@@ -63,10 +64,11 @@ kernel void vm_gate(device const VmOp* ops [[buffer(0)]], device uint* st [[buff
             st[VM_PC] = o.next;
         }
     }
-    args[4u * s] = groups;
-    args[4u * s + 1u] = 1u;
-    args[4u * s + 2u] = 1u;
-    args[4u * s + 3u] = n;
+    uint base = 128u * s;
+    args[base] = groups;
+    args[base + 1u] = 1u;
+    args[base + 2u] = 1u;
+    args[base + 64u] = n;
 }
 
 // Test kernels (tests/stage.rs; their CPU twins are there). Each thread touches its own item.

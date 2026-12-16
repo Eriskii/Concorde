@@ -115,6 +115,9 @@ pub struct Resolved {
     pub args: GpuBuffer<u32>,
     /// List lengths, indexed by `consts::slot`.
     pub counts: GpuBuffer<u32>,
+    /// Mirror of `counts` spaced by `slot::STRIDE` (`64` `u32`s = `256` bytes) per slot, for `constant uint&` buffer
+    /// bindings (which require 256-byte offset alignment on `MTLGPUFamilyMac2` / `Apple Paravirtual device`).
+    pub counts_aligned: GpuBuffer<u32>,
     /// Counters and error words, indexed by `consts::st`.
     pub status: GpuBuffer<u32>,
     // Static inputs.
@@ -299,6 +302,7 @@ impl Resolved {
             n_nodes_cap: input.arena.head.len(),
             args: ctx.alloc_zeroed(slot::N * 4)?,
             counts: ctx.alloc_zeroed(slot::N)?,
+            counts_aligned: ctx.alloc_zeroed(slot::N * slot::STRIDE)?,
             status: ctx.alloc_zeroed(consts::st::WORDS)?,
             crates: ctx.upload_slice(&crates)?,
             cname: up(&cname)?,

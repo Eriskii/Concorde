@@ -167,6 +167,7 @@ fn begin(
     let nc32 = nc as u32;
     if let Len::Host(n) = a.n_nodes {
         r.counts.as_mut_slice()[slot::NODES] = n as u32;
+        r.counts_aligned.as_mut_slice()[slot::NODES * slot::STRIDE] = n as u32;
     }
     // `res_imp_emit`'s own pool, armed on the GPU right before it.
     r.explicit_pre.as_mut_slice()[nc + 1] = 0;
@@ -201,6 +202,7 @@ fn begin(
                 b.set_bytes(2, &0u32);
             }
         }
+        b.set_buffer(3, &r.counts_aligned);
     })?;
     g.plan();
     let sel = SelParams {
@@ -219,9 +221,9 @@ fn begin(
         b.set_buffer(4, &bc_paths);
         b.set_bytes(5, &sel);
         b.set_buffer_offset(6, &r.status, g.pool_word() * 4);
-        b.set_buffer_offset(29, &r.counts, slot::NODES * 4);
+        b.set_buffer_offset(29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4);
     })?;
-    let blocks = Len::device_at(&r.counts, slot::BLOCKS, n_blocks_cap);
+    let blocks = Len::device_at(&r.counts_aligned, slot::BLOCKS * slot::STRIDE, n_blocks_cap);
     {
         let b = g.batch();
         let (t_items, t_paths) = (ctx.scratch::<u32>(&b, 1)?, ctx.scratch::<u32>(&b, 1)?);
@@ -241,7 +243,7 @@ fn begin(
         b.set_bytes(7, &sel);
         b.set_buffer(8, &r.status);
         b.set_buffer_offset(9, &r.status, g.pool_word() * 4);
-        b.set_buffer_offset(29, &r.counts, slot::NODES * 4);
+        b.set_buffer_offset(29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4);
     })?;
 
     // ---- 2. classify and number ---------------------------------------------------------------------------------
@@ -262,7 +264,7 @@ fn begin(
         b.set_buffer(13, &r.status);
         b.set_buffer_offset(14, &r.status, g.pool_word() * 4);
     })?;
-    let items = Len::device_at(&r.counts, slot::ITEMS, lim.items);
+    let items = Len::device_at(&r.counts_aligned, slot::ITEMS * slot::STRIDE, lim.items);
     {
         let b = g.batch();
         let (t_def, t_imp, t_ent) =
@@ -319,7 +321,7 @@ fn begin(
         b.set_buffer(11, &r.status);
         b.set_buffer_offset(12, &r.status, g.pool_word() * 4);
     })?;
-    let defs = Len::device_at(&r.counts, slot::DEFS, lim.defs);
+    let defs = Len::device_at(&r.counts_aligned, slot::DEFS * slot::STRIDE, lim.defs);
     {
         let b = g.batch();
         let t_cont = ctx.scratch::<u32>(&b, 1)?;
@@ -346,7 +348,7 @@ fn begin(
         b.set_buffer(4, &r.croot_def);
         b.set_bytes(5, &params);
         b.set_buffer_offset(6, &r.status, g.pool_word() * 4);
-        b.set_buffer_offset(30, &r.counts, slot::DEFS * 4);
+        b.set_buffer_offset(30, &r.counts_aligned, slot::DEFS * slot::STRIDE * 4);
     })?;
     g.dispatch("res_def_vis", slot::DEFS, cap::DEF_VIS, g.share(pool::DEF_VIS), |b| {
         b.set_buffer(0, a.head);
@@ -406,7 +408,7 @@ fn begin(
         b.set_buffer(7, &r.status);
         b.set_buffer_offset(8, &r.status, g.pool_word() * 4);
     })?;
-    let imps = Len::device_at(&r.counts, slot::IMP_REAL, lim.imports);
+    let imps = Len::device_at(&r.counts_aligned, slot::IMP_REAL * slot::STRIDE, lim.imports);
     {
         let b = g.batch();
         let t_seg = ctx.scratch::<u32>(&b, 1)?;
@@ -475,7 +477,7 @@ fn begin(
 
     // ---- 6. sort the entries and the globs --------------------------------------------------------------------------
     let key_bits = bits(lim.conts) + 2 + params.sym_bits;
-    let ents = Len::device_at(&r.counts, slot::ENTRIES, lim.entries);
+    let ents = Len::device_at(&r.counts_aligned, slot::ENTRIES * slot::STRIDE, lim.entries);
     ops::encode_iota_u32(ctx, &g.batch(), &r.eperm, ents, 0)?;
     radix::encode_radix_sort_u64(ctx, &g.batch(), &r.ekey, &r.eperm, ents, key_bits)?;
     // `r.seg` and `r.gseg` start zero-filled from `reserve::tables` (fresh or untouched `Reserve`).
@@ -510,7 +512,7 @@ fn begin(
         b.set_buffer(3, &r.gval);
         b.set_bytes(4, &params);
     })?;
-    let globs = Len::device_at(&r.counts, slot::GLOBS, lim.imports);
+    let globs = Len::device_at(&r.counts_aligned, slot::GLOBS * slot::STRIDE, lim.imports);
     radix::encode_radix_sort_u64(ctx, &g.batch(), &r.gkey, &r.gval, globs, bits(lim.conts))?;
     g.dispatch("res_glob_seg", slot::GLOBS, 0, 0, |b| {
         b.set_buffer(0, &r.gkey);

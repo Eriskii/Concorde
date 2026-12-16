@@ -45,6 +45,7 @@ struct State {
 pub struct Gpu<'a> {
     pub ctx: &'a MetalContext,
     pub counts: &'a GpuBuffer<u32>,
+    pub counts_aligned: &'a GpuBuffer<u32>,
     pub args: &'a GpuBuffer<u32>,
     /// The status words (the pool words are zeroed before the first commit), and the pool values the host writes before
     /// each commit, which the GPU only reads.
@@ -76,11 +77,12 @@ impl<'a> Gpu<'a> {
         // Nothing of the chain is committed yet, and whatever wrote these words before it is complete.
         status.as_mut_slice()[st::ONE] = 1;
         status.as_mut_slice()[st::POOL0..st::POOL0 + st::POOLS].fill(0);
-        let values = ctx.alloc_zeroed::<u32>(st::POOLS)?;
+        let values = ctx.alloc_zeroed::<u32>(st::POOLS * slot::STRIDE)?;
         let batch = ctx.begin_batch()?;
         Ok(Gpu {
             ctx,
             counts: &r.counts,
+            counts_aligned: &r.counts_aligned,
             args: &r.args,
             status,
             values,
@@ -206,8 +208,8 @@ impl<'a> Gpu<'a> {
             return Err(e);
         }
         // A word of a buffer the GPU only reads (and that no command buffer committed yet has read): the value the
-        // first dispatch of this one arms its pool with.
-        self.values.reinterpret::<u32>().as_mut_slice()[w] = value;
+        // first dispatch of this one arms its pool with (256-byte strided for `MTLGPUFamilyMac2` constant bindings).
+        self.values.reinterpret::<u32>().as_mut_slice()[w * slot::STRIDE] = value;
         let batch = s.batch.take().expect("a command buffer being encoded");
         let mut pools = vec![(At::Status(st::POOL0 + w), value)];
         pools.extend(extra);
@@ -219,11 +221,13 @@ impl<'a> Gpu<'a> {
     /// body resolver's header pass: from its counting pass's pool, so the paths do not run on a count that ran out).
     pub fn arm_from(&self, buf: &GpuBuffer<u32>, from: usize) {
         let w = self.st.borrow().k % st::POOLS;
+        let val_off = w * slot::STRIDE * 4;
+        assert!(val_off.is_multiple_of(256), "concorde-resolve constant buffer offset {val_off} must be 256-byte aligned");
         let b = &self.batch();
         b.bind_pipeline(self.ctx.pipeline("res_arm"));
         b.set_buffer_offset(0, buf, from * 4);
         b.set_buffer_offset(1, &self.status, (st::POOL0 + w) * 4);
-        b.set_buffer_offset(2, &self.values, w * 4);
+        b.set_buffer_offset(2, &self.values, val_off);
         b.dispatch_threads(1, 1);
     }
 
@@ -240,6 +244,7 @@ impl<'a> Gpu<'a> {
         b.set_buffer(0, self.counts);
         b.set_buffer(1, self.args);
         b.set_bytes(2, &(slot::N as u32));
+        b.set_buffer(3, self.counts_aligned);
         b.dispatch_threads(slot::N, 32);
     }
 
@@ -255,10 +260,12 @@ impl<'a> Gpu<'a> {
         bind: impl FnOnce(&CommandBatch),
     ) -> Result<(), String> {
         self.need(kernel, cap, share, None)?;
+        let off = slot * slot::STRIDE * 4;
+        assert!(off.is_multiple_of(256), "concorde-resolve constant buffer offset {off} must be 256-byte aligned");
         let b = &self.batch();
         b.bind_pipeline(self.ctx.pipeline(kernel));
         bind(b);
-        b.set_buffer_offset(BUF_N, self.counts, slot * 4);
+        b.set_buffer_offset(BUF_N, self.counts_aligned, off);
         b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
         Ok(())
     }
@@ -337,10 +344,12 @@ impl<'a> Gpu<'a> {
                 b.set_bytes(2, &value);
                 b.dispatch_threads(1, 1);
             }
+            let off = slot * slot::STRIDE * 4;
+            assert!(off.is_multiple_of(256), "concorde-resolve constant buffer offset {off} must be 256-byte aligned");
             let b = &self.batch();
             b.bind_pipeline(self.ctx.pipeline(kernel));
             bind(b, part, k);
-            b.set_buffer_offset(BUF_N, self.counts, slot * 4);
+            b.set_buffer_offset(BUF_N, self.counts_aligned, off);
             b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
         }
         Ok(())
@@ -396,6 +405,7 @@ impl<'a> Gpu<'a> {
         }
         b.set_bytes(5, &slots);
         b.set_bytes(6, &adds);
+        b.set_buffer(7, self.counts_aligned);
         b.dispatch_threads(4, 4);
     }
 }

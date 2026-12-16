@@ -4,9 +4,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Writes, for each level l < levels, a record { groups, 1, 1, groups * mult } at args[4 * l] where
+// Writes, for each level l < levels, indirect grid { groups, 1, 1 } at args[128 * l] and derived count
+// groups * mult at args[128 * l + 64] (both 256-byte aligned for MTLGPUFamilyMac2 constant buffer bindings), where
 // groups = ceil(m / per_group), m = n for level 0 and m = groups of level l - 1 afterwards.
-// Records are valid MTLDispatchThreadgroupsIndirectArguments; the fourth word is a derived count.
 // `n` is clamped to the capacity the host sized the buffers for (`p.w`): a count written past it on the GPU can never
 // size a grid beyond the buffers, or beyond the time the caller planned for (docs/GPU-SAFETY.md).
 kernel void ops_plan_chain(
@@ -19,10 +19,11 @@ kernel void ops_plan_chain(
     uint m = min(n, p.w);
     for (uint l = 0; l < p.y; l++) {
         uint g = m / p.x + ((m % p.x) != 0u ? 1u : 0u);
-        args[l * 4 + 0] = g;
-        args[l * 4 + 1] = 1u;
-        args[l * 4 + 2] = 1u;
-        args[l * 4 + 3] = g * p.z;
+        uint base = l * 128u;
+        args[base + 0u] = g;
+        args[base + 1u] = 1u;
+        args[base + 2u] = 1u;
+        args[base + 64u] = g * p.z;
         m = g;
     }
 }

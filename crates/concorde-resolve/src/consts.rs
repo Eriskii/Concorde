@@ -192,6 +192,9 @@ pub mod slot {
     pub const SEGS: usize = 9;
     pub const IMP_REAL: usize = 10;
     pub const N: usize = 16;
+    /// Word stride of `Resolved::counts_aligned` (`64` `u32`s = `256` bytes, required by `MTLGPUFamilyMac2`
+    /// `constant` buffer offset alignment).
+    pub const STRIDE: usize = 64;
 }
 
 /// Counter / error words of the `status` buffer.
@@ -598,6 +601,7 @@ pub fn msl_header() -> String {
         ("GLOBS", slot::GLOBS),
         ("ENTRIES", slot::ENTRIES),
         ("SEGS", slot::SEGS),
+        ("STRIDE", slot::STRIDE),
         ("IMP_REAL", slot::IMP_REAL),
     ] {
         def(&format!("SLOT_{n}"), v as u64);

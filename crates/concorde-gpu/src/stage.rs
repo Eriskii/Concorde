@@ -391,7 +391,11 @@ impl Program {
         let slot_budget = safety::TARGET_MS - prologue_ms;
         let ops = ctx.upload_slice(&self.table())?;
         let mut st = ctx.alloc_zeroed::<u32>(STATE_WORDS)?;
-        let args = ctx.alloc_zeroed::<u32>(4 * lease.slots.max(1))?;
+        // 128 u32s (512 bytes) per slot: indirect grid at `128 * s` and `constant uint&` count word at `128 * s + 64`
+        // (both 256-byte aligned for MTLGPUFamilyMac2 / Apple Paravirtual device).
+        const SLOT_STRIDE: usize = 128;
+        const SLOT_COUNT_OFF: usize = 64;
+        let args = ctx.alloc_zeroed::<u32>(SLOT_STRIDE * lease.slots.max(1))?;
         let mut stats = Stats::default();
         loop {
             let pc = st.as_slice()[PC] as usize;
@@ -451,8 +455,13 @@ impl Program {
                     for (i, &t) in set.iter().enumerate() {
                         b.set_buffer(i, bufs[t]);
                     }
-                    b.set_buffer_offset(k.count_at, &args, (4 * s + 3) * 4);
-                    b.dispatch_threadgroups_indirect(&args, 4 * s, k.tg as usize);
+                    let count_byte_offset = (SLOT_STRIDE * s + SLOT_COUNT_OFF) * 4;
+                    assert!(
+                        count_byte_offset.is_multiple_of(256),
+                        "stage constant buffer offset {count_byte_offset} must be 256-byte aligned"
+                    );
+                    b.set_buffer_offset(k.count_at, &args, count_byte_offset);
+                    b.dispatch_threadgroups_indirect(&args, SLOT_STRIDE * s, k.tg as usize);
                 }
             }
             let pending = b.commit();

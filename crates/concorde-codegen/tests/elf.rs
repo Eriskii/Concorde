@@ -11,12 +11,41 @@ use concorde_codegen::opcodes::*;
 use concorde_gpu::MetalContext;
 
 fn llvm_tool(name: &str) -> PathBuf {
-    let nightly = PathBuf::from(
-        "/Users/eris/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin",
-    )
-    .join(name);
-    if nightly.exists() {
-        return nightly;
+    let rel = format!("lib/rustlib/aarch64-apple-darwin/bin/{name}");
+    // 1. Active `rustc --print sysroot` (e.g. CI `components: llvm-tools`).
+    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join(&rel);
+        if p.exists() {
+            return p;
+        }
+    }
+    // 2. Scan `$RUSTUP_HOME` / `$HOME/.rustup/toolchains/*` (local fallback if default lacks `llvm-tools`).
+    let rustup = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".rustup")));
+    if let Some(rh) = rustup
+        && let Ok(entries) = std::fs::read_dir(rh.join("toolchains"))
+    {
+        let mut cands: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path().join(&rel)))
+            .filter(|p| p.exists())
+            .collect();
+        cands.sort();
+        if let Some(p) = cands.into_iter().next() {
+            return p;
+        }
+    }
+    // 3. Search `$PATH`, else bare tool name.
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join(name);
+            if p.exists() {
+                return p;
+            }
+        }
     }
     PathBuf::from(name)
 }

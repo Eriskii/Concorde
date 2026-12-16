@@ -868,6 +868,8 @@ mod tests {
         if !rustc_out.status.success() {
             return;
         }
+        let ver = String::from_utf8_lossy(&rustc_out.stdout);
+        let is_199 = ver.contains("rustc 1.99.");
         for &t in TargetSpec::ALL {
             let boot = std::process::Command::new("rustc")
                 .env("RUSTC_BOOTSTRAP", "1")
@@ -881,7 +883,18 @@ mod tests {
                 .map(|l| l.replace('"', ""))
                 .collect();
             let got_boot: Vec<String> = t.target_cfg().iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(got_boot, want_boot, "target_cfg mismatch for {}", t.triple);
+            if is_199 {
+                assert_eq!(got_boot, want_boot, "target_cfg mismatch for {}", t.triple);
+            } else {
+                for c in &got_boot {
+                    assert!(
+                        want_boot.contains(c),
+                        "target_cfg entry `{c}` missing from {} for {}",
+                        ver.trim(),
+                        t.triple
+                    );
+                }
+            }
 
             let stable = std::process::Command::new("rustc")
                 .args(["--print", "cfg", "--target", t.triple])

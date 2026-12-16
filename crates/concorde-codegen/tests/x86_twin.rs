@@ -8,6 +8,7 @@
 //! 3. Container & disassembly validation via `llvm-readobj --all`, `llvm-objdump -d --dwarf=frames`,
 //!    `/usr/bin/otool -hlv`, and `/usr/bin/codesign --verify`.
 
+use std::path::PathBuf;
 use std::process::Command;
 
 use concorde_codegen::builder::FuncBuilder;
@@ -18,10 +19,42 @@ use concorde_codegen::opcodes::*;
 use concorde_codegen::x86::compile_macho_bytes;
 use concorde_gpu::MetalContext;
 
-const LLVM_READOBJ: &str =
-    "/Users/eris/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-readobj";
-const LLVM_OBJDUMP: &str =
-    "/Users/eris/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump";
+fn llvm_tool(name: &str) -> PathBuf {
+    let rel = format!("lib/rustlib/aarch64-apple-darwin/bin/{name}");
+    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join(&rel);
+        if p.exists() {
+            return p;
+        }
+    }
+    let rustup = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".rustup")));
+    if let Some(rh) = rustup
+        && let Ok(entries) = std::fs::read_dir(rh.join("toolchains"))
+    {
+        let mut cands: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path().join(&rel)))
+            .filter(|p| p.exists())
+            .collect();
+        cands.sort();
+        if let Some(p) = cands.into_iter().next() {
+            return p;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
 
 // ============================================================================
 // Pure-Rust x86_64 Machine-Code Step-Emulator (`x86_exec`)
@@ -1773,7 +1806,9 @@ fn x86_gpu_matches_cpu_bit_for_bit_elf_and_macho() {
 
 #[test]
 fn x86_elf_gnu_and_musl_readobj_and_objdump() {
-    if !std::path::Path::new(LLVM_READOBJ).exists() || !std::path::Path::new(LLVM_OBJDUMP).exists() {
+    let readobj = llvm_tool("llvm-readobj");
+    let objdump = llvm_tool("llvm-objdump");
+    if !readobj.exists() || !objdump.exists() {
         return;
     }
     let ctx = MetalContext::empty().expect("MetalContext");
@@ -1786,7 +1821,7 @@ fn x86_elf_gnu_and_musl_readobj_and_objdump() {
         let path = std::env::temp_dir().join(format!("concorde_test_x86_{label}.elf"));
         std::fs::write(&path, &bytes).unwrap();
 
-        let ro = Command::new(LLVM_READOBJ).args(["--all", path.to_str().unwrap()]).output().unwrap();
+        let ro = Command::new(&readobj).args(["--all", path.to_str().unwrap()]).output().unwrap();
         assert!(ro.status.success(), "llvm-readobj failed ({label}): {}", String::from_utf8_lossy(&ro.stderr));
         let ro_s = String::from_utf8_lossy(&ro.stdout);
         for needle in [
@@ -1806,7 +1841,7 @@ fn x86_elf_gnu_and_musl_readobj_and_objdump() {
         assert!(bytes.windows(interp.len()).any(|w| w == interp.as_bytes()), "missing interp {interp}");
         assert!(!ro_s.contains("unreachable_dead_fn"), "dead function was not stripped ({label})");
 
-        let od = Command::new(LLVM_OBJDUMP)
+        let od = Command::new(&objdump)
             .args(["-d", "--dwarf=frames", path.to_str().unwrap()])
             .output()
             .unwrap();
@@ -1858,8 +1893,9 @@ fn x86_macho_darwin_otool_objdump_and_codesign() {
         String::from_utf8_lossy(&cs.stderr)
     );
 
-    if std::path::Path::new(LLVM_OBJDUMP).exists() {
-        let od = Command::new(LLVM_OBJDUMP)
+    let objdump = llvm_tool("llvm-objdump");
+    if objdump.exists() {
+        let od = Command::new(&objdump)
             .args(["-d", "--dwarf=frames", path.to_str().unwrap()])
             .output()
             .unwrap();
@@ -2077,11 +2113,12 @@ fn x86_direct_reg_exhaustive_and_size_check() {
     eprintln!("direct_reg exhaustive .text = {} bytes", tm_cpu.text_bytes);
     assert!(tm_cpu.text_bytes < 600, "direct-reg .text unexpectedly large: {} B", tm_cpu.text_bytes);
 
-    // 4. Verify 0 `<unknown>` in LLVM 23.1.5 `llvm-objdump -d`!
-    if std::path::Path::new(LLVM_OBJDUMP).exists() {
+    // 4. Verify 0 `<unknown>` in `llvm-objdump -d`!
+    let objdump = llvm_tool("llvm-objdump");
+    if objdump.exists() {
         let path = std::env::temp_dir().join("concorde_x86_direct_reg.elf");
         std::fs::write(&path, &gpu_elf).unwrap();
-        let od = Command::new(LLVM_OBJDUMP).args(["-d", path.to_str().unwrap()]).output().unwrap();
+        let od = Command::new(&objdump).args(["-d", path.to_str().unwrap()]).output().unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(od.status.success());
         let dis = String::from_utf8_lossy(&od.stdout);
@@ -2384,11 +2421,12 @@ fn x86_randir_120_programs_match_gpu_and_native_arm64() {
         compile_macho_bytes(&m, "randir120", false, false, Some(&mut ctx)).expect("randir x86 GPU Mach-O");
     assert_eq!(gpu_macho, cpu_macho, "GPU != CPU on 120-program randir Mach-O!");
 
-    // 3. Disassemble ALL 120 functions with LLVM 23.1.5 `llvm-objdump` -> 0 `<unknown>` / `(bad)`!
-    if std::path::Path::new(LLVM_OBJDUMP).exists() {
+    // 3. Disassemble ALL 120 functions with `llvm-objdump` -> 0 `<unknown>` / `(bad)`!
+    let objdump = llvm_tool("llvm-objdump");
+    if objdump.exists() {
         let path = std::env::temp_dir().join("concorde_x86_randir_120.elf");
         std::fs::write(&path, &gpu_elf).unwrap();
-        let od = Command::new(LLVM_OBJDUMP).args(["-d", path.to_str().unwrap()]).output().unwrap();
+        let od = Command::new(&objdump).args(["-d", path.to_str().unwrap()]).output().unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(od.status.success());
         let dis = String::from_utf8_lossy(&od.stdout);
@@ -2453,9 +2491,9 @@ long c_outer(long a, long idx) {
             .expect("clang cross x86_64");
         assert!(out.status.success(), "clang failed: {}", String::from_utf8_lossy(&out.stderr));
     }
-    let llvm_ar = "/Users/eris/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar";
+    let llvm_ar = llvm_tool("llvm-ar");
     let ar = dir.join("libcx86.a");
-    let out = Command::new(llvm_ar).args(["rcs"]).arg(&ar).args([&o1, &o2]).output().expect("llvm-ar");
+    let out = Command::new(&llvm_ar).args(["rcs"]).arg(&ar).args([&o1, &o2]).output().expect("llvm-ar");
     assert!(out.status.success(), "llvm-ar failed: {}", String::from_utf8_lossy(&out.stderr));
 
     let mut ctx = MetalContext::empty().expect("MetalContext");

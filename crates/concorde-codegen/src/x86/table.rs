@@ -1715,10 +1715,51 @@ mod tests {
         );
     }
 
+    fn llvm_tool(name: &str) -> std::path::PathBuf {
+        let rel = format!("lib/rustlib/aarch64-apple-darwin/bin/{name}");
+        if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+            && out.status.success()
+        {
+            let p = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join(&rel);
+            if p.exists() {
+                return p;
+            }
+        }
+        let rustup = std::env::var_os("RUSTUP_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| std::path::PathBuf::from(h).join(".rustup"))
+            });
+        if let Some(rh) = rustup
+            && let Ok(entries) = std::fs::read_dir(rh.join("toolchains"))
+        {
+            let mut cands: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path().join(&rel)))
+                .filter(|p| p.exists())
+                .collect();
+            cands.sort();
+            if let Some(p) = cands.into_iter().next() {
+                return p;
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let p = dir.join(name);
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+        std::path::PathBuf::from(name)
+    }
+
     #[test]
     fn every_x86_stencil_decodes_cleanly_in_llvm_objdump() {
-        let objdump = "/Users/eris/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump";
-        if !std::path::Path::new(objdump).exists() {
+        let objdump = llvm_tool("llvm-objdump");
+        if !objdump.exists() {
             return;
         }
         let t = X86Tables::global();

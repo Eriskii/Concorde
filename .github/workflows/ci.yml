@@ -23,6 +23,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: "6"
+      RUSTUP_TOOLCHAIN: "1.99.1-aarch64-apple-darwin"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,9 +69,10 @@ jobs:
               out.write(f"has_metal={has_metal}\n")
           PY
 
-      - name: Install Rust stable toolchain (with rust-src & llvm-tools)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.99.1 toolchain (with rust-src & llvm-tools)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.99.1"
           components: rust-src, llvm-tools
 
       - name: Cache Cargo dependencies & build artifacts

@@ -18,6 +18,7 @@ scratch directories (cleaned up immediately on exit):
 usage: test_1_0_features.py [--only 1,2,3,4,5] [--keep] [--concorde PATH]
 """
 import ctypes
+import glob
 import json
 import os
 import re
@@ -28,12 +29,35 @@ import time
 
 from harness import CONCORDE, ROOT, TESTS, first_error, run, text, tool_path
 
-LLVM_BIN = os.path.expanduser(
-    "~/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin"
-)
-LLVM_AR = os.path.join(LLVM_BIN, "llvm-ar")
-LLVM_READOBJ = os.path.join(LLVM_BIN, "llvm-readobj")
-LLVM_OBJDUMP = os.path.join(LLVM_BIN, "llvm-objdump")
+
+def _find_llvm_tool(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    rustc = tool_path("rustc")
+    rc, out, _, _ = run([rustc, "--print", "sysroot"], timeout=15)
+    if rc == 0:
+        sr = text(out).strip()
+        for p in glob.glob(os.path.join(sr, "lib", "rustlib", "*", "bin", name)):
+            if os.path.isfile(p):
+                return p
+    home = os.path.expanduser("~")
+    for p in sorted(
+        glob.glob(os.path.join(home, ".rustup", "toolchains", "*", "lib", "rustlib", "*", "bin", name)),
+        reverse=True,
+    ):
+        if os.path.isfile(p):
+            return p
+    for d in ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    return name
+
+
+LLVM_AR = _find_llvm_tool("llvm-ar")
+LLVM_READOBJ = _find_llvm_tool("llvm-readobj")
+LLVM_OBJDUMP = _find_llvm_tool("llvm-objdump")
 CLANG = "/usr/bin/clang"
 OTOOL = "/usr/bin/otool"
 

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLComputePipelineState};
+use objc2_metal::MTLComputePipelineState;
 
 use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound};
 use crate::macho::build_image_with_far;
@@ -1028,7 +1028,7 @@ impl Backend {
         const BUFFERED_OUT_MAX: u64 = 512 << 20;
         let (mapped_out, zero_words) = if bound <= BUFFERED_OUT_MAX {
             let aligned_bound = (bound as usize).next_multiple_of(4).max(64);
-            let reused = sc_outbuf.as_ref().is_some_and(|b| b.raw().length() >= aligned_bound);
+            let reused = sc_outbuf.as_ref().is_some_and(|b| b.capacity_bytes() >= aligned_bound);
             let out_b = ensure_cap(sc_outbuf, ctx, aligned_bound)?;
             let zw = if reused { (aligned_bound / 4) as u64 } else { 0 };
             if reused
@@ -1334,7 +1334,7 @@ impl Backend {
             if touch {
                 // The GPU wrote the pages behind the VM's back: one atomic RMW per page is a write fault that marks the
                 // page dirty, so the kernel cannot treat it as clean (and discard or re-read it).
-                let base = out.buffer().raw().contents().as_ptr().cast::<u8>() as usize;
+                let base = out.buffer().as_ptr() as usize;
                 let pages = file_size.div_ceil(16384);
                 if pages >= 256 {
                     crate::cpu::par_chunks(concorde_cpu::shared_pool(), pages, 256, &|lo, hi| {

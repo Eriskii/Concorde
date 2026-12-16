@@ -2504,3 +2504,71 @@ long c_outer(long a, long idx) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn x86_large_frame_prologue_preserves_all_sysv_args() {
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 4, blocks: 8 }).unwrap();
+    let f_big = m.declare_func();
+    let f_main = m.declare_func();
+    set_name(&mut m, f_big, "big_frame_callee");
+    set_name(&mut m, f_main, "main");
+
+    // Callee with a 32 KiB frame (`OP_PROLOGUE sub=1` inline stack-probe loop) taking 6 SysV GPR args
+    // (`rdi, rsi, rdx, rcx, r8, r9`) + 128-bit stack arg: must NOT clobber `rcx` or `rdx`!
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_big, 0);
+        let p0 = fb.param(TY_I64, 0);
+        let p1 = fb.param(TY_I64, 1);
+        let p2 = fb.param(TY_I64, 2);
+        let p3 = fb.param(TY_I64, 3); // `%rcx`!
+        let p4 = fb.param(TY_I64, 4);
+        let p5 = fb.param(TY_I64, 5);
+        let p6 = fb.slot(TY_I128);
+        fb.op(OP_PARAMSTK, TY_I128, 0, p6, 16, 0);
+        let s1 = fb.bin_new(OP_ADD, TY_I64, p0, p1);
+        let s2 = fb.bin_new(OP_ADD, TY_I64, s1, p2);
+        let s3 = fb.bin_new(OP_ADD, TY_I64, s2, p3);
+        let s4 = fb.bin_new(OP_ADD, TY_I64, s3, p4);
+        let s5 = fb.bin_new(OP_ADD, TY_I64, s4, p5);
+        let lo = fb.slot(TY_I64);
+        fb.op(OP_TRUNC, TY_I64, 0, lo, p6, 0);
+        let s6 = fb.bin_new(OP_ADD, TY_I64, s5, lo);
+        // Reserve 32 KiB of frame at the top so `finish()` selects `OP_PROLOGUE sub=1` (`PROBE_MIN = 16 KiB`).
+        let _big_obj = fb.slot_bytes(32768, 16);
+        ret_int(&mut fb, TY_I64, s6);
+        fb.finish();
+    }
+    // Caller emits `OP_ARG` 0..6 AND `OP_ARGSTK TY_I128` AFTER `OP_ARG` 0..6 to verify neither clobbers `rdx`/`rcx`.
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_main, 2);
+        let a0 = c64(&mut fb, 1);
+        let a1 = c64(&mut fb, 20);
+        let a2 = c64(&mut fb, 300);
+        let a3 = c64(&mut fb, 4000);
+        let a4 = c64(&mut fb, 50000);
+        let a5 = c64(&mut fb, 600000);
+        let lo = c64(&mut fb, 7_000_000);
+        let a6 = fb.slot(TY_I128);
+        fb.op(OP_ZEXT, TY_I128, TY_I64 as u16, a6, lo, 0);
+        for (k, a) in [a0, a1, a2, a3, a4, a5].into_iter().enumerate() {
+            fb.op(OP_ARG, TY_I64, k as u16, 0, a, 0);
+        }
+        fb.op(OP_ARGSTK, TY_I128, 0, 0, a6, 0);
+        fb.op(OP_CALL, TY_I64, 0, 0, f_big.0, 0);
+        let res = fb.slot(TY_I64);
+        fb.op(OP_RETVAL, TY_I64, 0, res, 0, 0);
+        ret_int(&mut fb, TY_I64, res);
+        fb.finish();
+    }
+    m.entry_func = f_main.0;
+
+    let cfg = ElfConfig { static_pie: true, ..ElfConfig::X86_64_LINUX_MUSL };
+    let (cpu_elf, _) = compile_bytes(&mut m, cfg).expect("x86 large-frame CPU");
+    let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("x86 large-frame GPU");
+    assert_eq!(gpu_elf, cpu_elf, "large-frame x86 ELF: GPU != CPU!");
+
+    let (mut cpu, entry_va) = X86Cpu::from_elf(&gpu_elf);
+    let (got, _) = cpu.run_fn(entry_va);
+    assert_eq!(got, 7_654_321, "large-frame prologue or I128 argstk clobbered SysV arg: got {got}");
+}

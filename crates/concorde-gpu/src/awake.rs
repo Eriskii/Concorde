@@ -14,7 +14,7 @@ use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLDevice, MTLSize,
 };
 
@@ -63,15 +63,19 @@ const STEPS: u32 = 10_000;
 const BURN: u32 = 32;
 
 /// Keeps a bounded one-thread keep-awake lease (`mk_count_0`) running back to back on a dedicated command queue,
-/// two command buffers in flight, until [`Awake::finish`] or drop.
+/// two command buffers in flight, until [`Awake::finish`] or drop. Becomes a zero-cost no-op when no Metal device is
+/// active or `Capabilities::global().has_gpu()` is false (e.g. paravirtualized/headless CI VMs).
 pub struct Awake {
     stop: Arc<AtomicBool>,
-    out: Arc<Shared<GpuBuffer<u32>>>,
+    out: Option<Arc<Shared<GpuBuffer<u32>>>>,
     thread: Option<JoinHandle<Result<usize, String>>>,
 }
 
 impl Awake {
     pub fn start(ctx: &mut MetalContext) -> Result<Self, String> {
+        if !ctx.has_device() || !concorde_cpu::Capabilities::global().has_gpu() {
+            return Ok(Self { stop: Arc::new(AtomicBool::new(true)), out: None, thread: None });
+        }
         if !ctx.has_library(SPEC.label) {
             ctx.add_libraries(&[SPEC])?;
         }
@@ -127,21 +131,26 @@ impl Awake {
                 Ok(leases)
             })
             .map_err(|e| format!("failed to spawn awake thread: {e}"))?;
-        Ok(Self { stop, out, thread: Some(thread) })
+        Ok(Self { stop, out: Some(out), thread: Some(thread) })
     }
 
     fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        // SAFETY: `out` is a 4-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
-        // slot 1 is exclusively written here and atomically read by `mk_count_0`.
-        let cancel = unsafe { &*(self.out.0.raw().contents().as_ptr().cast::<AtomicU32>().add(1)) };
-        cancel.store(1, Ordering::Release);
+        if let Some(out) = &self.out {
+            // SAFETY: `out` is a 4-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
+            // slot 1 is exclusively written here and atomically read by `mk_count_0`.
+            let cancel = unsafe { &*(out.0.as_ptr().cast::<AtomicU32>().add(1)) };
+            cancel.store(1, Ordering::Release);
+        }
     }
 
     /// Stops the keep-awake thread, waits for in-flight leases to finish, and returns how many leases ran.
     pub fn finish(mut self) -> Result<usize, String> {
         self.signal_stop();
-        self.thread.take().unwrap().join().map_err(|_| "the awake thread panicked".to_string())?
+        match self.thread.take() {
+            Some(t) => t.join().map_err(|_| "the awake thread panicked".to_string())?,
+            None => Ok(0),
+        }
     }
 }
 

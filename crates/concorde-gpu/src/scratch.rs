@@ -17,13 +17,8 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLBuffer;
-
+pub(crate) use crate::buffer::RawBuffer;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
-
-pub(crate) type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Counters for the context-wide scratch pool.
 #[derive(Debug, Default, Clone, Copy)]

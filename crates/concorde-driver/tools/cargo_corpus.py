@@ -3,7 +3,7 @@
 of the local registry cache) is built by `cargo build` with rustc and with Concorde as `$RUSTC`, both programs run, and
 their stdout, stderr (thread ids taken out of panic lines) and exit status compared.
 
-usage: cargo_corpus.py [--out DIR] [--runs N] [--results FILE] [--keep] [--set NAME] [name-substring ...]
+usage: cargo_corpus.py [--out DIR] [--runs N] [--results FILE] [--keep] [--online] [--set NAME] [name-substring ...]
 
 `--runs N` (default 1) times N clean builds per compiler (interleaved; the target directory removed before each) and one
 no-op rebuild after each, and reports medians. Concorde compiles the whole std graph in every build of a program (by
@@ -40,16 +40,19 @@ GATE = ["b01_build_script", "b04_memoffset", "b07_crossbeam_utils", "c01_itoa", 
         "c21_aho_corasick", "c38_crossbeam_channel"]
 
 
-def build(prog, target, concorde):
+def build(prog, target, concorde, online=False):
     """A clean or no-op `cargo build` of `prog`: (status, stdout, stderr, wall seconds)."""
-    rc, out, err, ms = run([tool_path("cargo"), "build", "--offline", "--locked"], 600, cargo_env(target, concorde),
-                           os.path.join(CORPUS, prog))
+    cmd = [tool_path("cargo"), "build", "--locked"]
+    if not online:
+        cmd.insert(2, "--offline")
+    rc, out, err, ms = run(cmd, 600, cargo_env(target, concorde), os.path.join(CORPUS, prog))
     return rc, out, err, ms / 1e3
 
 
 def main():
     args = sys.argv[1:]
     out, runs, results, keep, pset = None, 1, None, False, None
+    online = os.environ.get("CONCORDE_CI_ONLINE") == "1"
     while args and args[0].startswith("--"):
         a = args.pop(0)
         if a == "--out":
@@ -60,6 +63,8 @@ def main():
             results = args.pop(0)
         elif a == "--keep":
             keep = True
+        elif a == "--online":
+            online = True
         elif a == "--set":
             pset = args.pop(0)
         else:
@@ -83,7 +88,7 @@ def main():
                 # failure is never hidden.
                 for attempt in range(3):
                     shutil.rmtree(target, ignore_errors=True)
-                    rc, _, err, dt = build(p, target, conc)
+                    rc, _, err, dt = build(p, target, conc, online)
                     silent = rc == "timeout" or (rc != 0 and not any("error" in l.lower() for l in err.decode(errors="replace").splitlines()))
                     if not silent or attempt == 2:
                         break
@@ -98,7 +103,7 @@ def main():
                     break
                 times[name].append(dt)
                 # A no-op rebuild: nothing to do for Cargo.
-                rc0, _, _, dt0 = build(p, target, conc)
+                rc0, _, _, dt0 = build(p, target, conc, online)
                 times[name + "0"].append(dt0 if rc0 == 0 else float("nan"))
             if not ok_build:
                 break

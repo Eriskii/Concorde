@@ -231,20 +231,22 @@ fn build_tables() -> X86Tables {
         b.def_subs(OP_PROLOGUE, TY_I64, &[0, 2], a);
     }
     // sub 1: large frame >= 16 KiB with inline 4 KiB stack probe loop
+    // NOTE: Must use ONLY non-argument caller-saved scratch regs (`RAX`, `R11`) because `OP_PARAM`
+    // saves incoming System V AMD64 args (`rdi, rsi, rdx, rcx, r8, r9`) AFTER `OP_PROLOGUE`!
     {
         let mut a = XAsm::new();
         a.push(RBP).mov_rr64(RBP, RSP);
         // movabs rax, S_IMM64
         a.rex(true, 0, 0, RAX, false).b(0xB8 | RAX).hole64(S_IMM64);
-        // mov rcx, rsp; sub rcx, rax (target sp in rcx)
-        a.mov_rr64(RCX, RSP);
-        alu_rr(&mut a, 0x29, 8, RCX, RAX);
+        // mov r11, rsp; sub r11, rax (target sp in r11 — never clobbers rcx/arg3!)
+        a.mov_rr64(R11, RSP);
+        alu_rr(&mut a, 0x29, 8, R11, RAX);
         // .loop:
         let loop_pos = a.bytes.len();
         // sub rsp, 4096
         a.rex(true, 0, 0, RSP, false).b(0x81).modrm_rr(5, RSP).u32(4096);
-        // cmp rsp, rcx
-        cmp_rr(&mut a, 8, RSP, RCX);
+        // cmp rsp, r11
+        cmp_rr(&mut a, 8, RSP, R11);
         // jbe .done
         let j_done = a.jcc_short(CC_BE);
         // mov qword [rsp], 0
@@ -254,7 +256,7 @@ fn build_tables() -> X86Tables {
         a.b(0xEB).b(rel as i8 as u8);
         // .done:
         a.patch_short(j_done);
-        a.mov_rr64(RSP, RCX);
+        a.mov_rr64(RSP, R11);
         a.slice(&[0x48, 0xC7, 0x04, 0x24, 0, 0, 0, 0]);
         b.def(OP_PROLOGUE, TY_I64, 1, a);
     }
@@ -1401,13 +1403,14 @@ fn build_tables() -> X86Tables {
             b.def(OP_RETVALF, ty, k, a);
         }
     }
-    // OP_ARGSTK (`[rsp + S_B] = slot(S_A)`) & OP_PARAMSTK (`slot(S_D) = [rbp + S_A]`) — scratch `rax`/`rdx` only!
+    // OP_ARGSTK (`[rsp + S_B] = slot(S_A)`) & OP_PARAMSTK (`slot(S_D) = [rbp + S_A]`) — scratch `rax`/`r11` only
+    // (never clobber System V argument registers `rdi, rsi, rdx, rcx, r8, r9`!).
     for &ty in &MOVE_TYS {
         for sub in [0u8, 1] {
             let mut arg = XAsm::new();
             if ty == TY_I128 {
-                arg.ld_rsp(RAX, 8, S_A).ld_rsp(RDX, 8, S_A | S_PLUS8);
-                arg.st_rsp(RAX, 8, S_B).st_rsp(RDX, 8, S_B | S_PLUS8);
+                arg.ld_rsp(RAX, 8, S_A).ld_rsp(R11, 8, S_A | S_PLUS8);
+                arg.st_rsp(RAX, 8, S_B).st_rsp(R11, 8, S_B | S_PLUS8);
             } else {
                 let sz = ty_bytes(ty);
                 arg.ld_rsp(RAX, sz, S_A); // zero-extended into 64-bit rax!
@@ -1418,8 +1421,8 @@ fn build_tables() -> X86Tables {
             let mut par = XAsm::new();
             if ty == TY_I128 {
                 par.rex(true, RAX, 0, RBP, false).b(0x8B).mem_rbp_hole(RAX, S_A);
-                par.rex(true, RDX, 0, RBP, false).b(0x8B).mem_rbp_hole(RDX, S_A | S_PLUS8);
-                par.st_rsp(RAX, 8, S_D).st_rsp(RDX, 8, S_D | S_PLUS8);
+                par.rex(true, R11, 0, RBP, false).b(0x8B).mem_rbp_hole(R11, S_A | S_PLUS8);
+                par.st_rsp(RAX, 8, S_D).st_rsp(R11, 8, S_D | S_PLUS8);
             } else {
                 let sz = ty_bytes(ty);
                 let lsz = if sub == 0 { 8 } else { sz };

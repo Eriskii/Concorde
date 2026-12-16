@@ -43,8 +43,8 @@ pub struct StartupReport {
 pub const MAX_IN_FLIGHT: usize = 2;
 
 pub struct MetalContext {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
+    queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     libs: Libraries,
     startup: StartupReport,
     pub(crate) pool: SharedPool,
@@ -298,20 +298,65 @@ impl PendingBatch {
     }
 }
 
+const NO_METAL_DEVICE_MSG: &str =
+    "Metal GPU device required for front-end resolve/ty kernels, and no Metal device is available in this headless VM";
+
 impl MetalContext {
     /// A context on the best Metal device (see `device::select_device`). If `boot` was started (by `boot_at_start!`
     /// or `boot::start`), takes its device and queue, blocking until they exist; otherwise creates them here.
+    ///
+    /// On a headless VM with zero Metal devices (or `CONCORDE_SIMULATE_HEADLESS_VM=1`), automatically disables
+    /// `Units::METAL_GPU` via [`concorde_cpu::Capabilities::disable_gpu`] and falls back to [`MetalContext::host_only`]
+    /// unless GPU was explicitly pinned (`--units gpu` / `CONCORDE_UNITS=gpu`).
     pub fn empty() -> Result<Self, String> {
+        let caps = concorde_cpu::Capabilities::global();
         if boot::is_started() {
-            return Ok(Self::from_boot(boot::device()?));
+            return match boot::device() {
+                Ok(gpu) => Ok(Self::from_boot(gpu)),
+                Err(_) if !(caps.pinned && caps.has_gpu()) => {
+                    concorde_cpu::Capabilities::disable_gpu();
+                    Ok(Self::host_only())
+                }
+                Err(e) => Err(e),
+            };
         }
         let t0 = Instant::now();
-        let device = select_device()?;
+        let device = match select_device() {
+            Ok(d) => d,
+            Err(_) if !(caps.pinned && caps.has_gpu()) => {
+                concorde_cpu::Capabilities::disable_gpu();
+                return Ok(Self::host_only());
+            }
+            Err(e) => return Err(e),
+        };
+        crate::device::apply_device_policy(&device);
         let device_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
         let queue = device.newCommandQueue().ok_or_else(|| "Failed to create Metal command queue".to_string())?;
         let queue_ms = t1.elapsed().as_secs_f64() * 1000.0;
         Ok(Self::from_parts(device, queue, StartupReport { device_ms, queue_ms, boot: false }))
+    }
+
+    /// Creates a zero-Metal host-memory context (makes zero Metal API calls and does not acquire the GPU lock).
+    /// All buffer operations (`alloc_buffer`, `alloc_zeroed`, `upload_slice`, `wrap_pages`, `map_file`,
+    /// `create_output_file`, `load_files`, `ensure_cap`, `reinterpret`) work seamlessly over 16-KiB page-aligned host
+    /// memory; `begin_batch()` and `pipeline()` report that no Metal device is available.
+    pub fn host_only() -> Self {
+        Self {
+            device: None,
+            queue: None,
+            libs: Libraries::default(),
+            startup: StartupReport::default(),
+            pool: Rc::default(),
+            in_flight: Rc::default(),
+            marks: Rc::default(),
+        }
+    }
+
+    /// True if this context is backed by a real Metal `MTLDevice`, false for a host-only fallback context.
+    #[inline]
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
     }
 
     /// A context on a device and queue you created yourself.
@@ -325,8 +370,8 @@ impl MetalContext {
             guard::acquire_process_lock();
         }
         Self {
-            device,
-            queue,
+            device: Some(device),
+            queue: Some(queue),
             libs: Libraries::default(),
             startup,
             pool: Rc::default(),
@@ -376,14 +421,21 @@ impl MetalContext {
 
     /// Builds the named kernels now: compiles their libraries in parallel, then creates their pipelines in
     /// parallel. Call it with the kernels a stage is about to use (ideally while the CPU does file I/O). Kernels
-    /// already built cost nothing.
+    /// already built cost nothing. Instant no-op on a host-only context.
     pub fn prewarm(&self, kernels: &[&str]) -> Result<(), String> {
-        self.libs.prewarm(&self.device, kernels)
+        let Some(device) = self.device.as_deref() else {
+            return Ok(());
+        };
+        self.libs.prewarm(device, kernels)
     }
 
     /// Builds every registered kernel, in parallel. Mostly for tests and for reporting compile times.
+    /// Instant no-op on a host-only context.
     pub fn prewarm_all(&self) -> Result<(), String> {
-        self.libs.prewarm_all(&self.device)
+        let Some(device) = self.device.as_deref() else {
+            return Ok(());
+        };
+        self.libs.prewarm_all(device)
     }
 
     /// Whether a library with this label was registered.
@@ -420,38 +472,59 @@ impl MetalContext {
     }
 
     pub fn device_name(&self) -> String {
-        self.device.name().to_string()
+        match &self.device {
+            Some(d) => d.name().to_string(),
+            None => "CPU host-only (no Metal GPU)".to_string(),
+        }
     }
 
     pub fn has_unified_memory(&self) -> bool {
-        self.device.hasUnifiedMemory()
+        self.device.as_ref().is_some_and(|d| d.hasUnifiedMemory())
     }
 
     /// Queries the active Metal device's runtime capabilities (working set size, unified memory, max threadgroup size).
     pub fn gpu_caps(&self) -> GpuCaps {
-        GpuCaps::query(&self.device)
+        match &self.device {
+            Some(d) => GpuCaps::query(d),
+            None => GpuCaps {
+                name: "CPU host-only (no Metal GPU)".to_string(),
+                recommended_max_working_set_bytes: concorde_cpu::host_memory_bytes(),
+                max_buffer_bytes: usize::MAX / 2,
+                has_unified_memory: false,
+                max_threads_per_threadgroup: 0,
+            },
+        }
+    }
+
+    pub(crate) fn device_opt(&self) -> Option<&ProtocolObject<dyn MTLDevice>> {
+        self.device.as_deref()
     }
 
     pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
-        &self.device
+        self.device.as_deref().expect(NO_METAL_DEVICE_MSG)
     }
 
     #[cfg(test)]
     pub(crate) fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
-        &self.queue
+        self.queue.as_deref().expect(NO_METAL_DEVICE_MSG)
     }
 
     /// The compute pipeline of kernel `name`, built on first use if it was not prewarmed. Panics if the kernel is
-    /// not registered or does not build.
+    /// not registered, does not build, or no Metal device is available.
     pub fn pipeline(&self, name: &str) -> &ProtocolObject<dyn MTLComputePipelineState> {
-        self.libs.pipeline(&self.device, name)
+        let device = self.device.as_deref().unwrap_or_else(|| panic!("{NO_METAL_DEVICE_MSG} (kernel '{name}')"));
+        self.libs.pipeline(device, name)
     }
 
-    /// Allocates a raw shared buffer of exactly `bytes` bytes.
+    /// Allocates a raw shared buffer of at least `bytes` bytes (or a 16-KiB page-aligned host mapping without Metal).
     pub(crate) fn alloc_raw(&self, bytes: usize) -> Result<RawBuffer, String> {
-        self.device
-            .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| format!("Metal failed to allocate {bytes} bytes"))
+        match &self.device {
+            Some(device) => device
+                .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
+                .map(RawBuffer::Metal)
+                .ok_or_else(|| format!("Metal failed to allocate {bytes} bytes")),
+            None => RawBuffer::alloc_host(bytes),
+        }
     }
 
     pub fn alloc_buffer<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
@@ -470,18 +543,38 @@ impl MetalContext {
             return self.alloc_zeroed::<T>(0);
         }
         let byte_len = std::mem::size_of_val(data);
-        let ptr = NonNull::new(data.as_ptr() as *mut c_void).unwrap();
-        let raw = unsafe {
-            self.device.newBufferWithBytes_length_options(ptr, byte_len, MTLResourceOptions::StorageModeShared)
-        }
-        .ok_or_else(|| format!("Metal failed to upload {} bytes", byte_len))?;
+        let raw = match &self.device {
+            Some(device) => {
+                let ptr = NonNull::new(data.as_ptr() as *mut c_void).unwrap();
+                unsafe {
+                    device.newBufferWithBytes_length_options(ptr, byte_len, MTLResourceOptions::StorageModeShared)
+                }
+                .map(RawBuffer::Metal)
+                .ok_or_else(|| format!("Metal failed to upload {} bytes", byte_len))?
+            }
+            None => {
+                let raw = RawBuffer::alloc_host(byte_len)?;
+                // SAFETY: `raw` is a fresh `byte_len`-byte writable mapping disjoint from `data`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr().cast::<u8>(),
+                        raw.contents_ptr().cast::<u8>(),
+                        byte_len,
+                    );
+                }
+                raw
+            }
+        };
         Ok(GpuBuffer::from_raw(raw, data.len()))
     }
 
     pub fn begin_batch(&self) -> Result<CommandBatch, String> {
-        let cmd = self.queue.commandBuffer().ok_or_else(|| "Failed to allocate Metal command buffer".to_string())?;
+        let (Some(device), Some(queue)) = (&self.device, &self.queue) else {
+            return Err(NO_METAL_DEVICE_MSG.to_string());
+        };
+        let cmd = queue.commandBuffer().ok_or_else(|| "Failed to allocate Metal command buffer".to_string())?;
         // Signaled when the GPU starts the command buffer: queued or running, as the watchdog reports (`flight`).
-        let mark = flight::take_mark(&self.marks, &self.device);
+        let mark = flight::take_mark(&self.marks, device);
         if let Some(m) = &mark {
             cmd.encodeSignalEvent_value(ProtocolObject::from_ref(&*m.event), m.value);
         }

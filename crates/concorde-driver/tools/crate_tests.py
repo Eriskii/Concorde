@@ -14,7 +14,7 @@ Two execution modes per crate:
   upstream `Cargo.toml` lists uncached `[dev-dependencies]` like `criterion`/`proptest`/`trybuild`, while the
   unit tests in `src/` themselves need only std or cached runtime deps).
 
-usage: crate_tests.py [--compare] [--keep] [--out DIR] [--list] [name-substring ...]
+usage: crate_tests.py [--compare] [--online] [--keep] [--out DIR] [--list] [--verbose] [name-substring ...]
 """
 import glob
 import os
@@ -338,7 +338,7 @@ def run_with_retry(cmd, timeout=300, env=None, cwd=None):
     return rc, out, err, ms
 
 
-def run_cargo_mode(spec, reg, work_dir, use_concorde, verbose=False):
+def run_cargo_mode(spec, reg, work_dir, use_concorde, verbose=False, online=False):
     name = spec["name"]
     if name not in reg:
         return False, 0, 0, 0, 0.0, "not in local registry"
@@ -353,7 +353,9 @@ def run_cargo_mode(spec, reg, work_dir, use_concorde, verbose=False):
         with open(toml_p, "a", encoding="utf-8") as f:
             f.write("\n[workspace]\n")
     env = cargo_env(target_dir, use_concorde)
-    cmd = [tool_path("cargo"), "test", "--lib", "--offline"]
+    cmd = [tool_path("cargo"), "test", "--lib"]
+    if not online:
+        cmd.append("--offline")
     if spec.get("features"):
         cmd += ["--features", ",".join(spec["features"])]
     if spec.get("args"):
@@ -527,10 +529,68 @@ def run_direct_mode(spec, reg, work_dir, use_concorde, verbose=False):
     return True, tot_pass, tot_fail, tot_ign, dt_ms, ver
 
 
-def run_suite(spec, reg, work_dir, use_concorde, verbose=False):
+def run_suite(spec, reg, work_dir, use_concorde, verbose=False, online=False):
     if spec["mode"] == "cargo":
-        return run_cargo_mode(spec, reg, work_dir, use_concorde, verbose=verbose)
+        return run_cargo_mode(spec, reg, work_dir, use_concorde, verbose=verbose, online=online)
     return run_direct_mode(spec, reg, work_dir, use_concorde, verbose=verbose)
+
+
+def corpus_pinned_versions():
+    """Reads pinned crate versions from `crates/concorde-driver/tests/cargo/*/Cargo.lock` for deterministic `--online` fetch."""
+    from harness import ROOT
+
+    pins = {}
+    for lock in glob.glob(os.path.join(ROOT, "crates", "concorde-driver", "tests", "cargo", "*", "Cargo.lock")):
+        try:
+            data = tomllib.loads(open(lock, "rb").read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        for pkg in data.get("package", []):
+            name, ver, src = pkg.get("name"), pkg.get("version"), pkg.get("source", "")
+            if name and ver and src.startswith("registry+"):
+                pins.setdefault(name, ver)
+    return pins
+
+
+def fetch_missing_crates(selected, reg):
+    """Populates `$CARGO_HOME/registry/src/` for any selected crate (or direct-mode dep) missing locally."""
+    need = []
+    seen = set()
+    for spec in selected:
+        for pkg in [spec["name"]] + [d[1] for d in spec.get("deps", [])]:
+            if pkg not in reg and pkg not in seen:
+                seen.add(pkg)
+                need.append(pkg)
+    if not need:
+        return reg
+    pins = corpus_pinned_versions()
+    scratch = tempfile.mkdtemp(prefix=f"concorde_fetch_{os.getpid()}_")
+    try:
+        os.makedirs(os.path.join(scratch, "src"), exist_ok=True)
+        open(os.path.join(scratch, "src", "lib.rs"), "w").write("")
+        lines = [
+            "[package]",
+            'name = "concorde_ci_fetch"',
+            'version = "0.1.0"',
+            'edition = "2021"',
+            "",
+            "[workspace]",
+            "",
+            "[dependencies]",
+        ]
+        for pkg in need:
+            ver = f"={pins[pkg]}" if pkg in pins else "*"
+            lines.append(f'{pkg} = {{ version = "{ver}", default-features = false }}')
+        open(os.path.join(scratch, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+        print(f"Fetching {len(need)} missing registry crate(s) via cargo fetch: {', '.join(need)}", flush=True)
+        rc, _, err, _ = run([tool_path("cargo"), "fetch"], 300, cargo_env(os.path.join(scratch, "target"), False), scratch)
+        if rc != 0:
+            print(f"  warning: cargo fetch failed (rc={rc}): {first_error(err)}", flush=True)
+        # Ensure downloaded `.crate` tarballs are unpacked into `registry/src/` via `cargo metadata`!
+        run([tool_path("cargo"), "metadata", "--format-version", "1"], 120, cargo_env(os.path.join(scratch, "target"), False), scratch)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return registry_index()
 
 
 def adhoc_spec(name, reg):
@@ -562,12 +622,15 @@ def main():
     raw_args = sys.argv[1:]
     args = []
     compare, keep, out_dir, list_only, verbose = False, False, None, False, False
+    online = os.environ.get("CONCORDE_CI_ONLINE") == "1"
     i = 0
     while i < len(raw_args):
         a = raw_args[i]
         i += 1
         if a == "--compare":
             compare = True
+        elif a == "--online":
+            online = True
         elif a == "--keep":
             keep = True
         elif a == "--out":
@@ -599,6 +662,8 @@ def main():
                 if s["name"] not in seen:
                     seen.add(s["name"])
                     selected.append(s)
+    if online:
+        reg = fetch_missing_crates(selected, reg)
     if list_only:
         for s in selected:
             ver = reg[s["name"]][-1][1] if s["name"] in reg else "MISSING"
@@ -622,7 +687,7 @@ def main():
         work_c = os.path.join(root_tmp, f"{name}_concorde")
         shutil.rmtree(work_c, ignore_errors=True)
         os.makedirs(work_c, exist_ok=True)
-        ok, n_pass, n_fail, n_ign, dt_ms, info = run_suite(spec, reg, work_c, True, verbose=verbose)
+        ok, n_pass, n_fail, n_ign, dt_ms, info = run_suite(spec, reg, work_c, True, verbose=verbose, online=online)
         if not keep:
             shutil.rmtree(work_c, ignore_errors=True)
 
@@ -636,7 +701,7 @@ def main():
             work_r = os.path.join(root_tmp, f"{name}_rustc")
             shutil.rmtree(work_r, ignore_errors=True)
             os.makedirs(work_r, exist_ok=True)
-            rok, r_pass, r_fail, r_ign, r_ms, rinfo = run_suite(spec, reg, work_r, False)
+            rok, r_pass, r_fail, r_ign, r_ms, rinfo = run_suite(spec, reg, work_r, False, online=online)
             if not keep:
                 shutil.rmtree(work_r, ignore_errors=True)
             if not rok or r_pass != n_pass:

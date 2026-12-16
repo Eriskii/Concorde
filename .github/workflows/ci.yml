@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  macos-apple-silicon:
+    name: macOS Apple Silicon (Build, Test, Self-Host, Cross-Compile)
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      has_metal: ${{ steps.metal.outputs.has_metal }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "6"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight Metal device discovery (physical or Apple Paravirtual VM)
+        id: metal
+        run: |
+          python3 - <<'PY'
+          import ctypes, os
+          cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+          objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+          metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+          metal.MTLCopyAllDevices.restype = ctypes.c_void_p
+          metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+          cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+          cf.CFArrayGetCount.restype = ctypes.c_long
+          cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+          cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+          objc.sel_registerName.argtypes = [ctypes.c_char_p]
+          objc.sel_registerName.restype = ctypes.c_void_p
+          msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          sel_name = objc.sel_registerName(b"name")
+          sel_utf8 = objc.sel_registerName(b"UTF8String")
+
+          devs = []
+          arr = metal.MTLCopyAllDevices()
+          if arr:
+              for i in range(cf.CFArrayGetCount(arr)):
+                  d = cf.CFArrayGetValueAtIndex(arr, i)
+                  ns = msg_ptr(d, sel_name)
+                  s = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<unknown>"
+                  devs.append(s)
+          if not devs:
+              d = metal.MTLCreateSystemDefaultDevice()
+              if d:
+                  ns = msg_ptr(d, sel_name)
+                  s = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<default>"
+                  devs.append(s)
+          has_metal = "true" if devs else "false"
+          print(f"Detected Metal devices ({len(devs)}): {devs or ['NONE (0-GPU headless VM)']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"has_metal={has_metal}\n")
+          PY
+
+      - name: Install Rust stable toolchain (with rust-src & llvm-tools)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src, llvm-tools
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Rosetta 2 is available for x86_64-apple-darwin runtime tests
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
+          fi
+
+      - name: Build zero-warning release binaries
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo build --release --workspace --bins
+          cargo build --release -p concorde-check --example check_targets
+
+      - name: Run CPU-safe workspace unit & integration tests
+        run: |
+          cargo test --release --lib \
+            -p concorde-cpu \
+            -p concorde-lex \
+            -p concorde-load \
+            -p concorde-syntax \
+            -p concorde-expand \
+            -p concorde-resolve \
+            -p concorde-ty \
+            -p concorde-check \
+            -p concorde-borrowck \
+            -p concorde-layout \
+            -p concorde-lower \
+            -p concorde-codegen
+          cargo test --release -p concorde-cpu --tests
+          cargo test --release -p concorde-gpu --test headless
+          cargo test --release -p concorde-driver --bin concorde
+
+      - name: Run codegen ELF, static archive, cdylib/staticlib, and x86_64 twin tests
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          cargo test --release -p concorde-codegen --test elf --test elf_verify --test x86_twin -- --test-threads=1
+
+      - name: 7-target std typeck & borrowck audit
+        if: steps.metal.outputs.has_metal == 'true'
+        run: ./target/release/examples/check_targets --all
+
+      - name: Concorde 1.0 release feature suite
+        if: steps.metal.outputs.has_metal == 'true'
+        run: python3 crates/concorde-driver/tools/test_1_0_features.py
+
+      - name: Differential corpus (m1..m12 vs rustc)
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          set -euo pipefail
+          for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
+            echo "=== Differential suite: $set ==="
+            python3 crates/concorde-driver/tests/run_m1.py --set "$set"
+          done
+
+      - name: Cargo ecosystem differential gate (32 crates)
+        if: steps.metal.outputs.has_metal == 'true'
+        run: python3 crates/concorde-driver/tools/cargo_corpus.py --online --set gate
+
+      - name: Upstream crates.io #[test] parity sample
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          python3 crates/concorde-driver/tools/crate_tests.py \
+            --online --compare \
+            itoa ryu bitflags memchr once_cell fnv rustc-demangle bytes
+
+      - name: 1-step bit-exact self-hosting fixed point (Stage 1 == Stage 2)
+        if: steps.metal.outputs.has_metal == 'true'
+        run: python3 crates/concorde-driver/tools/selfhost.py --release --stages 2 --skip-workloads --skip-tests
+
+      - name: Cross-compile multi-target CI bundles & verify x86_64-apple-darwin via Rosetta 2
+        if: steps.metal.outputs.has_metal == 'true'
+        run: python3 crates/concorde-driver/tools/ci_cross_bundle.py build --online --out /tmp/ci_bundles
+
+      - name: Notice when runner has 0 Metal devices
+        if: steps.metal.outputs.has_metal != 'true'
+        run: |
+          echo "::notice::Runner exposed 0 Metal devices (headless VM); zero-warning workspace build and CPU unit tests passed, Metal-dependent E2E & cross-bundle steps skipped."
+
+      - name: Upload Linux ARM64 runtime bundle
+        if: steps.metal.outputs.has_metal == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-bundle
+          path: /tmp/ci_bundles/linux-arm64
+          retention-days: 3
+
+      - name: Upload Linux x86_64 runtime bundle
+        if: steps.metal.outputs.has_metal == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-bundle
+          path: /tmp/ci_bundles/linux-x86_64
+          retention-days: 3
+
+  linux-arm64-runtime:
+    name: Linux ARM64 Native Runtime (Ubuntu 24.04 ARM)
+    runs-on: ubuntu-24.04-arm
+    needs: macos-apple-silicon
+    if: needs.macos-apple-silicon.outputs.has_metal == 'true'
+    timeout-minutes: 15
+    steps:
+      - name: Download Linux ARM64 bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64-bundle
+          path: bundle
+
+      - name: Install musl loader & binutils (readelf)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl binutils
+
+      - name: Execute Concorde-compiled Linux ARM64 binaries & cdylib natively
+        run: python3 bundle/verify_bundle.py
+
+  linux-x86_64-runtime:
+    name: Linux x86_64 Native Runtime (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    needs: macos-apple-silicon
+    if: needs.macos-apple-silicon.outputs.has_metal == 'true'
+    timeout-minutes: 15
+    steps:
+      - name: Download Linux x86_64 bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-bundle
+          path: bundle
+
+      - name: Install musl loader & binutils (readelf)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl binutils
+
+      - name: Execute Concorde-compiled Linux x86_64 binaries & cdylib natively
+        run: python3 bundle/verify_bundle.py

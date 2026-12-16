@@ -346,7 +346,8 @@ impl Fx<'_, '_, '_> {
                             && !self.cx.needs_drop(t)
                             && (self.promote || (self.cx.ceval.mode && self.promotable(n)?)) =>
                     {
-                        (self.promoted_place(v, t)?, t)
+                        let min_align = self.promoted_proj_align(n)?;
+                        (self.promoted_place_aligned(v, t, min_align)?, t)
                     }
                     _ => self.into_place(st)?,
                 };
@@ -367,7 +368,12 @@ impl Fx<'_, '_, '_> {
                         let promote = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: false }))
                             && !self.cx.needs_drop(t)
                             && (self.promote || (self.cx.ceval.mode && self.promotable(n)?));
-                        let (pl, t) = if promote { (self.promoted_place(v, t)?, t) } else { self.into_place(st)? };
+                        let (pl, t) = if promote {
+                            let min_align = self.promoted_proj_align(n)?;
+                            (self.promoted_place_aligned(v, t, min_align)?, t)
+                        } else {
+                            self.into_place(st)?
+                        };
                         St::P(pl, t)
                     }
                     s => s,

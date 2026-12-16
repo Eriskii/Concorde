@@ -207,6 +207,26 @@ impl Capabilities {
         GLOBAL.store(pack(caps), Ordering::Release);
     }
 
+    /// Atomically clears `Units::METAL_GPU` on the process-wide capabilities (used when auto-falling back on a
+    /// paravirtualized or headless macOS VM without a physical Apple Silicon GPU).
+    pub fn disable_gpu() {
+        let mut cur = GLOBAL.load(Ordering::Acquire);
+        if cur == 0 {
+            let _ = init_global();
+            cur = GLOBAL.load(Ordering::Acquire);
+        }
+        loop {
+            let next = cur & !(Units::METAL_GPU.0 as u64);
+            if next == cur {
+                return;
+            }
+            match GLOBAL.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Process-wide capabilities. Fast path is a single relaxed atomic load; cold initialization checks
     /// `CONCORDE_UNITS` (calling `from_spec` without discovery if set and non-empty) and otherwise calls `discover()`.
     /// Safe to call before `main` (e.g. from boot constructors).
@@ -354,5 +374,22 @@ mod tests {
         assert!(a >= (1u64 << 30), "expected >= 1 GiB host RAM, got {a}");
         assert_eq!(a, b);
         assert_eq!(is_low_memory(), a <= LOW_MEMORY_BYTES);
+    }
+
+    #[test]
+    fn disable_gpu_clears_metal_bit_preserving_other_fields() {
+        let prev = GLOBAL.load(Ordering::Acquire);
+        let init = Capabilities { units: Units::CPU.with(Units::METAL_GPU).with(Units::ARM_NEON), cpu_threads: 12, pinned: false };
+        Capabilities::set_global(init);
+        assert!(Capabilities::global().has_gpu());
+        Capabilities::disable_gpu();
+        let after = Capabilities::global();
+        assert!(!after.has_gpu());
+        assert!(after.units.has(Units::CPU));
+        assert!(after.units.has(Units::ARM_NEON));
+        assert_eq!(after.cpu_threads, 12);
+        assert!(!after.pinned);
+        // Restore prior state so sibling tests see the original process capabilities.
+        GLOBAL.store(prev, Ordering::Release);
     }
 }

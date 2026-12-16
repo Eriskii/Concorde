@@ -615,18 +615,27 @@ impl Cx<'_> {
 
     /// Places `v` in module `m` as an immutable data item (once per value and module); returns its data offset.
     pub fn install(&mut self, m: &mut ModuleBuf, v: &Rc<CVal>) -> R<u32> {
+        self.install_aligned(m, v, 1)
+    }
+
+    /// Places `v` in module `m` with alignment at least `min_align` (e.g. promoted field projection `&ALIGNED.field`).
+    pub fn install_aligned(&mut self, m: &mut ModuleBuf, v: &Rc<CVal>, min_align: u32) -> R<u32> {
         let id = Rc::as_ptr(v) as usize;
-        if let Some(&(_, o)) = self.ceval.installed.get(&id) {
+        let align = v.align.max(min_align).max(if v.ptrs.is_empty() { 1 } else { 8 }) as usize;
+        if min_align <= v.align
+            && let Some(&(_, o)) = self.ceval.installed.get(&id)
+        {
             // What placing it referred to, this use refers to as well (what `main` reaches, `refs.rs`).
             self.log_targets(m, v)?;
             return Ok(o);
         }
-        let align = v.align.max(if v.ptrs.is_empty() { 1 } else { 8 }) as usize;
         // (Every item has a place of its own: a zero-sized one takes a byte.)
         let bytes: &[u8] = if v.bytes.is_empty() { &[0] } else { &v.bytes };
         let off = m.add_data(bytes, align);
         self.log_item(off, bytes.len(), align, crate::merge::ik::CONTENT, 0);
-        self.ceval.installed.insert(id, (v.clone(), off));
+        if min_align <= v.align {
+            self.ceval.installed.insert(id, (v.clone(), off));
+        }
         self.relocate_into(m, off, v, false)?;
         Ok(off)
     }
@@ -672,10 +681,14 @@ impl Cx<'_> {
         m.data[o..o + v.bytes.len()].copy_from_slice(&v.bytes);
         let mut later = vec![];
         let mut placed = FxMap::default();
-        if self.place_own(m, off, &v, &mut later, &mut placed).is_err() {
+        let mut own_align = self.items[item].align;
+        if self.place_own(m, off, &v, &mut later, &mut placed, &mut own_align).is_err() {
             return;
         }
         self.items[item].len = m.data.len() as u32 - off;
+        if (off as usize).is_multiple_of(own_align as usize) {
+            self.items[item].align = own_align;
+        }
         for (at, target, add) in later {
             let r = match target {
                 CTarget::Static(d) => self.static_ty(*d).and_then(|t| self.static_data(m, *d, t)),
@@ -713,6 +726,7 @@ impl Cx<'_> {
         v: &'v CVal,
         later: &mut Vec<(u32, &'v CTarget, u32)>,
         placed: &mut FxMap<usize, u32>,
+        max_align: &mut u32,
     ) -> R<()> {
         use concorde_codegen::ir::RelocTarget;
         for (at, t, add) in &v.ptrs {
@@ -725,9 +739,10 @@ impl Cx<'_> {
                         Some(&o) => o,
                         None => {
                             let align = c.align.max(if c.ptrs.is_empty() { 1 } else { 8 }) as usize;
+                            *max_align = (*max_align).max(align as u32);
                             let o = m.add_data(if c.bytes.is_empty() { &[0] } else { &c.bytes }, align);
                             placed.insert(id, o);
-                            self.place_own(m, o, c, later, placed)?;
+                            self.place_own(m, o, c, later, placed, max_align)?;
                             o
                         }
                     };

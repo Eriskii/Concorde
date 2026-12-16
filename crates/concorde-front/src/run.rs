@@ -405,8 +405,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // at an upper bound and their pages faulted in on a helper thread during the expansion.
     let w = Instant::now();
     let span = trace::span("front: context");
-    let caps = concorde_cpu::Capabilities::global();
     let mut ctx = MetalContext::empty()?;
+    let caps = concorde_cpu::Capabilities::global();
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
     // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits unless

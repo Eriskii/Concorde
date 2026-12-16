@@ -1,5 +1,7 @@
 # Concorde
 
+[![CI](https://github.com/Eriskii/Concorde/actions/workflows/ci.yml/badge.svg)](https://github.com/Eriskii/Concorde/actions/workflows/ci.yml)
+
 **Concorde** is a self-hosting, GPU+CPU Rust compiler (`rustc 1.99.1` parity) built from scratch for Apple Silicon. It compiles the entire Rust `std` crate graph (`core`, `alloc`, `std`, and their dependencies) from source on every run — with no daemon, no prebuilt sysroot, no LLVM, and no external system linker — producing runnable native binaries, shared libraries (`cdylib`), and static archives (`staticlib`) across macOS and Linux (ARM64 & x86_64).
 
 ## Quick Start
@@ -101,11 +103,22 @@ python3 crates/concorde-driver/tools/selfhost.py
 python3 crates/concorde-driver/tools/cross_arm64_test.py
 python3 crates/concorde-driver/tools/cross_x86_64_test.py
 
-# Upstream real-world crates.io test suite
+# Concorde 1.0 release feature suite & multi-target CI cross-compilation bundle
+python3 crates/concorde-driver/tools/test_1_0_features.py
+python3 crates/concorde-driver/tools/ci_cross_bundle.py build --out /tmp/ci_bundles
+
+# Upstream real-world crates.io test suite (102 crates, 6,203 #[test] cases)
 python3 crates/concorde-driver/tools/crate_tests.py
 ```
 
 GPU tests run one process at a time (`--test-threads=1`) under the safety bounds in [docs/GPU-SAFETY.md](docs/GPU-SAFETY.md).
+
+### Continuous Integration
+
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** runs on every push to `main` and pull request across three GitHub-hosted runner architectures:
+  - **`macos-15` (Apple Silicon)**: zero-warning release build, workspace unit & codegen suites, 7-target `std` audit (`check_targets --all`), `test_1_0_features.py`, `m1..m12` differential corpus, 32-crate Cargo differential gate (`--online`), upstream `#[test]` parity sample, bit-exact 1-step self-hosting (`Stage 1 == Stage 2`), and live Rosetta 2 execution of `x86_64-apple-darwin` binaries & `cdylib`s.
+  - **`ubuntu-24.04-arm` (`linux-arm64-runtime`)** & **`ubuntu-24.04` (`linux-x86_64-runtime`)**: download the cross-compiled Linux bundles built on `macos-15` and execute `hello_m3`, `.eh_frame` `catch_unwind`, 4-thread TLS, `ctypes.CDLL("./libffi_ci.so")`, `-l static=` C archive linking, zero-`PT_INTERP` `+crt-static` static-PIE, `std_musl`, and cross-compiled Cargo crates (`itoa`, `hashbrown`, `regex`, `tokio`) natively on real Linux kernels.
+- **[`.github/workflows/gpu-ci.yml`](.github/workflows/gpu-ci.yml)** (`workflow_dispatch`, `[self-hosted, macOS, ARM64]`) runs the full Rule-0 bounded physical Metal GPU == CPU twin suites (`CONCORDE_GPU_MAX_MS=100`, `--test-threads=1`) and `gates.sh`.
 
 ## Documentation
 

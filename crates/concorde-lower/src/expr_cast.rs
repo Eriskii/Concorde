@@ -54,9 +54,10 @@ impl Fx<'_, '_, '_> {
                 self.promote_base = self.cx.tkind(bt) == tk::ARRAY && self.promotable(base)?;
             }
         }
+        let min_align = if promoted || self.promote { self.promoted_proj_align(op)? } else { 1 };
         let pc = if promoted {
             let t = self.ety(op)?;
-            self.promoted_const(op, t)?.map(|pl| (pl, t))
+            self.promoted_const_aligned(op, t, min_align)?.map(|pl| (pl, t))
         } else {
             None
         };
@@ -64,7 +65,7 @@ impl Fx<'_, '_, '_> {
             Some(x) => x,
             None => {
                 let pe = std::mem::replace(&mut self.place_ext, true);
-                let r = self.ref_operand(op, promoted);
+                let r = self.ref_operand(op, promoted, min_align);
                 self.place_ext = pe;
                 r?
             }
@@ -77,24 +78,53 @@ impl Fx<'_, '_, '_> {
         Ok(self.ptr_v(pl))
     }
 
+    /// Effective minimum alignment of a promoted place `&op` inherited from enclosing field/tuple containers
+    /// (e.g. `&ALIGNED_TAGS.tags` where `ALIGNED_TAGS` has `align = 16` via `_align: [__m128i; 0]` and `.tags` is at
+    /// offset `0`, while `[Tag; 16]` itself has `align = 1`).
+    pub(crate) fn promoted_proj_align(&mut self, mut e: u32) -> R<u32> {
+        let mut cum_off = 0u64;
+        let mut best = 1u32;
+        loop {
+            match self.nk(e) {
+                k::E_PAREN => e = self.kids(e)[0],
+                k::E_FIELD | k::E_TUPLE_FIELD => {
+                    let base = self.kids(e)[0];
+                    if self.tb.adj.get(&base).is_some_and(|a| !a.is_empty()) {
+                        break;
+                    }
+                    let Ok(bt) = self.nty(base) else { break };
+                    let Ok(fi) = self.field_index(e, bt) else { break };
+                    let Ok(btl) = self.tl(bt) else { break };
+                    let Ok(foff) = self.field_off(&btl, 0, fi) else { break };
+                    cum_off = cum_off.saturating_add(foff as u64);
+                    let ba = btl.align.max(1);
+                    best = best.max(offset_align(ba, cum_off));
+                    e = base;
+                }
+                _ => break,
+            }
+        }
+        Ok(best)
+    }
+
     /// The place `&op` borrows, lowered where it stands.
-    fn ref_operand(&mut self, op: u32, promoted: bool) -> R<(Pl, u32)> {
+    fn ref_operand(&mut self, op: u32, promoted: bool, min_align: u32) -> R<(Pl, u32)> {
         Ok(match self.adjusted(op)? {
-            St::Vl(v, t) if self.promote || promoted => (self.promoted_place(v, t)?, t),
+            St::Vl(v, t) if self.promote || promoted => (self.promoted_place_aligned(v, t, min_align)?, t),
             St::P(pl, t) if promoted => {
                 let tl = self.tl(t)?;
                 let v = self.load_v(pl, &tl);
-                (self.promoted_place(v, t)?, t)
+                (self.promoted_place_aligned(v, t, min_align)?, t)
             }
             st => self.into_place(st)?,
         })
     }
 
-    fn install_promoted(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, size: u32) -> R<Option<Pl>> {
+    fn install_promoted(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, size: u32, min_align: u32) -> R<Option<Pl>> {
         if cv.bytes.len() != size as usize {
             return Ok(None);
         }
-        let off = self.cx.install(self.b.m, cv)?;
+        let off = self.cx.install_aligned(self.b.m, cv, min_align)?;
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
@@ -102,6 +132,11 @@ impl Fx<'_, '_, '_> {
 
     /// Evaluates and installs promoted constant `op` once per content in the data image.
     pub(crate) fn promoted_const(&mut self, op: u32, t: u32) -> R<Option<Pl>> {
+        let min_align = self.promoted_proj_align(op)?;
+        self.promoted_const_aligned(op, t, min_align)
+    }
+
+    pub(crate) fn promoted_const_aligned(&mut self, op: u32, t: u32, min_align: u32) -> R<Option<Pl>> {
         if self.promote || self.cx.ceval.mode {
             return Ok(None);
         }
@@ -111,7 +146,7 @@ impl Fx<'_, '_, '_> {
         }
         let args = self.args.clone();
         let Ok(cv) = self.cx.eval_promoted(self.tb.def, op, &args, t) else { return Ok(None) };
-        self.install_promoted(&cv, tl.size)
+        self.install_promoted(&cv, tl.size, min_align)
     }
 
     /// Promotes a borrowed constant item into the data image rather than copying it into the frame.
@@ -149,7 +184,7 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         };
         let Ok(cv) = self.cx.eval_key(Key::item(d, a), t) else { return Ok(None) };
-        Ok(self.install_promoted(&cv, size)?.map(|pl| (pl, t)))
+        Ok(self.install_promoted(&cv, size, 1)?.map(|pl| (pl, t)))
     }
 
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
@@ -186,19 +221,24 @@ impl Fx<'_, '_, '_> {
     }
 
     pub(crate) fn promoted_place(&mut self, v: V, t: u32) -> R<Pl> {
+        self.promoted_place_aligned(v, t, 1)
+    }
+
+    pub(crate) fn promoted_place_aligned(&mut self, v: V, t: u32, min_align: u32) -> R<Pl> {
         let tl = self.tl(t)?;
+        let align = tl.align.max(min_align).max(1);
         // A zero-sized constant has no allocation: its address is its alignment (rustc's dangling well-aligned
         // pointer: `&() as *const () as usize` is 1, `&[] as &[u32]` points at 4).
         // In const evaluation it is an allocation of its own (`interp::ZST_BASE`), which its value turns back into the
         // alignment.
         if tl.size == 0 {
             let base = if self.cx.ceval.mode { crate::interp::ZST_BASE } else { 0 };
-            let p = self.konst(TY_I64, base + tl.align.max(1) as u64);
+            let p = self.konst(TY_I64, base + align as u64);
             return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None });
         }
-        let off = self.b.m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(1) as usize);
+        let off = self.b.m.add_data(&vec![0u8; tl.size.max(1) as usize], align as usize);
         let f = self.cx.cur_fn;
-        self.cx.log_item(off, tl.size.max(1) as usize, tl.align.max(1) as usize, crate::merge::ik::OWNED, f);
+        self.cx.log_item(off, tl.size.max(1) as usize, align as usize, crate::merge::ik::OWNED, f);
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         let pl = Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None };
@@ -463,9 +503,31 @@ impl Fx<'_, '_, '_> {
     }
 }
 
+#[inline]
+fn offset_align(base_align: u32, off: u64) -> u32 {
+    let ba = base_align.max(1);
+    if off == 0 { ba } else { ba.min(1u32 << off.trailing_zeros().min(31)) }
+}
+
 /// Whether the cast `n` of `op` (types `ty` per node) turns a pointer, reference or fn into an integer.
 pub(crate) fn exposes_address(tcx: &concorde_ty::solve_cpu::tcx::Tcx, ty: &[u32], n: u32, op: u32) -> bool {
     let kind = |c: u32| tcx.kind(ty[c as usize]);
     matches!(kind(n), tk::INT | tk::UINT)
         && matches!(kind(op), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_PTR | tk::FN_DEF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offset_align;
+
+    #[test]
+    fn promoted_field_offset_align_preserves_container_alignment() {
+        assert_eq!(offset_align(16, 0), 16);
+        assert_eq!(offset_align(16, 16), 16);
+        assert_eq!(offset_align(16, 8), 8);
+        assert_eq!(offset_align(16, 4), 4);
+        assert_eq!(offset_align(16, 3), 1);
+        assert_eq!(offset_align(64, 32), 32);
+        assert_eq!(offset_align(1, 0), 1);
+    }
 }

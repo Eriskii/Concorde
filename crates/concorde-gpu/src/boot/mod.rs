@@ -167,7 +167,7 @@ fn start_with(specs: Option<SpecsFn>) {
 
 /// Blocks until the boot thread created the device and queue, and returns them (starting boot first if needed).
 pub fn device() -> Result<&'static BootGpu, String> {
-    if !concorde_cpu::Capabilities::global().has_gpu() {
+    if !is_started() && !concorde_cpu::Capabilities::global().has_gpu() {
         return Err("Metal GPU disabled by Capabilities (CONCORDE_UNITS)".to_string());
     }
     start();
@@ -202,6 +202,7 @@ fn device_thread(t0: Instant) {
     let made = (|| {
         let t = Instant::now();
         let device = select_device()?;
+        crate::device::apply_device_policy(&device);
         let device_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
         let queue = device.newCommandQueue().ok_or_else(|| "Failed to create Metal command queue".to_string())?;
@@ -214,7 +215,9 @@ fn device_thread(t0: Instant) {
         Ok(gpu) => {
             note_device_ready();
             prewarm::device_ready(gpu);
-            if !crate::guard::defer_process_lock() {
+            if !crate::guard::defer_process_lock()
+                && (!crate::device::is_paravirtual_device(&gpu.device) || concorde_cpu::Capabilities::global().has_gpu())
+            {
                 wake(gpu);
             }
         }

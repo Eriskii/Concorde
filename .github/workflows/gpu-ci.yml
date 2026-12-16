@@ -1,0 +1,54 @@
+name: GPU CI (Self-Hosted Apple Silicon)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apple-silicon-gpu:
+    name: Physical Apple Silicon Metal GPU Suite (Rule-0 Bounded)
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 60
+    env:
+      CONCORDE_GPU_MAX_MS: "100"
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "6"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify GPU tripwire is clear before starting
+        run: |
+          TRIP="${TMPDIR:-/tmp/}concorde-gpu.tripped"
+          if [ -e "$TRIP" ]; then
+            echo "GPU tripwire is set ($TRIP) — refusing to run GPU workloads" >&2
+            exit 3
+          fi
+
+      - name: Build zero-warning release binaries
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --workspace --bins
+
+      - name: Run bounded Metal GPU == CPU twin & shader safety suites (--test-threads=1)
+        run: |
+          set -euo pipefail
+          cargo test --release -p concorde-gpu -- --test-threads=1
+          cargo test --release -p concorde-lex -- --test-threads=1
+          cargo test --release -p concorde-syntax --test cpu_sync --test cpu_exact --test cpu_bodies --test cpu_errors -- --test-threads=1
+          cargo test --release -p concorde-resolve --test determinism -- --test-threads=1
+          cargo test --release -p concorde-ty --test binder --test bare_dyn --test shorthand -- --test-threads=1
+          cargo test --release -p concorde-codegen --test cpu_twin --test unwind --test strip --test elf --test elf_verify --test x86_twin -- --test-threads=1
+
+      - name: Run full Concorde gate suite (gates.sh)
+        run: ./crates/concorde-driver/tools/gates.sh
+
+      - name: Verify GPU tripwire remained clear
+        run: |
+          TRIP="${TMPDIR:-/tmp/}concorde-gpu.tripped"
+          if [ -e "$TRIP" ]; then
+            echo "GPU tripwire tripped during run ($TRIP)!" >&2
+            exit 3
+          fi

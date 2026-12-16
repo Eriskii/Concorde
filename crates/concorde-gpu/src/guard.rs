@@ -196,10 +196,21 @@ fn env_ms(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+static PARAVIRTUAL: AtomicBool = AtomicBool::new(false);
+
+/// Records that the active Metal device is paravirtualized (e.g. GitHub Actions `macos-15` `Apple Paravirtual device`)
+/// so the default soft GPU time ceiling rises from `1,000 ms` to `10,000 ms` unless `CONCORDE_GPU_MAX_MS` is set.
+pub(crate) fn note_paravirtual_device() {
+    PARAVIRTUAL.store(true, Ordering::Release);
+}
+
 /// GPU time above which a completed batch is reported as an error.
 pub(crate) fn max_gpu_ms() -> f64 {
-    static MAX: OnceLock<u64> = OnceLock::new();
-    *MAX.get_or_init(|| env_ms("CONCORDE_GPU_MAX_MS", 1000)) as f64
+    static ENV: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(v) = *ENV.get_or_init(|| std::env::var("CONCORDE_GPU_MAX_MS").ok().and_then(|v| v.parse().ok())) {
+        return v as f64;
+    }
+    if PARAVIRTUAL.load(Ordering::Acquire) { 10_000.0 } else { 1_000.0 }
 }
 
 struct Watch {
@@ -310,5 +321,20 @@ mod tests {
             assert_eq!(rc, 0, "expected flock to be released immediately after release_lock_when_idle");
             unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
         }
+    }
+
+    #[test]
+    fn paravirtual_raises_default_max_gpu_ms_when_env_unset() {
+        let prev = PARAVIRTUAL.swap(false, Ordering::AcqRel);
+        if std::env::var_os("CONCORDE_GPU_MAX_MS").is_none() {
+            assert_eq!(max_gpu_ms(), 1_000.0);
+            note_paravirtual_device();
+            assert_eq!(max_gpu_ms(), 10_000.0);
+        } else {
+            let explicit = max_gpu_ms();
+            note_paravirtual_device();
+            assert_eq!(max_gpu_ms(), explicit, "explicit CONCORDE_GPU_MAX_MS must always override paravirtual default");
+        }
+        PARAVIRTUAL.store(prev, Ordering::Release);
     }
 }

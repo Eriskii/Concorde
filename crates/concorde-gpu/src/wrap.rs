@@ -58,26 +58,31 @@ impl MetalContext {
         Ok(GpuBuffer::from_raw(raw, len))
     }
 
-    /// `newBufferWithBytesNoCopy` over `map_len` bytes (a multiple of the page size) at `ptr`. `keepalive` is
-    /// dropped exactly once: by Metal's deallocator, or here if Metal refuses.
+    /// `newBufferWithBytesNoCopy` over `map_len` bytes (a multiple of the page size) at `ptr` (or a host-memory
+    /// wrapper when running without a Metal device). `keepalive` is dropped exactly once: by Metal's deallocator /
+    /// `HostBuf::drop`, or here if wrapping fails.
     pub(crate) fn wrap_raw(
         &self,
         ptr: *mut c_void,
         map_len: usize,
         keepalive: impl Send + 'static,
     ) -> Result<RawBuffer, String> {
+        let Some(device) = self.device_opt() else {
+            return RawBuffer::wrap_host(ptr, map_len, keepalive);
+        };
         let holder: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(Some(Box::new(keepalive)));
         let dealloc = RcBlock::new(move |_p: NonNull<c_void>, _l: usize| {
             drop(holder.lock().unwrap_or_else(|e| e.into_inner()).take());
         });
         unsafe {
-            self.device().newBufferWithBytesNoCopy_length_options_deallocator(
+            device.newBufferWithBytesNoCopy_length_options_deallocator(
                 NonNull::new(ptr).ok_or("null memory")?,
                 map_len,
                 MTLResourceOptions::StorageModeShared,
                 Some(&dealloc),
             )
         }
+        .map(RawBuffer::Metal)
         .ok_or_else(|| format!("Metal refused to wrap {map_len} bytes without copying"))
     }
 }
@@ -99,6 +104,6 @@ impl<T: Copy> GpuBuffer<T> {
             raw.length(),
             std::mem::size_of::<T>()
         );
-        Self::from_raw(raw, len)
+        Self::from_raw(RawBuffer::Metal(raw), len)
     }
 }

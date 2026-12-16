@@ -10,8 +10,6 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use objc2_metal::MTLBuffer;
-
 use crate::buffer::GpuBuffer;
 use crate::context::MetalContext;
 
@@ -47,7 +45,7 @@ impl MetalContext {
         let raw = self.alloc_raw(total + LOAD_PAD)?;
         // Fresh pages read as zero, but do not rely on it: zero the padding explicitly. `all` aliases `raw`'s memory,
         // which stays alive (and is not otherwise touched) until the threads below have joined.
-        let all = unsafe { std::slice::from_raw_parts_mut(raw.contents().as_ptr().cast::<u8>(), total + LOAD_PAD) };
+        let all = unsafe { std::slice::from_raw_parts_mut(raw.contents_ptr().cast::<u8>(), total + LOAD_PAD) };
         all[total..].fill(0);
 
         // Work items: (file index, offset in file, destination slice), pieces in file order.

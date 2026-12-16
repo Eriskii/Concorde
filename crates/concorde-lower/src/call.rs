@@ -145,7 +145,8 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => self.obj(rtl.size, rtl.align),
             };
-            args.push((TY_PTR, self.addr_as(p, crate::coro_live::EV_DEF)));
+            let wk = self.write_kind(p, rtl.size);
+            args.push((TY_PTR, self.addr_as(p, wk)));
             if let Base::Obj(o) = p.b {
                 arg_objs.push(o);
             }
@@ -498,17 +499,26 @@ impl Fx<'_, '_, '_> {
         // An owned box callee (`Box<dyn FnOnce()>`): a `call_once` moves its contents out.
         let owned_box = self.cx.box_inner(t).is_some().then_some(pl);
         let (pl0, t0) = (pl, t);
+        let callee_info = match self.tb.callee.get(&n).cloned() {
+            Some((def, a)) => {
+                let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
+                Some((def, args))
+            }
+            None => None,
+        };
         // A reference whose own `Fn*` impl the checker named (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, the
         // callee of `generator(i)` in `try_from_fn_erased` once `F` is `&mut Drain`): the call goes to that impl, on
         // the reference itself (peeled, it would reach `Drain`, which has none: `[T; N]::map`).
-        let own_ref_impl = match self.tb.callee.get(&n).cloned() {
-            Some((_, a)) if !a.is_empty() && matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) => {
-                let s = self.mono(a[0])?;
-                s == t && self.cx.pointee(t).is_some_and(|p| self.cx.tkind(p) == tk::ADT)
+        let own_ref_impl = match &callee_info {
+            Some((def, a)) if !a.is_empty() && matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) => {
+                a[0] == t
+                    && self.cx.pointee(t).is_some_and(|p| self.cx.tkind(p) == tk::ADT)
+                    && !matches!(self.cx.resolve_instance(*def, a), Instance::Unresolved(_, _))
             }
             _ => false,
         };
-        // Peel references and boxes (the checker autoderefs the callee).
+        // Peel references, boxes, and smart-pointer `Deref`s (the checker autoderefs the callee, e.g. `Arc<dyn Fn()>`).
+        let mut deref_steps = 0u32;
         loop {
             if own_ref_impl {
                 break;
@@ -522,6 +532,37 @@ impl Fx<'_, '_, '_> {
                 t = pt;
             } else if self.cx.box_inner(t).is_some() {
                 (pl, t) = self.box_deref(pl, t)?;
+            } else if self.cx.tkind(t) == tk::ADT && deref_steps < 16 {
+                let has_own_fn = callee_info.as_ref().is_some_and(|(def, args)| {
+                    let mut a = args.clone();
+                    if let Some(a0) = a.first_mut() {
+                        *a0 = t;
+                    }
+                    !matches!(self.cx.resolve_instance(*def, &a), Instance::Unresolved(_, _))
+                });
+                if has_own_fn {
+                    break;
+                }
+                let lang = self.cx.sess.lang.clone();
+                let want_mut = callee_info.as_ref().is_some_and(|(def, _)| self.cx.name_str(*def) == "call_mut");
+                let can_deref = |fx: &mut Self, mutable: bool| {
+                    let (tr, name) = if mutable { (lang.deref_mut, "deref_mut") } else { (lang.deref, "deref") };
+                    fx.cx
+                        .trait_fn(tr, name)
+                        .ok()
+                        .is_some_and(|df| !matches!(fx.cx.resolve_instance(df, &[t]), Instance::Unresolved(_, _)))
+                };
+                if can_deref(self, want_mut) {
+                    (t, pl) = self.overloaded_deref(pl, t, want_mut)?;
+                    deref_steps += 1;
+                    continue;
+                }
+                if want_mut && can_deref(self, false) {
+                    (t, pl) = self.overloaded_deref(pl, t, false)?;
+                    deref_steps += 1;
+                    continue;
+                }
+                break;
             } else {
                 break;
             }
@@ -1188,7 +1229,8 @@ impl Fx<'_, '_, '_> {
 
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
         use crate::cabi::CClass;
-        let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
+        let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
+        let name = crate::cx::macho_symbol(&raw);
         let imp = self.b.m.import(&name);
         // `(op, type, register or stack offset, slot, byte offset or packed flag)`.
         let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];

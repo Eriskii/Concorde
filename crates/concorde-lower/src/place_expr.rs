@@ -210,8 +210,8 @@ impl Fx<'_, '_, '_> {
     pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
         let t = self.cx.static_ty(def)?;
         if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local") {
-            let name = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
-            let imp = self.b.m.import(&format!("_{name}"));
+            let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
+            let imp = self.b.m.import(&crate::cx::macho_symbol(&raw));
             let p = self.tmp(TY_PTR);
             self.b.got_addr(p, imp);
             return Ok((Pl::ptr(p), t));

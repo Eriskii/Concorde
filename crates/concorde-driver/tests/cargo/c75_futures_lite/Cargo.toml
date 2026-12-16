@@ -1,0 +1,13 @@
+[package]
+name = "c75_futures_lite"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+futures-lite = "=2.6.1"
+async-channel = "=2.5.0"
+async-lock = "=3.5.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

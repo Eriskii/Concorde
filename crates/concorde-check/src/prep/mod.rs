@@ -329,7 +329,7 @@ fn tables<
 ) -> (Tables, Option<Result<Option<BodyRes>, E>>) {
     use concorde_cpu::trace::span;
     if threads > 1 {
-        crate::warm_pool(threads + 1);
+        crate::warm_pool(threads + usize::from(crate::gpu2::co_check::enabled()));
     }
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
@@ -480,7 +480,7 @@ fn tables<
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts =
-                anon::anon_consts(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &discr_sites, threads);
+                anon::anon_consts(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &discr_sites, threads);
             drop(sp);
             // The interner every check worker, env worker and lowering shard copies: its maps are shared from here on.
             tcx.freeze();

@@ -1,0 +1,15 @@
+[package]
+name = "c82_erased_serde_dyn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+erased-serde = "=0.4.11"
+dyn-clone = "=1.0.20"
+downcast-rs = "=2.0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Not a member of the Concorde workspace.
+[workspace]

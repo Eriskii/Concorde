@@ -146,6 +146,7 @@ impl Chk<'_> {
             let iargs = self.fresh_args(imp);
             let st = self.s.tcx.subst(self.w.ty_of[imp as usize], &iargs);
             let sr = self.resolve(st);
+            let sr = self.norm_now(bi, sr);
             if self.kind(sr) == tk::ADT {
                 let e = self.ent(sr);
                 let (d, args) = (e[1], self.list(e[2]));
@@ -195,7 +196,10 @@ impl Chk<'_> {
         let s = match res::class(r) {
             res::PRIM => crate::lower_ty::prim_ty(res::payload(r)),
             res::SELF_TY_PARAM => ty::SELF_PARAM,
-            res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => self.w.ty_of[res::payload(r) as usize],
+            res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
+                let st = self.w.ty_of[res::payload(r) as usize];
+                self.norm_now(bi, st)
+            }
             // `Self` in a struct, enum or union definition (`[u8; Self::MAX_DIGITS]` in a field type): the type
             // itself over its own parameters.
             res::SELF_TY_ALIAS if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
@@ -271,6 +275,7 @@ impl Chk<'_> {
         let prefix_seg = (segs.len() > 1).then(|| segs[segs.len() - 2]);
         let s = self.rel_prefix(bi, pn, prefix_seg)?;
         let sr = self.resolve(s);
+        let sr = self.norm_now(bi, sr);
         if self.kind(sr) == tk::ADT {
             let e = self.ent(sr);
             if let Some(vs) = self.f.variants.get(&e[1])
@@ -291,7 +296,14 @@ impl Chk<'_> {
     /// `S::name` for the type `s`: variants, inherent items, then items of traits in scope that `s` implements.
     fn pathrel_on(&mut self, bi: usize, g: u32, s: u32, name: u32, last: u32) -> Fire {
         let t = self.ty[g as usize];
-        let sr = self.resolve(s);
+        let mut sr = self.resolve(s);
+        if self.kind(sr) == tk::ALIAS_PROJ {
+            let n = self.norm_now(bi, sr);
+            let nr = self.resolve(n);
+            if !self.is_infer(nr) {
+                sr = nr;
+            }
+        }
         // Variants through an enum alias.
         if self.kind(sr) == tk::ADT {
             let e = self.ent(sr);

@@ -1,0 +1,11 @@
+[package]
+name = "c81_encase"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+encase = "=0.12.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

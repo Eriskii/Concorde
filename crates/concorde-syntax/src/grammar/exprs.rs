@@ -321,7 +321,8 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
     a.switch_again(postfix_table);
     a.bind(closure);
     a.call(r.closure_expr);
-    a.ret();
+    a.blkclear();
+    a.switch_again(postfix_table);
     for (l, rule) in [
         (ret_l, r.return_expr),
         (break_l, r.break_expr),

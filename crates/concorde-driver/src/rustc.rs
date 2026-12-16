@@ -193,6 +193,9 @@ fn version(verbose: bool) -> String {
     if !verbose {
         return format!("{VERSION}\n");
     }
+    if let Ok(fixed) = std::env::var("CONCORDE_RUSTC_ID") {
+        return format!("{VERSION}\n{VERBOSE}\nconcorde: v2 {fixed}\n");
+    }
     // This executable's size and modification time: a rebuilt compiler is a different compiler to Cargo.
     let me = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok());
     let id = me.map_or(0, |m| {

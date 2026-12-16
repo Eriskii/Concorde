@@ -1,0 +1,11 @@
+[package]
+name = "c77_jiff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

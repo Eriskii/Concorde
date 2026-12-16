@@ -150,7 +150,7 @@ impl Cx<'_> {
             return None;
         }
         let tl = self.tl(t).ok()?;
-        if !matches!(tl.sc?, TY_I8 | TY_I16 | TY_I32 | TY_I64) {
+        if !matches!(tl.sc?, TY_I8 | TY_I16 | TY_I32 | TY_I64) || self.tkind(t) == concorde_ty::consts::tk::FLOAT {
             return None;
         }
         let bytes = b.litval[n as usize].to_le_bytes()[..tl.size as usize].to_vec();

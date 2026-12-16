@@ -524,10 +524,19 @@ impl Expander {
                 best_score = sc;
             }
         }
-        if require_mod && !path_mods.is_empty() && best_score.0 == 0 {
+        if require_mod && !path_mods.is_empty() && best_score.0 < path_mods.len() {
             return None;
         }
         Some(best)
+    }
+
+    /// A local macro definition named `name` at the root of crate `c` (not nested inside any submodule).
+    fn at_crate_root(&self, c: u16, name: u32) -> Option<u32> {
+        let list = self.local_defs.get(&(c, name))?;
+        list.iter().copied().find(|&m| {
+            let def = self.macros[m as usize].def_node;
+            def != NONE && self.mod_chain(def).is_empty()
+        })
     }
 
     /// Resolves the macro called by the `MACRO_CALL` node `call`.
@@ -1018,7 +1027,7 @@ impl Expander {
         // `pub use subtags_script as script;`), else of the calling crate.
         let rc = if segs.len() > 1 { self.path_crate(at, segs, dollar) } else { None };
         let target_crate = rc.unwrap_or(own);
-        let path_mod_segs = if bare { vec![] } else { self.path_mod_segs(own, segs, rc) };
+        let path_mod_segs = if bare { vec![] } else { self.path_mod_segs(at, own, segs, rc) };
         let path_mods: Vec<u32> = path_mod_segs.iter().map(|&(s, _)| s).collect();
         let has_mods = !path_mods.is_empty();
         let trail_mod = path_mods.last().copied().unwrap_or(NONE);
@@ -1163,10 +1172,27 @@ impl Expander {
             || matches!(self.syms.text(&self.src, sym), b"crate" | b"self" | b"super")
     }
 
-    /// Module segments `(sym, tok)` of `segs[..segs.len() - 1]` inside the target crate `rc` (stripping a leading
-    /// crate name, `extern crate` alias, `$crate`, `crate`, `self`, or `super`).
-    fn path_mod_segs(&self, own: u16, segs: &[(u32, u32)], rc: Option<u16>) -> Vec<(u32, u32)> {
+    /// Module segments `(sym, tok)` of `segs[..segs.len() - 1]` inside the target crate `rc` (resolving leading
+    /// `self` / `super` against `at`'s enclosing modules, and stripping a leading crate name, `extern crate` alias,
+    /// `$crate`, or `crate`).
+    fn path_mod_segs(&self, at: u32, own: u16, segs: &[(u32, u32)], rc: Option<u16>) -> Vec<(u32, u32)> {
         let prefix = &segs[..segs.len().saturating_sub(1)];
+        if let Some(&(first, _)) = prefix.first()
+            && matches!(self.syms.text(&self.src, first), b"self" | b"super")
+        {
+            let mut out: Vec<(u32, u32)> =
+                self.mod_chain(at).into_iter().map(|m| (self.arena.payload[m as usize], 0)).collect();
+            for &(s, tok) in prefix {
+                match self.syms.text(&self.src, s) {
+                    b"self" => {}
+                    b"super" => {
+                        out.pop();
+                    }
+                    _ => out.push((s, tok)),
+                }
+            }
+            return out;
+        }
         let skip_first = rc.is_some_and(|c| {
             let Some(&(first, _)) = prefix.first() else { return false };
             if first == DOLLAR_CRATE || self.is_path_kw(first) {
@@ -1581,15 +1607,13 @@ impl Expander {
         if segs[0].0 == DOLLAR_CRATE && rc.is_none() {
             return None;
         }
-        let mods: Vec<u32> = self.path_mod_segs(own, segs, rc).into_iter().map(|(s, _)| s).collect();
+        let mods: Vec<u32> = self.path_mod_segs(call, own, segs, rc).into_iter().map(|(s, _)| s).collect();
         match rc {
-            // Crate-root path (`krate::m!`, `$crate::m!`, `crate::m!`): `#[macro_export]` macros live at crate root.
-            // Submodule-qualified paths (`$crate::__priv::mem::offset_of!`, `core::mem::offset_of!`) only match a
-            // definition in crate `c` whose enclosing module matches the trailing module segment (`require_mod`), so
-            // they do not false-match crate-root `#[macro_export]` macros and instead follow module `use` re-exports
-            // in `resolve_path_in`.
+            // Crate-root path (`krate::m!`, `$crate::m!`, `crate::m!`, or `super::m!` from a depth-1 module):
+            // `#[macro_export]` macros and crate-root local definitions only (never a private `macro_rules!` buried in
+            // an unrelated submodule).
             Some(c) if mods.is_empty() => {
-                self.exports.get(&(c, last)).copied().or_else(|| self.any_in_crate_near(c, last, call, &[], false))
+                self.exports.get(&(c, last)).copied().or_else(|| self.at_crate_root(c, last))
             }
             Some(c) => self.any_in_crate_near(c, last, call, &mods, true),
             // Relative module path (`m::helper!`, `io::const_error!`): match a local definition in that module first;

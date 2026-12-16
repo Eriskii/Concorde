@@ -65,7 +65,7 @@ fn kill(cx: &PassCx, node: usize) {
 fn test_attr_kills(t: &Toks, set: &CfgSet, c: attrs::Attr) -> bool {
     let mut is_test = false;
     let _ = attrs::effective(t, set, c, &mut |e| {
-        if e.lo + 1 == e.hi && (e.name(t) == b"test" || e.name(t) == b"bench") {
+        if e.is_test_or_bench(t) {
             is_test = true;
         }
     });
@@ -135,13 +135,13 @@ pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
             }
         } else if p != NONE && cx.known.is_inert(p) {
             a.mark[i].fetch_or(mark::INERT, Relaxed);
-        } else if a.flags(i) & ast::F_INNER == 0 && a.tok_hi[i].saturating_sub(a.tok_lo[i]) == 4 {
+        } else if a.flags(i) & ast::F_INNER == 0
+            && matches!(a.tok_hi[i].saturating_sub(a.tok_lo[i]), 4 | 13 | 15)
+        {
             let par = a.parent[i];
-            let nm_tok = a.tok_lo[i] as usize + 2;
             if par != NONE
                 && a.kind(par as usize) == ast::FN
-                && t.is(nm_tok, TokenKind::Ident)
-                && matches!(t.text(nm_tok), b"test" | b"bench")
+                && attrs::content(t, a.tok_lo[i] as usize, a.tok_hi[i] as usize).is_some_and(|c| c.is_test_or_bench(t))
             {
                 while f < cx.file_node_end.len() && i >= cx.file_node_end[f] as usize {
                     f += 1;

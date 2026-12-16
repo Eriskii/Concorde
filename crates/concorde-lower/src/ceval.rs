@@ -330,7 +330,10 @@ impl Cx<'_> {
             self.swap_state(&mut st);
             let (owners, prior, refs) = (self.owners.take(), self.prior.take(), self.refs.take());
             let reserve = std::mem::take(&mut self.small_reserve);
+            let fn_state = (self.ovf, self.inh_ctx, self.cur_key_tag, self.cur_has_infer, self.far_peak, self.colour_retry);
+            (self.far_peak, self.colour_retry) = (0, false);
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &mut m)));
+            (self.ovf, self.inh_ctx, self.cur_key_tag, self.cur_has_infer, self.far_peak, self.colour_retry) = fn_state;
             self.small_reserve = reserve;
             (self.owners, self.prior, self.refs) = (owners, prior, refs);
             self.swap_state(&mut st);

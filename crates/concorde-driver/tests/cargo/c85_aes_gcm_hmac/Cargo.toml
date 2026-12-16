@@ -1,0 +1,13 @@
+[package]
+name = "c85_aes_gcm_hmac"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+aes-gcm = "=0.10.3"
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+
+# Not a member of the Concorde workspace.
+[workspace]

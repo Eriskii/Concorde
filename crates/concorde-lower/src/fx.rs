@@ -392,10 +392,19 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 
     /// Lowers instance `key` into function `fid`; retries with colouring (`colour.rs`) if `far >= COLOUR_MIN`.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: &Key, fid: FuncId) -> R<()> {
+        struct FarPeakGuard<'b, 'a>(&'b mut Cx<'a>, u32);
+        impl Drop for FarPeakGuard<'_, '_> {
+            fn drop(&mut self) {
+                self.0.far_peak = self.1;
+            }
+        }
         let saved = (m.n_ops, m.n_blocks, m.bound_words);
-        let far0 = std::mem::take(&mut cx.far_peak);
-        let r = Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid));
-        let far = std::mem::replace(&mut cx.far_peak, far0);
+        let (r, far) = {
+            let far0 = std::mem::take(&mut cx.far_peak);
+            let g = FarPeakGuard(cx, far0);
+            let r = Self::with_far_retry(g.0, m, |cx, m| Self::lower_key_once(cx, m, key, fid));
+            (r, g.0.far_peak)
+        };
         if !(r.is_ok()
             && !cx.ceval.mode
             && !matches!(key.kind, kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM)
@@ -470,21 +479,32 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     fn lower_key_kind(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: &Key, fid: FuncId) -> R<()> {
-        // Per function; a const evaluated meanwhile lowers its own and puts this one's back.
-        let ovf = std::mem::replace(&mut cx.ovf, true);
-        cx.ovf = cx.overflow_checks(key);
-        let ctx = cx.inherit_ctx(key);
-        let inh = std::mem::replace(&mut cx.inh_ctx, ctx);
-        let has_infer = cx.key_has_infer(key);
-        let tag = if has_infer { cx.infer_tag(key) } else { (key.kind, key.def, 0) };
-        let saved_tag = std::mem::replace(&mut cx.cur_key_tag, tag);
-        let saved_infer = std::mem::replace(&mut cx.cur_has_infer, has_infer);
-        let r = Self::lower_key_dispatch(cx, m, key.clone(), fid);
-        cx.cur_key_tag = saved_tag;
-        cx.cur_has_infer = saved_infer;
-        cx.ovf = ovf;
-        cx.inh_ctx = inh;
-        r
+        // Per function; a const evaluated meanwhile lowers its own and restores this one's even on panic unwind
+        // (e.g. `ceval::with_scratch_mod` catching a scratch-buffer capacity panic and retrying at a larger scale).
+        struct KeyKindGuard<'b, 'a> {
+            cx: &'b mut Cx<'a>,
+            ovf: bool,
+            inh_ctx: bool,
+            cur_key_tag: (u8, u32, u64),
+            cur_has_infer: bool,
+        }
+        impl Drop for KeyKindGuard<'_, '_> {
+            fn drop(&mut self) {
+                self.cx.ovf = self.ovf;
+                self.cx.inh_ctx = self.inh_ctx;
+                self.cx.cur_key_tag = self.cur_key_tag;
+                self.cx.cur_has_infer = self.cur_has_infer;
+            }
+        }
+        let (ovf, inh_ctx, cur_key_tag, cur_has_infer) = (cx.ovf, cx.inh_ctx, cx.cur_key_tag, cx.cur_has_infer);
+        let g = KeyKindGuard { cx, ovf, inh_ctx, cur_key_tag, cur_has_infer };
+        g.cx.ovf = true;
+        g.cx.ovf = g.cx.overflow_checks(key);
+        g.cx.inh_ctx = g.cx.inherit_ctx(key);
+        let has_infer = g.cx.key_has_infer(key);
+        g.cx.cur_key_tag = if has_infer { g.cx.infer_tag(key) } else { (key.kind, key.def, 0) };
+        g.cx.cur_has_infer = has_infer;
+        Self::lower_key_dispatch(g.cx, m, key.clone(), fid)
     }
 
     fn lower_key_dispatch(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {

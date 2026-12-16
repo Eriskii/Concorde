@@ -230,11 +230,18 @@ impl Chk<'_> {
                 // first phase, others unify at once (`fire_coerce`). Literals unify at once.
                 let kids = b.kid_list(n);
                 let expected = self.in_expected_position(bi, n);
+                let coercible_elem = |c: u32| {
+                    b.kind[c as usize] != k::E_LIT
+                        || matches!(
+                            b.lit[c as usize],
+                            crate::ast::lit::BYTESTR | crate::ast::lit::STR | crate::ast::lit::CSTR
+                        )
+                };
                 let tt = if kids.len() <= 8 {
                     let mut es = [0u32; 8];
                     for (idx, &c) in kids.iter().enumerate() {
                         let ct = tk_(self, c);
-                        es[idx] = if expected && b.kind[c as usize] != k::E_LIT {
+                        es[idx] = if expected && coercible_elem(c) {
                             let e = self.fresh();
                             self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
                             e
@@ -247,7 +254,7 @@ impl Chk<'_> {
                     let mut es = Vec::with_capacity(kids.len());
                     for &c in &kids {
                         let ct = tk_(self, c);
-                        if expected && b.kind[c as usize] != k::E_LIT {
+                        if expected && coercible_elem(c) {
                             let e = self.fresh();
                             self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
                             es.push(e);

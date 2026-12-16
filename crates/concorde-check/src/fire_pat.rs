@@ -279,7 +279,7 @@ impl Chk<'_> {
                         }) =>
                     {
                         let gc = self.g(bi, kids[0]);
-                        match self.self_struct(res::payload(b.res[kids[0] as usize])) {
+                        match self.self_struct(bi, res::payload(b.res[kids[0] as usize])) {
                             Some((d, args)) => {
                                 let at = self.adt(d, &args);
                                 self.unify(pt, at);
@@ -718,7 +718,7 @@ impl Chk<'_> {
 impl Chk<'_> {
     /// The struct `Self` names in the impl `imp` (or the ADT `imp` itself), with fresh arguments for the impl's
     /// parameters: `(struct def, its arguments)`.
-    fn self_struct(&mut self, imp: u32) -> Option<(u32, Vec<u32>)> {
+    fn self_struct(&mut self, bi: usize, imp: u32) -> Option<(u32, Vec<u32>)> {
         let st = match self.w.kind(imp) {
             dk::IMPL => {
                 let iargs = self.fresh_args(imp);
@@ -731,6 +731,7 @@ impl Chk<'_> {
             _ => return None,
         };
         let sr = self.resolve(st);
+        let sr = self.norm_now(bi, sr);
         let e = self.ent(sr);
         (e[0] == tk::ADT && self.w.kind(e[1]) == dk::STRUCT).then(|| (e[1], self.list(e[2])))
     }

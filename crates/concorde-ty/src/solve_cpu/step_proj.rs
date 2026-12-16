@@ -236,6 +236,7 @@ impl Solver<'_> {
             _ => return Step::Done(Answer::err(Why::Child)),
         };
         let Some(term) = term else { return Step::Done(Answer::err(Why::Unsupported)) };
+        let term = self.apply_revealed_opaques(term);
         let ok = |term| Answer { status: Status::Ok, term, binds: sel.binds, ..Default::default() };
         if term & CONST_TAG == 0 && self.tcx.flags(term) & tf::HAS_PROJ != 0 {
             let (canon, vars) = self.tcx.canonicalize(&[term]);
@@ -412,11 +413,53 @@ impl Solver<'_> {
         } else {
             self.tcx.fold(ty, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ })
         };
+        let term = self.apply_revealed_opaques(term);
         Step::Done(Answer { status: Status::Ok, term, ..Default::default() })
     }
 }
 
 impl Solver<'_> {
+    /// Replaces any revealed `ALIAS_OPAQUE` inside `term` using `self.opaque_hidden`, and when lowering
+    /// (`cur_krate.is_none()`), records any remaining concrete unrevealed `ALIAS_OPAQUE` sub-types so the caller can
+    /// reveal them on demand and retry deterministically across parallel shards.
+    pub(crate) fn apply_revealed_opaques(&mut self, mut term: u32) -> u32 {
+        if term == 0 || term == UNSET || term & CONST_TAG != 0 || self.tcx.flags(term) & tf::HAS_OPAQUE == 0 {
+            return term;
+        }
+        if !self.opaque_hidden.is_empty() {
+            let map = self.opaque_hidden.clone();
+            term = self.tcx.fold(term, &mut Replace { map: &map, mask: tf::HAS_OPAQUE });
+        }
+        if self.cur_krate.is_none()
+            && term != 0
+            && term != UNSET
+            && term & CONST_TAG == 0
+            && self.tcx.flags(term) & tf::HAS_OPAQUE != 0
+        {
+            let mut stack = vec![term];
+            let mut kids = Vec::new();
+            while let Some(x) = stack.pop() {
+                if x == 0 || x == UNSET || x & CONST_TAG != 0 || self.tcx.flags(x) & tf::HAS_OPAQUE == 0 {
+                    continue;
+                }
+                if self.tcx.kind(x) == tk::ALIAS_OPAQUE {
+                    if self.tcx.flags(x) & (tf::HAS_INFER | tf::HAS_PARAM) == 0
+                        && !self.opaque_hidden.contains_key(&x)
+                        && !self.unrevealed_opaques.contains(&x)
+                    {
+                        self.unrevealed_opaques.push(x);
+                    }
+                    continue;
+                }
+                kids.clear();
+                self.tcx.kids(x, &mut kids);
+                for &k in &kids {
+                    stack.push(k);
+                }
+            }
+        }
+        term
+    }
     /// Whether `t` is a projection whose self type is, through projections, an inference variable.
     fn infer_rooted(&self, t: u32) -> bool {
         let mut x = t;

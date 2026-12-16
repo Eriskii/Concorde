@@ -1,0 +1,13 @@
+[package]
+name = "c90_ruzstd_encoding"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ruzstd = "=0.9.1"
+data-encoding = "=2.11.1"
+bs58 = "=0.5.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

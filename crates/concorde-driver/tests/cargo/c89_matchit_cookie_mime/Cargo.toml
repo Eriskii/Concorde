@@ -1,0 +1,13 @@
+[package]
+name = "c89_matchit_cookie_mime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+matchit = "=0.8.4"
+cookie = "=0.18.2"
+mime = "=0.3.18"
+
+# Not a member of the Concorde workspace.
+[workspace]

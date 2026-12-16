@@ -1,0 +1,11 @@
+[package]
+name = "c94_xmltree_plist"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+xmltree = "=0.10.3"
+plist = "=1.10.4"
+serde = { version = "1", features = ["derive"] }
+
+[workspace]

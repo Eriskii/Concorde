@@ -87,6 +87,7 @@ fn nightly_syntax_parses() {
         ("fn f() { x.0.1; x.await; x?; a as u8 as u16; }", E_TUPLE_FIELD),
         ("fn f() { let Foo::<A, B> { x } = y; let (a, b) = <T as Tr<X, Y>>::f(z); }", STMT_LET),
         ("fn f() { macro_rules! m { () => {} } m!(); m! {} struct S; }", STMT_MACRO),
+        ("fn f() { let t = || -> Result<(), Box<dyn Error>> { Ok(()) }(); let _ = || -> i32 { 1 }.abs(); }", E_CALL),
     ] {
         let (corpus, res) = parse_full(&ctx, &parser, src);
         let f = Flat::new(&res.ast);

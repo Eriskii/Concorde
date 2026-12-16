@@ -1334,6 +1334,15 @@ impl Cx<'_> {
     }
 }
 
+/// Whether a `#[link_section = ".."]` names a Mach-O section whose statics must stay rooted against dead-stripping
+/// (dyld constructors, Objective-C metadata sections from `objc2`, or explicit `no_dead_strip`).
+pub(crate) fn is_rooted_link_section(s: &str) -> bool {
+    s.starts_with("__DATA,__mod_init_func")
+        || s.contains("__objc_")
+        || s.contains("__OBJC,")
+        || s.contains("no_dead_strip")
+}
+
 impl Cx<'_> {
     /// The `#[used]` statics of the program in section `__DATA,__mod_init_func` (constructors), in def order.
     pub fn init_func_statics(&self) -> Vec<u32> {
@@ -1341,14 +1350,51 @@ impl Cx<'_> {
             .filter(|&d| {
                 self.w.kind(d) == dk::STATIC
                     && self.in_user_crates(d)
+                    && !self.is_foreign(d)
+                    && !self.item_attr(d, "thread_local")
                     && self.item_attr(d, "used")
                     && self.attr_str(d, "link_section").is_some_and(|s| s.starts_with("__DATA,__mod_init_func"))
+            })
+            .collect()
+    }
+
+    /// Pre-scanned user/lib statics that must stay rooted in the base data image (outside `ModuleBuf::data_items`, so
+    /// `strip.rs` keeps their relocations and referenced functions live): `#[used]` statics and statics placed in
+    /// rooted Mach-O sections (`__DATA,__mod_init_func`, `objc2` `__objc_*`, `no_dead_strip`).
+    pub(crate) fn used_rooted_statics_of(&self, cands: &[u32]) -> Vec<u32> {
+        cands
+            .iter()
+            .copied()
+            .filter(|&d| {
+                self.item_attr(d, "used") || self.attr_str(d, "link_section").is_some_and(|s| is_rooted_link_section(&s))
             })
             .collect()
     }
 }
 
 impl Fx<'_, '_, '_> {
+    /// Calls every function pointer in `init_statics` (`#[used]` `__DATA,__mod_init_func` constructors), in def order.
+    fn emit_init_func_statics(&mut self, init_statics: &[u32]) -> R<()> {
+        if init_statics.is_empty() {
+            return Ok(());
+        }
+        // Reuse one `(p, f)` pair across all constructors so hundreds of `#[used]` `__mod_init_func` entries
+        // (e.g. `bevy_reflect` / `inventory`) never bloat the entry wrapper's stack frame past direct slot reach.
+        let p = self.tmp(TY_PTR);
+        let f = self.tmp(TY_PTR);
+        for &d in init_statics {
+            let t = self.cx.static_ty(d)?;
+            let n = self.tl(t)?.size / 8;
+            let off = self.cx.static_data(self.b.m, d, t)?;
+            self.b.global_addr(p, false, off);
+            for i in 0..n {
+                self.b.load(TY_PTR, f, p, 8 * i);
+                self.b.call_ind(f, &[], None);
+            }
+        }
+        Ok(())
+    }
+
     /// rustc's generated C `main(argc, argv)`: `lang_start::<T>(main, argc as isize, argv, sigpipe::DEFAULT)`, its
     /// result as the exit status.
     pub fn build_start(cx: &mut Cx<'_>, m: &mut ModuleBuf, fid: FuncId, main: u32, start: u32) -> R<()> {
@@ -1363,22 +1409,7 @@ impl Fx<'_, '_, '_> {
         // `#[used]` statics in `__DATA,__mod_init_func` (constructors, the `ctor` crate's way: dyld calls each function
         // pointer in the section before the program's `main`): called first, in def order.
         let init_statics = fx.cx.init_func_statics();
-        if !init_statics.is_empty() {
-            // Reuse one `(p, f)` pair across all constructors so hundreds of `#[used]` `__mod_init_func` entries
-            // (e.g. `bevy_reflect` / `inventory`) never bloat `build_start`'s stack frame past direct slot reach.
-            let p = fx.tmp(TY_PTR);
-            let f = fx.tmp(TY_PTR);
-            for d in init_statics {
-                let t = fx.cx.static_ty(d)?;
-                let n = fx.tl(t)?.size / 8;
-                let off = fx.cx.static_data(fx.b.m, d, t)?;
-                fx.b.global_addr(p, false, off);
-                for i in 0..n {
-                    fx.b.load(TY_PTR, f, p, 8 * i);
-                    fx.b.call_ind(f, &[], None);
-                }
-            }
-        }
+        fx.emit_init_func_statics(&init_statics)?;
         let mf = fx.cx.func_id(fx.b.m, Key::item(main, vec![]));
         let fp = fx.tmp(TY_PTR);
         fx.b.func_addr(fp, mf);
@@ -1399,6 +1430,26 @@ impl Fx<'_, '_, '_> {
         ];
         let r = fx.call_def(start, vec![out], vals, isize_ty)?;
         let r = fx.sc(r, TY_I64)?;
+        fx.b.ret_val(TY_I64, r);
+        fx.b.block();
+        fx.finish()
+    }
+
+    /// Entry wrapper for `#![no_main]` / `extern "C" fn main` programs that carry `#[used]` `__DATA,__mod_init_func`
+    /// constructors: runs the constructors in def order, then forwards `(argc, argv)` to `main`.
+    pub fn build_no_main_ctors(
+        cx: &mut Cx<'_>,
+        m: &mut ModuleBuf,
+        fid: FuncId,
+        main: FuncId,
+        init_statics: &[u32],
+    ) -> R<()> {
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, vec![]);
+        let ps = fx.b.params(&[TY_I64, TY_I64]);
+        fx.begin_body();
+        fx.emit_init_func_statics(init_statics)?;
+        let r = fx.b.call(main, &[(TY_I64, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
         fx.b.ret_val(TY_I64, r);
         fx.b.block();
         fx.finish()
@@ -1437,5 +1488,24 @@ impl Fx<'_, '_, '_> {
         fx.b.block();
         fx.finish()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rooted_link_section;
+
+    #[test]
+    fn rooted_link_sections_cover_mod_init_objc_and_no_dead_strip() {
+        assert!(is_rooted_link_section("__DATA,__mod_init_func"));
+        assert!(is_rooted_link_section("__DATA,__mod_init_func,mod_init_funcs"));
+        assert!(is_rooted_link_section("__DATA,__objc_imageinfo,regular,no_dead_strip"));
+        assert!(is_rooted_link_section("__DATA,__objc_selrefs,literal_pointers"));
+        assert!(is_rooted_link_section("__DATA,__objc_classrefs,regular"));
+        assert!(is_rooted_link_section("__TEXT,__objc_methname,cstring_literals"));
+        assert!(is_rooted_link_section("__OBJC,__image_info,regular"));
+        assert!(is_rooted_link_section("__DATA,__custom,regular,no_dead_strip"));
+        assert!(!is_rooted_link_section("__TEXT,__cstring,cstring_literals"));
+        assert!(!is_rooted_link_section("__DATA,__data"));
     }
 }

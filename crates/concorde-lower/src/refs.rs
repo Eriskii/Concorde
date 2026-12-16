@@ -89,12 +89,14 @@ pub struct ShardLog<'a> {
 }
 
 /// Phase A's walk over the logs (see the module comment). `start`: the functions phase A's worklist started with
-/// (merged ids, in order); `lowered[f]`: which shard lowered merged function `f` and its range in that shard's log;
-/// `init(def)`: the merged id of static `def`'s initializer. Returns whether each merged function is reached and the
-/// reached statics in order.
+/// (merged ids, in order); `base_statics`: statics already referenced in the base module (`build_start`, rooted
+/// `#[used]`/`#[link_section]` statics); `lowered[f]`: which shard lowered merged function `f` and its range in that
+/// shard's log; `init(def)`: the merged id of static `def`'s initializer. Returns whether each merged function is
+/// reached and the reached statics in order.
 pub fn replay(
     n_funcs: usize,
     start: &[u32],
+    base_statics: &[u32],
     lowered: &[Option<(u32, u32, u32)>],
     logs: &[ShardLog<'_>],
     init: impl Fn(u32) -> Option<u32>,
@@ -112,6 +114,11 @@ pub fn replay(
     };
     for &f in start {
         reach(f, &mut seen, &mut queue);
+    }
+    for &def in base_statics {
+        if seen_static.insert(def, ()).is_none() {
+            statics.push(def);
+        }
     }
     let (mut qi, mut statics_done) = (0, 0);
     loop {
@@ -187,4 +194,35 @@ pub fn init_order(statics: &[u32], deps: impl Fn(u32) -> Vec<u32>) -> Vec<u32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ev, Refs, ShardLog, replay};
+
+    #[test]
+    fn replay_seeds_base_statics_and_orders_transitive_initializer_deps() {
+        // Function 0 = main (does not touch base static 10 directly);
+        // Function 1 = initializer of base static 10 (reads static 20 and calls fn 3);
+        // Function 2 = initializer of static 20; Function 3 = helper called by static 10's init.
+        let mut refs = Refs::default();
+        refs.log.extend([Ev::Static(20), Ev::Func(3)]);
+        let id = |f: u32| f;
+        let logs = [ShardLog { refs: &refs, func: &id }];
+        let lowered = [
+            Some((0, 0, 0)), // main
+            Some((0, 0, 2)), // init(10) -> Static(20), Func(3)
+            Some((0, 0, 0)), // init(20)
+            Some((0, 0, 0)), // helper
+        ];
+        let init = |d: u32| match d {
+            10 => Some(1),
+            20 => Some(2),
+            _ => None,
+        };
+        let (reached, statics) = replay(4, &[0], &[10], &lowered, &logs, init);
+        assert_eq!(reached, vec![true, true, true, true]);
+        // Static 20 must initialize before base static 10 because 10's initializer reads 20.
+        assert_eq!(statics, vec![20, 10]);
+    }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "c69_winnow"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+winnow = "=1.0.5"
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -1,0 +1,12 @@
+[package]
+name = "c83_pin_project"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pin-project = "=1.1.13"
+pin-project-lite = "=0.2.19"
+
+# Not a member of the Concorde workspace.
+[workspace]

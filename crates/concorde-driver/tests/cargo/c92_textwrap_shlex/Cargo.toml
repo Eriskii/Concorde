@@ -1,0 +1,12 @@
+[package]
+name = "c92_textwrap_shlex"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+textwrap = "=0.16.4"
+shlex = "=2.0.1"
+unicase = "=2.10.0"
+dotenvy = "=0.15.7"
+
+[workspace]

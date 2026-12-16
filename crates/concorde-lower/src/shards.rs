@@ -420,6 +420,29 @@ pub(crate) fn run<'a>(
     mut ahead: Vec<ModuleBuf>,
 ) -> R<Lowered> {
     let t0 = Instant::now();
+    // Base statics allocated before shards start (`init_func_statics`, rooted `#[used]`/`#[link_section]` statics):
+    // queue runtime initializers for any that did not const-evaluate into `cx.static_vals` before freezing `Base`.
+    let mut base_statics: Vec<u32> = Vec::with_capacity(cx.static_list.len());
+    let mut seen_bs = concorde_cpu::FxSet::default();
+    for &(d, _, _) in &cx.static_list {
+        if seen_bs.insert(d) {
+            base_statics.push(d);
+        }
+    }
+    if let Some(r) = cx.refs.as_deref() {
+        for &e in &r.log {
+            if let crate::refs::Ev::Static(d) = e
+                && seen_bs.insert(d)
+            {
+                base_statics.push(d);
+            }
+        }
+    }
+    for &d in &base_statics {
+        if !cx.static_vals.as_ref().is_some_and(|v| v.contains_key(&d)) {
+            cx.func_id(m, Key::item(d, vec![]));
+        }
+    }
     let base = Base::of(m);
     // The shards' modules hold none of the base's ops and blocks (`merge::fork`): to the merge, their base has none.
     let sbase = Base { ops: 0, blocks: 0, ..base };
@@ -577,7 +600,7 @@ pub(crate) fn run<'a>(
         return Err(e);
     }
     drop(jobs);
-    done::merged(cx, m, ctx, sbase, opts, st, outs, pool, claim_order, bm, &start, keep_start, t0, t_work)
+    done::merged(cx, m, ctx, sbase, opts, st, outs, pool, claim_order, bm, &start, &base_statics, keep_start, t0, t_work)
 }
 
 /// Targets of the merged module's page faulting (`Fault::run`): ops and blocks past the base the shards hold so far,

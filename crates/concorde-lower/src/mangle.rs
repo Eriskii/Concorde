@@ -219,13 +219,11 @@ impl<'a> SymCx<'_, 'a> {
                     // `#[export_name = ".."]`, and both inside `#[unsafe(..)]`.
                     Some("export_name" | "unsafe") => {
                         let t = self.attr_node_text(c).unwrap_or_default();
-                        if t.contains("no_mangle") {
+                        if crate::cx::parse_attr_flag(&t, "no_mangle") {
                             no_mangle = true;
-                        } else if t.contains("export_name")
-                            && let Some(q0) = t.find('"')
-                            && let Some(q1) = t[q0 + 1..].find('"')
-                        {
-                            export = Some(t[q0 + 1..q0 + 1 + q1].to_string());
+                        }
+                        if let Some(val) = crate::cx::parse_attr_str(&t, "export_name") {
+                            export = Some(val);
                         }
                     }
                     _ => {}
@@ -234,7 +232,7 @@ impl<'a> SymCx<'_, 'a> {
             c += size[c].max(1) as usize;
         }
         if let Some(x) = export {
-            Some(format!("_{x}").into_boxed_str())
+            Some(crate::cx::macho_symbol(&x).into_boxed_str())
         } else if no_mangle {
             Some(format!("_{name}").into_boxed_str())
         } else if internal_sym {

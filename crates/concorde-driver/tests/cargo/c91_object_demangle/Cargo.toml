@@ -1,0 +1,12 @@
+[package]
+name = "c91_object_demangle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+object = { version = "=0.40.0", default-features = false, features = ["read_core", "write_core", "std", "macho", "elf"] }
+rustc-demangle = "=0.1.28"
+
+# Not a member of the Concorde workspace.
+[workspace]

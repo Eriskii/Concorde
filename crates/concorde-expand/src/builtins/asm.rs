@@ -417,7 +417,7 @@ fn strip_block_comments(s: &str) -> String {
 fn iter_asm_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().flat_map(|line| {
         let code = line.split_once("//").map_or(line, |(before, _)| before);
-        code.split(';').map(str::trim).filter(|s| !s.is_empty())
+        code.split(';').map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'))
     })
 }
 
@@ -742,6 +742,47 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             }
             Ok((if is64_d { 0x9B00_7C00 } else { 0x1B00_7C00 }) | (rm << 16) | (rn << 5) | rd)
         }
+        "madd" | "msub" => {
+            need(4)?;
+            let ((is64_d, rd), (is64_n, rn), (is64_m, rm), (is64_a, ra)) = (gp(0)?, gp(1)?, gp(2)?, gp(3)?);
+            if is64_d != is64_n || is64_d != is64_m || is64_d != is64_a {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let base = (if is64_d { 0x9B00_0000 } else { 0x1B00_0000 }) | (if mnem == "msub" { 0x8000 } else { 0 });
+            Ok(base | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+        }
+        "umaddl" | "umsubl" | "smaddl" | "smsubl" => {
+            need(4)?;
+            let ((is64_d, rd), (is64_n, rn), (is64_m, rm), (is64_a, ra)) = (gp(0)?, gp(1)?, gp(2)?, gp(3)?);
+            if !is64_d || is64_n || is64_m || !is64_a {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let base = match mnem.as_str() {
+                "umaddl" => 0x9BA0_0000,
+                "umsubl" => 0x9BA0_8000,
+                "smaddl" => 0x9B20_0000,
+                _ => 0x9B20_8000,
+            };
+            Ok(base | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+        }
+        "umull" | "smull" => {
+            need(3)?;
+            let ((is64_d, rd), (is64_n, rn), (is64_m, rm)) = (gp(0)?, gp(1)?, gp(2)?);
+            if !is64_d || is64_n || is64_m {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let base = if mnem == "umull" { 0x9BA0_7C00 } else { 0x9B20_7C00 };
+            Ok(base | (rm << 16) | (rn << 5) | rd)
+        }
+        "umulh" | "smulh" => {
+            need(3)?;
+            let ((is64_d, rd), (is64_n, rn), (is64_m, rm)) = (gp(0)?, gp(1)?, gp(2)?);
+            if !is64_d || !is64_n || !is64_m {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let base = if mnem == "umulh" { 0x9BC0_7C00 } else { 0x9B40_7C00 };
+            Ok(base | (rm << 16) | (rn << 5) | rd)
+        }
         "mrs" => {
             need(2)?;
             let (is64, rd) = gp(0)?;
@@ -783,6 +824,47 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             };
             Ok(base | rn)
         }
+        "prfm" => {
+            if !(ops.len() == 2 || ops.len() == 3) {
+                return Err(format!("expected 2 or 3 operands in `{line}`"));
+            }
+            const PRFOPS: [(&str, u32); 18] = [
+                ("pldl1keep", 0), ("pldl1strm", 1), ("pldl2keep", 2), ("pldl2strm", 3),
+                ("pldl3keep", 4), ("pldl3strm", 5),
+                ("plil1keep", 8), ("plil1strm", 9), ("plil2keep", 10), ("plil2strm", 11),
+                ("plil3keep", 12), ("plil3strm", 13),
+                ("pstl1keep", 16), ("pstl1strm", 17), ("pstl2keep", 18), ("pstl2strm", 19),
+                ("pstl3keep", 20), ("pstl3strm", 21),
+            ];
+            let prfop = PRFOPS
+                .iter()
+                .find_map(|&(k, v)| ops[0].eq_ignore_ascii_case(k).then_some(v))
+                .or_else(|| parse_imm_u32(ops[0]).filter(|&v| v < 32))
+                .ok_or_else(|| format!("unsupported AArch64 prfm op `{}` in `{line}`", ops[0]))?;
+            let (base_s, imm) = if ops.len() == 2 {
+                let inner = ops[1]
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or_else(|| format!("invalid prfm address `{}` in `{line}`", ops[1]))?;
+                (inner.trim(), 0u32)
+            } else {
+                let base_s = ops[1]
+                    .strip_prefix('[')
+                    .ok_or_else(|| format!("invalid prfm address `{}` in `{line}`", ops[1]))?;
+                let imm_s = ops[2]
+                    .strip_suffix(']')
+                    .ok_or_else(|| format!("invalid prfm address `{}` in `{line}`", ops[2]))?;
+                let off = parse_imm_u32(imm_s)
+                    .ok_or_else(|| format!("invalid prfm offset `{imm_s}` in `{line}`"))?;
+                if off & 7 != 0 || (off >> 3) >= (1 << 12) {
+                    return Err(format!("prfm offset out of range in `{line}`"));
+                }
+                (base_s.trim(), off >> 3)
+            };
+            let rn = parse_base_reg(base_s)
+                .ok_or_else(|| format!("invalid base reg `{base_s}` in `{line}`"))?;
+            Ok(0xF980_0000 | (imm << 10) | (rn << 5) | prfop)
+        }
         _ => Err(format!("unsupported AArch64 inline asm instruction `{line}`")),
     }
 }
@@ -810,6 +892,15 @@ fn parse_gp_reg(s: &str) -> Option<(bool, u32)> {
     };
     let n: u32 = s[1..].parse().ok()?;
     (n < 31).then_some((is64, n))
+}
+
+fn parse_base_reg(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("sp") {
+        return Some(31);
+    }
+    let (is64, r) = parse_gp_reg(s)?;
+    (is64 && r < 31).then_some(r)
 }
 
 fn parse_fp_reg(s: &str) -> Option<(char, u32)> {

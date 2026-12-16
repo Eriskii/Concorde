@@ -154,9 +154,10 @@ impl Chk<'_> {
                 Fire::Wait
             }
             // One impl whose parameters only the goal's variables can determine (`&?X: PartialEq<[{integer}; 2]>`
-            // selecting `impl PartialEq<[U; N]> for &[T]` while `?X` is an index output still to normalize): rustc
-            // keeps the obligation pending, and its nested `T: PartialEq<U>` decides the literal once `?X` is known.
-            Status::Err if ans.why == Why::Unbound && self.has_open_var_resolved(ra) => {
+            // selecting `impl PartialEq<[U; N]> for &[T]` while `?X` is an index output still to normalize), or a child
+            // normalization/obligation that stalled on an open inference variable: keep the obligation pending until
+            // those variables resolve (`collect_errs` still reports `ek::SOLVER` if it remains `Err` at the end).
+            Status::Err if matches!(ans.why, Why::Unbound | Why::Child) && self.has_open_var_resolved(ra) => {
                 self.pend[i].seen = fp;
                 Fire::Wait
             }

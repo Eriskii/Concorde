@@ -327,7 +327,20 @@ impl Chk<'_> {
                 };
                 let (mut sl_stack, mut sl_heap) = ([0u32; 10], Vec::new());
                 let sl = copy_list(self.list_ref(self.ent(sig)[1]), &mut sl_stack, &mut sl_heap);
+                let n0 = self.pend.len();
                 self.call_args(bi, g, args, &sl[1..sl.len() - 1], sl[sl.len() - 1], 0);
+                // When calling a local closure whose parameter is still an inference variable (`let c = |a| cr(a);
+                // c(&[0; 5]); c(&[3, 0]);`), let the closure body's own constraints decide the parameter type before
+                // a coercible argument (`&[T; N]`, `&String`, etc.) locks it onto a concrete uncoerced type.
+                for j in n0..self.pend.len() {
+                    let q = self.pend[j];
+                    if q.kind == pk::COERCE && q.c == cm::PLAIN {
+                        let to = self.shallow(q.b);
+                        if self.is_unresolved_var(to) {
+                            self.pend[j].c = cm::DECIDED_EARLIER;
+                        }
+                    }
+                }
                 Fire::Done
             }
             tk::REF | tk::REF_MUT if self.callable_through_ref(e[1]) => {

@@ -115,9 +115,10 @@ impl<'a> HeaderCx<'a> {
         PAT_BASE + self.pats.len() as u32 - 1
     }
 
-    /// Normalizes the aliases inside `t` (a no-op for types without projections).
+    /// Normalizes the aliases inside `t` (a no-op for types without projections or revealed opaques).
     fn normalize(&mut self, t: u32) -> Result<u32, String> {
-        if self.solver.tcx.flags(t) & tf::HAS_PROJ == 0 {
+        let mask = if self.solver.has_revealed_opaques() { tf::HAS_PROJ | tf::HAS_OPAQUE } else { tf::HAS_PROJ };
+        if self.solver.tcx.flags(t) & mask == 0 {
             return Ok(t);
         }
         self.stats.normalizations += 1;

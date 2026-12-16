@@ -8,6 +8,9 @@ use concorde_expand::driver::Expander;
 pub struct Flattener<'a> {
     pub ex: &'a Expander,
     pub b: Body,
+    /// When true (anonymous signature consts expanded after resolve), block-local `const NAME: T = init;` items have
+    /// no DefId in `sworld` and are lowered inline to `let NAME: T = init;`.
+    pub inline_consts: bool,
 }
 
 fn is_stmt(kind: u16) -> bool {
@@ -69,8 +72,16 @@ impl<'a> Flattener<'a> {
     fn lit_class(&self, tok: u32) -> (u8, u32) {
         let t = &self.ex.toks;
         let (kd, aux) = (t.kind[tok as usize], t.aux[tok as usize]);
+        let suffix = if matches!(kd, 2..=7) && aux != NONE { aux } else { NONE };
         let c = match kd {
             0 => lit::BOOL,
+            // Integer-form float literals (`366577337071337140000000000000000f64`) are lexed as INT with a float
+            // suffix; classify as FLOAT so `parse_float_lit` preserves exact IEEE-754 bits instead of saturating u64.
+            2 if suffix != NONE
+                && matches!(self.ex.syms.text(&self.ex.src, suffix), b"f16" | b"f32" | b"f64" | b"f128") =>
+            {
+                lit::FLOAT
+            }
             2 => lit::INT,
             3 => lit::FLOAT,
             4 => lit::CHAR,
@@ -80,7 +91,6 @@ impl<'a> Flattener<'a> {
             8 | 11 => lit::CSTR,
             _ => 0,
         };
-        let suffix = if matches!(kd, 2..=7) && aux != NONE { aux } else { NONE };
         (c, suffix)
     }
 
@@ -271,6 +281,37 @@ impl<'a> Flattener<'a> {
             for r in roots {
                 self.emit(r, parent);
             }
+            return;
+        }
+        // A block-local `const NAME: T = init;` inside an anonymous sig const (`ARRAY_LEN` / `CONST_ARG` / `DISCR`)
+        // was expanded after `concorde-resolve`, so it has no DefId in `sworld`: lower it inline to `let NAME: T =
+        // init;` so `locals::Walker` binds `NAME` and const-eval evaluates it cleanly (`static_assertions`).
+        if self.inline_consts
+            && kd == k::CONST
+            && parent != NONE
+            && self.b.kind[parent as usize] == k::E_BLOCK
+            && !a.children(i).any(|c| a.kind(c) == xk::GENERICS)
+            && let Some(init_leaf) = a.children(i).find(|&c| a.kind(c) == k::CONST_INIT)
+            && let Some(&init_root) = ex.body_root.get(&(init_leaf as u32))
+        {
+            self.semi_last(parent as usize + 1, parent);
+            let ty_node = a.children(i).find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&a.kind(c)));
+            let flags = k::F_LET_INIT | if ty_node.is_some() { k::F_HAS_TY } else { 0 };
+            let sp = self.span(i);
+            let st = self.b.push(k::STMT_LET, flags, NONE, parent, sp);
+            self.b.old[st as usize] = i as u32;
+            let name = a.payload[i];
+            let pat = if name == NONE || name == concorde_lex::sym::UNDERSCORE {
+                self.b.push(k::PAT_WILD, 0, NONE, st, sp)
+            } else {
+                self.b.push(k::PAT_IDENT, 0, name, st, sp)
+            };
+            self.b.size[pat as usize] = 1;
+            if let Some(tn) = ty_node {
+                self.emit(tn, st);
+            }
+            self.emit(init_root as usize, st);
+            self.b.size[st as usize] = self.b.len() as u32 - st;
             return;
         }
         // Items declared in the body (a delegation item too: its fns are defs of their own, `prep/deleg.rs`).
@@ -471,7 +512,7 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
     let root = *ex.body_root.get(&leaf)?;
     let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
     let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
-    let mut f = Flattener { ex, b: body_for(ex, def, root, extra) };
+    let mut f = Flattener { ex, b: body_for(ex, def, root, extra), inline_consts: false };
     let a = &ex.arena;
     let sp = f.span(fnode as usize);
     f.b.push(k::FN, 0, a.payload[fnode as usize], NONE, sp);
@@ -699,7 +740,8 @@ fn unescape_one(b: &[u8]) -> (u32, usize) {
 /// is the initializer expression, so it is checked like `fn() -> T { init }`.
 pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
     let root = *ex.body_root.get(&leaf)?;
-    let mut f = Flattener { ex, b: body_for(ex, def, root, 4) };
+    let inline_consts = matches!(ex.arena.kind(leaf as usize), k::ARRAY_LEN | k::CONST_ARG | k::DISCR);
+    let mut f = Flattener { ex, b: body_for(ex, def, root, 4), inline_consts };
     let a = &ex.arena;
     let sp = f.span(item as usize);
     f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
@@ -794,19 +836,19 @@ mod tests {
         ex.dead[dead_only] = 1;
         ex.dead[dead_st] = 1;
 
-        let mut f1 = Flattener { ex: &ex, b: Body::default() };
+        let mut f1 = Flattener { ex: &ex, b: Body::default(), inline_consts: false };
         f1.emit(arr, NONE);
         assert_eq!(f1.b.kid_list(0).len(), 1, "only the live parenthesized element should remain");
         let kept_paren = f1.b.kid_list(0)[0];
         assert_eq!(f1.b.kind[kept_paren as usize], k::E_PAREN);
         assert_eq!(f1.b.kid_list(kept_paren).len(), 1);
 
-        let mut f2 = Flattener { ex: &ex, b: Body::default() };
+        let mut f2 = Flattener { ex: &ex, b: Body::default(), inline_consts: false };
         f2.emit(arr_empty, NONE);
         assert_eq!(f2.b.kind[0], k::E_ARRAY);
         assert!(f2.b.kid_list(0).is_empty(), "single cfg-stripped element must flatten to empty []");
 
-        let mut f3 = Flattener { ex: &ex, b: Body::default() };
+        let mut f3 = Flattener { ex: &ex, b: Body::default(), inline_consts: false };
         f3.emit(blk, NONE);
         assert_eq!(f3.b.kind[0], k::E_BLOCK);
         assert!(f3.b.kid_list(0).is_empty(), "stmt wrapping cfg-stripped paren must be omitted");

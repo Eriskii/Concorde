@@ -103,4 +103,29 @@ mod tests {
         // #[path] on an inline module replaces the directory.
         assert_eq!(num.inline("q", Some("sub")).dir, PathBuf::from("/lib/core/src/sub"));
     }
+
+    #[test]
+    fn build_rs_path_nested_modules() {
+        let root = DirCtx::crate_root(Path::new("/repo/crates/concorde-codegen/build.rs"));
+        // `#[path = "src/opcodes.rs"] mod opcodes;`: loaded file owns `src/`.
+        let opcodes = root.file_candidates("opcodes", Some("src/opcodes.rs"));
+        assert_eq!(opcodes, vec![(PathBuf::from("/repo/crates/concorde-codegen/src/opcodes.rs"), None)]);
+        let op_dir = DirCtx::of_file(&opcodes[0].0, opcodes[0].1.clone());
+        assert_eq!(
+            op_dir.file_candidates("helper", None)[0].0,
+            PathBuf::from("/repo/crates/concorde-codegen/src/helper.rs")
+        );
+        // `#[path = "src/stencil_gen/mod.rs"] mod stencil_gen;`: nested `mod asm;` resolves inside `src/stencil_gen/`.
+        let sg = root.file_candidates("stencil_gen", Some("src/stencil_gen/mod.rs"));
+        assert_eq!(sg, vec![(PathBuf::from("/repo/crates/concorde-codegen/src/stencil_gen/mod.rs"), None)]);
+        let sg_dir = DirCtx::of_file(&sg[0].0, sg[0].1.clone());
+        let asm = sg_dir.file_candidates("asm", None);
+        assert_eq!(asm[0], (PathBuf::from("/repo/crates/concorde-codegen/src/stencil_gen/asm.rs"), Some("asm".into())));
+        assert_eq!(asm[1], (PathBuf::from("/repo/crates/concorde-codegen/src/stencil_gen/asm/mod.rs"), None));
+        let asm_dir = DirCtx::of_file(&asm[0].0, asm[0].1.clone());
+        assert_eq!(
+            asm_dir.file_candidates("sub", None)[0].0,
+            PathBuf::from("/repo/crates/concorde-codegen/src/stencil_gen/asm/sub.rs")
+        );
+    }
 }

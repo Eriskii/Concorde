@@ -85,6 +85,15 @@ impl Cx<'_> {
                 let dl = self.ent(decl)[1];
                 *self.list(dl).last().unwrap()
             });
+            let record = |cx: &mut Self, r: u32| {
+                cx.lc.tcx.solver.reveal_opaque(t, r);
+                let al = cx.tcx().intern_list(&args);
+                if al != e[2] {
+                    let nt = cx.tcx().mk(tk::ALIAS_OPAQUE, e[1], al);
+                    cx.lc.tcx.solver.reveal_opaque(nt, r);
+                }
+                r
+            };
             // An `impl Trait` in a trait method's output (RPITIT / `async fn` in a trait): the method the arguments
             // select (an impl's) returns its own type at that place.
             let fp = self.w.parent(f);
@@ -101,19 +110,22 @@ impl Cx<'_> {
                     let gout = *self.list(gl).last().unwrap();
                     if let Some(h) = self.opaque_at(dout, gout, e[1]) {
                         let h = self.tcx().subst(h, &ga);
-                        return self.reveal(h);
+                        let r = self.reveal(h)?;
+                        return Ok(record(self, r));
                     }
                 }
                 if let Ok(tb) = self.body_of(g) {
                     let hidden = self.hidden_opaque(Some(dout), tb.ret, e[1]);
                     let h = self.tcx().subst(hidden, &ga);
-                    return self.reveal(h);
+                    let r = self.reveal(h)?;
+                    return Ok(record(self, r));
                 }
             }
             let tb = self.body_of(f)?;
             let hidden = self.hidden_opaque(decl_out, tb.ret, e[1]);
             let h = self.tcx().subst(hidden, &args);
-            return self.reveal(h);
+            let r = self.reveal(h)?;
+            return Ok(record(self, r));
         }
         let mut kids = vec![];
         self.tcx().kids(t, &mut kids);
@@ -291,9 +303,24 @@ impl Cx<'_> {
                 Ok(t)
             }
             st => {
-                // Nested-opaque `FN_DEF` mismatch: `reveal` replaces opaque `O` inside an enclosing type (e.g.
-                // `FlatMap<I, O, {fn f}>`) with its hidden type `H`, while `w.ty_of[f]` still returns `O`. Retry
-                // normalization with `H` mapped back to `O`, then reveal the normalized result.
+                // Cold path: if `s` contains a `FN_DEF` whose signature returns an `ALIAS_OPAQUE`, another shard may
+                // have revealed that opaque into `s` before this shard's `Solver` ever saw it. Seed `reveal_opaque`
+                // on this shard's `Solver` deterministically and retry on `s`.
+                let mut seen = FxSet::default();
+                if self.seed_fn_def_opaques(s, &mut seen) {
+                    let sol = self.lc.tcx.solver.normalize(s, 0);
+                    if matches!(sol.ans.status, Status::Ok | Status::Rigid)
+                        && sol.ans.term != u32::MAX
+                        && sol.ans.term != 0
+                    {
+                        let t = self.lc.tcx.solver.term(&sol);
+                        if t != s && t & CONST_TAG == 0 && self.tcx().arg_flags(t) & tf::HAS_OPAQUE != 0 {
+                            return self.norm(t);
+                        }
+                        return Ok(t);
+                    }
+                }
+                // Fallback if an impl header mentions the unrevealed opaque `O` directly.
                 if let Some(alt) = self.unreveal_fn_def_ty(s) {
                     let sol = self.lc.tcx.solver.normalize(alt, 0);
                     if sol.ans.status == Status::Ok && sol.ans.term != u32::MAX && sol.ans.term != 0 {
@@ -323,6 +350,40 @@ impl Cx<'_> {
         for k in kids {
             self.collect_opaques(k, out, seen);
         }
+    }
+
+    /// Seeds `Solver::reveal_opaque` on this shard for every `FN_DEF` reachable in `t` whose declared signature
+    /// (`w.ty_of`) returns an `ALIAS_OPAQUE`, making shard-local resolution/normalization/layout independent of
+    /// lowering order. Returns `true` if any opaque was revealed.
+    fn seed_fn_def_opaques(&mut self, t: u32, seen: &mut FxSet<u32>) -> bool {
+        if t == 0 || t & CONST_TAG != 0 || !seen.insert(t) {
+            return false;
+        }
+        let mut seeded = false;
+        if self.tkind(t) == tk::FN_DEF {
+            let e = self.ent(t);
+            let sig = self.w.ty_of.get(e[1] as usize).copied().unwrap_or(0);
+            if sig != 0 && sig & CONST_TAG == 0 && self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0 {
+                let fargs = self.list(e[2]);
+                let sig = self.tcx().subst(sig, &fargs);
+                let (mut ops, mut oseen) = (vec![], FxSet::default());
+                self.collect_opaques(sig, &mut ops, &mut oseen);
+                for o in ops {
+                    if let Ok(h) = self.reveal(o) {
+                        seeded = true;
+                        if h != o {
+                            self.seed_fn_def_opaques(h, seen);
+                        }
+                    }
+                }
+            }
+        }
+        let mut kids = vec![];
+        self.tcx().kids(t, &mut kids);
+        for k in kids {
+            seeded |= self.seed_fn_def_opaques(k, seen);
+        }
+        seeded
     }
 
     /// Collects `(revealed_hidden, opaque)` pairs for every `FN_DEF` reachable in `t` whose declared signature
@@ -397,6 +458,33 @@ impl Cx<'_> {
         if !matches!(inst, Instance::Unresolved(..)) {
             return inst;
         }
+        let try_alt = |cx: &mut Self, alt: &[u32]| -> Option<Instance> {
+            let mut r = cx.lc.tcx.solver.resolve_instance(item, alt, 0);
+            if matches!(r, Instance::Unresolved(..)) {
+                return None;
+            }
+            match &mut r {
+                Instance::Item { args: rargs, .. } | Instance::Shim { args: rargs, .. } => {
+                    for x in rargs.iter_mut() {
+                        if let Ok(rev) = cx.reveal(*x) {
+                            *x = rev;
+                        }
+                    }
+                }
+                Instance::Virtual { .. } | Instance::Unresolved(..) => {}
+            }
+            Some(r)
+        };
+        // Seed `Solver::reveal_opaque` for every `FN_DEF` in `args` whose signature returns an `ALIAS_OPAQUE` so any
+        // shard resolves `FlatMap`/`Flatten`/`Vec::from_iter` deterministically regardless of worklist order.
+        let mut seeded = false;
+        let mut seen = FxSet::default();
+        for &a in args {
+            seeded |= self.seed_fn_def_opaques(a, &mut seen);
+        }
+        if seeded && let Some(r) = try_alt(self, args) {
+            return r;
+        }
         // Pass 1: rewrite only individual args that contain a `FN_DEF` returning an opaque (avoids touching unrelated args).
         let mut all_pairs = vec![];
         let mut per_arg = args.to_vec();
@@ -417,23 +505,6 @@ impl Cx<'_> {
                 }
             }
         }
-        let try_alt = |cx: &mut Self, alt: &[u32]| -> Option<Instance> {
-            let mut r = cx.lc.tcx.solver.resolve_instance(item, alt, 0);
-            if matches!(r, Instance::Unresolved(..)) {
-                return None;
-            }
-            match &mut r {
-                Instance::Item { args: rargs, .. } | Instance::Shim { args: rargs, .. } => {
-                    for x in rargs.iter_mut() {
-                        if let Ok(rev) = cx.reveal(*x) {
-                            *x = rev;
-                        }
-                    }
-                }
-                Instance::Virtual { .. } | Instance::Unresolved(..) => {}
-            }
-            Some(r)
-        };
         if per_changed && let Some(r) = try_alt(self, &per_arg) {
             return r;
         }
@@ -691,7 +762,17 @@ impl Cx<'_> {
                 return Ok(self.cache_tl(t, l));
             }
         }
-        let l = self.lc.layout_of(t).map_err(|e| format!("layout of {}: {e:?}", self.show(t)))?;
+        let l = match self.lc.layout_of(t) {
+            Ok(l) => l,
+            Err(e) => {
+                let mut seen = FxSet::default();
+                if self.seed_fn_def_opaques(t, &mut seen) {
+                    self.lc.layout_of(t).map_err(|e2| format!("layout of {}: {e2:?}", self.show(t)))?
+                } else {
+                    return Err(format!("layout of {}: {e:?}", self.show(t)));
+                }
+            }
+        };
         if canon_ok && self.coro.placeholders.is_empty() {
             self.sh.canon_layouts.put(&self.canon_buf, l.clone());
         }

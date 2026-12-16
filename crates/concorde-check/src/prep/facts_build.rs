@@ -422,15 +422,15 @@ pub fn stability(d: &Dump<'_>) -> Stability {
         }
         (unst, leg)
     };
-    let parts: Vec<(Vec<(u32, String)>, Vec<(u32, Vec<u32>)>)> = if d.defs.len() >= 4096 {
-        const PIECES: usize = 4;
-        let per = d.defs.len().div_ceil(PIECES);
+    let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
+    let parts: Vec<(Vec<(u32, String)>, Vec<(u32, Vec<u32>)>)> = if d.defs.len() >= 4096 && pieces > 1 {
+        let per = d.defs.len().div_ceil(pieces);
         let scan_ref = &scan_slice;
         std::thread::scope(|sc| {
             let mut it = d.defs.chunks(per);
             let first = it.next().unwrap();
             let hs: Vec<_> = it.map(|ch| sc.spawn(move || scan_ref(ch))).collect();
-            let mut out = Vec::with_capacity(PIECES);
+            let mut out = Vec::with_capacity(pieces);
             out.push(scan_ref(first));
             out.extend(hs.into_iter().map(|h| h.join().expect("stability chunk")));
             out
@@ -535,8 +535,8 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     // In shards by parent on threads of their own: a key of the associated items is (parent, name), so each shard's
     // map is the whole map's part for its parents.
-    const SHARDS: u32 = 4;
-    let inh_cap = n_impls / (2 * SHARDS as usize) + 16;
+    let shards = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4) as u32;
+    let inh_cap = n_impls / (2 * shards as usize) + 16;
     // The shards read the dump's def list and arrays only (`super::Ro`).
     let dr = super::Ro(d);
     let shard = move |s: u32| -> MethodIndices {
@@ -545,7 +545,7 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
         let d = dump.0;
         let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(d.defs.len() / 32, Default::default());
         for def in &d.defs {
-            if def.kind != dk::ASSOC_FN || def.parent == NONE || def.parent % SHARDS != s {
+            if def.kind != dk::ASSOC_FN || def.parent == NONE || def.parent % shards != s {
                 continue;
             }
             let pk = d.defs[def.parent as usize].kind;
@@ -553,15 +553,19 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
                 assoc.insert((def.parent, def.name & 0x7FFF_FFFF), def.id);
             }
         }
-        let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0])).filter(|i| i.0 % SHARDS == s);
+        let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0])).filter(|i| i.0 % shards == s);
         let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
         method_indices_of(impls, assoc.into_iter(), inh_cap, |x| d.defs[x as usize].kind, has_self)
     };
-    let parts: Vec<MethodIndices> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (1..SHARDS).map(|s| sc.spawn(move || shard(s))).collect();
-        let first = shard(0);
-        std::iter::once(first).chain(hs.into_iter().map(|h| h.join().expect("method index shard"))).collect()
-    });
+    let parts: Vec<MethodIndices> = if shards == 1 {
+        vec![shard(0)]
+    } else {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (1..shards).map(|s| sc.spawn(move || shard(s))).collect();
+            let first = shard(0);
+            std::iter::once(first).chain(hs.into_iter().map(|h| h.join().expect("method index shard"))).collect()
+        })
+    };
     // The shards' lists of one key together, sorted once at the end.
     fn merge_sorted<K: Eq + std::hash::Hash, V: Ord>(dst: &mut FxMap<K, Vec<V>>, src: FxMap<K, Vec<V>>) {
         for (k, v) in src {
@@ -622,19 +626,19 @@ fn method_indices_of(
 /// `Facts::has_self` of every def, in pieces on threads (a walk to the params of each of the 80k fns, random reads of
 /// the arena; a def's slot is its id, which is its index, else on this thread).
 fn has_self_all(d: &Dump<'_>, head: &[u32], size: &[u32]) -> Vec<bool> {
-    const PIECES: usize = 4;
+    let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
     let n = d.defs.len();
     let mut out = vec![false; n];
     let one = |def: &concorde_resolve::output::Def| {
         matches!(def.kind, dk::ASSOC_FN | dk::FN) && def.node != NONE && has_self_param(head, size, def.node)
     };
-    if !d.defs.iter().enumerate().all(|(k, x)| x.id as usize == k) {
+    if pieces == 1 || !d.defs.iter().enumerate().all(|(k, x)| x.id as usize == k) {
         for def in &d.defs {
             out[def.id as usize] = one(def);
         }
         return out;
     }
-    let per = n.div_ceil(PIECES).max(1);
+    let per = n.div_ceil(pieces).max(1);
     let one = &one;
     std::thread::scope(|sc| {
         let mut jobs = out.chunks_mut(per).zip(d.defs.chunks(per)).map(|(chunk, defs)| {
@@ -1006,17 +1010,17 @@ impl ScopeIndex {
             }
             chunk_out
         };
+        let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
         let mut out = Scopes::with_capacity_and_hasher(want.len(), Default::default());
-        if want.len() >= 1024 {
+        if want.len() >= 1024 && pieces > 1 {
             let want_vec: Vec<u32> = want.into_iter().collect();
-            const PIECES: usize = 4;
-            let per = want_vec.len().div_ceil(PIECES);
+            let per = want_vec.len().div_ceil(pieces);
             let build_ref = &build_chunk;
             let parts: Vec<Vec<(u32, Vec<u32>)>> = std::thread::scope(|sc| {
                 let mut it = want_vec.chunks(per);
                 let first = it.next().unwrap();
                 let hs: Vec<_> = it.map(|ch| sc.spawn(move || build_ref(ch))).collect();
-                let mut res = Vec::with_capacity(PIECES);
+                let mut res = Vec::with_capacity(pieces);
                 res.push(build_ref(first));
                 res.extend(hs.into_iter().map(|h| h.join().expect("scopes chunk")));
                 res

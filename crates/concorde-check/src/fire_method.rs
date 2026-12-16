@@ -123,7 +123,7 @@ impl Chk<'_> {
                 continue;
             }
             let Some((v, _)) = self.s.tcx.as_infer(to) else { continue };
-            let recv_decides = !recv_is_mut && self.is_array_ref(q.a) && self.mentions_var(recv_in, v);
+            let recv_decides = !recv_is_mut && self.mentions_var(recv_in, v);
             let named = recv_decides
                 || (n0..n1).any(|k| {
                     let o = self.pend[k];

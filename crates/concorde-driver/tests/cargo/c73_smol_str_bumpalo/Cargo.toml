@@ -1,0 +1,12 @@
+[package]
+name = "c73_smol_str_bumpalo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+smol_str = "=0.3.7"
+bumpalo = { version = "=3.20.4", features = ["collections"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

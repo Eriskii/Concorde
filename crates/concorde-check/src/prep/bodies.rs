@@ -94,17 +94,17 @@ pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
         }
         out
     };
-    let parts: Vec<Vec<(u32, u32)>> = if n < 65_536 {
+    let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
+    let parts: Vec<Vec<(u32, u32)>> = if n < 65_536 || pieces == 1 {
         vec![scan(0, n)]
     } else {
-        const PIECES: usize = 4;
-        let per = n.div_ceil(PIECES);
+        let per = n.div_ceil(pieces);
         let scan_ref = &scan;
         std::thread::scope(|sc| {
-            let hs: Vec<_> = (1..PIECES)
+            let hs: Vec<_> = (1..pieces)
                 .map(|p| sc.spawn(move || scan_ref((p * per).min(n), ((p + 1) * per).min(n))))
                 .collect();
-            let mut out = Vec::with_capacity(PIECES);
+            let mut out = Vec::with_capacity(pieces);
             out.push(scan_ref(0, per.min(n)));
             out.extend(hs.into_iter().map(|h| h.join().expect("items_by_tok chunk")));
             out
@@ -446,7 +446,28 @@ pub fn prepare_sig_consts(
         picked.push((owner, len, fnode, leaf as u32, ret));
     }
     let leaves: Vec<u32> = picked.iter().map(|p| p.3).collect();
+    let mut scan_from = ex.arena.len();
     ex.expand_bodies(&mut src.syn, &leaves)?;
+    // An anonymous sig const (`static_assertions::const_assert!`) may declare block-local `const ASSERT: bool = ...;`
+    // whose `CONST_INIT` leaf was created by `expand_bodies` above and has no DefId in `sworld`: expand those leaves
+    // too so `flatten_const` can lower them to block-local `let` bindings.
+    for _ in 0..4 {
+        let a = &ex.arena;
+        let inner: Vec<u32> = (scan_from..a.len())
+            .filter(|&i| {
+                a.kind(i) == k::CONST_INIT
+                    && !ex.body_root.contains_key(&(i as u32))
+                    && a.parent[i] != crate::ast::NONE
+                    && a.kind(a.parent[i] as usize) == k::CONST
+            })
+            .map(|i| i as u32)
+            .collect();
+        if inner.is_empty() {
+            break;
+        }
+        scan_from = a.len();
+        ex.expand_bodies(&mut src.syn, &inner)?;
+    }
     let mut bodies = vec![];
     for &(owner, len, fnode, leaf, ret) in &picked {
         if let Some(mut b) = flatten::flatten_const(ex, fnode, leaf, owner) {
@@ -473,17 +494,18 @@ pub fn prepare_sig_consts(
 /// bodies that hold the item, the innermost first (rule 462).
 fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
     let holds = |d: u32| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC);
-    // The holders of each body's item, innermost first (none for an item of a module).
+    // The holders of each body's item, innermost first (including `b.def` itself for items declared inside its own
+    // signature anonymous const, such as `static_assertions::const_assert!`).
     let holders: Vec<Vec<u32>> = bodies
         .iter()
         .map(|b| {
             let mut out = vec![];
-            let mut d = sworld.parent(b.def);
+            let mut d = b.def;
             for _ in 0..64 {
                 if d == u32::MAX || sworld.kind(d) == dk::MOD {
                     break;
                 }
-                if holds(d) {
+                if d == b.def || holds(d) {
                     out.push(d);
                 }
                 d = sworld.parent(d);
@@ -752,7 +774,7 @@ pub fn prepare(
 ) -> Result<Prepared, String> {
     concorde_syntax::register(&mut w.ctx)?;
     let dump = dump_with_items(&w.corpus, &w.resolved, &w.lowered, items);
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
+    let threads = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 8);
     let mut p = prepare_world(w, &dump, strips, threads);
     let mut st = PrepStats { wanted: want.len(), ..Default::default() };
     let mut src = BodySrc::new(w)?;

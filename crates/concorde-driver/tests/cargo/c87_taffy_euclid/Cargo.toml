@@ -1,0 +1,12 @@
+[package]
+name = "c87_taffy_euclid"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+taffy = "=0.14.0"
+euclid = "=0.22.14"
+
+# Not a member of the Concorde workspace.
+[workspace]

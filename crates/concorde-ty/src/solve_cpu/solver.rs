@@ -143,6 +143,14 @@ pub struct Solver<'w> {
     /// Optional crate visibility filter (`Some(k)` hides impls from crates unreachable from `k` in `World::crate_deps`;
     /// `None` sees all impls, e.g. during monomorphizing lowering and standalone tests).
     pub(crate) cur_krate: Option<u32>,
+    /// Revealed opaque types (`ALIAS_OPAQUE -> concrete hidden type`) registered during monomorphizing lowering
+    /// (`TypingMode::PostAnalysis`), so projections such as `<{fn f} as FnOnce<...>>::Output` returning an opaque
+    /// normalize to the already-revealed hidden type when unified with revealed outer parameters (e.g. `FlatMap`).
+    pub(crate) opaque_hidden: FxMap<u32, u32>,
+    /// Concrete `ALIAS_OPAQUE` types encountered during lowering (`cur_krate.is_none()`) that were not yet present
+    /// in `opaque_hidden`. Lowering drains these via [`Self::take_unrevealed_opaques`], reveals them via `Cx::reveal`,
+    /// and retries the goal so parallel lowering shards are 100% order-independent.
+    pub(crate) unrevealed_opaques: Vec<u32>,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
 }
@@ -186,7 +194,31 @@ impl<'w> Solver<'w> {
             dstack: Vec::new(),
             covers: FxMap::default(),
             cur_krate: None,
+            opaque_hidden: FxMap::default(),
+            unrevealed_opaques: Vec::new(),
             last_taint: crate::consts::NONE,
+        }
+    }
+
+    /// Registers a revealed `ALIAS_OPAQUE -> hidden` mapping for post-analysis lowering/layout normalization,
+    /// invalidating local goal caches if a new mapping is added.
+    pub fn reveal_opaque(&mut self, opaque: u32, hidden: u32) {
+        if opaque != hidden && self.opaque_hidden.insert(opaque, hidden) != Some(hidden) {
+            self.cache_clear();
+        }
+    }
+
+    pub fn has_revealed_opaques(&self) -> bool {
+        !self.opaque_hidden.is_empty()
+    }
+
+    /// Drains concrete `ALIAS_OPAQUE` types seen during lowering (`cur_krate.is_none()`) that were not yet in
+    /// `opaque_hidden`, so lowering can reveal them on demand and retry the goal deterministically across shards.
+    pub fn take_unrevealed_opaques(&mut self) -> Vec<u32> {
+        if self.unrevealed_opaques.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.unrevealed_opaques)
         }
     }
 
@@ -423,6 +455,7 @@ impl<'w> Solver<'w> {
     fn shared_key(&self, w0: u32, env: u32, canon: &[u32]) -> Option<SharedKey> {
         if self.cfg.step_budget != STEP_BUDGET
             || self.cfg.max_depth != MAX_DEPTH
+            || !self.opaque_hidden.is_empty()
             || canon.len() > 4
             || (env != 0 && env as usize > self.table.envs.len())
             || !canon.iter().all(|&e| self.tcx.is_base_ty(e))
@@ -542,9 +575,11 @@ impl<'w> Solver<'w> {
             return Solution { ans, vars, taint };
         }
         let steps_before = self.stats.steps;
+        let unrev_before = self.unrevealed_opaques.len();
         let g = self.drive(key);
         if let Some(sk) = sk
             && self.stats.steps - steps_before >= 4
+            && self.unrevealed_opaques.len() == unrev_before
         {
             let n = &self.nodes[g as usize];
             self.shared_put(sk, n.ans, n.taint, n.cyc);
@@ -601,9 +636,11 @@ impl<'w> Solver<'w> {
             return Solution { ans, vars, taint };
         }
         let steps_before = self.stats.steps;
+        let unrev_before = self.unrevealed_opaques.len();
         let g = self.drive(key);
         if let Some(sk) = sk
             && self.stats.steps - steps_before >= 4
+            && self.unrevealed_opaques.len() == unrev_before
         {
             let n = &self.nodes[g as usize];
             self.shared_put(sk, n.ans, n.taint, n.cyc);
@@ -730,5 +767,57 @@ mod tests {
         assert!(!s1.tcx.is_base_ty(priv_ty));
         assert_eq!(s1.eval(1, &[priv_ty], 0).ans.status, Status::No);
         assert_eq!(tcx.shared_goals.len(), 2);
+    }
+
+    #[test]
+    fn reveal_opaque_normalizes_fn_def_output() {
+        use super::super::consts::lk;
+        use super::super::test_util::{def, tcx};
+        use crate::consts::{NONE, ty};
+        use concorde_resolve::consts::dk;
+
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let opaque = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 4, &[]);
+        let fn_list = tcx.intern_list(&[0, opaque]);
+        let fn_sig = tcx.mk(tk::FN_PTR, fn_list, 0);
+        let fn_def = tcx.mk_list_ty(tk::FN_DEF, 3, &[]);
+        let unit_args = ty::UNIT;
+        let defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),    // 1: FnOnce
+            def(dk::ASSOC_TY, 1, 0), // 2: FnOnce::Output
+            def(dk::FN, 0, 0),       // 3: fn() -> impl ...
+            def(dk::TY_ALIAS, 3, 0), // 4: opaque
+        ];
+        let n = defs.len();
+        let mut lang = vec![0u8; n];
+        (lang[1], lang[2]) = (lk::FN_ONCE as u8, lk::FN_ONCE_OUTPUT as u8);
+        let mut ty_of = vec![0u32; n];
+        ty_of[3] = fn_sig;
+        let mut w = World {
+            defs,
+            gen_total: vec![0, 2, 2, 0, 0],
+            gen_own: vec![0; n],
+            lang,
+            dflags: vec![0; n],
+            ty_of,
+            pred_first: vec![0; n],
+            pred_count: vec![0; n],
+            tseg: vec![[0, NONE, 0]; n],
+            ..Default::default()
+        };
+        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
+        w.lang_def[lk::FN_ONCE_OUTPUT as usize - 1] = 2;
+
+        let mut s = Solver::new(&w, tcx);
+        let p0 = s.project(2, &[fn_def, unit_args], 0);
+        assert_eq!((p0.ans.status, p0.ans.term), (Status::Ok, opaque));
+
+        s.reveal_opaque(opaque, u8_ty);
+        let p1 = s.project(2, &[fn_def, unit_args], 0);
+        assert_eq!((p1.ans.status, p1.ans.term), (Status::Ok, u8_ty));
+        let n1 = s.normalize(opaque, 0);
+        assert_eq!((n1.ans.status, n1.ans.term), (Status::Ok, u8_ty));
     }
 }

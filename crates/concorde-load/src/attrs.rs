@@ -32,6 +32,28 @@ impl Attr {
     pub fn str_value<'a>(&self, t: &Toks<'a>) -> Option<&'a [u8]> {
         (self.lo + 2 < self.hi && t.is_punct(self.lo + 1, b'=')).then(|| t.str_value(self.lo + 2)).flatten()
     }
+
+    /// Whether this attribute is `test` / `bench`, bare or via `(::)?(core|std)::prelude::(v1|rust_*)::{test,bench}`.
+    pub fn is_test_or_bench(&self, t: &Toks) -> bool {
+        if self.lo + 1 == self.hi {
+            return t.is(self.lo, TokenKind::Ident) && matches!(t.text(self.lo), b"test" | b"bench");
+        }
+        let mut i = self.lo;
+        if i + 2 <= self.hi && t.is_path_sep(i) {
+            i += 2;
+        }
+        i + 10 == self.hi
+            && t.is(i, TokenKind::Ident)
+            && matches!(t.text(i), b"core" | b"std")
+            && t.is_path_sep(i + 1)
+            && t.is_ident(i + 3, b"prelude")
+            && t.is_path_sep(i + 4)
+            && t.is(i + 6, TokenKind::Ident)
+            && matches!(t.text(i + 6), b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024")
+            && t.is_path_sep(i + 7)
+            && t.is(i + 9, TokenKind::Ident)
+            && matches!(t.text(i + 9), b"test" | b"bench")
+    }
 }
 
 /// The content range of the attribute spanning tokens `lo..hi` (`# [ .. ]` or `# ! [ .. ]`).

@@ -1208,3 +1208,181 @@ fn resolve_cache_invalidates_on_late_use_and_respects_block_shadowing() {
     assert_eq!(bs.failed, 0, "block-shadowed tag! calls failed: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
+
+/// Verifies AArch64 `prfm`, `umaddl`/`umulh` multiply-accumulate instructions, and `#`-comment barriers (`zeroize`).
+#[test]
+fn inline_asm_prfm_umaddl_and_hash_barrier() {
+    let code = r##"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+fn ops(p: *const u8, a: u32, b: u32, c: u64, x: u64, y: u64) -> (u64, u64) {
+    let mut res: u64;
+    let mut hi: u64;
+    unsafe {
+        asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly));
+        asm!("prfm pldl1keep, [{0}, #64]", in(reg) p, options(nostack, readonly));
+        asm!(
+            "umaddl {res}, {lhs:w}, {rhs:w}, {acc}",
+            res = lateout(reg) res,
+            lhs = in(reg) a,
+            rhs = in(reg) b,
+            acc = in(reg) c,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        asm!("umulh {hi}, {a}, {b}", hi = lateout(reg) hi, a = in(reg) x, b = in(reg) y, options(pure, nomem, nostack));
+        asm!("# {}", in(reg) p, options(readonly, preserves_flags, nostack));
+    }
+    (res, hi)
+}
+"##;
+    let (mut ex, mut syn) = single_crate("asm_prfm_umaddl", 2024, code);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = fn_body_leaves(&ex);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 5);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    // `# {}` barrier records 0 entries; 4 real instructions record 4 entries.
+    assert_eq!(ex.inline_asms.len(), 4);
+    assert_eq!(ex.inline_asms[0].insns, vec![0xF980_0000]); // prfm pldl1keep, [x0]
+    assert_eq!(ex.inline_asms[1].insns, vec![0xF980_2000]); // prfm pldl1keep, [x0, #64]
+    assert_eq!(ex.inline_asms[2].insns, vec![0x9BA2_0C20]); // umaddl x0, w1, w2, x3
+    assert_eq!(ex.inline_asms[3].insns, vec![0x9BC2_7C20]); // umulh x0, x1, x2
+}
+
+/// Hardened `--test` harness: prelude-qualified `#[core::prelude::v1::test]` / `#[::core::prelude::v1::test]` /
+/// `#[std::prelude::rust_2021::test]`, `#[should_panic(expected = "...",)]` (trailing comma + macro `$msg:expr`
+/// invisible parens), `#[ignore = "..."]`, `#![cfg_attr(..., reexport_test_harness_main = "...")]`, and
+/// attribute-macro-generated `#[test]` items.
+#[test]
+fn test_harness_qualified_attrs_should_panic_and_attr_macros() {
+    use concorde_expand::cfg::CfgSet;
+    use concorde_expand::driver::HarnessCfg;
+
+    let user = r#"
+#![cfg_attr(test, reexport_test_harness_main = "custom_main")]
+
+macro_rules! panic_test {
+    ($name:ident, $msg:expr) => {
+        #[test]
+        #[should_panic(expected = $msg)]
+        fn $name() {}
+    };
+}
+
+macro_rules! make_test {
+    attr() { fn $name:ident() $body:block } => {
+        #[test]
+        fn $name() $body
+    };
+}
+
+#[core::prelude::v1::test]
+fn qual_core() {}
+
+#[::core::prelude::v1::test]
+#[should_panic(expected = "boom",)]
+fn qual_leading_colons() {}
+
+#[std::prelude::rust_2021::test]
+#[ignore = "later"]
+fn qual_std() -> Result<(), &'static str> { Ok(()) }
+
+panic_test!(macro_expected, "from_macro");
+
+mod inner {
+    #[make_test]
+    fn attr_generated() {}
+}
+"#;
+    let (mut ex, mut syn, roots) = multi_crate(
+        &["const _C: () = ();", "const _T: () = ();", user],
+        &[("core", 2024, 0, &[]), ("test", 2024, 1, &[]), ("user", 2024, 2, &[("core", 0), ("test", 1)])],
+    );
+    ex.crates[2].cfg = CfgSet::from_lines(["test"]);
+    let r2 = roots[2];
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    ex.expand_test_harness(&mut syn, HarnessCfg { krate: 2, abort: false }).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    let exp_idx = ex.exp_of[&r2] as usize;
+    let exp = ex.expansions[exp_idx];
+    let text = concorde_expand::print::tokens_to_string(&ex.toks, &ex.src, &ex.syms, exp.lo as usize, exp.hi as usize);
+    assert!(text.contains("pub fn custom_main"), "reexport_test_harness_main via cfg_attr: {text}");
+    assert!(text.contains("\"qual_core\""), "missing core::prelude::v1::test: {text}");
+    assert!(text.contains("\"qual_leading_colons\""), "missing ::core::prelude::v1::test: {text}");
+    assert!(text.contains("YesWithMessage (\"boom\")") || text.contains("YesWithMessage(\"boom\")"), "trailing comma should_panic: {text}");
+    assert!(text.contains("\"qual_std\""), "missing std::prelude::rust_2021::test: {text}");
+    assert!(text.contains("Some (\"later\")") || text.contains("Some(\"later\")"), "ignore_message: {text}");
+    assert!(text.contains("\"macro_expected\""), "missing macro_expected: {text}");
+    assert!(
+        text.contains("YesWithMessage (\"from_macro\")") || text.contains("YesWithMessage(\"from_macro\")"),
+        "macro $msg:expr invis parens should_panic: {text}"
+    );
+    assert!(text.contains("\"inner::attr_generated\""), "missing attr-macro test: {text}");
+}
+
+/// Regression for `regex-syntax`: a private `macro_rules! assert_eq` inside `ast::parse::tests` must NOT leak into
+/// sibling test modules (`hir::literal::tests`, `hir::tests`, or top-level `mod tests`) via `use super::*;` /
+/// `use self::*;` glob resolution; those modules must resolve `assert_eq!` to the exported prelude macro.
+#[test]
+fn private_submodule_macro_does_not_leak_via_super_glob() {
+    let std_crate = r#"
+#[macro_export]
+macro_rules! assert_eq {
+    ($l:expr, $r:expr $(,)?) => { let _ = ($l, $r); };
+}
+"#;
+    let user = r#"
+mod ast {
+    mod parse {
+        mod tests {
+            macro_rules! assert_eq {
+                ($l:expr, $r:expr) => { let _ = ($l == $r); };
+            }
+            pub fn local_ok() {
+                assert_eq!(1, 1);
+            }
+        }
+    }
+}
+mod hir {
+    mod literal {
+        mod tests {
+            use super::*;
+            pub fn sibling_trailing_comma() {
+                assert_eq!(1, 1,);
+            }
+        }
+    }
+    mod tests {
+        use self::*;
+        pub fn same_leaf_mod_name() {
+            assert_eq!(2, 2,);
+        }
+    }
+}
+mod tests {
+    use super::*;
+    pub fn top_level_super_crate_root() {
+        assert_eq!(3, 3,);
+    }
+}
+"#;
+    let (mut ex, mut syn, roots) = multi_crate(
+        &[std_crate, user],
+        &[("std", 2024, 0, &[]), ("user", 2024, 1, &[("std", 0)])],
+    );
+    let r1 = roots[1];
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = ex.body_leaves(r1);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 4, "all 4 assert_eq! calls must expand; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+}

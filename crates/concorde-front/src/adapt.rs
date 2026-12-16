@@ -190,10 +190,10 @@ fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send
             file_module.insert(ld.file_node[fi], f.module);
         }
     }
-    // (parent module, name) -> module; a cfg-true row wins over a cfg-false one of the same name.
+    // (parent module, name) -> module; skip cfg-false rows, and a loaded file wins over an unloaded one.
     let mut child: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(ld.modules.len(), Default::default());
     for (i, m) in ld.modules.iter().enumerate() {
-        if m.parent == NONE || m.name == NONE {
+        if m.parent == NONE || m.name == NONE || m.flags & concorde_load::found::mflag::CFG_FALSE != 0 {
             continue;
         }
         let e = child.entry((m.parent, m.name)).or_insert(i as u32);

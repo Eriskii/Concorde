@@ -126,9 +126,9 @@ impl P<'_> {
                     && let Some((bits, signed)) = int_type(ty)
                 {
                     return match item {
-                        "MAX" if signed => Some((1i128 << (bits - 1)) - 1),
+                        "MAX" if signed => Some(((1u128 << (bits - 1)) - 1) as i128),
                         "MAX" => Some((u128::MAX >> (128 - bits)) as i128),
-                        "MIN" if signed => Some(-(1i128 << (bits - 1))),
+                        "MIN" if signed => Some(i128::MIN >> (128 - bits)),
                         "MIN" => Some(0),
                         "BITS" => Some(bits as i128),
                         _ => None,
@@ -199,6 +199,9 @@ mod tests {
         assert_eq!(ev("- 1_i8"), Some(-1));
         assert_eq!(ev("u64 :: MAX as i128 + 1"), Some(1 << 64));
         assert_eq!(ev("i8 :: MIN"), Some(-128));
+        assert_eq!(ev("i8 :: MAX"), Some(127));
+        assert_eq!(ev("i128 :: MIN"), Some(i128::MIN));
+        assert_eq!(ev("i128 :: MAX"), Some(i128::MAX));
         assert_eq!(ev("u128 :: MAX").map(|v| v as u128), Some(u128::MAX));
         assert_eq!(ev("Foo :: X as isize - 3"), Some(39));
         assert_eq!(ev("0x1FFF0u32 | ( Foo :: X as u32 )"), Some(0x1FFF0 | 42));

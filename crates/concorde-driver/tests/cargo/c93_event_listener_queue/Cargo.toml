@@ -1,0 +1,12 @@
+[package]
+name = "c93_event_listener_queue"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+concurrent-queue = "=2.5.0"
+event-listener = "=5.4.2"
+atomic-waker = "=1.1.2"
+parking = "=2.2.1"
+
+[workspace]

@@ -499,8 +499,22 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// The value of a range bound: a literal, or a const (`..MAX_ONE_B`, `..=char::MAX`) evaluated at compile time.
-    fn lit_slot(&mut self, pat: u32, sty: u8) -> R<Slot> {
+    /// `(negated, literal_token_text)` for a `PAT_LIT` node (`-0x80` has `-` at `body.tok[pat]` and `0x80` at `tok + 1`).
+    fn pat_lit_token(&self, pat: u32) -> Option<(bool, String)> {
+        let ex = self.cx.prov.ex;
+        let mut tok = *self.tb.body.tok.get(pat as usize)? as usize;
+        let first = ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?);
+        let neg = first == b"-";
+        if neg {
+            tok += 1;
+        }
+        let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).into_owned();
+        Some((neg, text))
+    }
+
+    /// The value of a range bound or literal pattern: a literal, or a const (`..MAX_ONE_B`, `..=char::MAX`) evaluated
+    /// at compile time.
+    fn lit_slot(&mut self, pat: u32, sty: u8, signed: bool) -> R<Slot> {
         if self.nk(pat) == k::PAT_PATH {
             let r = self.tb.body.res[pat as usize];
             let (def, args) = match self.tb.callee.get(&pat).cloned() {
@@ -520,17 +534,41 @@ impl Fx<'_, '_, '_> {
         let v = self.tb.body.litval[pat as usize];
         let float = self.tb.body.lit[pat as usize] == concorde_check::ast::lit::FLOAT;
         let v = match sty {
-            TY_F32 => (f64::from_bits(v) as f32).to_bits() as u64,
+            TY_F32 => {
+                let fallback = if float { (f64::from_bits(v) as f32).to_bits() as u64 } else { (v as f32).to_bits() as u64 };
+                self.pat_lit_token(pat)
+                    .and_then(|(neg, s)| {
+                        let b = crate::aggr::f32_text_bits(&s).or_else(|| crate::quad::float_bits(&s, 23, 8))? as u64;
+                        Some(if neg { b | (1u64 << 31) } else { b })
+                    })
+                    .unwrap_or(fallback)
+            }
+            TY_F64 if !float => self
+                .pat_lit_token(pat)
+                .and_then(|(neg, s)| {
+                    let b = crate::aggr::f64_text_bits(&s)?;
+                    Some(if neg { b | (1u64 << 63) } else { b })
+                })
+                .unwrap_or_else(|| (v as f64).to_bits()),
             // An `f16` literal: its bits (the flat body keeps it as an `f64`).
             TY_I16 if float => crate::half::f16_bits(f64::from_bits(v)) as u64,
             // An `f128` one: from its text (its sign is the `f64`'s), else (a macro's) exactly from the `f64`.
             TY_I128 if float => {
                 let x = f64::from_bits(v);
-                let b = match self.lit_text(pat).and_then(|t| crate::quad::float_bits(&t, 112, 15)) {
-                    Some(b) => b | (x.is_sign_negative() as u128) << 127,
+                let b = match self.pat_lit_token(pat).and_then(|(neg, t)| {
+                    Some((neg, crate::quad::float_bits(&t, 112, 15)?))
+                }) {
+                    Some((neg, b)) => b | ((neg || x.is_sign_negative()) as u128) << 127,
                     None => f128_of_f64(x),
                 };
                 return Ok(self.konst128(b));
+            }
+            // 128-bit integer pattern literal (`-0x80..=0x7f`, `i128::MIN`, `> u64::MAX` `u128`): parse full 128-bit
+            // magnitude + sign from the token text so negative `i128` bounds are sign-extended to 128 bits instead of
+            // zero-extending the 64-bit `litval`!
+            TY_I128 => {
+                let x = pat_int128_bits(self.pat_lit_token(pat).as_ref().map(|(n, s)| (*n, s.as_str())), v, signed);
+                return Ok(self.konst128(x));
             }
             _ => v,
         };
@@ -565,7 +603,8 @@ impl Fx<'_, '_, '_> {
         }
         let tl = self.tl(ty)?;
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
-        let c = self.lit_slot(pat, sty)?;
+        let signed = self.cx.tint(ty).is_some_and(|x| x.1);
+        let c = self.lit_slot(pat, sty, signed)?;
         let a = self.ld(pl, sty);
         self.test_scalar_eq(ty, sty, a, c, fail)
     }
@@ -625,7 +664,7 @@ impl Fx<'_, '_, '_> {
         let (a, fty) = if half { (self.half_to(a, TY_F32), TY_F32) } else { (a, sty) };
         for c in self.kids(pat) {
             let is_lo = self.tb.body.span[c as usize][0] == my_lo;
-            let cv = self.lit_slot(c, sty)?;
+            let cv = self.lit_slot(c, sty, signed)?;
             let (cv, sty) = if half { (self.half_to(cv, TY_F32), fty) } else { (cv, sty) };
             // `f128`: compiler_builtins' comparisons (false for NaN).
             if self.is_f128(ty) {
@@ -749,5 +788,45 @@ fn f128_of_f64(x: f64) -> u128 {
             sign | ((p - 1074 + 16383) as u128) << 112 | ((m << (112 - p)) & ((1 << 112) - 1))
         }
         _ => sign | ((e - 1023 + 16383) as u128) << 112 | m << 60,
+    }
+}
+
+/// Computes the full 128-bit two's-complement bit pattern of a `PAT_LIT` integer bound (`i128` or `u128`).
+fn pat_int128_bits(tok: Option<(bool, &str)>, fallback_litval: u64, signed: bool) -> u128 {
+    if let Some((neg, text)) = tok
+        && let Some(mag) = crate::aggr::parse_int_lit128(text)
+    {
+        return if neg { mag.wrapping_neg() } else { mag };
+    }
+    if signed { (fallback_litval as i64) as i128 as u128 } else { fallback_litval as u128 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pat_int128_bits;
+
+    #[test]
+    fn pat_int128_bits_sign_extends_negative_bounds_and_handles_full_128bit_range() {
+        // `Integer::fit_signed` bounds (`crates/concorde-layout/src/abi.rs`):
+        assert_eq!(pat_int128_bits(Some((true, "0x80")), 0x80u64.wrapping_neg(), true) as i128, -0x80i128);
+        assert_eq!(pat_int128_bits(Some((false, "0x7f")), 0x7f, true) as i128, 0x7fi128);
+        assert_eq!(pat_int128_bits(Some((true, "0x8000")), 0x8000u64.wrapping_neg(), true) as i128, -0x8000i128);
+        assert_eq!(
+            pat_int128_bits(Some((true, "0x8000_0000_0000_0000")), 0x8000_0000_0000_0000u64.wrapping_neg(), true)
+                as i128,
+            i64::MIN as i128,
+        );
+        // Full 128-bit extremes (`i128::MIN` and `u128::MAX`):
+        assert_eq!(
+            pat_int128_bits(Some((true, "170_141_183_460_469_231_731_687_303_715_884_105_728i128")), 0, true) as i128,
+            i128::MIN,
+        );
+        assert_eq!(
+            pat_int128_bits(Some((false, "340_282_366_920_938_463_463_374_607_431_768_211_455u128")), u64::MAX, false),
+            u128::MAX,
+        );
+        // Fallback without token text still sign-extends negative 64-bit `litval` for signed `i128`.
+        assert_eq!(pat_int128_bits(None, (-128i64) as u64, true) as i128, -128i128);
+        assert_eq!(pat_int128_bits(None, u64::MAX, false), u64::MAX as u128);
     }
 }

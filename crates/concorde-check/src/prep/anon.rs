@@ -241,6 +241,126 @@ fn usize_value(tcx: &mut Tcx, v: u64) -> u32 {
     CONST_TAG | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32])
 }
 
+/// The const item a single-identifier `ARRAY_LEN` / `CONST_ARG` leaf names in `module` (the header resolver has no
+/// `Res` for the leaf's tokens; a `use`d name is an entry too, glob imports and preludes are not looked at).
+fn len_item_in_mod(d: &Dump<'_>, w: &World, module: u32, n: u32) -> Option<u32> {
+    if module == u32::MAX {
+        return None;
+    }
+    let (p, r) = (&d.c.parsed, d.r);
+    let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
+    if t1 != t0 + 1 || p.lex.kind.as_slice()[t0] != concorde_lex::TokenKind::Ident as u8 {
+        return None;
+    }
+    let name = p.lex.aux.as_slice()[t0];
+    let sh = r.params.sym_bits;
+    let key = ((module as u64) << (sh + 2)) | ((concorde_resolve::consts::NS_VALUE as u64) << sh) | name as u64;
+    let keys = &r.ekey.as_slice()[..r.n(concorde_resolve::consts::slot::ENTRIES)];
+    let vals = r.eval.as_slice();
+    let first = keys.partition_point(|&k| k < key);
+    (first..keys.len()).take_while(|&e| keys[e] == key).map(|e| vals[e]).find_map(|rs| {
+        (res::class(rs) == res::DEF && w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
+    })
+}
+
+/// Rewrites `ERROR(const-expr)` const-parameter defaults in `facts.param_default` (e.g.
+/// `struct ObjectIdentifier<const MAX_SIZE: usize = DEFAULT_MAX_SIZE>`) to concrete values, `CONST_ITEM`s, or
+/// anonymous consts so omitted default arguments resolve cleanly in both headers and bodies.
+fn rewrite_param_defaults(
+    dump: &Dump<'_>,
+    paths: &PathRes<'_>,
+    facts: &mut crate::facts::Facts,
+    w: &World,
+    tcx: &mut Tcx,
+    sites: &mut Vec<(u32, u32)>,
+) {
+    let mut todo: Vec<u32> = facts
+        .param_default
+        .iter()
+        .filter_map(|(&id, &val)| (val & CONST_TAG != 0 && is_expr(tcx, val)).then_some(id))
+        .collect();
+    if todo.is_empty() {
+        return;
+    }
+    todo.sort_unstable();
+    for id in todo {
+        let Some(def) = dump.defs.get(id as usize).filter(|d| d.id == id) else { continue };
+        if def.kind != dk::CONST_PARAM || def.node == u32::MAX {
+            continue;
+        }
+        let Some(last) = dump.children(def.node).into_iter().rev().find(|&c| dump.kind(c) == k::CONST_ARG) else {
+            continue;
+        };
+        let module = if def.module != u32::MAX {
+            def.module
+        } else {
+            dump.defs.get(def.parent as usize).map_or(u32::MAX, |p| p.module)
+        };
+        let item = paths
+            .get(last)
+            .and_then(|rs| (res::class(rs) == res::DEF && w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs)))
+            .or_else(|| len_item_in_mod(dump, w, module, last));
+        let rewritten = if let Some(v) = literal_len(dump, last) {
+            Some(usize_value(tcx, v))
+        } else if let Some(it) = item {
+            Some(match const_item_value(dump, w, tcx, it) {
+                Some(v) => usize_value(tcx, v),
+                None => CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]),
+            })
+        } else if def.parent != u32::MAX {
+            sites.push((def.parent, last));
+            Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, def.parent, 0, 3 | last << 2]))
+        } else {
+            None
+        };
+        if let Some(new_val) = rewritten {
+            facts.param_default.insert(id, new_val);
+        }
+    }
+}
+
+/// Evaluates a `typenum`-style binary type-level unsigned integer (`UTerm`, `UInt<U, B0 | B1>`) to its `u64` value.
+fn typenum_uint_value(w: &World, facts: &crate::facts::Facts, tcx: &Tcx, t: u32, depth: u32) -> Option<u64> {
+    if depth > 64 || t == 0 || t & CONST_TAG != 0 || tcx.kind(t) != tk::ADT {
+        return None;
+    }
+    let e = tcx.ent(t);
+    let name = facts.syms.get(w.defs.get(e[1] as usize)?.name as usize)?.as_str();
+    match name {
+        "UTerm" => Some(0),
+        "UInt" => {
+            let args = tcx.list(e[2]);
+            let (hi, bit_ty) = (*args.first()?, *args.get(1)?);
+            if bit_ty & CONST_TAG != 0 || tcx.kind(bit_ty) != tk::ADT {
+                return None;
+            }
+            let bit_name = facts.syms.get(w.defs.get(tcx.ent(bit_ty)[1] as usize)?.name as usize)?.as_str();
+            let bit = match bit_name {
+                "B0" => 0u64,
+                "B1" => 1u64,
+                _ => return None,
+            };
+            typenum_uint_value(w, facts, tcx, hi, depth + 1)?.checked_mul(2)?.checked_add(bit)
+        }
+        _ => None,
+    }
+}
+
+fn lookup_mod_def(r: &Resolved, cidx: u32, ns: u32, name: u32) -> Option<u32> {
+    if cidx == u32::MAX {
+        return None;
+    }
+    let sh = r.params.sym_bits;
+    let key = ((cidx as u64) << (sh + 2)) | ((ns as u64) << sh) | name as u64;
+    let keys = &r.ekey.as_slice()[..r.n(concorde_resolve::consts::slot::ENTRIES)];
+    let vals = r.eval.as_slice();
+    let first = keys.partition_point(|&k| k < key);
+    (first..keys.len())
+        .take_while(|&e| keys[e] == key)
+        .map(|e| vals[e])
+        .find_map(|rs| (res::class(rs) == res::DEF).then(|| res::payload(rs)))
+}
+
 impl Rw<'_, '_> {
     /// The const item a bare path node names, if any.
     fn const_item(&self, n: u32) -> Option<u32> {
@@ -248,25 +368,141 @@ impl Rw<'_, '_> {
         (res::class(rs) == res::DEF && self.w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
     }
 
-    /// The const item an impl header's `ARRAY_LEN` leaf names when its text is one identifier: the value entry of
-    /// that name in the impl's module (the header resolver has no `Res` for the leaf's tokens; a `use`d name is an
-    /// entry too, glob imports and preludes are not looked at).
+    /// The const item an impl header's `ARRAY_LEN` leaf names when its text is one identifier.
     fn len_item(&self, n: u32) -> Option<u32> {
+        let module = self.d.defs.get(self.def as usize)?.module;
+        len_item_in_mod(self.d, self.w, module, n)
+    }
+
+    /// Resolves a path-shaped `ARRAY_LEN` / `CONST_ARG` in an impl header (`OUT_LEN`, `foo::LEN`,
+    /// `sizes::U4::USIZE` in `crypto-common`'s `impl SerializableState for [$ty; sizes::$n::USIZE]`).
+    fn impl_len_const(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
+        if let Some(it) = self.len_item(n) {
+            return Some(match item_value(self.d, it).or_else(|| const_item_value(self.d, self.w, tcx, it)) {
+                Some(v) => usize_value(tcx, v),
+                None => CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]),
+            });
+        }
         let (p, r) = (&self.d.c.parsed, self.d.r);
         let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
-        if t1 != t0 + 1 || p.lex.kind.as_slice()[t0] != concorde_lex::TokenKind::Ident as u8 {
+        if t1 <= t0 + 1 {
             return None;
         }
-        let name = p.lex.aux.as_slice()[t0];
-        // The impl's module container.
-        let c = self.d.defs.get(self.def as usize)?.module;
-        let sh = r.params.sym_bits;
-        let key = ((c as u64) << (sh + 2)) | ((concorde_resolve::consts::NS_VALUE as u64) << sh) | name as u64;
-        let keys = &r.ekey.as_slice()[..r.n(concorde_resolve::consts::slot::ENTRIES)];
-        let vals = r.eval.as_slice();
-        let first = keys.partition_point(|&k| k < key);
-        (first..keys.len()).take_while(|&e| keys[e] == key).map(|e| vals[e]).find_map(|rs| {
-            (res::class(rs) == res::DEF && self.w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
+        let kinds = p.lex.kind.as_slice();
+        let aux = p.lex.aux.as_slice();
+        let is_colon_colon = |pos: usize| {
+            pos + 1 < t1
+                && kinds[pos] == concorde_lex::TokenKind::Punct as u8
+                && aux[pos] == b':' as u32
+                && kinds[pos + 1] == concorde_lex::TokenKind::Punct as u8
+                && aux[pos + 1] == b':' as u32
+        };
+        let mut pos = t0;
+        let global = if is_colon_colon(pos) {
+            pos += 2;
+            true
+        } else {
+            false
+        };
+        let mut segs: Vec<u32> = Vec::with_capacity(4);
+        while pos < t1 {
+            if kinds[pos] != concorde_lex::TokenKind::Ident as u8 {
+                return None;
+            }
+            segs.push(aux[pos]);
+            pos += 1;
+            if pos < t1 {
+                if !is_colon_colon(pos) {
+                    return None;
+                }
+                pos += 2;
+                if pos >= t1 {
+                    return None;
+                }
+            }
+        }
+        if segs.len() < 2 {
+            return None;
+        }
+        let def_rec = self.d.defs.get(self.def as usize)?;
+        let mut cur_cidx = def_rec.module;
+        let mut start = 0usize;
+        if global {
+            let root = self
+                .d
+                .defs
+                .iter()
+                .find(|d| d.parent == u32::MAX && d.kind == dk::MOD && d.name == segs[0] && d.cidx != u32::MAX)?;
+            cur_cidx = root.cidx;
+            start = 1;
+        } else if segs[0] == concorde_lex::sym::KW_CRATE {
+            let root = self
+                .d
+                .defs
+                .iter()
+                .find(|d| d.krate == def_rec.krate && d.parent == u32::MAX && d.kind == dk::MOD && d.cidx != u32::MAX)?;
+            cur_cidx = root.cidx;
+            start = 1;
+        } else if segs[0] == concorde_lex::sym::KW_SELF_LOWER {
+            start = 1;
+        } else {
+            while start + 1 < segs.len() && segs[start] == concorde_lex::sym::KW_SUPER {
+                let cur_def = self.d.defs.iter().find(|d| d.cidx == cur_cidx)?;
+                let par = self.d.defs.get(cur_def.parent as usize)?;
+                cur_cidx = par.cidx;
+                start += 1;
+            }
+        }
+        for idx in start..segs.len() - 1 {
+            let mut found = lookup_mod_def(r, cur_cidx, concorde_resolve::consts::NS_TYPE, segs[idx]);
+            if found.is_none() && idx == 0 && !global {
+                found = self
+                    .d
+                    .defs
+                    .iter()
+                    .find(|d| d.parent == u32::MAX && d.kind == dk::MOD && d.name == segs[0] && d.cidx != u32::MAX)
+                    .map(|d| d.id);
+            }
+            let d = found?;
+            let dk_ = self.w.kind(d);
+            if dk_ == dk::MOD {
+                cur_cidx = self.d.defs.get(d as usize)?.cidx;
+                continue;
+            }
+            if idx + 2 == segs.len() && matches!(dk_, dk::TY_ALIAS | dk::STRUCT | dk::ENUM) {
+                let ty = if dk_ == dk::TY_ALIAS { self.w.ty_of[d as usize] } else { tcx.adt(d, &[]) };
+                let last_sym = segs[segs.len() - 1];
+                let last_name = self.facts.syms.get(last_sym as usize).map(String::as_str).unwrap_or("");
+                if matches!(
+                    last_name,
+                    "USIZE" | "U8" | "U16" | "U32" | "U64" | "U128" | "ISIZE" | "I8" | "I16" | "I32" | "I64" | "I128"
+                ) && let Some(v) = typenum_uint_value(self.w, self.facts, tcx, ty, 0)
+                {
+                    return Some(usize_value(tcx, v));
+                }
+                let simp = concorde_ty::solve_cpu::simp_of(tcx, ty);
+                if let Some(recs) = self.facts.inherent.get(&simp) {
+                    let key = concorde_ty::solve_cpu::world::NS_VALUE | (last_sym & 0x7FFF_FFFF);
+                    for &ri in recs {
+                        let imp = self.w.impls[ri as usize].def;
+                        if let Some(&item) = self.w.assoc.get(&(imp, key))
+                            && let Some(v) = const_item_value(self.d, self.w, tcx, item)
+                        {
+                            return Some(usize_value(tcx, v));
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let last_sym = *segs.last()?;
+        let it = lookup_mod_def(r, cur_cidx, concorde_resolve::consts::NS_VALUE, last_sym)?;
+        if self.w.kind(it) != dk::CONST {
+            return None;
+        }
+        Some(match item_value(self.d, it).or_else(|| const_item_value(self.d, self.w, tcx, it)) {
+            Some(v) => usize_value(tcx, v),
+            None => CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]),
         })
     }
 
@@ -298,13 +534,10 @@ impl Rw<'_, '_> {
             // (A const item needs no body of its own: also in an impl's header. A braced one there, `{ L }`, is not
             // done: the header arena has only its tokens, and an impl has no scope for an anonymous const's body.)
             k::TY_PATH => item(self, tcx),
-            // A const item as an impl header's array length (blake3's `impl From<Hash> for [u8; OUT_LEN]`): its value
-            // when it is one of literals, else the item (the impl then takes part in selection, its length compared
-            // unevaluated as the checker compares the body's `[u8; OUT_LEN]`).
-            k::ARRAY_LEN if self.values_only => self.len_item(n).map(|it| match item_value(self.d, it) {
-                Some(v) => usize_value(tcx, v),
-                None => CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]),
-            }),
+            // A const item or associated const path as an impl header's array length / const arg (blake3's `impl
+            // From<Hash> for [u8; OUT_LEN]`, crypto-common's `impl SerializableState for [$ty; sizes::$n::USIZE]`):
+            // evaluate to a concrete `usize` value when possible, else the const item.
+            k::ARRAY_LEN | k::CONST_ARG if self.values_only => self.impl_len_const(tcx, n),
             _ if self.values_only => None,
             k::ARRAY_LEN | k::CONST_ARG => {
                 self.sites.push((self.def, n));
@@ -461,15 +694,31 @@ impl Rw<'_, '_> {
         tcx.kids(t, &mut kids);
         let mut new = kids.clone();
         for (i, &c) in kids.iter().enumerate() {
-            let Some(&m) = syn.get(i) else { break };
-            if m == u32::MAX {
-                continue;
+            if let Some(&m) = syn.get(i) {
+                if m == u32::MAX {
+                    continue;
+                }
+                new[i] = match self.leaf(tcx, c, m) {
+                    Some(x) => x,
+                    None if c & CONST_TAG == 0 => self.walk(tcx, c, m),
+                    None => c,
+                };
+            } else if tcx.kind(t) == tk::ADT && c & CONST_TAG != 0 && is_expr(tcx, c) {
+                let adt = tcx.ent(t)[1];
+                let dt = self
+                    .facts
+                    .param_defs
+                    .get(&adt)
+                    .and_then(|v| v.iter().find(|&&d| self.facts.param_index.get(&d) == Some(&(i as u32))).copied())
+                    .and_then(|d| self.facts.param_default.get(&d).copied());
+                if let Some(dt) = dt
+                    && dt & CONST_TAG != 0
+                    && !is_expr(tcx, dt)
+                {
+                    let sub = tcx.subst(dt, &new[..i]);
+                    new[i] = sub;
+                }
             }
-            new[i] = match self.leaf(tcx, c, m) {
-                Some(x) => x,
-                None if c & CONST_TAG == 0 => self.walk(tcx, c, m),
-                None => c,
-            };
         }
         if new == kids { t } else { tcx.rebuild(t, &new) }
     }
@@ -644,7 +893,7 @@ pub(super) fn discriminant_sites(dump: &Dump<'_>) -> Vec<(u32, u32)> {
 pub(super) fn anon_consts(
     dump: &Dump<'_>,
     r: &Resolved,
-    facts: &crate::facts::Facts,
+    facts: &mut crate::facts::Facts,
     w: &mut World,
     tcx: &mut Tcx,
     discr_sites: &[(u32, u32)],
@@ -652,6 +901,9 @@ pub(super) fn anon_consts(
 ) -> Vec<(u32, u32)> {
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
+    let mut sites = vec![];
+    rewrite_param_defaults(dump, &paths, facts, w, tcx, &mut sites);
+    let facts: &crate::facts::Facts = facts;
     let kinds =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
     let sp = concorde_cpu::trace::span("anon consts: candidates");
@@ -752,7 +1004,6 @@ pub(super) fn anon_consts(
     }
     drop(sp);
     let sp = concorde_cpu::trace::span("anon consts: rewrite");
-    let mut sites = vec![];
     // Impl records whose trait ref was rewritten: (record, new trait ref).
     let mut trefs: Vec<(usize, u32)> = vec![];
     // Type aliases first (an alias naming another one is rewritten in a later round, at most four deep): a field or
@@ -862,7 +1113,9 @@ pub(super) fn anon_consts(
                             rec.tref = tcx.intern_list(&l);
                         }
                         // A header without errors now takes part in selection.
-                        if tcx.list(rec.tref).iter().all(|&x| x & CONST_TAG != 0 || !has_candidate(tcx, x)) {
+                        if tcx.list(rec.tref).iter().all(|&x| {
+                            if x & CONST_TAG != 0 { !is_expr(tcx, x) } else { !has_candidate(tcx, x) }
+                        }) {
                             rec.flags &= !concorde_ty::index::iflag::ERROR;
                         }
                     } else if !has_candidate(tcx, nt) {

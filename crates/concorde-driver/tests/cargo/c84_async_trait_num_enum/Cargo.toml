@@ -1,0 +1,13 @@
+[package]
+name = "c84_async_trait_num_enum"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+async-trait = "=0.1.92"
+num_enum = "=0.7.6"
+pollster = "=0.4.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

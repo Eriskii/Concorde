@@ -1,0 +1,11 @@
+[package]
+name = "c86_ed25519_dalek"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ed25519-dalek = "=3.0.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

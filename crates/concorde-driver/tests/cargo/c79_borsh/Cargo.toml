@@ -1,0 +1,11 @@
+[package]
+name = "c79_borsh"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+borsh = { version = "=1.9.0", features = ["derive"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

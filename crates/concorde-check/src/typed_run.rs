@@ -1158,4 +1158,59 @@ mod tests {
         }
         join_bg_drops();
     }
+
+    #[test]
+    fn multi_chip_thread_counts_produce_identical_typed_bodies() {
+        use super::run_typed_beside;
+        use crate::ast::{Body, k, lit};
+        use crate::exec::Verdict;
+        use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::{NONE, ty};
+
+        let mut base = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let fn_ty = fn_sig(&mut base, &[], u32_ty);
+        base.freeze();
+
+        let mut w = empty_world(2);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 1)];
+        w.ty_of[1] = fn_ty;
+        let mut f = empty_facts(&w);
+        f.syms = vec!["m".into(), "f".into()];
+
+        let mut b = Body { def: 1, ..Default::default() };
+        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
+        let lit_n = push(&mut b, k::E_LIT, 0, 0, stmt);
+        b.lit[lit_n as usize] = lit::INT;
+        b.litval[lit_n as usize] = 7;
+        for n in [lit_n, stmt, blk, fn_n] {
+            close(&mut b, n);
+        }
+        let bodies: Vec<Body> = (0..16).map(|_| b.clone()).collect();
+
+        let (ref_run, ref_tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), 1, 4000, 1, None);
+        assert_eq!(ref_run.verdicts, vec![Verdict::Clean; 16]);
+        for threads in [4usize, 8] {
+            let (run, tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), threads, 4000, 1, None);
+            assert_eq!(run.verdicts, ref_run.verdicts, "verdicts differ for threads={threads}");
+            assert_eq!(run.typed.len(), ref_run.typed.len());
+            for (a, b) in ref_run.typed.iter().zip(&run.typed) {
+                assert_eq!(a.def, b.def);
+                assert_eq!(a.ty, b.ty);
+                assert_eq!(a.callee, b.callee);
+                assert_eq!(a.adj, b.adj);
+            }
+            assert_eq!(tcx.n_ents(), ref_tcx.n_ents());
+            assert_eq!(tcx.pool_len(), ref_tcx.pool_len());
+            for id in 0..ref_tcx.n_ents() as u32 {
+                assert_eq!(tcx.ent(id), ref_tcx.ent(id));
+            }
+        }
+        join_bg_drops();
+    }
 }

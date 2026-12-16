@@ -1,0 +1,13 @@
+[package]
+name = "c74_rustc_hash_twox"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rustc-hash = "=2.1.4"
+twox-hash = { version = "=2.1.5", default-features = false, features = ["std", "xxhash32", "xxhash64", "xxhash3_64", "xxhash3_128"] }
+foldhash = "=0.2.0"
+
+# Not a member of the Concorde workspace.
+[workspace]

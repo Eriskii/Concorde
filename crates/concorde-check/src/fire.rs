@@ -217,9 +217,19 @@ impl Chk<'_> {
             }
             args.clear();
             let n = self.s.tcx.list(pr.a).len();
+            let mut any_proj = false;
             for j in 0..n {
                 let x = self.s.tcx.list(pr.a)[j];
-                args.push(self.s.tcx.subst(x, &ia));
+                let s = self.s.tcx.subst(x, &ia);
+                if self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0 {
+                    any_proj = true;
+                }
+                args.push(s);
+            }
+            if any_proj {
+                for a in &mut args {
+                    *a = self.norm_aliases(bi, *a);
+                }
             }
             let open = args.iter().any(|&x| {
                 let r = self.resolve(x);

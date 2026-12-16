@@ -182,7 +182,7 @@ impl FileCx<'_> {
             }
             if let Some(c) = attrs::content(t, lo, hi) {
                 let _ = attrs::effective(t, self.set, c, &mut |e| {
-                    if e.lo + 1 == e.hi && (e.name(t) == b"test" || e.name(t) == b"bench") {
+                    if e.is_test_or_bench(t) {
                         is_test = true;
                     }
                 });

@@ -18,16 +18,85 @@ pub(super) struct MacroDecl {
 }
 
 impl Expander {
-    /// Whether the attribute at `ATTR` node `i` is a bare outer `#[test]` / `#[bench]` on a fn of a crate without
-    /// `cfg(test)`.
+    /// Peels balanced invisible parentheses (`F_INVIS`) wrapping token range `lo..hi` (as `macro_rules!` `$x:expr`
+    /// transcription produces).
+    pub(super) fn strip_invis_parens(&self, mut lo: usize, mut hi: usize) -> (usize, usize) {
+        let t = &self.toks;
+        while hi > lo + 1
+            && t.kind[lo] == kind::OPEN_PAREN
+            && t.flags[lo] & F_INVIS != 0
+            && group_end(&t.view(), lo, hi) == hi - 1
+        {
+            lo += 1;
+            hi -= 1;
+        }
+        (lo, hi)
+    }
+
+    /// Final identifier symbol of a bare attribute (`test`, `bench`, `test_case`) or a Rust prelude-qualified path
+    /// `(::)?(core|std)::prelude::(v1|rust_2015|rust_2018|rust_2021|rust_2024)::<name>`.
+    pub(super) fn prelude_attr_sym(&self, lo: usize, hi: usize) -> Option<u32> {
+        let t = &self.toks;
+        if hi == lo + 1 {
+            return (t.kind[lo] == kind::IDENT).then(|| t.aux[lo]);
+        }
+        let is_sep = |k: usize| {
+            k + 1 < hi
+                && t.kind[k] == kind::PUNCT
+                && t.aux[k] == b':' as u32
+                && t.kind[k + 1] == kind::PUNCT
+                && t.aux[k + 1] == b':' as u32
+        };
+        let mut i = lo;
+        if is_sep(i) {
+            i += 2;
+        }
+        if i + 10 != hi
+            || t.kind[i] != kind::IDENT
+            || !is_sep(i + 1)
+            || t.kind[i + 3] != kind::IDENT
+            || !is_sep(i + 4)
+            || t.kind[i + 6] != kind::IDENT
+            || !is_sep(i + 7)
+            || t.kind[i + 9] != kind::IDENT
+        {
+            return None;
+        }
+        let ok = matches!(self.syms.text(&self.src, t.aux[i]), b"core" | b"std")
+            && self.syms.text(&self.src, t.aux[i + 3]) == b"prelude"
+            && matches!(
+                self.syms.text(&self.src, t.aux[i + 6]),
+                b"v1" | b"rust_2015" | b"rust_2018" | b"rust_2021" | b"rust_2024"
+            );
+        ok.then(|| t.aux[i + 9])
+    }
+
+    /// Whether the attribute at `ATTR` node `i` is an outer `#[test]` / `#[bench]` (bare, prelude-qualified, or via
+    /// `#[cfg_attr]`) on a fn of a crate without `cfg(test)`.
     pub(super) fn test_attr_strips(&self, i: usize) -> bool {
         let a = &self.arena;
         let item = a.parent[i];
         if a.flags(i) & 1 != 0 || item == NONE || a.kind(item as usize) != k::FN {
             return false;
         }
+        let cr = self.crate_of(i as u32) as usize;
+        if self.crates[cr].cfg.has("test") {
+            return false;
+        }
         let (lo, hi) = self.attr_content(i);
-        hi == lo + 1 && !self.crates[self.crate_of(i as u32) as usize].cfg.has("test")
+        let is_tb = |x: usize, y: usize| {
+            self.prelude_attr_sym(x, y).is_some_and(|s| {
+                s == concorde_lex::sym::S_TEST || (self.names.bench != NONE && s == self.names.bench)
+            })
+        };
+        if a.payload[i] == self.names.cfg_attr {
+            let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
+            let mut eff = vec![];
+            self.push_attr(&cx, cr, lo, hi, &mut eff);
+            eff.iter().any(|&(x, y)| is_tb(x, y))
+        } else {
+            is_tb(lo, hi)
+        }
     }
 
     /// The nodes a false `#[cfg]` at `ATTR` node `i` removes: its parent's subtree (an item, a statement, an arm, a
@@ -400,10 +469,34 @@ impl Expander {
         }
     }
 
+    /// Effective `#[path = "..."]` value on `MOD` node `node`, if any (also through `#[cfg_attr]` and
+    /// `F_INVIS`-wrapped macro expressions).
+    fn mod_path_attr(&self, node: usize) -> Option<String> {
+        let t = &self.toks;
+        let mut found = None;
+        for (lo, hi) in self.effective_attrs(node) {
+            if lo + 2 < hi
+                && t.kind[lo] == kind::IDENT
+                && self.syms.text(&self.src, t.aux[lo]) == b"path"
+                && t.kind[lo + 1] == kind::PUNCT
+                && t.aux[lo + 1] == b'=' as u32
+            {
+                let (vlo, vhi) = self.strip_invis_parens(lo + 2, hi);
+                if vhi == vlo + 1 && matches!(t.kind[vlo], kind::LIT_STR | kind::LIT_RAW_STR) {
+                    let raw = self.src.text(t.lo[vlo], t.hi[vlo]);
+                    if let Some(s) = crate::builtins::unquote(raw, t.kind[vlo]) {
+                        found = Some(s);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// The files of the `mod name;` declarations macros wrote since the last call (libc's `prelude!()` declares `mod
-    /// types;`), read, lexed and parsed now and linked like the loaded module files: `dir/name.rs`, else
-    /// `dir/name/mod.rs`, with `dir` the directory of the module the declaration is in (rustc resolves a macro's
-    /// `mod name;` at its expansion site). Returns whether any file was added.
+    /// types;`), read, lexed and parsed now and linked like the loaded module files: `#[path = "..."]` when present,
+    /// else `dir/name.rs`, else `dir/name/mod.rs`, with `dir` the directory of the module the declaration is in (rustc
+    /// resolves a macro's `mod name;` at its expansion site). Returns whether any file was added.
     pub(crate) fn load_macro_mods(&mut self, syn: &mut dyn crate::parse::FragParser) -> Result<bool, String> {
         let mut any = false;
         for node in std::mem::take(&mut self.unlinked) {
@@ -412,11 +505,16 @@ impl Expander {
             {
                 continue;
             }
-            let Some(dir) = self.module_dir(node) else { continue };
+            let path_attr = self.mod_path_attr(node as usize);
+            let Some(dir) = self.module_dir(node, path_attr.is_some()) else { continue };
             let name = self.sym_text(self.arena.payload[node as usize]);
             let name = name.trim_start_matches("r#");
-            let path =
-                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")].into_iter().find(|p| p.is_file());
+            let path = if let Some(p) = &path_attr {
+                let cand = normalize_path(&dir.join(p));
+                cand.is_file().then_some(cand)
+            } else {
+                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")].into_iter().find(|p| p.is_file())
+            };
             let Some(path) = path else {
                 self.diags
                     .push(Diag { node, msg: format!("file not found for module `{name}` (in {})", dir.display()) });
@@ -425,6 +523,16 @@ impl Expander {
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let (lo, hi) = self.add_source(path, bytes)?;
             if lo == hi {
+                let base = self.arena.len() as u32;
+                self.arena.head.push(k::FILE as u32);
+                self.arena.parent.push(node);
+                self.arena.size.push(1);
+                self.arena.tok_lo.push(lo as u32);
+                self.arena.tok_hi.push(lo as u32);
+                self.arena.payload.push(0);
+                self.dead.push(0);
+                self.mod_root.insert(node, base);
+                any = true;
                 continue;
             }
             let edition = self.crates[self.crate_of(node) as usize].edition;
@@ -447,11 +555,12 @@ impl Expander {
         Ok(any)
     }
 
-    /// The directory the `mod name;` files of the module holding `node` are in: the directory of its file for a crate
-    /// root or a `mod.rs`, else that of the file with the file's stem appended, then the inline modules in between.
-    fn module_dir(&self, node: u32) -> Option<std::path::PathBuf> {
+    /// The directory the `mod name;` files of the module holding `node` are in, matching `concorde-load::modpath`:
+    /// a crate root, a `mod.rs`, or a file loaded via `#[path]` owns its directory; any other file appends its stem
+    /// (unless `#[path]` overrides it), and enclosing inline modules push their name or apply their own `#[path]`.
+    fn module_dir(&self, node: u32, has_own_path: bool) -> Option<std::path::PathBuf> {
         let a = &self.arena;
-        let mut inline = vec![];
+        let mut inline: Vec<(String, Option<String>)> = vec![];
         let mut n = a.parent[node as usize];
         // Bounded by the arena size (parent links form a forest).
         for _ in 0..a.len() {
@@ -465,19 +574,52 @@ impl Expander {
                 let path = &self.files[f].path;
                 let mut dir = path.parent()?.to_path_buf();
                 let stem = path.file_stem()?.to_string_lossy().to_string();
-                if !self.root_crate.contains_key(&n) && stem != "mod" {
-                    dir.push(stem);
+                let owns_dir = self.root_crate.contains_key(&n)
+                    || stem == "mod"
+                    || (p != NONE && self.mod_path_attr(p as usize).is_some());
+                let mut relative = (!owns_dir).then_some(stem);
+                for (m, mpath) in inline.iter().rev() {
+                    if let Some(mp) = mpath {
+                        dir = normalize_path(&dir.join(mp));
+                        relative = None;
+                    } else {
+                        if let Some(r) = relative.take() {
+                            dir.push(r);
+                        }
+                        dir.push(m);
+                    }
                 }
-                for m in inline.iter().rev() {
-                    dir.push(m);
+                if !has_own_path
+                    && let Some(r) = relative
+                {
+                    dir.push(r);
                 }
                 return Some(dir);
             }
             if a.kind(n as usize) == k::MOD && a.children(n as usize).any(|c| a.kind(c) == k::ITEM_LIST) {
-                inline.push(self.sym_text(a.payload[n as usize]).trim_start_matches("r#").to_string());
+                inline.push((
+                    self.sym_text(a.payload[n as usize]).trim_start_matches("r#").to_string(),
+                    self.mod_path_attr(n as usize),
+                ));
             }
             n = a.parent[n as usize];
         }
         None
     }
+}
+
+fn normalize_path(p: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }

@@ -145,10 +145,11 @@ impl Expander {
     }
 
     /// The test items of crate `krate` (`#[test]`, `#[bench]`, `#[test_case]` on the items of its modules, live, also
-    /// through a `cfg_attr` that holds) in document order.
+    /// through prelude paths like `#[core::prelude::v1::test]` or a `cfg_attr` that holds) in document order.
     fn test_items(&mut self, krate: u16) -> Vec<Case> {
         let find = |ex: &mut Expander, s: &str| ex.syms.find(&ex.src, s.as_bytes()).unwrap_or(NONE);
         let (bench, test_case) = (find(self, "bench"), find(self, "test_case"));
+        let (core_s, std_s) = (find(self, "core"), find(self, "std"));
         let a = &self.arena;
         let mut cases = vec![];
         let mut last = NONE;
@@ -157,7 +158,11 @@ impl Expander {
             if a.kind(i) != k::ATTR || self.dead[i] != 0 || a.flags(i) & 1 != 0 {
                 continue;
             }
-            if !(p == sym::S_TEST || p == self.names.cfg_attr || (p != NONE && (p == bench || p == test_case))) {
+            if !(p == sym::S_TEST
+                || p == self.names.cfg_attr
+                || p == b':' as u32
+                || (p != NONE && (p == bench || p == test_case || p == core_s || p == std_s)))
+            {
                 continue;
             }
             let item = a.parent[i];
@@ -166,17 +171,20 @@ impl Expander {
             }
             last = item;
             let ik = a.kind(item as usize);
-            if !matches!(ik, k::FN | k::CONST | k::STATIC) || self.crate_of(item) != krate {
+            if !matches!(ik, k::FN | k::CONST | k::STATIC)
+                || self.exp_of.get(&item).is_some_and(|&e| self.expansions[e as usize].macro_id != NONE)
+                || self.crate_of(item) != krate
+            {
                 continue;
             }
-            // The bare attribute (`#[test]`), not a path that starts with the name (`#[test::x]`).
-            let attrs = self.item_attrs(item as usize);
-            let bare = |s: u32| attrs.iter().any(|&(n, lo, hi)| n == s && hi == lo + 1);
-            let kind = if ik == k::FN && bare(sym::S_TEST) {
+            // Bare (`#[test]`) or prelude-qualified (`#[::core::prelude::v1::test]`), not `#[test::x]`.
+            let eff = self.effective_attrs(item as usize);
+            let has = |s: u32| eff.iter().any(|&(lo, hi)| self.prelude_attr_sym(lo, hi) == Some(s));
+            let kind = if ik == k::FN && has(sym::S_TEST) {
                 Kind::Test
-            } else if ik == k::FN && bench != NONE && bare(bench) {
+            } else if ik == k::FN && bench != NONE && has(bench) {
                 Kind::Bench
-            } else if test_case != NONE && bare(test_case) {
+            } else if test_case != NONE && has(test_case) {
                 Kind::Case
             } else {
                 continue;
@@ -206,6 +214,7 @@ impl Expander {
     pub(crate) fn module_of(&self, item: u32) -> Option<Vec<u32>> {
         let a = &self.arena;
         let mut mods = vec![];
+        let mut prev = item;
         let mut n = a.parent[item as usize];
         // Bounded by the arena size (parent links form a forest).
         for _ in 0..a.len() {
@@ -216,11 +225,18 @@ impl Expander {
             if self.dead[n as usize] != 0 {
                 return None;
             }
+            // An expansion host (macro call, replaced attribute-macro item, or derive item) is transparent.
+            if self.exp_of.get(&n).is_some_and(|&e| self.expansions[e as usize].root == prev) {
+                prev = n;
+                n = a.parent[n as usize];
+                continue;
+            }
             match a.kind(n as usize) {
                 k::MOD => mods.push(a.payload[n as usize]),
                 k::FILE | k::ITEM_LIST | k::MACRO_CALL => {}
                 _ => return None,
             }
+            prev = n;
             n = a.parent[n as usize];
         }
         None
@@ -325,18 +341,14 @@ impl Expander {
             ));
             entries.push(format!("&crate::__concorde_test_{i}"));
         }
-        let runner = match self.crate_attr(root, "test_runner").and_then(|a| self.attr_path(a)) {
+        let runner = match self.crate_attr(root, krate, "test_runner").and_then(|(lo, hi)| self.attr_path(lo, hi)) {
             Some(p) => p,
             None if abort => format!("{t}::test_main_static_abort"),
             None => format!("{t}::test_main_static"),
         };
         let main = self
-            .crate_attr(root, "reexport_test_harness_main")
-            .and_then(|a| {
-                let (lo, hi) = self.attr_content(a);
-                self.attr_value(lo, hi)
-            })
-            .map(|lit| lit.trim_matches('"').to_string())
+            .crate_attr(root, krate, "reexport_test_harness_main")
+            .and_then(|(lo, hi)| self.attr_str_unquoted(lo, hi))
             .unwrap_or_else(|| "__concorde_test_main".into());
         out.push_str(&format!("#[rustc_main] pub fn {main}() {{ {runner}(&[{}]); }}\n", entries.join(", ")));
         out
@@ -383,36 +395,78 @@ impl Expander {
         (self.display_path(&self.files[f].path), line, col, line, col + len)
     }
 
-    /// The first live inner attribute of the crate root named `name`.
-    fn crate_attr(&mut self, root: u32, name: &str) -> Option<usize> {
+    /// The content range `(lo, hi)` of the first live inner attribute of the crate root named `name` (also through
+    /// `#![cfg_attr(..., ...)]`).
+    fn crate_attr(&mut self, root: u32, krate: u16, name: &str) -> Option<(usize, usize)> {
         let s = self.syms.find(&self.src, name.as_bytes())?;
         let a = &self.arena;
-        a.children(root as usize).find(|&c| a.kind(c) == k::ATTR && a.payload[c] == s && self.dead[c] == 0)
+        let cx = crate::cfg::CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
+        let mut eff = vec![];
+        for c in a.children(root as usize) {
+            if a.kind(c) != k::ATTR || self.dead[c] != 0 {
+                continue;
+            }
+            let p = a.payload[c];
+            if p == s {
+                return Some(self.attr_content(c));
+            }
+            if p == self.names.cfg_attr {
+                let (lo, hi) = self.attr_content(c);
+                eff.clear();
+                self.push_attr(&cx, krate as usize, lo, hi, &mut eff);
+                if let Some(&(x, y)) = eff.iter().find(|&&(x, y)| x < y && self.toks.kind[x] == kind::IDENT && self.toks.aux[x] == s) {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
+    }
+
+    /// The string literal token index of attribute `lo..hi` = `name = "value"` (unwrapping `F_INVIS` parens).
+    fn attr_value_tok(&self, lo: usize, hi: usize) -> Option<usize> {
+        let t = &self.toks;
+        if lo + 2 >= hi || t.kind[lo + 1] != kind::PUNCT || t.aux[lo + 1] != b'=' as u32 {
+            return None;
+        }
+        let (vlo, vhi) = self.strip_invis_parens(lo + 2, hi);
+        (vhi == vlo + 1 && is_str(t.kind[vlo])).then_some(vlo)
     }
 
     /// The string literal of attribute `lo..hi` = `name = "value"`, as written.
     fn attr_value(&self, lo: usize, hi: usize) -> Option<String> {
-        let t = &self.toks;
-        (hi == lo + 3 && t.kind[lo + 1] == kind::PUNCT && t.aux[lo + 1] == b'=' as u32 && is_str(t.kind[lo + 2]))
-            .then(|| self.tok_text(lo + 2))
+        self.attr_value_tok(lo, hi).map(|v| self.tok_text(v))
     }
 
-    /// The string literal of attribute `lo..hi` = `should_panic(expected = "value")`, as written.
+    /// The unquoted string value of attribute `lo..hi` = `name = "value"` (handles both `"..."` and `r#"..."#`).
+    fn attr_str_unquoted(&self, lo: usize, hi: usize) -> Option<String> {
+        let v = self.attr_value_tok(lo, hi)?;
+        let raw = self.src.text(self.toks.lo[v], self.toks.hi[v]);
+        crate::builtins::unquote(raw, self.toks.kind[v])
+    }
+
+    /// The string literal of attribute `lo..hi` = `should_panic(expected = "value"[,])`, as written.
     fn attr_expected(&self, lo: usize, hi: usize) -> Option<String> {
         let t = &self.toks;
-        let ok = hi == lo + 6
-            && t.kind[lo + 1] == kind::OPEN_PAREN
-            && t.kind[lo + 2] == kind::IDENT
-            && self.sym_text(t.aux[lo + 2]) == "expected"
-            && t.kind[lo + 3] == kind::PUNCT
-            && t.aux[lo + 3] == b'=' as u32
-            && is_str(t.kind[lo + 4]);
-        ok.then(|| self.tok_text(lo + 4))
+        if hi < lo + 6
+            || t.kind[lo + 1] != kind::OPEN_PAREN
+            || t.kind[hi - 1] != kind::CLOSE_PAREN
+            || t.kind[lo + 2] != kind::IDENT
+            || self.sym_text(t.aux[lo + 2]) != "expected"
+            || t.kind[lo + 3] != kind::PUNCT
+            || t.aux[lo + 3] != b'=' as u32
+        {
+            return None;
+        }
+        let mut end = hi - 1;
+        if end > lo + 4 && t.kind[end - 1] == kind::PUNCT && t.aux[end - 1] == b',' as u32 {
+            end -= 1;
+        }
+        let (vlo, vhi) = self.strip_invis_parens(lo + 4, end);
+        (vhi == vlo + 1 && is_str(t.kind[vlo])).then(|| self.tok_text(vlo))
     }
 
-    /// The path of `#![name(path)]`, as text.
-    fn attr_path(&self, a: usize) -> Option<String> {
-        let (clo, chi) = self.attr_content(a);
+    /// The path of `name(path)` over content tokens `clo..chi`, as text.
+    fn attr_path(&self, clo: usize, chi: usize) -> Option<String> {
         if chi < clo + 3 || self.toks.kind[clo + 1] != kind::OPEN_PAREN || self.toks.kind[chi - 1] != kind::CLOSE_PAREN
         {
             return None;

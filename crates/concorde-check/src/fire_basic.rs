@@ -685,11 +685,25 @@ impl Chk<'_> {
             }
         }
         // A site that waits for its target (a closure body, a borrowed tuple element) waits only when the source
-        // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), a box.
-        // A pinned pointer coerces as its pointer does (`mem::replace(elems, Box::pin([]))` into a
-        // `Pin<Box<[T]>>`: futures' `JoinAll::poll`).
+        // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), or a `CoerceUnsized`
+        // smart pointer (`Box`, `Arc`, `Rc`, `Pin`, etc.) unless its pointee is already a slice/`str` (which cannot
+        // unsize, upcast, or drop auto traits: `own = make(); &own` with `Box<[u32]>` decides `own` at once).
+        let adt_coerces = fk == tk::ADT && {
+            let def = self.ent(from)[1];
+            if def == self.lang.pin {
+                true
+            } else if def == self.lang.boxed || self.adt_coerces(def) {
+                let first = self.list_ref(self.ent(from)[2]).first().copied();
+                !first.is_some_and(|a| {
+                    let s = self.shallow(a);
+                    matches!(self.kind(s), tk::SLICE | tk::STR)
+                })
+            } else {
+                false
+            }
+        };
         let may_coerce = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
-            || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.ent(from)[1] == self.lang.pin));
+            || adt_coerces;
         // `cm::DECIDED_EARLIER`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
         // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
         // the first half of phase 1, where what phase 1 decides of the expressions before it comes first
@@ -754,8 +768,23 @@ impl Chk<'_> {
         // ..).collect::<Option<Vec<_>>>()..join(" ")` over `v.iter().map(|x| x)` (displaydoc's `display`)
         // knows `joined` only after the inner closure's body met its return type; `&joined` to `&str` made it
         // a `str`.
-        if self.is_infer(sa) && !self.is_infer(sb) && (self.phase == 0 || self.pat_hold) {
-            return Fire::Wait;
+        if self.is_infer(sa) && !self.is_infer(sb) {
+            if self.phase == 0 || self.pat_hold {
+                return Fire::Wait;
+            }
+            // If an assignment or other coercion in this body is still waiting to decide `sa` (`own = make(); &own`
+            // coerced to `&[u32]`), let that coercion bind `sa` first so deref coercion runs instead of unifying `sa`
+            // with `sb`.
+            if self.phase == 1 {
+                let mut k = 0;
+                while let Some(j) = self.body_item(p.body, k) {
+                    k += 1;
+                    let q = self.pend[j];
+                    if j != i && q.alive && q.kind == pk::COERCE && self.shallow(q.b) == sa {
+                        return Fire::Wait;
+                    }
+                }
+            }
         }
         // Both pointees unknown (`&mut e.left` coerced to `attr_target: &mut ?E` before `e` and `e.left` are typed, as
         // in `syn::stmt::parsing::stmt_expr`): wait for the pointees so deref/unsize coercion runs instead of unifying
@@ -1504,6 +1533,12 @@ impl Chk<'_> {
                 let ra1 = self.list_ref(re[2])[1];
                 let ev = self.shallow(ra1);
                 if self.is_infer(ev) {
+                    // Wait in phase 0 for an outer expectation on a closure's `Result<_, ?E>` return type (`let write
+                    // = || { write!(..)?; Ok(()) }; write()` returning `Result<(), EmitterError>`) before defaulting
+                    // `?E` to the operand's error type.
+                    if self.phase == 0 {
+                        return Fire::Wait;
+                    }
                     self.unify(ev, arg1);
                 } else if self.has_vars(arg1) {
                     // Wait through phase 0 before emitting `F: From<?E>`: if an operand's own bounds (e.g.

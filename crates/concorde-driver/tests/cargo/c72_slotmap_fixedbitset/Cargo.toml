@@ -1,0 +1,12 @@
+[package]
+name = "c72_slotmap_fixedbitset"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+slotmap = "=1.1.1"
+fixedbitset = "=0.5.9"
+
+# Not a member of the Concorde workspace.
+[workspace]

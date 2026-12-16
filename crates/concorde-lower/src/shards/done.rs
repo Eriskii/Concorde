@@ -131,6 +131,7 @@ pub(super) fn merged(
     mut claim_order: ClaimOrder,
     bm: ModuleBuf,
     start: &[u32],
+    base_statics: &[u32],
     keep_start: Option<(Prefix, Vec<(Key, u32)>)>,
     t0: Instant,
     t_work: f64,
@@ -211,7 +212,8 @@ pub(super) fn merged(
         for (&def, &f) in prior.iter().flat_map(|p| &p.init_of) {
             init_of.entry(def).or_insert(f);
         }
-        let (reached, statics) = crate::refs::replay(n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
+        let (reached, statics) =
+            crate::refs::replay(n_funcs, start, base_statics, &lowered, &logs, |d| init_of.get(&d).copied());
         (reached, statics, init_of, lowered)
     };
     let (merged, (reached, statics, init_of, lowered)) =
@@ -230,6 +232,11 @@ pub(super) fn merged(
     // it room must have its value there (they all evaluate it the same way). Its initializer stays in the replay above:
     // what the value points at is what the initializer refers to.
     let mut val_of: FxMap<u32, bool> = FxMap::default();
+    if let Some(sv) = &cx.static_vals {
+        for &def in sv.keys() {
+            val_of.insert(def, true);
+        }
+    }
     for r in &rest {
         for &(def, _) in &r.inits {
             let v = r.vals.binary_search(&def).is_ok();

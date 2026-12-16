@@ -690,7 +690,8 @@ impl<'a> Cx<'a> {
     /// The fn or static of the user crate and its libraries exported under the symbol foreign item `def` imports.
     fn exported_def(&mut self, def: u32) -> Option<u32> {
         let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
-        self.exports().get(&sym).copied()
+        let key = sym.strip_prefix('\x01').unwrap_or(&sym);
+        self.exports().get(key).copied()
     }
 
     /// The fns and statics of the user crate and its libraries exported by symbol (`exported_def`).
@@ -707,9 +708,9 @@ impl<'a> Cx<'a> {
                 // (The symbol as the mangler gives it: `#[no_mangle]`, `#[export_name]`, also inside `#[unsafe(..)]`.)
                 if (self.item_attr(d, "no_mangle") || self.item_attr(d, "export_name") || self.item_attr(d, "unsafe"))
                     && let Some(s) = self.fixed_symbol(d)
-                    && let Some(s) = s.strip_prefix('_')
                 {
-                    m.insert(s.to_string(), d);
+                    let key = s.strip_prefix('_').unwrap_or(&s);
+                    m.insert(key.to_string(), d);
                 }
             }
             self.exported = Some(m);
@@ -722,10 +723,9 @@ impl<'a> Cx<'a> {
     pub(crate) fn init_exports(&mut self, cands: &[u32]) {
         let mut m = FxMap::default();
         for &d in cands {
-            if let Some(s) = self.fixed_symbol(d)
-                && let Some(s) = s.strip_prefix('_')
-            {
-                m.insert(s.to_string(), d);
+            if let Some(s) = self.fixed_symbol(d) {
+                let key = s.strip_prefix('_').unwrap_or(&s);
+                m.insert(key.to_string(), d);
             }
         }
         self.exported = Some(m);
@@ -781,19 +781,12 @@ impl<'a> Cx<'a> {
     /// The string of the attribute `#[name = ".."]` of the item `def` (a `cfg_attr` whose predicate holds counts), also
     /// inside `#[unsafe(..)]`.
     pub fn attr_str(&self, def: u32, name: &str) -> Option<String> {
-        let c = self.item_attr_node(def, name).or_else(|| {
-            self.item_attr_nodes(def, "unsafe").find(|&c| self.attr_text(c).split_whitespace().any(|w| w == name))
-        })?;
-        let text = self.attr_text(c);
-        // `link_name = concat!("llvm..nxv", 2, "i1")` (core_arch's SVE predicate conversions, made by a macro).
-        if let Some(i) = text.find("concat") {
-            let inner = text[i + 6..].trim_start().strip_prefix('!')?.trim_start().strip_prefix('(')?;
-            let inner = &inner[..inner.find(')')?];
-            return Some(inner.split(',').map(|p| p.trim().trim_matches('"')).collect());
+        if let Some(c) = self.item_attr_node(def, name)
+            && let Some(v) = parse_attr_str(&self.attr_text(c), name)
+        {
+            return Some(v);
         }
-        let q0 = text.find('"')?;
-        let q1 = q0 + 1 + text[q0 + 1..].find('"')?;
-        Some(text[q0 + 1..q1].to_string())
+        self.item_attr_nodes(def, "unsafe").find_map(|c| parse_attr_str(&self.attr_text(c), name))
     }
 
     /// The argument positions of `#[rustc_legacy_const_generics(i, ..)]` on the fn `def` (core_arch's intrinsics
@@ -988,6 +981,294 @@ impl<'a> Cx<'a> {
     }
 }
 
+/// Formats a Rust `#[export_name]` / `#[link_name]` symbol into its Mach-O symbol name: LLVM's `\x01` prefix
+/// suppresses the Mach-O leading `_` (used by `objc2` and `std` for literal linker symbols).
+pub(crate) fn macho_symbol(sym: &str) -> String {
+    match sym.strip_prefix('\x01') {
+        Some(raw) => raw.to_string(),
+        None => format!("_{sym}"),
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn parse_escaped_char(bytes: &[u8], i: &mut usize) -> Option<char> {
+    let b = *bytes.get(*i)?;
+    *i += 1;
+    Some(match b {
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'0' => '\0',
+        b'\\' => '\\',
+        b'"' => '"',
+        b'\'' => '\'',
+        b'x' => {
+            let hex = std::str::from_utf8(bytes.get(*i..*i + 2)?).ok()?;
+            *i += 2;
+            u8::from_str_radix(hex, 16).ok()? as char
+        }
+        b'u' => {
+            if *bytes.get(*i)? != b'{' {
+                return None;
+            }
+            *i += 1;
+            let start = *i;
+            while *i < bytes.len() && bytes[*i] != b'}' {
+                *i += 1;
+            }
+            let hex = std::str::from_utf8(bytes.get(start..*i)?).ok()?;
+            if *bytes.get(*i)? != b'}' {
+                return None;
+            }
+            *i += 1;
+            let clean: String = hex.chars().filter(|&c| c != '_').collect();
+            char::from_u32(u32::from_str_radix(&clean, 16).ok()?)?
+        }
+        other => other as char,
+    })
+}
+
+fn parse_rust_str(text: &str, i: &mut usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let b = *bytes.get(*i)?;
+    if b == b'"' {
+        *i += 1;
+        let mut out = String::new();
+        while *i < bytes.len() {
+            match bytes[*i] {
+                b'"' => {
+                    *i += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    *i += 1;
+                    out.push(parse_escaped_char(bytes, i)?);
+                }
+                _ => {
+                    let ch = text[*i..].chars().next()?;
+                    *i += ch.len_utf8();
+                    out.push(ch);
+                }
+            }
+        }
+        return None;
+    }
+    if b == b'r' {
+        let mut j = *i + 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'"' {
+            j += 1;
+            let start = j;
+            while j < bytes.len() {
+                if bytes[j] == b'"' && bytes[j + 1..].starts_with(&vec![b'#'; hashes]) {
+                    let s = text[start..j].to_string();
+                    *i = j + 1 + hashes;
+                    return Some(s);
+                }
+                j += 1;
+            }
+        }
+    }
+    None
+}
+
+fn parse_rust_char(text: &str, i: &mut usize) -> Option<char> {
+    let bytes = text.as_bytes();
+    if bytes.get(*i) != Some(&b'\'') {
+        return None;
+    }
+    *i += 1;
+    let ch = if bytes.get(*i) == Some(&b'\\') {
+        *i += 1;
+        parse_escaped_char(bytes, i)?
+    } else {
+        let c = text[*i..].chars().next()?;
+        *i += c.len_utf8();
+        c
+    };
+    if bytes.get(*i) == Some(&b'\'') {
+        *i += 1;
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+/// Whether attribute token text `text` carries bare flag `name` (outside string literals and not as `name = ...`).
+pub(crate) fn parse_attr_flag(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || (bytes[i] == b'r' && bytes.get(i + 1).is_some_and(|&c| c == b'"' || c == b'#')) {
+            if parse_rust_str(text, &mut i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if parse_rust_char(text, &mut i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if &text[start..i] == name {
+                let mut j = i;
+                skip_ws(bytes, &mut j);
+                if bytes.get(j) != Some(&b'=') {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts the string value of `name = <str | concat!(...)>` from tokenized outer attribute text `text` (handles
+/// multi-item `#[unsafe(a = "..", b = "..")]`, raw strings, escapes, and `concat!(...)` including commas inside
+/// string literals).
+pub(crate) fn parse_attr_str(text: &str, name: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || (bytes[i] == b'r' && bytes.get(i + 1).is_some_and(|&c| c == b'"' || c == b'#')) {
+            if parse_rust_str(text, &mut i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if parse_rust_char(text, &mut i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if &text[start..i] == name {
+                skip_ws(bytes, &mut i);
+                if bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                    skip_ws(bytes, &mut i);
+                    return parse_attr_value_expr(text, &mut i);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_attr_value_expr(text: &str, i: &mut usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    skip_ws(bytes, i);
+    if let Some(s) = parse_rust_str(text, i) {
+        return Some(s);
+    }
+    // Optional path before `concat!` (e.g. `core::concat!(...)`, `$crate::__macro_helpers::concat!(...)`).
+    let mut j = *i;
+    loop {
+        skip_ws(bytes, &mut j);
+        if bytes.get(j) == Some(&b'$') {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && is_ident_byte(bytes[j]) {
+            j += 1;
+        }
+        let seg = &text[start..j];
+        if seg.is_empty() {
+            return None;
+        }
+        skip_ws(bytes, &mut j);
+        if bytes.get(j..j + 2) == Some(b"::") {
+            j += 2;
+            continue;
+        }
+        if seg != "concat" || bytes.get(j) != Some(&b'!') {
+            return None;
+        }
+        j += 1;
+        break;
+    }
+    skip_ws(bytes, &mut j);
+    let close = match *bytes.get(j)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    j += 1;
+    let mut out = String::new();
+    loop {
+        skip_ws(bytes, &mut j);
+        if j >= bytes.len() {
+            return None;
+        }
+        if bytes[j] == close {
+            *i = j + 1;
+            return Some(out);
+        }
+        if bytes[j] == b',' {
+            j += 1;
+            continue;
+        }
+        if let Some(s) = parse_rust_str(text, &mut j) {
+            out.push_str(&s);
+        } else if let Some(ch) = parse_rust_char(text, &mut j) {
+            out.push(ch);
+        } else {
+            let start = j;
+            while j < bytes.len() && !matches!(bytes[j], b',' | b')' | b']' | b'}') && !bytes[j].is_ascii_whitespace()
+            {
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+            let tok = &text[start..j];
+            // Strip Rust integer literal suffixes (`2usize` -> `2`).
+            let cleaned = if tok.as_bytes()[0].is_ascii_digit() {
+                tok.find(|c: char| matches!(c, 'i' | 'u')).map_or(tok, |k| &tok[..k]).replace('_', "")
+            } else {
+                tok.to_string()
+            };
+            out.push_str(&cleaned);
+        }
+    }
+}
+
 /// Pure helper mirroring `Cx::canonicalize_poly_ptr_args` for unit testing on a standalone `Tcx`.
 #[cfg(test)]
 fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, is_sized_adt: impl Fn(u32) -> bool) -> u32 {
@@ -1016,10 +1297,48 @@ fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, i
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize_poly_ptr_arg_in;
+    use super::{canonicalize_poly_ptr_arg_in, macho_symbol, parse_attr_flag, parse_attr_str};
     use concorde_ty::consts::{CONST_TAG, tk, ty};
     use concorde_ty::interner::TyView;
     use concorde_ty::solve_cpu::Tcx;
+
+    #[test]
+    fn parse_attr_str_handles_unsafe_multi_item_concat_raw_and_escapes() {
+        assert_eq!(
+            parse_attr_str("# [ unsafe ( link_section = \"__DATA,__mod_init_func\" ) ] ", "link_section").as_deref(),
+            Some("__DATA,__mod_init_func"),
+        );
+        // Multi-item `#[unsafe(...)]`: must read the value of the named key, not the first string literal.
+        let multi = "# [ unsafe ( export_name = \"foo\" , link_section = \"__DATA,__mod_init_func\" ) ] ";
+        assert_eq!(parse_attr_str(multi, "export_name").as_deref(), Some("foo"));
+        assert_eq!(parse_attr_str(multi, "link_section").as_deref(), Some("__DATA,__mod_init_func"));
+        assert!(!parse_attr_flag(multi, "no_mangle"));
+        // Commas inside string literals of `concat!(...)` must not split the argument.
+        assert_eq!(
+            parse_attr_str("# [ unsafe ( link_section = concat ! ( \"__DATA,\" , \"__mod_init_func\" ) ) ] ", "link_section")
+                .as_deref(),
+            Some("__DATA,__mod_init_func"),
+        );
+        // `core_arch` SVE `link_name = concat!("llvm..nxv", 2, "i1")`.
+        assert_eq!(
+            parse_attr_str("# [ link_name = concat ! ( \"llvm..nxv\" , 2 , \"i1\" ) ] ", "link_name").as_deref(),
+            Some("llvm..nxv2i1"),
+        );
+        // `objc2` path-qualified `concat!` with `\x01` escape.
+        let objc = "# [ export_name = $crate :: __macro_helpers :: concat ! ( \"\\x01L_OBJC_IMAGE_INFO_\" , \"deadbeef\" ) ] ";
+        let parsed = parse_attr_str(objc, "export_name").expect("objc export_name");
+        assert_eq!(parsed, "\x01L_OBJC_IMAGE_INFO_deadbeef");
+        assert_eq!(macho_symbol(&parsed), "L_OBJC_IMAGE_INFO_deadbeef");
+        assert_eq!(macho_symbol("regular_sym"), "_regular_sym");
+        // Raw strings and `no_mangle` flag must not false-match inside string values.
+        assert_eq!(
+            parse_attr_str("# [ unsafe ( link_section = r#\"__DATA,__objc_selrefs,literal_pointers\"# ) ] ", "link_section")
+                .as_deref(),
+            Some("__DATA,__objc_selrefs,literal_pointers"),
+        );
+        assert!(!parse_attr_flag("# [ unsafe ( link_section = \"no_mangle\" ) ] ", "no_mangle"));
+        assert!(parse_attr_flag("# [ unsafe ( no_mangle , link_section = \"__DATA,__data\" ) ] ", "no_mangle"));
+    }
 
     #[test]
     fn poly_ptr_canonicalize_collapses_sized_thin_ptrs_and_preserves_fat_ptrs() {

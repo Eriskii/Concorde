@@ -1,0 +1,11 @@
+[package]
+name = "c95_const_oid_der_pem"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+der = { version = "=0.8.3", features = ["alloc", "oid"] }
+pem-rfc7468 = { version = "=1.0.0", features = ["alloc"] }
+const-oid = "=0.10.3"
+
+[workspace]

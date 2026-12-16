@@ -348,7 +348,12 @@ impl Expander {
                     let p = a.payload[i];
                     if p == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
                         kills.push((i as u32, (i + a.size[i] as usize) as u32));
-                    } else if (p == concorde_lex::sym::S_TEST || p == self.names.bench) && self.test_attr_strips(i) {
+                    } else if (p == concorde_lex::sym::S_TEST
+                        || (self.names.bench != NONE && p == self.names.bench)
+                        || p == self.names.cfg_attr
+                        || matches!(a.tok_hi[i].saturating_sub(a.tok_lo[i]), 13 | 15))
+                        && self.test_attr_strips(i)
+                    {
                         // Outside `cfg(test)`, `#[test]` and `#[bench]` remove their fn (rustc's `expand_test_or_bench`
                         // returns nothing unless the crate is built with `--test`): num-bigint's `#[test] fn
                         // test_u32_u128` calls a fn that only `cfg(test)` declares.

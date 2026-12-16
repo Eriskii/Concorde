@@ -22,15 +22,45 @@ pub(crate) fn lit_f32_bits(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::T
     b.map_or((f as f32).to_bits() as u64, |b| b as u64)
 }
 
+/// The bits of an `f64` float literal (node `n`, fallback `f`): parses the literal text directly so integer-form float
+/// literals exceeding `u64::MAX` (e.g. `366577337071337140000000000000000f64`) do not saturate through `u64`.
+pub(crate) fn lit_f64_bits(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::TypedBody, n: u32, f: f64) -> u64 {
+    lit_text_of(cx, tb, n).and_then(|s| f64_text_bits(&s)).unwrap_or_else(|| f.to_bits())
+}
+
+/// Parses a Rust integer literal token (decimal, `0x`, `0o`, `0b`, with optional `_` separators and type suffix) into
+/// its unsigned 128-bit magnitude.
+pub(crate) fn parse_int_lit128(raw: &str) -> Option<u128> {
+    let text = raw.replace('_', "");
+    let (digits, radix) = match text.get(..2) {
+        Some("0x" | "0X") => (&text[2..], 16),
+        Some("0o" | "0O") => (&text[2..], 8),
+        Some("0b" | "0B") => (&text[2..], 2),
+        _ => (&text[..], 10),
+    };
+    let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+    u128::from_str_radix(&digits[..end], radix).ok()
+}
+
 /// The bits of the `f32` a decimal literal's text names, rounded once (std's parser rounds correctly, as
 /// `quad::float_bits` does, at a fraction of its cost: that one works on big integers).
-fn f32_text_bits(text: &str) -> Option<u128> {
+pub(crate) fn f32_text_bits(text: &str) -> Option<u128> {
     let t: String = text.chars().filter(|&c| c != '_').collect();
     let t = t.strip_suffix("f32").unwrap_or(&t);
     if !t.bytes().next()?.is_ascii_digit() {
         return None;
     }
     t.parse::<f32>().ok().map(|x| x.to_bits() as u128)
+}
+
+/// The bits of the `f64` a decimal literal's text names (including integer-form literals like `366577...000f64`).
+pub(crate) fn f64_text_bits(text: &str) -> Option<u64> {
+    let t: String = text.chars().filter(|&c| c != '_').collect();
+    let t = t.strip_suffix("f64").unwrap_or(&t);
+    if !t.bytes().next()?.is_ascii_digit() {
+        return None;
+    }
+    t.parse::<f64>().ok().map(f64::to_bits)
 }
 
 impl Fx<'_, '_, '_> {
@@ -300,17 +330,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn lit128(&self, n: u32) -> Option<u128> {
-        let ex = self.cx.prov.ex;
-        let tok = *self.tb.body.tok.get(n as usize)? as usize;
-        let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).replace('_', "");
-        let (digits, radix) = match text.get(..2) {
-            Some("0x") => (&text[2..], 16),
-            Some("0o") => (&text[2..], 8),
-            Some("0b") => (&text[2..], 2),
-            _ => (&text[..], 10),
-        };
-        let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
-        u128::from_str_radix(&digits[..end], radix).ok()
+        parse_int_lit128(&self.lit_text(n)?)
     }
 
     pub fn lit(&mut self, n: u32) -> R<V> {
@@ -321,21 +341,32 @@ impl Fx<'_, '_, '_> {
         match class {
             lit::INT | lit::CHAR | lit::BYTE | lit::BOOL => {
                 let ty = tl.sc.ok_or("integer literal of a non-scalar type")?;
-                // An integer literal of a float type (`1f16`, `3f128`): the float of that value.
+                // An integer-form literal of a float type (`1f16`, `3f128`, `366577337071337140000000000000000f64`):
+                // parse from the source text so >`u64::MAX` values never saturate and `f16`/`f32`/`f128` round once.
                 if class == lit::INT && self.is_f16(t) {
-                    return Ok(V::Sc(self.konst(TY_I16, crate::half::f16_bits(val as f64) as u64), TY_I16));
+                    let b = self.lit_text(n).and_then(|s| crate::quad::float_bits(&s, 10, 5));
+                    let b = b.map_or(crate::half::f16_bits(val as f64) as u64, |b| b as u64);
+                    return Ok(V::Sc(self.konst_for(n, TY_I16, b), TY_I16));
                 }
                 if class == lit::INT && self.is_f128(t) {
-                    let v = self.lit128(n).unwrap_or(val as u128);
-                    let b = crate::quad::float_bits(&v.to_string(), 112, 15).ok_or("f128 literal")?;
+                    let b = self
+                        .lit_text(n)
+                        .and_then(|s| crate::quad::float_bits(&s, 112, 15))
+                        .or_else(|| {
+                            let v = self.lit128(n).unwrap_or(val as u128);
+                            crate::quad::float_bits(&v.to_string(), 112, 15)
+                        })
+                        .ok_or("f128 literal")?;
                     return Ok(V::Sc(self.konst128(b), TY_I128));
                 }
                 if ty == TY_F32 || ty == TY_F64 {
                     let f = val as f64;
-                    return Ok(V::Sc(
-                        self.konst_for(n, ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }),
-                        ty,
-                    ));
+                    let bits = if ty == TY_F32 {
+                        lit_f32_bits(self.cx, &self.tb, n, f)
+                    } else {
+                        lit_f64_bits(self.cx, &self.tb, n, f)
+                    };
+                    return Ok(V::Sc(self.konst_for(n, ty, bits), ty));
                 }
                 if ty == TY_I128 && class == lit::INT {
                     // The flat body keeps 64 bits of a literal: read a 128-bit one again from its token.
@@ -425,5 +456,14 @@ mod tests {
         for t in &texts {
             assert_eq!(super::f32_text_bits(t), crate::quad::float_bits(t, 23, 8), "{t}");
         }
+    }
+
+    #[test]
+    fn large_integer_form_float_literals_parse_without_u64_saturation() {
+        let big64 = "366577337071337140000000000000000f64";
+        assert_eq!(super::f64_text_bits(big64), Some(366577337071337140000000000000000f64.to_bits()));
+        let big32 = "366577337071337140000000000000000f32";
+        assert_eq!(super::f32_text_bits(big32), Some(366577337071337140000000000000000f32.to_bits() as u128));
+        assert_eq!(super::f64_text_bits("1_000_000_000_000_000_000_000f64"), Some(1e21_f64.to_bits()));
     }
 }

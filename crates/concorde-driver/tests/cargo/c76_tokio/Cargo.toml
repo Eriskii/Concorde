@@ -1,0 +1,11 @@
+[package]
+name = "c76_tokio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["rt", "sync", "time", "macros"] }
+
+# Not a member of the Concorde workspace.
+[workspace]

@@ -1,0 +1,11 @@
+[package]
+name = "c71_logos"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+logos = "=0.16.1"
+
+# Not a member of the Concorde workspace.
+[workspace]

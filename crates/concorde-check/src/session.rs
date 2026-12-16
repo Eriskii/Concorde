@@ -144,15 +144,20 @@ impl<'w> Session<'w> {
     /// `fill`, with the results moved into their `Arc`s on `threads` threads (a serial pass took about 3 ms of the
     /// 4 for std hello's 54k results).
     pub fn fill_on(&mut self, mut typed: Vec<TypedBody>, threads: usize) {
-        let per = typed.len().div_ceil(threads.max(1)).max(1);
-        let arcs: Vec<Arc<TypedBody>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = typed
-                .chunks_mut(per)
-                .map(|c| sc.spawn(move || c.iter_mut().map(|tb| Arc::new(std::mem::take(tb))).collect::<Vec<_>>()))
-                .collect();
-            hs.into_iter().flat_map(|h| h.join().expect("session fill thread")).collect()
-        });
-        drop(typed);
+        let arcs: Vec<Arc<TypedBody>> = if threads <= 1 {
+            typed.into_iter().map(Arc::new).collect()
+        } else {
+            let per = typed.len().div_ceil(threads).max(1);
+            let arcs = std::thread::scope(|sc| {
+                let hs: Vec<_> = typed
+                    .chunks_mut(per)
+                    .map(|c| sc.spawn(move || c.iter_mut().map(|tb| Arc::new(std::mem::take(tb))).collect::<Vec<_>>()))
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().expect("session fill thread")).collect()
+            });
+            drop(typed);
+            arcs
+        };
         let (map, clos) = (Arc::make_mut(&mut self.typed), Arc::make_mut(&mut self.closures));
         map.reserve(arcs.len());
         for tb in arcs {

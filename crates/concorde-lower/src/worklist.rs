@@ -297,6 +297,7 @@ pub fn lower_all<'a>(
     let mut cx = Cx {
         user_krate: env.user_krate,
         libs: env.libs,
+        target: env.target,
         user_file: env.user_file,
         panic_abort: env.panic_abort,
         user_ovf: env.overflow_checks,
@@ -392,10 +393,22 @@ pub fn lower_all<'a>(
         (foreign_mods, export_cands, tls_defs, used_cands, user_ph) = scan_range(&cx, 0, n_defs);
     }
     st.link_libs = cx.link_libs_of(&foreign_mods);
-    let main = rustc_main(&cx)
+    cx.init_exports(&export_cands);
+    let (main, is_bare_start) = if let Some(d) = rustc_main(&cx)
         .or_else(|| user_fn(&cx, "main"))
         .or_else(|| imported_main(&cx))
-        .ok_or("no `main` function in the user crate")?;
+    {
+        (d, false)
+    } else if let Some(d) = user_fn(&cx, "_start").or_else(|| {
+        cx.exports()
+            .get("_start")
+            .copied()
+            .filter(|&d| cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate))
+    }) {
+        (d, true)
+    } else {
+        return Err("no `main` function in the user crate".into());
+    };
     // The `#[panic_handler]` of the user crate or one of its libraries, else std's (`std::panicking::panic_handler`,
     // when std is linked).
     let ph = user_ph.or_else(|| {
@@ -405,7 +418,6 @@ pub fn lower_all<'a>(
     });
     // `panic_impl` (the `extern "Rust"` end of `core::panicking::panic_fmt`) is a call of the program's handler.
     cx.panic_handler = ph;
-    cx.init_exports(&export_cands);
     // On a prior lowering of the same world (`prior.rs`): `m` is its module, its functions are this context's.
     let mut taken = crate::prior::take(&mut cx, &mut m, env_prior, env.ctx, opts)?;
     if let Some(p) = ph {
@@ -439,8 +451,8 @@ pub fn lower_all<'a>(
     exported_fns.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (sym, d) in exported_fns {
         let fid = cx.func_id(&mut m, Key::item(d, vec![]));
-        let mach_sym = cx.fixed_symbol(d).map_or_else(|| format!("_{sym}"), String::from);
-        m.add_export(&mach_sym, fid);
+        let obj_sym = cx.fixed_symbol(d).map_or_else(|| cx.obj_symbol(&sym), String::from);
+        m.add_export(&obj_sym, fid);
     }
     drop(tsp);
     let tsp = concorde_cpu::trace::span("lower start: thread locals");
@@ -538,7 +550,8 @@ pub fn lower_all<'a>(
     st.what = what;
     st.user = user;
     drop(span);
-    symbols(&mut cx, &mut m, namer, entry, taken.map(|t| t.names), opts.keep);
+    let entry_sym = if is_bare_start { "_start" } else { "main" };
+    symbols(&mut cx, &mut m, namer, entry, entry_sym, taken.map(|t| t.names), opts.keep);
     st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // What a later lowering of the same world takes: the kept parts, the main context's interner, the counts.
     if let Some(k) = kept.filter(|_| opts.keep) {

@@ -12,7 +12,7 @@ use concorde_cpu::trace;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
 use concorde_gpu::{GpuBuffer, MetalContext};
-use concorde_load::{LibCrate, LoadOptions, Loaded, Loader, UserCrate};
+use concorde_load::{LibCrate, LoadOptions, Loaded, Loader, TargetSpec, UserCrate};
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
 use std::path::PathBuf;
@@ -63,6 +63,8 @@ pub struct Options {
     /// process-wide pool the expander uses).
     pub threads: usize,
     pub max_rounds: usize,
+    /// Target triple / platform spec (`LoadOptions::target`). Defaults to `TargetSpec::HOST`.
+    pub target: TargetSpec,
     /// A program's world shared with its macro host (`run_shared`; docs/ARCHITECTURE.md, "Proc macros").
     pub share: Option<ShareOpts>,
 }
@@ -87,6 +89,7 @@ impl Options {
             defer_body_paths: false,
             threads: 0,
             max_rounds: 200,
+            target: TargetSpec::HOST,
             share: None,
         }
     }
@@ -250,6 +253,7 @@ fn load(opts: &Options) -> Result<Loaded, String> {
     lo.lazy = opts.lazy;
     lo.test = opts.test;
     lo.proc_macro = opts.proc_macro;
+    lo.target = opts.target;
     if opts.threads == 0 {
         Loader::shared().load(lo)
     } else {

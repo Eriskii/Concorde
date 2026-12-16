@@ -26,6 +26,7 @@ pub mod splice;
 pub mod upload;
 pub mod world;
 
+pub use concorde_load::TargetSpec;
 pub use run::{Front, HostBack, Options, ShareOpts, Timings, run, run_shared, run_with};
 pub use world::{World, WorldRest};
 

@@ -901,20 +901,20 @@ impl Fx<'_, '_, '_> {
                 self.b.op(OP_MEMCPY, TY_I8, 0, dst, src, bytes.len() as u32);
             } else {
                 let len = self.konst(TY_I64, bytes.len() as u64);
-                let imp = self.b.m.import("_memcpy");
+                let imp = self.import_c("memcpy");
                 self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, len)], None);
             }
         }
         self.add_const_i64(dst, dst, bytes.len() as u64);
     }
 
-    /// Copies dynamic `len` bytes from `src` into `dst` and advances `dst += len` (inline byte loop `<= 64` B, else `_memcpy`).
+    /// Copies dynamic `len` bytes from `src` into `dst` and advances `dst += len` (inline byte loop `<= 64` B, else `memcpy`).
     fn emit_direct_copy_str(&mut self, dst: Slot, src: Slot, len: Slot) {
         let (loop_init, done_blk) = (self.b.new_block(), self.b.new_block());
         self.b.op(OP_JMP_EQ, TY_I64, 1, done_blk.0, len, 0);
         self.b.op(OP_JMP_ULE, TY_I64, 1, loop_init.0, len, 64);
 
-        let imp = self.b.m.import("_memcpy");
+        let imp = self.import_c("memcpy");
         self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, len)], None);
         self.b.bin(OP_ADD, TY_I64, dst, dst, len);
         self.goto(done_blk);

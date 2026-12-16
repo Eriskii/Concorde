@@ -288,7 +288,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub(crate) fn emit_memset(&mut self, dst: Slot, byte: Slot, len: Slot) {
-        let imp = self.b.m.import("_memset");
+        let imp = self.import_c("memset");
         self.b.op(OP_ARG, TY_PTR, 0, 0, dst, 0);
         self.b.op(OP_ARG, TY_I8, 1, 0, byte, 0);
         self.b.op(OP_ARG, TY_I64, 2, 0, len, 0);

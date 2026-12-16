@@ -119,7 +119,7 @@ pub fn build(
     graph: &Graph,
     pms: &[usize],
 ) -> Result<Option<Vec<PathBuf>>, String> {
-    if cfg.test.is_some() {
+    if cfg.test.is_some() || !cfg.target.is_host() {
         return Ok(None);
     }
     let t = Instant::now();

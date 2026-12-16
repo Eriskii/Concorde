@@ -5,6 +5,7 @@
 
 use crate::libs;
 use crate::pipeline::Cfg;
+use concorde_load::TargetSpec;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -12,26 +13,7 @@ use std::path::{Path, PathBuf};
 const VERSION: &str = "rustc 1.99.1 (58cf8f9c3 2026-10-13)";
 const VERBOSE: &str = "binary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\n\
                        host: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1";
-const HOST: &str = "aarch64-apple-darwin";
-
-/// What `rustc --print cfg` prints for this target besides `debug_assertions`, `panic` and `proc_macro` (rustc
-/// 1.99.1's list: the unstable cfgs of `concorde_load::cfgset::TARGET_CFG` are not shown).
-const PRINT_CFG: &[&str] = &[
-    "target_abi=\"\"", "target_arch=\"aarch64\"", "target_endian=\"little\"", "target_env=\"\"",
-    "target_family=\"unix\"", "target_feature=\"aes\"", "target_feature=\"crc\"", "target_feature=\"dit\"",
-    "target_feature=\"dotprod\"", "target_feature=\"dpb\"", "target_feature=\"dpb2\"", "target_feature=\"fcma\"",
-    "target_feature=\"fhm\"", "target_feature=\"flagm\"", "target_feature=\"fp16\"", "target_feature=\"frintts\"",
-    "target_feature=\"jsconv\"", "target_feature=\"lor\"", "target_feature=\"lse\"", "target_feature=\"neon\"",
-    "target_feature=\"paca\"", "target_feature=\"pacg\"", "target_feature=\"pan\"", "target_feature=\"pmuv3\"",
-    "target_feature=\"ras\"", "target_feature=\"rcpc\"", "target_feature=\"rcpc2\"", "target_feature=\"rdm\"",
-    "target_feature=\"sb\"", "target_feature=\"sha2\"", "target_feature=\"sha3\"", "target_feature=\"ssbs\"",
-    "target_feature=\"vh\"", "target_has_atomic=\"128\"", "target_has_atomic=\"16\"", "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"", "target_has_atomic=\"8\"", "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"", "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"", "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"", "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"macos\"", "target_pointer_width=\"64\"", "target_vendor=\"apple\"", "unix",
-];
+const HOST: &str = TargetSpec::HOST.triple;
 
 /// rustc's options that take a value (as the next argument, after `=` for the long ones, or glued to the short ones).
 const WITH_VALUE: &[&str] = &[
@@ -205,12 +187,13 @@ fn version(verbose: bool) -> String {
     format!("{VERSION}\n{VERBOSE}\nconcorde: v2 {id:016x}\n")
 }
 
-/// The output file of crate type `ty` for crate `name` with `-C extra-filename` `extra`.
-fn file_name(ty: &str, name: &str, extra: &str) -> String {
+/// The output file of crate type `ty` for crate `name` with `-C extra-filename` `extra` on `target`.
+fn file_name(ty: &str, name: &str, extra: &str, target: TargetSpec) -> String {
     match ty {
         "bin" => format!("{name}{extra}"),
         "lib" | "rlib" => format!("lib{name}{extra}.rlib"),
         "staticlib" => format!("lib{name}{extra}.a"),
+        _ if target.is_elf() => format!("lib{name}{extra}.so"),
         _ => format!("lib{name}{extra}.dylib"),
     }
 }
@@ -224,14 +207,21 @@ fn sysroot() -> &'static str {
 fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], extra: &str) -> Result<String, String> {
     Ok(match what {
         "sysroot" => format!("{}\n", sysroot()),
-        "target-libdir" => format!("{}/lib/rustlib/{HOST}/lib\n", sysroot()),
-        "host-tuple" | "target-list" => format!("{HOST}\n"),
+        "target-libdir" => format!("{}/lib/rustlib/{}/lib\n", sysroot(), cfg.target.triple),
+        "host-tuple" => format!("{HOST}\n"),
+        "target-list" => TargetSpec::ALL.iter().map(|t| format!("{}\n", t.triple)).collect(),
         "crate-name" => format!("{name}\n"),
         "split-debuginfo" => "off\npacked\nunpacked\n".into(),
-        "deployment-target" => "MACOSX_DEPLOYMENT_TARGET=11.0\n".into(),
-        "file-names" => types.iter().map(|t| file_name(t, name, extra) + "\n").collect(),
+        "deployment-target" => {
+            if cfg.target.is_darwin() {
+                "MACOSX_DEPLOYMENT_TARGET=11.0\n".into()
+            } else {
+                String::new()
+            }
+        }
+        "file-names" => types.iter().map(|t| file_name(t, name, extra, cfg.target) + "\n").collect(),
         "cfg" => {
-            let mut v: Vec<String> = PRINT_CFG.iter().map(|s| s.to_string()).collect();
+            let mut v: Vec<String> = cfg.target.print_cfg().iter().map(|s| s.to_string()).collect();
             v.push(format!("panic=\"{}\"", if cfg.panic_abort { "abort" } else { "unwind" }));
             if cfg.debug_assertions {
                 v.push("debug_assertions".into());
@@ -267,13 +257,9 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
         print!("{}", version(verbose));
         return Ok(Job::Exit(0));
     }
-    if let Some(t) = crate::long_values(args, "--target").last()
-        && t != HOST
-    {
-        return Err(fail(format!("concorde builds for {HOST} only, not `{t}`")));
-    }
+    let target = crate::parse_target(args).map_err(fail)?;
     // The same settings `concorde build` reads, with rustc's default edition (2015).
-    let mut cfg = crate::cfg_of(args, 2015);
+    let mut cfg = crate::cfg_of(args, 2015, target);
     let input = input(args);
     let codegen = crate::codegen_opts(args);
     let extra = codegen.last("extra-filename").flatten().unwrap_or("").to_string();
@@ -354,8 +340,8 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             // A library: its manifest under each name asked for, nothing compiled.
             let mut written = vec![];
             if wants("link") {
-                // rustc's file of the type: `.rlib`, or `.dylib` for a proc-macro crate (Cargo's `--extern` names it).
-                let p = explicit("link").unwrap_or_else(|| named(file_name(&ty, &name, &extra), ""));
+                // rustc's file of the type: `.rlib`, or `.dylib`/`.so` for a proc-macro/dylib crate.
+                let p = explicit("link").unwrap_or_else(|| named(file_name(&ty, &name, &extra, cfg.target), ""));
                 written.push((p, "link"));
             }
             if wants("metadata") {
@@ -386,7 +372,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             // A program (or a test): the whole graph compiled from source. Without `link` (`cargo check`), the build
             // still runs (that is the check) and its executable is the `.rmeta` name rustc would write.
             let exe = if wants("link") {
-                explicit("link").unwrap_or_else(|| named(file_name("bin", &name, &extra), ""))
+                explicit("link").unwrap_or_else(|| named(file_name("bin", &name, &extra, cfg.target), ""))
             } else {
                 explicit("metadata").unwrap_or_else(|| named(format!("lib{name}{extra}.rmeta"), "rmeta"))
             };
@@ -405,7 +391,7 @@ fn feature_gate(src: &str, name: &str, cfg: &Cfg) -> Result<(), String> {
     }
     let cfgs = cfg.user_cfgs();
     for attr in inner_attrs(src) {
-        if crate::cfgtext::attr_enables_feature(&attr, &cfgs) {
+        if crate::cfgtext::attr_enables_feature(&attr, &cfgs, cfg.target) {
             return Err("E0554: `#![feature]` may not be used on the stable release channel".into());
         }
     }
@@ -562,5 +548,25 @@ mod tests {
         assert!(t.contains("liba.rlib: /x/lib.rs /x/m.rs\n"), "{t}");
         assert!(t.ends_with("/x/lib.rs:\n/x/m.rs:\n"), "{t}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prints_all_targets_and_per_target_cfg() {
+        let host = Cfg::default();
+        let list = print("target-list", &[], &host, "x", &["bin".into()], "").unwrap();
+        for t in TargetSpec::ALL {
+            assert!(list.lines().any(|l| l == t.triple), "missing {} in target-list", t.triple);
+        }
+        let linux_args = v(&["--target", "aarch64-unknown-linux-gnu"]);
+        let linux_cfg = crate::cfg_of(&linux_args, 2021, TargetSpec::AARCH64_UNKNOWN_LINUX_GNU);
+        let cfgs = print("cfg", &linux_args, &linux_cfg, "x", &["bin".into()], "").unwrap();
+        assert!(cfgs.contains("target_arch=\"aarch64\"\n"), "{cfgs}");
+        assert!(cfgs.contains("target_os=\"linux\"\n"), "{cfgs}");
+        assert!(cfgs.contains("target_env=\"gnu\"\n"), "{cfgs}");
+        assert!(!cfgs.contains("target_os=\"macos\""), "{cfgs}");
+        let libdir = print("target-libdir", &linux_args, &linux_cfg, "x", &["bin".into()], "").unwrap();
+        assert!(libdir.ends_with("/lib/rustlib/aarch64-unknown-linux-gnu/lib\n"), "{libdir}");
+        assert_eq!(file_name("dylib", "foo", "", TargetSpec::AARCH64_UNKNOWN_LINUX_GNU), "libfoo.so");
+        assert_eq!(file_name("dylib", "foo", "", TargetSpec::HOST), "libfoo.dylib");
     }
 }

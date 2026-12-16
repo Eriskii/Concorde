@@ -436,7 +436,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
                 OP_CALL | OP_TAILCALL | OP_FUNCADDR => w.func(id(op.a), f),
                 // (`sub` 1 is rodata, 2 an import.)
                 OP_GLOBALADDR if op.flags & 7 == 0 => w.item(item_of(op.a)),
-                OP_TLSADDR => w.tlv(op.a),
+                // (`sub` 1/2 are already-lowered ELF Local-Exec TPREL offsets.)
+                OP_TLSADDR if op.flags & 7 == 0 => w.tlv(op.a),
                 _ => {}
             }
         }

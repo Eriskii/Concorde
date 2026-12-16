@@ -70,6 +70,7 @@ pub struct SymCx<'c, 'a> {
     pub fn_once: u32,
     pub panic_handler: Option<u32>,
     pub user_krate: u32,
+    pub sym_prefix: &'static str,
     /// The user crate and the libraries compiled with it (`Env::libs`): their disambiguators.
     pub libs: &'c [crate::inst::LibKrate],
 }
@@ -89,6 +90,7 @@ impl Cx<'_> {
     pub(crate) fn sym_cx<T>(&mut self, f: impl FnOnce(&mut SymCx) -> T) -> T {
         let (closures, typed, lazy) = (self.sess.closures.clone(), self.sess.typed.clone(), self.sess.lazy.clone());
         let libs = self.libs.clone();
+        let sym_prefix = self.sym_prefix();
         let mut s = SymCx {
             tcx: &mut self.lc.tcx.solver.tcx,
             mangle: &mut self.mangle,
@@ -101,6 +103,7 @@ impl Cx<'_> {
             fn_once: self.sess.lang.fn_once,
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
+            sym_prefix,
             libs: &libs,
         };
         f(&mut s)
@@ -116,7 +119,8 @@ impl<'a> SymCx<'_, 'a> {
         }
     }
 
-    /// The symbol of instance `key` as the symbol table spells it (with the Mach-O underscore).
+    /// The symbol of instance `key` as the target object format's symbol table spells it (`"_"` prefix on Mach-O,
+    /// unprefixed on ELF).
     pub fn symbol(&mut self, key: &Key) -> Box<str> {
         if key.kind == kind::ITEM
             && !key.inh
@@ -125,7 +129,7 @@ impl<'a> SymCx<'_, 'a> {
             return s;
         }
         if key.kind == kind::ITEM && !key.inh && self.is_rust_try(key) {
-            return "___rust_try".into();
+            return format!("{}__rust_try", self.sym_prefix).into_boxed_str();
         }
         let mut m = Mangler::new(self);
         m.instance(key);
@@ -191,7 +195,8 @@ impl<'a> SymCx<'_, 'a> {
     }
 
     fn fixed_symbol_uncached(&mut self, def: u32) -> Option<Box<str>> {
-        let internal = |name: &str| format!("__RNvC7___rustc{}", ident_text(name)).into_boxed_str();
+        let pfx = self.sym_prefix;
+        let internal = |name: &str| format!("{pfx}_RNvC7___rustc{}", ident_text(name)).into_boxed_str();
         if self.panic_handler == Some(def) {
             return Some(internal("rust_begin_unwind"));
         }
@@ -200,7 +205,7 @@ impl<'a> SymCx<'_, 'a> {
         }
         let name = self.def_name(def);
         if name == "rust_eh_personality" {
-            return Some(format!("_{name}").into_boxed_str());
+            return Some(crate::cx::obj_symbol(pfx, name).into_boxed_str());
         }
         // The item's outer attributes, in one pass (`item_attr_node`'s walk).
         let ast = &self.prov.refs.corpus.parsed.ast;
@@ -232,9 +237,9 @@ impl<'a> SymCx<'_, 'a> {
             c += size[c].max(1) as usize;
         }
         if let Some(x) = export {
-            Some(crate::cx::macho_symbol(&x).into_boxed_str())
+            Some(crate::cx::obj_symbol(pfx, &x).into_boxed_str())
         } else if no_mangle {
-            Some(format!("_{name}").into_boxed_str())
+            Some(crate::cx::obj_symbol(pfx, name).into_boxed_str())
         } else if internal_sym {
             Some(internal(name))
         } else {
@@ -382,7 +387,8 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
 
     fn reset(&mut self) {
         self.sc.out.clear();
-        self.sc.out.push_str("__R");
+        self.sc.out.push_str(self.cx.sym_prefix);
+        self.sc.out.push_str("_R");
         self.sc.paths.clear();
         self.sc.types.clear();
         self.depth = 0;

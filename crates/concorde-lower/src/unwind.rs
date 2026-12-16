@@ -273,7 +273,7 @@ impl<'m> Fx<'_, '_, 'm> {
             self.b.block();
             return Ok(());
         }
-        let imp = self.b.m.import("__Unwind_Resume");
+        let imp = self.import_c("_Unwind_Resume");
         self.b.call_ext(imp, &[(TY_PTR, exc)], None);
         self.b.trap();
         self.b.block();

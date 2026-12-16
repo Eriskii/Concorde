@@ -314,13 +314,13 @@ impl Fx<'_, '_, '_> {
                 let (s, d) = if name.starts_with("volatile") { (b, a) } else { (a, b) };
                 let sz = self.konst(TY_I64, tl.size as u64);
                 let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
-                let imp = self.b.m.import(if matches!(name, "copy" | "volatile_copy_memory") { "_memmove" } else { "_memcpy" });
+                let imp = self.import_c(if matches!(name, "copy" | "volatile_copy_memory") { "memmove" } else { "memcpy" });
                 self.b.call_ext(imp, &[(TY_PTR, d), (TY_PTR, s), (TY_I64, bytes)], None);
                 Ok(V::Zst)
             }
             "compare_bytes" => {
                 let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
-                let imp = self.b.m.import("_memcmp");
+                let imp = self.import_c("memcmp");
                 Ok(V::Sc(self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap(), TY_I32))
             }
             "raw_eq" => {
@@ -329,7 +329,7 @@ impl Fx<'_, '_, '_> {
                     return Ok(V::Sc(self.konst(TY_I8, 1), TY_I8));
                 }
                 let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, self.konst(TY_I64, tl.size as u64));
-                let imp = self.b.m.import("_memcmp");
+                let imp = self.import_c("memcmp");
                 let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
                 let z = self.konst(TY_I32, 0);
                 Ok(V::Sc(self.b.cmp_new(OP_ICMP_EQ, TY_I32, r, z), TY_I8))
@@ -597,7 +597,7 @@ impl Fx<'_, '_, '_> {
             "round" => "round",
             "round_ties_even" => "rint",
             "powi" => {
-                let imp = self.b.m.import(if fty == TY_F64 { "___powidf2" } else { "___powisf2" });
+                let imp = self.import_c(if fty == TY_F64 { "__powidf2" } else { "__powisf2" });
                 let x = self.sc(vals[0].0, fty)?;
                 let n = self.sc(vals[1].0, TY_I32)?;
                 self.b.op(OP_ARGF, fty, 0, 0, x, 0);
@@ -609,8 +609,8 @@ impl Fx<'_, '_, '_> {
             }
             _ => return Ok(None),
         };
-        let sym = format!("_{c}{}", if fty == TY_F32 { "f" } else { "" });
-        let imp = self.b.m.import(&sym);
+        let sym = format!("{c}{}", if fty == TY_F32 { "f" } else { "" });
+        let imp = self.import_c(&sym);
         for (i, &(v, _)) in vals.iter().enumerate() {
             let s = self.sc(v, fty)?;
             self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);

@@ -89,6 +89,8 @@ pub struct Env<'a> {
     pub user_krate: u32,
     /// The user's root file as named on the command line.
     pub user_file: String,
+    /// Target triple and ABI/object-format parameters (`TargetSpec::HOST` for default `aarch64-apple-darwin`).
+    pub target: concorde_load::TargetSpec,
     /// `-C panic=abort`: a panic starts in `panic_abort` (which aborts) instead of `panic_unwind`.
     pub panic_abort: bool,
     /// `-C overflow-checks`: the arithmetic of the user crate's functions and closures and of std's

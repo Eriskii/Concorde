@@ -7,13 +7,14 @@ use crate::score::Score;
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
 use concorde_front::{Options, run_with};
-use concorde_load::{LibCrate, UserCrate};
+use concorde_load::{LibCrate, TargetSpec, UserCrate};
 use std::time::Instant;
 
 #[derive(Default)]
 pub struct Cfg {
     pub file: String,
     pub out: String,
+    pub target: TargetSpec,
     pub timings: bool,
     pub dump_ir: bool,
     /// `-C panic=abort`, `-C debug-assertions`, `-C overflow-checks`, `-Z ub-checks`, `-C opt-level`, `--no-borrowck`.
@@ -141,6 +142,7 @@ pub(crate) fn front_options(
 ) -> Options {
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
     let mut opts = Options::new(&library);
+    opts.target = cfg.target;
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
     opts.lazy = false;
@@ -197,8 +199,8 @@ pub(crate) fn front_options(
             }
         }
     }
-    opts.test = !need_test;
-    opts.proc_macro = !need_pm;
+    opts.test = !need_test && !cfg.target.no_std_only;
+    opts.proc_macro = !need_pm && !cfg.target.no_std_only;
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     opts
 }

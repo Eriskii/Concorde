@@ -236,13 +236,25 @@ pub(crate) fn named_block(op: &crate::ir::Op) -> Option<u32> {
 /// Where `place_by_function` put the functions of a stripped image: each function's first word (kept ones one after
 /// the other in the image, the others where they would be with every function kept), the first word of each function
 /// id (`EmitCtx::func_off`), and the ops before the first function.
-struct Placed {
-    base: Vec<u32>,
-    func_off: Vec<u32>,
+pub(crate) struct Placed {
+    pub(crate) base: Vec<u32>,
+    pub(crate) func_off: Vec<u32>,
     /// Function offsets for `reloc::apply`: live functions at their packed offset, dead functions at the packed offset
     /// of the next live op (matching GPU `scan` / `cg_reloc` with zeroed dead sizes).
-    reloc_func_off: Vec<u32>,
-    pre: usize,
+    pub(crate) reloc_func_off: Vec<u32>,
+    pub(crate) pre: usize,
+}
+
+/// Measured & placed code layout produced by [`CpuBackend::plan_code`] and consumed by [`CpuBackend::emit_code_words`].
+pub(crate) struct CodePlan {
+    pub(crate) bh: Vec<u32>,
+    pub(crate) sizes: Vec<u32>,
+    pub(crate) op_off: Vec<u32>,
+    pub(crate) total_words: u32,
+    pub(crate) all_words: u32,
+    pub(crate) far_calls: bool,
+    pub(crate) placed: Option<Placed>,
+    pub(crate) entry_off: u32,
 }
 
 #[inline]
@@ -905,5 +917,190 @@ impl CpuBackend {
         tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
         tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         Ok((img, tm))
+    }
+
+    /// Measure & place all ops of `m` (with optional dead-stripping `funcs`) for container-independent code emission
+    /// (used by `elf.rs`).
+    pub(crate) fn plan_code(&self, m: &ModuleBuf, funcs: Option<&Funcs>) -> CodePlan {
+        let pool = self.pool;
+        let bh = block_heads(pool, m, funcs);
+        let (mut sizes, mut op_off, mut total_words, mut placed, mut all_words) = match funcs {
+            Some(fs) => {
+                let (total, all, p) = self.place_by_function(m, fs, &bh, false);
+                (vec![], vec![], total, Some(p), all)
+            }
+            None => {
+                let (sizes, op_off, total) = self.place(m, &bh, false);
+                (sizes, op_off, total, None, total)
+            }
+        };
+        let far_calls = total_words >= self.far_threshold;
+        if far_calls {
+            (sizes, op_off, total_words, placed, all_words) = match funcs {
+                Some(fs) => {
+                    let (total, all, p) = self.place_by_function(m, fs, &bh, true);
+                    (vec![], vec![], total, Some(p), all)
+                }
+                None => {
+                    let (sizes, op_off, total) = self.place(m, &bh, true);
+                    (sizes, op_off, total, None, total)
+                }
+            };
+        }
+        let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+        let entry_off = match placed.as_ref().map(|p| &p.func_off[..]) {
+            Some(fo) => fo.get(m.entry_func as usize).copied().unwrap_or(0),
+            None => op_off.get(*func_first.get(m.entry_func as usize).unwrap_or(&0) as usize).copied().unwrap_or(0),
+        };
+        CodePlan { bh, sizes, op_off, total_words, all_words, far_calls, placed, entry_off }
+    }
+
+    /// Emit all planned ops into `out` starting at `l[LF_TEXT_OFF] >> 2`, populating `kept_off` (when `funcs.is_some()`).
+    /// Returns `Ok(dead_rejects)` when every live op succeeded, or `Err(CompileError::Ops(rejects))` if any live op failed.
+    pub(crate) fn emit_code_words(
+        &self,
+        m: &ModuleBuf,
+        funcs: Option<&Funcs>,
+        plan: &CodePlan,
+        l: &[u64; N_LAYOUT],
+        out: &mut [u32],
+        kept_off: &mut [std::mem::MaybeUninit<u32>],
+    ) -> Result<Vec<(u32, &'static str)>, CompileError> {
+        let pool = self.pool;
+        let ops = m.ops();
+        let n = ops.len();
+        let tab = &self.tables;
+        let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+        let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
+        let func_off = plan.placed.as_ref().map(|p| &p.func_off[..]);
+        let op = Shared(out.as_mut_ptr());
+        let bad_ops: std::sync::Mutex<Vec<(u32, &'static str, bool)>> = Default::default();
+        let text_words = l[LF_TEXT_WORDS as usize] as usize;
+        let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
+        let text_vm = l[LF_TEXT_VM as usize];
+        let ctx = emit::EmitCtx {
+            t: tab,
+            op_off: &plan.op_off,
+            block_first,
+            func_first,
+            layout: l,
+            func_off,
+            local: None,
+        };
+        let bh = &plan.bh;
+        let far_calls = plan.far_calls;
+        match (funcs, &plan.placed) {
+            (Some(fs), Some(p)) => {
+                let ko = KeptOff(kept_off.as_mut_ptr());
+                par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
+                    let (mut bad, mut scratch) = (vec![], Vec::<u32>::new());
+                    let (mut ids, mut offs) = (Vec::<(u32, bool, bool, u32)>::new(), Vec::<u32>::new());
+                    for u in lo..hi {
+                        let (s, e, live, b0) = match u.checked_sub(1) {
+                            None => (0, p.pre, true, 0),
+                            Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, fs.live[r], p.base[r]),
+                        };
+                        let unit_far = far_calls || (!live && plan.all_words >= self.far_threshold);
+                        ids.clear();
+                        offs.clear();
+                        let mut b = b0;
+                        for idx in s..e {
+                            let (id, w, skip, skip_st, mov_d) = measure_op_at(ops, tab, bh, idx, e, unit_far);
+                            ids.push((id, skip, skip_st, mov_d));
+                            offs.push(b);
+                            b = b.wrapping_add(w);
+                        }
+                        offs.push(b);
+                        let lctx = emit::EmitCtx { local: Some((s, &offs[..e - s])), ..ctx };
+                        for i in s..e {
+                            let (w0, nw) = (offs[i - s], (offs[i - s + 1] - offs[i - s]) as usize);
+                            if let Some(&o) = named_block(&ops[i]).and_then(|b| block_first.get(b as usize))
+                                && !(s..e).contains(&(o as usize))
+                            {
+                                bad.push((i as u32, OUT_MSG, live));
+                                continue;
+                            }
+                            let words = if live {
+                                debug_assert!(w0 as usize + nw <= text_words);
+                                unsafe {
+                                    (*ko.p().add(i)).write(w0);
+                                    std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0 as usize), nw)
+                                }
+                            } else {
+                                scratch.resize(nw.max(scratch.len()), 0);
+                                &mut scratch[..nw]
+                            };
+                            let op_i = with_far_call(ops[i], unit_far);
+                            let (id, skip, skip_st, mov_d) = ids[i - s];
+                            let can_prev = !skip && i > s && !is_bit(bh, i);
+                            let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
+                            let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
+                            let st = emit::emit_op_id(
+                                &lctx,
+                                &op_i,
+                                id,
+                                skip,
+                                skip_st,
+                                mov_b,
+                                fwd_x9,
+                                mov_d,
+                                words,
+                                text_vm + 4 * w0 as u64,
+                            );
+                            if st.bad_id {
+                                bad.push((i as u32, BAD_ID_MSG, live));
+                            }
+                            if st.no_stencil || st.bad {
+                                bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
+                            }
+                        }
+                    }
+                    if !bad.is_empty() {
+                        bad_ops.lock().unwrap().extend(bad);
+                    }
+                });
+            }
+            _ => par_chunks(pool, n, 4096, &|lo, hi| {
+                let mut bad = vec![];
+                for i in lo..hi {
+                    let (w0, nw) = (plan.op_off[i] as usize, plan.sizes[i] as usize);
+                    debug_assert!(w0 + nw <= text_words);
+                    let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
+                    let op_i = with_far_call(ops[i], far_calls);
+                    let (id, _, skip, skip_st, mov_d) = measure_op_at(ops, tab, bh, i, n, far_calls);
+                    let can_prev = !skip && i > 0 && !is_bit(bh, i);
+                    let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
+                    let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
+                    let st = emit::emit_op_id(
+                        &ctx,
+                        &op_i,
+                        id,
+                        skip,
+                        skip_st,
+                        mov_b,
+                        fwd_x9,
+                        mov_d,
+                        words,
+                        text_vm + 4 * w0 as u64,
+                    );
+                    if st.bad_id {
+                        bad.push((i as u32, BAD_ID_MSG, true));
+                    }
+                    if st.no_stencil || st.bad {
+                        bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, true));
+                    }
+                }
+                if !bad.is_empty() {
+                    bad_ops.lock().unwrap().extend(bad);
+                }
+            }),
+        }
+        let mut bad = bad_ops.into_inner().unwrap();
+        bad.sort_unstable();
+        let rejects: Vec<(u32, &'static str)> = bad.iter().map(|&(i, why, _)| (i, why)).collect();
+        if bad.iter().any(|x| x.2) {
+            return Err(CompileError::Ops(rejects));
+        }
+        Ok(rejects)
     }
 }

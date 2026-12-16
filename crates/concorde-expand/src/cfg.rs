@@ -132,10 +132,16 @@ impl CfgCx<'_> {
         if hi == lo + 3
             && t.kind[lo + 1] == kind::PUNCT
             && t.aux[lo + 1] == b'=' as u32
-            && t.kind[lo + 2] == kind::LIT_STR
+            && matches!(t.kind[lo + 2], kind::LIT_STR | kind::LIT_RAW_STR)
         {
             let raw = self.src.text(t.lo[lo + 2], t.hi[lo + 2]);
-            let v = std::str::from_utf8(&raw[1..raw.len() - 1]).unwrap_or("");
+            let owned;
+            let v: &str = if t.kind[lo + 2] == kind::LIT_STR {
+                std::str::from_utf8(&raw[1..raw.len() - 1]).unwrap_or("")
+            } else {
+                owned = crate::builtins::unquote(raw, t.kind[lo + 2]).unwrap_or_default();
+                &owned
+            };
             // `name=value` without allocating for the usual short ones.
             let mut buf = [0u8; 96];
             if name.len() + 1 + v.len() <= buf.len() {

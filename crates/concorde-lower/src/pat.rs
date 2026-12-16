@@ -644,7 +644,7 @@ impl Fx<'_, '_, '_> {
             let ro = self.cx.rodata(self.b.m, &bytes);
             let p = self.tmp(TY_PTR);
             self.b.global_addr(p, true, ro);
-            let imp = self.b.m.import("_memcmp");
+            let imp = self.import_c("memcmp");
             let r = self.b.call_ext(imp, &[(TY_PTR, d), (TY_PTR, p), (TY_I64, l)], Some(TY_I32)).unwrap();
             let z = self.konst(TY_I32, 0);
             self.b.jmp_cmp(OP_JMP_NE, TY_I32, r, z, fail);

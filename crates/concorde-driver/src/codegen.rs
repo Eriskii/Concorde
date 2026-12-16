@@ -276,12 +276,13 @@ pub fn join_unlinks() {
     }
 }
 
-/// Compiles `m` to `out`, stubbing rejected functions (user functions only when `keep_going`). Pushes the wall ms of
-/// each back-end run to `runs`, and returns `(rejected, used_gpu)`.
+/// Compiles `m` to `out` for `target`, stubbing rejected functions (user functions only when `keep_going`). Pushes the
+/// wall ms of each back-end run to `runs`, and returns `(rejected, used_gpu)`.
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     m: &mut ModuleBuf,
     out: &str,
+    target: concorde_load::TargetSpec,
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
@@ -290,6 +291,21 @@ pub fn compile(
     mut undo: Option<&mut Undo>,
     use_gpu: bool,
 ) -> Result<(Vec<Rejected>, bool), String> {
+    if target.arch != concorde_load::Arch::Aarch64 {
+        return Err(format!("code generation for `{}` (x86_64) is not enabled yet (Wave 41)", target.triple));
+    }
+    let elf_cfg = if target.is_elf() {
+        let mut c = match (target.os, target.env) {
+            (concorde_load::Os::Linux, concorde_load::Env::Gnu) => concorde_codegen::elf::ElfConfig::AARCH64_LINUX_GNU,
+            (concorde_load::Os::Linux, concorde_load::Env::Musl) => concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL,
+            (concorde_load::Os::None, _) => concorde_codegen::elf::ElfConfig::AARCH64_NONE,
+            _ => return Err(format!("unsupported ELF target `{}`", target.triple)),
+        };
+        c.strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0");
+        Some(c)
+    } else {
+        None
+    };
     // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
     // and unlinked on a thread of its own, joined before the end (`join_unlinks`).
     let old = format!("{out}.old-{}", std::process::id());
@@ -297,9 +313,10 @@ pub fn compile(
         let h = std::thread::spawn(move || std::fs::remove_file(old));
         UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
     }
-    // On the GPU first (`use_gpu`): dead-stripped single command buffer, worst case checked under the budget before
-    // commit. If a live op needs stubbing or the module exceeds the budget, falls through seamlessly to the CPU twin.
-    if use_gpu {
+    // On the GPU first (`use_gpu`, Mach-O host target): dead-stripped single command buffer, worst case checked under
+    // the budget before commit. If a live op needs stubbing or the module exceeds the budget, falls through seamlessly
+    // to the CPU twin.
+    if use_gpu && elf_cfg.is_none() {
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
         let r = concorde_codegen::compile::Backend::new(gpu, None)
@@ -320,7 +337,10 @@ pub fn compile(
         let _ = std::fs::remove_file(out);
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run");
-        let r = be.compile_collect(m, out);
+        let r = match elf_cfg {
+            Some(c) => concorde_codegen::elf::compile_collect(m, c, out),
+            None => be.compile_collect(m, out),
+        };
         drop(span);
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         // Ops it could not emit in functions the executable leaves out do not need another run: their functions are

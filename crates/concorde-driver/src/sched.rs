@@ -93,6 +93,7 @@ impl<'a> Lowering<'a> {
             user_krate: self.user,
             libs: self.libs.clone(),
             user_file: self.cfg.file.clone(),
+            target: self.cfg.target,
             panic_abort: self.cfg.panic_abort,
             overflow_checks: self.cfg.overflow_checks,
             ctx: Some(ctx),
@@ -104,7 +105,7 @@ impl<'a> Lowering<'a> {
 
     pub(crate) fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
         let (keep_going, threads, opt_mode) = (self.cfg.keep_going, self.cfg.threads, self.cfg.opt_mode);
-        let import_check = Some(crate::codegen::missing_of as _);
+        let import_check = self.cfg.target.is_macho().then_some(crate::codegen::missing_of as _);
         concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep, opt_mode }
     }
 }

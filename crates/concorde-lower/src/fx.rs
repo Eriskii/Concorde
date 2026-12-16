@@ -701,6 +701,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> LoopCx {
         LoopCx { label, brk, cont, res, depth, node, marks: (self.temps.len(), self.arg_ents.len()) }
     }
+
+    /// Imports an unprefixed C / runtime symbol using the active target's object symbol prefix (`"_"` on Mach-O, `""` on ELF).
+    #[inline]
+    pub(crate) fn import_c(&mut self, sym: &str) -> concorde_codegen::ir::Import {
+        self.cx.import_c(self.b.m, sym)
+    }
 }
 
 #[cfg(test)]

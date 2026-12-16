@@ -16,7 +16,7 @@ fn stub(cx: &mut Cx, m: &mut ModuleBuf, fid: FuncId, name: &str) {
     let trace = *TRACE.get_or_init(|| std::env::var_os("CONCORDE_STUB_TRACE").is_some_and(|v| v == "1"));
     let msg = format!("concorde stub: {name}\n");
     let off = if trace { Some(cx.rodata(m, msg.as_bytes())) } else { None };
-    let imp = if trace { Some(m.import("_write")) } else { None };
+    let imp = if trace { Some(cx.import_c(m, "write")) } else { None };
     let mut b = FuncBuilder::new(m, fid, 0);
     if let (Some(off), Some(imp)) = (off, imp) {
         use concorde_codegen::opcodes::*;

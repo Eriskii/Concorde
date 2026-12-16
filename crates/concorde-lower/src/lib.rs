@@ -73,6 +73,7 @@ pub mod wide_ops;
 pub mod worklist;
 
 pub use ahead::Ahead;
+pub use concorde_load::TargetSpec;
 pub use gpu_merge::specs;
 pub use inst::Env;
 pub use shards::warm_pool;

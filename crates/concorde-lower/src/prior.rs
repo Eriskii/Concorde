@@ -32,6 +32,7 @@ use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
 /// fns a foreign fn of std could name, `-C panic=abort` or other overflow checks lowers std as its macro host did not).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub target: concorde_load::TargetSpec,
     pub panic_handler: Option<u32>,
     pub global_alloc: Option<u32>,
     /// Whether the user crates export fns (`#[no_mangle]`, `#[export_name]`).
@@ -465,6 +466,7 @@ impl crate::cx::Cx<'_> {
     /// This lowering's `Settings` (once the panic handler is known).
     pub(crate) fn settings(&mut self) -> Settings {
         Settings {
+            target: self.target,
             panic_handler: self.panic_handler,
             global_alloc: self.global_allocator(),
             exports: !self.exports().is_empty(),

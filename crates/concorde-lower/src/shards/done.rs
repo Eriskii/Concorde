@@ -376,6 +376,7 @@ pub(super) struct SymShared<'a> {
     fn_once: u32,
     panic_handler: Option<u32>,
     user_krate: u32,
+    sym_prefix: &'static str,
     libs: Arc<[crate::inst::LibKrate]>,
 }
 
@@ -395,6 +396,7 @@ impl<'a> SymShared<'a> {
             fn_once: cx.sess.lang.fn_once,
             panic_handler: cx.panic_handler,
             user_krate: cx.user_krate,
+            sym_prefix: cx.sym_prefix(),
             libs: cx.libs.clone(),
         }
     }
@@ -413,6 +415,7 @@ impl<'a> SymShared<'a> {
             fn_once: self.fn_once,
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
+            sym_prefix: self.sym_prefix,
             libs: &self.libs,
         };
         for (f, k) in keys.iter() {

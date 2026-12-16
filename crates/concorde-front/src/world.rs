@@ -383,6 +383,11 @@ pub struct World {
 }
 
 impl Front {
+    /// The target platform this front build compiled for.
+    pub fn target(&self) -> concorde_load::TargetSpec {
+        self.ld.target()
+    }
+
     pub fn into_world(self) -> Result<World, String> {
         let t = Instant::now();
         let (corpus, hyg) = crate::compat::corpus(&self.ctx, &self.ex, &self.ld, self.staged)?;
@@ -406,6 +411,11 @@ impl Front {
 }
 
 impl World {
+    /// The target platform this world was compiled for.
+    pub fn target(&self) -> concorde_load::TargetSpec {
+        self.ld.target()
+    }
+
     /// The Metal context, and the rest of the world to free, for a caller that still uses the context while another
     /// thread frees the rest: the expander's columns, the staged corpus and the resolver's and the type stage's tables
     /// are about 1 GB, which the kernel's teardown at exit would otherwise walk.

@@ -66,7 +66,16 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
         }
         BI_ASM => super::asm::expand(ex, m, call),
         // Recorded by the driver, no output.
-        BI_GLOBAL_ASM | BI_NAKED_ASM => Ok(()),
+        BI_GLOBAL_ASM => Ok(()),
+        // `naked_asm!` always diverges (`!`), e.g. `compiler_builtins::aarch64_outline_atomics` on Linux ARM64.
+        BI_NAKED_ASM => {
+            let t = call.path_tok as usize;
+            let (sl, sh, ctx) = (ex.toks.lo[t], ex.toks.hi[t], ex.toks.ctx[t]);
+            ex.toks.push(kind::IDENT, 0, sl, sh, concorde_lex::sym::KW_LOOP, ctx);
+            ex.toks.push(kind::OPEN_BRACE, 0, sl, sh, b'{' as u32, 0);
+            ex.toks.push(kind::CLOSE_BRACE, 0, sl, sh, b'}' as u32, 0);
+            Ok(())
+        }
         _ => unreachable!(),
     }
 }

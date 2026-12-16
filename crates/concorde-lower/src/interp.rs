@@ -702,22 +702,23 @@ impl<'m> Interp<'m> {
         Ok(())
     }
 
-    /// The libSystem calls lowering emits for memory intrinsics.
+    /// The libc/compiler-rt calls lowering emits for memory and 128-bit intrinsics (both Mach-O `_`-prefixed and ELF
+    /// unprefixed symbol names).
     fn ext(&mut self, imp: u32) -> R<()> {
         let name = self.m.imports.get(imp as usize).cloned().unwrap_or_default();
         let (a0, a1, a2) = (self.s.x[0], self.s.x[1], self.s.x[2]);
         match name.as_str() {
-            "_memcpy" | "_memmove" => {
+            "_memcpy" | "memcpy" | "_memmove" | "memmove" => {
                 self.copy(a0, a1, a2 as usize)?;
                 self.s.x[0] = a0;
             }
-            "_memset" => {
+            "_memset" | "memset" => {
                 for i in 0..a2 {
                     self.write(a0 + i, 1, a1 as u8 as u128)?;
                 }
                 self.s.x[0] = a0;
             }
-            "_memcmp" | "_bcmp" => {
+            "_memcmp" | "memcmp" | "_bcmp" | "bcmp" => {
                 let mut r = 0i64;
                 for i in 0..a2 {
                     let (x, y) = (self.read(a0 + i, 1)? as u8, self.read(a1 + i, 1)? as u8);
@@ -728,16 +729,17 @@ impl<'m> Interp<'m> {
                 }
                 self.s.x[0] = r as u64;
             }
-            "___udivti3" | "___umodti3" | "___divti3" | "___modti3" => {
+            "___udivti3" | "__udivti3" | "___umodti3" | "__umodti3"
+            | "___divti3" | "__divti3" | "___modti3" | "__modti3" => {
                 let a = self.s.x[0] as u128 | (self.s.x[1] as u128) << 64;
                 let b = self.s.x[2] as u128 | (self.s.x[3] as u128) << 64;
-                let r: u128 = match name.as_str() {
-                    "___udivti3" | "___umodti3" | "___divti3" | "___modti3" if b == 0 => {
+                let r: u128 = match name.trim_start_matches('_') {
+                    _ if b == 0 => {
                         return Err("const eval: 128-bit division by zero".into());
                     }
-                    "___udivti3" => a / b,
-                    "___umodti3" => a % b,
-                    "___divti3" => (a as i128).wrapping_div(b as i128) as u128,
+                    "udivti3" => a / b,
+                    "umodti3" => a % b,
+                    "divti3" => (a as i128).wrapping_div(b as i128) as u128,
                     _ => (a as i128).wrapping_rem(b as i128) as u128,
                 };
                 self.s.x[0] = r as u64;

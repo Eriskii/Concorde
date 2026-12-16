@@ -410,8 +410,11 @@ pub(crate) fn back(
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
-        let link_frameworks =
-            crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
+        let link_frameworks = if cfg.target.is_macho() {
+            crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs)
+        } else {
+            vec![]
+        };
         let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing, link_frameworks };
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
@@ -507,7 +510,11 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    let link_frameworks = crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs);
+    let link_frameworks = if cfg.target.is_macho() {
+        crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs)
+    } else {
+        vec![]
+    };
     if bck.as_ref().is_some_and(|b| !b.is_finished()) {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };

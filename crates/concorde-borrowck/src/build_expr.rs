@@ -807,12 +807,14 @@ impl B<'_, '_> {
                         }
                         self.use_root(p, c);
                         let r = self.val_for(o.ty);
-                        let slots = self.place_slots(p);
-                        for &s in slots.tops() {
-                            self.edge(s, Ir::slot(r, TOP));
-                        }
-                        for &s in slots.inners() {
-                            self.edge(s, Ir::slot(r, INNER));
+                        if r != NONE {
+                            let slots = self.place_slots(p);
+                            for &s in slots.tops() {
+                                self.edge(s, Ir::slot(r, TOP));
+                            }
+                            for &s in slots.inners() {
+                                self.edge(s, Ir::slot(r, INNER));
+                            }
                         }
                         vs.push(r);
                     } else {

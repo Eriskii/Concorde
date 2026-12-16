@@ -4,6 +4,7 @@ use crate::cfgset::CfgSet;
 use crate::columns::Col;
 use crate::modpath::DirCtx;
 use crate::symbols::SymTab;
+use crate::target::TargetSpec;
 use concorde_lex::cpu::SrcRegion;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +79,8 @@ pub struct LoadOptions {
     /// Streaming loader: a file of at least this many bytes is lexed and parsed in pieces on several workers
     /// (`stream/split.rs`); 0 never splits. Default 256 KiB.
     pub split_bytes: usize,
+    /// Target triple / platform specification (default: `TargetSpec::HOST`, `aarch64-apple-darwin`).
+    pub target: TargetSpec,
     pub capacity: Capacity,
 }
 
@@ -95,6 +98,7 @@ impl LoadOptions {
             test: false,
             stream: true,
             split_bytes: 256 << 10,
+            target: TargetSpec::HOST,
             capacity: Capacity::default(),
         }
     }
@@ -339,6 +343,10 @@ impl Loaded {
     }
     pub fn n_files(&self) -> usize {
         self.files.len()
+    }
+    /// The target specification this load used.
+    pub fn target(&self) -> TargetSpec {
+        self.st.opts.target
     }
     /// Text of symbol `id` (pre-seeded keywords that never occur come from the lexer's table).
     pub fn symbol_text(&self, id: u32) -> &[u8] {

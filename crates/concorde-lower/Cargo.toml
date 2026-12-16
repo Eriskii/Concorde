@@ -12,7 +12,11 @@ concorde-cpu = { path = "../concorde-cpu" }
 concorde-codegen = { path = "../concorde-codegen" }
 concorde-check = { path = "../concorde-check" }
 concorde-expand = { path = "../concorde-expand" }
+concorde-load = { path = "../concorde-load" }
 concorde-layout = { path = "../concorde-layout" }
 concorde-ty = { path = "../concorde-ty" }
 concorde-resolve = { path = "../concorde-resolve" }
 concorde-syntax = { path = "../concorde-syntax" }
+
+[dev-dependencies]
+concorde-front = { path = "../concorde-front" }

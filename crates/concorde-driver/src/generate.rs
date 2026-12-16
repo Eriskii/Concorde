@@ -192,20 +192,24 @@ pub(crate) fn codegen(
             None
         };
         let cg = || {
-            let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
-            let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
-            let frameworks = dedup_strs(
-                cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(&link_frameworks),
-            );
-            let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
-            let libs = crate::native::NativeLibs::find(&names, &dirs, &frameworks, &fw_dirs)?;
-            let mut rejected =
-                crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?;
+            let mut rejected = if cfg.target.is_macho() {
+                let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+                let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+                let frameworks = dedup_strs(
+                    cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(&link_frameworks),
+                );
+                let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
+                let libs = crate::native::NativeLibs::find(&names, &dirs, &frameworks, &fw_dirs)?;
+                crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?
+            } else {
+                vec![]
+            };
             let t_imports = ms(t);
             let mut runs = vec![];
             let (cg_rej, used_gpu) = crate::codegen::compile(
                 m,
                 &cfg.out,
+                cfg.target,
                 ls,
                 paths,
                 cfg.keep_going,
@@ -234,9 +238,15 @@ pub(crate) fn codegen(
         sc.take_rejected_reach(&rejected, ls, paths);
     }
     let who = if used_gpu { "gpu" } else { "cpu" };
-    sc.stage(&format!("codegen + link + sign ({who})"), ms(t));
+    if cfg.target.is_elf() {
+        sc.stage(&format!("codegen + elf ({who})"), ms(t));
+    } else {
+        sc.stage(&format!("codegen + link + sign ({who})"), ms(t));
+    }
     drop(span);
-    sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
+    if cfg.target.is_macho() {
+        sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
+    }
     for (i, r) in runs.iter().enumerate() {
         sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
     }

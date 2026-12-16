@@ -1386,3 +1386,106 @@ mod tests {
     assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
+
+/// Verifies Linux / bare-metal AArch64 inline `asm!` (`svc #0` with bridged `in("x8")`, `mrs`/`msr tpidr_el0`,
+/// `mrs currentel`, `clrex`, `csdb`, `hint`, `udf`) and raw-string `cfg!` predicates (`target_os = r"linux"`).
+#[test]
+fn inline_asm_linux_svc_x8_bridge_sysregs_and_raw_cfg() {
+    use concorde_expand::builtins::asm::{AsmIn, AsmOut, AsmRegClass};
+    use concorde_expand::cfg::CfgSet;
+
+    let code = r##"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+#[rustc_builtin_macro]
+macro_rules! naked_asm { () => {} }
+#[rustc_builtin_macro]
+macro_rules! cfg { () => {} }
+
+fn naked_stub() -> u64 {
+    naked_asm!("ret")
+}
+
+fn linux_ops(nr: u64, status: u64, mut a0: u64) -> (u64, u64, bool) {
+    let mut tp: u64;
+    let mut el: u64;
+    let mut ret: u64;
+    unsafe {
+        asm!("svc #0", in("x8") nr, inout("x0") a0 => ret, options(nostack));
+        asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
+        asm!("msr tpidr_el0, {}", in(reg) tp, options(nomem, nostack, preserves_flags));
+        asm!("clrex; csdb; hint #20; udf #1", options(nostack));
+        asm!("mrs {}, currentel", out(reg) el, options(nomem, nostack, preserves_flags));
+        asm!("svc #0", in("x8") 93u64, in("x0") status, options(noreturn, nostack));
+    }
+    (ret + tp, el, cfg!(target_os = r"linux"))
+}
+"##;
+    let (mut ex, mut syn) = single_crate("linux_asm_test", 2024, code);
+    ex.crates[0].cfg = CfgSet::from_lines(["target_os=\"linux\"", "target_arch=\"aarch64\""]);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = fn_body_leaves(&ex);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 8, "6 asm! + 1 naked_asm! + 1 cfg!; diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    assert_eq!(ex.inline_asms.len(), 6);
+    assert_eq!(ex.inline_asms[0].insns, vec![0xAA01_03E8, 0xD400_0001]); // mov x8, x1; svc #0
+    assert_eq!(
+        ex.inline_asms[0].inputs,
+        vec![AsmIn { class: AsmRegClass::Reg, reg: 1 }, AsmIn { class: AsmRegClass::Reg, reg: 0 }]
+    );
+    assert_eq!(ex.inline_asms[0].outputs, vec![AsmOut { class: AsmRegClass::Reg, reg: 0, discard: false }]);
+    assert_eq!(ex.inline_asms[1].insns, vec![0xD53B_D040]); // mrs x0, tpidr_el0
+    assert_eq!(ex.inline_asms[2].insns, vec![0xD51B_D040]); // msr tpidr_el0, x0
+    assert_eq!(ex.inline_asms[3].insns, vec![0xD503_3F5F, 0xD503_229F, 0xD503_229F, 0x0000_0001]);
+    assert_eq!(ex.inline_asms[4].insns, vec![0xD538_4240]); // mrs x0, currentel
+    assert_eq!(ex.inline_asms[5].insns, vec![0xAA01_03E8, 0xD400_0001]); // mov x8, x1; svc #0 (noreturn)
+    assert!(ex.inline_asms[5].noreturn);
+}
+
+/// Verifies `x86_64` inline `asm!` expands cleanly for type-checking (`pause`, `cpuid`, `ud2` noreturn) when
+/// `target_arch="x86_64"` is active, without recording ARM64 `InlineAsm` entries.
+#[test]
+fn inline_asm_x86_64_typecheck_expansion() {
+    use concorde_expand::cfg::CfgSet;
+
+    let code = r##"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+fn x86_ops(leaf: u32) -> (u32, u32, u32) {
+    let mut eax = leaf;
+    let mut ecx: u32;
+    let mut edx: u32;
+    unsafe {
+        asm!("pause", options(nomem, nostack, preserves_flags));
+        asm!(
+            "cpuid",
+            inout("eax") eax,
+            lateout("ecx") ecx,
+            lateout("edx") edx,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (eax, ecx, edx)
+}
+
+fn x86_trap() -> ! {
+    unsafe { asm!("ud2", options(noreturn, nomem, nostack)) }
+}
+"##;
+    let (mut ex, mut syn) = single_crate("x86_asm_test", 2024, code);
+    ex.crates[0].cfg = CfgSet::from_lines(["target_arch=\"x86_64\"", "target_os=\"linux\""]);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = fn_body_leaves(&ex);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 3, "diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    assert!(ex.inline_asms.is_empty(), "x86_64 typecheck expansion should not record ARM64 entries");
+}

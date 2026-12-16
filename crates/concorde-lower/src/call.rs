@@ -1230,8 +1230,8 @@ impl Fx<'_, '_, '_> {
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
         use crate::cabi::CClass;
         let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
-        let name = crate::cx::macho_symbol(&raw);
-        let imp = self.b.m.import(&name);
+        let imp = self.import_c(&raw);
+        let is_darwin = self.cx.target.is_darwin();
         // `(op, type, register or stack offset, slot, byte offset or packed flag)`.
         let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];
         let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
@@ -1241,27 +1241,39 @@ impl Fx<'_, '_, '_> {
             moves.push((OP_ARGSTK, ty, *stk, s, packed));
             *stk += sz;
         };
+        let stk_packed = u32::from(is_darwin);
         let push_gpr = |moves: &mut Vec<(u8, u8, u32, Slot, u32)>, ni: &mut u32, stk: &mut u32, ty: u8, s: Slot| {
             if *ni < 8 {
                 moves.push((OP_ARG, ty, *ni, s, 0));
                 *ni += 1;
             } else {
-                push_stk(moves, stk, ty, s, 8, 1);
+                push_stk(moves, stk, ty, s, 8, stk_packed);
             }
         };
         let fixed = self.variadic_fixed(def);
         for (i, &(v, t)) in vals.iter().enumerate() {
-            if fixed.is_some_and(|n| i >= n) {
+            let is_vararg = fixed.is_some_and(|n| i >= n);
+            // Darwin ARM64 passes all C-variadic arguments on the stack (`variadic_args` below); standard AAPCS64
+            // (Linux/bare-metal) allocates variadic arguments into remaining `x0..x7` / `v0..v7` registers first.
+            if is_darwin && is_vararg {
                 continue;
             }
             let tl = self.tl(t)?;
             let Some(ty) = tl.sc else {
-                // Apple `aarch64-apple-darwin` ABI: composites never split across regs and stack.
+                // AAPCS64 & Darwin ARM64: composites never split across regs and stack.
                 match self.c_class(t)? {
                     CClass::Ignore => {}
                     CClass::Words(n) => {
                         let p = self.c_copy(v, t)?;
-                        if ni + n > 8 { ni = 8; }
+                        if !is_darwin && tl.align >= 16 {
+                            ni = (ni + 1) & !1;
+                        }
+                        if ni + n > 8 {
+                            ni = 8;
+                            if !is_darwin && tl.align >= 16 {
+                                stk = align_stk(stk, 16);
+                            }
+                        }
                         for k in 0..n {
                             let w = self.tmp(TY_I64);
                             self.b.load(TY_I64, w, p, 8 * k);
@@ -1277,10 +1289,16 @@ impl Fx<'_, '_, '_> {
                             }
                         } else {
                             nf = 8;
+                            if !is_darwin {
+                                stk = align_stk(stk, 8);
+                            }
                             for k in 0..n {
                                 let f = self.tmp(fty);
                                 self.b.load(fty, f, p, w * k);
                                 push_stk(&mut moves, &mut stk, fty, f, w, 1);
+                            }
+                            if !is_darwin {
+                                stk = align_stk(stk, 8);
                             }
                         }
                     }
@@ -1292,13 +1310,31 @@ impl Fx<'_, '_, '_> {
                 continue;
             };
             let s = self.sc(v, ty)?;
+            let (ty, s) = if is_vararg {
+                match ty {
+                    TY_F32 => {
+                        let d = self.tmp(TY_F64);
+                        self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
+                        (TY_F64, d)
+                    }
+                    TY_I8 | TY_I16 => {
+                        let signed = self.cx.tkind(t) == tk::INT;
+                        (TY_I32, self.int_conv(s, ty, TY_I32, signed))
+                    }
+                    _ => (ty, s),
+                }
+            } else {
+                (ty, s)
+            };
             match ty {
                 TY_F32 | TY_F64 => {
                     if nf < 8 {
                         moves.push((OP_ARGF, ty, nf, s, 0));
                         nf += 1;
-                    } else {
+                    } else if is_darwin {
                         push_stk(&mut moves, &mut stk, ty, s, if ty == TY_F32 { 4 } else { 8 }, 1);
+                    } else {
+                        push_stk(&mut moves, &mut stk, ty, s, 8, 0);
                     }
                 }
                 TY_I8 | TY_I16 | TY_I32 => {
@@ -1306,22 +1342,27 @@ impl Fx<'_, '_, '_> {
                         let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
                         moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s, 0));
                         ni += 1;
-                    } else {
+                    } else if is_darwin {
                         let composite = matches!(
                             self.cx.kind_of(t),
                             concorde_layout::tycx::Kind::Adt(a) if !a.repr.transparent && a.kind != concorde_layout::AdtKind::Enum
                         ) || matches!(self.cx.kind_of(t), concorde_layout::tycx::Kind::Tuple(_));
                         let (sz, packed) = if composite { (8, 0) } else { (tsize(ty), 1) };
                         push_stk(&mut moves, &mut stk, ty, s, sz, packed);
+                    } else {
+                        push_stk(&mut moves, &mut stk, ty, s, 8, 0);
                     }
                 }
                 TY_I128 => {
+                    if !is_darwin {
+                        ni = (ni + 1) & !1;
+                    }
                     if ni + 2 <= 8 {
                         moves.push((OP_ARG, ty, ni, s, 0));
                         ni += 2;
                     } else {
                         ni = 8;
-                        push_stk(&mut moves, &mut stk, ty, s, 16, 1);
+                        push_stk(&mut moves, &mut stk, ty, s, 16, stk_packed);
                     }
                 }
                 _ => push_gpr(&mut moves, &mut ni, &mut stk, ty, s),
@@ -1330,7 +1371,7 @@ impl Fx<'_, '_, '_> {
         if stk > crate::fx::OUT_ARGS {
             return Err("C call with more stack arguments than reserved".into());
         }
-        if let Some(n) = fixed {
+        if is_darwin && let Some(n) = fixed {
             self.variadic_args(&vals[n.min(vals.len())..], align_stk(stk, 8))?;
         }
         let rtl = self.tl(ret)?;

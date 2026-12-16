@@ -144,6 +144,7 @@ impl<'a> Cx<'a> {
             sh: std::sync::Arc<crate::shared::Shared>,
             user_krate: u32,
             libs: std::sync::Arc<[crate::inst::LibKrate]>,
+            target: concorde_load::TargetSpec,
             user_file: &'b str,
             panic_abort: bool,
             user_ovf: bool,
@@ -175,6 +176,7 @@ impl<'a> Cx<'a> {
             sh: self.sh.clone(),
             user_krate: self.user_krate,
             libs: self.libs.clone(),
+            target: self.target,
             user_file: &self.user_file,
             panic_abort: self.panic_abort,
             user_ovf: self.user_ovf,
@@ -192,6 +194,7 @@ impl<'a> Cx<'a> {
             let mut cx = Cx {
                 user_krate: env.user_krate,
                 libs: env.libs.clone(),
+                target: env.target,
                 user_file: env.user_file.to_string(),
                 panic_abort: env.panic_abort,
                 user_ovf: env.user_ovf,
@@ -267,16 +270,21 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The `VaList` of a C-variadic definition whose named parameters have types `pts`: the address of its variadic
-    /// arguments, on the caller's stack after the named parameters' stack words (`Fx::variadic_args`).
+    /// arguments, on the caller's stack after the named parameters' stack words (`Fx::variadic_args`). Supports both
+    /// Darwin's 8-byte pointer `VaListImpl` and AAPCS64's 32-byte struct `VaListImpl` (where `stack` is at offset 0
+    /// and zeroed `gr_offs`/`vr_offs` instruct `va_arg` to read directly from the stack area).
     pub fn va_list_param(&mut self, pts: &[u32], ret: u32) -> R<(Pl, u32)> {
         let stk = self.named_stack_bytes(pts, ret)?;
         let d = self.cx.f.def("core::ffi::va_list::VaList").ok_or("no VaList")?;
         let t = self.cx.tcx().adt(d, &[]);
         let tl = self.tl(t)?;
-        if tl.size != 8 {
+        if tl.size < 8 {
             return Err(format!("a VaList of {} bytes", tl.size));
         }
         let pl = self.obj(tl.size, tl.align);
+        if tl.size > 8 {
+            self.zero(pl, tl.size);
+        }
         let a = self.tmp(TY_PTR);
         self.b.param_addr(a, 16 + stk);
         self.st(pl, TY_PTR, a);
@@ -1334,17 +1342,35 @@ impl Cx<'_> {
     }
 }
 
-/// Whether a `#[link_section = ".."]` names a Mach-O section whose statics must stay rooted against dead-stripping
-/// (dyld constructors, Objective-C metadata sections from `objc2`, or explicit `no_dead_strip`).
-pub(crate) fn is_rooted_link_section(s: &str) -> bool {
+/// Whether a `#[link_section = ".."]` names a constructor table section (Mach-O `__DATA,__mod_init_func` or ELF
+/// `.init_array` / `.preinit_array` / `.ctors`, including priority-suffixed forms like `.init_array.00100`).
+pub(crate) fn is_init_link_section(s: &str) -> bool {
     s.starts_with("__DATA,__mod_init_func")
+        || s == ".init_array"
+        || s.starts_with(".init_array.")
+        || s == ".preinit_array"
+        || s.starts_with(".preinit_array.")
+        || s == ".ctors"
+        || s.starts_with(".ctors.")
+}
+
+/// Whether a `#[link_section = ".."]` names a Mach-O or ELF section whose statics must stay rooted against
+/// dead-stripping (dyld/ELF constructors, destructors, `.note.*`, Objective-C metadata from `objc2`, or `no_dead_strip`).
+pub(crate) fn is_rooted_link_section(s: &str) -> bool {
+    is_init_link_section(s)
+        || s == ".fini_array"
+        || s.starts_with(".fini_array.")
+        || s == ".dtors"
+        || s.starts_with(".dtors.")
+        || s.starts_with(".note.")
         || s.contains("__objc_")
         || s.contains("__OBJC,")
         || s.contains("no_dead_strip")
 }
 
 impl Cx<'_> {
-    /// The `#[used]` statics of the program in section `__DATA,__mod_init_func` (constructors), in def order.
+    /// The `#[used]` statics of the program in constructor sections (`__DATA,__mod_init_func`, `.init_array*`, etc.),
+    /// in def order.
     pub fn init_func_statics(&self) -> Vec<u32> {
         (0..self.w.defs.len() as u32)
             .filter(|&d| {
@@ -1353,7 +1379,7 @@ impl Cx<'_> {
                     && !self.is_foreign(d)
                     && !self.item_attr(d, "thread_local")
                     && self.item_attr(d, "used")
-                    && self.attr_str(d, "link_section").is_some_and(|s| s.starts_with("__DATA,__mod_init_func"))
+                    && self.attr_str(d, "link_section").is_some_and(|s| is_init_link_section(&s))
             })
             .collect()
     }
@@ -1493,10 +1519,19 @@ impl Fx<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_rooted_link_section;
+    use super::{is_init_link_section, is_rooted_link_section};
 
     #[test]
-    fn rooted_link_sections_cover_mod_init_objc_and_no_dead_strip() {
+    fn rooted_link_sections_cover_macho_and_elf_init_and_metadata() {
+        assert!(is_init_link_section("__DATA,__mod_init_func"));
+        assert!(is_init_link_section("__DATA,__mod_init_func,mod_init_funcs"));
+        assert!(is_init_link_section(".init_array"));
+        assert!(is_init_link_section(".init_array.00100"));
+        assert!(is_init_link_section(".preinit_array"));
+        assert!(is_init_link_section(".ctors"));
+        assert!(!is_init_link_section(".fini_array"));
+        assert!(!is_init_link_section(".rodata"));
+
         assert!(is_rooted_link_section("__DATA,__mod_init_func"));
         assert!(is_rooted_link_section("__DATA,__mod_init_func,mod_init_funcs"));
         assert!(is_rooted_link_section("__DATA,__objc_imageinfo,regular,no_dead_strip"));
@@ -1505,7 +1540,13 @@ mod tests {
         assert!(is_rooted_link_section("__TEXT,__objc_methname,cstring_literals"));
         assert!(is_rooted_link_section("__OBJC,__image_info,regular"));
         assert!(is_rooted_link_section("__DATA,__custom,regular,no_dead_strip"));
+        assert!(is_rooted_link_section(".init_array"));
+        assert!(is_rooted_link_section(".init_array.00200"));
+        assert!(is_rooted_link_section(".fini_array"));
+        assert!(is_rooted_link_section(".note.concorde"));
         assert!(!is_rooted_link_section("__TEXT,__cstring,cstring_literals"));
         assert!(!is_rooted_link_section("__DATA,__data"));
+        assert!(!is_rooted_link_section(".rodata"));
+        assert!(!is_rooted_link_section(".data"));
     }
 }

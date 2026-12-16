@@ -65,6 +65,8 @@ pub struct Manifest {
     pub frameworks: Vec<String>,
     /// `-C metadata` values: the crate's disambiguator in symbols (`disambiguator`).
     pub metadata: Vec<String>,
+    /// Target triple this library manifest was recorded for (`None` for legacy manifests -> host).
+    pub target: Option<String>,
     /// Pre-scanned `(extern crate test, extern crate proc_macro)` flags from the crate root so `pipeline::front_options`
     /// never re-reads hundreds of library root `.rs` files from disk (`None` falls back to reading `root` once).
     pub sysroot_externs: Option<(bool, bool)>,
@@ -136,6 +138,9 @@ impl Manifest {
         for (k, v) in &self.env {
             let _ = writeln!(s, "env\t{k}={v}");
         }
+        if let Some(t) = &self.target {
+            line(&mut s, "target", t);
+        }
         if let Some((t, pm)) = self.sysroot_externs {
             line(&mut s, "sysroot-externs", match (t, pm) { (false, false) => "0", (true, false) => "t", (false, true) => "p", (true, true) => "tp" });
         }
@@ -178,6 +183,7 @@ impl Manifest {
                 "framework-search" => m.framework_search.push(v.into()),
                 "framework" => m.frameworks.push(v.into()),
                 "metadata" => m.metadata.push(v.into()),
+                "target" => m.target = Some(v.into()),
                 "sysroot-externs" => m.sysroot_externs = Some((v.contains('t'), v.contains('p'))),
                 _ => {}
             }
@@ -296,6 +302,7 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
         framework_search: cfg.framework_dirs.iter().map(|d| abs(d)).collect(),
         frameworks: cfg.frameworks.clone(),
         metadata: cfg.metadata.clone(),
+        target: Some(cfg.target.triple.to_string()),
         sysroot_externs: Some(sysroot_extern_flags(src)),
     };
     Ok(m)
@@ -351,6 +358,7 @@ impl Walk<'_> {
                 framework_search: c.framework_dirs.iter().map(|d| abs(d)).collect(),
                 frameworks: c.frameworks.clone(),
                 env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
+                target: Some(c.target.triple.to_string()),
                 sysroot_externs: Some(sysroot_extern_flags(&text)),
                 ..Default::default()
             });
@@ -361,10 +369,10 @@ impl Walk<'_> {
         ))
     }
 
-    /// `lib<name>.rlib` (or `.rmeta`, `.dylib`) holding a manifest in one of `search`.
+    /// `lib<name>.rlib` (or `.rmeta`, `.dylib`, `.so`) holding a manifest in one of `search`.
     fn find(search: &[String], name: &str) -> Option<PathBuf> {
         for d in search {
-            for ext in ["rlib", "rmeta", "dylib"] {
+            for ext in ["rlib", "rmeta", "dylib", "so"] {
                 let p = Path::new(d).join(format!("lib{name}.{ext}"));
                 // Only its first bytes: a directory may hold rustc's own (large) libraries too.
                 let mut head = [0u8; MAGIC.len()];
@@ -488,6 +496,7 @@ mod tests {
             framework_search: vec!["/Library/Frameworks".into()],
             frameworks: vec!["Metal".into(), "AppKit".into()],
             metadata: vec!["0123abcd".into()],
+            target: Some("aarch64-unknown-linux-gnu".into()),
             sysroot_externs: Some((true, false)),
         };
         assert_eq!(Manifest::parse(&m.to_text()).unwrap(), m);

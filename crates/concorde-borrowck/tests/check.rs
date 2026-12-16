@@ -1283,4 +1283,22 @@ mod e2e {
         });
         assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
     }
+
+    #[test]
+    fn struct_update_base_without_loans_does_not_overflow_slot() {
+        // Regression for debug self-host panic (`ir.rs:296`, `Ir::slot(NONE, TOP)` overflow):
+        // `S { ..(*r) }` where `r: &NonCopy` carries loans (`place_slots` non-empty) while
+        // `(*r): NonCopy` carries no loans (`val_for(o.ty) == NONE`).
+        let env = Env::new();
+        let mut sc = Scratch::default();
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_unit, |a, r, blk| {
+            a.node(k::E_STRUCT, k::F_HAS_BASE, 0, blk, env.ty_noncopy, |a, st| {
+                a.push(k::E_PATH, 0, 0, st, env.ty_noncopy);
+                a.deref_expr(st, env.ty_noncopy, |a, d| {
+                    a.local_path(d, r, env.ty_ref_noncopy);
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+    }
 }

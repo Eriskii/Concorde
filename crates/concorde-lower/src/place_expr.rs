@@ -211,7 +211,7 @@ impl Fx<'_, '_, '_> {
         let t = self.cx.static_ty(def)?;
         if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local") {
             let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
-            let imp = self.b.m.import(&crate::cx::macho_symbol(&raw));
+            let imp = self.import_c(&raw);
             let p = self.tmp(TY_PTR);
             self.b.got_addr(p, imp);
             return Ok((Pl::ptr(p), t));

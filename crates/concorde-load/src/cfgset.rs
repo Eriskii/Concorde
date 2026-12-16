@@ -1,84 +1,12 @@
 //! The set of enabled cfgs of one crate: target cfgs, features and build-script cfgs.
 
 use crate::graph::CrateSpec;
+use crate::target::{CFG_AARCH64_APPLE_DARWIN, TargetSpec};
 
 /// `rustc --print cfg --target aarch64-apple-darwin -C opt-level=3` (with `RUSTC_BOOTSTRAP=1`, so the unstable
 /// ones are listed too), in rustc's order. `debug_assertions`, `overflow_checks` and `ub_checks` are absent: the
-/// std crates are built in release mode. `tests/graph_derive.rs` compares this list with the real compiler's.
-pub static TARGET_CFG: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=aarch64",
-    "target_endian=little",
-    "target_env=",
-    "target_family=unix",
-    "target_feature=aes",
-    "target_feature=crc",
-    "target_feature=dit",
-    "target_feature=dotprod",
-    "target_feature=dpb",
-    "target_feature=dpb2",
-    "target_feature=fcma",
-    "target_feature=fhm",
-    "target_feature=flagm",
-    "target_feature=flagm2",
-    "target_feature=fp16",
-    "target_feature=frintts",
-    "target_feature=jsconv",
-    "target_feature=lor",
-    "target_feature=lse",
-    "target_feature=lse2",
-    "target_feature=neon",
-    "target_feature=paca",
-    "target_feature=pacg",
-    "target_feature=pan",
-    "target_feature=pmuv3",
-    "target_feature=ras",
-    "target_feature=rcpc",
-    "target_feature=rcpc2",
-    "target_feature=rdm",
-    "target_feature=sb",
-    "target_feature=sha2",
-    "target_feature=sha3",
-    "target_feature=ssbs",
-    "target_feature=v8.1a",
-    "target_feature=v8.2a",
-    "target_feature=v8.3a",
-    "target_feature=v8.4a",
-    "target_feature=vh",
-    "target_has_atomic",
-    "target_has_atomic=128",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=128",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=128",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=mach-o",
-    "target_os=macos",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=apple",
-    "unix",
-];
+/// std crates are built in release mode. For any target, use [`TargetSpec::target_cfg`].
+pub static TARGET_CFG: &[&str] = CFG_AARCH64_APPLE_DARWIN;
 
 /// Cfgs rustc adds for an unoptimized build with debug assertions (its default): what a user crate gets.
 pub static DEBUG_CFG: &[&str] = &["debug_assertions", "overflow_checks", "ub_checks"];
@@ -214,25 +142,31 @@ impl CfgSet {
         out
     }
 
-    /// The cfgs every crate has: the target's.
+    /// The cfgs every crate has on the host target (`aarch64-apple-darwin`).
     pub fn target() -> Self {
-        static BASE: std::sync::OnceLock<CfgSet> = std::sync::OnceLock::new();
-        BASE.get_or_init(|| {
-            let mut s = CfgSet::new();
-            for c in TARGET_CFG {
-                s.insert_str(c);
-            }
-            s
-        })
-        .clone()
+        Self::for_target(TargetSpec::HOST)
+    }
+
+    /// The cfgs every crate has on `target`.
+    pub fn for_target(target: TargetSpec) -> Self {
+        static BASE: [std::sync::OnceLock<CfgSet>; 7] = [const { std::sync::OnceLock::new() }; 7];
+        BASE[target.index()]
+            .get_or_init(|| {
+                let mut s = CfgSet::new();
+                for c in target.target_cfg() {
+                    s.insert_str(c);
+                }
+                s
+            })
+            .clone()
     }
 
     /// The target cfgs plus `DEBUG_CFG`.
-    fn target_debug() -> Self {
-        static BASE_DEBUG: std::sync::OnceLock<CfgSet> = std::sync::OnceLock::new();
-        BASE_DEBUG
+    pub fn for_target_debug(target: TargetSpec) -> Self {
+        static BASE_DEBUG: [std::sync::OnceLock<CfgSet>; 7] = [const { std::sync::OnceLock::new() }; 7];
+        BASE_DEBUG[target.index()]
             .get_or_init(|| {
-                let mut s = Self::target();
+                let mut s = Self::for_target(target);
                 for c in DEBUG_CFG {
                     s.insert_str(c);
                 }
@@ -241,11 +175,20 @@ impl CfgSet {
             .clone()
     }
 
-    /// The cfgs a std-graph crate is compiled with: the target's, its features and its build-script cfgs.
+    /// The cfgs a std-graph crate is compiled with on the host target.
     pub fn for_std_crate(spec: &CrateSpec) -> Self {
-        let mut s = Self::target();
+        Self::for_std_crate_target(spec, TargetSpec::HOST)
+    }
+
+    /// The cfgs a std-graph crate is compiled with on `target`: the target's, its features and its build-script cfgs.
+    pub fn for_std_crate_target(spec: &CrateSpec, target: TargetSpec) -> Self {
+        let mut s = Self::for_target(target);
         for f in spec.features {
             s.insert(b"feature", Some(f.as_bytes()));
+        }
+        if target.no_std_only && spec.name == "compiler_builtins" {
+            // `compiler-builtins/build.rs` forces `feature="mem"` on `*-none` targets (no libc memcpy/memset).
+            s.insert(b"feature", Some(b"mem"));
         }
         for c in spec.cfgs {
             s.insert(c.as_bytes(), None);
@@ -253,12 +196,18 @@ impl CfgSet {
         s
     }
 
-    /// The cfgs of a user crate: the target's, optionally the debug ones, and extra `--cfg` strings / features.
+    /// The cfgs of a user crate on the host target: the target's, optionally the debug ones, and extra `--cfg` / features.
     pub fn for_user_crate(debug: bool, features: &[String], cfgs: &[String]) -> Self {
-        // `panic="abort"` among the cfgs (`-C panic=abort`) replaces the target's `panic="unwind"`.
-        let mut s = if cfgs.iter().any(|c| c == "panic=abort") {
+        Self::for_user_crate_target(TargetSpec::HOST, debug, features, cfgs)
+    }
+
+    /// The cfgs of a user crate on `target`: the target's, optionally the debug ones, and extra `--cfg` strings / features.
+    pub fn for_user_crate_target(target: TargetSpec, debug: bool, features: &[String], cfgs: &[String]) -> Self {
+        // Explicit `panic=abort` or `panic=unwind` among the cfgs (`-C panic=...`) replaces the target's default panic cfg.
+        let override_panic = cfgs.iter().any(|c| c == "panic=abort" || c == "panic=unwind");
+        let mut s = if override_panic {
             let mut s = CfgSet::new();
-            for c in TARGET_CFG.iter().filter(|&&c| c != "panic=unwind") {
+            for c in target.target_cfg().iter().filter(|&&c| c != "panic=unwind" && c != "panic=abort") {
                 s.insert_str(c);
             }
             if debug {
@@ -268,9 +217,9 @@ impl CfgSet {
             }
             s
         } else if debug {
-            Self::target_debug()
+            Self::for_target_debug(target)
         } else {
-            Self::target()
+            Self::for_target(target)
         };
         for f in features {
             s.insert(b"feature", Some(f.as_bytes()));

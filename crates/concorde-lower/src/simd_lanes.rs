@@ -37,7 +37,7 @@ impl Fx<'_, '_, '_> {
 
     /// A per-lane call of the libm function `c` (`floor`, `fmax`, ..; the `f` suffix added for `f32` lanes).
     fn lane_libm(&mut self, c: &str, fty: u8, args: &[Slot]) -> Slot {
-        let imp = self.b.m.import(&format!("_{c}{}", if fty == TY_F32 { "f" } else { "" }));
+        let imp = self.import_c(&format!("{c}{}", if fty == TY_F32 { "f" } else { "" }));
         for (i, &s) in args.iter().enumerate() {
             self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);
         }

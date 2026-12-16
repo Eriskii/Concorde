@@ -342,9 +342,20 @@ impl CodegenOpts {
     }
 }
 
+/// Resolves `--target TRIPLE` (last wins), defaulting to `TargetSpec::HOST` when omitted.
+pub(crate) fn parse_target(args: &[String]) -> Result<concorde_load::TargetSpec, String> {
+    let Some(t) = long_values(args, "--target").pop() else {
+        return Ok(concorde_load::TargetSpec::HOST);
+    };
+    concorde_load::TargetSpec::from_triple(&t).ok_or_else(|| {
+        let supported: Vec<&str> = concorde_load::TargetSpec::ALL.iter().map(|s| s.triple).collect();
+        format!("unsupported target `{t}` (supported: {})", supported.join(", "))
+    })
+}
+
 /// The build settings of a command line (`concorde build`'s or rustc's), with `edition` when it names none: the user
 /// crate's edition and extra `--cfg`s (`name` or `name="value"`), its codegen options, libraries and names.
-fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
+fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> pipeline::Cfg {
     let edition = match long_values(args, "--edition").last() {
         Some(e) => e.parse().unwrap_or_else(|_| usage()),
         None => edition,
@@ -379,11 +390,17 @@ fn cfg_of(args: &[String], edition: u16) -> pipeline::Cfg {
         }
     });
     let opt_mode = cg.effective_opt_mode(build_script);
+    let panic_abort = match cg.last("panic") {
+        Some(Some("abort")) => true,
+        Some(Some("unwind")) => false,
+        _ => target.panic_abort_default,
+    };
     pipeline::Cfg {
+        target,
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
-        // rustc's `-C panic=abort` (`-Cpanic=abort`).
-        panic_abort: cg.iter().any(|(k, v)| k == "panic" && v.as_deref() == Some("abort")),
+        // rustc's `-C panic=abort|unwind` (`-Cpanic=abort`), defaulting to `target.panic_abort_default`.
+        panic_abort,
         debug_assertions: cg.debug_assertions(),
         ub_checks,
         overflow_checks: cg.overflow_checks(),
@@ -427,9 +444,10 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--timings] [--units SPEC] [--edition N] [--cfg SPEC]... [--test] \
-         [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... [--extern NAME[=PATH]]... [-L DIR]... \
-         [--crate-name N] [--crate-type T] [--out-dir DIR] | concorde scoreboard [file.rs] [-o out]"
+        "usage: concorde build file.rs -o out [--target TRIPLE] [--timings] [--units SPEC] [--edition N] \
+         [--cfg SPEC]... [--test] [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... \
+         [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR] \
+         | concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
 }
@@ -481,8 +499,15 @@ fn main() {
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
     let file_arg = args.get(2..).and_then(rustc::input).filter(|a| a != "-");
     let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
+    let target = match parse_target(&args) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("concorde: error: {e}");
+            std::process::exit(1);
+        }
+    };
     // The user crate's edition: `--edition`, default 2021 here.
-    let mut cfg = cfg_of(&args, 2021);
+    let mut cfg = cfg_of(&args, 2021, target);
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).
     let mut scratch: Option<std::path::PathBuf> = None;
     match mode {
@@ -636,11 +661,17 @@ mod tests {
             (&["-O999"], 250, false, true), (&["-O3", "--fast"], opt_mode::FAST, true, false),
             (&["--fast", "-O2"], opt_mode::O2, false, true),
         ] {
-            let c = cfg_of(&args(a), 2021);
+            let c = cfg_of(&args(a), 2021, concorde_load::TargetSpec::HOST);
             assert_eq!((c.opt_mode, c.debug_assertions, c.overflow_checks, c.optimize), (want_mode, want_dbg, want_dbg, want_opt), "args={a:?}");
         }
-        assert!(!cfg_of(&args(&["--fast"]), 2021).no_borrowck);
-        assert!(cfg_of(&args(&["--fast", "--no-borrowck"]), 2021).no_borrowck);
+        assert!(!cfg_of(&args(&["--fast"]), 2021, concorde_load::TargetSpec::HOST).no_borrowck);
+        assert!(cfg_of(&args(&["--fast", "--no-borrowck"]), 2021, concorde_load::TargetSpec::HOST).no_borrowck);
+        // Bare-metal target defaults to panic=abort unless `-C panic=unwind` overrides.
+        let bare = cfg_of(&args(&[]), 2021, concorde_load::TargetSpec::AARCH64_UNKNOWN_NONE);
+        assert!(bare.panic_abort);
+        assert!(bare.target.no_std_only);
+        assert!(parse_target(&args(&["--target", "aarch64-unknown-linux-gnu"])).unwrap().is_elf());
+        assert!(parse_target(&args(&["--target=sparc64-unknown-none"])).is_err());
     }
 
     #[test]

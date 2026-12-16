@@ -249,7 +249,7 @@ impl Fx<'_, '_, '_> {
                 k::B_DIV => OP_FDIV,
                 // `%` is C's `fmod` (LLVM's `frem`).
                 k::B_REM => {
-                    let imp = self.b.m.import(if fty == TY_F32 { "_fmodf" } else { "_fmod" });
+                    let imp = self.import_c(if fty == TY_F32 { "fmodf" } else { "fmod" });
                     self.b.op(OP_ARGF, fty, 0, 0, l, 0);
                     self.b.op(OP_ARGF, fty, 1, 0, r, 0);
                     self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);

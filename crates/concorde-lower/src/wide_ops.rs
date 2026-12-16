@@ -37,7 +37,7 @@ impl Fx<'_, '_, '_> {
                 self.set_flag(flag, 0);
                 let done = self.b.new_block();
                 self.b.jmp_cmp(OP_JMP_EQ, ty, l, z, done);
-                let q = self.libcall128("___udivti3", &[(ty, d), (ty, l)]);
+                let q = self.libcall128("__udivti3", &[(ty, d), (ty, l)]);
                 self.b.bin(OP_ICMP_NE, ty, flag, q, r);
                 self.enter(done);
             }
@@ -142,10 +142,10 @@ impl Fx<'_, '_, '_> {
             }
             "unchecked_div" | "unchecked_rem" | "exact_div" => {
                 let f = match (name == "unchecked_rem", signed) {
-                    (false, false) => "___udivti3",
-                    (false, true) => "___divti3",
-                    (true, false) => "___umodti3",
-                    (true, true) => "___modti3",
+                    (false, false) => "__udivti3",
+                    (false, true) => "__divti3",
+                    (true, false) => "__umodti3",
+                    (true, true) => "__modti3",
                 };
                 V::Sc(self.libcall128(f, &[(ty, a), (ty, b.0)]), ty)
             }

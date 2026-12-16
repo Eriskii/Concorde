@@ -2896,3 +2896,25 @@ fn direct_reg_const_and_narrow_bitwise_xori_twin_and_execute() {
     }
     t.exec_both(&m, "w37_const_xori", "ok\n");
 }
+
+#[test]
+fn tls_local_exec_identical() {
+    // GPU Rule 0 proof: Linux ARM64 Local-Exec `OP_TLSADDR` variants 1 (< 16 MiB) & 2 (>= 16 MiB) emit byte-identical
+    // machine code on both CPU and Metal GPU (and register-cache forwarding / spill works cleanly).
+    let t = Twin::new();
+    let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+    let entry = m.declare_func();
+    let mut b = FuncBuilder::new(&mut m, entry, 0);
+    let _ = b.block();
+    let s1 = b.slot(TY_PTR);
+    let s2 = b.slot(TY_PTR);
+    let s3 = b.slot(TY_PTR);
+    b.op(OP_TLSADDR, TY_PTR, 1, s1, 0x10, 0);
+    b.op(OP_TLSADDR, TY_PTR, 1, s2, 0x12_3450, 0);
+    b.op(OP_TLSADDR, TY_PTR, 2, s3, 0x0234_5678, 0);
+    let z = b.konst_new(TY_I32, 0);
+    b.ret_val(TY_I32, z);
+    b.finish();
+    m.entry_func = 0;
+    assert!(t.both(&m, "tls_local_exec").is_some(), "GPU == CPU byte-identical for OP_TLSADDR variants 1 & 2");
+}

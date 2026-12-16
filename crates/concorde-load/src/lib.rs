@@ -21,11 +21,13 @@ pub mod payload;
 mod pending;
 mod stream;
 pub mod symbols;
+pub mod target;
 pub mod toks;
 pub mod walk;
 pub use driver::Loader;
 pub use output::{Capacity, LibCrate, LoadOptions, Loaded, UserCrate};
 pub use stream::{StreamStats, gpu_lex_files_count, prewarm_gpu_lexer, warm_gpu_lexer};
+pub use target::{Arch, Env, ObjFormat, Os, TargetSpec};
 
 /// The standard library's sources of the `rustc` on `PATH` (`<sysroot>/lib/rustlib/src/rust/library`), for tools and
 /// tests (a build gets its library directory from the driver).

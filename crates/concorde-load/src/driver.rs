@@ -6,6 +6,7 @@ use crate::output::*;
 use crate::parser::{CpuHeaderParser, HeaderParser};
 use crate::pending::{PendKind, Pending};
 use crate::symbols::SymTab;
+use crate::target::TargetSpec;
 use crate::toks::NONE;
 use concorde_cpu::{Pool, PoolConfig};
 use concorde_lex::cpu::{CpuLexer, SrcRegion};
@@ -144,16 +145,19 @@ impl Loader {
     /// Loads the std graph (and the user crate, if any): every file, level by level, into one set of columns.
     pub fn load(&self, opts: LoadOptions) -> Result<Loaded, String> {
         let t0 = Instant::now();
+        let target = opts.target;
         let n_std = STD_GRAPH.len();
         let total_crates = n_std + opts.libs.len() + usize::from(opts.user.is_some());
         let mut crates = Vec::with_capacity(total_crates);
         let mut crate_cfg = Vec::with_capacity(total_crates);
         let mut roots: Vec<(u16, std::path::PathBuf)> = Vec::with_capacity(total_crates);
         for (i, spec) in STD_GRAPH.iter().enumerate() {
-            let cfg = CfgSet::for_std_crate(spec);
-            crates.push(std_crate_row(spec, &cfg));
+            let cfg = CfgSet::for_std_crate_target(spec, target);
+            crates.push(std_crate_row(spec, &cfg, target));
             crate_cfg.push(cfg);
-            let wanted = if graph::PROC_MACRO_CRATES.contains(&spec.name) {
+            let wanted = if target.no_std_only {
+                matches!(spec.name, "core" | "alloc" | "compiler_builtins")
+            } else if graph::PROC_MACRO_CRATES.contains(&spec.name) {
                 opts.proc_macro
             } else if graph::TEST_CRATES.contains(&spec.name) {
                 opts.test
@@ -168,7 +172,7 @@ impl Loader {
         for (i, lib) in opts.libs.iter().enumerate() {
             let id = (n_std + i) as u16;
             let deps = lib.externs.iter().map(|(n, l)| (n.clone(), (n_std + l) as u16));
-            let cfg = CfgSet::for_user_crate(lib.krate.debug, &lib.krate.features, &lib.krate.cfgs);
+            let cfg = CfgSet::for_user_crate_target(target, lib.krate.debug, &lib.krate.features, &lib.krate.cfgs);
             crates.push(user_crate_row(&lib.krate, deps, lib.env.clone(), &cfg));
             crate_cfg.push(cfg);
             roots.push((id, lib.krate.root.clone()));
@@ -176,7 +180,7 @@ impl Loader {
         let user_id = (n_std + opts.libs.len()) as u16;
         if let Some(u) = &opts.user {
             let deps = opts.user_externs.iter().map(|(n, l)| (n.clone(), (n_std + l) as u16));
-            let cfg = CfgSet::for_user_crate(u.debug, &u.features, &u.cfgs);
+            let cfg = CfgSet::for_user_crate_target(target, u.debug, &u.features, &u.cfgs);
             crates.push(user_crate_row(u, deps, Vec::new(), &cfg));
             crate_cfg.push(cfg);
             roots.push((user_id, u.root.clone()));
@@ -290,7 +294,7 @@ fn user_crate_row(
     }
 }
 
-fn std_crate_row(spec: &CrateSpec, cfg: &CfgSet) -> CrateRow {
+fn std_crate_row(spec: &CrateSpec, cfg: &CfgSet, target: TargetSpec) -> CrateRow {
     CrateRow {
         name: spec.name.to_string(),
         edition: spec.edition,
@@ -298,7 +302,14 @@ fn std_crate_row(spec: &CrateSpec, cfg: &CfgSet) -> CrateRow {
         root_file: NONE,
         root_module: NONE,
         deps: spec.deps.iter().map(|(n, c)| (n.to_string(), graph::crate_id(c).expect("known crate"))).collect(),
-        env: spec.env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        env: spec
+            .env
+            .iter()
+            .map(|&(k, v)| {
+                let v = if k == "STD_ENV_ARCH" { target.arch.as_str() } else { v };
+                (k.to_string(), v.to_string())
+            })
+            .collect(),
         cfgs: cfg.to_strings(),
     }
 }

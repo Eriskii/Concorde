@@ -153,7 +153,7 @@ pub(crate) fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
 /// before this call, shifted by `rel_base`) into `recs`, returning the first call op whose landing pad names a block
 /// that does not exist (if any). Reuses `sites` across functions in a chunk to avoid per-function heap churn.
 #[allow(clippy::too_many_arguments)]
-fn push_lsda_of(
+pub(crate) fn push_lsda_of(
     ops: &[Op],
     blocks: &[u32],
     s: u32,

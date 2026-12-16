@@ -140,7 +140,7 @@ fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     u64::try_from(v).ok()
 }
 
-/// Size and alignment of a primitive type on this target (aarch64-apple-darwin; `u128` is 16-aligned).
+/// Size and alignment of a primitive type on all 64-bit 1.0 targets (`aarch64` and `x86_64`; `u128` is 16-aligned).
 fn prim_layout(name: &str) -> Option<(u64, u64)> {
     let s = match name {
         "u8" | "i8" | "bool" => 1,

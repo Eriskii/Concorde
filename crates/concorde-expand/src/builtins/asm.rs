@@ -60,7 +60,10 @@ struct ParsedOp {
     dir: Dir,
     class: AsmRegClass,
     explicit_reg: Option<u8>,
+    /// `0..8` ABI slot passed to `concorde-lower` (`AsmIn::reg` / `AsmOut::reg`).
     reg: u8,
+    /// Actual physical register used in the assembled instructions (differs from `reg` for bridged `x8..=x11`).
+    asm_reg: u8,
     const_val: Option<String>,
     in_expr: Option<(usize, usize)>,
     out_expr: Option<(usize, usize)>,
@@ -147,8 +150,12 @@ fn parse_explicit_reg(s: &str) -> Result<(AsmRegClass, u8), String> {
         _ => return Err(format!("unsupported asm! explicit register `\"{s}\"`")),
     };
     let n: u8 = s[1..].parse().map_err(|_| format!("unsupported asm! explicit register `\"{s}\"`"))?;
-    if n >= 8 {
-        return Err(format!("unsupported asm! explicit register `\"{s}\"` (only registers 0..8 supported)"));
+    let limit = match class {
+        AsmRegClass::Reg => 12, // `x0..x7` direct + `x8..x11` bridged (Linux ARM64 `svc #0` syscall number in `x8`)
+        AsmRegClass::Vreg => 8,
+    };
+    if n >= limit {
+        return Err(format!("unsupported asm! explicit register `\"{s}\"` (only registers 0..{limit} supported)"));
     }
     Ok((class, n))
 }
@@ -184,6 +191,10 @@ fn is_wildcard(ex: &Expander, lo: usize, hi: usize) -> bool {
 /// [`InlineAsm`] in `ex.inline_asms`, and emits the marker block directly into `ex.toks` (taking 0 hygiene contexts,
 /// matching `builtin_ctxs(BI_ASM) == 0`).
 pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
+    let cr = ex.crate_of(call.node) as usize;
+    if ex.crates[cr].cfg.has("target_arch=x86_64") {
+        return expand_x86_64_typecheck(ex, call);
+    }
     let (lo, hi) = call.args;
     let parts = split_commas(&ex.toks, lo, hi);
     if parts.is_empty() {
@@ -256,6 +267,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
                 class: AsmRegClass::Reg,
                 explicit_reg: None,
                 reg: 0,
+                asm_reg: 0,
                 const_val: Some(val),
                 in_expr: None,
                 out_expr: None,
@@ -315,6 +327,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             class,
             explicit_reg,
             reg: 0,
+            asm_reg: 0,
             const_val: None,
             in_expr,
             out_expr,
@@ -322,28 +335,31 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         });
     }
 
-    // Two-pass physical register allocation (`0..8` per class): reserve explicit registers first, then assign
-    // distinct physical indices to every remaining register operand slot.
+    // Two-pass physical register allocation (`0..8` per class): reserve explicit `0..8` registers first, then assign
+    // distinct `0..8` slots to remaining operands (and bridge explicit `x8..=x11` via `mov` around the body).
     let mut used_reg = 0u8;
     let mut used_vreg = 0u8;
     for op in &mut ops {
         if op.dir == Dir::Const {
             continue;
         }
-        if let Some(r) = op.explicit_reg {
+        if let Some(r) = op.explicit_reg
+            && r < 8
+        {
             let mask = match op.class {
                 AsmRegClass::Reg => &mut used_reg,
                 AsmRegClass::Vreg => &mut used_vreg,
             };
             *mask |= 1 << r;
             op.reg = r;
+            op.asm_reg = r;
         }
     }
     for op in &mut ops {
         if op.dir == Dir::Const {
             continue;
         }
-        if op.explicit_reg.is_none() {
+        if op.explicit_reg.is_none_or(|r| r >= 8) {
             let mask = match op.class {
                 AsmRegClass::Reg => &mut used_reg,
                 AsmRegClass::Vreg => &mut used_vreg,
@@ -354,6 +370,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             }
             *mask |= 1 << free;
             op.reg = free;
+            op.asm_reg = op.explicit_reg.unwrap_or(free);
         }
     }
 
@@ -371,7 +388,24 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         return Ok(());
     }
 
-    let insns = assemble_template(&stripped)?;
+    let mut insns = Vec::new();
+    for op in &ops {
+        if op.class == AsmRegClass::Reg && op.asm_reg != op.reg && op.in_expr.is_some() {
+            // mov x{asm_reg}, x{reg}
+            insns.push(0xAA00_03E0 | ((op.reg as u32) << 16) | (op.asm_reg as u32));
+        }
+    }
+    insns.extend(assemble_template(&stripped)?);
+    for op in &ops {
+        if op.class == AsmRegClass::Reg
+            && op.asm_reg != op.reg
+            && matches!(op.dir, Dir::Out | Dir::InOut)
+            && !op.discard
+        {
+            // mov x{reg}, x{asm_reg}
+            insns.push(0xAA00_03E0 | ((op.asm_reg as u32) << 16) | (op.reg as u32));
+        }
+    }
 
     let mut inputs = Vec::new();
     let mut in_exprs = Vec::new();
@@ -393,7 +427,103 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
     let asm_idx = ex.inline_asms.len();
     ex.inline_asms.push(InlineAsm { insns, inputs, outputs, noreturn });
 
-    emit_asm_block(ex, call, asm_idx, &in_exprs, &out_exprs);
+    emit_asm_block(ex, call, Some(asm_idx), &in_exprs, &out_exprs, false);
+    Ok(())
+}
+
+/// Wave 40 `x86_64` type-check expansion for `asm!(...)`: parses operands (`in`/`out`/`lateout`/`inout`/`inlateout`/
+/// `const`/`sym`/`options`/`clobber_abi`) and emits a well-typed markerless block so 100% of `x86_64` `std` bodies
+/// expand and type-check cleanly ahead of Wave 41's x86_64 machine-code backend.
+fn expand_x86_64_typecheck(ex: &mut Expander, call: &Call) -> Result<(), String> {
+    let (lo, hi) = call.args;
+    let parts = split_commas(&ex.toks, lo, hi);
+    if parts.is_empty() {
+        return Err("asm! requires at least a template string".into());
+    }
+    let mut idx = 0;
+    while idx < parts.len() && is_template_arg(ex, parts[idx].0, parts[idx].1) {
+        idx += 1;
+    }
+    if idx == 0 {
+        return Err("asm! requires at least a template string".into());
+    }
+    let mut noreturn = false;
+    let mut in_exprs = Vec::new();
+    let mut out_exprs = Vec::new();
+    for &(a, b) in &parts[idx..] {
+        let (a, b) = strip_invis(ex, a, b);
+        if a >= b {
+            continue;
+        }
+        let t = &ex.toks;
+        if t.kind[a] != kind::IDENT {
+            return Err("expected asm! operand or `options(...)`".into());
+        }
+        let first = ex.sym_text(t.aux[a]);
+        if first == "options" && a + 1 < b && t.kind[a + 1] == kind::OPEN_PAREN {
+            let close = group_end(&t.view(), a + 1, b);
+            for (oa, ob) in split_commas(t, a + 2, close) {
+                let (oa, ob) = strip_invis(ex, oa, ob);
+                if oa < ob && ob == oa + 1 && t.kind[oa] == kind::IDENT && ex.sym_text(t.aux[oa]) == "noreturn" {
+                    noreturn = true;
+                }
+            }
+            continue;
+        }
+        if first == "clobber_abi" && a + 1 < b && t.kind[a + 1] == kind::OPEN_PAREN {
+            continue;
+        }
+        let p = if is_eq_punct(t, a + 1, b) {
+            if a + 2 >= b || t.kind[a + 2] != kind::IDENT {
+                return Err("expected asm! operand direction after `=`".into());
+            }
+            a + 2
+        } else {
+            a
+        };
+        let dir_kw = ex.sym_text(t.aux[p]);
+        match dir_kw.as_str() {
+            "const" | "sym" | "label" => continue,
+            "in" | "out" | "lateout" | "inout" | "inlateout" => {}
+            other => return Err(format!("expected asm! operand direction, found `{other}`")),
+        }
+        if p + 1 >= b || t.kind[p + 1] != kind::OPEN_PAREN {
+            return Err(format!("expected `(<reg>)` after asm! `{dir_kw}`"));
+        }
+        let close = group_end(&t.view(), p + 1, b);
+        let (elo, ehi) = strip_invis(ex, close + 1, b);
+        if elo >= ehi {
+            return Err(format!("missing expression for asm! `{dir_kw}` operand"));
+        }
+        match dir_kw.as_str() {
+            "in" => in_exprs.push((elo, ehi)),
+            "out" | "lateout" => {
+                if !is_wildcard(ex, elo, ehi) {
+                    out_exprs.push((elo, ehi));
+                }
+            }
+            "inout" | "inlateout" => {
+                if let Some(arrow) = find_fat_arrow(t, elo, ehi) {
+                    let (ilo, ihi) = strip_invis(ex, elo, arrow);
+                    let (olo, ohi) = strip_invis(ex, arrow + 2, ehi);
+                    if ilo < ihi {
+                        in_exprs.push((ilo, ihi));
+                    }
+                    if olo < ohi && !is_wildcard(ex, olo, ohi) {
+                        out_exprs.push((olo, ohi));
+                    }
+                } else {
+                    in_exprs.push((elo, ehi));
+                    out_exprs.push((elo, ehi));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    if in_exprs.is_empty() && out_exprs.is_empty() && !noreturn {
+        return Ok(());
+    }
+    emit_asm_block(ex, call, None, &in_exprs, &out_exprs, noreturn);
     Ok(())
 }
 
@@ -487,7 +617,7 @@ fn substitute_template(template: &str, ops: &[ParsedOp]) -> Result<String, Strin
                     }
                 };
                 out.push(prefix);
-                out.push_str(&op.reg.to_string());
+                out.push_str(&op.asm_reg.to_string());
                 i = end + 1;
             }
             b'}' => {
@@ -549,7 +679,30 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
         "wfi" if ops.is_empty() => Ok(0xD503_207F),
         "sev" if ops.is_empty() => Ok(0xD503_209F),
         "sevl" if ops.is_empty() => Ok(0xD503_20BF),
+        "csdb" if ops.is_empty() => Ok(0xD503_229F),
         "sb" if ops.is_empty() => Ok(0xD503_30FF),
+        "clrex" => {
+            let imm = if ops.is_empty() {
+                15
+            } else if ops.len() == 1 {
+                let v = parse_imm_u32(ops[0]).ok_or_else(|| format!("invalid immediate in `{line}`"))?;
+                if v > 15 {
+                    return Err(format!("clrex immediate out of range in `{line}`"));
+                }
+                v
+            } else {
+                return Err(format!("expected 0 or 1 operand in `{line}`"));
+            };
+            Ok(0xD503_305F | (imm << 8))
+        }
+        "hint" => {
+            need(1)?;
+            let imm = parse_imm_u32(ops[0]).ok_or_else(|| format!("invalid immediate in `{line}`"))?;
+            if imm > 127 {
+                return Err(format!("hint immediate out of range in `{line}`"));
+            }
+            Ok(0xD503_201F | (imm << 5))
+        }
         "isb" => {
             if ops.is_empty() || (ops.len() == 1 && ops[0].eq_ignore_ascii_case("sy")) {
                 Ok(0xD503_3FDF)
@@ -571,15 +724,21 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
                 .ok_or_else(|| format!("unsupported AArch64 barrier option `{}` in `{line}`", ops[0]))?;
             Ok((if mnem == "dmb" { 0xD503_30BF } else { 0xD503_309F }) | (crm << 8))
         }
-        "brk" => {
+        "brk" | "svc" | "hvc" | "smc" | "udf" => {
             if ops.len() != 1 {
                 return Err(format!("expected immediate in `{line}`"));
             }
             let imm = parse_imm_u32(ops[0]).ok_or_else(|| format!("invalid immediate in `{line}`"))?;
             if imm > 0xFFFF {
-                return Err(format!("brk immediate out of range in `{line}`"));
+                return Err(format!("{mnem} immediate out of range in `{line}`"));
             }
-            Ok(0xD420_0000 | (imm << 5))
+            match mnem.as_str() {
+                "brk" => Ok(0xD420_0000 | (imm << 5)),
+                "svc" => Ok(0xD400_0001 | (imm << 5)),
+                "hvc" => Ok(0xD400_0002 | (imm << 5)),
+                "smc" => Ok(0xD400_0003 | (imm << 5)),
+                _ => Ok(imm),
+            }
         }
         "fcvt" => {
             need(2)?;
@@ -797,6 +956,13 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
                 "fpcr" => 0xD53B_4400,
                 "fpsr" => 0xD53B_4420,
                 "dit" => 0xD53B_42A0,
+                "nzcv" => 0xD53B_4200,
+                "daif" => 0xD53B_4220,
+                "dczid_el0" => 0xD53B_00E0,
+                "ctr_el0" => 0xD53B_0020,
+                "midr_el1" => 0xD538_0000,
+                "mpidr_el1" => 0xD538_00A0,
+                "currentel" => 0xD538_4240,
                 other => return Err(format!("unsupported AArch64 sysreg `{other}` in `{line}`")),
             };
             Ok(base | rd)
@@ -817,9 +983,12 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
                 return Err(format!("msr source must be 64-bit x-register in `{line}`"));
             }
             let base = match sysreg.as_str() {
+                "tpidr_el0" => 0xD51B_D040,
                 "fpcr" => 0xD51B_4400,
                 "fpsr" => 0xD51B_4420,
                 "dit" => 0xD51B_42A0,
+                "nzcv" => 0xD51B_4200,
+                "daif" => 0xD51B_4220,
                 other => return Err(format!("unsupported AArch64 sysreg `{other}` in `{line}`")),
             };
             Ok(base | rn)
@@ -950,9 +1119,10 @@ fn parse_imm_u32(s: &str) -> Option<u32> {
 fn emit_asm_block(
     ex: &mut Expander,
     call: &Call,
-    asm_idx: usize,
+    asm_idx: Option<usize>,
     in_exprs: &[(usize, usize)],
     out_exprs: &[(usize, usize)],
+    emit_never: bool,
 ) {
     let t = call.path_tok as usize;
     let span = (ex.toks.lo[t], ex.toks.hi[t]);
@@ -978,14 +1148,16 @@ fn emit_asm_block(
     delim(ex, '{');
 
     // `let __concorde_asm_id: usize = <asm_idx>;`
-    ident(ex, "let");
-    ident(ex, "__concorde_asm_id");
-    punct(ex, ':', false);
-    ident(ex, "usize");
-    punct(ex, '=', false);
-    let (ilo, ihi) = ex.src.add(asm_idx.to_string().as_bytes());
-    ex.toks.push(kind::LIT_INT, 0, ilo, ihi, NO_SYM, 0);
-    punct(ex, ';', false);
+    if let Some(asm_idx) = asm_idx {
+        ident(ex, "let");
+        ident(ex, "__concorde_asm_id");
+        punct(ex, ':', false);
+        ident(ex, "usize");
+        punct(ex, '=', false);
+        let (ilo, ihi) = ex.src.add(asm_idx.to_string().as_bytes());
+        ex.toks.push(kind::LIT_INT, 0, ilo, ihi, NO_SYM, 0);
+        punct(ex, ';', false);
+    }
 
     // `let _ = (&(<in_0>), ...);` or `let _ = ();`
     ident(ex, "let");
@@ -1021,6 +1193,12 @@ fn emit_asm_block(
         delim(ex, ')');
         delim(ex, '}');
         punct(ex, ';', false);
+    }
+
+    if emit_never {
+        ident(ex, "loop");
+        delim(ex, '{');
+        delim(ex, '}');
     }
 
     delim(ex, '}');

@@ -1,7 +1,7 @@
 //! cfg predicates read from source text, for the checks the rustc entry point makes before anything is loaded
 //! (`rustc.rs`: a crate root's `#![feature]`, also behind `#![cfg_attr(pred, ..)]`).
 
-use concorde_load::cfgset::TARGET_CFG;
+use concorde_load::TargetSpec;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -125,16 +125,16 @@ fn parse(s: &str) -> Option<Meta> {
     Parser { t: lex(s), i: 0 }.meta(0)
 }
 
-/// Whether the cfg predicate `m` holds for a crate with `cfgs` (`key` / `key=value`) on this target.
-fn holds(m: &Meta, cfgs: &[String], depth: u32) -> bool {
+/// Whether the cfg predicate `m` holds for a crate with `cfgs` (`key` / `key=value`) on `target`.
+fn holds(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
     if depth > 32 {
         return false;
     }
     let items = m.list.as_deref().unwrap_or(&[]);
     match (m.name.as_str(), &m.value, m.list.is_some()) {
-        ("all", None, true) => items.iter().all(|x| holds(x, cfgs, depth + 1)),
-        ("any", None, true) => items.iter().any(|x| holds(x, cfgs, depth + 1)),
-        ("not", None, true) => items.len() == 1 && !holds(&items[0], cfgs, depth + 1),
+        ("all", None, true) => items.iter().all(|x| holds(x, cfgs, target, depth + 1)),
+        ("any", None, true) => items.iter().any(|x| holds(x, cfgs, target, depth + 1)),
+        ("not", None, true) => items.len() == 1 && !holds(&items[0], cfgs, target, depth + 1),
         ("true", None, false) => true,
         ("false", None, false) => false,
         (_, _, true) => false,
@@ -143,26 +143,26 @@ fn holds(m: &Meta, cfgs: &[String], depth: u32) -> bool {
                 Some(v) => format!("{k}={v}"),
                 None => k.to_string(),
             };
-            cfgs.contains(&want) || TARGET_CFG.contains(&want.as_str())
+            cfgs.contains(&want) || target.target_cfg().contains(&want.as_str())
         }
     }
 }
 
 /// Whether the attribute `meta` enables a language feature: `feature(..)`, or `cfg_attr(pred, attrs..)` with a
 /// predicate that holds and a `feature(..)` among its attributes.
-fn enables_feature(m: &Meta, cfgs: &[String], depth: u32) -> bool {
+fn enables_feature(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
     match (m.name.as_str(), m.list.as_deref()) {
         ("feature", Some(_)) => true,
-        ("cfg_attr", Some([pred, attrs @ ..])) if depth < 32 && holds(pred, cfgs, 0) => {
-            attrs.iter().any(|a| enables_feature(a, cfgs, depth + 1))
+        ("cfg_attr", Some([pred, attrs @ ..])) if depth < 32 && holds(pred, cfgs, target, 0) => {
+            attrs.iter().any(|a| enables_feature(a, cfgs, target, depth + 1))
         }
         _ => false,
     }
 }
 
-/// Whether the inner attribute with text `attr` (inside `#![..]`) enables a feature for a crate with `cfgs`.
-pub fn attr_enables_feature(attr: &str, cfgs: &[String]) -> bool {
-    parse(attr).is_some_and(|m| enables_feature(&m, cfgs, 0))
+/// Whether the inner attribute with text `attr` (inside `#![..]`) enables a feature for a crate with `cfgs` on `target`.
+pub fn attr_enables_feature(attr: &str, cfgs: &[String], target: TargetSpec) -> bool {
+    parse(attr).is_some_and(|m| enables_feature(&m, cfgs, target, 0))
 }
 
 #[cfg(test)]
@@ -188,7 +188,17 @@ mod tests {
             ("doc = self_test!(/** ## ⚠️ Can lead to explosions */)", false),
             ("cfg_attr(feature = \"std\", doc = \"🚀\", feature(x))", true),
         ] {
-            assert_eq!(attr_enables_feature(attr, &cfgs), want, "attr={attr}");
+            assert_eq!(attr_enables_feature(attr, &cfgs, TargetSpec::HOST), want, "attr={attr}");
         }
+        assert!(attr_enables_feature(
+            "cfg_attr(all(unix, target_os = \"linux\"), feature(y))",
+            &cfgs,
+            TargetSpec::AARCH64_UNKNOWN_LINUX_GNU,
+        ));
+        assert!(!attr_enables_feature(
+            "cfg_attr(all(unix, target_os = \"macos\"), feature(y))",
+            &cfgs,
+            TargetSpec::AARCH64_UNKNOWN_LINUX_GNU,
+        ));
     }
 }

@@ -115,7 +115,10 @@ pub fn define(g: &mut Gen) {
     a.hole(K_PAGEOFF3, S_GOT_A);
     a.st(3, 0, SP, S_D);
     g.def(OP_GLOBALADDR, TY_PTR, 2, a);
-    // TlsAddr: d = &thread_local[a]: x0 = descriptor, call its thunk (`tlv_get_addr`, installed by dyld), result in x0.
+    // TlsAddr: d = &thread_local[a]:
+    // - sub 0 (Darwin Mach-O): x0 = descriptor, call its thunk (`tlv_get_addr`, installed by dyld), result in x0.
+    // - sub 1 (Linux ARM64 ELF Local-Exec, `a` = Variant-I TPREL offset < 16 MiB): `mrs x0, tpidr_el0; add lo; add hi`.
+    // - sub 2 (Linux ARM64 ELF Local-Exec, any 32-bit TPREL offset): `mrs x0, tpidr_el0; movz/movk x16; add x0, x0, x16`.
     let mut a = Asm::new();
     a.adrp_hole(0, S_TVAR_A);
     a.add_hole(true, 0, 0, false, K_PAGEOFF0, S_TVAR_A);
@@ -123,6 +126,18 @@ pub fn define(g: &mut Gen) {
     a.blr(16);
     a.st(3, 0, SP, S_D);
     g.def(OP_TLSADDR, TY_PTR, 0, a);
+    let mut a = Asm::new();
+    a.raw(0xD53B_D040, "mrs x0, tpidr_el0");
+    a.add_hole(true, 0, 0, false, K_ADD12_LO, S_A);
+    a.add_hole(true, 0, 0, true, K_ADD12_HI, S_A);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_TLSADDR, TY_PTR, 1, a);
+    let mut a = Asm::new();
+    a.raw(0xD53B_D040, "mrs x0, tpidr_el0");
+    a.movz_hole(true, 16, 0, S_A).movk_hole(true, 16, 1, S_A);
+    a.add_ext(0, 0, 16);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_TLSADDR, TY_PTR, 2, a);
     // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it; variant 1 (a frame
     // of 16 KiB or more): `a | b << 32` bytes (< 256 TiB), the stack probed every 4 KiB on the way down (as rustc's
     // inline stack probes: a frame larger than the guard page cannot jump over it), x16 the size, x17 the new `sp`.

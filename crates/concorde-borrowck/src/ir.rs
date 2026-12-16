@@ -293,6 +293,7 @@ impl Ir {
 
     #[inline]
     pub fn slot(val: u32, bucket: u8) -> u32 {
+        debug_assert!(val != NONE, "Ir::slot called with NONE");
         2 * val + bucket as u32
     }
 }

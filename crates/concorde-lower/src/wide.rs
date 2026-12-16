@@ -20,7 +20,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn libcall128(&mut self, name: &str, args: &[(u8, Slot)]) -> Slot {
-        let imp = self.b.m.import(name);
+        let imp = self.import_c(name);
         self.b.call_ext(imp, args, Some(TY_I128)).unwrap()
     }
 
@@ -90,7 +90,7 @@ impl Fx<'_, '_, '_> {
                     let z = self.konst128(0);
                     let ok = self.b.new_block();
                     self.b.jmp_cmp(OP_JMP_EQ, ty, l, z, ok);
-                    let q = self.libcall128("___udivti3", &[(ty, d), (ty, l)]);
+                    let q = self.libcall128("__udivti3", &[(ty, d), (ty, l)]);
                     self.b.jmp_cmp(OP_JMP_NE, ty, q, r, pb);
                     self.enter(ok);
                 }
@@ -117,10 +117,10 @@ impl Fx<'_, '_, '_> {
                     self.enter(ok);
                 }
                 let name = match (div, signed) {
-                    (true, false) => "___udivti3",
-                    (true, true) => "___divti3",
-                    (false, false) => "___umodti3",
-                    (false, true) => "___modti3",
+                    (true, false) => "__udivti3",
+                    (true, true) => "__divti3",
+                    (false, false) => "__umodti3",
+                    (false, true) => "__modti3",
                 };
                 let v = self.libcall128(name, &[(ty, l), (ty, r)]);
                 self.b.copy(ty, d, v);
@@ -251,12 +251,12 @@ impl Fx<'_, '_, '_> {
     /// `x as f32/f64` for a 128-bit integer via compiler-rt's `__floattisf` & co.
     pub fn wide_to_float(&mut self, x: Slot, signed: bool, f: u8) -> Slot {
         let name = match (signed, f == TY_F32) {
-            (true, true) => "___floattisf",
-            (true, false) => "___floattidf",
-            (false, true) => "___floatuntisf",
-            (false, false) => "___floatuntidf",
+            (true, true) => "__floattisf",
+            (true, false) => "__floattidf",
+            (false, true) => "__floatuntisf",
+            (false, false) => "__floatuntidf",
         };
-        let imp = self.b.m.import(name);
+        let imp = self.import_c(name);
         self.b.op(OP_ARG, TY_I128, 0, 0, x, 0);
         self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
         let d = self.tmp(f);
@@ -287,12 +287,12 @@ impl Fx<'_, '_, '_> {
         }
         self.b.place(call);
         let name = match (signed, f == TY_F32) {
-            (true, true) => "___fixsfti",
-            (true, false) => "___fixdfti",
-            (false, true) => "___fixunssfti",
-            (false, false) => "___fixunsdfti",
+            (true, true) => "__fixsfti",
+            (true, false) => "__fixdfti",
+            (false, true) => "__fixunssfti",
+            (false, false) => "__fixunsdfti",
         };
-        let imp = self.b.m.import(name);
+        let imp = self.import_c(name);
         self.b.op(OP_ARGF, f, 0, 0, x, 0);
         self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
         self.b.op(OP_RETVAL, TY_I128, 0, d, 0, 0);

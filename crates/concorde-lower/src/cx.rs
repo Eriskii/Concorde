@@ -138,6 +138,7 @@ pub struct Cx<'a> {
     pub user_krate: u32,
     pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
     pub small_reserve: u32,
+    pub target: concorde_load::TargetSpec,
     pub user_file: String,
     pub panic_abort: bool,
     pub user_ovf: bool,
@@ -233,6 +234,7 @@ impl<'a> Cx<'a> {
             mangle: Default::default(),
             inst_cache_1: FxMap::default(),
             fx_scratch: None,
+            target: concorde_load::TargetSpec::HOST,
             user_file: String::new(),
             panic_abort: false,
             user_ovf: true,
@@ -979,14 +981,48 @@ impl<'a> Cx<'a> {
             }
         }
     }
+    /// Object-file leading symbol prefix (`"_"` on Mach-O, `""` on ELF).
+    #[inline]
+    pub(crate) fn sym_prefix(&self) -> &'static str {
+        self.target.sym_prefix
+    }
+
+    /// Formats `sym` for the active target's object format (`obj_symbol`).
+    #[inline]
+    pub(crate) fn obj_symbol(&self, sym: &str) -> String {
+        obj_symbol(self.target.sym_prefix, sym)
+    }
+
+    /// Imports an unprefixed C / runtime symbol (e.g. `"memcpy"`, `"_Unwind_Resume"`, `"__udivti3"`) using the active
+    /// target's symbol prefix (`"_"` on Mach-O, `""` on ELF), without heap allocation for short names.
+    #[inline]
+    pub(crate) fn import_c(&self, m: &mut ModuleBuf, sym: &str) -> concorde_codegen::ir::Import {
+        if let Some(raw) = sym.strip_prefix('\x01') {
+            return m.import(raw);
+        }
+        let prefix = self.target.sym_prefix;
+        if prefix.is_empty() {
+            return m.import(sym);
+        }
+        let n = prefix.len() + sym.len();
+        if n <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            buf[prefix.len()..n].copy_from_slice(sym.as_bytes());
+            let s = std::str::from_utf8(&buf[..n]).unwrap();
+            return m.import(s);
+        }
+        m.import(&format!("{prefix}{sym}"))
+    }
 }
 
-/// Formats a Rust `#[export_name]` / `#[link_name]` symbol into its Mach-O symbol name: LLVM's `\x01` prefix
-/// suppresses the Mach-O leading `_` (used by `objc2` and `std` for literal linker symbols).
-pub(crate) fn macho_symbol(sym: &str) -> String {
+/// Formats a Rust `#[export_name]` / `#[link_name]` / C symbol for `prefix` (`"_"` on Mach-O, `""` on ELF): LLVM's
+/// `\x01` prefix suppresses any leading prefix for literal linker symbols (`objc2`, `std`).
+pub(crate) fn obj_symbol(prefix: &str, sym: &str) -> String {
     match sym.strip_prefix('\x01') {
         Some(raw) => raw.to_string(),
-        None => format!("_{sym}"),
+        None if prefix.is_empty() => sym.to_string(),
+        None => format!("{prefix}{sym}"),
     }
 }
 
@@ -1297,7 +1333,7 @@ fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, i
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_poly_ptr_arg_in, macho_symbol, parse_attr_flag, parse_attr_str};
+    use super::{canonicalize_poly_ptr_arg_in, obj_symbol, parse_attr_flag, parse_attr_str};
     use concorde_ty::consts::{CONST_TAG, tk, ty};
     use concorde_ty::interner::TyView;
     use concorde_ty::solve_cpu::Tcx;
@@ -1328,8 +1364,10 @@ mod tests {
         let objc = "# [ export_name = $crate :: __macro_helpers :: concat ! ( \"\\x01L_OBJC_IMAGE_INFO_\" , \"deadbeef\" ) ] ";
         let parsed = parse_attr_str(objc, "export_name").expect("objc export_name");
         assert_eq!(parsed, "\x01L_OBJC_IMAGE_INFO_deadbeef");
-        assert_eq!(macho_symbol(&parsed), "L_OBJC_IMAGE_INFO_deadbeef");
-        assert_eq!(macho_symbol("regular_sym"), "_regular_sym");
+        assert_eq!(obj_symbol("_", &parsed), "L_OBJC_IMAGE_INFO_deadbeef");
+        assert_eq!(obj_symbol("", &parsed), "L_OBJC_IMAGE_INFO_deadbeef");
+        assert_eq!(obj_symbol("_", "regular_sym"), "_regular_sym");
+        assert_eq!(obj_symbol("", "regular_sym"), "regular_sym");
         // Raw strings and `no_mangle` flag must not false-match inside string values.
         assert_eq!(
             parse_attr_str("# [ unsafe ( link_section = r#\"__DATA,__objc_selrefs,literal_pointers\"# ) ] ", "link_section")

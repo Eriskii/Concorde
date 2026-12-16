@@ -332,6 +332,9 @@ fn host_sources(
     let host = Cfg {
         file: root.to_string_lossy().into_owned(),
         out: dir.join("host").to_string_lossy().into_owned(),
+        // Proc-macro hosts always compile and execute natively on the Apple Silicon macOS host, even when
+        // cross-compiling a target binary with `--target`.
+        target: concorde_load::TargetSpec::HOST,
         timings: std::env::var_os("CONCORDE_PM_TIMINGS").is_some(),
         debug_assertions: false,
         ub_checks: false,

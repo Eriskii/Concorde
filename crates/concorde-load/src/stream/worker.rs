@@ -94,10 +94,13 @@ pub struct LoadWorker {
     pub(super) fp: Option<FileParser>,
     /// The parser and lexer state for pieces of other workers' files (`split`).
     pub(super) task_fp: Option<FileParser>,
+    pub(super) task_tm: Vec<u32>,
     pub(super) chunk_lex: concorde_lex::cpu::stream::Worker,
     waiting: Vec<(Entry, FileBuf)>,
     /// `(first node, count)` of every file this worker placed.
     pub placed_nodes: Vec<(u32, u32)>,
+    /// Placed file results collected lock-free by this worker.
+    pub results: Vec<FileResult>,
     pub(super) busy: Busy,
 }
 
@@ -116,9 +119,11 @@ impl LoadWorker {
             keep: Bump::new(),
             fp: None,
             task_fp: None,
+            task_tm: Vec::new(),
             chunk_lex: concorde_lex::cpu::stream::Worker::new(),
             waiting: Vec::new(),
             placed_nodes: Vec::new(),
+            results: Vec::new(),
             busy: Busy::default(),
         }
     }
@@ -126,6 +131,7 @@ impl LoadWorker {
     /// Drops any transient per-file results waiting in `waiting` when returning to the pool.
     pub(super) fn clear_transient(&mut self) {
         self.waiting.clear();
+        self.results.clear();
     }
 
     /// Resets all per-run state for reuse while keeping mapped bump regions and `FileParser` buffers warm.
@@ -140,6 +146,7 @@ impl LoadWorker {
         self.chunk_lex.map.clear();
         self.waiting.clear();
         self.placed_nodes.clear();
+        self.results.clear();
         self.busy = Busy::default();
     }
 }
@@ -172,6 +179,13 @@ pub fn run(sh: &Shared, id: usize, stats: &Mutex<StreamStats>) {
         let mut worked = true;
         if sh.helpers.try_run(lw) {
             // A piece of a big file another worker waits for.
+        } else if let Some(job) = sh.queue.pop_urgent_ready() {
+            if super::file::process(sh, lw, job).is_err() {
+                break;
+            }
+            if !lw.waiting.is_empty() {
+                place_ready(sh, lw);
+            }
         } else if let Some(job) = sh.queue.start_read() {
             let t = Tick::now();
             let r = read_job(sh, &job);
@@ -275,7 +289,7 @@ pub(super) fn advance(sh: &Shared, lw: &mut LoadWorker, e: &mut Entry, buf: &Fil
     e.res.span.1 = Tick::now().since(sh.tick0);
     e.res.tb = tb;
     e.res.nb = nb;
-    sh.results.lock().unwrap().push(std::mem::take(&mut e.res));
+    lw.results.push(std::mem::take(&mut e.res));
     Ok(true)
 }
 

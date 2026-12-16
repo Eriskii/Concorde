@@ -311,6 +311,7 @@ pub fn compile(
     m: &mut ModuleBuf,
     out: &str,
     target: concorde_load::TargetSpec,
+    pm_host: bool,
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
@@ -319,7 +320,8 @@ pub fn compile(
     mut undo: Option<&mut Undo>,
     use_gpu: bool,
 ) -> Result<(Vec<Rejected>, bool), String> {
-    let strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0");
+    let strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0")
+        || (pm_host && crate::pm::strip_host_syms());
     enum Mode {
         Arm64MachO,
         Arm64Elf(concorde_codegen::elf::ElfConfig),

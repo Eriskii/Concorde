@@ -7,7 +7,7 @@
 //! unexpanded and the impl keeps its error type.
 
 use super::Cx;
-use concorde_expand::arena::{NONE, k};
+use concorde_expand::arena::NONE;
 use concorde_expand::builtins::{BI_FIELD_OF, BI_PATTERN_TYPE};
 
 impl Cx<'_> {
@@ -27,20 +27,10 @@ impl Cx<'_> {
                 .is_some_and(|mi| mi.builtin == BI_FIELD_OF)
     }
 
-    /// Whether the row `parent` (local) lies in the header of an `impl` (its generics, trait or self type), not in
+    /// Whether the current parent node lies in the header of an `impl` (its generics, trait or self type), not in
     /// one of its items.
-    pub(super) fn in_impl_header(&self, mut parent: u32) -> bool {
-        while parent != NONE {
-            let r = self.row_at(parent);
-            let kd = (self.rows[r][0] & 0xFFFF) as u16;
-            if kd == k::IMPL {
-                return true;
-            }
-            if (k::MOD..=k::MACRO2).contains(&kd) || kd == k::ITEM_LIST || (k::FN_BODY..=94).contains(&kd) {
-                return false;
-            }
-            parent = self.rows[r][1];
-        }
-        false
+    #[inline]
+    pub(super) fn in_impl_header(&self) -> bool {
+        self.in_impl_hdr
     }
 }

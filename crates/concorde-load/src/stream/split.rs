@@ -21,7 +21,8 @@ use super::worker::LoadWorker;
 use crate::toks::NONE;
 use concorde_cpu::idle_spin;
 use concorde_lex::TokenKind;
-use concorde_lex::cpu::stream::{SymTab, TokenOut, lex_chunk_into, lex_head_into, rename_ids};
+use concorde_lex::cpu::stream::{LOCAL_TAG, SymTab, TokenOut, lex_chunk_into, lex_head_into};
+use concorde_lex::sym::FIRST_DYNAMIC;
 use concorde_syntax::cpu::{FileArena, FileParser, FileTokens, FileTrees};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,59 +139,58 @@ pub fn chunk_cuts(src: &[u8], a: usize, fe: usize, threads: usize, split: usize)
     (cuts.len() > 2).then_some(cuts)
 }
 
-/// One chunk's tokens and names.
+/// One chunk's result: tokens were written directly into the owner's `TokenOut` at `base..base + n`.
 struct Chunk {
-    kind: Vec<u8>,
-    flags: Vec<u8>,
-    lo: Vec<u32>,
-    hi: Vec<u32>,
-    aux: Vec<u32>,
+    base: usize,
+    n: usize,
     end: usize,
     tab: SymTab,
 }
 
+#[derive(Clone, Copy)]
+struct OutPtrs {
+    kind: *mut u8,
+    flags: *mut u8,
+    lo: *mut u32,
+    hi: *mut u32,
+    aux: *mut u32,
+}
+
+// SAFETY: `lex_split` hands each chunk a strictly disjoint `[cuts[i] - cuts[0] .. cuts[i+1] - cuts[0]]` slice of the
+// owner's `TokenOut` buffer, and joins all workers before reading or compacting it.
+unsafe impl Send for OutPtrs {}
+unsafe impl Sync for OutPtrs {}
+
 /// Lexes the file `src[cuts[0]..fe]` in the chunks `cuts` into `out` (room for one token per byte), the first chunk
-/// here with the worker's table, the others on any worker. Returns the token count, or `None` if a cut was not a
-/// unit boundary (then nothing is written to `out` that the caller needs; it lexes the file in one piece).
+/// here with the worker's table, the others on any worker directly into disjoint slices of `out`. Returns the token
+/// count, or `None` if a cut was not a unit boundary (then the caller lexes the file in one piece, overwriting `out`).
 pub fn lex_split(sh: &Shared, lw: &mut LoadWorker, cuts: &[usize], out: &mut TokenOut) -> Option<usize> {
-    let (src, fe, k) = (sh.src_all(), *cuts.last().unwrap(), cuts.len() - 1);
+    let (src, start, fe, k) = (sh.src_all(), cuts[0], *cuts.last().unwrap(), cuts.len() - 1);
+    let ptrs = OutPtrs { kind: out.kind, flags: out.flags, lo: out.lo, hi: out.hi, aux: out.aux };
     let slots: Vec<Mutex<Option<Chunk>>> = (1..k).map(|_| Mutex::new(None)).collect();
     let tasks = (1..k)
         .map(|i| {
             let (lo, hi, slot) = (cuts[i], cuts[i + 1], &slots[i - 1]);
+            let base = lo - start;
             Box::new(move |lw: &mut LoadWorker| {
-                let cap = hi - lo + 1;
-                let mut c = Chunk {
-                    kind: Vec::with_capacity(cap),
-                    flags: Vec::with_capacity(cap),
-                    lo: Vec::with_capacity(cap),
-                    hi: Vec::with_capacity(cap),
-                    aux: Vec::with_capacity(cap),
-                    end: 0,
-                    tab: SymTab::empty(),
-                };
+                let ptrs = ptrs;
                 let w = &mut lw.chunk_lex;
-                w.tab.init_reserved_for(&sh.reserved, 4096);
-                let mut o = TokenOut {
-                    kind: c.kind.as_mut_ptr(),
-                    flags: c.flags.as_mut_ptr(),
-                    lo: c.lo.as_mut_ptr(),
-                    hi: c.hi.as_mut_ptr(),
-                    aux: c.aux.as_mut_ptr(),
-                    n: 0,
+                w.tab.init_reserved_for(&sh.reserved, 2048);
+                // SAFETY: `lex_chunk_into` emits at most 1 token per starting byte in `lo..hi`, so `n <= hi - lo`,
+                // staying strictly inside this chunk's disjoint slice `[base .. base + (hi - lo)]` of `out`.
+                let mut o = unsafe {
+                    TokenOut {
+                        kind: ptrs.kind.add(base),
+                        flags: ptrs.flags.add(base),
+                        lo: ptrs.lo.add(base),
+                        hi: ptrs.hi.add(base),
+                        aux: ptrs.aux.add(base),
+                        n: 0,
+                    }
                 };
                 let (n, end) = lex_chunk_into(w, src, lo, hi, fe, &mut o);
-                // SAFETY: the lexer wrote `n <= cap` tokens to each array.
-                unsafe {
-                    c.kind.set_len(n);
-                    c.flags.set_len(n);
-                    c.lo.set_len(n);
-                    c.hi.set_len(n);
-                    c.aux.set_len(n);
-                }
-                c.end = end;
-                c.tab = std::mem::replace(&mut w.tab, SymTab::empty());
-                *slot.lock().unwrap() = Some(c);
+                let tab = std::mem::replace(&mut w.tab, SymTab::empty());
+                *slot.lock().unwrap() = Some(Chunk { base, n, end, tab });
             }) as Help<'_>
         })
         .collect();
@@ -204,20 +204,31 @@ pub fn lex_split(sh: &Shared, lw: &mut LoadWorker, cuts: &[usize], out: &mut Tok
     if end0 != cuts[1] || chunks.iter().zip(&cuts[2..]).any(|(c, &cut)| c.end != cut) {
         return None;
     }
-    // SAFETY: as above.
+    // SAFETY: all helper tasks have joined; only this worker accesses its `SymTab` and `out`.
     let tab = &mut unsafe { sh.lexw[id].get() }.tab;
+    let first = FIRST_DYNAMIC;
     let mut n = n0;
-    for mut c in chunks {
+    for c in chunks {
         let map = tab.absorb(src, &c.tab);
-        rename_ids(&mut c.aux, &map);
-        let m = c.kind.len();
-        // SAFETY: `out` has room for one token per byte of the file, and the chunks' tokens are at most that.
+        let map_n = map.len().saturating_sub(first as usize) as u32;
+        let (base, m) = (c.base, c.n);
+        debug_assert!(n <= base);
+        // SAFETY: `n <= base`, so forward copy (`ptr::copy` for potential overlap when `n + m > base`) is sound.
         unsafe {
-            std::ptr::copy_nonoverlapping(c.kind.as_ptr(), out.kind.add(n), m);
-            std::ptr::copy_nonoverlapping(c.flags.as_ptr(), out.flags.add(n), m);
-            std::ptr::copy_nonoverlapping(c.lo.as_ptr(), out.lo.add(n), m);
-            std::ptr::copy_nonoverlapping(c.hi.as_ptr(), out.hi.add(n), m);
-            std::ptr::copy_nonoverlapping(c.aux.as_ptr(), out.aux.add(n), m);
+            if n != base {
+                std::ptr::copy(out.kind.add(base), out.kind.add(n), m);
+                std::ptr::copy(out.flags.add(base), out.flags.add(n), m);
+                std::ptr::copy(out.lo.add(base), out.lo.add(n), m);
+                std::ptr::copy(out.hi.add(base), out.hi.add(n), m);
+            }
+            // Fused rename + compact of `aux` in one forward pass (safe because `n <= base`).
+            let src_aux = out.aux.add(base);
+            let dst_aux = out.aux.add(n);
+            for j in 0..m {
+                let a = *src_aux.add(j);
+                let k = a.wrapping_sub(LOCAL_TAG + first);
+                *dst_aux.add(j) = if k < map_n { LOCAL_TAG | *map.get_unchecked((first + k) as usize) } else { a };
+            }
         }
         n += m;
     }
@@ -285,13 +296,15 @@ struct Piece {
 }
 
 /// Parses tokens `a..b` of `t` as a file with `fp`; `None` on a parse error.
-fn parse_piece(fp: &mut FileParser, t: &Toks, a: usize, b: usize) -> Result<Option<Piece>, String> {
+fn parse_piece(fp: &mut FileParser, tm_buf: &mut Vec<u32>, t: &Toks, a: usize, b: usize) -> Result<Option<Piece>, String> {
     let parser = super::parser()?;
     // Delimiter matches relative to the piece (it is balanced: it starts and ends at depth 0).
-    let tm: Vec<u32> = t.tm[a..b].iter().map(|&v| if v == NONE { NONE } else { v - a as u32 }).collect();
+    let a32 = a as u32;
+    tm_buf.clear();
+    tm_buf.extend(t.tm[a..b].iter().map(|&v| if v == NONE { NONE } else { v - a32 }));
     let toks = FileTokens { kind: &t.kind[a..b], flags: &t.flags[a..b], lo: &t.lo[a..b], aux: &t.aux[a..b] };
     let trees = FileTrees { err: NONE, perfect: true };
-    let parsed = fp.parse(parser, &toks, &t.class[a..b], &tm, &trees)?;
+    let parsed = fp.parse(parser, &toks, &t.class[a..b], tm_buf, &trees)?;
     if parsed.error.is_some() {
         return Ok(None);
     }
@@ -315,18 +328,63 @@ fn parse_piece(fp: &mut FileParser, t: &Toks, a: usize, b: usize) -> Result<Opti
     Ok(Some(p))
 }
 
-/// The stitched arena of a file parsed in pieces.
+/// Validated parse pieces ready to stitch directly into the file's `FileArena` (zero intermediate copy).
 pub struct Stitched {
-    pub head: Vec<u32>,
-    pub parent: Vec<u32>,
-    pub size: Vec<u32>,
-    pub tok_lo: Vec<u32>,
-    pub tok_hi: Vec<u32>,
-    pub payload: Vec<u32>,
+    pieces: Vec<Piece>,
+    bounds: Vec<usize>,
+    pub n_nodes: usize,
+}
+
+impl Stitched {
+    /// Stitches all pieces directly into `arena` (pre-allocated to `self.n_nodes`).
+    pub fn write_into(&self, arena: &mut FileArena<'_>, ptable: &[u8; 256]) {
+        let mut out = 0usize;
+        for (i, p) in self.pieces.iter().enumerate() {
+            let skip = (i > 0) as usize;
+            let cnt = p.head.len() - skip;
+            let (tb, base) = (self.bounds[i] as u32, out as u32);
+            arena.head[out..out + cnt].copy_from_slice(&p.head[skip..]);
+            arena.size[out..out + cnt].copy_from_slice(&p.size[skip..]);
+            let dst_parent = &mut arena.parent[out..out + cnt];
+            let src_parent = &p.parent[skip..];
+            if i == 0 {
+                dst_parent.copy_from_slice(src_parent);
+            } else {
+                let shift = base - 1;
+                for (d, &v) in dst_parent.iter_mut().zip(src_parent) {
+                    *d = if v == NONE { NONE } else if v == 0 { 0 } else { v + shift };
+                }
+            }
+            let dst_lo = &mut arena.tok_lo[out..out + cnt];
+            let dst_hi = &mut arena.tok_hi[out..out + cnt];
+            if tb == 0 {
+                dst_lo.copy_from_slice(&p.tok_lo[skip..]);
+                dst_hi.copy_from_slice(&p.tok_hi[skip..]);
+                arena.payload[out..out + cnt].copy_from_slice(&p.payload[skip..]);
+            } else {
+                for (d, &v) in dst_lo.iter_mut().zip(&p.tok_lo[skip..]) {
+                    *d = v + tb;
+                }
+                for (d, &v) in dst_hi.iter_mut().zip(&p.tok_hi[skip..]) {
+                    *d = v + tb;
+                }
+                for ((d, &v), &h) in arena.payload[out..out + cnt]
+                    .iter_mut()
+                    .zip(&p.payload[skip..])
+                    .zip(&p.head[skip..])
+                {
+                    *d = if v != NONE && crate::payload::class_of(ptable, h) == 2 { v + tb } else { v };
+                }
+            }
+            out += cnt;
+        }
+        arena.size[0] = self.n_nodes as u32;
+        arena.tok_hi[0] = *self.bounds.last().unwrap() as u32;
+    }
 }
 
 /// Parses the file's tokens in the pieces starting at `0` and at `cuts` (the first here with `fp` after `before`,
-/// the others on any worker, starting now) and stitches them under the first piece's root. `Ok(None)` if a piece
+/// the others on any worker, starting now) and validates them for direct stitching. `Ok(None)` if a piece
 /// had a parse error or a root that is not a `FILE` node covering it (the caller parses the whole file).
 #[allow(clippy::type_complexity)]
 pub fn parse_split<B>(
@@ -335,7 +393,6 @@ pub fn parse_split<B>(
     fp: &mut FileParser,
     t: Toks,
     cuts: &[usize],
-    ptable: &[u8; 256],
     before: impl FnOnce(&mut LoadWorker) -> B,
 ) -> (B, Result<Option<Stitched>, String>) {
     let n = t.kind.len();
@@ -356,7 +413,7 @@ pub fn parse_split<B>(
                         }
                     },
                 };
-                let r = parse_piece(&mut fp, &t, a, b);
+                let r = parse_piece(&mut fp, &mut lw.task_tm, &t, a, b);
                 lw.task_fp = Some(fp);
                 *slot.lock().unwrap() = Some(r);
             }) as Help<'_>
@@ -364,21 +421,21 @@ pub fn parse_split<B>(
         .collect();
     let (b, first) = fork_join(sh, lw, tasks, |lw| {
         let b = before(lw);
-        (b, parse_piece(fp, &t, 0, bounds[1]))
+        let r = parse_piece(fp, &mut lw.task_tm, &t, 0, bounds[1]);
+        (b, r)
     });
-    (b, stitch(first, slots, &bounds, ptable))
+    (b, validate_pieces(first, slots, bounds))
 }
 
-/// The pieces (the first one's result, the others' slots) stitched under the first piece's root.
-fn stitch(
+/// Validates all parse pieces (the first one's result and the others' slots) before direct stitching.
+fn validate_pieces(
     first: Result<Option<Piece>, String>,
     slots: Vec<PieceSlot>,
-    bounds: &[usize],
-    ptable: &[u8; 256],
+    bounds: Vec<usize>,
 ) -> Result<Option<Stitched>, String> {
-    let n = *bounds.last().unwrap();
     let first = first?;
-    let mut pieces = vec![first];
+    let mut pieces = Vec::with_capacity(slots.len() + 1);
+    pieces.push(first);
     for s in slots {
         pieces.push(s.into_inner().unwrap().ok_or("a parse piece did not run")??);
     }
@@ -397,36 +454,6 @@ fn stitch(
             return Ok(None);
         }
     }
-    let m = 1 + pieces.iter().map(|p| p.head.len() - 1).sum::<usize>();
-    let mut s = Stitched {
-        head: Vec::with_capacity(m),
-        parent: Vec::with_capacity(m),
-        size: Vec::with_capacity(m),
-        tok_lo: Vec::with_capacity(m),
-        tok_hi: Vec::with_capacity(m),
-        payload: Vec::with_capacity(m),
-    };
-    for (i, p) in pieces.iter().enumerate() {
-        let (tb, base) = (bounds[i] as u32, s.head.len() as u32);
-        // The first piece keeps its root; the others' roots are dropped and their nodes follow, so local node `j`
-        // (j >= 1) becomes `base + j - 1` and their top-level items hang under the first root (node 0).
-        let skip = (i > 0) as usize;
-        for j in skip..p.head.len() {
-            let h = p.head[j];
-            s.head.push(h);
-            s.parent.push(match p.parent[j] {
-                NONE => NONE,
-                0 if i > 0 => 0,
-                v => v + base - skip as u32,
-            });
-            s.size.push(p.size[j]);
-            s.tok_lo.push(p.tok_lo[j] + tb);
-            s.tok_hi.push(p.tok_hi[j] + tb);
-            let v = p.payload[j];
-            s.payload.push(if v != NONE && crate::payload::class_of(ptable, h) == 2 { v + tb } else { v });
-        }
-    }
-    s.size[0] = m as u32;
-    s.tok_hi[0] = n as u32;
-    Ok(Some(s))
+    let n_nodes = 1 + pieces.iter().map(|p| p.head.len() - 1).sum::<usize>();
+    Ok(Some(Stitched { pieces, bounds, n_nodes }))
 }

@@ -427,12 +427,15 @@ fn impl_trait_name(dump: &Dump<'_>, im: u32) -> Option<String> {
 
 /// `sites`: `impl_trait_sites(dump)`.
 pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[Site]) {
-    let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
-    let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
-    let leaf = ty::ERR0 + err::IMPL_TRAIT;
     let impl_sym = f.syms.len() as u32;
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
+    if sites.is_empty() {
+        return;
+    }
+    let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
+    let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
+    let leaf = ty::ERR0 + err::IMPL_TRAIT;
     let mut impl_name_syms: concorde_cpu::FxMap<String, u32> = concorde_cpu::FxMap::default();
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     let sizedness =
@@ -598,6 +601,9 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
 /// lowering leaves an `async fn`'s output an error (`err::ASYNC`): `T` is its return type node's lowered type.
 /// `sites`: `tail::async_sites(dump)`.
 pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
+    if sites.is_empty() {
+        return;
+    }
     let size = dump.c.parsed.ast.size.as_slice();
     let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
     let (iter, item) =
@@ -747,6 +753,9 @@ pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
 /// `I: Iterator<Item: IntoIterator<IntoIter = U>>` adds `<I as Iterator>::Item: IntoIterator` and
 /// `<<I as Iterator>::Item as IntoIterator>::IntoIter == U`.
 pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
+    if sites.is_empty() {
+        return;
+    }
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");

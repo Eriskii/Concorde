@@ -45,7 +45,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use types::{Child, Roots};
-use worker::FileResult;
 
 /// `CONCORDE_FRONT_TRACE=files`: one line per file with the end of each of its phases, printed after the load.
 static FILE_LOG: AtomicBool = AtomicBool::new(false);
@@ -80,7 +79,6 @@ pub struct Shared<'a> {
     pub queue: JobQueue,
     pub tchain: Chain,
     pub nchain: Chain,
-    pub results: Mutex<Vec<FileResult>>,
     pub lexw: Vec<Owned<LexWorker>>,
     pub load_w: Vec<Owned<worker::LoadWorker>>,
     pub ranked: Owned<Vec<RankEnt>>,
@@ -224,20 +222,25 @@ enum RootStat {
 
 fn stat_root(p: &Pending) -> RootStat {
     debug_assert!(p.kind == PendKind::Root);
-    let (path, rel) = p.cands[0].clone();
+    let (path, _rel) = p.cands[0].clone();
     match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => match u32::try_from(m.len()) {
-            Ok(size) => RootStat::Ok(Child {
-                crate_id: p.crate_id,
-                kind: PendKind::Root,
-                module: p.module,
-                includer: NONE,
-                mpath: Vec::new(),
-                path,
-                rel,
-                size,
-                missing: None,
-            }),
+            Ok(size) => {
+                let st = std::sync::Arc::new(FileState {
+                    dir: crate::modpath::DirCtx::crate_root(&path),
+                    path: Vec::new(),
+                });
+                RootStat::Ok(Child {
+                    crate_id: p.crate_id,
+                    kind: PendKind::Root,
+                    module: p.module,
+                    includer: NONE,
+                    path,
+                    st: Some(st),
+                    size,
+                    missing: None,
+                })
+            }
             Err(_) => RootStat::Fatal("files exceed 4 GiB".to_string()),
         },
         _ => RootStat::Missing(format!("{} not found", path.display())),
@@ -336,10 +339,11 @@ impl Loaded {
         let symbols_per_worker = if n_libs > 32 {
             (20_000 + n_libs * 256).min(128_000)
         } else if self.st.opts.std {
-            20_000
+            (48_000 / threads.max(1) + 4_000).clamp(6_000, 20_000)
         } else {
             1_000
         };
+        let est_files = if self.st.opts.std { 1200 + n_libs * 8 } else { 32 + n_libs * 8 };
         let StreamWorkers { lexw, load_w } = lo.take_stream_workers(threads);
         let sh = Shared {
             opts: &self.st.opts,
@@ -355,11 +359,11 @@ impl Loaded {
                 max_files,
                 self.src.len(),
                 self.st.opts.doc_includes,
+                est_files,
             )),
             queue: JobQueue::new(io_permits(threads), 2 * threads),
             tchain: Chain::new(max_files),
             nchain: Chain::new(max_files),
-            results: Mutex::new(Vec::new()),
             lexw,
             load_w,
             ranked: Owned::new(Vec::new()),
@@ -380,14 +384,17 @@ impl Loaded {
         // Assign level 0 (the roots) and queue them.
         {
             let mut g = sh.graph.lock().unwrap();
-            let jobs = g.advance();
+            let (jobs, garbage) = g.advance();
             if let Some(e) = g.error.take() {
                 drop(g);
+                drop(garbage);
                 let Shared { lexw, load_w, .. } = sh;
                 lo.return_stream_workers(StreamWorkers { lexw, load_w });
                 return Err(StreamError::Fail(e));
             }
             sh.finished.store(g.done, Ordering::Release);
+            drop(g);
+            drop(garbage);
             sh.queue.push_all(jobs);
         }
         FILE_LOG.store(concorde_cpu::trace::front("files"), Ordering::Relaxed);
@@ -411,9 +418,9 @@ impl Loaded {
         let mut stats = stats.into_inner().unwrap();
         let t_tables = Instant::now();
         let new_symbols = sh.new_symbols.load(Ordering::Relaxed);
-        let Shared { graph, results, lexw, load_w, .. } = sh;
+        let Shared { graph, lexw, mut load_w, .. } = sh;
         let graph = graph.into_inner().unwrap();
-        let tables_res = finish::tables(self, graph, results.into_inner().unwrap(), &lexw, &load_w, new_symbols);
+        let tables_res = finish::tables(self, graph, &lexw, &mut load_w, new_symbols);
         // Return the warm worker buffers to `Loader` (no detached reaper thread, no concurrent `munmap` contention).
         lo.return_stream_workers(StreamWorkers { lexw, load_w });
         stats.level_spans = tables_res?;

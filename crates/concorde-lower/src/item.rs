@@ -714,9 +714,10 @@ impl Fx<'_, '_, '_> {
             let path = self.cx.path_str(def);
             match name {
                 "as_ptr" | "as_mut_ptr" => {
-                    if (name == "as_ptr" && path.starts_with("core::ptr::non_null::"))
-                        || path.starts_with("core::mem::maybe_uninit::")
-                    {
+                    if name == "as_ptr" && path.starts_with("core::ptr::non_null::") {
+                        return self.fast_transparent_id(v0, t0, ret);
+                    }
+                    if path.starts_with("core::mem::maybe_uninit::") {
                         return self.fast_ptr_id(v0, t0, ret, false);
                     }
                     if (path.starts_with("core::slice::") && self.is_pointee_kind(t0, tk::SLICE))
@@ -725,6 +726,17 @@ impl Fx<'_, '_, '_> {
                         if self.tl(t0)?.l.size == 16 && self.is_thin_ptr_ty(ret)? {
                             return Ok(Some(V::Sc(self.ptr_parts(v0, t0)?.0, TY_PTR)));
                         }
+                    }
+                    if (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.is_thin_ptr_ty(ret)?
+                        && let Some((base_off, offs)) = self.vec_or_string_offs(t0)?
+                    {
+                        let vp = self.sc(v0, TY_PTR)?;
+                        return Ok(Some(V::Sc(
+                            self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR),
+                            TY_PTR,
+                        )));
                     }
                 }
                 "as_ref" | "as_mut" => {
@@ -735,6 +747,10 @@ impl Fx<'_, '_, '_> {
                     {
                         let p = self.sc(v0, TY_PTR)?;
                         return Ok(Some(V::Sc(self.ld(ptr_pl(p), TY_PTR), TY_PTR)));
+                    } else if path.starts_with("core::pin::") {
+                        if let Some(v) = self.pin_as_ref_mut_fast(v0, t0, ret)? {
+                            return Ok(Some(v));
+                        }
                     } else if path.starts_with("core::option::")
                         && let rtl = self.tl(ret)?
                         && self.is_thin_ptr_ty(t0)?
@@ -757,9 +773,97 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(V::Sc(self.mask_ptr_by_bit64(payload_ptr, vi), TY_PTR)));
                     }
                 }
-                "cast" if path.starts_with("core::ptr::non_null::") => return self.fast_ptr_id(v0, t0, ret, false),
-                "from_ref" | "from_mut" if path.starts_with("core::ptr::non_null::") => {
+                "cast"
+                    if path.starts_with("core::ptr::non_null::")
+                        || path.starts_with("core::ptr::const_ptr::")
+                        || path.starts_with("core::ptr::mut_ptr::") =>
+                {
+                    return self.fast_ptr_id(v0, t0, ret, false);
+                }
+                "cast_const" | "cast_mut"
+                    if path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::") =>
+                {
                     return self.fast_ptr_id(v0, t0, ret, true);
+                }
+                "is_null"
+                    if (path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.sc == Some(TY_I8) =>
+                {
+                    let p = self.sc(v0, TY_PTR)?;
+                    let z = self.konst(TY_I64, 0);
+                    return Ok(Some(V::Sc(self.b.cmp_new(OP_ICMP_EQ, TY_I64, p, z), TY_I8)));
+                }
+                "addr"
+                    if (path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.sc == Some(TY_I64) =>
+                {
+                    return Ok(Some(V::Sc(self.sc(v0, TY_PTR)?, TY_I64)));
+                }
+                "from_ref" | "from_mut"
+                    if path.starts_with("core::ptr::non_null::")
+                        || path == "core::ptr::from_ref"
+                        || path == "core::ptr::from_mut" =>
+                {
+                    return self.fast_transparent_id(v0, t0, ret);
+                }
+                "without_provenance" | "without_provenance_mut"
+                    if path == "core::ptr::without_provenance"
+                        || path == "core::ptr::without_provenance_mut"
+                        || (name == "without_provenance" && path.starts_with("core::ptr::non_null::")) =>
+                {
+                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                    if vtl.l.size == 8 && vtl.sc == Some(TY_I64) && is_thin_ptr(&rtl) {
+                        return Ok(Some(V::Sc(self.sc(v0, TY_I64)?, TY_PTR)));
+                    }
+                }
+                "new_unchecked" if path.starts_with("core::ptr::non_null::") || path.starts_with("core::pin::") => {
+                    return self.fast_transparent_id(v0, t0, ret);
+                }
+                "into_inner_unchecked" | "get_ref" | "get_mut" | "get_unchecked_mut" if path.starts_with("core::pin::") => {
+                    return self.fast_transparent_id(v0, t0, ret);
+                }
+                "deref" | "deref_mut" => {
+                    if path.starts_with("core::mem::manually_drop::") {
+                        return self.fast_ptr_id(v0, t0, ret, true);
+                    }
+                    if (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.l.size == 16
+                        && self.cx.pointee(ret).is_some_and(|p| matches!(self.cx.tkind(p), tk::SLICE | tk::STR))
+                        && let Some((base_off, offs)) = self.vec_or_string_offs(t0)?
+                    {
+                        let vp = self.sc(v0, TY_PTR)?;
+                        let ptr = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR);
+                        let len = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64);
+                        return Ok(Some(self.fat_v(ptr, len)));
+                    }
+                }
+                "as_slice" | "as_mut_slice" | "as_str"
+                    if (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.l.size == 16
+                        && self.cx.pointee(ret).is_some_and(|p| matches!(self.cx.tkind(p), tk::SLICE | tk::STR))
+                        && let Some((base_off, offs)) = self.vec_or_string_offs(t0)? =>
+                {
+                    let vp = self.sc(v0, TY_PTR)?;
+                    let ptr = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR);
+                    let len = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64);
+                    return Ok(Some(self.fat_v(ptr, len)));
+                }
+                "capacity"
+                    if (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.sc == Some(TY_I64)
+                        && let Some((base_off, offs)) = self.vec_or_string_offs(t0)?
+                        && offs.elem_sz > 0 =>
+                {
+                    let vp = self.sc(v0, TY_PTR)?;
+                    return Ok(Some(V::Sc(
+                        self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.cap_off, meta: None }, TY_I64),
+                        TY_I64,
+                    )));
                 }
                 "borrow" | "borrow_mut" if t0 == ret && path.starts_with("core::borrow::") => {
                     return self.fast_ptr_id(v0, t0, ret, true);
@@ -776,7 +880,7 @@ impl Fx<'_, '_, '_> {
                             || (path.starts_with("core::str::") && self.is_pointee_kind(t0, tk::STR))
                         {
                             (self.tl(t0)?.l.size == 16).then(|| self.ptr_parts(v0, t0).map(|(_, m)| m)).transpose()?.flatten()
-                        } else if path.starts_with("alloc::vec::") {
+                        } else if path.starts_with("alloc::vec::") || path.starts_with("alloc::string::") {
                             self.vec_len_fast(v0, t0)?
                         } else {
                             None
@@ -792,6 +896,18 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 "as_bytes" | "from_utf8_unchecked" => {
+                    if name == "as_bytes"
+                        && path.starts_with("alloc::string::")
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.l.size == 16
+                        && self.is_pointee_kind(ret, tk::SLICE)
+                        && let Some((base_off, offs)) = self.vec_or_string_offs(t0)?
+                    {
+                        let vp = self.sc(v0, TY_PTR)?;
+                        let ptr = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR);
+                        let len = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64);
+                        return Ok(Some(self.fat_v(ptr, len)));
+                    }
                     let ok = if name == "as_bytes" {
                         path.starts_with("core::str::") && self.is_pointee_kind(t0, tk::STR) && self.is_pointee_kind(ret, tk::SLICE)
                     } else {
@@ -801,6 +917,67 @@ impl Fx<'_, '_, '_> {
                     };
                     if ok && self.tl(t0)?.l.size == 16 && self.tl(ret)?.l.size == 16 && let (d, Some(m)) = self.ptr_parts(v0, t0)? {
                         return Ok(Some(self.fat_v(d, m)));
+                    }
+                }
+                "to_le" | "from_le" if t0 == ret && path.starts_with("core::num::") => {
+                    // All Concorde targets (`aarch64-*`, `x86_64-*`) are little-endian: 0-op identity.
+                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                    if vtl.size == rtl.size && vtl.sc == rtl.sc && let Some(ty) = vtl.sc {
+                        return Ok(Some(V::Sc(self.sc(v0, ty)?, ty)));
+                    }
+                }
+                "to_be" | "from_be" | "swap_bytes"
+                    if t0 == ret
+                        && path.starts_with("core::num::")
+                        && matches!(self.cx.tkind(t0), tk::INT | tk::UINT)
+                        && let Some((ty, _)) = self.cx.tint(t0) =>
+                {
+                    let s = self.sc(v0, ty)?;
+                    return Ok(Some(V::Sc(self.bswap_scalar(s, ty), ty)));
+                }
+                "from_le_bytes" | "from_ne_bytes" | "from_be_bytes"
+                    if path.starts_with("core::num::")
+                        && self.cx.tkind(t0) == tk::ARRAY
+                        && matches!(self.cx.tkind(ret), tk::INT | tk::UINT | tk::FLOAT) =>
+                {
+                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                    if vtl.l.size == rtl.l.size && let Some(rty) = rtl.sc {
+                        if name != "from_be_bytes" || matches!(self.cx.tkind(ret), tk::INT | tk::UINT) {
+                            let p = self.v_place(v0, &vtl);
+                            let mut val = self.ld(p, rty);
+                            if name == "from_be_bytes" {
+                                val = self.bswap_scalar(val, rty);
+                            }
+                            return Ok(Some(V::Sc(val, rty)));
+                        }
+                    }
+                }
+                "to_le_bytes" | "to_ne_bytes" | "to_be_bytes"
+                    if path.starts_with("core::num::")
+                        && matches!(self.cx.tkind(t0), tk::INT | tk::UINT | tk::FLOAT)
+                        && self.cx.tkind(ret) == tk::ARRAY =>
+                {
+                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                    if vtl.l.size == rtl.l.size && let Some(vty) = vtl.sc {
+                        if name != "to_be_bytes" || matches!(self.cx.tkind(t0), tk::INT | tk::UINT) {
+                            let mut val = self.sc(v0, vty)?;
+                            if name == "to_be_bytes" {
+                                val = self.bswap_scalar(val, vty);
+                            }
+                            let out = self.obj(rtl.size, rtl.align);
+                            self.st(out, vty, val);
+                            return Ok(Some(self.load_v(out, &rtl)));
+                        }
+                    }
+                }
+                "next" | "next_back" if path.starts_with("core::slice::iter::") => {
+                    if let Some(v) = self.slice_iter_next_fast(v0, t0, ret, name == "next_back")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "iter" | "iter_mut" if path.starts_with("core::slice::") && self.is_pointee_kind(t0, tk::SLICE) => {
+                    if let Some(v) = self.slice_iter_new_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
                     }
                 }
                 "len_utf8" if path.starts_with("core::char::") && matches!(self.cx.tkind(t0), tk::CHAR | tk::UINT) => {
@@ -845,18 +1022,39 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(V::Mem(p)));
                     }
                 }
-                "new" | "into_inner"
+                "new" | "into_inner" | "assume_init"
                     if path.starts_with("core::mem::manually_drop::")
+                        || path.starts_with("core::pin::")
+                        || (matches!(name, "new" | "assume_init") && path.starts_with("core::mem::maybe_uninit::"))
                         || (name == "new" && path.starts_with("core::mem::maybe_dangling::")) =>
                 {
-                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
-                    if vtl.size == rtl.size && vtl.sc == rtl.sc {
-                        if vtl.size == 0 {
-                            return Ok(Some(V::Zst));
-                        } else if let Some(ty) = vtl.sc {
-                            return Ok(Some(V::Sc(self.sc(v0, ty)?, ty)));
-                        }
-                    }
+                    return self.fast_transparent_id(v0, t0, ret);
+                }
+                "new"
+                    if path.starts_with("core::ptr::non_null::")
+                        && self.is_thin_ptr_ty(t0)?
+                        && let rtl = self.tl(ret)?
+                        && is_thin_ptr(&rtl)
+                        && is_niche_some_at_0(&rtl, true) =>
+                {
+                    return Ok(Some(V::Sc(self.sc(v0, TY_PTR)?, TY_PTR)));
+                }
+                "likely" | "unlikely"
+                    if path.starts_with("core::hint::") && t0 == ret && self.tl(ret)?.sc == Some(TY_I8) =>
+                {
+                    return Ok(Some(V::Sc(self.sc(v0, TY_I8)?, TY_I8)));
+                }
+                "wrapping_neg"
+                    if t0 == ret
+                        && path.starts_with("core::num::")
+                        && matches!(self.cx.tkind(ret), tk::INT | tk::UINT)
+                        && let Some((ety, _)) = self.cx.tint(ret)
+                        && ety != TY_I128 =>
+                {
+                    let a = self.sc(v0, ety)?;
+                    let d = self.tmp(ety);
+                    self.b.op(OP_NEG, ety, 0, d, a, 0);
+                    return Ok(Some(V::Sc(d, ety)));
                 }
                 "from" => {
                     if path.starts_with("core::ptr::non_null::") {
@@ -1047,6 +1245,46 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(self.fat_v(p, l)));
                     }
                 }
+                "add" | "sub" | "byte_add" | "byte_sub"
+                    if (path.starts_with("core::ptr::const_ptr::")
+                        || path.starts_with("core::ptr::mut_ptr::")
+                        || path.starts_with("core::ptr::non_null::"))
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.is_thin_ptr_ty(ret)?
+                        && self.tl(t1)?.sc == Some(TY_I64) =>
+                {
+                    if let Some(v) = self.ptr_arith_fast(name, v0, t0, v1)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                    if t0 == ret
+                        && t1 == ret
+                        && path.starts_with("core::num::")
+                        && matches!(self.cx.tkind(ret), tk::INT | tk::UINT)
+                        && let Some((ety, _)) = self.cx.tint(ret)
+                        && ety != TY_I128 =>
+                {
+                    let (a, b) = (self.sc(v0, ety)?, self.sc(v1, ety)?);
+                    let op = match name {
+                        "wrapping_add" => OP_ADD,
+                        "wrapping_sub" => OP_SUB,
+                        _ => OP_MUL,
+                    };
+                    return Ok(Some(V::Sc(self.b.bin_new(op, ety, a, b), ety)));
+                }
+                "push" if self.tb.def != def && (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::")) => {
+                    if let Some(v) = self.vec_or_string_push_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "extend_from_slice" | "push_str"
+                    if self.tb.def != def && (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::")) =>
+                {
+                    if let Some(v) = self.vec_or_string_extend_bytes_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1154,23 +1392,448 @@ impl Fx<'_, '_, '_> {
         Ok(self.tl(cell_ty)?.l.size == self.tl(elem_ty)?.l.size)
     }
 
-    fn vec_len_fast(&mut self, v: V, ty: u32) -> R<Option<Slot>> {
-        let Some(vec_ty) = self.cx.pointee(ty) else { return Ok(None) };
+    fn fast_transparent_id(&mut self, v: V, t0: u32, ret: u32) -> R<Option<V>> {
+        let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+        if vtl.l.size != rtl.l.size {
+            return Ok(None);
+        }
+        if vtl.size == 0 {
+            return Ok(Some(V::Zst));
+        }
+        match (vtl.sc, rtl.sc) {
+            (Some(vty), Some(rty))
+                if vty == rty || (matches!(vty, TY_PTR | TY_I64) && matches!(rty, TY_PTR | TY_I64)) =>
+            {
+                return Ok(Some(V::Sc(self.sc(v, vty)?, rty)));
+            }
+            (Some(vty), None) if vtl.size <= 32 => {
+                let s = self.sc(v, vty)?;
+                let dst = self.obj(rtl.size, rtl.align.max(vtl.align));
+                self.st(dst, vty, s);
+                return Ok(Some(V::Mem(dst)));
+            }
+            (None, Some(rty)) if vtl.size <= 32 => {
+                let p = self.v_place(v, &vtl);
+                return Ok(Some(V::Sc(self.ld(p, rty), rty)));
+            }
+            (None, None) if vtl.size <= 32 => {
+                let dst = self.obj(rtl.size, rtl.align.max(vtl.align));
+                self.store_v(dst, v, &vtl);
+                return Ok(Some(V::Mem(dst)));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// Branchless scalar byte-swap for `TY_I8..=TY_I128`.
+    pub(crate) fn bswap_scalar(&mut self, x: Slot, ty: u8) -> Slot {
+        match ty {
+            TY_I8 => x,
+            TY_I16 => {
+                let k8 = self.konst(TY_I16, 8);
+                let hi = self.b.bin_new(OP_LSHR, TY_I16, x, k8);
+                let lo = self.b.bin_new(OP_SHL, TY_I16, x, k8);
+                self.b.bin_new(OP_OR, TY_I16, hi, lo)
+            }
+            TY_I32 => {
+                let m = self.konst(TY_I32, 0x00FF_00FF);
+                let k8 = self.konst(TY_I32, 8);
+                let k16 = self.konst(TY_I32, 16);
+                let a = self.b.bin_new(OP_AND, TY_I32, x, m);
+                let a = self.b.bin_new(OP_SHL, TY_I32, a, k8);
+                let b = self.b.bin_new(OP_LSHR, TY_I32, x, k8);
+                let b = self.b.bin_new(OP_AND, TY_I32, b, m);
+                let t = self.b.bin_new(OP_OR, TY_I32, a, b);
+                let hi = self.b.bin_new(OP_LSHR, TY_I32, t, k16);
+                let lo = self.b.bin_new(OP_SHL, TY_I32, t, k16);
+                self.b.bin_new(OP_OR, TY_I32, hi, lo)
+            }
+            TY_I64 => {
+                let m8 = self.konst(TY_I64, 0x00FF_00FF_00FF_00FF);
+                let m16 = self.konst(TY_I64, 0x0000_FFFF_0000_FFFF);
+                let k8 = self.konst(TY_I64, 8);
+                let k16 = self.konst(TY_I64, 16);
+                let k32 = self.konst(TY_I64, 32);
+                let a = self.b.bin_new(OP_AND, TY_I64, x, m8);
+                let a = self.b.bin_new(OP_SHL, TY_I64, a, k8);
+                let b = self.b.bin_new(OP_LSHR, TY_I64, x, k8);
+                let b = self.b.bin_new(OP_AND, TY_I64, b, m8);
+                let t = self.b.bin_new(OP_OR, TY_I64, a, b);
+                let a = self.b.bin_new(OP_AND, TY_I64, t, m16);
+                let a = self.b.bin_new(OP_SHL, TY_I64, a, k16);
+                let b = self.b.bin_new(OP_LSHR, TY_I64, t, k16);
+                let b = self.b.bin_new(OP_AND, TY_I64, b, m16);
+                let t = self.b.bin_new(OP_OR, TY_I64, a, b);
+                let hi = self.b.bin_new(OP_LSHR, TY_I64, t, k32);
+                let lo = self.b.bin_new(OP_SHL, TY_I64, t, k32);
+                self.b.bin_new(OP_OR, TY_I64, hi, lo)
+            }
+            TY_I128 => {
+                let lo = self.ld(Pl { b: Base::Fr(x), off: 0, meta: None }, TY_I64);
+                let hi = self.ld(Pl { b: Base::Fr(x), off: 8, meta: None }, TY_I64);
+                let slo = self.bswap_scalar(lo, TY_I64);
+                let shi = self.bswap_scalar(hi, TY_I64);
+                let d = self.tmp(TY_I128);
+                self.st(Pl { b: Base::Fr(d), off: 0, meta: None }, TY_I64, shi);
+                self.st(Pl { b: Base::Fr(d), off: 8, meta: None }, TY_I64, slo);
+                d
+            }
+            _ => x,
+        }
+    }
+
+    /// `Pin::<&T>::as_ref(&self) -> Pin<&T>` / `Pin::<&mut T>::as_mut(&mut self) -> Pin<&mut T>` (thin or fat):
+    /// fires ONLY when the inner `Ptr` is directly `&U`/`&mut U` matching `ret`'s inner pointee `U` (never `Box`/`Rc`).
+    fn pin_as_ref_mut_fast(&mut self, v0: V, t0: u32, ret: u32) -> R<Option<V>> {
+        if !self.is_thin_ptr_ty(t0)? {
+            return Ok(None);
+        }
+        let Some(pin_ty) = self.cx.pointee(t0) else { return Ok(None) };
+        if self.cx.tkind(pin_ty) != tk::ADT || self.cx.tkind(ret) != tk::ADT {
+            return Ok(None);
+        }
+        let pe = self.cx.ent(pin_ty);
+        let re = self.cx.ent(ret);
+        if self.cx.path_str(pe[1]) != "core::pin::Pin" || self.cx.path_str(re[1]) != "core::pin::Pin" {
+            return Ok(None);
+        }
+        let (pargs, rargs) = (self.cx.list(pe[2]), self.cx.list(re[2]));
+        let (Some(&ptr_ty), Some(&rptr_ty)) = (pargs.first(), rargs.first()) else { return Ok(None) };
+        if !matches!(self.cx.tkind(ptr_ty), tk::REF | tk::REF_MUT)
+            || !matches!(self.cx.tkind(rptr_ty), tk::REF | tk::REF_MUT)
+            || self.cx.pointee(ptr_ty) != self.cx.pointee(rptr_ty)
+        {
+            return Ok(None);
+        }
+        if self.tl(pin_ty)?.l.size != self.tl(ret)?.l.size {
+            return Ok(None);
+        }
+        self.fast_ptr_load(v0, t0, ret, 16)
+    }
+
+    /// Direct thin-pointer arithmetic for `ptr::{add, sub, byte_add, byte_sub}` and `NonNull::{add, sub, byte_add, byte_sub}`.
+    fn ptr_arith_fast(&mut self, name: &str, v0: V, t0: u32, v1: V) -> R<Option<V>> {
+        let p = self.sc(v0, TY_PTR)?;
+        let cnt = self.sc(v1, TY_I64)?;
+        if matches!(name, "byte_add" | "byte_sub") {
+            let d = self.tmp(TY_PTR);
+            self.b.bin(if name == "byte_add" { OP_ADD } else { OP_SUB }, TY_I64, d, p, cnt);
+            return Ok(Some(V::Sc(d, TY_PTR)));
+        }
+        let elem_ty = match self.cx.pointee(t0) {
+            Some(pt) => pt,
+            None if self.cx.tkind(t0) == tk::ADT => {
+                let e = self.cx.ent(t0);
+                if self.cx.path_str(e[1]) != "core::ptr::non_null::NonNull" {
+                    return Ok(None);
+                }
+                let Some(&et) = self.cx.list(e[2]).first() else { return Ok(None) };
+                et
+            }
+            None => return Ok(None),
+        };
+        let etl = self.tl(elem_ty)?;
+        if etl.l.size > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let esz = etl.l.size as u32;
+        if esz == 0 {
+            return Ok(Some(V::Sc(p, TY_PTR)));
+        }
+        if name == "add" {
+            return Ok(Some(V::Sc(self.scaled_ptr(p, cnt, esz), TY_PTR)));
+        }
+        let bytes = if esz == 1 {
+            cnt
+        } else {
+            let k = self.konst(TY_I64, esz as u64);
+            self.b.bin_new(OP_MUL, TY_I64, cnt, k)
+        };
+        let d = self.tmp(TY_PTR);
+        self.b.bin(OP_SUB, TY_I64, d, p, bytes);
+        Ok(Some(V::Sc(d, TY_PTR)))
+    }
+
+    /// Dynamically verifies `core::slice::iter::{Iter, IterMut}`'s `(ptr, end_or_len, _marker)` layout from `AdtTable`,
+    /// returning `(ptr_off, end_off, elem_ty, elem_sz)` strictly for non-ZST `T` (`elem_sz > 0`).
+    fn slice_iter_layout(&mut self, iter_ty: u32) -> R<Option<(u32, u32, u32, u32)>> {
+        if self.cx.tkind(iter_ty) != tk::ADT {
+            return Ok(None);
+        }
+        let id = self.cx.ent(iter_ty)[1];
+        let ipath = self.cx.path_str(id);
+        if !matches!(ipath, "core::slice::iter::Iter" | "core::slice::iter::IterMut") {
+            return Ok(None);
+        }
+        let iter_tl = self.tl(iter_ty)?;
+        if iter_tl.l.size != 16 {
+            return Ok(None);
+        }
+        let ftys = self.field_tys(iter_ty, 0)?;
+        if ftys.len() != 3 {
+            return Ok(None);
+        }
+        let (f0, f1, f2) = (self.tl(ftys[0])?, self.tl(ftys[1])?, self.tl(ftys[2])?);
+        if !is_thin_ptr(&f0) || !is_thin_ptr(&f1) || f2.l.size != 0 {
+            return Ok(None);
+        }
+        let Some(elem_ty) = self.cx.pointee(ftys[1]) else { return Ok(None) };
+        let etl = self.tl(elem_ty)?;
+        if etl.l.size == 0 || etl.l.size > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let ptr_off = self.field_off(&iter_tl, 0, 0)?;
+        let end_off = self.field_off(&iter_tl, 0, 1)?;
+        Ok(Some((ptr_off, end_off, elem_ty, etl.l.size as u32)))
+    }
+
+    /// 0-block branchless `<core::slice::Iter<'_, T> as Iterator>::next` / `next_back` (and `IterMut`) for non-ZST `T`.
+    fn slice_iter_next_fast(&mut self, v0: V, t0: u32, ret: u32, back: bool) -> R<Option<V>> {
+        if !self.is_thin_ptr_ty(t0)? {
+            return Ok(None);
+        }
+        let Some(iter_ty) = self.cx.pointee(t0) else { return Ok(None) };
+        let Some((ptr_off, end_off, _elem_ty, elem_sz)) = self.slice_iter_layout(iter_ty)? else { return Ok(None) };
+        let rtl = self.tl(ret)?;
+        if !is_thin_ptr(&rtl) || !is_niche_some_at_0(&rtl, true) {
+            return Ok(None);
+        }
+        let sp = self.sc(v0, TY_PTR)?;
+        let cur = self.ld(Pl { b: Base::Ptr(sp), off: ptr_off, meta: None }, TY_PTR);
+        let end = self.ld(Pl { b: Base::Ptr(sp), off: end_off, meta: None }, TY_PTR);
+        let has_more = self.b.cmp_new(OP_ICMP_NE, TY_I64, cur, end);
+        let has64 = self.zext64(has_more, TY_I8);
+        let out_ptr = if back {
+            let step = if elem_sz == 1 {
+                has64
+            } else {
+                let k = self.konst(TY_I64, elem_sz as u64);
+                self.b.bin_new(OP_MUL, TY_I64, has64, k)
+            };
+            let prev_p = self.tmp(TY_PTR);
+            self.b.bin(OP_SUB, TY_I64, prev_p, end, step);
+            self.st(Pl { b: Base::Ptr(sp), off: end_off, meta: None }, TY_PTR, prev_p);
+            prev_p
+        } else {
+            let next_p = self.scaled_ptr(cur, has64, elem_sz);
+            self.st(Pl { b: Base::Ptr(sp), off: ptr_off, meta: None }, TY_PTR, next_p);
+            cur
+        };
+        Ok(Some(V::Sc(self.mask_ptr_by_bit64(out_ptr, has64), TY_PTR)))
+    }
+
+    /// Direct `<[T]>::iter` / `iter_mut` construction for non-ZST `T` (`Iter { ptr: base, end: base + len * elem_sz }`).
+    fn slice_iter_new_fast(&mut self, v0: V, t0: u32, ret: u32) -> R<Option<V>> {
+        if self.tl(t0)?.l.size != 16 {
+            return Ok(None);
+        }
+        let Some(sl_ty) = self.cx.pointee(t0) else { return Ok(None) };
+        let Some((ptr_off, end_off, elem_ty, elem_sz)) = self.slice_iter_layout(ret)? else { return Ok(None) };
+        if self.cx.ent(sl_ty)[1] != elem_ty {
+            return Ok(None);
+        }
+        let (base, Some(len)) = self.ptr_parts(v0, t0)? else { return Ok(None) };
+        let end = self.scaled_ptr(base, len, elem_sz);
+        let rtl = self.tl(ret)?;
+        let out = self.obj(rtl.size, rtl.align);
+        self.st(out.at(ptr_off), TY_PTR, base);
+        self.st(out.at(end_off), TY_PTR, end);
+        Ok(Some(V::Mem(out)))
+    }
+
+    /// Dynamically reads `(ptr, cap, len)` byte offsets of `alloc::vec::Vec<T, A>` from `AdtTable` (zero hardcoded offsets).
+    fn vec_layout_offsets(&mut self, vec_ty: u32) -> R<Option<VecOffs>> {
         if self.cx.tkind(vec_ty) != tk::ADT {
             return Ok(None);
         }
-        let vd = self.cx.ent(vec_ty)[1];
-        if self.cx.path_str(vd) != "alloc::vec::Vec" || !self.is_thin_ptr_ty(ty)? {
+        let ve = self.cx.ent(vec_ty);
+        if self.cx.path_str(ve[1]) != "alloc::vec::Vec" {
             return Ok(None);
         }
+        let Some(&elem_ty) = self.cx.list(ve[2]).first() else { return Ok(None) };
         let ftys = self.field_tys(vec_ty, 0)?;
         if ftys.len() != 2 || self.cx.tkind(ftys[1]) != tk::UINT || self.tl(ftys[1])?.l.size != 8 {
             return Ok(None);
         }
         let vec_tl = self.tl(vec_ty)?;
-        let off = self.field_off(&vec_tl, 0, 1)?;
+        let buf_off = self.field_off(&vec_tl, 0, 0)?;
+        let len_off = self.field_off(&vec_tl, 0, 1)?;
+        let buf_ty = ftys[0];
+        if self.cx.tkind(buf_ty) != tk::ADT {
+            return Ok(None);
+        }
+        let buf_def = self.cx.ent(buf_ty)[1];
+        if self.cx.path_str(buf_def) != "alloc::raw_vec::RawVec" {
+            return Ok(None);
+        }
+        let rftys = self.field_tys(buf_ty, 0)?;
+        let Some(&inner_ty) = rftys.first() else { return Ok(None) };
+        let buf_tl = self.tl(buf_ty)?;
+        let inner_off = self.field_off(&buf_tl, 0, 0)?;
+        if self.cx.tkind(inner_ty) != tk::ADT {
+            return Ok(None);
+        }
+        let inner_def = self.cx.ent(inner_ty)[1];
+        if self.cx.path_str(inner_def) != "alloc::raw_vec::RawVecInner" {
+            return Ok(None);
+        }
+        let iftys = self.field_tys(inner_ty, 0)?;
+        if iftys.len() < 2 {
+            return Ok(None);
+        }
+        let (ptl, ctl) = (self.tl(iftys[0])?, self.tl(iftys[1])?);
+        if !is_thin_ptr(&ptl) || ctl.l.size != 8 || ctl.sc != Some(TY_I64) {
+            return Ok(None);
+        }
+        let inner_tl = self.tl(inner_ty)?;
+        let raw_ptr_off = self.field_off(&inner_tl, 0, 0)?;
+        let raw_cap_off = self.field_off(&inner_tl, 0, 1)?;
+        let elem_sz = self.tl(elem_ty)?.l.size;
+        Ok(Some(VecOffs {
+            ptr_off: buf_off + inner_off + raw_ptr_off,
+            cap_off: buf_off + inner_off + raw_cap_off,
+            len_off,
+            elem_ty,
+            elem_sz,
+        }))
+    }
+
+    /// Resolves `(base_off, VecOffs)` for `&Vec<T, A>`, `&mut Vec<T, A>`, `&String`, or `&mut String`.
+    fn vec_or_string_offs(&mut self, ref_ty: u32) -> R<Option<(u32, VecOffs)>> {
+        let Some(pt) = self.cx.pointee(ref_ty) else { return Ok(None) };
+        if self.cx.tkind(pt) != tk::ADT {
+            return Ok(None);
+        }
+        let pt_def = self.cx.ent(pt)[1];
+        match self.cx.path_str(pt_def) {
+            "alloc::vec::Vec" => Ok(self.vec_layout_offsets(pt)?.map(|o| (0, o))),
+            "alloc::string::String" => {
+                let ftys = self.field_tys(pt, 0)?;
+                if ftys.len() != 1 {
+                    return Ok(None);
+                }
+                let str_tl = self.tl(pt)?;
+                let vec_off = self.field_off(&str_tl, 0, 0)?;
+                let Some(offs) = self.vec_layout_offsets(ftys[0])? else { return Ok(None) };
+                Ok((offs.elem_sz == 1).then_some((vec_off, offs)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Direct slow-path call to the real resolved item `def<args>` (preserving `#[track_caller]` and `nounwind`).
+    fn emit_direct_item_call(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<V> {
+        let mut call_vals = vals.to_vec();
+        if self.cx.track_caller(def) {
+            let loc = self.caller_arg()?;
+            call_vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
+        }
+        let f = self.cx.func_id(self.b.m, Key::item(def, args.to_vec()));
+        self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(def);
+        self.emit_call(crate::call::Target::Direct(f), &call_vals, ret)
+    }
+
+    /// Inline fast path for `Vec::<T>::push` (`!needs_drop`, non-ZST `size <= 16`) and ASCII `String::push`,
+    /// falling back to the real `def` on reallocation / non-ASCII so growth, OOM, and panic frames stay exact.
+    fn vec_or_string_push_fast(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let ((v0, t0), (v1, t1)) = (vals[0], vals[1]);
+        if self.tl(ret)?.l.size != 0 || !self.is_thin_ptr_ty(t0)? {
+            return Ok(None);
+        }
+        let Some((base_off, offs)) = self.vec_or_string_offs(t0)? else { return Ok(None) };
+        let is_string_char = self.cx.tkind(t1) == tk::CHAR
+            && offs.elem_sz == 1
+            && self.cx.pointee(t0).is_some_and(|p| {
+                let d = self.cx.ent(p)[1];
+                self.cx.path_str(d) == "alloc::string::String"
+            });
+        if !is_string_char
+            && (t1 != offs.elem_ty
+                || offs.elem_sz == 0
+                || offs.elem_sz > 16
+                || self.cx.needs_drop(offs.elem_ty))
+        {
+            return Ok(None);
+        }
+        let vp = self.sc(v0, TY_PTR)?;
+        let len = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64);
+        let cap = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.cap_off, meta: None }, TY_I64);
+        let (slow, done) = (self.b.new_block(), self.b.new_block());
+        if is_string_char {
+            let c = self.sc(v1, TY_I32)?;
+            let lim = self.konst(TY_I32, 0x80);
+            self.b.jmp_cmp(OP_JMP_ULE, TY_I32, lim, c, slow);
+            self.b.jmp_cmp(OP_JMP_ULE, TY_I64, cap, len, slow);
+            let ptr = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR);
+            let dst = self.scaled_ptr(ptr, len, 1);
+            let c8 = self.int_conv(c, TY_I32, TY_I8, false);
+            self.st(ptr_pl(dst), TY_I8, c8);
+        } else {
+            let etl = self.tl(offs.elem_ty)?;
+            self.b.jmp_cmp(OP_JMP_ULE, TY_I64, cap, len, slow);
+            let ptr = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR);
+            let dst = self.scaled_ptr(ptr, len, offs.elem_sz as u32);
+            self.store_v(ptr_pl(dst), v1, &etl);
+        }
+        let new_len = self.tmp(TY_I64);
+        self.b.imm(OP_ADDI, TY_I64, new_len, len, 1);
+        self.st(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64, new_len);
+        self.goto(done);
+        self.b.place(slow);
+        let _ = self.emit_direct_item_call(def, args, vals, ret)?;
+        self.goto(done);
+        self.b.place(done);
+        Ok(Some(V::Zst))
+    }
+
+    /// Inline fast path for `Vec::<u8>::extend_from_slice` and `String::push_str` when `cap - len >= slice.len()`.
+    fn vec_or_string_extend_bytes_fast(&mut self, def: u32, args: &[u32], vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let ((v0, t0), (v1, t1)) = (vals[0], vals[1]);
+        if self.tl(ret)?.l.size != 0 || !self.is_thin_ptr_ty(t0)? || self.tl(t1)?.l.size != 16 {
+            return Ok(None);
+        }
+        let Some((base_off, offs)) = self.vec_or_string_offs(t0)? else { return Ok(None) };
+        if offs.elem_sz != 1 || self.cx.tkind(offs.elem_ty) != tk::UINT {
+            return Ok(None);
+        }
+        let Some(p1) = self.cx.pointee(t1) else { return Ok(None) };
+        match self.cx.tkind(p1) {
+            tk::STR => {}
+            tk::SLICE if self.cx.ent(p1)[1] == offs.elem_ty => {}
+            _ => return Ok(None),
+        }
+        let (src, Some(add_len)) = self.ptr_parts(v1, t1)? else { return Ok(None) };
+        let vp = self.sc(v0, TY_PTR)?;
+        let len = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64);
+        let cap = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.cap_off, meta: None }, TY_I64);
+        let avail = self.b.bin_new(OP_SUB, TY_I64, cap, len);
+        let (slow, done) = (self.b.new_block(), self.b.new_block());
+        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, avail, add_len, slow);
+        let zero = self.konst(TY_I64, 0);
+        self.b.jmp_cmp(OP_JMP_EQ, TY_I64, add_len, zero, done);
+        let ptr = self.ld(Pl { b: Base::Ptr(vp), off: base_off + offs.ptr_off, meta: None }, TY_PTR);
+        let dst = self.tmp(TY_PTR);
+        self.b.bin(OP_ADD, TY_I64, dst, ptr, len);
+        let imp = self.import_c("memcpy");
+        self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, add_len)], None);
+        let new_len = self.b.bin_new(OP_ADD, TY_I64, len, add_len);
+        self.st(Pl { b: Base::Ptr(vp), off: base_off + offs.len_off, meta: None }, TY_I64, new_len);
+        self.goto(done);
+        self.b.place(slow);
+        let _ = self.emit_direct_item_call(def, args, vals, ret)?;
+        self.goto(done);
+        self.b.place(done);
+        Ok(Some(V::Zst))
+    }
+
+    fn vec_len_fast(&mut self, v: V, ty: u32) -> R<Option<Slot>> {
+        if !self.is_thin_ptr_ty(ty)? {
+            return Ok(None);
+        }
+        let Some((base_off, offs)) = self.vec_or_string_offs(ty)? else { return Ok(None) };
         let p = self.sc(v, TY_PTR)?;
-        Ok(Some(self.ld(Pl { b: Base::Ptr(p), off, meta: None }, TY_I64)))
+        Ok(Some(self.ld(Pl { b: Base::Ptr(p), off: base_off + offs.len_off, meta: None }, TY_I64)))
     }
 
     fn slice_get_fast(&mut self, slice: (V, u32), index: (V, u32), ret: u32, checked: bool) -> R<Option<V>> {
@@ -1309,6 +1972,14 @@ impl Fx<'_, '_, '_> {
         }
         Ok(self.ld(ptr_pl(p), ety))
     }
+}
+
+struct VecOffs {
+    ptr_off: u32,
+    cap_off: u32,
+    len_off: u32,
+    elem_ty: u32,
+    elem_sz: u64,
 }
 
 #[inline]

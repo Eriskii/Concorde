@@ -110,6 +110,7 @@ impl Shared {
     fn with_capacity(n: usize) -> Shared {
         let mut s = Shared { ordered: Vec::with_capacity(n), ..Default::default() };
         s.by_def.reserve(n + n / 4);
+        s.closures.reserve(n / 8);
         s
     }
 

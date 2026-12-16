@@ -176,7 +176,7 @@ impl Fx<'_, '_, '_> {
 
     /// The value of the immediate argument `node` (a const generic, a const item, a literal or an expression of them),
     /// evaluated as an anonymous const of this body.
-    fn arch_imm(&mut self, node: u32, t: u32) -> R<i64> {
+    pub(crate) fn arch_imm(&mut self, node: u32, t: u32) -> R<i64> {
         let v = self.cx.eval_anon(self.tb.def, node, &self.args.clone(), t)?;
         let bytes = &v.bytes;
         // A constant splat vector: its first lane.
@@ -527,14 +527,13 @@ impl Fx<'_, '_, '_> {
                 }
                 return Ok(Some(self.load_v(out, &rtl)));
             }
-            // AVX unaligned 256-bit load (`vlddqu`).
-            "llvm.x86.avx.ldu.dq.256" => {
+            // SSE3 / AVX unaligned 128/256-bit load (`lddqu` / `vlddqu`).
+            "llvm.x86.sse3.ldu.dq" | "llvm.x86.avx.ldu.dq.256" => {
                 let (pv, _) = self.expr_t(argn[0])?;
                 let p = self.sc(pv, TY_PTR)?;
                 let rtl = self.tl(ret)?;
                 let out = self.obj(rtl.size, rtl.align);
-                let dst = self.addr_as(out, crate::coro_live::EV_DEF);
-                self.b.op(OP_MEMCPY, TY_I64, 0, dst, p, rtl.size);
+                self.copy(out, Pl { b: Base::Ptr(p), off: 0, meta: None }, rtl.size);
                 return Ok(Some(self.load_v(out, &rtl)));
             }
             // SSE2 / AVX2 variable/immediate vector shifts: `(a: 128b|256b, count: 128b or i32) -> 128b|256b`.
@@ -953,7 +952,12 @@ impl Fx<'_, '_, '_> {
                 }
                 return Ok(Some(V::Zst));
             }
-            _ => Err(format!("LLVM x86 intrinsic `{link}` is not supported yet")),
+            _ => {
+                if let Some(v) = self.x86_arch_call_ext(link, argn, ret)? {
+                    return Ok(Some(v));
+                }
+                Err(format!("LLVM x86 intrinsic `{link}` is not supported yet"))
+            }
         }
     }
 }

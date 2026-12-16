@@ -227,6 +227,14 @@ pub struct CpuOptions {
     /// macro output as an expression, pattern, type or statement list over its own token range this way, with no
     /// wrapper tokens (see "Fragment units" in `AST.md`).
     pub file_entry: Vec<u32>,
+    /// Allocate and populate `CpuAst::rec` (pool record per node). True by default; callers that never follow up with
+    /// `parse_bodies` or inspect `ast.rec` (e.g. `concorde-expand::Syn`) set this false to skip 1/7th of AST memory
+    /// allocation, page faults, and relocation scatter writes.
+    pub need_rec: bool,
+    /// Collect body leaves and build `CpuSyntax::bodies` (`Table`) on non-deep `parse` / final arena build. True by
+    /// default; callers that discover body leaves from their own arena (e.g. `concorde-expand::Syn`) set this false
+    /// to skip the full record-pool leaf scan and body-table merge.
+    pub need_bodies: bool,
 }
 
 impl CpuOptions {
@@ -239,6 +247,8 @@ impl CpuOptions {
             profile: false,
             capacity: None,
             file_entry: Vec::new(),
+            need_rec: true,
+            need_bodies: true,
         }
     }
 

@@ -184,9 +184,10 @@ impl Chk<'_> {
             return Some(ensure_unsafe(self, a[a.len() - 2]));
         }
         let e = self.ent(first);
-        let args = self.list(e[2]);
+        let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
+        let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
         let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-        let (ins, out) = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) }?;
+        let (ins, out) = if ctor { self.ctor_sig(bi, e[1], args) } else { self.inst_sig(bi, e[1], args) }?;
         // The header word (safety, ABI) is the def's own (or `unsafe` if any arm is `unsafe`): a constructor's is safe.
         let sig = self.w.ty_of[e[1] as usize];
         let mut head = if !ctor && sig != 0 && self.s.tcx.kind(sig) == tk::FN_PTR {
@@ -239,6 +240,9 @@ impl Chk<'_> {
                 if e[1] == self.lang.boxed {
                     return self.list_ref(e[2]).first().map(|&x| (x, false));
                 }
+                if self.lang.deref_target == NONE {
+                    return None;
+                }
                 let concrete = t != 0
                     && t != NONE
                     && t & concorde_ty::consts::CONST_TAG == 0
@@ -258,6 +262,9 @@ impl Chk<'_> {
             // `Pin::deref_mut` returned the address of the pointer; zerocopy's `b.len()` on `b: &impl ByteSlice`,
             // `trait ByteSlice: Deref<Target = [u8]>`).
             tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE => {
+                if self.lang.deref == NONE || self.lang.deref_target == NONE {
+                    return None;
+                }
                 let concrete = t != 0
                     && t != NONE
                     && t & concorde_ty::consts::CONST_TAG == 0
@@ -434,9 +441,10 @@ impl Chk<'_> {
             }
             (tk::FN_DEF, tk::FN_PTR) => {
                 let e = self.ent(from);
-                let args = self.list(e[2]);
+                let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
+                let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) };
+                let sig = if ctor { self.ctor_sig(bi, e[1], args) } else { self.inst_sig(bi, e[1], args) };
                 if let Some((ins, out)) = sig {
                     let head = self.s.tcx.list(self.ent(to)[1])[0];
                     let lid = if ins.len() <= 8 {
@@ -489,19 +497,23 @@ impl Chk<'_> {
                 Fire::Wait
             }
             (tk::ADT, tk::ADT) if self.is_array_unsize_adt(from, to) => {
-                let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
+                let (lf, lt) = (self.ent(from)[2], self.ent(to)[2]);
+                let (x, y, n) = {
+                    let (ax, ay) = (self.list_ref(lf), self.list_ref(lt));
+                    (ax[0], ay[0], ax.len().min(ay.len()))
+                };
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
                 let (ex, ey) = (self.ent(sx)[1], self.ent(sy)[1]);
                 self.unify(ex, ey);
-                let (ax, ay) = (self.list(self.ent(from)[2]), self.list(self.ent(to)[2]));
-                for (&a, &b) in ax.iter().zip(ay.iter()).skip(1) {
+                for k in 1..n {
+                    let (a, b) = (self.list_ref(lf)[k], self.list_ref(lt)[k]);
                     self.unify(a, b);
                 }
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
             (_, tk::DYN) | (tk::ADT, tk::ADT) if self.is_unsize_adt(from, to) => {
-                let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
+                let (x, y) = (self.list_ref(self.ent(from)[2])[0], self.list_ref(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
                 // `Box<?T>` to `Box<dyn Fn(A) -> R>`: once `?T` is known (a closure gets its signature from the object).
                 // Still unknown after phase 0, the pointee is the target's (rustc's `coerce_unsized` fails on an
@@ -539,9 +551,14 @@ impl Chk<'_> {
             // A safe fn pointer to an unsafe one of the same ABI (rustc's `UnsafeFnPointer`; the pointer is the same):
             // the arms' fn pointer of two closures passed as `LocalKey::new`'s `unsafe fn(..)`.
             (tk::FN_PTR, tk::FN_PTR) => {
-                let (lf, lt) = (self.list(self.ent(from)[1]), self.list(self.ent(to)[1]));
-                if lf.len() == lt.len() && lf[0] & 1 == 0 && lf[0] | 1 == lt[0] {
-                    for (&x, &y) in lf[1..].iter().zip(lt[1..].iter()) {
+                let (lf_id, lt_id) = (self.ent(from)[1], self.ent(to)[1]);
+                let (same_len, safe_to_unsafe, len) = {
+                    let (lf, lt) = (self.list_ref(lf_id), self.list_ref(lt_id));
+                    (lf.len() == lt.len(), lf[0] & 1 == 0 && lf[0] | 1 == lt[0], lf.len())
+                };
+                if same_len && safe_to_unsafe {
+                    for k in 1..len {
+                        let (x, y) = (self.list_ref(lf_id)[k], self.list_ref(lt_id)[k]);
                         self.unify(x, y);
                     }
                 } else {
@@ -1043,7 +1060,7 @@ impl Chk<'_> {
         let parts = |s: &mut Self, t: u32| -> Option<(u32, bool, bool)> {
             let e = s.ent(t);
             let (r, pinned) = if e[0] == tk::ADT && e[1] == pin {
-                let r = *s.list(e[2]).first()?;
+                let r = *s.list_ref(e[2]).first()?;
                 (s.shallow(r), true)
             } else {
                 (t, false)
@@ -1430,14 +1447,17 @@ impl Chk<'_> {
                 && (self.s.tcx.arg_flags(from) & infer != 0 || self.s.tcx.flags(target) & infer != 0)
             {
                 let e = self.ent(from);
-                let args = self.list(e[2]);
+                let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
+                let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
                 let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) };
-                let lt = self.list(self.ent(target)[1]);
+                let sig = if ctor { self.ctor_sig(bi, e[1], args) } else { self.inst_sig(bi, e[1], args) };
+                let lt_id = self.ent(target)[1];
+                let lt_len = self.list_ref(lt_id).len();
                 if let Some((ins, out)) = sig
-                    && ins.len() + 2 == lt.len()
+                    && ins.len() + 2 == lt_len
                 {
-                    for (&x, &y) in ins.iter().chain([out].iter()).zip(lt[1..].iter()) {
+                    for (j, &x) in ins.iter().chain([out].iter()).enumerate() {
+                        let y = self.list_ref(lt_id)[1 + j];
                         self.unify(x, y);
                     }
                 }
@@ -1485,7 +1505,9 @@ impl Chk<'_> {
             if ef[0] == tk::ADT && ef[1] == et[1] {
                 if !self.adt_coerces(et[1]) {
                     self.unify(from, target);
-                } else if let (Some(&fa), Some(&ta)) = (self.list(ef[2]).first(), self.list(et[2]).first()) {
+                } else if let (Some(fa), Some(ta)) =
+                    (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied())
+                {
                     let (sf, st) = (self.shallow(fa), self.shallow(ta));
                     if self.kind(sf) == tk::ARRAY && self.kind(st) == tk::SLICE {
                         let (fe, te) = (self.ent(sf)[1], self.ent(st)[1]);

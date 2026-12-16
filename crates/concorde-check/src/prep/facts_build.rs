@@ -22,15 +22,18 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 /// Everything the dump alone gives: not the def paths (`DefPaths::build`), the symbol texts (`sym_texts`), the
 /// traits in scope (`scope_traits_all`), the stability facts (`stability`) and the tables of `facts_world`, which the
 /// caller computes on other threads and after the solver world. Also returns the def ids of tuple structs and tuple
-/// variants (`f.ctor[id] == 1`) so `tail::ctor_sigs` visits only those defs instead of scanning all defs.
-pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
+/// variants (`f.ctor[id] == 1`) for `tail::ctor_sigs`, and `(owner_def, trait_def)` pairs for traits declared directly
+/// inside fn/const/static bodies so `body_traits` does not rescan `dump.defs`.
+pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
     let n = d.defs.len();
     let mut parents = Vec::with_capacity(n);
     let mut names = Vec::with_capacity(n);
     let mut module_of = Vec::with_capacity(n);
     let mut krate = Vec::with_capacity(n);
     let mut cont_def: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 8, Default::default());
-    for x in &d.defs {
+    let mut ids_dense = true;
+    for (idx, x) in d.defs.iter().enumerate() {
+        ids_dense &= x.id as usize == idx;
         parents.push(x.parent);
         names.push(x.name);
         module_of.push(x.module);
@@ -52,20 +55,26 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
         field_vis: FxMap::with_capacity_and_hasher(n / 8, Default::default()),
         ..Default::default()
     };
-    let in_impl = |x: &concorde_resolve::output::Def| {
-        matches!(x.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
-            && d.defs.get(x.parent as usize).is_some_and(|p| p.kind == dk::IMPL)
-    };
-    for x in d.defs.iter().filter(|x| (x.kind == dk::FIELD || in_impl(x)) && x.vis != PUBLIC) {
-        if let Some(&m) = cont_def.get(&x.vis) {
-            f.field_vis.insert(x.id, m);
-        }
-    }
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
-    f.has_self = has_self_all(d, head, size);
+    f.has_self = has_self_all(d, head, size, ids_dense);
     let mut tuple_ctors: Vec<u32> = Vec::with_capacity(n / 32);
+    let mut local_traits: Vec<(u32, u32)> = Vec::new();
     for def in &d.defs {
         let id = def.id;
+        if def.vis != PUBLIC
+            && (def.kind == dk::FIELD
+                || (matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
+                    && d.defs.get(def.parent as usize).is_some_and(|p| p.kind == dk::IMPL)))
+            && let Some(&m) = cont_def.get(&def.vis)
+        {
+            f.field_vis.insert(id, m);
+        }
+        if def.kind == dk::TRAIT && def.parent != NONE {
+            let p = d.defs[def.parent as usize];
+            if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                local_traits.push((p.id, id));
+            }
+        }
         match def.kind {
             dk::STRUCT | dk::VARIANT if def.node != NONE => {
                 let fl = concorde_syntax::ast::flags_of(head[def.node as usize]);
@@ -156,7 +165,7 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>) {
             }
         }
     }
-    (f, tuple_ctors)
+    (f, tuple_ctors, local_traits)
 }
 
 type Parsed = concorde_resolve::harness::Parsed;
@@ -365,9 +374,17 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                 let mut found: Option<String> = None;
                 let mut t = t0;
                 for _ in 0..512 {
-                    if t < n_tok && is_comment(p.get(t)) {
-                        t += 1;
-                        continue;
+                    if t >= n_tok {
+                        break;
+                    }
+                    let tok = p.get(t);
+                    match tok.first().copied() {
+                        Some(b'/') if is_comment(tok) => {
+                            t += 1;
+                            continue;
+                        }
+                        Some(b'#') => {}
+                        _ => break,
                     }
                     let Some((next, is_unstable)) = skip_or_unstable_attr(p, t, n_tok, &mut toks) else { break };
                     if is_unstable && let Some(ft) = unstable_feature(&toks) {
@@ -381,12 +398,13 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                         break;
                     }
                     let prev = p.get(end - 1);
-                    if is_comment(prev) {
-                        end -= 1;
-                        continue;
-                    }
-                    if prev != b"]" {
-                        break;
+                    match prev.first().copied() {
+                        Some(b'/') if is_comment(prev) => {
+                            end -= 1;
+                            continue;
+                        }
+                        Some(b']') if prev.len() == 1 => {}
+                        _ => break,
                     }
                     let Some(hash) = attr_before(p, end) else { break };
                     if hash + 2 < n_tok
@@ -440,8 +458,12 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     };
     let total_unst: usize = parts.iter().map(|p| p.0.len()).sum();
     f.unstable = FxMap::with_capacity_and_hasher(total_unst + total_unst / 4, Default::default());
+    let mut any_unstable_trait = false;
     for (unst, leg) in parts {
         for (id, ft) in unst {
+            if all_defs.get(id as usize).is_some_and(|x| x.kind == dk::TRAIT) {
+                any_unstable_trait = true;
+            }
             f.unstable.insert(id, ft);
         }
         for (id, pos) in leg {
@@ -450,26 +472,38 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     }
     let mut toks = vec![];
     // The methods of an unstable trait are unstable under its feature (unless marked themselves).
-    for def in &d.defs {
-        if def.kind == dk::ASSOC_FN
-            && def.parent != NONE
-            && !f.unstable.contains_key(&def.id)
-            && let Some(ft) = f.unstable.get(&def.parent).cloned()
-            && d.defs[def.parent as usize].kind == dk::TRAIT
-        {
-            f.unstable.insert(def.id, ft);
+    if any_unstable_trait {
+        for def in &d.defs {
+            if def.kind == dk::ASSOC_FN
+                && def.parent != NONE
+                && !f.unstable.contains_key(&def.id)
+                && let Some(ft) = f.unstable.get(&def.parent).cloned()
+                && d.defs[def.parent as usize].kind == dk::TRAIT
+            {
+                f.unstable.insert(def.id, ft);
+            }
         }
     }
     // Crate roots: the top modules (no parent); their node starts at the root file's first token.
-    let n_crates = d.defs.iter().map(|x| x.krate as usize + 1).max().unwrap_or(0);
+    let mut n_crates = 0usize;
+    let mut roots: Vec<(u32, u32)> = Vec::new();
+    for x in &d.defs {
+        let k1 = x.krate as usize + 1;
+        if k1 > n_crates {
+            n_crates = k1;
+        }
+        if x.parent == NONE && x.kind == dk::MOD && x.node != NONE {
+            roots.push((x.krate, x.node));
+        }
+    }
     f.crate_features = vec![vec![]; n_crates];
     f.crate_edition = (0..n_crates).map(|k| d.c.specs.get(k).map_or(2024, |s| s.edition as u16)).collect();
-    for root in d.defs.iter().filter(|x| x.parent == NONE && x.kind == dk::MOD && x.node != NONE) {
-        if root.node as usize >= n_nodes || root.krate as usize >= n_crates {
+    for (krate, node) in roots {
+        if node as usize >= n_nodes || krate as usize >= n_crates {
             continue;
         }
-        let k = root.krate as usize;
-        let mut t = tok_lo[root.node as usize] as usize;
+        let k = krate as usize;
+        let mut t = tok_lo[node as usize] as usize;
         let hi = n_tok;
         for _ in 0..8192 {
             if t < hi && is_comment(p.get(t)) {
@@ -624,15 +658,15 @@ fn method_indices_of(
 }
 
 /// `Facts::has_self` of every def, in pieces on threads (a walk to the params of each of the 80k fns, random reads of
-/// the arena; a def's slot is its id, which is its index, else on this thread).
-fn has_self_all(d: &Dump<'_>, head: &[u32], size: &[u32]) -> Vec<bool> {
+/// the arena; a def's slot is its id, which is its index when `ids_dense`, else on this thread).
+fn has_self_all(d: &Dump<'_>, head: &[u32], size: &[u32], ids_dense: bool) -> Vec<bool> {
     let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
     let n = d.defs.len();
     let mut out = vec![false; n];
     let one = |def: &concorde_resolve::output::Def| {
         matches!(def.kind, dk::ASSOC_FN | dk::FN) && def.node != NONE && has_self_param(head, size, def.node)
     };
-    if pieces == 1 || !d.defs.iter().enumerate().all(|(k, x)| x.id as usize == k) {
+    if pieces == 1 || !ids_dense {
         for def in &d.defs {
             out[def.id as usize] = one(def);
         }
@@ -741,8 +775,6 @@ fn fn_modules_of(defs: &[concorde_resolve::output::Def]) -> FxSet<u32> {
 pub struct ScopeIndex {
     /// Container index -> `(trait_def, vis)` for explicit trait / trait-alias entries.
     explicit: Vec<Vec<(u32, u32)>>,
-    /// `(container, name) -> def` for `NS_TYPE` entries naming modules or traits (resolving block-local `use` aliases).
-    type_entries: FxMap<(u32, u32), u32>,
     /// Container index -> `(target_cidx, vis)` for glob imports.
     globs: Vec<Vec<(u32, u32)>>,
     prelude: FxMap<u32, u32>,
@@ -754,45 +786,98 @@ pub struct ScopeIndex {
     cont_parent: Vec<u32>,
 }
 
+/// Looks up the last `NS_TYPE` entry in container `c` naming `name` that resolves to a module, trait, or trait alias
+/// directly in the resolver's sorted `(ekey, eval)` tables (identical to building a `FxMap` over `Resolved::entries()`
+/// but zero-allocation and only invoked when a block has unresolved chained `use` aliases).
+fn lookup_type_entry(
+    ekey: &[u64],
+    eval: &[u32],
+    sym_bits: u32,
+    defs: &[concorde_resolve::output::Def],
+    c: u32,
+    name: u32,
+) -> Option<u32> {
+    if sym_bits < 32 && (name as u64) >= (1u64 << sym_bits) {
+        return None;
+    }
+    let key = ((c as u64) << (sym_bits + 2)) | ((NS_TYPE as u64) << sym_bits) | (name as u64);
+    let first = ekey.partition_point(|&k| k < key);
+    let mut found = None;
+    for e in first..ekey.len() {
+        if ekey[e] != key {
+            break;
+        }
+        let rs = eval[e];
+        if rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
+            let dd = res::payload(rs);
+            if defs.get(dd as usize).is_some_and(|def| matches!(def.kind, dk::MOD | dk::TRAIT | dk::TRAIT_ALIAS)) {
+                found = Some(dd);
+            }
+        }
+    }
+    found
+}
+
 impl ScopeIndex {
     pub fn new(r: &Resolved, d: &Dump<'_>) -> ScopeIndex {
         let n_conts = r.n(slot::CONTS);
         let mut explicit: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_conts];
-        let mut type_entries: FxMap<(u32, u32), u32> =
-            FxMap::with_capacity_and_hasher(d.defs.len() / 4, Default::default());
-        for (c, ns, name, rs, vis) in r.entries() {
-            if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
-                let dd = res::payload(rs);
-                // A trait alias brings the traits it names (`Chk::new` puts them in scope).
-                if let Some(def) = d.defs.get(dd as usize) {
-                    if matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS) {
-                        let cu = c as usize;
-                        if cu >= explicit.len() {
-                            explicit.resize_with(cu + 1, Vec::new);
-                        }
-                        explicit[cu].push((dd, vis));
-                    }
-                    if matches!(def.kind, dk::MOD | dk::TRAIT | dk::TRAIT_ALIAS) {
-                        type_entries.insert((c, name), dd);
-                    }
+        let n_ent = r.n(slot::ENTRIES);
+        let sh = r.params.sym_bits;
+        let (ekey, eval, evis) = (r.ekey.as_slice(), r.eval.as_slice(), r.evis.as_slice());
+        let defs = d.defs.as_slice();
+        for e in 0..n_ent {
+            let key = ekey[e];
+            if ((key >> sh) & 3) as u32 != NS_TYPE {
+                continue;
+            }
+            let rs = eval[e];
+            if rs == 0 || rs == ABSENT || res::class(rs) != res::DEF {
+                continue;
+            }
+            let dd = res::payload(rs);
+            // A trait alias brings the traits it names (`Chk::new` puts them in scope).
+            if let Some(def) = defs.get(dd as usize)
+                && matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS)
+            {
+                let cu = (key >> (sh + 2)) as usize;
+                if cu >= explicit.len() {
+                    explicit.resize_with(cu + 1, Vec::new);
                 }
+                explicit[cu].push((dd, evis[e]));
             }
         }
         let mut globs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_conts];
         let mut prelude: FxMap<u32, u32> = FxMap::default();
-        for im in r.imports() {
-            if im.flags & imp::GLOB == 0 || im.res[0] == 0 || im.res[0] == ABSENT {
+        let n_imp = r.n(slot::IMPORTS);
+        let n_globs = r.n(slot::GLOBS);
+        let (imp0, imp1) = (r.imp0.as_slice(), r.imp1.as_slice());
+        let (gp_of_imp, cprelude, gtarget) = (r.gp_of_imp.as_slice(), r.cprelude.as_slice(), r.gtarget.as_slice());
+        for k in 0..n_imp {
+            let a = imp0[k];
+            let flags = a[0];
+            if flags & imp::GLOB == 0 {
                 continue;
             }
-            let target = im.res[0] - 1;
-            if im.flags & imp::PRELUDE != 0 {
-                prelude.insert(im.krate, target);
+            let b = imp1[k];
+            let res0 = if flags & imp::PRELUDE != 0 {
+                cprelude[b[3] as usize]
             } else {
-                let cu = im.module as usize;
+                let gp = gp_of_imp[k] as usize;
+                if gp < n_globs { gtarget[gp] } else { 0 }
+            };
+            if res0 == 0 || res0 == ABSENT {
+                continue;
+            }
+            let target = res0 - 1;
+            if flags & imp::PRELUDE != 0 {
+                prelude.insert(b[3], target);
+            } else {
+                let cu = a[1] as usize;
                 if cu >= globs.len() {
                     globs.resize_with(cu + 1, Vec::new);
                 }
-                globs[cu].push((target, im.vis));
+                globs[cu].push((target, a[2]));
             }
         }
         let mut crate_of_module: Vec<u32> = vec![NONE; n_conts];
@@ -810,19 +895,29 @@ impl ScopeIndex {
             }
         }
         let cont_parent: Vec<u32> = r.cinfo.as_slice()[..n_conts].iter().map(|x| x[1]).collect();
-        ScopeIndex { explicit, type_entries, globs, prelude, crate_of_module, crate_root, cont_parent }
+        ScopeIndex { explicit, globs, prelude, crate_of_module, crate_root, cont_parent }
     }
 
     /// Looks up `name` in container `c` (and transitively through its glob imports) in the type namespace.
-    fn lookup_type(&self, c: u32, name: u32, seen: &mut FxSet<u32>) -> Option<u32> {
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_type(
+        &self,
+        ekey: &[u64],
+        eval: &[u32],
+        sym_bits: u32,
+        defs: &[concorde_resolve::output::Def],
+        c: u32,
+        name: u32,
+        seen: &mut FxSet<u32>,
+    ) -> Option<u32> {
         if !seen.insert(c) {
             return None;
         }
-        if let Some(&dd) = self.type_entries.get(&(c, name)) {
+        if let Some(dd) = lookup_type_entry(ekey, eval, sym_bits, defs, c, name) {
             return Some(dd);
         }
         for &(g, _) in self.globs.get(c as usize).map_or(&[][..], Vec::as_slice) {
-            if let Some(dd) = self.lookup_type(g, name, seen) {
+            if let Some(dd) = self.lookup_type(ekey, eval, sym_bits, defs, g, name, seen) {
                 return Some(dd);
             }
         }
@@ -844,6 +939,10 @@ impl ScopeIndex {
             d.c.parsed.ast.payload.as_slice(),
         );
         let defs = d.defs.as_slice();
+        let n_ent = d.r.n(slot::ENTRIES);
+        let ekey = &d.r.ekey.as_slice()[..n_ent];
+        let eval = d.r.eval.as_slice();
+        let sym_bits = d.r.params.sym_bits;
         let mut alias_map: FxMap<(u32, u32), u32> =
             FxMap::with_capacity_and_hasher(uses.aliases.len(), Default::default());
         for &(blk, sym, cidx) in &uses.aliases {
@@ -887,7 +986,7 @@ impl ScopeIndex {
             let mut target_def = NONE;
             for (idx, &seg) in segs[1..].iter().enumerate() {
                 seen.clear();
-                let Some(dd) = self.lookup_type(cur_cidx, seg, &mut seen) else {
+                let Some(dd) = self.lookup_type(ekey, eval, sym_bits, defs, cur_cidx, seg, &mut seen) else {
                     target_def = NONE;
                     break;
                 };
@@ -1257,7 +1356,6 @@ mod tests {
 
         let ix = ScopeIndex {
             explicit,
-            type_entries: FxMap::default(),
             globs,
             prelude: FxMap::default(),
             crate_of_module: vec![NONE; 6],
@@ -1317,5 +1415,46 @@ mod tests {
         }
         assert!(!mods.contains(&0), "MOD-only container 0 should not be added");
         assert!(!mods.contains(&6), "EXTERN_CRATE-only container 6 should not be added");
+    }
+
+    #[test]
+    fn lookup_type_entry_matches_entries_last_wins_and_filters_kinds() {
+        let mk = |id: u32, kind: u32| concorde_resolve::output::Def {
+            id,
+            node: 0,
+            kind,
+            attrs: 0,
+            name: 0,
+            parent: NONE,
+            module: 0,
+            cidx: NONE,
+            krate: 0,
+            vis: PUBLIC,
+        };
+        let defs = vec![
+            mk(0, dk::MOD),
+            mk(1, dk::TRAIT),
+            mk(2, dk::STRUCT),
+            mk(3, dk::TRAIT_ALIAS),
+        ];
+        let sh = 12u32;
+        let enc = |c: u32, ns: u32, name: u32| ((c as u64) << (sh + 2)) | ((ns as u64) << sh) | (name as u64);
+        // Sorted (ekey, eval): container 1 has duplicate keys, non-NS_TYPE entries, ABSENT, and non-mod/trait defs.
+        let rows = [
+            (enc(1, NS_TYPE, 5), res::def(0)),  // mod 0
+            (enc(1, NS_TYPE, 5), res::def(1)),  // trait 1 overrides mod 0 (last wins)
+            (enc(1, NS_TYPE, 5), res::def(2)),  // struct 2 ignored (not MOD/TRAIT/TRAIT_ALIAS)
+            (enc(1, NS_TYPE, 5), ABSENT),       // ABSENT ignored
+            (enc(1, NS_TYPE, 6), res::def(2)),  // only struct -> None
+            (enc(1, NS_TYPE, 7), res::def(3)),  // trait alias 3
+            (enc(1, concorde_resolve::consts::NS_VALUE, 5), res::def(0)), // wrong ns
+        ];
+        let ekey: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        let eval: Vec<u32> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 1, 5), Some(1));
+        assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 1, 6), None);
+        assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 1, 7), Some(3));
+        assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 2, 5), None);
+        assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 1, NONE), None);
     }
 }

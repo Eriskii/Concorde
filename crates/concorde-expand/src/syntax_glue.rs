@@ -41,14 +41,11 @@ impl Syn {
         // The grammar is built once per process and lives as long as it.
         let program: &'static concorde_syntax::program::Program =
             Box::leak(Box::new(concorde_syntax::grammar::build()?));
-        Ok(Syn {
-            parser: CpuParser::new(program)?,
-            program,
-            pool,
-            small: Pool::new(1),
-            opts: CpuOptions::exact(),
-            iota: vec![],
-        })
+        // `ParsedArena::Cpu` reads only the 6 AST columns and errors (never `ast.rec` or `CpuSyntax::bodies`).
+        let mut opts = CpuOptions::exact();
+        opts.need_rec = false;
+        opts.need_bodies = false;
+        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: Pool::new(1), opts, iota: vec![] })
     }
 
     /// A job that faults in, on `threads` threads of a pool of its own, the memory a parse of about `tokens` tokens in

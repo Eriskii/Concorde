@@ -158,17 +158,58 @@ impl<'a> Work<'a> {
 
     /// Which files the declarations name: whether the candidates exist, how big they are; and the data files.
     #[inline(never)]
-    fn children(&self, d: &Discovery) -> (Vec<Option<Child>>, Vec<IncludeChild>) {
+    fn children(&self, lw: &mut LoadWorker, d: &Discovery) -> (Vec<Option<Child>>, Vec<IncludeChild>) {
         let job = self.job;
-        let kids = d
-            .found
-            .mods
+        let mods = &d.found.mods;
+        let load_indices: Vec<usize> = mods
             .iter()
-            .map(|m| {
+            .enumerate()
+            .filter_map(|(i, m)| {
                 let loads = m.flags & (mflag::INLINE | mflag::CFG_FALSE) == 0 && !m.cands.is_empty();
-                loads.then(|| stat_child(&m.cands, job.crate_id, PendKind::Module, NONE, NONE, &m.path))
+                loads.then_some(i)
             })
             .collect();
+        let mut kids: Vec<Option<Child>> = (0..mods.len()).map(|_| None).collect();
+        if load_indices.len() >= 12 && self.sh.pool.threads() > 1 {
+            let parts = (load_indices.len() / 6).min(self.sh.pool.threads()).max(2);
+            let slots: Vec<concorde_lex::cpu::stream::Owned<Option<Child>>> =
+                (0..load_indices.len()).map(|_| concorde_lex::cpu::stream::Owned::new(None)).collect();
+            let crate_id = job.crate_id;
+            let tasks = (1..parts)
+                .map(|p| {
+                    let lo = load_indices.len() * p / parts;
+                    let hi = load_indices.len() * (p + 1) / parts;
+                    let indices = &load_indices[lo..hi];
+                    let slots_slice = &slots[lo..hi];
+                    Box::new(move |_: &mut LoadWorker| {
+                        for (&mi, slot) in indices.iter().zip(slots_slice) {
+                            let m = &mods[mi];
+                            let c = stat_child(&m.cands, crate_id, PendKind::Module, NONE, NONE, &m.path);
+                            // SAFETY: each helper writes strictly disjoint `lo..hi` slots.
+                            unsafe { *slot.get() = Some(c) };
+                        }
+                    }) as super::split::Help<'_>
+                })
+                .collect();
+            let hi0 = load_indices.len() / parts;
+            super::split::fork_join(self.sh, lw, tasks, |_| {
+                for (&mi, slot) in load_indices[..hi0].iter().zip(&slots[..hi0]) {
+                    let m = &mods[mi];
+                    let c = stat_child(&m.cands, crate_id, PendKind::Module, NONE, NONE, &m.path);
+                    // SAFETY: owner writes strictly disjoint `0..hi0` slots.
+                    unsafe { *slot.get() = Some(c) };
+                }
+            });
+            for (&mi, slot) in load_indices.iter().zip(slots) {
+                // SAFETY: `fork_join` completed; `slot` is owned here.
+                kids[mi] = unsafe { slot.get().take() };
+            }
+        } else {
+            for mi in load_indices {
+                let m = &mods[mi];
+                kids[mi] = Some(stat_child(&m.cands, job.crate_id, PendKind::Module, NONE, NONE, &m.path));
+            }
+        }
         let includes = d
             .sites
             .iter()
@@ -211,18 +252,21 @@ impl<'a> Work<'a> {
     #[inline(never)]
     fn hand_over(&self, d: Discovery, kids: Vec<Option<Child>>, includes: Vec<IncludeChild>) -> Result<(), String> {
         let ff = FileFound { worker: self.worker as u16, found: d.found, dead: d.dead, kids, includes };
-        let jobs = {
+        let (jobs, garbage) = {
             let mut g = self.sh.graph.lock().unwrap();
-            let jobs = g.file_done(self.job.level as usize, self.job.pos as usize, ff);
+            let (jobs, garbage) = g.file_done(self.job.level as usize, self.job.pos as usize, ff);
             if let Some(e) = g.error.take() {
+                drop(g);
+                drop(garbage);
                 return Err(e);
             }
             if g.done {
                 self.sh.finished.store(true, Ordering::Release);
             }
-            jobs
+            (jobs, garbage)
         };
         self.sh.queue.push_all(jobs);
+        drop(garbage);
         Ok(())
     }
 
@@ -251,14 +295,9 @@ impl<'a> Work<'a> {
             })
         };
         if let Some(st) = stitched {
-            let m = st.head.len();
-            let arena = alloc_arena(&mut self.buf, &mut lw.nodes, m)?;
-            arena.head.copy_from_slice(&st.head);
-            arena.parent.copy_from_slice(&st.parent);
-            arena.size.copy_from_slice(&st.size);
-            arena.tok_lo.copy_from_slice(&st.tok_lo);
-            arena.tok_hi.copy_from_slice(&st.tok_hi);
-            arena.payload.copy_from_slice(&st.payload);
+            let m = st.n_nodes;
+            let mut arena = alloc_arena(&mut self.buf, &mut lw.nodes, m)?;
+            st.write_into(&mut arena, &self.sh.ptable);
             return Ok(FileParse { n_nodes: m, error: None });
         }
         let parser = super::parser()?;
@@ -332,7 +371,7 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
         let mut d = w.discover(clean_trees);
         let t3 = Tick::now();
         lw.busy.walk += t3.since(t2);
-        let (kids, includes) = w.children(&d);
+        let (kids, includes) = w.children(lw, &d);
         let t4 = Tick::now();
         lw.busy.kids += t4.since(t3);
         // The shape of the walk on tokens stays for the check after parsing; the walk's result goes to the graph.
@@ -363,7 +402,7 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
     let (walked, stitched) = if cuts.is_empty() {
         (walk(lw), None)
     } else {
-        let (walked, r) = super::split::parse_split(sh, lw, &mut fp, st, &cuts, &sh.ptable, walk);
+        let (walked, r) = super::split::parse_split(sh, lw, &mut fp, st, &cuts, walk);
         (walked, Some(r))
     };
     let (clean, sig, candidates) = match walked {

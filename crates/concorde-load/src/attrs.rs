@@ -158,3 +158,45 @@ pub fn cfg_attr_holds(t: &Toks, set: &CfgSet, a: Attr) -> Result<bool, CfgError>
     });
     res
 }
+
+/// Evaluates a `cfg_attr(pred, a1, a2, ..)` attribute in one pass, returning:
+/// - `keep`: whether all effective `cfg(..)` sub-attributes hold (or `Err` on a malformed predicate),
+/// - `expands`: whether `pred` held (`mark::EXPAND` vs `mark::INERT`),
+/// - `is_test`: when `check_test` is true and `pred` held, whether any effective sub-attribute is `test`/`bench`.
+pub fn eval_cfg_attr_once(t: &Toks, set: &CfgSet, a: Attr, check_test: bool) -> (Result<bool, CfgError>, bool, bool) {
+    let Some((lo, hi)) = a.delimited_args(t) else {
+        return (Ok(true), false, false);
+    };
+    let mut err = Ok(());
+    let mut keep = true;
+    let mut expands = false;
+    let mut is_test = false;
+    let mut idx = 0usize;
+    split_commas(t, lo, hi, |cl, ch| {
+        if idx == 0 {
+            match cfgeval::eval(t, set, cl, ch) {
+                Ok(v) => expands = v,
+                Err(e) => err = Err(e),
+            }
+        } else if expands {
+            let r = effective(t, set, Attr { lo: cl, hi: ch }, &mut |e| {
+                if e.name(t) == b"cfg" {
+                    match e.delimited_args(t) {
+                        Some((alo, ahi)) => match cfgeval::eval(t, set, alo, ahi) {
+                            Ok(v) => keep &= v,
+                            Err(x) => err = Err(x),
+                        },
+                        None => err = Err(CfgError::ExpectedPredicate(e.lo as u32)),
+                    }
+                } else if check_test && !is_test && e.is_test_or_bench(t) {
+                    is_test = true;
+                }
+            });
+            if let Err(e) = r {
+                err = Err(e);
+            }
+        }
+        idx += 1;
+    });
+    (err.map(|_| keep), expands, is_test)
+}

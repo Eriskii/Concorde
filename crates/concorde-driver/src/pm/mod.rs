@@ -272,6 +272,17 @@ fn pm_debug_enabled() -> bool {
     std::env::var_os("CONCORDE_PM_DEBUG").is_some_and(|v| v == "1")
 }
 
+fn should_strip_host_syms(pm_debug: bool, backtrace: Option<&str>) -> bool {
+    !pm_debug && !backtrace.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Whether ephemeral `/tmp/concorde-pm-*/host` binaries should omit local `LC_SYMTAB` symbols (default on unless
+/// `CONCORDE_PM_DEBUG=1` or `RUST_BACKTRACE` requests host backtrace symbol resolution).
+pub(crate) fn strip_host_syms() -> bool {
+    let bt = std::env::var("RUST_BACKTRACE").ok();
+    should_strip_host_syms(pm_debug_enabled(), bt.as_deref())
+}
+
 /// Whether the proc-macro crates `pms` warrant full `OptPolicy::O2` tier-3 inlining when lowering a non-shared host
 /// (multi-macro suites like Bevy or known compute-heavy derive generators such as `logos_derive`/`serde_derive`).
 /// Lightweight single-derive hosts (e.g. `zerocopy_derive`, `thiserror_impl`) compile faster at `OptPolicy::O1`.
@@ -304,7 +315,8 @@ fn configure_host_opt(host: &mut Cfg, pm_debug: bool, o2: bool) {
 }
 
 /// Configures a standalone proc-macro host for fast execution (`OptPolicy::O2`, no overflow checks or debug assertions;
-/// local symbols stripped via `is_pm_host`) unless `pm_debug` is true (`CONCORDE_PM_DEBUG=1`).
+/// local symbols stripped via `strip_host_syms`) unless `pm_debug` is true (`CONCORDE_PM_DEBUG=1`).
+#[cfg(test)]
 fn configure_standalone_host(host: &mut Cfg, pm_debug: bool) {
     configure_host_opt(host, pm_debug, true);
 }
@@ -364,7 +376,7 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
     let t = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     let (scratch, _, mut host_cfg) = host_sources(cfg, graph, pms, Some(tx))?;
-    configure_standalone_host(&mut host_cfg, pm_debug_enabled());
+    configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
     let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     // The host's files as its panic locations name them: under `concorde_pm_host/` (as a shared world's host,
     // `share.rs`), not the scratch directory, whose name changes from run to run (with it the host's executable).
@@ -806,5 +818,16 @@ mod tests {
         assert_eq!(w_raw.as_slice(), w_ref.as_slice());
 
         tokens::reset_text();
+    }
+
+    #[test]
+    fn strip_host_syms_honors_pm_debug_and_rust_backtrace() {
+        assert!(should_strip_host_syms(false, None));
+        assert!(should_strip_host_syms(false, Some("")));
+        assert!(should_strip_host_syms(false, Some("0")));
+        assert!(!should_strip_host_syms(false, Some("1")));
+        assert!(!should_strip_host_syms(false, Some("full")));
+        assert!(!should_strip_host_syms(true, None));
+        assert!(!should_strip_host_syms(true, Some("0")));
     }
 }

@@ -45,6 +45,7 @@ pub mod intrinsics;
 pub mod intrinsics_bits;
 pub mod item;
 pub mod llvm;
+pub mod llvm_x86;
 pub mod mangle;
 pub mod merge;
 pub mod merge_data;

@@ -150,6 +150,7 @@ impl FileParser {
             }
             // The positions: the exclusive scan of the counts.
             self.s.clear();
+            self.s.reserve(n + 1);
             let mut acc = 0u32;
             for c in &self.counts[..n + 1] {
                 self.s.push(acc);

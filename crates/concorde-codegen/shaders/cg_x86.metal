@@ -1,4 +1,5 @@
-// Metal GPU x86_64 variable-length byte-stencil backend (`x86_measure` + `x86_emit`).
+// Metal GPU x86_64 variable-length byte-stencil backend (`x86_measure` + `x86_emit`) with Rule-0 Direct-Register
+// `0..28`-byte synthesis (zero stack spills for cached operands & `FLAG_REG_ONLY_D`).
 // Exact GPU twin of `crates/concorde-codegen/src/x86/emit.rs` (Rule 0: byte-identical GPU == CPU).
 
 #include <metal_stdlib>
@@ -19,10 +20,26 @@ constant uint XK_IMM64  = 2u;
 constant uint XK_REL32  = 3u;
 constant uint XK_IMM8   = 4u;
 
-// Opcodes & types not already #defined in `cg_consts.metal` (exact match to `opcodes.rs`).
+#ifndef FLAG_REG_ONLY_D
+#define FLAG_REG_ONLY_D 0x1000u
+#endif
+#ifndef TY_I8
+#define TY_I8 0u
+#endif
+#ifndef TY_I16
+#define TY_I16 1u
+#endif
+#ifndef TY_I32
+#define TY_I32 2u
+#endif
 #ifndef TY_I64
 #define TY_I64 3u
 #endif
+#ifndef TY_PTR
+#define TY_PTR 7u
+#endif
+
+// Opcodes not already #defined in `cg_consts.metal` (exact match to `opcodes.rs`).
 #ifndef OP_FRAMEADDR
 #define OP_FRAMEADDR 5u
 #endif
@@ -32,8 +49,62 @@ constant uint XK_IMM8   = 4u;
 #ifndef OP_FUNCADDR
 #define OP_FUNCADDR 7u
 #endif
+#ifndef OP_SUB
+#define OP_SUB 13u
+#endif
+#ifndef OP_MUL
+#define OP_MUL 14u
+#endif
+#ifndef OP_AND
+#define OP_AND 15u
+#endif
+#ifndef OP_OR
+#define OP_OR 16u
+#endif
+#ifndef OP_XOR
+#define OP_XOR 17u
+#endif
+#ifndef OP_SHL
+#define OP_SHL 18u
+#endif
+#ifndef OP_LSHR
+#define OP_LSHR 19u
+#endif
+#ifndef OP_ASHR
+#define OP_ASHR 20u
+#endif
 #ifndef OP_SREM
 #define OP_SREM 24u
+#endif
+#ifndef OP_ADDI
+#define OP_ADDI 25u
+#endif
+#ifndef OP_SUBI
+#define OP_SUBI 26u
+#endif
+#ifndef OP_ANDI
+#define OP_ANDI 27u
+#endif
+#ifndef OP_ORI
+#define OP_ORI 28u
+#endif
+#ifndef OP_SHLI
+#define OP_SHLI 29u
+#endif
+#ifndef OP_LSHRI
+#define OP_LSHRI 30u
+#endif
+#ifndef OP_ASHRI
+#define OP_ASHRI 31u
+#endif
+#ifndef OP_ADDOVF_S
+#define OP_ADDOVF_S 38u
+#endif
+#ifndef OP_SUBOVF_U
+#define OP_SUBOVF_U 39u
+#endif
+#ifndef OP_SUBOVF_S
+#define OP_SUBOVF_S 40u
 #endif
 #ifndef OP_MULOVF_S
 #define OP_MULOVF_S 42u
@@ -89,6 +160,21 @@ constant uint XK_IMM8   = 4u;
 #ifndef OP_PARAMADDR
 #define OP_PARAMADDR 114u
 #endif
+
+constant uint X_RAX = 0u;
+constant uint X_RCX = 1u;
+constant uint X_RDX = 2u;
+constant uint X_RBX = 3u;
+constant uint X_RSP = 4u;
+constant uint X_RBP = 5u;
+constant uint X_RDI = 7u;
+
+constant uint X_CC_B  = 2u;
+constant uint X_CC_E  = 4u;
+constant uint X_CC_NE = 5u;
+constant uint X_CC_BE = 6u;
+constant uint X_CC_L  = 12u;
+constant uint X_CC_LE = 14u;
 
 inline uint x86_ty_bytes(uint ty) {
     return (ty == 0u) ? 1u : (ty == 1u) ? 2u : (ty == 2u || ty == 5u) ? 4u : (ty == 4u) ? 16u : 8u;
@@ -327,6 +413,695 @@ inline ulong x86_src_value(uint src, X86Op op, device const uint* op_byte_off, d
     return v + x86_plus_addend((src >> 4) & 15u);
 }
 
+// ============================================================================
+// Direct-Register x86_64 Synthesis (1-to-1 twin of `DBuf` + `try_direct` in `x86/emit.rs`)
+// Zero thread-private array: writes directly to `out` in `x86_emit`, or counts `n` only when `out == nullptr`.
+// ============================================================================
+
+struct DBuf {
+    device uchar* out;
+    uint          n;
+};
+
+inline void db_put(thread DBuf& d, uchar v) {
+    if (d.out != nullptr) d.out[d.n] = v;
+    d.n++;
+}
+inline void db_u32(thread DBuf& d, uint v) {
+    if (d.out != nullptr) {
+        d.out[d.n]      = uchar(v & 0xFFu);
+        d.out[d.n + 1u] = uchar((v >> 8) & 0xFFu);
+        d.out[d.n + 2u] = uchar((v >> 16) & 0xFFu);
+        d.out[d.n + 3u] = uchar((v >> 24) & 0xFFu);
+    }
+    d.n += 4u;
+}
+inline void db_u64(thread DBuf& d, ulong v) {
+    db_u32(d, uint(v & 0xFFFFFFFFul));
+    db_u32(d, uint(v >> 32));
+}
+inline void db_rex(thread DBuf& d, bool w, uint r, uint x, uint b, bool force) {
+    uint v = 0x40u | (w ? 8u : 0u) | (((r >> 3) & 1u) << 2) | (((x >> 3) & 1u) << 1) | ((b >> 3) & 1u);
+    if (v != 0x40u || force) db_put(d, uchar(v));
+}
+inline void db_modrm_rr(thread DBuf& d, uint reg, uint rm) {
+    db_put(d, uchar(0xC0u | ((reg & 7u) << 3) | (rm & 7u)));
+}
+inline void db_mem_disp(thread DBuf& d, uint reg, uint base, int disp) {
+    uint r3 = reg & 7u, b3 = base & 7u;
+    if (disp == 0 && b3 != 5u) {
+        db_put(d, uchar((r3 << 3) | b3));
+        if (b3 == 4u) db_put(d, 0x24u);
+    } else if (disp >= -128 && disp <= 127) {
+        db_put(d, uchar(0x40u | (r3 << 3) | b3));
+        if (b3 == 4u) db_put(d, 0x24u);
+        db_put(d, uchar(disp & 0xFF));
+    } else {
+        db_put(d, uchar(0x80u | (r3 << 3) | b3));
+        if (b3 == 4u) db_put(d, 0x24u);
+        db_u32(d, uint(disp));
+    }
+}
+inline void db_mem_idx(thread DBuf& d, uint reg, uint base, uint idx, uint scale) {
+    uint r3 = reg & 7u, b3 = base & 7u, i3 = idx & 7u;
+    uchar sib = uchar((scale << 6) | (i3 << 3) | b3);
+    if (b3 == 5u) {
+        db_put(d, uchar(0x40u | (r3 << 3) | 4u));
+        db_put(d, sib);
+        db_put(d, 0u);
+    } else {
+        db_put(d, uchar((r3 << 3) | 4u));
+        db_put(d, sib);
+    }
+}
+inline void db_mov_copy(thread DBuf& d, uint dst, uint src, uint sz) {
+    if (dst == src) return;
+    db_rex(d, sz == 8u, src, 0u, dst, false);
+    db_put(d, 0x89u);
+    db_modrm_rr(d, src, dst);
+}
+inline void db_mov_zext(thread DBuf& d, uint dst, uint src, uint sz) {
+    if (sz == 1u) {
+        db_rex(d, false, dst, 0u, src, src >= 4u);
+        db_put(d, 0x0Fu); db_put(d, 0xB6u); db_modrm_rr(d, dst, src);
+    } else if (sz == 2u) {
+        db_rex(d, false, dst, 0u, src, false);
+        db_put(d, 0x0Fu); db_put(d, 0xB7u); db_modrm_rr(d, dst, src);
+    } else if (sz == 4u) {
+        db_rex(d, false, src, 0u, dst, false);
+        db_put(d, 0x89u); db_modrm_rr(d, src, dst);
+    } else if (dst != src) {
+        db_rex(d, true, src, 0u, dst, false);
+        db_put(d, 0x89u); db_modrm_rr(d, src, dst);
+    }
+}
+inline void db_mov_sext(thread DBuf& d, uint dst, uint src, uint src_sz, bool w64) {
+    if (src_sz == 1u) {
+        db_rex(d, w64, dst, 0u, src, src >= 4u);
+        db_put(d, 0x0Fu); db_put(d, 0xBEu); db_modrm_rr(d, dst, src);
+    } else if (src_sz == 2u) {
+        db_rex(d, w64, dst, 0u, src, false);
+        db_put(d, 0x0Fu); db_put(d, 0xBFu); db_modrm_rr(d, dst, src);
+    } else {
+        db_rex(d, true, dst, 0u, src, false);
+        db_put(d, 0x63u); db_modrm_rr(d, dst, src);
+    }
+}
+inline void db_load_mem(thread DBuf& d, uint dst, uint base, int disp, uint sz) {
+    if (sz == 1u) {
+        db_rex(d, false, dst, 0u, base, false);
+        db_put(d, 0x0Fu); db_put(d, 0xB6u); db_mem_disp(d, dst, base, disp);
+    } else if (sz == 2u) {
+        db_rex(d, false, dst, 0u, base, false);
+        db_put(d, 0x0Fu); db_put(d, 0xB7u); db_mem_disp(d, dst, base, disp);
+    } else if (sz == 4u) {
+        db_rex(d, false, dst, 0u, base, false);
+        db_put(d, 0x8Bu); db_mem_disp(d, dst, base, disp);
+    } else {
+        db_rex(d, true, dst, 0u, base, false);
+        db_put(d, 0x8Bu); db_mem_disp(d, dst, base, disp);
+    }
+}
+inline void db_store_mem(thread DBuf& d, uint src, uint base, int disp, uint sz) {
+    if (sz == 1u) {
+        db_rex(d, false, src, 0u, base, src >= 4u);
+        db_put(d, 0x88u); db_mem_disp(d, src, base, disp);
+    } else if (sz == 2u) {
+        db_put(d, 0x66u);
+        db_rex(d, false, src, 0u, base, false);
+        db_put(d, 0x89u); db_mem_disp(d, src, base, disp);
+    } else if (sz == 4u) {
+        db_rex(d, false, src, 0u, base, false);
+        db_put(d, 0x89u); db_mem_disp(d, src, base, disp);
+    } else {
+        db_rex(d, true, src, 0u, base, false);
+        db_put(d, 0x89u); db_mem_disp(d, src, base, disp);
+    }
+}
+inline void db_load_idx(thread DBuf& d, uint dst, uint base, uint idx, uint scale, uint sz) {
+    if (sz == 1u) {
+        db_rex(d, false, dst, idx, base, false);
+        db_put(d, 0x0Fu); db_put(d, 0xB6u); db_mem_idx(d, dst, base, idx, scale);
+    } else if (sz == 2u) {
+        db_rex(d, false, dst, idx, base, false);
+        db_put(d, 0x0Fu); db_put(d, 0xB7u); db_mem_idx(d, dst, base, idx, scale);
+    } else if (sz == 4u) {
+        db_rex(d, false, dst, idx, base, false);
+        db_put(d, 0x8Bu); db_mem_idx(d, dst, base, idx, scale);
+    } else {
+        db_rex(d, true, dst, idx, base, false);
+        db_put(d, 0x8Bu); db_mem_idx(d, dst, base, idx, scale);
+    }
+}
+inline void db_store_idx(thread DBuf& d, uint src, uint base, uint idx, uint scale, uint sz) {
+    if (sz == 1u) {
+        db_rex(d, false, src, idx, base, src >= 4u);
+        db_put(d, 0x88u); db_mem_idx(d, src, base, idx, scale);
+    } else if (sz == 2u) {
+        db_put(d, 0x66u);
+        db_rex(d, false, src, idx, base, false);
+        db_put(d, 0x89u); db_mem_idx(d, src, base, idx, scale);
+    } else if (sz == 4u) {
+        db_rex(d, false, src, idx, base, false);
+        db_put(d, 0x89u); db_mem_idx(d, src, base, idx, scale);
+    } else {
+        db_rex(d, true, src, idx, base, false);
+        db_put(d, 0x89u); db_mem_idx(d, src, base, idx, scale);
+    }
+}
+inline void db_imm_const(thread DBuf& d, uint dst, ulong raw, uint sz) {
+    ulong v = (sz == 1u) ? (raw & 0xFFul) : (sz == 2u) ? (raw & 0xFFFFul) : (sz == 4u) ? (raw & 0xFFFFFFFFul) : raw;
+    if (v == 0ul) {
+        db_rex(d, false, dst, 0u, dst, false);
+        db_put(d, 0x31u);
+        db_modrm_rr(d, dst, dst);
+    } else if (v <= 0xFFFFFFFFul) {
+        db_rex(d, false, 0u, 0u, dst, false);
+        db_put(d, uchar(0xB8u | (dst & 7u)));
+        db_u32(d, uint(v));
+    } else if (long(v) >= -2147483648l && long(v) <= 2147483647l) {
+        db_rex(d, true, 0u, 0u, dst, false);
+        db_put(d, 0xC7u);
+        db_modrm_rr(d, 0u, dst);
+        db_u32(d, uint(v));
+    } else {
+        db_rex(d, true, 0u, 0u, dst, false);
+        db_put(d, uchar(0xB8u | (dst & 7u)));
+        db_u64(d, v);
+    }
+}
+inline void db_alu_rr(thread DBuf& d, uchar op32, uint dst, uint src, bool w64) {
+    db_rex(d, w64, src, 0u, dst, false);
+    db_put(d, op32);
+    db_modrm_rr(d, src, dst);
+}
+inline void db_alu_ri(thread DBuf& d, uint ext, uint dst, uint imm, bool w64) {
+    db_rex(d, w64, 0u, 0u, dst, false);
+    if (imm <= 127u) {
+        db_put(d, 0x83u);
+        db_modrm_rr(d, ext, dst);
+        db_put(d, uchar(imm));
+    } else {
+        db_put(d, 0x81u);
+        db_modrm_rr(d, ext, dst);
+        db_u32(d, imm);
+    }
+}
+inline void db_cmp_exact(thread DBuf& d, uint lhs, uint rhs, uint sz) {
+    if (sz == 1u) {
+        db_rex(d, false, rhs, 0u, lhs, lhs >= 4u || rhs >= 4u);
+        db_put(d, 0x38u); db_modrm_rr(d, rhs, lhs);
+    } else if (sz == 2u) {
+        db_put(d, 0x66u);
+        db_rex(d, false, rhs, 0u, lhs, false);
+        db_put(d, 0x39u); db_modrm_rr(d, rhs, lhs);
+    } else if (sz == 4u) {
+        db_rex(d, false, rhs, 0u, lhs, false);
+        db_put(d, 0x39u); db_modrm_rr(d, rhs, lhs);
+    } else {
+        db_rex(d, true, rhs, 0u, lhs, false);
+        db_put(d, 0x39u); db_modrm_rr(d, rhs, lhs);
+    }
+}
+inline void db_shift_ri(thread DBuf& d, uint ext, uint dst, uint amt, bool w64) {
+    db_rex(d, w64, 0u, 0u, dst, false);
+    if (amt == 1u) {
+        db_put(d, 0xD1u); db_modrm_rr(d, ext, dst);
+    } else {
+        db_put(d, 0xC1u); db_modrm_rr(d, ext, dst); db_put(d, uchar(amt));
+    }
+}
+inline void db_setcc_zext(thread DBuf& d, uint cc, uint dst) {
+    db_rex(d, false, 0u, 0u, dst, dst >= 4u);
+    db_put(d, 0x0Fu); db_put(d, uchar(0x90u | cc)); db_modrm_rr(d, 0u, dst);
+    db_rex(d, false, dst, 0u, dst, dst >= 4u);
+    db_put(d, 0x0Fu); db_put(d, 0xB6u); db_modrm_rr(d, dst, dst);
+}
+inline void db_rel32_hole(thread DBuf& d, ulong target, ulong pc0, bool do_patch, thread bool& bad) {
+    if (do_patch) {
+        ulong pc_next = pc0 + ulong(d.n) + 4ul;
+        long rel = long(target) - long(pc_next);
+        if (rel < -2147483648l || rel > 2147483647l) bad = true;
+        db_u32(d, uint(int(rel)));
+    } else {
+        db_u32(d, 0u);
+    }
+}
+inline void db_epilogue(thread DBuf& d, uint n_saved) {
+    const uint SAVED[5] = { 3u, 12u, 13u, 14u, 15u };
+    for (uint i = 0u; i < n_saved; i++) {
+        uint r = SAVED[i];
+        int disp = -int((i + 1u) * 8u);
+        db_rex(d, true, r, 0u, X_RBP, false);
+        db_put(d, 0x8Bu);
+        db_put(d, uchar(0x40u | ((r & 7u) << 3) | 5u));
+        db_put(d, uchar(disp & 0xFF));
+    }
+    db_rex(d, true, X_RBP, 0u, X_RSP, false);
+    db_put(d, 0x89u);
+    db_modrm_rr(d, X_RBP, X_RSP);
+    db_put(d, uchar(0x58u | X_RBP));
+    db_put(d, 0xC3u);
+}
+inline uint x86_cmp_cc(uint code) {
+    if (code == OP_ICMP_EQ || code == OP_JMP_EQ) return X_CC_E;
+    if (code == OP_ICMP_NE || code == OP_JMP_NE) return X_CC_NE;
+    if (code == OP_ICMP_ULT || code == OP_JMP_ULT) return X_CC_B;
+    if (code == OP_ICMP_ULE || code == OP_JMP_ULE) return X_CC_BE;
+    if (code == OP_ICMP_SLT || code == OP_JMP_SLT) return X_CC_L;
+    return X_CC_LE;
+}
+
+// Returns true if emitted directly into `db` (skipping the stack stencil).
+inline bool x86_try_direct(
+    X86Op op, bool do_patch, ulong pc0,
+    device const uint* op_byte_off, device const uint* block_first, device const uint* func_first,
+    device const ulong* L, uint4 counts,
+    thread DBuf& db, thread bool& bad, thread bool& bad_id
+) {
+    uint c = uint(op.code);
+    uint ty = uint(op.ty);
+    uint fl = uint(op.flags);
+    uint sub = fl & 7u;
+    uint ra = x86_cache_reg(x86_unpack_ca(fl));
+    uint rb = x86_cache_reg(x86_unpack_cb(fl));
+    uint rd = x86_cache_reg(x86_unpack_fd(fl));
+    bool reg_only = ((fl & FLAG_REG_ONLY_D) != 0u) && (rd != 0xFFu);
+
+    if (c == OP_CONST && sub == 0u && x86_is_gpr_scalar(ty) && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        ulong val = (sz == 8u) ? (ulong(op.a) | (ulong(op.b) << 32)) : ulong(op.a);
+        uint dst = (rd != 0xFFu) ? rd : X_RAX;
+        db_imm_const(db, dst, val, sz);
+        if (!reg_only) db_store_mem(db, dst, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_COPY && sub == 0u && x86_is_gpr_scalar(ty) && op.a <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        if (ra != 0xFFu && rd != 0xFFu) {
+            db_mov_copy(db, rd, ra, sz);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        if (ra != 0xFFu) {
+            db_store_mem(db, ra, X_RSP, int(op.d), sz);
+            return true;
+        }
+        if (rd != 0xFFu) {
+            db_load_mem(db, rd, X_RSP, int(op.a), sz);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        return false;
+    }
+    if (c == OP_FRAMEADDR && ty == TY_PTR && sub <= 1u && op.a <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        uint dst = (rd != 0xFFu) ? rd : X_RAX;
+        db_rex(db, true, dst, 0u, X_RSP, false);
+        db_put(db, 0x8Du);
+        db_mem_disp(db, dst, X_RSP, int(op.a));
+        if (!reg_only) db_store_mem(db, dst, X_RSP, int(op.d), 8u);
+        return true;
+    }
+    if (c == OP_PARAMADDR && ty == TY_PTR && sub == 0u && op.a <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        uint dst = (rd != 0xFFu) ? rd : X_RAX;
+        db_rex(db, true, dst, 0u, X_RBP, false);
+        db_put(db, 0x8Du);
+        db_mem_disp(db, dst, X_RBP, int(op.a));
+        if (!reg_only) db_store_mem(db, dst, X_RSP, int(op.d), 8u);
+        return true;
+    }
+    if (c == OP_GLOBALADDR && ty == TY_PTR && sub <= 2u && rd != 0xFFu && reg_only) {
+        uint src = (sub == 0u) ? S_DATA_A : (sub == 1u) ? S_RODATA_A : S_GOT_A;
+        ulong target = do_patch ? x86_src_value(src, op, op_byte_off, block_first, func_first, L, counts, bad_id) : 0ul;
+        db_rex(db, true, rd, 0u, 0u, false);
+        db_put(db, (sub == 2u) ? 0x8Bu : 0x8Du);
+        db_put(db, uchar(((rd & 7u) << 3) | 5u));
+        db_rel32_hole(db, target, pc0, do_patch, bad);
+        return true;
+    }
+    if (c == OP_FUNCADDR && ty == TY_PTR && sub == 0u && rd != 0xFFu && reg_only) {
+        ulong target = do_patch ? x86_src_value(S_FUNC_A, op, op_byte_off, block_first, func_first, L, counts, bad_id) : 0ul;
+        db_rex(db, true, rd, 0u, 0u, false);
+        db_put(db, 0x8Du);
+        db_put(db, uchar(((rd & 7u) << 3) | 5u));
+        db_rel32_hole(db, target, pc0, do_patch, bad);
+        return true;
+    }
+    if (c == OP_PARAM && x86_is_gpr_scalar(ty) && sub < 6u && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        db_mov_zext(db, rd, x86_sysv_gpr(sub), sz);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_ARG && x86_is_gpr_scalar(ty) && sub < 6u && ra != 0xFFu) {
+        db_mov_copy(db, x86_sysv_gpr(sub), ra, x86_ty_bytes(ty));
+        return true;
+    }
+    if (c == OP_ARGS && ra != 0xFFu) {
+        if (ty == TY_PTR && sub == 0u) {
+            db_mov_copy(db, X_RDI, ra, 8u);
+            return true;
+        }
+        if ((ty == TY_I8 || ty == TY_I16) && sub < 6u) {
+            db_mov_sext(db, x86_sysv_gpr(sub), ra, x86_ty_bytes(ty), true);
+            return true;
+        }
+        return false;
+    }
+    if (c == OP_ARGSTK && x86_is_gpr_scalar(ty) && sub <= 1u && ra != 0xFFu && op.b <= 0x7FFFFFFFu) {
+        uint sz = (sub == 0u) ? 8u : x86_ty_bytes(ty);
+        db_store_mem(db, ra, X_RSP, int(op.b), sz);
+        return true;
+    }
+    if (c == OP_RETVAL && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        if (sub == 0u && x86_is_gpr_scalar(ty)) {
+            uint sz = x86_ty_bytes(ty);
+            db_mov_zext(db, rd, X_RAX, sz);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        if (sub == 1u && ty == TY_I64) {
+            db_mov_zext(db, rd, X_RDX, 8u);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), 8u);
+            return true;
+        }
+        return false;
+    }
+    if (c == OP_RETI && x86_is_gpr_scalar(ty) && sub <= 5u && ra != 0xFFu) {
+        db_mov_copy(db, X_RAX, ra, x86_ty_bytes(ty));
+        if (sub == 1u) {
+            db_put(db, 0xC3u);
+        } else {
+            uint n_saved = (sub == 0u) ? 0u : (sub == 2u) ? 2u : (sub == 3u) ? 4u : 5u;
+            db_epilogue(db, n_saved);
+        }
+        return true;
+    }
+    if (c == OP_CALLIND && ty == TY_I64 && sub == 0u && ra != 0xFFu) {
+        db_imm_const(db, X_RAX, ulong(op.d), 4u);
+        db_rex(db, false, 0u, 0u, ra, false);
+        db_put(db, 0xFFu);
+        db_modrm_rr(db, 2u, ra);
+        return true;
+    }
+    if (c == OP_LOAD && sub == 0u && x86_is_gpr_scalar(ty) && op.b <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        if (ra != 0xFFu && rd != 0xFFu) {
+            db_load_mem(db, rd, ra, int(op.b), sz);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        if (ra != 0xFFu) {
+            db_load_mem(db, X_RAX, ra, int(op.b), sz);
+            db_store_mem(db, X_RAX, X_RSP, int(op.d), sz);
+            return true;
+        }
+        if (rd != 0xFFu && op.a <= 0x7FFFFFFFu) {
+            db_load_mem(db, X_RAX, X_RSP, int(op.a), 8u);
+            db_load_mem(db, rd, X_RAX, int(op.b), sz);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        return false;
+    }
+    if (c == OP_STORE && sub == 0u && x86_is_gpr_scalar(ty) && op.b <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        if (ra != 0xFFu && rb != 0xFFu) {
+            db_store_mem(db, ra, rb, int(op.b), sz);
+            return true;
+        }
+        if (ra != 0xFFu && op.d <= 0x7FFFFFFFu) {
+            db_load_mem(db, X_RCX, X_RSP, int(op.d), 8u);
+            db_store_mem(db, ra, X_RCX, int(op.b), sz);
+            return true;
+        }
+        if (rb != 0xFFu && op.a <= 0x7FFFFFFFu) {
+            db_load_mem(db, X_RAX, X_RSP, int(op.a), sz);
+            db_store_mem(db, X_RAX, rb, int(op.b), sz);
+            return true;
+        }
+        return false;
+    }
+    if (c == OP_LOAD_IDX && sub <= 3u && x86_is_gpr_scalar(ty) && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu
+        && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        db_load_idx(db, rd, ra, rb, sub, sz);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_STORE_IDX && sub <= 3u && x86_is_gpr_scalar(ty) && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu) {
+        db_store_idx(db, ra, rb, rd, sub, x86_ty_bytes(ty));
+        return true;
+    }
+    if (c == OP_PTRIDX && ty == TY_PTR && sub <= 3u && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        db_rex(db, true, rd, rb, ra, false);
+        db_put(db, 0x8Du);
+        db_mem_idx(db, rd, ra, rb, sub);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), 8u);
+        return true;
+    }
+    if ((c == OP_ADD || c == OP_AND || c == OP_OR || c == OP_XOR || c == OP_MUL)
+        && sub == 0u && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu) {
+        bool narrow_ok = (c == OP_AND || c == OP_OR || c == OP_XOR) && x86_is_gpr_scalar(ty);
+        bool wide_ok = (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR) && (c != OP_MUL || ty != TY_PTR);
+        if ((narrow_ok || wide_ok) && op.d <= 0x7FFFFFFFu) {
+            uint sz = x86_ty_bytes(ty);
+            bool w64 = sz == 8u;
+            if (c == OP_ADD && rd != ra && rd != rb) {
+                db_rex(db, w64, rd, rb, ra, false);
+                db_put(db, 0x8Du);
+                db_mem_idx(db, rd, ra, rb, 0u);
+            } else {
+                uint rhs;
+                if (rd == ra) { rhs = rb; }
+                else if (rd == rb) { rhs = ra; }
+                else { db_mov_copy(db, rd, ra, sz); rhs = rb; }
+                if (c == OP_MUL) {
+                    db_rex(db, w64, rd, 0u, rhs, false);
+                    db_put(db, 0x0Fu); db_put(db, 0xAFu); db_modrm_rr(db, rd, rhs);
+                } else {
+                    uchar opc = (c == OP_ADD) ? 0x01u : (c == OP_OR) ? 0x09u : (c == OP_AND) ? 0x21u : 0x31u;
+                    db_alu_rr(db, opc, rd, rhs, w64);
+                }
+            }
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        return false;
+    }
+    if (c == OP_SUB && sub == 0u && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR)
+        && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        bool w64 = sz == 8u;
+        if (rd == ra) {
+            db_alu_rr(db, 0x29u, rd, rb, w64);
+        } else if (rd == rb) {
+            db_mov_copy(db, X_RAX, ra, sz);
+            db_alu_rr(db, 0x29u, X_RAX, rb, w64);
+            db_mov_copy(db, rd, X_RAX, sz);
+        } else {
+            db_mov_copy(db, rd, ra, sz);
+            db_alu_rr(db, 0x29u, rd, rb, w64);
+        }
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if ((c == OP_SHL || c == OP_LSHR || c == OP_ASHR) && sub == 0u && (ty == TY_I32 || ty == TY_I64)
+        && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        bool w64 = sz == 8u;
+        uint ext = (c == OP_SHL) ? 4u : (c == OP_LSHR) ? 5u : 7u;
+        db_mov_copy(db, X_RCX, rb, 4u);
+        db_mov_copy(db, rd, ra, sz);
+        db_rex(db, w64, 0u, 0u, rd, false);
+        db_put(db, 0xD3u);
+        db_modrm_rr(db, ext, rd);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_ADDI && sub == 0u && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR)
+        && ra != 0xFFu && rd != 0xFFu && op.b <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        bool w64 = sz == 8u;
+        if (op.b == 0u) {
+            db_mov_copy(db, rd, ra, sz);
+        } else if (rd != ra) {
+            db_rex(db, w64, rd, 0u, ra, false);
+            db_put(db, 0x8Du);
+            db_mem_disp(db, rd, ra, int(op.b));
+        } else {
+            db_alu_ri(db, 0u, rd, op.b, w64);
+        }
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_SUBI && sub == 0u && (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR)
+        && ra != 0xFFu && rd != 0xFFu && op.b <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        bool w64 = sz == 8u;
+        db_mov_copy(db, rd, ra, sz);
+        if (op.b != 0u) db_alu_ri(db, 5u, rd, op.b, w64);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_ANDI && sub == 0u && x86_is_gpr_scalar(ty) && ra != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        db_mov_copy(db, rd, ra, 4u);
+        db_alu_ri(db, 4u, rd, op.b, false);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if ((c == OP_ORI || c == OP_XORI) && sub == 0u && x86_is_gpr_scalar(ty)
+        && ra != 0xFFu && rd != 0xFFu && op.b <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
+        bool imm_ok = (ty == TY_I8) ? (op.b < 256u) : (ty == TY_I16) ? (op.b < 65536u) : true;
+        if (imm_ok) {
+            uint sz = x86_ty_bytes(ty);
+            db_mov_copy(db, rd, ra, sz);
+            if (op.b != 0u) db_alu_ri(db, (c == OP_ORI) ? 1u : 6u, rd, op.b, sz == 8u);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        return false;
+    }
+    if ((c == OP_SHLI || c == OP_LSHRI || c == OP_ASHRI) && sub == 0u && ra != 0xFFu && rd != 0xFFu
+        && op.d <= 0x7FFFFFFFu) {
+        bool ok = (c == OP_LSHRI) ? x86_is_gpr_scalar(ty) : (ty == TY_I32 || ty == TY_I64 || ty == TY_PTR);
+        if (ok) {
+            uint sz = x86_ty_bytes(ty);
+            uint amt = op.b & (sz * 8u - 1u);
+            uint ext = (c == OP_SHLI) ? 4u : (c == OP_LSHRI) ? 5u : 7u;
+            db_mov_copy(db, rd, ra, sz);
+            if (amt != 0u) db_shift_ri(db, ext, rd, amt, sz == 8u);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        return false;
+    }
+    if ((c == OP_NEG || c == OP_NOT) && sub == 0u && (ty == TY_I32 || ty == TY_I64)
+        && ra != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        db_mov_copy(db, rd, ra, sz);
+        db_rex(db, sz == 8u, 0u, 0u, rd, false);
+        db_put(db, 0xF7u);
+        db_modrm_rr(db, (c == OP_NEG) ? 3u : 2u, rd);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c == OP_ZEXT && ty >= TY_I16 && ty <= TY_I64 && sub < ty && ra != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        db_mov_zext(db, rd, ra, x86_ty_bytes(sub));
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), x86_ty_bytes(ty));
+        return true;
+    }
+    if (c == OP_SEXT && ty >= TY_I16 && ty <= TY_I64 && sub < ty && ra != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        db_mov_sext(db, rd, ra, x86_ty_bytes(sub), ty == TY_I64);
+        if (ty == TY_I16) db_mov_zext(db, rd, rd, 2u);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), x86_ty_bytes(ty));
+        return true;
+    }
+    if (c == OP_TRUNC && ty <= TY_I64 && sub == 0u && ra != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        uint sz = x86_ty_bytes(ty);
+        db_mov_zext(db, rd, ra, sz);
+        if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+        return true;
+    }
+    if (c >= OP_ADDOVF_U && c <= OP_SUBOVF_S && (sub == 2u || sub == 3u) && (ty == TY_I32 || ty == TY_I64)
+        && ra != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        bool is_sub = (c == OP_SUBOVF_U || c == OP_SUBOVF_S);
+        uint sz = x86_ty_bytes(ty);
+        bool w64 = sz == 8u;
+        if (sub == 2u && rb != 0xFFu) {
+            if (!is_sub) {
+                uint rhs;
+                if (rd == ra) { rhs = rb; }
+                else if (rd == rb) { rhs = ra; }
+                else { db_mov_copy(db, rd, ra, sz); rhs = rb; }
+                db_alu_rr(db, 0x01u, rd, rhs, w64);
+            } else if (rd == ra) {
+                db_alu_rr(db, 0x29u, rd, rb, w64);
+            } else if (rd == rb) {
+                db_mov_copy(db, X_RAX, ra, sz);
+                db_alu_rr(db, 0x29u, X_RAX, rb, w64);
+                db_mov_copy(db, rd, X_RAX, sz);
+            } else {
+                db_mov_copy(db, rd, ra, sz);
+                db_alu_rr(db, 0x29u, rd, rb, w64);
+            }
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        if (sub == 3u && op.b <= 0x7FFFFFFFu) {
+            db_mov_copy(db, rd, ra, sz);
+            db_alu_ri(db, is_sub ? 5u : 0u, rd, op.b, w64);
+            if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), sz);
+            return true;
+        }
+        return false;
+    }
+    if (c >= OP_ICMP_EQ && c <= OP_ICMP_SLE && rd != 0xFFu && ra != 0xFFu && op.d <= 0x7FFFFFFFu) {
+        bool allow_ptr = c <= OP_ICMP_ULE;
+        bool ty_ok = allow_ptr ? x86_is_gpr_scalar(ty) : (ty <= TY_I64);
+        if (ty_ok) {
+            uint sz = x86_ty_bytes(ty);
+            uint cc = x86_cmp_cc(c);
+            if (sub == 0u && rb != 0xFFu) {
+                db_cmp_exact(db, ra, rb, sz);
+                db_setcc_zext(db, cc, rd);
+                if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), 1u);
+                return true;
+            }
+            if (sub == 1u && op.b <= 0x7FFFFFFFu) {
+                if (allow_ptr || sz == 8u) {
+                    db_alu_ri(db, 7u, ra, op.b, true);
+                } else if (sz == 4u) {
+                    db_alu_ri(db, 7u, ra, op.b, false);
+                } else {
+                    db_mov_sext(db, X_RAX, ra, sz, true);
+                    db_alu_ri(db, 7u, X_RAX, op.b, true);
+                }
+                db_setcc_zext(db, cc, rd);
+                if (!reg_only) db_store_mem(db, rd, X_RSP, int(op.d), 1u);
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((c == OP_JMPNZ || c == OP_JMPZ) && ty == TY_I8 && sub == 0u && ra != 0xFFu) {
+        ulong target = do_patch ? x86_src_value(S_BLOCK_B, op, op_byte_off, block_first, func_first, L, counts, bad_id) : 0ul;
+        db_rex(db, false, ra, 0u, ra, ra >= 4u);
+        db_put(db, 0x84u);
+        db_modrm_rr(db, ra, ra);
+        db_put(db, 0x0Fu);
+        db_put(db, uchar(0x80u | ((c == OP_JMPZ) ? X_CC_E : X_CC_NE)));
+        db_rel32_hole(db, target, pc0, do_patch, bad);
+        return true;
+    }
+    if (c >= OP_JMP_EQ && c <= OP_JMP_SLE && ra != 0xFFu) {
+        bool allow_ptr = c <= OP_JMP_ULE;
+        bool ty_ok = allow_ptr ? x86_is_gpr_scalar(ty) : (ty <= TY_I64);
+        if (ty_ok && ((sub == 0u && rb != 0xFFu) || (sub == 1u && op.b <= 0x7FFFFFFFu))) {
+            uint sz = x86_ty_bytes(ty);
+            uint cc = x86_cmp_cc(c);
+            ulong target = do_patch ? x86_src_value(S_BLOCK_D, op, op_byte_off, block_first, func_first, L, counts, bad_id) : 0ul;
+            if (sub == 0u) {
+                db_cmp_exact(db, ra, rb, sz);
+            } else if (allow_ptr || sz == 8u) {
+                db_alu_ri(db, 7u, ra, op.b, true);
+            } else if (sz == 4u) {
+                db_alu_ri(db, 7u, ra, op.b, false);
+            } else {
+                db_mov_sext(db, X_RAX, ra, sz, true);
+                db_alu_ri(db, 7u, X_RAX, op.b, true);
+            }
+            db_put(db, 0x0Fu);
+            db_put(db, uchar(0x80u | cc));
+            db_rel32_hole(db, target, pc0, do_patch, bad);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 // Pass 1: exact byte length per op (0 for dead ops when `counts.w & 1`).
 kernel void x86_measure(
     device const X86Op* ops      [[buffer(0)]],
@@ -348,6 +1123,14 @@ kernel void x86_measure(
     uint id = x86_stencil_id(lut_u32, op);
     if (id == X86_NO_STENCIL) {
         sizes[gid] = 0u;
+        return;
+    }
+    DBuf db;
+    db.out = nullptr;
+    db.n = 0u;
+    bool bad = false, bad_id = false;
+    if (x86_try_direct(op, false, 0ul, nullptr, nullptr, nullptr, nullptr, counts, db, bad, bad_id)) {
+        sizes[gid] = db.n;
         return;
     }
     uint len = meta[2u * id + 1u] & 0xFFu;
@@ -405,6 +1188,16 @@ kernel void x86_emit(
     device uchar* out = code_out + b0;
     ulong pc0 = L[LF_TEXT_VM] + ulong(b0);
     bool bad = false, bad_id = false;
+
+    DBuf db;
+    db.out = out;
+    db.n = 0u;
+    if (x86_try_direct(op, true, pc0, op_byte_off, block_first, func_first, L, counts, db, bad, bad_id)) {
+        if (bad_id) atomic_fetch_max_explicit(&status[2], gid + 1u, memory_order_relaxed);
+        if (bad)    atomic_fetch_max_explicit(&status[1], gid + 1u, memory_order_relaxed);
+        return;
+    }
+
     uint pos = 0u;
 
     // 1. Pre-stencil register-cache operand syncs.

@@ -38,7 +38,6 @@ pub(super) fn dirty_and_exp_at(ex: &Expander) -> (Vec<u32>, Vec<AtomicU8>, bool)
             steps += 1;
         }
     };
-    let has_body_roots = !ex.body_root.is_empty();
     ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
         let lo = b * DIRTY_BLOCK;
         let hi = (lo + DIRTY_BLOCK).min(n);
@@ -53,10 +52,7 @@ pub(super) fn dirty_and_exp_at(ex: &Expander) -> (Vec<u32>, Vec<AtomicU8>, bool)
                 || sizes[off] == 0
                 || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
                 || kd == k::MACRO_CALL
-                || super::deleg::is_reuse(kd)
-                || (has_body_roots
-                    && matches!(kd, k::FN_BODY | CONST_INIT)
-                    && ex.body_root.contains_key(&((lo + off) as u32)));
+                || super::deleg::is_reuse(kd);
             if !split {
                 continue;
             }
@@ -69,8 +65,8 @@ pub(super) fn dirty_and_exp_at(ex: &Expander) -> (Vec<u32>, Vec<AtomicU8>, bool)
     });
     // SAFETY: every element in `0..n` was initialized to `NONE` in the parallel pass above.
     unsafe { exp_at.set_len(n) };
-    // Scatter expanded nodes (`ex.exp_of`, ~0.4% of nodes) and mark them + their ancestors dirty without scanning
-    // `exp_at` across all `n` nodes.
+    // Scatter expanded nodes (`ex.exp_of`, ~0.4% of nodes) and parsed body leaves (`ex.body_root`, ~1% of nodes)
+    // outside the full-arena loop to eliminate hash probes from the 4.5M-25M-node scan.
     for (&node, &e) in &ex.exp_of {
         let j = node as usize;
         exp_at[j] = e;
@@ -78,6 +74,12 @@ pub(super) fn dirty_and_exp_at(ex: &Expander) -> (Vec<u32>, Vec<AtomicU8>, bool)
             if super::deleg::is_glob(ex, j) {
                 glob.store(true, Ordering::Relaxed);
             }
+            mark_ancestors(j);
+        }
+    }
+    for &leaf in ex.body_root.keys() {
+        let j = leaf as usize;
+        if j < n && d[j].load(Ordering::Relaxed) == 0 && matches!(a.kind(j), k::FN_BODY | CONST_INIT) {
             mark_ancestors(j);
         }
     }

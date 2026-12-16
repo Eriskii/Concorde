@@ -17,7 +17,6 @@
 
 use super::types::{Child, FileFound, Job, Roots};
 use crate::found::{IncludeKind, Parent, mflag};
-use crate::modpath::DirCtx;
 use crate::output::*;
 use crate::pending::{PendKind, file_kind};
 use crate::toks::NONE;
@@ -43,6 +42,7 @@ struct Level {
 /// Everything the load builds besides the columns.
 pub struct Graph {
     levels: Vec<Level>,
+    first_active: usize,
     max_files: usize,
     src_cap: usize,
     doc_includes: bool,
@@ -52,6 +52,8 @@ pub struct Graph {
     pub file_cx: Vec<Arc<FileState>>,
     /// Files assigned and not handed to the queue yet (the caller does that outside the lock).
     out_jobs: Vec<Job>,
+    /// Consumed `FileFound` payloads returned to the caller so heap drops happen outside `Graph`'s mutex.
+    garbage: Vec<Box<FileFound>>,
     pub file_start: Vec<u32>,
     pub modules: Vec<ModuleRow>,
     /// Id of the first module row of each file's declarations.
@@ -74,26 +76,39 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub fn new(modules: Vec<ModuleRow>, roots: Roots, max_files: usize, src_cap: usize, doc_includes: bool) -> Graph {
+    pub fn new(
+        modules: Vec<ModuleRow>,
+        roots: Roots,
+        max_files: usize,
+        src_cap: usize,
+        doc_includes: bool,
+        est_files: usize,
+    ) -> Graph {
         let mut g = Graph {
-            levels: Vec::new(),
+            levels: Vec::with_capacity(8),
+            first_active: 0,
             max_files,
             src_cap,
             doc_includes,
             next_idx: 0,
             src_len: 0,
-            files: Vec::new(),
-            file_cx: Vec::new(),
+            files: Vec::with_capacity(est_files),
+            file_cx: Vec::with_capacity(est_files),
             out_jobs: Vec::new(),
-            file_start: vec![0],
+            garbage: Vec::new(),
+            file_start: {
+                let mut v = Vec::with_capacity(est_files + 1);
+                v.push(0);
+                v
+            },
             modules,
-            first_module: Vec::new(),
+            first_module: Vec::with_capacity(est_files),
             name_fixups: Vec::new(),
-            mod_names: Vec::new(),
+            mod_names: Vec::with_capacity(est_files * 2),
             data: Vec::new(),
             data_paths: Default::default(),
-            root_files: Vec::new(),
-            level_sizes: Vec::new(),
+            root_files: Vec::with_capacity(roots.children.len()),
+            level_sizes: Vec::with_capacity(8),
             missing: Vec::new(),
             missing_mods: Vec::new(),
             error: None,
@@ -105,17 +120,26 @@ impl Graph {
     }
 
     /// Records what file `idx` (slot `pos` of level `level`) declares and moves the graph forward: assigns and
-    /// queues every file that became known.
-    pub fn file_done(&mut self, level: usize, pos: usize, found: FileFound) -> Vec<Job> {
+    /// returns every file that became known, plus consumed `FileFound`s to drop outside the mutex.
+    pub fn file_done(&mut self, level: usize, pos: usize, found: FileFound) -> (Vec<Job>, Vec<Box<FileFound>>) {
         self.levels[level].slots[pos].found = Some(Box::new(found));
         self.advance()
     }
 
-    /// Moves the graph forward as far as what is known allows; returns the files that became ready to load.
-    pub fn advance(&mut self) -> Vec<Job> {
+    /// Moves the graph forward as far as what is known allows; returns the files that became ready to load and
+    /// consumed `FileFound`s to drop outside the mutex.
+    pub fn advance(&mut self) -> (Vec<Job>, Vec<Box<FileFound>>) {
         loop {
+            while self.first_active < self.levels.len() {
+                let lv = &self.levels[self.first_active];
+                if lv.sealed && lv.assigned == lv.slots.len() && lv.consumed == lv.slots.len() && lv.next_sealed {
+                    self.first_active += 1;
+                } else {
+                    break;
+                }
+            }
             let mut progress = false;
-            let mut l = 0;
+            let mut l = self.first_active;
             while l < self.levels.len() {
                 progress |= self.assign(l);
                 progress |= self.consume(l);
@@ -125,7 +149,7 @@ impl Graph {
                 break;
             }
         }
-        std::mem::take(&mut self.out_jobs)
+        (std::mem::take(&mut self.out_jobs), std::mem::take(&mut self.garbage))
     }
 
     /// Where each level stands, for the report of a stuck load: files known, assigned and consumed per level.
@@ -177,11 +201,10 @@ impl Graph {
             self.next_idx += 1;
             self.src_len += c.size;
             self.file_start.push(self.src_len);
-            let st = match c.kind {
-                PendKind::Root => Arc::new(FileState { dir: DirCtx::crate_root(&c.path), path: Vec::new() }),
-                PendKind::Module => Arc::new(FileState { dir: DirCtx::of_file(&c.path, c.rel.clone()), path: c.mpath }),
+            let st = match c.st {
+                Some(st) => st,
                 // An included file resolves its declarations like the file that includes it.
-                _ => self.file_cx[c.includer as usize].clone(),
+                None => self.file_cx[c.includer as usize].clone(),
             };
             match c.kind {
                 PendKind::Root => self.root_files.push((c.crate_id, idx)),
@@ -243,9 +266,10 @@ impl Graph {
             if pos >= lv.slots.len() || lv.slots[pos].found.is_none() {
                 break;
             }
-            let (found, gf) = (lv.slots[pos].found.take().unwrap(), lv.slots[pos].idx);
+            let (mut found, gf) = (lv.slots[pos].found.take().unwrap(), lv.slots[pos].idx);
             lv.consumed += 1;
-            self.consume_file(l, gf, *found);
+            self.consume_file(l, gf, &mut found);
+            self.garbage.push(found);
             progress = true;
         }
         let lv = &self.levels[l];
@@ -277,7 +301,7 @@ impl Graph {
     }
 
     /// The module rows and children of one file (the equivalent of `Loaded::book` for one file).
-    fn consume_file(&mut self, l: usize, gf: u32, ff: FileFound) {
+    fn consume_file(&mut self, l: usize, gf: u32, ff: &mut FileFound) {
         let crate_id = self.files[gf as usize].crate_id;
         let file_module = self.files[gf as usize].module;
         if ff.dead && self.files[gf as usize].kind == FileKind::Module {
@@ -288,8 +312,8 @@ impl Graph {
         if self.levels.len() == l + 1 {
             self.levels.push(Level::default());
         }
-        let FileFound { worker, found, kids, includes, .. } = ff;
-        for (k, (m, kid)) in found.mods.iter().zip(kids).enumerate() {
+        let worker = ff.worker;
+        for (m, kid) in ff.found.mods.iter_mut().zip(ff.kids.iter_mut()) {
             let id = self.modules.len() as u32;
             let parent = match m.parent {
                 Parent::Module(g) => g,
@@ -297,7 +321,7 @@ impl Graph {
             };
             let inline = m.flags & mflag::INLINE != 0;
             if m.name_local == NONE {
-                self.name_fixups.push((id, m.name.clone()));
+                self.name_fixups.push((id, std::mem::take(&mut m.name)));
             } else {
                 self.mod_names.push((id, worker, m.name_local));
             }
@@ -311,11 +335,10 @@ impl Graph {
                 body_file: if inline { gf } else { NONE },
                 flags: m.flags | if inline { mflag::LOADED } else { 0 },
             });
-            let _ = k;
             if inline || m.flags & mflag::CFG_FALSE != 0 {
                 continue;
             }
-            let Some(mut child) = kid else { continue };
+            let Some(mut child) = kid.take() else { continue };
             child.module = id;
             child.includer = NONE;
             if let Some(msg) = child.missing.take() {
@@ -325,21 +348,21 @@ impl Graph {
             }
             self.levels[l + 1].slots.push(Slot { child: Some(child), idx: NONE, found: None });
         }
-        for inc in includes {
+        for inc in ff.includes.iter_mut() {
             if inc.doc && !self.doc_includes {
                 continue;
             }
-            let by = format!(" (included from {})", self.files[gf as usize].path.display());
-            if let Some(mut c) = inc.file {
+            if let Some(mut c) = inc.file.take() {
                 c.includer = gf;
                 c.module = file_module;
                 c.crate_id = crate_id;
                 if let Some(msg) = c.missing.take() {
+                    let by = format!(" (included from {})", self.files[gf as usize].path.display());
                     self.missing.push(format!("{msg}{by}"));
                 } else {
                     self.levels[l].incl.push(c);
                 }
-            } else if let Some(d) = inc.data {
+            } else if let Some(d) = inc.data.take() {
                 match d {
                     Ok(mut d) => {
                         d.includer = gf;
@@ -347,7 +370,10 @@ impl Graph {
                             self.data.push(d);
                         }
                     }
-                    Err(msg) => self.missing.push(format!("{msg}{by}")),
+                    Err(msg) => {
+                        let by = format!(" (included from {})", self.files[gf as usize].path.display());
+                        self.missing.push(format!("{msg}{by}"));
+                    }
                 }
             }
         }

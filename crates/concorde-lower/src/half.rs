@@ -103,7 +103,7 @@ impl Fx<'_, '_, '_> {
                 self.b.copy(fty, w, s);
                 let r = crate::abi::emit_call_for(&mut self.b, true, fid, &[(TY_I64, w)], Some(TY_I64)).unwrap();
                 let d = self.tmp(TY_I16);
-                self.b.op(OP_TRUNC, TY_I16, TY_I64 as u16, d, r, 0);
+                self.b.op(OP_TRUNC, TY_I16, 0, d, r, 0);
                 return d;
             }
         }

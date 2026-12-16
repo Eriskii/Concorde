@@ -6,6 +6,7 @@
 
 use crate::arena::{ArenaView, mark};
 use crate::attrs;
+use crate::cfgeval::{self, CfgError};
 use crate::cfgset::CfgSet;
 use crate::found::{IncludeKind, IncludeSite};
 use crate::known::{K, Known};
@@ -48,110 +49,191 @@ pub fn file_node_ends(a: &ArenaView, file_tok: &[u32], broken: &[bool]) -> Vec<u
     ends
 }
 
-fn kill(cx: &PassCx, node: usize) {
+/// ORs `bit` into every byte of `s`: atomic when `ATOMIC` is true, non-atomic NEON-accelerated when the caller has
+/// exclusive access to the slice (`ATOMIC == false`).
+#[inline]
+fn or_slice<const ATOMIC: bool>(s: &[AtomicU8], bit: u8) {
+    if ATOMIC {
+        for b in s {
+            b.fetch_or(bit, Relaxed);
+        }
+        return;
+    }
+    let len = s.len();
+    let ptr = s.as_ptr().cast::<u8>().cast_mut();
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        // SAFETY: caller guarantees exclusive access to `s` when `!ATOMIC`; `i + 16 <= len`.
+        unsafe {
+            let mask = vdupq_n_u8(bit);
+            while i + 16 <= len {
+                let p = ptr.add(i);
+                vst1q_u8(p, vorrq_u8(vld1q_u8(p), mask));
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        // SAFETY: caller guarantees exclusive access to `s` when `!ATOMIC`; `i < len`.
+        unsafe {
+            let p = ptr.add(i);
+            *p |= bit;
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn or_one<const ATOMIC: bool>(b: &AtomicU8, bit: u8) {
+    if ATOMIC {
+        b.fetch_or(bit, Relaxed);
+    } else {
+        b.store(b.load(Relaxed) | bit, Relaxed);
+    }
+}
+
+fn kill<const ATOMIC: bool>(cx: &PassCx, node: usize) {
     if cx.a.is_dead(node) {
         return;
     }
-    for m in &cx.a.mark[node..cx.a.end(node)] {
-        m.fetch_or(mark::DEAD, Relaxed);
-    }
-    for s in &cx.strip[cx.a.tok_lo[node] as usize..cx.a.tok_hi[node] as usize] {
-        s.fetch_or(mark::DEAD, Relaxed);
-    }
+    or_slice::<ATOMIC>(&cx.a.mark[node..cx.a.end(node)], mark::DEAD);
+    or_slice::<ATOMIC>(&cx.strip[cx.a.tok_lo[node] as usize..cx.a.tok_hi[node] as usize], mark::DEAD);
 }
 
-/// Whether an outer attribute on an `ast::FN` produces a bare `#[test]` or `#[bench]` (including via `#[cfg_attr]`),
-/// matching `macro_items::is_test_fn_item` and `concorde-expand`'s `test_attr_strips`.
-fn test_attr_kills(t: &Toks, set: &CfgSet, c: attrs::Attr) -> bool {
-    let mut is_test = false;
-    let _ = attrs::effective(t, set, c, &mut |e| {
-        if e.is_test_or_bench(t) {
-            is_test = true;
-        }
-    });
-    is_test
+#[derive(Clone, Copy)]
+struct AttrSyms {
+    cfg: u32,
+    cfg_attr: u32,
+    test: u32,
+    bench: u32,
+    core: u32,
+    std: u32,
 }
 
-/// Evaluates the `cfg` and `cfg_attr` attributes (and bare outer `#[test]`/`#[bench]` on `fn` outside `cfg(test)`) of
-/// the nodes `lo..hi` and marks what they strip.
-pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
+#[inline]
+fn handle_attr<const ATOMIC: bool>(cx: &PassCx, i: usize, f: &mut usize, syms: AttrSyms) {
     let (a, t) = (&cx.a, &cx.t);
-    let (cfg, cfg_attr) = (cx.known.id(K::Cfg), cx.known.id(K::CfgAttr));
-    if lo >= hi {
-        return;
-    }
-    let mut f = cx.file_node_end.partition_point(|&e| e as usize <= lo);
-    for i in lo..hi {
-        if a.kind(i) != ast::ATTR {
-            continue;
+    let p = a.payload[i];
+    if p != NONE && (p == syms.cfg || p == syms.cfg_attr) {
+        while *f < cx.file_node_end.len() && i >= cx.file_node_end[*f] as usize {
+            *f += 1;
         }
-        let p = a.payload[i];
-        if p != NONE && (p == cfg || p == cfg_attr) {
-            while f < cx.file_node_end.len() && i >= cx.file_node_end[f] as usize {
-                f += 1;
-            }
-            if f == cx.file_node_end.len() || cx.broken[f] {
-                continue;
-            }
-            let set = cx.sets[f];
-            let Some(c) = attrs::content(t, a.tok_lo[i] as usize, a.tok_hi[i] as usize) else { continue };
-            let keep = attrs::cfg_holds(t, set, c);
-            let m = if p == cfg {
-                mark::INERT
-            } else {
-                match attrs::cfg_attr_holds(t, set, c) {
-                    Ok(true) => mark::EXPAND,
-                    _ => mark::INERT,
-                }
+        if *f == cx.file_node_end.len() || cx.broken[*f] {
+            return;
+        }
+        let set = cx.sets[*f];
+        let Some(c) = attrs::content(t, a.tok_lo[i] as usize, a.tok_hi[i] as usize) else { return };
+        if p == syms.cfg {
+            or_one::<ATOMIC>(&a.mark[i], mark::INERT);
+            let keep = match c.delimited_args(t) {
+                Some((lo, hi)) => cfgeval::eval(t, set, lo, hi),
+                None => Err(CfgError::ExpectedPredicate(c.lo as u32)),
             };
-            a.mark[i].fetch_or(m, Relaxed);
             match keep {
-                Ok(true) => {
-                    if p == cfg_attr && a.flags(i) & ast::F_INNER == 0 {
-                        let par = a.parent[i];
-                        if par != NONE
-                            && a.kind(par as usize) == ast::FN
-                            && !set.contains(b"test", None)
-                            && test_attr_kills(t, set, c)
-                        {
-                            kill(cx, par as usize);
-                        }
-                    }
-                }
+                Ok(true) => {}
                 Ok(false) => {
                     let par = a.parent[i];
                     if par == NONE {
-                        continue;
+                        return;
                     }
                     let mut owner = par as usize;
                     if a.flags(i) & ast::F_INNER != 0 && a.kind(owner) == ast::ITEM_LIST && a.parent[owner] != NONE {
                         owner = a.parent[owner] as usize;
                     }
-                    kill(cx, owner);
+                    kill::<ATOMIC>(cx, owner);
                 }
                 Err(_) => {
                     cx.cfg_errors.fetch_add(1, Relaxed);
                 }
             }
-        } else if p != NONE && cx.known.is_inert(p) {
-            a.mark[i].fetch_or(mark::INERT, Relaxed);
-        } else if a.flags(i) & ast::F_INNER == 0
-            && matches!(a.tok_hi[i].saturating_sub(a.tok_lo[i]), 4 | 13 | 15)
-        {
+        } else {
+            let par = a.parent[i];
+            let check_test = a.flags(i) & ast::F_INNER == 0
+                && par != NONE
+                && a.kind(par as usize) == ast::FN
+                && !set.contains(b"test", None);
+            let (keep, expands, is_test) = attrs::eval_cfg_attr_once(t, set, c, check_test);
+            or_one::<ATOMIC>(&a.mark[i], if expands { mark::EXPAND } else { mark::INERT });
+            match keep {
+                Ok(true) => {
+                    if is_test {
+                        kill::<ATOMIC>(cx, par as usize);
+                    }
+                }
+                Ok(false) => {
+                    if par == NONE {
+                        return;
+                    }
+                    let mut owner = par as usize;
+                    if a.flags(i) & ast::F_INNER != 0 && a.kind(owner) == ast::ITEM_LIST && a.parent[owner] != NONE {
+                        owner = a.parent[owner] as usize;
+                    }
+                    kill::<ATOMIC>(cx, owner);
+                }
+                Err(_) => {
+                    cx.cfg_errors.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    } else if p != NONE && cx.known.is_inert(p) {
+        or_one::<ATOMIC>(&a.mark[i], mark::INERT);
+    } else if a.flags(i) & ast::F_INNER == 0 {
+        let tlen = a.tok_hi[i].saturating_sub(a.tok_lo[i]);
+        let maybe_test = match tlen {
+            4 => p == syms.test || p == syms.bench,
+            13 | 15 => p == NONE || p == syms.core || p == syms.std,
+            _ => false,
+        };
+        if maybe_test {
             let par = a.parent[i];
             if par != NONE
                 && a.kind(par as usize) == ast::FN
                 && attrs::content(t, a.tok_lo[i] as usize, a.tok_hi[i] as usize).is_some_and(|c| c.is_test_or_bench(t))
             {
-                while f < cx.file_node_end.len() && i >= cx.file_node_end[f] as usize {
-                    f += 1;
+                while *f < cx.file_node_end.len() && i >= cx.file_node_end[*f] as usize {
+                    *f += 1;
                 }
-                if f < cx.file_node_end.len() && !cx.broken[f] && !cx.sets[f].contains(b"test", None) {
-                    kill(cx, par as usize);
+                if *f < cx.file_node_end.len() && !cx.broken[*f] && !cx.sets[*f].contains(b"test", None) {
+                    kill::<ATOMIC>(cx, par as usize);
                 }
             }
         }
     }
+}
+
+fn dead_pass_impl<const ATOMIC: bool>(cx: &PassCx, lo: usize, hi: usize) {
+    let a = &cx.a;
+    if lo >= hi {
+        return;
+    }
+    let syms = AttrSyms {
+        cfg: cx.known.id(K::Cfg),
+        cfg_attr: cx.known.id(K::CfgAttr),
+        test: cx.known.id(K::Test),
+        bench: cx.known.id(K::Bench),
+        core: cx.known.id(K::Core),
+        std: cx.known.id(K::Std),
+    };
+    let mut f = cx.file_node_end.partition_point(|&e| e as usize <= lo);
+    for (off, &h) in a.head[lo..hi].iter().enumerate() {
+        if ast::kind_of(h) == ast::ATTR {
+            handle_attr::<ATOMIC>(cx, lo + off, &mut f, syms);
+        }
+    }
+}
+
+/// Evaluates the `cfg` and `cfg_attr` attributes (and bare outer `#[test]`/`#[bench]` on `fn` outside `cfg(test)`) of
+/// the nodes `lo..hi` and marks what they strip.
+pub fn dead_pass(cx: &PassCx, lo: usize, hi: usize) {
+    dead_pass_impl::<true>(cx, lo, hi);
+}
+
+/// Single-threaded version of [`dead_pass`] for a file whose `mark` and `strip` arrays are exclusively owned by the
+/// calling thread (avoids atomic RMWs and vectorizes dead-subtree marking).
+pub(crate) fn dead_pass_local(cx: &PassCx, lo: usize, hi: usize) {
+    dead_pass_impl::<false>(cx, lo, hi);
 }
 
 /// Whether token `i` (known to be an `include!`-family identifier) is followed by `! ( "literal" )`.
@@ -200,11 +282,30 @@ fn marker_tokens(class: &[u8], mut f: impl FnMut(usize)) {
     #[cfg(target_arch = "aarch64")]
     if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
-        // SAFETY: loads read `class[i..i + 16]`, inside the slice by the loop condition.
+        // SAFETY: loads read `class[i..i + 64]` / `class[i..i + 16]`, inside the slice by the loop conditions.
         unsafe {
+            let ptr = class.as_ptr();
             let (a, b, h) = (vdupq_n_u8(c::DOC_OUTER), vdupq_n_u8(c::DOC_INNER), vdupq_n_u8(c::HASH));
+            while i + 64 <= n {
+                let v0 = vld1q_u8(ptr.add(i));
+                let v1 = vld1q_u8(ptr.add(i + 16));
+                let v2 = vld1q_u8(ptr.add(i + 32));
+                let v3 = vld1q_u8(ptr.add(i + 48));
+                let m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, a), vceqq_u8(v0, b)), vceqq_u8(v0, h));
+                let m1 = vorrq_u8(vorrq_u8(vceqq_u8(v1, a), vceqq_u8(v1, b)), vceqq_u8(v1, h));
+                let m2 = vorrq_u8(vorrq_u8(vceqq_u8(v2, a), vceqq_u8(v2, b)), vceqq_u8(v2, h));
+                let m3 = vorrq_u8(vorrq_u8(vceqq_u8(v3, a), vceqq_u8(v3, b)), vceqq_u8(v3, h));
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) != 0 {
+                    for (k, &cl) in class[i..i + 64].iter().enumerate() {
+                        if is_marker(cl) {
+                            f(i + k);
+                        }
+                    }
+                }
+                i += 64;
+            }
             while i + 16 <= n {
-                let v = vld1q_u8(class.as_ptr().add(i));
+                let v = vld1q_u8(ptr.add(i));
                 let m = vorrq_u8(vorrq_u8(vceqq_u8(v, a), vceqq_u8(v, b)), vceqq_u8(v, h));
                 if vmaxvq_u8(m) != 0 {
                     for (k, &cl) in class[i..i + 16].iter().enumerate() {
@@ -239,9 +340,7 @@ pub fn strip_marks(cx: &PassCx, class: &[u8]) {
         }
         let j = if t.is_punct(i + 1, b'!') { i + 2 } else { i + 1 };
         if t.is(j, TokenKind::OpenBracket) && t.is(j + 1, TokenKind::Ident) && k.is_inert(t.aux[j + 1]) {
-            for s in &cx.strip[i..=t.close(j)] {
-                s.store(s.load(Relaxed) | mark::INERT, Relaxed);
-            }
+            or_slice::<false>(&cx.strip[i..=t.close(j)], mark::INERT);
         }
     });
 }
@@ -263,10 +362,29 @@ pub fn include_candidates(t: &Toks, known: &Known, lo: usize, hi: usize) -> Vec<
     #[cfg(target_arch = "aarch64")]
     if concorde_cpu::Capabilities::global().has_neon() {
         use std::arch::aarch64::*;
-        // SAFETY: loads read `t.aux[i..i + 4]`, inside `lo..hi <= t.aux.len()`.
+        // SAFETY: loads read `t.aux[i..i + 16]` / `t.aux[i..i + 4]`, inside `lo..hi <= t.aux.len()`.
         unsafe {
             let (v0, v1, v2) = (vdupq_n_u32(i0), vdupq_n_u32(i1), vdupq_n_u32(i2));
             let ptr = t.aux.as_ptr();
+            while i + 16 <= hi {
+                let a0 = vld1q_u32(ptr.add(i));
+                let a1 = vld1q_u32(ptr.add(i + 4));
+                let a2 = vld1q_u32(ptr.add(i + 8));
+                let a3 = vld1q_u32(ptr.add(i + 12));
+                let m0 = vorrq_u32(vorrq_u32(vceqq_u32(a0, v0), vceqq_u32(a0, v1)), vceqq_u32(a0, v2));
+                let m1 = vorrq_u32(vorrq_u32(vceqq_u32(a1, v0), vceqq_u32(a1, v1)), vceqq_u32(a1, v2));
+                let m2 = vorrq_u32(vorrq_u32(vceqq_u32(a2, v0), vceqq_u32(a2, v1)), vceqq_u32(a2, v2));
+                let m3 = vorrq_u32(vorrq_u32(vceqq_u32(a3, v0), vceqq_u32(a3, v1)), vceqq_u32(a3, v2));
+                if vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0 {
+                    for idx in i..i + 16 {
+                        let a = t.aux[idx];
+                        if (a == i0 || a == i1 || a == i2) && t.kind[idx] == ident && is_include_call(t, idx) {
+                            found.push(idx as u32);
+                        }
+                    }
+                }
+                i += 16;
+            }
             while i + 4 <= hi {
                 let v = vld1q_u32(ptr.add(i));
                 let m = vorrq_u32(vorrq_u32(vceqq_u32(v, v0), vceqq_u32(v, v1)), vceqq_u32(v, v2));

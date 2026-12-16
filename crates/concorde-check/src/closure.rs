@@ -153,10 +153,6 @@ impl Chk<'_> {
             *e += 1;
             *e - 1
         };
-        let prefix = match self.closure_path.get(&enclosing) {
-            Some(p) if enclosing != NONE => p.clone(),
-            _ => self.f.paths[owner as usize].clone(),
-        };
         let def = match self.closure_next.as_mut() {
             Some(next) => {
                 *next += 1;
@@ -164,7 +160,13 @@ impl Chk<'_> {
             }
             None => self.w.defs.len() as u32 + NEXT_CLOSURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
-        let path = format!("{prefix}::{{closure#{idx}}}");
+        let path = {
+            let prefix: &str = match self.closure_path.get(&enclosing) {
+                Some(p) if enclosing != NONE => p.as_str(),
+                _ => self.f.paths[owner as usize].as_str(),
+            };
+            format!("{prefix}::{{closure#{idx}}}")
+        };
         self.closure_path.insert(g, path.clone());
         self.closure_g.insert(def, g);
         self.closures.push((def, path));

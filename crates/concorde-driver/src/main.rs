@@ -63,6 +63,13 @@ fn is_cargo_build_script(args: &[String]) -> bool {
     under_cargo && !pinned
 }
 
+/// Worker thread cap for unpinned Cargo `build_script_build` processes: scales smoothly from 4 (8-core M1) to 8
+/// (16+ core M5 Pro) so 2-4 concurrent build scripts (`serde_json`, `rkyv`, `tokio`) saturate the chip while larger
+/// dependency waves (Bevy) stay well below thread-thrash limits.
+fn build_script_threads(cpu_threads: usize) -> usize {
+    (cpu_threads / 2).clamp(4, 8).min(cpu_threads.max(1))
+}
+
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
 /// prints, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do not.
 fn wants_gpu() -> bool {
@@ -80,10 +87,10 @@ fn wants_gpu() -> bool {
             return false;
         }
         if bs {
-            // Cap global `cpu_threads` to 3..=4 before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`)
-            // spawns so concurrent Cargo `build_script_build` processes share CPU cleanly without 288-thread thrash.
+            // Cap global `cpu_threads` before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`) spawns so
+            // concurrent Cargo `build_script_build` processes saturate cores cleanly without 288-thread thrash.
             let mut bs_caps = caps;
-            bs_caps.cpu_threads = (caps.cpu_threads / 4).clamp(3, 4);
+            bs_caps.cpu_threads = build_script_threads(caps.cpu_threads);
             bs_caps.pinned = true;
             concorde_cpu::Capabilities::set_global(bs_caps);
             // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
@@ -384,7 +391,7 @@ fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> p
     let threads = std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
         let caps = concorde_cpu::Capabilities::global();
         if build_script && !caps.pinned {
-            (caps.cpu_threads / 4).clamp(3, 4)
+            build_script_threads(caps.cpu_threads)
         } else {
             default_threads()
         }
@@ -698,5 +705,12 @@ mod tests {
         assert!(explicit_o2.has_explicit_opt_level());
         assert_eq!(explicit_o2.effective_opt_mode(true), opt_mode::O2);
         assert!(!explicit_o2.effective_strip_symbols(true));
+        // Adaptive build-script thread cap scales from 4 (M1 8-core) to 8 (M5 Pro 16-18 core).
+        assert_eq!(build_script_threads(1), 1);
+        assert_eq!(build_script_threads(4), 4);
+        assert_eq!(build_script_threads(8), 4);
+        assert_eq!(build_script_threads(12), 6);
+        assert_eq!(build_script_threads(16), 8);
+        assert_eq!(build_script_threads(18), 8);
     }
 }

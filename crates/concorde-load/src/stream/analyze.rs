@@ -71,7 +71,7 @@ impl Work<'_> {
                 .collect();
             super::split::fork_join(sh, lw, tasks, |_| passes::dead_pass(cx, 0, m / parts));
         } else {
-            passes::dead_pass(&cx, 0, m);
+            passes::dead_pass_local(&cx, 0, m);
         }
         let lv = Level { a, ..self.level() };
         let wf = WalkFile { lv: &lv, crate_id: job.crate_id, set: self.set };

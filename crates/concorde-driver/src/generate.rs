@@ -206,10 +206,31 @@ pub(crate) fn codegen(
             };
             let t_imports = ms(t);
             let mut runs = vec![];
-            let (cg_rej, used_gpu) = crate::codegen::compile(
+            // Strip local `LC_SYMTAB` symbols on ephemeral `/tmp/concorde-pm-*/host` binaries (shrinking `strtab` +
+            // SHA-256 `codesign` overhead by ~30-40%), restoring `m.names` afterwards if `undo` will hand the shared
+            // module back to the target program's build (`RUST_BACKTRACE=1` on the target binary stays 100% intact).
+            let saved_names = if cfg.pm_host && crate::pm::strip_host_syms() && !m.names.is_empty() {
+                let replacement = if m.exports.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut exports_only: Vec<Box<str>> = vec![Box::default(); m.names.len()];
+                    for (name, fid) in &m.exports {
+                        if let Some(slot) = exports_only.get_mut(*fid as usize) {
+                            *slot = name.as_str().into();
+                        }
+                    }
+                    exports_only
+                };
+                Some(std::mem::replace(&mut m.names, replacement))
+            } else {
+                None
+            };
+            let restore_names = saved_names.is_some() && undo.is_some();
+            let cg_res = crate::codegen::compile(
                 m,
                 &cfg.out,
                 cfg.target,
+                cfg.pm_host,
                 ls,
                 paths,
                 cfg.keep_going,
@@ -217,7 +238,13 @@ pub(crate) fn codegen(
                 gpu,
                 undo,
                 crate::codegen::on_gpu_for(cfg.build_script),
-            )?;
+            );
+            if let Some(names) = saved_names
+                && restore_names
+            {
+                m.names = names;
+            }
+            let (cg_rej, used_gpu) = cg_res?;
             rejected.extend(cg_rej);
             Ok::<_, String>((rejected, t_imports, runs, used_gpu))
         };

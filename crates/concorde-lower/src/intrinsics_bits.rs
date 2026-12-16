@@ -88,7 +88,14 @@ impl Fx<'_, '_, '_> {
                 let y = self.b.bin_new(r, ty, a, inv);
                 Ok(V::Sc(self.b.bin_new(OP_OR, ty, x, y), ty))
             }
-            "ctpop" | "ctlz" | "cttz" | "ctlz_nonzero" | "cttz_nonzero" | "bswap" | "bitreverse" => {
+            "bswap" => {
+                let a = sc(self, 0)?;
+                let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
+                let swapped = self.bswap_scalar(a, ty);
+                let (rty, _) = self.cx.tint(ret).unwrap_or((ty, false));
+                Ok(V::Sc(self.int_conv(swapped, ty, rty, false), rty))
+            }
+            "ctpop" | "ctlz" | "cttz" | "ctlz_nonzero" | "cttz_nonzero" | "bitreverse" => {
                 let a = sc(self, 0)?;
                 let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
                 if ty == TY_I128 {
@@ -133,21 +140,18 @@ impl Fx<'_, '_, '_> {
                         self.goto(head);
                     }
                     _ => {
-                        // bswap: bytes one at a time; bitreverse: bits one at a time.
-                        let (unit, n) = if name == "bswap" { (8u64, bitsn / 8) } else { (1u64, bitsn) };
-                        let mask = self.konst(ty, (1u64 << unit) - 1);
-                        let cu = self.konst(ty, unit);
+                        // bitreverse: bits one at a time.
                         let i = self.b.slot(ty);
                         self.b.copy(ty, i, zero);
-                        let cn = self.konst(ty, n as u64);
+                        let cn = self.konst(ty, bitsn as u64);
                         self.enter(head);
                         self.b.jmp_cmp(OP_JMP_ULT, ty, i, cn, body);
                         self.goto(done);
                         self.b.place(body);
-                        self.b.bin(OP_SHL, ty, res, res, cu);
-                        let low = self.b.bin_new(OP_AND, ty, x, mask);
+                        self.b.bin(OP_SHL, ty, res, res, one);
+                        let low = self.b.bin_new(OP_AND, ty, x, one);
                         self.b.bin(OP_OR, ty, res, res, low);
-                        self.b.bin(OP_LSHR, ty, x, x, cu);
+                        self.b.bin(OP_LSHR, ty, x, x, one);
                         self.b.bin(OP_ADD, ty, i, i, one);
                         self.goto(head);
                     }

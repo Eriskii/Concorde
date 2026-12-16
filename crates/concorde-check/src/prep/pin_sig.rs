@@ -44,8 +44,11 @@ pub fn synth_pin(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx) {
     let crates: Vec<u32> = (0..f.crate_features.len() as u32)
         .filter(|&c| f.crate_features[c as usize].iter().any(|x| x == "pin_ergonomics"))
         .collect();
+    if crates.is_empty() {
+        return;
+    }
     let pin = f.lookup("core::pin::Pin");
-    if crates.is_empty() || pin == NONE {
+    if pin == NONE {
         return;
     }
     for def in &dump.defs {

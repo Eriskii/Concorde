@@ -135,10 +135,11 @@ pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
     let env = env(run, pass);
     let class = run.trees.class.raw();
     let (ft, fe) = (run.trees.file_tok.raw(), run.trees.file_err.raw());
+    let timing = run.opts.profile || super::parser::cpu_marks_enabled();
     let (mut busy, mut match_time) = (Duration::ZERO, Duration::ZERO);
     let queue = &pass.queue;
     while let Some((first, k)) = queue.take(abort) {
-        let t0 = Instant::now();
+        let t0 = timing.then(Instant::now);
         for p in first..first + k {
             let Some(id) = queue.unit_at(p) else { continue };
             let desc = if pass.header && id < queue.n_seed() {
@@ -147,7 +148,7 @@ pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
                 // the spawned ones after the writes).
                 let f = id as usize;
                 let (a, b) = file_tokens(run, f);
-                let t_match = Instant::now();
+                let t_match = timing.then(Instant::now);
                 // SAFETY: `file_tok[f]`, `file_err[f]` and the classes and partners of the file's tokens are
                 // written only by the worker running file `f`.
                 let cls = unsafe {
@@ -159,7 +160,9 @@ pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
                 let (lo, hi) = (a as u32, b as u32);
                 let tm = &run.trees.tree_match.atomic()[a..b];
                 let local = match_file(cls, a, b, tm, &mut w.match_stack);
-                match_time += t_match.elapsed();
+                if let Some(tm0) = t_match {
+                    match_time += tm0.elapsed();
+                }
                 if !local.perfect() {
                     pass.deferred.lock().unwrap().push((f, local));
                     pass.has_deferred.store(true, Ordering::Relaxed);
@@ -177,10 +180,14 @@ pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
             queue.finish(id, desc, r.err_pos, r.err_code, r.steps, r.max_sp);
         }
         queue.done(k);
-        busy += t0.elapsed();
+        if let Some(t0) = t0 {
+            busy += t0.elapsed();
+        }
     }
     run.recs.close_cursor(w.cur);
-    run.busy.lock().unwrap().push((busy.as_secs_f64() * 1e6, match_time.as_secs_f64() * 1e6));
+    if timing {
+        run.busy.lock().unwrap().push((busy.as_secs_f64() * 1e6, match_time.as_secs_f64() * 1e6));
+    }
 }
 
 fn is_body(kind: u32) -> bool {
@@ -193,12 +200,12 @@ fn is_body(kind: u32) -> bool {
 #[inline]
 fn leaf_at(raw: &RawSlice<Rec>, counts: &[u32], r: usize) -> Option<Leaf> {
     // SAFETY: the pool is final after the parse barrier; `r` is a record of it.
-    let [h, _, tok, thi, _] = unsafe { raw.get(r) };
+    let [h, pref, tok, thi, _] = unsafe { raw.get(r) };
     let kind = h & 0xFFFF;
     if !is_body(kind) || thi < tok {
         return None;
     }
-    let j = same_token_ancestors(raw, r, tok);
+    let j = same_token_ancestors_from(raw, pref, tok);
     let need = j + 1;
     let mut sum = 0u32;
     for &c in &counts[tok as usize..thi as usize] {
@@ -309,30 +316,25 @@ pub fn scan_write(run: &Run, fin: &Final) {
     });
 }
 
-/// Number of ancestors of record `r` that start at the same token (the rank of `r` among the nodes starting there).
+/// Number of ancestors of a record (starting from its already-loaded `pref`) that start at `tok` (the rank of the
+/// record among the nodes starting there).
 #[inline(always)]
-fn same_token_ancestors(recs: &RawSlice<Rec>, r: usize, tok: u32) -> u32 {
-    let (mut j, mut q) = (0, r);
-    loop {
-        // SAFETY: the pool is final after the parse barrier; `q` is a record index below the pool's length (checked).
-        let pref = unsafe {
-            assert!(q < recs.len());
-            recs.get_unchecked(q)[1]
-        };
-        if pref == NONE {
-            return j;
-        }
-        // SAFETY: as above.
+fn same_token_ancestors_from(recs: &RawSlice<Rec>, mut pref: u32, tok: u32) -> u32 {
+    let mut j = 0;
+    let len = recs.len();
+    while pref != NONE {
+        // SAFETY: the pool is final after the parse barrier; `pref` is checked against `recs.len()`.
         let parent = unsafe {
-            assert!((pref as usize) < recs.len());
+            assert!((pref as usize) < len);
             recs.get_unchecked(pref as usize)
         };
         if parent[2] != tok {
             return j;
         }
         j += 1;
-        q = pref as usize;
+        pref = parent[1];
     }
+    j
 }
 
 /// The arena arrays a relocation writes: all `n_nodes` entries long, and optionally the pool record of each node.
@@ -357,7 +359,7 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
         // position is written by one record, and the position is checked against the arena size once for all arrays.
         unsafe {
             let [h, pref, tok, thi, p] = raw.get(r);
-            let same = same_token_ancestors(&raw, r, tok);
+            let same = same_token_ancestors_from(&raw, pref, tok);
             let a = s[tok as usize] + same;
             let i = a as usize;
             assert!(i < total);
@@ -375,8 +377,8 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
                 // The parent starts at the same token: it is the next one up the chain.
                 a - 1
             } else {
-                let ptok = raw.word(pref as usize, 2);
-                s[ptok as usize] + same_token_ancestors(&raw, pref as usize, ptok)
+                let [_, ppref, ptok, _, _] = raw.get(pref as usize);
+                s[ptok as usize] + same_token_ancestors_from(&raw, ppref, ptok)
             };
             cols.parent.set_unchecked(i, par);
         }
@@ -393,7 +395,7 @@ pub fn relocate(run: &Run, fin: &Final, ast: &CpuAst) {
         tok_lo: ast.tok_lo.raw(),
         tok_hi: ast.tok_hi.raw(),
         payload: ast.payload.raw(),
-        rec: Some(ast.rec.raw()),
+        rec: run.opts.need_rec.then(|| ast.rec.raw()),
     };
     tasks(&fin.counters[2], run.recs.blocks() as usize, |b| relocate_block(&run.recs, s, &cols, ast.n_nodes, b as u32));
 }

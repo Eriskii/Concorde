@@ -243,6 +243,8 @@ pub struct Tables {
     own: Option<(SWorld, Tcx)>,
     /// `prepare_world_tables_beside`: the scope index the traits of block `use`s are found with (`add_body_records`).
     ix: Option<facts_build::ScopeIndex>,
+    /// `(owner_def, trait_def)` for traits declared directly inside fn/const/static bodies (collected by `facts_build::facts`).
+    local_traits: Vec<(u32, u32)>,
 }
 
 impl Tables {
@@ -260,10 +262,11 @@ impl Tables {
     pub fn add_block_uses(&mut self, dump: &Dump<'_>, _sworld: &SWorld, mut uses: BlockUses) {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
         let ix = self.ix.take().expect("prepare_world_tables_beside made the scope index");
+        let local_traits = std::mem::take(&mut self.local_traits);
         ix.resolve_block_uses(&mut uses, dump);
         let globbed: Vec<(u32, u32)> = uses.globs.iter().map(|&(o, _, c)| (dump.defs[o as usize].module, c)).collect();
         let exported = ix.exported(&globbed);
-        (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, &uses, &exported);
+        (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, &local_traits, &uses, &exported);
     }
 }
 
@@ -341,7 +344,7 @@ fn tables<
     let globbed = |u: &facts_build::BlockUses, d: &Dump<'_>| {
         u.globs.iter().map(|&(o, _, c)| (d.defs[o as usize].module, c)).collect::<Vec<(u32, u32)>>()
     };
-    let (facts, own, fm, made, ix_later) = std::thread::scope(|sc| {
+    let (facts, own, fm, made, ix_later, local_traits) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
             let _s = span("prepare_world: def paths (beside)");
@@ -422,7 +425,7 @@ fn tables<
             let mut sworld = SWorld::build(dump);
             drop(span_b);
             let span_f = span("prepare_world: wait for facts");
-            let (mut facts, tuple_ctors) = facts.join().unwrap();
+            let (mut facts, tuple_ctors, local_traits) = facts.join().unwrap();
             let st = stability.join().unwrap();
             (facts.unstable, facts.crate_features, facts.crate_edition, facts.legacy_const) =
                 (st.unstable, st.crate_features, st.crate_edition, st.legacy_const);
@@ -487,15 +490,15 @@ fn tables<
             match picks {
                 Some((cell, t)) => {
                     let _ = cell.set((sworld, tcx, t));
-                    (facts, None, fm)
+                    (facts, None, fm, local_traits)
                 }
-                None => (facts, Some((sworld, tcx)), fm),
+                None => (facts, Some((sworld, tcx)), fm, local_traits),
             }
         };
-        let (mut facts, own, fm, made) = match later {
+        let (mut facts, own, fm, local_traits, made) = match later {
             None => {
-                let (f, o, fm) = world();
-                (f, o, fm, None)
+                let (f, o, fm, lt) = world();
+                (f, o, fm, lt, None)
             }
             Some(make) => {
                 let h = sc.spawn(world);
@@ -503,24 +506,24 @@ fn tables<
                 let made = make();
                 drop(sp);
                 let sp = span("prepare_world: wait for the tables");
-                let (f, o, fm) = h.join().unwrap();
+                let (f, o, fm, lt) = h.join().unwrap();
                 drop(sp);
-                (f, o, fm, Some(made))
+                (f, o, fm, lt, Some(made))
             }
         };
         let _sp = span("prepare_world tail: join scopes, body_traits");
         let (scopes, ix, uses, exported) = scopes.join().unwrap();
         if records_later {
             facts.scope_traits = scopes;
-            return (facts, own, fm, made, Some(ix));
+            return (facts, own, fm, made, Some(ix), local_traits);
         }
         let (uses, exported) = uses.zip(exported).expect("the block uses of the world's records");
-        (facts.body_traits, facts.block_traits) = body_traits(dump, &uses, &exported);
+        (facts.body_traits, facts.block_traits) = body_traits(dump, &local_traits, &uses, &exported);
         facts.scope_traits = scopes;
-        (facts, own, fm, made, None)
+        (facts, own, fm, made, None, Vec::new())
     });
     st.ms.push(("tables", ms(t)));
-    (Tables { facts, file_of: fm, stats: st, own, ix: ix_later }, made)
+    (Tables { facts, file_of: fm, stats: st, own, ix: ix_later, local_traits }, made)
 }
 
 fn file_map(w: &World, strips: &[String]) -> FileMap {
@@ -573,6 +576,7 @@ impl<'a> WorldRefs<'a> {
 #[allow(clippy::type_complexity)]
 fn body_traits(
     dump: &Dump<'_>,
+    local_traits: &[(u32, u32)],
     uses: &facts_build::BlockUses,
     exported: &concorde_ty::solve_cpu::tcx::FxMap<(u32, u32), Vec<u32>>,
 ) -> (concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>>) {
@@ -580,7 +584,7 @@ fn body_traits(
     // Trait impls are read directly via `World::trait_of_impl` (flat `Vec<u32>` built by `SWorld::build`), so
     // `Facts::body_traits` only holds the sparse set of body-local traits and block-use imports (~tens/hundreds
     // instead of ~100k impls).
-    let out_cap = uses.traits.len() + uses.globs.len() + 64;
+    let out_cap = uses.traits.len() + uses.globs.len() + local_traits.len() + 64;
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> =
         concorde_ty::solve_cpu::tcx::FxMap::with_capacity_and_hasher(out_cap, Default::default());
     let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> =
@@ -600,52 +604,9 @@ fn body_traits(
         }
     };
     // Also in a const's or static's body: displaydoc's `const _: () = { trait DisplayToDisplayDoc { .. } impl Display
-    // for E { .. } }` calls `a.__displaydoc_display()` in the impl.
-    let defs = dump.defs.as_slice();
-    let scan_range = |slice: &[concorde_resolve::output::Def]| -> Vec<(u32, u32)> {
-        let mut pairs = Vec::new();
-        for d in slice {
-            if d.kind == dk::TRAIT && d.parent != NONE {
-                let p = defs[d.parent as usize];
-                if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
-                    pairs.push((p.id, d.id));
-                }
-            }
-        }
-        pairs
-    };
-    let pool = concorde_cpu::shared_pool();
-    let trait_pairs: Vec<Vec<(u32, u32)>> = if defs.len() >= 16_384 && pool.threads() > 1 {
-        const CHUNK: usize = 8192;
-        let n_chunks = defs.len().div_ceil(CHUNK);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let found: std::sync::Mutex<Vec<(usize, Vec<(u32, u32)>)>> = std::sync::Mutex::new(Vec::new());
-        pool.run_claimed(&|_| {
-            let mut local = Vec::new();
-            loop {
-                let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if ci >= n_chunks {
-                    break;
-                }
-                let pairs = scan_range(&defs[ci * CHUNK..((ci + 1) * CHUNK).min(defs.len())]);
-                if !pairs.is_empty() {
-                    local.push((ci, pairs));
-                }
-            }
-            if !local.is_empty() {
-                found.lock().unwrap().extend(local);
-            }
-        });
-        let mut parts = found.into_inner().unwrap();
-        parts.sort_unstable_by_key(|p| p.0);
-        parts.into_iter().map(|(_, p)| p).collect()
-    } else {
-        vec![scan_range(defs)]
-    };
-    for pairs in trait_pairs {
-        for (p_id, t_id) in pairs {
-            push(&mut out, p_id, t_id);
-        }
+    // for E { .. } }` calls `a.__displaydoc_display()` in the impl (collected during `facts_build::facts`).
+    for &(p_id, t_id) in local_traits {
+        push(&mut out, p_id, t_id);
     }
     let size = dump.c.parsed.ast.size.as_slice();
     let globbed = uses.globs.iter().flat_map(|&(o, b, c)| {

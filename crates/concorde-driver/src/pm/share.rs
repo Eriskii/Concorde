@@ -134,11 +134,11 @@ pub fn build(
     // The host's root as its panic locations name it (and those of its server's modules, beside it): not the scratch
     // directory, whose name changes from run to run. The program's lowering starts from the host's module (its
     // images included), and two builds of one program give one executable.
-    host_cfg.file = HOST_SHOWN.into();
     // The program's lowering takes the host's only with the same settings (`concorde_lower::prior::Settings`):
     // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches and can
-    // therefore use `OptPolicy::O1` (or `O2` for heavy proc-macro suites) without overflow checks.
+    // therefore use `OptPolicy::O1` (or `O2` for heavy proc-macro suites) without overflow checks or local symbols.
     let share_lowering = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
+    host_cfg.file = if share_lowering { HOST_SHOWN.into() } else { "concorde-pm-host/host.rs".into() };
     if !share_lowering {
         configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
     }

@@ -99,28 +99,31 @@ impl FileCx<'_> {
     /// and whether the inner `#![cfg(..)]` attributes keep the enclosing module or file.
     fn inner_attrs(&self, lo: usize, hi: usize, found: &mut Found) -> (usize, bool) {
         let t = &self.lv.t;
-        let mut ranges = Vec::new();
+        let mut keep = true;
+        let mut path = None;
         let mut i = lo;
         while i < hi {
             if t.is(i, TokenKind::DocComment) && t.flags[i] & concorde_lex::TokenFlags::DOC_INNER != 0 {
                 i += 1;
             } else if t.is_punct(i, b'#') && t.is_punct(i + 1, b'!') && t.is(i + 2, TokenKind::OpenBracket) {
                 let close = t.close(i + 2);
-                ranges.push((i, close + 1));
+                if let Some(c) = attrs::content(t, i, close + 1) {
+                    self.eval_one(found, c, &mut keep, &mut path);
+                }
                 i = close + 1;
             } else {
                 break;
             }
         }
-        let (keep, _) = self.eval_attrs(found, ranges.iter().copied());
         (i, keep)
     }
 
     /// Skips the doc comments and attributes in front of the item at `i` (the item starts there, as the arena's node
-    /// does): returns the attribute ranges and where the item proper starts (after the visibility, in `.1`).
-    fn item_head(&self, mut i: usize, hi: usize) -> (Vec<(usize, usize)>, usize, usize) {
+    /// does): refills `ranges` with the attribute ranges and returns where the item proper starts (after the
+    /// visibility, in `.1`).
+    fn item_head(&self, mut i: usize, hi: usize, ranges: &mut Vec<(usize, usize)>) -> (usize, usize) {
         let t = &self.lv.t;
-        let mut ranges = Vec::new();
+        ranges.clear();
         loop {
             if t.is(i, TokenKind::DocComment) {
                 i += 1;
@@ -147,7 +150,7 @@ impl FileCx<'_> {
         if t.is_ident(j, b"unsafe") && t.is_ident(j + 1, b"mod") {
             j += 1;
         }
-        (ranges, i, j)
+        (i, j)
     }
 
     /// Whether `j` starts a `fn` item carrying a bare outer `#[test]` / `#[bench]` attribute (including via
@@ -196,10 +199,11 @@ impl FileCx<'_> {
     pub fn dead_item_ranges(&self, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
         let t = &self.lv.t;
         let mut scratch = Found::default();
+        let mut ranges = Vec::new();
         let mut i = lo;
         while i < hi {
             let start = i;
-            let (ranges, after_attrs, j) = self.item_head(i, hi);
+            let (after_attrs, j) = self.item_head(i, hi, &mut ranges);
             if after_attrs >= hi {
                 break;
             }
@@ -241,11 +245,13 @@ impl FileCx<'_> {
     pub fn tokens(&self, lo: usize, hi: usize, cur: &Cur, found: &mut Found, top: bool) {
         let node = if top { PENDING_NODE } else { NONE };
         let t = &self.lv.t;
+        let has_macro_mods = crate::graph::MACRO_MODULES.iter().any(|&(c, _, _)| c == self.crate_id);
+        let mut ranges = Vec::new();
         let mut i = lo;
         while i < hi {
             // The item starts at its first doc comment or attribute (as the arena's node does).
             let item_start = i as u32;
-            let (ranges, after_attrs, j) = self.item_head(i, hi);
+            let (after_attrs, j) = self.item_head(i, hi, &mut ranges);
             i = after_attrs;
             if i >= hi {
                 break;
@@ -284,10 +290,13 @@ impl FileCx<'_> {
                     continue;
                 }
             }
-            if t.is(j, TokenKind::Ident) && t.is_punct(j + 1, b'!') && t.is_open(j + 2) {
-                let (keep, _) = self.eval_attrs(found, ranges.iter().copied());
-                if keep {
-                    self.declared_mods(t.text(j), (node, at(j)), cur, found);
+            if has_macro_mods && t.is(j, TokenKind::Ident) && t.is_punct(j + 1, b'!') && t.is_open(j + 2) {
+                let name = t.text(j);
+                if crate::graph::MACRO_MODULES.iter().any(|&(c, m, _)| c == self.crate_id && m.as_bytes() == name) {
+                    let (keep, _) = self.eval_attrs(found, ranges.iter().copied());
+                    if keep {
+                        self.declared_mods(name, (node, at(j)), cur, found);
+                    }
                 }
             }
             if let Some((form, open)) = self.macro_form(j) {

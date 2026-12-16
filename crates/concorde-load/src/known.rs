@@ -19,6 +19,7 @@ macro_rules! names {
 names! {
     Cfg = "cfg", CfgAttr = "cfg_attr", Path = "path", Include = "include", IncludeStr = "include_str",
     IncludeBytes = "include_bytes", CfgIf = "cfg_if", CfgSelect = "cfg_select", Doc = "doc",
+    Test = "test", Bench = "bench", Core = "core", Std = "std",
 }
 
 /// Attribute names (first path segment) that carry no meaning for compilation once the item is kept: docs,

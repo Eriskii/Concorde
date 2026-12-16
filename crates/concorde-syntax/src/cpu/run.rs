@@ -88,14 +88,20 @@ impl<'a> Run<'a> {
             counts,
             recs,
             unsupported: AtomicBool::new(false),
-            marks: Mutex::new(vec![("start", Instant::now())]),
+            marks: Mutex::new(if super::parser::cpu_marks_enabled() {
+                vec![("start", Instant::now())]
+            } else {
+                Vec::new()
+            }),
             pc_counts: Mutex::new(Vec::new()),
             busy: Mutex::new(Vec::new()),
         }
     }
 
     pub fn mark(&self, name: &'static str) {
-        self.marks.lock().unwrap().push((name, Instant::now()));
+        if super::parser::cpu_marks_enabled() {
+            self.marks.lock().unwrap().push((name, Instant::now()));
+        }
     }
 
     /// Takes back the records and counts of a pass that is to be rerun: every record from block `first` on.
@@ -200,6 +206,11 @@ impl Table {
         Ok(Table { runs, sorted: Vec::with_capacity(k), bodies })
     }
 
+    pub fn empty() -> Result<Table, String> {
+        let bodies = CpuBodies { count: 0, nodes: PageBuf::zeroed(0)?, units: PageBuf::zeroed(0)? };
+        Ok(Table { runs: Vec::new(), sorted: Vec::new(), bodies })
+    }
+
     /// The sorted leaves and the body table, once the job is done.
     pub fn into_parts(self) -> (Vec<Leaf>, CpuBodies) {
         let mut v = self.sorted;
@@ -258,13 +269,17 @@ pub(super) fn header_job(run: &Run, pass: &Pass, fin: Option<&Final>, deep: bool
             return;
         }
     }
-    phases::leaves(run, pass, id);
-    let Some(fin) = fin else { return };
-    sync!(run, pass.barrier, id, abort, "leaves");
-    if deep && pass.leaves.iter().any(|l| !l.lock().unwrap().is_empty()) {
-        return;
+    if deep || run.opts.need_bodies {
+        phases::leaves(run, pass, id);
+        let Some(fin) = fin else { return };
+        sync!(run, pass.barrier, id, abort, "leaves");
+        if deep && pass.leaves.iter().any(|l| !l.lock().unwrap().is_empty()) {
+            return;
+        }
+        arena_job(run, fin, Some(pass), id, abort);
+    } else if let Some(fin) = fin {
+        arena_job(run, fin, Some(pass), id, abort);
     }
-    arena_job(run, fin, Some(pass), id, abort);
 }
 
 /// A body pass, on every worker: the interpreter over the seeds and what they spawn, then the body leaves.
@@ -296,13 +311,18 @@ pub(super) fn arena_job(run: &Run, fin: &Final, from: Option<&Pass>, id: usize, 
                 tok_lo: mk()?,
                 tok_hi: mk()?,
                 payload: mk()?,
-                rec: mk()?,
+                rec: if run.opts.need_rec { mk()? } else { PageBuf::zeroed(0)? },
             })
         })();
         fin.arena.set(ast.expect("arena allocation")).ok();
         if let Some(pass) = from {
-            let runs = pass.leaves.iter().map(|l| std::mem::take(&mut *l.lock().unwrap())).collect();
-            fin.table.set(Table::new(runs).expect("body table allocation")).ok();
+            let table = if run.opts.need_bodies {
+                let runs = pass.leaves.iter().map(|l| std::mem::take(&mut *l.lock().unwrap())).collect();
+                Table::new(runs).expect("body table allocation")
+            } else {
+                Table::empty().expect("empty body table")
+            };
+            fin.table.set(table).ok();
         }
     }
     phases::scan_write(run, fin);

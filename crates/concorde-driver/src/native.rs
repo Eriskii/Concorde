@@ -38,10 +38,15 @@ const SYSTEM_FRAMEWORK_DIRS: &[&str] =
 /// `#[cfg_attr(..., link(...))]` whose predicate held) on `extern` blocks of the user and loaded library crates.
 pub fn link_frameworks(ast: &Ast, ex: &Expander, facts: &Facts, sw: &World, libs: &[LibKrate]) -> Vec<String> {
     let mut out = vec![];
+    let max_k = libs.iter().map(|l| l.krate as usize).max().unwrap_or(0);
+    let mut in_lib = vec![false; max_k + 1];
+    for l in libs {
+        in_lib[l.krate as usize] = true;
+    }
     let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
     let (tok_lo, tok_hi) = (ast.tok_lo.as_slice(), ast.tok_hi.as_slice());
     let in_crates = |d: u32| {
-        facts.krate.get(d as usize).is_some_and(|&k| libs.iter().any(|l| l.krate == k))
+        facts.krate.get(d as usize).is_some_and(|&k| in_lib.get(k as usize).copied().unwrap_or(false))
     };
     for d in 0..sw.defs.len() as u32 {
         if sw.kind(d) != dk::FOREIGN_MOD || !in_crates(d) {
@@ -175,11 +180,12 @@ impl NativeLibs {
             concorde_load::Arch::X86_64 => "x86_64",
         };
         let tbd_target = tbd_target_name(target.arch);
+        let mut tbd_cache = TbdCache::default();
         for name in names.iter().filter(|n| !is_system_lib(n)) {
-            out.add_dylib_cross(name, dirs, cpu, clang_arch, tbd_target)?;
+            out.add_dylib_cross(name, dirs, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
         }
         for name in frameworks {
-            out.add_framework_cross(name, framework_dirs, dirs, cpu, tbd_target)?;
+            out.add_framework_cross(name, framework_dirs, dirs, cpu, tbd_target, &mut tbd_cache)?;
         }
         Ok(out)
     }
@@ -218,6 +224,7 @@ impl NativeLibs {
         cpu: u32,
         clang_arch: &str,
         tbd_target: &str,
+        tbd_cache: &mut TbdCache,
     ) -> Result<(), String> {
         let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
@@ -233,7 +240,7 @@ impl NativeLibs {
             for rel in [format!("usr/lib/lib{stem}.tbd"), format!("usr/lib/lib{stem}.A.tbd")] {
                 let p = sdk.join(&rel);
                 if p.is_file()
-                    && let Some((install, syms)) = load_tbd_exports(&p, sdk, tbd_target)
+                    && let Some((install, syms)) = load_tbd_exports_cached(&p, sdk, tbd_target, tbd_cache)
                 {
                     let path = install.unwrap_or_else(|| format!("/usr/lib/{file}"));
                     self.push_image(path, Exports::Trie(syms));
@@ -253,6 +260,7 @@ impl NativeLibs {
         lib_dirs: &[String],
         cpu: u32,
         tbd_target: &str,
+        tbd_cache: &mut TbdCache,
     ) -> Result<(), String> {
         let rel = format!("{name}.framework/{name}");
         for d in framework_dirs.iter().chain(lib_dirs) {
@@ -264,7 +272,7 @@ impl NativeLibs {
             let tbd = Path::new(d).join(format!("{rel}.tbd"));
             if tbd.is_file()
                 && let Some(sdk) = sdk_root()
-                && let Some((install, syms)) = load_tbd_exports(&tbd, sdk, tbd_target)
+                && let Some((install, syms)) = load_tbd_exports_cached(&tbd, sdk, tbd_target, tbd_cache)
             {
                 let path = install.unwrap_or_else(|| format!("/System/Library/Frameworks/{rel}"));
                 self.push_image(path, Exports::Trie(syms));
@@ -275,7 +283,7 @@ impl NativeLibs {
             for base in SYSTEM_FRAMEWORK_DIRS {
                 let p = sdk.join(base.trim_start_matches('/')).join(format!("{rel}.tbd"));
                 if p.is_file()
-                    && let Some((install, syms)) = load_tbd_exports(&p, sdk, tbd_target)
+                    && let Some((install, syms)) = load_tbd_exports_cached(&p, sdk, tbd_target, tbd_cache)
                 {
                     let path = install.unwrap_or_else(|| format!("{base}/{rel}"));
                     self.push_image(path, Exports::Trie(syms));
@@ -888,19 +896,50 @@ fn sdk_tbd_for_install(sdk: &Path, install: &str) -> Option<std::path::PathBuf> 
 }
 
 fn load_tbd_exports(path: &Path, sdk: &Path, want_target: &str) -> Option<(Option<String>, FxSet<String>)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let (install, mut syms, mut queue) = parse_tbd(&text, want_target);
+    let mut cache: concorde_cpu::FxMap<std::path::PathBuf, (Option<String>, FxSet<String>, Vec<String>)> =
+        Default::default();
+    load_tbd_exports_cached(path, sdk, want_target, &mut cache)
+}
+
+type TbdCache = concorde_cpu::FxMap<std::path::PathBuf, (Option<String>, FxSet<String>, Vec<String>)>;
+
+fn is_libsystem_install(install: &str) -> bool {
+    install == "/usr/lib/libSystem.B.dylib" || install.starts_with("/usr/lib/system/libsystem_")
+}
+
+fn load_tbd_exports_cached(
+    path: &Path,
+    sdk: &Path,
+    want_target: &str,
+    cache: &mut TbdCache,
+) -> Option<(Option<String>, FxSet<String>)> {
+    let parsed = if let Some(hit) = cache.get(path) {
+        hit.clone()
+    } else {
+        let text = std::fs::read_to_string(path).ok()?;
+        let p = parse_tbd(&text, want_target);
+        cache.insert(path.to_path_buf(), p.clone());
+        p
+    };
+    let (install, mut syms, mut queue) = parsed;
+    let skip_libsystem = install.as_deref() != Some("/usr/lib/libSystem.B.dylib");
     let mut visited: FxSet<String> = FxSet::default();
     if let Some(i) = &install {
         visited.insert(i.clone());
     }
     while let Some(reexp) = queue.pop() {
-        if !visited.insert(reexp.clone()) || visited.len() > 64 {
+        if (skip_libsystem && is_libsystem_install(&reexp)) || !visited.insert(reexp.clone()) || visited.len() > 64 {
             continue;
         }
         let Some(p) = sdk_tbd_for_install(sdk, &reexp) else { continue };
-        let Ok(t) = std::fs::read_to_string(&p) else { continue };
-        let (_, more_syms, more_re) = parse_tbd(&t, want_target);
+        let (_, more_syms, more_re) = if let Some(hit) = cache.get(&p) {
+            hit.clone()
+        } else {
+            let Ok(t) = std::fs::read_to_string(&p) else { continue };
+            let parsed = parse_tbd(&t, want_target);
+            cache.insert(p, parsed.clone());
+            parsed
+        };
         syms.extend(more_syms);
         queue.extend(more_re);
     }

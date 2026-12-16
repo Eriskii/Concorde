@@ -270,11 +270,16 @@ impl Chk<'_> {
                 let n = g - self.bi[bi].base;
                 (bi, n + self.bodies[bi].size[n as usize], std::cmp::Reverse(n))
             });
+            let mut g_to_def: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(self.closures.len(), Default::default());
+            for &(d, _) in &self.closures {
+                if let Some(&g) = self.closure_g.get(&d) {
+                    g_to_def.entry(g).or_insert(d);
+                }
+            }
             for &g in &gs {
                 let bi = self.body_of(g);
                 let info = self.cl_info[&g].clone();
-                let Some(def) = self.closures.iter().find(|c| self.closure_g.get(&c.0) == Some(&g)).map(|c| c.0)
-                else {
+                let Some(&def) = g_to_def.get(&g) else {
                     continue;
                 };
                 let mut caps = Vec::with_capacity(info.caps.len());

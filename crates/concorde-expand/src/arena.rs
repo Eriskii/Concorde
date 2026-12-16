@@ -87,25 +87,32 @@ pub struct Arena {
 }
 
 impl Arena {
+    #[inline]
     pub fn len(&self) -> usize {
         self.head.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.head.is_empty()
     }
+    #[inline]
     pub fn kind(&self, i: usize) -> u16 {
         (self.head[i] & 0xFFFF) as u16
     }
+    #[inline]
     pub fn flags(&self, i: usize) -> u32 {
         self.head[i] >> 16
     }
+    #[inline]
     pub fn end(&self, i: usize) -> usize {
         i + self.size[i] as usize
     }
+    #[inline]
     pub fn children(&self, i: usize) -> Children<'_> {
         Children { a: self, c: i + 1, end: self.end(i).min(self.len()) }
     }
     /// Does the node's payload hold a token index (rebased when a segment is merged)?
+    #[inline]
     pub fn payload_is_token_of(head: u32, payload: u32) -> bool {
         match (head & 0xFFFF) as u16 {
             k::ABI | k::E_LIT | k::E_TUPLE_FIELD => payload != NONE,
@@ -117,14 +124,25 @@ impl Arena {
     /// its first node. Roots get `root_parent`.
     pub fn append(&mut self, seg: Seg<'_>, tok_base: u32, root_parent: u32) -> usize {
         let base = self.len() as u32;
-        for i in 0..seg.len() {
-            let is_tok = Arena::payload_is_token_of(seg.head[i], seg.payload[i]);
-            self.head.push(seg.head[i]);
-            self.parent.push(if seg.parent[i] == NONE { root_parent } else { seg.parent[i] + base });
-            self.size.push(seg.size[i]);
-            self.tok_lo.push(seg.tok_lo[i] + tok_base);
-            self.tok_hi.push(seg.tok_hi[i] + tok_base);
-            self.payload.push(if is_tok { seg.payload[i] + tok_base } else { seg.payload[i] });
+        let n = seg.len();
+        self.head.extend_from_slice(seg.head);
+        self.size.extend_from_slice(seg.size);
+        self.parent.reserve(n);
+        self.parent.extend(seg.parent.iter().map(|&p| if p == NONE { root_parent } else { p.wrapping_add(base) }));
+        self.tok_lo.reserve(n);
+        self.tok_lo.extend(seg.tok_lo.iter().map(|&t| t.wrapping_add(tok_base)));
+        self.tok_hi.reserve(n);
+        self.tok_hi.extend(seg.tok_hi.iter().map(|&t| t.wrapping_add(tok_base)));
+        if tok_base == 0 {
+            self.payload.extend_from_slice(seg.payload);
+        } else {
+            self.payload.reserve(n);
+            self.payload.extend(
+                seg.head
+                    .iter()
+                    .zip(seg.payload)
+                    .map(|(&h, &pl)| if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(tok_base) } else { pl }),
+            );
         }
         base as usize
     }
@@ -183,6 +201,7 @@ pub struct Children<'a> {
 
 impl Iterator for Children<'_> {
     type Item = usize;
+    #[inline]
     fn next(&mut self) -> Option<usize> {
         if self.c >= self.end {
             return None;

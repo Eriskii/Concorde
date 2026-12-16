@@ -1,11 +1,51 @@
 //! Method probing: autoderef steps, then per step by value / autoref / autoref-mut, inherent candidates before
 //! traits in scope. Candidate tests are read-only matches (impl and trait parameters bind in a scratch state).
 
-use crate::cx::{Adj, Chk};
+use crate::cx::{Adj, Chk, ProbeScratch};
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, NONE, UNSET, tf, tk};
 use concorde_ty::solve_cpu::unify::unify_args;
 use concorde_ty::solve_cpu::{Status, Tcx};
+
+/// Appends all `(trait_def, item)` entries from sorted `all_for_name` whose `trait_def` is in sorted `traits`
+/// (or in `dyn_traits`), preserving exact `all_for_name` order. Uses galloping sorted intersection when
+/// `dyn_traits` is empty and `all_for_name` is much larger than `traits`.
+pub(crate) fn filter_trait_cands(
+    all_for_name: &[(u32, u32)],
+    traits: &[u32],
+    dyn_traits: &[u32],
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
+    if all_for_name.is_empty() || (traits.is_empty() && dyn_traits.is_empty()) {
+        return;
+    }
+    if dyn_traits.is_empty() && all_for_name.len() > traits.len().saturating_mul(2) {
+        let mut lo = 0usize;
+        let len = all_for_name.len();
+        let mut prev = NONE;
+        for &tr in traits {
+            if tr == prev {
+                continue;
+            }
+            prev = tr;
+            lo += all_for_name[lo..].partition_point(|x| x.0 < tr);
+            while lo < len && all_for_name[lo].0 == tr {
+                out.push(all_for_name[lo]);
+                lo += 1;
+            }
+            if lo >= len {
+                break;
+            }
+        }
+        return;
+    }
+    for &(t, item) in all_for_name {
+        if traits.binary_search(&t).is_ok() || (!dyn_traits.is_empty() && dyn_traits.contains(&t)) {
+            out.push((t, item));
+        }
+    }
+}
 
 /// Fast read-only structural prefilter matching `unify_args(&[p], &[canon(t)])`: rejects mismatched receiver heads
 /// (`&self` vs `T`, `&mut self` vs `&T`, `Box<Self>` vs `Vec<T>`) before canonicalizing `t` or touching `UState`.
@@ -59,7 +99,7 @@ pub struct Pick {
     pub pbind: Vec<u32>,
 }
 
-impl Chk<'_> {
+impl<'w> Chk<'w> {
     /// Autoderef chain of a resolved type: `(type, produced by an overloaded deref)`, plus whether it ended at an unknown.
     pub fn autoderef(&mut self, bi: usize, t: u32) -> (Vec<(u32, bool)>, bool) {
         let mut steps = Vec::with_capacity(4);
@@ -237,6 +277,7 @@ impl Chk<'_> {
 
     /// Whether a trait candidate other than `hit` fits a later probe position than step `si`, mode `mode` (an
     /// autoref of the same step, or a later step).
+    #[allow(clippy::too_many_arguments)]
     fn later_trait_fits(
         &mut self,
         bi: usize,
@@ -245,16 +286,16 @@ impl Chk<'_> {
         mode: u8,
         hit: (u32, u32),
         tcands: &[(u32, u32)],
+        pb: &mut Vec<u32>,
     ) -> bool {
-        let mut pb = Vec::new();
         for (sj, &(s, _)) in steps.iter().enumerate().skip(si) {
             let first = if sj == si { mode + 1 } else { 0 };
             for m2 in first..3 {
                 let adj2 = self.adjusted_ty(s, m2);
                 for &(tr, item) in tcands {
                     if (tr, item) != hit
-                        && self.xform_match_into(item, adj2, Some(&mut pb))
-                        && self.trait_applicable(bi, tr, &pb)
+                        && self.xform_match_into(item, adj2, Some(pb))
+                        && self.trait_applicable(bi, tr, pb)
                     {
                         return true;
                     }
@@ -336,15 +377,24 @@ impl Chk<'_> {
         out
     }
 
-    /// Collects trait method candidates in scope (plus `dyn` principal/supertraits of `steps`) for `name`.
-    fn collect_tcands(&mut self, bi: usize, g: u32, name: u32, steps: &[(u32, bool)]) -> Vec<(u32, u32)> {
+    /// Collects trait method candidates in scope (plus `dyn` principal/supertraits of `steps`) for `name` into `out`.
+    fn collect_tcands_into(
+        &mut self,
+        bi: usize,
+        g: u32,
+        name: u32,
+        steps: &[(u32, bool)],
+        dyn_traits: &mut Vec<u32>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        out.clear();
         let facts = self.f;
         let Some(all_for_name) = facts.methods_by_name.get(&name) else {
-            return Vec::new();
+            return;
         };
         // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
         // the trait is in scope (rustc's object candidates).
-        let mut dyn_traits: Vec<u32> = Vec::new();
+        dyn_traits.clear();
         for &(s, _) in steps {
             let ss = self.shallow(s);
             if self.kind(ss) != tk::DYN {
@@ -369,68 +419,90 @@ impl Chk<'_> {
             }
         }
         let traits = self.traits_for(bi, g);
-        all_for_name
-            .iter()
-            .copied()
-            .filter(|(t, _)| traits.binary_search(t).is_ok() || (!dyn_traits.is_empty() && dyn_traits.contains(t)))
-            .collect()
+        filter_trait_cands(all_for_name, &traits, dyn_traits, out);
     }
 
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
     pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
+        let mut ps = std::mem::take(&mut self.scratch_tmp.probe);
+        let res = self.probe_with(bi, g, recv, name, steps, &mut ps);
+        self.scratch_tmp.probe = ps;
+        res
+    }
+
+    fn probe_with(
+        &mut self,
+        bi: usize,
+        g: u32,
+        recv: u32,
+        name: u32,
+        steps: Option<Vec<(u32, bool)>>,
+        ps: &mut ProbeScratch,
+    ) -> Option<Pick> {
         let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
         let facts = self.f;
         // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
         // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
-        let mut inh_all_vec: Vec<(u32, u32)> = Vec::new();
+        // Borrow `&'w [(u32, u32)]` directly whenever at most one step has inherent methods for `name` (99%+ of
+        // `&T` / `&mut T` / `Box<T>` calls), avoiding both allocation and O(n^2) dedup.
+        ps.inh.clear();
+        ps.param_cands.clear();
         let extra_steps = if self.bi[bi].arbitrary_self_types { self.receiver_steps(bi, &steps) } else { Vec::new() };
-        // So are the methods of the where-clauses on a type parameter of the chain (rustc's
-        // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
-        // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
-        // gives every `TypedValueParser` (clap's `AnyValueParser`).
-        let mut param_cands: Vec<(u32, u32, u32)> = Vec::new();
-        let inh_all: &[(u32, u32)] = if steps.len() == 1 && extra_steps.is_empty() {
-            let ss = self.shallow(steps[0].0);
+        let mut single_inh: Option<&'w [(u32, u32)]> = None;
+        let mut inh_merged = false;
+        let all_for_name: &'w [(u32, u32)] = facts.methods_by_name.get(&name).map_or(&[], Vec::as_slice);
+        for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
+            let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
-            if self.kind(ss) == tk::PARAM {
-                for tr in self.param_bound_traits(bi, ss) {
-                    for &(t, item) in facts.methods_by_name.get(&name).into_iter().flatten() {
-                        if t == tr && !param_cands.contains(&(t, item, ss)) {
-                            param_cands.push((t, item, ss));
-                        }
-                    }
-                }
-            }
-            facts.inherent_methods.get(&(simp, name)).map_or(&[], Vec::as_slice)
-        } else {
-            for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
-                let ss = self.shallow(s);
-                let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
-                for &c in facts.inherent_methods.get(&(simp, name)).into_iter().flatten() {
-                    if !inh_all_vec.contains(&c) {
-                        inh_all_vec.push(c);
-                    }
-                }
-                if self.kind(ss) == tk::PARAM {
-                    for tr in self.param_bound_traits(bi, ss) {
-                        for &(t, item) in facts.methods_by_name.get(&name).into_iter().flatten() {
-                            if t == tr && !param_cands.contains(&(t, item, ss)) {
-                                param_cands.push((t, item, ss));
+            if let Some(slice) = facts.inherent_methods.get(&(simp, name))
+                && !slice.is_empty()
+            {
+                let sl = slice.as_slice();
+                if !inh_merged {
+                    match single_inh {
+                        None => single_inh = Some(sl),
+                        Some(prev) if prev.as_ptr() == sl.as_ptr() && prev.len() == sl.len() => {}
+                        Some(prev) => {
+                            ps.inh.extend_from_slice(prev);
+                            for &c in sl {
+                                if !ps.inh.contains(&c) {
+                                    ps.inh.push(c);
+                                }
                             }
+                            inh_merged = true;
+                        }
+                    }
+                } else {
+                    for &c in sl {
+                        if !ps.inh.contains(&c) {
+                            ps.inh.push(c);
                         }
                     }
                 }
             }
-            &inh_all_vec
-        };
+            // So are the methods of the where-clauses on a type parameter of the chain (rustc's
+            // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
+            // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
+            // gives every `TypedValueParser` (clap's `AnyValueParser`).
+            if self.kind(ss) == tk::PARAM && !all_for_name.is_empty() {
+                for tr in self.param_bound_traits(bi, ss) {
+                    let mut j = all_for_name.partition_point(|x| x.0 < tr);
+                    while j < all_for_name.len() && all_for_name[j].0 == tr {
+                        let item = all_for_name[j].1;
+                        if !ps.param_cands.contains(&(tr, item, ss)) {
+                            ps.param_cands.push((tr, item, ss));
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+        let inh_all: &[(u32, u32)] = if inh_merged { &ps.inh } else { single_inh.unwrap_or(&[]) };
         // Trait candidates are gathered lazily: ~70-80% of calls resolve to an inherent method at step 0 and never
         // need `traits_for` / `methods_by_name` lookup.
-        let mut tcands_opt: Option<Vec<(u32, u32)>> = None;
+        let mut tcands_ready = false;
         let mut unstable_pick: Option<Pick> = None;
         let pin_ergonomics = self.bi[bi].pin_ergonomics;
-        let mut hits: Vec<(u32, u32)> = Vec::new();
-        let mut unproven: Vec<u32> = Vec::new();
-        let mut pb: Vec<u32> = Vec::new();
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
             // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
@@ -471,9 +543,12 @@ impl Chk<'_> {
                         }
                     }
                     if inh_count == 0 && unst_count > 0 {
-                        let tcands = tcands_opt.get_or_insert_with(|| self.collect_tcands(bi, g, name, &steps));
-                        let any_trait = tcands.iter().any(|&(tr, item)| {
-                            self.xform_match_into(item, adj, Some(&mut pb)) && self.trait_applicable(bi, tr, &pb)
+                        if !tcands_ready {
+                            self.collect_tcands_into(bi, g, name, &steps, &mut ps.dyn_traits, &mut ps.tcands);
+                            tcands_ready = true;
+                        }
+                        let any_trait = ps.tcands.iter().any(|&(tr, item)| {
+                            self.xform_match_into(item, adj, Some(&mut ps.pb)) && self.trait_applicable(bi, tr, &ps.pb)
                         });
                         if !any_trait {
                             inh_first = unst_first;
@@ -504,16 +579,19 @@ impl Chk<'_> {
                     }
                 }
                 // (Their `Self` is that parameter: `self.endian()` on `&mut Self` is not `<&mut Self as Reader>`.)
-                for &(tr, item, param) in &param_cands {
-                    if self.xform_match_into(item, adj, Some(&mut pb))
-                        && pb.first().is_some_and(|&x| self.shallow(x) == param)
+                for &(tr, item, param) in &ps.param_cands {
+                    if self.xform_match_into(item, adj, Some(&mut ps.pb))
+                        && ps.pb.first().is_some_and(|&x| self.shallow(x) == param)
                     {
                         let pbind = vec![];
                         return Some(Pick { item, step: si, mode, adjusted: adj, trait_: Some(tr), steps, pbind });
                     }
                 }
-                let tcands = tcands_opt.get_or_insert_with(|| self.collect_tcands(bi, g, name, &steps));
-                if tcands.is_empty() {
+                if !tcands_ready {
+                    self.collect_tcands_into(bi, g, name, &steps, &mut ps.dyn_traits, &mut ps.tcands);
+                    tcands_ready = true;
+                }
+                if ps.tcands.is_empty() {
                     continue;
                 }
                 // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
@@ -523,51 +601,53 @@ impl Chk<'_> {
                     let ed = self.edition(bi);
                     (ed < 2021 && self.kind(ss) == tk::ARRAY) || (ed < 2024 && self.is_boxed_slice(ss))
                 };
-                hits.clear();
-                unproven.clear();
-                for &(tr, item) in tcands.iter() {
+                ps.hits.clear();
+                ps.unproven.clear();
+                for &(tr, item) in &ps.tcands {
                     if skip_into_iter && tr == self.lang.into_iterator {
                         continue;
                     }
-                    if self.xform_match_into(item, adj, Some(&mut pb))
-                        && let Some(proven) = self.trait_applies(bi, tr, &pb)
+                    if self.xform_match_into(item, adj, Some(&mut ps.pb))
+                        && let Some(proven) = self.trait_applies(bi, tr, &ps.pb)
                     {
-                        // A trait method matching `&?A` with `Self = ?A` (an unresolved general infer var, e.g.
-                        // `ExactSizeIterator::len` on `content_bytes: &?A` in `alloc::str::join_generic_copy`)
-                        // cannot be picked while `phase < 2`: Phase 1b coercions (`head.copy_from_slice`) may still
-                        // decide `?A = [MaybeUninit<T>]` so inherent `[T]::len` wins, matching the bare-`?A` wait above.
+                        // A trait method whose impl is still unproven (`Ambig`) cannot be picked while `phase < 2`
+                        // when `Self` is an unresolved general infer var (`&?A` in `alloc::str::join_generic_copy`)
+                        // or when the receiver's autoderef chain ends in one (`&mut ?V` matching blanket
+                        // `impl<I: ExactSizeIterator> ExactSizeIterator for &mut I` in `strum_macros`'s
+                        // `for (_, arms) in built_arms.iter_mut() { if arms.len() ... }`, or `Box<?V>`): Phase 1
+                        // coercions/obligations may still decide `?V = Vec<T>` / `[T]` so inherent `len` wins,
+                        // matching the bare-`?A` wait above.
                         if !proven
                             && self.phase < 2
-                            && pb.first().is_some_and(|&x| x != UNSET && self.is_unresolved_var(x))
+                            && (ps.pb.first().is_some_and(|&x| x != UNSET && self.is_unresolved_var(x))
+                                || steps.last().is_some_and(|&(t, _)| self.is_unresolved_var(t)))
                         {
                             return None;
                         }
-                        hits.push((tr, item));
+                        ps.hits.push((tr, item));
                         if !proven {
-                            unproven.push(tr);
+                            ps.unproven.push(tr);
                         }
                     }
                 }
-                self.shadow_supertraits(&mut hits);
+                self.shadow_supertraits(&mut ps.hits);
                 // Autoref specialization (rule 640): a trait whose impl only may hold through the receiver's unknowns
                 // (`Wrapper<&?E>: TryCapturePrintable` needs `?E: Copy + Debug`) while another trait fits a later
                 // autoref is not decided yet: rustc has checked the receiver before the call, so it knows which.
                 // (Beside rule 567's wait below, for an unproven pick while another trait has the method.)
-                if hits.len() == 1
-                    && !unproven.is_empty()
+                if ps.hits.len() == 1
+                    && !ps.unproven.is_empty()
                     && self.phase < 1
                     && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                    && self.later_trait_fits(bi, &steps, si, mode, hits[0], tcands)
+                    && self.later_trait_fits(bi, &steps, si, mode, ps.hits[0], &ps.tcands, &mut ps.later_pb)
                 {
                     return None;
                 }
                 // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
                 // candidates while a stable one is found at this step or a later one (rustc keeps them for the end).
-                if hits.iter().any(|&(_, it)| self.unstable_here(bi, it)) {
-                    let stable: Vec<(u32, u32)> =
-                        hits.iter().copied().filter(|&(_, it)| !self.unstable_here(bi, it)).collect();
-                    if stable.is_empty() {
-                        let (tr, item) = hits[0];
+                if ps.hits.iter().any(|&(_, it)| self.unstable_here(bi, it)) {
+                    if ps.hits.iter().all(|&(_, it)| self.unstable_here(bi, it)) {
+                        let (tr, item) = ps.hits[0];
                         unstable_pick.get_or_insert(Pick {
                             item,
                             step: si,
@@ -579,10 +659,10 @@ impl Chk<'_> {
                         });
                         continue;
                     }
-                    hits = stable;
+                    ps.hits.retain(|&(_, it)| !self.unstable_here(bi, it));
                 }
-                if let Some(&(tr, item)) = hits.first() {
-                    if hits.len() > 1
+                if let Some(&(tr, item)) = ps.hits.first() {
+                    if ps.hits.len() > 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
                         && self.phase < 1
                     {
@@ -593,10 +673,10 @@ impl Chk<'_> {
                     // by then). quote's `x.quote_into_iter()` on `RepInterp<?X>` took `RepIteratorExt` by value
                     // through `impl<T: Iterator> Iterator for RepInterp<T>` before `?X` was the `&[u8; 2]` that only
                     // `RepAsIteratorExt` takes (nested repetitions).
-                    if unproven.contains(&tr)
+                    if ps.unproven.contains(&tr)
                         && self.phase < 1
                         && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                        && tcands.iter().any(|&(t2, _)| t2 != tr)
+                        && ps.tcands.iter().any(|&(t2, _)| t2 != tr)
                     {
                         return None;
                     }
@@ -879,5 +959,135 @@ mod tests {
         assert!(!xform_head_may_match(&tcx, adt_a_p0, adt_b_u8, 0));
         assert!(!xform_head_may_match(&tcx, ref_adt_a_p0, ref_adt_b_u8, 0));
         assert!(!xform_head_may_match(&tcx, u8_ty, u32_ty, 0));
+    }
+
+    #[test]
+    fn filter_trait_cands_galloping_matches_linear_filter() {
+        use super::filter_trait_cands;
+        let all: Vec<(u32, u32)> = vec![
+            (1, 10),
+            (3, 30),
+            (3, 31),
+            (5, 50),
+            (10, 100),
+            (10, 101),
+            (10, 102),
+            (15, 150),
+            (20, 200),
+            (25, 250),
+            (30, 300),
+        ];
+        for (traits, dyn_traits) in [
+            (&[][..], &[][..]),
+            (&[3u32, 10, 25][..], &[][..]),
+            (&[0u32, 1, 3, 3, 10, 30, 99][..], &[][..]),
+            (&[1u32, 3, 5, 10, 15, 20, 25, 30][..], &[][..]),
+            (&[3u32][..], &[20u32, 5][..]),
+        ] {
+            let expected: Vec<(u32, u32)> = all
+                .iter()
+                .copied()
+                .filter(|(t, _)| traits.binary_search(t).is_ok() || dyn_traits.contains(t))
+                .collect();
+            let mut got = vec![(999, 999)];
+            filter_trait_cands(&all, traits, dyn_traits, &mut got);
+            assert_eq!(got, expected, "mismatch for traits={traits:?} dyn={dyn_traits:?}");
+        }
+    }
+
+    /// Reproduces `strum_macros`'s `for (_, arms) in built_arms.iter_mut() { if arms.len() ... }`:
+    /// in Phase 1 before `FromIterator` binds `?V = Vec<T>`, `&mut ?V` matches blanket
+    /// `impl<I: ExactSizeIterator> ExactSizeIterator for &mut I` with `Status::Ambig` (`!proven`)
+    /// and `Self = &mut ?V`. Probing must wait in Phase 1 instead of locking `ExactSizeIterator::len`
+    /// so inherent `Vec::len` wins once `?V` resolves, while still falling back in Phase 2 if `?V` stays open.
+    #[test]
+    fn probe_waits_in_phase_1_for_unproven_blanket_impl_on_ref_mut_infer() {
+        use crate::ast::{Body, NONE};
+        use crate::cx::{Chk, Lang};
+        use crate::test_util::{def, empty_facts, empty_world, fn_sig, impl_rec};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::world::Pred;
+        use concorde_ty::solve_cpu::{Solver, simp_of};
+
+        let mut tcx = base_tcx();
+        let usize_ty = ty::UINT0 + 5;
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let ref_mut_p0 = tcx.mk(tk::REF_MUT, p0, 0);
+        let vec_p0 = tcx.adt(4, &[p0]);
+        let ref_vec_p0 = tcx.mk(tk::REF, vec_p0, 0);
+        let vec_u8 = tcx.adt(4, &[u8_ty]);
+        let trait_len_sig = fn_sig(&mut tcx, &[ref_p0], usize_ty);
+        let vec_len_sig = fn_sig(&mut tcx, &[ref_vec_p0], usize_ty);
+        let caller_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        let pred_i_exact = tcx.intern_list(&[p0]);
+        let impl_tref = tcx.intern_list(&[ref_mut_p0]);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=trait ExactSizeIterator, 2=ExactSizeIterator::len,
+        //       3=impl<I: ExactSizeIterator> ExactSizeIterator for &mut I,
+        //       4=struct VecLike<T>, 5=impl<T> VecLike<T>, 6=VecLike::len, 7=fn caller
+        let mut w = empty_world(8);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        w.gen_total[1] = 1;
+        w.defs[2] = def(dk::ASSOC_FN, 1, 1);
+        (w.gen_total[2], w.ty_of[2]) = (1, trait_len_sig);
+        w.defs[3] = def(dk::IMPL, 0, 0);
+        (w.gen_total[3], w.gen_own[3], w.impl_trait[3], w.ty_of[3]) = (1, 1, 1, ref_mut_p0);
+        w.defs[4] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[4], w.gen_own[4]) = (1, 1);
+        w.defs[5] = def(dk::IMPL, 0, 0);
+        (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (1, 1, vec_p0);
+        w.defs[6] = def(dk::ASSOC_FN, 5, 1);
+        (w.gen_total[6], w.ty_of[6]) = (1, vec_len_sig);
+        w.defs[7] = def(dk::FN, 0, 0);
+        w.ty_of[7] = caller_sig;
+
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: pred_i_exact, b: 1 });
+        w.pred_first[3] = 0;
+        w.pred_count[3] = 1;
+
+        let simp_ref_mut = simp_of(&tcx, ref_mut_p0);
+        let simp_vec = simp_of(&tcx, vec_p0);
+        w.impls.push(impl_rec(3, 1, ref_mut_p0, simp_ref_mut, impl_tref));
+        w.tent = vec![[1, simp_ref_mut, 0]];
+        w.tseg[1] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        f.has_self[2] = true;
+        f.has_self[6] = true;
+        f.methods_by_name.insert(1, vec![(1, 2)]);
+        f.scope_traits.insert(0, vec![1]);
+        f.inherent_methods.insert((simp_vec, 1), vec![(5, 6)]);
+
+        let lang = Lang::new(&f);
+        let b = Body { def: 7, ..Default::default() };
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+
+        let v = chk.fresh();
+        let ref_mut_v = chk.ref_(v, true);
+
+        // Phase 1 with `?V` unresolved: must wait rather than picking unproven `ExactSizeIterator::len`.
+        chk.phase = 1;
+        assert!(
+            chk.probe(0, 0, ref_mut_v, 1, None).is_none(),
+            "phase 1 must not pick unproven blanket impl on &mut ?V"
+        );
+
+        // Phase 2 fallback still selects `ExactSizeIterator::len` if `?V` never resolves.
+        chk.phase = 2;
+        let fallback_pick = chk.probe(0, 0, ref_mut_v, 1, None).expect("phase 2 should fall back to blanket impl");
+        assert_eq!((fallback_pick.item, fallback_pick.trait_), (2, Some(1)));
+
+        // Once `?V` unifies with `VecLike<u8>` during Phase 1, inherent `VecLike::len` wins.
+        chk.phase = 1;
+        chk.unify(v, vec_u8);
+        chk.inf.drain(&mut chk.s.tcx);
+        let resolved = chk.resolve(ref_mut_v);
+        let pick = chk.probe(0, 0, resolved, 1, None).expect("resolved &mut VecLike<u8> must pick inherent len");
+        assert_eq!((pick.item, pick.trait_), (6, None));
     }
 }

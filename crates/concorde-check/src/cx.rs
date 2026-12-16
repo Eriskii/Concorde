@@ -30,6 +30,9 @@ pub struct Lang {
     pub fn_once_output: u32,
     /// `AsyncFn`, `AsyncFnMut`, `AsyncFnOnce`.
     pub async_fns: [u32; 3],
+    /// `Fn::call`, `FnMut::call_mut`, `FnOnce::call_once`, `AsyncFn::async_call`, `AsyncFnMut::async_call_mut`,
+    /// `AsyncFnOnce::async_call_once` (precomputed to avoid per-call string formatting + `DefPaths` lookup).
+    pub fn_call_methods: [u32; 6],
     /// `AsyncFnMut::CallRefFuture`, `AsyncFnOnce::CallOnceFuture`.
     pub call_ref_future: u32,
     pub call_once_future: u32,
@@ -157,6 +160,14 @@ impl Lang {
                 op("AsyncFn", "async_function"),
                 op("AsyncFnMut", "async_function"),
                 op("AsyncFnOnce", "async_function"),
+            ],
+            fn_call_methods: [
+                l("core::ops::function::Fn::call"),
+                l("core::ops::function::FnMut::call_mut"),
+                l("core::ops::function::FnOnce::call_once"),
+                l("core::ops::async_function::AsyncFn::async_call"),
+                l("core::ops::async_function::AsyncFnMut::async_call_mut"),
+                l("core::ops::async_function::AsyncFnOnce::async_call_once"),
             ],
             call_ref_future: item("core::ops::async_function::AsyncFnMut", "CallRefFuture"),
             call_once_future: item("core::ops::async_function::AsyncFnOnce", "CallOnceFuture"),
@@ -319,7 +330,20 @@ pub struct BodyInfo<'w> {
     pub has_closure_like: bool,
 }
 
-/// Reusable scratch buffers used during `Chk::new_with_scratch` and `Chk::typed_with_verdicts` (pooled in [`ChkScratch`]).
+/// Reusable scratch buffers for `Chk::probe`, pooled across method calls and waves via [`ChkTmp`].
+#[derive(Default)]
+pub(crate) struct ProbeScratch {
+    pub(crate) inh: Vec<(u32, u32)>,
+    pub(crate) param_cands: Vec<(u32, u32, u32)>,
+    pub(crate) tcands: Vec<(u32, u32)>,
+    pub(crate) dyn_traits: Vec<u32>,
+    pub(crate) hits: Vec<(u32, u32)>,
+    pub(crate) unproven: Vec<u32>,
+    pub(crate) pb: Vec<u32>,
+    pub(crate) later_pb: Vec<u32>,
+}
+
+/// Reusable scratch buffers used during `Chk::new_with_scratch`, `Chk::probe`, and `Chk::typed_with_verdicts` (pooled in [`ChkScratch`]).
 #[derive(Default)]
 pub(crate) struct ChkTmp {
     pub(crate) extras: Vec<u32>,
@@ -332,6 +356,7 @@ pub(crate) struct ChkTmp {
     pub(crate) cc_map: FxMap<u32, (u32, u32)>,
     pub(crate) cc_memo: FxMap<u32, u32>,
     pub(crate) probe_ustate: concorde_ty::solve_cpu::unify::UState,
+    pub(crate) probe: ProbeScratch,
 }
 
 /// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating

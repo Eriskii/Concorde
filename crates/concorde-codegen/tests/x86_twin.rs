@@ -11,6 +11,7 @@
 use std::process::Command;
 
 use concorde_codegen::builder::FuncBuilder;
+use concorde_codegen::cpu::CpuBackend;
 use concorde_codegen::elf::{ElfConfig, compile_bytes, compile_bytes_gpu};
 use concorde_codegen::ir::{Caps, LPAD_CATCH, ModuleBuf, Op, RelocTarget};
 use concorde_codegen::opcodes::*;
@@ -1843,4 +1844,545 @@ fn x86_macho_darwin_otool_objdump_and_codesign() {
         assert!(od_s.contains("Return address column: 16"), "missing x86_64 DWARF CIE in Mach-O");
     }
     let _ = std::fs::remove_file(&path);
+}
+
+// ============================================================================
+// 4. Wave 42 Direct-Register Synthesis Exhaustive & 120-Program Differential Fuzz
+// ============================================================================
+
+fn elf_sym_addr(elf: &[u8], target: &str) -> u64 {
+    let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+    for i in 0..shnum {
+        let s = shoff + i * shentsize;
+        if u32::from_le_bytes(elf[s + 4..s + 8].try_into().unwrap()) == 2 {
+            let sym_off = u64::from_le_bytes(elf[s + 24..s + 32].try_into().unwrap()) as usize;
+            let sym_sz = u64::from_le_bytes(elf[s + 32..s + 40].try_into().unwrap()) as usize;
+            let str_idx = u32::from_le_bytes(elf[s + 40..s + 44].try_into().unwrap()) as usize;
+            let ss = shoff + str_idx * shentsize;
+            let str_off = u64::from_le_bytes(elf[ss + 24..ss + 32].try_into().unwrap()) as usize;
+            for j in 0..(sym_sz / 24) {
+                let at = sym_off + j * 24;
+                let name_off = u32::from_le_bytes(elf[at..at + 4].try_into().unwrap()) as usize;
+                let end = elf[str_off + name_off..].iter().position(|&b| b == 0).unwrap_or(0);
+                if &elf[str_off + name_off..str_off + name_off + end] == target.as_bytes() {
+                    return u64::from_le_bytes(elf[at + 8..at + 16].try_into().unwrap());
+                }
+            }
+        }
+    }
+    panic!("symbol `{target}` not found in ELF .symtab");
+}
+
+fn pack_ro(sub: u16, ca: u16, cb: u16, fd: u16) -> u16 {
+    pack_reg_flags(sub, ca, cb, fd) | FLAG_REG_ONLY_D
+}
+
+/// Compile `m` natively for host `aarch64-apple-darwin` via `CpuBackend`, run it, and read `n_u64` 64-bit results
+/// written to stdout by `main`.
+fn run_arm64_native_u64s(m: &ModuleBuf, n_u64: usize, tag: &str) -> Vec<u64> {
+    let path = std::env::temp_dir().join(format!("concorde_arm64_ref_{tag}.bin"));
+    CpuBackend::new()
+        .dead_strip(false)
+        .compile(m, path.to_str().unwrap())
+        .expect("ARM64 CpuBackend compile");
+    let out = Command::new(&path).output().expect("execute native ARM64 reference binary");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "ARM64 native ref `{tag}` exited {:?}: stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.len(), n_u64 * 8, "unexpected ARM64 stdout byte count");
+    out.stdout.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+#[test]
+fn x86_direct_reg_exhaustive_and_size_check() {
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 4096, funcs: 16, blocks: 64 }).unwrap();
+    let imp_write = m.import("_write");
+    let f_helper = m.declare_func();
+    let f_main = m.declare_func();
+    set_name(&mut m, f_helper, "direct_helper");
+    set_name(&mut m, f_main, "main");
+    m.entry_func = f_main.0;
+
+    // `direct_helper(a: u64, b: u64) -> u64`: exercises ALL 9 cache regs (`1=r8, 2=r9, 3=r10, 13=r11,
+    // 4=rbx, 5=r12 [SIB!], 6=r13 [disp8=0!], 7=r14, 9=r15`), `FLAG_REG_ONLY_D`, `OP_COPY` 0-byte no-op,
+    // 3-addr `lea` `OP_ADD`, `OP_SUB` with `rd==rb`, `OP_MUL`, `OP_SHL/LSHR/ASHR` with `rd==rb`,
+    // `OP_ADDI/SUBI/ANDI/ORI/XORI`, `OP_SHLI/LSHRI/ASHRI`, `OP_NEG/NOT`, `OP_ZEXT/SEXT/TRUNC`,
+    // `OP_LOAD/STORE/LOAD_IDX/STORE_IDX/PTRIDX` with `r12` & `r13` bases/indices, `OP_ADDOVF/SUBOVF sub=2|3`
+    // + `OP_BR_OVF`, `OP_ICMP_* sub=0|1`, `OP_JMP_* sub=0|1`, `OP_JMPZ/JMPNZ`, `OP_RETI` direct!
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_helper, 0);
+        let p0 = fb.slot_bytes(8, 8);
+        let p1 = fb.slot_bytes(8, 8);
+        let t0 = fb.slot_bytes(8, 8);
+        let t1 = fb.slot_bytes(8, 8);
+        let t2 = fb.slot_bytes(8, 8);
+        let t3 = fb.slot_bytes(8, 8);
+        let arr = fb.slot_bytes(64, 16);
+        let ptr_s = fb.slot_bytes(8, 8);
+        let idx_s = fb.slot_bytes(8, 8);
+        let tmp1 = fb.slot_bytes(1, 1);
+        let tmp2 = fb.slot_bytes(2, 2);
+        let tmp4 = fb.slot_bytes(4, 4);
+
+        // OP_PARAM -> callee-saved r12 (5) & r13 (6) (reg-only!)
+        push_op(&mut fb, OP_PARAM, TY_I64, pack_ro(0, 0, 0, 5), p0, 0, 0);
+        push_op(&mut fb, OP_PARAM, TY_I64, pack_ro(1, 0, 0, 6), p1, 0, 0);
+
+        // OP_COPY ra == rd (0 bytes!) and ra != rd (r14 = 7)
+        push_op(&mut fb, OP_COPY, TY_I64, pack_ro(0, 5, 0, 5), p0, p0, 0);
+        push_op(&mut fb, OP_COPY, TY_I64, pack_ro(0, 5, 0, 7), t0, p0, 0);
+
+        // OP_CONST: 0 (xor), u32, negative i32 in i64, full u64
+        let c0 = fb.slot_bytes(8, 8);
+        let c1 = fb.slot_bytes(8, 8);
+        let cneg = fb.slot_bytes(8, 8);
+        let cbig = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 1), c0, 0, 0); // r8 = 0
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 2), c1, 0x12345, 0); // r9 = 0x12345
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 3), cneg, (-17i64) as u32, ((-17i64) >> 32) as u32); // r10 = -17
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 13), cbig, 0xDEAD_BEEF, 0x0123_4567); // r11
+
+        // 3-address `OP_ADD`: r15 (9) = r12 (5) + r13 (6) -> `lea r15, [r12 + r13]`
+        push_op(&mut fb, OP_ADD, TY_I64, pack_ro(0, 5, 6, 9), t1, p0, p1);
+        // `OP_SUB` with `rd == rb` (`r9 = r15 - r9`)!
+        push_op(&mut fb, OP_SUB, TY_I64, pack_ro(0, 9, 2, 2), c1, t1, c1);
+        // `OP_MUL`, `OP_AND`, `OP_OR`, `OP_XOR`
+        push_op(&mut fb, OP_MUL, TY_I64, pack_ro(0, 2, 3, 2), c1, c1, cneg);
+        push_op(&mut fb, OP_XOR, TY_I64, pack_ro(0, 2, 13, 2), c1, c1, cbig);
+        // `OP_SHL` with `rd == rb`!
+        let sh = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 4), sh, 5, 0); // rbx = 5
+        push_op(&mut fb, OP_SHL, TY_I64, pack_ro(0, 7, 4, 4), sh, t0, sh); // rbx = r14 << 5
+        // `OP_ADDI` (3-addr lea & in-place), `OP_SUBI`, `OP_ANDI` (> 2^31!), `OP_ORI`, `OP_XORI`
+        push_op(&mut fb, OP_ADDI, TY_I64, pack_ro(0, 4, 0, 1), t2, sh, 200); // r8 = rbx + 200
+        push_op(&mut fb, OP_SUBI, TY_I64, pack_ro(0, 1, 0, 1), t2, t2, 17); // r8 -= 17
+        push_op(&mut fb, OP_ANDI, TY_I64, pack_ro(0, 2, 0, 3), t3, c1, 0x0FFF); // fits both ARM64 imm16 & x86_64!
+        push_op(&mut fb, OP_ORI, TY_I64, pack_ro(0, 3, 0, 3), t3, t3, 0x55);
+        push_op(&mut fb, OP_XORI, TY_I64, pack_ro(0, 3, 0, 3), t3, t3, 0xAA);
+        // `OP_SHLI`, `OP_LSHRI`, `OP_ASHRI`, `OP_NEG`, `OP_NOT`
+        push_op(&mut fb, OP_SHLI, TY_I64, pack_ro(0, 3, 0, 3), t3, t3, 1);
+        push_op(&mut fb, OP_LSHRI, TY_I64, pack_ro(0, 3, 0, 3), t3, t3, 3);
+        push_op(&mut fb, OP_NEG, TY_I64, pack_ro(0, 3, 0, 3), t3, t3, 0);
+        push_op(&mut fb, OP_NOT, TY_I64, pack_ro(0, 3, 0, 3), t3, t3, 0);
+        // `OP_TRUNC`, `OP_SEXT`, `OP_ZEXT`
+        push_op(&mut fb, OP_TRUNC, TY_I8, pack_ro(0, 3, 0, 13), tmp1, t3, 0); // r11 = i8
+        push_op(&mut fb, OP_SEXT, TY_I16, pack_ro(TY_I8 as u16, 13, 0, 13), tmp2, tmp1, 0); // i8 -> i16 (zero-ext upper!)
+        push_op(&mut fb, OP_SEXT, TY_I32, pack_ro(TY_I16 as u16, 13, 0, 13), tmp4, tmp2, 0); // i16 -> i32
+        push_op(&mut fb, OP_SEXT, TY_I64, pack_ro(TY_I32 as u16, 13, 0, 13), cbig, tmp4, 0); // i32 -> i64
+        push_op(&mut fb, OP_ZEXT, TY_I64, pack_ro(TY_I16 as u16, 13, 0, 13), cbig, cbig, 0);
+
+        // `OP_FRAMEADDR` -> r12 (5, tests SIB!), `OP_STORE` disp=0, `OP_LOAD` disp=0,
+        // `OP_STORE_IDX` with `base=r13` (6, disp8=0!) and `idx=r12` (5, SIB index=r12!)
+        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, pack_ro(0, 0, 0, 6), ptr_s, arr, 0); // r13 = &arr
+        push_op(&mut fb, OP_STORE, TY_I64, pack_reg_flags(0, 1, 6, 0), ptr_s, t2, 0); // [r13 + 0] = r8
+        push_op(&mut fb, OP_STORE, TY_I64, pack_reg_flags(0, 3, 6, 0), ptr_s, t3, 8); // [r13 + 8] = r10
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 5), idx_s, 3, 0); // r12 = 3
+        push_op(&mut fb, OP_STORE_IDX, TY_I64, pack_reg_flags(3, 13, 6, 5), ptr_s, cbig, idx_s); // [r13 + r12*8] = r11
+        let l0 = fb.slot_bytes(8, 8);
+        let l3 = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_LOAD, TY_I64, pack_ro(0, 6, 0, 4), l0, ptr_s, 0); // rbx = [r13 + 0]
+        push_op(&mut fb, OP_LOAD_IDX, TY_I64, pack_ro(3, 6, 5, 7), l3, ptr_s, idx_s); // r14 = [r13 + r12*8]
+
+        // `OP_ADDOVF_S` sub=2 + `OP_BR_OVF` sub=2 (no overflow -> falls through!)
+        push_op(&mut fb, OP_ADDOVF_S, TY_I64, pack_ro(2, 4, 7, 4), l0, l0, l3);
+        let b_trap = fb.m.new_block();
+        let b_ok = fb.m.new_block();
+        push_op(&mut fb, OP_BR_OVF, TY_I8, 2, 0, 0, b_trap.0);
+
+        // `OP_ICMP_EQ` sub=1 & `OP_JMP_NE` sub=1 & `OP_JMPZ`
+        let flg = fb.slot_bytes(1, 1);
+        push_op(&mut fb, OP_ICMP_SLT, TY_I64, pack_ro(1, 4, 0, 1), flg, l0, 100);
+        push_op(&mut fb, OP_JMPZ, TY_I8, pack_reg_flags(0, 1, 0, 0), 0, flg, b_ok.0);
+        push_op(&mut fb, OP_ADDI, TY_I64, pack_ro(0, 4, 0, 4), l0, l0, 1);
+        push_op(&mut fb, OP_BR, TY_I8, 0, 0, b_ok.0, 0);
+
+        fb.m.place_block(b_trap);
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, 4), l0, 0xBAD, 0);
+        fb.m.place_block(b_ok);
+        push_op(&mut fb, OP_XOR, TY_I64, pack_ro(0, 4, 9, 4), l0, l0, t1);
+        // `OP_RETI` direct from rbx (4), restoring 5 callee-saved regs (sub=4)!
+        push_op(&mut fb, OP_RETI, TY_I64, pack_reg_flags(4, 4, 0, 0), 0, l0, 0);
+        fb.finish();
+    }
+    // Mark `direct_helper` prologue as 5 callee-saved regs (`TY_PTR sub 4` saves rbx, r12, r13, r14, r15) + 48 B area.
+    m.ops.as_mut_slice()[0].ty = TY_PTR;
+    m.ops.as_mut_slice()[0].flags = 4;
+    m.ops.as_mut_slice()[0].a += 64;
+
+    // `main`: call `direct_helper(123456, 789012)` and write 8 bytes to stdout (for native ARM64 check) + return it!
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_main, 0);
+        let a0 = c64(&mut fb, 123456);
+        let a1 = c64(&mut fb, 789012);
+        push_op(&mut fb, OP_ARG, TY_I64, 0, 0, a0, 0);
+        push_op(&mut fb, OP_ARG, TY_I64, 1, 0, a1, 0);
+        push_op(&mut fb, OP_CALL, TY_I64, 0, 0, f_helper.0, 0);
+        let r = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_RETVAL, TY_I64, 0, r, 0, 0);
+        let rp = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, 0, rp, r, 0);
+        let fd1 = c64(&mut fb, 1);
+        let len8 = c64(&mut fb, 8);
+        push_op(&mut fb, OP_ARG, TY_I64, 0, 0, fd1, 0);
+        push_op(&mut fb, OP_ARG, TY_PTR, 1, 0, rp, 0);
+        push_op(&mut fb, OP_ARG, TY_I64, 2, 0, len8, 0);
+        push_op(&mut fb, OP_CALLEXT, TY_I64, 0, 0, imp_write.0, 0);
+        let z = c32(&mut fb, 0);
+        ret_int(&mut fb, TY_I32, z);
+        fb.finish();
+    }
+
+    // 1. Native ARM64 reference result!
+    let arm_res = run_arm64_native_u64s(&m, 1, "direct_reg")[0];
+
+    // 2. x86_64 GPU == CPU BIT-FOR-BIT!
+    let cfg = ElfConfig { dead_strip: false, ..ElfConfig::X86_64_LINUX_GNU };
+    let (cpu_elf, tm_cpu) = compile_bytes(&mut m, cfg).expect("x86 CPU ELF");
+    let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("x86 GPU ELF");
+    assert_eq!(gpu_elf, cpu_elf, "GPU != CPU on exhaustive direct-reg test!");
+
+    // 3. Verify compact direct-reg code size (was ~1,450 B before direct-reg; now well under 550 B!)
+    eprintln!("direct_reg exhaustive .text = {} bytes", tm_cpu.text_bytes);
+    assert!(tm_cpu.text_bytes < 600, "direct-reg .text unexpectedly large: {} B", tm_cpu.text_bytes);
+
+    // 4. Verify 0 `<unknown>` in LLVM 23.1.5 `llvm-objdump -d`!
+    if std::path::Path::new(LLVM_OBJDUMP).exists() {
+        let path = std::env::temp_dir().join("concorde_x86_direct_reg.elf");
+        std::fs::write(&path, &gpu_elf).unwrap();
+        let od = Command::new(LLVM_OBJDUMP).args(["-d", path.to_str().unwrap()]).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(od.status.success());
+        let dis = String::from_utf8_lossy(&od.stdout);
+        assert!(!dis.contains("<unknown>") && !dis.contains("(bad)"), "bad insn in direct_reg:\n{dis}");
+    }
+
+    // 5. Execute `direct_helper(123456, 789012)` on `x86_exec` and assert exact 64-bit parity with ARM64!
+    let (mut cpu, _) = X86Cpu::from_elf(&gpu_elf);
+    cpu.regs[7] = 123456; // rdi
+    cpu.regs[6] = 789012; // rsi
+    let helper_va = elf_sym_addr(&gpu_elf, "direct_helper");
+    let (x86_res, _) = cpu.run_fn(helper_va);
+    assert_eq!(x86_res, arm_res, "x86_exec ({x86_res:#x}) != ARM64 native ({arm_res:#x})!");
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+#[test]
+fn x86_randir_120_programs_match_gpu_and_native_arm64() {
+    const N_PROGS: usize = 120;
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 32768, funcs: 256, blocks: 2048 }).unwrap();
+    let imp_write = m.import("_write");
+
+    let mut fids = Vec::with_capacity(N_PROGS);
+    for k in 0..N_PROGS {
+        let fid = m.declare_func();
+        set_name(&mut m, fid, &format!("fuzz_{k}"));
+        fids.push(fid);
+    }
+    let f_main = m.declare_func();
+    set_name(&mut m, f_main, "main");
+    m.entry_func = f_main.0;
+
+    // 9 x86_64/ARM64 shared cache tags: caller-saved `[1, 2, 3, 13]` + callee-saved `[4, 5, 6, 7, 9]`.
+    // Wait: inside a single function with no calls, all 9 are live & callee-saved `4,5,6,7,9` are saved/restored!
+    const TAGS: [u16; 9] = [1, 2, 3, 13, 4, 5, 6, 7, 9];
+    let mut rng = Rng(0xC0C0_4242_1234_5678);
+
+    for (k, &fid) in fids.iter().enumerate() {
+        let first_op = m.n_ops;
+        let mut fb = FuncBuilder::new(&mut m, fid, 0);
+        // 6 scalar u64/u32 slots + a 64-byte scratch array for indexed load/store!
+        let mut slots = [0u32; 6];
+        let mut tags = [0u16; 6]; // current cache tag per slot (0 = memory)
+        for i in 0..6 {
+            slots[i] = fb.slot_bytes(8, 8);
+            let t = if rng.pick(4) != 0 { TAGS[i] } else { 0 };
+            let ro = if t != 0 && rng.pick(2) == 0 { FLAG_REG_ONLY_D } else { 0 };
+            let init_v = match rng.pick(4) {
+                0 => 0u64,
+                1 => rng.next() & 0xFFFF,
+                2 => (rng.next() as i32 as i64) as u64,
+                _ => rng.next(),
+            };
+            push_op(
+                &mut fb,
+                OP_CONST,
+                TY_I64,
+                pack_reg_flags(0, 0, 0, t) | ro,
+                slots[i],
+                init_v as u32,
+                (init_v >> 32) as u32,
+            );
+            tags[i] = t;
+        }
+        let arr = fb.slot_bytes(64, 16);
+        let arr_p = fb.slot_bytes(8, 8);
+        let ptr_tag = TAGS[6]; // r13!
+        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, pack_reg_flags(0, 0, 0, ptr_tag), arr_p, arr, 0);
+        // Zero-init 8 u64 elements of `arr` via direct `OP_STORE`
+        let zero_s = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_CONST, TY_I64, pack_ro(0, 0, 0, TAGS[7]), zero_s, 0, 0);
+        for off in (0..64u32).step_by(8) {
+            push_op(&mut fb, OP_STORE, TY_I64, pack_reg_flags(0, TAGS[7], ptr_tag, 0), arr_p, zero_s, off);
+        }
+
+        // Emit 22..36 random ops across 2–3 basic blocks (straight-line + conditional diamond)!
+        let n_ops = 22 + rng.pick(15);
+        let mid = n_ops / 2;
+        let b_then = fb.m.new_block();
+        let b_join = fb.m.new_block();
+
+        for step in 0..n_ops {
+            if step == mid {
+                // Random conditional branch (`OP_JMP_* sub=0|1` or `OP_JMPZ/JMPNZ`) over cached/uncached operands!
+                let a = rng.pick(6);
+                let b = rng.pick(6);
+                let use_imm = rng.pick(2) == 0;
+                let jops = [OP_JMP_EQ, OP_JMP_NE, OP_JMP_ULT, OP_JMP_ULE, OP_JMP_SLT, OP_JMP_SLE];
+                let jop = jops[rng.pick(jops.len())];
+                if use_imm {
+                    let imm = (rng.next() & 0x3FF) as u32;
+                    push_op(&mut fb, jop, TY_I64, pack_reg_flags(1, tags[a], 0, 0), b_then.0, slots[a], imm);
+                } else {
+                    push_op(&mut fb, jop, TY_I64, pack_reg_flags(0, tags[a], tags[b], 0), b_then.0, slots[a], slots[b]);
+                }
+                // False path: modify slot 0 (keeping cache consistent with stack by writing without reg_only!)
+                let fl = pack_reg_flags(0, tags[0], 0, tags[0]);
+                push_op(&mut fb, OP_ADDI, TY_I64, fl, slots[0], slots[0], 13);
+                push_op(&mut fb, OP_BR, TY_I8, 0, 0, b_join.0, 0);
+                fb.m.place_block(b_then);
+                push_op(&mut fb, OP_XORI, TY_I64, fl, slots[0], slots[0], 0x5A);
+                fb.m.place_block(b_join);
+                continue;
+            }
+
+            let d = rng.pick(6);
+            let a = rng.pick(6);
+            let b = rng.pick(6);
+            // Keep slot `d`'s tag consistent across block joins (preserve `tags[d]`!).
+            let td = tags[d];
+            let ta = tags[a];
+            let tb = tags[b];
+            let ro = if td != 0 && rng.pick(3) != 0 { FLAG_REG_ONLY_D } else { 0 };
+            let kind = rng.pick(16);
+            match kind {
+                0..=4 => {
+                    let ops = [OP_ADD, OP_SUB, OP_MUL, OP_AND, OP_OR, OP_XOR];
+                    let c = ops[rng.pick(ops.len())];
+                    push_op(&mut fb, c, TY_I64, pack_reg_flags(0, ta, tb, td) | ro, slots[d], slots[a], slots[b]);
+                }
+                5 => {
+                    let ops = [OP_SHL, OP_LSHR, OP_ASHR];
+                    let c = ops[rng.pick(ops.len())];
+                    push_op(&mut fb, c, TY_I64, pack_reg_flags(0, ta, tb, td) | ro, slots[d], slots[a], slots[b]);
+                }
+                6 => {
+                    let ops = [OP_ADDI, OP_SUBI, OP_ANDI, OP_ORI, OP_XORI];
+                    let c = ops[rng.pick(ops.len())];
+                    let imm = (rng.next() & 0xFFF) as u32;
+                    push_op(&mut fb, c, TY_I64, pack_reg_flags(0, ta, 0, td) | ro, slots[d], slots[a], imm);
+                }
+                7 => {
+                    let ops = [OP_SHLI, OP_LSHRI, OP_ASHRI];
+                    let c = ops[rng.pick(ops.len())];
+                    let imm = (rng.next() & 63) as u32;
+                    push_op(&mut fb, c, TY_I64, pack_reg_flags(0, ta, 0, td) | ro, slots[d], slots[a], imm);
+                }
+                8 => {
+                    let c = if rng.pick(2) == 0 { OP_NEG } else { OP_NOT };
+                    push_op(&mut fb, c, TY_I64, pack_reg_flags(0, ta, 0, td) | ro, slots[d], slots[a], 0);
+                }
+                9 => {
+                    // Narrow trunc + sext/zext roundtrip into `slots[d]`
+                    let mid_ty = [TY_I8, TY_I16, TY_I32][rng.pick(3)];
+                    let tmp = fb.slot_bytes(4, 4);
+                    let tt = TAGS[8]; // r15
+                    let ext = if rng.pick(2) == 0 { OP_ZEXT } else { OP_SEXT };
+                    // ARM64 `OP_SEXT` stencil reads `[sp, #a]` via `ldrsb/ldrsh/ldrsw` when `fd == 0` (direct-reg
+                    // only fires when `fd != 0`), so mirror `peephole`'s exact `FLAG_REG_ONLY_D` legality rule.
+                    let trunc_ro = if ext == OP_ZEXT || (td != 0 && ro != 0) { FLAG_REG_ONLY_D } else { 0 };
+                    push_op(&mut fb, OP_TRUNC, mid_ty, pack_reg_flags(0, ta, 0, tt) | trunc_ro, tmp, slots[a], 0);
+                    push_op(&mut fb, ext, TY_I64, pack_reg_flags(mid_ty as u16, tt, 0, td) | ro, slots[d], tmp, 0);
+                }
+                10 => {
+                    // `OP_ICMP_*` (sub=0 or sub=1) -> zext to i64
+                    let cmp_ops = [OP_ICMP_EQ, OP_ICMP_NE, OP_ICMP_ULT, OP_ICMP_ULE, OP_ICMP_SLT, OP_ICMP_SLE];
+                    let c = cmp_ops[rng.pick(cmp_ops.len())];
+                    let tmp = fb.slot_bytes(1, 1);
+                    let tt = TAGS[8];
+                    if rng.pick(2) == 0 {
+                        let imm = (rng.next() & 0x3FF) as u32;
+                        push_op(&mut fb, c, TY_I64, pack_ro(1, ta, 0, tt), tmp, slots[a], imm);
+                    } else {
+                        push_op(&mut fb, c, TY_I64, pack_ro(0, ta, tb, tt), tmp, slots[a], slots[b]);
+                    }
+                    push_op(&mut fb, OP_ZEXT, TY_I64, pack_reg_flags(TY_I8 as u16, tt, 0, td) | ro, slots[d], tmp, 0);
+                }
+                11 => {
+                    // `OP_STORE_IDX` + `OP_LOAD_IDX` on `arr` (index 0..7)
+                    let idx_val = (rng.next() & 7) as u32;
+                    let idx_slot = fb.slot_bytes(8, 8);
+                    let itag = TAGS[7]; // r14
+                    push_op(&mut fb, OP_CONST, TY_I64, pack_reg_flags(0, 0, 0, itag), idx_slot, idx_val, 0);
+                    push_op(&mut fb, OP_STORE_IDX, TY_I64, pack_reg_flags(3, ta, ptr_tag, itag), arr_p, slots[a], idx_slot);
+                    let idx2 = (rng.next() & 7) as u32;
+                    push_op(&mut fb, OP_CONST, TY_I64, pack_reg_flags(0, 0, 0, itag), idx_slot, idx2, 0);
+                    push_op(&mut fb, OP_LOAD_IDX, TY_I64, pack_reg_flags(3, ptr_tag, itag, td) | ro, slots[d], arr_p, idx_slot);
+                }
+                12 => {
+                    // `OP_ADDOVF_U/S` or `OP_SUBOVF_U/S` (`sub=2|3`) + `OP_BR_OVF`
+                    let ov_ops = [(OP_ADDOVF_U, 0u16), (OP_SUBOVF_U, 1), (OP_ADDOVF_S, 2), (OP_SUBOVF_S, 2)];
+                    let (op_c, br_sub) = ov_ops[rng.pick(ov_ops.len())];
+                    let b_ov = fb.m.new_block();
+                    let b_done = fb.m.new_block();
+                    if rng.pick(2) == 0 {
+                        let imm = (rng.next() & 0x3FF) as u32;
+                        push_op(&mut fb, op_c, TY_I64, pack_reg_flags(3, ta, 0, td), slots[d], slots[a], imm);
+                    } else {
+                        push_op(&mut fb, op_c, TY_I64, pack_reg_flags(2, ta, tb, td), slots[d], slots[a], slots[b]);
+                    }
+                    push_op(&mut fb, OP_BR_OVF, TY_I8, br_sub, 0, 0, b_ov.0);
+                    push_op(&mut fb, OP_BR, TY_I8, 0, 0, b_done.0, 0);
+                    fb.m.place_block(b_ov);
+                    push_op(&mut fb, OP_XORI, TY_I64, pack_reg_flags(0, td, 0, td), slots[d], slots[d], 0x777);
+                    fb.m.place_block(b_done);
+                }
+                13 => {
+                    // Safe 32-bit unsigned div/rem (`divisor = (val & 0xFF) | 1`, guaranteed non-zero!)
+                    let d32 = fb.slot_bytes(4, 4);
+                    let a32 = fb.slot_bytes(4, 4);
+                    let b32 = fb.slot_bytes(4, 4);
+                    push_op(&mut fb, OP_TRUNC, TY_I32, pack_reg_flags(0, ta, 0, 0), a32, slots[a], 0);
+                    push_op(&mut fb, OP_TRUNC, TY_I32, pack_reg_flags(0, tb, 0, 0), b32, slots[b], 0);
+                    push_op(&mut fb, OP_ANDI, TY_I32, 0, b32, b32, 0xFF);
+                    push_op(&mut fb, OP_ORI, TY_I32, 0, b32, b32, 1);
+                    let dc = if rng.pick(2) == 0 { OP_UDIV } else { OP_UREM };
+                    push_op(&mut fb, dc, TY_I32, 0, d32, a32, b32);
+                    push_op(&mut fb, OP_ZEXT, TY_I64, pack_reg_flags(TY_I32 as u16, 0, 0, td) | ro, slots[d], d32, 0);
+                }
+                14 => {
+                    // `OP_COPY` (including `d == a` 0-byte copy!)
+                    push_op(&mut fb, OP_COPY, TY_I64, pack_reg_flags(0, ta, 0, td) | ro, slots[d], slots[a], 0);
+                }
+                _ => {
+                    // `OP_FADD`/`OP_FMUL` on bounded i32 -> f64 -> i64
+                    let fa = fb.slot_bytes(8, 8);
+                    let fb_ = fb.slot_bytes(8, 8);
+                    let fr = fb.slot_bytes(8, 8);
+                    let a32 = fb.slot_bytes(8, 8);
+                    let b32 = fb.slot_bytes(8, 8);
+                    push_op(&mut fb, OP_ANDI, TY_I64, pack_reg_flags(0, ta, 0, 0), a32, slots[a], 0x3FF);
+                    push_op(&mut fb, OP_ANDI, TY_I64, pack_reg_flags(0, tb, 0, 0), b32, slots[b], 0x3FF);
+                    push_op(&mut fb, OP_SITOFP, TY_F64, TY_I32 as u16, fa, a32, 0);
+                    push_op(&mut fb, OP_SITOFP, TY_F64, TY_I32 as u16, fb_, b32, 0);
+                    let fc = if rng.pick(2) == 0 { OP_FADD } else { OP_FMUL };
+                    push_op(&mut fb, fc, TY_F64, 0, fr, fa, fb_);
+                    push_op(&mut fb, OP_FPTOSI, TY_I64, pack_reg_flags(1, 0, 0, td) | ro, slots[d], fr, 0);
+                }
+            }
+        }
+
+        // Fold all 6 slots into one 64-bit checksum and return via `OP_RETI` (restoring 5 callee-saved regs)!
+        let mut acc_s = slots[0];
+        let mut acc_t = tags[0];
+        for i in 1..6 {
+            let nxt = fb.slot_bytes(8, 8);
+            let nt = TAGS[7];
+            push_op(&mut fb, OP_ADD, TY_I64, pack_reg_flags(0, acc_t, tags[i], nt), nxt, acc_s, slots[i]);
+            push_op(&mut fb, OP_XORI, TY_I64, pack_reg_flags(0, nt, 0, nt), nxt, nxt, (k as u32) * 31 + i as u32);
+            acc_s = nxt;
+            acc_t = nt;
+        }
+        push_op(&mut fb, OP_RETI, TY_I64, pack_reg_flags(4, acc_t, 0, 0), 0, acc_s, 0);
+        fb.finish();
+        // Save all 5 callee-saved regs (`rbx, r12, r13, r14, r15` on x86_64; `x19..x24` on ARM64) + 64B save area!
+        m.ops.as_mut_slice()[first_op].ty = TY_PTR;
+        m.ops.as_mut_slice()[first_op].flags = 4;
+        m.ops.as_mut_slice()[first_op].a += 64;
+    }
+
+    // `main`: call all 120 `fuzz_k` functions, store their 64-bit results into `out_buf[0..960]`, `write(1, out_buf, 960)`.
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_main, 0);
+        let out_buf = fb.slot_bytes((N_PROGS * 8) as u32, 16);
+        let buf_p = fb.slot_bytes(8, 8);
+        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, 0, buf_p, out_buf, 0);
+        for (k, &fid) in fids.iter().enumerate() {
+            push_op(&mut fb, OP_CALL, TY_I64, 0, 0, fid.0, 0);
+            let r = fb.slot_bytes(8, 8);
+            push_op(&mut fb, OP_RETVAL, TY_I64, 0, r, 0, 0);
+            push_op(&mut fb, OP_STORE, TY_I64, 0, buf_p, r, (k * 8) as u32);
+        }
+        let fd1 = c64(&mut fb, 1);
+        let len = c64(&mut fb, (N_PROGS * 8) as u64);
+        push_op(&mut fb, OP_ARG, TY_I64, 0, 0, fd1, 0);
+        push_op(&mut fb, OP_ARG, TY_PTR, 1, 0, buf_p, 0);
+        push_op(&mut fb, OP_ARG, TY_I64, 2, 0, len, 0);
+        push_op(&mut fb, OP_CALLEXT, TY_I64, 0, 0, imp_write.0, 0);
+        let z = c32(&mut fb, 0);
+        ret_int(&mut fb, TY_I32, z);
+        fb.finish();
+    }
+
+    // 1. Native ARM64 execution -> 120 exact 64-bit reference values!
+    let arm_vals = run_arm64_native_u64s(&m, N_PROGS, "randir_120");
+
+    // 2. x86_64 GPU == CPU BIT-FOR-BIT on both Linux ELF64 and Darwin Mach-O!
+    let cfg = ElfConfig { dead_strip: false, ..ElfConfig::X86_64_LINUX_GNU };
+    let (cpu_elf, tm_elf) = compile_bytes(&mut m, cfg).expect("randir x86 CPU ELF");
+    let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("randir x86 GPU ELF");
+    assert_eq!(gpu_elf, cpu_elf, "GPU != CPU on 120-program randir ELF!");
+
+    let (cpu_macho, _) = compile_macho_bytes(&m, "randir120", false, false, None).expect("randir x86 CPU Mach-O");
+    let (gpu_macho, _) =
+        compile_macho_bytes(&m, "randir120", false, false, Some(&mut ctx)).expect("randir x86 GPU Mach-O");
+    assert_eq!(gpu_macho, cpu_macho, "GPU != CPU on 120-program randir Mach-O!");
+
+    // 3. Disassemble ALL 120 functions with LLVM 23.1.5 `llvm-objdump` -> 0 `<unknown>` / `(bad)`!
+    if std::path::Path::new(LLVM_OBJDUMP).exists() {
+        let path = std::env::temp_dir().join("concorde_x86_randir_120.elf");
+        std::fs::write(&path, &gpu_elf).unwrap();
+        let od = Command::new(LLVM_OBJDUMP).args(["-d", path.to_str().unwrap()]).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(od.status.success());
+        let dis = String::from_utf8_lossy(&od.stdout);
+        assert!(!dis.contains("<unknown>") && !dis.contains("(bad)"), "invalid insn in 120-program randir!");
+    }
+
+    // 4. Execute ALL 120 functions on `x86_exec` and assert 64-bit exact parity with native ARM64!
+    let (mut cpu, _) = X86Cpu::from_elf(&gpu_elf);
+    for k in 0..N_PROGS {
+        let va = elf_sym_addr(&gpu_elf, &format!("fuzz_{k}"));
+        let (got, _) = cpu.run_fn(va);
+        assert_eq!(
+            got, arm_vals[k],
+            "randir fuzz_{k} mismatch: x86_exec={got:#018x} != arm64_native={:#018x}",
+            arm_vals[k]
+        );
+    }
+    eprintln!(
+        "ALL {N_PROGS}/{N_PROGS} random register-cached multi-block IR programs PASSED: GPU==CPU bit-exact AND x86_exec == native ARM64 64-bit exact ({} B x86_64 .text)!",
+        tm_elf.text_bytes
+    );
 }

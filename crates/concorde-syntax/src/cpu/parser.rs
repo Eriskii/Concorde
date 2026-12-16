@@ -14,8 +14,16 @@ use super::{CpuAst, CpuBodies, CpuOptions, CpuPositions, CpuStats, CpuTrees, Cpu
 use crate::bodies::Select;
 use crate::parse::ParseError;
 use crate::program::Program;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// Whether `CONCORDE_CPU_MARKS` diagnostic timing is enabled (cached once per process).
+#[inline]
+pub(super) fn cpu_marks_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CONCORDE_CPU_MARKS").is_some())
+}
 
 /// Body passes over fewer tokens than this run on the calling thread: waking the pool and its barriers cost more.
 const INLINE_BODY_TOKENS: usize = 16384;
@@ -99,7 +107,10 @@ impl<'p> CpuParser<'p> {
     /// device-boot window, say) and parse afterwards; see [`prefault`](super::prefault).
     pub fn prefault(&self, pool: &Pool, est_tokens: usize, est_files: usize, opts: &CpuOptions) -> Result<(), String> {
         let cuts = opts.resolve(est_tokens, est_files);
-        super::pages::prefault(pool, &super::reserve::plan(est_tokens, est_files, cuts, pool.threads()))
+        super::pages::prefault(
+            pool,
+            &super::reserve::plan(est_tokens, est_files, cuts, pool.threads(), opts.need_rec, opts.need_bodies),
+        )
     }
 
     /// Classifies, matches delimiters and header-parses `toks` on all threads of `pool`: every file, with bodies and
@@ -322,7 +333,9 @@ impl<'p> CpuParser<'p> {
                 Pass::new(false, cuts, opts.body_stack_words, threads, descs.clone(), descs.len(), unit_cap, keep)?;
             phases::plan_seeds(&pass, &sizes);
             run.mark("setup");
-            run.busy.lock().unwrap().clear();
+            if run.opts.profile || cpu_marks_enabled() {
+                run.busy.lock().unwrap().clear();
+            }
             let shared: &Run = run;
             if threads > 1 {
                 pool.broadcast(&|id| body_job(shared, &pass, id, pool.abort_flag()))?;
@@ -383,7 +396,8 @@ impl<'p> CpuParser<'p> {
                     Some(fin) if threads == pool.threads() => fin,
                     _ => Final::new(run.n, threads)?,
                 };
-                fin.table.set(Table::new(leaves)?).ok();
+                let table = if run.opts.need_bodies { Table::new(leaves)? } else { Table::empty()? };
+                fin.table.set(table).ok();
                 run.mark("setup");
                 if threads > 1 {
                     pool.broadcast(&|id| arena_job(&run, &fin, None, id, pool.abort_flag()))?;
@@ -394,25 +408,32 @@ impl<'p> CpuParser<'p> {
                 fin
             }
         };
-        let t_finish = Instant::now();
+        let marks_on = cpu_marks_enabled();
+        let t_finish = if marks_on { Some(Instant::now()) } else { None };
         let Final { s, arena, table, .. } = fin;
         let (leaves, bodies) = table.into_inner().expect("body table").into_parts();
         let ast = arena.into_inner().expect("arena");
         let marks = run.marks.into_inner().unwrap();
         let mut ph = PhaseTimes::default();
-        for w in marks.windows(2) {
-            let us = (w[1].1 - w[0].1).as_secs_f64() * 1e6;
-            match w[1].0 {
-                "setup" => ph.setup += us,
-                "classify" => ph.classify += us,
-                "parse" => ph.parse += us,
-                "fixup" => ph.fixup += us,
-                "scan sums" | "scan" => ph.scan += us,
-                "relocate" => ph.relocate += us,
-                _ => ph.bodies += us,
+        if marks_on {
+            for w in marks.windows(2) {
+                let us = (w[1].1 - w[0].1).as_secs_f64() * 1e6;
+                match w[1].0 {
+                    "setup" => ph.setup += us,
+                    "classify" => ph.classify += us,
+                    "parse" => ph.parse += us,
+                    "fixup" => ph.fixup += us,
+                    "scan sums" | "scan" => ph.scan += us,
+                    "relocate" => ph.relocate += us,
+                    _ => ph.bodies += us,
+                }
             }
         }
-        let busy = std::mem::take(&mut *run.busy.lock().unwrap());
+        let busy = if run.opts.profile || marks_on {
+            std::mem::take(&mut *run.busy.lock().unwrap())
+        } else {
+            Vec::new()
+        };
         let stats = CpuStats {
             threads: pool.threads(),
             units: units.len(),
@@ -427,7 +448,7 @@ impl<'p> CpuParser<'p> {
             pc_counts: run.pc_counts.into_inner().unwrap(),
         };
         // Diagnostic: `CONCORDE_CPU_MARKS=1` prints the time between the marks of every job of the call.
-        if std::env::var_os("CONCORDE_CPU_MARKS").is_some() {
+        if marks_on {
             let detail: Vec<String> =
                 marks.windows(2).map(|w| format!("{} {:.0}", w[1].0, (w[1].1 - w[0].1).as_secs_f64() * 1e6)).collect();
             eprintln!(
@@ -443,7 +464,9 @@ impl<'p> CpuParser<'p> {
         let n = run.n;
         let Run { recs, counts, .. } = run;
         let mut stats = stats;
-        stats.phase_us.finish = t_finish.elapsed().as_secs_f64() * 1e6;
+        if let Some(tf) = t_finish {
+            stats.phase_us.finish = tf.elapsed().as_secs_f64() * 1e6;
+        }
         Ok(Parts { ast, bodies, s, n, pool: recs, counts, leaves, errors, units, stats })
     }
 }

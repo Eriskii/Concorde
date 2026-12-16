@@ -27,12 +27,7 @@ pub struct ClosureInfo {
 impl<'w> Chk<'w> {
     /// Kinds demanded by `Fn*` obligations whose self type is a closure: the most restrictive wins (`Fn` over `FnOnce`).
     fn expected_kinds(&mut self) {
-        if self.closures.is_empty() {
-            return;
-        }
-        let by_def: Vec<(u32, u32)> =
-            self.closures.iter().filter_map(|(d, _)| Some((*d, *self.closure_g.get(d)?))).collect();
-        if by_def.is_empty() {
+        if self.closure_g.is_empty() {
             return;
         }
         let [afn, afn_mut, afn_once] = self.lang.async_fns;
@@ -49,7 +44,7 @@ impl<'w> Chk<'w> {
                 continue;
             }
             let def = self.ent(s)[1];
-            if let Some(&(_, g)) = by_def.iter().find(|x| x.0 == def) {
+            if let Some(&g) = self.closure_g.get(&def) {
                 if !self.expected_kind_applies(g) {
                     continue;
                 }

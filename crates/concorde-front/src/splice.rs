@@ -67,9 +67,11 @@ struct Cx<'a> {
     /// Per old node, whether its subtree must be walked (`dirty`); a clean one is emitted as one run.
     dirty: &'a [AtomicU8],
     rows: Vec<Row>,
-    /// Nodes emitted so far (the next local node number), and the local number of each row.
+    /// Nodes emitted so far (the next local node number).
     n: u32,
-    locals: Vec<u32>,
+    /// Whether the currently open ancestor chain is inside an `impl` header (generics/trait/self type, before
+    /// `ITEM_LIST`), tracked on the recursion stack instead of storing per-row local offsets (`types.rs`).
+    in_impl_hdr: bool,
     /// `(old, local)` of the wanted nodes emitted.
     decls: Vec<(u32, u32)>,
     dead: usize,
@@ -88,30 +90,27 @@ type Queue = BinaryHeap<Reverse<(u32, u32)>>;
 
 impl Cx<'_> {
     /// Appends a row; returns its index and its local node number.
+    #[inline]
     fn push(&mut self, row: Row) -> (usize, u32) {
         let (ri, local) = (self.rows.len(), self.n);
         self.n += row[8];
-        self.locals.push(local);
         self.rows.push(row);
         (ri, local)
     }
 
     /// Whether old node `i`'s subtree must be walked (else it is emitted as one run, `run`).
+    #[inline]
     fn is_dirty(&self, i: u32) -> bool {
         self.dirty[i as usize].load(Ordering::Relaxed) != 0
     }
 
     /// Emits the clean subtree of old node `i` under `parent` as one run, its nodes flagged `flags`.
+    #[inline]
     fn run(&mut self, i: u32, parent: u32, flags: u32) {
         let a = &self.ex.arena;
         let iu = i as usize;
         let len = a.size[iu];
         self.push([a.head[iu], parent, len, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, flags, len]);
-    }
-
-    /// The row of local node `local` (a node the walk emitted on its own: every parent is one).
-    pub(super) fn row_at(&self, local: u32) -> usize {
-        self.locals.partition_point(|&l| l < local)
     }
 
     /// Emits the children of `old_parent` under `new_parent`: the written ones in place, then what expansions made, in
@@ -169,7 +168,7 @@ impl Cx<'_> {
                 }
                 return;
             }
-            if !self.in_impl_header(parent) {
+            if !self.in_impl_header() {
                 base = roots.next();
             }
         }
@@ -181,6 +180,13 @@ impl Cx<'_> {
             head |= concorde_syntax::ast::F_INLINE << 16;
         }
         let (ri, new) = self.push([head, parent, 0, a.tok_lo[i], a.tok_hi[i], payload, old, 0, 1]);
+        let prev_impl_hdr = self.in_impl_hdr;
+        let rk = (head & 0xFFFF) as u16;
+        if rk == k::IMPL {
+            self.in_impl_hdr = true;
+        } else if (k::MOD..=k::MACRO2).contains(&rk) || rk == k::ITEM_LIST || (k::FN_BODY..=94).contains(&rk) {
+            self.in_impl_hdr = false;
+        }
         if let Some(b) = base {
             self.item(b, new, queue);
         }
@@ -220,6 +226,7 @@ impl Cx<'_> {
             }
         }
         self.rows[ri][2] = self.n - new;
+        self.in_impl_hdr = prev_impl_hdr;
         // Derives: the impls follow the item, as siblings (statements made by custom derives on an item among
         // statements follow it there: `body.rs`).
         if exp != NONE && ex.expansions[exp as usize].macro_id == NONE && self.stmt_exp(old).is_none() {
@@ -249,10 +256,10 @@ fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
     let i = root as usize;
     let a = &ex.arena;
     let est = (a.size[i] as usize / 16).clamp(16, 4096);
-    let (rows, locals, decls, leaves) = (Vec::with_capacity(est), Vec::with_capacity(est), vec![], vec![]);
-    let (n, dead, items, bodies, glob_err) = (0, 0, 0, 0, NONE);
+    let (rows, decls, leaves) = (Vec::with_capacity(est), vec![], vec![]);
+    let (n, in_impl_hdr, dead, items, bodies, glob_err) = (0, false, 0, 0, 0, NONE);
     let mut cx =
-        Cx { ex, exp_at, rank, want, dirty, rows, n, locals, decls, dead, items, bodies, leaves, globs, glob_err };
+        Cx { ex, exp_at, rank, want, dirty, rows, n, in_impl_hdr, decls, dead, items, bodies, leaves, globs, glob_err };
     cx.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0, 1]);
     // A crate root's own expansion (the test harness, `Expander::expand_test_harness`): its items after the root's.
     let exp = exp_at[i];

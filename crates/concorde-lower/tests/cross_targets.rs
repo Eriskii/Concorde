@@ -43,6 +43,10 @@ struct Lowered {
 }
 
 fn lower_source(target: TargetSpec, src_code: &str, tag: &str) -> Lowered {
+    lower_source_inner(target, src_code, tag, false)
+}
+
+fn lower_source_inner(target: TargetSpec, src_code: &str, tag: &str, user_only_roots: bool) -> Lowered {
     let (library, strip) = sysroot_library();
     let dir = std::env::temp_dir().join(format!("concorde-lower-cross-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -84,7 +88,11 @@ fn lower_source(target: TargetSpec, src_code: &str, tag: &str) -> Lowered {
                 && p.sworld.kind(p.sworld.parent(d)) != dk::FOREIGN_MOD
         })
         .collect();
-    let roots: Vec<u32> = all_defs.iter().copied().filter(|&d| p.sworld.gen_total[d as usize] == 0).collect();
+    let roots: Vec<u32> = all_defs
+        .iter()
+        .copied()
+        .filter(|&d| p.sworld.gen_total[d as usize] == 0 && (!user_only_roots || p.facts.krate.get(d as usize) == Some(&user_krate)))
+        .collect();
 
     let batch = prep::prepare_batch(&mut world.ex, &refs, &dump, &mut bsrc, &p.facts, &p.sworld, &all_defs, threads)
         .expect("prepare_batch");
@@ -511,4 +519,273 @@ fn darwin_host_preserves_macho_prefix_and_stack_only_variadics() {
     assert_eq!(gpr_regs, vec![0], "Darwin variadics only pass fixed args in GPRs");
     assert!(fp_regs.is_empty(), "Darwin variadics must not pass variadic floats in v0..v7");
     assert_eq!(stk_offs, vec![0, 8, 16], "Darwin variadics pass all variadic args on 8-byte stack slots");
+}
+
+const WAVE42_FAST_PATHS_SRC: &str = r#"
+use core::mem::ManuallyDrop;
+use core::pin::Pin;
+use core::ptr::{self, NonNull};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_zero_call_fast_paths(x: u32, y: u64, ptr_slice: &[u8]) -> u64 {
+    let a = u32::from_be(u32::from_le(x.to_le()).swap_bytes().to_be());
+    let b = u64::from_le_bytes(y.to_le_bytes()).to_le();
+    let mut val = b.wrapping_add(a as u64);
+    let mut p = Pin::new(&mut val);
+    let r = *p.as_ref().get_ref();
+    *p.as_mut().get_mut() = r.wrapping_add(1);
+    let md = ManuallyDrop::new(val);
+    let nn = NonNull::from_ref(&*md);
+    let raw = nn.as_ptr();
+    let back = unsafe { *raw };
+    let mut sum = back;
+    let mut it = ptr_slice.iter();
+    while let Some(&byte) = it.next() {
+        sum = sum.wrapping_add(byte as u64);
+    }
+    let _ = ManuallyDrop::into_inner(md);
+    sum
+}
+
+fn main() {
+    // 1. Endianness & byte-swap across all integer & float widths.
+    assert_eq!(0x12u8.to_le(), 0x12);
+    assert_eq!(u8::from_le(0x34), 0x34);
+    assert_eq!(0x12u8.swap_bytes(), 0x12);
+    assert_eq!(0x1234u16.to_le(), 0x1234);
+    assert_eq!(u16::from_le(0x1234), 0x1234);
+    assert_eq!(0x1234u16.swap_bytes(), 0x3412);
+    assert_eq!(0x1234u16.to_be(), 0x3412);
+    assert_eq!(u16::from_be(0x3412), 0x1234);
+    assert_eq!(0x1234_5678u32.swap_bytes(), 0x7856_3412);
+    assert_eq!(0x0102_0304_0506_0708u64.swap_bytes(), 0x0807_0605_0403_0201);
+    assert_eq!(
+        0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.swap_bytes(),
+        0x100f_0e0d_0c0b_0a09_0807_0605_0403_0201u128
+    );
+    assert_eq!(u32::from_le_bytes(0x1122_3344u32.to_le_bytes()), 0x1122_3344);
+    assert_eq!(u32::from_be_bytes(0x1122_3344u32.to_be_bytes()), 0x1122_3344);
+    assert_eq!(0x1122_3344u32.to_be_bytes(), [0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(0x1122_3344u32.to_le_bytes(), [0x44, 0x33, 0x22, 0x11]);
+    assert_eq!(f32::from_le_bytes(3.5f32.to_le_bytes()), 3.5f32);
+    assert_eq!(f64::from_le_bytes((-42.25f64).to_le_bytes()), -42.25f64);
+
+    // 2. Pin (thin &mut, Box<T>, and fat &mut dyn Display), ManuallyDrop, NonNull, core::ptr.
+    let mut v = 7u64;
+    let mut p = Pin::new(&mut v);
+    assert_eq!(*p.as_ref().get_ref(), 7);
+    *p.as_mut().get_mut() = 99;
+    assert_eq!(*Pin::into_inner(p), 99);
+
+    let mut boxed: Pin<Box<u64>> = Box::pin(123u64);
+    assert_eq!(*boxed.as_ref().get_ref(), 123);
+    *boxed.as_mut().get_mut() = 456;
+    assert_eq!(*boxed, 456);
+
+    let mut disp_val = 77u32;
+    let disp_ref: &mut dyn core::fmt::Display = &mut disp_val;
+    let mut fat_pin = unsafe { Pin::new_unchecked(disp_ref) };
+    assert_eq!(format!("{}", fat_pin.as_ref().get_ref()), "77");
+    assert_eq!(format!("{}", unsafe { fat_pin.as_mut().get_unchecked_mut() }), "77");
+
+    let mut md = ManuallyDrop::new(String::from("hello"));
+    md.push_str("!");
+    assert_eq!(&*md, "hello!");
+    assert_eq!(ManuallyDrop::into_inner(md), "hello!");
+
+    let arr = [10u32, 20, 30, 40];
+    let p0 = ptr::from_ref(&arr[0]);
+    let p2 = unsafe { p0.add(2) };
+    assert_eq!(unsafe { *p2 }, 30);
+    assert_eq!(unsafe { *p2.sub(1) }, 20);
+    assert_eq!(unsafe { *(p0.byte_add(12) as *const u32) }, 40);
+    let nn = unsafe { NonNull::new_unchecked(p0 as *mut u32) };
+    assert_eq!(unsafe { *nn.add(3).as_ptr() }, 40);
+    assert_eq!(ptr::without_provenance::<u8>(0).addr(), 0);
+    assert!(ptr::without_provenance_mut::<u8>(0).is_null());
+
+    // 3. slice::Iter & slice::IterMut: empty, forward, backward, interleaved, and ZST!
+    let empty: &[u32] = &[];
+    let mut eit = empty.iter();
+    assert_eq!(eit.next(), None);
+    assert_eq!(eit.next_back(), None);
+    assert_eq!(eit.next(), None);
+
+    let mut nums = [1u32, 2, 3, 4, 5];
+    for x in nums.iter_mut() {
+        *x *= 10;
+    }
+    let mut it = nums.iter();
+    assert_eq!(it.next(), Some(&10));
+    assert_eq!(it.next_back(), Some(&50));
+    assert_eq!(it.next(), Some(&20));
+    assert_eq!(it.next_back(), Some(&40));
+    assert_eq!(it.next(), Some(&30));
+    assert_eq!(it.next(), None);
+    assert_eq!(it.next_back(), None);
+
+    let mut zsts = [(); 7];
+    assert_eq!(zsts.iter().count(), 7);
+    assert_eq!(zsts.iter().rev().count(), 7);
+    assert_eq!(zsts.iter_mut().count(), 7);
+
+    // 4. Vec::push growth, 16B pairs, ZST, needs_drop, Vec::extend_from_slice, String::push_str & push!
+    let mut vb: Vec<u8> = Vec::new();
+    for i in 0..500u32 {
+        vb.push((i & 0xFF) as u8);
+    }
+    assert_eq!(vb.len(), 500);
+    assert!(vb.capacity() >= 500);
+    assert_eq!(vb[0], 0);
+    assert_eq!(vb[255], 255);
+    assert_eq!(vb[499], (499 & 0xFF) as u8);
+
+    let mut vp: Vec<(u64, u64)> = Vec::with_capacity(2);
+    for i in 0..25u64 {
+        vp.push((i, i * 10));
+    }
+    assert_eq!(vp.len(), 25);
+    assert_eq!(vp[24], (24, 240));
+
+    let mut vz: Vec<()> = Vec::new();
+    for _ in 0..1000 {
+        vz.push(());
+    }
+    assert_eq!(vz.len(), 1000);
+    assert_eq!(vz.capacity(), usize::MAX);
+
+    let mut vs: Vec<String> = Vec::new();
+    for i in 0..12 {
+        vs.push(format!("s{i}"));
+    }
+    assert_eq!(vs.len(), 12);
+    assert_eq!(vs[11], "s11");
+
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(&[]);
+    assert_eq!(buf.capacity(), 0);
+    buf.extend_from_slice(b"hello");
+    buf.extend_from_slice(b" ");
+    buf.extend_from_slice(b"world");
+    for _ in 0..40 {
+        buf.extend_from_slice(b"!");
+    }
+    assert_eq!(&buf[..11], b"hello world");
+    assert_eq!(buf.len(), 51);
+
+    let mut s = String::new();
+    s.push_str("");
+    assert_eq!(s.capacity(), 0);
+    s.push_str("abc");
+    s.push('!');
+    s.push('é');
+    s.push('🚀');
+    for _ in 0..40 {
+        s.push('x');
+    }
+    s.push_str("_end");
+    assert!(s.starts_with("abc!é🚀"));
+    assert!(s.ends_with("_end"));
+    assert_eq!(s.len(), 3 + 1 + 2 + 4 + 40 + 4);
+
+    let r = probe_zero_call_fast_paths(0x0102_0304, 10, &[1, 2, 3, 4]);
+    assert_eq!(r, 10 + 0x0403_0201 + 1 + 10);
+}
+"#;
+
+#[test]
+fn wave42_fast_paths_growth_zst_and_wrappers_execute_exact() {
+    let res = lower_source_inner(TargetSpec::HOST, WAVE42_FAST_PATHS_SRC, "w42_fast_paths", true);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+
+    // Verify `probe_zero_call_fast_paths` emits ZERO `OP_CALL` ops (all endian, Pin, ManuallyDrop, NonNull,
+    // and `slice::Iter::next` ops lowered inline without function calls).
+    let probe_ops = func_ops(&res.m, "_probe_zero_call_fast_paths");
+    let call_cnt = probe_ops.iter().filter(|o| o.code == OP_CALL || o.code == OP_CALLIND).count();
+    assert_eq!(call_cnt, 0, "probe_zero_call_fast_paths should have 0 OP_CALL/OP_CALLIND, found {call_cnt}");
+
+    // Compile & execute on host ARM64 to prove 100% runtime exactness (growth, ZST, UTF-8, Pin<Box>, fat Pin).
+    let bin = std::env::temp_dir().join(format!("concorde-w42-fast-paths-{}", std::process::id()));
+    let bin_s = bin.to_string_lossy().to_string();
+    concorde_codegen::cpu::CpuBackend::new().dead_strip(true).compile(&res.m, &bin_s).expect("compile w42 fast paths binary");
+    let out = std::process::Command::new(&bin).output().expect("run w42 fast paths binary");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        out.status.success(),
+        "w42 fast paths binary failed ({:?}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+const X86_EXT_INTRINSICS_SRC: &str = r#"
+use core::arch::x86_64::*;
+
+#[target_feature(enable = "sse3,ssse3,sse4.1,sse4.2,avx2,aes,sha,pclmulqdq,vpclmulqdq,f16c,adx")]
+unsafe fn exercise_all(a: __m128i, b: __m128i, p: *const __m128i, f1: __m128, f2: __m128) -> u64 {
+    let cl = _mm_clmulepi64_si128(a, b, 0x11);
+    let cl256 = _mm256_clmulepi64_epi128(_mm256_set1_epi64x(5), _mm256_set1_epi64x(7), 0x00);
+    let ph = _mm_cvtps_ph::<0>(f1);
+    let mut sum = 0u64;
+    let c1 = _addcarry_u64(0, 123, 456, &mut sum);
+    let mut diff = 0u64;
+    let c2 = _subborrow_u64(c1, sum, 100, &mut diff);
+    let ldu = _mm_lddqu_si128(p);
+    let pm = _mm_maddubs_epi16(a, b);
+    let hr = _mm_mulhrs_epi16(a, b);
+    let sg = _mm_sign_epi8(a, b);
+    let s2m1 = _mm_sha256msg1_epu32(a, b);
+    let s2m2 = _mm_sha256msg2_epu32(s2m1, b);
+    let s2r = _mm_sha256rnds2_epu32(a, b, s2m2);
+    let s1m1 = _mm_sha1msg1_epu32(a, b);
+    let s1m2 = _mm_sha1msg2_epu32(s1m1, b);
+    let s1n = _mm_sha1nexte_epu32(a, s1m2);
+    let s1r = _mm_sha1rnds4_epu32(a, s1n, 1);
+    let ae1 = _mm_aesenc_si128(a, b);
+    let ae2 = _mm_aesenclast_si128(ae1, b);
+    let ad1 = _mm_aesdec_si128(ae2, b);
+    let ad2 = _mm_aesdeclast_si128(ad1, b);
+    let imc = _mm_aesimc_si128(ad2);
+    let kg = _mm_aeskeygenassist_si128(imc, 0x01);
+    let cmp = _mm_cmpeq_ps(f1, f2);
+    let flr = _mm_floor_ps(f1);
+    let ins = _mm_insert_ps(cmp, flr, 0x12);
+    let dp = _mm_dp_ps(ins, f2, 0xFF);
+    let crc = _mm_crc32_u64(diff, c2 as u64);
+    let avx = _mm256_shuffle_epi8(_mm256_set1_epi8(3), _mm256_set1_epi8(1));
+    let acc = _mm_xor_si128(
+        _mm_xor_si128(_mm_xor_si128(cl, ldu), _mm_xor_si128(pm, hr)),
+        _mm_xor_si128(_mm_xor_si128(sg, s2r), _mm_xor_si128(_mm_xor_si128(s1r, kg), ph)),
+    );
+    let lo = _mm_cvtsi128_si64(acc) as u64;
+    let fbits = _mm_cvtss_f32(dp).to_bits() as u64;
+    let a0 = _mm256_extract_epi64(_mm256_xor_si256(avx, cl256), 0) as u64;
+    lo ^ fbits ^ crc ^ a0
+}
+
+fn main() {
+    let buf = [1u64, 2u64];
+    unsafe {
+        let a = _mm_set_epi64x(1, 2);
+        let b = _mm_set_epi64x(3, 4);
+        let f1 = _mm_set1_ps(1.5);
+        let f2 = _mm_set1_ps(2.5);
+        let r = exercise_all(a, b, buf.as_ptr() as *const __m128i, f1, f2);
+        std::hint::black_box(r);
+    }
+}
+"#;
+
+#[test]
+fn x86_64_extended_crypto_ssse3_sse4_avx2_zero_stubs() {
+    let res = lower_source_inner(TargetSpec::X86_64_UNKNOWN_LINUX_GNU, X86_EXT_INTRINSICS_SRC, "x86_ext", true);
+    assert_zero_reachable_stubs(TargetSpec::X86_64_UNKNOWN_LINUX_GNU, &res.st);
+    for op in res.m.ops() {
+        assert!(
+            !matches!(op.code, OP_INSN | OP_VLD | OP_VST | OP_ZLD | OP_ZST),
+            "x86_64 extended intrinsics emitted ARM64 op {}",
+            op.code
+        );
+    }
 }

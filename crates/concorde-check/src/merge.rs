@@ -271,10 +271,11 @@ impl<'a> Export<'a> {
         let mut keys = std::mem::take(&mut self.memo.keys);
         rewrite_ordered_with_base(tb, &mut keys, base_n, &mut |t| self.ty(t));
         self.memo.keys = keys;
+        let c0 = self.d.closures.len();
         self.d.closures.extend(tb.closures.iter().map(|c| c.def));
         for i in s0..self.memo.seen.len() {
             let c = self.memo.seen[i];
-            if !self.d.closures.contains(&c) {
+            if !self.d.closures[c0..].contains(&c) && !self.d.closures[..c0].contains(&c) {
                 self.d.closures.push(c);
             }
         }

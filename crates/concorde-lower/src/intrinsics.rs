@@ -103,7 +103,7 @@ impl Fx<'_, '_, '_> {
         self.call_def(e[1], fargs, cv, ret)
     }
 
-    fn store_pair(&mut self, rtl: &crate::ty::TL, ty0: u8, v0: concorde_codegen::ir::Slot, ty1: u8, v1: concorde_codegen::ir::Slot) -> R<Pl> {
+    pub(crate) fn store_pair(&mut self, rtl: &crate::ty::TL, ty0: u8, v0: concorde_codegen::ir::Slot, ty1: u8, v1: concorde_codegen::ir::Slot) -> R<Pl> {
         let out = self.obj(rtl.size, rtl.align);
         let (o0, o1) = (self.field_off(rtl, 0, 0)?, self.field_off(rtl, 0, 1)?);
         self.st(out.at(o0), ty0, v0);

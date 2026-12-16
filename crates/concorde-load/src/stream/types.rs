@@ -12,11 +12,9 @@ pub struct Child {
     pub kind: PendKind,
     pub module: u32,
     pub includer: u32,
-    /// Module path of a module file (for the declarations inside it).
-    pub mpath: Vec<String>,
     pub path: PathBuf,
-    /// The `relative` marker of the candidate that exists (see `modpath`).
-    pub rel: Option<String>,
+    /// Prebuilt directory/module-path state (constructed outside `Graph`'s mutex for `Root` / `Module` files).
+    pub st: Option<Arc<FileState>>,
     pub size: u32,
     /// Set instead of the above when no candidate exists: the message.
     pub missing: Option<String>,

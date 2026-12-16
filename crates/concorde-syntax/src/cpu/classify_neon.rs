@@ -73,17 +73,14 @@ pub fn classify_range(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
             let doc = vbslq_u8(vtstq_u8(f, v(TokenFlags::DOC_INNER)), v(c::DOC_INNER), v(c::DOC_OUTER));
             cls = vbslq_u8(vceqq_u8(k, v(TokenKind::DocComment as u8)), doc, cls);
             vst1q_u8(out.as_mut_ptr().add(i - lo), cls);
-            // Gluing: fix up joint puncts and the puncts after them.
+            // Gluing: fix up joint puncts and the puncts after them (4-bit nibble mask per lane, zero stack spill).
             let joint = vandq_u8(is_punct, vtstq_u8(f, v(joint_flag)));
             let cand = vorrq_u8(joint, vandq_u8(is_punct, vextq_u8::<15>(prev_vec, joint)));
-            if vmaxvq_u8(cand) != 0 {
-                let mut lanes = [0u8; 16];
-                vst1q_u8(lanes.as_mut_ptr(), cand);
-                for (l, &m) in lanes.iter().enumerate() {
-                    if m != 0 {
-                        out[i - lo + l] = classify_punct(t, i + l, n);
-                    }
-                }
+            let mut bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(cand))));
+            while bits != 0 {
+                let l = (bits.trailing_zeros() >> 2) as usize;
+                bits &= !(0xFu64 << (l * 4));
+                out[i - lo + l] = classify_punct(t, i + l, n);
             }
             prev_vec = joint;
             i += 16;

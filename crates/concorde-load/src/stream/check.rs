@@ -86,14 +86,24 @@ pub fn stat_child(
         if let Ok(m) = std::fs::metadata(path)
             && m.is_file()
         {
+            let st = match kind {
+                PendKind::Module => Some(std::sync::Arc::new(crate::output::FileState {
+                    dir: crate::modpath::DirCtx::of_file(path, rel.clone()),
+                    path: mpath.to_vec(),
+                })),
+                PendKind::Root => Some(std::sync::Arc::new(crate::output::FileState {
+                    dir: crate::modpath::DirCtx::crate_root(path),
+                    path: Vec::new(),
+                })),
+                _ => None,
+            };
             return Child {
                 crate_id,
                 kind,
                 module,
                 includer,
-                mpath: mpath.to_vec(),
                 path: path.clone(),
-                rel: rel.clone(),
+                st,
                 size: u32::try_from(m.len()).unwrap_or(u32::MAX),
                 missing: None,
             };
@@ -105,9 +115,8 @@ pub fn stat_child(
         kind,
         module,
         includer,
-        mpath: Vec::new(),
         path: cands[0].0.clone(),
-        rel: None,
+        st: None,
         size: 0,
         missing: Some(format!("{} not found", list.join(" or "))),
     }

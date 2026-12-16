@@ -397,13 +397,15 @@ impl Chk<'_> {
         if self.kind(t) != tk::CLOSURE {
             return false;
         }
-        let a = self.list(self.ent(t)[2]);
-        let Some(&sig) = a.get(a.len().wrapping_sub(2)) else { return false };
+        let a = self.list_ref(self.ent(t)[2]);
+        let Some(&sig) = a.get(a.len().wrapping_sub(2)) else {
+            return false;
+        };
         let sig = self.shallow(sig);
         if self.kind(sig) != tk::FN_PTR {
             return false;
         }
-        let out = *self.list(self.ent(sig)[1]).last().unwrap_or(&0);
+        let out = *self.list_ref(self.ent(sig)[1]).last().unwrap_or(&0);
         let out = self.shallow(out);
         self.s.tcx.coro_of(out).is_some_and(|c| c.cl == concorde_ty::consts::coro::CL_BODY)
     }
@@ -437,8 +439,8 @@ impl Chk<'_> {
             let e = self.ent(callee_ty);
             let (inner, ov) = match e[0] {
                 tk::REF | tk::REF_MUT => (e[1], false),
-                tk::ADT if e[1] == self.lang.boxed => match self.list(e[2]).first() {
-                    Some(&x) => (x, false),
+                tk::ADT if e[1] == self.lang.boxed => match self.list_ref(e[2]).first().copied() {
+                    Some(x) => (x, false),
                     None => break,
                 },
                 tk::ADT if !self.own_fn_impl(bi, callee_ty) => match self.deref_step(bi, callee_ty) {
@@ -468,19 +470,21 @@ impl Chk<'_> {
         let mut bound_formals = true;
         // The `Fn*` traits first, then `AsyncFn*` (a call through `F: AsyncFn(A) -> R` returns its future).
         let [afn, afn_mut, afn_once] = self.lang.async_fns;
+        let [m_fn, m_fn_mut, m_fn_once, m_afn, m_afn_mut, m_afn_once] = self.lang.fn_call_methods;
         let (ref_fut, once_fut, fn_out) =
             (self.lang.call_ref_future, self.lang.call_once_future, self.lang.fn_once_output);
         let mut order = [
-            (self.lang.fn_, "function::Fn::call", fn_out),
-            (self.lang.fn_mut, "function::FnMut::call_mut", fn_out),
-            (self.lang.fn_once, "function::FnOnce::call_once", fn_out),
-            (afn, "async_function::AsyncFn::async_call", ref_fut),
-            (afn_mut, "async_function::AsyncFnMut::async_call_mut", ref_fut),
-            (afn_once, "async_function::AsyncFnOnce::async_call_once", once_fut),
+            (self.lang.fn_, "function::Fn::call", m_fn, fn_out),
+            (self.lang.fn_mut, "function::FnMut::call_mut", m_fn_mut, fn_out),
+            (self.lang.fn_once, "function::FnOnce::call_once", m_fn_once, fn_out),
+            (afn, "async_function::AsyncFn::async_call", m_afn, ref_fut),
+            (afn_mut, "async_function::AsyncFnMut::async_call_mut", m_afn_mut, ref_fut),
+            (afn_once, "async_function::AsyncFnOnce::async_call_once", m_afn_once, once_fut),
         ];
         // An `async` closure prefers `AsyncFn*` (rustc's `try_overloaded_call_traits`): its `Fn*` calls return the
         // by-move future.
-        if self.is_async_closure(callee_ty) {
+        let is_async_cl = self.is_async_closure(callee_ty);
+        if is_async_cl {
             order.rotate_left(3);
         }
         let sync = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once];
@@ -490,17 +494,17 @@ impl Chk<'_> {
             // may hold): `(&mut self.f)(cx)` with `F: FnMut(&mut Context<'_>) -> Poll<T>` took `AsyncFnMut` through
             // its blanket impl, whose `CallRefFuture` does not normalize.
             sync_may = false;
-            for (tr, name, out_item) in order {
+            for (tr, name, call_def, out_item) in order {
                 if tr == NONE || out_item == NONE {
                     continue;
                 }
                 let is_sync = sync.contains(&tr);
-                if !is_sync && sync_may && !self.is_async_closure(callee_ty) {
+                if !is_sync && sync_may && !is_async_cl {
                     continue;
                 }
                 let st = self.solve_trait(bi, tr, &[callee_ty, tup], true);
                 if st == Status::Ok {
-                    chosen = Some((name, out_item));
+                    chosen = Some((name, call_def, out_item));
                     break;
                 }
                 sync_may |= is_sync && st == Status::Ambig;
@@ -517,9 +521,9 @@ impl Chk<'_> {
         if chosen.is_none() && !sync_may {
             let ce = self.ent(callee_ty);
             if ce[0] == tk::FN_PTR {
-                let l = self.list(ce[1]);
-                let (ins, out) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
-                self.call_args(bi, p.node, args, &ins, out, l[0]);
+                let (mut l_stack, mut l_heap) = ([0u32; 10], Vec::new());
+                let l = copy_list(self.list_ref(ce[1]), &mut l_stack, &mut l_heap);
+                self.call_args(bi, p.node, args, &l[1..l.len() - 1], l[l.len() - 1], l[0]);
                 if let Some(last) = steps.iter().rposition(|&ov| ov) {
                     let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
                     for &ov in &steps[..=last] {
@@ -529,9 +533,10 @@ impl Chk<'_> {
                 return Fire::Done;
             }
             if ce[0] == tk::FN_DEF {
-                let fargs = self.list(ce[2]);
+                let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
+                let fargs = copy_list(self.list_ref(ce[2]), &mut fargs_stack, &mut fargs_heap);
                 let ctor = matches!(self.w.kind(ce[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, ce[1], &fargs) } else { self.inst_sig(bi, ce[1], &fargs) };
+                let sig = if ctor { self.ctor_sig(bi, ce[1], fargs) } else { self.inst_sig(bi, ce[1], fargs) };
                 if let Some((ins, out)) = sig {
                     let hdr = if ctor { 0 } else { self.sig_hdr(ce[1]) };
                     let hdr = if !ctor && self.is_variadic(ce[1]) {
@@ -550,7 +555,7 @@ impl Chk<'_> {
                 }
             }
         }
-        let Some((name, out_item)) = chosen else {
+        let Some((name, call_def, out_item)) = chosen else {
             if self.phase >= 1 {
                 self.stats.mismatches += 1;
                 self.type_err(bi, ek::CALL, p.node, callee_ty, 0);
@@ -569,8 +574,7 @@ impl Chk<'_> {
         self.push_proj(bi, alias, out);
         let t = self.ty[p.node as usize];
         self.unify(t, out);
-        let tr_name = format!("core::ops::{name}");
-        let d = self.f.lookup(&tr_name);
+        let d = if call_def != 0 { call_def } else { self.f.lookup(&format!("core::ops::{name}")) };
         if d != NONE {
             self.callee.insert(p.node, Callee { def: d, args: vec![callee_ty, tup] });
         }

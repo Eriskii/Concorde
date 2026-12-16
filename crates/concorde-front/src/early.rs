@@ -407,7 +407,7 @@ fn gather_into(
     aux: RawSlice<u32>,
 ) {
     let t = &ex.toks;
-    const BLOCK: usize = 64;
+    const BLOCK: usize = 32;
     ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
         for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
             let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
@@ -648,7 +648,7 @@ fn assemble(
     let roots_out = RawSlice::new(first_roots.as_mut_ptr(), src.len());
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
-    const BLOCK: usize = 64;
+    const BLOCK: usize = 32;
     ex.pool.for_each_claimed(src.len().div_ceil(BLOCK), 2, |b| {
         for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
             let (w, p) = src[i];

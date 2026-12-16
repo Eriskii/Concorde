@@ -90,6 +90,16 @@ fn has_candidate_memo(tcx: &Tcx, t: u32, memo: &mut [u8]) -> bool {
     }
     // Mark in-progress as false to guard against any unexpected cycle.
     memo[t as usize] = 1;
+    if matches!(kd, tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT) {
+        let hit = if a == 0 || a as usize >= memo.len() {
+            false
+        } else {
+            let ma = memo[a as usize];
+            if ma != 0 { ma == 2 } else { has_candidate_memo(tcx, a, memo) }
+        };
+        memo[t as usize] = if hit { 2 } else { 1 };
+        return hit;
+    }
     let hit = ty_kids_have_candidate(tcx, kd, a, b, |c| {
         if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate_memo(tcx, c, memo) }
     });
@@ -961,7 +971,7 @@ pub(super) fn anon_consts(
             })
             .collect()
     }
-    let ((tref_recs, self_recs), mut cands) = if threads > 1 && defs_slice.len() >= 131_072 {
+    let ((tref_recs, self_recs), mut cands) = if threads > 1 && defs_slice.len() >= 32_768 {
         let parts = threads.min(8);
         let per = defs_slice.len().div_ceil(parts);
         let kinds_ref = &kinds;

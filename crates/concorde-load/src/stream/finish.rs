@@ -93,7 +93,7 @@ pub fn merge_symbols(sh: &Shared, id: usize) {
             for i in 0..m {
                 let v = pay[i];
                 let k = v.wrapping_sub(LOCAL_TAG + FIRST_DYNAMIC);
-                if (k as usize) < map_len && v != NONE && crate::payload::class_of(&sh.ptable, heads[i]) == 1 {
+                if (k as usize) < map_len && crate::payload::class_of(&sh.ptable, heads[i]) == 1 {
                     pay[i] = map[k as usize];
                 }
             }
@@ -106,13 +106,17 @@ pub fn merge_symbols(sh: &Shared, id: usize) {
 pub(super) fn tables(
     ld: &mut Loaded,
     g: Graph,
-    mut results: Vec<FileResult>,
     lexw: &[Owned<LexWorker>],
-    _load_w: &[Owned<LoadWorker>],
+    load_w: &mut [Owned<LoadWorker>],
     new_symbols: usize,
 ) -> Result<Vec<(f64, f64)>, StreamError> {
-    results.sort_unstable_by_key(|r| r.idx);
     let n_files = g.files.len();
+    let mut results: Vec<FileResult> = Vec::with_capacity(n_files);
+    for lw in load_w {
+        // SAFETY: the job is over, nothing runs on the workers.
+        results.extend(unsafe { lw.get() }.results.drain(..));
+    }
+    results.sort_unstable_by_key(|r| r.idx);
     if results.len() != n_files || results.iter().enumerate().any(|(i, r)| r.idx as usize != i) {
         return Err(StreamError::Fail(format!("internal: {} of {} files were placed", results.len(), n_files)));
     }

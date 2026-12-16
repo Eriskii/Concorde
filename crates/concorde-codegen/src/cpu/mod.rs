@@ -30,6 +30,7 @@ use tables::Tables;
 /// instead of failing the whole build at emit time.
 pub struct StencilCheck {
     t: Tables,
+    x86: Option<&'static crate::x86::table::X86Tables>,
 }
 
 impl Default for StencilCheck {
@@ -40,19 +41,30 @@ impl Default for StencilCheck {
 
 impl StencilCheck {
     pub fn new() -> Self {
-        StencilCheck { t: Tables::new() }
+        StencilCheck { t: Tables::new(), x86: None }
+    }
+
+    /// Construct a `StencilCheck` for either `x86_64` (`is_x86 == true`) or `aarch64` (`is_x86 == false`).
+    pub fn for_arch(is_x86: bool) -> Self {
+        StencilCheck { t: Tables::new(), x86: is_x86.then(|| crate::x86::table::X86Tables::global()) }
     }
 
     /// Instruction words the back end emits for `op` (upper bound including register-cache mirror when active; 0 for
     /// an op without a stencil).
     #[inline]
     pub fn op_words(&self, op: &crate::ir::Op) -> u32 {
+        if let Some(xt) = self.x86 {
+            return crate::x86::emit::measure_op(xt, op).div_ceil(4);
+        }
         self.t.op_words(op)
             + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)
     }
 
-    /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one).
+    /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one on ARM64).
     pub fn first_missing(&self, ops: &[crate::ir::Op]) -> Option<usize> {
+        if let Some(xt) = self.x86 {
+            return ops.iter().position(|op| xt.stencil_id(op) == crate::x86::table::X86_NO_STENCIL);
+        }
         ops.iter().position(|op| {
             !matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY) && self.t.stencil_id(op) == tables::NO_STENCIL
         })

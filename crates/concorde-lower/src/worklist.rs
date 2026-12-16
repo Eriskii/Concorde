@@ -581,7 +581,8 @@ fn lower_serial(
     st: &mut Stats,
     t0: Instant,
 ) -> R<Vec<(FuncId, u32, u32)>> {
-    let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::new() };
+    let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
+    let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::for_arch(is_x86) };
     dr.run(cx, m, opts, st)?;
     let t_a = t0.elapsed().as_secs_f64() * 1e3;
     st.reach_funcs = cx.queue.len();

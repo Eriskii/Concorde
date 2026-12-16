@@ -485,6 +485,7 @@ pub(crate) fn measured(
     m: &concorde_codegen::ir::ModuleBuf,
     prior: concorde_codegen::ir::Measured,
     own: concorde_codegen::ir::Measured,
+    is_x86: bool,
 ) -> concorde_codegen::ir::Measured {
     use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, REF_DATA, REF_TLV};
     use concorde_codegen::opcodes::*;
@@ -496,7 +497,7 @@ pub(crate) fn measured(
         ffo.iter().enumerate().filter(|&(_, &o)| o >= lo && o < hi).map(|(f, &o)| (o, f as u32)).collect();
     between.sort_unstable();
     between.dedup_by_key(|x| x.0);
-    let stencils = concorde_codegen::cpu::StencilCheck::new();
+    let stencils = concorde_codegen::cpu::StencilCheck::for_arch(is_x86);
     let mut funcs = prior.funcs;
     let mut refs = prior.refs;
     let piece = refs.len() as u32;
@@ -601,7 +602,8 @@ pub(crate) fn finish(
     z.append(&mut st.tls_zeroed);
     st.tls_zeroed = z;
     if let (Some(pm), Some(own)) = (taken.measured.take(), m.measured.take()) {
-        m.measured = Some(Box::new(measured(m, *pm, *own)));
+        let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
+        m.measured = Some(Box::new(measured(m, *pm, *own, is_x86)));
     }
 }
 

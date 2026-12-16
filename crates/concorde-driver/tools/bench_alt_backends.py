@@ -64,6 +64,15 @@ MODE_LABELS = {
     "cranelift_build_std": "rustc + Cranelift (-Zbuild-std, no prebuilt std)",
     "concorde": "Concorde (default -O0, no prebuilt std)",
     "concorde_fast": "Concorde --fast (no prebuilt std)",
+    "concorde_arm_linux": "Concorde (ARM: aarch64-unknown-linux-gnu)",
+    "concorde_x86_linux": "Concorde (x86: x86_64-unknown-linux-gnu)",
+    "concorde_x86_darwin": "Concorde (x86: x86_64-apple-darwin)",
+}
+
+CONCORDE_CROSS_TARGETS = {
+    "concorde_arm_linux": "aarch64-unknown-linux-gnu",
+    "concorde_x86_linux": "x86_64-unknown-linux-gnu",
+    "concorde_x86_darwin": "x86_64-apple-darwin",
 }
 
 DEFAULT_MODES_MACOS = [
@@ -622,7 +631,8 @@ def bench_one(
     build_runs: int,
     exec_runs: int,
 ) -> dict:
-    is_concorde = mode in ("concorde", "concorde_fast")
+    is_concorde = mode in ("concorde", "concorde_fast") or mode in CONCORDE_CROSS_TARGETS
+    cross_target = CONCORDE_CROSS_TARGETS.get(mode)
     if is_concorde:
         check_tripwire(f"before {workload}/{mode}")
 
@@ -634,7 +644,7 @@ def bench_one(
     _, bin_name = WORKLOAD_META[workload]
     build_times: list[float] = []
     bin_size = 0
-    exec_ms = 0.0
+    exec_ms: float | None = 0.0
     stdout = ""
     retries = 0
 
@@ -649,6 +659,8 @@ def bench_one(
                 out_bin = tdir / bin_name
                 if is_concorde:
                     cmd = [str(concorde), "build", str(ROOT / "examples" / "hello_m3.rs"), "-o", str(out_bin)]
+                    if cross_target:
+                        cmd.extend(["--target", cross_target])
                     if mode == "concorde_fast":
                         cmd.append("--fast")
                 else:
@@ -678,8 +690,12 @@ def bench_one(
                     env["RUSTC"] = str(concorde)
                     if rflags:
                         env["RUSTFLAGS"] = " ".join(rflags)
-                    cmd = ["cargo", "build", "--offline"]
-                    bin_path = tdir / "debug" / bin_name
+                    if cross_target:
+                        cmd = ["cargo", "build", "--offline", "--target", cross_target]
+                        bin_path = tdir / cross_target / "debug" / bin_name
+                    else:
+                        cmd = ["cargo", "build", "--offline"]
+                        bin_path = tdir / "debug" / bin_name
                 elif mode in ("rustc_build_std", "cranelift_build_std"):
                     env["RUSTC_BOOTSTRAP"] = "1"
                     if rflags:
@@ -714,7 +730,11 @@ def bench_one(
             build_times.append(dt)
             if i == build_runs - 1:
                 bin_size = bin_path.stat().st_size
-                exec_ms, stdout, retries = run_binary(bin_path, exec_runs)
+                if cross_target:
+                    exec_ms = None
+                    stdout = f"CROSS:{cross_target}"
+                else:
+                    exec_ms, stdout, retries = run_binary(bin_path, exec_runs)
         finally:
             shutil.rmtree(tdir, ignore_errors=True)
 
@@ -796,6 +816,12 @@ def main() -> int:
                     any_fail = True
                     msg = res["error"].replace("\n", " ")[:140]
                     print(f"| {label} | ERROR | — | — | `{msg}` |", flush=True)
+                    continue
+                if res["exec_ms"] is None:
+                    print(
+                        f"| {label} | **{res['build_ms']:.1f}** | — (cross) | {fmt_size(res['size_bytes'])} | OK (cross) |",
+                        flush=True,
+                    )
                     continue
                 if ref_out is None:
                     ref_out = res["stdout"]

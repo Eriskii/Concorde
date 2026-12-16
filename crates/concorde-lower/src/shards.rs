@@ -360,7 +360,8 @@ impl<'a> Shard<'a> {
         cx.deferred = Some(vec![]);
         cx.refs = Some(Box::default());
         let qi = if j.index == 0 { 0 } else { cx.queue.len() };
-        let dr = Drain { qi, statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::new() };
+        let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
+        let dr = Drain { qi, statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::for_arch(is_x86) };
         Ok(Shard {
             index: j.index,
             cx,

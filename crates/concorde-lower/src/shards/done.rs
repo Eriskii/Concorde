@@ -216,8 +216,9 @@ pub(super) fn merged(
             crate::refs::replay(n_funcs, start, base_statics, &lowered, &logs, |d| init_of.get(&d).copied());
         (reached, statics, init_of, lowered)
     };
+    let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
     let (merged, (reached, statics, init_of, lowered)) =
-        merge::merge(m, Some(ctx), base, &apps, &order, ro, opts.import_check, replay)?;
+        merge::merge_for_arch(m, Some(ctx), is_x86, base, &apps, &order, ro, opts.import_check, replay)?;
     let (shifts, slot_mf, merged_statics): (Vec<Shift>, Vec<u32>, FxMap<u32, u32>) =
         (merged.shifts, merged.slot_mf, merged.statics);
     let mut ext_calls = merged.ext_calls;

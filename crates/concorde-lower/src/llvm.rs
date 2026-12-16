@@ -775,7 +775,7 @@ impl Fx<'_, '_, '_> {
                 }
                 return Ok(Some(self.load_v(out, &rtl)));
             }
-            // SSE/SSE2 float min/max (`ss`/`sd` updates lane 0 only; `ps`/`pd` updates all lanes).
+            // SSE/SSE2/AVX float min/max (`ss`/`sd` updates lane 0 only; `ps`/`pd` updates all lanes).
             "llvm.x86.sse.max.ss"
             | "llvm.x86.sse.min.ss"
             | "llvm.x86.sse.max.ps"
@@ -783,7 +783,11 @@ impl Fx<'_, '_, '_> {
             | "llvm.x86.sse2.max.sd"
             | "llvm.x86.sse2.min.sd"
             | "llvm.x86.sse2.max.pd"
-            | "llvm.x86.sse2.min.pd" => {
+            | "llvm.x86.sse2.min.pd"
+            | "llvm.x86.avx.max.ps.256"
+            | "llvm.x86.avx.min.ps.256"
+            | "llvm.x86.avx.max.pd.256"
+            | "llvm.x86.avx.min.pd.256" => {
                 let (av, at) = self.expr_t(argn[0])?;
                 let (bv, bt) = self.expr_t(argn[1])?;
                 let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
@@ -791,9 +795,10 @@ impl Fx<'_, '_, '_> {
                 let out = self.obj(rtl.size, rtl.align);
                 self.copy(out, ap, rtl.size);
                 let is_max = link.contains(".max.");
-                let is_f64 = link.ends_with("sd") || link.ends_with("pd");
-                let is_scalar = link.ends_with("ss") || link.ends_with("sd");
-                let (fty, esz, n) = if is_f64 { (TY_F64, 8u32, if is_scalar { 1 } else { 2 }) } else { (TY_F32, 4u32, if is_scalar { 1 } else { 4 }) };
+                let is_f64 = link.contains(".sd") || link.contains(".pd");
+                let is_scalar = link.ends_with(".ss") || link.ends_with(".sd");
+                let (fty, esz) = if is_f64 { (TY_F64, 8u32) } else { (TY_F32, 4u32) };
+                let n = if is_scalar { 1 } else { rtl.size / esz };
                 let cmp_op = if is_max { OP_FCMP_GT } else { OP_FCMP_LT };
                 for i in 0..n {
                     let (x, y) = (self.ld(ap.at(i * esz), fty), self.ld(bp.at(i * esz), fty));
@@ -855,7 +860,7 @@ impl Fx<'_, '_, '_> {
                 let ity = rtl.sc.unwrap_or(if link.ends_with("64") { TY_I64 } else { TY_I32 });
                 let x = self.ld(ap, fty);
                 let d = self.tmp(ity);
-                self.b.op(OP_FPTOSI, ity, fty as u16, d, x, 0);
+                self.b.op(OP_FPTOSI, ity, u16::from(fty == TY_F64), d, x, 0);
                 return Ok(Some(V::Sc(d, ity)));
             }
             "llvm.x86.sse2.cvtsd2ss" => {
@@ -874,32 +879,39 @@ impl Fx<'_, '_, '_> {
             "llvm.x86.sse2.cvtps2dq"
             | "llvm.x86.sse2.cvttps2dq"
             | "llvm.x86.sse2.cvtpd2dq"
-            | "llvm.x86.sse2.cvttpd2dq" => {
+            | "llvm.x86.sse2.cvttpd2dq"
+            | "llvm.x86.avx.cvt.ps2dq.256"
+            | "llvm.x86.avx.cvtt.ps2dq.256"
+            | "llvm.x86.avx.cvt.pd2dq.256"
+            | "llvm.x86.avx.cvtt.pd2dq.256" => {
                 let (av, at) = self.expr_t(argn[0])?;
                 let (atl, rtl) = (self.tl(at)?, self.tl(ret)?);
                 let ap = self.v_place(av, &atl);
                 let out = self.obj(rtl.size, rtl.align);
                 self.zero(out, rtl.size);
-                let (fty, esz, n) = if link.contains("pd2dq") { (TY_F64, 8u32, 2u32) } else { (TY_F32, 4u32, 4u32) };
+                let (fty, esz) = if link.contains("pd2dq") { (TY_F64, 8u32) } else { (TY_F32, 4u32) };
+                let n = atl.size / esz;
                 for i in 0..n {
                     let x = self.ld(ap.at(i * esz), fty);
                     let d = self.tmp(TY_I32);
-                    self.b.op(OP_FPTOSI, TY_I32, fty as u16, d, x, 0);
+                    self.b.op(OP_FPTOSI, TY_I32, u16::from(fty == TY_F64), d, x, 0);
                     self.st(out.at(i * 4), TY_I32, d);
                 }
                 return Ok(Some(self.load_v(out, &rtl)));
             }
-            // SSE `rcp`/`rsqrt` (`1.0 / x`, `1.0 / sqrt(x)`).
+            // SSE/AVX `rcp`/`rsqrt` (`1.0 / x`, `1.0 / sqrt(x)`).
             "llvm.x86.sse.rcp.ss"
             | "llvm.x86.sse.rcp.ps"
             | "llvm.x86.sse.rsqrt.ss"
-            | "llvm.x86.sse.rsqrt.ps" => {
+            | "llvm.x86.sse.rsqrt.ps"
+            | "llvm.x86.avx.rcp.ps.256"
+            | "llvm.x86.avx.rsqrt.ps.256" => {
                 let (av, at) = self.expr_t(argn[0])?;
                 let (atl, rtl) = (self.tl(at)?, self.tl(ret)?);
                 let ap = self.v_place(av, &atl);
                 let out = self.obj(rtl.size, rtl.align);
                 self.copy(out, ap, rtl.size);
-                let n = if link.ends_with(".ss") { 1u32 } else { 4u32 };
+                let n = if link.ends_with(".ss") { 1u32 } else { rtl.size / 4 };
                 let is_rsqrt = link.contains("rsqrt");
                 let one = self.konst(TY_F32, 1.0f32.to_bits() as u64);
                 let sqrt_imp = is_rsqrt.then(|| self.import_c("sqrtf"));

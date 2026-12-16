@@ -171,7 +171,23 @@ pub fn merge<T: Send>(
     import_check: Option<crate::worklist::ImportCheck>,
     beside: impl FnOnce(&[Shift], usize) -> T + Send,
 ) -> Result<(Merged, T), String> {
-    merge_inner(out, ctx, crate::gpu_merge::enabled(), base, shards, order, ro, import_check, beside)
+    merge_inner(out, ctx, crate::gpu_merge::enabled(), false, base, shards, order, ro, import_check, beside)
+}
+
+/// Like [`merge`], selecting the target architecture's stencil table (`is_x86`) for CPU op measurement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_for_arch<T: Send>(
+    out: &mut ModuleBuf,
+    ctx: Option<&concorde_gpu::MetalContext>,
+    is_x86: bool,
+    base: Base,
+    shards: &[Appendix],
+    order: &Order<'_>,
+    ro: Vec<crate::merge_data::Spots>,
+    import_check: Option<crate::worklist::ImportCheck>,
+    beside: impl FnOnce(&[Shift], usize) -> T + Send,
+) -> Result<(Merged, T), String> {
+    merge_inner(out, ctx, crate::gpu_merge::enabled(), is_x86, base, shards, order, ro, import_check, beside)
 }
 
 /// Like [`merge`], unconditionally using the bounded Metal GPU merge kernel on `ctx` (for tests and parity checks).
@@ -186,7 +202,7 @@ pub fn merge_gpu<T: Send>(
     import_check: Option<crate::worklist::ImportCheck>,
     beside: impl FnOnce(&[Shift], usize) -> T + Send,
 ) -> Result<(Merged, T), String> {
-    merge_inner(out, Some(ctx), true, base, shards, order, ro, import_check, beside)
+    merge_inner(out, Some(ctx), true, false, base, shards, order, ro, import_check, beside)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,6 +210,7 @@ fn merge_inner<T: Send>(
     out: &mut ModuleBuf,
     ctx: Option<&concorde_gpu::MetalContext>,
     use_gpu: bool,
+    is_x86: bool,
     base: Base,
     shards: &[Appendix],
     order: &Order<'_>,
@@ -348,7 +365,7 @@ fn merge_inner<T: Send>(
                     }
                 }
                 let (misses, ext_calls, measured) =
-                    cpu_copy_and_point(out, &base, shards, &place, &seq, &shifts, &imports, o, n_placed, || Some(&laid[..]), || {});
+                    cpu_copy_and_point(out, is_x86, &base, shards, &place, &seq, &shifts, &imports, o, n_placed, || Some(&laid[..]), || {});
                 Ok((statics, misses, ext_calls, Some(measured)))
             })();
             (res, aside.join())
@@ -372,7 +389,7 @@ fn merge_inner<T: Send>(
             let aside = sc.spawn(move || beside(shifts_ref, n_funcs));
             let mut statics: Result<FxMap<u32, u32>, String> = Ok(FxMap::default());
             let (misses, ext_calls, measured) = cpu_copy_raw(
-                (out_ops, out_ffo, out_bfo), lo, o, n_placed, &base, shards, &place, &seq, shifts_ref, &imports,
+                (out_ops, out_ffo, out_bfo), is_x86, lo, o, n_placed, &base, shards, &place, &seq, shifts_ref, &imports,
                 || {
                     let _s = concorde_cpu::trace::span("merge: wait for the data layout");
                     maps.wait().as_deref()
@@ -410,6 +427,7 @@ fn merge_inner<T: Send>(
 #[allow(clippy::too_many_arguments)]
 fn cpu_copy_and_point<'a>(
     out: &mut ModuleBuf,
+    is_x86: bool,
     base: &Base,
     shards: &[Appendix],
     place: &[Vec<Place>],
@@ -426,12 +444,13 @@ fn cpu_copy_and_point<'a>(
         out.func_first_op.as_mut_slice().as_mut_ptr(),
         out.block_first_op.as_mut_slice().as_mut_ptr(),
     );
-    cpu_copy_raw(ptrs, out.n_ops as u32, hi_op, n_placed, base, shards, place, seq, shifts, imports, get_laid, on_wait)
+    cpu_copy_raw(ptrs, is_x86, out.n_ops as u32, hi_op, n_placed, base, shards, place, seq, shifts, imports, get_laid, on_wait)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn cpu_copy_raw<'a>(
     (ops, funcs, blocks): (*mut Op, *mut u32, *mut u32),
+    is_x86: bool,
     lo: u32,
     hi_op: u32,
     n_placed: u32,
@@ -445,7 +464,7 @@ fn cpu_copy_raw<'a>(
     on_wait: impl FnOnce(),
 ) -> (usize, Vec<u32>, Measured) {
     let mut measured = Measured { lo, hi: hi_op, funcs: Vec::with_capacity(n_placed as usize), refs: vec![] };
-    let stencils = StencilCheck::new();
+    let stencils = StencilCheck::for_arch(is_x86);
     let cols = Cols { ops, funcs, blocks, measured: measured.funcs.as_mut_ptr() };
     let srcs: Vec<(Src, &[u32])> = shards
         .iter()

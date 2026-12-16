@@ -6,7 +6,13 @@ use super::*;
 use crate::cfg::CfgCx;
 
 fn strip_invis(ex: &Expander, mut lo: usize, mut hi: usize) -> (usize, usize) {
-    while hi > lo + 1 && ex.toks.flags[lo] & F_INVIS != 0 && ex.toks.flags[hi - 1] & F_INVIS != 0 {
+    while hi > lo + 1
+        && ex.toks.kind[lo] == kind::OPEN_PAREN
+        && ex.toks.flags[lo] & F_INVIS != 0
+        && ex.toks.kind[hi - 1] == kind::CLOSE_PAREN
+        && ex.toks.flags[hi - 1] & F_INVIS != 0
+        && group_end(&ex.toks.view(), lo, hi) == hi - 1
+    {
         lo += 1;
         hi -= 1;
     }

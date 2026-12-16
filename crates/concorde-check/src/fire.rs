@@ -108,11 +108,15 @@ impl Chk<'_> {
                 if t == UNSET || t == 0 { Err(Status::Err) } else { Ok(t) }
             }
             // The selected impl's parameters are not determined yet (`<&mut Drain<?T, ?F> as FnOnce<(usize,)>>::Output`
-            // through `impl FnOnce<(usize,)> for &mut Drain<T, F> where F: FnMut(T) -> U`): undecided while the
-            // arguments hold variables, as rule 67's obligations (the projection was dropped as a mismatch).
+            // through `impl FnOnce<(usize,)> for &mut Drain<T, F> where F: FnMut(T) -> U`), or a child
+            // normalization/obligation stalled on an open inference variable (e.g. `fallible_iterator::test::flatten`'s
+            // `<Flatten<Convert<Map<..., Ok<?T, ()>>>> as FallibleIterator>::Item` before `?T` resolves): keep pending
+            // while arguments hold variables, matching `fire_oblig.rs`.
             Status::Err
-                if sol.ans.why == concorde_ty::solve_cpu::Why::Unbound
-                    && r.iter().any(|&a| a & CONST_TAG == 0 && self.s.tcx.flags(a) & tf::HAS_INFER != 0) =>
+                if matches!(sol.ans.why, concorde_ty::solve_cpu::Why::Unbound | concorde_ty::solve_cpu::Why::Child)
+                    && r.iter().any(|&a| {
+                        a != UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0
+                    }) =>
             {
                 Err(Status::Ambig)
             }
@@ -151,6 +155,13 @@ impl Chk<'_> {
                 self.unify(vt, t);
             }
         }
+        if sol.ans.status == Status::Ok
+            && apply
+            && sol.ans.cand == concorde_ty::solve_cpu::CandKind::Env
+            && r.iter().any(|&a| a != UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0)
+        {
+            self.bind_env_proj_args(bi, trait_def, sol.ans.rec, r, env);
+        }
         if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
             self.bind_consts(&sol, trait_def, r, env);
         }
@@ -158,6 +169,55 @@ impl Chk<'_> {
             self.nested_obligations(bi, &sol);
         }
         sol.ans
+    }
+
+    /// When a `CandKind::Env` clause matched a goal with open inference variables via deferred unnormalized
+    /// projections (e.g. `G: FnMut<(Acc, Either<L::Item, ?R>)>` matching `G: FnMut<(Acc, Self::Item)>` in
+    /// `either::IterEither::{fold,for_each,collect,partition,all,any,find_map,position,rfold}`), normalize the
+    /// clause's projected arguments and unify them with the goal's open arguments so `?R` is determined.
+    fn bind_env_proj_args(&mut self, bi: usize, trait_def: u32, rec: u32, r: &[u32], env: u32) {
+        let Some(&concorde_ty::solve_cpu::goal::Clause::Trait { trait_def: td, args }) =
+            self.s.env_list(env).get(rec as usize)
+        else {
+            return;
+        };
+        if td != trait_def {
+            return;
+        }
+        let n = self.s.tcx.list(args).len();
+        if n != r.len() {
+            return;
+        }
+        let any_proj = (0..n).any(|j| {
+            let ca = self.s.tcx.list(args)[j];
+            let ra = r[j];
+            ra != UNSET
+                && ra != NONE
+                && self.s.tcx.arg_flags(ra) & tf::HAS_INFER != 0
+                && ca != UNSET
+                && ca != NONE
+                && self.s.tcx.arg_flags(ca) & tf::HAS_PROJ != 0
+        });
+        if !any_proj {
+            return;
+        }
+        let cargs = self.s.tcx.list(args).to_vec();
+        for (j, &ca) in cargs.iter().enumerate() {
+            let ra = r[j];
+            if ra == UNSET
+                || ra == NONE
+                || self.s.tcx.arg_flags(ra) & tf::HAS_INFER == 0
+                || ca == UNSET
+                || ca == NONE
+                || self.s.tcx.arg_flags(ca) & tf::HAS_PROJ == 0
+            {
+                continue;
+            }
+            let na = self.norm_now(bi, ca);
+            if na != ca {
+                self.unify(ra, na);
+            }
+        }
     }
 
     /// rustc's nested obligations: the where-clauses of the impl a selection chose, with the impl's arguments, become
@@ -418,25 +478,16 @@ impl Chk<'_> {
         }
     }
 
-    /// Whether expression `e` evaluates an operand of type `!` unconditionally (a tuple, array, call, struct literal
-    /// or operator with a `return` among its operands): rustc's divergence of the expression.
+    /// Whether expression `e` diverges unconditionally: a strict composite with a `!` operand, a `match` whose
+    /// scrutinee or all arms diverge, an `if` whose condition or both `then`/`else` branches diverge, or a plain
+    /// unlabeled block containing a diverging statement (`yasna`'s `match contents { .. => return .. };`).
     fn operand_diverges(&mut self, bi: usize, e: u32, depth: u32) -> bool {
         use crate::ast::k;
+        if depth > 8 {
+            return false;
+        }
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
-        let strict = match b.kind[e as usize] {
-            k::E_TUPLE | k::E_ARRAY | k::E_CALL | k::E_METHOD | k::E_PAREN | k::E_STRUCT | k::E_FIELD_INIT => true,
-            k::E_UNARY | k::E_REF | k::E_CAST | k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_REPEAT => true,
-            k::E_BINARY => !matches!(b.fl(e) & k::F_OP_MASK, k::B_AND | k::B_OR),
-            _ => false,
-        };
-        // An `if` / `while` whose (first) condition, a `match` whose scrutinee, a `let` condition whose scrutinee
-        // diverges (`if let _ = return x {}`): what runs first diverges.
-        let first = match b.kind[e as usize] {
-            k::E_IF | k::E_MATCH => b.first_kid(e),
-            k::E_LET => b.last_kid(e),
-            _ => None,
-        };
         let child_diverges = |s: &mut Self, c: u32| {
             let t = s.ty[(base + c) as usize];
             if t == UNSET || t == 0 {
@@ -445,15 +496,92 @@ impl Chk<'_> {
             let sh = s.shallow(t);
             s.kind(sh) == tk::NEVER || s.operand_diverges(bi, c, depth + 1)
         };
-        if let Some(c) = first
-            && depth <= 8
-        {
-            return child_diverges(self, c);
+        match b.kind[e as usize] {
+            k::E_MATCH => {
+                let mut scrut = None;
+                let mut arms_div = true;
+                for c in b.children(e) {
+                    let ck = b.kind[c as usize];
+                    if ck == k::ATTR {
+                        continue;
+                    }
+                    if scrut.is_none() && ck != k::ARM {
+                        scrut = Some(c);
+                        if child_diverges(self, c) {
+                            return true;
+                        }
+                    } else if ck == k::ARM && arms_div {
+                        arms_div = b.last_kid(c).is_some_and(|body| child_diverges(self, body));
+                    }
+                }
+                arms_div
+            }
+            k::E_IF => {
+                let mut parts = [NONE; 3];
+                let mut np = 0usize;
+                for c in b.children(e) {
+                    if b.kind[c as usize] != k::ATTR && np < 3 {
+                        parts[np] = c;
+                        np += 1;
+                    }
+                }
+                if np == 0 {
+                    return false;
+                }
+                if child_diverges(self, parts[0]) {
+                    return true;
+                }
+                np == 3 && child_diverges(self, parts[1]) && child_diverges(self, parts[2])
+            }
+            k::E_BLOCK => {
+                if self.has_break[(base + e) as usize]
+                    || b.fl(e) & k::F_TRY != 0
+                    || crate::coroutine::is_closure_like(b, e)
+                {
+                    return false;
+                }
+                for s in b.children(e) {
+                    let sk = b.kind[s as usize];
+                    let se = match sk {
+                        k::STMT_SEMI | k::STMT_EXPR => b.first_kid(s),
+                        k::STMT_LET if b.fl(s) & k::F_LET_INIT != 0 => {
+                            let kids = b.kid_list(s);
+                            let pi = kids.iter().position(|&c| crate::cx::is_pat_kind(b.kind[c as usize]));
+                            pi.map(|i| i + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize)
+                                .and_then(|i| kids.get(i).copied())
+                        }
+                        _ => None,
+                    };
+                    if let Some(se) = se
+                        && child_diverges(self, se)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            k::E_LET => b.last_kid(e).is_some_and(|c| child_diverges(self, c)),
+            kd => {
+                let strict = matches!(
+                    kd,
+                    k::E_TUPLE
+                        | k::E_ARRAY
+                        | k::E_CALL
+                        | k::E_METHOD
+                        | k::E_PAREN
+                        | k::E_STRUCT
+                        | k::E_FIELD_INIT
+                        | k::E_UNARY
+                        | k::E_REF
+                        | k::E_CAST
+                        | k::E_FIELD
+                        | k::E_TUPLE_FIELD
+                        | k::E_INDEX
+                        | k::E_REPEAT
+                ) || (kd == k::E_BINARY && !matches!(b.fl(e) & k::F_OP_MASK, k::B_AND | k::B_OR));
+                strict && b.children(e).any(|c| b.kind[c as usize] != k::ATTR && child_diverges(self, c))
+            }
         }
-        if !strict || depth > 8 {
-            return false;
-        }
-        b.children(e).any(|c| b.kind[c as usize] != k::ATTR && child_diverges(self, c))
     }
 
     pub fn fire_block(&mut self, i: usize) -> Fire {
@@ -701,5 +829,63 @@ mod tests {
         assert_eq!(typed[0].ty[label_blk as usize], opt_u32, "labeled block must infer `Option<u32>`, not `!`");
         assert_eq!(typed[0].ty[none_path as usize], opt_u32, "`break 'error None;` must infer `Option<u32>`");
         assert_eq!(typed[0].ty[err_pat as usize], opt_u32, "`let _error = 'error: {{ .. }}` must be `Option<u32>`");
+    }
+
+    /// Regression for `yasna`'s `read_bitvec_impl` / `read_bytes_impl`: a `match` whose every arm diverges
+    /// (`return ..`) followed by a trailing `;` (`STMT_SEMI`) must make the enclosing block diverge (`!`) instead
+    /// of unifying with `()`.
+    #[test]
+    fn match_with_all_diverging_arms_and_trailing_semi_diverges_block() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let test_sig = fn_sig(&mut tcx, &[u32_ty], u32_ty);
+        tcx.freeze();
+
+        let mut w = empty_world(2);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::FN, 0, 0);
+        w.ty_of[1] = test_sig;
+
+        let f = empty_facts(&w);
+
+        // `fn test(x: u32) -> u32 { match x { _ => { return x }, _ => { return x } }; }`
+        let mut b = Body { def: 1, ..Default::default() };
+        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
+        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
+        close(&mut b, p0_pat);
+        close(&mut b, p0);
+        close(&mut b, params_n);
+
+        let fn_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        let match_semi = push(&mut b, k::STMT_SEMI, 0, 0, fn_blk);
+        let match_n = push(&mut b, k::E_MATCH, 0, 0, match_semi);
+        let scrut = push(&mut b, k::E_PATH, 0, 0, match_n);
+        b.res[scrut as usize] = res::make(res::LOCAL, p0_pat);
+        close(&mut b, scrut);
+
+        for _ in 0..2 {
+            let arm = push(&mut b, k::ARM, 0, 0, match_n);
+            let pat = push(&mut b, k::PAT_WILD, 0, 0, arm);
+            close(&mut b, pat);
+            let blk = push(&mut b, k::E_BLOCK, 0, 0, arm);
+            let st = push(&mut b, k::STMT_EXPR, 0, 0, blk);
+            let ret = push(&mut b, k::E_RETURN, 0, 0, st);
+            let x_use = push(&mut b, k::E_PATH, 0, 0, ret);
+            b.res[x_use as usize] = res::make(res::LOCAL, p0_pat);
+            for n in [x_use, ret, st, blk, arm] {
+                close(&mut b, n);
+            }
+        }
+        for n in [match_n, match_semi, fn_blk, fn_n] {
+            close(&mut b, n);
+        }
+
+        let lang = Lang::new(&f);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (_, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "block ending in diverging `match ...;` must diverge cleanly");
     }
 }

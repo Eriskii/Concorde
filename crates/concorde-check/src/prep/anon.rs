@@ -12,7 +12,7 @@
 
 use super::synth::PathRes;
 use concorde_resolve::Resolved;
-use concorde_resolve::consts::{dk, res};
+use concorde_resolve::consts::{ABSENT, NS_VALUE, dk, imp, res, slot};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{CONST_TAG, ck, err, tk};
 use concorde_ty::dump::Dump;
@@ -251,8 +251,21 @@ fn usize_value(tcx: &mut Tcx, v: u64) -> u32 {
     CONST_TAG | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32])
 }
 
+fn find_const_in_mod(r: &Resolved, w: &World, cidx: u32, name: u32) -> Option<u32> {
+    let sh = r.params.sym_bits;
+    let key = ((cidx as u64) << (sh + 2)) | ((NS_VALUE as u64) << sh) | name as u64;
+    let keys = &r.ekey.as_slice()[..r.n(slot::ENTRIES)];
+    let vals = r.eval.as_slice();
+    let first = keys.partition_point(|&k| k < key);
+    (first..keys.len()).take_while(|&e| keys[e] == key).map(|e| vals[e]).find_map(|rs| {
+        (rs != 0 && rs != ABSENT && res::class(rs) == res::DEF && w.kind(res::payload(rs)) == dk::CONST)
+            .then(|| res::payload(rs))
+    })
+}
+
 /// The const item a single-identifier `ARRAY_LEN` / `CONST_ARG` leaf names in `module` (the header resolver has no
-/// `Res` for the leaf's tokens; a `use`d name is an entry too, glob imports and preludes are not looked at).
+/// `Res` for the leaf's tokens): checks `module`'s own entries and explicit `use`s first, then follows glob imports
+/// (e.g. `use super::*; impl SecretBuffer<&'static [u8; DEFAULT_SECRET_LENGTH]>` in `twox-hash`).
 fn len_item_in_mod(d: &Dump<'_>, w: &World, module: u32, n: u32) -> Option<u32> {
     if module == u32::MAX {
         return None;
@@ -263,14 +276,42 @@ fn len_item_in_mod(d: &Dump<'_>, w: &World, module: u32, n: u32) -> Option<u32> 
         return None;
     }
     let name = p.lex.aux.as_slice()[t0];
-    let sh = r.params.sym_bits;
-    let key = ((module as u64) << (sh + 2)) | ((concorde_resolve::consts::NS_VALUE as u64) << sh) | name as u64;
-    let keys = &r.ekey.as_slice()[..r.n(concorde_resolve::consts::slot::ENTRIES)];
-    let vals = r.eval.as_slice();
-    let first = keys.partition_point(|&k| k < key);
-    (first..keys.len()).take_while(|&e| keys[e] == key).map(|e| vals[e]).find_map(|rs| {
-        (res::class(rs) == res::DEF && w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
-    })
+    if let Some(it) = find_const_in_mod(r, w, module, name) {
+        return Some(it);
+    }
+    let n_imp = r.n(slot::IMPORTS);
+    let n_globs = r.n(slot::GLOBS);
+    let (imp0, gp_of_imp, gtarget) = (r.imp0.as_slice(), r.gp_of_imp.as_slice(), r.gtarget.as_slice());
+    let mut queue = [0u32; 16];
+    queue[0] = module;
+    let (mut head, mut qlen) = (0usize, 1usize);
+    while head < qlen {
+        let cur = queue[head];
+        head += 1;
+        for k in 0..n_imp {
+            let a = imp0[k];
+            if a[0] & imp::GLOB == 0 || a[0] & imp::PRELUDE != 0 || a[1] != cur {
+                continue;
+            }
+            let gp = gp_of_imp[k] as usize;
+            let res0 = if gp < n_globs { gtarget[gp] } else { 0 };
+            if res0 == 0 || res0 == ABSENT {
+                continue;
+            }
+            let target = res0 - 1;
+            if queue[..qlen].contains(&target) {
+                continue;
+            }
+            if let Some(it) = find_const_in_mod(r, w, target, name) {
+                return Some(it);
+            }
+            if qlen < queue.len() {
+                queue[qlen] = target;
+                qlen += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Rewrites `ERROR(const-expr)` const-parameter defaults in `facts.param_default` (e.g.

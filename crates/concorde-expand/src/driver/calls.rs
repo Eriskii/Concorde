@@ -344,6 +344,7 @@ impl Expander {
         if jobs.is_empty() {
             return Ok(());
         }
+        self.strip_trailing_expr_semis(lo, &mut starts, &entries);
         let hi = self.toks.len();
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span_with(|| format!("bodies: parse macro outputs ({} tokens)", hi - lo));
@@ -394,6 +395,63 @@ impl Expander {
         self.kill_scan(vec![(base, self.arena.len())]);
         st.link_ms += t.elapsed().as_secs_f64() * 1e3;
         Ok(())
+    }
+
+    /// Strips a single optional trailing `;` from any `ENTRY_EXPR` macro output in `lo..self.toks.len()` (matching
+    /// rustc's expr-position macro expansion, e.g. `alloc-no-stdlib`'s `define_allocator_memory_pool!` ending in
+    /// `[$default; $size];`). Zero-allocation O(n_calls) fast-exit when no expr output ends with `;`.
+    fn strip_trailing_expr_semis(&mut self, lo: usize, starts: &mut [u32], entries: &[u32]) {
+        let n = starts.len();
+        let hi = self.toks.len();
+        let trailing_semi = |toks: &Toks, a: usize, b: usize| -> Option<usize> {
+            let mut i = b;
+            while i > a && toks.kind[i - 1] == kind::DOC {
+                i -= 1;
+            }
+            (i > a + 1 && toks.kind[i - 1] == kind::PUNCT && toks.aux[i - 1] == b';' as u32).then_some(i - 1)
+        };
+        let any = (0..n).any(|j| {
+            if entries[j] != crate::parse::ENTRY_EXPR {
+                return false;
+            }
+            let a = starts[j] as usize;
+            let b = if j + 1 < n { starts[j + 1] as usize } else { hi };
+            trailing_semi(&self.toks, a, b).is_some()
+        });
+        if !any {
+            return;
+        }
+        let mut dst = lo;
+        for j in 0..n {
+            let a = starts[j] as usize;
+            let b = if j + 1 < n { starts[j + 1] as usize } else { hi };
+            let drop_idx =
+                if entries[j] == crate::parse::ENTRY_EXPR { trailing_semi(&self.toks, a, b) } else { None };
+            starts[j] = dst as u32;
+            let copy = |t: &mut Toks, src_lo: usize, src_hi: usize, dst: &mut usize| {
+                let len = src_hi - src_lo;
+                if len == 0 {
+                    return;
+                }
+                if *dst != src_lo {
+                    t.kind.copy_within(src_lo..src_hi, *dst);
+                    t.flags.copy_within(src_lo..src_hi, *dst);
+                    t.lo.copy_within(src_lo..src_hi, *dst);
+                    t.hi.copy_within(src_lo..src_hi, *dst);
+                    t.aux.copy_within(src_lo..src_hi, *dst);
+                    t.ctx.copy_within(src_lo..src_hi, *dst);
+                }
+                *dst += len;
+            };
+            match drop_idx {
+                Some(k) => {
+                    copy(&mut self.toks, a, k, &mut dst);
+                    copy(&mut self.toks, k + 1, b, &mut dst);
+                }
+                None => copy(&mut self.toks, a, b, &mut dst),
+            }
+        }
+        self.toks.truncate(dst);
     }
 
     /// Flags the closure an `iter!` expanded to (output root `root`, the closure itself or, in statement position,

@@ -192,7 +192,8 @@ pub(crate) fn codegen(
             None
         };
         let cg = || {
-            let mut rejected = if cfg.target.is_macho() {
+            let is_staticlib = cfg.output_kind == crate::pipeline::OutputKind::Staticlib;
+            let mut rejected = if cfg.target.is_macho() && !is_staticlib {
                 let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
                 let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
                 let frameworks = dedup_strs(
@@ -202,6 +203,14 @@ pub(crate) fn codegen(
                 let libs = crate::native::NativeLibs::find_for_target(cfg.target, &names, &dirs, &frameworks, &fw_dirs)?;
                 crate::codegen::check_imports(m, cfg.target, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?
             } else {
+                if cfg.target.is_elf() && !is_staticlib {
+                    let names =
+                        dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+                    let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+                    if !names.is_empty() && !dirs.is_empty() {
+                        m.static_archives = crate::native::find_elf_static_archives(&names, &dirs);
+                    }
+                }
                 vec![]
             };
             let t_imports = ms(t);
@@ -230,6 +239,8 @@ pub(crate) fn codegen(
                 m,
                 &cfg.out,
                 cfg.target,
+                cfg.output_kind,
+                cfg.static_pie,
                 cfg.pm_host,
                 ls,
                 paths,

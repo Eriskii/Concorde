@@ -1599,3 +1599,119 @@ fn barriers(mut p: usize, ptr: *const u8) -> usize {
     }
     assert_eq!(non_empty, 5, "5 input-bearing barriers emit `let _ = (&(...),);`, 3 zero-operand barriers emit 0 tokens");
 }
+
+/// Regression for `brotli-decompressor` / `alloc-no-stdlib` (`define_allocator_memory_pool!`): an expression-position
+/// `macro_rules!` arm ending with a single trailing `;` (e.g. `[$default; $size];`) strips that `;` before parsing as
+/// `ENTRY_EXPR`, matching rustc.
+#[test]
+fn expr_macro_trailing_semicolon_strips_cleanly() {
+    let code = r#"
+macro_rules! define_allocator_memory_pool {
+    ($freelist_size:tt, $T:ty, [$default_value:expr; $heap_size:expr], stack) => {
+        [$default_value; $heap_size];
+    };
+}
+
+macro_rules! expr_semi {
+    ($e:expr) => { $e; };
+}
+
+const POOL: [u8; 4] = define_allocator_memory_pool!(4, u8, [0; 4], stack);
+
+fn use_pool() -> usize {
+    let mut stack_u8_buffer = define_allocator_memory_pool!(4096, u8, [0; 16 * 1024], stack);
+    let x = expr_semi!(1 + 2);
+    stack_u8_buffer[0] = x as u8;
+    stack_u8_buffer.len() + POOL.len()
+}
+"#;
+    let (mut ex, mut syn) = single_crate("expr_semi_test", 2024, code);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = ex.body_leaves(0);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 3, "diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+}
+
+/// Regression for `cmov` & `ctutils`: nested `macro_rules!` passing `$tst:expr` / `$csel:expr` into brace-delimited
+/// `asm! { ... };` with AArch64 `tst`, `cmp`, `cmn`, `csel`, `csinc`, `csinv`, `csneg`, `cset`, `cinc`, `cinv`, `cneg`,
+/// and GP logical/arithmetic ops.
+#[test]
+fn inline_asm_cmov_tst_cmp_csel_and_bitwise() {
+    let code = r#"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+macro_rules! csel {
+    ($tst:expr, $csel:expr, $dst:expr, $src:expr, $condition:expr) => {
+        unsafe {
+            asm! {
+                $tst,
+                $csel,
+                in(reg) $condition,
+                inlateout(reg) *$dst,
+                in(reg) *$src,
+                in(reg) *$dst,
+                options(pure, nomem, nostack),
+            };
+        }
+    };
+}
+
+macro_rules! csel32 {
+    ($csel:expr, $dst:expr, $src:expr, $condition:expr) => {
+        csel!("tst {0:w}, 0xff", $csel, $dst, $src, $condition)
+    };
+}
+
+fn cmovnz(dst: &mut u32, value: &u32, condition: u8) {
+    csel32!("csel {1:w}, {2:w}, {3:w}, NE", dst, value, condition);
+}
+
+fn extra_ops(a: u64, b: u64) -> u64 {
+    let mut out: u64;
+    unsafe {
+        asm!(
+            "cmp {1}, {2}",
+            "csel {0}, {1}, {2}, eq",
+            "cset {0}, ne",
+            "cinc {0:w}, {1:w}, eq",
+            "and {0}, {1}, {2}",
+            "ands {0:w}, {1:w}, #0xff",
+            "mvn {0}, {1}",
+            out(reg) out,
+            in(reg) a,
+            in(reg) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+"#;
+    let (mut ex, mut syn) = single_crate("cmov_asm_test", 2024, code);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = fn_body_leaves(&ex);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    assert_eq!(ex.inline_asms.len(), 2);
+    // `extra_ops`'s direct `asm!` expands in body round 1; `cmovnz`'s `csel32!` -> `csel!` -> `asm!` expands in round 3.
+    assert_eq!(
+        ex.inline_asms[0].insns,
+        vec![
+            0xEB02_003F, // cmp x1, x2
+            0x9A82_0020, // csel x0, x1, x2, eq
+            0x9A9F_07E0, // cset x0, ne
+            0x1A81_1420, // cinc w0, w1, eq
+            0x8A02_0020, // and x0, x1, x2
+            0x7200_1C20, // ands w0, w1, #0xff
+            0xAA21_03E0, // mvn x0, x1
+        ]
+    );
+    assert_eq!(ex.inline_asms[1].insns, vec![0x7200_1C1F, 0x1A83_1041]); // tst w0, #0xff; csel w1, w2, w3, ne
+}

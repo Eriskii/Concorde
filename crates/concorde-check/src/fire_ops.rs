@@ -170,7 +170,12 @@ impl Chk<'_> {
                 }
                 return Fire::Done;
             }
-            if self.is_infer(is) && !idx_class_int && self.phase < 1 {
+            // Wait in Phase 0 when the index is an unresolved general var (`?I`) or a reference to one (`&?I`, e.g.
+            // `map[&key]` while `for key in slice.iter()` hasn't typed `key: &K` yet): selecting `Index<&?Q>` early
+            // would bind `?I = K` via `K: Borrow<?Q>` instead of letting `&&K` deref-coerce to `&K`.
+            let idx_ref_unresolved =
+                matches!(iskind, tk::REF | tk::REF_MUT) && self.is_unresolved_var(self.ent(is)[1]);
+            if ((self.is_infer(is) && !idx_class_int) || idx_ref_unresolved) && self.phase < 1 {
                 return Fire::Wait;
             }
             let mut idx_ty = if idx_class_int && self.kind(s) == tk::ADT { Self::usize_ty() } else { it };

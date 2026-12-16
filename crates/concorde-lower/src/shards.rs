@@ -462,17 +462,25 @@ pub(crate) fn run<'a>(
         m.func_first_op.len() >= caps.funcs && m.ops.len() >= caps.ops && m.block_first_op.len() >= caps.blocks
     });
     // What the entry's start reached (phase A's starting worklist). On a prior lowering the start's references to the
-    // prior's functions are not queued: its log has them all, in order (`lower_all`).
-    let start: Vec<u32> = match cx.refs.as_deref() {
-        Some(r) => {
-            let mut seen = concorde_cpu::FxSet::default();
-            r.log
+    // prior's functions are not queued: its log has them all, in order (`lower_all`). Always include `m.exports` so
+    // `cdylib`/`staticlib` exported roots and their transitive callees are marked reachable in parallel shard mode.
+    let start: Vec<u32> = {
+        let mut seen = concorde_cpu::FxSet::default();
+        let mut out: Vec<u32> = match cx.refs.as_deref() {
+            Some(r) => r
+                .log
                 .iter()
                 .filter_map(|e| if let crate::refs::Ev::Func(f) = *e { Some(f) } else { None })
                 .filter(|f| seen.insert(*f))
-                .collect()
+                .collect(),
+            None => cx.queue.iter().map(|k| cx.fids[k].0).filter(|f| seen.insert(*f)).collect(),
+        };
+        for &(_, f) in &m.exports {
+            if seen.insert(f) {
+                out.push(f);
+            }
         }
-        None => cx.queue.iter().map(|k| cx.fids[k].0).collect(),
+        out
     };
     // What a later lowering of the same world needs of the start (`Opts::keep`): the shards' shared prefix, and the
     // functions the start declared.

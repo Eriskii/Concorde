@@ -107,6 +107,12 @@ pub struct ModuleBuf {
     /// `LC_DYLD_EXPORTS_TRIE` and rooted against dead-stripping so native dylibs linked with `-undefined dynamic_lookup`
     /// can call back into compiled code. Empty when no symbols are exported (zero overhead).
     pub exports: Vec<(String, u32)>,
+    /// Exported data symbols (`(name, data_off)`) for `#[no_mangle]`/`#[export_name]` statics in `m.data`.
+    /// Empty on normal `bin` builds (zero overhead).
+    pub data_exports: Vec<(String, u32)>,
+    /// Static native archive/object paths (`.a` / `.o`) linked in-memory on ELF64 targets (`-l static=...`).
+    /// Empty on normal builds (zero overhead).
+    pub static_archives: Vec<std::path::PathBuf>,
     /// What the executable keeps (`Funcs::reachable`), worked out ahead by the frontend (lowering does, to name only
     /// those functions): a dead-stripping back end takes it instead of working it out again. Whatever changes the ops
     /// after that must drop it.
@@ -194,6 +200,8 @@ impl ModuleBuf {
             measured: None,
             names: Vec::new(),
             exports: Vec::new(),
+            data_exports: Vec::new(),
+            static_archives: Vec::new(),
             strip_plan: None,
             vtable_method_relocs: Vec::new(),
             virt_called: Vec::new(),
@@ -233,10 +241,16 @@ impl ModuleBuf {
         Import(self.imports.len() as u32 - 1)
     }
 
-    /// Export function `f` under Mach-O symbol `name` (leading underscore included) in `LC_DYLD_EXPORTS_TRIE`.
+    /// Export function `f` under symbol `name` (Mach-O leading underscore or ELF raw name).
     pub fn add_export(&mut self, name: &str, f: FuncId) {
         assert!((f.0 as usize) < self.n_funcs, "export of an undeclared function");
         self.exports.push((name.to_string(), f.0));
+    }
+
+    /// Export static data at byte offset `data_off` inside `self.data` under symbol `name`.
+    pub fn add_data_export(&mut self, name: &str, data_off: u32) {
+        assert!((data_off as usize) <= self.data.len(), "data export offset out of range");
+        self.data_exports.push((name.to_string(), data_off));
     }
 
     /// Append read-only data (aligned to `align`), returning its offset in the rodata image.

@@ -558,6 +558,13 @@ impl Infer {
             }
             (true, false) | (false, true) => {
                 let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
+                if v[2] != 0 && tcx.kind(other) == tk::ALIAS_PROJ {
+                    if self.deferred_org.len() == self.deferred.len() {
+                        self.deferred_org.push(self.step_org);
+                    }
+                    self.deferred.push((other, if pe[0] == tk::INFER { p } else { t }));
+                    return true;
+                }
                 if !Self::class_ok(tcx, v[2], other) || self.occurs(tcx, v[1], other) {
                     return false;
                 }
@@ -742,5 +749,16 @@ mod tests {
         assert!(!inf.unify(&mut tcx, f_l, f_bad_hdr));
         assert!(inf.unify(&mut tcx, f_l, f_r));
         assert_eq!(inf.resolve(&mut tcx, r_arg), ty::UINT0 + 5);
+    }
+
+    #[test]
+    fn class_infer_var_vs_alias_proj_defers_for_normalization() {
+        let mut tcx = base_tcx();
+        let mut inf = Infer::new(0);
+        let int_v = inf.fresh(&mut tcx, CLASS_INT);
+        let alias = tcx.alias(10, &[ty::UINT0 + 2]);
+        assert!(inf.unify(&mut tcx, int_v, alias));
+        assert_eq!(inf.deferred, vec![(alias, int_v)]);
+        assert!(inf.fails.is_empty());
     }
 }

@@ -21,6 +21,7 @@ mod rustc;
 mod sched;
 mod score;
 mod sig;
+mod sysroot;
 mod tables;
 
 #[global_allocator]
@@ -71,9 +72,13 @@ fn build_script_threads(cpu_threads: usize) -> usize {
 }
 
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
-/// prints, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do not.
+/// prints, `concorde cargo`, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do
+/// not.
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "cargo") {
+        return false;
+    }
     if rustc::wanted(&args) {
         let rargs = rustc::args_of(&args);
         if !rustc::builds_program(&rargs) {
@@ -114,7 +119,9 @@ fn wants_gpu() -> bool {
         return true;
     }
     let library = args.get(1).is_some_and(|a| a == "build")
-        && long_values(&args, "--crate-type").last().is_some_and(|t| t != "bin" && !args.iter().any(|a| a == "--test"));
+        && long_values(&args, "--crate-type")
+            .last()
+            .is_some_and(|t| !matches!(t.as_str(), "bin" | "cdylib" | "staticlib") && !args.iter().any(|a| a == "--test"));
     if library {
         return false;
     }
@@ -123,11 +130,21 @@ fn wants_gpu() -> bool {
     concorde_cpu::Capabilities::global().has_gpu()
 }
 
+/// Whether this invocation stops after typeck + NLL borrowck (skipping lowering and codegen GPU shader boot).
+fn is_check_only_invocation(args: &[String]) -> bool {
+    if args.get(1).is_some_and(|a| a == "check") {
+        return true;
+    }
+    rustc::wanted(args) && rustc::is_check_only(&rustc::args_of(args))
+}
+
 /// The front half's libraries plus only the optional GPU stages enabled for this build, compiled on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     if !concorde_cpu::Capabilities::global().has_gpu() {
         return vec![];
     }
+    let args: Vec<String> = std::env::args().collect();
+    let check_only = is_check_only_invocation(&args);
     let mut v = concorde_front::specs();
     if !v.is_empty() {
         if std::env::var_os("CONCORDE_LOAD_LEX").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
@@ -136,11 +153,11 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
         if std::env::var_os("CONCORDE_BODY_PARSE").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
             v.extend(concorde_syntax::specs());
         }
-        if std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")) {
+        if !check_only && std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")) {
             v.extend(concorde_lower::specs());
         }
         // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
-        if crate::codegen::on_gpu() {
+        if !check_only && crate::codegen::on_gpu() {
             v.extend(concorde_codegen::compile::specs());
         }
     }
@@ -402,6 +419,18 @@ fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> p
         Some(Some("unwind")) => false,
         _ => target.panic_abort_default,
     };
+    let mut static_pie = false;
+    for (_, val) in cg.iter().filter(|(k, _)| k == "target-feature") {
+        if let Some(feats) = val {
+            for feat in feats.split(',').map(str::trim) {
+                if feat == "+crt-static" {
+                    static_pie = true;
+                } else if feat == "-crt-static" {
+                    static_pie = false;
+                }
+            }
+        }
+    }
     pipeline::Cfg {
         target,
         timings: args.iter().any(|a| a == "--timings"),
@@ -426,6 +455,7 @@ fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> p
         crate_name: long_values(args, "--crate-name").pop(),
         crate_type: long_values(args, "--crate-type").pop(),
         out_dir: long_values(args, "--out-dir").pop(),
+        sysroot: long_values(args, "--sysroot").pop(),
         remap: long_values(args, "--remap-path-prefix")
             .iter()
             .filter_map(|e| e.rsplit_once('='))
@@ -440,6 +470,7 @@ fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> p
         metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
         threads,
         build_script,
+        static_pie,
         ..Default::default()
     }
 }
@@ -451,12 +482,67 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: concorde build file.rs -o out [--target TRIPLE] [--timings] [--units SPEC] [--edition N] \
-         [--cfg SPEC]... [--test] [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... \
-         [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR] \
-         | concorde scoreboard [file.rs] [-o out]"
+        "usage: concorde build file.rs [-o out] [--target TRIPLE] [--sysroot DIR] [--timings] [--units SPEC] \
+         [--edition N] [--cfg SPEC]... [--test] [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... \
+         [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR]\n       \
+         concorde check file.rs [--target TRIPLE] [--sysroot DIR] [--timings] [--edition N] [--cfg SPEC]...\n       \
+         concorde cargo <cargo-args...>\n       \
+         concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
+}
+
+/// Locates `cargo` on `$PATH`, then `<sysroot>/bin/cargo`, then `$HOME/.cargo/bin/cargo`.
+fn find_cargo() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join("cargo");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Ok(sr) = sysroot::resolve(None) {
+        let cand = sr.join("bin").join("cargo");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let cand = std::path::PathBuf::from(home).join(".cargo").join("bin").join("cargo");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    std::path::PathBuf::from("cargo")
+}
+
+/// `concorde cargo <args...>`: sets `RUSTC=<current_exe>` and `exec`s `cargo` in place (zero wrapper overhead).
+fn exec_cargo(cargo_args: &[String]) -> ! {
+    let exe = std::env::current_exe().unwrap_or_else(|e| {
+        eprintln!("concorde: error: cannot locate concorde executable: {e}");
+        std::process::exit(1);
+    });
+    let cargo = find_cargo();
+    let mut cmd = std::process::Command::new(&cargo);
+    cmd.args(cargo_args).env("RUSTC", &exe);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        eprintln!("concorde: error: failed to exec `{}`: {err}", cargo.display());
+        std::process::exit(127);
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+            Err(err) => {
+                eprintln!("concorde: error: failed to run `{}`: {err}", cargo.display());
+                std::process::exit(127);
+            }
+        }
+    }
 }
 
 fn exit_rustc(code: i32) -> ! {
@@ -478,6 +564,9 @@ fn dispatch_rustc(rargs: &[String]) -> (pipeline::Cfg, rustc::Outputs) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "cargo") {
+        exec_cargo(&args[2..]);
+    }
     // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
     let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));
     if let Some(rargs) = rustc_args.as_deref()
@@ -520,19 +609,41 @@ fn main() {
     match mode {
         "build" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
-            // A library: its manifest, nothing compiled (`libs.rs`); no GPU work (with `--crate-type`, `wants_gpu` spared
-            // the boot; `CONCORDE_BOOT=0` does it for `#![crate_type]`).
             let src = std::fs::read_to_string(&cfg.file).unwrap_or_default();
-            let ty = libs::crate_type(&src, cfg.crate_type.as_deref());
-            if ty != "bin" {
-                cfg.out = out_arg.unwrap_or_default();
-                if let Err(e) = libs::write_manifest(&cfg, &ty) {
-                    eprintln!("concorde: error: {e}");
-                    std::process::exit(1);
+            let ty = if cfg.test.is_some() {
+                "bin".to_string()
+            } else {
+                libs::crate_type(&src, cfg.crate_type.as_deref())
+            };
+            match ty.as_str() {
+                "bin" => {
+                    cfg.output_kind = pipeline::OutputKind::Bin;
+                    cfg.out = out_arg.unwrap_or_else(|| "a.out".into());
                 }
-                return;
+                "cdylib" => {
+                    cfg.output_kind = pipeline::OutputKind::Cdylib;
+                    let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
+                    cfg.out = out_arg.unwrap_or_else(|| rustc::file_name("cdylib", &name, "", cfg.target));
+                }
+                "staticlib" => {
+                    cfg.output_kind = pipeline::OutputKind::Staticlib;
+                    let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
+                    cfg.out = out_arg.unwrap_or_else(|| rustc::file_name("staticlib", &name, "", cfg.target));
+                }
+                _ => {
+                    // A library (`lib`/`rlib`/`proc-macro`/`dylib`): its manifest, nothing compiled (`libs.rs`).
+                    cfg.out = out_arg.unwrap_or_default();
+                    if let Err(e) = libs::write_manifest(&cfg, &ty) {
+                        eprintln!("concorde: error: {e}");
+                        std::process::exit(1);
+                    }
+                    return;
+                }
             }
-            cfg.out = out_arg.unwrap_or_else(|| "a.out".into());
+        }
+        "check" => {
+            cfg.file = file_arg.unwrap_or_else(|| usage());
+            cfg.check_only = true;
         }
         "scoreboard" => {
             cfg.keep_going = true;

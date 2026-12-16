@@ -34,6 +34,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const NOP: Op = Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
 /// Maximum function op count optimized on normal builds (proc-macro host builds have no cap).
 pub(crate) const NORMAL_MAX_OPS: usize = 4096;
+/// `OP_PROLOGUE.d` tag bit certifying a contiguous `Base::Far` block at `[d & 0xFFFF, frame)` (`align = 1 << ((d >> 24) & 7)`).
+pub(crate) const COMPACT_FAR_BIT: u32 = 0x8000_0000;
 /// Direct scalar slots always live below 32 KiB (`reach(8) == 32768`); higher offsets belong to `Far`/`Huge` objects.
 const MAX_SLOT_TABLE: usize = 32768;
 
@@ -1642,7 +1644,7 @@ pub fn optimize_and_prune_reachable(
                 let s = plan.starts[r] as usize;
                 let e = plan.end(r, n_ops) as usize;
                 let strip_pads = has_may_unwind && plan.pads[r];
-                let run_peep = do_peephole && s < e && ops[s].code == OP_PROLOGUE && ops[s].d == 1;
+                let run_peep = do_peephole && s < e && ops[s].code == OP_PROLOGUE && ops[s].d != 0;
                 (strip_pads || run_peep).then_some((r, strip_pads, run_peep))
             })
             .collect()
@@ -1676,6 +1678,11 @@ pub fn optimize_and_prune_reachable(
                 }
                 continue;
             }
+            let compact_cfg = match fops[0].d {
+                2 => Some((0u32, 16u32)),
+                tag if tag & COMPACT_FAR_BIT != 0 => Some((tag & 0xFFFF, 1u32 << ((tag >> 24) & 7))),
+                _ => None,
+            };
             fops[0].d = 0;
             if fops.len() <= 2 {
                 if strip_pads && !still_has_pad {
@@ -1690,7 +1697,7 @@ pub fn optimize_and_prune_reachable(
                 sc.fn_block_ops.push(bfo.get(bid as usize).copied().unwrap_or(u32::MAX));
             }
             let mut fn_block_ops = std::mem::take(&mut sc.fn_block_ops);
-            let new_len = optimize_ops(sc, fops, &mut fn_block_ops, s, unlimited, true, is_x86);
+            let new_len = optimize_ops(sc, fops, &mut fn_block_ops, s, unlimited, true, is_x86, compact_cfg);
             if new_len < fops.len() {
                 fops[new_len..].fill(NOP);
             }
@@ -1757,6 +1764,585 @@ pub fn optimize_and_prune_reachable(
     m.bound_words = m.bound_words.wrapping_add_signed(total_delta);
 }
 
+/// Compacts clean non-aliased scalar slots (`1, 2, 4, 8` B) on oversized (`>= 4 KiB`) frames via exact CFG cross-BB
+/// bitset liveness + intra-BB linear scan. Keeps `Base::Fr` `OP_FRAMEADDR`/`OP_COPYN`/poisoned ranges pinned at their
+/// original offsets, and when `far_base > 0` slides the contiguous `Base::Far` block `[far_base, orig_frame)` down
+/// onto the compacted scalar top (updating `OP_FRAMEADDR.a >= far_base`).
+/// Re-runs Pass A slot classification + `reads`/`writes` when the frame shrinks and returns the updated `max_off`.
+fn compact_clean_scalar_slots(
+    sc: &mut Scratch,
+    ops: &mut [Op],
+    new_len: usize,
+    block_first_ops: &[u32],
+    fn_start: usize,
+    max_off: usize,
+    is_x86: bool,
+    far_base: u32,
+    far_align: u32,
+) -> usize {
+    let orig_frame = ops[0].a as usize;
+    let out_args = crate::fx::out_args_for(is_x86) as usize;
+    let has_far = far_base > 0;
+    let scalar_lim = if has_far { far_base as usize } else { orig_frame };
+    if orig_frame <= out_args
+        || orig_frame > MAX_SLOT_TABLE
+        || scalar_lim <= out_args
+        || (has_far && scalar_lim >= orig_frame)
+        || ops[1..new_len].iter().any(|o| o.code == OP_INSN)
+    {
+        return max_off;
+    }
+
+    // 1. Partition `ops[1..new_len]` into basic blocks and build exact CFG successors (including landing pads).
+    let mut bb_starts: Vec<usize> = Vec::with_capacity(64);
+    let mut bb_of = vec![0u32; new_len];
+    for i in 1..new_len {
+        if i == 1 || sc.is_head[i] {
+            bb_starts.push(i);
+        }
+        bb_of[i] = (bb_starts.len() - 1) as u32;
+    }
+    let n_bb = bb_starts.len();
+    if n_bb == 0 {
+        return max_off;
+    }
+    let resolve_blk = |bid: u32| -> Option<Option<u32>> {
+        let raw = if !sc.fn_blocks.is_empty() {
+            sc.fn_blocks.binary_search(&bid).ok().map(|idx| block_first_ops[idx])
+        } else {
+            block_first_ops.get(bid as usize).copied()
+        }?;
+        let r = raw as usize;
+        if r < fn_start || r > fn_start + new_len {
+            return None;
+        }
+        let rel = r - fn_start;
+        if rel == new_len {
+            Some(None)
+        } else if rel >= 1 {
+            Some(Some(bb_of[rel]))
+        } else {
+            None
+        }
+    };
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n_bb];
+    for b in 0..n_bb {
+        let hi = bb_starts.get(b + 1).copied().unwrap_or(new_len);
+        let last = ops[hi - 1];
+        if !matches!(last.code, OP_BR | OP_RET | OP_RETI | OP_TRAP | OP_TAILCALL | OP_TAILCALLIND) && b + 1 < n_bb {
+            succs[b].push((b + 1) as u32);
+        }
+        let target_bid = match last.code {
+            OP_BR => Some(last.a),
+            OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(last.b),
+            OP_JMP_EQ..=OP_JMP_SLE => Some(last.d),
+            OP_CALL | OP_CALLIND | OP_CALLEXT if last.b & !LPAD_CATCH != 0 => Some((last.b & !LPAD_CATCH) - 1),
+            _ => None,
+        };
+        if let Some(bid) = target_bid {
+            let Some(res) = resolve_blk(bid) else {
+                return max_off;
+            };
+            if let Some(tb) = res
+                && !succs[b].contains(&tb)
+            {
+                succs[b].push(tb);
+            }
+        }
+    }
+
+    // 2. Build original aliased/poisoned byte occupancy in `[0, scalar_lim)` (`[0, out_args)`, `Base::Fr` `OP_FRAMEADDR`,
+    //    `OP_COPYN`, poisoned), then rigidly compact maximal pinned clusters down toward `out_args` by exact multiples
+    //    of 16 bytes (preserving all internal offsets, alignments <= 16, and direct reach).
+    let n_byte_words = scalar_lim.div_ceil(64);
+    let mut orig_pinned = vec![0u64; n_byte_words];
+    let set_range = |bits: &mut [u64], lo: usize, hi: usize| {
+        for k in lo..hi {
+            bits[k >> 6] |= 1u64 << (k & 63);
+        }
+    };
+    let is_set = |bits: &[u64], lo: usize, hi: usize| -> bool {
+        (lo..hi).any(|k| (bits[k >> 6] & (1u64 << (k & 63))) != 0)
+    };
+    set_range(&mut orig_pinned, 0, out_args);
+    let ep = sc.epoch;
+    for k in out_args..max_off.min(scalar_lim) {
+        if sc.slot_epoch[k] == ep && sc.slot_sz[k] == 0xFF {
+            orig_pinned[k >> 6] |= 1u64 << (k & 63);
+        }
+    }
+    for op in &ops[1..new_len] {
+        match op.code {
+            OP_FRAMEADDR => {
+                let lo = op.a as usize;
+                if has_far && lo >= scalar_lim {
+                    if lo > orig_frame {
+                        return max_off;
+                    }
+                } else {
+                    if lo < out_args || lo >= scalar_lim {
+                        return max_off;
+                    }
+                    let hi = lo.saturating_add(32).min(scalar_lim);
+                    set_range(&mut orig_pinned, lo, hi);
+                }
+            }
+            OP_COPYN => {
+                let n = op.b.max(1) as usize;
+                for base in [op.d as usize, op.a as usize] {
+                    let hi = base.saturating_add(n);
+                    if base < out_args || hi > scalar_lim {
+                        return max_off;
+                    }
+                    set_range(&mut orig_pinned, base, hi);
+                }
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let off = slot_of(op, a.field) as usize;
+            let sz = a.size as usize;
+            let hi = off.saturating_add(sz);
+            if off < out_args || hi > scalar_lim {
+                return max_off;
+            }
+            if sc.clean_size(off as u32, max_off) != sz as u8 {
+                set_range(&mut orig_pinned, off, hi);
+            }
+        }
+    }
+    // Extract maximal contiguous pinned clusters `(orig_lo, orig_hi, delta)` in `[out_args, scalar_lim)` and pack them
+    // rigidly toward `out_args` preserving `mod 16` phase (`delta % 16 == 0`).
+    let mut clusters: Vec<(usize, usize, u32)> = Vec::new();
+    let mut pinned = vec![0u64; n_byte_words];
+    set_range(&mut pinned, 0, out_args);
+    let mut cursor = out_args;
+    let mut k = out_args;
+    while k < scalar_lim {
+        if (orig_pinned[k >> 6] & (1u64 << (k & 63))) == 0 {
+            if orig_pinned[k >> 6] == 0 {
+                k = ((k >> 6) + 1) << 6;
+            } else {
+                k += 1;
+            }
+            continue;
+        }
+        let lo = k;
+        while k < scalar_lim && (orig_pinned[k >> 6] & (1u64 << (k & 63))) != 0 {
+            k += 1;
+        }
+        let hi = k;
+        let phase = lo & 15;
+        let base16 = cursor & !15;
+        let target = if (cursor & 15) <= phase { base16 + phase } else { base16 + 16 + phase };
+        let (new_lo, delta) = if target < lo { (target, (lo - target) as u32) } else { (lo, 0u32) };
+        let new_hi = new_lo + (hi - lo);
+        set_range(&mut pinned, new_lo, new_hi);
+        clusters.push((lo, hi, delta));
+        cursor = new_hi;
+    }
+    let max_pinned = cursor.max(out_args);
+
+    // 3. Collect live clean scalar slots and classify intra-BB-local vs cross-BB.
+    struct SlotInfo {
+        orig_off: u32,
+        sz: u8,
+        first_bb: u32,
+        multi_bb: bool,
+        first_op: u32,
+        last_op: u32,
+        read_before_write: bool,
+        has_write: bool,
+        cross_id: u32,
+        new_off: u32,
+    }
+    let mut slot_id = vec![u32::MAX; max_off];
+    let mut slots: Vec<SlotInfo> = Vec::with_capacity(256);
+    for i in 1..new_len {
+        let b = bb_of[i];
+        let (acc, n) = op_accesses(&ops[i]);
+        // Inspect inputs before outputs so read-modify-write ops record `read_before_write = true`.
+        for want_input in [true, false] {
+            for a in &acc[..n] {
+                if a.input != want_input {
+                    continue;
+                }
+                let off = slot_of(&ops[i], a.field) as usize;
+                let sz = a.size as usize;
+                if off < out_args || off >= max_off || sc.clean_size(off as u32, max_off) != sz as u8 {
+                    continue;
+                }
+                if is_set(&orig_pinned, off, off + sz) {
+                    continue;
+                }
+                let id = if slot_id[off] != u32::MAX {
+                    slot_id[off] as usize
+                } else {
+                    let nid = slots.len();
+                    slot_id[off] = nid as u32;
+                    slots.push(SlotInfo {
+                        orig_off: off as u32,
+                        sz: sz as u8,
+                        first_bb: b,
+                        multi_bb: false,
+                        first_op: i as u32,
+                        last_op: i as u32,
+                        read_before_write: a.input,
+                        has_write: !a.input,
+                        cross_id: u32::MAX,
+                        new_off: u32::MAX,
+                    });
+                    nid
+                };
+                let s = &mut slots[id];
+                if b != s.first_bb {
+                    s.multi_bb = true;
+                }
+                s.last_op = i as u32;
+                if !a.input {
+                    s.has_write = true;
+                }
+            }
+        }
+    }
+
+    let mut cross_slots: Vec<usize> = Vec::new();
+    let mut local_by_bb: Vec<Vec<usize>> = Vec::new();
+    for (id, s) in slots.iter_mut().enumerate() {
+        if !s.multi_bb && !s.read_before_write && s.has_write {
+            if local_by_bb.is_empty() {
+                local_by_bb.resize_with(n_bb, Vec::new);
+            }
+            local_by_bb[s.first_bb as usize].push(id);
+        } else {
+            s.cross_id = cross_slots.len() as u32;
+            cross_slots.push(id);
+        }
+    }
+
+    // 4. Exact backward CFG bitset liveness on cross-BB slots only.
+    let n_cross = cross_slots.len();
+    let cw = n_cross.div_ceil(64);
+    let mut bb_live = vec![0u64; n_bb * cw];
+    if n_cross > 0 {
+        let mut use_s = vec![0u64; n_bb * cw];
+        let mut def_s = vec![0u64; n_bb * cw];
+        let mut touch_s = vec![0u64; n_bb * cw];
+        for b in 0..n_bb {
+            let lo = bb_starts[b];
+            let hi = bb_starts.get(b + 1).copied().unwrap_or(new_len);
+            let base = b * cw;
+            for i in lo..hi {
+                let (acc, n) = op_accesses(&ops[i]);
+                for want_input in [true, false] {
+                    for a in &acc[..n] {
+                        if a.input != want_input {
+                            continue;
+                        }
+                        let off = slot_of(&ops[i], a.field) as usize;
+                        if off >= max_off || slot_id[off] == u32::MAX {
+                            continue;
+                        }
+                        let cid = slots[slot_id[off] as usize].cross_id;
+                        if cid == u32::MAX {
+                            continue;
+                        }
+                        let (w, bit) = ((cid as usize) >> 6, 1u64 << (cid & 63));
+                        touch_s[base + w] |= bit;
+                        if a.input {
+                            if (def_s[base + w] & bit) == 0 {
+                                use_s[base + w] |= bit;
+                            }
+                        } else if (use_s[base + w] & bit) == 0 {
+                            def_s[base + w] |= bit;
+                        }
+                    }
+                }
+            }
+        }
+        let mut live_in = vec![0u64; n_bb * cw];
+        let mut live_out = vec![0u64; n_bb * cw];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n_bb).rev() {
+                let base = b * cw;
+                for &sb in &succs[b] {
+                    let sbase = sb as usize * cw;
+                    for w in 0..cw {
+                        live_out[base + w] |= live_in[sbase + w];
+                    }
+                }
+                for w in 0..cw {
+                    let nin = use_s[base + w] | (live_out[base + w] & !def_s[base + w]);
+                    if nin != live_in[base + w] {
+                        live_in[base + w] = nin;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for i in 0..bb_live.len() {
+            bb_live[i] = live_in[i] | live_out[i] | touch_s[i];
+        }
+    }
+
+    let find_free = |occ: &[u64], sz: usize| -> Option<usize> {
+        let lim = scalar_lim.min(reach(sz as u32) as usize);
+        let mask = if sz == 8 { 0xFFu64 } else { (1u64 << sz) - 1 };
+        let mut off = out_args.next_multiple_of(sz);
+        while off + sz <= lim {
+            let w = occ[off >> 6];
+            if w == u64::MAX {
+                off = (((off >> 6) + 1) << 6).next_multiple_of(sz);
+                continue;
+            }
+            if (w & (mask << (off & 63))) == 0 {
+                return Some(off);
+            }
+            off += sz;
+        }
+        None
+    };
+
+    // 5. Assign cross-BB slots (size descending, then original offset) using per-BB interference bitsets.
+    let mut highest_byte = max_pinned;
+    if n_cross > 0 {
+        let bw = n_bb.div_ceil(64);
+        let mut cross_bb_bits = vec![0u64; n_cross * bw];
+        for b in 0..n_bb {
+            let base = b * cw;
+            for w in 0..cw {
+                let mut v = bb_live[base + w];
+                while v != 0 {
+                    let tz = v.trailing_zeros() as usize;
+                    let cid = (w << 6) + tz;
+                    cross_bb_bits[cid * bw + (b >> 6)] |= 1u64 << (b & 63);
+                    v &= v - 1;
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..n_cross).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let (sa, sb) = (&slots[cross_slots[a]], &slots[cross_slots[b]]);
+            sb.sz.cmp(&sa.sz).then_with(|| sa.orig_off.cmp(&sb.orig_off))
+        });
+        let mut placed: Vec<(usize, usize, usize)> = Vec::with_capacity(n_cross);
+        let mut occ = vec![0u64; n_byte_words];
+        for &cid in &order {
+            occ.copy_from_slice(&pinned);
+            let a_bits = &cross_bb_bits[cid * bw..(cid + 1) * bw];
+            for &(pcid, poff, psz) in &placed {
+                let b_bits = &cross_bb_bits[pcid * bw..(pcid + 1) * bw];
+                if (0..bw).any(|w| (a_bits[w] & b_bits[w]) != 0) {
+                    set_range(&mut occ, poff, poff + psz);
+                }
+            }
+            let sz = slots[cross_slots[cid]].sz as usize;
+            let Some(off) = find_free(&occ, sz) else {
+                return max_off;
+            };
+            slots[cross_slots[cid]].new_off = off as u32;
+            highest_byte = highest_byte.max(off + sz);
+            placed.push((cid, off, sz));
+        }
+    }
+
+    // 6. Assign intra-BB local slots independently per BB via linear scan.
+    if !local_by_bb.is_empty() {
+        let mut base_occ = vec![0u64; n_byte_words];
+        let mut occ = vec![0u64; n_byte_words];
+        let mut active: Vec<(u32, usize, usize)> = Vec::new();
+        for (b, locals) in local_by_bb.iter_mut().enumerate() {
+            if locals.is_empty() {
+                continue;
+            }
+            base_occ.copy_from_slice(&pinned);
+            if n_cross > 0 {
+                let base = b * cw;
+                for w in 0..cw {
+                    let mut v = bb_live[base + w];
+                    while v != 0 {
+                        let tz = v.trailing_zeros() as usize;
+                        let s = &slots[cross_slots[(w << 6) + tz]];
+                        let o = s.new_off as usize;
+                        set_range(&mut base_occ, o, o + s.sz as usize);
+                        v &= v - 1;
+                    }
+                }
+            }
+            locals.sort_unstable_by(|&a, &b| {
+                let (sa, sb) = (&slots[a], &slots[b]);
+                sa.first_op.cmp(&sb.first_op).then_with(|| sb.sz.cmp(&sa.sz)).then_with(|| sa.orig_off.cmp(&sb.orig_off))
+            });
+            active.clear();
+            for &id in locals.iter() {
+                let (first_op, last_op, sz) = (slots[id].first_op, slots[id].last_op, slots[id].sz as usize);
+                active.retain(|&(end, _, _)| end >= first_op);
+                occ.copy_from_slice(&base_occ);
+                for &(_, ao, asz) in &active {
+                    set_range(&mut occ, ao, ao + asz);
+                }
+                let Some(off) = find_free(&occ, sz) else {
+                    return max_off;
+                };
+                slots[id].new_off = off as u32;
+                highest_byte = highest_byte.max(off + sz);
+                active.push((last_op, off, sz));
+            }
+        }
+    }
+
+    let compacted_end = highest_byte.max(out_args);
+    let (new_frame, far_delta) = if has_far {
+        let new_far_base = compacted_end.next_multiple_of((far_align as usize).max(16));
+        let far_len = orig_frame - scalar_lim;
+        let nf = (new_far_base + far_len).next_multiple_of(16);
+        if new_far_base > scalar_lim || nf >= orig_frame {
+            return max_off;
+        }
+        (nf, (scalar_lim - new_far_base) as u32)
+    } else {
+        let nf = compacted_end.next_multiple_of(16);
+        if nf >= orig_frame {
+            return max_off;
+        }
+        (nf, 0u32)
+    };
+
+    // 7. Apply clean scalar remap, rigid pinned-cluster shifts, `Base::Far` slide, and shrink `OP_PROLOGUE`.
+    let cluster_delta = |off: usize| -> u32 {
+        let i = clusters.partition_point(|&(lo, _, _)| lo <= off);
+        if i > 0 {
+            let (lo, hi, delta) = clusters[i - 1];
+            if off >= lo && off < hi {
+                return delta;
+            }
+        }
+        0
+    };
+    let mut slot_remap = vec![u32::MAX; max_off];
+    for s in &slots {
+        if s.new_off != u32::MAX {
+            slot_remap[s.orig_off as usize] = s.new_off;
+        }
+    }
+    for op in &mut ops[1..new_len] {
+        match op.code {
+            OP_FRAMEADDR => {
+                let lo = op.a as usize;
+                if has_far && lo >= scalar_lim {
+                    op.a -= far_delta;
+                } else {
+                    op.a -= cluster_delta(lo);
+                }
+            }
+            OP_COPYN => {
+                op.d -= cluster_delta(op.d as usize);
+                op.a -= cluster_delta(op.a as usize);
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let old = slot_of(op, a.field) as usize;
+            if old < max_off && slot_remap[old] != u32::MAX {
+                *slot_mut(op, a.field) = slot_remap[old];
+            } else {
+                let d = cluster_delta(old);
+                if d != 0 {
+                    *slot_mut(op, a.field) -= d;
+                }
+            }
+        }
+    }
+    ops[0].a = new_frame as u32;
+    ops[0].b = 0;
+    ops[0].flags = if (new_frame as u64) >= concorde_codegen::builder::PROBE_MIN { 1 } else { 0 };
+
+    // 8. Refresh Pass A slot classification + exact `reads`/`writes` on the compacted frame for Passes D2–G.
+    let mut new_max_off = 0usize;
+    for op in &ops[1..new_len] {
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let off = slot_of(op, a.field) as usize;
+            if off < MAX_SLOT_TABLE {
+                new_max_off = new_max_off.max(off.saturating_add(a.size as usize).min(MAX_SLOT_TABLE));
+            }
+        }
+    }
+    if new_max_off == 0 {
+        return 0;
+    }
+    if sc.slot_epoch.len() < new_max_off {
+        let cap = new_max_off.next_power_of_two().min(MAX_SLOT_TABLE);
+        sc.slot_epoch.resize(cap, 0);
+        sc.slot_sz.resize(cap, 0);
+        sc.reads.resize(cap, 0);
+        sc.writes.resize(cap, 0);
+        sc.pin_bad.resize(cap, 0);
+        sc.pin_cached.resize(cap, 0);
+        sc.pin_seg.resize(cap, 0);
+        sc.pin_bb0.resize(cap, 0);
+    }
+    sc.epoch = sc.epoch.wrapping_add(1);
+    if sc.epoch == 0 {
+        sc.slot_epoch.fill(0);
+        sc.pin_bad.fill(0);
+        sc.epoch = 1;
+    }
+    let ep2 = sc.epoch;
+    for op in &ops[1..new_len] {
+        match op.code {
+            OP_FRAMEADDR => {
+                let lo = op.a as usize;
+                sc.poison_range(lo, lo.saturating_add(32), new_max_off);
+            }
+            OP_COPYN => {
+                let n = op.b.max(1) as usize;
+                let (d, a) = (op.d as usize, op.a as usize);
+                sc.poison_range(d, d.saturating_add(n), new_max_off);
+                sc.poison_range(a, a.saturating_add(n), new_max_off);
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let off = slot_of(op, a.field) as usize;
+            let sz = a.size as usize;
+            if off >= new_max_off {
+                continue;
+            }
+            if off.saturating_add(sz) > new_max_off || sz > 8 || !sz.is_power_of_two() {
+                sc.poison_range(off, off.saturating_add(sz), new_max_off);
+                continue;
+            }
+            sc.touch(off);
+            let cur = sc.slot_sz[off];
+            if cur == sz as u8 {
+                // Same clean width.
+            } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slot_epoch[k] != ep2 || sc.slot_sz[k] == 0) {
+                sc.slot_sz[off] = sz as u8;
+                for k in off + 1..off + sz {
+                    sc.slot_epoch[k] = ep2;
+                    sc.slot_sz[k] = 0xFE;
+                    sc.reads[k] = 0;
+                    sc.writes[k] = 0;
+                }
+            } else {
+                sc.poison_range(off, off + sz, new_max_off);
+            }
+            if a.input {
+                sc.reads[off] = sc.reads[off].saturating_add(1);
+            } else {
+                sc.writes[off] = sc.writes[off].saturating_add(1);
+            }
+        }
+    }
+    new_max_off
+}
+
 /// Pure slice implementation of Passes A–G (unit-testable without `MetalContext`); returns compacted `new_len`.
 pub(crate) fn optimize_ops(
     sc: &mut Scratch,
@@ -1766,6 +2352,7 @@ pub(crate) fn optimize_ops(
     unlimited: bool,
     after_b_finish: bool,
     is_x86: bool,
+    compact_cfg: Option<(u32, u32)>,
 ) -> usize {
     let len = ops.len();
     if len <= 2 || (!unlimited && len > NORMAL_MAX_OPS) {
@@ -2209,6 +2796,32 @@ pub(crate) fn optimize_ops(
         return new_len;
     }
 
+    // --- Pass D1.5: Oversized (`>= 4 KiB`) clean scalar frame compaction (zero cost on `< 4 KiB` frames) ---
+    if let Some((far_base, far_align)) = compact_cfg
+        && after_b_finish
+        && ops[0].code == OP_PROLOGUE
+        && ops[0].ty == TY_I64
+        && matches!(ops[0].flags & 7, 0 | 1)
+        && ops[0].b == 0
+        && ops[0].a >= 4096
+        && ops[0].a <= MAX_SLOT_TABLE as u32
+    {
+        max_off = compact_clean_scalar_slots(
+            sc,
+            ops,
+            new_len,
+            block_first_ops,
+            fn_start,
+            max_off,
+            is_x86,
+            far_base,
+            far_align,
+        );
+        if max_off == 0 {
+            return new_len;
+        }
+    }
+
     // --- Pass D2: Whole-function callee-saved (`x19..x26` on ARM64, `rbx, r12..r15` on x86_64) pinning ---
     pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86);
 
@@ -2443,9 +3056,9 @@ mod tests {
     fn ca(flags: u16) -> u16 { unpack_ca(flags) as u16 }
     fn cb(flags: u16) -> u16 { unpack_cb(flags) as u16 }
     fn fd(flags: u16) -> u16 { unpack_fd(flags) as u16 }
-    fn opt(sc: &mut Scratch, ops: &mut [Op]) -> usize { optimize_ops(sc, ops, &mut [], 0, false, true, false) }
+    fn opt(sc: &mut Scratch, ops: &mut [Op]) -> usize { optimize_ops(sc, ops, &mut [], 0, false, true, false, None) }
     fn opt_b(sc: &mut Scratch, ops: &mut [Op], blocks: &mut [u32], fn_start: usize) -> usize {
-        optimize_ops(sc, ops, blocks, fn_start, false, true, false)
+        optimize_ops(sc, ops, blocks, fn_start, false, true, false, None)
     }
 
     #[test]
@@ -2908,7 +3521,7 @@ mod tests {
             op(OP_ADD, TY_I64, 136, 112, 120), op(OP_ADD, TY_I64, 144, 136, 128),
             reti(TY_I64, 144),
         ];
-        let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, true);
+        let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, true, None);
         let mut pin_tags = std::collections::BTreeSet::new();
         for o in &ops[1..n] {
             for t in [ca(o.flags), cb(o.flags), fd(o.flags)] {
@@ -2923,5 +3536,76 @@ mod tests {
         for i in 1..=4 {
             assert!(!matches!(fd(ops[i].flags), 1 | 2), "op {i} clobbered incoming r8/r9 before OP_PARAM 4/5");
         }
+    }
+
+    #[test]
+    fn frame_compaction_shrinks_oversized_disjoint_scalars_and_preserves_loops_and_frameaddr() {
+        let mut sc = Scratch::default();
+        // Simulated 8 KiB recursive-parser frame:
+        // - `OP_FRAMEADDR` pinned at `[256, 288)`
+        // - Cross-BB loop accumulator at `4096` (live across backward branch)
+        // - 3 mutually-exclusive match arms with disjoint intra-BB temporaries at `5000..8000`
+        let mut ops = vec![
+            pro(8192),
+            prm(0, TY_I64, 4096),                 // 1: BB0 entry
+            op(OP_FRAMEADDR, TY_PTR, 5000, 256, 0), // 2: pinned [256, 288)
+            op(OP_STORE, TY_I64, 5000, 4096, 0),  // 3
+            op(OP_JMP_EQ, TY_I64, 1, 4096, 5008), // 4: -> arm B (blk 1)
+            // Arm A (BB1, op 5..9): uses high slots 6000, 6008, 6016
+            op(OP_CALL, TY_I64, 0, 1, 0),         // 5
+            op(OP_RETVAL, TY_I64, 6000, 0, 0),    // 6
+            op(OP_ADD, TY_I64, 6008, 6000, 4096), // 7
+            op(OP_COPY, TY_I64, 4096, 6008, 0),   // 8
+            op(OP_BR, TY_I8, 0, 2, 0),            // 9: -> merge (blk 2)
+            // Arm B (BB2, op 10..13): uses high slots 7000, 7008
+            op(OP_CALL, TY_I64, 0, 2, 0),         // 10
+            op(OP_RETVAL, TY_I64, 7000, 0, 0),    // 11
+            op(OP_SUB, TY_I64, 7008, 7000, 4096), // 12
+            op(OP_COPY, TY_I64, 4096, 7008, 0),   // 13
+            // Merge / loop back-edge (BB3, op 14..16): reads 4096, branches back to BB1 (blk 0)
+            op(OP_LOAD, TY_I64, 7500, 5000, 0),   // 14: reads 5000 (cross-BB) + updates 4096
+            op(OP_ADD, TY_I64, 4096, 4096, 7500), // 15
+            op(OP_JMP_NE, TY_I64, 0, 4096, 5008), // 16: backward edge -> blk 0 (op 5)
+            reti(TY_I64, 4096),                   // 17
+        ];
+        // Initialize 5008 in BB0 before the branch so it's cross-BB too.
+        ops.insert(2, kn(TY_I64, 5008, 7));
+        // Block targets: blk 0 -> op 6 (arm A), blk 1 -> op 11 (arm B), blk 2 -> op 15 (merge).
+        let mut blocks = vec![6u32, 11, 15];
+        let n = optimize_ops(&mut sc, &mut ops, &mut blocks, 0, false, true, false, Some((0, 16)));
+        // Frame must shrink dramatically from 8192 B down to <= 384 B!
+        assert!(ops[0].a < 512, "expected compacted frame < 512 B, got {}", ops[0].a);
+        // `OP_FRAMEADDR` cluster `[256, 288)` shifts rigidly by a multiple of 16 bytes (preserving alignment & bounds).
+        let fa = ops[1..n].iter().find(|o| o.code == OP_FRAMEADDR).expect("OP_FRAMEADDR present");
+        assert!(fa.a >= 192 && fa.a <= 256 && (256 - fa.a).is_multiple_of(16), "bad relocated fa.a={}", fa.a);
+        // No clean scalar slot may overlap `[0, 192)` or relocated `[fa.a, fa.a + 32)`, nor collide with cross-BB slots.
+        let param_slot = ops[1].d;
+        assert!(param_slot >= 192 && (param_slot + 8 <= fa.a || param_slot >= fa.a + 32));
+        assert_ne!(fa.d, param_slot, "cross-BB `5000` and `4096` are live simultaneously and must not collide");
+
+        // Also verify high `Base::Fr` cluster (`[6400, 6432)` with direct field store at `+8`) AND contiguous
+        // `Base::Far` block (`[8000, 8192)`) both compact cleanly below 512 B with exact internal offsets!
+        let mut far_ops = vec![
+            pro(8192),
+            prm(0, TY_I64, 4096),
+            op(OP_COPY, TY_I64, 6408, 4096, 0),
+            op(OP_FRAMEADDR, TY_PTR, 5000, 6400, 0),
+            op(OP_FRAMEADDR, TY_PTR, 5008, 8000, 0),
+            op(OP_FRAMEADDR, TY_PTR, 5016, 8048, 0),
+            op(OP_LOAD, TY_I64, 6000, 5000, 8),
+            op(OP_STORE, TY_I64, 5008, 6000, 0),
+            op(OP_LOAD, TY_I64, 6008, 5016, 0),
+            op(OP_ADD, TY_I64, 6016, 6008, 4096),
+            reti(TY_I64, 6016),
+        ];
+        let fn2 = optimize_ops(&mut sc, &mut far_ops, &mut [], 0, false, true, false, Some((8000, 16)));
+        assert!(far_ops[0].a < 512, "expected compacted cluster+Base::Far frame < 512 B, got {}", far_ops[0].a);
+        let fas: Vec<u32> = far_ops[1..fn2].iter().filter(|o| o.code == OP_FRAMEADDR).map(|o| o.a).collect();
+        assert_eq!(fas.len(), 3);
+        let cp_dst = far_ops[1..fn2].iter().find(|o| o.code == OP_COPY).expect("cluster store").d;
+        assert_eq!(cp_dst - fas[0], 8, "direct field store inside relocated Base::Fr cluster must keep +8 offset");
+        assert!(fas[0] >= 192 && (6400 - fas[0]).is_multiple_of(16));
+        assert_eq!(fas[2] - fas[1], 48, "relative offset inside Base::Far block must stay exact");
+        assert!(fas[1] >= fas[0] + 32 && fas[1] < 384 && (fas[1] as usize).is_multiple_of(16));
     }
 }

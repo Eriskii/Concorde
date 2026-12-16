@@ -133,20 +133,25 @@ pub(crate) fn start(
     let threads = std::env::var("CONCORDE_BORROWCK_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| sched.borrowck_threads())
+        .unwrap_or_else(|| if cfg.check_only { sched.threads.clamp(1, 8) } else { sched.borrowck_threads() })
         .clamp(1, sched.threads.max(1));
     let has_gpu = sched.caps.has_gpu();
     let timings = cfg.timings;
+    let check_only = cfg.check_only;
     let list = ordered;
-    let lower_done = Arc::new(AtomicBool::new(false));
+    let lower_done = Arc::new(AtomicBool::new(check_only));
     let done_flag = lower_done.clone();
     let Ok(handle) = std::thread::Builder::new()
         .name("borrowck".into())
         .spawn(move || {
             // Run at `Default` QoS while lowering shards are active (uses idle P-cores during single-threaded session
             // setup / merge tails without preempting `UserInitiated` lowering), promoting to `UserInitiated` once
-            // lowering finishes.
-            Qos::Default.set_current();
+            // lowering finishes (or immediately on `check_only` where no lowering runs).
+            if check_only {
+                Qos::UserInitiated.set_current();
+            } else {
+                Qos::Default.set_current();
+            }
             let t = Instant::now();
             let _s = trace::span("borrowck");
             let (ents, pool) = (snap.ents(), snap.pool());
@@ -298,6 +303,7 @@ pub(crate) fn finish(
     ex: &concorde_expand::driver::Expander,
     facts: &Facts,
     user_file: &str,
+    json_errors: bool,
 ) -> Result<Vec<Arc<TypedBody>>, String> {
     let Some(mut r) = r else { return Ok(vec![]) };
     r.promote();
@@ -330,16 +336,18 @@ pub(crate) fn finish(
                 .then(|| facts.syms.get(tb.body.payload[e.subject as usize] as usize))
                 .flatten();
             let what = concorde_borrowck::code_name(e.code);
+            let code_s = format!("E{:04}", e.code);
             let msg = match name {
-                Some(n) => format!("error[E{:04}]: {what} (`{n}`)", e.code),
-                None => format!("error[E{:04}]: {what}", e.code),
+                Some(n) => format!("{what} (`{n}`)"),
+                None => what.to_string(),
             };
-            let at = places.node(&tb.body, e.node);
+            let at = places.node_span(&tb.body, e.node);
             if list_path.is_some() {
-                lines.push(format!("{k}\t{}\t{item}\t{}\t{msg}\t{} (node {})", e.code, at.as_deref().unwrap_or("?"), e.msg, e.node));
+                let at_s = at.as_ref().map_or_else(|| "?".to_string(), crate::errors::SpanLoc::display_at);
+                lines.push(format!("{k}\t{}\t{item}\t{at_s}\terror[{code_s}]: {msg}\t{} (node {})", e.code, e.msg, e.node));
             }
             if is_own {
-                own_errors.push((msg, at, item.to_string()));
+                own_errors.push((code_s, msg, at, item.to_string()));
             }
         }
     }
@@ -373,12 +381,8 @@ pub(crate) fn finish(
     if own_errors.is_empty() || r.mode == Mode::Silent {
         return Ok(done.bodies);
     }
-    for (msg, at, item) in &own_errors {
-        eprintln!("{msg}");
-        match at {
-            Some(at) => eprintln!("  --> {at} (in `{item}`)"),
-            None => eprintln!("  --> in `{item}`"),
-        }
+    for (code_s, msg, at, item) in &own_errors {
+        crate::errors::emit_diagnostic(json_errors, Some(code_s), msg, at.as_ref(), item);
     }
     if r.mode == Mode::Report {
         eprintln!(

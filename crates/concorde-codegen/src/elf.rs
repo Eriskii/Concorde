@@ -14,12 +14,13 @@ use std::mem::MaybeUninit;
 use std::path::Path;
 use std::time::Instant;
 
-use concorde_cpu::{FxMap, shared_pool};
+use concorde_cpu::{FxMap, FxSet, shared_pool};
 use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuBackend, CpuTimes, par_chunks, write_file};
+use crate::elf_link::{LinkLayout, LinkedArchives, link_archives};
 use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget};
-use crate::macho::check_ids;
+use crate::macho::check_ids_opt;
 use crate::macho_fixups::par_copy_bytes;
 use crate::opcodes::*;
 use crate::strip::{Funcs, tlv_ranges};
@@ -74,6 +75,7 @@ const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
 const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
+const DT_SONAME: u64 = 14;
 const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
 const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -87,6 +89,7 @@ const R_X86_64_RELATIVE: u64 = 8;
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STT_NOTYPE: u8 = 0;
+const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 
 const EHDR_SIZE: u64 = 64;
@@ -132,7 +135,7 @@ impl ElfArch {
     }
 }
 
-/// Target ELF executable flavor.
+/// Target ELF artifact flavor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElfKind {
     /// Dynamic PIE (`ET_DYN`), `/lib/ld-linux-aarch64.so.1`, `DT_NEEDED: libc.so.6, libm.so.6, libgcc_s.so.1`.
@@ -141,11 +144,17 @@ pub enum ElfKind {
     LinuxMusl,
     /// Static bare-metal executable (`ET_EXEC`), no `PT_INTERP` / `PT_DYNAMIC`, `e_entry` directly at `entry_func`.
     BareMetal,
+    /// Shared library (`ET_DYN` `.so`), `e_entry = 0`, no `PT_INTERP`, `DT_SONAME`, `.dynsym` + `.gnu.hash` exports.
+    SharedLib,
 }
 
 impl ElfKind {
     const fn is_dynamic(self) -> bool {
         !matches!(self, ElfKind::BareMetal)
+    }
+
+    const fn is_shared(self) -> bool {
+        matches!(self, ElfKind::SharedLib)
     }
 
     const fn interp(self, arch: ElfArch) -> Option<&'static [u8]> {
@@ -154,7 +163,7 @@ impl ElfKind {
             (ElfKind::LinuxMusl, ElfArch::Aarch64) => Some(b"/lib/ld-musl-aarch64.so.1\0"),
             (ElfKind::LinuxGnu, ElfArch::X86_64) => Some(b"/lib64/ld-linux-x86-64.so.2\0"),
             (ElfKind::LinuxMusl, ElfArch::X86_64) => Some(b"/lib/ld-musl-x86_64.so.1\0"),
-            (ElfKind::BareMetal, _) => None,
+            (ElfKind::BareMetal | ElfKind::SharedLib, _) => None,
         }
     }
 
@@ -162,7 +171,7 @@ impl ElfKind {
         match self {
             ElfKind::LinuxGnu => &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
             ElfKind::LinuxMusl => &["libc.so"],
-            ElfKind::BareMetal => &[],
+            ElfKind::BareMetal | ElfKind::SharedLib => &[],
         }
     }
 }
@@ -178,6 +187,8 @@ pub struct ElfConfig {
     pub dead_strip: bool,
     /// Base virtual address for `BareMetal` (`ET_EXEC`); ignored for dynamic PIE (`ET_DYN`), which uses `0`.
     pub base_vaddr: u64,
+    /// Emit a zero-`PT_INTERP` static-PIE `ET_DYN` when `true` and zero dynamic imports remain (`+crt-static`).
+    pub static_pie: bool,
 }
 
 impl ElfConfig {
@@ -187,6 +198,7 @@ impl ElfConfig {
         strip_syms: false,
         dead_strip: true,
         base_vaddr: 0,
+        static_pie: false,
     };
     pub const AARCH64_LINUX_MUSL: Self = Self {
         arch: ElfArch::Aarch64,
@@ -194,6 +206,7 @@ impl ElfConfig {
         strip_syms: false,
         dead_strip: true,
         base_vaddr: 0,
+        static_pie: false,
     };
     pub const AARCH64_NONE: Self = Self {
         arch: ElfArch::Aarch64,
@@ -201,6 +214,7 @@ impl ElfConfig {
         strip_syms: false,
         dead_strip: true,
         base_vaddr: 0x4000_0000,
+        static_pie: false,
     };
     pub const X86_64_LINUX_GNU: Self = Self {
         arch: ElfArch::X86_64,
@@ -208,6 +222,7 @@ impl ElfConfig {
         strip_syms: false,
         dead_strip: true,
         base_vaddr: 0,
+        static_pie: false,
     };
     pub const X86_64_LINUX_MUSL: Self = Self {
         arch: ElfArch::X86_64,
@@ -215,6 +230,23 @@ impl ElfConfig {
         strip_syms: false,
         dead_strip: true,
         base_vaddr: 0,
+        static_pie: false,
+    };
+    pub const AARCH64_LINUX_CDYLIB: Self = Self {
+        arch: ElfArch::Aarch64,
+        kind: ElfKind::SharedLib,
+        strip_syms: false,
+        dead_strip: true,
+        base_vaddr: 0,
+        static_pie: false,
+    };
+    pub const X86_64_LINUX_CDYLIB: Self = Self {
+        arch: ElfArch::X86_64,
+        kind: ElfKind::SharedLib,
+        strip_syms: false,
+        dead_strip: true,
+        base_vaddr: 0,
+        static_pie: false,
     };
 }
 
@@ -706,20 +738,27 @@ fn collect_live_relocs(m: &ModuleBuf, funcs: Option<&Funcs>) -> (Vec<Reloc>, Vec
     (data_relocs, tdata_relocs)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DynExport {
+    Func(u32),
+    Data(u32),
+}
+
 fn compile_inner(
     m: &mut ModuleBuf,
     cfg: ElfConfig,
     out_path: Option<&Path>,
     mut gpu: Option<&mut MetalContext>,
 ) -> Result<(Option<Vec<u8>>, CpuTimes), CompileError> {
-    check_ids(m).map_err(CompileError::Other)?;
+    let is_shared = cfg.kind.is_shared();
+    check_ids_opt(m, !is_shared).map_err(CompileError::Other)?;
 
     let t_all = Instant::now();
     let mut tm = CpuTimes::default();
     let pool = shared_pool();
     let is_dyn = cfg.kind.is_dynamic();
     let is_x86 = cfg.arch == ElfArch::X86_64;
-    // 64 KiB segment alignment for ARM64 Linux PIE (4K/16K/64K kernels); 4 KiB for x86_64 Linux & bare-metal.
+    // 64 KiB segment alignment for ARM64 Linux PIE/SO (4K/16K/64K kernels); 4 KiB for x86_64 Linux & bare-metal.
     let seg_align: u64 = if is_dyn && !is_x86 { 0x1_0000 } else { 0x1000 };
     let base_vaddr: u64 = if is_dyn { 0 } else { cfg.base_vaddr };
 
@@ -873,60 +912,13 @@ fn compile_inner(
     eh_frame_size += 4; // 0-length terminator
     let eh_frame_hdr_size = if live_fns.is_empty() { 0usize } else { 12 + 8 * live_fns.len() };
 
-    // 6. Dynamic tables (`.interp`, `.dynstr`, `.dynsym`, `.gnu.hash`, `.rela.dyn`, `.dynamic`, `.got`).
+    // 6. Optional in-memory `.a`/`.o` static archive linking (`0.00 ms` when `m.static_archives` is empty)
+    //    + dynamic tables (`.interp`, `.dynstr`, `.dynsym`, `.gnu.hash`, `.rela.dyn`, `.dynamic`, `.got`).
     let (data_relocs, tdata_relocs) = collect_live_relocs(m, fr);
 
-    let mut dynstr = StrTab::new();
-    // Map GOT slot index `i` -> dynsym index (`0` if unused/dead).
-    let mut got_dynsym: Vec<u32> = vec![0; m.imports.len()];
-    let mut imp_sym_names: Vec<u32> = Vec::new(); // dynstr offsets for undefined dynsym entries `1..`
-    let mut lsm_got_slot: usize = 0;
-    let mut got_slots: usize = m.imports.len();
-    let mut needed_offs: Vec<u32> = Vec::new();
-    let mut live_exports: Vec<(&str, u32)> = Vec::new();
-
-    if is_dyn {
-        for &lib in cfg.kind.default_needed() {
-            needed_offs.push(dynstr.add(lib));
-        }
-        for d in &m.dylibs {
-            if !d.is_empty() && !d.ends_with(".dylib") && !d.contains("libSystem") {
-                needed_offs.push(dynstr.add(d));
-            }
-        }
-
-        let mut name_to_dynsym: FxMap<&str, u32> = FxMap::default();
-        let mut lsm_existing_slot: Option<usize> = None;
-        for (i, name) in m.imports.iter().enumerate() {
-            if !live_imp[i] || name.is_empty() || name == "__tlv_bootstrap" {
-                continue;
-            }
-            if name == "__libc_start_main" && lsm_existing_slot.is_none() {
-                lsm_existing_slot = Some(i);
-            }
-            let sym_idx = *name_to_dynsym.entry(name.as_str()).or_insert_with(|| {
-                let off = dynstr.add(name);
-                imp_sym_names.push(off);
-                imp_sym_names.len() as u32
-            });
-            got_dynsym[i] = sym_idx;
-        }
-
-        // Ensure `__libc_start_main` has a GOT slot for our built-in `_start` CRT stub.
-        if let Some(slot) = lsm_existing_slot {
-            lsm_got_slot = slot;
-        } else {
-            lsm_got_slot = m.imports.len();
-            got_slots = m.imports.len() + 1;
-            let sym_idx = *name_to_dynsym.entry("__libc_start_main").or_insert_with(|| {
-                let off = dynstr.add("__libc_start_main");
-                imp_sym_names.push(off);
-                imp_sym_names.len() as u32
-            });
-            got_dynsym.push(sym_idx);
-        }
-
-        // Live exported functions (defined global symbols in `.dynsym` + `.gnu.hash`).
+    // Collect live exported functions & statics (used by `.dynsym`, `.gnu.hash`, `.symtab`, and `elf_link`).
+    let mut live_exports: Vec<(&str, DynExport)> = Vec::new();
+    if is_dyn || !m.static_archives.is_empty() {
         for (name, f) in &m.exports {
             if name.is_empty() || name.contains('\0') {
                 continue;
@@ -944,11 +936,147 @@ fn compile_inner(
                 }
             };
             if live {
-                live_exports.push((name.as_str(), *f));
+                live_exports.push((name.as_str(), DynExport::Func(*f)));
+            }
+        }
+        for &(ref name, off) in &m.data_exports {
+            if !name.is_empty() && !name.contains('\0') && (off as usize) <= m.data.len() {
+                live_exports.push((name.as_str(), DynExport::Data(off)));
             }
         }
         live_exports.sort_unstable_by_key(|x| x.0);
         live_exports.dedup_by_key(|x| x.0);
+    }
+
+    let linked: LinkedArchives = if !m.static_archives.is_empty() {
+        let mut init_needs: Vec<String> = Vec::new();
+        for (i, name) in m.imports.iter().enumerate() {
+            if live_imp[i] && !name.is_empty() && name != "__tlv_bootstrap" {
+                init_needs.push(name.clone());
+            }
+        }
+        if cfg.static_pie && !is_shared && is_dyn {
+            init_needs.push("_start".to_string());
+        }
+        let mut concorde_def: FxSet<String> = live_exports.iter().map(|&(n, _)| n.to_string()).collect();
+        if !is_shared && (m.entry_func as usize) < m.n_funcs {
+            concorde_def.insert("main".to_string());
+        }
+        link_archives(&m.static_archives, cfg.arch, &init_needs, &concorde_def).map_err(CompileError::Other)?
+    } else {
+        LinkedArchives::default()
+    };
+    let has_linked = !linked.is_empty();
+
+    let mut dynstr = StrTab::new();
+    // Map GOT slot index `i` -> dynsym index (`0` if unused/dead or statically resolved by `elf_link`).
+    let mut got_dynsym: Vec<u32> = vec![0; m.imports.len()];
+    // GOT slots resolved statically to a linked `.a` or Concorde symbol: `(slot_idx, symbol_name)`.
+    let mut got_static: Vec<(usize, String)> = Vec::new();
+    let mut got_slot_of: FxMap<String, usize> = FxMap::default();
+    let mut imp_sym_names: Vec<u32> = Vec::new(); // dynstr offsets for undefined dynsym entries `1..`
+    let mut lsm_got_slot: usize = 0;
+    let mut got_slots: usize = m.imports.len();
+    let mut needed_offs: Vec<u32> = Vec::new();
+    let mut soname_off: u32 = 0;
+
+    // Resolve `m.imports` against `linked` first so statically-satisfied imports vanish from `.dynsym`.
+    let mut name_to_dynsym: FxMap<String, u32> = FxMap::default();
+    let mut lsm_existing_slot: Option<usize> = None;
+    for (i, name) in m.imports.iter().enumerate() {
+        if !live_imp[i] || name.is_empty() || name == "__tlv_bootstrap" {
+            continue;
+        }
+        got_slot_of.entry(name.clone()).or_insert(i);
+        if linked.defined.contains_key(name) {
+            got_static.push((i, name.clone()));
+            continue;
+        }
+        if is_dyn {
+            if name == "__libc_start_main" && lsm_existing_slot.is_none() {
+                lsm_existing_slot = Some(i);
+            }
+            let sym_idx = *name_to_dynsym.entry(name.clone()).or_insert_with(|| {
+                let off = dynstr.add(name);
+                imp_sym_names.push(off);
+                imp_sym_names.len() as u32
+            });
+            got_dynsym[i] = sym_idx;
+        }
+    }
+    // Allocate GOT slots for any symbols requested by linked `.o` members (`GOTPCREL` / `ADR_GOT_PAGE` / PLT).
+    for name in &linked.got_syms {
+        if got_slot_of.contains_key(name) {
+            continue;
+        }
+        let slot = got_slots;
+        got_slots += 1;
+        got_dynsym.push(0);
+        got_slot_of.insert(name.clone(), slot);
+        if linked.defined.contains_key(name) || live_exports.iter().any(|&(n, _)| n == name.as_str()) {
+            got_static.push((slot, name.clone()));
+        } else if is_dyn {
+            let sym_idx = *name_to_dynsym.entry(name.clone()).or_insert_with(|| {
+                let off = dynstr.add(name);
+                imp_sym_names.push(off);
+                imp_sym_names.len() as u32
+            });
+            got_dynsym[slot] = sym_idx;
+        }
+    }
+    // Any remaining undefined symbols pulled in by linked `.o` members that did not already get a GOT slot.
+    for name in &linked.dyn_imports {
+        if is_dyn && !name_to_dynsym.contains_key(name) {
+            let off = dynstr.add(name);
+            imp_sym_names.push(off);
+            let sym_idx = imp_sym_names.len() as u32;
+            name_to_dynsym.insert(name.clone(), sym_idx);
+        }
+    }
+
+    // Static-PIE (`+crt-static`): emit zero-`PT_INTERP` `ET_DYN` when 0 dynamic imports remain.
+    let effective_static_pie = is_dyn && !is_shared && cfg.static_pie && imp_sym_names.is_empty();
+    let has_interp = is_dyn && !is_shared && !effective_static_pie;
+    let has_crt_stub = has_interp;
+    let has_got = is_dyn || has_linked;
+
+    if is_dyn {
+        if is_shared {
+            let soname = out_path
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("libconcorde.so");
+            soname_off = dynstr.add(soname);
+            if !imp_sym_names.is_empty() {
+                needed_offs.push(dynstr.add("libc.so.6"));
+            }
+        } else if !effective_static_pie {
+            for &lib in cfg.kind.default_needed() {
+                needed_offs.push(dynstr.add(lib));
+            }
+        }
+        if !effective_static_pie {
+            for d in &m.dylibs {
+                if !d.is_empty() && !d.ends_with(".dylib") && !d.contains("libSystem") {
+                    needed_offs.push(dynstr.add(d));
+                }
+            }
+        }
+        // Ensure `__libc_start_main` has a GOT slot for our built-in `_start` CRT stub on dynamic executables.
+        if has_crt_stub {
+            if let Some(slot) = lsm_existing_slot {
+                lsm_got_slot = slot;
+            } else {
+                lsm_got_slot = got_slots;
+                got_slots += 1;
+                let sym_idx = *name_to_dynsym.entry("__libc_start_main".to_string()).or_insert_with(|| {
+                    let off = dynstr.add("__libc_start_main");
+                    imp_sym_names.push(off);
+                    imp_sym_names.len() as u32
+                });
+                got_dynsym.push(sym_idx);
+            }
+        }
     }
 
     // Build `.gnu.hash` structure (sorts `live_exports` by bucket).
@@ -958,12 +1086,12 @@ fn compile_inner(
     } else {
         (live_exports.len() as u32).next_power_of_two().max(1)
     };
-    let mut export_entries: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(live_exports.len()); // (bucket, hash, dynstr_off, func_id)
-    for &(name, f) in &live_exports {
+    let mut export_entries: Vec<(u32, u32, u32, DynExport)> = Vec::with_capacity(live_exports.len());
+    for &(name, kind) in &live_exports {
         let h = gnu_hash(name.as_bytes());
         let b = h % gnu_nbuckets;
         let off = dynstr.add(name);
-        export_entries.push((b, h, off, f));
+        export_entries.push((b, h, off, kind));
     }
     export_entries.sort_by_key(|e| (e.0, e.3));
 
@@ -978,27 +1106,29 @@ fn compile_inner(
     let dynstr_size = if is_dyn { dynstr.bytes.len() } else { 0 };
 
     let n_glob_dat = if is_dyn { got_dynsym.iter().filter(|&&s| s != 0).count() } else { 0 };
-    let n_relative = if is_dyn { data_relocs.len() + tdata_relocs.len() } else { 0 };
+    let n_relative =
+        if is_dyn { data_relocs.len() + tdata_relocs.len() + linked.n_data_relatives + got_static.len() } else { 0 };
     let n_relas = n_relative + n_glob_dat;
     let rela_size = n_relas * RELA_SIZE as usize;
 
     // Count dynamic entries for `.dynamic`.
     let n_dyn_entries = if is_dyn {
         needed_offs.len()
+            + usize::from(soname_off != 0) // DT_SONAME
             + 5 // DT_GNU_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT
             + if n_relas > 0 { 3 } else { 0 } // DT_RELA, DT_RELASZ, DT_RELAENT
             + if n_relative > 0 { 1 } else { 0 } // DT_RELACOUNT
-            + 1 // DT_FLAGS_1 (DF_1_PIE)
+            + usize::from(!is_shared) // DT_FLAGS_1 (DF_1_PIE on executables only, never on `.so`!)
             + 1 // DT_NULL
     } else {
         0
     };
     let dynamic_size = n_dyn_entries * DYN_SIZE as usize;
-    let got_size = if is_dyn { got_slots * 8 } else { 0 };
+    let got_size = if has_got { got_slots * 8 } else { 0 };
 
     // Count program headers ahead of time so Segment 0 offsets are exact.
     let n_phdrs: u64 = (if is_dyn { 1 } else { 0 }) // PT_PHDR
-        + (if is_dyn { 1 } else { 0 }) // PT_INTERP
+        + (if has_interp { 1 } else { 0 }) // PT_INTERP
         + 3 // PT_LOAD (RO, RX, RW)
         + (if is_dyn { 1 } else { 0 }) // PT_DYNAMIC
         + (if has_tls { 1 } else { 0 }) // PT_TLS
@@ -1006,9 +1136,9 @@ fn compile_inner(
         + 1; // PT_GNU_STACK
 
     // 7. Exact file & virtual address layout.
-    // --- Segment 0 (PF_R): Ehdr + Phdr[] + dynamic RO metadata + .rodata + unwind tables ---
+    // --- Segment 0 (PF_R): Ehdr + Phdr[] + dynamic RO metadata + .rodata (+ ext_rodata) + unwind tables ---
     let mut cur: u64 = EHDR_SIZE + n_phdrs * PHDR_SIZE;
-    let interp_bytes = cfg.kind.interp(cfg.arch).unwrap_or(&[]);
+    let interp_bytes = if has_interp { cfg.kind.interp(cfg.arch).unwrap_or(&[]) } else { &[] };
     let interp_off = cur;
     if !interp_bytes.is_empty() {
         cur += interp_bytes.len() as u64;
@@ -1031,7 +1161,12 @@ fn compile_inner(
         cur = rela_off + rela_size as u64;
     }
     let rodata_off = align_up(cur, 16);
-    let rodata_size = m.rodata.len() as u64;
+    let ext_rodata_off = align_up(rodata_off + m.rodata.len() as u64, 16);
+    let rodata_size = if linked.rodata.is_empty() {
+        m.rodata.len() as u64
+    } else {
+        (ext_rodata_off - rodata_off) + linked.rodata.len() as u64
+    };
     cur = rodata_off + rodata_size;
 
     let eh_frame_hdr_off = align_up(cur, 4);
@@ -1045,18 +1180,23 @@ fn compile_inner(
     cur = gcc_except_off + gcc_except_size;
     let seg0_filesz = cur;
 
-    // --- Segment 1 (PF_R | PF_X): .text ([_start stub] + compiled code) ---
+    // --- Segment 1 (PF_R | PF_X): .text ([_start stub] + compiled code [+ ext_text]) ---
     let text_off = align_up(seg0_filesz, seg_align);
-    let stub_bytes = if is_dyn { CRT_STUB_BYTES } else { 0 };
+    let stub_bytes = if has_crt_stub { CRT_STUB_BYTES } else { 0 };
     let code_off = text_off + stub_bytes;
     let code_bytes = match (&arm_plan, &x86_plan) {
         (Some(p), _) => 4 * p.total_words as u64,
         (_, Some(p)) => p.total_bytes as u64,
         _ => 0,
     };
-    let text_size = stub_bytes + code_bytes;
+    let ext_text_off = align_up(code_off + code_bytes, 16);
+    let text_size = if linked.text.is_empty() {
+        stub_bytes + code_bytes
+    } else {
+        (ext_text_off - text_off) + linked.text.len() as u64
+    };
 
-    // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data ---
+    // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data (+ ext_data) [+ .bss] ---
     let rw_off = align_up(text_off + text_size, seg_align);
     let mut rw_cur = rw_off;
 
@@ -1069,21 +1209,31 @@ fn compile_inner(
         rw_cur = dynamic_off + dynamic_size as u64;
     }
     let got_off = align_up(rw_cur, 8);
-    if is_dyn {
+    if has_got {
         rw_cur = got_off + got_size as u64;
     }
     let data_off = align_up(rw_cur, 16);
-    let data_size = m.data.len() as u64;
+    let ext_data_off = align_up(data_off + m.data.len() as u64, 16);
+    let data_size = if linked.data.is_empty() {
+        m.data.len() as u64
+    } else {
+        (ext_data_off - data_off) + linked.data.len() as u64
+    };
     rw_cur = data_off + data_size;
     let rw_filesz = (rw_cur - rw_off).max(1);
-    let rw_memsz = rw_filesz;
+    let bss_off = align_up(rw_cur, 16);
+    let rw_memsz = if linked.bss_size > 0 { (bss_off - rw_off) + linked.bss_size } else { rw_filesz };
 
-    // Virtual addresses (for PIE, base_vaddr == 0 so vaddr == file_off!).
+    // Virtual addresses (for PIE/SO, base_vaddr == 0 so vaddr == file_off!).
     let text_vaddr = base_vaddr + text_off;
     let code_vaddr = base_vaddr + code_off;
+    let ext_text_vaddr = base_vaddr + ext_text_off;
     let rodata_vaddr = base_vaddr + rodata_off;
+    let ext_rodata_vaddr = base_vaddr + ext_rodata_off;
     let got_vaddr = base_vaddr + got_off;
     let data_vaddr = base_vaddr + data_off;
+    let ext_data_vaddr = base_vaddr + ext_data_off;
+    let bss_vaddr = base_vaddr + bss_off;
     let tdata_vaddr = base_vaddr + tdata_off;
     let dynamic_vaddr = base_vaddr + dynamic_off;
     let eh_frame_hdr_vaddr = base_vaddr + eh_frame_hdr_off;
@@ -1096,8 +1246,8 @@ fn compile_inner(
     let mut strtab = StrTab::new();
     // Local symbols (one per live named function in code order): `(strtab_off, live_fn_idx)`
     let mut local_syms: Vec<(u32, usize)> = Vec::new();
-    let mut global_syms: Vec<(u32, u64, u64)> = Vec::new(); // (strtab_off, value, size) - patched after emit!
-    let mut sym_exports: Vec<(u32, u32)> = Vec::new(); // (strtab_off, func_id)
+    let mut global_syms: Vec<(u32, u64, u64)> = Vec::new(); // (strtab_off, value, size)
+    let mut sym_exports: Vec<(u32, DynExport)> = Vec::new(); // (strtab_off, DynExport)
 
     if !cfg.strip_syms {
         let mut first_name: Vec<Option<&str>> = vec![None; live_fns.len()];
@@ -1119,13 +1269,13 @@ fn compile_inner(
                 local_syms.push((off, idx));
             }
         }
-        if is_dyn {
+        if has_crt_stub {
             let off = strtab.add("_start");
             global_syms.push((off, text_vaddr, CRT_STUB_BYTES));
         }
-        for &(name, fid) in &live_exports {
+        for &(name, kind) in &live_exports {
             let off = strtab.add(name);
-            sym_exports.push((off, fid));
+            sym_exports.push((off, kind));
         }
     }
 
@@ -1146,7 +1296,7 @@ fn compile_inner(
         idx
     };
 
-    if is_dyn {
+    if has_interp {
         add_shdr(
             &mut shdrs,
             ".interp",
@@ -1384,6 +1534,8 @@ fn compile_inner(
                 sh_entsize: DYN_SIZE,
             },
         );
+    }
+    if has_got {
         add_shdr(
             &mut shdrs,
             ".got",
@@ -1401,7 +1553,7 @@ fn compile_inner(
             },
         );
     }
-    add_shdr(
+    let data_shndx = add_shdr(
         &mut shdrs,
         ".data",
         Shdr {
@@ -1417,6 +1569,24 @@ fn compile_inner(
             sh_entsize: 0,
         },
     );
+    if linked.bss_size > 0 {
+        add_shdr(
+            &mut shdrs,
+            ".bss",
+            Shdr {
+                sh_name: 0,
+                sh_type: SHT_NOBITS,
+                sh_flags: SHF_ALLOC | SHF_WRITE,
+                sh_addr: bss_vaddr,
+                sh_offset: bss_off,
+                sh_size: linked.bss_size,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 16,
+                sh_entsize: 0,
+            },
+        );
+    }
     if !cfg.strip_syms {
         let symtab_shndx = add_shdr(
             &mut shdrs,
@@ -1509,9 +1679,9 @@ fn compile_inner(
         unreachable!();
     }
 
-    // Emit `_start` stub at `text_off` for dynamic Linux executables.
+    // Emit `_start` stub at `text_off` for dynamic Linux executables (omitted for `.so` & static-PIE).
     let main_vaddr = code_vaddr + entry_byte_off;
-    if is_dyn {
+    if has_crt_stub {
         let lsm_got_vaddr = got_vaddr + 8 * lsm_got_slot as u64;
         if is_x86 {
             let stub = emit_x86_64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
@@ -1578,7 +1748,17 @@ fn compile_inner(
     out[16..18].copy_from_slice(&(if is_dyn { ET_DYN } else { ET_EXEC }).to_le_bytes());
     out[18..20].copy_from_slice(&cfg.arch.machine().to_le_bytes());
     out[20..24].copy_from_slice(&1u32.to_le_bytes());
-    let e_entry = if is_dyn { text_vaddr } else { main_vaddr };
+    let e_entry = if is_shared {
+        0
+    } else if has_crt_stub {
+        text_vaddr
+    } else if effective_static_pie {
+        linked
+            .symbol_vaddr("_start", ext_text_vaddr, ext_rodata_vaddr, ext_data_vaddr, bss_vaddr)
+            .unwrap_or(main_vaddr)
+    } else {
+        main_vaddr
+    };
     out[24..32].copy_from_slice(&e_entry.to_le_bytes());
     out[32..40].copy_from_slice(&EHDR_SIZE.to_le_bytes()); // e_phoff
     out[40..48].copy_from_slice(&shdr_off.to_le_bytes()); // e_shoff
@@ -1603,6 +1783,8 @@ fn compile_inner(
             p_memsz: n_phdrs * PHDR_SIZE,
             p_align: 8,
         });
+    }
+    if has_interp {
         phdrs.push(Phdr {
             p_type: PT_INTERP,
             p_flags: PF_R,
@@ -1734,19 +1916,14 @@ fn compile_inner(
             let at = dynsym_off as usize + (i + 1) * SYM_SIZE as usize;
             write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
         }
-        for (i, &(_, _, name_off, fid)) in export_entries.iter().enumerate() {
+        for (i, &(_, _, name_off, kind)) in export_entries.iter().enumerate() {
             let sym_idx = symoffset as usize + i;
             let at = dynsym_off as usize + sym_idx * SYM_SIZE as usize;
-            let addr = code_vaddr + func_byte(fid);
-            write_sym(
-                &mut out[at..at + SYM_SIZE as usize],
-                name_off,
-                STB_GLOBAL,
-                STT_FUNC,
-                text_shndx as u16,
-                addr,
-                0,
-            );
+            let (stt, shndx, addr) = match kind {
+                DynExport::Func(fid) => (STT_FUNC, text_shndx as u16, code_vaddr + func_byte(fid)),
+                DynExport::Data(off) => (STT_OBJECT, data_shndx as u16, data_vaddr + off as u64),
+            };
+            write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, stt, shndx, addr, 0);
         }
 
         // `.dynstr`
@@ -1761,6 +1938,9 @@ fn compile_inner(
         for &n_off in &needed_offs {
             push_dyn(DT_NEEDED, n_off as u64);
         }
+        if soname_off != 0 {
+            push_dyn(DT_SONAME, soname_off as u64);
+        }
         push_dyn(DT_GNU_HASH, base_vaddr + gnu_hash_off);
         push_dyn(DT_STRTAB, base_vaddr + dynstr_off);
         push_dyn(DT_SYMTAB, base_vaddr + dynsym_off);
@@ -1774,19 +1954,71 @@ fn compile_inner(
         if n_relative > 0 {
             push_dyn(DT_RELACOUNT, n_relative as u64);
         }
-        push_dyn(DT_FLAGS_1, DF_1_PIE);
+        if !is_shared {
+            push_dyn(DT_FLAGS_1, DF_1_PIE);
+        }
         push_dyn(DT_NULL, 0);
         debug_assert_eq!(d_at, dynamic_off as usize + dynamic_size);
     }
 
-    // --- `.rodata`, `.data`, `.tdata` ---
+    // --- `.rodata`, `.data`, `.tdata`, plus linked `.a`/`.o` sections ---
     par_copy_bytes(&mut out[rodata_off as usize..rodata_off as usize + m.rodata.len()], &m.rodata);
     par_copy_bytes(&mut out[data_off as usize..data_off as usize + m.data.len()], &m.data);
     if !m.tdata.is_empty() {
         par_copy_bytes(&mut out[tdata_off as usize..tdata_off as usize + m.tdata.len()], &m.tdata);
     }
+    let linked_data_relatives = if has_linked {
+        if !linked.rodata.is_empty() {
+            out[ext_rodata_off as usize..ext_rodata_off as usize + linked.rodata.len()].copy_from_slice(&linked.rodata);
+        }
+        if !linked.text.is_empty() {
+            out[ext_text_off as usize..ext_text_off as usize + linked.text.len()].copy_from_slice(&linked.text);
+        }
+        if !linked.data.is_empty() {
+            out[ext_data_off as usize..ext_data_off as usize + linked.data.len()].copy_from_slice(&linked.data);
+        }
+        let mut concorde_syms: FxMap<String, u64> = FxMap::default();
+        for &(name, kind) in &live_exports {
+            let va = match kind {
+                DynExport::Func(fid) => code_vaddr + func_byte(fid),
+                DynExport::Data(off) => data_vaddr + off as u64,
+            };
+            concorde_syms.insert(name.to_string(), va);
+        }
+        if !is_shared && (m.entry_func as usize) < m.n_funcs {
+            concorde_syms.entry("main".to_string()).or_insert(main_vaddr);
+        }
+        let lay = LinkLayout {
+            text_vaddr: ext_text_vaddr,
+            rodata_vaddr: ext_rodata_vaddr,
+            data_vaddr: ext_data_vaddr,
+            bss_vaddr,
+            got_vaddr,
+            is_dyn,
+            concorde_syms: &concorde_syms,
+            got_slot_of: &got_slot_of,
+        };
+        let mut ext_text_buf = out[ext_text_off as usize..ext_text_off as usize + linked.text.len()].to_vec();
+        let mut ext_rodata_buf = out[ext_rodata_off as usize..ext_rodata_off as usize + linked.rodata.len()].to_vec();
+        let mut ext_data_buf = out[ext_data_off as usize..ext_data_off as usize + linked.data.len()].to_vec();
+        let rels = linked
+            .apply_relocs(&lay, &mut ext_text_buf, &mut ext_rodata_buf, &mut ext_data_buf)
+            .map_err(CompileError::Other)?;
+        if !ext_text_buf.is_empty() {
+            out[ext_text_off as usize..ext_text_off as usize + ext_text_buf.len()].copy_from_slice(&ext_text_buf);
+        }
+        if !ext_rodata_buf.is_empty() {
+            out[ext_rodata_off as usize..ext_rodata_off as usize + ext_rodata_buf.len()].copy_from_slice(&ext_rodata_buf);
+        }
+        if !ext_data_buf.is_empty() {
+            out[ext_data_off as usize..ext_data_off as usize + ext_data_buf.len()].copy_from_slice(&ext_data_buf);
+        }
+        rels
+    } else {
+        Vec::new()
+    };
 
-    // --- Relocations (`.rela.dyn` for PIE, direct static patching for `BareMetal`) ---
+    // --- Relocations (`.rela.dyn` for PIE/SO/static-PIE, direct static patching for `BareMetal`) ---
     let resolve_target = |r: &Reloc| -> u64 {
         let base = match r.target {
             RelocTarget::Func(f) => code_vaddr + func_byte(f.0),
@@ -1819,6 +2051,42 @@ fn compile_inner(
             write_rela(
                 &mut out[r_at..r_at + RELA_SIZE as usize],
                 tdata_vaddr + r.at as u64,
+                0,
+                cfg.arch.rel_relative(),
+                target as i64,
+            );
+            r_at += RELA_SIZE as usize;
+        }
+    }
+    if is_dyn {
+        for &(slot_vaddr, target) in &linked_data_relatives {
+            write_rela(
+                &mut out[r_at..r_at + RELA_SIZE as usize],
+                slot_vaddr,
+                0,
+                cfg.arch.rel_relative(),
+                target as i64,
+            );
+            r_at += RELA_SIZE as usize;
+        }
+    }
+    // Populate statically-resolved GOT slots (`elf_link` + Concorde symbols) and emit `R_*_RELATIVE` in `ET_DYN`.
+    for (slot, name) in &got_static {
+        let target = linked
+            .symbol_vaddr(name, ext_text_vaddr, ext_rodata_vaddr, ext_data_vaddr, bss_vaddr)
+            .or_else(|| {
+                live_exports.iter().find(|&&(n, _)| n == name.as_str()).map(|&(_, kind)| match kind {
+                    DynExport::Func(fid) => code_vaddr + func_byte(fid),
+                    DynExport::Data(off) => data_vaddr + off as u64,
+                })
+            })
+            .ok_or_else(|| CompileError::Other(format!("elf_link: static GOT target `{name}` vanished")))?;
+        let g_file = got_off as usize + 8 * *slot;
+        out[g_file..g_file + 8].copy_from_slice(&target.to_le_bytes());
+        if is_dyn {
+            write_rela(
+                &mut out[r_at..r_at + RELA_SIZE as usize],
+                got_vaddr + 8 * *slot as u64,
                 0,
                 cfg.arch.rel_relative(),
                 target as i64,
@@ -1957,10 +2225,13 @@ fn compile_inner(
             write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, STT_FUNC, text_shndx as u16, addr, sz);
             s_idx += 1;
         }
-        for &(name_off, fid) in &sym_exports {
-            let addr = code_vaddr + func_byte(fid);
+        for &(name_off, kind) in &sym_exports {
+            let (stt, shndx, addr) = match kind {
+                DynExport::Func(fid) => (STT_FUNC, text_shndx as u16, code_vaddr + func_byte(fid)),
+                DynExport::Data(off) => (STT_OBJECT, data_shndx as u16, data_vaddr + off as u64),
+            };
             let at = symtab_off as usize + s_idx * SYM_SIZE as usize;
-            write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, STT_FUNC, text_shndx as u16, addr, 0);
+            write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, stt, shndx, addr, 0);
             s_idx += 1;
         }
         debug_assert_eq!(s_idx, n_symtab);

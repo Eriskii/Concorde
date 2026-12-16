@@ -4,7 +4,7 @@
 //! `-C strip=symbols|true`.
 
 use crate::libs;
-use crate::pipeline::Cfg;
+use crate::pipeline::{Cfg, OutputKind};
 use concorde_load::TargetSpec;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,17 +26,36 @@ const WITH_VALUE: &[&str] = &[
 
 /// Whether the command line is rustc's: `concorde rustc ..`, or a first argument that is not a concorde command.
 pub fn wanted(args: &[String]) -> bool {
-    !matches!(args.get(1).map(String::as_str), None | Some("build" | "scoreboard"))
+    !matches!(args.get(1).map(String::as_str), None | Some("build" | "check" | "cargo" | "scoreboard"))
 }
 
-/// Whether the rustc command line `args` builds a program (`--crate-type bin`, the default, or `--test`): versions,
-/// print requests and libraries do not (nor use the GPU).
+/// Whether `args` is a check-only invocation (`--emit=metadata` without `link`).
+pub fn is_check_only(args: &[String]) -> bool {
+    let emit = list(args, "--emit");
+    if emit.is_empty() {
+        return false;
+    }
+    let has_link = emit.iter().any(|e| e == "link" || e.starts_with("link="));
+    let has_meta = emit.iter().any(|e| e == "metadata" || e.starts_with("metadata="));
+    !has_link && has_meta
+}
+
+/// Whether the rustc command line `args` builds a compiled artifact (`bin`, `cdylib`, `staticlib`, `--test`, or a
+/// `cargo check` primary library package): versions, print requests, and dependency library manifests do not (nor use
+/// the GPU).
 pub fn builds_program(args: &[String]) -> bool {
     let prints = crate::long_values(args, "--print");
     if asks_version(args) || (!prints.is_empty() && prints_end_run(&prints)) {
         return false;
     }
-    args.iter().any(|a| a == "--test") || list(args, "--crate-type").iter().all(|t| t == "bin")
+    if args.iter().any(|a| a == "--test") {
+        return true;
+    }
+    let types = list(args, "--crate-type");
+    if types.is_empty() || types.iter().any(|t| matches!(t.as_str(), "bin" | "cdylib" | "staticlib")) {
+        return true;
+    }
+    is_check_only(args) && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
 }
 
 /// Whether the command line asks for rustc's version (`-V`, `--version`, `-vV`).
@@ -151,21 +170,39 @@ pub enum Job {
     Build(Box<Cfg>, Outputs),
 }
 
-/// The outputs of a program's build besides the executable.
+/// The outputs of a compiled build besides the executable (dep-info, artifact notices, and any deferred `.rmeta`/`.rlib`
+/// manifests).
 pub struct Outputs {
     pub report: Report,
     dep_info: Option<PathBuf>,
     exe: PathBuf,
+    emit_kind: &'static str,
+    extra_manifests: Vec<(PathBuf, &'static str, String)>,
 }
 
 impl Outputs {
-    /// After a successful build: the dep-info naming `files` (the crate's sources), and the artifact notices.
+    /// After a successful build: writes any deferred manifests, the dep-info naming `files` (the crate's sources), and
+    /// the artifact notices.
     pub fn finish(&self, files: &[PathBuf]) -> Result<(), String> {
+        for (p, kind, text) in &self.extra_manifests {
+            std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+            self.report.artifact(p, kind);
+        }
         if let Some(d) = &self.dep_info {
-            write_dep_info(d, std::slice::from_ref(&self.exe), files, &[])?;
+            let mut targets: Vec<PathBuf> = Vec::with_capacity(self.extra_manifests.len() + 1);
+            if self.emit_kind == "link" {
+                targets.push(self.exe.clone());
+            }
+            targets.extend(self.extra_manifests.iter().map(|(p, _, _)| p.clone()));
+            if targets.is_empty() {
+                targets.push(self.exe.clone());
+            }
+            write_dep_info(d, &targets, files, &[])?;
             self.report.artifact(d, "dep-info");
         }
-        self.report.artifact(&self.exe, "link");
+        if self.emit_kind == "link" {
+            self.report.artifact(&self.exe, "link");
+        }
         Ok(())
     }
 }
@@ -188,7 +225,7 @@ fn version(verbose: bool) -> String {
 }
 
 /// The output file of crate type `ty` for crate `name` with `-C extra-filename` `extra` on `target`.
-fn file_name(ty: &str, name: &str, extra: &str, target: TargetSpec) -> String {
+pub(crate) fn file_name(ty: &str, name: &str, extra: &str, target: TargetSpec) -> String {
     match ty {
         "bin" => format!("{name}{extra}"),
         "lib" | "rlib" => format!("lib{name}{extra}.rlib"),
@@ -198,16 +235,16 @@ fn file_name(ty: &str, name: &str, extra: &str, target: TargetSpec) -> String {
     }
 }
 
-/// The sysroot of the toolchain whose `rust-src` is compiled.
-fn sysroot() -> &'static str {
-    env!("CONCORDE_SYSROOT")
+/// The portable sysroot of the toolchain whose `rust-src` is compiled.
+fn sysroot(cfg: &Cfg) -> Result<String, String> {
+    crate::sysroot::resolve(cfg.sysroot.as_deref()).map(|p| p.to_string_lossy().into_owned())
 }
 
 /// One `--print` request's text.
 fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], extra: &str) -> Result<String, String> {
     Ok(match what {
-        "sysroot" => format!("{}\n", sysroot()),
-        "target-libdir" => format!("{}/lib/rustlib/{}/lib\n", sysroot(), cfg.target.triple),
+        "sysroot" => format!("{}\n", sysroot(cfg)?),
+        "target-libdir" => format!("{}/lib/rustlib/{}/lib\n", sysroot(cfg)?, cfg.target.triple),
         "host-tuple" => format!("{HOST}\n"),
         "target-list" => TargetSpec::ALL.iter().map(|t| format!("{}\n", t.triple)).collect(),
         "crate-name" => format!("{name}\n"),
@@ -225,6 +262,9 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
             v.push(format!("panic=\"{}\"", if cfg.panic_abort { "abort" } else { "unwind" }));
             if cfg.debug_assertions {
                 v.push("debug_assertions".into());
+            }
+            if cfg.static_pie {
+                v.push("target_feature=\"crt-static\"".into());
             }
             if types.iter().any(|t| t == "proc-macro") {
                 v.push("proc_macro".into());
@@ -260,6 +300,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let target = crate::parse_target(args).map_err(fail)?;
     // The same settings `concorde build` reads, with rustc's default edition (2015).
     let mut cfg = crate::cfg_of(args, 2015, target);
+    cfg.json_errors = report.json;
     let input = input(args);
     let codegen = crate::codegen_opts(args);
     let extra = codegen.last("extra-filename").flatten().unwrap_or("").to_string();
@@ -334,51 +375,90 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     };
     let dep_info =
         wants("dep-info").then(|| explicit("dep-info").unwrap_or_else(|| named(format!("{name}{extra}.d"), "d")));
-    let lib_type = types.iter().find(|t| *t != "bin").filter(|_| !test).cloned();
-    match lib_type {
-        Some(ty) => {
-            // A library: its manifest under each name asked for, nothing compiled.
-            let mut written = vec![];
-            if wants("link") {
-                // rustc's file of the type: `.rlib`, or `.dylib`/`.so` for a proc-macro/dylib crate.
-                let p = explicit("link").unwrap_or_else(|| named(file_name(&ty, &name, &extra, cfg.target), ""));
-                written.push((p, "link"));
-            }
+    let check_only = !wants("link") && wants("metadata");
+    let compiled_kind = if test {
+        Some((OutputKind::Bin, "bin"))
+    } else if types.iter().any(|t| t == "bin") {
+        Some((OutputKind::Bin, "bin"))
+    } else if types.iter().any(|t| t == "cdylib") {
+        Some((OutputKind::Cdylib, "cdylib"))
+    } else if types.iter().any(|t| t == "staticlib") {
+        Some((OutputKind::Staticlib, "staticlib"))
+    } else {
+        None
+    };
+    let primary_lib_check = compiled_kind.is_none() && check_only && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
+    if compiled_kind.is_none() && !primary_lib_check {
+        let ty = types.first().cloned().unwrap_or_else(|| "lib".into());
+        // A library: its manifest under each name asked for, nothing compiled.
+        let mut written = vec![];
+        if wants("link") {
+            // rustc's file of the type: `.rlib`, or `.dylib`/`.so` for a proc-macro/dylib crate.
+            let p = explicit("link").unwrap_or_else(|| named(file_name(&ty, &name, &extra, cfg.target), ""));
+            written.push((p, "link"));
+        }
+        if wants("metadata") {
+            let p = explicit("metadata").unwrap_or_else(|| match &out {
+                Some(o) if !wants("link") => o.clone(),
+                _ => named(format!("lib{name}{extra}.rmeta"), "rmeta"),
+            });
+            written.push((p, "metadata"));
+        }
+        let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
+        let m = libs::manifest_of_src(&cfg, &ty, &root, &src).map_err(fail)?;
+        let text = m.to_text();
+        // The metadata first: what Cargo's pipelining waits for.
+        written.sort_by_key(|w| w.1 != "metadata");
+        for (p, kind) in &written {
+            std::fs::write(p, &text).map_err(|e| fail(format!("{}: {e}", p.display())))?;
+            report.artifact(p, kind);
+        }
+        if let Some(d) = &dep_info {
+            let files = crate_files(&m, &src).map_err(fail)?;
+            let targets: Vec<PathBuf> = written.iter().map(|w| w.0.clone()).collect();
+            write_dep_info(d, &targets, &files.0, &files.1).map_err(fail)?;
+            report.artifact(d, "dep-info");
+        }
+        return Ok(Job::Exit(0));
+    }
+    let (output_kind, primary_ty) =
+        compiled_kind.unwrap_or((OutputKind::Bin, types.first().map(String::as_str).unwrap_or("lib")));
+    cfg.output_kind = output_kind;
+    cfg.check_only = check_only;
+    let need_manifest = check_only || wants("metadata") || types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib"));
+    let manifest_text = if need_manifest {
+        let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
+        let m = libs::manifest_of_src(&cfg, primary_ty, &root, &src).map_err(fail)?;
+        Some(m.to_text())
+    } else {
+        None
+    };
+    let mut extra_manifests: Vec<(PathBuf, &'static str, String)> = Vec::new();
+    if check_only {
+        // `cargo check` (`--emit=metadata` without `link`): runs front + typeck + NLL borrowck, skips lower + codegen.
+        let meta = explicit("metadata").unwrap_or_else(|| match &out {
+            Some(o) => o.clone(),
+            None => named(format!("lib{name}{extra}.rmeta"), "rmeta"),
+        });
+        if let Some(text) = manifest_text {
+            extra_manifests.push((meta.clone(), "metadata", text));
+        }
+        cfg.out = meta.to_string_lossy().into_owned();
+        Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe: meta, emit_kind: "metadata", extra_manifests }))
+    } else {
+        let exe = explicit("link").unwrap_or_else(|| named(file_name(primary_ty, &name, &extra, cfg.target), ""));
+        if let Some(text) = manifest_text {
             if wants("metadata") {
-                let p = explicit("metadata").unwrap_or_else(|| match &out {
-                    Some(o) if !wants("link") => o.clone(),
-                    _ => named(format!("lib{name}{extra}.rmeta"), "rmeta"),
-                });
-                written.push((p, "metadata"));
+                let p = explicit("metadata").unwrap_or_else(|| named(format!("lib{name}{extra}.rmeta"), "rmeta"));
+                extra_manifests.push((p, "metadata", text.clone()));
             }
-            let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
-            let m = libs::manifest_of_src(&cfg, &ty, &root, &src).map_err(fail)?;
-            let text = m.to_text();
-            // The metadata first: what Cargo's pipelining waits for.
-            written.sort_by_key(|w| w.1 != "metadata");
-            for (p, kind) in &written {
-                std::fs::write(p, &text).map_err(|e| fail(format!("{}: {e}", p.display())))?;
-                report.artifact(p, kind);
+            for ty in types.iter().filter(|t| matches!(t.as_str(), "lib" | "rlib")) {
+                let p = named(file_name(ty, &name, &extra, cfg.target), "");
+                extra_manifests.push((p, "link", text.clone()));
             }
-            if let Some(d) = &dep_info {
-                let files = crate_files(&m, &src).map_err(fail)?;
-                let targets: Vec<PathBuf> = written.iter().map(|w| w.0.clone()).collect();
-                write_dep_info(d, &targets, &files.0, &files.1).map_err(fail)?;
-                report.artifact(d, "dep-info");
-            }
-            Ok(Job::Exit(0))
         }
-        None => {
-            // A program (or a test): the whole graph compiled from source. Without `link` (`cargo check`), the build
-            // still runs (that is the check) and its executable is the `.rmeta` name rustc would write.
-            let exe = if wants("link") {
-                explicit("link").unwrap_or_else(|| named(file_name("bin", &name, &extra, cfg.target), ""))
-            } else {
-                explicit("metadata").unwrap_or_else(|| named(format!("lib{name}{extra}.rmeta"), "rmeta"))
-            };
-            cfg.out = exe.to_string_lossy().into_owned();
-            Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe }))
-        }
+        cfg.out = exe.to_string_lossy().into_owned();
+        Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe, emit_kind: "link", extra_manifests }))
     }
 }
 
@@ -524,9 +604,16 @@ mod tests {
         assert!(builds_program(&v(&["--crate-name", "m", "src/main.rs", "--crate-type", "bin"])));
         assert!(builds_program(&v(&["m.rs"])));
         assert!(builds_program(&v(&["--test", "src/lib.rs", "--crate-type", "lib"])));
+        assert!(builds_program(&v(&["--crate-name", "c", "src/lib.rs", "--crate-type", "cdylib"])));
+        assert!(builds_program(&v(&["--crate-name", "s", "src/lib.rs", "--crate-type", "staticlib"])));
         assert!(!builds_program(&v(&["--crate-name", "l", "src/lib.rs", "--crate-type", "lib"])));
         assert!(!builds_program(&v(&["-vV"])));
         assert!(!builds_program(&v(&["-", "--crate-name", "___", "--print=file-names", "--crate-type", "bin"])));
+        assert!(is_check_only(&v(&["--emit=dep-info,metadata", "src/main.rs"])));
+        assert!(!is_check_only(&v(&["--emit=dep-info,metadata,link", "src/main.rs"])));
+        assert!(!is_check_only(&v(&["src/main.rs"])));
+        assert!(!wanted(&v(&["concorde", "cargo", "build"])));
+        assert!(!wanted(&v(&["concorde", "check", "src/main.rs"])));
     }
 
     #[test]

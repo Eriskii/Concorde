@@ -78,6 +78,7 @@ impl Undo {
         }
         m.dylibs.clear();
         m.import_lib.clear();
+        m.static_archives.clear();
         m.strip_plan = None;
     }
 }
@@ -311,6 +312,8 @@ pub fn compile(
     m: &mut ModuleBuf,
     out: &str,
     target: concorde_load::TargetSpec,
+    output_kind: crate::pipeline::OutputKind,
+    static_pie: bool,
     pm_host: bool,
     ls: &Stats,
     paths: &DefPaths,
@@ -320,8 +323,10 @@ pub fn compile(
     mut undo: Option<&mut Undo>,
     use_gpu: bool,
 ) -> Result<(Vec<Rejected>, bool), String> {
+    use crate::pipeline::OutputKind;
     let strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0")
         || (pm_host && crate::pm::strip_host_syms());
+    #[derive(Clone, Copy)]
     enum Mode {
         Arm64MachO,
         Arm64Elf(concorde_codegen::elf::ElfConfig),
@@ -333,11 +338,13 @@ pub fn compile(
         (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Gnu) => {
             let mut c = concorde_codegen::elf::ElfConfig::AARCH64_LINUX_GNU;
             c.strip_syms = strip_syms;
+            c.static_pie = static_pie;
             Mode::Arm64Elf(c)
         }
         (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
             let mut c = concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL;
             c.strip_syms = strip_syms;
+            c.static_pie = static_pie;
             Mode::Arm64Elf(c)
         }
         (concorde_load::Arch::Aarch64, concorde_load::Os::None, _) => {
@@ -349,11 +356,13 @@ pub fn compile(
         (concorde_load::Arch::X86_64, concorde_load::Os::Linux, concorde_load::Env::Gnu) => {
             let mut c = concorde_codegen::elf::ElfConfig::X86_64_LINUX_GNU;
             c.strip_syms = strip_syms;
+            c.static_pie = static_pie;
             Mode::X86Elf(c)
         }
         (concorde_load::Arch::X86_64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
             let mut c = concorde_codegen::elf::ElfConfig::X86_64_LINUX_MUSL;
             c.strip_syms = strip_syms;
+            c.static_pie = static_pie;
             Mode::X86Elf(c)
         }
         _ => return Err(format!("unsupported codegen target `{}`", target.triple)),
@@ -365,10 +374,10 @@ pub fn compile(
         let h = std::thread::spawn(move || std::fs::remove_file(old));
         UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
     }
-    // On the GPU first (`use_gpu`, Mach-O host target): dead-stripped single command buffer, worst case checked under
-    // the budget before commit. If a live op needs stubbing or the module exceeds the budget, falls through seamlessly
-    // to the CPU twin.
-    if use_gpu && matches!(mode, Mode::Arm64MachO) {
+    // On the GPU first (`use_gpu`, Mach-O host executable): dead-stripped single command buffer, worst case checked
+    // under the budget before commit. If a live op needs stubbing or the module exceeds the budget, falls through
+    // seamlessly to the CPU twin.
+    if use_gpu && matches!(mode, Mode::Arm64MachO) && output_kind == OutputKind::Bin {
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
         let r = concorde_codegen::compile::Backend::new(gpu, None)
@@ -383,18 +392,48 @@ pub fn compile(
     // The functions nothing in the executable refers to are left out of it, as `ld -dead_strip` (every function is
     // still generated and checked).
     let be = CpuBackend::new().dead_strip(true);
-    let used_gpu = use_gpu && matches!(mode, Mode::X86MachO | Mode::X86Elf(_));
+    let used_gpu = use_gpu
+        && (matches!(mode, Mode::X86MachO)
+            || (matches!(mode, Mode::X86Elf(_)) && output_kind != OutputKind::Staticlib));
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
     // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
     for _ in 0..MAX_RUNS {
         let _ = std::fs::remove_file(out);
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run");
-        let r = match mode {
-            Mode::Arm64MachO => be.compile_collect(m, out),
-            Mode::Arm64Elf(c) => concorde_codegen::elf::compile_collect(m, c, out),
-            Mode::X86MachO => concorde_codegen::x86::compile_macho_collect(m, out, true, strip_syms, use_gpu.then_some(gpu)),
-            Mode::X86Elf(c) => concorde_codegen::x86::compile_elf_collect(m, c, out, use_gpu.then_some(gpu)),
+        let r = match (mode, output_kind) {
+            (Mode::Arm64MachO, OutputKind::Bin) => be.compile_collect(m, out),
+            (Mode::Arm64MachO, OutputKind::Cdylib) => {
+                concorde_codegen::libout::compile_macho_arm64_cdylib_collect(m, out, true)
+            }
+            (Mode::Arm64MachO, OutputKind::Staticlib) => {
+                concorde_codegen::libout::compile_macho_arm64_staticlib_collect(m, out, true)
+            }
+            (Mode::Arm64Elf(c), OutputKind::Bin) => concorde_codegen::elf::compile_collect(m, c, out),
+            (Mode::Arm64Elf(c), OutputKind::Cdylib) => {
+                concorde_codegen::libout::compile_elf_cdylib_collect(m, c, out, None)
+            }
+            (Mode::Arm64Elf(c), OutputKind::Staticlib) => {
+                concorde_codegen::libout::compile_elf_staticlib_collect(m, c, out)
+            }
+            (Mode::X86MachO, OutputKind::Bin) => {
+                concorde_codegen::x86::compile_macho_collect(m, out, true, strip_syms, use_gpu.then_some(gpu))
+            }
+            (Mode::X86MachO, OutputKind::Cdylib) => {
+                concorde_codegen::libout::compile_macho_x86_cdylib_collect(m, out, true, use_gpu.then_some(gpu))
+            }
+            (Mode::X86MachO, OutputKind::Staticlib) => {
+                concorde_codegen::libout::compile_macho_x86_staticlib_collect(m, out, true, use_gpu.then_some(gpu))
+            }
+            (Mode::X86Elf(c), OutputKind::Bin) => {
+                concorde_codegen::x86::compile_elf_collect(m, c, out, use_gpu.then_some(gpu))
+            }
+            (Mode::X86Elf(c), OutputKind::Cdylib) => {
+                concorde_codegen::libout::compile_elf_cdylib_collect(m, c, out, use_gpu.then_some(gpu))
+            }
+            (Mode::X86Elf(c), OutputKind::Staticlib) => {
+                concorde_codegen::libout::compile_elf_staticlib_collect(m, c, out)
+            }
         };
         drop(span);
         runs.push(t.elapsed().as_secs_f64() * 1e3);

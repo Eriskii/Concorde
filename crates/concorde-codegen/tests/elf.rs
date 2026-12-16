@@ -281,3 +281,383 @@ fn elf64_bare_metal_aarch64_none() {
     assert!(dis.contains("<_start>:"), "missing user _start in disassembly:\n{dis}");
     assert!(dis.contains("mov\tx0, #0x2a"), "missing return 42 in bare-metal _start:\n{dis}");
 }
+
+fn compile_c_archive(target: &str, tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("concorde_ar_test_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Member 1: `c_outer` calls `c_inner` (in member 2) + reads `.rodata` + mutates `.data` + `.bss` + fn ptr table!
+    let c1 = dir.join("outer.c");
+    std::fs::write(
+        &c1,
+        r#"
+extern long c_inner(long x);
+static const long RO_BIAS[4] = { 10, 20, 30, 40 };
+static long DATA_ACC = 5;
+static long BSS_SLOTS[4];
+typedef long (*fn_t)(long);
+static fn_t DISPATCH[1] = { c_inner };
+long c_outer(long a, long b) {
+    long v = DISPATCH[0](a) + RO_BIAS[b & 3] + DATA_ACC + BSS_SLOTS[b & 3];
+    DATA_ACC += 1;
+    BSS_SLOTS[b & 3] = v;
+    return v;
+}
+"#,
+    )
+    .unwrap();
+    // Member 2: transitive dependency pulled only when `c_outer` is pulled.
+    let c2 = dir.join("inner.c");
+    std::fs::write(&c2, "long c_inner(long x) { return x * 3 + 7; }\n").unwrap();
+    // Member 3: unreferenced dead member (must NOT be pulled into the output!).
+    let c3 = dir.join("unused.c");
+    std::fs::write(&c3, "long c_should_not_be_pulled(void) { return 0xDEAD; }\n").unwrap();
+
+    let o1 = dir.join("outer.o");
+    let o2 = dir.join("inner.o");
+    let o3 = dir.join("unused.o");
+    for (src, obj) in [(&c1, &o1), (&c2, &o2), (&c3, &o3)] {
+        let st = Command::new("/usr/bin/clang")
+            .args(["-target", target, "-O2", "-fPIC", "-fno-asynchronous-unwind-tables", "-c"])
+            .arg(src)
+            .arg("-o")
+            .arg(obj)
+            .output()
+            .expect("run clang cross -c");
+        assert!(
+            st.status.success(),
+            "clang --target {target} failed:\n{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+
+    let ar = dir.join("libctest.a");
+    let st = Command::new(llvm_tool("llvm-ar"))
+        .args(["rcs"])
+        .arg(&ar)
+        .args([&o1, &o2, &o3])
+        .output()
+        .expect("run llvm-ar");
+    assert!(st.status.success(), "llvm-ar failed:\n{}", String::from_utf8_lossy(&st.stderr));
+    ar
+}
+
+#[test]
+fn elf64_static_archive_link_aarch64_and_x86_64_and_static_pie() {
+    use concorde_codegen::libout::compile_elf_staticlib_bytes;
+
+    let ctx = MetalContext::empty().expect("MetalContext");
+
+    for (target, cfg_dyn, cfg_spie, tag) in [
+        (
+            "aarch64-unknown-linux-gnu",
+            ElfConfig::AARCH64_LINUX_GNU,
+            ElfConfig { static_pie: true, ..ElfConfig::AARCH64_LINUX_MUSL },
+            "a64",
+        ),
+        (
+            "x86_64-unknown-linux-gnu",
+            ElfConfig::X86_64_LINUX_GNU,
+            ElfConfig { static_pie: true, ..ElfConfig::X86_64_LINUX_MUSL },
+            "x86",
+        ),
+    ] {
+        let ar_path = compile_c_archive(target, tag);
+
+        // Build a Concorde module calling `c_outer(10, 2)` with ZERO other external imports.
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let imp_outer = m.import("c_outer");
+        let main_fn = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, main_fn, 0);
+            let _ = b.block();
+            let a = b.konst_new(TY_I64, 10);
+            let k = b.konst_new(TY_I64, 2);
+            let r = b.call_ext(imp_outer, &[(TY_I64, a), (TY_I64, k)], Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        m.entry_func = main_fn.0;
+        m.names = vec!["main".into()];
+        m.static_archives.push(ar_path.clone());
+
+        // 1. Dynamic PIE with `.a` statically linked in: `c_outer` must NOT appear in `.dynsym`!
+        let (dyn_bytes, _) = compile_bytes(&mut m, cfg_dyn).expect("compile ELF64 with .a");
+        let dyn_tmp = std::env::temp_dir().join(format!("concorde_ar_dyn_{tag}_{}.elf", std::process::id()));
+        std::fs::write(&dyn_tmp, &dyn_bytes).unwrap();
+        let ro = run_tool("llvm-readobj", &["--all"], &dyn_tmp);
+        let dis = run_tool("llvm-objdump", &["-d"], &dyn_tmp);
+        let _ = std::fs::remove_file(&dyn_tmp);
+        assert!(!ro.contains("c_outer"), "c_outer should be statically linked, not a dynamic import:\n{ro}");
+        assert!(!ro.contains("c_inner"), "c_inner should be statically linked:\n{ro}");
+        assert!(!dis.contains("<unknown>") && !dis.contains("(bad)"), "bad insn after static link:\n{dis}");
+
+        // 2. Static-PIE (`+crt-static`): ZERO `PT_INTERP`, ZERO `DT_NEEDED`, `ET_DYN` + `DF_1_PIE`, `RELATIVE`-only!
+        let (spie_bytes, _) = compile_bytes(&mut m, cfg_spie).expect("compile static-PIE ELF64 with .a");
+        let spie_tmp = std::env::temp_dir().join(format!("concorde_ar_spie_{tag}_{}.elf", std::process::id()));
+        std::fs::write(&spie_tmp, &spie_bytes).unwrap();
+        let ro_spie = run_tool("llvm-readobj", &["--all"], &spie_tmp);
+        let dis_spie = run_tool("llvm-objdump", &["-d"], &spie_tmp);
+        let _ = std::fs::remove_file(&spie_tmp);
+        assert!(ro_spie.contains("Type: SharedObject (0x3)"), "static-PIE must be ET_DYN:\n{ro_spie}");
+        assert!(!ro_spie.contains("PT_INTERP"), "static-PIE must NOT have PT_INTERP:\n{ro_spie}");
+        assert!(!ro_spie.contains("NEEDED"), "static-PIE with 0 dyn imports must have 0 DT_NEEDED:\n{ro_spie}");
+        assert!(ro_spie.contains("PIE"), "static-PIE must set DF_1_PIE:\n{ro_spie}");
+        assert!(!ro_spie.contains("GLOB_DAT"), "static-PIE with 0 dyn imports must have 0 GLOB_DAT:\n{ro_spie}");
+        assert!(ro_spie.contains("RELATIVE"), "static-PIE must have RELATIVE relocs for linked GOT/data:\n{ro_spie}");
+        assert!(!dis_spie.contains("<unknown>") && !dis_spie.contains("(bad)"), "bad insn in static-PIE:\n{dis_spie}");
+
+        // 3. Round-trip: compile a Concorde ELF64 `staticlib` `.a` and link IT into another Concorde ELF64 binary!
+        let mut lib_m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let f_add = lib_m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut lib_m, f_add, 0);
+            let _ = b.block();
+            let p0 = b.param(TY_I64, 0);
+            let p1 = b.param(TY_I64, 1);
+            let sum = b.bin_new(OP_ADD, TY_I64, p0, p1);
+            b.ret_val(TY_I64, sum);
+            b.finish();
+        }
+        lib_m.entry_func = u32::MAX;
+        lib_m.add_export("concorde_lib_add", f_add);
+        let (lib_ar, _) = compile_elf_staticlib_bytes(&mut lib_m, cfg_dyn).expect("ELF64 staticlib");
+        let lib_ar_path = ar_path.parent().unwrap().join("libconcorde_add.a");
+        std::fs::write(&lib_ar_path, &lib_ar).unwrap();
+
+        let mut app_m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let imp_add = app_m.import("concorde_lib_add");
+        let app_main = app_m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut app_m, app_main, 0);
+            let _ = b.block();
+            let x = b.konst_new(TY_I64, 19);
+            let y = b.konst_new(TY_I64, 23);
+            let r = b.call_ext(imp_add, &[(TY_I64, x), (TY_I64, y)], Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        app_m.entry_func = app_main.0;
+        app_m.static_archives.push(lib_ar_path);
+        let (rt_bytes, _) = compile_bytes(&mut app_m, cfg_spie).expect("round-trip static-PIE link");
+        let rt_tmp = std::env::temp_dir().join(format!("concorde_rt_{tag}_{}.elf", std::process::id()));
+        std::fs::write(&rt_tmp, &rt_bytes).unwrap();
+        let ro_rt = run_tool("llvm-readobj", &["--all"], &rt_tmp);
+        let _ = std::fs::remove_file(&rt_tmp);
+        assert!(!ro_rt.contains("PT_INTERP"), "round-trip static-PIE must have 0 PT_INTERP");
+        assert!(!ro_rt.contains("concorde_lib_add"), "concorde_lib_add must be statically resolved");
+
+        let _ = std::fs::remove_dir_all(ar_path.parent().unwrap());
+    }
+}
+
+fn build_ffi_lib_module(ctx: &MetalContext, macho: bool) -> ModuleBuf {
+    let mut m = ModuleBuf::new(ctx, Caps { ops: 1024, funcs: 8, blocks: 32 }).unwrap();
+    let sym = |s: &str| if macho { format!("_{s}") } else { s.to_string() };
+    let ro_str = m.add_rodata(b"concorde10\0", 1); // strlen = 10
+    let counter_off = m.add_data(&100u64.to_le_bytes(), 8);
+    let _tlv0 = m.add_tlv(Some(&7u64.to_le_bytes()), 8, 8);
+    let _tlv1 = m.add_tlv(None, 8, 8);
+    let imp_strlen = m.import(&sym("strlen"));
+
+    let helper = m.declare_func();
+    let exported = m.declare_func();
+    let dead = m.declare_func();
+
+    // Dead function (must be stripped even when `entry_func == u32::MAX`!).
+    {
+        let mut b = FuncBuilder::new(&mut m, dead, 0);
+        let _ = b.block();
+        let z = b.konst_new(TY_I64, 0xBAD);
+        b.ret_val(TY_I64, z);
+        b.finish();
+    }
+    // Internal helper: `x * 2 + strlen("concorde10") + tlv0(=7) + tlv1(0,1,...)` while incrementing `tlv1`
+    {
+        let mut b = FuncBuilder::new(&mut m, helper, 0);
+        let _ = b.block();
+        let x = b.param(TY_I64, 0);
+        let two = b.konst_new(TY_I64, 2);
+        let prod = b.bin_new(OP_MUL, TY_I64, x, two);
+        let sp = b.slot(TY_PTR);
+        b.global_addr(sp, true, ro_str);
+        let slen = b.call_ext(imp_strlen, &[(TY_PTR, sp)], Some(TY_I64)).unwrap();
+        let sum = b.bin_new(OP_ADD, TY_I64, prod, slen);
+        let t0p = b.tls_addr(0);
+        let t1p = b.tls_addr(1);
+        let t0v = b.slot(TY_I64);
+        let t1v = b.slot(TY_I64);
+        b.load(TY_I64, t0v, t0p, 0);
+        b.load(TY_I64, t1v, t1p, 0);
+        let one = b.konst_new(TY_I64, 1);
+        let t1n = b.bin_new(OP_ADD, TY_I64, t1v, one);
+        b.store(TY_I64, t1p, t1n, 0);
+        let s2 = b.bin_new(OP_ADD, TY_I64, sum, t0v);
+        let s3 = b.bin_new(OP_ADD, TY_I64, s2, t1v);
+        b.ret_val(TY_I64, s3);
+        b.finish();
+    }
+    // Exported FFI function `concorde_ffi_compute(a, b)`:
+    // increments `concorde_ffi_counter` by 1 and returns `helper(a) + b + new_counter` = `(2*a + 10) + b + counter`!
+    {
+        let mut b = FuncBuilder::new(&mut m, exported, 0);
+        let _ = b.block();
+        let a = b.param(TY_I64, 0);
+        let bv = b.param(TY_I64, 1);
+        let h = b.call(helper, &[(TY_I64, a)], Some(TY_I64)).unwrap();
+        let cp = b.slot(TY_PTR);
+        b.global_addr(cp, false, counter_off);
+        let cur = b.slot(TY_I64);
+        b.load(TY_I64, cur, cp, 0);
+        let one = b.konst_new(TY_I64, 1);
+        let next = b.bin_new(OP_ADD, TY_I64, cur, one);
+        b.store(TY_I64, cp, next, 0);
+        let s1 = b.bin_new(OP_ADD, TY_I64, h, bv);
+        let s2 = b.bin_new(OP_ADD, TY_I64, s1, next);
+        b.ret_val(TY_I64, s2);
+        b.finish();
+    }
+
+    m.entry_func = u32::MAX; // Library crate — NO `fn main()`!
+    m.add_export(&sym("concorde_ffi_compute"), exported);
+    m.add_data_export(&sym("concorde_ffi_counter"), counter_off);
+    m
+}
+
+#[test]
+fn libout_cdylib_and_staticlib_live_ffi_execution_arm64_and_cross() {
+    use concorde_codegen::libout::*;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, sym: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
+    }
+
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let dir = std::env::temp_dir().join(format!("concorde_libout_ffi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // --- 1. Host ARM64 Mach-O `cdylib` (`.dylib`) -> LIVE `dlopen` + `dlsym` + call! ---
+    let m_mac = build_ffi_lib_module(&ctx, true);
+    let dylib_path = dir.join("libconcorde_ffi.dylib");
+    compile_macho_arm64_cdylib_collect(&m_mac, dylib_path.to_str().unwrap(), true).expect("ARM64 cdylib");
+
+    let ot = Command::new("/usr/bin/otool").args(["-hvL"]).arg(&dylib_path).output().unwrap();
+    assert!(ot.status.success());
+    let ot_s = String::from_utf8_lossy(&ot.stdout);
+    assert!(ot_s.contains("DYLIB") && ot_s.contains("@rpath/libconcorde_ffi.dylib"), "otool:\n{ot_s}");
+
+    let cs = Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&dylib_path).output().unwrap();
+    assert!(cs.status.success(), "codesign verify failed: {}", String::from_utf8_lossy(&cs.stderr));
+
+    // SAFETY: `dylib_path` is a freshly signed ARM64 Mach-O dylib exporting `concorde_ffi_compute` and `concorde_ffi_counter`.
+    unsafe {
+        let cpath = CString::new(dylib_path.to_str().unwrap()).unwrap();
+        let h = dlopen(cpath.as_ptr(), 2 /* RTLD_NOW */);
+        if h.is_null() {
+            let err = dlerror();
+            let msg = if err.is_null() { "unknown" } else { CStr::from_ptr(err).to_str().unwrap_or("?") };
+            panic!("dlopen({}) failed: {msg}", dylib_path.display());
+        }
+        let fn_ptr = dlsym(h, c"concorde_ffi_compute".as_ptr());
+        assert!(!fn_ptr.is_null(), "dlsym(concorde_ffi_compute) returned NULL");
+        let cnt_ptr = dlsym(h, c"concorde_ffi_counter".as_ptr()) as *const u64;
+        assert!(!cnt_ptr.is_null(), "dlsym(concorde_ffi_counter) returned NULL");
+        assert_eq!(*cnt_ptr, 100);
+
+        let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(fn_ptr);
+        // Call 1: counter 100 -> 101; (2*15 + 10 + tlv0(7) + tlv1(0)) + 5 + 101 = 153
+        assert_eq!(f(15, 5), 153);
+        assert_eq!(*cnt_ptr, 101);
+        // Call 2: counter 101 -> 102; (2*20 + 10 + tlv0(7) + tlv1(1)) + 7 + 102 = 167
+        assert_eq!(f(20, 7), 167);
+        assert_eq!(*cnt_ptr, 102);
+        assert_eq!(dlclose(h), 0);
+    }
+
+    // --- 2. Host ARM64 Mach-O `staticlib` (`.a`) -> LIVE `clang main.c libfoo.a -o ffi_bin && ./ffi_bin`! ---
+    let ar_path = dir.join("libconcorde_ffi.a");
+    compile_macho_arm64_staticlib_collect(&m_mac, ar_path.to_str().unwrap(), true).expect("ARM64 staticlib");
+    let main_c = dir.join("main.c");
+    let ffi_bin = dir.join("ffi_bin");
+    std::fs::write(
+        &main_c,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t concorde_ffi_compute(int64_t a, int64_t b);
+extern uint64_t concorde_ffi_counter;
+int main(void) {
+    int64_t r1 = concorde_ffi_compute(15, 5);
+    int64_t r2 = concorde_ffi_compute(20, 7);
+    printf("%lld,%lld,%llu\n", (long long)r1, (long long)r2, (unsigned long long)concorde_ffi_counter);
+    return (r1 == 153 && r2 == 167 && concorde_ffi_counter == 102) ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+    let link_out = Command::new("/usr/bin/clang")
+        .arg(&main_c)
+        .arg(&ar_path)
+        .arg("-o")
+        .arg(&ffi_bin)
+        .output()
+        .expect("clang link staticlib");
+    assert!(
+        link_out.status.success(),
+        "clang link with Concorde staticlib failed:\n{}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+    let run_out = Command::new(&ffi_bin).output().expect("execute clang-linked staticlib binary");
+    assert!(
+        run_out.status.success(),
+        "ffi_bin failed (rc={:?}): stdout={} stderr={}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "153,167,102");
+
+    // --- 3. Cross-target `x86_64-apple-darwin` `cdylib` (GPU == CPU!) & `staticlib` ---
+    let (x86_dy_cpu, _) =
+        compile_macho_x86_cdylib_bytes(&m_mac, "@rpath/libx86_ffi.dylib", true, None).expect("x86 dylib cpu");
+    let (x86_dy_gpu, _) =
+        compile_macho_x86_cdylib_bytes(&m_mac, "@rpath/libx86_ffi.dylib", true, Some(&mut ctx)).expect("x86 dylib gpu");
+    assert_eq!(x86_dy_gpu, x86_dy_cpu, "x86_64 Mach-O cdylib GPU != CPU!");
+    let x86_dy_path = dir.join("libx86_ffi.dylib");
+    std::fs::write(&x86_dy_path, &x86_dy_gpu).unwrap();
+    let dis_x86 = run_tool("llvm-objdump", &["-d"], &x86_dy_path);
+    assert!(!dis_x86.contains("<unknown>") && !dis_x86.contains("(bad)"), "bad insn in x86 dylib:\n{dis_x86}");
+    let nm_x86 = run_tool("llvm-nm", &["-gU"], &x86_dy_path);
+    assert!(nm_x86.contains("_concorde_ffi_compute") && nm_x86.contains("_concorde_ffi_counter"), "nm:\n{nm_x86}");
+
+    let (x86_ar_cpu, _) = compile_macho_x86_staticlib_bytes(&m_mac, true, None).expect("x86 staticlib cpu");
+    let (x86_ar_gpu, _) = compile_macho_x86_staticlib_bytes(&m_mac, true, Some(&mut ctx)).expect("x86 staticlib gpu");
+    assert_eq!(x86_ar_gpu, x86_ar_cpu, "x86_64 Mach-O staticlib GPU != CPU!");
+    assert!(x86_ar_gpu.starts_with(b"!<arch>\n"));
+
+    // --- 4. Cross-target Linux ELF64 `.so` (`cdylib`, AArch64 & x86_64 GPU == CPU!) & `.a` (`staticlib`) ---
+    let mut m_elf = build_ffi_lib_module(&ctx, false);
+    let (so_a64, _) = compile_elf_cdylib_bytes(&mut m_elf, ElfConfig::AARCH64_LINUX_CDYLIB, None).expect("a64 .so");
+    let so_a64_path = dir.join("libffi_a64.so");
+    std::fs::write(&so_a64_path, &so_a64).unwrap();
+    let ro_a64 = run_tool("llvm-readobj", &["--all"], &so_a64_path);
+    assert!(ro_a64.contains("Type: SharedObject (0x3)"));
+    assert!(ro_a64.contains("Entry: 0x0"));
+    assert!(!ro_a64.contains("PT_INTERP"));
+    assert!(ro_a64.contains("SONAME"));
+    assert!(ro_a64.contains("concorde_ffi_compute") && ro_a64.contains("concorde_ffi_counter"));
+
+    let (so_x86_cpu, _) =
+        compile_elf_cdylib_bytes(&mut m_elf, ElfConfig::X86_64_LINUX_CDYLIB, None).expect("x86 .so cpu");
+    let (so_x86_gpu, _) =
+        compile_elf_cdylib_bytes(&mut m_elf, ElfConfig::X86_64_LINUX_CDYLIB, Some(&mut ctx)).expect("x86 .so gpu");
+    assert_eq!(so_x86_gpu, so_x86_cpu, "x86_64 ELF64 .so GPU != CPU!");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

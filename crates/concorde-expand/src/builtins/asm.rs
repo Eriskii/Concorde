@@ -71,7 +71,13 @@ struct ParsedOp {
 }
 
 fn strip_invis(ex: &Expander, mut lo: usize, mut hi: usize) -> (usize, usize) {
-    while hi > lo + 1 && ex.toks.flags[lo] & F_INVIS != 0 && ex.toks.flags[hi - 1] & F_INVIS != 0 {
+    while hi > lo + 1
+        && ex.toks.kind[lo] == kind::OPEN_PAREN
+        && ex.toks.flags[lo] & F_INVIS != 0
+        && ex.toks.kind[hi - 1] == kind::CLOSE_PAREN
+        && ex.toks.flags[hi - 1] & F_INVIS != 0
+        && group_end(&ex.toks.view(), lo, hi) == hi - 1
+    {
         lo += 1;
         hi -= 1;
     }
@@ -840,20 +846,146 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             };
             Ok(base | (rn << 5) | rd)
         }
-        "cmeq" | "and" => {
+        "cmeq" => {
             need(3)?;
             let ((rd, da), (rn, na), (rm, ma)) = (vec_r(0)?, vec_r(1)?, vec_r(2)?);
             if da != na || da != ma {
                 return Err(format!("mismatched vector arrangements in `{line}`"));
             }
-            let base: u32 = match (mnem.as_str(), da) {
-                ("cmeq", "16b") => 0x6E20_8C00,
-                ("cmeq", "8b") => 0x2E20_8C00,
-                ("and", "16b") => 0x4E20_1C00,
-                ("and", "8b") => 0x0E20_1C00,
+            let base: u32 = match da {
+                "16b" => 0x6E20_8C00,
+                "8b" => 0x2E20_8C00,
                 _ => return Err(format!("unsupported vector arrangement in `{line}`")),
             };
             Ok(base | (rm << 16) | (rn << 5) | rd)
+        }
+        "and" | "ands" | "orr" | "eor" | "bic" | "orn" | "eon" => {
+            need(3)?;
+            if mnem == "and" && parse_vec_reg(ops[0]).is_some() {
+                let ((rd, da), (rn, na), (rm, ma)) = (vec_r(0)?, vec_r(1)?, vec_r(2)?);
+                if da != na || da != ma {
+                    return Err(format!("mismatched vector arrangements in `{line}`"));
+                }
+                let base: u32 = match da {
+                    "16b" => 0x4E20_1C00,
+                    "8b" => 0x0E20_1C00,
+                    _ => return Err(format!("unsupported vector arrangement in `{line}`")),
+                };
+                return Ok(base | (rm << 16) | (rn << 5) | rd);
+            }
+            let ((is64_d, rd), (is64_n, rn)) = (gp(0)?, gp(1)?);
+            if is64_d != is64_n {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let sf = if is64_d { 0x8000_0000u32 } else { 0 };
+            if let Some((is64_m, rm)) = parse_gp_reg(ops[2]) {
+                if is64_m != is64_d {
+                    return Err(format!("mismatched register widths in `{line}`"));
+                }
+                let base = match mnem.as_str() {
+                    "and" => 0x0A00_0000,
+                    "bic" => 0x0A20_0000,
+                    "orr" => 0x2A00_0000,
+                    "orn" => 0x2A20_0000,
+                    "eor" => 0x4A00_0000,
+                    "eon" => 0x4A20_0000,
+                    "ands" => 0x6A00_0000,
+                    _ => unreachable!(),
+                };
+                return Ok(sf | base | (rm << 16) | (rn << 5) | rd);
+            }
+            if matches!(mnem.as_str(), "and" | "orr" | "eor" | "ands")
+                && let Some(imm) = parse_imm_u64(ops[2])
+            {
+                let (n, immr, imms) = encode_logical_imm(imm, is64_d)
+                    .ok_or_else(|| format!("logical immediate `{}` cannot be encoded in `{line}`", ops[2]))?;
+                let base = match mnem.as_str() {
+                    "and" => 0x1200_0000,
+                    "orr" => 0x3200_0000,
+                    "eor" => 0x5200_0000,
+                    "ands" => 0x7200_0000,
+                    _ => unreachable!(),
+                };
+                return Ok(sf | base | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+            }
+            Err(format!("invalid third operand `{}` in `{line}`", ops[2]))
+        }
+        "mvn" => {
+            need(2)?;
+            let ((is64_d, rd), (is64_m, rm)) = (gp(0)?, gp(1)?);
+            if is64_d != is64_m {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            Ok((if is64_d { 0xAA20_03E0 } else { 0x2A20_03E0 }) | (rm << 16) | rd)
+        }
+        "tst" => {
+            need(2)?;
+            let (is64, rn) = gp(0)?;
+            let sf = if is64 { 0x8000_0000u32 } else { 0 };
+            if let Some((is64_m, rm)) = parse_gp_reg(ops[1]) {
+                if is64_m != is64 {
+                    return Err(format!("mismatched register widths in `{line}`"));
+                }
+                return Ok(sf | 0x6A00_001F | (rm << 16) | (rn << 5));
+            }
+            let imm = parse_imm_u64(ops[1]).ok_or_else(|| format!("invalid tst operand `{}` in `{line}`", ops[1]))?;
+            let (n, immr, imms) = encode_logical_imm(imm, is64)
+                .ok_or_else(|| format!("tst immediate `{}` cannot be encoded in `{line}`", ops[1]))?;
+            Ok(sf | 0x7200_001F | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5))
+        }
+        "cmp" | "cmn" => {
+            need(2)?;
+            let (is64, rn) = gp(0)?;
+            let hi_bits = (if is64 { 0x8000_0000u32 } else { 0 }) | (if mnem == "cmp" { 0x4000_0000 } else { 0 });
+            if let Some((is64_m, rm)) = parse_gp_reg(ops[1]) {
+                if is64_m != is64 {
+                    return Err(format!("mismatched register widths in `{line}`"));
+                }
+                return Ok(0x2B00_001F | hi_bits | (rm << 16) | (rn << 5));
+            }
+            if let Some(imm) = parse_imm_u32(ops[1]) {
+                if imm >= (1 << 12) {
+                    return Err(format!("immediate out of 12-bit range in `{line}`"));
+                }
+                return Ok(0x3100_001F | hi_bits | (imm << 10) | (rn << 5));
+            }
+            Err(format!("invalid second operand `{}` in `{line}`", ops[1]))
+        }
+        "csel" | "csinc" | "csinv" | "csneg" => {
+            need(4)?;
+            let ((is64_d, rd), (is64_n, rn), (is64_m, rm)) = (gp(0)?, gp(1)?, gp(2)?);
+            if is64_d != is64_n || is64_d != is64_m {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let cond = parse_cond(ops[3]).ok_or_else(|| format!("invalid condition `{}` in `{line}`", ops[3]))?;
+            let base = match mnem.as_str() {
+                "csel" => 0x1A80_0000u32,
+                "csinc" => 0x1A80_0400,
+                "csinv" => 0x5A80_0000,
+                _ => 0x5A80_0400,
+            };
+            Ok((if is64_d { 0x8000_0000 } else { 0 }) | base | (rm << 16) | (cond << 12) | (rn << 5) | rd)
+        }
+        "cset" | "csetm" => {
+            need(2)?;
+            let (is64, rd) = gp(0)?;
+            let cond = parse_cond(ops[1]).ok_or_else(|| format!("invalid condition `{}` in `{line}`", ops[1]))?;
+            let base = if mnem == "cset" { 0x1A9F_07E0u32 } else { 0x5A9F_03E0u32 };
+            Ok((if is64 { 0x8000_0000 } else { 0 }) | base | ((cond ^ 1) << 12) | rd)
+        }
+        "cinc" | "cinv" | "cneg" => {
+            need(3)?;
+            let ((is64_d, rd), (is64_n, rn)) = (gp(0)?, gp(1)?);
+            if is64_d != is64_n {
+                return Err(format!("mismatched register widths in `{line}`"));
+            }
+            let cond = parse_cond(ops[2]).ok_or_else(|| format!("invalid condition `{}` in `{line}`", ops[2]))?;
+            let base = match mnem.as_str() {
+                "cinc" => 0x1A80_0400u32,
+                "cinv" => 0x5A80_0000,
+                _ => 0x5A80_0400,
+            };
+            Ok((if is64_d { 0x8000_0000 } else { 0 }) | base | (rn << 16) | ((cond ^ 1) << 12) | (rn << 5) | rd)
         }
         "shrn" => {
             need(3)?;
@@ -902,13 +1034,15 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
             };
             Ok(base | dir_bit | (rn << 5) | rd)
         }
-        "add" | "sub" => {
+        "add" | "sub" | "adds" | "subs" => {
             need(3)?;
             let ((is64_d, rd), (is64_n, rn)) = (gp(0)?, gp(1)?);
             if is64_d != is64_n {
                 return Err(format!("mismatched register widths in `{line}`"));
             }
-            let hi_bits = (if is64_d { 0x8000_0000 } else { 0 }) | (if mnem == "sub" { 0x4000_0000 } else { 0 });
+            let hi_bits = (if is64_d { 0x8000_0000 } else { 0 })
+                | (if matches!(mnem.as_str(), "sub" | "subs") { 0x4000_0000 } else { 0 })
+                | (if matches!(mnem.as_str(), "adds" | "subs") { 0x2000_0000 } else { 0 });
             if let Some((is64_m, rm)) = parse_gp_reg(ops[2]) {
                 if is64_m != is64_d {
                     return Err(format!("mismatched register widths in `{line}`"));
@@ -1126,16 +1260,90 @@ fn parse_vec_reg(s: &str) -> Option<(u32, &'static str)> {
 }
 
 fn parse_imm_u32(s: &str) -> Option<u32> {
+    parse_imm_u64(s).and_then(|v| u32::try_from(v).ok())
+}
+
+fn parse_imm_u64(s: &str) -> Option<u64> {
     let s = s.trim().strip_prefix('#').unwrap_or(s.trim()).trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
+        u64::from_str_radix(hex, 16).ok()
     } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        u32::from_str_radix(bin, 2).ok()
+        u64::from_str_radix(bin, 2).ok()
     } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        u32::from_str_radix(oct, 8).ok()
+        u64::from_str_radix(oct, 8).ok()
     } else {
-        s.parse::<u32>().ok()
+        s.parse::<u64>().ok()
     }
+}
+
+fn parse_cond(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "eq" => Some(0),
+        "ne" => Some(1),
+        "cs" | "hs" => Some(2),
+        "cc" | "lo" => Some(3),
+        "mi" => Some(4),
+        "pl" => Some(5),
+        "vs" => Some(6),
+        "vc" => Some(7),
+        "hi" => Some(8),
+        "ls" => Some(9),
+        "ge" => Some(10),
+        "lt" => Some(11),
+        "gt" => Some(12),
+        "le" => Some(13),
+        "al" => Some(14),
+        "nv" => Some(15),
+        _ => None,
+    }
+}
+
+/// Encodes an AArch64 logical bitmask immediate into `(N, immr, imms)` (ARMv8 ARM `EncodeBitMasks`).
+fn encode_logical_imm(val: u64, is64: bool) -> Option<(u32, u32, u32)> {
+    if !is64 && val > u32::MAX as u64 {
+        return None;
+    }
+    let val = if is64 { val } else { val | (val << 32) };
+    if val == 0 || val == u64::MAX {
+        return None;
+    }
+    let mut esize = if is64 { 64u32 } else { 32u32 };
+    while esize > 2 {
+        let half = esize / 2;
+        let mask = (1u64 << half) - 1;
+        if (val & mask) == ((val >> half) & mask) {
+            esize = half;
+        } else {
+            break;
+        }
+    }
+    let mask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+    let v = val & mask;
+    if v == 0 || v == mask {
+        return None;
+    }
+    let (ones, r) = if (v & 1) == 0 {
+        let tz = v.trailing_zeros();
+        let shifted = v >> tz;
+        let ones = shifted.trailing_ones();
+        if shifted != (1u64 << ones) - 1 {
+            return None;
+        }
+        (ones, (esize - tz) % esize)
+    } else {
+        let inv = (!v) & mask;
+        let tz = inv.trailing_zeros();
+        let zeros = (inv >> tz).trailing_ones();
+        if (inv >> tz) != (1u64 << zeros) - 1 {
+            return None;
+        }
+        let ones = esize - zeros;
+        let start = tz + zeros;
+        (ones, (esize - start) % esize)
+    };
+    let n = u32::from(esize == 64);
+    let imms = (!((esize << 1) - 1) & 0x3F) | (ones - 1);
+    Some((n, r, imms))
 }
 
 /// Emits the marker block directly into `ex.toks` without allocating new hygiene contexts:

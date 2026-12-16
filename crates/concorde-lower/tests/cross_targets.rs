@@ -20,7 +20,7 @@ use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_codegen::opcodes::*;
 use concorde_front::{Options, TargetSpec, run};
 use concorde_load::UserCrate;
-use concorde_lower::{Env, Opts, lower_all, opt_mode};
+use concorde_lower::{CrateKind, Env, Opts, lower_all, opt_mode};
 use concorde_resolve::consts::dk;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -43,10 +43,20 @@ struct Lowered {
 }
 
 fn lower_source(target: TargetSpec, src_code: &str, tag: &str) -> Lowered {
-    lower_source_inner(target, src_code, tag, false)
+    lower_source_with_kind(target, src_code, tag, false, CrateKind::Bin)
 }
 
 fn lower_source_inner(target: TargetSpec, src_code: &str, tag: &str, user_only_roots: bool) -> Lowered {
+    lower_source_with_kind(target, src_code, tag, user_only_roots, CrateKind::Bin)
+}
+
+fn lower_source_with_kind(
+    target: TargetSpec,
+    src_code: &str,
+    tag: &str,
+    user_only_roots: bool,
+    crate_kind: CrateKind,
+) -> Lowered {
     let (library, strip) = sysroot_library();
     let dir = std::env::temp_dir().join(format!("concorde-lower-cross-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -124,6 +134,7 @@ fn lower_source_inner(target: TargetSpec, src_code: &str, tag: &str, user_only_r
         user_krate,
         user_file: src_path.display().to_string(),
         target,
+        crate_kind,
         panic_abort: target.panic_abort_default,
         overflow_checks: true,
         libs: std::sync::Arc::from([]),
@@ -786,6 +797,70 @@ fn x86_64_extended_crypto_ssse3_sse4_avx2_zero_stubs() {
             !matches!(op.code, OP_INSN | OP_VLD | OP_VST | OP_ZLD | OP_ZST),
             "x86_64 extended intrinsics emitted ARM64 op {}",
             op.code
+        );
+    }
+}
+
+const LIB_EXPORT_SRC: &str = r#"
+#[inline(never)]
+fn private_helper(x: i32) -> i32 {
+    x.wrapping_mul(3).wrapping_add(1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn c_add(a: i32, b: i32) -> i32 {
+    private_helper(a).wrapping_add(b)
+}
+
+#[unsafe(export_name = "custom_mul")]
+pub extern "C" fn internal_mul(a: i64, b: i64) -> i64 {
+    a.wrapping_mul(b)
+}
+
+pub extern "C" fn pub_c_unmarked(x: u32) -> u32 {
+    x ^ 0x55
+}
+
+#[unsafe(no_mangle)]
+pub static MAGIC_NUM: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+"#;
+
+#[test]
+fn cdylib_and_staticlib_lower_without_main_and_export_functions_and_statics() {
+    for (target, kind, pfx, tag) in [
+        (TargetSpec::HOST, CrateKind::Cdylib, "_", "cdylib_arm64"),
+        (TargetSpec::X86_64_UNKNOWN_LINUX_GNU, CrateKind::Staticlib, "", "staticlib_x86_64"),
+    ] {
+        let res = lower_source_with_kind(target, LIB_EXPORT_SRC, tag, true, kind);
+        assert_zero_reachable_stubs(target, &res.st);
+        assert_eq!(res.m.entry_func, u32::MAX, "{tag}: library must have no entry_func");
+        let add_sym = format!("{pfx}c_add");
+        let mul_sym = format!("{pfx}custom_mul");
+        let magic_sym = format!("{pfx}MAGIC_NUM");
+        assert!(res.m.exports.iter().any(|(s, _)| s == &add_sym), "{tag}: missing {add_sym} in {:?}", res.m.exports);
+        assert!(res.m.exports.iter().any(|(s, _)| s == &mul_sym), "{tag}: missing {mul_sym} in {:?}", res.m.exports);
+        assert!(
+            res.m.exports.iter().any(|(s, _)| s.contains("pub_c_unmarked")),
+            "{tag}: missing pub extern \"C\" fn in {:?}",
+            res.m.exports
+        );
+        let (_, magic_off) = res
+            .m
+            .data_exports
+            .iter()
+            .find(|(s, _)| s == &magic_sym)
+            .unwrap_or_else(|| panic!("{tag}: missing {magic_sym} in {:?}", res.m.data_exports));
+        let off = *magic_off as usize;
+        let val = u64::from_le_bytes(res.m.data[off..off + 8].try_into().unwrap());
+        assert_eq!(val, 0xDEAD_BEEF_CAFE_BABEu64, "{tag}: exported static data mismatch");
+        let plan = res.m.strip_plan.as_ref().expect("strip_plan");
+        for &(_, fid) in &res.m.exports {
+            let r = plan.of_id[fid as usize] as usize;
+            assert!(plan.live[r], "{tag}: exported fid {fid} must be live in strip_plan");
+        }
+        assert!(
+            !res.m.names.iter().any(|n| n.as_ref() == format!("{pfx}main")),
+            "{tag}: library must not stamp main entry symbol"
         );
     }
 }

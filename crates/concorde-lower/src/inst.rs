@@ -81,6 +81,27 @@ impl Key {
     }
 }
 
+/// Output crate kind driving entry-point and export rooting (`lower_all`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrateKind {
+    /// Executable binary (`fn main` / `_start` required; default).
+    #[default]
+    Bin,
+    /// C-ABI dynamic library (`.dylib` / `.so`): compiles without `fn main`, rooting and exporting
+    /// `#[no_mangle]`, `#[export_name]`, and `pub extern "C"`/`"C-unwind"`/`"system"` functions and
+    /// `#[no_mangle]`/`#[export_name]` statics.
+    Cdylib,
+    /// C-ABI static archive (`.a`): same library-root export rooting as `Cdylib`.
+    Staticlib,
+}
+
+impl CrateKind {
+    #[inline]
+    pub const fn is_lib(self) -> bool {
+        matches!(self, Self::Cdylib | Self::Staticlib)
+    }
+}
+
 pub struct Env<'a> {
     pub facts: &'a Facts,
     pub sworld: &'a World,
@@ -91,6 +112,8 @@ pub struct Env<'a> {
     pub user_file: String,
     /// Target triple and ABI/object-format parameters (`TargetSpec::HOST` for default `aarch64-apple-darwin`).
     pub target: concorde_load::TargetSpec,
+    /// Output crate kind (`Bin` by default; `Cdylib`/`Staticlib` compiles without `fn main` and roots C exports).
+    pub crate_kind: CrateKind,
     /// `-C panic=abort`: a panic starts in `panic_abort` (which aborts) instead of `panic_unwind`.
     pub panic_abort: bool,
     /// `-C overflow-checks`: the arithmetic of the user crate's functions and closures and of std's

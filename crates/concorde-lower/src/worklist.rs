@@ -313,17 +313,20 @@ pub fn lower_all<'a>(
     let tsp = concorde_cpu::trace::span("lower start: fix discriminants");
     cx.fix_discriminants()?;
     drop(tsp);
+    let is_lib = env.crate_kind.is_lib();
     let mut st = Stats::default();
     let tsp = concorde_cpu::trace::span("lower start: scan defs, main, handler");
     let t0 = Instant::now();
     // Single pass over `w.defs` collecting user/lib `#[link]` foreign mods, user `#[panic_handler]`, export candidates
-    // (`#[no_mangle]`/`#[export_name]`), `#[used]`/`#[link_section]` static candidates, and `#[thread_local]` statics —
-    // parallelized across `ShardWorkers` for large worlds while preserving exact ascending `d` order.
-    let (mut foreign_mods, mut export_cands, mut tls_defs, mut used_cands) = (vec![], vec![], vec![], vec![]);
+    // (`#[no_mangle]`/`#[export_name]`), `#[used]`/`#[link_section]` static candidates, `#[thread_local]` statics,
+    // and (for `cdylib`/`staticlib`) user-crate `pub` non-generic fns — parallelized across `ShardWorkers` for large
+    // worlds while preserving exact ascending `d` order.
+    let (mut foreign_mods, mut export_cands, mut tls_defs, mut used_cands, mut pub_c_cands) =
+        (vec![], vec![], vec![], vec![], vec![]);
     let mut user_ph = None;
     let n_defs = cx.w.defs.len();
     let scan_range = |cx: &Cx<'_>, lo: usize, hi: usize| {
-        let (mut fm, mut ec, mut td, mut uc) = (vec![], vec![], vec![], vec![]);
+        let (mut fm, mut ec, mut td, mut uc, mut pc) = (vec![], vec![], vec![], vec![], vec![]);
         let mut ph = None;
         for d in lo as u32..hi as u32 {
             let kd = cx.w.kind(d);
@@ -347,6 +350,15 @@ pub fn lower_all<'a>(
                         {
                             ec.push(d);
                         }
+                        if is_lib
+                            && kd == dk::FN
+                            && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
+                            && cx.w.gen_total[d as usize] == 0
+                            && cx.prov.refs.resolved.dvis.as_slice().get(d as usize)
+                                == Some(&concorde_resolve::consts::PUBLIC)
+                        {
+                            pc.push(d);
+                        }
                         if kd == dk::STATIC
                             && !is_tls
                             && (cx.item_attr(d, "used")
@@ -360,7 +372,7 @@ pub fn lower_all<'a>(
                 _ => {}
             }
         }
-        (fm, ec, td, uc, ph)
+        (fm, ec, td, uc, pc, ph)
     };
     if opts.shards > 1 && n_defs >= 8192 {
         struct ScanCx<'a, 'b>(&'b Cx<'a>);
@@ -370,7 +382,7 @@ pub fn lower_all<'a>(
         let scx_ref = &scx;
         let n = opts.shards.clamp(2, 16);
         let chunk = n_defs.div_ceil(n);
-        type ScanPart = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Option<u32>);
+        type ScanPart = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Option<u32>);
         let parts: std::sync::Mutex<Vec<Option<ScanPart>>> =
             std::sync::Mutex::new((0..n).map(|_| None).collect());
         let run_part = |scx: &ScanCx<'_, '_>, idx: usize| {
@@ -385,27 +397,30 @@ pub fn lower_all<'a>(
             export_cands.extend(part.1);
             tls_defs.extend(part.2);
             used_cands.extend(part.3);
+            pub_c_cands.extend(part.4);
             if user_ph.is_none() {
-                user_ph = part.4;
+                user_ph = part.5;
             }
         }
     } else {
-        (foreign_mods, export_cands, tls_defs, used_cands, user_ph) = scan_range(&cx, 0, n_defs);
+        (foreign_mods, export_cands, tls_defs, used_cands, pub_c_cands, user_ph) = scan_range(&cx, 0, n_defs);
     }
     st.link_libs = cx.link_libs_of(&foreign_mods);
     cx.init_exports(&export_cands);
-    let (main, is_bare_start) = if let Some(d) = rustc_main(&cx)
+    let (main, is_bare_start) = if is_lib {
+        (None, false)
+    } else if let Some(d) = rustc_main(&cx)
         .or_else(|| user_fn(&cx, "main"))
         .or_else(|| imported_main(&cx))
     {
-        (d, false)
+        (Some(d), false)
     } else if let Some(d) = user_fn(&cx, "_start").or_else(|| {
         cx.exports()
             .get("_start")
             .copied()
             .filter(|&d| cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate))
     }) {
-        (d, true)
+        (Some(d), true)
     } else {
         return Err("no `main` function in the user crate".into());
     };
@@ -432,8 +447,8 @@ pub fn lower_all<'a>(
         }
     }
     // Export `#[no_mangle]` / `#[export_name]` non-generic fns in user/lib crates so native C/static-archive
-    // callbacks (e.g. `blake3_neon.c` -> `_blake3_compress_in_place_portable`) stay live and appear in
-    // `LC_DYLD_EXPORTS_TRIE`.
+    // callbacks (e.g. `blake3_neon.c` -> `_blake3_compress_in_place_portable`) and `cdylib`/`staticlib` library roots
+    // stay live and appear in the export table.
     let w = cx.w;
     let mut exported_fns: Vec<(String, u32)> = cx
         .exports()
@@ -441,18 +456,34 @@ pub fn lower_all<'a>(
         .filter(|&(sym, &d)| {
             matches!(w.kind(d), dk::FN | dk::ASSOC_FN)
                 && w.gen_total[d as usize] == 0
-                && d != main
+                && main != Some(d)
                 && ph != Some(d)
-                && sym != "main"
+                && (is_lib || sym != "main")
                 && sym != "rust_eh_personality"
         })
         .map(|(sym, &d)| (sym.clone(), d))
         .collect();
     exported_fns.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut exported_defs = concorde_cpu::FxSet::default();
     for (sym, d) in exported_fns {
+        exported_defs.insert(d);
         let fid = cx.func_id(&mut m, Key::item(d, vec![]));
         let obj_sym = cx.fixed_symbol(d).map_or_else(|| cx.obj_symbol(&sym), String::from);
         m.add_export(&obj_sym, fid);
+    }
+    // For `cdylib`/`staticlib`, also root & export user-crate `pub extern "C"`/`"C-unwind"`/`"system"` non-generic fns.
+    if is_lib {
+        for d in pub_c_cands {
+            if !exported_defs.insert(d) || ph == Some(d) {
+                continue;
+            }
+            if matches!(cx.abi_name(d), Some("C" | "C-unwind" | "system" | "system-unwind")) {
+                let key = Key::item(d, vec![]);
+                let fid = cx.func_id(&mut m, key.clone());
+                let obj_sym = cx.fixed_symbol(d).map_or_else(|| cx.symbol(&key).into_string(), String::from);
+                m.add_export(&obj_sym, fid);
+            }
+        }
     }
     drop(tsp);
     let tsp = concorde_cpu::trace::span("lower start: thread locals");
@@ -467,29 +498,54 @@ pub fn lower_all<'a>(
             let _ = cx.static_data(&mut m, d, t);
         }
     }
-    drop(tsp);
-    let tsp = concorde_cpu::trace::span("lower start: lang_start");
-    let entry = match cx.lang_start_for(main) {
-        Some(start) => {
-            let f = m.declare_func();
-            Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_start(cx, m, f, main, start))?;
-            f
-        }
-        None => {
-            let main_fid = cx.func_id(&mut m, Key::item(main, vec![]));
-            let init_statics = cx.init_func_statics();
-            if init_statics.is_empty() {
-                main_fid
-            } else {
-                let f = m.declare_func();
-                Fx::with_far_retry(&mut cx, &mut m, |cx, m| {
-                    Fx::build_no_main_ctors(cx, m, f, main_fid, &init_statics)
-                })?;
-                f
+    // For `cdylib`/`staticlib`, root & export `#[no_mangle]`/`#[export_name]` non-TLS statics into `m.data_exports`.
+    if is_lib {
+        let mut exported_statics: Vec<(String, u32)> = cx
+            .exports()
+            .iter()
+            .filter(|&(_, &d)| w.kind(d) == dk::STATIC)
+            .map(|(sym, &d)| (sym.clone(), d))
+            .collect();
+        exported_statics.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (sym, d) in exported_statics {
+            if !cx.item_attr(d, "thread_local")
+                && let Ok(t) = cx.static_ty(d)
+                && let Ok(off) = cx.static_data(&mut m, d, t)
+            {
+                let obj_sym = cx.fixed_symbol(d).map_or_else(|| cx.obj_symbol(&sym), String::from);
+                m.add_data_export(&obj_sym, off);
             }
         }
+    }
+    drop(tsp);
+    let tsp = concorde_cpu::trace::span("lower start: lang_start");
+    let entry: Option<FuncId> = if let Some(main) = main {
+        let e = match cx.lang_start_for(main) {
+            Some(start) => {
+                let f = m.declare_func();
+                Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_start(cx, m, f, main, start))?;
+                f
+            }
+            None => {
+                let main_fid = cx.func_id(&mut m, Key::item(main, vec![]));
+                let init_statics = cx.init_func_statics();
+                if init_statics.is_empty() {
+                    main_fid
+                } else {
+                    let f = m.declare_func();
+                    Fx::with_far_retry(&mut cx, &mut m, |cx, m| {
+                        Fx::build_no_main_ctors(cx, m, f, main_fid, &init_statics)
+                    })?;
+                    f
+                }
+            }
+        };
+        m.entry_func = e.0;
+        Some(e)
+    } else {
+        m.entry_func = u32::MAX;
+        None
     };
-    m.entry_func = entry.0;
     drop(tsp);
     drop(span);
     let (shard_names, inits, namer, kept) = match env.ctx {
@@ -516,7 +572,9 @@ pub fn lower_all<'a>(
         }
     };
     let span = concorde_cpu::trace::span("lower: entry, names");
-    if !inits.is_empty() {
+    if !inits.is_empty()
+        && let Some(entry) = entry
+    {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
         let wrapper = m.declare_func();
         Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_entry(cx, m, wrapper, entry, &inits))?;

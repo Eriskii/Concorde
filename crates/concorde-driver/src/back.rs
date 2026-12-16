@@ -43,8 +43,11 @@ pub(crate) fn back(
     from_host: Option<HostTyped>,
 ) -> Result<BackOut, String> {
     let keep = host.is_some();
+    let check_only = cfg.check_only && host.is_none() && !cfg.pm_host;
     let sched = PhaseSched::new(cfg.threads, cfg.build_script);
-    sched.warm_lower_pool();
+    if !check_only {
+        sched.warm_lower_pool();
+    }
     expand_diags(&front);
     if body_hash() {
         front.digest().iter().for_each(|l| eprintln!("[hash] front: {l}"));
@@ -57,8 +60,8 @@ pub(crate) fn back(
         concorde_syntax::register(&mut world.ctx)?;
     }
     // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; skipped for concurrent Cargo build
-    // scripts so they release the cross-process GPU lock across CPU `check` + `lower` and burst-lock `codegen`.
-    let mut awake = (!cfg.build_script && backend_uses_gpu(sched.caps, cfg.build_script))
+    // scripts and `check_only` runs so they release the cross-process GPU lock right after `front`.
+    let mut awake = (!cfg.build_script && !check_only && backend_uses_gpu(sched.caps, cfg.build_script))
         .then(|| concorde_gpu::awake::Awake::start(&mut world.ctx).ok())
         .flatten();
     sc.stage("world", ms(t));
@@ -216,6 +219,7 @@ pub(crate) fn back(
                 host_defs,
                 &from_host_def,
                 host.is_some_and(|h| h.lowering),
+                check_only,
             )
         });
         (batch, checked)
@@ -325,7 +329,7 @@ pub(crate) fn back(
         );
         if !failing.is_empty() {
             if !cfg.keep_going {
-                return Err(crate::errors::report(&failing, &p.facts));
+                return Err(crate::errors::report(&failing, &p.facts, cfg.json_errors));
             }
             sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
         }
@@ -337,6 +341,25 @@ pub(crate) fn back(
         (None, ordered)
     };
     drop(tr);
+
+    // Fast `cargo check` / `concorde check` (`--emit=metadata` without `link`): full `front + tables + bodies +
+    // typeck + NLL borrowck` already ran; stop cleanly before `session`, `lower`, `codegen`, and `codesign`.
+    if cfg.check_only && host.is_none() && !cfg.pm_host {
+        sig?;
+        let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors)?;
+        if !bck_bodies.is_empty() {
+            keep_alive = bck_bodies;
+        }
+        if sched.caps.has_gpu() {
+            drop(awake.take());
+            concorde_gpu::release_lock_when_idle();
+        }
+        drop(dump);
+        drop(world.ex.pm.take());
+        let (_gpu, rest) = world.into_parts();
+        std::mem::forget((rest, p, keep_alive, src, adts, ahead, by_def, closures));
+        return Ok(BackOut { user_files, keep: None, typed: None });
+    }
 
     let t = Instant::now();
     let span_sess = trace::span("back: the session");
@@ -519,7 +542,7 @@ pub(crate) fn back(
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
         let cg_res = crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake);
-        let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file);
+        let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors);
         let bck_bodies = match (cg_res, bck_res) {
             (Err(e), _) => return Err(e),
             (Ok(()), Err(e)) => {
@@ -536,7 +559,7 @@ pub(crate) fn back(
         crate::generate::finish_teardown(cfg.threads, keep || cfg.pm_host, world, p.facts, p.sworld, lowered, teardown);
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
-    let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file)?;
+    let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors)?;
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }

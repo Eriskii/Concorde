@@ -567,12 +567,15 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.br(self.body_blk);
         self.b.block();
         self.cx.far_peak = self.cx.far_peak.max(self.far_size);
-        if self.far_size > 0 {
+        let far_base = if self.far_size > 0 {
             let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
             for &i in &self.far_ops {
                 self.b.m.ops.as_mut_slice()[i].a += base;
             }
-        }
+            base
+        } else {
+            0
+        };
         if self.huge_size > 0 {
             let base = self.b.reserve_huge(self.huge_size, self.huge_align);
             for &i in &self.huge_ops {
@@ -584,7 +587,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             self.colour_finish()?;
         } else if self.coro.is_some() {
             self.coro_finish()?;
-        } else if !self.cx.ceval.mode && self.cx.small_reserve == 0 && !self.b.needs_far() {
+        } else if !self.cx.ceval.mode && !self.b.needs_far() {
             let policy = self.cx.opt_policy();
             if policy.peephole {
                 let fn_start = self.b.first_op();
@@ -593,7 +596,22 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 {
                     // Defer peephole to parallel post-reachability (`worklist/names.rs` -> `optimize_and_prune_reachable`)
                     // after `self.b.finish()` so dead unreached functions pay 0 ms and `x19..x22` pinning sees final frames.
-                    self.b.m.ops.as_mut_slice()[fn_start].d = 1;
+                    // `d = 2` certifies zero `Base::Far`/`Base::Huge` objects; `d = 0x8000_0000 | (align_log2 << 24) | far_base`
+                    // certifies a contiguous `Base::Far` block at `[far_base, frame)` that can slide down after scalar compaction.
+                    let tag = if self.huge_size > 0 {
+                        1
+                    } else if self.far_size == 0 {
+                        2
+                    } else if far_base > 0
+                        && far_base < 65536
+                        && self.far_align <= 64
+                        && self.far_align.is_power_of_two()
+                    {
+                        crate::peephole::COMPACT_FAR_BIT | ((self.far_align.trailing_zeros() & 7) << 24) | far_base
+                    } else {
+                        1
+                    };
+                    self.b.m.ops.as_mut_slice()[fn_start].d = tag;
                 }
             }
         }

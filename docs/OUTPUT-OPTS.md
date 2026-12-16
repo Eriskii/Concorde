@@ -1,8 +1,8 @@
 # Whole-World Zero-Cost Output Optimizations (`OUTPUT-OPTS.md`)
 
-Concorde compiles the **entire closed crate graph** (`core`, `alloc`, `std`, all Cargo dependencies, and the root crate) simultaneously in unified Apple Silicon CPU+GPU memory (`World`, `Facts`, `Session`, `ModuleBuf`) and emits the final signed Mach-O directly on the Metal GPU without `.rlib` bitcode boundaries, `256`-way `codegen-units` splits, `.o` object files, or an external linker (`ld64`/`lld`).
+Concorde compiles the **entire closed crate graph** (`core`, `alloc`, `std`, all Cargo dependencies, and the root crate) simultaneously in unified Apple Silicon CPU+GPU memory (`World`, `Facts`, `Session`, `ModuleBuf`) and emits the final signed Mach-O or ELF64 executable, `cdylib`, or `staticlib` directly on the Metal GPU + CPU without `.rlib` bitcode boundaries, `256`-way `codegen-units` splits, external `.o` link steps, or an external linker (`ld64`/`lld`).
 
-This architecture makes an entire class of **whole-program output performance and binary-size optimizations** effectively **free (`< 1 ms` or negative compile time)** — optimizations that `rustc` either **cannot perform at all in debug/fast builds** or must pay **20–90 seconds of `-C lto=fat` + `--icf=all` + `llvm-bolt`** to approximate.
+Across both ARM64 (`cg_emit`) and x86_64 (`cg_x86.metal` Rule-0 direct-register byte stencils, cutting x86_64 binary sizes by `-20%` to `-24%`), this architecture makes an entire class of **whole-program output performance and binary-size optimizations** effectively **free (`< 1 ms` or negative compile time)** — optimizations that `rustc` either **cannot perform at all in debug/fast builds** or must pay **20–90 seconds of `-C lto=fat` + `--icf=all` + `llvm-bolt`** to approximate.
 
 ---
 
@@ -75,10 +75,11 @@ Concorde exposes a unified optimization ladder across both `concorde build` and 
 | **Min-Size** | `-Oz` / `-C opt-level=z` | `254` (`OZ`) | OFF | Auto-stripped (`CONCORDE_STRIP_SYMS=1`, override `-C strip=none`) | Same size-capped passes as `-Os` plus automatic local symbol-table stripping (`-24%` to `-41%` Mach-O size). |
 | **Intense / Brute-Force** *(post-release)* | `-O4`, `-O5`, ..., `-C opt-level=4..250`, `-C opt-level=max` | `4..=250` (`INTENSE_MIN..=250`) | OFF | Full symbols (unless `-C strip=symbols`) | Parsed & represented cleanly in `opt_mode` / `OptPolicy`; maps to the clean `-O3` release policy today and reserves the post-release search-budget tier below. |
 
-### Independent Orthogonal Flags
+### Independent Orthogonal Flags & Special Defaults
 - `--no-borrowck`: explicitly skips NLL borrow checking for raw unchecked prototyping (`--fast` alone keeps borrowck ON for full safety).
-- `-C strip=symbols` / `-C strip=true` / `-C strip=none`: explicitly controls local `LC_SYMTAB` symbol stripping (`CONCORDE_STRIP_SYMS`) in any optimization mode.
+- `-C strip=symbols` / `-C strip=true` / `-C strip=none`: explicitly controls local `LC_SYMTAB` symbol stripping (`CONCORDE_STRIP_SYMS`) in any optimization mode. For `cdylib` and `staticlib` artifacts (`libout.rs`), exported `#[no_mangle]`/`#[export_name]` function and static symbols are always preserved regardless of local symbol stripping.
 - `-C debug-assertions=y|n` / `-C overflow-checks=y|n`: overrides any mode's default assertion/overflow behavior, matching `rustc`.
+- **Unpinned Cargo `build.rs` scripts:** When invoked by Cargo for `--crate-name build_script_build` without an explicit `-O*`/`-C opt-level` flag, the driver automatically selects `opt_mode::FAST`, strips local symbols (unless `-C strip=none`), and caps worker threads to `clamp(cores / 2, 4, 8)` so concurrent build scripts saturate the chip without thrashing.
 
 ### `-O4+` Brute-Force / Intense Tier Roadmap
 Higher numeric levels (`-O4`, `-O5`, ..., `-C opt-level=max` = `250`) trade compile-time search budget for increasingly aggressive closed-world & Metal-GPU-accelerated search passes that conventional CPU compilers cannot afford:

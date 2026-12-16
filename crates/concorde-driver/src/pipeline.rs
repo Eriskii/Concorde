@@ -10,11 +10,24 @@ use concorde_front::{Options, run_with};
 use concorde_load::{LibCrate, TargetSpec, UserCrate};
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputKind {
+    #[default]
+    Bin,
+    Cdylib,
+    Staticlib,
+}
+
 #[derive(Default)]
 pub struct Cfg {
     pub file: String,
     pub out: String,
     pub target: TargetSpec,
+    pub output_kind: OutputKind,
+    pub sysroot: Option<String>,
+    pub check_only: bool,
+    pub json_errors: bool,
+    pub static_pie: bool,
     pub timings: bool,
     pub dump_ir: bool,
     /// `-C panic=abort`, `-C debug-assertions`, `-C overflow-checks`, `-Z ub-checks`, `-C opt-level`, `--no-borrowck`.
@@ -140,7 +153,7 @@ pub(crate) fn front_options(
     libs: &[(&crate::libs::Manifest, Vec<(String, usize)>)],
     user_externs: Vec<(String, usize)>,
 ) -> Options {
-    let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
+    let library = format!("{}library", cr.strip);
     let mut opts = Options::new(&library);
     opts.target = cfg.target;
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
@@ -206,7 +219,7 @@ pub(crate) fn front_options(
 }
 
 fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
-    let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
+    let (_, strip) = crate::sysroot::library_paths(cfg.sysroot.as_deref())?;
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
     // `--crate-name` or `#![crate_name]` says otherwise.

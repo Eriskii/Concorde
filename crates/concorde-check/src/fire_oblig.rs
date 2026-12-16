@@ -22,6 +22,44 @@ impl Chk<'_> {
         })
     }
 
+    /// When `ra[pos]` is an integer or float class variable (`{integer}` / `{float}`), tests every concrete primitive
+    /// of that class and returns the unique one for which `trait_def` evaluates to `Status::Ok` (if any).
+    fn unique_class_arg(&mut self, bi: usize, trait_def: u32, ra: &[u32], pos: usize, class: u32) -> Option<u32> {
+        const INTS: [u32; 12] = [
+            ty::INT0,
+            ty::UINT0,
+            ty::INT0 + 1,
+            ty::UINT0 + 1,
+            ty::INT0 + 2,
+            ty::UINT0 + 2,
+            ty::INT0 + 3,
+            ty::UINT0 + 3,
+            ty::INT0 + 4,
+            ty::UINT0 + 4,
+            ty::INT0 + 5,
+            ty::UINT0 + 5,
+        ];
+        const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
+        let tys: &[u32] = if class == 1 { &INTS } else { &FLOATS };
+        let mut ok_ty = 0u32;
+        let mut ok_cnt = 0u32;
+        let mut a2 = ra.to_vec();
+        for &t in tys {
+            a2[pos] = t;
+            self.use_eval = true;
+            let st = self.solve_trait_resolved_ans(bi, trait_def, &a2, false).status;
+            self.use_eval = false;
+            if st == Status::Ok {
+                ok_ty = t;
+                ok_cnt += 1;
+                if ok_cnt > 1 {
+                    return None;
+                }
+            }
+        }
+        (ok_cnt == 1).then_some(ok_ty)
+    }
+
     pub fn fire_oblig(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
@@ -85,42 +123,12 @@ impl Chk<'_> {
         // `{integer}: SliceIndex<..>`: when exactly one integer (float) type satisfies the bound, the variable is that type.
         if !concrete {
             let hs = self.shallow(arg0);
-            if self.is_infer(hs) && matches!(self.ent(hs)[2], 1 | 2) && p.a != self.lang.sized {
-                const INTS: [u32; 12] = [
-                    ty::INT0,
-                    ty::UINT0,
-                    ty::INT0 + 1,
-                    ty::UINT0 + 1,
-                    ty::INT0 + 2,
-                    ty::UINT0 + 2,
-                    ty::INT0 + 3,
-                    ty::UINT0 + 3,
-                    ty::INT0 + 4,
-                    ty::UINT0 + 4,
-                    ty::INT0 + 5,
-                    ty::UINT0 + 5,
-                ];
-                const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
-                let tys: &[u32] = if self.ent(hs)[2] == 1 { &INTS } else { &FLOATS };
-                let mut ok_ty = 0u32;
-                let mut ok_cnt = 0u32;
-                let mut a2 = ra.to_vec();
-                for &t in tys {
-                    a2[0] = t;
-                    self.use_eval = true;
-                    let st = self.solve_trait_resolved_ans(bi, p.a, &a2, false).status;
-                    self.use_eval = false;
-                    if st == Status::Ok {
-                        ok_ty = t;
-                        ok_cnt += 1;
-                        if ok_cnt > 1 {
-                            break;
-                        }
-                    }
-                }
-                if ok_cnt == 1 {
-                    self.unify(arg0, ok_ty);
-                }
+            if self.is_infer(hs)
+                && matches!(self.ent(hs)[2], 1 | 2)
+                && p.a != self.lang.sized
+                && let Some(ok_ty) = self.unique_class_arg(bi, p.a, ra, 0, self.ent(hs)[2])
+            {
+                self.unify(arg0, ok_ty);
             }
         }
         // A closure meeting an `Fn*` bound: the nested equality of the argument tuple binds the parameter variables.
@@ -150,6 +158,32 @@ impl Chk<'_> {
         }
         match st {
             Status::Ambig => {
+                // `RangedI8<5, 10>: TryFrom<{integer}>` (deranged): blanket `impl<T, U: Into<T>> TryFrom<U> for T`
+                // leaves `{integer}: Into<..>` ambiguous in `CANDEVAL`, preventing `TryFrom<i8>` from deciding
+                // `{integer}` before `int_fallback` defaults it to `i32`. When a non-self argument is the sole open
+                // integer/float class variable and exactly one concrete primitive satisfies the bound, unify it.
+                if !concrete && ra.len() > 1 {
+                    for pos in 1..ra.len() {
+                        let a = ra[pos];
+                        if a == concorde_ty::consts::UNSET || a == crate::ast::NONE || a & concorde_ty::consts::CONST_TAG != 0 {
+                            continue;
+                        }
+                        if self.is_infer(a)
+                            && matches!(self.ent(a)[2], 1 | 2)
+                            && (0..ra.len()).all(|k| {
+                                k == pos
+                                    || (ra[k] != concorde_ty::consts::UNSET
+                                        && ra[k] != crate::ast::NONE
+                                        && self.s.tcx.arg_flags(ra[k]) & concorde_ty::consts::tf::HAS_INFER == 0)
+                            })
+                            && let Some(ok_ty) = self.unique_class_arg(bi, p.a, ra, pos, self.ent(a)[2])
+                        {
+                            let raw_arg = self.list_ref(p.b)[pos];
+                            self.unify(raw_arg, ok_ty);
+                            return Fire::Wait;
+                        }
+                    }
+                }
                 self.pend[i].seen = fp;
                 Fire::Wait
             }

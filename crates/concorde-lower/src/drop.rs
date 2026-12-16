@@ -445,7 +445,8 @@ impl Fx<'_, '_, '_> {
             let Instance::Item { def, args } = self.cx.resolve_instance(m, &[t]) else {
                 return Err("Drop impl not resolved".into());
             };
-            let f = self.cx.func_id(self.b.m, Key::item(def, args));
+            let key = if self.cx.track_caller(def) { Key::new(kind::TRACK, def, args) } else { Key::item(def, args) };
+            let f = self.cx.func_id(self.b.m, key);
             self.call_drop_fn(f, pl);
         }
         Ok(())

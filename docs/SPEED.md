@@ -13,6 +13,20 @@ git: `git show 26211dcc:docs/SPEED.md`.
 
 ## Current numbers
 
+### Concorde 1.0 Headline Benchmarks (M5 Pro, release build, warm shader cache)
+
+| Workload | Wall Time | Output Size | Notes |
+| --- | ---: | ---: | --- |
+| `examples/hello_m3.rs` (ARM64 default `-O0`) | ~186 ms | ~2.35 MiB | Full `std` graph from source; `< 2.00 MiB` stripped (`--fast` / `-Oz`) |
+| `concorde check examples/hello_m3.rs` | ~150 ms | — | Full front + typeck + NLL borrowck; skips lowering, codegen & codegen shader boot |
+| `bevy` 380-crate Cargo build (ARM64 macOS) | 12.94 s | 96.89 MB | Full Cargo graph from source + proc macros |
+| `bevy` 380-crate Cargo build (`x86_64-apple-darwin`) | 14.88 s | 118.98 MB | Wave 42 Rule-0 direct-reg x86_64 (`-20%..-24%` vs stencil baseline) |
+| Self-host Stage 1 (Concorde built by host Concorde) | ~2.6 s | — | Full 16-crate workspace; `Stage 1 == Stage 2` bit-exact SHA-256 fixed point |
+| Self-host Stage 2 (Concorde built by Stage 1) | ~14.0 s | — | Unoptimized Stage 1 compiling full 16-crate Concorde |
+| Real-world Cargo corpus (`tools/cargo_corpus.py`) | 1.55x–3.45x faster than prebuilt-`std` `rustc` | — | `110/110` crates (20x–35x faster than `rustc -Zbuild-std`) |
+
+### Per-stage breakdown reference
+
 Std hello (`examples/hello_m3.rs`, `--timings`), medians of 7 fresh builds of main at `26211dcc`, load average 9, no
 GPU-lock wait:
 
@@ -136,11 +150,14 @@ A library's own build writes its manifest and compiles nothing: about 5 ms.
 
 - **`--test`** adds about 12 ms (5%): libtest (421 bodies) goes through the front (about 2 ms), and the harness reaches
   much more of std than `println!` does (17.9k functions against 9.7k), which lowering (7 ms) and codegen (2 ms) pay.
-- **Cargo** (`RUSTC=concorde cargo build`): one process per crate; every library writes its manifest and dep-info in
-  about 5 ms (no GPU boot), the program's process compiles everything. A clean build of a program with a few
-  dependencies is its std hello plus the libraries' code, about 0.5 s whatever the dependencies (rustc's grows with
-  them: hashbrown 712 ms with rustc, 548 with Concorde); a build script is one more full build. No-op rebuilds are
-  Cargo's freshness check only (15-20 ms). `tools/cargo_corpus.py --runs N` measures the corpus.
+- **Cargo** (`concorde cargo build|check|test|run` or `RUSTC=concorde cargo ...`): one process per crate; every library
+  writes its manifest and dep-info in ~5 ms (no GPU boot), `cargo check` / `concorde check` stops cleanly after typeck
+  + NLL borrowck (skipping lowering and codegen shader boot), and the final program/test/`cdylib`/`staticlib` process
+  compiles the whole linked graph together. A clean build of a program with a few dependencies is its std hello plus the
+  libraries' code, about 0.5 s whatever the dependencies (rustc's grows with them: hashbrown 712 ms with rustc, 548 with
+  Concorde); unpinned `build.rs` scripts auto-select `opt_mode::FAST` + stripped symbols + adaptive `4..=8` thread caps.
+  No-op rebuilds are Cargo's freshness check only (15-20 ms). `tools/cargo_corpus.py --runs N` measures the `110`-crate
+  corpus.
 
 ## Proc macros
 
@@ -212,9 +229,11 @@ default 10240), `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a macro host may take to 
 `CONCORDE_PM_HOSTS` (the most macro host processes a round's proc macros run on, default half the cores; `1` for macros
 that keep state between invocations).
 
-**Hardware capabilities & backend selection:** `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`,
-`cpu:16`, `gpu`, `no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery
-syscalls), `CONCORDE_LOAD_LEX=cpu` (disable GPU co-lexing in `concorde-load`), `CONCORDE_CHECK_CPU_ONLY=1` (disable GPU
+**Hardware capabilities, sysroot & backend selection:** `CONCORDE_SYSROOT=<dir>` (Tier 2 of zero-spawn portable sysroot
+discovery; overridden by `--sysroot`), `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `cpu:16`, `gpu`,
+`no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery syscalls),
+`CONCORDE_STRIP_SYMS=1` (strip local `LC_SYMTAB` symbols; auto-set in `--fast`/`-Oz`/unpinned `build.rs`),
+`CONCORDE_LOAD_LEX=cpu` (disable GPU co-lexing in `concorde-load`), `CONCORDE_CHECK_CPU_ONLY=1` (disable GPU
 co-checking), `CONCORDE_LOWER_MERGE=cpu` (disable GPU shard-op merge in `concorde-lower`), `CONCORDE_CG=cpu` (force CPU
 codegen instead of the default compacted dead-stripped GPU path).
 

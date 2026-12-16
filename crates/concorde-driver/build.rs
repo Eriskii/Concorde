@@ -1,8 +1,16 @@
 fn main() {
-    // The rust-src of the toolchain the compiler was built with (the std graph is compiled from it on every run).
-    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    let s = String::from_utf8(out.stdout).unwrap();
-    println!("cargo:rustc-env=CONCORDE_SYSROOT={}", s.trim());
+    // Optional compile-time hint for the toolchain's sysroot (runtime `sysroot.rs` discovers portable / rustup
+    // sysroots via pure `stat` without depending on this path).
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if let Ok(out) = std::process::Command::new(rustc).args(["--print", "sysroot"]).output()
+        && out.status.success()
+        && let Ok(s) = String::from_utf8(out.stdout)
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            println!("cargo:rustc-env=CONCORDE_SYSROOT={trimmed}");
+        }
+    }
     println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
     println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");
     println!("cargo:rerun-if-changed=build.rs");

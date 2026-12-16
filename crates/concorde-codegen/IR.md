@@ -296,8 +296,7 @@ driver stubs that function and reports it like any rejected one, without another
   references leaves its function).
 - **Unwind tables:** entries and LSDAs for kept functions only; a function's last call site ends where the next kept
   function starts.
-- **The GPU back end** (`CONCORDE_CG=gpu`) writes every function, byte-identical to the twin without stripping (which
-  is what `tests/cpu_twin.rs` compares). `tests/strip.rs` checks the rules above and runs every demo stripped and whole.
+- **The GPU back end** (`Backend::compile_stripped`, default when `Capabilities::global().has_gpu()` is true; `CONCORDE_CG=cpu` forces the CPU twin) supports dead-stripping identically to `CpuBackend::new().dead_strip(true)` (byte-identical output). When fewer than half of the ops are live (`live_ops * 2 < m.n_ops`), it compacts live ops into persistent `Scratch` Metal buffers before dispatching `cg_measure`/`cg_emit`; dense modules use the 1-bit `op_live` bitmask path. `tests/cpu_twin.rs` verifies GPU == CPU bit-for-bit across both stripped and whole modes; `tests/strip.rs` verifies stripping rules on every demo.
 
 Std hello: about a sixth of the functions kept (text 23.9 MB whole, 4.7 MB stripped; docs/SPEED.md,
 "Dead-stripping"), close to what lowering's replay finds `main` reaches; with every data relocation a root a third more
@@ -386,3 +385,14 @@ the host, for both back ends). The twin fails the same way where the GPU path do
 Hole kinds (`src/opcodes.rs`): scaled load/store offset, add/sub immediate (low/high 12 bits), move-wide chunks,
 `b`/`bl` 26-bit, `adrp`, page offset, a whole word (`Insn`). Sources: `d`, `a`, `b`, `imm64`, block/function address, data/rodata/GOT
 address (all derived from the GPU-computed layout).
+
+## Multi-Target & FFI Extensions (Concorde 1.0)
+
+Beyond host ARM64 Mach-O (`aarch64-apple-darwin`), `concorde-codegen` compiles the same 16-byte `ModuleBuf` IR across all 7 Concorde 1.0 targets and all 4 artifact kinds (`bin`, `--test`, `cdylib`, `staticlib`):
+
+- **Direct-Register `x86_64` GPU + CPU Backend (`src/x86/`, `shaders/cg_x86.metal`):** Variable-length byte stencils + Rule-0 direct-register synthesis (`r8..r11` scratch + `rbx, r12..r15` callee-saved cache, `rbp` frame pointer, RIP-relative `±2 GiB` addressing) running byte-identically on Metal GPU and CPU twin (`tests/x86_twin.rs`, 120-program `randir` differential fuzz). Emits signed `CPU_TYPE_X86_64` Mach-O (`x86_64-apple-darwin`) and `EM_X86_64` ELF64 (`x86_64-unknown-linux-{gnu,musl}`).
+- **Direct ELF64 Emitter & Static Archive Linker (`src/elf.rs`, `src/elf_link.rs`, `tests/elf_verify.rs`):** Emits dynamic PIE (`ET_DYN` + `PT_INTERP` glibc/musl), zero-`PT_INTERP` **static-PIE** (`ElfConfig::static_pie` via `-C target-feature=+crt-static`), shared libraries (`ElfKind::SharedLib`), and bare-metal `ET_EXEC` (`aarch64-unknown-none`), with `PT_TLS`, `.plt`/`.got.plt`/`.rela.*`/`.gnu.hash`, and `e_machine`-aware DWARF `.eh_frame` + `.eh_frame_hdr` + `.gcc_except_tab` LSDA unwinding. `elf_link.rs` extracts `.a`/`.o` static archives (`ModuleBuf::static_archives`) and resolves `R_AARCH64_*` and `R_X86_64_*` relocations in memory. `tests/elf_verify.rs` verifies emitted ELF64 images offline with an in-process `ld-linux.so` loader + DWARF unwind simulator.
+- **C-ABI Shared & Static Libraries (`src/libout.rs`):**
+  - `ModuleBuf::exports` (exported function symbols) and `ModuleBuf::data_exports` (exported static symbols); library modules use `entry_func = u32::MAX`.
+  - **`cdylib`:** Signed Mach-O `MH_DYLIB` (`.dylib`, ARM64 & x86_64) with `LC_ID_DYLIB`, chained fixups, and exported symbol table; ELF64 `ET_DYN` (`.so`, ARM64 & x86_64) with `.dynsym` exports.
+  - **`staticlib`:** BSD `.a` archive wrapping an 8-byte-aligned Mach-O `MH_OBJECT` with `__.SYMDEF SORTED` and distinct per-TLV local symbols (`l_concorde_tlv_{i}` + `$tlv$init`) for Apple `ld64`; GNU `.a` archive wrapping ELF64 `ET_REL` with `/` symbol index for Linux `ld`/`gcc`.

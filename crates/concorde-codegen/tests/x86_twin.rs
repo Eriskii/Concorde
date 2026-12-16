@@ -320,6 +320,17 @@ impl X86Cpu {
 
     /// Decodes ModRM (+ optional SIB/disp). Returns `(reg_field, Option<mem_addr>, rm_reg)`.
     fn decode_modrm(&mut self, rex_r: u8, rex_x: u8, rex_b: u8, fs_seg: bool) -> (usize, Option<u64>, usize) {
+        self.decode_modrm_imm(rex_r, rex_x, rex_b, fs_seg, 0)
+    }
+
+    fn decode_modrm_imm(
+        &mut self,
+        rex_r: u8,
+        rex_x: u8,
+        rex_b: u8,
+        fs_seg: bool,
+        trailing_imm: u64,
+    ) -> (usize, Option<u64>, usize) {
         let m = self.fetch8();
         let md = m >> 6;
         let reg = (((m >> 3) & 7) | (rex_r << 3)) as usize;
@@ -345,7 +356,7 @@ impl X86Cpu {
             b_val.wrapping_add(i_val)
         } else if md == 0 && rm_lo == 5 {
             let disp = self.fetch32() as i32 as i64 as u64;
-            self.rip.wrapping_add(disp)
+            self.rip.wrapping_add(trailing_imm).wrapping_add(disp)
         } else {
             self.regs[rm]
         };
@@ -503,7 +514,8 @@ impl X86Cpu {
             // MOV r/m, imm
             0xC6 | 0xC7 => {
                 let sz = if opc == 0xC6 { 1 } else { op_sz };
-                let (_, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
+                let imm_len = match sz { 1 => 1, 2 => 2, _ => 4 };
+                let (_, ea, rm) = self.decode_modrm_imm(rex_r, rex_x, rex_b, fs_seg, imm_len);
                 let imm = match sz {
                     1 => self.fetch8() as u64,
                     2 => self.fetch16() as u64,
@@ -561,6 +573,18 @@ impl X86Cpu {
                     if let Some(a) = ea { self.w_sz(a, sz, res); } else { self.set_reg(rm, sz, has_rex, res); }
                 }
             }
+            // ALU r, r/m (ADD=02/03, OR=0A/0B, ADC=12/13, SBB=1A/1B, AND=22/23, SUB=2A/2B, XOR=32/33, CMP=3A/3B)
+            0x02 | 0x03 | 0x0A | 0x0B | 0x12 | 0x13 | 0x1A | 0x1B | 0x22 | 0x23 | 0x2A | 0x2B | 0x32 | 0x33 | 0x3A
+            | 0x3B => {
+                let sz = if (opc & 1) == 0 { 1 } else { op_sz };
+                let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
+                let dst = self.get_reg(reg, sz, has_rex);
+                let src = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let res = self.exec_alu(opc >> 3, dst, src, sz);
+                if (opc >> 3) != 7 {
+                    self.set_reg(reg, sz, has_rex, res);
+                }
+            }
             // XOR/AND/OR/ADD/SUB eax, imm32 (0x35 = xor eax, imm32; 0x25 = and; etc.)
             0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D => {
                 let imm = if p66 && !rex_w { self.fetch16() as u64 } else { self.fetch32() as i32 as i64 as u64 };
@@ -573,7 +597,8 @@ impl X86Cpu {
             // Group 1 ALU r/m, imm (0x80, 0x81, 0x83)
             0x80 | 0x81 | 0x83 => {
                 let sz = if opc == 0x80 { 1 } else { op_sz };
-                let (sub, ea, rm) = self.decode_modrm(0, rex_x, rex_b, fs_seg);
+                let imm_len = match opc { 0x80 | 0x83 => 1, _ => if sz == 2 { 2 } else { 4 } };
+                let (sub, ea, rm) = self.decode_modrm_imm(0, rex_x, rex_b, fs_seg, imm_len);
                 let imm = match opc {
                     0x80 => self.fetch8() as u64,
                     0x83 => self.fetch8() as i8 as i64 as u64,
@@ -2385,4 +2410,97 @@ fn x86_randir_120_programs_match_gpu_and_native_arm64() {
         "ALL {N_PROGS}/{N_PROGS} random register-cached multi-block IR programs PASSED: GPU==CPU bit-exact AND x86_exec == native ARM64 64-bit exact ({} B x86_64 .text)!",
         tm_elf.text_bytes
     );
+}
+
+#[test]
+fn x86_exec_linked_c_static_archive_live() {
+    let dir = std::env::temp_dir().join(format!("concorde_x86_ar_live_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Real 2-member C archive with `.rodata`, `.data`, `.bss`, function pointer table, and callback into Concorde!
+    let c1 = dir.join("outer.c");
+    std::fs::write(
+        &c1,
+        r#"
+extern long c_inner(long x);
+extern long concorde_cb(long x);
+static const long RO[4] = { 11, 22, 33, 44 };
+static long DATA_V = 100;
+static long BSS_V;
+typedef long (*fn_t)(long);
+static fn_t TBL[1] = { c_inner };
+long c_outer(long a, long idx) {
+    long r = TBL[0](a) + RO[idx & 3] + DATA_V + BSS_V + concorde_cb(a);
+    DATA_V += 5;
+    BSS_V += 7;
+    return r;
+}
+"#,
+    )
+    .unwrap();
+    let c2 = dir.join("inner.c");
+    std::fs::write(&c2, "long c_inner(long x) { return x * 4 + 3; }\n").unwrap();
+    let o1 = dir.join("outer.o");
+    let o2 = dir.join("inner.o");
+    for (src, obj) in [(&c1, &o1), (&c2, &o2)] {
+        let out = Command::new("/usr/bin/clang")
+            .args(["-target", "x86_64-unknown-linux-gnu", "-O2", "-fPIC", "-fno-asynchronous-unwind-tables", "-c"])
+            .arg(src)
+            .arg("-o")
+            .arg(obj)
+            .output()
+            .expect("clang cross x86_64");
+        assert!(out.status.success(), "clang failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let llvm_ar = "/Users/eris/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar";
+    let ar = dir.join("libcx86.a");
+    let out = Command::new(llvm_ar).args(["rcs"]).arg(&ar).args([&o1, &o2]).output().expect("llvm-ar");
+    assert!(out.status.success(), "llvm-ar failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 16 }).unwrap();
+    let imp_outer = m.import("c_outer");
+    let f_cb = m.declare_func();
+    let f_main = m.declare_func();
+    set_name(&mut m, f_cb, "concorde_cb");
+    set_name(&mut m, f_main, "main");
+    // `concorde_cb(x) = x + 1000`
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_cb, 0);
+        let p = fb.param(TY_I64, 0);
+        let k = c64(&mut fb, 1000);
+        let r = fb.bin_new(OP_ADD, TY_I64, p, k);
+        ret_int(&mut fb, TY_I64, r);
+        fb.finish();
+    }
+    // `main() = c_outer(10, 2) + c_outer(10, 1)`
+    // Call 1: c_inner(10)=43 + RO[2]=33 + DATA_V=100 + BSS_V=0 + cb(10)=1010 = 1186 (DATA_V->105, BSS_V->7)
+    // Call 2: c_inner(10)=43 + RO[1]=22 + DATA_V=105 + BSS_V=7 + cb(10)=1010 = 1187
+    // Total = 2373!
+    {
+        let mut fb = FuncBuilder::new(&mut m, f_main, 0);
+        let a = c64(&mut fb, 10);
+        let i2 = c64(&mut fb, 2);
+        let i1 = c64(&mut fb, 1);
+        let r1 = fb.call_ext(imp_outer, &[(TY_I64, a), (TY_I64, i2)], Some(TY_I64)).unwrap();
+        let r2 = fb.call_ext(imp_outer, &[(TY_I64, a), (TY_I64, i1)], Some(TY_I64)).unwrap();
+        let sum = fb.bin_new(OP_ADD, TY_I64, r1, r2);
+        ret_int(&mut fb, TY_I64, sum);
+        fb.finish();
+    }
+    m.entry_func = f_main.0;
+    m.add_export("concorde_cb", f_cb);
+    m.static_archives.push(ar);
+
+    let cfg = ElfConfig { static_pie: true, ..ElfConfig::X86_64_LINUX_MUSL };
+    let (cpu_elf, _) = compile_bytes(&mut m, cfg).expect("x86 static-PIE CPU");
+    let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("x86 static-PIE GPU");
+    assert_eq!(gpu_elf, cpu_elf, "static-PIE x86 ELF with linked .a: GPU != CPU!");
+
+    let (mut cpu, entry_va) = X86Cpu::from_elf(&gpu_elf);
+    let (got, _) = cpu.run_fn(entry_va);
+    assert_eq!(got, 2373, "linked x86_64 C .a live execution mismatch: got {got}, expected 2373");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

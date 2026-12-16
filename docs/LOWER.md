@@ -19,9 +19,7 @@ stack-slot language:
 
 - **Drops** are decided at lowering time by scope, with drop flags ("Drops").
 - **Borrow checking** runs off the critical path in `concorde-borrowck` (`docs/BORROWCK.md`) beside lowering.
-- **Code quality**: Default (`-O0`) uses 12-GPR register caching, direct 1w-3w ARM64 stencils, `<= 32 B` `Fr` SROA,
-  peephole fusion, ICF, and VFE (`docs/ALIEN-TECH.md`), beating `-O3`-prebuilt `rustc` on Axis-A benchmarks with
-  `<= 0 ms` compile-time tax.
+- **Code quality**: Default (`-O0`) uses register caching (`x12..x15` + `x19..x26` 12-GPR on ARM64; `r8..r11` + `rbx, r12..r15` 9-GPR on x86_64), direct 1w-3w ARM64 & direct-register x86_64 stencils, `<= 32 B` `Fr` SROA, Pass D1.5 oversized-frame slot compaction (`peephole.rs`), peephole fusion, ICF, and VFE (`docs/OUTPUT-OPTS.md`), beating `-O3`-prebuilt `rustc` on Axis-A benchmarks with `<= 0 ms` compile-time tax.
 
 Generic bodies are checked once; every type a node carries is substituted and normalized at lowering time
 (`Cx::mono`), with layouts and normalizations cached per concrete type.
@@ -55,17 +53,24 @@ Diagnostics (off by default):
 | `drop.rs`, `moves.rs`, `unwind.rs`, `panic.rs`, `async_drop.rs` | drop glue and drop flags, move paths, landing pads, check panics, async drop |
 | `coro.rs`, `coro_live.rs`, `colour.rs` | coroutines, their liveness analysis and layout, stack colouring |
 | `ceval.rs`, `interp.rs`, `init_check.rs` | compile-time evaluation of consts and statics on a CPU IR interpreter, validity checks of `mem::zeroed` and friends |
-| `intrinsics*.rs`, `simd*.rs`, `sve.rs`, `wide*.rs`, `half.rs`, `quad.rs`, `llvm.rs`, `arch_table.rs`, `fmt.rs`, `offset_of.rs`, `eii.rs` | intrinsics, SIMD and SVE, 128-bit integers, `f16`, `f128`, core_arch's LLVM intrinsics, `format_args!`, `offset_of!`, externally implementable items |
+| `intrinsics*.rs`, `simd*.rs`, `sve.rs`, `wide*.rs`, `half.rs`, `quad.rs`, `llvm.rs`, `llvm_x86.rs`, `arch_table.rs`, `fmt.rs`, `offset_of.rs`, `eii.rs` | intrinsics, SIMD and SVE, 128-bit integers, `f16`, `f128`, core_arch's ARM64 & x86_64 (SSE/AVX/AES/PCLMUL/SHA) LLVM intrinsics, `format_args!`, `offset_of!`, externally implementable items |
+| `peephole.rs` | post-reachability parallel IR optimizer: BB/function register caching, Pass D1.5 oversized-frame slot compaction, fused `ICMP+JMP`, dead-slot & frameless leaf elision |
 | `mangle.rs` | rustc's v0 symbol mangling |
 
 ## Everything, once, without rounds
 
 Every non-generic fn, assoc fn, const and static initializer of every crate the program links is a root (the driver
 lists them, `Opts::roots`), and every generic instance, closure, drop glue and shim they need is lowered too, each
-function exactly once. Starting points beside the roots: the user's `main` (or a `use` of one from a library), the
-compiler-made C `main` that calls `std::rt::lang_start` (`item.rs`, `build_start`; `#![no_main]` programs keep their
-`extern "C" fn main`), the `#[panic_handler]` (the user crates', else std's), std's `rust_eh_personality`, the lang items
-codegen needs and the allocator shims.
+function exactly once. Starting points beside the roots depend on `CrateKind`:
+
+- **`CrateKind::Bin` (default):** the user's `main` (or a `use` of one from a library), the compiler-made C `main`
+  that calls `std::rt::lang_start` (`item.rs`, `build_start`; `#![no_main]` programs keep their `extern "C" fn main`),
+  the `#[panic_handler]` (the user crates', else std's), std's `rust_eh_personality`, the lang items codegen needs, and
+  the allocator shims.
+- **`CrateKind::Cdylib` / `CrateKind::Staticlib`:** no `main` or `lang_start` wrapper is emitted (`m.entry_func = u32::MAX`);
+  instead, every reachable exported `#[no_mangle]` / `#[export_name]` function (`ModuleBuf::exports`) and exported
+  static (`ModuleBuf::data_exports`) serves as a reachability root for dead-stripping and is exported in the emitted
+  `.dylib`/`.so` or `.a` archive (`concorde-codegen/src/libout.rs`).
 
 A call is lowered as (callee def, concrete generic arguments), resolved by the solver's `resolve_instance` (impl
 method, provided default, virtual call or shim) and deduplicated by key (`Cx::func_id`), which assigns the function id.

@@ -365,6 +365,9 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
     for &(_, x) in &m.exports {
         w.func(id(x), f);
     }
+    for &(_, off) in &m.data_exports {
+        w.item(item_of(off));
+    }
     // Relocations outside every listed item.
     let mut k = 0;
     for &(at, len) in items {

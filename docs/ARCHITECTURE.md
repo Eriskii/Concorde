@@ -1,7 +1,8 @@
 # Concorde architecture
 
-Concorde is a Rust compiler with rustc 1.99.1 semantics that runs on Apple Silicon (Metal GPU + CPU, macOS ARM64,
-Mach-O output).
+Concorde is a standalone, self-hosting Rust compiler with `rustc 1.99.1` semantics that runs on Apple Silicon (Metal
+GPU + CPU, emitting signed Mach-O 64 and ELF64 executables, `cdylib`s, and `staticlib`s across 7 ARM64 & x86_64
+targets).
 
 ## The metric
 
@@ -27,7 +28,10 @@ Finish line, measured against `rustc 1.99.1`:
 3. Pass rustc's own test suite (`tests/ui` at tag 1.99.1).
 4. Self-host.
 
-Targets: macOS ARM64 (Mach-O) first. Nothing target-specific above codegen.
+Targets (`docs/TARGETS-1.0.md`, all 7 built in with zero external cross-linkers): `aarch64-apple-darwin` (host Mach-O),
+`x86_64-apple-darwin` (Mach-O), `aarch64-unknown-linux-{gnu,musl}` (ELF64, dynamic or `+crt-static` static-PIE),
+`aarch64-unknown-none` (bare-metal ELF64), and `x86_64-unknown-linux-{gnu,musl}` (ELF64, dynamic or static-PIE).
+Artifacts: `bin`, `--test`, `cdylib` (`.dylib`/`.so`), `staticlib` (`.a`), and Cargo `rlib`/`lib`/`proc-macro` manifests.
 
 ## Speed strategy
 
@@ -116,10 +120,10 @@ crates/
   concorde-front     the front half in one driver: load, expansion, parse, splice, resolve, collect
   concorde-check     body type checking (CPU; data-parallel GPU kernels in `gpu::punify` & `gpu2::co_check`)
   concorde-borrowck  NLL borrow checker with bounded Metal GPU bit-word dataflow solver (runs beside lowering)
-  concorde-layout    type layouts matching rustc 1.99 on aarch64-apple-darwin
-  concorde-lower     typed bodies to codegen IR per instance, the mono worklist in shards, drops, const evaluation
-  concorde-codegen   copy-and-patch ARM64 (compacted dead-stripped GPU path default + byte-identical CPU twin), Mach-O writer, signing
-  concorde-driver    the `concorde` binary: the stages of a build, rustc's command line, libraries, proc macros
+  concorde-layout    type layouts & ABI classification matching rustc 1.99 across all 7 ARM64 & x86_64 targets
+  concorde-lower     typed bodies to codegen IR per instance, the mono worklist in shards, drops, const evaluation, library roots
+  concorde-codegen   ARM64 + direct-reg x86_64 GPU/CPU stencil emitters, Mach-O + ELF64 (`elf.rs`, `elf_link.rs`), `cdylib`/`staticlib` (`libout.rs`), signing
+  concorde-driver    the `concorde` binary: CLI (`build`, `check`, `cargo`, `scoreboard`), rustc shim, portable sysroot, diagnostics, proc macros
   concorde-oracle    rustc's own expansion, resolution, type and mono facts as text (FORMAT.md)
 ```
 
@@ -217,27 +221,35 @@ library named by `.rlib` and by `.rmeta` (Cargo gives dependents the `.rmeta`, t
 - **Cost.** A library is one more crate of the std graph's kind: a build with libraries costs what the same code costs
   in one crate (docs/SPEED.md, "Several crates").
 
-## Cargo
+## Cargo (`concorde cargo`, `concorde [rustc]`, and fast `cargo check`)
 
+`concorde cargo <args...>` (which sets `RUSTC=<current_exe>` and `exec`s `cargo` in place) or
 `RUSTC=path/to/concorde cargo build` (`concorde-driver/src/rustc.rs`): the driver takes rustc's command line when its
-first argument is not one of its own commands (or after `concorde rustc`). `-vV` prints rustc 1.99.1's lines plus a
-`concorde:` line naming the executable (Cargo hashes them into fingerprints and `-C metadata`, so a rebuilt compiler
-rebuilds everything and rustc's artifacts are never taken for ours); `--print` answers `cfg`, `sysroot`,
-`file-names`, `crate-name`, `split-debuginfo` and the like; the default edition is rustc's (2015).
+first argument is not one of its own commands (`build`, `check`, `cargo`, `scoreboard`) or after `concorde rustc`.
+`-vV` prints rustc 1.99.1's lines plus a `concorde:` line naming the executable (Cargo hashes them into fingerprints
+and `-C metadata`, so a rebuilt compiler rebuilds everything and rustc's artifacts are never taken for ours); `--print`
+answers `cfg`, `sysroot`, `target-list`, `target-libdir`, `file-names`, `crate-name`, `split-debuginfo`,
+`deployment-target`, and `host-tuple`; the default edition in rustc mode is rustc's (2015).
 
-- A library invocation writes its manifest under every name its `--emit` asks for (`libfoo-H.rlib`, `libfoo-H.rmeta`;
-  `libfoo-H.dylib` for a proc-macro crate), a `foo-H.d` dep-info listing every source of the crate (the loader's module
-  walk of that crate alone, its cfgs applied: Cargo's freshness check), and rustc's JSON artifact notices. It starts no
-  GPU work (the boot constructor asks `wants_gpu` first) and takes about 5 ms.
-- The program's invocation compiles the whole graph from source and writes its dep-info. Build scripts are programs:
-  Cargo builds and runs them and passes what they print (`--cfg`, the environment the manifest records, `OUT_DIR`).
-- As a stable compiler, a crate root's `#![feature]` (also through a `cfg_attr` that holds) is E0554 unless
-  `RUSTC_BOOTSTRAP` allows it (what nightly probes test). Errors go out as JSON diagnostics under
-  `--error-format=json`.
-- Not modelled: a library is checked only when a program that links it is built, so a probe (autocfg's
-  `--emit=llvm-ir` of a snippet on stdin) succeeds unless the feature gate fails; `cargo check` builds the program.
+- **Portable zero-spawn sysroot discovery (`src/sysroot.rs`)**: resolves `lib/rustlib/src/rust/library` in `< 0.01 ms`
+  with zero subprocesses via 5 tiers: `--sysroot` -> `$CONCORDE_SYSROOT` -> standalone bundle `<exe>/../lib/...` ->
+  pure-`stat` `$RUSTUP_HOME` (`$RUSTUP_TOOLCHAIN`, `settings.toml`, `toolchains/*`) -> cold fallback.
+- **Libraries (`rlib`/`lib`/`proc-macro`)**: write manifests under every name `--emit` asks for (`libfoo-H.rlib`,
+  `libfoo-H.rmeta`; `libfoo-H.dylib` for a proc-macro crate), a `foo-H.d` dep-info listing every source of the crate
+  (the loader's module walk of that crate alone, its cfgs applied), and rustc's JSON artifact notices for Cargo
+  pipelining. Starts no GPU work (`wants_gpu` returns false) and takes ~5 ms.
+- **Fast `cargo check` / `concorde check`**: when invoked as `concorde check` or with `--emit=metadata` without `link`,
+  Concorde runs the full front end, type checker, and NLL borrow checker (skipping lowering, codegen, and codegen GPU
+  shader boot) and exits cleanly after writing metadata/dep-info.
+- **Compiled artifacts (`bin`, `--test`, `cdylib`, `staticlib`)**: compile the whole crate graph from source and emit
+  signed Mach-O or ELF64 executables, shared libraries (`.dylib`/`.so`), or C-linkable static archives (`.a`). Unpinned
+  Cargo `build.rs` scripts automatically run in `opt_mode::FAST` with stripped symbols and adaptive thread caps (`4..=8`).
+- **Diagnostics & feature gating (`src/errors.rs`)**: `#![feature]` follows `rustc` E0554 gating (`RUSTC_BOOTSTRAP`);
+  errors render rich source-span caret snippets on stderr or structured JSON diagnostics under `--error-format=json`
+  strictly on the cold error path (`0.00 ms` tax on clean builds).
 
-The corpus of real crates is `crates/concorde-driver/tests/cargo/` (`tools/cargo_corpus.py`).
+The corpus of real crates is `crates/concorde-driver/tests/cargo/` (`110/110` crates via `tools/cargo_corpus.py`, plus
+`81+` upstream `#[test]` suites via `tools/crate_tests.py`).
 
 ## Proc macros
 

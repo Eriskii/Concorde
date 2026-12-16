@@ -11,7 +11,7 @@ pub(super) fn symbols(
     cx: &mut Cx,
     m: &mut ModuleBuf,
     namer: Option<crate::shards::Namer>,
-    entry: FuncId,
+    entry: Option<FuncId>,
     entry_sym: &str,
     prior: Option<Vec<Box<str>>>,
     keep: bool,
@@ -99,13 +99,15 @@ pub(super) fn symbols(
         }
     }
     // The functions lowering made around the program's entry (`_main`/`main`, or `_start` for bare-metal `#![no_main]`).
-    if let Some(n) = names.get_mut(entry.0 as usize) {
-        *n = cx.obj_symbol(entry_sym).into_boxed_str();
-    }
-    if m.entry_func != entry.0
-        && let Some(n) = names.get_mut(m.entry_func as usize)
-    {
-        *n = cx.obj_symbol("_concorde_entry").into_boxed_str();
+    if let Some(entry) = entry {
+        if let Some(n) = names.get_mut(entry.0 as usize) {
+            *n = cx.obj_symbol(entry_sym).into_boxed_str();
+        }
+        if m.entry_func != entry.0
+            && let Some(n) = names.get_mut(m.entry_func as usize)
+        {
+            *n = cx.obj_symbol("_concorde_entry").into_boxed_str();
+        }
     }
     m.names = names;
     m.strip_plan = Some(Box::new(plan));

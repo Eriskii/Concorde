@@ -405,6 +405,29 @@ impl NativeLibs {
     }
 }
 
+/// Standard POSIX/Linux system libraries provided by libc/libm/libgcc (not static `.a` archives to embed).
+const ELF_SYSTEM_LIBS: &[&str] = &["c", "m", "dl", "pthread", "rt", "util", "gcc_s", "gcc", "unwind"];
+
+/// Resolves `-l [static=]NAME` static archives (`lib<name>.a`) in `dirs` for ELF targets, skipping standard system
+/// libraries and deduplicating resolved canonical paths.
+pub fn find_elf_static_archives(names: &[String], dirs: &[String]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = FxSet::default();
+    for name in names {
+        if ELF_SYSTEM_LIBS.contains(&name.as_str()) {
+            continue;
+        }
+        let file = if name.ends_with(".a") { name.clone() } else { format!("lib{name}.a") };
+        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
+            let canon = p.canonicalize().unwrap_or(p);
+            if seen.insert(canon.clone()) {
+                out.push(canon);
+            }
+        }
+    }
+    out
+}
+
 /// Converts a static archive (`lib<name>.a`) into a cached, atomically-written wrapper dylib via `/usr/bin/clang`.
 fn static_archive_to_dylib(archive: &Path, arch: &str) -> Result<String, String> {
     let canon = archive.canonicalize().unwrap_or_else(|_| archive.to_path_buf());
@@ -1178,5 +1201,20 @@ mod tests {
         assert_eq!(libs.ordinal_of("_iconv_open"), Some(4));
         assert_eq!(libs.ordinal_of("_CFRelease"), Some(5));
         assert_eq!(libs.ordinal_of("_SecRandomCopyBytes"), Some(6));
+    }
+
+    #[test]
+    fn finds_elf_static_archives_in_search_dirs() {
+        let d = std::env::temp_dir().join(format!("concorde-elf-archives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a1 = d.join("libfoo.a");
+        let a2 = d.join("libbar.a");
+        std::fs::write(&a1, b"!<arch>\n").unwrap();
+        std::fs::write(&a2, b"!<arch>\n").unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        let found = find_elf_static_archives(&toks(&["c", "m", "foo", "bar", "foo", "missing"]), &toks(&[&dir]));
+        assert_eq!(found, vec![a1.canonicalize().unwrap(), a2.canonicalize().unwrap()]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -85,6 +85,11 @@ impl<'a> Lowering<'a> {
         prior: Option<concorde_lower::prior::OnPrior>,
         ahead: Option<concorde_lower::Ahead>,
     ) -> concorde_lower::Env<'a> {
+        let crate_kind = match self.cfg.output_kind {
+            crate::pipeline::OutputKind::Bin => concorde_lower::CrateKind::Bin,
+            crate::pipeline::OutputKind::Cdylib => concorde_lower::CrateKind::Cdylib,
+            crate::pipeline::OutputKind::Staticlib => concorde_lower::CrateKind::Staticlib,
+        };
         concorde_lower::Env {
             facts: self.facts,
             sworld: self.sworld,
@@ -94,6 +99,7 @@ impl<'a> Lowering<'a> {
             libs: self.libs.clone(),
             user_file: self.cfg.file.clone(),
             target: self.cfg.target,
+            crate_kind,
             panic_abort: self.cfg.panic_abort,
             overflow_checks: self.cfg.overflow_checks,
             ctx: Some(ctx),
@@ -105,7 +111,9 @@ impl<'a> Lowering<'a> {
 
     pub(crate) fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
         let (keep_going, threads, opt_mode) = (self.cfg.keep_going, self.cfg.threads, self.cfg.opt_mode);
-        let import_check = if self.cfg.target.is_host() {
+        let import_check = if self.cfg.output_kind == crate::pipeline::OutputKind::Staticlib {
+            None
+        } else if self.cfg.target.is_host() {
             Some(crate::codegen::missing_of as _)
         } else if self.cfg.target.is_macho() {
             Some(crate::codegen::missing_of_x86_darwin as _)
@@ -267,6 +275,7 @@ pub(crate) fn co_check<'w>(
     host_defs: &[u32],
     from_host_def: &(dyn Fn(u32) -> bool + Sync),
     split_copy: bool,
+    check_only: bool,
 ) -> CoCheckOut {
     let prep_ms = ms(prep_t0);
     let tc = Instant::now();
@@ -289,10 +298,13 @@ pub(crate) fn co_check<'w>(
             let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, from_host_def);
             drop(s);
             let sig = prepared.map(|b| give.hand(b));
-            let release_early =
-                sched.caps.has_gpu() && (sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script));
+            let release_early = sched.caps.has_gpu()
+                && (check_only || sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script));
             if release_early {
                 concorde_gpu::release_lock_when_idle();
+            }
+            if check_only {
+                return (sig, Ahead::default(), (vec![], vec![]), None);
             }
             let _sp = trace::span("lowering's roots (beside the check)");
             let pre_roots = roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice());
@@ -306,7 +318,7 @@ pub(crate) fn co_check<'w>(
         },
         move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
     );
-    if sched.caps.has_gpu() && (sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script)) {
+    if sched.caps.has_gpu() && (check_only || sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script)) {
         concorde_gpu::release_lock_when_idle();
     }
     drop(span);

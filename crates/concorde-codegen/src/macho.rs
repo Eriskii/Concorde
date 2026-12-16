@@ -37,12 +37,12 @@ pub struct Image {
     pub error: Option<String>,
 }
 
-/// The ids the image itself reads tables with: the entry function, the personality and the functions statics point
-/// at must exist (each back end fails with the same message otherwise; ops are checked where they are emitted).
-pub fn check_ids(m: &ModuleBuf) -> Result<(), String> {
+/// The ids the image itself reads tables with: the entry function (when `require_entry`), the personality and the
+/// functions statics point at must exist (each back end fails with the same message otherwise).
+pub fn check_ids_opt(m: &ModuleBuf, require_entry: bool) -> Result<(), String> {
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let ok = |f: u32| ffo.get(f as usize).is_some_and(|&o| (o as usize) < m.n_ops);
-    if !ok(m.entry_func) {
+    if require_entry && !ok(m.entry_func) {
         return Err(format!("codegen error: the entry function {} does not exist", m.entry_func));
     }
     if let Some((f, _)) = m.personality
@@ -60,6 +60,12 @@ pub fn check_ids(m: &ModuleBuf) -> Result<(), String> {
         return Err(format!("codegen error: the exported function {name} ({f}) does not exist"));
     }
     Ok(())
+}
+
+/// The ids the image itself reads tables with: the entry function, the personality and the functions statics point
+/// at must exist (each back end fails with the same message otherwise; ops are checked where they are emitted).
+pub fn check_ids(m: &ModuleBuf) -> Result<(), String> {
+    check_ids_opt(m, true)
 }
 
 /// Export trie (`LC_DYLD_EXPORTS_TRIE`, `0x8000_0033`): compressed radix trie mapping exported symbol names to their

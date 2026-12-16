@@ -44,7 +44,7 @@ RESULT_RE = re.compile(
 #   test_bin: optional relative path for integration test file (direct mode; defaults to src/lib.rs)
 #   args:     extra arguments passed to the compiled test binary (e.g. ["--", "--skip", "..."])
 SUITES = [
-    # --- Mode A: full `RUSTC=concorde cargo test --lib --offline` (25 crates) ---
+    # --- Mode A: full `RUSTC=concorde cargo test --lib --offline` (34 crates) ---
     {"name": "strsim", "mode": "cargo"},
     {"name": "percent-encoding", "mode": "cargo"},
     {"name": "heck", "mode": "cargo"},
@@ -70,7 +70,16 @@ SUITES = [
     {"name": "font-types", "mode": "cargo"},
     {"name": "num-rational", "mode": "cargo"},
     {"name": "ureq-proto", "mode": "cargo"},
-    # --- Mode B: direct `concorde --test` with local registry `--extern` deps (56 crates) ---
+    {"name": "ash", "mode": "cargo"},
+    {"name": "jxl-grid", "mode": "cargo"},
+    {"name": "tiny-skia-path", "mode": "cargo"},
+    {"name": "matchers", "mode": "cargo"},
+    {"name": "bytecheck", "mode": "cargo"},
+    {"name": "brotli-decompressor", "mode": "cargo"},
+    {"name": "send_wrapper", "mode": "cargo"},
+    {"name": "rectangle-pack", "mode": "cargo"},
+    {"name": "fallible-iterator", "mode": "cargo"},
+    # --- Mode B: direct `concorde --test` with local registry `--extern` deps (68 crates) ---
     {"name": "adler2", "mode": "direct", "features": ["std"]},
     {"name": "crc", "mode": "direct", "features": [], "deps": [("crc_catalog", "crc-catalog", [], [])]},
     {"name": "once_cell", "mode": "direct", "features": ["std"]},
@@ -207,6 +216,55 @@ SUITES = [
     {"name": "anstyle", "mode": "direct", "features": ["std"]},
     {"name": "shlex", "mode": "direct", "features": ["std"]},
     {"name": "bumpalo", "mode": "direct", "features": ["std", "collections"]},
+    {
+        "name": "bytes",
+        "mode": "direct",
+        "features": ["std"],
+        "test_bins": [
+            "src/lib.rs",
+            "tests/test_buf.rs",
+            "tests/test_buf_mut.rs",
+            "tests/test_bytes.rs",
+            "tests/test_bytes_odd_alloc.rs",
+            "tests/test_bytes_vec_alloc.rs",
+            "tests/test_chain.rs",
+            "tests/test_debug.rs",
+            "tests/test_iter.rs",
+            "tests/test_reader.rs",
+            "tests/test_take.rs",
+        ],
+    },
+    {"name": "accesskit", "mode": "direct", "features": ["std"], "deps": [("uuid", "uuid", ["std"], [])]},
+    {
+        "name": "zune-jpeg",
+        "mode": "direct",
+        "features": ["std", "neon"],
+        "deps": [("zune_core", "zune-core", ["std"], [])],
+    },
+    {"name": "matchit", "mode": "direct", "features": []},
+    {
+        "name": "object",
+        "mode": "direct",
+        "features": ["read_core", "std"],
+        "deps": [("memchr", "memchr", ["std", "alloc"], [])],
+    },
+    {"name": "glam", "mode": "direct", "features": ["std"]},
+    {"name": "smol_str", "mode": "direct", "features": ["std"]},
+    {"name": "rustc-demangle", "mode": "direct", "features": ["std"]},
+    {
+        "name": "cmov",
+        "mode": "direct",
+        "features": [],
+        "test_bins": ["src/lib.rs", "tests/core_impls.rs", "tests/regression.rs"],
+    },
+    {
+        "name": "ctutils",
+        "mode": "direct",
+        "features": ["alloc"],
+        "deps": [("cmov", "cmov", [], [])],
+    },
+    {"name": "yasna", "mode": "direct", "features": ["std"]},
+    {"name": "either", "mode": "direct", "features": ["std"]},
 ]
 
 
@@ -475,6 +533,31 @@ def run_suite(spec, reg, work_dir, use_concorde, verbose=False):
     return run_direct_mode(spec, reg, work_dir, use_concorde, verbose=verbose)
 
 
+def adhoc_spec(name, reg):
+    """Synthesize a direct-mode suite spec for a cached registry crate not yet in SUITES."""
+    _, _, _, data = reg[name][-1]
+    feats = []
+    for f in data.get("features", {}).get("default", []):
+        if "/" not in f and ":" not in f and f not in feats:
+            feats.append(f)
+    deps = []
+    for dkey, dval in data.get("dependencies", {}).items():
+        if isinstance(dval, dict) and dval.get("optional"):
+            if dkey not in feats and f"dep:{dkey}" not in feats:
+                continue
+        dpkg = dval.get("package", dkey) if isinstance(dval, dict) else dkey
+        if dpkg in ("core", "alloc", "std") or dpkg not in reg:
+            continue
+        dfeats = list(dval.get("features", [])) if isinstance(dval, dict) else []
+        if not (isinstance(dval, dict) and dval.get("default-features") is False):
+            _, _, _, ddata = reg[dpkg][-1]
+            for f in ddata.get("features", {}).get("default", []):
+                if "/" not in f and ":" not in f and f not in dfeats:
+                    dfeats.append(f)
+        deps.append((dkey.replace("-", "_"), dpkg, dfeats, []))
+    return {"name": name, "mode": "direct", "features": feats, "deps": deps}
+
+
 def main():
     raw_args = sys.argv[1:]
     args = []
@@ -502,7 +585,20 @@ def main():
     reg = registry_index()
     selected = SUITES
     if args:
-        selected = [s for s in SUITES if any(a in s["name"] for a in args)]
+        selected = []
+        seen = set()
+        for a in args:
+            exact = [s for s in SUITES if s["name"] == a]
+            if exact:
+                matches = exact
+            elif a in reg:
+                matches = [adhoc_spec(a, reg)]
+            else:
+                matches = [s for s in SUITES if a in s["name"]]
+            for s in matches:
+                if s["name"] not in seen:
+                    seen.add(s["name"])
+                    selected.append(s)
     if list_only:
         for s in selected:
             ver = reg[s["name"]][-1][1] if s["name"] in reg else "MISSING"

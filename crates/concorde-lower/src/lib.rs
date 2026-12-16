@@ -76,7 +76,7 @@ pub mod worklist;
 pub use ahead::Ahead;
 pub use concorde_load::TargetSpec;
 pub use gpu_merge::specs;
-pub use inst::Env;
+pub use inst::{CrateKind, Env};
 pub use shards::warm_pool;
 pub use worklist::{OptPolicy, Opts, Stats, Stub, class, lower_all, opt_mode};
 

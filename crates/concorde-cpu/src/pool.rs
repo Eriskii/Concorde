@@ -451,4 +451,46 @@ mod tests {
         assert_eq!(PoolConfig::new(8).spin, Duration::ZERO);
         crate::qos::set_beside(false);
     }
+
+    #[test]
+    fn pool_and_queue_deterministic_across_chip_thread_counts() {
+        const ITEMS: usize = 512;
+        let expected_sum: usize = (0..ITEMS).map(|i| i * i + 1).sum();
+        for &threads in &[1usize, 2, 4, 8, 12, 16] {
+            let pool = Pool::new(threads);
+            assert_eq!(pool.threads(), threads);
+
+            // 1. `broadcast` with barrier synchronization: every worker touches its own slot twice.
+            let seen: Vec<AtomicUsize> = (0..threads).map(|_| AtomicUsize::new(0)).collect();
+            pool.broadcast(&|id| {
+                seen[id].fetch_add(1, Ordering::Relaxed);
+                assert!(pool.barrier());
+                seen[id].fetch_add(10, Ordering::Relaxed);
+            })
+            .expect("broadcast");
+            for (id, slot) in seen.iter().enumerate() {
+                assert_eq!(slot.load(Ordering::Relaxed), 11, "threads={threads} worker={id}");
+            }
+
+            // 2. `run_claimed` + `UnitQueue`: every seed unit claimed and processed exactly once.
+            let q = crate::queue::UnitQueue::new(ITEMS, ITEMS, threads).expect("UnitQueue");
+            let order: Vec<u32> = (0..ITEMS as u32).collect();
+            // SAFETY: single thread before workers run.
+            unsafe { q.set_order(&order) };
+            let total = AtomicUsize::new(0);
+            let hits: Vec<AtomicUsize> = (0..ITEMS).map(|_| AtomicUsize::new(0)).collect();
+            pool.run_claimed(&|_id| {
+                while let Some((p, k)) = q.take(pool.abort_flag()) {
+                    for off in 0..k {
+                        let idx = q.unit_at(p + off).expect("seed unit") as usize;
+                        hits[idx].fetch_add(1, Ordering::Relaxed);
+                        total.fetch_add(idx * idx + 1, Ordering::Relaxed);
+                    }
+                    q.done(k);
+                }
+            });
+            assert_eq!(total.load(Ordering::Relaxed), expected_sum, "threads={threads}");
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "threads={threads}");
+        }
+    }
 }

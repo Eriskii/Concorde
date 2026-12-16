@@ -24,6 +24,71 @@ const DEFAULT_TARGETS: &[TargetSpec] = &[
     TargetSpec::X86_64_UNKNOWN_LINUX_GNU,
 ];
 
+const X86_SIMD_SMOKE: &str = r#"
+use std::arch::x86_64::*;
+
+#[target_feature(enable = "sse2")]
+unsafe fn sse2_probe(ptr: *const u8, needle: u8) -> u32 {
+    unsafe {
+        let v = _mm_loadu_si128(ptr as *const __m128i);
+        let n = _mm_set1_epi8(needle as i8);
+        let eq = _mm_cmpeq_epi8(v, n);
+        let shuf = _mm_shuffle_epi32(eq, 0b11_10_01_00);
+        let shifted = _mm_srli_si128(shuf, 2);
+        let combined = _mm_or_si128(eq, shifted);
+        _mm_movemask_epi8(combined) as u32
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+unsafe fn ssse3_align(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_alignr_epi8(a, b, 4) }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_probe(ptr: *const u8, needle: u8) -> u32 {
+    unsafe {
+        let v = _mm256_loadu_si256(ptr as *const __m256i);
+        let n = _mm256_set1_epi8(needle as i8);
+        let eq = _mm256_cmpeq_epi8(v, n);
+        let perm = _mm256_permute4x64_epi64(eq, 0b01_00_11_10);
+        _mm256_movemask_epi8(_mm256_or_si256(eq, perm)) as u32
+    }
+}
+
+#[target_feature(enable = "aes")]
+unsafe fn aes_step(state: __m128i, key: __m128i) -> __m128i {
+    unsafe {
+        let k = _mm_aeskeygenassist_si128(key, 0x01);
+        _mm_aesenc_si128(state, k)
+    }
+}
+
+fn scalar_probe(ptr: *const u8, needle: u8) -> u32 {
+    unsafe { u32::from(*ptr == needle) }
+}
+
+pub fn dispatch(ptr: *const u8, needle: u8) -> u32 {
+    let f = if is_x86_feature_detected!("avx2") {
+        avx2_probe
+    } else if is_x86_feature_detected!("sse2") {
+        sse2_probe
+    } else {
+        scalar_probe
+    };
+    let g = if !is_x86_feature_detected!("avx2") { scalar_probe } else { avx2_probe };
+    let _cp = __cpuid_count(1, 0);
+    _mm_pause();
+    let _ = (ssse3_align, aes_step);
+    unsafe { f(ptr, needle) ^ g(ptr, needle) }
+}
+
+fn main() {
+    let buf = [0u8; 64];
+    let _ = dispatch(buf.as_ptr(), 7);
+}
+"#;
+
 fn sysroot_library() -> (String, String) {
     let sysroot = std::env::var("CONCORDE_SYSROOT").unwrap_or_else(|_| {
         let out = std::process::Command::new("rustc")
@@ -38,10 +103,18 @@ fn sysroot_library() -> (String, String) {
     (library, strip)
 }
 
-fn check_one(library: &str, strip: &str, target: TargetSpec, threads: usize, dump_limit: usize) -> Result<(), String> {
+fn check_one(
+    library: &str,
+    strip: &str,
+    target: TargetSpec,
+    threads: usize,
+    dump_limit: usize,
+    user: Option<concorde_load::UserCrate>,
+) -> Result<(), String> {
     let t0 = Instant::now();
     let mut opts = Options::new(library);
     opts.target = target;
+    opts.user = user;
     opts.bodies = true;
     opts.threads = threads;
     let front = run(&opts, t0)?;
@@ -120,12 +193,14 @@ fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     let mut targets: Vec<TargetSpec> = Vec::new();
     let mut all = false;
+    let mut x86_simd = false;
     let mut threads = concorde_cpu::Capabilities::global().cpu_threads.max(1);
     let mut dump_limit = 25usize;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--all" => all = true,
+            "--x86-simd" => x86_simd = true,
             "--target" => {
                 i += 1;
                 let s = args.get(i).expect("--target requires a triple");
@@ -145,16 +220,41 @@ fn real_main() {
         i += 1;
     }
     if targets.is_empty() {
-        targets.extend_from_slice(if all { TargetSpec::ALL } else { DEFAULT_TARGETS });
+        targets.extend_from_slice(if x86_simd {
+            &[TargetSpec::X86_64_UNKNOWN_LINUX_GNU, TargetSpec::X86_64_APPLE_DARWIN]
+        } else if all {
+            TargetSpec::ALL
+        } else {
+            DEFAULT_TARGETS
+        });
     }
+
+    let tmp_simd = if x86_simd {
+        let p = std::env::temp_dir().join(format!("concorde_x86_simd_{}.rs", std::process::id()));
+        std::fs::write(&p, X86_SIMD_SMOKE).expect("write x86 simd smoke");
+        Some(p)
+    } else {
+        None
+    };
 
     let (library, strip) = sysroot_library();
     let mut failures = Vec::new();
     for target in targets {
-        if let Err(e) = check_one(&library, &strip, target, threads, dump_limit) {
+        let user = tmp_simd.as_ref().map(|root| concorde_load::UserCrate {
+            name: "x86_simd_smoke".into(),
+            root: root.clone(),
+            edition: 2024,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        if let Err(e) = check_one(&library, &strip, target, threads, dump_limit, user) {
             eprintln!("[check-targets] FAIL: {e}");
             failures.push(e);
         }
+    }
+    if let Some(p) = tmp_simd {
+        let _ = std::fs::remove_file(p);
     }
     join_bg_drops();
     if !failures.is_empty() {

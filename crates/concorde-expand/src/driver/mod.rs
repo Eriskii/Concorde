@@ -124,11 +124,14 @@ pub struct ExpandOptions {
     /// Expand a round's `macro_rules!` calls and their chained calls depth first (`dfs.rs`), not wave by wave (the
     /// same result: `tests/depth_first.rs` compares the two).
     pub depth_first: bool,
+    /// Target architecture is `x86_64` (threaded from `concorde-front` via `TargetSpec::arch`; also detected per
+    /// crate from `target_arch="x86_64"` cfg).
+    pub target_x86_64: bool,
 }
 
 impl Default for ExpandOptions {
     fn default() -> Self {
-        ExpandOptions { defer_bodies: true, depth_first: true }
+        ExpandOptions { defer_bodies: true, depth_first: true, target_x86_64: false }
     }
 }
 

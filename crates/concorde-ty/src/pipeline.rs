@@ -483,7 +483,7 @@ impl Prep<'_> {
         });
         scan::encode_scan_u32_total(ctx, b, &isz, &ioff_s, &ts, all)?;
         scan::encode_scan_u32_total(ctx, b, &ioff_k, &ioff_k, &tk_, all)?;
-        al.run(ctx, b, "ty_inst_copy", 25, |b| {
+        al.run(ctx, b, "ty_inst_copy", 26, |b| {
             bind_inst(b);
             it.bind_fuel(b, "ty_inst_copy");
             b.set_buffer(11, &ioff_s);

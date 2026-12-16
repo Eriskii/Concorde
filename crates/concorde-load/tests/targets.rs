@@ -89,3 +89,22 @@ fn user_cfg_target_panic_override() {
     assert!(s3.contains(b"panic", Some(b"unwind")));
     assert!(!s3.contains(b"panic", Some(b"abort")));
 }
+
+#[test]
+fn loader_deterministic_across_multi_chip_thread_counts() {
+    let lib = support::library();
+    let mut baseline: Option<(usize, usize, usize, usize)> = None;
+    for &threads in &[1usize, 2, 4, 8, 12, 16] {
+        let lo = support::loader(threads);
+        let mut opts = LoadOptions::new(&lib);
+        opts.target = TargetSpec::AARCH64_UNKNOWN_NONE;
+        let ld = lo.load(opts).unwrap_or_else(|e| panic!("load failed at threads={threads}: {e}"));
+        assert_eq!(ld.stats.cfg_errors, 0, "threads={threads}");
+        assert!(ld.diags.is_empty(), "threads={threads}: {:?}", ld.diags);
+        let sig = (ld.n_files(), ld.n_tokens, ld.n_nodes, ld.syms.count());
+        match baseline {
+            None => baseline = Some(sig),
+            Some(want) => assert_eq!(sig, want, "load nondeterminism at threads={threads}"),
+        }
+    }
+}

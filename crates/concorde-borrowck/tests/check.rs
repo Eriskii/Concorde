@@ -1301,4 +1301,34 @@ mod e2e {
         });
         assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
     }
+
+    #[test]
+    fn match_guard_false_does_not_move_scrutinee_into_next_arm() {
+        // Regression for Linux `std::sys::process::unix::pidfd::PidFd::waitid` false-positive E0382:
+        // `match r { x if cond(&x) => use(x), e => use(e) }` must NOT move `r` before evaluating the guard,
+        // so when the guard is false, the next arm still sees `r` as unmoved.
+        let env = Env::new();
+        let mut sc = Scratch::default();
+        let tb = env.build_param(env.ty_noncopy, false, env.ty_unit, |a, r, blk| {
+            a.node(k::E_MATCH, 0, 0, blk, env.ty_unit, |a, m| {
+                a.local_path(m, r, env.ty_noncopy);
+                // Arm 1: `x if true => { let _ = x; }` (binding `x` by value with guard)
+                a.node(k::ARM, k::F_HAS_GUARD, 0, m, 0, |a, arm| {
+                    let x = a.push(k::PAT_IDENT, 0, 2, arm, env.ty_noncopy);
+                    a.push(k::E_LIT, 0, 0, arm, env.ty_bool);
+                    a.block(arm, env.ty_unit, |a, b| {
+                        a.local_path(b, x, env.ty_noncopy);
+                    });
+                });
+                // Arm 2: `e => { let _ = e; }` (must NOT get false E0382 on `r`)
+                a.node(k::ARM, 0, 0, m, 0, |a, arm| {
+                    let e = a.push(k::PAT_IDENT, 0, 3, arm, env.ty_noncopy);
+                    a.block(arm, env.ty_unit, |a, b| {
+                        a.local_path(b, e, env.ty_noncopy);
+                    });
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+    }
 }

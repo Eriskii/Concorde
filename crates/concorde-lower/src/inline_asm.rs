@@ -53,6 +53,9 @@ impl Fx<'_, '_, '_> {
     }
 
     pub(crate) fn lower_inline_asm(&mut self, idx: usize, stmts: &[u32]) -> R<V> {
+        if self.cx.target.arch == concorde_load::Arch::X86_64 {
+            return Err(format!("ARM64 inline asm marker {idx} reached on x86_64 target"));
+        }
         let asm = self.cx.prov.ex.inline_asms.get(idx).cloned().ok_or_else(|| format!("inline asm record {idx} missing"))?;
         if stmts.len() < 2 {
             return Err(format!("inline asm block {idx} missing input statement"));

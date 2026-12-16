@@ -139,18 +139,47 @@ enum Exports {
 impl NativeLibs {
     /// Finds native libraries `names` (system libs skipped, each once) in `dirs` then `/usr/lib`, and macOS frameworks
     /// `frameworks` in `framework_dirs`, `dirs`, then the standard macOS framework directories.
+    #[cfg(test)]
     pub fn find(
         names: &[String],
         dirs: &[String],
         frameworks: &[String],
         framework_dirs: &[String],
     ) -> Result<NativeLibs, String> {
+        Self::find_for_target(concorde_load::TargetSpec::HOST, names, dirs, frameworks, framework_dirs)
+    }
+
+    /// Target-aware native library & framework resolution: host (`aarch64-apple-darwin`) uses the fast dyld-shared-cache
+    /// path; non-host Darwin targets (`x86_64-apple-darwin`) skip host ARM64 `dlopen` and resolve system dylibs and
+    /// frameworks from universal macOS SDK `.tbd` stubs (and on-disk `x86_64` slices).
+    pub fn find_for_target(
+        target: concorde_load::TargetSpec,
+        names: &[String],
+        dirs: &[String],
+        frameworks: &[String],
+        framework_dirs: &[String],
+    ) -> Result<NativeLibs, String> {
         let mut out = NativeLibs::default();
+        if target.is_host() {
+            for name in names.iter().filter(|n| !is_system_lib(n)) {
+                out.add_dylib(name, dirs)?;
+            }
+            for name in frameworks {
+                out.add_framework(name, framework_dirs, dirs)?;
+            }
+            return Ok(out);
+        }
+        let cpu = mach_cpu_type(target.arch);
+        let clang_arch = match target.arch {
+            concorde_load::Arch::Aarch64 => "arm64",
+            concorde_load::Arch::X86_64 => "x86_64",
+        };
+        let tbd_target = tbd_target_name(target.arch);
         for name in names.iter().filter(|n| !is_system_lib(n)) {
-            out.add_dylib(name, dirs)?;
+            out.add_dylib_cross(name, dirs, cpu, clang_arch, tbd_target)?;
         }
         for name in frameworks {
-            out.add_framework(name, framework_dirs, dirs)?;
+            out.add_framework_cross(name, framework_dirs, dirs, cpu, tbd_target)?;
         }
         Ok(out)
     }
@@ -163,11 +192,15 @@ impl NativeLibs {
     }
 
     fn add_on_disk(&mut self, path: String, fallback_dlopen: bool) -> Result<(), String> {
+        self.add_on_disk_cpu(path, fallback_dlopen, CPU_TYPE_ARM64)
+    }
+
+    fn add_on_disk_cpu(&mut self, path: String, fallback_dlopen: bool, cpu: u32) -> Result<(), String> {
         if self.paths.contains(&path) {
             return Ok(());
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
-        let exports = match export_names(&bytes) {
+        let exports = match export_names_for_cpu(&bytes, cpu) {
             Ok(names) => Exports::Trie(names),
             Err(e) if !fallback_dlopen => return Err(format!("{path}: {e}")),
             Err(_) => dlopen_shared(&path)?
@@ -178,6 +211,81 @@ impl NativeLibs {
         Ok(())
     }
 
+    fn add_dylib_cross(
+        &mut self,
+        name: &str,
+        dirs: &[String],
+        cpu: u32,
+        clang_arch: &str,
+        tbd_target: &str,
+    ) -> Result<(), String> {
+        let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
+        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
+            return self.add_on_disk_cpu(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu);
+        }
+        let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
+        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
+            return self.add_on_disk_cpu(static_archive_to_dylib(&p, clang_arch)?, false, cpu);
+        }
+        if let Some(sdk) = sdk_root() {
+            let stem = name.strip_suffix(".dylib").unwrap_or(name);
+            let stem = stem.strip_prefix("lib").unwrap_or(stem);
+            for rel in [format!("usr/lib/lib{stem}.tbd"), format!("usr/lib/lib{stem}.A.tbd")] {
+                let p = sdk.join(&rel);
+                if p.is_file()
+                    && let Some((install, syms)) = load_tbd_exports(&p, sdk, tbd_target)
+                {
+                    let path = install.unwrap_or_else(|| format!("/usr/lib/{file}"));
+                    self.push_image(path, Exports::Trie(syms));
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!(
+            "could not find {clang_arch} native library `{name}` ({file}, {archive_file}, or macOS SDK .tbd)"
+        ))
+    }
+
+    fn add_framework_cross(
+        &mut self,
+        name: &str,
+        framework_dirs: &[String],
+        lib_dirs: &[String],
+        cpu: u32,
+        tbd_target: &str,
+    ) -> Result<(), String> {
+        let rel = format!("{name}.framework/{name}");
+        for d in framework_dirs.iter().chain(lib_dirs) {
+            let p = Path::new(d).join(&rel);
+            if p.is_file() {
+                let path = p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
+                return self.add_on_disk_cpu(path, false, cpu);
+            }
+            let tbd = Path::new(d).join(format!("{rel}.tbd"));
+            if tbd.is_file()
+                && let Some(sdk) = sdk_root()
+                && let Some((install, syms)) = load_tbd_exports(&tbd, sdk, tbd_target)
+            {
+                let path = install.unwrap_or_else(|| format!("/System/Library/Frameworks/{rel}"));
+                self.push_image(path, Exports::Trie(syms));
+                return Ok(());
+            }
+        }
+        if let Some(sdk) = sdk_root() {
+            for base in SYSTEM_FRAMEWORK_DIRS {
+                let p = sdk.join(base.trim_start_matches('/')).join(format!("{rel}.tbd"));
+                if p.is_file()
+                    && let Some((install, syms)) = load_tbd_exports(&p, sdk, tbd_target)
+                {
+                    let path = install.unwrap_or_else(|| format!("{base}/{rel}"));
+                    self.push_image(path, Exports::Trie(syms));
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!("could not find macOS framework `{name}` ({rel}.tbd in -F/-L or macOS SDK)"))
+    }
+
     fn add_dylib(&mut self, name: &str, dirs: &[String]) -> Result<(), String> {
         let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
@@ -186,7 +294,7 @@ impl NativeLibs {
         // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/`.
         let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
-            return self.add_on_disk(static_archive_to_dylib(&p)?, false);
+            return self.add_on_disk(static_archive_to_dylib(&p, "arm64")?, false);
         }
         let mut cands = vec![format!("/usr/lib/{file}")];
         if !name.ends_with(".dylib") {
@@ -290,12 +398,12 @@ impl NativeLibs {
 }
 
 /// Converts a static archive (`lib<name>.a`) into a cached, atomically-written wrapper dylib via `/usr/bin/clang`.
-fn static_archive_to_dylib(archive: &Path) -> Result<String, String> {
+fn static_archive_to_dylib(archive: &Path, arch: &str) -> Result<String, String> {
     let canon = archive.canonicalize().unwrap_or_else(|_| archive.to_path_buf());
     let meta = std::fs::metadata(&canon).map_err(|e| format!("reading {}: {e}", canon.display()))?;
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0u128, |d| d.as_nanos());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for chunk in [canon.to_string_lossy().as_bytes(), &meta.len().to_le_bytes(), &mtime.to_le_bytes()] {
+    for chunk in [canon.to_string_lossy().as_bytes(), arch.as_bytes(), &meta.len().to_le_bytes(), &mtime.to_le_bytes()] {
         for &b in chunk {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
@@ -328,7 +436,7 @@ fn static_archive_to_dylib(archive: &Path) -> Result<String, String> {
     let (final_path, tmp_path) = (final_dir.join(&dylib_name), final_dir.join(&tmp_name));
     let final_str = final_path.to_string_lossy().into_owned();
     let out = std::process::Command::new("/usr/bin/clang")
-        .args(["-dynamiclib", "-arch", "arm64", "-Xlinker", "-force_load", "-Xlinker"])
+        .args(["-dynamiclib", "-arch", arch, "-Xlinker", "-force_load", "-Xlinker"])
         .arg(&canon)
         .args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup", "-install_name", &final_str, "-o"])
         .arg(&tmp_path)
@@ -573,10 +681,254 @@ fn u32_at(b: &[u8], at: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes(b.get(at..at + 4).ok_or("truncated Mach-O")?.try_into().unwrap()))
 }
 
-/// The exported symbol names of a 64-bit arm64 Mach-O dylib (thin or inside a universal file), from its export trie
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+fn mach_cpu_type(arch: concorde_load::Arch) -> u32 {
+    match arch {
+        concorde_load::Arch::Aarch64 => CPU_TYPE_ARM64,
+        concorde_load::Arch::X86_64 => CPU_TYPE_X86_64,
+    }
+}
+
+fn tbd_target_name(arch: concorde_load::Arch) -> &'static str {
+    match arch {
+        concorde_load::Arch::Aarch64 => "arm64",
+        concorde_load::Arch::X86_64 => "x86_64-macos",
+    }
+}
+
+/// Discovers the installed macOS SDK root once (CommandLineTools or Xcode, falling back to `xcrun --show-sdk-path`).
+pub fn sdk_root() -> Option<&'static Path> {
+    static SDK: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    SDK.get_or_init(|| {
+        for cand in [
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+        ] {
+            let p = Path::new(cand);
+            if p.join("usr/lib/libSystem.B.tbd").is_file() {
+                return Some(p.to_path_buf());
+            }
+        }
+        let out = std::process::Command::new("/usr/bin/xcrun").arg("--show-sdk-path").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        p.is_dir().then_some(p)
+    })
+    .as_deref()
+}
+
+/// Extracts a bracketed YAML flow list `[ a, 'b', c ]` starting at `[` inside `rest`, advancing `rest` past `]`.
+fn take_bracket_list<'a>(rest: &mut &'a str) -> Vec<&'a str> {
+    let Some(open) = rest.find('[') else {
+        *rest = "";
+        return vec![];
+    };
+    let s = &rest[open + 1..];
+    let bytes = s.as_bytes();
+    let (mut i, mut items, mut in_q) = (0usize, vec![], 0u8);
+    let mut start = 0usize;
+    let push_tok = |items: &mut Vec<&'a str>, raw: &'a str| {
+        let t = raw.trim();
+        let t = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).or_else(|| t.strip_prefix('"').and_then(|x| x.strip_suffix('"'))).unwrap_or(t);
+        if !t.is_empty() {
+            items.push(t);
+        }
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_q != 0 {
+            if b == in_q {
+                in_q = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_q = b,
+            b',' => {
+                push_tok(&mut items, &s[start..i]);
+                start = i + 1;
+            }
+            b']' => {
+                push_tok(&mut items, &s[start..i]);
+                *rest = &s[i + 1..];
+                return items;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    *rest = "";
+    items
+}
+
+/// Parses a single- or multi-document macOS `.tbd` v4 file for `want_target` (e.g. `"x86_64-macos"`).
+/// Returns `(first_install_name, exported_symbols, external_reexport_paths)`.
+fn parse_tbd(text: &str, want_target: &str) -> (Option<String>, FxSet<String>, Vec<String>) {
+    let mut first_install: Option<String> = None;
+    let mut inline_installs: FxSet<String> = FxSet::default();
+    let mut syms: FxSet<String> = FxSet::default();
+    let mut reexports: Vec<String> = vec![];
+    let target_ok = |targets: &[&str]| {
+        targets.iter().any(|t| *t == want_target || (want_target == "arm64" && matches!(*t, "arm64-macos" | "arm64e-macos")))
+    };
+
+    for doc in text.split("--- !tapi-tbd").skip(1) {
+        let doc = doc.split("\n...").next().unwrap_or(doc);
+        if let Some(pos) = doc.find("install-name:") {
+            let line = doc[pos + "install-name:".len()..].lines().next().unwrap_or("").trim();
+            let name = line.trim_matches('\'').trim_matches('"').to_string();
+            if !name.is_empty() {
+                if first_install.is_none() {
+                    first_install = Some(name.clone());
+                }
+                inline_installs.insert(name);
+            }
+        }
+        let mut section: u8 = 0; // 1 = exports, 2 = reexported-libraries
+        let mut active = false;
+        let mut rest = doc;
+        while !rest.is_empty() {
+            let nl = rest.find('\n').map_or(rest.len(), |k| k + 1);
+            let line = &rest[..nl];
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            if indent == 0 {
+                if trimmed.starts_with("exports:") {
+                    section = 1;
+                    active = false;
+                } else if trimmed.starts_with("reexported-libraries:") {
+                    section = 2;
+                    active = false;
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    section = 0;
+                    active = false;
+                }
+                rest = &rest[nl..];
+                continue;
+            }
+            if section != 0 {
+                if let Some(after) = trimmed.strip_prefix("- targets:").or_else(|| trimmed.strip_prefix("targets:")) {
+                    let mut slice = &rest[rest.len() - after.len() - (rest.len() - nl)..];
+                    let list = take_bracket_list(&mut slice);
+                    active = target_ok(&list);
+                    rest = slice;
+                    continue;
+                }
+                if active && section == 1 {
+                    if let Some(key) = ["symbols:", "objc-classes:", "objc-ivars:"].into_iter().find(|k| trimmed.starts_with(k)) {
+                        let start = (line.len() - trimmed.len()) + key.len();
+                        let mut slice = &rest[start..];
+                        let list = take_bracket_list(&mut slice);
+                        for item in list {
+                            if item.starts_with("$ld$") {
+                                continue;
+                            }
+                            match key {
+                                "symbols:" => {
+                                    syms.insert(item.to_string());
+                                }
+                                "objc-classes:" => {
+                                    let cls = item.strip_prefix('_').unwrap_or(item);
+                                    syms.insert(format!("_OBJC_CLASS_$_{cls}"));
+                                    syms.insert(format!("_OBJC_METACLASS_$_{cls}"));
+                                }
+                                _ => {
+                                    let ivar = item.strip_prefix('_').unwrap_or(item);
+                                    syms.insert(format!("_OBJC_IVAR_$_{ivar}"));
+                                }
+                            }
+                        }
+                        rest = slice;
+                        continue;
+                    }
+                } else if active && section == 2 && trimmed.starts_with("libraries:") {
+                    let start = (line.len() - trimmed.len()) + "libraries:".len();
+                    let mut slice = &rest[start..];
+                    for lib in take_bracket_list(&mut slice) {
+                        reexports.push(lib.to_string());
+                    }
+                    rest = slice;
+                    continue;
+                }
+            }
+            rest = &rest[nl..];
+        }
+    }
+    reexports.retain(|p| !inline_installs.contains(p));
+    (first_install, syms, reexports)
+}
+
+/// Maps an install-name path like `/usr/lib/libobjc.A.dylib` or
+/// `/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation` to its SDK `.tbd` file.
+fn sdk_tbd_for_install(sdk: &Path, install: &str) -> Option<std::path::PathBuf> {
+    let rel = install.trim_start_matches('/');
+    if let Some(stem) = rel.strip_suffix(".dylib") {
+        let p = sdk.join(format!("{stem}.tbd"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let p = sdk.join(format!("{rel}.tbd"));
+    if p.is_file() {
+        return Some(p);
+    }
+    if let Some((prefix, _)) = rel.split_once(".framework/") {
+        let name = prefix.rsplit('/').next().unwrap_or(prefix);
+        let p = sdk.join(format!("{prefix}.framework/{name}.tbd"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_tbd_exports(path: &Path, sdk: &Path, want_target: &str) -> Option<(Option<String>, FxSet<String>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (install, mut syms, mut queue) = parse_tbd(&text, want_target);
+    let mut visited: FxSet<String> = FxSet::default();
+    if let Some(i) = &install {
+        visited.insert(i.clone());
+    }
+    while let Some(reexp) = queue.pop() {
+        if !visited.insert(reexp.clone()) || visited.len() > 64 {
+            continue;
+        }
+        let Some(p) = sdk_tbd_for_install(sdk, &reexp) else { continue };
+        let Ok(t) = std::fs::read_to_string(&p) else { continue };
+        let (_, more_syms, more_re) = parse_tbd(&t, want_target);
+        syms.extend(more_syms);
+        queue.extend(more_re);
+    }
+    Some((install, syms))
+}
+
+/// Cached `x86_64-macos` exported symbol set of `/usr/lib/libSystem.B.tbd` (including all inline re-exported
+/// `libsystem_*.dylib` documents), avoiding host ARM64 `dlopen`/`dlsym` when cross-compiling `x86_64-apple-darwin`.
+pub fn libsystem_tbd_exports(arch: concorde_load::Arch) -> Option<&'static FxSet<String>> {
+    match arch {
+        concorde_load::Arch::X86_64 => {
+            static X86_SYMS: std::sync::OnceLock<Option<FxSet<String>>> = std::sync::OnceLock::new();
+            X86_SYMS
+                .get_or_init(|| {
+                    let sdk = sdk_root()?;
+                    let p = sdk.join("usr/lib/libSystem.B.tbd");
+                    load_tbd_exports(&p, sdk, "x86_64-macos").map(|(_, syms)| syms)
+                })
+                .as_ref()
+        }
+        concorde_load::Arch::Aarch64 => None,
+    }
+}
+
+/// The exported symbol names of a 64-bit Mach-O dylib (thin or universal slice matching `cpu`), from its export trie
 /// (`LC_DYLD_EXPORTS_TRIE` or `LC_DYLD_INFO(_ONLY)`).
-fn export_names(file: &[u8]) -> Result<FxSet<String>, String> {
-    // A universal file: the arm64 slice (CPU_TYPE_ARM64 = 0x0100000c), big-endian headers.
+fn export_names_for_cpu(file: &[u8], cpu: u32) -> Result<FxSet<String>, String> {
+    // A universal file: select the slice matching `cpu` (`CPU_TYPE_ARM64` / `CPU_TYPE_X86_64`), big-endian headers.
     let b = if file.get(..4) == Some(&[0xca, 0xfe, 0xba, 0xbe]) {
         let be = |at: usize| -> Result<u32, String> {
             Ok(u32::from_be_bytes(file.get(at..at + 4).ok_or("truncated universal header")?.try_into().unwrap()))
@@ -584,10 +936,10 @@ fn export_names(file: &[u8]) -> Result<FxSet<String>, String> {
         let n = be(4)? as usize;
         let slice = (0..n.min(16))
             .map(|i| 8 + 20 * i)
-            .find(|&a| be(a).is_ok_and(|c| c == 0x0100_000c))
-            .ok_or("no arm64 slice")?;
+            .find(|&a| be(a).is_ok_and(|c| c == cpu))
+            .ok_or("no matching arch slice")?;
         let (off, size) = (be(slice + 8)? as usize, be(slice + 12)? as usize);
-        file.get(off..off + size).ok_or("truncated arm64 slice")?
+        file.get(off..off + size).ok_or("truncated arch slice")?
     } else {
         file
     };
@@ -761,5 +1113,31 @@ mod tests {
         assert_eq!(libs2.paths, libs.paths);
         assert_eq!(libs2.ordinal_of("_concorde_static_add"), Some(2));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn resolves_x86_64_darwin_sdk_tbd_libraries_and_frameworks() {
+        let sys = libsystem_tbd_exports(concorde_load::Arch::X86_64).expect("macOS SDK libSystem.B.tbd");
+        assert!(sys.contains("_malloc"), "libSystem.B.tbd missing _malloc");
+        assert!(sys.contains("__Unwind_Resume"), "libSystem.B.tbd missing __Unwind_Resume");
+        assert!(sys.contains("_stat$INODE64"), "libSystem.B.tbd missing x86_64 _stat$INODE64");
+        assert!(!sys.contains("__concorde_nonexistent_sym_xyz"));
+
+        let libs = NativeLibs::find_for_target(
+            concorde_load::TargetSpec::X86_64_APPLE_DARWIN,
+            &toks(&["z", "objc", "iconv"]),
+            &[],
+            &toks(&["CoreFoundation", "Security"]),
+            &[],
+        )
+        .expect("x86_64-apple-darwin SDK .tbd resolution");
+        assert_eq!(libs.paths.len(), 5);
+        assert_eq!(libs.paths[0], "/usr/lib/libz.1.dylib");
+        assert_eq!(libs.ordinal_of("_inflate"), Some(2));
+        assert_eq!(libs.ordinal_of("_objc_msgSend"), Some(3));
+        assert_eq!(libs.ordinal_of("_iconv_open"), Some(4));
+        assert_eq!(libs.ordinal_of("_CFRelease"), Some(5));
+        assert_eq!(libs.ordinal_of("_SecRandomCopyBytes"), Some(6));
     }
 }

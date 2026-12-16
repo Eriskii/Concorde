@@ -14,3 +14,7 @@ concorde-lex = { path = "../concorde-lex" }
 concorde-resolve = { path = "../concorde-resolve" }
 concorde-ty = { path = "../concorde-ty" }
 concorde-check = { path = "../concorde-check" }
+
+[dev-dependencies]
+concorde-front = { path = "../concorde-front" }
+concorde-load = { path = "../concorde-load" }

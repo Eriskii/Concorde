@@ -166,6 +166,7 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
         }
     }
     let mut ex = Expander::new(ExpandInput { toks, src, syms, arena, crates });
+    ex.opts.target_x86_64 = ld.target().arch == concorde_load::Arch::X86_64;
     ex.files = files;
     ex.mod_resolver = Some(resolver);
     ex

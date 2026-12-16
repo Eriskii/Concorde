@@ -187,13 +187,16 @@ fn is_wildcard(ex: &Expander, lo: usize, hi: usize) -> bool {
     hi == lo + 1 && ex.toks.kind[lo] == kind::IDENT && ex.sym_text(ex.toks.aux[lo]) == "_"
 }
 
-/// Expands `asm!(...)` (`BI_ASM`): parses templates and operands, assembles AArch64 instructions, records
-/// [`InlineAsm`] in `ex.inline_asms`, and emits the marker block directly into `ex.toks` (taking 0 hygiene contexts,
-/// matching `builtin_ctxs(BI_ASM) == 0`).
+/// Expands `asm!(...)` (`BI_ASM`): on `x86_64`, delegates to [`expand_x86_64`] (emitting 0 ARM64 `InlineAsm` records);
+/// on `aarch64`, parses templates and operands, assembles AArch64 instructions, records [`InlineAsm`] in
+/// `ex.inline_asms`, and emits the marker block directly into `ex.toks` (taking 0 hygiene contexts, matching
+/// `builtin_ctxs(BI_ASM) == 0`).
 pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
-    let cr = ex.crate_of(call.node) as usize;
-    if ex.crates[cr].cfg.has("target_arch=x86_64") {
-        return expand_x86_64_typecheck(ex, call);
+    let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
+    let is_x86_64 = ex.crates[cr].cfg.has("target_arch=x86_64")
+        || (ex.opts.target_x86_64 && !ex.crates[cr].cfg.has("target_arch=aarch64"));
+    if is_x86_64 {
+        return expand_x86_64(ex, call);
     }
     let (lo, hi) = call.args;
     let parts = split_commas(&ex.toks, lo, hi);
@@ -431,17 +434,27 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
     Ok(())
 }
 
-/// Wave 40 `x86_64` type-check expansion for `asm!(...)`: parses operands (`in`/`out`/`lateout`/`inout`/`inlateout`/
-/// `const`/`sym`/`options`/`clobber_abi`) and emits a well-typed markerless block so 100% of `x86_64` `std` bodies
-/// expand and type-check cleanly ahead of Wave 41's x86_64 machine-code backend.
-fn expand_x86_64_typecheck(ex: &mut Expander, call: &Call) -> Result<(), String> {
+/// `x86_64` expansion for `asm!(...)`: parses templates and operands (`in`/`out`/`lateout`/`inout`/`inlateout`/
+/// `const`/`sym`/`label`/`options`/`clobber_abi`) and emits a markerless well-typed block (recording 0 ARM64
+/// `InlineAsm` entries so `concorde-lower` never emits ARM64 `OP_INSN` on `x86_64`).
+///
+/// Pure optimization/fence barriers (`""`, `"/* {0} */"`, `"# {}"`, `nop`, `pause`, `rep nop`, `lfence`/`mfence`/
+/// `sfence`) evaluate inputs without clobbering single-variable `inout(reg) p` operands (preserving runtime values
+/// for `core::hint::black_box`, `zeroize`, `zmij`, and `constant_time_eq`).
+fn expand_x86_64(ex: &mut Expander, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
     let parts = split_commas(&ex.toks, lo, hi);
     if parts.is_empty() {
         return Err("asm! requires at least a template string".into());
     }
+    let mut templates = Vec::new();
+    let mut all_templates_known = true;
     let mut idx = 0;
     while idx < parts.len() && is_template_arg(ex, parts[idx].0, parts[idx].1) {
+        match arg_string(ex, call, parts[idx].0, parts[idx].1) {
+            Ok(s) => templates.push(s),
+            Err(_) => all_templates_known = false,
+        }
         idx += 1;
     }
     if idx == 0 {
@@ -450,6 +463,7 @@ fn expand_x86_64_typecheck(ex: &mut Expander, call: &Call) -> Result<(), String>
     let mut noreturn = false;
     let mut in_exprs = Vec::new();
     let mut out_exprs = Vec::new();
+    let mut inout_same_exprs = Vec::new();
     for &(a, b) in &parts[idx..] {
         let (a, b) = strip_invis(ex, a, b);
         if a >= b {
@@ -506,19 +520,24 @@ fn expand_x86_64_typecheck(ex: &mut Expander, call: &Call) -> Result<(), String>
                 if let Some(arrow) = find_fat_arrow(t, elo, ehi) {
                     let (ilo, ihi) = strip_invis(ex, elo, arrow);
                     let (olo, ohi) = strip_invis(ex, arrow + 2, ehi);
-                    if ilo < ihi {
-                        in_exprs.push((ilo, ihi));
+                    if ilo >= ihi || olo >= ohi {
+                        return Err("invalid `inout` `in => out` operand".into());
                     }
-                    if olo < ohi && !is_wildcard(ex, olo, ohi) {
+                    in_exprs.push((ilo, ihi));
+                    if !is_wildcard(ex, olo, ohi) {
                         out_exprs.push((olo, ohi));
                     }
                 } else {
                     in_exprs.push((elo, ehi));
-                    out_exprs.push((elo, ehi));
+                    inout_same_exprs.push((elo, ehi));
                 }
             }
             _ => unreachable!(),
         }
+    }
+    let stripped = strip_block_comments(&templates.join("\n"));
+    if !(all_templates_known && is_x86_barrier_only(&stripped)) {
+        out_exprs.extend(inout_same_exprs);
     }
     if in_exprs.is_empty() && out_exprs.is_empty() && !noreturn {
         return Ok(());
@@ -553,6 +572,17 @@ fn iter_asm_lines(text: &str) -> impl Iterator<Item = &str> {
 
 fn is_nop_only(template: &str) -> bool {
     iter_asm_lines(template).all(|line| line.eq_ignore_ascii_case("nop"))
+}
+
+fn is_x86_barrier_only(template: &str) -> bool {
+    iter_asm_lines(template).all(|line| {
+        let code = line.split_once('#').map_or(line, |(before, _)| before).trim();
+        code.is_empty()
+            || matches!(
+                code.to_ascii_lowercase().as_str(),
+                "nop" | "pause" | "rep nop" | "lfence" | "mfence" | "sfence"
+            )
+    })
 }
 
 fn substitute_template(template: &str, ops: &[ParsedOp]) -> Result<String, String> {

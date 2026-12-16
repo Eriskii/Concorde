@@ -331,8 +331,10 @@ impl B<'_, '_> {
             let ak = self.kids(arm);
             let has_guard = self.fl(arm) & k::F_HAS_GUARD != 0;
             let pat = ak[0];
-            self.bind_pat(pat, o.clone(), true)?;
             if has_guard && ak.len() >= 3 {
+                // During a guard, pattern bindings read/borrow without moving out of the scrutinee so a false guard
+                // leaves the scrutinee intact for subsequent arms; the real move happens only when the guard succeeds.
+                self.bind_pat_guard(pat, o.clone(), true)?;
                 let else_b = self.cond(ak[1])?;
                 if let Some(&next) = blocks.get(i + 1) {
                     let (cur, reach) = (self.cur, self.reachable);
@@ -342,6 +344,9 @@ impl B<'_, '_> {
                     self.cur = cur;
                     self.reachable = reach;
                 }
+                self.bind_pat(pat, o.clone(), false)?;
+            } else {
+                self.bind_pat(pat, o.clone(), true)?;
             }
             let body = *ak.last().unwrap();
             let v = self.val_node(body)?;

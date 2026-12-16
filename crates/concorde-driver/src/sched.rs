@@ -105,7 +105,13 @@ impl<'a> Lowering<'a> {
 
     pub(crate) fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
         let (keep_going, threads, opt_mode) = (self.cfg.keep_going, self.cfg.threads, self.cfg.opt_mode);
-        let import_check = self.cfg.target.is_macho().then_some(crate::codegen::missing_of as _);
+        let import_check = if self.cfg.target.is_host() {
+            Some(crate::codegen::missing_of as _)
+        } else if self.cfg.target.is_macho() {
+            Some(crate::codegen::missing_of_x86_darwin as _)
+        } else {
+            None
+        };
         concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep, opt_mode }
     }
 }

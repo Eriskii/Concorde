@@ -362,7 +362,8 @@ impl Fx<'_, '_, '_> {
             Abi::Ind => irtys.push(TY_PTR),
         }
         irtys.push(TY_I64);
-        let slots = self.b.params(&irtys);
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let slots = crate::abi::emit_params_for(&mut self.b, is_x86, &irtys);
         let mut si = 0;
         if rabi == Abi::Ind {
             self.sret = Some(slots[0]);

@@ -336,7 +336,8 @@ impl Fx<'_, '_, '_> {
             pts.push(t);
         }
         let real: Vec<u8> = ptys.iter().copied().filter(|&t| t != 0xFF).collect();
-        let slots = fx.b.params(&real);
+        let is_x86 = fx.cx.target.arch == concorde_load::Arch::X86_64;
+        let slots = crate::abi::emit_params_for(&mut fx.b, is_x86, &real);
         let mut si = 0;
         if rabi == Abi::Ind {
             fx.sret = Some(slots[si]);

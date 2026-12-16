@@ -130,10 +130,10 @@ struct ModRef<'a>(&'a ModuleBuf);
 unsafe impl Send for ModRef<'_> {}
 unsafe impl Sync for ModRef<'_> {}
 
-const NO_STENCIL_MSG: &str = "no stencil for (opcode, type, variant)";
+pub const NO_STENCIL_MSG: &str = "no stencil for (opcode, type, variant)";
 /// An op names a block or function that does not exist (`cg_emit`'s third status word).
 pub const BAD_ID_MSG: &str = "names a block or function that does not exist";
-const NO_FIT_MSG: &str = "value does not fit its field";
+pub const NO_FIT_MSG: &str = "value does not fit its field";
 const OUT_MSG: &str = "names a block of another function";
 
 /// Why the CPU back end failed.

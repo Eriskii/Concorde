@@ -199,8 +199,8 @@ pub(crate) fn codegen(
                     cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(&link_frameworks),
                 );
                 let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
-                let libs = crate::native::NativeLibs::find(&names, &dirs, &frameworks, &fw_dirs)?;
-                crate::codegen::check_imports(m, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?
+                let libs = crate::native::NativeLibs::find_for_target(cfg.target, &names, &dirs, &frameworks, &fw_dirs)?;
+                crate::codegen::check_imports(m, cfg.target, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?
             } else {
                 vec![]
             };

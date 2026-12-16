@@ -23,8 +23,10 @@ version = "0.1.0"
 dependencies = [
  "concorde-check",
  "concorde-cpu",
+ "concorde-front",
  "concorde-gpu",
  "concorde-lex",
+ "concorde-load",
  "concorde-resolve",
  "concorde-syntax",
  "concorde-ty",

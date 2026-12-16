@@ -22,3 +22,4 @@ pub mod randir;
 pub mod stencil_gen;
 pub mod strip;
 pub mod unwind;
+pub mod x86;

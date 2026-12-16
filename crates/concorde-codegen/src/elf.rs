@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use concorde_cpu::{FxMap, shared_pool};
+use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuBackend, CpuTimes, par_chunks, write_file};
 use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget};
@@ -22,7 +23,9 @@ use crate::macho::check_ids;
 use crate::macho_fixups::par_copy_bytes;
 use crate::opcodes::*;
 use crate::strip::{Funcs, tlv_ranges};
-use crate::unwind::{R_DIFF, push_lsda_of, uleb_fixed};
+use crate::unwind::{R_DIFF, push_lsda_bounded, uleb_fixed};
+use crate::x86::gpu::{X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
+use crate::x86::macho_x86::{build_x86_cies, x86_cfi_for_prologue, x86_fde_len};
 
 // ELF64 constants.
 const ELFCLASS64: u8 = 2;
@@ -199,6 +202,20 @@ impl ElfConfig {
         dead_strip: true,
         base_vaddr: 0x4000_0000,
     };
+    pub const X86_64_LINUX_GNU: Self = Self {
+        arch: ElfArch::X86_64,
+        kind: ElfKind::LinuxGnu,
+        strip_syms: false,
+        dead_strip: true,
+        base_vaddr: 0,
+    };
+    pub const X86_64_LINUX_MUSL: Self = Self {
+        arch: ElfArch::X86_64,
+        kind: ElfKind::LinuxMusl,
+        strip_syms: false,
+        dead_strip: true,
+        base_vaddr: 0,
+    };
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -225,11 +242,17 @@ struct TlsRestoreGuard<'a> {
 }
 
 impl<'a> TlsRestoreGuard<'a> {
-    fn lower_local_exec(m: &'a mut ModuleBuf, tdata_size: u32) -> Self {
+    fn lower_local_exec(m: &'a mut ModuleBuf, arch: ElfArch, tdata_size: u32, tbss_size: u32) -> Self {
+        let tls_total = align16(tdata_size + tbss_size);
         let mut tpoffs = Vec::with_capacity(m.tlvs.len());
         for t in &m.tlvs {
             let off = if t.zero { tdata_size + t.off } else { t.off };
-            tpoffs.push(TLS_TCB_SIZE.saturating_add(off));
+            match arch {
+                // Variant I (AArch64): `tpidr_el0 + max(16, align) + off`
+                ElfArch::Aarch64 => tpoffs.push(TLS_TCB_SIZE.saturating_add(off)),
+                // Variant II (x86_64): `%fs:0 - (align16(tls_total) - off)`
+                ElfArch::X86_64 => tpoffs.push(tls_total.saturating_sub(off)),
+            }
         }
         let mut saved = Vec::new();
         let n = m.n_ops;
@@ -238,7 +261,7 @@ impl<'a> TlsRestoreGuard<'a> {
             if op.code == OP_TLSADDR && (op.flags & 7) == 0 {
                 if let Some(&tp) = tpoffs.get(op.a as usize) {
                     saved.push((i, *op));
-                    let sub: u16 = if tp < (1 << 24) { 1 } else { 2 };
+                    let sub: u16 = if arch == ElfArch::X86_64 || tp < (1 << 24) { 1 } else { 2 };
                     op.flags = (op.flags & !7) | sub;
                     op.a = tp;
                 }
@@ -260,9 +283,19 @@ impl Drop for TlsRestoreGuard<'_> {
     }
 }
 
-/// Compile `m` into an ELF64 executable file at `path` (mode 0755).
+/// Compile `m` into an ELF64 executable file at `path` (mode 0755) on the CPU twin.
 pub fn compile(m: &mut ModuleBuf, cfg: ElfConfig, path: &str) -> Result<CpuTimes, String> {
-    match compile_collect(m, cfg, path) {
+    compile_gpu(m, cfg, path, None)
+}
+
+/// Compile `m` into an ELF64 executable file at `path` (using Metal GPU when `gpu` is `Some` and `cfg.arch == X86_64`).
+pub fn compile_gpu(
+    m: &mut ModuleBuf,
+    cfg: ElfConfig,
+    path: &str,
+    gpu: Option<&mut MetalContext>,
+) -> Result<CpuTimes, String> {
+    match compile_collect_gpu(m, cfg, path, gpu) {
         Ok(tm) if !tm.dead_rejects.is_empty() => {
             let _ = std::fs::remove_file(path);
             Err(CompileError::Ops(tm.dead_rejects).message(m))
@@ -273,16 +306,35 @@ pub fn compile(m: &mut ModuleBuf, cfg: ElfConfig, path: &str) -> Result<CpuTimes
 
 /// Same as [`compile`], returning [`CompileError::Ops`] with every rejected op so the driver can stub & retry.
 pub fn compile_collect(m: &mut ModuleBuf, cfg: ElfConfig, path: &str) -> Result<CpuTimes, CompileError> {
-    let r = compile_inner(m, cfg, Some(Path::new(path)));
+    compile_collect_gpu(m, cfg, path, None)
+}
+
+/// Same as [`compile_collect`], accelerating `x86_64` emission on the Metal GPU when `gpu` is `Some`.
+pub fn compile_collect_gpu(
+    m: &mut ModuleBuf,
+    cfg: ElfConfig,
+    path: &str,
+    gpu: Option<&mut MetalContext>,
+) -> Result<CpuTimes, CompileError> {
+    let r = compile_inner(m, cfg, Some(Path::new(path)), gpu);
     if r.is_err() {
         let _ = std::fs::remove_file(path);
     }
     r.map(|x| x.1)
 }
 
-/// Compile `m` into an in-memory ELF64 executable image (for unit/integration tests and structural inspection).
+/// Compile `m` into an in-memory ELF64 executable image (CPU twin).
 pub fn compile_bytes(m: &mut ModuleBuf, cfg: ElfConfig) -> Result<(Vec<u8>, CpuTimes), String> {
-    match compile_inner(m, cfg, None) {
+    compile_bytes_gpu(m, cfg, None)
+}
+
+/// Compile `m` into an in-memory ELF64 executable image (Metal GPU when `gpu` is `Some` and `cfg.arch == X86_64`).
+pub fn compile_bytes_gpu(
+    m: &mut ModuleBuf,
+    cfg: ElfConfig,
+    gpu: Option<&mut MetalContext>,
+) -> Result<(Vec<u8>, CpuTimes), String> {
+    match compile_inner(m, cfg, None, gpu) {
         Ok((_, tm)) if !tm.dead_rejects.is_empty() => Err(CompileError::Ops(tm.dead_rejects).message(m)),
         Ok((bytes, tm)) => Ok((bytes.ok_or("no ELF image")?, tm)),
         Err(e) => Err(e.message(m)),
@@ -483,6 +535,42 @@ fn emit_aarch64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_vaddr: u64)
     ])
 }
 
+/// Emit the 64-byte x86_64 `_start` CRT entry stub at `stub_vaddr` calling `__libc_start_main` via GOT.
+fn emit_x86_64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_vaddr: u64) -> Result<[u8; 64], String> {
+    let mut b = [0x90u8; 64]; // padded with NOP
+    let mut p = 0usize;
+    let push = |b: &mut [u8; 64], p: &mut usize, s: &[u8]| {
+        b[*p..*p + s.len()].copy_from_slice(s);
+        *p += s.len();
+    };
+    push(&mut b, &mut p, &[0x31, 0xED]); // xor ebp, ebp
+    push(&mut b, &mut p, &[0x49, 0x89, 0xD1]); // mov r9, rdx (rtld_fini)
+    push(&mut b, &mut p, &[0x5E]); // pop rsi (argc)
+    push(&mut b, &mut p, &[0x48, 0x89, 0xE2]); // mov rdx, rsp (argv)
+    push(&mut b, &mut p, &[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    push(&mut b, &mut p, &[0x50]); // push rax (16B alignment)
+    push(&mut b, &mut p, &[0x54]); // push rsp (stack_end = arg7)
+    push(&mut b, &mut p, &[0x31, 0xC9]); // xor ecx, ecx (init = NULL)
+    push(&mut b, &mut p, &[0x45, 0x31, 0xC0]); // xor r8d, r8d (fini = NULL)
+    // lea rdi, [rip + rel32(main)]
+    push(&mut b, &mut p, &[0x48, 0x8D, 0x3D]);
+    let rel_main = (main_vaddr as i64).wrapping_sub((stub_vaddr + p as u64 + 4) as i64);
+    if rel_main < i32::MIN as i64 || rel_main > i32::MAX as i64 {
+        return Err(format!("ELF x86_64 _start main out of rel32 range: {rel_main}"));
+    }
+    push(&mut b, &mut p, &(rel_main as i32).to_le_bytes());
+    // call qword ptr [rip + rel32(GOT[__libc_start_main])]
+    push(&mut b, &mut p, &[0xFF, 0x15]);
+    let rel_got = (lsm_got_vaddr as i64).wrapping_sub((stub_vaddr + p as u64 + 4) as i64);
+    if rel_got < i32::MIN as i64 || rel_got > i32::MAX as i64 {
+        return Err(format!("ELF x86_64 _start GOT out of rel32 range: {rel_got}"));
+    }
+    push(&mut b, &mut p, &(rel_got as i32).to_le_bytes());
+    push(&mut b, &mut p, &[0x0F, 0x0B]); // ud2
+    debug_assert!(p <= 64);
+    Ok(b)
+}
+
 #[derive(Clone, Copy)]
 struct Phdr {
     p_type: u32,
@@ -622,18 +710,17 @@ fn compile_inner(
     m: &mut ModuleBuf,
     cfg: ElfConfig,
     out_path: Option<&Path>,
+    mut gpu: Option<&mut MetalContext>,
 ) -> Result<(Option<Vec<u8>>, CpuTimes), CompileError> {
-    if cfg.arch != ElfArch::Aarch64 {
-        return Err(CompileError::Other("ELF64 code emission for X86_64 arrives in Wave 41".into()));
-    }
     check_ids(m).map_err(CompileError::Other)?;
 
     let t_all = Instant::now();
     let mut tm = CpuTimes::default();
     let pool = shared_pool();
     let is_dyn = cfg.kind.is_dynamic();
-    // Use 64 KiB segment alignment for Linux PIE so binaries run cleanly on 4K, 16K, and 64K ARM64 Linux kernels.
-    let seg_align: u64 = if is_dyn { 0x1_0000 } else { 0x1000 };
+    let is_x86 = cfg.arch == ElfArch::X86_64;
+    // 64 KiB segment alignment for ARM64 Linux PIE (4K/16K/64K kernels); 4 KiB for x86_64 Linux & bare-metal.
+    let seg_align: u64 = if is_dyn && !is_x86 { 0x1_0000 } else { 0x1000 };
     let base_vaddr: u64 = if is_dyn { 0 } else { cfg.base_vaddr };
 
     // 1. Dead-stripping (runs BEFORE OP_TLSADDR lowering so REF_TLV indices are intact).
@@ -646,7 +733,7 @@ fn compile_inner(
     let has_tls = !m.tlvs.is_empty() || tdata_size > 0 || tbss_size > 0;
 
     // 2. Lower Darwin OP_TLSADDR (flags=0, a=tlv_idx) -> Linux Local-Exec OP_TLSADDR (flags=1/2, a=tpoff).
-    let tls_guard = TlsRestoreGuard::lower_local_exec(m, tdata_size);
+    let tls_guard = TlsRestoreGuard::lower_local_exec(m, cfg.arch, tdata_size, tbss_size);
     let m: &ModuleBuf = tls_guard.m;
     let fr: Option<&Funcs> = if cfg.dead_strip { owned_funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
     if let Some(f) = fr {
@@ -654,10 +741,27 @@ fn compile_inner(
         tm.kept_funcs = f.live.iter().filter(|&&l| l).count();
     }
 
-    // 3. Measure & place all code words via CpuBackend.
+    // 3. Measure & place code (AArch64 via CpuBackend, or x86_64 via Metal GPU / CPU twin).
     let t = Instant::now();
     let be = CpuBackend::new().dead_strip(cfg.dead_strip);
-    let plan = be.plan_code(m, fr);
+    let arm_plan = (!is_x86).then(|| be.plan_code(m, fr));
+    let x86_gpu = if is_x86 {
+        match gpu.as_deref_mut() {
+            Some(ctx) => Some(X86GpuBackend::new(ctx).map_err(CompileError::Other)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let x86_plan = if is_x86 {
+        Some(match (&x86_gpu, gpu.as_deref()) {
+            (Some(g), Some(ctx)) => g.plan_x86_gpu(ctx, m, fr).map_err(CompileError::Other)?,
+            _ => plan_x86_cpu(m, fr),
+        })
+    } else {
+        None
+    };
+    let far_calls = arm_plan.as_ref().is_some_and(|p| p.far_calls);
     tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let ops = m.ops();
@@ -725,16 +829,24 @@ fn compile_inner(
             let start_op = live_fns[idx].start_op;
             let end_op = live_fns[idx].end_op;
             // End op in packed `.text` is the start of the next *live* function (or `n_ops` for the last live function)
-            // so `op_word(end_ref)` never reads a dead op's uninitialized `kept_off` entry.
+            // so `op_byte(end_ref)` never reads a dead op's uninitialized `kept_off` entry.
             let end_ref = live_fns.get(idx + 1).map_or(n_ops as u32, |next| next.start_op);
+            let min_byte_bound = if let Some(p) = &x86_plan {
+                let s_b = p.op_byte_off.get(start_op as usize).copied().unwrap_or(p.total_bytes);
+                let e_b = p.op_byte_off.get(end_ref as usize).copied().unwrap_or(p.total_bytes);
+                e_b.saturating_sub(s_b) as u64
+            } else {
+                0
+            };
             live_fns[idx].lsda_off = gcc_except_tab.len() as u32;
-            if let Some(bad) = push_lsda_of(
+            if let Some(bad) = push_lsda_bounded(
                 ops,
                 blocks,
                 start_op,
                 end_op,
                 end_ref,
-                plan.far_calls,
+                far_calls,
+                min_byte_bound,
                 &mut sites,
                 &mut gcc_except_tab,
                 &mut lsda_recs,
@@ -746,13 +858,17 @@ fn compile_inner(
         }
     }
 
-    let (cie_bytes, cie1_off, pers_field_off) = build_cies(has_pers);
+    let (cie_bytes, cie1_off, pers_field_off) = if is_x86 { build_x86_cies(has_pers) } else { build_cies(has_pers) };
     let mut eh_frame_size = cie_bytes.len();
     let mut fde_offs: Vec<u32> = Vec::with_capacity(live_fns.len());
     for lf in &live_fns {
         fde_offs.push(eh_frame_size as u32);
-        let cfi = aarch64_cfi_for_prologue(lf.prologue);
-        eh_frame_size += fde_byte_len(cfi, has_pers && lf.lsda_off != u32::MAX);
+        let has_lsda = has_pers && lf.lsda_off != u32::MAX;
+        eh_frame_size += if is_x86 {
+            x86_fde_len(x86_cfi_for_prologue(lf.prologue), has_lsda)
+        } else {
+            fde_byte_len(aarch64_cfi_for_prologue(lf.prologue), has_lsda)
+        };
     }
     eh_frame_size += 4; // 0-length terminator
     let eh_frame_hdr_size = if live_fns.is_empty() { 0usize } else { 12 + 8 * live_fns.len() };
@@ -929,11 +1045,15 @@ fn compile_inner(
     cur = gcc_except_off + gcc_except_size;
     let seg0_filesz = cur;
 
-    // --- Segment 1 (PF_R | PF_X): .text ([_start stub] + compiled ARM64 code) ---
+    // --- Segment 1 (PF_R | PF_X): .text ([_start stub] + compiled code) ---
     let text_off = align_up(seg0_filesz, seg_align);
     let stub_bytes = if is_dyn { CRT_STUB_BYTES } else { 0 };
     let code_off = text_off + stub_bytes;
-    let code_bytes = 4 * plan.total_words as u64;
+    let code_bytes = match (&arm_plan, &x86_plan) {
+        (Some(p), _) => 4 * p.total_words as u64,
+        (_, Some(p)) => p.total_bytes as u64,
+        _ => 0,
+    };
     let text_size = stub_bytes + code_bytes;
 
     // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data ---
@@ -1353,12 +1473,12 @@ fn compile_inner(
     let file_size = (shdr_off + shdrs.len() as u64 * SHDR_SIZE) as usize;
     tm.image_ms = t_img.elapsed().as_secs_f64() * 1e3;
 
-    // 9. Allocate output word buffer & emit all compiled code in parallel!
+    // 9. Allocate output word buffer & emit all compiled code (GPU or parallel CPU twin)!
     let t_emit = Instant::now();
     let mut out_words = vec![0u32; file_size.div_ceil(4)];
     let mut layout = [0u64; N_LAYOUT];
     layout[LF_TEXT_OFF as usize] = code_off;
-    layout[LF_TEXT_WORDS as usize] = plan.total_words as u64;
+    layout[LF_TEXT_WORDS as usize] = arm_plan.as_ref().map_or(0, |p| p.total_words as u64);
     layout[LF_TEXT_VM as usize] = code_vaddr;
     layout[LF_RODATA_VM as usize] = rodata_vaddr;
     layout[LF_GOT_VM as usize] = got_vaddr;
@@ -1366,49 +1486,82 @@ fn compile_inner(
     layout[LF_TVARS_REL as usize] = 0;
 
     let mut kept_off: Vec<MaybeUninit<u32>> = Vec::new();
-    if fr.is_some() {
-        kept_off.reserve_exact(n_ops);
-        // SAFETY: `MaybeUninit<u32>` requires no initialization.
-        unsafe { kept_off.set_len(n_ops) };
+    let entry_byte_off: u64;
+    if let Some(p) = &arm_plan {
+        if fr.is_some() {
+            kept_off.reserve_exact(n_ops);
+            // SAFETY: `MaybeUninit<u32>` requires no initialization.
+            unsafe { kept_off.set_len(n_ops) };
+        }
+        let dead_rejects = be.emit_code_words(m, fr, p, &layout, &mut out_words, &mut kept_off)?;
+        tm.dead_rejects = dead_rejects;
+        entry_byte_off = 4 * p.entry_off as u64;
+    } else if let Some(p) = &x86_plan {
+        // SAFETY: `out_words` is uniquely owned and covers at least `file_size` bytes.
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
+        let code_slice = &mut out_bytes[code_off as usize..code_off as usize + p.total_bytes as usize];
+        match (&x86_gpu, gpu.as_deref()) {
+            (Some(g), Some(ctx)) => g.emit_x86_gpu(ctx, m, p, &layout, code_slice)?,
+            _ => emit_x86_cpu(m, p, &layout, code_slice)?,
+        }
+        entry_byte_off = p.entry_byte_off as u64;
+    } else {
+        unreachable!();
     }
-    let dead_rejects = be.emit_code_words(m, fr, &plan, &layout, &mut out_words, &mut kept_off)?;
-    tm.dead_rejects = dead_rejects;
 
     // Emit `_start` stub at `text_off` for dynamic Linux executables.
-    let main_vaddr = code_vaddr + 4 * plan.entry_off as u64;
+    let main_vaddr = code_vaddr + entry_byte_off;
     if is_dyn {
         let lsm_got_vaddr = got_vaddr + 8 * lsm_got_slot as u64;
-        let stub = emit_aarch64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
-        let w0 = (text_off >> 2) as usize;
-        out_words[w0..w0 + 16].copy_from_slice(&stub);
+        if is_x86 {
+            let stub = emit_x86_64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
+            let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
+            out_bytes[text_off as usize..text_off as usize + 64].copy_from_slice(&stub);
+        } else {
+            let stub = emit_aarch64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
+            let w0 = (text_off >> 2) as usize;
+            out_words[w0..w0 + 16].copy_from_slice(&stub);
+        }
     }
     tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
 
-    // Resolve word offset of any live op `i` (or `plan.total_words` for `i >= n_ops`).
-    let op_word = |i: u32| -> u32 {
-        match (fr, i as usize) {
-            (_, idx) if idx >= n_ops => plan.total_words,
-            // SAFETY: every live op's word offset was written by `emit_code_words`.
-            (Some(_), idx) => unsafe { kept_off[idx].assume_init() },
-            (None, idx) => plan.op_off[idx],
+    // Resolve byte offset (relative to `code_vaddr`) of any live op `i` or function id `fid`.
+    let op_byte = |i: u32| -> u64 {
+        if let Some(p) = &x86_plan {
+            p.op_byte_off.get(i as usize).copied().unwrap_or(p.total_bytes) as u64
+        } else {
+            let p = arm_plan.as_ref().unwrap();
+            let w = match (fr, i as usize) {
+                (_, idx) if idx >= n_ops => p.total_words,
+                // SAFETY: every live op's word offset was written by `emit_code_words`.
+                (Some(_), idx) => unsafe { kept_off[idx].assume_init() },
+                (None, idx) => p.op_off[idx],
+            };
+            4 * w as u64
         }
     };
-    let func_word = |fid: u32| -> u32 {
-        if let Some(p) = &plan.placed {
-            p.reloc_func_off.get(fid as usize).copied().unwrap_or(0)
+    let func_byte = |fid: u32| -> u64 {
+        if let Some(p) = &x86_plan {
+            p.func_byte_off.get(fid as usize).copied().unwrap_or(0) as u64
         } else {
-            ffo.get(fid as usize).and_then(|&o| plan.op_off.get(o as usize)).copied().unwrap_or(0)
+            let p = arm_plan.as_ref().unwrap();
+            let w = if let Some(pl) = &p.placed {
+                pl.reloc_func_off.get(fid as usize).copied().unwrap_or(0)
+            } else {
+                ffo.get(fid as usize).and_then(|&o| p.op_off.get(o as usize)).copied().unwrap_or(0)
+            };
+            4 * w as u64
         }
     };
     let live_fn_bounds = |idx: usize| -> (u64, u64) {
         let lf = &live_fns[idx];
-        let s_w = op_word(lf.start_op);
-        let e_w = if let Some(next) = live_fns.get(idx + 1) {
-            op_word(next.start_op)
+        let s_b = op_byte(lf.start_op);
+        let e_b = if let Some(next) = live_fns.get(idx + 1) {
+            op_byte(next.start_op)
         } else {
-            plan.total_words
+            code_bytes
         };
-        (code_vaddr + 4 * s_w as u64, 4 * e_w.saturating_sub(s_w) as u64)
+        (code_vaddr + s_b, e_b.saturating_sub(s_b))
     };
 
     // 10. Serialize ELF headers, program headers, data, rodata, dynamic tables, relocations, unwind tables, symbols.
@@ -1584,7 +1737,7 @@ fn compile_inner(
         for (i, &(_, _, name_off, fid)) in export_entries.iter().enumerate() {
             let sym_idx = symoffset as usize + i;
             let at = dynsym_off as usize + sym_idx * SYM_SIZE as usize;
-            let addr = code_vaddr + 4 * func_word(fid) as u64;
+            let addr = code_vaddr + func_byte(fid);
             write_sym(
                 &mut out[at..at + SYM_SIZE as usize],
                 name_off,
@@ -1636,7 +1789,7 @@ fn compile_inner(
     // --- Relocations (`.rela.dyn` for PIE, direct static patching for `BareMetal`) ---
     let resolve_target = |r: &Reloc| -> u64 {
         let base = match r.target {
-            RelocTarget::Func(f) => code_vaddr + 4 * func_word(f.0) as u64,
+            RelocTarget::Func(f) => code_vaddr + func_byte(f.0),
             RelocTarget::Rodata(o) => rodata_vaddr + o as u64,
             RelocTarget::Data(o) => data_vaddr + o as u64,
         };
@@ -1697,7 +1850,7 @@ fn compile_inner(
             let kind = rec[1] & 0xFF;
             let width = (rec[1] >> 8) as usize;
             if kind == R_DIFF {
-                let d = 4 * (op_word(rec[2]) as u64).saturating_sub(op_word(rec[3]) as u64);
+                let d = op_byte(rec[2]).saturating_sub(op_byte(rec[3]));
                 uleb_fixed(&mut gcc_except_tab[pos..], d, width);
             }
         }
@@ -1710,7 +1863,7 @@ fn compile_inner(
         let eh = &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size];
         eh[..cie_bytes.len()].copy_from_slice(&cie_bytes);
         if let Some((pers_fn, _)) = m.personality {
-            let pers_vaddr = code_vaddr + 4 * func_word(pers_fn.0) as u64;
+            let pers_vaddr = code_vaddr + func_byte(pers_fn.0);
             let field_vaddr = eh_frame_vaddr + pers_field_off as u64;
             let rel = (pers_vaddr as i64 - field_vaddr as i64) as i32;
             let po = pers_field_off as usize;
@@ -1720,8 +1873,13 @@ fn compile_inner(
             let (fn_vaddr, fn_len) = live_fn_bounds(idx);
             let fde_off = fde_offs[idx] as usize;
             let has_lsda = has_pers && lf.lsda_off != u32::MAX;
-            let cfi = aarch64_cfi_for_prologue(lf.prologue);
-            let total = fde_byte_len(cfi, has_lsda);
+            let (cfi, total) = if is_x86 {
+                let c = x86_cfi_for_prologue(lf.prologue);
+                (c, x86_fde_len(c, has_lsda))
+            } else {
+                let c = aarch64_cfi_for_prologue(lf.prologue);
+                (c, fde_byte_len(c, has_lsda))
+            };
             let body_len = (total - 4) as u32;
             eh[fde_off..fde_off + 4].copy_from_slice(&body_len.to_le_bytes());
             let cie_base = if has_lsda { cie1_off } else { 0 };
@@ -1800,7 +1958,7 @@ fn compile_inner(
             s_idx += 1;
         }
         for &(name_off, fid) in &sym_exports {
-            let addr = code_vaddr + 4 * func_word(fid) as u64;
+            let addr = code_vaddr + func_byte(fid);
             let at = symtab_off as usize + s_idx * SYM_SIZE as usize;
             write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, STT_FUNC, text_shndx as u16, addr, 0);
             s_idx += 1;

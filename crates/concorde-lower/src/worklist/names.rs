@@ -36,6 +36,7 @@ pub(super) fn symbols(
                 policy.nounwind_lsda,
                 do_peephole,
                 policy.peephole_unlimited,
+                cx.target.arch == concorde_load::Arch::X86_64,
             );
         }
         if policy.icf {

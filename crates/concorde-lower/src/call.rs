@@ -107,11 +107,12 @@ impl Fx<'_, '_, '_> {
     }
 
     fn call_target(&mut self, target: Target, args: &[(u8, Slot)], rty: Option<u8>, padded: bool) -> Option<Slot> {
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
         match (target, padded) {
-            (Target::Direct(f), true) => self.with_pad(|b| b.call(f, args, rty)),
-            (Target::Indirect(p), true) => self.with_pad(|b| b.call_ind(p, args, rty)),
-            (Target::Direct(f), false) => self.b.call(f, args, rty),
-            (Target::Indirect(p), false) => self.b.call_ind(p, args, rty),
+            (Target::Direct(f), true) => self.with_pad(|b| crate::abi::emit_call_for(b, is_x86, f, args, rty)),
+            (Target::Indirect(p), true) => self.with_pad(|b| crate::abi::emit_call_ind_for(b, is_x86, p, args, rty)),
+            (Target::Direct(f), false) => crate::abi::emit_call_for(&mut self.b, is_x86, f, args, rty),
+            (Target::Indirect(p), false) => crate::abi::emit_call_ind_for(&mut self.b, is_x86, p, args, rty),
         }
     }
 
@@ -251,15 +252,16 @@ impl Fx<'_, '_, '_> {
         rpl: Option<Pl>,
         arg_objs: &[u32],
     ) -> R<V> {
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
         let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
         let in_frame = rpl.is_some()
-            || concorde_codegen::builder_ext::arg_places(&tys).1 > 0
+            || crate::abi::arg_places_for(is_x86, &tys).1 > 0
             || vals.iter().any(|&(_, t)| self.tl(t).is_ok_and(|tl| Abi::of(&tl) == Abi::Ind));
         self.drop_live()?;
         if !in_frame {
             match target {
-                Target::Direct(f) => self.b.tail_call(f, args),
-                Target::Indirect(p) => self.b.tail_call_ind(p, args),
+                Target::Direct(f) => crate::abi::emit_tail_call_for(&mut self.b, is_x86, f, args),
+                Target::Indirect(p) => crate::abi::emit_tail_call_ind_for(&mut self.b, is_x86, p, args),
             }
             self.b.block();
             return self.undef(ret);
@@ -884,6 +886,16 @@ impl Fx<'_, '_, '_> {
             self.variadic_args(&vals[n..], stk)?;
             vals.truncate(n);
         }
+        let mut args = args;
+        // `FromResidual<R = <Self as Try>::Residual>::from_residual(residual: R)` carries `{unsupported:default-params}`
+        // when called through `R: Try` (`ControlFlow::from_try`); recover the concrete residual type from `vals[0]`.
+        if path == "core::ops::try_trait::FromResidual::from_residual"
+            && args.len() >= 2
+            && self.cx.tkind(args[1]) == tk::ERROR
+            && let Some(&(_, r_ty)) = vals.first()
+        {
+            args[1] = r_ty;
+        }
         let inst = self.cx.resolve_instance(def, &args);
         match inst {
             // `Fn*::call*` of a closure named as a method (`zero.call_mut(())`, `FnOnce::call_once(c, args)`): the
@@ -1139,15 +1151,27 @@ impl Fx<'_, '_, '_> {
         if !self.cx.is_unadjusted(def) {
             return Ok(None);
         }
+        let link = self.cx.link_name(def).unwrap_or_default();
+        match link.as_str() {
+            "llvm.aarch64.isb" | "llvm.x86.sse2.pause" | "llvm.x86.sse2.clflush" => return Ok(Some(V::Zst)),
+            "llvm.aarch64.dmb"
+            | "llvm.aarch64.dsb"
+            | "llvm.x86.sse2.lfence"
+            | "llvm.x86.sse2.mfence"
+            | "llvm.x86.sse.sfence" => {
+                self.b.fence(ORD_ACQREL);
+                return Ok(Some(V::Zst));
+            }
+            _ => {}
+        }
         match self.cx.name_str(def) {
-            "isb" => Ok(Some(V::Zst)),
-            "dmb" | "dsb" => {
+            "isb" | "pause" | "clflush" => Ok(Some(V::Zst)),
+            "dmb" | "dsb" | "lfence" | "mfence" | "sfence" => {
                 self.b.fence(ORD_ACQREL);
                 Ok(Some(V::Zst))
             }
             name => Err(format!(
-                "LLVM intrinsic `{name}` (`{}`, extern \"unadjusted\") called other than directly",
-                self.cx.link_name(def).unwrap_or_default()
+                "LLVM intrinsic `{name}` (`{link}`, extern \"unadjusted\") called other than directly"
             )),
         }
     }
@@ -1200,7 +1224,8 @@ impl Fx<'_, '_, '_> {
                 stk = (stk + 15) & !15;
             }
             let size = if ty == TY_I128 { 16 } else { 8 };
-            if stk + size > crate::fx::OUT_ARGS {
+            let out_args = crate::fx::out_args_for(self.cx.target.arch == concorde_load::Arch::X86_64);
+            if stk + size > out_args {
                 return Err("C-variadic call with more stack arguments than reserved".into());
             }
             self.b.op(OP_ARGSTK, ty, 0, 0, s, stk);
@@ -1224,10 +1249,14 @@ impl Fx<'_, '_, '_> {
                 Abi::Ind => irtys.push(TY_PTR),
             }
         }
-        Ok(concorde_codegen::builder_ext::arg_places(&irtys).1)
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        Ok(crate::abi::arg_places_for(is_x86, &irtys).1)
     }
 
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
+        if self.cx.target.arch == concorde_load::Arch::X86_64 {
+            return self.extern_call_sysv(def, vals, ret);
+        }
         use crate::cabi::CClass;
         let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
         let imp = self.import_c(&raw);
@@ -1418,6 +1447,193 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 CClass::Indirect | CClass::Ignore => {}
+            }
+            return self.c_result(mem, ret);
+        }
+        let Some(ty) = rtl.sc else { return Ok(V::Zst) };
+        let d = self.tmp(ty);
+        self.b.op(if ty == TY_F32 || ty == TY_F64 { OP_RETVALF } else { OP_RETVAL }, ty, 0, d, 0, 0);
+        Ok(V::Sc(d, ty))
+    }
+
+    /// System V AMD64 C call (`x86_64-apple-darwin` & `x86_64-unknown-linux-{gnu,musl}`):
+    /// 6 GPR arg regs (`0..=5`: `rdi, rsi, rdx, rcx, r8, r9`), 8 FP arg regs (`0..=7`: `xmm0..xmm7`),
+    /// hidden `sret` pointer in `rdi` shifting remaining GPRs to `1..=5`, eightbyte aggregate classification,
+    /// `i128`/2-word spill without consuming `r9` when `ni == 5`, and variadic vector count `nf` in `OP_CALLEXT.d` (`al`).
+    fn extern_call_sysv(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
+        use crate::cabi::{SysVClass, SysVEb};
+        let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
+        let imp = self.import_c(&raw);
+        let rtl = self.tl(ret)?;
+        let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.sysv_class(ret)?) } else { None };
+        let rmem = match rclass {
+            Some(SysVClass::Ignore) | None => None,
+            Some(_) => {
+                let m = self.obj(rtl.size.max(16).next_multiple_of(8), rtl.align.max(8));
+                Some((m, self.addr_as(m, crate::coro_live::EV_DEF)))
+            }
+        };
+        // `(op, type, reg or stack offset, slot)`.
+        let mut moves: Vec<(u8, u8, u32, Slot)> = vec![];
+        let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
+        let align_stk = |stk: u32, align: u32| (stk + align - 1) & !(align - 1);
+        let push_stk = |moves: &mut Vec<(u8, u8, u32, Slot)>, stk: &mut u32, ty: u8, s: Slot, sz: u32| {
+            *stk = align_stk(*stk, sz.max(8));
+            moves.push((OP_ARGSTK, ty, *stk, s));
+            *stk += sz.max(8);
+        };
+        if let (Some(SysVClass::Memory), Some((_, p))) = (rclass, rmem) {
+            moves.push((OP_ARG, TY_PTR, 0, p));
+            ni = 1;
+        }
+        let fixed = self.variadic_fixed(def);
+        for (i, &(v, t)) in vals.iter().enumerate() {
+            let is_vararg = fixed.is_some_and(|n| i >= n);
+            let tl = self.tl(t)?;
+            let Some(ty) = tl.sc else {
+                match self.sysv_class(t)? {
+                    SysVClass::Ignore => {}
+                    SysVClass::Memory => {
+                        let p = self.c_copy(v, t)?;
+                        if tl.align >= 16 {
+                            stk = align_stk(stk, 16);
+                        }
+                        let nw = tl.size.div_ceil(8);
+                        for k in 0..nw {
+                            let w = self.tmp(TY_I64);
+                            self.b.load(TY_I64, w, p, 8 * k);
+                            push_stk(&mut moves, &mut stk, TY_I64, w, 8);
+                        }
+                    }
+                    SysVClass::Regs(ebs, n) => {
+                        let p = self.c_copy(v, t)?;
+                        let need_gp = ebs[..n as usize].iter().filter(|&&e| matches!(e, SysVEb::Int)).count() as u32;
+                        let need_fp = ebs[..n as usize].iter().filter(|&&e| matches!(e, SysVEb::Sse(_))).count() as u32;
+                        if ni + need_gp <= 6 && nf + need_fp <= 8 {
+                            for (k, &eb) in ebs[..n as usize].iter().enumerate() {
+                                match eb {
+                                    SysVEb::Int => {
+                                        let w = self.tmp(TY_I64);
+                                        self.b.load(TY_I64, w, p, 8 * k as u32);
+                                        moves.push((OP_ARG, TY_I64, ni, w));
+                                        ni += 1;
+                                    }
+                                    SysVEb::Sse(fty) => {
+                                        let f = self.tmp(fty);
+                                        self.b.load(fty, f, p, 8 * k as u32);
+                                        moves.push((OP_ARGF, fty, nf, f));
+                                        nf += 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            if tl.align >= 16 {
+                                stk = align_stk(stk, 16);
+                            }
+                            for k in 0..n as u32 {
+                                let w = self.tmp(TY_I64);
+                                self.b.load(TY_I64, w, p, 8 * k);
+                                push_stk(&mut moves, &mut stk, TY_I64, w, 8);
+                            }
+                        }
+                    }
+                }
+                continue;
+            };
+            let s = self.sc(v, ty)?;
+            let (ty, s) = if is_vararg {
+                match ty {
+                    TY_F32 => {
+                        let d = self.tmp(TY_F64);
+                        self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
+                        (TY_F64, d)
+                    }
+                    TY_I8 | TY_I16 => {
+                        let signed = self.cx.tkind(t) == tk::INT;
+                        (TY_I32, self.int_conv(s, ty, TY_I32, signed))
+                    }
+                    _ => (ty, s),
+                }
+            } else {
+                (ty, s)
+            };
+            match ty {
+                TY_F32 | TY_F64 => {
+                    if nf < 8 {
+                        moves.push((OP_ARGF, ty, nf, s));
+                        nf += 1;
+                    } else {
+                        push_stk(&mut moves, &mut stk, ty, s, 8);
+                    }
+                }
+                TY_I8 | TY_I16 | TY_I32 => {
+                    if ni < 6 {
+                        let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
+                        moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s));
+                        ni += 1;
+                    } else {
+                        push_stk(&mut moves, &mut stk, ty, s, 8);
+                    }
+                }
+                TY_I128 => {
+                    // System V AMD64: if `ni == 5`, spill both words together to stack without consuming `r9`.
+                    if ni + 2 <= 6 {
+                        moves.push((OP_ARG, TY_I128, ni, s));
+                        ni += 2;
+                    } else {
+                        push_stk(&mut moves, &mut stk, TY_I128, s, 16);
+                    }
+                }
+                _ => {
+                    if ni < 6 {
+                        moves.push((OP_ARG, ty, ni, s));
+                        ni += 1;
+                    } else {
+                        push_stk(&mut moves, &mut stk, ty, s, 8);
+                    }
+                }
+            }
+        }
+        if stk > crate::fx::OUT_ARGS_X86 {
+            return Err("C call with more stack arguments than reserved".into());
+        }
+        for (op, ty, at, s) in moves {
+            if op == OP_ARGSTK {
+                self.b.op(OP_ARGSTK, ty, 0, 0, s, at);
+            } else {
+                self.b.op(op, ty, at as u16, 0, s, 0);
+            }
+        }
+        let pad = match self.cx.abi_name(def) {
+            Some("C-unwind" | "system-unwind") => self.unwind_pad(),
+            _ => 0,
+        };
+        let al = if fixed.is_some() { nf } else { 0 };
+        self.b.op(OP_CALLEXT, TY_I64, 0, al, imp.0, pad);
+        if self.cx.tkind(ret) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return Ok(V::Zst);
+        }
+        if let (Some(class), Some((mem, p))) = (rclass, rmem) {
+            if let SysVClass::Regs(ebs, n) = class {
+                let (mut ri, mut rf) = (0u16, 0u16);
+                for (k, &eb) in ebs[..n as usize].iter().enumerate() {
+                    match eb {
+                        SysVEb::Int => {
+                            let d = self.tmp(TY_I64);
+                            self.b.op(OP_RETVAL, TY_I64, ri, d, 0, 0);
+                            self.b.store(TY_I64, p, d, 8 * k as u32);
+                            ri += 1;
+                        }
+                        SysVEb::Sse(fty) => {
+                            let d = self.tmp(fty);
+                            self.b.op(OP_RETVALF, fty, rf, d, 0, 0);
+                            self.b.store(fty, p, d, 8 * k as u32);
+                            rf += 1;
+                        }
+                    }
+                }
             }
             return self.c_result(mem, ret);
         }

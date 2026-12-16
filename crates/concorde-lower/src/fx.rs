@@ -272,7 +272,16 @@ pub struct Fx<'c, 'a, 'm> {
     pub(crate) fr_top: u32,
 }
 
+/// Outgoing stack-argument reservation (bytes) at the bottom of each frame.
+/// AArch64 has 8 GPR arg regs (`192 B` covers 32 args); `x86_64` has 6 GPR arg regs so 32-arg SIMD constructors
+/// (e.g. `_mm256_setr_epi8` + `sret`) spill >192 B. Keeping `192 B` on AArch64 keeps host frames bit-identical.
 pub const OUT_ARGS: u32 = 192;
+pub const OUT_ARGS_X86: u32 = 512;
+
+#[inline]
+pub const fn out_args_for(is_x86: bool) -> u32 {
+    if is_x86 { OUT_ARGS_X86 } else { OUT_ARGS }
+}
 
 impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     pub fn new(
@@ -282,8 +291,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         tb: std::sync::Arc<TypedBody>,
         args: Vec<u32>,
     ) -> Self {
-        let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
-        let fr_top = OUT_ARGS + cx.small_reserve;
+        let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
+        let mut b = FuncBuilder::new(m, fid, out_args);
+        let fr_top = out_args + cx.small_reserve;
         if cx.small_reserve > 0 {
             // The retry of a function with slots out of direct reach: what does not fit the pool is far
             // (`far::legalize`); the scratch area for that comes first, in reach.

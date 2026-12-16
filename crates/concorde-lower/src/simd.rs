@@ -173,6 +173,34 @@ impl Fx<'_, '_, '_> {
                 }
                 return Ok(Some(self.load_v(out, &rtl)));
             }
+            "imax" | "imin" if !float => {
+                let b = self.v_place(vals[1].0, &vtl);
+                let out = self.obj(rtl.size, rtl.align);
+                let (cmp, swap) = match (op == "imax", signed) {
+                    (true, true) => (OP_JMP_SLT, true),   // x > y  <=>  y < x
+                    (true, false) => (OP_JMP_ULT, true),
+                    (false, true) => (OP_JMP_SLT, false), // x < y
+                    (false, false) => (OP_JMP_ULT, false),
+                };
+                for i in 0..n {
+                    let (x, y) = (self.lane(a, i, esz, ety), self.lane(b, i, esz, ety));
+                    let d = self.tmp(ety);
+                    let (take_x, done) = (self.b.new_block(), self.b.new_block());
+                    if swap {
+                        self.b.jmp_cmp(cmp, ety, y, x, take_x);
+                    } else {
+                        self.b.jmp_cmp(cmp, ety, x, y, take_x);
+                    }
+                    self.b.copy(ety, d, y);
+                    self.goto(done);
+                    self.b.place(take_x);
+                    self.b.copy(ety, d, x);
+                    self.goto(done);
+                    self.b.place(done);
+                    self.st(out.at(i as u32 * esz), ety, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
             "neg" => {
                 let out = self.obj(rtl.size, rtl.align);
                 for i in 0..n {

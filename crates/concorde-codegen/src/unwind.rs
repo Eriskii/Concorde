@@ -164,6 +164,24 @@ pub(crate) fn push_lsda_of(
     lsda: &mut Vec<u8>,
     recs: &mut Vec<[u32; 4]>,
 ) -> Option<u32> {
+    push_lsda_bounded(ops, blocks, s, e, end, may_be_far, 0, sites, lsda, recs)
+}
+
+/// Same as [`push_lsda_of`], ensuring the fixed ULEB128 width can hold at least `min_byte_bound` bytes (used by
+/// variable-byte backends like `x86_64` where a single IR op can exceed its ARM64 word bound).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_lsda_bounded(
+    ops: &[Op],
+    blocks: &[u32],
+    s: u32,
+    e: u32,
+    end: u32,
+    may_be_far: bool,
+    min_byte_bound: u64,
+    sites: &mut Vec<(u32, u32)>,
+    lsda: &mut Vec<u8>,
+    recs: &mut Vec<[u32; 4]>,
+) -> Option<u32> {
     sites.clear();
     let mut bound = 0u64;
     for i in s..e {
@@ -173,7 +191,8 @@ pub(crate) fn push_lsda_of(
             sites.push((i, op.b));
         }
     }
-    let bits = 64 - (4 * bound).max(1).leading_zeros();
+    let byte_bound = (4 * bound).max(min_byte_bound).max(1);
+    let bits = 64 - byte_bound.leading_zeros();
     let w = bits.div_ceil(7).max(1) as usize;
     let catch = sites.iter().any(|x| x.1 & LPAD_CATCH != 0);
     let bad = sites.iter().find(|x| x.1 & !LPAD_CATCH != 0 && (x.1 & !LPAD_CATCH) as usize > blocks.len()).map(|x| x.0);

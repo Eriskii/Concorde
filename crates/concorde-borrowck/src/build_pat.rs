@@ -73,13 +73,23 @@ impl<'a> B<'a, '_> {
     /// Binds pattern `p` against `o` (the matched place or value). `declare`: the bindings are declared in the
     /// current scope.
     pub fn bind_pat(&mut self, p: u32, o: Op, declare: bool) -> Result<(), Gave> {
+        self.bind_pat_mode(p, o, declare, true)
+    }
+
+    /// Binds pattern `p` for a match guard without moving out of `o` (`may_move = false`), so a false guard
+    /// leaves the scrutinee intact for subsequent match arms.
+    pub fn bind_pat_guard(&mut self, p: u32, o: Op, declare: bool) -> Result<(), Gave> {
+        self.bind_pat_mode(p, o, declare, false)
+    }
+
+    fn bind_pat_mode(&mut self, p: u32, o: Op, declare: bool, may_move: bool) -> Result<(), Gave> {
         let saved = self.dbm;
-        let r = self.bind_pat_in(p, o, declare);
+        let r = self.bind_pat_in(p, o, declare, may_move);
         self.dbm = saved;
         r
     }
 
-    fn bind_pat_in(&mut self, p: u32, o: Op, declare: bool) -> Result<(), Gave> {
+    fn bind_pat_in(&mut self, p: u32, o: Op, declare: bool, may_move: bool) -> Result<(), Gave> {
         let mut o = o;
         // Default binding modes: the references the pattern matched through make its bindings `ref` (`ref mut` when
         // every one of them is `&mut`).
@@ -97,17 +107,17 @@ impl<'a> B<'a, '_> {
             // An identifier that names a constant or a unit struct or variant binds nothing.
             k::PAT_IDENT if !self.is_binding(p) => {}
             k::PAT_IDENT => {
-                self.bind_one(p, o.clone(), declare);
+                self.bind_one(p, o.clone(), declare, may_move);
                 if self.fl(p) & k::F_HAS_SUB != 0
                     && let Some(&sub) = self.kids(p).iter().find(|&&c| crate::build::is_pat(self.kind(c)))
                 {
-                    self.bind_pat(sub, o, declare)?;
+                    self.bind_pat_mode(sub, o, declare, may_move)?;
                 }
             }
             k::PAT_FIELD => {
                 // A shorthand field binding (the field's own pattern is handled by the struct pattern).
                 if self.kids(p).is_empty() {
-                    self.bind_one(p, o, declare);
+                    self.bind_one(p, o, declare, may_move);
                 }
             }
             k::PAT_TUPLE | k::PAT_TUPLE_STRUCT | k::PAT_SLICE => {
@@ -156,7 +166,7 @@ impl<'a> B<'a, '_> {
                     };
                     let cty = self.tb.pexp.get(c as usize).copied().unwrap_or(0);
                     let sub = self.project(&o, pr, cty);
-                    self.bind_pat(c, sub, declare)?;
+                    self.bind_pat_mode(c, sub, declare, may_move)?;
                 }
             }
             k::PAT_STRUCT => {
@@ -172,8 +182,8 @@ impl<'a> B<'a, '_> {
                     let fty = self.tb.pexp.get(f as usize).copied().unwrap_or(0);
                     let sub = self.project(&o, Proj::Field(idx), fty);
                     match self.kids(f).into_iter().find(|&c| crate::build::is_pat(self.kind(c))) {
-                        Some(c) => self.bind_pat(c, sub, declare)?,
-                        None => self.bind_pat(f, sub, declare)?,
+                        Some(c) => self.bind_pat_mode(c, sub, declare, may_move)?,
+                        None => self.bind_pat_mode(f, sub, declare, may_move)?,
                     }
                 }
             }
@@ -183,12 +193,12 @@ impl<'a> B<'a, '_> {
                 }
                 let d = self.pat_deref(o);
                 if let Some(&c) = self.kids(p).iter().find(|&&c| crate::build::is_pat(self.kind(c))) {
-                    self.bind_pat(c, d, declare)?;
+                    self.bind_pat_mode(c, d, declare, may_move)?;
                 }
             }
             k::PAT_PAREN => {
                 if let Some(&c) = self.kids(p).first() {
-                    self.bind_pat(c, o, declare)?;
+                    self.bind_pat_mode(c, o, declare, may_move)?;
                 }
             }
             k::PAT_OR => {
@@ -207,7 +217,7 @@ impl<'a> B<'a, '_> {
                     self.reachable = reach;
                     self.goto(b);
                     self.enter(b);
-                    self.bind_pat(a, o.clone(), declare && i == 0)?;
+                    self.bind_pat_mode(a, o.clone(), declare && i == 0, may_move)?;
                     self.goto(join);
                 }
                 self.cur = join;
@@ -245,8 +255,8 @@ impl<'a> B<'a, '_> {
         }
     }
 
-    /// Binding node `b` takes `o` by its binding mode.
-    fn bind_one(&mut self, b: u32, o: Op, declare: bool) {
+    /// Binding node `b` takes `o` by its binding mode (`may_move = false` reads without moving during a match guard).
+    fn bind_one(&mut self, b: u32, o: Op, declare: bool, may_move: bool) {
         let l = self.local(b);
         if declare && self.alias_root(b) == b {
             self.declare(l);
@@ -254,11 +264,14 @@ impl<'a> B<'a, '_> {
         let lv = self.ir.locals[l as usize].val;
         let v = match self.binding_mode(b) {
             1 => self.borrow(o, false, None, b, false),
-            2 => self.borrow(o, true, None, b, true),
+            2 => self.borrow(o, may_move, None, b, may_move),
             _ => {
                 let bty = self.nty(b);
                 let o = Op { ty: if bty != 0 { bty } else { o.ty }, ..o };
-                self.consume(o, b)
+                match o.k {
+                    OpK::V(v) => v,
+                    OpK::P(p) => self.read_place(&p, o.ty, o.root_ty, b, may_move),
+                }
             }
         };
         // `local = v`: the local is written where `v` is last used (no point in between holds neither).

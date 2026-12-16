@@ -650,6 +650,10 @@ impl Fx<'_, '_, '_> {
                     } else {
                         self.store_v(dst, v, &rtl);
                     }
+                    // System V AMD64 requires `sret` callees to return the hidden destination pointer in `rax`.
+                    if self.cx.target.arch == concorde_load::Arch::X86_64 {
+                        staged = Some((TY_I64, sret));
+                    }
                 }
             }
         }

@@ -1446,7 +1446,8 @@ fn linux_ops(nr: u64, status: u64, mut a0: u64) -> (u64, u64, bool) {
     assert!(ex.inline_asms[5].noreturn);
 }
 
-/// Verifies `x86_64` inline `asm!` expands cleanly for type-checking (`pause`, `cpuid`, `ud2` noreturn) when
+/// Verifies `x86_64` inline `asm!` expands cleanly across instructions (`pause`, `nop`, `lfence`/`mfence`/`sfence`,
+/// `cpuid`, `xgetbv`, `rdtsc`, Linux `syscall`, `ud2` noreturn, and separate-output `inout(reg) a => b`) when
 /// `target_arch="x86_64"` is active, without recording ARM64 `InlineAsm` entries.
 #[test]
 fn inline_asm_x86_64_typecheck_expansion() {
@@ -1456,12 +1457,19 @@ fn inline_asm_x86_64_typecheck_expansion() {
 #[rustc_builtin_macro]
 macro_rules! asm { () => {} }
 
-fn x86_ops(leaf: u32) -> (u32, u32, u32) {
+fn x86_ops(leaf: u32, xcr: u32, nr: usize, fd: usize, buf: *const u8, len: usize) -> (u32, u32, u32, u64, isize, usize) {
     let mut eax = leaf;
     let mut ecx: u32;
     let mut edx: u32;
+    let mut xlo: u32;
+    let mut xhi: u32;
+    let mut tlo: u32;
+    let mut thi: u32;
+    let mut ret: isize;
+    let mut copied: usize;
     unsafe {
         asm!("pause", options(nomem, nostack, preserves_flags));
+        asm!("nop; lfence; mfence; sfence", options(nostack));
         asm!(
             "cpuid",
             inout("eax") eax,
@@ -1469,8 +1477,33 @@ fn x86_ops(leaf: u32) -> (u32, u32, u32) {
             lateout("edx") edx,
             options(nomem, nostack, preserves_flags),
         );
+        asm!(
+            "xgetbv",
+            in("ecx") xcr,
+            out("eax") xlo,
+            out("edx") xhi,
+            options(nomem, nostack, preserves_flags),
+        );
+        asm!(
+            "rdtsc",
+            out("eax") tlo,
+            out("edx") thi,
+            options(nomem, nostack, preserves_flags),
+        );
+        asm!(
+            "syscall",
+            in("rax") nr,
+            in("rdi") fd,
+            in("rsi") buf,
+            in("rdx") len,
+            lateout("rax") ret,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+        asm!("/* {0} */", inout(reg) len => copied, options(nomem, nostack, preserves_flags));
     }
-    (eax, ecx, edx)
+    (eax, ecx, edx, ((xhi as u64) << 32) | (xlo as u64) | (tlo as u64) | (thi as u64), ret, copied)
 }
 
 fn x86_trap() -> ! {
@@ -1483,9 +1516,86 @@ fn x86_trap() -> ! {
     ex.run(&mut syn, 16).unwrap();
     let leaves = fn_body_leaves(&ex);
     let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
-    assert_eq!(bs.invocations, 3, "diags: {:?}", ex.diags);
+    assert_eq!(bs.invocations, 8, "diags: {:?}", ex.diags);
     assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
     assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
-    assert!(ex.inline_asms.is_empty(), "x86_64 typecheck expansion should not record ARM64 entries");
+    assert!(ex.inline_asms.is_empty(), "x86_64 expansion must not record ARM64 entries");
+    let exp_text = |e: &concorde_expand::driver::Exp| {
+        if e.root == concorde_expand::arena::NONE {
+            String::new()
+        } else {
+            let r = e.root as usize;
+            concorde_expand::print::tokens_to_string(
+                &ex.toks,
+                &ex.src,
+                &ex.syms,
+                ex.arena.tok_lo[r] as usize,
+                ex.arena.tok_hi[r] as usize,
+            )
+        }
+    };
+    let texts: Vec<String> = ex.expansions.iter().map(exp_text).collect();
+    assert!(texts.iter().any(|t| t.contains("loop")), "noreturn ud2 must emit `loop {{}}`: {texts:?}");
+    assert!(texts.iter().all(|t| !t.contains("__concorde_asm_id")), "x86_64 must not emit ARM64 marker: {texts:?}");
+}
+
+/// Verifies `ExpandOptions::target_x86_64` enables x86_64 `asm!` expansion without crate cfg, and pure optimization /
+/// fence barriers (`""`, `"/* {0} */"`, `"# {}"`, `nop`, `pause`, `rep nop`, `lfence`/`mfence`/`sfence`, `concat!`)
+/// NEVER clobber single-variable `inout(reg) p` operands with `MaybeUninit::uninit()`.
+#[test]
+fn inline_asm_x86_64_barriers_preserve_inout_and_respect_target_opt() {
+    let code = r##"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+#[rustc_builtin_macro]
+macro_rules! concat { () => {} }
+
+fn barriers(mut p: usize, ptr: *const u8) -> usize {
+    unsafe {
+        asm!("", inout(reg) p, options(preserves_flags, nostack));
+        asm!("/* {0} */", inout(reg) p, options(preserves_flags, nostack));
+        asm!("/* {0} */", inlateout(reg) p, options(pure, nomem, preserves_flags, nostack));
+        asm!("# {}", in(reg) ptr, options(readonly, preserves_flags, nostack));
+        asm!("nop", options(nomem, nostack, preserves_flags));
+        asm!("pause", options(nomem, nostack, preserves_flags));
+        asm!("rep nop; lfence; mfence; sfence", options(nostack));
+        asm!(concat!("nop\n", "pause"), inout(reg) p, options(nomem, nostack, preserves_flags));
+    }
+    p
+}
+"##;
+    let (mut ex, mut syn) = single_crate("x86_barriers", 2024, code);
+    ex.opts.target_x86_64 = true;
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    let leaves = fn_body_leaves(&ex);
+    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert_eq!(bs.invocations, 8, "diags: {:?}", ex.diags);
+    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+    assert!(ex.inline_asms.is_empty(), "x86_64 barriers must not record ARM64 entries");
+    let mut non_empty = 0usize;
+    for e in &ex.expansions {
+        let text = if e.root == concorde_expand::arena::NONE {
+            String::new()
+        } else {
+            let r = e.root as usize;
+            concorde_expand::print::tokens_to_string(
+                &ex.toks,
+                &ex.src,
+                &ex.syms,
+                ex.arena.tok_lo[r] as usize,
+                ex.arena.tok_hi[r] as usize,
+            )
+        };
+        assert!(!text.contains("MaybeUninit"), "pure x86_64 barrier must NOT clobber inout variable: {text}");
+        assert!(!text.contains("__concorde_asm_id"), "x86_64 barrier must not emit ARM64 marker: {text}");
+        if !text.trim().is_empty() {
+            non_empty += 1;
+            assert!(text.contains("let"), "input-bearing x86_64 barrier should evaluate inputs: {text}");
+        }
+    }
+    assert_eq!(non_empty, 5, "5 input-bearing barriers emit `let _ = (&(...),);`, 3 zero-operand barriers emit 0 tokens");
 }

@@ -192,8 +192,12 @@ impl Fx<'_, '_, '_> {
                 Ok(V::Zst)
             }
             "breakpoint" => {
-                // AArch64 `brk #0xf000` (same debug trap LLVM emits for `llvm.debugtrap` on Apple Silicon).
-                self.b.insn(0xD43E_0000);
+                if self.cx.target.arch == concorde_load::Arch::X86_64 {
+                    self.b.trap();
+                } else {
+                    // AArch64 `brk #0xf000` (same debug trap LLVM emits for `llvm.debugtrap` on Apple Silicon).
+                    self.b.insn(0xD43E_0000);
+                }
                 Ok(V::Zst)
             }
             "assume" | "cold_path" => Ok(V::Zst),
@@ -391,7 +395,8 @@ impl Fx<'_, '_, '_> {
                 }
             }
             "va_arg" => {
-                let lp = Pl::ptr(sc(self, 0)?);
+                let raw_lp = Pl::ptr(sc(self, 0)?);
+                let lp = if self.cx.target.arch == concorde_load::Arch::X86_64 { raw_lp.at(8) } else { raw_lp };
                 let cur = self.ld(lp, TY_PTR);
                 let tl = self.tl(ret)?;
                 let step = if tl.size > 8 { 16 } else { 8 };

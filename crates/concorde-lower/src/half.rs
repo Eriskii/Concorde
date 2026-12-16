@@ -61,6 +61,22 @@ impl Fx<'_, '_, '_> {
 
     /// The `f16` in slot `s` as an `F32` or `F64` (exact).
     pub fn half_to(&mut self, s: Slot, fty: u8) -> Slot {
+        if self.cx.target.arch == concorde_load::Arch::X86_64 {
+            let path = if fty == TY_F32 {
+                "compiler_builtins::float::extend::__extendhfsf2"
+            } else {
+                "compiler_builtins::float::extend::__extendhfdf2"
+            };
+            if let Some(def) = self.cx.f.def(path) {
+                let fid = self.cx.func_id(self.b.m, crate::inst::Key::item(def, vec![]));
+                let w = self.tmp(TY_I64);
+                self.b.op(OP_ZEXT, TY_I64, TY_I16 as u16, w, s, 0);
+                let r = crate::abi::emit_call_for(&mut self.b, true, fid, &[(TY_I64, w)], Some(TY_I64)).unwrap();
+                let d = self.tmp(fty);
+                self.b.copy(fty, d, r);
+                return d;
+            }
+        }
         self.b.op(OP_ARG, TY_I16, 0, 0, s, 0);
         self.b.insn(FMOV_S0_W0);
         self.b.insn(if fty == TY_F32 { FCVT_S0_H0 } else { FCVT_D0_H0 });
@@ -71,6 +87,26 @@ impl Fx<'_, '_, '_> {
 
     /// The `F32` or `F64` in slot `s` rounded to an `f16`.
     pub fn half_from(&mut self, s: Slot, fty: u8) -> Slot {
+        if self.cx.target.arch == concorde_load::Arch::X86_64 {
+            let path = if fty == TY_F32 {
+                "compiler_builtins::float::trunc::__truncsfhf2"
+            } else {
+                "compiler_builtins::float::trunc::__truncdfhf2"
+            };
+            if let Some(def) = self.cx.f.def(path) {
+                let fid = self.cx.func_id(self.b.m, crate::inst::Key::item(def, vec![]));
+                let w = self.tmp(TY_I64);
+                if fty == TY_F32 {
+                    let z = self.konst(TY_I64, 0);
+                    self.b.copy(TY_I64, w, z);
+                }
+                self.b.copy(fty, w, s);
+                let r = crate::abi::emit_call_for(&mut self.b, true, fid, &[(TY_I64, w)], Some(TY_I64)).unwrap();
+                let d = self.tmp(TY_I16);
+                self.b.op(OP_TRUNC, TY_I16, TY_I64 as u16, d, r, 0);
+                return d;
+            }
+        }
         self.b.op(OP_ARGF, fty, 0, 0, s, 0);
         self.b.insn(if fty == TY_F32 { FCVT_H0_S0 } else { FCVT_H0_D0 });
         self.b.insn(FMOV_W0_S0);

@@ -75,3 +75,75 @@ fn gpu_co_lex_matches_cpu_exact() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn gpu_co_lex_matches_cpu_exact_on_x86_linux_std() {
+    if !concorde_cpu::Capabilities::global().has_gpu() {
+        return;
+    }
+    let _ctx = concorde_gpu::MetalContext::empty().unwrap();
+    assert!(warm_gpu_lexer(), "GPU co-lexer should warm up when Metal is ready");
+
+    for &threads in &[1usize, 8] {
+        let lo = Loader::new(threads).unwrap();
+        for &target in concorde_load::TargetSpec::ALL {
+            let mut opts = LoadOptions::new(library_dir());
+            opts.target = target;
+
+            unsafe { std::env::remove_var("CONCORDE_LOAD_LEX") };
+            let before = gpu_lex_files_count();
+            let gpu = lo.load(opts.clone()).unwrap();
+            let after = gpu_lex_files_count();
+            assert!(
+                after > before,
+                "expected >=64 KiB std files to lex on GPU (threads={threads} target={} before={before}, after={after})",
+                target.triple
+            );
+
+            unsafe { std::env::set_var("CONCORDE_LOAD_LEX", "cpu") };
+            let cpu = lo.load(opts).unwrap();
+            unsafe { std::env::remove_var("CONCORDE_LOAD_LEX") };
+
+            assert_eq!(gpu.n_tokens, cpu.n_tokens, "n_tokens (threads={threads} {})", target.triple);
+            assert_eq!(gpu.n_nodes, cpu.n_nodes, "n_nodes (threads={threads} {})", target.triple);
+            if gpu.kind() != cpu.kind() {
+                let i = gpu.kind().iter().zip(cpu.kind()).position(|(a, b)| a != b).unwrap();
+                panic!("kind differs at tok {i} ({}): gpu={} cpu={}", target.triple, gpu.kind()[i], cpu.kind()[i]);
+            }
+            if gpu.flags() != cpu.flags() {
+                let i = gpu.flags().iter().zip(cpu.flags()).position(|(a, b)| a != b).unwrap();
+                panic!("flags differs at tok {i} ({}): gpu={} cpu={}", target.triple, gpu.flags()[i], cpu.flags()[i]);
+            }
+            if gpu.aux() != cpu.aux() {
+                let i = gpu.aux().iter().zip(cpu.aux()).position(|(a, b)| a != b).unwrap();
+                let lo = gpu.lo()[i] as usize;
+                let hi = gpu.hi()[i] as usize;
+                let text = String::from_utf8_lossy(&gpu.src()[lo..hi]);
+                panic!(
+                    "aux differs at tok {i} ({}, kind={} flags={} text={text:?}): gpu={} ({:?}) cpu={} ({:?})",
+                    target.triple,
+                    gpu.kind()[i],
+                    gpu.flags()[i],
+                    gpu.aux()[i],
+                    String::from_utf8_lossy(gpu.symbol_text(gpu.aux()[i])),
+                    cpu.aux()[i],
+                    String::from_utf8_lossy(cpu.symbol_text(cpu.aux()[i])),
+                );
+            }
+            assert_eq!(gpu.sym_lo(), cpu.sym_lo(), "sym_lo (threads={threads} {})", target.triple);
+            assert_eq!(gpu.sym_hi(), cpu.sym_hi(), "sym_hi (threads={threads} {})", target.triple);
+            assert_eq!(gpu.lo(), cpu.lo(), "lo (threads={threads} {})", target.triple);
+            assert_eq!(gpu.hi(), cpu.hi(), "hi (threads={threads} {})", target.triple);
+            assert_eq!(gpu.strip(), cpu.strip(), "strip (threads={threads} {})", target.triple);
+            assert_eq!(gpu.head(), cpu.head(), "head (threads={threads} {})", target.triple);
+            assert_eq!(gpu.parent(), cpu.parent(), "parent (threads={threads} {})", target.triple);
+            assert_eq!(gpu.size(), cpu.size(), "size (threads={threads} {})", target.triple);
+            assert_eq!(gpu.tok_lo(), cpu.tok_lo(), "tok_lo (threads={threads} {})", target.triple);
+            assert_eq!(gpu.tok_hi(), cpu.tok_hi(), "tok_hi (threads={threads} {})", target.triple);
+            assert_eq!(gpu.payload(), cpu.payload(), "payload (threads={threads} {})", target.triple);
+            assert_eq!(gpu.file_tok, cpu.file_tok, "file_tok (threads={threads} {})", target.triple);
+            assert_eq!(gpu.file_node, cpu.file_node, "file_node (threads={threads} {})", target.triple);
+            assert_eq!(gpu.branches, cpu.branches, "branches (threads={threads} {})", target.triple);
+        }
+    }
+}

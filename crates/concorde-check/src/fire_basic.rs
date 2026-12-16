@@ -149,25 +149,54 @@ impl Chk<'_> {
         if srcs.iter().all(|&s| self.resolve(s) == first_r) {
             return None;
         }
+        // Least upper bound of fn-pointer safety across arms: if any arm is `unsafe fn` (e.g. an x86_64
+        // `#[target_feature(enable = "avx2")] unsafe fn` paired with a safe fallback `fn`), the LUB is `unsafe fn`.
+        let any_unsafe = srcs.iter().any(|&s| match self.kind(s) {
+            tk::FN_PTR => self.s.tcx.list(self.ent(s)[1])[0] & concorde_ty::consts::fnh::UNSAFE != 0,
+            tk::FN_DEF => {
+                let d = self.ent(s)[1];
+                let sig = self.w.ty_of[d as usize];
+                sig != 0
+                    && self.s.tcx.kind(sig) == tk::FN_PTR
+                    && self.s.tcx.list(self.s.tcx.ent(sig)[1])[0] & concorde_ty::consts::fnh::UNSAFE != 0
+            }
+            _ => false,
+        });
+        let ensure_unsafe = |s: &mut Self, fp: u32| -> u32 {
+            if !any_unsafe {
+                return fp;
+            }
+            let mut l = s.s.tcx.list(s.ent(fp)[1]).to_vec();
+            if l[0] & concorde_ty::consts::fnh::UNSAFE != 0 {
+                return fp;
+            }
+            l[0] |= concorde_ty::consts::fnh::UNSAFE;
+            let lid = s.s.tcx.intern_list(&l);
+            s.mk(tk::FN_PTR, lid, 0)
+        };
         if let Some(&fp) = srcs.iter().find(|&&s| self.kind(s) == tk::FN_PTR) {
-            return Some(fp);
+            return Some(ensure_unsafe(self, fp));
         }
         if self.kind(first) == tk::CLOSURE {
-            // The closure's signature, `[0, inputs.., output]` as a safe Rust fn pointer.
+            // The closure's signature, `[0, inputs.., output]` as a Rust fn pointer (promoted to `unsafe` if any arm
+            // is `unsafe fn`).
             let a = self.list(self.ent(first)[2]);
-            return Some(a[a.len() - 2]);
+            return Some(ensure_unsafe(self, a[a.len() - 2]));
         }
         let e = self.ent(first);
         let args = self.list(e[2]);
         let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
         let (ins, out) = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) }?;
-        // The header word (safety, ABI) is the def's own: a constructor's is a safe Rust fn's.
+        // The header word (safety, ABI) is the def's own (or `unsafe` if any arm is `unsafe`): a constructor's is safe.
         let sig = self.w.ty_of[e[1] as usize];
-        let head = if !ctor && sig != 0 && self.s.tcx.kind(sig) == tk::FN_PTR {
+        let mut head = if !ctor && sig != 0 && self.s.tcx.kind(sig) == tk::FN_PTR {
             self.s.tcx.list(self.s.tcx.ent(sig)[1])[0]
         } else {
             0
         };
+        if any_unsafe {
+            head |= concorde_ty::consts::fnh::UNSAFE;
+        }
         let lid = if ins.len() <= 8 {
             let mut l = [0u32; 10];
             l[0] = head;
@@ -1946,5 +1975,47 @@ mod tests {
         assert_eq!(chk.stats.solver_calls, calls_before);
         chk.inf.drain(&mut chk.s.tcx);
         assert_eq!(chk.resolve(v_out), u32_ty);
+    }
+
+    /// Regression for SIMD runtime dispatch (`if cond { scalar_fn } else { avx2_unsafe_fn }`):
+    /// `arm_lub` must promote the merged fn pointer to `unsafe fn` when a safe fn item precedes an `unsafe fn` item.
+    #[test]
+    fn arm_lub_joins_safe_and_unsafe_fn_items() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let safe_fp = fn_sig(&mut tcx, &[u32_ty], u32_ty);
+        let unsafe_list = tcx.intern_list(&[concorde_ty::consts::fnh::UNSAFE, u32_ty, u32_ty]);
+        let unsafe_fp = tcx.mk(tk::FN_PTR, unsafe_list, 0);
+        let empty = tcx.intern_list(&[]);
+        let safe_def = tcx.mk(tk::FN_DEF, 1, empty);
+        let unsafe_def = tcx.mk(tk::FN_DEF, 2, empty);
+        let test_sig = fn_sig(&mut tcx, &[], unsafe_fp);
+        tcx.freeze();
+
+        let mut w = empty_world(4);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::FN, 0, 1);
+        w.defs[2] = def(dk::FN, 0, 2);
+        w.defs[3] = def(dk::FN, 0, 3);
+        w.ty_of[1] = safe_fp;
+        w.ty_of[2] = unsafe_fp;
+        w.ty_of[3] = test_sig;
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+
+        let mut b = Body { def: 3, ..Default::default() };
+        let fn_n = push(&mut b, k::FN, 0, 3, NONE);
+        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
+        close(&mut b, params_n);
+        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
+        close(&mut b, blk);
+        close(&mut b, fn_n);
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        let target = chk.fresh();
+        let i0 = chk.pend.len();
+        chk.push(crate::cx::pk::COERCE, 0, 0, safe_def, target, crate::cx::cm::ARM);
+        chk.push(crate::cx::pk::COERCE, 0, 1, unsafe_def, target, crate::cx::cm::ARM);
+        assert_eq!(chk.arm_lub(i0), Some(unsafe_fp));
     }
 }

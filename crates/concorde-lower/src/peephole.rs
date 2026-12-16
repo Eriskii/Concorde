@@ -1077,6 +1077,7 @@ fn pin_callee_saved_slots(
     max_off: usize,
     unlimited: bool,
     after_b_finish: bool,
+    is_x86: bool,
 ) {
     if !after_b_finish || (!unlimited && new_len > 1024) || new_len < 4 {
         return;
@@ -1214,7 +1215,10 @@ fn pin_callee_saved_slots(
         return;
     }
     sc.pin_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let n_pin = sc.pin_cands.len().min(PIN_TAGS.len());
+    // x86_64 has 5 callee-saved cache registers (`PIN_TAGS[..5] = [4, 5, 6, 7, 9]` -> `rbx, r12..r15`);
+    // AArch64 has 8 (`x19..x26`).
+    let max_pin = if is_x86 { 5 } else { PIN_TAGS.len() };
+    let n_pin = sc.pin_cands.len().min(max_pin);
     let mut pinned = [(u32::MAX, 0u8, false); 8];
     for i in 0..n_pin {
         let (_, slot, kind, reg_only) = sc.pin_cands[i];
@@ -1267,7 +1271,14 @@ fn pin_callee_saved_slots(
 /// Promotes a 100% register-only leaf function (`0` stack writes, `0` stack reads, no calls/stack-ops, using only
 /// caller-saved `x12..x15` `k in SCRATCH_TAGS` + `OP_PARAM 0..=7`) to frameless execution: `OP_PROLOGUE(sub=4)` (`0`
 /// words) and `OP_RET`/`OP_RETI(sub=1)` (`1`-word `ret` / `2`-word `ldv+ret`).
-fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_off: usize, after_b_finish: bool) {
+fn promote_frameless_leaf(
+    ops: &mut [Op],
+    is_head: &[bool],
+    new_len: usize,
+    max_off: usize,
+    after_b_finish: bool,
+    is_x86: bool,
+) {
     if new_len < 2 || ops[0].code != OP_PROLOGUE || (ops[0].flags & 7) != 0 {
         return;
     }
@@ -1275,6 +1286,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
     if !after_b_finish && (max_off >= 8192 || new_len > 64) {
         return;
     }
+    let max_param = if is_x86 { 5 } else { 7 };
     for i in 1..new_len {
         let op = &ops[i];
         if !matches!(op.ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR) {
@@ -1289,7 +1301,7 @@ fn promote_frameless_leaf(ops: &mut [Op], is_head: &[bool], new_len: usize, max_
             OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S => {
                 matches!(op.flags & 7, 2 | 3) && matches!(op.ty, TY_I32 | TY_I64)
             }
-            OP_PARAM => (op.flags & 7) <= 7,
+            OP_PARAM => (op.flags & 7) <= max_param,
             _ => false,
         };
         if !allowed {
@@ -1603,6 +1615,7 @@ pub fn optimize_and_prune_reachable(
     do_prune_lsda: bool,
     do_peephole: bool,
     unlimited: bool,
+    is_x86: bool,
 ) {
     let n_ops = m.n_ops;
     let n_blocks = m.n_blocks;
@@ -1677,7 +1690,7 @@ pub fn optimize_and_prune_reachable(
                 sc.fn_block_ops.push(bfo.get(bid as usize).copied().unwrap_or(u32::MAX));
             }
             let mut fn_block_ops = std::mem::take(&mut sc.fn_block_ops);
-            let new_len = optimize_ops(sc, fops, &mut fn_block_ops, s, unlimited, true);
+            let new_len = optimize_ops(sc, fops, &mut fn_block_ops, s, unlimited, true, is_x86);
             if new_len < fops.len() {
                 fops[new_len..].fill(NOP);
             }
@@ -1752,6 +1765,7 @@ pub(crate) fn optimize_ops(
     fn_start: usize,
     unlimited: bool,
     after_b_finish: bool,
+    is_x86: bool,
 ) -> usize {
     let len = ops.len();
     if len <= 2 || (!unlimited && len > NORMAL_MAX_OPS) {
@@ -2195,8 +2209,8 @@ pub(crate) fn optimize_ops(
         return new_len;
     }
 
-    // --- Pass D2: Whole-function callee-saved `x19..x26` (`k in PIN_TAGS`) pinning ---
-    pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish);
+    // --- Pass D2: Whole-function callee-saved (`x19..x26` on ARM64, `rbx, r12..r15` on x86_64) pinning ---
+    pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86);
 
     // --- Pass E: Adjacent single-use `FLAG_DEAD_D` (`0x8000` with `fd_lo == 0`) stamping ---
     for i in 1..new_len - 1 {
@@ -2232,6 +2246,20 @@ pub(crate) fn optimize_ops(
     if !unlimited && new_len > 1024 {
         return new_len;
     }
+    // On x86_64, scratch tags `1` (`r8`) and `2` (`r9`) overlap SysV incoming `OP_PARAM 4/5` and outgoing
+    // `OP_ARG`/`OP_ARGS 4/5`; protect `r8`/`r9` until `OP_PARAM 4/5` have been read and flush before `OP_ARG 4/5`.
+    let (mut last_p4, mut last_p5) = (0usize, 0usize);
+    if is_x86 {
+        for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
+            if op.code == OP_PARAM {
+                match op.flags & 7 {
+                    4 => last_p4 = idx,
+                    5 => last_p5 = idx,
+                    _ => {}
+                }
+            }
+        }
+    }
     let (mut reg_slot, mut reg_kind, mut reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
     let (mut cur_bb_end, mut skip_bb) = (1usize, false);
     for i in 1..new_len {
@@ -2240,7 +2268,10 @@ pub(crate) fn optimize_ops(
             let mut e = i;
             while e < new_len && !(e > i && sc.is_head[e]) {
                 let c = ops[e].code;
-                if c == OP_TLSADDR || c == OP_INSN {
+                if c == OP_TLSADDR
+                    || c == OP_INSN
+                    || (is_x86 && matches!(c, OP_ARG | OP_ARGS) && (ops[e].flags & 7) >= 4)
+                {
                     break;
                 }
                 e += 1;
@@ -2254,7 +2285,10 @@ pub(crate) fn optimize_ops(
         if skip_bb {
             continue;
         }
-        if ops[i].code == OP_TLSADDR || ops[i].code == OP_INSN {
+        if ops[i].code == OP_TLSADDR
+            || ops[i].code == OP_INSN
+            || (is_x86 && matches!(ops[i].code, OP_ARG | OP_ARGS) && (ops[i].flags & 7) >= 4)
+        {
             (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
             continue;
         }
@@ -2347,11 +2381,12 @@ pub(crate) fn optimize_ops(
             continue;
         }
         // Pick a free register, else an unpinned dead register, else the unpinned register with the furthest next use.
-        let mut chosen = (0..4).find(|&k| reg_slot[k] == u32::MAX);
+        let allow_k = |k: usize| !is_x86 || ((k != 0 || i >= last_p4) && (k != 1 || i >= last_p5));
+        let mut chosen = (0..4).find(|&k| allow_k(k) && reg_slot[k] == u32::MAX);
         if chosen.is_none() {
             let (mut best_k, mut best_next) = (None, 0usize);
             for k in 0..4 {
-                if i < reg_pinned_until[k] {
+                if !allow_k(k) || i < reg_pinned_until[k] {
                     continue;
                 }
                 let s = reg_slot[k];
@@ -2387,7 +2422,7 @@ pub(crate) fn optimize_ops(
     }
 
     // --- Pass G: Frameless register-only leaf promotion (`OP_PROLOGUE sub=4` + `OP_RET`/`OP_RETI sub=1`) ---
-    promote_frameless_leaf(ops, &sc.is_head, new_len, max_off, after_b_finish);
+    promote_frameless_leaf(ops, &sc.is_head, new_len, max_off, after_b_finish, is_x86);
 
     new_len
 }
@@ -2408,9 +2443,9 @@ mod tests {
     fn ca(flags: u16) -> u16 { unpack_ca(flags) as u16 }
     fn cb(flags: u16) -> u16 { unpack_cb(flags) as u16 }
     fn fd(flags: u16) -> u16 { unpack_fd(flags) as u16 }
-    fn opt(sc: &mut Scratch, ops: &mut [Op]) -> usize { optimize_ops(sc, ops, &mut [], 0, false, true) }
+    fn opt(sc: &mut Scratch, ops: &mut [Op]) -> usize { optimize_ops(sc, ops, &mut [], 0, false, true, false) }
     fn opt_b(sc: &mut Scratch, ops: &mut [Op], blocks: &mut [u32], fn_start: usize) -> usize {
-        optimize_ops(sc, ops, blocks, fn_start, false, true)
+        optimize_ops(sc, ops, blocks, fn_start, false, true, false)
     }
 
     #[test]
@@ -2855,5 +2890,38 @@ mod tests {
         let mut ops2 = vec![pro(128), prm(0, TY_I8, 16), prm(0, TY_I8, 24), op(OP_AND, TY_I8, 32, 16, 24), op(OP_LSHRI, TY_I8, 40, 32, 3), reti(TY_I8, 40)];
         assert_eq!(opt(&mut sc, &mut ops2), 6);
         assert!(ops2[3].flags & FLAG_REG_ONLY_D != 0 && ops2[4].flags & FLAG_REG_ONLY_D != 0 && ops2[0].a == 0);
+    }
+
+    #[test]
+    fn x86_64_peephole_caps_callee_pins_at_5_and_protects_r8_r9_params_and_args() {
+        let mut sc = Scratch::default();
+        // 6 hot call-crossing slots: on x86_64 at most 5 get pinned (`PIN_TAGS[..5] = [4, 5, 6, 7, 9]`, never 10..=12).
+        let mut ops = vec![
+            pro(256),
+            prm(0, TY_I64, 16), prm(1, TY_I64, 24), prm(2, TY_I64, 32),
+            prm(3, TY_I64, 40), prm(4, TY_I64, 48), prm(5, TY_I64, 56),
+            call(1),
+            op(OP_ADD, TY_I64, 64, 16, 24), op(OP_ADD, TY_I64, 72, 32, 40), op(OP_ADD, TY_I64, 80, 48, 56),
+            call(2),
+            op(OP_ADD, TY_I64, 88, 16, 24), op(OP_ADD, TY_I64, 96, 32, 40), op(OP_ADD, TY_I64, 104, 48, 56),
+            op(OP_ADD, TY_I64, 112, 64, 72), op(OP_ADD, TY_I64, 120, 80, 88), op(OP_ADD, TY_I64, 128, 96, 104),
+            op(OP_ADD, TY_I64, 136, 112, 120), op(OP_ADD, TY_I64, 144, 136, 128),
+            reti(TY_I64, 144),
+        ];
+        let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, true);
+        let mut pin_tags = std::collections::BTreeSet::new();
+        for o in &ops[1..n] {
+            for t in [ca(o.flags), cb(o.flags), fd(o.flags)] {
+                if matches!(t, 4..=7 | 9..=12) {
+                    assert!(matches!(t, 4 | 5 | 6 | 7 | 9), "x86_64 must never use callee tag {t}");
+                    pin_tags.insert(t);
+                }
+            }
+        }
+        assert!(pin_tags.len() <= 5);
+        // Incoming `OP_PARAM 0..=3` before `OP_PARAM 4/5` must never cache into scratch tag `1` (`r8`) or `2` (`r9`).
+        for i in 1..=4 {
+            assert!(!matches!(fd(ops[i].flags), 1 | 2), "op {i} clobbered incoming r8/r9 before OP_PARAM 4/5");
+        }
     }
 }

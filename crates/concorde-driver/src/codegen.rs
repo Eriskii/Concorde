@@ -190,10 +190,35 @@ pub fn missing_of(names: &[String]) -> Vec<bool> {
     out.into_iter().map(std::sync::atomic::AtomicBool::into_inner).collect()
 }
 
+/// Imports `x86_64-macos` `libSystem.B.tbd` does not define (uses `KNOWN_LIBSYSTEM` fast path + cached universal macOS
+/// SDK `.tbd` exports; skips host ARM64 `dlopen`/`dlsym`).
+pub fn missing_of_x86_darwin(names: &[String]) -> Vec<bool> {
+    let mut tbd: Option<Option<&concorde_cpu::FxSet<String>>> = None;
+    names
+        .iter()
+        .map(|name| {
+            let sym = name.strip_prefix('_').unwrap_or(name);
+            if is_known_libsystem(sym) {
+                return false;
+            }
+            if name.as_bytes().contains(&0) {
+                return true;
+            }
+            let set = *tbd.get_or_insert_with(|| crate::native::libsystem_tbd_exports(concorde_load::Arch::X86_64));
+            match set {
+                Some(s) => !s.contains(name),
+                None => false,
+            }
+        })
+        .collect()
+}
+
 /// Binds the imports libSystem lacks to the native library `libs` that exports them (`ModuleBuf::import_lib`), stubs
 /// every function that calls one none of them has, and binds those to `abort`.
+#[allow(clippy::too_many_arguments)]
 pub fn check_imports(
     m: &mut ModuleBuf,
+    target: concorde_load::TargetSpec,
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
@@ -206,7 +231,10 @@ pub fn check_imports(
     // not changed since; else everything is looked up and scanned here.
     let (miss, calls) = match asked.and_then(|(h, calls, upto)| Some((h.join().ok()?, calls, upto))) {
         Some((v, calls, upto)) if v.len() == m.imports.len() && upto <= m.n_ops => (v, Some((calls, upto))),
-        _ => (missing_of(&m.imports), None),
+        _ => {
+            let v = if target.is_host() { missing_of(&m.imports) } else { missing_of_x86_darwin(&m.imports) };
+            (v, None)
+        }
     };
     let mut miss = miss;
     if !libs.is_empty() {
@@ -291,20 +319,42 @@ pub fn compile(
     mut undo: Option<&mut Undo>,
     use_gpu: bool,
 ) -> Result<(Vec<Rejected>, bool), String> {
-    if target.arch != concorde_load::Arch::Aarch64 {
-        return Err(format!("code generation for `{}` (x86_64) is not enabled yet (Wave 41)", target.triple));
+    let strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0");
+    enum Mode {
+        Arm64MachO,
+        Arm64Elf(concorde_codegen::elf::ElfConfig),
+        X86MachO,
+        X86Elf(concorde_codegen::elf::ElfConfig),
     }
-    let elf_cfg = if target.is_elf() {
-        let mut c = match (target.os, target.env) {
-            (concorde_load::Os::Linux, concorde_load::Env::Gnu) => concorde_codegen::elf::ElfConfig::AARCH64_LINUX_GNU,
-            (concorde_load::Os::Linux, concorde_load::Env::Musl) => concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL,
-            (concorde_load::Os::None, _) => concorde_codegen::elf::ElfConfig::AARCH64_NONE,
-            _ => return Err(format!("unsupported ELF target `{}`", target.triple)),
-        };
-        c.strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0");
-        Some(c)
-    } else {
-        None
+    let mode = match (target.arch, target.os, target.env) {
+        (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs, _) => Mode::Arm64MachO,
+        (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Gnu) => {
+            let mut c = concorde_codegen::elf::ElfConfig::AARCH64_LINUX_GNU;
+            c.strip_syms = strip_syms;
+            Mode::Arm64Elf(c)
+        }
+        (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
+            let mut c = concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL;
+            c.strip_syms = strip_syms;
+            Mode::Arm64Elf(c)
+        }
+        (concorde_load::Arch::Aarch64, concorde_load::Os::None, _) => {
+            let mut c = concorde_codegen::elf::ElfConfig::AARCH64_NONE;
+            c.strip_syms = strip_syms;
+            Mode::Arm64Elf(c)
+        }
+        (concorde_load::Arch::X86_64, concorde_load::Os::MacOs, _) => Mode::X86MachO,
+        (concorde_load::Arch::X86_64, concorde_load::Os::Linux, concorde_load::Env::Gnu) => {
+            let mut c = concorde_codegen::elf::ElfConfig::X86_64_LINUX_GNU;
+            c.strip_syms = strip_syms;
+            Mode::X86Elf(c)
+        }
+        (concorde_load::Arch::X86_64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
+            let mut c = concorde_codegen::elf::ElfConfig::X86_64_LINUX_MUSL;
+            c.strip_syms = strip_syms;
+            Mode::X86Elf(c)
+        }
+        _ => return Err(format!("unsupported codegen target `{}`", target.triple)),
     };
     // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
     // and unlinked on a thread of its own, joined before the end (`join_unlinks`).
@@ -316,7 +366,7 @@ pub fn compile(
     // On the GPU first (`use_gpu`, Mach-O host target): dead-stripped single command buffer, worst case checked under
     // the budget before commit. If a live op needs stubbing or the module exceeds the budget, falls through seamlessly
     // to the CPU twin.
-    if use_gpu && elf_cfg.is_none() {
+    if use_gpu && matches!(mode, Mode::Arm64MachO) {
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
         let r = concorde_codegen::compile::Backend::new(gpu, None)
@@ -331,22 +381,25 @@ pub fn compile(
     // The functions nothing in the executable refers to are left out of it, as `ld -dead_strip` (every function is
     // still generated and checked).
     let be = CpuBackend::new().dead_strip(true);
+    let used_gpu = use_gpu && matches!(mode, Mode::X86MachO | Mode::X86Elf(_));
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
     // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
     for _ in 0..MAX_RUNS {
         let _ = std::fs::remove_file(out);
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run");
-        let r = match elf_cfg {
-            Some(c) => concorde_codegen::elf::compile_collect(m, c, out),
-            None => be.compile_collect(m, out),
+        let r = match mode {
+            Mode::Arm64MachO => be.compile_collect(m, out),
+            Mode::Arm64Elf(c) => concorde_codegen::elf::compile_collect(m, c, out),
+            Mode::X86MachO => concorde_codegen::x86::compile_macho_collect(m, out, true, strip_syms, use_gpu.then_some(gpu)),
+            Mode::X86Elf(c) => concorde_codegen::x86::compile_elf_collect(m, c, out, use_gpu.then_some(gpu)),
         };
         drop(span);
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         // Ops it could not emit in functions the executable leaves out do not need another run: their functions are
         // stubbed below like the others, which changes nothing in the executable already written.
         let (bad, written) = match r {
-            Ok(tm) if tm.dead_rejects.is_empty() => return Ok((rejected, false)),
+            Ok(tm) if tm.dead_rejects.is_empty() => return Ok((rejected, used_gpu)),
             Ok(tm) => (tm.dead_rejects, true),
             Err(CompileError::Other(e)) => return Err(e),
             Err(CompileError::Ops(v)) => (v, false),
@@ -371,7 +424,7 @@ pub fn compile(
             rejected.push(Rejected { func: f, reason: format!("codegen: {why} ({at})") });
         }
         if written {
-            return Ok((rejected, false));
+            return Ok((rejected, used_gpu));
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))
@@ -427,5 +480,14 @@ mod tests {
         assert!(res[..KNOWN_LIBSYSTEM.len()].iter().all(|&m| !m));
         assert!(res[KNOWN_LIBSYSTEM.len()]);
         assert!(res[KNOWN_LIBSYSTEM.len() + 1]);
+        // `x86_64-apple-darwin` uses `KNOWN_LIBSYSTEM` + universal SDK `libSystem.B.tbd` (no host ARM64 `dlsym`).
+        let x86_res = missing_of_x86_darwin(&[
+            "_malloc".to_string(),
+            "__Unwind_Resume".to_string(),
+            "_stat$INODE64".to_string(),
+            "__concorde_nonexistent_sym_xyz".to_string(),
+            "bad\0sym".to_string(),
+        ]);
+        assert_eq!(x86_res, vec![false, false, false, true, true]);
     }
 }

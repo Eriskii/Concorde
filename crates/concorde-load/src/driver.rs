@@ -188,8 +188,10 @@ impl Loader {
         let mut cap = opts.capacity;
         // Scale virtual-memory reservations automatically on large multi-crate graphs (e.g. 76-400 crate Bevy
         // workspaces) while preserving caller-specified overrides and keeping default std graphs untouched.
+        // Cap proportionally on <= 8 GiB hosts so virtual reservations stay lean on base Apple Silicon Airs.
         if opts.libs.len() > 32 && cap == Capacity::default() {
-            let scale = (1 + opts.libs.len() / 64).min(8);
+            let max_scale = if concorde_cpu::is_low_memory() { 4 } else { 8 };
+            let scale = (1 + opts.libs.len() / 64).min(max_scale);
             cap.src_bytes *= scale;
             cap.tokens *= scale;
             cap.nodes *= scale;

@@ -234,6 +234,9 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let Some(link) = self.cx.link_name(def) else { return Ok(None) };
+        if self.cx.target.arch == concorde_load::Arch::X86_64 || link.starts_with("llvm.x86.") {
+            return self.x86_arch_call(&link, argn, _ret);
+        }
         if matches!(link.as_str(), "llvm.aarch64.isb" | "llvm.aarch64.dmb" | "llvm.aarch64.dsb") {
             return Ok(None);
         }
@@ -359,5 +362,586 @@ impl Fx<'_, '_, '_> {
                 self.load_v(p, &rtl)
             }
         }))
+    }
+
+    /// Lowers baseline `core::arch::x86` / `x86_64` `extern "unadjusted"` `llvm.x86.*` intrinsics into pure
+    /// target-agnostic IR ops (zero ARM64 `OP_INSN`/`OP_VLD`/`OP_VST` emitted on `Arch::X86_64`).
+    fn x86_arch_call(&mut self, link: &str, argn: &[u32], ret: u32) -> R<Option<V>> {
+        match link {
+            "llvm.prefetch"
+            | "llvm.prefetch.p0"
+            | "llvm.x86.sse2.pause"
+            | "llvm.x86.sse2.clflush"
+            | "llvm.x86.sse.ldmxcsr"
+            | "llvm.x86.avx.vzeroall"
+            | "llvm.x86.avx.vzeroupper" => {
+                for &n in argn {
+                    let _ = self.expr_t(n)?;
+                }
+                return Ok(Some(V::Zst));
+            }
+            "llvm.x86.sse2.lfence" | "llvm.x86.sse2.mfence" | "llvm.x86.sse.sfence" => {
+                self.b.fence(ORD_ACQREL);
+                return Ok(Some(V::Zst));
+            }
+            "llvm.x86.sse.stmxcsr" => {
+                // Default IEEE-754 SSE MXCSR (all exceptions masked, round-to-nearest).
+                let c = self.konst(TY_I32, 0x1F80);
+                if argn.len() == 1 {
+                    let (v, _) = self.expr_t(argn[0])?;
+                    let p = self.sc(v, TY_PTR)?;
+                    self.b.store(TY_I32, p, c, 0);
+                    return Ok(Some(V::Zst));
+                }
+                return Ok(Some(V::Sc(c, TY_I32)));
+            }
+            "llvm.x86.xgetbv" | "llvm.x86.rdtsc" => {
+                for &n in argn {
+                    let _ = self.expr_t(n)?;
+                }
+                let rtl = self.tl(ret)?;
+                let ty = rtl.sc.unwrap_or(TY_I64);
+                return Ok(Some(V::Sc(self.konst(ty, 0), ty)));
+            }
+            // SSE4.1 / AVX `ptestz`, `ptestc`, `ptestnzc` (`a: 128b|256b, b: 128b|256b -> i32`).
+            "llvm.x86.sse41.ptestz"
+            | "llvm.x86.sse41.ptestc"
+            | "llvm.x86.sse41.ptestnzc"
+            | "llvm.x86.avx.ptestz.256"
+            | "llvm.x86.avx.ptestc.256"
+            | "llvm.x86.avx.ptestnzc.256" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl) = (self.tl(at)?, self.tl(bt)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let words = atl.size / 8;
+                let zero = self.konst(TY_I64, 0);
+                let all1 = self.konst(TY_I64, u64::MAX);
+                let mut zf_or = zero;
+                let mut cf_or = zero;
+                let need_zf = !link.contains("ptestc");
+                let need_cf = link.contains("ptestc") || link.contains("ptestnzc");
+                for i in 0..words {
+                    let x = self.ld(ap.at(i * 8), TY_I64);
+                    let y = self.ld(bp.at(i * 8), TY_I64);
+                    if need_zf {
+                        let t = self.b.bin_new(OP_AND, TY_I64, x, y);
+                        zf_or = self.b.bin_new(OP_OR, TY_I64, zf_or, t);
+                    }
+                    if need_cf {
+                        let nx = self.b.bin_new(OP_XOR, TY_I64, x, all1);
+                        let t = self.b.bin_new(OP_AND, TY_I64, nx, y);
+                        cf_or = self.b.bin_new(OP_OR, TY_I64, cf_or, t);
+                    }
+                }
+                let bit = if link.contains("ptestnzc") {
+                    let nz = self.b.cmp_new(OP_ICMP_NE, TY_I64, zf_or, zero);
+                    let nc = self.b.cmp_new(OP_ICMP_NE, TY_I64, cf_or, zero);
+                    self.b.bin_new(OP_AND, TY_I8, nz, nc)
+                } else if link.contains("ptestc") {
+                    self.b.cmp_new(OP_ICMP_EQ, TY_I64, cf_or, zero)
+                } else {
+                    self.b.cmp_new(OP_ICMP_EQ, TY_I64, zf_or, zero)
+                };
+                return Ok(Some(V::Sc(self.int_conv(bit, TY_I8, TY_I32, false), TY_I32)));
+            }
+            // SSE2 / AVX2 `pmovmskb`: bit `i` of `i32` result is the MSB of byte `i` (`16` or `32` lanes).
+            "llvm.x86.sse2.pmovmskb.128" | "llvm.x86.avx2.pmovmskb" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let atl = self.tl(at)?;
+                let ap = self.v_place(av, &atl);
+                let seven = self.konst(TY_I32, 7);
+                let mut acc = self.konst(TY_I32, 0);
+                for i in 0..atl.size {
+                    let lb = self.ld(ap.at(i), TY_I8);
+                    let b32 = self.int_conv(lb, TY_I8, TY_I32, false);
+                    let msb = self.b.bin_new(OP_LSHR, TY_I32, b32, seven);
+                    let bit = if i == 0 {
+                        msb
+                    } else {
+                        let sh = self.konst(TY_I32, i as u64);
+                        self.b.bin_new(OP_SHL, TY_I32, msb, sh)
+                    };
+                    acc = self.b.bin_new(OP_OR, TY_I32, acc, bit);
+                }
+                return Ok(Some(V::Sc(acc, TY_I32)));
+            }
+            // SSE2 / AVX2 saturating add/sub (`psubus.{b,w}`, `paddus.{b,w}`, `psubs.{b,w}`, `padds.{b,w}`).
+            "llvm.x86.sse2.psubus.b"
+            | "llvm.x86.sse2.psubus.w"
+            | "llvm.x86.avx2.psubus.b"
+            | "llvm.x86.avx2.psubus.w"
+            | "llvm.x86.sse2.paddus.b"
+            | "llvm.x86.sse2.paddus.w"
+            | "llvm.x86.avx2.paddus.b"
+            | "llvm.x86.avx2.paddus.w"
+            | "llvm.x86.sse2.psubs.b"
+            | "llvm.x86.sse2.psubs.w"
+            | "llvm.x86.avx2.psubs.b"
+            | "llvm.x86.avx2.psubs.w"
+            | "llvm.x86.sse2.padds.b"
+            | "llvm.x86.sse2.padds.w"
+            | "llvm.x86.avx2.padds.b"
+            | "llvm.x86.avx2.padds.w" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                let is_word = link.ends_with(".w");
+                let is_sub = link.contains("psub");
+                let signed = !link.contains("us.");
+                let (ety, esz) = if is_word { (TY_I16, 2u32) } else { (TY_I8, 1u32) };
+                let (lo, hi): (i64, i64) = match (is_word, signed) {
+                    (false, false) => (0, 255),
+                    (false, true) => (-128, 127),
+                    (true, false) => (0, 65535),
+                    (true, true) => (-32768, 32767),
+                };
+                let (lo_k, hi_k) = (self.konst(TY_I32, lo as u32 as u64), self.konst(TY_I32, hi as u32 as u64));
+                let n = rtl.size / esz;
+                for i in 0..n {
+                    let lx = self.ld(ap.at(i * esz), ety);
+                    let ly = self.ld(bp.at(i * esz), ety);
+                    let x = self.int_conv(lx, ety, TY_I32, signed);
+                    let y = self.int_conv(ly, ety, TY_I32, signed);
+                    let sum = self.b.bin_new(if is_sub { OP_SUB } else { OP_ADD }, TY_I32, x, y);
+                    let cl = self.tmp(TY_I32);
+                    let (chk_hi, set_lo, set_hi, done) =
+                        (self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block());
+                    self.b.jmp_cmp(OP_JMP_SLT, TY_I32, sum, lo_k, set_lo);
+                    self.goto(chk_hi);
+                    self.b.place(chk_hi);
+                    self.b.jmp_cmp(OP_JMP_SLT, TY_I32, hi_k, sum, set_hi);
+                    self.b.copy(TY_I32, cl, sum);
+                    self.goto(done);
+                    self.b.place(set_lo);
+                    self.b.copy(TY_I32, cl, lo_k);
+                    self.goto(done);
+                    self.b.place(set_hi);
+                    self.b.copy(TY_I32, cl, hi_k);
+                    self.goto(done);
+                    self.b.place(done);
+                    let narrow = self.int_conv(cl, TY_I32, ety, false);
+                    self.st(out.at(i * esz), ety, narrow);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // AVX unaligned 256-bit load (`vlddqu`).
+            "llvm.x86.avx.ldu.dq.256" => {
+                let (pv, _) = self.expr_t(argn[0])?;
+                let p = self.sc(pv, TY_PTR)?;
+                let rtl = self.tl(ret)?;
+                let out = self.obj(rtl.size, rtl.align);
+                let dst = self.addr_as(out, crate::coro_live::EV_DEF);
+                self.b.op(OP_MEMCPY, TY_I64, 0, dst, p, rtl.size);
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE2 / AVX2 variable/immediate vector shifts: `(a: 128b|256b, count: 128b or i32) -> 128b|256b`.
+            "llvm.x86.sse2.psll.w"
+            | "llvm.x86.sse2.psll.d"
+            | "llvm.x86.sse2.psll.q"
+            | "llvm.x86.sse2.pslli.w"
+            | "llvm.x86.sse2.pslli.d"
+            | "llvm.x86.sse2.pslli.q"
+            | "llvm.x86.sse2.psrl.w"
+            | "llvm.x86.sse2.psrl.d"
+            | "llvm.x86.sse2.psrl.q"
+            | "llvm.x86.sse2.psrli.w"
+            | "llvm.x86.sse2.psrli.d"
+            | "llvm.x86.sse2.psrli.q"
+            | "llvm.x86.sse2.psra.w"
+            | "llvm.x86.sse2.psra.d"
+            | "llvm.x86.sse2.psrai.w"
+            | "llvm.x86.sse2.psrai.d"
+            | "llvm.x86.avx2.psll.w"
+            | "llvm.x86.avx2.psll.d"
+            | "llvm.x86.avx2.psll.q"
+            | "llvm.x86.avx2.pslli.w"
+            | "llvm.x86.avx2.pslli.d"
+            | "llvm.x86.avx2.pslli.q"
+            | "llvm.x86.avx2.psrl.w"
+            | "llvm.x86.avx2.psrl.d"
+            | "llvm.x86.avx2.psrl.q"
+            | "llvm.x86.avx2.psrli.w"
+            | "llvm.x86.avx2.psrli.d"
+            | "llvm.x86.avx2.psrli.q"
+            | "llvm.x86.avx2.psra.w"
+            | "llvm.x86.avx2.psra.d"
+            | "llvm.x86.avx2.psrai.w"
+            | "llvm.x86.avx2.psrai.d" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let ap = self.v_place(av, &atl);
+                let cnt = if let Some(sc) = btl.sc {
+                    let s = self.sc(bv, sc)?;
+                    self.int_conv(s, sc, TY_I64, false)
+                } else {
+                    let bp = self.v_place(bv, &btl);
+                    self.ld(bp, TY_I64)
+                };
+                let (ety, esz, bits) = match link.as_bytes().last() {
+                    Some(b'w') => (TY_I16, 2u32, 16u64),
+                    Some(b'd') => (TY_I32, 4u32, 32u64),
+                    _ => (TY_I64, 8u32, 64u64),
+                };
+                let n = rtl.size / esz;
+                let is_left = link.contains("psll");
+                let is_arith = link.contains("psra");
+                let op = if is_left { OP_SHL } else if is_arith { OP_ASHR } else { OP_LSHR };
+                let lim = self.konst(TY_I64, bits);
+                let cnt_narrow = self.int_conv(cnt, TY_I64, ety, false);
+                let max_sh = self.konst(ety, bits - 1);
+                let zero = self.konst(ety, 0);
+                let out = self.obj(rtl.size, rtl.align);
+                for i in 0..n {
+                    let x = self.ld(ap.at(i * esz), ety);
+                    let d = self.tmp(ety);
+                    let (sat, done) = (self.b.new_block(), self.b.new_block());
+                    self.b.jmp_cmp(OP_JMP_ULE, TY_I64, lim, cnt, sat);
+                    self.b.bin(op, ety, d, x, cnt_narrow);
+                    self.goto(done);
+                    self.b.place(sat);
+                    if is_arith {
+                        self.b.bin(OP_ASHR, ety, d, x, max_sh);
+                    } else {
+                        self.b.copy(ety, d, zero);
+                    }
+                    self.goto(done);
+                    self.b.place(done);
+                    self.st(out.at(i * esz), ety, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSSE3 / AVX2 `pshufb`: lane-local 16-byte table shuffle (`b[i] & 0x80 != 0 ? 0 : a_lane[b[i] & 15]`).
+            "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                let hi_bit = self.konst(TY_I8, 0x80);
+                let mask = self.konst(TY_I8, 0x0F);
+                let zero = self.konst(TY_I8, 0);
+                let lanes = rtl.size / 16;
+                for lane in 0..lanes {
+                    let base = lane * 16;
+                    let abase = self.addr_as(ap.at(base), crate::coro_live::EV_USE);
+                    for i in 0..16u32 {
+                        let ctrl = self.ld(bp.at(base + i), TY_I8);
+                        let d = self.tmp(TY_I8);
+                        let (is_zero, done) = (self.b.new_block(), self.b.new_block());
+                        let top = self.b.bin_new(OP_AND, TY_I8, ctrl, hi_bit);
+                        self.b.jmp_cmp(OP_JMP_NE, TY_I8, top, zero, is_zero);
+                        let idx8 = self.b.bin_new(OP_AND, TY_I8, ctrl, mask);
+                        let idx64 = self.int_conv(idx8, TY_I8, TY_I64, false);
+                        let p = self.scaled_ptr(abase, idx64, 1);
+                        self.b.load(TY_I8, d, p, 0);
+                        self.goto(done);
+                        self.b.place(is_zero);
+                        self.b.copy(TY_I8, d, zero);
+                        self.goto(done);
+                        self.b.place(done);
+                        self.st(out.at(base + i), TY_I8, d);
+                    }
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // AVX2 `permd` / `permps`: 8x 32-bit cross-lane permute (`out[i] = a[b[i] & 7]`).
+            "llvm.x86.avx2.permd" | "llvm.x86.avx2.permps" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let abase = self.addr_as(ap, crate::coro_live::EV_USE);
+                let out = self.obj(rtl.size, rtl.align);
+                let mask = self.konst(TY_I32, 7);
+                for i in 0..8u32 {
+                    let ctrl = self.ld(bp.at(i * 4), TY_I32);
+                    let idx32 = self.b.bin_new(OP_AND, TY_I32, ctrl, mask);
+                    let idx64 = self.int_conv(idx32, TY_I32, TY_I64, false);
+                    let p = self.scaled_ptr(abase, idx64, 4);
+                    let d = self.tmp(TY_I32);
+                    self.b.load(TY_I32, d, p, 0);
+                    self.st(out.at(i * 4), TY_I32, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE2 / AVX2 `pmaddwd`: pairwise `i16` multiply-add into `i32` (`4` or `8` output lanes).
+            "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                for i in 0..(rtl.size / 4) {
+                    let la0 = self.ld(ap.at(i * 4), TY_I16);
+                    let lb0 = self.ld(bp.at(i * 4), TY_I16);
+                    let la1 = self.ld(ap.at(i * 4 + 2), TY_I16);
+                    let lb1 = self.ld(bp.at(i * 4 + 2), TY_I16);
+                    let a0 = self.int_conv(la0, TY_I16, TY_I32, true);
+                    let b0 = self.int_conv(lb0, TY_I16, TY_I32, true);
+                    let a1 = self.int_conv(la1, TY_I16, TY_I32, true);
+                    let b1 = self.int_conv(lb1, TY_I16, TY_I32, true);
+                    let p0 = self.b.bin_new(OP_MUL, TY_I32, a0, b0);
+                    let p1 = self.b.bin_new(OP_MUL, TY_I32, a1, b1);
+                    let sum = self.b.bin_new(OP_ADD, TY_I32, p0, p1);
+                    self.st(out.at(i * 4), TY_I32, sum);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE2 / AVX2 `psadbw`: `u8` sum of absolute differences per 8-byte chunk into `u64` (`2` or `4` lanes).
+            "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                for half in 0..(rtl.size / 8) {
+                    let mut acc = self.konst(TY_I64, 0);
+                    for j in 0..8u32 {
+                        let off = half * 8 + j;
+                        let lx = self.ld(ap.at(off), TY_I8);
+                        let ly = self.ld(bp.at(off), TY_I8);
+                        let x = self.int_conv(lx, TY_I8, TY_I64, false);
+                        let y = self.int_conv(ly, TY_I8, TY_I64, false);
+                        let diff = self.tmp(TY_I64);
+                        let (ge, done) = (self.b.new_block(), self.b.new_block());
+                        self.b.jmp_cmp(OP_JMP_ULE, TY_I64, y, x, ge);
+                        self.b.bin(OP_SUB, TY_I64, diff, y, x);
+                        self.goto(done);
+                        self.b.place(ge);
+                        self.b.bin(OP_SUB, TY_I64, diff, x, y);
+                        self.goto(done);
+                        self.b.place(done);
+                        acc = self.b.bin_new(OP_ADD, TY_I64, acc, diff);
+                    }
+                    self.st(out.at(half * 8), TY_I64, acc);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE2 / SSE4.1 / AVX2 saturating pack (per 128-bit lane: `packsswb`, `packuswb`, `packssdw`, `packusdw`).
+            "llvm.x86.sse2.packsswb.128"
+            | "llvm.x86.sse2.packuswb.128"
+            | "llvm.x86.sse2.packssdw.128"
+            | "llvm.x86.sse41.packusdw"
+            | "llvm.x86.avx2.packsswb"
+            | "llvm.x86.avx2.packuswb"
+            | "llvm.x86.avx2.packssdw"
+            | "llvm.x86.avx2.packusdw" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                let (src_ty, src_sz, dst_ty, dst_sz, n_half, lo, hi) = if link.contains("packsswb") {
+                    (TY_I16, 2u32, TY_I8, 1u32, 8u32, -128i64, 127i64)
+                } else if link.contains("packuswb") {
+                    (TY_I16, 2u32, TY_I8, 1u32, 8u32, 0i64, 255i64)
+                } else if link.contains("packusdw") {
+                    (TY_I32, 4u32, TY_I16, 2u32, 4u32, 0i64, 65535i64)
+                } else {
+                    (TY_I32, 4u32, TY_I16, 2u32, 4u32, -32768i64, 32767i64)
+                };
+                let (lo_k, hi_k) = (self.konst(TY_I64, lo as u64), self.konst(TY_I64, hi as u64));
+                let lanes = rtl.size / 16;
+                for lane in 0..lanes {
+                    let base = lane * 16;
+                    for (half, src) in [ap.at(base), bp.at(base)].into_iter().enumerate() {
+                        for i in 0..n_half {
+                            let lv = self.ld(src.at(i * src_sz), src_ty);
+                            let v = self.int_conv(lv, src_ty, TY_I64, true);
+                            let cl = self.tmp(TY_I64);
+                            let (chk_hi, set_lo, set_hi, done) =
+                                (self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block());
+                            self.b.jmp_cmp(OP_JMP_SLT, TY_I64, v, lo_k, set_lo);
+                            self.goto(chk_hi);
+                            self.b.place(chk_hi);
+                            self.b.jmp_cmp(OP_JMP_SLT, TY_I64, hi_k, v, set_hi);
+                            self.b.copy(TY_I64, cl, v);
+                            self.goto(done);
+                            self.b.place(set_lo);
+                            self.b.copy(TY_I64, cl, lo_k);
+                            self.goto(done);
+                            self.b.place(set_hi);
+                            self.b.copy(TY_I64, cl, hi_k);
+                            self.goto(done);
+                            self.b.place(done);
+                            let narrow = self.int_conv(cl, TY_I64, dst_ty, false);
+                            self.st(out.at(base + (half as u32 * n_half + i) * dst_sz), dst_ty, narrow);
+                        }
+                    }
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE/SSE2 float min/max (`ss`/`sd` updates lane 0 only; `ps`/`pd` updates all lanes).
+            "llvm.x86.sse.max.ss"
+            | "llvm.x86.sse.min.ss"
+            | "llvm.x86.sse.max.ps"
+            | "llvm.x86.sse.min.ps"
+            | "llvm.x86.sse2.max.sd"
+            | "llvm.x86.sse2.min.sd"
+            | "llvm.x86.sse2.max.pd"
+            | "llvm.x86.sse2.min.pd" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                self.copy(out, ap, rtl.size);
+                let is_max = link.contains(".max.");
+                let is_f64 = link.ends_with("sd") || link.ends_with("pd");
+                let is_scalar = link.ends_with("ss") || link.ends_with("sd");
+                let (fty, esz, n) = if is_f64 { (TY_F64, 8u32, if is_scalar { 1 } else { 2 }) } else { (TY_F32, 4u32, if is_scalar { 1 } else { 4 }) };
+                let cmp_op = if is_max { OP_FCMP_GT } else { OP_FCMP_LT };
+                for i in 0..n {
+                    let (x, y) = (self.ld(ap.at(i * esz), fty), self.ld(bp.at(i * esz), fty));
+                    let c = self.b.cmp_new(cmp_op, fty, x, y);
+                    let d = self.tmp(fty);
+                    let (take_x, done) = (self.b.new_block(), self.b.new_block());
+                    self.b.jmp_nz(c, take_x);
+                    self.b.copy(fty, d, y);
+                    self.goto(done);
+                    self.b.place(take_x);
+                    self.b.copy(fty, d, x);
+                    self.goto(done);
+                    self.b.place(done);
+                    self.st(out.at(i * esz), fty, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE/SSE2 `comi*` / `ucomi*` scalar float comparisons -> `i32` (`0` or `1`).
+            l if (l.starts_with("llvm.x86.sse.comi")
+                || l.starts_with("llvm.x86.sse.ucomi")
+                || l.starts_with("llvm.x86.sse2.comi")
+                || l.starts_with("llvm.x86.sse2.ucomi")) =>
+            {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl) = (self.tl(at)?, self.tl(bt)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let fty = if l.ends_with(".sd") { TY_F64 } else { TY_F32 };
+                let (x, y) = (self.ld(ap, fty), self.ld(bp, fty));
+                let cmp_op = if l.contains("neq.") {
+                    OP_FCMP_NE
+                } else if l.contains("eq.") {
+                    OP_FCMP_EQ
+                } else if l.contains("lt.") {
+                    OP_FCMP_LT
+                } else if l.contains("le.") {
+                    OP_FCMP_LE
+                } else if l.contains("gt.") {
+                    OP_FCMP_GT
+                } else {
+                    OP_FCMP_GE
+                };
+                let b = self.b.cmp_new(cmp_op, fty, x, y);
+                return Ok(Some(V::Sc(self.int_conv(b, TY_I8, TY_I32, false), TY_I32)));
+            }
+            // SSE/SSE2 scalar float -> int conversions (`cvtss2si`, `cvttss2si`, `cvtsd2si`, `cvttsd2si`).
+            "llvm.x86.sse.cvtss2si"
+            | "llvm.x86.sse.cvttss2si"
+            | "llvm.x86.sse.cvtss2si64"
+            | "llvm.x86.sse.cvttss2si64"
+            | "llvm.x86.sse2.cvtsd2si"
+            | "llvm.x86.sse2.cvttsd2si"
+            | "llvm.x86.sse2.cvtsd2si64"
+            | "llvm.x86.sse2.cvttsd2si64" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (atl, rtl) = (self.tl(at)?, self.tl(ret)?);
+                let ap = self.v_place(av, &atl);
+                let fty = if link.contains("sd2si") { TY_F64 } else { TY_F32 };
+                let ity = rtl.sc.unwrap_or(if link.ends_with("64") { TY_I64 } else { TY_I32 });
+                let x = self.ld(ap, fty);
+                let d = self.tmp(ity);
+                self.b.op(OP_FPTOSI, ity, fty as u16, d, x, 0);
+                return Ok(Some(V::Sc(d, ity)));
+            }
+            "llvm.x86.sse2.cvtsd2ss" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (bv, bt) = self.expr_t(argn[1])?;
+                let (atl, btl, rtl) = (self.tl(at)?, self.tl(bt)?, self.tl(ret)?);
+                let (ap, bp) = (self.v_place(av, &atl), self.v_place(bv, &btl));
+                let out = self.obj(rtl.size, rtl.align);
+                self.copy(out, ap, rtl.size);
+                let x = self.ld(bp, TY_F64);
+                let f = self.tmp(TY_F32);
+                self.b.op(OP_FPTRUNC, TY_F32, 0, f, x, 0);
+                self.st(out, TY_F32, f);
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            "llvm.x86.sse2.cvtps2dq"
+            | "llvm.x86.sse2.cvttps2dq"
+            | "llvm.x86.sse2.cvtpd2dq"
+            | "llvm.x86.sse2.cvttpd2dq" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (atl, rtl) = (self.tl(at)?, self.tl(ret)?);
+                let ap = self.v_place(av, &atl);
+                let out = self.obj(rtl.size, rtl.align);
+                self.zero(out, rtl.size);
+                let (fty, esz, n) = if link.contains("pd2dq") { (TY_F64, 8u32, 2u32) } else { (TY_F32, 4u32, 4u32) };
+                for i in 0..n {
+                    let x = self.ld(ap.at(i * esz), fty);
+                    let d = self.tmp(TY_I32);
+                    self.b.op(OP_FPTOSI, TY_I32, fty as u16, d, x, 0);
+                    self.st(out.at(i * 4), TY_I32, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE `rcp`/`rsqrt` (`1.0 / x`, `1.0 / sqrt(x)`).
+            "llvm.x86.sse.rcp.ss"
+            | "llvm.x86.sse.rcp.ps"
+            | "llvm.x86.sse.rsqrt.ss"
+            | "llvm.x86.sse.rsqrt.ps" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (atl, rtl) = (self.tl(at)?, self.tl(ret)?);
+                let ap = self.v_place(av, &atl);
+                let out = self.obj(rtl.size, rtl.align);
+                self.copy(out, ap, rtl.size);
+                let n = if link.ends_with(".ss") { 1u32 } else { 4u32 };
+                let is_rsqrt = link.contains("rsqrt");
+                let one = self.konst(TY_F32, 1.0f32.to_bits() as u64);
+                let sqrt_imp = is_rsqrt.then(|| self.import_c("sqrtf"));
+                for i in 0..n {
+                    let x = self.ld(ap.at(i * 4), TY_F32);
+                    let denom = if let Some(imp) = sqrt_imp {
+                        self.b.op(OP_ARGF, TY_F32, 0, 0, x, 0);
+                        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                        let s = self.tmp(TY_F32);
+                        self.b.op(OP_RETVALF, TY_F32, 0, s, 0, 0);
+                        s
+                    } else {
+                        x
+                    };
+                    let q = self.b.bin_new(OP_FDIV, TY_F32, one, denom);
+                    self.st(out.at(i * 4), TY_F32, q);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            // SSE2 `maskmovdqu`: conditional byte store where high bit of mask lane is set.
+            "llvm.x86.sse2.maskmov.dqu" => {
+                let (av, at) = self.expr_t(argn[0])?;
+                let (mv, mt) = self.expr_t(argn[1])?;
+                let (pv, _) = self.expr_t(argn[2])?;
+                let (atl, mtl) = (self.tl(at)?, self.tl(mt)?);
+                let (ap, mp) = (self.v_place(av, &atl), self.v_place(mv, &mtl));
+                let ptr = self.sc(pv, TY_PTR)?;
+                let hi = self.konst(TY_I8, 0x80);
+                let zero = self.konst(TY_I8, 0);
+                for i in 0..16u32 {
+                    let m = self.ld(mp.at(i), TY_I8);
+                    let skip = self.b.new_block();
+                    let top = self.b.bin_new(OP_AND, TY_I8, m, hi);
+                    self.b.jmp_cmp(OP_JMP_EQ, TY_I8, top, zero, skip);
+                    let byte = self.ld(ap.at(i), TY_I8);
+                    self.b.store(TY_I8, ptr, byte, i);
+                    self.goto(skip);
+                    self.b.place(skip);
+                }
+                return Ok(Some(V::Zst));
+            }
+            _ => Err(format!("LLVM x86 intrinsic `{link}` is not supported yet")),
+        }
     }
 }

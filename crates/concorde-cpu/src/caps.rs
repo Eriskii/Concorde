@@ -5,7 +5,47 @@
 //! Passing `--units <SPEC>` (via [`Capabilities::set_global`]) or setting `CONCORDE_UNITS=<SPEC>` pins the
 //! capability set directly from compile-time defaults without running hardware discovery syscalls.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Threshold (`8 GiB`) below which hosts are treated as low-memory for conservative virtual-arena caps.
+pub const LOW_MEMORY_BYTES: u64 = 8u64 << 30;
+
+/// Total physical RAM of the host machine in bytes (queried once and cached; `0` if unavailable).
+pub fn host_memory_bytes() -> u64 {
+    static MEM: OnceLock<u64> = OnceLock::new();
+    *MEM.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let mut mem: u64 = 0;
+            let mut len = std::mem::size_of::<u64>();
+            // SAFETY: querying read-only `hw.memsize` scalar into properly sized `u64`.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    c"hw.memsize".as_ptr(),
+                    (&mut mem as *mut u64).cast::<libc::c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && mem > 0 {
+                return mem;
+            }
+        }
+        // SAFETY: plain POSIX sysconf queries.
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages > 0 && page > 0 { (pages as u64).saturating_mul(page as u64) } else { 0 }
+    })
+}
+
+/// True on hosts with `<= 8 GiB` physical RAM (e.g. base 8 GB M1/M2/M3 MacBook Air), so arena reservations stay lean.
+#[inline]
+pub fn is_low_memory() -> bool {
+    let bytes = host_memory_bytes();
+    bytes > 0 && bytes <= LOW_MEMORY_BYTES
+}
 
 /// Bitset of available / enabled compute units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,5 +345,14 @@ mod tests {
 
         let disc2 = Capabilities { units: Units::CPU, cpu_threads: 2, pinned: false };
         assert_eq!(disc2.default_worker_threads(), 1);
+    }
+
+    #[test]
+    fn host_memory_bytes_is_positive_and_consistent() {
+        let a = host_memory_bytes();
+        let b = host_memory_bytes();
+        assert!(a >= (1u64 << 30), "expected >= 1 GiB host RAM, got {a}");
+        assert_eq!(a, b);
+        assert_eq!(is_low_memory(), a <= LOW_MEMORY_BYTES);
     }
 }

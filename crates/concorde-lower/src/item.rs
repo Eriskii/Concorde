@@ -270,9 +270,10 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The `VaList` of a C-variadic definition whose named parameters have types `pts`: the address of its variadic
-    /// arguments, on the caller's stack after the named parameters' stack words (`Fx::variadic_args`). Supports both
-    /// Darwin's 8-byte pointer `VaListImpl` and AAPCS64's 32-byte struct `VaListImpl` (where `stack` is at offset 0
-    /// and zeroed `gr_offs`/`vr_offs` instruct `va_arg` to read directly from the stack area).
+    /// arguments, on the caller's stack after the named parameters' stack words (`Fx::variadic_args`). Supports
+    /// Darwin's 8-byte pointer `VaListImpl`, AAPCS64's 32-byte struct `VaListImpl` (`stack` at offset 0, zeroed
+    /// `gr_offs`/`vr_offs`), and SysV AMD64's 24-byte `__va_list_tag` (`gp_offset=48`, `fp_offset=176`,
+    /// `overflow_arg_area` at offset 8).
     pub fn va_list_param(&mut self, pts: &[u32], ret: u32) -> R<(Pl, u32)> {
         let stk = self.named_stack_bytes(pts, ret)?;
         let d = self.cx.f.def("core::ffi::va_list::VaList").ok_or("no VaList")?;
@@ -287,7 +288,15 @@ impl Fx<'_, '_, '_> {
         }
         let a = self.tmp(TY_PTR);
         self.b.param_addr(a, 16 + stk);
-        self.st(pl, TY_PTR, a);
+        if self.cx.target.arch == concorde_load::Arch::X86_64 && tl.size >= 16 {
+            let gp = self.konst(TY_I32, 48);
+            let fp = self.konst(TY_I32, 176);
+            self.st(pl, TY_I32, gp);
+            self.st(pl.at(4), TY_I32, fp);
+            self.st(pl.at(8), TY_PTR, a);
+        } else {
+            self.st(pl, TY_PTR, a);
+        }
         Ok((pl, t))
     }
 
@@ -309,7 +318,8 @@ impl Fx<'_, '_, '_> {
                 Abi::Ind => irtys.push(TY_PTR),
             }
         }
-        let slots = self.b.params(&irtys);
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let slots = crate::abi::emit_params_for(&mut self.b, is_x86, &irtys);
         let mut si = 0;
         if rabi == Abi::Ind {
             self.sret = Some(slots[0]);

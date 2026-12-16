@@ -288,13 +288,15 @@ fn resolve_roots(pool: &Pool, pending: Vec<Pending>) -> Result<Roots, String> {
 }
 
 impl Loaded {
-    /// Starts faulting in what a load of the std graph touches, on two threads, unless the load is small.
+    /// Starts faulting in what a load of the std graph touches, on two threads, unless the load is small or the host
+    /// has <= 8 GiB RAM (where pure demand paging keeps RSS lower).
     fn start_prefault(&self) -> Option<prefault::Prefault> {
-        if !self.st.opts.std {
+        if !self.st.opts.std || concorde_cpu::is_low_memory() {
             return None;
         }
-        // What the std graph of core, alloc and std needs: tokens, nodes and source bytes (3% to spare).
-        let (tokens, nodes, src) = (3_850_000, 740_000, 26_000_000);
+        // What the std graph (or core+alloc+compiler_builtins for `no_std_only`) needs: tokens, nodes, source bytes.
+        let (tokens, nodes, src) =
+            if self.st.opts.target.no_std_only { (2_200_000, 420_000, 15_000_000) } else { (3_850_000, 740_000, 26_000_000) };
         let c = &self.cols;
         // `(address, bytes)` of the first `elems` elements of a column, within its capacity.
         fn col<T: Copy>(c: &crate::columns::Col<T>, elems: usize) -> (usize, usize) {

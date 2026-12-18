@@ -142,7 +142,7 @@ jobs:
 
       - name: Concorde 1.0 release feature suite
         if: steps.metal.outputs.has_metal == 'true'
-        run: python3 crates/concorde-driver/tools/test_1_0_features.py
+        run: python3 crates/concorde-driver/tools/test_1_0_features.py --online
 
       - name: Differential corpus (m1..m12 vs rustc)
         if: steps.metal.outputs.has_metal == 'true'

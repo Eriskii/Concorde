@@ -6,9 +6,81 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
+use objc2_metal::{MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
+
+/// Rich read-only diagnostic snapshot of a Metal device for `concorde --chip-test`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceDiagnostics {
+    pub name: String,
+    pub has_unified_memory: bool,
+    pub is_low_power: bool,
+    pub is_removable: bool,
+    pub is_headless: bool,
+    pub recommended_max_working_set_bytes: u64,
+    pub max_buffer_bytes: usize,
+    pub max_threadgroup_memory_bytes: usize,
+    pub max_threads_per_threadgroup: [usize; 3],
+    pub is_paravirtual: bool,
+    pub families: Vec<&'static str>,
+}
+
+impl DeviceDiagnostics {
+    pub fn query(d: &ProtocolObject<dyn MTLDevice>) -> Self {
+        let name = d.name().to_string();
+        let has_unified_memory = d.hasUnifiedMemory();
+        let tg = d.maxThreadsPerThreadgroup();
+        let mut families = Vec::new();
+        for (label, fam) in [
+            ("Mac2", MTLGPUFamily::Mac2),
+            ("Apple5", MTLGPUFamily::Apple5),
+            ("Apple6", MTLGPUFamily::Apple6),
+            ("Apple7", MTLGPUFamily::Apple7),
+            ("Apple8", MTLGPUFamily::Apple8),
+            ("Apple9", MTLGPUFamily::Apple9),
+            ("Apple10", MTLGPUFamily::Apple10),
+            ("Metal3", MTLGPUFamily::Metal3),
+        ] {
+            if d.supportsFamily(fam) {
+                families.push(label);
+            }
+        }
+        Self {
+            is_paravirtual: is_paravirtual_name_or_memory(&name, has_unified_memory),
+            name,
+            has_unified_memory,
+            is_low_power: d.isLowPower(),
+            is_removable: d.isRemovable(),
+            is_headless: d.isHeadless(),
+            recommended_max_working_set_bytes: d.recommendedMaxWorkingSetSize(),
+            max_buffer_bytes: d.maxBufferLength(),
+            max_threadgroup_memory_bytes: d.maxThreadgroupMemoryLength(),
+            max_threads_per_threadgroup: [tg.width, tg.height, tg.depth],
+            families,
+        }
+    }
+}
+
+/// Returns diagnostic snapshots for every Metal device reported by `MTLCopyAllDevices()` (falling back to
+/// `MTLCreateSystemDefaultDevice()` if empty; returns empty under `CONCORDE_SIMULATE_HEADLESS_VM=1`).
+pub fn all_device_diagnostics() -> Vec<DeviceDiagnostics> {
+    if simulate_headless_vm() {
+        return Vec::new();
+    }
+    let all = MTLCopyAllDevices();
+    let mut out = Vec::with_capacity(all.count());
+    for i in 0..all.count() {
+        let d = all.objectAtIndex(i);
+        out.push(DeviceDiagnostics::query(&d));
+    }
+    if out.is_empty()
+        && let Some(d) = MTLCreateSystemDefaultDevice()
+    {
+        out.push(DeviceDiagnostics::query(&d));
+    }
+    out
+}
 
 /// Runtime-queried capabilities of the active Metal device (zero hardcoded chip constants).
 #[derive(Clone, Debug, PartialEq, Eq)]

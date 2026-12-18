@@ -7,6 +7,7 @@ mod bodies;
 mod borrowck;
 mod cfgtext;
 mod check;
+mod chip_test;
 mod codegen;
 mod devaids;
 mod errors;
@@ -76,7 +77,7 @@ fn build_script_threads(cpu_threads: usize) -> usize {
 /// not.
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "cargo") {
+    if args.get(1).is_some_and(|a| a == "cargo") || chip_test::is_requested(&args) {
         return false;
     }
     if rustc::wanted(&args) {
@@ -487,6 +488,7 @@ fn usage() -> ! {
          [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR]\n       \
          concorde check file.rs [--target TRIPLE] [--sysroot DIR] [--timings] [--edition N] [--cfg SPEC]...\n       \
          concorde cargo <cargo-args...>\n       \
+         concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]\n       \
          concorde scoreboard [file.rs] [-o out]"
     );
     std::process::exit(2);
@@ -566,6 +568,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "cargo") {
         exec_cargo(&args[2..]);
+    }
+    if chip_test::is_requested(&args) {
+        chip_test::run(&args);
     }
     // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
     let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));

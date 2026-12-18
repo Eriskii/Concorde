@@ -109,8 +109,9 @@ RUSTC=/path/to/concorde cargo run
 | `concorde build <file.rs> [flags]` | Compile a Rust file into a native executable (`bin`), shared library (`cdylib`), static library (`staticlib`), or library manifest (`rlib`/`lib`). |
 | `concorde check <file.rs> [flags]` | Run full front end + type checking + NLL borrow checking with zero lowering or codegen. |
 | `concorde cargo <cargo-args...>` | Set `RUSTC=<this concorde>` and `exec` `cargo` with all forwarded arguments. |
+| `concorde --chip-test [file.rs] [-o report.txt] [--no-cross]` | Hardware & fastpath diagnostic harness (alias `concorde chip-test`, `--chip-test=report.txt`): probes CPU/Metal/SIMD micro-parity and runs an isolated 14-probe fastpath & cross-target matrix, writing a self-contained debug report file. |
 | `concorde scoreboard [file.rs] [-o out]` | Diagnostic benchmark mode (`--timings`, keeps going past errors; builds a `std` hello world if `file.rs` is omitted). |
-| `concorde [rustc] <rustc-args...>` | Full `rustc`-compatible invocation mode (automatically selected whenever the first argument is not one of the four subcommands above). |
+| `concorde [rustc] <rustc-args...>` | Full `rustc`-compatible invocation mode (automatically selected whenever the first argument is not one of the subcommands above). |
 
 ### Common CLI Flags
 

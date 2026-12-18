@@ -15,7 +15,7 @@ scratch directories (cleaned up immediately on exit):
   5. ELF64 `.a` static C archive linking (`-L native=... -l static=...`) on both
      `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`.
 
-usage: test_1_0_features.py [--only 1,2,3,4,5] [--keep] [--concorde PATH]
+usage: test_1_0_features.py [--only 1,2,3,4,5] [--online] [--keep] [--concorde PATH]
 """
 import ctypes
 import glob
@@ -169,7 +169,7 @@ def test_1_portable_sysroot(work_dir, concorde_bin):
     print(f"  PASS portable binary ({ms:.1f} ms), explicit --sysroot, and missing-rust-src error", flush=True)
 
 
-def test_2_concorde_cargo(work_dir, concorde_bin):
+def test_2_concorde_cargo(work_dir, concorde_bin, online=False):
     print("[2/5] `concorde cargo check` (metadata-only) & `concorde cargo build`", flush=True)
     proj = os.path.join(work_dir, "cargo_demo")
     os.makedirs(os.path.join(proj, "src"), exist_ok=True)
@@ -215,14 +215,15 @@ def test_2_concorde_cargo(work_dir, concorde_bin):
         raise RuntimeError(f"cargo_demo exec mismatch: rc={rrc} out={text(rout)!r} err={text(rerr)!r}")
     shutil.rmtree(tdir, ignore_errors=True)
 
-    # 2d. Real Cargo corpus crate (`c01_itoa`) via `concorde cargo check --offline --locked`.
+    # 2d. Real Cargo corpus crate (`c01_itoa`) via `concorde cargo check [--offline] --locked`.
     itoa_dir = os.path.join(TESTS, "cargo", "c01_itoa")
     itoa_tdir = os.path.join(work_dir, "itoa_check_target")
     try:
         env2 = dict(env, CARGO_TARGET_DIR=itoa_tdir)
-        rc_i, _, err_i, ms_itoa = run(
-            [concorde_bin, "cargo", "check", "--offline", "--locked"], timeout=180, env=env2, cwd=itoa_dir
-        )
+        itoa_cmd = [concorde_bin, "cargo", "check", "--locked"]
+        if not online:
+            itoa_cmd.insert(3, "--offline")
+        rc_i, _, err_i, ms_itoa = run(itoa_cmd, timeout=180, env=env2, cwd=itoa_dir)
         if rc_i != 0:
             raise RuntimeError(f"`concorde cargo check` on c01_itoa failed (rc={rc_i}): {text(err_i)[-1200:]}")
         if os.path.exists(os.path.join(itoa_tdir, "debug", "c01_itoa")):
@@ -547,11 +548,14 @@ def main():
     args = sys.argv[1:]
     only = None
     keep = False
+    online = os.environ.get("CONCORDE_CI_ONLINE") == "1"
     concorde_bin = CONCORDE
     while args:
         a = args.pop(0)
         if a == "--only":
             only = {int(x) for x in args.pop(0).split(",") if x.strip()}
+        elif a == "--online":
+            online = True
         elif a == "--keep":
             keep = True
         elif a == "--concorde":
@@ -567,7 +571,7 @@ def main():
 
     tests = [
         (1, test_1_portable_sysroot),
-        (2, test_2_concorde_cargo),
+        (2, lambda wd, cb: test_2_concorde_cargo(wd, cb, online=online)),
         (3, test_3_caret_and_json_diagnostics),
         (4, test_4_cdylib_and_staticlib),
         (5, test_5_elf_static_archive_linking),

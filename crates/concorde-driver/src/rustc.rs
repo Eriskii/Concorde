@@ -26,7 +26,8 @@ const WITH_VALUE: &[&str] = &[
 
 /// Whether the command line is rustc's: `concorde rustc ..`, or a first argument that is not a concorde command.
 pub fn wanted(args: &[String]) -> bool {
-    !matches!(args.get(1).map(String::as_str), None | Some("build" | "check" | "cargo" | "scoreboard"))
+    !crate::chip_test::is_requested(args)
+        && !matches!(args.get(1).map(String::as_str), None | Some("build" | "check" | "cargo" | "scoreboard"))
 }
 
 /// Whether `args` is a check-only invocation (`--emit=metadata` without `link`).

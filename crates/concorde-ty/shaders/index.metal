@@ -16,7 +16,7 @@
 #define IF_TRAIT 32u
 #define IF_ERROR 64u
 
-inline uint simp_of(device const uint4* ents, device const uint* pool, uint ty) {
+TY_INLINE uint simp_of(device const uint4* ents, device const uint* pool, uint ty) {
     if (ty == 0u || ty == UNSET || (ty & CONST_TAG) != 0u) return SIMP_BLANKET;
     uint4 e = ents[ty];
     switch (e.x) {
@@ -201,7 +201,7 @@ kernel void ix_hbound(
 
 // Does the header (trait ref list) `pat` match every instance... i.e. is `pat` at least as general as `tgt`? Params of
 // `pat` bind consistently to subtrees of `tgt`; everything else must be identical.
-inline bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt, thread TyFuel* fu) {
+TY_INLINE bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt, thread TyFuel* fu) {
     if (pat == 0u || tgt == 0u || pool[pat - 1u] != pool[tgt - 1u]) return false;
     uint binds[16];
     for (uint k = 0u; k < 16u; k++) binds[k] = UNSET;  // fuel: bounded

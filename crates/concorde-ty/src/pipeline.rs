@@ -545,20 +545,19 @@ impl Prep<'_> {
             b.set_buffer(12, &l.wkids);
             b.set_buffer(13, &l.wkaux);
             b.set_buffer(14, &boff);
-            b.set_buffer(15, &boff);
-            b.set_buffer(16, &bsc);
-            b.set_buffer(17, &lreq);
-            b.set_buffer(18, &l.status);
+            b.set_buffer(15, &bsc);
+            b.set_buffer(16, &lreq);
+            b.set_buffer(17, &l.status);
             it.bind_fuel(b, "ty_binder");
         };
-        al.run(ctx, b, "ty_binder", 20, |b| {
+        al.run(ctx, b, "ty_binder", 19, |b| {
             bind(b);
-            b.set_bytes(19, &params(0));
+            b.set_bytes(18, &params(0));
         });
         scan::encode_scan_u32_total(ctx, b, &boff, &boff, &btot, all)?;
-        al.run(ctx, b, "ty_binder", 20, |b| {
+        al.run(ctx, b, "ty_binder", 19, |b| {
             bind(b);
-            b.set_bytes(19, &params(1));
+            b.set_bytes(18, &params(1));
         });
         drop((boff, btot));
         let lres = ctx.scratch::<u32>(b, nwt)?;

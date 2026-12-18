@@ -27,7 +27,7 @@ struct KidCtx {
 };
 
 // The i-th explicit type/const parameter of an owner.
-inline uint param_node(device const uint* head, device const uint* size, uint owner, uint i, thread TyFuel* fu) {
+TY_INLINE uint param_node(device const uint* head, device const uint* size, uint owner, uint i, thread TyFuel* fu) {
     uint g = find_child(head, size, owner, K_GENERICS, fu);
     if (g == NONE) return NONE;
     uint c = g + 1u, end = g + size[g], r = 0u, f = 0u;
@@ -44,12 +44,12 @@ inline uint param_node(device const uint* head, device const uint* size, uint ow
 }
 
 // The default type or const of a parameter node, or NONE.
-inline uint default_node(device const uint* head, device const uint* size, uint param, thread TyFuel* fu) {
+TY_INLINE uint default_node(device const uint* head, device const uint* size, uint param, thread TyFuel* fu) {
     if ((flags_of(head[param]) & A_F_HAS_DEFAULT) == 0u) return NONE;
     return last_child(head, size, param, fu);
 }
 
-inline uint kid_w(thread const KidCtx& c, uint node) { return node == NONE ? NONE : c.wpos[node]; }
+TY_INLINE uint kid_w(thread const KidCtx& c, uint node) { return node == NONE ? NONE : c.wpos[node]; }
 
 struct Kids {
     device uint* out;
@@ -59,17 +59,17 @@ struct Kids {
     uint cap;
     device uint* aux;  // per kid entry: extra word (dyn types: what the kid is)
 };
-inline void push_kid_aux(thread Kids& k, uint w, uint kw, uint aux) {
+TY_INLINE void push_kid_aux(thread Kids& k, uint w, uint kw, uint aux) {
     if (k.emit && k.at + k.n < k.cap) {
         k.out[k.at + k.n] = kw - w;
         k.aux[k.at + k.n] = aux;
     }
     k.n++;
 }
-inline void push_kid(thread Kids& k, uint w, uint kw) { push_kid_aux(k, w, kw, 0u); }
+TY_INLINE void push_kid(thread Kids& k, uint w, uint kw) { push_kid_aux(k, w, kw, 0u); }
 
 // The self type node of an impl: the type child after the trait path (or the first one for inherent impls).
-inline uint impl_self_node(device const uint* head, device const uint* size, uint impl_, thread TyFuel* fu) {
+TY_INLINE uint impl_self_node(device const uint* head, device const uint* size, uint impl_, thread TyFuel* fu) {
     uint c = impl_ + 1u, end = impl_ + size[impl_];
     uint want = ((flags_of(head[impl_]) & A_F_TRAIT) != 0u) ? 1u : 0u, nty = 0u, f = 0u;
     while (c < end) {
@@ -84,7 +84,7 @@ inline uint impl_self_node(device const uint* head, device const uint* size, uin
 }
 
 // Pushes the W kids among the generic arguments of path segment `seg`; returns how many.
-inline uint push_seg_args(thread const KidCtx& c, thread Kids& k, uint w, uint seg) {
+TY_INLINE uint push_seg_args(thread const KidCtx& c, thread Kids& k, uint w, uint seg) {
     uint cnt = 0u, f = 0u;
     uint a = seg + 1u, aend = seg + c.size[seg];
     while (a < aend) {
@@ -99,7 +99,7 @@ inline uint push_seg_args(thread const KidCtx& c, thread Kids& k, uint w, uint s
 
 // Pushes the default of each missing explicit parameter of trait/adt item `dn` (own count `own` including `Self` when
 // `skip_self`), parameters `an..`. Returns false if one has no default.
-inline bool push_defaults(thread const KidCtx& c, thread Kids& k, uint w, uint dn, uint own, uint an) {
+TY_INLINE bool push_defaults(thread const KidCtx& c, thread Kids& k, uint w, uint dn, uint own, uint an) {
     for (uint i = an, f = 0u; i < own; i++) {
         FUEL_STEP(c.nt.fu, f, DEFAULTS);
         uint pn = param_node(c.head, c.size, dn, i, c.nt.fu);
@@ -112,7 +112,7 @@ inline bool push_defaults(thread const KidCtx& c, thread Kids& k, uint w, uint d
 }
 
 // The n-th PATH_SEG child at or after `first`.
-inline uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
+TY_INLINE uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
     uint s = first;
     for (uint j = 0u, f = 0u; j < n && s < end; j++) {
         FUEL_STEP(c.nt.fu, f, NTH_SEG);
@@ -125,7 +125,7 @@ inline uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
 // `TraitObjectSyntax::None`; later editions reject it). info = (0, the trait's argument count, 8, 0); kids = its
 // arguments (the explicit ones, then the defaults of the missing ones; the `Fn(A, B) -> R` sugar: the tuple of the
 // inputs), then one term per associated type binding with OP_DYN's aux words (2 = a binding, 3 = a binding to `()`).
-inline uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint td, thread Kids& k) {
+TY_INLINE uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint td, thread Kids& k) {
     uint4 info = uint4(0u, 0u, 8u, 0u);
     if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) { info.z = 3u; return info; }
     uint hops[3];
@@ -167,7 +167,7 @@ inline uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint td, 
     return info;
 }
 
-inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k) {
+TY_INLINE uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k) {
     uint4 info = uint4(0u, 0u, 0u, 0u);
     uint h = c.head[node];
     uint end = node + c.size[node];
@@ -238,7 +238,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
         // Unqualified `<Q>::Assoc` (e.g. `<Self>::Unsigned` from macro `$float:ty` expansion): unwrap any `TY_PAREN`
         // layers around `Q` and dispatch through the same shorthand rules as `Self::Assoc` / `T::Assoc`.
         uint qinner = qnode;
-        for (uint up = 0u; up < 8u && qinner != NONE && kind_of(c.head[qinner]) == K_TY_PAREN; up++) {
+        for (uint up = 0u; up < 8u && qinner != NONE && kind_of(c.head[qinner]) == K_TY_PAREN; up++) {  // fuel: bounded (up < 8)
             uint c2 = qinner + 1u, e2 = qinner + c.size[qinner], next = NONE;
             for (uint f2 = 0u; c2 < e2 && next == NONE; c2 += c.size[c2]) {
                 FUEL_STEP(c.nt.fu, f2, KIDS_TY);
@@ -345,7 +345,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
 }
 
 // Enumerates the kids of W node `w` (arena node `node`, op `op`). Returns info (see the header comment).
-inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, thread Kids& k) {
+TY_INLINE uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, thread Kids& k) {
     uint4 info = uint4(0u, 0u, 0u, 0u);
     uint h = c.head[node];
     uint end = node + c.size[node];

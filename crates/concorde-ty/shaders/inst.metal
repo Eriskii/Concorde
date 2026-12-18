@@ -23,7 +23,7 @@ struct InstCtx {
 };
 
 // First static W node at or after `lo` whose arena node is at or after `key` (the end of a subtree).
-inline uint inst_w_end(thread const InstCtx& c, uint lo, uint n_static, uint key) {
+TY_INLINE uint inst_w_end(thread const InstCtx& c, uint lo, uint n_static, uint key) {
     uint hi = n_static, f = 0u;
     while (lo < hi) {
         FUEL_STEP(c.fu, f, INST_BIN);
@@ -34,7 +34,7 @@ inline uint inst_w_end(thread const InstCtx& c, uint lo, uint n_static, uint key
 }
 
 // Kid entries of the static W nodes `wl..end`.
-inline uint inst_kids(thread const InstCtx& c, uint wl, uint end, uint n_static, uint static_kids) {
+TY_INLINE uint inst_kids(thread const InstCtx& c, uint wl, uint end, uint n_static, uint static_kids) {
     return ((end < n_static) ? c.koff[end] : static_kids) - c.koff[wl];
 }
 
@@ -43,7 +43,7 @@ inline uint inst_kids(thread const InstCtx& c, uint wl, uint end, uint n_static,
 // (not as a whole default: the lowering gives that the bound's self type) and no const expression. A const argument or
 // array length that is a literal or a path is copied too: a path naming a const parameter reads the use site's argument
 // in the copy (`T = [u8; N]`, `lower.metal`); an expression reads the item's own const parameters, so it is not.
-inline bool inst_defaults(
+TY_INLINE bool inst_defaults(
     thread const InstCtx& c, device const uint4* wrec, uint dn, uint an, uint n_static, thread uint& wl, thread uint& we
 ) {
     uint g = find_child(c.head, c.size, dn, K_GENERICS, c.fu);
@@ -92,7 +92,7 @@ inline bool inst_defaults(
 
 // Template of use site `w`: first W node, number of W nodes, kid entries, the alias body's W node (NONE for an ADT),
 // whether it starts at a default; false if `w` is not a use site.
-inline bool inst_template(
+TY_INLINE bool inst_template(
     thread const InstCtx& c, device const uint4* wrec, device const uint4* winfo, uint w, uint n_static,
     uint static_kids, thread uint& wl, thread uint& sz, thread uint& kk, thread uint& root, thread bool& ext
 ) {

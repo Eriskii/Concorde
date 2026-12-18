@@ -24,7 +24,7 @@ struct GpuFuel {
     uint cmax;
 };
 
-inline GpuFuel fuel_begin_chunk(device atomic_uint* pool, uint cap, uint free_steps, uint chunk) {
+__attribute__((always_inline)) inline GpuFuel fuel_begin_chunk(device atomic_uint* pool, uint cap, uint free_steps, uint chunk) {
     GpuFuel f;
     f.pool = pool;
     f.run = min(cap, free_steps);
@@ -34,17 +34,17 @@ inline GpuFuel fuel_begin_chunk(device atomic_uint* pool, uint cap, uint free_st
     return f;
 }
 
-inline GpuFuel fuel_begin(device atomic_uint* pool, uint cap, uint free_steps) {
+__attribute__((always_inline)) inline GpuFuel fuel_begin(device atomic_uint* pool, uint cap, uint free_steps) {
     return fuel_begin_chunk(pool, cap, free_steps, GPU_FUEL_CHUNK);
 }
 
 // Whether the command buffer's pool still has fuel (an emptied pool means some thread ran out).
-inline bool fuel_alive(device atomic_uint* pool) {
+__attribute__((always_inline)) inline bool fuel_alive(device atomic_uint* pool) {
     return atomic_load_explicit(pool, memory_order_relaxed) != 0u;
 }
 
 // The thread ran out: empty the pool so the rest of the command buffer stops too.
-inline void fuel_drain(thread GpuFuel& f) {
+__attribute__((always_inline)) inline void fuel_drain(thread GpuFuel& f) {
     atomic_store_explicit(f.pool, 0u, memory_order_relaxed);
     f.left = 0u;
     f.run = 0u;
@@ -53,7 +53,7 @@ inline void fuel_drain(thread GpuFuel& f) {
 // The current run is spent: prepay the next run from the pool (at most what the cap leaves), and double the one after
 // (up to the chunk). Pools stay below 2^31, so an old value above that is a pool that some thread drained below zero
 // just before it was emptied.
-inline bool fuel_refill(thread GpuFuel& f) {
+__attribute__((always_inline)) inline bool fuel_refill(thread GpuFuel& f) {
     uint c = min(f.left, f.chunk);
     if (c == 0u) {
         fuel_drain(f);
@@ -71,7 +71,7 @@ inline bool fuel_refill(thread GpuFuel& f) {
 }
 
 // One more loop step: true while the thread may take it.
-inline bool fuel_take(thread GpuFuel& f) {
+__attribute__((always_inline)) inline bool fuel_take(thread GpuFuel& f) {
     if (f.run != 0u) {
         f.run--;
         return true;

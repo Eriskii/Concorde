@@ -49,7 +49,7 @@ struct PCtx {
     device const uint* dof;
 };
 
-inline void put_row(thread Rows& r, uint owner, uint kind, uint tags, uint flags, uint a, uint b, uint src) {
+TY_INLINE void put_row(thread Rows& r, uint owner, uint kind, uint tags, uint flags, uint a, uint b, uint src) {
     uint i = r.at + r.n;
     if (r.emit && i < r.cap) {
         r.r0[i] = uint4(owner, kind | (tags << 8) | (flags << 16), a, b);
@@ -60,86 +60,132 @@ inline void put_row(thread Rows& r, uint owner, uint kind, uint tags, uint flags
     r.n++;
 }
 
-inline uint w_out(thread const PCtx& c, uint node) {
+TY_INLINE uint w_out(thread const PCtx& c, uint node) {
     uint w = (node == NONE) ? NONE : c.wpos[node];
     return w == NONE ? 0u : c.out[w];
 }
 
-inline bool is_sizedness(thread const PCtx& c, uint t) {
+TY_INLINE bool is_sizedness(thread const PCtx& c, uint t) {
     return t != NONE && (t == c.lang[0] || t == c.lang[1] || t == c.lang[2]);
 }
 
+// Out-of-line read-only context (no `thread` pointer) and return struct (by-value `TyFuel`: docs/GPU-SAFETY.md).
+struct SizedCtx {
+    device const uint* head;
+    device const uint* size;
+    device const uint* ppos;
+    device const uint* pres;
+    device const uint* pflags;
+    NameTabVal tv;
+    device const uint* lang;
+};
+
+struct PredU32F {
+    uint v;
+    TyFuel tf;
+};
+
+TY_INLINE bool is_sizedness_lang(device const uint* lang, uint t) {
+    return t != NONE && (t == lang[0] || t == lang[1] || t == lang[2]);
+}
+
 // 0 = no sizedness bound, 1 = only `?Sized`, 2 = an explicit `Sized` / `MetaSized` / `PointeeSized` bound.
-inline uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, uint where_owner, uint pdef_node) {
+__attribute__((noinline)) PredU32F sizedness_of_bounds_ool(
+    thread const SizedCtx& sc, uint first_bound_parent, uint where_owner, uint pdef_node, TyFuel tf
+) {
+    PredU32F r = {0u, tf};
+    NameTab nt = {sc.tv.ekey, sc.tv.eval, sc.tv.seg, sc.tv.d1, sc.tv.d0, sc.tv.sb, &r.tf};
     bool relaxed = false, explicit_ = false;
-    uint ch = first_bound_parent + 1u, end = first_bound_parent + c.size[first_bound_parent], f = 0u;
-    while (first_bound_parent != NONE && ch < end) {
-        FUEL_STEP(c.nt.fu, f, SZ_BOUNDS);
-        if (kind_of(c.head[ch]) == K_TRAIT_BOUND) {
-            uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch);
-            if (is_sizedness(c, t)) {
-                if ((flags_of(c.head[ch]) & A_F_MAYBE) != 0u) relaxed = true; else explicit_ = true;
-            }
-        }
-        ch += c.size[ch];
-    }
-    uint wc = (where_owner == NONE) ? NONE : find_child(c.head, c.size, where_owner, K_WHERE, c.nt.fu);
-    if (wc != NONE && pdef_node != NONE) {
-        uint w = wc + 1u, wend = wc + c.size[wc], fw = 0u;
-        while (w < wend) {
-            FUEL_STEP(c.nt.fu, fw, SZ_WHERE);
-            if (kind_of(c.head[w]) == K_WHERE_TYPE) {
-                uint bt = NONE, x = w + 1u, xend = w + c.size[w], fx = 0u;
-                while (x < xend && bt == NONE) {
-                    FUEL_STEP(c.nt.fu, fx, SZ_WHERE_TY);
-                    if (is_ty_kind(kind_of(c.head[x]))) bt = x;
-                    x += c.size[x];
+    if (first_bound_parent != NONE) {
+        uint ch = first_bound_parent + 1u, end = first_bound_parent + sc.size[first_bound_parent], f = 0u;
+        while (ch < end) {
+            FUEL_STEP(&r.tf, f, SZ_BOUNDS);
+            if (kind_of(sc.head[ch]) == K_TRAIT_BOUND) {
+                uint t = bound_trait(sc.ppos, sc.pres, sc.pflags, nt, ch);
+                if (is_sizedness_lang(sc.lang, t)) {
+                    if ((flags_of(sc.head[ch]) & A_F_MAYBE) != 0u) relaxed = true; else explicit_ = true;
                 }
-                uint p = (bt == NONE) ? NONE : c.ppos[bt];
-                bool mine = p != NONE && (c.pflags[p] & PF_REST_MASK) == 0u && res_class(c.pres[p]) == RC_DEF &&
-                            c.nt.d0[res_payload(c.pres[p])].x == pdef_node;
+            }
+            ch += sc.size[ch];
+        }
+    }
+    uint wc = (where_owner == NONE) ? NONE : find_child(sc.head, sc.size, where_owner, K_WHERE, &r.tf);
+    if (wc != NONE && pdef_node != NONE) {
+        uint w = wc + 1u, wend = wc + sc.size[wc], fw = 0u;
+        while (w < wend) {
+            FUEL_STEP(&r.tf, fw, SZ_WHERE);
+            if (kind_of(sc.head[w]) == K_WHERE_TYPE) {
+                uint bt = NONE, x = w + 1u, xend = w + sc.size[w], fx = 0u;
+                while (x < xend && bt == NONE) {
+                    FUEL_STEP(&r.tf, fx, SZ_WHERE_TY);
+                    if (is_ty_kind(kind_of(sc.head[x]))) bt = x;
+                    x += sc.size[x];
+                }
+                uint p = (bt == NONE) ? NONE : sc.ppos[bt];
+                bool mine = p != NONE && (sc.pflags[p] & PF_REST_MASK) == 0u && res_class(sc.pres[p]) == RC_DEF &&
+                            nt.d0[res_payload(sc.pres[p])].x == pdef_node;
                 if (mine) {
                     x = w + 1u;
                     fx = 0u;
                     while (x < xend) {
-                        FUEL_STEP(c.nt.fu, fx, SZ_WHERE_BOUND);
-                        if (kind_of(c.head[x]) == K_TRAIT_BOUND) {
-                            uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, x);
-                            if (is_sizedness(c, t)) {
-                                if ((flags_of(c.head[x]) & A_F_MAYBE) != 0u) relaxed = true; else explicit_ = true;
+                        FUEL_STEP(&r.tf, fx, SZ_WHERE_BOUND);
+                        if (kind_of(sc.head[x]) == K_TRAIT_BOUND) {
+                            uint t = bound_trait(sc.ppos, sc.pres, sc.pflags, nt, x);
+                            if (is_sizedness_lang(sc.lang, t)) {
+                                if ((flags_of(sc.head[x]) & A_F_MAYBE) != 0u) relaxed = true; else explicit_ = true;
                             }
                         }
-                        x += c.size[x];
+                        x += sc.size[x];
                     }
                 }
             }
-            w += c.size[w];
+            w += sc.size[w];
         }
     }
-    return explicit_ ? 2u : (relaxed ? 1u : 0u);
+    r.v = explicit_ ? 2u : (relaxed ? 1u : 0u);
+    return r;
+}
+
+TY_INLINE uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, uint where_owner, uint pdef_node) {
+    SizedCtx sc = {c.head, c.size, c.ppos, c.pres, c.pflags,
+                   {c.nt.ekey, c.nt.eval, c.nt.seg, c.nt.d1, c.nt.d0, c.nt.sb}, c.lang};
+    PredU32F r = sizedness_of_bounds_ool(sc, first_bound_parent, where_owner, pdef_node, *c.nt.fu);
+    *c.nt.fu = r.tf;
+    return r.v;
 }
 
 // Sizedness among a trait's supertrait bounds (including `where Self: ..`).
-inline uint trait_self_sizedness(thread const PCtx& c, uint trait_node) {
+__attribute__((noinline)) PredU32F trait_self_sizedness_ool(thread const SizedCtx& sc, uint trait_node, TyFuel tf) {
+    PredU32F r = {0u, tf};
+    NameTab nt = {sc.tv.ekey, sc.tv.eval, sc.tv.seg, sc.tv.d1, sc.tv.d0, sc.tv.sb, &r.tf};
     bool relaxed = false, explicit_ = false;
-    SuperIter it = super_iter(c.size, trait_node);
+    SuperIter it = super_iter(sc.size, trait_node);
     for (uint f = 0u;;) {
-        FUEL_STEP(c.nt.fu, f, SUPERS);
-        uint b = next_super_bound(c.head, c.size, c.ppos, c.pres, it, c.nt.fu);
+        FUEL_STEP(&r.tf, f, SUPERS);
+        uint b = next_super_bound(sc.head, sc.size, sc.ppos, sc.pres, it, &r.tf);
         if (b == NONE) break;
-        uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, b);
-        if (is_sizedness(c, t)) {
-            if ((flags_of(c.head[b]) & A_F_MAYBE) != 0u) relaxed = true; else explicit_ = true;
+        uint t = bound_trait(sc.ppos, sc.pres, sc.pflags, nt, b);
+        if (is_sizedness_lang(sc.lang, t)) {
+            if ((flags_of(sc.head[b]) & A_F_MAYBE) != 0u) relaxed = true; else explicit_ = true;
         }
     }
-    return explicit_ ? 2u : (relaxed ? 1u : 0u);
+    r.v = explicit_ ? 2u : (relaxed ? 1u : 0u);
+    return r;
+}
+
+TY_INLINE uint trait_self_sizedness(thread const PCtx& c, uint trait_node) {
+    SizedCtx sc = {c.head, c.size, c.ppos, c.pres, c.pflags,
+                   {c.nt.ekey, c.nt.eval, c.nt.seg, c.nt.d1, c.nt.d0, c.nt.sb}, c.lang};
+    PredU32F r = trait_self_sizedness_ool(sc, trait_node, *c.nt.fu);
+    *c.nt.fu = r.tf;
+    return r.v;
 }
 
 // The projection `<.. as Trait>::name`: the list `[Self, args..]` of the trait that owns `name`, from the bound's own
 // trait ref `bound_list` and the supertrait hops. Writes the list into the row's `lsc` slot and a type request. The
 // arguments are read where they are, each by a walk back through the hops (`shorthand.rs`, the CPU twin); a list wider
 // than a row's slot (`LK`) sets status bit 4096 in the count pass (the stage fails) instead of losing the rest.
-inline bool put_projection(
+TY_INLINE bool put_projection(
     thread const PCtx& c, thread Rows& r, uint owner, uint tags, uint bound_node, uint tdef, uint bound_list,
     uint name, uint term
 ) {
@@ -192,7 +238,7 @@ inline bool put_projection(
 }
 
 // Rows of one source node.
-inline void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
+TY_INLINE void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
     uint k = kind_of(c.head[s]);
     if (k == K_TRAIT_BOUND) {
         uint par = c.parent[s];

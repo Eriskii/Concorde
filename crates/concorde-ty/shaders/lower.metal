@@ -21,23 +21,23 @@ struct Lw {
 
 // Results are applied by `ty_finish`, never in this dispatch: another thread reading `out` must see the same value
 // whatever the timing, so a node completes in the same round every run.
-inline void set_out(thread Lw& s, uint v) {
+TY_INLINE void set_out(thread Lw& s, uint v) {
     s.imm[s.w] = v;
     s.tmode[s.w] = 6u;
 }
-inline void req_type(thread Lw& s, uint kind, uint a, uint b, uint flags) {
+TY_INLINE void req_type(thread Lw& s, uint kind, uint a, uint b, uint flags) {
     s.treq[s.w] = uint4(kind, a, b, flags);
     s.tmode[s.w] = 1u;
 }
 // A list request from `row`, with `mode` telling what to do with the list id.
-inline void req_list(thread Lw& s, uint n, uint mode) {
+TY_INLINE void req_list(thread Lw& s, uint n, uint mode) {
     s.lreq[s.w] = uint2(s.row_off, n);
     s.tmode[s.w] = mode;
 }
 
 // The const parameter named `sym` visible from `node` (its node, NONE if none): the generics of the enclosing owner
 // and of its parent owner.
-inline uint find_const_param(
+TY_INLINE uint find_const_param(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
     uint node, uint sym, thread TyFuel* fu
 ) {
@@ -59,7 +59,7 @@ inline uint find_const_param(
 
 // The W node of kid `i` of node `w`. A use site whose missing arguments have instances (`winst[w].y`, an offset; see
 // `inst.metal`) reads them from the copies of their defaults, its kids from `dfirst` on.
-inline uint kid_node(device const uint* wkids, device const uint2* winst, uint w, uint kid0, uint i, uint dfirst) {
+TY_INLINE uint kid_node(device const uint* wkids, device const uint2* winst, uint w, uint kid0, uint i, uint dfirst) {
     uint t = w + wkids[kid0 + i];
     uint d = winst[w].y;
     return (d != NONE && i >= dfirst) ? t + d : t;
@@ -67,7 +67,7 @@ inline uint kid_node(device const uint* wkids, device const uint2* winst, uint w
 
 // The first kid of a use site that is a missing argument's default: a plain path's kids are [explicit.., defaults..]
 // (`winfo.x` explicit), a trait ref's [self?, explicit.., defaults..] (`winfo.x` start, `winfo.y` explicit).
-inline uint first_default(uint op, uint4 info) {
+TY_INLINE uint first_default(uint op, uint4 info) {
     return (op == OP_BOUND || op == OP_TRAITREF) ? info.x + info.y : info.x;
 }
 
@@ -75,7 +75,7 @@ inline uint first_default(uint op, uint4 info) {
 // is not done). A plain path's kids are the arguments in order. For a trait ref, index 0 is `Self`, the bound's self
 // type (self code `winfo.w`: 0 the first kid, 1 the parent type parameter, 2 the trait's `Self`), and parameter `k`
 // is its kid `start + k - 1`.
-inline uint env_arg(
+TY_INLINE uint env_arg(
     device const uint4* wrec, device const uint4* winfo, device const uint* wkids, device const uint2* winst,
     device const uint* out, device const uint* parent, device const uint* pout, uint u, uint k
 ) {

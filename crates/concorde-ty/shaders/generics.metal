@@ -42,7 +42,7 @@ kernel void ty_param_fin(
     pout[node] = (kind_of(head[node]) == K_TYPE_PARAM) ? tres[q] : (CONST_TAG | lres[q]);
 }
 
-inline uint push_params(
+TY_INLINE uint push_params(
     device const uint* head, device const uint* size, device const uint* pout, device uint* row, uint room,
     uint owner, uint count, thread TyFuel* fu
 ) {

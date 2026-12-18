@@ -131,9 +131,9 @@ jobs:
         if: steps.metal.outputs.has_metal == 'true'
         run: |
           set -euo pipefail
-          cargo test --release -p concorde-gpu --test ops --test scan --test reduce --test compact --test radix --test pipeline -- --test-threads=1
+          cargo test --release -p concorde-gpu --test call_conv --test ops --test scan --test reduce --test compact --test radix --test pipeline -- --test-threads=1
           cargo test --release -p concorde-resolve --test cpu_vs_gpu --test rules --test std_spot --test determinism --test bodies --test heads -- --test-threads=1
-          cargo test --release -p concorde-ty --test interner --test index --test binder --test bare_dyn --test defaults --test determinism --test shorthand -- --test-threads=1
+          cargo test --release --no-fail-fast -p concorde-ty --test interner --test index --test binder --test bare_dyn --test defaults --test determinism --test shorthand -- --test-threads=1
           cargo test --release -p concorde-ty --test shorthand std_graph -- --ignored --nocapture --test-threads=1
 
       - name: 7-target std typeck & borrowck audit

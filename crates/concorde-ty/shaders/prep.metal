@@ -8,7 +8,7 @@
 // ---- classification ----------------------------------------------------------------------------------------------
 
 // The lowering op of arena node n, or 0 if it is not a W node.
-inline uint w_op(device const uint* head, device const uint* parent, device const uint* size, uint n, thread TyFuel* fu) {
+TY_INLINE uint w_op(device const uint* head, device const uint* parent, device const uint* size, uint n, thread TyFuel* fu) {
     uint h = head[n];
     switch (kind_of(h)) {
         case K_TY_PATH: {

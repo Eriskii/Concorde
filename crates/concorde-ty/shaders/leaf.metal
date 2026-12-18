@@ -8,7 +8,7 @@
 
 struct LeafParams { uint n_syms_unused; uint pad0; uint pad1; uint pad2; };
 
-inline uint abi_code_of(device const uchar* src, uint lo, uint hi) {
+TY_INLINE uint abi_code_of(device const uchar* src, uint lo, uint hi) {
     // `lo..hi` is the string literal including its quotes.
     uint n = hi - lo - 2u;
     for (uint c = 0u; c < N_ABI; c++) {  // fuel: bounded
@@ -21,7 +21,7 @@ inline uint abi_code_of(device const uchar* src, uint lo, uint hi) {
     return N_ABI;  // "other"
 }
 
-inline uint digit_value(uchar ch) {
+TY_INLINE uint digit_value(uchar ch) {
     if (ch >= '0' && ch <= '9') return uint(ch - '0');
     if (ch >= 'a' && ch <= 'f') return 10u + uint(ch - 'a');
     if (ch >= 'A' && ch <= 'F') return 10u + uint(ch - 'A');
@@ -29,7 +29,7 @@ inline uint digit_value(uchar ch) {
 }
 
 // Value of an integer literal token (digits, `_`, base prefix, suffix), as 64 bits.
-inline ulong int_literal(device const uchar* src, uint lo, uint hi, thread TyFuel* fu) {
+TY_INLINE ulong int_literal(device const uchar* src, uint lo, uint hi, thread TyFuel* fu) {
     uint i = lo;
     uint base = 10u;
     if (hi - lo > 2u && src[lo] == '0') {
@@ -51,7 +51,7 @@ inline ulong int_literal(device const uchar* src, uint lo, uint hi, thread TyFue
 }
 
 // Value of `<int_prim>::MAX`, `<int_prim>::MIN`, or `<int_prim>::BITS` (if it fits in 64 bits, sign-extended).
-inline bool prim_int_const(uint ty_sym, device const uchar* src, uint lo, uint hi, thread ulong& out) {
+TY_INLINE bool prim_int_const(uint ty_sym, device const uchar* src, uint lo, uint hi, thread ulong& out) {
     uint len = hi - lo;
     uint item = 0u;  // 1 = MAX, 2 = MIN, 3 = BITS
     if (len == 3u && src[lo] == 'M' && src[lo + 1u] == 'A' && src[lo + 2u] == 'X') item = 1u;
@@ -77,20 +77,20 @@ inline bool prim_int_const(uint ty_sym, device const uchar* src, uint lo, uint h
     if (item == 2u) {
         if (!sig) { out = 0ul; return true; }
         if (bits > 64u) return false;
-        out = ulong(0) - (1ul << (bits - 1u));
+        out = ulong(0) - (ulong(1) << (bits - 1u));
         return true;
     }
     if (bits > 64u) return false;
     if (sig) {
-        out = (1ul << (bits - 1u)) - 1ul;
+        out = (ulong(1) << (bits - 1u)) - ulong(1);
     } else {
-        out = (bits == 64u) ? ~0ul : ((1ul << bits) - 1ul);
+        out = (bits == 64u) ? ~ulong(0) : ((ulong(1) << bits) - ulong(1));
     }
     return true;
 }
 
 // 128-bit `<u128|i128>::{MAX, MIN}` values that do not fit in 64 bits; in all four cases words 1 and 2 match.
-inline bool prim_int_const_128(
+TY_INLINE bool prim_int_const_128(
     uint ty_sym, device const uchar* src, uint lo, uint hi, bool neg, thread uint4& out
 ) {
     if (ty_sym != SYM_U128 && ty_sym != SYM_I128) return false;
@@ -112,7 +112,7 @@ inline bool prim_int_const_128(
     return false;
 }
 
-inline uint4 const_leaf(
+TY_INLINE uint4 const_leaf(
     device const uchar* tkind, device const uint* taux, device const uint* tlo_b, device const uint* thi_b,
     device const uchar* src, uint lo, uint hi, thread TyFuel* fu
 ) {
@@ -180,7 +180,7 @@ inline uint4 const_leaf(
 }
 
 // Header word of a signature from the FN item (`fnode`) or the fn pointer type itself.
-inline uint sig_header(
+TY_INLINE uint sig_header(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
     device const uint* tlo_b, device const uint* thi_b, device const uchar* src, uint holder, bool is_item,
     thread TyFuel* fu

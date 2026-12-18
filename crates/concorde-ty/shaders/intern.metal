@@ -23,7 +23,7 @@
 struct IParams { uint ty_mask; uint ty_cap; uint l_mask; uint l_cap; uint pool_cap; uint pad0; uint pad1; uint pad2; };
 // ctl: [0] next type id, [1] next pool word, [2] status (1 type table full, 2 list table full, 4 probe overflow)
 
-inline uint mix1(uint h, uint v) {
+TY_INLINE uint mix1(uint h, uint v) {
     h ^= v;
     h *= 0x9E3779B1u;
     h ^= h >> 15;
@@ -32,7 +32,7 @@ inline uint mix1(uint h, uint v) {
     return h;
 }
 
-inline uint hash_ty(uint4 r) { return mix1(mix1(mix1(0x1234567u, r.x), r.y), r.z); }
+TY_INLINE uint hash_ty(uint4 r) { return mix1(mix1(mix1(0x1234567u, r.x), r.y), r.z); }
 
 kernel void ty_tab_init(
     device uint* ty_tab [[buffer(0)]],
@@ -152,7 +152,7 @@ kernel void ty_resolve(
 // ---- lists -------------------------------------------------------------------------------------------------------
 // A request is (offset into `lsc`, length); length NO_REQ means no request, 0 the empty list (no table access).
 
-inline uint hash_list(device const uint* e, uint n, thread TyFuel* fu) {
+TY_INLINE uint hash_list(device const uint* e, uint n, thread TyFuel* fu) {
     uint h = mix1(0x7654321u, n);
     for (uint k = 0u, f = 0u; k < n; k++) {
         FUEL_STEP(fu, f, LIST_HASH);

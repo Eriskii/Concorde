@@ -12,7 +12,7 @@ struct NameTab {
 };
 
 // The assoc type named `name` of trait `tdef`, or NONE.
-inline uint lookup_assoc_ty(thread const NameTab& t, uint tdef, uint name) {
+TY_INLINE uint lookup_assoc_ty(thread const NameTab& t, uint tdef, uint name) {
     uint c = t.d1[tdef].y;
     if (c == NONE) return NONE;
     ulong key = (ulong(c) << (t.sb + 2u)) | (ulong(NS_TYPE) << t.sb) | ulong(name);
@@ -31,7 +31,7 @@ inline uint lookup_assoc_ty(thread const NameTab& t, uint tdef, uint name) {
 }
 
 // The trait a bound names (its path is a header path with a DEF resolution), or NONE.
-inline uint bound_trait(
+TY_INLINE uint bound_trait(
     device const uint* ppos, device const uint* pres, device const uint* pflags, thread const NameTab& t, uint b
 ) {
     uint p = ppos[b];
@@ -53,13 +53,13 @@ struct SuperIter {
     uint xend;
 };
 
-inline SuperIter super_iter(device const uint* size, uint trait_node) {
+TY_INLINE SuperIter super_iter(device const uint* size, uint trait_node) {
     SuperIter it = {trait_node + 1u, trait_node + size[trait_node], 0u, 0u, 0u, 0u};
     return it;
 }
 
 // The next supertrait bound node of a trait, or NONE when exhausted (or out of fuel).
-inline uint next_super_bound(
+TY_INLINE uint next_super_bound(
     device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
     thread SuperIter& it, thread TyFuel* fu
 ) {
@@ -115,25 +115,56 @@ inline uint next_super_bound(
     return NONE;
 }
 
+// Out-of-line read-only table view (no `thread` pointer) and return structs (by-value `TyFuel`: docs/GPU-SAFETY.md).
+struct NameTabVal {
+    device const ulong* ekey;
+    device const uint* eval;
+    device const uint2* seg;
+    device const uint4* d1;
+    device const uint4* d0;
+    uint sb;
+};
+
+struct AssocF {
+    uint item;
+    uint h0;
+    uint h1;
+    uint h2;
+    uint nh;
+    TyFuel tf;
+};
+
+struct ParamBoundF {
+    uint bound;
+    uint item;
+    uint h0;
+    uint h1;
+    uint h2;
+    uint nh;
+    TyFuel tf;
+};
+
 // Finds the assoc type `name` in trait `t0` or its supertraits (depth <= 3). Fills `hops` with the supertrait bound
 // nodes on the way (their trait refs, lowered with `Self`, give each step's arguments) and returns the item.
-inline uint find_assoc(
+__attribute__((noinline)) AssocF find_assoc_ool(
     device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
-    device const uint* pflags, thread const NameTab& t, uint t0, uint name, thread uint* hops, thread uint& nh
+    device const uint* pflags, thread const NameTabVal& tv, uint t0, uint name, TyFuel tf
 ) {
-    nh = 0u;
+    AssocF r = {NONE, 0u, 0u, 0u, 0u, tf};
+    NameTab t = {tv.ekey, tv.eval, tv.seg, tv.d1, tv.d0, tv.sb, &r.tf};
     uint a = lookup_assoc_ty(t, t0, name);
-    if (a != NONE) return a;
+    if (a != NONE) { r.item = a; return r; }
+    uint hops[3] = {0u, 0u, 0u};
     SuperIter it[3];
     uint depth = 0u;
     it[0] = super_iter(size, t.d0[t0].x);
     for (uint f = 0u;;) {
-        FUEL_STEP(t.fu, f, ASSOC_SEARCH);
+        FUEL_STEP(&r.tf, f, ASSOC_SEARCH);
         SuperIter cur = it[depth];
-        uint b = next_super_bound(head, size, ppos, pres, cur, t.fu);
+        uint b = next_super_bound(head, size, ppos, pres, cur, &r.tf);
         it[depth] = cur;
         if (b == NONE) {
-            if (depth == 0u) return NONE;
+            if (depth == 0u) return r;
             depth--;
             continue;
         }
@@ -141,76 +172,109 @@ inline uint find_assoc(
         if (t1 == NONE) continue;
         hops[depth] = b;
         a = lookup_assoc_ty(t, t1, name);
-        if (a != NONE) { nh = depth + 1u; return a; }
+        if (a != NONE) {
+            r.item = a;
+            r.h0 = hops[0];
+            r.h1 = hops[1];
+            r.h2 = hops[2];
+            r.nh = depth + 1u;
+            return r;
+        }
         if (depth < 2u) {
             depth++;
             it[depth] = super_iter(size, t.d0[t1].x);
         }
     }
-    return NONE;
+    return r;
+}
+
+TY_INLINE uint find_assoc(
+    device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
+    device const uint* pflags, thread const NameTab& t, uint t0, uint name, thread uint* hops, thread uint& nh
+) {
+    NameTabVal tv = {t.ekey, t.eval, t.seg, t.d1, t.d0, t.sb};
+    AssocF r = find_assoc_ool(head, size, ppos, pres, pflags, tv, t0, name, *t.fu);
+    *t.fu = r.tf;
+    nh = r.nh;
+    if (r.nh > 0u) hops[0] = r.h0;
+    if (r.nh > 1u) hops[1] = r.h1;
+    if (r.nh > 2u) hops[2] = r.h2;
+    return r.item;
 }
 
 // The first bound in scope of a type parameter (`target_cls == RC_DEF`, `target == pnode`) or `Self`
 // (`target_cls == RC_SELF_TY_PARAM`, or `target_cls == RC_SELF_TY_ALIAS` with `target == impl_def`) that provides
 // `name`: the parameter's own bounds (for `RC_DEF`), then `where ...: ..` clauses of the enclosing owner and of its
 // parent owner. Returns the bound node.
-inline uint find_param_bound(
+__attribute__((noinline)) ParamBoundF find_param_bound_ool(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* ppos,
-    device const uint* pres, device const uint* pflags, thread const NameTab& t, uint at_node, uint target_cls,
-    uint target, uint name, thread uint* hops, thread uint& nh, thread uint& item
+    device const uint* pres, device const uint* pflags, thread const NameTabVal& tv, uint at_node, uint target_cls,
+    uint target, uint name, TyFuel tf
 ) {
+    ParamBoundF r = {NONE, NONE, 0u, 0u, 0u, 0u, tf};
+    NameTab t = {tv.ekey, tv.eval, tv.seg, tv.d1, tv.d0, tv.sb, &r.tf};
+    uint hops[3] = {0u, 0u, 0u};
+    uint nh = 0u;
     // The parameter's own bounds.
     if (target_cls == RC_DEF) {
         uint c = target + 1u, end = target + size[target], f = 0u;
         while (c < end) {
-            FUEL_STEP(t.fu, f, PB_KIDS);
+            FUEL_STEP(&r.tf, f, PB_KIDS);
             if (kind_of(head[c]) == K_TRAIT_BOUND) {
                 uint tr = bound_trait(ppos, pres, pflags, t, c);
                 if (tr != NONE) {
-                    item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
-                    if (item != NONE) return c;
+                    uint item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
+                    if (item != NONE) {
+                        r.bound = c; r.item = item;
+                        r.h0 = hops[0]; r.h1 = hops[1]; r.h2 = hops[2]; r.nh = nh;
+                        return r;
+                    }
                 }
             }
             c += size[c];
         }
     }
     // Where clauses of the enclosing owners.
-    uint owner = enclosing_owner(head, parent, at_node, t.fu);
+    uint owner = enclosing_owner(head, parent, at_node, &r.tf);
     for (uint level = 0u; level < 2u && owner != NONE; level++) {  // fuel: bounded
-        uint wc = find_child(head, size, owner, K_WHERE, t.fu);
+        uint wc = find_child(head, size, owner, K_WHERE, &r.tf);
         if (wc != NONE) {
             uint w = wc + 1u, wend = wc + size[wc], fw = 0u;
             while (w < wend) {
-                FUEL_STEP(t.fu, fw, PB_WHERE);
+                FUEL_STEP(&r.tf, fw, PB_WHERE);
                 if (kind_of(head[w]) == K_WHERE_TYPE) {
                     uint bt = NONE, x = w + 1u, xend = w + size[w], fx = 0u;
                     while (x < xend && bt == NONE) {
-                        FUEL_STEP(t.fu, fx, PB_WHERE_TY);
+                        FUEL_STEP(&r.tf, fx, PB_WHERE_TY);
                         if (is_ty_kind(kind_of(head[x]))) bt = x;
                         x += size[x];
                     }
                     uint p = (bt == NONE) ? NONE : ppos[bt];
                     bool match = false;
                     if (p != NONE && (pflags[p] & PF_REST_MASK) == 0u) {
-                        uint r = pres[p];
+                        uint rv = pres[p];
                         if (target_cls == RC_DEF) {
-                            match = res_class(r) == RC_DEF && t.d0[res_payload(r)].x == target;
+                            match = res_class(rv) == RC_DEF && t.d0[res_payload(rv)].x == target;
                         } else if (target_cls == RC_SELF_TY_PARAM) {
-                            match = res_class(r) == RC_SELF_TY_PARAM;
+                            match = res_class(rv) == RC_SELF_TY_PARAM;
                         } else if (target_cls == RC_SELF_TY_ALIAS) {
-                            match = res_class(r) == RC_SELF_TY_ALIAS && res_payload(r) == target;
+                            match = res_class(rv) == RC_SELF_TY_ALIAS && res_payload(rv) == target;
                         }
                     }
                     if (match) {
                         x = w + 1u;
                         fx = 0u;
                         while (x < xend) {
-                            FUEL_STEP(t.fu, fx, PB_WHERE_BOUND);
+                            FUEL_STEP(&r.tf, fx, PB_WHERE_BOUND);
                             if (kind_of(head[x]) == K_TRAIT_BOUND) {
                                 uint tr = bound_trait(ppos, pres, pflags, t, x);
                                 if (tr != NONE) {
-                                    item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
-                                    if (item != NONE) return x;
+                                    uint item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
+                                    if (item != NONE) {
+                                        r.bound = x; r.item = item;
+                                        r.h0 = hops[0]; r.h1 = hops[1]; r.h2 = hops[2]; r.nh = nh;
+                                        return r;
+                                    }
                                 }
                             }
                             x += size[x];
@@ -222,12 +286,27 @@ inline uint find_param_bound(
         }
         owner = parent_owner(head, parent, owner);
     }
-    item = NONE;
-    return NONE;
+    return r;
+}
+
+TY_INLINE uint find_param_bound(
+    device const uint* head, device const uint* parent, device const uint* size, device const uint* ppos,
+    device const uint* pres, device const uint* pflags, thread const NameTab& t, uint at_node, uint target_cls,
+    uint target, uint name, thread uint* hops, thread uint& nh, thread uint& item
+) {
+    NameTabVal tv = {t.ekey, t.eval, t.seg, t.d1, t.d0, t.sb};
+    ParamBoundF r = find_param_bound_ool(head, parent, size, ppos, pres, pflags, tv, at_node, target_cls, target, name, *t.fu);
+    *t.fu = r.tf;
+    item = r.item;
+    nh = r.nh;
+    if (r.nh > 0u) hops[0] = r.h0;
+    if (r.nh > 1u) hops[1] = r.h1;
+    if (r.nh > 2u) hops[2] = r.h2;
+    return r.bound;
 }
 
 // Flags of a list element: a type id, or a tagged const.
-inline uint elem_flags(device const uint4* ents, device const uint* pool, uint e) {
+TY_INLINE uint elem_flags(device const uint4* ents, device const uint* pool, uint e) {
     if (e == UNSET) return 0u;
     if ((e & CONST_TAG) != 0u) {
         uint c = e & ~CONST_TAG;
@@ -242,7 +321,7 @@ inline uint elem_flags(device const uint4* ents, device const uint* pool, uint e
 
 // The parameter index a hop's argument `e` names (`Self` is 0; a supertrait bound's arguments speak of the sub-trait's
 // parameters), NONE for any other type or const (CPU twin `shorthand::hop_param`).
-inline uint hop_param(device const uint4* ents, device const uint* pool, uint e) {
+TY_INLINE uint hop_param(device const uint4* ents, device const uint* pool, uint e) {
     if ((e & CONST_TAG) != 0u) {
         uint c = e & ~CONST_TAG;
         return pool[c] == CK_PARAM ? pool[c + 1u] : NONE;
@@ -252,14 +331,14 @@ inline uint hop_param(device const uint4* ents, device const uint* pool, uint e)
 }
 
 // What a hop's argument `e` that names no parameter is: itself, or the shorthand error when a parameter is inside.
-inline uint hop_other(device const uint4* ents, uint e) {
+TY_INLINE uint hop_other(device const uint4* ents, uint e) {
     return ((e & CONST_TAG) == 0u && (ents[e].w & TF_HAS_PARAM) != 0u) ? TY_ERR0 + ERR_ASSOC_SHORTHAND : e;
 }
 
 // The row a shorthand path's W node needs past `ROW_SLACK` over its `nk` kids (kid entries nobody reads make it): the
 // trait ref of the item's trait and the item's own arguments (`Self::Name` in a trait of 9 parameters has no kid for
 // the trait's identity list). CPU twin `shorthand::row_pad`.
-inline uint shorthand_pad(device const uint4* d0, device const uint4* ginfo, uint4 info, uint nk) {
+TY_INLINE uint shorthand_pad(device const uint4* d0, device const uint4* ginfo, uint4 info, uint nk) {
     if ((info.x >> 28) == 0u || info.z != 0u || info.y == NONE) return 0u;
     uint tr = d0[info.y].w;
     if (tr == NONE) return 0u;

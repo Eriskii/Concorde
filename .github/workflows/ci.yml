@@ -46,23 +46,34 @@ jobs:
           objc.sel_registerName.restype = ctypes.c_void_p
           msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
           msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          msg_bool_i = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
           sel_name = objc.sel_registerName(b"name")
           sel_utf8 = objc.sel_registerName(b"UTF8String")
+          sel_unified = objc.sel_registerName(b"hasUnifiedMemory")
+          sel_family = objc.sel_registerName(b"supportsFamily:")
+
+          def describe(d):
+              ns = msg_ptr(d, sel_name)
+              name = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<unknown>"
+              extra = []
+              try:
+                  extra.append(f"unified={bool(msg_bool(d, sel_unified))}")
+                  fams = [k for k, v in (("Mac2", 2002), ("Apple7", 1007), ("Apple8", 1008), ("Apple9", 1009)) if msg_bool_i(d, sel_family, v)]
+                  extra.append(f"families={fams}")
+              except Exception:
+                  pass
+              return f"{name} ({', '.join(extra)})" if extra else name
 
           devs = []
           arr = metal.MTLCopyAllDevices()
           if arr:
               for i in range(cf.CFArrayGetCount(arr)):
-                  d = cf.CFArrayGetValueAtIndex(arr, i)
-                  ns = msg_ptr(d, sel_name)
-                  s = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<unknown>"
-                  devs.append(s)
+                  devs.append(describe(cf.CFArrayGetValueAtIndex(arr, i)))
           if not devs:
               d = metal.MTLCreateSystemDefaultDevice()
               if d:
-                  ns = msg_ptr(d, sel_name)
-                  s = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<default>"
-                  devs.append(s)
+                  devs.append(describe(d))
           has_metal = "true" if devs else "false"
           print(f"Detected Metal devices ({len(devs)}): {devs or ['NONE (0-GPU headless VM)']}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -115,6 +126,15 @@ jobs:
         if: steps.metal.outputs.has_metal == 'true'
         run: |
           cargo test --release -p concorde-codegen --test elf --test elf_verify --test x86_twin -- --test-threads=1
+
+      - name: Verify Metal primitives, resolver, and type-header GPU twins
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          set -euo pipefail
+          cargo test --release -p concorde-gpu --test ops --test scan --test reduce --test compact --test radix --test pipeline -- --test-threads=1
+          cargo test --release -p concorde-resolve --test cpu_vs_gpu --test rules --test std_spot --test determinism --test bodies --test heads -- --test-threads=1
+          cargo test --release -p concorde-ty --test interner --test index --test binder --test bare_dyn --test defaults --test determinism --test shorthand -- --test-threads=1
+          cargo test --release -p concorde-ty --test shorthand std_graph -- --ignored --nocapture --test-threads=1
 
       - name: 7-target std typeck & borrowck audit
         if: steps.metal.outputs.has_metal == 'true'

@@ -214,13 +214,14 @@ impl Parser {
         lim: ParseLimits,
         scratch: Option<FragScratch>,
     ) -> Result<(ParseResult, usize), String> {
-        let (trees, att, pending) = self.deep_begin(ctx, tokens, entries, lim, scratch)?;
+        let (trees, att, pending) = self.deep_begin(ctx, tokens, entries, lim, scratch, None)?;
         self.deep_end(ctx, tokens, entries, &trees, att, pending)
     }
 
     /// The first attempt of a deep batch, committed: the token trees in a command buffer of their own (a retry reuses
-    /// them), then the passes. A batch of more than `MAX_DEEP_TOKENS` tokens commits nothing (`deep_end` parses it on
-    /// the CPU).
+    /// them), then the passes. With `after`, a 1-word dependency read of `after` is encoded before the `lo` iota so
+    /// Metal serializes this batch after the prior batch's last write instead of overlapping and thrashing GPU cache.
+    /// A batch of more than `MAX_DEEP_TOKENS` tokens commits nothing (`deep_end` parses it on the CPU).
     pub(crate) fn deep_begin(
         &self,
         ctx: &MetalContext,
@@ -228,8 +229,13 @@ impl Parser {
         entries: &GpuBuffer<u32>,
         lim: ParseLimits,
         scratch: Option<FragScratch>,
+        after: Option<&GpuBuffer<u32>>,
     ) -> Result<(TokenTrees, Option<Attempt>, Vec<PendingBatch>), String> {
         let first = ctx.begin_batch()?;
+        if let Some(dep) = after {
+            ops::encode_copy_u32(ctx, &first, dep, tokens.lo, 1)?;
+        }
+        ops::encode_iota_u32(ctx, &first, tokens.lo, tokens.n, 0)?;
         let trees = encode_token_trees(ctx, &first, tokens)?;
         if tokens.n > max_deep_tokens() || trees_ms(tokens.n) > concorde_gpu::safety::TARGET_MS {
             // The trees' command buffer is dropped uncommitted: nothing runs.
@@ -504,6 +510,14 @@ pub(crate) struct Attempt {
     pool: Pool,
     lay: Layout,
     lim: ParseLimits,
+}
+
+impl Attempt {
+    /// A buffer written by the last kernel (`syn_relocate`) of this attempt's final command buffer, for ordering a
+    /// subsequent GPU fragment batch strictly after it via Metal hazard tracking.
+    pub(crate) fn done_buf(&self) -> &GpuBuffer<u32> {
+        &self.pass.ast.head
+    }
 }
 
 /// `syn_deep_queue` over every record of the pool (`count_only`: into `CTL_PROBE` instead of the queue), right after

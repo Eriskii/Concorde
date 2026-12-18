@@ -211,9 +211,17 @@ impl Interner {
         batch.set_bytes(4, &self.params);
         batch.dispatch_threads(self.ty_tab.len().max(self.l_tab.len()), 256);
         let seeds = crate::header::preseeded();
-        let req = ctx.upload_slice(&seeds)?;
-        let res = ctx.scratch::<u32>(batch, seeds.len())?;
-        self.encode_types(ctx, batch, &req, &res, seeds.len())?;
+        assert!(seeds.len() <= 64);
+        let mut seed_arr = [[0u32; 4]; 64];
+        seed_arr[..seeds.len()].copy_from_slice(&seeds);
+        batch.bind_pipeline(ctx.pipeline("ty_seed"));
+        batch.set_bytes(0, &seed_arr);
+        batch.set_buffer(1, &self.ty_tab);
+        batch.set_buffer(2, &self.ents);
+        batch.set_buffer(3, &self.ctl);
+        batch.set_bytes(4, &self.params);
+        batch.set_bytes(5, &(seeds.len() as u32));
+        batch.dispatch_threads(1, 1);
         Ok(())
     }
 

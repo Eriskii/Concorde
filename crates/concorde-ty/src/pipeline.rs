@@ -243,12 +243,15 @@ impl Prep<'_> {
         let (input, l, pp) = (self.input, self.l, self.pp);
         let (r, a, n, it) = (input.res, input.arena, input.n_nodes, &l.interner);
         l.interner.encode_init(ctx, b)?;
-        ops::encode_fill_u32(ctx, b, &l.wpos, n, NONE)?;
-        ops::encode_fill_u32(ctx, b, &l.ppos, n, NONE)?;
-        ops::encode_fill_u32(ctx, b, &l.pout, n, NONE)?;
-        ops::encode_fill_u32(ctx, b, &l.gident, n, NONE)?;
-        ops::encode_fill_u32(ctx, b, &l.dof, n, NONE)?;
-        ops::encode_fill_u32(ctx, b, &l.lang_tok, n, NONE)?;
+        thr(ctx, b, "ty_fill_nodes", n, |b| {
+            b.set_buffer(0, &l.wpos);
+            b.set_buffer(1, &l.ppos);
+            b.set_buffer(2, &l.pout);
+            b.set_buffer(3, &l.gident);
+            b.set_buffer(4, &l.dof);
+            b.set_buffer(5, &l.lang_tok);
+            b.set_bytes(6, &(n as u32));
+        });
         let paths = Len::device_at(&r.counts_aligned, slot::PATHS * slot::STRIDE, r.limits.paths);
         let launch = Launch::plan(ctx, b, paths)?;
         launch.run(ctx, b, "ty_pathmap", 2, |b| {
@@ -301,6 +304,7 @@ impl Prep<'_> {
                         wflag: &GpuBuffer<u32>,
                         pflag: &GpuBuffer<u32>,
                         oflag: &GpuBuffer<u32>,
+                        sflag: &GpuBuffer<u32>,
                         base: usize,
                         len: usize| {
             thr(ctx, b, "ty_classify", len, |b| {
@@ -313,22 +317,34 @@ impl Prep<'_> {
                 b.set_buffer(6, oflag);
                 b.set_bytes(7, &pp);
                 b.set_bytes(8, &(base as u32));
+                b.set_buffer(9, sflag);
                 it.bind_fuel(b, "ty_classify");
             });
         };
         if k == 1 {
             sub.fit(ctx, it, b, &fuel::PREP_CLASSIFY)?;
-            let (wflag, pflag, oflag) = (ctx.scratch::<u32>(b, n)?, ctx.scratch::<u32>(b, n)?, ctx.scratch::<u32>(b, n)?);
-            dispatch(b, &wflag, &pflag, &oflag, 0, n);
+            let (wflag, pflag, oflag, sflag) = (
+                ctx.scratch::<u32>(b, n)?,
+                ctx.scratch::<u32>(b, n)?,
+                ctx.scratch::<u32>(b, n)?,
+                ctx.scratch::<u32>(b, n)?,
+            );
+            dispatch(b, &wflag, &pflag, &oflag, &sflag, 0, n);
             compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
             drop(wflag);
             compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
             drop(pflag);
             compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
             drop(oflag);
+            compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
+            drop(sflag);
         } else {
-            let (wflag, pflag, oflag) =
-                (ctx.alloc_buffer::<u32>(n)?, ctx.alloc_buffer::<u32>(n)?, ctx.alloc_buffer::<u32>(n)?);
+            let (wflag, pflag, oflag, sflag) = (
+                ctx.alloc_buffer::<u32>(n)?,
+                ctx.alloc_buffer::<u32>(n)?,
+                ctx.alloc_buffer::<u32>(n)?,
+                ctx.alloc_buffer::<u32>(n)?,
+            );
             let per = n.div_ceil(k).max(1);
             let part_group = fuel::Group {
                 name: fuel::PREP_CLASSIFY.name,
@@ -342,11 +358,12 @@ impl Prep<'_> {
                     break;
                 }
                 sub.fit(ctx, it, b, &part_group)?;
-                dispatch(b, &wflag, &pflag, &oflag, base, len);
+                dispatch(b, &wflag, &pflag, &oflag, &sflag, base, len);
             }
             compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
             compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
             compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
+            compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
         }
         thr(ctx, b, "ty_clamp", 1, |b| {
             b.set_buffer(0, &l.cw);
@@ -354,6 +371,12 @@ impl Prep<'_> {
             b.set_buffer(2, &l.co);
             b.set_buffer(3, &l.status);
             b.set_bytes(4, &[lim.nw as u32, lim.np as u32, lim.no as u32, lim.kids as u32]);
+        });
+        thr(ctx, b, "ty_clamp1", 1, |b| {
+            b.set_buffer(0, &l.cs);
+            b.set_buffer(1, &l.status);
+            b.set_bytes(2, &(lim.ns as u32));
+            b.set_bytes(3, &64u32);
         });
         Ok(())
     }
@@ -646,6 +669,9 @@ impl Prep<'_> {
             });
         }
         ops::encode_fill_u32(ctx, b, &l.out, lim.nwt(), NONE)?;
+        let nw = Len::device(&l.cw, lim.nwt());
+        ops::encode_iota_u32(ctx, b, &l.active, nw, 0)?;
+        ops::encode_copy_u32(ctx, b, &l.cw, &l.cact, 1usize)?;
         Ok(())
     }
 }
@@ -672,16 +698,13 @@ fn encode_batch(
         let g = if first == 0 && run.batches == 1 { &fuel::ROUND_GROUP } else { &fuel::ROUND_LATER };
         sub.fit(ctx, it, &mut b, g)?;
         let te = Instant::now();
-        encode_rounds(ctx, &b, input, l, per.min(ROUNDS - first))?;
+        let first_round = (run.batches - 1) * ROUNDS + first;
+        encode_rounds(ctx, &b, input, l, per.min(ROUNDS - first), first_round)?;
         enc_ms += te.elapsed().as_secs_f64() * 1e3;
     }
     run.rounds_encode_ms.push(enc_ms);
-    sub.fit(ctx, it, &mut b, &fuel::PRED_FLAGS)?;
-    crate::preds::encode_pred_flags(ctx, &b, input, l)?;
     sub.fit(ctx, it, &mut b, &fuel::PREDS)?;
     crate::preds::encode_preds(ctx, &b, input, l)?;
-    sub.fit(ctx, it, &mut b, &fuel::IMPL_FLAGS)?;
-    crate::index::encode_impl_flags(ctx, &b, input, l)?;
     sub.fit(ctx, it, &mut b, &fuel::INDEX)?;
     crate::index::encode_index(ctx, &b, input, l)?;
     encode_unset(ctx, &b, l)?;

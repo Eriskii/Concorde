@@ -46,57 +46,172 @@ pub(crate) fn chunks_by_krate(bodies: &[Body], krate: &[u32], max_nodes: usize, 
     out
 }
 
-/// Node-budgeted single-crate contiguous chunk ranges for `run_typed_shared`:
+/// Single-pass chunk plan for `run_typed_shared`: contiguous crate-bounded chunk ranges, LPT-sorted mega-body chunk
+/// indices (`>= 2048` nodes), and immutable `(def, ret_override)` metadata slices for small-body (`< 256` nodes)
+/// chunks so the GPU feeder can evaluate signature/predicate suitability lazily without blocking CPU worker wakeup.
+pub(crate) struct ChunkPlan {
+    pub(crate) ranges: Vec<std::ops::Range<usize>>,
+    pub(crate) heavy: Vec<usize>,
+    pub(crate) gpu_meta: Vec<(u32, u32)>,
+    pub(crate) gpu_meta_ranges: Vec<std::ops::Range<usize>>,
+    pub(crate) any_gpu_cand: bool,
+}
+
+/// Node-budgeted single-crate contiguous chunk plan for `run_typed_shared`:
 /// - caps multi-body chunks at `max_nodes.min(3584)` AST nodes and `96` bodies (respecting explicit small caller
 ///   body caps `< 64` such as unit tests), keeping `std` at ~620 crate-contiguous chunks with warm `Solver` caches,
 /// - isolates genuine mega-bodies (`>= 2048` AST nodes, e.g. `regex_automata` DFAs) into solo 1-body chunks so LPT
 ///   dispatch starts them at `t = 0` without splitting normal `500–2000`-node `std` bodies across crate boundaries,
-/// - splits on crate boundaries so `Solver::set_krate` never clears its cache mid-chunk.
+/// - splits on crate boundaries so `Solver::set_krate` never clears its cache mid-chunk,
+/// - collects lightweight `(def, ret_override)` metadata for `< 256`-node chunks in the same pass when `collect_gpu`.
+pub(crate) fn plan_chunks(
+    bodies: &[Body],
+    krate: &[u32],
+    max_nodes: usize,
+    max_bodies: usize,
+    collect_gpu: bool,
+) -> ChunkPlan {
+    const MAX_NODES: usize = 3584;
+    const MAX_BODIES: usize = 96;
+    const GIANT_BODY_NODES: usize = 2048;
+    const GPU_MAX_BODY: usize = 256;
+    let node_cap = max_nodes.clamp(1, MAX_NODES);
+    let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
+    let solo_nodes = GIANT_BODY_NODES.min(node_cap);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(bodies.len() / 48 + 16);
+    let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
+    let mut gpu_meta: Vec<(u32, u32)> = if collect_gpu { Vec::with_capacity(bodies.len() / 2) } else { Vec::new() };
+    let mut gpu_meta_ranges: Vec<std::ops::Range<usize>> =
+        if collect_gpu { Vec::with_capacity(bodies.len() / 48 + 16) } else { Vec::new() };
+    let mut any_gpu_cand = false;
+
+    let (mut start, mut count, mut nodes, mut ck) = (0usize, 0usize, 0usize, None);
+    let (mut all_small, mut meta_lo) = (true, 0usize);
+
+    let flush = |start: usize,
+                 count: &mut usize,
+                 nodes: &mut usize,
+                 all_small: &mut bool,
+                 meta_lo: &mut usize,
+                 ranges: &mut Vec<std::ops::Range<usize>>,
+                 gpu_meta: &mut Vec<(u32, u32)>,
+                 gpu_meta_ranges: &mut Vec<std::ops::Range<usize>>,
+                 any_gpu_cand: &mut bool| {
+        if *count == 0 {
+            return;
+        }
+        ranges.push(start..start + *count);
+        if collect_gpu {
+            let need = (*count / 2).max(1);
+            if *all_small && gpu_meta.len() - *meta_lo >= need {
+                gpu_meta_ranges.push(*meta_lo..gpu_meta.len());
+                *any_gpu_cand = true;
+            } else {
+                gpu_meta.truncate(*meta_lo);
+                gpu_meta_ranges.push(0..0);
+            }
+        }
+        *count = 0;
+        *nodes = 0;
+        *all_small = true;
+        *meta_lo = gpu_meta.len();
+    };
+
+    for (i, b) in bodies.iter().enumerate() {
+        let bl = b.len();
+        let bk = krate.get(b.def as usize).copied();
+        if bl >= solo_nodes {
+            flush(
+                start,
+                &mut count,
+                &mut nodes,
+                &mut all_small,
+                &mut meta_lo,
+                &mut ranges,
+                &mut gpu_meta,
+                &mut gpu_meta_ranges,
+                &mut any_gpu_cand,
+            );
+            let c = ranges.len();
+            ranges.push(i..i + 1);
+            if bl >= GIANT_BODY_NODES {
+                heavy_scored.push((bl >= 4096, bk.unwrap_or(u32::MAX), bl, c));
+                if collect_gpu {
+                    gpu_meta_ranges.push(0..0);
+                }
+            } else if collect_gpu {
+                if bl > 0 && bl < GPU_MAX_BODY && b.n_unexpanded == 0 && !b.wk && b.ret_override != concorde_ty::consts::UNSET {
+                    let lo = gpu_meta.len();
+                    gpu_meta.push((b.def, b.ret_override));
+                    gpu_meta_ranges.push(lo..lo + 1);
+                    any_gpu_cand = true;
+                } else {
+                    gpu_meta_ranges.push(0..0);
+                }
+            }
+            start = i + 1;
+            ck = None;
+            meta_lo = gpu_meta.len();
+            continue;
+        }
+        if count > 0 && (nodes + bl > node_cap || count >= body_cap || bk != ck) {
+            flush(
+                start,
+                &mut count,
+                &mut nodes,
+                &mut all_small,
+                &mut meta_lo,
+                &mut ranges,
+                &mut gpu_meta,
+                &mut gpu_meta_ranges,
+                &mut any_gpu_cand,
+            );
+        }
+        if count == 0 {
+            start = i;
+            meta_lo = gpu_meta.len();
+            all_small = true;
+        }
+        ck = bk;
+        count += 1;
+        nodes += bl;
+        if collect_gpu && all_small {
+            if bl >= GPU_MAX_BODY {
+                all_small = false;
+                gpu_meta.truncate(meta_lo);
+            } else if bl > 0 && b.n_unexpanded == 0 && !b.wk && b.ret_override != concorde_ty::consts::UNSET {
+                gpu_meta.push((b.def, b.ret_override));
+            }
+        }
+    }
+    flush(
+        start,
+        &mut count,
+        &mut nodes,
+        &mut all_small,
+        &mut meta_lo,
+        &mut ranges,
+        &mut gpu_meta,
+        &mut gpu_meta_ranges,
+        &mut any_gpu_cand,
+    );
+    heavy_scored.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| if a.0 { b.2.cmp(&a.2) } else { a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) })
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let heavy = heavy_scored.into_iter().map(|x| x.3).collect();
+    ChunkPlan { ranges, heavy, gpu_meta, gpu_meta_ranges, any_gpu_cand }
+}
+
+#[cfg(test)]
 pub(crate) fn chunks_by_krate_budgeted(
     bodies: &[Body],
     krate: &[u32],
     max_nodes: usize,
     max_bodies: usize,
 ) -> Vec<std::ops::Range<usize>> {
-    const MAX_NODES: usize = 3584;
-    const MAX_BODIES: usize = 96;
-    const GIANT_BODY_NODES: usize = 2048;
-    let node_cap = max_nodes.clamp(1, MAX_NODES);
-    let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
-    let solo_nodes = GIANT_BODY_NODES.min(node_cap);
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    let (mut start, mut count, mut nodes, mut ck) = (0usize, 0usize, 0usize, None);
-    for (i, b) in bodies.iter().enumerate() {
-        let bl = b.len();
-        let bk = krate.get(b.def as usize).copied();
-        if bl >= solo_nodes {
-            if count > 0 {
-                out.push(start..start + count);
-                count = 0;
-                nodes = 0;
-            }
-            out.push(i..i + 1);
-            start = i + 1;
-            ck = None;
-            continue;
-        }
-        if count > 0 && (nodes + bl > node_cap || count >= body_cap || bk != ck) {
-            out.push(start..start + count);
-            start = i;
-            count = 0;
-            nodes = 0;
-        }
-        if count == 0 {
-            start = i;
-        }
-        ck = bk;
-        count += 1;
-        nodes += bl;
-    }
-    if count > 0 {
-        out.push(start..start + count);
-    }
-    out
+    plan_chunks(bodies, krate, max_nodes, max_bodies, false).ranges
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,5 +550,41 @@ mod tests {
         let med: Vec<Body> = (0..10).map(|i| sized_body(i, 500)).collect();
         let ranges4 = chunks_by_krate_budgeted(&med, &krate2[..10], 4000, 64);
         assert_eq!(ranges4, vec![0..7, 7..10]);
+    }
+
+    #[test]
+    fn plan_chunks_collects_gpu_meta_and_heavy_in_one_pass() {
+        use super::plan_chunks;
+        // Crate 0: 2 small clean bodies -> GPU candidate chunk 0
+        // Crate 1: 1 small clean + 1 >= 256 body -> NOT GPU candidate (chunk 1 empty range)
+        // Crate 2: 1 mega-giant (4200) -> solo heavy chunk 2
+        // Crate 3: 4 small bodies where 3 have wk=true -> 1 < (4/2) clean -> NOT GPU candidate (chunk 3 empty range)
+        let krate = vec![0, 0, 1, 1, 2, 3, 3, 3, 3];
+        let mut wk_body = sized_body(6, 20);
+        wk_body.wk = true;
+        let mut wk_body2 = sized_body(7, 20);
+        wk_body2.wk = true;
+        let mut wk_body3 = sized_body(8, 20);
+        wk_body3.wk = true;
+        let bodies = vec![
+            sized_body(0, 30),
+            sized_body(1, 40),
+            sized_body(2, 30),
+            sized_body(3, 300),
+            sized_body(4, 4200),
+            sized_body(5, 20),
+            wk_body,
+            wk_body2,
+            wk_body3,
+        ];
+        let plan = plan_chunks(&bodies, &krate, 4000, 64, true);
+        assert_eq!(plan.ranges, vec![0..2, 2..4, 4..5, 5..9]);
+        assert_eq!(plan.heavy, vec![2]);
+        assert!(plan.any_gpu_cand);
+        assert_eq!(plan.gpu_meta_ranges.len(), 4);
+        assert_eq!(&plan.gpu_meta[plan.gpu_meta_ranges[0].clone()], &[(0, 0), (1, 0)]);
+        assert!(plan.gpu_meta_ranges[1].is_empty());
+        assert!(plan.gpu_meta_ranges[2].is_empty());
+        assert!(plan.gpu_meta_ranges[3].is_empty());
     }
 }

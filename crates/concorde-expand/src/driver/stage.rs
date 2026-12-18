@@ -73,9 +73,9 @@ pub struct DerivedLexed {
 /// Pieces per unit of work in the parallel write.
 const WRITE_BLOCK: usize = 64;
 
-/// Threads of the lexer of the derived bodies: 2 threads lex 1.2 MB in ~2.6 ms (hidden behind `plan_deferred_bodies`
-/// + `Deferred::start`) without oversubscribing `Expander::pool`.
-const LEX_THREADS: usize = 2;
+/// Threads of the lexer of the derived bodies: 6 threads lex 1.2 MB in ~1.3 ms so lexing finishes completely inside
+/// `plan_deferred_bodies` + `Deferred::start` (~1.75 ms) instead of stalling `bodies: plan + stage`.
+const LEX_THREADS: usize = 6;
 
 fn deferred_err(e: ExpandError) -> String {
     format!("deferred body: {e:?}")
@@ -484,15 +484,19 @@ impl Expander {
         }
         // Drop the per-body `String`s now on the background thread rather than on the critical path of `lex_derived`.
         drop(texts);
+        // Generated derive bodies are punctuation-dense (>0.33 tokens/byte vs normal Rust's ~0.25); size token
+        // capacity at `bytes.len() / 2` so `lex_blocking_with` finishes in 1 pass instead of overflowing and re-lexing.
+        let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
+        limits.token_capacity = (bytes.len() / 2).max(4096);
         let out = if self.pool.threads() <= 1 {
-            CpuLexer::new(1).lex_blocking(&bytes, &fs)?
+            CpuLexer::new(1).lex_blocking_with(&bytes, &fs, limits)?
         } else {
             static DERIVE_LEXER: std::sync::OnceLock<CpuLexer> = std::sync::OnceLock::new();
             let lexer = DERIVE_LEXER.get_or_init(|| {
                 let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(2).clamp(1, LEX_THREADS);
                 CpuLexer::new(n)
             });
-            lexer.lex_blocking(&bytes, &fs)?
+            lexer.lex_blocking_with(&bytes, &fs, limits)?
         };
         // Resolve every dynamic lexer symbol once against `self.syms` (`Symbols::peek`), then scan tokens once to
         // record only unknown symbols per text in first-occurrence order (avoids repeating `syms.peek` / `FxSet`

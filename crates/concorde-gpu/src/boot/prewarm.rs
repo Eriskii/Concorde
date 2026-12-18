@@ -7,6 +7,7 @@
 //! so nothing compiles twice. A library whose build failed is ignored here; the normal path compiles it again and
 //! reports the error.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -223,38 +224,101 @@ pub(crate) fn adopt(label: &str, source: &str) -> Option<Built> {
     find_build(label, source)?.wait().ok()
 }
 
-fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
-    threads::spawn(move || {
-        let _guard = FailOnUnwind(b.clone());
-        let t = Instant::now();
-        let span = concorde_cpu::trace::span_with(|| format!("boot: compile {}", b.label));
-        let lib = match gpu.device().newLibraryWithSource_options_error(&NSString::from_str(&b.source), None) {
-            Ok(lib) => lib,
-            Err(e) => {
-                return b.fail(format!("Metal shader compilation failed ({}):\n{}", b.label, e.localizedDescription()));
+/// Bounded boot prewarm work queue: replaces ~185 per-library/per-kernel OS thread spawns with at most `max_workers`
+/// short-lived worker threads draining libraries first and pipelines second, eliminating `pthread_create` + `mmap`
+/// thundering-herd contention against `front: load` while keeping Metal shader compilation fully parallel.
+#[derive(Default)]
+struct WorkQueue {
+    libs: VecDeque<(&'static BootGpu, Arc<LibBuild>)>,
+    psos: VecDeque<(&'static BootGpu, Arc<LibBuild>, Shared<Library>, usize)>,
+    workers: usize,
+}
+
+static WORK: Mutex<WorkQueue> = Mutex::new(WorkQueue { libs: VecDeque::new(), psos: VecDeque::new(), workers: 0 });
+
+fn max_prewarm_workers() -> usize {
+    concorde_cpu::Capabilities::global().cpu_threads.clamp(2, 6)
+}
+
+fn spawn_workers_locked(q: &mut WorkQueue) {
+    let pending = q.libs.len() + q.psos.len();
+    let want = max_prewarm_workers().min(pending);
+    while q.workers < want {
+        q.workers += 1;
+        threads::spawn(worker_loop);
+    }
+}
+
+struct WorkerGuard;
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        q.workers = q.workers.saturating_sub(1);
+    }
+}
+
+fn worker_loop() {
+    let _guard = WorkerGuard;
+    loop {
+        enum Job {
+            Lib(&'static BootGpu, Arc<LibBuild>),
+            Pso(&'static BootGpu, Arc<LibBuild>, Shared<Library>, usize),
+        }
+        let job = {
+            let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((gpu, b)) = q.libs.pop_front() {
+                Job::Lib(gpu, b)
+            } else if let Some((gpu, b, lib, idx)) = q.psos.pop_front() {
+                Job::Pso(gpu, b, lib, idx)
+            } else {
+                return;
             }
         };
-        drop(span);
-        {
-            let mut st = b.lock();
-            st.lib = Some(Shared(lib.clone()));
-            st.compile_ms = t.elapsed().as_secs_f64() * 1000.0;
-            st.open = b.kernels.len();
-            if st.open == 0 {
-                finish(&mut st);
-                b.ready.notify_all();
-            }
+        match job {
+            Job::Lib(gpu, b) => compile_lib(gpu, b),
+            Job::Pso(gpu, b, lib, idx) => create_pipeline(gpu, &b, &lib.0, &b.kernels[idx]),
         }
-        // One thread per pipeline, the first kernel on this thread.
-        let lib = Shared(lib);
-        for k in b.kernels.iter().skip(1) {
-            let (b, lib, k) = (b.clone(), Shared(lib.0.clone()), k.clone());
-            threads::spawn(move || create_pipeline(gpu, &b, &lib.0, &k));
+    }
+}
+
+fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
+    let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    q.libs.push_back((gpu, b));
+    spawn_workers_locked(&mut q);
+}
+
+fn compile_lib(gpu: &'static BootGpu, b: Arc<LibBuild>) {
+    let _guard = FailOnUnwind(b.clone());
+    let t = Instant::now();
+    let span = concorde_cpu::trace::span_with(|| format!("boot: compile {}", b.label));
+    let lib = match gpu.device().newLibraryWithSource_options_error(&NSString::from_str(&b.source), None) {
+        Ok(lib) => lib,
+        Err(e) => {
+            return b.fail(format!("Metal shader compilation failed ({}):\n{}", b.label, e.localizedDescription()));
         }
-        if let Some(k) = b.kernels.first() {
-            create_pipeline(gpu, &b, &lib.0, k);
+    };
+    drop(span);
+    {
+        let mut st = b.lock();
+        st.lib = Some(Shared(lib.clone()));
+        st.compile_ms = t.elapsed().as_secs_f64() * 1000.0;
+        st.open = b.kernels.len();
+        if st.open == 0 {
+            finish(&mut st);
+            b.ready.notify_all();
         }
-    });
+    }
+    let lib = Shared(lib);
+    if b.kernels.len() > 1 {
+        let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        for idx in 1..b.kernels.len() {
+            q.psos.push_back((gpu, b.clone(), Shared(lib.0.clone()), idx));
+        }
+        spawn_workers_locked(&mut q);
+    }
+    if let Some(k) = b.kernels.first() {
+        create_pipeline(gpu, &b, &lib.0, k);
+    }
 }
 
 fn create_pipeline(gpu: &BootGpu, b: &Arc<LibBuild>, lib: &Library, kernel: &str) {

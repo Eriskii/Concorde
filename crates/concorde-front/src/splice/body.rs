@@ -53,7 +53,7 @@ impl<'a> Cx<'a> {
     /// The roots of the expansion of macro node `i` (contiguous, each with `i` as its parent), if it was expanded.
     #[inline]
     pub(super) fn exp_roots(&self, i: u32) -> Option<ExpRoots<'a>> {
-        let e = self.exp_at[i as usize];
+        let e = self.exp_of(i);
         if e == NONE {
             return None;
         }
@@ -63,7 +63,7 @@ impl<'a> Cx<'a> {
     /// The expansion of item `i` if its output is a list of statements (an attribute macro or custom derive on an
     /// item in statement position, `concorde-expand` `driver/attrs.rs`): its roots hang off the item, no `FILE`.
     pub(super) fn stmt_exp(&self, i: u32) -> Option<u32> {
-        let e = self.exp_at[i as usize];
+        let e = self.exp_of(i);
         if e == NONE {
             return None;
         }
@@ -127,7 +127,7 @@ impl<'a> Cx<'a> {
         // `field_of!(T, f)`: the `TY_MACRO` stays, over the container type `T` (the checker reads the field path from
         // the call's tokens and makes the field representing type).
         if kd == k::TY_MACRO
-            && self.is_field_of(self.exp_at[iu])
+            && self.is_field_of(self.exp_of(i))
             && let Some(roots) = self.exp_roots(i)
         {
             let (ri, new) = self.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0, 1]);

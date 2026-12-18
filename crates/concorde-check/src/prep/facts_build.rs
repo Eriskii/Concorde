@@ -19,6 +19,10 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
     }
 }
 
+/// Headroom for synthetic / opaque defs appended during `prepare_world`'s serial tail (`tait`, `synth`, `anon_consts`)
+/// so the first `new_opaque_def_named` push does not double-reallocate every ~350k-entry per-def Vec.
+const SYNTH_SLACK: usize = 4096;
+
 /// Everything the dump alone gives: not the def paths (`DefPaths::build`), the symbol texts (`sym_texts`), the
 /// traits in scope (`scope_traits_all`), the stability facts (`stability`) and the tables of `facts_world`, which the
 /// caller computes on other threads and after the solver world. Also returns the def ids of tuple structs and tuple
@@ -26,11 +30,13 @@ fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
 /// inside fn/const/static bodies so `body_traits` does not rescan `dump.defs`.
 pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
     let n = d.defs.len();
-    let mut parents = Vec::with_capacity(n);
-    let mut names = Vec::with_capacity(n);
-    let mut module_of = Vec::with_capacity(n);
-    let mut krate = Vec::with_capacity(n);
-    let mut cont_def: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 8, Default::default());
+    let cap = n + SYNTH_SLACK;
+    let mut parents = Vec::with_capacity(cap);
+    let mut names = Vec::with_capacity(cap);
+    let mut module_of = Vec::with_capacity(cap);
+    let mut krate = Vec::with_capacity(cap);
+    let n_conts = d.r.n(slot::CONTS);
+    let mut cont_def = vec![NONE; n_conts];
     let mut ids_dense = true;
     for (idx, x) in d.defs.iter().enumerate() {
         ids_dense &= x.id as usize == idx;
@@ -39,15 +45,21 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
         module_of.push(x.module);
         krate.push(x.krate);
         if x.cidx != NONE {
-            cont_def.insert(x.cidx, x.id);
+            let cu = x.cidx as usize;
+            if cu >= cont_def.len() {
+                cont_def.resize(cu + 1, NONE);
+            }
+            cont_def[cu] = x.id;
         }
     }
+    let mut ctor = Vec::with_capacity(cap);
+    ctor.resize(n, 0);
     let mut f = Facts {
         parents,
         names,
         module_of,
         krate,
-        ctor: vec![0; n],
+        ctor,
         fields: FxMap::with_capacity_and_hasher(n / 12, Default::default()),
         variants: FxMap::with_capacity_and_hasher(n / 24, Default::default()),
         param_index: FxMap::with_capacity_and_hasher(n / 8, Default::default()),
@@ -56,115 +68,120 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
         ..Default::default()
     };
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
-    f.has_self = has_self_all(d, head, size, ids_dense);
+    let defs_slice = d.defs.as_slice();
     let mut tuple_ctors: Vec<u32> = Vec::with_capacity(n / 32);
     let mut local_traits: Vec<(u32, u32)> = Vec::new();
-    for def in &d.defs {
-        let id = def.id;
-        if def.vis != PUBLIC
-            && (def.kind == dk::FIELD
-                || (matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
-                    && d.defs.get(def.parent as usize).is_some_and(|p| p.kind == dk::IMPL)))
-            && let Some(&m) = cont_def.get(&def.vis)
-        {
-            f.field_vis.insert(id, m);
-        }
-        if def.kind == dk::TRAIT && def.parent != NONE {
-            let p = d.defs[def.parent as usize];
-            if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
-                local_traits.push((p.id, id));
-            }
-        }
-        match def.kind {
-            dk::STRUCT | dk::VARIANT if def.node != NONE => {
-                let fl = concorde_syntax::ast::flags_of(head[def.node as usize]);
-                // A struct or variant is tuple/named by its flags (variants: on the VARIANT node).
-                f.ctor[id as usize] = if fl & concorde_syntax::ast::F_TUPLE != 0 {
-                    tuple_ctors.push(id);
-                    1
-                } else if fl & concorde_syntax::ast::F_NAMED != 0 {
-                    2
-                } else {
-                    0
-                };
-            }
-            dk::FIELD if def.parent != NONE => f.fields.entry(def.parent).or_default().push(id),
-            _ => {}
-        }
-        if def.kind == dk::VARIANT && def.parent != NONE {
-            f.variants.entry(def.parent).or_default().push(id);
-        }
-        // Lifetime parameters of types and traits (`type_name` prints them as `'_`).
-        if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE {
-            let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
-            while ch < end {
-                if concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS {
-                    let (mut g, gend) = (ch + 1, ch + size[ch as usize]);
-                    let mut n = 0u8;
-                    while g < gend {
-                        n += (concorde_syntax::ast::kind_of(head[g as usize]) == concorde_syntax::ast::LIFETIME_PARAM)
-                            as u8;
-                        g += size[g as usize].max(1);
-                    }
-                    if n > 0 {
-                        f.lifetimes.insert(id, n);
-                    }
-                    break;
-                }
-                ch += size[ch as usize].max(1);
-            }
-        }
-        if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
-            let p = def.parent;
-            let pd = f.param_defs.entry(p).or_default();
-            let pos = pd.len() as u32;
-            pd.push(id);
-            let (own, total) = generics(d, p);
-            let own_off = total.saturating_sub(own);
-            let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
-            f.param_index.insert(id, own_off + self_off + pos);
-            if def.kind == dk::CONST_PARAM {
-                f.const_params.entry(p).or_default().push(own_off + self_off + pos);
-                if def.node != NONE {
-                    let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
-                    while ch < end {
-                        let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
-                        if (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd) {
-                            if let Some(t) = d.out_of(ch) {
-                                f.const_param_ty.insert(id, t);
-                            }
-                            break;
-                        }
-                        ch += size[ch as usize].max(1);
-                    }
-                }
-            }
-            if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM)
-                && def.node != NONE
-                && concorde_syntax::ast::flags_of(head[def.node as usize]) & concorde_syntax::ast::F_HAS_DEFAULT != 0
+    let has_self = std::thread::scope(|sc| {
+        let hs = sc.spawn(move || has_self_all(defs_slice, head, size, ids_dense));
+        for def in &d.defs {
+            let id = def.id;
+            if def.vis != PUBLIC
+                && (def.kind == dk::FIELD
+                    || (matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_CONST)
+                        && d.defs.get(def.parent as usize).is_some_and(|p| p.kind == dk::IMPL)))
+                && let Some(&m) = cont_def.get(def.vis as usize).filter(|&&m| m != NONE)
             {
-                let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
-                let mut last = NONE;
-                while ch < end {
-                    let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
-                    let is_default = if def.kind == dk::CONST_PARAM {
-                        kd == concorde_syntax::ast::CONST_ARG
+                f.field_vis.insert(id, m);
+            }
+            if def.kind == dk::TRAIT && def.parent != NONE {
+                let p = d.defs[def.parent as usize];
+                if matches!(p.kind, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                    local_traits.push((p.id, id));
+                }
+            }
+            match def.kind {
+                dk::STRUCT | dk::VARIANT if def.node != NONE => {
+                    let fl = concorde_syntax::ast::flags_of(head[def.node as usize]);
+                    // A struct or variant is tuple/named by its flags (variants: on the VARIANT node).
+                    f.ctor[id as usize] = if fl & concorde_syntax::ast::F_TUPLE != 0 {
+                        tuple_ctors.push(id);
+                        1
+                    } else if fl & concorde_syntax::ast::F_NAMED != 0 {
+                        2
                     } else {
-                        (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd)
+                        0
                     };
-                    if is_default {
-                        last = ch;
+                }
+                dk::FIELD if def.parent != NONE => f.fields.entry(def.parent).or_default().push(id),
+                _ => {}
+            }
+            if def.kind == dk::VARIANT && def.parent != NONE {
+                f.variants.entry(def.parent).or_default().push(id);
+            }
+            // Lifetime parameters of types and traits (`type_name` prints them as `'_`).
+            if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE {
+                let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
+                while ch < end {
+                    if concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS {
+                        let (mut g, gend) = (ch + 1, ch + size[ch as usize]);
+                        let mut n = 0u8;
+                        while g < gend {
+                            n += (concorde_syntax::ast::kind_of(head[g as usize])
+                                == concorde_syntax::ast::LIFETIME_PARAM) as u8;
+                            g += size[g as usize].max(1);
+                        }
+                        if n > 0 {
+                            f.lifetimes.insert(id, n);
+                        }
+                        break;
                     }
                     ch += size[ch as usize].max(1);
                 }
-                if last != NONE
-                    && let Some(t) = d.out_of(last)
+            }
+            if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
+                let p = def.parent;
+                let pd = f.param_defs.entry(p).or_default();
+                let pos = pd.len() as u32;
+                pd.push(id);
+                let (own, total) = generics(d, p);
+                let own_off = total.saturating_sub(own);
+                let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
+                f.param_index.insert(id, own_off + self_off + pos);
+                if def.kind == dk::CONST_PARAM {
+                    f.const_params.entry(p).or_default().push(own_off + self_off + pos);
+                    if def.node != NONE {
+                        let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
+                        while ch < end {
+                            let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
+                            if (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd) {
+                                if let Some(t) = d.out_of(ch) {
+                                    f.const_param_ty.insert(id, t);
+                                }
+                                break;
+                            }
+                            ch += size[ch as usize].max(1);
+                        }
+                    }
+                }
+                if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM)
+                    && def.node != NONE
+                    && concorde_syntax::ast::flags_of(head[def.node as usize]) & concorde_syntax::ast::F_HAS_DEFAULT != 0
                 {
-                    f.param_default.insert(id, t);
+                    let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
+                    let mut last = NONE;
+                    while ch < end {
+                        let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
+                        let is_default = if def.kind == dk::CONST_PARAM {
+                            kd == concorde_syntax::ast::CONST_ARG
+                        } else {
+                            (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd)
+                        };
+                        if is_default {
+                            last = ch;
+                        }
+                        ch += size[ch as usize].max(1);
+                    }
+                    if last != NONE
+                        && let Some(t) = d.out_of(last)
+                    {
+                        f.param_default.insert(id, t);
+                    }
                 }
             }
         }
-    }
+        hs.join().expect("has_self_all thread")
+    });
+    f.has_self = has_self;
     (f, tuple_ctors, local_traits)
 }
 
@@ -545,7 +562,9 @@ pub struct Stability {
 /// The tables that need the solver world: generics counts and inherent impls; and the method indices, made from the
 /// dump beside the solver world (`method_indices`).
 pub fn facts_world(f: &mut Facts, w: &SWorld, methods: MethodIndices) {
-    f.gen_total = w.gen_total.clone();
+    let mut gt = Vec::with_capacity(w.gen_total.len() + SYNTH_SLACK);
+    gt.extend_from_slice(&w.gen_total);
+    f.gen_total = gt;
     f.inherent.reserve(w.impls.len() / 8);
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
@@ -659,15 +678,16 @@ fn method_indices_of(
 
 /// `Facts::has_self` of every def, in pieces on threads (a walk to the params of each of the 80k fns, random reads of
 /// the arena; a def's slot is its id, which is its index when `ids_dense`, else on this thread).
-fn has_self_all(d: &Dump<'_>, head: &[u32], size: &[u32], ids_dense: bool) -> Vec<bool> {
+fn has_self_all(defs: &[concorde_resolve::output::Def], head: &[u32], size: &[u32], ids_dense: bool) -> Vec<bool> {
     let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
-    let n = d.defs.len();
-    let mut out = vec![false; n];
+    let n = defs.len();
+    let mut out = Vec::with_capacity(n + SYNTH_SLACK);
+    out.resize(n, false);
     let one = |def: &concorde_resolve::output::Def| {
         matches!(def.kind, dk::ASSOC_FN | dk::FN) && def.node != NONE && has_self_param(head, size, def.node)
     };
     if pieces == 1 || !ids_dense {
-        for def in &d.defs {
+        for def in defs {
             out[def.id as usize] = one(def);
         }
         return out;
@@ -675,7 +695,7 @@ fn has_self_all(d: &Dump<'_>, head: &[u32], size: &[u32], ids_dense: bool) -> Ve
     let per = n.div_ceil(pieces).max(1);
     let one = &one;
     std::thread::scope(|sc| {
-        let mut jobs = out.chunks_mut(per).zip(d.defs.chunks(per)).map(|(chunk, defs)| {
+        let mut jobs = out.chunks_mut(per).zip(defs.chunks(per)).map(|(chunk, defs)| {
             move || {
                 for (slot, def) in chunk.iter_mut().zip(defs) {
                     *slot = one(def);

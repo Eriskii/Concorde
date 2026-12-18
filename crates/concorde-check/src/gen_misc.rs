@@ -63,7 +63,9 @@ impl Chk<'_> {
                 let pt = self.s.tcx.subst(pt, args);
                 let g = self.g(bi, node);
                 let nt = self.ty[g as usize];
-                self.coerce_site(bi, g, nt, pt);
+                if nt != concorde_ty::consts::UNSET {
+                    self.coerce_site(bi, g, nt, pt);
+                }
             }
         }
     }

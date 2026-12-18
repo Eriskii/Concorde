@@ -24,6 +24,8 @@ pub(super) struct Out {
     counts: [usize; 3],
     /// The shard's const evaluator scratch, reused for the entry wrapper or freed on a background thread.
     ceval: crate::ceval::Scratch,
+    /// Heavy owned shard `Cx` maps/tables freed asynchronously with `Dead` instead of stalling `Shard::finish`.
+    garbage: crate::cx::CxGarbage,
 }
 
 /// What the merge reads of a finished shard (`Out`) beside its module.
@@ -37,9 +39,19 @@ struct Finished {
     counts: [usize; 3],
 }
 
-/// The shards' const-eval scratch, modules, reference logs and counts once merged, sent to the thread that frees them.
+/// The shards' const-eval scratch, modules, reference logs, counts and `Cx` maps once merged, sent to the thread that
+/// frees them.
 #[allow(dead_code)]
-struct Dead(Vec<crate::ceval::Scratch>, Vec<Appendix>, Vec<Refs>, Vec<Stats>, Pool, ClaimOrder, ModuleBuf);
+struct Dead(
+    Vec<crate::ceval::Scratch>,
+    Vec<Appendix>,
+    Vec<Refs>,
+    Vec<Stats>,
+    Vec<crate::cx::CxGarbage>,
+    Pool,
+    ClaimOrder,
+    ModuleBuf,
+);
 
 // SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more.
 unsafe impl Send for Dead {}
@@ -68,7 +80,12 @@ impl Shard<'_> {
         let owners = cx.owners.map(|o| o.0);
         let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
         let mut cold_flag = vec![false; m.n_funcs];
-        let (mut names, mut decl, mut keys) = (vec![], vec![], vec![]);
+        let n_low = st.spans.len();
+        let (mut names, mut decl, mut keys) = (
+            Vec::with_capacity(n_low),
+            Vec::with_capacity((m.n_funcs - base.funcs).saturating_sub(n_low)),
+            Vec::with_capacity(n_low),
+        );
         for (k, f) in cx.fids.own_iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
             let root = (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(k.def))).flatten();
             let id = match (self.of.get(&f.0), root) {
@@ -109,10 +126,11 @@ impl Shard<'_> {
         let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
         let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
         let mangle = std::mem::take(&mut cx.mangle);
+        let garbage = cx.take_garbage();
         drop(cx);
         let prep = crate::merge_data::prepare(&m, &base, &items)?;
         let app = Appendix { m, funcs, decl, items, prep };
-        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, vals, base_roots, ms, counts, ceval })
+        Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, vals, base_roots, ms, counts, ceval, garbage })
     }
 }
 
@@ -155,10 +173,12 @@ pub(super) fn merged(
     let mut rest = vec![];
     let mut cevals = vec![];
     let mut named = vec![];
+    let mut garbages = vec![];
     for o in outs {
         apps.push(o.app);
         cevals.push(o.ceval);
         named.push((o.tcx, o.mangle, o.keys));
+        garbages.push(o.garbage);
         rest.push(Finished {
             st: o.st,
             names: o.names,
@@ -170,12 +190,20 @@ pub(super) fn merged(
         });
     }
     // The claims in order on one thread, the rodata strings merged on this one.
-    claim_order.pull(&pool);
-    if claim_order.forms.len() != pool.claims.len() {
-        return Err("lowering: a claim's canonical form was not set".into());
-    }
-    let claim_pos = claim_order.positions();
-    let ro = merge::rodata(m, &apps)?;
+    let (claim_res, ro_res) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| -> R<Vec<u32>> {
+            claim_order.pull(&pool);
+            if claim_order.forms.len() != pool.claims.len() {
+                return Err("lowering: a claim's canonical form was not set".into());
+            }
+            Ok(claim_order.positions())
+        });
+        let ro = merge::rodata(m, &apps);
+        let claim = h.join().unwrap_or_else(|_| Err("lowering: claim order panicked".into()));
+        (claim, ro)
+    });
+    let claim_pos = claim_res?;
+    let ro = ro_res?;
     drop(span);
     let span = trace::span("lower: merge write");
     let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
@@ -341,7 +369,7 @@ pub(super) fn merged(
         None => None,
     };
     let namer = Namer::new(named, shifts);
-    let dead = Dead(cevals, apps, logs, spans, pool, claim_order, bm);
+    let dead = Dead(cevals, apps, logs, spans, garbages, pool, claim_order, bm);
     std::thread::spawn(move || {
         concorde_cpu::Qos::Utility.set_current();
         let _s = trace::span("lower: free the shards' scratch and modules");
@@ -367,7 +395,7 @@ type Symbols = Vec<(u32, Box<str>)>;
 /// What naming reads besides a shard's interner and cache (`mangle::SymCx`): the tables every context shares, which
 /// nothing writes while lowering runs.
 #[derive(Clone)]
-pub(super) struct SymShared<'a> {
+pub(crate) struct SymShared<'a> {
     f: &'a Facts,
     w: &'a World,
     prov: Provider<'a>,
@@ -386,7 +414,7 @@ unsafe impl Send for SymShared<'_> {}
 unsafe impl Sync for SymShared<'_> {}
 
 impl<'a> SymShared<'a> {
-    pub(super) fn of(cx: &Cx<'a>) -> SymShared<'a> {
+    pub(crate) fn of(cx: &Cx<'a>) -> SymShared<'a> {
         SymShared {
             f: cx.f,
             w: cx.w,
@@ -402,9 +430,8 @@ impl<'a> SymShared<'a> {
         }
     }
 
-    /// Mangled symbols for every `(f, k)` in `keys` where `map_want(f)` yields `Some(merged_fid)`.
-    fn name(&self, (tcx, mangle, keys): &mut NamerShard, map_want: impl Fn(u32) -> Option<u32>, out: &mut Symbols) {
-        let mut sc = crate::mangle::SymCx {
+    fn sym_cx<'b>(&'b self, tcx: &'b mut Tcx, mangle: &'b mut crate::mangle::Cache) -> crate::mangle::SymCx<'b, 'a> {
+        crate::mangle::SymCx {
             tcx,
             mangle,
             f: self.f,
@@ -418,10 +445,78 @@ impl<'a> SymShared<'a> {
             user_krate: self.user_krate,
             sym_prefix: self.sym_prefix,
             libs: &self.libs,
-        };
+        }
+    }
+
+    /// Mangled symbols for every `(f, k)` in `keys` where `map_want(f)` yields `Some(merged_fid)`.
+    fn name(&self, (tcx, mangle, keys): &mut NamerShard, map_want: impl Fn(u32) -> Option<u32>, out: &mut Symbols) {
+        let mut sc = self.sym_cx(tcx, mangle);
         for (f, k) in keys.iter() {
             if let Some(mf) = map_want(*f) {
                 out.push((mf, sc.symbol(k)));
+            }
+        }
+    }
+
+    /// Mangled symbols for prior-lowering functions in `missing`, parallelized across `concorde_cpu::shared_pool()`
+    /// using O(1) clones of frozen `base_tcx` and per-worker `mangle::Cache`.
+    pub(crate) fn mangle_prior(
+        &self,
+        p: &crate::prior::OnPrior,
+        base_tcx: &Tcx,
+        missing: &[u32],
+        names: &mut [Box<str>],
+    ) {
+        let _span = trace::span("lower: prior symbols");
+        let pool = concorde_cpu::shared_pool();
+        if missing.len() < 64 || pool.threads() <= 1 {
+            let mut tcx = base_tcx.clone();
+            let mut mangle = crate::mangle::Cache::default();
+            let mut sc = self.sym_cx(&mut tcx, &mut mangle);
+            for &f in missing {
+                if let Some(k) = p.key_of(f, sc.tcx) {
+                    names[f as usize] = sc.symbol(&k);
+                }
+            }
+            return;
+        }
+        struct SyncPrior<'b>(&'b crate::prior::OnPrior, &'b Tcx);
+        // SAFETY: `OnPrior::key_of` only reads immutable `OnPrior` tables; `base_tcx` is frozen (O(1) shared clone).
+        unsafe impl Sync for SyncPrior<'_> {}
+        let sp = SyncPrior(p, base_tcx);
+        let sp_ref = &sp;
+        const CHUNK: usize = 64;
+        let n_chunks = missing.len().div_ceil(CHUNK);
+        let next = AtomicUsize::new(0);
+        let batches: Mutex<Vec<Symbols>> = Mutex::new(Vec::new());
+        pool.run(&|_| {
+            let mut tcx = sp_ref.1.clone();
+            let mut mangle = crate::mangle::Cache::default();
+            let mut out = Symbols::new();
+            {
+                let mut sc = self.sym_cx(&mut tcx, &mut mangle);
+                loop {
+                    let ci = next.fetch_add(1, Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let lo = ci * CHUNK;
+                    let hi = (lo + CHUNK).min(missing.len());
+                    for &f in &missing[lo..hi] {
+                        if let Some(k) = sp_ref.0.key_of(f, sc.tcx) {
+                            out.push((f, sc.symbol(&k)));
+                        }
+                    }
+                }
+            }
+            drop((tcx, mangle));
+            if !out.is_empty() {
+                batches.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+            }
+        });
+        for batch in batches.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            for (f, n) in batch {
+                names[f as usize] = n;
             }
         }
     }

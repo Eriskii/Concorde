@@ -89,7 +89,15 @@ pub struct TwinOut {
 /// Runs the twin over `bodies` (arena nodes of body leaves) on `threads` threads, each body with the locals slice
 /// the counting pass bounds.
 pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, |tab, d0, crates, b, locals, out, m, o| {
+    run(r, bodies, threads, true, |tab, d0, crates, b, locals, out, m, o| {
+        let (cnt, nloc) = body_count(arena, b, m, o);
+        bodies::body_paths_with(tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, m)
+    })
+}
+
+/// Like [`resolve_bodies`], omitting per-body [`Meter`] storage when the caller only needs the records and status.
+pub fn resolve_bodies_no_meters(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
+    run(r, bodies, threads, false, |tab, d0, crates, b, locals, out, m, o| {
         let (cnt, nloc) = body_count(arena, b, m, o);
         bodies::body_paths_with(tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, m)
     })
@@ -98,7 +106,7 @@ pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: 
 /// Runs the twin of the header pass (`res_head_count`, `res_head_paths`) over `bodies`; `flags` are the splice's node
 /// flags (`NOT_HEADER`). The layout of the output is `resolve_bodies`'s.
 pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, |tab, d0, crates, b, _, out, m, o| {
+    run(r, bodies, threads, true, |tab, d0, crates, b, _, out, m, o| {
         let cnt = head_count(arena, flags, b, m, o);
         head_paths(tab, arena, flags, d0, crates, b, cnt, out, m)
     })
@@ -113,16 +121,28 @@ struct BlockOut {
     meters: Vec<Meter>,
 }
 
+struct SyncSlot<T>(*mut T);
+// SAFETY: each worker writes strictly disjoint indices claimed once via `AtomicUsize::fetch_add`.
+unsafe impl<T: Send> Sync for SyncSlot<T> {}
+impl<T> SyncSlot<T> {
+    #[inline]
+    unsafe fn write(&self, i: usize, v: T) {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { *self.0.add(i) = v };
+    }
+}
+
 /// `pass` (a body's counting and paths passes, appending its records into the block's flat `out`) over `bodies` on
 /// `shared_pool()` when `threads > 1`, laid out as the kernels' output.
 fn run(
     r: &Resolved,
     bodies: &[u32],
     threads: usize,
+    keep_meters: bool,
     pass: impl Fn(&Tab, &[[u32; 4]], &[[u32; 4]], u32, &mut Vec<[u32; 4]>, &mut Vec<[u32; 3]>, &mut Meter, &mut u32) -> u32
     + Sync,
 ) -> TwinOut {
-    const BLOCK: usize = 16;
+    const BLOCK: usize = 64;
     let tab = Tab::of(r);
     let n_defs = r.n(crate::consts::slot::DEFS);
     let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
@@ -134,7 +154,7 @@ fn run(
             off: Vec::with_capacity(nb + 1),
             status: Vec::with_capacity(nb),
             count_status: 0,
-            meters: Vec::with_capacity(nb),
+            meters: if keep_meters { Vec::with_capacity(nb) } else { Vec::new() },
         };
         let mut locals = Vec::new();
         for &b in bodies {
@@ -145,13 +165,16 @@ fn run(
             if o & crate::consts::ovf::FUEL != 0 {
                 out.count_status |= crate::consts::bst::FUEL;
             }
-            out.meters.push(m);
+            if keep_meters {
+                out.meters.push(m);
+            }
         }
         out.off.push(out.recs.len() as u32);
         return out;
     }
 
-    let blocks: Vec<std::sync::Mutex<Option<BlockOut>>> = (0..n_blocks).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut blocks: Vec<Option<BlockOut>> = (0..n_blocks).map(|_| None).collect();
+    let slot = SyncSlot(blocks.as_mut_ptr());
     let next = std::sync::atomic::AtomicUsize::new(0);
     concorde_cpu::shared_pool().run(&|_| {
         let mut locals = Vec::new();
@@ -163,10 +186,10 @@ fn run(
             let lo = bi * BLOCK;
             let hi = (lo + BLOCK).min(nb);
             let len = hi - lo;
-            let mut recs = Vec::new();
+            let mut recs = Vec::with_capacity(len * 8);
             let mut lens = Vec::with_capacity(len);
             let mut status = Vec::with_capacity(len);
-            let mut meters = Vec::with_capacity(len);
+            let mut meters = if keep_meters { Vec::with_capacity(len) } else { Vec::new() };
             let mut count_status = 0u32;
             for &b in &bodies[lo..hi] {
                 let (mut m, mut o) = (Meter::default(), 0u32);
@@ -177,64 +200,40 @@ fn run(
                 if o & crate::consts::ovf::FUEL != 0 {
                     count_status |= crate::consts::bst::FUEL;
                 }
-                meters.push(m);
+                if keep_meters {
+                    meters.push(m);
+                }
             }
-            *blocks[bi].lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(BlockOut { recs, lens, status, count_status, meters });
+            // SAFETY: `bi` is claimed once via `fetch_add` and in `0..n_blocks`.
+            unsafe { slot.write(bi, Some(BlockOut { recs, lens, status, count_status, meters })) };
         }
     });
 
-    let blocks: Vec<BlockOut> = blocks.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
-    let mut block_off = Vec::with_capacity(n_blocks);
+    let blocks: Vec<BlockOut> = blocks.into_iter().map(Option::unwrap).collect();
     let mut off = Vec::with_capacity(nb + 1);
     let mut status = Vec::with_capacity(nb);
-    let mut meters = Vec::with_capacity(nb);
+    let mut meters = if keep_meters { Vec::with_capacity(nb) } else { Vec::new() };
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
     for blk in &blocks {
-        block_off.push(total_recs);
         count_status |= blk.count_status;
         for &l in &blk.lens {
             off.push(total_recs as u32);
             total_recs += l as usize;
         }
         status.extend_from_slice(&blk.status);
-        meters.extend_from_slice(&blk.meters);
+        if keep_meters {
+            meters.extend_from_slice(&blk.meters);
+        }
     }
     off.push(total_recs as u32);
 
     let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
-    if total_recs > 0 {
-        if total_recs < 4096 {
-            for blk in &blocks {
-                recs.extend_from_slice(&blk.recs);
-            }
-        } else {
-            let out_addr = recs.spare_capacity_mut().as_mut_ptr() as usize;
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            concorde_cpu::shared_pool().run(&|_| {
-                let dst = out_addr as *mut std::mem::MaybeUninit<[u32; 3]>;
-                loop {
-                    let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if bi >= n_blocks {
-                        break;
-                    }
-                    let src = &blocks[bi].recs;
-                    if !src.is_empty() {
-                        // SAFETY: disjoint range `block_off[bi]..block_off[bi] + src.len() <= total_recs`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src.as_ptr().cast::<std::mem::MaybeUninit<[u32; 3]>>(),
-                                dst.add(block_off[bi]),
-                                src.len(),
-                            );
-                        }
-                    }
-                }
-            });
-            // SAFETY: every element of `0..total_recs` was initialized above.
-            unsafe { recs.set_len(total_recs) };
-        }
+    // Copy `blocks[bi].recs` into `recs` on this thread: `recs` is freshly mapped (~4-6 MB on std), so copying on
+    // 18 pool threads simultaneously serializes on XNU's `vm_map` lock (2.8 ms sys time) and stalls concurrent side
+    // jobs (`flatten ahead`), whereas one thread faults + copies linearly in ~0.4 ms with zero contention.
+    for blk in &blocks {
+        recs.extend_from_slice(&blk.recs);
     }
     TwinOut { recs, off, status, count_status, meters }
 }

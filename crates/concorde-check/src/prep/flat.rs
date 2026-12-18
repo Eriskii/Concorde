@@ -334,24 +334,63 @@ fn take(
                 });
             }
         }
-        par_blocks_on(own, &picked, threads, TAKE_BLOCK, |pk| {
-            let &(d, fnode, leaf) = pk;
-            match pre.and_then(|p| p.take(fnode, leaf, d)) {
-                Some(b) => {
-                    if pre.is_some_and(|p| p.check) {
-                        let f = fresh(pk);
-                        let same = match (&b, &f) {
-                            (Some(x), Some(y)) => super::preflat::same(x, y),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        assert!(same, "CONCORDE_EARLY_FLATTEN=check: def {d} (leaf {leaf}) flattened ahead differs");
-                    }
-                    b
-                }
-                None => fresh(pk),
+        let n_blocks = picked.len().div_ceil(TAKE_BLOCK);
+        let run_block = |bi: usize| -> Vec<Option<Body>> {
+            let sl = &picked[bi * TAKE_BLOCK..((bi + 1) * TAKE_BLOCK).min(picked.len())];
+            let (mut taken_n, mut missed_n) = (0usize, 0usize);
+            let mut out_blk = Vec::with_capacity(sl.len());
+            for pk in sl {
+                let &(d, fnode, leaf) = pk;
+                let got = match pre {
+                    Some(p) => match p.take_uncounted(fnode, leaf, d) {
+                        Some(b) => {
+                            taken_n += 1;
+                            if p.check {
+                                let f = fresh(pk);
+                                let same = match (&b, &f) {
+                                    (Some(x), Some(y)) => super::preflat::same(x, y),
+                                    (None, None) => true,
+                                    _ => false,
+                                };
+                                assert!(
+                                    same,
+                                    "CONCORDE_EARLY_FLATTEN=check: def {d} (leaf {leaf}) flattened ahead differs"
+                                );
+                            }
+                            b
+                        }
+                        None => {
+                            missed_n += 1;
+                            fresh(pk)
+                        }
+                    },
+                    None => fresh(pk),
+                };
+                out_blk.push(got);
             }
-        })
+            if let Some(p) = pre {
+                p.record_counts(taken_n, missed_n);
+            }
+            out_blk
+        };
+        let n_th = threads.max(1).min(n_blocks.max(1));
+        if n_th == 1 {
+            (0..n_blocks).map(run_block).collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Vec<Option<Body>>>> =
+                (0..n_blocks).map(|_| Default::default()).collect();
+            on_threads(own, n_th, &|| {
+                loop {
+                    let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if b >= n_blocks {
+                        break;
+                    }
+                    *slots[b].lock().unwrap() = run_block(b);
+                }
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+        }
     });
     drop(span);
     let span = concorde_cpu::trace::span("prep: collect flat bodies");

@@ -284,38 +284,88 @@ impl Libraries {
     }
 }
 
-/// Compiles `(label, source)` jobs, one thread each.
+/// Compiles `(label, source)` jobs across at most 8 threads.
 fn compile_parallel(device: &Device, jobs: &[(&str, &str)]) -> Vec<Result<(Library, f64), String>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if jobs.len() <= 1 {
+        return jobs
+            .iter()
+            .map(|&(label, src)| {
+                let t = Instant::now();
+                let lib = device
+                    .newLibraryWithSource_options_error(&NSString::from_str(src), None)
+                    .map_err(|e| format!("Metal shader compilation failed ({label}):\n{}", e.localizedDescription()))?;
+                Ok((lib, t.elapsed().as_secs_f64() * 1000.0))
+            })
+            .collect();
+    }
     let device = Shared(device);
-    let results: Vec<Result<(Shared<Library>, f64), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> =
-            jobs.iter()
-                .map(|&(label, src)| {
-                    let device = &device;
-                    scope.spawn(move || {
-                        let t = Instant::now();
-                        let lib = device.0.newLibraryWithSource_options_error(&NSString::from_str(src), None).map_err(
-                            |e| format!("Metal shader compilation failed ({label}):\n{}", e.localizedDescription()),
-                        )?;
-                        Ok((Shared(lib), t.elapsed().as_secs_f64() * 1000.0))
-                    })
-                })
-                .collect();
-        handles.into_iter().map(|h| h.join().expect("library compile thread panicked")).collect()
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<(Shared<Library>, f64), String>>>> =
+        (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = jobs.len().min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (device, next, slots) = (&device, &next, &slots);
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= jobs.len() {
+                    break;
+                }
+                let (label, src) = jobs[i];
+                let t = Instant::now();
+                let res = device
+                    .0
+                    .newLibraryWithSource_options_error(&NSString::from_str(src), None)
+                    .map(|lib| (Shared(lib), t.elapsed().as_secs_f64() * 1000.0))
+                    .map_err(|e| format!("Metal shader compilation failed ({label}):\n{}", e.localizedDescription()));
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+        }
     });
-    results.into_iter().map(|r| r.map(|(lib, ms)| (lib.0, ms))).collect()
+    slots
+        .into_iter()
+        .map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner()).expect("compile slot filled").map(|(l, ms)| (l.0, ms)))
+        .collect()
 }
 
-/// Creates pipelines for `(library, function name, library label)` jobs, one thread each.
+/// Creates pipelines for `(library, function name, library label)` jobs across at most 8 threads.
 fn create_parallel(device: &Device, jobs: &[(&Library, String, &str)]) -> Vec<Result<(Pipeline, f64), String>> {
-    let device = Shared(device);
-    let results: Vec<Result<(Shared<Pipeline>, f64), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if jobs.len() <= 1 {
+        return jobs
             .iter()
             .map(|(lib, function, label)| {
-                let (device, lib) = (&device, Shared(*lib));
-                scope.spawn(move || {
-                    let t = Instant::now();
+                let t = Instant::now();
+                let func = lib
+                    .newFunctionWithName(&NSString::from_str(function))
+                    .ok_or_else(|| format!("not found in library '{label}'"))?;
+                let pso = device
+                    .newComputePipelineStateWithFunction_error(&func)
+                    .map_err(|e| e.localizedDescription().to_string())?;
+                crate::flight::name_pipeline(&pso, function);
+                Ok((pso, t.elapsed().as_secs_f64() * 1000.0))
+            })
+            .collect();
+    }
+    let device = Shared(device);
+    let jobs_shared: Vec<(Shared<&Library>, &str, &str)> =
+        jobs.iter().map(|(lib, func, label)| (Shared(*lib), func.as_str(), *label)).collect();
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<(Shared<Pipeline>, f64), String>>>> =
+        (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = jobs.len().min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (device, jobs_shared, next, slots) = (&device, &jobs_shared, &next, &slots);
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= jobs_shared.len() {
+                    break;
+                }
+                let (lib, function, label) = (&jobs_shared[i].0, jobs_shared[i].1, jobs_shared[i].2);
+                let t = Instant::now();
+                let res = (|| {
                     let func = lib
                         .0
                         .newFunctionWithName(&NSString::from_str(function))
@@ -326,10 +376,13 @@ fn create_parallel(device: &Device, jobs: &[(&Library, String, &str)]) -> Vec<Re
                         .map_err(|e| e.localizedDescription().to_string())?;
                     crate::flight::name_pipeline(&pso, function);
                     Ok((Shared(pso), t.elapsed().as_secs_f64() * 1000.0))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("pipeline thread panicked")).collect()
+                })();
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+        }
     });
-    results.into_iter().map(|r| r.map(|(pso, ms)| (pso.0, ms))).collect()
+    slots
+        .into_iter()
+        .map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner()).expect("pipeline slot filled").map(|(p, ms)| (p.0, ms)))
+        .collect()
 }

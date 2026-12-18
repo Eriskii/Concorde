@@ -50,31 +50,32 @@ fn is_scratch_tag(k: u32) -> bool {
     matches!(k, 1..=3 | 13)
 }
 
-/// Reusable per-shard / per-worker scratch buffers (zero per-function heap allocations).
+/// Reusable per-shard / per-worker scratch buffers (zero per-function heap allocations; ~384 KiB at full 32 KiB cap).
 #[derive(Default)]
 pub struct Scratch {
     /// Current per-function generation for `slot_epoch`.
-    epoch: u32,
+    epoch: u16,
     /// Per frame byte offset (`0..cap`): `slot_epoch[off] == epoch` means byte `off` was touched in this function.
-    slot_epoch: Vec<u32>,
+    slot_epoch: Vec<u16>,
     /// `0` untouched, `1`/`2`/`4`/`8` clean single-width slot head, `0xFE` clean continuation byte, `0xFF` poisoned.
     slot_sz: Vec<u8>,
-    /// Per clean slot head: function-wide read and write counts (zeroed on touch in Pass A).
-    reads: Vec<u32>,
-    writes: Vec<u32>,
-    /// Current intra-BB generation for `copy_epoch` / `const_epoch` (O(1) reset per basic block).
-    bb_epoch: u32,
-    copy_epoch: Vec<u32>,
-    copy_src: Vec<u32>,
-    const_epoch: Vec<u32>,
-    const_val: Vec<u64>,
+    /// Per clean slot head: function-wide read and write counts (saturating `u16`, zeroed on touch / via `clean_heads`).
+    reads: Vec<u16>,
+    writes: Vec<u16>,
+    /// Current intra-BB generation for `copy_epoch` / `const_epoch` / `addi_epoch` (O(1) reset per basic block).
+    bb_epoch: u16,
+    copy_epoch: Vec<u16>,
+    copy_src: Vec<u16>,
+    const_epoch: Vec<u16>,
+    const_idx: Vec<u16>,
+    const_vals: Vec<u64>,
     /// Active copy-prop destination slots in the current basic block (for O(active) invalidation on writes).
-    copy_active: Vec<u32>,
+    copy_active: Vec<u16>,
     /// Per-BB pointer-offset tracking (`d = OP_ADDI(base, off)`) for folding into `OP_LOAD` / `OP_STORE`.
-    addi_epoch: Vec<u32>,
-    addi_base: Vec<u32>,
-    addi_off: Vec<u32>,
-    addi_active: Vec<u32>,
+    addi_epoch: Vec<u16>,
+    addi_idx: Vec<u16>,
+    addi_vals: Vec<(u16, u32)>,
+    addi_active: Vec<u16>,
     /// Per-op basic-block head marker (`0..len`, includes fallthroughs after branches).
     is_head: Vec<bool>,
     /// Per-op explicit branch/landing-pad target marker (`0..len`, strictly from `block_first_ops`).
@@ -84,12 +85,14 @@ pub struct Scratch {
     /// Reusable block-id and block-first-op scratch buffers for `optimize_and_prune_reachable`.
     fn_blocks: Vec<u32>,
     fn_block_ops: Vec<u32>,
-    /// Reusable whole-function `x19..x22` pinning scratch buffers (zero per-function heap allocations).
-    pin_bad: Vec<u32>,
-    pin_cached: Vec<u32>,
-    pin_seg: Vec<u32>,
+    /// Reusable whole-function `x19..x26` pinning scratch buffers (zero per-function heap allocations).
+    pin_bad: Vec<u16>,
+    pin_cached: Vec<u16>,
+    pin_seg: Vec<u16>,
     pin_bb0: Vec<u8>,
     pin_cands: Vec<(u32, u32, u8, bool)>,
+    /// Clean scalar slot head offsets discovered in Pass A (avoids O(`max_off`) fills/scans in Passes C & D2).
+    clean_heads: Vec<u32>,
 }
 
 impl Scratch {
@@ -103,10 +106,9 @@ impl Scratch {
             self.copy_epoch.resize(cap, 0);
             self.copy_src.resize(cap, 0);
             self.const_epoch.resize(cap, 0);
-            self.const_val.resize(cap, 0);
+            self.const_idx.resize(cap, 0);
             self.addi_epoch.resize(cap, 0);
-            self.addi_base.resize(cap, 0);
-            self.addi_off.resize(cap, 0);
+            self.addi_idx.resize(cap, 0);
             self.pin_bad.resize(cap, 0);
             self.pin_cached.resize(cap, 0);
             self.pin_seg.resize(cap, 0);
@@ -124,6 +126,9 @@ impl Scratch {
         self.is_target.resize(len, false);
         self.copy_active.clear();
         self.addi_active.clear();
+        self.const_vals.clear();
+        self.addi_vals.clear();
+        self.clean_heads.clear();
     }
 
     #[inline]
@@ -137,6 +142,8 @@ impl Scratch {
         }
         self.copy_active.clear();
         self.addi_active.clear();
+        self.const_vals.clear();
+        self.addi_vals.clear();
     }
 
     #[inline]
@@ -208,6 +215,7 @@ fn reach(size: u32) -> u32 {
 }
 
 /// Zero-allocation slot operand descriptor matching `concorde_codegen::far::operands` exactly.
+#[inline]
 fn op_accesses(op: &Op) -> ([Access; 3], usize) {
     let z = Access { field: 0, size: 0, input: true, lim: 0 };
     let t = tsz(op.ty);
@@ -335,42 +343,9 @@ fn block_traps_without_reading(ops: &[Op], start: usize, dst: u32) -> bool {
 /// flag-setting `sub = 2` + hardware-`NZCV` `OP_BR_OVF` when `pair_off + sz` has zero other touches anywhere in the fn.
 fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
     let len = ops.len();
-    let has_cand = ops.iter().skip(1).any(|o| {
-        matches!(o.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S)
-            && (o.flags & 7) == 0
-            && matches!(o.ty, TY_I32 | TY_I64)
-    });
-    if !has_cand {
-        return;
-    }
-    sc.reads[..max_off].fill(0);
-    for op in ops.iter() {
-        match op.code {
-            OP_FRAMEADDR => {
-                let lo = (op.a as usize).min(max_off);
-                let hi = (op.a as usize).saturating_add(16).min(max_off);
-                sc.reads[lo..hi].fill(255);
-            }
-            OP_COPYN => {
-                let n = op.b.max(1) as usize;
-                let d0 = (op.d as usize).min(max_off);
-                let d1 = (op.d as usize).saturating_add(n).min(max_off);
-                sc.reads[d0..d1].fill(255);
-                let a0 = (op.a as usize).min(max_off);
-                let a1 = (op.a as usize).saturating_add(n).min(max_off);
-                sc.reads[a0..a1].fill(255);
-            }
-            _ => {}
-        }
-        let (acc, n) = op_accesses(op);
-        for a in &acc[..n] {
-            let lo = (slot_of(op, a.field) as usize).min(max_off);
-            let hi = lo.saturating_add(a.size as usize).min(max_off);
-            for k in lo..hi {
-                sc.reads[k] = sc.reads[k].saturating_add(1);
-            }
-        }
-    }
+    let mut stack_cands = [(0usize, 0u32); 8];
+    let mut n_stack = 0usize;
+    let mut spill_cands: Vec<(usize, u32)> = Vec::new();
     for i in 1..len.saturating_sub(1) {
         let op = ops[i];
         if !matches!(op.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S)
@@ -383,7 +358,6 @@ fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         let ovf_slot = op.d.saturating_add(sz);
         if sc.is_target[i + 1]
             || (ovf_slot as usize) >= max_off
-            || sc.reads[ovf_slot as usize] != 2
             || !op.d.is_multiple_of(sz)
             || op.d.saturating_add(sz) > reach(sz)
         {
@@ -393,6 +367,71 @@ fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         if next.code != OP_JMPNZ || next.ty != TY_I8 || next.a != ovf_slot {
             continue;
         }
+        if spill_cands.is_empty() && n_stack < stack_cands.len() {
+            stack_cands[n_stack] = (i, ovf_slot);
+            n_stack += 1;
+        } else {
+            if spill_cands.is_empty() {
+                spill_cands.extend_from_slice(&stack_cands[..n_stack]);
+            }
+            spill_cands.push((i, ovf_slot));
+        }
+    }
+    if n_stack == 0 && spill_cands.is_empty() {
+        return;
+    }
+    let cands: &[(usize, u32)] = if spill_cands.is_empty() { &stack_cands[..n_stack] } else { &spill_cands };
+    let mut stack_cnt = [0u8; 8];
+    let mut spill_cnt: Vec<u8> = Vec::new();
+    let counts: &mut [u8] = if spill_cands.is_empty() {
+        &mut stack_cnt[..n_stack]
+    } else {
+        spill_cnt.resize(cands.len(), 0);
+        &mut spill_cnt
+    };
+    let mut min_s = u32::MAX;
+    let mut max_s = 0u32;
+    for &(_, s) in cands {
+        min_s = min_s.min(s);
+        max_s = max_s.max(s);
+    }
+    let bump_range = |lo: u32, hi: u32, add: u8, counts: &mut [u8]| {
+        if hi <= min_s || lo > max_s {
+            return;
+        }
+        for (ci, &(_, s)) in cands.iter().enumerate() {
+            if s >= lo && s < hi {
+                counts[ci] = counts[ci].saturating_add(add);
+            }
+        }
+    };
+    for op in ops.iter() {
+        match op.code {
+            OP_FRAMEADDR => {
+                let lo = op.a;
+                let hi = op.a.saturating_add(16);
+                bump_range(lo, hi, 255, counts);
+            }
+            OP_COPYN => {
+                let n = op.b.max(1);
+                bump_range(op.d, op.d.saturating_add(n), 255, counts);
+                bump_range(op.a, op.a.saturating_add(n), 255, counts);
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            let lo = slot_of(op, a.field);
+            let hi = lo.saturating_add(a.size);
+            bump_range(lo, hi, 1, counts);
+        }
+    }
+    for (&(i, _), &cnt) in cands.iter().zip(counts.iter()) {
+        if cnt != 2 {
+            continue;
+        }
+        let op = ops[i];
+        let next = ops[i + 1];
         ops[i].flags = (ops[i].flags & !7) | 2;
         let ovf_sub = match op.code {
             OP_ADDOVF_U => 0,
@@ -401,7 +440,6 @@ fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         };
         ops[i + 1] = Op { code: OP_BR_OVF, ty: TY_I8, flags: ovf_sub, d: 0, a: 0, b: next.b };
     }
-    sc.reads[..max_off].fill(0);
 }
 
 #[inline]
@@ -1135,13 +1173,16 @@ fn pin_callee_saved_slots(
     }
 
     let ep = sc.epoch;
-    sc.pin_cached[..max_off].fill(0);
-    sc.pin_seg[..max_off].fill(0);
-    sc.pin_bb0[..max_off].fill(0);
-    let mut seg_id = 1u32;
+    for &s_u32 in &sc.clean_heads {
+        let s = s_u32 as usize;
+        sc.pin_cached[s] = 0;
+        sc.pin_seg[s] = 0;
+        sc.pin_bb0[s] = 0;
+    }
+    let mut seg_id = 1u16;
     for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
         if idx > 1 && sc.is_head[idx] {
-            seg_id += 1;
+            seg_id = seg_id.saturating_add(1).min(u16::MAX - 1);
         }
         let (acc, n) = op_accesses(op);
         for a in &acc[..n] {
@@ -1157,7 +1198,7 @@ fn pin_callee_saved_slots(
             if sc.pin_seg[si] == 0 {
                 sc.pin_seg[si] = seg_id;
             } else if sc.pin_seg[si] != seg_id {
-                sc.pin_seg[si] = u32::MAX;
+                sc.pin_seg[si] = u16::MAX;
             }
             let kind = sz_to_kind(sz);
             if !a.input {
@@ -1190,21 +1231,22 @@ fn pin_callee_saved_slots(
             add_cached(op.b, 4);
         }
         if op.code == OP_TLSADDR {
-            seg_id += 1;
+            seg_id = seg_id.saturating_add(1).min(u16::MAX - 1);
         }
     }
 
-    let min_ops = if has_multi_bb { 3 } else { 4 };
+    let min_ops = if has_multi_bb { 3u32 } else { 4u32 };
     sc.pin_cands.clear();
-    for s in 0..max_off {
-        if sc.slot_epoch[s] != ep || sc.pin_bad[s] == ep || sc.pin_seg[s] != u32::MAX {
+    for &s_u32 in &sc.clean_heads {
+        let s = s_u32 as usize;
+        if sc.slot_epoch[s] != ep || sc.pin_bad[s] == ep || sc.pin_seg[s] != u16::MAX {
             continue;
         }
         let kind = sz_to_kind(sc.slot_sz[s]);
         if kind == 0 {
             continue;
         }
-        let (writes, reads, cached) = (sc.writes[s], sc.reads[s], sc.pin_cached[s]);
+        let (writes, reads, cached) = (sc.writes[s] as u32, sc.reads[s] as u32, sc.pin_cached[s] as u32);
         if writes == 0 || cached < 2 || writes.saturating_add(cached) < min_ops || !aligned_and_in_reach(s as u32, kind)
         {
             continue;
@@ -1634,7 +1676,7 @@ pub fn optimize_and_prune_reachable(
         };
     let has_may_unwind = !may_unwind.is_empty();
 
-    let todo: Vec<(usize, bool, bool)> = {
+    let mut todo: Vec<(usize, bool, bool)> = {
         let ops = &m.ops.as_slice()[..n_ops];
         (0..nf)
             .filter_map(|r| {
@@ -1652,6 +1694,12 @@ pub fn optimize_and_prune_reachable(
     if todo.is_empty() {
         return;
     }
+    // Longest-Processing-Time-first: schedule the largest functions first so all P-cores finish together with zero tail.
+    todo.sort_unstable_by(|a, b| {
+        let la = plan.end(a.0, n_ops) - plan.starts[a.0];
+        let lb = plan.end(b.0, n_ops) - plan.starts[b.0];
+        lb.cmp(&la)
+    });
 
     let ops_ptr = OpsPtr(m.ops.as_mut_slice().as_mut_ptr());
     let bfo: &[u32] = &m.block_first_op.as_slice()[..n_blocks];
@@ -1715,23 +1763,46 @@ pub fn optimize_and_prune_reachable(
         }
     };
 
-    let (total_delta, all_updates, all_meta) = par_chunks(
-        todo.len(),
-        32,
-        32,
-        (0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()),
-        || (Scratch::default(), 0i64, Vec::new(), Vec::new()),
-        |l, lo, hi| run_range(&mut l.0, lo, hi, &mut l.1, &mut l.2, &mut l.3),
-        |g, (_, d, u, mu)| {
-            g.0 += d;
-            if !u.is_empty() {
-                g.1.push(u);
-            }
-            if !mu.is_empty() {
-                g.2.push(mu);
-            }
-        },
-    );
+    thread_local! {
+        static PEEP_SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    }
+    let (total_delta, all_updates, all_meta) = {
+        let pool = concorde_cpu::shared_pool();
+        if todo.len() <= 16 || pool.threads() <= 1 {
+            let (mut d, mut u, mut mu) = (0i64, Vec::new(), Vec::new());
+            PEEP_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                run_range(&mut sc, 0, todo.len(), &mut d, &mut u, &mut mu);
+            });
+            (d, if u.is_empty() { vec![] } else { vec![u] }, if mu.is_empty() { vec![] } else { vec![mu] })
+        } else {
+            const CHUNK: usize = 8;
+            let next = AtomicUsize::new(0);
+            let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()));
+            pool.run(&|_| {
+                let (mut d, mut u, mut mu) = (0i64, Vec::new(), Vec::new());
+                PEEP_SCRATCH.with(|cell| {
+                    let mut sc = cell.borrow_mut();
+                    loop {
+                        let lo = next.fetch_add(CHUNK, Ordering::Relaxed);
+                        if lo >= todo.len() {
+                            break;
+                        }
+                        run_range(&mut sc, lo, (lo + CHUNK).min(todo.len()), &mut d, &mut u, &mut mu);
+                    }
+                });
+                let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
+                g.0 += d;
+                if !u.is_empty() {
+                    g.1.push(u);
+                }
+                if !mu.is_empty() {
+                    g.2.push(mu);
+                }
+            });
+            acc.into_inner().unwrap_or_else(|e| e.into_inner())
+        }
+    };
 
     let bfo_mut = m.block_first_op.as_mut_slice();
     for chunk in all_updates {
@@ -2293,6 +2364,7 @@ fn compact_clean_scalar_slots(
         sc.epoch = 1;
     }
     let ep2 = sc.epoch;
+    sc.clean_heads.clear();
     for op in &ops[1..new_len] {
         match op.code {
             OP_FRAMEADDR => {
@@ -2324,6 +2396,7 @@ fn compact_clean_scalar_slots(
                 // Same clean width.
             } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slot_epoch[k] != ep2 || sc.slot_sz[k] == 0) {
                 sc.slot_sz[off] = sz as u8;
+                sc.clean_heads.push(off as u32);
                 for k in off + 1..off + sz {
                     sc.slot_epoch[k] = ep2;
                     sc.slot_sz[k] = 0xFE;
@@ -2361,7 +2434,14 @@ pub(crate) fn optimize_ops(
 
     // --- Pass A: Find direct scalar slot ceiling, mark BB heads, classify clean vs poisoned slots ---
     let mut max_off = 0usize;
+    let mut has_ovf_cand = false;
     for op in ops.iter() {
+        if matches!(op.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S)
+            && (op.flags & 7) == 0
+            && matches!(op.ty, TY_I32 | TY_I64)
+        {
+            has_ovf_cand = true;
+        }
         let (acc, n) = op_accesses(op);
         for a in &acc[..n] {
             let off = slot_of(op, a.field) as usize;
@@ -2376,7 +2456,9 @@ pub(crate) fn optimize_ops(
     sc.begin_fn(max_off, len);
     mark_block_targets(sc, block_first_ops, fn_start, len);
     // Pass A0: fuse checked `OP_ADDOVF/SUBOVF(sub=0)` + `OP_JMPNZ` -> scalar-dest `sub=2` + `OP_BR_OVF` before Pass A.
-    fuse_ovf_jmp(sc, ops, max_off);
+    if has_ovf_cand {
+        fuse_ovf_jmp(sc, ops, max_off);
+    }
     let ep = sc.epoch;
     for (i, op) in ops.iter().enumerate() {
         if i + 1 < len && ends_bb(op.code) {
@@ -2414,6 +2496,7 @@ pub(crate) fn optimize_ops(
                 // Exact same clean width as prior accesses.
             } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slot_epoch[k] != ep || sc.slot_sz[k] == 0) {
                 sc.slot_sz[off] = sz as u8;
+                sc.clean_heads.push(off as u32);
                 for k in off + 1..off + sz {
                     sc.slot_epoch[k] = ep;
                     sc.slot_sz[k] = 0xFE;
@@ -2460,7 +2543,7 @@ pub(crate) fn optimize_ops(
                 let s = slot_of(op, a.field) as usize;
                 if s < max_off && sc.copy_epoch[s] == bb_ep {
                     let csz = sc.slot_sz[s] as u32;
-                    let src = sc.copy_src[s];
+                    let src = sc.copy_src[s] as u32;
                     if csz == a.size && src.is_multiple_of(a.size) && src + a.size <= a.lim {
                         *slot_mut(op, a.field) = src;
                     }
@@ -2477,8 +2560,9 @@ pub(crate) fn optimize_ops(
             let pf = if op.code == OP_LOAD { 1 } else { 0 };
             let pi = slot_of(op, pf) as usize;
             if pi < max_off && sc.addi_epoch[pi] == bb_ep {
-                let base = sc.addi_base[pi];
-                let new_off = (op.b as u64).saturating_add(sc.addi_off[pi] as u64);
+                let (base_u16, aoff) = sc.addi_vals[sc.addi_idx[pi] as usize];
+                let base = base_u16 as u32;
+                let new_off = (op.b as u64).saturating_add(aoff as u64);
                 if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
                     *slot_mut(op, pf) = base;
                     op.b = new_off as u32;
@@ -2486,12 +2570,15 @@ pub(crate) fn optimize_ops(
             }
         }
         // Fold `OP_CONST` into immediate arithmetic/shift/compare forms (`TY_I8..=TY_I64 | TY_PTR`).
+        let orig_code = op.code;
+        let orig_flags = op.flags;
         if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let sz = tsz(op.ty) as u8;
             let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
             let get_const = |s: u32| -> Option<u64> {
                 let si = s as usize;
-                (si < max_off && sc.const_epoch[si] == bb_ep && sc.slot_sz[si] == sz).then(|| sc.const_val[si])
+                (si < max_off && sc.const_epoch[si] == bb_ep && sc.slot_sz[si] == sz)
+                    .then(|| sc.const_vals[sc.const_idx[si] as usize])
             };
             let copy_or_nop = |d: u32, a: u32, ty: u8| {
                 if d == a { NOP } else { Op { code: OP_COPY, ty, flags: 0, d, a, b: 0 } }
@@ -2627,21 +2714,8 @@ pub(crate) fn optimize_ops(
                 _ => {}
             }
         }
-        // Invalidate overwritten slots.
-        let (acc2, n2) = op_accesses(op);
-        let invalidate = |active: &mut Vec<u32>, epochs: &mut [u32], srcs: &[u32], w: u32| {
-            active.retain(|&k| {
-                let ki = k as usize;
-                if epochs[ki] != bb_ep {
-                    false
-                } else if srcs[ki] == w {
-                    epochs[ki] = 0;
-                    false
-                } else {
-                    true
-                }
-            });
-        };
+        // Invalidate overwritten slots (reuse `acc` when Pass B did not rewrite `op.code`/`op.flags`).
+        let (acc2, n2) = if op.code == orig_code && op.flags == orig_flags { (acc, n) } else { op_accesses(op) };
         for a in &acc2[..n2] {
             if !a.input {
                 let w = slot_of(op, a.field);
@@ -2651,8 +2725,34 @@ pub(crate) fn optimize_ops(
                     sc.const_epoch[wi] = 0;
                     sc.addi_epoch[wi] = 0;
                 }
-                invalidate(&mut sc.copy_active, &mut sc.copy_epoch, &sc.copy_src, w);
-                invalidate(&mut sc.addi_active, &mut sc.addi_epoch, &sc.addi_base, w);
+                if !sc.copy_active.is_empty() {
+                    let w16 = w as u16;
+                    sc.copy_active.retain(|&k| {
+                        let ki = k as usize;
+                        if sc.copy_epoch[ki] != bb_ep {
+                            false
+                        } else if sc.copy_src[ki] == w16 && w < MAX_SLOT_TABLE as u32 {
+                            sc.copy_epoch[ki] = 0;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                if !sc.addi_active.is_empty() {
+                    let w16 = w as u16;
+                    sc.addi_active.retain(|&k| {
+                        let ki = k as usize;
+                        if sc.addi_epoch[ki] != bb_ep {
+                            false
+                        } else if sc.addi_vals[sc.addi_idx[ki] as usize].0 == w16 && w < MAX_SLOT_TABLE as u32 {
+                            sc.addi_epoch[ki] = 0;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
             }
         }
         // Record new intra-BB copy / constant / pointer-offset facts on clean scalar slots.
@@ -2662,57 +2762,63 @@ pub(crate) fn optimize_ops(
                 let di = op.d as usize;
                 let ai = op.a as usize;
                 if sc.copy_epoch[di] != bb_ep {
-                    sc.copy_active.push(op.d);
+                    sc.copy_active.push(op.d as u16);
                 }
                 sc.copy_epoch[di] = bb_ep;
-                sc.copy_src[di] = op.a;
+                sc.copy_src[di] = op.a as u16;
                 if sc.const_epoch[ai] == bb_ep {
                     sc.const_epoch[di] = bb_ep;
-                    sc.const_val[di] = sc.const_val[ai];
+                    sc.const_idx[di] = sc.const_idx[ai];
                 }
                 if dsz == 8 && sc.addi_epoch[ai] == bb_ep {
                     if sc.addi_epoch[di] != bb_ep {
-                        sc.addi_active.push(op.d);
+                        sc.addi_active.push(op.d as u16);
                     }
                     sc.addi_epoch[di] = bb_ep;
-                    sc.addi_base[di] = sc.addi_base[ai];
-                    sc.addi_off[di] = sc.addi_off[ai];
+                    sc.addi_idx[di] = sc.addi_idx[ai];
                 }
             }
         } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let dsz = sc.clean_size(op.d, max_off);
-            if dsz != 0 && dsz == tsz(op.ty) as u8 {
+            if dsz != 0 && dsz == tsz(op.ty) as u8 && sc.const_vals.len() < u16::MAX as usize {
                 let di = op.d as usize;
+                let idx = sc.const_vals.len() as u16;
+                sc.const_vals.push(op.a as u64 | ((op.b as u64) << 32));
                 sc.const_epoch[di] = bb_ep;
-                sc.const_val[di] = op.a as u64 | ((op.b as u64) << 32);
+                sc.const_idx[di] = idx;
             }
         } else if op.code == OP_ADDI && matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a {
-            if sc.clean_size(op.d, max_off) == 8 && sc.clean_size(op.a, max_off) == 8 {
+            if sc.clean_size(op.d, max_off) == 8 && sc.clean_size(op.a, max_off) == 8 && sc.addi_vals.len() < u16::MAX as usize {
                 let di = op.d as usize;
                 let ai = op.a as usize;
                 let (base, off) = if sc.addi_epoch[ai] == bb_ep {
-                    match sc.addi_off[ai].checked_add(op.b) {
-                        Some(sum) => (sc.addi_base[ai], sum),
-                        None => (op.a, op.b),
+                    let (ab, ao) = sc.addi_vals[sc.addi_idx[ai] as usize];
+                    match ao.checked_add(op.b) {
+                        Some(sum) => (ab, sum),
+                        None => (op.a as u16, op.b),
                     }
                 } else {
-                    (op.a, op.b)
+                    (op.a as u16, op.b)
                 };
-                if base != op.d {
+                if base as u32 != op.d {
                     if sc.addi_epoch[di] != bb_ep {
-                        sc.addi_active.push(op.d);
+                        sc.addi_active.push(op.d as u16);
                     }
+                    let idx = sc.addi_vals.len() as u16;
+                    sc.addi_vals.push((base, off));
                     sc.addi_epoch[di] = bb_ep;
-                    sc.addi_base[di] = base;
-                    sc.addi_off[di] = off;
+                    sc.addi_idx[di] = idx;
                 }
             }
         }
     }
 
     // --- Pass C: Exact read/write counts + backward pure-scalar DCE + destination copy coalescing ---
-    sc.reads[..max_off].fill(0);
-    sc.writes[..max_off].fill(0);
+    for &s_u32 in &sc.clean_heads {
+        let s = s_u32 as usize;
+        sc.reads[s] = 0;
+        sc.writes[s] = 0;
+    }
     for op in ops.iter().skip(1) {
         if op.code == OP_NOP {
             continue;
@@ -2955,17 +3061,21 @@ pub(crate) fn optimize_ops(
             prod = int_kind_1_4(ops[i].ty);
         }
         let d = ops[i].d;
-        if prod == 0 || sc.clean_size(d, max_off) == 0 {
+        if prod == 0 || sc.clean_size(d, max_off) == 0 || sc.reads[d as usize] == 0 {
             continue;
         }
         // Scan forward in the same BB for intra-BB reads, cacheable reads, last use, and same-BB redefinition.
         let (mut bb_uses, mut bb_cacheable, mut first_use, mut last_use, mut redefined_in_bb) =
             (0u32, 0u32, usize::MAX, 0usize, false);
         for j in (i + 1)..cur_bb_end {
-            let (j_acc, j_n) = op_accesses(&ops[j]);
+            let oj = &ops[j];
+            if oj.d != d && oj.a != d && oj.b != d {
+                continue;
+            }
+            let (j_acc, j_n) = op_accesses(oj);
             let (mut j_reads, mut j_writes_d) = (0u32, false);
             for a in &j_acc[..j_n] {
-                if slot_of(&ops[j], a.field) == d {
+                if slot_of(oj, a.field) == d {
                     if a.input { j_reads += 1; } else { j_writes_d = true; }
                 }
             }
@@ -2973,10 +3083,10 @@ pub(crate) fn optimize_ops(
                 bb_uses += j_reads;
                 if first_use == usize::MAX { first_use = j; }
                 last_use = j;
-                let (jbk, jbf) = gpr_cons_b_kind(&ops[j]);
-                let c = u32::from(gpr_cons_a_kind(&ops[j]) == prod && ops[j].a == d)
-                    + u32::from(jbk == prod && slot_of(&ops[j], jbf) == d)
-                    + u32::from(prod == 4 && store_idx_cons_fd_ok(&ops[j]) && ops[j].b == d);
+                let (jbk, jbf) = gpr_cons_b_kind(oj);
+                let c = u32::from(gpr_cons_a_kind(oj) == prod && oj.a == d)
+                    + u32::from(jbk == prod && slot_of(oj, jbf) == d)
+                    + u32::from(prod == 4 && store_idx_cons_fd_ok(oj) && oj.b == d);
                 bb_cacheable += c.min(j_reads);
             }
             if j_writes_d {
@@ -2989,7 +3099,7 @@ pub(crate) fn optimize_ops(
         }
         // `FLAG_REG_ONLY_D` omits `str` only when every read of this def is served from the pinned register.
         let reg_only = bb_uses == bb_cacheable
-            && (redefined_in_bb || (sc.writes[d as usize] == 1 && bb_uses == sc.reads[d as usize]));
+            && (redefined_in_bb || (sc.writes[d as usize] == 1 && bb_uses == sc.reads[d as usize] as u32));
         if require_reg_only && !reg_only {
             continue;
         }
@@ -3005,12 +3115,23 @@ pub(crate) fn optimize_ops(
                 let s = reg_slot[k];
                 let mut next_use = usize::MAX;
                 for j in (i + 1)..cur_bb_end {
-                    if count_slot_reads(&ops[j], s) > 0 {
+                    let oj = &ops[j];
+                    if oj.d != s && oj.a != s && oj.b != s {
+                        continue;
+                    }
+                    let (j_acc, j_n) = op_accesses(oj);
+                    let mut j_reads = false;
+                    let mut j_writes = false;
+                    for a in &j_acc[..j_n] {
+                        if slot_of(oj, a.field) == s {
+                            if a.input { j_reads = true; } else { j_writes = true; }
+                        }
+                    }
+                    if j_reads {
                         next_use = j;
                         break;
                     }
-                    let (j_acc, j_n) = op_accesses(&ops[j]);
-                    if j_acc[..j_n].iter().any(|a| !a.input && slot_of(&ops[j], a.field) == s) {
+                    if j_writes {
                         break;
                     }
                 }

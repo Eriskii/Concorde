@@ -44,19 +44,17 @@ TY_INLINE uint simp_of(device const uint4* ents, device const uint* pool, uint t
     }
 }
 
+// Flag impls within `olist[0..co]` (every owner in `olist` is already alive and in ascending arena order, ~40x smaller
+// than scanning all arena nodes).
 kernel void ix_flag(
-    device const uint* head   [[buffer(0)]],
-    device const uint* parent [[buffer(1)]],
-    device const uint* dead   [[buffer(2)]],
-    device uint* flag         [[buffer(3)]],
-    constant PrepParams& p    [[buffer(4)]],
-    device atomic_uint* fu_buf [[buffer(30)]],
+    device const uint* olist  [[buffer(0)]],
+    device const uint* head   [[buffer(1)]],
+    device uint* flag         [[buffer(2)]],
+    constant uint& n          [[buffer(3)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes) return;
-    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_flag, TY_CAP_ix_flag);
-    thread TyFuel* fu = &tf;
-    flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead, fu)) ? 1u : 0u;
+    if (i >= n) return;
+    flag[i] = (kind_of(head[olist[i]]) == K_IMPL) ? 1u : 0u;
 }
 
 // Records of the impls in `ilist` (arena nodes). tflag / hflag mark trait and inherent impls.
@@ -258,6 +256,8 @@ TY_INLINE bool header_ge(device const uint4* ents, device const uint* pool, uint
 
 // specialization parent of the trait impl at sorted position j: the most specific impl of the same trait whose
 // header is more general (record index), or NONE. Only for traits with `default` items.
+// Because `tkeys` is sorted by `(trait, simp)` with blankets (`SIMP_BLANKET`) at `trait_bl[tr]..hi`, only impls
+// in the same `simp` bucket or in the blanket tail can have `header_ge(tref_x, tref_i)`.
 kernel void ix_spec(
     device const ulong* tkeys [[buffer(0)]],
     device const uint* tvals  [[buffer(1)]],
@@ -271,33 +271,58 @@ kernel void ix_spec(
     device uint* spec_parent  [[buffer(9)]],
     constant uint& n          [[buffer(10)]],
     constant uint& ndefs      [[buffer(11)]],
+    device const uint* trait_bl [[buffer(12)]],
     device atomic_uint* fu_buf [[buffer(30)]],
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
     uint i = tvals[j];
     spec_parent[i] = NONE;
-    uint tr = uint(tkeys[j] >> 32);
+    ulong kj = tkeys[j];
+    uint tr = uint(kj >> 32);
     if (tr >= ndefs || trait_special[tr] == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_spec, TY_CAP_ix_spec);
     thread TyFuel* fu = &tf;
-    uint lo = trait_lo[tr], hi = trait_hi[tr];
+    uint lo = trait_lo[tr], hi = trait_hi[tr], bl = trait_bl[tr];
+    uint sp_i = uint(kj);
     uint tref_i = irec1[i].y;
     uint best = NONE;
-    for (uint a = lo, f = 0u; a < hi; a++) {
-        FUEL_STEP(fu, f, SPEC_IMPLS);
-        uint x = tvals[a];
-        if (x == i || (irec0[x].w & IF_NEG) != 0u) continue;
-        uint tref_x = irec1[x].y;
-        if (!header_ge(ents, pool, tref_x, tref_i, fu)) continue;
-        bool strict = !header_ge(ents, pool, tref_i, tref_x, fu);
-        // Equivalent headers: the impl with `default` items is the parent of the one without.
-        if (!strict && !((irec0[x].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) != 0u &&
-                         (irec0[i].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) == 0u)) continue;
-        if (best == NONE) { best = x; continue; }
-        uint tref_b = irec1[best].y;
-        // `x` replaces `best` when it is more specific (best is at least as general as x, not the other way).
-        if (header_ge(ents, pool, tref_b, tref_x, fu) && !header_ge(ents, pool, tref_x, tref_b, fu)) best = x;
+    // Candidate range 1: same `simp` bucket (if `sp_i == SIMP_BLANKET`, this IS `bl..hi`).
+    uint seg_lo = j, seg_hi = j + 1u;
+    if (sp_i == SIMP_BLANKET) {
+        seg_lo = (bl != NONE) ? bl : hi;
+        seg_hi = hi;
+    } else {
+        uint f_l = 0u;
+        while (seg_lo > lo && uint(tkeys[seg_lo - 1u]) == sp_i) {
+            FUEL_STEP(fu, f_l, SPEC_IMPLS);
+            seg_lo--;
+        }
+        uint f_r = 0u;
+        while (seg_hi < hi && uint(tkeys[seg_hi]) == sp_i) {
+            FUEL_STEP(fu, f_r, SPEC_IMPLS);
+            seg_hi++;
+        }
+    }
+    uint f = 0u;
+    for (uint pass = 0u; pass < 2u; pass++) {  // fuel: bounded (2 candidate ranges: same-simp + blankets)
+        uint r_lo = (pass == 0u) ? seg_lo : ((sp_i != SIMP_BLANKET && bl != NONE) ? bl : hi);
+        uint r_hi = (pass == 0u) ? seg_hi : hi;
+        for (uint a = r_lo; a < r_hi; a++) {
+            FUEL_STEP(fu, f, SPEC_IMPLS);
+            uint x = tvals[a];
+            if (x == i || (irec0[x].w & IF_NEG) != 0u) continue;
+            uint tref_x = irec1[x].y;
+            if (!header_ge(ents, pool, tref_x, tref_i, fu)) continue;
+            bool strict = !header_ge(ents, pool, tref_i, tref_x, fu);
+            // Equivalent headers: the impl with `default` items is the parent of the one without.
+            if (!strict && !((irec0[x].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) != 0u &&
+                             (irec0[i].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) == 0u)) continue;
+            if (best == NONE) { best = x; continue; }
+            uint tref_b = irec1[best].y;
+            // `x` replaces `best` when it is more specific (best is at least as general as x, not the other way).
+            if (header_ge(ents, pool, tref_b, tref_x, fu) && !header_ge(ents, pool, tref_x, tref_b, fu)) best = x;
+        }
     }
     spec_parent[i] = best;
 }

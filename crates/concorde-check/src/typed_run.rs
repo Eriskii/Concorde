@@ -17,7 +17,7 @@
 
 use crate::ast::Body;
 use crate::cx::{ChkScratch, Lang};
-use crate::exec::{ChunkOut, TypedRun, Verdict, check_chunk_cpu, chunks_by_krate_budgeted};
+use crate::exec::{ChunkOut, ChunkPlan, TypedRun, Verdict, check_chunk_cpu, plan_chunks};
 use crate::facts::Facts;
 use crate::merge::{Base, Import, ImportState, Map};
 use crate::stats::WaveStats;
@@ -107,11 +107,10 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn with_capacity(n: usize) -> Shared {
-        let mut s = Shared { ordered: Vec::with_capacity(n), ..Default::default() };
-        s.by_def.reserve(n + n / 4);
-        s.closures.reserve(n / 8);
-        s
+    fn reserve(&mut self, n: usize) {
+        self.ordered.reserve(n);
+        self.by_def.reserve(n + n / 4);
+        self.closures.reserve(n / 8);
     }
 
     fn add(&mut self, tb: Arc<TypedBody>) {
@@ -132,9 +131,8 @@ struct Bodies(*mut Body);
 unsafe impl Send for Bodies {}
 unsafe impl Sync for Bodies {}
 
-/// Finished chunks waiting for an earlier one, the next chunk to add, and the results.
+/// The next chunk to commit into `Shared`, and the results.
 struct Commit {
-    waiting: Vec<Option<Vec<Arc<TypedBody>>>>,
     next: usize,
     out: Shared,
 }
@@ -156,14 +154,19 @@ struct Job {
 
 /// The finishing of imported chunks, by whichever thread is free (the workers before each chunk they check and after
 /// the last, the import thread after the last import): each result rewritten into the destination's ids, its body
-/// moved in, put in an `Arc`; the chunks are then added to `Shared` in chunk order, by the thread that finishes the
-/// earliest one missing.
+/// moved in, put in an `Arc`; the chunks are then added to `Shared` in chunk order without blocking other workers
+/// (`try_lock` on `commit`, just like `ImportCx`).
 struct Finish<'a> {
     /// Jobs not yet taken, and whether the import is done.
     queue: Mutex<(VecDeque<Job>, bool)>,
     more: Condvar,
     queued: AtomicUsize,
-    done: Mutex<Commit>,
+    /// Per-chunk finished `Arc<TypedBody>` batches waiting to commit in order.
+    ready: Mutex<Vec<Option<Vec<Arc<TypedBody>>>>>,
+    /// Next chunk index to commit into `Shared` (read lock-free before trying `commit`).
+    commit_next: AtomicUsize,
+    commit: Mutex<Commit>,
+    done_mu: Mutex<bool>,
     all_done: Condvar,
     bodies: Bodies,
     ranges: &'a [Range<usize>],
@@ -178,7 +181,7 @@ impl Finish<'_> {
     fn fail(&self) {
         self.failed.store(true, Ordering::SeqCst);
         self.close();
-        let _g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *self.done_mu.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.all_done.notify_all();
     }
 
@@ -222,6 +225,46 @@ impl Finish<'_> {
         }
     }
 
+    /// Commits every ready chunk in order into `Shared` unless another thread is committing (that one re-checks
+    /// `ready[commit_next]` after dropping `commit` so no ready chunk is ever missed).
+    fn try_commit(&self) {
+        let n = self.ranges.len();
+        loop {
+            if self.commit_next.load(Ordering::SeqCst) >= n {
+                return;
+            }
+            let Ok(mut g) = self.commit.try_lock() else { return };
+            let mut done_all = false;
+            loop {
+                let c = g.next;
+                if c >= n {
+                    done_all = true;
+                    break;
+                }
+                let batch = self.ready.lock().unwrap()[c].take();
+                let Some(a) = batch else { break };
+                for tb in a {
+                    g.out.add(tb);
+                }
+                g.next = c + 1;
+                self.commit_next.store(g.next, Ordering::SeqCst);
+            }
+            if g.next == n {
+                done_all = true;
+            }
+            drop(g);
+            if done_all {
+                *self.done_mu.lock().unwrap() = true;
+                self.all_done.notify_all();
+                return;
+            }
+            let c = self.commit_next.load(Ordering::SeqCst);
+            if c >= n || self.ready.lock().unwrap()[c].is_none() {
+                return;
+            }
+        }
+    }
+
     fn run(&self, j: Job) {
         let t = Instant::now();
         let _span = concorde_cpu::trace::span("check: finish a chunk");
@@ -240,21 +283,10 @@ impl Finish<'_> {
                 arcs.push(Arc::new(tb));
             }
         }
-        let mut g = self.done.lock().unwrap();
-        let Commit { waiting, next, out } = &mut *g;
-        waiting[j.c] = Some(arcs);
-        while *next < waiting.len()
-            && let Some(a) = waiting[*next].take()
-        {
-            for tb in a {
-                out.add(tb);
-            }
-            *next += 1;
+        self.ready.lock().unwrap()[j.c] = Some(arcs);
+        if self.commit_next.load(Ordering::SeqCst) == j.c {
+            self.try_commit();
         }
-        if *next == waiting.len() {
-            self.all_done.notify_all();
-        }
-        drop(g);
         self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -263,12 +295,14 @@ impl Finish<'_> {
         while let Some(j) = self.pop_wait() {
             self.run(j);
         }
+        self.try_commit();
         let _span = concorde_cpu::trace::span("check: wait for the last chunks to finish");
-        let mut g = self.done.lock().unwrap();
-        while g.next < g.waiting.len() && !self.failed.load(Ordering::SeqCst) {
+        let mut g = self.done_mu.lock().unwrap();
+        while !*g && !self.failed.load(Ordering::SeqCst) {
             g = self.all_done.wait(g).unwrap();
         }
-        std::mem::take(&mut g.out)
+        drop(g);
+        std::mem::take(&mut self.commit.lock().unwrap().out)
     }
 }
 
@@ -327,9 +361,10 @@ impl ImportCx<'_, '_> {
                 Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => return,
             };
             let Some(st) = g.as_mut() else { return };
+            let mut old_deltas = Vec::new();
             while st.next < n && self.states[st.next].load(Ordering::SeqCst) == crate::gpu2::co_check::DONE {
                 let Some(out) = self.slots.lock().unwrap()[st.next].take() else { break };
-                self.import(st, out);
+                self.import(st, out, &mut old_deltas);
                 st.next += 1;
                 self.next.store(st.next, Ordering::SeqCst);
                 if st.next == n {
@@ -337,6 +372,7 @@ impl ImportCx<'_, '_> {
                 }
             }
             drop(g);
+            drop(old_deltas);
             let c = self.next.load(Ordering::SeqCst);
             if c >= n || self.states[c].load(Ordering::SeqCst) != crate::gpu2::co_check::DONE {
                 return;
@@ -345,7 +381,7 @@ impl ImportCx<'_, '_> {
     }
 
     /// Imports chunk `st.next` (checked: `out`) and queues its finishing; after the middle chunk, runs `after`.
-    fn import(&self, st: &mut Imports, (parts, stats): ChunkOut) {
+    fn import(&self, st: &mut Imports, (parts, stats): ChunkOut, old_deltas: &mut Vec<crate::merge::Delta>) {
         let _span = concorde_cpu::trace::span("check: import a chunk");
         let c = st.next;
         st.stats.merge(&stats);
@@ -353,8 +389,9 @@ impl ImportCx<'_, '_> {
         let lo = self.ranges[c].start;
         let mut job = Job { c, parts: Vec::with_capacity(parts.len()) };
         let mut imp = Import::resume_with_stack(&mut st.dst, st.imp, std::mem::take(&mut st.imp_stack));
-        for p in parts {
-            let m = imp.chunk(&p.delta);
+        for mut p in parts {
+            let m = imp.chunk_take(&mut p.delta);
+            old_deltas.push(p.delta);
             for (&k, v) in p.idx.iter().zip(p.verdicts) {
                 st.verdicts[lo + k] = v;
             }
@@ -448,6 +485,7 @@ impl CheckPool {
     }
 
     fn worker_loop(state: Arc<PoolState>, id: usize, mut my_epoch: u64) {
+        concorde_cpu::Qos::UserInitiated.set_current();
         loop {
             let job_addr = {
                 let mut g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -600,38 +638,14 @@ pub fn run_typed_shared<'w>(
     after: Option<&AfterImport<'w>>,
 ) -> (TypedRun, Shared, Tcx) {
     let lang = Lang::new(f);
-    // Node-budgeted single-crate contiguous chunks (mega-bodies >= 2048 nodes isolated as solo chunks).
-    let ranges: Vec<Range<usize>> = chunks_by_krate_budgeted(&bodies, &f.krate, max_nodes, max_bodies);
+    let gpu_enabled = crate::gpu2::co_check::enabled() && bodies.len() >= 4;
+    // Single-pass node-budgeted single-crate chunking + LPT mega-bodies (>= 2048 nodes) + lightweight immutable
+    // `(def, ret_override)` metadata for `< 256`-node chunks (evaluated lazily on the GPU feeder thread so CPU
+    // workers wake immediately without waiting on `no_preds`/`is_closed`).
+    let ChunkPlan { ranges, heavy, gpu_meta, gpu_meta_ranges, any_gpu_cand } =
+        plan_chunks(&bodies, &f.krate, max_nodes, max_bodies, gpu_enabled);
     let n_chunks = ranges.len();
-    // Only genuine mega-bodies (`>= 2048` nodes) enter `heavy`, preventing `Solver::set_krate` cache wipes across
-    // normal `std` bodies: `>= 4096` mega-giants go first by size DESC, then `2048..4096` grouped by `krate` ASC.
-    let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
-    let gpu_on = crate::gpu2::co_check::enabled() && n_chunks >= 4;
-    let mut gpu_suitable = vec![false; n_chunks];
-    for (c, r) in ranges.iter().enumerate() {
-        let slice = &bodies[r.clone()];
-        let mut max_body = 0usize;
-        let mut total_nodes = 0usize;
-        for b in slice {
-            let bl = b.len();
-            total_nodes += bl;
-            if bl > max_body {
-                max_body = bl;
-            }
-        }
-        if max_body >= 2048 {
-            let kr = f.krate.get(slice[0].def as usize).copied().unwrap_or(u32::MAX);
-            heavy_scored.push((total_nodes >= 4096, kr, total_nodes, c));
-        } else if gpu_on {
-            gpu_suitable[c] = max_body < 256 && crate::gpu2::co_check::is_chunk_gpu_suitable(f, w, tcx, slice);
-        }
-    }
-    heavy_scored.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| if a.0 { b.2.cmp(&a.2) } else { a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) })
-            .then_with(|| a.3.cmp(&b.3))
-    });
-    let heavy: Vec<usize> = heavy_scored.into_iter().map(|x| x.3).collect();
+    let gpu_on = gpu_enabled && n_chunks >= 4 && any_gpu_cand;
     let threads = threads.clamp(1, n_chunks.max(1));
     let heavy_workers = heavy.len().min(threads / 2);
     let n = bodies.len();
@@ -644,11 +658,10 @@ pub fn run_typed_shared<'w>(
         queue: Mutex::new((VecDeque::new(), false)),
         more: Condvar::new(),
         queued: AtomicUsize::new(0),
-        done: Mutex::new(Commit {
-            waiting: (0..n_chunks).map(|_| None).collect(),
-            next: 0,
-            out: Shared::with_capacity(n),
-        }),
+        ready: Mutex::new((0..n_chunks).map(|_| None).collect()),
+        commit_next: AtomicUsize::new(0),
+        commit: Mutex::new(Commit { next: 0, out: Shared::default() }),
+        done_mu: Mutex::new(n_chunks == 0),
         all_done: Condvar::new(),
         bodies: Bodies(bodies.as_mut_ptr()),
         ranges: &ranges,
@@ -678,19 +691,33 @@ pub fn run_typed_shared<'w>(
         co_check::reset_stats();
         let shared: &Tcx = tcx;
         let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
-        let use_gpu = gpu_on && gpu_suitable.iter().any(|&x| x);
+        let use_gpu = gpu_on;
         let heavy_next = AtomicUsize::new(0);
         let cpu_next = AtomicUsize::new(0);
         let gpu_next = AtomicUsize::new(n_chunks);
         let n_workers = if n_chunks == 0 { 0 } else { threads + use_gpu as usize };
         let left = AtomicUsize::new(n_workers);
-        let (slots, setup, panics, states, heavy, gpu_suitable, heavy_next, cpu_next, gpu_next, left, check_ns) = (
+        let (
+            slots,
+            setup,
+            panics,
+            states,
+            heavy,
+            gpu_meta,
+            gpu_meta_ranges,
+            heavy_next,
+            cpu_next,
+            gpu_next,
+            left,
+            check_ns,
+        ) = (
             &slots,
             &setup,
             &panics,
             &states[..],
             &heavy[..],
-            &gpu_suitable[..],
+            &gpu_meta[..],
+            &gpu_meta_ranges[..],
             &heavy_next,
             &cpu_next,
             &gpu_next,
@@ -827,21 +854,24 @@ pub fn run_typed_shared<'w>(
                         continue;
                     }
                     let min_remain = (threads * 2).min(n_chunks / 2);
-                    let claimed = co_check::claim_back_gpu(
+                    let claimed = co_check::claim_back_gpu_lazy(
                         states,
-                        gpu_suitable,
                         cpu_next,
                         gpu_next,
                         co_check::GPU_BATCH_CHUNKS,
                         min_remain,
+                        |c| {
+                            let mr = gpu_meta_ranges[c].clone();
+                            !mr.is_empty()
+                                && co_check::is_meta_gpu_suitable(f, w, shared, &gpu_meta[mr], ranges[c].len())
+                        },
                     );
                     if claimed.is_empty() {
                         break;
                     }
-                    if let Some(t) = switch_env(w, later, graves, &mut on, &mut solver, &mut scratch) {
-                        let old_gpu = std::mem::replace(&mut gpu_tcx, co_check::GpuTcx::new(t));
-                        gpu_graves.lock().unwrap().push(old_gpu);
-                    }
+                    // Switch only the CPU fallback `solver` to `EnvLater`; keep `gpu_tcx` on its initial prefix so
+                    // `PunifyGpu` never resets its epoch and re-uploads the ~6.5 MiB base type table mid-run.
+                    let _ = switch_env(w, later, graves, &mut on, &mut solver, &mut scratch);
                     // SAFETY: every chunk `c` in `claimed` was exclusively claimed via `states[c]` CAS; no other
                     // thread reads or writes its bodies until its results are placed in `slots` below.
                     let batch: Vec<(usize, &[Body])> = claimed
@@ -881,10 +911,11 @@ pub fn run_typed_shared<'w>(
             }
         };
         CheckPool::global().run(n_workers, &worker, || {
-            // This thread: the import's destination, a copy of the interner the workers read (of the env table's, once
-            // it is filled); then the chunks checked meanwhile, and finishing chunks with the workers.
+            // This thread: reserve `Shared` capacity while workers are already running, build the import's destination,
+            // then import checked chunks and finish chunks alongside the workers.
             // The queue is closed however this ends (the workers then stop waiting for jobs).
             let close = Closer(fin);
+            fin.commit.lock().unwrap().out.reserve(n);
             let from = match later {
                 Some(l) => {
                     let _span = concorde_cpu::trace::span("check: wait for the env table");

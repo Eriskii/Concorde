@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   macos-apple-silicon:
-    name: macOS Apple Silicon (Build, Test, Self-Host, Cross-Compile)
+    name: macOS Apple Silicon (Core, Self-Host & Cross-Compile)
     runs-on: macos-15
     timeout-minutes: 60
     outputs:
@@ -144,26 +144,6 @@ jobs:
         if: steps.metal.outputs.has_metal == 'true'
         run: python3 crates/concorde-driver/tools/test_1_0_features.py --online
 
-      - name: Differential corpus (m1..m12 vs rustc)
-        if: steps.metal.outputs.has_metal == 'true'
-        run: |
-          set -euo pipefail
-          for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
-            echo "=== Differential suite: $set ==="
-            python3 crates/concorde-driver/tests/run_m1.py --set "$set"
-          done
-
-      - name: Cargo ecosystem differential gate (32 crates)
-        if: steps.metal.outputs.has_metal == 'true'
-        run: python3 crates/concorde-driver/tools/cargo_corpus.py --online --set gate
-
-      - name: Upstream crates.io #[test] parity sample
-        if: steps.metal.outputs.has_metal == 'true'
-        run: |
-          python3 crates/concorde-driver/tools/crate_tests.py \
-            --online --compare \
-            itoa ryu bitflags memchr once_cell fnv rustc-demangle bytes
-
       - name: 1-step bit-exact self-hosting fixed point (Stage 1 == Stage 2)
         if: steps.metal.outputs.has_metal == 'true'
         run: python3 crates/concorde-driver/tools/selfhost.py --release --stages 2 --skip-workloads --skip-tests
@@ -192,6 +172,110 @@ jobs:
           name: linux-x86_64-bundle
           path: /tmp/ci_bundles/linux-x86_64
           retention-days: 3
+
+  macos-corpus-and-crates:
+    name: "macOS Apple Silicon (m1..m12, 32-Crate Cargo Gate & Upstream #[test])"
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "6"
+      RUSTUP_TOOLCHAIN: "1.99.1-aarch64-apple-darwin"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight Metal device discovery (physical or Apple Paravirtual VM)
+        id: metal
+        run: |
+          python3 - <<'PY'
+          import ctypes, os
+          cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+          objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+          metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+          metal.MTLCopyAllDevices.restype = ctypes.c_void_p
+          metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+          cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+          cf.CFArrayGetCount.restype = ctypes.c_long
+          cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+          cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+          objc.sel_registerName.argtypes = [ctypes.c_char_p]
+          objc.sel_registerName.restype = ctypes.c_void_p
+          msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+          msg_bool_i = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+          sel_name = objc.sel_registerName(b"name")
+          sel_utf8 = objc.sel_registerName(b"UTF8String")
+          sel_unified = objc.sel_registerName(b"hasUnifiedMemory")
+          sel_family = objc.sel_registerName(b"supportsFamily:")
+
+          def describe(d):
+              ns = msg_ptr(d, sel_name)
+              name = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<unknown>"
+              extra = []
+              try:
+                  extra.append(f"unified={bool(msg_bool(d, sel_unified))}")
+                  fams = [k for k, v in (("Mac2", 2002), ("Apple7", 1007), ("Apple8", 1008), ("Apple9", 1009)) if msg_bool_i(d, sel_family, v)]
+                  extra.append(f"families={fams}")
+              except Exception:
+                  pass
+              return f"{name} ({', '.join(extra)})" if extra else name
+
+          devs = []
+          arr = metal.MTLCopyAllDevices()
+          if arr:
+              for i in range(cf.CFArrayGetCount(arr)):
+                  devs.append(describe(cf.CFArrayGetValueAtIndex(arr, i)))
+          if not devs:
+              d = metal.MTLCreateSystemDefaultDevice()
+              if d:
+                  devs.append(describe(d))
+          has_metal = "true" if devs else "false"
+          print(f"Detected Metal devices ({len(devs)}): {devs or ['NONE (0-GPU headless VM)']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"has_metal={has_metal}\n")
+          PY
+
+      - name: Install Rust 1.99.1 toolchain (with rust-src & llvm-tools)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: rust-src, llvm-tools
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release concorde binary
+        if: steps.metal.outputs.has_metal == 'true'
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release -p concorde-driver --bin concorde
+
+      - name: Differential corpus (m1..m12 vs rustc)
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          set -euo pipefail
+          for set in m1 m2 m3 m4 m5 m6 m7 m8 m10 m11 m12; do
+            echo "=== Differential suite: $set ==="
+            python3 crates/concorde-driver/tests/run_m1.py --set "$set"
+          done
+
+      - name: Cargo ecosystem differential gate (32 crates)
+        if: steps.metal.outputs.has_metal == 'true'
+        run: python3 crates/concorde-driver/tools/cargo_corpus.py --online --set gate
+
+      - name: "Upstream crates.io #[test] parity sample"
+        if: steps.metal.outputs.has_metal == 'true'
+        run: |
+          python3 crates/concorde-driver/tools/crate_tests.py \
+            --online --compare \
+            itoa ryu bitflags once_cell rustc-demangle bytes adler2 semver regex-syntax
+
+      - name: Notice when runner has 0 Metal devices
+        if: steps.metal.outputs.has_metal != 'true'
+        run: |
+          echo "::notice::Runner exposed 0 Metal devices (headless VM); Metal-dependent differential corpus and crate test suites skipped."
 
   linux-arm64-runtime:
     name: Linux ARM64 Native Runtime (Ubuntu 24.04 ARM)

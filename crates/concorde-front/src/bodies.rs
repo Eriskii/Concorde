@@ -187,18 +187,23 @@ fn expand_round(
     let (plans, deferred, lexed) = if dtexts.is_empty() {
         let plans = ex.plan_deferred_bodies(&part)?;
         let deferred = match (&early, gpu) {
-            (Some(_), Some(g)) => crate::deferred::Deferred::start(ex, g, &part.deferred_with(&plans))?,
+            (Some(e), Some(g)) => {
+                crate::deferred::Deferred::start(ex, g, &part.deferred_with(&plans), e.done_buf())?
+            }
             _ => None,
         };
         (plans, deferred, ex.lex_derived_texts(dtexts)?)
     } else {
         let (side, lexed) = std::thread::scope(|s| {
             let (exr, partr) = (&*ex, &part);
+            let early_done = early.as_ref().and_then(crate::early::Early::done_buf);
             let lex = s.spawn(move || exr.lex_derived_texts(dtexts));
             let side = (|| {
                 let plans = exr.plan_deferred_bodies(partr)?;
                 let deferred = match (&early, gpu) {
-                    (Some(_), Some(g)) => crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans))?,
+                    (Some(_), Some(g)) => {
+                        crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans), early_done)?
+                    }
                     _ => None,
                 };
                 Ok::<_, String>((plans, deferred))

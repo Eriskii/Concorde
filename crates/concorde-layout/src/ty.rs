@@ -67,6 +67,11 @@ impl<C: TyCx> LayoutCx<C> {
         self.cache.clear();
     }
 
+    /// Takes ownership of the local layout cache (e.g. to drop it on a background thread).
+    pub fn take_cache(&mut self) -> FxMap<C::Ty, Result<L, LayoutError>> {
+        std::mem::take(&mut self.cache)
+    }
+
     /// Forgets the cached layout of a single type `t`.
     pub fn remove_cached(&mut self, t: C::Ty) {
         self.cache.remove(&t);

@@ -345,34 +345,6 @@ TY_INLINE void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
 }
 
 // A source node of the predicate stage: bounds in bound positions, parameters of owners, traits, assoc types of traits.
-kernel void ty_pred_flag(
-    device const uint* head   [[buffer(0)]],
-    device const uint* parent [[buffer(1)]],
-    device const uint* size   [[buffer(2)]],
-    device const uint* dead   [[buffer(3)]],
-    device uint* flag         [[buffer(4)]],
-    constant PrepParams& p    [[buffer(5)]],
-    device atomic_uint* fu_buf [[buffer(30)]],
-    uint i [[thread_position_in_grid]]
-) {
-    if (i >= p.n_nodes) return;
-    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_flag, TY_CAP_ty_pred_flag);
-    thread TyFuel* fu = &tf;
-    uint k = kind_of(head[i]);
-    bool src = false;
-    if (k == K_TRAIT_BOUND) {
-        uint pk = kind_of(head[parent[i]]);
-        src = pk == K_TYPE_PARAM || pk == K_WHERE_TYPE || pk == K_TRAIT || pk == K_TYPE_ALIAS;
-    } else if (k == K_TYPE_PARAM || k == K_CONST_PARAM || k == K_TRAIT) {
-        src = true;
-    } else if (k == K_TYPE_ALIAS) {
-        uint il = parent[i];
-        uint tr = (il == NONE || kind_of(head[il]) != K_ITEM_LIST) ? NONE : parent[il];
-        src = tr != NONE && kind_of(head[tr]) == K_TRAIT;
-    }
-    flag[i] = (src && node_alive(dead, parent, i, p.has_dead, fu)) ? 1u : 0u;
-}
-
 #define PRED_BINDINGS \
     device const uint* head [[buffer(0)]], device const uint* parent [[buffer(1)]], \
     device const uint* size [[buffer(2)]], device const uint* payload [[buffer(3)]], \
@@ -452,26 +424,30 @@ kernel void ty_pred_fin(
 }
 
 // lang[k] = the def whose `#[lang = "..."]` string is LANG_TEXT[LANG_OFF[k]..LANG_OFF[k + 1]]: sized, meta_sized,
-// pointee_sized.
+// pointee_sized. Runs over defs (`d0[0..ndefs]`, ~40x fewer threads than all arena nodes).
 kernel void ty_lang_find(
-    device const uint* lang_tok [[buffer(0)]],
-    device const uint* tlo_b    [[buffer(1)]],
-    device const uint* thi_b    [[buffer(2)]],
-    device const uchar* src     [[buffer(3)]],
-    device const uint* dof      [[buffer(4)]],
-    device atomic_uint* lang    [[buffer(5)]],
-    constant uint& n            [[buffer(6)]],
-    uint i [[thread_position_in_grid]]
+    device const uint4* d0      [[buffer(0)]],
+    device const uint* lang_tok [[buffer(1)]],
+    device const uint* tlo_b    [[buffer(2)]],
+    device const uint* thi_b    [[buffer(3)]],
+    device const uchar* src     [[buffer(4)]],
+    device const uint* dof      [[buffer(5)]],
+    device atomic_uint* lang    [[buffer(6)]],
+    constant uint& n_defs       [[buffer(7)]],
+    constant uint& n_nodes      [[buffer(8)]],
+    uint d [[thread_position_in_grid]]
 ) {
-    if (i >= n) return;
-    uint t = lang_tok[i];
-    if (t == NONE || dof[i] == NONE) return;
+    if (d >= n_defs) return;
+    uint node = d0[d].x;
+    if (node >= n_nodes || dof[node] != d) return;
+    uint t = lang_tok[node];
+    if (t == NONE) return;
     uint lo = tlo_b[t] + 1u, len = thi_b[t] - tlo_b[t] - 2u;
     for (uint k = 0u; k < N_LANG_FIND; k++) {  // fuel: bounded
         uint a = LANG_OFF[k], b = LANG_OFF[k + 1u];
         if (b - a != len) continue;
         bool same = true;
         for (uint j = 0u; same && j < len; j++) same = (src[lo + j] == LANG_TEXT[a + j]);  // fuel: bounded (len = b - a)
-        if (same) atomic_store_explicit(&lang[k], dof[i], memory_order_relaxed);
+        if (same) atomic_store_explicit(&lang[k], d, memory_order_relaxed);
     }
 }

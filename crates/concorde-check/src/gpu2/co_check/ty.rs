@@ -111,40 +111,47 @@ pub(super) fn no_preds(w: &World, def: u32) -> bool {
     true
 }
 
-/// Fast O(1)-per-body pre-filter for GPU-feeder chunk eligibility: true when at least half of `bodies` have closed,
-/// predicate-free signatures within `MAX_BODY_NODES`, so the single GPU feeder avoids generic/trait-heavy chunks that
-/// would fall back to serial CPU checking.
-pub(crate) fn is_chunk_gpu_suitable(f: &Facts, w: &World, tcx: &Tcx, bodies: &[Body]) -> bool {
-    if bodies.is_empty() {
+/// Fast O(1)-per-body lazy pre-filter for GPU-feeder chunk eligibility over pre-extracted `(def, ret_override)`
+/// pairs of clean `< 256`-node bodies: true when at least half of `chunk_len` bodies have closed, predicate-free
+/// signatures, so the single GPU feeder skips generic/trait-heavy chunks without scanning `Body`s on the main thread.
+pub(crate) fn is_meta_gpu_suitable(
+    f: &Facts,
+    w: &World,
+    tcx: &Tcx,
+    meta: &[(u32, u32)],
+    chunk_len: usize,
+) -> bool {
+    if chunk_len == 0 {
         return false;
     }
-    let need = (bodies.len() / 2).max(1);
+    let need = (chunk_len / 2).max(1);
+    if meta.len() < need {
+        return false;
+    }
+    let has_deleg = !f.deleg.is_empty();
     let mut ok = 0usize;
-    for b in bodies {
-        let len = b.len();
-        if len == 0
-            || len > super::MAX_BODY_NODES
-            || b.n_unexpanded != 0
-            || b.wk
-            || b.ret_override == UNSET
-            || f.deleg.contains_key(&b.def)
-            || (b.def as usize) >= w.ty_of.len()
-            || !no_preds(w, b.def)
-        {
+    let total = meta.len();
+    for (i, &(def, ret_override)) in meta.iter().enumerate() {
+        if (has_deleg && f.deleg.contains_key(&def)) || (def as usize) >= w.ty_of.len() || !no_preds(w, def) {
+            if ok + (total - i - 1) < need {
+                return false;
+            }
             continue;
         }
-        let closed = if b.ret_override != 0 {
-            is_closed(tcx, b.ret_override)
+        let closed = if ret_override != 0 {
+            is_closed(tcx, ret_override)
         } else {
-            let kd = w.kind(b.def);
+            let kd = w.kind(def);
             matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
-                && is_closed(tcx, w.ty_of[b.def as usize])
+                && is_closed(tcx, w.ty_of[def as usize])
         };
         if closed {
             ok += 1;
             if ok >= need {
                 return true;
             }
+        } else if ok + (total - i - 1) < need {
+            return false;
         }
     }
     false

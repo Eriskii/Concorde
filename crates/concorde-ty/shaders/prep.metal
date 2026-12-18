@@ -5,6 +5,26 @@
 // start, explicit arg count, extra, spare)`; kids are W nodes whose results the node needs, stored in `wkids` as
 // the signed distance `kid - w`, so a copy of a contiguous W range (an instance) keeps its internal links.
 
+// Fused NONE-fill of all six per-node tables (1 coalesced dispatch instead of 6).
+kernel void ty_fill_nodes(
+    device uint* wpos     [[buffer(0)]],
+    device uint* ppos     [[buffer(1)]],
+    device uint* pout     [[buffer(2)]],
+    device uint* gident   [[buffer(3)]],
+    device uint* dof      [[buffer(4)]],
+    device uint* lang_tok [[buffer(5)]],
+    constant uint& n      [[buffer(6)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= n) return;
+    wpos[i] = NONE;
+    ppos[i] = NONE;
+    pout[i] = NONE;
+    gident[i] = NONE;
+    dof[i] = NONE;
+    lang_tok[i] = NONE;
+}
+
 // ---- classification ----------------------------------------------------------------------------------------------
 
 // The lowering op of arena node n, or 0 if it is not a W node.
@@ -64,6 +84,7 @@ kernel void ty_classify(
     device uint* oflag        [[buffer(6)]],
     constant PrepParams& p    [[buffer(7)]],
     constant uint& base       [[buffer(8)]],
+    device uint* sflag        [[buffer(9)]],
     device atomic_uint* fu_buf [[buffer(30)]],
     uint tid [[thread_position_in_grid]]
 ) {
@@ -76,9 +97,22 @@ kernel void ty_classify(
                  k == K_TYPE_PARAM || k == K_CONST_PARAM || is_owner_kind(k) || k == K_TRAIT_BOUND ||
                  (k == K_PATH_SEG && (flags_of(head[i]) & A_F_PAREN_ARGS) != 0u);
     bool alive = maybe && node_alive(dead, parent, i, p.has_dead, fu);
-    wflag[i] = (alive && w_op(head, parent, size, i, fu) != 0u) ? 1u : 0u;
+    uint wop = alive ? w_op(head, parent, size, i, fu) : 0u;
+    wflag[i] = wop != 0u ? 1u : 0u;
     pflag[i] = (alive && (k == K_TYPE_PARAM || k == K_CONST_PARAM)) ? 1u : 0u;
     oflag[i] = (alive && is_owner_kind(k)) ? 1u : 0u;
+    bool psrc = false;
+    if (alive) {
+        if (k == K_TRAIT_BOUND) {
+            uint pk = kind_of(head[parent[i]]);
+            psrc = pk == K_TYPE_PARAM || pk == K_WHERE_TYPE || pk == K_TRAIT || pk == K_TYPE_ALIAS;
+        } else if (k == K_TYPE_PARAM || k == K_CONST_PARAM || k == K_TRAIT) {
+            psrc = true;
+        } else if (k == K_TYPE_ALIAS) {
+            psrc = (wop == OP_ASSOC_SELF);
+        }
+    }
+    sflag[i] = psrc ? 1u : 0u;
 }
 
 // wpos[node] = w for W nodes, NONE otherwise (wpos is pre-filled with NONE); wrec[w] = (node, 0, 0, op).

@@ -176,15 +176,16 @@ fn user_call(ex: &Expander, node: u32, mut lo: usize, mut hi: usize) -> Option<(
     Some((m, Call { node, args: (open + 1, hi - 1), path_tok: segs[0].1 }))
 }
 
-/// The item-position builtins (`items.rs`): expanded in place, never planned.
+/// The item-position builtins (`items.rs`) that mutate `Expander` in place and are never planned.
 pub fn is_item(id: u32) -> bool {
-    matches!(id, BI_CFG_SELECT | BI_INCLUDE | BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM)
+    matches!(id, BI_INCLUDE | BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM)
 }
 
 /// Plans a bang builtin of macro `m` that is not an item-position one, for the context base `p.base`. On an error,
 /// `p` holds what the call did before it (applied all the same, as an expansion in place would have done it).
 pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut BuiltinPlan) -> Result<(), String> {
     match id {
+        BI_CFG_SELECT => items::plan_cfg_select(ex, p, call),
         BI_STRINGIFY | BI_CONCAT | BI_CFG | BI_LINE | BI_COLUMN | BI_FILE | BI_MODULE_PATH | BI_ENV | BI_OPTION_ENV
         | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR | BI_CONCAT_BYTES => {
             lit::expand(ex, p, m, id, call)

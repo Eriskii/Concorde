@@ -120,6 +120,9 @@ pub struct Merged {
     pub bodies: bool,
     /// The leaves (`FN_BODY`, `CONST_INIT`) a body was emitted under, ascending.
     pub body_leaves: Vec<u32>,
+    /// Subset of `body_leaves` whose subtree contains at least one non-`NOT_HEADER` `TY_PATH` or `TRAIT_BOUND`
+    /// (the only bodies `Resolved::body_heads_begin` needs to visit).
+    pub head_leaves: Vec<u32>,
     /// Type paths and trait bounds under those leaves and outside every item-free body subtree: a bound on the
     /// records of the body resolver's header pass (`Resolved::body_heads_begin`).
     pub head_cap: usize,

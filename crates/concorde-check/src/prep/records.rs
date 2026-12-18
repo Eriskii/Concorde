@@ -180,6 +180,8 @@ pub(super) fn apply_with_buf(
     }
     let mut unresolved = 0;
     let mut cur = 0usize;
+    // Direct-mapped 8-slot stack cache for `res::LOCAL` arena->resolved lookups (repeated `self`/local refs).
+    let mut local_cache = [(NONE, 0u32); 8];
     for r in recs {
         // Nodes flatten leaves out (items inside the body and their headers, undefined-behavior checks) have none.
         let Some(n) = (if unique { flat_of_hint(by_old, merged_old, r[0], &mut cur) } else { flat(r[0]) }) else {
@@ -189,7 +191,14 @@ pub(super) fn apply_with_buf(
         let mut rv = r[1];
         let mut rest = r[2] & pf::REST_MASK;
         if res::class(rv) == res::LOCAL {
-            rv = flat(res::payload(rv)).map_or(0, |x| res::make(res::LOCAL, x));
+            let ap = res::payload(rv);
+            let slot = (ap as usize) & 7;
+            if local_cache[slot].0 == ap {
+                rv = local_cache[slot].1;
+            } else {
+                rv = flat(ap).map_or(0, |x| res::make(res::LOCAL, x));
+                local_cache[slot] = (ap, rv);
+            }
         }
         let kd = b.kind[nu];
         if kd == k::PAT_IDENT || kd == k::PAT_FIELD {
@@ -298,5 +307,40 @@ mod tests {
         // Duplicates report `unique == false` so `apply_with_buf` falls back to `flat_of`.
         b.old.push(6);
         assert!(!fill_by_old(&b, &mut buf));
+    }
+
+    #[test]
+    fn apply_with_buf_local_cache_handles_repeats_and_slot_collisions() {
+        let mut b = Body::default();
+        // Flat nodes 0..16: 0..10 are PAT_IDENT bindings at expander nodes 0..10; 10..16 are E_PATH refs.
+        b.kind = vec![k::PAT_IDENT; 10];
+        b.kind.extend(std::iter::repeat_n(k::E_PATH, 6));
+        b.flags = vec![0; 16];
+        b.payload = vec![0; 16];
+        b.size = vec![1; 16];
+        b.parent = vec![NONE; 16];
+        b.res = vec![0; 16];
+        b.rest = vec![0; 16];
+        b.alias = vec![NONE; 16];
+        b.old = (0..16u32).collect();
+        let merged_old: Vec<u32> = (0..16u32).collect();
+        // Locals 1 and 9 collide mod 8 (both slot 1); local 1 repeats across nodes 10, 11, 14.
+        let recs = [
+            [10, res::make(res::LOCAL, 1), 0],
+            [11, res::make(res::LOCAL, 1), 0],
+            [12, res::make(res::LOCAL, 9), 0],
+            [13, res::make(res::LOCAL, 9), 0],
+            [14, res::make(res::LOCAL, 1), 0],
+            [15, res::make(res::LOCAL, 2), 0],
+        ];
+        let mut buf = Vec::new();
+        let unres = apply_with_buf(&mut b, &recs, &[], &merged_old, &[], &mut buf);
+        assert_eq!(unres, 0);
+        assert_eq!(b.res[10], res::make(res::LOCAL, 1));
+        assert_eq!(b.res[11], res::make(res::LOCAL, 1));
+        assert_eq!(b.res[12], res::make(res::LOCAL, 9));
+        assert_eq!(b.res[13], res::make(res::LOCAL, 9));
+        assert_eq!(b.res[14], res::make(res::LOCAL, 1));
+        assert_eq!(b.res[15], res::make(res::LOCAL, 2));
     }
 }

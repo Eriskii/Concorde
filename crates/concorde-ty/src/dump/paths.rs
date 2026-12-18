@@ -51,14 +51,19 @@ pub struct DefPaths {
     slot_def: Vec<u32>,
 }
 
+/// Extra capacity reserved on per-def vectors so `prep::synth`'s opaque/async stand-in defs (`push_child`)
+/// never trigger a 2x reallocation of the ~15 MB per-def tables on the serial tail.
+const SYNTH_SLACK: usize = 4096;
+
 impl DefPaths {
     /// The paths of every def of `d`. Modules and defs without a node are not indexed for `find` (as the checker's
     /// path table never listed them).
     pub fn build(d: &Dump<'_>) -> DefPaths {
         let n = d.defs.len();
-        let mut parent = Vec::with_capacity(n);
-        let mut seg = Vec::with_capacity(n);
-        let mut text: Vec<u8> = Vec::with_capacity(n * 12);
+        let cap_n = n + SYNTH_SLACK;
+        let mut parent = Vec::with_capacity(cap_n);
+        let mut seg = Vec::with_capacity(cap_n);
+        let mut text: Vec<u8> = Vec::with_capacity(n * 12 + SYNTH_SLACK * 16);
         let sym = d.c.sym_bytes_fn();
         let overrides = (!d.path_override.is_empty()).then_some(&d.path_override);
         for def in &d.defs {
@@ -79,7 +84,8 @@ impl DefPaths {
             seg.push((lo, text.len() as u32));
         }
         // Hashes, parents first (a def's parent may come after it).
-        let mut hash = vec![0u64; n];
+        let mut hash = Vec::with_capacity(cap_n);
+        hash.resize(n, 0u64);
         let mut done = vec![false; n];
         let mut stack: Vec<u32> = vec![];
         for d0 in 0..n as u32 {
@@ -113,7 +119,8 @@ impl DefPaths {
             slot_hash[s] = h;
             slot_def[s] = def.id;
         }
-        let made = std::iter::repeat_with(OnceLock::new).take(n).collect();
+        let mut made = Vec::with_capacity(cap_n);
+        made.resize_with(n, OnceLock::new);
         DefPaths { parent, seg, text, hash, made, slot_hash, slot_def }
     }
 

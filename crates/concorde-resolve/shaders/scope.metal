@@ -87,17 +87,52 @@ inline uint block_extern_crate(
     return r;
 }
 
-// Whether block `blk` declares an item or a `use` (every child is looked at).
-inline bool block_has_scope_items(thread const Arena& a, uint blk, thread RFuel& ovf) {
+// Bitmask of scope items declared directly in an `E_BLOCK` (`block_scope_mask`): lets `scope_first` and
+// `resolve_block_use_segs` skip linear child scans for absent item/use kinds.
+#define BS_TYPE     1u
+#define BS_VAL      2u
+#define BS_EXT      4u
+#define BS_USE_EXPL 8u
+#define BS_USE_GLOB 16u
+#define BS_ALL      31u
+
+// Bitmask of scope items/uses declared directly in block `blk` (0 when none).
+inline uint block_scope_mask(thread const Arena& a, uint blk, thread RFuel& ovf) {
     uint end = blk + a.size[blk];
     uint f = 0u;
+    uint mask = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
-        uint k = kind_of(a.head[c]);
-        if (is_def_kind(k) && k != K_MACRO_RULES && k != K_IMPL) return true;
-        if (k == K_USE) return true;
+        if (!rtake(ovf, ++f > FUEL_KIDS)) { mask = BS_ALL; break; }
+        uint h = a.head[c];
+        uint k = kind_of(h);
+        if (k == K_EXTERN_BLOCK) {
+            mask |= BS_TYPE | BS_VAL;
+        } else if (k == K_EXTERN_CRATE) {
+            mask |= BS_EXT;
+        } else if (k == K_USE) {
+            if ((mask & (BS_USE_EXPL | BS_USE_GLOB)) != (BS_USE_EXPL | BS_USE_GLOB)) {
+                uint uend = c + a.size[c];
+                uint fi = 0u;
+                for (uint lf = c + 1u; lf < uend; lf++) {
+                    if (!rtake(ovf, ++fi > FUEL_KIDS)) { mask |= BS_USE_EXPL | BS_USE_GLOB; break; }
+                    uint lh = a.head[lf];
+                    if (kind_of(lh) != K_USE_TREE) continue;
+                    uint fl = flags_of(lh);
+                    if ((fl & A_F_GROUP) != 0u) continue;
+                    mask |= ((fl & A_F_GLOB) != 0u) ? BS_USE_GLOB : BS_USE_EXPL;
+                    if ((mask & (BS_USE_EXPL | BS_USE_GLOB)) == (BS_USE_EXPL | BS_USE_GLOB)) break;
+                }
+            }
+        } else {
+            if (is_type_item(k)) mask |= BS_TYPE;
+            if (k == K_FN || k == K_CONST || k == K_STATIC
+                || (k == K_STRUCT && (flags_of(h) & A_F_NAMED) == 0u)) {
+                mask |= BS_VAL;
+            }
+        }
+        if (mask == BS_ALL) break;
     }
-    return false;
+    return mask;
 }
 
 // The segment words of use-tree leaf `lf` into `sw` (the trees from the root down to it; a trailing `self` of a
@@ -128,7 +163,7 @@ inline uint use_words(
 // name an item, an `extern crate`, or an explicit `use` binding declared in `blocks[0..nb]` (innermost first, up to
 // 4 chained `use` hops), else the enclosing def / module scope. Twin: `twin::scope::resolve_block_use_segs`.
 __attribute__((noinline)) PathOutF resolve_block_use_segs_ool(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint* blocks,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks,
     uint nb, uint d, uint m, uint cr, thread const uint* sw, uint cnt, uint skip_lf, uint ns_last, uint ed,
     device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, RFuel ovf
 ) {
@@ -141,10 +176,13 @@ __attribute__((noinline)) PathOutF resolve_block_use_segs_ool(
     for (uint hop = 0u; hop < 4u; hop++) {
         if (n == 0u || cur[0] >= SEG_SPECIAL) break;
         uint ns0 = (n == 1u) ? ns_last : NS_TYPE;
+        uint need_item = (ns0 == NS_TYPE) ? BS_TYPE : BS_VAL;
         uint first = 0u;
         for (uint q = cur_nb; q > 0u && first == 0u; q--) {   // at most BODY_BLOCKS
-            first = block_item(a, d0, n_defs, blocks[q - 1u], cur[0], ns0, ovf);
-            if (first == 0u && ns0 == NS_TYPE) first = block_extern_crate(t, a, blocks[q - 1u], cur[0], cr, ovf);
+            uint blk = blocks[q - 1u].x;
+            uint bm = blocks[q - 1u].y;
+            if ((bm & need_item) != 0u) first = block_item(a, d0, n_defs, blk, cur[0], ns0, ovf);
+            if (first == 0u && ns0 == NS_TYPE && (bm & BS_EXT) != 0u) first = block_extern_crate(t, a, blk, cur[0], cr, ovf);
         }
         if (first != 0u) {
             PathOut p = resolve_tail(t, d0, cur, n, 1u, first, NONE, m, ns_last, 0u, ovf);
@@ -156,7 +194,8 @@ __attribute__((noinline)) PathOutF resolve_block_use_segs_ool(
         // before `cur[1..n]` (`use $crate::proc::overloads; use overloads::regular::Regular;` in `naga`).
         bool found_use = false;
         for (uint q = cur_nb; q > 0u && !found_use; q--) {
-            uint blk = blocks[q - 1u];
+            if ((blocks[q - 1u].y & BS_USE_EXPL) == 0u) continue;
+            uint blk = blocks[q - 1u].x;
             uint end = blk + a.size[blk];
             uint fo = 0u;
             for (uint c = blk + 1u; c < end && !found_use; c += a.size[c]) {
@@ -200,7 +239,7 @@ __attribute__((noinline)) PathOutF resolve_block_use_segs_ool(
 
 // `resolve_block_use_segs_ool` with the thread's fuel in and out.
 inline PathOut resolve_block_use_segs(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint* blocks,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks,
     uint nb, uint d, uint m, uint cr, thread const uint* sw, uint cnt, uint skip_lf, uint ns_last, uint ed,
     device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
 ) {
@@ -214,7 +253,7 @@ inline PathOut resolve_block_use_segs(
 // container, else the type namespace (traits brought into scope, also as `_`), else the value namespace. Twin:
 // `twin::scope::use_leaf_res`.
 __attribute__((noinline)) PathOutF use_leaf_res_ool(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, thread const uint* blocks,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, thread const uint2* blocks,
     uint nb, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg,
     RFuel ovf
 ) {
@@ -232,7 +271,7 @@ __attribute__((noinline)) PathOutF use_leaf_res_ool(
 
 // `use_leaf_res_ool` with the thread's fuel in and out.
 inline PathOut use_leaf_res(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, thread const uint* blocks,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, thread const uint2* blocks,
     uint nb, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg,
     thread RFuel& ovf
 ) {
@@ -253,12 +292,12 @@ inline ResF resf(uint res, RFuel f) {
 // in the container their path names (a block's explicit names come first, then its globs, then the blocks around).
 // Twin: `twin::scope::block_use`.
 __attribute__((noinline)) ResF block_use_ool(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint* blocks, uint nb,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks, uint nb,
     uint name, uint ns, bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx,
     device const uint* ctx_crate, uint has_hyg, RFuel ovf
 ) {
     if (nb == 0u) return resf(0u, ovf);
-    uint blk = blocks[nb - 1u];
+    uint blk = blocks[nb - 1u].x;
     uint want = glob ? A_F_GLOB : 0u;
     uint end = blk + a.size[blk];
     uint fo = 0u;
@@ -297,7 +336,7 @@ __attribute__((noinline)) ResF block_use_ool(
 
 // `block_use_ool` with the thread's fuel in and out.
 inline uint block_use(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint* blocks, uint nb,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks, uint nb,
     uint name, uint ns, bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx,
     device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
 ) {
@@ -364,25 +403,30 @@ struct NameCache {
 // Block items and `use`s (innermost first; a const used as a generic argument as a value), then `first_named`: the
 // lookup of `scope_first` past its cache, out of line. Returns what it found and the flags it adds.
 __attribute__((noinline)) FirstF scope_first_ool(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint* blocks, uint nb,
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks, uint nb,
     uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint hy,
     uint w0, uint ns0, uint ns_last, uint n, RFuel ovf
 ) {
     bool single_ty = n == 1u && ns_last == NS_TYPE;
+    uint need_item = (ns0 == NS_TYPE) ? BS_TYPE : BS_VAL;
     uint first = 0u;
     uint fl = 0u;
     for (uint r = nb; r > 0u && first == 0u; r--) {   // at most BODY_BLOCKS
-        first = block_item(a, d0, n_defs, blocks[r - 1u], w0, ns0, ovf);
-        if (first == 0u && ns0 == NS_TYPE) first = block_extern_crate(t, a, blocks[r - 1u], w0, cr, ovf);
-        if (first == 0u)
+        uint blk = blocks[r - 1u].x;
+        uint bm = blocks[r - 1u].y;
+        if ((bm & need_item) != 0u) first = block_item(a, d0, n_defs, blk, w0, ns0, ovf);
+        if (first == 0u && ns0 == NS_TYPE && (bm & BS_EXT) != 0u) first = block_extern_crate(t, a, blk, w0, cr, ovf);
+        if (first == 0u && (bm & BS_USE_EXPL) != 0u)
             first = block_use(t, a, d0, n_defs, blocks, r, w0, ns0, false, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
-        if (first == 0u)
+        if (first == 0u && (bm & BS_USE_GLOB) != 0u)
             first = block_use(t, a, d0, n_defs, blocks, r, w0, ns0, true, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
     }
     if (first == 0u && single_ty) {
         // A const item or const parameter used as a generic argument.
-        for (uint r = nb; r > 0u && first == 0u; r--)
-            first = block_item(a, d0, n_defs, blocks[r - 1u], w0, NS_VALUE, ovf);
+        for (uint r = nb; r > 0u && first == 0u; r--) {
+            if ((blocks[r - 1u].y & BS_VAL) != 0u)
+                first = block_item(a, d0, n_defs, blocks[r - 1u].x, w0, NS_VALUE, ovf);
+        }
     }
     if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, ns_last, n, fl, ovf);
     return firstf(first, fl, ovf);
@@ -391,13 +435,13 @@ __attribute__((noinline)) FirstF scope_first_ool(
 // `scope_first_ool` through the cache. Inline: it writes the caller's cache.
 inline uint scope_first(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
-    thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
+    thread const uint2* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
     device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
     thread RFuel& ovf
 ) {
     bool single_ty = n == 1u && ns_last == NS_TYPE;
     uint x = ns0 | (single_ty ? 4u : 0u);
-    uint top = (nb > 0u) ? blocks[nb - 1u] : NONE;
+    uint top = (nb > 0u) ? blocks[nb - 1u].x : NONE;
     uint slot = (w0 ^ (dd * 7u) ^ (top * 13u)) & (NAME_CACHE - 1u);
     if (all(nc.key[slot] == uint4(w0, x, dd, top))) {
         flags |= nc.val[slot].y;
@@ -417,7 +461,7 @@ inline uint scope_first(
 // caller's cache (`scope_first`).
 inline PathOut resolve_words(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const Words& wd,
-    uint first, thread NameCache& nc, thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed,
+    uint first, thread NameCache& nc, thread const uint2* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed,
     device const uint* tok_ctx, device const uint* ctx_crate, uint hy, thread RFuel& ovf
 ) {
     PathOut o; o.res = 0u; o.rest = 0u; o.flags = 0u;

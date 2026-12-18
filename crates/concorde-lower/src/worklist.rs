@@ -626,6 +626,14 @@ pub fn lower_all<'a>(
         };
         st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings)));
     }
+    // Offload heavy owned `Cx` tables (`Arc<Shared>`, `Tcx`, `LayoutCx` cache, `BaseMap`s, `ceval` scratch) to a
+    // `Qos::Utility` thread so `lower_all` never stalls 2–3 ms freeing them synchronously on the critical path.
+    let garbage = cx.take_garbage();
+    std::thread::spawn(move || {
+        concorde_cpu::Qos::Utility.set_current();
+        let _s = concorde_cpu::trace::span("lower: free main cx");
+        drop(garbage);
+    });
     Ok((m, st))
 }
 

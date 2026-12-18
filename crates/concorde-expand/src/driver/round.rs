@@ -218,33 +218,47 @@ impl Expander {
     /// matcher here skips them, which matches the same everywhere but where an arm needs the attribute
     /// (`($x:expr, #[$y:meta])`): `expand_call` matches again on this copy when no arm matched.
     fn desugar_docs(&mut self, lo: usize, hi: usize) -> Option<(usize, usize)> {
-        if !(lo..hi).any(|i| self.toks.kind[i] == kind::DOC) {
+        let Some(first) = self.toks.kind[lo..hi].iter().position(|&k| k == kind::DOC) else {
             return None;
-        }
+        };
         let start = self.toks.len();
-        for i in lo..hi {
+        let mut lit: Vec<u8> = Vec::with_capacity(128);
+        let mut run_lo = lo;
+        let mut i = lo + first;
+        while i < hi {
             if self.toks.kind[i] != kind::DOC {
-                self.toks.copy_range(i, i + 1);
+                i += 1;
                 continue;
             }
-            let (tlo, thi, ctx) = (self.toks.lo[i], self.toks.hi[i], self.toks.ctx[i]);
-            let text = self.src.text(tlo, thi).to_vec();
-            let inner = text.get(2).is_some_and(|&c| c == b'!');
-            let block = text.get(1) == Some(&b'*');
-            let data = if block && text.len() >= 5 { &text[3..text.len() - 2] } else { &text[3.min(text.len())..] };
-            let (mut hashes, mut run) = (0usize, 0usize);
-            for &c in data {
-                run = match c {
-                    b'"' => 1,
-                    b'#' if run > 0 => run + 1,
-                    _ => 0,
-                };
-                hashes = hashes.max(run);
+            if run_lo < i {
+                self.toks.copy_range(run_lo, i);
             }
-            let h = "#".repeat(hashes);
-            let mut lit = format!("r{h}\"").into_bytes();
-            lit.extend_from_slice(data);
-            lit.extend_from_slice(format!("\"{h}").as_bytes());
+            let (tlo, thi, ctx) = (self.toks.lo[i], self.toks.hi[i], self.toks.ctx[i]);
+            let inner = {
+                let text = self.src.text(tlo, thi);
+                let inner = text.get(2).is_some_and(|&c| c == b'!');
+                let block = text.get(1) == Some(&b'*');
+                let data =
+                    if block && text.len() >= 5 { &text[3..text.len() - 2] } else { &text[3.min(text.len())..] };
+                let (mut hashes, mut run) = (0usize, 0usize);
+                for &c in data {
+                    run = match c {
+                        b'"' => 1,
+                        b'#' if run > 0 => run + 1,
+                        _ => 0,
+                    };
+                    hashes = hashes.max(run);
+                }
+                lit.clear();
+                lit.reserve(data.len() + 2 * hashes + 3);
+                lit.push(b'r');
+                lit.resize(lit.len() + hashes, b'#');
+                lit.push(b'"');
+                lit.extend_from_slice(data);
+                lit.push(b'"');
+                lit.resize(lit.len() + hashes, b'#');
+                inner
+            };
             let (llo, lhi) = self.src.add(&lit);
             let t = &mut self.toks;
             t.push(kind::PUNCT, if inner { F_JOINT } else { 0 }, tlo, thi, b'#' as u32, ctx);
@@ -256,6 +270,11 @@ impl Expander {
             t.push(kind::PUNCT, 0, tlo, thi, b'=' as u32, ctx);
             t.push(kind::LIT_RAW_STR, 0, llo, lhi, NO_SYM, ctx);
             t.push(kind::CLOSE_BRACKET, 0, tlo, thi, b']' as u32, ctx);
+            i += 1;
+            run_lo = i;
+        }
+        if run_lo < hi {
+            self.toks.copy_range(run_lo, hi);
         }
         Some((start, self.toks.len()))
     }

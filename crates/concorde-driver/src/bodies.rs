@@ -15,6 +15,12 @@ use concorde_ty::solve_cpu::{Tcx, World};
 pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32, libs: &[u32], test: bool) -> Vec<bool> {
     let by_name = |n: &str| specs.iter().position(|s| s.name == n);
     let users: Vec<usize> = std::iter::once(user).chain(libs.iter().copied()).map(|u| u as usize).collect();
+    let mut in_users = vec![false; specs.len()];
+    for &u in &users {
+        if let Some(slot) = in_users.get_mut(u) {
+            *slot = true;
+        }
+    }
     let mut roots: Vec<usize> = users.clone();
     for &u in &users {
         let base: &[&str] = if specs[u].no_std { &["core", "compiler_builtins"] } else { &["std", "core", "alloc"] };
@@ -26,7 +32,7 @@ pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32, libs:
     }
     for d in 0..w.defs.len() as u32 {
         let Some(&k) = f.krate.get(d as usize) else { continue };
-        if w.kind(d) == dk::EXTERN_CRATE && users.contains(&(k as usize)) {
+        if w.kind(d) == dk::EXTERN_CRATE && in_users.get(k as usize) == Some(&true) {
             let name = f.syms.get(w.defs[d as usize].name as usize).map(String::as_str).unwrap_or("");
             // The crate the name finds in the crate's extern prelude (two crates of one name may be loaded: a
             // proc-macro crate in the macro host's part of a shared world and its stub in the program's), else by name.
@@ -40,7 +46,7 @@ pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32, libs:
             continue;
         }
         // A user crate's dependencies are the sysroot crates it may name and its libraries (already roots).
-        if !users.contains(&c) {
+        if in_users.get(c) != Some(&true) {
             roots.extend(specs[c].deps.iter().map(|d| d.1));
         }
     }

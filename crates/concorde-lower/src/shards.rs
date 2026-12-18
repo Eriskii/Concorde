@@ -26,7 +26,7 @@ mod claim;
 mod done;
 
 use claim::Pool;
-pub(crate) use done::Namer;
+pub(crate) use done::{Namer, SymShared};
 use done::Out;
 
 /// The starting state, which every shard shares (`BaseMap`, frozen `Tcx`).
@@ -127,9 +127,9 @@ pub(crate) fn shard_caps(base_funcs: usize, n: usize) -> Caps {
 }
 
 /// Root-count threshold above which per-shard virtual capacities scale up for multi-hundred-crate graphs (e.g. 380-crate
-/// Bevy); `std` (~15k roots) stays at lean `SHARD_*` so `Ahead::make` pre-allocated shard modules are reused with zero
-/// overhead.
-const LARGE_GRAPH_ROOTS: usize = 1 << 15;
+/// Bevy); `std` + medium Cargo binaries (`<= 48k` roots) stay at lean `SHARD_*` (`2M` ops/shard = `33.5M` ops total)
+/// saving ~550 MB of Metal allocations per build while keeping `Ahead::make_for` reuse exact.
+const LARGE_GRAPH_ROOTS: usize = 49_152;
 
 /// Per-shard module capacity scaled to shard count `n` and total root count `n_roots`.
 pub(crate) fn shard_caps_for(base_funcs: usize, n: usize, n_roots: usize) -> Caps {
@@ -180,6 +180,7 @@ impl ShardWorkers {
     }
 
     fn worker_loop(state: Arc<WorkerState>, id: usize, mut my_epoch: u64) {
+        concorde_cpu::Qos::UserInitiated.set_current();
         loop {
             let job_addr = {
                 let mut g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -331,11 +332,10 @@ fn start_cx<'a>(
         opt_mode: ph.opt_mode,
         panic_handler: ph.panic_handler,
         locs: ph.locs.share(),
-        sh: ph.sh.clone(),
         owners,
         static_vals: ph.static_vals.as_ref().map(BaseMap::share),
         prior,
-        ..Cx::new(f, w, sess, prov, hcx)
+        ..Cx::new_with_shared(f, w, sess, prov, hcx, ph.sh.clone())
     };
     cx.lc.table = layouts;
     cx

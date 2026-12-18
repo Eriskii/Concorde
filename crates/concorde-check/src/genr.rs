@@ -25,6 +25,9 @@ impl Chk<'_> {
             for n in 0..b.len() as u32 {
                 let g = base + n;
                 let kd = b.kind[n as usize];
+                if !crate::cx::needs_node_ty(kd) {
+                    continue;
+                }
                 let mut c = 0u8;
                 if kd == k::E_LIT || kd == k::PAT_LIT {
                     c = match b.lit[n as usize] {

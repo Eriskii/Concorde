@@ -429,6 +429,35 @@ impl Shared {
         }
     }
 
+    /// Shared empty dummy instance used as a zero-allocation replacement when offloading `Arc<Shared>` drops off the
+    /// critical path (`Cx::take_garbage`).
+    pub(crate) fn empty_arc() -> std::sync::Arc<Shared> {
+        static EMPTY: OnceLock<std::sync::Arc<Shared>> = OnceLock::new();
+        EMPTY
+            .get_or_init(|| {
+                std::sync::Arc::new(Shared {
+                    attrs: Box::default(),
+                    virt_called: Box::default(),
+                    lines: Box::default(),
+                    names: Box::default(),
+                    eii: OnceLock::new(),
+                    layouts: OnceLock::new(),
+                    clean_shapes: OnceLock::new(),
+                    needs_drop: OnceLock::new(),
+                    canon_layouts: Stripes { stripes: Box::default() },
+                    prefix: OnceLock::new(),
+                    consts: Stripes { stripes: Box::default() },
+                    fast_instances: FastInstCache { slots: Box::default() },
+                    has_base_fallback: AtomicBool::new(false),
+                    base_instances: StripesU64 { stripes: Box::default() },
+                    instances: Stripes { stripes: Box::default() },
+                    infer_origin: Default::default(),
+                    string_fast_layout: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The bits of def `d` that `done` says are set, made with `make` (all of that group's bits, and `done`) when they
     /// are not. `None` for a def past the table.
     pub fn attr_bits(&self, d: u32, done: u32, make: impl FnOnce() -> u32) -> Option<u32> {

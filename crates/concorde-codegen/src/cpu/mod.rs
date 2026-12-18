@@ -110,17 +110,24 @@ enum Sink<'p> {
     File(&'p Path),
 }
 
-/// Writes `bytes` to a new file at `path` (mode 0755) in pieces, on the pool's threads.
+/// Writes `bytes` to a new file at `path` (mode 0755). Small files (`<= 4 MiB`) use a single sequential `write_all`
+/// (avoiding an extra `ftruncate` syscall and pool-thread wakeup on a single APFS vnode); larger files write 1 MiB
+/// pieces in parallel on `pool`.
 pub(crate) fn write_file(pool: &Pool, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     use std::os::unix::fs::FileExt;
     // A new file every time: the kernel caches code-signature state per vnode.
     let _ = std::fs::remove_file(path);
-    let f = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o755)
         .open(path)
         .map_err(|e| format!("create {}: {e}", path.display()))?;
+    const PAR_MIN: usize = 4 << 20;
+    if bytes.len() <= PAR_MIN || pool.threads() == 1 {
+        return f.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()));
+    }
     f.set_len(bytes.len() as u64).map_err(|e| format!("resize {}: {e}", path.display()))?;
     const PIECE: usize = 1 << 20;
     let err = std::sync::Mutex::new(None);

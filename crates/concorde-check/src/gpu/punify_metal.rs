@@ -159,8 +159,8 @@ impl PunifyGpu {
         let mut ctx = MetalContext::empty()?;
         ctx.add_libraries(&specs())?;
         Ok(PunifyGpu {
-            eb: ctx.alloc_buffer(1)?,
-            pb: ctx.alloc_buffer(1)?,
+            eb: ctx.alloc_buffer(1 << 18)?,
+            pb: ctx.alloc_buffer(1 << 19)?,
             n_types: 0,
             pool_len: 0,
             ivar: ctx.alloc_buffer(1 << 16)?,

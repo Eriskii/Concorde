@@ -60,12 +60,16 @@ impl Default for PoolConfig {
     }
 }
 
-/// Brief spin-before-park window for primary multi-core pools (`> 4` threads and not `beside`): spins for up to 15 us,
-/// yields once if still under 25 us, then parks — catching tight back-to-back CPU waves without preempting concurrent
-/// Metal or helper threads. Small pools (`<= 4` threads, e.g. Cargo `build_script_build`s) and `beside` pools park
-/// immediately.
+/// Spin-before-park window for primary multi-core pools (`> 4` threads and not `beside`): spins briefly so tight
+/// back-to-back waves stay in user space, while parking promptly so concurrent pools (`shared_pool`, `BESIDE_POOL`,
+/// `BG_POOL`, `concorde-load`) hand cores to each other without oversubscription. Small pools (`<= 4` threads, e.g.
+/// Cargo `build_script_build`s) and `beside` pools park immediately.
 const ACTIVE_SPIN: Duration = Duration::from_micros(25);
 const ACTIVE_PAUSE: Duration = Duration::from_micros(15);
+
+/// Cache-line-isolated wrapper (Apple Silicon L1/L2 line = 128 B) eliminating false sharing between hot pool atomics.
+#[repr(align(128))]
+struct Padded<T>(T);
 
 fn default_spin(threads: usize) -> Duration {
     if threads > 4 && !crate::qos::is_beside() { ACTIVE_SPIN } else { Duration::ZERO }
@@ -85,19 +89,23 @@ fn tag(generation: u64) -> u64 {
 struct Shared {
     n: usize,
     cfg: PoolConfig,
-    generation: AtomicU64,
+    generation: Padded<AtomicU64>,
     /// The current job's generation tag and kind and, for a claimed job (`run_claimed`), whether it is closed and how
     /// many workers are inside it. Written before `generation` is bumped.
-    entry: AtomicU64,
+    entry: Padded<AtomicU64>,
     /// Points at a `&Job` on the broadcaster's stack while a job runs.
     job: AtomicPtr<&'static Job>,
-    done: AtomicUsize,
+    done: Padded<AtomicUsize>,
+    /// Bitmask of currently parked workers (`id < 64`), replacing byte-strided `Vec<AtomicBool>` false sharing and
+    /// letting `publish()` skip all `unpark` checks with one atomic load when workers are awake.
+    parked_mask: Padded<AtomicU64>,
+    /// Overflow park flags only used when `n > 64`.
+    parked_extra: Vec<AtomicBool>,
     /// Workers that registered their handle and started their children (tree start).
     started: AtomicUsize,
     shutdown: AtomicBool,
     /// Set when a worker panicked; barriers and queue loops give up when they see it.
     abort: AtomicBool,
-    parked: Vec<AtomicBool>,
     threads: Vec<OnceLock<Thread>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     /// Serializes `broadcast` calls (one job at a time).
@@ -121,14 +129,15 @@ impl Pool {
         let shared = Arc::new(Shared {
             n,
             cfg,
-            generation: AtomicU64::new(0),
-            entry: AtomicU64::new(0),
+            generation: Padded(AtomicU64::new(0)),
+            entry: Padded(AtomicU64::new(0)),
             job: AtomicPtr::new(std::ptr::null_mut()),
-            done: AtomicUsize::new(0),
+            done: Padded(AtomicUsize::new(0)),
+            parked_mask: Padded(AtomicU64::new(0)),
+            parked_extra: (64..n).map(|_| AtomicBool::new(false)).collect(),
             started: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             abort: AtomicBool::new(false),
-            parked: (0..n).map(|_| AtomicBool::new(false)).collect(),
             threads: (0..n).map(|_| OnceLock::new()).collect(),
             handles: Mutex::new(Vec::new()),
             job_lock: Mutex::new(()),
@@ -162,7 +171,7 @@ impl Pool {
         let _one_job_at_a_time = s.job_lock.lock().unwrap_or_else(|e| e.into_inner());
         s.abort.store(false, Ordering::Relaxed);
         s.barrier.reset();
-        s.done.store(0, Ordering::Relaxed);
+        s.done.0.store(0, Ordering::Relaxed);
         // The fat pointer to the job lives in this frame for the whole call, in memory: workers read it through
         // `s.job` until their `done` increment. It must not be declared in the `if` below (its slot would be free to
         // reuse once the block ends, and a worker reading it later would call garbage: a crash that came and went with
@@ -178,7 +187,7 @@ impl Pool {
         }
         run_one(s, f, 0);
         let mut spins = 0u32;
-        while s.done.load(Ordering::Acquire) < s.n - 1 {
+        while s.done.0.load(Ordering::Acquire) < s.n - 1 {
             spin_or_yield(&mut spins);
         }
         s.job.store(std::ptr::null_mut(), Ordering::Relaxed);
@@ -205,9 +214,9 @@ impl Pool {
         }
         run_one(s, f, 0);
         if s.n > 1 {
-            s.entry.fetch_or(CLOSED, Ordering::AcqRel);
+            s.entry.0.fetch_or(CLOSED, Ordering::AcqRel);
             let mut spins = 0u32;
-            while s.entry.load(Ordering::Acquire) & ACTIVE != 0 {
+            while s.entry.0.load(Ordering::Acquire) & ACTIVE != 0 {
                 spin_or_yield(&mut spins);
             }
             s.job.store(std::ptr::null_mut(), Ordering::Relaxed);
@@ -279,14 +288,24 @@ impl Shared {
     /// Starts the job whose pointer is in `job`: its entry word (`kind`: 0 or `CLAIMED`), the generation, then the
     /// parked workers are unparked.
     fn publish(&self, kind: u64) {
-        let g = self.generation.load(Ordering::Relaxed) + 1;
-        self.entry.store(tag(g) | kind, Ordering::SeqCst);
-        self.generation.store(g, Ordering::SeqCst);
-        for id in 1..self.n {
-            if self.parked[id].load(Ordering::SeqCst)
-                && let Some(t) = self.threads[id].get()
-            {
+        let g = self.generation.0.load(Ordering::Relaxed) + 1;
+        self.entry.0.store(tag(g) | kind, Ordering::SeqCst);
+        self.generation.0.store(g, Ordering::SeqCst);
+        let mut mask = self.parked_mask.0.load(Ordering::SeqCst);
+        while mask != 0 {
+            let id = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(t) = self.threads[id].get() {
                 t.unpark();
+            }
+        }
+        if !self.parked_extra.is_empty() {
+            for (i, flag) in self.parked_extra.iter().enumerate() {
+                if flag.load(Ordering::SeqCst)
+                    && let Some(t) = self.threads[64 + i].get()
+                {
+                    t.unpark();
+                }
             }
         }
     }
@@ -299,12 +318,12 @@ impl Shared {
     /// A worker's part of generation `g`: a broadcast it runs and counts in `done`; a claimed job it runs only if it
     /// can enter it (the job is still open).
     fn run_generation(&self, g: u64, id: usize) {
-        let mut e = self.entry.load(Ordering::Acquire);
+        let mut e = self.entry.0.load(Ordering::Acquire);
         if e & CLAIMED == 0 && e & !(CLAIMED | CLOSED | ACTIVE) == tag(g) {
             // SAFETY: see `broadcast`; `job` points at a live `&Job` until we bump `done`.
             let f: &Job = unsafe { *self.job.load(Ordering::Relaxed) };
             run_one(self, f, id);
-            self.done.fetch_add(1, Ordering::Release);
+            self.done.0.fetch_add(1, Ordering::Release);
             return;
         }
         // A claimed job: enter it unless it is closed (or over: a later job's entry is there).
@@ -312,7 +331,7 @@ impl Shared {
             if e & !(CLAIMED | CLOSED | ACTIVE) != tag(g) || e & CLOSED != 0 {
                 return;
             }
-            match self.entry.compare_exchange_weak(e, e + 1, Ordering::AcqRel, Ordering::Acquire) {
+            match self.entry.0.compare_exchange_weak(e, e + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
                 Err(now) => e = now,
             }
@@ -320,7 +339,7 @@ impl Shared {
         // SAFETY: see `broadcast_claimed`; counted in `entry`, so the job is live until we leave.
         let f: &Job = unsafe { *self.job.load(Ordering::Relaxed) };
         run_one(self, f, id);
-        self.entry.fetch_sub(1, Ordering::Release);
+        self.entry.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -371,7 +390,7 @@ fn worker(s: Arc<Shared>, id: usize) {
     let mut yielded = false;
     let mut idle = crate::trace::Idle::pool(s.cfg.name);
     loop {
-        let g = s.generation.load(Ordering::Acquire);
+        let g = s.generation.0.load(Ordering::Acquire);
         if g != seen {
             seen = g;
             drop(idle);
@@ -385,11 +404,11 @@ fn worker(s: Arc<Shared>, id: usize) {
         if s.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        // Pause up to `min(spin_budget, 15 us)` (reading the clock every 64 pauses), yield once before parking if
-        // still within `spin_budget` (25 us), then park. During GPU boot (`!boot_done()`), utility-class workers park
+        // Pause up to `min(spin_budget, ACTIVE_PAUSE)` (reading the clock every 256 pauses), yield once before parking
+        // if still within `spin_budget`, then park. During GPU boot (`!boot_done()`), utility-class workers park
         // immediately so they never contend with Metal device creation.
         spins = spins.wrapping_add(1);
-        if !spins.is_multiple_of(64) {
+        if (spins & 255) != 0 {
             std::hint::spin_loop();
             continue;
         }
@@ -409,11 +428,19 @@ fn worker(s: Arc<Shared>, id: usize) {
         }
         // Dekker-style handshake with `broadcast`: announce parking, then re-check before sleeping. The
         // timeout is only a safety net.
-        s.parked[id].store(true, Ordering::SeqCst);
-        if s.generation.load(Ordering::SeqCst) == seen && !s.shutdown.load(Ordering::SeqCst) {
+        if id < 64 {
+            s.parked_mask.0.fetch_or(1u64 << id, Ordering::SeqCst);
+        } else {
+            s.parked_extra[id - 64].store(true, Ordering::SeqCst);
+        }
+        if s.generation.0.load(Ordering::SeqCst) == seen && !s.shutdown.load(Ordering::SeqCst) {
             std::thread::park_timeout(Duration::from_millis(10));
         }
-        s.parked[id].store(false, Ordering::SeqCst);
+        if id < 64 {
+            s.parked_mask.0.fetch_and(!(1u64 << id), Ordering::Relaxed);
+        } else {
+            s.parked_extra[id - 64].store(false, Ordering::Relaxed);
+        }
     }
 }
 

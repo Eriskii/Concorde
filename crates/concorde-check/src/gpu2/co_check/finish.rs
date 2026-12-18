@@ -57,6 +57,19 @@ pub fn claim_back_gpu(
     max_chunks: usize,
     min_remain: usize,
 ) -> Vec<usize> {
+    claim_back_gpu_lazy(states, cpu_next, gpu_next, max_chunks, min_remain, |c| suitable[c])
+}
+
+/// Like [`claim_back_gpu`], evaluating `is_suitable(c)` lazily on the GPU feeder thread over immutable chunk
+/// metadata so the main thread wakes CPU workers immediately without running `no_preds`/`is_closed` up front.
+pub(crate) fn claim_back_gpu_lazy(
+    states: &[AtomicU8],
+    cpu_next: &AtomicUsize,
+    gpu_next: &AtomicUsize,
+    max_chunks: usize,
+    min_remain: usize,
+    mut is_suitable: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
     let rem = gpu_next.load(Ordering::Acquire).saturating_sub(cpu_next.load(Ordering::Acquire));
     if rem <= min_remain {
         return Vec::new();
@@ -82,7 +95,10 @@ pub fn claim_back_gpu(
             continue;
         }
         let c = cur - 1;
-        if suitable[c] && states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        if states[c].load(Ordering::Acquire) == UNCLAIMED
+            && is_suitable(c)
+            && states[c].compare_exchange(UNCLAIMED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
             out.push(c);
         }
     }
@@ -110,10 +126,13 @@ pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) 
     let mut ty_out = vec![0u32; len];
     let mut pexp_out = vec![0u32; len];
     for l in 0..len {
-        let t = tcx.resolve_all(packed.v_ty[l], &ivar);
-        ty_out[l] = t;
-        if typed_node(body, l as u32) && !is_closed(tcx, t) {
-            return None;
+        let vt = packed.v_ty[l];
+        if vt != UNSET {
+            let t = tcx.resolve_all(vt, &ivar);
+            ty_out[l] = t;
+            if typed_node(body, l as u32) && !is_closed(tcx, t) {
+                return None;
+            }
         }
         if packed.pexp_var[l] != UNSET {
             let p = tcx.resolve_all(packed.pexp_var[l], &ivar);

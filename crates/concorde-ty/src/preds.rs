@@ -2,55 +2,31 @@
 //! lowering rounds in a command buffer of its own. See `shaders/preds.metal` for the row format.
 
 use crate::consts::NONE;
-use crate::gpu::{Launch, PrepParams, thr};
+use crate::gpu::{Launch, thr};
 use crate::input::TyInput;
 use crate::tables::Lowered;
-use concorde_gpu::{CommandBatch, Len, MetalContext, compact, ops, scan};
+use concorde_gpu::{CommandBatch, Len, MetalContext, ops, scan};
+use concorde_resolve::consts::slot;
 
-pub(crate) fn encode_pred_flags(
-    ctx: &MetalContext,
-    b: &CommandBatch,
-    input: &TyInput,
-    l: &Lowered,
-) -> Result<(), String> {
-    let (a, n, ns) = (input.arena, l.n_nodes, l.lim.ns);
-    let dead = input.dead.unwrap_or(&l.cw);
-    let pp = PrepParams::new(input, n);
-    ops::encode_fill_u32(ctx, b, &l.lang, 3usize, NONE)?;
-    let tk = input.tokens;
-    thr(ctx, b, "ty_lang_find", n, |bb| {
-        bb.set_buffer(0, &l.lang_tok);
-        bb.set_buffer(1, tk.lo);
-        bb.set_buffer(2, tk.hi);
-        bb.set_buffer(3, tk.src);
-        bb.set_buffer(4, &l.dof);
-        bb.set_buffer(5, &l.lang);
-        bb.set_bytes(6, &(n as u32));
-    });
-    let sflag = ctx.scratch::<u32>(b, n)?;
-    thr(ctx, b, "ty_pred_flag", n, |bb| {
-        bb.set_buffer(0, a.head);
-        bb.set_buffer(1, a.parent);
-        bb.set_buffer(2, a.size);
-        bb.set_buffer(3, dead);
-        bb.set_buffer(4, &sflag);
-        bb.set_bytes(5, &pp);
-        l.interner.bind_fuel(bb, "ty_pred_flag");
-    });
-    compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
-    thr(ctx, b, "ty_clamp1", 1, |bb| {
-        bb.set_buffer(0, &l.cs);
-        bb.set_buffer(1, &l.status);
-        bb.set_bytes(2, &(ns as u32));
-        bb.set_bytes(3, &64u32);
-    });
-    Ok(())
-}
-
-/// The predicates of the flagged sources (`fuel::PREDS`, after `encode_pred_flags`).
+/// The predicates of the flagged sources (`fuel::PREDS`; `l.slist`/`l.cs` are populated during `prep_classify`).
 pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
     let (r, a, lim) = (input.res, input.arena, l.lim);
     let (ns, nr) = (lim.ns, lim.nr);
+    ops::encode_fill_u32(ctx, b, &l.lang, 3usize, NONE)?;
+    let defs = Len::device_at(&r.counts_aligned, slot::DEFS * slot::STRIDE, r.limits.defs);
+    let dl = Launch::plan(ctx, b, defs)?;
+    let tk = input.tokens;
+    dl.run(ctx, b, "ty_lang_find", 7, |bb| {
+        bb.set_buffer(0, &r.d0);
+        bb.set_buffer(1, &l.lang_tok);
+        bb.set_buffer(2, tk.lo);
+        bb.set_buffer(3, tk.hi);
+        bb.set_buffer(4, tk.src);
+        bb.set_buffer(5, &l.dof);
+        bb.set_buffer(6, &l.lang);
+        bb.set_bytes(8, &(l.n_nodes as u32));
+    });
+    drop(dl);
     let srcs = Len::device(&l.cs, ns);
     let sl = Launch::plan(ctx, b, srcs)?;
     let poff = ctx.scratch::<u32>(b, ns)?;

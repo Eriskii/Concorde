@@ -137,6 +137,24 @@ impl<'a> Export<'a> {
         d
     }
 
+    /// Whether the most recently exported body encountered any `tk::INFER` variable.
+    #[inline]
+    pub(crate) fn has_body_vars(&self) -> bool {
+        !self.memo.vars.is_empty()
+    }
+
+    /// Invalidates the export memo without starting a new `Delta` (used when consecutive GPU bodies reuse local
+    /// `tk::INFER` var IDs from 0 in the same `Tcx`).
+    pub(crate) fn reset_memo(&mut self) {
+        if self.memo.stamp == u32::MAX {
+            self.memo.tys.clear();
+            self.memo.lists.clear();
+            self.memo.stamp = 0;
+        }
+        self.memo.stamp += 1;
+        self.memo.vars.clear();
+    }
+
     /// A type or tagged const of the worker's interner, as a virtual id.
     #[inline(always)]
     pub fn ty(&mut self, t: u32) -> u32 {
@@ -523,12 +541,22 @@ impl<'a> Import<'a> {
     pub fn chunk(&mut self, d: &Delta) -> Map {
         let own = d.base.unwrap_or(self.base);
         let base = std::mem::replace(&mut self.base, own);
-        let m = self.chunk_at(d);
+        let m = self.chunk_at(d, None);
         self.base = base;
         m
     }
 
-    fn chunk_at(&mut self, d: &Delta) -> Map {
+    /// Like [`Import::chunk`], taking `d.body_needs_fix` out of `d` to avoid cloning it.
+    pub(crate) fn chunk_take(&mut self, d: &mut Delta) -> Map {
+        let own = d.base.unwrap_or(self.base);
+        let base = std::mem::replace(&mut self.base, own);
+        let needs = std::mem::take(&mut d.body_needs_fix);
+        let m = self.chunk_at(d, Some(needs));
+        self.base = base;
+        m
+    }
+
+    fn chunk_at(&mut self, d: &Delta, taken_needs: Option<Vec<bool>>) -> Map {
         if d.tys.is_empty() && d.lists.is_empty() && d.closures.is_empty() {
             return Map {
                 base: self.base,
@@ -552,7 +580,7 @@ impl<'a> Import<'a> {
             tys: vec![UNSET; d.tys.len()],
             lists: vec![UNSET; d.lists.len()],
             closures,
-            body_needs_fix: d.body_needs_fix.clone(),
+            body_needs_fix: taken_needs.unwrap_or_else(|| d.body_needs_fix.clone()),
         };
         // Every entry is mapped on first use (memoized), body by body: a body's types in order, then its lists no type
         // pulled in.
@@ -616,7 +644,7 @@ impl<'a> Import<'a> {
             }
             _ => (a, b),
         };
-        let r = self.dst.mk(k, a, b);
+        let r = if k == tk::INFER { self.dst.infer(a, b) } else { self.dst.mk(k, a, b) };
         m.tys[i] = r;
         r
     }
@@ -656,6 +684,28 @@ impl<'a> Import<'a> {
             let mut buf = [0u32; 8];
             for (j, &e) in src.iter().enumerate() {
                 buf[j] = self.ty(d, m, e);
+            }
+            let r = self.dst.intern_list(&buf[..src.len()]);
+            m.lists[i] = r;
+            return r;
+        }
+        if lk == Lk::FnPtr && !src.is_empty() && src.len() <= 8 {
+            let mut buf = [0u32; 8];
+            buf[0] = src[0];
+            for (j, &e) in src[1..].iter().enumerate() {
+                buf[1 + j] = self.ty(d, m, e);
+            }
+            let r = self.dst.intern_list(&buf[..src.len()]);
+            m.lists[i] = r;
+            return r;
+        }
+        if lk == Lk::Const && src.len() <= 4 {
+            let mut buf = [0u32; 4];
+            buf[..src.len()].copy_from_slice(src);
+            match src.first().copied() {
+                Some(ck::VALUE) if src.len() > 1 => buf[1] = self.ty(d, m, src[1]),
+                Some(ck::UNEVAL) if src.len() > 2 => buf[2] = self.list(d, m, src[2]),
+                _ => {}
             }
             let r = self.dst.intern_list(&buf[..src.len()]);
             m.lists[i] = r;
@@ -831,5 +881,57 @@ mod tests {
         assert_eq!((b1.ty, b1.ret, b1.callee, b1.coerce_to), (r1.ty, r1.ret, r1.callee, r1.coerce_to));
         assert_eq!((b2.ty, b2.closures[0].def), (r2.ty, r2.closures[0].def));
         assert_eq!(b2.closures[0].def, 1000);
+    }
+
+    #[test]
+    fn export_reset_memo_and_import_infer_fast_path_match_separate_parts() {
+        let ents = [[0; 4], [tk::BOOL, 0, 0, 0], [tk::UINT, 0, 0, 0]];
+        let base_tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let base = Base::of(&base_tcx);
+        let mut gpu_tcx = base_tcx.clone();
+        let inf0 = gpu_tcx.infer(0, 0);
+        let inf5 = gpu_tcx.infer(5, 0);
+        let ref_u8 = gpu_tcx.mk(tk::REF, 2, 0);
+        let sig_list = gpu_tcx.intern_list(&[0, ref_u8, 1]);
+        let fn_ptr = gpu_tcx.mk(tk::FN_PTR, sig_list, 0);
+
+        // Body 0 has an unbound var at 5 (`-> var 0`) and a closed `fn(&u8) -> bool`.
+        // Body 1 reuses var 0 (`-> var 0`) AND var 5 (`-> var 1`!), plus the same closed `fn(&u8) -> bool`.
+        let b0_orig = TypedBody { ty: vec![0, inf5, fn_ptr], ret: 1, ..Default::default() };
+        let b1_orig = TypedBody { ty: vec![0, inf0, inf5, fn_ptr], ret: 1, ..Default::default() };
+
+        // Batched GPU export with `reset_memo` when `has_body_vars()`.
+        let (mut b0_bat, mut b1_bat) = (b0_orig.clone(), b1_orig.clone());
+        let mut ex = Export::new(&gpu_tcx, base);
+        ex.body(&mut b0_bat);
+        assert!(ex.has_body_vars());
+        ex.reset_memo();
+        ex.body(&mut b1_bat);
+        assert!(ex.has_body_vars());
+        ex.reset_memo();
+        let mut d_bat = ex.finish();
+        let mut dst_bat = base_tcx.clone();
+        let m_bat = Import::new(&mut dst_bat, base, 1000).chunk_take(&mut d_bat);
+        m_bat.body_at(0, &mut b0_bat);
+        m_bat.body_at(1, &mut b1_bat);
+
+        // Reference: separate `Export` per body.
+        let (mut b0_sep, mut b1_sep) = (b0_orig, b1_orig);
+        let mut ex0 = Export::new(&gpu_tcx, base);
+        ex0.body(&mut b0_sep);
+        let d0 = ex0.finish();
+        let mut ex1 = Export::new(&gpu_tcx, base);
+        ex1.body(&mut b1_sep);
+        let d1 = ex1.finish();
+        let mut dst_sep = base_tcx.clone();
+        let mut imp_sep = Import::new(&mut dst_sep, base, 1000);
+        imp_sep.chunk(&d0).body(&mut b0_sep);
+        imp_sep.chunk(&d1).body(&mut b1_sep);
+
+        assert_eq!(b0_bat.ty, b0_sep.ty);
+        assert_eq!(b1_bat.ty, b1_sep.ty);
+        assert_eq!(dst_bat.to_ents_vec(), dst_sep.to_ents_vec());
+        assert_eq!(dst_bat.to_pool_vec(), dst_sep.to_pool_vec());
+        assert_ne!(b1_bat.ty[1], b1_bat.ty[2], "body 1's var 0 and var 5 must stay distinct");
     }
 }

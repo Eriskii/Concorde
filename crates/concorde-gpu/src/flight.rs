@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
@@ -137,8 +137,9 @@ struct Registry {
 }
 
 static FLIGHTS: Mutex<Registry> = Mutex::new(Registry { live: Vec::new(), recent: VecDeque::new() });
-/// Signaled whenever a command buffer completes (`retire`).
+/// Signaled whenever a command buffer completes (`retire`) while threads are blocked in `wait_for_room`.
 static RETIRED: Condvar = Condvar::new();
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// The most command buffers of the process in flight at once (committed and not completed), whatever committed them:
 /// a commit beyond waits for the oldest to complete (watched like any wait). Every buffer is bounded in time
@@ -150,11 +151,16 @@ pub const MAX_LIVE: usize = 16;
 /// Blocks while `MAX_LIVE` command buffers are in flight, watching the wait on the oldest of them.
 fn wait_for_room() {
     let mut r = lock(&FLIGHTS);
+    if r.live.len() < MAX_LIVE {
+        return;
+    }
+    WAITERS.fetch_add(1, Release);
     while r.live.len() >= MAX_LIVE {
         let oldest = r.live[0].id;
         let _watch = crate::guard::WaitWatch::start(oldest);
         r = RETIRED.wait(r).unwrap_or_else(|e| e.into_inner());
     }
+    WAITERS.fetch_sub(1, Release);
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -240,8 +246,11 @@ pub(crate) fn retire(id: u64) {
         r.recent.push_back(f);
     }
     let empty = r.live.is_empty();
+    let notify = WAITERS.load(Acquire) != 0;
     drop(r);
-    RETIRED.notify_all();
+    if notify {
+        RETIRED.notify_all();
+    }
     if empty {
         crate::guard::on_flights_empty();
     }

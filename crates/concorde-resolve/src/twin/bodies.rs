@@ -4,7 +4,7 @@ use super::locals::{Locals, binding_scope, name_ctx, same_local_ctx, status_of};
 use super::look::Tab;
 use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
 use super::scope::{
-    NameCache, block_has_scope_items, def_site_retry, module_scope, node_words, param_pattern, resolve_words,
+    NameCache, block_scope_mask, def_site_retry, module_scope, node_words, param_pattern, resolve_words,
     use_leaf_res,
 };
 use super::{Meter, class};
@@ -32,29 +32,27 @@ fn body_path_kind(x: u32) -> bool {
 }
 
 /// `is_def_kind` (`common.metal`).
+#[inline]
 pub(super) fn is_def_kind(x: u32) -> bool {
-    [
-        k::MOD,
-        k::EXTERN_CRATE,
-        k::FN,
-        k::STRUCT,
-        k::UNION,
-        k::ENUM,
-        k::TRAIT,
-        k::IMPL,
-        k::TYPE_ALIAS,
-        k::CONST,
-        k::STATIC,
-        k::EXTERN_BLOCK,
-        k::MACRO_RULES,
-        k::MACRO2,
-        k::VARIANT,
-        k::FIELD,
-        k::TYPE_PARAM,
-        k::CONST_PARAM,
-    ]
-    .iter()
-    .any(|&d| kk(d) == x)
+    const M: u64 = (1u64 << k::MOD)
+        | (1u64 << k::EXTERN_CRATE)
+        | (1u64 << k::FN)
+        | (1u64 << k::STRUCT)
+        | (1u64 << k::UNION)
+        | (1u64 << k::ENUM)
+        | (1u64 << k::TRAIT)
+        | (1u64 << k::IMPL)
+        | (1u64 << k::TYPE_ALIAS)
+        | (1u64 << k::CONST)
+        | (1u64 << k::STATIC)
+        | (1u64 << k::EXTERN_BLOCK)
+        | (1u64 << k::MACRO_RULES)
+        | (1u64 << k::MACRO2)
+        | (1u64 << k::VARIANT)
+        | (1u64 << k::FIELD)
+        | (1u64 << k::TYPE_PARAM)
+        | (1u64 << k::CONST_PARAM);
+    x < 64 && ((M >> x) & 1) != 0
 }
 
 /// The owner of body leaf `b`: the nearest def node above it (`NONE` if there is none or the walk runs out of fuel).
@@ -86,12 +84,12 @@ pub(super) fn def_scope(t: &Tab<'_>, crates: &[[u32; 4]], d: u32) -> (u32, u32, 
 pub(super) fn outer_blocks(
     a: &Arena<'_>,
     up: u32,
-    blocks: &mut [u32; BODY_BLOCKS],
+    blocks: &mut [(u32, u32); BODY_BLOCKS],
     st: &mut u32,
     o: &mut u32,
     m: &mut Meter,
 ) -> usize {
-    let mut anc = [0u32; BODY_BLOCKS];
+    let mut anc = [(0u32, 0u32); BODY_BLOCKS];
     let mut na = 0usize;
     let mut q = a.parent[up as usize];
     let mut f = 0;
@@ -104,9 +102,12 @@ pub(super) fn outer_blocks(
         if a.kind(q) == kk(k::MOD) {
             break;
         }
-        if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, o, m) {
-            anc[na] = q;
-            na += 1;
+        if a.kind(q) == kk(k::E_BLOCK) {
+            let bm = block_scope_mask(a, q, o, m);
+            if bm != 0 {
+                anc[na] = (q, bm);
+                na += 1;
+            }
         }
         q = a.parent[q as usize];
     }
@@ -282,7 +283,7 @@ pub(crate) fn body_paths_with(
     }
     let mut lc = Locals { l: &mut locals_buf[..locals_cap], nl: 0 };
     // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
-    let mut blocks = [0u32; BODY_BLOCKS];
+    let mut blocks = [(0u32, 0u32); BODY_BLOCKS];
     let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
@@ -369,7 +370,7 @@ pub(crate) fn body_paths_with(
             i = i.wrapping_add(a.size(i));
             continue;
         }
-        while nb > 0 && i >= blocks[nb - 1].wrapping_add(a.size(blocks[nb - 1])) {
+        while nb > 0 && i >= blocks[nb - 1].0.wrapping_add(a.size(blocks[nb - 1].0)) {
             nb -= 1;
         }
         // Locals whose scope ended are never found again: off the top of the slice (fewer steps for every scan).
@@ -391,9 +392,10 @@ pub(crate) fn body_paths_with(
         let nested = i < nested_until;
         let dd = if nested && nested_def != NONE { nested_def } else { d };
         if x == kk(k::E_BLOCK) {
-            if block_has_scope_items(a, i, &mut o, m) {
+            let bm = block_scope_mask(a, i, &mut o, m);
+            if bm != 0 {
                 if nb < BODY_BLOCKS {
-                    blocks[nb] = i;
+                    blocks[nb] = (i, bm);
                     nb += 1;
                 } else {
                     st |= bst::BLOCKS;

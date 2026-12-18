@@ -57,6 +57,7 @@ fn ensure_flock(st: &mut LockState) {
     if st.held {
         return;
     }
+    refuse_if_tripped();
     if let Some(fd) = lock_fd() {
         // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process.
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -68,6 +69,8 @@ fn ensure_flock(st: &mut LockState) {
             // SAFETY: as above.
             unsafe { libc::flock(fd, libc::LOCK_EX) };
             LOCK_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            // Re-check after waiting for another process in case that process tripped the watchdog.
+            refuse_if_tripped();
         }
     }
     st.held = true;
@@ -122,7 +125,6 @@ pub(crate) fn defer_process_lock() -> bool {
 /// Takes the process-wide GPU lock (blocking while another process holds it). Re-entrant when already held. Refuses
 /// (panics) while the watchdog tripwire is set.
 pub(crate) fn acquire_process_lock() {
-    refuse_if_tripped();
     start_watchdog();
     let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     ensure_flock(&mut st);
@@ -132,7 +134,6 @@ pub(crate) fn acquire_process_lock() {
 pub(crate) struct CommitGuard;
 
 pub(crate) fn begin_commit() -> CommitGuard {
-    refuse_if_tripped();
     start_watchdog();
     let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     ensure_flock(&mut st);

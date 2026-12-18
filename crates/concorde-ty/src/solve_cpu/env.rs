@@ -120,9 +120,7 @@ impl Solver<'_> {
                 for (t, a) in self.elaborate(d, &ident) {
                     let l = self.tcx.intern_list(&a);
                     push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
-                    for c in self.super_projs(t, &a) {
-                        push(c, &mut clauses, &mut seen);
-                    }
+                    self.push_super_projs(t, &a, &mut clauses, &mut seen);
                 }
             }
             for &pr in self.preds(d) {
@@ -131,12 +129,20 @@ impl Solver<'_> {
                 }
                 match pr.kind {
                     pk::TRAIT if pr.a != 0 => {
-                        let a = self.tcx.list(pr.a).to_vec();
-                        for (t, a2) in self.elaborate(pr.b, &a) {
-                            let l = self.tcx.intern_list(&a2);
-                            push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
-                            for c in self.super_projs(t, &a2) {
-                                push(c, &mut clauses, &mut seen);
+                        // Fast path: most traits have no supertrait clauses (`Sized`, `Clone`, `Send`, `Sync`, ...).
+                        // `pr.a` is already interned, avoiding `to_vec()`, `elaborate()`, and `intern_list()`.
+                        let has_super = self
+                            .preds(pr.b)
+                            .iter()
+                            .any(|sp| !sp.neg && sp.tags & pk::TAG_SUPER != 0 && (sp.kind == pk::TRAIT || sp.kind == pk::PROJ));
+                        if !has_super {
+                            push(Clause::Trait { trait_def: pr.b, args: pr.a }, &mut clauses, &mut seen);
+                        } else {
+                            let a = self.tcx.list(pr.a).to_vec();
+                            for (idx, (t, a2)) in self.elaborate(pr.b, &a).into_iter().enumerate() {
+                                let l = if idx == 0 { pr.a } else { self.tcx.intern_list(&a2) };
+                                push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
+                                self.push_super_projs(t, &a2, &mut clauses, &mut seen);
                             }
                         }
                     }
@@ -189,6 +195,20 @@ impl Solver<'_> {
         self.rooted_at_param_inner(t, true)
     }
 
+    /// Pushes `super_projs(t, args)` directly into `clauses`/`seen` without allocating an intermediate `Vec`.
+    fn push_super_projs(&mut self, t: u32, args: &[u32], clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
+        for &pr in self.preds(t) {
+            if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
+                continue;
+            }
+            if let Some(c) = self.proj_clause(pr, args)
+                && seen.insert(c, ()).is_none()
+            {
+                clauses.push(c);
+            }
+        }
+    }
+
     /// The associated-type bindings of the supertrait bounds of `t` (`trait Int: BitAnd<Output = Self>`) for the trait
     /// ref `args`: `<args[0] as BitAnd<..>>::Output == args[0]`. rustc elaborates them with the supertraits.
     pub(crate) fn super_projs(&mut self, t: u32, args: &[u32]) -> Vec<Clause> {
@@ -226,23 +246,28 @@ impl Solver<'_> {
     /// `add_item_bounds` with `seen` the set of `clauses` (kept up to date).
     fn add_item_bounds_seen(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
         let mut i = 0;
+        let mut targs_buf: Vec<u32> = Vec::new();
         while i < clauses.len() && clauses.len() < 600 {
             let Clause::Trait { trait_def, args } = clauses[i] else {
                 i += 1;
                 continue;
             };
             i += 1;
-            let targs = self.tcx.list(args).to_vec();
+            let Some(assoc_tys) = self.w.trait_tys.get(&trait_def) else {
+                continue;
+            };
+            let first = self.tcx.list(args).first().copied().unwrap_or(0);
             // Item bounds nest without end (`<X as DInt>::H: HInt<D = X>` gives `<<X as DInt>::H as HInt>::D: DInt`,
             // whose `H` is again `HInt`, ...; `Try::Residual` and `Residual::TryType` likewise). rustc reads an
             // alias's item bounds when a goal is about that alias; here they are elaborated ahead, to a nesting of
             // `MAX_BOUND_DEPTH` projections in the self type. (Deeper ones made envs of 600 clauses whose deepest
             // self types the rooted-at-parameter test no longer saw through, so they matched any projection.)
-            if self.proj_depth(targs.first().copied().unwrap_or(0)) >= MAX_BOUND_DEPTH {
+            if self.proj_depth(first) >= MAX_BOUND_DEPTH {
                 continue;
             }
-            let w = self.w;
-            for &a in w.trait_tys.get(&trait_def).map_or(&[][..], |v| &v[..]) {
+            targs_buf.clear();
+            targs_buf.extend_from_slice(self.tcx.list(args));
+            for &a in assoc_tys {
                 for &pr in self.preds(a) {
                     if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
                         continue;
@@ -250,7 +275,7 @@ impl Solver<'_> {
                     match pr.kind {
                         pk::TRAIT => {
                             let elems = self.tcx.list(pr.a).to_vec();
-                            let sub = self.tcx.subst_all(&elems, &targs);
+                            let sub = self.tcx.subst_all(&elems, &targs_buf);
                             for (t, a2) in self.elaborate(pr.b, &sub) {
                                 let l = self.tcx.intern_list(&a2);
                                 let c = Clause::Trait { trait_def: t, args: l };
@@ -260,16 +285,12 @@ impl Solver<'_> {
                                 // Only for a projection rooted at a type parameter (`<F as Float>::Int`): a
                                 // concrete one normalizes instead.
                                 if self.rooted_at_param(a2[0]) {
-                                    for c in self.super_projs(t, &a2) {
-                                        if seen.insert(c, ()).is_none() {
-                                            clauses.push(c);
-                                        }
-                                    }
+                                    self.push_super_projs(t, &a2, clauses, seen);
                                 }
                             }
                         }
                         pk::PROJ => {
-                            if let Some(c) = self.proj_clause(pr, &targs)
+                            if let Some(c) = self.proj_clause(pr, &targs_buf)
                                 && seen.insert(c, ()).is_none()
                             {
                                 clauses.push(c);

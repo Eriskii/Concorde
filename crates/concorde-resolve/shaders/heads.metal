@@ -100,7 +100,7 @@ kernel void res_head_paths(
     uint cr = t.d1[d].z;
     if (m == NONE) m = t.d1[d].y;
     uint ed = crates[cr].w & 3u;
-    uint blocks[BODY_BLOCKS];
+    uint2 blocks[BODY_BLOCKS];
     uint nb = 0u;
     uint nested_until = 0u;
     uint nested_def = NONE;
@@ -109,14 +109,17 @@ kernel void res_head_paths(
 
     // Items and `use`s of the blocks around the owner, as in `res_body_paths`.
     {
-        uint anc[BODY_BLOCKS];
+        uint2 anc[BODY_BLOCKS];
         uint na = 0;
         uint q = parent[up];
         uint fa = 0u;
         while (q != NONE && na < BODY_BLOCKS) {
             if (!rtake(ovf, ++fa > FUEL_UP)) break;
             if (kind_of(head[q]) == K_MOD) break;   // a module declared in a body starts a new scope
-            if (kind_of(head[q]) == K_E_BLOCK && block_has_scope_items(a, q, ovf)) anc[na++] = q;
+            if (kind_of(head[q]) == K_E_BLOCK) {
+                uint bm = block_scope_mask(a, q, ovf);
+                if (bm != 0u) anc[na++] = uint2(q, bm);
+            }
             q = parent[q];
         }
         if (na == BODY_BLOCKS && q != NONE) st |= BST_BLOCKS;
@@ -128,7 +131,7 @@ kernel void res_head_paths(
         if (!rtake(ovf, ++fw > FUEL_WALK)) break;
         uint k = kind_of(head[i]);
         if (k == K_FN_BODY || k == K_CONST_INIT || (flags[i] & 1u) != 0u) { i += size[i] - 1u; continue; }
-        while (nb > 0u && i >= blocks[nb - 1u] + size[blocks[nb - 1u]]) nb--;
+        while (nb > 0u && i >= blocks[nb - 1u].x + size[blocks[nb - 1u].x]) nb--;
         if (is_def_kind(k) && k != K_TYPE_PARAM && k != K_CONST_PARAM && k != K_FIELD && k != K_VARIANT && k != K_MACRO_RULES) {
             nested_until = max(nested_until, i + size[i]);
             nested_def = def_of_node0(d0, n_defs, i, ovf);
@@ -136,8 +139,9 @@ kernel void res_head_paths(
         bool nested = i < nested_until;
         uint dd = (nested && nested_def != NONE) ? nested_def : d;
         if (k == K_E_BLOCK) {
-            if (block_has_scope_items(a, i, ovf)) {
-                if (nb < BODY_BLOCKS) blocks[nb++] = i; else st |= BST_BLOCKS;
+            uint bm = block_scope_mask(a, i, ovf);
+            if (bm != 0u) {
+                if (nb < BODY_BLOCKS) blocks[nb++] = uint2(i, bm); else st |= BST_BLOCKS;
             }
             continue;
         }

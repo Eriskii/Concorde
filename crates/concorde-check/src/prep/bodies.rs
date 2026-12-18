@@ -249,7 +249,7 @@ pub fn resolve_flat(
                 has_wk: bool,
                 cpu: Vec<usize>,
             }
-            const REC_CHUNK: usize = 128;
+            const REC_CHUNK: usize = 256;
             let n = out.bodies.len();
             let leaf_rec = &src.leaf_rec;
             let merged_old = w.merged_old;

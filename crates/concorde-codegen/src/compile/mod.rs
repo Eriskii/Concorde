@@ -11,7 +11,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLComputePipelineState;
 
 use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound};
-use crate::macho::build_image_with_far;
+use crate::macho::plan_image_with_far;
 use crate::opcodes::{
     LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_BR_OVF, OP_CALL, OP_CALLEXT, OP_CALLIND, OP_COPYN,
     OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ, OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
@@ -19,7 +19,7 @@ use crate::opcodes::{
 use crate::strip::Funcs;
 
 mod stages;
-use stages::{Bufs, Stage, pack_image_into, pack_image_size};
+use stages::{Bufs, Stage};
 
 const CONSTS: &str = include_str!(concat!(env!("OUT_DIR"), "/cg_consts.metal"));
 const PRELUDE: &str = include_str!("../../shaders/cg_prelude.metal");
@@ -809,7 +809,7 @@ impl Backend {
             c_block_first: sc_c_block_first,
         } = &mut *sc_guard;
 
-        // Overlap Mach-O static image building (`build_image_with_far`) with op compaction / liveness & block-head
+        // Overlap Mach-O static image planning (`plan_image_with_far`) with op compaction / liveness & block-head
         // bitset prep so both CPU setup stages run in parallel before GPU commit.
         let mr = ModRef(m);
         let ident_ref = ident.as_str();
@@ -817,7 +817,7 @@ impl Backend {
             let h = s.spawn(move || {
                 let mr = mr;
                 let t_img = Instant::now();
-                let img = build_image_with_far(mr.0, ident_ref, fs, may_be_far, &mut |_, _| {});
+                let img = plan_image_with_far(mr.0, ident_ref, fs, may_be_far, &mut |_, _| {});
                 (img, t_img.elapsed().as_secs_f64() * 1e3)
             });
             let prep = (|| -> Result<_, String> {
@@ -915,13 +915,13 @@ impl Backend {
         layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
         let status = ensure_cap(sc_status, ctx, 4)?;
         status.as_mut_slice()[..4].fill(0);
-        let imgbuf = ensure_cap(sc_imgbuf, ctx, pack_image_size(&img))?;
+        let imgbuf = ensure_cap(sc_imgbuf, ctx, img.packed_size())?;
         let (blob_len, regions_off, patches_off, relocs_off, unwind_off) = match &cmap {
             Some(cm) => {
                 let map = |o: u32| cm.map_op(o);
-                pack_image_into(&img, imgbuf.as_mut_slice(), Some(&map))
+                img.pack_into(m, fs, imgbuf.as_mut_slice(), Some(&map))
             }
-            None => pack_image_into(&img, imgbuf.as_mut_slice(), None),
+            None => img.pack_into(m, fs, imgbuf.as_mut_slice(), None),
         };
 
         // When not compacting, wrap only the active pages of `m`'s large lowering buffers so Metal does not wire
@@ -1084,9 +1084,9 @@ impl Backend {
             regions_off,
             patches_off,
             relocs_off,
-            n_relocs: img.relocs.len(),
+            n_relocs: img.n_relocs(),
             unwind_off,
-            n_unwind: img.unwind_recs.len(),
+            n_unwind: img.n_unwind_recs(),
             n_patches: img.patches.len(),
             n_regions: img.regions.len(),
             params,
@@ -1298,8 +1298,9 @@ impl Backend {
         }
         tm.encode_ms += t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
+        let spin_wait = pending.len() == 1;
         for p in pending {
-            tm.gpu_busy_ms += p.wait()?;
+            tm.gpu_busy_ms += if spin_wait { p.wait_spin()? } else { p.wait()? };
         }
         tm.gpu_wall_ms += t.elapsed().as_secs_f64() * 1e3;
 

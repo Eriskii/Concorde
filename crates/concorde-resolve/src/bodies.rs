@@ -484,7 +484,13 @@ pub(crate) fn count_bufs(
     let mut list = Vec::with_capacity(2 * nb);
     list.extend_from_slice(bodies);
     list.extend(dispatch_order(bodies, sizes));
-    let nodes = body_nodes(bodies, sizes);
+    let nodes = if heads.is_some() {
+        // `pool::HEAD_COUNT` / `pool::HEAD_PATHS` are calibrated against `pool::BODY_NODES` (~60% of the arena), so
+        // pre-filtering `bodies` to `Merged::head_leaves` must keep the full-arena fuel scale.
+        body_nodes(bodies, sizes).max((arena.head.len() as u64 * 3 / 5).max(1))
+    } else {
+        body_nodes(bodies, sizes)
+    };
     let (capv, steps) =
         if heads.is_some() { (cap::HEAD_COUNT, pool::HEAD_COUNT) } else { (cap::BODY_COUNT, pool::BODY_COUNT) };
     let share = body_share(steps, nodes);

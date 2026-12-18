@@ -149,7 +149,7 @@ kernel void res_body_count(
 }
 
 struct Scope {
-    uint blocks[BODY_BLOCKS];
+    uint2 blocks[BODY_BLOCKS];
     uint nb;
     uint nl;
 };
@@ -357,14 +357,17 @@ kernel void res_body_paths(
 
     // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
     {
-        uint anc[BODY_BLOCKS];
+        uint2 anc[BODY_BLOCKS];
         uint na = 0;
         uint q = parent[up];
         uint fa = 0u;
         while (q != NONE && na < BODY_BLOCKS) {
             if (!rtake(ovf, ++fa > FUEL_UP)) break;
             if (kind_of(head[q]) == K_MOD) break;   // a module declared in a body starts a new scope
-            if (kind_of(head[q]) == K_E_BLOCK && block_has_scope_items(a, q, ovf)) anc[na++] = q;
+            if (kind_of(head[q]) == K_E_BLOCK) {
+                uint bm = block_scope_mask(a, q, ovf);
+                if (bm != 0u) anc[na++] = uint2(q, bm);
+            }
             q = parent[q];
         }
         if (na == BODY_BLOCKS && q != NONE) st |= BST_BLOCKS;
@@ -420,7 +423,7 @@ kernel void res_body_paths(
         uint k = kind_of(h);
         uint fl = flags_of(h);
         if (k == K_FN_BODY || k == K_CONST_INIT) { i += size[i] - 1u; continue; }
-        while (sc.nb > 0u && i >= sc.blocks[sc.nb - 1u] + size[sc.blocks[sc.nb - 1u]]) sc.nb--;
+        while (sc.nb > 0u && i >= sc.blocks[sc.nb - 1u].x + size[sc.blocks[sc.nb - 1u].x]) sc.nb--;
         // Locals whose scope ended are never found again: off the top of the slice (fewer steps for every scan).
         uint fe = 0u;
         while (sc.nl > 0u && lcl[sc.nl - 1u].w <= i) {
@@ -435,8 +438,9 @@ kernel void res_body_paths(
         bool nested = i < nested_until;
         uint dd = (nested && nested_def != NONE) ? nested_def : d;   // the def whose generics are in scope
         if (k == K_E_BLOCK) {
-            if (block_has_scope_items(a, i, ovf)) {
-                if (sc.nb < BODY_BLOCKS) sc.blocks[sc.nb++] = i; else st |= BST_BLOCKS;
+            uint bm = block_scope_mask(a, i, ovf);
+            if (bm != 0u) {
+                if (sc.nb < BODY_BLOCKS) sc.blocks[sc.nb++] = uint2(i, bm); else st |= BST_BLOCKS;
             }
             continue;
         }

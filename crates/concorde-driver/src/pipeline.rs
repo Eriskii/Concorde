@@ -312,7 +312,9 @@ pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks:
 /// avoids 572 MiB Metal buffer allocations on cold `std` / build scripts (~137 MiB = 6.5x headroom) while sizing
 /// multi-hundred-crate graphs (e.g. 380-crate Bevy: 349k defs, 1.43M funcs) up front so `merge` never reallocates.
 pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
-    if n_defs <= 70_000 && n_roots <= 48_000 {
+    if n_roots == 0 && n_defs <= 70_000 {
+        Caps { ops: 1 << 21, funcs: 1 << 16, blocks: 1 << 19 }
+    } else if n_defs <= 70_000 && n_roots <= 48_000 {
         Caps { ops: 1 << 23, funcs: 1 << 18, blocks: 1 << 21 }
     } else if n_defs <= 150_000 && n_roots <= 110_000 {
         Caps { ops: 1 << 24, funcs: 1 << 19, blocks: 1 << 22 }
@@ -421,6 +423,9 @@ mod tests {
 
     #[test]
     fn lower_caps_for_scales_across_all_tiers() {
+        let main_only = lower_caps_for(0, 54_516);
+        assert_eq!((main_only.ops, main_only.funcs, main_only.blocks), (1 << 21, 1 << 16, 1 << 19));
+
         let small = lower_caps_for(32_000, 54_516);
         assert_eq!((small.ops, small.funcs, small.blocks), (1 << 23, 1 << 18, 1 << 21));
 

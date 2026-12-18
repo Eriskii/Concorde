@@ -33,16 +33,17 @@ use concorde_resolve::{ResolveBegun, Resolved};
 use concorde_ty::{LowerBegun, Lowered, Reserve};
 use std::time::Instant;
 
-/// Share of body nodes routed to the CPU twin while the GPU runs `collect`. On wide primary builds (`threads >= 8`,
-/// not beside a macro host), 16+ CPU cores sit idle during `collect` (`~10 ms`), so resolving 82% of body nodes on
-/// the CPU hides completely behind `collect` (`~4 ms`) and slashes the deferred GPU `body_paths` wait behind `tables`.
+/// Whether to resolve all body paths on the CPU twin immediately after `resolve` finishes (overlapping both
+/// `body_heads` and `collect` on the GPU, avoiding GPU `body_count`/`body_paths` dispatches and `BodySplit::merge`
+/// so `World::body_paths()` returns in `0.0 ms`).
+fn cpu_only_body_paths() -> bool {
+    !concorde_cpu::is_beside() && concorde_cpu::Capabilities::global().cpu_threads >= 8
+}
+
+/// Share of body nodes routed to the CPU twin when using the split CPU+GPU path (beside a macro host or `< 8` cores).
 fn cpu_share() -> u32 {
     let threads = concorde_cpu::Capabilities::global().cpu_threads as u32;
-    if !concorde_cpu::is_beside() && threads >= 8 {
-        82
-    } else {
-        (threads * 2).clamp(10, 20)
-    }
+    (threads * 2).clamp(10, 20)
 }
 
 /// The twin's threads, from discovered or pinned CPU parallelism.
@@ -109,21 +110,27 @@ pub fn resolve_and_collect(
 ) -> Result<Chained, String> {
     let (resolve_reserve, reserve) = reserves;
     let t = Instant::now();
-    let (rin, arena, flags, leaves) = (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves);
+    let (rin, arena, flags, leaves, head_leaves) =
+        (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves, &merged.head_leaves);
     let paths = path_leaves.unwrap_or(leaves);
+    let cpu_all = cpu_only_body_paths();
     let mut f = InFlight::default();
     // The resolver first: the chain's GPU work starts with it, and every later part of the chain waits for it.
     let span = trace::span("front: chain: commit resolve");
     let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
     f.resolve = Some(begun);
     drop(span);
-    // Only the extreme long-tail mega-bodies go to the CPU twin while the GPU runs collect; the GPU resolves 80%+.
-    let mut split = BodySplit::by_size(&arena, paths, cpu_share());
-    let span = trace::span("front: chain: commit body count");
-    f.count = Resolved::body_count_begin(ctx, &arena, split.as_ref().map_or(paths, |s| &s.gpu[..]))?;
-    drop(span);
+    let mut split = if cpu_all {
+        None
+    } else {
+        let s = BodySplit::by_size(&arena, paths, cpu_share());
+        let span = trace::span("front: chain: commit body count");
+        f.count = Resolved::body_count_begin(ctx, &arena, s.as_ref().map_or(paths, |s| &s.gpu[..]))?;
+        drop(span);
+        s
+    };
     let span = trace::span("front: chain: commit header paths");
-    f.heads = Some(resolved.body_heads_begin(ctx, &arena, rin.hygiene, flags, leaves, merged.head_cap)?);
+    f.heads = Some(resolved.body_heads_begin(ctx, &arena, rin.hygiene, flags, head_leaves, merged.head_cap)?);
     drop(span);
     let span = trace::span("front: chain: commit collect");
     f.lowering = Some(concorde_ty::lower_headers_begin(ctx, &staged.ty_input(&resolved), reserve)?);
@@ -139,7 +146,7 @@ pub fn resolve_and_collect(
         // tables, and every body's paths left to the caller.
         drop(f);
         let span = trace::span("front: header paths (again)");
-        resolved.resolve_body_heads(ctx, &arena, rin.hygiene, flags, leaves)?;
+        resolved.resolve_body_heads(ctx, &arena, rin.hygiene, flags, head_leaves)?;
         drop(span);
         tm.head_resolve = ms(t);
         let t = Instant::now();
@@ -149,8 +156,11 @@ pub fn resolve_and_collect(
         drop(awake);
         return Ok(Chained { resolved, lowered, bodies: None });
     }
-    // Every body's paths, on the final tables, queued behind collect.
-    if let Some(c) = f.count.take() {
+    // Every body's paths, on the final tables: queued behind collect on split builds, or resolved immediately on the
+    // CPU twin below (overlapping both `heads` and `collect` on the GPU) on wide builds.
+    if !cpu_all
+        && let Some(c) = f.count.take()
+    {
         let _span = trace::span("front: chain: commit body paths");
         let after = f.lowering.as_ref().map(|l| l.status());
         let begun = resolved.body_paths_begin(ctx, &arena, rin.hygiene, c, after)?;
@@ -164,12 +174,20 @@ pub fn resolve_and_collect(
     let lowered = std::thread::scope(|sc| {
         let stop_awake = sc.spawn(move || drop(awake));
         let res: Result<Lowered, String> = (|| {
+            if cpu_all && !paths.is_empty() {
+                // Resolver tables (d0/d1/entries/imports/globs) are final right after `resolve.finish()` (`body_paths`
+                // never reads `pres`/`pflags`), so resolve all body paths on the CPU twin now while the GPU runs both
+                // `body_heads` and `collect`.
+                let span = trace::span("front: body paths, CPU twin (beside heads + collect)");
+                f.bodies = Some(resolved.body_paths_cpu(&arena, rin.hygiene, paths, twin_threads())?);
+                drop(span);
+            }
             let span = trace::span("front: header paths");
             let heads = f.heads.take().unwrap().finish(&resolved, &arena, rin.hygiene, flags)?;
             drop(span);
-            // The tables the body pass reads are final (the header pass merged its records): the CPU share now, while
-            // the GPU runs collect.
-            if let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut()) {
+            if !cpu_all
+                && let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut())
+            {
                 let _span = trace::span("front: body paths, the CPU share (beside collect)");
                 s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
             }

@@ -89,9 +89,6 @@ fn wants_gpu() -> bool {
         apply_units(&args);
         apply_strip_symbols(&rargs, bs);
         let caps = concorde_cpu::Capabilities::global();
-        if !caps.has_gpu() {
-            return false;
-        }
         if bs {
             // Cap global `cpu_threads` before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`) spawns so
             // concurrent Cargo `build_script_build` processes saturate cores cleanly without 288-thread thrash.
@@ -99,6 +96,11 @@ fn wants_gpu() -> bool {
             bs_caps.cpu_threads = build_script_threads(caps.cpu_threads);
             bs_caps.pinned = true;
             concorde_cpu::Capabilities::set_global(bs_caps);
+        }
+        if !caps.has_gpu() {
+            return false;
+        }
+        if bs {
             // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
             // worker thread spawns. Setting these defaults (when unset) uses burst-locked GPU body parse (`Early`),
             // `resolve`+`collect`+`body_paths`, while releasing `concorde-gpu.lock` across CPU lex, body macro rounds,
@@ -715,6 +717,14 @@ fn run(
             }
             use std::io::Write;
             let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            // All outputs, dep-info, trace files, temp dirs, unlinks, and proc-macro hosts have been cleanly flushed
+            // and reaped above; bypass C++/ObjC/Metal/TLS `atexit` teardown on one-shot CLI success.
+            #[cfg(unix)]
+            // SAFETY: all stdio buffers and side effects are flushed and closed above.
+            unsafe {
+                libc::_exit(0);
+            }
         }
         Ok(Err(e)) => {
             error(&e);

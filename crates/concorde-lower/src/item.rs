@@ -200,8 +200,7 @@ impl<'a> Cx<'a> {
                 panic_abort: env.panic_abort,
                 user_ovf: env.user_ovf,
                 panic_handler: env.panic_handler,
-                sh: env.sh.clone(),
-                ..Cx::new(env.f, env.w, env.sess.share(), env.prov, hcx)
+                ..Cx::new_with_shared(env.f, env.w, env.sess.share(), env.prov, hcx, env.sh.clone())
             };
             if let Some(sm) = env.mods.lock().unwrap_or_else(|e| e.into_inner()).pop() {
                 cx.ceval.modules.push(sm.0);

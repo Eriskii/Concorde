@@ -2,7 +2,7 @@
 //! the generic `type_of` of each field, substituted with the instance's arguments and normalized by the solver.
 
 use crate::abi::*;
-use crate::header_adt::{AdtInfo, AdtTable, Field};
+use crate::header_adt::{AdtTable, Field};
 use crate::tycx::*;
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, err, tf, tk};
 use concorde_ty::dump::Dump;
@@ -183,7 +183,8 @@ impl<'a> HeaderCx<'a> {
     }
 
     fn adt_instance(&mut self, def: u32, args_list: u32) -> Result<Rc<Adt<u32>>, String> {
-        let info: AdtInfo = self.table.adts.get(&def).cloned().ok_or_else(|| format!("no ADT info for def {def}"))?;
+        let table = Arc::clone(&self.table);
+        let info = table.adts.get(&def).ok_or_else(|| format!("no ADT info for def {def}"))?;
         let args = self.solver.tcx.list(args_list).to_vec();
         let mut variants = Vec::with_capacity(info.variants.len());
         for (vi, v) in info.variants.iter().enumerate() {

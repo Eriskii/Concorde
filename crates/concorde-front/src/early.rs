@@ -135,6 +135,11 @@ impl Early {
         Ok(Some(Early { pieces, at, cpu_at, pending, cpu, start_ms: t0.elapsed().as_secs_f64() * 1e3 }))
     }
 
+    /// A buffer written by the early batch's last GPU kernel, for serializing subsequent GPU fragment parses after it.
+    pub(crate) fn done_buf(&self) -> Option<&concorde_gpu::GpuBuffer<u32>> {
+        self.pending.done_buf()
+    }
+
     /// Launches the background CPU parse of the longest early bodies once heavy item round 0 has finished, overlapping
     /// it with the lightly-loaded later item rounds and `body::stage`.
     pub fn start_cpu(&mut self, syn: &Syn) {
@@ -216,21 +221,42 @@ impl Early {
         let t = std::time::Instant::now();
         let mut es =
             EarlyStats { start_ms: self.start_ms, reused: n - late.len(), late_tokens: late_n, ..Default::default() };
-        let (gpu_at, pending) = if !on_gpu.0.is_empty() {
+        let after_gpu = deferred.as_ref().and_then(|d| d.pending.done_buf()).or_else(|| self.pending.done_buf());
+        let (gpu_at, pending, (ckind, cflags, caux, cstarts, cpu_n)) = if !on_gpu.0.is_empty() {
             let (toks, starts, gpu_n) = gather(ex, gpu.0, &on_gpu.0)?;
             let mut gpu_at = starts.clone();
             gpu_at.push(gpu_n as u32);
-            let pending = if gpu_n > 0 {
-                Some(gpu.1.begin_frags_in(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None)?.ok_or("no late parse")?)
+            // Overlap CPU late-piece gathering (`gather_cpu`) with GPU command-buffer encoding (`begin_frags_after`),
+            // while serializing the GPU late batch after `deferred` (via `after_gpu`) so Metal never overlaps them.
+            let (pending, cpu_gathered) = if on_cpu.0.is_empty() {
+                let p = if gpu_n > 0 {
+                    Some(
+                        gpu.1
+                            .begin_frags_after(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None, after_gpu)?
+                            .ok_or("no late parse")?,
+                    )
+                } else {
+                    None
+                };
+                (p, (vec![], vec![], vec![], vec![], 0))
             } else {
-                None
+                let (p, cg) = std::thread::scope(|s| {
+                    let h = s.spawn(|| gather_cpu(ex, &on_cpu.0));
+                    let p = if gpu_n > 0 {
+                        gpu.1
+                            .begin_frags_after(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None, after_gpu)
+                            .and_then(|o| o.ok_or_else(|| "no late parse".to_string()).map(Some))
+                    } else {
+                        Ok(None)
+                    };
+                    (p, h.join().expect("late gather_cpu thread panicked"))
+                });
+                (p?, cg)
             };
-            (gpu_at, pending)
+            (gpu_at, pending, cpu_gathered)
         } else {
-            (vec![0u32], None)
+            (vec![0u32], None, gather_cpu(ex, &on_cpu.0))
         };
-        // Gather CPU late pieces directly into plain Vecs (avoiding Metal MTLBuffer allocation/mapping overhead).
-        let (ckind, cflags, caux, cstarts, cpu_n) = gather_cpu(ex, &on_cpu.0);
         es.late_cpu_tokens = cpu_n;
         let mut cpu_at = cstarts.clone();
         cpu_at.push(cpu_n as u32);

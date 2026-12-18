@@ -16,8 +16,9 @@ mod pack_ext;
 mod ty;
 
 pub use finish::{claim_back_batch, claim_back_gpu, claim_front, finish_body};
+pub(crate) use finish::claim_back_gpu_lazy;
 pub use pack::pack_body;
-pub(crate) use ty::is_chunk_gpu_suitable;
+pub(crate) use ty::is_meta_gpu_suitable;
 
 use crate::ast::Body;
 use crate::cx::{Chk, ChkScratch, Lang};
@@ -139,13 +140,17 @@ pub fn solve_gpu_with(
 }
 
 type Reply = Result<(Vec<PRes>, f64), String>;
-type Job = (usize, Vec<[u32; 4]>, usize, Vec<u32>, Vec<PIn>, Sender<Reply>);
+enum Msg {
+    Warm,
+    Run(usize, Vec<[u32; 4]>, usize, Vec<u32>, Vec<PIn>, Sender<Reply>),
+}
 
 static NEXT_GPU_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Persistent per-feeder `Tcx` state so the GPU uploads only incremental type deltas across batches.
 pub(crate) struct GpuTcx {
     tcx: Tcx,
+    base: Base,
     epoch: u64,
     sent_ents: usize,
     sent_pool: usize,
@@ -153,27 +158,40 @@ pub(crate) struct GpuTcx {
 
 impl GpuTcx {
     pub(crate) fn new(base: &Tcx) -> GpuTcx {
-        GpuTcx { tcx: base.clone(), epoch: NEXT_GPU_GEN.fetch_add(1, Ordering::Relaxed), sent_ents: 0, sent_pool: 0 }
+        GpuTcx {
+            tcx: base.clone(),
+            base: Base::of(base),
+            epoch: NEXT_GPU_GEN.fetch_add(1, Ordering::Relaxed),
+            sent_ents: 0,
+            sent_pool: 0,
+        }
     }
 }
 
-fn gpu_svc() -> &'static Mutex<(Sender<Job>, u64)> {
-    static SVC: OnceLock<Mutex<(Sender<Job>, u64)>> = OnceLock::new();
+fn gpu_svc() -> &'static Mutex<(Sender<Msg>, u64)> {
+    static SVC: OnceLock<Mutex<(Sender<Msg>, u64)>> = OnceLock::new();
     SVC.get_or_init(|| {
-        let (tx, rx) = channel::<Job>();
+        let (tx, rx) = channel::<Msg>();
         std::thread::Builder::new()
             .name("check-co-gpu".into())
             .spawn(move || {
                 let mut gpu: Option<Result<PunifyGpu, String>> = None;
-                for (be, ents, bp, pool, drains, reply) in rx {
-                    let g = gpu.get_or_insert_with(PunifyGpu::new);
-                    let r = match g {
-                        Ok(g) => g
-                            .append_types(be, &ents, bp, &pool)
-                            .and_then(|_| g.run(&drains).map(|(r, ms, _, _)| (r, ms))),
-                        Err(e) => Err(e.clone()),
-                    };
-                    let _ = reply.send(r);
+                for msg in rx {
+                    match msg {
+                        Msg::Warm => {
+                            let _ = gpu.get_or_insert_with(PunifyGpu::new);
+                        }
+                        Msg::Run(be, ents, bp, pool, drains, reply) => {
+                            let g = gpu.get_or_insert_with(PunifyGpu::new);
+                            let r = match g {
+                                Ok(g) => g
+                                    .append_types(be, &ents, bp, &pool)
+                                    .and_then(|_| g.run(&drains).map(|(r, ms, _, _)| (r, ms))),
+                                Err(e) => Err(e.clone()),
+                            };
+                            let _ = reply.send(r);
+                        }
+                    }
                 }
             })
             .expect("check-co-gpu thread");
@@ -181,11 +199,37 @@ fn gpu_svc() -> &'static Mutex<(Sender<Job>, u64)> {
     })
 }
 
-fn export_gpu_part(tcx: &Tcx, base: Base, closure_min: u32, k: usize, mut tb: TypedBody) -> Part {
+/// Prewarms the `PunifyGpu` Metal library and buffers on the background `check-co-gpu` thread ahead of `run_typed`
+/// so batch 0 pays 0 ms of cold shader compile / buffer allocation latency.
+pub(crate) fn warm() {
+    if enabled() {
+        let guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = guard.0.send(Msg::Warm);
+    }
+}
+
+/// Exports a contiguous run of GPU-solved `(chunk_local_idx, TypedBody)` pairs into ONE `Part`, preserving exact
+/// body-by-body interner IDs while sharing `Export`'s memo across closed bodies (resetting the memo only when a body
+/// exported any `tk::INFER` variable, which can reuse var IDs from 0 in `gpu_tcx`).
+fn export_gpu_run(
+    tcx: &Tcx,
+    base: Base,
+    closure_min: u32,
+    bodies: impl IntoIterator<Item = (usize, TypedBody)>,
+) -> Part {
     let mut ex = Export::new(tcx, base);
     ex.closure_min = closure_min;
-    ex.body(&mut tb);
-    Part { idx: vec![k], typed: vec![tb], verdicts: vec![Verdict::Clean], delta: ex.finish(), body_later: true }
+    let (mut idx, mut typed, mut verdicts) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, mut tb) in bodies {
+        ex.body(&mut tb);
+        if ex.has_body_vars() {
+            ex.reset_memo();
+        }
+        idx.push(k);
+        typed.push(tb);
+        verdicts.push(Verdict::Clean);
+    }
+    Part { idx, typed, verdicts, delta: ex.finish(), body_later: true }
 }
 
 fn run_gpu_batch_inc(state: &mut GpuTcx, drains: Vec<PIn>) -> Reply {
@@ -197,7 +241,7 @@ fn run_gpu_batch_inc(state: &mut GpuTcx, drains: Vec<PIn>) -> Reply {
         let new_pool = state.tcx.pool_from(bp);
         let (ne, np) = (be + new_ents.len(), bp + new_pool.len());
         guard.1 = state.epoch;
-        guard.0.send((be, new_ents, bp, new_pool, drains, rtx)).map_err(|e| e.to_string())?;
+        guard.0.send(Msg::Run(be, new_ents, bp, new_pool, drains, rtx)).map_err(|e| e.to_string())?;
         (ne, np)
     };
     let res = rrx.recv().map_err(|e| e.to_string())?;
@@ -227,7 +271,8 @@ pub(crate) fn check_chunks_hybrid<'w>(
     scratch: &mut Option<ChkScratch>,
     panics: &AtomicUsize,
 ) -> Vec<(usize, ChunkOut)> {
-    let base = Base::of(on.0);
+    let cpu_base = Base::of(on.0);
+    let gpu_base = gpu_state.base;
     let closure_min = w.defs.len() as u32;
 
     let mut packed_slots: Vec<Vec<Option<usize>>> = Vec::with_capacity(batch.len());
@@ -252,7 +297,7 @@ pub(crate) fn check_chunks_hybrid<'w>(
     STAT_PACKED.fetch_add(packed.len(), Ordering::Relaxed);
     if !packed.is_empty() {
         let _span = concorde_cpu::trace::span("check: GPU co-check batch");
-        let drains: Vec<PIn> = packed.iter().map(|p| p.drain.clone()).collect();
+        let drains: Vec<PIn> = packed.iter_mut().map(|p| std::mem::take(&mut p.drain)).collect();
         if let Ok((res, _ms)) = run_gpu_batch_inc(gpu_state, drains) {
             let mut solved = 0usize;
             for (i, ((b, p), r)) in packed_refs.iter().zip(&packed).zip(&res).enumerate() {
@@ -281,14 +326,13 @@ pub(crate) fn check_chunks_hybrid<'w>(
             };
             st.rounds = 1;
             st.rounds_total = 1;
-            // Each GPU-packed body starts its local `ivar` numbering from 0 (sharing `tk::INFER` ids in `gpu_tcx`),
-            // so each GPU body uses its own `Export` stamp (`MEMO` is thread-local and reused without reallocating).
-            let parts = gpu_bodies
-                .into_iter()
-                .enumerate()
-                .map(|(k, tb)| export_gpu_part(&gpu_state.tcx, base, closure_min, k, tb.unwrap()))
-                .collect();
-            out.push((c, (parts, st)));
+            let p = export_gpu_run(
+                &gpu_state.tcx,
+                gpu_base,
+                closure_min,
+                gpu_bodies.into_iter().enumerate().map(|(k, tb)| (k, tb.unwrap())),
+            );
+            out.push((c, (vec![p], st)));
             continue;
         }
         let chunk_out = finish_mixed_chunk(
@@ -300,7 +344,8 @@ pub(crate) fn check_chunks_hybrid<'w>(
             &mut gpu_bodies,
             &cpu_idx,
             &gpu_state.tcx,
-            base,
+            gpu_base,
+            cpu_base,
             solver,
             scratch,
             panics,
@@ -320,7 +365,8 @@ fn finish_mixed_chunk<'w>(
     gpu_bodies: &mut [Option<TypedBody>],
     cpu_idx: &[usize],
     gpu_tcx: &Tcx,
-    base: Base,
+    gpu_base: Base,
+    cpu_base: Base,
     solver: &mut Option<Solver<'w>>,
     scratch: &mut Option<ChkScratch>,
     panics: &AtomicUsize,
@@ -363,11 +409,15 @@ fn finish_mixed_chunk<'w>(
             }
             let mut k = 0usize;
             while k < part.len() {
-                if let Some(tb) = gpu_bodies[k].take() {
-                    parts.push(export_gpu_part(gpu_tcx, base, closure_min, k, tb));
-                    k += 1;
+                if gpu_bodies[k].is_some() {
+                    let start = k;
+                    while k < part.len() && gpu_bodies[k].is_some() {
+                        k += 1;
+                    }
+                    let run = (start..k).map(|j| (j, gpu_bodies[j].take().unwrap()));
+                    parts.push(export_gpu_run(gpu_tcx, gpu_base, closure_min, run));
                 } else {
-                    let mut ex = Export::new(&s.tcx, base);
+                    let mut ex = Export::new(&s.tcx, cpu_base);
                     ex.closure_min = closure_min;
                     let (mut idx, mut typed, mut verdicts) = (vec![], vec![], vec![]);
                     while k < part.len() && gpu_bodies[k].is_none() {
@@ -384,9 +434,15 @@ fn finish_mixed_chunk<'w>(
             *solver = Some(s);
         }
         Err(_) => {
-            for k in 0..part.len() {
-                if let Some(tb) = gpu_bodies[k].take() {
-                    parts.push(export_gpu_part(gpu_tcx, base, closure_min, k, tb));
+            let mut k = 0usize;
+            while k < part.len() {
+                if gpu_bodies[k].is_some() {
+                    let start = k;
+                    while k < part.len() && gpu_bodies[k].is_some() {
+                        k += 1;
+                    }
+                    let run = (start..k).map(|j| (j, gpu_bodies[j].take().unwrap()));
+                    parts.push(export_gpu_run(gpu_tcx, gpu_base, closure_min, run));
                 } else {
                     let (mut ps, st) = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, scratch, &[k], panics);
                     stats.merge(&st);
@@ -396,6 +452,7 @@ fn finish_mixed_chunk<'w>(
                     } else {
                         parts.append(&mut ps);
                     }
+                    k += 1;
                 }
             }
         }

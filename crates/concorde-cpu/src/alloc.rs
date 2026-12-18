@@ -47,7 +47,10 @@ fn init_enabled() -> bool {
 
 const SMALL_MAX: usize = 16_384;
 const SMALL_CLASSES: usize = 36;
-const SMALL_CHUNK: usize = 8 << 20;
+/// Geometric Tier-1 slab sizing: starts at 256 KiB so short-lived helper threads avoid 8 MiB `mmap`/`munmap` churn,
+/// growing 4x per refill (`256 KiB -> 1 MiB -> 4 MiB -> 8 MiB`) so active compiler workers hit 8 MiB slabs quickly.
+const SMALL_CHUNK_MIN_SHIFT: u8 = 18; // 256 KiB
+const SMALL_CHUNK_MAX_SHIFT: u8 = 23; // 8 MiB
 
 #[inline(always)]
 fn is_small(layout: Layout) -> bool {
@@ -99,6 +102,7 @@ struct Local {
     count: [Cell<u32>; SMALL_CLASSES],
     bump: Cell<usize>,
     end: Cell<usize>,
+    chunk_shift: Cell<u8>,
     /// `0` = hook not registered, `1` = hook registered, `2` = thread exiting.
     state: Cell<u8>,
 }
@@ -111,6 +115,7 @@ impl Local {
             count: [const { Cell::new(0) }; SMALL_CLASSES],
             bump: Cell::new(0),
             end: Cell::new(0),
+            chunk_shift: Cell::new(SMALL_CHUNK_MIN_SHIFT),
             state: Cell::new(0),
         }
     }
@@ -123,57 +128,66 @@ thread_local! {
     static HOOK: Hook = const { Hook };
 }
 
-/// Intrusive singly-linked stack of freed small-block batches per size class.
+/// Per-size-class intrusive singly-linked stack of freed small-block batches, cache-line isolated (128 B on Apple
+/// Silicon) to eliminate cross-class spinlock contention and false sharing across 16+ compiler worker threads.
 ///
 /// Every Tier-1 block is 16-byte aligned and at least 16 bytes (`>= 2 * size_of::<usize>()`): word 0 links blocks
 /// within a batch and word 1 of a batch head links batches in `DEPOT` (zero fixed slot cap, zero leaks).
-struct Depot {
-    heads: [usize; SMALL_CLASSES],
+#[repr(align(128))]
+struct DepotBucket {
+    lock: AtomicBool,
+    waiting: AtomicUsize,
+    head: UnsafeCell<usize>,
 }
 
-struct DepotCell(UnsafeCell<Depot>);
-// SAFETY: accessed exclusively under `DEPOT_LOCK`.
-unsafe impl Sync for DepotCell {}
+// SAFETY: `head` is accessed exclusively while holding `self.lock`.
+unsafe impl Sync for DepotBucket {}
 
-static DEPOT_LOCK: AtomicBool = AtomicBool::new(false);
-static DEPOT_WAITING: [AtomicUsize; SMALL_CLASSES] = [const { AtomicUsize::new(0) }; SMALL_CLASSES];
-static DEPOT: DepotCell = DepotCell(UnsafeCell::new(Depot { heads: [0; SMALL_CLASSES] }));
-
-#[inline]
-fn with_depot<R>(f: impl FnOnce(&mut Depot) -> R) -> R {
-    while DEPOT_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        std::hint::spin_loop();
+impl DepotBucket {
+    const fn new() -> Self {
+        Self { lock: AtomicBool::new(false), waiting: AtomicUsize::new(0), head: UnsafeCell::new(0) }
     }
-    // SAFETY: exclusive access under `DEPOT_LOCK`.
-    let r = f(unsafe { &mut *DEPOT.0.get() });
-    DEPOT_LOCK.store(false, Ordering::Release);
-    r
+
+    #[inline]
+    fn with_locked<R>(&self, f: impl FnOnce(&mut usize) -> R) -> R {
+        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            std::hint::spin_loop();
+        }
+        // SAFETY: exclusive access under `self.lock`.
+        let r = f(unsafe { &mut *self.head.get() });
+        self.lock.store(false, Ordering::Release);
+        r
+    }
+
+    #[inline]
+    fn push_locked(&self, slot: &mut usize, head: usize) {
+        const { assert!(std::mem::size_of::<usize>() * 2 <= 16) };
+        let prev = *slot;
+        // SAFETY: `head` is a 16-byte-aligned freed block of this class (`size >= 16`); word 1 links batches.
+        unsafe { *((head as *mut usize).add(1)) = prev };
+        *slot = head;
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-#[inline]
-fn depot_push_locked(d: &mut Depot, c: usize, head: usize) {
-    const { assert!(std::mem::size_of::<usize>() * 2 <= 16) };
-    let prev = d.heads[c];
-    // SAFETY: `head` is a 16-byte-aligned freed block of class `c` (`size >= 16`); word 1 links batches in `DEPOT`.
-    unsafe { *((head as *mut usize).add(1)) = prev };
-    d.heads[c] = head;
-    DEPOT_WAITING[c].fetch_add(1, Ordering::Relaxed);
-}
+static DEPOT: [DepotBucket; SMALL_CLASSES] = [const { DepotBucket::new() }; SMALL_CLASSES];
 
 #[cold]
 fn depot_push(c: usize, head: usize) {
-    with_depot(|d| depot_push_locked(d, c, head));
+    let b = &DEPOT[c];
+    b.with_locked(|slot| b.push_locked(slot, head));
 }
 
 #[cold]
 fn depot_pop(c: usize) -> usize {
-    with_depot(|d| {
-        let head = d.heads[c];
+    let b = &DEPOT[c];
+    b.with_locked(|slot| {
+        let head = *slot;
         if head != 0 {
-            // SAFETY: `head` is a batch head pushed by `depot_push_locked`; word 1 stores the next batch head.
+            // SAFETY: `head` is a batch head pushed by `push_locked`; word 1 stores the next batch head.
             let next_batch = unsafe { *((head as *const usize).add(1)) };
-            d.heads[c] = next_batch;
-            DEPOT_WAITING[c].fetch_sub(1, Ordering::Relaxed);
+            *slot = next_batch;
+            b.waiting.fetch_sub(1, Ordering::Relaxed);
         }
         head
     })
@@ -183,33 +197,21 @@ impl Drop for Hook {
     fn drop(&mut self) {
         let _ = LOCAL.try_with(|l| {
             l.state.set(2);
-            let mut free_heads = [0usize; SMALL_CLASSES];
-            let mut spare_heads = [0usize; SMALL_CLASSES];
-            let mut any = false;
             for c in 0..SMALL_CLASSES {
                 let h = l.free[c].replace(0);
                 let s = l.spare[c].replace(0);
                 l.count[c].set(0);
-                if h != 0 {
-                    free_heads[c] = h;
-                    any = true;
-                }
-                if s != 0 {
-                    spare_heads[c] = s;
-                    any = true;
-                }
-            }
-            if any {
-                with_depot(|d| {
-                    for c in 0..SMALL_CLASSES {
-                        if free_heads[c] != 0 {
-                            depot_push_locked(d, c, free_heads[c]);
+                if h != 0 || s != 0 {
+                    let b = &DEPOT[c];
+                    b.with_locked(|slot| {
+                        if h != 0 {
+                            b.push_locked(slot, h);
                         }
-                        if spare_heads[c] != 0 {
-                            depot_push_locked(d, c, spare_heads[c]);
+                        if s != 0 {
+                            b.push_locked(slot, s);
                         }
-                    }
-                });
+                    });
+                }
             }
             let bump = l.bump.replace(0);
             let end = l.end.replace(0);
@@ -244,7 +246,7 @@ fn small_refill(l: &Local, c: usize) -> *mut u8 {
         l.count[c].set(small_batch(c) - 1);
         return spare as *mut u8;
     }
-    if DEPOT_WAITING[c].load(Ordering::Relaxed) != 0 {
+    if DEPOT[c].waiting.load(Ordering::Relaxed) != 0 {
         let head = depot_pop(c);
         if head != 0 {
             // SAFETY: `head` is a valid freed block of class `c` storing the next pointer in word 0.
@@ -258,14 +260,17 @@ fn small_refill(l: &Local, c: usize) -> *mut u8 {
     let sz = small_class_size(c);
     let mut bump = l.bump.get();
     if bump + sz > l.end.get() {
+        let shift = l.chunk_shift.get().clamp(SMALL_CHUNK_MIN_SHIFT, SMALL_CHUNK_MAX_SHIFT);
+        let chunk = 1usize << shift;
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-        // SAFETY: anonymous private read-write `mmap` of 8 MiB.
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), SMALL_CHUNK, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
+        // SAFETY: anonymous private read-write `mmap` of `chunk` bytes (`256 KiB..=8 MiB`).
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), chunk, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         if p == libc::MAP_FAILED {
             return std::ptr::null_mut();
         }
         bump = p as usize;
-        l.end.set(bump + SMALL_CHUNK);
+        l.end.set(bump + chunk);
+        l.chunk_shift.set((shift + 2).min(SMALL_CHUNK_MAX_SHIFT));
     }
     l.bump.set(bump + sz);
     bump as *mut u8
@@ -277,10 +282,11 @@ fn small_flush(l: &Local, c: usize, head: usize) {
     l.count[c].set(0);
     if l.state.get() == 2 {
         let prev = l.spare[c].replace(0);
-        with_depot(|d| {
-            depot_push_locked(d, c, head);
+        let b = &DEPOT[c];
+        b.with_locked(|slot| {
+            b.push_locked(slot, head);
             if prev != 0 {
-                depot_push_locked(d, c, prev);
+                b.push_locked(slot, prev);
             }
         });
         return;

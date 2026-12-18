@@ -200,6 +200,14 @@ impl<'w> Chk<'w> {
                 }
                 let out = if !has_alias && sc.tmp.extras.is_empty() {
                     std::borrow::Cow::Borrowed(base_scope)
+                } else if !has_alias && sc.tmp.extras.len() == 1 {
+                    let ex = sc.tmp.extras[0];
+                    let pos = base_scope.partition_point(|&x| x < ex);
+                    let mut v = Vec::with_capacity(base_scope.len() + 1);
+                    v.extend_from_slice(&base_scope[..pos]);
+                    v.push(ex);
+                    v.extend_from_slice(&base_scope[pos..]);
+                    std::borrow::Cow::Owned(v)
                 } else {
                     let mut v = Vec::with_capacity(base_scope.len() + sc.tmp.extras.len());
                     v.extend_from_slice(base_scope);
@@ -740,5 +748,77 @@ mod tests {
         let chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_method, &b_nested]);
         assert!(chk.bi[0].traits.contains(&1), "direct trait-impl method must inherit trait 1");
         assert!(chk.bi[1].traits.contains(&1), "nested fn inside trait-impl method must inherit trait 1");
+    }
+
+    /// Inert structural AST nodes (`FN`, `STMT_EXPR`) must stay `0` in `TypedBody::ty` (no garbage `tk::INFER`
+    /// allocated, exported, or imported), allowing base-only bodies to skip `Map::body_at` (`body_needs_fix == false`).
+    #[test]
+    fn inert_structural_nodes_leave_zero_ty_and_skip_fix() {
+        let mut tcx = base_tcx();
+        let sig_u32 = fn_sig(&mut tcx, &[], ty::UINT0 + 2);
+        tcx.freeze();
+        let base = crate::merge::Base::of(&tcx);
+
+        let mut w = empty_world(2);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::FN, 0, 0);
+        w.ty_of[1] = sig_u32;
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+        let b = fn_lit_body(1, 7, false);
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
+        chk.run();
+        let (mut typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        // Nodes: 0=FN (inert), 1=E_BLOCK (u32), 2=STMT_EXPR (inert), 3=E_LIT (u32).
+        assert_eq!(typed[0].ty, vec![0, ty::UINT0 + 2, 0, ty::UINT0 + 2]);
+
+        let mut ex = crate::merge::Export::new(&chk.s.tcx, base);
+        ex.body(&mut typed[0]);
+        let d = ex.finish();
+        assert_eq!(d.body_needs_fix, vec![false], "base-only fn must not need Map::body fixup");
+        let mut dst = tcx.clone();
+        let n0 = dst.n_ents();
+        let p0 = dst.pool_len();
+        let _ = crate::merge::Import::new(&mut dst, base, 100).chunk(&d);
+        assert_eq!((dst.n_ents(), dst.pool_len()), (n0, p0), "base-only fn must export zero delta types/lists");
+    }
+
+    #[test]
+    fn single_extra_trait_inserts_sorted_without_sort() {
+        let mut tcx = base_tcx();
+        let sig_u32 = fn_sig(&mut tcx, &[], ty::UINT0 + 2);
+        tcx.freeze();
+
+        // Traits 1, 3, 5, 7, 9; module 0 already has sorted [3, 7] in scope.
+        // Impl 10 implements trait 1 (before all), impl 11 implements trait 5 (middle), impl 12 implements trait 9 (end).
+        let mut w = empty_world(16);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        for tr in [1usize, 3, 5, 7, 9] {
+            w.defs[tr] = def(dk::TRAIT, 0, tr as u32);
+        }
+        w.defs[10] = def(dk::IMPL, 0, 10);
+        w.defs[11] = def(dk::IMPL, 0, 11);
+        w.defs[12] = def(dk::IMPL, 0, 12);
+        w.impl_trait[10] = 1;
+        w.impl_trait[11] = 5;
+        w.impl_trait[12] = 9;
+        w.defs[13] = def(dk::ASSOC_FN, 10, 13);
+        w.defs[14] = def(dk::ASSOC_FN, 11, 14);
+        w.defs[15] = def(dk::ASSOC_FN, 12, 15);
+        for d in [13usize, 14, 15] {
+            w.ty_of[d] = sig_u32;
+        }
+        let mut f = empty_facts(&w);
+        f.scope_traits.insert(0, vec![3, 7]);
+        let lang = Lang::new(&f);
+        let b0 = fn_lit_body(13, 1, false);
+        let b1 = fn_lit_body(14, 2, false);
+        let b2 = fn_lit_body(15, 3, false);
+        let chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b0, &b1, &b2]);
+        assert_eq!(&*chk.bi[0].traits, &[1u32, 3, 7][..]);
+        assert_eq!(&*chk.bi[1].traits, &[3u32, 5, 7][..]);
+        assert_eq!(&*chk.bi[2].traits, &[3u32, 7, 9][..]);
     }
 }

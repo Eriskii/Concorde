@@ -672,3 +672,13 @@ impl<'w> Chk<'w> {
 pub fn is_pat_kind(kd: u16) -> bool {
     (k::PAT_WILD..=k::PAT_CONST).contains(&kd)
 }
+
+/// Whether AST node kind `kd` carries a value/pattern/parameter type (`Chk::ty` / `TypedBody::ty`).
+/// Structural/syntax-only nodes (`FN`, `PARAMS`, `STMT_*`, `ARM`, `PATH_SEG`, `TY_*`, `LIFETIME`, `ATTR`, etc.)
+/// never participate in unification and stay `UNSET` / `0`, avoiding redundant `tk::INFER` interning and export/import.
+#[inline(always)]
+pub(crate) fn needs_node_ty(kd: u16) -> bool {
+    ((k::E_LIT..=k::E_USE).contains(&kd) && kd != k::ARM)
+        || (k::PAT_WILD..=k::PAT_CONST).contains(&kd)
+        || matches!(kd, k::PARAM | k::SELF_PARAM)
+}

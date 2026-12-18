@@ -833,6 +833,24 @@ impl Cx<'_> {
 
     /// Whether `t` is `Freeze` (contains no `UnsafeCell`), lock-free cached for frozen base types on `Shared`.
     pub fn freeze(&mut self, t: u32) -> bool {
+        if matches!(
+            self.tkind(t),
+            tk::BOOL
+                | tk::CHAR
+                | tk::INT
+                | tk::UINT
+                | tk::FLOAT
+                | tk::STR
+                | tk::REF
+                | tk::REF_MUT
+                | tk::PTR_CONST
+                | tk::PTR_MUT
+                | tk::FN_DEF
+                | tk::FN_PTR
+                | tk::NEVER
+        ) {
+            return true;
+        }
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, 1 << 4, 1 << 5) {
             return r;
@@ -897,6 +915,21 @@ impl Cx<'_> {
 
     /// Whether `t` is `Copy`, lock-free cached across all shards for frozen base types on `Shared`.
     pub fn is_copy(&mut self, t: u32) -> bool {
+        match self.tkind(t) {
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::REF
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::NEVER => return true,
+            tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN => return false,
+            _ => {}
+        }
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, 1 << 2, 1 << 3) {
             return r;
@@ -907,8 +940,25 @@ impl Cx<'_> {
         r
     }
 
-    /// Does dropping a value of `t` run any code? Checks the lock-free `Shared` base-type bitset first.
+    /// Does dropping a value of `t` run any code? Checks primitive fast-path and lock-free `Shared` base-type bitset first.
     pub fn needs_drop(&mut self, t: u32) -> bool {
+        match self.tkind(t) {
+            tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::STR
+            | tk::REF
+            | tk::REF_MUT
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::NEVER => return false,
+            tk::DYN => return true,
+            _ => {}
+        }
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, 1 << 0, 1 << 1) {
             return r;

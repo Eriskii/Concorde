@@ -120,7 +120,18 @@ impl CpuLexer {
     /// Lexes and, if a limit overflowed, reruns with larger ones (like `Lexer::lex_blocking`). Fails only if
     /// growing the limits does not help.
     pub fn lex_blocking(&self, src: &[u8], file_start: &[u32]) -> Result<CpuLexOutput, String> {
-        let mut limits = LexLimits::for_source(file_start.last().copied().unwrap_or(0) as usize);
+        let limits = LexLimits::for_source(file_start.last().copied().unwrap_or(0) as usize);
+        self.lex_blocking_with(src, file_start, limits)
+    }
+
+    /// Like [`CpuLexer::lex_blocking`], starting from caller-provided `limits` (e.g. denser token capacity for
+    /// generated derive code so the first pass does not overflow and re-lex).
+    pub fn lex_blocking_with(
+        &self,
+        src: &[u8],
+        file_start: &[u32],
+        mut limits: LexLimits,
+    ) -> Result<CpuLexOutput, String> {
         loop {
             let out = self.lex_with(src, file_start, limits)?;
             match out.check() {

@@ -226,11 +226,11 @@ impl Hosts {
         let first = Host::spawn(exe)?;
         let (exe, env, size) = (exe.to_path_buf(), env.to_vec(), size());
         let mut h = Hosts { hosts: vec![first], ready: vec![false], arriving: None, planned: 1, exe, env, crates, size };
-        h.handshake(0)?;
         let warm = initial_hosts(size);
         if warm > 1 {
             h.grow(warm);
         }
+        h.handshake(0)?;
         Ok(h)
     }
 

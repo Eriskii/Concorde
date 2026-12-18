@@ -153,9 +153,9 @@ struct Shared {
     /// The macros as the host's build listed them (`(crate, kind, name)`), which the running host must list too.
     listed: std::sync::OnceLock<Vec<(u32, u8, String)>>,
     /// An invocation may wait for the host to come up (it is built on another thread). In a shared world
-    /// (`share.rs`) the host is built on the thread that runs the front, after the front hands its world over: an
-    /// invocation before that is an error, not a wait that would never end.
-    may_wait: bool,
+    /// (`share.rs`) this starts `false` until `start_thread` spawns after the host executable is written, so an
+    /// invocation before the handoff fails immediately instead of hanging forever.
+    may_wait: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -166,14 +166,18 @@ impl Shared {
             host_ms: Mutex::new(0.0),
             waited_us: Default::default(),
             listed: Default::default(),
-            may_wait,
+            may_wait: std::sync::atomic::AtomicBool::new(may_wait),
         }
+    }
+
+    fn enable_wait(&self) {
+        self.may_wait.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Waits until the host is running or its build failed.
     fn wait(&self) -> MutexGuard<'_, State> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.may_wait {
+        if !self.may_wait.load(std::sync::atomic::Ordering::Acquire) {
             return st;
         }
         self.ready.wait_while(st, |s| matches!(s, State::Building)).unwrap_or_else(|e| e.into_inner())

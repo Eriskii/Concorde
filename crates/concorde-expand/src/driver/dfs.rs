@@ -178,7 +178,8 @@ impl Expander {
                     unsafe { root_ptr.write(j, (id, s)) };
                 }
             };
-            if n >= DFS_PAR_MIN && threads > 1 {
+            let total_args: usize = jobs.iter().map(|j| j.call.args.1 - j.call.args.0).sum();
+            if (n >= DFS_PAR_MIN || (n >= 4 && total_args >= 4096)) && threads > 1 {
                 this.pool.run_claimed(&work);
             } else {
                 work(0);

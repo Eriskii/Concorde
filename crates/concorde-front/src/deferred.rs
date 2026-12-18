@@ -36,7 +36,12 @@ impl Deferred {
     /// Writes the tokens of the short/medium deferred bodies in `d` (`StagePart::deferred_with`: leaf and plan, in
     /// staged order) and commits their parse; `None` if they are too few for the GPU. Longer outlier bodies stay out
     /// of this batch and are routed to the CPU twin in `Early::parse_staged`.
-    pub fn start(ex: &Expander, gpu: Gpu, d: &[(u32, &PlanOut)]) -> Result<Option<Deferred>, String> {
+    pub fn start(
+        ex: &Expander,
+        gpu: Gpu,
+        d: &[(u32, &PlanOut)],
+        after: Option<&concorde_gpu::GpuBuffer<u32>>,
+    ) -> Result<Option<Deferred>, String> {
         let kept: Vec<(u32, &PlanOut)> = d.iter().copied().filter(|x| x.1.n_tok <= DEFERRED_GPU_MAX_TOKS).collect();
         let n: usize = kept.iter().map(|x| x.1.n_tok as usize).sum();
         if n < GPU_MIN_TOKENS {
@@ -91,7 +96,10 @@ impl Deferred {
         let leaves: Vec<u32> = d.iter().map(|x| x.0).collect();
         let entries = vec![ENTRY_BLOCK; leaves.len()];
         let starts = &at[..leaves.len()];
-        let pending = gpu.1.begin_frags_in(gpu.0, toks, n, starts, &entries, None)?.ok_or("no deferred-body parse")?;
+        let pending = gpu
+            .1
+            .begin_frags_after(gpu.0, toks, n, starts, &entries, None, after)?
+            .ok_or("no deferred-body parse")?;
         Ok(Some(Deferred { leaves, at, kind, flags, aux, pending }))
     }
 

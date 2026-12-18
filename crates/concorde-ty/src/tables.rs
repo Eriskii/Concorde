@@ -140,6 +140,9 @@ pub struct Lowered {
     pub abits: GpuBuffer<u32>,
     pub lang_tok: GpuBuffer<u32>,
     pub out: GpuBuffer<u32>,
+    /// Active (still-UNSET) W node indices and count across lowering rounds (compacted after each round).
+    pub(crate) active: GpuBuffer<u32>,
+    pub(crate) cact: GpuBuffer<u32>,
     pub stats: LowerStats,
 }
 
@@ -191,6 +194,8 @@ impl Lowered {
             abits: al.buf(n.max(1))?,
             lang_tok: al.buf(n.max(1))?,
             out: al.buf(lim.nwt().max(1))?,
+            active: al.buf(lim.nwt().max(1))?,
+            cact: al.buf(1)?,
             stats: LowerStats::default(),
         })
     }

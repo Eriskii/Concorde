@@ -12,7 +12,7 @@ use super::class;
 use super::locals::status_of;
 use super::look::Tab;
 use super::paths::def_of_node0;
-use super::scope::{NameCache, block_has_scope_items, def_site_retry, module_scope, node_words, resolve_words};
+use super::scope::{NameCache, block_scope_mask, def_site_retry, module_scope, node_words, resolve_words};
 use crate::consts::{NONE, bst, fuel, ovf};
 use concorde_syntax::ast as k;
 
@@ -76,7 +76,7 @@ pub fn head_paths(
     }
     let (mm, cr, ed) = def_scope(t, crates, d);
     // Items and `use`s of the blocks around the owner, as in `body_paths`.
-    let mut blocks = [0u32; BODY_BLOCKS];
+    let mut blocks = [(0u32, 0u32); BODY_BLOCKS];
     let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
@@ -95,7 +95,7 @@ pub fn head_paths(
             i = i.wrapping_add(a.size(i));
             continue;
         }
-        while nb > 0 && i >= blocks[nb - 1].wrapping_add(a.size(blocks[nb - 1])) {
+        while nb > 0 && i >= blocks[nb - 1].0.wrapping_add(a.size(blocks[nb - 1].0)) {
             nb -= 1;
         }
         if starts_nested_item(x) {
@@ -105,9 +105,10 @@ pub fn head_paths(
         let nested = i < nested_until;
         let dd = if nested && nested_def != NONE { nested_def } else { d };
         if x == kk(k::E_BLOCK) {
-            if block_has_scope_items(a, i, &mut o, m) {
+            let bm = block_scope_mask(a, i, &mut o, m);
+            if bm != 0 {
                 if nb < BODY_BLOCKS {
-                    blocks[nb] = i;
+                    blocks[nb] = (i, bm);
                     nb += 1;
                 } else {
                     st |= bst::BLOCKS;

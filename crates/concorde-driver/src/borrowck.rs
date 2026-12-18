@@ -117,7 +117,18 @@ pub(crate) fn start(
     let _s = trace::span("borrowck: start (zero-copy Tcx snapshot)");
     let snap = tyq::Snapshot::from_tcx(tcx);
     let snap_ms = crate::pipeline::ms(t0);
-    let which: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect();
+    let which: Vec<bool> = if cfg.build_script {
+        ordered
+            .iter()
+            .zip(verdicts)
+            .map(|(tb, v)| {
+                matches!(v, Verdict::Clean) && facts.krate.get(tb.def as usize).is_some_and(|k| own.contains(k))
+            })
+            .collect()
+    } else {
+        verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect()
+    };
+    let n_active = if cfg.build_script { which.iter().filter(|&&b| b).count() } else { ordered.len() };
     let ast = &dump.c.parsed.ast;
     // SAFETY: `Running` joins the thread (in `finish` or `Drop`) before the caller moves or frees `facts`, `sw`, or
     // `dump`'s arena (`back.rs` declares `bck` after `world`, `dump`, and `p`, and calls `finish` before `drop(dump)`).
@@ -133,7 +144,15 @@ pub(crate) fn start(
     let threads = std::env::var("CONCORDE_BORROWCK_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| if cfg.check_only { sched.threads.clamp(1, 8) } else { sched.borrowck_threads() })
+        .unwrap_or_else(|| {
+            if cfg.build_script && n_active <= 64 {
+                1
+            } else if cfg.check_only {
+                sched.threads.clamp(1, 8)
+            } else {
+                sched.borrowck_threads()
+            }
+        })
         .clamp(1, sched.threads.max(1));
     let has_gpu = sched.caps.has_gpu();
     let timings = cfg.timings;

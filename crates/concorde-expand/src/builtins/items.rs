@@ -4,51 +4,66 @@ use super::emit::*;
 use super::*;
 use crate::cfg::CfgCx;
 
+/// Evaluates `cfg_select!(pred => { .. }, ...)` against the calling crate's `CfgSet` and returns the winning arm's
+/// token range (read-only: safe to run in parallel during `plan_builtin`).
+pub(crate) fn eval_cfg_select(ex: &Expander, call: &Call) -> Result<Option<std::ops::Range<usize>>, String> {
+    let (lo, hi) = call.args;
+    let t = &ex.toks;
+    let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
+    let mut i = lo;
+    while i < hi {
+        // predicate `=>` { tokens }
+        let mut j = i;
+        while j < hi
+            && !(t.kind[j] == kind::PUNCT
+                && t.aux[j] == b'=' as u32
+                && j + 1 < hi
+                && t.aux[j + 1] == b'>' as u32)
+        {
+            j = if kind::is_open(t.kind[j]) { group_end(&t.view(), j, hi) + 1 } else { j + 1 };
+        }
+        if j + 2 >= hi {
+            return Err("cfg_select!: expected `=> ..`".into());
+        }
+        // The arm is `{ tokens }` or, in expression position, an expression up to a depth-0 `,`.
+        let (body, next) = if t.kind[j + 2] == kind::OPEN_BRACE {
+            // A `,` may follow the braces (`a => { .. }, _ => { .. }`).
+            let close = group_end(&t.view(), j + 2, hi);
+            let comma = close + 1 < hi && t.kind[close + 1] == kind::PUNCT && t.aux[close + 1] == b',' as u32;
+            (j + 3..close, close + 1 + comma as usize)
+        } else {
+            let mut e = j + 2;
+            while e < hi && !(t.kind[e] == kind::PUNCT && t.aux[e] == b',' as u32) {
+                e = if kind::is_open(t.kind[e]) { group_end(&t.view(), e, hi) + 1 } else { e + 1 };
+            }
+            (j + 2..e, e + 1)
+        };
+        let wildcard = j == i + 1 && t.kind[i] == kind::IDENT && t.aux[i] == concorde_lex::sym::UNDERSCORE;
+        let cx = CfgCx { t, src: &ex.src, syms: &ex.syms };
+        let holds = wildcard || cx.eval(&ex.crates[cr].cfg, i, j).map_err(|e| e.0)?;
+        if holds {
+            return Ok(Some(body));
+        }
+        i = next;
+    }
+    Ok(None)
+}
+
+/// Plans `cfg_select!` into `p` (allocating 0 hygiene contexts, matching `builtin_ctxs(BI_CFG_SELECT) == 0`).
+pub(crate) fn plan_cfg_select(ex: &Expander, p: &mut BuiltinPlan, call: &Call) -> Result<(), String> {
+    if let Some(body) = eval_cfg_select(ex, call)? {
+        p.copy_range(body.start, body.end);
+    }
+    Ok(())
+}
+
 pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let _ = m;
     let (lo, hi) = call.args;
     match id {
         BI_CFG_SELECT => {
-            let t = &ex.toks;
-            let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
-            let mut i = lo;
-            while i < hi {
-                // predicate `=>` { tokens }
-                let mut j = i;
-                while j < hi
-                    && !(t.kind[j] == kind::PUNCT
-                        && t.aux[j] == b'=' as u32
-                        && j + 1 < hi
-                        && t.aux[j + 1] == b'>' as u32)
-                {
-                    j = if kind::is_open(t.kind[j]) { group_end(&t.view(), j, hi) + 1 } else { j + 1 };
-                }
-                if j + 2 >= hi {
-                    return Err("cfg_select!: expected `=> ..`".into());
-                }
-                // The arm is `{ tokens }` or, in expression position, an expression up to a depth-0 `,`.
-                let (body, next) = if t.kind[j + 2] == kind::OPEN_BRACE {
-                    // A `,` may follow the braces (`a => { .. }, _ => { .. }`).
-                    let close = group_end(&t.view(), j + 2, hi);
-                    let comma = close + 1 < hi && t.kind[close + 1] == kind::PUNCT && t.aux[close + 1] == b',' as u32;
-                    (j + 3..close, close + 1 + comma as usize)
-                } else {
-                    let mut e = j + 2;
-                    while e < hi && !(t.kind[e] == kind::PUNCT && t.aux[e] == b',' as u32) {
-                        e = if kind::is_open(t.kind[e]) { group_end(&t.view(), e, hi) + 1 } else { e + 1 };
-                    }
-                    (j + 2..e, e + 1)
-                };
-                let wildcard = j == i + 1 && t.kind[i] == kind::IDENT && t.aux[i] == concorde_lex::sym::UNDERSCORE;
-                let cx = CfgCx { t, src: &ex.src, syms: &ex.syms };
-                let holds = wildcard || cx.eval(&ex.crates[cr].cfg, i, j).map_err(|e| e.0)?;
-                if holds {
-                    for k in body {
-                        ex.toks.copy_from(k, ex.toks.ctx[k]);
-                    }
-                    return Ok(());
-                }
-                i = next;
+            if let Some(body) = eval_cfg_select(ex, call)? {
+                ex.toks.copy_range(body.start, body.end);
             }
             Ok(())
         }

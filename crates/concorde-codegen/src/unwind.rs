@@ -333,7 +333,7 @@ fn plan_raw(
                 }
             }
         };
-        if parallel && n_chunks > 1 {
+        if parallel && n_chunks >= 8 {
             par_chunks(shared_pool(), n_chunks, 1, &run_lsda);
         } else {
             run_lsda(0, n_chunks);

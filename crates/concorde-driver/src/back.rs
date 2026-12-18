@@ -96,12 +96,26 @@ pub(crate) fn back(
     let env_phase = EnvPhase::start(cfg.threads);
     let specs = &world.corpus.specs;
     let host_typed = from_host.as_ref().map(|h| &*h.typed);
+    let host_defs_cell: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
         let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
-        let mut defs = body_defs(f, sw, &linked);
-        if let Some(h) = host_typed {
-            defs.retain(|d| !h.contains_key(d));
-        }
+        let all = body_defs(f, sw, &linked);
+        let defs = match host_typed {
+            Some(h) => {
+                let mut defs = Vec::with_capacity(all.len() / 8 + 64);
+                let mut hdefs = Vec::with_capacity(all.len());
+                for d in all {
+                    if h.contains_key(&d) {
+                        hdefs.push(d);
+                    } else {
+                        defs.push(d);
+                    }
+                }
+                let _ = host_defs_cell.set(hdefs);
+                defs
+            }
+            None => all,
+        };
         (linked, defs)
     };
     let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side);
@@ -128,14 +142,19 @@ pub(crate) fn back(
     }
 
     let (sw, tcx, (linked, defs)) = env_phase.early().get().expect("the tables put the solver world");
-    let host_defs: Vec<u32> = match &from_host {
-        Some(h) => body_defs(&tables.facts, sw, linked).into_iter().filter(|d| h.typed.contains_key(d)).collect(),
-        None => vec![],
-    };
+    let host_defs: Vec<u32> = host_defs_cell.into_inner().unwrap_or_default();
     let (defs, host_defs) = (defs.as_slice(), host_defs.as_slice());
     let host_n_real = from_host.as_ref().map_or(0, |h| h.n_real);
     let from_host_def = |d: u32| d < host_n_real;
     sc.crates = world.corpus.specs.iter().zip(linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
+    let want_score =
+        cfg.timings || (cfg.keep_going && !cfg.pm_host) || std::env::var_os("CONCORDE_FAIL_LIST").is_some();
+    let main_only_lower = cfg.build_script
+        && !cfg.keep_going
+        && cfg.test.is_none()
+        && cfg.output_kind == OutputKind::Bin
+        && !keep
+        && !cfg.pm_host;
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
@@ -220,6 +239,9 @@ pub(crate) fn back(
                 &from_host_def,
                 host.is_some_and(|h| h.lowering),
                 check_only,
+                main_only_lower,
+                want_score,
+                cfg.target.is_macho().then_some(lib_krates.as_ref()),
             )
         });
         (batch, checked)
@@ -239,20 +261,32 @@ pub(crate) fn back(
         body_kind,
         roots,
         ex_copy,
+        link_frameworks,
         prepared,
         prep_ms,
         check_ms,
     } = checked.unwrap();
     p.tcx = new_tcx;
-    // Free prep-only buffers (`PreFlat`, GPU body parser, body leaf-record map, `BodyRes`) right after `co_check` so
-    // they do not overlap with `ModuleBuf` + lowering shards on large multi-hundred-crate builds (e.g. 380-crate Bevy).
+    let mut deferred_drops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+    let defer_prep_drops = !keep && !cfg.pm_host && shared.ordered.len() <= 120_000;
+    // Free prep-only buffers immediately on massive multi-hundred-crate builds (e.g. 380-crate Bevy) to cap peak RSS,
+    // or defer them into `Teardown` on normal one-shot builds to keep them off the post-check critical path.
     if let Some(pre) = src.pre.take() {
-        let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
-        sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
+        if want_score {
+            let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
+            sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
+        }
+        if defer_prep_drops {
+            deferred_drops.push(Box::new(pre));
+        }
     }
-    drop(src.gpu.take());
-    src.leaf_rec = Default::default();
-    drop(world.bodies.take());
+    if defer_prep_drops {
+        deferred_drops.push(Box::new(std::mem::take(&mut src.leaf_rec)));
+    } else {
+        drop(src.gpu.take());
+        src.leaf_rec = Default::default();
+        drop(world.bodies.take());
+    }
     sc.stage("bodies: parse+expand, flatten, resolve", prep_ms);
     sc.stage_sub("param envs of all defs, overlapped with preparation and the check [cpu, threads]", env_ms);
     for (k, v) in &batch.ms {
@@ -263,14 +297,20 @@ pub(crate) fn back(
     }
     sc.take_batch(&batch);
     sc.prepared = prepared;
-    sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
-    drop(body_kind);
-    for &(_, why) in &batch.fails {
-        let stage = if why.starts_with("parse") { 0 } else { 1 };
-        sc.fail(stage, why.to_string());
+    if want_score {
+        sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
+        for &(_, why) in &batch.fails {
+            let stage = if why.starts_with("parse") { 0 } else { 1 };
+            sc.fail(stage, why.to_string());
+        }
+        sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
+    }
+    if defer_prep_drops {
+        deferred_drops.push(Box::new(body_kind));
+    } else {
+        drop(body_kind);
     }
     sc.roots = roots.len();
-    sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
 
     if let Some(et) = env_tab {
         let _sp = trace::span("back: install the param envs");
@@ -287,7 +327,9 @@ pub(crate) fn back(
         tr.chunks, tr.setup_ms, tr.new_types, tr.panics, tr.stats.rounds_total
     ));
     sc.checked = shared.ordered.len();
-    tr.verdicts.iter().for_each(|v| sc.verdict(v));
+    if want_score {
+        tr.verdicts.iter().for_each(|v| sc.verdict(v));
+    }
     if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
         let v: Vec<String> = (shared.ordered.iter().zip(&tr.verdicts))
             .filter(|(_, v)| !matches!(v, Verdict::Clean))
@@ -295,18 +337,26 @@ pub(crate) fn back(
             .collect();
         crate::score::fail_list(&v, true);
     }
+    // Sparse map: only non-clean verdicts (missing defs default to `Verdict::Clean` in `pm/share.rs`).
     let verdicts: concorde_ty::solve_cpu::tcx::FxMap<u32, Verdict> = match keep {
-        true => shared.ordered.iter().zip(&tr.verdicts).map(|(tb, v)| (tb.def, v.clone())).collect(),
+        true => shared
+            .ordered
+            .iter()
+            .zip(&tr.verdicts)
+            .filter(|(_, v)| !matches!(v, Verdict::Clean))
+            .map(|(tb, v)| (tb.def, v.clone()))
+            .collect(),
         false => Default::default(),
     };
     let Shared { ordered, by_def, mut closures } = shared;
-    let taken = match from_host {
+    let mut taken = match from_host {
         Some(h) => {
             let n_real = dump.defs.len() as u32;
-            crate::pm::share::take_into(h, &mut p.tcx, &p.sworld, n_real, host_defs, &mut closures, sc)?
+            crate::pm::share::take_into(h, &mut p.tcx, &p.sworld, n_real, host_defs, &mut closures, sc, want_score)?
         }
         None => Default::default(),
     };
+    deferred_drops.append(&mut taken.drop_keep);
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
@@ -334,13 +384,21 @@ pub(crate) fn back(
             sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
         }
     }
-    drop(batch);
+    if defer_prep_drops {
+        deferred_drops.push(Box::new(batch));
+    } else {
+        drop(batch);
+    }
     let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
         crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
     } else {
         (None, ordered)
     };
-    drop(tr);
+    if defer_prep_drops {
+        deferred_drops.push(Box::new(tr));
+    } else {
+        drop(tr);
+    }
 
     // Fast `cargo check` / `concorde check` (`--emit=metadata` without `link`): full `front + tables + bodies +
     // typeck + NLL borrowck` already ran; stop cleanly before `session`, `lower`, `codegen`, and `codesign`.
@@ -356,8 +414,8 @@ pub(crate) fn back(
         }
         drop(dump);
         drop(world.ex.pm.take());
-        let (_gpu, rest) = world.into_parts();
-        std::mem::forget((rest, p, keep_alive, src, adts, ahead, by_def, closures));
+        let (gpu, rest) = world.into_parts();
+        std::mem::forget((gpu, rest, p, keep_alive, src, adts, ahead, by_def, closures, deferred_drops));
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
 
@@ -365,6 +423,7 @@ pub(crate) fn back(
     let span_sess = trace::span("back: the session");
     let mut sess = Session::new(&p.facts, &p.sworld);
     sess.fill_shared(by_def, closures);
+    let keep_lazy = taken.lazy.clone();
     sess.lazy = taken.lazy;
     sess.put_sig_consts(taken.sig_consts);
     sig?;
@@ -433,11 +492,6 @@ pub(crate) fn back(
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
-        let link_frameworks = if cfg.target.is_macho() {
-            crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs)
-        } else {
-            vec![]
-        };
         let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing, link_frameworks };
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
@@ -533,11 +587,6 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    let link_frameworks = if cfg.target.is_macho() {
-        crate::native::link_frameworks(&dump.c.parsed.ast, &world.ex, &p.facts, &p.sworld, &lw.libs)
-    } else {
-        vec![]
-    };
     if bck.as_ref().is_some_and(|b| !b.is_finished()) {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
@@ -555,7 +604,12 @@ pub(crate) fn back(
             keep_alive = bck_bodies;
         }
         drop(dump);
-        let teardown = Teardown { bodies: keep_alive, fn_by_tok: std::mem::take(&mut src.fn_by_tok) };
+        let teardown = Teardown {
+            bodies: keep_alive,
+            fn_by_tok: std::mem::take(&mut src.fn_by_tok),
+            lazy: keep_lazy,
+            extra: deferred_drops,
+        };
         crate::generate::finish_teardown(cfg.threads, keep || cfg.pm_host, world, p.facts, p.sworld, lowered, teardown);
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
@@ -565,7 +619,12 @@ pub(crate) fn back(
     }
     drop(dump);
     let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
-    let teardown = Teardown { bodies: keep_alive, fn_by_tok: std::mem::take(&mut src.fn_by_tok) };
+    let teardown = Teardown {
+        bodies: keep_alive,
+        fn_by_tok: std::mem::take(&mut src.fn_by_tok),
+        lazy: keep_lazy,
+        extra: deferred_drops,
+    };
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, keep, typed })
 }

@@ -11,7 +11,33 @@ use super::flatten::{flatten_const, flatten_fn};
 use super::par_map_threads;
 use crate::ast::{Body, NONE, k};
 use concorde_expand::driver::Expander;
-use std::sync::Mutex;
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One-shot lock-free slot holding a pre-flattened body (`Some(None)`: flattening failed).
+struct Slot {
+    taken: AtomicBool,
+    val: UnsafeCell<Option<Option<Body>>>,
+}
+
+// SAFETY: `taken.swap(true, Acquire)` guarantees at most one thread ever mutates `val`, and `PreFlat` is populated
+// before being shared across threads.
+unsafe impl Sync for Slot {}
+
+impl Slot {
+    fn new(b: Option<Body>) -> Slot {
+        Slot { taken: AtomicBool::new(false), val: UnsafeCell::new(Some(b)) }
+    }
+
+    #[inline]
+    fn take(&self) -> Option<Option<Body>> {
+        if self.taken.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: we are the unique thread whose `swap` returned `false`.
+        unsafe { (*self.val.get()).take() }
+    }
+}
 
 /// The bodies flattened ahead.
 #[derive(Default)]
@@ -19,7 +45,7 @@ pub struct PreFlat {
     /// (owner node, leaf) -> slot (an Fx map: `prepare_flat` looks up every body, 54k on the std graph).
     index: concorde_cpu::FxMap<(u32, u32), u32>,
     /// A slot's flattened body (`Some(None)`: flattening failed), taken once.
-    slots: Vec<Mutex<Option<Option<Body>>>>,
+    slots: Vec<Slot>,
     /// Wall ms of `build`.
     pub ms: f64,
     pub check: bool,
@@ -68,21 +94,38 @@ impl PreFlat {
         for (i, &p) in pairs.iter().enumerate() {
             index.insert(p, i as u32);
         }
-        let slots = flat.into_iter().map(|b| Mutex::new(Some(b))).collect();
+        let slots = flat.into_iter().map(Slot::new).collect();
         let check = std::env::var_os("CONCORDE_EARLY_FLATTEN").is_some_and(|v| v == "check");
         PreFlat { index, slots, ms: t.elapsed().as_secs_f64() * 1e3, check, ..Default::default() }
     }
 
     /// The body of `leaf` under `owner`, flattened ahead (`None` if it was not, or was taken already), for `def`.
     pub fn take(&self, owner: u32, leaf: u32, def: u32) -> Option<Option<Body>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let got = self.index.get(&(owner, leaf)).and_then(|&i| self.slots[i as usize].lock().unwrap().take());
-        (if got.is_some() { &self.taken } else { &self.missed }).fetch_add(1, Relaxed);
-        let mut b = got?;
+        let got = self.take_uncounted(owner, leaf, def);
+        (if got.is_some() { &self.taken } else { &self.missed }).fetch_add(1, Ordering::Relaxed);
+        got
+    }
+
+    /// Like [`PreFlat::take`], without updating the shared atomic counters (for parallel callers that batch counter
+    /// updates per block via [`PreFlat::record_counts`]).
+    #[inline]
+    pub(super) fn take_uncounted(&self, owner: u32, leaf: u32, def: u32) -> Option<Option<Body>> {
+        let mut b = self.index.get(&(owner, leaf)).and_then(|&i| self.slots[i as usize].take())?;
         if let Some(b) = b.as_mut() {
             b.def = def;
         }
         Some(b)
+    }
+
+    /// Adds batched per-block `taken` / `missed` counts to the shared counters once per block.
+    #[inline]
+    pub(super) fn record_counts(&self, taken: usize, missed: usize) {
+        if taken > 0 {
+            self.taken.fetch_add(taken, Ordering::Relaxed);
+        }
+        if missed > 0 {
+            self.missed.fetch_add(missed, Ordering::Relaxed);
+        }
     }
 
     /// How many bodies were flattened ahead.
@@ -128,4 +171,59 @@ pub fn same(x: &Body, y: &Body) -> bool {
         && x.n_unexpanded == y.n_unexpanded
         && x.lits == y.lits
         && x.wk == y.wk
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PreFlat, Slot};
+    use crate::ast::Body;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn lock_free_slot_take_is_one_shot_under_contention() {
+        let n = 256usize;
+        let mut index = concorde_cpu::FxMap::default();
+        let mut slots = Vec::with_capacity(n);
+        for i in 0..n as u32 {
+            index.insert((i, i + 1000), i);
+            let b = Body { sig_len: i, ..Default::default() };
+            slots.push(Slot::new(if i % 5 == 0 { None } else { Some(b) }));
+        }
+        let pf = PreFlat { index, slots, ..Default::default() };
+
+        // 4 threads race to claim every slot; each slot must be won strictly once with `def` stamped.
+        let wins: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| {
+                    let (mut t, mut m) = (0usize, 0usize);
+                    for i in 0..n as u32 {
+                        match pf.take_uncounted(i, i + 1000, i + 5000) {
+                            Some(got) => {
+                                t += 1;
+                                wins[i as usize].fetch_add(1, Ordering::Relaxed);
+                                if i % 5 == 0 {
+                                    assert!(got.is_none());
+                                } else {
+                                    let b = got.expect("body present");
+                                    assert_eq!(b.def, i + 5000);
+                                    assert_eq!(b.sig_len, i);
+                                }
+                            }
+                            None => m += 1,
+                        }
+                    }
+                    pf.record_counts(t, m);
+                });
+            }
+        });
+
+        for (i, w) in wins.iter().enumerate() {
+            assert_eq!(w.load(Ordering::Relaxed), 1, "slot {i} must be taken strictly once");
+        }
+        assert_eq!(pf.taken.load(Ordering::Relaxed), n);
+        assert_eq!(pf.missed.load(Ordering::Relaxed), n * 3);
+        assert!(pf.take(0, 1000, 99).is_none());
+        assert_eq!(pf.missed.load(Ordering::Relaxed), n * 3 + 1);
+    }
 }

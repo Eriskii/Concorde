@@ -203,13 +203,25 @@ type PerDef = (Vec<DefInfo>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
 /// are idle; on one thread these two took 3-5 ms, much of it the page faults of their fresh vectors).
 const PIECES: usize = 6;
 
+/// Extra capacity on per-def and predicate tables so `prep::synth`'s opaque/async stand-in defs never trigger a 2x
+/// reallocation of ~16 MB of `World` vectors on the serial tail.
+const SYNTH_SLACK: usize = 4096;
+
+fn vec_with_slack<T: Clone>(len: usize, val: T, slack: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(len + slack);
+    v.resize(len, val);
+    v
+}
+
 /// Per-def facts: generics counts, the declared type's node output, trait / assoc flags. A def's slot is its id, which
 /// is its index (else the defs are done on one thread).
 fn per_def(i: &In) -> PerDef {
     let n_defs = i.defs.len();
-    let mut defs = vec![DefInfo { kind: 0, parent: 0, name: 0, node: 0 }; n_defs];
-    let (mut gen_total, mut gen_own) = (vec![0u32; n_defs], vec![0u32; n_defs]);
-    let (mut ty_of, mut dflags) = (vec![0u32; n_defs], vec![0u32; n_defs]);
+    let mut defs = vec_with_slack(n_defs, DefInfo { kind: 0, parent: 0, name: 0, node: 0 }, SYNTH_SLACK);
+    let (mut gen_total, mut gen_own) =
+        (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
+    let (mut ty_of, mut dflags) =
+        (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
     let in_order = i.defs.iter().enumerate().all(|(k, d)| d.id as usize == k);
     let pieces = if in_order { PIECES } else { 1 };
     let per = n_defs.div_ceil(pieces).max(1);
@@ -319,14 +331,14 @@ type LangPart = (Vec<u8>, super::world::LangDefs, Vec<u32>, Vec<u32>, Vec<Pred>)
 fn lang_and_preds(i: &In) -> LangPart {
     let n_defs = i.defs.len();
     let dof = i.dof;
-    let mut lang = vec![0u8; n_defs];
+    let mut lang = vec_with_slack(n_defs, 0u8, SYNTH_SLACK);
     let mut lang_def = super::world::LangDefs([NONE; LANG.len()]);
     // The nodes with a `#[lang]` item are found in pieces on threads, the rows' owners on this one meanwhile; the hits
     // are applied in node order (a later node wins, as in one pass).
     let n_nodes = i.n_nodes.min(i.lang_tok.len());
     let per = n_nodes.div_ceil(PIECES).max(1);
     let p0 = i.prow0;
-    let (hits, order) = std::thread::scope(|sc| {
+    let (hits, (pred_first, pred_count, preds)) = std::thread::scope(|sc| {
         let found: Vec<_> = (0..PIECES)
             .map(|p| {
                 sc.spawn(move || {
@@ -346,25 +358,41 @@ fn lang_and_preds(i: &In) -> LangPart {
                 })
             })
             .collect();
-        let mut order: Vec<(u32, u32)> = (0..i.n_rows)
-            .filter_map(|r| (dof[p0[r][0] as usize] != NONE).then_some((dof[p0[r][0] as usize], r as u32)))
-            .collect();
-        order.sort_unstable();
-        (found.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>(), order)
+        // O(N) counting sort by owner def, preserving ascending row order within each def.
+        let mut pred_count = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
+        let mut total = 0usize;
+        for r in &p0[..i.n_rows] {
+            let def = dof[r[0] as usize];
+            if def != NONE {
+                pred_count[def as usize] += 1;
+                total += 1;
+            }
+        }
+        let mut pred_first = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
+        let mut off = 0u32;
+        for d in 0..n_defs {
+            let c = pred_count[d];
+            if c != 0 {
+                pred_first[d] = off;
+                off += c;
+            }
+        }
+        let mut cursor = pred_first[..n_defs].to_vec();
+        let mut preds = vec_with_slack(total, Pred { kind: 0, tags: 0, neg: false, a: 0, b: 0 }, SYNTH_SLACK * 4);
+        for r in &p0[..i.n_rows] {
+            let def = dof[r[0] as usize];
+            if def != NONE {
+                let dst = cursor[def as usize] as usize;
+                cursor[def as usize] = (dst + 1) as u32;
+                preds[dst] =
+                    Pred { kind: r[1] & 0xFF, tags: (r[1] >> 8) & 0xFF, neg: (r[1] >> 16) & 1 != 0, a: r[2], b: r[3] };
+            }
+        }
+        (found.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>(), (pred_first, pred_count, preds))
     });
     for (def, k) in hits {
         lang[def as usize] = k as u8 + 1;
         lang_def[k] = def;
-    }
-    let (mut pred_first, mut pred_count) = (vec![0u32; n_defs], vec![0u32; n_defs]);
-    let mut preds = Vec::with_capacity(order.len());
-    for (j, &(def, row)) in order.iter().enumerate() {
-        let r = p0[row as usize];
-        if j == 0 || order[j - 1].0 != def {
-            pred_first[def as usize] = preds.len() as u32;
-        }
-        pred_count[def as usize] += 1;
-        preds.push(Pred { kind: r[1] & 0xFF, tags: (r[1] >> 8) & 0xFF, neg: (r[1] >> 16) & 1 != 0, a: r[2], b: r[3] });
     }
     (lang, lang_def, pred_first, pred_count, preds)
 }
@@ -376,11 +404,17 @@ type Maps =
 /// parameters by parent.
 fn maps(i: &In) -> Maps {
     let gi = i.gi;
+    let nd = i.defs.len();
     let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
+    assoc.reserve(nd / 3);
     let mut fields: FxMap<u32, Vec<u32>> = FxMap::default();
+    fields.reserve(nd / 8);
     let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::default();
+    trait_fns.reserve(nd / 32);
     let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::default();
+    trait_tys.reserve(nd / 64);
     let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::default();
+    trait_params.reserve(nd / 64);
     for def in i.defs {
         if def.parent == NONE {
             continue;

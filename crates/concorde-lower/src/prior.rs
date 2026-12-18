@@ -275,10 +275,10 @@ impl OnPrior {
         if l == 0 || l == UNSET || l == EMPTY_LIST {
             return Some(l);
         }
-        let words = self.prior.tcx.list(l).to_vec();
+        let words = self.prior.tcx.list(l);
         let w = Self::map_list(
             dst,
-            &words,
+            words,
             lk,
             |_, d| Some(d),
             |dst, e| self.arg_here(dst, e),

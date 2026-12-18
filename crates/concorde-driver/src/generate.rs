@@ -10,10 +10,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Dead front/check structures handed to `generate` to be freed concurrently on scoped threads beside codegen + link +
-/// codesign (joined cleanly before `generate` returns: zero leaks, zero detached threads).
+/// codesign (or forgotten on one-shot CLI exit).
 pub(crate) struct Teardown {
     pub bodies: Vec<Arc<concorde_check::typed::TypedBody>>,
     pub fn_by_tok: concorde_cpu::FxMap<u32, u32>,
+    pub lazy: Option<Arc<concorde_check::remap::LazyBodies>>,
+    pub extra: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 /// Wrapper sending `WorldRest` into a single scoped thread solely to run `WorldRest::free()` beside codegen.
@@ -77,12 +79,12 @@ fn spawn_teardown<'s>(
     drop_rest: Option<DropRest>,
     sworld: concorde_ty::solve_cpu::World,
 ) {
-    let Teardown { bodies, fn_by_tok } = teardown;
+    let Teardown { bodies, fn_by_tok, lazy, extra } = teardown;
     drop_bodies_parallel(bodies, threads, scope);
     if let Some(r) = drop_rest {
         scope.spawn(move || r.free());
     }
-    scope.spawn(move || drop((sworld, fn_by_tok)));
+    scope.spawn(move || drop((sworld, fn_by_tok, lazy, extra)));
 }
 
 /// Code generation of the `lowered` module; for the macro host of a shared world (`typed_out`), its expander and
@@ -105,10 +107,17 @@ pub(crate) fn generate(
     let prior = lowered.ls.prior.take().filter(|_| keep);
     let mut undo = prior.as_ref().map(|_| crate::codegen::Undo::default());
     if !keep && !cfg.pm_host {
-        drop(world.ex.pm.take());
+        let pm = world.ex.pm.take();
         let (mut gpu, rest) = world.into_parts();
-        let r = codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake);
-        std::mem::forget((teardown, rest, sworld, facts, lowered));
+        let r = if let Some(pm) = pm {
+            std::thread::scope(|scope| {
+                scope.spawn(move || drop(pm));
+                codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake)
+            })
+        } else {
+            codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake)
+        };
+        std::mem::forget((gpu, teardown, rest, sworld, facts, lowered));
         r?;
         return Ok((None, None));
     }
@@ -139,8 +148,8 @@ pub(crate) fn finish_teardown(
 ) {
     if !free_arenas {
         drop(world.ex.pm.take());
-        let (_gpu, rest) = world.into_parts();
-        std::mem::forget((rest, sworld, facts, teardown, lowered));
+        let (gpu, rest) = world.into_parts();
+        std::mem::forget((gpu, rest, sworld, facts, teardown, lowered));
         return;
     }
     let (_gpu, rest) = world.into_parts();

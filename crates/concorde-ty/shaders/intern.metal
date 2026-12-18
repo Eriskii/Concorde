@@ -46,6 +46,33 @@ kernel void ty_tab_init(
     if (i <= p.l_mask) { l_tab[i] = EMPTY_REF; l_min[i] = EMPTY_REF; }
 }
 
+// Direct 1-dispatch seeding of the distinct preseeded primitive types (`header::preseeded()`), replacing an upload +
+// full 9-dispatch `encode_types` round during `encode_init`.
+kernel void ty_seed(
+    constant uint4* seeds [[buffer(0)]],
+    device uint* tab      [[buffer(1)]],
+    device uint4* ents    [[buffer(2)]],
+    device uint* ctl      [[buffer(3)]],
+    constant IParams& p   [[buffer(4)]],
+    constant uint& n      [[buffer(5)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i != 0u) return;
+    uint base = ctl[0];
+    if (base + n > p.ty_cap) { ctl[2] |= 1u; return; }
+    for (uint k = 0u; k < n; k++) {  // fuel: bounded (n <= 64 preseeded primitives)
+        uint4 r = seeds[k];
+        uint id = base + k;
+        ents[id] = r;
+        uint slot = hash_ty(r) & p.ty_mask;
+        for (uint pr = 0u; pr < 128u; pr++) {  // fuel: bounded (table >= 1024, n <= 64)
+            if (tab[slot] == EMPTY_REF) { tab[slot] = id; break; }
+            slot = (slot + 1u) & p.ty_mask;
+        }
+    }
+    ctl[0] = base + n;
+}
+
 // ---- types -------------------------------------------------------------------------------------------------------
 
 kernel void ty_insert(

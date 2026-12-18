@@ -96,8 +96,10 @@ impl Parser {
         let flags = ctx.upload_slice(inp.flags)?;
         let aux = ctx.upload_slice(inp.aux)?;
         let mut lo = ctx.alloc_buffer::<u32>(n.max(1))?;
-        for (i, x) in lo.as_mut_slice().iter_mut().enumerate() {
-            *x = i as u32;
+        if !inp.deep {
+            for (i, x) in lo.as_mut_slice().iter_mut().enumerate() {
+                *x = i as u32;
+            }
         }
         let file_start = ctx.upload_slice(&inp.file_start())?;
         st.upload_ms = ms(t);
@@ -220,6 +222,22 @@ impl Parser {
         entries: &[u32],
         scratch: Option<crate::deep::FragScratch>,
     ) -> Result<Option<PendingFrags>, String> {
+        self.begin_frags_after(ctx, toks, n, starts, entries, scratch, None)
+    }
+
+    /// `begin_frags_in`, serialized on the GPU after `after` (a buffer written by a prior in-flight batch, such as
+    /// `PendingFrags::done_buf`) so Metal does not overlap two heavy fragment parses on the same queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_frags_after(
+        &self,
+        ctx: &MetalContext,
+        toks: FragTokens,
+        n: usize,
+        starts: &[u32],
+        entries: &[u32],
+        scratch: Option<crate::deep::FragScratch>,
+        after: Option<&GpuBuffer<u32>>,
+    ) -> Result<Option<PendingFrags>, String> {
         let FragTokens { kind, flags, aux } = toks;
         let inp = FragInput {
             kind: &kind.as_slice()[..n],
@@ -237,22 +255,25 @@ impl Parser {
         let n_units = starts.len();
         let mut st = FragStats::default();
         let t = Instant::now();
-        let mut lo = ctx.alloc_buffer::<u32>(n)?;
-        for (i, x) in lo.as_mut_slice().iter_mut().enumerate() {
-            *x = i as u32;
-        }
+        // `lo` is populated on the GPU via `ops::encode_iota_u32` at the start of `deep_begin` (avoids faulting and
+        // serially filling 1M+ `u32`s on the CPU before commit).
+        let lo = ctx.alloc_buffer::<u32>(n)?;
         let file_start = ctx.upload_slice(&file_start)?;
         st.upload_ms = ms(t);
         let t0 = Instant::now();
         let entries = ctx.upload_slice(entries)?;
         let tokens =
             TokenInput { kind: &kind, flags: &flags, lo: &lo, aux: &aux, n, file_start: &file_start, n_files: n_units };
-        let (trees, att, pending) = self.deep_begin(ctx, &tokens, &entries, frag_limits(n, n_units), scratch)?;
+        let (trees, att, pending) = self.deep_begin(ctx, &tokens, &entries, frag_limits(n, n_units), scratch, after)?;
         Ok(Some(PendingFrags { kind, flags, lo, aux, file_start, entries, n, n_units, trees, att, pending, st, t0 }))
     }
 }
 
 impl PendingFrags {
+    /// A buffer written by this batch's last GPU kernel, for chaining a subsequent `begin_frags_after` call behind it.
+    pub fn done_buf(&self) -> Option<&GpuBuffer<u32>> {
+        self.att.as_ref().map(|a| a.done_buf())
+    }
     /// Waits for the batch (and its retries, if any) and returns what `parse_frags_with` would have; `units_pass_ms`
     /// is the wall time since the commit.
     pub fn finish(self, parser: &Parser, ctx: &MetalContext) -> Result<(ParseResult, FragStats), String> {
@@ -275,9 +296,9 @@ pub(crate) fn frag_limits(n: usize, n_units: usize) -> ParseLimits {
     // Statement lists nest deeper than item lists: over the 64k units of every std body the deepest stack is 170
     // words (the header pass starts at 128, and an overflow re-runs the whole pass with 4x).
     lim.stack_words = FRAG_STACK_WORDS;
-    // Bodies are denser than headers: 0.72 nodes per token over the std bodies (headers: under 0.3). An arena that is
-    // too small costs one more relocation.
-    lim.nodes_cap = lim.nodes_cap.max(n * 3 / 4 + 1024);
+    // Bodies are denser than headers: ~0.72–0.80 nodes per token over std / deferred bodies (headers: under 0.3).
+    // Sizing at 7/8 avoids an overflow re-relocation command buffer on dense deferred template bodies.
+    lim.nodes_cap = lim.nodes_cap.max(n * 7 / 8 + 1024);
     lim.pool_cap = lim.pool_cap.max(lim.nodes_cap + lim.unit_cap * crate::isa::CHUNK as usize);
     lim
 }

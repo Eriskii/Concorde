@@ -201,6 +201,7 @@ pub fn build(
     // host's executable is written (`back::Handoff`), and may lower on for the program's build meanwhile.
     std::thread::scope(|s| {
         let mut host_thread = None;
+        let mut start_thread: Option<std::thread::ScopedJoinHandle<'_, Result<(), String>>> = None;
         let hook = |front: concorde_front::Front, side: Side| -> Result<concorde_front::run::HostBack, String> {
             host_at.0 = ms(t);
             let th = Instant::now();
@@ -246,12 +247,30 @@ pub fn build(
             host_thread = Some(h);
             host_typed = typed;
             let listed = rx.try_recv().map_err(|_| "proc-macro host: its macro list was not made")?;
-            let h = hosts::Hosts::start(&exe, &cfg.env_set, crate_envs)?;
-            if decl_sigs(h.decls()) != decl_sigs(&listed) {
-                return Err("the proc-macro host lists other macros than its build".into());
-            }
-            *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Ready(Box::new(h));
-            shared.ready.notify_all();
+            shared.enable_wait();
+            let sh = shared.clone();
+            let exe_p = exe.clone();
+            let env_set = cfg.env_set.clone();
+            start_thread = Some(
+                std::thread::Builder::new()
+                    .name("proc-macro host start".into())
+                    .spawn_scoped(s, move || {
+                        let res = hosts::Hosts::start(&exe_p, &env_set, crate_envs).and_then(|h| {
+                            if decl_sigs(h.decls()) != decl_sigs(&listed) {
+                                return Err("the proc-macro host lists other macros than its build".into());
+                            }
+                            Ok(h)
+                        });
+                        let err = res.as_ref().err().cloned();
+                        *sh.state.lock().unwrap_or_else(|e| e.into_inner()) = match res {
+                            Ok(h) => State::Ready(Box::new(h)),
+                            Err(e) => State::Failed(e),
+                        };
+                        sh.ready.notify_all();
+                        err.map_or(Ok(()), Err)
+                    })
+                    .map_err(|e| format!("proc-macro host: no start thread: {e}"))?,
+            );
             host_at.1 = ms(th);
             Ok(kept)
         };
@@ -273,10 +292,16 @@ pub fn build(
             *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Failed(e.clone());
             shared.ready.notify_all();
         }
+        let started = start_thread.map_or(Ok(Ok(())), |h| h.join());
         // The host's back end has ended by now (the program's lowering waited for its lowering), unless the program's
         // build failed before: it is waited for here (its own error after the hand-off went to the program's build).
         let joined = host_thread.map_or(Ok(()), |h| h.join());
         let out = out?;
+        match started {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("proc-macro host: startup panicked".into()),
+        }
         if joined.is_err() {
             return Err("proc-macro host: its back end panicked after its executable was made".into());
         }
@@ -301,17 +326,20 @@ pub(crate) struct Taken {
     pub typed: Vec<u32>,
     pub closures: Vec<(u32, (u32, u32))>,
     pub lazy: Option<Arc<LazyBodies>>,
+    /// Only non-clean verdicts from the host (all remaining `typed.len() - verdicts.len()` bodies are `Clean`).
     pub verdicts: Vec<Verdict>,
     pub sig_consts: Vec<((u32, u32), Arc<TypedBody>)>,
     pub note: String,
     pub lowered: Option<(OnPrior, ModuleBuf)>,
+    /// Unused host-side structures deferred into `Teardown` instead of dropping synchronously on the critical path.
+    pub drop_keep: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 /// The host's typed bodies of `defs` and its signature consts, moved into the program's interner `tcx`
 /// (`concorde_check::remap`): the program's world has the host's defs (`n_real` resolver defs in all; the opaque types
 /// its preparation made are found by their parent and node), and the host's closures get numbers no checker gives out.
 pub(crate) fn take_typed(
-    h: HostTyped,
+    mut h: HostTyped,
     tcx: &mut Tcx,
     sw: &concorde_ty::solve_cpu::World,
     n_real: u32,
@@ -321,9 +349,9 @@ pub(crate) fn take_typed(
     if h.n_real > n_real {
         return Err("shared world: the program's world has fewer defs than its macro host's".into());
     }
+    let lowered_in = h.lowered.take();
     // The host's interner: its lowering's when it kept one (the check's and what lowering added), else the check's.
-    let HostTyped { tcx: check_tcx, typed: h_typed, sig_consts: h_sigs, verdicts: h_verdicts, lowered, .. } = &h;
-    let src: &Tcx = match (lowered, check_tcx) {
+    let src: &Tcx = match (&lowered_in, &h.tcx) {
         (Some((p, _)), _) => &p.tcx,
         (None, Some(t)) => t,
         (None, None) => return Err("shared world: the macro host's interner was not kept".into()),
@@ -335,30 +363,39 @@ pub(crate) fn take_typed(
         })
         .collect();
     let synth: Vec<u32> = h.synth.iter().map(|k| at.get(k).copied().unwrap_or(UNSET)).collect();
-    let (typed, sigs) = (&**h_typed, &**h_sigs);
-    let in_types = (0..src.n_ents() as u32).map(|t| src.ent(t)).filter(|e| e[0] == tk::CLOSURE).map(|e| e[1]);
-    let in_bodies = typed.values().chain(sigs.values()).flat_map(|tb| tb.closures.iter().map(|c| c.def));
-    let span = in_types.chain(in_bodies).filter(|&c| c >= h.n_defs && c != UNSET).max().map_or(0, |m| m + 1 - h.n_defs);
+    let (typed, sigs) = (&*h.typed, &*h.sig_consts);
+    let in_types_max = (0..src.n_ents() as u32)
+        .map(|t| src.ent(t))
+        .filter(|e| e[0] == tk::CLOSURE)
+        .map(|e| e[1])
+        .filter(|&c| c >= h.n_defs && c != UNSET)
+        .max()
+        .unwrap_or(0);
+    let max_c = in_types_max.max(h.max_closure_def);
+    let span = if max_c >= h.n_defs { max_c + 1 - h.n_defs } else { 0 };
     let base = sw.defs.len() as u32 + concorde_check::closure::reserve_closures(span);
     let dm = DefMap { n_real: h.n_real, n_defs: h.n_defs, synth, closure_base: base };
     let mut rm = Remap::new(src, tcx, &dm);
     let t0 = Instant::now();
     rm.all_types();
     let types_ms = ms(t0);
-    let bodies: Vec<(u32, &TypedBody)> = defs.iter().filter_map(|&d| typed.get(&d).map(|tb| (d, &**tb))).collect();
+    // `defs` is already sorted and filtered to keys present in `typed` (`back.rs`), so scan `typed` directly inside
+    // the parallel `shared_pool()` chunks with zero 56k-element serial HashMap probing or intermediate `Vec` alloc.
     let mut sigs: Vec<((u32, u32), &TypedBody)> = sigs.iter().map(|(k, tb)| (*k, &**tb)).collect();
     sigs.sort_unstable_by_key(|x| x.0);
     // Tagged consts no type holds (rare): scanned on `shared_pool()` with zero fresh OS thread spawns.
     let t1 = Instant::now();
     let extra_lock = Mutex::new(Vec::<u32>::new());
     let scan_chunk = 256usize;
-    let n_scan = bodies.len().div_ceil(scan_chunk);
+    let n_scan = defs.len().div_ceil(scan_chunk);
     concorde_cpu::shared_pool().for_each_claimed(n_scan, 2, |ci| {
         let lo = ci * scan_chunk;
-        let hi = (lo + scan_chunk).min(bodies.len());
+        let hi = (lo + scan_chunk).min(defs.len());
         let mut local = Vec::new();
-        for &(_, tb) in &bodies[lo..hi] {
-            rm.unmapped_consts(tb, &mut local);
+        for &d in &defs[lo..hi] {
+            if let Some(tb) = typed.get(&d) {
+                rm.unmapped_consts(tb, &mut local);
+            }
         }
         if !local.is_empty() {
             extra_lock.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
@@ -399,28 +436,36 @@ pub(crate) fn take_typed(
     }
     let n_types = src.n_ents();
     let frozen = rm.freeze();
-    // The bodies themselves are rewritten when lowering first reads one (`LazyBodies`): it reads few (generic fns,
-    // consts, closures' owners), the host's lowering having the rest; the closures they define are listed now.
-    let mut closures = Vec::with_capacity(bodies.len() / 8);
-    let mut verdicts = Vec::with_capacity(bodies.len());
-    let mut typed_defs = Vec::with_capacity(bodies.len());
-    for &(d, tb) in &bodies {
-        for c in &tb.closures {
-            closures.push((frozen.defs.def(c.def), (d, c.node)));
+    // Pre-extracted closure list (~2k entries) avoids rescanning all ~56k host bodies; `defs` is sorted in def order.
+    let mut closures = Vec::with_capacity(h.closures.len());
+    for &(c, (owner, node)) in &h.closures {
+        if defs.binary_search(&owner).is_ok() {
+            closures.push((frozen.defs.def(c), (owner, node)));
         }
-        verdicts.push(h_verdicts.get(&d).cloned().unwrap_or(Verdict::Clean));
-        typed_defs.push(d);
     }
-    let typed = typed_defs;
+    let verdicts: Vec<Verdict> = if h.verdicts.is_empty() {
+        vec![]
+    } else {
+        defs.iter().filter_map(|d| h.verdicts.get(d).cloned()).collect()
+    };
+    let typed_defs = defs.to_vec();
     let rewrite_ms = ms(t2);
     // The host's lowering, for the program's to start from (`concorde_lower::prior`).
     let tys = frozen.types().to_vec();
-    let lazy = Arc::new(LazyBodies::new(h_typed.clone(), frozen, h.n_real as usize));
+    let lazy = Arc::new(LazyBodies::new(h.typed.clone(), frozen, h.n_real as usize));
     let dm = lazy.map().defs.clone();
-    let lowered = h.lowered.map(|(p, m)| (OnPrior::new(*p, tys, dm), m));
+    let lowered = lowered_in.map(|(p, m)| (OnPrior::new(*p, tys, dm), m));
+    let drop_keep: Vec<Box<dyn std::any::Any + Send>> = vec![
+        Box::new(h.tcx),
+        Box::new(h.sig_consts),
+        Box::new(h.verdicts),
+        Box::new(h.synth),
+        Box::new(h.closures),
+        Box::new(at),
+    ];
     Ok(Taken {
         verdicts,
-        typed,
+        typed: typed_defs,
         closures,
         lazy: Some(lazy),
         sig_consts: sig_bodies,
@@ -430,6 +475,7 @@ pub(crate) fn take_typed(
             extra.len()
         ),
         lowered,
+        drop_keep,
     })
 }
 
@@ -441,7 +487,12 @@ pub(crate) struct HostTyped {
     pub tcx: Option<Tcx>,
     pub typed: Arc<FxMap<u32, Arc<TypedBody>>>,
     pub sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>,
+    /// Sparse non-clean verdicts only (missing defs are `Verdict::Clean`).
     pub verdicts: FxMap<u32, Verdict>,
+    /// Pre-extracted `(closure_def, (owner_def, node))` pairs from `sess.closures`.
+    pub closures: Vec<(u32, (u32, u32))>,
+    /// Maximum closure def id (`>= n_defs && != UNSET`) across host bodies and signature consts, or `0`.
+    pub max_closure_def: u32,
     /// The resolver's defs (the same in the program's world), and all its solver world's defs (closures follow).
     pub n_real: u32,
     pub n_defs: u32,
@@ -464,13 +515,24 @@ impl HostTyped {
         verdicts: FxMap<u32, Verdict>,
         n_real: u32,
     ) -> HostTyped {
+        use concorde_ty::consts::UNSET;
         let n_defs = sw.defs.len() as u32;
         let synth = (n_real..n_defs).map(|d| (sw.defs[d as usize].parent, sw.defs[d as usize].node)).collect();
+        let closures: Vec<(u32, (u32, u32))> = sess.closures.iter().map(|(&c, &v)| (c, v)).collect();
+        let max_closure_def = closures
+            .iter()
+            .map(|&(c, _)| c)
+            .chain(sess.sig_consts.values().flat_map(|tb| tb.closures.iter().map(|c| c.def)))
+            .filter(|&c| c >= n_defs && c != UNSET)
+            .max()
+            .unwrap_or(0);
         HostTyped {
             tcx: tcx.cloned(),
             typed: sess.typed.clone(),
             sig_consts: sess.sig_consts.clone(),
             verdicts,
+            closures,
+            max_closure_def,
             n_real,
             n_defs,
             synth,
@@ -482,6 +544,7 @@ impl HostTyped {
 
 /// `take_typed`, after the host's lowering of the rest if it is still being made, its closures put where the
 /// program's session reads them (`closures`) and its bodies counted on the scoreboard.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn take_into(
     h: HostTyped,
     tcx: &mut Tcx,
@@ -490,6 +553,7 @@ pub(crate) fn take_into(
     defs: &[u32],
     closures: &mut FxMap<u32, (u32, u32)>,
     sc: &mut Score,
+    want_score: bool,
 ) -> Result<Taken, String> {
     let mut h = h;
     // The host's lowering of everything, made beside the program's front and check.
@@ -506,7 +570,10 @@ pub(crate) fn take_into(
     let st = take_typed(h, tcx, sw, n_real, defs)?;
     let n = st.typed.len();
     closures.extend(st.closures.iter().copied());
-    st.verdicts.iter().for_each(|v| sc.verdict(v));
+    if want_score {
+        sc.clean += n.saturating_sub(st.verdicts.len());
+        st.verdicts.iter().for_each(|v| sc.verdict(v));
+    }
     // The bodies the host typed are this build's too (its front parsed them).
     sc.checked += n;
     sc.with_body += n;

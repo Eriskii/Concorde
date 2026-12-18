@@ -64,8 +64,8 @@ pub fn import_table(m: &ModuleBuf) -> ImportTable<'_> {
 }
 
 pub struct DataPlan {
-    /// The data image (including zeroed bss), `total` bytes; bind entries are final, rebase slots are zero.
-    pub bytes: Vec<u8>,
+    /// TLV descriptor writes `(at, entry_word0, offset_word2)` inside `__thread_vars`.
+    pub tlv_descs: Vec<(u32, u64, u64)>,
     pub total: u32,
     pub tvars_off: u32,
     pub tvars_size: u32,
@@ -78,6 +78,30 @@ pub struct DataPlan {
     /// `page_start` per 16 KiB page of the segment (`0xFFFF` = no fixups).
     pub page_start: Vec<u16>,
     pub n_fixups: usize,
+}
+
+impl DataPlan {
+    /// Writes the `__DATA` image (`m.data`, `__thread_vars`, `m.tdata`, `__thread_bss` zeros) directly into `dst`
+    /// without an intermediate heap buffer. Every byte in `dst[..self.total]` is deterministically written.
+    pub fn write_into(&self, m: &ModuleBuf, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.total as usize);
+        par_copy_bytes(&mut dst[..m.data.len()], &m.data);
+        let tdata_off = self.tdata_off as usize;
+        if m.data.len() < tdata_off {
+            dst[m.data.len()..tdata_off].fill(0);
+        }
+        par_copy_bytes(&mut dst[tdata_off..tdata_off + m.tdata.len()], &m.tdata);
+        let after_tdata = tdata_off + m.tdata.len();
+        if after_tdata < dst.len() {
+            dst[after_tdata..].fill(0);
+        }
+        for &(at, entry, off) in &self.tlv_descs {
+            let a = at as usize;
+            dst[a..a + 8].copy_from_slice(&entry.to_le_bytes());
+            // `dst[a + 8..a + 16]` (key) was zeroed in `m.data.len()..tdata_off`.
+            dst[a + 16..a + 24].copy_from_slice(&off.to_le_bytes());
+        }
+    }
 }
 
 fn align16(v: u32) -> u32 {
@@ -94,9 +118,6 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
     let tbss_off = tdata_off + tdata_size;
     let tbss_size = align16(m.tbss_len);
     let total = tbss_off + tbss_size;
-    let mut bytes = vec![0u8; total as usize];
-    par_copy_bytes(&mut bytes[..m.data.len()], &m.data);
-    par_copy_bytes(&mut bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()], &m.tdata);
     // Prune rebase relocations inside dead-stripped data items and dead-stripped TLVs when `funcs` carries liveness.
     let items = &m.data_items;
     let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
@@ -184,6 +205,7 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
     let pages = total.max(1).div_ceil(PAGE) as usize;
     let mut page_start = vec![0xFFFFu16; pages];
     let mut relocs = Vec::with_capacity(all.len());
+    let mut tlv_descs = Vec::with_capacity(m.tlvs.len());
     for (k, &(at, is_rebase, idx)) in fx.iter().enumerate() {
         let page = (at / PAGE) as usize;
         if page_start[page] == 0xFFFF {
@@ -204,15 +226,13 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
         } else {
             let t = m.tlvs[idx];
             let entry = tlv_import | (next as u64) << 51 | 1 << 63;
-            let a = at as usize;
-            bytes[a..a + 8].copy_from_slice(&entry.to_le_bytes());
             // key stays zero; offset from the start of the thread-local template.
             let off = if t.zero { tbss_off - tls_base + t.off } else { tdata_off - tls_base + t.off };
-            bytes[a + 16..a + 24].copy_from_slice(&(off as u64).to_le_bytes());
+            tlv_descs.push((at, entry, off as u64));
         }
     }
     DataPlan {
-        bytes,
+        tlv_descs,
         total,
         tvars_off,
         tvars_size,

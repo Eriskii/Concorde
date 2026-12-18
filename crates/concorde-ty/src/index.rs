@@ -2,7 +2,7 @@
 //! its own, from the impl headers alone; coherence is not checked.
 
 use crate::consts::NONE;
-use crate::gpu::{Launch, PrepParams, thr};
+use crate::gpu::{Launch, thr};
 use crate::input::TyInput;
 use crate::reserve::TyAlloc;
 use crate::tables::Lowered;
@@ -84,48 +84,36 @@ impl ImplIndex {
     }
 }
 
-pub(crate) fn encode_impl_flags(
-    ctx: &MetalContext,
-    b: &CommandBatch,
-    input: &TyInput,
-    l: &Lowered,
-) -> Result<(), String> {
-    let (r, a, n) = (input.res, input.arena, l.n_nodes);
+/// The impl index (`fuel::INDEX`): filters `K_IMPL` out of `l.olist` (~40x smaller than all arena nodes),
+/// builds records, sorts trait & inherent impls, and computes specialization parents.
+pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
+    let (r, a) = (input.res, input.arena);
     let ix = &l.index;
     let cap = ix.cap;
     let ndefs = r.limits.defs;
-    let dead = input.dead.unwrap_or(&l.cw);
-    let pp = PrepParams::new(input, n);
     for buf in [&ix.trait_lo, &ix.trait_bl, &ix.trait_hi] {
         ops::encode_fill_u32(ctx, b, buf, ndefs + 1, NONE)?;
     }
     ops::encode_fill_u32(ctx, b, &ix.trait_special, ndefs + 1, 0)?;
     ops::encode_fill_u32(ctx, b, &ix.spec_parent, cap, NONE)?;
-    let iflag_buf = ctx.scratch::<u32>(b, n)?;
-    thr(ctx, b, "ix_flag", n, |bb| {
-        bb.set_buffer(0, a.head);
-        bb.set_buffer(1, a.parent);
-        bb.set_buffer(2, dead);
-        bb.set_buffer(3, &iflag_buf);
-        bb.set_bytes(4, &pp);
-        l.interner.bind_fuel(bb, "ix_flag");
+    let no_cap = l.lim.no.min(l.olist.len());
+    let no = Len::device(&l.co, no_cap);
+    let ol = Launch::plan(ctx, b, no)?;
+    let iflag_buf = ctx.scratch::<u32>(b, no_cap)?;
+    ol.run(ctx, b, "ix_flag", 3, |bb| {
+        bb.set_buffer(0, &l.olist);
+        bb.set_buffer(1, a.head);
+        bb.set_buffer(2, &iflag_buf);
     });
-    compact::encode_select_indices(ctx, b, &iflag_buf, &ix.ilist, &ix.n_impls, n)?;
+    drop(ol);
+    compact::encode_select_u32(ctx, b, &iflag_buf, &l.olist, &ix.ilist, &ix.n_impls, no)?;
+    drop(iflag_buf);
     thr(ctx, b, "ty_clamp1", 1, |bb| {
         bb.set_buffer(0, &ix.n_impls);
         bb.set_buffer(1, &l.status);
         bb.set_bytes(2, &(cap as u32));
         bb.set_bytes(3, &256u32);
     });
-    Ok(())
-}
-
-/// The impl index of the flagged impls (`fuel::INDEX`, after `encode_impl_flags`).
-pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
-    let (r, a) = (input.res, input.arena);
-    let ix = &l.index;
-    let cap = ix.cap;
-    let ndefs = r.limits.defs;
     let ni = Len::device(&ix.n_impls, cap);
     let il = Launch::plan(ctx, b, ni)?;
     let (tflag, hflag) = (ctx.scratch::<u32>(b, cap)?, ctx.scratch::<u32>(b, cap)?);
@@ -186,6 +174,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(8, &l.interner.pool);
         bb.set_buffer(9, &ix.spec_parent);
         bb.set_bytes(11, &(ndefs as u32));
+        bb.set_buffer(12, &ix.trait_bl);
         l.interner.bind_fuel(bb, "ix_spec");
     });
     drop(tl);

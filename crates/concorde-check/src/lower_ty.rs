@@ -162,7 +162,9 @@ impl Chk<'_> {
                             // (as an `E_REPEAT` count is); the expression is a `usize`.
                             Some(e) if self.s.tcx.list(c).first().is_none_or(|&x| x == ck::ERROR) => {
                                 let g = (self.bi[bi].base + e) as usize;
-                                if let Some(&et) = self.ty.get(g) {
+                                if let Some(&et) = self.ty.get(g)
+                                    && et != concorde_ty::consts::UNSET
+                                {
                                     self.unify(et, Self::usize_ty());
                                 }
                                 let owner = self.bi[bi].def;
@@ -172,7 +174,9 @@ impl Chk<'_> {
                             // type left undecided (rule 662).
                             Some(e) if b.kind[e as usize] == k::E_INFER => {
                                 let g = (self.bi[bi].base + e) as usize;
-                                if let Some(&et) = self.ty.get(g) {
+                                if let Some(&et) = self.ty.get(g)
+                                    && et != concorde_ty::consts::UNSET
+                                {
                                     self.unify(et, Self::usize_ty());
                                 }
                                 c

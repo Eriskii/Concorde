@@ -14,25 +14,25 @@ struct Lw {
     device uint2* lreq;
     device uint* lsc;
     device uint* tmode;
-    device uint* imm;
-    uint w;
+    uint slot;
     uint row_off;  // this node's row in `lsc`
 };
 
 // Results are applied by `ty_finish`, never in this dispatch: another thread reading `out` must see the same value
-// whatever the timing, so a node completes in the same round every run.
+// whatever the timing, so a node completes in the same round every run. Immediate results (`tmode == 6`) live in
+// `treq[slot].y` (`treq[slot].x == 0`, so `ty_insert` and `ty_step_b` ignore them).
 TY_INLINE void set_out(thread Lw& s, uint v) {
-    s.imm[s.w] = v;
-    s.tmode[s.w] = 6u;
+    s.treq[s.slot] = uint4(0u, v, 0u, 0u);
+    s.tmode[s.slot] = 6u;
 }
 TY_INLINE void req_type(thread Lw& s, uint kind, uint a, uint b, uint flags) {
-    s.treq[s.w] = uint4(kind, a, b, flags);
-    s.tmode[s.w] = 1u;
+    s.treq[s.slot] = uint4(kind, a, b, flags);
+    s.tmode[s.slot] = 1u;
 }
 // A list request from `row`, with `mode` telling what to do with the list id.
 TY_INLINE void req_list(thread Lw& s, uint n, uint mode) {
-    s.lreq[s.w] = uint2(s.row_off, n);
-    s.tmode[s.w] = mode;
+    s.lreq[s.slot] = uint2(s.row_off, n);
+    s.tmode[s.slot] = mode;
 }
 
 // The const parameter named `sym` visible from `node` (its node, NONE if none): the generics of the enclosing owner
@@ -117,19 +117,20 @@ kernel void ty_step_a(
     device const uint* gident  [[buffer(21)]],
     device const uint* dof     [[buffer(22)]],
     device atomic_uint* status [[buffer(23)]],
-    device uint* imm           [[buffer(25)]],
+    device const uint* active  [[buffer(25)]],
     device const uint* pidx    [[buffer(26)]],
     device const uint* wenv    [[buffer(27)]],
     device const uint2* winst  [[buffer(28)]],
     device const uint* wkaux   [[buffer(29)]],
     constant uint& n           [[buffer(24)]],
     device atomic_uint* fu_buf [[buffer(30)]],
-    uint w [[thread_position_in_grid]]
+    uint slot [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
-    tmode[w] = 0u;
-    treq[w] = uint4(0u, 0u, 0u, 0u);
-    lreq[w] = uint2(0u, NO_REQ);
+    if (slot >= n) return;
+    tmode[slot] = 0u;
+    treq[slot] = uint4(0u, 0u, 0u, 0u);
+    lreq[slot] = uint2(0u, NO_REQ);
+    uint w = active[slot];
     if (out[w] != UNSET) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_step_a, TY_CAP_ty_step_a);
     thread TyFuel* fu = &tf;
@@ -144,7 +145,7 @@ kernel void ty_step_a(
         if (o == UNSET) return;
         kf |= elem_flags(ents, pool, o);
     }
-    Lw s = {out, treq, lreq, lsc, tmode, imm, w, kid0 + ROW_SLACK * w};
+    Lw s = {out, treq, lreq, lsc, tmode, slot, kid0 + ROW_SLACK * w};
     device uint* row = lsc + kid0 + ROW_SLACK * w;
     uint h = head[node];
     uint fl = flags_of(h);
@@ -214,7 +215,7 @@ kernel void ty_step_a(
                 row[q++] = bt[i];
                 af |= elem_flags(ents, pool, bt[i]);
             }
-            treq[w] = uint4(TK_DYN, 0u, wleaf[w].w, af);
+            treq[slot] = uint4(TK_DYN, 0u, wleaf[w].w, af);
             req_list(s, total, 2u);
             break;
         }
@@ -240,7 +241,7 @@ kernel void ty_step_a(
                 FUEL_STEP(fu, f, TUPLE);
                 row[i] = out[w + wkids[kid0 + i]];
             }
-            treq[w] = uint4(TK_TUPLE, 0u, 0u, kf);
+            treq[slot] = uint4(TK_TUPLE, 0u, 0u, kf);
             req_list(s, nk, 2u);
             break;
         }
@@ -264,7 +265,7 @@ kernel void ty_step_a(
             row[1u + n_in] = has_ret ? out[w + wkids[kid0 + n_in]] : TY_UNIT;
             if (sig && leaf.y != 0u) row[1u + n_in] = TY_ERR0 + ERR_ASYNC;
             // `b`: the binder signature (`binder.metal`; 0 for a fn signature and a pointer binding no region).
-            treq[w] = uint4(TK_FN_PTR, 0u, leaf.w, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
+            treq[slot] = uint4(TK_FN_PTR, 0u, leaf.w, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
             req_list(s, n_in + 2u, 2u);
             break;
         }
@@ -385,7 +386,7 @@ kernel void ty_step_a(
                     row[q++] = bt[i];
                     af |= elem_flags(ents, pool, bt[i]);
                 }
-                treq[w] = uint4(TK_DYN, 0u, wleaf[w].w, af);
+                treq[slot] = uint4(TK_DYN, 0u, wleaf[w].w, af);
                 req_list(s, total, 2u);
                 break;
             }
@@ -492,7 +493,7 @@ kernel void ty_step_a(
                     row[nfin + i] = v;
                     af |= elem_flags(ents, pool, v);
                 }
-                treq[w] = uint4(TK_ALIAS_PROJ, info.y, 0u, af | TF_HAS_PROJ);
+                treq[slot] = uint4(TK_ALIAS_PROJ, info.y, 0u, af | TF_HAS_PROJ);
                 req_list(s, total, 3u);
                 break;
             }
@@ -539,7 +540,7 @@ kernel void ty_step_a(
                     FUEL_STEP(fu, f, ADT_ARGS);
                     row[i] = out[kid_node(wkids, winst, w, kid0, i, dfirst)];
                 }
-                treq[w] = uint4(TK_ADT, pay, 0u, kf);
+                treq[slot] = uint4(TK_ADT, pay, 0u, kf);
                 req_list(s, nk, 3u);
             } else if (dk == DK_TY_ALIAS) {
                 set_out(s, out[w + wkids[kid0 + nk - 1u]]);
@@ -577,30 +578,32 @@ kernel void ty_step_b(
 }
 
 kernel void ty_finish(
-    device const uint* tmode [[buffer(0)]],
-    device const uint* tres  [[buffer(1)]],
-    device const uint* lres  [[buffer(2)]],
-    device uint* out         [[buffer(3)]],
-    constant uint& n         [[buffer(4)]],
-    device const uint* imm   [[buffer(5)]],
-    uint w [[thread_position_in_grid]]
+    device const uint* tmode  [[buffer(0)]],
+    device const uint* tres   [[buffer(1)]],
+    device const uint* lres   [[buffer(2)]],
+    device uint* out          [[buffer(3)]],
+    constant uint& n          [[buffer(4)]],
+    device const uint4* treq  [[buffer(5)]],
+    device const uint* active [[buffer(6)]],
+    device uint* still        [[buffer(7)]],
+    uint slot [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
-    uint m = tmode[w];
+    if (slot >= n) return;
+    uint m = tmode[slot];
+    uint w = active[slot];
+    still[slot] = (m == 0u && out[w] == UNSET) ? 1u : 0u;
     if (m == 0u) return;
-    if (m == 6u) out[w] = imm[w];
-    else if (m <= 3u) out[w] = tres[w];
-    else if (m == 4u) out[w] = CONST_TAG | lres[w];
-    else out[w] = lres[w];
+    if (m == 6u) out[w] = treq[slot].y;
+    else if (m <= 3u) out[w] = tres[slot];
+    else if (m == 4u) out[w] = CONST_TAG | lres[slot];
+    else out[w] = lres[slot];
 }
 
-// status[1] = number of W nodes still without a result (the caller decides whether to run more rounds).
+// status[1] = number of W nodes still without a result (already tracked in `cact[0]`).
 kernel void ty_unset_count(
-    device const uint* out [[buffer(0)]],
-    device atomic_uint* status [[buffer(1)]],
-    constant uint& n [[buffer(2)]],
-    uint w [[thread_position_in_grid]]
+    device const uint* cact [[buffer(0)]],
+    device uint* status     [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
-    if (out[w] == UNSET) atomic_fetch_add_explicit(&status[1], 1u, memory_order_relaxed);
+    if (i == 0u) status[1] = cact[0];
 }

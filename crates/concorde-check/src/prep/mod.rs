@@ -334,6 +334,7 @@ fn tables<
     if threads > 1 {
         crate::warm_pool(threads + usize::from(crate::gpu2::co_check::enabled()));
     }
+    crate::gpu2::co_check::warm();
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
     let (wr, dr) = (Ro(w), Ro(dump));

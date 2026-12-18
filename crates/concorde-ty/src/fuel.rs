@@ -206,11 +206,9 @@ pub const KERNELS: &[(&str, u32, u32)] = &[
     // lower.metal
     ("ty_step_a", 1 << 9, FLAT), // 65
     // preds.metal
-    ("ty_pred_flag", 1 << 7, WALK),     // 18, a walk to the root
     ("ty_pred_count", 1 << 12, NESTED), // 943
     ("ty_pred_emit", 1 << 12, NESTED),  // 943
     // index.metal
-    ("ix_flag", 1 << 7, WALK),    // 13, a walk to the root
     ("ix_rec", 1 << 10, NESTED),  // 178
     ("ix_spec", 1 << 12, NESTED), // 723
     // binder.metal: a type's nodes, each with walks up and over children, and the elision scans of its inputs
@@ -237,7 +235,7 @@ pub struct Group {
 }
 
 pub const PREP_INIT: Group =
-    Group { name: "preparation init", kernels: &["ty_insert", "ty_attrs", "ty_gen_info"], steps: 1_500_000 };
+    Group { name: "preparation init", kernels: &["ty_attrs", "ty_gen_info"], steps: 1_500_000 };
 pub const PREP_CLASSIFY: Group =
     Group { name: "preparation classify", kernels: &["ty_classify"], steps: 5_674_416 };
 pub const PREP_B: Group = Group {
@@ -283,16 +281,14 @@ const FOUR_ROUNDS: &[&str] = &[
 /// The first four lowering rounds of a run, and later ones (190k, 1.4k and 63 steps on std: a quarter of the first's).
 pub const ROUND_GROUP: Group = Group { name: "four lowering rounds", kernels: FOUR_ROUNDS, steps: 1_930_194 };
 pub const ROUND_LATER: Group = Group { name: "four later lowering rounds", kernels: FOUR_ROUNDS, steps: 1_930_194 / 4 };
-pub const PRED_FLAGS: Group = Group { name: "predicate sources", kernels: &["ty_pred_flag"], steps: 233_842 };
 pub const PREDS: Group = Group {
     name: "predicates",
     kernels: &["ty_pred_count", "ty_pred_emit", "ls_insert", "ls_assign", "ty_insert"],
     steps: 427_411,
 };
-pub const IMPL_FLAGS: Group = Group { name: "impls", kernels: &["ix_flag"], steps: 62_619 };
 pub const INDEX: Group = Group { name: "impl index", kernels: &["ix_rec", "ix_spec"], steps: 460_417 };
 /// Every group, in the order a run encodes them.
-pub const GROUPS: [&Group; 13] = [
+pub const GROUPS: [&Group; 11] = [
     &PREP_INIT,
     &PREP_CLASSIFY,
     &PREP_B,
@@ -302,9 +298,7 @@ pub const GROUPS: [&Group; 13] = [
     &GENERICS,
     &ROUND_GROUP,
     &ROUND_LATER,
-    &PRED_FLAGS,
     &PREDS,
-    &IMPL_FLAGS,
     &INDEX,
 ];
 

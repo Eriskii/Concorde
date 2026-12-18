@@ -7,7 +7,7 @@
 use super::bodies::{Arena, BODY_BLOCKS, kk};
 use super::look::Tab;
 use super::paths::{PATH_MAX_SEGS, PathOut, def_of_node0};
-use super::scope::{NameCache, block_has_scope_items, node_words, resolve_words};
+use super::scope::{NameCache, block_scope_mask, node_words, resolve_words};
 use super::{Meter, class};
 use crate::consts::{NONE, fuel, ovf, pf, res, slot};
 use crate::tables::Resolved;
@@ -34,7 +34,7 @@ pub fn resolve_item_path(r: &Resolved, a: &Arena<'_>, item: u32, path: u32, extr
     }
     let ed = crates[cr as usize][3] & 3;
     // The blocks around the item that declare items or `use`s, outermost first.
-    let mut blocks: Vec<u32> = vec![];
+    let mut blocks: Vec<(u32, u32)> = vec![];
     let (mut q, mut f) = (a.parent[item as usize], 0);
     while q != NONE && blocks.len() < BODY_BLOCKS {
         f += 1;
@@ -46,8 +46,11 @@ pub fn resolve_item_path(r: &Resolved, a: &Arena<'_>, item: u32, path: u32, extr
         if a.kind(q) == kk(k::MOD) {
             break;
         }
-        if a.kind(q) == kk(k::E_BLOCK) && block_has_scope_items(a, q, &mut o, &mut m) {
-            blocks.push(q);
+        if a.kind(q) == kk(k::E_BLOCK) {
+            let bm = block_scope_mask(a, q, &mut o, &mut m);
+            if bm != 0 {
+                blocks.push((q, bm));
+            }
         }
         q = a.parent[q as usize];
     }

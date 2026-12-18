@@ -309,20 +309,22 @@ pub fn layout(
     };
     // One of each: statics by def, immutable items by content, promoted constants (each its own).
     let n: usize = dsets.iter().map(|d| d.0.len()).sum();
-    let mut uniq: Vec<Uniq> = vec![];
+    let mut uniq: Vec<Uniq> = Vec::with_capacity(n / 2 + 64);
     let mut static_ids: FxMap<u32, u32> = FxMap::default();
-    let mut content_ids: FxMap<Pre<Content>, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
-    let mut ids: Vec<Vec<u32>> = vec![];
+    let mut content_ids: FxMap<Pre<Content>, u32> = FxMap::with_capacity_and_hasher(n / 2 + 64, Default::default());
+    let mut ids: Vec<Vec<u32>> = Vec::with_capacity(dsets.len());
     // Immutable items that point at other new ones, placed after the rest (`NEW` targets).
     let mut later: Vec<(u32, u32)> = vec![];
+    let mut place: FxMap<u32, u32> = FxMap::default();
     for (s, (items, _)) in dsets.iter().enumerate() {
         let mut v = Vec::with_capacity(items.len());
-        let mut place: FxMap<u32, u32> = FxMap::default();
+        place.clear();
         for (i, &(it, h, r)) in items.iter().enumerate() {
             let next = uniq.len() as u32;
             let at = (s as u32, i as u32);
+            let rels = rels_of(s, r);
             // (A static is placed by def; its relocations to new items are written once every item is placed.)
-            if it.kind != ik::STATIC && rels_of(s, r).iter().any(|x| x.1.0 == NEW) {
+            if it.kind != ik::STATIC && rels.iter().any(|x| x.1.0 == NEW) {
                 if it.kind != ik::CONTENT {
                     return Err("lowering shards: a mutable data item points at a new one".into());
                 }
@@ -336,7 +338,7 @@ pub fn layout(
                     next
                 }),
                 ik::CONTENT => {
-                    let k = Pre(h, (it.align, bytes_of(s, &it), rels_of(s, r)));
+                    let k = Pre(h, (it.align, bytes_of(s, &it), rels));
                     *content_ids.entry(k).or_insert_with(|| {
                         uniq.push(Uniq { kind: 1, key: (h, 0), at });
                         next
@@ -379,9 +381,15 @@ pub fn layout(
     let span = concorde_cpu::trace::span("data layout: place");
     // Placed in that order, each with its relocations (a static's to new items later: `pending`).
     let mut off = vec![0u32; uniq.len()];
-    let mut new_relocs: Vec<Reloc> = vec![];
+    let (est_bytes, est_rels): (usize, usize) = uniq.iter().fold((0usize, 0usize), |(b, r), x| {
+        let (it, _, rr) = &dsets[x.at.0 as usize].0[x.at.1 as usize];
+        (b + it.len as usize + 8, r + (rr.1 - rr.0) as usize)
+    });
+    data.reserve(est_bytes);
+    items.reserve(uniq.len() + later.len());
+    let mut new_relocs: Vec<Reloc> = Vec::with_capacity(est_rels);
     let mut pending: Vec<(u32, usize, u32, u32)> = vec![];
-    let mut statics: FxMap<u32, u32> = FxMap::default();
+    let mut statics: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(static_ids.len(), Default::default());
     for &u in &order {
         let x = &uniq[u as usize];
         let (s, i) = (x.at.0 as usize, x.at.1 as usize);
@@ -476,7 +484,9 @@ pub fn layout(
         }
     }
     finalize_vtable_method_relocs(vtable_method_relocs);
-    new_relocs.sort_unstable_by_key(|r| r.at);
+    if !new_relocs.is_sorted_by_key(|r| r.at) {
+        new_relocs.sort_unstable_by_key(|r| r.at);
+    }
     relocs.extend(new_relocs);
     Ok((maps, statics))
 }

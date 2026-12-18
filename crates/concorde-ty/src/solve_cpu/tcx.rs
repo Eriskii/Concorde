@@ -113,6 +113,40 @@ impl Maps {
     fn is_empty(&self) -> bool {
         self.tmap.is_empty() && self.lmap.is_empty()
     }
+
+    /// Merges another `Maps` into `self` in-place (preserving existing entries on key collision).
+    fn merge_from(&mut self, other: Maps) {
+        self.tmap.reserve(other.tmap.len());
+        for (k, v) in other.tmap {
+            self.tmap.entry(k).or_insert(v);
+        }
+        self.lmap.reserve(other.lmap.len());
+        for (h, id) in other.lmap {
+            self.add_list(h, id);
+        }
+        for (h, ids) in other.lmore {
+            for id in ids {
+                self.add_list(h, id);
+            }
+        }
+    }
+
+    /// Merges another `Maps` by reference into `self` in-place (preserving existing entries on key collision).
+    fn merge_ref(&mut self, other: &Maps) {
+        self.tmap.reserve(other.tmap.len());
+        for (&k, &v) in &other.tmap {
+            self.tmap.entry(k).or_insert(v);
+        }
+        self.lmap.reserve(other.lmap.len());
+        for (&h, &id) in &other.lmap {
+            self.add_list(h, id);
+        }
+        for (&h, ids) in &other.lmore {
+            for &id in ids {
+                self.add_list(h, id);
+            }
+        }
+    }
 }
 
 /// The maps of one stretch of an interner, frozen and shared read-only by every copy made since: a check worker, an env
@@ -207,42 +241,82 @@ impl Tcx {
     /// parameter is `HAS_PARAM`).
     pub fn from_view(v: TyView<'_>, pool_words: usize) -> Tcx {
         let n = v.n_types;
-        let own_ents = v.ents[..n].to_vec();
+        let ents = v.ents[..n].to_vec();
         let base_pool: Arc<[u32]> = Arc::from(&v.pool[..pool_words.max(1)]);
-        let mut own = Maps::default();
-        own.tmap.reserve(n);
-        for (id, e) in own_ents.iter().enumerate().skip(1) {
-            own.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
-        }
+        let build_tmap = |ents: &[[u32; 4]]| {
+            let mut tmap = FxMap::default();
+            tmap.reserve(ents.len());
+            for (id, e) in ents.iter().enumerate().skip(1) {
+                tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
+            }
+            tmap
+        };
+        let build_lmap = |pool: &[u32]| {
+            let mut lmap: FxMap<u64, u32> = FxMap::default();
+            let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
+            lmap.reserve((pool.len() / 4).max(16));
+            let mut p = 0usize;
+            while p < pool.len() {
+                let len = pool[p] as usize;
+                if p + 1 + len > pool.len() {
+                    break;
+                }
+                let slice = &pool[p + 1..p + 1 + len];
+                let h = list_hash(slice);
+                let id = p as u32 + 1;
+                match lmap.entry(h) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(id);
+                    }
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        let first = *occ.get() as usize;
+                        let flen = pool[first - 1] as usize;
+                        if &pool[first..first + flen] != slice {
+                            let more = lmore.entry(h).or_default();
+                            if !more.iter().any(|&m| {
+                                let m = m as usize;
+                                let ml = pool[m - 1] as usize;
+                                &pool[m..m + ml] == slice
+                            }) {
+                                more.push(id);
+                            }
+                        }
+                    }
+                }
+                p += len + 1;
+            }
+            (lmap, lmore)
+        };
+        let (tmap, (lmap, lmore)) = if n >= 4096 {
+            std::thread::scope(|sc| {
+                let h = sc.spawn(|| build_lmap(&base_pool));
+                let tm = build_tmap(&ents);
+                (tm, h.join().unwrap())
+            })
+        } else {
+            (build_tmap(&ents), build_lmap(&base_pool))
+        };
         let mut t = Tcx {
             base_ents: Arc::from(Vec::new()),
-            own_ents,
+            own_ents: ents,
             base_pool,
             own_pool: Vec::new(),
-            layers: Vec::new(),
-            own,
+            layers: if tmap.is_empty() && lmap.is_empty() {
+                Vec::new()
+            } else {
+                vec![Arc::new(Layer { maps: Maps { tmap, lmap, lmore } })]
+            },
+            own: Maps::default(),
             snap: Mutex::new(None),
             scratch: Default::default(),
             infer_ids: Vec::new(),
             shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
         };
-        let mut p = 0usize;
-        while p < t.base_pool.len() {
-            let len = t.base_pool[p] as usize;
-            if p + 1 + len > t.base_pool.len() {
-                break;
-            }
-            let h = list_hash(&t.base_pool[p + 1..p + 1 + len]);
-            if t.find_list(h, &t.base_pool[p + 1..p + 1 + len]).is_none() {
-                t.add_list(h, p as u32 + 1);
-            }
-            p += len + 1;
-        }
         for id in 1..n {
             let e = t.own_ents[id];
             t.own_ents[id][3] = t.flags_for(e[0], e[1], e[2]);
         }
-        t.freeze();
+        t.base_ents = Arc::from(std::mem::take(&mut t.own_ents));
         t
     }
 
@@ -408,11 +482,31 @@ impl Tcx {
     }
 
     /// Freezes this interner's own tables and maps into shared `Arc` storage so subsequent `clone`s copy 0 bytes of
-    /// entries/pool/maps.
+    /// entries/pool/maps. When uniquely owning `layers[0]`, merges all extra layers and `own` in-place so `layers.len()`
+    /// collapses to 1 (avoiding multi-layer hash probes on every miss across check, import, and lower).
     pub fn freeze(&mut self) {
         merge_arc(&mut self.base_ents, &mut self.own_ents);
         merge_arc(&mut self.base_pool, &mut self.own_pool);
-        if !self.own.is_empty() {
+        if !self.layers.is_empty() && Arc::strong_count(&self.layers[0]) == 1 {
+            let extra: Vec<Arc<Layer>> = self.layers.drain(1..).collect();
+            let own = std::mem::take(&mut self.own);
+            if let Some(base) = Arc::get_mut(&mut self.layers[0]) {
+                for l in extra {
+                    match Arc::try_unwrap(l) {
+                        Ok(l) => base.maps.merge_from(l.maps),
+                        Err(arc) => base.maps.merge_ref(&arc.maps),
+                    }
+                }
+                if !own.is_empty() {
+                    base.maps.merge_from(own);
+                }
+            } else {
+                self.layers.extend(extra);
+                if !own.is_empty() {
+                    self.layers.push(Arc::new(Layer { maps: own }));
+                }
+            }
+        } else if !self.own.is_empty() {
             let maps = std::mem::take(&mut self.own);
             self.layers.push(Arc::new(Layer { maps }));
         }
@@ -709,5 +803,22 @@ mod tests {
         c1.to_pool_vec().hash(&mut hp2);
         assert_eq!(he1.finish(), he2.finish());
         assert_eq!(hp1.finish(), hp2.finish());
+        // Unique-owner `freeze()` collapses stacked layers back to 1 flat layer.
+        drop((c1, c2));
+        let mut owned = t;
+        let extra_ty = owned.mk(tk::STR, 0, 0);
+        let extra_list = owned.intern_list(&[a, extra_ty]);
+        // Force a 2-layer state via a temporary clone, then drop the clone and freeze.
+        let tmp = owned.clone();
+        owned.freeze();
+        assert_eq!(owned.layers.len(), 2);
+        drop(tmp);
+        let third_ty = owned.mk(tk::NEVER, 0, 0);
+        owned.freeze();
+        assert_eq!(owned.layers.len(), 1);
+        assert_eq!(owned.mk(tk::BOOL, 0, 0), a);
+        assert_eq!(owned.mk(tk::STR, 0, 0), extra_ty);
+        assert_eq!(owned.mk(tk::NEVER, 0, 0), third_ty);
+        assert_eq!(owned.intern_list(&[a, extra_ty]), extra_list);
     }
 }

@@ -371,6 +371,9 @@ pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<Packed
 
     for n in 0..len as u32 {
         let kd = b.kind[n as usize];
+        if !crate::cx::needs_node_ty(kd) {
+            continue;
+        }
         if kd == k::E_LIT || kd == k::PAT_LIT {
             pk.class[n as usize] = match b.lit[n as usize] {
                 lit::INT if b.suffix[n as usize] == NONE => CLASS_INT,

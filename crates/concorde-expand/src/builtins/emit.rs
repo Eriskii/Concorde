@@ -58,6 +58,13 @@ impl BuiltinPlan {
         self.toks.push(t);
     }
 
+    /// Appends a copy of existing tokens `a..b` (with their contexts), allocating no hygiene context.
+    pub(crate) fn copy_range(&mut self, a: usize, b: usize) {
+        if a < b {
+            self.push(PTok::Copy(a as u32, b as u32));
+        }
+    }
+
     /// Writes the output at token `at` of `dst`, shifting any token whose context equals `old_base` to `new_base`
     /// on the fly (so rebasing runs in parallel with writing).
     ///

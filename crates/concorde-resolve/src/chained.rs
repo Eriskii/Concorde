@@ -119,7 +119,33 @@ impl Resolved {
     ) -> Result<BodiesBegun, String> {
         let t0 = Instant::now();
         let paths = self.paths_begin(ctx, arena, hyg, count, None, after);
-        Ok(BodiesBegun { paths, t0, split: None })
+        Ok(BodiesBegun { paths, t0, split: None, ready: None })
+    }
+
+    /// Resolves all `bodies` on the CPU twin (byte-identical to the GPU pass) on `threads` threads, returning a
+    /// ready [`BodiesBegun`] so callers waiting later (`World::body_paths`) pay `0.0 ms`.
+    pub fn body_paths_cpu(
+        &self,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        bodies: &[u32],
+        threads: usize,
+    ) -> Result<BodiesBegun, String> {
+        let t0 = Instant::now();
+        let ta = crate::twin::arena(arena, hyg);
+        let tw = crate::twin::resolve_bodies_no_meters(self, &ta, bodies, threads);
+        let out = BodyRes {
+            bodies: bodies.to_vec(),
+            recs: tw.recs,
+            off: tw.off,
+            status: tw.status,
+            gpu_ms: vec![],
+            wall_ms: t0.elapsed().as_secs_f64() * 1e3,
+            fuel: vec![],
+            redone: false,
+        };
+        out.check(tw.count_status).map_err(|e| format!("body paths (CPU twin): {e}"))?;
+        Ok(BodiesBegun { paths: Err(String::new()), t0, split: None, ready: Some(out) })
     }
 
     /// The counting pass of every body's paths, committed (for `body_paths_begin`); `None` if `bodies` is empty.
@@ -177,6 +203,8 @@ pub struct BodiesBegun {
     t0: Instant,
     /// The bodies split between the GPU and the CPU twin (`with_split`).
     split: Option<BodySplit>,
+    /// Pre-resolved result from `Resolved::body_paths_cpu` (zero wait in `finish`).
+    ready: Option<BodyRes>,
 }
 
 impl BodiesBegun {
@@ -202,7 +230,11 @@ impl BodiesBegun {
         hyg: Option<Hygiene>,
         bodies: &[u32],
     ) -> Result<BodyRes, String> {
-        let BodiesBegun { paths, t0, split } = self;
+        let BodiesBegun { paths, t0, split, ready } = self;
+        if let Some(res) = ready {
+            assert_eq!(bodies.len(), res.bodies.len(), "body_paths_cpu: other bodies");
+            return Ok(res);
+        }
         let gpu_bodies = split.as_ref().map_or(bodies, |s| &s.gpu[..]);
         let gpu = paths.and_then(|p| {
             assert_eq!(gpu_bodies.len(), p.nb, "body_paths_begin: other bodies");
@@ -286,7 +318,7 @@ impl BodySplit {
     pub fn run_twin(&mut self, r: &Resolved, arena: &ArenaView, hyg: Option<Hygiene>, threads: usize) {
         if self.twin.is_none() {
             let ta = crate::twin::arena(arena, hyg);
-            self.twin = Some(crate::twin::resolve_bodies(r, &ta, &self.cpu, threads));
+            self.twin = Some(crate::twin::resolve_bodies_no_meters(r, &ta, &self.cpu, threads));
         }
     }
 

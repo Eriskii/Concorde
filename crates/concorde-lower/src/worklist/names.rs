@@ -88,13 +88,9 @@ pub(super) fn symbols(
                 }
             }
             if !missing.is_empty() {
-                cx.sym_cx(|sc| {
-                    for f in missing {
-                        if let Some(k) = p.key_of(f, sc.tcx) {
-                            names[f as usize] = sc.symbol(&k);
-                        }
-                    }
-                });
+                cx.lc.tcx.solver.tcx.freeze();
+                let shared = crate::shards::SymShared::of(cx);
+                shared.mangle_prior(p, &cx.lc.tcx.solver.tcx, &missing, &mut names);
             }
         }
     }

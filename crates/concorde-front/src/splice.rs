@@ -25,7 +25,7 @@ pub use cols::{BgDrop, Cols, Merged, Prefault, local_rules};
 
 use check::{find_unsupported, nested, unsupported};
 use order::ranks;
-use place::{dirty_and_exp_at, head_paths, place};
+use place::{F_DIRTY, F_EXP, dirty_marks, head_paths, place};
 
 use crate::adapt::CrateMap;
 use crate::cfgattr::CfgAttrStats;
@@ -58,13 +58,11 @@ type Row = [u32; 9];
 /// was a child of, in the same file).
 struct Cx<'a> {
     ex: &'a Expander,
-    /// Expansion index of each old node that was expanded (a flat table: a hash lookup per node costs 20 ms).
-    exp_at: &'a [u32],
     /// Position of each expansion in rustc's queue.
     rank: &'a [u32],
     /// Bit per old node: a `mod name;` declaration some loaded file stands for (its new number is wanted).
     want: &'a [u64],
-    /// Per old node, whether its subtree must be walked (`dirty`); a clean one is emitted as one run.
+    /// Per old node: `F_DIRTY` (subtree must be walked) and `F_EXP` (node has an entry in `ex.exp_of`).
     dirty: &'a [AtomicU8],
     rows: Vec<Row>,
     /// Nodes emitted so far (the next local node number).
@@ -101,7 +99,17 @@ impl Cx<'_> {
     /// Whether old node `i`'s subtree must be walked (else it is emitted as one run, `run`).
     #[inline]
     fn is_dirty(&self, i: u32) -> bool {
-        self.dirty[i as usize].load(Ordering::Relaxed) != 0
+        self.dirty[i as usize].load(Ordering::Relaxed) & F_DIRTY != 0
+    }
+
+    /// Expansion index of old node `i`, or `NONE` (gated by `F_EXP` in `dirty` so 99.6% of nodes skip the hash probe).
+    #[inline]
+    pub(super) fn exp_of(&self, i: u32) -> u32 {
+        if self.dirty[i as usize].load(Ordering::Relaxed) & F_EXP == 0 {
+            NONE
+        } else {
+            self.ex.exp_of.get(&i).copied().unwrap_or(NONE)
+        }
     }
 
     /// Emits the clean subtree of old node `i` under `parent` as one run, its nodes flagged `flags`.
@@ -143,7 +151,7 @@ impl Cx<'_> {
             return;
         }
         let kd = ex.arena.kind(old as usize);
-        let exp = self.exp_at[old as usize];
+        let exp = self.exp_of(old);
         // An expanded call, or an item an attribute macro replaced (its expansion has the macro's id; a derive's has
         // none): the output follows in the call's place.
         if exp != NONE
@@ -247,22 +255,21 @@ struct Walked {
     glob_err: u32,
 }
 
-type Shared<'a> = (&'a Expander, &'a [u32], &'a [u32], &'a [u64], &'a [AtomicU8], &'a deleg::Globs);
+type Shared<'a> = (&'a Expander, &'a [u32], &'a [u64], &'a [AtomicU8], &'a deleg::Globs);
 
 /// Walks one file's subtree on the calling worker.
 fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
-    let (ex, exp_at, rank, want, dirty, globs) = *c;
+    let (ex, rank, want, dirty, globs) = *c;
     let root = ld.file_node[fi as usize];
     let i = root as usize;
     let a = &ex.arena;
     let est = (a.size[i] as usize / 16).clamp(16, 4096);
     let (rows, decls, leaves) = (Vec::with_capacity(est), vec![], vec![]);
     let (n, in_impl_hdr, dead, items, bodies, glob_err) = (0, false, 0, 0, 0, NONE);
-    let mut cx =
-        Cx { ex, exp_at, rank, want, dirty, rows, n, in_impl_hdr, decls, dead, items, bodies, leaves, globs, glob_err };
+    let mut cx = Cx { ex, rank, want, dirty, rows, n, in_impl_hdr, decls, dead, items, bodies, leaves, globs, glob_err };
     cx.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0, 1]);
     // A crate root's own expansion (the test harness, `Expander::expand_test_harness`): its items after the root's.
-    let exp = exp_at[i];
+    let exp = cx.exp_of(root);
     let made = (exp != NONE).then(|| ex.expansions[exp as usize].root).filter(|&r| r != NONE);
     cx.children(a.children(i).chain(made.into_iter().flat_map(|r| a.children(r as usize))), 0);
     cx.rows[0][2] = cx.n;
@@ -291,9 +298,24 @@ pub fn splice(
     if cols.cap() < n_old {
         return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
     }
-    // The expansion order (`ranks`, about 1 ms on its threads) beside the fused flat table of expansions + dirty marks
-    // (`dirty_and_exp_at`, on the expander's pool), the files, and the nodes the walk keeps: pass 1 needs them all.
-    let ((exp_at, order, want, opaque, local, dirty, any_glob), rank) = std::thread::scope(|s| {
+    // Allocate `old` up front and prefault its pages on one normal-QoS thread across BOTH `(ranks + dirty_marks)` and
+    // Pass 1 (~3.5 ms of overlap), so Pass 2 never stalls waiting on page faults or contends on XNU's `vm_map` lock.
+    let mut old = Vec::<u32>::with_capacity(n_old);
+    let (order, want, opaque, local, dirty, rank, by_size, walked) = std::thread::scope(|s| {
+        if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
+            let old_addr = old.as_mut_ptr() as usize;
+            let touch_len = if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 };
+            s.spawn(move || {
+                let step = (concorde_cpu::page_size() / std::mem::size_of::<u32>()).max(1);
+                let ptr = old_addr as *mut u32;
+                for idx in (0..touch_len).step_by(step) {
+                    // SAFETY: `idx < touch_len <= old.capacity()` and nothing reads/writes `old` until Pass 2 (after scope).
+                    unsafe { std::ptr::write_volatile(ptr.add(idx), 0) };
+                }
+            });
+        }
+        // The expansion order (`ranks`, about 1 ms on its threads) beside the dirty/expanded marks (`dirty_marks`, on
+        // the expander's pool), the files, and the nodes the walk keeps: pass 1 needs them all.
         let h = s.spawn(|| ranks(ex));
         // Files by crate, in load order.
         let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
@@ -336,51 +358,28 @@ pub fn splice(
                 want[d >> 6] |= 1 << (d & 63);
             }
         }
-        let (exp_at, dirty, any_glob) = {
+        let (dirty, any_glob) = {
             let _span = concorde_cpu::trace::span("splice: dirty");
-            dirty_and_exp_at(ex)
+            dirty_marks(ex)
         };
         let rank = h.join().expect("splice: ranks thread panicked");
-        ((exp_at, order, want, opaque, local, dirty, any_glob), rank)
-    });
-    let globs = deleg::Globs::new(ex, any_glob);
-    let shared = (ex, &exp_at[..], &rank[..], &want[..], &dirty[..], &globs);
-    // Biggest files first (by the loaded size; expansions only add to it).
-    let mut by_size: Vec<usize> = (0..order.len()).collect();
-    by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
-    // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept in disjoint lock-free slots.
-    // Concurrently prefault `old` on one `Qos::Utility` helper thread so Pass 2 never contends across 16 workers on
-    // XNU's per-VM-object page-fault lock.
-    let mut old = Vec::<u32>::with_capacity(n_old);
-    let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
-    let walked_ptr = Dst(walked.as_mut_ptr());
-    let run_pass1 = || {
+        let globs = deleg::Globs::new(ex, any_glob);
+        let shared = (ex, &rank[..], &want[..], &dirty[..], &globs);
+        // Biggest files first (by the loaded size; expansions only add to it).
+        let mut by_size: Vec<usize> = (0..order.len()).collect();
+        by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
+        // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept in disjoint lock-free slots.
+        let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
+        let walked_ptr = Dst(walked.as_mut_ptr());
         ex.pool.for_each_claimed(by_size.len(), 0, |k| {
             let j = by_size[k];
             let w = emit(&shared, ld, order[j].1);
             // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
             unsafe { walked_ptr.write(j, Some(w)) };
         });
-    };
-    if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
-        let old_addr = old.as_mut_ptr() as usize;
-        let touch_len = if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 };
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                concorde_cpu::Qos::Utility.set_current();
-                let step = (concorde_cpu::page_size() / std::mem::size_of::<u32>()).max(1);
-                let ptr = old_addr as *mut u32;
-                for idx in (0..touch_len).step_by(step) {
-                    // SAFETY: `idx < touch_len <= old.capacity()` and Pass 1 does not access `old`; scope joins before Pass 2.
-                    unsafe { std::ptr::write_volatile(ptr.add(idx), 0) };
-                }
-            });
-            run_pass1();
-        });
-    } else {
-        run_pass1();
-    }
-    let walked: Vec<Walked> = walked.into_iter().map(|w| w.expect("every file walked")).collect();
+        let walked: Vec<Walked> = walked.into_iter().map(|w| w.expect("every file walked")).collect();
+        (order, want, opaque, local, dirty, rank, by_size, walked)
+    });
     let loc_str = |o: usize| {
         ex.arena
             .tok_lo
@@ -409,6 +408,8 @@ pub fn splice(
     // Pass 2: every file's rows and runs written in place.
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     let head_cap = AtomicUsize::new(0);
+    let mut head_leaves_per_file: Vec<Vec<u32>> = vec![Vec::new(); order.len()];
+    let head_leaves_ptr = Dst(head_leaves_per_file.as_mut_ptr());
     // The first node (lowest) of a file whose nodes do not nest.
     let bad = AtomicUsize::new(usize::MAX);
     let unsup = AtomicUsize::new(usize::MAX);
@@ -443,7 +444,12 @@ pub fn splice(
             if any_pin && let Some(at) = find_unsupported(head, parent, b as usize) {
                 unsup.fetch_min(b as usize + at, Ordering::Relaxed);
             }
-            head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
+            let (hc, hl) = head_paths(head, size, flags, &w.leaves, b);
+            if hc > 0 {
+                head_cap.fetch_add(hc, Ordering::Relaxed);
+                // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
+                unsafe { head_leaves_ptr.write(j, hl) };
+            }
         });
         // SAFETY: every element below `total` was written (`for_each_claimed` returned).
         unsafe { old.set_len(total as usize) };
@@ -466,16 +472,19 @@ pub fn splice(
     let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total_decls, Default::default());
     // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
     let mut body_leaves: Vec<u32> = Vec::with_capacity(total_leaves);
-    for (w, &b) in walked.iter().zip(&base) {
+    let total_head_leaves: usize = head_leaves_per_file.iter().map(Vec::len).sum();
+    let mut head_leaves: Vec<u32> = Vec::with_capacity(total_head_leaves);
+    for ((w, &b), hl) in walked.iter().zip(&base).zip(head_leaves_per_file) {
         for &(o, l) in &w.decls {
             decl_new.insert(o, l + b);
         }
         body_leaves.extend(w.leaves.iter().map(|&l| l + b));
+        head_leaves.extend(hl);
     }
     let bg_drop = if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
         BgDrop::new(Some(std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
-            drop((walked, exp_at, dirty, rank, want));
+            drop((walked, dirty, rank, want));
         })))
     } else {
         drop(walked);
@@ -508,6 +517,7 @@ pub fn splice(
         cfg_attr,
         bodies,
         body_leaves,
+        head_leaves,
         head_cap: head_cap.into_inner(),
         opaque_defs,
         local_rules_defs,

@@ -2,7 +2,7 @@
 //! segment words of a path node, the per-thread cache of first-segment lookups, and the resolution of a path from its
 //! words.
 
-use super::bodies::{is_def_kind, kk};
+use super::bodies::kk;
 use super::look::{LK_FOUND, Tab};
 use super::paths::{
     Arena, PATH_MAX_SEGS, PathOut, def_of_node0, first_named, qself_finish, resolve_qself, resolve_segs, resolve_tail,
@@ -174,26 +174,78 @@ pub(super) fn module_scope(t: &Tab<'_>, nested: bool, nested_def: u32, mm: u32) 
     (dm != NONE && dm != mm).then_some(dm)
 }
 
-/// `block_has_scope_items`: whether block `blk` declares an item or a `use` (every child is looked at).
-pub(super) fn block_has_scope_items(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Meter) -> bool {
+const BS_TYPE: u32 = 1;
+const BS_VAL: u32 = 2;
+const BS_EXT: u32 = 4;
+const BS_USE_EXPL: u32 = 8;
+const BS_USE_GLOB: u32 = 16;
+const BS_ALL: u32 = 31;
+
+/// `block_scope_mask`: bitmask of scope items/uses declared directly in block `blk` (0 when none).
+pub(super) fn block_scope_mask(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Meter) -> u32 {
     let end = blk.wrapping_add(a.size(blk));
     let mut c = blk + 1;
-    let (mut f, mut r) = (0u32, false);
+    let (mut f, mut mask) = (0u32, 0u32);
     while c < end {
         f += 1;
         if f > fuel::KIDS {
             *o |= ovf::FUEL;
+            mask = BS_ALL;
             break;
         }
-        let x = a.kind(c);
-        if (is_def_kind(x) && x != kk(k::MACRO_RULES) && x != kk(k::IMPL)) || x == kk(k::USE) {
-            r = true;
+        let cur = c;
+        c = c.wrapping_add(a.size(cur));
+        let x = a.kind(cur);
+        if x == kk(k::EXTERN_BLOCK) {
+            mask |= BS_TYPE | BS_VAL;
+        } else if x == kk(k::EXTERN_CRATE) {
+            mask |= BS_EXT;
+        } else if x == kk(k::USE) {
+            if mask & (BS_USE_EXPL | BS_USE_GLOB) != (BS_USE_EXPL | BS_USE_GLOB) {
+                let uend = cur.wrapping_add(a.size(cur));
+                let mut lf = cur + 1;
+                let mut fi = 0u32;
+                while lf < uend {
+                    fi += 1;
+                    if fi > fuel::KIDS {
+                        *o |= ovf::FUEL;
+                        mask |= BS_USE_EXPL | BS_USE_GLOB;
+                        break;
+                    }
+                    let leaf = lf;
+                    lf += 1;
+                    if a.kind(leaf) != kk(k::USE_TREE) {
+                        continue;
+                    }
+                    let fl = a.flags(leaf);
+                    if fl & k::F_GROUP != 0 {
+                        continue;
+                    }
+                    mask |= if fl & k::F_GLOB != 0 { BS_USE_GLOB } else { BS_USE_EXPL };
+                    if mask & (BS_USE_EXPL | BS_USE_GLOB) == (BS_USE_EXPL | BS_USE_GLOB) {
+                        break;
+                    }
+                }
+                m.note(class::KIDS, fi);
+            }
+        } else {
+            if is_type_item(x) {
+                mask |= BS_TYPE;
+            }
+            if x == kk(k::FN)
+                || x == kk(k::CONST)
+                || x == kk(k::STATIC)
+                || (x == kk(k::STRUCT) && a.flags(cur) & k::F_NAMED == 0)
+            {
+                mask |= BS_VAL;
+            }
+        }
+        if mask == BS_ALL {
             break;
         }
-        c = c.wrapping_add(a.size(c));
     }
     m.note(class::KIDS, f);
-    r
+    mask
 }
 
 /// `tree_segs`: the leading path segments of use tree `t`.
@@ -277,7 +329,7 @@ fn resolve_block_use_segs(
     t: &Tab<'_>,
     a: &Arena<'_>,
     d0: &[[u32; 4]],
-    blocks: &[u32],
+    blocks: &[(u32, u32)],
     d: u32,
     mm: u32,
     cr: u32,
@@ -300,12 +352,16 @@ fn resolve_block_use_segs(
             break;
         }
         let ns0 = if n == 1 { ns_last } else { NS_TYPE };
+        let need_item = if ns0 == NS_TYPE { BS_TYPE } else { BS_VAL };
         let mut first = 0u32;
         let mut q = cur_nb;
         while q > 0 && first == 0 {
-            first = block_item(a, d0, blocks[q - 1], cur[0], ns0, o, m);
-            if first == 0 && ns0 == NS_TYPE {
-                first = block_extern_crate(t, a, blocks[q - 1], cur[0], cr, o, m);
+            let (blk, bm) = blocks[q - 1];
+            if bm & need_item != 0 {
+                first = block_item(a, d0, blk, cur[0], ns0, o, m);
+            }
+            if first == 0 && ns0 == NS_TYPE && bm & BS_EXT != 0 {
+                first = block_extern_crate(t, a, blk, cur[0], cr, o, m);
             }
             q -= 1;
         }
@@ -321,7 +377,11 @@ fn resolve_block_use_segs(
         let mut found_use = false;
         let mut q = cur_nb;
         'blocks: while q > 0 && !found_use {
-            let blk = blocks[q - 1];
+            let (blk, bm) = blocks[q - 1];
+            if bm & BS_USE_EXPL == 0 {
+                q -= 1;
+                continue;
+            }
             let end = blk.wrapping_add(a.size(blk));
             let mut c = blk + 1;
             let mut fo = 0u32;
@@ -406,7 +466,7 @@ pub(super) fn use_leaf_res(
     a: &Arena<'_>,
     d0: &[[u32; 4]],
     leaf: u32,
-    blocks: &[u32],
+    blocks: &[(u32, u32)],
     d: u32,
     mm: u32,
     cr: u32,
@@ -432,7 +492,7 @@ fn block_use(
     t: &Tab<'_>,
     a: &Arena<'_>,
     d0: &[[u32; 4]],
-    blocks: &[u32],
+    blocks: &[(u32, u32)],
     name: u32,
     ns: u32,
     glob: bool,
@@ -443,7 +503,7 @@ fn block_use(
     o: &mut u32,
     m: &mut Meter,
 ) -> u32 {
-    let Some(&blk) = blocks.last() else { return 0 };
+    let Some(&(blk, _)) = blocks.last() else { return 0 };
     let end = blk.wrapping_add(a.size(blk));
     let mut c = blk + 1;
     let (mut fo, mut r) = (0u32, 0u32);
@@ -619,7 +679,7 @@ fn scope_first(
     a: &Arena<'_>,
     d0: &[[u32; 4]],
     nc: &mut NameCache,
-    blocks: &[u32],
+    blocks: &[(u32, u32)],
     d: u32,
     dd: u32,
     mm: u32,
@@ -635,24 +695,28 @@ fn scope_first(
 ) -> u32 {
     let single_ty = n == 1 && ns_last == NS_TYPE;
     let x = ns0 | (single_ty as u32) << 2;
-    let top = blocks.last().copied().unwrap_or(NONE);
+    let top = blocks.last().map_or(NONE, |b| b.0);
     let slot = (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (NAME_CACHE - 1);
     if nc.key[slot] == [w0, x, dd, top] {
         *flags |= nc.val[slot][1];
         return nc.val[slot][0];
     }
+    let need_item = if ns0 == NS_TYPE { BS_TYPE } else { BS_VAL };
     let mut first = 0u32;
     let mut fl = 0u32;
     let mut r = blocks.len();
     while r > 0 && first == 0 {
-        first = block_item(a, d0, blocks[r - 1], w0, ns0, o, m);
-        if first == 0 && ns0 == NS_TYPE {
-            first = block_extern_crate(t, a, blocks[r - 1], w0, cr, o, m);
+        let (blk, bm) = blocks[r - 1];
+        if bm & need_item != 0 {
+            first = block_item(a, d0, blk, w0, ns0, o, m);
         }
-        if first == 0 {
+        if first == 0 && ns0 == NS_TYPE && bm & BS_EXT != 0 {
+            first = block_extern_crate(t, a, blk, w0, cr, o, m);
+        }
+        if first == 0 && bm & BS_USE_EXPL != 0 {
             first = block_use(t, a, d0, &blocks[..r], w0, ns0, false, d, mm, cr, ed, o, m);
         }
-        if first == 0 {
+        if first == 0 && bm & BS_USE_GLOB != 0 {
             first = block_use(t, a, d0, &blocks[..r], w0, ns0, true, d, mm, cr, ed, o, m);
         }
         r -= 1;
@@ -661,7 +725,10 @@ fn scope_first(
         // A const item or const parameter used as a generic argument.
         let mut r = blocks.len();
         while r > 0 && first == 0 {
-            first = block_item(a, d0, blocks[r - 1], w0, NS_VALUE, o, m);
+            let (blk, bm) = blocks[r - 1];
+            if bm & BS_VAL != 0 {
+                first = block_item(a, d0, blk, w0, NS_VALUE, o, m);
+            }
             r -= 1;
         }
     }
@@ -683,7 +750,7 @@ pub(super) fn resolve_words(
     wd: &Words,
     mut first: u32,
     nc: &mut NameCache,
-    blocks: &[u32],
+    blocks: &[(u32, u32)],
     d: u32,
     dd: u32,
     mm: u32,

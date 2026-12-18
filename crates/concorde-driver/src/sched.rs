@@ -252,13 +252,14 @@ pub(crate) struct CoCheckOut {
     pub body_kind: Vec<(u32, bool)>,
     pub roots: Vec<u32>,
     pub ex_copy: Option<Expander>,
+    pub link_frameworks: Vec<String>,
     pub prepared: usize,
     pub prep_ms: f64,
     pub check_ms: f64,
 }
 
 /// Runs the type check (and ADT table) beside driver-thread signature-const prep, GPU-lock release, lowering module
-/// allocation, root selection, and optional expander copy for shared-world host builds.
+/// allocation, root selection, `#[link(kind = "framework")]` scan, and optional expander copy for shared-world hosts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn co_check<'w>(
     sched: PhaseSched,
@@ -276,6 +277,9 @@ pub(crate) fn co_check<'w>(
     from_host_def: &(dyn Fn(u32) -> bool + Sync),
     split_copy: bool,
     check_only: bool,
+    main_only_lower: bool,
+    want_score: bool,
+    link_libs: Option<&[concorde_lower::inst::LibKrate]>,
 ) -> CoCheckOut {
     let prep_ms = ms(prep_t0);
     let tc = Instant::now();
@@ -291,7 +295,7 @@ pub(crate) fn co_check<'w>(
     let after = |tcx: &mut concorde_ty::solve_cpu::Tcx, envs, next: &mut u32| beside.check(facts, sw, envs, tcx, next);
     let after: &AfterImport<'_> = &after;
 
-    let (((tr, shared, new_tcx), adts), (sig, ahead, (body_kind, roots), ex_copy)) = sched.co_run(
+    let (((tr, shared, new_tcx), adts), (sig, ahead, (body_kind, roots), ex_copy, link_frameworks)) = sched.co_run(
         || {
             let give = SigGive(&beside);
             let s = trace::span("signature consts: prepare (beside the check)");
@@ -304,17 +308,33 @@ pub(crate) fn co_check<'w>(
                 concorde_gpu::release_lock_when_idle();
             }
             if check_only {
-                return (sig, Ahead::default(), (vec![], vec![]), None);
+                return (sig, Ahead::default(), (vec![], vec![]), None, vec![]);
             }
-            let _sp = trace::span("lowering's roots (beside the check)");
-            let pre_roots = roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice());
-            drop(_sp);
-            let ahead = Ahead::make_for(refs.ctx, threads, pre_roots.1.len(), pre_roots.0.len());
+            let total_defs = defs.len() + host_defs.len() + fails.len();
+            let pre_roots = if main_only_lower {
+                let bk = if want_score {
+                    defs.iter().chain(host_defs).chain(&fails).map(|&d| (d, is_const(sw, d))).collect()
+                } else {
+                    vec![]
+                };
+                (bk, vec![])
+            } else {
+                let _sp = trace::span("lowering's roots (beside the check)");
+                roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice())
+            };
+            let ahead = Ahead::make_for(refs.ctx, threads, pre_roots.1.len(), total_defs);
+            let link_frameworks = match link_libs {
+                Some(libs) => {
+                    let _sp = trace::span("native: link_frameworks (beside the check)");
+                    crate::native::link_frameworks(&dump.c.parsed.ast, ex, facts, sw, libs)
+                }
+                None => vec![],
+            };
             let ex_copy = split_copy.then(|| {
                 let _sp = trace::span("copy expander for host lowering (beside the check)");
                 ex.reading_copy()
             });
-            (sig, ahead, pre_roots, ex_copy)
+            (sig, ahead, pre_roots, ex_copy, link_frameworks)
         },
         move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
     );
@@ -334,6 +354,7 @@ pub(crate) fn co_check<'w>(
         body_kind,
         roots,
         ex_copy,
+        link_frameworks,
         prepared,
         prep_ms,
         check_ms: ms(tc),

@@ -192,6 +192,7 @@ impl Expander {
     pub(crate) fn kill_scan(&mut self, ranges: Vec<(usize, usize)>) {
         let mut ranges = ranges;
         let mut all_chunks: Vec<(usize, usize)> = vec![];
+        let mut macro_nodes: Vec<u32> = vec![];
         let mut linked_wave = false;
         while !ranges.is_empty() {
             self.dead.resize(self.arena.len(), 0);
@@ -204,10 +205,11 @@ impl Expander {
                 }
             }
             let n = chunks.len();
+            let total_nodes: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
             // Fused cfg + classify + use-prescan pass: one memory sweep over the arena chunks. Any events whose nodes
             // (or derive attributes) are killed by this wave's `#[cfg]` results are filtered after `self.dead` updates.
             let collect_uses = !linked_wave && ranges.len() == 1;
-            let results: Vec<ScanResult> = if n < PAR_CHUNKS {
+            let results: Vec<ScanResult> = if n < PAR_CHUNKS || total_nodes < PAR_CHUNKS * CHUNK {
                 chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses)).collect()
             } else {
                 let mut out: Vec<ScanResult> = (0..n).map(|_| Default::default()).collect();
@@ -251,19 +253,9 @@ impl Expander {
                     self.dead[i as usize] == 0 && (!matches!(ev, Ev::Derive) || self.has_derive(i as usize))
                 });
             }
-            // Macro definitions compile independently; they are added in node order.
-            let mut decl_of: Vec<Option<MacroDecl>> =
-                evs.iter().filter(|e| matches!(e.1, Ev::Macro)).map(|e| self.macro_decl(e.0 as usize)).collect();
-            let to_compile: Vec<&MacroDecl> = decl_of.iter().flatten().collect();
-            let mut compiled = self.compile_decls(&to_compile).into_iter();
-            decl_of.reverse();
             for (i, ev) in evs {
                 match ev {
-                    Ev::Macro => {
-                        if let Some(d) = decl_of.pop().unwrap() {
-                            self.commit_macro(d, compiled.next().unwrap());
-                        }
-                    }
+                    Ev::Macro => macro_nodes.push(i),
                     // A call that was expanded already (chained, see `chain.rs`) has its expansion attached.
                     Ev::Call => {
                         if !self.exp_of.contains_key(&i) {
@@ -283,6 +275,20 @@ impl Expander {
                 .collect();
             linked_wave = true;
         }
+        // Compile all macro definitions discovered across every wave in one parallel batch (before `attr_scan`),
+        // committing them in exact wave/node order.
+        if !macro_nodes.is_empty() {
+            let decls: Vec<MacroDecl> = macro_nodes
+                .into_iter()
+                .filter(|&n| self.dead[n as usize] == 0)
+                .filter_map(|n| self.macro_decl(n as usize))
+                .collect();
+            let to_compile: Vec<&MacroDecl> = decls.iter().collect();
+            let compiled = self.compile_decls(&to_compile);
+            for (d, r) in decls.into_iter().zip(compiled) {
+                self.commit_macro(d, r);
+            }
+        }
         // Scan attribute macros after all reachable submodule files have been linked and cfg-evaluated, so
         // `resolve_path` / `with_renames` never scans unlinked preloaded files.
         self.attr_scan(&all_chunks);
@@ -291,12 +297,12 @@ impl Expander {
     /// Compiles the definitions, on the pool if there are enough of them.
     fn compile_decls(&self, decls: &[&MacroDecl]) -> Vec<Result<Program, crate::compile::CompileError>> {
         let n = decls.len();
-        if n < 24 {
+        if n < 8 {
             return decls.iter().map(|d| self.compile_decl(d)).collect();
         }
         let mut slots: Vec<Option<Result<Program, crate::compile::CompileError>>> = (0..n).map(|_| None).collect();
         let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
-        self.pool.for_each_claimed(n, 24, |j| {
+        self.pool.for_each_claimed(n, 8, |j| {
             let r = self.compile_decl(decls[j]);
             // SAFETY: index `j` is claimed once and exclusively owns `slots[j]`.
             unsafe { slot_ptr.write(j, Some(r)) };

@@ -552,14 +552,24 @@ impl Expander {
         // the output `FILE` root (`a.children(r)`), so check direct children first (skipping `impl`/`fn` bodies in
         // O(1) via `size` and avoiding per-parent `FxMap` allocations), falling back to a full subtree scan only if
         // any call was not a direct child.
-        let mut by_parent: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        let mut chained: Vec<(usize, usize)> = Vec::new();
         for (j, o) in outs.iter().enumerate() {
             if o.chain_of != NONE {
-                by_parent.entry(starts.partition_point(|&s| s <= o.chain_of) - 1).or_default().push(j);
+                chained.push((starts.partition_point(|&s| s <= o.chain_of) - 1, j));
             }
         }
+        chained.sort_unstable();
         let mut direct: Vec<(u32, u32)> = Vec::new();
-        for (pj, js) in by_parent {
+        let mut nodes: concorde_cpu::FxMap<u32, u32> = Default::default();
+        let mut ci = 0usize;
+        while ci < chained.len() {
+            let pj = chained[ci].0;
+            let mut ce = ci + 1;
+            while ce < chained.len() && chained[ce].0 == pj {
+                ce += 1;
+            }
+            let js = &chained[ci..ce];
+            ci = ce;
             direct.clear();
             let r_opt = (root_of[pj] != NONE).then_some(root_of[pj] as usize);
             if let Some(r) = r_opt {
@@ -573,12 +583,12 @@ impl Expander {
                 }
             }
             let all_direct = r_opt.is_some()
-                && js.iter().all(|&j| {
+                && js.iter().all(|&(_, j)| {
                     let pt = outs[j].path_tok;
                     direct.iter().any(|&(t, _)| t == pt)
                 });
             if all_direct {
-                for j in js {
+                for &(_, j) in js {
                     let pt = outs[j].path_tok;
                     let node = direct.iter().rev().find(|&&(t, _)| t == pt).unwrap().1;
                     outs[j].node = node;
@@ -588,7 +598,7 @@ impl Expander {
                 }
                 continue;
             }
-            let mut nodes: concorde_cpu::FxMap<u32, u32> = Default::default();
+            nodes.clear();
             if let Some(r) = r_opt {
                 let a = &self.arena;
                 for n in r..a.end(r) {
@@ -599,7 +609,7 @@ impl Expander {
                     }
                 }
             }
-            for j in js {
+            for &(_, j) in js {
                 let node = match nodes.get(&outs[j].path_tok) {
                     Some(&n) => n,
                     None => {
@@ -616,6 +626,8 @@ impl Expander {
             }
         }
         let first_exp = self.expansions.len();
+        self.expansions.reserve(outs.len());
+        self.exp_of.reserve(outs.len());
         for o in outs.iter() {
             let idx = self.expansions.len() as u32;
             self.expansions.push(Exp {

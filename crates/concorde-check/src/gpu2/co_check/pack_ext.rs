@@ -1,7 +1,9 @@
 //! Wave 4 `co_check` expression/pattern extensions: simple `E_MATCH`, `PAT_PATH`/`PAT_IDENT` def patterns, and unique
 //! inherent no-predicate `E_METHOD` calls with exact receiver adjustments.
 
-use super::known::{block_diverges_exact, block_has_tail, can_allow_ref_reborrow, expr_known_ty, has_angle_seg};
+use super::known::{
+    bind_pat_known, block_diverges_exact, block_has_tail, can_allow_ref_reborrow, expr_known_ty, has_angle_seg,
+};
 use super::pack::Packer;
 use super::ty::{
     field_visible, has_const_params, is_closed, is_sig_clean, lower_seg_args, lower_simple_ty, no_preds, suffix_ty,
@@ -14,6 +16,20 @@ use concorde_ty::consts::{fnh, tk, ty};
 
 impl Packer<'_> {
     pub(super) fn pack_pat(&mut self, n: u32, kd: u16, t: u32) -> Option<()> {
+        let p = self.b.parent[n as usize];
+        if kd == k::PAT_PATH
+            && p != NONE
+            && p + 1 == n
+            && matches!(self.b.kind[p as usize], k::PAT_STRUCT | k::PAT_TUPLE_STRUCT)
+        {
+            return Some(());
+        }
+        if kd == k::PAT_FIELD && p != NONE && self.b.kind[p as usize] == k::PAT_STRUCT {
+            return Some(());
+        }
+        if kd == k::PAT_REST && p != NONE && matches!(self.b.kind[p as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT) {
+            return Some(());
+        }
         if self.b.alias[n as usize] != NONE || self.bm[n as usize] != 0 {
             return None;
         }
@@ -84,6 +100,8 @@ impl Packer<'_> {
                 self.pairs.push((self.pexp_var[n as usize], tt, 0));
                 self.pairs.push((t, self.pexp_var[n as usize], 0));
             }
+            k::PAT_TUPLE_STRUCT => self.pack_pat_tuple_struct(n, t)?,
+            k::PAT_STRUCT => self.pack_pat_struct(n, t)?,
             _ => return None,
         }
         Some(())
@@ -173,6 +191,7 @@ impl Packer<'_> {
             return None;
         }
         let scrut_ty = self.v_ty[kids[0] as usize];
+        let scrut_known = expr_known_ty(self.f, self.w, self.tcx, self.b, kids[0], &self.local_ty, 0);
         let mut non_div = 0usize;
         for &a in &kids[1..] {
             if self.b.kind[a as usize] != k::ARM || self.b.fl(a) & k::F_HAS_GUARD != 0 {
@@ -183,6 +202,14 @@ impl Packer<'_> {
                 return None;
             }
             let (pat, body) = (ak[0], ak[1]);
+            if let Some(sk) = scrut_known {
+                if matches!(self.tcx.kind(sk), tk::REF | tk::REF_MUT)
+                    && matches!(self.b.kind[pat as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE)
+                {
+                    return None;
+                }
+                bind_pat_known(self.f, self.w, self.b, self.tcx, pat, sk, &mut self.local_ty);
+            }
             self.pairs.push((self.pexp_var[pat as usize], scrut_ty, 0));
             self.bm[pat as usize] = 0;
             if self.b.kind[body as usize] == k::E_BLOCK
@@ -247,7 +274,7 @@ impl Packer<'_> {
         false
     }
 
-    fn unstable_here(&self, item: u32) -> bool {
+    pub(super) fn unstable_here(&self, item: u32) -> bool {
         let Some(feat) = self.f.unstable.get(&item) else {
             return false;
         };

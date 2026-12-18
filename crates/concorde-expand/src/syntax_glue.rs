@@ -21,7 +21,6 @@ pub struct Syn {
     /// One thread, for small parses.
     small: Pool,
     opts: CpuOptions,
-    iota: Vec<u32>,
 }
 
 impl Syn {
@@ -45,7 +44,7 @@ impl Syn {
         let mut opts = CpuOptions::exact();
         opts.need_rec = false;
         opts.need_bodies = false;
-        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: Pool::new(1), opts, iota: vec![] })
+        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: Pool::new(1), opts })
     }
 
     /// A job that faults in, on `threads` threads of a pool of its own, the memory a parse of about `tokens` tokens in
@@ -76,10 +75,9 @@ impl Syn {
         std::thread::spawn(move || {
             let _span = concorde_cpu::trace::span("early bodies on the CPU twin (bg)");
             let n = kind.len();
-            let iota: Vec<u32> = (0..n as u32).collect();
             let mut fs = starts;
             fs.push(n as u32);
-            let toks = Tokens { kind: &kind, flags: &flags, lo: &iota, aux: &aux, file_start: &fs };
+            let toks = Tokens { kind: &kind, flags: &flags, lo: &[], aux: &aux, file_start: &fs };
             static BG_PARSER: std::sync::OnceLock<Result<CpuParser<'static>, String>> = std::sync::OnceLock::new();
             let parser = BG_PARSER.get_or_init(|| CpuParser::new(program)).as_ref().map_err(Clone::clone)?;
             opts.file_entry = entries;
@@ -103,13 +101,6 @@ impl Syn {
     /// Puts the workers of this parser's pool in `qos` (the calling thread keeps its class).
     pub fn set_qos(&self, qos: concorde_cpu::Qos) {
         self.pool.get().set_qos_others(qos);
-    }
-
-    fn iota(&mut self, n: usize) {
-        if self.iota.len() < n + 1 {
-            let from = self.iota.len() as u32;
-            self.iota.extend(from..(n as u32 + 1));
-        }
     }
 
     pub fn parse(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
@@ -142,10 +133,10 @@ impl Syn {
         deep: bool,
     ) -> Result<Parsed, String> {
         let n = kind.len();
-        self.iota(n);
-        let mut fs = starts.to_vec();
+        let mut fs = Vec::with_capacity(starts.len() + 1);
+        fs.extend_from_slice(starts);
         fs.push(n as u32);
-        let toks = Tokens { kind, flags, lo: &self.iota[..n], aux, file_start: &fs };
+        let toks = Tokens { kind, flags, lo: &[], aux, file_start: &fs };
         let pool = if n <= SMALL_PARSE { &self.small } else { self.pool.get() };
         let mut opts = self.opts.clone();
         opts.file_entry = entries.to_vec();

@@ -164,6 +164,9 @@ impl Expander {
                 // SAFETY: `Pool::run_claimed` assigns each active worker a distinct `id` in `0..threads` (`lanes` has
                 // `threads + 1` slots, and no other reference to `lanes` exists during `run_claimed`).
                 let lane = unsafe { lane_ptr.get_mut(id) };
+                if lane.toks.kind.capacity() < 8192 {
+                    lane.toks.reserve(8192);
+                }
                 let mut memo = super::scope::ResolveCtxMemo::default();
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);

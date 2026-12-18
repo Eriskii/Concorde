@@ -65,11 +65,13 @@ fn builtin_ctxs(id: u32) -> u32 {
     }
 }
 
-/// The plan of one call of a round (`plan_calls`).
+/// The plan of one call of a round (`plan_calls` / `builtins_planned`).
 enum CallPlan {
     Rules(Planned),
     /// A builtin's plan, and whether it failed (its effects up to the failure are applied all the same).
     Builtin(BuiltinPlan, Result<(), String>),
+    /// A pre-read `include!()` file (lexed together in one `CpuLexer` batch by `builtins_planned`).
+    Include(Result<(std::path::PathBuf, Vec<u8>), String>),
 }
 
 /// An output placed at the end of the token buffer, to be written by `flush`: its first token and what it is (a
@@ -564,7 +566,11 @@ impl Expander {
             for i in lo_i..hi_i {
                 let (_, m, call) = calls[i];
                 let id = self.macros[m as usize].builtin;
-                if !builtins::is_item(id) {
+                if id == builtins::BI_INCLUDE {
+                    let r = builtins::read_include(self, &call);
+                    // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `plans`.
+                    unsafe { slot_ptr.write(i, Some(CallPlan::Include(r))) };
+                } else if !builtins::is_item(id) {
                     let mut p = BuiltinPlan::new(bases[i]);
                     let r = builtins::plan_builtin(self, m, id, &call, &mut p);
                     // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `plans`.
@@ -572,14 +578,110 @@ impl Expander {
                 }
             }
         });
+        // Batch-lex all successfully pre-read `include!()` files in one `CpuLexer` call (1 pool job + 1 `Regions`
+        // mapping instead of one per file), interning symbols on demand in exact commit/token order below.
+        let mut inc_bytes: Vec<u8> = Vec::new();
+        let mut inc_fs: Vec<u32> = vec![0u32];
+        let mut inc_slots: Vec<Option<usize>> = vec![None; calls.len()];
+        let mut total_inc_bytes = 0usize;
+        for (i, plan) in plans.iter().enumerate() {
+            if let Some(CallPlan::Include(Ok((_, bytes)))) = plan {
+                inc_slots[i] = Some(inc_fs.len() - 1);
+                total_inc_bytes += bytes.len();
+                inc_fs.push(total_inc_bytes as u32);
+            }
+        }
+        let mut inc_lex: Option<Result<(concorde_lex::cpu::CpuLexOutput, Vec<u32>), String>> = if inc_fs.len() > 1 {
+            inc_bytes.reserve(total_inc_bytes);
+            for plan in &plans {
+                if let Some(CallPlan::Include(Ok((_, bytes)))) = plan {
+                    inc_bytes.extend_from_slice(bytes);
+                }
+            }
+            let mut limits = concorde_lex::LexLimits::for_source(inc_bytes.len());
+            limits.token_capacity = (inc_bytes.len() / 2).max(4096);
+            Some(self.lexer_for(inc_bytes.len()).lex_blocking_with(&inc_bytes, &inc_fs, limits).map(|out| {
+                let first_dyn = concorde_lex::sym::FIRST_DYNAMIC as usize;
+                let mut sym_map = vec![NONE; out.symbol_count().max(first_dyn)];
+                for (id, slot) in sym_map.iter_mut().enumerate().take(first_dyn) {
+                    *slot = id as u32;
+                }
+                (out, sym_map)
+            }))
+        } else {
+            None
+        };
         let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(calls.len());
         let mut end = self.toks.len();
-        for (&(node, m, call), plan) in calls.iter().zip(plans) {
+        for (i, (&(node, m, call), plan)) in calls.iter().zip(plans).enumerate() {
             let start = end;
             let r = match plan {
                 Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
                     self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
                 }
+                Some(CallPlan::Include(Ok((path, bytes)))) => {
+                    self.flush(&mut placed, end);
+                    let slot_idx = inc_slots[i].expect("include slot");
+                    let r = match inc_lex.as_mut() {
+                        Some(Ok((out, sym_map))) => {
+                            let base = self.src.base.len() as u32;
+                            let shift = base.wrapping_sub(inc_fs[slot_idx]);
+                            self.src.base.extend_from_slice(&bytes);
+                            self.files.push(super::FileMeta { path, start: base });
+                            let t0 = out.file_token_start[slot_idx] as usize;
+                            let t1 = out.file_token_start[slot_idx + 1] as usize;
+                            let n = t1 - t0;
+                            let first = self.toks.len();
+                            let okind = &out.kind()[t0..t1];
+                            let oflags = &out.flags()[t0..t1];
+                            let olo = &out.lo()[t0..t1];
+                            let ohi = &out.hi()[t0..t1];
+                            let oaux = &out.aux()[t0..t1];
+                            let (sym_lo, sym_hi) = (out.sym_lo(), out.sym_hi());
+                            let edition = {
+                                let cr = if call.node == NONE { 0 } else { self.crate_of(call.node) as usize };
+                                self.crates[cr].edition
+                            };
+                            let t = &mut self.toks;
+                            t.kind.extend_from_slice(okind);
+                            t.flags.extend_from_slice(oflags);
+                            t.lo.extend(olo.iter().map(|&x| x.wrapping_add(shift)));
+                            t.hi.extend(ohi.iter().map(|&x| x.wrapping_add(shift)));
+                            t.aux.reserve(n);
+                            for (&k, &a) in okind.iter().zip(oaux) {
+                                let mapped = if k == kind::IDENT
+                                    || k == kind::LIFETIME
+                                    || (kind::is_lit(k) && a != NO_SYM)
+                                {
+                                    let id = a as usize;
+                                    let mut g = sym_map[id];
+                                    if g == NONE {
+                                        let text = &inc_bytes[sym_lo[id] as usize..sym_hi[id] as usize];
+                                        g = self.syms.intern(&mut self.src, text);
+                                        sym_map[id] = g;
+                                    }
+                                    g
+                                } else {
+                                    a
+                                };
+                                t.aux.push(mapped);
+                            }
+                            t.ctx.resize(first + n, 0);
+                            concorde_lex::mark_edition(
+                                &t.kind[first..first + n],
+                                &mut t.flags[first..first + n],
+                                &t.aux[first..first + n],
+                                edition,
+                            );
+                            Ok(0)
+                        }
+                        Some(Err(msg)) => Err(msg.clone()),
+                        None => unreachable!(),
+                    };
+                    end = self.toks.len();
+                    r
+                }
+                Some(CallPlan::Include(Err(msg))) => Err(msg),
                 _ => {
                     // Not planned (the item-position builtins) or planned for another context base: in place.
                     self.flush(&mut placed, end);
@@ -605,6 +707,11 @@ impl Expander {
             }
         }
         self.flush(&mut placed, end);
+        if let Some(Ok((out, _))) = inc_lex
+            && out.token_count() >= 16_384
+        {
+            self.push_bg_drop(std::thread::spawn(move || drop((out, inc_bytes))));
+        }
     }
 
     /// Applies a pre-planned builtin's side effects and queues its tokens at `start` (or drops them on error).

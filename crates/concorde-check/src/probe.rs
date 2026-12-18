@@ -314,10 +314,10 @@ impl<'w> Chk<'w> {
             && a0 != UNSET
             && a0 != NONE
             && a0 & CONST_TAG == 0
-            && self.s.tcx.flags(a0) & tf::HAS_INFER == 0
+            && self.s.tcx.flags(a0) & (tf::HAS_INFER | tf::HAS_OPAQUE) == 0
             && self.kind(a0) != tk::CLOSURE
         {
-            let k = (bi as u32, tr, a0);
+            let k = (self.cache_scope(bi), tr, a0);
             if let Some(&cached) = self.trait_eval_cache.get(&k) {
                 return match cached {
                     2 => Some(true),
@@ -450,7 +450,7 @@ impl<'w> Chk<'w> {
         let extra_steps = if self.bi[bi].arbitrary_self_types { self.receiver_steps(bi, &steps) } else { Vec::new() };
         let mut single_inh: Option<&'w [(u32, u32)]> = None;
         let mut inh_merged = false;
-        let all_for_name: &'w [(u32, u32)] = facts.methods_by_name.get(&name).map_or(&[], Vec::as_slice);
+        let mut all_for_name: Option<&'w [(u32, u32)]> = None;
         for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
             let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
@@ -484,15 +484,19 @@ impl<'w> Chk<'w> {
             // `assemble_inherent_candidates_from_param`): `self.parse_ref(..)` in a default method of `TypedValueParser`
             // is `TypedValueParser::parse_ref`, not the same-named method of another trait in scope that a blanket impl
             // gives every `TypedValueParser` (clap's `AnyValueParser`).
-            if self.kind(ss) == tk::PARAM && !all_for_name.is_empty() {
-                for tr in self.param_bound_traits(bi, ss) {
-                    let mut j = all_for_name.partition_point(|x| x.0 < tr);
-                    while j < all_for_name.len() && all_for_name[j].0 == tr {
-                        let item = all_for_name[j].1;
-                        if !ps.param_cands.contains(&(tr, item, ss)) {
-                            ps.param_cands.push((tr, item, ss));
+            if self.kind(ss) == tk::PARAM {
+                let all_for_name =
+                    *all_for_name.get_or_insert_with(|| facts.methods_by_name.get(&name).map_or(&[], Vec::as_slice));
+                if !all_for_name.is_empty() {
+                    for tr in self.param_bound_traits(bi, ss) {
+                        let mut j = all_for_name.partition_point(|x| x.0 < tr);
+                        while j < all_for_name.len() && all_for_name[j].0 == tr {
+                            let item = all_for_name[j].1;
+                            if !ps.param_cands.contains(&(tr, item, ss)) {
+                                ps.param_cands.push((tr, item, ss));
+                            }
+                            j += 1;
                         }
-                        j += 1;
                     }
                 }
             }

@@ -131,15 +131,38 @@ pub(crate) fn shard_caps(base_funcs: usize, n: usize) -> Caps {
 /// saving ~550 MB of Metal allocations per build while keeping `Ahead::make_for` reuse exact.
 const LARGE_GRAPH_ROOTS: usize = 49_152;
 
-/// Per-shard module capacity scaled to shard count `n` and total root count `n_roots`.
+/// Per-shard module capacity scaled to shard count `n` and total root count `n_roots`: computes from a total graph
+/// budget divided by `n.max(1)` (with 2x multi-shard skew headroom) so low-vCPU hosts (`n = 1..=3`, e.g. 3-vCPU CI
+/// runners running `selfhost`) never exceed per-shard op capacity while 16-shard builds stay lean (`SHARD_*`).
 pub(crate) fn shard_caps_for(base_funcs: usize, n: usize, n_roots: usize) -> Caps {
     let mut c = shard_caps(base_funcs, n);
-    if n_roots > LARGE_GRAPH_ROOTS {
-        let scale = n_roots.div_ceil(LARGE_GRAPH_ROOTS).next_power_of_two().clamp(1, 8);
-        c.ops = c.ops.max(SHARD_OPS * scale);
-        c.blocks = c.blocks.max(SHARD_BLOCKS * scale);
-        c.funcs = c.funcs.max(base_funcs + SHARD_FUNCS * scale.min(4));
-    }
+    let scale = if n_roots > LARGE_GRAPH_ROOTS {
+        n_roots.div_ceil(LARGE_GRAPH_ROOTS).next_power_of_two().clamp(1, 8)
+    } else {
+        1
+    };
+    let n_sh = n.max(1);
+    let total_ops = ((1usize << 23) * scale).min(1usize << 27);
+    let total_blocks = ((1usize << 21) * scale).min(1usize << 25);
+    let total_funcs = ((1usize << 18) * scale.min(4)).min(1usize << 21);
+    let share_ops = if n_sh == 1 {
+        total_ops
+    } else {
+        (total_ops * 2).div_ceil(n_sh).next_power_of_two().min(total_ops)
+    };
+    let share_blocks = if n_sh == 1 {
+        total_blocks
+    } else {
+        (total_blocks * 2).div_ceil(n_sh).next_power_of_two().min(total_blocks)
+    };
+    let share_funcs = if n_sh == 1 {
+        total_funcs
+    } else {
+        (total_funcs * 2).div_ceil(n_sh).next_power_of_two().min(total_funcs)
+    };
+    c.ops = c.ops.max(share_ops).max(SHARD_OPS * scale);
+    c.blocks = c.blocks.max(share_blocks).max(SHARD_BLOCKS * scale);
+    c.funcs = c.funcs.max(base_funcs + share_funcs).max(base_funcs + SHARD_FUNCS * scale.min(4));
     c
 }
 
@@ -676,5 +699,24 @@ mod tests {
         assert_eq!(huge.ops, SHARD_OPS * 8);
         assert_eq!(huge.blocks, SHARD_BLOCKS * 8);
         assert_eq!(huge.funcs, 4096 + SHARD_FUNCS * 4);
+
+        // Low shard counts (1..=4, e.g. 3-vCPU CI runners) divide total graph budget cleanly without blowing 4M cap.
+        let selfhost_1 = shard_caps_for(1024, 1, 90_000);
+        assert_eq!(selfhost_1.ops, 1 << 24);
+        assert_eq!(selfhost_1.blocks, 1 << 22);
+        assert_eq!(selfhost_1.funcs, 1024 + (1 << 19));
+
+        let selfhost_2 = shard_caps_for(1024, 2, 90_000);
+        assert_eq!(selfhost_2.ops, 1 << 24);
+        assert_eq!(selfhost_2.blocks, 1 << 22);
+
+        let selfhost_4 = shard_caps_for(1024, 4, 90_000);
+        assert_eq!(selfhost_4.ops, 1 << 23);
+        assert_eq!(selfhost_4.blocks, 1 << 21);
+
+        let bevy_1 = shard_caps_for(4096, 1, 400_000);
+        assert_eq!(bevy_1.ops, 1 << 26);
+        assert_eq!(bevy_1.blocks, 1 << 24);
+        assert_eq!(bevy_1.funcs, 4096 + (1 << 20));
     }
 }

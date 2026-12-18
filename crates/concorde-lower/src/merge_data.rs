@@ -363,18 +363,16 @@ pub fn layout(
     };
     drop(span);
     let span = concorde_cpu::trace::span("data layout: order");
-    let mut order: Vec<u32> = (0..uniq.len() as u32).collect();
-    order.sort_unstable_by(|&a, &b| {
-        let (x, y) = (&uniq[a as usize], &uniq[b as usize]);
-        x.kind
-            .cmp(&y.kind)
-            .then(x.key.cmp(&y.key))
-            .then_with(|| if x.kind == 1 { content(x).cmp(&content(y)) } else { Ordering::Equal })
+    // Sort inline `(kind, key0, key1, idx)` tuples so comparisons stay in L1 cache instead of chasing `uniq[a]`/`uniq[b]`.
+    let mut order: Vec<(u8, u64, u32, u32)> =
+        uniq.iter().enumerate().map(|(i, u)| (u.kind, u.key.0, u.key.1, i as u32)).collect();
+    order.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then_with(|| if a.0 == 1 { content(&uniq[a.3 as usize]).cmp(&content(&uniq[b.3 as usize])) } else { Ordering::Equal })
     });
-    if order.windows(2).any(|w| {
-        let (x, y) = (&uniq[w[0] as usize], &uniq[w[1] as usize]);
-        x.kind == 2 && y.kind == 2 && x.key == y.key
-    }) {
+    if order.windows(2).any(|w| w[0].0 == 2 && w[1].0 == 2 && w[0].1 == w[1].1 && w[0].2 == w[1].2) {
         return Err("lowering shards: two shards made the same promoted constant".into());
     }
     drop(span);
@@ -390,7 +388,7 @@ pub fn layout(
     let mut new_relocs: Vec<Reloc> = Vec::with_capacity(est_rels);
     let mut pending: Vec<(u32, usize, u32, u32)> = vec![];
     let mut statics: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(static_ids.len(), Default::default());
-    for &u in &order {
+    for &(_, _, _, u) in &order {
         let x = &uniq[u as usize];
         let (s, i) = (x.at.0 as usize, x.at.1 as usize);
         let (it, _, r) = &dsets[s].0[i];

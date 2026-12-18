@@ -96,7 +96,7 @@ impl Chk<'_> {
         let labeled = b.fl(n) & k::F_BLOCK_LABEL != 0;
         match tail {
             Some(s) => {
-                let e = b.kid_list(s)[0];
+                let e = b.first_kid(s).unwrap();
                 let et = self.ty[self.g(bi, e) as usize];
                 let tail_kind = b.kind[e as usize];
                 if coro.is_some() {
@@ -114,7 +114,7 @@ impl Chk<'_> {
                                     .is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR)
                         }
                         k::E_IF => b.fl(e) & k::F_HAS_ELSE != 0,
-                        k::E_MATCH => b.kid_list(e).len() > 1,
+                        k::E_MATCH => b.has_two_kids(e),
                         _ => false,
                     }
                 {

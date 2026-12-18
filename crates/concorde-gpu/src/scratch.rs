@@ -67,12 +67,13 @@ impl BatchLeases {
     }
 }
 
-/// Smallest buffer in `list` with `class <= length <= 2 * class`, removed from the list.
-fn take_best_fit(list: &mut Vec<RawBuffer>, class: usize) -> Option<RawBuffer> {
+/// Smallest buffer in `list` with `class <= length <= max_mult * class`, removed from the list.
+fn take_best_fit(list: &mut Vec<RawBuffer>, class: usize, max_mult: usize) -> Option<RawBuffer> {
+    let limit = class.saturating_mul(max_mult);
     let (i, _) = list
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.length() >= class && b.length() <= 2 * class)
+        .filter(|(_, b)| b.length() >= class && b.length() <= limit)
         .min_by_key(|(_, b)| b.length())?;
     Some(list.swap_remove(i))
 }
@@ -114,10 +115,17 @@ impl MetalContext {
         let class = size_class(len.checked_mul(std::mem::size_of::<T>()).ok_or("scratch size overflow")?);
         let mut leases = batch.leases.borrow_mut();
         let mut pool = self.pool.borrow_mut();
-        let raw = if let Some(raw) = take_best_fit(&mut leases.idle, class) {
+        let raw = if let Some(raw) = take_best_fit(&mut leases.idle, class, 2) {
             pool.stats.reused += 1;
             raw
-        } else if let Some(raw) = take_best_fit(&mut pool.free, class) {
+        } else if let Some(raw) = take_best_fit(&mut pool.free, class, 2) {
+            pool.stats.reused += 1;
+            leases.all.push(raw.clone());
+            raw
+        } else if let Some(raw) = (class >= (64 << 10)).then(|| take_best_fit(&mut leases.idle, class, 4)).flatten() {
+            pool.stats.reused += 1;
+            raw
+        } else if let Some(raw) = (class >= (64 << 10)).then(|| take_best_fit(&mut pool.free, class, 4)).flatten() {
             pool.stats.reused += 1;
             leases.all.push(raw.clone());
             raw

@@ -20,7 +20,12 @@ use std::sync::atomic::AtomicU32;
 
 /// The shortest run of the shared root queue: small enough to even out the end,
 /// large enough that consecutive roots (which share types) stay together.
-const ROOT_BLOCK: usize = 16;
+const ROOT_BLOCK: usize = 8;
+/// Leading window from the back of `opts.roots` (where user & Cargo dependency crates live, often containing large
+/// generated/state-machine bodies) distributed in smaller runs first so giant user/dep functions never straggle at the
+/// tail of shard lowering.
+const USER_TAIL_WINDOW: usize = 8192;
+const USER_TAIL_MAX_RUN: usize = 32;
 
 /// Stripes of the claims' table, each with a lock of its own: with one lock for all of it the sixteen shards waited on
 /// each other (about a fifth of lowering's CPU went to the lock's waits in the kernel).
@@ -207,24 +212,33 @@ impl Pool {
         self.next_roots()
     }
 
-    /// The next run of the shared root queue: a share of what is left (a `2 n`-th, at least `block`), so the first
-    /// runs are long and the last short. The shard that takes the last run takes the queue's token.
+    /// The next run of the shared root queue, claimed from the back (`n_roots` down to `0`) so heavy user/Cargo crates
+    /// at the high end of `opts.roots` start first in small runs (`<= 32`) while smaller `std` roots fill the guided
+    /// tail (eliminating tail straggling with zero setup cost; `Ident::Root(i)` preserves exact deterministic order).
     fn next_roots(&self) -> Option<Item> {
         let share = 2 * self.insts.len();
-        let mut lo = self.next_root.load(Ordering::Relaxed);
+        let mut taken = self.next_root.load(Ordering::Relaxed);
         loop {
-            if lo >= self.n_roots {
+            if taken >= self.n_roots {
                 return None;
             }
-            let hi = (lo + ((self.n_roots - lo) / share).max(ROOT_BLOCK)).min(self.n_roots);
-            match self.next_root.compare_exchange_weak(lo, hi, Ordering::AcqRel, Ordering::Relaxed) {
+            let rem = self.n_roots - taken;
+            let run = if taken < USER_TAIL_WINDOW {
+                (rem / (2 * share)).clamp(ROOT_BLOCK, USER_TAIL_MAX_RUN)
+            } else {
+                (rem / share).max(ROOT_BLOCK)
+            };
+            let next_taken = (taken + run).min(self.n_roots);
+            match self.next_root.compare_exchange_weak(taken, next_taken, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
-                    if hi == self.n_roots {
+                    if next_taken == self.n_roots {
                         self.took();
                     }
+                    let lo = self.n_roots - next_taken;
+                    let hi = self.n_roots - taken;
                     return Some(Item::Roots(lo as u32, hi as u32));
                 }
-                Err(x) => lo = x,
+                Err(x) => taken = x,
             }
         }
     }

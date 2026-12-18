@@ -162,58 +162,172 @@ fn body_has_panic_or_backtrace(cx: &crate::cx::Cx<'_>, tb: &TypedBody) -> bool {
     false
 }
 
-/// Known layout/pointer-only `core` helpers whose behavior is identical across all concrete sized thin pointer/ref
-/// arguments (`*const T -> *const u8`, `&T -> &u8`, etc.): zero `TypeId`/`type_name`, zero trait dispatch on `T`.
+/// Known layout/pointer-only `core` helpers whose behavior depends strictly on physical `(size, align, Primitive,
+/// valid_range, !needs_drop)` and never on `TypeId`/`type_name` or trait dispatch on `T`.
 #[inline]
 fn is_safe_poly_ptr_builtin(path: &str) -> bool {
     const PTR_OPS: &[&str] = &[
         "add", "sub", "offset", "wrapping_add", "wrapping_sub", "wrapping_offset", "byte_add", "byte_sub",
         "byte_offset", "wrapping_byte_add", "wrapping_byte_sub", "wrapping_byte_offset", "is_null", "cast",
-        "cast_const", "cast_mut", "addr", "with_addr",
+        "cast_const", "cast_mut", "addr", "with_addr", "read", "read_unaligned", "write", "write_unaligned",
+        "copy_to", "copy_to_nonoverlapping", "copy_from", "copy_from_nonoverlapping", "sub_ptr", "offset_from",
+        "byte_offset_from", "is_aligned", "align_offset",
     ];
     const TABLE: &[(&str, &[&str])] = &[
         ("core::ptr::non_null::", &[
             "as_ptr", "as_ref", "as_mut", "new_unchecked", "new", "cast", "dangling", "add", "sub", "offset",
-            "byte_add", "byte_sub", "byte_offset", "addr", "from_ref", "from_mut",
+            "byte_add", "byte_sub", "byte_offset", "addr", "from_ref", "from_mut", "read", "write",
+            "copy_to", "copy_to_nonoverlapping", "copy_from", "copy_from_nonoverlapping", "offset_from",
+            "sub_ptr", "as_slice_len", "as_non_null_ptr", "slice_from_raw_parts",
         ]),
         ("core::ptr::const_ptr::", PTR_OPS),
         ("core::ptr::mut_ptr::", PTR_OPS),
         ("core::ptr::", &[
             "null", "null_mut", "dangling", "dangling_mut", "from_ref", "from_mut", "addr_eq",
-            "slice_from_raw_parts", "slice_from_raw_parts_mut",
+            "slice_from_raw_parts", "slice_from_raw_parts_mut", "read", "read_unaligned", "write",
+            "write_unaligned", "copy", "copy_nonoverlapping", "swap", "swap_nonoverlapping", "write_bytes",
         ]),
         ("core::mem::manually_drop::", &["new", "into_inner"]),
-        ("core::mem::maybe_uninit::", &["new", "as_ptr", "as_mut_ptr", "assume_init"]),
+        ("core::mem::maybe_uninit::", &[
+            "new", "uninit", "as_ptr", "as_mut_ptr", "assume_init", "write", "assume_init_read",
+            "assume_init_ref", "assume_init_mut",
+        ]),
+        ("core::mem::", &[
+            "size_of", "align_of", "needs_drop", "forget", "replace", "swap", "transmute_copy",
+            "size_of_val", "align_of_val",
+        ]),
         ("core::slice::", &[
             "len", "is_empty", "as_ptr", "as_mut_ptr", "as_ptr_range", "as_mut_ptr_range", "from_raw_parts",
-            "from_raw_parts_mut",
+            "from_raw_parts_mut", "iter", "iter_mut", "first", "last",
         ]),
-        ("core::option::", &["is_some", "is_none", "as_ref", "as_mut"]),
-        ("core::result::", &["is_ok", "is_err", "as_ref", "as_mut"]),
-        ("core::hint::", &["likely", "unlikely", "cold_path", "unreachable_unchecked"]),
+        ("core::option::", &["is_some", "is_none", "as_ref", "as_mut", "take", "replace", "copied", "ok_or"]),
+        ("core::result::", &["is_ok", "is_err", "as_ref", "as_mut", "ok", "err", "copied"]),
+        ("core::hint::", &["likely", "unlikely", "cold_path", "unreachable_unchecked", "black_box"]),
+        ("core::intrinsics::", &[
+            "size_of", "min_align_of", "needs_drop", "copy", "copy_nonoverlapping", "write_bytes",
+            "forget", "black_box", "likely", "unlikely", "cold_path", "unreachable", "assume", "offset",
+            "arith_offset", "ptr_offset_from", "ptr_offset_from_unsigned", "read_via_copy", "write_via_move",
+        ]),
     ];
     let name = path.rsplit("::").next().unwrap_or("");
     TABLE.iter().find(|&&(pre, _)| path.starts_with(pre)).is_some_and(|&(_, names)| names.contains(&name))
 }
 
-/// Checks def-level header & predicate preconditions shared by pure-getter and widened `POLY_PTR_LEAF` checks.
-fn def_poly_ptr_header_ok(cx: &mut crate::cx::Cx<'_>, def: u32) -> bool {
-    if (def as usize) >= cx.w.defs.len() || cx.w.pred_count.get(def as usize).copied().unwrap_or(1) != 0 {
+/// Pure marker traits whose satisfaction is preserved identically by physical-layout canonicalization (`ShapeKey`).
+fn is_poly_marker_trait(cx: &crate::cx::Cx<'_>, trait_def: u32) -> bool {
+    use concorde_ty::solve_cpu::consts::lk;
+    if let Some(&l) = cx.w.lang.get(trait_def as usize) {
+        if matches!(l as u32, lk::SIZED | lk::META_SIZED | lk::POINTEE_SIZED | lk::COPY | lk::DESTRUCT) {
+            return true;
+        }
+    }
+    matches!(
+        cx.path_str(trait_def),
+        "core::marker::Send" | "core::marker::Sync" | "core::marker::Unpin" | "core::marker::Freeze"
+    )
+}
+
+/// Clears every `tk::PARAM(idx)` bit in `mask` reachable from type `t` (returns `false` on unwalkable/const terms).
+fn clear_ty_params(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, mask: &mut u32, depth: u32) -> bool {
+    use concorde_ty::consts::{CONST_TAG, tk};
+    if t == 0 || t == u32::MAX {
+        return true;
+    }
+    if t & CONST_TAG != 0 {
         return false;
+    }
+    if depth > 16 || (t as usize) >= tcx.n_ents() {
+        return false;
+    }
+    let e = tcx.ent(t);
+    if e[0] == tk::PARAM {
+        if e[1] < 31 {
+            *mask &= !(1u32 << e[1]);
+        }
+        return true;
+    }
+    let mut kids = Vec::new();
+    tcx.kids(t, &mut kids);
+    for k in kids {
+        if !clear_ty_params(tcx, k, mask, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the per-parameter erasability bitmask (`bits 0..31`) from `def`'s header, ABI, attributes, and predicates
+/// (allowing `OUTLIVES` + pure marker traits; clearing any parameter constrained by a non-marker trait or projection).
+fn def_poly_header_mask(cx: &mut crate::cx::Cx<'_>, def: u32) -> u32 {
+    use concorde_ty::consts::pk;
+    let n_gen = cx.w.gen_total.get(def as usize).copied().unwrap_or(0) as usize;
+    if n_gen == 0 || n_gen > 31 || (def as usize) >= cx.w.defs.len() {
+        return 0;
+    }
+    let path = cx.path_str(def);
+    if path.starts_with("core::any::") || path.starts_with("core::intrinsics::") || path.contains("type_name") || path.contains("type_id") {
+        return 0;
+    }
+    if !matches!(cx.abi_name(def), None | Some("Rust" | "rust-cold")) {
+        return 0;
     }
     let parent = cx.w.parent(def);
-    let pk = cx.w.kind(parent);
-    if pk == dk::TRAIT
-        || (pk == dk::IMPL
-            && (cx.w.pred_count.get(parent as usize).copied().unwrap_or(1) != 0
-                || cx.w.impl_trait.get(parent as usize).copied().unwrap_or(concorde_ty::consts::NONE)
-                    != concorde_ty::consts::NONE))
-    {
-        return false;
+    let pk_parent = cx.w.kind(parent);
+    if pk_parent == dk::TRAIT {
+        return 0;
+    }
+    if pk_parent == dk::IMPL {
+        let tr = cx.w.impl_trait.get(parent as usize).copied().unwrap_or(concorde_ty::consts::NONE);
+        if tr != concorde_ty::consts::NONE && cx.path_str(tr) == "core::any::Any" {
+            return 0;
+        }
     }
     let _ = cx.item_attr(def, "no_mangle");
-    cx.sh.bits(def) & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL | ab::H_INTRINSIC) == 0
-        && !cx.track_caller(def)
+    if cx.sh.bits(def) & (ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_STD_INTERNAL | ab::H_INTRINSIC) != 0 {
+        return 0;
+    }
+    let mut mask = (1u32 << n_gen) - 1;
+    let owners = if pk_parent == dk::IMPL { [def, parent] } else { [def, u32::MAX] };
+    for owner in owners {
+        if owner == u32::MAX {
+            continue;
+        }
+        let preds = cx.w.preds_of(owner);
+        let tcx = &cx.lc.tcx.solver.tcx;
+        for p in preds {
+            match p.kind {
+                pk::HOST => {}
+                pk::TRAIT if !p.neg => {
+                    if is_poly_marker_trait(cx, p.b) {
+                        continue;
+                    }
+                    if p.a == 0 {
+                        return 0;
+                    }
+                    for &arg in tcx.list(p.a) {
+                        if !clear_ty_params(tcx, arg, &mut mask, 0) {
+                            return 0;
+                        }
+                    }
+                }
+                pk::PROJ if !p.neg => {
+                    if !clear_ty_params(tcx, p.a, &mut mask, 0) || !clear_ty_params(tcx, p.b, &mut mask, 0) {
+                        return 0;
+                    }
+                }
+                _ => return 0,
+            }
+            if mask == 0 {
+                return 0;
+            }
+        }
+    }
+    mask
+}
+
+/// Checks def-level header & predicate preconditions shared by pure-getter and widened `POLY_PTR_LEAF` checks.
+fn def_poly_ptr_header_ok(cx: &mut crate::cx::Cx<'_>, def: u32) -> bool {
+    def_poly_header_mask(cx, def) != 0
 }
 
 /// Checks whether a `pure_getter` body satisfies `POLY_PTR_LEAF` (zero calls, zero `Adj::Unsize`, local/ctor paths).
@@ -238,33 +352,64 @@ fn body_is_poly_ptr_pure(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody) -
     true
 }
 
-/// Deterministic 1-hop check whether `cdef` is safe to call from a widened `POLY_PTR_LEAF` body (no dependence on
-/// shard evaluation order -> 100% `CONCORDE_CHAOS` bit-identical).
-fn is_safe_poly_callee(cx: &mut crate::cx::Cx<'_>, caller_def: u32, cdef: u32) -> bool {
+/// Deterministic bounded-depth (`<= 2` hops) check whether `cdef` is safe to call from a widened `POLY_PTR_LEAF` body
+/// (no dependence on shard evaluation order -> 100% `CONCORDE_CHAOS` bit-identical).
+fn is_safe_poly_callee(cx: &mut crate::cx::Cx<'_>, caller_def: u32, cdef: u32, depth: u8) -> bool {
     if cdef == caller_def || (cdef as usize) >= cx.w.defs.len() {
         return false;
     }
-    if is_safe_poly_ptr_builtin(cx.path_str(cdef)) {
+    if matches!(cx.w.kind(cdef), dk::STRUCT | dk::VARIANT) {
         return true;
+    }
+    let cpath = cx.path_str(cdef);
+    if is_safe_poly_ptr_builtin(cpath) {
+        return true;
+    }
+    if is_panic_or_backtrace_path(cpath)
+        || cpath.contains("abort")
+        || cpath.contains("fail")
+        || cpath.contains("type_name")
+        || cpath.contains("type_id")
+    {
+        return false;
+    }
+    // Any non-generic concrete function cannot observe caller type parameters `T` (guard against panic/backtrace frames).
+    if cx.w.gen_total.get(cdef as usize).copied().unwrap_or(1) == 0 && !cx.track_caller(cdef) {
+        if let Some(ctb) = cx.sess.body(cdef) {
+            return !body_has_panic_or_backtrace(cx, &ctb);
+        }
+        return false;
     }
     let Some(ctb) = cx.sess.body(cdef) else {
         return false;
     };
     let (_, _, pure_getter, _) = classify_body_info(&ctb);
-    pure_getter && body_is_poly_ptr_pure(cx, cdef, &ctb)
+    if pure_getter && body_is_poly_ptr_pure(cx, cdef, &ctb) {
+        return true;
+    }
+    depth < 2 && body_is_poly_ptr_leaf_depth(cx, cdef, &ctb, false, depth + 1)
 }
 
-/// Checks whether `def`'s body is eligible for pre-lowering thin-pointer polymorphization (`ab::POLY_PTR_LEAF`):
-/// either a call-free `pure_getter` leaf OR a `<= 80`-node panic-free, predicate-free, non-reflecting pointer/slice
-/// helper (including internal `while`/`loop`/`if`/`match`) whose calls only target safe pointer builtins or 1-hop
-/// pure-getter `POLY_PTR_LEAF` functions.
+/// Checks whether `def`'s body is eligible for pre-lowering physical `ShapeKey` polymorphization (`ab::POLY_PTR_LEAF`):
+/// either a call-free `pure_getter` leaf OR a `<= 256`-node panic-free, non-reflecting helper whose calls only target
+/// safe builtins, non-generic panic-free helpers, or bounded-depth `POLY_PTR_LEAF` functions.
 fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, pure_getter: bool) -> bool {
+    body_is_poly_ptr_leaf_depth(cx, def, tb, pure_getter, 0)
+}
+
+fn body_is_poly_ptr_leaf_depth(
+    cx: &mut crate::cx::Cx<'_>,
+    def: u32,
+    tb: &TypedBody,
+    pure_getter: bool,
+    depth: u8,
+) -> bool {
     if pure_getter {
         return body_is_poly_ptr_pure(cx, def, tb);
     }
     if tb.unsupported.is_some()
         || !tb.closures.is_empty()
-        || tb.body.len() > 256
+        || tb.body.len() > 512
         || !def_poly_ptr_header_ok(cx, def)
         || body_has_panic_or_backtrace(cx, tb)
     {
@@ -282,13 +427,13 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, p
         let kd = body.kind[n];
         if !is_syntax_only_kind(kd) {
             counted += 1;
-            if counted > 80 {
+            if counted > 256 {
                 return false;
             }
         }
         // Guard EVERY overloaded operator / index / method callee recorded by the type checker!
         if let Some(&(cdef, _)) = tb.callee.get(&(n as u32))
-            && !is_safe_poly_callee(cx, def, cdef)
+            && !is_safe_poly_callee(cx, def, cdef, depth)
         {
             return false;
         }
@@ -320,7 +465,7 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, p
                     return false;
                 }
                 let cdef = res::payload(r);
-                if !matches!(cx.w.kind(cdef), dk::STRUCT | dk::VARIANT) && !is_safe_poly_callee(cx, def, cdef) {
+                if !matches!(cx.w.kind(cdef), dk::STRUCT | dk::VARIANT) && !is_safe_poly_callee(cx, def, cdef, depth) {
                     return false;
                 }
             }
@@ -329,6 +474,11 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, p
                 match res::class(r) {
                     res::LOCAL => {}
                     res::DEF if matches!(cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT) => {}
+                    res::DEF if matches!(cx.w.kind(res::payload(r)), dk::CONST | dk::ASSOC_CONST) => {
+                        if !cx.path_str(res::payload(r)).starts_with("core::mem::SizedTypeProperties::") {
+                            return false;
+                        }
+                    }
                     res::DEF if matches!(cx.w.kind(res::payload(r)), dk::FN | dk::ASSOC_FN) => {
                         let p = body.parent[n];
                         if p == u32::MAX
@@ -345,6 +495,19 @@ fn body_is_poly_ptr_leaf(cx: &mut crate::cx::Cx<'_>, def: u32, tb: &TypedBody, p
         }
     }
     true
+}
+
+/// Computes the full pre-lowering `ShapeKey` erasability bitmask (`bits 0..31`) for generic `def`: combines
+/// predicate-safe parameter bits (`def_poly_header_mask`) with body reflection/panic/unsizing safety.
+pub(crate) fn compute_poly_param_mask(cx: &mut crate::cx::Cx<'_>, def: u32) -> u32 {
+    let mask = def_poly_header_mask(cx, def);
+    if mask == 0 {
+        return 0;
+    }
+    let Some(tb) = cx.sess.body(def) else {
+        return 0;
+    };
+    if cx.inline_body_info(def, &tb).poly_ptr_leaf { mask } else { 0 }
 }
 
 impl BodyInfo {
@@ -1563,11 +1726,15 @@ mod tests {
             "core::ptr::non_null::{impl#2}::cast", "core::ptr::non_null::{impl#2}::byte_add",
             "core::ptr::const_ptr::{impl#0}::add", "core::ptr::const_ptr::{impl#0}::cast_mut",
             "core::ptr::from_ref", "core::slice::{impl#0}::len", "core::slice::from_raw_parts",
-            "core::result::{impl#0}::is_ok", "core::hint::likely",
+            "core::result::{impl#0}::is_ok", "core::hint::likely", "core::mem::size_of",
+            "core::mem::align_of", "core::mem::needs_drop",
         ] {
             assert!(is_safe_poly_ptr_builtin(ok));
         }
-        for bad in ["core::any::type_name", "core::any::TypeId::of", "core::ptr::drop_in_place", "core::mem::size_of"] {
+        for bad in [
+            "core::any::type_name", "core::any::TypeId::of", "core::ptr::drop_in_place",
+            "core::mem::maybe_uninit::assume_init_drop", "core::panicking::panic",
+        ] {
             assert!(!is_safe_poly_ptr_builtin(bad));
         }
     }

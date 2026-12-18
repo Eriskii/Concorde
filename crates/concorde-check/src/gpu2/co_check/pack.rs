@@ -235,11 +235,7 @@ impl Packer<'_> {
             }
             k::E_WHILE => {
                 let kids = self.b.kid_list(n);
-                if self.b.fl(n) & k::F_LABEL != 0
-                    || kids.len() != 2
-                    || self.b.kind[kids[1] as usize] != k::E_BLOCK
-                    || self.b.kind[kids[0] as usize] == k::E_LET
-                {
+                if self.b.fl(n) & k::F_LABEL != 0 || kids.len() != 2 || self.b.kind[kids[1] as usize] != k::E_BLOCK {
                     return None;
                 }
                 self.pairs.push((t, ty::UNIT, 0));
@@ -248,6 +244,24 @@ impl Packer<'_> {
                 if block_has_tail(self.b, body) {
                     self.tail_coerce[body as usize] = true;
                     self.pairs.push((self.v_ty[body as usize], ty::UNIT, 0));
+                }
+            }
+            k::E_LET => {
+                let kids = self.b.kid_list(n);
+                if kids.len() != 2 || !is_pat_kind(self.b.kind[kids[0] as usize]) {
+                    return None;
+                }
+                self.pairs.push((t, ty::BOOL, 0));
+                self.pairs.push((self.pexp_var[kids[0] as usize], self.v_ty[kids[1] as usize], 0));
+                self.bm[kids[0] as usize] = 0;
+                self.checks.push(PostCheck::NonNever { expr: kids[1] });
+                if let Some(st) = expr_known_ty(self.f, self.w, self.tcx, self.b, kids[1], &self.local_ty, 0) {
+                    if matches!(self.tcx.kind(st), tk::REF | tk::REF_MUT)
+                        && matches!(self.b.kind[kids[0] as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE)
+                    {
+                        return None;
+                    }
+                    bind_pat_known(self.f, self.w, self.b, self.tcx, kids[0], st, &mut self.local_ty);
                 }
             }
             k::E_LOOP => {
@@ -299,7 +313,10 @@ impl Packer<'_> {
 /// should stay on the CPU checker.
 pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<PackedBody> {
     let len = b.len();
-    if len == 0 || len > MAX_BODY_NODES || b.n_unexpanded != 0 || b.wk || f.deleg.contains_key(&b.def) {
+    if len == 0 || len > MAX_BODY_NODES || b.n_unexpanded != 0 || b.wk {
+        return None;
+    }
+    if !f.deleg.is_empty() && f.deleg.contains_key(&b.def) {
         return None;
     }
     let def = b.def;
@@ -404,7 +421,7 @@ pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<Packed
                 }
                 pk.pairs.push((pk.pexp_var[pat as usize], pt, 0));
                 pk.bm[pat as usize] = 0;
-                bind_pat_known(b, pk.tcx, pat, pt, &mut pk.local_ty);
+                bind_pat_known(f, w, b, pk.tcx, pat, pt, &mut pk.local_ty);
             } else {
                 return None;
             }

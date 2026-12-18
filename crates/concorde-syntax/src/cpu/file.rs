@@ -122,8 +122,9 @@ impl FileParser {
             if self.counts.len() < n + 1 {
                 self.counts.resize_with((n + 1).next_power_of_two().max(1024), || AtomicU32::new(0));
             }
-            for c in &self.counts[..n + 1] {
-                c.store(0, Ordering::Relaxed);
+            // SAFETY: `AtomicU32` has identical layout to `u32` and `&mut self` has exclusive access (`memset`).
+            unsafe {
+                std::slice::from_raw_parts_mut(self.counts.as_mut_ptr().cast::<u32>(), n + 1).fill(0);
             }
             self.recs.reset();
             self.w.cur = Cursor::default();
@@ -141,7 +142,7 @@ impl FileParser {
                 uncapped_fuel: true,
             };
             let end = if trees.perfect && trees.err == NONE { n as u32 } else { 0 };
-            let r = run_unit::<false>(&env, &mut self.w, [0, end, NONE, ENTRY_FILE]);
+            let r = run_unit::<false, true>(&env, &mut self.w, [0, end, NONE, ENTRY_FILE]);
             self.recs.close_cursor(self.w.cur);
             if self.recs.overflow.load(Ordering::Relaxed) {
                 let cap = self.recs.capacity() * 2;

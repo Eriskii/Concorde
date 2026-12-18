@@ -63,7 +63,7 @@ impl Shard<'_> {
     pub(super) fn finish(mut self) -> R<Out> {
         let _span = trace::span_with(|| format!("lower: shard {} keys", self.index));
         let (base, mut st) = (self.base, std::mem::take(&mut self.st));
-        let (cx, m) = (&self.cx, &self.m);
+        let (cx, m) = (&mut self.cx, &self.m);
         let inits: Vec<(u32, u32)> = cx
             .static_list
             .iter()
@@ -76,7 +76,7 @@ impl Shard<'_> {
             lowered[sp.fid as usize] = true;
         }
         // What each new function is: an instance the shard claimed or took (by claim), a root, or one it lowered itself
-        // for want of a canonical form.
+        // for want of a canonical form. Drain `cx.fids.own` to move lowered `Key`s into `keys` with zero `Vec` clones.
         let owners = cx.owners.map(|o| o.0);
         let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
         let mut cold_flag = vec![false; m.n_funcs];
@@ -86,7 +86,8 @@ impl Shard<'_> {
             Vec::with_capacity((m.n_funcs - base.funcs).saturating_sub(n_low)),
             Vec::with_capacity(n_low),
         );
-        for (k, f) in cx.fids.own_iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
+        let own_fids = cx.fids.take_own();
+        for (k, f) in own_fids.into_iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
             let root = (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(k.def))).flatten();
             let id = match (self.of.get(&f.0), root) {
                 (Some(&g), _) => Ident::Claim(g),
@@ -100,8 +101,8 @@ impl Shard<'_> {
                 {
                     cold_flag[f.0 as usize] = true;
                 }
-                names.push((f.0, what_of(cx, k), is_user(cx, k)));
-                keys.push((f.0, k.clone()));
+                names.push((f.0, what_of(cx, &k), is_user(cx, &k)));
+                keys.push((f.0, k));
             } else {
                 decl.push((f.0, id));
             }
@@ -528,19 +529,30 @@ impl Namer {
     }
 
     /// Sets `names[f]` for every function `f` that `kept` marks, mangling all shards in parallel on
-    /// `concorde_cpu::shared_pool()` (LPT-ordered heaviest shard first, zero OS thread spawns) and freeing each
-    /// shard's interner, mangle cache, and key table in parallel inside its worker.
+    /// `concorde_cpu::shared_pool()` (LPT-ordered by exact kept count, zero `Tcx::freeze()` overhead) and freeing
+    /// shard interners, mangle caches, and key tables asynchronously on a `Qos::Utility` background thread.
     pub(crate) fn name(mut self, cx: &Cx, kept: &[bool], names: &mut [Box<str>]) {
         let _span = trace::span("lower: symbols of what the executable keeps");
-        let mut shards = std::mem::take(&mut self.shards);
+        let shards = std::mem::take(&mut self.shards);
         if shards.is_empty() {
             return;
         }
-        // Longest-Processing-Time-first: schedule the shards with the most lowered keys first on P-cores.
-        shards.sort_unstable_by(|a, b| b.0.2.len().cmp(&a.0.2.len()));
+        // Order shards by exact kept count (descending) so the heaviest shard starts first on a P-core.
+        let mut ranked: Vec<(usize, (NamerShard, Shift))> = shards
+            .into_iter()
+            .map(|(sh, shift)| {
+                let n_kept = sh
+                    .2
+                    .iter()
+                    .filter(|(f, _)| kept.get(shift.func(*f) as usize) == Some(&true))
+                    .count();
+                (n_kept, (sh, shift))
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let shared = SymShared::of(cx);
         let slots: Vec<Mutex<(Option<(NamerShard, Shift)>, Symbols)>> =
-            shards.into_iter().map(|s| Mutex::new((Some(s), Vec::new()))).collect();
+            ranked.into_iter().map(|(_, s)| Mutex::new((Some(s), Vec::new()))).collect();
         concorde_cpu::shared_pool().for_each_claimed(slots.len(), 2, |i| {
             let (mut sh, shift) = {
                 let mut g = slots[i].lock().unwrap_or_else(|e| e.into_inner());
@@ -556,17 +568,32 @@ impl Namer {
                 },
                 &mut out,
             );
-            drop((sh, shift));
-            slots[i].lock().unwrap_or_else(|e| e.into_inner()).1 = out;
+            let mut g = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = Some((sh, shift));
+            g.1 = out;
         });
+        let mut dead_vec = Vec::with_capacity(slots.len());
         for slot in slots {
-            let (_, out) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+            let (sh, out) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let Some(pair) = sh {
+                dead_vec.push(pair);
+            }
             for (f, n) in out {
                 if let Some(x) = names.get_mut(f as usize) {
                     *x = n;
                 }
             }
         }
+        // Free shard interners, mangle caches, and key tables off the critical path.
+        #[allow(dead_code)]
+        struct DeadShards(Vec<(NamerShard, Shift)>);
+        // SAFETY: `dead_vec` is exclusively owned and no references remain after `for_each_claimed` completes.
+        unsafe impl Send for DeadShards {}
+        let dead = DeadShards(dead_vec);
+        let _ = std::thread::Builder::new().name("concorde-lower-drop-namer".into()).spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop(dead);
+        });
     }
 }
 

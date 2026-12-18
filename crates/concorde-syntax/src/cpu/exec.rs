@@ -19,7 +19,9 @@ use crate::isa::*;
 use std::sync::atomic::Ordering;
 
 /// Runs one unit to completion. With `PROF`, counts every executed instruction per pc in `w.pc_counts`.
-pub fn run_unit<const PROF: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> UnitResult {
+/// With `SINGLE`, the unit exclusively owns its token range `[pos, end)` and all records it writes (no concurrent
+/// workers touch its `counts` slice or its open `par` records), replacing atomic RMWs with plain loads/stores.
+pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> UnitResult {
     let v = env.v;
     let prog = env.prog;
     let words = &prog.words[..];
@@ -69,9 +71,14 @@ pub fn run_unit<const PROF: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> 
                 cbase += 1;
                 cleft -= 1;
                 let tok: u32 = $tok;
-                // SAFETY: see above.
+                // SAFETY: see above; under `SINGLE`, no other thread accesses `counts[tok]` before the barrier.
                 unsafe { recs.set(r as usize, [$head, $pref, tok, $thi, $pay]) };
-                counts[tok as usize].fetch_add(1, Ordering::Relaxed);
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `counts[tok]`.
+                    unsafe { *counts[tok as usize].as_ptr() += 1 };
+                } else {
+                    counts[tok as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 r
             }};
         }
@@ -226,24 +233,57 @@ pub fn run_unit<const PROF: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> 
                 pc += 1;
             }
             Op::SetK => {
-                let h = owner_word!(0);
-                h.store((h.load(Ordering::Relaxed) & 0xFFFF_0000) | a as u32, Ordering::Relaxed);
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
+                    unsafe {
+                        let cur = recs.word(par as usize, 0);
+                        recs.set_word(par as usize, 0, (cur & 0xFFFF_0000) | a as u32);
+                    }
+                } else {
+                    let h = owner_word!(0);
+                    h.store((h.load(Ordering::Relaxed) & 0xFFFF_0000) | a as u32, Ordering::Relaxed);
+                }
                 pc += 1;
             }
             Op::Flag => {
-                owner_word!(0).fetch_or(t << 16, Ordering::Relaxed);
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
+                    unsafe {
+                        let cur = recs.word(par as usize, 0);
+                        recs.set_word(par as usize, 0, cur | (t << 16));
+                    }
+                } else {
+                    owner_word!(0).fetch_or(t << 16, Ordering::Relaxed);
+                }
                 pc += 1;
             }
             Op::PayTok => {
-                owner_word!(4).store(if pos < end { aux[pos as usize] } else { NONE }, Ordering::Relaxed);
+                let val = if pos < end { aux[pos as usize] } else { NONE };
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
+                    unsafe { recs.set_word(par as usize, 4, val) };
+                } else {
+                    owner_word!(4).store(val, Ordering::Relaxed);
+                }
                 pc += 1;
             }
             Op::PayImm => {
-                owner_word!(4).store(t, Ordering::Relaxed);
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
+                    unsafe { recs.set_word(par as usize, 4, t) };
+                } else {
+                    owner_word!(4).store(t, Ordering::Relaxed);
+                }
                 pc += 1;
             }
             Op::PayPos => {
-                owner_word!(4).store(pos.wrapping_sub(a as u32), Ordering::Relaxed);
+                let val = pos.wrapping_sub(a as u32);
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
+                    unsafe { recs.set_word(par as usize, 4, val) };
+                } else {
+                    owner_word!(4).store(val, Ordering::Relaxed);
+                }
                 pc += 1;
             }
             Op::CntInc => {
@@ -251,7 +291,13 @@ pub fn run_unit<const PROF: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> 
                 pc += 1;
             }
             Op::PayCnt => {
-                owner_word!(4).store(stk[fp as usize + 2], Ordering::Relaxed);
+                let val = stk[fp as usize + 2];
+                if SINGLE {
+                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
+                    unsafe { recs.set_word(par as usize, 4, val) };
+                } else {
+                    owner_word!(4).store(val, Ordering::Relaxed);
+                }
                 pc += 1;
             }
             Op::SkipG => {

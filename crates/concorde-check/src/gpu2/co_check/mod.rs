@@ -11,6 +11,7 @@
 mod finish;
 mod known;
 mod pack;
+mod pack_adt;
 mod pack_expr;
 mod pack_ext;
 mod ty;
@@ -147,20 +148,28 @@ enum Msg {
 
 static NEXT_GPU_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Allocates a fresh shared base-prefix epoch for one `run_typed_shared` invocation so multiple concurrent GPU
+/// feeder threads share the uploaded ~6.5 MiB base type table and only upload their small incremental suffix.
+pub(crate) fn next_base_epoch() -> u64 {
+    NEXT_GPU_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Persistent per-feeder `Tcx` state so the GPU uploads only incremental type deltas across batches.
 pub(crate) struct GpuTcx {
     tcx: Tcx,
     base: Base,
+    base_epoch: u64,
     epoch: u64,
     sent_ents: usize,
     sent_pool: usize,
 }
 
 impl GpuTcx {
-    pub(crate) fn new(base: &Tcx) -> GpuTcx {
+    pub(crate) fn new(base: &Tcx, base_epoch: u64) -> GpuTcx {
         GpuTcx {
             tcx: base.clone(),
             base: Base::of(base),
+            base_epoch,
             epoch: NEXT_GPU_GEN.fetch_add(1, Ordering::Relaxed),
             sent_ents: 0,
             sent_pool: 0,
@@ -168,8 +177,14 @@ impl GpuTcx {
     }
 }
 
-fn gpu_svc() -> &'static Mutex<(Sender<Msg>, u64)> {
-    static SVC: OnceLock<Mutex<(Sender<Msg>, u64)>> = OnceLock::new();
+struct GpuSvc {
+    tx: Sender<Msg>,
+    base_epoch: u64,
+    feeder_epoch: u64,
+}
+
+fn gpu_svc() -> &'static Mutex<GpuSvc> {
+    static SVC: OnceLock<Mutex<GpuSvc>> = OnceLock::new();
     SVC.get_or_init(|| {
         let (tx, rx) = channel::<Msg>();
         std::thread::Builder::new()
@@ -195,7 +210,7 @@ fn gpu_svc() -> &'static Mutex<(Sender<Msg>, u64)> {
                 }
             })
             .expect("check-co-gpu thread");
-        Mutex::new((tx, 0))
+        Mutex::new(GpuSvc { tx, base_epoch: 0, feeder_epoch: 0 })
     })
 }
 
@@ -204,7 +219,7 @@ fn gpu_svc() -> &'static Mutex<(Sender<Msg>, u64)> {
 pub(crate) fn warm() {
     if enabled() {
         let guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
-        let _ = guard.0.send(Msg::Warm);
+        let _ = guard.tx.send(Msg::Warm);
     }
 }
 
@@ -236,12 +251,19 @@ fn run_gpu_batch_inc(state: &mut GpuTcx, drains: Vec<PIn>) -> Reply {
     let (rtx, rrx) = channel();
     let (ne, np) = {
         let mut guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
-        let (be, bp) = if guard.1 == state.epoch { (state.sent_ents, state.sent_pool) } else { (0, 0) };
+        let (be, bp) = if guard.feeder_epoch == state.epoch {
+            (state.sent_ents, state.sent_pool)
+        } else if guard.base_epoch == state.base_epoch {
+            (state.base.n_types as usize, state.base.pool as usize)
+        } else {
+            (0, 0)
+        };
         let new_ents = state.tcx.ents_from(be);
         let new_pool = state.tcx.pool_from(bp);
         let (ne, np) = (be + new_ents.len(), bp + new_pool.len());
-        guard.1 = state.epoch;
-        guard.0.send(Msg::Run(be, new_ents, bp, new_pool, drains, rtx)).map_err(|e| e.to_string())?;
+        guard.base_epoch = state.base_epoch;
+        guard.feeder_epoch = state.epoch;
+        guard.tx.send(Msg::Run(be, new_ents, bp, new_pool, drains, rtx)).map_err(|e| e.to_string())?;
         (ne, np)
     };
     let res = rrx.recv().map_err(|e| e.to_string())?;
@@ -251,6 +273,9 @@ fn run_gpu_batch_inc(state: &mut GpuTcx, drains: Vec<PIn>) -> Reply {
     } else {
         state.sent_ents = 0;
         state.sent_pool = 0;
+        let mut guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
+        guard.base_epoch = 0;
+        guard.feeder_epoch = 0;
     }
     res
 }

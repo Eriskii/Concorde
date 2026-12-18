@@ -370,6 +370,10 @@ const EMPTY_STRIPE: Stripe = Stripe {
 };
 
 static POOL: [Stripe; STRIPES] = [EMPTY_STRIPE; STRIPES];
+/// Per-bucket bitmask of stripes holding `>= 1` cached block (`bit s == 1` iff stripe `s` may be non-empty).
+/// Lets `pop_cached` skip empty buckets lock-free and find cross-thread cached blocks across all 16 stripes in O(1),
+/// cutting redundant `System.alloc` calls and peak dirty RSS.
+static BUCKET_MASK: [AtomicUsize; BUCKETS] = [const { AtomicUsize::new(0) }; BUCKETS];
 static CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -411,17 +415,33 @@ fn pooled_cap(layout: Layout) -> Option<(usize, usize, Layout)> {
 
 #[inline]
 fn pop_cached(bucket: usize, cap: usize) -> *mut u8 {
+    const STRIPE_BITS: usize = (1usize << STRIPES) - 1;
+    let mask = BUCKET_MASK[bucket].load(Ordering::Acquire) & STRIPE_BITS;
+    if mask == 0 {
+        return std::ptr::null_mut();
+    }
     let base = my_stripe();
-    for probe in 0..3 {
-        let s = &POOL[(base + probe) % STRIPES];
+    // Rotate mask so `base` (this thread's home stripe) is checked first, then any other non-empty stripe.
+    let mut rot = ((mask >> base) | (mask << (STRIPES - base))) & STRIPE_BITS;
+    let mut tries = 0u32;
+    while rot != 0 && tries < 4 {
+        let off = rot.trailing_zeros() as usize;
+        rot &= rot - 1;
+        let idx = (base + off) % STRIPES;
+        let s = &POOL[idx];
         if s.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            tries += 1;
             // SAFETY: exclusive access under `s.lock`.
             let d = unsafe { &mut *s.data.get() };
             let ptr = if d.len[bucket] > 0 {
                 d.len[bucket] -= 1;
+                if d.len[bucket] == 0 {
+                    BUCKET_MASK[bucket].fetch_and(!(1usize << idx), Ordering::Release);
+                }
                 CACHED_BYTES.fetch_sub(cap, Ordering::Relaxed);
                 d.slots[bucket][d.len[bucket]]
             } else {
+                BUCKET_MASK[bucket].fetch_and(!(1usize << idx), Ordering::Release);
                 std::ptr::null_mut()
             };
             s.lock.store(false, Ordering::Release);
@@ -441,14 +461,19 @@ fn push_cached(bucket: usize, cap: usize, ptr: *mut u8) -> bool {
     let limit = bucket_max_slots(bucket);
     let base = my_stripe();
     for probe in 0..3 {
-        let s = &POOL[(base + probe) % STRIPES];
+        let idx = (base + probe) % STRIPES;
+        let s = &POOL[idx];
         if s.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             // SAFETY: exclusive access under `s.lock`.
             let d = unsafe { &mut *s.data.get() };
             let stored = if d.len[bucket] < limit {
                 if CACHED_BYTES.fetch_add(cap, Ordering::Relaxed) + cap <= MAX_CACHED_BYTES {
+                    let was_empty = d.len[bucket] == 0;
                     d.slots[bucket][d.len[bucket]] = ptr;
                     d.len[bucket] += 1;
+                    if was_empty {
+                        BUCKET_MASK[bucket].fetch_or(1usize << idx, Ordering::Release);
+                    }
                     true
                 } else {
                     CACHED_BYTES.fetch_sub(cap, Ordering::Relaxed);

@@ -65,6 +65,11 @@ impl BuiltinPlan {
         }
     }
 
+    /// Appends a single literal token directly, allocating no hygiene context.
+    pub(crate) fn push_tok(&mut self, k: u8, f: u8, lo: u32, hi: u32, aux: u32, ctx: u32) {
+        self.push(PTok::Tok(k, f, lo, hi, aux, ctx));
+    }
+
     /// Writes the output at token `at` of `dst`, shifting any token whose context equals `old_base` to `new_base`
     /// on the fly (so rebasing runs in parallel with writing).
     ///

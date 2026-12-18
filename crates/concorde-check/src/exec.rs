@@ -136,18 +136,9 @@ pub(crate) fn plan_chunks(
             ranges.push(i..i + 1);
             if bl >= GIANT_BODY_NODES {
                 heavy_scored.push((bl >= 4096, bk.unwrap_or(u32::MAX), bl, c));
-                if collect_gpu {
-                    gpu_meta_ranges.push(0..0);
-                }
-            } else if collect_gpu {
-                if bl > 0 && bl < GPU_MAX_BODY && b.n_unexpanded == 0 && !b.wk && b.ret_override != concorde_ty::consts::UNSET {
-                    let lo = gpu_meta.len();
-                    gpu_meta.push((b.def, b.ret_override));
-                    gpu_meta_ranges.push(lo..lo + 1);
-                    any_gpu_cand = true;
-                } else {
-                    gpu_meta_ranges.push(0..0);
-                }
+            }
+            if collect_gpu {
+                gpu_meta_ranges.push(0..0);
             }
             start = i + 1;
             ck = None;
@@ -176,7 +167,7 @@ pub(crate) fn plan_chunks(
         count += 1;
         nodes += bl;
         if collect_gpu && all_small {
-            if bl >= GPU_MAX_BODY {
+            if bl > GPU_MAX_BODY {
                 all_small = false;
                 gpu_meta.truncate(meta_lo);
             } else if bl > 0 && b.n_unexpanded == 0 && !b.wk && b.ret_override != concorde_ty::consts::UNSET {
@@ -425,7 +416,8 @@ pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base) -> Part {
     for tb in typed.iter_mut() {
         ex.body(tb);
     }
-    Part { idx: idx.to_vec(), typed, verdicts, delta: ex.finish(), body_later: true }
+    let delta = ex.finish();
+    Part { idx: idx.to_vec(), typed, verdicts, delta, body_later: true }
 }
 
 /// A body whose solver panicked even when checked alone.
@@ -556,16 +548,15 @@ mod tests {
     fn plan_chunks_collects_gpu_meta_and_heavy_in_one_pass() {
         use super::plan_chunks;
         // Crate 0: 2 small clean bodies -> GPU candidate chunk 0
-        // Crate 1: 1 small clean + 1 >= 256 body -> NOT GPU candidate (chunk 1 empty range)
+        // Crate 1: 1 small clean + 1 > 256 body -> NOT GPU candidate (chunk 1 empty range)
         // Crate 2: 1 mega-giant (4200) -> solo heavy chunk 2
         // Crate 3: 4 small bodies where 3 have wk=true -> 1 < (4/2) clean -> NOT GPU candidate (chunk 3 empty range)
         let krate = vec![0, 0, 1, 1, 2, 3, 3, 3, 3];
-        let mut wk_body = sized_body(6, 20);
-        wk_body.wk = true;
-        let mut wk_body2 = sized_body(7, 20);
-        wk_body2.wk = true;
-        let mut wk_body3 = sized_body(8, 20);
-        wk_body3.wk = true;
+        let wk_body = |def: u32| {
+            let mut b = sized_body(def, 20);
+            b.wk = true;
+            b
+        };
         let bodies = vec![
             sized_body(0, 30),
             sized_body(1, 40),
@@ -573,9 +564,9 @@ mod tests {
             sized_body(3, 300),
             sized_body(4, 4200),
             sized_body(5, 20),
-            wk_body,
-            wk_body2,
-            wk_body3,
+            wk_body(6),
+            wk_body(7),
+            wk_body(8),
         ];
         let plan = plan_chunks(&bodies, &krate, 4000, 64, true);
         assert_eq!(plan.ranges, vec![0..2, 2..4, 4..5, 5..9]);

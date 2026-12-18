@@ -46,13 +46,15 @@ impl Expander {
         if bytes < SMALL {
             self.lexer1.get_or_insert_with(|| CpuLexer::new(1))
         } else {
-            self.lexer.get_or_insert_with(|| CpuLexer::new(4))
+            self.lexer.get_or_insert_with(|| CpuLexer::new(6))
         }
     }
 
     /// Lexes `bytes` as a new file and appends its tokens (and the bytes) to the buffers. Returns the token range.
     pub fn add_source(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(usize, usize), String> {
-        let out = self.lexer_for(bytes.len()).lex_blocking(&bytes, &[0, bytes.len() as u32])?;
+        let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
+        limits.token_capacity = (bytes.len() / 2).max(4096);
+        let out = self.lexer_for(bytes.len()).lex_blocking_with(&bytes, &[0, bytes.len() as u32], limits)?;
         let base = self.src.base.len() as u32;
         // Local symbol ids (>= the pre-seeded ones) are mapped to global ones by text.
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
@@ -62,36 +64,54 @@ impl Expander {
         }
         self.src.base.extend_from_slice(&bytes);
         self.files.push(FileMeta { path, start: base });
+        let n = out.token_count();
         let first = self.toks.len();
-        for i in 0..out.token_count() {
-            let k = out.kind()[i];
-            let mut aux = out.aux()[i];
-            let has_sym = k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && aux != NO_SYM);
-            if has_sym {
-                aux = map[aux as usize];
+        let t = &mut self.toks;
+        t.kind.extend_from_slice(out.kind());
+        t.flags.extend_from_slice(out.flags());
+        t.lo.extend(out.lo().iter().map(|&x| x + base));
+        t.hi.extend(out.hi().iter().map(|&x| x + base));
+        t.aux.extend(out.kind().iter().zip(out.aux()).map(|(&k, &a)| {
+            if k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM) {
+                map[a as usize]
+            } else {
+                a
             }
-            self.toks.push(k, out.flags()[i], out.lo()[i] + base, out.hi()[i] + base, aux, 0);
-        }
-        Ok((first, self.toks.len()))
+        }));
+        t.ctx.resize(first + n, 0);
+        Ok((first, first + n))
     }
 
-    /// Lexes several texts in one call and appends their tokens; token `i` of text `j` gets context `ctxs[j]`.
-    /// Returns the token range of each text.
-    pub fn add_synth_batch(&mut self, texts: &[&str], ctxs: &[u32]) -> Result<Vec<(usize, usize)>, String> {
+    /// Lexes `texts` concatenated in one 1-pass lexer call (pre-sized for punctuation-dense generated code) and
+    /// interns all dynamic symbols in lexer order; returns `(lex_output, source_base, sym_map)`.
+    pub(crate) fn lex_synth_batch(
+        &mut self,
+        texts: &[&str],
+    ) -> Result<(concorde_lex::cpu::CpuLexOutput, u32, Vec<u32>), String> {
         let total: usize = texts.iter().map(|t| t.len()).sum();
         let mut bytes = Vec::with_capacity(total);
-        let mut fs = vec![0u32];
+        let mut fs = Vec::with_capacity(texts.len() + 1);
+        fs.push(0u32);
         for t in texts {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
         }
-        let out = self.lexer_for(bytes.len()).lex_blocking(&bytes, &fs)?;
+        let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
+        limits.token_capacity = (bytes.len() / 2).max(4096);
+        let out = self.lexer_for(bytes.len()).lex_blocking_with(&bytes, &fs, limits)?;
         let (base, _) = self.src.add(&bytes);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
         for id in concorde_lex::sym::FIRST_DYNAMIC as usize..out.symbol_count() {
             let text = &bytes[out.sym_lo()[id] as usize..out.sym_hi()[id] as usize];
             map[id] = self.syms.intern(&mut self.src, text);
         }
+        Ok((out, base, map))
+    }
+
+    /// Lexes several texts in one call and appends their tokens; token `i` of text `j` gets context `ctxs[j]`.
+    /// Returns the token range of each text.
+    pub fn add_synth_batch(&mut self, texts: &[&str], ctxs: &[u32]) -> Result<Vec<(usize, usize)>, String> {
+        let (out, base, map) = self.lex_synth_batch(texts)?;
         let n = out.token_count();
         let first = self.toks.len();
         let t = &mut self.toks;

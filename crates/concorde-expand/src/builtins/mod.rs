@@ -23,6 +23,7 @@ mod quote;
 pub mod types;
 pub use emit::{BuiltinPlan, Emit, PTok, split_commas, unquote};
 pub use format::FormatArgs;
+pub(crate) use items::read_include;
 
 macro_rules! builtins {
     ($($id:ident = $n:expr => $name:expr),* $(,)?) => {
@@ -178,7 +179,7 @@ fn user_call(ex: &Expander, node: u32, mut lo: usize, mut hi: usize) -> Option<(
 
 /// The item-position builtins (`items.rs`) that mutate `Expander` in place and are never planned.
 pub fn is_item(id: u32) -> bool {
-    matches!(id, BI_INCLUDE | BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM)
+    matches!(id, BI_INCLUDE | BI_ASM)
 }
 
 /// Plans a bang builtin of macro `m` that is not an item-position one, for the context base `p.base`. On an error,
@@ -186,6 +187,8 @@ pub fn is_item(id: u32) -> bool {
 pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut BuiltinPlan) -> Result<(), String> {
     match id {
         BI_CFG_SELECT => items::plan_cfg_select(ex, p, call),
+        BI_GLOBAL_ASM => Ok(()),
+        BI_NAKED_ASM => items::plan_naked_asm(ex, p, call),
         BI_STRINGIFY | BI_CONCAT | BI_CFG | BI_LINE | BI_COLUMN | BI_FILE | BI_MODULE_PATH | BI_ENV | BI_OPTION_ENV
         | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR | BI_CONCAT_BYTES => {
             lit::expand(ex, p, m, id, call)

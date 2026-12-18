@@ -272,7 +272,7 @@ fn pm_overflow_checks(graph: &Graph, pms: &[usize]) -> bool {
 }
 
 /// Whether `CONCORDE_PM_DEBUG=1` explicitly requests unoptimized/overflow-checked proc-macro host builds.
-fn pm_debug_enabled() -> bool {
+pub(crate) fn pm_debug_enabled() -> bool {
     std::env::var_os("CONCORDE_PM_DEBUG").is_some_and(|v| v == "1")
 }
 

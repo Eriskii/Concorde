@@ -136,7 +136,15 @@ pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) 
         }
         if packed.pexp_var[l] != UNSET {
             let p = tcx.resolve_all(packed.pexp_var[l], &ivar);
-            if !is_closed(tcx, p) {
+            let kd = body.kind[l];
+            let inert_pexp = matches!(kd, k::PAT_FIELD | k::PAT_REST)
+                || (kd == k::PAT_PATH && {
+                    let par = body.parent[l];
+                    par != crate::ast::NONE
+                        && par + 1 == l as u32
+                        && matches!(body.kind[par as usize], k::PAT_STRUCT | k::PAT_TUPLE_STRUCT)
+                });
+            if !inert_pexp && !is_closed(tcx, p) {
                 return None;
             }
             pexp_out[l] = p;

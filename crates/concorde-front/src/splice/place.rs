@@ -28,13 +28,15 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
         unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU8>(), raw.len(), raw.capacity()) };
     let glob = std::sync::atomic::AtomicBool::new(false);
     let mark_ancestors = |j: usize| {
-        if d[j].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0 {
+        if d[j].load(Ordering::Relaxed) & F_DIRTY != 0 || d[j].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0 {
             return;
         }
         // Bounded by the arena size (parent links of a valid arena form a forest).
         let (mut x, mut steps) = (a.parent[j], 0);
         while x != NONE && steps < n {
-            if d[x as usize].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0 {
+            if d[x as usize].load(Ordering::Relaxed) & F_DIRTY != 0
+                || d[x as usize].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0
+            {
                 break;
             }
             x = a.parent[x as usize];
@@ -80,7 +82,9 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
                 }
                 let (mut x, mut steps) = (a.parent[j], 0);
                 while x != NONE && steps < n {
-                    if d[x as usize].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0 {
+                    if d[x as usize].load(Ordering::Relaxed) & F_DIRTY != 0
+                        || d[x as usize].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0
+                    {
                         break;
                     }
                     x = a.parent[x as usize];

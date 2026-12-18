@@ -109,10 +109,6 @@ impl Scratch {
             self.const_idx.resize(cap, 0);
             self.addi_epoch.resize(cap, 0);
             self.addi_idx.resize(cap, 0);
-            self.pin_bad.resize(cap, 0);
-            self.pin_cached.resize(cap, 0);
-            self.pin_seg.resize(cap, 0);
-            self.pin_bb0.resize(cap, 0);
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -1132,15 +1128,35 @@ fn pin_callee_saved_slots(
     {
         return;
     }
+    if sc.pin_bad.len() < max_off {
+        let cap = max_off.next_power_of_two().min(16384);
+        sc.pin_bad.resize(cap, 0);
+        sc.pin_cached.resize(cap, 0);
+        sc.pin_seg.resize(cap, 0);
+        sc.pin_bb0.resize(cap, 0);
+    }
+    let ep = sc.epoch;
+    for &s_u32 in &sc.clean_heads {
+        let s = s_u32 as usize;
+        if s < max_off {
+            sc.pin_cached[s] = 0;
+            sc.pin_seg[s] = 0;
+            sc.pin_bb0[s] = 0;
+        }
+    }
+    // Single fused pass over `ops[1..new_len]`: checks eligibility (`worth_frame` / no tailcalls / valid ret),
+    // tracks `in_bb0` (exact entry dominator prefix `1..bb0_end`), and gathers `pin_seg` / `pin_cached` / `pin_bad`.
     let mut has_multi_bb = false;
     let mut worth_frame = false;
-    let mut bb0_end = new_len;
+    let mut in_bb0 = true;
+    let mut seg_id = 1u16;
     for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
         if idx > 1 && sc.is_head[idx] {
             has_multi_bb = true;
             worth_frame = true;
-            if sc.is_target[idx] && bb0_end == new_len {
-                bb0_end = idx;
+            seg_id = seg_id.saturating_add(1).min(u16::MAX - 1);
+            if sc.is_target[idx] {
+                in_bb0 = false;
             }
         }
         match op.code {
@@ -1158,81 +1174,74 @@ fn pin_callee_saved_slots(
             }
             _ => {}
         }
-        // Straight-line padless calls (`op.b == 0`) do not branch locally, so post-call `OP_RETVAL` stays in the
-        // entry dominator prefix `1..bb0_end` and earns `FLAG_REG_ONLY_D` (`1w` `mov r{pin}, r{0|1}`).
-        if bb0_end == new_len
+        if !matches!(op.code, OP_NOP | OP_BR | OP_RET | OP_TRAP | OP_CALL | OP_CALLEXT) {
+            let (acc, n) = op_accesses(op);
+            for a in &acc[..n] {
+                let s = slot_of(op, a.field);
+                let si = s as usize;
+                if si >= max_off {
+                    continue;
+                }
+                let sz = sc.clean_size(s, max_off);
+                if sz == 0 {
+                    continue;
+                }
+                if sc.pin_seg[si] == 0 {
+                    sc.pin_seg[si] = seg_id;
+                } else if sc.pin_seg[si] != seg_id {
+                    sc.pin_seg[si] = u16::MAX;
+                }
+                let kind = sz_to_kind(sz);
+                if !a.input {
+                    let is_scalar_d_write = op.code == OP_PARAM || op_writes_single_scalar_d(op);
+                    if a.field != 0
+                        || !is_scalar_d_write
+                        || gpr_fill_d_kind(op) != kind
+                        || !aligned_and_in_reach(s, kind)
+                    {
+                        sc.pin_bad[si] = ep;
+                    } else if in_bb0 && sc.pin_bb0[si] == 0 {
+                        sc.pin_bb0[si] = 1;
+                    }
+                } else if in_bb0 && sc.pin_bb0[si] == 0 {
+                    sc.pin_bb0[si] = 2;
+                }
+            }
+            let cak = gpr_cons_a_kind(op);
+            if cak != 0 {
+                let s = op.a as usize;
+                if s < max_off && sc.clean_size(op.a, max_off) == (1u8 << (cak - 1)) && aligned_and_in_reach(op.a, cak) {
+                    sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+                }
+            }
+            let (cbk, cbf) = gpr_cons_b_kind(op);
+            if cbk != 0 {
+                let slot = slot_of(op, cbf);
+                let s = slot as usize;
+                if s < max_off && sc.clean_size(slot, max_off) == (1u8 << (cbk - 1)) && aligned_and_in_reach(slot, cbk) {
+                    sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+                }
+            }
+            if store_idx_cons_fd_ok(op) {
+                let s = op.b as usize;
+                if s < max_off && sc.clean_size(op.b, max_off) == 8 && aligned_and_in_reach(op.b, 4) {
+                    sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+                }
+            }
+        }
+        if op.code == OP_TLSADDR {
+            seg_id = seg_id.saturating_add(1).min(u16::MAX - 1);
+        }
+        if in_bb0
             && ends_bb(op.code)
             && !(matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b == 0)
         {
-            bb0_end = idx + 1;
+            in_bb0 = false;
         }
     }
     // Single-BB call-free pure scalar leaves stay framed=0 so Pass F (`x12..x14`) + Pass G promote them to 0-word leaves.
     if !worth_frame {
         return;
-    }
-
-    let ep = sc.epoch;
-    for &s_u32 in &sc.clean_heads {
-        let s = s_u32 as usize;
-        sc.pin_cached[s] = 0;
-        sc.pin_seg[s] = 0;
-        sc.pin_bb0[s] = 0;
-    }
-    let mut seg_id = 1u16;
-    for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
-        if idx > 1 && sc.is_head[idx] {
-            seg_id = seg_id.saturating_add(1).min(u16::MAX - 1);
-        }
-        let (acc, n) = op_accesses(op);
-        for a in &acc[..n] {
-            let s = slot_of(op, a.field);
-            let si = s as usize;
-            if si >= max_off {
-                continue;
-            }
-            let sz = sc.clean_size(s, max_off);
-            if sz == 0 {
-                continue;
-            }
-            if sc.pin_seg[si] == 0 {
-                sc.pin_seg[si] = seg_id;
-            } else if sc.pin_seg[si] != seg_id {
-                sc.pin_seg[si] = u16::MAX;
-            }
-            let kind = sz_to_kind(sz);
-            if !a.input {
-                let is_scalar_d_write = op.code == OP_PARAM || op_writes_single_scalar_d(op);
-                if a.field != 0
-                    || !is_scalar_d_write
-                    || gpr_fill_d_kind(op) != kind
-                    || !aligned_and_in_reach(s, kind)
-                {
-                    sc.pin_bad[si] = ep;
-                } else if idx < bb0_end && sc.pin_bb0[si] == 0 {
-                    sc.pin_bb0[si] = 1;
-                }
-            } else if idx < bb0_end && sc.pin_bb0[si] == 0 {
-                sc.pin_bb0[si] = 2;
-            }
-        }
-        let mut add_cached = |slot: u32, k: u8| {
-            let s = slot as usize;
-            if k != 0 && s < max_off && sc.clean_size(slot, max_off) == (1u8 << (k - 1)) && aligned_and_in_reach(slot, k) {
-                sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
-            }
-        };
-        add_cached(op.a, gpr_cons_a_kind(op));
-        let (cbk, cbf) = gpr_cons_b_kind(op);
-        if cbk != 0 {
-            add_cached(slot_of(op, cbf), cbk);
-        }
-        if store_idx_cons_fd_ok(op) {
-            add_cached(op.b, 4);
-        }
-        if op.code == OP_TLSADDR {
-            seg_id = seg_id.saturating_add(1).min(u16::MAX - 1);
-        }
     }
 
     let min_ops = if has_multi_bb { 3u32 } else { 4u32 };
@@ -1776,19 +1785,31 @@ pub fn optimize_and_prune_reachable(
             });
             (d, if u.is_empty() { vec![] } else { vec![u] }, if mu.is_empty() { vec![] } else { vec![mu] })
         } else {
-            const CHUNK: usize = 8;
-            let next = AtomicUsize::new(0);
+            // Tapered LPT: claim the top 128 heaviest functions 1-by-1 so all P-cores share the largest functions
+            // simultaneously instead of one worker getting `todo[0..8]`, then batch the smaller tail in chunks of 8.
+            const HEAD_SINGLE: usize = 128;
+            const TAIL_CHUNK: usize = 8;
+            let head_end = HEAD_SINGLE.min(todo.len());
+            let next_head = AtomicUsize::new(0);
+            let next_tail = AtomicUsize::new(head_end);
             let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()));
             pool.run(&|_| {
                 let (mut d, mut u, mut mu) = (0i64, Vec::new(), Vec::new());
                 PEEP_SCRATCH.with(|cell| {
                     let mut sc = cell.borrow_mut();
                     loop {
-                        let lo = next.fetch_add(CHUNK, Ordering::Relaxed);
+                        let i = next_head.fetch_add(1, Ordering::Relaxed);
+                        if i >= head_end {
+                            break;
+                        }
+                        run_range(&mut sc, i, i + 1, &mut d, &mut u, &mut mu);
+                    }
+                    loop {
+                        let lo = next_tail.fetch_add(TAIL_CHUNK, Ordering::Relaxed);
                         if lo >= todo.len() {
                             break;
                         }
-                        run_range(&mut sc, lo, (lo + CHUNK).min(todo.len()), &mut d, &mut u, &mut mu);
+                        run_range(&mut sc, lo, (lo + TAIL_CHUNK).min(todo.len()), &mut d, &mut u, &mut mu);
                     }
                 });
                 let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1822,8 +1843,13 @@ pub fn optimize_and_prune_reachable(
         for chunk in &all_meta {
             for &(r, new_words, new_pads) in chunk {
                 let first = plan.starts[r];
-                let i = ms.funcs.partition_point(|f| f.first < first);
-                if let Some(mf) = ms.funcs.get_mut(i).filter(|f| f.first == first) {
+                let mf = if ms.funcs.get(r).is_some_and(|f| f.first == first) {
+                    Some(&mut ms.funcs[r])
+                } else {
+                    let i = ms.funcs.partition_point(|f| f.first < first);
+                    ms.funcs.get_mut(i).filter(|f| f.first == first)
+                };
+                if let Some(mf) = mf {
                     if new_words != u32::MAX {
                         mf.words = new_words;
                     }
@@ -2194,20 +2220,46 @@ fn compact_clean_scalar_slots(
                 }
             }
         }
+        let mut bb_span: Vec<(usize, usize)> = vec![(bw, 0); n_cross];
+        for cid in 0..n_cross {
+            let bits = &cross_bb_bits[cid * bw..(cid + 1) * bw];
+            let mut lo = bw;
+            let mut hi = 0;
+            for (w, &v) in bits.iter().enumerate() {
+                if v != 0 {
+                    if lo == bw {
+                        lo = w;
+                    }
+                    hi = w;
+                }
+            }
+            bb_span[cid] = (lo, hi);
+        }
         let mut order: Vec<usize> = (0..n_cross).collect();
         order.sort_unstable_by(|&a, &b| {
             let (sa, sb) = (&slots[cross_slots[a]], &slots[cross_slots[b]]);
             sb.sz.cmp(&sa.sz).then_with(|| sa.orig_off.cmp(&sb.orig_off))
         });
-        let mut placed: Vec<(usize, usize, usize)> = Vec::with_capacity(n_cross);
+        // `(pcid, word_idx, shifted_mask, first_bb_word, last_bb_word)` — skip any `pcid` whose bits are already
+        // set in `occ` (`(occ[w] & m) == m`) without touching `cross_bb_bits[pcid]`, and only intersect non-zero spans.
+        let mut placed: Vec<(usize, usize, u64, usize, usize)> = Vec::with_capacity(n_cross);
         let mut occ = vec![0u64; n_byte_words];
         for &cid in &order {
-            occ.copy_from_slice(&pinned);
-            let a_bits = &cross_bb_bits[cid * bw..(cid + 1) * bw];
-            for &(pcid, poff, psz) in &placed {
-                let b_bits = &cross_bb_bits[pcid * bw..(pcid + 1) * bw];
-                if (0..bw).any(|w| (a_bits[w] & b_bits[w]) != 0) {
-                    set_range(&mut occ, poff, poff + psz);
+            let occ_words = highest_byte.div_ceil(64).min(n_byte_words);
+            occ[..occ_words].copy_from_slice(&pinned[..occ_words]);
+            let (a_lo, a_hi) = bb_span[cid];
+            if a_lo <= a_hi {
+                let a_bits = &cross_bb_bits[cid * bw..(cid + 1) * bw];
+                for &(pcid, pw, pm, b_lo, b_hi) in &placed {
+                    if (occ[pw] & pm) == pm || a_hi < b_lo || b_hi < a_lo {
+                        continue;
+                    }
+                    let lo = a_lo.max(b_lo);
+                    let hi = a_hi.min(b_hi);
+                    let b_bits = &cross_bb_bits[pcid * bw..(pcid + 1) * bw];
+                    if (lo..=hi).any(|w| (a_bits[w] & b_bits[w]) != 0) {
+                        occ[pw] |= pm;
+                    }
                 }
             }
             let sz = slots[cross_slots[cid]].sz as usize;
@@ -2215,21 +2267,29 @@ fn compact_clean_scalar_slots(
                 return max_off;
             };
             slots[cross_slots[cid]].new_off = off as u32;
-            highest_byte = highest_byte.max(off + sz);
-            placed.push((cid, off, sz));
+            let new_hi = off + sz;
+            if new_hi > highest_byte {
+                let old_w = highest_byte.div_ceil(64).min(n_byte_words);
+                let new_w = new_hi.div_ceil(64).min(n_byte_words);
+                if new_w > old_w {
+                    occ[old_w..new_w].copy_from_slice(&pinned[old_w..new_w]);
+                }
+                highest_byte = new_hi;
+            }
+            let mask = if sz == 8 { 0xFFu64 } else { (1u64 << sz) - 1 };
+            placed.push((cid, off >> 6, mask << (off & 63), a_lo, a_hi));
         }
     }
 
-    // 6. Assign intra-BB local slots independently per BB via linear scan.
+    // 6. Assign intra-BB local slots independently per BB via linear scan (incremental `occ` bitset updates).
     if !local_by_bb.is_empty() {
-        let mut base_occ = vec![0u64; n_byte_words];
         let mut occ = vec![0u64; n_byte_words];
-        let mut active: Vec<(u32, usize, usize)> = Vec::new();
+        let mut active: Vec<(u32, usize, u64)> = Vec::new();
         for (b, locals) in local_by_bb.iter_mut().enumerate() {
             if locals.is_empty() {
                 continue;
             }
-            base_occ.copy_from_slice(&pinned);
+            occ.copy_from_slice(&pinned);
             if n_cross > 0 {
                 let base = b * cw;
                 for w in 0..cw {
@@ -2238,7 +2298,8 @@ fn compact_clean_scalar_slots(
                         let tz = v.trailing_zeros() as usize;
                         let s = &slots[cross_slots[(w << 6) + tz]];
                         let o = s.new_off as usize;
-                        set_range(&mut base_occ, o, o + s.sz as usize);
+                        let m = if s.sz == 8 { 0xFFu64 } else { (1u64 << s.sz) - 1 };
+                        occ[o >> 6] |= m << (o & 63);
                         v &= v - 1;
                     }
                 }
@@ -2250,17 +2311,22 @@ fn compact_clean_scalar_slots(
             active.clear();
             for &id in locals.iter() {
                 let (first_op, last_op, sz) = (slots[id].first_op, slots[id].last_op, slots[id].sz as usize);
-                active.retain(|&(end, _, _)| end >= first_op);
-                occ.copy_from_slice(&base_occ);
-                for &(_, ao, asz) in &active {
-                    set_range(&mut occ, ao, ao + asz);
-                }
+                active.retain(|&(end, aw, am)| {
+                    if end >= first_op {
+                        true
+                    } else {
+                        occ[aw] &= !am;
+                        false
+                    }
+                });
                 let Some(off) = find_free(&occ, sz) else {
                     return max_off;
                 };
                 slots[id].new_off = off as u32;
                 highest_byte = highest_byte.max(off + sz);
-                active.push((last_op, off, sz));
+                let mask = (if sz == 8 { 0xFFu64 } else { (1u64 << sz) - 1 }) << (off & 63);
+                occ[off >> 6] |= mask;
+                active.push((last_op, off >> 6, mask));
             }
         }
     }
@@ -2435,12 +2501,21 @@ pub(crate) fn optimize_ops(
     // --- Pass A: Find direct scalar slot ceiling, mark BB heads, classify clean vs poisoned slots ---
     let mut max_off = 0usize;
     let mut has_ovf_cand = false;
+    let mut has_copy = false;
+    let mut has_icmp = false;
+    let mut has_ptridx = false;
     for op in ops.iter() {
-        if matches!(op.code, OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S)
-            && (op.flags & 7) == 0
-            && matches!(op.ty, TY_I32 | TY_I64)
-        {
-            has_ovf_cand = true;
+        match op.code {
+            OP_PROLOGUE | OP_NOP | OP_BR | OP_RET | OP_CALL | OP_CALLEXT | OP_TAILCALL | OP_TRAP => continue,
+            OP_COPY => has_copy = true,
+            OP_ICMP_EQ..=OP_ICMP_SLE => has_icmp = true,
+            OP_PTRIDX => has_ptridx = true,
+            OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S
+                if (op.flags & 7) == 0 && matches!(op.ty, TY_I32 | TY_I64) =>
+            {
+                has_ovf_cand = true;
+            }
+            _ => {}
         }
         let (acc, n) = op_accesses(op);
         for a in &acc[..n] {
@@ -2513,11 +2588,14 @@ pub(crate) fn optimize_ops(
     }
     // Pre-copy-prop destination coalescing so loop updates (`tmp = addi i, 1; i = copy tmp; cmp i, n`) coalesce
     // directly into `i = addi i, 1` before copy-prop forwards `i -> tmp` into subsequent uses in the same BB.
-    coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
+    if has_copy {
+        coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
+    }
 
     // --- Pass B: Intra-BB copy propagation + `OP_CONST` -> immediate arithmetic, pow2 strength reduction & const-branch folding ---
     sc.begin_bb();
     let mut dead_tail = false;
+    let mut pass_b_changed = false;
     for i in 1..len {
         if sc.is_target[i] {
             dead_tail = false;
@@ -2533,19 +2611,23 @@ pub(crate) fn optimize_ops(
         if dead_tail {
             if !matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) {
                 *op = NOP;
+                pass_b_changed = true;
             }
             continue;
         }
         // Rewrite read operands through `copy_src`.
         let (acc, n) = op_accesses(op);
-        for a in &acc[..n] {
-            if a.input {
-                let s = slot_of(op, a.field) as usize;
-                if s < max_off && sc.copy_epoch[s] == bb_ep {
-                    let csz = sc.slot_sz[s] as u32;
-                    let src = sc.copy_src[s] as u32;
-                    if csz == a.size && src.is_multiple_of(a.size) && src + a.size <= a.lim {
-                        *slot_mut(op, a.field) = src;
+        if !sc.copy_active.is_empty() {
+            for a in &acc[..n] {
+                if a.input {
+                    let s = slot_of(op, a.field) as usize;
+                    if s < max_off && sc.copy_epoch[s] == bb_ep {
+                        let csz = sc.slot_sz[s] as u32;
+                        let src = sc.copy_src[s] as u32;
+                        if csz == a.size && src.is_multiple_of(a.size) && src + a.size <= a.lim {
+                            *slot_mut(op, a.field) = src;
+                            pass_b_changed = true;
+                        }
                     }
                 }
             }
@@ -2553,10 +2635,11 @@ pub(crate) fn optimize_ops(
         // Self-copy collapses immediately to `OP_NOP`.
         if op.code == OP_COPY && op.d == op.a {
             *op = NOP;
+            pass_b_changed = true;
             continue;
         }
         // Fold intra-BB `p1 = OP_ADDI(base, off1)` directly into `OP_LOAD [p1 + off2]` / `OP_STORE [p1 + off2]`.
-        if matches!(op.code, OP_LOAD | OP_STORE) {
+        if matches!(op.code, OP_LOAD | OP_STORE) && !sc.addi_active.is_empty() {
             let pf = if op.code == OP_LOAD { 1 } else { 0 };
             let pi = slot_of(op, pf) as usize;
             if pi < max_off && sc.addi_epoch[pi] == bb_ep {
@@ -2566,6 +2649,7 @@ pub(crate) fn optimize_ops(
                 if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
                     *slot_mut(op, pf) = base;
                     op.b = new_off as u32;
+                    pass_b_changed = true;
                 }
             }
         }
@@ -2715,7 +2799,15 @@ pub(crate) fn optimize_ops(
             }
         }
         // Invalidate overwritten slots (reuse `acc` when Pass B did not rewrite `op.code`/`op.flags`).
-        let (acc2, n2) = if op.code == orig_code && op.flags == orig_flags { (acc, n) } else { op_accesses(op) };
+        let (acc2, n2) = if op.code == orig_code && op.flags == orig_flags {
+            (acc, n)
+        } else {
+            pass_b_changed = true;
+            if op.code == OP_COPY {
+                has_copy = true;
+            }
+            op_accesses(op)
+        };
         for a in &acc2[..n2] {
             if !a.input {
                 let w = slot_of(op, a.field);
@@ -2838,10 +2930,17 @@ pub(crate) fn optimize_ops(
     // Fuse `OP_ICMP_*` + `OP_JMPZ`/`OP_JMPNZ` (incl. `sub=1` `#imm12` and swapped LHS constants) and
     // `OP_PTRIDX` + `OP_LOAD`/`OP_STORE` -> `OP_LOAD_IDX`/`OP_STORE_IDX` BEFORE backward DCE so dead intermediates
     // compact out too.
-    coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
-    fuse_icmp_jmp(sc, ops, max_off);
-    fuse_ptridx_mem(sc, ops, max_off);
+    if has_copy && pass_b_changed {
+        coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
+    }
+    if has_icmp {
+        fuse_icmp_jmp(sc, ops, max_off);
+    }
+    if has_ptridx {
+        fuse_ptridx_mem(sc, ops, max_off);
+    }
     // Backward pure-scalar DCE.
+    let mut dce_any = false;
     for i in (1..len).rev() {
         let op = ops[i];
         if !is_pure_scalar_def(&op) || sc.clean_size(op.d, max_off) == 0 {
@@ -2860,10 +2959,13 @@ pub(crate) fn optimize_ops(
             }
             sc.writes[di] = sc.writes[di].saturating_sub(1);
             ops[i] = NOP;
+            dce_any = true;
         }
     }
     // Second coalescing sweep for any `t = expr; dst = copy t` pairs newly exposed by DCE.
-    coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
+    if has_copy && dce_any {
+        coalesce_dest_copies(sc, ops, block_first_ops, fn_start, max_off);
+    }
 
     // --- Pass D: In-place `OP_NOP` compaction + `block_first_op` remapping ---
     let new_len = if ops[1..len].iter().any(|o| o.code == OP_NOP) {

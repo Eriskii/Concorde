@@ -199,9 +199,28 @@ impl VarRes {
         if b == UNSET {
             return t;
         }
-        if b & CONST_TAG == 0 && tcx.flags(b) & tf::HAS_INFER == 0 {
-            self.memo[vu] = b;
-            return b;
+        if b & CONST_TAG == 0 {
+            let eb = tcx.ent(b);
+            if eb[3] & tf::HAS_INFER == 0 {
+                self.memo[vu] = b;
+                return b;
+            }
+            if eb[0] == tk::INFER {
+                let v1 = eb[1] as usize;
+                if v1 < ivar.len() && v1 < self.memo.len() {
+                    let m1 = self.memo[v1];
+                    if m1 != UNSET {
+                        self.memo[vu] = m1;
+                        return m1;
+                    }
+                    let b1 = ivar[v1];
+                    if b1 != UNSET && b1 & CONST_TAG == 0 && tcx.flags(b1) & tf::HAS_INFER == 0 {
+                        self.memo[v1] = b1;
+                        self.memo[vu] = b1;
+                        return b1;
+                    }
+                }
+            }
         }
         self.resolve_slow(tcx, ivar, t, v, b)
     }
@@ -381,7 +400,7 @@ impl Chk<'_> {
                 if ty_g != UNSET {
                     let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, ty_g);
                     if has_never_to
-                        && self.kind(t) == tk::NEVER
+                        && t == ty::NEVER
                         && let Some(&to) = self.never_to.get(&(g as u32))
                     {
                         let r = self.resolve(to);
@@ -505,31 +524,27 @@ impl Chk<'_> {
             self.callee = callee;
         }
         if !self.adj.is_empty() {
+            let has_ct = !self.coerce_to.is_empty();
             let mut adj = std::mem::take(&mut self.adj);
             for (g, a) in adj.drain() {
                 let bi = self.body_of(g);
-                out[bi].adj.insert(g - self.bi[bi].base, a);
+                let l = g - self.bi[bi].base;
+                out[bi].adj.insert(l, a);
+                if has_ct && let Some(t) = self.coerce_to.get(&g).copied() {
+                    let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
+                    if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
+                        r = self.norm_now(bi, r);
+                    }
+                    if has_cc {
+                        r = cc.complete(&mut self.s.tcx, r);
+                    }
+                    out[bi].coerce_to.insert(l, r);
+                }
             }
             self.adj = adj;
         }
         if !self.coerce_to.is_empty() {
-            let mut coerce_to = std::mem::take(&mut self.coerce_to);
-            for (g, t) in coerce_to.drain() {
-                let bi = self.body_of(g);
-                let l = g - self.bi[bi].base;
-                if !out[bi].adj.contains_key(&l) {
-                    continue;
-                }
-                let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
-                if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
-                    r = self.norm_now(bi, r);
-                }
-                if has_cc {
-                    r = cc.complete(&mut self.s.tcx, r);
-                }
-                out[bi].coerce_to.insert(l, r);
-            }
-            self.coerce_to = coerce_to;
+            self.coerce_to.clear();
         }
         if !self.padj.is_empty() {
             let mut padj = std::mem::take(&mut self.padj);

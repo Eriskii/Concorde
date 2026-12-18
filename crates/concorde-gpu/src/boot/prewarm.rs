@@ -7,7 +7,6 @@
 //! so nothing compiles twice. A library whose build failed is ignored here; the normal path compiles it again and
 //! reports the error.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -35,6 +34,7 @@ pub(crate) struct Built {
 #[derive(Default)]
 struct State {
     done: bool,
+    psos_queued: bool,
     error: Option<String>,
     lib: Option<Shared<Library>>,
     compile_ms: f64,
@@ -75,18 +75,40 @@ impl LibBuild {
         self.ready.notify_all();
     }
 
-    /// Blocks until the build finished and returns its objects.
+    /// Blocks until the build finished and returns its objects. While waiting, helps execute any queued library or
+    /// pipeline work belonging to `self` directly on the calling thread so a live pipeline stage never stalls behind
+    /// lower-priority background prewarm work.
     pub(crate) fn wait(&self) -> Result<Built, String> {
-        let mut st = self.lock();
-        while !st.done {
+        let mut helped_psos = false;
+        loop {
+            if let Some(job) = steal_for(self) {
+                run_job(job);
+                continue;
+            }
+            let mut st = self.lock();
+            if st.done {
+                if let Some(e) = &st.error {
+                    return Err(e.clone());
+                }
+                let lib = st.lib.as_ref().ok_or("library missing")?.0.clone();
+                let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
+                return Ok(Built { lib, compile_ms: st.compile_ms, psos });
+            }
+            if st.psos_queued && !helped_psos {
+                helped_psos = true;
+                drop(st);
+                continue;
+            }
             st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+            if st.done {
+                if let Some(e) = &st.error {
+                    return Err(e.clone());
+                }
+                let lib = st.lib.as_ref().ok_or("library missing")?.0.clone();
+                let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
+                return Ok(Built { lib, compile_ms: st.compile_ms, psos });
+            }
         }
-        if let Some(e) = &st.error {
-            return Err(e.clone());
-        }
-        let lib = st.lib.as_ref().ok_or("library missing")?.0.clone();
-        let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
-        Ok(Built { lib, compile_ms: st.compile_ms, psos })
     }
 }
 
@@ -184,17 +206,22 @@ pub(crate) fn register(specs: &[LibrarySpec]) -> Vec<Arc<LibBuild>> {
     out
 }
 
-/// Called by the device thread right after it published the device: starts every build registered so far.
+/// Called by the device thread right after it published the device: starts every build registered so far in one
+/// batch so highest-priority libraries (`concorde-lex/*`, `awake`, `concorde-gpu/ops`, `concorde-syntax/*`) run first.
 pub(super) fn device_ready(gpu: &'static BootGpu) {
     let waiting = std::mem::take(&mut registry().waiting);
     if waiting.is_empty() && OPEN.load(Ordering::Acquire) == 0 {
         concorde_cpu::note_boot_done();
+        return;
     }
     // All counted before any starts, so the count reaches zero only once every one of them is done.
     OPEN.fetch_add(waiting.len(), Ordering::AcqRel);
+    let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
     for b in waiting {
-        start_build(gpu, b);
+        let prio = lib_priority(&b.label);
+        q.libs.push((prio, gpu, b));
     }
+    spawn_workers_locked(&mut q);
 }
 
 /// Called by the device thread when there is no device: fails every build registered so far.
@@ -224,17 +251,42 @@ pub(crate) fn adopt(label: &str, source: &str) -> Option<Built> {
     find_build(label, source)?.wait().ok()
 }
 
+/// Pipeline stage priority (lower runs first) so early compilation stages (`concorde-lex` at ~10 ms, `awake`/ops/scan
+/// and `concorde-syntax` at ~22-26 ms) finish before later stages (`resolve`, `ty`, `codegen`).
+fn lib_priority(label: &str) -> u8 {
+    if label.starts_with("concorde-lex/") {
+        0
+    } else if label == "awake" || label == "concorde-gpu/ops" || label == "concorde-gpu/scan_u32" {
+        1
+    } else if label.starts_with("concorde-syntax/") {
+        2
+    } else if label.starts_with("concorde-gpu/") {
+        3
+    } else if label.starts_with("concorde-resolve/") {
+        4
+    } else if label.starts_with("concorde-ty/") {
+        5
+    } else {
+        6
+    }
+}
+
+enum Job {
+    Lib(&'static BootGpu, Arc<LibBuild>),
+    Pso(&'static BootGpu, Arc<LibBuild>, Shared<Library>, usize),
+}
+
 /// Bounded boot prewarm work queue: replaces ~185 per-library/per-kernel OS thread spawns with at most `max_workers`
-/// short-lived worker threads draining libraries first and pipelines second, eliminating `pthread_create` + `mmap`
-/// thundering-herd contention against `front: load` while keeping Metal shader compilation fully parallel.
+/// short-lived worker threads draining highest-priority libraries and their pipelines first, eliminating
+/// `pthread_create` + `mmap` thundering-herd contention against `front: load` while unblocking `lex_main` immediately.
 #[derive(Default)]
 struct WorkQueue {
-    libs: VecDeque<(&'static BootGpu, Arc<LibBuild>)>,
-    psos: VecDeque<(&'static BootGpu, Arc<LibBuild>, Shared<Library>, usize)>,
+    libs: Vec<(u8, &'static BootGpu, Arc<LibBuild>)>,
+    psos: Vec<(u8, &'static BootGpu, Arc<LibBuild>, Shared<Library>, usize)>,
     workers: usize,
 }
 
-static WORK: Mutex<WorkQueue> = Mutex::new(WorkQueue { libs: VecDeque::new(), psos: VecDeque::new(), workers: 0 });
+static WORK: Mutex<WorkQueue> = Mutex::new(WorkQueue { libs: Vec::new(), psos: Vec::new(), workers: 0 });
 
 fn max_prewarm_workers() -> usize {
     concorde_cpu::Capabilities::global().cpu_threads.clamp(2, 6)
@@ -249,6 +301,51 @@ fn spawn_workers_locked(q: &mut WorkQueue) {
     }
 }
 
+fn pop_best(q: &mut WorkQueue) -> Option<Job> {
+    let best_lib = q.libs.iter().enumerate().min_by_key(|&(_, item)| item.0).map(|(i, item)| (i, item.0));
+    let best_pso = q.psos.iter().enumerate().min_by_key(|&(_, item)| item.0).map(|(i, item)| (i, item.0));
+    match (best_lib, best_pso) {
+        (Some((li, lp)), Some((pi, pp))) => {
+            if pp < lp {
+                let (_, gpu, b, lib, idx) = q.psos.remove(pi);
+                Some(Job::Pso(gpu, b, lib, idx))
+            } else {
+                let (_, gpu, b) = q.libs.remove(li);
+                Some(Job::Lib(gpu, b))
+            }
+        }
+        (Some((li, _)), None) => {
+            let (_, gpu, b) = q.libs.remove(li);
+            Some(Job::Lib(gpu, b))
+        }
+        (None, Some((pi, _))) => {
+            let (_, gpu, b, lib, idx) = q.psos.remove(pi);
+            Some(Job::Pso(gpu, b, lib, idx))
+        }
+        (None, None) => None,
+    }
+}
+
+fn steal_for(target: &LibBuild) -> Option<Job> {
+    let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = q.libs.iter().position(|(_, _, b)| std::ptr::eq(b.as_ref(), target)) {
+        let (_, gpu, b) = q.libs.remove(i);
+        return Some(Job::Lib(gpu, b));
+    }
+    if let Some(i) = q.psos.iter().position(|(_, _, b, _, _)| std::ptr::eq(b.as_ref(), target)) {
+        let (_, gpu, b, lib, idx) = q.psos.remove(i);
+        return Some(Job::Pso(gpu, b, lib, idx));
+    }
+    None
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Lib(gpu, b) => compile_lib(gpu, b),
+        Job::Pso(gpu, b, lib, idx) => create_pipeline(gpu, &b, &lib.0, &b.kernels[idx]),
+    }
+}
+
 struct WorkerGuard;
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
@@ -260,30 +357,21 @@ impl Drop for WorkerGuard {
 fn worker_loop() {
     let _guard = WorkerGuard;
     loop {
-        enum Job {
-            Lib(&'static BootGpu, Arc<LibBuild>),
-            Pso(&'static BootGpu, Arc<LibBuild>, Shared<Library>, usize),
-        }
         let job = {
             let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((gpu, b)) = q.libs.pop_front() {
-                Job::Lib(gpu, b)
-            } else if let Some((gpu, b, lib, idx)) = q.psos.pop_front() {
-                Job::Pso(gpu, b, lib, idx)
-            } else {
-                return;
+            match pop_best(&mut q) {
+                Some(j) => j,
+                None => return,
             }
         };
-        match job {
-            Job::Lib(gpu, b) => compile_lib(gpu, b),
-            Job::Pso(gpu, b, lib, idx) => create_pipeline(gpu, &b, &lib.0, &b.kernels[idx]),
-        }
+        run_job(job);
     }
 }
 
 fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
     let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
-    q.libs.push_back((gpu, b));
+    let prio = lib_priority(&b.label);
+    q.libs.push((prio, gpu, b));
     spawn_workers_locked(&mut q);
 }
 
@@ -310,11 +398,17 @@ fn compile_lib(gpu: &'static BootGpu, b: Arc<LibBuild>) {
     }
     let lib = Shared(lib);
     if b.kernels.len() > 1 {
-        let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
-        for idx in 1..b.kernels.len() {
-            q.psos.push_back((gpu, b.clone(), Shared(lib.0.clone()), idx));
+        let prio = lib_priority(&b.label);
+        {
+            let mut q = WORK.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 1..b.kernels.len() {
+                q.psos.push((prio, gpu, b.clone(), Shared(lib.0.clone()), idx));
+            }
+            spawn_workers_locked(&mut q);
         }
-        spawn_workers_locked(&mut q);
+        // Mark PSOs visible under `b.state` before notifying so `LibBuild::wait` cannot miss the wakeup.
+        b.lock().psos_queued = true;
+        b.ready.notify_all();
     }
     if let Some(k) = b.kernels.first() {
         create_pipeline(gpu, &b, &lib.0, k);

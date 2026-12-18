@@ -373,7 +373,7 @@ fn fixup_files(run: &Run, pass: &Pass, w: &mut Worker, env: &Env) {
             continue;
         }
         let desc = [lo, lo, NONE, run.opts.entry_of(*f)];
-        let r = run_unit::<false>(env, w, desc);
+        let r = run_unit::<false, true>(env, w, desc);
         pass.unit_failed.fetch_or(r.err_pos != NONE, Ordering::Relaxed);
         pass.queue.finish(*f as u32, desc, r.err_pos, r.err_code, r.steps, r.max_sp);
     }

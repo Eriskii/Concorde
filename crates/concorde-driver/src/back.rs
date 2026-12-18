@@ -56,8 +56,20 @@ pub(crate) fn back(
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;
-    if sched.caps.has_gpu() && std::env::var_os("CONCORDE_BODY_PARSE").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
+    let cpu_body_parse = std::env::var_os("CONCORDE_BODY_PARSE").as_deref() == Some(std::ffi::OsStr::new("cpu"));
+    if sched.caps.has_gpu() && !cpu_body_parse {
         concorde_syntax::register(&mut world.ctx)?;
+    }
+    // For concurrent Cargo `build_script_build` processes with CPU body parse + CPU check + CPU codegen, release the
+    // cross-process GPU lock immediately once `front` finishes (when CPU `body_paths` is active, 0 GPU flights remain
+    // so the lock releases before `tables`/`bodies` instead of holding it another ~15 ms).
+    if cfg.build_script
+        && sched.caps.has_gpu()
+        && cpu_body_parse
+        && !backend_uses_gpu(sched.caps, cfg.build_script)
+        && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
+    {
+        concorde_gpu::release_lock_when_idle();
     }
     // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; skipped for concurrent Cargo build
     // scripts and `check_only` runs so they release the cross-process GPU lock right after `front`.
@@ -267,6 +279,17 @@ pub(crate) fn back(
         check_ms,
     } = checked.unwrap();
     p.tcx = new_tcx;
+    let adt_ms = adts.1;
+    let (mut adts_opt, adts_bg) = if host.is_some_and(|h| h.lowering) && !check_only {
+        let a = adts.0;
+        let h = std::thread::spawn(move || {
+            let b = a.clone();
+            (a, b)
+        });
+        (None, Some(h))
+    } else {
+        (Some(adts.0), None)
+    };
     let mut deferred_drops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
     let defer_prep_drops = !keep && !cfg.pm_host && shared.ordered.len() <= 120_000;
     // Free prep-only buffers immediately on massive multi-hundred-crate builds (e.g. 380-crate Bevy) to cap peak RSS,
@@ -321,7 +344,7 @@ pub(crate) fn back(
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
     sc.stage_sub("import types, chunk by chunk beside the workers [cpu, 1 thread]", tr.import_ms);
     sc.stage_sub("finish results (rewrite, bodies in, Arcs), chunk by chunk beside [cpu, summed]", tr.fix_ms);
-    sc.stage_sub("lowering's ADT table, overlapped [cpu, 1 thread]", adts.1);
+    sc.stage_sub("lowering's ADT table, overlapped [cpu, 1 thread]", adt_ms);
     sc.notes.push(format!(
         "check: {} chunks, solver copies {:.1} ms summed, {} new types/list words imported, {} solver panics, rounds max {}",
         tr.chunks, tr.setup_ms, tr.new_types, tr.panics, tr.stats.rounds_total
@@ -415,7 +438,7 @@ pub(crate) fn back(
         drop(dump);
         drop(world.ex.pm.take());
         let (gpu, rest) = world.into_parts();
-        std::mem::forget((gpu, rest, p, keep_alive, src, adts, ahead, by_def, closures, deferred_drops));
+        std::mem::forget((gpu, rest, p, keep_alive, src, adts_opt, adts_bg, ahead, by_def, closures, deferred_drops));
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
 
@@ -468,7 +491,14 @@ pub(crate) fn back(
         if let Some(t) = typed.as_mut().filter(|_| ho.lowering) {
             t.pending = Some(pending_rx);
         }
-        let env_a = lw.env(p.tcx, &world.ctx, adts.0.clone(), None, ahead.lower.take());
+        let (adts_pass1, adts_pass2) = match adts_bg {
+            Some(h) => {
+                let (a, b) = h.join().expect("ADT table clone thread");
+                (a, Some(b))
+            }
+            None => (adts_opt.take().expect("ADT table"), None),
+        };
+        let env_a = lw.env(p.tcx, &world.ctx, adts_pass1, None, ahead.lower.take());
         let lo_a = lw.opts(vec![], shards, ho.lowering);
         let span = trace::span("lower (what the macro host's main reaches)");
         let ex = &world.ex;
@@ -524,7 +554,7 @@ pub(crate) fn back(
                     let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
                     let tcx = prior_a.tcx.clone();
                     let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
-                    let env = lw.env(tcx, &ctx, adts.0, prior, None);
+                    let env = lw.env(tcx, &ctx, adts_pass2.expect("ADT table for host pass 2"), prior, None);
                     let lo = concorde_lower::Opts { import_check: None, ..lw.opts(pass2_roots, shards, true) };
                     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
                     let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
@@ -540,7 +570,11 @@ pub(crate) fn back(
         }
         return Ok(BackOut { user_files, keep: None, typed: None });
     }
-    let env = lw.env(p.tcx, &world.ctx, adts.0, prior, ahead.lower.take());
+    let adts_final = match adts_opt.take() {
+        Some(a) => a,
+        None => adts_bg.expect("ADT table").join().expect("ADT table clone thread").0,
+    };
+    let env = lw.env(p.tcx, &world.ctx, adts_final, prior, ahead.lower.take());
     let root_const: Vec<bool> = if cfg.timings || (cfg.keep_going && !cfg.pm_host) {
         roots.iter().map(|&d| is_const(&p.sworld, d)).collect()
     } else {

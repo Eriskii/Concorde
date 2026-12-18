@@ -111,7 +111,7 @@ impl Packer<'_> {
             (Some(a), Some(e)) => {
                 let at = lower_simple_ty(self.f, self.w, self.tcx, self.b, a)?;
                 self.mark_lowered_ty(a);
-                bind_pat_known(self.b, self.tcx, pat, at, &mut self.local_ty);
+                bind_pat_known(self.f, self.w, self.b, self.tcx, pat, at, &mut self.local_ty);
                 self.pairs.push((self.pexp_var[pat as usize], at, 0));
                 self.pairs.push((self.v_ty[e as usize], at, 0));
                 self.coercions.push((e, at, CoerceMode::Exact { allow_ref: can_allow_ref_reborrow(self.b, e) }));
@@ -119,12 +119,17 @@ impl Packer<'_> {
             (Some(a), None) => {
                 let at = lower_simple_ty(self.f, self.w, self.tcx, self.b, a)?;
                 self.mark_lowered_ty(a);
-                bind_pat_known(self.b, self.tcx, pat, at, &mut self.local_ty);
+                bind_pat_known(self.f, self.w, self.b, self.tcx, pat, at, &mut self.local_ty);
                 self.pairs.push((self.pexp_var[pat as usize], at, 0));
             }
             (None, Some(e)) => {
                 if let Some(kt) = expr_known_ty(self.f, self.w, self.tcx, self.b, e, &self.local_ty, 0) {
-                    bind_pat_known(self.b, self.tcx, pat, kt, &mut self.local_ty);
+                    if matches!(self.tcx.kind(kt), tk::REF | tk::REF_MUT)
+                        && matches!(self.b.kind[pat as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE)
+                    {
+                        return None;
+                    }
+                    bind_pat_known(self.f, self.w, self.b, self.tcx, pat, kt, &mut self.local_ty);
                 }
                 self.pairs.push((self.pexp_var[pat as usize], self.v_ty[e as usize], 0));
             }
@@ -320,9 +325,6 @@ impl Packer<'_> {
         let mut non_div = 0usize;
         for i in 0..npairs {
             let (cond, arm) = (cs[2 * i], cs[2 * i + 1]);
-            if self.b.kind[cond as usize] == k::E_LET {
-                return None;
-            }
             self.pairs.push((self.v_ty[cond as usize], ty::BOOL, 0));
             if self.b.kind[arm as usize] == k::E_BLOCK
                 && !block_has_tail(self.b, arm)
@@ -369,9 +371,14 @@ impl Packer<'_> {
         let (callee_n, call_args) = (kids[0], &kids[1..]);
         if self.b.kind[callee_n as usize] != k::E_PATH
             || self.b.fl(callee_n) & (k::F_QSELF | crate::prep::deleg_body::F_DELEG_CALLEE) != 0
-            || self.b.rest[callee_n as usize] & 0xFF != 0
-            || res::class(self.b.res[callee_n as usize]) != res::DEF
         {
+            return None;
+        }
+        let rest = self.b.rest[callee_n as usize] & 0xFF;
+        if rest == 1 {
+            return self.pack_call_inherent(n, t, callee_n, call_args);
+        }
+        if rest != 0 || res::class(self.b.res[callee_n as usize]) != res::DEF {
             return None;
         }
         let d = res::payload(self.b.res[callee_n as usize]);

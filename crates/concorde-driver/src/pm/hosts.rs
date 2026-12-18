@@ -253,10 +253,29 @@ impl Hosts {
         let (exe, k) = (self.exe.clone(), n - self.hosts.len());
         let spawner = std::thread::Builder::new().name("proc-macro hosts".into()).spawn(move || {
             let t = Instant::now();
-            for _ in 0..k {
-                if tx.send(Host::spawn(&exe)).is_err() {
-                    return;
+            let workers = k.min(6);
+            if workers <= 1 {
+                for _ in 0..k {
+                    if tx.send(Host::spawn(&exe)).is_err() {
+                        return;
+                    }
                 }
+            } else {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let tx = tx.clone();
+                        let exe = &exe;
+                        let next = &next;
+                        s.spawn(move || {
+                            while next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < k {
+                                if tx.send(Host::spawn(exe)).is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
             }
             if std::env::var_os("CONCORDE_PM_LOG").is_some() {
                 eprintln!("[pm] {k} more hosts spawned in {:.3} ms", t.elapsed().as_secs_f64() * 1e3);

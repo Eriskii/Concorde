@@ -100,6 +100,10 @@ impl<K: Eq + std::hash::Hash, V> BaseMap<K, V> {
         self.own.iter()
     }
 
+    pub fn take_own(&mut self) -> FxMap<K, V> {
+        std::mem::take(&mut self.own)
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.base.iter().flat_map(|b| b.keys()).chain(self.own.keys())
     }
@@ -420,12 +424,20 @@ impl<'a> Cx<'a> {
         if self.inh_ctx && !key.inh && self.takes_inh_ctx(&key) {
             key.inh = true;
         }
-        if key.kind == crate::inst::kind::ITEM
-            && !key.args.is_empty()
-            && (self.is_pm_host || self.opt_policy().icf)
-            && self.is_poly_ptr_leaf(key.def)
-        {
-            self.canonicalize_poly_ptr_args(&mut key.args);
+        if self.is_pm_host || self.opt_policy().icf {
+            if key.kind == crate::inst::kind::ITEM && !key.args.is_empty() {
+                let mask = self.poly_param_mask(key.def);
+                if mask != 0 {
+                    self.canonicalize_poly_shape_args(&mut key.args, mask);
+                }
+            } else if key.kind == crate::inst::kind::DROP
+                && key.def != concorde_ty::consts::ty::UNIT
+                && !self.is_unsized(key.def)
+                && !self.needs_drop(key.def)
+            {
+                // Every sized `!needs_drop` `drop_in_place::<T>` is an identical empty `ret` function.
+                key.def = concorde_ty::consts::ty::UNIT;
+            }
         }
         if let Some(&f) = self.fids.get(&key) {
             self.log_func(f);
@@ -1038,30 +1050,10 @@ impl<'a> Cx<'a> {
         self.items.push(crate::merge::Item { off, len: len as u32, align: align as u32, kind, who });
     }
 
-    /// Cached check for pre-lowering thin-pointer polymorphization eligibility (`ab::POLY_PTR_LEAF`).
-    fn is_poly_ptr_leaf(&mut self, def: u32) -> bool {
-        use crate::shared::ab;
-        let bits = self.sh.bits(def);
-        if bits & ab::LEAF_KNOWN != 0 {
-            return (bits & ab::POLY_PTR_LEAF) != 0;
-        }
-        if (def as usize) >= self.w.defs.len() || self.w.pred_count.get(def as usize).copied().unwrap_or(1) != 0 {
-            return false;
-        }
-        let parent = self.w.parent(def);
-        let pk = self.w.kind(parent);
-        if pk == dk::TRAIT
-            || (pk == dk::IMPL
-                && (self.w.pred_count.get(parent as usize).copied().unwrap_or(1) != 0
-                    || self.w.impl_trait.get(parent as usize).copied().unwrap_or(concorde_ty::consts::NONE)
-                        != concorde_ty::consts::NONE))
-        {
-            return false;
-        }
-        let Some(tb) = self.sess.body(def) else {
-            return false;
-        };
-        self.inline_body_info(def, &tb).poly_ptr_leaf
+    /// Cached per-def pre-lowering `ShapeKey` erasability bitmask (`bits 0..31`, computed once per def on `Shared`).
+    fn poly_param_mask(&mut self, def: u32) -> u32 {
+        let sh = self.sh.clone();
+        sh.poly_mask(def, || crate::inline::compute_poly_param_mask(self, def))
     }
 
     fn is_concrete_sized_pointee(&mut self, pt: u32) -> bool {
@@ -1074,27 +1066,54 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Canonicalizes sized thin pointer/reference generic arguments (`*const T -> *const u8`, `*mut T -> *mut u8`,
-    /// `&T -> &u8`, `&mut T -> &mut u8`) for call-free, predicate-free `POLY_PTR_LEAF` functions before `fids` lookup.
-    fn canonicalize_poly_ptr_args(&mut self, args: &mut [u32]) {
-        for a in args.iter_mut() {
-            let t = *a;
-            if t == 0 || (t & concorde_ty::consts::CONST_TAG) != 0 {
+    /// Maps a single concrete type argument `t` to a physically identical canonical type (exact same `size`, `align`,
+    /// `BackendRepr::Scalar(prim, valid_range)` / ZST, `is_sized`, `is_copy`, `!needs_drop`, and `freeze`), or returns
+    /// `t` unchanged if it has a non-canonical niche, drop glue, `UnsafeCell`, over-alignment, or aggregate layout.
+    fn canonicalize_shape_ty(&mut self, t: u32, depth: u32) -> u32 {
+        use concorde_ty::consts::{CONST_TAG, tk, ty};
+        if t == 0 || (t & CONST_TAG) != 0 || depth > 2 {
+            return t;
+        }
+        let kd = self.tkind(t);
+        match kd {
+            tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                let Some(pt) = self.pointee(t) else {
+                    return t;
+                };
+                if pt != ty::UINT0 && self.is_concrete_sized_pointee(pt) {
+                    return self.tcx().mk(kd, ty::UINT0, 0);
+                }
+                if self.tkind(pt) == tk::SLICE {
+                    let elem = self.ent(pt)[1];
+                    let ce = self.canonicalize_shape_ty(elem, depth + 1);
+                    if ce != elem {
+                        let sl = self.tcx().mk(tk::SLICE, ce, 0);
+                        return self.tcx().mk(kd, sl, 0);
+                    }
+                }
+                t
+            }
+            tk::ADT | tk::TUPLE | tk::ARRAY => {
+                if self.needs_drop(t) || !self.freeze(t) || !self.is_copy(t) {
+                    return t;
+                }
+                let Ok(tl) = self.tl(t) else {
+                    return t;
+                };
+                canonical_inert_layout_ty(self.tcx(), kd, t, &tl.l, tl.size, tl.align)
+            }
+            _ => t,
+        }
+    }
+
+    /// Canonicalizes erasable generic arguments (`mask` bit `i`) to physically identical canonical types (`ShapeKey`
+    /// polymorphization) before `fids` lookup & shard claiming.
+    fn canonicalize_poly_shape_args(&mut self, args: &mut [u32], mask: u32) {
+        for (i, a) in args.iter_mut().enumerate() {
+            if i >= 31 || (mask & (1u32 << i)) == 0 {
                 continue;
             }
-            let kd = self.tkind(t);
-            if matches!(
-                kd,
-                concorde_ty::consts::tk::PTR_CONST
-                    | concorde_ty::consts::tk::PTR_MUT
-                    | concorde_ty::consts::tk::REF
-                    | concorde_ty::consts::tk::REF_MUT
-            ) && let Some(pt) = self.pointee(t)
-                && pt != concorde_ty::consts::ty::UINT0
-                && self.is_concrete_sized_pointee(pt)
-            {
-                *a = self.tcx().mk(kd, concorde_ty::consts::ty::UINT0, 0);
-            }
+            *a = self.canonicalize_shape_ty(*a, 0);
         }
     }
     /// Object-file leading symbol prefix (`"_"` on Mach-O, `""` on ELF).
@@ -1421,6 +1440,77 @@ fn parse_attr_value_expr(text: &str, i: &mut usize) -> Option<String> {
     }
 }
 
+/// Pure layout-to-canonical-type mapping for inert (`Copy`, `!needs_drop`, `Freeze`) `ADT | TUPLE | ARRAY` types:
+/// preserves exact `size`, `align`, `is_sized`, `!uninhabited`, `BackendRepr::Scalar(prim, valid_range)`, and niche.
+fn canonical_inert_layout_ty(
+    tcx: &mut concorde_ty::solve_cpu::Tcx,
+    kd: u32,
+    t: u32,
+    l: &concorde_layout::Layout,
+    size: u32,
+    align: u32,
+) -> u32 {
+    use concorde_layout::abi::{Float, Integer, Primitive, Scalar};
+    use concorde_layout::data::BackendRepr;
+    use concorde_ty::consts::{ck, tk, ty};
+    if !l.is_sized() || l.uninhabited {
+        return t;
+    }
+    if size == 0 && align == 1 {
+        return ty::UNIT;
+    }
+    let BackendRepr::Scalar(Scalar::Initialized { value, valid_range }) = l.backend_repr else {
+        // Any inert no-niche POD (`1..=256` B, align `1/2/4/8`, `size % align == 0`) has identical Rust ABI
+        // (`Abi::of` depends strictly on `size`) and layout to `[u8/u16/u32/u64; size / align]`.
+        if l.largest_niche.is_none() && size >= 1 && size <= 256 && matches!(align, 1 | 2 | 4 | 8) && size.is_multiple_of(align) {
+            let (elem, count) = match align {
+                1 => (ty::UINT0, size),
+                2 => (ty::UINT0 + 1, size / 2),
+                4 => (ty::UINT0 + 2, size / 4),
+                _ => (ty::UINT0 + 3, size / 8),
+            };
+            if kd == tk::ARRAY && tcx.ent(t)[1] == elem {
+                return t;
+            }
+            let len = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, count, 0]);
+            return tcx.mk(tk::ARRAY, elem, len);
+        }
+        return t;
+    };
+    let psz = value.size() as u32;
+    if size != psz || align != psz {
+        return t;
+    }
+    let full_max = match psz {
+        1 => u8::MAX as u128,
+        2 => u16::MAX as u128,
+        4 => u32::MAX as u128,
+        8 => u64::MAX as u128,
+        _ => return t,
+    };
+    if valid_range.start == 0 && valid_range.end == full_max {
+        match value {
+            Primitive::Int(Integer::I8, false) => ty::UINT0,
+            Primitive::Int(Integer::I16, false) => ty::UINT0 + 1,
+            Primitive::Int(Integer::I32, false) => ty::UINT0 + 2,
+            Primitive::Int(Integer::I64, false) => ty::UINT0 + 3,
+            Primitive::Int(Integer::I8, true) => ty::INT0,
+            Primitive::Int(Integer::I16, true) => ty::INT0 + 1,
+            Primitive::Int(Integer::I32, true) => ty::INT0 + 2,
+            Primitive::Int(Integer::I64, true) => ty::INT0 + 3,
+            Primitive::Float(Float::F32) => ty::FLOAT0 + 1,
+            Primitive::Float(Float::F64) => ty::FLOAT0 + 2,
+            Primitive::Pointer => tcx.mk(tk::PTR_CONST, ty::UINT0, 0),
+            _ => t,
+        }
+    } else if matches!(value, Primitive::Pointer) && valid_range.start == 1 && valid_range.end == full_max {
+        // Exact match for `NonNull<T>` / `Unique<T>` / `ManuallyDrop<&T>`: 8B aligned non-null Copy ptr.
+        tcx.mk(tk::REF, ty::UINT0, 0)
+    } else {
+        t
+    }
+}
+
 /// Pure helper mirroring `Cx::canonicalize_poly_ptr_args` for unit testing on a standalone `Tcx`.
 #[cfg(test)]
 fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, is_sized_adt: impl Fn(u32) -> bool) -> u32 {
@@ -1449,7 +1539,7 @@ fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, i
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_poly_ptr_arg_in, obj_symbol, parse_attr_flag, parse_attr_str};
+    use super::{canonical_inert_layout_ty, canonicalize_poly_ptr_arg_in, obj_symbol, parse_attr_flag, parse_attr_str};
     use concorde_ty::consts::{CONST_TAG, tk, ty};
     use concorde_ty::interner::TyView;
     use concorde_ty::solve_cpu::Tcx;
@@ -1532,5 +1622,71 @@ mod tests {
         assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, r_slice, is_sized), r_slice);
         assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, p_unsized, is_sized), p_unsized);
         assert_eq!(canonicalize_poly_ptr_arg_in(&mut tcx, CONST_TAG | 42, is_sized), CONST_TAG | 42);
+    }
+
+    #[test]
+    fn shape_key_canonicalizes_newtypes_nonnull_zst_and_pods_while_preserving_niches_and_uninhabited() {
+        use concorde_layout::abi::{Integer, Niche, Primitive, Scalar, WrappingRange};
+        use concorde_layout::data::{BackendRepr, Layout};
+        let mut ents = vec![[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
+        ents[(ty::UINT0 + 2) as usize] = [tk::UINT, 2, 0, 0]; // u32
+        ents[(ty::UINT0 + 3) as usize] = [tk::UINT, 3, 0, 0]; // u64
+        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0]; // usize
+        ents[ty::UNIT as usize] = [tk::TUPLE, 1, 0, 0];
+        let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0, 0], n_types: ents.len() }, 1);
+        let adt_a = tcx.adt(200, &[]);
+        let adt_b = tcx.adt(201, &[]);
+
+        // 1. Newtype `struct StateID(u32)` -> `u32`.
+        let l_u32 = Layout::scalar(Scalar::unit(Primitive::Int(Integer::I32, false)));
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 4, 4), ty::UINT0 + 2);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_b, &l_u32, 4, 4), ty::UINT0 + 2);
+
+        // 2. Over-aligned `#[repr(align(16))] struct Aligned(u32)` MUST NOT collapse.
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 16, 16), adt_a);
+
+        // 3. `NonNull<T>` (non-null pointer scalar `1..=u64::MAX`) -> `&u8`.
+        let l_nn = Layout::scalar(Scalar::Initialized {
+            value: Primitive::Pointer,
+            valid_range: WrappingRange { start: 1, end: u64::MAX as u128 },
+        });
+        let r_u8 = tcx.mk(tk::REF, ty::UINT0, 0);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_nn, 8, 8), r_u8);
+
+        // 4. Custom niche enum (`0..=3` in 1 byte) MUST NOT collapse.
+        let l_enum = Layout::scalar(Scalar::Initialized {
+            value: Primitive::Int(Integer::I8, false),
+            valid_range: WrappingRange { start: 0, end: 3 },
+        });
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_enum, 1, 1), adt_a);
+
+        // 5. Align-1 inhabited ZST -> `()`, align-8 ZST & uninhabited `Void` preserved!
+        let l_zst = Layout::unit(true);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_zst, 0, 1), ty::UNIT);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_zst, 0, 8), adt_a);
+        let l_void = Layout::never_type();
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_void, 0, 1), adt_a);
+
+        // 6. Inert 16B align-8 POD (`Span { start: usize, end: usize }`, no niche) -> `[u64; 2]`.
+        let mut l_pod16 = Layout::unit(true);
+        l_pod16.size = 16;
+        l_pod16.align = 8;
+        l_pod16.backend_repr = BackendRepr::Memory { sized: true };
+        let c1 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16, 16, 8);
+        let c2 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_b, &l_pod16, 16, 8);
+        assert_eq!(c1, c2);
+        assert_ne!(c1, adt_a);
+        assert_eq!(tcx.ent(c1)[0], tk::ARRAY);
+        assert_eq!(tcx.ent(c1)[1], ty::UINT0 + 3);
+
+        // 7. 16B aggregate WITH a niche (`Option<NonNull<T>>`-like / struct containing `&T`) MUST NOT collapse to `[u64; 2]`.
+        let mut l_pod16_niche = l_pod16;
+        l_pod16_niche.largest_niche = Some(Niche {
+            offset: 0,
+            value: Primitive::Pointer,
+            valid_range: WrappingRange { start: 1, end: u64::MAX as u128 },
+        });
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16_niche, 16, 8), adt_a);
     }
 }

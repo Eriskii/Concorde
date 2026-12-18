@@ -111,9 +111,17 @@ impl SymTab {
     }
 
     fn init_sized(&mut self, slots: usize, keys: usize) {
-        self.slots = vec![0; slots];
+        if self.slots.len() == slots {
+            self.slots.fill(0);
+        } else {
+            self.slots.clear();
+            self.slots.resize(slots, 0);
+        }
         self.mask = slots - 1;
-        self.keys = Vec::with_capacity(keys);
+        self.keys.clear();
+        if self.keys.capacity() < keys {
+            self.keys.reserve(keys - self.keys.capacity());
+        }
         for (id, s) in sym::PRESEEDED.iter().enumerate() {
             let (w0, w1, hash) = text_key(s.as_bytes(), 0, s.len());
             self.keys.push(Key { w0, w1, lo: NONE, len: s.len() as u32, hash });

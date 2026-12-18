@@ -6,14 +6,16 @@
 use crate::classes as c;
 use concorde_lex::{TokenFlags, TokenKind};
 
-/// The token contract buffers the parser reads (`hi` is not needed). All slices have at least `n` valid entries.
+/// The token contract buffers the parser reads (`hi` is not needed). All slices have at least `n` valid entries,
+/// except `lo` may be empty when `file_start` already holds direct token indices in `0..=n`.
 #[derive(Clone, Copy)]
 pub struct Tokens<'a> {
     pub kind: &'a [u8],
     pub flags: &'a [u8],
     pub lo: &'a [u32],
     pub aux: &'a [u32],
-    /// `n_files + 1` byte offsets into the shared source buffer (only compared with `lo`).
+    /// `n_files + 1` byte offsets into the shared source buffer (only compared with `lo`), or direct token indices in
+    /// `0..=n` when `lo` is empty.
     pub file_start: &'a [u32],
 }
 
@@ -29,11 +31,14 @@ impl Tokens<'_> {
     /// Checks the slices are consistent.
     pub fn validate(&self) -> Result<(), String> {
         let n = self.kind.len();
-        if self.flags.len() != n || self.lo.len() != n || self.aux.len() != n {
+        if self.flags.len() != n || (!self.lo.is_empty() && self.lo.len() != n) || self.aux.len() != n {
             return Err("token buffers have different lengths".into());
         }
         if self.file_start.is_empty() || self.file_start.windows(2).any(|w| w[0] > w[1]) {
             return Err("file_start must be non-empty and non-decreasing".into());
+        }
+        if self.lo.is_empty() && n > 0 && (*self.file_start.last().unwrap() as usize) > n {
+            return Err("file_start exceeds token count when lo is empty".into());
         }
         if n >= (1 << 28) {
             return Err("more than 2^28 tokens (node references are token << 3 | j)".into());

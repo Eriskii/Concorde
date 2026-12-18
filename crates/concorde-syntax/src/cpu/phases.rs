@@ -35,6 +35,9 @@ fn tasks(counter: &AtomicU32, total: usize, mut f: impl FnMut(usize)) {
 /// instead of two binary searches over all of them.
 pub fn file_tokens(run: &Run, f: usize) -> (usize, usize) {
     let (lo, fs) = (run.toks.lo, run.toks.file_start);
+    if lo.is_empty() {
+        return if run.n == 0 { (0, 0) } else { (fs[f] as usize, fs[f + 1] as usize) };
+    }
     let (n, nf) = (lo.len(), fs.len() - 1);
     let span = (fs[nf] - fs[0]) as u64;
     let guess = ((fs[f] - fs[0]) as u64 * n as u64).checked_div(span).unwrap_or(0) as usize;
@@ -173,7 +176,13 @@ pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
             } else {
                 queue.desc(id)
             };
-            let r = if run.opts.profile { run_unit::<true>(&env, w, desc) } else { run_unit::<false>(&env, w, desc) };
+            let single = pass.threads == 1
+                || (desc[2] == NONE && desc[1].saturating_sub(desc[0]) < env.split_min.min(env.split_big));
+            let r = match (run.opts.profile, single) {
+                (true, _) => run_unit::<true, false>(&env, w, desc),
+                (false, true) => run_unit::<false, true>(&env, w, desc),
+                (false, false) => run_unit::<false, false>(&env, w, desc),
+            };
             if r.err_pos != NONE {
                 pass.unit_failed.store(true, Ordering::Relaxed);
             }

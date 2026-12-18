@@ -932,3 +932,139 @@ fn co_check_wave4_match_and_inherent_methods() {
     assert!(co_check::pack_body(&f, &w, &mut neg_tcx, &neg0).is_none(), "in-scope trait method must fall back");
     assert!(co_check::pack_body(&f, &w, &mut neg_tcx, &neg1).is_none(), "guarded match arm must fall back");
 }
+
+#[test]
+fn co_check_wave46_adt_patterns_if_let_and_inherent_calls() {
+    let mut tcx = base_tcx();
+    let i32_ty = ty::INT0 + 2;
+    let param_t = tcx.mk(tk::PARAM, 0, 100);
+    let point_ty = tcx.adt(1, &[]);
+    let opt_i32 = tcx.adt(4, &[i32_ty]);
+    let simp_point = concorde_ty::solve_cpu::simp_of(&tcx, point_ty);
+    let (sym_x, sym_y, sym_origin) = (0u32, 1, 2);
+
+    // Defs: 0=mod, 1=struct Point { x: i32, y: i32 } (2=x, 3=y),
+    // 4=enum Opt<T> (5=None, 6=Some(T), 7=field0: T),
+    // 8=impl Point (9=fn origin() -> Point),
+    // 10..14=test fns, 14=Deref, 15=Deref::Target.
+    let mut w = empty_world(16);
+    w.defs[0] = def(dk::MOD, NONE, 0);
+    w.defs[1] = def(dk::STRUCT, 0, 10);
+    w.defs[2] = def(dk::FIELD, 1, sym_x);
+    w.defs[3] = def(dk::FIELD, 1, sym_y);
+    (w.ty_of[2], w.ty_of[3]) = (i32_ty, i32_ty);
+    w.defs[4] = def(dk::ENUM, 0, 11);
+    (w.gen_total[4], w.gen_own[4]) = (1, 1);
+    w.defs[5] = def(dk::VARIANT, 4, 12);
+    w.defs[6] = def(dk::VARIANT, 4, 13);
+    w.defs[7] = def(dk::FIELD, 6, 14);
+    w.ty_of[7] = param_t;
+    w.defs[8] = def(dk::IMPL, 0, 15);
+    w.ty_of[8] = point_ty;
+    w.defs[9] = def(dk::ASSOC_FN, 8, sym_origin);
+    w.ty_of[9] = fn_sig(&mut tcx, &[], point_ty);
+    w.impls.push(concorde_ty::solve_cpu::world::ImplRec {
+        def: 8,
+        trait_def: NONE,
+        self_ty: point_ty,
+        flags: 0,
+        simp: simp_point,
+        tref: 0,
+        node: 0,
+        reservation: false,
+    });
+    w.assoc.insert((8, concorde_ty::solve_cpu::world::NS_VALUE | sym_origin), 9);
+    for (d, ps, ret) in [
+        (10, &[opt_i32][..], i32_ty),
+        (11, &[point_ty][..], i32_ty),
+        (12, &[opt_i32][..], i32_ty),
+        (13, &[][..], i32_ty),
+    ] {
+        w.defs[d] = def(dk::FN, 0, 20 + d as u32);
+        w.ty_of[d] = fn_sig(&mut tcx, ps, ret);
+    }
+    w.defs[14] = def(dk::TRAIT, 0, 40);
+    w.defs[15] = def(dk::ASSOC_TY, 14, 41);
+    tcx.freeze();
+
+    let mut f = empty_facts(&w, &["x", "y", "origin"]);
+    (f.ctor[5], f.ctor[6]) = (0, 1);
+    f.fields.insert(1, vec![2, 3]);
+    f.fields.insert(6, vec![7]);
+    f.inherent.insert(simp_point, vec![0]);
+
+    let pos = vec![
+        // 0 (def 10): fn match_some(o: Opt<i32>) -> i32 { match o { Some(v) => v, None => 0 } }
+        Ast::fn_body(10, &[0], |a, blk, p| {
+            a.stmt_expr(blk, |a, st| a.wrap(k::E_MATCH, 0, 0, st, |a, m| {
+                a.local(m, p[0]);
+                a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                    let v = a.wrap(k::PAT_TUPLE_STRUCT, 0, 0, arm, |a, pts| {
+                        let pn = a.node(k::PAT_PATH, 0, 0, pts);
+                        a.0.res[pn as usize] = res::make(res::DEF, 6);
+                        a.node(k::PAT_IDENT, 0, 0, pts)
+                    });
+                    a.local(arm, v);
+                });
+                a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                    let pn = a.node(k::PAT_PATH, 0, 0, arm);
+                    a.0.res[pn as usize] = res::make(res::DEF, 5);
+                    a.lit(arm, lit::INT);
+                });
+            }));
+        }),
+        // 1 (def 11): fn pat_struct(p: Point) -> i32 { let Point { x, y: b } = p; x + b }
+        Ast::fn_body(11, &[0], |a, blk, p| {
+            let (x_n, b_n) = a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, st| {
+                let (x_n, b_n) = a.wrap(k::PAT_STRUCT, 0, 0, st, |a, ps| {
+                    let pn = a.node(k::PAT_PATH, 0, 0, ps);
+                    a.0.res[pn as usize] = res::make(res::DEF, 1);
+                    let fx = a.node(k::PAT_FIELD, k::F_SHORTHAND, sym_x, ps);
+                    let fb = a.wrap(k::PAT_FIELD, 0, sym_y, ps, |a, f| a.node(k::PAT_IDENT, 0, 0, f));
+                    (fx, fb)
+                });
+                a.local(st, p[0]);
+                (x_n, b_n)
+            });
+            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add| {
+                a.local(add, x_n);
+                a.local(add, b_n);
+            }));
+        }),
+        // 2 (def 12): fn if_let_some(o: Opt<i32>) -> i32 { if let Some(v) = o { v } else { 0 } }
+        Ast::fn_body(12, &[0], |a, blk, p| {
+            a.stmt_expr(blk, |a, st| a.wrap(k::E_IF, k::F_HAS_ELSE, 0, st, |a, ef| {
+                let v = a.wrap(k::E_LET, 0, 0, ef, |a, el| {
+                    let v = a.wrap(k::PAT_TUPLE_STRUCT, 0, 0, el, |a, pts| {
+                        let pn = a.node(k::PAT_PATH, 0, 0, pts);
+                        a.0.res[pn as usize] = res::make(res::DEF, 6);
+                        a.node(k::PAT_IDENT, 0, 0, pts)
+                    });
+                    a.local(el, p[0]);
+                    v
+                });
+                a.wrap(k::E_BLOCK, 0, 0, ef, |a, b| a.stmt_expr(b, |a, s| { a.local(s, v); }));
+                a.wrap(k::E_BLOCK, 0, 0, ef, |a, b| a.stmt_expr(b, |a, s| { a.lit(s, lit::INT); }));
+            }));
+        }),
+        // 3 (def 13): fn call_inherent() -> i32 { Point::origin().x }
+        Ast::fn_body(13, &[], |a, blk, _| {
+            a.stmt_expr(blk, |a, st| a.wrap(k::E_FIELD, 0, sym_x, st, |a, fld| {
+                a.wrap(k::E_CALL, 0, 0, fld, |a, call| {
+                    a.wrap(k::E_PATH, 0, 0, call, |a, ep| {
+                        a.0.res[ep as usize] = res::make(res::DEF, 1);
+                        a.0.rest[ep as usize] = 1;
+                        a.node(k::PATH_SEG, 0, 10, ep);
+                        a.node(k::PATH_SEG, 0, sym_origin, ep);
+                    });
+                });
+            }));
+        }),
+    ];
+
+    let mut lang = Lang::new(&f);
+    (lang.deref, lang.deref_target) = (14, 15);
+    let mut gpu = PunifyGpu::new().expect("PunifyGpu");
+    let pass: Vec<usize> = (0..pos.len()).collect();
+    verify_batch(&mut gpu, &f, &w, &tcx, &lang, &pos, &pass, &[], "wave46");
+}

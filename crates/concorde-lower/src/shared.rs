@@ -111,6 +111,9 @@ pub mod ab {
 pub struct Shared {
     /// Per def (`ab`); 0 until a shard asks.
     attrs: Box<[AtomicU32]>,
+    /// Per def pre-lowering `ShapeKey` polymorphization param mask (`bit 31` = known, `bits 0..31` = erasable generic
+    /// param indices `0..31`; `0` until first queried).
+    poly_mask: Box<[AtomicU32]>,
     /// Per trait method def: `1` once any lowered function dispatches or reifies `Instance::Virtual` for it (VFE).
     pub virt_called: Box<[AtomicU8]>,
     /// Per file of the corpus: its line starts, and its name in a `Location` (`Cx::file_name`).
@@ -410,6 +413,7 @@ impl Shared {
     pub fn new(n_defs: usize, n_files: usize) -> Shared {
         Shared {
             attrs: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
+            poly_mask: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
             virt_called: (0..n_defs).map(|_| AtomicU8::new(0)).collect(),
             lines: (0..n_files).map(|_| OnceLock::new()).collect(),
             names: (0..n_files).map(|_| OnceLock::new()).collect(),
@@ -437,6 +441,7 @@ impl Shared {
             .get_or_init(|| {
                 std::sync::Arc::new(Shared {
                     attrs: Box::default(),
+                    poly_mask: Box::default(),
                     virt_called: Box::default(),
                     lines: Box::default(),
                     names: Box::default(),
@@ -475,6 +480,22 @@ impl Shared {
         if let Some(a) = self.attrs.get(d as usize) {
             a.fetch_or(bits, Ordering::AcqRel);
         }
+    }
+
+    /// Cached per-def pre-lowering `ShapeKey` erasable generic parameter bitmask (`bits 0..31`), computed once per def.
+    #[inline]
+    pub fn poly_mask(&self, d: u32, make: impl FnOnce() -> u32) -> u32 {
+        const KNOWN: u32 = 1 << 31;
+        let Some(a) = self.poly_mask.get(d as usize) else {
+            return 0;
+        };
+        let v = a.load(Ordering::Acquire);
+        if v & KNOWN != 0 {
+            return v & !KNOWN;
+        }
+        let m = make() & !KNOWN;
+        a.store(m | KNOWN, Ordering::Release);
+        m
     }
 
     /// The bits of def `d` as they are.

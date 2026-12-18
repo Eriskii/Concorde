@@ -102,11 +102,12 @@ fn wants_gpu() -> bool {
         }
         if bs {
             // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
-            // worker thread spawns. Setting these defaults (when unset) uses burst-locked GPU body parse (`Early`),
-            // `resolve`+`collect`+`body_paths`, while releasing `concorde-gpu.lock` across CPU lex, body macro rounds,
-            // check, lowering, and CPU codegen (skipping 4 redundant Metal codegen shader setups per build script).
+            // worker thread spawns. Setting these defaults (when unset) keeps `concorde-gpu.lock` strictly bounded to
+            // the short `upload + resolve + header paths + collect` burst (~15 ms), skipping `concorde_lex`,
+            // `concorde_syntax`, and `concorde_codegen` Metal shader boot across concurrent Cargo `build.rs` waves.
             for (k, v) in [
                 ("CONCORDE_LOAD_LEX", "cpu"),
+                ("CONCORDE_BODY_PARSE", "cpu"),
                 ("CONCORDE_CHECK_CPU_ONLY", "1"),
                 ("CONCORDE_DEFER_GPU_LOCK", "1"),
                 ("CONCORDE_CG", "cpu"),
@@ -168,15 +169,22 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
 }
 
 /// Worker threads of the type check, the lowering shards and the stages around them: explicit pinned `--units` /
-/// `CONCORDE_UNITS` counts are honored directly, while auto-discovered counts leave two cores for the driver and ADT
-/// table threads (clamped to 1..=16). Results do not depend on it (`CONCORDE_THREADS` overrides).
+/// `CONCORDE_UNITS` counts are honored directly; on `>= 8`-core hosts auto-discovered counts leave two cores for the
+/// driver and ADT table threads (clamped to 1..=16), while small 2–4 vCPU hosts (e.g. 3-vCPU CI VMs) use all cores
+/// instead of collapsing to 1 thread. Results do not depend on it (`CONCORDE_THREADS` overrides).
+fn default_threads_for(cpu_threads: usize, pinned: bool) -> usize {
+    if pinned || cpu_threads <= 4 {
+        cpu_threads.max(1)
+    } else if cpu_threads < 8 {
+        cpu_threads - 1
+    } else {
+        cpu_threads.saturating_sub(2).clamp(1, 16)
+    }
+}
+
 fn default_threads() -> usize {
     let caps = concorde_cpu::Capabilities::global();
-    if caps.pinned {
-        caps.cpu_threads.max(1)
-    } else {
-        caps.cpu_threads.saturating_sub(2).clamp(1, 16)
-    }
+    default_threads_for(caps.cpu_threads, caps.pinned)
 }
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
@@ -552,6 +560,13 @@ fn exec_cargo(cargo_args: &[String]) -> ! {
 fn exit_rustc(code: i32) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    // SAFETY: all stdio output and manifest/dep-info writes have completed and flushed.
+    unsafe {
+        libc::_exit(code);
+    }
+    #[cfg(not(unix))]
     std::process::exit(code);
 }
 
@@ -838,5 +853,12 @@ mod tests {
         assert_eq!(build_script_threads(12), 6);
         assert_eq!(build_script_threads(16), 8);
         assert_eq!(build_script_threads(18), 8);
+        assert_eq!(default_threads_for(1, false), 1);
+        assert_eq!(default_threads_for(3, false), 3);
+        assert_eq!(default_threads_for(4, false), 4);
+        assert_eq!(default_threads_for(6, false), 5);
+        assert_eq!(default_threads_for(8, false), 6);
+        assert_eq!(default_threads_for(18, false), 16);
+        assert_eq!(default_threads_for(18, true), 18);
     }
 }

@@ -30,17 +30,22 @@ impl<'w> Chk<'w> {
         let mut n = 0u32;
         let has_body_traits = !f.body_traits.is_empty();
         let mut last_kr: Option<Option<u32>> = None;
+        let mut single_krate = true;
         let mut last_mod = NONE;
         let mut last_base_scope: &'w [u32] = &[];
         let mut last_has_alias = false;
         let mut last_tr_key: (u32, u32) = (NONE, NONE);
         let mut last_tr_borrowed = false;
         let mut last_tr_owned: Option<Vec<u32>> = None;
+        let mut last_has_deref_pred = true;
         let has_crate_flags = !lang.crate_flags.is_empty();
         for b in &bodies {
             let def = b.def;
             let bk = f.krate.get(def as usize).copied();
             if last_kr != Some(bk) {
+                if last_kr.is_some() {
+                    single_krate = false;
+                }
                 s.set_krate(bk);
                 last_kr = Some(bk);
             }
@@ -110,13 +115,15 @@ impl<'w> Chk<'w> {
                 && same_body_chain
                 && (!has_body_traits || !f.body_traits.contains_key(&def))
                 && !w.preds_of(def).iter().any(|pr| pr.kind == ppk::TRAIT && pr.a != 0);
-            let traits = if sibling_only && (m, imp) == last_tr_key && (last_tr_borrowed || last_tr_owned.is_some()) {
-                if last_tr_borrowed {
-                    std::borrow::Cow::Borrowed(base_scope)
+            let (traits, has_deref_pred) =
+                if sibling_only && (m, imp) == last_tr_key && (last_tr_borrowed || last_tr_owned.is_some()) {
+                    let tr = if last_tr_borrowed {
+                        std::borrow::Cow::Borrowed(base_scope)
+                    } else {
+                        std::borrow::Cow::Owned(last_tr_owned.as_ref().unwrap().clone())
+                    };
+                    (tr, env != 0 && last_has_deref_pred)
                 } else {
-                    std::borrow::Cow::Owned(last_tr_owned.as_ref().unwrap().clone())
-                }
-            } else {
                 sc.tmp.extras.clear();
                 // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`),
                 // plus any enclosing trait impl's implemented trait via `World::trait_of_impl` (kept out of
@@ -232,8 +239,15 @@ impl<'w> Chk<'w> {
                     v.dedup();
                     std::borrow::Cow::Owned(v)
                 };
+                let hdp = env != 0
+                    && !sc.tmp.bound_traits.is_empty()
+                    && (sc.tmp.bound_traits.len() >= 64
+                        || lang.deref == NONE
+                        || sc.tmp.bound_traits.contains(&lang.deref)
+                        || sc.tmp.bound_traits.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS));
                 if sibling_only {
                     last_tr_key = (m, imp);
+                    last_has_deref_pred = hdp;
                     match &out {
                         std::borrow::Cow::Borrowed(_) => {
                             last_tr_borrowed = true;
@@ -245,7 +259,7 @@ impl<'w> Chk<'w> {
                         }
                     }
                 }
-                out
+                (out, hdp)
             };
             let kr = bk.unwrap_or(u32::MAX);
             let edition = f.crate_edition.get(kr as usize).copied().unwrap_or(2024);
@@ -273,6 +287,7 @@ impl<'w> Chk<'w> {
                 pin_ergonomics,
                 arbitrary_self_types,
                 has_closure_like: false,
+                has_deref_pred,
             });
             n += b.len() as u32;
         }
@@ -280,6 +295,7 @@ impl<'w> Chk<'w> {
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
         let ents0 = s.tcx.n_ents() as u32;
         lang.coerce_adts.get_or_init(|| Chk::coerce_unsized_adts(w, &s.tcx));
+        lang.deref_adts.get_or_init(|| Chk::deref_adts(w, &s.tcx, lang.deref));
         // Reset every pooled buffer in `sc` cleanly while preserving heap capacity.
         sc.inf.reset(nn);
         sc.ty.clear();
@@ -390,6 +406,8 @@ impl<'w> Chk<'w> {
             proj_cache: sc.proj_cache,
             trait_eval_cache: sc.trait_eval_cache,
             infer_ty0: sc.infer_ty0,
+            infer_ty1: sc.infer_ty1,
+            single_krate,
             errs: sc.errs,
             scratch_tmp: sc.tmp,
         }
@@ -442,6 +460,7 @@ impl<'w> Chk<'w> {
             proj_cache: self.proj_cache,
             trait_eval_cache: self.trait_eval_cache,
             infer_ty0: self.infer_ty0,
+            infer_ty1: self.infer_ty1,
             errs: self.errs,
             tmp: self.scratch_tmp,
         };

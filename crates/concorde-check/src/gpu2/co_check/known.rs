@@ -158,8 +158,16 @@ pub(super) fn block_diverges_exact(b: &Body, blk: u32) -> Option<bool> {
     }
 }
 
-/// Propagates a known closed type `pt` down simple patterns into `local_ty` for downstream field/deref resolution.
-pub(super) fn bind_pat_known(b: &Body, tcx: &Tcx, pat: u32, pt: u32, local_ty: &mut [u32]) {
+/// Propagates a known closed type `pt` down simple patterns into `local_ty` for downstream field/deref/method resolution.
+pub(super) fn bind_pat_known(
+    f: &Facts,
+    w: &World,
+    b: &Body,
+    tcx: &mut Tcx,
+    pat: u32,
+    pt: u32,
+    local_ty: &mut [u32],
+) {
     if !is_closed(tcx, pt) {
         return;
     }
@@ -170,16 +178,67 @@ pub(super) fn bind_pat_known(b: &Body, tcx: &Tcx, pat: u32, pt: u32, local_ty: &
             if tcx.kind(pt) == want
                 && let Some(c) = b.children(pat).next()
             {
-                bind_pat_known(b, tcx, c, tcx.ent(pt)[1], local_ty);
+                let inner = tcx.ent(pt)[1];
+                bind_pat_known(f, w, b, tcx, c, inner, local_ty);
             }
         }
         k::PAT_TUPLE => {
             if tcx.kind(pt) == tk::TUPLE {
-                let es = tcx.list(tcx.ent(pt)[1]);
+                let es = tcx.list(tcx.ent(pt)[1]).to_vec();
                 let kids = b.kid_list(pat);
                 if es.len() == kids.len() {
-                    for (&c, &et) in kids.iter().zip(es) {
-                        bind_pat_known(b, tcx, c, et, local_ty);
+                    for (&c, et) in kids.iter().zip(es) {
+                        bind_pat_known(f, w, b, tcx, c, et, local_ty);
+                    }
+                }
+            }
+        }
+        k::PAT_TUPLE_STRUCT | k::PAT_STRUCT if tcx.kind(pt) == tk::ADT => {
+            let kids = b.kid_list(pat);
+            let Some(&pn) = kids.first() else { return };
+            if b.kind[pn as usize] != k::PAT_PATH || res::class(b.res[pn as usize]) != res::DEF {
+                return;
+            }
+            let d = res::payload(b.res[pn as usize]);
+            if (d as usize) >= w.defs.len() {
+                return;
+            }
+            let adt = if w.kind(d) == dk::VARIANT { w.parent(d) } else { d };
+            let pe = tcx.ent(pt);
+            if pe[1] != adt {
+                return;
+            }
+            let Some(fields) = f.fields.get(&d) else { return };
+            let args = tcx.list(pe[2]).to_vec();
+            if b.kind[pat as usize] == k::PAT_TUPLE_STRUCT {
+                let subs = &kids[1..];
+                let rp = subs.iter().position(|&c| b.kind[c as usize] == k::PAT_REST);
+                let rp_i = rp.unwrap_or(subs.len());
+                let after = subs.len().saturating_sub(rp_i + 1);
+                for (i, &c) in subs.iter().enumerate() {
+                    if Some(i) == rp {
+                        continue;
+                    }
+                    let fi = if i < rp_i { i } else { fields.len().saturating_sub(after) + (i - rp_i - 1) };
+                    if let Some(&fd) = fields.get(fi) {
+                        let ft = tcx.subst(w.ty_of[fd as usize], &args);
+                        bind_pat_known(f, w, b, tcx, c, ft, local_ty);
+                    }
+                }
+            } else {
+                for &c in &kids[1..] {
+                    if b.kind[c as usize] != k::PAT_FIELD {
+                        continue;
+                    }
+                    if let Some(fi) = b.field_pos(c, fields, |fd| w.defs[fd as usize].name) {
+                        let ft = tcx.subst(w.ty_of[fields[fi] as usize], &args);
+                        if b.fl(c) & k::F_SHORTHAND != 0 {
+                            if is_closed(tcx, ft) {
+                                local_ty[c as usize] = ft;
+                            }
+                        } else if let Some(&sub) = b.kid_list(c).first() {
+                            bind_pat_known(f, w, b, tcx, sub, ft, local_ty);
+                        }
                     }
                 }
             }
@@ -350,33 +409,59 @@ pub(super) fn expr_known_ty(
                 _ => return None,
             }
         }
+        k::E_METHOD => {
+            let kids = b.kid_list(e);
+            if kids.len() < 2 || b.kind[kids[1] as usize] != k::PATH_SEG {
+                return None;
+            }
+            let recv_ty = expr_known_ty(f, w, tcx, b, kids[0], local_ty, depth + 1)?;
+            let re = tcx.ent(recv_ty);
+            let base_ty = match re[0] {
+                tk::REF | tk::REF_MUT => re[1],
+                _ => recv_ty,
+            };
+            let simp = concorde_ty::solve_cpu::simp_of(tcx, base_ty);
+            let cands = f.inherent_methods.get(&(simp, b.payload[kids[1] as usize]))?;
+            if cands.len() != 1 {
+                return None;
+            }
+            let item = cands[0].1;
+            if w.gen_total[item as usize] != 0 {
+                return None;
+            }
+            let sig = w.ty_of[item as usize];
+            (tcx.kind(sig) == tk::FN_PTR).then(|| tcx.list(tcx.ent(sig)[1]).last().copied()).flatten()?
+        }
         k::E_CALL => {
             let callee_n = *b.kid_list(e).first()?;
-            if b.kind[callee_n as usize] != k::E_PATH
-                || b.fl(callee_n) & k::F_QSELF != 0
-                || b.rest[callee_n as usize] & 0xFF != 0
-                || res::class(b.res[callee_n as usize]) != res::DEF
-            {
+            if b.kind[callee_n as usize] != k::E_PATH || b.fl(callee_n) & k::F_QSELF != 0 {
                 return None;
             }
-            let d = res::payload(b.res[callee_n as usize]);
-            if (d as usize) >= w.ty_of.len() {
-                return None;
-            }
-            match w.kind(d) {
-                dk::FN | dk::ASSOC_FN if w.gen_total[d as usize] == 0 => {
-                    let sig = w.ty_of[d as usize];
-                    (tcx.kind(sig) == tk::FN_PTR).then(|| tcx.list(tcx.ent(sig)[1]).last().copied()).flatten()?
+            let rest = b.rest[callee_n as usize] & 0xFF;
+            if rest == 1 {
+                super::pack_adt::known_call_rest1(f, w, tcx, b, callee_n)?
+            } else if rest == 0 && res::class(b.res[callee_n as usize]) == res::DEF {
+                let d = res::payload(b.res[callee_n as usize]);
+                if (d as usize) >= w.ty_of.len() {
+                    return None;
                 }
-                dk::STRUCT | dk::VARIANT => {
-                    let adt = if w.kind(d) == dk::VARIANT { w.parent(d) } else { d };
-                    if w.gen_total[adt as usize] == 0 && f.ctor.get(d as usize) == Some(&1) {
-                        tcx.adt(adt, &[])
-                    } else {
-                        return None;
+                match w.kind(d) {
+                    dk::FN | dk::ASSOC_FN if w.gen_total[d as usize] == 0 => {
+                        let sig = w.ty_of[d as usize];
+                        (tcx.kind(sig) == tk::FN_PTR).then(|| tcx.list(tcx.ent(sig)[1]).last().copied()).flatten()?
                     }
+                    dk::STRUCT | dk::VARIANT => {
+                        let adt = if w.kind(d) == dk::VARIANT { w.parent(d) } else { d };
+                        if w.gen_total[adt as usize] == 0 && f.ctor.get(d as usize) == Some(&1) {
+                            tcx.adt(adt, &[])
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
                 }
-                _ => return None,
+            } else {
+                return None;
             }
         }
         _ => return None,

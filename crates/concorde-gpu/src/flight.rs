@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
@@ -82,6 +82,8 @@ struct Flight {
     kernels: Vec<usize>,
     /// Its name in the timeline, and what it holds when it binds no pipeline ("" for a `CommandBatch`).
     label: &'static str,
+    /// True for background keep-awake lease command buffers (`Awake`), which yield immediately to real work.
+    is_awake: bool,
     committed: u64,
     /// Set when it happens (0 until then): Metal scheduled it, the observer saw its start event, it completed.
     scheduled: AtomicU64,
@@ -140,6 +142,13 @@ static FLIGHTS: Mutex<Registry> = Mutex::new(Registry { live: Vec::new(), recent
 /// Signaled whenever a command buffer completes (`retire`) while threads are blocked in `wait_for_room`.
 static RETIRED: Condvar = Condvar::new();
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// Non-awake command buffers currently in flight (`> 0` pauses `Awake` leases within microseconds so real GPU work
+/// never stalls behind keep-awake spinning).
+static REAL_FLIGHTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn has_real_flights() -> bool {
+    REAL_FLIGHTS.load(Acquire) != 0
+}
 
 /// The most command buffers of the process in flight at once (committed and not completed), whatever committed them:
 /// a commit beyond waits for the oldest to complete (watched like any wait). Every buffer is bounded in time
@@ -179,6 +188,10 @@ pub(crate) fn register(
 ) -> u64 {
     wait_for_room();
     let _commit = crate::guard::begin_commit();
+    let is_awake = label == "awake lease";
+    if !is_awake && REAL_FLIGHTS.fetch_add(1, AcqRel) == 0 {
+        crate::awake::pause_for_real_work();
+    }
     let id = NEXT_ID.fetch_add(1, Relaxed);
     let trace =
         trace::enabled().then(|| (if label.is_empty() { trace::current() } else { label.to_string() }, trace::now()));
@@ -186,6 +199,7 @@ pub(crate) fn register(
         id,
         kernels,
         label,
+        is_awake,
         committed: trace::uptime_ns(),
         scheduled: AtomicU64::new(0),
         seen_running: AtomicU64::new(0),
@@ -238,8 +252,12 @@ pub(crate) fn kernels_of(id: u64) -> Option<String> {
 
 pub(crate) fn retire(id: u64) {
     let mut r = lock(&FLIGHTS);
+    let mut resume_awake = false;
     if let Some(i) = r.live.iter().position(|f| f.id == id) {
         let f = r.live.remove(i);
+        if !f.is_awake && REAL_FLIGHTS.fetch_sub(1, AcqRel) == 1 {
+            resume_awake = true;
+        }
         if r.recent.len() == RECENT {
             r.recent.pop_front();
         }
@@ -248,6 +266,9 @@ pub(crate) fn retire(id: u64) {
     let empty = r.live.is_empty();
     let notify = WAITERS.load(Acquire) != 0;
     drop(r);
+    if resume_awake {
+        crate::awake::resume_when_idle();
+    }
     if notify {
         RETIRED.notify_all();
     }

@@ -20,7 +20,11 @@ impl Chk<'_> {
         if self.is_infer(rs) && self.phase == 0 {
             return Fire::Wait;
         }
-        let rr = self.resolve(rt);
+        let rr = if self.s.tcx.arg_flags(rs) & concorde_ty::consts::tf::HAS_INFER == 0 {
+            rs
+        } else {
+            self.resolve(rt)
+        };
         // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later. The
         // probe takes the chain from here (it would make the same one again).
         let mut steps = None;

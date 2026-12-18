@@ -6,8 +6,8 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use objc2::Message;
@@ -42,7 +42,7 @@ kernel void mk_count_0(device atomic_uint* outbox [[buffer(0)]], device uint* lo
     uint burn = min(p.burn, 32u);
     uint ran = 0u;
     for (uint i = 1u; i <= p.steps; i++) {
-        if ((i & 31u) == 1u && atomic_load_explicit(&outbox[1], memory_order_relaxed) != 0u) {
+        if ((i & 7u) == 1u && atomic_load_explicit(&outbox[1], memory_order_relaxed) != 0u) {
             break;
         }
         for (uint k = 0u; k < burn; k++) {
@@ -62,42 +62,162 @@ pub const SPEC: LibrarySpec<'static> =
 const STEPS: u32 = 10_000;
 const BURN: u32 = 32;
 
+#[derive(Default)]
+struct AwakeState {
+    stopped: bool,
+    paused: bool,
+}
+
+struct AwakeControl {
+    out: Shared<GpuBuffer<u32>>,
+    state: Mutex<AwakeState>,
+    cv: Condvar,
+}
+
+impl AwakeControl {
+    #[inline]
+    fn write_cancel(&self, v: u32) {
+        // SAFETY: `out` is a 4-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
+        // slot 1 is written here and atomically read by `mk_count_0` every 8 steps (~3 us).
+        let cancel = unsafe { &*(self.out.0.as_ptr().cast::<AtomicU32>().add(1)) };
+        cancel.store(v, Ordering::Release);
+    }
+
+    fn pause(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = true;
+        self.write_cancel(1);
+    }
+
+    fn resume(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = false;
+        if !st.stopped {
+            self.write_cancel(0);
+        }
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped = true;
+        self.write_cancel(1);
+        self.cv.notify_all();
+    }
+}
+
+static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_CONTROLS: Mutex<Vec<Arc<AwakeControl>>> = Mutex::new(Vec::new());
+
+/// Called by `flight::register` when real (non-awake) GPU work begins: cancels any running keep-awake kernel within
+/// ~3 us and pauses new lease commits so real batches never stall behind keep-awake spinning.
+pub(crate) fn pause_for_real_work() {
+    if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ctrls = ACTIVE_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    for c in ctrls.iter() {
+        c.pause();
+    }
+}
+
+/// Called by `flight::retire` when the last real GPU command buffer completes: resumes keep-awake leases so GPU
+/// clocks stay warm across CPU-only compilation phases.
+pub(crate) fn resume_when_idle() {
+    if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ctrls = ACTIVE_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    for c in ctrls.iter() {
+        c.resume();
+    }
+}
+
+struct ActiveGuard(Arc<AwakeControl>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut ctrls = ACTIVE_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+        ctrls.retain(|c| !Arc::ptr_eq(c, &self.0));
+        ACTIVE_COUNT.store(ctrls.len(), Ordering::Release);
+    }
+}
+
 /// Keeps a bounded one-thread keep-awake lease (`mk_count_0`) running back to back on a dedicated command queue,
-/// two command buffers in flight, until [`Awake::finish`] or drop. Becomes a zero-cost no-op when no Metal device is
-/// active or `Capabilities::global().has_gpu()` is false (e.g. paravirtualized/headless CI VMs).
+/// two command buffers in flight, while the GPU is otherwise idle (yielding in ~3 us whenever real GPU work starts)
+/// until [`Awake::finish`] or drop. Becomes a zero-cost no-op when no Metal device is active or
+/// `Capabilities::global().has_gpu()` is false (e.g. paravirtualized/headless CI VMs).
 pub struct Awake {
-    stop: Arc<AtomicBool>,
-    out: Option<Arc<Shared<GpuBuffer<u32>>>>,
+    ctrl: Option<Arc<AwakeControl>>,
     thread: Option<JoinHandle<Result<usize, String>>>,
 }
 
 impl Awake {
     pub fn start(ctx: &mut MetalContext) -> Result<Self, String> {
         if !ctx.has_device() || !concorde_cpu::Capabilities::global().has_gpu() {
-            return Ok(Self { stop: Arc::new(AtomicBool::new(true)), out: None, thread: None });
+            return Ok(Self { ctrl: None, thread: None });
         }
         if !ctx.has_library(SPEC.label) {
             ctx.add_libraries(&[SPEC])?;
         }
         let pso = ctx.pipeline("mk_count_0").retain();
         let queue = ctx.metal_device().newCommandQueue().ok_or_else(|| "no command queue".to_string())?;
-        let out = Arc::new(Shared(ctx.alloc_zeroed::<u32>(4)?));
+        let out = ctx.alloc_zeroed::<u32>(4)?;
         let log = ctx.alloc_zeroed::<u32>(4)?;
         safety::check_budget("awake lease", STEPS as f64 * safety::POLL_STEP_NS / 1e6)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let s = stop.clone();
-        let out_bg = out.clone();
+        let initially_paused = crate::flight::has_real_flights();
+        let ctrl = Arc::new(AwakeControl {
+            out: Shared(out),
+            state: Mutex::new(AwakeState { stopped: false, paused: initially_paused }),
+            cv: Condvar::new(),
+        });
+        if initially_paused {
+            ctrl.write_cancel(1);
+        }
+        {
+            let mut ctrls = ACTIVE_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+            ctrls.push(ctrl.clone());
+            ACTIVE_COUNT.store(ctrls.len(), Ordering::Release);
+            // Re-check after registration so we cannot miss a 0->1 or 1->0 transition that raced with push.
+            if crate::flight::has_real_flights() {
+                ctrl.pause();
+            } else {
+                ctrl.resume();
+            }
+        }
+        let ctrl_bg = ctrl.clone();
         let kit = Shared((pso, queue, log));
         let thread = std::thread::Builder::new()
             .name("concorde-gpu-awake".into())
             .spawn(move || {
+                let _active = ActiveGuard(ctrl_bg.clone());
                 let kit = kit;
                 let (pso, queue, log) = &kit.0;
-                let out = &out_bg.0;
+                let out = &ctrl_bg.out.0;
                 let mut live: VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, u64)> = VecDeque::new();
                 let mut leases = 0usize;
                 let params = [STEPS, BURN];
-                while !s.load(Ordering::Acquire) {
+                loop {
+                    let paused = {
+                        let st = ctrl_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.stopped {
+                            break;
+                        }
+                        st.paused
+                    };
+                    if paused {
+                        while let Some((old, id)) = live.pop_front() {
+                            wait_cmd(&old, id)?;
+                        }
+                        let mut st = ctrl_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.paused && !st.stopped {
+                            st = ctrl_bg.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.stopped {
+                            break;
+                        }
+                        continue;
+                    }
                     let cmd = queue.commandBuffer().ok_or_else(|| "no command buffer".to_string())?;
                     let enc = cmd.computeCommandEncoder().ok_or_else(|| "no compute encoder".to_string())?;
                     enc.setComputePipelineState(pso);
@@ -131,16 +251,12 @@ impl Awake {
                 Ok(leases)
             })
             .map_err(|e| format!("failed to spawn awake thread: {e}"))?;
-        Ok(Self { stop, out: Some(out), thread: Some(thread) })
+        Ok(Self { ctrl: Some(ctrl), thread: Some(thread) })
     }
 
     fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(out) = &self.out {
-            // SAFETY: `out` is a 4-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
-            // slot 1 is exclusively written here and atomically read by `mk_count_0`.
-            let cancel = unsafe { &*(out.0.as_ptr().cast::<AtomicU32>().add(1)) };
-            cancel.store(1, Ordering::Release);
+        if let Some(ctrl) = &self.ctrl {
+            ctrl.stop();
         }
     }
 

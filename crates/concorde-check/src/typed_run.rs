@@ -692,10 +692,13 @@ pub fn run_typed_shared<'w>(
         let shared: &Tcx = tcx;
         let (lang, ranges, fin, icx) = (&lang, &ranges, &fin, &icx);
         let use_gpu = gpu_on;
+        let n_gpu = usize::from(use_gpu);
+        let cpu_threads = threads;
+        let gpu_base_epoch = if n_gpu > 0 { co_check::next_base_epoch() } else { 0 };
         let heavy_next = AtomicUsize::new(0);
         let cpu_next = AtomicUsize::new(0);
         let gpu_next = AtomicUsize::new(n_chunks);
-        let n_workers = if n_chunks == 0 { 0 } else { threads + use_gpu as usize };
+        let n_workers = if n_chunks == 0 { 0 } else { cpu_threads + n_gpu };
         let left = AtomicUsize::new(n_workers);
         let (
             slots,
@@ -747,6 +750,7 @@ pub fn run_typed_shared<'w>(
             }
             if let Some(sc) = scratch.as_mut() {
                 sc.infer_ty0.clear();
+                sc.infer_ty1.clear();
             }
             *on = (t, Some(table.view()));
             Some(t)
@@ -771,7 +775,7 @@ pub fn run_typed_shared<'w>(
             }
         }
         let worker = |w_idx: usize| {
-            if w_idx < threads {
+            if w_idx < cpu_threads {
                 // Only `heavy_workers` (`<= threads / 2`) drain LPT `heavy` chunks first; the rest immediately sweep
                 // `0, 1, 2, ...` from t=0 so `ImportCx` streams in-order imports with zero tail.
                 let heavy_first = w_idx < heavy_workers;
@@ -841,11 +845,12 @@ pub fn run_typed_shared<'w>(
                 let span = concorde_cpu::trace::span("check gpu feeder");
                 let mut solver: Option<Solver> = None;
                 let mut scratch: Option<ChkScratch> = None;
-                let (mut gpu_tcx, mut on): (co_check::GpuTcx, (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>)) =
+                let mut gpu_tcx = co_check::GpuTcx::new(shared, gpu_base_epoch);
+                let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) =
                     if let Some(Some((t, table))) = later.and_then(|l| l.get()) {
-                        (co_check::GpuTcx::new(t), (t, Some(table.view())))
+                        (t, Some(table.view()))
                     } else {
-                        (co_check::GpuTcx::new(shared), (shared, None))
+                        (shared, None)
                     };
                 loop {
                     concorde_cpu::chaos::pause();
@@ -853,7 +858,7 @@ pub fn run_typed_shared<'w>(
                         fin.run(j);
                         continue;
                     }
-                    let min_remain = (threads * 2).min(n_chunks / 2);
+                    let min_remain = (cpu_threads * 2).min(n_chunks / 2);
                     let claimed = co_check::claim_back_gpu_lazy(
                         states,
                         cpu_next,

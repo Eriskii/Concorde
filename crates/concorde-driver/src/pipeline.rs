@@ -399,7 +399,7 @@ pub(crate) fn lib_krates(
         krate: user,
         file: cr.shown.clone(),
         root: cr.abs.clone(),
-        overflow_checks: cfg.overflow_checks,
+        overflow_checks: if cfg.pm_host && !crate::pm::pm_debug_enabled() { false } else { cfg.overflow_checks },
         disambiguator: crate::libs::disambiguator(&cr.name, &cfg.metadata),
         optimize: cfg.optimize,
     };

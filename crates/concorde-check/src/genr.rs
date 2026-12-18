@@ -270,18 +270,34 @@ impl Chk<'_> {
                 self.unify(t, tt)
             }
             k::E_ARRAY => {
-                let kids = b.kid_list(n);
                 let e = self.fresh();
                 // Elements wait for an expected element type (`let a: [&dyn T; 2] = [&x, &y]`) before the first one
                 // fixes the element type by unification. Without an expectation (`let a = ["ab", "c"];`) nothing will
                 // come: they meet as `if` arms do, in rustc's `CoerceMany` order (rule 460), so a method call on an
                 // element sees the type in the first phase (`a[0].len()` was `ExactSizeIterator::len` of `&_`).
+                // Plain scalar literals (`INT`/`FLOAT`/`BOOL`/`CHAR`/`BYTE`) never record adjustments and unify
+                // directly with `e` without spawning `pk::COERCE` items (matching `E_TUPLE`).
                 let c_mode = if self.surely_unexpected(bi, n) { cm::ARM } else { cm::EXPECT };
-                for &c in &kids {
+                let mut len = 0u64;
+                for c in b.children(n) {
+                    let ck = b.kind[c as usize];
+                    if ck == k::ATTR {
+                        continue;
+                    }
+                    len += 1;
                     let ct = tk_(self, c);
-                    self.push(pk::COERCE, bi, self.g(bi, c), ct, e, c_mode);
+                    if ck == k::E_LIT
+                        && !matches!(
+                            b.lit[c as usize],
+                            crate::ast::lit::BYTESTR | crate::ast::lit::STR | crate::ast::lit::CSTR
+                        )
+                    {
+                        self.unify(ct, e);
+                    } else {
+                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, c_mode);
+                    }
                 }
-                let len = self.const_usize(kids.len() as u64);
+                let len = self.const_usize(len);
                 let at = self.mk(tk::ARRAY, e, len);
                 self.unify(t, at)
             }

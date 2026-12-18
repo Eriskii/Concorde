@@ -220,18 +220,25 @@ impl Chk<'_> {
         }
     }
 
-    /// Key for `Chk::oblig_ok` over already-concrete resolved trait obligation arguments.
+    /// Key for `Chk::oblig_ok` and `Chk::proj_cache` over already-concrete, opaque-free resolved arguments.
+    /// Scoped by `cache_scope(bi)` (`ParamEnv` on single-crate chunks) so bodies with identical envs reuse answers.
     #[inline]
     pub(crate) fn oblig_ok_key(&self, bi: usize, tr: u32, ra: &[u32], raw_list: u32) -> Option<(u32, u32, u32, u32)> {
         let a0 = *ra.first()?;
-        if a0 & concorde_ty::consts::CONST_TAG != 0 {
+        if a0 & concorde_ty::consts::CONST_TAG != 0 || self.s.tcx.flags(a0) & tf::HAS_OPAQUE != 0 {
             return None;
         }
+        let scope = self.cache_scope(bi);
         match ra.len() {
-            1 => Some((bi as u32, tr, a0, concorde_ty::consts::UNSET)),
-            2 => (ra[1] != concorde_ty::consts::UNSET).then_some((bi as u32, tr, a0, ra[1])),
-            n if n > 2 && raw_list != NONE && self.list_ref(raw_list) == ra => {
-                Some((bi as u32, tr, raw_list | concorde_ty::consts::CONST_TAG, n as u32))
+            1 => Some((scope, tr, a0, concorde_ty::consts::UNSET)),
+            2 => (ra[1] != concorde_ty::consts::UNSET && self.s.tcx.arg_flags(ra[1]) & tf::HAS_OPAQUE == 0)
+                .then_some((scope, tr, a0, ra[1])),
+            n if n > 2
+                && raw_list != NONE
+                && self.list_ref(raw_list) == ra
+                && ra[1..].iter().all(|&a| self.s.tcx.arg_flags(a) & tf::HAS_OPAQUE == 0) =>
+            {
+                Some((scope, tr, raw_list | concorde_ty::consts::CONST_TAG, n as u32))
             }
             _ => None,
         }

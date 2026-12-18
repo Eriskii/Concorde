@@ -108,7 +108,7 @@ impl Expander {
             })
             .collect();
         let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
-        let ranges = match self.add_synth_batch(&refs, &ctxs) {
+        let (lex_out, base, map) = match self.lex_synth_batch(&refs) {
             Ok(r) => r,
             Err(msg) => {
                 for &(item, _) in &who {
@@ -117,25 +117,98 @@ impl Expander {
                 return failed + who.len();
             }
         };
-        self.fix_derive_tokens(ranges[0].0, ranges[ranges.len() - 1].1);
+        let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
         let marker = self.syms.find(&self.src, b"__concorde_body");
-        for (j, &(item, ref bodies)) in who.iter().enumerate() {
-            let (lo, hi) = ranges[j];
-            self.mark_derive_edition(item, lo, hi);
-            let mut o = Out::new(lo as u32, hi as u32, item, NONE, 0, ctxs[j], (0, 0));
-            if !bodies.is_empty()
-                && let Some(mk) = marker
-            {
-                let mut k = 0;
-                for (off, &aux) in self.toks.aux[lo..hi].iter().enumerate() {
-                    if aux == mk && off > 0 && self.toks.kind[lo + off] == kind::IDENT {
-                        o.derive_defers.push(((lo + off) as u32 - 1, bodies[k]));
-                        k += 1;
-                    }
+        let n_tok = lex_out.token_count();
+        let first = self.toks.len();
+        let editions: Vec<u16> = who
+            .iter()
+            .map(|&(item, _)| self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition))
+            .collect();
+        let mut defers_per: Vec<Vec<(u32, u32)>> = vec![Vec::new(); who.len()];
+        let defers_ptr = SyncSlotPtr::new(defers_per.as_mut_ptr());
+        let pool = self.pool;
+        let (_, cols) = crate::plan::Cols::spare_with_src(&mut self.toks, n_tok);
+        let (okind, oflags, olo, ohi, oaux, fts) = (
+            lex_out.kind(),
+            lex_out.flags(),
+            lex_out.lo(),
+            lex_out.hi(),
+            lex_out.aux(),
+            &lex_out.file_token_start,
+        );
+        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
+        const WRITE_BLK: usize = 32;
+        let n_items = who.len();
+        let n_blks = n_items.div_ceil(WRITE_BLK);
+        let weight = if n_tok >= 8192 { n_items } else { 0 };
+        Self::par_each_on(pool, n_blks, weight, |blk| {
+            let j_lo = blk * WRITE_BLK;
+            let j_hi = (j_lo + WRITE_BLK).min(n_items);
+            for j in j_lo..j_hi {
+                let (t0, t1) = (fts[j] as usize, fts[j + 1] as usize);
+                if t0 == t1 {
+                    continue;
                 }
-                debug_assert_eq!(k, bodies.len());
+                let ctx = ctxs[j];
+                let ed = editions[j];
+                let bodies = &who[j].1;
+                // SAFETY: item `j` owns `t0..t1` of `cols` and slot `j` of `defers_per`.
+                unsafe {
+                    cols.kind.slice_mut(t0, t1).copy_from_slice(&okind[t0..t1]);
+                    let dflags = cols.flags.slice_mut(t0, t1);
+                    dflags.copy_from_slice(&oflags[t0..t1]);
+                    cols.ctx.slice_mut(t0, t1).fill(ctx);
+                    for (dst, &v) in cols.lo.slice_mut(t0, t1).iter_mut().zip(&olo[t0..t1]) {
+                        *dst = v + base;
+                    }
+                    for (dst, &v) in cols.hi.slice_mut(t0, t1).iter_mut().zip(&ohi[t0..t1]) {
+                        *dst = v + base;
+                    }
+                    let daux = cols.aux.slice_mut(t0, t1);
+                    if !bodies.is_empty()
+                        && let Some(mk) = marker
+                    {
+                        let mut k = 0usize;
+                        let mut dv = Vec::with_capacity(bodies.len());
+                        for (off, ((&kd, &a), dst)) in
+                            okind[t0..t1].iter().zip(&oaux[t0..t1]).zip(daux.iter_mut()).enumerate()
+                        {
+                            let mapped = if is_sym(kd, a) { map[a as usize] } else { a };
+                            let final_a = if kd == kind::IDENT && Some(mapped) == crate_sym {
+                                DOLLAR_CRATE
+                            } else {
+                                mapped
+                            };
+                            *dst = final_a;
+                            if final_a == mk && off > 0 && kd == kind::IDENT {
+                                dv.push(((first + t0 + off) as u32 - 1, bodies[k]));
+                                k += 1;
+                            }
+                        }
+                        debug_assert_eq!(k, bodies.len());
+                        defers_ptr.write(j, dv);
+                    } else {
+                        for ((&kd, &a), dst) in okind[t0..t1].iter().zip(&oaux[t0..t1]).zip(daux.iter_mut()) {
+                            let mapped = if is_sym(kd, a) { map[a as usize] } else { a };
+                            *dst = if kd == kind::IDENT && Some(mapped) == crate_sym { DOLLAR_CRATE } else { mapped };
+                        }
+                    }
+                    concorde_lex::mark_edition(&okind[t0..t1], dflags, daux, ed);
+                }
             }
+        });
+        // SAFETY: every token in `first..first + n_tok` was written above.
+        unsafe { self.toks.set_len(first + n_tok) };
+        outs.reserve(n_items);
+        for (j, ((item, _), defers)) in who.into_iter().zip(defers_per).enumerate() {
+            let (lo, hi) = (first + fts[j] as usize, first + fts[j + 1] as usize);
+            let mut o = Out::new(lo as u32, hi as u32, item, NONE, 0, ctxs[j], (0, 0));
+            o.derive_defers = defers;
             outs.push(o);
+        }
+        if n_tok >= 16_384 {
+            self.push_bg_drop(std::thread::spawn(move || drop((lex_out, texts))));
         }
         failed
     }

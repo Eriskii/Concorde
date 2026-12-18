@@ -242,8 +242,15 @@ impl<'p> CpuParser<'p> {
         let threads = pool.threads();
         // The worker that runs a file classifies its tokens and finds where it starts; the tokens outside every file
         // (none, normally) and the end of the last file are done here.
-        let first = toks.lo.partition_point(|&l| l < toks.file_start[0]);
-        let last = toks.lo.partition_point(|&l| l < toks.file_start[n_files]).max(first);
+        let (first, last) = if n == 0 {
+            (0, 0)
+        } else if toks.lo.is_empty() {
+            (toks.file_start[0] as usize, toks.file_start[n_files] as usize)
+        } else {
+            let first = toks.lo.partition_point(|&l| l < toks.file_start[0]);
+            let last = toks.lo.partition_point(|&l| l < toks.file_start[n_files]).max(first);
+            (first, last)
+        };
         // SAFETY: nothing else holds the token trees yet.
         unsafe {
             trees.file_tok.raw().set(n_files, last as u32);

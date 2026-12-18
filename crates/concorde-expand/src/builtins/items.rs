@@ -57,9 +57,26 @@ pub(crate) fn plan_cfg_select(ex: &Expander, p: &mut BuiltinPlan, call: &Call) -
     Ok(())
 }
 
+/// Plans `naked_asm!` (`loop { }`, allocating 0 hygiene contexts, matching `builtin_ctxs(BI_NAKED_ASM) == 0`).
+pub(crate) fn plan_naked_asm(ex: &Expander, p: &mut BuiltinPlan, call: &Call) -> Result<(), String> {
+    let t = call.path_tok as usize;
+    let (sl, sh, ctx) = (ex.toks.lo[t], ex.toks.hi[t], ex.toks.ctx[t]);
+    p.push_tok(kind::IDENT, 0, sl, sh, concorde_lex::sym::KW_LOOP, ctx);
+    p.push_tok(kind::OPEN_BRACE, 0, sl, sh, b'{' as u32, 0);
+    p.push_tok(kind::CLOSE_BRACE, 0, sl, sh, b'}' as u32, 0);
+    Ok(())
+}
+
+/// Resolves and reads the file referenced by an `include!(...)` call (read-only: safe to run in parallel).
+pub(crate) fn read_include(ex: &Expander, call: &Call) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+    let (lo, hi) = call.args;
+    let parts = split_commas(&ex.toks, lo, hi);
+    let rel = lit::arg_string(ex, call, parts[0].0, parts[0].1)?;
+    ex.read_relative(call.path_tok as usize, &rel)
+}
+
 pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let _ = m;
-    let (lo, hi) = call.args;
     match id {
         BI_CFG_SELECT => {
             if let Some(body) = eval_cfg_select(ex, call)? {
@@ -68,9 +85,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             Ok(())
         }
         BI_INCLUDE => {
-            let parts = split_commas(&ex.toks, lo, hi);
-            let rel = lit::arg_string(ex, call, parts[0].0, parts[0].1)?;
-            let (path, bytes) = ex.read_relative(call.path_tok as usize, &rel)?;
+            let (path, bytes) = read_include(ex, call)?;
             let (a, b) = ex.add_source(path, bytes)?;
             // The included text is in the including crate's edition.
             let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };

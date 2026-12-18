@@ -243,16 +243,24 @@ impl Chk<'_> {
                 if self.lang.deref_target == NONE {
                     return None;
                 }
+                if !self.bi[bi].has_deref_pred
+                    && let Some(defs) = self.lang.deref_adts.get().and_then(|o| o.as_deref())
+                    && defs.binary_search(&e[1]).is_err()
+                {
+                    return None;
+                }
                 let concrete = t != 0
                     && t != NONE
                     && t & concorde_ty::consts::CONST_TAG == 0
-                    && self.s.tcx.flags(t) & concorde_ty::consts::tf::HAS_INFER == 0;
-                if concrete && let Some(&cached) = self.deref_cache.get(&(bi as u32, t)) {
+                    && self.s.tcx.flags(t) & (concorde_ty::consts::tf::HAS_INFER | concorde_ty::consts::tf::HAS_OPAQUE)
+                        == 0;
+                let scope = self.cache_scope(bi);
+                if concrete && let Some(&cached) = self.deref_cache.get(&(scope, t)) {
                     return (cached != NONE).then_some((cached, true));
                 }
                 let res = self.solve_proj(bi, self.lang.deref_target, &[t]).ok();
                 if concrete {
-                    self.deref_cache.insert((bi as u32, t), res.unwrap_or(NONE));
+                    self.deref_cache.insert((scope, t), res.unwrap_or(NONE));
                 }
                 res.map(|x| (x, true))
             }
@@ -268,8 +276,10 @@ impl Chk<'_> {
                 let concrete = t != 0
                     && t != NONE
                     && t & concorde_ty::consts::CONST_TAG == 0
-                    && self.s.tcx.flags(t) & concorde_ty::consts::tf::HAS_INFER == 0;
-                if concrete && let Some(&cached) = self.deref_cache.get(&(bi as u32, t)) {
+                    && self.s.tcx.flags(t) & (concorde_ty::consts::tf::HAS_INFER | concorde_ty::consts::tf::HAS_OPAQUE)
+                        == 0;
+                let scope = self.cache_scope(bi);
+                if concrete && let Some(&cached) = self.deref_cache.get(&(scope, t)) {
                     return (cached != NONE).then_some((cached, true));
                 }
                 let res = if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok {
@@ -278,7 +288,7 @@ impl Chk<'_> {
                     None
                 };
                 if concrete {
-                    self.deref_cache.insert((bi as u32, t), res.unwrap_or(NONE));
+                    self.deref_cache.insert((scope, t), res.unwrap_or(NONE));
                 }
                 res.map(|x| (x, true))
             }
@@ -313,7 +323,7 @@ impl Chk<'_> {
                     | tk::FN_PTR
             )
         {
-            if self.adj.contains_key(&p.node) {
+            if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
                 self.coerce_to.insert(p.node, p.b);
             }
             return Fire::Done;
@@ -326,7 +336,7 @@ impl Chk<'_> {
             tk_,
             tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::PARAM | tk::FOREIGN
         ) {
-            if self.adj.contains_key(&p.node) {
+            if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
                 self.coerce_to.insert(p.node, p.b);
             }
             self.unify(from, to);
@@ -336,7 +346,7 @@ impl Chk<'_> {
         if fk == tk::ADT && tk_ == tk::ADT {
             let (ef, et) = (self.ent(from), self.ent(to));
             if ef[1] == et[1] && ef[1] != self.lang.pin && !self.adt_coerces(ef[1]) {
-                if self.adj.contains_key(&p.node) {
+                if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
                     self.coerce_to.insert(p.node, p.b);
                 }
                 if !self.adt_drops_autos(from, to) {
@@ -355,7 +365,6 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         }
-        self.coerce_to.insert(p.node, p.b);
         // (Off by default: `label_break_value.rs` meets it with a block whose `!` was decided early.)
         if tk_ == tk::NEVER && fk != tk::NEVER {
             // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
@@ -363,6 +372,7 @@ impl Chk<'_> {
             self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
         }
         if fk == tk::NEVER {
+            self.coerce_to.insert(p.node, p.b);
             let mut cur = p.node;
             for depth in 0..16 {
                 if cur == NONE || self.node_kind(cur) != k::E_BLOCK {
@@ -389,6 +399,7 @@ impl Chk<'_> {
         if tk_ == tk::INFER {
             return self.coerce_to_unknown(i, from, to);
         }
+        self.coerce_to.insert(p.node, p.b);
         // pin_ergonomics: `&mut T` / `&T` to `Pin<&mut T>` / `Pin<&T>` and back, `Pin<&mut T>` to `Pin<&T>` (the same
         // pointer: no adjustment).
         if (fk == tk::ADT || tk_ == tk::ADT)
@@ -783,6 +794,9 @@ impl Chk<'_> {
                 }
             }
         }
+        if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
+            self.coerce_to.insert(p.node, p.b);
+        }
         self.unify(from, to);
         Fire::Done
     }
@@ -1161,6 +1175,48 @@ impl Chk<'_> {
             .filter(|&st| tcx.kind(st) == tk::ADT)
             .map(|st| tcx.ent(st)[1])
             .collect();
+        defs.sort_unstable();
+        defs.dedup();
+        Some(defs)
+    }
+
+    /// The ADT defs with a `Deref` impl (`deref_step`), `None` if `Deref` is absent, has no impl table, or has any
+    /// blanket / non-concrete self-type impl that could match an arbitrary ADT.
+    pub(crate) fn deref_adts(
+        w: &concorde_ty::solve_cpu::World,
+        tcx: &concorde_ty::solve_cpu::Tcx,
+        deref_tr: u32,
+    ) -> Option<Vec<u32>> {
+        if deref_tr == NONE || deref_tr == 0 {
+            return None;
+        }
+        let &[a, b, e] = w.tseg.get(deref_tr as usize)?;
+        if a == NONE || a >= e || b != NONE {
+            return None;
+        }
+        let mut defs: Vec<u32> = Vec::new();
+        for i in a..e {
+            let st = w.impls[w.tent[i as usize][2] as usize].self_ty;
+            match tcx.kind(st) {
+                tk::ADT => defs.push(tcx.ent(st)[1]),
+                tk::REF
+                | tk::REF_MUT
+                | tk::PTR_CONST
+                | tk::PTR_MUT
+                | tk::SLICE
+                | tk::STR
+                | tk::ARRAY
+                | tk::TUPLE
+                | tk::INT
+                | tk::UINT
+                | tk::FLOAT
+                | tk::BOOL
+                | tk::CHAR
+                | tk::FN_PTR
+                | tk::DYN => {}
+                _ => return None,
+            }
+        }
         defs.sort_unstable();
         defs.dedup();
         Some(defs)
@@ -1983,6 +2039,11 @@ mod tests {
         assert!(c1 > c0);
         assert_eq!(chk.deref_step(0, s_adt), None);
         assert_eq!(chk.stats.solver_calls, c1);
+        // Body 1 in the same crate with identical `ParamEnv` (0) shares the concrete `deref_cache` entry.
+        assert_eq!(chk.deref_step(1, s_adt), None);
+        assert_eq!(chk.stats.solver_calls, c1);
+        // Changing body 1's `ParamEnv` isolates its cache scope and invokes the solver.
+        chk.bi[1].env = chk.bi[0].env + 1;
         assert_eq!(chk.deref_step(1, s_adt), None);
         assert!(chk.stats.solver_calls > c1);
 

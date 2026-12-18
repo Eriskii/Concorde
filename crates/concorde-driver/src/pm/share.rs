@@ -108,6 +108,33 @@ fn host_only_mask(host_root: usize, program: &[usize], libs: &[(Manifest, Vec<(S
     (0..host_root).map(|i| !prog_reach[i]).collect()
 }
 
+/// Slices the macro host's dependency graph directly from the already-parsed program `graph` (rooted at `pms`),
+/// avoiding redundant disk reads, `canonicalize` syscalls, and manifest re-parsing for every host crate.
+fn slice_host_graph(graph: &Graph, pms: &[usize]) -> Graph {
+    let n = graph.libs.len();
+    let mut remap: Vec<Option<usize>> = vec![None; n];
+    let mut out = Graph::default();
+    fn visit(graph: &Graph, i: usize, remap: &mut [Option<usize>], out: &mut Graph) -> usize {
+        if let Some(id) = remap[i] {
+            return id;
+        }
+        let id = out.libs.len();
+        remap[i] = Some(id);
+        out.libs.push(graph.libs[i].clone());
+        out.deps.push(Vec::new());
+        out.paths.push(graph.paths[i].clone());
+        let deps: Vec<(String, usize)> =
+            graph.deps[i].iter().map(|(name, d)| (name.clone(), visit(graph, *d, remap, out))).collect();
+        out.deps[id] = deps;
+        id
+    }
+    for (j, &i) in pms.iter().enumerate() {
+        let id = visit(graph, i, &mut remap, &mut out);
+        out.user.push((alias(j), id));
+    }
+    out
+}
+
 /// Builds the program `cfg` names and the macro host of its proc-macro crates `pms` (`used`) in one world; `None` when
 /// the world cannot be shared (the caller builds the two worlds). Returns the user crate's source files.
 pub fn build(
@@ -126,7 +153,7 @@ pub fn build(
     let (scratch, root, mut host_cfg) = host_sources(cfg, graph, pms, None)?;
     let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let host_graph = crate::libs::graph(&root, &host_cfg)?;
+    let host_graph = slice_host_graph(graph, pms);
     // A host whose crates use proc macros needs a host of its own: the two worlds of `mod.rs` build it.
     if !used(&host_graph, true)?.is_empty() {
         return Ok(None);
@@ -608,5 +635,32 @@ mod tests {
         ];
         // Even if `program` only directly lists `[5]`, transitive dep closure catches `1` and `0`.
         assert_eq!(host_only_mask(4, &[5], &libs), vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn slice_host_graph_extracts_pm_subgraph_in_preorder() {
+        let m = |name: &str, ty: &str| Manifest { name: name.into(), crate_type: ty.into(), ..Default::default() };
+        let graph = Graph {
+            libs: vec![
+                m("prog_only", "lib"),
+                m("serde_derive", "proc-macro"),
+                m("syn", "lib"),
+                m("unicode_ident", "lib"),
+            ],
+            deps: vec![
+                vec![],
+                vec![("syn".into(), 2)],
+                vec![("unicode_ident".into(), 3)],
+                vec![],
+            ],
+            user: vec![("prog_only".into(), 0), ("serde_derive".into(), 1)],
+            paths: vec!["/a".into(), "/b".into(), "/c".into(), "/d".into()],
+        };
+        let hg = slice_host_graph(&graph, &[1]);
+        let names: Vec<&str> = hg.libs.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["serde_derive", "syn", "unicode_ident"]);
+        assert_eq!(hg.user, vec![(alias(0), 0)]);
+        assert_eq!(hg.deps, vec![vec![("syn".into(), 1)], vec![("unicode_ident".into(), 2)], vec![]]);
+        assert_eq!(hg.paths, vec![PathBuf::from("/b"), PathBuf::from("/c"), PathBuf::from("/d")]);
     }
 }

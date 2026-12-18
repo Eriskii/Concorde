@@ -63,6 +63,8 @@ pub struct Lang {
     pub crate_flags: Vec<u8>,
     /// ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), computed once per run.
     pub coerce_adts: std::sync::OnceLock<Option<Vec<u32>>>,
+    /// ADT defs with a `Deref` impl (`fire_basic.rs`, `deref_step`), `None` if `Deref` has any blanket impl.
+    pub deref_adts: std::sync::OnceLock<Option<Vec<u32>>>,
 }
 
 /// Per-crate feature bitflags precomputed on [`Lang::crate_flags`].
@@ -202,6 +204,7 @@ impl Lang {
             cstr: l("core::ffi::c_str::CStr"),
             crate_flags,
             coerce_adts: std::sync::OnceLock::new(),
+            deref_adts: std::sync::OnceLock::new(),
         }
     }
 }
@@ -328,6 +331,8 @@ pub struct BodyInfo<'w> {
     pub arbitrary_self_types: bool,
     /// True if any node in the body is a closure or `async`/`gen` block (`coroutine::is_closure_like`).
     pub has_closure_like: bool,
+    /// True if the body's `ParamEnv` (or its transitive supertraits / trait aliases) may contain a `Deref` bound.
+    pub has_deref_pred: bool,
 }
 
 /// Reusable scratch buffers for `Chk::probe`, pooled across method calls and waves via [`ChkTmp`].
@@ -402,8 +407,9 @@ pub struct ChkScratch {
     pub(crate) deref_cache: FxMap<(u32, u32), u32>,
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
     pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
-    /// Per-worker self-validating cache mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)`.
+    /// Per-worker self-validating caches mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)` / `INFER(v, CLASS_INT)`.
     pub(crate) infer_ty0: Vec<u32>,
+    pub(crate) infer_ty1: Vec<u32>,
     pub(crate) errs: Vec<crate::errors::RawErr>,
     pub(crate) tmp: ChkTmp,
 }
@@ -517,8 +523,11 @@ pub struct Chk<'w> {
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
     /// Per-body cache of read-only `probe::trait_applies` evaluations (`(body, trait_def, concrete_self) -> 0/1/2`).
     pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
-    /// Per-worker self-validating cache mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)`.
+    /// Per-worker self-validating caches mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)` / `INFER(v, CLASS_INT)`.
     pub(crate) infer_ty0: Vec<u32>,
+    pub(crate) infer_ty1: Vec<u32>,
+    /// True when every body in this chunk belongs to the same crate, allowing `ParamEnv`-keyed cross-body cache reuse.
+    pub(crate) single_krate: bool,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
     /// Reusable per-worker scratch buffers for setup & typed export.
@@ -528,7 +537,20 @@ pub struct Chk<'w> {
 impl<'w> Chk<'w> {
     #[inline]
     pub fn body_of(&self, g: u32) -> usize {
+        if self.bi.len() == 1 {
+            return 0;
+        }
         self.bi.partition_point(|b| b.base <= g) - 1
+    }
+    /// Cache scope key for concrete, opaque-free solver caches (`oblig_ok`, `proj_cache`, `deref_cache`,
+    /// `trait_eval_cache`): shares answers across bodies in the same single-crate chunk with identical `ParamEnv`.
+    #[inline]
+    pub(crate) fn cache_scope(&self, bi: usize) -> u32 {
+        if self.single_krate {
+            self.bi.get(bi).map_or(bi as u32, |b| b.env)
+        } else {
+            0x8000_0000 | (bi as u32)
+        }
     }
     #[inline]
     pub fn unify(&mut self, a: u32, b: u32) {
@@ -539,27 +561,29 @@ impl<'w> Chk<'w> {
     pub fn unify_now(&mut self, a: u32, b: u32) -> bool {
         self.inf.unify_in(&mut self.s.tcx, a, b)
     }
-    /// Interns `INFER(v, class)`, bypassing `Tcx`'s hash table for `CLASS_ANY` (`class == 0`) via the per-worker
-    /// self-validating `infer_ty0` table.
+    /// Interns `INFER(v, class)`, bypassing `Tcx`'s hash table for `CLASS_ANY` (`0`) and `CLASS_INT` (`1`) via
+    /// per-worker self-validating tables.
     #[inline]
     pub(crate) fn vty_cached(&mut self, v: u32, class: u8) -> u32 {
-        if class == 0
-            && let Some(&tid) = self.infer_ty0.get(v as usize)
-            && tid != 0
-            && (tid as usize) < self.s.tcx.n_ents()
-            && self.s.tcx.as_infer(tid) == Some((v, 0))
-        {
+        if class <= 1 {
+            let table = if class == 0 { &self.infer_ty0 } else { &self.infer_ty1 };
+            if let Some(&tid) = table.get(v as usize)
+                && tid != 0
+                && (tid as usize) < self.s.tcx.n_ents()
+                && self.s.tcx.as_infer(tid) == Some((v, class as u32))
+            {
+                return tid;
+            }
+            let tid = self.s.tcx.infer(v, class as u32);
+            let table = if class == 0 { &mut self.infer_ty0 } else { &mut self.infer_ty1 };
+            let vu = v as usize;
+            if table.len() <= vu {
+                table.resize(vu + 1, 0);
+            }
+            table[vu] = tid;
             return tid;
         }
-        let tid = self.s.tcx.infer(v, class as u32);
-        if class == 0 {
-            let vu = v as usize;
-            if self.infer_ty0.len() <= vu {
-                self.infer_ty0.resize(vu + 1, 0);
-            }
-            self.infer_ty0[vu] = tid;
-        }
-        tid
+        self.s.tcx.infer(v, class as u32)
     }
     #[inline]
     pub fn fresh(&mut self) -> u32 {

@@ -424,25 +424,45 @@ fn gather_starts(ranges: &[(u32, u32)]) -> (Vec<u32>, usize) {
     (starts, n)
 }
 
+/// Copies `ranges` into the three freshly-allocated destination columns (`kind`, `flags`, `aux`), one worker thread
+/// per column so each buffer's VM object faults linearly with zero multi-thread `vm_map` lock contention.
 fn gather_into(
     ex: &Expander,
     ranges: &[(u32, u32)],
-    starts: &[u32],
     kind: RawSlice<u8>,
     flags: RawSlice<u8>,
     aux: RawSlice<u32>,
 ) {
     let t = &ex.toks;
-    const BLOCK: usize = 32;
-    ex.pool.for_each_claimed(ranges.len().div_ceil(BLOCK), 2, |blk| {
-        for i in blk * BLOCK..((blk + 1) * BLOCK).min(ranges.len()) {
-            let (a, b) = (ranges[i].0 as usize, ranges[i].1 as usize);
-            let (d, e) = (starts[i] as usize, starts[i] as usize + (b - a));
-            // SAFETY: range `i` owns `d..e` of the destination columns, which hold `n` tokens.
-            unsafe {
-                kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]);
-                flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]);
-                aux.slice_mut(d, e).copy_from_slice(&t.aux[a..b]);
+    ex.pool.for_each_claimed(3, 1, |col| {
+        let mut d = 0usize;
+        match col {
+            0 => {
+                for &(a, b) in ranges {
+                    let (a, b) = (a as usize, b as usize);
+                    let e = d + (b - a);
+                    // SAFETY: column 0 is owned exclusively by this task; total length equals `aux.len()`.
+                    unsafe { aux.slice_mut(d, e).copy_from_slice(&t.aux[a..b]) };
+                    d = e;
+                }
+            }
+            1 => {
+                for &(a, b) in ranges {
+                    let (a, b) = (a as usize, b as usize);
+                    let e = d + (b - a);
+                    // SAFETY: column 1 is owned exclusively by this task; total length equals `kind.len()`.
+                    unsafe { kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]) };
+                    d = e;
+                }
+            }
+            _ => {
+                for &(a, b) in ranges {
+                    let (a, b) = (a as usize, b as usize);
+                    let e = d + (b - a);
+                    // SAFETY: column 2 is owned exclusively by this task; total length equals `flags.len()`.
+                    unsafe { flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]) };
+                    d = e;
+                }
             }
         }
     });
@@ -458,7 +478,6 @@ fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u3
     gather_into(
         ex,
         ranges,
-        &starts,
         RawSlice::new(kind_v.as_mut_ptr(), n),
         RawSlice::new(flags_v.as_mut_ptr(), n),
         RawSlice::new(aux_v.as_mut_ptr(), n),
@@ -484,7 +503,6 @@ fn gather(
     gather_into(
         ex,
         ranges,
-        &starts,
         RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
         RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),
         RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
@@ -674,7 +692,7 @@ fn assemble(
     let roots_out = RawSlice::new(first_roots.as_mut_ptr(), src.len());
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
-    const BLOCK: usize = 32;
+    const BLOCK: usize = 64;
     ex.pool.for_each_claimed(src.len().div_ceil(BLOCK), 2, |b| {
         for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
             let (w, p) = src[i];
@@ -698,11 +716,21 @@ fn assemble(
             unsafe {
                 out[0].slice_mut(d0, d1).copy_from_slice(&head[s0..s1]);
                 out[2].slice_mut(d0, d1).copy_from_slice(&size[s0..s1]);
-                for (dst_v, &src_v) in out[3].slice_mut(d0, d1).iter_mut().zip(&tok_lo[s0..s1]) {
-                    *dst_v = src_v.wrapping_add(dt);
-                }
-                for (dst_v, &src_v) in out[4].slice_mut(d0, d1).iter_mut().zip(&tok_hi[s0..s1]) {
-                    *dst_v = src_v.wrapping_add(dt);
+                if dt == 0 {
+                    out[3].slice_mut(d0, d1).copy_from_slice(&tok_lo[s0..s1]);
+                    out[4].slice_mut(d0, d1).copy_from_slice(&tok_hi[s0..s1]);
+                    out[5].slice_mut(d0, d1).copy_from_slice(&payload[s0..s1]);
+                } else {
+                    for (dst_v, &src_v) in out[3].slice_mut(d0, d1).iter_mut().zip(&tok_lo[s0..s1]) {
+                        *dst_v = src_v.wrapping_add(dt);
+                    }
+                    for (dst_v, &src_v) in out[4].slice_mut(d0, d1).iter_mut().zip(&tok_hi[s0..s1]) {
+                        *dst_v = src_v.wrapping_add(dt);
+                    }
+                    let dpl = out[5].slice_mut(d0, d1);
+                    for ((&h, &pl), dst_v) in head[s0..s1].iter().zip(&payload[s0..s1]).zip(dpl.iter_mut()) {
+                        *dst_v = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl };
+                    }
                 }
                 for (off, (&par, dst_v)) in parent[s0..s1].iter().zip(out[1].slice_mut(d0, d1).iter_mut()).enumerate() {
                     *dst_v = if par == NONE {
@@ -713,14 +741,6 @@ fn assemble(
                     } else {
                         par.wrapping_add(dn)
                     };
-                }
-                let dpl = out[5].slice_mut(d0, d1);
-                if dt == 0 {
-                    dpl.copy_from_slice(&payload[s0..s1]);
-                } else {
-                    for ((&h, &pl), dst_v) in head[s0..s1].iter().zip(&payload[s0..s1]).zip(dpl.iter_mut()) {
-                        *dst_v = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl };
-                    }
                 }
                 roots_out.set_unchecked(i, first_root);
             }

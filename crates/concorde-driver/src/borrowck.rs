@@ -41,6 +41,20 @@ pub(crate) fn mode() -> Mode {
     }
 }
 
+/// Whether borrow checking runs across all linked crates (including `std` and registry crates) instead of only `own`
+/// crates (user crate + non-registry local path crates). Enabled by `--keep-going` / `scoreboard` or
+/// `CONCORDE_BORROWCK_ALL=1`.
+pub(crate) fn check_all_bodies(keep_going: bool) -> bool {
+    check_all_bodies_with(
+        keep_going,
+        std::env::var_os("CONCORDE_BORROWCK_ALL").as_deref() == Some(std::ffi::OsStr::new("1")),
+    )
+}
+
+fn check_all_bodies_with(keep_going: bool, env_all: bool) -> bool {
+    keep_going || env_all
+}
+
 struct Done {
     errors: Vec<BodyErrors>,
     /// All typed bodies returned intact so their `Arc` strong count stays `>= 2` while `lower_all` drops `Session`
@@ -113,11 +127,10 @@ pub(crate) fn start(
     if mode == Mode::Off {
         return (None, ordered);
     }
-    let t0 = Instant::now();
-    let _s = trace::span("borrowck: start (zero-copy Tcx snapshot)");
-    let snap = tyq::Snapshot::from_tcx(tcx);
-    let snap_ms = crate::pipeline::ms(t0);
-    let which: Vec<bool> = if cfg.build_script {
+    let check_all = check_all_bodies(cfg.keep_going);
+    let which: Vec<bool> = if check_all {
+        verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect()
+    } else {
         ordered
             .iter()
             .zip(verdicts)
@@ -125,10 +138,15 @@ pub(crate) fn start(
                 matches!(v, Verdict::Clean) && facts.krate.get(tb.def as usize).is_some_and(|k| own.contains(k))
             })
             .collect()
-    } else {
-        verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect()
     };
-    let n_active = if cfg.build_script { which.iter().filter(|&&b| b).count() } else { ordered.len() };
+    let n_active = if check_all { ordered.len() } else { which.iter().filter(|&&b| b).count() };
+    if !check_all && n_active == 0 {
+        return (None, ordered);
+    }
+    let t0 = Instant::now();
+    let _s = trace::span("borrowck: start (zero-copy Tcx snapshot)");
+    let snap = tyq::Snapshot::from_tcx(tcx);
+    let snap_ms = crate::pipeline::ms(t0);
     let ast = &dump.c.parsed.ast;
     // SAFETY: `Running` joins the thread (in `finish` or `Drop`) before the caller moves or frees `facts`, `sw`, or
     // `dump`'s arena (`back.rs` declares `bck` after `world`, `dump`, and `p`, and calls `finish` before `drop(dump)`).
@@ -145,8 +163,10 @@ pub(crate) fn start(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
-            if cfg.build_script && n_active <= 64 {
+            if !check_all && n_active <= 64 {
                 1
+            } else if !check_all && n_active <= 256 {
+                2.min(sched.threads.max(1))
             } else if cfg.check_only {
                 sched.threads.clamp(1, 8)
             } else {
@@ -412,4 +432,17 @@ pub(crate) fn finish(
     }
     let s = if own_errors.len() == 1 { "" } else { "s" };
     Err(format!("could not compile: {} borrow check error{s}", own_errors.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_all_bodies_with;
+
+    #[test]
+    fn borrowck_defaults_to_own_crates_unless_keep_going_or_env_all() {
+        assert!(!check_all_bodies_with(false, false));
+        assert!(check_all_bodies_with(true, false));
+        assert!(check_all_bodies_with(false, true));
+        assert!(check_all_bodies_with(true, true));
+    }
 }

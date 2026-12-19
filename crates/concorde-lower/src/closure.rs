@@ -173,7 +173,7 @@ impl Fx<'_, '_, '_> {
 
     /// A non-capturing closure as a fn pointer: calls its body with a pointer to an empty environment.
     pub fn lower_reify_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        let (owner, node) = *cx.sess.closures.get(&key.def).ok_or("unknown closure")?;
+        let (owner, node) = cx.sess.closure(key.def).ok_or("unknown closure")?;
         let tb = cx.body_of(owner)?;
         let cl = tb.closures.iter().find(|c| c.node == node).cloned().ok_or("closure info")?;
         if !cl.caps.is_empty() {
@@ -308,7 +308,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn lower_closure(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        let (owner, node) = *cx.sess.closures.get(&key.def).ok_or("unknown closure")?;
+        let (owner, node) = cx.sess.closure(key.def).ok_or("unknown closure")?;
         let tb = cx.body_of(owner)?;
         let cl = tb.closures.iter().find(|c| c.node == node).cloned().ok_or("closure info")?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());

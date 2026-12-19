@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock, mpsc};
 
 pub(crate) use crate::buffer::RawBuffer;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
@@ -161,7 +162,34 @@ impl MetalContext {
     }
 }
 
-/// Scratch buffers taken out of a context's pool (`MetalContext::take_scratch`): dropping it releases them.
+/// Persistent low-priority background reaper for dropped multi-MiB `IdleScratch` Metal buffers, so callers like
+/// `drop(ctx.take_scratch())` never block the critical path on 240+ MiB of `MTLBuffer` `vm_deallocate` syscalls
+/// while still freeing those pages before `_exit(0)` (cutting XNU `vm_map_destroy` teardown latency too).
+fn drop_scratch_async(bufs: Vec<RawBuffer>) {
+    struct SendBufs(Vec<RawBuffer>);
+    // SAFETY: `RawBuffer`s removed from `ScratchPool::free` are exclusively owned and Metal releases are thread-safe.
+    unsafe impl Send for SendBufs {}
+
+    static REAPER: OnceLock<Mutex<mpsc::Sender<SendBufs>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SendBufs>();
+        let _ = std::thread::Builder::new().name("concorde-gpu-reaper".into()).spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            for batch in rx {
+                let _span = concorde_cpu::trace::span("gpu: release idle scratch");
+                drop(batch.0);
+            }
+        });
+        Mutex::new(tx)
+    });
+    let sent = tx.lock().ok().is_some_and(|s| s.send(SendBufs(bufs)).is_ok());
+    if !sent {
+        // Fallback if reaper thread unavailable: dropped here when `SendBufs` failed.
+    }
+}
+
+/// Scratch buffers taken out of a context's pool (`MetalContext::take_scratch`): dropping it releases them
+/// asynchronously on a `Qos::Utility` background thread when `>= 4 MiB`.
 pub struct IdleScratch(Vec<RawBuffer>);
 
 // SAFETY: the buffers left the pool and no batch holds them (only idle ones are taken), so nothing else references
@@ -172,6 +200,15 @@ impl IdleScratch {
     /// The buffers' bytes.
     pub fn bytes(&self) -> usize {
         self.0.iter().map(|b| b.length()).sum()
+    }
+}
+
+impl Drop for IdleScratch {
+    fn drop(&mut self) {
+        if self.bytes() >= (4 << 20) {
+            let bufs = std::mem::take(&mut self.0);
+            drop_scratch_async(bufs);
+        }
     }
 }
 

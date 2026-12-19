@@ -14,6 +14,7 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use crate::pool::Pool;
 
@@ -33,8 +34,9 @@ pub fn round_up_page(n: usize) -> usize {
     n.div_ceil(page_size()) * page_size()
 }
 
-/// Mapping pieces are this big; ranges below four pieces stay one mapping.
-const PIECE: usize = 1 << 20;
+/// Mapping pieces are this big (2 MiB halves `mmap(MAP_FIXED)` syscalls and XNU `vm_map_entry` teardown vs 1 MiB
+/// while keeping 8–32 independent VM objects for parallel first-touch faults); ranges below four pieces stay one.
+const PIECE: usize = 2 << 20;
 
 /// The `fd` argument of an anonymous `mmap` carries its VM tag (`VM_MAKE_TAG`, user tag 240).
 const TAG_FD: i32 = 240 << 24;
@@ -263,11 +265,37 @@ impl<T: Copy> PageBuf<T> {
     }
 }
 
+/// Persistent `Qos::Utility` background unmapper for dropped multi-MiB `PageBuf`s so callers never block the critical
+/// path on XNU `vm_map_remove` while still reaping dirty pages before `_exit(0)`.
+fn unmap_async(addr: usize, len: usize) {
+    static UNMAPPER: OnceLock<Mutex<mpsc::Sender<(usize, usize)>>> = OnceLock::new();
+    let tx = UNMAPPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(usize, usize)>();
+        let _ = std::thread::Builder::new().name("concorde-page-reaper".into()).spawn(move || {
+            crate::qos::Qos::Utility.set_current();
+            for (a, l) in rx {
+                // SAFETY: exclusive mapping ownership transferred from `PageBuf::drop`.
+                unsafe { libc::munmap(a as *mut libc::c_void, l) };
+            }
+        });
+        Mutex::new(tx)
+    });
+    if tx.lock().ok().is_none_or(|s| s.send((addr, len)).is_err()) {
+        // SAFETY: channel unavailable; unmap synchronously.
+        unsafe { libc::munmap(addr as *mut libc::c_void, len) };
+    }
+}
+
 impl<T: Copy> Drop for PageBuf<T> {
     fn drop(&mut self) {
+        let addr = self.ptr.as_ptr() as usize;
         // While recycling is on, the mapping goes back to the cache, zeroed (`crate::recycle`).
-        if !crate::recycle::give(self.ptr.as_ptr() as usize, self.map_len) {
-            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.map_len) };
+        if !crate::recycle::give(addr, self.map_len) {
+            if self.map_len >= (1 << 20) {
+                unmap_async(addr, self.map_len);
+            } else {
+                unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.map_len) };
+            }
         }
     }
 }

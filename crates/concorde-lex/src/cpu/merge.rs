@@ -105,8 +105,18 @@ fn bucket_shift(n_src: u32) -> u32 {
 /// Step 1: buckets this worker's dynamic symbols by partition and sizes its id map.
 pub fn scatter(w: &mut Worker, parts: usize) {
     let dynamic = &w.tab.keys[FIRST_DYNAMIC as usize..];
-    w.out.clear();
-    w.out.resize_with(parts, || Vec::with_capacity(dynamic.len() / parts * 5 / 4 + 8));
+    let cap = dynamic.len() / parts * 5 / 4 + 8;
+    if w.out.len() == parts {
+        for v in &mut w.out {
+            v.clear();
+            if v.capacity() < cap {
+                v.reserve(cap);
+            }
+        }
+    } else {
+        w.out.clear();
+        w.out.resize_with(parts, || Vec::with_capacity(cap));
+    }
     for (lid, k) in dynamic.iter().enumerate() {
         let Key { w0, w1, hash, lo, len } = *k;
         if lo == NONE {
@@ -165,8 +175,12 @@ pub fn merge_part(cx: &MergeEnv, id: usize, cut: u32) {
     // SAFETY: after the barrier every worker's `out` is final; only this worker touches its own `part`.
     let part = &mut unsafe { cx.workers[id].get() }.part;
     let total: usize = cx.workers.iter().map(|w| unsafe { w.get() }.out[id].len()).sum();
-    let n = (total * 2).next_power_of_two().max(256);
-    part.slots = vec![0; n];
+    let n = total.next_power_of_two().max(256);
+    if part.slots.len() == n {
+        part.slots.fill(0);
+    } else {
+        part.slots = vec![0; n];
+    }
     part.reps.clear();
     part.reps.reserve(total / 2);
     part.links.clear();
@@ -189,11 +203,17 @@ pub fn merge_part(cx: &MergeEnv, id: usize, cut: u32) {
     }
 }
 
-/// Leader, once: allocates the global order (room for every symbol any worker has).
+/// Leader, once: allocates the global order (room for every symbol any worker has) without serial zero-fill
+/// (`place_ranked` writes every entry in `0..distinct` before `assign` reads it).
 pub fn alloc_ranked(cx: &MergeEnv) {
     let total: usize = cx.workers.iter().map(|w| unsafe { w.get() }.tab.keys.len().saturating_sub(60)).sum();
-    // SAFETY: the other workers are inside `merge_part`, which does not touch `ranked`.
-    *unsafe { cx.ranked.get() } = vec![RankEnt::default(); total];
+    // SAFETY: the other workers are inside `merge_part`, which does not touch `ranked`; `RankEnt` is plain POD
+    // (`[u32; 4]`) and `place_ranked` writes every slot in `0..distinct` before `assign` reads it.
+    let ranked = unsafe { cx.ranked.get() };
+    if ranked.capacity() < total {
+        *ranked = Vec::with_capacity(total);
+    }
+    unsafe { ranked.set_len(total) };
 }
 
 /// Step 3: computes the start of every bucket in the global order and copies this worker's distinct symbols to
@@ -201,15 +221,23 @@ pub fn alloc_ranked(cx: &MergeEnv) {
 pub fn place_ranked(cx: &MergeEnv, id: usize, cut: u32) {
     let me = unsafe { cx.workers[id].get() };
     let shift = bucket_shift(cx.n_src);
-    let parts: Vec<&Vec<u32>> = cx.workers.iter().map(|w| &unsafe { w.get() }.part.hist).collect();
+    let parts: Vec<&[u32]> = cx.workers.iter().map(|w| unsafe { w.get() }.part.hist.as_slice()).collect();
     me.part.bucket_start.clear();
-    let mut next = vec![0u32; BUCKETS];
+    me.part.bucket_start.reserve(BUCKETS + 1);
+    let mut next = [0u32; BUCKETS];
     let mut acc = 0u32;
     for b in 0..BUCKETS {
         me.part.bucket_start.push(acc);
-        // Where this worker's symbols of bucket `b` start: after those of the lower-numbered partitions.
-        next[b] = acc + parts[..id].iter().map(|h| h[b]).sum::<u32>();
-        acc += parts.iter().map(|h| h[b]).sum::<u32>();
+        let mut before = 0u32;
+        for h in &parts[..id] {
+            before += h[b];
+        }
+        next[b] = acc + before;
+        let mut sum = before;
+        for h in &parts[id..] {
+            sum += h[b];
+        }
+        acc += sum;
     }
     me.part.bucket_start.push(acc);
     // SAFETY: positions are disjoint across workers by construction of `next`.
@@ -329,15 +357,50 @@ pub unsafe fn remap(cx: &MergeEnv, aux: *mut u32, id: usize) {
         return;
     }
     let n = map.len() as u32;
+    let base = LOCAL_TAG + first;
     for &(excl, keep) in &w.placed {
-        for i in excl as usize..(excl + keep) as usize {
-            // SAFETY: this worker wrote and owns tokens `excl..excl + keep`; `k < n` bounds the map index.
+        let mut i = excl as usize;
+        let end = i + keep as usize;
+        // Skip 4-token runs without `LOCAL_TAG` (~75% of tokens are punct/delim/keywords/literals) with zero writes
+        // and zero `map` cache loads.
+        while i + 4 <= end {
+            // SAFETY: this worker wrote and owns tokens `excl..excl + keep`.
+            unsafe {
+                let a0 = *aux.add(i);
+                let a1 = *aux.add(i + 1);
+                let a2 = *aux.add(i + 2);
+                let a3 = *aux.add(i + 3);
+                if (a0 | a1 | a2 | a3) & LOCAL_TAG != 0 {
+                    let k0 = a0.wrapping_sub(base);
+                    if k0 < n {
+                        *aux.add(i) = *map.get_unchecked(k0 as usize);
+                    }
+                    let k1 = a1.wrapping_sub(base);
+                    if k1 < n {
+                        *aux.add(i + 1) = *map.get_unchecked(k1 as usize);
+                    }
+                    let k2 = a2.wrapping_sub(base);
+                    if k2 < n {
+                        *aux.add(i + 2) = *map.get_unchecked(k2 as usize);
+                    }
+                    let k3 = a3.wrapping_sub(base);
+                    if k3 < n {
+                        *aux.add(i + 3) = *map.get_unchecked(k3 as usize);
+                    }
+                }
+            }
+            i += 4;
+        }
+        while i < end {
+            // SAFETY: as above.
             unsafe {
                 let a = *aux.add(i);
-                let k = a.wrapping_sub(LOCAL_TAG + first);
-                let v = *map.get_unchecked((k as usize).min(map.len() - 1));
-                *aux.add(i) = if k < n { v } else { a };
+                let k = a.wrapping_sub(base);
+                if k < n {
+                    *aux.add(i) = *map.get_unchecked(k as usize);
+                }
             }
+            i += 1;
         }
     }
 }

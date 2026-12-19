@@ -191,10 +191,14 @@ impl Pool {
         self.queued.fetch_add(k, Ordering::AcqRel);
     }
 
-    fn wake(&self) {
-        if self.waiting.load(Ordering::Acquire) > 0 {
+    fn wake_n(&self, k: usize) {
+        if k > 0 && self.waiting.load(Ordering::Acquire) > 0 {
             let _g = self.gate.lock().unwrap();
-            self.cv.notify_all();
+            if k == 1 {
+                self.cv.notify_one();
+            } else {
+                self.cv.notify_all();
+            }
         }
     }
 
@@ -243,7 +247,9 @@ impl Pool {
         }
     }
 
-    /// Another shard's oldest claim (the shards after `me` first).
+    /// Another shard's oldest claim (the shards after `me` first). Under reachability-driven lowering (`n_roots == 0`),
+    /// steals up to `min(len / 2, 4)` extra items onto `me`'s own deque so parallel work fans out in a binary tree
+    /// (`1 -> 2 -> 4 -> 8 -> 16`) instead of all idle shards contending on one shard's mutex.
     fn steal(&self, me: usize) -> Option<Item> {
         if self.queued.load(Ordering::Acquire) == 0 {
             return None;
@@ -251,10 +257,36 @@ impl Pool {
         let n = self.insts.len();
         for k in 1..n {
             let j = (me + k) % n;
-            if let Some((g, f)) = self.insts[j].lock().unwrap().pop_front() {
-                self.took();
-                return Some(Item::Inst(g, f));
+            let (first, mut extra, n_extra) = {
+                let mut dj = self.insts[j].lock().unwrap();
+                let Some(first) = dj.pop_front() else {
+                    continue;
+                };
+                let mut extra: [Option<(u32, Arc<[u32]>)>; 4] = [None, None, None, None];
+                let mut n_extra = 0usize;
+                if self.n_roots == 0 && dj.len() >= 3 {
+                    let take = (dj.len() / 2).min(4);
+                    for slot in extra.iter_mut().take(take) {
+                        *slot = dj.pop_front();
+                        if slot.is_some() {
+                            n_extra += 1;
+                        }
+                    }
+                }
+                (first, extra, n_extra)
+            };
+            self.took();
+            if n_extra > 0 {
+                let mut dm = self.insts[me].lock().unwrap();
+                for slot in extra.iter_mut().take(n_extra) {
+                    if let Some(it) = slot.take() {
+                        dm.push_back(it);
+                    }
+                }
+                drop(dm);
+                self.wake_n(n_extra);
             }
+            return Some(Item::Inst(first.0, first.1));
         }
         None
     }
@@ -307,6 +339,9 @@ impl<'a> Shard<'a> {
             fault.ops.fetch_add(self.m.n_ops - ops, Ordering::AcqRel);
             fault.blocks.fetch_add(self.m.n_blocks - bls, Ordering::AcqRel);
             (ops, bls) = (self.m.n_ops, self.m.n_blocks);
+            if self.dr.qi < self.cx.queue.len() {
+                continue;
+            }
             // (`CONCORDE_CHAOS`: now and then another shard's work first, after a pause: timings rare under load.)
             concorde_cpu::chaos::pause();
             let first = if concorde_cpu::chaos::coin(4) { pool.steal(me) } else { None };
@@ -385,14 +420,25 @@ impl<'a> Shard<'a> {
             }
             if !new.is_empty() {
                 self.counts[0] += new.len();
-                pool.add(new.len());
-                let mut d = pool.insts[me].lock().unwrap();
-                for (g, key, form) in new {
-                    own.insert(g, key);
-                    d.push_back((g, form));
+                // Keep the last newly claimed callee warm on this shard's local queue (zero mutex lock, zero atomic
+                // `add`/`took`, zero `own` churn on single-callee chains!) and publish the remaining `k` items for
+                // other shards to steal.
+                if !local && !concorde_cpu::chaos::on()
+                    && let Some((_, keep_key, _)) = new.pop()
+                {
+                    self.cx.queue.push(keep_key);
                 }
-                drop(d);
-                pool.wake();
+                if !new.is_empty() {
+                    let k = new.len();
+                    pool.add(k);
+                    let mut d = pool.insts[me].lock().unwrap();
+                    for (g, key, form) in new {
+                        own.insert(g, key);
+                        d.push_back((g, form));
+                    }
+                    drop(d);
+                    pool.wake_n(k);
+                }
             }
             if !local {
                 return Ok(());

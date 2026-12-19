@@ -99,8 +99,12 @@ const SYM_SIZE: u64 = 24;
 const RELA_SIZE: u64 = 24;
 const DYN_SIZE: u64 = 16;
 
-/// Size of the built-in AArch64 `_start` CRT stub at the beginning of `.text` for dynamic Linux executables (16 words).
+/// Size of the built-in `_start` CRT stub at the beginning of `.text` for dynamic Linux executables.
 const CRT_STUB_BYTES: u64 = 64;
+/// Size of the built-in self-relocating `_start` trampoline for zero-`PT_INTERP` static-PIE (`ET_DYN`).
+const STATIC_PIE_STUB_BYTES: u64 = 80;
+/// Size of the built-in local `_Unwind_*` stub table appended to `.text` for `LinuxMusl` when needed.
+const MUSL_UNWIND_STUB_BYTES: u64 = 32;
 /// Variant-I AArch64 TCB size (`max(16, tls_align)` with 16-byte aligned TLS).
 const TLS_ALIGN: u32 = 16;
 const TLS_TCB_SIZE: u32 = 16;
@@ -603,6 +607,158 @@ fn emit_x86_64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_vaddr: u64) 
     Ok(b)
 }
 
+/// Emit the 80-byte (20-word) AArch64 self-relocating `_start` trampoline for zero-`PT_INTERP` static-PIE (`ET_DYN`).
+/// Computes `load_bias` via PC-relative `adrp x9, #0`, applies all `n_relative` `R_AARCH64_RELATIVE` entries in
+/// `.rela.dyn` (`*(load_bias + r_offset) = load_bias + r_addend`), and tail-jumps to `load_bias + real_entry`
+/// while preserving `sp` and `x0` untouched. Pure instructions (zero data literals in `.text`).
+fn emit_aarch64_static_pie_stub(
+    stub_vaddr: u64,
+    rela_vaddr: u64,
+    n_relative: u64,
+    real_entry: u64,
+) -> Result<[u32; 20], String> {
+    if n_relative > u32::MAX as u64 {
+        return Err(format!("ELF static-PIE n_relative exceeds u32: {n_relative}"));
+    }
+    let adrp_bias = patch_adrp(0x9000_0009, 0, stub_vaddr)?; // x9 = load_bias (runtime(0))
+    let adrp_rela = patch_adrp(0x9000_000A, rela_vaddr, stub_vaddr + 4)?;
+    let add_rela = 0x9100_014A | (((rela_vaddr & 0xFFF) as u32) << 10);
+    let movz_cnt = 0xD280_000B | (((n_relative & 0xFFFF) as u32) << 5);
+    let movk_cnt = 0xF2A0_000B | ((((n_relative >> 16) & 0xFFFF) as u32) << 5);
+    let adrp_ent = patch_adrp(0x9000_000A, real_entry, stub_vaddr + 56)?;
+    let add_ent = 0x9100_014A | (((real_entry & 0xFFF) as u32) << 10);
+    Ok([
+        adrp_bias,   // +0:  adrp x9, #0               (x9 = load_bias)
+        adrp_rela,   // +4:  adrp x10, rela_vaddr
+        add_rela,    // +8:  add  x10, x10, #:lo12:rela_vaddr
+        movz_cnt,    // +12: movz x11, #(n_rel & 0xFFFF)
+        movk_cnt,    // +16: movk x11, #(n_rel >> 16), lsl #16
+        0xB400_012B, // +20: cbz  x11, +36             (-> +56 done)
+        0xF940_014C, // +24: ldr  x12, [x10, #0]       (r_offset)
+        0xF940_094D, // +28: ldr  x13, [x10, #16]      (r_addend)
+        0x8B09_018C, // +32: add  x12, x12, x9         (load_bias + r_offset)
+        0x8B09_01AD, // +36: add  x13, x13, x9         (load_bias + r_addend)
+        0xF900_018D, // +40: str  x13, [x12]           (*(u64*)slot = target)
+        0x9100_614A, // +44: add  x10, x10, #24        (next Elf64_Rela)
+        0xD100_056B, // +48: sub  x11, x11, #1
+        0xB5FF_FF2B, // +52: cbnz x11, -28             (-> +24 loop)
+        adrp_ent,    // +56: adrp x10, real_entry
+        add_ent,     // +60: add  x10, x10, #:lo12:real_entry
+        0xD61F_0140, // +64: br   x10                  (tail-jump to real _start/main)
+        0xD503_201F, // +68: nop
+        0xD503_201F, // +72: nop
+        0xD503_201F, // +76: nop
+    ])
+}
+
+/// Emit the 80-byte x86_64 self-relocating `_start` trampoline for zero-`PT_INTERP` static-PIE (`ET_DYN`).
+/// Computes `load_bias` via RIP-relative `lea r9, [rip - (stub_vaddr + 7)]`, applies all `n_relative`
+/// `R_X86_64_RELATIVE` entries in `.rela.dyn`, and tail-jumps to `load_bias + real_entry` while preserving
+/// `rsp` and `rdx` untouched. Pure instructions (zero data literals in `.text`).
+fn emit_x86_64_static_pie_stub(
+    stub_vaddr: u64,
+    rela_vaddr: u64,
+    n_relative: u64,
+    real_entry: u64,
+) -> Result<[u8; 80], String> {
+    if n_relative > u32::MAX as u64 {
+        return Err(format!("ELF static-PIE n_relative exceeds u32: {n_relative}"));
+    }
+    let mut b = [0x90u8; 80];
+    let mut p = 0usize;
+    let push = |b: &mut [u8; 80], p: &mut usize, s: &[u8]| {
+        b[*p..*p + s.len()].copy_from_slice(s);
+        *p += s.len();
+    };
+    let check_rel32 = |target: u64, next_pc: u64, what: &str| -> Result<[u8; 4], String> {
+        let rel = (target as i64).wrapping_sub(next_pc as i64);
+        if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
+            return Err(format!("ELF x86_64 static-PIE {what} out of rel32 range: {rel}"));
+        }
+        Ok((rel as i32).to_le_bytes())
+    };
+    // +0 (7B): lea r9, [rip + rel32(0)] -> r9 = load_bias
+    push(&mut b, &mut p, &[0x4C, 0x8D, 0x0D]);
+    let rel_bias = check_rel32(0, stub_vaddr + p as u64 + 4, "load_bias")?;
+    push(&mut b, &mut p, &rel_bias);
+    // +7 (7B): lea r10, [rip + rel32(rela_vaddr)] -> r10 = &rela[0]
+    push(&mut b, &mut p, &[0x4C, 0x8D, 0x15]);
+    let rel_rela = check_rel32(rela_vaddr, stub_vaddr + p as u64 + 4, "rela")?;
+    push(&mut b, &mut p, &rel_rela);
+    // +14 (5B): mov ecx, n_relative as u32 (zero-extends to rcx)
+    push(&mut b, &mut p, &[0xB9]);
+    push(&mut b, &mut p, &(n_relative as u32).to_le_bytes());
+    // +19 (3B): test rcx, rcx
+    push(&mut b, &mut p, &[0x48, 0x85, 0xC9]);
+    // +22 (2B): jz done (patched once done offset is known)
+    let jz_off = p;
+    push(&mut b, &mut p, &[0x74, 0x00]);
+    // +24: loop
+    let loop_off = p;
+    push(&mut b, &mut p, &[0x49, 0x8B, 0x02]); // mov rax, [r10] (r_offset)
+    push(&mut b, &mut p, &[0x4D, 0x8B, 0x42, 0x10]); // mov r8, [r10 + 16] (r_addend)
+    push(&mut b, &mut p, &[0x4D, 0x01, 0xC8]); // add r8, r9 (load_bias + r_addend)
+    push(&mut b, &mut p, &[0x4D, 0x89, 0x04, 0x01]); // mov [r9 + rax], r8
+    push(&mut b, &mut p, &[0x49, 0x83, 0xC2, 0x18]); // add r10, 24
+    push(&mut b, &mut p, &[0x48, 0xFF, 0xC9]); // dec rcx
+    let jnz_rel = (loop_off as isize) - ((p + 2) as isize);
+    push(&mut b, &mut p, &[0x75, jnz_rel as u8]); // jnz loop
+    // done:
+    let done_off = p;
+    b[jz_off + 1] = (done_off - (jz_off + 2)) as u8;
+    // jmp rel32(real_entry)
+    push(&mut b, &mut p, &[0xE9]);
+    let rel_ent = check_rel32(real_entry, stub_vaddr + p as u64 + 4, "real_entry")?;
+    push(&mut b, &mut p, &rel_ent);
+    debug_assert_eq!(p, 52);
+    Ok(b)
+}
+
+/// Whether `name` should be satisfied by a local `.text` unwind stub on `LinuxMusl` (where Ubuntu's dynamic
+/// `musl` `libc.so` does not provide `_Unwind_*` and loading glibc's `libgcc_s.so.1` would crash musl).
+fn is_musl_unwind_stub(kind: ElfKind, name: &str) -> bool {
+    kind == ElfKind::LinuxMusl && name.starts_with("_Unwind_")
+}
+
+/// Byte offset inside the 32-byte local `_Unwind_*` stub block for `name`.
+/// - `+0`: returns `_URC_END_OF_STACK` (`5`)
+/// - `+8`: returns `0` / no-op
+/// - `+16`: traps (`brk #1` / `ud2`)
+fn musl_unwind_stub_off(name: &str) -> u64 {
+    match name {
+        "_Unwind_Backtrace"
+        | "_Unwind_RaiseException"
+        | "_Unwind_ForcedUnwind"
+        | "_Unwind_Resume_or_Rethrow" => 0,
+        "_Unwind_Resume" => 16,
+        _ => 8,
+    }
+}
+
+fn emit_aarch64_musl_unwind_stubs() -> [u32; 8] {
+    [
+        0x5280_00A0, // +0:  mov w0, #5 (_URC_END_OF_STACK)
+        0xD65F_03C0, // +4:  ret
+        0x5280_0000, // +8:  mov w0, #0
+        0xD65F_03C0, // +12: ret
+        0xD420_0020, // +16: brk #1 (_Unwind_Resume)
+        0xD503_201F, // +20: nop
+        0xD503_201F, // +24: nop
+        0xD503_201F, // +28: nop
+    ]
+}
+
+fn emit_x86_64_musl_unwind_stubs() -> [u8; 32] {
+    let mut b = [0x90u8; 32];
+    // +0: mov eax, 5; ret
+    b[0..6].copy_from_slice(&[0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3]);
+    // +8: xor eax, eax; ret
+    b[8..11].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+    // +16: ud2
+    b[16..18].copy_from_slice(&[0x0F, 0x0B]);
+    b
+}
+
 #[derive(Clone, Copy)]
 struct Phdr {
     p_type: u32,
@@ -971,7 +1127,7 @@ fn compile_inner(
     let mut dynstr = StrTab::new();
     // Map GOT slot index `i` -> dynsym index (`0` if unused/dead or statically resolved by `elf_link`).
     let mut got_dynsym: Vec<u32> = vec![0; m.imports.len()];
-    // GOT slots resolved statically to a linked `.a` or Concorde symbol: `(slot_idx, symbol_name)`.
+    // GOT slots resolved statically to a linked `.a`, Concorde export, `__dso_handle`, or musl `_Unwind_*` stub.
     let mut got_static: Vec<(usize, String)> = Vec::new();
     let mut got_slot_of: FxMap<String, usize> = FxMap::default();
     let mut imp_sym_names: Vec<u32> = Vec::new(); // dynstr offsets for undefined dynsym entries `1..`
@@ -979,8 +1135,12 @@ fn compile_inner(
     let mut got_slots: usize = m.imports.len();
     let mut needed_offs: Vec<u32> = Vec::new();
     let mut soname_off: u32 = 0;
+    let mut need_dso_handle = false;
+    let mut need_musl_unwind_stubs = false;
+    let mut musl_unwind_linked_syms: Vec<String> = Vec::new();
 
-    // Resolve `m.imports` against `linked` first so statically-satisfied imports vanish from `.dynsym`.
+    // Resolve `m.imports` against `linked`, local `__dso_handle`, and musl `_Unwind_*` stubs first
+    // so locally-satisfied imports never enter `.dynsym`.
     let mut name_to_dynsym: FxMap<String, u32> = FxMap::default();
     let mut lsm_existing_slot: Option<usize> = None;
     for (i, name) in m.imports.iter().enumerate() {
@@ -989,6 +1149,16 @@ fn compile_inner(
         }
         got_slot_of.entry(name.clone()).or_insert(i);
         if linked.defined.contains_key(name) {
+            got_static.push((i, name.clone()));
+            continue;
+        }
+        if name == "__dso_handle" {
+            need_dso_handle = true;
+            got_static.push((i, name.clone()));
+            continue;
+        }
+        if is_musl_unwind_stub(cfg.kind, name) {
+            need_musl_unwind_stubs = true;
             got_static.push((i, name.clone()));
             continue;
         }
@@ -1015,6 +1185,12 @@ fn compile_inner(
         got_slot_of.insert(name.clone(), slot);
         if linked.defined.contains_key(name) || live_exports.iter().any(|&(n, _)| n == name.as_str()) {
             got_static.push((slot, name.clone()));
+        } else if name == "__dso_handle" {
+            need_dso_handle = true;
+            got_static.push((slot, name.clone()));
+        } else if is_musl_unwind_stub(cfg.kind, name) {
+            need_musl_unwind_stubs = true;
+            got_static.push((slot, name.clone()));
         } else if is_dyn {
             let sym_idx = *name_to_dynsym.entry(name.clone()).or_insert_with(|| {
                 let off = dynstr.add(name);
@@ -1026,6 +1202,15 @@ fn compile_inner(
     }
     // Any remaining undefined symbols pulled in by linked `.o` members that did not already get a GOT slot.
     for name in &linked.dyn_imports {
+        if name == "__dso_handle" {
+            need_dso_handle = true;
+            continue;
+        }
+        if is_musl_unwind_stub(cfg.kind, name) {
+            need_musl_unwind_stubs = true;
+            musl_unwind_linked_syms.push(name.clone());
+            continue;
+        }
         if is_dyn && !name_to_dynsym.contains_key(name) {
             let off = dynstr.add(name);
             imp_sym_names.push(off);
@@ -1038,7 +1223,7 @@ fn compile_inner(
     let effective_static_pie = is_dyn && !is_shared && cfg.static_pie && imp_sym_names.is_empty();
     let has_interp = is_dyn && !is_shared && !effective_static_pie;
     let has_crt_stub = has_interp;
-    let has_got = is_dyn || has_linked;
+    let has_got = is_dyn || has_linked || !got_static.is_empty();
 
     if is_dyn {
         if is_shared {
@@ -1048,7 +1233,9 @@ fn compile_inner(
                 .unwrap_or("libconcorde.so");
             soname_off = dynstr.add(soname);
             if !imp_sym_names.is_empty() {
-                needed_offs.push(dynstr.add("libc.so.6"));
+                for &lib in ElfKind::LinuxGnu.default_needed() {
+                    needed_offs.push(dynstr.add(lib));
+                }
             }
         } else if !effective_static_pie {
             for &lib in cfg.kind.default_needed() {
@@ -1106,8 +1293,15 @@ fn compile_inner(
     let dynstr_size = if is_dyn { dynstr.bytes.len() } else { 0 };
 
     let n_glob_dat = if is_dyn { got_dynsym.iter().filter(|&&s| s != 0).count() } else { 0 };
-    let n_relative =
-        if is_dyn { data_relocs.len() + tdata_relocs.len() + linked.n_data_relatives + got_static.len() } else { 0 };
+    let n_relative = if is_dyn {
+        data_relocs.len()
+            + tdata_relocs.len()
+            + linked.n_data_relatives
+            + usize::from(need_dso_handle)
+            + got_static.len()
+    } else {
+        0
+    };
     let n_relas = n_relative + n_glob_dat;
     let rela_size = n_relas * RELA_SIZE as usize;
 
@@ -1180,23 +1374,33 @@ fn compile_inner(
     cur = gcc_except_off + gcc_except_size;
     let seg0_filesz = cur;
 
-    // --- Segment 1 (PF_R | PF_X): .text ([_start stub] + compiled code [+ ext_text]) ---
+    // --- Segment 1 (PF_R | PF_X): .text ([_start / static-PIE stub] + compiled code [+ musl unwind stubs] [+ ext_text]) ---
     let text_off = align_up(seg0_filesz, seg_align);
-    let stub_bytes = if has_crt_stub { CRT_STUB_BYTES } else { 0 };
+    let stub_bytes = if has_crt_stub {
+        CRT_STUB_BYTES
+    } else if effective_static_pie {
+        STATIC_PIE_STUB_BYTES
+    } else {
+        0
+    };
     let code_off = text_off + stub_bytes;
     let code_bytes = match (&arm_plan, &x86_plan) {
         (Some(p), _) => 4 * p.total_words as u64,
         (_, Some(p)) => p.total_bytes as u64,
         _ => 0,
     };
-    let ext_text_off = align_up(code_off + code_bytes, 16);
-    let text_size = if linked.text.is_empty() {
-        stub_bytes + code_bytes
-    } else {
+    let unwind_stubs_off = align_up(code_off + code_bytes, 16);
+    let unwind_stubs_size = if need_musl_unwind_stubs { MUSL_UNWIND_STUB_BYTES } else { 0 };
+    let ext_text_off = align_up(unwind_stubs_off + unwind_stubs_size, 16);
+    let text_size = if !linked.text.is_empty() {
         (ext_text_off - text_off) + linked.text.len() as u64
+    } else if need_musl_unwind_stubs {
+        (unwind_stubs_off - text_off) + unwind_stubs_size
+    } else {
+        stub_bytes + code_bytes
     };
 
-    // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data (+ ext_data) [+ .bss] ---
+    // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data (+ ext_data [+ __dso_handle]) [+ .bss] ---
     let rw_off = align_up(text_off + text_size, seg_align);
     let mut rw_cur = rw_off;
 
@@ -1214,11 +1418,13 @@ fn compile_inner(
     }
     let data_off = align_up(rw_cur, 16);
     let ext_data_off = align_up(data_off + m.data.len() as u64, 16);
-    let data_size = if linked.data.is_empty() {
+    let data_base_size = if linked.data.is_empty() {
         m.data.len() as u64
     } else {
         (ext_data_off - data_off) + linked.data.len() as u64
     };
+    let dso_handle_off = align_up(data_base_size, 8);
+    let data_size = if need_dso_handle { dso_handle_off + 8 } else { data_base_size };
     rw_cur = data_off + data_size;
     let rw_filesz = (rw_cur - rw_off).max(1);
     let bss_off = align_up(rw_cur, 16);
@@ -1227,12 +1433,14 @@ fn compile_inner(
     // Virtual addresses (for PIE/SO, base_vaddr == 0 so vaddr == file_off!).
     let text_vaddr = base_vaddr + text_off;
     let code_vaddr = base_vaddr + code_off;
+    let unwind_stubs_vaddr = base_vaddr + unwind_stubs_off;
     let ext_text_vaddr = base_vaddr + ext_text_off;
     let rodata_vaddr = base_vaddr + rodata_off;
     let ext_rodata_vaddr = base_vaddr + ext_rodata_off;
     let got_vaddr = base_vaddr + got_off;
     let data_vaddr = base_vaddr + data_off;
     let ext_data_vaddr = base_vaddr + ext_data_off;
+    let dso_handle_vaddr = data_vaddr + dso_handle_off;
     let bss_vaddr = base_vaddr + bss_off;
     let tdata_vaddr = base_vaddr + tdata_off;
     let dynamic_vaddr = base_vaddr + dynamic_off;
@@ -1272,6 +1480,11 @@ fn compile_inner(
         if has_crt_stub {
             let off = strtab.add("_start");
             global_syms.push((off, text_vaddr, CRT_STUB_BYTES));
+        } else if effective_static_pie {
+            let sym_name =
+                if linked.defined.contains_key("_start") { "_concorde_static_pie_start" } else { "_start" };
+            let off = strtab.add(sym_name);
+            global_syms.push((off, text_vaddr, STATIC_PIE_STUB_BYTES));
         }
         for &(name, kind) in &live_exports {
             let off = strtab.add(name);
@@ -1679,18 +1892,55 @@ fn compile_inner(
         unreachable!();
     }
 
-    // Emit `_start` stub at `text_off` for dynamic Linux executables (omitted for `.so` & static-PIE).
+    // Emit `_start` stub (dynamic PIE) or self-relocating `_start` trampoline (static-PIE) at `text_off`,
+    // plus local `_Unwind_*` stubs at `unwind_stubs_off` when needed on `LinuxMusl`.
     let main_vaddr = code_vaddr + entry_byte_off;
+    let static_pie_real_entry = if effective_static_pie {
+        linked
+            .symbol_vaddr("_start", ext_text_vaddr, ext_rodata_vaddr, ext_data_vaddr, bss_vaddr)
+            .unwrap_or(main_vaddr)
+    } else {
+        0
+    };
     if has_crt_stub {
         let lsm_got_vaddr = got_vaddr + 8 * lsm_got_slot as u64;
         if is_x86 {
             let stub = emit_x86_64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
             let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
-            out_bytes[text_off as usize..text_off as usize + 64].copy_from_slice(&stub);
+            out_bytes[text_off as usize..text_off as usize + CRT_STUB_BYTES as usize].copy_from_slice(&stub);
         } else {
             let stub = emit_aarch64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
             let w0 = (text_off >> 2) as usize;
             out_words[w0..w0 + 16].copy_from_slice(&stub);
+        }
+    } else if effective_static_pie {
+        debug_assert_eq!(base_vaddr, 0);
+        let rela_vaddr = base_vaddr + rela_off;
+        if is_x86 {
+            let stub = emit_x86_64_static_pie_stub(text_vaddr, rela_vaddr, n_relative as u64, static_pie_real_entry)
+                .map_err(CompileError::Other)?;
+            let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
+            out_bytes[text_off as usize..text_off as usize + STATIC_PIE_STUB_BYTES as usize].copy_from_slice(&stub);
+        } else {
+            let stub = emit_aarch64_static_pie_stub(text_vaddr, rela_vaddr, n_relative as u64, static_pie_real_entry)
+                .map_err(CompileError::Other)?;
+            let w0 = (text_off >> 2) as usize;
+            out_words[w0..w0 + 20].copy_from_slice(&stub);
+        }
+    }
+    if need_musl_unwind_stubs {
+        let code_end = (code_off + code_bytes) as usize;
+        let stubs_at = unwind_stubs_off as usize;
+        if is_x86 {
+            let stubs = emit_x86_64_musl_unwind_stubs();
+            let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
+            out_bytes[code_end..stubs_at].fill(0x90);
+            out_bytes[stubs_at..stubs_at + MUSL_UNWIND_STUB_BYTES as usize].copy_from_slice(&stubs);
+        } else {
+            let stubs = emit_aarch64_musl_unwind_stubs();
+            out_words[(code_end >> 2)..(stubs_at >> 2)].fill(0xD503_201F);
+            let w0 = stubs_at >> 2;
+            out_words[w0..w0 + 8].copy_from_slice(&stubs);
         }
     }
     tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
@@ -1750,12 +2000,8 @@ fn compile_inner(
     out[20..24].copy_from_slice(&1u32.to_le_bytes());
     let e_entry = if is_shared {
         0
-    } else if has_crt_stub {
+    } else if has_crt_stub || effective_static_pie {
         text_vaddr
-    } else if effective_static_pie {
-        linked
-            .symbol_vaddr("_start", ext_text_vaddr, ext_rodata_vaddr, ext_data_vaddr, bss_vaddr)
-            .unwrap_or(main_vaddr)
     } else {
         main_vaddr
     };
@@ -1988,6 +2234,16 @@ fn compile_inner(
         if !is_shared && (m.entry_func as usize) < m.n_funcs {
             concorde_syms.entry("main".to_string()).or_insert(main_vaddr);
         }
+        if need_dso_handle {
+            concorde_syms.entry("__dso_handle".to_string()).or_insert(dso_handle_vaddr);
+        }
+        if need_musl_unwind_stubs {
+            for name in &musl_unwind_linked_syms {
+                concorde_syms
+                    .entry(name.clone())
+                    .or_insert(unwind_stubs_vaddr + musl_unwind_stub_off(name));
+            }
+        }
         let lay = LinkLayout {
             text_vaddr: ext_text_vaddr,
             rodata_vaddr: ext_rodata_vaddr,
@@ -2070,15 +2326,36 @@ fn compile_inner(
             r_at += RELA_SIZE as usize;
         }
     }
-    // Populate statically-resolved GOT slots (`elf_link` + Concorde symbols) and emit `R_*_RELATIVE` in `ET_DYN`.
+    if need_dso_handle {
+        let slot_file = data_off as usize + dso_handle_off as usize;
+        out[slot_file..slot_file + 8].copy_from_slice(&dso_handle_vaddr.to_le_bytes());
+        if is_dyn {
+            write_rela(
+                &mut out[r_at..r_at + RELA_SIZE as usize],
+                dso_handle_vaddr,
+                0,
+                cfg.arch.rel_relative(),
+                dso_handle_vaddr as i64,
+            );
+            r_at += RELA_SIZE as usize;
+        }
+    }
+    // Populate statically-resolved GOT slots (`elf_link`, Concorde exports, `__dso_handle`, musl `_Unwind_*`)
+    // and emit `R_*_RELATIVE` in `ET_DYN`.
     for (slot, name) in &got_static {
         let target = linked
             .symbol_vaddr(name, ext_text_vaddr, ext_rodata_vaddr, ext_data_vaddr, bss_vaddr)
             .or_else(|| {
-                live_exports.iter().find(|&&(n, _)| n == name.as_str()).map(|&(_, kind)| match kind {
-                    DynExport::Func(fid) => code_vaddr + func_byte(fid),
-                    DynExport::Data(off) => data_vaddr + off as u64,
-                })
+                if need_dso_handle && name == "__dso_handle" {
+                    Some(dso_handle_vaddr)
+                } else if need_musl_unwind_stubs && name.starts_with("_Unwind_") {
+                    Some(unwind_stubs_vaddr + musl_unwind_stub_off(name))
+                } else {
+                    live_exports.iter().find(|&&(n, _)| n == name.as_str()).map(|&(_, kind)| match kind {
+                        DynExport::Func(fid) => code_vaddr + func_byte(fid),
+                        DynExport::Data(off) => data_vaddr + off as u64,
+                    })
+                }
             })
             .ok_or_else(|| CompileError::Other(format!("elf_link: static GOT target `{name}` vanished")))?;
         let g_file = got_off as usize + 8 * *slot;
@@ -2260,4 +2537,76 @@ fn compile_inner(
     tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     drop(tls_guard);
     Ok((ret, tm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_adrp(word: u32, pc: u64) -> u64 {
+        assert_eq!(word & 0x9F00_0000, 0x9000_0000, "not ADRP: {word:#010x}");
+        let immlo = ((word >> 29) & 3) as i64;
+        let immhi = ((word >> 5) & 0x7_FFFF) as i64;
+        let raw = (immhi << 2) | immlo;
+        let sext = (raw << 43) >> 43;
+        ((pc & !0xFFF) as i64).wrapping_add(sext << 12) as u64
+    }
+
+    fn decode_add_imm12(word: u32) -> u64 {
+        assert_eq!(word & 0xFFC0_0000, 0x9100_0000, "not ADD imm12: {word:#010x}");
+        ((word >> 10) & 0xFFF) as u64
+    }
+
+    #[test]
+    fn static_pie_trampoline_decodes_cleanly_at_aslr_load_bias() {
+        let load_bias: u64 = 0x0000_5555_5555_0000;
+        let stub_vaddr: u64 = 0x1_0000;
+        let rela_vaddr: u64 = 0x0_0328;
+        let n_rel: u64 = 0x0002_1234;
+        let real_entry: u64 = 0x1_04C0;
+
+        // AArch64: verify ADRP/ADD/MOVZ/MOVK/BR targets under ASLR `load_bias`.
+        let a64 = emit_aarch64_static_pie_stub(stub_vaddr, rela_vaddr, n_rel, real_entry).unwrap();
+        let x9_bias = decode_adrp(a64[0], load_bias + stub_vaddr);
+        assert_eq!(x9_bias, load_bias);
+        let x10_rela = decode_adrp(a64[1], load_bias + stub_vaddr + 4) + decode_add_imm12(a64[2]);
+        assert_eq!(x10_rela, load_bias + rela_vaddr);
+        let x11_cnt = (((a64[3] >> 5) & 0xFFFF) as u64) | ((((a64[4] >> 5) & 0xFFFF) as u64) << 16);
+        assert_eq!(x11_cnt, n_rel);
+        let x10_ent = decode_adrp(a64[14], load_bias + stub_vaddr + 56) + decode_add_imm12(a64[15]);
+        assert_eq!(x10_ent, load_bias + real_entry);
+        assert_eq!(a64[16], 0xD61F_0140); // br x10
+
+        // x86_64: verify RIP-relative LEA/MOV/JZ/JNZ/JMP targets under ASLR `load_bias`.
+        let x86 = emit_x86_64_static_pie_stub(stub_vaddr, rela_vaddr, n_rel, real_entry).unwrap();
+        let rel_bias = i32::from_le_bytes(x86[3..7].try_into().unwrap()) as i64;
+        assert_eq!((load_bias + stub_vaddr + 7).wrapping_add_signed(rel_bias), load_bias);
+        let rel_rela = i32::from_le_bytes(x86[10..14].try_into().unwrap()) as i64;
+        assert_eq!((load_bias + stub_vaddr + 14).wrapping_add_signed(rel_rela), load_bias + rela_vaddr);
+        let imm_cnt = u32::from_le_bytes(x86[15..19].try_into().unwrap()) as u64;
+        assert_eq!(imm_cnt, n_rel);
+        assert_eq!(x86[22], 0x74); // jz done
+        let done_off = 24usize + x86[23] as usize;
+        assert_eq!(done_off, 47);
+        assert_eq!(x86[45], 0x75); // jnz loop
+        let loop_target = (47isize + (x86[46] as i8) as isize) as usize;
+        assert_eq!(loop_target, 24);
+        assert_eq!(x86[47], 0xE9); // jmp rel32
+        let rel_ent = i32::from_le_bytes(x86[48..52].try_into().unwrap()) as i64;
+        assert_eq!((load_bias + stub_vaddr + 52).wrapping_add_signed(rel_ent), load_bias + real_entry);
+    }
+
+    #[test]
+    fn musl_unwind_stub_dispatch_table() {
+        assert!(is_musl_unwind_stub(ElfKind::LinuxMusl, "_Unwind_Backtrace"));
+        assert!(!is_musl_unwind_stub(ElfKind::LinuxGnu, "_Unwind_Backtrace"));
+        assert!(!is_musl_unwind_stub(ElfKind::SharedLib, "_Unwind_Backtrace"));
+        assert_eq!(musl_unwind_stub_off("_Unwind_Backtrace"), 0);
+        assert_eq!(musl_unwind_stub_off("_Unwind_RaiseException"), 0);
+        assert_eq!(musl_unwind_stub_off("_Unwind_DeleteException"), 8);
+        assert_eq!(musl_unwind_stub_off("_Unwind_GetDataRelBase"), 8);
+        assert_eq!(musl_unwind_stub_off("_Unwind_Resume"), 16);
+        assert_eq!(emit_aarch64_musl_unwind_stubs()[0], 0x5280_00A0);
+        assert_eq!(emit_x86_64_musl_unwind_stubs()[0..6], [0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3]);
+    }
 }

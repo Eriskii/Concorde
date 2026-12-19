@@ -21,7 +21,11 @@ use std::time::Instant;
 /// program's front when `lowering` is true (skipping host-only crates the program does not link).
 pub(crate) struct Handoff {
     tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Result<Handed, String>>>>,
+    /// Whether Pass 1 keeps `(Prior, ModuleBuf)` for the target program to build on.
     pub lowering: bool,
+    /// Whether Pass 2 pre-lowers remaining shared roots beside the program's front (false when the program uses
+    /// reachability-only lowering, avoiding ~33k dead `std` roots + `Expander::reading_copy` + `AdtTable::clone`).
+    pub pass2: bool,
     /// Per entry in `host_cr.libs`: whether that crate is host-only (not transitively linked by `program`).
     pub host_only_libs: Vec<bool>,
     /// Whether the target program itself links `proc_macro`.
@@ -32,10 +36,11 @@ impl Handoff {
     pub(crate) fn new(
         tx: std::sync::mpsc::Sender<Result<Handed, String>>,
         lowering: bool,
+        pass2: bool,
         host_only_libs: Vec<bool>,
         program_uses_proc_macro: bool,
     ) -> Handoff {
-        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering, host_only_libs, program_uses_proc_macro }
+        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering, pass2, host_only_libs, program_uses_proc_macro }
     }
 
     /// Hands `h` over once (`false` if already sent).
@@ -186,7 +191,7 @@ impl PhaseSched {
 /// Background param-env elaboration (`concorde_check::gpu::env`) overlapped with table construction, body prep, and
 /// type checking.
 pub(crate) struct EnvPhase {
-    early: Arc<Early<(Vec<bool>, Vec<u32>)>>,
+    early: Arc<Early<crate::tables::Pick>>,
     later: Arc<EnvLater>,
     tables_done: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<f64>,
@@ -194,12 +199,12 @@ pub(crate) struct EnvPhase {
 
 impl EnvPhase {
     pub(crate) fn start(threads: usize) -> Self {
-        let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
+        let early: Arc<Early<crate::tables::Pick>> = Arc::new(Early::new());
         let later = Arc::new(EnvLater::new());
         let tables_done = Arc::new(AtomicBool::new(false));
         let (e, l, td) = (early.clone(), later.clone(), tables_done.clone());
         let handle = std::thread::spawn(move || {
-            let (sw, tcx, (_, defs)) = e.wait();
+            let (sw, tcx, (_, defs, _)) = e.wait();
             let t = Instant::now();
             let _s = trace::span("param envs");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -214,7 +219,7 @@ impl EnvPhase {
         Self { early, later, tables_done, handle }
     }
 
-    pub(crate) fn early(&self) -> &Early<(Vec<bool>, Vec<u32>)> {
+    pub(crate) fn early(&self) -> &Early<crate::tables::Pick> {
         &self.early
     }
 
@@ -244,7 +249,7 @@ pub(crate) struct CoCheckOut {
     pub tr: TypedRun,
     pub shared: Shared,
     pub new_tcx: concorde_ty::solve_cpu::Tcx,
-    pub adts: (concorde_layout::AdtTable, f64),
+    pub adts: (Option<concorde_layout::AdtTable>, f64),
     pub sig: Result<(), String>,
     pub sig_done: Option<crate::sig::SigTyped>,
     pub sig_left: Option<Vec<concorde_check::ast::Body>>,
@@ -275,6 +280,10 @@ pub(crate) fn co_check<'w>(
     later: &'w EnvLater,
     host_defs: &[u32],
     from_host_def: &(dyn Fn(u32) -> bool + Sync),
+    own: &[u32],
+    own_only_check: bool,
+    total_body_defs: usize,
+    host_reuse_buf: bool,
     split_copy: bool,
     check_only: bool,
     main_only_lower: bool,
@@ -299,7 +308,11 @@ pub(crate) fn co_check<'w>(
         || {
             let give = SigGive(&beside);
             let s = trace::span("signature consts: prepare (beside the check)");
-            let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, from_host_def);
+            let skip_sig = |d: u32| {
+                from_host_def(d)
+                    || (own_only_check && !facts.krate.get(d as usize).is_some_and(|k| own.contains(k)))
+            };
+            let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, &skip_sig);
             drop(s);
             let sig = prepared.map(|b| give.hand(b));
             let release_early = sched.caps.has_gpu()
@@ -310,7 +323,6 @@ pub(crate) fn co_check<'w>(
             if check_only {
                 return (sig, Ahead::default(), (vec![], vec![]), None, vec![]);
             }
-            let total_defs = defs.len() + host_defs.len() + fails.len();
             let pre_roots = if main_only_lower {
                 let bk = if want_score {
                     defs.iter().chain(host_defs).chain(&fails).map(|&d| (d, is_const(sw, d))).collect()
@@ -322,7 +334,10 @@ pub(crate) fn co_check<'w>(
                 let _sp = trace::span("lowering's roots (beside the check)");
                 roots_of(&defs, host_defs, &fails, sw, tcx, dump.l.abits.as_slice())
             };
-            let ahead = Ahead::make_for(refs.ctx, threads, pre_roots.1.len(), total_defs);
+            // A shared-world host's merged module becomes the program's starting module (`OnPrior`): size it with
+            // the root-enumerating tiers so the program's own lowering never outgrows it.
+            let cap_roots = if host_reuse_buf { pre_roots.1.len().max(1) } else { pre_roots.1.len() };
+            let ahead = Ahead::make_for(refs.ctx, threads, pre_roots.1.len(), cap_roots, total_body_defs, sw.defs.len());
             let link_frameworks = match link_libs {
                 Some(libs) => {
                     let _sp = trace::span("native: link_frameworks (beside the check)");
@@ -336,7 +351,7 @@ pub(crate) fn co_check<'w>(
             });
             (sig, ahead, pre_roots, ex_copy, link_frameworks)
         },
-        move || check_cpu(facts, inputs, tcx, bodies, threads, Some(later), Some(after)),
+        move || check_cpu(facts, inputs, !check_only, tcx, bodies, threads, Some(later), Some(after)),
     );
     if sched.caps.has_gpu() && (check_only || sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script)) {
         concorde_gpu::release_lock_when_idle();

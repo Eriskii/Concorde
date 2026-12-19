@@ -84,18 +84,36 @@ pub fn merge_symbols(sh: &Shared, id: usize) {
     let (w, lw) = unsafe { (sh.lexw[id].get(), sh.load_w[id].get()) };
     let map = &w.map;
     if !map.is_empty() {
-        let map_len = map.len();
+        let map_len = map.len() as u32;
+        let base = LOCAL_TAG + FIRST_DYNAMIC;
         let (head, payload) = (sh.cols.head.raw(), sh.cols.payload.raw());
         for &(nb, m) in &lw.placed_nodes {
             let (nb, m) = (nb as usize, m as usize);
             // SAFETY: this worker wrote these nodes and nobody else touches them in this phase.
             let (heads, pay) = unsafe { (head.slice(nb, nb + m), payload.slice_mut(nb, nb + m)) };
-            for i in 0..m {
+            let mut i = 0usize;
+            // Skip 4-node quads without `LOCAL_TAG` (~85% of arena payloads are token offsets/flags) without reading
+            // `heads`.
+            while i + 4 <= m {
+                let (v0, v1, v2, v3) = (pay[i], pay[i + 1], pay[i + 2], pay[i + 3]);
+                if (v0 | v1 | v2 | v3) & LOCAL_TAG != 0 {
+                    for off in 0..4 {
+                        let v = pay[i + off];
+                        let k = v.wrapping_sub(base);
+                        if k < map_len && crate::payload::class_of(&sh.ptable, heads[i + off]) == 1 {
+                            pay[i + off] = map[k as usize];
+                        }
+                    }
+                }
+                i += 4;
+            }
+            while i < m {
                 let v = pay[i];
-                let k = v.wrapping_sub(LOCAL_TAG + FIRST_DYNAMIC);
-                if (k as usize) < map_len && crate::payload::class_of(&sh.ptable, heads[i]) == 1 {
+                let k = v.wrapping_sub(base);
+                if k < map_len && crate::payload::class_of(&sh.ptable, heads[i]) == 1 {
                     pay[i] = map[k as usize];
                 }
+                i += 1;
             }
         }
     }

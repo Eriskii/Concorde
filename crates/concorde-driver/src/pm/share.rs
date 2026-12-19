@@ -165,6 +165,10 @@ pub fn build(
     // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches and can
     // therefore use `OptPolicy::O1` (or `O2` for heavy proc-macro suites) without overflow checks or local symbols.
     let share_lowering = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
+    // A reachability-only program (`roots = []`) lowers what it reaches on top of the host's first part: the host's
+    // second part (every shared root, beside the program's front) would be dead work.
+    let program_main_only = crate::back::use_main_only_lower(cfg, false, crate::back::lower_all_env());
+    let share_pass2 = share_lowering && !program_main_only;
     host_cfg.file = if share_lowering { HOST_SHOWN.into() } else { "concorde-pm-host/host.rs".into() };
     if !share_lowering {
         configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
@@ -234,7 +238,7 @@ pub fn build(
             let th = Instant::now();
             let _span = trace::span("proc-macro host (build and start, in the shared world)");
             let (tx, handed) = std::sync::mpsc::channel();
-            let ho = Handoff::new(tx, share_lowering, host_only.clone(), program_uses_proc_macro);
+            let ho = Handoff::new(tx, share_lowering, share_pass2, host_only.clone(), program_uses_proc_macro);
             let job = HostJob(front, side);
             let threads = cfg.threads;
             let h = std::thread::Builder::new()

@@ -61,9 +61,10 @@ struct Job<'a> {
     sess: Session<'a>,
     prov: Provider<'a>,
     phase: &'a Phase<'a>,
-    /// The roots by def, and this job's index.
+    /// The roots by def, this job's index, and total shard count.
     owners: &'a RootIndex,
     index: u32,
+    n_shards: usize,
     /// The base module, which the shard copies into `module` (made ahead, `Ahead`) or a module of capacity `caps` (in
     /// its thread).
     base: &'a ModuleBuf,
@@ -111,10 +112,17 @@ struct Shard<'a> {
     counts: [usize; 3],
 }
 
-/// A shard module's lean capacity for `n >= 4` shards (~10x headroom per shard for full `std`).
+/// A shard module's lean capacity for `n >= 4` shards (~10x headroom per shard for full `std`), and tighter
+/// reachability-driven (`n_roots == 0`, `main_only_lower`) caps for `<= 200k`-def worlds (`-414 MiB` Metal buffers).
 const SHARD_OPS: usize = 1 << 21;
 const SHARD_FUNCS: usize = 1 << 17;
 const SHARD_BLOCKS: usize = 1 << 19;
+const MAIN_ONLY_OPS: usize = 1 << 19;
+const MAIN_ONLY_FUNCS: usize = 1 << 15;
+const MAIN_ONLY_BLOCKS: usize = 1 << 17;
+/// `World::defs.len()` threshold (`std` ~120k, `regex`/`tokio`/`serde_derive` ~150–190k, `selfhost` ~260k+,
+/// `bevy` ~750k+) below which `main_only_lower` (`n_roots == 0`) uses lean `MAIN_ONLY_*` shard caps (`-414 MiB`).
+pub(crate) const MAIN_ONLY_MAX_DEFS: usize = 200_000;
 
 /// Per-shard module capacity scaled to shard count `n`: full headroom when `n <= 1` (`CONCORDE_THREADS=1`),
 /// intermediate for `n = 2..=3`, and lean (`SHARD_*`) for `n >= 4` (saving 1.64 GiB VM across 16 shards).
@@ -131,13 +139,28 @@ pub(crate) fn shard_caps(base_funcs: usize, n: usize) -> Caps {
 /// saving ~550 MB of Metal allocations per build while keeping `Ahead::make_for` reuse exact.
 const LARGE_GRAPH_ROOTS: usize = 49_152;
 
-/// Per-shard module capacity scaled to shard count `n` and total root count `n_roots`: computes from a total graph
-/// budget divided by `n.max(1)` (with 2x multi-shard skew headroom) so low-vCPU hosts (`n = 1..=3`, e.g. 3-vCPU CI
-/// runners running `selfhost`) never exceed per-shard op capacity while 16-shard builds stay lean (`SHARD_*`).
+/// Per-shard module capacity scaled to shard count `n` and total root count `n_roots` (assuming `<= 200k` defs when
+/// `n_roots == 0`).
+#[cfg(test)]
 pub(crate) fn shard_caps_for(base_funcs: usize, n: usize, n_roots: usize) -> Caps {
+    shard_caps_for_world(base_funcs, n, n_roots, 0)
+}
+
+/// Per-shard module capacity scaled to shard count `n`, root count `n_roots`, and total world def count `n_defs`:
+/// - Reachability-driven (`n_roots == 0`, `n_defs <= 200k`, `n >= 4`) builds (`hello`, `regex`, `tokio`, `rkyv`,
+///   `serde_derive`, `build.rs`) use lean `MAIN_ONLY_*` (`512K` ops = `8 MiB/shard`, saving `414 MiB` of Metal buffers
+///   across 16 shards with `8x–23x` headroom).
+/// - Larger worlds (`selfhost` `~260k` defs, `bevy` `~750k` defs) or low shard counts (`n = 1..=3`) divide a scaled
+///   total graph budget across `n.max(1)` (2x multi-shard skew headroom) so neither `selfhost` nor 3-vCPU CI runners
+///   can blow per-shard op capacity.
+pub(crate) fn shard_caps_for_world(base_funcs: usize, n: usize, n_roots: usize, n_defs: usize) -> Caps {
+    if n_roots == 0 && n_defs <= MAIN_ONLY_MAX_DEFS && n >= 4 {
+        return Caps { ops: MAIN_ONLY_OPS, funcs: base_funcs + MAIN_ONLY_FUNCS, blocks: MAIN_ONLY_BLOCKS };
+    }
+    let eff_roots = if n_roots == 0 && n_defs > MAIN_ONLY_MAX_DEFS { n_defs / 3 } else { n_roots };
     let mut c = shard_caps(base_funcs, n);
-    let scale = if n_roots > LARGE_GRAPH_ROOTS {
-        n_roots.div_ceil(LARGE_GRAPH_ROOTS).next_power_of_two().clamp(1, 8)
+    let scale = if eff_roots > LARGE_GRAPH_ROOTS {
+        eff_roots.div_ceil(LARGE_GRAPH_ROOTS).next_power_of_two().clamp(1, 8)
     } else {
         1
     };
@@ -340,7 +363,7 @@ fn start_cx<'a>(
     }
     let mut cx = Cx {
         fids: ph.fids.share(),
-        queue: ph.queue.to_vec(),
+        queue: Vec::new(),
         strs: ph.strs.share(),
         vtables: ph.vtables.share(),
         statics: ph.statics.share(),
@@ -382,9 +405,13 @@ impl<'a> Shard<'a> {
         drop(sp);
         cx.deferred = Some(vec![]);
         cx.refs = Some(Box::default());
-        let qi = if j.index == 0 { 0 } else { cx.queue.len() };
+        // Distribute Phase A starting roots (`panic_handler`, `rust_eh_personality`, `main`, `lang_start`, exports,
+        // base statics) round-robin across all shards so reachability-driven (`main_only_lower`) builds fan out
+        // across multiple shards immediately at `t = 0` (`merge.rs` orders all `Ident::Base` functions by `fid`).
+        let stride = j.n_shards.max(1);
+        cx.queue.extend(ph.queue.iter().skip(j.index as usize).step_by(stride).cloned());
         let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
-        let dr = Drain { qi, statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::for_arch(is_x86) };
+        let dr = Drain { qi: 0, statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::for_arch(is_x86) };
         Ok(Shard {
             index: j.index,
             cx,
@@ -478,9 +505,9 @@ pub(crate) fn run<'a>(
     drop(span);
     let n = opts.shards.min(opts.threads).max(1);
     let owners = RootIndex::of(&opts.roots);
-    // Each shard's module: the base's functions plus room for its share (scaled for small `n` and large multi-hundred-
-    // crate graphs); made ahead when it fits.
-    let caps = shard_caps_for(base.funcs, n, opts.roots.len());
+    // Each shard's module: the base's functions plus room for its share (lean `MAIN_ONLY_*` when `n_roots == 0` on
+    // `<= 80k`-def worlds, scaled for low `n` and giant multi-hundred-crate graphs); made ahead when it fits.
+    let caps = shard_caps_for_world(base.funcs, n, opts.roots.len(), cx.w.defs.len());
     ahead.retain(|m| {
         m.func_first_op.len() >= caps.funcs && m.ops.len() >= caps.ops && m.block_first_op.len() >= caps.blocks
     });
@@ -564,6 +591,7 @@ pub(crate) fn run<'a>(
             phase,
             owners,
             index,
+            n_shards: n,
             base: base_copy,
             module,
             ctx,
@@ -718,5 +746,19 @@ mod tests {
         assert_eq!(bevy_1.ops, 1 << 26);
         assert_eq!(bevy_1.blocks, 1 << 24);
         assert_eq!(bevy_1.funcs, 4096 + (1 << 20));
+
+        // Reachability-driven (`n_roots == 0`, `main_only_lower`) uses lean `MAIN_ONLY_*` (`512K` ops/shard) on
+        // `<= 200k` solver-def worlds (`std` ~120k, `regex`/`tokio`/`serde_derive` ~150–190k) and scales up for
+        // `selfhost` (~260k defs -> `eff_roots ~87k`) and `bevy` (~750k defs).
+        let main_only = shard_caps_for_world(1024, 16, 0, 180_000);
+        assert_eq!(main_only.ops, MAIN_ONLY_OPS);
+        assert_eq!(main_only.blocks, MAIN_ONLY_BLOCKS);
+        assert_eq!(main_only.funcs, 1024 + MAIN_ONLY_FUNCS);
+
+        let main_only_selfhost = shard_caps_for_world(1024, 16, 0, 260_000);
+        assert!(main_only_selfhost.ops >= SHARD_OPS * 2);
+
+        let main_only_ci1 = shard_caps_for_world(1024, 1, 0, 260_000);
+        assert!(main_only_ci1.ops >= (1 << 24));
     }
 }

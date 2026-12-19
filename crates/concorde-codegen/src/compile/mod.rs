@@ -2,8 +2,8 @@
 //! links and signs, writing straight into the mmapped output file.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
@@ -138,6 +138,27 @@ pub struct Backend {
 // SAFETY: `stencils` is read-only after construction and `scratch` is mutex-guarded across GPU completion.
 unsafe impl Send for Backend {}
 unsafe impl Sync for Backend {}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let sc = std::mem::take(self.scratch.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if sc.outbuf.is_none() && sc.imgbuf.is_none() {
+            return;
+        }
+        static REAPER: OnceLock<Mutex<mpsc::Sender<Scratch>>> = OnceLock::new();
+        let tx = REAPER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Scratch>();
+            let _ = std::thread::Builder::new().name("concorde-cg-reaper".into()).spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                for dead in rx {
+                    drop(dead);
+                }
+            });
+            Mutex::new(tx)
+        });
+        let _ = tx.lock().ok().and_then(|s| s.send(sc).ok());
+    }
+}
 
 #[derive(Default, Debug, Clone)]
 pub struct SetupTimes {

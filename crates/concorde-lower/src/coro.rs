@@ -220,7 +220,7 @@ impl Cx<'_> {
     /// The coroutine type a `CORO*` key lowers: its body's, or (`CORO_MOVE*`) the by-move future of the `async` closure
     /// whose body that is. Also returns the typed body and the coroutine's node.
     fn coro_of_key(&mut self, key: &Key) -> R<(std::sync::Arc<concorde_check::typed::TypedBody>, u32, u32)> {
-        let (owner, node) = *self.sess.closures.get(&key.def).ok_or("unknown coroutine")?;
+        let (owner, node) = self.sess.closure(key.def).ok_or("unknown coroutine")?;
         let tb = self.body_of(owner)?;
         let cl = tb.closures.iter().find(|c| c.node == node).ok_or("coroutine info")?;
         let mut t = cl.ty;

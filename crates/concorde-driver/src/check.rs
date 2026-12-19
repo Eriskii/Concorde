@@ -12,24 +12,29 @@ pub(crate) const WAVE_NODES: usize = 4000;
 
 pub(crate) const WAVE_BODIES: usize = 64;
 
-/// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built
-/// meanwhile on a thread of its own (from `inputs`: it needs only the dump and the solver world). Returns the check's
-/// results (shared, as the session takes them) and interner, and the ADT table with the time it took.
+/// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table
+/// optionally built meanwhile on a thread of its own (`build_adts`; skipped on `check_only` where no lowering runs).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_cpu<'w>(
     f: &'w concorde_check::facts::Facts,
     inputs: AdtInputs<'w>,
+    build_adts: bool,
     tcx: &'w concorde_ty::solve_cpu::Tcx,
     bodies: Vec<concorde_check::ast::Body>,
     threads: usize,
     later: Option<&'w EnvLater>,
     after: Option<&AfterImport<'w>>,
-) -> ((concorde_check::exec::TypedRun, Shared, concorde_ty::solve_cpu::Tcx), (concorde_layout::AdtTable, f64)) {
+) -> ((concorde_check::exec::TypedRun, Shared, concorde_ty::solve_cpu::Tcx), (Option<concorde_layout::AdtTable>, f64)) {
     let w = inputs.1;
+    if !build_adts {
+        let r = run_typed_shared(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later, after);
+        return (r, (None, 0.0));
+    }
     std::thread::scope(|scope| {
         let adts = scope.spawn(move || {
             let t = Instant::now();
             let _s = trace::span("ADT table");
-            (inputs.build(), ms(t))
+            (Some(inputs.build()), ms(t))
         });
         let r = run_typed_shared(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later, after);
         (r, adts.join().expect("ADT table thread"))

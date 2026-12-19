@@ -375,12 +375,12 @@ fn is_safe_poly_callee(cx: &mut crate::cx::Cx<'_>, caller_def: u32, cdef: u32, d
     }
     // Any non-generic concrete function cannot observe caller type parameters `T` (guard against panic/backtrace frames).
     if cx.w.gen_total.get(cdef as usize).copied().unwrap_or(1) == 0 && !cx.track_caller(cdef) {
-        if let Some(ctb) = cx.sess.body(cdef) {
+        if let Some(ctb) = cx.body_or_check(cdef) {
             return !body_has_panic_or_backtrace(cx, &ctb);
         }
         return false;
     }
-    let Some(ctb) = cx.sess.body(cdef) else {
+    let Some(ctb) = cx.body_or_check(cdef) else {
         return false;
     };
     let (_, _, pure_getter, _) = classify_body_info(&ctb);
@@ -504,7 +504,7 @@ pub(crate) fn compute_poly_param_mask(cx: &mut crate::cx::Cx<'_>, def: u32) -> u
     if mask == 0 {
         return 0;
     }
-    let Some(tb) = cx.sess.body(def) else {
+    let Some(tb) = cx.body_or_check(def) else {
         return 0;
     };
     if cx.inline_body_info(def, &tb).poly_ptr_leaf { mask } else { 0 }
@@ -1097,7 +1097,7 @@ impl Fx<'_, '_, '_> {
         {
             return Ok(None);
         }
-        let Some(tb) = self.cx.sess.body(d) else { return Ok(None) };
+        let Some(tb) = self.cx.body_or_check(d) else { return Ok(None) };
         let info = self.cx.inline_body_info(d, &tb);
         if !info.eligible(max_tier, need_tiny, core_comb_only, allow_combinator, need_pure_getter, has_inline) {
             return Ok(None);
@@ -1277,8 +1277,8 @@ impl Fx<'_, '_, '_> {
         if self.nounwind || self.inline_env_blocked(depth, clo_def, vals.len()) {
             return Ok(None);
         }
-        let Some(&(owner, node)) = self.cx.sess.closures.get(&clo_def) else { return Ok(None) };
-        let Some(tb) = self.cx.sess.body(owner) else { return Ok(None) };
+        let Some((owner, node)) = self.cx.sess.closure(clo_def) else { return Ok(None) };
+        let Some(tb) = self.cx.body_or_check(owner) else { return Ok(None) };
         let Some(cl) = tb.closures.iter().find(|c| c.node == node).cloned() else { return Ok(None) };
         if tb.body.flags[node as usize] & (k::F_ASYNC | k::F_GEN) != 0
             || (cl.kind == 2 && self.cx.needs_drop(cty))
@@ -1460,10 +1460,10 @@ fn closure_body_m9_safe(
                         let sub_def = e[1];
                         let sub_cargs = cx.list(e[2]);
                         let sub_key_args = &sub_cargs[..sub_cargs.len().saturating_sub(3)];
-                        let Some(&(sub_owner, sub_node)) = cx.sess.closures.get(&sub_def) else {
+                        let Some((sub_owner, sub_node)) = cx.sess.closure(sub_def) else {
                             return false;
                         };
-                        let Some(sub_tb) = cx.sess.body(sub_owner) else {
+                        let Some(sub_tb) = cx.body_or_check(sub_owner) else {
                             return false;
                         };
                         let Some(&sub_body_node) = sub_tb.body.kid_list(sub_node).last() else {

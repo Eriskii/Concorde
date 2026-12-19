@@ -400,7 +400,11 @@ impl Loaded {
         FILE_LOG.store(concorde_cpu::trace::front("files"), Ordering::Relaxed);
         let stats = Mutex::new(StreamStats { threads, ..Default::default() });
         let pre = self.start_prefault();
-        let qos_before = concorde_cpu::Qos::Utility.set_current();
+        let qos_before = if concorde_cpu::is_beside() {
+            concorde_cpu::Qos::Utility.set_current()
+        } else {
+            concorde_cpu::Qos::UserInitiated.set_current()
+        };
         let r = pool.broadcast(&|id| worker::run(&sh, id, &stats));
         if let Some(p) = pre {
             p.finish();

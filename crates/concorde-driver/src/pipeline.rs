@@ -260,6 +260,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };
     let mut opts = front_options(cfg, &cr, &user_src, &libs, graph.user.clone());
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
+    // With std bodies checked on demand, the front leaves std's pure-expression fn bodies unparsed (`OnDemand`
+    // parses one when lowering first reaches it); `CONCORDE_LAZY_STD_BODIES=0` parses every body up front.
+    opts.lazy_std_bodies = crate::back::use_on_demand(cfg, false, false)
+        && std::env::var_os("CONCORDE_LAZY_STD_BODIES").is_none_or(|v| v != "0");
     if cfg.pm_host {
         opts.proc_macro = true;
         // The crates it serves, in the order its root lists them (the stubs of a host of its own are not).
@@ -268,7 +272,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     }
     let t = Instant::now();
     let span = trace::span("front");
-    let sj = side_job(cfg.threads);
+    let skip_preflat = crate::back::eager_own_only(cfg, false, false);
+    let sj = side_job_opt(cfg.threads, !skip_preflat);
     let (front, side) = run_with(&opts, t0, |ex| sj(ex, None))?;
     drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
@@ -290,7 +295,19 @@ pub(crate) type Side = (Option<concorde_check::prep::preflat::PreFlat>, concorde
 /// `from`, those of the crates from that expander id on), and the item nodes by token on a thread of its own beside the
 /// flattening (the side job must end before collect: the two one after the other ended 3-7 ms before it).
 pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expander, Option<u16>) -> Side + Sync {
+    side_job_opt(threads, true)
+}
+
+/// Like `side_job`, optionally skipping `PreFlat` (e.g. `concorde check` when only `own` crates are flattened).
+pub(crate) fn side_job_opt(
+    threads: usize,
+    preflat: bool,
+) -> impl Fn(&concorde_expand::driver::Expander, Option<u16>) -> Side + Sync {
     move |ex, from| {
+        if !preflat {
+            let _s = trace::span("item nodes by token (beside the front)");
+            return (None, concorde_check::prep::items_by_tok(ex));
+        }
         std::thread::scope(|s| {
             let items = s.spawn(|| {
                 let _s = trace::span("item nodes by token (beside the front)");
@@ -308,12 +325,23 @@ pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expa
 /// The default capacity of the module lowering merges into (medium-large crate graphs).
 pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
 
-/// Right-sized merged `ModuleBuf` capacities for a build with `n_roots` non-generic roots and `n_defs` body defs:
-/// avoids 572 MiB Metal buffer allocations on cold `std` / build scripts (~137 MiB = 6.5x headroom) while sizing
-/// multi-hundred-crate graphs (e.g. 380-crate Bevy: 349k defs, 1.43M funcs) up front so `merge` never reallocates.
+/// Right-sized merged `ModuleBuf` capacities for a build with `n_roots` non-generic roots and `n_defs` total body defs:
+/// keeps reachability-only (`n_roots == 0`) builds lean (`34 MiB` on `std`/`hello`/`build.rs`, `68 MiB` on
+/// `regex`/`tokio`/`rkyv`/`serde_derive`) while sizing `selfhost` and multi-hundred-crate graphs (e.g. 380-crate Bevy)
+/// up front so `merge` never reallocates.
 pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
-    if n_roots == 0 && n_defs <= 70_000 {
-        Caps { ops: 1 << 21, funcs: 1 << 16, blocks: 1 << 19 }
+    if n_roots == 0 {
+        if n_defs <= 58_000 {
+            Caps { ops: 1 << 21, funcs: 1 << 16, blocks: 1 << 19 }
+        } else if n_defs <= 100_000 {
+            Caps { ops: 1 << 22, funcs: 1 << 17, blocks: 1 << 20 }
+        } else if n_defs <= 180_000 {
+            Caps { ops: 1 << 24, funcs: 1 << 19, blocks: 1 << 22 }
+        } else if n_defs <= 280_000 {
+            LOWER_CAPS
+        } else {
+            Caps { ops: 1 << 27, funcs: 1 << 21, blocks: 1 << 24 }
+        }
     } else if n_defs <= 70_000 && n_roots <= 48_000 {
         Caps { ops: 1 << 23, funcs: 1 << 18, blocks: 1 << 21 }
     } else if n_defs <= 150_000 && n_roots <= 110_000 {
@@ -335,16 +363,28 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
+    /// `n_roots` sizes the shards' modules, `cap_roots` + `n_body_defs` the merged module (`lower_caps_for`), and
+    /// `n_world_defs` (all solver defs) the reachability-only shard tiers (`concorde_lower::Ahead::make_for_world`).
     pub(crate) fn make_for(
         ctx: &concorde_gpu::MetalContext,
         threads: usize,
         n_roots: usize,
-        n_defs: usize,
+        cap_roots: usize,
+        n_body_defs: usize,
+        n_world_defs: usize,
     ) -> Ahead {
         let span = trace::span("lowering's module (beside the check)");
-        let module = ModuleBuf::new(ctx, lower_caps_for(n_roots, n_defs)).ok();
+        let module = ModuleBuf::new(ctx, lower_caps_for(cap_roots, n_body_defs)).ok();
         drop(span);
-        Ahead { module, lower: Some(concorde_lower::Ahead::make_for(ctx, LOWER_SHARDS.min(threads), n_roots)) }
+        Ahead {
+            module,
+            lower: Some(concorde_lower::Ahead::make_for_world(
+                ctx,
+                LOWER_SHARDS.min(threads),
+                n_roots,
+                n_world_defs,
+            )),
+        }
     }
 }
 
@@ -425,6 +465,18 @@ mod tests {
     fn lower_caps_for_scales_across_all_tiers() {
         let main_only = lower_caps_for(0, 54_516);
         assert_eq!((main_only.ops, main_only.funcs, main_only.blocks), (1 << 21, 1 << 16, 1 << 19));
+
+        let main_only_med = lower_caps_for(0, 65_000);
+        assert_eq!((main_only_med.ops, main_only_med.funcs, main_only_med.blocks), (1 << 22, 1 << 17, 1 << 20));
+
+        let main_only_selfhost = lower_caps_for(0, 115_000);
+        assert_eq!(
+            (main_only_selfhost.ops, main_only_selfhost.funcs, main_only_selfhost.blocks),
+            (1 << 24, 1 << 19, 1 << 22)
+        );
+
+        let main_only_bevy = lower_caps_for(0, 348_951);
+        assert_eq!((main_only_bevy.ops, main_only_bevy.funcs, main_only_bevy.blocks), (1 << 27, 1 << 21, 1 << 24));
 
         let small = lower_caps_for(32_000, 54_516);
         assert_eq!((small.ops, small.funcs, small.blocks), (1 << 23, 1 << 18, 1 << 21));

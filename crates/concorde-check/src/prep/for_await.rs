@@ -31,7 +31,7 @@ const WK_NEW_UNCHECKED: u32 = 3;
 const WK_NONE: u32 = 4;
 const WK_SOME: u32 = 5;
 const WK_FROM_YEET: u32 = 6;
-const N_WK: usize = 7;
+pub const N_WK: usize = 7;
 
 /// A placeholder resolution: `ERR` with a payload no resolver makes.
 const WK_BASE: u32 = 0x0FFF_FF00;
@@ -56,7 +56,7 @@ impl Flattener<'_> {
 
     /// Emits the `for await` loop `i` under `parent` (module comment).
     pub(super) fn for_await(&mut self, i: usize, parent: u32) {
-        let a = &self.ex.arena;
+        let a = self.arena();
         let sp = self.span_of(i);
         let kids: Vec<usize> = a.children(i).filter(|&c| a.kind(c) != k::ATTR).collect();
         let labeled = a.flags(i) & k::F_LABEL != 0;
@@ -121,7 +121,7 @@ impl Flattener<'_> {
     /// `return core::ops::try_trait::from_yeet(value)`, with `()` for a missing value (`from_yeet` is the
     /// `FromResidual::from_residual(Yeet(value))` of the function's return type).
     pub(super) fn yeet(&mut self, i: usize, parent: u32) {
-        let a = &self.ex.arena;
+        let a = self.arena();
         let sp = self.span_of(i);
         let value = a.children(i).find(|&c| a.kind(c) != k::ATTR);
         let r = self.b.push(k::E_RETURN, k::F_HAS_VALUE, NONE, parent, sp);

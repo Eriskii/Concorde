@@ -72,6 +72,8 @@ pub struct FileParser {
     queue: Queue,
     counts: Vec<AtomicU32>,
     s: Vec<u32>,
+    class: Vec<u8>,
+    tm: Vec<u32>,
     n_nodes: usize,
 }
 
@@ -83,6 +85,8 @@ impl FileParser {
             queue: Queue::new(8, 1, 1)?,
             counts: Vec::new(),
             s: Vec::new(),
+            class: Vec::new(),
+            tm: Vec::new(),
             n_nodes: 0,
         })
     }
@@ -182,6 +186,177 @@ impl FileParser {
         };
         for b in 0..self.recs.blocks() {
             relocate_block(&self.recs, &self.s, &cols, n, b);
+        }
+    }
+
+    /// Fast zero-`PageBuf` single-thread parser for small fragment/item batches (e.g. a single lazy body or tail
+    /// macro round): reuses `self`'s allocations (`class`, `tm`, `counts`, `recs`, `s`) with zero `mmap`/`munmap`.
+    /// Returns `Ok(Some(n_nodes))` on clean input (ready for [`FileParser::write_arena`]), or `Ok(None)` if any piece
+    /// has a delimiter/syntax error so the caller can fall back to [`CpuParser`] for exact error formatting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_pieces(
+        &mut self,
+        parser: &CpuParser,
+        kind: &[u8],
+        flags: &[u8],
+        aux: &[u32],
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Option<usize>, String> {
+        use super::records::BLK;
+        use crate::ast::{CONST_ARG, FN_BODY};
+        use crate::isa::ENTRY_BODY_BASE;
+        let n = kind.len();
+        let n_files = starts.len();
+        if n == 0 || n_files == 0 {
+            self.n_nodes = 0;
+            return Ok(Some(0));
+        }
+        if self.class.len() < n {
+            self.class.resize(n.next_power_of_two().max(1024), 0);
+        }
+        if self.tm.len() < n {
+            self.tm.resize(n.next_power_of_two().max(1024), 0);
+        }
+        let span = [0u32, n as u32];
+        let toks = Tokens { kind, flags, lo: &[], aux, file_start: &span };
+        classify_range(&toks, 0, n, &mut self.class[..n]);
+        // SAFETY: `AtomicU32` has identical layout to `u32` and `&mut self` has exclusive access.
+        let tm_atomic = unsafe { std::slice::from_raw_parts(self.tm.as_mut_ptr().cast::<AtomicU32>(), n) };
+        for f in 0..n_files {
+            let a = starts[f] as usize;
+            let b = if f + 1 < n_files { starts[f + 1] as usize } else { n };
+            let local = match_file(&self.class[a..b], a, b, &tm_atomic[a..b], &mut self.w.match_stack);
+            if !local.perfect() || local.bad != NONE {
+                return Ok(None);
+            }
+        }
+        let prog = parser.program();
+        loop {
+            if self.counts.len() < n + 1 {
+                self.counts.resize_with((n + 1).next_power_of_two().max(1024), || AtomicU32::new(0));
+            }
+            // SAFETY: `AtomicU32` has identical layout to `u32` and `&mut self` has exclusive access.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.counts.as_mut_ptr().cast::<u32>(), n + 1).fill(0);
+            }
+            self.recs.reset();
+            self.w.cur = Cursor::default();
+            // SAFETY: `tm` is finalized above and only read here.
+            let tm_atomic = unsafe { std::slice::from_raw_parts(self.tm.as_ptr().cast::<AtomicU32>(), n) };
+            let env = Env {
+                v: View::new(&self.class[..n], tm_atomic, flags, prog),
+                prog,
+                aux,
+                counts: &self.counts[..n + 1],
+                recs: &self.recs,
+                queue: &self.queue,
+                split_min: u32::MAX,
+                split_big: u32::MAX,
+                chunk: u32::MAX,
+                stack_cap: STACK_WORDS,
+                uncapped_fuel: true,
+            };
+            let mut failed = false;
+            for f in 0..n_files {
+                let a = starts[f];
+                let b = if f + 1 < n_files { starts[f + 1] } else { n as u32 };
+                let entry = entries.get(f).copied().unwrap_or(ENTRY_FILE);
+                let r = run_unit::<false, true>(&env, &mut self.w, [a, b, NONE, entry]);
+                if r.err_pos != NONE {
+                    failed = true;
+                    break;
+                }
+            }
+            self.recs.close_cursor(self.w.cur);
+            if self.recs.overflow.load(Ordering::Relaxed) {
+                let cap = self.recs.capacity() * 2;
+                self.recs = Records::new(cap, 0)?;
+                continue;
+            }
+            if failed {
+                return Ok(None);
+            }
+            if deep {
+                let mut first_block = 0u32;
+                let mut overflow = false;
+                for _ in 0..8 {
+                    let b1 = self.recs.blocks();
+                    let raw = self.recs.raw();
+                    let counts_u32 =
+                        unsafe { std::slice::from_raw_parts(self.counts.as_ptr().cast::<u32>(), n + 1) };
+                    let mut leaves: Vec<(u64, [u32; 4])> = Vec::new();
+                    for b in first_block..b1 {
+                        let lo = b as usize * BLK as usize;
+                        for r in lo..lo + self.recs.used(b) as usize {
+                            // SAFETY: single thread; `r` is a valid record in `self.recs`.
+                            let [h, mut pref, tok, thi, _] = unsafe { raw.get(r) };
+                            let kd = h & 0xFFFF;
+                            if !(FN_BODY as u32..=CONST_ARG as u32).contains(&kd) || thi < tok {
+                                continue;
+                            }
+                            let mut j = 0u32;
+                            while pref != NONE {
+                                let par = unsafe { raw.get(pref as usize) };
+                                if par[2] != tok {
+                                    break;
+                                }
+                                j += 1;
+                                pref = par[1];
+                            }
+                            let need = j + 1;
+                            let mut sum = 0u32;
+                            for &c in &counts_u32[tok as usize..thi as usize] {
+                                sum += c;
+                                if sum > need {
+                                    break;
+                                }
+                            }
+                            if sum == need {
+                                let key = (tok as u64) << 32 | j as u64;
+                                let entry = ENTRY_BODY_BASE + (kd - FN_BODY as u32);
+                                leaves.push((key, [tok, thi, r as u32, entry]));
+                            }
+                        }
+                    }
+                    if leaves.is_empty() {
+                        break;
+                    }
+                    leaves.sort_unstable_by_key(|x| x.0);
+                    first_block = b1;
+                    self.w.cur = Cursor::default();
+                    for (_, unit) in leaves {
+                        let r = run_unit::<false, true>(&env, &mut self.w, unit);
+                        if r.err_pos != NONE {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    self.recs.close_cursor(self.w.cur);
+                    if self.recs.overflow.load(Ordering::Relaxed) {
+                        overflow = true;
+                        break;
+                    }
+                    if failed {
+                        return Ok(None);
+                    }
+                }
+                if overflow {
+                    let cap = self.recs.capacity() * 2;
+                    self.recs = Records::new(cap, 0)?;
+                    continue;
+                }
+            }
+            self.s.clear();
+            self.s.reserve(n + 1);
+            let mut acc = 0u32;
+            for c in &self.counts[..n + 1] {
+                self.s.push(acc);
+                acc += c.load(Ordering::Relaxed);
+            }
+            self.n_nodes = acc as usize;
+            return Ok(Some(self.n_nodes));
         }
     }
 }

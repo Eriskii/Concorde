@@ -36,6 +36,7 @@ pub mod lower_dyn;
 pub mod lower_ty;
 pub mod lub;
 pub mod merge;
+pub mod on_demand;
 pub mod opaque_body;
 pub mod oracle;
 pub mod prep;

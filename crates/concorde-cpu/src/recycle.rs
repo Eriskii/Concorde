@@ -63,6 +63,7 @@ pub fn recycle_stop() {
     drop(guard);
     drop(tx);
     std::thread::spawn(move || {
+        crate::qos::Qos::Utility.set_current();
         let _ = zeroer.join();
         let _span = crate::trace::span("recycle: unmap the rest");
         for (addr, len) in crate::pages::cache_take_recycled() {

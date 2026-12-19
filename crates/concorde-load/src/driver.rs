@@ -76,10 +76,15 @@ impl Loader {
         if let Some(p) = parser {
             let _ = cell.set(p);
         }
+        let mut cfg = PoolConfig::new(lex_threads);
+        if !concorde_cpu::is_beside() {
+            cfg.qos = Some(concorde_cpu::Qos::UserInitiated);
+        }
         Loader {
             // The streaming loader runs one job on the pool; its workers park right after it (the pool's default),
-            // so they take no cores from the stages that follow the load.
-            pool: Pool::with_config(PoolConfig::new(lex_threads)),
+            // so they take no cores from the stages that follow the load. `thread_count(0)` leaves 2 P-cores free for
+            // Metal boot while the load workers run at `UserInitiated` instead of throttling onto E-cores.
+            pool: Pool::with_config(cfg),
             lex_threads,
             parse_threads,
             lexer: OnceLock::new(),

@@ -66,7 +66,7 @@ pub fn deleg_body(ex: &Expander, merged_old: &[u32], f: &Facts, d: u32, x: &Dele
     let a = &ex.arena;
     let old = |n: u32| merged_old.get(n as usize).copied().ok_or("fn delegation: node outside the arena");
     let (reuse_old, item_old) = (old(x.reuse)?, old(x.node)?);
-    let mut fl = Flattener { ex, b: Body { def: d, ..Default::default() }, inline_consts: false };
+    let mut fl = Flattener { ex, b: Body { def: d, ..Default::default() }, inline_consts: false, lazy: None };
     let sp = fl.span_of(item_old as usize);
     fl.b.push(k::FN, 0, a.payload[item_old as usize], NONE, sp);
     let ps = fl.b.push(k::PARAMS, 0, NONE, 0, sp);

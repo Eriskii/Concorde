@@ -901,7 +901,7 @@ impl Fx<'_, '_, '_> {
             // `Fn*::call*` of a closure named as a method (`zero.call_mut(())`, `FnOnce::call_once(c, args)`): the
             // solver answers with the closure's body (a stand-in def past the world's); the arguments tuple untupled,
             // as for the `closure_once` shim.
-            Instance::Item { def: d, .. } if self.cx.sess.closures.contains_key(&d) => {
+            Instance::Item { def: d, .. } if self.cx.sess.closure(d).is_some() => {
                 self.shim_call(def, &args, "closure_once", vals, ret)
             }
             Instance::Item { def: d, args: a } => {

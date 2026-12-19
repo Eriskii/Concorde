@@ -20,6 +20,8 @@ pub struct Syn {
     pool: PoolRef,
     /// One thread, for small parses.
     small: Pool,
+    /// Reusable zero-`PageBuf` parser for tiny single-body / tail-round parses (`<= 4096` tokens).
+    fast: Option<concorde_syntax::cpu::FileParser>,
     opts: CpuOptions,
 }
 
@@ -38,13 +40,17 @@ impl Syn {
 
     fn with_pool(pool: PoolRef) -> Result<Syn, String> {
         // The grammar is built once per process and lives as long as it.
-        let program: &'static concorde_syntax::program::Program =
-            Box::leak(Box::new(concorde_syntax::grammar::build()?));
+        static PROGRAM: std::sync::OnceLock<Result<&'static concorde_syntax::program::Program, String>> =
+            std::sync::OnceLock::new();
+        let program: &'static concorde_syntax::program::Program = *PROGRAM
+            .get_or_init(|| Ok(Box::leak(Box::new(concorde_syntax::grammar::build()?))))
+            .as_ref()
+            .map_err(Clone::clone)?;
         // `ParsedArena::Cpu` reads only the 6 AST columns and errors (never `ast.rec` or `CpuSyntax::bodies`).
         let mut opts = CpuOptions::exact();
         opts.need_rec = false;
         opts.need_bodies = false;
-        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: Pool::new(1), opts })
+        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: Pool::new(1), fast: None, opts })
     }
 
     /// A job that faults in, on `threads` threads of a pool of its own, the memory a parse of about `tokens` tokens in
@@ -133,6 +139,32 @@ impl Syn {
         deep: bool,
     ) -> Result<Parsed, String> {
         let n = kind.len();
+        if n > 0 && n <= 4096 {
+            let fast = match self.fast.as_mut() {
+                Some(f) => f,
+                None => self.fast.insert(concorde_syntax::cpu::FileParser::new()?),
+            };
+            if let Some(n_nodes) = fast.parse_pieces(&self.parser, kind, flags, aux, starts, entries, deep)? {
+                let mut arena = Arena {
+                    head: vec![0; n_nodes],
+                    parent: vec![0; n_nodes],
+                    size: vec![0; n_nodes],
+                    tok_lo: vec![0; n_nodes],
+                    tok_hi: vec![0; n_nodes],
+                    payload: vec![0; n_nodes],
+                };
+                let mut out = concorde_syntax::cpu::FileArena {
+                    head: &mut arena.head,
+                    parent: &mut arena.parent,
+                    size: &mut arena.size,
+                    tok_lo: &mut arena.tok_lo,
+                    tok_hi: &mut arena.tok_hi,
+                    payload: &mut arena.payload,
+                };
+                fast.write_arena(&mut out);
+                return Ok(Parsed { arena: ParsedArena::Vecs(arena), errors: vec![] });
+            }
+        }
         let mut fs = Vec::with_capacity(starts.len() + 1);
         fs.extend_from_slice(starts);
         fs.push(n as u32);

@@ -2,10 +2,11 @@
 //! start, ending with the CPU solver's world. The Metal device is created by the boot constructor while the loader
 //! runs.
 //!
-//! `cargo run --release -p concorde-front --example front_timing -- [--lazy] [--library DIR] [--bodies [--defer]]
+//! `cargo run --release -p concorde-front --example front_timing -- [--lazy] [--library DIR] [--bodies [--lazy-bodies] [--defer]]
 //! [--digest] [--repeat N] [--unresolved N] [--diags]`
 //!
 //! - `--lazy` leaves `core_arch` and `core_simd` out (for comparisons only);
+//! - `--lazy-bodies` skips eager parsing/splicing of pure-expression std `FN_BODY`s (`Options::lazy_std_bodies`);
 //! - `--defer` makes every body's paths after the front (`Options::defer_body_paths`);
 //! - `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical;
 //! - `--repeat N` runs the front N times and counts the distinct digests (gates.sh's determinism line);
@@ -37,6 +38,7 @@ fn main() {
     let mut o = Options::new(lib);
     o.lazy = args.iter().any(|a| a == "--lazy");
     o.bodies = args.iter().any(|a| a == "--bodies");
+    o.lazy_std_bodies = args.iter().any(|a| a == "--lazy-bodies");
     o.defer_body_paths = args.iter().any(|a| a == "--defer");
     // `--repeat N`: the front N times in this process first, each run's digest printed with its number and the
     // distinct digests counted at the end (a nondeterministic stage shows as a second digest).

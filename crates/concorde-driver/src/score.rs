@@ -322,8 +322,12 @@ impl Score {
         for n in &self.notes {
             e(format!("  {n}"));
         }
-        let (fns, roots_fns) = (self.with_body - self.with_body_consts, self.roots - self.roots_consts);
-        let (ok_fns, ok_consts) = (roots_fns - self.roots_stubbed[0], self.roots_consts - self.roots_stubbed[1]);
+        let (fns, roots_fns) =
+            (self.with_body.saturating_sub(self.with_body_consts), self.roots.saturating_sub(self.roots_consts));
+        let (ok_fns, ok_consts) = (
+            roots_fns.saturating_sub(self.roots_stubbed[0]),
+            self.roots_consts.saturating_sub(self.roots_stubbed[1]),
+        );
         let stubbed: usize = self.stubbed.iter().sum::<usize>() + self.codegen_stubs;
         e("  bodies (every def with a body in the linked crates)".into());
         e(format!("    total          {:>7}   (fns {fns}, const/static initializers {}; {} more declared without a body)", self.with_body, self.with_body_consts, self.no_body));

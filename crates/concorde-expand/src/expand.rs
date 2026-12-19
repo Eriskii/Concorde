@@ -230,3 +230,53 @@ pub fn expand_region_with(
     write_plan(&scr.plan, t);
     Ok((lo, t.len()))
 }
+
+/// Read-only twin of [`expand_region_with`]: transcribes deferred region `rec` from immutable `t` into a caller-owned
+/// local `Toks` buffer (100% lock-free across worker shards; token spans still index `&src` directly).
+#[allow(clippy::too_many_arguments)]
+pub fn expand_region_into_local(
+    prog: &Program,
+    arm: u32,
+    t: &Toks,
+    src: &Source,
+    args: (usize, usize),
+    ctx_base: u32,
+    scr: &mut ExpandScratch,
+    rec: &DeferRec,
+    stack: &[u32],
+    out: &mut Toks,
+) -> Result<(), ExpandError> {
+    let caps = ExpandCaps::default();
+    let m = match_arm(prog, arm, t, src, args.0, args.1, &mut scr.matcher);
+    if m.status != MS_OK {
+        return Err(ExpandError::Match(m.status));
+    }
+    scr.tab.build_into(&mut scr.order, prog, arm, &scr.matcher.log, m.head, caps.tab).map_err(ExpandError::Plan)?;
+    plan_entry_into(
+        prog,
+        arm,
+        &scr.tab,
+        t,
+        t,
+        src,
+        ctx_base,
+        caps.ops,
+        None,
+        false,
+        &Entry::region(rec, stack),
+        &mut scr.plan,
+    );
+    if scr.plan.status != PS_OK {
+        return Err(ExpandError::Plan(scr.plan.status));
+    }
+    let n = scr.plan.n_tok as usize;
+    let lo = out.len();
+    let (_, cols) = crate::plan::Cols::spare_with_src(out, n);
+    let src_cols = crate::plan::SrcCols::of(t);
+    // SAFETY: `cols` is `out`'s spare capacity for `n` tokens, disjoint from `t`.
+    unsafe {
+        crate::plan::write_plan_raw_in(&scr.plan.ops, src_cols, src_cols, &cols, 0);
+        out.set_len(lo + n);
+    }
+    Ok(())
+}

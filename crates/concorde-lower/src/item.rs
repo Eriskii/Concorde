@@ -502,7 +502,7 @@ impl Fx<'_, '_, '_> {
         let (sk, se) = (cx.tkind(st), cx.ent(st));
         // A closure's own record has its return type (the signature in its type may keep a variable the body decided).
         let (tb, cret, fargs) = if sk == tk::CLOSURE {
-            let (owner, node) = *cx.sess.closures.get(&se[1]).ok_or("unknown closure")?;
+            let (owner, node) = cx.sess.closure(se[1]).ok_or("unknown closure")?;
             let tb = cx.body_of(owner)?;
             let ret = tb.closures.iter().find(|c| c.node == node).map(|c| c.ret).ok_or("closure info")?;
             let cl = cx.list(se[2]);

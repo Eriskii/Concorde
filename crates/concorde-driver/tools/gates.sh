@@ -87,14 +87,16 @@ echo "stages (ms): $stages$(grep -q 'holds the GPU lock' "$OUT/hello.log" && ech
 tripped
 # Determinism beyond the hello builds (`tools/determinism.py`): two programs that once built differently, four builds
 # each on 16, 4, 1 and the default threads, executables and stage hashes (`CONCORDE_BODY_HASH`) compared; std hello's
-# check (the env table handed over at different moments) and lowering (16 and 4 shards) repeated in one process with
-# random pauses where threads hand work over (`CONCORDE_CHAOS`); the front repeated in one process. One result each.
+# check (the env table handed over at different moments; every std body, `CONCORDE_CHECK_ALL`) and lowering (16 and 4
+# shards, std bodies checked on demand) repeated in one process with random pauses where threads hand work over
+# (`CONCORDE_CHAOS`); the front repeated in one process. One result each.
 dt=$(python3 crates/concorde-driver/tools/determinism.py --set m4 --only f12_lub,f34_discr --runs 4 --jobs 2 \
     --threads 16,4,1,0 --out "$OUT/det" 2>&1 | tail -1 | sed -E 's/^determinism: //; s/ \(out: .*//')
 mkdir -p "$OUT/rep"
-rep=$(CONCORDE_CHAOS=200 CONCORDE_CHECK_REPEAT=3,16,3 CONCORDE_LOWER_REPEAT=2,16,4 target/release/concorde build \
-    "$hello" -o "$OUT/rep/hello" 2>&1 | grep -E 'distinct hashes' | sed -E 's/^\[lower repeat\] .*runs, /lower: /; s/^\[repeat beside\] /check: /' |
-    tr '\n' ' ')
+rep=$({ CONCORDE_CHAOS=200 CONCORDE_CHECK_ALL=1 CONCORDE_CHECK_REPEAT=3,16,3 target/release/concorde build \
+    "$hello" -o "$OUT/rep/hello" 2>&1; CONCORDE_CHAOS=200 CONCORDE_LOWER_REPEAT=2,16,4 target/release/concorde build \
+    "$hello" -o "$OUT/rep/hello" 2>&1; } | grep -E 'distinct hashes' |
+    sed -E 's/^\[lower repeat\] .*runs, /lower: /; s/^\[repeat beside\] /check: /' | tr '\n' ' ')
 frep=$(target/release/examples/front_timing --bodies --defer --repeat 6 2>&1 | grep -E '^repeat:')
 echo "determinism: builds: ${dt:-no summary line (see $OUT/det)} | repeats: ${rep:-none} | front ${frep:-none}"
 case "$dt" in "0 of "*) ;; *) fail=1 ;; esac

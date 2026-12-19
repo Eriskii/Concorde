@@ -157,7 +157,7 @@ fn flat_of_hint(by_old: &[(u32, u32)], merged_old: &[u32], arena_node: u32, cur:
 }
 
 /// Like `apply`, reusing `buf` across bodies to avoid per-body heap allocation.
-pub(super) fn apply_with_buf(
+pub(crate) fn apply_with_buf(
     b: &mut Body,
     recs: &[[u32; 3]],
     blocks: &[(u32, u32)],

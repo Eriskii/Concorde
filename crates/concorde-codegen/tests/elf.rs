@@ -436,6 +436,17 @@ fn elf64_static_archive_link_aarch64_and_x86_64_and_static_pie() {
         assert!(!ro_spie.contains("GLOB_DAT"), "static-PIE with 0 dyn imports must have 0 GLOB_DAT:\n{ro_spie}");
         assert!(ro_spie.contains("RELATIVE"), "static-PIE must have RELATIVE relocs for linked GOT/data:\n{ro_spie}");
         assert!(!dis_spie.contains("<unknown>") && !dis_spie.contains("(bad)"), "bad insn in static-PIE:\n{dis_spie}");
+        if tag == "a64" {
+            assert!(
+                dis_spie.contains("adrp\tx9") && dis_spie.contains("br\tx10"),
+                "missing AArch64 static-PIE self-reloc trampoline:\n{dis_spie}"
+            );
+        } else {
+            assert!(
+                dis_spie.contains("leaq") && dis_spie.contains("(%rip), %r9") && dis_spie.contains("addq\t$0x18, %r10"),
+                "missing x86_64 static-PIE self-reloc trampoline:\n{dis_spie}"
+            );
+        }
 
         // 3. Round-trip: compile a Concorde ELF64 `staticlib` `.a` and link IT into another Concorde ELF64 binary!
         let mut lib_m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
@@ -689,4 +700,92 @@ int main(void) {
     assert_eq!(so_x86_gpu, so_x86_cpu, "x86_64 ELF64 .so GPU != CPU!");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elf64_musl_unwind_stubs_dso_handle_and_cdylib_needed_disasm() {
+    use concorde_codegen::libout::compile_elf_cdylib_bytes;
+
+    let ctx = MetalContext::empty().expect("MetalContext");
+
+    let build_mod = |is_shared: bool| -> ModuleBuf {
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let imp_dso = m.import("__dso_handle");
+        let imp_bt = m.import("_Unwind_Backtrace");
+        let imp_del = m.import("_Unwind_DeleteException");
+        let imp_rel = m.import("_Unwind_GetDataRelBase");
+        let imp_res = m.import("_Unwind_Resume");
+        let imp_write = m.import("write");
+        let f = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let _ = b.block();
+            let dso = b.slot(TY_PTR);
+            b.got_addr(dso, imp_dso);
+            let z = b.konst_new(TY_I64, 0);
+            let _ = b.call_ext(imp_bt, &[(TY_I64, z), (TY_PTR, dso)], Some(TY_I64));
+            let _ = b.call_ext(imp_del, &[(TY_PTR, dso)], None);
+            let _ = b.call_ext(imp_rel, &[(TY_PTR, dso)], Some(TY_I64));
+            let _ = b.call_ext(imp_write, &[(TY_I64, z), (TY_PTR, dso), (TY_I64, z)], Some(TY_I64));
+            let c = b.konst_new(TY_I64, 0);
+            let bb_trap = b.new_block();
+            let bb_ok = b.new_block();
+            b.jmp_nz(c, bb_trap);
+            b.br(bb_ok);
+            b.place(bb_trap);
+            let _ = b.call_ext(imp_res, &[(TY_PTR, dso)], None);
+            b.br(bb_ok);
+            b.place(bb_ok);
+            let r = b.konst_new(TY_I32, 0);
+            b.ret_val(TY_I32, r);
+            b.finish();
+        }
+        if is_shared {
+            m.entry_func = u32::MAX;
+            m.add_export("ci_ffi_fn", f);
+        } else {
+            m.entry_func = f.0;
+        }
+        m
+    };
+
+    for (musl_cfg, cdylib_cfg, tag) in [
+        (ElfConfig::AARCH64_LINUX_MUSL, ElfConfig::AARCH64_LINUX_CDYLIB, "a64"),
+        (ElfConfig::X86_64_LINUX_MUSL, ElfConfig::X86_64_LINUX_CDYLIB, "x86"),
+    ] {
+        // 1. Dynamic `LinuxMusl`: ONLY `libc.so`, ZERO `libgcc_s.so.1`, ZERO `UND __dso_handle`, ZERO `UND _Unwind_*`.
+        let mut m_musl = build_mod(false);
+        let (musl_bytes, _) = compile_bytes(&mut m_musl, musl_cfg).expect("musl elf");
+        let p_musl = std::env::temp_dir().join(format!("concorde_musl_uw_{tag}_{}.elf", std::process::id()));
+        std::fs::write(&p_musl, &musl_bytes).unwrap();
+        let ro_m = run_tool("llvm-readobj", &["--all"], &p_musl);
+        let dis_m = run_tool("llvm-objdump", &["-d"], &p_musl);
+        let _ = std::fs::remove_file(&p_musl);
+        assert!(ro_m.contains("Shared library: [libc.so]"), "musl must need libc.so:\n{ro_m}");
+        assert!(!ro_m.contains("libgcc_s.so.1"), "musl must NEVER load glibc libgcc_s.so.1:\n{ro_m}");
+        assert!(!ro_m.contains("libc.so.6"), "musl must NEVER load glibc libc.so.6:\n{ro_m}");
+        assert!(!ro_m.contains("__dso_handle"), "musl must not have UND __dso_handle:\n{ro_m}");
+        assert!(!ro_m.contains("_Unwind_"), "musl must not have UND _Unwind_*:\n{ro_m}");
+        assert!(!dis_m.contains("<unknown>") && !dis_m.contains("(bad)"), "bad insn in musl:\n{dis_m}");
+        if tag == "a64" {
+            assert!(dis_m.contains("mov\tw0, #0x5") && dis_m.contains("brk\t#0x1"), "missing a64 unwind stubs:\n{dis_m}");
+        } else {
+            assert!(dis_m.contains("movl\t$0x5, %eax") && dis_m.contains("ud2"), "missing x86 unwind stubs:\n{dis_m}");
+        }
+
+        // 2. GNU `cdylib`: `DT_NEEDED` includes `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`; ZERO `UND __dso_handle`.
+        let mut m_so = build_mod(true);
+        let (so_bytes, _) = compile_elf_cdylib_bytes(&mut m_so, cdylib_cfg, None).expect("cdylib elf");
+        let p_so = std::env::temp_dir().join(format!("concorde_cdylib_uw_{tag}_{}.so", std::process::id()));
+        std::fs::write(&p_so, &so_bytes).unwrap();
+        let ro_s = run_tool("llvm-readobj", &["--all"], &p_so);
+        let dis_s = run_tool("llvm-objdump", &["-d"], &p_so);
+        let _ = std::fs::remove_file(&p_so);
+        assert!(ro_s.contains("Shared library: [libc.so.6]"), "cdylib missing libc.so.6:\n{ro_s}");
+        assert!(ro_s.contains("Shared library: [libm.so.6]"), "cdylib missing libm.so.6:\n{ro_s}");
+        assert!(ro_s.contains("Shared library: [libgcc_s.so.1]"), "cdylib missing libgcc_s.so.1:\n{ro_s}");
+        assert!(!ro_s.contains("__dso_handle"), "cdylib must not have UND __dso_handle:\n{ro_s}");
+        assert!(ro_s.contains("_Unwind_Backtrace"), "cdylib resolves _Unwind_Backtrace from libgcc_s.so.1:\n{ro_s}");
+        assert!(!dis_s.contains("<unknown>") && !dis_s.contains("(bad)"), "bad insn in cdylib:\n{dis_s}");
+    }
 }

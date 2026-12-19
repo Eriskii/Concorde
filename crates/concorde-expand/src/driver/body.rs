@@ -115,7 +115,103 @@ pub struct StagedBodies {
     pub order: Vec<u32>,
 }
 
+/// A lazy, macro-free, item-free `FN_BODY` parsed on demand from an immutable `&Expander` (100% lock-free across all
+/// worker shards). When `toks` is `None`, `arena.tok_lo`/`tok_hi` and token payloads index `&ex.toks` directly; when
+/// `toks` is `Some(t)` (a deferred `DeferKind::Rules` body), they index `t` (`0..t.len()`) while `t.lo`/`t.hi` still
+/// index `&ex.src` directly.
+pub struct LazyBody {
+    pub arena: Arena,
+    pub toks: Option<Toks>,
+}
+
 impl Expander {
+    /// Lock-free read-only parser for a lazy macro-free `FN_BODY` leaf (`Options::lazy_std_bodies`).
+    /// Parses plain leaves directly from `&self.toks[lo..hi]` (shifting node token indices by `+lo`) and deferred
+    /// `DeferKind::Rules` leaves by transcribing into a local `Toks` buffer via `expand_region_into_local`.
+    pub fn parse_lazy_body_ro(
+        &self,
+        syn: &mut crate::syntax_glue::Syn,
+        scr: &mut crate::expand::ExpandScratch,
+        leaf: u32,
+    ) -> Result<Option<LazyBody>, String> {
+        let i = leaf as usize;
+        if self.dead[i] != 0 || self.arena.kind(i) != k::FN_BODY {
+            return Ok(None);
+        }
+        let (lo, hi) = (self.arena.tok_lo[i] as usize, self.arena.tok_hi[i] as usize);
+        if let Some(d) = self.deferred_at(lo as u32) {
+            let dr = self.deferred[d];
+            let e = self.expansions[dr.exp as usize];
+            match dr.kind {
+                DeferKind::Rules { pc, n, depth, stack } => {
+                    let rec = crate::plan::DeferRec { out_off: 0, pc, n, depth, stack: 0 };
+                    let st = &self.defer_stack[stack as usize..(stack + 2 * depth) as usize];
+                    let mut local = Toks::default();
+                    crate::expand::expand_region_into_local(
+                        &self.prog,
+                        e.arm,
+                        &self.toks,
+                        &self.src,
+                        (e.args.0 as usize, e.args.1 as usize),
+                        e.ctx_base,
+                        scr,
+                        &rec,
+                        st,
+                        &mut local,
+                    )
+                    .map_err(|err| format!("lazy deferred body: {err:?}"))?;
+                    let parsed = syn.parse_cols(
+                        &local.kind,
+                        &local.flags,
+                        &local.aux,
+                        &[0],
+                        &[crate::parse::ENTRY_BLOCK],
+                        true,
+                    )?;
+                    if !parsed.errors.is_empty() {
+                        return Ok(None);
+                    }
+                    let arena = parsed.arena.into_arena();
+                    if arena.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(LazyBody { arena, toks: Some(local) }));
+                }
+                DeferKind::Derive { .. } => return Ok(None),
+            }
+        }
+        let parsed = syn.parse_cols(
+            &self.toks.kind[lo..hi],
+            &self.toks.flags[lo..hi],
+            &self.toks.aux[lo..hi],
+            &[0],
+            &[crate::parse::ENTRY_BLOCK],
+            true,
+        )?;
+        if !parsed.errors.is_empty() {
+            return Ok(None);
+        }
+        let mut arena = parsed.arena.into_arena();
+        if arena.is_empty() {
+            return Ok(None);
+        }
+        let dt = lo as u32;
+        if dt != 0 {
+            for v in &mut arena.tok_lo {
+                *v = v.wrapping_add(dt);
+            }
+            for v in &mut arena.tok_hi {
+                *v = v.wrapping_add(dt);
+            }
+            for (h, pl) in arena.head.iter().zip(arena.payload.iter_mut()) {
+                if Arena::payload_is_token_of(*h, *pl) {
+                    *pl = pl.wrapping_add(dt);
+                }
+            }
+        }
+        Ok(Some(LazyBody { arena, toks: None }))
+    }
+
     /// Parses the body leaves (`FN_BODY`, `CONST_INIT`) that were not parsed yet into segments under them. A leaf
     /// whose tokens were left out of an expansion (`defer`) is transcribed first: this is `materialize_bodies`.
     /// It is `stage_bodies`, one `parse_fragments` call, then `attach_bodies`.
@@ -127,6 +223,26 @@ impl Expander {
         let parsed = syn.parse_fragments(&self.toks, st.lo, st.hi, &st.starts, &st.entries)?;
         self.attach_bodies(&st, &parsed);
         Ok(st.order.len())
+    }
+
+    /// Parses and macro-expands a single lazy body leaf on demand (serial staging, zero pool wakeups, hitting
+    /// `Syn`'s zero-`PageBuf` `FileParser::parse_pieces` fast path), returning its body root node.
+    pub fn materialize_body_one(&mut self, syn: &mut dyn FragParser, leaf: u32) -> Result<Option<u32>, String> {
+        if let Some(&root) = self.body_root.get(&leaf) {
+            return Ok(Some(root));
+        }
+        if self.dead[leaf as usize] != 0 {
+            return Ok(None);
+        }
+        let first_seg = self.arena.len();
+        let st = self.stage_bodies_serial(&[leaf])?;
+        if st.order.is_empty() {
+            return Ok(self.body_root.get(&leaf).copied());
+        }
+        let parsed = syn.parse_fragments(&self.toks, st.lo, st.hi, &st.starts, &st.entries)?;
+        self.attach_bodies(&st, &parsed);
+        self.expand_in_bodies(first_seg, syn, BodyStats::default())?;
+        Ok(self.body_root.get(&leaf).copied())
     }
 
     /// `stage_bodies` one leaf at a time on this thread: the twin the parallel version (`stage.rs`) must equal.

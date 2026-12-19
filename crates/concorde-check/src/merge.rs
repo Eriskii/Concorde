@@ -59,6 +59,12 @@ pub struct Delta {
 }
 
 impl Delta {
+    /// True if this delta holds no new types, lists, or renumbered closures.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tys.is_empty() && self.lists.is_empty() && self.closures.is_empty()
+    }
+
     fn list(&self, i: usize) -> (Lk, &[u32]) {
         let (lk, at, n) = self.lists[i];
         (lk, &self.words[at as usize..(at + n) as usize])
@@ -488,6 +494,11 @@ pub struct ImportState {
 }
 
 impl ImportState {
+    #[inline]
+    pub(crate) fn new(base: Base, closure_base: u32) -> ImportState {
+        ImportState { base, next_closure: closure_base, closure_base }
+    }
+
     /// The closure def the import gives out next (every one before it, from its `closure_base` on, is taken): a check
     /// into the destination that no import renumbers takes its closures' numbers from here and moves it past them
     /// (`Chk::closure_next`, the signature consts').

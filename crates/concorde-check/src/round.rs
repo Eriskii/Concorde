@@ -21,10 +21,35 @@ impl<'w> Chk<'w> {
     pub fn new_with_scratch(
         f: &'w Facts,
         w: &'w World,
+        s: Solver<'w>,
+        lang: &'w Lang,
+        bodies: Vec<&'w Body>,
+        sc: ChkScratch,
+    ) -> Chk<'w> {
+        Self::new_with_scratch_inner(f, w, s, lang, bodies, sc, false)
+    }
+
+    /// Like [`Chk::new_with_scratch`], keeping the concrete `ParamEnv`-keyed solver caches (`oblig_ok`, `deref_cache`,
+    /// `proj_cache`, `trait_eval_cache`) warm across single-body on-demand checks within the same crate and `Solver`.
+    pub(crate) fn new_with_scratch_warm(
+        f: &'w Facts,
+        w: &'w World,
+        s: Solver<'w>,
+        lang: &'w Lang,
+        bodies: Vec<&'w Body>,
+        sc: ChkScratch,
+    ) -> Chk<'w> {
+        Self::new_with_scratch_inner(f, w, s, lang, bodies, sc, true)
+    }
+
+    fn new_with_scratch_inner(
+        f: &'w Facts,
+        w: &'w World,
         mut s: Solver<'w>,
         lang: &'w Lang,
         bodies: Vec<&'w Body>,
         mut sc: ChkScratch,
+        keep_solver_caches: bool,
     ) -> Chk<'w> {
         let mut bi = Vec::with_capacity(bodies.len());
         let mut n = 0u32;
@@ -245,7 +270,7 @@ impl<'w> Chk<'w> {
                         || lang.deref == NONE
                         || sc.tmp.bound_traits.contains(&lang.deref)
                         || sc.tmp.bound_traits.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS));
-                if sibling_only {
+                if sibling_only && bodies.len() > 1 {
                     last_tr_key = (m, imp);
                     last_has_deref_pred = hdp;
                     match &out {
@@ -346,10 +371,12 @@ impl<'w> Chk<'w> {
         sc.coerce_to.clear();
         sc.expect_at.clear();
         sc.opaque_vars.clear();
-        sc.oblig_ok.clear();
-        sc.deref_cache.clear();
-        sc.proj_cache.clear();
-        sc.trait_eval_cache.clear();
+        if !keep_solver_caches || !single_krate {
+            sc.oblig_ok.clear();
+            sc.deref_cache.clear();
+            sc.proj_cache.clear();
+            sc.trait_eval_cache.clear();
+        }
         sc.errs.clear();
         Chk {
             f,

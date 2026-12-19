@@ -97,7 +97,7 @@ impl LoadOptions {
             proc_macro: false,
             test: false,
             stream: true,
-            split_bytes: 256 << 10,
+            split_bytes: 128 << 10,
             target: TargetSpec::HOST,
             capacity: Capacity::default(),
         }

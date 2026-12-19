@@ -30,7 +30,7 @@ use crate::hygiene::Hygiene;
 use crate::program::Program;
 use crate::tok::*;
 
-pub use body::{BodyStats, StagedBodies};
+pub use body::{BodyStats, LazyBody, StagedBodies};
 pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
 pub use harness::HarnessCfg;

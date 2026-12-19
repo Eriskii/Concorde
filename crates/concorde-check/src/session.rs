@@ -5,6 +5,7 @@
 
 use crate::cx::{Chk, Lang};
 use crate::facts::Facts;
+use crate::on_demand::{OnDemand, ShardCheckCache};
 use crate::typed::TypedBody;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
@@ -28,6 +29,12 @@ pub struct Session<'w> {
     pub closed: bool,
     /// Bodies of another world, rewritten into this one on first use (`body`; `remap::LazyBodies`).
     pub lazy: Option<Arc<crate::remap::LazyBodies>>,
+    /// Demand-driven lock-free checker for unchecked `std`/registry bodies (`on_demand::OnDemand`).
+    pub on_demand: Option<Arc<OnDemand>>,
+    /// Per-session materialized on-demand bodies (with non-empty deltas imported into this shard's `Tcx`).
+    local_typed: FxMap<u32, Arc<TypedBody>>,
+    /// Per-session reused per-crate solvers, scratch buffers, and lazy body parser for on-demand checking.
+    od_cache: ShardCheckCache<'w>,
     /// True for the owning `Session::new` (joins checker background drop threads on drop), false for `Session::share`.
     is_root: bool,
 }
@@ -91,16 +98,56 @@ impl<'w> Session<'w> {
             ms: 0.0,
             closed: false,
             lazy: None,
+            on_demand: None,
+            local_typed: FxMap::default(),
+            od_cache: ShardCheckCache::default(),
             is_root: true,
         }
     }
 
-    /// The typed body of `def`: this session's, else the other world's (`lazy`).
-    pub fn body(&self, def: u32) -> Option<Arc<TypedBody>> {
-        match self.typed.get(&def) {
-            Some(tb) => Some(tb.clone()),
-            None => self.lazy.as_ref()?.get(def),
+    /// Enables demand-driven checking for bodies absent from `self.typed` (e.g. `std`/registry crates).
+    pub fn set_on_demand(&mut self, od: Arc<OnDemand>) {
+        self.on_demand = Some(od);
+        self.closed = true;
+    }
+
+    /// Closure owner `(owner_def, closure_node)` for closure stand-in `def` (eager `self.closures` + `on_demand`).
+    #[inline]
+    pub fn closure(&self, def: u32) -> Option<(u32, u32)> {
+        if let Some(&v) = self.closures.get(&def) {
+            return Some(v);
         }
+        self.on_demand.as_ref()?.closure(def)
+    }
+
+    /// The typed body of `def`: eager `typed`, shard-local materialized on-demand bodies, `lazy` (other world),
+    /// or zero-delta `on_demand` bodies.
+    pub fn body(&self, def: u32) -> Option<Arc<TypedBody>> {
+        if let Some(tb) = self.typed.get(&def) {
+            return Some(tb.clone());
+        }
+        if let Some(tb) = self.local_typed.get(&def) {
+            return Some(tb.clone());
+        }
+        if let Some(tb) = self.lazy.as_ref().and_then(|l| l.get(def)) {
+            return Some(tb);
+        }
+        self.on_demand.as_ref()?.get_closed(def)
+    }
+
+    /// Like [`Session::body`], checking and materializing `def` into `tcx` on demand when `on_demand` is active
+    /// (identical to `self.body(def)` when `on_demand` is `None`).
+    #[inline]
+    pub fn body_or_check(&mut self, tcx: &mut Tcx, prov: &Provider<'_>, def: u32) -> Option<Arc<TypedBody>> {
+        if let Some(tb) = self.body(def) {
+            return Some(tb);
+        }
+        if self.on_demand.is_none() || self.missing.contains_key(&def) {
+            return None;
+        }
+        let mut p = *prov;
+        let _ = self.ensure(tcx, &mut p, &[def]);
+        self.body(def)
     }
 
     fn run_wave(&mut self, tcx: &mut Tcx, bodies: &[crate::ast::Body]) -> Vec<TypedBody> {
@@ -180,17 +227,27 @@ impl<'w> Session<'w> {
         self.closed = true;
     }
 
-    /// Another session over the same typed bodies (for a lowering shard on another thread): shares the bodies, has
-    /// its own `missing` set and counters.
+    /// Another session over the same typed bodies (for a lowering shard on another thread): shares the bodies and
+    /// `on_demand` checker, with its own `missing` set, `local_typed` cache, and reused on-demand solver/scratch.
     pub fn share(&self) -> Session<'w> {
-        let mut s = Session::new(self.f, self.w);
-        s.is_root = false;
-        s.typed = self.typed.clone();
-        s.closures = self.closures.clone();
-        s.sig_consts = self.sig_consts.clone();
-        s.closed = self.closed;
-        s.lazy = self.lazy.clone();
-        s
+        let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        Session {
+            f: self.f,
+            w: self.w,
+            lang: self.lang.clone(),
+            spare: Some(spare),
+            typed: self.typed.clone(),
+            closures: self.closures.clone(),
+            sig_consts: self.sig_consts.clone(),
+            missing: FxMap::default(),
+            ms: 0.0,
+            closed: self.closed,
+            lazy: self.lazy.clone(),
+            on_demand: self.on_demand.clone(),
+            local_typed: FxMap::default(),
+            od_cache: ShardCheckCache::default(),
+            is_root: false,
+        }
     }
 
     /// Checks `bodies` (prepared) as one wave over `tcx` (the interner all type ids live in) and records the results.
@@ -221,19 +278,37 @@ pub struct Provider<'a> {
 }
 
 impl Session<'_> {
-    /// Notes the defs in `defs` that have no typed body. Bodies are checked in one batch before lowering
-    /// (`fill`), so a session that was not filled has nothing to offer: that is an error.
-    pub fn ensure(&mut self, _tcx: &mut Tcx, _prov: &mut Provider<'_>, defs: &[u32]) -> Result<(), String> {
-        let need: Vec<u32> =
-            defs.iter().copied().filter(|d| !self.typed.contains_key(d) && !self.missing.contains_key(d)).collect();
-        if need.is_empty() {
-            return Ok(());
-        }
-        if !self.closed {
-            return Err("bodies are checked in one batch before lowering (Session::fill)".into());
-        }
-        for d in need {
-            self.missing.insert(d, ());
+    /// Ensures every def in `defs` has its typed body materialized in this session (checking/importing it via
+    /// `on_demand` when enabled, or marking it missing when closed without `on_demand`).
+    pub fn ensure(&mut self, tcx: &mut Tcx, prov: &mut Provider<'_>, defs: &[u32]) -> Result<(), String> {
+        let od = self.on_demand.clone();
+        for &d in defs {
+            if self.typed.contains_key(&d)
+                || self.local_typed.contains_key(&d)
+                || self.missing.contains_key(&d)
+                || self.lazy.as_ref().is_some_and(|l| l.get(d).is_some())
+            {
+                continue;
+            }
+            if let Some(ref od) = od {
+                if od.get_closed(d).is_some() {
+                    continue;
+                }
+                match od.check_and_materialize(d, self.f, self.w, prov, tcx, &mut self.od_cache) {
+                    Some((tb, is_closed)) => {
+                        if !is_closed {
+                            self.local_typed.insert(d, tb);
+                        }
+                    }
+                    None => {
+                        self.missing.insert(d, ());
+                    }
+                }
+            } else if self.closed {
+                self.missing.insert(d, ());
+            } else {
+                return Err("bodies are checked in one batch before lowering (Session::fill)".into());
+            }
         }
         Ok(())
     }

@@ -251,6 +251,7 @@ pub(crate) struct CxGarbage {
     inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
     fx_scratch: Option<crate::fx::FxScratch>,
     sess_lazy: Option<std::sync::Arc<concorde_check::remap::LazyBodies>>,
+    sess_on_demand: Option<std::sync::Arc<concorde_check::on_demand::OnDemand>>,
     sess_typed: std::sync::Arc<FxMap<u32, std::sync::Arc<concorde_check::typed::TypedBody>>>,
     sess_closures: std::sync::Arc<FxMap<u32, (u32, u32)>>,
     tls: FxMap<u32, Rc<TL>>,
@@ -308,6 +309,7 @@ impl<'a> Cx<'a> {
             inst_cache_1: std::mem::take(&mut self.inst_cache_1),
             fx_scratch: self.fx_scratch.take(),
             sess_lazy: self.sess.lazy.take(),
+            sess_on_demand: self.sess.on_demand.take(),
             sess_typed: std::mem::take(&mut self.sess.typed),
             sess_closures: std::mem::take(&mut self.sess.closures),
             tls: std::mem::take(&mut self.tls),
@@ -519,6 +521,13 @@ impl<'a> Cx<'a> {
         (key.kind, key.def, h)
     }
 
+    /// Returns the checked body of `def`, checking it on demand (and materializing any type delta into this shard's
+    /// `Tcx`) when `Session::on_demand` is active.
+    #[inline]
+    pub(crate) fn body_or_check(&mut self, def: u32) -> Option<std::sync::Arc<TypedBody>> {
+        self.sess.body_or_check(&mut self.lc.tcx.solver.tcx, &self.prov, def)
+    }
+
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
     pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
         let tb = match self.sess.body(def) {
@@ -687,7 +696,7 @@ impl<'a> Cx<'a> {
                 }
             }
             kind::CLOSURE | kind::CORO | kind::CORO_MOVE => {
-                let Some(&(owner, node)) = self.sess.closures.get(&key.def) else { return true };
+                let Some((owner, node)) = self.sess.closure(key.def) else { return true };
                 if let Some(o) = own(self, owner) {
                     return o;
                 }

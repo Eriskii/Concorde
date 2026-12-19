@@ -28,8 +28,9 @@ unsafe impl Send for PrepRo<'_> {}
 /// What `tables_and_sources` gives back.
 pub(crate) type Fetched = (Tables, BodySrc, Option<Flat>, Option<concorde_resolve::bodies::BodyRes>);
 
-/// What the driver picks of the tables: per crate whether the program links it, and the defs with a body.
-pub(crate) type Pick = (Vec<bool>, Vec<u32>);
+/// What the driver picks of the tables: per crate whether the program links it, the defs to check eagerly, and the
+/// total body-bearing def count across all linked crates (invariant under `check_only` / on-demand checking).
+pub(crate) type Pick = (Vec<bool>, Vec<u32>, usize);
 
 /// Builds solver tables alongside `BodySrc`, `prepare_flat_ahead`, and `world.body_paths()`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -63,7 +64,7 @@ pub(crate) fn tables_and_sources(
             let (bodies, flat_res) = std::thread::scope(|scope| {
                 let h = scope.spawn(move || {
                     let (w, src_r) = ro.parts();
-                    let (info, (_, defs)) = picked_r.wait().as_ref()?;
+                    let (info, (_, defs, _)) = picked_r.wait().as_ref()?;
                     let _s = trace::span("bodies prep: beside body_paths & tables");
                     let refs = WorldRefs {
                         corpus: &w.corpus,

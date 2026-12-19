@@ -21,29 +21,44 @@ impl Ahead {
     /// The modules of `shards` shards (with their initial op/block pages prefaulted off the critical path so shards
     /// don't contend on macOS `vm_map_lock` at `t = 0`) and the starting context's scratch.
     pub fn make(ctx: &concorde_gpu::MetalContext, shards: usize) -> Ahead {
-        Self::make_for(ctx, shards, 0)
+        Self::make_for(ctx, shards, 1)
     }
 
-    /// Like `make`, sizing per-shard virtual capacities for a graph with `n_roots` roots (`shards::shard_caps_for`)
-    /// so multi-hundred-crate builds reuse all pre-allocated shard modules without reallocation.
+    /// Like `make`, sizing per-shard virtual capacities for a graph with `n_roots` roots (`shards::shard_caps_for`).
     pub fn make_for(ctx: &concorde_gpu::MetalContext, shards: usize, n_roots: usize) -> Ahead {
+        Self::make_for_world(ctx, shards, n_roots, 0)
+    }
+
+    /// Like `make_for`, also taking the linked world's total def count `n_defs` (`shards::shard_caps_for_world`) so
+    /// `main_only_lower` (`n_roots == 0`) uses lean `MAIN_ONLY_*` (`-414 MiB` Metal buffers) on `<= 200k`-def worlds
+    /// while scaling up front for `selfhost` (`~260k` defs) and `bevy` (`~750k` defs) with zero reallocation.
+    pub fn make_for_world(
+        ctx: &concorde_gpu::MetalContext,
+        shards: usize,
+        n_roots: usize,
+        n_defs: usize,
+    ) -> Ahead {
         const PAGE: usize = 16 << 10;
-        const PREFAULT_OPS_BYTES: usize = 256 << 10;
-        const PREFAULT_BLKS_BYTES: usize = 64 << 10;
+        let lean_main_only = n_roots == 0 && n_defs <= crate::shards::MAIN_ONLY_MAX_DEFS;
+        let (prefault_ops_bytes, prefault_blks_bytes) = if lean_main_only {
+            (64 << 10, 16 << 10)
+        } else {
+            (256 << 10, 64 << 10)
+        };
         let _span = concorde_cpu::trace::span("lowering's shard modules and scratch (ahead)");
         let shard_modules = if shards > 1 {
-            let caps = crate::shards::shard_caps_for(1 << 14, shards, n_roots);
+            let caps = crate::shards::shard_caps_for_world(1 << 14, shards, n_roots, n_defs);
             (0..shards)
                 .map_while(|_| {
                     let mut m = ModuleBuf::new(ctx, caps).ok()?;
                     let ops = m.ops.as_mut_slice();
-                    let n_ops = ops.len().min(PREFAULT_OPS_BYTES / std::mem::size_of::<concorde_codegen::ir::Op>());
+                    let n_ops = ops.len().min(prefault_ops_bytes / std::mem::size_of::<concorde_codegen::ir::Op>());
                     let step = PAGE / std::mem::size_of::<concorde_codegen::ir::Op>();
                     for o in ops[..n_ops].iter_mut().step_by(step) {
                         *o = Default::default();
                     }
                     let blks = m.block_first_op.as_mut_slice();
-                    let n_blks = blks.len().min(PREFAULT_BLKS_BYTES / std::mem::size_of::<u32>());
+                    let n_blks = blks.len().min(prefault_blks_bytes / std::mem::size_of::<u32>());
                     for b in blks[..n_blks].iter_mut().step_by(PAGE / std::mem::size_of::<u32>()) {
                         *b = 0;
                     }

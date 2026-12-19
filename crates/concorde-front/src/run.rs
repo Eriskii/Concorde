@@ -54,6 +54,11 @@ pub struct Options {
     /// records go to `World::bodies`, and those of type paths into the header path table before collect, so the
     /// headers of items declared inside bodies resolve.
     pub bodies: bool,
+    /// With `bodies`: skip eagerly parsing, macro-expanding, and splicing pure-expression, item-free `FN_BODY` leaves
+    /// of std-graph crates (leaving their token ranges intact in `Expander` for on-demand materialization when
+    /// reachable). 100% of user/library crates, 100% of `CONST_INIT`/`STATIC`/`REUSE`, and 100% of item/use/macro-
+    /// bearing `std` bodies are still eagerly parsed and spliced.
+    pub lazy_std_bodies: bool,
     /// With `bodies`: leave every body's paths to the caller (`World::body_paths`, on the thread that owns the Metal
     /// context, about 20 ms of GPU time with the CPU idle), which can build the solver world and its tables on other
     /// threads meanwhile (`concorde_check::prep::prepare_world_beside`). The front still runs the header pass, so
@@ -86,6 +91,7 @@ impl Options {
             harness: None,
             lazy: false,
             bodies: false,
+            lazy_std_bodies: false,
             defer_body_paths: false,
             threads: 0,
             max_rounds: 200,
@@ -399,6 +405,32 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut ld = load(opts)?;
     tm.load = ms(t);
     drop(span);
+    if trace::front("")
+        && let Some(st) = &ld.stats.stream
+    {
+        let th = st.threads.max(1) as f64;
+        eprintln!(
+            "[front] load {:.1} ms (job {:.1} files_done {:.1} | {th:.0}T avg: read {:.1} lex {:.1} trees {:.1} walk {:.1} kids {:.1} graph {:.1} parse {:.1} analyze {:.1} place {:.1} idle {:.1} | merge {:.1} tables {:.1} | gpu_lex_files {} | placed now/late {}/{})",
+            tm.load,
+            st.job_ms,
+            st.files_done_ms,
+            st.read_ms / th,
+            st.lex_ms / th,
+            st.trees_ms / th,
+            st.walk_ms / th,
+            st.kids_ms / th,
+            st.graph_ms / th,
+            st.parse_ms / th,
+            st.analyze_ms / th,
+            st.place_ms / th,
+            st.idle_ms / th,
+            st.merge_ms,
+            st.tables_ms,
+            concorde_load::gpu_lex_files_count(),
+            st.placed_now,
+            st.placed_late,
+        );
+    }
     load_syntax_errors(&ld)?;
 
     // The device exists by now (it was created while the loader ran). The splice's destination columns are allocated
@@ -425,9 +457,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
     }
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
-    // the loaded nodes and 0.4x the tokens; bodies another 2.1x the nodes and 0.6x the tokens (the std graph).
-    let g = if opts.bodies {
+    // the loaded nodes and 0.4x the tokens; full eager bodies add another 2.1x nodes and 0.6x tokens, while
+    // `lazy_std_bodies` only parses item/const/user bodies (~0.4x nodes, ~0.2x tokens, saving ~350 MB RSS).
+    let g = if opts.bodies && !opts.lazy_std_bodies {
         Growth { nodes: (40, 36), toks: (25, 21) }
+    } else if opts.bodies {
+        Growth { nodes: (36, 27), toks: (24, 18) }
     } else {
         Growth { nodes: (20, 18), toks: (20, 15) }
     };
@@ -474,8 +509,11 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let span = trace::span("front: expander start, early body batch");
     let ts = Instant::now();
     // Overlap `ex.start()` (CPU cfg+scan of loaded roots) with GPU syntax parser setup (`register` + `Parser::new`).
-    let want_gpu_parser =
-        opts.bodies && caps.has_gpu() && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu");
+    // Skip `Early::start` when `lazy_std_bodies` is active (the ~40k pure std fn bodies it pre-parses are skipped).
+    let want_gpu_parser = opts.bodies
+        && !opts.lazy_std_bodies
+        && caps.has_gpu()
+        && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu");
     let gpu_parser = if want_gpu_parser {
         std::thread::scope(|s| {
             let h = s.spawn(|| ex.start());
@@ -556,9 +594,14 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
             let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-            let room = Some((ld.n_tokens / 2, ld.n_nodes * 2));
+            let room = Some(if opts.lazy_std_bodies {
+                (ld.n_tokens / 6, ld.n_nodes / 2)
+            } else {
+                (ld.n_tokens / 2, ld.n_nodes * 2)
+            });
             let skip = ex.pm_dependent_crates();
-            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, &mut || {
+            let lazy = lazy_std_crates(opts, &map, ex.crates.len());
+            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, &lazy, &mut || {
                 finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
             })?;
             tm.bodies = ms(tb);
@@ -624,8 +667,13 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        let room = (!pm_split).then_some((ld.n_tokens / 2, ld.n_nodes * 2));
-        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], &mut || {
+        let room = (!pm_split).then_some(if opts.lazy_std_bodies {
+            (ld.n_tokens / 6, ld.n_nodes / 2)
+        } else {
+            (ld.n_tokens / 2, ld.n_nodes * 2)
+        });
+        let lazy = lazy_std_crates(opts, &map, ex.crates.len());
+        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], &lazy, &mut || {
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
         })?;
         tm.bodies += ms(t);
@@ -644,4 +692,16 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // The program's world of a shared build may need only its own bodies' paths.
     let own = program_lo.filter(|_| opts.share.as_ref().is_some_and(|s| s.own_bodies_only));
     world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), side)
+}
+
+/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): only std-graph
+/// crates (`0..STD_GRAPH.len()` in the loader), never user or library crates.
+fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -> Vec<bool> {
+    if !opts.lazy_std_bodies {
+        return vec![];
+    }
+    let std_n = concorde_load::graph::STD_GRAPH.len();
+    (0..n_crates)
+        .map(|c| map.to_load.get(c).is_some_and(|&ld_c| (ld_c as usize) < std_n))
+        .collect()
 }

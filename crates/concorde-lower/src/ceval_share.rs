@@ -132,7 +132,7 @@ impl Cx<'_> {
         {
             return None;
         }
-        let tb = self.sess.body(key.def)?;
+        let tb = self.body_or_check(key.def)?;
         if tb.unsupported.is_some() {
             return None;
         }

@@ -557,7 +557,7 @@ impl Cx<'_> {
             }
             if self.tkind(x) == tk::CLOSURE {
                 let def = self.ent(x)[1];
-                if let Some(&(owner, node)) = self.sess.closures.get(&def)
+                if let Some((owner, node)) = self.sess.closure(def)
                     && let Ok(tb) = self.body_of(owner)
                 {
                     let b = &tb.body;

@@ -18,6 +18,39 @@ use concorde_cpu::trace;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+/// Whether eager type checking covers all linked crates (`CONCORDE_CHECK_ALL=1`) instead of restricting to `own`
+/// crates on `concorde check` (and on-demand builds).
+pub(crate) fn check_all_env() -> bool {
+    std::env::var_os("CONCORDE_CHECK_ALL").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Whether lowering uses full non-generic root enumeration (`CONCORDE_LOWER_ALL=1`) instead of reachability-only
+/// lowering (`roots = vec![]`).
+pub(crate) fn lower_all_env() -> bool {
+    std::env::var_os("CONCORDE_LOWER_ALL").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Whether lowering uses reachability-only roots (`roots = vec![]`) for `cfg`: enabled on normal non-`keep_going`
+/// `Bin` builds (including `--test` and `build.rs`) unless `CONCORDE_LOWER_ALL=1` is set; keeps full `roots_of` for
+/// `keep_going` / `scoreboard`, `Cdylib`, `Staticlib`, shared-world `host`, and standalone `pm_host`.
+pub(crate) fn use_main_only_lower(cfg: &Cfg, keep: bool, lower_all: bool) -> bool {
+    !lower_all && !cfg.keep_going && cfg.output_kind == OutputKind::Bin && !keep && !cfg.pm_host
+}
+
+/// Whether `std`/registry bodies are type-checked on demand during reachability-only lowering (`OnDemand`) while the
+/// eager check covers only `own` crates (user + non-registry local libs): normal standalone `Bin` builds unless
+/// `CONCORDE_CHECK_ALL=1` / `CONCORDE_LOWER_ALL=1` / `--keep-going`; never on shared-world builds.
+pub(crate) fn use_on_demand(cfg: &Cfg, keep: bool, shared: bool) -> bool {
+    !cfg.check_only && !shared && use_main_only_lower(cfg, keep, lower_all_env()) && !check_all_env()
+}
+
+/// Whether the eager check covers only `own` crates (`concorde check`, or `use_on_demand`): the front's side job then
+/// skips flattening every `std` body ahead (`PreFlat`).
+pub(crate) fn eager_own_only(cfg: &Cfg, keep: bool, shared: bool) -> bool {
+    let own_only_check = cfg.check_only && !keep && !cfg.pm_host && !cfg.keep_going && !check_all_env();
+    own_only_check || use_on_demand(cfg, keep, shared)
+}
+
 /// What `back` returns: the user crate's source files (dep-info) and, for a shared-world macro host, the Metal
 /// context, loader output, expander, and typed bodies handed to the program's build.
 pub(crate) struct BackOut {
@@ -104,14 +137,20 @@ pub(crate) fn back(
         .filter(|((_, m), _)| !crate::libs::in_registry(&m.root))
         .filter_map(|(_, id)| *id)
         .collect();
+    let own: Vec<u32> = std::iter::once(user).chain(own_libs).collect();
+    let own_only_check = check_only && !cfg.keep_going && !check_all_env();
+    let on_demand = use_on_demand(cfg, keep, from_host.is_some());
+    let eager_own = own_only_check || on_demand;
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let env_phase = EnvPhase::start(cfg.threads);
     let specs = &world.corpus.specs;
     let host_typed = from_host.as_ref().map(|h| &*h.typed);
     let host_defs_cell: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let own_ref = &own;
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
         let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
         let all = body_defs(f, sw, &linked);
+        let total_body_defs = all.len();
         let defs = match host_typed {
             Some(h) => {
                 let mut defs = Vec::with_capacity(all.len() / 8 + 64);
@@ -119,16 +158,19 @@ pub(crate) fn back(
                 for d in all {
                     if h.contains_key(&d) {
                         hdefs.push(d);
-                    } else {
+                    } else if !eager_own || f.krate.get(d as usize).is_some_and(|k| own_ref.contains(k)) {
                         defs.push(d);
                     }
                 }
                 let _ = host_defs_cell.set(hdefs);
                 defs
             }
+            None if eager_own => {
+                all.into_iter().filter(|&d| f.krate.get(d as usize).is_some_and(|k| own_ref.contains(k))).collect()
+            }
             None => all,
         };
-        (linked, defs)
+        (linked, defs, total_body_defs)
     };
     let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side);
     env_phase.mark_tables_done();
@@ -153,7 +195,8 @@ pub(crate) fn back(
         sc.stage_sub(k, *v);
     }
 
-    let (sw, tcx, (linked, defs)) = env_phase.early().get().expect("the tables put the solver world");
+    let (sw, tcx, (linked, defs, total_body_defs)) = env_phase.early().get().expect("the tables put the solver world");
+    let total_body_defs = *total_body_defs;
     let host_defs: Vec<u32> = host_defs_cell.into_inner().unwrap_or_default();
     let (defs, host_defs) = (defs.as_slice(), host_defs.as_slice());
     let host_n_real = from_host.as_ref().map_or(0, |h| h.n_real);
@@ -161,12 +204,8 @@ pub(crate) fn back(
     sc.crates = world.corpus.specs.iter().zip(linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
     let want_score =
         cfg.timings || (cfg.keep_going && !cfg.pm_host) || std::env::var_os("CONCORDE_FAIL_LIST").is_some();
-    let main_only_lower = cfg.build_script
-        && !cfg.keep_going
-        && cfg.test.is_none()
-        && cfg.output_kind == OutputKind::Bin
-        && !keep
-        && !cfg.pm_host;
+    let main_only_lower = use_main_only_lower(cfg, keep, lower_all_env());
+    let run_host_pass2 = host.is_some_and(|h| h.pass2);
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
@@ -249,9 +288,13 @@ pub(crate) fn back(
                 env_phase.later(),
                 host_defs,
                 &from_host_def,
+                &own,
+                own_only_check,
+                total_body_defs,
                 host.is_some_and(|h| h.lowering),
+                run_host_pass2,
                 check_only,
-                main_only_lower,
+                main_only_lower || (keep && !run_host_pass2),
                 want_score,
                 cfg.target.is_macho().then_some(lib_krates.as_ref()),
             )
@@ -280,15 +323,15 @@ pub(crate) fn back(
     } = checked.unwrap();
     p.tcx = new_tcx;
     let adt_ms = adts.1;
-    let (mut adts_opt, adts_bg) = if host.is_some_and(|h| h.lowering) && !check_only {
-        let a = adts.0;
+    let (mut adts_opt, adts_bg) = if run_host_pass2 && !check_only {
+        let a = adts.0.expect("ADT table");
         let h = std::thread::spawn(move || {
             let b = a.clone();
             (a, b)
         });
         (None, Some(h))
     } else {
-        (Some(adts.0), None)
+        (adts.0, None)
     };
     let mut deferred_drops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
     let defer_prep_drops = !keep && !cfg.pm_host && shared.ordered.len() <= 120_000;
@@ -303,7 +346,9 @@ pub(crate) fn back(
             deferred_drops.push(Box::new(pre));
         }
     }
-    if defer_prep_drops {
+    if on_demand {
+        // Kept for `OnDemand`, which prepares `std` bodies during lowering from the GPU body-path records.
+    } else if defer_prep_drops {
         deferred_drops.push(Box::new(std::mem::take(&mut src.leaf_rec)));
     } else {
         drop(src.gpu.take());
@@ -385,7 +430,6 @@ pub(crate) fn back(
         show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
     }
     // Type errors in the user crate and its path libraries fail the build (docs/TYPES.md, rules 240-259).
-    let own: Vec<u32> = std::iter::once(user).chain(own_libs).collect();
     if !(cfg.pm_host && cfg.keep_going && !cfg.timings) {
         let places = crate::errors::Places { ex: &world.ex, merged_old: &world.merged_old, user_file: &cfg.file };
         let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
@@ -462,6 +506,14 @@ pub(crate) fn back(
     let n_sig = sig.len() + sess.sig_consts.len();
     sess.check_sig_consts(&mut p.tcx, sig);
     fingerprint("signature consts", &p.tcx, &p.sworld, std::iter::empty());
+    // `std`/registry bodies the eager check skipped are checked when lowering first reaches them (`OnDemand`), over
+    // the interner as lowering starts from it (frozen so every shard shares its prefix).
+    let od = on_demand.then(|| {
+        p.tcx.freeze();
+        let od = concorde_check::on_demand::OnDemand::new(p.tcx.clone(), p.sworld.defs.len());
+        sess.set_on_demand(od.clone());
+        od
+    });
     sc.stage(&format!("session, signature consts' check ({n_sig}; prepared beside the check) [cpu]"), ms(t));
     drop(span);
 
@@ -471,12 +523,16 @@ pub(crate) fn back(
         Some((prior, m)) => (m, Some(prior)),
         None => match ahead.module.take() {
             Some(m) => (m, None),
-            None => (ModuleBuf::new(&world.ctx, lower_caps_for(roots.len(), sc.checked))?, None),
+            None => {
+                let cap_roots = if host.is_some_and(|h| h.lowering) { roots.len().max(1) } else { roots.len() };
+                (ModuleBuf::new(&world.ctx, lower_caps_for(cap_roots, total_body_defs))?, None)
+            }
         },
     };
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
-    let prov = Provider { ex: &world.ex, refs: world_refs!(world, &world.ctx, None), dump: &dump, src: &src };
+    let prov_bodies = if on_demand { world.bodies.as_ref() } else { None };
+    let prov = Provider { ex: &world.ex, refs: world_refs!(world, &world.ctx, prov_bodies), dump: &dump, src: &src };
     let shards = if cfg.build_script { LOWER_SHARDS.min(cfg.threads.max(1)) } else { LOWER_SHARDS };
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
     let typed_out = keep.then(|| {
@@ -484,7 +540,8 @@ pub(crate) fn back(
         HostTyped::of(tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32)
     });
     // Shared-world macro host lowers in two parts (`Handoff`): first `main`-reachable (codegen + handoff so the
-    // program's front resumes), then the rest beside the program's front.
+    // program's front resumes), then either hands Pass 1's `(prior_a, ma)` directly when the program is reachability-
+    // only (`!ho.pass2`) or pre-lowers the remaining shared roots beside the program's front (`ho.pass2`).
     if let Some(ho) = host.filter(|_| shards > 1) {
         let mut typed = typed_out;
         let (pending_tx, pending_rx) = std::sync::mpsc::channel();
@@ -502,7 +559,7 @@ pub(crate) fn back(
         let lo_a = lw.opts(vec![], shards, ho.lowering);
         let span = trace::span("lower (what the macro host's main reaches)");
         let ex = &world.ex;
-        let (ex_copy, ra) = if ex_copy.is_some() || !ho.lowering {
+        let (ex_copy, ra) = if ex_copy.is_some() || !ho.pass2 {
             (ex_copy, concorde_lower::lower_all(env_a, sess.share(), prov, m, &lo_a))
         } else {
             sched.co_run(
@@ -529,42 +586,51 @@ pub(crate) fn back(
         if !ho.send(Ok(Handed { back: (world.ctx, world.ld, world.ex), typed })) {
             return Err("proc-macro host: its back end handed over twice".into());
         }
-        if let (Some(ex), Some(prior_a)) = (ex_copy, prior_a) {
+        if let Some(prior_a) = prior_a {
             if let Some(u) = undo {
                 u.apply(&mut ma);
             }
-            // Only pre-lower non-generic roots the target program actually links (`std` + shared libs), skipping all
-            // host-only proc-macro crates (`syn`, `quote`, `proc-macro2`, `*_derive`, `proc_macro`, `concorde_pm_host`).
-            let pass2_roots: Vec<u32> = match pass2_skip.as_deref() {
-                Some(skip) => roots
-                    .into_iter()
-                    .filter(|&d| p.facts.krate.get(d as usize).is_none_or(|&k| !skip.get(k as usize).copied().unwrap_or(false)))
-                    .collect(),
-                None => roots,
-            };
             let t = Instant::now();
-            let shards = (shards / 2).max(2);
-            let span = trace::span("lower (the macro host's, the rest: for the program's)");
-            let r: Result<_, String> = if pass2_roots.is_empty() {
+            let r: Result<_, String> = if !ho.pass2 {
                 Ok((prior_a, ma))
+            } else if let Some(ex) = ex_copy {
+                // Only pre-lower non-generic roots the target program actually links (`std` + shared libs), skipping all
+                // host-only proc-macro crates (`syn`, `quote`, `proc-macro2`, `*_derive`, `proc_macro`, `concorde_pm_host`).
+                let pass2_roots: Vec<u32> = match pass2_skip.as_deref() {
+                    Some(skip) => roots
+                        .into_iter()
+                        .filter(|&d| p.facts.krate.get(d as usize).is_none_or(|&k| !skip.get(k as usize).copied().unwrap_or(false)))
+                        .collect(),
+                    None => roots,
+                };
+                let shards = (shards / 2).max(2);
+                let span = trace::span("lower (the macro host's, the rest: for the program's)");
+                let r: Result<_, String> = if pass2_roots.is_empty() {
+                    Ok((prior_a, ma))
+                } else {
+                    (|| -> Result<_, String> {
+                        let ctx = concorde_gpu::MetalContext::empty()?;
+                        let refs = world_refs!(world, &ctx, world.bodies.as_ref());
+                        let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
+                        let tcx = prior_a.tcx.clone();
+                        let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
+                        let env = lw.env(tcx, &ctx, adts_pass2.expect("ADT table for host pass 2"), prior, None);
+                        let lo = concorde_lower::Opts { import_check: None, ..lw.opts(pass2_roots, shards, true) };
+                        let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
+                        let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
+                        if ls.prior_funcs == 0 {
+                            return Err(
+                                "proc-macro host: its lowering of the rest did not start from the first part".into(),
+                            );
+                        }
+                        Ok((prior, m))
+                    })()
+                };
+                drop(span);
+                r
             } else {
-                (|| -> Result<_, String> {
-                    let ctx = concorde_gpu::MetalContext::empty()?;
-                    let refs = world_refs!(world, &ctx, world.bodies.as_ref());
-                    let prov = Provider { ex: &ex, refs, dump: &dump, src: &src };
-                    let tcx = prior_a.tcx.clone();
-                    let prior = Some(concorde_lower::prior::OnPrior::same_world(*prior_a));
-                    let env = lw.env(tcx, &ctx, adts_pass2.expect("ADT table for host pass 2"), prior, None);
-                    let lo = concorde_lower::Opts { import_check: None, ..lw.opts(pass2_roots, shards, true) };
-                    let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, ma, &lo)?;
-                    let prior = ls.prior.take().ok_or("proc-macro host: its lowering kept nothing")?;
-                    if ls.prior_funcs == 0 {
-                        return Err("proc-macro host: its lowering of the rest did not start from the first part".into());
-                    }
-                    Ok((prior, m))
-                })()
+                Ok((prior_a, ma))
             };
-            drop(span);
             sc.notes.push(format!("lowering of the rest, beside the program's front: {:.1} ms", ms(t)));
             let _ = pending_tx.send(r.map(|(prior, m)| HostLowered(prior, m)));
         }
@@ -612,6 +678,15 @@ pub(crate) fn back(
     }
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
+    }
+    if let Some(od) = od {
+        let (checked, closed, delta, missing_bodies, od_ms) = od.stats();
+        sc.checked += checked;
+        sc.notes.push(format!(
+            "check on demand (std/registry bodies lowering reached): {checked} bodies ({closed} on the shared \
+             interner, {delta} with new types), {missing_bodies} without a body; {od_ms:.1} ms summed over the shards"
+        ));
+        deferred_drops.push(Box::new(od));
     }
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
@@ -698,7 +773,23 @@ fn pass2_skip_crates(
 
 #[cfg(test)]
 mod tests {
-    use super::pass2_skip_crates;
+    use super::{pass2_skip_crates, use_main_only_lower};
+    use crate::pipeline::{Cfg, OutputKind};
+
+    #[test]
+    fn main_only_lower_enabled_for_normal_bins_and_tests_only() {
+        let base = Cfg { output_kind: OutputKind::Bin, ..Default::default() };
+        assert!(use_main_only_lower(&base, false, false));
+        assert!(use_main_only_lower(&Cfg { test: Some(false), ..Default::default() }, false, false));
+        assert!(use_main_only_lower(&Cfg { build_script: true, ..Default::default() }, false, false));
+        // Override / scoreboard / library / host modes keep full root enumeration.
+        assert!(!use_main_only_lower(&base, false, true));
+        assert!(!use_main_only_lower(&base, true, false));
+        assert!(!use_main_only_lower(&Cfg { keep_going: true, ..Default::default() }, false, false));
+        assert!(!use_main_only_lower(&Cfg { pm_host: true, ..Default::default() }, false, false));
+        assert!(!use_main_only_lower(&Cfg { output_kind: OutputKind::Cdylib, ..Default::default() }, false, false));
+        assert!(!use_main_only_lower(&Cfg { output_kind: OutputKind::Staticlib, ..Default::default() }, false, false));
+    }
 
     #[test]
     fn pass2_skip_crates_excludes_host_only_root_and_unused_proc_macro() {

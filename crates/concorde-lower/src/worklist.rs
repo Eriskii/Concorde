@@ -268,8 +268,8 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
-        kind::CLOSURE | kind::CORO | kind::CORO_MOVE => match cx.sess.closures.get(&key.def) {
-            Some(&(owner, _)) => owner,
+        kind::CLOSURE | kind::CORO | kind::CORO_MOVE => match cx.sess.closure(key.def) {
+            Some((owner, _)) => owner,
             None => return false,
         },
         _ => return false,
@@ -498,8 +498,9 @@ pub fn lower_all<'a>(
             let _ = cx.static_data(&mut m, d, t);
         }
     }
-    // For `cdylib`/`staticlib`, root & export `#[no_mangle]`/`#[export_name]` non-TLS statics into `m.data_exports`.
-    if is_lib {
+    // Root `#[no_mangle]`/`#[export_name]` non-TLS statics in user/lib crates so native C/asm code (and `cdylib` /
+    // `staticlib` exports) keeps them live even under reachability-driven (`main_only_lower`) lowering.
+    {
         let mut exported_statics: Vec<(String, u32)> = cx
             .exports()
             .iter()
@@ -511,6 +512,7 @@ pub fn lower_all<'a>(
             if !cx.item_attr(d, "thread_local")
                 && let Ok(t) = cx.static_ty(d)
                 && let Ok(off) = cx.static_data(&mut m, d, t)
+                && is_lib
             {
                 let obj_sym = cx.fixed_symbol(d).map_or_else(|| cx.obj_symbol(&sym), String::from);
                 m.add_data_export(&obj_sym, off);
@@ -695,7 +697,7 @@ impl Stats {
 pub(crate) fn what_of(cx: &Cx, key: &Key) -> What {
     let owner = match key.kind {
         kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM | kind::CORO_MOVE | kind::CORO_MOVE_SHIM => {
-            cx.sess.closures.get(&key.def).map_or(u32::MAX, |&(owner, _)| owner)
+            cx.sess.closure(key.def).map_or(u32::MAX, |(owner, _)| owner)
         }
         _ => u32::MAX,
     };

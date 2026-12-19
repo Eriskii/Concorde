@@ -50,30 +50,54 @@ fn is_scratch_tag(k: u32) -> bool {
     matches!(k, 1..=3 | 13)
 }
 
-/// Reusable per-shard / per-worker scratch buffers (zero per-function heap allocations; ~384 KiB at full 32 KiB cap).
+/// Cache-packed per-slot metadata (`8` B = 1 cache line instead of 4 separate arrays).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct SlotMeta {
+    epoch: u16,
+    /// `0` untouched, `1`/`2`/`4`/`8` clean single-width slot head, `0xFE` continuation byte, `0xFF` poisoned.
+    sz: u8,
+    _pad: u8,
+    reads: u16,
+    writes: u16,
+}
+
+/// Cache-packed per-BB copy/const/addi tracking (`12` B = 1 cache line instead of 6 separate arrays).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct BbSlot {
+    copy_ep: u16,
+    copy_src: u16,
+    const_ep: u16,
+    const_idx: u16,
+    addi_ep: u16,
+    addi_idx: u16,
+}
+
+/// Cache-packed Pass D2 (`x19..x26`) pinning metadata (`8` B = 1 cache line, lazily resized up to `16384`).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct PinSlot {
+    bad: u16,
+    cached: u16,
+    seg: u16,
+    bb0: u8,
+    _pad: u8,
+}
+
+/// Reusable per-shard / per-worker scratch buffers (zero per-function heap allocations; 3 cache-packed AoS arrays).
 #[derive(Default)]
 pub struct Scratch {
-    /// Current per-function generation for `slot_epoch`.
+    /// Current per-function generation for `slots[off].epoch`.
     epoch: u16,
-    /// Per frame byte offset (`0..cap`): `slot_epoch[off] == epoch` means byte `off` was touched in this function.
-    slot_epoch: Vec<u16>,
-    /// `0` untouched, `1`/`2`/`4`/`8` clean single-width slot head, `0xFE` clean continuation byte, `0xFF` poisoned.
-    slot_sz: Vec<u8>,
-    /// Per clean slot head: function-wide read and write counts (saturating `u16`, zeroed on touch / via `clean_heads`).
-    reads: Vec<u16>,
-    writes: Vec<u16>,
-    /// Current intra-BB generation for `copy_epoch` / `const_epoch` / `addi_epoch` (O(1) reset per basic block).
+    slots: Vec<SlotMeta>,
+    /// Current intra-BB generation for `bb[off].{copy_ep, const_ep, addi_ep}` (O(1) reset per basic block).
     bb_epoch: u16,
-    copy_epoch: Vec<u16>,
-    copy_src: Vec<u16>,
-    const_epoch: Vec<u16>,
-    const_idx: Vec<u16>,
+    bb: Vec<BbSlot>,
     const_vals: Vec<u64>,
     /// Active copy-prop destination slots in the current basic block (for O(active) invalidation on writes).
     copy_active: Vec<u16>,
     /// Per-BB pointer-offset tracking (`d = OP_ADDI(base, off)`) for folding into `OP_LOAD` / `OP_STORE`.
-    addi_epoch: Vec<u16>,
-    addi_idx: Vec<u16>,
     addi_vals: Vec<(u16, u32)>,
     addi_active: Vec<u16>,
     /// Per-op basic-block head marker (`0..len`, includes fallthroughs after branches).
@@ -85,11 +109,8 @@ pub struct Scratch {
     /// Reusable block-id and block-first-op scratch buffers for `optimize_and_prune_reachable`.
     fn_blocks: Vec<u32>,
     fn_block_ops: Vec<u32>,
-    /// Reusable whole-function `x19..x26` pinning scratch buffers (zero per-function heap allocations).
-    pin_bad: Vec<u16>,
-    pin_cached: Vec<u16>,
-    pin_seg: Vec<u16>,
-    pin_bb0: Vec<u8>,
+    /// Reusable whole-function `x19..x26` pinning scratch buffers (lazily grown up to `16384` in Pass D2).
+    pin: Vec<PinSlot>,
     pin_cands: Vec<(u32, u32, u8, bool)>,
     /// Clean scalar slot head offsets discovered in Pass A (avoids O(`max_off`) fills/scans in Passes C & D2).
     clean_heads: Vec<u32>,
@@ -97,23 +118,19 @@ pub struct Scratch {
 
 impl Scratch {
     fn begin_fn(&mut self, max_off: usize, len: usize) {
-        if self.slot_epoch.len() < max_off {
-            let cap = max_off.next_power_of_two().min(MAX_SLOT_TABLE);
-            self.slot_epoch.resize(cap, 0);
-            self.slot_sz.resize(cap, 0);
-            self.reads.resize(cap, 0);
-            self.writes.resize(cap, 0);
-            self.copy_epoch.resize(cap, 0);
-            self.copy_src.resize(cap, 0);
-            self.const_epoch.resize(cap, 0);
-            self.const_idx.resize(cap, 0);
-            self.addi_epoch.resize(cap, 0);
-            self.addi_idx.resize(cap, 0);
+        if self.slots.len() < max_off {
+            let cap = max_off.next_multiple_of(1024).min(MAX_SLOT_TABLE);
+            self.slots.resize(cap, SlotMeta::default());
+            self.bb.resize(cap, BbSlot::default());
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.slot_epoch.fill(0);
-            self.pin_bad.fill(0);
+            for s in &mut self.slots {
+                s.epoch = 0;
+            }
+            for p in &mut self.pin {
+                p.bad = 0;
+            }
             self.epoch = 1;
         }
         self.is_head.clear();
@@ -131,9 +148,7 @@ impl Scratch {
     fn begin_bb(&mut self) {
         self.bb_epoch = self.bb_epoch.wrapping_add(1);
         if self.bb_epoch == 0 {
-            self.copy_epoch.fill(0);
-            self.const_epoch.fill(0);
-            self.addi_epoch.fill(0);
+            self.bb.fill(BbSlot::default());
             self.bb_epoch = 1;
         }
         self.copy_active.clear();
@@ -144,20 +159,18 @@ impl Scratch {
 
     #[inline]
     fn touch(&mut self, off: usize) {
-        if self.slot_epoch[off] != self.epoch {
-            self.slot_epoch[off] = self.epoch;
-            self.slot_sz[off] = 0;
-            self.reads[off] = 0;
-            self.writes[off] = 0;
+        let s = &mut self.slots[off];
+        if s.epoch != self.epoch {
+            *s = SlotMeta { epoch: self.epoch, sz: 0, _pad: 0, reads: 0, writes: 0 };
         }
     }
 
     #[inline]
     fn clean_size(&self, off: u32, max_off: usize) -> u8 {
         let i = off as usize;
-        if i < max_off && self.slot_epoch[i] == self.epoch {
-            let sz = self.slot_sz[i];
-            if (1..=8).contains(&sz) { sz } else { 0 }
+        if i < max_off {
+            let s = self.slots[i];
+            if s.epoch == self.epoch && (1..=8).contains(&s.sz) { s.sz } else { 0 }
         } else {
             0
         }
@@ -170,19 +183,15 @@ impl Scratch {
         }
         let ep = self.epoch;
         let mut s = lo;
-        while s > 0 && self.slot_epoch[s] == ep && self.slot_sz[s] == 0xFE {
+        while s > 0 && self.slots[s].epoch == ep && self.slots[s].sz == 0xFE {
             s -= 1;
         }
         let mut e = hi.min(max_off);
-        while e < max_off && self.slot_epoch[e] == ep && self.slot_sz[e] == 0xFE {
+        while e < max_off && self.slots[e].epoch == ep && self.slots[e].sz == 0xFE {
             e += 1;
         }
-        for k in s..e {
-            self.slot_epoch[k] = ep;
-            self.slot_sz[k] = 0xFF;
-            self.reads[k] = 0;
-            self.writes[k] = 0;
-        }
+        let poisoned = SlotMeta { epoch: ep, sz: 0xFF, _pad: 0, reads: 0, writes: 0 };
+        self.slots[s..e].fill(poisoned);
     }
 }
 
@@ -467,7 +476,7 @@ fn coalesce_dest_copies(
         }
         let d1 = ops[i].d;
         let d1_sz = sc.clean_size(d1, max_off);
-        if d1_sz == 0 || sc.reads[d1 as usize] != 1 {
+        if d1_sz == 0 || sc.slots[d1 as usize].reads != 1 {
             continue;
         }
         let Some(j) = next_non_nop(ops, &sc.is_head, i + 1) else { continue };
@@ -510,14 +519,14 @@ fn coalesce_dest_copies(
         }
         ops[i].d = d2;
         ops[copy_idx] = NOP;
-        sc.reads[d1 as usize] = 0;
-        sc.writes[d1 as usize] = sc.writes[d1 as usize].saturating_sub(1);
+        sc.slots[d1 as usize].reads = 0;
+        sc.slots[d1 as usize].writes = sc.slots[d1 as usize].writes.saturating_sub(1);
         if ops[i].code == OP_COPY && ops[i].d == ops[i].a {
             ops[i] = NOP;
             let d2i = d2 as usize;
             if d2i < max_off {
-                sc.reads[d2i] = sc.reads[d2i].saturating_sub(1);
-                sc.writes[d2i] = sc.writes[d2i].saturating_sub(1);
+                sc.slots[d2i].reads = sc.slots[d2i].reads.saturating_sub(1);
+                sc.slots[d2i].writes = sc.slots[d2i].writes.saturating_sub(1);
             }
         }
     }
@@ -790,7 +799,7 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             || !matches!(ops[i].ty, TY_I8..=TY_I64 | TY_PTR)
             || sub > 1
             || sc.clean_size(d, max_off) != 1
-            || sc.reads[d as usize] != 1
+            || sc.slots[d as usize].reads != 1
         {
             continue;
         }
@@ -803,14 +812,14 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             && (ops[j].flags & 7) == TY_I8 as u16
             && ops[j].a == d
             && sc.clean_size(ops[j].d, max_off) == 8
-            && sc.reads[ops[j].d as usize] == 1
+            && sc.slots[ops[j].d as usize].reads == 1
         {
             // Fold `OP_ICMP_* -> OP_ZEXT(I8->I64) -> OP_JMP_EQ/NE sub=1 #0/#1` (niche 2-variant `Option` checks).
             let z = ops[j].d;
             let Some(k) = ((j + 1)..len).take_while(|&k| !sc.is_head[k]).find(|&k| {
                 let kc = ops[k].code;
                 kc != OP_NOP
-                    && !(kc == OP_CONST && sc.clean_size(ops[k].d, max_off) != 0 && sc.reads[ops[k].d as usize] == 0)
+                    && !(kc == OP_CONST && sc.clean_size(ops[k].d, max_off) != 0 && sc.slots[ops[k].d as usize].reads == 0)
             }) else {
                 continue;
             };
@@ -850,7 +859,7 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         if fused_flags == 0
             && (rhs as usize) < max_off
             && sc.clean_size(rhs, max_off) == tsz(cmp_ty) as u8
-            && sc.writes[rhs as usize] == 1
+            && sc.slots[rhs as usize].writes == 1
         {
             for k in (1..i).rev() {
                 if sc.is_head[k + 1] {
@@ -863,7 +872,7 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
                 {
                     let v = ops[k].a as u64 | ((ops[k].b as u64) << 32);
                     if cmp_imm_ok(fused_code, cmp_ty, v) {
-                        sc.reads[rhs as usize] = sc.reads[rhs as usize].saturating_sub(1);
+                        sc.slots[rhs as usize].reads = sc.slots[rhs as usize].reads.saturating_sub(1);
                         fused_flags = 1;
                         rhs = v as u32;
                     }
@@ -872,12 +881,12 @@ fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             }
         }
         ops[i] = NOP;
-        sc.reads[d as usize] = 0;
-        sc.writes[d as usize] = sc.writes[d as usize].saturating_sub(1);
+        sc.slots[d as usize].reads = 0;
+        sc.slots[d as usize].writes = sc.slots[d as usize].writes.saturating_sub(1);
         if let Some((zi, z)) = zext_kill {
             ops[zi] = NOP;
-            sc.reads[z as usize] = 0;
-            sc.writes[z as usize] = sc.writes[z as usize].saturating_sub(1);
+            sc.slots[z as usize].reads = 0;
+            sc.slots[z as usize].writes = sc.slots[z as usize].writes.saturating_sub(1);
         }
         ops[jmp_idx] = Op { code: fused_code, ty: cmp_ty, flags: fused_flags, d: blk, a: lhs, b: rhs };
     }
@@ -913,7 +922,7 @@ fn fuse_ptridx_mem(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             continue;
         }
         let t = op.d;
-        if sc.clean_size(t, max_off) != 8 || sc.reads[t as usize] != 1 {
+        if sc.clean_size(t, max_off) != 8 || sc.slots[t as usize].reads != 1 {
             continue;
         }
         let base = op.a;
@@ -947,8 +956,8 @@ fn fuse_ptridx_mem(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             if let Some(fop) = fused {
                 ops[j] = fop;
                 ops[i] = NOP;
-                sc.reads[t as usize] = 0;
-                sc.writes[t as usize] = sc.writes[t as usize].saturating_sub(1);
+                sc.slots[t as usize].reads = 0;
+                sc.slots[t as usize].writes = sc.slots[t as usize].writes.saturating_sub(1);
                 break;
             }
             if ends_bb(next.code) {
@@ -1128,24 +1137,22 @@ fn pin_callee_saved_slots(
     {
         return;
     }
-    if sc.pin_bad.len() < max_off {
-        let cap = max_off.next_power_of_two().min(16384);
-        sc.pin_bad.resize(cap, 0);
-        sc.pin_cached.resize(cap, 0);
-        sc.pin_seg.resize(cap, 0);
-        sc.pin_bb0.resize(cap, 0);
+    if sc.pin.len() < max_off {
+        let cap = max_off.next_multiple_of(1024).min(16384);
+        sc.pin.resize(cap, PinSlot::default());
     }
     let ep = sc.epoch;
     for &s_u32 in &sc.clean_heads {
         let s = s_u32 as usize;
         if s < max_off {
-            sc.pin_cached[s] = 0;
-            sc.pin_seg[s] = 0;
-            sc.pin_bb0[s] = 0;
+            let p = &mut sc.pin[s];
+            p.cached = 0;
+            p.seg = 0;
+            p.bb0 = 0;
         }
     }
     // Single fused pass over `ops[1..new_len]`: checks eligibility (`worth_frame` / no tailcalls / valid ret),
-    // tracks `in_bb0` (exact entry dominator prefix `1..bb0_end`), and gathers `pin_seg` / `pin_cached` / `pin_bad`.
+    // tracks `in_bb0` (exact entry dominator prefix `1..bb0_end`), and gathers `pin.{seg, cached, bad, bb0}`.
     let mut has_multi_bb = false;
     let mut worth_frame = false;
     let mut in_bb0 = true;
@@ -1186,10 +1193,11 @@ fn pin_callee_saved_slots(
                 if sz == 0 {
                     continue;
                 }
-                if sc.pin_seg[si] == 0 {
-                    sc.pin_seg[si] = seg_id;
-                } else if sc.pin_seg[si] != seg_id {
-                    sc.pin_seg[si] = u16::MAX;
+                let p = &mut sc.pin[si];
+                if p.seg == 0 {
+                    p.seg = seg_id;
+                } else if p.seg != seg_id {
+                    p.seg = u16::MAX;
                 }
                 let kind = sz_to_kind(sz);
                 if !a.input {
@@ -1199,19 +1207,19 @@ fn pin_callee_saved_slots(
                         || gpr_fill_d_kind(op) != kind
                         || !aligned_and_in_reach(s, kind)
                     {
-                        sc.pin_bad[si] = ep;
-                    } else if in_bb0 && sc.pin_bb0[si] == 0 {
-                        sc.pin_bb0[si] = 1;
+                        p.bad = ep;
+                    } else if in_bb0 && p.bb0 == 0 {
+                        p.bb0 = 1;
                     }
-                } else if in_bb0 && sc.pin_bb0[si] == 0 {
-                    sc.pin_bb0[si] = 2;
+                } else if in_bb0 && p.bb0 == 0 {
+                    p.bb0 = 2;
                 }
             }
             let cak = gpr_cons_a_kind(op);
             if cak != 0 {
                 let s = op.a as usize;
                 if s < max_off && sc.clean_size(op.a, max_off) == (1u8 << (cak - 1)) && aligned_and_in_reach(op.a, cak) {
-                    sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+                    sc.pin[s].cached = sc.pin[s].cached.saturating_add(1);
                 }
             }
             let (cbk, cbf) = gpr_cons_b_kind(op);
@@ -1219,13 +1227,13 @@ fn pin_callee_saved_slots(
                 let slot = slot_of(op, cbf);
                 let s = slot as usize;
                 if s < max_off && sc.clean_size(slot, max_off) == (1u8 << (cbk - 1)) && aligned_and_in_reach(slot, cbk) {
-                    sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+                    sc.pin[s].cached = sc.pin[s].cached.saturating_add(1);
                 }
             }
             if store_idx_cons_fd_ok(op) {
                 let s = op.b as usize;
                 if s < max_off && sc.clean_size(op.b, max_off) == 8 && aligned_and_in_reach(op.b, 4) {
-                    sc.pin_cached[s] = sc.pin_cached[s].saturating_add(1);
+                    sc.pin[s].cached = sc.pin[s].cached.saturating_add(1);
                 }
             }
         }
@@ -1248,19 +1256,21 @@ fn pin_callee_saved_slots(
     sc.pin_cands.clear();
     for &s_u32 in &sc.clean_heads {
         let s = s_u32 as usize;
-        if sc.slot_epoch[s] != ep || sc.pin_bad[s] == ep || sc.pin_seg[s] != u16::MAX {
+        let sm = sc.slots[s];
+        let pm = sc.pin[s];
+        if sm.epoch != ep || pm.bad == ep || pm.seg != u16::MAX {
             continue;
         }
-        let kind = sz_to_kind(sc.slot_sz[s]);
+        let kind = sz_to_kind(sm.sz);
         if kind == 0 {
             continue;
         }
-        let (writes, reads, cached) = (sc.writes[s] as u32, sc.reads[s] as u32, sc.pin_cached[s] as u32);
+        let (writes, reads, cached) = (sm.writes as u32, sm.reads as u32, pm.cached as u32);
         if writes == 0 || cached < 2 || writes.saturating_add(cached) < min_ops || !aligned_and_in_reach(s as u32, kind)
         {
             continue;
         }
-        let reg_only = cached == reads && sc.pin_bb0[s] == 1;
+        let reg_only = cached == reads && pm.bb0 == 1;
         let score = cached.saturating_mul(2).saturating_add(if reg_only { writes } else { 0 });
         sc.pin_cands.push((score, s as u32, kind, reg_only));
     }
@@ -1964,7 +1974,8 @@ fn compact_clean_scalar_slots(
     set_range(&mut orig_pinned, 0, out_args);
     let ep = sc.epoch;
     for k in out_args..max_off.min(scalar_lim) {
-        if sc.slot_epoch[k] == ep && sc.slot_sz[k] == 0xFF {
+        let sm = sc.slots[k];
+        if sm.epoch == ep && sm.sz == 0xFF {
             orig_pinned[k >> 6] |= 1u64 << (k & 63);
         }
     }
@@ -2412,21 +2423,19 @@ fn compact_clean_scalar_slots(
     if new_max_off == 0 {
         return 0;
     }
-    if sc.slot_epoch.len() < new_max_off {
-        let cap = new_max_off.next_power_of_two().min(MAX_SLOT_TABLE);
-        sc.slot_epoch.resize(cap, 0);
-        sc.slot_sz.resize(cap, 0);
-        sc.reads.resize(cap, 0);
-        sc.writes.resize(cap, 0);
-        sc.pin_bad.resize(cap, 0);
-        sc.pin_cached.resize(cap, 0);
-        sc.pin_seg.resize(cap, 0);
-        sc.pin_bb0.resize(cap, 0);
+    if sc.slots.len() < new_max_off {
+        let cap = new_max_off.next_multiple_of(1024).min(MAX_SLOT_TABLE);
+        sc.slots.resize(cap, SlotMeta::default());
+        sc.bb.resize(cap, BbSlot::default());
     }
     sc.epoch = sc.epoch.wrapping_add(1);
     if sc.epoch == 0 {
-        sc.slot_epoch.fill(0);
-        sc.pin_bad.fill(0);
+        for s in &mut sc.slots {
+            s.epoch = 0;
+        }
+        for p in &mut sc.pin {
+            p.bad = 0;
+        }
         sc.epoch = 1;
     }
     let ep2 = sc.epoch;
@@ -2457,25 +2466,21 @@ fn compact_clean_scalar_slots(
                 continue;
             }
             sc.touch(off);
-            let cur = sc.slot_sz[off];
+            let cur = sc.slots[off].sz;
             if cur == sz as u8 {
                 // Same clean width.
-            } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slot_epoch[k] != ep2 || sc.slot_sz[k] == 0) {
-                sc.slot_sz[off] = sz as u8;
+            } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slots[k].epoch != ep2 || sc.slots[k].sz == 0) {
+                sc.slots[off].sz = sz as u8;
                 sc.clean_heads.push(off as u32);
-                for k in off + 1..off + sz {
-                    sc.slot_epoch[k] = ep2;
-                    sc.slot_sz[k] = 0xFE;
-                    sc.reads[k] = 0;
-                    sc.writes[k] = 0;
-                }
+                let cont = SlotMeta { epoch: ep2, sz: 0xFE, _pad: 0, reads: 0, writes: 0 };
+                sc.slots[off + 1..off + sz].fill(cont);
             } else {
                 sc.poison_range(off, off + sz, new_max_off);
             }
             if a.input {
-                sc.reads[off] = sc.reads[off].saturating_add(1);
+                sc.slots[off].reads = sc.slots[off].reads.saturating_add(1);
             } else {
-                sc.writes[off] = sc.writes[off].saturating_add(1);
+                sc.slots[off].writes = sc.slots[off].writes.saturating_add(1);
             }
         }
     }
@@ -2566,23 +2571,21 @@ pub(crate) fn optimize_ops(
                 continue;
             }
             sc.touch(off);
-            let cur = sc.slot_sz[off];
+            let cur = sc.slots[off].sz;
             if cur == sz as u8 {
                 // Exact same clean width as prior accesses.
-            } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slot_epoch[k] != ep || sc.slot_sz[k] == 0) {
-                sc.slot_sz[off] = sz as u8;
+            } else if cur == 0 && (off + 1..off + sz).all(|k| sc.slots[k].epoch != ep || sc.slots[k].sz == 0) {
+                sc.slots[off].sz = sz as u8;
                 sc.clean_heads.push(off as u32);
-                for k in off + 1..off + sz {
-                    sc.slot_epoch[k] = ep;
-                    sc.slot_sz[k] = 0xFE;
-                    sc.reads[k] = 0;
-                    sc.writes[k] = 0;
-                }
+                let cont = SlotMeta { epoch: ep, sz: 0xFE, _pad: 0, reads: 0, writes: 0 };
+                sc.slots[off + 1..off + sz].fill(cont);
             } else {
                 sc.poison_range(off, off + sz, max_off);
             }
             if a.input {
-                sc.reads[off] = sc.reads[off].saturating_add(1);
+                sc.slots[off].reads = sc.slots[off].reads.saturating_add(1);
+            } else {
+                sc.slots[off].writes = sc.slots[off].writes.saturating_add(1);
             }
         }
     }
@@ -2621,9 +2624,9 @@ pub(crate) fn optimize_ops(
             for a in &acc[..n] {
                 if a.input {
                     let s = slot_of(op, a.field) as usize;
-                    if s < max_off && sc.copy_epoch[s] == bb_ep {
-                        let csz = sc.slot_sz[s] as u32;
-                        let src = sc.copy_src[s] as u32;
+                    if s < max_off && sc.bb[s].copy_ep == bb_ep {
+                        let csz = sc.slots[s].sz as u32;
+                        let src = sc.bb[s].copy_src as u32;
                         if csz == a.size && src.is_multiple_of(a.size) && src + a.size <= a.lim {
                             *slot_mut(op, a.field) = src;
                             pass_b_changed = true;
@@ -2642,8 +2645,8 @@ pub(crate) fn optimize_ops(
         if matches!(op.code, OP_LOAD | OP_STORE) && !sc.addi_active.is_empty() {
             let pf = if op.code == OP_LOAD { 1 } else { 0 };
             let pi = slot_of(op, pf) as usize;
-            if pi < max_off && sc.addi_epoch[pi] == bb_ep {
-                let (base_u16, aoff) = sc.addi_vals[sc.addi_idx[pi] as usize];
+            if pi < max_off && sc.bb[pi].addi_ep == bb_ep {
+                let (base_u16, aoff) = sc.addi_vals[sc.bb[pi].addi_idx as usize];
                 let base = base_u16 as u32;
                 let new_off = (op.b as u64).saturating_add(aoff as u64);
                 if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
@@ -2661,8 +2664,8 @@ pub(crate) fn optimize_ops(
             let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
             let get_const = |s: u32| -> Option<u64> {
                 let si = s as usize;
-                (si < max_off && sc.const_epoch[si] == bb_ep && sc.slot_sz[si] == sz)
-                    .then(|| sc.const_vals[sc.const_idx[si] as usize])
+                (si < max_off && sc.bb[si].const_ep == bb_ep && sc.slots[si].sz == sz)
+                    .then(|| sc.const_vals[sc.bb[si].const_idx as usize])
             };
             let copy_or_nop = |d: u32, a: u32, ty: u8| {
                 if d == a { NOP } else { Op { code: OP_COPY, ty, flags: 0, d, a, b: 0 } }
@@ -2813,18 +2816,20 @@ pub(crate) fn optimize_ops(
                 let w = slot_of(op, a.field);
                 let wi = w as usize;
                 if wi < max_off {
-                    sc.copy_epoch[wi] = 0;
-                    sc.const_epoch[wi] = 0;
-                    sc.addi_epoch[wi] = 0;
+                    let b = &mut sc.bb[wi];
+                    b.copy_ep = 0;
+                    b.const_ep = 0;
+                    b.addi_ep = 0;
                 }
                 if !sc.copy_active.is_empty() {
                     let w16 = w as u16;
                     sc.copy_active.retain(|&k| {
                         let ki = k as usize;
-                        if sc.copy_epoch[ki] != bb_ep {
+                        let b = &mut sc.bb[ki];
+                        if b.copy_ep != bb_ep {
                             false
-                        } else if sc.copy_src[ki] == w16 && w < MAX_SLOT_TABLE as u32 {
-                            sc.copy_epoch[ki] = 0;
+                        } else if b.copy_src == w16 && w < MAX_SLOT_TABLE as u32 {
+                            b.copy_ep = 0;
                             false
                         } else {
                             true
@@ -2835,10 +2840,11 @@ pub(crate) fn optimize_ops(
                     let w16 = w as u16;
                     sc.addi_active.retain(|&k| {
                         let ki = k as usize;
-                        if sc.addi_epoch[ki] != bb_ep {
+                        let b = &mut sc.bb[ki];
+                        if b.addi_ep != bb_ep {
                             false
-                        } else if sc.addi_vals[sc.addi_idx[ki] as usize].0 == w16 && w < MAX_SLOT_TABLE as u32 {
-                            sc.addi_epoch[ki] = 0;
+                        } else if sc.addi_vals[b.addi_idx as usize].0 == w16 && w < MAX_SLOT_TABLE as u32 {
+                            b.addi_ep = 0;
                             false
                         } else {
                             true
@@ -2853,21 +2859,23 @@ pub(crate) fn optimize_ops(
             if dsz != 0 && sc.clean_size(op.a, max_off) == dsz {
                 let di = op.d as usize;
                 let ai = op.a as usize;
-                if sc.copy_epoch[di] != bb_ep {
+                let a_bb = sc.bb[ai];
+                let d_bb = &mut sc.bb[di];
+                if d_bb.copy_ep != bb_ep {
                     sc.copy_active.push(op.d as u16);
                 }
-                sc.copy_epoch[di] = bb_ep;
-                sc.copy_src[di] = op.a as u16;
-                if sc.const_epoch[ai] == bb_ep {
-                    sc.const_epoch[di] = bb_ep;
-                    sc.const_idx[di] = sc.const_idx[ai];
+                d_bb.copy_ep = bb_ep;
+                d_bb.copy_src = op.a as u16;
+                if a_bb.const_ep == bb_ep {
+                    d_bb.const_ep = bb_ep;
+                    d_bb.const_idx = a_bb.const_idx;
                 }
-                if dsz == 8 && sc.addi_epoch[ai] == bb_ep {
-                    if sc.addi_epoch[di] != bb_ep {
+                if dsz == 8 && a_bb.addi_ep == bb_ep {
+                    if d_bb.addi_ep != bb_ep {
                         sc.addi_active.push(op.d as u16);
                     }
-                    sc.addi_epoch[di] = bb_ep;
-                    sc.addi_idx[di] = sc.addi_idx[ai];
+                    d_bb.addi_ep = bb_ep;
+                    d_bb.addi_idx = a_bb.addi_idx;
                 }
             }
         } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
@@ -2876,15 +2884,15 @@ pub(crate) fn optimize_ops(
                 let di = op.d as usize;
                 let idx = sc.const_vals.len() as u16;
                 sc.const_vals.push(op.a as u64 | ((op.b as u64) << 32));
-                sc.const_epoch[di] = bb_ep;
-                sc.const_idx[di] = idx;
+                sc.bb[di].const_ep = bb_ep;
+                sc.bb[di].const_idx = idx;
             }
         } else if op.code == OP_ADDI && matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a {
             if sc.clean_size(op.d, max_off) == 8 && sc.clean_size(op.a, max_off) == 8 && sc.addi_vals.len() < u16::MAX as usize {
                 let di = op.d as usize;
                 let ai = op.a as usize;
-                let (base, off) = if sc.addi_epoch[ai] == bb_ep {
-                    let (ab, ao) = sc.addi_vals[sc.addi_idx[ai] as usize];
+                let (base, off) = if sc.bb[ai].addi_ep == bb_ep {
+                    let (ab, ao) = sc.addi_vals[sc.bb[ai].addi_idx as usize];
                     match ao.checked_add(op.b) {
                         Some(sum) => (ab, sum),
                         None => (op.a as u16, op.b),
@@ -2893,36 +2901,38 @@ pub(crate) fn optimize_ops(
                     (op.a as u16, op.b)
                 };
                 if base as u32 != op.d {
-                    if sc.addi_epoch[di] != bb_ep {
+                    if sc.bb[di].addi_ep != bb_ep {
                         sc.addi_active.push(op.d as u16);
                     }
                     let idx = sc.addi_vals.len() as u16;
                     sc.addi_vals.push((base, off));
-                    sc.addi_epoch[di] = bb_ep;
-                    sc.addi_idx[di] = idx;
+                    sc.bb[di].addi_ep = bb_ep;
+                    sc.bb[di].addi_idx = idx;
                 }
             }
         }
     }
 
     // --- Pass C: Exact read/write counts + backward pure-scalar DCE + destination copy coalescing ---
-    for &s_u32 in &sc.clean_heads {
-        let s = s_u32 as usize;
-        sc.reads[s] = 0;
-        sc.writes[s] = 0;
-    }
-    for op in ops.iter().skip(1) {
-        if op.code == OP_NOP {
-            continue;
+    if has_ovf_cand || pass_b_changed {
+        for &s_u32 in &sc.clean_heads {
+            let sm = &mut sc.slots[s_u32 as usize];
+            sm.reads = 0;
+            sm.writes = 0;
         }
-        let (acc, n) = op_accesses(op);
-        for a in &acc[..n] {
-            let s = slot_of(op, a.field) as usize;
-            if s < max_off {
-                if a.input {
-                    sc.reads[s] = sc.reads[s].saturating_add(1);
-                } else {
-                    sc.writes[s] = sc.writes[s].saturating_add(1);
+        for op in ops.iter().skip(1) {
+            if op.code == OP_NOP {
+                continue;
+            }
+            let (acc, n) = op_accesses(op);
+            for a in &acc[..n] {
+                let s = slot_of(op, a.field) as usize;
+                if s < max_off {
+                    if a.input {
+                        sc.slots[s].reads = sc.slots[s].reads.saturating_add(1);
+                    } else {
+                        sc.slots[s].writes = sc.slots[s].writes.saturating_add(1);
+                    }
                 }
             }
         }
@@ -2947,17 +2957,17 @@ pub(crate) fn optimize_ops(
             continue;
         }
         let di = op.d as usize;
-        if sc.reads[di] == 0 {
+        if sc.slots[di].reads == 0 {
             let (acc, n) = op_accesses(&op);
             for a in &acc[..n] {
                 if a.input {
                     let s = slot_of(&op, a.field) as usize;
                     if s < max_off {
-                        sc.reads[s] = sc.reads[s].saturating_sub(1);
+                        sc.slots[s].reads = sc.slots[s].reads.saturating_sub(1);
                     }
                 }
             }
-            sc.writes[di] = sc.writes[di].saturating_sub(1);
+            sc.slots[di].writes = sc.slots[di].writes.saturating_sub(1);
             ops[i] = NOP;
             dce_any = true;
         }
@@ -3056,7 +3066,7 @@ pub(crate) fn optimize_ops(
         if store_idx_cons_fd_ok(&ops[i + 1]) && ops[i + 1].b == d {
             continue;
         }
-        if sc.clean_size(d, max_off) != 0 && sc.reads[d as usize] == 1 && count_slot_reads(&ops[i + 1], d) == 1 {
+        if sc.clean_size(d, max_off) != 0 && sc.slots[d as usize].reads == 1 && count_slot_reads(&ops[i + 1], d) == 1 {
             ops[i].flags |= FLAG_DEAD_D;
         }
     }
@@ -3081,11 +3091,13 @@ pub(crate) fn optimize_ops(
             }
         }
     }
-    let (mut reg_slot, mut reg_kind, mut reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
+    let (mut reg_slot, mut reg_kind, mut reg_pinned_until, mut reg_first_use, mut reg_last_use) =
+        ([u32::MAX; 4], [0u8; 4], [0usize; 4], [0usize; 4], [0usize; 4]);
     let (mut cur_bb_end, mut skip_bb) = (1usize, false);
     for i in 1..new_len {
         if sc.is_head[i] || i >= cur_bb_end {
-            (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
+            (reg_slot, reg_kind, reg_pinned_until, reg_first_use, reg_last_use) =
+                ([u32::MAX; 4], [0u8; 4], [0usize; 4], [0usize; 4], [0usize; 4]);
             let mut e = i;
             while e < new_len && !(e > i && sc.is_head[e]) {
                 let c = ops[e].code;
@@ -3110,7 +3122,8 @@ pub(crate) fn optimize_ops(
             || ops[i].code == OP_INSN
             || (is_x86 && matches!(ops[i].code, OP_ARG | OP_ARGS) && (ops[i].flags & 7) >= 4)
         {
-            (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
+            (reg_slot, reg_kind, reg_pinned_until, reg_first_use, reg_last_use) =
+                ([u32::MAX; 4], [0u8; 4], [0usize; 4], [0usize; 4], [0usize; 4]);
             continue;
         }
         // 1. Satisfy `CA`/`CB`/`OP_STORE_IDX.b` (`FD`) from `x12..x15`, preserving Pass D2 `x19..x26` tags.
@@ -3144,13 +3157,15 @@ pub(crate) fn optimize_ops(
                 let w = slot_of(&ops[i], a.field);
                 for k in 0..4 {
                     if reg_slot[k] == w {
-                        (reg_slot[k], reg_kind[k], reg_pinned_until[k]) = (u32::MAX, 0, 0);
+                        (reg_slot[k], reg_kind[k], reg_pinned_until[k], reg_first_use[k], reg_last_use[k]) =
+                            (u32::MAX, 0, 0, 0, 0);
                     }
                 }
             }
         }
         if ends_bb(ops[i].code) {
-            (reg_slot, reg_kind, reg_pinned_until) = ([u32::MAX; 4], [0u8; 4], [0usize; 4]);
+            (reg_slot, reg_kind, reg_pinned_until, reg_first_use, reg_last_use) =
+                ([u32::MAX; 4], [0u8; 4], [0usize; 4], [0usize; 4], [0usize; 4]);
             continue;
         }
         // 3. Allocate a scratch cache register (`x12..x15`) for `ops[i].d` when not pinned to `x19..x26` or `FLAG_DEAD_D`.
@@ -3163,10 +3178,17 @@ pub(crate) fn optimize_ops(
             prod = int_kind_1_4(ops[i].ty);
         }
         let d = ops[i].d;
-        if prod == 0 || sc.clean_size(d, max_off) == 0 || sc.reads[d as usize] == 0 {
+        if prod == 0 || sc.clean_size(d, max_off) == 0 || sc.slots[d as usize].reads == 0 {
             continue;
         }
         // Scan forward in the same BB for intra-BB reads, cacheable reads, last use, and same-BB redefinition.
+        // Single-def temporaries (`writes == 1 && tot_reads < u16::MAX`) stop as soon as all global reads are seen.
+        let slot_meta = sc.slots[d as usize];
+        let stop_at_reads = if slot_meta.writes == 1 && slot_meta.reads < u16::MAX {
+            slot_meta.reads as u32
+        } else {
+            u32::MAX
+        };
         let (mut bb_uses, mut bb_cacheable, mut first_use, mut last_use, mut redefined_in_bb) =
             (0u32, 0u32, usize::MAX, 0usize, false);
         for j in (i + 1)..cur_bb_end {
@@ -3195,13 +3217,16 @@ pub(crate) fn optimize_ops(
                 redefined_in_bb = true;
                 break;
             }
+            if bb_uses >= stop_at_reads {
+                break;
+            }
         }
         if bb_cacheable == 0 {
             continue;
         }
         // `FLAG_REG_ONLY_D` omits `str` only when every read of this def is served from the pinned register.
         let reg_only = bb_uses == bb_cacheable
-            && (redefined_in_bb || (sc.writes[d as usize] == 1 && bb_uses == sc.reads[d as usize] as u32));
+            && (redefined_in_bb || (slot_meta.writes == 1 && bb_uses == slot_meta.reads as u32));
         if require_reg_only && !reg_only {
             continue;
         }
@@ -3214,29 +3239,36 @@ pub(crate) fn optimize_ops(
                 if !allow_k(k) || i < reg_pinned_until[k] {
                     continue;
                 }
-                let s = reg_slot[k];
-                let mut next_use = usize::MAX;
-                for j in (i + 1)..cur_bb_end {
-                    let oj = &ops[j];
-                    if oj.d != s && oj.a != s && oj.b != s {
-                        continue;
-                    }
-                    let (j_acc, j_n) = op_accesses(oj);
-                    let mut j_reads = false;
-                    let mut j_writes = false;
-                    for a in &j_acc[..j_n] {
-                        if slot_of(oj, a.field) == s {
-                            if a.input { j_reads = true; } else { j_writes = true; }
+                let next_use = if i >= reg_last_use[k] {
+                    usize::MAX
+                } else if i < reg_first_use[k] {
+                    reg_first_use[k]
+                } else {
+                    let s = reg_slot[k];
+                    let mut nu = usize::MAX;
+                    let lim = (reg_last_use[k] + 1).min(cur_bb_end);
+                    for j in (i + 1)..lim {
+                        let oj = &ops[j];
+                        if oj.d != s && oj.a != s && oj.b != s {
+                            continue;
+                        }
+                        let (j_acc, j_n) = op_accesses(oj);
+                        let (mut j_reads, mut j_writes) = (false, false);
+                        for a in &j_acc[..j_n] {
+                            if slot_of(oj, a.field) == s {
+                                if a.input { j_reads = true; } else { j_writes = true; }
+                            }
+                        }
+                        if j_reads {
+                            nu = j;
+                            break;
+                        }
+                        if j_writes {
+                            break;
                         }
                     }
-                    if j_reads {
-                        next_use = j;
-                        break;
-                    }
-                    if j_writes {
-                        break;
-                    }
-                }
+                    nu
+                };
                 if next_use > best_next {
                     (best_next, best_k) = (next_use, Some(k));
                     if next_use == usize::MAX {
@@ -3252,7 +3284,8 @@ pub(crate) fn optimize_ops(
             }
         }
         if let Some(k) = chosen {
-            (reg_slot[k], reg_kind[k], reg_pinned_until[k]) = (d, prod, if reg_only { last_use } else { 0 });
+            (reg_slot[k], reg_kind[k], reg_pinned_until[k], reg_first_use[k], reg_last_use[k]) =
+                (d, prod, if reg_only { last_use } else { 0 }, first_use, last_use);
             ops[i].flags |= pack_fd(SCRATCH_TAGS[k]) | if reg_only { FLAG_REG_ONLY_D } else { 0 };
         }
     }

@@ -123,4 +123,43 @@ impl Resolved {
             })
             .collect())
     }
+
+    /// Lock-free CPU twin of [`Resolved::query`]: resolves `queries` against the final tables using
+    /// `twin::resolve_segs` with zero GPU commits (safe to call concurrently from all worker shards).
+    pub fn query_cpu(&self, arena: &crate::input::ArenaView, queries: &[Query]) -> Vec<QueryResult> {
+        if queries.is_empty() {
+            return vec![];
+        }
+        let t = crate::twin::Tab::of(self);
+        let a = crate::twin::arena(arena, None);
+        let n_defs = self.n(slot::DEFS);
+        let d0 = &self.d0.as_slice()[..n_defs];
+        let crates = self.crates.as_slice();
+        let mut out = Vec::with_capacity(queries.len());
+        let mut ovf = 0u32;
+        let mut meter = crate::twin::Meter::default();
+        for q in queries {
+            let cnt = q.segs.len().min(16);
+            let m = q.scope;
+            let cr = t.cinfo[m as usize][3];
+            let ed = crates[cr as usize][3] & 3;
+            let p = crate::twin::resolve_segs(
+                &t,
+                &a,
+                d0,
+                q.def,
+                m,
+                cr,
+                &q.segs[..cnt],
+                cnt as u32,
+                q.ns,
+                ed,
+                &mut ovf,
+                &mut meter,
+            );
+            let rest = p.rest.min(crate::consts::pf::REST_MASK);
+            out.push(QueryResult { res: p.res, rest, flags: p.flags });
+        }
+        out
+    }
 }

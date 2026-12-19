@@ -67,6 +67,8 @@ pub struct SymCx<'c, 'a> {
     pub typed: &'c FxMap<u32, Arc<TypedBody>>,
     /// Bodies of another world (`Session::lazy`), for owners `typed` does not have.
     pub lazy: Option<&'c concorde_check::remap::LazyBodies>,
+    /// On-demand checked `std`/registry bodies & deterministic closure table (`Session::on_demand`).
+    pub on_demand: Option<&'c concorde_check::on_demand::OnDemand>,
     pub fn_once: u32,
     pub panic_handler: Option<u32>,
     pub user_krate: u32,
@@ -88,7 +90,12 @@ impl Cx<'_> {
     }
 
     pub(crate) fn sym_cx<T>(&mut self, f: impl FnOnce(&mut SymCx) -> T) -> T {
-        let (closures, typed, lazy) = (self.sess.closures.clone(), self.sess.typed.clone(), self.sess.lazy.clone());
+        let (closures, typed, lazy, on_demand) = (
+            self.sess.closures.clone(),
+            self.sess.typed.clone(),
+            self.sess.lazy.clone(),
+            self.sess.on_demand.clone(),
+        );
         let libs = self.libs.clone();
         let sym_prefix = self.sym_prefix();
         let mut s = SymCx {
@@ -100,6 +107,7 @@ impl Cx<'_> {
             closures: &closures,
             typed: &typed,
             lazy: lazy.as_deref(),
+            on_demand: on_demand.as_deref(),
             fn_once: self.sess.lang.fn_once,
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
@@ -111,12 +119,21 @@ impl Cx<'_> {
 }
 
 impl<'a> SymCx<'_, 'a> {
-    /// The typed body of `def` (`Session::body`).
-    fn body(&self, def: u32) -> Option<Arc<TypedBody>> {
-        match self.typed.get(&def) {
-            Some(tb) => Some(tb.clone()),
-            None => self.lazy?.get(def),
+    /// Closure stand-in def -> `(owner, node)`, checking both eager `closures` and `on_demand`.
+    #[inline]
+    fn closure(&self, def: u32) -> Option<(u32, u32)> {
+        self.closures.get(&def).copied().or_else(|| self.on_demand?.closure(def))
+    }
+
+    /// The typed body of `def` (`Session::body` + `OnDemand::materialize_if_checked`).
+    fn body(&mut self, def: u32) -> Option<Arc<TypedBody>> {
+        if let Some(tb) = self.typed.get(&def) {
+            return Some(tb.clone());
         }
+        if let Some(tb) = self.lazy.and_then(|l| l.get(def)) {
+            return Some(tb);
+        }
+        self.on_demand?.materialize_if_checked(def, self.tcx)
     }
 
     /// The symbol of instance `key` as the target object format's symbol table spells it (`"_"` prefix on Mach-O,
@@ -165,8 +182,8 @@ impl<'a> SymCx<'_, 'a> {
             let Some(t) = stack.pop() else { return false };
             let e = self.ent(t);
             if matches!(e[0], tk::ADT | tk::CLOSURE | tk::FN_DEF | tk::FOREIGN) {
-                let d = match self.closures.get(&e[1]) {
-                    Some(&(owner, _)) => owner,
+                let d = match self.closure(e[1]) {
+                    Some((owner, _)) => owner,
                     None => e[1],
                 };
                 if f.krate.get(d as usize) == Some(&self.user_krate) {
@@ -500,7 +517,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
 
     /// The parameter types of closure `def` with its owner's arguments `args`.
     fn closure_inputs(&mut self, def: u32, args: &[u32]) -> Option<Vec<u32>> {
-        let &(owner, node) = self.cx.closures.get(&def)?;
+        let (owner, node) = self.cx.closure(def)?;
         let tb = self.cx.body(owner)?;
         let c = tb.closures.iter().find(|c| c.node == node)?;
         Some(c.params.iter().map(|&p| self.cx.tcx.subst(p, args)).collect())
@@ -688,7 +705,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
     }
 
     fn closure_path(&mut self, def: u32, args: &[u32]) {
-        let Some(&(owner, node)) = self.cx.closures.get(&def) else {
+        let Some((owner, node)) = self.cx.closure(def) else {
             self.sc.out.push_str("C7closure");
             return;
         };

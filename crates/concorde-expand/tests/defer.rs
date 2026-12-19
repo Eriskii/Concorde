@@ -157,3 +157,88 @@ fn parallel_staging_equals_serial() {
     assert_eq!((p2.lo, p2.hi, &p2.starts), (s2.lo, s2.hi, &s2.starts));
     assert!(par.ex.toks.aux == ser.ex.toks.aux && par.ex.toks.ctx == ser.ex.toks.ctx);
 }
+
+#[test]
+fn parse_lazy_body_ro_matches_eager() {
+    use concorde_expand::arena::{Arena, NONE};
+    use concorde_expand::driver::DeferKind;
+    use concorde_expand::expand::ExpandScratch;
+    use concorde_expand::syntax_glue::Syn;
+
+    let mut d = expanded(true);
+    let a = &d.ex.arena;
+    let mut plain = vec![];
+    let mut rules = vec![];
+    for i in 0..a.len() {
+        if a.kind(i) != k::FN_BODY || a.size[i] != 1 || d.ex.is_dead(i) {
+            continue;
+        }
+        let lo = a.tok_lo[i];
+        match d.ex.deferred_at(lo) {
+            None => {
+                if plain.len() < 64 {
+                    plain.push(i as u32);
+                }
+            }
+            Some(idx) => {
+                if matches!(d.ex.deferred[idx].kind, DeferKind::Rules { .. }) && rules.len() < 64 {
+                    rules.push(i as u32);
+                }
+            }
+        }
+        if plain.len() == 64 && rules.len() == 64 {
+            break;
+        }
+    }
+    assert_eq!(plain.len(), 64);
+    assert_eq!(rules.len(), 64);
+
+    // Parse all 128 leaves lock-free via `parse_lazy_body_ro` BEFORE mutating `d.ex`.
+    let mut syn_ro = Syn::new(1).unwrap();
+    let mut scr = ExpandScratch::default();
+    let sample: Vec<u32> = plain.iter().chain(&rules).copied().collect();
+    let lazy_bodies: Vec<_> = sample
+        .iter()
+        .map(|&leaf| d.ex.parse_lazy_body_ro(&mut syn_ro, &mut scr, leaf).unwrap().expect("lazy body"))
+        .collect();
+
+    // Now materialize the exact same leaves eagerly and compare every AST node and token.
+    let n = d.ex.materialize_bodies(&mut d.syn, &sample).unwrap();
+    assert_eq!(n, sample.len());
+    for (idx, (&leaf, lb)) in sample.iter().zip(&lazy_bodies).enumerate() {
+        let is_rules = idx >= plain.len();
+        assert_eq!(lb.toks.is_some(), is_rules);
+        let root = d.ex.body_root[&leaf] as usize;
+        let sz = d.ex.arena.size[root] as usize;
+        assert_eq!(lb.arena.len(), sz, "node count mismatch for leaf {leaf}");
+        let lb_toks = lb.toks.as_ref().unwrap_or(&d.ex.toks);
+        let eg_t0 = d.ex.arena.tok_lo[root] as usize;
+        let lb_t0 = lb.arena.tok_lo[0] as usize;
+        for j in 0..sz {
+            let eg = root + j;
+            assert_eq!(lb.arena.head[j], d.ex.arena.head[eg], "head mismatch leaf {leaf} node {j}");
+            assert_eq!(lb.arena.size[j], d.ex.arena.size[eg], "size mismatch leaf {leaf} node {j}");
+            let eg_p = if d.ex.arena.parent[eg] == leaf { NONE } else { d.ex.arena.parent[eg] - root as u32 };
+            assert_eq!(lb.arena.parent[j], eg_p, "parent mismatch leaf {leaf} node {j}");
+            let (eg_lo, eg_hi) = (d.ex.arena.tok_lo[eg] as usize - eg_t0, d.ex.arena.tok_hi[eg] as usize - eg_t0);
+            let (l_lo, l_hi) = (lb.arena.tok_lo[j] as usize - lb_t0, lb.arena.tok_hi[j] as usize - lb_t0);
+            assert_eq!((l_lo, l_hi), (eg_lo, eg_hi), "tok span mismatch leaf {leaf} node {j}");
+            let (eg_pl, lb_pl) = (d.ex.arena.payload[eg], lb.arena.payload[j]);
+            if Arena::payload_is_token_of(lb.arena.head[j], lb_pl) {
+                assert_eq!(lb_pl as usize - lb_t0, eg_pl as usize - eg_t0, "tok payload mismatch leaf {leaf} node {j}");
+            } else {
+                assert_eq!(lb_pl, eg_pl, "payload mismatch leaf {leaf} node {j}");
+            }
+        }
+        let n_toks = d.ex.arena.tok_hi[root] as usize - eg_t0;
+        for k in 0..n_toks {
+            let (et, lt) = (eg_t0 + k, lb_t0 + k);
+            assert_eq!(lb_toks.kind[lt], d.ex.toks.kind[et]);
+            assert_eq!(lb_toks.flags[lt], d.ex.toks.flags[et]);
+            assert_eq!(lb_toks.aux[lt], d.ex.toks.aux[et]);
+            assert_eq!(lb_toks.lo[lt], d.ex.toks.lo[et]);
+            assert_eq!(lb_toks.hi[lt], d.ex.toks.hi[et]);
+            assert_eq!(lb_toks.ctx[lt], d.ex.toks.ctx[et]);
+        }
+    }
+}

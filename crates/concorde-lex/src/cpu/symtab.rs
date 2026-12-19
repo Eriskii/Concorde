@@ -110,6 +110,11 @@ impl SymTab {
         self.init_sized(1 << 13, 4096);
     }
 
+    /// Lightweight L1-hot table (`256` slots) for lexing a single small synthetic body (`parse_lazy_body_ro`).
+    pub fn init_small(&mut self) {
+        self.init_sized(256, 128);
+    }
+
     fn init_sized(&mut self, slots: usize, keys: usize) {
         if self.slots.len() == slots {
             self.slots.fill(0);

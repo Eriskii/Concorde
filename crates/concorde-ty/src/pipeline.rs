@@ -22,7 +22,7 @@ use crate::reserve::{Reserve, TyAlloc};
 use crate::rounds::{encode_rounds, encode_unset};
 use crate::submit::Submit;
 use crate::tables::{Limits, Lowered};
-use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops, scan};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, ops};
 use concorde_resolve::consts::slot;
 use std::time::Instant;
 
@@ -237,20 +237,17 @@ struct Prep<'a> {
 }
 
 impl Prep<'_> {
-    /// The preparation init (`fuel::PREP_INIT`): the interner's tables, the maps of paths and defs, attributes, and
-    /// generics info.
+    /// The preparation init (`fuel::PREP_INIT`): the interner's tables, the maps of paths and defs, and attributes.
     fn prep_init(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
-        let (input, l, pp) = (self.input, self.l, self.pp);
+        let (input, l) = (self.input, self.l);
         let (r, a, n, it) = (input.res, input.arena, input.n_nodes, &l.interner);
         l.interner.encode_init(ctx, b)?;
         thr(ctx, b, "ty_fill_nodes", n, |b| {
             b.set_buffer(0, &l.wpos);
             b.set_buffer(1, &l.ppos);
-            b.set_buffer(2, &l.pout);
-            b.set_buffer(3, &l.gident);
-            b.set_buffer(4, &l.dof);
-            b.set_buffer(5, &l.lang_tok);
-            b.set_bytes(6, &(n as u32));
+            b.set_buffer(2, &l.dof);
+            b.set_buffer(3, &l.lang_tok);
+            b.set_bytes(4, &(n as u32));
         });
         let paths = Len::device_at(&r.counts_aligned, slot::PATHS * slot::STRIDE, r.limits.paths);
         let launch = Launch::plan(ctx, b, paths)?;
@@ -277,22 +274,12 @@ impl Prep<'_> {
             b.set_bytes(9, &(n as u32));
             it.bind_fuel(b, "ty_attrs");
         });
-        thr(ctx, b, "ty_gen_info", n, |b| {
-            b.set_buffer(0, a.head);
-            b.set_buffer(1, a.parent);
-            b.set_buffer(2, a.size);
-            b.set_buffer(3, &l.ginfo);
-            b.set_buffer(4, &l.pidx);
-            b.set_bytes(5, &pp);
-            it.bind_fuel(b, "ty_gen_info");
-        });
         Ok(())
     }
 
-    /// Node classification (`fuel::PREP_CLASSIFY`): the W, parameter and owner nodes (split from `PREP_INIT` so a wide
-    /// run does not combine `ty_classify`'s `WALK + FLAT` cap with `ty_insert`/`ty_attrs`/`ty_gen_info`'s `FLAT` caps
-    /// in one command buffer, and chunked across multiple command buffers when a huge graph's share exceeds one
-    /// buffer's room).
+    /// Node classification (`fuel::PREP_CLASSIFY`): packs W, parameter, owner and predicate-source flags into 1 byte/node
+    /// (`mask`) and compacts all four streams in a single 4-lane `uint4` block-count / scan / scatter pass (no 4x
+    /// full-arena offset buffers).
     fn prep_classify(&self, ctx: &MetalContext, sub: &mut Submit, b: &mut CommandBatch) -> Result<(), String> {
         let (input, l, lim, pp, dead) = (self.input, self.l, self.lim, self.pp, self.dead);
         let (a, n, it) = (input.arena, input.n_nodes, &l.interner);
@@ -300,51 +287,87 @@ impl Prep<'_> {
         let room = fuel::room(&[cap]).max(1);
         let share = fuel::PREP_CLASSIFY.share(n as u64, lim.wide);
         let k = share.div_ceil(room).clamp(1, 64) as usize;
-        let dispatch = |b: &CommandBatch,
-                        wflag: &GpuBuffer<u32>,
-                        pflag: &GpuBuffer<u32>,
-                        oflag: &GpuBuffer<u32>,
-                        sflag: &GpuBuffer<u32>,
-                        base: usize,
-                        len: usize| {
+        let dispatch = |b: &CommandBatch, mask: &GpuBuffer<u8>, base: usize, len: usize| {
             thr(ctx, b, "ty_classify", len, |b| {
                 b.set_buffer(0, a.head);
                 b.set_buffer(1, a.parent);
                 b.set_buffer(2, a.size);
                 b.set_buffer(3, dead);
-                b.set_buffer(4, wflag);
-                b.set_buffer(5, pflag);
-                b.set_buffer(6, oflag);
-                b.set_bytes(7, &pp);
-                b.set_bytes(8, &(base as u32));
-                b.set_buffer(9, sflag);
+                b.set_buffer(4, mask);
+                b.set_bytes(5, &pp);
+                b.set_bytes(6, &(base as u32));
                 it.bind_fuel(b, "ty_classify");
             });
         };
+        let pack4_compact = |b: &CommandBatch, mask: &GpuBuffer<u8>| -> Result<(), String> {
+            let n_blocks = n.div_ceil(crate::gpu::BLOCK_ITEMS);
+            let totals = ctx.scratch::<[u32; 4]>(b, 1)?;
+            if n_blocks == 0 {
+                ops::encode_fill_u32(ctx, b, &totals.reinterpret::<u32>(), 4usize, 0)?;
+            } else {
+                let block_tot = ctx.scratch::<[u32; 4]>(b, n_blocks)?;
+                b.bind_pipeline(ctx.pipeline("ty_pack4_blocks"));
+                b.set_buffer(0, mask);
+                b.set_buffer(1, &block_tot);
+                b.set_bytes(2, &(n as u32));
+                b.dispatch_threadgroups(n_blocks, crate::gpu::TG);
+                if n_blocks <= crate::gpu::BLOCK_ITEMS {
+                    b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
+                    b.set_buffer(0, &block_tot);
+                    b.set_buffer(1, &block_tot);
+                    b.set_buffer(2, &totals);
+                    b.set_bytes(3, &(n_blocks as u32));
+                    b.dispatch_threadgroups(1, crate::gpu::TG);
+                } else {
+                    let nb1 = n_blocks.div_ceil(crate::gpu::BLOCK_ITEMS);
+                    assert!(nb1 <= crate::gpu::BLOCK_ITEMS, "arena exceeds 1B nodes");
+                    let l1 = ctx.scratch::<[u32; 4]>(b, nb1)?;
+                    b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
+                    b.set_buffer(0, &block_tot);
+                    b.set_buffer(1, &block_tot);
+                    b.set_buffer(2, &l1);
+                    b.set_bytes(3, &(n_blocks as u32));
+                    b.dispatch_threadgroups(nb1, crate::gpu::TG);
+                    b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
+                    b.set_buffer(0, &l1);
+                    b.set_buffer(1, &l1);
+                    b.set_buffer(2, &totals);
+                    b.set_bytes(3, &(nb1 as u32));
+                    b.dispatch_threadgroups(1, crate::gpu::TG);
+                    b.bind_pipeline(ctx.pipeline("ty_pack4_add"));
+                    b.set_buffer(0, &block_tot);
+                    b.set_buffer(1, &l1);
+                    b.set_bytes(2, &(n_blocks as u32));
+                    b.dispatch_threadgroups(nb1, crate::gpu::TG);
+                }
+                b.bind_pipeline(ctx.pipeline("ty_pack4_scatter"));
+                b.set_buffer(0, mask);
+                b.set_buffer(1, &block_tot);
+                b.set_buffer(2, &l.wlist);
+                b.set_buffer(3, &l.plist);
+                b.set_buffer(4, &l.olist);
+                b.set_buffer(5, &l.slist);
+                b.set_bytes(6, &(n as u32));
+                b.dispatch_threadgroups(n_blocks, crate::gpu::TG);
+            }
+            thr(ctx, b, "ty_clamp", 1, |b| {
+                b.set_buffer(0, &totals);
+                b.set_buffer(1, &l.cw);
+                b.set_buffer(2, &l.cp);
+                b.set_buffer(3, &l.co);
+                b.set_buffer(4, &l.cs);
+                b.set_buffer(5, &l.status);
+                b.set_bytes(6, &[lim.nw as u32, lim.np as u32, lim.no as u32, lim.ns as u32]);
+            });
+            Ok(())
+        };
         if k == 1 {
             sub.fit(ctx, it, b, &fuel::PREP_CLASSIFY)?;
-            let (wflag, pflag, oflag, sflag) = (
-                ctx.scratch::<u32>(b, n)?,
-                ctx.scratch::<u32>(b, n)?,
-                ctx.scratch::<u32>(b, n)?,
-                ctx.scratch::<u32>(b, n)?,
-            );
-            dispatch(b, &wflag, &pflag, &oflag, &sflag, 0, n);
-            compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
-            drop(wflag);
-            compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
-            drop(pflag);
-            compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
-            drop(oflag);
-            compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
-            drop(sflag);
+            let mask = ctx.scratch::<u8>(b, n.max(1))?;
+            dispatch(b, &mask, 0, n);
+            pack4_compact(b, &mask)?;
         } else {
-            let (wflag, pflag, oflag, sflag) = (
-                ctx.alloc_buffer::<u32>(n)?,
-                ctx.alloc_buffer::<u32>(n)?,
-                ctx.alloc_buffer::<u32>(n)?,
-                ctx.alloc_buffer::<u32>(n)?,
-            );
+            let mask = ctx.alloc_buffer::<u8>(n.max(1))?;
             let per = n.div_ceil(k).max(1);
             let part_group = fuel::Group {
                 name: fuel::PREP_CLASSIFY.name,
@@ -358,33 +381,40 @@ impl Prep<'_> {
                     break;
                 }
                 sub.fit(ctx, it, b, &part_group)?;
-                dispatch(b, &wflag, &pflag, &oflag, &sflag, base, len);
+                dispatch(b, &mask, base, len);
             }
-            compact::encode_select_indices(ctx, b, &wflag, &l.wlist, &l.cw, n)?;
-            compact::encode_select_indices(ctx, b, &pflag, &l.plist, &l.cp, n)?;
-            compact::encode_select_indices(ctx, b, &oflag, &l.olist, &l.co, n)?;
-            compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
+            pack4_compact(b, &mask)?;
         }
-        thr(ctx, b, "ty_clamp", 1, |b| {
-            b.set_buffer(0, &l.cw);
-            b.set_buffer(1, &l.cp);
-            b.set_buffer(2, &l.co);
-            b.set_buffer(3, &l.status);
-            b.set_bytes(4, &[lim.nw as u32, lim.np as u32, lim.no as u32, lim.kids as u32]);
-        });
-        thr(ctx, b, "ty_clamp1", 1, |b| {
-            b.set_buffer(0, &l.cs);
-            b.set_buffer(1, &l.status);
-            b.set_bytes(2, &(lim.ns as u32));
-            b.set_bytes(3, &64u32);
-        });
         Ok(())
     }
 
-    /// The W nodes and their kids (`fuel::PREP_B`).
+    /// The generics info (over `olist` + `plist`), W nodes and their kids (`fuel::PREP_B`).
     fn prep_b(&self, ctx: &MetalContext, b: &CommandBatch) -> Result<(), String> {
         let (input, l, lim) = (self.input, self.l, self.lim);
         let (r, a, it) = (input.res, input.arena, &l.interner);
+        let no = Len::device(&l.co, lim.no);
+        let ol = Launch::plan(ctx, b, no)?;
+        ol.run(ctx, b, "ty_gen_owners", 5, |b| {
+            b.set_buffer(0, &l.olist);
+            b.set_buffer(1, a.head);
+            b.set_buffer(2, a.parent);
+            b.set_buffer(3, a.size);
+            b.set_buffer(4, &l.ginfo);
+            it.bind_fuel(b, "ty_gen_owners");
+        });
+        drop(ol);
+        let np = Len::device(&l.cp, lim.np);
+        let pl = Launch::plan(ctx, b, np)?;
+        pl.run(ctx, b, "ty_gen_params", 6, |b| {
+            b.set_buffer(0, &l.plist);
+            b.set_buffer(1, a.head);
+            b.set_buffer(2, a.parent);
+            b.set_buffer(3, a.size);
+            b.set_buffer(4, &l.ginfo);
+            b.set_buffer(5, &l.pidx);
+            it.bind_fuel(b, "ty_gen_params");
+        });
+        drop(pl);
         let nw = Len::device(&l.cw, lim.nw);
         let wl = Launch::plan(ctx, b, nw)?;
         wl.run(ctx, b, "ty_wscatter", 6, |b| {
@@ -424,7 +454,7 @@ impl Prep<'_> {
             b.set_buffer(17, kcount);
             b.set_bytes(21, &input.wk.attrs[crate::consts::attr::SYM_OUTPUT]);
         });
-        scan::encode_scan_u32_total(ctx, b, kcount, koff, &l.ck, nw)?;
+        wl.scan_u32_total(ctx, b, kcount, koff, &l.ck)?;
         thr(ctx, b, "ty_clamp_kids", 1, |b| {
             b.set_buffer(0, &l.ck);
             b.set_buffer(1, &l.status);
@@ -462,7 +492,7 @@ impl Prep<'_> {
     }
 
     /// One instance round (`fuel::INST`): copies of alias bodies and of defaults per use (a few rounds for nested
-    /// uses); the first one starts the instance tables.
+    /// uses); the first one starts the instance tables. Only inspects the newly-added slice `[inst_st.z .. cw)`.
     fn inst_round(&self, ctx: &MetalContext, b: &CommandBatch, first: bool) -> Result<(), String> {
         let (input, l, lim) = (self.input, self.l, self.lim);
         let (r, a, it) = (input.res, input.arena, &l.interner);
@@ -477,8 +507,15 @@ impl Prep<'_> {
             ops::encode_fill_u32(ctx, b, &l.winst.reinterpret::<u32>(), 2 * lim.nwt(), NONE)?;
         }
         let nwt = lim.nwt();
-        let all = Len::device(&l.cw, nwt);
-        let al = Launch::plan(ctx, b, all)?;
+        let inst_cnt = ctx.scratch::<u32>(b, 1)?;
+        let args = ctx.scratch::<u32>(b, 128)?;
+        thr(ctx, b, "ty_inst_plan", 1, |b| {
+            b.set_buffer(0, &l.cw);
+            b.set_buffer(1, &l.inst_st);
+            b.set_buffer(2, &inst_cnt);
+            b.set_buffer(3, &args);
+        });
+        let al = Launch::from_plan(Len::device(&inst_cnt, nwt), args);
         let (isz, ioff_k) = (ctx.scratch::<u32>(b, nwt)?, ctx.scratch::<u32>(b, nwt)?);
         let ioff_s = ctx.scratch::<u32>(b, nwt)?;
         let (ts, tk_) = (ctx.scratch::<u32>(b, 1)?, ctx.scratch::<u32>(b, 1)?);
@@ -504,8 +541,8 @@ impl Prep<'_> {
             b.set_buffer(13, &l.cw);
             b.set_buffer(17, &l.wleaf);
         });
-        scan::encode_scan_u32_total(ctx, b, &isz, &ioff_s, &ts, all)?;
-        scan::encode_scan_u32_total(ctx, b, &ioff_k, &ioff_k, &tk_, all)?;
+        al.scan_u32_total(ctx, b, &isz, &ioff_s, &ts)?;
+        al.scan_u32_total(ctx, b, &ioff_k, &ioff_k, &tk_)?;
         al.run(ctx, b, "ty_inst_copy", 26, |b| {
             bind_inst(b);
             it.bind_fuel(b, "ty_inst_copy");
@@ -577,7 +614,7 @@ impl Prep<'_> {
             bind(b);
             b.set_bytes(18, &params(0));
         });
-        scan::encode_scan_u32_total(ctx, b, &boff, &boff, &btot, all)?;
+        al.scan_u32_total(ctx, b, &boff, &boff, &btot)?;
         al.run(ctx, b, "ty_binder", 19, |b| {
             bind(b);
             b.set_bytes(18, &params(1));
@@ -643,7 +680,7 @@ impl Prep<'_> {
                 b.set_buffer(1, &l.ginfo);
                 b.set_buffer(2, &off);
             });
-            scan::encode_scan_u32_total(ctx, b, &off, &off, &tot, no)?;
+            ol.scan_u32_total(ctx, b, &off, &off, &tot)?;
             ol.run(ctx, b, "ty_ident_req", 9, |b| {
                 b.set_buffer(0, &l.olist);
                 b.set_buffer(1, a.head);

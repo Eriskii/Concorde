@@ -221,7 +221,10 @@ fn device_thread(t0: Instant) {
                 wake(gpu);
             }
         }
-        Err(e) => prewarm::device_failed(e),
+        Err(e) => {
+            concorde_cpu::note_boot_done();
+            prewarm::device_failed(e);
+        }
     }
 }
 

@@ -150,12 +150,13 @@ impl Chk<'_> {
                     let p = b.parent[n as usize];
                     let is_arm_blk = p != NONE
                         && match b.kind[p as usize] {
-                            k::E_IF => b.kid_list(p).first() != Some(&n),
-                            k::ARM => b.kid_list(p).last() == Some(&n),
+                            k::E_IF => b.first_kid(p) != Some(n),
+                            k::ARM => b.last_kid(p) == Some(n),
                             _ => false,
                         };
                     let div_tail = matches!(tail_kind, k::E_RETURN | k::E_BREAK | k::E_CONTINUE)
-                        || (tail_kind == k::E_MATCH && b.kid_list(e).len() == 1);
+                        || (tail_kind == k::E_MATCH
+                            && b.children(e).filter(|&c| b.kind[c as usize] != k::ATTR).count() == 1);
                     if is_arm_blk && div_tail {
                         let ge = self.g(bi, e);
                         self.coerce_site(bi, ge, et, t);
@@ -204,7 +205,7 @@ impl Chk<'_> {
         if n_stmt_expr > u32::from(tail.is_some()) {
             for s in b.children(n) {
                 if b.kind[s as usize] == k::STMT_EXPR && Some(s) != tail {
-                    let e = b.kid_list(s)[0];
+                    let e = b.first_kid(s).unwrap();
                     let et = self.ty[self.g(bi, e) as usize];
                     self.coerce_site(bi, self.g(bi, e), et, ty::UNIT);
                 }

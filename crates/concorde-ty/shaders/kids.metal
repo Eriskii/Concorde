@@ -597,11 +597,13 @@ kernel void ty_kids_emit(
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
+    uint4 r = wrec[w];
+    uint k0 = koff[w];
+    wrec[w].y = k0;
+    if (r.z == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_kids_emit, TY_CAP_ty_kids_emit);
     thread TyFuel* fu = &tf;
     KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};
-    uint4 r = wrec[w];
-    Kids k = {wkids, koff[w], 0u, true, kcap, wkaux};
+    Kids k = {wkids, k0, 0u, true, kcap, wkaux};
     enum_kids(c, w, r.x, r.w, k);
-    wrec[w].y = koff[w];
 }

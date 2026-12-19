@@ -232,9 +232,10 @@ kernel void ty_leaf_info(
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
+    uint4 r = wrec[w];
+    if (r.w != OP_ARRAY_LEN && r.w != OP_CONST_ARG && r.w != OP_FN_PTR && r.w != OP_SIG) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_leaf_info, TY_CAP_ty_leaf_info);
     thread TyFuel* fu = &tf;
-    uint4 r = wrec[w];
     uint node = r.x;
     uint4 leaf = uint4(0u, 0u, 0u, 0u);
     if (r.w == OP_ARRAY_LEN || r.w == OP_CONST_ARG) {

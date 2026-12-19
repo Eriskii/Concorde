@@ -1,6 +1,11 @@
 // Control kernels: indirect dispatch planning and tiny fills.
 
-// args = { ceil(count / 256), 1, 1, count } from the GPU count at buffer(0).
+// Multi-purpose indirect dispatch plan from the GPU count at buffer(0) (`args` is 128 u32s = 512 bytes):
+//   [0..3]   (byte   0): { tg256, 1, 1, count }
+//   [4..7]   (byte  16): { tg1024, 1, 1, 0 }        (L0 1024-item scan blocks)
+//   [8..11]  (byte  32): { tg_l1, 1, 1, 0 }         (1 when count > 1024, else 0)
+//   [12..15] (byte  48): { tg_add, 1, 1, 0 }        (tg1024 when count > 1024, else 0)
+//   [64]     (byte 256): tg1024                     (256-byte aligned `constant uint&` for L1 scan)
 kernel void ty_plan(
     device const uint* count [[buffer(0)]],
     device uint*       args  [[buffer(1)]],
@@ -8,10 +13,26 @@ kernel void ty_plan(
 ) {
     if (i != 0u) return;
     uint c = count[0];
-    args[0] = (c + 255u) / 256u;
+    uint tg256 = (c + 255u) / 256u;
+    uint tg1024 = (c + 1023u) / 1024u;
+    bool multi = c > 1024u;
+    args[0] = tg256;
     args[1] = 1u;
     args[2] = 1u;
     args[3] = c;
+    args[4] = tg1024;
+    args[5] = 1u;
+    args[6] = 1u;
+    args[7] = 0u;
+    args[8] = multi ? 1u : 0u;
+    args[9] = 1u;
+    args[10] = 1u;
+    args[11] = 0u;
+    args[12] = multi ? tg1024 : 0u;
+    args[13] = 1u;
+    args[14] = 1u;
+    args[15] = 0u;
+    args[64] = tg1024;
 }
 
 // buf[0] = value.

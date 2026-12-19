@@ -105,6 +105,14 @@ impl Chk<'_> {
             &ra_heap
         };
         let ok_key = if concrete {
+            if self.skip_concrete_obligs
+                && (ra.is_empty()
+                    || !(ra[0] != 0
+                        && ra[0] & concorde_ty::consts::CONST_TAG == 0
+                        && self.kind(ra[0]) == tk::CLOSURE))
+            {
+                return Fire::Done;
+            }
             if self.is_trivial_copy_clone(p.a, ra) {
                 return Fire::Done;
             }

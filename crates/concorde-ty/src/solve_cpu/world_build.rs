@@ -217,88 +217,141 @@ fn vec_with_slack<T: Clone>(len: usize, val: T, slack: usize) -> Vec<T> {
 /// is its index (else the defs are done on one thread).
 fn per_def(i: &In) -> PerDef {
     let n_defs = i.defs.len();
-    let mut defs = vec_with_slack(n_defs, DefInfo { kind: 0, parent: 0, name: 0, node: 0 }, SYNTH_SLACK);
-    let (mut gen_total, mut gen_own) =
-        (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
-    let (mut ty_of, mut dflags) =
-        (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
     let in_order = i.defs.iter().enumerate().all(|(k, d)| d.id as usize == k);
-    let pieces = if in_order { PIECES } else { 1 };
-    let per = n_defs.div_ceil(pieces).max(1);
+    if !in_order {
+        let mut defs = vec_with_slack(n_defs, DefInfo { kind: 0, parent: 0, name: 0, node: 0 }, SYNTH_SLACK);
+        let (mut gen_total, mut gen_own) =
+            (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
+        let (mut ty_of, mut dflags) =
+            (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
+        per_def_range(i, 0, n_defs, (&mut defs, &mut gen_total, &mut gen_own, &mut ty_of, &mut dflags));
+        return (defs, gen_total, gen_own, ty_of, dflags);
+    }
+    // Allocate uninitialized with slack and write every element in parallel across `PIECES` threads so page faults
+    // happen in parallel instead of serially on the main thread.
+    let mut defs: Vec<DefInfo> = Vec::with_capacity(n_defs + SYNTH_SLACK);
+    let mut gen_total: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
+    let mut gen_own: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
+    let mut ty_of: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
+    let mut dflags: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
+    let per = n_defs.div_ceil(PIECES).max(1);
     std::thread::scope(|sc| {
-        let mut rest = (&mut defs[..], &mut gen_total[..], &mut gen_own[..], &mut ty_of[..], &mut dflags[..]);
-        for p in 0..pieces {
+        let mut rest = (
+            &mut defs.spare_capacity_mut()[..n_defs],
+            &mut gen_total.spare_capacity_mut()[..n_defs],
+            &mut gen_own.spare_capacity_mut()[..n_defs],
+            &mut ty_of.spare_capacity_mut()[..n_defs],
+            &mut dflags.spare_capacity_mut()[..n_defs],
+        );
+        for p in 0..PIECES {
             let lo = (p * per).min(n_defs);
             let hi = ((p + 1) * per).min(n_defs);
-            let take = if p + 1 == pieces { rest.0.len() } else { hi - lo };
+            let take = if p + 1 == PIECES { rest.0.len() } else { hi - lo };
             let (d0, d1) = std::mem::take(&mut rest.0).split_at_mut(take);
             let (a0, a1) = std::mem::take(&mut rest.1).split_at_mut(take);
             let (b0, b1) = std::mem::take(&mut rest.2).split_at_mut(take);
             let (c0, c1) = std::mem::take(&mut rest.3).split_at_mut(take);
             let (e0, e1) = std::mem::take(&mut rest.4).split_at_mut(take);
             rest = (d1, a1, b1, c1, e1);
-            let base = if pieces == 1 { 0 } else { lo };
-            let mut run = move || per_def_range(i, lo, hi, base, (d0, a0, b0, c0, e0));
-            if p + 1 == pieces {
+            let mut run = move || per_def_range_uninit(i, lo, hi, (d0, a0, b0, c0, e0));
+            if p + 1 == PIECES {
                 run();
             } else {
                 sc.spawn(run);
             }
         }
     });
+    // SAFETY: `per_def_range_uninit` unconditionally initializes every element in `0..n_defs`.
+    unsafe {
+        defs.set_len(n_defs);
+        gen_total.set_len(n_defs);
+        gen_own.set_len(n_defs);
+        ty_of.set_len(n_defs);
+        dflags.set_len(n_defs);
+    }
     (defs, gen_total, gen_own, ty_of, dflags)
 }
 
-type PerDefOut<'a> = (&'a mut [DefInfo], &'a mut [u32], &'a mut [u32], &'a mut [u32], &'a mut [u32]);
-
-/// `per_def` for the defs `lo..hi`, whose slots start at `base` in the given pieces of the five columns (`base` 0 and
-/// whole columns when the ids are not the indices).
-fn per_def_range(i: &In, lo: usize, hi: usize, base: usize, out: PerDefOut<'_>) {
+#[inline]
+fn compute_def_row(i: &In, def: &Def) -> (DefInfo, u32, u32, u32, u32) {
+    let info = DefInfo { kind: def.kind, parent: def.parent, name: def.name, node: def.node };
+    if def.node == NONE || def.node as usize >= i.head.len() {
+        return (info, 0, 0, 0, 0);
+    }
     let (head, size, gi, wpos, out_ty, abits) = (i.head, i.size, i.gi, i.wpos, i.out, i.abits);
+    let n = def.node;
+    let go = gi[n as usize][0];
+    let gt = gi[n as usize][2];
+    let src = match def.kind {
+        dk::FN | dk::ASSOC_FN => first_child(head, size, n, |k| k == ast::PARAMS),
+        dk::TY_ALIAS | dk::ASSOC_TY | dk::FIELD | dk::CONST | dk::STATIC | dk::ASSOC_CONST => {
+            first_child(head, size, n, |k| (ast::TY_PATH..=ast::TY_TYPEOF).contains(&k))
+        }
+        _ => NONE,
+    };
+    let mut ty = 0u32;
+    if src != NONE {
+        let w = wpos[src as usize];
+        if w != NONE && out_ty[w as usize] != UNSET {
+            ty = out_ty[w as usize];
+        }
+    }
+    let mut df = 0u32;
+    let f = ast::flags_of(head[n as usize]);
+    if def.kind == dk::TRAIT {
+        if f & ast::F_AUTO != 0 {
+            df |= dyf::AUTO;
+        }
+        if abits[n as usize] & (1 << 11) != 0 {
+            df |= dyf::COINDUCTIVE;
+        }
+    }
+    if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && def.parent != NONE {
+        let has = match def.kind {
+            dk::ASSOC_FN => f & ast::F_HAS_BODY != 0,
+            dk::ASSOC_CONST => f & ast::F_HAS_INIT != 0,
+            _ => f & ast::F_HAS_TYPE != 0,
+        };
+        if has {
+            df |= dyf::HAS_VALUE;
+        }
+    }
+    (info, gt, go, ty, df)
+}
+
+type PerDefOut<'a> = (&'a mut [DefInfo], &'a mut [u32], &'a mut [u32], &'a mut [u32], &'a mut [u32]);
+type PerDefUninit<'a> = (
+    &'a mut [std::mem::MaybeUninit<DefInfo>],
+    &'a mut [std::mem::MaybeUninit<u32>],
+    &'a mut [std::mem::MaybeUninit<u32>],
+    &'a mut [std::mem::MaybeUninit<u32>],
+    &'a mut [std::mem::MaybeUninit<u32>],
+);
+
+/// `per_def` for defs `lo..hi` when ids equal indices (`in_order`): writes every element of each slice.
+fn per_def_range_uninit(i: &In, lo: usize, hi: usize, out: PerDefUninit<'_>) {
     let (defs, gen_total, gen_own, ty_of, dflags) = out;
-    let hflags = |n: u32| ast::flags_of(head[n as usize]);
     for (k, def) in i.defs[lo..hi].iter().enumerate() {
-        defs[k + lo - base] = DefInfo { kind: def.kind, parent: def.parent, name: def.name, node: def.node };
-        let id = def.id as usize - base;
-        if def.node == NONE || def.node as usize >= head.len() {
-            continue;
-        }
-        let n = def.node;
-        gen_own[id] = gi[n as usize][0];
-        gen_total[id] = gi[n as usize][2];
-        let mut src = NONE;
-        match def.kind {
-            dk::FN | dk::ASSOC_FN => src = first_child(head, size, n, |k| k == ast::PARAMS),
-            dk::TY_ALIAS | dk::ASSOC_TY | dk::FIELD | dk::CONST | dk::STATIC | dk::ASSOC_CONST => {
-                src = first_child(head, size, n, |k| (ast::TY_PATH..=ast::TY_TYPEOF).contains(&k))
-            }
-            _ => {}
-        }
-        if src != NONE {
-            let w = wpos[src as usize];
-            if w != NONE && out_ty[w as usize] != UNSET {
-                ty_of[id] = out_ty[w as usize];
-            }
-        }
-        let f = hflags(n);
-        if def.kind == dk::TRAIT {
-            if f & ast::F_AUTO != 0 {
-                dflags[id] |= dyf::AUTO;
-            }
-            if abits[n as usize] & (1 << 11) != 0 {
-                dflags[id] |= dyf::COINDUCTIVE;
-            }
-        }
-        if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && def.parent != NONE {
-            let has = match def.kind {
-                dk::ASSOC_FN => f & ast::F_HAS_BODY != 0,
-                dk::ASSOC_CONST => f & ast::F_HAS_INIT != 0,
-                _ => f & ast::F_HAS_TYPE != 0,
-            };
-            if has {
-                dflags[id] |= dyf::HAS_VALUE;
-            }
-        }
+        let (info, gt, go, ty, df) = compute_def_row(i, def);
+        defs[k].write(info);
+        gen_total[k].write(gt);
+        gen_own[k].write(go);
+        ty_of[k].write(ty);
+        dflags[k].write(df);
+    }
+}
+
+/// Fallback `per_def` when ids are not in index order.
+fn per_def_range(i: &In, lo: usize, hi: usize, out: PerDefOut<'_>) {
+    let (defs, gen_total, gen_own, ty_of, dflags) = out;
+    for (k, def) in i.defs[lo..hi].iter().enumerate() {
+        let (info, gt, go, ty, df) = compute_def_row(i, def);
+        defs[k + lo] = info;
+        let id = def.id as usize;
+        gen_total[id] = gt;
+        gen_own[id] = go;
+        ty_of[id] = ty;
+        dflags[id] = df;
     }
 }
 
@@ -333,66 +386,59 @@ fn lang_and_preds(i: &In) -> LangPart {
     let dof = i.dof;
     let mut lang = vec_with_slack(n_defs, 0u8, SYNTH_SLACK);
     let mut lang_def = super::world::LangDefs([NONE; LANG.len()]);
-    // The nodes with a `#[lang]` item are found in pieces on threads, the rows' owners on this one meanwhile; the hits
-    // are applied in node order (a later node wins, as in one pass).
+    // Scan `defs` (~14x fewer than all arena nodes; `lang_tok` only matters on nodes with `dof[node] != NONE`).
     let n_nodes = i.n_nodes.min(i.lang_tok.len());
-    let per = n_nodes.div_ceil(PIECES).max(1);
-    let p0 = i.prow0;
-    let (hits, (pred_first, pred_count, preds)) = std::thread::scope(|sc| {
-        let found: Vec<_> = (0..PIECES)
-            .map(|p| {
-                sc.spawn(move || {
-                    let (lo, hi) = ((p * per).min(n_nodes), ((p + 1) * per).min(n_nodes));
-                    let mut hits: Vec<(u32, usize)> = vec![];
-                    for (node, &t) in i.lang_tok[lo..hi].iter().enumerate() {
-                        let node = node + lo;
-                        if t == NONE || dof[node] == NONE {
-                            continue;
-                        }
-                        let (a, b) = (i.tlo[t as usize] as usize + 1, i.thi[t as usize] as usize - 1);
-                        if let Some(k) = LANG.iter().position(|n| n.as_bytes() == &i.src[a..b]) {
-                            hits.push((dof[node], k));
-                        }
-                    }
-                    hits
-                })
-            })
-            .collect();
-        // O(N) counting sort by owner def, preserving ascending row order within each def.
-        let mut pred_count = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
-        let mut total = 0usize;
-        for r in &p0[..i.n_rows] {
-            let def = dof[r[0] as usize];
-            if def != NONE {
-                pred_count[def as usize] += 1;
-                total += 1;
-            }
+    let mut hits: Vec<(u32, u32, usize)> = Vec::new();
+    for def in i.defs {
+        let node = def.node as usize;
+        if node >= n_nodes {
+            continue;
         }
-        let mut pred_first = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
-        let mut off = 0u32;
-        for d in 0..n_defs {
-            let c = pred_count[d];
-            if c != 0 {
-                pred_first[d] = off;
-                off += c;
-            }
+        let t = i.lang_tok[node];
+        if t == NONE || dof[node] != def.id {
+            continue;
         }
-        let mut cursor = pred_first[..n_defs].to_vec();
-        let mut preds = vec_with_slack(total, Pred { kind: 0, tags: 0, neg: false, a: 0, b: 0 }, SYNTH_SLACK * 4);
-        for r in &p0[..i.n_rows] {
-            let def = dof[r[0] as usize];
-            if def != NONE {
-                let dst = cursor[def as usize] as usize;
-                cursor[def as usize] = (dst + 1) as u32;
-                preds[dst] =
-                    Pred { kind: r[1] & 0xFF, tags: (r[1] >> 8) & 0xFF, neg: (r[1] >> 16) & 1 != 0, a: r[2], b: r[3] };
-            }
+        let (a, b) = (i.tlo[t as usize] as usize + 1, i.thi[t as usize] as usize - 1);
+        if let Some(k) = LANG.iter().position(|n| n.as_bytes() == &i.src[a..b]) {
+            hits.push((def.node, def.id, k));
         }
-        (found.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>(), (pred_first, pred_count, preds))
-    });
-    for (def, k) in hits {
+    }
+    // Apply in ascending node order (a later node wins, matching a node-order scan).
+    hits.sort_unstable_by_key(|&(node, _, _)| node);
+    for (_, def, k) in hits {
         lang[def as usize] = k as u8 + 1;
         lang_def[k] = def;
+    }
+    // O(N) counting sort by owner def, preserving ascending row order within each def.
+    let p0 = i.prow0;
+    let mut pred_count = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
+    let mut total = 0usize;
+    for r in &p0[..i.n_rows] {
+        let def = dof[r[0] as usize];
+        if def != NONE {
+            pred_count[def as usize] += 1;
+            total += 1;
+        }
+    }
+    let mut pred_first = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
+    let mut off = 0u32;
+    for d in 0..n_defs {
+        let c = pred_count[d];
+        if c != 0 {
+            pred_first[d] = off;
+            off += c;
+        }
+    }
+    let mut cursor = pred_first[..n_defs].to_vec();
+    let mut preds = vec_with_slack(total, Pred { kind: 0, tags: 0, neg: false, a: 0, b: 0 }, SYNTH_SLACK * 4);
+    for r in &p0[..i.n_rows] {
+        let def = dof[r[0] as usize];
+        if def != NONE {
+            let dst = cursor[def as usize] as usize;
+            cursor[def as usize] = (dst + 1) as u32;
+            preds[dst] =
+                Pred { kind: r[1] & 0xFF, tags: (r[1] >> 8) & 0xFF, neg: (r[1] >> 16) & 1 != 0, a: r[2], b: r[3] };
+        }
     }
     (lang, lang_def, pred_first, pred_count, preds)
 }
@@ -403,46 +449,74 @@ type Maps =
 /// Associated items, fields (of structs, unions and variants; an enum's are its variants), trait fns, types and
 /// parameters by parent.
 fn maps(i: &In) -> Maps {
-    let gi = i.gi;
     let nd = i.defs.len();
-    let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
-    assoc.reserve(nd / 3);
-    let mut fields: FxMap<u32, Vec<u32>> = FxMap::default();
-    fields.reserve(nd / 8);
-    let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::default();
-    trait_fns.reserve(nd / 32);
-    let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::default();
-    trait_tys.reserve(nd / 64);
-    let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::default();
-    trait_params.reserve(nd / 64);
-    for def in i.defs {
-        if def.parent == NONE {
-            continue;
+    std::thread::scope(|sc| {
+        let assoc_h = sc.spawn(|| {
+            let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
+            assoc.reserve(nd / 3);
+            for def in i.defs {
+                if def.parent == NONE {
+                    continue;
+                }
+                if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) {
+                    let pk_ = i.defs[def.parent as usize].kind;
+                    if pk_ == dk::TRAIT || pk_ == dk::IMPL {
+                        let ns = if def.kind == dk::ASSOC_TY { NS_TYPE } else { NS_VALUE };
+                        assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
+                    }
+                }
+            }
+            assoc
+        });
+        let gi = i.gi;
+        let head_len = i.head.len();
+        let mut fields: FxMap<u32, Vec<u32>> = FxMap::default();
+        fields.reserve(nd / 8);
+        let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::default();
+        trait_fns.reserve(nd / 32);
+        let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::default();
+        trait_tys.reserve(nd / 64);
+        let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::default();
+        trait_params.reserve(nd / 64);
+        for def in i.defs {
+            if def.parent == NONE {
+                continue;
+            }
+            match def.kind {
+                dk::FIELD => {
+                    let pk_ = i.defs[def.parent as usize].kind;
+                    if matches!(pk_, dk::STRUCT | dk::UNION | dk::VARIANT) {
+                        fields.entry(def.parent).or_default().push(def.id);
+                    }
+                }
+                dk::VARIANT => {
+                    if i.defs[def.parent as usize].kind == dk::ENUM {
+                        fields.entry(def.parent).or_default().push(def.id);
+                    }
+                }
+                dk::ASSOC_FN => {
+                    if i.defs[def.parent as usize].kind == dk::TRAIT {
+                        trait_fns.entry(def.parent).or_default().push(def.id);
+                    }
+                }
+                dk::ASSOC_TY => {
+                    if i.defs[def.parent as usize].kind == dk::TRAIT {
+                        let own = if def.node != NONE && (def.node as usize) < head_len { gi[def.node as usize][0] } else { 0 };
+                        if own == 0 {
+                            trait_tys.entry(def.parent).or_default().push(def.id);
+                        }
+                    }
+                }
+                dk::TY_PARAM | dk::CONST_PARAM => {
+                    if i.defs[def.parent as usize].kind == dk::TRAIT {
+                        trait_params.entry(def.parent).or_default().push(def.id);
+                    }
+                }
+                _ => {}
+            }
         }
-        let pk_ = i.defs[def.parent as usize].kind;
-        if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && (pk_ == dk::TRAIT || pk_ == dk::IMPL) {
-            let ns = if def.kind == dk::ASSOC_TY { NS_TYPE } else { NS_VALUE };
-            assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
-        }
-        if def.kind == dk::ASSOC_FN && pk_ == dk::TRAIT {
-            trait_fns.entry(def.parent).or_default().push(def.id);
-        }
-        // Own generics of the def (zero for a def without a node).
-        let own = if def.node != NONE && (def.node as usize) < i.head.len() { gi[def.node as usize][0] } else { 0 };
-        if def.kind == dk::ASSOC_TY && pk_ == dk::TRAIT && own == 0 {
-            trait_tys.entry(def.parent).or_default().push(def.id);
-        }
-        // Enum variants too, and an enum's variants (a field representing type's `Field` impl, `builtin.rs`).
-        if (def.kind == dk::FIELD && matches!(pk_, dk::STRUCT | dk::UNION | dk::VARIANT))
-            || (def.kind == dk::VARIANT && pk_ == dk::ENUM)
-        {
-            fields.entry(def.parent).or_default().push(def.id);
-        }
-        if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && pk_ == dk::TRAIT {
-            trait_params.entry(def.parent).or_default().push(def.id);
-        }
-    }
-    (assoc, fields, trait_fns, trait_tys, trait_params)
+        (assoc_h.join().unwrap(), fields, trait_fns, trait_tys, trait_params)
+    })
 }
 
 fn first_child(head: &[u32], size: &[u32], n: u32, want: impl Fn(u16) -> bool) -> u32 {

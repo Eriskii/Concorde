@@ -26,6 +26,10 @@ pub(crate) struct Handoff {
     /// Whether Pass 2 pre-lowers remaining shared roots beside the program's front (false when the program uses
     /// reachability-only lowering, avoiding ~33k dead `std` roots + `Expander::reading_copy` + `AdtTable::clone`).
     pub pass2: bool,
+    /// Decoupled shared world (`back::eager_own_only` program): the host checks only its own crates eagerly and the
+    /// rest on demand while it lowers, and hands no typed bodies or lowering over (the program checks and lowers what
+    /// it reaches itself).
+    pub on_demand: bool,
     /// Per entry in `host_cr.libs`: whether that crate is host-only (not transitively linked by `program`).
     pub host_only_libs: Vec<bool>,
     /// Whether the target program itself links `proc_macro`.
@@ -37,10 +41,18 @@ impl Handoff {
         tx: std::sync::mpsc::Sender<Result<Handed, String>>,
         lowering: bool,
         pass2: bool,
+        on_demand: bool,
         host_only_libs: Vec<bool>,
         program_uses_proc_macro: bool,
     ) -> Handoff {
-        Handoff { tx: std::sync::Mutex::new(Some(tx)), lowering, pass2, host_only_libs, program_uses_proc_macro }
+        Handoff {
+            tx: std::sync::Mutex::new(Some(tx)),
+            lowering,
+            pass2,
+            on_demand,
+            host_only_libs,
+            program_uses_proc_macro,
+        }
     }
 
     /// Hands `h` over once (`false` if already sent).

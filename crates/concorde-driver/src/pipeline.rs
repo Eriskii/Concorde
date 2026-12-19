@@ -273,7 +273,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let t = Instant::now();
     let span = trace::span("front");
     let skip_preflat = crate::back::eager_own_only(cfg, false, false);
-    let sj = side_job_opt(cfg.threads, !skip_preflat);
+    let sj = side_job(cfg.threads, !skip_preflat);
     let (front, side) = run_with(&opts, t0, |ex| sj(ex, None))?;
     drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
@@ -293,13 +293,9 @@ pub(crate) type Side = (Option<concorde_check::prep::preflat::PreFlat>, concorde
 
 /// The front's side job: every body flattened while the front's last stages run (`concorde_check::prep::preflat`; with
 /// `from`, those of the crates from that expander id on), and the item nodes by token on a thread of its own beside the
-/// flattening (the side job must end before collect: the two one after the other ended 3-7 ms before it).
-pub(crate) fn side_job(threads: usize) -> impl Fn(&concorde_expand::driver::Expander, Option<u16>) -> Side + Sync {
-    side_job_opt(threads, true)
-}
-
-/// Like `side_job`, optionally skipping `PreFlat` (e.g. `concorde check` when only `own` crates are flattened).
-pub(crate) fn side_job_opt(
+/// flattening (the side job must end before collect: the two one after the other ended 3-7 ms before it). Without
+/// `preflat` (the eager check covers only the program's own crates: `back::eager_own_only`) only the item nodes.
+pub(crate) fn side_job(
     threads: usize,
     preflat: bool,
 ) -> impl Fn(&concorde_expand::driver::Expander, Option<u16>) -> Side + Sync {

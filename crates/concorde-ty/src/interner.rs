@@ -82,12 +82,12 @@ impl Interner {
     }
 
     pub(crate) fn new_in(al: &mut crate::reserve::TyAlloc<'_>, caps: Caps) -> Result<Self, String> {
-        let (ts, ls) = (slots_for(caps.types), slots_for(caps.pool_words / 2));
+        let (ts, ls) = (slots_for(caps.types), slots_for(caps.pool_words / 4));
         let params = IParams {
             ty_mask: ts as u32 - 1,
             ty_cap: caps.types as u32,
             l_mask: ls as u32 - 1,
-            l_cap: (caps.pool_words / 2) as u32,
+            l_cap: (caps.pool_words / 4) as u32,
             pool_cap: caps.pool_words as u32,
             pad: [0; 3],
         };
@@ -252,6 +252,57 @@ impl Interner {
         res: &GpuBuffer<u32>,
         launch: &Launch<'_, '_>,
     ) -> Result<(), String> {
+        self.encode_types_core(ctx, batch, req, launch, |rslot, total| {
+            launch.run(ctx, batch, "ty_resolve", 3, |b| {
+                b.set_buffer(0, rslot);
+                b.set_buffer(1, &self.ty_tab);
+                b.set_buffer(2, res);
+                b.set_buffer(4, &self.ctl);
+                b.set_buffer(5, total);
+                b.set_bytes(6, &self.params);
+            });
+        })
+    }
+
+    /// Type interning with fused `ty_commit` + `ty_resolve` + `ty_finish` for lowering rounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_types_finish(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        req: &GpuBuffer<[u32; 4]>,
+        tmode: &GpuBuffer<u32>,
+        lres: &GpuBuffer<u32>,
+        out: &GpuBuffer<u32>,
+        active: &GpuBuffer<u32>,
+        still: &GpuBuffer<u32>,
+        launch: &Launch<'_, '_>,
+    ) -> Result<(), String> {
+        self.encode_types_core(ctx, batch, req, launch, |rslot, total| {
+            launch.run(ctx, batch, "ty_resolve_finish", 11, |b| {
+                b.set_buffer(0, rslot);
+                b.set_buffer(1, &self.ty_tab);
+                b.set_buffer(2, tmode);
+                b.set_buffer(3, lres);
+                b.set_buffer(4, out);
+                b.set_buffer(5, req);
+                b.set_buffer(6, active);
+                b.set_buffer(7, still);
+                b.set_buffer(8, &self.ctl);
+                b.set_buffer(9, total);
+                b.set_bytes(10, &self.params);
+            });
+        })
+    }
+
+    fn encode_types_core(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        req: &GpuBuffer<[u32; 4]>,
+        launch: &Launch<'_, '_>,
+        resolve: impl FnOnce(&GpuBuffer<u32>, &GpuBuffer<u32>),
+    ) -> Result<(), String> {
         let n = launch.n;
         let cap = n.capacity();
         if cap == 0 {
@@ -271,13 +322,28 @@ impl Interner {
             b.set_buffer(6, &self.ctl);
             self.bind_fuel(b, "ty_insert");
         });
-        launch.run(ctx, batch, "ty_flag", 4, |b| {
-            b.set_buffer(0, &rslot);
-            b.set_buffer(1, &self.ty_tab);
-            b.set_buffer(2, &self.ty_min);
-            b.set_buffer(3, &flags);
-        });
-        scan::encode_scan_u32_total(ctx, batch, &flags, &offs, &total, n)?;
+        if launch.can_fast_scan() {
+            let nb = cap.div_ceil(crate::gpu::BLOCK_ITEMS).max(1);
+            let block_sums = ctx.scratch::<u32>(batch, nb)?;
+            launch.run_blocks(ctx, batch, "ty_flag_scan", 7, |b| {
+                b.set_buffer(0, &rslot);
+                b.set_buffer(1, &self.ty_tab);
+                b.set_buffer(2, &self.ty_min);
+                b.set_buffer(3, &flags);
+                b.set_buffer(4, &offs);
+                b.set_buffer(5, &block_sums);
+                b.set_buffer(6, &total);
+            });
+            launch.finish_fused_scan(ctx, batch, &offs, &block_sums, &total);
+        } else {
+            launch.run(ctx, batch, "ty_flag", 4, |b| {
+                b.set_buffer(0, &rslot);
+                b.set_buffer(1, &self.ty_tab);
+                b.set_buffer(2, &self.ty_min);
+                b.set_buffer(3, &flags);
+            });
+            scan::encode_scan_u32_total(ctx, batch, &flags, &offs, &total, n)?;
+        }
         launch.run(ctx, batch, "ty_assign", 8, |b| {
             b.set_buffer(0, req);
             b.set_buffer(1, &rslot);
@@ -289,17 +355,7 @@ impl Interner {
             b.set_bytes(7, &self.params);
         });
         drop((flags, offs));
-        batch.bind_pipeline(ctx.pipeline("ty_commit"));
-        batch.set_buffer(0, &self.ctl);
-        batch.set_buffer(1, &total);
-        batch.set_bytes(2, &self.params);
-        batch.dispatch_threads(1, 1);
-        drop(total);
-        launch.run(ctx, batch, "ty_resolve", 3, |b| {
-            b.set_buffer(0, &rslot);
-            b.set_buffer(1, &self.ty_tab);
-            b.set_buffer(2, res);
-        });
+        resolve(&rslot, &total);
         Ok(())
     }
 
@@ -332,6 +388,56 @@ impl Interner {
         res: &GpuBuffer<u32>,
         launch: &Launch<'_, '_>,
     ) -> Result<(), String> {
+        self.encode_lists_core(ctx, batch, lsc, lreq, launch, |rslot, total| {
+            launch.run(ctx, batch, "ls_resolve", 4, |b| {
+                b.set_buffer(0, lreq);
+                b.set_buffer(1, rslot);
+                b.set_buffer(2, &self.l_tab);
+                b.set_buffer(3, res);
+                b.set_buffer(5, &self.ctl);
+                b.set_buffer(6, total);
+                b.set_bytes(7, &self.params);
+            });
+        })
+    }
+
+    /// List interning with fused `ls_commit` + `ls_resolve` + `ty_step_b` for lowering rounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_lists_step_b(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        lsc: &GpuBuffer<u32>,
+        lreq: &GpuBuffer<[u32; 2]>,
+        res: &GpuBuffer<u32>,
+        tmode: &GpuBuffer<u32>,
+        treq: &GpuBuffer<[u32; 4]>,
+        launch: &Launch<'_, '_>,
+    ) -> Result<(), String> {
+        self.encode_lists_core(ctx, batch, lsc, lreq, launch, |rslot, total| {
+            launch.run(ctx, batch, "ls_resolve_step_b", 9, |b| {
+                b.set_buffer(0, lreq);
+                b.set_buffer(1, rslot);
+                b.set_buffer(2, &self.l_tab);
+                b.set_buffer(3, res);
+                b.set_buffer(4, tmode);
+                b.set_buffer(5, treq);
+                b.set_buffer(6, &self.ctl);
+                b.set_buffer(7, total);
+                b.set_bytes(8, &self.params);
+            });
+        })
+    }
+
+    fn encode_lists_core(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        lsc: &GpuBuffer<u32>,
+        lreq: &GpuBuffer<[u32; 2]>,
+        launch: &Launch<'_, '_>,
+        resolve: impl FnOnce(&GpuBuffer<u32>, &GpuBuffer<u32>),
+    ) -> Result<(), String> {
         let n = launch.n;
         let cap = n.capacity();
         if cap == 0 {
@@ -352,14 +458,30 @@ impl Interner {
             b.set_buffer(7, &self.ctl);
             self.bind_fuel(b, "ls_insert");
         });
-        launch.run(ctx, batch, "ls_flag", 5, |b| {
-            b.set_buffer(0, lreq);
-            b.set_buffer(1, &rslot);
-            b.set_buffer(2, &self.l_tab);
-            b.set_buffer(3, &self.l_min);
-            b.set_buffer(4, &size);
-        });
-        scan::encode_scan_u32_total(ctx, batch, &size, &offs, &total, n)?;
+        if launch.can_fast_scan() {
+            let nb = cap.div_ceil(crate::gpu::BLOCK_ITEMS).max(1);
+            let block_sums = ctx.scratch::<u32>(batch, nb)?;
+            launch.run_blocks(ctx, batch, "ls_flag_scan", 8, |b| {
+                b.set_buffer(0, lreq);
+                b.set_buffer(1, &rslot);
+                b.set_buffer(2, &self.l_tab);
+                b.set_buffer(3, &self.l_min);
+                b.set_buffer(4, &size);
+                b.set_buffer(5, &offs);
+                b.set_buffer(6, &block_sums);
+                b.set_buffer(7, &total);
+            });
+            launch.finish_fused_scan(ctx, batch, &offs, &block_sums, &total);
+        } else {
+            launch.run(ctx, batch, "ls_flag", 5, |b| {
+                b.set_buffer(0, lreq);
+                b.set_buffer(1, &rslot);
+                b.set_buffer(2, &self.l_tab);
+                b.set_buffer(3, &self.l_min);
+                b.set_buffer(4, &size);
+            });
+            scan::encode_scan_u32_total(ctx, batch, &size, &offs, &total, n)?;
+        }
         launch.run(ctx, batch, "ls_assign", 9, |b| {
             b.set_buffer(0, lsc);
             b.set_buffer(1, lreq);
@@ -373,18 +495,7 @@ impl Interner {
             self.bind_fuel(b, "ls_assign");
         });
         drop((size, offs));
-        batch.bind_pipeline(ctx.pipeline("ls_commit"));
-        batch.set_buffer(0, &self.ctl);
-        batch.set_buffer(1, &total);
-        batch.set_bytes(2, &self.params);
-        batch.dispatch_threads(1, 1);
-        drop(total);
-        launch.run(ctx, batch, "ls_resolve", 4, |b| {
-            b.set_buffer(0, lreq);
-            b.set_buffer(1, &rslot);
-            b.set_buffer(2, &self.l_tab);
-            b.set_buffer(3, res);
-        });
+        resolve(&rslot, &total);
         Ok(())
     }
 

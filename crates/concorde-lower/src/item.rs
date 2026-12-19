@@ -156,6 +156,7 @@ impl<'a> Cx<'a> {
             mods: std::sync::Mutex<Vec<SendMod>>,
             stacks: std::sync::Mutex<Vec<Vec<u8>>>,
             results: std::sync::Mutex<Vec<Option<TlsRes>>>,
+            garbages: std::sync::Mutex<Vec<crate::cx::CxGarbage>>,
         }
         // SAFETY: shared fields (`f`, `w`, `dump`, `prov`, frozen `tcx`, `table`, `sh`) are read-only or atomically
         // synchronized across threads while workers run, identical to `shards::Job`.
@@ -188,6 +189,7 @@ impl<'a> Cx<'a> {
             mods: std::sync::Mutex::new(init_mods),
             stacks: std::sync::Mutex::new(init_stacks),
             results: std::sync::Mutex::new((0..n_todo).map(|_| None).collect()),
+            garbages: std::sync::Mutex::new(Vec::new()),
         };
 
         let work = |env: &TlsEnv<'_, '_>| {
@@ -235,6 +237,8 @@ impl<'a> Cx<'a> {
             }
             env.mods.lock().unwrap_or_else(|e| e.into_inner()).extend(cx.ceval.modules.drain(..).map(SendMod));
             env.stacks.lock().unwrap_or_else(|e| e.into_inner()).extend(cx.ceval.stacks.drain(..));
+            let garbage = cx.take_garbage();
+            env.garbages.lock().unwrap_or_else(|e| e.into_inner()).push(garbage);
         };
 
         let n = n_todo.min(workers);
@@ -243,6 +247,13 @@ impl<'a> Cx<'a> {
 
         self.ceval.modules.extend(env.mods.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|s| s.0));
         self.ceval.stacks.extend(env.stacks.into_inner().unwrap_or_else(|e| e.into_inner()));
+        let garbages = env.garbages.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !garbages.is_empty() {
+            std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop(garbages);
+            });
+        }
         let results = env.results.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut failed = vec![];
         for (&d, res) in todo.iter().zip(results) {

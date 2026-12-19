@@ -6,7 +6,7 @@ use crate::gpu::{Launch, thr};
 use crate::input::TyInput;
 use crate::reserve::TyAlloc;
 use crate::tables::Lowered;
-use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops, radix};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, ops, radix};
 
 /// Impl flags (`irec0.w`), mirrors `IF_*` in the shader.
 pub mod iflag {
@@ -105,9 +105,8 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(1, a.head);
         bb.set_buffer(2, &iflag_buf);
     });
-    drop(ol);
-    compact::encode_select_u32(ctx, b, &iflag_buf, &l.olist, &ix.ilist, &ix.n_impls, no)?;
-    drop(iflag_buf);
+    ol.select_u32(ctx, b, &iflag_buf, &l.olist, &ix.ilist, &ix.n_impls)?;
+    drop((ol, iflag_buf));
     thr(ctx, b, "ty_clamp1", 1, |bb| {
         bb.set_buffer(0, &ix.n_impls);
         bb.set_buffer(1, &l.status);
@@ -137,7 +136,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         l.interner.bind_fuel(bb, "ix_rec");
     });
     // Trait impls: sort by (trait, simplified self type).
-    compact::encode_select_indices(ctx, b, &tflag, &ix.tlist, &ix.n_trait, ni)?;
+    il.select_indices(ctx, b, &tflag, &ix.tlist, &ix.n_trait)?;
     drop(tflag);
     let nt = Len::device(&ix.n_trait, cap);
     let tl = Launch::plan(ctx, b, nt)?;
@@ -160,7 +159,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(4, &tsegflag);
         bb.set_bytes(6, &(ndefs as u32));
     });
-    compact::encode_select_indices(ctx, b, &tsegflag, &ix.tseg, &ix.n_tseg, nt)?;
+    tl.select_indices(ctx, b, &tsegflag, &ix.tseg, &ix.n_tseg)?;
     drop(tsegflag);
     tl.run(ctx, b, "ix_spec", 10, |bb| {
         bb.set_buffer(0, &ix.tkeys);
@@ -179,7 +178,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     });
     drop(tl);
     // Inherent impls: sort by simplified self type.
-    compact::encode_select_indices(ctx, b, &hflag, &ix.hlist, &ix.n_inherent, ni)?;
+    il.select_indices(ctx, b, &hflag, &ix.hlist, &ix.n_inherent)?;
     drop((hflag, il));
     let nh = Len::device(&ix.n_inherent, cap);
     let hl = Launch::plan(ctx, b, nh)?;
@@ -195,6 +194,6 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(0, &ix.hkeys);
         bb.set_buffer(1, &hsegflag);
     });
-    compact::encode_select_indices(ctx, b, &hsegflag, &ix.hseg, &ix.n_hseg, nh)?;
+    hl.select_indices(ctx, b, &hsegflag, &ix.hseg, &ix.n_hseg)?;
     Ok(())
 }

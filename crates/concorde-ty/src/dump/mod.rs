@@ -46,7 +46,7 @@ impl<'a> Dump<'a> {
     pub fn new(c: &'a Corpus, r: &'a Resolved, l: &'a Lowered, path_override: HashMap<u32, String>) -> Self {
         let defs = r.defs();
         // Only the kinds whose path segment is an ordinal are counted.
-        let mut counts: FxMap<(u32, u32), u32> = FxMap::default();
+        let mut counts: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(defs.len() / 8, Default::default());
         let ordinals = defs
             .iter()
             .map(|d| {

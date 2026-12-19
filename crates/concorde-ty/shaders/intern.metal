@@ -112,7 +112,9 @@ kernel void ty_insert(
         uint4 c = ((cur & NEWBIT) != 0u) ? req[cur & ~NEWBIT] : ents[cur];
         if (c.x == r.x && c.y == r.y && c.z == r.z) {
             rslot[i] = s;
-            atomic_fetch_min_explicit(&tmin[s], i, memory_order_relaxed);
+            if ((cur & NEWBIT) != 0u && i < atomic_load_explicit(&tmin[s], memory_order_relaxed)) {
+                atomic_fetch_min_explicit(&tmin[s], i, memory_order_relaxed);
+            }
             return;
         }
         s = (s + 1u) & p.ty_mask;
@@ -131,6 +133,68 @@ kernel void ty_flag(
     if (i >= n) return;
     uint s = rslot[i];
     flags[i] = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == i) ? 1u : 0u;
+}
+
+// Fused `ty_flag` + 1024-item block exclusive scan (`offs` + `block_sums`, or directly `total[0]` when `n <= 1024`).
+kernel void ty_flag_scan(
+    device const uint* rslot [[buffer(0)]],
+    device const uint* tab [[buffer(1)]],
+    device const uint* tmin [[buffer(2)]],
+    device uint* flags [[buffer(3)]],
+    device uint* offs [[buffer(4)]],
+    device uint* block_sums [[buffer(5)]],
+    device uint* total [[buffer(6)]],
+    constant uint& n [[buffer(7)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint sg_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup uint sg_totals[32];
+    uint base = tg_id * 1024u + lid * 4u;
+    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+    if (base + 0u < n) {
+        uint s = rslot[base + 0u];
+        v0 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 0u) ? 1u : 0u;
+        flags[base + 0u] = v0;
+    }
+    if (base + 1u < n) {
+        uint s = rslot[base + 1u];
+        v1 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 1u) ? 1u : 0u;
+        flags[base + 1u] = v1;
+    }
+    if (base + 2u < n) {
+        uint s = rslot[base + 2u];
+        v2 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 2u) ? 1u : 0u;
+        flags[base + 2u] = v2;
+    }
+    if (base + 3u < n) {
+        uint s = rslot[base + 3u];
+        v3 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 3u) ? 1u : 0u;
+        flags[base + 3u] = v3;
+    }
+    uint t_sum = v0 + v1 + v2 + v3;
+    uint simd_exc = simd_prefix_exclusive_sum(t_sum);
+    uint simd_tot = simd_sum(t_sum);
+    if (lane == 0u) sg_totals[sg_id] = simd_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint x = (lane < sg_count) ? sg_totals[lane] : 0u;
+        uint sg_exc = simd_prefix_exclusive_sum(x);
+        uint blk_tot = simd_sum(x);
+        if (lane < sg_count) sg_totals[lane] = sg_exc;
+        if (lane == 0u) {
+            if (n <= 1024u) total[0] = blk_tot;
+            else block_sums[tg_id] = blk_tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = sg_totals[sg_id] + simd_exc;
+    if (base + 0u < n) offs[base + 0u] = off;
+    if (base + 1u < n) offs[base + 1u] = off + v0;
+    if (base + 2u < n) offs[base + 2u] = off + v0 + v1;
+    if (base + 3u < n) offs[base + 3u] = off + v0 + v1 + v2;
 }
 
 kernel void ty_assign(
@@ -152,28 +216,59 @@ kernel void ty_assign(
     tab[rslot[i]] = id;
 }
 
-kernel void ty_commit(
-    device uint* ctl [[buffer(0)]],
-    device const uint* total [[buffer(1)]],
-    constant IParams& p [[buffer(2)]],
-    uint i [[thread_position_in_grid]]
-) {
-    if (i != 0u) return;
-    uint next = ctl[0] + total[0];
-    if (next > p.ty_cap) { ctl[2] |= 1u; next = p.ty_cap; }
-    ctl[0] = next;
-}
-
+// Fused `ty_commit` + `ty_resolve`: thread 0 commits `ctl[0]` after `ty_assign` finished; every thread resolves `res`.
 kernel void ty_resolve(
     device const uint* rslot [[buffer(0)]],
     device const uint* tab [[buffer(1)]],
     device uint* res [[buffer(2)]],
     constant uint& n [[buffer(3)]],
+    device uint* ctl [[buffer(4)]],
+    device const uint* total [[buffer(5)]],
+    constant IParams& p [[buffer(6)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
+    if (i == 0u) {
+        uint next = ctl[0] + total[0];
+        if (next > p.ty_cap) { ctl[2] |= 1u; next = p.ty_cap; }
+        ctl[0] = next;
+    }
     uint s = rslot[i];
     res[i] = (s == EMPTY_REF) ? 0u : tab[s];
+}
+
+// Fused `ty_commit` + `ty_resolve` + `ty_finish` for lowering rounds (no `tres` scratch buffer needed).
+kernel void ty_resolve_finish(
+    device const uint* rslot [[buffer(0)]],
+    device const uint* tab [[buffer(1)]],
+    device const uint* tmode [[buffer(2)]],
+    device const uint* lres [[buffer(3)]],
+    device uint* out [[buffer(4)]],
+    device const uint4* treq [[buffer(5)]],
+    device const uint* active [[buffer(6)]],
+    device uint* still [[buffer(7)]],
+    device uint* ctl [[buffer(8)]],
+    device const uint* total [[buffer(9)]],
+    constant IParams& p [[buffer(10)]],
+    constant uint& n [[buffer(11)]],
+    uint slot [[thread_position_in_grid]]
+) {
+    if (slot >= n) return;
+    if (slot == 0u) {
+        uint next = ctl[0] + total[0];
+        if (next > p.ty_cap) { ctl[2] |= 1u; next = p.ty_cap; }
+        ctl[0] = next;
+    }
+    uint m = tmode[slot];
+    uint w = active[slot];
+    still[slot] = (m == 0u && out[w] == UNSET) ? 1u : 0u;
+    if (m == 0u) return;
+    if (m == 6u) out[w] = treq[slot].y;
+    else if (m <= 3u) {
+        uint s = rslot[slot];
+        out[w] = (s == EMPTY_REF) ? 0u : tab[s];
+    } else if (m == 4u) out[w] = CONST_TAG | lres[slot];
+    else out[w] = lres[slot];
 }
 
 // ---- lists -------------------------------------------------------------------------------------------------------
@@ -241,7 +336,9 @@ kernel void ls_insert(
         }
         if (same) {
             rslot[i] = s;
-            atomic_fetch_min_explicit(&tmin[s], i, memory_order_relaxed);
+            if ((cur & NEWBIT) != 0u && i < atomic_load_explicit(&tmin[s], memory_order_relaxed)) {
+                atomic_fetch_min_explicit(&tmin[s], i, memory_order_relaxed);
+            }
             return;
         }
         s = (s + 1u) & p.l_mask;
@@ -263,6 +360,73 @@ kernel void ls_flag(
     uint s = rslot[i];
     bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == i;
     size[i] = own ? lreq[i].y + 1u : 0u;
+}
+
+// Fused `ls_flag` + 1024-item block exclusive scan (`offs` + `block_sums`, or directly `total[0]` when `n <= 1024`).
+kernel void ls_flag_scan(
+    device const uint2* lreq [[buffer(0)]],
+    device const uint* rslot [[buffer(1)]],
+    device const uint* tab [[buffer(2)]],
+    device const uint* tmin [[buffer(3)]],
+    device uint* size [[buffer(4)]],
+    device uint* offs [[buffer(5)]],
+    device uint* block_sums [[buffer(6)]],
+    device uint* total [[buffer(7)]],
+    constant uint& n [[buffer(8)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint sg_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup uint sg_totals[32];
+    uint base = tg_id * 1024u + lid * 4u;
+    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+    if (base + 0u < n) {
+        uint s = rslot[base + 0u];
+        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 0u;
+        v0 = own ? lreq[base + 0u].y + 1u : 0u;
+        size[base + 0u] = v0;
+    }
+    if (base + 1u < n) {
+        uint s = rslot[base + 1u];
+        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 1u;
+        v1 = own ? lreq[base + 1u].y + 1u : 0u;
+        size[base + 1u] = v1;
+    }
+    if (base + 2u < n) {
+        uint s = rslot[base + 2u];
+        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 2u;
+        v2 = own ? lreq[base + 2u].y + 1u : 0u;
+        size[base + 2u] = v2;
+    }
+    if (base + 3u < n) {
+        uint s = rslot[base + 3u];
+        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 3u;
+        v3 = own ? lreq[base + 3u].y + 1u : 0u;
+        size[base + 3u] = v3;
+    }
+    uint t_sum = v0 + v1 + v2 + v3;
+    uint simd_exc = simd_prefix_exclusive_sum(t_sum);
+    uint simd_tot = simd_sum(t_sum);
+    if (lane == 0u) sg_totals[sg_id] = simd_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint x = (lane < sg_count) ? sg_totals[lane] : 0u;
+        uint sg_exc = simd_prefix_exclusive_sum(x);
+        uint blk_tot = simd_sum(x);
+        if (lane < sg_count) sg_totals[lane] = sg_exc;
+        if (lane == 0u) {
+            if (n <= 1024u) total[0] = blk_tot;
+            else block_sums[tg_id] = blk_tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = sg_totals[sg_id] + simd_exc;
+    if (base + 0u < n) offs[base + 0u] = off;
+    if (base + 1u < n) offs[base + 1u] = off + v0;
+    if (base + 2u < n) offs[base + 2u] = off + v0 + v1;
+    if (base + 3u < n) offs[base + 3u] = off + v0 + v1 + v2;
 }
 
 kernel void ls_assign(
@@ -294,28 +458,54 @@ kernel void ls_assign(
     tab[rslot[i]] = at + 1u;
 }
 
-kernel void ls_commit(
-    device uint* ctl [[buffer(0)]],
-    device const uint* total [[buffer(1)]],
-    constant IParams& p [[buffer(2)]],
-    uint i [[thread_position_in_grid]]
-) {
-    if (i != 0u) return;
-    uint next = ctl[1] + total[0];
-    if (next > p.pool_cap) { ctl[2] |= 2u; next = p.pool_cap; }
-    ctl[1] = next;
-}
-
+// Fused `ls_commit` + `ls_resolve`: thread 0 commits `ctl[1]` after `ls_assign` finished; every thread resolves `res`.
 kernel void ls_resolve(
     device const uint2* lreq [[buffer(0)]],
     device const uint* rslot [[buffer(1)]],
     device const uint* tab [[buffer(2)]],
     device uint* res [[buffer(3)]],
     constant uint& n [[buffer(4)]],
+    device uint* ctl [[buffer(5)]],
+    device const uint* total [[buffer(6)]],
+    constant IParams& p [[buffer(7)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
+    if (i == 0u) {
+        uint next = ctl[1] + total[0];
+        if (next > p.pool_cap) { ctl[2] |= 2u; next = p.pool_cap; }
+        ctl[1] = next;
+    }
     uint len = lreq[i].y;
     uint s = rslot[i];
     res[i] = (len == NO_REQ) ? 0u : (len == 0u) ? EMPTY_LIST : (s == EMPTY_REF) ? 0u : tab[s];
+}
+
+// Fused `ls_commit` + `ls_resolve` + `ty_step_b` for lowering rounds.
+kernel void ls_resolve_step_b(
+    device const uint2* lreq [[buffer(0)]],
+    device const uint* rslot [[buffer(1)]],
+    device const uint* tab [[buffer(2)]],
+    device uint* res [[buffer(3)]],
+    device const uint* tmode [[buffer(4)]],
+    device uint4* treq [[buffer(5)]],
+    device uint* ctl [[buffer(6)]],
+    device const uint* total [[buffer(7)]],
+    constant IParams& p [[buffer(8)]],
+    constant uint& n [[buffer(9)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= n) return;
+    if (i == 0u) {
+        uint next = ctl[1] + total[0];
+        if (next > p.pool_cap) { ctl[2] |= 2u; next = p.pool_cap; }
+        ctl[1] = next;
+    }
+    uint len = lreq[i].y;
+    uint s = rslot[i];
+    uint id = (len == NO_REQ) ? 0u : (len == 0u) ? EMPTY_LIST : (s == EMPTY_REF) ? 0u : tab[s];
+    res[i] = id;
+    uint m = tmode[i];
+    if (m == 2u) treq[i].y = id;
+    else if (m == 3u) treq[i].z = id;
 }

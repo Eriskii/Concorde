@@ -12,9 +12,10 @@ pub struct Flattener<'a> {
     /// When true (anonymous signature consts expanded after resolve), block-local `const NAME: T = init;` items have
     /// no DefId in `sworld` and are lowered inline to `let NAME: T = init;`.
     pub inline_consts: bool,
-    /// Optional overlay `(arena, toks)` for a lazy single-body parse (`LazyBody`): when `Some`, `emit()` reads
-    /// nodes from `arena` and tokens from `toks` instead of `ex.arena`/`ex.toks`.
-    pub(crate) lazy: Option<(&'a Arena, &'a Toks)>,
+    /// Optional overlay `(arena, toks, src)` for a lazy single-body parse (`LazyBody`): when `Some`, `emit()` reads
+    /// nodes from `arena`, tokens from `toks`, and (for `DeferKind::Derive`) source bytes from `src` instead of
+    /// `ex.arena`/`ex.toks`/`ex.src`.
+    pub(crate) lazy: Option<(&'a Arena, &'a Toks, Option<&'a [u8]>)>,
 }
 
 fn is_stmt(kind: u16) -> bool {
@@ -34,6 +35,14 @@ impl<'a> Flattener<'a> {
     #[inline]
     fn toks(&self) -> &'a Toks {
         self.lazy.map_or(&self.ex.toks, |l| l.1)
+    }
+
+    #[inline]
+    fn src_text(&self, lo: u32, hi: u32) -> &'a [u8] {
+        match self.lazy.and_then(|l| l.2) {
+            Some(buf) => buf.get(lo as usize..hi as usize).unwrap_or_default(),
+            None => self.ex.src.text(lo, hi),
+        }
     }
 
     /// The source byte range of expander node `i` (`[NONE, NONE]` if it has none).
@@ -57,7 +66,7 @@ impl<'a> Flattener<'a> {
         let (lo, hi) = (a.tok_lo[node] as usize, a.tok_hi[node] as usize);
         let nlen = needle.len() as u32;
         (lo..hi.min(t.lo.len()))
-            .any(|i| t.hi[i].saturating_sub(t.lo[i]) == nlen && self.ex.src.text(t.lo[i], t.hi[i]) == needle)
+            .any(|i| t.hi[i].saturating_sub(t.lo[i]) == nlen && self.src_text(t.lo[i], t.hi[i]) == needle)
     }
 
     fn is_ub_check(&self, stmt: usize) -> bool {
@@ -76,7 +85,7 @@ impl<'a> Flattener<'a> {
             if (t.hi[i].saturating_sub(t.lo[i]) as usize) < 16 {
                 return false;
             }
-            let b = self.ex.src.text(t.lo[i], t.hi[i]);
+            let b = self.src_text(t.lo[i], t.hi[i]);
             b == b"check_language_ub"
                 || b == b"check_library_ub"
                 || b.windows(16).any(|w| w == b"check_library_ub")
@@ -93,6 +102,7 @@ impl<'a> Flattener<'a> {
             // Integer-form float literals (`366577337071337140000000000000000f64`) are lexed as INT with a float
             // suffix; classify as FLOAT so `parse_float_lit` preserves exact IEEE-754 bits instead of saturating u64.
             2 if suffix != NONE
+                && (suffix as usize) < self.ex.syms.len()
                 && matches!(self.ex.syms.text(&self.ex.src, suffix), b"f16" | b"f32" | b"f64" | b"f128") =>
             {
                 lit::FLOAT
@@ -112,7 +122,7 @@ impl<'a> Flattener<'a> {
     /// The value of literal token `tok` of class `c` (see `Body::lits`).
     fn lit_value(&mut self, tok: u32, c: u8) -> u64 {
         let t = self.toks();
-        let text = self.ex.src.text(t.lo[tok as usize], t.hi[tok as usize]);
+        let text = self.src_text(t.lo[tok as usize], t.hi[tok as usize]);
         match c {
             lit::INT => parse_int_lit(text),
             // A macro-made `true` (`cfg!(..)`) carries the call's span: its symbol says which it is.
@@ -410,7 +420,7 @@ impl<'a> Flattener<'a> {
         self.b.old[me as usize] = if is_lazy { NONE } else { i as u32 };
         if kd == k::E_TUPLE_FIELD {
             let tok = a.payload[i];
-            let bytes = ex.src.text(toks.lo[tok as usize], toks.hi[tok as usize]);
+            let bytes = self.src_text(toks.lo[tok as usize], toks.hi[tok as usize]);
             let fl = a.flags(i);
             let part = match bytes.iter().position(|&b| b == b'.') {
                 Some(dot) => {
@@ -435,7 +445,7 @@ impl<'a> Flattener<'a> {
         if let Some(t) = num_tok
             && toks.kind.get(t as usize) == Some(&2)
         {
-            let txt = ex.src.text(toks.lo[t as usize], toks.hi[t as usize]);
+            let txt = self.src_text(toks.lo[t as usize], toks.hi[t as usize]);
             if let Ok(v) = std::str::from_utf8(txt).unwrap_or("").parse::<u64>() {
                 self.b.litval[me as usize] = v + 1;
             }
@@ -462,7 +472,7 @@ impl<'a> Flattener<'a> {
         // the header kernels read it; 0 for a bare `extern`.
         if kd == k::ABI && a.payload[i] != NONE {
             let t = a.payload[i] as usize;
-            let txt = ex.src.text(toks.lo[t], toks.hi[t]);
+            let txt = self.src_text(toks.lo[t], toks.hi[t]);
             let inner = txt.get(1..txt.len().saturating_sub(1)).unwrap_or_default();
             let names = &concorde_ty::consts::ABI_NAMES;
             let code = names[..names.len() - 1].iter().position(|n| n.as_bytes() == inner).unwrap_or(names.len() - 1);
@@ -506,28 +516,11 @@ impl<'a> Flattener<'a> {
     }
 }
 
-/// A body with room for about as many nodes as the parsed body `root` will flatten to (its subtree plus half again for
-/// what macro expansions add): growing 14 columns from empty, body by body, cost more than the flattening itself.
+/// A body with room for about as many nodes as the parsed body `root` will flatten to (its subtree plus a small
+/// headroom for macro expansions): growing 14 columns from empty, body by body, cost more than the flattening itself.
 fn body_for(ex: &Expander, def: u32, root: u32, extra: usize) -> Body {
-    let n = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize) * 3 / 2 + extra + 8;
-    Body {
-        def,
-        kind: Vec::with_capacity(n),
-        flags: Vec::with_capacity(n),
-        payload: Vec::with_capacity(n),
-        size: Vec::with_capacity(n),
-        parent: Vec::with_capacity(n),
-        span: Vec::with_capacity(n),
-        tok: Vec::with_capacity(n),
-        res: Vec::with_capacity(n),
-        rest: Vec::with_capacity(n),
-        lit: Vec::with_capacity(n),
-        suffix: Vec::with_capacity(n),
-        litval: Vec::with_capacity(n),
-        alias: Vec::with_capacity(n),
-        old: Vec::with_capacity(n),
-        ..Default::default()
-    }
+    let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
+    body_with_cap(def, s + (s >> 2) + extra + 8)
 }
 
 fn body_with_cap(def: u32, n: usize) -> Body {
@@ -615,12 +608,12 @@ pub fn flatten_fn_lazy(ex: &Expander, fnode: u32, lb: &LazyBody, def: u32) -> Op
     }
     let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
     let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
-    let cap = lb.arena.len() * 3 / 2 + extra + 8;
+    let cap = lb.arena.len() + extra + 4;
     let mut f = Flattener { ex, b: body_with_cap(def, cap), inline_consts: false, lazy: None };
     emit_fn_header(&mut f, fnode);
     let body = f.b.len() as u32;
     let toks = lb.toks.as_ref().unwrap_or(&ex.toks);
-    f.lazy = Some((&lb.arena, toks));
+    f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
     f.emit(0, 0);
     finish_fn(ex, toks, fnode, body, &mut f.b);
     Some(f.b)
@@ -826,6 +819,30 @@ pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Bo
     f.b.size[blk as usize] = f.b.len() as u32 - blk;
     f.b.size[0] = f.b.len() as u32;
     label_hygiene(&ex.toks, &mut f.b);
+    Some(f.b)
+}
+
+/// Like [`flatten_const`], for a `CONST_INIT` parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
+pub fn flatten_const_lazy(ex: &Expander, item: u32, leaf: u32, lb: &LazyBody, def: u32) -> Option<Body> {
+    if lb.arena.is_empty() {
+        return None;
+    }
+    let inline_consts = matches!(ex.arena.kind(leaf as usize), k::ARRAY_LEN | k::CONST_ARG | k::DISCR);
+    let mut f = Flattener { ex, b: body_with_cap(def, lb.arena.len() + 6), inline_consts, lazy: None };
+    let a = &ex.arena;
+    let sp = f.span(item as usize);
+    f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
+    let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
+    f.b.size[pn as usize] = 1;
+    let blk = f.b.push(k::E_BLOCK, 0, NONE, 0, sp);
+    let st = f.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+    let toks = lb.toks.as_ref().unwrap_or(&ex.toks);
+    f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
+    f.emit(0, st);
+    f.b.size[st as usize] = f.b.len() as u32 - st;
+    f.b.size[blk as usize] = f.b.len() as u32 - blk;
+    f.b.size[0] = f.b.len() as u32;
+    label_hygiene(toks, &mut f.b);
     Some(f.b)
 }
 

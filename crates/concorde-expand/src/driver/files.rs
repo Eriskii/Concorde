@@ -98,7 +98,11 @@ impl Expander {
         }
         let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
         limits.token_capacity = (bytes.len() / 2).max(4096);
-        let out = self.lexer_for(bytes.len()).lex_blocking_with(&bytes, &fs, limits)?;
+        let out = if bytes.len() >= (64 << 10) && self.pool.threads() > 1 {
+            CpuLexer::lex_blocking_on(self.pool, &bytes, &fs, limits)?
+        } else {
+            self.lexer_for(bytes.len()).lex_blocking_with(&bytes, &fs, limits)?
+        };
         let (base, _) = self.src.add(&bytes);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
         for id in concorde_lex::sym::FIRST_DYNAMIC as usize..out.symbol_count() {

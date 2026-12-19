@@ -148,12 +148,19 @@ fn leaves_in(ex: &Expander, skip: &[bool], lazy: Option<&LazyFilter<'_>>, lo: us
             res
         };
         if let Some((cr, in_body)) = live_cr {
-            if !in_body
-                && let Some(lf) = lazy
+            if let Some(lf) = lazy
                 && lf.is_lazy_crate(cr)
-                && !lf.needs_eager(ex, i as u32)
             {
-                continue;
+                if in_body {
+                    if lf.trace {
+                        lf.c_in_body.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else if !lf.needs_eager(ex, i as u32) {
+                    if lf.trace {
+                        lf.c_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
             }
             out.push(i as u32);
         }
@@ -364,6 +371,11 @@ pub(crate) fn expand_all_with_hook(
         // Only lazify top-level items in round 0; nested items discovered inside bodies (round >= 1) depend on their
         // enclosing block's local items and must stay eager.
         let leaves = unparsed_leaves_but(ex, from, skip, if round == 0 { lazy_filter.as_ref() } else { None });
+        if round == 0
+            && let Some(lf) = lazy_filter.as_ref()
+        {
+            lf.report();
+        }
         drop(span);
         if leaves.is_empty() {
             break;
@@ -394,6 +406,13 @@ pub(crate) fn expand_all_with_hook(
 struct LazyFilter<'a> {
     lazy_crates: &'a [bool],
     eager_syms: concorde_cpu::FxSet<u32>,
+    trace: bool,
+    c_skipped: std::sync::atomic::AtomicUsize,
+    c_in_body: std::sync::atomic::AtomicUsize,
+    c_const_other: std::sync::atomic::AtomicUsize,
+    c_derive: std::sync::atomic::AtomicUsize,
+    c_rules_eager: std::sync::atomic::AtomicUsize,
+    c_plain_eager: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> LazyFilter<'a> {
@@ -402,6 +421,8 @@ impl<'a> LazyFilter<'a> {
         for name in [
             b"cfg".as_slice(),
             b"cfg_attr",
+            b"rustc_inherit_overflow_checks",
+            b"track_caller",
             b"no_mangle",
             b"export_name",
             b"used",
@@ -421,7 +442,32 @@ impl<'a> LazyFilter<'a> {
                 eager_syms.insert(id);
             }
         }
-        Self { lazy_crates, eager_syms }
+        Self {
+            lazy_crates,
+            eager_syms,
+            trace: concorde_cpu::trace::front(""),
+            c_skipped: Default::default(),
+            c_in_body: Default::default(),
+            c_const_other: Default::default(),
+            c_derive: Default::default(),
+            c_rules_eager: Default::default(),
+            c_plain_eager: Default::default(),
+        }
+    }
+
+    fn report(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.trace {
+            eprintln!(
+                "[front] lazy filter: skipped={} | eager: const_other={} derive={} rules={} plain={} in_body={}",
+                self.c_skipped.load(Relaxed),
+                self.c_const_other.load(Relaxed),
+                self.c_derive.load(Relaxed),
+                self.c_rules_eager.load(Relaxed),
+                self.c_plain_eager.load(Relaxed),
+                self.c_in_body.load(Relaxed),
+            );
+        }
     }
 
     #[inline]
@@ -429,19 +475,16 @@ impl<'a> LazyFilter<'a> {
         self.lazy_crates.get(c as usize).copied().unwrap_or(false)
     }
 
-    /// Returns `true` if token range `lo..hi` may contain any inner item, `use`, attribute (`#[...]` / `#![...]`,
-    /// e.g. `#[cfg]`, `#[cfg_attr]`, `#[rustc_inherit_overflow_checks]`), or macro invocation `IDENT ! ( / [ / {`.
+    /// Returns `true` if token range `lo..hi` may contain any inner item, `use`, semantic attribute (`cfg`,
+    /// `cfg_attr`, `rustc_inherit_overflow_checks`, `track_caller`, linker/lang attrs), or macro invocation
+    /// `IDENT ! ( / [ / {`.
     fn tokens_need_eager(&self, ex: &Expander, lo: usize, hi: usize) -> bool {
         use concorde_expand::tok::{F_JOINT, kind};
         use concorde_lex::sym;
         let t = &ex.toks;
         let hi = hi.min(t.len());
         for j in lo..hi {
-            let kd = t.kind[j];
-            if kd == kind::PUNCT && t.aux[j] == b'#' as u32 {
-                return true;
-            }
-            if kd != kind::IDENT {
+            if t.kind[j] != kind::IDENT {
                 continue;
             }
             let s = t.aux[j];
@@ -474,8 +517,19 @@ impl<'a> LazyFilter<'a> {
             if self.eager_syms.contains(&s) {
                 return true;
             }
-            // Any macro invocation `ident ! ( / [ / {` (ignores `!=` via `F_JOINT == 0` and `if !x` via `is_open`).
-            if j + 2 < hi
+            // Any macro invocation `ident ! ( / [ / {` (ignores `!=` via `F_JOINT == 0`, `if !x` via `is_open`, and
+            // keyword prefix expressions like `if !(cond)` / `return !(x)`).
+            if !matches!(
+                s,
+                sym::KW_IF
+                    | sym::KW_WHILE
+                    | sym::KW_RETURN
+                    | sym::KW_MATCH
+                    | sym::KW_BREAK
+                    | sym::KW_ELSE
+                    | sym::KW_IN
+                    | sym::KW_MOVE
+            ) && j + 2 < hi
                 && t.kind[j + 1] == kind::PUNCT
                 && t.aux[j + 1] == b'!' as u32
                 && (t.flags[j + 1] & F_JOINT) == 0
@@ -491,25 +545,43 @@ impl<'a> LazyFilter<'a> {
     fn needs_eager(&self, ex: &Expander, leaf: u32) -> bool {
         use concorde_expand::driver::DeferKind;
         use concorde_expand::isa::*;
+        use std::sync::atomic::Ordering::Relaxed;
         let a = &ex.arena;
         let i = leaf as usize;
-        if a.kind(i) != k::FN_BODY {
-            return true;
-        }
+        let kd = a.kind(i);
         let owner = a.parent[i];
-        // Delegation target blocks (`reuse path { target }`) stay eager.
-        if owner == NONE || a.kind(owner as usize) != k::FN {
+        let (lo, hi) = (a.tok_lo[i] as usize, a.tok_hi[i] as usize);
+        if kd == concorde_syntax::ast::CONST_INIT {
+            // Skip pure macro-free, item-free, cfg-free `CONST_INIT` leaves of `const` / `static` items.
+            if owner == NONE || !matches!(a.kind(owner as usize), k::CONST | k::STATIC) {
+                if self.trace {
+                    self.c_const_other.fetch_add(1, Relaxed);
+                }
+                return true;
+            }
+            let eager = self.tokens_need_eager(ex, lo, hi);
+            if eager && self.trace {
+                self.c_const_other.fetch_add(1, Relaxed);
+            }
+            return eager;
+        }
+        if kd != k::FN_BODY || owner == NONE || a.kind(owner as usize) != k::FN {
+            // Anonymous consts (`ARRAY_LEN..=CONST_ARG`) and delegation target blocks (`REUSE`) stay eager.
+            if self.trace {
+                self.c_const_other.fetch_add(1, Relaxed);
+            }
             return true;
         }
-        let (lo, hi) = (a.tok_lo[i] as usize, a.tok_hi[i] as usize);
         if let Some(d) = ex.deferred_at(lo as u32) {
             let dr = ex.deferred[d];
             return match dr.kind {
-                // Keep derived bodies eager so `LazyBody` never needs `src_ext` or `Symbols` mutation.
-                DeferKind::Derive { .. } => true,
+                // Builtin derive method bodies (`Clone`, `Debug`, `PartialEq`, ...) are macro-free & item-free and
+                // materialized lock-free on demand by `Expander::parse_lazy_body_ro`.
+                DeferKind::Derive { .. } => false,
                 DeferKind::Rules { pc, n, .. } => {
                     let e = ex.expansions[dr.exp as usize];
                     let mut checked_args = false;
+                    let mut eager = false;
                     for ins in &ex.prog.code[pc as usize..(pc + n) as usize] {
                         match op(ins) {
                             T_COPY => {
@@ -522,10 +594,12 @@ impl<'a> LazyFilter<'a> {
                                     && (ex.toks.flags[dlo] & concorde_expand::tok::F_JOINT) == 0
                                     && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1])
                                 {
-                                    return true;
+                                    eager = true;
+                                    break;
                                 }
                                 if self.tokens_need_eager(ex, dlo, dhi) {
-                                    return true;
+                                    eager = true;
+                                    break;
                                 }
                             }
                             T_VAR => {
@@ -535,18 +609,29 @@ impl<'a> LazyFilter<'a> {
                                 if !matches!(frag, FK_IDENT | FK_LIFETIME | FK_LITERAL | FK_VIS) && !checked_args {
                                     checked_args = true;
                                     if self.tokens_need_eager(ex, e.args.0 as usize, e.args.1 as usize) {
-                                        return true;
+                                        eager = true;
+                                        break;
                                     }
                                 }
                             }
-                            T_CONCAT => return true,
+                            T_CONCAT => {
+                                eager = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }
-                    false
+                    if eager && self.trace {
+                        self.c_rules_eager.fetch_add(1, Relaxed);
+                    }
+                    eager
                 }
             };
         }
-        self.tokens_need_eager(ex, lo, hi)
+        let eager = self.tokens_need_eager(ex, lo, hi);
+        if eager && self.trace {
+            self.c_plain_eager.fetch_add(1, Relaxed);
+        }
+        eager
     }
 }

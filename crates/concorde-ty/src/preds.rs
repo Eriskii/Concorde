@@ -5,7 +5,7 @@ use crate::consts::NONE;
 use crate::gpu::{Launch, thr};
 use crate::input::TyInput;
 use crate::tables::Lowered;
-use concorde_gpu::{CommandBatch, Len, MetalContext, ops, scan};
+use concorde_gpu::{CommandBatch, Len, MetalContext, ops};
 use concorde_resolve::consts::slot;
 
 /// The predicates of the flagged sources (`fuel::PREDS`; `l.slist`/`l.cs` are populated during `prep_classify`).
@@ -62,7 +62,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(23, &poff);
         bb.set_buffer(25, &l.status);
     });
-    scan::encode_scan_u32_total(ctx, b, &poff, &poff, &l.crows, srcs)?;
+    sl.scan_u32_total(ctx, b, &poff, &poff, &l.crows)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {
         bb.set_buffer(0, &l.crows);
         bb.set_buffer(1, &l.status);

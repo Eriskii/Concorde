@@ -6,13 +6,12 @@ use crate::gpu::Launch;
 use crate::gpu::thr;
 use crate::input::TyInput;
 use crate::tables::Lowered;
-use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, ops};
 
 /// Encodes `rounds` lowering rounds starting at `first_round` over the compact active (still-UNSET) W-node list
 /// `l.active[0..l.cact]`. Early rounds (0..6) compact after every round to shed ~99.5% of W nodes quickly; later
-/// rounds (where the active set is already <= ~1-2 threadgroups) compact only at the end of the group to avoid
-/// paying 4 compaction dispatches per nearly-empty round. Always preserves strict ascending W-node order (identical
-/// interner IDs).
+/// rounds (where the active set is already <= ~1-2 threadgroups) reuse the same `Launch` plan and compact only at the
+/// end of the group. Always preserves strict ascending W-node order (identical interner IDs).
 pub(crate) fn encode_rounds(
     ctx: &MetalContext,
     b: &CommandBatch,
@@ -33,8 +32,8 @@ pub(crate) fn encode_rounds(
     let lsc = ctx.scratch::<u32>(b, lim.kt() + crate::ROW_SLACK * cap)?;
     let lreq = ctx.scratch::<[u32; 2]>(b, cap)?;
     let lres = ctx.scratch::<u32>(b, cap)?;
-    let tres = ctx.scratch::<u32>(b, cap)?;
     let mut in_main = true;
+    let mut cached_wl: Option<Launch<'_, '_>> = None;
     for round in 0..rounds {
         let global_round = first_round + round;
         let compact_after = global_round < 6 || round + 1 == rounds;
@@ -44,8 +43,10 @@ pub(crate) fn encode_rounds(
             } else {
                 (&act_tmp, &c_tmp, &l.active, &l.cact)
             };
-        let cur = Len::device(c_in, cap);
-        let wl = Launch::plan(ctx, b, cur)?;
+        if cached_wl.is_none() {
+            cached_wl = Some(Launch::plan(ctx, b, Len::device(c_in, cap))?);
+        }
+        let wl = cached_wl.as_ref().unwrap();
         wl.run(ctx, b, "ty_step_a", 24, |b| {
             b.set_buffer(0, a.head);
             b.set_buffer(1, a.parent);
@@ -78,27 +79,15 @@ pub(crate) fn encode_rounds(
             b.set_buffer(29, &l.wkaux);
             l.interner.bind_fuel(b, "ty_step_a");
         });
-        l.interner.encode_lists_with(ctx, b, &lsc, &lreq, &lres, &wl)?;
-        wl.run(ctx, b, "ty_step_b", 3, |b| {
-            b.set_buffer(0, &tmode);
-            b.set_buffer(1, &lres);
-            b.set_buffer(2, &treq);
-        });
-        l.interner.encode_types_with(ctx, b, &treq, &tres, &wl)?;
-        wl.run(ctx, b, "ty_finish", 4, |b| {
-            b.set_buffer(0, &tmode);
-            b.set_buffer(1, &tres);
-            b.set_buffer(2, &lres);
-            b.set_buffer(3, &l.out);
-            b.set_buffer(5, &treq);
-            b.set_buffer(6, act_in);
-            b.set_buffer(7, &still);
-        });
+        l.interner.encode_lists_step_b(ctx, b, &lsc, &lreq, &lres, &tmode, &treq, wl)?;
+        l.interner.encode_types_finish(ctx, b, &treq, &tmode, &lres, &l.out, act_in, &still, wl)?;
         if compact_after {
-            compact::encode_select_u32(ctx, b, &still, act_in, act_out, c_out, cur)?;
+            wl.select_u32(ctx, b, &still, act_in, act_out, c_out)?;
             in_main = !in_main;
+            cached_wl = None;
         }
     }
+    drop(cached_wl);
     if !in_main {
         ops::encode_copy_u32(ctx, b, &act_tmp, &l.active, Len::device(&c_tmp, cap))?;
         ops::encode_copy_u32(ctx, b, &c_tmp, &l.cact, 1usize)?;

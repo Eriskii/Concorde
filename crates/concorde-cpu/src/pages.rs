@@ -34,9 +34,9 @@ pub fn round_up_page(n: usize) -> usize {
     n.div_ceil(page_size()) * page_size()
 }
 
-/// Mapping pieces are this big (2 MiB halves `mmap(MAP_FIXED)` syscalls and XNU `vm_map_entry` teardown vs 1 MiB
-/// while keeping 8–32 independent VM objects for parallel first-touch faults); ranges below four pieces stay one.
-const PIECE: usize = 2 << 20;
+/// Mapping pieces are this big (4 MiB halves `mmap(MAP_FIXED)` syscalls and XNU `vm_map_entry` teardown vs 2 MiB
+/// while keeping 8–16 independent VM objects for parallel first-touch faults); ranges below four pieces stay one.
+const PIECE: usize = 4 << 20;
 
 /// The `fd` argument of an anonymous `mmap` carries its VM tag (`VM_MAKE_TAG`, user tag 240).
 const TAG_FD: i32 = 240 << 24;

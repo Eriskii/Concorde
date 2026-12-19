@@ -564,41 +564,6 @@ kernel void ty_step_a(
     }
 }
 
-kernel void ty_step_b(
-    device const uint* tmode [[buffer(0)]],
-    device const uint* lres  [[buffer(1)]],
-    device uint4* treq       [[buffer(2)]],
-    constant uint& n         [[buffer(3)]],
-    uint w [[thread_position_in_grid]]
-) {
-    if (w >= n) return;
-    uint m = tmode[w];
-    if (m == 2u) treq[w].y = lres[w];
-    else if (m == 3u) treq[w].z = lres[w];
-}
-
-kernel void ty_finish(
-    device const uint* tmode  [[buffer(0)]],
-    device const uint* tres   [[buffer(1)]],
-    device const uint* lres   [[buffer(2)]],
-    device uint* out          [[buffer(3)]],
-    constant uint& n          [[buffer(4)]],
-    device const uint4* treq  [[buffer(5)]],
-    device const uint* active [[buffer(6)]],
-    device uint* still        [[buffer(7)]],
-    uint slot [[thread_position_in_grid]]
-) {
-    if (slot >= n) return;
-    uint m = tmode[slot];
-    uint w = active[slot];
-    still[slot] = (m == 0u && out[w] == UNSET) ? 1u : 0u;
-    if (m == 0u) return;
-    if (m == 6u) out[w] = treq[slot].y;
-    else if (m <= 3u) out[w] = tres[slot];
-    else if (m == 4u) out[w] = CONST_TAG | lres[slot];
-    else out[w] = lres[slot];
-}
-
 // status[1] = number of W nodes still without a result (already tracked in `cact[0]`).
 kernel void ty_unset_count(
     device const uint* cact [[buffer(0)]],

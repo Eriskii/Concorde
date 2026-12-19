@@ -24,7 +24,7 @@ pub struct DefMap {
 
 impl DefMap {
     pub fn def(&self, d: u32) -> u32 {
-        if d < self.n_real || d == UNSET {
+        if d < self.n_real || d == UNSET || d & crate::on_demand::ON_DEMAND_CLOSURE_BIT != 0 {
             d
         } else if d < self.n_defs {
             self.synth[(d - self.n_real) as usize]

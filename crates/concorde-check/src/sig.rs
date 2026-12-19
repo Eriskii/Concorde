@@ -303,8 +303,14 @@ impl Chk<'_> {
                                 && a != NONE
                                 && self.s.tcx.arg_flags(a) & tf::HAS_INFER == 0
                         });
-                        let skip = concrete
-                            && self.oblig_ok_key(bi, d, sub, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k));
+                        let skip_od = self.skip_concrete_obligs
+                            && concrete
+                            && !(sub[0] != 0
+                                && sub[0] & concorde_ty::consts::CONST_TAG == 0
+                                && self.kind(sub[0]) == tk::CLOSURE);
+                        let skip = skip_od
+                            || (concrete
+                                && self.oblig_ok_key(bi, d, sub, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k)));
                         if !skip {
                             let l = self.s.tcx.intern_list(sub);
                             if !(concrete
@@ -380,6 +386,15 @@ impl Chk<'_> {
                                 && a != NONE
                                 && self.s.tcx.arg_flags(a) & tf::HAS_INFER == 0
                         });
+                        if self.skip_concrete_obligs
+                            && concrete
+                            && (es.is_empty()
+                                || !(es[0] != 0
+                                    && es[0] & concorde_ty::consts::CONST_TAG == 0
+                                    && self.kind(es[0]) == tk::CLOSURE))
+                        {
+                            continue;
+                        }
                         if concrete
                             && self.oblig_ok_key(bi, pr.b, es, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k))
                         {

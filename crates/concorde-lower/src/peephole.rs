@@ -62,16 +62,32 @@ struct SlotMeta {
     writes: u16,
 }
 
-/// Cache-packed per-BB copy/const/addi tracking (`12` B = 1 cache line instead of 6 separate arrays).
+/// Tag bit in `BbSlot::val_tag_idx`: `0` = index into `Scratch::const_vals`, `1` = index into `Scratch::addi_vals`.
+/// Constant and pointer-offset facts on a slot are mutually exclusive within a basic block.
+const BB_VAL_ADDI: u16 = 0x8000;
+const BB_VAL_IDX_MASK: u16 = 0x7FFF;
+
+/// Cache-packed per-BB copy + mutually-exclusive const/addi tracking (`8` B power-of-2 word instead of 6 arrays).
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct BbSlot {
     copy_ep: u16,
     copy_src: u16,
-    const_ep: u16,
-    const_idx: u16,
-    addi_ep: u16,
-    addi_idx: u16,
+    val_ep: u16,
+    val_tag_idx: u16,
+}
+
+impl BbSlot {
+    #[inline]
+    fn const_idx(self, bb_ep: u16) -> Option<usize> {
+        (self.val_ep == bb_ep && (self.val_tag_idx & BB_VAL_ADDI) == 0).then_some(self.val_tag_idx as usize)
+    }
+
+    #[inline]
+    fn addi_idx(self, bb_ep: u16) -> Option<usize> {
+        (self.val_ep == bb_ep && (self.val_tag_idx & BB_VAL_ADDI) != 0)
+            .then_some((self.val_tag_idx & BB_VAL_IDX_MASK) as usize)
+    }
 }
 
 /// Cache-packed Pass D2 (`x19..x26`) pinning metadata (`8` B = 1 cache line, lazily resized up to `16384`).
@@ -195,13 +211,23 @@ impl Scratch {
     }
 }
 
+/// Compact 4-byte slot operand descriptor (`([Access; 3], usize)` returns in 2 registers instead of spilling 44 B).
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Access {
     /// 0 = `op.d`, 1 = `op.a`, 2 = `op.b`.
     field: u8,
-    size: u32,
     input: bool,
-    lim: u32,
+    size: u8,
+    /// Direct reach in KiB (`4, 8, 16, 32` -> `4096..=32768`).
+    lim_k: u8,
+}
+
+impl Access {
+    #[inline]
+    fn lim(self) -> u32 {
+        (self.lim_k as u32) << 10
+    }
 }
 
 #[inline]
@@ -219,15 +245,25 @@ fn reach(size: u32) -> u32 {
     }
 }
 
+#[inline]
+fn reach_k(size: u8) -> u8 {
+    match size {
+        1 => 4,
+        2 => 8,
+        4 => 16,
+        _ => 32,
+    }
+}
+
 /// Zero-allocation slot operand descriptor matching `concorde_codegen::far::operands` exactly.
 #[inline]
 fn op_accesses(op: &Op) -> ([Access; 3], usize) {
-    let z = Access { field: 0, size: 0, input: true, lim: 0 };
-    let t = tsz(op.ty);
+    let z = Access { field: 0, input: true, size: 0, lim_k: 0 };
+    let t = tsz(op.ty) as u8;
     let sub = (op.flags & 7) as u8;
-    let i = |field, size| Access { field, size, input: true, lim: reach(size) };
-    let o = |field, size| Access { field, size, input: false, lim: reach(size) };
-    let pair = |field, size| Access { field, size, input: false, lim: 4096 };
+    let i = |field, size: u8| Access { field, input: true, size, lim_k: reach_k(size) };
+    let o = |field, size: u8| Access { field, input: false, size, lim_k: reach_k(size) };
+    let pair = |field, size: u8| Access { field, input: false, size, lim_k: 4 };
     let a1 = |x| ([x, z, z], 1);
     let a2 = |x, y| ([x, y, z], 2);
     let a3 = |x, y, w| ([x, y, w], 3);
@@ -245,7 +281,7 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
         OP_MEMCPY => a2(i(0, 8), i(1, 8)),
         OP_PTRIDX => a3(o(0, 8), i(1, 8), i(2, 8)),
         OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => a3(o(0, t), i(1, t), i(2, t)),
-        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => a2(o(0, t), i(1, tsz(sub))),
+        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => a2(o(0, t), i(1, tsz(sub) as u8)),
         OP_FPTOSI | OP_FPTOUI => a2(o(0, t), i(1, if sub == 0 { 4 } else { 8 })),
         OP_FPEXT => a2(o(0, 8), i(1, 4)),
         OP_FPTRUNC => a2(o(0, 4), i(1, 8)),
@@ -262,7 +298,7 @@ fn op_accesses(op: &Op) -> ([Access; 3], usize) {
         OP_CALLIND | OP_TAILCALLIND | OP_VLD | OP_ZLD => a1(i(1, 8)),
         OP_VST | OP_ZST => a1(i(0, 8)),
         OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => a3(o(0, t), i(1, 8), i(2, t)),
-        OP_ATOMIC_CAS => a3(pair(0, t + 1), i(1, 8), Access { field: 2, size: 2 * t, input: true, lim: 4096 }),
+        OP_ATOMIC_CAS => a3(pair(0, t + 1), i(1, 8), Access { field: 2, input: true, size: 2 * t, lim_k: 4 }),
         _ => ([z; 3], 0),
     }
 }
@@ -427,7 +463,7 @@ fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
         let (acc, n) = op_accesses(op);
         for a in &acc[..n] {
             let lo = slot_of(op, a.field);
-            let hi = lo.saturating_add(a.size);
+            let hi = lo.saturating_add(a.size as u32);
             bump_range(lo, hi, 1, counts);
         }
     }
@@ -510,10 +546,11 @@ fn coalesce_dest_copies(
         };
         let (acc, _) = op_accesses(&ops[i]);
         let d2 = ops[copy_idx].d;
-        if acc[0].size != d1_sz as u32
-            || acc[0].size != tsz(ops[copy_idx].ty)
-            || !d2.is_multiple_of(acc[0].size)
-            || d2.saturating_add(acc[0].size) > acc[0].lim
+        let acc_sz = acc[0].size as u32;
+        if acc_sz != d1_sz as u32
+            || acc_sz != tsz(ops[copy_idx].ty)
+            || !d2.is_multiple_of(acc_sz)
+            || d2.saturating_add(acc_sz) > acc[0].lim()
         {
             continue;
         }
@@ -973,7 +1010,7 @@ fn fuse_ptridx_mem(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
                         break;
                     }
                 } else {
-                    let s_end = s.saturating_add(a.size);
+                    let s_end = s.saturating_add(a.size as u32);
                     if (s < t + 8 && s_end > t)
                         || (s < base + 8 && s_end > base)
                         || (s < idx + 8 && s_end > idx)
@@ -1498,10 +1535,12 @@ impl OpsPtr {
     }
 }
 
-/// Collects the distinct block ids referenced by branch or landing-pad ops in `ops`.
-fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
+/// Collects distinct referenced block ids and sums `op_bound(op)` in one fused pass over `ops`.
+fn collect_referenced_blocks_and_bound(ops: &[Op], out: &mut Vec<u32>) -> i64 {
     out.clear();
+    let mut old_b = 0i64;
     for op in ops {
+        old_b += op_bound(op) as i64;
         match op.code {
             OP_BR => out.push(op.a),
             OP_JMPNZ | OP_JMPZ | OP_BR_OVF => out.push(op.b),
@@ -1514,6 +1553,12 @@ fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
     }
     out.sort_unstable();
     out.dedup();
+    old_b
+}
+
+#[cfg(test)]
+fn collect_referenced_blocks(ops: &[Op], out: &mut Vec<u32>) {
+    let _ = collect_referenced_blocks_and_bound(ops, out);
 }
 
 /// Strips `op.b = 0` on direct `OP_CALL` ops targeting provably `!may_unwind` callees; returns whether any pad remains.
@@ -1757,8 +1802,7 @@ pub fn optimize_and_prune_reachable(
                 }
                 continue;
             }
-            let old_b: i64 = fops.iter().map(|o| op_bound(o) as i64).sum();
-            collect_referenced_blocks(fops, &mut sc.fn_blocks);
+            let old_b = collect_referenced_blocks_and_bound(fops, &mut sc.fn_blocks);
             sc.fn_block_ops.clear();
             for &bid in &sc.fn_blocks {
                 sc.fn_block_ops.push(bfo.get(bid as usize).copied().unwrap_or(u32::MAX));
@@ -2545,6 +2589,7 @@ pub(crate) fn optimize_ops(
             sc.is_head[i + 1] = true;
         }
         match op.code {
+            OP_PROLOGUE | OP_NOP | OP_BR | OP_RET | OP_CALL | OP_CALLEXT | OP_TAILCALL | OP_TRAP => continue,
             OP_FRAMEADDR => {
                 // `Base::Fr` objects are <= 32 B (`place.rs`); conservatively poison `[a, a+32)`.
                 let lo = op.a as usize;
@@ -2618,6 +2663,9 @@ pub(crate) fn optimize_ops(
             }
             continue;
         }
+        if matches!(op.code, OP_PROLOGUE | OP_BR | OP_RET | OP_CALL | OP_CALLEXT | OP_TAILCALL | OP_TRAP) {
+            continue;
+        }
         // Rewrite read operands through `copy_src`.
         let (acc, n) = op_accesses(op);
         if !sc.copy_active.is_empty() {
@@ -2626,8 +2674,9 @@ pub(crate) fn optimize_ops(
                     let s = slot_of(op, a.field) as usize;
                     if s < max_off && sc.bb[s].copy_ep == bb_ep {
                         let csz = sc.slots[s].sz as u32;
+                        let asz = a.size as u32;
                         let src = sc.bb[s].copy_src as u32;
-                        if csz == a.size && src.is_multiple_of(a.size) && src + a.size <= a.lim {
+                        if csz == asz && src.is_multiple_of(asz) && src + asz <= a.lim() {
                             *slot_mut(op, a.field) = src;
                             pass_b_changed = true;
                         }
@@ -2645,8 +2694,10 @@ pub(crate) fn optimize_ops(
         if matches!(op.code, OP_LOAD | OP_STORE) && !sc.addi_active.is_empty() {
             let pf = if op.code == OP_LOAD { 1 } else { 0 };
             let pi = slot_of(op, pf) as usize;
-            if pi < max_off && sc.bb[pi].addi_ep == bb_ep {
-                let (base_u16, aoff) = sc.addi_vals[sc.bb[pi].addi_idx as usize];
+            if pi < max_off
+                && let Some(aidx) = sc.bb[pi].addi_idx(bb_ep)
+            {
+                let (base_u16, aoff) = sc.addi_vals[aidx];
                 let base = base_u16 as u32;
                 let new_off = (op.b as u64).saturating_add(aoff as u64);
                 if base.is_multiple_of(8) && base + 8 <= reach(8) && load_store_off_ok(op.ty, new_off) {
@@ -2664,8 +2715,10 @@ pub(crate) fn optimize_ops(
             let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
             let get_const = |s: u32| -> Option<u64> {
                 let si = s as usize;
-                (si < max_off && sc.bb[si].const_ep == bb_ep && sc.slots[si].sz == sz)
-                    .then(|| sc.const_vals[sc.bb[si].const_idx as usize])
+                (si < max_off && sc.slots[si].sz == sz)
+                    .then(|| sc.bb[si].const_idx(bb_ep))
+                    .flatten()
+                    .map(|idx| sc.const_vals[idx])
             };
             let copy_or_nop = |d: u32, a: u32, ty: u8| {
                 if d == a { NOP } else { Op { code: OP_COPY, ty, flags: 0, d, a, b: 0 } }
@@ -2818,8 +2871,7 @@ pub(crate) fn optimize_ops(
                 if wi < max_off {
                     let b = &mut sc.bb[wi];
                     b.copy_ep = 0;
-                    b.const_ep = 0;
-                    b.addi_ep = 0;
+                    b.val_ep = 0;
                 }
                 if !sc.copy_active.is_empty() {
                     let w16 = w as u16;
@@ -2841,13 +2893,13 @@ pub(crate) fn optimize_ops(
                     sc.addi_active.retain(|&k| {
                         let ki = k as usize;
                         let b = &mut sc.bb[ki];
-                        if b.addi_ep != bb_ep {
-                            false
-                        } else if sc.addi_vals[b.addi_idx as usize].0 == w16 && w < MAX_SLOT_TABLE as u32 {
-                            b.addi_ep = 0;
-                            false
-                        } else {
-                            true
+                        match b.addi_idx(bb_ep) {
+                            None => false,
+                            Some(aidx) if sc.addi_vals[aidx].0 == w16 && w < MAX_SLOT_TABLE as u32 => {
+                                b.val_ep = 0;
+                                false
+                            }
+                            Some(_) => true,
                         }
                     });
                 }
@@ -2866,33 +2918,37 @@ pub(crate) fn optimize_ops(
                 }
                 d_bb.copy_ep = bb_ep;
                 d_bb.copy_src = op.a as u16;
-                if a_bb.const_ep == bb_ep {
-                    d_bb.const_ep = bb_ep;
-                    d_bb.const_idx = a_bb.const_idx;
-                }
-                if dsz == 8 && a_bb.addi_ep == bb_ep {
-                    if d_bb.addi_ep != bb_ep {
+                if let Some(cidx) = a_bb.const_idx(bb_ep) {
+                    d_bb.val_ep = bb_ep;
+                    d_bb.val_tag_idx = cidx as u16;
+                } else if dsz == 8
+                    && let Some(aidx) = a_bb.addi_idx(bb_ep)
+                {
+                    if d_bb.addi_idx(bb_ep).is_none() {
                         sc.addi_active.push(op.d as u16);
                     }
-                    d_bb.addi_ep = bb_ep;
-                    d_bb.addi_idx = a_bb.addi_idx;
+                    d_bb.val_ep = bb_ep;
+                    d_bb.val_tag_idx = BB_VAL_ADDI | (aidx as u16);
                 }
             }
         } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let dsz = sc.clean_size(op.d, max_off);
-            if dsz != 0 && dsz == tsz(op.ty) as u8 && sc.const_vals.len() < u16::MAX as usize {
+            if dsz != 0 && dsz == tsz(op.ty) as u8 && sc.const_vals.len() < BB_VAL_ADDI as usize {
                 let di = op.d as usize;
                 let idx = sc.const_vals.len() as u16;
                 sc.const_vals.push(op.a as u64 | ((op.b as u64) << 32));
-                sc.bb[di].const_ep = bb_ep;
-                sc.bb[di].const_idx = idx;
+                sc.bb[di].val_ep = bb_ep;
+                sc.bb[di].val_tag_idx = idx;
             }
         } else if op.code == OP_ADDI && matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a {
-            if sc.clean_size(op.d, max_off) == 8 && sc.clean_size(op.a, max_off) == 8 && sc.addi_vals.len() < u16::MAX as usize {
+            if sc.clean_size(op.d, max_off) == 8
+                && sc.clean_size(op.a, max_off) == 8
+                && sc.addi_vals.len() < BB_VAL_ADDI as usize
+            {
                 let di = op.d as usize;
                 let ai = op.a as usize;
-                let (base, off) = if sc.bb[ai].addi_ep == bb_ep {
-                    let (ab, ao) = sc.addi_vals[sc.bb[ai].addi_idx as usize];
+                let (base, off) = if let Some(aidx) = sc.bb[ai].addi_idx(bb_ep) {
+                    let (ab, ao) = sc.addi_vals[aidx];
                     match ao.checked_add(op.b) {
                         Some(sum) => (ab, sum),
                         None => (op.a as u16, op.b),
@@ -2901,13 +2957,13 @@ pub(crate) fn optimize_ops(
                     (op.a as u16, op.b)
                 };
                 if base as u32 != op.d {
-                    if sc.bb[di].addi_ep != bb_ep {
+                    if sc.bb[di].addi_idx(bb_ep).is_none() {
                         sc.addi_active.push(op.d as u16);
                     }
                     let idx = sc.addi_vals.len() as u16;
                     sc.addi_vals.push((base, off));
-                    sc.bb[di].addi_ep = bb_ep;
-                    sc.bb[di].addi_idx = idx;
+                    sc.bb[di].val_ep = bb_ep;
+                    sc.bb[di].val_tag_idx = BB_VAL_ADDI | idx;
                 }
             }
         }
@@ -2921,7 +2977,7 @@ pub(crate) fn optimize_ops(
             sm.writes = 0;
         }
         for op in ops.iter().skip(1) {
-            if op.code == OP_NOP {
+            if matches!(op.code, OP_NOP | OP_PROLOGUE | OP_BR | OP_RET | OP_CALL | OP_CALLEXT | OP_TAILCALL | OP_TRAP) {
                 continue;
             }
             let (acc, n) = op_accesses(op);
@@ -3150,15 +3206,43 @@ pub(crate) fn optimize_ops(
         {
             ops[i].flags |= pack_fd(tag);
         }
-        // 2. Invalidate any cached scratch register whose slot is written by `ops[i]`.
-        let (acc, n) = op_accesses(&ops[i]);
-        for a in &acc[..n] {
-            if !a.input {
-                let w = slot_of(&ops[i], a.field);
-                for k in 0..4 {
-                    if reg_slot[k] == w {
-                        (reg_slot[k], reg_kind[k], reg_pinned_until[k], reg_first_use[k], reg_last_use[k]) =
-                            (u32::MAX, 0, 0, 0, 0);
+        // 2. Invalidate any cached scratch register whose slot is written by `ops[i]` (skip pure-read/control ops).
+        if !matches!(
+            ops[i].code,
+            OP_NOP
+                | OP_PROLOGUE
+                | OP_BR
+                | OP_BR_OVF
+                | OP_JMPNZ
+                | OP_JMPZ
+                | OP_JMP_EQ..=OP_JMP_SLE
+                | OP_STORE
+                | OP_STORE_IDX
+                | OP_MEMCPY
+                | OP_ARG
+                | OP_ARGS
+                | OP_ARGF
+                | OP_ARGSTK
+                | OP_RET
+                | OP_RETI
+                | OP_CALL
+                | OP_CALLEXT
+                | OP_CALLIND
+                | OP_TAILCALL
+                | OP_TAILCALLIND
+                | OP_TRAP
+                | OP_VST
+                | OP_ZST
+        ) {
+            let (acc, n) = op_accesses(&ops[i]);
+            for a in &acc[..n] {
+                if !a.input {
+                    let w = slot_of(&ops[i], a.field);
+                    for k in 0..4 {
+                        if reg_slot[k] == w {
+                            (reg_slot[k], reg_kind[k], reg_pinned_until[k], reg_first_use[k], reg_last_use[k]) =
+                                (u32::MAX, 0, 0, 0, 0);
+                        }
                     }
                 }
             }

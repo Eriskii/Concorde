@@ -22,6 +22,8 @@ pub const GPU_LEX_MIN_BYTES: usize = 64 << 10;
 
 static GPU_FILES_LEXED: AtomicUsize = AtomicUsize::new(0);
 static GPU_LEX: OnceLock<GpuLexClient> = OnceLock::new();
+/// Set by [`warm_gpu_lexer`] (tests/benchmarks) so GPU co-lexing is opt-in unless `CONCORDE_LOAD_LEX=gpu` is set.
+static EXPLICIT_WARM: AtomicBool = AtomicBool::new(false);
 
 /// Number of files lexed on the Metal GPU path in this process (for diagnostics and tests).
 pub fn gpu_lex_files_count() -> usize {
@@ -29,9 +31,14 @@ pub fn gpu_lex_files_count() -> usize {
 }
 
 fn enabled() -> bool {
-    concorde_cpu::Capabilities::global().has_gpu()
-        && concorde_gpu::boot::is_ready()
-        && std::env::var_os("CONCORDE_LOAD_LEX").as_deref() != Some(std::ffi::OsStr::new("cpu"))
+    if !concorde_cpu::Capabilities::global().has_gpu() || !concorde_gpu::boot::is_ready() {
+        return false;
+    }
+    match std::env::var_os("CONCORDE_LOAD_LEX").as_deref().and_then(|s| s.to_str()) {
+        Some("gpu") => true,
+        Some("cpu") => false,
+        _ => EXPLICIT_WARM.load(Ordering::Acquire),
+    }
 }
 
 struct GpuFileTokens {
@@ -139,9 +146,13 @@ pub fn prewarm_gpu_lexer() {
 /// Ensures the background GPU co-lexer thread is initialized and waits until it is ready (or failed). Intended for
 /// tests and benchmarks; normal loads warm up asynchronously without blocking.
 pub fn warm_gpu_lexer() -> bool {
-    if !enabled() {
+    if !concorde_cpu::Capabilities::global().has_gpu()
+        || !concorde_gpu::boot::is_ready()
+        || std::env::var_os("CONCORDE_LOAD_LEX").as_deref() == Some(std::ffi::OsStr::new("cpu"))
+    {
         return false;
     }
+    EXPLICIT_WARM.store(true, Ordering::Release);
     let client = GPU_LEX.get_or_init(GpuLexClient::spawn);
     let mut done = client.init.done.lock().unwrap();
     while !*done {

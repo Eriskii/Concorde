@@ -103,6 +103,9 @@ struct Local {
     bump: Cell<usize>,
     end: Cell<usize>,
     chunk_shift: Cell<u8>,
+    t2_bump: Cell<usize>,
+    t2_end: Cell<usize>,
+    t2_shift: Cell<u8>,
     /// `0` = hook not registered, `1` = hook registered, `2` = thread exiting.
     state: Cell<u8>,
 }
@@ -116,6 +119,9 @@ impl Local {
             bump: Cell::new(0),
             end: Cell::new(0),
             chunk_shift: Cell::new(SMALL_CHUNK_MIN_SHIFT),
+            t2_bump: Cell::new(0),
+            t2_end: Cell::new(0),
+            t2_shift: Cell::new(T2_CHUNK_MIN_SHIFT),
             state: Cell::new(0),
         }
     }
@@ -221,6 +227,16 @@ impl Drop for Hook {
                 if end > tail {
                     // SAFETY: `[tail, end)` is an untouched page-aligned tail of our `mmap` chunk.
                     unsafe { libc::munmap(tail as *mut libc::c_void, end - tail) };
+                }
+            }
+            let t2_bump = l.t2_bump.replace(0);
+            let t2_end = l.t2_end.replace(0);
+            if t2_bump != 0 && t2_end > t2_bump {
+                let page = crate::page_size();
+                let tail = t2_bump.div_ceil(page) * page;
+                if t2_end > tail {
+                    // SAFETY: `[tail, t2_end)` is an untouched page-aligned tail of our Tier-2 `mmap` chunk.
+                    unsafe { libc::munmap(tail as *mut libc::c_void, t2_end - tail) };
                 }
             }
         });
@@ -331,22 +347,127 @@ fn small_dealloc(ptr: *mut u8, c: usize) {
     });
 }
 
-// --- Tier 2: Striped power-of-two block recycler (16 KiB ..= 16 MiB) ---
+// --- Tier 2: Striped power-of-two block recycler (16 KiB ..= 2 MiB) ---
 
 const MIN_POOL_SIZE: usize = 16_384; // 16 KiB (2^14)
-const MAX_POOL_SIZE: usize = 16 << 20; // 16 MiB (2^24)
-const BUCKETS: usize = 11; // 2^14 ..= 2^24
+const MAX_POOL_SIZE: usize = 2 << 20; // 2 MiB (2^21); >= 4 MiB blocks go straight to System so dead multi-MiB Vecs return to the OS
+const BUCKETS: usize = 8; // 2^14 ..= 2^21
+/// Buckets `0..6` (`16 KiB ..= 512 KiB`) are carved from `2..=8 MiB` anonymous `mmap` slabs instead of individual
+/// `System::alloc(Layout(cap, 16 KiB))` (`libmalloc` `large_malloc` -> `mach_vm_allocate`), cutting XNU `vm_map_lock`
+/// contention and `vm_map_entry` count by 16-512x while keeping `1..=2 MiB` blocks reclaimable via `System::dealloc`.
+const T2_SLAB_BUCKETS: usize = 6; // 16 KiB ..= 512 KiB
+const T2_CHUNK_MIN_SHIFT: u8 = 21; // 2 MiB
+const T2_CHUNK_MAX_SHIFT: u8 = 23; // 8 MiB
 const STRIPES: usize = 16;
 const SLOTS: usize = 32;
-const MAX_CACHED_BYTES: usize = 256 << 20;
+const MAX_CACHED_BYTES: usize = 64 << 20;
+
+/// Per-bucket overflow intrusive freelist for slab-carved Tier-2 blocks (`16 KiB ..= 512 KiB`) when striped `POOL`
+/// is full (word 0 of each freed 16 KiB-aligned block links the stack: zero leaks, zero `munmap`, O(1) reuse).
+static T2_OVERFLOW: [DepotBucket; T2_SLAB_BUCKETS] = [const { DepotBucket::new() }; T2_SLAB_BUCKETS];
+
+#[cold]
+fn t2_overflow_push(bucket: usize, ptr: *mut u8) {
+    let b = &T2_OVERFLOW[bucket];
+    b.with_locked(|slot| {
+        let prev = *slot;
+        // SAFETY: `ptr` is a 16 KiB-aligned freed block of size `>= 16 KiB >= size_of::<usize>()`.
+        unsafe { *(ptr as *mut usize) = prev };
+        *slot = ptr as usize;
+        b.waiting.fetch_add(1, Ordering::Relaxed);
+    });
+}
+
+#[cold]
+fn t2_overflow_pop(bucket: usize) -> *mut u8 {
+    let b = &T2_OVERFLOW[bucket];
+    b.with_locked(|slot| {
+        let head = *slot;
+        if head != 0 {
+            // SAFETY: `head` was pushed by `t2_overflow_push`; word 0 holds the next block pointer.
+            let next = unsafe { *(head as *const usize) };
+            *slot = next;
+            b.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        head as *mut u8
+    })
+}
+
+#[cold]
+fn t2_mmap_raw(bytes: usize) -> *mut u8 {
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+    // SAFETY: anonymous zero-filled private `mmap` of a page-aligned multiple of `16 KiB`.
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
+    if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p.cast::<u8>() }
+}
+
+/// Carve a fresh, kernel-zero-filled `cap`-byte (16 KiB-aligned) block for Tier-2 bucket `0..T2_SLAB_BUCKETS`.
+#[cold]
+fn t2_alloc_fresh_slab(cap: usize) -> *mut u8 {
+    LOCAL
+        .try_with(|l| {
+            if l.state.get() == 2 {
+                return t2_mmap_raw(cap);
+            }
+            ensure_hook(l);
+            let mut bump = l.t2_bump.get();
+            let end = l.t2_end.get();
+            if bump + cap > end {
+                // Recycle any remaining 16 KiB-aligned power-of-two tail pieces into `T2_OVERFLOW` (zero waste).
+                if bump != 0 && end > bump {
+                    let mut cur = bump;
+                    let mut rem = end - bump;
+                    while rem >= MIN_POOL_SIZE {
+                        let shift = (usize::BITS - 1 - rem.leading_zeros()) as usize;
+                        let b = (shift - 14).min(T2_SLAB_BUCKETS - 1);
+                        let sz = MIN_POOL_SIZE << b;
+                        t2_overflow_push(b, cur as *mut u8);
+                        cur += sz;
+                        rem -= sz;
+                    }
+                }
+                let shift = l.t2_shift.get().clamp(T2_CHUNK_MIN_SHIFT, T2_CHUNK_MAX_SHIFT);
+                let chunk = (1usize << shift).max(cap);
+                let p = t2_mmap_raw(chunk);
+                if p.is_null() {
+                    l.t2_bump.set(0);
+                    l.t2_end.set(0);
+                    return std::ptr::null_mut();
+                }
+                bump = p as usize;
+                l.t2_end.set(bump + chunk);
+                l.t2_shift.set((shift + 1).min(T2_CHUNK_MAX_SHIFT));
+            }
+            l.t2_bump.set(bump + cap);
+            bump as *mut u8
+        })
+        .unwrap_or_else(|_| t2_mmap_raw(cap))
+}
+
+#[inline]
+fn tier2_alloc(b: usize, cap: usize, bl: Layout) -> (*mut u8, bool) {
+    let p = pop_cached(b, cap);
+    if !p.is_null() {
+        return (p, false);
+    }
+    if b < T2_SLAB_BUCKETS {
+        if T2_OVERFLOW[b].waiting.load(Ordering::Relaxed) != 0 {
+            let p = t2_overflow_pop(b);
+            if !p.is_null() {
+                return (p, false);
+            }
+        }
+        (t2_alloc_fresh_slab(cap), true)
+    } else {
+        (unsafe { System.alloc(bl) }, false)
+    }
+}
 
 #[inline(always)]
 const fn bucket_max_slots(bucket: usize) -> usize {
     match bucket {
         0..=5 => SLOTS, // 16 KiB ..= 512 KiB
-        6..=7 => 8,     // 1 MiB ..= 2 MiB
-        8..=9 => 4,     // 4 MiB ..= 8 MiB
-        _ => 2,         // 16 MiB
+        _ => 4,         // 1 MiB ..= 2 MiB
     }
 }
 
@@ -507,10 +628,7 @@ unsafe impl GlobalAlloc for FastAlloc {
             return small_alloc(small_class(layout.size()));
         }
         match pooled_cap(layout) {
-            Some((b, cap, bl)) => {
-                let p = pop_cached(b, cap);
-                if !p.is_null() { p } else { unsafe { System.alloc(bl) } }
-            }
+            Some((b, cap, bl)) => tier2_alloc(b, cap, bl).0,
             None => unsafe { System.alloc(layout) },
         }
     }
@@ -529,12 +647,20 @@ unsafe impl GlobalAlloc for FastAlloc {
         }
         match pooled_cap(layout) {
             Some((b, cap, bl)) => {
-                let p = pop_cached(b, cap);
-                if !p.is_null() {
-                    unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+                if b < T2_SLAB_BUCKETS {
+                    let (p, fresh) = tier2_alloc(b, cap, bl);
+                    if !p.is_null() && !fresh {
+                        unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+                    }
                     p
                 } else {
-                    unsafe { System.alloc_zeroed(bl) }
+                    let p = pop_cached(b, cap);
+                    if !p.is_null() {
+                        unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+                        p
+                    } else {
+                        unsafe { System.alloc_zeroed(bl) }
+                    }
                 }
             }
             None => unsafe { System.alloc_zeroed(layout) },
@@ -554,7 +680,11 @@ unsafe impl GlobalAlloc for FastAlloc {
         match pooled_cap(layout) {
             Some((b, cap, bl)) => {
                 if !push_cached(b, cap, ptr) {
-                    unsafe { System.dealloc(ptr, bl) };
+                    if b < T2_SLAB_BUCKETS {
+                        t2_overflow_push(b, ptr);
+                    } else {
+                        unsafe { System.dealloc(ptr, bl) };
+                    }
                 }
             }
             None => unsafe { System.dealloc(ptr, layout) },
@@ -845,5 +975,55 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn tier2_slab_overflow_and_alloc_zeroed_reuse() {
+        let a = FastAlloc;
+        // Allocate enough 64 KiB + 512 KiB blocks on a dedicated thread to span multiple 2-8 MiB slabs,
+        // exercise remainder splitting, overflow `POOL` into `T2_OVERFLOW`, and verify `alloc_zeroed`
+        // returns all-zero pages on both fresh slabs and dirty recycled blocks.
+        std::thread::spawn(move || {
+            let l64 = Layout::from_size_align(65_536, 16).unwrap();
+            let l512 = Layout::from_size_align(524_288, 16).unwrap();
+            let mut ptrs64 = Vec::with_capacity(96);
+            let mut ptrs512 = Vec::with_capacity(24);
+            unsafe {
+                for i in 0..96u8 {
+                    let p = a.alloc_zeroed(l64);
+                    assert!(!p.is_null() && (p as usize).is_multiple_of(MIN_POOL_SIZE));
+                    assert!(std::slice::from_raw_parts(p, 4096).iter().all(|&b| b == 0));
+                    std::ptr::write_bytes(p, i.wrapping_add(1), 65_536);
+                    ptrs64.push(p);
+                }
+                for i in 0..24u8 {
+                    let p = a.alloc_zeroed(l512);
+                    assert!(!p.is_null() && (p as usize).is_multiple_of(MIN_POOL_SIZE));
+                    assert!(std::slice::from_raw_parts(p, 4096).iter().all(|&b| b == 0));
+                    std::ptr::write_bytes(p, i.wrapping_add(0x40), 524_288);
+                    ptrs512.push(p);
+                }
+                for p in ptrs64.drain(..) {
+                    a.dealloc(p, l64);
+                }
+                for p in ptrs512.drain(..) {
+                    a.dealloc(p, l512);
+                }
+                for _ in 0..96 {
+                    let p = a.alloc_zeroed(l64);
+                    assert!(!p.is_null());
+                    assert!(std::slice::from_raw_parts(p, 65_536).iter().all(|&b| b == 0));
+                    a.dealloc(p, l64);
+                }
+                for _ in 0..24 {
+                    let p = a.alloc_zeroed(l512);
+                    assert!(!p.is_null());
+                    assert!(std::slice::from_raw_parts(p, 524_288).iter().all(|&b| b == 0));
+                    a.dealloc(p, l512);
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

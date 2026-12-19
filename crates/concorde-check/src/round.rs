@@ -435,6 +435,7 @@ impl<'w> Chk<'w> {
             infer_ty0: sc.infer_ty0,
             infer_ty1: sc.infer_ty1,
             single_krate,
+            skip_concrete_obligs: false,
             errs: sc.errs,
             scratch_tmp: sc.tmp,
         }
@@ -618,29 +619,41 @@ impl<'w> Chk<'w> {
         self.gen_all();
         let mut r0 = self.rounds();
         // Expectations that never come, released in rustc's order (rule 1046, `expect_late.rs`).
-        for _ in 0..64 {
-            if !self.release_first_waits() {
-                break;
+        if !self.alive.is_empty() {
+            for _ in 0..64 {
+                if !self.release_first_waits() {
+                    break;
+                }
+                r0 += self.rounds();
             }
-            r0 += self.rounds();
         }
         self.stats.rounds = r0;
         let mut total = r0;
         self.phase = 1;
-        self.pat_hold = true;
-        total += self.rounds();
-        self.pat_hold = false;
-        total += self.rounds();
+        if !self.alive.is_empty() || !self.inf.eqs.is_empty() || !self.inf.deferred.is_empty() {
+            self.pat_hold = true;
+            total += self.rounds();
+            self.pat_hold = false;
+            if !self.alive.is_empty() || !self.inf.eqs.is_empty() || !self.inf.deferred.is_empty() {
+                total += self.rounds();
+            }
+        }
         self.fallback();
         self.phase = 2;
-        total += self.rounds();
+        if !self.alive.is_empty() || !self.inf.eqs.is_empty() || !self.inf.deferred.is_empty() {
+            total += self.rounds();
+        }
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
-        self.settle_consts();
+        if !self.const_vars.is_empty() {
+            self.settle_consts();
+        }
         for &idx in &self.alive {
             self.stats.stuck[self.pend[idx as usize].kind as usize] += 1;
         }
-        self.collect_errs();
+        if !self.inf.fails.is_empty() || !self.inf.gaps.is_empty() {
+            self.collect_errs();
+        }
         self.analyze_captures();
         let st = &self.inf.st;
         self.stats.unify_steps = st.steps;

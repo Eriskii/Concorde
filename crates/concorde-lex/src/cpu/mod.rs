@@ -147,6 +147,31 @@ impl CpuLexer {
         }
     }
 
+    /// Lexes on an existing caller-owned [`Pool`] (zero thread spawns, inherits the pool's QoS and core count),
+    /// reusing a lightweight process-wide scratch cache. Retries with larger limits on overflow like `lex_blocking_with`.
+    pub fn lex_blocking_on(
+        pool: &Pool,
+        src: &[u8],
+        file_start: &[u32],
+        mut limits: LexLimits,
+    ) -> Result<CpuLexOutput, String> {
+        static SHARED_CACHE: std::sync::OnceLock<run::Cache> = std::sync::OnceLock::new();
+        let cache = SHARED_CACHE.get_or_init(|| run::Cache::with_arena_records(1 << 16));
+        loop {
+            let out = run::lex(pool, cache, src, file_start, limits, None)?;
+            match out.check() {
+                Ok(()) => return Ok(out),
+                Err(e) => {
+                    let grown = limits.grown(out.token_overflow(), out.symbol_overflow());
+                    if grown == limits {
+                        return Err(e);
+                    }
+                    limits = grown;
+                }
+            }
+        }
+    }
+
     /// Lexes a source held in a [`SrcRegion`]. If `prepare` is given it is called exactly once for every file,
     /// on a pool thread and before the file is lexed (possibly for several files at once), and is expected to
     /// fill the file's bytes in the region (see `lex_paths`): a few threads read ahead while the others lex.

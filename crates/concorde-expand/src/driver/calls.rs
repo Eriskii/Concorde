@@ -600,7 +600,12 @@ impl Expander {
             }
             let mut limits = concorde_lex::LexLimits::for_source(inc_bytes.len());
             limits.token_capacity = (inc_bytes.len() / 2).max(4096);
-            Some(self.lexer_for(inc_bytes.len()).lex_blocking_with(&inc_bytes, &inc_fs, limits).map(|out| {
+            let lex_res = if inc_bytes.len() >= (64 << 10) && self.pool.threads() > 1 {
+                concorde_lex::cpu::CpuLexer::lex_blocking_on(self.pool, &inc_bytes, &inc_fs, limits)
+            } else {
+                self.lexer_for(inc_bytes.len()).lex_blocking_with(&inc_bytes, &inc_fs, limits)
+            };
+            Some(lex_res.map(|out| {
                 let first_dyn = concorde_lex::sym::FIRST_DYNAMIC as usize;
                 let mut sym_map = vec![NONE; out.symbol_count().max(first_dyn)];
                 for (id, slot) in sym_map.iter_mut().enumerate().take(first_dyn) {

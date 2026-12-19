@@ -42,7 +42,7 @@ kernel void mk_count_0(device atomic_uint* outbox [[buffer(0)]], device uint* lo
     uint burn = min(p.burn, 32u);
     uint ran = 0u;
     for (uint i = 1u; i <= p.steps; i++) {
-        if ((i & 7u) == 1u && atomic_load_explicit(&outbox[1], memory_order_relaxed) != 0u) {
+        if ((i & 7u) == 1u && atomic_fetch_or_explicit(&outbox[32], 0u, memory_order_relaxed) != 0u) {
             break;
         }
         for (uint k = 0u; k < burn; k++) {
@@ -59,8 +59,15 @@ kernel void mk_count_0(device atomic_uint* outbox [[buffer(0)]], device uint* lo
 pub const SPEC: LibrarySpec<'static> =
     LibrarySpec { label: "awake", sources: &[("awake", MSL)], kernels: &["mk_count_0"] };
 
-const STEPS: u32 = 10_000;
+const STEPS: u32 = 1_500;
 const BURN: u32 = 32;
+/// Grace period after real GPU work completes before resuming keep-awake commits: keeps GPU clocks warm during long
+/// CPU phases (`bodies`, `tables`, `lower`) while preventing spurious leases during short gaps (`resolve -> collect`,
+/// `codegen GPU -> write_file -> Awake::drop`, saving ~1.2 ms at exit).
+const RESUME_GRACE: std::time::Duration = std::time::Duration::from_millis(2);
+/// Separate 128-byte cache line for the CPU->GPU cancel flag (`outbox[32]`) so GPU writes to `outbox[0]` never hold
+/// the cancel line dirty in L1 cache.
+const CANCEL_SLOT: usize = 32;
 
 #[derive(Default)]
 struct AwakeState {
@@ -77,9 +84,9 @@ struct AwakeControl {
 impl AwakeControl {
     #[inline]
     fn write_cancel(&self, v: u32) {
-        // SAFETY: `out` is a 4-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
-        // slot 1 is written here and atomically read by `mk_count_0` every 8 steps (~3 us).
-        let cancel = unsafe { &*(self.out.0.as_ptr().cast::<AtomicU32>().add(1)) };
+        // SAFETY: `out` is a 64-element `StorageModeShared` `MTLBuffer` kept alive by `Arc` past GPU completion;
+        // `CANCEL_SLOT` lives on its own 128-byte cache line and is checked via device-coherent atomic RMW every 8 steps.
+        let cancel = unsafe { &*(self.out.0.as_ptr().cast::<AtomicU32>().add(CANCEL_SLOT)) };
         cancel.store(v, Ordering::Release);
     }
 
@@ -162,7 +169,7 @@ impl Awake {
         }
         let pso = ctx.pipeline("mk_count_0").retain();
         let queue = ctx.metal_device().newCommandQueue().ok_or_else(|| "no command queue".to_string())?;
-        let out = ctx.alloc_zeroed::<u32>(4)?;
+        let out = ctx.alloc_zeroed::<u32>(64)?;
         let log = ctx.alloc_zeroed::<u32>(4)?;
         safety::check_budget("awake lease", STEPS as f64 * safety::POLL_STEP_NS / 1e6)?;
         let initially_paused = crate::flight::has_real_flights();
@@ -216,6 +223,23 @@ impl Awake {
                         if st.stopped {
                             break;
                         }
+                        // Wait a short grace window after real GPU work completes so rapid back-to-back batches
+                        // (`resolve -> collect`) and `codegen -> write_file -> Awake::drop` never launch a fresh
+                        // keep-awake kernel right before stopping.
+                        let deadline = std::time::Instant::now() + RESUME_GRACE;
+                        while !st.paused && !st.stopped {
+                            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                                break;
+                            };
+                            let (guard, res) = ctrl_bg.cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                            st = guard;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                        if st.stopped {
+                            break;
+                        }
                         continue;
                     }
                     let cmd = queue.commandBuffer().ok_or_else(|| "no command buffer".to_string())?;
@@ -240,7 +264,7 @@ impl Awake {
                     cmd.commit();
                     leases += 1;
                     live.push_back((cmd, flight));
-                    while live.len() >= 2 {
+                    while !live.is_empty() {
                         let (old, id) = live.pop_front().unwrap();
                         wait_cmd(&old, id)?;
                     }

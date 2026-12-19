@@ -15,7 +15,20 @@ pub(crate) struct Gen {
     pub bodies: Vec<u32>,
 }
 
-type GenSlot = Option<Result<Option<Gen>, String>>;
+/// One item's generated and lexed derive impls, ready to commit into `Expander::{src, syms, toks}`.
+struct LexedGen {
+    text: Vec<u8>,
+    bodies: Vec<u32>,
+    kind: Vec<u8>,
+    flags: Vec<u8>,
+    lo: Vec<u32>,
+    hi: Vec<u32>,
+    aux: Vec<u32>,
+    /// `(lo, len)` in `text` of dynamic symbols not yet in `Expander::syms`, in exact first-occurrence order.
+    unknown_spans: Vec<(u32, u32)>,
+}
+
+type GenSlot = Option<Result<Option<LexedGen>, String>>;
 
 /// Text of the derived impls of `item` (`None`: no derive on it), skipping indices in `custom` (which were already
 /// classified by `custom_derives_of_with`).
@@ -55,37 +68,127 @@ pub(crate) fn generate_with_custom(
     Ok(Some(Gen { text, bodies }))
 }
 
-/// Text of the derived impls of `item` (`None`: no derive on it).
-pub(crate) fn generate(ex: &Expander, item: u32, mode: BodyMode) -> Result<Option<Gen>, String> {
-    let custom: Vec<u32> = ex.custom_derives_of(item as usize).iter().map(|x| x.0).collect();
-    generate_with_custom(ex, item, mode == BodyMode::Marker, &custom)
-}
-
 impl Expander {
     /// Macro id of the `Clone` builtin derive (whose crate `$crate` refers to in builtin derive outputs).
     pub(crate) fn bi_clone_macro(&self) -> u32 {
         self.macros.iter().position(|m| m.builtin == BI_CLONE).unwrap_or(0) as u32
     }
 
-    /// Expands the derives of `items` (queued items, none dead), appending one output per item that has any.
+    /// Expands the derives of `items` (queued builtin-only items from `classify_derives`, none dead), generating and
+    /// lexing each item in one fused parallel pass (zero `CpuLexer` `mmap`/`munmap` or `merge` overhead) and
+    /// committing symbols/bytes/tokens in exact item order (byte-identical to `lex_synth_batch`).
     pub(crate) fn derives_on_cpu(&mut self, items: &[u32], outs: &mut Vec<Out>) -> usize {
-        let mode = if self.opts.defer_bodies { BodyMode::Marker } else { BodyMode::Eager };
+        use concorde_lex::cpu::stream::{LOCAL_TAG, TokenOut, Worker as LexWorker, lex_file_into};
+        use concorde_lex::sym::FIRST_DYNAMIC;
+        let defer = self.opts.defer_bodies;
+        let has_custom = self.any_derive_names();
         let n = items.len();
+        if n == 0 {
+            return 0;
+        }
+        self.syms.prepare(&self.src);
+        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         let mut slots: Vec<GenSlot> = (0..n).map(|_| None).collect();
         let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
-        self.par_each(n, n, |j| {
-            let g = generate(self, items[j], mode);
-            // SAFETY: index `j` is claimed once and exclusively owns `slots[j]`.
-            unsafe { slot_ptr.write(j, Some(g)) };
+        const GEN_BLK: usize = 16;
+        let n_gen_blks = n.div_ceil(GEN_BLK);
+        self.par_each(n_gen_blks, n, |blk| {
+            let j_lo = blk * GEN_BLK;
+            let j_hi = (j_lo + GEN_BLK).min(n);
+            let mut w = LexWorker::new();
+            let mut map: Vec<u32> = Vec::new();
+            for j in j_lo..j_hi {
+                let custom: Vec<u32> = if has_custom {
+                    self.custom_derives_of(items[j] as usize).iter().map(|x| x.0).collect()
+                } else {
+                    Vec::new()
+                };
+                let res = match generate_with_custom(self, items[j], defer, &custom) {
+                    Ok(Some(g)) => {
+                        let bytes = g.text.into_bytes();
+                        if bytes.is_empty() {
+                            Ok(Some(LexedGen {
+                                text: bytes,
+                                bodies: g.bodies,
+                                kind: Vec::new(),
+                                flags: Vec::new(),
+                                lo: Vec::new(),
+                                hi: Vec::new(),
+                                aux: Vec::new(),
+                                unknown_spans: Vec::new(),
+                            }))
+                        } else {
+                            let cap = bytes.len() + 1;
+                            let mut tk = vec![0u8; cap];
+                            let mut tf = vec![0u8; cap];
+                            let mut tl = vec![0u32; cap];
+                            let mut th = vec![0u32; cap];
+                            let mut ta = vec![0u32; cap];
+                            w.tab.init_small();
+                            let mut out = TokenOut {
+                                kind: tk.as_mut_ptr(),
+                                flags: tf.as_mut_ptr(),
+                                lo: tl.as_mut_ptr(),
+                                hi: th.as_mut_ptr(),
+                                aux: ta.as_mut_ptr(),
+                                n: 0,
+                            };
+                            let nt = lex_file_into(&mut w, &bytes, 0, bytes.len(), &mut out);
+                            let ns = w.tab.keys.len();
+                            if map.len() < ns {
+                                map.resize(ns, 0);
+                            }
+                            let mut unknown_spans = Vec::new();
+                            for (id, key) in w.tab.keys.iter().enumerate().skip(FIRST_DYNAMIC as usize) {
+                                let s = &bytes[key.lo as usize..(key.lo + key.len) as usize];
+                                map[id] = match self.syms.peek(&self.src, s) {
+                                    Some(gid) => gid,
+                                    None => {
+                                        let idx = unknown_spans.len() as u32;
+                                        unknown_spans.push((key.lo, key.len));
+                                        LOCAL_TAG | idx
+                                    }
+                                };
+                            }
+                            for (&kd, a) in tk[..nt].iter().zip(&mut ta[..nt]) {
+                                if is_sym(kd, *a) && (*a & LOCAL_TAG) != 0 {
+                                    *a = map[(*a & !LOCAL_TAG) as usize];
+                                }
+                            }
+                            tk.truncate(nt);
+                            tf.truncate(nt);
+                            tl.truncate(nt);
+                            th.truncate(nt);
+                            ta.truncate(nt);
+                            Ok(Some(LexedGen {
+                                text: bytes,
+                                bodies: g.bodies,
+                                kind: tk,
+                                flags: tf,
+                                lo: tl,
+                                hi: th,
+                                aux: ta,
+                                unknown_spans,
+                            }))
+                        }
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                // SAFETY: block `blk` exclusively owns `j_lo..j_hi` in `slots`.
+                unsafe { slot_ptr.write(j, Some(res)) };
+            }
         });
         let mut failed = 0;
-        let mut texts: Vec<String> = vec![];
-        let mut who: Vec<(u32, Vec<u32>)> = vec![];
+        let mut who: Vec<(u32, LexedGen)> = Vec::with_capacity(n);
+        let mut total_bytes = 0usize;
+        let mut n_tok = 0usize;
         for (j, slot) in slots.into_iter().enumerate() {
             match slot.unwrap() {
-                Ok(Some(g)) => {
-                    texts.push(g.text);
-                    who.push((items[j], g.bodies));
+                Ok(Some(lg)) => {
+                    total_bytes += lg.text.len();
+                    n_tok += lg.kind.len();
+                    who.push((items[j], lg));
                 }
                 Ok(None) => {}
                 Err(msg) => {
@@ -94,9 +197,10 @@ impl Expander {
                 }
             }
         }
-        if texts.is_empty() {
+        if who.is_empty() {
             return failed;
         }
+        let n_items = who.len();
         // The derive macros are builtins defined in core; their crate is the one `$crate` means.
         let macro_id = self.bi_clone_macro();
         let ctxs: Vec<u32> = who
@@ -107,63 +211,72 @@ impl Expander {
                 self.hyg.begin(macro_id, crate::hygiene::TRANSP_SEMI, &[0], call_tok, call_ctx).1
             })
             .collect();
-        let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
-        let (lex_out, base, map) = match self.lex_synth_batch(&refs) {
-            Ok(r) => r,
-            Err(msg) => {
-                for &(item, _) in &who {
-                    self.diags.push(Diag { node: item, msg: msg.clone() });
+        // Append all generated texts to `self.src.ext` first (matching `lex_synth_batch`'s `src.add(&bytes)` order),
+        // then intern any genuinely new symbols in exact item/first-occurrence order.
+        let base = (EXT_BASE as usize + self.src.ext.len()) as u32;
+        self.src.ext.reserve(total_bytes);
+        let mut byte_off = Vec::with_capacity(n_items);
+        let mut tok_off = Vec::with_capacity(n_items + 1);
+        let mut cur_tok = 0usize;
+        tok_off.push(0usize);
+        for (_, lg) in &who {
+            byte_off.push(base + (self.src.ext.len() - (base - EXT_BASE) as usize) as u32);
+            self.src.ext.extend_from_slice(&lg.text);
+            cur_tok += lg.kind.len();
+            tok_off.push(cur_tok);
+        }
+        let mut unk_maps: Vec<Vec<u32>> = Vec::with_capacity(n_items);
+        for (_, lg) in &who {
+            if lg.unknown_spans.is_empty() {
+                unk_maps.push(Vec::new());
+            } else {
+                let mut m = Vec::with_capacity(lg.unknown_spans.len());
+                for &(lo, len) in &lg.unknown_spans {
+                    let s = &lg.text[lo as usize..(lo + len) as usize];
+                    m.push(self.syms.intern(&mut self.src, s));
                 }
-                return failed + who.len();
+                unk_maps.push(m);
             }
-        };
+        }
         let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
         let marker = self.syms.find(&self.src, b"__concorde_body");
-        let n_tok = lex_out.token_count();
         let first = self.toks.len();
         let editions: Vec<u16> = who
             .iter()
             .map(|&(item, _)| self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition))
             .collect();
-        let mut defers_per: Vec<Vec<(u32, u32)>> = vec![Vec::new(); who.len()];
+        let mut defers_per: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_items];
         let defers_ptr = SyncSlotPtr::new(defers_per.as_mut_ptr());
         let pool = self.pool;
         let (_, cols) = crate::plan::Cols::spare_with_src(&mut self.toks, n_tok);
-        let (okind, oflags, olo, ohi, oaux, fts) = (
-            lex_out.kind(),
-            lex_out.flags(),
-            lex_out.lo(),
-            lex_out.hi(),
-            lex_out.aux(),
-            &lex_out.file_token_start,
-        );
-        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         const WRITE_BLK: usize = 32;
-        let n_items = who.len();
         let n_blks = n_items.div_ceil(WRITE_BLK);
         let weight = if n_tok >= 8192 { n_items } else { 0 };
         Self::par_each_on(pool, n_blks, weight, |blk| {
             let j_lo = blk * WRITE_BLK;
             let j_hi = (j_lo + WRITE_BLK).min(n_items);
             for j in j_lo..j_hi {
-                let (t0, t1) = (fts[j] as usize, fts[j + 1] as usize);
+                let (t0, t1) = (tok_off[j], tok_off[j + 1]);
                 if t0 == t1 {
                     continue;
                 }
+                let lg = &who[j].1;
                 let ctx = ctxs[j];
                 let ed = editions[j];
-                let bodies = &who[j].1;
+                let boff = byte_off[j];
+                let umap = &unk_maps[j];
+                let bodies = &lg.bodies;
                 // SAFETY: item `j` owns `t0..t1` of `cols` and slot `j` of `defers_per`.
                 unsafe {
-                    cols.kind.slice_mut(t0, t1).copy_from_slice(&okind[t0..t1]);
+                    cols.kind.slice_mut(t0, t1).copy_from_slice(&lg.kind);
                     let dflags = cols.flags.slice_mut(t0, t1);
-                    dflags.copy_from_slice(&oflags[t0..t1]);
+                    dflags.copy_from_slice(&lg.flags);
                     cols.ctx.slice_mut(t0, t1).fill(ctx);
-                    for (dst, &v) in cols.lo.slice_mut(t0, t1).iter_mut().zip(&olo[t0..t1]) {
-                        *dst = v + base;
+                    for (dst, &v) in cols.lo.slice_mut(t0, t1).iter_mut().zip(&lg.lo) {
+                        *dst = v + boff;
                     }
-                    for (dst, &v) in cols.hi.slice_mut(t0, t1).iter_mut().zip(&ohi[t0..t1]) {
-                        *dst = v + base;
+                    for (dst, &v) in cols.hi.slice_mut(t0, t1).iter_mut().zip(&lg.hi) {
+                        *dst = v + boff;
                     }
                     let daux = cols.aux.slice_mut(t0, t1);
                     if !bodies.is_empty()
@@ -171,10 +284,12 @@ impl Expander {
                     {
                         let mut k = 0usize;
                         let mut dv = Vec::with_capacity(bodies.len());
-                        for (off, ((&kd, &a), dst)) in
-                            okind[t0..t1].iter().zip(&oaux[t0..t1]).zip(daux.iter_mut()).enumerate()
-                        {
-                            let mapped = if is_sym(kd, a) { map[a as usize] } else { a };
+                        for (off, ((&kd, &a), dst)) in lg.kind.iter().zip(&lg.aux).zip(daux.iter_mut()).enumerate() {
+                            let mapped = if is_sym(kd, a) && (a & LOCAL_TAG) != 0 {
+                                umap[(a & !LOCAL_TAG) as usize]
+                            } else {
+                                a
+                            };
                             let final_a = if kd == kind::IDENT && Some(mapped) == crate_sym {
                                 DOLLAR_CRATE
                             } else {
@@ -189,12 +304,16 @@ impl Expander {
                         debug_assert_eq!(k, bodies.len());
                         defers_ptr.write(j, dv);
                     } else {
-                        for ((&kd, &a), dst) in okind[t0..t1].iter().zip(&oaux[t0..t1]).zip(daux.iter_mut()) {
-                            let mapped = if is_sym(kd, a) { map[a as usize] } else { a };
+                        for ((&kd, &a), dst) in lg.kind.iter().zip(&lg.aux).zip(daux.iter_mut()) {
+                            let mapped = if is_sym(kd, a) && (a & LOCAL_TAG) != 0 {
+                                umap[(a & !LOCAL_TAG) as usize]
+                            } else {
+                                a
+                            };
                             *dst = if kd == kind::IDENT && Some(mapped) == crate_sym { DOLLAR_CRATE } else { mapped };
                         }
                     }
-                    concorde_lex::mark_edition(&okind[t0..t1], dflags, daux, ed);
+                    concorde_lex::mark_edition(&lg.kind, dflags, daux, ed);
                 }
             }
         });
@@ -202,13 +321,10 @@ impl Expander {
         unsafe { self.toks.set_len(first + n_tok) };
         outs.reserve(n_items);
         for (j, ((item, _), defers)) in who.into_iter().zip(defers_per).enumerate() {
-            let (lo, hi) = (first + fts[j] as usize, first + fts[j + 1] as usize);
+            let (lo, hi) = (first + tok_off[j], first + tok_off[j + 1]);
             let mut o = Out::new(lo as u32, hi as u32, item, NONE, 0, ctxs[j], (0, 0));
             o.derive_defers = defers;
             outs.push(o);
-        }
-        if n_tok >= 16_384 {
-            self.push_bg_drop(std::thread::spawn(move || drop((lex_out, texts))));
         }
         failed
     }

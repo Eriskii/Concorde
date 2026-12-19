@@ -274,6 +274,16 @@ impl Chk<'_> {
 
     /// `typed_with`, and each result's verdict (`exec::verdict`), decided while the node types are made.
     pub fn typed_with_verdicts(&mut self, clone_bodies: bool) -> (Vec<TypedBody>, Vec<Verdict>) {
+        self.typed_with_verdicts_inner(clone_bodies, true)
+    }
+
+    /// Single-body on-demand variant of [`Chk::typed_with_verdicts`]: skips verdict/error formatting and the
+    /// per-node `typed_node` error scan since on-demand std/registry bodies are never reported as diagnostics.
+    pub(crate) fn typed_for_on_demand(&mut self) -> TypedBody {
+        self.typed_with_verdicts_inner(false, false).0.pop().expect("single-body typed result")
+    }
+
+    fn typed_with_verdicts_inner(&mut self, clone_bodies: bool, with_verdicts: bool) -> (Vec<TypedBody>, Vec<Verdict>) {
         // Closure upvar tuples, inner closures first.
         let mut map = std::mem::take(&mut self.scratch_tmp.cc_map);
         let mut memo = std::mem::take(&mut self.scratch_tmp.cc_memo);
@@ -348,9 +358,9 @@ impl Chk<'_> {
         let mut vr = VarRes::from_scratch(self.inf.ivar.len(), vr_memo, vr_path);
         let n_bodies = self.bodies.len();
         let mut out = Vec::with_capacity(n_bodies);
-        let mut verdicts = Vec::with_capacity(n_bodies);
+        let mut verdicts = if with_verdicts { Vec::with_capacity(n_bodies) } else { Vec::new() };
         // The type errors by body, printed (in the order they were found).
-        let (mut errs_by_body, gap_by_body) = if self.errs.is_empty() {
+        let (mut errs_by_body, gap_by_body) = if !with_verdicts || self.errs.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             let mut errs: Vec<Vec<TypeErr>> = vec![vec![]; n_bodies];
@@ -421,7 +431,8 @@ impl Chk<'_> {
                         }
                     }
                     tb.ty[l] = t;
-                    if fl & (tf::HAS_ERROR | tf::HAS_INFER) != 0
+                    if with_verdicts
+                        && fl & (tf::HAS_ERROR | tf::HAS_INFER) != 0
                         && err.is_none()
                         && crate::exec::typed_node(self.bodies[bi], l as u32)
                     {
@@ -458,6 +469,10 @@ impl Chk<'_> {
                 rr = cc.complete(&mut self.s.tcx, rr);
             }
             tb.ret = rr;
+            if !with_verdicts {
+                out.push(tb);
+                continue;
+            }
             let mut found = if errs_by_body.is_empty() { Vec::new() } else { std::mem::take(&mut errs_by_body[bi]) };
             if found.is_empty() && tb.unsupported.is_none() && err.is_none() && left.is_none() {
                 verdicts.push(Verdict::Clean);

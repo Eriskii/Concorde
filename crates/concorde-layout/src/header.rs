@@ -53,7 +53,7 @@ impl<'a> HeaderCx<'a> {
     pub fn with_adts(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: AdtTable) -> Self {
         let mut table = table;
         let mut tcx = tcx;
-        crate::known::apply(&mut table.adts, &mut tcx);
+        crate::known::apply(&mut table, &mut tcx);
         HeaderCx {
             solver: Solver::new(world, tcx),
             dump,
@@ -197,10 +197,13 @@ impl<'a> HeaderCx<'a> {
                         self.normalize(s).map_err(|why| {
                             if why.contains(" in field ") {
                                 why
-                            } else if info.kind == AdtKind::Enum {
-                                format!("{why} in field {vi}.{fi} of {}", info.path)
                             } else {
-                                format!("{why} in field {fi} of {}", info.path)
+                                let p = if info.path.is_empty() { self.dump.path(def) } else { info.path.clone() };
+                                if info.kind == AdtKind::Enum {
+                                    format!("{why} in field {vi}.{fi} of {p}")
+                                } else {
+                                    format!("{why} in field {fi} of {p}")
+                                }
                             }
                         })?
                     }
@@ -345,7 +348,8 @@ impl HeaderCx<'_> {
                     let Field::Ty(t) = *f else { continue };
                     if t == 0 || self.solver.tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_UNSUPPORTED) != 0 {
                         let text = if t == 0 { "<missing>".to_string() } else { self.text(t) };
-                        out.push((info.path.clone(), vi, fi, text));
+                        let p = if info.path.is_empty() { self.dump.path(def) } else { info.path.clone() };
+                        out.push((p, vi, fi, text));
                     }
                 }
             }

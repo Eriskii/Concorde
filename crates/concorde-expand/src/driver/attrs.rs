@@ -57,7 +57,7 @@ impl Expander {
         !self.attr_rule_names.is_empty() || self.pm.as_ref().is_some_and(|p| !p.attr_names.is_empty())
     }
 
-    fn any_derive_names(&self) -> bool {
+    pub(crate) fn any_derive_names(&self) -> bool {
         !self.derive_rule_names.is_empty() || self.pm.as_ref().is_some_and(|p| !p.derive_names.is_empty())
     }
 

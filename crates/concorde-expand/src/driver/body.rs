@@ -115,19 +115,22 @@ pub struct StagedBodies {
     pub order: Vec<u32>,
 }
 
-/// A lazy, macro-free, item-free `FN_BODY` parsed on demand from an immutable `&Expander` (100% lock-free across all
-/// worker shards). When `toks` is `None`, `arena.tok_lo`/`tok_hi` and token payloads index `&ex.toks` directly; when
-/// `toks` is `Some(t)` (a deferred `DeferKind::Rules` body), they index `t` (`0..t.len()`) while `t.lo`/`t.hi` still
-/// index `&ex.src` directly.
+/// A lazy, macro-free, item-free `FN_BODY` or `CONST_INIT` parsed on demand from an immutable `&Expander` (100%
+/// lock-free across all worker shards). When `toks` is `None`, `arena.tok_lo`/`tok_hi` and token payloads index
+/// `&ex.toks` directly; when `toks` is `Some(t)` (deferred `DeferKind::Rules` or `DeferKind::Derive`), they index `t`
+/// (`0..t.len()`). When `src` is `None`, `toks.lo`/`toks.hi` index `&ex.src`; when `src` is `Some(b)`
+/// (`DeferKind::Derive`), they index `b` (`0..b.len()`).
 pub struct LazyBody {
     pub arena: Arena,
     pub toks: Option<Toks>,
+    pub src: Option<Vec<u8>>,
 }
 
 impl Expander {
-    /// Lock-free read-only parser for a lazy macro-free `FN_BODY` leaf (`Options::lazy_std_bodies`).
-    /// Parses plain leaves directly from `&self.toks[lo..hi]` (shifting node token indices by `+lo`) and deferred
-    /// `DeferKind::Rules` leaves by transcribing into a local `Toks` buffer via `expand_region_into_local`.
+    /// Lock-free read-only parser for a lazy macro-free `FN_BODY` or `CONST_INIT` leaf (`Options::lazy_std_bodies`).
+    /// Parses plain leaves directly from `&self.toks[lo..hi]` (shifting node token indices by `+lo`), deferred
+    /// `DeferKind::Rules` leaves via `expand_region_into_local`, and deferred `DeferKind::Derive` leaves via
+    /// `derive_body_text` + single-thread streaming lexing.
     pub fn parse_lazy_body_ro(
         &self,
         syn: &mut crate::syntax_glue::Syn,
@@ -135,11 +138,19 @@ impl Expander {
         leaf: u32,
     ) -> Result<Option<LazyBody>, String> {
         let i = leaf as usize;
-        if self.dead[i] != 0 || self.arena.kind(i) != k::FN_BODY {
+        if self.dead[i] != 0 {
             return Ok(None);
         }
+        let kd = self.arena.kind(i);
+        let entry = match kd {
+            k::FN_BODY => crate::parse::ENTRY_BLOCK,
+            91 => crate::parse::ENTRY_EXPR, // `CONST_INIT`
+            _ => return Ok(None),
+        };
         let (lo, hi) = (self.arena.tok_lo[i] as usize, self.arena.tok_hi[i] as usize);
-        if let Some(d) = self.deferred_at(lo as u32) {
+        if kd == k::FN_BODY
+            && let Some(d) = self.deferred_at(lo as u32)
+        {
             let dr = self.deferred[d];
             let e = self.expansions[dr.exp as usize];
             match dr.kind {
@@ -175,9 +186,87 @@ impl Expander {
                     if arena.is_empty() {
                         return Ok(None);
                     }
-                    return Ok(Some(LazyBody { arena, toks: Some(local) }));
+                    return Ok(Some(LazyBody { arena, toks: Some(local), src: None }));
                 }
-                DeferKind::Derive { .. } => return Ok(None),
+                DeferKind::Derive { item, list_idx } => {
+                    use concorde_lex::cpu::stream::{LOCAL_TAG, TokenOut, Worker as LexWorker, lex_file_into};
+                    use concorde_lex::sym::FIRST_DYNAMIC;
+                    use std::cell::RefCell;
+                    thread_local! {
+                        static DERIVE_LEX: RefCell<LexWorker> = RefCell::new(LexWorker::new());
+                    }
+                    let bytes = self.derive_body_text(item, list_idx)?.into_bytes();
+                    let cap = bytes.len() + 1;
+                    let mut local = Toks {
+                        kind: vec![0; cap],
+                        flags: vec![0; cap],
+                        lo: vec![0; cap],
+                        hi: vec![0; cap],
+                        aux: vec![0; cap],
+                        ctx: Vec::new(),
+                    };
+                    let n = DERIVE_LEX.with(|cell| {
+                        let mut w = cell.borrow_mut();
+                        w.tab.init_small();
+                        let mut out = TokenOut {
+                            kind: local.kind.as_mut_ptr(),
+                            flags: local.flags.as_mut_ptr(),
+                            lo: local.lo.as_mut_ptr(),
+                            hi: local.hi.as_mut_ptr(),
+                            aux: local.aux.as_mut_ptr(),
+                            n: 0,
+                        };
+                        let n = lex_file_into(&mut w, &bytes, 0, bytes.len(), &mut out);
+                        let n_syms = w.tab.keys.len();
+                        let mut map = vec![0u32; n_syms];
+                        let mut next_synth = 0u32;
+                        for (id, key) in w.tab.keys.iter().enumerate().skip(FIRST_DYNAMIC as usize) {
+                            let s = &bytes[key.lo as usize..(key.lo + key.len) as usize];
+                            map[id] = if s == b"__concorde_crate" {
+                                DOLLAR_CRATE
+                            } else if let Some(g) = self.syms.peek(&self.src, s) {
+                                g
+                            } else {
+                                let sid = 0x1000_0000u32 | next_synth;
+                                next_synth += 1;
+                                sid
+                            };
+                        }
+                        for (&kd, a) in local.kind[..n].iter().zip(&mut local.aux[..n]) {
+                            let is_sym = kd == kind::IDENT
+                                || kd == kind::LIFETIME
+                                || (kind::is_lit(kd) && *a != NO_SYM);
+                            if is_sym && (*a & LOCAL_TAG) != 0 {
+                                *a = map[(*a & !LOCAL_TAG) as usize];
+                            }
+                        }
+                        n
+                    });
+                    local.kind.truncate(n);
+                    local.flags.truncate(n);
+                    local.lo.truncate(n);
+                    local.hi.truncate(n);
+                    local.aux.truncate(n);
+                    local.ctx = vec![e.ctx_base; n];
+                    let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition);
+                    concorde_lex::mark_edition(&local.kind, &mut local.flags, &local.aux, ed);
+                    let parsed = syn.parse_cols(
+                        &local.kind,
+                        &local.flags,
+                        &local.aux,
+                        &[0],
+                        &[crate::parse::ENTRY_BLOCK],
+                        true,
+                    )?;
+                    if !parsed.errors.is_empty() {
+                        return Ok(None);
+                    }
+                    let arena = parsed.arena.into_arena();
+                    if arena.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(LazyBody { arena, toks: Some(local), src: Some(bytes) }));
+                }
             }
         }
         let parsed = syn.parse_cols(
@@ -185,7 +274,7 @@ impl Expander {
             &self.toks.flags[lo..hi],
             &self.toks.aux[lo..hi],
             &[0],
-            &[crate::parse::ENTRY_BLOCK],
+            &[entry],
             true,
         )?;
         if !parsed.errors.is_empty() {
@@ -209,7 +298,7 @@ impl Expander {
                 }
             }
         }
-        Ok(Some(LazyBody { arena, toks: None }))
+        Ok(Some(LazyBody { arena, toks: None, src: None }))
     }
 
     /// Parses the body leaves (`FN_BODY`, `CONST_INIT`) that were not parsed yet into segments under them. A leaf

@@ -38,35 +38,113 @@ pub struct AdtInfo {
 #[derive(Clone)]
 pub struct AdtTable {
     pub adts: FxMap<u32, AdtInfo>,
+    pub(crate) non_null_defs: Vec<u32>,
 }
 
-fn int_type_of(name: &str) -> Option<IntegerType> {
+/// Walks the direct AST children of `i` without allocating a `Vec`.
+#[inline]
+fn for_each_child(size: &[u32], i: u32, mut f: impl FnMut(u32)) {
+    let i = i as usize;
+    let end = i + size[i] as usize;
+    let mut c = i + 1;
+    while c < end {
+        f(c as u32);
+        c = c.saturating_add((size[c] as usize).max(1));
+    }
+}
+
+#[inline]
+fn int_type_bytes(name: &[u8]) -> Option<IntegerType> {
     Some(match name {
-        "isize" => IntegerType::Pointer(true),
-        "usize" => IntegerType::Pointer(false),
-        _ => {
-            let signed = name.starts_with('i');
-            let bits: u64 = name.get(1..)?.parse().ok()?;
-            IntegerType::Fixed(Integer::from_size(bits / 8)?, signed)
-        }
+        b"isize" => IntegerType::Pointer(true),
+        b"usize" => IntegerType::Pointer(false),
+        b"i8" => IntegerType::Fixed(Integer::I8, true),
+        b"i16" => IntegerType::Fixed(Integer::I16, true),
+        b"i32" => IntegerType::Fixed(Integer::I32, true),
+        b"i64" => IntegerType::Fixed(Integer::I64, true),
+        b"i128" => IntegerType::Fixed(Integer::I128, true),
+        b"u8" => IntegerType::Fixed(Integer::I8, false),
+        b"u16" => IntegerType::Fixed(Integer::I16, false),
+        b"u32" => IntegerType::Fixed(Integer::I32, false),
+        b"u64" => IntegerType::Fixed(Integer::I64, false),
+        b"u128" => IntegerType::Fixed(Integer::I128, false),
+        _ => return None,
     })
 }
 
-/// Applies the tokens of one `repr(..)` list to `r`.
-/// An integer literal as `repr(align(..))` / `repr(packed(..))` take it: decimal, `0x`, `0o` or `0b`, with `_`s.
-fn int_lit(s: &str) -> Option<u64> {
-    let s = s.replace('_', "");
+fn int_lit_bytes(raw: &[u8]) -> Option<u64> {
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    for &b in raw {
+        if b != b'_' {
+            if n >= buf.len() {
+                return None;
+            }
+            buf[n] = b;
+            n += 1;
+        }
+    }
+    let s = std::str::from_utf8(&buf[..n]).ok()?;
     let (digits, radix) = match s.get(..2) {
         Some("0x") => (&s[2..], 16),
         Some("0o") => (&s[2..], 8),
         Some("0b") => (&s[2..], 2),
-        _ => (&s[..], 10),
+        _ => (s, 10),
     };
     u64::from_str_radix(digits, radix).ok()
 }
 
+/// Applies the tokens of one `repr(..)` list to `r` directly from raw lexer token slices (zero heap allocations).
+fn apply_repr_toks(src: &[u8], lex_lo: &[u32], lex_hi: &[u32], t0: usize, t1: usize, r: &mut Repr) {
+    let tok = |t: usize| -> &[u8] { &src[lex_lo[t] as usize..lex_hi[t] as usize] };
+    let mut open = None;
+    for t in t0..t1 {
+        if tok(t) == b"repr" && t + 1 < t1 && tok(t + 1) == b"(" {
+            open = Some(t + 1);
+            break;
+        }
+    }
+    let Some(open) = open else { return };
+    // Find closing `)` matching `open`.
+    let mut depth = 0usize;
+    let mut close = open + 1;
+    for t in open..t1 {
+        match tok(t) {
+            b"(" => depth += 1,
+            b")" => {
+                depth -= 1;
+                if depth == 0 {
+                    close = t;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (lo, hi) = (open + 1, close);
+    let num = |i: usize| (i + 2 < hi).then(|| int_lit_bytes(tok(i + 2))).flatten();
+    for i in lo..hi {
+        match tok(i) {
+            b"C" => r.c = true,
+            b"transparent" => r.transparent = true,
+            b"simd" => r.simd = true,
+            b"packed" => {
+                let n = if i + 1 < hi && tok(i + 1) == b"(" { num(i).unwrap_or(1) } else { 1 };
+                r.pack = Some(r.pack.map_or(n, |p| p.min(n)));
+            }
+            b"align" => r.align = r.align.max(num(i)),
+            s => {
+                if let Some(it) = int_type_bytes(s) {
+                    r.int = Some(it);
+                }
+            }
+        }
+    }
+}
+
+/// Applies the tokens of one `repr(..)` list to `r`.
 fn apply_repr(toks: &[String], r: &mut Repr) {
-    let num = |i: usize| toks.get(i + 2).and_then(|s| int_lit(s));
+    let num = |i: usize| toks.get(i + 2).and_then(|s| int_lit_bytes(s.as_bytes()));
     for (i, t) in toks.iter().enumerate() {
         match t.as_str() {
             "C" => r.c = true,
@@ -78,7 +156,7 @@ fn apply_repr(toks: &[String], r: &mut Repr) {
             }
             "align" => r.align = r.align.max(num(i)),
             s => {
-                if let Some(it) = int_type_of(s) {
+                if let Some(it) = int_type_bytes(s.as_bytes()) {
                     r.int = Some(it);
                 }
             }
@@ -86,9 +164,48 @@ fn apply_repr(toks: &[String], r: &mut Repr) {
     }
 }
 
-/// The `repr` of an item: its `repr(..)` lists (`concorde_ty::dump::repr::repr_lists`, `cfg_attr` included) and
+/// The `repr` of an item: zero-allocation fast path over `ATTR` children for the common no-`repr` and plain
+/// `#[repr(..)]` cases, falling back to `concorde_ty::dump::repr::repr_lists` only for `#[cfg_attr]` /
 /// `#[rustc_scalable_vector]`.
 fn parse_repr(d: &Dump, n: u32) -> Repr {
+    let p = &d.c.parsed;
+    let size = p.ast.size.as_slice();
+    let head = p.ast.head.as_slice();
+    let payload = p.ast.payload.as_slice();
+    let mut repr_nodes = [0u32; 8];
+    let mut n_repr = 0usize;
+    let mut need_fallback = false;
+    for_each_child(size, n, |a| {
+        if need_fallback || ast::kind_of(head[a as usize]) != ast::ATTR {
+            return;
+        }
+        match d.c.sym_bytes(payload[a as usize]).as_ref() {
+            b"repr" => {
+                if n_repr < repr_nodes.len() {
+                    repr_nodes[n_repr] = a;
+                    n_repr += 1;
+                } else {
+                    need_fallback = true;
+                }
+            }
+            b"cfg_attr" | b"rustc_scalable_vector" => need_fallback = true,
+            _ => {}
+        }
+    });
+    if !need_fallback {
+        let mut r = Repr::default();
+        if n_repr > 0 {
+            let src = p.src();
+            let lex_lo = p.lex.lo.as_slice();
+            let lex_hi = p.lex.hi.as_slice();
+            let tok_lo = p.ast.tok_lo.as_slice();
+            let tok_hi = p.ast.tok_hi.as_slice();
+            for &a in &repr_nodes[..n_repr] {
+                apply_repr_toks(src, lex_lo, lex_hi, tok_lo[a as usize] as usize, tok_hi[a as usize] as usize, &mut r);
+            }
+        }
+        return r;
+    }
     let mut r = Repr::default();
     let lists = repr::repr_lists(d, n, |name, toks| {
         // SVE vectors and tuples of them (`core_arch::aarch64::sve`): see `scalable_type`.
@@ -103,62 +220,189 @@ fn parse_repr(d: &Dump, n: u32) -> Repr {
     r
 }
 
+/// Zero-allocation exact path match for top-level named std items (`alloc::boxed::Box`, `core::ptr::non_null::NonNull`,
+/// `core::cell::UnsafeCell`, `core::pin::unsafe_pinned::UnsafePinned`), avoiding `Dump::path`'s global `Mutex` and
+/// `String` allocations across 10k+ ADTs.
+fn path_eq(d: &Dump, mut id: u32, segs: &[&[u8]]) -> bool {
+    for &want in segs.iter().rev() {
+        let Some(def) = d.defs.get(id as usize) else { return false };
+        if matches!(def.kind, dk::IMPL | dk::FOREIGN_MOD) || def.name == NONE {
+            return false;
+        }
+        if d.c.sym_bytes(def.name).as_ref() != want {
+            return false;
+        }
+        id = def.parent;
+    }
+    id == NONE
+}
+
+fn special_adt_path(d: &Dump, def_id: u32) -> &'static str {
+    let Some(def) = d.defs.get(def_id as usize) else { return "" };
+    if def.name == NONE {
+        return "";
+    }
+    match d.c.sym_bytes(def.name).as_ref() {
+        b"Box" if path_eq(d, def_id, &[b"alloc", b"boxed", b"Box"]) => "alloc::boxed::Box",
+        b"NonNull" if path_eq(d, def_id, &[b"core", b"ptr", b"non_null", b"NonNull"]) => "core::ptr::non_null::NonNull",
+        b"UnsafeCell" if path_eq(d, def_id, &[b"core", b"cell", b"UnsafeCell"]) => "core::cell::UnsafeCell",
+        b"UnsafePinned" if path_eq(d, def_id, &[b"core", b"pin", b"unsafe_pinned", b"UnsafePinned"]) => {
+            "core::pin::unsafe_pinned::UnsafePinned"
+        }
+        _ => "",
+    }
+}
+
+fn build_one_adt(d: &Dump, field_ty: &FxMap<u32, u32>, def_id: u32, kind: AdtKind, n: u32) -> (AdtInfo, bool) {
+    let p = &d.c.parsed;
+    let size = p.ast.size.as_slice();
+    let head = p.ast.head.as_slice();
+    let dead = d.c.dead.as_slice();
+    let fields_of = |holder: u32| -> Vec<Field> {
+        let mut fs = NONE;
+        for_each_child(size, holder, |c| {
+            if fs == NONE && ast::kind_of(head[c as usize]) == ast::FIELDS {
+                fs = c;
+            }
+        });
+        if fs == NONE {
+            return vec![];
+        }
+        let mut fields = Vec::new();
+        for_each_child(size, fs, |f| {
+            if ast::kind_of(head[f as usize]) != ast::FIELD || dead[f as usize] != 0 {
+                return;
+            }
+            let ty = field_ty.get(&f).copied().unwrap_or(0);
+            // A pattern type: the type stage lowered its base; the valid range is in its tokens.
+            let mut pat = None;
+            for_each_child(size, f, |c| {
+                if pat.is_none() && pattern::base_node(d, c).is_some() {
+                    pat = Some(c);
+                }
+            });
+            let field = match pat.map(|p| pattern::valid_range(d, p, ty)) {
+                None => Field::Ty(ty),
+                Some(Ok(r)) => Field::Pat { base: ty, start: r.start, end: r.end },
+                Some(Err(_)) => Field::Ty(concorde_ty::consts::ty::ERROR),
+            };
+            fields.push(field);
+        });
+        fields
+    };
+    let mut repr = parse_repr(d, n);
+    let (variants, discrs) = if kind == AdtKind::Enum {
+        let mut vars = Vec::new();
+        let mut has_discr = false;
+        for_each_child(size, n, |c| {
+            if ast::kind_of(head[c as usize]) == ast::VARIANT && dead[c as usize] == 0 {
+                vars.push(c);
+                if !has_discr {
+                    for_each_child(size, c, |vc| {
+                        if ast::kind_of(head[vc as usize]) == ast::DISCR {
+                            has_discr = true;
+                        }
+                    });
+                }
+            }
+        });
+        let variants = vars.iter().map(|&v| fields_of(v)).collect();
+        let discrs = if !has_discr {
+            let bytes = repr.discr_type().integer().size();
+            Ok((0..vars.len()).map(|i| truncate(i as u128, bytes)).collect())
+        } else {
+            enum_discrs(d, n, &vars, &repr)
+        };
+        (variants, discrs)
+    } else {
+        (vec![fields_of(n)], Ok(vec![]))
+    };
+    let sp = special_adt_path(d, def_id);
+    if sp == "alloc::boxed::Box" {
+        repr.linear = true;
+    }
+    let is_non_null = sp == "core::ptr::non_null::NonNull";
+    let path = if sp.is_empty() { String::new() } else { sp.to_string() };
+    (AdtInfo { kind, repr, variants, discrs, path }, is_non_null)
+}
+
 impl AdtTable {
     pub fn build(d: &Dump, w: &World) -> AdtTable {
-        let n_adts = d
-            .defs
-            .iter()
-            .filter(|def| matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION) && def.node != NONE)
-            .count();
-        let mut adts = FxMap::with_capacity_and_hasher(n_adts, Default::default());
+        let mut adt_defs: Vec<(u32, AdtKind, u32)> = Vec::with_capacity(d.defs.len() / 12);
+        let mut field_ty: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(d.defs.len() / 6, Default::default());
         for def in &d.defs {
-            let kind = match def.kind {
-                dk::STRUCT => AdtKind::Struct,
-                dk::ENUM => AdtKind::Enum,
-                dk::UNION => AdtKind::Union,
-                _ => continue,
-            };
             if def.node == NONE {
                 continue;
             }
-            let n = def.node;
-            let fields_of = |holder: u32| -> Vec<Field> {
-                let Some(fs) = d.children(holder).into_iter().find(|&c| d.kind(c) == ast::FIELDS) else {
-                    return vec![];
-                };
-                d.children(fs)
-                    .into_iter()
-                    .filter(|&c| d.kind(c) == ast::FIELD && d.c.dead.as_slice()[c as usize] == 0)
-                    .map(|f| {
-                        let ty = d.def_of(f).map_or(0, |fd| w.ty_of[fd as usize]);
-                        // A pattern type: the type stage lowered its base; the valid range is in its tokens.
-                        let pat = d.children(f).into_iter().find_map(|c| pattern::base_node(d, c).map(|_| c));
-                        match pat.map(|p| pattern::valid_range(d, p, ty)) {
-                            None => Field::Ty(ty),
-                            Some(Ok(r)) => Field::Pat { base: ty, start: r.start, end: r.end },
-                            Some(Err(_)) => Field::Ty(concorde_ty::consts::ty::ERROR),
-                        }
-                    })
-                    .collect()
-            };
-            let mut repr = parse_repr(d, n);
-            let (variants, discrs) = if kind == AdtKind::Enum {
-                let vars: Vec<u32> = d
-                    .children(n)
-                    .into_iter()
-                    .filter(|&c| d.kind(c) == ast::VARIANT && d.c.dead.as_slice()[c as usize] == 0)
-                    .collect();
-                (vars.iter().map(|&v| fields_of(v)).collect(), enum_discrs(d, n, &vars, &repr))
-            } else {
-                (vec![fields_of(n)], Ok(vec![]))
-            };
-            let path = d.path(def.id);
-            if path == "alloc::boxed::Box" {
-                repr.linear = true;
+            match def.kind {
+                dk::STRUCT => adt_defs.push((def.id, AdtKind::Struct, def.node)),
+                dk::ENUM => adt_defs.push((def.id, AdtKind::Enum, def.node)),
+                dk::UNION => adt_defs.push((def.id, AdtKind::Union, def.node)),
+                dk::FIELD => {
+                    field_ty.insert(def.node, w.ty_of[def.id as usize]);
+                }
+                _ => {}
             }
-            adts.insert(def.id, AdtInfo { kind, repr, variants, discrs, path });
         }
-        AdtTable { adts }
+        let mut adts = FxMap::with_capacity_and_hasher(adt_defs.len(), Default::default());
+        let mut non_null_defs = Vec::new();
+        static ADT_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let threads = *ADT_THREADS.get_or_init(|| {
+            if let Ok(v) = std::env::var("CONCORDE_THREADS")
+                && let Ok(n) = v.parse::<usize>()
+            {
+                return n.clamp(1, 6);
+            }
+            std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6)
+        });
+        if adt_defs.len() < 1024 || threads <= 1 {
+            for &(id, kind, node) in &adt_defs {
+                let (info, is_nn) = build_one_adt(d, &field_ty, id, kind, node);
+                if is_nn {
+                    non_null_defs.push(id);
+                }
+                adts.insert(id, info);
+            }
+            return AdtTable { adts, non_null_defs };
+        }
+        #[derive(Clone, Copy)]
+        struct SyncInputs<'a>(&'a Dump<'a>, &'a FxMap<u32, u32>);
+        // SAFETY: `build_one_adt` strictly reads immutable `Dump` slices and `field_ty` (never writes `Dump`).
+        unsafe impl Send for SyncInputs<'_> {}
+        unsafe impl Sync for SyncInputs<'_> {}
+        let inp = SyncInputs(d, &field_ty);
+        let chunk = adt_defs.len().div_ceil(threads);
+        let chunks: Vec<&[(u32, AdtKind, u32)]> = adt_defs.chunks(chunk).collect();
+        let parts: Vec<(Vec<(u32, AdtInfo)>, Vec<u32>)> = std::thread::scope(|sc| {
+            let run = |inp: SyncInputs<'_>, ch: &[(u32, AdtKind, u32)]| {
+                let mut out = Vec::with_capacity(ch.len());
+                let mut nns = Vec::new();
+                for &(id, kind, node) in ch {
+                    let (info, is_nn) = build_one_adt(inp.0, inp.1, id, kind, node);
+                    if is_nn {
+                        nns.push(id);
+                    }
+                    out.push((id, info));
+                }
+                (out, nns)
+            };
+            let mut hs = Vec::with_capacity(chunks.len().saturating_sub(1));
+            for &ch in &chunks[1..] {
+                hs.push(sc.spawn(move || run(inp, ch)));
+            }
+            let first = run(inp, chunks[0]);
+            let mut out = Vec::with_capacity(chunks.len());
+            out.push(first);
+            for h in hs {
+                out.push(h.join().expect("AdtTable worker"));
+            }
+            out
+        });
+        for (part, nns) in parts {
+            adts.extend(part);
+            non_null_defs.extend(nns);
+        }
+        AdtTable { adts, non_null_defs }
     }
 }
 

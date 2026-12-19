@@ -166,11 +166,24 @@ fn parse_lazy_body_ro_matches_eager() {
     use concorde_expand::syntax_glue::Syn;
 
     let mut d = expanded(true);
+    d.ex.syms.prepare(&d.ex.src);
     let a = &d.ex.arena;
     let mut plain = vec![];
     let mut rules = vec![];
+    let mut derives = vec![];
+    let mut consts = vec![];
     for i in 0..a.len() {
-        if a.kind(i) != k::FN_BODY || a.size[i] != 1 || d.ex.is_dead(i) {
+        if a.size[i] != 1 || d.ex.is_dead(i) {
+            continue;
+        }
+        let kd = a.kind(i);
+        if kd == 91 {
+            if consts.len() < 64 {
+                consts.push(i as u32);
+            }
+            continue;
+        }
+        if kd != k::FN_BODY {
             continue;
         }
         let lo = a.tok_lo[i];
@@ -180,23 +193,32 @@ fn parse_lazy_body_ro_matches_eager() {
                     plain.push(i as u32);
                 }
             }
-            Some(idx) => {
-                if matches!(d.ex.deferred[idx].kind, DeferKind::Rules { .. }) && rules.len() < 64 {
-                    rules.push(i as u32);
+            Some(idx) => match d.ex.deferred[idx].kind {
+                DeferKind::Rules { .. } => {
+                    if rules.len() < 64 {
+                        rules.push(i as u32);
+                    }
                 }
-            }
+                DeferKind::Derive { .. } => {
+                    if derives.len() < 64 {
+                        derives.push(i as u32);
+                    }
+                }
+            },
         }
-        if plain.len() == 64 && rules.len() == 64 {
+        if plain.len() == 64 && rules.len() == 64 && derives.len() == 64 && consts.len() == 64 {
             break;
         }
     }
     assert_eq!(plain.len(), 64);
     assert_eq!(rules.len(), 64);
+    assert_eq!(derives.len(), 64);
+    assert_eq!(consts.len(), 64);
 
-    // Parse all 128 leaves lock-free via `parse_lazy_body_ro` BEFORE mutating `d.ex`.
+    // Parse all 256 leaves lock-free via `parse_lazy_body_ro` BEFORE mutating `d.ex`.
     let mut syn_ro = Syn::new(1).unwrap();
     let mut scr = ExpandScratch::default();
-    let sample: Vec<u32> = plain.iter().chain(&rules).copied().collect();
+    let sample: Vec<u32> = plain.iter().chain(&rules).chain(&derives).chain(&consts).copied().collect();
     let lazy_bodies: Vec<_> = sample
         .iter()
         .map(|&leaf| d.ex.parse_lazy_body_ro(&mut syn_ro, &mut scr, leaf).unwrap().expect("lazy body"))
@@ -206,8 +228,10 @@ fn parse_lazy_body_ro_matches_eager() {
     let n = d.ex.materialize_bodies(&mut d.syn, &sample).unwrap();
     assert_eq!(n, sample.len());
     for (idx, (&leaf, lb)) in sample.iter().zip(&lazy_bodies).enumerate() {
-        let is_rules = idx >= plain.len();
-        assert_eq!(lb.toks.is_some(), is_rules);
+        let is_rules = idx >= 64 && idx < 128;
+        let is_derive = idx >= 128 && idx < 192;
+        assert_eq!(lb.toks.is_some(), is_rules || is_derive);
+        assert_eq!(lb.src.is_some(), is_derive);
         let root = d.ex.body_root[&leaf] as usize;
         let sz = d.ex.arena.size[root] as usize;
         assert_eq!(lb.arena.len(), sz, "node count mismatch for leaf {leaf}");
@@ -226,6 +250,13 @@ fn parse_lazy_body_ro_matches_eager() {
             let (eg_pl, lb_pl) = (d.ex.arena.payload[eg], lb.arena.payload[j]);
             if Arena::payload_is_token_of(lb.arena.head[j], lb_pl) {
                 assert_eq!(lb_pl as usize - lb_t0, eg_pl as usize - eg_t0, "tok payload mismatch leaf {leaf} node {j}");
+            } else if is_derive && (0x1000_0000..0x2000_0000).contains(&lb_pl) {
+                // Synthetic local symbol ID (`0x1000_0000 | k`): verify its token text equals the eager symbol text.
+                let t = (lb.arena.tok_lo[j] as usize..lb.arena.tok_hi[j] as usize)
+                    .find(|&t| lb_toks.aux[t] == lb_pl)
+                    .expect("synth sym token");
+                let lb_text = &lb.src.as_ref().unwrap()[lb_toks.lo[t] as usize..lb_toks.hi[t] as usize];
+                assert_eq!(lb_text, d.ex.syms.text(&d.ex.src, eg_pl), "derive synth sym text mismatch leaf {leaf} node {j}");
             } else {
                 assert_eq!(lb_pl, eg_pl, "payload mismatch leaf {leaf} node {j}");
             }
@@ -235,9 +266,18 @@ fn parse_lazy_body_ro_matches_eager() {
             let (et, lt) = (eg_t0 + k, lb_t0 + k);
             assert_eq!(lb_toks.kind[lt], d.ex.toks.kind[et]);
             assert_eq!(lb_toks.flags[lt], d.ex.toks.flags[et]);
-            assert_eq!(lb_toks.aux[lt], d.ex.toks.aux[et]);
-            assert_eq!(lb_toks.lo[lt], d.ex.toks.lo[et]);
-            assert_eq!(lb_toks.hi[lt], d.ex.toks.hi[et]);
+            if is_derive {
+                let lb_text = &lb.src.as_ref().unwrap()[lb_toks.lo[lt] as usize..lb_toks.hi[lt] as usize];
+                let eg_text = d.ex.src.text(d.ex.toks.lo[et], d.ex.toks.hi[et]);
+                assert_eq!(lb_text, eg_text, "derive text mismatch leaf {leaf} tok {k}");
+                if !(0x1000_0000..0x2000_0000).contains(&lb_toks.aux[lt]) {
+                    assert_eq!(lb_toks.aux[lt], d.ex.toks.aux[et], "derive aux mismatch leaf {leaf} tok {k}");
+                }
+            } else {
+                assert_eq!(lb_toks.aux[lt], d.ex.toks.aux[et]);
+                assert_eq!(lb_toks.lo[lt], d.ex.toks.lo[et]);
+                assert_eq!(lb_toks.hi[lt], d.ex.toks.hi[et]);
+            }
             assert_eq!(lb_toks.ctx[lt], d.ex.toks.ctx[et]);
         }
     }

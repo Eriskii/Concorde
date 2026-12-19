@@ -231,7 +231,6 @@ impl Chk<'_> {
                 // `(&[T], &[U], &[T])`, `(argc, argv.cast())` against `(isize, *const *const c_char)`), as in rustc's
                 // `check_expr_tuple`; one that may coerce (a pointer, a fn item, a box) waits for that type in the
                 // first phase, others unify at once (`fire_coerce`). Literals unify at once.
-                let kids = b.kid_list(n);
                 let expected = self.in_expected_position(bi, n);
                 let coercible_elem = |c: u32| {
                     b.kind[c as usize] != k::E_LIT
@@ -240,33 +239,33 @@ impl Chk<'_> {
                             crate::ast::lit::BYTESTR | crate::ast::lit::STR | crate::ast::lit::CSTR
                         )
                 };
-                let tt = if kids.len() <= 8 {
-                    let mut es = [0u32; 8];
-                    for (idx, &c) in kids.iter().enumerate() {
-                        let ct = tk_(self, c);
-                        es[idx] = if expected && coercible_elem(c) {
-                            let e = self.fresh();
-                            self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
-                            e
-                        } else {
-                            ct
-                        };
+                let mut es_stack = [0u32; 8];
+                let mut es_heap: Vec<u32> = Vec::new();
+                let mut count = 0usize;
+                for c in b.children(n) {
+                    if b.kind[c as usize] == k::ATTR {
+                        continue;
                     }
-                    self.tuple(&es[..kids.len()])
-                } else {
-                    let mut es = Vec::with_capacity(kids.len());
-                    for &c in &kids {
-                        let ct = tk_(self, c);
-                        if expected && coercible_elem(c) {
-                            let e = self.fresh();
-                            self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
-                            es.push(e);
-                        } else {
-                            es.push(ct);
+                    let ct = tk_(self, c);
+                    let elem = if expected && coercible_elem(c) {
+                        let e = self.fresh();
+                        self.push(pk::COERCE, bi, self.g(bi, c), ct, e, cm::EXPECT);
+                        e
+                    } else {
+                        ct
+                    };
+                    if count < 8 {
+                        es_stack[count] = elem;
+                    } else {
+                        if count == 8 {
+                            es_heap.reserve(16);
+                            es_heap.extend_from_slice(&es_stack);
                         }
+                        es_heap.push(elem);
                     }
-                    self.tuple(&es)
-                };
+                    count += 1;
+                }
+                let tt = if count <= 8 { self.tuple(&es_stack[..count]) } else { self.tuple(&es_heap) };
                 self.unify(t, tt)
             }
             k::E_ARRAY => {
@@ -275,9 +274,16 @@ impl Chk<'_> {
                 // fixes the element type by unification. Without an expectation (`let a = ["ab", "c"];`) nothing will
                 // come: they meet as `if` arms do, in rustc's `CoerceMany` order (rule 460), so a method call on an
                 // element sees the type in the first phase (`a[0].len()` was `ExactSizeIterator::len` of `&_`).
-                // Plain scalar literals (`INT`/`FLOAT`/`BOOL`/`CHAR`/`BYTE`) never record adjustments and unify
-                // directly with `e` without spawning `pk::COERCE` items (matching `E_TUPLE`).
+                // Plain scalar literals (`INT`/`FLOAT`/`BOOL`/`CHAR`/`BYTE`) and tuples of them (e.g. unicode tables)
+                // never record adjustments and unify directly with `e` without spawning `pk::COERCE` items.
                 let c_mode = if self.surely_unexpected(bi, n) { cm::ARM } else { cm::EXPECT };
+                let is_plain_scalar_lit = |x: u32| {
+                    b.kind[x as usize] == k::E_LIT
+                        && !matches!(
+                            b.lit[x as usize],
+                            crate::ast::lit::BYTESTR | crate::ast::lit::STR | crate::ast::lit::CSTR
+                        )
+                };
                 let mut len = 0u64;
                 for c in b.children(n) {
                     let ck = b.kind[c as usize];
@@ -286,11 +292,8 @@ impl Chk<'_> {
                     }
                     len += 1;
                     let ct = tk_(self, c);
-                    if ck == k::E_LIT
-                        && !matches!(
-                            b.lit[c as usize],
-                            crate::ast::lit::BYTESTR | crate::ast::lit::STR | crate::ast::lit::CSTR
-                        )
+                    if is_plain_scalar_lit(c)
+                        || (ck == k::E_TUPLE && b.children(c).all(is_plain_scalar_lit))
                     {
                         self.unify(ct, e);
                     } else {
@@ -305,19 +308,20 @@ impl Chk<'_> {
                 // The element is a coercion site to the element type, which waits for an expected one like an array
                 // element's (rustc's `check_expr_repeat` coerces it to the expectation: `[r; 2]` against `[&dyn Foo;
                 // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
-                let kids = b.kid_list(n);
-                let ct = tk_(self, kids[0]);
+                let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
+                let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                let ct = tk_(self, k0);
                 let e = self.fresh();
-                self.push(pk::COERCE, bi, self.g(bi, kids[0]), ct, e, cm::EXPECT);
-                let mut len = self.len_const(bi, kids[1]);
+                self.push(pk::COERCE, bi, self.g(bi, k0), ct, e, cm::EXPECT);
+                let mut len = self.len_const(bi, k1);
                 // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
                 if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {
                     let owner = self.bi[bi].def;
-                    len = self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | kids[1] << 2]);
+                    len = self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | k1 << 2]);
                 }
                 let at = self.mk(tk::ARRAY, e, len);
                 self.unify(t, at);
-                let lt = tk_(self, kids[1]);
+                let lt = tk_(self, k1);
                 self.unify(lt, Self::usize_ty());
             }
             k::E_REF => {
@@ -364,9 +368,10 @@ impl Chk<'_> {
                     }
                     k::E_FOR => self.gen_for(bi, n),
                     k::E_ASSIGN => {
-                        let kids = b.kid_list(n);
-                        let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
-                        self.coerce_site(bi, self.g(bi, kids[1]), r, l);
+                        let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
+                        let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                        let (l, r) = (tk_(self, k0), tk_(self, k1));
+                        self.coerce_site(bi, self.g(bi, k1), r, l);
                         // rustc checks the place first: a value that may coerce waits for the place's type
                         // (`s.c = &[5, 6]` into a `*const [u32]` field), also through the first half of phase 1
                         // (`cm::ASSIGN`, rule 783), where what waited before it decides first.
@@ -376,11 +381,12 @@ impl Chk<'_> {
                 }
             }
             k::E_LET => {
-                let kids = b.kid_list(n);
+                let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
+                let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
                 self.unify(t, ty::BOOL);
-                let st = tk_(self, kids[1]);
-                self.unify(self.pexp[self.g(bi, kids[0]) as usize], st);
-                let gp = self.g(bi, kids[0]);
+                let st = tk_(self, k1);
+                self.unify(self.pexp[self.g(bi, k0) as usize], st);
+                let gp = self.g(bi, k0);
                 self.bm[gp as usize] = 0;
             }
             k::E_BREAK | k::E_CONTINUE | k::E_RETURN | k::E_BECOME => self.gen_jump(bi, n),
@@ -396,8 +402,9 @@ impl Chk<'_> {
             k::E_BINARY => {
                 let op = b.fl(n) & k::F_OP_MASK;
                 if op >= k::B_AND {
-                    let kids = b.kid_list(n);
-                    let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
+                    let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
+                    let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                    let (l, r) = (tk_(self, k0), tk_(self, k1));
                     self.unify(l, ty::BOOL);
                     self.unify(r, ty::BOOL);
                     self.unify(t, ty::BOOL);
@@ -433,11 +440,12 @@ impl Chk<'_> {
                     let tt = self.adt(d, &[]);
                     self.unify(t, tt);
                 } else {
-                    let kids = b.kid_list(n);
                     let e = self.fresh();
-                    for &c in &kids {
-                        let ct = tk_(self, c);
-                        self.unify(ct, e);
+                    for c in b.children(n) {
+                        if b.kind[c as usize] != k::ATTR {
+                            let ct = tk_(self, c);
+                            self.unify(ct, e);
+                        }
                     }
                     let tt = self.adt(d, &[e]);
                     self.unify(t, tt);

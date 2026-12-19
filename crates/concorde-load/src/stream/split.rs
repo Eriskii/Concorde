@@ -247,36 +247,62 @@ pub struct Toks<'a> {
     pub tm: &'a [u32],
 }
 
-/// Token starts of parse pieces after the first: an outer attribute (`#` `[`) right after a `}` at depth 0, as many
-/// pieces as `chunk_cuts` would make of the file's `bytes`, of about equal token counts. Empty if the file is too
-/// small or has no such place.
+/// Token starts of parse pieces after the first: an item boundary (`#[`, `pub`, `fn`, `struct`, `enum`, `impl`,
+/// `trait`, `const`, `static`, `type`, `mod`, `use`, `extern`, `unsafe`, `async`, `macro_rules`) right after a `}` or
+/// `;` at depth 0, as many pieces as `chunk_cuts` would make of the file's `bytes`, of about equal token counts. Empty
+/// if the file is too small or has no such place.
 pub fn piece_cuts(t: &Toks, bytes: usize, threads: usize, split: usize) -> Vec<usize> {
+    use concorde_lex::sym;
     let n = t.kind.len();
     if split == 0 || bytes < split || threads < 2 || n < 2 {
         return vec![];
     }
     let k = bytes.div_ceil(piece_bytes(split)).min(threads).max(2);
-    let (punct, close_brace, open_bracket) =
-        (TokenKind::Punct as u8, TokenKind::CloseBrace as u8, TokenKind::OpenBracket as u8);
+    let (punct, ident, close_brace, open_bracket) = (
+        TokenKind::Punct as u8,
+        TokenKind::Ident as u8,
+        TokenKind::CloseBrace as u8,
+        TokenKind::OpenBracket as u8,
+    );
     let mut cuts = vec![];
     let mut next = n / k;
-    let mut prev_close = false;
+    let mut prev_end = false;
     let mut i = 0;
     while i < n && cuts.len() + 1 < k {
         let kd = t.kind[i];
-        if i >= next
-            && prev_close
-            && kd == punct
-            && t.aux[i] == b'#' as u32
-            && i + 1 < n
-            && t.kind[i + 1] == open_bracket
-        {
-            cuts.push(i);
-            next = i + n / k;
+        if i >= next && prev_end {
+            let is_start = if kd == punct {
+                t.aux[i] == b'#' as u32 && i + 1 < n && t.kind[i + 1] == open_bracket
+            } else if kd == ident {
+                matches!(
+                    t.aux[i],
+                    sym::KW_PUB
+                        | sym::KW_FN
+                        | sym::KW_STRUCT
+                        | sym::KW_ENUM
+                        | sym::KW_IMPL
+                        | sym::KW_TRAIT
+                        | sym::KW_CONST
+                        | sym::KW_STATIC
+                        | sym::KW_TYPE
+                        | sym::KW_MOD
+                        | sym::KW_USE
+                        | sym::KW_EXTERN
+                        | sym::KW_UNSAFE
+                        | sym::KW_ASYNC
+                        | sym::MACRO_RULES
+                )
+            } else {
+                false
+            };
+            if is_start {
+                cuts.push(i);
+                next = i + n / k;
+            }
         }
-        // A delimited group is skipped (its contents are not at depth 0); `}` is the last token of a brace group.
+        // A delimited group is skipped (its contents are not at depth 0); `}` or `;` terminates a depth-0 item.
         let close = if t.tm[i] != NONE && t.tm[i] > i as u32 { t.tm[i] as usize } else { i };
-        prev_close = t.kind[close] == close_brace;
+        prev_end = t.kind[close] == close_brace || (t.kind[close] == punct && t.aux[close] == b';' as u32);
         i = close + 1;
     }
     cuts

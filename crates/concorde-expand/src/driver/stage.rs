@@ -494,7 +494,9 @@ impl Expander {
             static DERIVE_LEXER: std::sync::OnceLock<CpuLexer> = std::sync::OnceLock::new();
             let lexer = DERIVE_LEXER.get_or_init(|| {
                 let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(2).clamp(1, LEX_THREADS);
-                CpuLexer::new(n)
+                let l = CpuLexer::new(n);
+                l.pool().set_qos_others(concorde_cpu::after_boot());
+                l
             });
             lexer.lex_blocking_with(&bytes, &fs, limits)?
         };

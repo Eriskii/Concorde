@@ -5,22 +5,19 @@
 // start, explicit arg count, extra, spare)`; kids are W nodes whose results the node needs, stored in `wkids` as
 // the signed distance `kid - w`, so a copy of a contiguous W range (an instance) keeps its internal links.
 
-// Fused NONE-fill of all six per-node tables (1 coalesced dispatch instead of 6).
+// Fused NONE-fill of the four per-node tables that need NONE sentinel values (1 coalesced dispatch instead of 4;
+// `pout` and `gident` start zero-filled and are only read on live `plist`/`olist` entries written in `generics`).
 kernel void ty_fill_nodes(
     device uint* wpos     [[buffer(0)]],
     device uint* ppos     [[buffer(1)]],
-    device uint* pout     [[buffer(2)]],
-    device uint* gident   [[buffer(3)]],
-    device uint* dof      [[buffer(4)]],
-    device uint* lang_tok [[buffer(5)]],
-    constant uint& n      [[buffer(6)]],
+    device uint* dof      [[buffer(2)]],
+    device uint* lang_tok [[buffer(3)]],
+    constant uint& n      [[buffer(4)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
     wpos[i] = NONE;
     ppos[i] = NONE;
-    pout[i] = NONE;
-    gident[i] = NONE;
     dof[i] = NONE;
     lang_tok[i] = NONE;
 }
@@ -79,12 +76,9 @@ kernel void ty_classify(
     device const uint* parent [[buffer(1)]],
     device const uint* size   [[buffer(2)]],
     device const uint* dead   [[buffer(3)]],
-    device uint* wflag        [[buffer(4)]],
-    device uint* pflag        [[buffer(5)]],
-    device uint* oflag        [[buffer(6)]],
-    constant PrepParams& p    [[buffer(7)]],
-    constant uint& base       [[buffer(8)]],
-    device uint* sflag        [[buffer(9)]],
+    device uchar* mask        [[buffer(4)]],
+    constant PrepParams& p    [[buffer(5)]],
+    constant uint& base       [[buffer(6)]],
     device atomic_uint* fu_buf [[buffer(30)]],
     uint tid [[thread_position_in_grid]]
 ) {
@@ -98,9 +92,6 @@ kernel void ty_classify(
                  (k == K_PATH_SEG && (flags_of(head[i]) & A_F_PAREN_ARGS) != 0u);
     bool alive = maybe && node_alive(dead, parent, i, p.has_dead, fu);
     uint wop = alive ? w_op(head, parent, size, i, fu) : 0u;
-    wflag[i] = wop != 0u ? 1u : 0u;
-    pflag[i] = (alive && (k == K_TYPE_PARAM || k == K_CONST_PARAM)) ? 1u : 0u;
-    oflag[i] = (alive && is_owner_kind(k)) ? 1u : 0u;
     bool psrc = false;
     if (alive) {
         if (k == K_TRAIT_BOUND) {
@@ -112,7 +103,160 @@ kernel void ty_classify(
             psrc = (wop == OP_ASSOC_SELF);
         }
     }
-    sflag[i] = psrc ? 1u : 0u;
+    uchar m = (wop != 0u ? 1u : 0u)
+            | ((alive && (k == K_TYPE_PARAM || k == K_CONST_PARAM)) ? 2u : 0u)
+            | ((alive && is_owner_kind(k)) ? 4u : 0u)
+            | (psrc ? 8u : 0u);
+    mask[i] = m;
+}
+
+// Counts (w, p, o, s) bits per 1024-node block from the packed 1-byte/node `mask` buffer.
+kernel void ty_pack4_blocks(
+    device const uchar* mask  [[buffer(0)]],
+    device uint4* block_tot   [[buffer(1)]],
+    constant uint& n          [[buffer(2)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint sg_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup uint4 sg_tot[32];
+    uint base = tg_id * 1024u + lid * 4u;
+    uchar m0 = (base + 0u < n) ? mask[base + 0u] : 0u;
+    uchar m1 = (base + 1u < n) ? mask[base + 1u] : 0u;
+    uchar m2 = (base + 2u < n) ? mask[base + 2u] : 0u;
+    uchar m3 = (base + 3u < n) ? mask[base + 3u] : 0u;
+    uint4 t = uint4(
+        (m0 & 1u) + (m1 & 1u) + (m2 & 1u) + (m3 & 1u),
+        ((m0 >> 1) & 1u) + ((m1 >> 1) & 1u) + ((m2 >> 1) & 1u) + ((m3 >> 1) & 1u),
+        ((m0 >> 2) & 1u) + ((m1 >> 2) & 1u) + ((m2 >> 2) & 1u) + ((m3 >> 2) & 1u),
+        ((m0 >> 3) & 1u) + ((m1 >> 3) & 1u) + ((m2 >> 3) & 1u) + ((m3 >> 3) & 1u)
+    );
+    uint4 st = uint4(simd_sum(t.x), simd_sum(t.y), simd_sum(t.z), simd_sum(t.w));
+    if (lane == 0u) sg_tot[sg_id] = st;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
+        uint4 bt = uint4(simd_sum(x.x), simd_sum(x.y), simd_sum(x.z), simd_sum(x.w));
+        if (lane == 0u) block_tot[tg_id] = bt;
+    }
+}
+
+// Exclusive uint4 prefix sum over 1024 elements per TG (256 threads x 4).
+kernel void ty_pack4_scan(
+    device const uint4* in_data  [[buffer(0)]],
+    device uint4* out_data       [[buffer(1)]],
+    device uint4* block_sums     [[buffer(2)]],
+    constant uint& n             [[buffer(3)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint sg_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup uint4 sg_tot[32];
+    uint base = tg_id * 1024u + lid * 4u;
+    uint4 v0 = (base + 0u < n) ? in_data[base + 0u] : uint4(0u);
+    uint4 v1 = (base + 1u < n) ? in_data[base + 1u] : uint4(0u);
+    uint4 v2 = (base + 2u < n) ? in_data[base + 2u] : uint4(0u);
+    uint4 v3 = (base + 3u < n) ? in_data[base + 3u] : uint4(0u);
+    uint4 s = v0 + v1 + v2 + v3;
+    uint4 se = uint4(
+        simd_prefix_exclusive_sum(s.x), simd_prefix_exclusive_sum(s.y),
+        simd_prefix_exclusive_sum(s.z), simd_prefix_exclusive_sum(s.w)
+    );
+    uint4 st = uint4(simd_sum(s.x), simd_sum(s.y), simd_sum(s.z), simd_sum(s.w));
+    if (lane == 0u) sg_tot[sg_id] = st;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
+        uint4 sge = uint4(
+            simd_prefix_exclusive_sum(x.x), simd_prefix_exclusive_sum(x.y),
+            simd_prefix_exclusive_sum(x.z), simd_prefix_exclusive_sum(x.w)
+        );
+        uint4 bt = uint4(simd_sum(x.x), simd_sum(x.y), simd_sum(x.z), simd_sum(x.w));
+        if (lane < sg_count) sg_tot[lane] = sge;
+        if (lane == 0u) block_sums[tg_id] = bt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 off = sg_tot[sg_id] + se;
+    if (base + 0u < n) out_data[base + 0u] = off;
+    if (base + 1u < n) out_data[base + 1u] = off + v0;
+    if (base + 2u < n) out_data[base + 2u] = off + v0 + v1;
+    if (base + 3u < n) out_data[base + 3u] = off + v0 + v1 + v2;
+}
+
+kernel void ty_pack4_add(
+    device uint4* data              [[buffer(0)]],
+    device const uint4* block_offs  [[buffer(1)]],
+    constant uint& n                [[buffer(2)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]]
+) {
+    uint4 add = block_offs[tg_id];
+    uint base = tg_id * 1024u + lid * 4u;
+    if (base + 0u < n) data[base + 0u] += add;
+    if (base + 1u < n) data[base + 1u] += add;
+    if (base + 2u < n) data[base + 2u] += add;
+    if (base + 3u < n) data[base + 3u] += add;
+}
+
+// Re-reads 1-byte `mask`, computes intra-block uint4 prefix sums in registers/TG memory (zero offsets buffer!),
+// and scatters ascending node indices into `wlist`, `plist`, `olist`, `slist` in one pass.
+kernel void ty_pack4_scatter(
+    device const uchar* mask        [[buffer(0)]],
+    device const uint4* block_offs  [[buffer(1)]],
+    device uint* wlist              [[buffer(2)]],
+    device uint* plist              [[buffer(3)]],
+    device uint* olist              [[buffer(4)]],
+    device uint* slist              [[buffer(5)]],
+    constant uint& n                [[buffer(6)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint sg_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup uint4 sg_tot[32];
+    uint base = tg_id * 1024u + lid * 4u;
+    uchar m0 = (base + 0u < n) ? mask[base + 0u] : 0u;
+    uchar m1 = (base + 1u < n) ? mask[base + 1u] : 0u;
+    uchar m2 = (base + 2u < n) ? mask[base + 2u] : 0u;
+    uchar m3 = (base + 3u < n) ? mask[base + 3u] : 0u;
+    uint4 t = uint4(
+        (m0 & 1u) + (m1 & 1u) + (m2 & 1u) + (m3 & 1u),
+        ((m0 >> 1) & 1u) + ((m1 >> 1) & 1u) + ((m2 >> 1) & 1u) + ((m3 >> 1) & 1u),
+        ((m0 >> 2) & 1u) + ((m1 >> 2) & 1u) + ((m2 >> 2) & 1u) + ((m3 >> 2) & 1u),
+        ((m0 >> 3) & 1u) + ((m1 >> 3) & 1u) + ((m2 >> 3) & 1u) + ((m3 >> 3) & 1u)
+    );
+    uint4 se = uint4(
+        simd_prefix_exclusive_sum(t.x), simd_prefix_exclusive_sum(t.y),
+        simd_prefix_exclusive_sum(t.z), simd_prefix_exclusive_sum(t.w)
+    );
+    uint4 st = uint4(simd_sum(t.x), simd_sum(t.y), simd_sum(t.z), simd_sum(t.w));
+    if (lane == 0u) sg_tot[sg_id] = st;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
+        uint4 sge = uint4(
+            simd_prefix_exclusive_sum(x.x), simd_prefix_exclusive_sum(x.y),
+            simd_prefix_exclusive_sum(x.z), simd_prefix_exclusive_sum(x.w)
+        );
+        if (lane < sg_count) sg_tot[lane] = sge;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 off = block_offs[tg_id] + sg_tot[sg_id] + se;
+    uchar ms[4] = {m0, m1, m2, m3};
+    for (uint k = 0u; k < 4u; k++) {  // fuel: bounded
+        uint idx = base + k;
+        uchar m = ms[k];
+        if (m == 0u) continue;
+        if (m & 1u) wlist[off.x++] = idx;
+        if (m & 2u) plist[off.y++] = idx;
+        if (m & 4u) olist[off.z++] = idx;
+        if (m & 8u) slist[off.w++] = idx;
+    }
 }
 
 // wpos[node] = w for W nodes, NONE otherwise (wpos is pre-filled with NONE); wrec[w] = (node, 0, 0, op).
@@ -147,65 +291,85 @@ kernel void ty_pathmap(
 }
 
 // ---- generics ----------------------------------------------------------------------------------------------------
-// ginfo[node] = (own count, parent owner, total count, flags: 1 = trait) for owner kinds, else zeros;
-// pidx[node] = index of a type/const parameter (parent owner's parameters first, then `Self`, then own).
+// ginfo[node] = (own count, parent owner, total count, flags: 1 = trait) for live owner nodes (`olist`); non-owners
+// remain zero-initialized (no reader inspects `.y` on non-owners).
+// pidx[node] = index of a live type/const parameter (`plist`), or NONE when not under an owner's generics.
 
-kernel void ty_gen_info(
-    device const uint* head   [[buffer(0)]],
-    device const uint* parent [[buffer(1)]],
-    device const uint* size   [[buffer(2)]],
-    device uint4* ginfo       [[buffer(3)]],
-    device uint* pidx         [[buffer(4)]],
-    constant PrepParams& p    [[buffer(5)]],
+kernel void ty_gen_owners(
+    device const uint* olist  [[buffer(0)]],
+    device const uint* head   [[buffer(1)]],
+    device const uint* parent [[buffer(2)]],
+    device const uint* size   [[buffer(3)]],
+    device uint4* ginfo       [[buffer(4)]],
+    constant uint& n          [[buffer(5)]],
     device atomic_uint* fu_buf [[buffer(30)]],
-    uint i [[thread_position_in_grid]]
+    uint o [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes) return;
-    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_gen_info, TY_CAP_ty_gen_info);
+    if (o >= n) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_gen_owners, TY_CAP_ty_gen_owners);
     thread TyFuel* fu = &tf;
+    uint i = olist[o];
     uint k = kind_of(head[i]);
+    uint own = own_count(head, size, i, fu);
+    uint po = parent_owner(head, parent, i);
+    uint total = own + (po != NONE ? own_count(head, size, po, fu) : 0u);
+    ginfo[i] = uint4(own, po, total, k == K_TRAIT ? 1u : 0u);
+}
+
+kernel void ty_gen_params(
+    device const uint* plist  [[buffer(0)]],
+    device const uint* head   [[buffer(1)]],
+    device const uint* parent [[buffer(2)]],
+    device const uint* size   [[buffer(3)]],
+    device const uint4* ginfo [[buffer(4)]],
+    device uint* pidx         [[buffer(5)]],
+    constant uint& n          [[buffer(6)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
+    uint q [[thread_position_in_grid]]
+) {
+    if (q >= n) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_gen_params, TY_CAP_ty_gen_params);
+    thread TyFuel* fu = &tf;
+    uint i = plist[q];
     pidx[i] = NONE;
-    if (is_owner_kind(k)) {
-        uint own = own_count(head, size, i, fu);
-        uint po = parent_owner(head, parent, i);
-        uint total = own + (po != NONE ? own_count(head, size, po, fu) : 0u);
-        ginfo[i] = uint4(own, po, total, k == K_TRAIT ? 1u : 0u);
-    } else {
-        ginfo[i] = uint4(0u, NONE, 0u, 0u);
-    }
-    if (k == K_TYPE_PARAM || k == K_CONST_PARAM) {
-        uint g = parent[i];
-        uint owner = (g == NONE) ? NONE : parent[g];
-        if (owner != NONE && kind_of(head[g]) == K_GENERICS && is_owner_kind(kind_of(head[owner]))) {
-            uint rank = 0u, f = 0u;
-            uint c = g + 1u;
-            while (c < i) {
-                FUEL_STEP(fu, f, GEN_RANK);
-                uint ck = kind_of(head[c]);
-                if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) rank++;
-                c += size[c];
-            }
-            uint po = parent_owner(head, parent, owner);
-            uint base = (po != NONE) ? own_count(head, size, po, fu) : 0u;
-            pidx[i] = base + (kind_of(head[owner]) == K_TRAIT ? 1u : 0u) + rank;
+    uint g = parent[i];
+    uint owner = (g == NONE) ? NONE : parent[g];
+    if (owner != NONE && kind_of(head[g]) == K_GENERICS && is_owner_kind(kind_of(head[owner]))) {
+        uint rank = 0u, f = 0u;
+        uint c = g + 1u;
+        while (c < i) {
+            FUEL_STEP(fu, f, GEN_RANK);
+            uint ck = kind_of(head[c]);
+            if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) rank++;
+            c += size[c];
         }
+        uint po = parent_owner(head, parent, owner);
+        uint base = (po != NONE) ? ginfo[po].x : 0u;
+        pidx[i] = base + (kind_of(head[owner]) == K_TRAIT ? 1u : 0u) + rank;
     }
 }
 
-// Clamps the counts to the limits (so later kernels never write past a buffer) and records the overflow in status[0].
-// lim = (nw, np, no, kids)
+// Unpacks `(w, p, o, s)` totals from `ty_pack4_scan`, clamps to `(nw, np, no, ns)` and records overflow bits in status[0].
 kernel void ty_clamp(
-    device uint* cw [[buffer(0)]],
-    device uint* cp [[buffer(1)]],
-    device uint* co [[buffer(2)]],
-    device uint* status [[buffer(3)]],
-    constant uint4& lim [[buffer(4)]],
+    device const uint4* totals [[buffer(0)]],
+    device uint* cw [[buffer(1)]],
+    device uint* cp [[buffer(2)]],
+    device uint* co [[buffer(3)]],
+    device uint* cs [[buffer(4)]],
+    device uint* status [[buffer(5)]],
+    constant uint4& lim [[buffer(6)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i != 0u) return;
-    if (cw[0] > lim.x) { cw[0] = lim.x; status[0] |= 4u; }
-    if (cp[0] > lim.y) { cp[0] = lim.y; status[0] |= 8u; }
-    if (co[0] > lim.z) { co[0] = lim.z; status[0] |= 16u; }
+    uint4 t = totals[0];
+    if (t.x > lim.x) { t.x = lim.x; status[0] |= 4u; }
+    if (t.y > lim.y) { t.y = lim.y; status[0] |= 8u; }
+    if (t.z > lim.z) { t.z = lim.z; status[0] |= 16u; }
+    if (t.w > lim.w) { t.w = lim.w; status[0] |= 64u; }
+    cw[0] = t.x;
+    cp[0] = t.y;
+    co[0] = t.z;
+    cs[0] = t.w;
 }
 
 kernel void ty_clamp_kids(

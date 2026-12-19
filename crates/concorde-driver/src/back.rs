@@ -139,7 +139,9 @@ pub(crate) fn back(
         .collect();
     let own: Vec<u32> = std::iter::once(user).chain(own_libs).collect();
     let own_only_check = check_only && !cfg.keep_going && !check_all_env();
-    let on_demand = use_on_demand(cfg, keep, from_host.is_some());
+    // A decoupled shared world's host (`Handoff::on_demand`) checks on demand too.
+    let host_on_demand = host.is_some_and(|h| h.on_demand);
+    let on_demand = host_on_demand || use_on_demand(cfg, keep, from_host.is_some());
     let eager_own = own_only_check || on_demand;
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let env_phase = EnvPhase::start(cfg.threads);
@@ -535,7 +537,7 @@ pub(crate) fn back(
     let prov = Provider { ex: &world.ex, refs: world_refs!(world, &world.ctx, prov_bodies), dump: &dump, src: &src };
     let shards = if cfg.build_script { LOWER_SHARDS.min(cfg.threads.max(1)) } else { LOWER_SHARDS };
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
-    let typed_out = keep.then(|| {
+    let typed_out = (keep && !host_on_demand).then(|| {
         let tcx = (shards <= 1 || host.is_some_and(|h| !h.lowering)).then_some(&p.tcx);
         HostTyped::of(tcx, &p.sworld, &sess, verdicts, dump.defs.len() as u32)
     });
@@ -773,8 +775,32 @@ fn pass2_skip_crates(
 
 #[cfg(test)]
 mod tests {
-    use super::{pass2_skip_crates, use_main_only_lower};
+    use super::{eager_own_only, pass2_skip_crates, use_main_only_lower, use_on_demand};
     use crate::pipeline::{Cfg, OutputKind};
+
+    #[test]
+    fn on_demand_and_decoupled_shared_world_gating() {
+        let bin = Cfg::default();
+        // Normal standalone `Bin`: on demand; a shared-world program taking host bodies, or a host build: not.
+        assert!(use_on_demand(&bin, false, false));
+        assert!(!use_on_demand(&bin, false, true));
+        assert!(!use_on_demand(&bin, true, false));
+        assert!(eager_own_only(&bin, false, false));
+        // `concorde check`: own-only eager check without on-demand lowering.
+        let check = Cfg { check_only: true, ..Default::default() };
+        assert!(!use_on_demand(&check, false, false));
+        assert!(eager_own_only(&check, false, false));
+        // Scoreboard, libraries and standalone proc-macro hosts keep the full eager check (and a coupled shared world).
+        for cfg in [
+            Cfg { keep_going: true, ..Default::default() },
+            Cfg { output_kind: OutputKind::Cdylib, ..Default::default() },
+            Cfg { output_kind: OutputKind::Staticlib, ..Default::default() },
+            Cfg { pm_host: true, ..Default::default() },
+        ] {
+            assert!(!use_on_demand(&cfg, false, false));
+            assert!(!eager_own_only(&cfg, false, false));
+        }
+    }
 
     #[test]
     fn main_only_lower_enabled_for_normal_bins_and_tests_only() {

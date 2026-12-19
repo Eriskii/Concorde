@@ -567,6 +567,55 @@ impl<'a> Import<'a> {
         m
     }
 
+    /// Imports `d` into `self.dst` using caller-owned scratch buffers `m_tys`/`m_lists` and rewrites `tb` in place
+    /// (zero per-call `Vec` allocations when `d.closures.is_empty()`).
+    pub(crate) fn chunk_into_body(&mut self, d: &Delta, tb: &mut TypedBody, m_tys: &mut Vec<u32>, m_lists: &mut Vec<u32>) {
+        if d.tys.is_empty() && d.lists.is_empty() && d.closures.is_empty() {
+            return;
+        }
+        let own = d.base.unwrap_or(self.base);
+        let base = std::mem::replace(&mut self.base, own);
+        m_tys.clear();
+        m_tys.resize(d.tys.len(), UNSET);
+        m_lists.clear();
+        m_lists.resize(d.lists.len(), UNSET);
+        let mut closures = if d.closures.is_empty() {
+            FxMap::default()
+        } else {
+            FxMap::with_capacity_and_hasher(d.closures.len(), Default::default())
+        };
+        for &c in &d.closures {
+            closures.insert(c, self.next_closure);
+            self.next_closure += 1;
+        }
+        let mut m = Map {
+            base: self.base,
+            tys: std::mem::take(m_tys),
+            lists: std::mem::take(m_lists),
+            closures,
+            body_needs_fix: Vec::new(),
+        };
+        let (mut t0, mut l0) = (0usize, 0usize);
+        let ends = d.body_ends.iter().copied().chain([(d.tys.len() as u32, d.lists.len() as u32)]);
+        for (te, le) in ends {
+            for i in t0..te as usize {
+                if m.tys[i] == UNSET {
+                    self.ty_at(d, &mut m, i);
+                }
+            }
+            for i in l0..le as usize {
+                if m.lists[i] == UNSET {
+                    self.list_at(d, &mut m, i);
+                }
+            }
+            (t0, l0) = (t0.max(te as usize), l0.max(le as usize));
+        }
+        self.base = base;
+        m.body(tb);
+        *m_tys = m.tys;
+        *m_lists = m.lists;
+    }
+
     fn chunk_at(&mut self, d: &Delta, taken_needs: Option<Vec<bool>>) -> Map {
         if d.tys.is_empty() && d.lists.is_empty() && d.closures.is_empty() {
             return Map {

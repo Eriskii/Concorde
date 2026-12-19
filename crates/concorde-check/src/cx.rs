@@ -528,6 +528,9 @@ pub struct Chk<'w> {
     pub(crate) infer_ty1: Vec<u32>,
     /// True when every body in this chunk belongs to the same crate, allowing `ParamEnv`-keyed cross-body cache reuse.
     pub(crate) single_krate: bool,
+    /// When true (on-demand std/registry bodies only — never eager/`own` user code), skips purely concrete non-closure
+    /// `pk::OBLIG` checks which cannot bind any inference variable or change any node type, callee, or adjustment.
+    pub(crate) skip_concrete_obligs: bool,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
     /// Reusable per-worker scratch buffers for setup & typed export.

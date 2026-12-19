@@ -10,7 +10,7 @@ kernel void ty_attrs(
     device const uint* tok_lo [[buffer(3)]],
     device const uint* tok_hi [[buffer(4)]],
     device const uchar* tkind [[buffer(5)]],
-    device const uint* wk     [[buffer(6)]],
+    constant uint* wk         [[buffer(6)]],
     device atomic_uint* abits [[buffer(7)]],
     device uint* lang_tok     [[buffer(8)]],
     constant uint& n          [[buffer(9)]],

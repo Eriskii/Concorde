@@ -155,25 +155,63 @@ TY_INLINE bool inst_template(
     device uint4* stp [[buffer(10)]], device const uint* parent [[buffer(25)]], \
     device atomic_uint* fu_buf [[buffer(30)]]
 
+// Plans an instance round over the active slice `[st.z .. cw[0])` (`args` matches `ty_plan`'s 128-u32 layout).
+kernel void ty_inst_plan(
+    device const uint* cw    [[buffer(0)]],
+    device const uint4* stp  [[buffer(1)]],
+    device uint* inst_cnt    [[buffer(2)]],
+    device uint* args        [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i != 0u) return;
+    uint base = stp[0].z;
+    uint cur = cw[0];
+    uint c = cur > base ? cur - base : 0u;
+    inst_cnt[0] = c;
+    uint tg256 = (c + 255u) / 256u;
+    uint tg1024 = (c + 1023u) / 1024u;
+    bool multi = c > 1024u;
+    args[0] = tg256;
+    args[1] = 1u;
+    args[2] = 1u;
+    args[3] = c;
+    args[4] = tg1024;
+    args[5] = 1u;
+    args[6] = 1u;
+    args[7] = 0u;
+    args[8] = multi ? 1u : 0u;
+    args[9] = 1u;
+    args[10] = 1u;
+    args[11] = 0u;
+    args[12] = multi ? tg1024 : 0u;
+    args[13] = 1u;
+    args[14] = 1u;
+    args[15] = 0u;
+    args[64] = tg1024;
+}
+
 // (x = static W count, y = static kid entries, z = first W node to examine, w unused)
 kernel void ty_inst_size(
     INST_BINDINGS,
     device uint* isz [[buffer(11)]],
     device uint* ik  [[buffer(12)]],
     device const uint* cw [[buffer(13)]],
+    constant uint& cnt [[buffer(14)]],
     device const uint4* wleaf [[buffer(17)]],
-    uint w [[thread_position_in_grid]]
+    uint idx [[thread_position_in_grid]]
 ) {
-    if (w >= cw[0]) return;
+    if (idx >= cnt) return;
+    uint4 st = stp[0];
+    uint w = st.z + idx;
+    if (w >= cw[0]) { isz[idx] = 0u; ik[idx] = 0u; return; }
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_size, TY_CAP_ty_inst_size);
     thread TyFuel* fu = &tf;
-    uint4 st = stp[0];
     InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, wleaf, fu};
     uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
     bool ext = false;
-    bool use = (w >= st.z) && inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext);
-    isz[w] = use ? sz : 0u;
-    ik[w] = use ? kk : 0u;
+    bool use = inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext);
+    isz[idx] = use ? sz : 0u;
+    ik[idx] = use ? kk : 0u;
 }
 
 kernel void ty_inst_copy(
@@ -192,18 +230,21 @@ kernel void ty_inst_copy(
     constant uint4& caps      [[buffer(22)]],   // (W capacity, kid capacity, unused, unused)
     device atomic_uint* status [[buffer(23)]],
     device uint* wkaux        [[buffer(24)]],
-    uint w [[thread_position_in_grid]]
+    constant uint& cnt        [[buffer(26)]],
+    uint idx [[thread_position_in_grid]]
 ) {
-    if (w >= cw[0] || isz[w] == 0u) return;
+    if (idx >= cnt || isz[idx] == 0u) return;
+    uint4 st = stp[0];
+    uint w = st.z + idx;
+    if (w >= cw[0]) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_copy, TY_CAP_ty_inst_copy);
     thread TyFuel* fu = &tf;
-    uint4 st = stp[0];
     InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, wleaf, fu};
     uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
     bool ext = false;
     if (!inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext)) return;
-    uint base = cw[0] + ioff_s[w];
-    uint kb = ck[0] + ioff_k[w];
+    uint base = cw[0] + ioff_s[idx];
+    uint kb = ck[0] + ioff_k[idx];
     if (base + sz > caps.x || kb + kk > caps.y) {
         atomic_fetch_or_explicit(status, 512u, memory_order_relaxed);
         return;

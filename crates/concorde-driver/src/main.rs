@@ -67,8 +67,11 @@ fn is_cargo_build_script(args: &[String]) -> bool {
 
 /// Worker thread cap for unpinned Cargo `build_script_build` processes: scales smoothly from 4 (8-core M1) to 8
 /// (16+ core M5 Pro) so 2-4 concurrent build scripts (`serde_json`, `rkyv`, `tokio`) saturate the chip while larger
-/// dependency waves (Bevy) stay well below thread-thrash limits.
+/// dependency waves (Bevy) stay well below thread-thrash limits. `CONCORDE_BUILD_SCRIPT_THREADS` overrides.
 fn build_script_threads(cpu_threads: usize) -> usize {
+    if let Some(n) = std::env::var("CONCORDE_BUILD_SCRIPT_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        return n.clamp(1, cpu_threads.max(1));
+    }
     (cpu_threads / 2).clamp(4, 8).min(cpu_threads.max(1))
 }
 

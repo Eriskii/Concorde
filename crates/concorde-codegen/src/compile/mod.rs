@@ -261,6 +261,64 @@ fn scan_ops_bh(slice: &[Op], n: usize, orig_blocks: &[u32], bh: &mut [u32], acc:
     }
 }
 
+/// Parallel version of `scan_ops_bh` over all `ops[..n]` when `n >= 65_536` (setting `bh` atomically via relaxed
+/// `fetch_or`), falling back to serial `scan_ops_bh` for smaller modules.
+fn scan_all_ops_bh(ops: &[Op], orig_blocks: &[u32], bh: &mut [u32]) -> (u64, u32, u64, u64) {
+    let n = ops.len();
+    const CHUNK: usize = 32_768;
+    if n < 65_536 {
+        let mut acc = (0u64, 0u32, 0u64, 0u64);
+        scan_ops_bh(ops, n, orig_blocks, bh, &mut acc);
+        return acc;
+    }
+    let pool = concorde_cpu::shared_pool();
+    if pool.threads() <= 1 {
+        let mut acc = (0u64, 0u32, 0u64, 0u64);
+        scan_ops_bh(ops, n, orig_blocks, bh, &mut acc);
+        return acc;
+    }
+    let n_chunks = n.div_ceil(CHUNK);
+    let mut partials = vec![(0u64, 0u32, 0u64, 0u64); n_chunks];
+    let (bh_base, part_base) = (bh.as_mut_ptr() as usize, partials.as_mut_ptr() as usize);
+    crate::cpu::par_chunks(pool, n_chunks, 1, &|lo_c, hi_c| {
+        for c in lo_c..hi_c {
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(n);
+            let mut acc = (0u64, 0u32, 0u64, 0u64);
+            for op in &ops[lo..hi] {
+                acc.0 += op_bound(op) as u64;
+                if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                    acc.1 = acc.1.max(op.b);
+                    acc.2 += crate::ir::copy_chunks(op.b) as u64;
+                } else if is_near_call(op) {
+                    acc.3 += 1;
+                }
+                if let Some(bid) = crate::cpu::named_block(op)
+                    && let Some(&t) = orig_blocks.get(bid as usize)
+                    && (t as usize) < n
+                {
+                    let idx = t as usize;
+                    // SAFETY: `bh` is `u32`-aligned, exclusively borrowed during `par_chunks`, and `idx < n`.
+                    unsafe {
+                        AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
+                            .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+                    }
+                }
+            }
+            // SAFETY: chunk `c` is uniquely owned by this worker.
+            unsafe { *(part_base as *mut (u64, u32, u64, u64)).add(c) = acc };
+        }
+    });
+    let mut tot = (0u64, 0u32, 0u64, 0u64);
+    for p in partials {
+        tot.0 += p.0;
+        tot.1 = tot.1.max(p.1);
+        tot.2 += p.2;
+        tot.3 += p.3;
+    }
+    tot
+}
+
 /// Fills the 1-bit-per-op `op_live` mask and `block_head` bitset (from live ops' branch/landing-pad targets and live
 /// function starts) and returns tight live `(bound_words, max_copy, total_copy_chunks, near_calls)`.
 fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -> (u64, u32, u64, u64) {
@@ -272,18 +330,11 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
     if n > 0 {
         bh[0] |= 1;
     }
-    let mut acc = (0u64, 0u32, 0u64, 0u64);
-    let mut scan_range = |lo: usize, hi: usize| {
-        if lo < hi {
-            set_bits(bits, lo, hi);
-            scan_ops_bh(&ops[lo..hi], n, orig_blocks, bh, &mut acc);
-        }
-    };
     let pre = fs.starts.first().map_or(n, |&s| (s as usize).min(n));
-    scan_range(0, pre);
+    set_bits(bits, 0, pre);
     for (r, &live) in fs.live.iter().enumerate() {
         if live {
-            scan_range(fs.starts[r] as usize, fs.end(r, n) as usize);
+            set_bits(bits, fs.starts[r] as usize, fs.end(r, n) as usize);
         }
     }
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
@@ -300,7 +351,82 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
             }
         }
     }
-    acc
+    const CHUNK: usize = 32_768; // exact multiple of 32 ops (1024 `bits` words)
+    let pool = concorde_cpu::shared_pool();
+    if n < 65_536 || pool.threads() <= 1 {
+        let mut acc = (0u64, 0u32, 0u64, 0u64);
+        scan_ops_bh(&ops[..pre], n, orig_blocks, bh, &mut acc);
+        for (r, &live) in fs.live.iter().enumerate() {
+            if live {
+                let lo = fs.starts[r] as usize;
+                let hi = fs.end(r, n) as usize;
+                if lo < hi {
+                    scan_ops_bh(&ops[lo..hi], n, orig_blocks, bh, &mut acc);
+                }
+            }
+        }
+        return acc;
+    }
+    let n_chunks = n.div_ceil(CHUNK);
+    let mut partials = vec![(0u64, 0u32, 0u64, 0u64); n_chunks];
+    let (bh_base, part_base) = (bh.as_mut_ptr() as usize, partials.as_mut_ptr() as usize);
+    crate::cpu::par_chunks(pool, n_chunks, 1, &|lo_c, hi_c| {
+        for c in lo_c..hi_c {
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(n);
+            let w_lo = lo >> 5;
+            let w_hi = hi.div_ceil(32);
+            let mut acc = (0u64, 0u32, 0u64, 0u64);
+            let mut visit = |op: &Op| {
+                acc.0 += op_bound(op) as u64;
+                if op.code == OP_COPYN || op.code == OP_MEMCPY {
+                    acc.1 = acc.1.max(op.b);
+                    acc.2 += crate::ir::copy_chunks(op.b) as u64;
+                } else if is_near_call(op) {
+                    acc.3 += 1;
+                }
+                if let Some(bid) = crate::cpu::named_block(op)
+                    && let Some(&t) = orig_blocks.get(bid as usize)
+                    && (t as usize) < n
+                {
+                    let idx = t as usize;
+                    // SAFETY: `bh` is `u32`-aligned, exclusively borrowed during `par_chunks`, and `idx < n`.
+                    unsafe {
+                        AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
+                            .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+                    }
+                }
+            };
+            for (wi, &word) in bits[w_lo..w_hi].iter().enumerate() {
+                let base = (w_lo + wi) << 5;
+                if word == u32::MAX {
+                    let end = (base + 32).min(hi);
+                    for op in &ops[base..end] {
+                        visit(op);
+                    }
+                } else {
+                    let mut mask = word;
+                    while mask != 0 {
+                        let idx = base + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if idx < hi {
+                            visit(&ops[idx]);
+                        }
+                    }
+                }
+            }
+            // SAFETY: chunk `c` is uniquely owned by this worker.
+            unsafe { *(part_base as *mut (u64, u32, u64, u64)).add(c) = acc };
+        }
+    });
+    let mut tot = (0u64, 0u32, 0u64, 0u64);
+    for p in partials {
+        tot.0 += p.0;
+        tot.1 = tot.1.max(p.1);
+        tot.2 += p.2;
+        tot.3 += p.3;
+    }
+    tot
 }
 
 #[inline]
@@ -832,11 +958,13 @@ impl Backend {
 
         // Overlap Mach-O static image planning (`plan_image_with_far`) with op compaction / liveness & block-head
         // bitset prep so both CPU setup stages run in parallel before GPU commit.
+        let _s_prep = concorde_cpu::trace::span("cg: prep+plan");
         let mr = ModRef(m);
         let ident_ref = ident.as_str();
         let (img, image_ms, prep_res) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 let mr = mr;
+                let _s_img = concorde_cpu::trace::span("cg: plan_image");
                 let t_img = Instant::now();
                 let img = plan_image_with_far(mr.0, ident_ref, fs, may_be_far, &mut |_, _| {});
                 (img, t_img.elapsed().as_secs_f64() * 1e3)
@@ -865,7 +993,7 @@ impl Backend {
                         }
                         let _ = ensure_cap(sc_op_live, ctx, 1)?;
                         (Some(cmap), live_ops, live_ops + 1, nb, false, bw, mc, cc, nc)
-                    } else if let Some(f) = fs {
+                    } else if let Some(f) = fs.filter(|_| live_ops < n) {
                         let words = n.div_ceil(32).max(1);
                         let live_buf = ensure_cap(sc_op_live, ctx, words)?;
                         let bh_buf = ensure_cap(sc_block_head, ctx, words)?;
@@ -891,11 +1019,37 @@ impl Backend {
                                 set_bit(bh, o as usize);
                             }
                         }
-                        let mut acc = (0u64, 0u32, 0u64, 0u64);
-                        scan_ops_bh(m.ops(), n, orig_blocks, bh, &mut acc);
+                        let acc = scan_all_ops_bh(m.ops(), orig_blocks, bh);
                         let _ = ensure_cap(sc_op_live, ctx, 1)?;
-                        (None, n, n, m.n_blocks, false, m.bound_words, acc.1, acc.2, acc.3)
+                        let bw = if fs.is_some() { acc.0 } else { m.bound_words };
+                        (None, n, n, m.n_blocks, false, bw, acc.1, acc.2, acc.3)
                     };
+                // Round `sizes`/`op_off` capacity to whole pages so chunked `wrap_subslice` views stay strictly in-bounds.
+                let u32_per_page = (concorde_cpu::page_size() / 4).max(1);
+                let scan_cap = n_scan.max(1).div_ceil(u32_per_page) * u32_per_page;
+                let sizes_b = ensure_cap(sc_sizes, ctx, scan_cap)?;
+                if compact {
+                    // Sentinel zero size so exclusive scan writes `op_off[live_ops] == total[0]` for `cg_reloc`.
+                    sizes_b.as_mut_slice()[live_ops] = 0;
+                }
+                let _ = ensure_cap(sc_op_off, ctx, scan_cap)?;
+                let total_b = ensure_cap(sc_total, ctx, 1)?;
+                total_b.as_mut_slice()[0] = 0;
+                let layout_b = ensure_cap(sc_layout, ctx, N_LAYOUT)?;
+                layout_b.as_mut_slice()[..N_LAYOUT].fill(0);
+                let status_b = ensure_cap(sc_status, ctx, 4)?;
+                status_b.as_mut_slice()[..4].fill(0);
+                // When not compacting, wrap only the active pages of `m`'s large lowering buffers so Metal does not wire
+                // hundreds of megabytes of unused tail capacity.
+                let (ops_view, ffo_view, bfo_view) = if compact {
+                    (None, None, None)
+                } else {
+                    (
+                        used(ctx, &m.ops, m.n_ops),
+                        used(ctx, &m.func_first_op, m.n_funcs),
+                        used(ctx, &m.block_first_op, m.n_blocks),
+                    )
+                };
                 Ok((
                     cmap,
                     n_ops,
@@ -906,36 +1060,44 @@ impl Backend {
                     max_copy,
                     total_copy_chunks,
                     near_calls,
+                    ops_view,
+                    ffo_view,
+                    bfo_view,
                     t_buf.elapsed().as_secs_f64() * 1e3,
                 ))
             })();
             let (img, image_ms) = h.join().expect("image template thread panicked");
             (img, image_ms, prep)
         });
+        drop(_s_prep);
         tm.image_ms = image_ms;
         if let Some(e) = &img.error {
             return Err(e.clone());
         }
-        let (cmap, n_ops, n_scan, n_blocks, gpu_strip, bound_words, max_copy, total_copy_chunks, near_calls, prep_ms) =
-            prep_res?;
+        let (
+            cmap,
+            n_ops,
+            n_scan,
+            n_blocks,
+            gpu_strip,
+            bound_words,
+            max_copy,
+            total_copy_chunks,
+            near_calls,
+            ops_view,
+            ffo_view,
+            bfo_view,
+            prep_ms,
+        ) = prep_res?;
         let t_buf = Instant::now();
+        let _s_pack = concorde_cpu::trace::span("cg: pack_into");
 
-        // Round `sizes`/`op_off` capacity to whole pages so chunked `wrap_subslice` views stay strictly in-bounds.
-        let u32_per_page = (concorde_cpu::page_size() / 4).max(1);
-        let scan_cap = n_scan.max(1).div_ceil(u32_per_page) * u32_per_page;
-        let sizes = ensure_cap(sc_sizes, ctx, scan_cap)?;
-        if compact {
-            // Sentinel zero size so exclusive scan writes `op_off[live_ops] == total[0]` for `cg_reloc`.
-            sizes.as_mut_slice()[live_ops] = 0;
-        }
-        let op_off = ensure_cap(sc_op_off, ctx, scan_cap)?;
-        let total = ensure_cap(sc_total, ctx, 1)?;
-        total.as_mut_slice()[0] = 0;
-        let layout = ensure_cap(sc_layout, ctx, N_LAYOUT)?;
-        layout.as_mut_slice()[..N_LAYOUT].fill(0);
+        let sizes = sc_sizes.as_ref().unwrap();
+        let op_off = sc_op_off.as_ref().unwrap();
+        let total = sc_total.as_mut().unwrap();
+        let layout = sc_layout.as_mut().unwrap();
         layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
-        let status = ensure_cap(sc_status, ctx, 4)?;
-        status.as_mut_slice()[..4].fill(0);
+        let status = sc_status.as_mut().unwrap();
         let imgbuf = ensure_cap(sc_imgbuf, ctx, img.packed_size())?;
         let (blob_len, regions_off, patches_off, relocs_off, unwind_off) = match &cmap {
             Some(cm) => {
@@ -944,18 +1106,7 @@ impl Backend {
             }
             None => img.pack_into(m, fs, imgbuf.as_mut_slice(), None),
         };
-
-        // When not compacting, wrap only the active pages of `m`'s large lowering buffers so Metal does not wire
-        // hundreds of megabytes of unused tail capacity.
-        let (ops_view, ffo_view, bfo_view) = if compact {
-            (None, None, None)
-        } else {
-            (
-                used(ctx, &m.ops, m.n_ops),
-                used(ctx, &m.func_first_op, m.n_funcs),
-                used(ctx, &m.block_first_op, m.n_blocks),
-            )
-        };
+        drop(_s_pack);
         tm.buffers_ms = prep_ms + t_buf.elapsed().as_secs_f64() * 1e3;
 
         let budget = self.chunk_target_ms.min(concorde_gpu::safety::TARGET_MS);
@@ -1377,6 +1528,7 @@ impl Backend {
             out.finish(file_size, 0o755)?;
             tm.finish_ms = t.elapsed().as_secs_f64() * 1e3;
         } else {
+            let _s_wr = concorde_cpu::trace::span("cg: write_file");
             let t = Instant::now();
             let bytes = &sc_outbuf.as_ref().unwrap().as_slice()[..file_size];
             crate::cpu::write_file(concorde_cpu::shared_pool(), Path::new(path), bytes)?;

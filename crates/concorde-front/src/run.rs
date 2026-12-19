@@ -54,10 +54,10 @@ pub struct Options {
     /// records go to `World::bodies`, and those of type paths into the header path table before collect, so the
     /// headers of items declared inside bodies resolve.
     pub bodies: bool,
-    /// With `bodies`: skip eagerly parsing, macro-expanding, and splicing pure-expression, item-free `FN_BODY` leaves
-    /// of std-graph crates (leaving their token ranges intact in `Expander` for on-demand materialization when
-    /// reachable). 100% of user/library crates, 100% of `CONST_INIT`/`STATIC`/`REUSE`, and 100% of item/use/macro-
-    /// bearing `std` bodies are still eagerly parsed and spliced.
+    /// With `bodies`: skip eagerly parsing, macro-expanding, and splicing pure-expression, item-free `FN_BODY` (incl.
+    /// `DeferKind::Rules`/`DeferKind::Derive`) and `CONST_INIT` leaves of std-graph crates (leaving their token ranges
+    /// intact in `Expander` for lock-free on-demand materialization via `Expander::parse_lazy_body_ro`). 100% of
+    /// user/library crates, nested items inside bodies, and item/use/macro/semantic-attr-bearing `std` bodies stay eager.
     pub lazy_std_bodies: bool,
     /// With `bodies`: leave every body's paths to the caller (`World::body_paths`, on the thread that owns the Metal
     /// context, about 20 ms of GPU time with the CPU idle), which can build the solver world and its tables on other
@@ -462,7 +462,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let g = if opts.bodies && !opts.lazy_std_bodies {
         Growth { nodes: (40, 36), toks: (25, 21) }
     } else if opts.bodies {
-        Growth { nodes: (36, 27), toks: (24, 18) }
+        Growth { nodes: (36, 24), toks: (24, 17) }
     } else {
         Growth { nodes: (20, 18), toks: (20, 15) }
     };

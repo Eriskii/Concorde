@@ -14,6 +14,7 @@
 
 use crate::ast::{Body, NONE, k};
 use crate::cx::{Chk, ChkScratch, Lang};
+use crate::exec::typed_node;
 use crate::facts::Facts;
 use crate::merge::{Base, Delta, Export, Import, ImportState};
 use crate::prep::{deleg_body, flatten, for_await, locals, records};
@@ -23,6 +24,7 @@ use concorde_expand::expand::ExpandScratch;
 use concorde_expand::syntax_glue::Syn;
 use concorde_resolve::consts::{NS_VALUE, dk, res};
 use concorde_resolve::query::Query;
+use concorde_ty::consts::{CONST_TAG, UNSET, tk};
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -62,20 +64,22 @@ impl CheckedDef {
     }
 }
 
-/// Per-lowering-shard reusable checker state for [`OnDemand`]: keeps up to 4 per-crate `(Solver, ChkScratch)` pairs
-/// so call-graph traversal alternating between `std`, `core`, and `alloc` never triggers `Solver::set_krate`'s
-/// `cache_clear()`.
+/// Per-lowering-shard reusable checker state for [`OnDemand`]: keeps up to 16 per-crate `(Solver, ChkScratch)` pairs
+/// in LRU order so call-graph traversal alternating across `std`/`core`/`alloc`/registry crates never triggers
+/// `Solver::set_krate`'s `cache_clear()`.
 #[derive(Default)]
 pub(crate) struct ShardCheckCache<'w> {
     solvers: Vec<(u32, Solver<'w>, ChkScratch)>,
     rec_buf: Vec<(u32, u32)>,
     imp_stack: Vec<u32>,
+    imp_tys: Vec<u32>,
+    imp_lists: Vec<u32>,
     syn: Option<Syn>,
     exp_scr: ExpandScratch,
 }
 
 impl<'w> ShardCheckCache<'w> {
-    const MAX_CRATES: usize = 4;
+    const MAX_CRATES: usize = 16;
 
     fn take_for(&mut self, krate: u32, w: &'w World, base_tcx: &Tcx) -> (Solver<'w>, ChkScratch, bool) {
         if let Some(pos) = self.solvers.iter().position(|(k, _, _)| *k == krate) {
@@ -146,6 +150,26 @@ impl OnDemand {
         })
     }
 
+    /// Exports every on-demand body checked so far (and all of their closure mappings) into `dst_tcx` (which must
+    /// extend `base_tcx`). Used by shared-world proc-macro host handoff (`pm/share.rs`) so the program inherits the
+    /// host's checked `std` bodies without checking all 54.5k `std` bodies eagerly.
+    pub fn snapshot_into(&self, dst_tcx: &mut Tcx) -> (FxMap<u32, Arc<TypedBody>>, FxMap<u32, (u32, u32)>) {
+        let mut typed = FxMap::default();
+        let mut closures = FxMap::default();
+        let mut stack = Vec::new();
+        let mut m_tys = Vec::new();
+        let mut m_lists = Vec::new();
+        for (def, slot) in self.slots.iter().enumerate() {
+            let Some(Some(cd)) = slot.get() else { continue };
+            let (tb, _) = self.materialize(cd, dst_tcx, &mut stack, &mut m_tys, &mut m_lists);
+            for c in &tb.closures {
+                closures.insert(c.def, (def as u32, c.node));
+            }
+            typed.insert(def as u32, tb);
+        }
+        (typed, closures)
+    }
+
     /// Returns `Some((owner_def, closure_node))` if `def` is an on-demand closure stand-in DefId (O(1) lock-free for
     /// all packed defs).
     #[inline]
@@ -177,23 +201,29 @@ impl OnDemand {
     /// Returns `None` if `def` has not been checked yet or had no body.
     pub fn materialize_if_checked(&self, def: u32, dst_tcx: &mut Tcx) -> Option<Arc<TypedBody>> {
         let cd = self.slots.get(def as usize)?.get()?.as_deref()?;
-        let mut stack = Vec::new();
-        Some(self.materialize(cd, dst_tcx, &mut stack).0)
+        let (mut stack, mut m_tys, mut m_lists) = (Vec::new(), Vec::new(), Vec::new());
+        Some(self.materialize(cd, dst_tcx, &mut stack, &mut m_tys, &mut m_lists).0)
     }
 
     /// Summary statistics: `(checked, closed, delta, missing, summed_ms)`.
     pub fn stats(&self) -> (usize, usize, usize, usize, f64) {
-        (
-            self.checked_count.load(Ordering::Relaxed),
-            self.closed_count.load(Ordering::Relaxed),
-            self.delta_count.load(Ordering::Relaxed),
-            self.missing_count.load(Ordering::Relaxed),
-            self.check_ns.load(Ordering::Relaxed) as f64 / 1e6,
-        )
+        let checked = self.checked_count.load(Ordering::Relaxed);
+        let closed = self.closed_count.load(Ordering::Relaxed);
+        let delta = self.delta_count.load(Ordering::Relaxed);
+        let missing = self.missing_count.load(Ordering::Relaxed);
+        let ms = self.check_ns.load(Ordering::Relaxed) as f64 / 1e6;
+        (checked, closed, delta, missing, ms)
     }
 
     /// Materializes `cd` into `dst_tcx`, returning `(typed_body, is_closed)`.
-    fn materialize(&self, cd: &CheckedDef, dst_tcx: &mut Tcx, imp_stack: &mut Vec<u32>) -> (Arc<TypedBody>, bool) {
+    fn materialize(
+        &self,
+        cd: &CheckedDef,
+        dst_tcx: &mut Tcx,
+        imp_stack: &mut Vec<u32>,
+        imp_tys: &mut Vec<u32>,
+        imp_lists: &mut Vec<u32>,
+    ) -> (Arc<TypedBody>, bool) {
         match cd {
             CheckedDef::Closed { tb, .. } => (tb.clone(), true),
             CheckedDef::Delta { tb, delta, .. } => {
@@ -202,10 +232,9 @@ impl OnDemand {
                 let state = ImportState::new(self.base, u32::MAX);
                 let stack = std::mem::take(imp_stack);
                 let mut imp = Import::resume_with_stack(dst_tcx, state, stack);
-                let map = imp.chunk(delta);
+                imp.chunk_into_body(delta, &mut out, imp_tys, imp_lists);
                 let (_, stack) = imp.into_parts();
                 *imp_stack = stack;
-                map.body(&mut out);
                 (Arc::new(out), false)
             }
         }
@@ -225,7 +254,9 @@ impl OnDemand {
     ) -> Option<(Arc<TypedBody>, bool)> {
         let slot = self.slots.get(def as usize)?;
         if let Some(cached) = slot.get() {
-            return cached.as_deref().map(|cd| self.materialize(cd, dst_tcx, &mut cache.imp_stack));
+            return cached.as_deref().map(|cd| {
+                self.materialize(cd, dst_tcx, &mut cache.imp_stack, &mut cache.imp_tys, &mut cache.imp_lists)
+            });
         }
         let cached = slot.get_or_init(|| {
             let t0 = Instant::now();
@@ -239,7 +270,9 @@ impl OnDemand {
             self.check_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             Some(Box::new(cd))
         });
-        cached.as_deref().map(|cd| self.materialize(cd, dst_tcx, &mut cache.imp_stack))
+        cached.as_deref().map(|cd| {
+            self.materialize(cd, dst_tcx, &mut cache.imp_stack, &mut cache.imp_tys, &mut cache.imp_lists)
+        })
     }
 
     /// Checks a single already-prepared `Body` directly (for unit tests without an `Expander`).
@@ -263,7 +296,9 @@ impl OnDemand {
             self.check_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             Some(Box::new(cd))
         });
-        cached.as_deref().map(|cd| self.materialize(cd, dst_tcx, &mut cache.imp_stack))
+        cached.as_deref().map(|cd| {
+            self.materialize(cd, dst_tcx, &mut cache.imp_stack, &mut cache.imp_tys, &mut cache.imp_lists)
+        })
     }
 
     /// Prepares (parses lazily if skipped by `Options::lazy_std_bodies`, flattens, and applies GPU body path records
@@ -312,13 +347,13 @@ impl OnDemand {
         } else {
             let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
             let leaf = arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind)? as u32;
-            let (mut b, was_lazy) = if want_kind == k::CONST_INIT {
-                if !prov.ex.body_root.contains_key(&leaf) {
-                    return None;
-                }
-                (flatten::flatten_const(prov.ex, fnode, leaf, def)?, false)
-            } else if prov.ex.body_root.contains_key(&leaf) {
-                (flatten::flatten_fn(prov.ex, fnode, leaf, def)?, false)
+            let (mut b, was_lazy) = if prov.ex.body_root.contains_key(&leaf) {
+                let b = if want_kind == k::CONST_INIT {
+                    flatten::flatten_const(prov.ex, fnode, leaf, def)?
+                } else {
+                    flatten::flatten_fn(prov.ex, fnode, leaf, def)?
+                };
+                (b, false)
             } else {
                 let syn = match cache.syn.as_mut() {
                     Some(s) => s,
@@ -326,7 +361,12 @@ impl OnDemand {
                 };
                 let lb = prov.ex.parse_lazy_body_ro(syn, &mut cache.exp_scr, leaf).ok()??;
                 self.lazy_parsed_count.fetch_add(1, Ordering::Relaxed);
-                (flatten::flatten_fn_lazy(prov.ex, fnode, &lb, def)?, true)
+                let b = if want_kind == k::CONST_INIT {
+                    flatten::flatten_const_lazy(prov.ex, fnode, leaf, &lb, def)?
+                } else {
+                    flatten::flatten_fn_lazy(prov.ex, fnode, &lb, def)?
+                };
+                (b, true)
             };
             if !was_lazy
                 && let (Some(br), Some(&ti)) = (prov.refs.bodies, prov.src.leaf_rec.get(&leaf))
@@ -356,7 +396,7 @@ impl OnDemand {
     fn check_body_inner<'w>(
         &self,
         def: u32,
-        body: Body,
+        mut body: Body,
         f: &'w Facts,
         w: &'w World,
         lang: &Lang,
@@ -371,6 +411,9 @@ impl OnDemand {
         let cap = if packed { CLOSURE_CAP as u32 } else { 16 };
         match self.run_chk_once(def, &body, f, w, lang, base_clo, cap, cache) {
             ChkAttempt::Ok { mut tb, delta, end_clo } => {
+                body.suffix = Vec::new();
+                body.block_traits = Vec::new();
+                tb.bm = Vec::new();
                 tb.body = body;
                 let closure_nodes = if packed {
                     self.record_packed_closures(base_clo, end_clo, &tb)
@@ -384,6 +427,9 @@ impl OnDemand {
                 let ov_base = self.alloc_overflow_block(needed);
                 match self.run_chk_once(def, &body, f, w, lang, ov_base, needed, cache) {
                     ChkAttempt::Ok { mut tb, delta, .. } => {
+                        body.suffix = Vec::new();
+                        body.block_traits = Vec::new();
+                        tb.bm = Vec::new();
                         tb.body = body;
                         self.record_overflow_closures(def, &tb);
                         self.finish_checked(tb, delta, Box::default())
@@ -472,6 +518,7 @@ impl OnDemand {
                 Chk::new_with_scratch(f, w, s, lang_ref, vec![body_ref], sc)
             };
             chk.closure_next = Some(base_clo);
+            chk.skip_concrete_obligs = true;
             chk.run();
             let end_clo = chk.closure_next.unwrap_or(base_clo);
             let used = end_clo.saturating_sub(base_clo);
@@ -479,8 +526,8 @@ impl OnDemand {
                 let (s, sc) = chk.into_parts();
                 return (Err(used), s, sc);
             }
-            let (mut typed, _verdicts) = chk.typed_with_verdicts(false);
-            let mut tb = typed.pop().expect("single-body typed result");
+            let mut tb = chk.typed_for_on_demand();
+            strip_inert_infer(&chk.s.tcx, body, &mut tb);
             let mut ex = Export::new(&chk.s.tcx, base);
             // Keep `ex.closure_min = u32::MAX` and clear `delta.closures` so deterministic on-demand closure DefIds
             // are preserved verbatim on import into every shard's `Tcx`.
@@ -505,6 +552,40 @@ impl OnDemand {
     }
 }
 
+/// Zeros unbound `tk::INFER` variables left on inert non-typed nodes (statements, non-shorthand pattern fields,
+/// ctor path headers) that lowering never reads, preventing spurious `Delta` entries and promoting closed bodies
+/// to zero-clone `CheckedDef::Closed`.
+fn strip_inert_infer(tcx: &Tcx, body: &Body, tb: &mut TypedBody) {
+    for (l, t) in tb.ty.iter_mut().enumerate() {
+        let v = *t;
+        if v != 0
+            && v != UNSET
+            && v & CONST_TAG == 0
+            && tcx.kind(v) == tk::INFER
+            && body.kind[l] != k::E_FIELD_INIT
+            && !typed_node(body, l as u32)
+        {
+            *t = 0;
+        }
+    }
+    for (l, p) in tb.pexp.iter_mut().enumerate() {
+        let v = *p;
+        if v != 0 && v != UNSET && v & CONST_TAG == 0 && tcx.kind(v) == tk::INFER {
+            let kd = body.kind[l];
+            let inert_pexp = matches!(kd, k::PAT_FIELD | k::PAT_REST)
+                || (kd == k::PAT_PATH && {
+                    let par = body.parent[l];
+                    par != NONE
+                        && par + 1 == l as u32
+                        && matches!(body.kind[par as usize], k::PAT_STRUCT | k::PAT_TUPLE_STRUCT)
+                });
+            if inert_pexp {
+                *p = 0;
+            }
+        }
+    }
+}
+
 enum ChkAttempt {
     Ok { tb: TypedBody, delta: Delta, end_clo: u32 },
     ClosureOverflow(u32),
@@ -520,8 +601,11 @@ fn resolve_one_cpu(prov: &Provider<'_>, facts: &Facts, sworld: &World, b: &mut B
     let mut q1_at = Vec::new();
     for n in 0..b.len() as u32 {
         if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
-            q1.push(Query { segs: vec![b.payload[n as usize]], scope, def: b.def, ns: NS_VALUE });
-            q1_at.push(n);
+            let sym = b.payload[n as usize];
+            if !(0x1000_0000..0x2000_0000).contains(&sym) {
+                q1.push(Query { segs: vec![sym], scope, def: b.def, ns: NS_VALUE });
+                q1_at.push(n);
+            }
         }
     }
     let mut is_path: FxMap<u32, u32> = FxMap::default();

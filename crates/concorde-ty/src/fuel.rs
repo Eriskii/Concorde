@@ -192,7 +192,8 @@ pub const KERNELS: &[(&str, u32, u32)] = &[
     ("ls_assign", 1 << 8, FLAT), // 34
     // prep.metal, attrs.metal, leaf.metal
     ("ty_attrs", 1 << 6, FLAT),           // 10
-    ("ty_gen_info", 1 << 10, FLAT),       // 136
+    ("ty_gen_owners", 1 << 10, FLAT),     // 136
+    ("ty_gen_params", 1 << 8, FLAT),      // 32
     ("ty_classify", 1 << 8, WALK + FLAT), // 29, a walk to the root
     ("ty_wscatter", 1 << 6, FLAT),        // 6
     ("ty_leaf_info", 1 << 8, FLAT),       // 32
@@ -234,14 +235,13 @@ pub struct Group {
     pub steps: u64,
 }
 
-pub const PREP_INIT: Group =
-    Group { name: "preparation init", kernels: &["ty_attrs", "ty_gen_info"], steps: 1_500_000 };
+pub const PREP_INIT: Group = Group { name: "preparation init", kernels: &["ty_attrs"], steps: 600_000 };
 pub const PREP_CLASSIFY: Group =
     Group { name: "preparation classify", kernels: &["ty_classify"], steps: 5_674_416 };
 pub const PREP_B: Group = Group {
     name: "W nodes and kids",
-    kernels: &["ty_wscatter", "ty_kids_count", "ty_kids_emit", "ty_leaf_info"],
-    steps: 2_448_537,
+    kernels: &["ty_gen_owners", "ty_gen_params", "ty_wscatter", "ty_kids_count", "ty_kids_emit", "ty_leaf_info"],
+    steps: 3_348_537,
 };
 /// The first instance round, and the later ones (which copy only what nests: 60k and 14 steps on std, so a quarter of
 /// the first round's).

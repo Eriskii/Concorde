@@ -114,52 +114,41 @@ impl DefPaths {
         let strict_join = d.strict_join;
         let overrides = (!d.path_override.is_empty()).then_some(&d.path_override);
 
+        let push_seg = |tx: &mut Vec<u8>, def: &Def, ord: u32| {
+            match def.kind {
+                dk::IMPL | dk::FOREIGN_MOD if strict_join => numbered(tx, b"{unjoined#", def.id, b"}"),
+                dk::IMPL => numbered(tx, b"{impl#", ord, b"}"),
+                dk::FOREIGN_MOD => numbered(tx, b"{extern#", ord, b"}"),
+                dk::FIELD if def.name == NONE => numbered(tx, b"", ord, b""),
+                _ => append_sym(tx, def.name, n_lex, sym_lo, sym_hi, src, crate_syms),
+            }
+        };
+        let listed_bit = |def: &Def| if def.kind != dk::MOD && def.node != NONE { LISTED_BIT } else { 0 };
         let in_order = defs.iter().enumerate().all(|(k, x)| x.id as usize == k);
         let (parent, seg, text) = if n >= 4096 && overrides.is_none() && in_order {
             const CHUNKS: usize = 4;
             let per = n.div_ceil(CHUNKS).max(1);
             type ChunkPart = (Vec<u32>, Vec<(u32, u32)>, Vec<u8>);
             let parts: Vec<ChunkPart> = std::thread::scope(|sc| {
-                let mut hs: Vec<std::thread::ScopedJoinHandle<'_, ChunkPart>> = Vec::with_capacity(CHUNKS - 1);
-                let mut last: Option<ChunkPart> = None;
+                let mut hs = Vec::with_capacity(CHUNKS - 1);
+                let mut last = None;
                 for c in 0..CHUNKS {
-                    let lo = (c * per).min(n);
-                    let hi = ((c + 1) * per).min(n);
+                    let (lo, hi) = ((c * per).min(n), ((c + 1) * per).min(n));
                     let run = move || -> ChunkPart {
                         let len = hi - lo;
-                        let mut p = Vec::with_capacity(len);
-                        let mut sg = Vec::with_capacity(len);
-                        let mut tx = Vec::with_capacity(len * 12);
+                        let (mut p, mut sg, mut tx) =
+                            (Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len * 12));
                         for (off, def) in defs[lo..hi].iter().enumerate() {
-                            let idx = lo + off;
                             let tlo = tx.len() as u32;
-                            match def.kind {
-                                dk::IMPL | dk::FOREIGN_MOD if strict_join => {
-                                    numbered(&mut tx, b"{unjoined#", def.id, b"}")
-                                }
-                                dk::IMPL => numbered(&mut tx, b"{impl#", ordinals[idx], b"}"),
-                                dk::FOREIGN_MOD => numbered(&mut tx, b"{extern#", ordinals[idx], b"}"),
-                                dk::FIELD if def.name == NONE => numbered(&mut tx, b"", ordinals[idx], b""),
-                                _ => append_sym(&mut tx, def.name, n_lex, sym_lo, sym_hi, src, crate_syms),
-                            }
+                            push_seg(&mut tx, def, ordinals[lo + off]);
                             p.push(def.parent);
-                            let listed = if def.kind != dk::MOD && def.node != NONE { LISTED_BIT } else { 0 };
-                            sg.push((tlo, (tx.len() as u32) | listed));
+                            sg.push((tlo, (tx.len() as u32) | listed_bit(def)));
                         }
                         (p, sg, tx)
                     };
-                    if c + 1 == CHUNKS {
-                        last = Some(run());
-                    } else {
-                        hs.push(sc.spawn(run));
-                    }
+                    if c + 1 == CHUNKS { last = Some(run()); } else { hs.push(sc.spawn(run)); }
                 }
-                let mut out = Vec::with_capacity(CHUNKS);
-                for h in hs {
-                    out.push(h.join().unwrap());
-                }
-                out.push(last.unwrap());
-                out
+                hs.into_iter().map(|h| h.join().unwrap()).chain(last).collect()
             });
             let total_text: usize = parts.iter().map(|p| p.2.len()).sum();
             let mut parent = Vec::with_capacity(cap_n);
@@ -186,17 +175,10 @@ impl DefPaths {
                     text.extend_from_slice(o.as_bytes());
                     parent.push(NONE);
                 } else {
-                    match def.kind {
-                        dk::IMPL | dk::FOREIGN_MOD if strict_join => numbered(&mut text, b"{unjoined#", def.id, b"}"),
-                        dk::IMPL => numbered(&mut text, b"{impl#", d.ordinal(def.id) as u32, b"}"),
-                        dk::FOREIGN_MOD => numbered(&mut text, b"{extern#", d.ordinal(def.id) as u32, b"}"),
-                        dk::FIELD if def.name == NONE => numbered(&mut text, b"", d.ordinal(def.id) as u32, b""),
-                        _ => append_sym(&mut text, def.name, n_lex, sym_lo, sym_hi, src, crate_syms),
-                    }
+                    push_seg(&mut text, def, d.ordinal(def.id) as u32);
                     parent.push(def.parent);
                 }
-                let listed = if def.kind != dk::MOD && def.node != NONE { LISTED_BIT } else { 0 };
-                seg.push((lo, (text.len() as u32) | listed));
+                seg.push((lo, (text.len() as u32) | listed_bit(def)));
             }
             (parent, seg, text)
         };
@@ -211,15 +193,10 @@ impl DefPaths {
                 continue;
             }
             let p = parent[d0];
-            if p == NONE || p as usize >= n {
+            if p == NONE || p as usize >= n || (p as usize) < d0 {
                 let (lo, hi) = seg[d0];
-                hash[d0] = fnv(FNV_INIT, &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
-                done[d0] = 1;
-                continue;
-            }
-            if (p as usize) < d0 {
-                let (lo, hi) = seg[d0];
-                hash[d0] = fnv(fnv(hash[p as usize], b"::"), &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
+                let base = if p == NONE || p as usize >= n { FNV_INIT } else { fnv(hash[p as usize], b"::") };
+                hash[d0] = fnv(base, &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
                 done[d0] = 1;
                 continue;
             }

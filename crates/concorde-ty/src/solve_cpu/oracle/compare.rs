@@ -16,11 +16,7 @@ struct Pending {
 }
 
 fn static_tag(t: &str) -> &'static str {
-    match t {
-        "call" => "call",
-        "sel" => "sel",
-        _ => "proj",
-    }
+    match t { "call" => "call", "sel" => "sel", _ => "proj" }
 }
 
 /// Timings of a run.
@@ -114,7 +110,6 @@ impl Harness<'_> {
         self.solved = usable.iter().map(|(p, a)| (p.kind, p.def, a.clone())).collect();
         let parse_s = t0.elapsed().as_secs_f64();
         // Solve and compare.
-        let t1 = std::time::Instant::now();
         let mut solve_s = 0.0;
         for (p, args) in &usable {
             let r = &recs[p.rec];
@@ -133,11 +128,10 @@ impl Harness<'_> {
                 _ => {
                     let inst = self.s.resolve_instance(p.def, args, 0);
                     solve_s += t.elapsed().as_secs_f64();
-                    self.cmp_call(&mut rep, r, &inst, args);
+                    self.cmp_call(&mut rep, r, &inst);
                 }
             }
         }
-        let _ = t1;
         Ok((rep, Timing { parse_s, solve_s, goals: usable.len() }))
     }
 
@@ -208,7 +202,7 @@ impl Harness<'_> {
         }
     }
 
-    fn cmp_call(&mut self, rep: &mut Report, r: &Rec, inst: &Instance, args: &[u32]) {
+    fn cmp_call(&mut self, rep: &mut Report, r: &Rec, inst: &Instance) {
         let (want, wkind) = (r.field("inst"), r.field("kind"));
         let macro_made = self.oracle_impl_macro(r);
         let taint = self.s.last_taint;
@@ -269,7 +263,6 @@ impl Harness<'_> {
                 } else {
                     self.lab(taint, format!("{} (oracle kind {wkind})", self.why_cat(*s, *why)))
                 };
-                let _ = args;
                 rep.fail("call", cat, || r.key.clone())
             }
         }

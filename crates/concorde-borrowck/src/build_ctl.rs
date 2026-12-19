@@ -21,10 +21,35 @@ impl B<'_, '_> {
     }
 
     /// Assigns value `v` to the merge value `r` of a construct (a branch's result): `v` is used, `r` written.
-    fn merge_into(&mut self, v: u32, r: u32, node: u32) {
+    pub(crate) fn merge_into(&mut self, v: u32, r: u32, node: u32) {
         self.def_val(r, node);
         self.use_val(v, node);
         self.flow_same(v, r);
+    }
+
+    /// Splits into `(then, else)` blocks, enters `then`, and returns `else`.
+    fn branch(&mut self) -> u32 {
+        let (then_b, else_b) = (self.new_block(), self.new_block());
+        self.goto(then_b);
+        self.goto(else_b);
+        self.enter(then_b);
+        else_b
+    }
+
+    /// Connects reachable block `from` to `to` without changing `(self.cur, self.reachable)`.
+    fn goto_from(&mut self, from: u32, to: u32) {
+        let (cur, reach) = (self.cur, self.reachable);
+        self.cur = from;
+        self.reachable = true;
+        self.goto(to);
+        (self.cur, self.reachable) = (cur, reach);
+    }
+
+    fn stmt_effect(&mut self, e: u32, s: u32) -> Result<(), Gave> {
+        self.push_stmt_temps();
+        let r = self.effect(e);
+        self.pop_stmt_temps(s);
+        r
     }
 
     pub fn block_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
@@ -39,7 +64,7 @@ impl B<'_, '_> {
         let (r, brk) = if labeled { (self.val_for(ty), self.new_block()) } else { (NONE, NONE) };
         if labeled {
             let label = self.label_of(n);
-            self.exits.push(Exit { label, brk, cont: NONE, val: r, scope_depth: self.depth() });
+            self.k.exits.push(Exit { label, brk, cont: NONE, val: r, scope_depth: self.depth() });
         }
         self.push_scope();
         let mut stmts = SmallU32::default();
@@ -55,32 +80,17 @@ impl B<'_, '_> {
                 k::STMT_LET => self.let_stmt(s)?,
                 k::STMT_SEMI => {
                     if let Some(&e) = self.kids(s).last() {
-                        self.push_stmt_temps();
-                        let r = self.effect(e);
-                        self.pop_stmt_temps(s);
-                        r?;
+                        self.stmt_effect(e, s)?;
                     }
                 }
-                k::STMT_EXPR => {
-                    if let Some(&e) = self.kids(s).last() {
+                kd @ (k::STMT_EXPR | k::E_LIT..=k::E_USE) if kd != k::ARM => {
+                    let e = if kd == k::STMT_EXPR { self.kids(s).last().copied() } else { Some(s) };
+                    if let Some(e) = e {
                         if last {
                             tail = Some(self.adj(e)?);
                         } else {
-                            self.push_stmt_temps();
-                            let r = self.effect(e);
-                            self.pop_stmt_temps(s);
-                            r?;
+                            self.stmt_effect(e, s)?;
                         }
-                    }
-                }
-                kd if (k::E_LIT..=k::E_USE).contains(&kd) && kd != k::ARM => {
-                    if last {
-                        tail = Some(self.adj(s)?);
-                    } else {
-                        self.push_stmt_temps();
-                        let r = self.effect(s);
-                        self.pop_stmt_temps(s);
-                        r?;
                     }
                 }
                 // Items, unexpanded macro statements.
@@ -94,7 +104,7 @@ impl B<'_, '_> {
         };
         self.pop_scope(n);
         if labeled {
-            self.exits.pop();
+            self.k.exits.pop();
             self.merge_into(v, r, n);
             self.goto(brk);
             self.enter(brk);
@@ -107,8 +117,7 @@ impl B<'_, '_> {
         let r = self.let_stmt_in(s);
         // A type written with `'static` makes the bindings' regions `'static`: what they hold must outlive the body.
         if self.fl(s) & k::F_HAS_TY != 0 && self.names_static(s) {
-            let kids = self.kids(s);
-            if let Some(&pat) = kids.iter().find(|&&c| crate::build::is_pat(self.kind(c))) {
+            if let Some(pat) = self.first_pat(s) {
                 for &b in self.bindings(pat).as_slice() {
                     let l = self.local(b);
                     let v = self.ir.locals[l as usize].val;
@@ -123,15 +132,11 @@ impl B<'_, '_> {
 
     /// Whether the type written in `let` statement `s` names `'static`.
     fn names_static(&self, s: u32) -> bool {
-        let end = self.tb.body.end(s);
         let st = self.cx.f.sym_static;
-        (s..end).any(|x| {
+        (s..self.tb.body.end(s)).any(|x| {
             self.kind(x) == k::LIFETIME
                 && self.tb.body.payload[x as usize] == st
-                && (k::TY_PATH..=k::TY_TYPEOF).contains(&self.kind(self.tb.body.parent[x as usize]))
-                || self.kind(x) == k::LIFETIME
-                    && self.tb.body.payload[x as usize] == st
-                    && self.kind(self.tb.body.parent[x as usize]) == k::PATH_SEG
+                && matches!(self.kind(self.tb.body.parent[x as usize]), k::TY_PATH..=k::TY_TYPEOF | k::PATH_SEG)
         })
     }
 
@@ -175,11 +180,7 @@ impl B<'_, '_> {
         self.let_init = saved_init;
         if let Some(e) = els {
             self.inspect(&o, s);
-            let ok = self.new_block();
-            let fail = self.new_block();
-            self.goto(ok);
-            self.goto(fail);
-            self.enter(fail);
+            let ok = self.branch();
             self.super_let = saved_super;
             if let Err(err) = self.effect(e) {
                 self.pop_stmt_temps(s);
@@ -220,11 +221,7 @@ impl B<'_, '_> {
                 let (pat, scrut) = (kids[0], kids[1]);
                 let o = self.adj(scrut)?;
                 self.inspect(&o, c);
-                let then_b = self.new_block();
-                let else_b = self.new_block();
-                self.goto(then_b);
-                self.goto(else_b);
-                self.enter(then_b);
+                let else_b = self.branch();
                 self.bind_pat(pat, o, true)?;
                 Ok(else_b)
             }
@@ -233,25 +230,14 @@ impl B<'_, '_> {
                 let e1 = self.cond(kids[0])?;
                 let e2 = self.cond(kids[1])?;
                 let else_b = self.new_block();
-                let (cur, reach) = (self.cur, self.reachable);
-                for e in [e1, e2] {
-                    self.cur = e;
-                    self.reachable = true;
-                    self.goto(else_b);
-                }
-                self.cur = cur;
-                self.reachable = reach;
+                self.goto_from(e1, else_b);
+                self.goto_from(e2, else_b);
                 Ok(else_b)
             }
             _ => {
                 let v = self.val_node(c)?;
                 self.use_val(v, c);
-                let then_b = self.new_block();
-                let else_b = self.new_block();
-                self.goto(then_b);
-                self.goto(else_b);
-                self.enter(then_b);
-                Ok(else_b)
+                Ok(self.branch())
             }
         }
     }
@@ -268,9 +254,7 @@ impl B<'_, '_> {
         self.pop_scope(c);
         let join = self.new_block();
         self.goto(join);
-        self.cur = else_b;
-        self.reachable = true;
-        self.goto(join);
+        self.goto_from(else_b, join);
         self.enter(join);
         Ok(NONE)
     }
@@ -337,12 +321,7 @@ impl B<'_, '_> {
                 self.bind_pat_guard(pat, o.clone(), true)?;
                 let else_b = self.cond(ak[1])?;
                 if let Some(&next) = blocks.get(i + 1) {
-                    let (cur, reach) = (self.cur, self.reachable);
-                    self.cur = else_b;
-                    self.reachable = true;
-                    self.goto(next);
-                    self.cur = cur;
-                    self.reachable = reach;
+                    self.goto_from(else_b, next);
                 }
                 self.bind_pat(pat, o.clone(), false)?;
             } else {
@@ -368,58 +347,46 @@ impl B<'_, '_> {
             }
         }
         let r = self.val_for(ty);
-        let brk = self.new_block();
-        let header = self.new_block();
+        let (brk, header) = (self.new_block(), self.new_block());
         match kd {
-            k::E_LOOP => {
+            k::E_LOOP | k::E_WHILE => {
                 self.goto(header);
                 self.enter(header);
-                self.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
-                self.effect(kids[0])?;
-                self.goto(header);
-                self.exits.pop();
-            }
-            k::E_WHILE => {
-                self.goto(header);
-                self.enter(header);
-                self.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
-                self.push_scope();
-                let else_b = self.cond(kids[0])?;
-                self.effect(kids[1])?;
-                self.pop_scope(n);
-                self.goto(header);
-                self.exits.pop();
-                self.cur = else_b;
-                self.reachable = true;
-                self.goto(brk);
+                self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
+                if kd == k::E_LOOP {
+                    self.effect(kids[0])?;
+                    self.goto(header);
+                    self.k.exits.pop();
+                } else {
+                    self.push_scope();
+                    let else_b = self.cond(kids[0])?;
+                    self.effect(kids[1])?;
+                    self.pop_scope(n);
+                    self.goto(header);
+                    self.k.exits.pop();
+                    self.goto_from(else_b, brk);
+                }
             }
             _ => {
                 // `for pat in iter { body }`: the iterator lives through the loop (`next(&mut iter)` each time).
                 let (pat, iter, body) = (kids[0], kids[1], kids[2]);
                 let it = self.val_node(iter)?;
-                let ity = self.nty(iter);
-                let iv = self.val_for(ity);
-                self.def_val(iv, iter);
-                self.use_val(it, iter);
-                self.flow(it, crate::sig::ALL, iv, crate::sig::ALL);
+                let iv = self.fold_val(&[it], self.nty(iter), iter, true);
                 self.goto(header);
                 self.enter(header);
-                let pty = self.tb.pexp.get(pat as usize).copied().filter(|&t| t != 0).unwrap_or(self.nty(pat));
-                let item = self.val_for(pty);
-                self.def_val(item, n);
-                self.use_val(iv, n);
-                self.flow(iv, crate::sig::ALL, item, crate::sig::ALL);
+                let pty = match self.pexp(pat) { 0 => self.nty(pat), t => t };
+                let item = self.fold_vals(&[iv], pty, n, true);
                 let body_b = self.new_block();
                 self.goto(body_b);
                 self.goto(brk);
                 self.enter(body_b);
-                self.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
+                self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
                 self.push_scope();
-                self.bind_pat(pat, Op::val(item, pty), true)?;
+                self.bind_pat(pat, item, true)?;
                 self.effect(body)?;
                 self.pop_scope(n);
                 self.goto(header);
-                self.exits.pop();
+                self.k.exits.pop();
             }
         }
         self.unreachable();
@@ -433,10 +400,7 @@ impl B<'_, '_> {
         let expr = self.kids(n).into_iter().find(|&c| self.kind(c) != k::LIFETIME);
         match kd {
             k::E_RETURN | k::E_BECOME | k::E_YEET => {
-                let v = match expr {
-                    Some(c) => self.val_node(c)?,
-                    None => NONE,
-                };
+                let v = expr.map_or(Ok(NONE), |c| self.val_node(c))?;
                 if kd == k::E_RETURN {
                     let rv = self.ir.ret_val;
                     self.merge_into(v, rv, n);
@@ -450,23 +414,21 @@ impl B<'_, '_> {
             }
             k::E_BREAK | k::E_CONTINUE => {
                 let label = if self.fl(n) & k::F_LABEL != 0 { self.label_of(n) } else { NONE };
-                let target =
-                    self.exits.iter().rposition(|e| if label != NONE { e.label == label } else { e.cont != NONE });
-                let Some(t) = target else { return Err("break without a target") };
-                let (brk, cont, val, depth) =
-                    (self.exits[t].brk, self.exits[t].cont, self.exits[t].val, self.exits[t].scope_depth);
-                if kd == k::E_BREAK {
-                    let v = match expr {
-                        Some(c) => self.val_node(c)?,
-                        None => NONE,
-                    };
+                let Some(t) =
+                    self.k.exits.iter().rposition(|e| if label != NONE { e.label == label } else { e.cont != NONE })
+                else {
+                    return Err("break without a target");
+                };
+                let Exit { brk, cont, val, scope_depth, .. } = self.k.exits[t];
+                let dst = if kd == k::E_BREAK {
+                    let v = expr.map_or(Ok(NONE), |c| self.val_node(c))?;
                     self.merge_into(v, val, n);
-                    self.kill_scopes_above(depth, n);
-                    self.jump(brk);
+                    brk
                 } else {
-                    self.kill_scopes_above(depth, n);
-                    self.jump(cont);
-                }
+                    cont
+                };
+                self.kill_scopes_above(scope_depth, n);
+                self.jump(dst);
             }
             _ => {}
         }

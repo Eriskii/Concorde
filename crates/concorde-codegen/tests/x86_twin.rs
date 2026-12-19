@@ -8,9 +8,11 @@
 //! 3. Container & disassembly validation via `llvm-readobj --all`, `llvm-objdump -d --dwarf=frames`,
 //!    `/usr/bin/otool -hlv`, and `/usr/bin/codesign --verify`.
 
-use std::path::PathBuf;
+mod common;
+
 use std::process::Command;
 
+use common::{assert_has_all, assert_has_none, inspect_elf, llvm_tool};
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::cpu::CpuBackend;
 use concorde_codegen::elf::{ElfConfig, compile_bytes, compile_bytes_gpu};
@@ -18,43 +20,6 @@ use concorde_codegen::ir::{Caps, LPAD_CATCH, ModuleBuf, Op, RelocTarget};
 use concorde_codegen::opcodes::*;
 use concorde_codegen::x86::compile_macho_bytes;
 use concorde_gpu::MetalContext;
-
-fn llvm_tool(name: &str) -> PathBuf {
-    let rel = format!("lib/rustlib/aarch64-apple-darwin/bin/{name}");
-    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
-        && out.status.success()
-    {
-        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join(&rel);
-        if p.exists() {
-            return p;
-        }
-    }
-    let rustup = std::env::var_os("RUSTUP_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".rustup")));
-    if let Some(rh) = rustup
-        && let Ok(entries) = std::fs::read_dir(rh.join("toolchains"))
-    {
-        let mut cands: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path().join(&rel)))
-            .filter(|p| p.exists())
-            .collect();
-        cands.sort();
-        if let Some(p) = cands.into_iter().next() {
-            return p;
-        }
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let p = dir.join(name);
-            if p.exists() {
-                return p;
-            }
-        }
-    }
-    PathBuf::from(name)
-}
 
 // ============================================================================
 // Pure-Rust x86_64 Machine-Code Step-Emulator (`x86_exec`)
@@ -133,32 +98,8 @@ impl X86Cpu {
         mem[tcb_va as usize..tcb_va as usize + 8].copy_from_slice(&tcb_va.to_le_bytes());
 
         // Find `main` symbol address from `.symtab` or fallback to `e_entry + 64`.
-        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
-        let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
-        let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
-        let mut main_va = u64::from_le_bytes(elf[24..32].try_into().unwrap()) + 64;
-        for i in 0..shnum {
-            let s = shoff + i * shentsize;
-            let sh_type = u32::from_le_bytes(elf[s + 4..s + 8].try_into().unwrap());
-            if sh_type == 2 {
-                // SHT_SYMTAB
-                let sym_off = u64::from_le_bytes(elf[s + 24..s + 32].try_into().unwrap()) as usize;
-                let sym_sz = u64::from_le_bytes(elf[s + 32..s + 40].try_into().unwrap()) as usize;
-                let str_idx = u32::from_le_bytes(elf[s + 40..s + 44].try_into().unwrap()) as usize;
-                let ss = shoff + str_idx * shentsize;
-                let str_off = u64::from_le_bytes(elf[ss + 24..ss + 32].try_into().unwrap()) as usize;
-                for j in 0..(sym_sz / 24) {
-                    let at = sym_off + j * 24;
-                    let name_off = u32::from_le_bytes(elf[at..at + 4].try_into().unwrap()) as usize;
-                    let end = elf[str_off + name_off..].iter().position(|&b| b == 0).unwrap_or(0);
-                    let name = &elf[str_off + name_off..str_off + name_off + end];
-                    if name == b"main" {
-                        main_va = u64::from_le_bytes(elf[at + 8..at + 16].try_into().unwrap());
-                        break;
-                    }
-                }
-            }
-        }
+        let main_va = elf_sym_addr_opt(elf, "main")
+            .unwrap_or_else(|| u64::from_le_bytes(elf[24..32].try_into().unwrap()) + 64);
 
         let mut regs = [0u64; 16];
         regs[4] = stack_hi - 16; // rsp (16-byte aligned before call)
@@ -274,6 +215,28 @@ impl X86Cpu {
             4 => self.regs[r] = v & 0xFFFF_FFFF, // 32-bit write zero-extends to 64-bit!
             _ => self.regs[r] = v,
         }
+    }
+
+    fn rm_r(&self, ea: Option<u64>, rm: usize, sz: u8, has_rex: bool) -> u64 {
+        if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) }
+    }
+    fn rm_w(&mut self, ea: Option<u64>, rm: usize, sz: u8, has_rex: bool, v: u64) {
+        if let Some(a) = ea { self.w_sz(a, sz, v); } else { self.set_reg(rm, sz, has_rex, v); }
+    }
+    fn push64(&mut self, v: u64) {
+        self.regs[4] -= 8;
+        self.w64(self.regs[4], v);
+    }
+    fn pop64(&mut self) -> u64 {
+        let v = self.r64(self.regs[4]);
+        self.regs[4] += 8;
+        v
+    }
+    fn xmm_r32(&self, ea: Option<u64>, rm: usize) -> f32 {
+        if let Some(a) = ea { f32::from_bits(self.r32(a)) } else { self.xmm_f32(rm) }
+    }
+    fn xmm_r64(&self, ea: Option<u64>, rm: usize) -> f64 {
+        if let Some(a) = ea { f64::from_bits(self.r64(a)) } else { self.xmm_f64(rm) }
     }
 
     fn xmm_f32(&self, r: usize) -> f32 {
@@ -459,21 +422,17 @@ impl X86Cpu {
             0x50..=0x57 => {
                 let r = ((opc - 0x50) | (rex_b << 3)) as usize;
                 let v = self.regs[r];
-                self.regs[4] -= 8;
-                self.w64(self.regs[4], v);
+                self.push64(v);
             }
             0x58..=0x5F => {
                 let r = ((opc - 0x58) | (rex_b << 3)) as usize;
-                let v = self.r64(self.regs[4]);
-                self.regs[4] += 8;
-                self.regs[r] = v;
+                self.regs[r] = self.pop64();
             }
             // CALL rel32 / JMP rel32 / JMP rel8 / RET
             0xE8 => {
                 let rel = self.fetch32() as i32 as i64;
                 let ret_pc = self.rip;
-                self.regs[4] -= 8;
-                self.w64(self.regs[4], ret_pc);
+                self.push64(ret_pc);
                 self.rip = (ret_pc as i64).wrapping_add(rel) as u64;
             }
             0xE9 => {
@@ -484,11 +443,7 @@ impl X86Cpu {
                 let rel = self.fetch8() as i8 as i64;
                 self.rip = (self.rip as i64).wrapping_add(rel) as u64;
             }
-            0xC3 => {
-                let ret_pc = self.r64(self.regs[4]);
-                self.regs[4] += 8;
-                self.rip = ret_pc;
-            }
+            0xC3 => self.rip = self.pop64(),
             // Jcc rel8
             0x70..=0x7F => {
                 let rel = self.fetch8() as i8 as i64;
@@ -498,21 +453,8 @@ impl X86Cpu {
             }
             // REP MOVSB
             0xA4 => {
-                if pf3 {
-                    let mut n = self.regs[1];
-                    let mut src = self.regs[6];
-                    let mut dst = self.regs[7];
-                    while n > 0 {
-                        let v = self.r8(src);
-                        self.w8(dst, v);
-                        src += 1;
-                        dst += 1;
-                        n -= 1;
-                    }
-                    self.regs[1] = 0;
-                    self.regs[6] = src;
-                    self.regs[7] = dst;
-                } else {
+                let count = if pf3 { let n = self.regs[1]; self.regs[1] = 0; n } else { 1 };
+                for _ in 0..count {
                     let v = self.r8(self.regs[6]);
                     self.w8(self.regs[7], v);
                     self.regs[6] += 1;
@@ -524,19 +466,18 @@ impl X86Cpu {
                 let sz = if opc == 0x88 { 1 } else { op_sz };
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                 let v = self.get_reg(reg, sz, has_rex);
-                if let Some(a) = ea { self.w_sz(a, sz, v); } else { self.set_reg(rm, sz, has_rex, v); }
+                self.rm_w(ea, rm, sz, has_rex, v);
             }
             0x8A | 0x8B => {
                 let sz = if opc == 0x8A { 1 } else { op_sz };
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                let v = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let v = self.rm_r(ea, rm, sz, has_rex);
                 self.set_reg(reg, sz, has_rex, v);
             }
             // LEA
             0x8D => {
                 let (reg, ea, _) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                let a = ea.expect("LEA requires memory operand");
-                self.set_reg(reg, op_sz, has_rex, a);
+                self.set_reg(reg, op_sz, has_rex, ea.expect("LEA requires memory operand"));
             }
             // MOV r, imm32/imm64
             0xB8..=0xBF => {
@@ -547,19 +488,18 @@ impl X86Cpu {
             // MOV r/m, imm
             0xC6 | 0xC7 => {
                 let sz = if opc == 0xC6 { 1 } else { op_sz };
-                let imm_len = match sz { 1 => 1, 2 => 2, _ => 4 };
-                let (_, ea, rm) = self.decode_modrm_imm(rex_r, rex_x, rex_b, fs_seg, imm_len);
+                let (_, ea, rm) = self.decode_modrm_imm(rex_r, rex_x, rex_b, fs_seg, sz.min(4) as u64);
                 let imm = match sz {
                     1 => self.fetch8() as u64,
                     2 => self.fetch16() as u64,
                     _ => self.fetch32() as i32 as i64 as u64,
                 };
-                if let Some(a) = ea { self.w_sz(a, sz, imm); } else { self.set_reg(rm, sz, has_rex, imm); }
+                self.rm_w(ea, rm, sz, has_rex, imm);
             }
             // MOVSXD r64, r/m32
             0x63 => {
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                let v = if let Some(a) = ea { self.r32(a) } else { self.get_reg(rm, 4, has_rex) as u32 };
+                let v = self.rm_r(ea, rm, 4, has_rex) as u32;
                 self.set_reg(reg, op_sz, has_rex, v as i32 as i64 as u64);
             }
             // XCHG r/m, r
@@ -567,43 +507,32 @@ impl X86Cpu {
                 let sz = if opc == 0x86 { 1 } else { op_sz };
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                 let a = self.get_reg(reg, sz, has_rex);
-                let b = if let Some(addr) = ea { self.r_sz(addr, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let b = self.rm_r(ea, rm, sz, has_rex);
                 self.set_reg(reg, sz, has_rex, b);
-                if let Some(addr) = ea { self.w_sz(addr, sz, a); } else { self.set_reg(rm, sz, has_rex, a); }
+                self.rm_w(ea, rm, sz, has_rex, a);
             }
             // CDQ / CQO / CWD
-            0x99 => {
-                if rex_w {
-                    self.regs[2] = ((self.regs[0] as i64) >> 63) as u64;
-                } else if p66 {
-                    let s = ((self.regs[0] as i16) >> 15) as u16;
-                    self.set_reg(2, 2, false, s as u64);
-                } else {
-                    let s = ((self.regs[0] as i32) >> 31) as u32;
-                    self.regs[2] = s as u64;
-                }
-            }
+            0x99 => match op_sz {
+                8 => self.regs[2] = ((self.regs[0] as i64) >> 63) as u64,
+                2 => self.set_reg(2, 2, false, ((self.regs[0] as i16) >> 15) as u16 as u64),
+                _ => self.regs[2] = ((self.regs[0] as i32) >> 31) as u32 as u64,
+            },
             // CBW / CWDE / CDQE
-            0x98 => {
-                if rex_w {
-                    self.regs[0] = (self.regs[0] as i32 as i64) as u64;
-                } else if p66 {
-                    let v = (self.regs[0] as i8 as i16) as u16;
-                    self.set_reg(0, 2, false, v as u64);
-                } else {
-                    self.regs[0] = (self.regs[0] as i16 as i32) as u32 as u64;
-                }
-            }
+            0x98 => match op_sz {
+                8 => self.regs[0] = (self.regs[0] as i32 as i64) as u64,
+                2 => self.set_reg(0, 2, false, (self.regs[0] as i8 as i16) as u16 as u64),
+                _ => self.regs[0] = (self.regs[0] as i16 as i32) as u32 as u64,
+            },
             // ALU r/m, r (ADD=00/01, OR=08/09, ADC=10/11, SBB=18/19, AND=20/21, SUB=28/29, XOR=30/31, CMP=38/39)
             0x00 | 0x01 | 0x08 | 0x09 | 0x10 | 0x11 | 0x18 | 0x19 | 0x20 | 0x21 | 0x28 | 0x29 | 0x30 | 0x31 | 0x38
             | 0x39 => {
                 let sz = if (opc & 1) == 0 { 1 } else { op_sz };
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                let dst = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let dst = self.rm_r(ea, rm, sz, has_rex);
                 let src = self.get_reg(reg, sz, has_rex);
                 let res = self.exec_alu(opc >> 3, dst, src, sz);
                 if (opc >> 3) != 7 {
-                    if let Some(a) = ea { self.w_sz(a, sz, res); } else { self.set_reg(rm, sz, has_rex, res); }
+                    self.rm_w(ea, rm, sz, has_rex, res);
                 }
             }
             // ALU r, r/m (ADD=02/03, OR=0A/0B, ADC=12/13, SBB=1A/1B, AND=22/23, SUB=2A/2B, XOR=32/33, CMP=3A/3B)
@@ -612,13 +541,13 @@ impl X86Cpu {
                 let sz = if (opc & 1) == 0 { 1 } else { op_sz };
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                 let dst = self.get_reg(reg, sz, has_rex);
-                let src = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let src = self.rm_r(ea, rm, sz, has_rex);
                 let res = self.exec_alu(opc >> 3, dst, src, sz);
                 if (opc >> 3) != 7 {
                     self.set_reg(reg, sz, has_rex, res);
                 }
             }
-            // XOR/AND/OR/ADD/SUB eax, imm32 (0x35 = xor eax, imm32; 0x25 = and; etc.)
+            // XOR/AND/OR/ADD/SUB eax, imm32
             0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D => {
                 let imm = if p66 && !rex_w { self.fetch16() as u64 } else { self.fetch32() as i32 as i64 as u64 };
                 let dst = self.get_reg(0, op_sz, has_rex);
@@ -637,21 +566,19 @@ impl X86Cpu {
                     0x83 => self.fetch8() as i8 as i64 as u64,
                     _ => if sz == 2 { self.fetch16() as u64 } else { self.fetch32() as i32 as i64 as u64 },
                 };
-                let dst = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let dst = self.rm_r(ea, rm, sz, has_rex);
                 let res = self.exec_alu(sub as u8, dst, imm, sz);
                 if sub != 7 {
-                    if let Some(a) = ea { self.w_sz(a, sz, res); } else { self.set_reg(rm, sz, has_rex, res); }
+                    self.rm_w(ea, rm, sz, has_rex, res);
                 }
             }
             // TEST r/m, r (0x84/0x85)
             0x84 | 0x85 => {
                 let sz = if opc == 0x84 { 1 } else { op_sz };
                 let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                let a = if let Some(addr) = ea { self.r_sz(addr, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let a = self.rm_r(ea, rm, sz, has_rex);
                 let b = self.get_reg(reg, sz, has_rex);
-                self.cf = false;
-                self.of = false;
-                self.set_zsp(a & b, sz);
+                self.alu_logic(a & b, sz);
             }
             // Shifts (0xC0/C1 imm8, 0xD0/D1 by 1, 0xD2/D3 by CL)
             0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 => {
@@ -662,25 +589,16 @@ impl X86Cpu {
                     0xD0 | 0xD1 => 1,
                     _ => (self.regs[1] & 0xFF) as u32,
                 };
-                let mask_cnt = if sz == 8 { 63 } else { 31 };
-                let c = cnt & mask_cnt;
-                let v = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let c = cnt & if sz == 8 { 63 } else { 31 };
+                let v = self.rm_r(ea, rm, sz, has_rex);
                 let bits = (sz as u32) * 8;
                 let wmask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
                 let res = if c == 0 {
                     v
                 } else {
-                    match sub {
-                        4 => {
-                            let r = (v.wrapping_shl(c)) & wmask;
-                            self.set_zsp(r, sz);
-                            r
-                        }
-                        5 => {
-                            let r = (v & wmask).wrapping_shr(c);
-                            self.set_zsp(r, sz);
-                            r
-                        }
+                    let r = match sub {
+                        4 => (v.wrapping_shl(c)) & wmask,
+                        5 => (v & wmask).wrapping_shr(c),
                         7 => {
                             let sv: i64 = match sz {
                                 1 => (v as i8) as i64,
@@ -688,20 +606,20 @@ impl X86Cpu {
                                 4 => (v as i32) as i64,
                                 _ => v as i64,
                             };
-                            let r = ((sv.wrapping_shr(c)) as u64) & wmask;
-                            self.set_zsp(r, sz);
-                            r
+                            ((sv.wrapping_shr(c)) as u64) & wmask
                         }
                         _ => panic!("unhandled shift sub={sub} at {start_pc:#x}"),
-                    }
+                    };
+                    self.set_zsp(r, sz);
+                    r
                 };
-                if let Some(a) = ea { self.w_sz(a, sz, res); } else { self.set_reg(rm, sz, has_rex, res); }
+                self.rm_w(ea, rm, sz, has_rex, res);
             }
             // Group 3 (0xF6/0xF7): TEST imm, NOT, NEG, MUL, IMUL, DIV, IDIV
             0xF6 | 0xF7 => {
                 let sz = if opc == 0xF6 { 1 } else { op_sz };
                 let (sub, ea, rm) = self.decode_modrm(0, rex_x, rex_b, fs_seg);
-                let v = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                let v = self.rm_r(ea, rm, sz, has_rex);
                 match sub {
                     0 | 1 => {
                         let imm = match sz {
@@ -709,154 +627,93 @@ impl X86Cpu {
                             2 => self.fetch16() as u64,
                             _ => self.fetch32() as i32 as i64 as u64,
                         };
-                        self.cf = false;
-                        self.of = false;
-                        self.set_zsp(v & imm, sz);
+                        self.alu_logic(v & imm, sz);
                     }
-                    2 => {
-                        let r = !v;
-                        if let Some(a) = ea { self.w_sz(a, sz, r); } else { self.set_reg(rm, sz, has_rex, r); }
-                    }
+                    2 => self.rm_w(ea, rm, sz, has_rex, !v),
                     3 => {
                         let r = self.alu_sub(0, v, false, sz);
-                        if let Some(a) = ea { self.w_sz(a, sz, r); } else { self.set_reg(rm, sz, has_rex, r); }
+                        self.rm_w(ea, rm, sz, has_rex, r);
                     }
                     4 => {
-                        // MUL
-                        match sz {
-                            1 => {
-                                let p = ((self.regs[0] & 0xFF) as u16) * ((v & 0xFF) as u16);
-                                self.set_reg(0, 2, false, p as u64);
-                                self.cf = (p >> 8) != 0;
-                                self.of = self.cf;
-                            }
-                            2 => {
-                                let p = ((self.regs[0] & 0xFFFF) as u32) * ((v & 0xFFFF) as u32);
-                                self.set_reg(0, 2, false, p as u64);
-                                self.set_reg(2, 2, false, (p >> 16) as u64);
-                                self.cf = (p >> 16) != 0;
-                                self.of = self.cf;
-                            }
-                            4 => {
-                                let p = ((self.regs[0] & 0xFFFF_FFFF) as u64) * ((v & 0xFFFF_FFFF) as u64);
-                                self.regs[0] = p & 0xFFFF_FFFF;
-                                self.regs[2] = p >> 32;
-                                self.cf = (p >> 32) != 0;
-                                self.of = self.cf;
-                            }
-                            _ => {
-                                let p = (self.regs[0] as u128) * (v as u128);
-                                self.regs[0] = p as u64;
-                                self.regs[2] = (p >> 64) as u64;
-                                self.cf = (p >> 64) != 0;
-                                self.of = self.cf;
-                            }
-                        }
+                        let (lo, hi, ovf) = match sz {
+                            1 => { let p = ((self.regs[0] & 0xFF) * (v & 0xFF)) as u64; (p, 0, (p >> 8) != 0) }
+                            2 => { let p = (self.regs[0] & 0xFFFF) * (v & 0xFFFF); (p, p >> 16, (p >> 16) != 0) }
+                            4 => { let p = (self.regs[0] & 0xFFFF_FFFF) * (v & 0xFFFF_FFFF); (p & 0xFFFF_FFFF, p >> 32, (p >> 32) != 0) }
+                            _ => { let p = (self.regs[0] as u128) * (v as u128); (p as u64, (p >> 64) as u64, (p >> 64) != 0) }
+                        };
+                        self.set_reg(0, if sz == 1 { 2 } else { sz }, false, lo);
+                        if sz > 1 { self.set_reg(2, sz, false, hi); }
+                        self.cf = ovf;
+                        self.of = ovf;
                     }
                     5 => {
-                        // IMUL 1-operand
-                        match sz {
-                            1 => {
-                                let p = (self.regs[0] as i8 as i16) * (v as i8 as i16);
-                                self.set_reg(0, 2, false, p as u16 as u64);
-                                self.cf = (p as i8 as i16) != p;
-                                self.of = self.cf;
-                            }
-                            2 => {
-                                let p = (self.regs[0] as i16 as i32) * (v as i16 as i32);
-                                self.set_reg(0, 2, false, p as u16 as u64);
-                                self.set_reg(2, 2, false, ((p >> 16) as u16) as u64);
-                                self.cf = (p as i16 as i32) != p;
-                                self.of = self.cf;
-                            }
-                            4 => {
-                                let p = (self.regs[0] as i32 as i64) * (v as i32 as i64);
-                                self.regs[0] = (p as u32) as u64;
-                                self.regs[2] = ((p >> 32) as u32) as u64;
-                                self.cf = (p as i32 as i64) != p;
-                                self.of = self.cf;
-                            }
-                            _ => {
-                                let p = (self.regs[0] as i64 as i128) * (v as i64 as i128);
-                                self.regs[0] = p as u64;
-                                self.regs[2] = (p >> 64) as u64;
-                                self.cf = (p as i64 as i128) != p;
-                                self.of = self.cf;
-                            }
-                        }
+                        let (lo, hi, ovf) = match sz {
+                            1 => { let p = (self.regs[0] as i8 as i16) * (v as i8 as i16); (p as u16 as u64, 0, (p as i8 as i16) != p) }
+                            2 => { let p = (self.regs[0] as i16 as i32) * (v as i16 as i32); (p as u16 as u64, (p >> 16) as u16 as u64, (p as i16 as i32) != p) }
+                            4 => { let p = (self.regs[0] as i32 as i64) * (v as i32 as i64); (p as u32 as u64, (p >> 32) as u32 as u64, (p as i32 as i64) != p) }
+                            _ => { let p = (self.regs[0] as i64 as i128) * (v as i64 as i128); (p as u64, (p >> 64) as u64, (p as i64 as i128) != p) }
+                        };
+                        self.set_reg(0, if sz == 1 { 2 } else { sz }, false, lo);
+                        if sz > 1 { self.set_reg(2, sz, false, hi); }
+                        self.cf = ovf;
+                        self.of = ovf;
                     }
-                    6 => {
-                        // DIV
-                        match sz {
-                            1 => {
-                                let n = (self.regs[0] & 0xFFFF) as u16;
-                                let d = (v & 0xFF) as u16;
-                                let q = (n / d) as u8;
-                                let r = (n % d) as u8;
-                                self.set_reg(0, 2, false, (q as u64) | ((r as u64) << 8));
-                            }
-                            2 => {
-                                let n = ((self.regs[2] & 0xFFFF) << 16) | (self.regs[0] & 0xFFFF);
-                                let d = v & 0xFFFF;
-                                self.set_reg(0, 2, false, n / d);
-                                self.set_reg(2, 2, false, n % d);
-                            }
-                            4 => {
-                                let n = ((self.regs[2] & 0xFFFF_FFFF) << 32) | (self.regs[0] & 0xFFFF_FFFF);
-                                let d = v & 0xFFFF_FFFF;
-                                self.regs[0] = (n / d) & 0xFFFF_FFFF;
-                                self.regs[2] = (n % d) & 0xFFFF_FFFF;
-                            }
-                            _ => {
-                                let n = ((self.regs[2] as u128) << 64) | (self.regs[0] as u128);
-                                let d = v as u128;
-                                self.regs[0] = (n / d) as u64;
-                                self.regs[2] = (n % d) as u64;
-                            }
+                    6 => match sz {
+                        1 => {
+                            let (n, d) = ((self.regs[0] & 0xFFFF) as u16, (v & 0xFF) as u16);
+                            self.set_reg(0, 2, false, ((n / d) as u8 as u64) | (((n % d) as u8 as u64) << 8));
                         }
-                    }
-                    7 => {
-                        // IDIV
-                        match sz {
-                            1 => {
-                                let n = self.regs[0] as i16;
-                                let d = v as i8 as i16;
-                                let q = (n / d) as i8 as u8;
-                                let r = (n % d) as i8 as u8;
-                                self.set_reg(0, 2, false, (q as u64) | ((r as u64) << 8));
-                            }
-                            2 => {
-                                let n = (((self.regs[2] as u16) as u32) << 16 | (self.regs[0] as u16) as u32) as i32;
-                                let d = v as i16 as i32;
-                                self.set_reg(0, 2, false, (n / d) as i16 as u16 as u64);
-                                self.set_reg(2, 2, false, (n % d) as i16 as u16 as u64);
-                            }
-                            4 => {
-                                let n = (((self.regs[2] as u32) as u64) << 32 | (self.regs[0] as u32) as u64) as i64;
-                                let d = v as i32 as i64;
-                                self.regs[0] = ((n / d) as i32 as u32) as u64;
-                                self.regs[2] = ((n % d) as i32 as u32) as u64;
-                            }
-                            _ => {
-                                let n = (((self.regs[2] as u128) << 64) | (self.regs[0] as u128)) as i128;
-                                let d = v as i64 as i128;
-                                self.regs[0] = (n / d) as i64 as u64;
-                                self.regs[2] = (n % d) as i64 as u64;
-                            }
+                        2 => {
+                            let (n, d) = (((self.regs[2] & 0xFFFF) << 16) | (self.regs[0] & 0xFFFF), v & 0xFFFF);
+                            self.set_reg(0, 2, false, n / d);
+                            self.set_reg(2, 2, false, n % d);
                         }
-                    }
+                        4 => {
+                            let (n, d) = (((self.regs[2] & 0xFFFF_FFFF) << 32) | (self.regs[0] & 0xFFFF_FFFF), v & 0xFFFF_FFFF);
+                            self.regs[0] = (n / d) & 0xFFFF_FFFF;
+                            self.regs[2] = (n % d) & 0xFFFF_FFFF;
+                        }
+                        _ => {
+                            let (n, d) = (((self.regs[2] as u128) << 64) | (self.regs[0] as u128), v as u128);
+                            self.regs[0] = (n / d) as u64;
+                            self.regs[2] = (n % d) as u64;
+                        }
+                    },
+                    7 => match sz {
+                        1 => {
+                            let (n, d) = (self.regs[0] as i16, v as i8 as i16);
+                            self.set_reg(0, 2, false, ((n / d) as i8 as u8 as u64) | (((n % d) as i8 as u8 as u64) << 8));
+                        }
+                        2 => {
+                            let n = (((self.regs[2] as u16) as u32) << 16 | (self.regs[0] as u16) as u32) as i32;
+                            let d = v as i16 as i32;
+                            self.set_reg(0, 2, false, (n / d) as i16 as u16 as u64);
+                            self.set_reg(2, 2, false, (n % d) as i16 as u16 as u64);
+                        }
+                        4 => {
+                            let n = (((self.regs[2] as u32) as u64) << 32 | (self.regs[0] as u32) as u64) as i64;
+                            let d = v as i32 as i64;
+                            self.regs[0] = ((n / d) as i32 as u32) as u64;
+                            self.regs[2] = ((n % d) as i32 as u32) as u64;
+                        }
+                        _ => {
+                            let n = (((self.regs[2] as u128) << 64) | (self.regs[0] as u128)) as i128;
+                            let d = v as i64 as i128;
+                            self.regs[0] = (n / d) as i64 as u64;
+                            self.regs[2] = (n % d) as i64 as u64;
+                        }
+                    },
                     _ => unreachable!(),
                 }
             }
             // Group 5 (0xFF): CALL r/m64 (/2), JMP r/m64 (/4)
             0xFF => {
                 let (sub, ea, rm) = self.decode_modrm(0, rex_x, rex_b, fs_seg);
-                let target = if let Some(a) = ea { self.r64(a) } else { self.regs[rm] };
+                let target = self.rm_r(ea, rm, 8, true);
                 match sub {
                     2 => {
                         let ret_pc = self.rip;
-                        self.regs[4] -= 8;
-                        self.w64(self.regs[4], ret_pc);
+                        self.push64(ret_pc);
                         self.rip = target;
                     }
                     4 => self.rip = target,
@@ -867,73 +724,54 @@ impl X86Cpu {
             0x0F => {
                 let op2 = self.fetch8();
                 match op2 {
-                    // UD2
                     0x0B => panic!("hit UD2 trap at {start_pc:#x}"),
-                    // Jcc rel32
                     0x80..=0x8F => {
                         let rel = self.fetch32() as i32 as i64;
                         if self.eval_cc(op2 - 0x80) {
                             self.rip = (self.rip as i64).wrapping_add(rel) as u64;
                         }
                     }
-                    // SETcc r/m8
                     0x90..=0x9F => {
                         let (_, ea, rm) = self.decode_modrm(0, rex_x, rex_b, fs_seg);
                         let v = u64::from(self.eval_cc(op2 - 0x90));
-                        if let Some(a) = ea { self.w8(a, v as u8); } else { self.set_reg(rm, 1, has_rex, v); }
+                        self.rm_w(ea, rm, 1, has_rex, v);
                     }
-                    // CMOVcc r, r/m
                     0x40..=0x4F => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let v = if let Some(a) = ea { self.r_sz(a, op_sz) } else { self.get_reg(rm, op_sz, has_rex) };
+                        let v = self.rm_r(ea, rm, op_sz, has_rex);
                         if self.eval_cc(op2 - 0x40) {
                             self.set_reg(reg, op_sz, has_rex, v);
                         }
                     }
-                    // IMUL r, r/m
                     0xAF => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         let a = self.get_reg(reg, op_sz, has_rex);
-                        let b = if let Some(addr) = ea { self.r_sz(addr, op_sz) } else { self.get_reg(rm, op_sz, has_rex) };
+                        let b = self.rm_r(ea, rm, op_sz, has_rex);
                         let (res, ovf) = match op_sz {
-                            2 => {
-                                let p = (a as i16 as i32) * (b as i16 as i32);
-                                (p as u16 as u64, (p as i16 as i32) != p)
-                            }
-                            4 => {
-                                let p = (a as i32 as i64) * (b as i32 as i64);
-                                (p as u32 as u64, (p as i32 as i64) != p)
-                            }
-                            _ => {
-                                let p = (a as i64 as i128) * (b as i64 as i128);
-                                (p as u64, (p as i64 as i128) != p)
-                            }
+                            2 => { let p = (a as i16 as i32) * (b as i16 as i32); (p as u16 as u64, (p as i16 as i32) != p) }
+                            4 => { let p = (a as i32 as i64) * (b as i32 as i64); (p as u32 as u64, (p as i32 as i64) != p) }
+                            _ => { let p = (a as i64 as i128) * (b as i64 as i128); (p as u64, (p as i64 as i128) != p) }
                         };
                         self.cf = ovf;
                         self.of = ovf;
                         self.set_reg(reg, op_sz, has_rex, res);
                     }
-                    // MOVZX r, r/m8 (0xB6) / MOVZX r, r/m16 (0xB7)
-                    0xB6 | 0xB7 => {
-                        let src_sz = if op2 == 0xB6 { 1 } else { 2 };
+                    0xB6 | 0xB7 | 0xBE | 0xBF => {
+                        let src_sz = if (op2 & 1) == 0 { 1 } else { 2 };
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let v = if let Some(a) = ea { self.r_sz(a, src_sz) } else { self.get_reg(rm, src_sz, has_rex) };
-                        self.set_reg(reg, op_sz, has_rex, v);
+                        let v = self.rm_r(ea, rm, src_sz, has_rex);
+                        let out = if op2 >= 0xBE {
+                            if src_sz == 1 { (v as i8 as i64) as u64 } else { (v as i16 as i64) as u64 }
+                        } else {
+                            v
+                        };
+                        self.set_reg(reg, op_sz, has_rex, out);
                     }
-                    // MOVSX r, r/m8 (0xBE) / MOVSX r, r/m16 (0xBF)
-                    0xBE | 0xBF => {
-                        let src_sz = if op2 == 0xBE { 1 } else { 2 };
-                        let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let v = if let Some(a) = ea { self.r_sz(a, src_sz) } else { self.get_reg(rm, src_sz, has_rex) };
-                        let sv = if src_sz == 1 { (v as i8 as i64) as u64 } else { (v as i16 as i64) as u64 };
-                        self.set_reg(reg, op_sz, has_rex, sv);
-                    }
-                    // SHLD r/m64, r64, CL (0xA5) / SHRD r/m64, r64, CL (0xAD)
                     0xA5 | 0xAD => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         assert_eq!(op_sz, 8);
                         let c = (self.regs[1] & 63) as u32;
-                        let dst = if let Some(a) = ea { self.r64(a) } else { self.regs[rm] };
+                        let dst = self.rm_r(ea, rm, 8, true);
                         let src = self.regs[reg];
                         let res = if c == 0 {
                             dst
@@ -942,62 +780,53 @@ impl X86Cpu {
                         } else {
                             (dst >> c) | (src << (64 - c))
                         };
-                        if let Some(a) = ea { self.w64(a, res); } else { self.regs[rm] = res; }
+                        self.rm_w(ea, rm, 8, true, res);
                     }
-                    // XADD (0xC0/0xC1)
                     0xC0 | 0xC1 => {
                         let sz = if op2 == 0xC0 { 1 } else { op_sz };
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let dst = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                        let dst = self.rm_r(ea, rm, sz, has_rex);
                         let src = self.get_reg(reg, sz, has_rex);
                         let sum = self.alu_add(dst, src, false, sz);
                         self.set_reg(reg, sz, has_rex, dst);
-                        if let Some(a) = ea { self.w_sz(a, sz, sum); } else { self.set_reg(rm, sz, has_rex, sum); }
+                        self.rm_w(ea, rm, sz, has_rex, sum);
                     }
-                    // CMPXCHG (0xB0/0xB1)
                     0xB0 | 0xB1 => {
                         let sz = if op2 == 0xB0 { 1 } else { op_sz };
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let dst = if let Some(a) = ea { self.r_sz(a, sz) } else { self.get_reg(rm, sz, has_rex) };
+                        let dst = self.rm_r(ea, rm, sz, has_rex);
                         let acc = self.get_reg(0, sz, has_rex);
                         self.alu_sub(acc, dst, false, sz);
                         if self.zf {
                             let src = self.get_reg(reg, sz, has_rex);
-                            if let Some(a) = ea { self.w_sz(a, sz, src); } else { self.set_reg(rm, sz, has_rex, src); }
+                            self.rm_w(ea, rm, sz, has_rex, src);
                         } else {
                             self.set_reg(0, sz, has_rex, dst);
                         }
                     }
-                    // CMPXCHG16B (0x48 0x0F 0xC7 /1)
                     0xC7 => {
                         let (sub, ea, _) = self.decode_modrm(0, rex_x, rex_b, fs_seg);
                         assert_eq!(sub, 1);
                         let a = ea.expect("cmpxchg16b needs memory");
-                        let lo = self.r64(a);
-                        let hi = self.r64(a + 8);
+                        let (lo, hi) = (self.r64(a), self.r64(a + 8));
                         if lo == self.regs[0] && hi == self.regs[2] {
                             self.zf = true;
-                            self.w64(a, self.regs[3]); // rbx
-                            self.w64(a + 8, self.regs[1]); // rcx
+                            self.w64(a, self.regs[3]);
+                            self.w64(a + 8, self.regs[1]);
                         } else {
                             self.zf = false;
                             self.regs[0] = lo;
                             self.regs[2] = hi;
                         }
                     }
-                    // MFENCE (0x0F 0xAE 0xF0)
-                    0xAE => {
-                        let m = self.fetch8();
-                        assert_eq!(m, 0xF0, "unexpected 0F AE {m:#x}");
-                    }
-                    // SSE2: MOVSS (F3 0F 10/11) / MOVSD (F2 0F 10/11)
+                    0xAE => assert_eq!(self.fetch8(), 0xF0, "unexpected 0F AE"),
                     0x10 => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         if pf2 {
-                            let v = if let Some(a) = ea { f64::from_bits(self.r64(a)) } else { self.xmm_f64(rm) };
+                            let v = self.xmm_r64(ea, rm);
                             self.set_xmm_f64(reg, v);
                         } else {
-                            let v = if let Some(a) = ea { f32::from_bits(self.r32(a)) } else { self.xmm_f32(rm) };
+                            let v = self.xmm_r32(ea, rm);
                             self.set_xmm_f32(reg, v);
                         }
                     }
@@ -1011,104 +840,60 @@ impl X86Cpu {
                             if let Some(a) = ea { self.w32(a, v.to_bits()); } else { self.set_xmm_f32(rm, v); }
                         }
                     }
-                    // SSE2: ADD (58), MUL (59), SUB (5C), DIV (5E), SQRT (51)
                     0x58 | 0x59 | 0x5C | 0x5E | 0x51 => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         if pf2 {
-                            let a = self.xmm_f64(reg);
-                            let b = if let Some(ad) = ea { f64::from_bits(self.r64(ad)) } else { self.xmm_f64(rm) };
-                            let r = match op2 {
-                                0x58 => a + b,
-                                0x59 => a * b,
-                                0x5C => a - b,
-                                0x5E => a / b,
-                                _ => b.sqrt(),
-                            };
+                            let (a, b) = (self.xmm_f64(reg), self.xmm_r64(ea, rm));
+                            let r = match op2 { 0x58 => a + b, 0x59 => a * b, 0x5C => a - b, 0x5E => a / b, _ => b.sqrt() };
                             self.set_xmm_f64(reg, r);
                         } else {
-                            let a = self.xmm_f32(reg);
-                            let b = if let Some(ad) = ea { f32::from_bits(self.r32(ad)) } else { self.xmm_f32(rm) };
-                            let r = match op2 {
-                                0x58 => a + b,
-                                0x59 => a * b,
-                                0x5C => a - b,
-                                0x5E => a / b,
-                                _ => b.sqrt(),
-                            };
+                            let (a, b) = (self.xmm_f32(reg), self.xmm_r32(ea, rm));
+                            let r = match op2 { 0x58 => a + b, 0x59 => a * b, 0x5C => a - b, 0x5E => a / b, _ => b.sqrt() };
                             self.set_xmm_f32(reg, r);
                         }
                     }
-                    // UCOMISS (0F 2E) / UCOMISD (66 0F 2E)
                     0x2E => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         let (nan, lt, eq) = if p66 {
-                            let a = self.xmm_f64(reg);
-                            let b = if let Some(ad) = ea { f64::from_bits(self.r64(ad)) } else { self.xmm_f64(rm) };
+                            let (a, b) = (self.xmm_f64(reg), self.xmm_r64(ea, rm));
                             (a.is_nan() || b.is_nan(), a < b, a == b)
                         } else {
-                            let a = self.xmm_f32(reg);
-                            let b = if let Some(ad) = ea { f32::from_bits(self.r32(ad)) } else { self.xmm_f32(rm) };
+                            let (a, b) = (self.xmm_f32(reg), self.xmm_r32(ea, rm));
                             (a.is_nan() || b.is_nan(), a < b, a == b)
                         };
                         self.of = false;
                         self.sf = false;
-                        if nan {
-                            self.zf = true;
-                            self.pf = true;
-                            self.cf = true;
-                        } else if eq {
-                            self.zf = true;
-                            self.pf = false;
-                            self.cf = false;
-                        } else if lt {
-                            self.zf = false;
-                            self.pf = false;
-                            self.cf = true;
-                        } else {
-                            self.zf = false;
-                            self.pf = false;
-                            self.cf = false;
-                        }
+                        (self.zf, self.pf, self.cf) = if nan { (true, true, true) } else if eq { (true, false, false) } else if lt { (false, false, true) } else { (false, false, false) };
                     }
-                    // CVTSI2SS/SD (F3/F2 0F 2A)
                     0x2A => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let iv = if let Some(a) = ea { self.r_sz(a, op_sz) } else { self.get_reg(rm, op_sz, has_rex) };
+                        let iv = self.rm_r(ea, rm, op_sz, has_rex);
                         let sv: i64 = if rex_w { iv as i64 } else { (iv as i32) as i64 };
                         if pf2 { self.set_xmm_f64(reg, sv as f64); } else { self.set_xmm_f32(reg, sv as f32); }
                     }
-                    // CVTTSS2SI/SD2SI (F3/F2 0F 2C)
                     0x2C => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let sv: i64 = if pf2 {
-                            let f = if let Some(a) = ea { f64::from_bits(self.r64(a)) } else { self.xmm_f64(rm) };
-                            f as i64
-                        } else {
-                            let f = if let Some(a) = ea { f32::from_bits(self.r32(a)) } else { self.xmm_f32(rm) };
-                            f as i64
-                        };
+                        let sv = if pf2 { self.xmm_r64(ea, rm) as i64 } else { self.xmm_r32(ea, rm) as i64 };
                         self.set_reg(reg, op_sz, has_rex, sv as u64);
                     }
-                    // CVTSS2SD (F3 0F 5A) / CVTSD2SS (F2 0F 5A)
                     0x5A => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         if pf2 {
-                            let f = if let Some(a) = ea { f64::from_bits(self.r64(a)) } else { self.xmm_f64(rm) };
-                            self.set_xmm_f32(reg, f as f32);
+                            let v = self.xmm_r64(ea, rm) as f32;
+                            self.set_xmm_f32(reg, v);
                         } else {
-                            let f = if let Some(a) = ea { f32::from_bits(self.r32(a)) } else { self.xmm_f32(rm) };
-                            self.set_xmm_f64(reg, f as f64);
+                            let v = self.xmm_r32(ea, rm) as f64;
+                            self.set_xmm_f64(reg, v);
                         }
                     }
-                    // MOVD/MOVQ xmm, r/m (66 0F 6E)
                     0x6E => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
                         self.xmm[reg] = [0u8; 16];
                         if rex_w {
-                            let v = if let Some(a) = ea { self.r64(a) } else { self.regs[rm] };
+                            let v = self.rm_r(ea, rm, 8, true);
                             self.xmm[reg][0..8].copy_from_slice(&v.to_le_bytes());
                         } else {
-                            let v = if let Some(a) = ea { self.r32(a) } else { self.regs[rm] as u32 };
+                            let v = self.rm_r(ea, rm, 4, true) as u32;
                             self.xmm[reg][0..4].copy_from_slice(&v.to_le_bytes());
                         }
                     }
@@ -1119,34 +904,22 @@ impl X86Cpu {
         }
     }
 
+    fn alu_logic(&mut self, r: u64, sz: u8) -> u64 {
+        self.cf = false;
+        self.of = false;
+        self.set_zsp(r, sz);
+        r
+    }
+
     fn exec_alu(&mut self, op: u8, dst: u64, src: u64, sz: u8) -> u64 {
         match op {
             0 => self.alu_add(dst, src, false, sz),
-            1 => {
-                let r = dst | src;
-                self.cf = false;
-                self.of = false;
-                self.set_zsp(r, sz);
-                r
-            }
+            1 => self.alu_logic(dst | src, sz),
             2 => self.alu_add(dst, src, self.cf, sz),
             3 => self.alu_sub(dst, src, self.cf, sz),
-            4 => {
-                let r = dst & src;
-                self.cf = false;
-                self.of = false;
-                self.set_zsp(r, sz);
-                r
-            }
-            5 => self.alu_sub(dst, src, false, sz),
-            6 => {
-                let r = dst ^ src;
-                self.cf = false;
-                self.of = false;
-                self.set_zsp(r, sz);
-                r
-            }
-            7 => self.alu_sub(dst, src, false, sz),
+            4 => self.alu_logic(dst & src, sz),
+            5 | 7 => self.alu_sub(dst, src, false, sz),
+            6 => self.alu_logic(dst ^ src, sz),
             _ => unreachable!(),
         }
     }
@@ -1188,6 +961,25 @@ fn push_op(fb: &mut FuncBuilder<'_>, code: u8, ty: u8, flags: u16, d: u32, a: u3
     fb.m.push(Op { code, ty, flags, d, a, b });
 }
 
+fn op_s(fb: &mut FuncBuilder<'_>, code: u8, ty: u8, flags: u16, a: u32, b: u32) -> u32 {
+    let sz = match ty {
+        TY_I8 => 1,
+        TY_I16 => 2,
+        TY_I32 | TY_F32 => 4,
+        TY_I128 => 16,
+        _ => 8,
+    };
+    let d = fb.slot_bytes(sz, sz);
+    push_op(fb, code, ty, flags, d, a, b);
+    d
+}
+
+fn op_b(fb: &mut FuncBuilder<'_>, code: u8, ty: u8, flags: u16, a: u32, b: u32) -> u32 {
+    let d = fb.slot_bytes(1, 1);
+    push_op(fb, code, ty, flags, d, a, b);
+    d
+}
+
 fn c64(fb: &mut FuncBuilder<'_>, v: u64) -> u32 {
     let s = fb.slot_bytes(8, 8);
     fb.konst(TY_I64, s, v);
@@ -1200,11 +992,30 @@ fn c32(fb: &mut FuncBuilder<'_>, v: u32) -> u32 {
     s
 }
 
+fn cf64(fb: &mut FuncBuilder<'_>, v: f64) -> u32 {
+    let s = fb.slot_bytes(8, 8);
+    fb.konst(TY_F64, s, v.to_bits());
+    s
+}
+
 fn c128(fb: &mut FuncBuilder<'_>, v: u128) -> u32 {
     let s = fb.slot_bytes(16, 16);
     fb.konst(TY_I64, s, v as u64);
     fb.konst(TY_I64, s + 8, (v >> 64) as u64);
     s
+}
+
+fn assert_objdump_clean(bytes: &[u8], tag: &str) {
+    let objdump = llvm_tool("llvm-objdump");
+    if objdump.exists() {
+        let path = std::env::temp_dir().join(format!("concorde_x86_{tag}.elf"));
+        std::fs::write(&path, bytes).unwrap();
+        let od = Command::new(&objdump).args(["-d", path.to_str().unwrap()]).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(od.status.success());
+        let dis = String::from_utf8_lossy(&od.stdout);
+        assert_has_none(&dis, &["<unknown>", "(bad)"], tag);
+    }
 }
 
 // ============================================================================
@@ -1222,45 +1033,28 @@ fn x86_exec_int_arith_and_div_rem() {
         let mut fb = FuncBuilder::new(&mut m, f, 0);
         let a = c64(&mut fb, 100_000_000_007);
         let c = c64(&mut fb, 97);
-        let sum = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, sum, a, c);
-        let diff = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_SUB, TY_I64, 0, diff, sum, c);
-        let prod = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_MUL, TY_I64, 0, prod, c, c);
-        let quot = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_UDIV, TY_I64, 0, quot, a, c);
-        let rem = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_UREM, TY_I64, 0, rem, a, c);
+        let sum = op_s(&mut fb, OP_ADD, TY_I64, 0, a, c);
+        let diff = op_s(&mut fb, OP_SUB, TY_I64, 0, sum, c);
+        let prod = op_s(&mut fb, OP_MUL, TY_I64, 0, c, c);
+        let quot = op_s(&mut fb, OP_UDIV, TY_I64, 0, a, c);
+        let rem = op_s(&mut fb, OP_UREM, TY_I64, 0, a, c);
         let neg = c64(&mut fb, (-1000i64) as u64);
         let seven = c64(&mut fb, 7);
-        let sq = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_SDIV, TY_I64, 0, sq, neg, seven);
-        let sr = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_SREM, TY_I64, 0, sr, neg, seven);
+        let sq = op_s(&mut fb, OP_SDIV, TY_I64, 0, neg, seven);
+        let sr = op_s(&mut fb, OP_SREM, TY_I64, 0, neg, seven);
         let sh = c64(&mut fb, 3);
-        let shl = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_SHL, TY_I64, 0, shl, prod, sh);
-        let ashr = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ASHR, TY_I64, 0, ashr, neg, sh);
+        let shl = op_s(&mut fb, OP_SHL, TY_I64, 0, prod, sh);
+        let ashr = op_s(&mut fb, OP_ASHR, TY_I64, 0, neg, sh);
 
-        let t1 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, t1, quot, rem);
-        let t2 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, t2, t1, shl);
-        let t3 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, t3, t2, sq);
-        let t4 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, t4, t3, sr);
-        let t5 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, t5, t4, ashr);
-        let t6 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_XOR, TY_I64, 0, t6, t5, diff);
+        let mut acc = quot;
+        for s in [rem, shl, sq, sr, ashr] {
+            acc = op_s(&mut fb, OP_ADD, TY_I64, 0, acc, s);
+        }
+        let t6 = op_s(&mut fb, OP_XOR, TY_I64, 0, acc, diff);
         ret_int(&mut fb, TY_I64, t6);
         fb.finish();
     }
     let (rax, _) = run_x86_elf(&mut m);
-
     let expected = (100_000_000_007u64 / 97)
         .wrapping_add(100_000_000_007u64 % 97)
         .wrapping_add((97u64 * 97) << 3)
@@ -1284,31 +1078,22 @@ fn x86_exec_i128_full() {
         let mut fb = FuncBuilder::new(&mut m, f, 0);
         let a = c128(&mut fb, va);
         let c = c128(&mut fb, vb);
-        let sum = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_ADD, TY_I128, 0, sum, a, c);
-        let diff = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_SUB, TY_I128, 0, diff, sum, c);
-        let prod = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_MUL, TY_I128, 0, prod, diff, c);
+        let sum = op_s(&mut fb, OP_ADD, TY_I128, 0, a, c);
+        let diff = op_s(&mut fb, OP_SUB, TY_I128, 0, sum, c);
+        let prod = op_s(&mut fb, OP_MUL, TY_I128, 0, diff, c);
         let sh1 = c64(&mut fb, 13);
-        let s1 = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_SHL, TY_I128, 0, s1, prod, sh1);
+        let s1 = op_s(&mut fb, OP_SHL, TY_I128, 0, prod, sh1);
         let sh2 = c64(&mut fb, 70);
-        let s2 = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_LSHR, TY_I128, 0, s2, prod, sh2);
+        let s2 = op_s(&mut fb, OP_LSHR, TY_I128, 0, prod, sh2);
         let neg_v = c128(&mut fb, (-1234567890123456789012345i128) as u128);
-        let s3 = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_ASHR, TY_I128, 0, s3, neg_v, sh2);
-        let out1 = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_XOR, TY_I128, 0, out1, s1, s2);
-        let out2 = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_ADD, TY_I128, 0, out2, out1, s3);
+        let s3 = op_s(&mut fb, OP_ASHR, TY_I128, 0, neg_v, sh2);
+        let out1 = op_s(&mut fb, OP_XOR, TY_I128, 0, s1, s2);
+        let out2 = op_s(&mut fb, OP_ADD, TY_I128, 0, out1, s3);
         ret_int(&mut fb, TY_I128, out2);
         fb.finish();
     }
     let (rax, rdx) = run_x86_elf(&mut m);
     let got = (rax as u128) | ((rdx as u128) << 64);
-
     let prod_e = va.wrapping_mul(vb);
     let expected = ((prod_e << 13) ^ (prod_e >> 70))
         .wrapping_add(((-1234567890123456789012345i128) >> 70) as u128);
@@ -1334,40 +1119,31 @@ fn x86_exec_overflow_and_br_ovf() {
         push_op(&mut fb, OP_MULOVF_S, TY_I128, 0, mul128, big128, big128);
 
         let imax = c64(&mut fb, i64::MAX as u64);
-        let ssum = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADDOVF_S, TY_I64, 2, ssum, imax, one64);
+        let _ssum = op_s(&mut fb, OP_ADDOVF_S, TY_I64, 2, imax, one64);
         let b_ovf = fb.m.new_block();
         push_op(&mut fb, OP_BR_OVF, TY_I8, 2, 0, b_ovf.0, 0);
         let bad = c64(&mut fb, 0xBAD);
         ret_int(&mut fb, TY_I64, bad);
 
         fb.m.place_block(b_ovf);
-    // Test OP_ICMP_* sub=1 & OP_JMP_* sub=1 (signed negative i8 < 10 and unsigned u64 == 3!)
-    let neg5 = fb.slot_bytes(1, 1);
-    fb.konst(TY_I8, neg5, (-5i8 as u8) as u64);
-    let slt_ok = fb.slot_bytes(1, 1);
-    push_op(&mut fb, OP_ICMP_SLT, TY_I8, 1, slt_ok, neg5, 10); // -5 < 10 => 1
-    let b_jmp_ok = fb.m.new_block();
-    push_op(&mut fb, OP_JMP_SLT, TY_I8, 1, b_jmp_ok.0, neg5, 0); // -5 < 0 => taken!
-    let bad2 = c64(&mut fb, 0xBAD2);
-    ret_int(&mut fb, TY_I64, bad2);
-    fb.m.place_block(b_jmp_ok);
+        let neg5 = fb.slot_bytes(1, 1);
+        fb.konst(TY_I8, neg5, (-5i8 as u8) as u64);
+        let slt_ok = op_b(&mut fb, OP_ICMP_SLT, TY_I8, 1, neg5, 10);
+        let b_jmp_ok = fb.m.new_block();
+        push_op(&mut fb, OP_JMP_SLT, TY_I8, 1, b_jmp_ok.0, neg5, 0);
+        let bad2 = c64(&mut fb, 0xBAD2);
+        ret_int(&mut fb, TY_I64, bad2);
+        fb.m.place_block(b_jmp_ok);
 
-    let o1 = fb.slot_bytes(8, 8);
-    push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, o1, pair + 8, 0);
-    let o2 = fb.slot_bytes(8, 8);
-    push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, o2, mul128 + 16, 0);
-    let o3 = fb.slot_bytes(8, 8);
-    push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, o3, slt_ok, 0);
-    let sh = c64(&mut fb, 1);
-    let o1s = fb.slot_bytes(8, 8);
-    push_op(&mut fb, OP_SHL, TY_I64, 0, o1s, o1, sh);
-    let res0 = fb.slot_bytes(8, 8);
-    push_op(&mut fb, OP_OR, TY_I64, 0, res0, o1s, o2);
-    let res = fb.slot_bytes(8, 8);
-    push_op(&mut fb, OP_ADD, TY_I64, 0, res, res0, o3);
-    ret_int(&mut fb, TY_I64, res);
-    fb.finish();
+        let o1 = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, pair + 8, 0);
+        let o2 = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, mul128 + 16, 0);
+        let o3 = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, slt_ok, 0);
+        let sh = c64(&mut fb, 1);
+        let o1s = op_s(&mut fb, OP_SHL, TY_I64, 0, o1, sh);
+        let res0 = op_s(&mut fb, OP_OR, TY_I64, 0, o1s, o2);
+        let res = op_s(&mut fb, OP_ADD, TY_I64, 0, res0, o3);
+        ret_int(&mut fb, TY_I64, res);
+        fb.finish();
     }
     let (rax, _) = run_x86_elf(&mut m);
     assert_eq!(rax, 4);
@@ -1382,66 +1158,33 @@ fn x86_exec_sse2_fp_and_nan() {
     m.entry_func = f.0;
     {
         let mut fb = FuncBuilder::new(&mut m, f, 0);
-        let f9 = fb.slot_bytes(8, 8);
-        fb.konst(TY_F64, f9, 9.0f64.to_bits());
-        let f4 = fb.slot_bytes(8, 8);
-        fb.konst(TY_F64, f4, 4.0f64.to_bits());
-        let f25 = fb.slot_bytes(8, 8);
-        fb.konst(TY_F64, f25, 2.5f64.to_bits());
-        let sq = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FSQRT, TY_F64, 0, sq, f9, 0);
-        let mul = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FMUL, TY_F64, 0, mul, sq, f4);
-        let neg25 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FNEG, TY_F64, 0, neg25, f25, 0);
-        let sum = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FADD, TY_F64, 0, sum, mul, neg25);
-        let int9 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FPTOSI, TY_I64, 1, int9, sum, 0);
+        let (f9, f4, f25) = (cf64(&mut fb, 9.0), cf64(&mut fb, 4.0), cf64(&mut fb, 2.5));
+        let sq = op_s(&mut fb, OP_FSQRT, TY_F64, 0, f9, 0);
+        let mul = op_s(&mut fb, OP_FMUL, TY_F64, 0, sq, f4);
+        let neg25 = op_s(&mut fb, OP_FNEG, TY_F64, 0, f25, 0);
+        let sum = op_s(&mut fb, OP_FADD, TY_F64, 0, mul, neg25);
+        let int9 = op_s(&mut fb, OP_FPTOSI, TY_I64, 1, sum, 0);
 
-        let big_u = c64(&mut fb, 0x8000_0000_0000_0800u64); // 2^63 + 2048 (exact in f64!)
-        let big_f = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_UITOFP, TY_F64, TY_I64 as u16, big_f, big_u, 0);
-        let big_back = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FPTOUI, TY_I64, 1, big_back, big_f, 0);
-        let eq_big = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_ICMP_EQ, TY_I64, 0, eq_big, big_back, big_u);
+        let big_u = c64(&mut fb, 0x8000_0000_0000_0800u64);
+        let big_f = op_s(&mut fb, OP_UITOFP, TY_F64, TY_I64 as u16, big_u, 0);
+        let big_back = op_s(&mut fb, OP_FPTOUI, TY_I64, 1, big_f, 0);
+        let eq_big = op_b(&mut fb, OP_ICMP_EQ, TY_I64, 0, big_back, big_u);
 
-        let nan = fb.slot_bytes(8, 8);
-        fb.konst(TY_F64, nan, f64::NAN.to_bits());
-        let c_eq = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_FCMP_EQ, TY_F64, 0, c_eq, nan, nan);
-        let c_ne = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_FCMP_NE, TY_F64, 0, c_ne, nan, nan);
-        let c_lt = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_FCMP_LT, TY_F64, 0, c_lt, nan, f9);
-        let c_le = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_FCMP_LE, TY_F64, 0, c_le, nan, f9);
-        let c_gt = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_FCMP_GT, TY_F64, 0, c_gt, nan, f9);
-        let c_ge = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_FCMP_GE, TY_F64, 0, c_ge, nan, f9);
+        let nan = cf64(&mut fb, f64::NAN);
+        let c_eq = op_b(&mut fb, OP_FCMP_EQ, TY_F64, 0, nan, nan);
+        let c_ne = op_b(&mut fb, OP_FCMP_NE, TY_F64, 0, nan, nan);
+        let c_lt = op_b(&mut fb, OP_FCMP_LT, TY_F64, 0, nan, f9);
+        let c_le = op_b(&mut fb, OP_FCMP_LE, TY_F64, 0, nan, f9);
+        let c_gt = op_b(&mut fb, OP_FCMP_GT, TY_F64, 0, nan, f9);
+        let c_ge = op_b(&mut fb, OP_FCMP_GE, TY_F64, 0, nan, f9);
 
-        let mut acc = fb.slot_bytes(8, 8);
         let c100 = c64(&mut fb, 100);
-        push_op(&mut fb, OP_MUL, TY_I64, 0, acc, int9, c100);
-        for (flag, weight) in [
-            (eq_big, 10u64),
-            (c_ne, 1),
-            (c_eq, 1000),
-            (c_lt, 1000),
-            (c_le, 1000),
-            (c_gt, 1000),
-            (c_ge, 1000),
-        ] {
-            let z = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, z, flag, 0);
+        let mut acc = op_s(&mut fb, OP_MUL, TY_I64, 0, int9, c100);
+        for (flag, weight) in [(eq_big, 10u64), (c_ne, 1), (c_eq, 1000), (c_lt, 1000), (c_le, 1000), (c_gt, 1000), (c_ge, 1000)] {
+            let z = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, flag, 0);
             let w = c64(&mut fb, weight);
-            let p = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_MUL, TY_I64, 0, p, z, w);
-            let nxt = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_ADD, TY_I64, 0, nxt, acc, p);
-            acc = nxt;
+            let p = op_s(&mut fb, OP_MUL, TY_I64, 0, z, w);
+            acc = op_s(&mut fb, OP_ADD, TY_I64, 0, acc, p);
         }
         ret_int(&mut fb, TY_I64, acc);
         fb.finish();
@@ -1454,9 +1197,7 @@ fn x86_exec_sse2_fp_and_nan() {
 fn x86_exec_sysv_abi_calls_and_recursion() {
     let ctx = MetalContext::empty().expect("MetalContext");
     let mut m = new_mod(&ctx);
-    let f_fib = m.declare_func();
-    let f_many = m.declare_func();
-    let f_main = m.declare_func();
+    let (f_fib, f_many, f_main) = (m.declare_func(), m.declare_func(), m.declare_func());
     set_name(&mut m, f_fib, "fib");
     set_name(&mut m, f_many, "sum_many");
     set_name(&mut m, f_main, "main");
@@ -1465,30 +1206,23 @@ fn x86_exec_sysv_abi_calls_and_recursion() {
     // fib(n)
     {
         let mut fb = FuncBuilder::new(&mut m, f_fib, 0);
-        let n = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_PARAM, TY_I64, 0, n, 0, 0);
+        let n = op_s(&mut fb, OP_PARAM, TY_I64, 0, 0, 0);
         let two = c64(&mut fb, 2);
-        let cond = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_ICMP_ULT, TY_I64, 0, cond, n, two);
+        let cond = op_b(&mut fb, OP_ICMP_ULT, TY_I64, 0, n, two);
         let b_rec = fb.m.new_block();
         push_op(&mut fb, OP_JMPZ, TY_I8, 0, 0, cond, b_rec.0);
         ret_int(&mut fb, TY_I64, n);
         fb.m.place_block(b_rec);
         let one = c64(&mut fb, 1);
-        let nm1 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_SUB, TY_I64, 0, nm1, n, one);
+        let nm1 = op_s(&mut fb, OP_SUB, TY_I64, 0, n, one);
         push_op(&mut fb, OP_ARG, TY_I64, 0, 0, nm1, 0);
         push_op(&mut fb, OP_CALL, TY_I64, 0, 0, f_fib.0, 0);
-        let r1 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_RETVAL, TY_I64, 0, r1, 0, 0);
-        let nm2 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_SUB, TY_I64, 0, nm2, n, two);
+        let r1 = op_s(&mut fb, OP_RETVAL, TY_I64, 0, 0, 0);
+        let nm2 = op_s(&mut fb, OP_SUB, TY_I64, 0, n, two);
         push_op(&mut fb, OP_ARG, TY_I64, 0, 0, nm2, 0);
         push_op(&mut fb, OP_CALL, TY_I64, 0, 0, f_fib.0, 0);
-        let r2 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_RETVAL, TY_I64, 0, r2, 0, 0);
-        let tot = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, tot, r1, r2);
+        let r2 = op_s(&mut fb, OP_RETVAL, TY_I64, 0, 0, 0);
+        let tot = op_s(&mut fb, OP_ADD, TY_I64, 0, r1, r2);
         ret_int(&mut fb, TY_I64, tot);
         fb.finish();
     }
@@ -1498,30 +1232,21 @@ fn x86_exec_sysv_abi_calls_and_recursion() {
         let mut fb = FuncBuilder::new(&mut m, f_many, 0);
         let mut g = [0u32; 8];
         for i in 0..6 {
-            g[i] = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_PARAM, TY_I64, i as u16, g[i], 0, 0);
+            g[i] = op_s(&mut fb, OP_PARAM, TY_I64, i as u16, 0, 0);
         }
-        g[6] = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_PARAMSTK, TY_I64, 0, g[6], 16, 0);
-        g[7] = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_PARAMSTK, TY_I64, 0, g[7], 24, 0);
+        g[6] = op_s(&mut fb, OP_PARAMSTK, TY_I64, 0, 16, 0);
+        g[7] = op_s(&mut fb, OP_PARAMSTK, TY_I64, 0, 24, 0);
         let mut fp = [0u32; 8];
         for i in 0..8 {
-            fp[i] = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_PARAMF, TY_F64, i as u16, fp[i], 0, 0);
+            fp[i] = op_s(&mut fb, OP_PARAMF, TY_F64, i as u16, 0, 0);
         }
         let mut acc = g[0];
         for &s in &g[1..] {
-            let nxt = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_ADD, TY_I64, 0, nxt, acc, s);
-            acc = nxt;
+            acc = op_s(&mut fb, OP_ADD, TY_I64, 0, acc, s);
         }
         for &fs in &fp {
-            let iv = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_FPTOSI, TY_I64, 1, iv, fs, 0);
-            let nxt = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_ADD, TY_I64, 0, nxt, acc, iv);
-            acc = nxt;
+            let iv = op_s(&mut fb, OP_FPTOSI, TY_I64, 1, fs, 0);
+            acc = op_s(&mut fb, OP_ADD, TY_I64, 0, acc, iv);
         }
         ret_int(&mut fb, TY_I64, acc);
         fb.finish();
@@ -1533,29 +1258,23 @@ fn x86_exec_sysv_abi_calls_and_recursion() {
         let n15 = c64(&mut fb, 15);
         push_op(&mut fb, OP_ARG, TY_I64, 0, 0, n15, 0);
         push_op(&mut fb, OP_CALL, TY_I64, 0, 0, f_fib.0, 0);
-        let fib15 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_RETVAL, TY_I64, 0, fib15, 0, 0);
+        let fib15 = op_s(&mut fb, OP_RETVAL, TY_I64, 0, 0, 0);
 
         for i in 0..6u64 {
             let s = c64(&mut fb, i + 1);
             push_op(&mut fb, OP_ARG, TY_I64, i as u16, 0, s, 0);
         }
-        let s7 = c64(&mut fb, 7);
-        let s8 = c64(&mut fb, 8);
+        let (s7, s8) = (c64(&mut fb, 7), c64(&mut fb, 8));
         push_op(&mut fb, OP_ARGSTK, TY_I64, 0, 0, s7, 0);
         push_op(&mut fb, OP_ARGSTK, TY_I64, 0, 0, s8, 8);
         for i in 0..8u64 {
-            let fs = fb.slot_bytes(8, 8);
-            fb.konst(TY_F64, fs, (((i + 1) * 10) as f64).to_bits());
+            let fs = cf64(&mut fb, ((i + 1) * 10) as f64);
             push_op(&mut fb, OP_ARGF, TY_F64, i as u16, 0, fs, 0);
         }
-        let fp_many = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FUNCADDR, TY_PTR, 0, fp_many, f_many.0, 0);
+        let fp_many = op_s(&mut fb, OP_FUNCADDR, TY_PTR, 0, f_many.0, 0);
         push_op(&mut fb, OP_CALLIND, TY_I64, 0, 0, fp_many, 0);
-        let many_res = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_RETVAL, TY_I64, 0, many_res, 0, 0);
-        let ans = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ADD, TY_I64, 0, ans, fib15, many_res);
+        let many_res = op_s(&mut fb, OP_RETVAL, TY_I64, 0, 0, 0);
+        let ans = op_s(&mut fb, OP_ADD, TY_I64, 0, fib15, many_res);
         ret_int(&mut fb, TY_I64, ans);
         fb.finish();
     }
@@ -1577,49 +1296,32 @@ fn x86_exec_memory_copyn_atomics_regcache_and_tls() {
     m.entry_func = f_main.0;
     {
         let mut fb = FuncBuilder::new(&mut m, f_main, 0);
-        // 1. Copy 16 bytes from `.rodata` into local `buf` via `OP_MEMCPY`, then `buf` -> `buf2` via `OP_COPYN`!
-        let ro_p = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_GLOBALADDR, TY_PTR, 1, ro_p, ro_off, 0); // sub 1 = .rodata
+        let ro_p = op_s(&mut fb, OP_GLOBALADDR, TY_PTR, 1, ro_off, 0);
         let buf = fb.slot_bytes(16, 16);
-        let buf_p = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, 0, buf_p, buf, 0);
+        let buf_p = op_s(&mut fb, OP_FRAMEADDR, TY_PTR, 0, buf, 0);
         push_op(&mut fb, OP_MEMCPY, TY_I8, 0, buf_p, ro_p, 16);
         let buf2 = fb.slot_bytes(16, 16);
         push_op(&mut fb, OP_COPYN, TY_I8, 0, buf2, buf, 16);
-        let buf2_p = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, 0, buf2_p, buf2, 0);
+        let buf2_p = op_s(&mut fb, OP_FRAMEADDR, TY_PTR, 0, buf2, 0);
 
-        let idx9 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_CONST, TY_I64, pack_reg_flags(0, 0, 0, 5), idx9, 9, 0); // fd = r12
-        let ch9 = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_LOAD_IDX, TY_I8, pack_reg_flags(0, 0, 5, 0), ch9, buf2_p, idx9); // cb = r12
-
-        let idx10 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_CONST, TY_I64, pack_reg_flags(0, 0, 0, 6), idx10, 10, 0); // fd = r13
-        let val_z = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_CONST, TY_I8, pack_reg_flags(0, 0, 0, 13), val_z, b'Z' as u32, 0); // fd = r11
+        let idx9 = op_s(&mut fb, OP_CONST, TY_I64, pack_reg_flags(0, 0, 0, 5), 9, 0);
+        let ch9 = op_b(&mut fb, OP_LOAD_IDX, TY_I8, pack_reg_flags(0, 0, 5, 0), buf2_p, idx9);
+        let idx10 = op_s(&mut fb, OP_CONST, TY_I64, pack_reg_flags(0, 0, 0, 6), 10, 0);
+        let val_z = op_b(&mut fb, OP_CONST, TY_I8, pack_reg_flags(0, 0, 0, 13), b'Z' as u32, 0);
         push_op(&mut fb, OP_STORE_IDX, TY_I8, pack_reg_flags(0, 13, 0, 6), buf2_p, val_z, idx10);
-        let ch10 = fb.slot_bytes(1, 1);
-        push_op(&mut fb, OP_LOAD_IDX, TY_I8, 0, ch10, buf2_p, idx10);
+        let ch10 = op_b(&mut fb, OP_LOAD_IDX, TY_I8, 0, buf2_p, idx10);
 
-        // 2. 64-bit atomics + 128-bit `lock cmpxchg16b`!
-        let a64 = fb.slot_bytes(8, 8);
-        fb.konst(TY_I64, a64, 100);
-        let a64_p = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, 0, a64_p, a64, 0);
+        let a64 = c64(&mut fb, 100);
+        let a64_p = op_s(&mut fb, OP_FRAMEADDR, TY_PTR, 0, a64, 0);
         let add25 = c64(&mut fb, 25);
-        let old_a = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FETCH_ADD, TY_I64, ORD_ACQREL as u16, old_a, a64_p, add25);
+        let old_a = op_s(&mut fb, OP_FETCH_ADD, TY_I64, ORD_ACQREL as u16, a64_p, add25);
         let max200 = c64(&mut fb, 200);
-        let old_m = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FETCH_UMAX, TY_I64, ORD_ACQREL as u16, old_m, a64_p, max200);
-        let cur_a = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ATOMIC_LOAD, TY_I64, ORD_ACQREL as u16, cur_a, a64_p, 0);
+        let old_m = op_s(&mut fb, OP_FETCH_UMAX, TY_I64, ORD_ACQREL as u16, a64_p, max200);
+        let cur_a = op_s(&mut fb, OP_ATOMIC_LOAD, TY_I64, ORD_ACQREL as u16, a64_p, 0);
         push_op(&mut fb, OP_FENCE, TY_I8, ORD_ACQREL as u16, 0, 0, 0);
 
         let a128 = c128(&mut fb, 0xAAAA_BBBB_CCCC_DDDD_0000_0000_0000_0005);
-        let a128_p = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_FRAMEADDR, TY_PTR, 0, a128_p, a128, 0);
+        let a128_p = op_s(&mut fb, OP_FRAMEADDR, TY_PTR, 0, a128, 0);
         let exp_des = fb.slot_bytes(32, 16);
         fb.konst(TY_I64, exp_des, 5);
         fb.konst(TY_I64, exp_des + 8, 0xAAAA_BBBB_CCCC_DDDD);
@@ -1627,41 +1329,28 @@ fn x86_exec_memory_copyn_atomics_regcache_and_tls() {
         fb.konst(TY_I64, exp_des + 24, 0x1111_2222_3333_4444);
         let cas_out = fb.slot_bytes(24, 16);
         push_op(&mut fb, OP_ATOMIC_CAS, TY_I128, ORD_ACQREL as u16, cas_out, a128_p, exp_des);
-        let loaded128 = fb.slot_bytes(16, 16);
-        push_op(&mut fb, OP_ATOMIC_LOAD, TY_I128, ORD_ACQREL as u16, loaded128, a128_p, 0);
+        let loaded128 = op_s(&mut fb, OP_ATOMIC_LOAD, TY_I128, ORD_ACQREL as u16, a128_p, 0);
 
-        // 3. Variant-II Linux TLS (`%fs:0 - tpoff`)
-        let tp0 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_TLSADDR, TY_PTR, 0, tp0, tlv0, 0);
-        let tv0 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_LOAD, TY_I64, 0, tv0, tp0, 0);
-        let tp1 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_TLSADDR, TY_PTR, 0, tp1, tlv1, 0);
+        let tp0 = op_s(&mut fb, OP_TLSADDR, TY_PTR, 0, tlv0, 0);
+        let tv0 = op_s(&mut fb, OP_LOAD, TY_I64, 0, tp0, 0);
+        let tp1 = op_s(&mut fb, OP_TLSADDR, TY_PTR, 0, tlv1, 0);
         let c77 = c64(&mut fb, 77);
         push_op(&mut fb, OP_STORE, TY_I64, 0, tp1, c77, 0);
-        let tv1 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_LOAD, TY_I64, 0, tv1, tp1, 0);
+        let tv1 = op_s(&mut fb, OP_LOAD, TY_I64, 0, tp1, 0);
 
-        let z9 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, z9, ch9, 0);
-        let z10 = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, z10, ch10, 0);
-        let zok = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, zok, cas_out + 16, 0);
+        let z9 = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, ch9, 0);
+        let z10 = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, ch10, 0);
+        let zok = op_s(&mut fb, OP_ZEXT, TY_I64, TY_I8 as u16, cas_out + 16, 0);
         let mask_ff = c64(&mut fb, 0xFF);
-        let tv0_lo = fb.slot_bytes(8, 8);
-        push_op(&mut fb, OP_AND, TY_I64, 0, tv0_lo, tv0, mask_ff);
+        let tv0_lo = op_s(&mut fb, OP_AND, TY_I64, 0, tv0, mask_ff);
 
         let mut acc = z9;
         for s in [z10, old_a, old_m, cur_a, zok, loaded128, tv1, tv0_lo] {
-            let nxt = fb.slot_bytes(8, 8);
-            push_op(&mut fb, OP_ADD, TY_I64, 0, nxt, acc, s);
-            acc = nxt;
+            acc = op_s(&mut fb, OP_ADD, TY_I64, 0, acc, s);
         }
         ret_int(&mut fb, TY_I64, acc);
         fb.finish();
     }
-    // Mark 4 callee-saved regs (`rbx, r12, r13, r14`: OP_PROLOGUE sub 6 + OP_RETI sub 3) + 32B save area!
     let n_ops = m.n_ops;
     m.ops.as_mut_slice()[0].flags = 6;
     m.ops.as_mut_slice()[0].a += 32;
@@ -1806,9 +1495,7 @@ fn x86_gpu_matches_cpu_bit_for_bit_elf_and_macho() {
 
 #[test]
 fn x86_elf_gnu_and_musl_readobj_and_objdump() {
-    let readobj = llvm_tool("llvm-readobj");
-    let objdump = llvm_tool("llvm-objdump");
-    if !readobj.exists() || !objdump.exists() {
+    if !llvm_tool("llvm-readobj").exists() || !llvm_tool("llvm-objdump").exists() {
         return;
     }
     let ctx = MetalContext::empty().expect("MetalContext");
@@ -1818,40 +1505,28 @@ fn x86_elf_gnu_and_musl_readobj_and_objdump() {
         ("musl", ElfConfig::X86_64_LINUX_MUSL, "/lib/ld-musl-x86_64.so.1"),
     ] {
         let (bytes, _tm) = compile_bytes(&mut m, ElfConfig { dead_strip: true, ..cfg }).expect("compile ELF x86_64");
-        let path = std::env::temp_dir().join(format!("concorde_test_x86_{label}.elf"));
-        std::fs::write(&path, &bytes).unwrap();
-
-        let ro = Command::new(&readobj).args(["--all", path.to_str().unwrap()]).output().unwrap();
-        assert!(ro.status.success(), "llvm-readobj failed ({label}): {}", String::from_utf8_lossy(&ro.stderr));
-        let ro_s = String::from_utf8_lossy(&ro.stdout);
-        for needle in [
-            "Machine: EM_X86_64",
-            "Type: SharedObject",
-            "PT_INTERP",
-            "PT_TLS",
-            "PT_GNU_EH_FRAME",
-            "R_X86_64_RELATIVE",
-            "R_X86_64_GLOB_DAT",
-            "GNU_HASH",
-            "PIE",
-            "concorde_exported_helper",
-        ] {
-            assert!(ro_s.contains(needle), "ELF x86_64 ({label}) missing `{needle}` in llvm-readobj output");
-        }
+        let (ro_s, od_s) = inspect_elf(&bytes, &format!("test_x86_{label}"), &["-d", "--dwarf=frames"]);
+        assert_has_all(
+            &ro_s,
+            &[
+                "Machine: EM_X86_64",
+                "Type: SharedObject",
+                "PT_INTERP",
+                "PT_TLS",
+                "PT_GNU_EH_FRAME",
+                "R_X86_64_RELATIVE",
+                "R_X86_64_GLOB_DAT",
+                "GNU_HASH",
+                "PIE",
+                "concorde_exported_helper",
+            ],
+            label,
+        );
         assert!(bytes.windows(interp.len()).any(|w| w == interp.as_bytes()), "missing interp {interp}");
-        assert!(!ro_s.contains("unreachable_dead_fn"), "dead function was not stripped ({label})");
-
-        let od = Command::new(&objdump)
-            .args(["-d", "--dwarf=frames", path.to_str().unwrap()])
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert!(od.status.success(), "llvm-objdump failed ({label}): {}", String::from_utf8_lossy(&od.stderr));
-        let od_s = String::from_utf8_lossy(&od.stdout);
-        assert!(!od_s.contains("<unknown>"), "ELF x86_64 ({label}) contains `<unknown>` insns:\n{od_s}");
-        assert!(od_s.contains("<_start>:"), "missing `_start` symbol ({label})");
+        assert_has_none(&ro_s, &["unreachable_dead_fn"], label);
+        assert_has_none(&od_s, &["<unknown>"], label);
+        assert_has_all(&od_s, &["<_start>:", "Return address column: 16"], label);
         assert!(od_s.contains("fs:0x0") || od_s.contains("fs:0"), "missing Variant-II `%fs:0` TLS ({label})");
-        assert!(od_s.contains("Return address column: 16"), "missing x86_64 DWARF CIE rip=16 ({label})");
     }
 }
 
@@ -1871,38 +1546,22 @@ fn x86_macho_darwin_otool_objdump_and_codesign() {
     let ot = Command::new("/usr/bin/otool").args(["-hl", path.to_str().unwrap()]).output().unwrap();
     assert!(ot.status.success(), "otool failed: {}", String::from_utf8_lossy(&ot.stderr));
     let ot_s = String::from_utf8_lossy(&ot.stdout);
-    for needle in [
-        "16777223", // CPU_TYPE_X86_64 (0x01000007)
-        "LC_DYLD_CHAINED_FIXUPS",
-        "LC_MAIN",
-        "LC_CODE_SIGNATURE",
-        "__eh_frame",
-        "__gcc_except_tab",
-        "__thread_vars",
-    ] {
-        assert!(ot_s.contains(needle), "Mach-O x86_64 missing `{needle}` in otool output:\n{ot_s}");
-    }
-
-    let cs = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict", path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        cs.status.success(),
-        "codesign --verify failed on x86_64 Mach-O: {}",
-        String::from_utf8_lossy(&cs.stderr)
+    assert_has_all(
+        &ot_s,
+        &["16777223", "LC_DYLD_CHAINED_FIXUPS", "LC_MAIN", "LC_CODE_SIGNATURE", "__eh_frame", "__gcc_except_tab", "__thread_vars"],
+        "x86_macho otool",
     );
+
+    let cs = Command::new("/usr/bin/codesign").args(["--verify", "--strict", path.to_str().unwrap()]).output().unwrap();
+    assert!(cs.status.success(), "codesign --verify failed on x86_64 Mach-O: {}", String::from_utf8_lossy(&cs.stderr));
 
     let objdump = llvm_tool("llvm-objdump");
     if objdump.exists() {
-        let od = Command::new(&objdump)
-            .args(["-d", "--dwarf=frames", path.to_str().unwrap()])
-            .output()
-            .unwrap();
+        let od = Command::new(&objdump).args(["-d", "--dwarf=frames", path.to_str().unwrap()]).output().unwrap();
         assert!(od.status.success(), "llvm-objdump failed on Mach-O: {}", String::from_utf8_lossy(&od.stderr));
         let od_s = String::from_utf8_lossy(&od.stdout);
-        assert!(!od_s.contains("<unknown>"), "Mach-O x86_64 contains `<unknown>` insns:\n{od_s}");
-        assert!(od_s.contains("Return address column: 16"), "missing x86_64 DWARF CIE in Mach-O");
+        assert_has_none(&od_s, &["<unknown>"], "x86_macho objdump");
+        assert_has_all(&od_s, &["Return address column: 16"], "x86_macho objdump");
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -1911,7 +1570,7 @@ fn x86_macho_darwin_otool_objdump_and_codesign() {
 // 4. Wave 42 Direct-Register Synthesis Exhaustive & 120-Program Differential Fuzz
 // ============================================================================
 
-fn elf_sym_addr(elf: &[u8], target: &str) -> u64 {
+fn elf_sym_addr_opt(elf: &[u8], target: &str) -> Option<u64> {
     let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
     let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
     let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
@@ -1928,12 +1587,16 @@ fn elf_sym_addr(elf: &[u8], target: &str) -> u64 {
                 let name_off = u32::from_le_bytes(elf[at..at + 4].try_into().unwrap()) as usize;
                 let end = elf[str_off + name_off..].iter().position(|&b| b == 0).unwrap_or(0);
                 if &elf[str_off + name_off..str_off + name_off + end] == target.as_bytes() {
-                    return u64::from_le_bytes(elf[at + 8..at + 16].try_into().unwrap());
+                    return Some(u64::from_le_bytes(elf[at + 8..at + 16].try_into().unwrap()));
                 }
             }
         }
     }
-    panic!("symbol `{target}` not found in ELF .symtab");
+    None
+}
+
+fn elf_sym_addr(elf: &[u8], target: &str) -> u64 {
+    elf_sym_addr_opt(elf, target).unwrap_or_else(|| panic!("symbol `{target}` not found in ELF .symtab"))
 }
 
 fn pack_ro(sub: u16, ca: u16, cb: u16, fd: u16) -> u16 {
@@ -2114,16 +1777,7 @@ fn x86_direct_reg_exhaustive_and_size_check() {
     assert!(tm_cpu.text_bytes < 600, "direct-reg .text unexpectedly large: {} B", tm_cpu.text_bytes);
 
     // 4. Verify 0 `<unknown>` in `llvm-objdump -d`!
-    let objdump = llvm_tool("llvm-objdump");
-    if objdump.exists() {
-        let path = std::env::temp_dir().join("concorde_x86_direct_reg.elf");
-        std::fs::write(&path, &gpu_elf).unwrap();
-        let od = Command::new(&objdump).args(["-d", path.to_str().unwrap()]).output().unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert!(od.status.success());
-        let dis = String::from_utf8_lossy(&od.stdout);
-        assert!(!dis.contains("<unknown>") && !dis.contains("(bad)"), "bad insn in direct_reg:\n{dis}");
-    }
+    assert_objdump_clean(&gpu_elf, "direct_reg");
 
     // 5. Execute `direct_helper(123456, 789012)` on `x86_exec` and assert exact 64-bit parity with ARM64!
     let (mut cpu, _) = X86Cpu::from_elf(&gpu_elf);
@@ -2422,16 +2076,7 @@ fn x86_randir_120_programs_match_gpu_and_native_arm64() {
     assert_eq!(gpu_macho, cpu_macho, "GPU != CPU on 120-program randir Mach-O!");
 
     // 3. Disassemble ALL 120 functions with `llvm-objdump` -> 0 `<unknown>` / `(bad)`!
-    let objdump = llvm_tool("llvm-objdump");
-    if objdump.exists() {
-        let path = std::env::temp_dir().join("concorde_x86_randir_120.elf");
-        std::fs::write(&path, &gpu_elf).unwrap();
-        let od = Command::new(&objdump).args(["-d", path.to_str().unwrap()]).output().unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert!(od.status.success());
-        let dis = String::from_utf8_lossy(&od.stdout);
-        assert!(!dis.contains("<unknown>") && !dis.contains("(bad)"), "invalid insn in 120-program randir!");
-    }
+    assert_objdump_clean(&gpu_elf, "randir_120");
 
     // 4. Execute ALL 120 functions on `x86_exec` and assert 64-bit exact parity with native ARM64!
     let (mut cpu, _) = X86Cpu::from_elf(&gpu_elf);

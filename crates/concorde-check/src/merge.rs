@@ -308,10 +308,7 @@ impl<'a> Export<'a> {
     }
 }
 
-/// Applies `f` to every type id a typed body holds, walking maps in sorted node order using `keys`.
-/// When `base_n > 0`, maps whose entries are all `< base_n` (or `UNSET`) skip key sorting and hash lookups because
-/// `Export::ty` is the identity on base types.
-fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u32, f: &mut impl FnMut(u32) -> u32) {
+fn rewrite_vecs(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     for t in &mut tb.ty {
         *t = f(*t);
     }
@@ -322,6 +319,16 @@ fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u3
         *t = f(*t);
     }
     tb.ret = f(tb.ret);
+    for c in tb.closures.iter_mut() {
+        closure(c, f);
+    }
+}
+
+/// Applies `f` to every type id a typed body holds, walking maps in sorted node order using `keys`.
+/// When `base_n > 0`, maps whose entries are all `< base_n` (or `UNSET`) skip key sorting and hash lookups because
+/// `Export::ty` is the identity on base types.
+fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u32, f: &mut impl FnMut(u32) -> u32) {
+    rewrite_vecs(tb, f);
     if tb.callee.len() <= 1 {
         for c in tb.callee.values_mut() {
             for a in &mut c.1 {
@@ -352,23 +359,11 @@ fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u3
             }
         }
     }
-    for c in tb.closures.iter_mut() {
-        closure(c, f);
-    }
 }
 
 /// Applies a pure/order-independent `f` to every type id a typed body holds without sorting map keys.
 fn rewrite_unordered(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
-    for t in &mut tb.ty {
-        *t = f(*t);
-    }
-    for t in &mut tb.pexp {
-        *t = f(*t);
-    }
-    for t in &mut tb.params {
-        *t = f(*t);
-    }
-    tb.ret = f(tb.ret);
+    rewrite_vecs(tb, f);
     for c in tb.callee.values_mut() {
         for a in &mut c.1 {
             *a = f(*a);
@@ -376,9 +371,6 @@ fn rewrite_unordered(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
     }
     for t in tb.coerce_to.values_mut() {
         *t = f(*t);
-    }
-    for c in tb.closures.iter_mut() {
-        closure(c, f);
     }
 }
 
@@ -570,7 +562,7 @@ impl<'a> Import<'a> {
     /// Imports `d` into `self.dst` using caller-owned scratch buffers `m_tys`/`m_lists` and rewrites `tb` in place
     /// (zero per-call `Vec` allocations when `d.closures.is_empty()`).
     pub(crate) fn chunk_into_body(&mut self, d: &Delta, tb: &mut TypedBody, m_tys: &mut Vec<u32>, m_lists: &mut Vec<u32>) {
-        if d.tys.is_empty() && d.lists.is_empty() && d.closures.is_empty() {
+        if d.is_empty() {
             return;
         }
         let own = d.base.unwrap_or(self.base);
@@ -579,45 +571,54 @@ impl<'a> Import<'a> {
         m_tys.resize(d.tys.len(), UNSET);
         m_lists.clear();
         m_lists.resize(d.lists.len(), UNSET);
-        let mut closures = if d.closures.is_empty() {
-            FxMap::default()
-        } else {
-            FxMap::with_capacity_and_hasher(d.closures.len(), Default::default())
-        };
-        for &c in &d.closures {
-            closures.insert(c, self.next_closure);
-            self.next_closure += 1;
-        }
         let mut m = Map {
             base: self.base,
             tys: std::mem::take(m_tys),
             lists: std::mem::take(m_lists),
-            closures,
+            closures: self.alloc_closures(&d.closures),
             body_needs_fix: Vec::new(),
         };
-        let (mut t0, mut l0) = (0usize, 0usize);
-        let ends = d.body_ends.iter().copied().chain([(d.tys.len() as u32, d.lists.len() as u32)]);
-        for (te, le) in ends {
-            for i in t0..te as usize {
-                if m.tys[i] == UNSET {
-                    self.ty_at(d, &mut m, i);
-                }
-            }
-            for i in l0..le as usize {
-                if m.lists[i] == UNSET {
-                    self.list_at(d, &mut m, i);
-                }
-            }
-            (t0, l0) = (t0.max(te as usize), l0.max(le as usize));
-        }
+        self.fill_map(d, &mut m);
         self.base = base;
         m.body(tb);
         *m_tys = m.tys;
         *m_lists = m.lists;
     }
 
+    fn alloc_closures(&mut self, src: &[u32]) -> FxMap<u32, u32> {
+        if src.is_empty() {
+            return FxMap::default();
+        }
+        let mut closures = FxMap::with_capacity_and_hasher(src.len(), Default::default());
+        for &c in src {
+            closures.insert(c, self.next_closure);
+            self.next_closure += 1;
+        }
+        closures
+    }
+
+    fn fill_map(&mut self, d: &Delta, m: &mut Map) {
+        // Every entry is mapped on first use (memoized), body by body: a body's types in order, then its lists no type
+        // pulled in.
+        let (mut t0, mut l0) = (0usize, 0usize);
+        let ends = d.body_ends.iter().copied().chain([(d.tys.len() as u32, d.lists.len() as u32)]);
+        for (te, le) in ends {
+            for i in t0..te as usize {
+                if m.tys[i] == UNSET {
+                    self.ty_at(d, m, i);
+                }
+            }
+            for i in l0..le as usize {
+                if m.lists[i] == UNSET {
+                    self.list_at(d, m, i);
+                }
+            }
+            (t0, l0) = (t0.max(te as usize), l0.max(le as usize));
+        }
+    }
+
     fn chunk_at(&mut self, d: &Delta, taken_needs: Option<Vec<bool>>) -> Map {
-        if d.tys.is_empty() && d.lists.is_empty() && d.closures.is_empty() {
+        if d.is_empty() {
             return Map {
                 base: self.base,
                 tys: Vec::new(),
@@ -626,39 +627,14 @@ impl<'a> Import<'a> {
                 body_needs_fix: Vec::new(),
             };
         }
-        let mut closures = if d.closures.is_empty() {
-            FxMap::default()
-        } else {
-            FxMap::with_capacity_and_hasher(d.closures.len(), Default::default())
-        };
-        for &c in &d.closures {
-            closures.insert(c, self.next_closure);
-            self.next_closure += 1;
-        }
         let mut m = Map {
             base: self.base,
             tys: vec![UNSET; d.tys.len()],
             lists: vec![UNSET; d.lists.len()],
-            closures,
+            closures: self.alloc_closures(&d.closures),
             body_needs_fix: taken_needs.unwrap_or_else(|| d.body_needs_fix.clone()),
         };
-        // Every entry is mapped on first use (memoized), body by body: a body's types in order, then its lists no type
-        // pulled in.
-        let (mut t0, mut l0) = (0usize, 0usize);
-        let ends = d.body_ends.iter().copied().chain([(d.tys.len() as u32, d.lists.len() as u32)]);
-        for (te, le) in ends {
-            for i in t0..te as usize {
-                if m.tys[i] == UNSET {
-                    self.ty_at(d, &mut m, i);
-                }
-            }
-            for i in l0..le as usize {
-                if m.lists[i] == UNSET {
-                    self.list_at(d, &mut m, i);
-                }
-            }
-            (t0, l0) = (t0.max(te as usize), l0.max(le as usize));
-        }
+        self.fill_map(d, &mut m);
         m
     }
 

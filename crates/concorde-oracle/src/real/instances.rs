@@ -13,12 +13,13 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::TerminatorKind;
 use rustc_middle::mono::MonoItem;
-use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, Instance, InstanceKind, TraitRef, TypeVisitableExt};
+use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, Instance, InstanceKind, TraitRef};
 
 use super::closures::Closures;
 use super::ctx::Cx;
 use super::defpath::def_path;
 use super::out::Sink;
+use super::ty::is_concrete;
 use crate::cli::Walk;
 
 /// A harvested call: the trait method and its full substitution (Self, trait args, own args).
@@ -49,12 +50,6 @@ pub fn guarded<R>(panics: &Cell<usize>, f: impl FnOnce() -> R) -> Option<R> {
             None
         }
     }
-}
-
-/// Whether args are usable as a fully concrete substitution (regions are erased by now).
-fn concrete(args: GenericArgsRef<'_>) -> bool {
-    !(args.has_param() || args.has_infer() || args.has_placeholders() || args.has_escaping_bound_vars())
-        && !args.references_error()
 }
 
 impl<'tcx> Cx<'tcx> {
@@ -143,7 +138,7 @@ impl<'tcx> Cx<'tcx> {
                 continue;
             };
             match *fn_ty.kind() {
-                ty::FnDef(callee, args) if let Some(args) = args.no_bound_vars().filter(|a| concrete(a)) => {
+                ty::FnDef(callee, args) if let Some(args) = args.no_bound_vars().filter(|a| is_concrete(*a)) => {
                     calls.entry((callee, args)).or_insert_with(|| caller.clone());
                 }
                 _ => st.not_concrete += 1,
@@ -239,8 +234,7 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
     }
     let mut s = Sink::default();
     for ((tag, key), f) in recs {
-        let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
-        s.rec(tag, &key, &f);
+        s.rec_owned(tag, &key, &f);
     }
     eprintln!(
         "concorde-oracle: instances: {} bodies, {} trait-method calls ({} not concrete), {} distinct, {} trait refs, \

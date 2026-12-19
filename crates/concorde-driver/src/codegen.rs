@@ -333,37 +333,30 @@ pub fn compile(
         X86MachO,
         X86Elf(concorde_codegen::elf::ElfConfig),
     }
+    let elf_cfg = |mut c: concorde_codegen::elf::ElfConfig, allow_pie: bool| {
+        c.strip_syms = strip_syms;
+        if allow_pie {
+            c.static_pie = static_pie;
+        }
+        c
+    };
     let mode = match (target.arch, target.os, target.env) {
         (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs, _) => Mode::Arm64MachO,
         (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Gnu) => {
-            let mut c = concorde_codegen::elf::ElfConfig::AARCH64_LINUX_GNU;
-            c.strip_syms = strip_syms;
-            c.static_pie = static_pie;
-            Mode::Arm64Elf(c)
+            Mode::Arm64Elf(elf_cfg(concorde_codegen::elf::ElfConfig::AARCH64_LINUX_GNU, true))
         }
         (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
-            let mut c = concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL;
-            c.strip_syms = strip_syms;
-            c.static_pie = static_pie;
-            Mode::Arm64Elf(c)
+            Mode::Arm64Elf(elf_cfg(concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL, true))
         }
         (concorde_load::Arch::Aarch64, concorde_load::Os::None, _) => {
-            let mut c = concorde_codegen::elf::ElfConfig::AARCH64_NONE;
-            c.strip_syms = strip_syms;
-            Mode::Arm64Elf(c)
+            Mode::Arm64Elf(elf_cfg(concorde_codegen::elf::ElfConfig::AARCH64_NONE, false))
         }
         (concorde_load::Arch::X86_64, concorde_load::Os::MacOs, _) => Mode::X86MachO,
         (concorde_load::Arch::X86_64, concorde_load::Os::Linux, concorde_load::Env::Gnu) => {
-            let mut c = concorde_codegen::elf::ElfConfig::X86_64_LINUX_GNU;
-            c.strip_syms = strip_syms;
-            c.static_pie = static_pie;
-            Mode::X86Elf(c)
+            Mode::X86Elf(elf_cfg(concorde_codegen::elf::ElfConfig::X86_64_LINUX_GNU, true))
         }
         (concorde_load::Arch::X86_64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
-            let mut c = concorde_codegen::elf::ElfConfig::X86_64_LINUX_MUSL;
-            c.strip_syms = strip_syms;
-            c.static_pie = static_pie;
-            Mode::X86Elf(c)
+            Mode::X86Elf(elf_cfg(concorde_codegen::elf::ElfConfig::X86_64_LINUX_MUSL, true))
         }
         _ => return Err(format!("unsupported codegen target `{}`", target.triple)),
     };
@@ -401,6 +394,7 @@ pub fn compile(
         let _ = std::fs::remove_file(out);
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run");
+        let x86_gpu = use_gpu.then_some(&mut *gpu);
         let r = match (mode, output_kind) {
             (Mode::Arm64MachO, OutputKind::Bin) => be.compile_collect(m, out),
             (Mode::Arm64MachO, OutputKind::Cdylib) => {
@@ -410,29 +404,22 @@ pub fn compile(
                 concorde_codegen::libout::compile_macho_arm64_staticlib_collect(m, out, true)
             }
             (Mode::Arm64Elf(c), OutputKind::Bin) => concorde_codegen::elf::compile_collect(m, c, out),
-            (Mode::Arm64Elf(c), OutputKind::Cdylib) => {
-                concorde_codegen::libout::compile_elf_cdylib_collect(m, c, out, None)
-            }
-            (Mode::Arm64Elf(c), OutputKind::Staticlib) => {
+            (Mode::X86Elf(c), OutputKind::Bin) => concorde_codegen::x86::compile_elf_collect(m, c, out, x86_gpu),
+            (Mode::Arm64Elf(c) | Mode::X86Elf(c), OutputKind::Cdylib) => concorde_codegen::libout::compile_elf_cdylib_collect(
+                m,
+                c,
+                out,
+                if matches!(mode, Mode::X86Elf(_)) { x86_gpu } else { None },
+            ),
+            (Mode::Arm64Elf(c) | Mode::X86Elf(c), OutputKind::Staticlib) => {
                 concorde_codegen::libout::compile_elf_staticlib_collect(m, c, out)
             }
-            (Mode::X86MachO, OutputKind::Bin) => {
-                concorde_codegen::x86::compile_macho_collect(m, out, true, strip_syms, use_gpu.then_some(gpu))
-            }
+            (Mode::X86MachO, OutputKind::Bin) => concorde_codegen::x86::compile_macho_collect(m, out, true, strip_syms, x86_gpu),
             (Mode::X86MachO, OutputKind::Cdylib) => {
-                concorde_codegen::libout::compile_macho_x86_cdylib_collect(m, out, true, use_gpu.then_some(gpu))
+                concorde_codegen::libout::compile_macho_x86_cdylib_collect(m, out, true, x86_gpu)
             }
             (Mode::X86MachO, OutputKind::Staticlib) => {
-                concorde_codegen::libout::compile_macho_x86_staticlib_collect(m, out, true, use_gpu.then_some(gpu))
-            }
-            (Mode::X86Elf(c), OutputKind::Bin) => {
-                concorde_codegen::x86::compile_elf_collect(m, c, out, use_gpu.then_some(gpu))
-            }
-            (Mode::X86Elf(c), OutputKind::Cdylib) => {
-                concorde_codegen::libout::compile_elf_cdylib_collect(m, c, out, use_gpu.then_some(gpu))
-            }
-            (Mode::X86Elf(c), OutputKind::Staticlib) => {
-                concorde_codegen::libout::compile_elf_staticlib_collect(m, c, out)
+                concorde_codegen::libout::compile_macho_x86_staticlib_collect(m, out, true, x86_gpu)
             }
         };
         drop(span);

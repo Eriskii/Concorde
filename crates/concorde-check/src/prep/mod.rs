@@ -3,28 +3,27 @@
 //! is not needed.
 
 mod anon;
-mod bodies;
-pub mod deleg;
-pub mod deleg_body;
+pub(crate) mod bodies;
+pub(crate) mod deleg;
+pub(crate) mod deleg_body;
 mod facts_build;
 mod flat;
-pub mod flatten;
-pub mod for_await;
-pub mod locals;
+pub(crate) mod flatten;
+pub(crate) mod for_await;
+pub(crate) mod locals;
 mod pin_sig;
 pub mod preflat;
 pub mod records;
-pub mod synth;
+pub(crate) mod synth;
 mod tail;
 mod tait;
 
 pub use bodies::{
-    BodyBatch, BodySrc, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, par_map_threads, prepare, prepare_batch,
-    prepare_sig_consts, resolve_flat, why,
+    BodyBatch, BodySrc, items_by_tok, prepare, prepare_batch, prepare_sig_consts, resolve_flat, why,
 };
-pub use facts_build::BlockUses;
+pub(crate) use bodies::par_map_threads;
 use flat::PickedGuard;
-pub use flat::{Flat, Picked, Records, block_uses_beside, prepare_flat, prepare_flat_ahead};
+pub use flat::{Flat, Picked, Records, prepare_flat, prepare_flat_ahead};
 
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;
@@ -250,16 +249,10 @@ pub struct Tables {
 impl Tables {
     /// After `prepare_world_tables_beside`: the traits in scope beyond the module's (`Facts::body_traits`) and those of
     /// block `use`s (`Facts::block_traits`) from the body records `br`.
-    pub fn add_body_records(&mut self, dump: &Dump<'_>, sworld: &SWorld, br: Option<&BodyRes>) {
+    pub fn add_body_records(&mut self, dump: &Dump<'_>, _sworld: &SWorld, br: Option<&BodyRes>) {
         let sp = concorde_cpu::trace::span("tables: block uses from the body records");
-        let uses = facts_build::block_uses(br, dump);
+        let mut uses = facts_build::block_uses(br, dump);
         drop(sp);
-        self.add_block_uses(dump, sworld, uses);
-    }
-
-    /// `add_body_records` with the block `use`s of the records made already (`block_uses_beside`, which needs neither
-    /// the tables nor the solver world: a caller makes them while the tables are built).
-    pub fn add_block_uses(&mut self, dump: &Dump<'_>, _sworld: &SWorld, mut uses: BlockUses) {
         let _sp = concorde_cpu::trace::span("tables: body_traits from the body records");
         let ix = self.ix.take().expect("prepare_world_tables_beside made the scope index");
         let local_traits = std::mem::take(&mut self.local_traits);
@@ -268,11 +261,8 @@ impl Tables {
         let exported = ix.exported(&globbed);
         (self.facts.body_traits, self.facts.block_traits) = body_traits(dump, &local_traits, &uses, &exported);
     }
-}
 
-impl Tables {
-    /// `add_body_records` on a thread of its own while this thread runs `f` (the body preparation, which needs neither
-    /// the block traits nor these tables). The thread only reads `dump`'s arrays (`Ro`).
+    /// `add_body_records` on a thread of its own while this thread runs `f`.
     pub fn add_body_records_beside<R>(
         &mut self,
         dump: &Dump<'_>,
@@ -292,11 +282,8 @@ impl Tables {
             r
         })
     }
-}
 
-impl Tables {
-    /// The `Prepared` of these tables, with the solver world and the interner given back (those `tables` kept when
-    /// `world` is `None`).
+    /// The `Prepared` of these tables, with the solver world and the interner given back.
     pub fn with(self, world: Option<(SWorld, Tcx)>) -> Prepared {
         let (sworld, tcx) = world.or(self.own).expect("the solver world and the interner");
         Prepared {

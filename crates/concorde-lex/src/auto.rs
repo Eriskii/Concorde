@@ -18,6 +18,19 @@ pub enum AutoLexOutput {
     Cpu(CpuLexOutput),
 }
 
+macro_rules! fwd_slice {
+    ($($name:ident -> $ty:ty : $len:ident),+ $(,)?) => {
+        $(
+            pub fn $name(&self) -> &[$ty] {
+                match self {
+                    Self::Gpu(o) => &o.$name.as_slice()[..o.$len()],
+                    Self::Cpu(o) => o.$name(),
+                }
+            }
+        )+
+    };
+}
+
 impl AutoLexOutput {
     /// Whether the batch was lexed on the GPU path.
     pub fn is_gpu(&self) -> bool {
@@ -38,53 +51,14 @@ impl AutoLexOutput {
         }
     }
 
-    pub fn kind(&self) -> &[u8] {
-        match self {
-            Self::Gpu(o) => &o.kind.as_slice()[..o.token_count()],
-            Self::Cpu(o) => o.kind(),
-        }
-    }
-
-    pub fn flags(&self) -> &[u8] {
-        match self {
-            Self::Gpu(o) => &o.flags.as_slice()[..o.token_count()],
-            Self::Cpu(o) => o.flags(),
-        }
-    }
-
-    pub fn lo(&self) -> &[u32] {
-        match self {
-            Self::Gpu(o) => &o.lo.as_slice()[..o.token_count()],
-            Self::Cpu(o) => o.lo(),
-        }
-    }
-
-    pub fn hi(&self) -> &[u32] {
-        match self {
-            Self::Gpu(o) => &o.hi.as_slice()[..o.token_count()],
-            Self::Cpu(o) => o.hi(),
-        }
-    }
-
-    pub fn aux(&self) -> &[u32] {
-        match self {
-            Self::Gpu(o) => &o.aux.as_slice()[..o.token_count()],
-            Self::Cpu(o) => o.aux(),
-        }
-    }
-
-    pub fn sym_lo(&self) -> &[u32] {
-        match self {
-            Self::Gpu(o) => &o.sym_lo.as_slice()[..o.symbol_count()],
-            Self::Cpu(o) => o.sym_lo(),
-        }
-    }
-
-    pub fn sym_hi(&self) -> &[u32] {
-        match self {
-            Self::Gpu(o) => &o.sym_hi.as_slice()[..o.symbol_count()],
-            Self::Cpu(o) => o.sym_hi(),
-        }
+    fwd_slice! {
+        kind -> u8 : token_count,
+        flags -> u8 : token_count,
+        lo -> u32 : token_count,
+        hi -> u32 : token_count,
+        aux -> u32 : token_count,
+        sym_lo -> u32 : symbol_count,
+        sym_hi -> u32 : symbol_count,
     }
 
     pub fn symbol_text<'a>(&self, src: &'a [u8], id: u32) -> &'a [u8] {

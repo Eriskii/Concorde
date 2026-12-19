@@ -16,13 +16,12 @@ use super::env::Env;
 use super::errors::unit_error_message;
 use super::exec::run_unit;
 use super::look::View;
-use super::pages::RawSlice;
 use super::parser::CpuParser;
 use super::phases::{ArenaCols, relocate_block};
-use super::queue::Queue;
 use super::records::{Cursor, Records, Worker};
 use super::trees::{Local, NONE, match_file};
 use crate::isa::ENTRY_FILE;
+use concorde_cpu::{RawSlice, UnitQueue as Queue};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Words of explicit stack per unit (what `CpuOptions::exact` uses).

@@ -345,29 +345,14 @@ pub(crate) struct B<'a, 'c> {
     /// The current block (a block without predecessors once the code is unreachable).
     pub cur: u32,
     pub reachable: bool,
-    /// Body node of a binding -> its local (NONE: none yet).
-    pub local_of: Vec<u32>,
-    /// Indices written into `local_of` for this body (sparse O(bindings) reset).
-    pub local_dirty: Vec<u32>,
-    /// Per body node: it has adjustments (a lookup in `TypedBody::adj` only then).
-    pub has_adj: Vec<bool>,
-    /// The scopes' locals, innermost last: `scope_locals[scope_marks[i]..]` are scope `i`'s and its inner ones'.
-    pub scope_locals: Vec<u32>,
-    pub scope_marks: Vec<usize>,
-    /// Statement-scoped non-extended temporaries (`TempKind::Stmt`), killed at `;` (E0716).
-    pub stmt_temps: Vec<u32>,
-    pub stmt_marks: Vec<usize>,
+    /// Reusable per-body maps/stacks (`local_of`, `has_adj`, scopes, stmt temps, `exits`, `path_ix`, `pending`, `closures`).
+    pub k: Keep,
     /// Initializer expression of the innermost enclosing `STMT_LET` (`NONE` when outside one), for temporary lifetime
     /// extension checks.
     pub let_init: u32,
     /// True while binding a `super let` (`k::F_SUPER`): bindings and extended temporaries live in the parent scope.
     pub super_let: bool,
-    pub exits: Vec<Exit>,
-    pub path_ix: FxMap<Place, u32>,
-    /// Two-phase loans reserved and not yet activated, with the call node that activates them.
-    pub pending: Vec<(u32, u32)>,
     pub errors: Vec<crate::Error>,
-    pub closures: FxMap<u32, usize>,
     pub edition_2024: bool,
     /// The default binding mode while binding a pattern: 0 by value, 1 `ref`, 2 `ref mut`.
     pub dbm: u8,
@@ -433,22 +418,12 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             return true;
         }
         let e = cx.tys.ents[t as usize];
-        match e[0] {
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::REF
-            | tk::FN_DEF
-            | tk::FN_PTR => true,
-            tk::ADT | tk::TUPLE | tk::ARRAY if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 => {
-                shared.copy_cached(cx, t, copy_memo)
-            }
-            _ => false,
+        if is_prim_copy_kind(e[0]) {
+            true
+        } else if matches!(e[0], tk::ADT | tk::TUPLE | tk::ARRAY) && e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 {
+            shared.copy_cached(cx, t, copy_memo)
+        } else {
+            false
         }
     };
     let no_carry = |t: u32, carry_memo: &mut FxMap<u32, bool>| -> bool {
@@ -456,6 +431,12 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
     };
     let is_scalar = |t: u32| -> bool { is_scalar_ty(cx, t) };
     let alias_root = |d: u32| -> u32 { alias_root_in(&b.alias, d) };
+    let ty_of = |idx: usize| tb.ty.get(idx).copied().unwrap_or(0);
+    let first_kid = |idx: u32| b.children(idx).find(|&c| b.kind[c as usize] != k::ATTR);
+    let two_kids = |idx: u32| {
+        let mut ch = b.children(idx).filter(|&c| b.kind[c as usize] != k::ATTR);
+        (ch.next(), ch.next())
+    };
     let is_mut_local_lhs = |lhs: u32| -> bool {
         if b.kind[lhs as usize] != k::E_PATH {
             return false;
@@ -464,11 +445,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
         if concorde_resolve::consts::res::class(r) != concorde_resolve::consts::res::LOCAL {
             return false;
         }
-        let d = alias_root(concorde_resolve::consts::res::payload(r));
-        let Some(&kd) = b.kind.get(d as usize) else { return false };
-        let fl = b.flags[d as usize];
-        (matches!(kd, k::PAT_IDENT | k::PAT_FIELD) && fl & k::F_PAT_MUT != 0 && fl & k::F_PAT_REF == 0)
-            || (kd == k::SELF_PARAM && fl & (k::F_SELF_MUT | k::F_REF) == k::F_SELF_MUT)
+        is_mut_binding(b, alias_root(concorde_resolve::consts::res::payload(r)))
     };
     let is_place_base = |mut cur: u32| -> bool {
         for _ in 0..4 {
@@ -478,12 +455,8 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             }
             match b.kind[p as usize] {
                 k::E_PAREN if tb.adj.is_empty() || !tb.adj.contains_key(&cur) => cur = p,
-                k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_MATCH => {
-                    return b.children(p).find(|&c| b.kind[c as usize] != k::ATTR) == Some(cur);
-                }
-                k::E_LET => {
-                    return b.children(p).filter(|&c| b.kind[c as usize] != k::ATTR).nth(1) == Some(cur);
-                }
+                k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_MATCH => return first_kid(p) == Some(cur),
+                k::E_LET => return two_kids(p).1 == Some(cur),
                 k::E_UNARY if b.flags[p as usize] & 3 == k::U_DEREF => return true,
                 _ => return false,
             }
@@ -500,7 +473,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
     for i in 0..n {
         let kd = b.kind[i];
         let fl = b.flags[i];
-        let t = tb.ty.get(i).copied().unwrap_or(0);
+        let t = ty_of(i);
         if t != 0 && bad_ty(t) {
             return false;
         }
@@ -514,7 +487,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 let r = b.res[i];
                 if concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::LOCAL {
                     let d = alias_root(concorde_resolve::consts::res::payload(r));
-                    let mut lt = tb.ty.get(d as usize).copied().unwrap_or(0);
+                    let mut lt = ty_of(d as usize);
                     if lt == 0 {
                         lt = tb.pexp.get(d as usize).copied().unwrap_or(0);
                     }
@@ -543,19 +516,14 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
             k::E_BINARY => {
                 let opk = fl & k::F_OP_MASK;
                 if (k::B_EQ..=k::B_GE).contains(&opk) {
-                    let mut ch = b.children(i as u32).filter(|&c| b.kind[c as usize] != k::ATTR);
-                    let (Some(lhs), Some(rhs)) = (ch.next(), ch.next()) else { return false };
-                    let lt = tb.ty.get(lhs as usize).copied().unwrap_or(0);
-                    let rt = tb.ty.get(rhs as usize).copied().unwrap_or(0);
-                    if tb.callee.contains_key(&(i as u32)) || !is_scalar(lt) || !is_scalar(rt) {
+                    let (Some(lhs), Some(rhs)) = two_kids(i as u32) else { return false };
+                    if tb.callee.contains_key(&(i as u32)) || !is_scalar(ty_of(lhs as usize)) || !is_scalar(ty_of(rhs as usize)) {
                         has_autoref_shared = true;
                     }
                 }
             }
             k::E_ASSIGN => {
-                let Some(lhs) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) else {
-                    return false;
-                };
+                let Some(lhs) = first_kid(i as u32) else { return false };
                 if !is_mut_local_lhs(lhs) {
                     return false;
                 }
@@ -565,10 +533,8 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 if tb.callee.contains_key(&(i as u32)) {
                     return false;
                 }
-                let mut ch = b.children(i as u32).filter(|&c| b.kind[c as usize] != k::ATTR);
-                let (Some(lhs), Some(rhs)) = (ch.next(), ch.next()) else { return false };
-                let (lt, rt) = (tb.ty.get(lhs as usize).copied().unwrap_or(0), tb.ty.get(rhs as usize).copied().unwrap_or(0));
-                if !is_scalar(lt) || !is_scalar(rt) || !is_mut_local_lhs(lhs) {
+                let (Some(lhs), Some(rhs)) = two_kids(i as u32) else { return false };
+                if !is_scalar(ty_of(lhs as usize)) || !is_scalar(ty_of(rhs as usize)) || !is_mut_local_lhs(lhs) {
                     return false;
                 }
                 has_assign = true;
@@ -585,17 +551,14 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 if tb.callee.contains_key(&(i as u32)) {
                     return false;
                 }
-                let Some(c) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) else {
-                    return false;
-                };
-                let mut ct = tb.ty.get(c as usize).copied().unwrap_or(0);
+                let Some(c) = first_kid(i as u32) else { return false };
+                let mut ct = ty_of(c as usize);
                 if cx.tys.kind(ct) == tk::REF {
                     ct = cx.tys.pointee(ct).unwrap_or(0);
                 }
-                if !matches!(cx.tys.kind(ct), tk::ARRAY | tk::SLICE) {
-                    return false;
-                }
-                if t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32) {
+                if !matches!(cx.tys.kind(ct), tk::ARRAY | tk::SLICE)
+                    || (t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32))
+                {
                     return false;
                 }
             }
@@ -607,49 +570,33 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 }
                 let Some(&(d, ref args)) = tb.callee.get(&(i as u32)) else { return false };
                 let sr = shared.self_ref_cached(cx, d);
-                if sr == 2 {
-                    return false;
-                }
-                if sr == 0 && args.first().is_some_and(|&a| cx.tys.kind(a) == tk::REF_MUT) {
+                if sr == 2 || (sr == 0 && args.first().is_some_and(|&a| cx.tys.kind(a) == tk::REF_MUT)) {
                     return false;
                 }
                 if sr == 1 || args.first().is_some_and(|&a| cx.tys.kind(a) == tk::REF) {
                     has_autoref_shared = true;
-                } else if let Some(c) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) {
-                    let rt = tb.ty.get(c as usize).copied().unwrap_or(0);
-                    if matches!(cx.tys.kind(rt), tk::STR | tk::SLICE | tk::DYN) {
-                        has_autoref_shared = true;
-                    }
+                } else if let Some(c) = first_kid(i as u32)
+                    && matches!(cx.tys.kind(ty_of(c as usize)), tk::STR | tk::SLICE | tk::DYN)
+                {
+                    has_autoref_shared = true;
                 }
             }
             k::E_UNARY if fl & 3 == k::U_DEREF => {
                 // Allow only builtin deref of `&T` / `*const T` / `*mut T` (never overloaded `Deref`, `&mut`, or `Box`).
-                let Some(c) = b.children(i as u32).find(|&c| b.kind[c as usize] != k::ATTR) else {
-                    return false;
-                };
-                let ct = tb.ty.get(c as usize).copied().unwrap_or(0);
-                if !matches!(cx.tys.kind(ct), tk::REF | tk::PTR_CONST | tk::PTR_MUT) {
-                    return false;
-                }
-                if t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32) {
+                let Some(c) = first_kid(i as u32) else { return false };
+                if !matches!(cx.tys.kind(ty_of(c as usize)), tk::REF | tk::PTR_CONST | tk::PTR_MUT)
+                    || (t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32))
+                {
                     return false;
                 }
             }
-            k::E_BLOCK => {
-                if fl & (k::F_ASYNC | k::F_GEN) != 0 {
+            k::E_BLOCK | k::E_IF | k::E_MATCH | k::E_LOOP | k::E_WHILE | k::E_FOR => {
+                if kd == k::E_BLOCK && fl & (k::F_ASYNC | k::F_GEN) != 0 {
                     return false;
                 }
-                if t != 0 && !no_carry(t, carry_memo) {
-                    has_carry_escape = true;
+                if matches!(kd, k::E_LOOP | k::E_WHILE | k::E_FOR) {
+                    has_loop = true;
                 }
-            }
-            k::E_IF | k::E_MATCH => {
-                if t != 0 && !no_carry(t, carry_memo) {
-                    has_carry_escape = true;
-                }
-            }
-            k::E_LOOP | k::E_WHILE | k::E_FOR => {
-                has_loop = true;
                 if t != 0 && !no_carry(t, carry_memo) {
                     has_carry_escape = true;
                 }
@@ -755,48 +702,27 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         is_fn_body,
         cur: 0,
         reachable: true,
-        local_of: std::mem::take(&mut keep.local_of),
-        local_dirty: std::mem::take(&mut keep.local_dirty),
-        has_adj: std::mem::take(&mut keep.has_adj),
-        scope_locals: std::mem::take(&mut keep.scope_locals),
-        scope_marks: std::mem::take(&mut keep.scope_marks),
-        stmt_temps: std::mem::take(&mut keep.stmt_temps),
-        stmt_marks: std::mem::take(&mut keep.stmt_marks),
+        k: keep,
         let_init: NONE,
         super_let: false,
-        exits: std::mem::take(&mut keep.exits),
-        path_ix: std::mem::take(&mut keep.path_ix),
-        pending: std::mem::take(&mut keep.pending),
         errors: vec![],
-        closures: std::mem::take(&mut keep.closures),
         edition_2024,
         dbm: 0,
     };
     let r = b.body();
     let errors = std::mem::take(&mut b.errors);
-    for &n in &b.local_dirty {
-        b.local_of[n as usize] = NONE;
+    for &n in &b.k.local_dirty {
+        b.k.local_of[n as usize] = NONE;
     }
-    b.local_dirty.clear();
+    b.k.local_dirty.clear();
     if !tb.adj.is_empty() {
         for &n in tb.adj.keys() {
-            if let Some(x) = b.has_adj.get_mut(n as usize) {
+            if let Some(x) = b.k.has_adj.get_mut(n as usize) {
                 *x = false;
             }
         }
     }
-    keep.local_of = std::mem::take(&mut b.local_of);
-    keep.local_dirty = std::mem::take(&mut b.local_dirty);
-    keep.has_adj = std::mem::take(&mut b.has_adj);
-    keep.scope_locals = std::mem::take(&mut b.scope_locals);
-    keep.scope_marks = std::mem::take(&mut b.scope_marks);
-    keep.stmt_temps = std::mem::take(&mut b.stmt_temps);
-    keep.stmt_marks = std::mem::take(&mut b.stmt_marks);
-    keep.exits = std::mem::take(&mut b.exits);
-    keep.path_ix = std::mem::take(&mut b.path_ix);
-    keep.pending = std::mem::take(&mut b.pending);
-    keep.closures = std::mem::take(&mut b.closures);
-    sc.keep = keep;
+    sc.keep = b.k;
     r.map(|_| errors)
 }
 
@@ -889,20 +815,11 @@ impl B<'_, '_> {
             return true;
         }
         let e = self.cx.tys.ents[t as usize];
-        match e[0] {
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::REF
-            | tk::FN_DEF
-            | tk::FN_PTR => return true,
-            tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN => return false,
-            _ => {}
+        if is_prim_copy_kind(e[0]) {
+            return true;
+        }
+        if matches!(e[0], tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN) {
+            return false;
         }
         // A type without parameters is `Copy` or not whatever the param env.
         if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 {
@@ -946,18 +863,13 @@ impl B<'_, '_> {
     /// The local of binding node `node` (declared on first sight).
     pub fn local(&mut self, node: u32) -> u32 {
         let node = self.alias_root(node);
-        if let Some(&l) = self.local_of.get(node as usize)
+        if let Some(&l) = self.k.local_of.get(node as usize)
             && l != NONE
         {
             return l;
         }
         let ty = self.tb.ty.get(node as usize).copied().unwrap_or(0);
-        // `mut x` (not `ref mut x`, whose `mut` is the reference's).
-        let mutable = self.tb.body.kind.get(node as usize).is_some_and(|&kd| {
-            let fl = self.tb.body.flags[node as usize];
-            matches!(kd, k::PAT_IDENT | k::PAT_FIELD) && fl & k::F_PAT_MUT != 0 && fl & k::F_PAT_REF == 0
-        }) || self.tb.body.kind.get(node as usize) == Some(&k::SELF_PARAM)
-            && self.tb.body.flags[node as usize] & (k::F_SELF_MUT | k::F_REF) == k::F_SELF_MUT;
+        let mutable = is_mut_binding(&self.tb.body, node);
         self.add_local(node, ty, mutable, false)
     }
 
@@ -967,11 +879,11 @@ impl B<'_, '_> {
         let path = self.ir.paths.len() as u32;
         self.ir.paths.push(Place::local(l));
         self.ir.locals.push(Local { node, mutable, val, path, ty, param, moved: false, temp: TempKind::None });
-        if (node as usize) < self.local_of.len() {
-            if self.local_of[node as usize] == NONE {
-                self.local_dirty.push(node);
+        if (node as usize) < self.k.local_of.len() {
+            if self.k.local_of[node as usize] == NONE {
+                self.k.local_dirty.push(node);
             }
-            self.local_of[node as usize] = l;
+            self.k.local_of[node as usize] = l;
         }
         l
     }
@@ -1007,12 +919,12 @@ impl B<'_, '_> {
         {
             return Some(self.ir.locals[l as usize].path);
         }
-        if let Some(&i) = self.path_ix.get(p) {
+        if let Some(&i) = self.k.path_ix.get(p) {
             return Some(i);
         }
         let i = self.ir.paths.len() as u32;
         self.ir.paths.push(*p);
-        self.path_ix.insert(*p, i);
+        self.k.path_ix.insert(*p, i);
         Some(i)
     }
 
@@ -1223,26 +1135,20 @@ impl B<'_, '_> {
                 // A borrow of data behind a shared reference or a raw pointer takes no loan (rustc's
                 // `ignore_borrow`: the reference is `Copy`, the data frozen or untracked); its access is still checked.
                 let untracked = p.projs.iter().any(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Raw { .. })));
-                if let Root::Local(_) = p.root
-                    && untracked
-                {
+                if let Root::Local(_) = p.root {
                     if mutable && check_mut {
                         self.check_mutable(&p, node, true);
                     }
                     let id = self.place_id(&p);
-                    self.pt(op::ACCESS, id, if mutable { acc::BORROW_MUT } else { acc::BORROW }, node);
-                } else if let Root::Local(_) = p.root {
-                    if mutable && check_mut {
-                        self.check_mutable(&p, node, true);
-                    }
-                    let id = self.place_id(&p);
-                    let kind = match (mutable, two_phase) {
-                        (true, Some(_)) => acc::RESERVE,
-                        (true, None) => acc::BORROW_MUT,
-                        (false, _) => acc::BORROW,
+                    let kind = match (mutable, untracked, two_phase) {
+                        (true, false, Some(_)) => acc::RESERVE,
+                        (true, _, _) => acc::BORROW_MUT,
+                        (false, _, _) => acc::BORROW,
                     };
                     self.pt(op::ACCESS, id, kind, node);
-                    self.push_loan(id, mutable, two_phase, node, t);
+                    if !untracked {
+                        self.push_loan(id, mutable, two_phase, node, t);
+                    }
                 } else if self.is_fn_body
                     && matches!(p.root, Root::Temp(_))
                     && !p.through_ptr()
@@ -1259,7 +1165,7 @@ impl B<'_, '_> {
     }
 
     fn maybe_temp_loan(&mut self, c: u32, ty: u32, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
-        let in_stmt = !self.stmt_marks.is_empty();
+        let in_stmt = !self.k.stmt_marks.is_empty();
         let extended = in_stmt && self.is_extended_in_let(node);
         if in_stmt && !extended {
             if !self.is_dead_method_recv(node) && !self.is_promotable(c, mutable, ty) {
@@ -1341,52 +1247,21 @@ impl B<'_, '_> {
                 | k::E_FIELD_INIT
                 | k::E_CAST
                 | k::STMT_EXPR => {}
-                k::E_REF => {
-                    if self.fl(p) & k::F_REF_RAW != 0 {
-                        return false;
-                    }
-                }
-                k::E_BLOCK => {
-                    if self.fl(p) & (k::F_ASYNC | k::F_GEN) != 0 {
-                        return false;
-                    }
-                    let last = self
-                        .tb
-                        .body
-                        .kid_list(p)
-                        .into_iter()
-                        .rfind(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR));
-                    if last != Some(cur) {
-                        return false;
-                    }
-                }
+                k::E_REF if self.fl(p) & k::F_REF_RAW == 0 => {}
+                k::E_BLOCK
+                    if self.fl(p) & (k::F_ASYNC | k::F_GEN) == 0
+                        && self.kids(p).into_iter().rfind(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR))
+                            == Some(cur) => {}
                 k::E_IF => {
                     let kids = self.kids(p);
                     let has_else = self.fl(p) & k::F_HAS_ELSE != 0;
-                    let is_branch = kids
-                        .iter()
-                        .position(|&c| c == cur)
-                        .is_some_and(|i| i % 2 == 1 || (has_else && i + 1 == kids.len()));
-                    if !is_branch {
+                    if !kids.iter().position(|&c| c == cur).is_some_and(|i| i % 2 == 1 || (has_else && i + 1 == kids.len())) {
                         return false;
                     }
                 }
-                k::ARM => {
-                    if self.kids(p).last() != Some(&cur) {
-                        return false;
-                    }
-                }
-                k::E_MATCH => {
-                    if self.kind(cur) != k::ARM {
-                        return false;
-                    }
-                }
-                k::E_CALL => {
-                    let Some(&callee) = self.tb.body.kid_list(p).first() else { return false };
-                    if !self.call_callee(p, callee, false).1 {
-                        return false;
-                    }
-                }
+                k::ARM if self.kids(p).last() == Some(&cur) => {}
+                k::E_MATCH if self.kind(cur) == k::ARM => {}
+                k::E_CALL if self.kids(p).first().is_some_and(|&callee| self.call_callee(p, callee, false).1) => {}
                 _ => return false,
             }
             cur = p;
@@ -1405,14 +1280,14 @@ impl B<'_, '_> {
         });
         self.pt(op::LOAN, loan, 0, node);
         if let Some(call) = two_phase {
-            self.pending.push((loan, call));
+            self.k.pending.push((loan, call));
         }
     }
 
     fn add_temp_loan(&mut self, ty: u32, kind: TempKind, mutable: bool, two_phase: Option<u32>, node: u32, t: u32) {
         let tmp = self.add_temp_local(ty, kind);
         match kind {
-            TempKind::Stmt => self.stmt_temps.push(tmp),
+            TempKind::Stmt => self.k.stmt_temps.push(tmp),
             _ => self.declare(tmp),
         }
         let id = self.place_id(&Place::local(tmp));
@@ -1469,17 +1344,13 @@ impl B<'_, '_> {
         let mut behind_shared = false;
         for x in p.projs.iter() {
             match x {
-                Proj::Deref(Ptr::Shared) => {
+                Proj::Deref(Ptr::Shared | Ptr::Raw { mutable: false }) => {
                     m = false;
                     behind_shared = true;
                 }
-                Proj::Deref(Ptr::Mut) | Proj::Deref(Ptr::Raw { mutable: true }) => {
+                Proj::Deref(Ptr::Mut | Ptr::Raw { mutable: true }) => {
                     m = true;
                     behind_shared = false;
-                }
-                Proj::Deref(Ptr::Raw { mutable: false }) => {
-                    m = false;
-                    behind_shared = true;
                 }
                 _ => {}
             }
@@ -1500,9 +1371,9 @@ impl B<'_, '_> {
     /// Activates the two-phase loans reserved for call `call`.
     pub fn activate(&mut self, call: u32) {
         let mut i = 0;
-        while i < self.pending.len() {
-            if self.pending[i].1 == call {
-                let (loan, _) = self.pending.swap_remove(i);
+        while i < self.k.pending.len() {
+            if self.k.pending[i].1 == call {
+                let (loan, _) = self.k.pending.swap_remove(i);
                 self.pt(op::ACTIVATE, loan, 0, call);
             } else {
                 i += 1;
@@ -1513,35 +1384,35 @@ impl B<'_, '_> {
     // ---- scopes
 
     pub fn push_scope(&mut self) {
-        self.scope_marks.push(self.scope_locals.len());
+        self.k.scope_marks.push(self.k.scope_locals.len());
     }
 
     /// The number of open scopes.
     pub fn depth(&self) -> usize {
-        self.scope_marks.len()
+        self.k.scope_marks.len()
     }
 
     pub fn declare(&mut self, l: u32) {
-        if self.super_let && self.scope_marks.len() > 2 {
-            let pos = *self.scope_marks.last().unwrap();
-            self.scope_locals.insert(pos, l);
-            *self.scope_marks.last_mut().unwrap() += 1;
-        } else if !self.scope_marks.is_empty() {
-            self.scope_locals.push(l);
+        if self.super_let && self.k.scope_marks.len() > 2 {
+            let pos = *self.k.scope_marks.last().unwrap();
+            self.k.scope_locals.insert(pos, l);
+            *self.k.scope_marks.last_mut().unwrap() += 1;
+        } else if !self.k.scope_marks.is_empty() {
+            self.k.scope_locals.push(l);
         }
     }
 
     /// Ends the innermost scope: its locals die (latest first).
     pub fn pop_scope(&mut self, node: u32) {
-        let m = self.scope_marks.pop().unwrap_or(self.scope_locals.len());
+        let m = self.k.scope_marks.pop().unwrap_or(self.k.scope_locals.len());
         self.kill_from(m, node);
-        self.scope_locals.truncate(m);
+        self.k.scope_locals.truncate(m);
     }
 
     /// The locals of `scope_locals[from..]` die, latest first.
     fn kill_from(&mut self, from: usize, node: u32) {
-        for i in (from..self.scope_locals.len()).rev() {
-            let l = self.scope_locals[i];
+        for i in (from..self.k.scope_locals.len()).rev() {
+            let l = self.k.scope_locals[i];
             // Its drop uses what it borrows (a guard, a struct with `Drop` and lifetimes).
             let loc = &self.ir.locals[l as usize];
             let (v, ty, moved) = (loc.val, loc.ty, loc.moved);
@@ -1556,28 +1427,29 @@ impl B<'_, '_> {
 
     /// The locals of every scope deeper than `depth` die (a jump out of them).
     pub fn kill_scopes_above(&mut self, depth: usize, node: u32) {
-        let from = self.scope_marks.get(depth).copied().unwrap_or(self.scope_locals.len());
+        let from = self.k.scope_marks.get(depth).copied().unwrap_or(self.k.scope_locals.len());
         self.kill_from(from, node);
     }
 
     pub fn push_stmt_temps(&mut self) {
-        self.stmt_marks.push(self.stmt_temps.len());
+        self.k.stmt_marks.push(self.k.stmt_temps.len());
+    }
+
+    fn kill_stmt_temps_from(&mut self, from: usize, node: u32) {
+        for i in (from..self.k.stmt_temps.len()).rev() {
+            let l = self.k.stmt_temps[i];
+            self.pt(op::DEAD, l, 0, node);
+        }
     }
 
     pub fn pop_stmt_temps(&mut self, node: u32) {
-        let m = self.stmt_marks.pop().unwrap_or(self.stmt_temps.len());
-        for i in (m..self.stmt_temps.len()).rev() {
-            let l = self.stmt_temps[i];
-            self.pt(op::DEAD, l, 0, node);
-        }
-        self.stmt_temps.truncate(m);
+        let m = self.k.stmt_marks.pop().unwrap_or(self.k.stmt_temps.len());
+        self.kill_stmt_temps_from(m, node);
+        self.k.stmt_temps.truncate(m);
     }
 
     pub fn kill_open_stmt_temps(&mut self, node: u32) {
-        for i in (0..self.stmt_temps.len()).rev() {
-            let l = self.stmt_temps[i];
-            self.pt(op::DEAD, l, 0, node);
-        }
+        self.kill_stmt_temps_from(0, node);
     }
 
     // ---- the body
@@ -1615,8 +1487,7 @@ impl B<'_, '_> {
             let rv = self.ir.ret_val;
             self.def_val(rv, e);
             self.use_val(v, e);
-            self.flow(v, TOP, rv, TOP);
-            self.flow(v, INNER, rv, INNER);
+            self.flow_same(v, rv);
         }
         self.goto(self.ir.exit);
         // The exit: every local dies, the return place and the parameters are used (their regions outlive the body).
@@ -1653,6 +1524,32 @@ impl B<'_, '_> {
         self.bind_pat(pat, Op::place(place, ty), true)?;
         Ok(())
     }
+}
+
+#[inline]
+fn is_prim_copy_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::NEVER
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::REF
+            | tk::FN_DEF
+            | tk::FN_PTR
+    )
+}
+
+#[inline]
+fn is_mut_binding(b: &concorde_check::ast::Body, node: u32) -> bool {
+    let Some(&kd) = b.kind.get(node as usize) else { return false };
+    let fl = b.flags[node as usize];
+    (matches!(kd, k::PAT_IDENT | k::PAT_FIELD) && fl & k::F_PAT_MUT != 0 && fl & k::F_PAT_REF == 0)
+        || (kd == k::SELF_PARAM && fl & (k::F_SELF_MUT | k::F_REF) == k::F_SELF_MUT)
 }
 
 /// Whether `kd` is a pattern kind.

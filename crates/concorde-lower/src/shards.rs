@@ -165,24 +165,12 @@ pub(crate) fn shard_caps_for_world(base_funcs: usize, n: usize, n_roots: usize, 
         1
     };
     let n_sh = n.max(1);
-    let total_ops = ((1usize << 23) * scale).min(1usize << 27);
-    let total_blocks = ((1usize << 21) * scale).min(1usize << 25);
-    let total_funcs = ((1usize << 18) * scale.min(4)).min(1usize << 21);
-    let share_ops = if n_sh == 1 {
-        total_ops
-    } else {
-        (total_ops * 2).div_ceil(n_sh).next_power_of_two().min(total_ops)
+    let share = |total: usize| {
+        if n_sh == 1 { total } else { (total * 2).div_ceil(n_sh).next_power_of_two().min(total) }
     };
-    let share_blocks = if n_sh == 1 {
-        total_blocks
-    } else {
-        (total_blocks * 2).div_ceil(n_sh).next_power_of_two().min(total_blocks)
-    };
-    let share_funcs = if n_sh == 1 {
-        total_funcs
-    } else {
-        (total_funcs * 2).div_ceil(n_sh).next_power_of_two().min(total_funcs)
-    };
+    let share_ops = share(((1usize << 23) * scale).min(1usize << 27));
+    let share_blocks = share(((1usize << 21) * scale).min(1usize << 25));
+    let share_funcs = share(((1usize << 18) * scale.min(4)).min(1usize << 21));
     c.ops = c.ops.max(share_ops).max(SHARD_OPS * scale);
     c.blocks = c.blocks.max(share_blocks).max(SHARD_BLOCKS * scale);
     c.funcs = c.funcs.max(base_funcs + share_funcs).max(base_funcs + SHARD_FUNCS * scale.min(4));

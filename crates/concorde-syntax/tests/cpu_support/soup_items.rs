@@ -11,7 +11,7 @@ impl Gen {
         if self.rng.chance(40) {
             self.kw(sym::KW_PUB);
             if self.rng.chance(15) {
-                self.group(K::OpenParen, K::CloseParen, |g| g.kw(sym::KW_CRATE));
+                self.parens(|g| g.kw(sym::KW_CRATE));
             }
         }
         match self.rng.below(if d == 0 { 7 } else { 10 }) {
@@ -19,13 +19,7 @@ impl Gen {
                 self.kw(sym::KW_FN);
                 self.ident();
                 self.generics();
-                self.group(K::OpenParen, K::CloseParen, |g| {
-                    g.list(3, |g| {
-                        g.ident();
-                        g.punct(":");
-                        g.ty(2)
-                    })
-                });
+                self.parens(|g| g.list(3, |g| { g.ident(); g.punct(":"); g.ty(2); }));
                 if self.rng.chance(50) {
                     self.punct("->");
                     self.ty(2)
@@ -33,7 +27,7 @@ impl Gen {
                 match self.rng.below(100) {
                     0..=59 => self.block(d),
                     // Not statements at all: the body parser's error paths.
-                    60 => self.group(K::OpenBrace, K::CloseBrace, |g| g.list(8, |g| g.lit())),
+                    60 => self.braces(|g| g.list(8, |g| g.lit())),
                     _ => self.punct(";"),
                 }
             }
@@ -43,15 +37,9 @@ impl Gen {
                 self.generics();
                 match self.rng.below(3) {
                     0 => self.punct(";"),
-                    1 => self.group(K::OpenBrace, K::CloseBrace, |g| {
-                        g.list(4, |g| {
-                            g.ident();
-                            g.punct(":");
-                            g.ty(2)
-                        })
-                    }),
+                    1 => self.braces(|g| g.list(4, |g| { g.ident(); g.punct(":"); g.ty(2); })),
                     _ => {
-                        self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.ty(2)));
+                        self.parens(|g| g.list(3, |g| g.ty(2)));
                         self.punct(";")
                     }
                 }
@@ -60,11 +48,11 @@ impl Gen {
                 self.kw(sym::KW_ENUM);
                 self.ident();
                 self.generics();
-                self.group(K::OpenBrace, K::CloseBrace, |g| {
+                self.braces(|g| {
                     g.list(4, |g| {
                         g.ident();
                         if g.rng.chance(30) {
-                            g.group(K::OpenParen, K::CloseParen, |g| g.list(2, |g| g.ty(1)));
+                            g.parens(|g| g.list(2, |g| g.ty(1)));
                         }
                         if g.rng.chance(20) {
                             g.punct("=");
@@ -78,7 +66,7 @@ impl Gen {
                 self.path(0);
                 if self.rng.chance(40) {
                     self.punct("::");
-                    self.group(K::OpenBrace, K::CloseBrace, |g| g.list(3, |g| g.ident()));
+                    self.braces(|g| g.list(3, |g| g.ident()));
                 }
                 self.punct(";");
             }
@@ -102,7 +90,7 @@ impl Gen {
             6 => {
                 self.path(0);
                 self.punct("!");
-                self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.lit()));
+                self.parens(|g| g.list(3, |g| g.lit()));
                 self.punct(";");
             }
             7 => {
@@ -126,30 +114,18 @@ impl Gen {
                     self.path(1);
                 }
                 let n = if self.rng.chance(30) { 60 } else { 4 };
-                self.group(K::OpenBrace, K::CloseBrace, |g| {
-                    for _ in 0..g.rng.below(n) {
-                        g.item(d - 1);
-                    }
-                });
+                self.braces(|g| for _ in 0..g.rng.below(n) { g.item(d - 1); });
             }
             8 => {
                 self.kw(sym::KW_MOD);
                 self.ident();
                 let n = if self.rng.chance(30) { 80 } else { 3 };
-                self.group(K::OpenBrace, K::CloseBrace, |g| {
-                    for _ in 0..g.rng.below(n) {
-                        g.item(d - 1);
-                    }
-                });
+                self.braces(|g| for _ in 0..g.rng.below(n) { g.item(d - 1); });
             }
             _ => {
                 self.kw(sym::KW_EXTERN);
                 self.toks.push((K::LitStr as u8, 0, u32::MAX));
-                self.group(K::OpenBrace, K::CloseBrace, |g| {
-                    for _ in 0..g.rng.below(3) {
-                        g.item(0);
-                    }
-                });
+                self.braces(|g| for _ in 0..g.rng.below(3) { g.item(0); });
             }
         }
     }

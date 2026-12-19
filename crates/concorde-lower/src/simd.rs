@@ -9,27 +9,6 @@ use concorde_codegen::opcodes::*;
 use concorde_layout::tycx::Kind;
 
 impl Fx<'_, '_, '_> {
-    /// `(element type, lanes)` of a `repr(simd)` vector type (one array field).
-    fn lanes(&mut self, t: u32) -> R<(u32, u64)> {
-        let f = self.field_tys(t, 0)?;
-        match f.as_slice() {
-            [a] => match self.cx.kind_of(*a) {
-                Kind::Array(e, Some(n)) => Ok((e, n)),
-                _ => Err(format!("simd vector {} without an array field", self.cx.show(t))),
-            },
-            fs if !fs.is_empty() => Ok((fs[0], fs.len() as u64)),
-            _ => Err(format!("simd vector {} without lanes", self.cx.show(t))),
-        }
-    }
-
-    /// `(element type, lanes)` of a vector or an array type (a shuffle's result may be either).
-    fn lanes_or_array(&mut self, t: u32) -> R<(u32, u64)> {
-        match self.cx.kind_of(t) {
-            Kind::Array(e, Some(n)) => Ok((e, n)),
-            _ => self.lanes(t),
-        }
-    }
-
     fn lane(&mut self, p: Pl, i: u64, esz: u32, ety: u8) -> Slot {
         self.ld(p.at(i as u32 * esz), ety)
     }
@@ -38,21 +17,21 @@ impl Fx<'_, '_, '_> {
         let Some(op) = name.strip_prefix("simd_") else { return Ok(None) };
         if op == "splat" {
             // `simd_splat::<V, T>(value)`: the vector type is the result's.
-            let (et, n) = self.lanes(ret)?;
-            let etl = self.tl(et)?;
-            let rtl = self.tl(ret)?;
-            let x = self.sc(vals[0].0, etl.sc.ok_or("simd lane of a non-scalar")?)?;
+            let (et, n) = self.vec_shape(ret)?;
+            let (etl, rtl) = (self.tl(et)?, self.tl(ret)?);
+            let ety = etl.sc.ok_or("simd lane of a non-scalar")?;
+            let x = self.sc(vals[0].0, ety)?;
             let out = self.obj(rtl.size, rtl.align);
             for i in 0..n {
-                self.st(out.at(i as u32 * etl.size), etl.sc.unwrap(), x);
+                self.st(out.at(i as u32 * etl.size), ety, x);
             }
             return Ok(Some(self.load_v(out, &rtl)));
         }
         let vt = vals[0].1;
         // The first argument of `simd_select_bitmask` is an integer or byte array mask (`simd_lanes.rs`).
-        let (et, n) = match self.lanes(vt) {
-            Ok(x) => x,
-            Err(e) => return self.simd_lanes(op, vals, ret)?.map_or(Err(e), |v| Ok(Some(v))),
+        let (et, n) = match self.vec_shape(vt).ok().filter(|_| matches!(self.cx.kind_of(vt), Kind::Adt(_))) {
+            Some(x) => x,
+            None => return self.simd_lanes(op, vals, ret)?.map_or_else(|| Err(format!("simd lanes of {}", self.cx.show(vt))), |v| Ok(Some(v))),
         };
         let etl = self.tl(et)?;
         let (esz, ety) = (etl.size, etl.sc.ok_or("simd lane of a non-scalar")?);
@@ -94,7 +73,7 @@ impl Fx<'_, '_, '_> {
         if let Some(cmp) = op.strip_prefix("").filter(|o| matches!(*o, "eq" | "ne" | "lt" | "le" | "gt" | "ge")) {
             // The result lanes are all ones or zero, in the result vector's element type.
             let b = self.v_place(vals[1].0, &vtl);
-            let (rt, _) = self.lanes(ret)?;
+            let (rt, _) = self.vec_shape(ret)?;
             let rl = self.tl(rt)?;
             let (rsz, rty) = (rl.size, rl.sc.ok_or("simd mask lane")?);
             let out = self.obj(rtl.size, rtl.align);
@@ -213,7 +192,7 @@ impl Fx<'_, '_, '_> {
             }
             "select" => {
                 // `simd_select(mask, yes, no)`: lane by lane, a mask lane that is not zero takes `yes`.
-                let (yt, _) = self.lanes(vals[1].1)?;
+                let (yt, _) = self.vec_shape(vals[1].1)?;
                 let ytl = self.tl(yt)?;
                 let (ysz, yty) = (ytl.size, ytl.sc.ok_or("simd lane of a non-scalar")?);
                 let ttl = self.tl(vals[1].1)?;
@@ -246,7 +225,7 @@ impl Fx<'_, '_, '_> {
                 self.copy(both.at(n as u32 * esz), b, vtl.size);
                 let itl = self.tl(vals[2].1)?;
                 let ip = self.v_place(vals[2].0, &itl);
-                let (_, rn) = self.lanes_or_array(ret)?;
+                let (_, rn) = self.vec_shape(ret)?;
                 let out = self.obj(rtl.size, rtl.align);
                 let base = self.addr(both);
                 for i in 0..rn {
@@ -260,7 +239,7 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(self.load_v(out, &rtl)));
             }
             "cast" | "as" => {
-                let (rt, _) = self.lanes(ret)?;
+                let (rt, _) = self.vec_shape(ret)?;
                 let rl = self.tl(rt)?;
                 let (rsz, rty) = (rl.size, rl.sc.ok_or("simd lane of a non-scalar")?);
                 if float || matches!(rty, TY_F32 | TY_F64) {

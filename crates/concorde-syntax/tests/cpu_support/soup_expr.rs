@@ -10,7 +10,7 @@ const BIN_OPS: [&str; 20] =
 
 impl Gen {
     pub fn block(&mut self, d: usize) {
-        self.group(K::OpenBrace, K::CloseBrace, |g| g.stmts(d));
+        self.braces(|g| g.stmts(d));
     }
 
     /// A statement list, sometimes long enough for the machine to cut it into chunks, ending in a tail expression
@@ -19,7 +19,7 @@ impl Gen {
         if self.rng.chance(15) {
             self.punct("#");
             self.punct("!");
-            self.group(K::OpenBracket, K::CloseBracket, |g| g.ident());
+            self.brackets(|g| g.ident());
         }
         let n = if self.rng.chance(8) { 30 + self.rng.below(60) } else { self.rng.below(5) };
         for _ in 0..n {
@@ -62,7 +62,7 @@ impl Gen {
                 self.epath(1);
                 self.punct("!");
                 let semi = self.rng.chance(60);
-                self.group(K::OpenBrace, K::CloseBrace, |g| g.list(3, |g| g.lit()));
+                self.braces(|g| g.list(3, |g| g.lit()));
                 if semi {
                     self.punct(";");
                 }
@@ -70,13 +70,7 @@ impl Gen {
             5 => {
                 self.kw(sym::KW_FN);
                 self.ident();
-                self.group(K::OpenParen, K::CloseParen, |g| {
-                    g.list(2, |g| {
-                        g.pat(0);
-                        g.punct(":");
-                        g.ty(1)
-                    })
-                });
+                self.parens(|g| g.list(2, |g| { g.pat(0); g.punct(":"); g.ty(1); }));
                 self.block(d - 1);
             }
             6 => self.item(d - 1),
@@ -99,9 +93,7 @@ impl Gen {
             0 => self.if_expr(d - 1),
             1 => self.match_expr(d - 1),
             2 => self.block(d - 1),
-            3 => {
-                self.loop_expr(d - 1);
-            }
+            3 => self.loop_expr(d - 1),
             4 => {
                 self.kw(sym::KW_UNSAFE);
                 self.block(d - 1);
@@ -109,7 +101,7 @@ impl Gen {
             _ => {
                 self.epath(0);
                 self.punct("!");
-                self.group(K::OpenBrace, K::CloseBrace, |g| g.list(2, |g| g.lit()));
+                self.braces(|g| g.list(2, |g| g.lit()));
             }
         }
     }
@@ -130,22 +122,23 @@ impl Gen {
             self.ident();
             if d > 0 && self.rng.chance(12) {
                 self.punct("::");
-                self.punct("<");
-                self.list_min(1, 2, |g| g.ty(d - 1));
-                self.punct(">");
+                self.angles(|g| g.list_min(1, 2, |g| g.ty(d - 1)));
             }
+        }
+    }
+
+    fn range_tail(&mut self, d: usize, ns: bool) {
+        let op = if self.rng.chance(50) { ".." } else { "..=" };
+        self.punct(op);
+        if self.rng.chance(70) {
+            self.unary(d - 1, ns);
         }
     }
 
     /// An expression; `ns`: struct literals are not allowed (heads of `if`, `while`, `match`, `for`).
     pub fn expr_in(&mut self, d: usize, ns: bool) {
         if d > 0 && self.rng.chance(4) {
-            // A range without a start.
-            let op = if self.rng.chance(50) { ".." } else { "..=" };
-            self.punct(op);
-            if self.rng.chance(70) {
-                self.unary(d - 1, ns);
-            }
+            self.range_tail(d, ns);
             return;
         }
         self.unary(d, ns);
@@ -157,11 +150,7 @@ impl Gen {
                     self.ty(1);
                 }
                 1 => {
-                    let op = if self.rng.chance(50) { ".." } else { "..=" };
-                    self.punct(op);
-                    if self.rng.chance(70) {
-                        self.unary(d - 1, ns);
-                    }
+                    self.range_tail(d, ns);
                     return;
                 }
                 2 => {
@@ -190,9 +179,7 @@ impl Gen {
                         self.kw(sym::KW_MUT);
                     }
                 }
-                _ => {
-                    self.punct("&&");
-                }
+                _ => self.punct("&&"),
             }
         }
         self.postfix(d, ns);
@@ -207,11 +194,9 @@ impl Gen {
                     self.ident();
                     if self.rng.chance(20) {
                         self.punct("::");
-                        self.punct("<");
-                        self.list_min(1, 2, |g| g.ty(1));
-                        self.punct(">");
+                        self.angles(|g| g.list_min(1, 2, |g| g.ty(1)));
                     }
-                    self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.expr(d - 1)));
+                    self.parens(|g| g.list(3, |g| g.expr(d - 1)));
                 }
                 2 => {
                     self.punct(".");
@@ -221,8 +206,8 @@ impl Gen {
                         self.toks.push((K::LitInt as u8, 0, u32::MAX));
                     }
                 }
-                3 => self.group(K::OpenBracket, K::CloseBracket, |g| g.expr(d - 1)),
-                4 => self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.expr(d - 1))),
+                3 => self.brackets(|g| g.expr(d - 1)),
+                4 => self.parens(|g| g.list(3, |g| g.expr(d - 1))),
                 5 => self.punct("?"),
                 _ => {
                     self.punct(".");
@@ -237,12 +222,9 @@ impl Gen {
         match self.rng.below(if d == 0 { 3 } else { 22 }) {
             0 => self.lit(),
             1 | 2 => self.epath(d.min(1)),
-            3 => {
-                let t = if self.rng.chance(50) { sym::KW_TRUE } else { sym::KW_FALSE };
-                self.kw(t);
-            }
-            4 => self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.expr(d - 1))),
-            5 => self.group(K::OpenBracket, K::CloseBracket, |g| {
+            3 => self.either_kw(sym::KW_TRUE, sym::KW_FALSE),
+            4 => self.parens(|g| g.list(3, |g| g.expr(d - 1))),
+            5 => self.brackets(|g| {
                 g.expr(d - 1);
                 if g.rng.chance(40) {
                     g.punct(";");
@@ -256,7 +238,7 @@ impl Gen {
             }),
             6 if !ns => {
                 self.epath(1);
-                self.group(K::OpenBrace, K::CloseBrace, |g| {
+                self.braces(|g| {
                     g.list(4, |g| {
                         g.ident();
                         if g.rng.chance(70) {
@@ -311,7 +293,7 @@ impl Gen {
             13 => {
                 self.kw(sym::KW_BREAK);
                 if self.rng.chance(30) {
-                    self.toks.push((K::Lifetime as u8, 0, 70));
+                    self.lifetime();
                 }
                 if self.rng.chance(40) {
                     self.expr_in(d - 1, ns);
@@ -339,15 +321,7 @@ impl Gen {
                 }
                 self.block(d - 1);
             }
-            18 => {
-                self.punct("<");
-                self.ty(1);
-                self.kw(sym::KW_AS);
-                self.epath(1);
-                self.punct(">");
-                self.punct("::");
-                self.ident();
-            }
+            18 => self.qpath(1, |g| g.epath(1)),
             20 => self.kw(sym::UNDERSCORE),
             _ => self.lit(),
         }

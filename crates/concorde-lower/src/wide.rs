@@ -38,62 +38,16 @@ impl Fx<'_, '_, '_> {
                 };
                 self.b.bin(code, ty, d, l, r);
             }
-            k::B_ADD | k::B_SUB => {
-                let add = op == k::B_ADD;
-                self.b.bin(if add { OP_ADD } else { OP_SUB }, ty, d, l, r);
-                let lang =
-                    if add { "panic_const::panic_const_add_overflow" } else { "panic_const::panic_const_sub_overflow" };
+            k::B_ADD | k::B_SUB | k::B_MUL => {
+                let (ch, lang) = match op {
+                    k::B_ADD => (b'a', "panic_const::panic_const_add_overflow"),
+                    k::B_SUB => (b's', "panic_const::panic_const_sub_overflow"),
+                    _ => (b'm', "panic_const::panic_const_mul_overflow"),
+                };
+                let (res, ovf) = self.ovf128(ch, signed, l, r);
                 let pb = self.panic_block(lang, &[]);
-                if signed {
-                    // Overflow iff the operands' signs force the result's: add `(l ^ d) & (r ^ d)`,
-                    // subtract `(l ^ r) & (l ^ d)` is negative.
-                    let (x, y) = if add {
-                        (self.b.bin_new(OP_XOR, ty, l, d), self.b.bin_new(OP_XOR, ty, r, d))
-                    } else {
-                        (self.b.bin_new(OP_XOR, ty, l, r), self.b.bin_new(OP_XOR, ty, l, d))
-                    };
-                    let m = self.b.bin_new(OP_AND, ty, x, y);
-                    let z = self.konst128(0);
-                    self.b.jmp_cmp(OP_JMP_SLT, ty, m, z, pb);
-                } else if add {
-                    self.b.jmp_cmp(OP_JMP_ULT, ty, d, l, pb);
-                } else {
-                    self.b.jmp_cmp(OP_JMP_ULT, ty, l, r, pb);
-                }
-            }
-            k::B_MUL => {
-                let pb = self.panic_block("panic_const::panic_const_mul_overflow", &[]);
-                if signed {
-                    // The magnitudes' full product (libSystem has no `__muloti4`): overflow iff it has high bits,
-                    // or exceeds `i128::MAX` (`i128::MIN` when the result is negative).
-                    let z = self.konst128(0);
-                    let (ua, sa) = self.abs128(l, z);
-                    let (ub, sb) = self.abs128(r, z);
-                    let (lo, hi) = self.carrying_mul_add128(ua, ub, z, z);
-                    self.b.jmp_cmp(OP_JMP_NE, ty, hi, z, pb);
-                    let neg = self.b.bin_new(OP_XOR, TY_I8, sa, sb);
-                    let fits = self.b.new_block();
-                    self.b.jmp_cmp(OP_JMP_SLE, ty, z, lo, fits);
-                    // `lo >= 2^127`: only `-2^127` with a negative result.
-                    let mn = self.konst128(1 << 127);
-                    self.b.jmp_cmp(OP_JMP_NE, ty, lo, mn, pb);
-                    self.b.jmp_z(neg, pb);
-                    self.enter(fits);
-                    self.b.copy(ty, d, lo);
-                    let pos = self.b.new_block();
-                    self.b.jmp_z(neg, pos);
-                    self.b.op(OP_NEG, ty, 0, d, lo, 0);
-                    self.enter(pos);
-                } else {
-                    // `l * r` wrapped; it overflowed iff `l != 0 && d / l != r`.
-                    self.b.bin(OP_MUL, ty, d, l, r);
-                    let z = self.konst128(0);
-                    let ok = self.b.new_block();
-                    self.b.jmp_cmp(OP_JMP_EQ, ty, l, z, ok);
-                    let q = self.libcall128("__udivti3", &[(ty, d), (ty, l)]);
-                    self.b.jmp_cmp(OP_JMP_NE, ty, q, r, pb);
-                    self.enter(ok);
-                }
+                self.b.jmp_nz(ovf, pb);
+                self.b.copy(ty, d, res);
             }
             k::B_DIV | k::B_REM => {
                 let div = op == k::B_DIV;
@@ -198,7 +152,7 @@ impl Fx<'_, '_, '_> {
         self.b.copy(TY_I64, ol, lo);
         self.b.copy(TY_I64, oh, hi);
         self.enter(done);
-        self.join(ol, oh)
+        self.join128(ol, oh)
     }
 
     fn half(&mut self, x: Slot, high: bool) -> Slot {
@@ -207,7 +161,7 @@ impl Fx<'_, '_, '_> {
         self.int_conv(h, TY_I64, TY_I128, false)
     }
 
-    fn join(&mut self, lo: Slot, hi: Slot) -> Slot {
+    pub(crate) fn join128(&mut self, lo: Slot, hi: Slot) -> Slot {
         let d = self.b.slot(TY_I128);
         self.b.copy(TY_I64, d, lo);
         self.b.copy(TY_I64, d + 8, hi);
@@ -246,7 +200,7 @@ impl Fx<'_, '_, '_> {
             h
         };
         let (r0, r1, r2, r3) = (w(self, s0), w(self, s1), w(self, s2), w(self, s3));
-        (self.join(r0, r1), self.join(r2, r3))
+        (self.join128(r0, r1), self.join128(r2, r3))
     }
     /// `x as f32/f64` for a 128-bit integer via compiler-rt's `__floattisf` & co.
     pub fn wide_to_float(&mut self, x: Slot, signed: bool, f: u8) -> Slot {

@@ -11,8 +11,7 @@ use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Fx, Pl};
 use crate::inst::Key;
-use concorde_codegen::opcodes::*;
-use concorde_layout::data::Variants;
+use concorde_codegen::opcodes::TY_PTR;
 use concorde_layout::tycx::Kind;
 use concorde_ty::consts::{coro, tk, ty};
 use concorde_ty::solve_cpu::Instance;
@@ -82,62 +81,7 @@ impl Fx<'_, '_, '_> {
         } else if self.cx.has_drop_impl(t) {
             self.drop_impl(pl, t)?;
         }
-        match self.cx.kind_of(t) {
-            Kind::Adt(a) => {
-                let tl = self.tl(t)?;
-                let multi = matches!(tl.l.variants, Variants::Multiple { .. });
-                let idx = if multi { Some(self.variant_index(pl, t)?) } else { None };
-                let end = self.b.new_block();
-                for (vi, fs) in a.variants.iter().enumerate() {
-                    if !fs.iter().any(|&f| self.cx.needs_drop(f)) {
-                        continue;
-                    }
-                    let next = self.b.new_block();
-                    if let Some(i) = idx {
-                        let c = self.konst(TY_I64, vi as u64);
-                        self.b.jmp_cmp(OP_JMP_NE, TY_I64, i, c, next);
-                    }
-                    for (fi, &ft) in fs.iter().enumerate() {
-                        if self.cx.needs_drop(ft) {
-                            let fp = self.field_pl(pl, t, vi, fi)?;
-                            let fp = self.aligned_field(fp, ft, a.repr.pack)?;
-                            self.drop_async_or_sync(fp, ft)?;
-                        }
-                    }
-                    self.goto(end);
-                    self.b.place(next);
-                }
-                self.goto(end);
-                self.b.place(end);
-            }
-            Kind::Tuple(v) | Kind::Closure(v) => {
-                for (i, ft) in v.into_iter().enumerate() {
-                    if self.cx.needs_drop(ft) {
-                        let fp = self.field_pl(pl, t, 0, i)?;
-                        self.drop_async_or_sync(fp, ft)?;
-                    }
-                }
-            }
-            Kind::Array(e, Some(n)) => {
-                let size = self.tl(e)?.size;
-                let base = self.addr(pl);
-                let (i, len, one) = (self.b.slot(TY_I64), self.konst(TY_I64, n), self.konst(TY_I64, 1));
-                let z = self.konst(TY_I64, 0);
-                self.b.copy(TY_I64, i, z);
-                let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-                self.enter(head);
-                self.b.jmp_cmp(OP_JMP_ULT, TY_I64, i, len, body);
-                self.goto(done);
-                self.b.place(body);
-                let p = self.scaled_ptr(base, i, size);
-                self.drop_async_or_sync(Pl::ptr(p), e)?;
-                self.b.bin(OP_ADD, TY_I64, i, i, one);
-                self.goto(head);
-                self.b.place(done);
-            }
-            _ => {}
-        }
-        Ok(())
+        self.drop_field_values_mode(pl, t, true)
     }
 
     /// A box's own fields once `Drop for Box` freed it (a custom allocator: `Box::new_in(x, alloc)`), each awaited when
@@ -154,7 +98,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// A part of a value being async-dropped: awaited when it needs async drop, else dropped.
-    fn drop_async_or_sync(&mut self, pl: Pl, t: u32) -> R<()> {
+    pub(crate) fn drop_async_or_sync(&mut self, pl: Pl, t: u32) -> R<()> {
         if self.cx.needs_async_drop(t) { self.async_drop_value(pl, t) } else { self.drop_value(pl, t) }
     }
 

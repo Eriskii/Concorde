@@ -159,15 +159,6 @@ impl XAsm {
         self.b(disp as u8)
     }
 
-    /// ModRM + disp32 for `[base + disp32]` (works for any `base`, emits SIB if `base & 7 == 4`).
-    pub fn mem_base_disp32(&mut self, reg: u8, base: u8, disp: i32) -> &mut Self {
-        self.b(0x80 | ((reg & 7) << 3) | (base & 7));
-        if (base & 7) == 4 {
-            self.b(0x24);
-        }
-        self.u32(disp as u32)
-    }
-
     /// ModRM + disp32 hole for `[base + src]` (`base & 7 != 4`, e.g. `rcx`, `rsi`, `rdi`).
     pub fn mem_base_hole(&mut self, reg: u8, base: u8, src: u8) -> &mut Self {
         debug_assert_ne!(base & 7, 4);
@@ -217,10 +208,6 @@ impl XAsm {
 
     pub fn mov_rr64(&mut self, dst: u8, src: u8) -> &mut Self {
         self.rex(true, src, 0, dst, false).b(0x89).modrm_rr(src, dst)
-    }
-
-    pub fn mov_rr32(&mut self, dst: u8, src: u8) -> &mut Self {
-        self.rex(false, src, 0, dst, false).b(0x89).modrm_rr(src, dst)
     }
 
     /// Load `bytes` (1, 2, 4, or 8) from `[rsp + src]` into `dst` (zero-extending 1/2/4-byte loads into 64-bit `dst`).

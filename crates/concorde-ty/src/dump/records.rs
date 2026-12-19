@@ -42,80 +42,53 @@ impl Dump<'_> {
             match d.kind {
                 dk::STRUCT | dk::UNION | dk::ENUM => {
                     let kind = ["struct", "union", "enum"][(d.kind - dk::STRUCT) as usize];
-                    let variants = if d.kind == dk::ENUM {
-                        self.children(n).iter().filter(|&&c| self.kind(c) == ast::VARIANT).count()
+                    let vars: Vec<u32> = if d.kind == dk::ENUM {
+                        self.children(n).into_iter().filter(|&c| self.kind(c) == ast::VARIANT).collect()
                     } else {
-                        1
+                        Vec::new()
                     };
-                    out.push(self.rec(
-                        "adt",
-                        id,
-                        vec![
-                            ("kind", kind.into()),
-                            ("vis", self.vis_text(id)),
-                            ("params", self.params_text(n)),
-                            ("repr", self.repr_text(n)),
-                            ("variants", variants.to_string()),
-                        ],
-                    ));
+                    out.push(self.rec("adt", id, vec![
+                        ("kind", kind.into()),
+                        ("vis", self.vis_text(id)),
+                        ("params", self.params_text(n)),
+                        ("repr", self.repr_text(n)),
+                        ("variants", if d.kind == dk::ENUM { vars.len() } else { 1 }.to_string()),
+                    ]));
                     if d.kind == dk::ENUM {
                         let discrs = self.discriminants(n);
-                        let vars: Vec<u32> =
-                            self.children(n).into_iter().filter(|&c| self.kind(c) == ast::VARIANT).collect();
                         for (i, &v) in vars.iter().enumerate() {
                             let Some(vd) = self.def_of(v) else { continue };
                             let fl = self.flags(v);
-                            let ctor = if fl & ast::F_TUPLE != 0 {
-                                "fn"
-                            } else if fl & ast::F_NAMED != 0 {
-                                ""
-                            } else {
-                                "const"
-                            };
-                            let nf = self.first_child_of(v, ast::FIELDS).map(|f| self.children(f).len()).unwrap_or(0);
-                            out.push(self.rec(
-                                "variant",
-                                vd,
-                                vec![
-                                    ("index", i.to_string()),
-                                    ("discr", discrs[i].clone()),
-                                    ("ctor", ctor.into()),
-                                    ("fields", nf.to_string()),
-                                ],
-                            ));
+                            let ctor = if fl & ast::F_TUPLE != 0 { "fn" } else if fl & ast::F_NAMED != 0 { "" } else { "const" };
+                            let nf = self.first_child_of(v, ast::FIELDS).map_or(0, |f| self.children(f).len());
+                            out.push(self.rec("variant", vd, vec![
+                                ("index", i.to_string()),
+                                ("discr", discrs[i].clone()),
+                                ("ctor", ctor.into()),
+                                ("fields", nf.to_string()),
+                            ]));
                         }
                     }
                 }
-                dk::FIELD => out.push(self.rec(
-                    "field",
-                    id,
-                    vec![("ty", self.type_text(self.type_child(n))), ("vis", self.vis_text(id))],
-                )),
+                dk::FIELD => out.push(self.rec("field", id, vec![
+                    ("ty", self.type_text(self.type_child(n))),
+                    ("vis", self.vis_text(id)),
+                ])),
                 dk::FN | dk::ASSOC_FN => {
-                    let sig = match self.first_child_of(n, ast::PARAMS).and_then(|p| self.out_of(p)) {
-                        Some(o) => self.printer().ty(o),
-                        None => "{missing}".into(),
-                    };
-                    let mut q = Vec::new();
+                    let sig = self
+                        .first_child_of(n, ast::PARAMS)
+                        .and_then(|p| self.out_of(p))
+                        .map_or_else(|| "{missing}".into(), |o| self.printer().ty(o));
                     let owner_const = d.parent != NONE && {
                         let o = self.defs[d.parent as usize];
                         matches!(o.kind, dk::TRAIT | dk::IMPL) && self.flags(o.node) & ast::F_CONST != 0
                     };
-                    if self.flags(n) & ast::F_CONST != 0
+                    let is_const = self.flags(n) & ast::F_CONST != 0
                         || self.has_attr(n, crate::consts::attr::COMPTIME)
-                        || (owner_const && !self.has_attr(n, crate::consts::attr::NON_CONST_TRAIT_METHOD))
-                    {
-                        q.push("const");
-                    }
-                    if self.flags(n) & ast::F_ASYNC != 0 {
-                        q.push("async");
-                    }
-                    let mut f = vec![
-                        ("sig", sig),
-                        ("params", self.params_text(n)),
-                        ("quals", q.join(",")),
-                        ("vis", self.vis_text(id)),
-                    ];
+                        || (owner_const && !self.has_attr(n, crate::consts::attr::NON_CONST_TRAIT_METHOD));
+                    let quals = [is_const.then_some("const"), (self.flags(n) & ast::F_ASYNC != 0).then_some("async")]
+                        .into_iter().flatten().collect::<Vec<_>>().join(",");
+                    let mut f = vec![("sig", sig), ("params", self.params_text(n)), ("quals", quals), ("vis", self.vis_text(id))];
                     if d.kind == dk::ASSOC_FN {
                         f.extend(self.assoc_fields(id, true));
                     }
@@ -129,76 +102,45 @@ impl Dump<'_> {
                         .into_iter()
                         .filter(|&c| (ast::TY_PATH..=ast::TY_TYPEOF).contains(&self.kind(c)))
                         .collect();
-                    let self_node = tys.get(if is_trait { 1 } else { 0 }).copied();
+                    let self_node = tys.get(usize::from(is_trait)).copied();
                     let (tr, pol) = if is_trait {
-                        (
-                            self.trait_ref_text(tys.first().copied()),
-                            if fl & ast::F_NEG != 0 || self.has_attr(n, crate::consts::attr::RESERVATION_IMPL) {
-                                "neg"
-                            } else {
-                                "pos"
-                            },
-                        )
+                        let neg = fl & ast::F_NEG != 0 || self.has_attr(n, crate::consts::attr::RESERVATION_IMPL);
+                        (self.trait_ref_text(tys.first().copied()), if neg { "neg" } else { "pos" })
                     } else {
                         (String::new(), "")
                     };
-                    let mut q = Vec::new();
-                    if fl & ast::F_UNSAFE != 0 {
-                        q.push("unsafe");
-                    }
-                    if fl & ast::F_CONST != 0 && is_trait {
-                        q.push("const");
-                    }
-                    out.push(self.rec(
-                        "impl",
-                        id,
-                        vec![
-                            ("self", self.type_text(self_node)),
-                            ("trait", tr),
-                            ("polarity", pol.into()),
-                            ("quals", q.join(",")),
-                            ("params", self.params_text(n)),
-                        ],
-                    ));
+                    let quals = [(fl & ast::F_UNSAFE != 0).then_some("unsafe"), (fl & ast::F_CONST != 0 && is_trait).then_some("const")]
+                        .into_iter().flatten().collect::<Vec<_>>().join(",");
+                    out.push(self.rec("impl", id, vec![
+                        ("self", self.type_text(self_node)),
+                        ("trait", tr),
+                        ("polarity", pol.into()),
+                        ("quals", quals),
+                        ("params", self.params_text(n)),
+                    ]));
                 }
                 dk::TRAIT | dk::TRAIT_ALIAS => {
                     let fl = self.flags(n);
-                    let mut q = Vec::new();
-                    if fl & ast::F_AUTO != 0 {
-                        q.push("auto");
-                    }
-                    if fl & ast::F_UNSAFE != 0 {
-                        q.push("unsafe");
-                    }
-                    out.push(self.rec(
-                        "trait",
-                        id,
-                        vec![
-                            ("kind", if fl & ast::F_ALIAS != 0 { "trait_alias" } else { "trait" }.into()),
-                            ("vis", self.vis_text(id)),
-                            ("params", self.params_text(n)),
-                            ("quals", q.join(",")),
-                        ],
-                    ));
+                    let quals = [(fl & ast::F_AUTO != 0).then_some("auto"), (fl & ast::F_UNSAFE != 0).then_some("unsafe")]
+                        .into_iter().flatten().collect::<Vec<_>>().join(",");
+                    out.push(self.rec("trait", id, vec![
+                        ("kind", if fl & ast::F_ALIAS != 0 { "trait_alias" } else { "trait" }.into()),
+                        ("vis", self.vis_text(id)),
+                        ("params", self.params_text(n)),
+                        ("quals", quals),
+                    ]));
                 }
                 dk::TY_ALIAS | dk::FOREIGN_TY => {
                     let ty = if d.kind == dk::TY_ALIAS { self.type_text(self.type_child(n)) } else { String::new() };
-                    out.push(self.rec(
-                        "alias",
-                        id,
-                        vec![
-                            ("kind", if d.kind == dk::TY_ALIAS { "ty_alias" } else { "foreign_ty" }.into()),
-                            ("vis", self.vis_text(id)),
-                            ("params", self.params_text(n)),
-                            ("ty", ty),
-                        ],
-                    ));
+                    out.push(self.rec("alias", id, vec![
+                        ("kind", if d.kind == dk::TY_ALIAS { "ty_alias" } else { "foreign_ty" }.into()),
+                        ("vis", self.vis_text(id)),
+                        ("params", self.params_text(n)),
+                        ("ty", ty),
+                    ]));
                 }
                 dk::ASSOC_TY => {
-                    let ty = match self.type_child(n) {
-                        Some(t) => self.type_text(Some(t)),
-                        None => String::new(),
-                    };
+                    let ty = self.type_child(n).map_or_else(String::new, |t| self.type_text(Some(t)));
                     let mut f = vec![("ty", ty), ("params", self.params_text(n)), ("vis", self.vis_text(id))];
                     f.extend(self.assoc_fields(id, false));
                     out.push(self.rec("assoc_ty", id, f));

@@ -376,10 +376,14 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     };
     let dep_info =
         wants("dep-info").then(|| explicit("dep-info").unwrap_or_else(|| named(format!("{name}{extra}.d"), "d")));
+    let meta_path = || {
+        explicit("metadata").unwrap_or_else(|| match &out {
+            Some(o) if !wants("link") => o.clone(),
+            _ => named(format!("lib{name}{extra}.rmeta"), "rmeta"),
+        })
+    };
     let check_only = !wants("link") && wants("metadata");
-    let compiled_kind = if test {
-        Some((OutputKind::Bin, "bin"))
-    } else if types.iter().any(|t| t == "bin") {
+    let compiled_kind = if test || types.iter().any(|t| t == "bin") {
         Some((OutputKind::Bin, "bin"))
     } else if types.iter().any(|t| t == "cdylib") {
         Some((OutputKind::Cdylib, "cdylib"))
@@ -399,11 +403,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             written.push((p, "link"));
         }
         if wants("metadata") {
-            let p = explicit("metadata").unwrap_or_else(|| match &out {
-                Some(o) if !wants("link") => o.clone(),
-                _ => named(format!("lib{name}{extra}.rmeta"), "rmeta"),
-            });
-            written.push((p, "metadata"));
+            written.push((meta_path(), "metadata"));
         }
         let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
         let m = libs::manifest_of_src(&cfg, &ty, &root, &src).map_err(fail)?;
@@ -429,38 +429,32 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let need_manifest = check_only || wants("metadata") || types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib"));
     let manifest_text = if need_manifest {
         let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
-        let m = libs::manifest_of_src(&cfg, primary_ty, &root, &src).map_err(fail)?;
-        Some(m.to_text())
+        Some(libs::manifest_of_src(&cfg, primary_ty, &root, &src).map_err(fail)?.to_text())
     } else {
         None
     };
     let mut extra_manifests: Vec<(PathBuf, &'static str, String)> = Vec::new();
-    if check_only {
+    let (exe, emit_kind) = if check_only {
         // `cargo check` (`--emit=metadata` without `link`): runs front + typeck + NLL borrowck, skips lower + codegen.
-        let meta = explicit("metadata").unwrap_or_else(|| match &out {
-            Some(o) => o.clone(),
-            None => named(format!("lib{name}{extra}.rmeta"), "rmeta"),
-        });
+        let meta = meta_path();
         if let Some(text) = manifest_text {
             extra_manifests.push((meta.clone(), "metadata", text));
         }
-        cfg.out = meta.to_string_lossy().into_owned();
-        Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe: meta, emit_kind: "metadata", extra_manifests }))
+        (meta, "metadata")
     } else {
         let exe = explicit("link").unwrap_or_else(|| named(file_name(primary_ty, &name, &extra, cfg.target), ""));
         if let Some(text) = manifest_text {
             if wants("metadata") {
-                let p = explicit("metadata").unwrap_or_else(|| named(format!("lib{name}{extra}.rmeta"), "rmeta"));
-                extra_manifests.push((p, "metadata", text.clone()));
+                extra_manifests.push((meta_path(), "metadata", text.clone()));
             }
             for ty in types.iter().filter(|t| matches!(t.as_str(), "lib" | "rlib")) {
-                let p = named(file_name(ty, &name, &extra, cfg.target), "");
-                extra_manifests.push((p, "link", text.clone()));
+                extra_manifests.push((named(file_name(ty, &name, &extra, cfg.target), ""), "link", text.clone()));
             }
         }
-        cfg.out = exe.to_string_lossy().into_owned();
-        Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe, emit_kind: "link", extra_manifests }))
-    }
+        (exe, "link")
+    };
+    cfg.out = exe.to_string_lossy().into_owned();
+    Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe, emit_kind, extra_manifests }))
 }
 
 /// rustc's E0554 on a stable toolchain: `#![feature]` (also through a `cfg_attr` that holds) in a crate root, unless

@@ -137,43 +137,23 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
         }
     }
     if !ir.edges.is_empty() {
-        if nw == 1 {
-            for _ in 0..nslots + 1 {
-                let mut changed = false;
-                for &(a, b) in &ir.edges {
-                    let (a, b) = (a as usize, b as usize);
-                    if a >= nslots || b >= nslots {
-                        continue;
-                    }
-                    let x = slot[a];
-                    if x & !slot[b] != 0 {
-                        slot[b] |= x;
+        for _ in 0..nslots + 1 {
+            let mut changed = false;
+            for &(a, b) in &ir.edges {
+                let (a, b) = (a as usize, b as usize);
+                if a >= nslots || b >= nslots {
+                    continue;
+                }
+                for w in 0..nw {
+                    let x = slot[a * nw + w];
+                    if x & !slot[b * nw + w] != 0 {
+                        slot[b * nw + w] |= x;
                         changed = true;
                     }
                 }
-                if !changed {
-                    break;
-                }
             }
-        } else {
-            for _ in 0..nslots + 1 {
-                let mut changed = false;
-                for &(a, b) in &ir.edges {
-                    let (a, b) = (a as usize, b as usize);
-                    if a >= nslots || b >= nslots {
-                        continue;
-                    }
-                    for w in 0..nw {
-                        let x = slot[a * nw + w];
-                        if x & !slot[b * nw + w] != 0 {
-                            slot[b * nw + w] |= x;
-                            changed = true;
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
+            if !changed {
+                break;
             }
         }
     }
@@ -259,39 +239,39 @@ fn live_effect(ir: &Ir, lo: &Loans, pt: &Pt) -> Option<(usize, bool)> {
 
 /// Which analyses a body needs.
 #[derive(Clone, Copy, Default)]
-pub struct Needs {
-    pub loans: bool,
-    pub moves: bool,
-    pub inits: bool,
+struct Needs {
+    loans: bool,
+    moves: bool,
+    inits: bool,
 }
 
 /// The problems of one body, solved or not: per analysis its words per block, its gen and kill words, its solution.
 #[derive(Default)]
 pub struct State {
-    pub needs: Needs,
-    pub nb: usize,
+    needs: Needs,
+    nb: usize,
     lo: Loans,
     /// Liveness of the carrying values (backward): `live_out` the value after each block, `live_in` before.
-    pub lw: usize,
-    pub live_gen: Vec<u64>,
-    pub live_kill: Vec<u64>,
-    pub live_out: Vec<u64>,
-    pub live_in: Vec<u64>,
+    lw: usize,
+    live_gen: Vec<u64>,
+    live_kill: Vec<u64>,
+    live_out: Vec<u64>,
+    live_in: Vec<u64>,
     /// Loans in scope (forward).
-    pub lfw: usize,
-    pub loan_gen: Vec<u64>,
-    pub loan_kill: Vec<u64>,
-    pub loan_in: Vec<u64>,
+    lfw: usize,
+    loan_gen: Vec<u64>,
+    loan_kill: Vec<u64>,
+    loan_in: Vec<u64>,
     /// Maybe moved (forward).
-    pub mfw: usize,
-    pub move_gen: Vec<u64>,
-    pub move_kill: Vec<u64>,
-    pub move_in: Vec<u64>,
+    mfw: usize,
+    move_gen: Vec<u64>,
+    move_kill: Vec<u64>,
+    move_in: Vec<u64>,
     /// Ever initialized (forward).
-    pub iw: usize,
-    pub init_gen: Vec<u64>,
-    pub init_kill: Vec<u64>,
-    pub init_in: Vec<u64>,
+    iw: usize,
+    init_gen: Vec<u64>,
+    init_kill: Vec<u64>,
+    init_in: Vec<u64>,
     np: usize,
     mpw: usize,
 }
@@ -304,10 +284,26 @@ pub fn run(ir: &Ir, fs: &mut flow::Scratch, st: &mut Stats, timing: bool) -> Vec
     let mut s = std::mem::take(&mut fs.state);
     let r = if prepare(ir, fs, &mut s) {
         let t0 = timing.then(std::time::Instant::now);
-        solve_first(fs, &mut s, st);
         if s.needs.loans {
+            let p = Problem {
+                nb: s.nb,
+                words: s.lw,
+                off: &fs.succ_off,
+                adj: &fs.succ,
+                gen_: &s.live_gen,
+                kill: &s.live_kill,
+                reach: &fs.reach,
+                backward: true,
+            };
+            st.max_passes[0] = st.max_passes[0].max(flow::solve(&p, &mut s.live_out, &mut s.live_in).unwrap_or(u32::MAX));
             loan_transfer(ir, fs, &mut s);
-            solve_loans(fs, &mut s, st);
+            solve_fwd(s.nb, s.lfw, &s.loan_gen, &s.loan_kill, &mut s.loan_in, fs, &mut st.max_passes[1]);
+        }
+        if s.needs.moves {
+            solve_fwd(s.nb, s.mfw, &s.move_gen, &s.move_kill, &mut s.move_in, fs, &mut st.max_passes[2]);
+        }
+        if s.needs.inits {
+            solve_fwd(s.nb, s.iw, &s.init_gen, &s.init_kill, &mut s.init_in, fs, &mut st.max_passes[3]);
         }
         if let Some(t0) = t0 {
             st.flow_ns += t0.elapsed().as_nanos() as u64;
@@ -320,9 +316,31 @@ pub fn run(ir: &Ir, fs: &mut flow::Scratch, st: &mut Stats, timing: bool) -> Vec
     r
 }
 
+fn solve_fwd(
+    nb: usize,
+    words: usize,
+    gen_: &[u64],
+    kill: &[u64],
+    inb: &mut Vec<u64>,
+    fs: &mut flow::Scratch,
+    max_passes: &mut u32,
+) {
+    let p = Problem {
+        nb,
+        words,
+        off: &fs.pred_off,
+        adj: &fs.pred,
+        gen_,
+        kill,
+        reach: &fs.reach,
+        backward: false,
+    };
+    *max_passes = (*max_passes).max(flow::solve(&p, inb, &mut fs.tmp).unwrap_or(u32::MAX));
+}
+
 /// Readies the problems of `ir` (its graph in `fs`, the gen and kill words of liveness, moves and initializations in
 /// `s`). False: the body needs no analysis.
-pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
+fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
     let nb = ir.blocks.len();
     s.needs = Needs { loans: !ir.loans.is_empty(), moves: ir.n_moves > 0, inits: ir.n_assigns > 0 };
     s.nb = nb;
@@ -359,7 +377,6 @@ pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
                 }
             }
         }
-        unreachable_blocks(&fs.reach, lw, &mut s.live_gen, &mut s.live_kill);
     }
     s.np = ir.paths.len();
     s.mpw = words(s.np);
@@ -388,7 +405,6 @@ pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
                 move_effect(np, &fs.desc, mpw, pt, g, k);
             }
         }
-        unreachable_blocks(&fs.reach, mfw, &mut s.move_gen, &mut s.move_kill);
     }
     s.iw = if s.needs.inits { words(ir.locals.len()) } else { 0 };
     if s.needs.inits {
@@ -401,7 +417,6 @@ pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
                 init_effect(ir, pt, g, k);
             }
         }
-        unreachable_blocks(&fs.reach, iw, &mut s.init_gen, &mut s.init_kill);
     }
     true
 }
@@ -409,140 +424,6 @@ pub fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
 fn reset(v: &mut Vec<u64>, n: usize) {
     v.clear();
     v.resize(n, 0);
-}
-
-/// Blocks unreachable from the entry take no part: nothing generated, everything killed (their value is empty on
-/// the CPU, which skips them, and on the GPU, which does not).
-fn unreachable_blocks(reach: &[bool], w: usize, g: &mut [u64], k: &mut [u64]) {
-    for (b, &r) in reach.iter().enumerate() {
-        if !r {
-            g[b * w..(b + 1) * w].fill(0);
-            k[b * w..(b + 1) * w].fill(!0);
-        }
-    }
-}
-
-/// The problems a body's `prepare` made: `(analysis, words, backward)`; analysis 0 liveness, 2 moves, 3 inits (1 is the
-/// loans', after `loan_transfer`).
-pub fn first_problems(s: &State) -> Vec<(u8, usize, bool)> {
-    let mut v = vec![];
-    if s.needs.loans {
-        v.push((0, s.lw, true));
-    }
-    if s.needs.moves {
-        v.push((2, s.mfw, false));
-    }
-    if s.needs.inits {
-        v.push((3, s.iw, false));
-    }
-    v
-}
-
-/// The gen and kill words of analysis `a` of `s`.
-pub fn gen_kill(s: &State, a: u8) -> (&[u64], &[u64]) {
-    match a {
-        0 => (&s.live_gen, &s.live_kill),
-        1 => (&s.loan_gen, &s.loan_kill),
-        2 => (&s.move_gen, &s.move_kill),
-        _ => (&s.init_gen, &s.init_kill),
-    }
-}
-
-/// Takes the out words of analysis `a` solved elsewhere (the GPU): the values before each block (forward) or after
-/// it (backward) are the union of the adjacent blocks' out words.
-pub fn take_solution(fs: &flow::Scratch, s: &mut State, a: u8, out: &[u64]) {
-    let nb = s.nb;
-    let (w, backward) = match a {
-        0 => (s.lw, true),
-        1 => (s.lfw, false),
-        2 => (s.mfw, false),
-        _ => (s.iw, false),
-    };
-    let (off, adj) = if backward { (&fs.succ_off, &fs.succ) } else { (&fs.pred_off, &fs.pred) };
-    let dst = match a {
-        0 => {
-            s.live_in.clear();
-            s.live_in.extend_from_slice(out);
-            &mut s.live_out
-        }
-        1 => &mut s.loan_in,
-        2 => &mut s.move_in,
-        _ => &mut s.init_in,
-    };
-    reset(dst, nb * w);
-    for b in 0..nb {
-        if !fs.reach[b] {
-            continue;
-        }
-        for &n in &adj[off[b] as usize..off[b + 1] as usize] {
-            for k in 0..w {
-                dst[b * w + k] |= out[n as usize * w + k];
-            }
-        }
-    }
-}
-
-/// Solves liveness, moves and initializations on the CPU.
-pub fn solve_first(fs: &mut flow::Scratch, s: &mut State, st: &mut Stats) {
-    let nb = s.nb;
-    if s.needs.loans {
-        let p = Problem {
-            nb,
-            words: s.lw,
-            off: &fs.succ_off,
-            adj: &fs.succ,
-            gen_: &s.live_gen,
-            kill: &s.live_kill,
-            reach: &fs.reach,
-            backward: true,
-        };
-        let passes = flow::solve(&p, &mut s.live_out, &mut s.live_in);
-        st.max_passes[0] = st.max_passes[0].max(passes.unwrap_or(u32::MAX));
-    }
-    if s.needs.moves {
-        let p = Problem {
-            nb,
-            words: s.mfw,
-            off: &fs.pred_off,
-            adj: &fs.pred,
-            gen_: &s.move_gen,
-            kill: &s.move_kill,
-            reach: &fs.reach,
-            backward: false,
-        };
-        let passes = flow::solve(&p, &mut s.move_in, &mut fs.tmp);
-        st.max_passes[2] = st.max_passes[2].max(passes.unwrap_or(u32::MAX));
-    }
-    if s.needs.inits {
-        let p = Problem {
-            nb,
-            words: s.iw,
-            off: &fs.pred_off,
-            adj: &fs.pred,
-            gen_: &s.init_gen,
-            kill: &s.init_kill,
-            reach: &fs.reach,
-            backward: false,
-        };
-        let passes = flow::solve(&p, &mut s.init_in, &mut fs.tmp);
-        st.max_passes[3] = st.max_passes[3].max(passes.unwrap_or(u32::MAX));
-    }
-}
-
-/// Solves the loans in scope on the CPU.
-pub fn solve_loans(fs: &mut flow::Scratch, s: &mut State, st: &mut Stats) {
-    let p = Problem {
-        nb: s.nb,
-        words: s.lfw,
-        off: &fs.pred_off,
-        adj: &fs.pred,
-        gen_: &s.loan_gen,
-        kill: &s.loan_kill,
-        reach: &fs.reach,
-        backward: false,
-    };
-    let passes = flow::solve(&p, &mut s.loan_in, &mut fs.tmp);
-    st.max_passes[1] = st.max_passes[1].max(passes.unwrap_or(u32::MAX));
 }
 
 /// Small stack-backed bitset word buffer (inline for <= 4 words = 256 facts, heap fallback for larger bodies).
@@ -566,7 +447,7 @@ impl Words {
 }
 
 /// The walk: every point against the state before it.
-pub fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
+fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
     let (lo, need) = (&st.lo, st.needs);
     let (lfw, mfw, iw, np, mpw) = (st.lfw, st.mfw, st.iw, st.np, st.mpw);
     let mut errors = vec![];
@@ -682,7 +563,7 @@ fn graph(ir: &Ir, fs: &mut flow::Scratch) {
 
 /// Per block (one backward walk from its live-out): the loans' gen and kill words, and the points where loans leave
 /// scope (`fs.events`, `(point, bit)` in point order, `(NONE, bit)` first for the block's entry).
-pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
+fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
     let lo = &st.lo;
     let nb = ir.blocks.len();
     let (lw, lfw) = (lo.lw, lo.lfw);
@@ -802,10 +683,6 @@ pub fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
     fs.cur = cur;
     fs.kq = kq;
     fs.rev = rev;
-    let lfw = st.lfw;
-    let reach = std::mem::take(&mut fs.reach);
-    unreachable_blocks(&reach, lfw, &mut st.loan_gen, &mut st.loan_kill);
-    fs.reach = reach;
 }
 
 fn move_effect(np: usize, desc: &[u64], mpw: usize, pt: &Pt, g: &mut [u64], k: &mut [u64]) {

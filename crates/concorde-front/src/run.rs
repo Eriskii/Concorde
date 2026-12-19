@@ -138,22 +138,9 @@ impl Timings {
             "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
              header paths {:.1} | body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | \
              host {:.1} | total {:.1} ms",
-            self.load,
-            self.adapt,
-            self.expand,
-            self.bodies,
-            self.splice,
-            self.stage,
-            self.overlap_wait,
-            self.resolve,
-            self.head_resolve,
-            self.body_resolve,
-            self.collect,
-            self.side_wait,
-            self.ctx,
-            self.wait_helpers,
-            self.host,
-            self.total
+            self.load, self.adapt, self.expand, self.bodies, self.splice, self.stage, self.overlap_wait,
+            self.resolve, self.head_resolve, self.body_resolve, self.collect, self.side_wait, self.ctx,
+            self.wait_helpers, self.host, self.total
         )
     }
 }
@@ -586,6 +573,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         ex.pm_hold_crates(None);
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
     }
+    let body_room = |opts: &Options, ld: &Loaded| {
+        if opts.lazy_std_bodies { (ld.n_tokens / 6, ld.n_nodes / 2) } else { (ld.n_tokens / 2, ld.n_nodes * 2) }
+    };
     if pm_split {
         // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
@@ -594,11 +584,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
             let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-            let room = Some(if opts.lazy_std_bodies {
-                (ld.n_tokens / 6, ld.n_nodes / 2)
-            } else {
-                (ld.n_tokens / 2, ld.n_nodes * 2)
-            });
+            let room = Some(body_room(opts, &ld));
             let skip = ex.pm_dependent_crates();
             let lazy = lazy_std_crates(opts, &map, ex.crates.len());
             crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, &lazy, &mut || {
@@ -667,11 +653,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        let room = (!pm_split).then_some(if opts.lazy_std_bodies {
-            (ld.n_tokens / 6, ld.n_nodes / 2)
-        } else {
-            (ld.n_tokens / 2, ld.n_nodes * 2)
-        });
+        let room = (!pm_split).then_some(body_room(opts, &ld));
         let lazy = lazy_std_crates(opts, &map, ex.crates.len());
         crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], &lazy, &mut || {
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)

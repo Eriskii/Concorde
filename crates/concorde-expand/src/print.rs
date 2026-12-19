@@ -259,14 +259,13 @@ fn print_tt(p: &mut crate::pp::Printer, t: &Toks, src: &Source, syms: &Symbols, 
     !closed || spacing_alone(t, src, close)
 }
 
-/// A doc comment as the attribute rustc's macro input holds: `#[doc = r" text"]` (`#![doc = ..]` for an inner one).
-fn push_doc(s: &mut String, t: &Toks, src: &Source, i: usize) {
-    let text = String::from_utf8_lossy(src.text(t.lo[i], t.hi[i])).to_string();
-    let inner = text.as_bytes().get(2) == Some(&b'!');
-    let block = text.as_bytes().get(1) == Some(&b'*');
+/// Parses a doc comment token's raw bytes into `(inner, body_bytes, needed_raw_str_hashes)`.
+pub(crate) fn doc_comment_parts(text: &[u8]) -> (bool, &[u8], usize) {
+    let inner = text.get(2) == Some(&b'!');
+    let block = text.get(1) == Some(&b'*');
     let data = if block && text.len() >= 5 { &text[3..text.len() - 2] } else { &text[3.min(text.len())..] };
     let (mut hashes, mut run) = (0usize, 0usize);
-    for c in data.bytes() {
+    for &c in data {
         run = match c {
             b'"' => 1,
             b'#' if run > 0 => run + 1,
@@ -274,6 +273,13 @@ fn push_doc(s: &mut String, t: &Toks, src: &Source, i: usize) {
         };
         hashes = hashes.max(run);
     }
+    (inner, data, hashes)
+}
+
+/// A doc comment as the attribute rustc's macro input holds: `#[doc = r" text"]` (`#![doc = ..]` for an inner one).
+fn push_doc(s: &mut String, t: &Toks, src: &Source, i: usize) {
+    let (inner, data, hashes) = doc_comment_parts(src.text(t.lo[i], t.hi[i]));
+    let data = String::from_utf8_lossy(data);
     let h = "#".repeat(hashes);
     s.push_str(if inner { "#![doc = r" } else { "#[doc = r" });
     s.push_str(&format!("{h}\"{data}\"{h}]"));

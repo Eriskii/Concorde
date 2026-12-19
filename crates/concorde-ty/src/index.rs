@@ -11,8 +11,6 @@ use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, ops, radix};
 /// Impl flags (`irec0.w`), mirrors `IF_*` in the shader.
 pub mod iflag {
     pub const NEG: u32 = 1;
-    pub const DEFAULT_IMPL: u32 = 2;
-    pub const DEFAULT_ITEMS: u32 = 4;
     pub const UNSAFE: u32 = 8;
     pub const CONST: u32 = 16;
     pub const TRAIT: u32 = 32;

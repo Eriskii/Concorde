@@ -220,6 +220,10 @@ fn written(dump: &Dump<'_>, path: u32, list: bool) -> Written {
     Written { own, parent: tseg.and_then(|&s| seg_args(dump, s)), qself }
 }
 
+fn assoc_val(w: &World, parent: u32, name: u32) -> Option<u32> {
+    w.assoc.get(&(parent, NS_VALUE | (name & 0x7FFF_FFFF))).copied()
+}
+
 /// The delegated fn `d` in a trait impl: the trait item's signature with the impl's trait arguments.
 #[allow(clippy::too_many_arguments)]
 fn in_trait_impl(
@@ -233,8 +237,7 @@ fn in_trait_impl(
     impl_sym: u32,
 ) -> Result<Made, String> {
     let tr = w.trait_of_impl(imp);
-    let name = w.defs[d as usize].name;
-    let t = *w.assoc.get(&(tr, NS_VALUE | (name & 0x7FFF_FFFF))).ok_or("the trait has no item of this name")?;
+    let t = assoc_val(w, tr, w.defs[d as usize].name).ok_or("the trait has no item of this name")?;
     if w.kind(t) != dk::ASSOC_FN {
         return Err("the trait's item of this name is not a fn".into());
     }
@@ -373,21 +376,7 @@ fn elsewhere(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, c: u32, wr: &Written, 
 }
 
 /// The signatures of the delegated fns (`ty_of`, generics counts, where-clauses, `has_self`, the method indices) and
-/// `Facts::deleg`.
-pub fn synth_deleg(
-    dump: &Dump<'_>,
-    r: &Resolved,
-    ex: &Expander,
-    merged_old: &[u32],
-    f: &mut Facts,
-    w: &mut World,
-    tcx: &mut Tcx,
-) {
-    let found = find_sites(dump, ex, merged_old);
-    synth_deleg_sites(dump, r, f, w, tcx, &found);
-}
-
-/// `synth_deleg` taking pre-scanned [`find_sites`] results (built beside `SWorld::build`).
+/// `Facts::deleg`, taking pre-scanned [`find_sites`] results (built beside `SWorld::build`).
 pub(super) fn synth_deleg_sites(
     dump: &Dump<'_>,
     r: &Resolved,
@@ -425,8 +414,9 @@ pub(super) fn synth_deleg_sites(
         // `reuse impl Trait for T`: the impl's trait's fn.
         let ctx = w.parent(d);
         if path.is_none() && glob && w.trait_of_impl(ctx) != NONE {
-            let c = w.assoc.get(&(w.trait_of_impl(ctx), NS_VALUE | (suffix & 0x7FFF_FFFF))).copied();
-            x.callee = c.filter(|&c| w.kind(c) == dk::ASSOC_FN).unwrap_or(NONE);
+            x.callee = assoc_val(w, w.trait_of_impl(ctx), suffix)
+                .filter(|&c| w.kind(c) == dk::ASSOC_FN)
+                .unwrap_or(NONE);
         }
         if let Some(path) = path {
             let p = concorde_resolve::twin::resolve_item_path(
@@ -458,9 +448,7 @@ pub(super) fn synth_deleg_sites(
             }
             let ctx = w.parent(d);
             let in_trait_impl = w.kind(ctx) == dk::IMPL && w.trait_of_impl(ctx) != NONE;
-            let item = in_trait_impl.then(|| {
-                w.assoc.get(&(w.trait_of_impl(ctx), NS_VALUE | (w.defs[d as usize].name & 0x7FFF_FFFF))).copied()
-            });
+            let item = in_trait_impl.then(|| assoc_val(w, w.trait_of_impl(ctx), w.defs[d as usize].name));
             let waits = |e: u32| e != NONE && e != d && is_deleg.contains(&e) && !done.contains(&e);
             if waits(x.callee) || item.flatten().is_some_and(waits) {
                 continue;
@@ -551,7 +539,7 @@ fn check_globs(
                 .get(&tr)
                 .into_iter()
                 .flatten()
-                .all(|&m| w.assoc.contains_key(&(imp, NS_VALUE | (w.defs[m as usize].name & 0x7FFF_FFFF))));
+                .all(|&m| assoc_val(w, imp, w.defs[m as usize].name).is_some());
         if !ok {
             bad.push(x.reuse);
         }

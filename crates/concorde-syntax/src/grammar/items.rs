@@ -66,6 +66,25 @@ fn kw(a: &mut Asm, cls: &[u8]) -> Set {
     a.s(cls)
 }
 
+fn item_head(a: &mut Asm, g: &G, kind: u16) {
+    a.setk(kind);
+    a.adv();
+    a.paytok();
+    a.exp(g.s.ident);
+    a.when(g.s.lt, |a| a.call(g.r.generics));
+}
+
+fn delim_or_semi(a: &mut Asm, g: &G, end: Label) {
+    let brace = a.label();
+    a.if_(g.s.lbrace, brace);
+    delim(a);
+    a.exp(g.s.semi);
+    a.jmp(end);
+    a.bind(brace);
+    delim(a);
+    a.jmp(end);
+}
+
 fn const_init(a: &mut Asm, g: &G) {
     a.when(g.s.eq, |a| {
         a.flag(k::F_HAS_INIT);
@@ -106,66 +125,38 @@ fn define_item(a: &mut Asm, g: &G) {
         ],
         head,
     );
-    let sets = [
+    let sets: &[(Label, u8, &[u8], u32)] = &[
         (
             q_default,
             c::DEFAULT,
-            vec![
-                c::KW_FN,
-                c::KW_UNSAFE,
-                c::KW_CONST,
-                c::KW_ASYNC,
-                c::KW_IMPL,
-                c::KW_TYPE,
-                c::KW_EXTERN,
-                c::SAFE,
-                c::KW_STATIC,
-                c::KW_GEN,
-                c::AUTO,
-                c::KW_TRAIT,
-                c::KW_FINAL,
+            &[
+                c::KW_FN, c::KW_UNSAFE, c::KW_CONST, c::KW_ASYNC, c::KW_IMPL, c::KW_TYPE, c::KW_EXTERN, c::SAFE,
+                c::KW_STATIC, c::KW_GEN, c::AUTO, c::KW_TRAIT, c::KW_FINAL,
             ],
             k::F_DEFAULT,
         ),
         (
             q_final,
             c::KW_FINAL,
-            vec![c::KW_FN, c::KW_UNSAFE, c::KW_CONST, c::KW_ASYNC, c::KW_EXTERN, c::KW_GEN, c::SAFE, c::DEFAULT],
+            &[c::KW_FN, c::KW_UNSAFE, c::KW_CONST, c::KW_ASYNC, c::KW_EXTERN, c::KW_GEN, c::SAFE, c::DEFAULT],
             k::F_FINAL,
         ),
-        (
-            q_const,
-            c::KW_CONST,
-            vec![c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN, c::KW_ASYNC, c::KW_IMPL, c::KW_TRAIT, c::KW_GEN],
-            k::F_CONST,
-        ),
-        (q_async, c::KW_ASYNC, vec![c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN, c::KW_GEN], k::F_ASYNC),
-        (q_gen, c::KW_GEN, vec![c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN, c::KW_ASYNC], k::F_GEN),
+        (q_const, c::KW_CONST, &[c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN, c::KW_ASYNC, c::KW_IMPL, c::KW_TRAIT, c::KW_GEN], k::F_CONST),
+        (q_async, c::KW_ASYNC, &[c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN, c::KW_GEN], k::F_ASYNC),
+        (q_gen, c::KW_GEN, &[c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN, c::KW_ASYNC], k::F_GEN),
+        // `unsafe static` in an `unsafe extern` block; `unsafe mod` parses as rustc's parser takes it.
         (
             q_unsafe,
             c::KW_UNSAFE,
-            // `unsafe static` in an `unsafe extern` block. `unsafe mod` parses as rustc's parser takes it (its AST
-            // check rejects it later): an attribute macro may take it as input.
-            vec![
-                c::KW_FN,
-                c::KW_EXTERN,
-                c::KW_IMPL,
-                c::KW_TRAIT,
-                c::AUTO,
-                c::KW_ASYNC,
-                c::KW_CONST,
-                c::KW_GEN,
-                c::KW_STATIC,
-                c::KW_MOD,
-            ],
+            &[c::KW_FN, c::KW_EXTERN, c::KW_IMPL, c::KW_TRAIT, c::AUTO, c::KW_ASYNC, c::KW_CONST, c::KW_GEN, c::KW_STATIC, c::KW_MOD],
             k::F_UNSAFE,
         ),
-        (q_safe, c::SAFE, vec![c::KW_FN, c::KW_STATIC, c::KW_UNSAFE, c::KW_EXTERN], k::F_SAFE),
-        (q_auto, c::AUTO, vec![c::KW_TRAIT], k::F_AUTO),
+        (q_safe, c::SAFE, &[c::KW_FN, c::KW_STATIC, c::KW_UNSAFE, c::KW_EXTERN], k::F_SAFE),
+        (q_auto, c::AUTO, &[c::KW_TRAIT], k::F_AUTO),
     ];
-    for (l, first, next, flag) in sets {
+    for &(l, first, next, flag) in sets {
         a.bind(l);
-        let (fs, ns) = (kw(a, &[first]), kw(a, &next));
+        let (fs, ns) = (kw(a, &[first]), kw(a, next));
         a.ifn((fs, ns), head);
         a.flag(flag);
         a.adv();
@@ -214,25 +205,8 @@ fn define_item(a: &mut Asm, g: &G) {
     a.bind(head);
     let ls: Vec<Label> = (0..20).map(|_| a.label()).collect();
     let [
-        fn_l,
-        struct_l,
-        enum_l,
-        trait_l,
-        impl_l,
-        type_l,
-        static_l,
-        const_l,
-        mod_l,
-        use_l,
-        extcrate_l,
-        extblock_l,
-        macro2_l,
-        union_l,
-        mr_l,
-        mac_l,
-        err,
-        end,
-        ..,
+        fn_l, struct_l, enum_l, trait_l, impl_l, type_l, static_l, const_l, mod_l,
+        use_l, extcrate_l, extblock_l, macro2_l, union_l, mr_l, mac_l, err, end, ..,
     ] = ls[..]
     else {
         unreachable!()
@@ -289,25 +263,12 @@ fn define_item(a: &mut Asm, g: &G) {
     skip_contracts(a);
     a.when(s.kw_where, |a| a.call(r.where_clause));
     skip_contracts(a);
-    a.when_else(
-        s.lbrace,
-        |a| {
-            a.open(k::FN_BODY);
-            a.skipg();
-            a.close();
-            a.flag(k::F_HAS_BODY);
-        },
-        |a| a.exp(s.semi),
-    );
+    reuse_body(a, g);
     a.jmp(end);
 
     // struct
     a.bind(struct_l);
-    a.setk(k::STRUCT);
-    a.adv();
-    a.paytok();
-    a.exp(s.ident);
-    a.when(s.lt, |a| a.call(r.generics));
+    item_head(a, g, k::STRUCT);
     a.when(s.kw_where, |a| a.call(r.where_clause));
     let (named, tuple, unit) = (a.label(), a.label(), a.label());
     a.switch(&[(&[c::LBRACE], named), (&[c::LPAREN], tuple)], unit);
@@ -327,11 +288,7 @@ fn define_item(a: &mut Asm, g: &G) {
     a.bind(union_l);
     let plain_union = a.s(&[c::UNION]);
     a.ifn((plain_union, s.ident), mac_l);
-    a.setk(k::UNION);
-    a.adv();
-    a.paytok();
-    a.exp(s.ident);
-    a.when(s.lt, |a| a.call(r.generics));
+    item_head(a, g, k::UNION);
     a.when(s.kw_where, |a| a.call(r.where_clause));
     a.flag(k::F_NAMED);
     a.call(r.fields_named);
@@ -339,22 +296,14 @@ fn define_item(a: &mut Asm, g: &G) {
 
     // enum
     a.bind(enum_l);
-    a.setk(k::ENUM);
-    a.adv();
-    a.paytok();
-    a.exp(s.ident);
-    a.when(s.lt, |a| a.call(r.generics));
+    item_head(a, g, k::ENUM);
     a.when(s.kw_where, |a| a.call(r.where_clause));
     a.comma_group(s.eof, s.comma, |a| a.call(r.variant));
     a.jmp(end);
 
     // trait / trait alias
     a.bind(trait_l);
-    a.setk(k::TRAIT);
-    a.adv();
-    a.paytok();
-    a.exp(s.ident);
-    a.when(s.lt, |a| a.call(r.generics));
+    item_head(a, g, k::TRAIT);
     a.when(s.colon, |a| {
         a.adv();
         a.call(r.bounds);
@@ -417,11 +366,7 @@ fn define_item(a: &mut Asm, g: &G) {
     let type_const = a.label();
     let (kw_type, kw_const) = (kw(a, &[c::KW_TYPE]), kw(a, &[c::KW_CONST]));
     a.if_((kw_type, kw_const), type_const);
-    a.setk(k::TYPE_ALIAS);
-    a.adv();
-    a.paytok();
-    a.exp(s.ident);
-    a.when(s.lt, |a| a.call(r.generics));
+    item_head(a, g, k::TYPE_ALIAS);
     a.when(s.colon, |a| {
         a.adv();
         a.call(r.bounds);
@@ -504,13 +449,7 @@ fn define_item(a: &mut Asm, g: &G) {
     crate_names.push(c::KW_SELF_LOWER);
     let crate_name = a.s(&crate_names);
     a.exp(crate_name);
-    a.when(s.kw_as, |a| {
-        a.adv();
-        a.open(k::NAME);
-        a.paytok();
-        a.exp(s.name_us);
-        a.close();
-    });
+    rename(a, g);
     a.exp(s.semi);
     a.jmp(end);
 
@@ -539,14 +478,7 @@ fn define_item(a: &mut Asm, g: &G) {
     a.adv();
     a.paytok();
     a.exp(s.ident);
-    let brace = a.label();
-    a.if_(s.lbrace, brace);
-    delim(a);
-    a.exp(s.semi);
-    a.jmp(end);
-    a.bind(brace);
-    delim(a);
-    a.jmp(end);
+    delim_or_semi(a, g, end);
 
     // Fn delegation (fn_delegation), rustc's `is_reuse_item`: `reuse` then a path that does not start with `::`, or
     // `impl`; anything else is a macro call (`reuse!(..)`, `reuse::m!(..)`).
@@ -580,14 +512,7 @@ fn define_item(a: &mut Asm, g: &G) {
     a.setk(k::MACRO_CALL);
     a.call(r.path_segs_mod);
     a.exp(s.bang);
-    let brace = a.label();
-    a.if_(s.lbrace, brace);
-    delim(a);
-    a.exp(s.semi);
-    a.jmp(end);
-    a.bind(brace);
-    delim(a);
-    a.jmp(end);
+    delim_or_semi(a, g, end);
 
     a.bind(err);
     a.err();

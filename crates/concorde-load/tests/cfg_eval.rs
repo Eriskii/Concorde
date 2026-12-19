@@ -63,35 +63,19 @@ fn cfg(pred: &str) -> Result<bool, CfgError> {
 #[test]
 fn predicates() {
     let cases: &[(&str, bool)] = &[
-        ("unix", true),
-        ("windows", false),
-        ("true", true),
-        ("false", false),
-        ("target_os = \"macos\"", true),
-        ("target_os = \"linux\"", false),
-        ("not(target_os = \"linux\")", true),
-        ("not(unix)", false),
-        ("all(unix, target_pointer_width = \"64\")", true),
-        ("all(unix, windows)", false),
-        ("all()", true),
-        ("any()", false),
-        ("any(windows, unix,)", true),
+        ("unix", true), ("windows", false), ("true", true), ("false", false),
+        ("target_os = \"macos\"", true), ("target_os = \"linux\"", false),
+        ("not(target_os = \"linux\")", true), ("not(unix)", false),
+        ("all(unix, target_pointer_width = \"64\")", true), ("all(unix, windows)", false),
+        ("all()", true), ("any()", false), ("any(windows, unix,)", true),
         ("any(windows, target_os = \"linux\")", false),
         ("all(any(windows, unix), not(any(target_arch = \"x86_64\", target_arch = \"arm\")))", true),
-        ("feature = \"nightly\"", true),
-        ("feature = \"other\"", false),
-        ("my_cfg", true),
-        ("mode = \"fast\"", true),
-        ("mode = \"slow\"", false),
-        ("mode", false),
-        ("target_has_atomic", true),
-        ("target_has_atomic = \"64\"", true),
-        ("target_feature = \"neon\"", true),
-        ("target_abi = \"\"", true),
-        ("debug_assertions", false),
-        ("test", false),
-        ("docsrs", false),
-        ("r#unix", false),
+        ("feature = \"nightly\"", true), ("feature = \"other\"", false),
+        ("my_cfg", true), ("mode = \"fast\"", true), ("mode = \"slow\"", false), ("mode", false),
+        ("target_has_atomic", true), ("target_has_atomic = \"64\"", true),
+        ("target_feature = \"neon\"", true), ("target_abi = \"\"", true),
+        ("debug_assertions", false), ("test", false), ("docsrs", false), ("r#unix", false),
+        ("version(\"1.2\")", true), ("version(\"9.99\")", false),
     ];
     for (p, want) in cases {
         match cfg(p) {
@@ -105,7 +89,7 @@ fn predicates() {
 
 #[test]
 fn malformed_predicates_are_errors() {
-    assert!(matches!(cfg("version(\"1.2\")"), Err(CfgError::UnknownFunction(_))));
+    assert!(matches!(cfg("unknown_fn(\"1.2\")"), Err(CfgError::UnknownFunction(_))));
     assert!(matches!(cfg("not(unix, windows)"), Err(CfgError::NotArity(_))));
     assert!(matches!(cfg("not()"), Err(CfgError::NotArity(_))));
     assert!(matches!(cfg("target_os = 1"), Err(CfgError::ExpectedString(_))));

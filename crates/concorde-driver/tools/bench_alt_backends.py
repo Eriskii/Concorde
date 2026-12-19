@@ -656,76 +656,45 @@ def bench_one(
         try:
             env = make_env(toolchain)
             if workload == "hello_m3" and mode not in ("rustc_build_std", "cranelift_build_std"):
-                out_bin = tdir / bin_name
+                bin_path = tdir / bin_name
                 if is_concorde:
-                    cmd = [str(concorde), "build", str(ROOT / "examples" / "hello_m3.rs"), "-o", str(out_bin)]
+                    cmd = [str(concorde), "build", str(ROOT / "examples" / "hello_m3.rs"), "-o", str(bin_path)]
                     if cross_target:
                         cmd.extend(["--target", cross_target])
                     if mode == "concorde_fast":
                         cmd.append("--fast")
                 else:
                     cmd = [
-                        str(toolchain / "bin" / "rustc"),
-                        "--edition",
-                        "2021",
-                        str(ROOT / "examples" / "hello_m3.rs"),
-                        "-o",
-                        str(out_bin),
+                        str(toolchain / "bin" / "rustc"), "--edition", "2021",
+                        str(ROOT / "examples" / "hello_m3.rs"), "-o", str(bin_path),
                     ] + rflags
-                t0 = time.perf_counter()
-                proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-                dt = (time.perf_counter() - t0) * 1000.0
-                if is_concorde:
-                    check_tripwire(f"after {workload}/{mode} run {i}")
-                if proc.returncode != 0:
-                    return {
-                        "workload": workload,
-                        "mode": mode,
-                        "error": first_error_line(proc.stderr or proc.stdout, proc.returncode),
-                    }
-                bin_path = out_bin
+                cwd = ROOT
             else:
                 env["CARGO_TARGET_DIR"] = str(tdir)
+                if rflags:
+                    env["RUSTFLAGS"] = " ".join(rflags)
                 if is_concorde:
                     env["RUSTC"] = str(concorde)
-                    if rflags:
-                        env["RUSTFLAGS"] = " ".join(rflags)
-                    if cross_target:
-                        cmd = ["cargo", "build", "--offline", "--target", cross_target]
-                        bin_path = tdir / cross_target / "debug" / bin_name
-                    else:
-                        cmd = ["cargo", "build", "--offline"]
-                        bin_path = tdir / "debug" / bin_name
+                    cmd = ["cargo", "build", "--offline"] + (["--target", cross_target] if cross_target else [])
+                    bin_path = (tdir / cross_target if cross_target else tdir) / "debug" / bin_name
                 elif mode in ("rustc_build_std", "cranelift_build_std"):
                     env["RUSTC_BOOTSTRAP"] = "1"
-                    if rflags:
-                        env["RUSTFLAGS"] = " ".join(rflags)
-                    cmd = [
-                        "cargo",
-                        "build",
-                        "--offline",
-                        "-Z",
-                        "build-std=std,panic_unwind",
-                        "--target",
-                        HOST_TRIPLE,
-                    ]
+                    cmd = ["cargo", "build", "--offline", "-Z", "build-std=std,panic_unwind", "--target", HOST_TRIPLE]
                     bin_path = tdir / HOST_TRIPLE / "debug" / bin_name
                 else:
-                    if rflags:
-                        env["RUSTFLAGS"] = " ".join(rflags)
                     cmd = ["cargo", "build", "--offline"]
                     bin_path = tdir / "debug" / bin_name
+                cwd = pdir
 
-                t0 = time.perf_counter()
-                proc = subprocess.run(cmd, cwd=pdir, env=env, capture_output=True, text=True)
-                dt = (time.perf_counter() - t0) * 1000.0
-                if is_concorde:
-                    check_tripwire(f"after {workload}/{mode} run {i}")
-                if proc.returncode != 0:
-                    err = first_error_line(proc.stderr or proc.stdout, proc.returncode)
-                    if mode == "cranelift_build_std" and "not yet supported" in err:
-                        return {"workload": workload, "mode": mode, "unsupported": err}
-                    return {"workload": workload, "mode": mode, "error": err}
+            t0 = time.perf_counter()
+            proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+            dt = (time.perf_counter() - t0) * 1000.0
+            if is_concorde:
+                check_tripwire(f"after {workload}/{mode} run {i}")
+            if proc.returncode != 0:
+                err = first_error_line(proc.stderr or proc.stdout, proc.returncode)
+                key = "unsupported" if mode == "cranelift_build_std" and "not yet supported" in err else "error"
+                return {"workload": workload, "mode": mode, key: err}
 
             build_times.append(dt)
             if i == build_runs - 1:

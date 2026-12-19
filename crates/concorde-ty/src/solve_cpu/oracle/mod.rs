@@ -32,14 +32,7 @@ impl Rec {
 }
 
 pub fn parse_records(text: &str) -> Vec<Rec> {
-    text.lines()
-        .filter_map(|l| {
-            let mut it = l.split('\t');
-            let (tag, key) = (it.next()?, it.next()?);
-            let fields = it.filter_map(|f| f.split_once('=')).map(|(a, b)| (a.to_string(), b.to_string())).collect();
-            Some(Rec { tag: tag.into(), key: key.into(), fields })
-        })
-        .collect()
+    crate::dump::parse_records(text).into_iter().map(|(tag, key, fields)| Rec { tag, key, fields }).collect()
 }
 
 /// Def paths of the world in the oracle's spelling.
@@ -168,31 +161,15 @@ impl<'a> Harness<'a> {
 
     pub(crate) fn list_text(&self, list: u32) -> String {
         let n = self.names();
-        let p = self.printer(&n);
         let mut s = String::new();
-        for (i, &e) in self.s.tcx.list(list).iter().enumerate() {
-            if i > 0 {
-                s += ", ";
-            }
-            p.arg(e, &mut s);
-        }
+        self.printer(&n).arg_list(self.s.tcx.list(list), "", "", &mut s);
         if s.is_empty() { "-".into() } else { s }
     }
 
     pub(crate) fn instance_text(&self, def: u32, args: &[u32]) -> String {
         let n = self.names();
-        let p = self.printer(&n);
         let mut s = self.path_of(def);
-        if !args.is_empty() {
-            s += "<";
-            for (i, &e) in args.iter().enumerate() {
-                if i > 0 {
-                    s += ", ";
-                }
-                p.arg(e, &mut s);
-            }
-            s += ">";
-        }
+        self.printer(&n).arg_list(args, "<", ">", &mut s);
         s
     }
 

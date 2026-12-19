@@ -152,13 +152,9 @@ fn leaves_in(ex: &Expander, skip: &[bool], lazy: Option<&LazyFilter<'_>>, lo: us
                 && lf.is_lazy_crate(cr)
             {
                 if in_body {
-                    if lf.trace {
-                        lf.c_in_body.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    lf.bump(&lf.c_in_body);
                 } else if !lf.needs_eager(ex, i as u32) {
-                    if lf.trace {
-                        lf.c_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    lf.bump(&lf.c_skipped);
                     continue;
                 }
             }
@@ -209,31 +205,22 @@ fn expand_round(
     // instead of blocking on `ex.pool`'s job lock behind them.
     ex.syms.prepare(&ex.src);
     let dtexts = ex.derived_texts(&part)?;
-    let (plans, deferred, lexed) = if dtexts.is_empty() {
-        let plans = ex.plan_deferred_bodies(&part)?;
+    let run_deferred = |exr: &Expander, partr: &concorde_expand::driver::StagePart| -> Result<_, String> {
+        let plans = exr.plan_deferred_bodies(partr)?;
         let deferred = match (&early, gpu) {
-            (Some(e), Some(g)) => {
-                crate::deferred::Deferred::start(ex, g, &part.deferred_with(&plans), e.done_buf())?
-            }
+            (Some(e), Some(g)) => crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans), e.done_buf())?,
             _ => None,
         };
+        Ok((plans, deferred))
+    };
+    let (plans, deferred, lexed) = if dtexts.is_empty() {
+        let (plans, deferred) = run_deferred(ex, &part)?;
         (plans, deferred, ex.lex_derived_texts(dtexts)?)
     } else {
         let (side, lexed) = std::thread::scope(|s| {
-            let (exr, partr) = (&*ex, &part);
-            let early_done = early.as_ref().and_then(crate::early::Early::done_buf);
+            let exr = &*ex;
             let lex = s.spawn(move || exr.lex_derived_texts(dtexts));
-            let side = (|| {
-                let plans = exr.plan_deferred_bodies(partr)?;
-                let deferred = match (&early, gpu) {
-                    (Some(_), Some(g)) => {
-                        crate::deferred::Deferred::start(exr, g, &partr.deferred_with(&plans), early_done)?
-                    }
-                    _ => None,
-                };
-                Ok::<_, String>((plans, deferred))
-            })();
-            (side, lex.join())
+            (run_deferred(exr, &part), lex.join())
         });
         let (plans, deferred) = side?;
         let lexed = lexed.map_err(|_| "the derived bodies' thread panicked".to_string())??;
@@ -471,6 +458,13 @@ impl<'a> LazyFilter<'a> {
     }
 
     #[inline]
+    fn bump(&self, c: &std::sync::atomic::AtomicUsize) {
+        if self.trace {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     fn is_lazy_crate(&self, c: u16) -> bool {
         self.lazy_crates.get(c as usize).copied().unwrap_or(false)
     }
@@ -545,7 +539,6 @@ impl<'a> LazyFilter<'a> {
     fn needs_eager(&self, ex: &Expander, leaf: u32) -> bool {
         use concorde_expand::driver::DeferKind;
         use concorde_expand::isa::*;
-        use std::sync::atomic::Ordering::Relaxed;
         let a = &ex.arena;
         let i = leaf as usize;
         let kd = a.kind(i);
@@ -553,23 +546,17 @@ impl<'a> LazyFilter<'a> {
         let (lo, hi) = (a.tok_lo[i] as usize, a.tok_hi[i] as usize);
         if kd == concorde_syntax::ast::CONST_INIT {
             // Skip pure macro-free, item-free, cfg-free `CONST_INIT` leaves of `const` / `static` items.
-            if owner == NONE || !matches!(a.kind(owner as usize), k::CONST | k::STATIC) {
-                if self.trace {
-                    self.c_const_other.fetch_add(1, Relaxed);
-                }
-                return true;
-            }
-            let eager = self.tokens_need_eager(ex, lo, hi);
-            if eager && self.trace {
-                self.c_const_other.fetch_add(1, Relaxed);
+            let eager = owner == NONE
+                || !matches!(a.kind(owner as usize), k::CONST | k::STATIC)
+                || self.tokens_need_eager(ex, lo, hi);
+            if eager {
+                self.bump(&self.c_const_other);
             }
             return eager;
         }
         if kd != k::FN_BODY || owner == NONE || a.kind(owner as usize) != k::FN {
             // Anonymous consts (`ARRAY_LEN..=CONST_ARG`) and delegation target blocks (`REUSE`) stay eager.
-            if self.trace {
-                self.c_const_other.fetch_add(1, Relaxed);
-            }
+            self.bump(&self.c_const_other);
             return true;
         }
         if let Some(d) = ex.deferred_at(lo as u32) {
@@ -588,16 +575,13 @@ impl<'a> LazyFilter<'a> {
                                 let dlo = ins[1] as usize;
                                 let dhi = dlo + ins[2] as usize;
                                 // Also catch `$mac!(` split across `T_VAR` + `T_COPY` starting with `!(`.
-                                if dlo + 1 < dhi
+                                if (dlo + 1 < dhi
                                     && ex.toks.kind[dlo] == concorde_expand::tok::kind::PUNCT
                                     && ex.toks.aux[dlo] == b'!' as u32
                                     && (ex.toks.flags[dlo] & concorde_expand::tok::F_JOINT) == 0
-                                    && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1])
+                                    && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1]))
+                                    || self.tokens_need_eager(ex, dlo, dhi)
                                 {
-                                    eager = true;
-                                    break;
-                                }
-                                if self.tokens_need_eager(ex, dlo, dhi) {
                                     eager = true;
                                     break;
                                 }
@@ -621,16 +605,16 @@ impl<'a> LazyFilter<'a> {
                             _ => {}
                         }
                     }
-                    if eager && self.trace {
-                        self.c_rules_eager.fetch_add(1, Relaxed);
+                    if eager {
+                        self.bump(&self.c_rules_eager);
                     }
                     eager
                 }
             };
         }
         let eager = self.tokens_need_eager(ex, lo, hi);
-        if eager && self.trace {
-            self.c_plain_eager.fetch_add(1, Relaxed);
+        if eager {
+            self.bump(&self.c_plain_eager);
         }
         eager
     }

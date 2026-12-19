@@ -274,90 +274,56 @@ impl Chk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ast::{Body, NONE, k};
+    use crate::ast::{NONE, k};
     use crate::cx::{Chk, Lang};
     use crate::exec::Verdict;
-    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
-    use concorde_resolve::consts::{dk, res};
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
+    use concorde_resolve::consts::dk;
     use concorde_ty::consts::{tk, ty};
     use concorde_ty::solve_cpu::Solver;
 
-    /// Regression for `rustix::backend::event::syscalls::select`:
-    /// `if c { &x } else { null() }` (without outer type annotation) must LUB-coerce `&u32` and `*const ?T`
-    /// to `*const u32` so `null()`'s `?T` resolves to `u32` instead of leaking `*const _`.
     #[test]
     fn if_arms_ref_and_null_ptr_coerce_to_const_ptr() {
         let mut tcx = base_tcx();
         let u32_ty = ty::UINT0 + 2;
         let ptr_u32 = tcx.mk(tk::PTR_CONST, u32_ty, 0);
-        let param_t = tcx.mk(tk::PARAM, 0, 0);
-        let ptr_t = tcx.mk(tk::PTR_CONST, param_t, 0);
-        let null_sig = fn_sig(&mut tcx, &[], ptr_t);
-        let test_sig = fn_sig(&mut tcx, &[ty::BOOL, u32_ty], ty::UNIT);
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let ptr_t = tcx.mk(tk::PTR_CONST, p0, 0);
+        let (null_sig, test_sig) = (fn_sig(&mut tcx, &[], ptr_t), fn_sig(&mut tcx, &[ty::BOOL, u32_ty], ty::UNIT));
         tcx.freeze();
 
-        // Defs: 0=mod, 1=fn null<T>() -> *const T, 2=fn test(c: bool, x: u32)
         let mut w = empty_world(3);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::FN, 0, 0);
-        w.gen_total[1] = 1;
-        w.gen_own[1] = 1;
-        w.ty_of[1] = null_sig;
-        w.defs[2] = def(dk::FN, 0, 1);
-        w.ty_of[2] = test_sig;
-
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 1)];
+        (w.gen_total[1], w.gen_own[1], w.ty_of[1], w.ty_of[2]) = (1, 1, null_sig, test_sig);
         let mut f = empty_facts(&w);
         f.syms = vec!["null".into(), "test".into()];
 
-        // Build AST for `fn test(c: bool, x: u32) { if c { &x } else { null() }; }`.
-        let mut b = Body { def: 2, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
-        close(&mut b, p0_pat);
-        close(&mut b, p0);
-        let p1 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p1_pat = push(&mut b, k::PAT_IDENT, 0, 0, p1);
-        close(&mut b, p1_pat);
-        close(&mut b, p1);
-        close(&mut b, params_n);
-
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_SEMI, 0, 0, blk);
-        let if_n = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, stmt);
-        let cond_n = push(&mut b, k::E_PATH, 0, 0, if_n);
-        b.res[cond_n as usize] = res::make(res::LOCAL, p0_pat);
-        close(&mut b, cond_n);
-        let then_blk = push(&mut b, k::E_BLOCK, 0, 0, if_n);
-        let then_st = push(&mut b, k::STMT_EXPR, 0, 0, then_blk);
-        let ref_n = push(&mut b, k::E_REF, 0, 0, then_st);
-        let x_n = push(&mut b, k::E_PATH, 0, 0, ref_n);
-        b.res[x_n as usize] = res::make(res::LOCAL, p1_pat);
-        close(&mut b, x_n);
-        close(&mut b, ref_n);
-        close(&mut b, then_st);
-        close(&mut b, then_blk);
-        let else_blk = push(&mut b, k::E_BLOCK, 0, 0, if_n);
-        let else_st = push(&mut b, k::STMT_EXPR, 0, 0, else_blk);
-        let null_call = push(&mut b, k::E_CALL, 0, 0, else_st);
-        let null_path = push(&mut b, k::E_PATH, 0, 0, null_call);
-        b.res[null_path as usize] = res::make(res::DEF, 1);
-        close(&mut b, null_path);
-        close(&mut b, null_call);
-        close(&mut b, else_st);
-        close(&mut b, else_blk);
-        close(&mut b, if_n);
-        close(&mut b, stmt);
-        close(&mut b, blk);
-        close(&mut b, fn_n);
+        let (mut if_n, mut null_call) = (0, 0);
+        let b = Ast::fn_body(2, 1, 2, |a, blk, p| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                if_n = a.wrap(k::E_IF, k::F_HAS_ELSE, 0, st, |a, ef| {
+                    a.local(ef, p[0]);
+                    a.wrap(k::E_BLOCK, 0, 0, ef, |a, tb| {
+                        a.wrap(k::STMT_EXPR, 0, 0, tb, |a, s| {
+                            a.wrap(k::E_REF, 0, 0, s, |a, r| { a.local(r, p[1]); });
+                        });
+                    });
+                    a.wrap(k::E_BLOCK, 0, 0, ef, |a, eb| {
+                        a.wrap(k::STMT_EXPR, 0, 0, eb, |a, s| {
+                            null_call = a.wrap(k::E_CALL, 0, 0, s, |a, c| { a.def_path(c, 1); c });
+                        });
+                    });
+                    ef
+                });
+            });
+        });
 
         let lang = Lang::new(&f);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
-        assert_eq!(typed[0].ty[if_n as usize], ptr_u32, "`if` must coerce to `*const u32`");
-        assert_eq!(typed[0].ty[null_call as usize], ptr_u32, "`null()` must infer `*const u32`");
+        assert_eq!(typed[0].ty[if_n as usize], ptr_u32);
+        assert_eq!(typed[0].ty[null_call as usize], ptr_u32);
     }
 }

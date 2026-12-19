@@ -366,26 +366,13 @@ pub unsafe fn remap(cx: &MergeEnv, aux: *mut u32, id: usize) {
         while i + 4 <= end {
             // SAFETY: this worker wrote and owns tokens `excl..excl + keep`.
             unsafe {
-                let a0 = *aux.add(i);
-                let a1 = *aux.add(i + 1);
-                let a2 = *aux.add(i + 2);
-                let a3 = *aux.add(i + 3);
-                if (a0 | a1 | a2 | a3) & LOCAL_TAG != 0 {
-                    let k0 = a0.wrapping_sub(base);
-                    if k0 < n {
-                        *aux.add(i) = *map.get_unchecked(k0 as usize);
-                    }
-                    let k1 = a1.wrapping_sub(base);
-                    if k1 < n {
-                        *aux.add(i + 1) = *map.get_unchecked(k1 as usize);
-                    }
-                    let k2 = a2.wrapping_sub(base);
-                    if k2 < n {
-                        *aux.add(i + 2) = *map.get_unchecked(k2 as usize);
-                    }
-                    let k3 = a3.wrapping_sub(base);
-                    if k3 < n {
-                        *aux.add(i + 3) = *map.get_unchecked(k3 as usize);
+                let a = [*aux.add(i), *aux.add(i + 1), *aux.add(i + 2), *aux.add(i + 3)];
+                if (a[0] | a[1] | a[2] | a[3]) & LOCAL_TAG != 0 {
+                    for (j, v) in a.into_iter().enumerate() {
+                        let k = v.wrapping_sub(base);
+                        if k < n {
+                            *aux.add(i + j) = *map.get_unchecked(k as usize);
+                        }
                     }
                 }
             }

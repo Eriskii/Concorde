@@ -1,73 +1,17 @@
 //! Structural and disassembly validation of direct zero-`ld` ELF64 executables (`concorde_codegen::elf`)
 //! using LLVM's `llvm-readobj --all` and `llvm-objdump -d --dwarf=frames`.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
+use common::{assert_has_all, assert_has_none, build_dso_unwind_module, inspect_elf, llvm_tool, run_tool};
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::elf::{ElfConfig, compile_bytes};
 use concorde_codegen::ir::{Caps, LPAD_CATCH, ModuleBuf, RelocTarget};
 use concorde_codegen::opcodes::*;
 use concorde_gpu::MetalContext;
-
-fn llvm_tool(name: &str) -> PathBuf {
-    let rel = format!("lib/rustlib/aarch64-apple-darwin/bin/{name}");
-    // 1. Active `rustc --print sysroot` (e.g. CI `components: llvm-tools`).
-    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
-        && out.status.success()
-    {
-        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join(&rel);
-        if p.exists() {
-            return p;
-        }
-    }
-    // 2. Scan `$RUSTUP_HOME` / `$HOME/.rustup/toolchains/*` (local fallback if default lacks `llvm-tools`).
-    let rustup = std::env::var_os("RUSTUP_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".rustup")));
-    if let Some(rh) = rustup
-        && let Ok(entries) = std::fs::read_dir(rh.join("toolchains"))
-    {
-        let mut cands: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path().join(&rel)))
-            .filter(|p| p.exists())
-            .collect();
-        cands.sort();
-        if let Some(p) = cands.into_iter().next() {
-            return p;
-        }
-    }
-    // 3. Search `$PATH`, else bare tool name.
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let p = dir.join(name);
-            if p.exists() {
-                return p;
-            }
-        }
-    }
-    PathBuf::from(name)
-}
-
-fn run_tool(name: &str, args: &[&str], file: &PathBuf) -> String {
-    let tool = llvm_tool(name);
-    let out = Command::new(&tool)
-        .args(args)
-        .arg(file)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {}: {e}", tool.display()));
-    assert!(
-        out.status.success(),
-        "{} {:?} failed (rc={:?}):\nstdout:\n{}\nstderr:\n{}",
-        tool.display(),
-        args,
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 fn build_rich_module(ctx: &MetalContext) -> ModuleBuf {
     let mut m = ModuleBuf::new(ctx, Caps { ops: 2048, funcs: 16, blocks: 64 }).unwrap();
@@ -198,60 +142,59 @@ fn elf64_linux_gnu_full_structure_and_disasm() {
     assert_eq!(m.ops(), orig_ops.as_slice(), "ModuleBuf ops must be restored after ELF emission");
     assert!(tm.kept_funcs == 4 && tm.funcs == 5, "dead_fn must be stripped: {tm:?}");
 
-    let tmp = std::env::temp_dir().join(format!("concorde_elf_gnu_{}.elf", std::process::id()));
-    std::fs::write(&tmp, &bytes).unwrap();
+    let (ro, dis) = inspect_elf(&bytes, "elf_gnu", &["-d", "--dwarf=frames"]);
 
-    let ro = run_tool("llvm-readobj", &["--all"], &tmp);
-    let dis = run_tool("llvm-objdump", &["-d", "--dwarf=frames"], &tmp);
-    let _ = std::fs::remove_file(&tmp);
+    assert_has_all(
+        &ro,
+        &[
+            "Format: elf64-littleaarch64",
+            "Type: SharedObject (0x3)",
+            "Machine: EM_AARCH64 (0xB7)",
+            "Type: PT_PHDR",
+            "Type: PT_INTERP",
+            "Type: PT_DYNAMIC",
+            "Type: PT_TLS",
+            "Type: PT_GNU_EH_FRAME",
+            "Type: PT_GNU_STACK",
+            "Shared library: [libc.so.6]",
+            "Shared library: [libm.so.6]",
+            "Shared library: [libgcc_s.so.1]",
+            "GNU_HASH",
+            "FLAGS_1",
+            "PIE",
+            "R_AARCH64_RELATIVE",
+            "R_AARCH64_GLOB_DAT",
+            "__libc_start_main",
+            "write",
+            "exported_helper",
+            "_start",
+            "live_helper",
+        ],
+        "elf_gnu readobj",
+    );
+    assert_has_none(&ro, &["dead_fn", "should_be_stripped_dead_import", "__tlv_bootstrap"], "elf_gnu readobj");
 
-    // Header & program headers
-    assert!(ro.contains("Format: elf64-littleaarch64"), "unexpected format:\n{ro}");
-    assert!(ro.contains("Type: SharedObject (0x3)"), "expected ET_DYN PIE:\n{ro}");
-    assert!(ro.contains("Machine: EM_AARCH64 (0xB7)"), "expected EM_AARCH64:\n{ro}");
-    assert!(ro.contains("Type: PT_PHDR"), "missing PT_PHDR");
-    assert!(ro.contains("Type: PT_INTERP"), "missing PT_INTERP");
-    assert!(ro.contains("Type: PT_DYNAMIC"), "missing PT_DYNAMIC");
-    assert!(ro.contains("Type: PT_TLS"), "missing PT_TLS");
-    assert!(ro.contains("Type: PT_GNU_EH_FRAME"), "missing PT_GNU_EH_FRAME");
-    assert!(ro.contains("Type: PT_GNU_STACK"), "missing PT_GNU_STACK");
-
-    // Dynamic table & relocations
-    assert!(ro.contains("Shared library: [libc.so.6]"), "missing libc.so.6:\n{ro}");
-    assert!(ro.contains("Shared library: [libm.so.6]"), "missing libm.so.6:\n{ro}");
-    assert!(ro.contains("Shared library: [libgcc_s.so.1]"), "missing libgcc_s.so.1:\n{ro}");
-    assert!(ro.contains("GNU_HASH"), "missing DT_GNU_HASH");
-    assert!(ro.contains("FLAGS_1"), "missing DT_FLAGS_1");
-    assert!(ro.contains("PIE"), "missing DF_1_PIE");
-    assert!(ro.contains("R_AARCH64_RELATIVE"), "missing R_AARCH64_RELATIVE:\n{ro}");
-    assert!(ro.contains("R_AARCH64_GLOB_DAT"), "missing R_AARCH64_GLOB_DAT:\n{ro}");
-
-    // Symbols: live kept, dead & Darwin-only stripped
-    assert!(ro.contains("__libc_start_main"), "missing __libc_start_main in dynsym");
-    assert!(ro.contains("write"), "missing write import");
-    assert!(ro.contains("exported_helper"), "missing exported_helper in dynsym/symtab");
-    assert!(ro.contains("_start"), "missing _start symbol");
-    assert!(ro.contains("live_helper"), "missing live_helper symbol");
-    assert!(!ro.contains("dead_fn"), "dead_fn should have been dead-stripped");
-    assert!(!ro.contains("should_be_stripped_dead_import"), "dead import should not appear in dynsym");
-    assert!(!ro.contains("__tlv_bootstrap"), "__tlv_bootstrap must not appear in Linux ELF dynsym");
-
-    // Disassembly: built-in `_start` CRT stub + Linux Local-Exec `mrs x0, TPIDR_EL0` + DWARF CFI!
-    assert!(dis.contains("<_start>:"), "missing _start disassembly:\n{dis}");
-    assert!(dis.contains("mov\tx29, #0x0"), "missing mov x29, #0 in _start:\n{dis}");
-    assert!(dis.contains("mov\tx30, #0x0"), "missing mov x30, #0 in _start:\n{dis}");
-    assert!(dis.contains("ldr\tx1, [sp]"), "missing argc load in _start:\n{dis}");
-    assert!(dis.contains("add\tx2, sp, #0x8"), "missing argv compute in _start:\n{dis}");
-    assert!(dis.contains("blr\tx16"), "missing __libc_start_main call in _start:\n{dis}");
-    assert!(dis.contains("mrs\tx0, TPIDR_EL0"), "missing Linux Local-Exec TLS `mrs x0, TPIDR_EL0`:\n{dis}");
-    assert!(dis.contains("add\tx0, x0, #0x10"), "missing TPREL +16 offset:\n{dis}");
-    assert!(dis.contains("add\tx0, x0, #0x20"), "missing TPREL +32 offset for tbss:\n{dis}");
-    assert!(dis.contains("CIE"), "missing DWARF CIE in .eh_frame:\n{dis}");
-    assert!(dis.contains("FDE"), "missing DWARF FDE in .eh_frame:\n{dis}");
-    assert!(dis.contains("zPLR"), "missing personality CIE augmentation zPLR:\n{dis}");
-    assert!(dis.contains("DW_CFA_def_cfa: reg29 +16"), "missing standard frame CFA rule:\n{dis}");
-    assert!(dis.contains("DW_CFA_offset: reg19 -24"), "missing callee-saved x19 CFA rule:\n{dis}");
-    assert!(dis.contains("DW_CFA_offset: reg22 -48"), "missing callee-saved x22 CFA rule:\n{dis}");
+    assert_has_all(
+        &dis,
+        &[
+            "<_start>:",
+            "mov\tx29, #0x0",
+            "mov\tx30, #0x0",
+            "ldr\tx1, [sp]",
+            "add\tx2, sp, #0x8",
+            "blr\tx16",
+            "mrs\tx0, TPIDR_EL0",
+            "add\tx0, x0, #0x10",
+            "add\tx0, x0, #0x20",
+            "CIE",
+            "FDE",
+            "zPLR",
+            "DW_CFA_def_cfa: reg29 +16",
+            "DW_CFA_offset: reg19 -24",
+            "DW_CFA_offset: reg22 -48",
+        ],
+        "elf_gnu objdump",
+    );
 }
 
 #[test]
@@ -260,18 +203,10 @@ fn elf64_linux_musl_interp_and_needed() {
     let mut m = build_rich_module(&ctx);
     let (bytes, _) = compile_bytes(&mut m, ElfConfig::AARCH64_LINUX_MUSL).expect("compile ELF64 musl");
 
-    let tmp = std::env::temp_dir().join(format!("concorde_elf_musl_{}.elf", std::process::id()));
-    std::fs::write(&tmp, &bytes).unwrap();
-    let ro = run_tool("llvm-readobj", &["--all"], &tmp);
-    let _ = std::fs::remove_file(&tmp);
-
-    assert!(ro.contains("Type: SharedObject (0x3)"), "expected ET_DYN PIE");
-    assert!(ro.contains("Shared library: [libc.so]"), "expected musl libc.so:\n{ro}");
-    assert!(!ro.contains("libc.so.6"), "musl should not depend on glibc libc.so.6");
-    assert!(
-        bytes.windows(24).any(|w| w == b"/lib/ld-musl-aarch64.so."),
-        "missing musl PT_INTERP string"
-    );
+    let (ro, _) = inspect_elf(&bytes, "elf_musl", &[]);
+    assert_has_all(&ro, &["Type: SharedObject (0x3)", "Shared library: [libc.so]"], "elf_musl");
+    assert_has_none(&ro, &["libc.so.6"], "elf_musl");
+    assert!(bytes.windows(24).any(|w| w == b"/lib/ld-musl-aarch64.so."), "missing musl PT_INTERP string");
 }
 
 #[test]
@@ -295,20 +230,10 @@ fn elf64_bare_metal_aarch64_none() {
     m.names = vec!["_start".into()];
 
     let (bytes, _) = compile_bytes(&mut m, ElfConfig::AARCH64_NONE).expect("compile bare-metal ELF64");
-    let tmp = std::env::temp_dir().join(format!("concorde_elf_none_{}.elf", std::process::id()));
-    std::fs::write(&tmp, &bytes).unwrap();
-    let ro_out = run_tool("llvm-readobj", &["--all"], &tmp);
-    let dis = run_tool("llvm-objdump", &["-d"], &tmp);
-    let _ = std::fs::remove_file(&tmp);
-
-    assert!(ro_out.contains("Type: Executable (0x2)"), "expected ET_EXEC:\n{ro_out}");
-    assert!(ro_out.contains("Machine: EM_AARCH64 (0xB7)"));
-    assert!(ro_out.contains("Entry: 0x40001000"), "expected e_entry directly at 0x40001000:\n{ro_out}");
-    assert!(!ro_out.contains("PT_INTERP"), "bare-metal must not have PT_INTERP");
-    assert!(!ro_out.contains("PT_DYNAMIC"), "bare-metal must not have PT_DYNAMIC");
-    assert!(!ro_out.contains(".rela.dyn"), "bare-metal must not have .rela.dyn");
-    assert!(dis.contains("<_start>:"), "missing user _start in disassembly:\n{dis}");
-    assert!(dis.contains("mov\tx0, #0x2a"), "missing return 42 in bare-metal _start:\n{dis}");
+    let (ro_out, dis) = inspect_elf(&bytes, "elf_none", &["-d"]);
+    assert_has_all(&ro_out, &["Type: Executable (0x2)", "Machine: EM_AARCH64 (0xB7)", "Entry: 0x40001000"], "elf_none");
+    assert_has_none(&ro_out, &["PT_INTERP", "PT_DYNAMIC", ".rela.dyn"], "elf_none");
+    assert_has_all(&dis, &["<_start>:", "mov\tx0, #0x2a"], "elf_none disasm");
 }
 
 fn compile_c_archive(target: &str, tag: &str) -> PathBuf {
@@ -413,39 +338,20 @@ fn elf64_static_archive_link_aarch64_and_x86_64_and_static_pie() {
 
         // 1. Dynamic PIE with `.a` statically linked in: `c_outer` must NOT appear in `.dynsym`!
         let (dyn_bytes, _) = compile_bytes(&mut m, cfg_dyn).expect("compile ELF64 with .a");
-        let dyn_tmp = std::env::temp_dir().join(format!("concorde_ar_dyn_{tag}_{}.elf", std::process::id()));
-        std::fs::write(&dyn_tmp, &dyn_bytes).unwrap();
-        let ro = run_tool("llvm-readobj", &["--all"], &dyn_tmp);
-        let dis = run_tool("llvm-objdump", &["-d"], &dyn_tmp);
-        let _ = std::fs::remove_file(&dyn_tmp);
-        assert!(!ro.contains("c_outer"), "c_outer should be statically linked, not a dynamic import:\n{ro}");
-        assert!(!ro.contains("c_inner"), "c_inner should be statically linked:\n{ro}");
-        assert!(!dis.contains("<unknown>") && !dis.contains("(bad)"), "bad insn after static link:\n{dis}");
+        let (ro, dis) = inspect_elf(&dyn_bytes, &format!("ar_dyn_{tag}"), &["-d"]);
+        assert_has_none(&ro, &["c_outer", "c_inner"], "ar_dyn");
+        assert_has_none(&dis, &["<unknown>", "(bad)"], "ar_dyn dis");
 
         // 2. Static-PIE (`+crt-static`): ZERO `PT_INTERP`, ZERO `DT_NEEDED`, `ET_DYN` + `DF_1_PIE`, `RELATIVE`-only!
         let (spie_bytes, _) = compile_bytes(&mut m, cfg_spie).expect("compile static-PIE ELF64 with .a");
-        let spie_tmp = std::env::temp_dir().join(format!("concorde_ar_spie_{tag}_{}.elf", std::process::id()));
-        std::fs::write(&spie_tmp, &spie_bytes).unwrap();
-        let ro_spie = run_tool("llvm-readobj", &["--all"], &spie_tmp);
-        let dis_spie = run_tool("llvm-objdump", &["-d"], &spie_tmp);
-        let _ = std::fs::remove_file(&spie_tmp);
-        assert!(ro_spie.contains("Type: SharedObject (0x3)"), "static-PIE must be ET_DYN:\n{ro_spie}");
-        assert!(!ro_spie.contains("PT_INTERP"), "static-PIE must NOT have PT_INTERP:\n{ro_spie}");
-        assert!(!ro_spie.contains("NEEDED"), "static-PIE with 0 dyn imports must have 0 DT_NEEDED:\n{ro_spie}");
-        assert!(ro_spie.contains("PIE"), "static-PIE must set DF_1_PIE:\n{ro_spie}");
-        assert!(!ro_spie.contains("GLOB_DAT"), "static-PIE with 0 dyn imports must have 0 GLOB_DAT:\n{ro_spie}");
-        assert!(ro_spie.contains("RELATIVE"), "static-PIE must have RELATIVE relocs for linked GOT/data:\n{ro_spie}");
-        assert!(!dis_spie.contains("<unknown>") && !dis_spie.contains("(bad)"), "bad insn in static-PIE:\n{dis_spie}");
+        let (ro_spie, dis_spie) = inspect_elf(&spie_bytes, &format!("ar_spie_{tag}"), &["-d"]);
+        assert_has_all(&ro_spie, &["Type: SharedObject (0x3)", "PIE", "RELATIVE"], "ar_spie");
+        assert_has_none(&ro_spie, &["PT_INTERP", "NEEDED", "GLOB_DAT"], "ar_spie");
+        assert_has_none(&dis_spie, &["<unknown>", "(bad)"], "ar_spie dis");
         if tag == "a64" {
-            assert!(
-                dis_spie.contains("adrp\tx9") && dis_spie.contains("br\tx10"),
-                "missing AArch64 static-PIE self-reloc trampoline:\n{dis_spie}"
-            );
+            assert_has_all(&dis_spie, &["adrp\tx9", "br\tx10"], "a64 static-PIE trampoline");
         } else {
-            assert!(
-                dis_spie.contains("leaq") && dis_spie.contains("(%rip), %r9") && dis_spie.contains("addq\t$0x18, %r10"),
-                "missing x86_64 static-PIE self-reloc trampoline:\n{dis_spie}"
-            );
+            assert_has_all(&dis_spie, &["leaq", "(%rip), %r9", "addq\t$0x18, %r10"], "x86 static-PIE trampoline");
         }
 
         // 3. Round-trip: compile a Concorde ELF64 `staticlib` `.a` and link IT into another Concorde ELF64 binary!
@@ -481,12 +387,8 @@ fn elf64_static_archive_link_aarch64_and_x86_64_and_static_pie() {
         app_m.entry_func = app_main.0;
         app_m.static_archives.push(lib_ar_path);
         let (rt_bytes, _) = compile_bytes(&mut app_m, cfg_spie).expect("round-trip static-PIE link");
-        let rt_tmp = std::env::temp_dir().join(format!("concorde_rt_{tag}_{}.elf", std::process::id()));
-        std::fs::write(&rt_tmp, &rt_bytes).unwrap();
-        let ro_rt = run_tool("llvm-readobj", &["--all"], &rt_tmp);
-        let _ = std::fs::remove_file(&rt_tmp);
-        assert!(!ro_rt.contains("PT_INTERP"), "round-trip static-PIE must have 0 PT_INTERP");
-        assert!(!ro_rt.contains("concorde_lib_add"), "concorde_lib_add must be statically resolved");
+        let (ro_rt, _) = inspect_elf(&rt_bytes, &format!("rt_{tag}"), &[]);
+        assert_has_none(&ro_rt, &["PT_INTERP", "concorde_lib_add"], "round-trip static-PIE");
 
         let _ = std::fs::remove_dir_all(ar_path.parent().unwrap());
     }
@@ -707,85 +609,31 @@ fn elf64_musl_unwind_stubs_dso_handle_and_cdylib_needed_disasm() {
     use concorde_codegen::libout::compile_elf_cdylib_bytes;
 
     let ctx = MetalContext::empty().expect("MetalContext");
-
-    let build_mod = |is_shared: bool| -> ModuleBuf {
-        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
-        let imp_dso = m.import("__dso_handle");
-        let imp_bt = m.import("_Unwind_Backtrace");
-        let imp_del = m.import("_Unwind_DeleteException");
-        let imp_rel = m.import("_Unwind_GetDataRelBase");
-        let imp_res = m.import("_Unwind_Resume");
-        let imp_write = m.import("write");
-        let f = m.declare_func();
-        {
-            let mut b = FuncBuilder::new(&mut m, f, 0);
-            let _ = b.block();
-            let dso = b.slot(TY_PTR);
-            b.got_addr(dso, imp_dso);
-            let z = b.konst_new(TY_I64, 0);
-            let _ = b.call_ext(imp_bt, &[(TY_I64, z), (TY_PTR, dso)], Some(TY_I64));
-            let _ = b.call_ext(imp_del, &[(TY_PTR, dso)], None);
-            let _ = b.call_ext(imp_rel, &[(TY_PTR, dso)], Some(TY_I64));
-            let _ = b.call_ext(imp_write, &[(TY_I64, z), (TY_PTR, dso), (TY_I64, z)], Some(TY_I64));
-            let c = b.konst_new(TY_I64, 0);
-            let bb_trap = b.new_block();
-            let bb_ok = b.new_block();
-            b.jmp_nz(c, bb_trap);
-            b.br(bb_ok);
-            b.place(bb_trap);
-            let _ = b.call_ext(imp_res, &[(TY_PTR, dso)], None);
-            b.br(bb_ok);
-            b.place(bb_ok);
-            let r = b.konst_new(TY_I32, 0);
-            b.ret_val(TY_I32, r);
-            b.finish();
-        }
-        if is_shared {
-            m.entry_func = u32::MAX;
-            m.add_export("ci_ffi_fn", f);
-        } else {
-            m.entry_func = f.0;
-        }
-        m
-    };
-
     for (musl_cfg, cdylib_cfg, tag) in [
         (ElfConfig::AARCH64_LINUX_MUSL, ElfConfig::AARCH64_LINUX_CDYLIB, "a64"),
         (ElfConfig::X86_64_LINUX_MUSL, ElfConfig::X86_64_LINUX_CDYLIB, "x86"),
     ] {
-        // 1. Dynamic `LinuxMusl`: ONLY `libc.so`, ZERO `libgcc_s.so.1`, ZERO `UND __dso_handle`, ZERO `UND _Unwind_*`.
-        let mut m_musl = build_mod(false);
+        let mut m_musl = build_dso_unwind_module(&ctx, false, "ci_ffi_fn");
         let (musl_bytes, _) = compile_bytes(&mut m_musl, musl_cfg).expect("musl elf");
-        let p_musl = std::env::temp_dir().join(format!("concorde_musl_uw_{tag}_{}.elf", std::process::id()));
-        std::fs::write(&p_musl, &musl_bytes).unwrap();
-        let ro_m = run_tool("llvm-readobj", &["--all"], &p_musl);
-        let dis_m = run_tool("llvm-objdump", &["-d"], &p_musl);
-        let _ = std::fs::remove_file(&p_musl);
-        assert!(ro_m.contains("Shared library: [libc.so]"), "musl must need libc.so:\n{ro_m}");
-        assert!(!ro_m.contains("libgcc_s.so.1"), "musl must NEVER load glibc libgcc_s.so.1:\n{ro_m}");
-        assert!(!ro_m.contains("libc.so.6"), "musl must NEVER load glibc libc.so.6:\n{ro_m}");
-        assert!(!ro_m.contains("__dso_handle"), "musl must not have UND __dso_handle:\n{ro_m}");
-        assert!(!ro_m.contains("_Unwind_"), "musl must not have UND _Unwind_*:\n{ro_m}");
-        assert!(!dis_m.contains("<unknown>") && !dis_m.contains("(bad)"), "bad insn in musl:\n{dis_m}");
+        let (ro_m, dis_m) = inspect_elf(&musl_bytes, &format!("musl_uw_{tag}"), &["-d"]);
+        assert_has_all(&ro_m, &["Shared library: [libc.so]"], "musl");
+        assert_has_none(&ro_m, &["libgcc_s.so.1", "libc.so.6", "__dso_handle", "_Unwind_"], "musl");
+        assert_has_none(&dis_m, &["<unknown>", "(bad)"], "musl dis");
         if tag == "a64" {
-            assert!(dis_m.contains("mov\tw0, #0x5") && dis_m.contains("brk\t#0x1"), "missing a64 unwind stubs:\n{dis_m}");
+            assert_has_all(&dis_m, &["mov\tw0, #0x5", "brk\t#0x1"], "a64 unwind stubs");
         } else {
-            assert!(dis_m.contains("movl\t$0x5, %eax") && dis_m.contains("ud2"), "missing x86 unwind stubs:\n{dis_m}");
+            assert_has_all(&dis_m, &["movl\t$0x5, %eax", "ud2"], "x86 unwind stubs");
         }
 
-        // 2. GNU `cdylib`: `DT_NEEDED` includes `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`; ZERO `UND __dso_handle`.
-        let mut m_so = build_mod(true);
+        let mut m_so = build_dso_unwind_module(&ctx, true, "ci_ffi_fn");
         let (so_bytes, _) = compile_elf_cdylib_bytes(&mut m_so, cdylib_cfg, None).expect("cdylib elf");
-        let p_so = std::env::temp_dir().join(format!("concorde_cdylib_uw_{tag}_{}.so", std::process::id()));
-        std::fs::write(&p_so, &so_bytes).unwrap();
-        let ro_s = run_tool("llvm-readobj", &["--all"], &p_so);
-        let dis_s = run_tool("llvm-objdump", &["-d"], &p_so);
-        let _ = std::fs::remove_file(&p_so);
-        assert!(ro_s.contains("Shared library: [libc.so.6]"), "cdylib missing libc.so.6:\n{ro_s}");
-        assert!(ro_s.contains("Shared library: [libm.so.6]"), "cdylib missing libm.so.6:\n{ro_s}");
-        assert!(ro_s.contains("Shared library: [libgcc_s.so.1]"), "cdylib missing libgcc_s.so.1:\n{ro_s}");
-        assert!(!ro_s.contains("__dso_handle"), "cdylib must not have UND __dso_handle:\n{ro_s}");
-        assert!(ro_s.contains("_Unwind_Backtrace"), "cdylib resolves _Unwind_Backtrace from libgcc_s.so.1:\n{ro_s}");
-        assert!(!dis_s.contains("<unknown>") && !dis_s.contains("(bad)"), "bad insn in cdylib:\n{dis_s}");
+        let (ro_s, dis_s) = inspect_elf(&so_bytes, &format!("cdylib_uw_{tag}"), &["-d"]);
+        assert_has_all(
+            &ro_s,
+            &["Shared library: [libc.so.6]", "Shared library: [libm.so.6]", "Shared library: [libgcc_s.so.1]", "_Unwind_Backtrace"],
+            "cdylib",
+        );
+        assert_has_none(&ro_s, &["__dso_handle"], "cdylib");
+        assert_has_none(&dis_s, &["<unknown>", "(bad)"], "cdylib dis");
     }
 }

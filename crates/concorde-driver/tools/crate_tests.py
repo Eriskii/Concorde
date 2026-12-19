@@ -83,111 +83,38 @@ SUITES = [
     {"name": "adler2", "mode": "direct", "features": ["std"]},
     {"name": "crc", "mode": "direct", "features": [], "deps": [("crc_catalog", "crc-catalog", [], [])]},
     {"name": "once_cell", "mode": "direct", "features": ["std"]},
-    {
-        "name": "miniz_oxide",
-        "mode": "direct",
-        "features": ["with-alloc"],
-        "deps": [("adler2", "adler2", ["std"], [])],
-    },
-    {
-        "name": "simple-dns",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("bitflags", "bitflags", ["std"], [])],
-    },
-    {
-        "name": "num-integer",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("num_traits", "num-traits", ["std"], [])],
-    },
-    {
-        "name": "tracing-core",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("once_cell", "once_cell", ["std"], [])],
-        # `tracing-core 0.1.36`'s `level_filter_reprs` asserts pre-1.99 rustc niche layout (`5` vs `usize::MAX`),
-        # failing identically on `rustc 1.99.1` itself.
-        "args": ["--skip", "level_filter_reprs"],
-    },
+    {"name": "miniz_oxide", "mode": "direct", "features": ["with-alloc"], "deps": [("adler2", "adler2", ["std"], [])]},
+    {"name": "simple-dns", "mode": "direct", "features": ["std"], "deps": [("bitflags", "bitflags", ["std"], [])]},
+    {"name": "num-integer", "mode": "direct", "features": ["std"], "deps": [("num_traits", "num-traits", ["std"], [])]},
+    # `tracing-core 0.1.36`'s `level_filter_reprs` asserts pre-1.99 rustc niche layout (`5` vs `usize::MAX`),
+    # failing identically on `rustc 1.99.1` itself.
+    {"name": "tracing-core", "mode": "direct", "features": ["std"], "deps": [("once_cell", "once_cell", ["std"], [])], "args": ["--skip", "level_filter_reprs"]},
     {"name": "bitflags", "mode": "direct", "features": ["std"]},
     {"name": "httparse", "mode": "direct", "features": ["std"]},
     {"name": "unicase", "mode": "direct", "features": []},
     {"name": "const_soft_float", "mode": "direct", "features": []},
-    {
-        "name": "convert_case",
-        "mode": "direct",
-        "features": [],
-        "deps": [("unicode_segmentation", "unicode-segmentation", [], [])],
-    },
-    {
-        "name": "walkdir",
-        "mode": "direct",
-        "features": [],
-        "deps": [("same_file", "same-file", [], [])],
-    },
-    {
-        "name": "aho-corasick",
-        "mode": "direct",
-        "features": ["std", "perf-literal"],
-        "deps": [("memchr", "memchr", ["std", "alloc"], [])],
-    },
+    {"name": "convert_case", "mode": "direct", "features": [], "deps": [("unicode_segmentation", "unicode-segmentation", [], [])]},
+    {"name": "walkdir", "mode": "direct", "features": [], "deps": [("same_file", "same-file", [], [])]},
+    {"name": "aho-corasick", "mode": "direct", "features": ["std", "perf-literal"], "deps": [("memchr", "memchr", ["std", "alloc"], [])]},
     {"name": "itoa", "mode": "direct", "test_bins": ["tests/test.rs"]},
-    {
-        "name": "ryu",
-        "mode": "direct",
-        "test_bins": ["tests/common_test.rs", "tests/d2s_intrinsics_test.rs", "tests/d2s_table_test.rs"],
-    },
+    {"name": "ryu", "mode": "direct", "test_bins": ["tests/common_test.rs", "tests/d2s_intrinsics_test.rs", "tests/d2s_table_test.rs"]},
     {"name": "fastrand", "mode": "direct", "features": ["std", "alloc"], "test_bins": ["tests/smoke.rs"]},
     {"name": "slab", "mode": "direct", "features": ["std"], "test_bins": ["tests/slab.rs"]},
-    {
-        "name": "semver",
-        "mode": "direct",
-        "features": ["std"],
-        "test_bins": ["tests/test_version.rs", "tests/test_version_req.rs", "tests/test_identifier.rs"],
-    },
+    {"name": "semver", "mode": "direct", "features": ["std"], "test_bins": ["tests/test_version.rs", "tests/test_version_req.rs", "tests/test_identifier.rs"]},
     {"name": "tinyvec", "mode": "direct", "features": ["alloc"]},
     {"name": "typed-arena", "mode": "direct", "features": ["std"]},
     {"name": "nonmax", "mode": "direct", "features": ["std"]},
-    {
-        "name": "num-iter",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [
-            ("num_traits", "num-traits", ["std"], []),
-            ("num_integer", "num-integer", ["std"], []),
-        ],
-    },
+    {"name": "num-iter", "mode": "direct", "features": ["std"], "deps": [("num_traits", "num-traits", ["std"], []), ("num_integer", "num-integer", ["std"], [])]},
     {"name": "num-traits", "mode": "direct", "features": ["std"]},
     {"name": "typed-path", "mode": "direct", "features": ["std"]},
     {"name": "uuid", "mode": "direct", "features": ["std"]},
     {"name": "log", "mode": "direct", "features": []},
-    {
-        "name": "num-complex",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("num_traits", "num-traits", ["std"], [])],
-    },
+    {"name": "num-complex", "mode": "direct", "features": ["std"], "deps": [("num_traits", "num-traits", ["std"], [])]},
     {"name": "dpi", "mode": "direct", "features": ["std"]},
-    {
-        "name": "unicode-normalization",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("tinyvec", "tinyvec", ["alloc"], [])],
-    },
-    {
-        "name": "euclid",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("num_traits", "num-traits", ["std"], [])],
-    },
+    {"name": "unicode-normalization", "mode": "direct", "features": ["std"], "deps": [("tinyvec", "tinyvec", ["alloc"], [])]},
+    {"name": "euclid", "mode": "direct", "features": ["std"], "deps": [("num_traits", "num-traits", ["std"], [])]},
     {"name": "bit-vec", "mode": "direct", "features": ["std"]},
-    {
-        "name": "bit-set",
-        "mode": "direct",
-        "features": ["std"],
-        "deps": [("bit_vec", "bit-vec", ["std"], [])],
-    },
+    {"name": "bit-set", "mode": "direct", "features": ["std"], "deps": [("bit_vec", "bit-vec", ["std"], [])]},
     {"name": "x11rb-protocol", "mode": "direct", "features": ["std"]},
     {"name": "ipnet", "mode": "direct", "features": ["std", "alloc"]},
     {"name": "dotenvy", "mode": "direct", "features": []},
@@ -199,12 +126,7 @@ SUITES = [
     {"name": "rend", "mode": "direct", "features": []},
     {"name": "netlink-packet-core", "mode": "direct", "features": []},
     {"name": "base64ct", "mode": "direct", "features": ["std", "alloc"]},
-    {
-        "name": "constgebra",
-        "mode": "direct",
-        "features": [],
-        "deps": [("const_soft_float", "const_soft_float", [], [])],
-    },
+    {"name": "constgebra", "mode": "direct", "features": [], "deps": [("const_soft_float", "const_soft_float", [], [])]},
     {"name": "dasp_sample", "mode": "direct", "features": ["std"], "test_bins": ["tests/conv.rs", "tests/types.rs"]},
     {"name": "fixedbitset", "mode": "direct", "features": ["std"], "test_bins": ["tests/tests.rs"]},
     {"name": "mac-addr", "mode": "direct", "features": ["std", "alloc"], "test_bins": ["tests/basic.rs", "tests/basic8.rs"]},
@@ -216,53 +138,20 @@ SUITES = [
     {"name": "anstyle", "mode": "direct", "features": ["std"]},
     {"name": "shlex", "mode": "direct", "features": ["std"]},
     {"name": "bumpalo", "mode": "direct", "features": ["std", "collections"]},
-    {
-        "name": "bytes",
-        "mode": "direct",
-        "features": ["std"],
-        "test_bins": [
-            "src/lib.rs",
-            "tests/test_buf.rs",
-            "tests/test_buf_mut.rs",
-            "tests/test_bytes.rs",
-            "tests/test_bytes_odd_alloc.rs",
-            "tests/test_bytes_vec_alloc.rs",
-            "tests/test_chain.rs",
-            "tests/test_debug.rs",
-            "tests/test_iter.rs",
-            "tests/test_reader.rs",
-            "tests/test_take.rs",
-        ],
-    },
+    {"name": "bytes", "mode": "direct", "features": ["std"], "test_bins": [
+        "src/lib.rs", "tests/test_buf.rs", "tests/test_buf_mut.rs", "tests/test_bytes.rs",
+        "tests/test_bytes_odd_alloc.rs", "tests/test_bytes_vec_alloc.rs", "tests/test_chain.rs",
+        "tests/test_debug.rs", "tests/test_iter.rs", "tests/test_reader.rs", "tests/test_take.rs",
+    ]},
     {"name": "accesskit", "mode": "direct", "features": ["std"], "deps": [("uuid", "uuid", ["std"], [])]},
-    {
-        "name": "zune-jpeg",
-        "mode": "direct",
-        "features": ["std", "neon"],
-        "deps": [("zune_core", "zune-core", ["std"], [])],
-    },
+    {"name": "zune-jpeg", "mode": "direct", "features": ["std", "neon"], "deps": [("zune_core", "zune-core", ["std"], [])]},
     {"name": "matchit", "mode": "direct", "features": []},
-    {
-        "name": "object",
-        "mode": "direct",
-        "features": ["read_core", "std"],
-        "deps": [("memchr", "memchr", ["std", "alloc"], [])],
-    },
+    {"name": "object", "mode": "direct", "features": ["read_core", "std"], "deps": [("memchr", "memchr", ["std", "alloc"], [])]},
     {"name": "glam", "mode": "direct", "features": ["std"]},
     {"name": "smol_str", "mode": "direct", "features": ["std"]},
     {"name": "rustc-demangle", "mode": "direct", "features": ["std"]},
-    {
-        "name": "cmov",
-        "mode": "direct",
-        "features": [],
-        "test_bins": ["src/lib.rs", "tests/core_impls.rs", "tests/regression.rs"],
-    },
-    {
-        "name": "ctutils",
-        "mode": "direct",
-        "features": ["alloc"],
-        "deps": [("cmov", "cmov", [], [])],
-    },
+    {"name": "cmov", "mode": "direct", "features": [], "test_bins": ["src/lib.rs", "tests/core_impls.rs", "tests/regression.rs"]},
+    {"name": "ctutils", "mode": "direct", "features": ["alloc"], "deps": [("cmov", "cmov", [], [])]},
     {"name": "yasna", "mode": "direct", "features": ["std"]},
     {"name": "either", "mode": "direct", "features": ["std"]},
 ]
@@ -373,6 +262,45 @@ def run_cargo_mode(spec, reg, work_dir, use_concorde, verbose=False, online=Fals
     return True, passed, failed, ignored, dt_ms, ver
 
 
+def default_features(data):
+    """Plain default features (without `/` or `:` dep-feature syntax) from a Cargo.toml dict."""
+    out = []
+    for f in data.get("features", {}).get("default", []):
+        if "/" not in f and ":" not in f and f not in out:
+            out.append(f)
+    return out
+
+
+def resolved_deps(data, features, reg):
+    """Returns `[(extern_name, pkg_name, dep_features)]` for active registry dependencies of `data`."""
+    out = []
+    for dkey, dval in data.get("dependencies", {}).items():
+        if isinstance(dval, dict) and dval.get("optional"):
+            if dkey not in features and f"dep:{dkey}" not in features:
+                continue
+        dpkg = dval.get("package", dkey) if isinstance(dval, dict) else dkey
+        if dpkg in ("core", "alloc", "std") or dpkg not in reg:
+            continue
+        dfeats = list(dval.get("features", [])) if isinstance(dval, dict) else []
+        if not (isinstance(dval, dict) and dval.get("default-features") is False):
+            for f in default_features(reg[dpkg][-1][3]):
+                if f not in dfeats:
+                    dfeats.append(f)
+        out.append((dkey.replace("-", "_"), dpkg, dfeats))
+    return out
+
+
+def rustc_cmd(compiler, mode_flags, crate_name, ed, src, out_path, deps_dir, use_concorde, features, cfgs, extern_flags):
+    cmd = [compiler, *mode_flags, "--crate-name", crate_name, "--edition", ed, src, "-o", out_path, "-L", f"dependency={deps_dir}"]
+    if not use_concorde:
+        cmd += ["--cap-lints", "allow"]
+    for f in features:
+        cmd += ["--cfg", f'feature="{f}"']
+    for c in cfgs:
+        cmd += ["--cfg", c]
+    return cmd + extern_flags
+
+
 def build_dep_rlib(compiler, dep_name, pkg_name, features, cfgs, reg, work_dir, use_concorde, built):
     """Builds a dependency crate as an rlib/manifest into `work_dir/deps/` (recursing for transitive deps)."""
     if dep_name in built:
@@ -382,55 +310,17 @@ def build_dep_rlib(compiler, dep_name, pkg_name, features, cfgs, reg, work_dir, 
     _, _, dep_dir, data = reg[pkg_name][-1]
     deps_dir = os.path.join(work_dir, "deps")
     os.makedirs(deps_dir, exist_ok=True)
-    # Handle required non-optional deps of this dep automatically (e.g. hashbrown -> equivalent, foldhash).
     extern_flags = []
-    for dkey, dval in data.get("dependencies", {}).items():
-        if isinstance(dval, dict) and dval.get("optional"):
-            # Include optional dep only if enabled by a requested feature.
-            if dkey not in features and f"dep:{dkey}" not in features:
-                continue
-        dpkg = dval.get("package", dkey) if isinstance(dval, dict) else dkey
-        if dpkg in ("core", "alloc", "std"):
-            continue
-        if dpkg not in reg:
-            continue
-        dfeats = list(dval.get("features", [])) if isinstance(dval, dict) else []
-        if not (isinstance(dval, dict) and dval.get("default-features") is False):
-            _, _, _, ddata = reg[dpkg][-1]
-            for f in ddata.get("features", {}).get("default", []):
-                if "/" not in f and ":" not in f and f not in dfeats:
-                    dfeats.append(f)
-        sub_rlib, err = build_dep_rlib(
-            compiler, dkey.replace("-", "_"), dpkg, dfeats, [], reg, work_dir, use_concorde, built
-        )
+    for ext_name, dpkg, dfeats in resolved_deps(data, features, reg):
+        sub_rlib, err = build_dep_rlib(compiler, ext_name, dpkg, dfeats, [], reg, work_dir, use_concorde, built)
         if err:
             return None, err
-        extern_flags += ["--extern", f"{dkey.replace('-', '_')}={sub_rlib}"]
+        extern_flags += ["--extern", f"{ext_name}={sub_rlib}"]
 
     ed = str(data.get("package", {}).get("edition", "2015"))
     lib_rs = os.path.join(dep_dir, data.get("lib", {}).get("path", "src/lib.rs"))
     out_rlib = os.path.join(deps_dir, f"lib{dep_name}.rlib")
-    cmd = [
-        compiler,
-        "--crate-type",
-        "lib",
-        "--crate-name",
-        dep_name,
-        "--edition",
-        ed,
-        lib_rs,
-        "-o",
-        out_rlib,
-        "-L",
-        f"dependency={deps_dir}",
-    ]
-    if not use_concorde:
-        cmd += ["--cap-lints", "allow"]
-    for f in features:
-        cmd += ["--cfg", f'feature="{f}"']
-    for c in cfgs:
-        cmd += ["--cfg", c]
-    cmd += extern_flags
+    cmd = rustc_cmd(compiler, ["--crate-type", "lib"], dep_name, ed, lib_rs, out_rlib, deps_dir, use_concorde, features, cfgs, extern_flags)
     env = pkg_env(os.environ, dep_dir, data)
     rc, out, err, _ = run_with_retry(cmd, 120, env, dep_dir)
     if rc != 0:
@@ -478,28 +368,10 @@ def run_direct_mode(spec, reg, work_dir, use_concorde, verbose=False):
         is_lib = rel == lib_rel
         bin_crate = crate_name if is_lib else os.path.splitext(os.path.basename(rel))[0].replace("-", "_")
         exe = os.path.join(work_dir, f"{crate_name}_tests_{idx_t}")
-        cmd = [
-            compiler,
-            "--test",
-            "--crate-name",
-            bin_crate,
-            "--edition",
-            ed,
-            root_rs,
-            "-o",
-            exe,
-            "-L",
-            f"dependency={deps_dir}",
-        ]
-        if not use_concorde:
-            cmd += ["--cap-lints", "allow"]
-        for f in features:
-            cmd += ["--cfg", f'feature="{f}"']
-        for c in cfgs:
-            cmd += ["--cfg", c]
-        cmd += extern_flags
-        if not is_lib:
-            cmd += self_extern
+        cmd = rustc_cmd(
+            compiler, ["--test"], bin_crate, ed, root_rs, exe, deps_dir,
+            use_concorde, features, cfgs, extern_flags + ([] if is_lib else self_extern),
+        )
 
         rc, out, err, _ = run_with_retry(cmd, 300, env, src_dir)
         if rc != 0:
@@ -596,25 +468,8 @@ def fetch_missing_crates(selected, reg):
 def adhoc_spec(name, reg):
     """Synthesize a direct-mode suite spec for a cached registry crate not yet in SUITES."""
     _, _, _, data = reg[name][-1]
-    feats = []
-    for f in data.get("features", {}).get("default", []):
-        if "/" not in f and ":" not in f and f not in feats:
-            feats.append(f)
-    deps = []
-    for dkey, dval in data.get("dependencies", {}).items():
-        if isinstance(dval, dict) and dval.get("optional"):
-            if dkey not in feats and f"dep:{dkey}" not in feats:
-                continue
-        dpkg = dval.get("package", dkey) if isinstance(dval, dict) else dkey
-        if dpkg in ("core", "alloc", "std") or dpkg not in reg:
-            continue
-        dfeats = list(dval.get("features", [])) if isinstance(dval, dict) else []
-        if not (isinstance(dval, dict) and dval.get("default-features") is False):
-            _, _, _, ddata = reg[dpkg][-1]
-            for f in ddata.get("features", {}).get("default", []):
-                if "/" not in f and ":" not in f and f not in dfeats:
-                    dfeats.append(f)
-        deps.append((dkey.replace("-", "_"), dpkg, dfeats, []))
+    feats = default_features(data)
+    deps = [(ext, dpkg, dfeats, []) for ext, dpkg, dfeats in resolved_deps(data, feats, reg)]
     return {"name": name, "mode": "direct", "features": feats, "deps": deps}
 
 

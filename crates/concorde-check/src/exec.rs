@@ -78,121 +78,104 @@ pub(crate) fn plan_chunks(
     let node_cap = max_nodes.clamp(1, MAX_NODES);
     let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
     let solo_nodes = GIANT_BODY_NODES.min(node_cap);
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(bodies.len() / 48 + 16);
-    let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
-    let mut gpu_meta: Vec<(u32, u32)> = if collect_gpu { Vec::with_capacity(bodies.len() / 2) } else { Vec::new() };
-    let mut gpu_meta_ranges: Vec<std::ops::Range<usize>> =
-        if collect_gpu { Vec::with_capacity(bodies.len() / 48 + 16) } else { Vec::new() };
-    let mut any_gpu_cand = false;
-
-    let (mut start, mut count, mut nodes, mut ck) = (0usize, 0usize, 0usize, None);
-    let (mut all_small, mut meta_lo) = (true, 0usize);
-
-    let flush = |start: usize,
-                 count: &mut usize,
-                 nodes: &mut usize,
-                 all_small: &mut bool,
-                 meta_lo: &mut usize,
-                 ranges: &mut Vec<std::ops::Range<usize>>,
-                 gpu_meta: &mut Vec<(u32, u32)>,
-                 gpu_meta_ranges: &mut Vec<std::ops::Range<usize>>,
-                 any_gpu_cand: &mut bool| {
-        if *count == 0 {
-            return;
-        }
-        ranges.push(start..start + *count);
-        if collect_gpu {
-            let need = (*count / 2).max(1);
-            if *all_small && gpu_meta.len() - *meta_lo >= need {
-                gpu_meta_ranges.push(*meta_lo..gpu_meta.len());
-                *any_gpu_cand = true;
-            } else {
-                gpu_meta.truncate(*meta_lo);
-                gpu_meta_ranges.push(0..0);
+    struct Acc {
+        collect_gpu: bool,
+        ranges: Vec<std::ops::Range<usize>>,
+        gpu_meta: Vec<(u32, u32)>,
+        gpu_meta_ranges: Vec<std::ops::Range<usize>>,
+        any_gpu_cand: bool,
+        start: usize,
+        count: usize,
+        nodes: usize,
+        all_small: bool,
+        meta_lo: usize,
+    }
+    impl Acc {
+        fn flush(&mut self) {
+            if self.count == 0 {
+                return;
             }
+            self.ranges.push(self.start..self.start + self.count);
+            if self.collect_gpu {
+                let need = (self.count / 2).max(1);
+                if self.all_small && self.gpu_meta.len() - self.meta_lo >= need {
+                    self.gpu_meta_ranges.push(self.meta_lo..self.gpu_meta.len());
+                    self.any_gpu_cand = true;
+                } else {
+                    self.gpu_meta.truncate(self.meta_lo);
+                    self.gpu_meta_ranges.push(0..0);
+                }
+            }
+            (self.count, self.nodes, self.all_small, self.meta_lo) = (0, 0, true, self.gpu_meta.len());
         }
-        *count = 0;
-        *nodes = 0;
-        *all_small = true;
-        *meta_lo = gpu_meta.len();
+    }
+    let mut acc = Acc {
+        collect_gpu,
+        ranges: Vec::with_capacity(bodies.len() / 48 + 16),
+        gpu_meta: if collect_gpu { Vec::with_capacity(bodies.len() / 2) } else { Vec::new() },
+        gpu_meta_ranges: if collect_gpu { Vec::with_capacity(bodies.len() / 48 + 16) } else { Vec::new() },
+        any_gpu_cand: false,
+        start: 0,
+        count: 0,
+        nodes: 0,
+        all_small: true,
+        meta_lo: 0,
     };
+    let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
+    let mut ck = None;
 
     for (i, b) in bodies.iter().enumerate() {
         let bl = b.len();
         let bk = krate.get(b.def as usize).copied();
         if bl >= solo_nodes {
-            flush(
-                start,
-                &mut count,
-                &mut nodes,
-                &mut all_small,
-                &mut meta_lo,
-                &mut ranges,
-                &mut gpu_meta,
-                &mut gpu_meta_ranges,
-                &mut any_gpu_cand,
-            );
-            let c = ranges.len();
-            ranges.push(i..i + 1);
+            acc.flush();
+            let c = acc.ranges.len();
+            acc.ranges.push(i..i + 1);
             if bl >= GIANT_BODY_NODES {
                 heavy_scored.push((bl >= 4096, bk.unwrap_or(u32::MAX), bl, c));
             }
             if collect_gpu {
-                gpu_meta_ranges.push(0..0);
+                acc.gpu_meta_ranges.push(0..0);
             }
-            start = i + 1;
+            acc.start = i + 1;
             ck = None;
-            meta_lo = gpu_meta.len();
+            acc.meta_lo = acc.gpu_meta.len();
             continue;
         }
-        if count > 0 && (nodes + bl > node_cap || count >= body_cap || bk != ck) {
-            flush(
-                start,
-                &mut count,
-                &mut nodes,
-                &mut all_small,
-                &mut meta_lo,
-                &mut ranges,
-                &mut gpu_meta,
-                &mut gpu_meta_ranges,
-                &mut any_gpu_cand,
-            );
+        if acc.count > 0 && (acc.nodes + bl > node_cap || acc.count >= body_cap || bk != ck) {
+            acc.flush();
         }
-        if count == 0 {
-            start = i;
-            meta_lo = gpu_meta.len();
-            all_small = true;
+        if acc.count == 0 {
+            acc.start = i;
+            acc.meta_lo = acc.gpu_meta.len();
+            acc.all_small = true;
         }
         ck = bk;
-        count += 1;
-        nodes += bl;
-        if collect_gpu && all_small {
+        acc.count += 1;
+        acc.nodes += bl;
+        if collect_gpu && acc.all_small {
             if bl > GPU_MAX_BODY {
-                all_small = false;
-                gpu_meta.truncate(meta_lo);
+                acc.all_small = false;
+                acc.gpu_meta.truncate(acc.meta_lo);
             } else if bl > 0 && b.n_unexpanded == 0 && !b.wk && b.ret_override != concorde_ty::consts::UNSET {
-                gpu_meta.push((b.def, b.ret_override));
+                acc.gpu_meta.push((b.def, b.ret_override));
             }
         }
     }
-    flush(
-        start,
-        &mut count,
-        &mut nodes,
-        &mut all_small,
-        &mut meta_lo,
-        &mut ranges,
-        &mut gpu_meta,
-        &mut gpu_meta_ranges,
-        &mut any_gpu_cand,
-    );
+    acc.flush();
     heavy_scored.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| if a.0 { b.2.cmp(&a.2) } else { a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) })
             .then_with(|| a.3.cmp(&b.3))
     });
     let heavy = heavy_scored.into_iter().map(|x| x.3).collect();
-    ChunkPlan { ranges, heavy, gpu_meta, gpu_meta_ranges, any_gpu_cand }
+    ChunkPlan {
+        ranges: acc.ranges,
+        heavy,
+        gpu_meta: acc.gpu_meta,
+        gpu_meta_ranges: acc.gpu_meta_ranges,
+        any_gpu_cand: acc.any_gpu_cand,
+    }
 }
 
 #[cfg(test)]
@@ -206,32 +189,37 @@ pub(crate) fn chunks_by_krate_budgeted(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attempt<'w>(
+fn attempt_chunk<'w, R>(
     f: &'w Facts,
     w: &'w World,
     tcx: &Tcx,
+    table: Option<concorde_ty::solve_cpu::EnvTable<'w>>,
     lang: &'w Lang,
     bodies: &'w [Body],
     solver: &mut Option<Solver<'w>>,
     scratch: &mut Option<ChkScratch>,
     idx: &[usize],
-) -> Option<(Vec<BodyResult>, WaveStats)> {
+    extract: impl FnOnce(&mut Chk<'w>) -> R,
+) -> Option<(R, WaveStats)> {
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
-    let s = solver.take().unwrap_or_else(|| Solver::new(w, tcx.clone()));
+    let s = solver.take().unwrap_or_else(|| match table {
+        Some(t) => Solver::with_envs(w, tcx.clone(), t),
+        None => Solver::new(w, tcx.clone()),
+    });
     let sc = scratch.take().unwrap_or_default();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut chk = Chk::new_with_scratch(f, w, s, lang, refs, sc);
         chk.run();
-        let res = chk.results();
+        let out = extract(&mut chk);
         let st = chk.stats.clone();
         let (s, sc) = chk.into_parts();
-        (res, st, s, sc)
+        (out, st, s, sc)
     }));
     match r {
-        Ok((res, st, s, sc)) => {
+        Ok((out, st, s, sc)) => {
             *solver = Some(s);
             *scratch = Some(sc);
-            Some((res, st))
+            Some((out, st))
         }
         Err(_) => None,
     }
@@ -266,14 +254,14 @@ pub fn run(
             let mut done: Vec<(usize, BodyResult)> = vec![];
             let mut st = WaveStats::default();
             // A chunk that panics inside the solver is retried body by body; a body that still panics is reported.
-            match attempt(f, w, tcx, &lang, bodies, &mut solver, &mut scratch, &cs[c]) {
+            match attempt_chunk(f, w, tcx, None, &lang, bodies, &mut solver, &mut scratch, &cs[c], |c| c.results()) {
                 Some((res, s)) => {
                     done.extend(cs[c].iter().copied().zip(res));
                     st = s;
                 }
                 None => {
                     for &i in &cs[c] {
-                        match attempt(f, w, tcx, &lang, bodies, &mut solver, &mut scratch, &[i]) {
+                        match attempt_chunk(f, w, tcx, None, &lang, bodies, &mut solver, &mut scratch, &[i], |c| c.results()) {
                             Some((mut res, s)) => {
                                 done.push((i, res.remove(0)));
                                 st.merge(&s);
@@ -448,12 +436,14 @@ pub(crate) fn check_chunk_cpu<'w>(
     idx: &[usize],
     panics: &AtomicUsize,
 ) -> ChunkOut {
-    if let Some((p, s)) = attempt_typed(f, w, tcx, table, lang, bodies, solver, scratch, idx) {
+    let base = Base::of(tcx);
+    if let Some((p, s)) = attempt_chunk(f, w, tcx, table, lang, bodies, solver, scratch, idx, |c| part_of(c, idx, base))
+    {
         return (vec![p], s);
     }
     let (mut parts, mut st) = (vec![], WaveStats::default());
     for &i in idx {
-        match attempt_typed(f, w, tcx, table, lang, bodies, solver, scratch, &[i]) {
+        match attempt_chunk(f, w, tcx, table, lang, bodies, solver, scratch, &[i], |c| part_of(c, &[i], base)) {
             Some((p, s)) => {
                 parts.push(p);
                 st.merge(&s);
@@ -465,43 +455,6 @@ pub(crate) fn check_chunk_cpu<'w>(
         }
     }
     (parts, st)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn attempt_typed<'w>(
-    f: &'w Facts,
-    w: &'w World,
-    tcx: &Tcx,
-    table: Option<concorde_ty::solve_cpu::EnvTable<'w>>,
-    lang: &'w Lang,
-    bodies: &'w [Body],
-    solver: &mut Option<Solver<'w>>,
-    scratch: &mut Option<ChkScratch>,
-    idx: &[usize],
-) -> Option<(Part, WaveStats)> {
-    let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
-    let s = solver.take().unwrap_or_else(|| match table {
-        Some(t) => Solver::with_envs(w, tcx.clone(), t),
-        None => Solver::new(w, tcx.clone()),
-    });
-    let sc = scratch.take().unwrap_or_default();
-    let base = Base::of(tcx);
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = Chk::new_with_scratch(f, w, s, lang, refs, sc);
-        chk.run();
-        let part = part_of(&mut chk, idx, base);
-        let st = chk.stats.clone();
-        let (s, sc) = chk.into_parts();
-        (part, st, s, sc)
-    }));
-    match r {
-        Ok((part, st, s, sc)) => {
-            *solver = Some(s);
-            *scratch = Some(sc);
-            Some((part, st))
-        }
-        Err(_) => None,
-    }
 }
 
 pub use crate::typed_run::{

@@ -10,18 +10,8 @@ pub fn can_begin_pat(r: &Rec, i: usize) -> bool {
                 || !reserved(a)
                 || matches!(
                     a,
-                    KW_BOX
-                        | KW_REF
-                        | KW_MUT
-                        | KW_TRUE
-                        | KW_FALSE
-                        | KW_SELF_LOWER
-                        | KW_SELF_UPPER
-                        | KW_CRATE
-                        | KW_SUPER
-                        | KW_CONST
+                    KW_BOX | KW_REF | KW_MUT | KW_TRUE | KW_FALSE | KW_SELF_LOWER | KW_SELF_UPPER | KW_CRATE | KW_SUPER | KW_CONST | UNDERSCORE
                 )
-                || a == UNDERSCORE
         }
         kind::OPEN_PAREN | kind::OPEN_BRACKET => true,
         kind::PUNCT => {

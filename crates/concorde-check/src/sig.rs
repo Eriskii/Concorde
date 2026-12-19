@@ -283,44 +283,94 @@ impl Chk<'_> {
         Some((SigIns::Heap(ins), out))
     }
 
+    /// Substitutes `args` into predicate argument list `list_id` and normalizes any projections inside.
+    fn subst_pred_args(&mut self, bi: usize, list_id: u32, args: &[u32]) -> SigIns {
+        let has_args = !args.is_empty();
+        let n = self.s.tcx.list(list_id).len();
+        let mut any_proj = false;
+        let mut out = if n <= 8 {
+            let mut buf = [0u32; 8];
+            for (j, slot) in buf[..n].iter_mut().enumerate() {
+                let e = self.s.tcx.list(list_id)[j];
+                let s = if has_args && self.s.tcx.arg_flags(e) & tf::HAS_PARAM != 0 {
+                    self.s.tcx.subst(e, args)
+                } else {
+                    e
+                };
+                any_proj |= self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0;
+                *slot = s;
+            }
+            SigIns::Inline(buf, n as u8)
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for j in 0..n {
+                let e = self.s.tcx.list(list_id)[j];
+                let s = if has_args && self.s.tcx.arg_flags(e) & tf::HAS_PARAM != 0 {
+                    self.s.tcx.subst(e, args)
+                } else {
+                    e
+                };
+                any_proj |= self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0;
+                v.push(s);
+            }
+            SigIns::Heap(v)
+        };
+        if any_proj {
+            let slice = match &mut out {
+                SigIns::Inline(buf, len) => &mut buf[..*len as usize],
+                SigIns::Heap(v) => v.as_mut_slice(),
+            };
+            for e in slice {
+                *e = self.norm_aliases(bi, *e);
+            }
+        }
+        out
+    }
+
+    fn push_trait_oblig_checked(&mut self, bi: usize, tr: u32, es: &[u32]) {
+        if self.is_trivial_copy_clone(tr, es) {
+            return;
+        }
+        let concrete = es.iter().all(|&a| {
+            a != concorde_ty::consts::UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER == 0
+        });
+        let is_closure0 = es
+            .first()
+            .is_some_and(|&a| a != 0 && a & concorde_ty::consts::CONST_TAG == 0 && self.kind(a) == tk::CLOSURE);
+        if (self.skip_concrete_obligs && concrete && !is_closure0)
+            || (concrete && self.oblig_ok_key(bi, tr, es, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k)))
+        {
+            return;
+        }
+        let l = self.s.tcx.intern_list(es);
+        if concrete && es.len() > 2 && self.oblig_ok_key(bi, tr, es, l).is_some_and(|k| self.oblig_ok.contains_key(&k)) {
+            return;
+        }
+        self.push(pk::OBLIG, bi, NONE, tr, l, 0);
+    }
+
+    fn push_pred_proj(&mut self, bi: usize, pr_a: u32, pr_b: u32, args: &[u32]) {
+        let subst_if = |tcx: &mut Tcx, x: u32| {
+            if !args.is_empty() && tcx.arg_flags(x) & tf::HAS_PARAM != 0 { tcx.subst(x, args) } else { x }
+        };
+        let alias = subst_if(&mut self.s.tcx, pr_a);
+        let term = subst_if(&mut self.s.tcx, pr_b);
+        let term = self.norm_aliases(bi, term);
+        self.push_proj(bi, alias, term);
+    }
+
     /// Queues the obligations of `def` (and its parents) with `args`.
     pub fn register_preds(&mut self, bi: usize, def: u32, args: &[u32]) {
         // (The world outlives the checker: its predicate rows are read in place while the checker changes.)
         let w = self.w;
-        let mut es_heap: Vec<u32> = Vec::new();
         let mut d = def;
         let mut hops = 0;
-        let has_args = !args.is_empty();
         while d != NONE && hops < 4 {
             if w.kind(d) == dk::TRAIT && d != def {
                 // The `Self: Trait<..>` of a trait method.
                 let ng = w.gen_total[d as usize] as usize;
                 if ng <= args.len() && ng > 0 {
-                    let sub = &args[..ng];
-                    if !self.is_trivial_copy_clone(d, sub) {
-                        let concrete = sub.iter().all(|&a| {
-                            a != concorde_ty::consts::UNSET
-                                && a != NONE
-                                && self.s.tcx.arg_flags(a) & tf::HAS_INFER == 0
-                        });
-                        let skip_od = self.skip_concrete_obligs
-                            && concrete
-                            && !(sub[0] != 0
-                                && sub[0] & concorde_ty::consts::CONST_TAG == 0
-                                && self.kind(sub[0]) == tk::CLOSURE);
-                        let skip = skip_od
-                            || (concrete
-                                && self.oblig_ok_key(bi, d, sub, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k)));
-                        if !skip {
-                            let l = self.s.tcx.intern_list(sub);
-                            if !(concrete
-                                && sub.len() > 2
-                                && self.oblig_ok_key(bi, d, sub, l).is_some_and(|k| self.oblig_ok.contains_key(&k)))
-                            {
-                                self.push(pk::OBLIG, bi, NONE, d, l, 0);
-                            }
-                        }
-                    }
+                    self.push_trait_oblig_checked(bi, d, &args[..ng]);
                 }
             }
             for pr in w.preds_of(d) {
@@ -330,99 +380,13 @@ impl Chk<'_> {
                 match pr.kind {
                     ppk::TRAIT if pr.a != 0 => {
                         let lkind = w.lk(pr.b);
-                        if lkind == concorde_ty::solve_cpu::consts::lk::SIZED
-                            || lkind == concorde_ty::solve_cpu::consts::lk::META_SIZED
-                        {
+                        if matches!(lkind, concorde_ty::solve_cpu::consts::lk::SIZED | concorde_ty::solve_cpu::consts::lk::META_SIZED) {
                             continue;
                         }
-                        // Every argument substituted, then every one's projections normalized, in order.
-                        let n = self.s.tcx.list(pr.a).len();
-                        let mut es_stack = [0u32; 8];
-                        let mut any_proj = false;
-                        if n <= 8 {
-                            for j in 0..n {
-                                let e = self.s.tcx.list(pr.a)[j];
-                                let s = if has_args && self.s.tcx.arg_flags(e) & tf::HAS_PARAM != 0 {
-                                    self.s.tcx.subst(e, args)
-                                } else {
-                                    e
-                                };
-                                if self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0 {
-                                    any_proj = true;
-                                }
-                                es_stack[j] = s;
-                            }
-                            if any_proj {
-                                for e in &mut es_stack[..n] {
-                                    *e = self.norm_aliases(bi, *e);
-                                }
-                            }
-                        } else {
-                            es_heap.clear();
-                            for j in 0..n {
-                                let e = self.s.tcx.list(pr.a)[j];
-                                let s = if has_args && self.s.tcx.arg_flags(e) & tf::HAS_PARAM != 0 {
-                                    self.s.tcx.subst(e, args)
-                                } else {
-                                    e
-                                };
-                                if self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0 {
-                                    any_proj = true;
-                                }
-                                es_heap.push(s);
-                            }
-                            if any_proj {
-                                for e in es_heap.iter_mut() {
-                                    *e = self.norm_aliases(bi, *e);
-                                }
-                            }
-                        }
-                        let es: &[u32] = if n <= 8 { &es_stack[..n] } else { &es_heap };
-                        if self.is_trivial_copy_clone(pr.b, es) {
-                            continue;
-                        }
-                        let concrete = es.iter().all(|&a| {
-                            a != concorde_ty::consts::UNSET
-                                && a != NONE
-                                && self.s.tcx.arg_flags(a) & tf::HAS_INFER == 0
-                        });
-                        if self.skip_concrete_obligs
-                            && concrete
-                            && (es.is_empty()
-                                || !(es[0] != 0
-                                    && es[0] & concorde_ty::consts::CONST_TAG == 0
-                                    && self.kind(es[0]) == tk::CLOSURE))
-                        {
-                            continue;
-                        }
-                        if concrete
-                            && self.oblig_ok_key(bi, pr.b, es, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k))
-                        {
-                            continue;
-                        }
-                        let l = self.s.tcx.intern_list(es);
-                        if concrete
-                            && es.len() > 2
-                            && self.oblig_ok_key(bi, pr.b, es, l).is_some_and(|k| self.oblig_ok.contains_key(&k))
-                        {
-                            continue;
-                        }
-                        self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
+                        let es = self.subst_pred_args(bi, pr.a, args);
+                        self.push_trait_oblig_checked(bi, pr.b, &es);
                     }
-                    ppk::PROJ => {
-                        let alias = if has_args && self.s.tcx.arg_flags(pr.a) & tf::HAS_PARAM != 0 {
-                            self.s.tcx.subst(pr.a, args)
-                        } else {
-                            pr.a
-                        };
-                        let term = if has_args && self.s.tcx.arg_flags(pr.b) & tf::HAS_PARAM != 0 {
-                            self.s.tcx.subst(pr.b, args)
-                        } else {
-                            pr.b
-                        };
-                        let term = self.norm_aliases(bi, term);
-                        self.push_proj(bi, alias, term);
-                    }
+                    ppk::PROJ => self.push_pred_proj(bi, pr.a, pr.b, args),
                     _ => {}
                 }
             }
@@ -443,72 +407,18 @@ impl Chk<'_> {
         let [afn, afn_mut, afn_once] = self.lang.async_fns;
         let fn_traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, afn, afn_mut, afn_once];
         let fn_projs = [self.lang.fn_once_output, self.lang.call_once_future, self.lang.call_ref_future];
-        let has_args = !args.is_empty();
-        let mut es_heap: Vec<u32> = Vec::new();
         for pr in preds {
             if pr.tags & ppk::TAG_PRED == 0 || pr.neg {
                 continue;
             }
             match pr.kind {
                 ppk::TRAIT if pr.a != 0 && pr.b != NONE && fn_traits.contains(&pr.b) => {
-                    let n = self.s.tcx.list(pr.a).len();
-                    let mut es_stack = [0u32; 8];
-                    let mut any_proj = false;
-                    if n <= 8 {
-                        for j in 0..n {
-                            let e = self.s.tcx.list(pr.a)[j];
-                            let s = if has_args && self.s.tcx.arg_flags(e) & tf::HAS_PARAM != 0 {
-                                self.s.tcx.subst(e, args)
-                            } else {
-                                e
-                            };
-                            if self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0 {
-                                any_proj = true;
-                            }
-                            es_stack[j] = s;
-                        }
-                        if any_proj {
-                            for e in &mut es_stack[..n] {
-                                *e = self.norm_aliases(bi, *e);
-                            }
-                        }
-                    } else {
-                        es_heap.clear();
-                        for j in 0..n {
-                            let e = self.s.tcx.list(pr.a)[j];
-                            let s = if has_args && self.s.tcx.arg_flags(e) & tf::HAS_PARAM != 0 {
-                                self.s.tcx.subst(e, args)
-                            } else {
-                                e
-                            };
-                            if self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0 {
-                                any_proj = true;
-                            }
-                            es_heap.push(s);
-                        }
-                        if any_proj {
-                            for e in es_heap.iter_mut() {
-                                *e = self.norm_aliases(bi, *e);
-                            }
-                        }
-                    }
-                    let es: &[u32] = if n <= 8 { &es_stack[..n] } else { &es_heap };
-                    let l = self.s.tcx.intern_list(es);
+                    let es = self.subst_pred_args(bi, pr.a, args);
+                    let l = self.s.tcx.intern_list(&es);
                     self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
                 }
                 ppk::PROJ if pr.a != 0 && self.s.tcx.ent(pr.a)[1] != NONE && fn_projs.contains(&self.s.tcx.ent(pr.a)[1]) => {
-                    let alias = if has_args && self.s.tcx.arg_flags(pr.a) & tf::HAS_PARAM != 0 {
-                        self.s.tcx.subst(pr.a, args)
-                    } else {
-                        pr.a
-                    };
-                    let term = if has_args && self.s.tcx.arg_flags(pr.b) & tf::HAS_PARAM != 0 {
-                        self.s.tcx.subst(pr.b, args)
-                    } else {
-                        pr.b
-                    };
-                    let term = self.norm_aliases(bi, term);
-                    self.push_proj(bi, alias, term);
+                    self.push_pred_proj(bi, pr.a, pr.b, args);
                 }
                 _ => {}
             }

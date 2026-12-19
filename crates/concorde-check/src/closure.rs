@@ -138,15 +138,7 @@ impl Chk<'_> {
         let g = self.g(bi, n);
         let owner = self.bi[bi].def;
         // Numbering is per enclosing closure (or the fn itself), like rustc's def paths.
-        let mut enclosing = NONE;
-        let mut anc = b.parent[n as usize];
-        while anc != NONE {
-            if crate::coroutine::is_closure_like(b, anc) {
-                enclosing = self.g(bi, anc);
-                break;
-            }
-            anc = b.parent[anc as usize];
-        }
+        let enclosing = crate::coroutine::closure_like_of(b, n).map_or(NONE, |anc| self.g(bi, anc));
         let slot = if enclosing == NONE { u32::MAX - bi as u32 } else { enclosing };
         let idx = {
             let e = self.closure_count.entry(slot).or_insert(0);

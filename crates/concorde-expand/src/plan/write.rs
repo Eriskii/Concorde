@@ -95,18 +95,15 @@ impl Cols {
     /// `base..base + n` (`Cols`) derived from the same `as_mut_ptr()` borrow of each column.
     pub fn spare_with_src(t: &mut Toks, n: usize) -> (SrcCols, Cols) {
         let base = t.len();
-        t.kind.reserve(n);
-        t.flags.reserve(n);
-        t.lo.reserve(n);
-        t.hi.reserve(n);
-        t.aux.reserve(n);
-        t.ctx.reserve(n);
-        let kp = t.kind.as_mut_ptr();
-        let fp = t.flags.as_mut_ptr();
-        let lp = t.lo.as_mut_ptr();
-        let hp = t.hi.as_mut_ptr();
-        let ap = t.aux.as_mut_ptr();
-        let cp = t.ctx.as_mut_ptr();
+        t.reserve(n);
+        let (kp, fp, lp, hp, ap, cp) = (
+            t.kind.as_mut_ptr(),
+            t.flags.as_mut_ptr(),
+            t.lo.as_mut_ptr(),
+            t.hi.as_mut_ptr(),
+            t.aux.as_mut_ptr(),
+            t.ctx.as_mut_ptr(),
+        );
         let src = SrcCols { kind: kp, flags: fp, lo: lp, hi: hp, aux: ap, ctx: cp, len: base };
         // SAFETY: `n` elements of every column were reserved past `base`.
         let cols = unsafe {
@@ -125,7 +122,7 @@ impl Cols {
 
 /// Copies `c` tokens from `src[s..s + c]` into `dst[d..d + c]`, filling `ctx` with `fill_ctx` if `Some` or copying
 /// `src.ctx` otherwise, using only raw pointers (zero `&[T]`/`&mut [T]` aliasing over a shared `Vec` allocation).
-#[inline]
+#[inline(always)]
 unsafe fn copy_run(src: SrcCols, s: usize, dst: &Cols, d: usize, c: usize, fill_ctx: Option<u32>) {
     if c == 0 {
         return;
@@ -133,32 +130,14 @@ unsafe fn copy_run(src: SrcCols, s: usize, dst: &Cols, d: usize, c: usize, fill_
     assert!(s + c <= src.len && d + c <= dst.kind.len());
     // SAFETY: bounds checked above; caller guarantees disjoint ranges and exclusive ownership of `dst[d..d + c]`.
     unsafe {
-        if c == 1 {
-            *dst.kind.as_ptr().add(d) = *src.kind.add(s);
-            *dst.flags.as_ptr().add(d) = *src.flags.add(s);
-            *dst.lo.as_ptr().add(d) = *src.lo.add(s);
-            *dst.hi.as_ptr().add(d) = *src.hi.add(s);
-            *dst.aux.as_ptr().add(d) = *src.aux.add(s);
-            *dst.ctx.as_ptr().add(d) = fill_ctx.unwrap_or_else(|| *src.ctx.add(s));
-        } else if c <= 8 {
-            if let Some(ctx_val) = fill_ctx {
-                for k in 0..c {
-                    *dst.kind.as_ptr().add(d + k) = *src.kind.add(s + k);
-                    *dst.flags.as_ptr().add(d + k) = *src.flags.add(s + k);
-                    *dst.lo.as_ptr().add(d + k) = *src.lo.add(s + k);
-                    *dst.hi.as_ptr().add(d + k) = *src.hi.add(s + k);
-                    *dst.aux.as_ptr().add(d + k) = *src.aux.add(s + k);
-                    *dst.ctx.as_ptr().add(d + k) = ctx_val;
-                }
-            } else {
-                for k in 0..c {
-                    *dst.kind.as_ptr().add(d + k) = *src.kind.add(s + k);
-                    *dst.flags.as_ptr().add(d + k) = *src.flags.add(s + k);
-                    *dst.lo.as_ptr().add(d + k) = *src.lo.add(s + k);
-                    *dst.hi.as_ptr().add(d + k) = *src.hi.add(s + k);
-                    *dst.aux.as_ptr().add(d + k) = *src.aux.add(s + k);
-                    *dst.ctx.as_ptr().add(d + k) = *src.ctx.add(s + k);
-                }
+        if c <= 8 {
+            for k in 0..c {
+                *dst.kind.as_ptr().add(d + k) = *src.kind.add(s + k);
+                *dst.flags.as_ptr().add(d + k) = *src.flags.add(s + k);
+                *dst.lo.as_ptr().add(d + k) = *src.lo.add(s + k);
+                *dst.hi.as_ptr().add(d + k) = *src.hi.add(s + k);
+                *dst.aux.as_ptr().add(d + k) = *src.aux.add(s + k);
+                *dst.ctx.as_ptr().add(d + k) = fill_ctx.unwrap_or_else(|| *src.ctx.add(s + k));
             }
         } else {
             std::ptr::copy_nonoverlapping(src.kind.add(s), dst.kind.as_ptr().add(d), c);
@@ -173,6 +152,18 @@ unsafe fn copy_run(src: SrcCols, s: usize, dst: &Cols, d: usize, c: usize, fill_
             }
         }
     }
+}
+
+#[inline(always)]
+fn synth_flags(w0: u32, is_last_op: bool) -> u8 {
+    let mut fl = (w0 >> 16 & 255) as u8;
+    if !(w0 & PF_CONT != 0 && !is_last_op) {
+        fl &= !F_JOINT;
+    }
+    if w0 & PF_ALONE != 0 {
+        fl |= F_ALONE;
+    }
+    fl
 }
 
 /// Applies the end-of-op `!PF_CONT` (`& !F_JOINT`) and `PF_ALONE` (`| F_ALONE`) flag adjustments in one RMW.
@@ -206,6 +197,48 @@ pub unsafe fn write_plan_raw(ops: &[PlanOp], src: SrcCols, dst: &Cols, at: usize
     unsafe { write_plan_raw_in(ops, src, src, dst, at) }
 }
 
+#[inline(always)]
+unsafe fn write_plan_impl(
+    ops: &[PlanOp],
+    def: SrcCols,
+    args: SrcCols,
+    dst: &Cols,
+    at: usize,
+    remap: impl Fn(u32) -> u32,
+) {
+    let last_idx = ops.len().saturating_sub(1);
+    for (n, o) in ops.iter().enumerate() {
+        let w0 = o[0];
+        let op_ = w0 & 0xFF;
+        let d = at + o[5] as usize;
+        match op_ {
+            P_COPY_DEF | P_COPY_ARG => {
+                let (s, c) = (o[1] as usize, o[2] as usize);
+                let (src, fill_ctx) = if op_ == P_COPY_DEF { (def, Some(remap(o[4]))) } else { (args, None) };
+                // SAFETY: caller guarantees `src[s..s + c]` and `dst[d..d + c]` are in bounds and disjoint.
+                unsafe {
+                    copy_run(src, s, dst, d, c, fill_ctx);
+                    if c > 0 {
+                        finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
+                    }
+                }
+            }
+            _ => {
+                assert!(d < dst.kind.len());
+                let fl = synth_flags(w0, n == last_idx);
+                unsafe {
+                    *dst.kind.as_ptr().add(d) = (w0 >> 8 & 255) as u8;
+                    *dst.flags.as_ptr().add(d) = fl;
+                    *dst.lo.as_ptr().add(d) = o[1];
+                    *dst.hi.as_ptr().add(d) = o[2];
+                    *dst.aux.as_ptr().add(d) = o[3];
+                    *dst.ctx.as_ptr().add(d) = remap(o[4]);
+                }
+            }
+        }
+    }
+}
+
 /// Like `write_plan_raw`, shifting any synthesized context `>= old_base` by `new_base - old_base` on the fly so
 /// rebasing runs in parallel with writing rather than mutating `PlanOut::ops` serially on the commit thread.
 ///
@@ -225,44 +258,8 @@ pub unsafe fn write_plan_raw_rebased(
         return;
     }
     let delta = new_base.wrapping_sub(old_base);
-    let remap = |c: u32| if c >= old_base { c.wrapping_add(delta) } else { c };
-    let last_idx = ops.len().saturating_sub(1);
-    for (n, o) in ops.iter().enumerate() {
-        let w0 = o[0];
-        let op_ = w0 & 0xFF;
-        let d = at + o[5] as usize;
-        match op_ {
-            P_COPY_DEF | P_COPY_ARG => {
-                let (s, c) = (o[1] as usize, o[2] as usize);
-                let fill_ctx = (op_ == P_COPY_DEF).then(|| remap(o[4]));
-                // SAFETY: caller guarantees `src[s..s + c]` and `dst[d..d + c]` are in bounds and disjoint.
-                unsafe {
-                    copy_run(src, s, dst, d, c, fill_ctx);
-                    if c > 0 {
-                        finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
-                    }
-                }
-            }
-            _ => {
-                assert!(d < dst.kind.len());
-                let mut fl = (w0 >> 16 & 255) as u8;
-                if !(w0 & PF_CONT != 0 && n != last_idx) {
-                    fl &= !F_JOINT;
-                }
-                if w0 & PF_ALONE != 0 {
-                    fl |= F_ALONE;
-                }
-                unsafe {
-                    *dst.kind.as_ptr().add(d) = (w0 >> 8 & 255) as u8;
-                    *dst.flags.as_ptr().add(d) = fl;
-                    *dst.lo.as_ptr().add(d) = o[1];
-                    *dst.hi.as_ptr().add(d) = o[2];
-                    *dst.aux.as_ptr().add(d) = o[3];
-                    *dst.ctx.as_ptr().add(d) = remap(o[4]);
-                }
-            }
-        }
-    }
+    // SAFETY: the caller's contract.
+    unsafe { write_plan_impl(ops, src, src, dst, at, |c| if c >= old_base { c.wrapping_add(delta) } else { c }) };
 }
 
 /// `write_plan_raw` for a plan made with `plan_entry_in`: definition tokens from `def`, argument tokens from `args`.
@@ -270,43 +267,8 @@ pub unsafe fn write_plan_raw_rebased(
 /// # Safety
 /// As `write_plan_raw`, for both sources.
 pub unsafe fn write_plan_raw_in(ops: &[PlanOp], def: SrcCols, args: SrcCols, dst: &Cols, at: usize) {
-    let last_idx = ops.len().saturating_sub(1);
-    for (n, o) in ops.iter().enumerate() {
-        let w0 = o[0];
-        let op_ = w0 & 0xFF;
-        let d = at + o[5] as usize;
-        match op_ {
-            P_COPY_DEF | P_COPY_ARG => {
-                let (s, c) = (o[1] as usize, o[2] as usize);
-                let (src, fill_ctx) = if op_ == P_COPY_DEF { (def, Some(o[4])) } else { (args, None) };
-                // SAFETY: caller guarantees `src[s..s + c]` and `dst[d..d + c]` are in bounds and disjoint.
-                unsafe {
-                    copy_run(src, s, dst, d, c, fill_ctx);
-                    if c > 0 {
-                        finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
-                    }
-                }
-            }
-            _ => {
-                assert!(d < dst.kind.len());
-                let mut fl = (w0 >> 16 & 255) as u8;
-                if !(w0 & PF_CONT != 0 && n != last_idx) {
-                    fl &= !F_JOINT;
-                }
-                if w0 & PF_ALONE != 0 {
-                    fl |= F_ALONE;
-                }
-                unsafe {
-                    *dst.kind.as_ptr().add(d) = (w0 >> 8 & 255) as u8;
-                    *dst.flags.as_ptr().add(d) = fl;
-                    *dst.lo.as_ptr().add(d) = o[1];
-                    *dst.hi.as_ptr().add(d) = o[2];
-                    *dst.aux.as_ptr().add(d) = o[3];
-                    *dst.ctx.as_ptr().add(d) = o[4];
-                }
-            }
-        }
-    }
+    // SAFETY: the caller's contract.
+    unsafe { write_plan_impl(ops, def, args, dst, at, |c| c) };
 }
 
 /// Like `write_plan_raw`, but writes only the `kind`, `flags`, and `aux` columns (for GPU fragment parsing of deferred
@@ -355,13 +317,7 @@ pub unsafe fn write_plan_raw_kfa(
             }
             _ => {
                 assert!(d < kind.len());
-                let mut fl = (w0 >> 16 & 255) as u8;
-                if !(w0 & PF_CONT != 0 && n != last_idx) {
-                    fl &= !F_JOINT;
-                }
-                if w0 & PF_ALONE != 0 {
-                    fl |= F_ALONE;
-                }
+                let fl = synth_flags(w0, n == last_idx);
                 unsafe {
                     *kind.as_ptr().add(d) = (w0 >> 8 & 255) as u8;
                     *flags.as_ptr().add(d) = fl;

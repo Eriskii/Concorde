@@ -152,7 +152,7 @@ pub fn define_taits(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             v.push(o);
         }
         let mut next = 0;
-        w.ty_of[t.alias as usize] = replace_in_order(tcx, w.ty_of[t.alias as usize], leaf, &v, &mut next);
+        w.ty_of[t.alias as usize] = replace_in_order(tcx, w.ty_of[t.alias as usize], &v, &mut next);
         ops.push((t.alias, Some(v)));
     }
     for (d, nodes) in users {
@@ -192,6 +192,6 @@ pub fn define_taits(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             }
         }
         let mut next = 0;
-        w.ty_of[d as usize] = replace_in_order(tcx, ty, leaf, &repl, &mut next);
+        w.ty_of[d as usize] = replace_in_order(tcx, ty, &repl, &mut next);
     }
 }

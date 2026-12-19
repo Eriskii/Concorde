@@ -292,19 +292,8 @@ impl Fx<'_, '_, '_> {
             k::PAT_WILD => Ok(()),
             k::PAT_OR => {
                 let alts = self.kids(pat);
-                let first = declare_names(self, alts[0])?;
-                for &a in &alts[1..] {
-                    let mut names = vec![];
-                    self.pat_names(a, &mut names);
-                    for (nm, node) in names {
-                        if let Some(&(_, n0)) = first.iter().find(|x| x.0 == nm) {
-                            let (r0, r) = (self.binding_root(n0), self.binding_root(node));
-                            if r != r0 {
-                                self.or_alias.insert(r, r0);
-                            }
-                        }
-                    }
-                }
+                declare_names(self, alts[0])?;
+                self.or_link(pat);
                 Ok(())
             }
             k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF => declare_names(self, pat).map(|_| ()),

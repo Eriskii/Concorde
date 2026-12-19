@@ -62,16 +62,3 @@ pub fn lex_head_into(
     let end = lex_units(s, s.file_prologue(a), stop, out, &mut w.tab);
     (out.n, end)
 }
-
-/// Rewrites the local symbol ids in `aux` (tokens lexed with another table) through `map`, the ids
-/// [`SymTab::absorb`] gave that table's symbols.
-pub fn rename_ids(aux: &mut [u32], map: &[u32]) {
-    let first = crate::sym::FIRST_DYNAMIC;
-    let n = map.len().saturating_sub(first as usize) as u32;
-    for a in aux {
-        let k = a.wrapping_sub(LOCAL_TAG + first);
-        if k < n {
-            *a = LOCAL_TAG | map[(first + k) as usize];
-        }
-    }
-}

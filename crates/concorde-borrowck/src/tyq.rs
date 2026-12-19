@@ -2,27 +2,14 @@
 //! whether a type can hold a region (a value of it can carry loans), whether it is `Copy`, what a builtin deref
 //! reaches.
 
-use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
 use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
-/// Zero-copy shared or owned snapshot of the interner's two tables (`ents` and `pool`), indexed by type ids of typed
-/// bodies.
-pub enum Snapshot {
-    /// Backed by a frozen `Tcx::clone()` whose `base_ents` and `base_pool` are contiguous `Arc` slices with empty
-    /// `own_*`, so `ents()` and `pool()` return slices in O(1) with zero bytes copied.
-    Shared(concorde_ty::solve_cpu::Tcx),
-    /// Owned copy (for standalone callers and unit tests calling [`Snapshot::copy`]).
-    Owned { ents: Vec<[u32; 4]>, pool: Vec<u32> },
-}
-
-impl Default for Snapshot {
-    fn default() -> Self {
-        Self::Owned { ents: Vec::new(), pool: Vec::new() }
-    }
-}
+/// Zero-copy shared snapshot of the interner's two tables (`ents` and `pool`), indexed by type ids of typed bodies.
+/// Backed by a frozen `Tcx::clone()` whose `base_ents` and `base_pool` are contiguous `Arc` slices with empty `own_*`.
+pub struct Snapshot(concorde_ty::solve_cpu::Tcx);
 
 impl Snapshot {
     /// Zero-copy snapshot of `tcx` via `Tcx::clone()` (shares frozen `Arc` base tables in O(1), copying 0 bytes when
@@ -30,50 +17,18 @@ impl Snapshot {
     pub fn from_tcx(tcx: &concorde_ty::solve_cpu::Tcx) -> Snapshot {
         let cloned = tcx.clone();
         debug_assert!(cloned.view().own_ents.is_empty() && cloned.view().own_pool.is_empty());
-        Snapshot::Shared(cloned)
-    }
-
-    /// Copies `ents` and `pool` on `threads` threads (standalone / test helper).
-    pub fn copy(ents: &[[u32; 4]], pool: &[u32], threads: usize) -> Snapshot {
-        Snapshot::Owned { ents: par_copy(ents, threads), pool: par_copy(pool, threads) }
+        Snapshot(cloned)
     }
 
     #[inline]
     pub fn ents(&self) -> &[[u32; 4]] {
-        match self {
-            Snapshot::Shared(tcx) => tcx.view().base_ents,
-            Snapshot::Owned { ents, .. } => ents,
-        }
+        self.0.view().base_ents
     }
 
     #[inline]
     pub fn pool(&self) -> &[u32] {
-        match self {
-            Snapshot::Shared(tcx) => tcx.view().base_pool,
-            Snapshot::Owned { pool, .. } => pool,
-        }
+        self.0.view().base_pool
     }
-}
-
-fn par_copy<T: Copy + Send + Sync>(src: &[T], threads: usize) -> Vec<T> {
-    let mut v: Vec<T> = Vec::with_capacity(src.len());
-    let parts = threads.clamp(1, 8);
-    let chunk = src.len().div_ceil(parts).max(1 << 16);
-    {
-        let dst = v.spare_capacity_mut();
-        std::thread::scope(|s| {
-            for (d, c) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
-                s.spawn(move || {
-                    for (x, y) in d.iter_mut().zip(c) {
-                        x.write(*y);
-                    }
-                });
-            }
-        });
-    }
-    // SAFETY: every element of `0..src.len()` was written above (the chunks cover the slice exactly).
-    unsafe { v.set_len(src.len()) };
-    v
 }
 
 /// What a type question needs: the interner's tables, the solver world (defs, impls, envs), the ADTs with lifetime
@@ -408,11 +363,6 @@ impl Tys<'_> {
         }
         Copyness::No
     }
-
-    /// The fields of a struct, union or variant `def`, if it is one.
-    pub fn is_adt_kind(&self, def: u32) -> bool {
-        matches!(self.w.kind(def), dk::STRUCT | dk::UNION | dk::ENUM)
-    }
 }
 
 #[cfg(test)]
@@ -437,9 +387,5 @@ mod tests {
         assert_eq!(snap.ents()[t_ref as usize], tcx.ent(t_ref));
         assert_eq!(snap.ents().as_ptr(), tcx.view().base_ents.as_ptr(), "must share Arc base without copying");
         assert_eq!(snap.pool().as_ptr(), tcx.view().base_pool.as_ptr(), "must share Arc pool without copying");
-
-        let copied = Snapshot::copy(snap.ents(), snap.pool(), 2);
-        assert_eq!(copied.ents(), snap.ents());
-        assert_eq!(copied.pool(), snap.pool());
     }
 }

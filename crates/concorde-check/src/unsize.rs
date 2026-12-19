@@ -160,11 +160,8 @@ impl Chk<'_> {
             }
         }
     }
-}
 
-impl Chk<'_> {
-    /// Registers the projection bindings `<from as owner>::item == term` of `dyn` object `to` (including supertrait
-    /// bindings like `dyn ConditionalSendFuture<Output = T>` where `Output` belongs to `Future`).
+    /// Registers the projection bindings `<from as owner>::item == term` of `dyn` object `to`.
     fn push_dyn_binds(&mut self, bi: usize, from: u32, to: u32) {
         if self.kind(to) != tk::DYN {
             return;
@@ -239,25 +236,18 @@ impl Chk<'_> {
             return;
         }
         self.push_dyn_binds(bi, from, to);
-        // The object's own arguments may be what is still open (`Box::new(F)` as `Box<dyn X<?T>>`, with `impl X<isize>
-        // for F`): the obligation decides them too, const arguments included (`&true` as `&dyn Traitor<?N>` with `impl
-        // Traitor<2> for bool` makes `N` 2).
         let open_args = l[parts.args.clone()]
             .iter()
             .any(|&a| if a & CONST_TAG == 0 { self.has_vars(a) } else { self.const_is_var(a) });
+        let mut args = vec![from];
+        args.extend_from_slice(&l[parts.args]);
         if !self.has_vars(from) && !open_args {
-            // Everything known: the source must implement the object's trait (`Box<dyn Display>` from a type that is
-            // not `Display` is rustc's E0277).
-            let mut args = vec![from];
-            args.extend_from_slice(&l[parts.args]);
-            if self.solve_trait(bi, parts.principal, &args, false) == concorde_ty::solve_cpu::Status::No {
+            if self.solve_trait(bi, parts.principal, &args, false) == Status::No {
                 let li = self.s.tcx.intern_list(&args);
                 self.type_err_here(bi, crate::errors::ek::OBLIG, parts.principal, li);
             }
             return;
         }
-        let mut args = vec![from];
-        args.extend_from_slice(&l[parts.args]);
         let li = self.s.tcx.intern_list(&args);
         self.push(pk::OBLIG, bi, NONE, parts.principal, li, 0);
     }

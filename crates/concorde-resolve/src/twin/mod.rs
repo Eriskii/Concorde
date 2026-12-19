@@ -17,7 +17,7 @@ mod heads;
 mod item_path;
 mod locals;
 mod look;
-mod paths;
+pub(crate) mod paths;
 mod scope;
 
 use crate::input::ArenaView;
@@ -89,15 +89,16 @@ pub struct TwinOut {
 /// Runs the twin over `bodies` (arena nodes of body leaves) on `threads` threads, each body with the locals slice
 /// the counting pass bounds.
 pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, true, |tab, d0, crates, b, locals, out, m, o| {
-        let (cnt, nloc) = body_count(arena, b, m, o);
-        bodies::body_paths_with(tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, m)
-    })
+    resolve_bodies_inner(r, arena, bodies, threads, true)
 }
 
 /// Like [`resolve_bodies`], omitting per-body [`Meter`] storage when the caller only needs the records and status.
 pub fn resolve_bodies_no_meters(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, false, |tab, d0, crates, b, locals, out, m, o| {
+    resolve_bodies_inner(r, arena, bodies, threads, false)
+}
+
+fn resolve_bodies_inner(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize, keep_meters: bool) -> TwinOut {
+    run(r, bodies, threads, keep_meters, |tab, d0, crates, b, locals, out, m, o| {
         let (cnt, nloc) = body_count(arena, b, m, o);
         bodies::body_paths_with(tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, m)
     })

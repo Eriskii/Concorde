@@ -46,21 +46,7 @@ fn captures(ex: &Expander, lo: usize, hi: usize) -> Vec<Site> {
 
 /// `(&$crate::asserting::Wrapper(__local_bindN)).try_capture(&mut __captureN);`
 fn try_capture(e: &mut Emit, n: usize) {
-    e.open('(');
-    e.punct('&', false);
-    e.crate_path(&["asserting", "Wrapper"]);
-    e.open('(');
-    e.ident(&format!("__local_bind{n}"));
-    e.close(')');
-    e.close(')');
-    e.punct('.', false);
-    e.ident("try_capture");
-    e.open('(');
-    e.punct('&', false);
-    e.ident("mut");
-    e.ident(&format!("__capture{n}"));
-    e.close(')');
-    e.punct(';', false);
+    emit!(e; (&@crate::asserting::Wrapper(@id(&format!("__local_bind{n}")))).try_capture(&mut @id(&format!("__capture{n}"))););
 }
 
 /// Expands `assert!(cond)` with captures (`cond` = `lo..hi`, the call's only argument). `pre2021`: the message goes
@@ -77,89 +63,48 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, call: &Call, (lo, hi):
     }
     let mut e = Emit::new(ex, p, call, m);
     e.open('{');
-    e.ident("use");
-    e.crate_path(&["asserting"]);
-    e.colons();
-    e.open('{');
-    e.ident("TryCaptureGeneric");
-    e.punct(',', false);
-    e.ident("TryCapturePrintable");
-    e.close('}');
-    e.punct(';', false);
+    emit!(e; use @crate::asserting::{TryCaptureGeneric, TryCapturePrintable};);
     for s in &sites {
-        e.ident("let");
-        e.ident("mut");
-        e.ident(&format!("__capture{}", s.idx));
-        e.punct('=', false);
-        e.crate_path(&["asserting", "Capture", "new"]);
-        e.open('(');
-        e.close(')');
-        e.punct(';', false);
+        emit!(e; let mut @id(&format!("__capture{}", s.idx)) = @crate::asserting::Capture::new(););
     }
     for s in &sites {
-        e.ident("let");
-        e.ident(&format!("__local_bind{}", s.idx));
-        e.punct('=', false);
-        e.punct('&', false);
-        e.copy(s.lo, s.hi);
-        e.punct(';', false);
+        emit!(e; let @id(&format!("__local_bind{}", s.idx)) = &@copy(s.lo, s.hi););
     }
-    e.ident("if");
-    e.punct('!', false);
-    e.open('(');
     let mut order: Vec<&Site> = sites.iter().collect();
     order.sort_by_key(|s| s.lo);
-    let mut at = lo;
-    for s in order {
-        e.copy(at, s.lo);
-        if s.short {
-            e.copy(s.lo, s.hi);
-            e.punct(':', false);
+    emit!(e; if !(@{
+        let mut at = lo;
+        for s in order {
+            e.copy(at, s.lo);
+            if s.short {
+                emit!(e; @copy(s.lo, s.hi):);
+            }
+            let bind = format!("__local_bind{}", s.idx);
+            if s.consumed {
+                emit!(e; (*{ @{ try_capture(&mut e, s.idx); } @id(&bind) }));
+            } else {
+                emit!(e; (*@id(&bind)));
+            }
+            at = s.hi;
         }
-        e.open('(');
-        e.punct('*', false);
-        if s.consumed {
-            e.open('{');
+        e.copy(at, hi);
+    }) { @{
+        for s in sites.iter().filter(|s| !s.consumed) {
             try_capture(&mut e, s.idx);
-            e.ident(&format!("__local_bind{}", s.idx));
-            e.close('}');
-        } else {
-            e.ident(&format!("__local_bind{}", s.idx));
         }
-        e.close(')');
-        at = s.hi;
-    }
-    e.copy(at, hi);
-    e.close(')');
-    e.open('{');
-    for s in sites.iter().filter(|s| !s.consumed) {
-        try_capture(&mut e, s.idx);
-    }
-    if pre2021 {
-        e.ident_in("panic", e.call_ctx);
-        e.punct('!', false);
-        e.open('(');
-    } else {
-        e.crate_path(&["panicking", "panic_fmt"]);
-        e.open('(');
-        e.dollar_crate();
-        e.colons();
-        e.ident("const_format_args");
-        e.punct('!', false);
-        e.open('(');
-    }
-    e.str_lit(&msg);
-    e.punct(',', false);
-    for s in &sites {
-        e.ident(&format!("__capture{}", s.idx));
-        e.punct(',', false);
-    }
-    e.close(')');
-    if !pre2021 {
-        e.close(')');
-    }
-    e.punct(';', false);
-    e.close('}');
+        let emit_args = |e: &mut Emit| {
+            emit!(e; @str(&msg),);
+            for s in &sites {
+                emit!(e; @id(&format!("__capture{}", s.idx)),);
+            }
+        };
+        if pre2021 {
+            e.ident_in("panic", e.call_ctx);
+            emit!(e; !(@{ emit_args(&mut e); }););
+        } else {
+            emit!(e; @crate::panicking::panic_fmt(@crate::const_format_args!(@{ emit_args(&mut e); })););
+        }
+    } });
     e.close('}');
 }
 

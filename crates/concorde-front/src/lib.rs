@@ -11,9 +11,9 @@
 
 pub mod adapt;
 pub mod bodies;
-pub mod cfgattr;
+mod cfgattr;
 mod chain;
-pub mod compat;
+mod compat;
 mod deferred;
 pub mod digest;
 pub mod early;
@@ -23,9 +23,10 @@ pub mod macros;
 pub mod run;
 mod side;
 pub mod splice;
-pub mod upload;
+mod upload;
 pub mod world;
 
+pub use cfgattr::CfgAttrStats;
 pub use concorde_load::TargetSpec;
 pub use run::{Front, HostBack, Options, ShareOpts, Timings, run, run_shared, run_with};
 pub use world::{World, WorldRest};

@@ -51,49 +51,84 @@ impl<'a, 'b> Launch<'a, 'b> {
         self.n.capacity() <= FAST_SCAN_CAP
     }
 
-    /// Binds the pipeline, lets `bind` set the buffers (the count goes to `count_index`), and dispatches 256-thread TGs.
-    pub fn run(
+    fn dispatch(
         &self,
         ctx: &MetalContext,
         batch: &CommandBatch,
         kernel: &str,
         count_index: usize,
+        blocks: bool,
         bind: impl FnOnce(&CommandBatch),
     ) {
         batch.bind_pipeline(ctx.pipeline(kernel));
         bind(batch);
         bind_len(batch, count_index, self.n);
-        match &self.args {
-            None => batch.dispatch_threads(self.n.capacity(), TG),
-            Some(args) => batch.dispatch_threadgroups_indirect(args, 0, TG),
-        }
-    }
-
-    /// Dispatches a 1024-item-per-TG (256-thread) block kernel using the precomputed `tg1024` grid at `args[4..7]`.
-    pub fn run_blocks(
-        &self,
-        ctx: &MetalContext,
-        batch: &CommandBatch,
-        kernel: &str,
-        count_index: usize,
-        bind: impl FnOnce(&CommandBatch),
-    ) {
-        batch.bind_pipeline(ctx.pipeline(kernel));
-        bind(batch);
-        bind_len(batch, count_index, self.n);
-        match &self.args {
-            None => {
+        match (&self.args, blocks) {
+            (None, false) => batch.dispatch_threads(self.n.capacity(), TG),
+            (Some(args), false) => batch.dispatch_threadgroups_indirect(args, 0, TG),
+            (None, true) => {
                 let n = self.n.capacity();
                 if n > 0 {
                     batch.dispatch_threadgroups(n.div_ceil(BLOCK_ITEMS), TG);
                 }
             }
-            Some(args) => batch.dispatch_threadgroups_indirect(args, 4, TG),
+            (Some(args), true) => batch.dispatch_threadgroups_indirect(args, 4, TG),
         }
     }
 
-    /// Completes a 2-level 1024-item scan after a fused L0 block kernel (which wrote `total[0]` directly when `n <= 1024`,
-    /// or `block_sums[tg_id]` when `n > 1024`). Dispatches 0 TGs for L1 and add_offsets when `n <= 1024`.
+    /// Binds the pipeline, lets `bind` set the buffers (the count goes to `count_index`), and dispatches 256-thread TGs.
+    pub fn run(&self, ctx: &MetalContext, batch: &CommandBatch, kernel: &str, count_index: usize, bind: impl FnOnce(&CommandBatch)) {
+        self.dispatch(ctx, batch, kernel, count_index, false, bind);
+    }
+
+    /// Dispatches a 1024-item-per-TG (256-thread) block kernel using the precomputed `tg1024` grid at `args[4..7]`.
+    pub fn run_blocks(&self, ctx: &MetalContext, batch: &CommandBatch, kernel: &str, count_index: usize, bind: impl FnOnce(&CommandBatch)) {
+        self.dispatch(ctx, batch, kernel, count_index, true, bind);
+    }
+
+    /// Completes a 2-level 1024-item scan (`l1_always = true` forces 1 TG at L1 so `total[0]` is written even when `n == 0`).
+    fn scan_tail(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        data: &GpuBuffer<u32>,
+        block_sums: &GpuBuffer<u32>,
+        total: &GpuBuffer<u32>,
+        l1_always: bool,
+    ) {
+        let nb = self.n.capacity().div_ceil(BLOCK_ITEMS);
+        if self.args.is_none() && self.n.capacity() <= BLOCK_ITEMS {
+            return;
+        }
+        batch.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
+        batch.set_buffer(0, block_sums);
+        batch.set_buffer(1, block_sums);
+        batch.set_buffer(2, total);
+        match &self.args {
+            None => {
+                batch.set_bytes(3, &(nb as u32));
+                batch.dispatch_threadgroups(1, TG);
+            }
+            Some(args) => {
+                batch.set_buffer_offset(3, args, 256);
+                if l1_always {
+                    batch.dispatch_threadgroups(1, TG);
+                } else {
+                    batch.dispatch_threadgroups_indirect(args, 8, TG);
+                }
+            }
+        }
+        batch.bind_pipeline(ctx.pipeline("scan_u32_add_offsets"));
+        batch.set_buffer(0, data);
+        batch.set_buffer(1, block_sums);
+        bind_len(batch, 2, self.n);
+        match &self.args {
+            None => batch.dispatch_threadgroups(nb, TG),
+            Some(args) => batch.dispatch_threadgroups_indirect(args, 12, TG),
+        }
+    }
+
+    /// Completes a 2-level 1024-item scan after a fused L0 block kernel (which wrote `total[0]` directly when `n <= 1024`).
     pub fn finish_fused_scan(
         &self,
         ctx: &MetalContext,
@@ -102,39 +137,7 @@ impl<'a, 'b> Launch<'a, 'b> {
         block_sums: &GpuBuffer<u32>,
         total: &GpuBuffer<u32>,
     ) {
-        match &self.args {
-            None => {
-                let n = self.n.capacity();
-                if n <= BLOCK_ITEMS {
-                    return;
-                }
-                let nb = n.div_ceil(BLOCK_ITEMS);
-                batch.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
-                batch.set_buffer(0, block_sums);
-                batch.set_buffer(1, block_sums);
-                batch.set_buffer(2, total);
-                batch.set_bytes(3, &(nb as u32));
-                batch.dispatch_threadgroups(1, TG);
-                batch.bind_pipeline(ctx.pipeline("scan_u32_add_offsets"));
-                batch.set_buffer(0, data);
-                batch.set_buffer(1, block_sums);
-                batch.set_bytes(2, &(n as u32));
-                batch.dispatch_threadgroups(nb, TG);
-            }
-            Some(args) => {
-                batch.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
-                batch.set_buffer(0, block_sums);
-                batch.set_buffer(1, block_sums);
-                batch.set_buffer(2, total);
-                batch.set_buffer_offset(3, args, 256);
-                batch.dispatch_threadgroups_indirect(args, 8, TG);
-                batch.bind_pipeline(ctx.pipeline("scan_u32_add_offsets"));
-                batch.set_buffer(0, data);
-                batch.set_buffer(1, block_sums);
-                bind_len(batch, 2, self.n);
-                batch.dispatch_threadgroups_indirect(args, 12, TG);
-            }
-        }
+        self.scan_tail(ctx, batch, data, block_sums, total, false);
     }
 
     /// Exclusive u32 scan with total, reusing this `Launch`'s plan (zero `ops_plan_chain` when `cap <= 1M`).
@@ -154,49 +157,42 @@ impl<'a, 'b> Launch<'a, 'b> {
         if cap == 0 {
             return ops::encode_fill_u32(ctx, batch, total, 1usize, 0);
         }
-        match &self.args {
-            None => {
-                if cap <= BLOCK_ITEMS {
-                    self.run_blocks(ctx, batch, "scan_u32_blocks", 3, |b| {
-                        b.set_buffer(0, input);
-                        b.set_buffer(1, output);
-                        b.set_buffer(2, total);
-                    });
-                    return Ok(());
-                }
-                let nb = cap.div_ceil(BLOCK_ITEMS);
-                let block_sums = ctx.scratch::<u32>(batch, nb)?;
-                self.run_blocks(ctx, batch, "scan_u32_blocks", 3, |b| {
-                    b.set_buffer(0, input);
-                    b.set_buffer(1, output);
-                    b.set_buffer(2, &block_sums);
-                });
-                self.finish_fused_scan(ctx, batch, output, &block_sums, total);
-                Ok(())
-            }
-            Some(args) => {
-                let nb = cap.div_ceil(BLOCK_ITEMS).max(1);
-                let block_sums = ctx.scratch::<u32>(batch, nb)?;
-                self.run_blocks(ctx, batch, "scan_u32_blocks", 3, |b| {
-                    b.set_buffer(0, input);
-                    b.set_buffer(1, output);
-                    b.set_buffer(2, &block_sums);
-                });
-                // Always launch 1 TG for L1 so `total[0] = 0` when `n == 0` and `total[0] = block_sums[0]` when `n <= 1024`.
-                batch.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
-                batch.set_buffer(0, &block_sums);
-                batch.set_buffer(1, &block_sums);
-                batch.set_buffer(2, total);
-                batch.set_buffer_offset(3, args, 256);
-                batch.dispatch_threadgroups(1, TG);
-                batch.bind_pipeline(ctx.pipeline("scan_u32_add_offsets"));
-                batch.set_buffer(0, output);
-                batch.set_buffer(1, &block_sums);
-                bind_len(batch, 2, self.n);
-                batch.dispatch_threadgroups_indirect(args, 12, TG);
-                Ok(())
-            }
+        if self.args.is_none() && cap <= BLOCK_ITEMS {
+            self.run_blocks(ctx, batch, "scan_u32_blocks", 3, |b| {
+                b.set_buffer(0, input);
+                b.set_buffer(1, output);
+                b.set_buffer(2, total);
+            });
+            return Ok(());
         }
+        let block_sums = ctx.scratch::<u32>(batch, cap.div_ceil(BLOCK_ITEMS).max(1))?;
+        self.run_blocks(ctx, batch, "scan_u32_blocks", 3, |b| {
+            b.set_buffer(0, input);
+            b.set_buffer(1, output);
+            b.set_buffer(2, &block_sums);
+        });
+        self.scan_tail(ctx, batch, output, &block_sums, total, true);
+        Ok(())
+    }
+
+    fn compact(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        flags: &GpuBuffer<u32>,
+        count: &GpuBuffer<u32>,
+        kernel: &str,
+        count_index: usize,
+        bind: impl FnOnce(&CommandBatch, &GpuBuffer<u32>),
+    ) -> Result<(), String> {
+        let offsets = ctx.scratch::<u32>(batch, self.n.capacity().max(1))?;
+        self.scan_u32_total(ctx, batch, flags, &offsets, count)?;
+        self.run(ctx, batch, kernel, count_index, |b| {
+            b.set_buffer(0, flags);
+            b.set_buffer(1, &offsets);
+            bind(b, &offsets);
+        });
+        Ok(())
     }
 
     /// Stream compaction of `src` using `flags` -> `dst` + `count`, reusing this `Launch`'s plan (zero `ops_plan_chain`).
@@ -212,15 +208,10 @@ impl<'a, 'b> Launch<'a, 'b> {
         if !self.can_fast_scan() {
             return concorde_gpu::compact::encode_select_u32(ctx, batch, flags, src, dst, count, self.n);
         }
-        let offsets = ctx.scratch::<u32>(batch, self.n.capacity().max(1))?;
-        self.scan_u32_total(ctx, batch, flags, &offsets, count)?;
-        self.run(ctx, batch, "ops_scatter_kept_u32", 4, |b| {
-            b.set_buffer(0, flags);
-            b.set_buffer(1, &offsets);
+        self.compact(ctx, batch, flags, count, "ops_scatter_kept_u32", 4, |b, _| {
             b.set_buffer(2, src);
             b.set_buffer(3, dst);
-        });
-        Ok(())
+        })
     }
 
     /// Stream compaction of kept indices `0..n` -> `indices` + `count`, reusing this `Launch`'s plan (zero `ops_plan_chain`).
@@ -235,14 +226,7 @@ impl<'a, 'b> Launch<'a, 'b> {
         if !self.can_fast_scan() {
             return concorde_gpu::compact::encode_select_indices(ctx, batch, flags, indices, count, self.n);
         }
-        let offsets = ctx.scratch::<u32>(batch, self.n.capacity().max(1))?;
-        self.scan_u32_total(ctx, batch, flags, &offsets, count)?;
-        self.run(ctx, batch, "ops_compact_indices", 3, |b| {
-            b.set_buffer(0, flags);
-            b.set_buffer(1, &offsets);
-            b.set_buffer(2, indices);
-        });
-        Ok(())
+        self.compact(ctx, batch, flags, count, "ops_compact_indices", 3, |b, _| b.set_buffer(2, indices))
     }
 }
 

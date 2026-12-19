@@ -8,6 +8,14 @@ use concorde_resolve::consts::res;
 use concorde_ty::consts::tk;
 
 impl<'a> B<'a, '_> {
+    pub(crate) fn pexp(&self, p: u32) -> u32 {
+        self.tb.pexp.get(p as usize).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn first_pat(&self, p: u32) -> Option<u32> {
+        self.kids(p).into_iter().find(|&c| crate::build::is_pat(self.kind(c)))
+    }
+
     /// The binding nodes of pattern `p` (an or-pattern's first alternative's).
     pub fn bindings(&self, p: u32) -> SmallU32 {
         let end = self.tb.body.end(p);
@@ -24,33 +32,6 @@ impl<'a> B<'a, '_> {
         out
     }
 
-    /// `o` dereferenced as the matched type's builtin pointer says.
-    fn pat_deref(&mut self, o: Op) -> Op {
-        let e = self.cx.tys.ent(o.ty);
-        let ptr = match e[0] {
-            tk::REF => Ptr::Shared,
-            tk::REF_MUT => Ptr::Mut,
-            tk::ADT if e[1] == self.cx.tys.boxed => Ptr::Box,
-            tk::PTR_CONST => Ptr::Raw { mutable: false },
-            tk::PTR_MUT => Ptr::Raw { mutable: true },
-            _ => Ptr::Shared,
-        };
-        let ty = self.cx.tys.pointee(o.ty).unwrap_or(0);
-        let (place, root_ty) = match o.k {
-            OpK::P(p) => (p.with(Proj::Deref(ptr)), o.root_ty),
-            OpK::V(v) => (Place::temp(v, Proj::Deref(ptr)), o.ty),
-        };
-        Op::place_root(place, ty, root_ty)
-    }
-
-    fn project(&self, o: &Op, pr: Proj, ty: u32) -> Op {
-        let (place, root_ty) = match &o.k {
-            OpK::P(p) => (p.with(pr), o.root_ty),
-            OpK::V(v) => (Place::temp(*v, pr), o.ty),
-        };
-        Op::place_root(place, ty, root_ty)
-    }
-
     /// The fields of the struct or variant a struct-like pattern names (by its resolution).
     fn pat_fields(&self, p: u32) -> Option<&'a [u32]> {
         let cands = std::iter::once(p).chain(self.kids(p).into_iter().take(1));
@@ -63,7 +44,7 @@ impl<'a> B<'a, '_> {
             }
         }
         // `Self { .. }` / a struct pattern of the matched ADT.
-        let e = self.cx.tys.ent(self.tb.pexp.get(p as usize).copied().unwrap_or(0));
+        let e = self.cx.tys.ent(self.pexp(p));
         if e[0] == tk::ADT {
             return self.cx.f.fields.get(&e[1]).map(|f| f.as_slice());
         }
@@ -97,9 +78,9 @@ impl<'a> B<'a, '_> {
         for _ in 0..peel.min(16) {
             let shared = self.cx.tys.kind(o.ty) != tk::REF_MUT;
             self.dbm = if shared || self.dbm == 1 { 1 } else { 2 };
-            o = self.pat_deref(o);
+            o = self.deref_builtin(o, p);
         }
-        let pexp = self.tb.pexp.get(p as usize).copied().unwrap_or(0);
+        let pexp = self.pexp(p);
         if pexp != 0 && o.ty == 0 {
             o.ty = pexp;
         }
@@ -109,7 +90,7 @@ impl<'a> B<'a, '_> {
             k::PAT_IDENT => {
                 self.bind_one(p, o.clone(), declare, may_move);
                 if self.fl(p) & k::F_HAS_SUB != 0
-                    && let Some(&sub) = self.kids(p).iter().find(|&&c| crate::build::is_pat(self.kind(c)))
+                    && let Some(sub) = self.first_pat(p)
                 {
                     self.bind_pat_mode(sub, o, declare, may_move)?;
                 }
@@ -164,8 +145,7 @@ impl<'a> B<'a, '_> {
                         };
                         Proj::Field(idx as u32)
                     };
-                    let cty = self.tb.pexp.get(c as usize).copied().unwrap_or(0);
-                    let sub = self.project(&o, pr, cty);
+                    let sub = self.project(&o, pr, self.pexp(c));
                     self.bind_pat_mode(c, sub, declare, may_move)?;
                 }
             }
@@ -179,20 +159,16 @@ impl<'a> B<'a, '_> {
                     let idx = fields
                         .and_then(|fs| self.tb.body.field_pos(f, fs, |d| self.cx.w.defs[d as usize].name))
                         .map_or(0x4000_0000 | (name & 0x3FFF_FFFF), |i| i as u32);
-                    let fty = self.tb.pexp.get(f as usize).copied().unwrap_or(0);
-                    let sub = self.project(&o, Proj::Field(idx), fty);
-                    match self.kids(f).into_iter().find(|&c| crate::build::is_pat(self.kind(c))) {
-                        Some(c) => self.bind_pat_mode(c, sub, declare, may_move)?,
-                        None => self.bind_pat_mode(f, sub, declare, may_move)?,
-                    }
+                    let sub = self.project(&o, Proj::Field(idx), self.pexp(f));
+                    self.bind_pat_mode(self.first_pat(f).unwrap_or(f), sub, declare, may_move)?;
                 }
             }
             k::PAT_REF | k::PAT_BOX => {
                 if self.kind(p) == k::PAT_REF {
                     self.dbm = 0;
                 }
-                let d = self.pat_deref(o);
-                if let Some(&c) = self.kids(p).iter().find(|&&c| crate::build::is_pat(self.kind(c))) {
+                let d = self.deref_builtin(o, p);
+                if let Some(c) = self.first_pat(p) {
                     self.bind_pat_mode(c, d, declare, may_move)?;
                 }
             }
@@ -275,9 +251,7 @@ impl<'a> B<'a, '_> {
             }
         };
         // `local = v`: the local is written where `v` is last used (no point in between holds neither).
-        self.def_val(lv, b);
-        self.use_val(v, b);
-        self.flow_same(v, lv);
+        self.merge_into(v, lv, b);
         let path = self.ir.locals[l as usize].path;
         self.pt(op::INIT, path, 0, b);
     }

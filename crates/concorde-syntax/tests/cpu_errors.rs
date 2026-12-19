@@ -177,13 +177,17 @@ fn stack_limit_at_the_real_cap_is_reported() {
     assert!(c.errors[0].message.contains("stack limit of 8192 words"), "{}", c.errors[0].message);
 }
 
+fn fuzz_cases() -> usize {
+    std::env::var("CONCORDE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(400)
+}
+
 /// Random grammar-shaped token streams with and without damage (`CONCORDE_FUZZ_CASES` corpora, default 400).
 #[test]
 fn random_token_soup_matches() {
     let e = env();
     let (mut same, mut unsupported, mut with_errors) = (0, 0, 0);
     let mut seeds = Rng(0xE215_0000_0001);
-    let cases = std::env::var("CONCORDE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let cases = fuzz_cases();
     for case in 0..cases {
         let damage = [0, 0, 30, 100][case % 4];
         let h = cpu_support::corpus(seeds.next(), 1 + seeds.below(6), damage);
@@ -209,7 +213,7 @@ fn random_body_soup_matches() {
     let e = env();
     let (mut same, mut unsupported, mut with_errors, mut passes, mut nodes, mut fuel) = (0, 0, 0, 0, 0, 0);
     let mut seeds = Rng(0xE215_0000_0B0D);
-    let cases = std::env::var("CONCORDE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let cases = fuzz_cases();
     for case in 0..cases {
         let damage = [0, 0, 0, 30, 100][case % 5];
         let h = cpu_support::corpus(seeds.next(), 1 + seeds.below(5), damage);
@@ -264,20 +268,11 @@ fn cpu_runs_out_of_fuel(e: &Env, h: &Host) -> bool {
 /// A token as the debugging aids print it.
 fn token_text(h: &Host, i: usize) -> String {
     match K::from_u8(h.kind[i]).unwrap() {
-        K::Ident => {
-            if h.aux[i] < 60 {
-                concorde_lex::sym::PRESEEDED[h.aux[i] as usize].to_string()
-            } else {
-                format!("id{}", h.aux[i])
-            }
-        }
+        K::Ident => if h.aux[i] < 60 { concorde_lex::sym::PRESEEDED[h.aux[i] as usize].into() } else { format!("id{}", h.aux[i]) },
         K::Punct => format!("{}{}", h.aux[i] as u8 as char, if h.flags[i] & 1 != 0 { "~" } else { "" }),
-        K::OpenParen => "(".into(),
-        K::CloseParen => ")".into(),
-        K::OpenBracket => "[".into(),
-        K::CloseBracket => "]".into(),
-        K::OpenBrace => "{".into(),
-        K::CloseBrace => "}".into(),
+        K::OpenParen => "(".into(), K::CloseParen => ")".into(),
+        K::OpenBracket => "[".into(), K::CloseBracket => "]".into(),
+        K::OpenBrace => "{".into(), K::CloseBrace => "}".into(),
         K::Lifetime => format!("'l{}", h.aux[i]),
         k => format!("<{k:?}>"),
     }

@@ -49,7 +49,7 @@ impl B<'_, '_> {
     }
 
     fn apply_adjs(&mut self, n: u32, o: Op) -> Result<Op, Gave> {
-        if self.tb.adj.is_empty() || !self.has_adj.get(n as usize).copied().unwrap_or(false) {
+        if self.tb.adj.is_empty() || !self.k.has_adj.get(n as usize).copied().unwrap_or(false) {
             return Ok(o);
         }
         let tb = self.tb;
@@ -137,7 +137,7 @@ impl B<'_, '_> {
     pub fn mut_ctx(&self, n: u32) -> bool {
         let mut n = n;
         for _ in 0..64 {
-            if self.has_adj.get(n as usize).copied().unwrap_or(false)
+            if self.k.has_adj.get(n as usize).copied().unwrap_or(false)
                 && let Some(a) = self.tb.adj.get(&n)
                 && let Some(Adj::Borrow { mutable }) = a.iter().rev().find(|x| matches!(x, Adj::Borrow { .. }))
             {
@@ -161,7 +161,7 @@ impl B<'_, '_> {
         false
     }
 
-    fn ptr_of(&self, t: u32) -> Option<Ptr> {
+    pub(crate) fn ptr_of(&self, t: u32) -> Option<Ptr> {
         let e = self.cx.tys.ent(t);
         match e[0] {
             tk::REF => Some(Ptr::Shared),
@@ -171,6 +171,14 @@ impl B<'_, '_> {
             tk::ADT if e[1] == self.cx.tys.boxed => Some(Ptr::Box),
             _ => None,
         }
+    }
+
+    pub(crate) fn project(&self, o: &Op, pr: Proj, ty: u32) -> Op {
+        let (place, root_ty) = match &o.k {
+            OpK::P(p) => (p.with(pr), o.root_ty),
+            OpK::V(v) => (Place::temp(*v, pr), o.ty),
+        };
+        Op::place_root(place, ty, root_ty)
     }
 
     fn reborrow_mut_as_raw(&mut self, p: Place, n: u32) {
@@ -202,15 +210,10 @@ impl B<'_, '_> {
     }
 
     /// A builtin deref of `o` (of type `o.ty`).
-    fn deref_builtin(&mut self, o: Op, n: u32) -> Op {
+    pub(crate) fn deref_builtin(&mut self, o: Op, _n: u32) -> Op {
         let ptr = self.ptr_of(o.ty).unwrap_or(Ptr::Shared);
         let ty = self.cx.tys.pointee(o.ty).unwrap_or(0);
-        let (place, root_ty) = match o.k {
-            OpK::P(p) => (p.with(Proj::Deref(ptr)), o.root_ty),
-            OpK::V(v) => (Place::temp(v, Proj::Deref(ptr)), o.ty),
-        };
-        let _ = n;
-        Op::place_root(place, ty, root_ty)
+        self.project(&o, Proj::Deref(ptr), ty)
     }
 
     /// `*Deref::deref(&o)` / `*DerefMut::deref_mut(&mut o)`: a place behind the call's reference, which holds the
@@ -236,6 +239,20 @@ impl B<'_, '_> {
             return i as u32;
         }
         NAMED_FIELD | (sym & 0x3FFF_FFFF)
+    }
+
+    pub(crate) fn fold_val(&mut self, vs: &[u32], ty: u32, n: u32, all: bool) -> u32 {
+        let r = self.val_for(ty);
+        self.def_val(r, n);
+        for &v in vs {
+            self.use_val(v, n);
+            if all { self.flow(v, ALL, r, ALL); } else { self.flow_same(v, r); }
+        }
+        r
+    }
+
+    pub(crate) fn fold_vals(&mut self, vs: &[u32], ty: u32, n: u32, all: bool) -> Op {
+        Op::val(self.fold_val(vs, ty, n, all), ty)
     }
 
     /// Evaluates `n` (no adjustments of its own).
@@ -273,11 +290,7 @@ impl B<'_, '_> {
                 } else {
                     self.field_key(b.ty, self.tb.body.payload[n as usize])
                 };
-                let (place, root_ty) = match b.k {
-                    OpK::P(p) => (p.with(Proj::Field(key)), b.root_ty),
-                    OpK::V(v) => (Place::temp(v, Proj::Field(key)), b.ty),
-                };
-                Op::place_root(place, ty, root_ty)
+                self.project(&b, Proj::Field(key), ty)
             }
             k::E_INDEX => self.index(n, ty)?,
             k::E_UNARY => {
@@ -296,11 +309,7 @@ impl B<'_, '_> {
                     }
                 } else {
                     let v = self.val_node(c)?;
-                    let r = self.val_for(ty);
-                    self.def_val(r, n);
-                    self.use_val(v, n);
-                    self.flow(v, ALL, r, ALL);
-                    Op::val(r, ty)
+                    self.fold_vals(&[v], ty, n, true)
                 }
             }
             k::E_REF => {
@@ -352,47 +361,30 @@ impl B<'_, '_> {
                 Op::val(NONE, ty)
             }
             k::E_CAST | k::E_AWAIT | k::E_USE | k::E_TRY => {
-                let c = self.kids(n)[0];
-                let v = self.val_node(c)?;
-                let r = self.val_for(ty);
-                self.def_val(r, n);
-                self.use_val(v, n);
-                if matches!(kd, k::E_CAST | k::E_USE) {
-                    self.flow_same(v, r);
-                } else {
-                    self.flow(v, ALL, r, ALL);
-                }
+                let v = self.val_node(self.kids(n)[0])?;
+                let out = self.fold_vals(&[v], ty, n, !matches!(kd, k::E_CAST | k::E_USE));
                 if kd == k::E_TRY {
                     // The residual returns early (every scope but the parameters' dies).
-                    let depth = 1;
                     let exit = self.ir.exit;
-                    let cont = self.new_block();
-                    let ret = self.new_block();
+                    let (cont, ret) = (self.new_block(), self.new_block());
                     self.goto(cont);
                     self.goto(ret);
                     self.enter(ret);
                     self.kill_open_stmt_temps(n);
-                    self.kill_scopes_above(depth, n);
+                    self.kill_scopes_above(1, n);
                     self.goto(exit);
                     self.enter(cont);
                 }
-                Op::val(r, ty)
+                out
             }
             k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_RANGE | k::E_REPEAT => self.aggregate(n, ty)?,
             k::E_FORMAT_ARGS => {
-                let r = self.val_for(ty);
                 let mut ts = SmallU32::default();
                 for c in self.kids(n) {
                     let o = self.adj(c)?;
-                    let t = self.borrow(o, false, None, c, false);
-                    ts.push(t);
+                    ts.push(self.borrow(o, false, None, c, false));
                 }
-                self.def_val(r, n);
-                for &t in ts.as_slice() {
-                    self.use_val(t, n);
-                    self.flow(t, ALL, r, ALL);
-                }
-                Op::val(r, ty)
+                self.fold_vals(ts.as_slice(), ty, n, true)
             }
             k::E_LIT | k::E_INFER | k::E_MACRO | k::E_BUILTIN => Op::val(NONE, ty),
             k::E_CLOSURE => self.closure(n, ty)?,
@@ -428,11 +420,7 @@ impl B<'_, '_> {
         if builtin {
             let i = self.val_node(kids[1])?;
             self.use_val(i, n);
-            let (place, root_ty) = match base.k {
-                OpK::P(p) => (p.with(Proj::Index), base.root_ty),
-                OpK::V(v) => (Place::temp(v, Proj::Index), base.ty),
-            };
-            return Ok(Op::place_root(place, ty, root_ty));
+            return Ok(self.project(&base, Proj::Index, ty));
         }
         // `*Index::index(&base, i)` / `*IndexMut::index_mut(&mut base, i)`.
         let mutable = self.mut_ctx(n);
@@ -445,14 +433,14 @@ impl B<'_, '_> {
     }
 
     /// The result of call `n` to `def` (None: unknown callee) with input values `inputs`.
-    fn finish_call(&mut self, n: u32, ty: u32, def: Option<u32>, inputs: &[u32], extra: &[(u32, u8)]) -> u32 {
+    fn finish_call(&mut self, n: u32, ty: u32, def: Option<u32>, inputs: &[u32], extra: Option<u32>) -> u32 {
         let r = self.val_for(ty);
         self.def_val(r, n);
         self.activate(n);
         for &v in inputs {
             self.use_val(v, n);
         }
-        for &(v, _) in extra {
+        if let Some(v) = extra {
             self.use_val(v, n);
         }
         let n_live = inputs.iter().filter(|&&v| v != NONE).count();
@@ -492,7 +480,6 @@ impl B<'_, '_> {
                 push_flow(edges, src, sb, target, db);
             }
         }
-        let _ = extra;
         // A call that does not return (its node's type may be the `!`'s coercion target): what follows is unreachable.
         if self.cx.tys.kind(ty) == tk::NEVER || def.is_some_and(|d| self.returns_never(d)) {
             self.unreachable();
@@ -530,13 +517,7 @@ impl B<'_, '_> {
             for &a in &kids[1..] {
                 vs.push(self.val_node(a)?);
             }
-            let rv = self.val_for(ty);
-            self.def_val(rv, n);
-            for &v in vs.as_slice() {
-                self.use_val(v, n);
-                self.flow_same(v, rv);
-            }
-            return Ok(Op::val(rv, ty));
+            return Ok(self.fold_vals(vs.as_slice(), ty, n, false));
         }
         if let Some(_d) = callee_def {
             let def = callee_def;
@@ -544,7 +525,7 @@ impl B<'_, '_> {
             for &a in &kids[1..] {
                 vs.push(self.arg_node(a)?);
             }
-            let rv = self.finish_call(n, ty, def, vs.as_slice(), &[]);
+            let rv = self.finish_call(n, ty, def, vs.as_slice(), None);
             return Ok(Op::val(rv, ty));
         }
         // A call of a value: a closure by its kind, else the value itself (a fn pointer, `&dyn Fn`, a parameter).
@@ -568,20 +549,16 @@ impl B<'_, '_> {
         } else {
             c
         };
-        let (cv, bucket) = if let Some(kind) = kind {
-            match kind {
-                0 => (self.borrow(c, false, None, callee, false), INNER),
-                1 => (self.borrow(c, true, None, callee, true), INNER),
-                _ => (self.consume(c, callee), ALL),
-            }
-        } else {
-            (self.consume(c, callee), ALL)
+        let cv = match kind {
+            Some(0) => self.borrow(c, false, None, callee, false),
+            Some(1) => self.borrow(c, true, None, callee, true),
+            _ => self.consume(c, callee),
         };
         let mut vs = SmallU32::default();
         for &a in &kids[1..] {
             vs.push(self.arg_node(a)?);
         }
-        let rv = self.finish_call(n, ty, None, vs.as_slice(), &[(cv, bucket)]);
+        let rv = self.finish_call(n, ty, None, vs.as_slice(), Some(cv));
         Ok(Op::val(rv, ty))
     }
 
@@ -621,7 +598,7 @@ impl B<'_, '_> {
             vs.push(self.arg_node(a)?);
         }
         let def = self.tb.callee.get(&n).map(|c| c.0);
-        let r = self.finish_call(n, ty, def, vs.as_slice(), &[]);
+        let r = self.finish_call(n, ty, def, vs.as_slice(), None);
         Ok(Op::val(r, ty))
     }
 
@@ -670,15 +647,8 @@ impl B<'_, '_> {
             self.use_val(tb, n);
             return Ok(Op::val(NONE, ty));
         }
-        let a = self.val_node(kids[0])?;
-        let b = self.val_node(kids[1])?;
-        let r = self.val_for(ty);
-        self.def_val(r, n);
-        self.use_val(a, n);
-        self.use_val(b, n);
-        self.flow(a, ALL, r, ALL);
-        self.flow(b, ALL, r, ALL);
-        Ok(Op::val(r, ty))
+        let (a, b) = (self.val_node(kids[0])?, self.val_node(kids[1])?);
+        Ok(self.fold_vals(&[a, b], ty, n, true))
     }
 
     /// `lhs = rhs`.
@@ -784,7 +754,7 @@ impl B<'_, '_> {
         let v = self.val_node(kids[1])?;
         let def = self.tb.callee.get(&n).map(|c| c.0);
         let ty = self.nty(n);
-        let _ = self.finish_call(n, ty, def, &[t, v], &[]);
+        let _ = self.finish_call(n, ty, def, &[t, v], None);
         Ok(())
     }
 
@@ -826,13 +796,7 @@ impl B<'_, '_> {
                 _ => vs.push(self.val_node(c)?),
             }
         }
-        let r = self.val_for(ty);
-        self.def_val(r, n);
-        for &v in vs.as_slice() {
-            self.use_val(v, n);
-            self.flow_same(v, r);
-        }
-        Ok(Op::val(r, ty))
+        Ok(self.fold_vals(vs.as_slice(), ty, n, false))
     }
 
     /// The positions of the fields of struct literal `n`'s type that its field inits do not name.
@@ -860,10 +824,10 @@ impl B<'_, '_> {
     pub fn closure(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
         let r = self.val_for(ty);
         self.def_val(r, n);
-        if self.closures.is_empty() {
+        if self.k.closures.is_empty() {
             return Ok(Op::val(r, ty));
         }
-        let Some(&ci) = self.closures.get(&n) else { return Ok(Op::val(r, ty)) };
+        let Some(&ci) = self.k.closures.get(&n) else { return Ok(Op::val(r, ty)) };
         let tb = self.tb;
         for cap in &tb.closures[ci].caps {
             let Some((place, pty)) = self.cap_place(cap.var, &cap.projs) else { continue };
@@ -956,7 +920,7 @@ impl B<'_, '_> {
             return true;
         }
         if !top
-            && self.has_adj.get(n as usize).copied().unwrap_or(false)
+            && self.k.has_adj.get(n as usize).copied().unwrap_or(false)
             && let Some(a) = self.tb.adj.get(&n)
         {
             let shared = self.cx.tys.kind(self.nty(n)) == tk::REF;
@@ -1024,48 +988,30 @@ impl B<'_, '_> {
             }
             k::E_PATH => {
                 let r = self.tb.body.res[n as usize];
-                if res::class(r) == res::LOCAL {
+                if res::class(r) == res::LOCAL || self.adt_blocks_promotion(self.nty(n)) {
                     return false;
                 }
-                if self.adt_blocks_promotion(self.nty(n)) {
-                    return false;
-                }
-                if let Some(&(d, _)) = self.tb.callee.get(&n) {
-                    return matches!(
+                let is_const_def = |d: u32| {
+                    matches!(
                         self.cx.w.kind(d),
-                        dk::CONST
-                            | dk::ASSOC_CONST
-                            | dk::CONST_PARAM
-                            | dk::STRUCT
-                            | dk::VARIANT
-                            | dk::FN
-                            | dk::ASSOC_FN
-                    );
+                        dk::CONST | dk::ASSOC_CONST | dk::CONST_PARAM | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
+                    )
+                };
+                if let Some(&(d, _)) = self.tb.callee.get(&n) {
+                    return is_const_def(d);
                 }
                 if fl & k::F_QSELF != 0 {
                     return true;
                 }
                 let rest = self.tb.body.rest[n as usize] & pf::REST_MASK;
                 match res::class(r) {
-                    res::DEF => {
-                        let d = res::payload(r);
-                        matches!(
-                            self.cx.w.kind(d),
-                            dk::CONST
-                                | dk::ASSOC_CONST
-                                | dk::CONST_PARAM
-                                | dk::STRUCT
-                                | dk::VARIANT
-                                | dk::FN
-                                | dk::ASSOC_FN
-                        ) || rest != 0
-                    }
+                    res::DEF => is_const_def(res::payload(r)) || rest != 0,
                     res::SELF_CTOR => true,
                     res::PRIM | res::SELF_TY_PARAM | res::SELF_TY_ALIAS => rest != 0,
                     _ => false,
                 }
             }
-            k::E_CLOSURE => self.closures.get(&n).is_none_or(|&ci| self.tb.closures[ci].caps.is_empty()),
+            k::E_CLOSURE => self.k.closures.get(&n).is_none_or(|&ci| self.tb.closures[ci].caps.is_empty()),
             k::E_ARRAY => kids.is_empty() || kids.iter().all(|&c| self.promotable_expr(c, false, depth + 1)),
             k::E_REPEAT => {
                 self.cx.tys.array_len(self.nty(n)) == Some(0)

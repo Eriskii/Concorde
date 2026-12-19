@@ -80,8 +80,7 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
     }
     let mut s = Sink::default();
     for ((tag, text, _), f) in items {
-        let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
-        s.rec(tag, &text, &f);
+        s.rec_owned(tag, &text, &f);
     }
     s
 }

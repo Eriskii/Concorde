@@ -8,6 +8,22 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{UNSET, tk, ty};
 use concorde_ty::solve_cpu::{Tcx, World};
 
+#[inline]
+pub(super) fn ref_kind_of(fl: u32) -> u32 {
+    if fl & k::F_REF_RAW != 0 {
+        if fl & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }
+    } else if fl & k::F_REF_MUT != 0 {
+        tk::REF_MUT
+    } else {
+        tk::REF
+    }
+}
+
+#[inline]
+pub(super) fn fn_ret_of(tcx: &Tcx, sig: u32) -> Option<u32> {
+    (tcx.kind(sig) == tk::FN_PTR).then(|| tcx.list(tcx.ent(sig)[1]).last().copied()).flatten()
+}
+
 pub(super) fn has_angle_seg(b: &Body, n: u32) -> bool {
     b.children(n).any(|c| b.kind[c as usize] == k::PATH_SEG && b.fl(c) & k::F_ANGLE != 0)
 }
@@ -350,22 +366,12 @@ pub(super) fn expr_known_ty(
             (kids.len() == 1).then(|| expr_known_ty(f, w, tcx, b, kids[0], local_ty, depth + 1))??
         }
         k::E_REF => {
-            if b.fl(e) & k::F_REF_PIN != 0 {
-                return None;
-            }
             let kids = b.kid_list(e);
-            if kids.len() != 1 {
+            if b.fl(e) & k::F_REF_PIN != 0 || kids.len() != 1 {
                 return None;
             }
             let inner = expr_known_ty(f, w, tcx, b, kids[0], local_ty, depth + 1)?;
-            let rk = if b.fl(e) & k::F_REF_RAW != 0 {
-                if b.fl(e) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }
-            } else if b.fl(e) & k::F_REF_MUT != 0 {
-                tk::REF_MUT
-            } else {
-                tk::REF
-            };
-            tcx.mk(rk, inner, 0)
+            tcx.mk(ref_kind_of(b.fl(e)), inner, 0)
         }
         k::E_TUPLE => {
             let mut es = Vec::new();
@@ -429,8 +435,7 @@ pub(super) fn expr_known_ty(
             if w.gen_total[item as usize] != 0 {
                 return None;
             }
-            let sig = w.ty_of[item as usize];
-            (tcx.kind(sig) == tk::FN_PTR).then(|| tcx.list(tcx.ent(sig)[1]).last().copied()).flatten()?
+            fn_ret_of(tcx, w.ty_of[item as usize])?
         }
         k::E_CALL => {
             let callee_n = *b.kid_list(e).first()?;
@@ -446,10 +451,7 @@ pub(super) fn expr_known_ty(
                     return None;
                 }
                 match w.kind(d) {
-                    dk::FN | dk::ASSOC_FN if w.gen_total[d as usize] == 0 => {
-                        let sig = w.ty_of[d as usize];
-                        (tcx.kind(sig) == tk::FN_PTR).then(|| tcx.list(tcx.ent(sig)[1]).last().copied()).flatten()?
-                    }
+                    dk::FN | dk::ASSOC_FN if w.gen_total[d as usize] == 0 => fn_ret_of(tcx, w.ty_of[d as usize])?,
                     dk::STRUCT | dk::VARIANT => {
                         let adt = if w.kind(d) == dk::VARIANT { w.parent(d) } else { d };
                         if w.gen_total[adt as usize] == 0 && f.ctor.get(d as usize) == Some(&1) {

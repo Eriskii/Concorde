@@ -2,7 +2,7 @@
 
 use super::build::{Arena, Item, Scan};
 use super::build::{GENSYM, IF_DEF, IF_IMP, IF_NENT_SHIFT};
-use super::defs::{crate_of, node_vis};
+use super::defs::{crate_of, node_vis, pnode_def};
 use super::tables::{Imp, Tables};
 use crate::consts::{ABSENT, NONE, NS_MACRO, NS_TYPE, NS_VALUE, PUBLIC, da, dk, imp, res, seg, wk};
 use crate::input::ResolveInput;
@@ -146,20 +146,7 @@ fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u3
         let c = crate_of(input, leaf);
         if c == NONE { 0 } else { c }
     };
-    let sd = if it.pnode == NONE {
-        NONE
-    } else if a.kind(it.pnode) == k::FILE as u32 {
-        if input.crates.iter().any(|c| c.root_node == it.pnode) {
-            t.def_of[it.pnode as usize]
-        } else {
-            match input.mod_files.binary_search_by_key(&it.pnode, |m| m.file_node) {
-                Ok(j) => t.def_of[input.mod_files[j].decl_node as usize],
-                Err(_) => NONE,
-            }
-        }
-    } else {
-        t.def_of[it.pnode as usize]
-    };
+    let sd = pnode_def(a, input, &t.def_of, it.pnode);
     let module = if sd == NONE { NONE } else { t.defs[sd as usize].cidx };
     let vis = if module == NONE || use_node == NONE { PUBLIC } else { node_vis(a, t, use_node, module) };
     let mut flags = (glob as u32 * imp::GLOB) | (drop_self as u32 * imp::SELF_IMPORT);
@@ -204,23 +191,16 @@ fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u3
 }
 
 pub(super) fn seg_word(a: &Arena, w: &[u32; crate::consts::N_WK], c: u32, own_crate: u32) -> u32 {
-    let s = a.payload[c as usize];
-    if s == sym::KW_CRATE {
-        return seg::CRATE;
+    match a.payload[c as usize] {
+        sym::KW_CRATE => seg::CRATE,
+        sym::KW_SELF_LOWER => seg::SELF_MOD,
+        sym::KW_SUPER => seg::SUPER,
+        sym::KW_SELF_UPPER => seg::SELF_TY,
+        s if s == w[wk::DOLLAR_CRATE] => {
+            // The crate of the token's syntax context, when the expander says (`seg_word` in `tables.metal`).
+            let cc = a.hyg.map_or(NONE, |(ctx, crate_of)| crate_of[ctx[a.tok_lo[c as usize] as usize] as usize]);
+            seg::DOLLAR | if cc != NONE { cc } else { own_crate }
+        }
+        s => s,
     }
-    if s == sym::KW_SELF_LOWER {
-        return seg::SELF_MOD;
-    }
-    if s == sym::KW_SUPER {
-        return seg::SUPER;
-    }
-    if s == sym::KW_SELF_UPPER {
-        return seg::SELF_TY;
-    }
-    if s == w[wk::DOLLAR_CRATE] {
-        // The crate of the token's syntax context, when the expander says (`seg_word` in `tables.metal`).
-        let cc = a.hyg.map_or(NONE, |(ctx, crate_of)| crate_of[ctx[a.tok_lo[c as usize] as usize] as usize]);
-        return seg::DOLLAR | if cc != NONE { cc } else { own_crate };
-    }
-    s
 }

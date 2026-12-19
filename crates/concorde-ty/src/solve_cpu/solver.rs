@@ -1,10 +1,5 @@
-//! The solver: goal nodes, the global goal cache and the work-queue driver.
-//!
-//! A root goal is solved with an explicit stack of goal ids, no recursion. Each step of a goal either finishes it or
-//! names the child goals it waits for; the driver pushes the unfinished ones on top and steps them first, then comes
-//! back to the waiting goal, which re-reads its children from the cache. A goal whose child is already on the stack
-//! is in a cycle (inductive: fails; coinductive traits: holds). Every root has a hard step budget; running out
-//! reports `Why::Overflow` for the goals still open instead of looping.
+//! Trait solver: goal nodes, local/shared caches, and an iterative (no-recursion) work-queue driver.
+//! Cycles fail for inductive traits and hold for coinductive traits; `Config::step_budget` bounds every root.
 
 use super::consts::{MAX_DEPTH, STEP_BUDGET};
 use super::goal::*;
@@ -112,46 +107,28 @@ pub struct Owned(
 pub struct Solver<'w> {
     pub tcx: Tcx,
     pub w: &'w World,
-    /// The envs computed ahead of time this solver reads (the world's, unless made `with_envs`).
     pub(crate) table: EnvTable<'w>,
     pub cfg: Config,
     pub stats: Stats,
     pub(crate) nodes: Vec<Node>,
     pub(crate) cache: FxMap<Key, u32>,
-    /// Root goals by the arguments as the caller passed them (`raw_key`): the root node and the canonical variables.
-    /// The opaque env and the canonical form are functions of those arguments, and finished root nodes stay cached,
-    /// so a repeated root goal skips both (most root goals are root-cache hits).
+    /// Root-goal cache keyed by raw caller args (`raw_key`).
     pub(crate) raw: FxMap<[u32; 7], (u32, Vec<u32>)>,
-    /// Param envs this solver added (`add_env`). Env ids: 0 is the empty env, `1..=w.envs.len()` the world's envs
-    /// (read in place: copying ~8k envs per solver cost ~3.6 ms), then these.
+    /// Solver-local param envs (id 0 = empty, `1..=table.envs.len()` = world envs, then these).
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
-    /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first), and by the defs on the
-    /// chain that add clauses (`contributors`).
     pub(crate) def_envs: FxMap<u32, u32>,
     pub(crate) contrib_envs: FxMap<[u32; 8], u32>,
     pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
-    /// Opaque envs whose opaque types hold (canonical) variables, to the env they extend: their clauses are in the
-    /// variable numbering of the goal they were made for, so a child goal canonicalized anew gets its own
-    /// (`child_env`).
+    /// Open opaque envs (holding canonical vars) -> base env they extend (`child_env`).
     pub(crate) open_envs: FxMap<u32, u32>,
     cur_root: u32,
-    /// `drive`'s stack of goals, kept between roots.
     dstack: Vec<u32>,
-    /// `header_covers(general, specific)` by the pair (a function of the two impl headers).
     pub(crate) covers: FxMap<(u32, u32), bool>,
-    /// Optional crate visibility filter (`Some(k)` hides impls from crates unreachable from `k` in `World::crate_deps`;
-    /// `None` sees all impls, e.g. during monomorphizing lowering and standalone tests).
+    /// Optional crate visibility filter (`Some(k)` hides impls unreachable from `k` in `World::crate_deps`).
     pub(crate) cur_krate: Option<u32>,
-    /// Revealed opaque types (`ALIAS_OPAQUE -> concrete hidden type`) registered during monomorphizing lowering
-    /// (`TypingMode::PostAnalysis`), so projections such as `<{fn f} as FnOnce<...>>::Output` returning an opaque
-    /// normalize to the already-revealed hidden type when unified with revealed outer parameters (e.g. `FlatMap`).
+    /// Revealed `ALIAS_OPAQUE -> hidden` mappings for post-analysis lowering/layout normalization.
     pub(crate) opaque_hidden: FxMap<u32, u32>,
-    /// Concrete `ALIAS_OPAQUE` types encountered during lowering (`cur_krate.is_none()`) that were not yet present
-    /// in `opaque_hidden`. Lowering drains these via [`Self::take_unrevealed_opaques`], reveals them via `Cx::reveal`,
-    /// and retries the goal so parallel lowering shards are 100% order-independent.
-    pub(crate) unrevealed_opaques: Vec<u32>,
-    /// Taint of the last root goal solved.
     pub last_taint: u32,
 }
 
@@ -195,7 +172,6 @@ impl<'w> Solver<'w> {
             covers: FxMap::default(),
             cur_krate: None,
             opaque_hidden: FxMap::default(),
-            unrevealed_opaques: Vec::new(),
             last_taint: crate::consts::NONE,
         }
     }
@@ -212,16 +188,6 @@ impl<'w> Solver<'w> {
         !self.opaque_hidden.is_empty()
     }
 
-    /// Drains concrete `ALIAS_OPAQUE` types seen during lowering (`cur_krate.is_none()`) that were not yet in
-    /// `opaque_hidden`, so lowering can reveal them on demand and retry the goal deterministically across shards.
-    pub fn take_unrevealed_opaques(&mut self) -> Vec<u32> {
-        if self.unrevealed_opaques.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.unrevealed_opaques)
-        }
-    }
-
     /// Sets the active crate visibility filter (`Some(k)` hides impls from crates unreachable from `k` in
     /// `World::crate_deps`; `None` sees all impls). Clears the goal caches (`nodes`, `cache`, `raw`) when the active
     /// crate changes so impl selection from one crate never leaks into another.
@@ -232,16 +198,12 @@ impl<'w> Solver<'w> {
         }
     }
 
-    /// Currently active crate visibility filter (`None`: all impls visible).
-    pub fn cur_krate(&self) -> Option<u32> {
-        self.cur_krate
-    }
-
     /// What the solver owns (its interner and caches), apart from the world and tables it borrows: to be freed on
     /// another thread (a check worker's solvers, which the check would otherwise wait for at its end).
     pub fn into_owned(self) -> Owned {
-        let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, .. } = self;
-        Owned(Box::new((Some(tcx), nodes, cache, raw, envs, want, def_envs, opaque_envs)))
+        let (tcx, mut o) = self.split_tcx();
+        o.0.0 = Some(tcx);
+        o
     }
 
     /// The interner, and the rest of what the solver owns (`into_owned`).
@@ -558,8 +520,8 @@ impl<'w> Solver<'w> {
         // Over the canonical arguments: the bounds of an opaque type whose arguments hold variables bind the goal's
         // variables (`opt(one(b'+'))`'s `impl Parser<I, Option<O>, E>`, its `I` still the caller's variable).
         let env = self.env_with_opaques(env, &canon);
-        let list = self.tcx.intern_list(&canon);
-        let key = Key([w0, list, env, 0]);
+        let payload = if op == op::NORM { canon[0] } else { self.tcx.intern_list(&canon) };
+        let key = Key([w0, payload, env, 0]);
         let local_hit = self.cache.get(&key).is_some_and(|&g| self.nodes[g as usize].st == St::Done);
         let sk = if local_hit { None } else { self.shared_key(w0, env, &canon) };
         if let Some(ref k) = sk
@@ -571,15 +533,15 @@ impl<'w> Solver<'w> {
             if let Some(rk) = rk {
                 self.raw.insert(rk, (g, vars.clone()));
             }
-            self.last_taint = taint;
+            if op != op::NORM {
+                self.last_taint = taint;
+            }
             return Solution { ans, vars, taint };
         }
         let steps_before = self.stats.steps;
-        let unrev_before = self.unrevealed_opaques.len();
         let g = self.drive(key);
         if let Some(sk) = sk
             && self.stats.steps - steps_before >= 4
-            && self.unrevealed_opaques.len() == unrev_before
         {
             let n = &self.nodes[g as usize];
             self.shared_put(sk, n.ans, n.taint, n.cyc);
@@ -587,8 +549,11 @@ impl<'w> Solver<'w> {
         if let Some(k) = rk {
             self.raw.insert(k, (g, vars.clone()));
         }
-        self.last_taint = self.nodes[g as usize].taint;
-        Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
+        let n = &self.nodes[g as usize];
+        if op != op::NORM {
+            self.last_taint = n.taint;
+        }
+        Solution { ans: n.ans, vars, taint: n.taint }
     }
 
     /// Selects a candidate for `args[0]: trait_def<args[1..]>` (no nested obligations unless the choice needs them).
@@ -608,91 +573,45 @@ impl<'w> Solver<'w> {
 
     /// Normalizes every alias in `ty`.
     pub fn normalize(&mut self, ty: u32, env: u32) -> Solution {
-        let w0 = op::NORM << 24;
-        let rk = Self::raw_key(w0, env, &[ty]);
-        if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
-            return s;
-        }
-        let (canon_ty, vars) = if self.tcx.arg_flags(ty) & tf::HAS_INFER == 0 {
-            (ty, Vec::new())
-        } else {
-            let (c, v) = self.tcx.canonicalize(&[ty]);
-            (c[0], v)
-        };
-        let canon = [canon_ty];
-        let env = self.env_with_opaques(env, &canon);
-        let key = Key([w0, canon_ty, env, 0]);
-        let local_hit = self.cache.get(&key).is_some_and(|&g| self.nodes[g as usize].st == St::Done);
-        let sk = if local_hit { None } else { self.shared_key(w0, env, &canon) };
-        if let Some(ref k) = sk
-            && let Some((ans, taint)) = self.shared_get(k)
-        {
-            self.cur_root += 1;
-            self.stats.root_hits += 1;
-            let g = self.record_shared_hit(key, ans, taint);
-            if let Some(rk) = rk {
-                self.raw.insert(rk, (g, vars.clone()));
-            }
-            return Solution { ans, vars, taint };
-        }
-        let steps_before = self.stats.steps;
-        let unrev_before = self.unrevealed_opaques.len();
-        let g = self.drive(key);
-        if let Some(sk) = sk
-            && self.stats.steps - steps_before >= 4
-            && self.unrevealed_opaques.len() == unrev_before
-        {
-            let n = &self.nodes[g as usize];
-            self.shared_put(sk, n.ans, n.taint, n.cyc);
-        }
-        if let Some(k) = rk {
-            self.raw.insert(k, (g, vars.clone()));
-        }
-        Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
+        self.root_goal(op::NORM, 0, &[ty], env)
     }
 
     /// The variables a solution binds: `(caller variable, type)` in the caller's variable numbering. Bindings that
     /// introduce fresh existential variables (e.g. `?0 = [?fresh; 3]`) are skipped here; use [`Self::bindings_with`] to
     /// instantiate them in the caller's inference table.
     pub fn bindings(&mut self, s: &Solution) -> Vec<(u32, u32)> {
-        if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
-            return Vec::new();
-        }
-        let ng = s.vars.len() as u32;
-        let b = self.tcx.list(s.ans.binds).to_vec();
-        let mut out = Vec::new();
-        for (k, &t) in b.iter().enumerate() {
-            if t != UNSET && k < s.vars.len() && !self.has_local_var(t, ng) {
-                out.push((s.vars[k], self.tcx.uncanon(t, &s.vars)));
-            }
-        }
-        out
+        self.collect_bindings(s, None::<&mut fn(u32) -> u32>)
     }
 
     /// Like [`Self::bindings`], instantiating any canonical existential response variables (`>= s.vars.len()`) via
     /// `fresh(class)` so structural ambiguous bindings like `?0 = [?fresh; 3]` propagate into the caller's inference
     /// table without colliding with existing variable indices.
     pub fn bindings_with(&mut self, s: &Solution, mut fresh: impl FnMut(u32) -> u32) -> Vec<(u32, u32)> {
+        self.collect_bindings(s, Some(&mut fresh))
+    }
+
+    fn collect_bindings(&mut self, s: &Solution, fresh: Option<&mut impl FnMut(u32) -> u32>) -> Vec<(u32, u32)> {
         if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
             return Vec::new();
         }
+        let ng = s.vars.len() as u32;
         let b = self.tcx.list(s.ans.binds).to_vec();
-        let ex = self.existential_classes(&b, s.vars.len() as u32);
         let ext: Vec<u32>;
-        let map: &[u32] = if ex.is_empty() {
-            &s.vars
-        } else {
-            let mut v = Vec::with_capacity(s.vars.len() + ex.len());
-            v.extend_from_slice(&s.vars);
-            for class in ex {
-                v.push(fresh(class));
+        let (skip_local, map): (bool, &[u32]) = match fresh {
+            None => (true, &s.vars),
+            Some(f) => {
+                let ex = self.existential_classes(&b, ng);
+                if ex.is_empty() {
+                    (false, &s.vars)
+                } else {
+                    ext = s.vars.iter().copied().chain(ex.into_iter().map(f)).collect();
+                    (false, &ext)
+                }
             }
-            ext = v;
-            &ext
         };
         let mut out = Vec::new();
         for (k, &t) in b.iter().enumerate() {
-            if t != UNSET && k < s.vars.len() {
+            if t != UNSET && k < s.vars.len() && (!skip_local || !self.has_local_var(t, ng)) {
                 out.push((s.vars[k], self.tcx.uncanon(t, map)));
             }
         }
@@ -707,7 +626,7 @@ impl<'w> Solver<'w> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_util::{def, imp, tcx};
+    use super::super::test_util::{WorldB, imp, tcx};
     use super::*;
     use crate::consts::{NONE, tk, ty};
     use crate::solve_cpu::consts::lk;
@@ -719,29 +638,15 @@ mod tests {
         let u8_ty = ty::UINT0;
         let args_u8 = tcx.intern_list(&[u8_ty]);
         tcx.freeze();
-        let u8_simp = super::super::assemble::simp_of(&tcx, u8_ty);
-        let defs = vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 0), def(dk::TRAIT, 0, 0), def(dk::IMPL, 0, 0)];
-        let n = defs.len();
-        let (mut lang, mut tseg) = (vec![0u8; n], vec![[0, NONE, 0]; n]);
-        (lang[1], tseg[2]) = (lk::SIZED as u8, [0, NONE, 1]);
-        let mut w = World {
-            defs,
-            gen_total: vec![0, 1, 1, 0],
-            gen_own: vec![0; n],
-            lang,
-            dflags: vec![0; n],
-            ty_of: vec![0; n],
-            pred_first: vec![0; n],
-            pred_count: vec![0; n],
-            impls: vec![imp(&tcx, 3, 2, u8_ty, args_u8, 0)],
-            impl_krate: vec![1],
-            crate_deps: vec![vec![0b01u64], vec![0b11u64]],
-            impl_trait: vec![NONE, NONE, NONE, 2],
-            tent: vec![[2, u8_simp, 0]],
-            tseg,
-            ..Default::default()
-        };
-        w.lang_def[lk::SIZED as usize - 1] = 1;
+        let mut wb = WorldB::new(
+            &[(dk::MOD, NONE, 0), (dk::TRAIT, 0, 0), (dk::TRAIT, 0, 0), (dk::IMPL, 0, 0)],
+            &[0, 1, 1, 0],
+        );
+        wb.lang(1, lk::SIZED);
+        wb.imp(imp(&tcx, 3, 2, u8_ty, args_u8, 0));
+        wb.w.impl_krate = vec![1];
+        wb.w.crate_deps = vec![vec![0b01u64], vec![0b11u64]];
+        let w = wb.build();
 
         let (mut s1, mut s2) = (Solver::new(&w, tcx.clone()), Solver::new(&w, tcx.clone()));
         assert_eq!(s1.eval(1, &[u8_ty], 0).ans.status, Status::Ok);
@@ -771,51 +676,33 @@ mod tests {
 
     #[test]
     fn reveal_opaque_normalizes_fn_def_output() {
-        use super::super::consts::lk;
-        use super::super::test_util::{def, tcx};
-        use crate::consts::{NONE, ty};
-        use concorde_resolve::consts::dk;
-
         let mut tcx = tcx();
         let u8_ty = ty::UINT0;
         let opaque = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 4, &[]);
         let fn_list = tcx.intern_list(&[0, opaque]);
         let fn_sig = tcx.mk(tk::FN_PTR, fn_list, 0);
         let fn_def = tcx.mk_list_ty(tk::FN_DEF, 3, &[]);
-        let unit_args = ty::UNIT;
-        let defs = vec![
-            def(dk::MOD, NONE, 0),
-            def(dk::TRAIT, 0, 0),    // 1: FnOnce
-            def(dk::ASSOC_TY, 1, 0), // 2: FnOnce::Output
-            def(dk::FN, 0, 0),       // 3: fn() -> impl ...
-            def(dk::TY_ALIAS, 3, 0), // 4: opaque
-        ];
-        let n = defs.len();
-        let mut lang = vec![0u8; n];
-        (lang[1], lang[2]) = (lk::FN_ONCE as u8, lk::FN_ONCE_OUTPUT as u8);
-        let mut ty_of = vec![0u32; n];
-        ty_of[3] = fn_sig;
-        let mut w = World {
-            defs,
-            gen_total: vec![0, 2, 2, 0, 0],
-            gen_own: vec![0; n],
-            lang,
-            dflags: vec![0; n],
-            ty_of,
-            pred_first: vec![0; n],
-            pred_count: vec![0; n],
-            tseg: vec![[0, NONE, 0]; n],
-            ..Default::default()
-        };
-        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
-        w.lang_def[lk::FN_ONCE_OUTPUT as usize - 1] = 2;
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),    // 1: FnOnce
+                (dk::ASSOC_TY, 1, 0), // 2: FnOnce::Output
+                (dk::FN, 0, 0),       // 3: fn() -> impl ...
+                (dk::TY_ALIAS, 3, 0), // 4: opaque
+            ],
+            &[0, 2, 2, 0, 0],
+        );
+        wb.lang(1, lk::FN_ONCE);
+        wb.lang(2, lk::FN_ONCE_OUTPUT);
+        wb.w.ty_of[3] = fn_sig;
+        let w = wb.build();
 
         let mut s = Solver::new(&w, tcx);
-        let p0 = s.project(2, &[fn_def, unit_args], 0);
+        let p0 = s.project(2, &[fn_def, ty::UNIT], 0);
         assert_eq!((p0.ans.status, p0.ans.term), (Status::Ok, opaque));
 
         s.reveal_opaque(opaque, u8_ty);
-        let p1 = s.project(2, &[fn_def, unit_args], 0);
+        let p1 = s.project(2, &[fn_def, ty::UNIT], 0);
         assert_eq!((p1.ans.status, p1.ans.term), (Status::Ok, u8_ty));
         let n1 = s.normalize(opaque, 0);
         assert_eq!((n1.ans.status, n1.ans.term), (Status::Ok, u8_ty));

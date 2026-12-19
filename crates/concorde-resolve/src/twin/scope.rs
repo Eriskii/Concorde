@@ -20,34 +20,82 @@ fn is_type_item(x: u32) -> bool {
     [k::STRUCT, k::UNION, k::ENUM, k::TRAIT, k::TYPE_ALIAS, k::MOD].iter().any(|&d| kk(d) == x)
 }
 
-/// `foreign_item`: the item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values,
-/// `type`s types); 0 if none.
-fn foreign_item(a: &Arena<'_>, d0: &[[u32; 4]], eb: u32, name: u32, ns: u32, o: &mut u32, m: &mut Meter) -> u32 {
-    let end = eb.wrapping_add(a.size(eb));
-    let mut c = eb + 1;
-    let (mut f, mut r) = (0u32, 0u32);
-    while c < end && r == 0 {
-        f += 1;
-        if f > fuel::KIDS {
+fn is_val_item(a: &Arena<'_>, cur: u32, x: u32) -> bool {
+    x == kk(k::FN) || x == kk(k::CONST) || x == kk(k::STATIC) || (x == kk(k::STRUCT) && a.flags(cur) & k::F_NAMED == 0)
+}
+
+/// Walks direct children of `node` under `fuel::KIDS` (recording `class::KIDS`), stopping when `f(cur, o, m)` returns `true`.
+#[inline]
+pub(super) fn walk_kids(
+    a: &Arena<'_>,
+    node: u32,
+    o: &mut u32,
+    m: &mut Meter,
+    mut f: impl FnMut(u32, &mut u32, &mut Meter) -> bool,
+) {
+    let end = node.wrapping_add(a.size(node));
+    let (mut c, mut steps) = (node + 1, 0u32);
+    while c < end {
+        steps += 1;
+        if steps > fuel::KIDS {
             *o |= ovf::FUEL;
             break;
         }
-        let list = c;
-        c = c.wrapping_add(a.size(list));
-        if a.kind(list) != kk(k::ITEM_LIST) {
+        let cur = c;
+        c = c.wrapping_add(a.size(cur));
+        if f(cur, o, m) {
+            break;
+        }
+    }
+    m.note(class::KIDS, steps);
+}
+
+/// Walks nodes of a `USE` subtree `use_node` in pre-order under `fuel::KIDS`, calling `f(leaf, o, m)` on non-group
+/// `USE_TREE` nodes whose `F_GLOB` bit matches `glob_filter` (`None` = both).
+#[inline]
+fn walk_use_leaves(
+    a: &Arena<'_>,
+    use_node: u32,
+    glob_filter: Option<bool>,
+    o: &mut u32,
+    m: &mut Meter,
+    mut f: impl FnMut(u32, &mut u32, &mut Meter) -> bool,
+) -> bool {
+    let uend = use_node.wrapping_add(a.size(use_node));
+    let (mut lf, mut fi, mut hit) = (use_node + 1, 0u32, false);
+    while lf < uend {
+        fi += 1;
+        if fi > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let leaf = lf;
+        lf += 1;
+        if a.kind(leaf) != kk(k::USE_TREE) {
             continue;
         }
-        let lend = list.wrapping_add(a.size(list));
-        let mut i = list + 1;
-        let mut fi = 0u32;
-        while i < lend {
-            fi += 1;
-            if fi > fuel::KIDS {
-                *o |= ovf::FUEL;
-                break;
-            }
-            let cur = i;
-            i = i.wrapping_add(a.size(cur));
+        let fl = a.flags(leaf);
+        if fl & k::F_GROUP != 0 || glob_filter.is_some_and(|g| (fl & k::F_GLOB != 0) != g) {
+            continue;
+        }
+        if f(leaf, o, m) {
+            hit = true;
+            break;
+        }
+    }
+    m.note(class::KIDS, fi);
+    hit
+}
+
+/// `foreign_item`: the item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values,
+/// `type`s types); 0 if none.
+fn foreign_item(a: &Arena<'_>, d0: &[[u32; 4]], eb: u32, name: u32, ns: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let mut r = 0u32;
+    walk_kids(a, eb, o, m, |list, o, m| {
+        if a.kind(list) != kk(k::ITEM_LIST) {
+            return false;
+        }
+        walk_kids(a, list, o, m, |cur, _, m| {
             let x = a.kind(cur);
             let ok = if ns == NS_VALUE {
                 x == kk(k::FN) || x == kk(k::STATIC)
@@ -58,60 +106,39 @@ fn foreign_item(a: &Arena<'_>, d0: &[[u32; 4]], eb: u32, name: u32, ns: u32, o: 
                 let d = def_of_node0(d0, cur, m);
                 if d != NONE {
                     r = res::make(res::DEF, d);
-                    break;
+                    return true;
                 }
             }
-        }
-        m.note(class::KIDS, fi);
-    }
-    m.note(class::KIDS, f);
+            false
+        });
+        r != 0
+    });
     r
 }
 
 /// `block_item`: the item declared directly in block `blk` named `name`, in namespace `ns`, or an item of an `extern`
 /// block declared there (`extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`).
 fn block_item(a: &Arena<'_>, d0: &[[u32; 4]], blk: u32, name: u32, ns: u32, o: &mut u32, m: &mut Meter) -> u32 {
-    let end = blk.wrapping_add(a.size(blk));
-    let mut c = blk + 1;
-    let (mut f, mut r) = (0u32, 0u32);
-    while c < end {
-        f += 1;
-        if f > fuel::KIDS {
-            *o |= ovf::FUEL;
-            break;
-        }
-        let cur = c;
-        c = c.wrapping_add(a.size(cur));
+    let mut r = 0u32;
+    walk_kids(a, blk, o, m, |cur, o, m| {
         if a.kind(cur) == kk(k::EXTERN_BLOCK) {
             r = foreign_item(a, d0, cur, name, ns, o, m);
-            if r != 0 {
-                break;
-            }
-            continue;
+            return r != 0;
         }
         if a.payload[cur as usize] != name {
-            continue;
+            return false;
         }
         let x = a.kind(cur);
-        let ok = if ns == NS_TYPE {
-            is_type_item(x)
-        } else if ns == NS_VALUE {
-            x == kk(k::FN)
-                || x == kk(k::CONST)
-                || x == kk(k::STATIC)
-                || (x == kk(k::STRUCT) && a.flags(cur) & k::F_NAMED == 0)
-        } else {
-            false
-        };
+        let ok = (ns == NS_TYPE && is_type_item(x)) || (ns == NS_VALUE && is_val_item(a, cur, x));
         if ok {
             let d = def_of_node0(d0, cur, m);
             if d != NONE {
                 r = res::make(res::DEF, d);
-                break;
+                return true;
             }
         }
-    }
-    m.note(class::KIDS, f);
+        false
+    });
     r
 }
 
@@ -183,18 +210,9 @@ const BS_ALL: u32 = 31;
 
 /// `block_scope_mask`: bitmask of scope items/uses declared directly in block `blk` (0 when none).
 pub(super) fn block_scope_mask(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Meter) -> u32 {
-    let end = blk.wrapping_add(a.size(blk));
-    let mut c = blk + 1;
-    let (mut f, mut mask) = (0u32, 0u32);
-    while c < end {
-        f += 1;
-        if f > fuel::KIDS {
-            *o |= ovf::FUEL;
-            mask = BS_ALL;
-            break;
-        }
-        let cur = c;
-        c = c.wrapping_add(a.size(cur));
+    let mut mask = 0u32;
+    let prev_o = *o;
+    walk_kids(a, blk, o, m, |cur, o, m| {
         let x = a.kind(cur);
         if x == kk(k::EXTERN_BLOCK) {
             mask |= BS_TYPE | BS_VAL;
@@ -202,49 +220,28 @@ pub(super) fn block_scope_mask(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Met
             mask |= BS_EXT;
         } else if x == kk(k::USE) {
             if mask & (BS_USE_EXPL | BS_USE_GLOB) != (BS_USE_EXPL | BS_USE_GLOB) {
-                let uend = cur.wrapping_add(a.size(cur));
-                let mut lf = cur + 1;
-                let mut fi = 0u32;
-                while lf < uend {
-                    fi += 1;
-                    if fi > fuel::KIDS {
-                        *o |= ovf::FUEL;
-                        mask |= BS_USE_EXPL | BS_USE_GLOB;
-                        break;
-                    }
-                    let leaf = lf;
-                    lf += 1;
-                    if a.kind(leaf) != kk(k::USE_TREE) {
-                        continue;
-                    }
-                    let fl = a.flags(leaf);
-                    if fl & k::F_GROUP != 0 {
-                        continue;
-                    }
-                    mask |= if fl & k::F_GLOB != 0 { BS_USE_GLOB } else { BS_USE_EXPL };
-                    if mask & (BS_USE_EXPL | BS_USE_GLOB) == (BS_USE_EXPL | BS_USE_GLOB) {
-                        break;
-                    }
+                let before = *o;
+                walk_use_leaves(a, cur, None, o, m, |leaf, _, _| {
+                    mask |= if a.flags(leaf) & k::F_GLOB != 0 { BS_USE_GLOB } else { BS_USE_EXPL };
+                    mask & (BS_USE_EXPL | BS_USE_GLOB) == (BS_USE_EXPL | BS_USE_GLOB)
+                });
+                if (*o & !before) & ovf::FUEL != 0 {
+                    mask |= BS_USE_EXPL | BS_USE_GLOB;
                 }
-                m.note(class::KIDS, fi);
             }
         } else {
             if is_type_item(x) {
                 mask |= BS_TYPE;
             }
-            if x == kk(k::FN)
-                || x == kk(k::CONST)
-                || x == kk(k::STATIC)
-                || (x == kk(k::STRUCT) && a.flags(cur) & k::F_NAMED == 0)
-            {
+            if is_val_item(a, cur, x) {
                 mask |= BS_VAL;
             }
         }
-        if mask == BS_ALL {
-            break;
-        }
+        mask == BS_ALL
+    });
+    if (*o & !prev_o) & ovf::FUEL != 0 {
+        mask = BS_ALL;
     }
-    m.note(class::KIDS, f);
     mask
 }
 
@@ -372,79 +369,45 @@ fn resolve_block_use_segs(
             }
             break;
         }
-        // Check explicit (non-glob) `use` items in `blocks[..cur_nb]` binding `cur[0]`, splicing their target words
-        // before `cur[1..n]` (`use $crate::proc::overloads; use overloads::regular::Regular;` in `naga`).
         let mut found_use = false;
         let mut q = cur_nb;
-        'blocks: while q > 0 && !found_use {
+        while q > 0 && !found_use {
             let (blk, bm) = blocks[q - 1];
-            if bm & BS_USE_EXPL == 0 {
-                q -= 1;
-                continue;
+            if bm & BS_USE_EXPL != 0 {
+                walk_kids(a, blk, o, m, |cur_stmt, o, m| {
+                    if a.kind(cur_stmt) != kk(k::USE) {
+                        return false;
+                    }
+                    found_use = walk_use_leaves(a, cur_stmt, Some(false), o, m, |leaf, o, m| {
+                        if leaf == skip {
+                            return false;
+                        }
+                        let alias = a.payload[leaf as usize];
+                        if alias == sym::UNDERSCORE || (alias != NONE && alias != cur[0]) {
+                            return false;
+                        }
+                        let (sw2, cnt2) = use_words(t, a, leaf, cr, o, m);
+                        if cnt2 == 0 {
+                            return false;
+                        }
+                        let bound = if alias != NONE { alias } else { sw2[cnt2 - 1] };
+                        if bound != cur[0] || (cnt2 == 1 && sw2[0] == cur[0]) || cnt2 + n - 1 > PATH_MAX_SEGS {
+                            return false;
+                        }
+                        let shift = cnt2 - 1;
+                        for j in (1..n).rev() {
+                            cur[j + shift] = cur[j];
+                        }
+                        cur[..cnt2].copy_from_slice(&sw2[..cnt2]);
+                        n = cnt2 + n - 1;
+                        cur_nb = q;
+                        skip = leaf;
+                        expanded = true;
+                        true
+                    });
+                    found_use
+                });
             }
-            let end = blk.wrapping_add(a.size(blk));
-            let mut c = blk + 1;
-            let mut fo = 0u32;
-            while c < end && !found_use {
-                fo += 1;
-                if fo > fuel::KIDS {
-                    *o |= ovf::FUEL;
-                    break;
-                }
-                let cur_stmt = c;
-                c = c.wrapping_add(a.size(cur_stmt));
-                if a.kind(cur_stmt) != kk(k::USE) {
-                    continue;
-                }
-                let uend = cur_stmt.wrapping_add(a.size(cur_stmt));
-                let mut lf2 = cur_stmt + 1;
-                let mut fi = 0u32;
-                while lf2 < uend {
-                    fi += 1;
-                    if fi > fuel::KIDS {
-                        *o |= ovf::FUEL;
-                        break;
-                    }
-                    let leaf = lf2;
-                    lf2 += 1;
-                    if leaf == skip {
-                        continue;
-                    }
-                    if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != 0 {
-                        continue;
-                    }
-                    let alias = a.payload[leaf as usize];
-                    if alias == sym::UNDERSCORE || (alias != NONE && alias != cur[0]) {
-                        continue;
-                    }
-                    let (sw2, cnt2) = use_words(t, a, leaf, cr, o, m);
-                    if cnt2 == 0 {
-                        continue;
-                    }
-                    let bound = if alias != NONE { alias } else { sw2[cnt2 - 1] };
-                    if bound != cur[0] {
-                        continue;
-                    }
-                    if (cnt2 == 1 && sw2[0] == cur[0]) || cnt2 + n - 1 > PATH_MAX_SEGS {
-                        continue;
-                    }
-                    let shift = cnt2 - 1;
-                    for j in (1..n).rev() {
-                        cur[j + shift] = cur[j];
-                    }
-                    cur[..cnt2].copy_from_slice(&sw2[..cnt2]);
-                    n = cnt2 + n - 1;
-                    cur_nb = q;
-                    skip = leaf;
-                    expanded = true;
-                    found_use = true;
-                    m.note(class::KIDS, fi);
-                    m.note(class::KIDS, fo);
-                    break 'blocks;
-                }
-                m.note(class::KIDS, fi);
-            }
-            m.note(class::KIDS, fo);
             q -= 1;
         }
         if !found_use {
@@ -504,93 +467,60 @@ fn block_use(
     m: &mut Meter,
 ) -> u32 {
     let Some(&(blk, _)) = blocks.last() else { return 0 };
-    let end = blk.wrapping_add(a.size(blk));
-    let mut c = blk + 1;
-    let (mut fo, mut r) = (0u32, 0u32);
-    'items: while c < end {
-        fo += 1;
-        if fo > fuel::KIDS {
-            *o |= ovf::FUEL;
-            break;
-        }
-        let cur = c;
-        c = c.wrapping_add(a.size(cur));
+    let mut r = 0u32;
+    walk_kids(a, blk, o, m, |cur, o, m| {
         if a.kind(cur) != kk(k::USE) {
-            continue;
+            return false;
         }
-        let uend = cur.wrapping_add(a.size(cur));
-        let mut lf = cur + 1;
-        let mut fi = 0u32;
-        while lf < uend {
-            fi += 1;
-            if fi > fuel::KIDS {
-                *o |= ovf::FUEL;
-                break;
-            }
-            let leaf = lf;
-            lf += 1;
-            let want = if glob { k::F_GLOB } else { 0 };
-            if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != want {
-                continue;
-            }
+        walk_use_leaves(a, cur, Some(glob), o, m, |leaf, o, m| {
             let (sw, cnt) = use_words(t, a, leaf, cr, o, m);
             if cnt == 0 {
-                continue;
+                return false;
             }
             if glob {
                 let p = resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, NS_TYPE, ed, o, m);
                 if p.rest != 0 || res::class(p.res) != res::DEF {
-                    continue;
+                    return false;
                 }
                 let cont = t.d1[res::payload(p.res) as usize][1];
                 if cont == NONE {
-                    continue;
+                    return false;
                 }
                 let l = t.look_in(cont, ns, name, NONE, [NONE; 3], mm, o, m);
                 if l.status == LK_FOUND && l.res != 0 && l.res != ABSENT && res::class(l.res) != res::ERR {
                     r = l.res;
-                    m.note(class::KIDS, fi);
-                    break 'items;
+                    return true;
                 }
-                continue;
+                return false;
             }
             let alias = a.payload[leaf as usize];
             let bound = if alias != NONE { alias } else { sw[cnt - 1] };
             if bound != name || alias == sym::UNDERSCORE {
-                continue;
+                return false;
             }
             let p = resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, ns, ed, o, m);
             if p.res != 0 && res::class(p.res) != res::ERR {
                 r = p.res;
-                m.note(class::KIDS, fi);
-                break 'items;
+                return true;
             }
-        }
-        m.note(class::KIDS, fi);
-    }
-    m.note(class::KIDS, fo);
+            false
+        })
+    });
     r
 }
 
 /// `param_pattern`: the pattern of parameter `pr` (its first child of a pattern kind), or `NONE`.
 pub(super) fn param_pattern(a: &Arena<'_>, pr: u32, o: &mut u32, m: &mut Meter) -> u32 {
-    let end = pr.wrapping_add(a.size(pr));
-    let mut c = pr + 1;
-    let (mut f, mut r) = (0u32, NONE);
-    while c < end {
-        f += 1;
-        if f > fuel::KIDS {
-            *o |= ovf::FUEL;
-            break;
-        }
+    let mut r = NONE;
+    walk_kids(a, pr, o, m, |c, _, _| {
         let x = a.kind(c);
         if x >= kk(k::PAT_WILD) && x <= kk(k::PAT_CONST) {
             r = c;
-            break;
+            true
+        } else {
+            false
         }
-        c = c.wrapping_add(a.size(c));
-    }
-    m.note(class::KIDS, f);
+    });
     r
 }
 
@@ -620,22 +550,13 @@ pub(super) fn node_words(t: &Tab<'_>, a: &Arena<'_>, i: u32, x: u32, cr: u32, o:
         wd.sw[0] = seg::ROOT;
         wd.cnt = 1;
     }
-    let e2 = i.wrapping_add(a.size(i));
-    let mut c = i + 1;
-    let mut f = 0;
-    while c < e2 {
-        f += 1;
-        if f > fuel::KIDS {
-            *o |= ovf::FUEL;
-            break;
-        }
+    walk_kids(a, i, o, m, |c, _, _| {
         if a.kind(c) == kk(k::PATH_SEG) && wd.cnt < PATH_MAX_SEGS {
             wd.sw[wd.cnt] = seg_word(a, t.wk, cr, c);
             wd.cnt += 1;
         }
-        c = c.wrapping_add(a.size(c));
-    }
-    m.note(class::KIDS, f);
+        false
+    });
     wd.qself = (x == kk(k::TY_PATH) || x == kk(k::E_PATH) || x == kk(k::PAT_PATH)) && fl & k::F_QSELF != 0;
     wd.nt = a.payload[i as usize];
     if wd.qself && global {

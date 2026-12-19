@@ -3,14 +3,12 @@
 //! graph and signatures (`sig`), then bitset dataflow (`flow`: liveness, loans in scope, maybe-moved,
 //! ever-initialized) and the checks at every point (`check`), with rustc's error codes.
 
-pub mod batch;
 pub mod build;
 mod build_ctl;
 mod build_expr;
 mod build_pat;
 pub mod check;
 pub mod flow;
-pub mod gpu;
 pub mod ir;
 pub mod show;
 pub mod sig;
@@ -208,20 +206,42 @@ pub fn group(errors: &mut Vec<Error>) {
 /// Checks `bodies[i]` for every `i` with `which[i]`, on `threads` threads (bodies dealt in chunks by index, so the
 /// result does not depend on timing).
 pub fn check_all(cx: &Cx<'_>, bodies: &[Arc<TypedBody>], which: &[bool], threads: usize) -> (Vec<BodyErrors>, Stats) {
+    check_all_qos(cx, bodies, which, threads, None)
+}
+
+/// Like [`check_all`], optionally running workers at `Qos::Default` until `promote_qos` becomes `true`, then promoting
+/// to `Qos::UserInitiated`.
+pub fn check_all_qos(
+    cx: &Cx<'_>,
+    bodies: &[Arc<TypedBody>],
+    which: &[bool],
+    threads: usize,
+    promote_qos: Option<&std::sync::atomic::AtomicBool>,
+) -> (Vec<BodyErrors>, Stats) {
+    use concorde_cpu::Qos;
+    use std::sync::atomic::Ordering;
     let threads = threads.max(1);
-    let chunk = 64;
+    const CHUNK: usize = 64;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let run_worker = || {
+        let mut promoted = promote_qos.is_none_or(|f| f.load(Ordering::Acquire));
+        if promote_qos.is_some() {
+            if promoted { Qos::UserInitiated } else { Qos::Default }.set_current();
+        }
         let mut sc = Scratch::default();
         let mut st = Stats::default();
         let mut out = vec![];
         loop {
-            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let lo = c * chunk;
+            if !promoted && promote_qos.is_some_and(|f| f.load(Ordering::Acquire)) {
+                Qos::UserInitiated.set_current();
+                promoted = true;
+            }
+            let c = next.fetch_add(1, Ordering::Relaxed);
+            let lo = c * CHUNK;
             if lo >= bodies.len() {
                 break;
             }
-            for i in lo..(lo + chunk).min(bodies.len()) {
+            for i in lo..(lo + CHUNK).min(bodies.len()) {
                 if !which.get(i).copied().unwrap_or(false) {
                     st.skipped += 1;
                     continue;

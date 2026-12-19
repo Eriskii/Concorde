@@ -7,6 +7,22 @@ use crate::shaderdefs::NONE;
 use crate::tree::{TokenInput, TokenTrees};
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, ops, scan};
 
+macro_rules! bind {
+    ($b:expr; $($rest:tt)+) => {{ let mut _s: usize = 0; $crate::pass::bind!(@m $b, _s; $($rest)+); let _ = _s; }};
+    ($b:expr, $start:expr; $($rest:tt)+) => {{ let mut _s: usize = $start; $crate::pass::bind!(@m $b, _s; $($rest)+); let _ = _s; }};
+    (@m $b:expr, $i:expr;) => {};
+    (@m $b:expr, $i:expr; (bytes $v:expr) $(, $($rest:tt)*)?) => {
+        $b.set_bytes($i, $v); $i += 1; $crate::pass::bind!(@m $b, $i; $($($rest)*)?);
+    };
+    (@m $b:expr, $i:expr; (off $buf:expr, $off:expr) $(, $($rest:tt)*)?) => {
+        $b.set_buffer_offset($i, $buf, $off); $i += 1; $crate::pass::bind!(@m $b, $i; $($($rest)*)?);
+    };
+    (@m $b:expr, $i:expr; $buf:expr $(, $($rest:tt)*)?) => {
+        $b.set_buffer($i, $buf); $i += 1; $crate::pass::bind!(@m $b, $i; $($($rest)*)?);
+    };
+}
+pub(crate) use bind;
+
 /// The node pool: struct-of-arrays of records written by the parser threads in creation order.
 pub(crate) struct Pool {
     pub cap: usize,
@@ -215,28 +231,13 @@ impl Parser {
             p.arm_fuel();
         }
         batch.bind_pipeline(ctx.pipeline("syn_parse_plan"));
-        batch.set_buffer(0, &p.lvl);
-        batch.set_buffer(1, &p.ctl);
-        batch.set_buffer(2, &p.args);
-        batch.set_bytes(3, &[level as u32, inp.lim.unit_cap as u32]);
+        bind!(batch; &p.lvl, &p.ctl, &p.args, (bytes &[level as u32, inp.lim.unit_cap as u32]));
         batch.dispatch_threads(1, 1);
         let Some(params) = params else { return };
         batch.bind_pipeline(ctx.pipeline("syn_parse"));
-        batch.set_buffer(0, &trees.class);
-        batch.set_buffer(1, tokens.aux);
-        batch.set_buffer(2, &trees.tree_match);
-        batch.set_buffer(3, &self.prog);
-        batch.set_buffer(4, &self.sets);
-        batch.set_buffer(5, &p.uq);
-        batch.set_buffer(6, &p.ctl);
-        batch.set_buffer(7, &p.stack);
+        bind!(batch; &trees.class, tokens.aux, &trees.tree_match, &self.prog, &self.sets, &p.uq, &p.ctl, &p.stack);
         pool.bind(batch, 8);
-        batch.set_buffer(13, &p.uerr);
-        batch.set_buffer(14, &p.lvl);
-        batch.set_buffer(15, &self.jt);
-        batch.set_buffer(16, &p.ustat);
-        batch.set_bytes(17, params);
-        batch.set_buffer(18, tokens.flags);
+        bind!(batch, 13; &p.uerr, &p.lvl, &self.jt, &p.ustat, (bytes params), tokens.flags);
         batch.dispatch_threadgroups_indirect(&p.args, 3 * level, PARSE_TG);
     }
 
@@ -259,16 +260,10 @@ impl Parser {
         }
         let pcap = pool.cap as u32;
         batch.bind_pipeline(ctx.pipeline("syn_arena_plan"));
-        batch.set_buffer(0, &p.ctl);
-        batch.set_buffer(1, &p.arena_args);
-        batch.set_bytes(2, &pcap);
+        bind!(batch; &p.ctl, &p.arena_args, (bytes &pcap));
         batch.dispatch_threads(1, 1);
         batch.bind_pipeline(ctx.pipeline("syn_count_records"));
-        batch.set_buffer(0, &pool.head);
-        batch.set_buffer(1, &pool.tok);
-        batch.set_buffer(2, &p.counts);
-        batch.set_buffer(3, &p.ctl);
-        batch.set_bytes(4, &[pcap, first_rec as u32]);
+        bind!(batch; &pool.head, &pool.tok, &p.counts, &p.ctl, (bytes &[pcap, first_rec as u32]));
         batch.dispatch_threadgroups_indirect(&p.arena_args, 0, 256);
         scan::encode_scan_u32_total(ctx, batch, &p.counts, &p.scan, &p.total, n + 1)
     }
@@ -286,27 +281,12 @@ impl Parser {
         let pcap = pool.cap as u32;
         let caps = [pcap, nodes_cap as u32];
         batch.bind_pipeline(ctx.pipeline("syn_rec_pos"));
-        batch.set_buffer(0, &pool.head);
-        batch.set_buffer(1, &pool.pref);
-        batch.set_buffer(2, &pool.tok);
-        batch.set_buffer(3, &p.scan);
-        batch.set_buffer(4, &pool.at);
-        batch.set_buffer(5, &p.ctl);
-        batch.set_bytes(6, &pcap);
+        bind!(batch; &pool.head, &pool.pref, &pool.tok, &p.scan, &pool.at, &p.ctl, (bytes &pcap));
         batch.dispatch_threadgroups_indirect(&p.arena_args, 0, 256);
         batch.bind_pipeline(ctx.pipeline("syn_relocate"));
-        for (i, b) in [&pool.head, &pool.pref, &pool.tok, &pool.thi, &pool.pay, &pool.at].into_iter().enumerate() {
-            batch.set_buffer(i, b);
-        }
-        batch.set_buffer(6, &p.scan);
-        for (i, b) in [&ast.head, &ast.parent, &ast.size, &ast.tok_lo, &ast.tok_hi, &ast.payload, &ast.rec]
-            .into_iter()
-            .enumerate()
-        {
-            batch.set_buffer(7 + i, b);
-        }
-        batch.set_buffer(14, &p.ctl);
-        batch.set_bytes(15, &caps);
+        bind!(batch; &pool.head, &pool.pref, &pool.tok, &pool.thi, &pool.pay, &pool.at, &p.scan,
+            &ast.head, &ast.parent, &ast.size, &ast.tok_lo, &ast.tok_hi, &ast.payload, &ast.rec,
+            &p.ctl, (bytes &caps));
         batch.dispatch_threadgroups_indirect(&p.arena_args, 0, 256);
     }
 

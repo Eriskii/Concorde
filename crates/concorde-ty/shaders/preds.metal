@@ -65,10 +65,6 @@ TY_INLINE uint w_out(thread const PCtx& c, uint node) {
     return w == NONE ? 0u : c.out[w];
 }
 
-TY_INLINE bool is_sizedness(thread const PCtx& c, uint t) {
-    return t != NONE && (t == c.lang[0] || t == c.lang[1] || t == c.lang[2]);
-}
-
 // Out-of-line read-only context (no `thread` pointer) and return struct (by-value `TyFuel`: docs/GPU-SAFETY.md).
 struct SizedCtx {
     device const uint* head;
@@ -84,6 +80,11 @@ struct PredU32F {
     uint v;
     TyFuel tf;
 };
+
+TY_INLINE SizedCtx sized_ctx(thread const PCtx& c) {
+    return {c.head, c.size, c.ppos, c.pres, c.pflags,
+            {c.nt.ekey, c.nt.eval, c.nt.seg, c.nt.d1, c.nt.d0, c.nt.sb}, c.lang};
+}
 
 TY_INLINE bool is_sizedness_lang(device const uint* lang, uint t) {
     return t != NONE && (t == lang[0] || t == lang[1] || t == lang[2]);
@@ -147,9 +148,7 @@ __attribute__((noinline)) PredU32F sizedness_of_bounds_ool(
 }
 
 TY_INLINE uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, uint where_owner, uint pdef_node) {
-    SizedCtx sc = {c.head, c.size, c.ppos, c.pres, c.pflags,
-                   {c.nt.ekey, c.nt.eval, c.nt.seg, c.nt.d1, c.nt.d0, c.nt.sb}, c.lang};
-    PredU32F r = sizedness_of_bounds_ool(sc, first_bound_parent, where_owner, pdef_node, *c.nt.fu);
+    PredU32F r = sizedness_of_bounds_ool(sized_ctx(c), first_bound_parent, where_owner, pdef_node, *c.nt.fu);
     *c.nt.fu = r.tf;
     return r.v;
 }
@@ -174,11 +173,18 @@ __attribute__((noinline)) PredU32F trait_self_sizedness_ool(thread const SizedCt
 }
 
 TY_INLINE uint trait_self_sizedness(thread const PCtx& c, uint trait_node) {
-    SizedCtx sc = {c.head, c.size, c.ppos, c.pres, c.pflags,
-                   {c.nt.ekey, c.nt.eval, c.nt.seg, c.nt.d1, c.nt.d0, c.nt.sb}, c.lang};
-    PredU32F r = trait_self_sizedness_ool(sc, trait_node, *c.nt.fu);
+    PredU32F r = trait_self_sizedness_ool(sized_ctx(c), trait_node, *c.nt.fu);
     *c.nt.fu = r.tf;
     return r.v;
+}
+
+TY_INLINE void put_implicit_sized(thread Rows& r, uint owner, uint tags, uint lang_def, uint src, uint self_ty) {
+    put_row(r, owner, PK_TRAIT, tags, 0u, 0u, lang_def, src);
+    if (r.emit && r.at + r.n - 1u < r.cap) {
+        uint i = r.at + r.n - 1u;
+        r.lsc[i * LK] = self_ty;
+        r.lreq[i] = uint2(i * LK, 1u);
+    }
 }
 
 // The projection `<.. as Trait>::name`: the list `[Self, args..]` of the trait that owns `name`, from the bound's own
@@ -310,37 +316,16 @@ TY_INLINE void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
             return;
         }
         uint sz = sizedness_of_bounds(c, s, owner, s);
-        if (sz == 2u) return;
-        put_row(r, owner, PK_TRAIT, 1u, 0u, 0u, c.lang[sz == 1u ? 1 : 0], s);
-        if (r.emit && r.at + r.n - 1u < r.cap) {
-            // The list is `[param type]`: written by the fixup kernel (it needs an interning round).
-            uint i = r.at + r.n - 1u;
-            r.lsc[i * LK] = c.pout[s];
-            r.lreq[i] = uint2(i * LK, 1u);
-        }
+        if (sz != 2u) put_implicit_sized(r, owner, 1u, c.lang[sz == 1u ? 1 : 0], s, c.pout[s]);
         return;
     }
     if (k == K_TRAIT) {
-        uint sz = trait_self_sizedness(c, s);
-        if (sz == 2u) return;
-        put_row(r, s, PK_TRAIT, 3u, 0u, 0u, c.lang[1], s);
-        if (r.emit && r.at + r.n - 1u < r.cap) {
-            uint i = r.at + r.n - 1u;
-            r.lsc[i * LK] = TY_SELF_PARAM;
-            r.lreq[i] = uint2(i * LK, 1u);
-        }
+        if (trait_self_sizedness(c, s) != 2u) put_implicit_sized(r, s, 3u, c.lang[1], s, TY_SELF_PARAM);
         return;
     }
     if (k == K_TYPE_ALIAS) {
         uint sz = sizedness_of_bounds(c, s, NONE, NONE);
-        if (sz == 2u) return;
-        uint self_ty = w_out(c, s);
-        put_row(r, s, PK_TRAIT, 4u, 0u, 0u, c.lang[sz == 1u ? 1 : 0], s);
-        if (r.emit && r.at + r.n - 1u < r.cap) {
-            uint i = r.at + r.n - 1u;
-            r.lsc[i * LK] = self_ty;
-            r.lreq[i] = uint2(i * LK, 1u);
-        }
+        if (sz != 2u) put_implicit_sized(r, s, 4u, c.lang[sz == 1u ? 1 : 0], s, w_out(c, s));
     }
 }
 

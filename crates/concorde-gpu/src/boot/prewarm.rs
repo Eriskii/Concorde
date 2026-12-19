@@ -80,12 +80,8 @@ impl LibBuild {
     /// lower-priority background prewarm work.
     pub(crate) fn wait(&self) -> Result<Built, String> {
         let mut helped_psos = false;
+        let mut st = self.lock();
         loop {
-            if let Some(job) = steal_for(self) {
-                run_job(job);
-                continue;
-            }
-            let mut st = self.lock();
             if st.done {
                 if let Some(e) = &st.error {
                     return Err(e.clone());
@@ -94,20 +90,24 @@ impl LibBuild {
                 let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
                 return Ok(Built { lib, compile_ms: st.compile_ms, psos });
             }
-            if st.psos_queued && !helped_psos {
-                helped_psos = true;
+            let can_steal = !st.psos_queued || !helped_psos;
+            if can_steal {
+                let psos_ready = st.psos_queued;
                 drop(st);
-                continue;
+                if let Some(job) = steal_for(self) {
+                    run_job(job);
+                    st = self.lock();
+                    continue;
+                }
+                if psos_ready {
+                    helped_psos = true;
+                }
+                st = self.lock();
+                if st.done || (st.psos_queued && !helped_psos) {
+                    continue;
+                }
             }
             st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
-            if st.done {
-                if let Some(e) = &st.error {
-                    return Err(e.clone());
-                }
-                let lib = st.lib.as_ref().ok_or("library missing")?.0.clone();
-                let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
-                return Ok(Built { lib, compile_ms: st.compile_ms, psos });
-            }
         }
     }
 }

@@ -86,71 +86,45 @@ impl Expander {
         }
         let mut p = Prep::default();
         self.pm_prep_attrs(&mut p);
-        if calls.len() >= 16 {
+        let inputs: Vec<Option<Vec<PmTok>>> = if calls.len() >= 16 {
             let _span = concorde_cpu::trace::span("pm_turn: prep bang inputs (parallel)");
-            const BLOCK: usize = 8;
-            let n = calls.len();
-            let mut inputs: Vec<Option<Vec<PmTok>>> = (0..n).map(|_| None).collect();
-            let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(inputs.as_mut_ptr());
-            let n_blocks = n.div_ceil(BLOCK);
-            let this: &Expander = &*self;
-            this.par_each(n_blocks, n * 4, |b| {
-                let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(n);
-                for idx in lo..hi {
-                    let (_, m, ref call) = calls[idx];
-                    let v = this
-                        .pm_decl_ref(m)
-                        .is_some_and(|d| d.kind == BANG)
-                        .then(|| this.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]));
-                    // SAFETY: block `b` exclusively owns `lo..hi` in `inputs`.
-                    unsafe { slot_ptr.write(idx, v) };
-                }
-            });
-            for ((node, m, call), input) in calls.iter().zip(inputs) {
-                let step = self.pm_prep_bang_with(&mut p, *node, *m, call, input);
-                p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
-            }
+            self.par_map_blocks(calls.len(), 8, calls.len() * 4, |idx| {
+                let (_, m, ref call) = calls[idx];
+                self.pm_decl_ref(m)
+                    .is_some_and(|d| d.kind == BANG)
+                    .then(|| self.pm_tokens(&[input::Piece::Run(call.args.0, call.args.1)]))
+            })
         } else {
-            for (node, m, call) in calls {
-                let step = self.pm_prep_bang_with(&mut p, *node, *m, call, None);
-                p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
-            }
+            (0..calls.len()).map(|_| None).collect()
+        };
+        for ((node, m, call), input) in calls.iter().zip(inputs) {
+            let step = self.pm_prep_bang_with(&mut p, *node, *m, call, input);
+            p.units.push(Unit::Bang { node: *node, m: *m, args: (call.args.0 as u32, call.args.1 as u32), step });
         }
         let defer_bodies = self.opts.defer_bodies;
         let mut builtin_gens: Vec<Result<Option<Gen>, String>> = Vec::with_capacity(derives.len());
-        if derives.len() >= 4 {
-            let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
-            self.prescan_uses();
-            const BLOCK: usize = 4;
-            let n = derives.len();
-            type DerivePrep = (Vec<(u32, u32)>, Vec<Vec<PmTok>>, Result<Option<Gen>, String>);
-            let mut prepped: Vec<DerivePrep> = (0..n).map(|_| (vec![], vec![], Ok(None))).collect();
-            let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(prepped.as_mut_ptr());
-            let n_blocks = n.div_ceil(BLOCK);
-            let this: &Expander = &*self;
-            this.par_each(n_blocks, n * 16, |b| {
-                let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(n);
+        if !derives.is_empty() {
+            let prep_one = |memo: &mut crate::driver::scope::ResolveCtxMemo, item: u32| {
+                let (custom_idxs, pm_list, inputs) = self.pm_derive_inputs(item, Some(memo));
+                let bgen = generate_with_custom(self, item, defer_bodies, &custom_idxs);
+                (pm_list, inputs, bgen)
+            };
+            let prepped = if derives.len() >= 4 {
+                let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
+                self.prescan_uses();
+                self.par_map_blocks_with(
+                    derives.len(),
+                    4,
+                    derives.len() * 16,
+                    crate::driver::scope::ResolveCtxMemo::default,
+                    |memo, idx| prep_one(memo, derives[idx]),
+                )
+            } else {
                 let mut memo = crate::driver::scope::ResolveCtxMemo::default();
-                for idx in lo..hi {
-                    let item = derives[idx];
-                    let (custom_idxs, pm_list, inputs) = this.pm_derive_inputs(item, Some(&mut memo));
-                    let bgen = generate_with_custom(this, item, defer_bodies, &custom_idxs);
-                    // SAFETY: block `b` exclusively owns `lo..hi` in `prepped`.
-                    unsafe { slot_ptr.write(idx, (pm_list, inputs, bgen)) };
-                }
-            });
+                derives.iter().map(|&item| prep_one(&mut memo, item)).collect()
+            };
             for (slot, (&item, (pm_list, inputs, bgen))) in derives.iter().zip(prepped).enumerate() {
                 builtin_gens.push(bgen);
-                let u = self.pm_finish_derive(&mut p, item, pm_list, inputs, false, Some(slot));
-                p.units.push(u);
-            }
-        } else if !derives.is_empty() {
-            let mut memo = crate::driver::scope::ResolveCtxMemo::default();
-            for (slot, &item) in derives.iter().enumerate() {
-                let (custom_idxs, pm_list, inputs) = self.pm_derive_inputs(item, Some(&mut memo));
-                builtin_gens.push(generate_with_custom(self, item, defer_bodies, &custom_idxs));
                 let u = self.pm_finish_derive(&mut p, item, pm_list, inputs, false, Some(slot));
                 p.units.push(u);
             }
@@ -433,29 +407,26 @@ impl Expander {
     /// Appends one pre-lexed builtin derive from `BatchedBuiltins` in exact `derives_on_cpu` order.
     fn pm_apply_builtin(&mut self, item: u32, slot: usize, batched: &mut BatchedBuiltins) -> (Out, bool) {
         let at = self.toks.len() as u32;
-        let Some(entry) = batched.entries[slot].take() else {
-            return (Out::new(at, at, item, NO_NODE, 0, 0, (0, 0)), true);
-        };
+        let empty = |ctx| Out::new(at, at, item, NO_NODE, 0, ctx, (0, 0));
+        let Some(entry) = batched.entries[slot].take() else { return (empty(0), true) };
         match entry {
-            Ok(None) => (Out::new(at, at, item, NO_NODE, 0, 0, (0, 0)), true),
+            Ok(None) => (empty(0), true),
             Err(msg) => {
                 self.diags.push(Diag { node: item, msg });
-                (Out::new(at, at, item, NO_NODE, 0, 0, (0, 0)), false)
+                (empty(0), false)
             }
             Ok(Some((lex_idx, bodies))) => {
                 let call_tok = self.arena.tok_lo[item as usize];
                 let call_ctx = self.toks.ctx[call_tok as usize];
                 let ctx =
                     self.hyg.begin(batched.bi_clone, crate::hygiene::TRANSP_SEMI, &[0], call_tok, call_ctx).1;
-                let Some(j) = lex_idx else {
-                    return (Out::new(at, at, item, NO_NODE, 0, ctx, (0, 0)), true);
-                };
+                let Some(j) = lex_idx else { return (empty(ctx), true) };
                 let out = match &batched.lexed {
                     Ok(Some(out)) => out,
-                    Ok(None) => return (Out::new(at, at, item, NO_NODE, 0, ctx, (0, 0)), true),
+                    Ok(None) => return (empty(ctx), true),
                     Err(msg) => {
                         self.diags.push(Diag { node: item, msg: msg.clone() });
-                        return (Out::new(at, at, item, NO_NODE, 0, 0, (0, 0)), false);
+                        return (empty(0), false);
                     }
                 };
                 let (b0, b1) = (batched.fs[j] as usize, batched.fs[j + 1] as usize);
@@ -487,7 +458,7 @@ impl Expander {
                         let q = t0 + off;
                         let kd = okind[q];
                         let raw_a = oaux[q];
-                        let aux = if kd == kind::IDENT || kd == kind::LIFETIME || (kind::is_lit(kd) && raw_a != NO_SYM) {
+                        let aux = if crate::tok::Toks::is_sym(kd, raw_a) {
                             let mapped = if (raw_a as usize) < batched.sym_map.len() {
                                 let cached = batched.sym_map[raw_a as usize];
                                 if cached != NO_NODE {

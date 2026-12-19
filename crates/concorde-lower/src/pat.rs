@@ -224,7 +224,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn deref_ref_pl(&mut self, pl: Pl, ty: u32, msg: &str) -> R<(Pl, u32)> {
+    pub(crate) fn deref_ref_pl(&mut self, pl: Pl, ty: u32, msg: &str) -> R<(Pl, u32)> {
         let pt = self.cx.pointee(ty).ok_or(msg)?;
         let tl = self.tl(ty)?;
         let v = self.load_v(pl, &tl);
@@ -340,6 +340,21 @@ impl Fx<'_, '_, '_> {
         out
     }
 
+    pub(crate) fn is_rest_pat(&self, p: u32) -> bool {
+        self.nk(p) == k::PAT_REST
+            || (self.nk(p) == k::PAT_IDENT && self.kids(p).first().is_some_and(|&c| self.nk(c) == k::PAT_REST))
+    }
+
+    pub(crate) fn tuple_struct_def(&mut self, pat: u32, ty: u32) -> R<u32> {
+        match self.pat_def(pat) {
+            Some(d) => Ok(d),
+            None if self.cx.tkind(ty) == tk::ADT && self.cx.w.kind(self.cx.ent(ty)[1]) == dk::STRUCT => {
+                Ok(self.cx.ent(ty)[1])
+            }
+            None => Err("tuple-struct pattern path".into()),
+        }
+    }
+
     pub fn test_pat(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         let (pl, ty) = self.peel(pat, pl, ty)?;
         // A scrutinee of type `!` (`match return 1 { 2 => .. }`) is never reached.
@@ -369,13 +384,7 @@ impl Fx<'_, '_, '_> {
                 let (vi, pats) = if self.nk(pat) == k::PAT_TUPLE {
                     (0, self.kids(pat).to_vec())
                 } else {
-                    let def = match self.pat_def(pat) {
-                        Some(d) => d,
-                        None if self.cx.tkind(ty) == tk::ADT && self.cx.w.kind(self.cx.ent(ty)[1]) == dk::STRUCT => {
-                            self.cx.ent(ty)[1]
-                        }
-                        None => return Err("tuple-struct pattern path".into()),
-                    };
+                    let def = self.tuple_struct_def(pat, ty)?;
                     let vi = self.cx.variant_of_def(def);
                     self.test_variant(pl, ty, vi, fail)?;
                     (vi, self.sub_pats(pat))
@@ -718,11 +727,7 @@ impl Fx<'_, '_, '_> {
     fn test_slice(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         let (et, n, len) = self.slice_parts(pl, ty)?;
         let pats = self.kids(pat);
-        let is_rest = |s: &Self, p: u32| {
-            s.nk(p) == k::PAT_REST
-                || (s.nk(p) == k::PAT_IDENT && s.kids(p).first().is_some_and(|&c| s.nk(c) == k::PAT_REST))
-        };
-        let rest = pats.iter().position(|&p| is_rest(self, p));
+        let rest = pats.iter().position(|&p| self.is_rest_pat(p));
         let fixed = pats.len() - rest.is_some() as usize;
         if let Some(len) = len {
             let c = self.konst(TY_I64, fixed as u64);

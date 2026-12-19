@@ -94,20 +94,35 @@ fn int_lit_bytes(raw: &[u8]) -> Option<u64> {
     u64::from_str_radix(digits, radix).ok()
 }
 
+/// Applies one `repr(..)` token sequence to `r` via zero-allocation byte slice lookup.
+fn apply_repr_bytes<'a>(len: usize, tok: impl Fn(usize) -> &'a [u8], r: &mut Repr) {
+    let num = |i: usize| (i + 2 < len).then(|| int_lit_bytes(tok(i + 2))).flatten();
+    for i in 0..len {
+        match tok(i) {
+            b"C" => r.c = true,
+            b"transparent" => r.transparent = true,
+            b"simd" => r.simd = true,
+            b"packed" => {
+                let n = if i + 1 < len && tok(i + 1) == b"(" { num(i).unwrap_or(1) } else { 1 };
+                r.pack = Some(r.pack.map_or(n, |p| p.min(n)));
+            }
+            b"align" => r.align = r.align.max(num(i)),
+            s => {
+                if let Some(it) = int_type_bytes(s) {
+                    r.int = Some(it);
+                }
+            }
+        }
+    }
+}
+
 /// Applies the tokens of one `repr(..)` list to `r` directly from raw lexer token slices (zero heap allocations).
 fn apply_repr_toks(src: &[u8], lex_lo: &[u32], lex_hi: &[u32], t0: usize, t1: usize, r: &mut Repr) {
     let tok = |t: usize| -> &[u8] { &src[lex_lo[t] as usize..lex_hi[t] as usize] };
-    let mut open = None;
-    for t in t0..t1 {
-        if tok(t) == b"repr" && t + 1 < t1 && tok(t + 1) == b"(" {
-            open = Some(t + 1);
-            break;
-        }
-    }
-    let Some(open) = open else { return };
-    // Find closing `)` matching `open`.
-    let mut depth = 0usize;
-    let mut close = open + 1;
+    let Some(open) = (t0..t1).find(|&t| tok(t) == b"repr" && t + 1 < t1 && tok(t + 1) == b"(").map(|t| t + 1) else {
+        return;
+    };
+    let (mut depth, mut close) = (0usize, open + 1);
     for t in open..t1 {
         match tok(t) {
             b"(" => depth += 1,
@@ -121,47 +136,7 @@ fn apply_repr_toks(src: &[u8], lex_lo: &[u32], lex_hi: &[u32], t0: usize, t1: us
             _ => {}
         }
     }
-    let (lo, hi) = (open + 1, close);
-    let num = |i: usize| (i + 2 < hi).then(|| int_lit_bytes(tok(i + 2))).flatten();
-    for i in lo..hi {
-        match tok(i) {
-            b"C" => r.c = true,
-            b"transparent" => r.transparent = true,
-            b"simd" => r.simd = true,
-            b"packed" => {
-                let n = if i + 1 < hi && tok(i + 1) == b"(" { num(i).unwrap_or(1) } else { 1 };
-                r.pack = Some(r.pack.map_or(n, |p| p.min(n)));
-            }
-            b"align" => r.align = r.align.max(num(i)),
-            s => {
-                if let Some(it) = int_type_bytes(s) {
-                    r.int = Some(it);
-                }
-            }
-        }
-    }
-}
-
-/// Applies the tokens of one `repr(..)` list to `r`.
-fn apply_repr(toks: &[String], r: &mut Repr) {
-    let num = |i: usize| toks.get(i + 2).and_then(|s| int_lit_bytes(s.as_bytes()));
-    for (i, t) in toks.iter().enumerate() {
-        match t.as_str() {
-            "C" => r.c = true,
-            "transparent" => r.transparent = true,
-            "simd" => r.simd = true,
-            "packed" => {
-                let n = if toks.get(i + 1).is_some_and(|s| s == "(") { num(i).unwrap_or(1) } else { 1 };
-                r.pack = Some(r.pack.map_or(n, |p| p.min(n)));
-            }
-            "align" => r.align = r.align.max(num(i)),
-            s => {
-                if let Some(it) = int_type_bytes(s.as_bytes()) {
-                    r.int = Some(it);
-                }
-            }
-        }
-    }
+    apply_repr_bytes(close.saturating_sub(open + 1), |i| tok(open + 1 + i), r);
 }
 
 /// The `repr` of an item: zero-allocation fast path over `ATTR` children for the common no-`repr` and plain
@@ -215,7 +190,7 @@ fn parse_repr(d: &Dump, n: u32) -> Repr {
         }
     });
     for list in &lists {
-        apply_repr(list, &mut r);
+        apply_repr_bytes(list.len(), |i| list[i].as_bytes(), &mut r);
     }
     r
 }

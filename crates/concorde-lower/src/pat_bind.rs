@@ -58,11 +58,8 @@ impl Fx<'_, '_, '_> {
                 }
             }
             k::PAT_REF => {
-                let pt = self.cx.pointee(ty).ok_or("`&` pattern")?;
-                let tl = self.tl(ty)?;
-                let v = self.load_v(pl, &tl);
-                let (d, m) = self.ptr_parts(v, ty)?;
-                self.bind_at(self.kids(pat)[0], Pl { b: Base::Ptr(d), off: 0, meta: m }, pt, None, path)
+                let (rp, pt) = self.deref_ref_pl(pl, ty, "`&` pattern")?;
+                self.bind_at(self.kids(pat)[0], rp, pt, None, path)
             }
             k::PAT_TUPLE => {
                 let tys = self.field_tys(ty, 0)?;
@@ -77,15 +74,7 @@ impl Fx<'_, '_, '_> {
                 Ok(())
             }
             k::PAT_TUPLE_STRUCT => {
-                let def = match self.pat_def(pat) {
-                    Some(d) => d,
-                    None if self.cx.tkind(ty) == tk::ADT
-                        && self.cx.w.kind(self.cx.ent(ty)[1]) == concorde_resolve::consts::dk::STRUCT =>
-                    {
-                        self.cx.ent(ty)[1]
-                    }
-                    None => return Err("tuple-struct pattern path".into()),
-                };
+                let def = self.tuple_struct_def(pat, ty)?;
                 let vi = self.cx.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
                 let pats = self.sub_pats(pat);
@@ -213,7 +202,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn pat_struct_fields(&mut self, pat: u32, def: u32) -> Vec<(u32, usize, bool)> {
+    pub(crate) fn pat_struct_fields(&mut self, pat: u32, def: u32) -> Vec<(u32, usize, bool)> {
         self.struct_fields(pat, def)
             .into_iter()
             .map(|(c, fi)| if self.fl(c) & k::F_SHORTHAND != 0 { (c, fi, true) } else { (self.kids(c)[0], fi, false) })
@@ -311,8 +300,7 @@ impl Fx<'_, '_, '_> {
         let mut r = Ok(());
         for (p, fi, short) in fields {
             let fp = self.field_pl(pl, ty, vi, fi)?;
-            // An unsized tail field keeps the value's metadata (`Foo { ref inner, .. }` of a `Foo<[u8]>`).
-            let fp = if self.cx.is_unsized(tys[fi]) { Pl { meta: pl.meta, ..fp } } else { fp };
+            let fp = self.tail_meta(fp, pl, tys[fi]);
             path.push(fi as u32);
             r = if short {
                 self.bind_var_at(p, fp, tys[fi], origin, path)
@@ -339,11 +327,7 @@ impl Fx<'_, '_, '_> {
         let (et, n, len) = self.slice_parts(pl, ty)?;
         let pats = self.kids(pat);
         let etl = self.tl(et)?;
-        let is_rest = |s: &Self, p: u32| {
-            s.nk(p) == k::PAT_REST
-                || (s.nk(p) == k::PAT_IDENT && s.kids(p).first().is_some_and(|&c| s.nk(c) == k::PAT_REST))
-        };
-        let rest = pats.iter().position(|&p| is_rest(self, p));
+        let rest = pats.iter().position(|&p| self.is_rest_pat(p));
         let base = self.addr(pl);
         for (i, &p) in pats.iter().enumerate() {
             if Some(i) == rest {

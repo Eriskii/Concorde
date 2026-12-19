@@ -5,15 +5,14 @@
 
 use super::classify::Tokens;
 use super::errors::collect_errors;
-use super::pages::PageBuf;
 use super::program::CpuProgram;
 use super::records::{BLK, Records};
 use super::run::{Final, Leaf, Pass, Run, Table, arena_job, body_job, header_job, merge_runs};
-use super::threads::Pool;
 use super::{CpuAst, CpuBodies, CpuOptions, CpuPositions, CpuStats, CpuTrees, CpuUnits, PhaseTimes, phases};
 use crate::bodies::Select;
 use crate::parse::ParseError;
 use crate::program::Program;
+use concorde_cpu::{PageBuf, Pool};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -107,7 +106,7 @@ impl<'p> CpuParser<'p> {
     /// device-boot window, say) and parse afterwards; see [`prefault`](super::prefault).
     pub fn prefault(&self, pool: &Pool, est_tokens: usize, est_files: usize, opts: &CpuOptions) -> Result<(), String> {
         let cuts = opts.resolve(est_tokens, est_files);
-        super::pages::prefault(
+        concorde_cpu::prefault(
             pool,
             &super::reserve::plan(est_tokens, est_files, cuts, pool.threads(), opts.need_rec, opts.need_bodies),
         )

@@ -126,14 +126,14 @@ impl Chk<'_> {
         }
         let no_peel = match kd {
             k::PAT_LIT => str_lit && !dp,
-            // A qualified path (`<i32 as Foo>::NUM`) names an associated const.
-            k::PAT_PATH if rel => {
-                b.fl(n) & k::F_QSELF != 0
-                    || self.callee.get(&g).is_some_and(|c| matches!(self.w.kind(c.def), dk::CONST | dk::ASSOC_CONST))
-            }
             k::PAT_PATH => {
                 b.fl(n) & k::F_QSELF != 0
-                    || path_def_of(b, &kids, n).is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
+                    || if rel {
+                        self.callee.get(&g).map(|c| c.def)
+                    } else {
+                        path_def_of(b, &kids, n)
+                    }
+                    .is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
             }
             _ => path_def.is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC)),
         };
@@ -174,17 +174,8 @@ impl Chk<'_> {
                 break;
             }
         }
-        // With deref patterns, what a peeled type still has to be peeled of is decided once it is known (rustc has
-        // resolved the scrutinee's type structurally by then): `&mut *s.to_string()` against `"x"`.
-        if dp && peeled > 0 && self.phase <= 1 && self.is_infer(xs) {
-            return Fire::Wait;
-        }
-        // A reference peeled down to a type still unknown (`match &y { Registry => .. }` before the parameter `y`'s
-        // type is in): the pattern waits as for an unknown matched type, else it would take the peeled type for the
-        // pattern's and miss the next layer (`&Registry` unified with `Registry`). Through the first half of phase 1
-        // too (rustc resolves the type structurally at every peel): `Some(E::A(_))` against `Option<&?I>` (`peek()` of
-        // a `map(|f| &f.m)` whose closure decides `?I = &E`) must not make `?I` an `E`.
-        if peeled > 0 && (self.phase == 0 || self.pat_hold) && self.is_infer(xs) {
+        // Wait when peeled down to an unknown type so further peeling runs once known.
+        if peeled > 0 && self.is_infer(xs) && (self.phase == 0 || self.pat_hold || (dp && self.phase <= 1)) {
             return Fire::Wait;
         }
         if peeled > 0 {
@@ -508,15 +499,11 @@ impl Chk<'_> {
                     self.unify(pt, at);
                 }
                 for &c in &kids {
-                    if b.kind[c as usize] == k::PAT_REST || rest_binding(c) {
+                    if b.kind[c as usize] == k::PAT_REST {
                         continue;
                     }
-                    self.set_child(bi, c, e, mode);
-                }
-                for &c in &kids {
                     if rest_binding(c) {
-                        // `rest @ ..` binds a sub-slice; of an array, an array of the remaining length (by value it
-                        // owns those elements: `let [first, rest @ ..] = a` moves `[D; 3]`).
+                        // `rest @ ..` binds a sub-slice (or remaining-length array when matching a known-length array).
                         let sl = match self.array_len_of(pt) {
                             Some(len) => {
                                 let fixed = kids.iter().filter(|&&x| x != c).count() as u64;
@@ -526,6 +513,8 @@ impl Chk<'_> {
                             None => self.mk(tk::SLICE, e, 0),
                         };
                         self.set_child(bi, c, sl, mode);
+                    } else {
+                        self.set_child(bi, c, e, mode);
                     }
                 }
                 self.unify(t, pt);
@@ -613,7 +602,7 @@ impl Chk<'_> {
     /// Whether the crate of body `bi` enables `deref_patterns`.
     #[inline]
     pub fn deref_patterns(&self, bi: usize) -> bool {
-        self.crate_flag(bi, crate::cx::cf::DEREF_PATTERNS).unwrap_or_else(|| self.crate_feature(bi, "deref_patterns"))
+        self.has_feature(bi, crate::cx::cf::DEREF_PATTERNS, "deref_patterns")
     }
 
     /// Whether the crate of body `bi` enables the feature `name`.
@@ -712,12 +701,7 @@ impl Chk<'_> {
             }
         }
     }
-}
-
-/// The def a `PAT_PATH` (own, or the first child of a tuple-struct / struct pattern) resolved to.
-impl Chk<'_> {
-    /// The struct `Self` names in the impl `imp` (or the ADT `imp` itself), with fresh arguments for the impl's
-    /// parameters: `(struct def, its arguments)`.
+    /// The struct `Self` names in the impl `imp` (or the ADT `imp` itself), with fresh arguments: `(struct def, args)`.
     fn self_struct(&mut self, bi: usize, imp: u32) -> Option<(u32, Vec<u32>)> {
         let st = match self.w.kind(imp) {
             dk::IMPL => {
@@ -735,15 +719,11 @@ impl Chk<'_> {
         let e = self.ent(sr);
         (e[0] == tk::ADT && self.w.kind(e[1]) == dk::STRUCT).then(|| (e[1], self.list(e[2])))
     }
-}
 
-impl Chk<'_> {
-    /// Whether pattern `n` (local) is inside a parameter of a closure passed as an argument to a call or method call
-    /// whose call item, closure coercion, `Fn*` obligation or parameter projection is still pending: its parameter type
-    /// comes from that call (`let DeriveInput { attrs, .. } = syn::parse(input)?; attrs.iter().map(|Attribute { meta,
-    /// .. }| meta)` must peel `&Attribute` once `.map` fires rather than unifying `?P = Attribute` in the same phase-1
-    /// round as `DeriveInput`).
+    /// Whether pattern `n` (local) is inside a parameter of a closure passed to a call whose call item, closure
+    /// coercion, `Fn*` obligation, or parameter projection is still pending.
     fn closure_param_call_pending(&mut self, bi: usize, n: u32, x: u32) -> bool {
+        use crate::cx::pk;
         let b = self.bodies[bi];
         let mut cur = n;
         let mut cl = NONE;
@@ -770,8 +750,7 @@ impl Chk<'_> {
         let mut c = cl;
         let mut p = b.parent[cl as usize];
         while p != NONE && b.kind[p as usize] == k::E_PAREN {
-            c = p;
-            p = b.parent[p as usize];
+            (c, p) = (p, b.parent[p as usize]);
         }
         if p == NONE || !matches!(b.kind[p as usize], k::E_CALL | k::E_METHOD) || b.kid_list(p).first() == Some(&c) {
             return false;
@@ -787,22 +766,16 @@ impl Chk<'_> {
             if !q.alive {
                 continue;
             }
-            if q.node == gp && matches!(q.kind, crate::cx::pk::CALL | crate::cx::pk::METHOD) {
-                return true;
-            }
-            if q.node == gcl && q.kind == crate::cx::pk::COERCE {
-                return true;
-            }
-            if q.kind == crate::cx::pk::OBLIG
-                && (q.a == self.lang.fn_once
-                    || q.a == self.lang.fn_mut
-                    || q.a == self.lang.fn_
-                    || self.lang.async_fns.contains(&q.a))
-                && self.list(q.b).first().is_some_and(|&s| self.shallow(s) == cl_ty)
+            if (q.node == gp && matches!(q.kind, pk::CALL | pk::METHOD))
+                || (q.node == gcl && q.kind == pk::COERCE)
+                || (q.kind == pk::PROJ && self.shallow(q.b) == sx)
+                || (q.kind == pk::OBLIG
+                    && (q.a == self.lang.fn_once
+                        || q.a == self.lang.fn_mut
+                        || q.a == self.lang.fn_
+                        || self.lang.async_fns.contains(&q.a))
+                    && self.list(q.b).first().is_some_and(|&s| self.shallow(s) == cl_ty))
             {
-                return true;
-            }
-            if q.kind == crate::cx::pk::PROJ && self.shallow(q.b) == sx {
                 return true;
             }
         }
@@ -823,13 +796,10 @@ impl Chk<'_> {
         };
         let segs: Vec<u32> = b.children(pn).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
         let angled = |s: &u32| b.fl(*s) & k::F_ANGLE != 0;
-        let seg = match segs.len() {
-            0 => None,
-            l if self.w.kind(d) == dk::VARIANT => {
-                segs.last().filter(|s| angled(s)).or_else(|| segs.get(l.wrapping_sub(2)).filter(|s| angled(s)))
-            }
-            _ => segs.last().filter(|s| angled(s)),
-        };
+        let seg = segs
+            .last()
+            .filter(|s| angled(s))
+            .or_else(|| (self.w.kind(d) == dk::VARIANT).then(|| segs.get(segs.len().wrapping_sub(2)).filter(|s| angled(s))).flatten());
         match seg {
             Some(&s) => self.seg_args(bi, s).unwrap_or_default(),
             None => vec![],
@@ -837,6 +807,7 @@ impl Chk<'_> {
     }
 }
 
+/// The def a `PAT_PATH` (own, or the first child of a tuple-struct / struct pattern) resolved to.
 fn path_def_of(b: &crate::ast::Body, kids: &[u32], n: u32) -> Option<u32> {
     let pn = if b.kind[n as usize] == k::PAT_PATH {
         n

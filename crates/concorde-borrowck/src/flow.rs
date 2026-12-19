@@ -1,7 +1,6 @@
-//! Bitset dataflow in the shape of the GPU kernel (`gpu.rs`, `shaders/bck.metal`): a problem is a function's blocks,
-//! their successors and predecessors (CSR), and per block a gen and a kill word for every 64 facts; each fact word is
-//! an independent problem solved by round-robin passes over the blocks (forward in block order, backward in reverse)
-//! until a pass changes nothing, bounded by `fuel(blocks)` passes.
+//! Bitset dataflow: a problem is a function's blocks, their successors and predecessors (CSR), and per block a gen and
+//! a kill word for every 64 facts; each fact word is an independent problem solved by round-robin passes over the
+//! blocks (forward in block order, backward in reverse) until a pass changes nothing, bounded by `fuel(blocks)` passes.
 
 /// The pass bound of a problem of `nb` blocks: round-robin passes need at most the graph's loop-connectedness plus
 /// two; `nb + 2` bounds any graph.
@@ -34,35 +33,6 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
     outb.resize(nb * words, 0);
     let fuel = fuel(nb);
     let mut passes = 0;
-    if words == 1 {
-        loop {
-            if passes >= fuel {
-                return None;
-            }
-            passes += 1;
-            let mut changed = false;
-            for i in 0..nb {
-                let b = if p.backward { nb - 1 - i } else { i };
-                if !p.reach[b] {
-                    continue;
-                }
-                let (lo, hi) = (p.off[b] as usize, p.off[b + 1] as usize);
-                let mut x = 0u64;
-                for &n in &p.adj[lo..hi] {
-                    x |= outb[n as usize];
-                }
-                inb[b] = x;
-                let o = p.gen_[b] | (x & !p.kill[b]);
-                if o != outb[b] {
-                    outb[b] = o;
-                    changed = true;
-                }
-            }
-            if !changed {
-                return Some(passes);
-            }
-        }
-    }
     loop {
         if passes >= fuel {
             return None;

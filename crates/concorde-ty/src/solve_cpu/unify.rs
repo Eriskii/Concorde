@@ -5,7 +5,7 @@
 //! inference variables bind; `PARAM`s are rigid. Aliases that block a decision are recorded in `deferred` and
 //! assumed equal for now (the caller normalizes them and compares).
 
-use super::tcx::{FxMap, Tcx, dyn_parts};
+use super::tcx::{Tcx, dyn_parts};
 use crate::consts::{CONST_TAG, UNSET, ck, tf, tk};
 
 #[derive(Clone, Default, Debug)]
@@ -137,12 +137,7 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
     })
 }
 
-/// Whether the bindings a header match made (`unify_args` in `Pat` mode) are cyclic through the impl's parameters:
-/// a goal variable bound to a header type over a parameter that is bound to a goal type over that variable. Against
-/// `&?0: Mul<&?0>`, num-rational's `impl<'a, T> Mul<T> for &'a Ratio<T>` gives `?0 = Ratio<T>` and `T = &?0`, so
-/// `?0 = Ratio<&?0>`: rustc's occurs check rejects the impl, and resolving the bindings never ended (the check
-/// stage of any build with num-rational ran past 10 GB). The occurs check of a single binding cannot see this: the
-/// header's types hold parameters, not variables.
+/// Whether header-match bindings (`Pat` mode) cycle through impl parameters (e.g. `?0 = Ratio<T>`, `T = &?0`).
 pub fn header_cycle(tcx: &Tcx, st: &UState) -> bool {
     let (nv, np) = (st.ivar.len(), st.pbind.len());
     // Graph nodes: variables `0..nv`, then parameters. An edge to every variable (and, for a variable bound to a
@@ -194,47 +189,24 @@ pub fn header_cycle(tcx: &Tcx, st: &UState) -> bool {
 /// parameters as `nv + index` (of the `np`). Constants are not looked into.
 fn names(tcx: &Tcx, t: u32, params: bool, nv: usize, np: usize) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut stack = vec![t];
-    let mut kids = Vec::new();
-    let mut seen: FxMap<u32, ()> = FxMap::default();
-    while let Some(x) = stack.pop() {
-        if x == UNSET || x == 0 || x & CONST_TAG != 0 || seen.insert(x, ()).is_some() {
-            continue;
-        }
+    let mask = if params { tf::HAS_INFER | tf::HAS_PARAM } else { tf::HAS_INFER };
+    tcx.visit_nodes(&[t], mask, |tcx, x| {
         let e = tcx.ent(x);
-        if e[0] == tk::INFER {
-            if (e[1] as usize) < nv {
-                out.push(e[1]);
-            }
-            continue;
+        if e[0] == tk::INFER && (e[1] as usize) < nv {
+            out.push(e[1]);
+        } else if params && e[0] == tk::PARAM && (e[1] as usize) < np {
+            out.push((nv + e[1] as usize) as u32);
         }
-        if params && e[0] == tk::PARAM {
-            if (e[1] as usize) < np {
-                out.push((nv + e[1] as usize) as u32);
-            }
-            continue;
-        }
-        if tcx.flags(x) & (tf::HAS_INFER | tf::HAS_PARAM) == 0 {
-            continue;
-        }
-        kids.clear();
-        tcx.kids(x, &mut kids);
-        stack.extend_from_slice(&kids);
-    }
+        false
+    });
     out
 }
 
-/// A where-clause against a goal (`unify_args`, rigid). Of the alias pairs the unification left (assumed equal), a
-/// projection rooted at a type parameter against a type parameter, or two projections of different items on type
-/// parameters, are not a match:
-/// `<<I as IntoIterator>::IntoIter as Iterator>::Item == I::Item` (elaborated from `I: IntoIterator`) answered
-/// `<Self as Iterator>::Item` with `I::Item`, and made `Self::Item: Iterator` hold. (A projection against another type
-/// still matches: the clauses are not normalized, `<Iter<'a, T> as Iterator>::Item` is `&'a T`.)
+/// Rigid where-clause match: rejects deferred pairs between a param-rooted projection and a param or another rigid item.
 pub fn clause_matches(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState) -> bool {
     clause_matches_at(tcx, clause, goal, st, 0)
 }
 
-/// `clause_matches`, at a nesting `depth` of projection arguments compared (bounded: past 8 the pair is assumed equal).
 fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, depth: u32) -> bool {
     let on_param = |e: [u32; 4]| {
         let mut s = tcx.list(e[2]).first().copied().unwrap_or(0);
@@ -250,14 +222,8 @@ fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, d
         && st.deferred.iter().all(|&(a, b, _)| {
             let (ea, eb) = (tcx.ent(a), tcx.ent(b));
             match (ea[0], eb[0]) {
-                // A projection rooted at a type parameter is rigid; one on a concrete type may normalize to the
-                // parameter (`<vec_deque::IntoIter<T, A> as Iterator>::Item` is `T`: `F: FnMut(B, Self::Item) -> R` in
-                // that impl's `try_fold` answers `<F as FnOnce<(B, T)>>::Output`).
                 (tk::PARAM, tk::ALIAS_PROJ) => !on_param(eb),
                 (tk::ALIAS_PROJ, tk::PARAM) => !on_param(ea),
-                // Two projections of different items rooted at type parameters (`<F as Float>::Int`,
-                // `<<F as HFloat>::D as DFloat>::H`) are different rigid types; of one item, they are equal when
-                // their arguments are (`<F::Int as HInt>::D` is not `<<<F::Int as HInt>::D as DInt>::H as HInt>::D`).
                 (tk::ALIAS_PROJ, tk::ALIAS_PROJ) => {
                     if !(on_param(ea) && on_param(eb)) {
                         return true;

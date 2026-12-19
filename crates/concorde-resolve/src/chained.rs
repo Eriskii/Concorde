@@ -361,12 +361,11 @@ impl BodySplit {
         if at > 0 {
             let parts = MERGE_THREADS.min(n.div_ceil(MERGE_MIN).max(1));
             let (from, off, cpu_r, gpu_r) = (&from, &off, &cpu, &gpu);
-            if parts <= 1 {
-                let dst = recs.spare_capacity_mut().as_mut_ptr();
-                let mut w = 0usize;
-                for &(on_cpu, t) in from {
+            let copy_range = |dst: *mut std::mem::MaybeUninit<[u32; 3]>, lo: usize, hi: usize| {
+                let mut w = off[lo] as usize;
+                for &(on_cpu, t) in &from[lo..hi] {
                     let s = if on_cpu { cpu_r.of(t) } else { gpu_r.of(t) };
-                    // SAFETY: `w + s.len() <= at <= recs.capacity()`.
+                    // SAFETY: disjoint slice `off[lo]..off[hi] <= at <= recs.capacity()`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             s.as_ptr().cast::<std::mem::MaybeUninit<[u32; 3]>>(),
@@ -376,31 +375,13 @@ impl BodySplit {
                     }
                     w += s.len();
                 }
+            };
+            if parts <= 1 {
+                copy_range(recs.spare_capacity_mut().as_mut_ptr(), 0, n);
             } else {
                 let out_addr = recs.spare_capacity_mut().as_mut_ptr() as usize;
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                concorde_cpu::shared_pool().run(&|_| {
-                    let dst = out_addr as *mut std::mem::MaybeUninit<[u32; 3]>;
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= parts {
-                            break;
-                        }
-                        let (lo, hi) = (n * k / parts, n * (k + 1) / parts);
-                        let mut w = off[lo] as usize;
-                        for &(on_cpu, t) in &from[lo..hi] {
-                            let s = if on_cpu { cpu_r.of(t) } else { gpu_r.of(t) };
-                            // SAFETY: disjoint slice `off[lo]..off[hi] <= at`.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    s.as_ptr().cast::<std::mem::MaybeUninit<[u32; 3]>>(),
-                                    dst.add(w),
-                                    s.len(),
-                                );
-                            }
-                            w += s.len();
-                        }
-                    }
+                concorde_cpu::shared_pool().for_each_claimed(parts, 0, |k| {
+                    copy_range(out_addr as *mut std::mem::MaybeUninit<[u32; 3]>, n * k / parts, n * (k + 1) / parts);
                 });
             }
         }

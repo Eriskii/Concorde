@@ -92,11 +92,7 @@ impl Fx<'_, '_, '_> {
             "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
                 let (d, f) = self.ovf128(name.as_bytes()[0], signed, a, b.0);
                 let rtl = self.tl(ret)?;
-                let out = self.obj(rtl.size, rtl.align);
-                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
-                self.st(out.at(o0), ty, d);
-                self.st(out.at(o1), TY_I8, f);
-                V::Mem(out)
+                V::Mem(self.store_pair(&rtl, ty, d, TY_I8, f)?)
             }
             "saturating_add" | "saturating_sub" => {
                 let (d, f) = self.ovf128(name.as_bytes()[11], signed, a, b.0);
@@ -195,10 +191,7 @@ impl Fx<'_, '_, '_> {
             }
             "bswap" | "bitreverse" => {
                 let (x, y) = (one(self, name, hi, u64t)?, one(self, name, lo, u64t)?);
-                let d = self.b.slot(TY_I128);
-                self.b.copy(TY_I64, d, x);
-                self.b.copy(TY_I64, d + 8, y);
-                V::Sc(d, TY_I128)
+                V::Sc(self.join128(x, y), TY_I128)
             }
             _ => return Ok(None),
         }))

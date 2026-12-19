@@ -17,11 +17,12 @@ mod emit;
 pub mod format;
 mod items;
 mod iter;
-mod lit;
+pub(crate) mod lit;
 mod panics;
 mod quote;
 pub mod types;
 pub use emit::{BuiltinPlan, Emit, PTok, split_commas, unquote};
+pub(crate) use emit::emit;
 pub use format::FormatArgs;
 pub(crate) use items::read_include;
 

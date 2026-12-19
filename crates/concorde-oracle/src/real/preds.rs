@@ -14,22 +14,7 @@ impl<'tcx> TyPrinter<'tcx> {
             self.binder_vars(sig.bound_vars());
         }
         let s = sig.skip_binder();
-        if s.safety() == rustc_hir::Safety::Unsafe {
-            self.out.push_str("unsafe ");
-        }
-        if s.abi() != rustc_abi::ExternAbi::Rust {
-            self.out.push_str(&format!("extern \"{}\" ", s.abi().as_str()));
-        }
-        self.out.push_str("fn(");
-        self.ty_list(s.inputs());
-        if s.c_variadic() {
-            self.out.push_str(if s.inputs().is_empty() { "..." } else { ", ..." });
-        }
-        self.out.push(')');
-        if !s.output().is_unit() {
-            self.out.push_str(" -> ");
-            self.ty(s.output());
-        }
+        self.fn_sig_parts(s.safety(), s.abi(), s.inputs(), s.c_variadic(), s.output());
     }
 
     /// `Self: Trait<Args>` without the colon part: `Trait<Args>` for a trait ref (args after `Self`).
@@ -72,10 +57,7 @@ impl<'tcx> TyPrinter<'tcx> {
             ClauseKind::Projection(p) => {
                 self.projection(p.def_id(), p.projection_term.args);
                 self.out.push_str(" == ");
-                match p.term.kind() {
-                    ty::TermKind::Ty(t) => self.ty(t),
-                    ty::TermKind::Const(c) => self.konst(c),
-                }
+                self.term(p.term);
             }
             ClauseKind::TypeOutlives(ty::OutlivesClause(t, r)) => {
                 self.ty(t);
@@ -94,10 +76,7 @@ impl<'tcx> TyPrinter<'tcx> {
             }
             ClauseKind::WellFormed(t) => {
                 self.out.push_str("{wf ");
-                match t.kind() {
-                    ty::TermKind::Ty(t) => self.ty(t),
-                    ty::TermKind::Const(c) => self.konst(c),
-                }
+                self.term(t);
                 self.out.push('}');
             }
             ClauseKind::ConstEvaluatable(c) => {

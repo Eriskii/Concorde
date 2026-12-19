@@ -3,20 +3,20 @@
 //! See `FORMAT.md` for the input and output contracts and `docs/MIDDLE.md` ("concorde-resolve") for the design.
 
 pub mod bodies;
-pub mod bound;
+mod bound;
 pub mod chained;
 pub mod consts;
 pub mod cpu;
 mod gpu;
 pub mod harness;
-pub mod input;
+mod input;
 pub mod output;
 mod pipeline;
 pub mod query;
 pub mod reserve;
 mod rounds;
 mod submit;
-pub mod tables;
+mod tables;
 pub mod twin;
 
 use concorde_gpu::{LibrarySpec, MetalContext};

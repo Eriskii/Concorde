@@ -429,40 +429,23 @@ pub fn link_archives(
         members[mi].pulled = true;
         let obj = &members[mi].obj;
         let mut sec_place: Vec<Option<(OutSec, u64)>> = vec![None; obj.secs.len()];
+        let append_sec = |dst: &mut Vec<u8>, s: &ObjSec, align: u64, pad: u8| -> u64 {
+            let o = align_up(dst.len() as u64, align);
+            dst.resize(o as usize, pad);
+            if s.sh_type != SHT_NOBITS {
+                dst.extend_from_slice(&obj.bytes[s.sh_offset..s.sh_offset + s.sh_size]);
+            } else {
+                dst.resize(o as usize + s.sh_size, 0);
+            }
+            o
+        };
         for (si, s) in obj.secs.iter().enumerate() {
             let Some(kind) = classify_section(s) else { continue };
             let align = s.sh_addralign.max(1);
             let off = match kind {
-                OutSec::Text => {
-                    let o = align_up(out.text.len() as u64, align.max(4));
-                    out.text.resize(o as usize, if arch == ElfArch::X86_64 { 0x90 } else { 0 });
-                    if s.sh_type != SHT_NOBITS {
-                        out.text.extend_from_slice(&obj.bytes[s.sh_offset..s.sh_offset + s.sh_size]);
-                    } else {
-                        out.text.resize(o as usize + s.sh_size, 0);
-                    }
-                    o
-                }
-                OutSec::Rodata => {
-                    let o = align_up(out.rodata.len() as u64, align);
-                    out.rodata.resize(o as usize, 0);
-                    if s.sh_type != SHT_NOBITS {
-                        out.rodata.extend_from_slice(&obj.bytes[s.sh_offset..s.sh_offset + s.sh_size]);
-                    } else {
-                        out.rodata.resize(o as usize + s.sh_size, 0);
-                    }
-                    o
-                }
-                OutSec::Data => {
-                    let o = align_up(out.data.len() as u64, align);
-                    out.data.resize(o as usize, 0);
-                    if s.sh_type != SHT_NOBITS {
-                        out.data.extend_from_slice(&obj.bytes[s.sh_offset..s.sh_offset + s.sh_size]);
-                    } else {
-                        out.data.resize(o as usize + s.sh_size, 0);
-                    }
-                    o
-                }
+                OutSec::Text => append_sec(&mut out.text, s, align.max(4), if arch == ElfArch::X86_64 { 0x90 } else { 0 }),
+                OutSec::Rodata => append_sec(&mut out.rodata, s, align, 0),
+                OutSec::Data => append_sec(&mut out.data, s, align, 0),
                 OutSec::Bss => {
                     let o = align_up(out.bss_size, align);
                     out.bss_size = o + s.sh_size as u64;
@@ -703,39 +686,40 @@ impl LinkedArchives {
                 }
             };
 
+            let patch_i32 = |buf: &mut [u8], val: i64, what: &str| -> Result<(), String> {
+                if val < i32::MIN as i64 || val > i32::MAX as i64 {
+                    return Err(format!("elf_link: {what} overflow ({val})"));
+                }
+                buf[loc..loc + 4].copy_from_slice(&(val as i32).to_le_bytes());
+                Ok(())
+            };
+            let patch_abs64 = |buf: &mut [u8], s: u64, relatives: &mut Vec<(u64, u64)>| {
+                let val = (s as i64).wrapping_add(pr.addend) as u64;
+                buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
+                if lay.is_dyn && pr.sec == OutSec::Data {
+                    relatives.push((p_va, val));
+                }
+            };
+
             match arch {
                 ElfArch::Aarch64 => match pr.rtype {
                     R_AARCH64_NONE => {}
-                    R_AARCH64_ABS64 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend) as u64;
-                        buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
-                        if lay.is_dyn && pr.sec == OutSec::Data {
-                            relatives.push((p_va, val));
-                        }
-                    }
+                    R_AARCH64_ABS64 => patch_abs64(buf, sym_vaddr(true)?, &mut relatives),
                     R_AARCH64_PREL64 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
+                        let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
                     }
                     R_AARCH64_PREL32 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
-                        if val < i32::MIN as i64 || val > i32::MAX as i64 {
-                            return Err(format!("elf_link: R_AARCH64_PREL32 overflow ({val})"));
-                        }
-                        buf[loc..loc + 4].copy_from_slice(&(val as i32).to_le_bytes());
+                        let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
+                        patch_i32(buf, val, "R_AARCH64_PREL32")?;
                     }
                     R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
-                        let s = sym_vaddr(true)?;
-                        let diff = (s as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
+                        let diff = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         let imm26 = diff >> 2;
                         if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
                             return Err(format!("elf_link: R_AARCH64_CALL26/JUMP26 out of range ({diff})"));
                         }
-                        let w = u32_le(buf, loc);
-                        let patched = (w & 0xFC00_0000) | ((imm26 as u32) & 0x03FF_FFFF);
+                        let patched = (u32_le(buf, loc) & 0xFC00_0000) | ((imm26 as u32) & 0x03FF_FFFF);
                         buf[loc..loc + 4].copy_from_slice(&patched.to_le_bytes());
                     }
                     R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_GOT_PAGE => {
@@ -748,9 +732,9 @@ impl LinkedArchives {
                         if !(-(1 << 20)..(1 << 20)).contains(&pg) {
                             return Err(format!("elf_link: AArch64 ADRP out of range ({pg})"));
                         }
-                        let w = u32_le(buf, loc);
-                        let patched =
-                            (w & 0x9F00_001F) | (((pg & 3) as u32) << 29) | ((((pg >> 2) & 0x7FFFF) as u32) << 5);
+                        let patched = (u32_le(buf, loc) & 0x9F00_001F)
+                            | (((pg & 3) as u32) << 29)
+                            | ((((pg >> 2) & 0x7FFFF) as u32) << 5);
                         buf[loc..loc + 4].copy_from_slice(&patched.to_le_bytes());
                     }
                     R_AARCH64_ADD_ABS_LO12_NC
@@ -772,58 +756,35 @@ impl LinkedArchives {
                             R_AARCH64_LDST128_ABS_LO12_NC => 4,
                             _ => 0,
                         };
-                        let imm12 = ((target & 0xFFF) >> shift) as u32;
-                        let w = u32_le(buf, loc);
-                        let patched = (w & 0xFFC0_03FF) | ((imm12 & 0xFFF) << 10);
+                        let patched = (u32_le(buf, loc) & 0xFFC0_03FF) | (((((target & 0xFFF) >> shift) as u32) & 0xFFF) << 10);
                         buf[loc..loc + 4].copy_from_slice(&patched.to_le_bytes());
                     }
                     other => return Err(format!("elf_link: unsupported AArch64 relocation type {other}")),
                 },
                 ElfArch::X86_64 => match pr.rtype {
                     R_X86_64_NONE => {}
-                    R_X86_64_64 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend) as u64;
-                        buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
-                        if lay.is_dyn && pr.sec == OutSec::Data {
-                            relatives.push((p_va, val));
-                        }
-                    }
+                    R_X86_64_64 => patch_abs64(buf, sym_vaddr(true)?, &mut relatives),
                     R_X86_64_PC32 | R_X86_64_PLT32 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
-                        if val < i32::MIN as i64 || val > i32::MAX as i64 {
-                            return Err(format!("elf_link: R_X86_64_PC32/PLT32 overflow ({val})"));
-                        }
-                        buf[loc..loc + 4].copy_from_slice(&(val as i32).to_le_bytes());
+                        let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
+                        patch_i32(buf, val, "R_X86_64_PC32/PLT32")?;
                     }
                     R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
-                        let g = got_entry_vaddr()?;
-                        let val = (g as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
-                        if val < i32::MIN as i64 || val > i32::MAX as i64 {
-                            return Err(format!("elf_link: R_X86_64_GOTPCREL overflow ({val})"));
-                        }
-                        buf[loc..loc + 4].copy_from_slice(&(val as i32).to_le_bytes());
+                        let val = (got_entry_vaddr()? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
+                        patch_i32(buf, val, "R_X86_64_GOTPCREL")?;
                     }
                     R_X86_64_32 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend) as u64;
+                        let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend) as u64;
                         if val > u32::MAX as u64 {
                             return Err(format!("elf_link: R_X86_64_32 overflow ({val:#x})"));
                         }
                         buf[loc..loc + 4].copy_from_slice(&(val as u32).to_le_bytes());
                     }
                     R_X86_64_32S => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend);
-                        if val < i32::MIN as i64 || val > i32::MAX as i64 {
-                            return Err(format!("elf_link: R_X86_64_32S overflow ({val})"));
-                        }
-                        buf[loc..loc + 4].copy_from_slice(&(val as i32).to_le_bytes());
+                        let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend);
+                        patch_i32(buf, val, "R_X86_64_32S")?;
                     }
                     R_X86_64_PC64 => {
-                        let s = sym_vaddr(true)?;
-                        let val = (s as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
+                        let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
                     }
                     other => return Err(format!("elf_link: unsupported x86_64 relocation type {other}")),

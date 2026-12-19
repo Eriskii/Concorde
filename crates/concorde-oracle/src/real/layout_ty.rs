@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use rustc_abi::IntegerType;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, GenericParamDefKind, Ty, TyCtxt};
+use rustc_middle::ty::{self, GenericParamDefKind, Ty};
 
 use super::ctx::Cx;
 use super::defpath::def_path;
-use super::layout::{Collect, Fields, concrete, norm};
+use super::layout::{Collect, Fields};
+use super::ty::{is_concrete, norm_mono};
 
 /// The type text of a field: as the canonical syntax, except that a pattern type keeps its range, `{pattern T is
 /// A..=B}` (the bounds are the raw bits of the scalar).
@@ -30,8 +31,7 @@ fn field_text<'tcx>(cx: &Cx<'tcx>, t: Ty<'tcx>) -> String {
     cx.ty(t)
 }
 
-fn repr_text(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> String {
-    let r = adt.repr();
+pub(super) fn repr_text(r: &rustc_abi::ReprOptions, layout_only: bool) -> String {
     let mut v = Vec::new();
     if r.c() {
         v.push("C".to_string());
@@ -48,10 +48,10 @@ fn repr_text(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> String {
     if r.simd() {
         v.push("simd".into());
     }
-    if r.linear() {
+    if layout_only && r.linear() {
         v.push("linear".into());
     }
-    if r.scalable() {
+    if layout_only && r.scalable() {
         v.push("scalable".into());
     }
     if let Some(i) = r.int {
@@ -60,7 +60,6 @@ fn repr_text(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> String {
             IntegerType::Fixed(i, s) => format!("{}{}", if s { 'i' } else { 'u' }, i.size().bits()),
         });
     }
-    let _ = tcx;
     v.join(",")
 }
 
@@ -79,7 +78,7 @@ pub fn shape<'tcx>(cx: &Cx<'tcx>, t: Ty<'tcx>, c: &mut Collect<'tcx>) -> Fields 
                 "struct"
             };
             put("adt", kind.into());
-            put("repr", repr_text(tcx, def));
+            put("repr", repr_text(&def.repr(), true));
             let env = ty::TypingEnv::post_analysis(tcx, def.did());
             let unsized_tail = def.is_struct()
                 && def.non_enum_variant().tail_opt().is_some_and(|last| {
@@ -95,7 +94,7 @@ pub fn shape<'tcx>(cx: &Cx<'tcx>, t: Ty<'tcx>, c: &mut Collect<'tcx>) -> Fields 
                 let mut tys = Vec::new();
                 for fd in &v.fields {
                     let ft = fd.ty(tcx, args).skip_norm_wip();
-                    let ft = norm(tcx, ft).unwrap_or(ft);
+                    let ft = norm_mono(tcx, ft).unwrap_or(ft);
                     c.add(cx, ft);
                     tys.push(field_text(cx, tcx.erase_and_anonymize_regions(ft)));
                 }
@@ -104,7 +103,7 @@ pub fn shape<'tcx>(cx: &Cx<'tcx>, t: Ty<'tcx>, c: &mut Collect<'tcx>) -> Fields 
         }
         ty::Closure(_, args) => {
             let u = args.as_closure().tupled_upvars_ty();
-            let u = norm(tcx, u).unwrap_or(u);
+            let u = norm_mono(tcx, u).unwrap_or(u);
             c.add(cx, u);
             put("upvars", cx.ty(u));
             // `kind` and `sig` as in the `instances` dump's `closure` records.
@@ -152,7 +151,7 @@ pub fn user_types<'tcx>(cx: &Cx<'tcx>, c: &mut Collect<'tcx>) {
     for text in &cx.opts.layout_tys {
         let mut p = P { cx, s: text.as_str(), adts: &adts };
         match p.ty() {
-            Some(t) if p.s.is_empty() && concrete(t) => c.add(cx, t),
+            Some(t) if p.s.is_empty() && is_concrete(t) => c.add(cx, t),
             _ => eprintln!("concorde-oracle: layout: cannot use type `{text}`"),
         }
     }

@@ -110,24 +110,6 @@ pub fn encode_copy_u32<'a>(
     })
 }
 
-/// `dst[i] = src[i]` for `i < n`, for `u64` elements. Same contract as `encode_copy_u32`.
-pub fn encode_copy_u64<'a>(
-    ctx: &MetalContext,
-    batch: &CommandBatch,
-    src: &GpuBuffer<u64>,
-    dst: &GpuBuffer<u64>,
-    n: impl Into<Len<'a>>,
-) -> Result<(), String> {
-    let n = n.into();
-    need_len("copy src", src, n.capacity())?;
-    need_len("copy dst", dst, n.capacity())?;
-    encode_elementwise(ctx, batch, n, "ops_copy_u64", |b| {
-        b.set_buffer(0, src);
-        b.set_buffer(1, dst);
-        n.bind(b, 2);
-    })
-}
-
 /// `dst[i] = src[indices[i]]` for `i < n`.
 ///
 /// Precondition (not checked on the GPU): every `indices[i] < src.len()`. `dst` must not alias `src` or

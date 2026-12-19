@@ -59,6 +59,46 @@ pub struct Renames {
 
 const CACHE_SHARDS: usize = 16;
 
+/// Stack-backed small vector (0 heap allocs up to `N` elements).
+struct SmallBuf<T: Copy + Default, const N: usize> {
+    stack: [T; N],
+    len: usize,
+    heap: Option<Vec<T>>,
+}
+
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    fn new() -> Self {
+        SmallBuf { stack: [T::default(); N], len: 0, heap: None }
+    }
+
+    fn push(&mut self, v: T) {
+        if let Some(h) = self.heap.as_mut() {
+            h.push(v);
+        } else if self.len < N {
+            self.stack[self.len] = v;
+            self.len += 1;
+        } else {
+            let mut h = Vec::with_capacity(N * 2);
+            h.extend_from_slice(&self.stack);
+            h.push(v);
+            self.heap = Some(h);
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.heap.as_deref().unwrap_or(&self.stack[..self.len])
+    }
+}
+
+#[inline]
+fn segs_to_arr4(segs: &[(u32, u32)]) -> [u32; 4] {
+    let mut arr = [0u32; 4];
+    for (i, &(s, _)) in segs.iter().enumerate() {
+        arr[i] = s;
+    }
+    arr
+}
+
 /// Stack-allocated segment key for qualified path resolution cache (0 heap allocs for paths up to 4 segments).
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SegsKey {
@@ -69,11 +109,7 @@ enum SegsKey {
 impl SegsKey {
     fn from_segs(segs: &[(u32, u32)]) -> Self {
         if segs.len() <= 4 {
-            let mut arr = [0u32; 4];
-            for (i, &(s, _)) in segs.iter().enumerate() {
-                arr[i] = s;
-            }
-            SegsKey::Inline(segs.len() as u8, arr)
+            SegsKey::Inline(segs.len() as u8, segs_to_arr4(segs))
         } else {
             SegsKey::Heap(segs.iter().map(|&(s, _)| s).collect())
         }
@@ -275,33 +311,17 @@ impl ResolveCtxMemo {
     ) -> Option<Option<u32>> {
         self.sync_epoch(epoch);
         let sl = self.qual[Self::qual_idx(own, mod_node, dollar, segs[segs.len() - 1].0)];
-        if sl.len as usize == segs.len()
+        (sl.len as usize == segs.len()
             && sl.global == global
             && sl.own == own
             && sl.dollar == dollar
             && sl.mod_node == mod_node
-            && segs.iter().enumerate().all(|(i, &(s, _))| sl.segs[i] == s)
-        {
-            Some((sl.val != NONE).then_some(sl.val))
-        } else {
-            None
-        }
+            && segs.iter().enumerate().all(|(i, &(s, _))| sl.segs[i] == s))
+        .then(|| (sl.val != NONE).then_some(sl.val))
     }
 
     #[inline]
-    fn put_qual(
-        &mut self,
-        own: u16,
-        mod_node: u32,
-        global: bool,
-        dollar: u16,
-        segs: &[(u32, u32)],
-        val: Option<u32>,
-    ) {
-        let mut arr = [0u32; 4];
-        for (i, &(s, _)) in segs.iter().enumerate() {
-            arr[i] = s;
-        }
+    fn put_qual(&mut self, own: u16, mod_node: u32, global: bool, dollar: u16, segs: &[(u32, u32)], val: Option<u32>) {
         let idx = Self::qual_idx(own, mod_node, dollar, segs[segs.len() - 1].0);
         self.qual[idx] = QualSlot {
             len: segs.len() as u8,
@@ -309,7 +329,7 @@ impl ResolveCtxMemo {
             own,
             dollar,
             mod_node,
-            segs: arr,
+            segs: segs_to_arr4(segs),
             val: val.unwrap_or(NONE),
         };
     }
@@ -495,6 +515,20 @@ impl Expander {
         mods
     }
 
+    fn match_mod_suffix(&self, path_mods: &[u32], d_mods: &[u32]) -> usize {
+        path_mods
+            .iter()
+            .rev()
+            .zip(d_mods.iter().rev())
+            .take_while(|&(&seg, &mn)| self.arena.payload[mn as usize] == seg)
+            .count()
+    }
+
+    fn dollar_crate_of(&self, tok: u32) -> Option<u16> {
+        let ctx = self.toks.ctx[tok as usize];
+        self.hyg.dollar_crate_macro(ctx).map(|m| self.macros[m as usize].crate_id)
+    }
+
     /// Any definition named `name` in crate `c` (for paths through modules). When multiple definitions share `name` in
     /// crate `c` (e.g. `serde_with`'s `de::impls::macros::foreach_map` and `ser::impls::macros::foreach_map`), prefer
     /// the one whose enclosing module path matches the explicit module segments of `path_mods` and, on ties, shares the
@@ -515,12 +549,7 @@ impl Expander {
                 return (0, 0);
             }
             let d_mods = self.mod_chain(def);
-            let seg_match = path_mods
-                .iter()
-                .rev()
-                .zip(d_mods.iter().rev())
-                .take_while(|&(&seg, &mn)| self.arena.payload[mn as usize] == seg)
-                .count();
+            let seg_match = self.match_mod_suffix(path_mods, &d_mods);
             let common = at_mods.iter().zip(&d_mods).take_while(|(a, b)| a == b).count();
             (seg_match, common)
         };
@@ -561,30 +590,13 @@ impl Expander {
     fn resolve_call_with(&self, call: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
         let a = &self.arena;
         let global = a.flags(call as usize) & crate::arena::F_GLOBAL != 0;
-        let mut stack = [(0u32, 0u32); 8];
-        let mut len = 0usize;
-        let mut heap: Option<Vec<(u32, u32)>> = None;
+        let mut segs: SmallBuf<(u32, u32), 8> = SmallBuf::new();
         for c in a.children(call as usize) {
             if a.kind(c) == k::PATH_SEG {
-                let seg = (a.payload[c], a.tok_lo[c]);
-                if let Some(v) = heap.as_mut() {
-                    v.push(seg);
-                } else if len < stack.len() {
-                    stack[len] = seg;
-                    len += 1;
-                } else {
-                    let mut v = Vec::with_capacity(16);
-                    v.extend_from_slice(&stack);
-                    v.push(seg);
-                    heap = Some(v);
-                }
+                segs.push((a.payload[c], a.tok_lo[c]));
             }
         }
-        let segs = match heap.as_deref() {
-            Some(v) => v,
-            None => &stack[..len],
-        };
-        self.resolve_path_top(call, segs, global, None, memo)
+        self.resolve_path_top(call, segs.as_slice(), global, None, memo)
     }
 
     /// Resolves a macro path as written at the position of node `at`: `segs` are `(name, first token)` of its
@@ -620,6 +632,46 @@ impl Expander {
         self.resolve_path_top(at, segs, false, dollar, Some(memo))
     }
 
+    fn cached_bare(
+        &self,
+        at: u32,
+        name: u32,
+        tag: u8,
+        mut memo: Option<&mut ResolveCtxMemo>,
+        bare_local: bool,
+        compute: impl FnOnce(u16) -> Option<u32>,
+    ) -> Option<u32> {
+        let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
+            Some(m) => self.resolve_context_memo(at, m),
+            None => self.resolve_context(at),
+        };
+        if bare_local && let Some(m) = self.resolve_bare_local(at, own, name) {
+            return Some(m);
+        }
+        let key = (own, mod_node, inner_block, name);
+        let shard = shard_hash(key.0, key.1, key.3);
+        if let Some(m) = memo.as_deref_mut()
+            && let Some(hit) = m.get_bare(epoch, tag, key)
+        {
+            return hit;
+        }
+        let map_get = |s: &CacheShard| if tag == 1 { s.bare.get(&key) } else { s.imported.get(&key) }.copied();
+        if let Some(hit) = self.resolve_cache.get(shard, epoch, map_get) {
+            if let Some(m) = memo {
+                m.put_bare(tag, key, hit);
+            }
+            return hit;
+        }
+        let res = compute(own);
+        self.resolve_cache.put(shard, epoch, |s| {
+            if tag == 1 { s.bare.insert(key, res) } else { s.imported.insert(key, res) };
+        });
+        if let Some(m) = memo {
+            m.put_bare(tag, key, res);
+        }
+        res
+    }
+
     /// Top-level resolution with epoch-keyed caching. Bare local `macro_rules!` / block `macro` 2.0 items are always
     /// checked first (before the cache) so textual `doc_before` ordering is 100% exact.
     fn resolve_path_top(
@@ -631,46 +683,17 @@ impl Expander {
         mut memo: Option<&mut ResolveCtxMemo>,
     ) -> Option<u32> {
         let last = segs.last()?.0;
-        let bare = segs.len() == 1 && !global;
-        let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
+        if segs.len() == 1 && !global {
+            return self.cached_bare(at, last, 1, memo, true, |_| {
+                self.resolve_path_in(at, segs, false, 0, &mut Vec::new(), None, true, true)
+            });
+        }
+        let (epoch, own, mod_node, _) = match memo.as_deref_mut() {
             Some(m) => self.resolve_context_memo(at, m),
             None => self.resolve_context(at),
         };
-        if bare {
-            if let Some(m) = self.resolve_bare_local(at, own, last) {
-                return Some(m);
-            }
-            let key = (own, mod_node, inner_block, last);
-            let shard = shard_hash(key.0, key.1, key.3);
-            if let Some(m) = memo.as_deref_mut()
-                && let Some(hit) = m.get_bare(epoch, 1, key)
-            {
-                return hit;
-            }
-            if let Some(hit) = self.resolve_cache.get(shard, epoch, |s| s.bare.get(&key).copied()) {
-                if let Some(m) = memo {
-                    m.put_bare(1, key, hit);
-                }
-                return hit;
-            }
-            let res = self.resolve_path_in(at, segs, false, 0, &mut Vec::new(), None, true, true);
-            self.resolve_cache.put(shard, epoch, |s| {
-                s.bare.insert(key, res);
-            });
-            if let Some(m) = memo {
-                m.put_bare(1, key, res);
-            }
-            return res;
-        }
         let eff_dollar = if segs[0].0 == DOLLAR_CRATE {
-            let d = if dollar.is_some() {
-                dollar
-            } else {
-                let ctx = self.toks.ctx[segs[0].1 as usize];
-                self.hyg.dollar_crate_macro(ctx).map(|m| self.macros[m as usize].crate_id)
-            };
-            d?;
-            d
+            Some(dollar.or_else(|| self.dollar_crate_of(segs[0].1))?)
         } else {
             None
         };
@@ -766,42 +789,32 @@ impl Expander {
         }
     }
 
-    /// Collects the visible `use` scope anchors of `at` in priority order: enclosing `E_BLOCK`s that contain `use`s
-    /// (innermost first), followed by `module_node(at)`.
-    fn collect_use_anchors(&self, at: u32, r: &Renames, stack: &mut [u32; 8], overflow: &mut Vec<u32>) -> usize {
-        let a = &self.arena;
-        let has_blocks = !r.block_anchors.is_empty();
-        let mut len = 0usize;
-        let mut push = |node: u32| {
-            if len < stack.len() {
-                stack[len] = node;
-            } else {
-                if len == stack.len() {
-                    overflow.extend_from_slice(stack);
+    /// Runs `f` with the visible `use` scope anchors of `at` in priority order: enclosing `E_BLOCK`s that contain
+    /// `use`s (innermost first), followed by `module_node(at)`.
+    fn with_use_anchors<T>(&self, at: u32, f: impl FnOnce(&Renames, &[u32]) -> T) -> T {
+        self.with_renames(|r| {
+            let a = &self.arena;
+            let has_blocks = !r.block_anchors.is_empty();
+            let mut anchors: SmallBuf<u32, 8> = SmallBuf::new();
+            if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at) {
+                anchors.push(at);
+            }
+            let (mut mod_node, mut cur) = (NONE, at);
+            loop {
+                let p = a.parent[cur as usize];
+                if p == NONE {
+                    break;
                 }
-                overflow.push(node);
+                match a.kind(p as usize) {
+                    k::E_BLOCK if has_blocks && r.block_anchors.contains(&p) => anchors.push(p),
+                    k::MOD if mod_node == NONE => mod_node = p,
+                    _ => {}
+                }
+                cur = p;
             }
-            len += 1;
-        };
-        if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at) {
-            push(at);
-        }
-        let mut mod_node = NONE;
-        let mut cur = at;
-        loop {
-            let p = a.parent[cur as usize];
-            if p == NONE {
-                break;
-            }
-            match a.kind(p as usize) {
-                k::E_BLOCK if has_blocks && r.block_anchors.contains(&p) => push(p),
-                k::MOD if mod_node == NONE => mod_node = p,
-                _ => {}
-            }
-            cur = p;
-        }
-        push(mod_node);
-        len
+            anchors.push(mod_node);
+            f(r, anchors.as_slice())
+        })
     }
 
     /// A bare macro name through the calling crate's `use`s of it only: an import shadows the preludes and the
@@ -817,42 +830,9 @@ impl Expander {
         self.resolve_imported_with(at, name, Some(memo))
     }
 
-    fn resolve_imported_with(&self, at: u32, name: u32, mut memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
-        let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
-            Some(m) => self.resolve_context_memo(at, m),
-            None => self.resolve_context(at),
-        };
-        let key = (own, mod_node, inner_block, name);
-        let shard = shard_hash(key.0, key.1, key.3);
-        if let Some(m) = memo.as_deref_mut()
-            && let Some(hit) = m.get_bare(epoch, 2, key)
-        {
-            return hit;
-        }
-        if let Some(hit) = self.resolve_cache.get(shard, epoch, |s| s.imported.get(&key).copied()) {
-            if let Some(m) = memo {
-                m.put_bare(2, key, hit);
-            }
-            return hit;
-        }
-        let mut seen = vec![];
-        let res = self.resolve_local_use(at, own, name, 0, &mut seen, true);
-        self.resolve_cache.put(shard, epoch, |s| {
-            s.imported.insert(key, res);
-        });
-        if let Some(m) = memo {
-            m.put_bare(2, key, res);
-        }
-        res
-    }
-
-    fn with_use_anchors<T>(&self, at: u32, f: impl FnOnce(&Renames, &[u32]) -> T) -> T {
-        self.with_renames(|r| {
-            let mut stack = [0u32; 8];
-            let mut overflow = Vec::new();
-            let len = self.collect_use_anchors(at, r, &mut stack, &mut overflow);
-            let anchors = if overflow.is_empty() { &stack[..len] } else { &overflow[..] };
-            f(r, anchors)
+    fn resolve_imported_with(&self, at: u32, name: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
+        self.cached_bare(at, name, 2, memo, false, |own| {
+            self.resolve_local_use(at, own, name, 0, &mut Vec::new(), true)
         })
     }
 
@@ -1072,21 +1052,25 @@ impl Expander {
         {
             return Some(m);
         }
-        // Then the glob imports (`use proc_macro::*;` for bare calls, or `pub mod cfg { pub(crate) use
-        // bevy_platform::cfg::*; }` for module-qualified calls like `cfg::arc!` / `crate::cfg::arc!`), as `path::name`.
-        if bare || segs.len() >= 2 {
-            let last_seg = *segs.last()?;
-            let mut matched_globs: Vec<(u32, usize, u8)> = globs
+        let rank_uses = |cands: Vec<u32>, mods: &[u32], allow_bare: bool| -> Vec<(u32, usize, u8)> {
+            let mut out: Vec<(u32, usize, u8)> = cands
                 .into_iter()
                 .filter_map(|t| {
-                    let mm = if bare { 1 } else { self.use_mod_match(t, &path_mods) };
+                    let mm = if allow_bare && bare { 1 } else { self.use_mod_match(t, mods) };
                     let vis = self.use_vis_rank(t);
                     (mm > 0 && visible_reexport(t, vis)).then_some((t, mm, vis))
                 })
                 .collect();
-            if !bare && matched_globs.len() > 1 {
-                matched_globs.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+            if !(allow_bare && bare) && out.len() > 1 {
+                out.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
             }
+            out
+        };
+        // Then the glob imports (`use proc_macro::*;` for bare calls, or `pub mod cfg { pub(crate) use
+        // bevy_platform::cfg::*; }` for module-qualified calls like `cfg::arc!` / `crate::cfg::arc!`), as `path::name`.
+        if bare || segs.len() >= 2 {
+            let last_seg = *segs.last()?;
+            let matched_globs = rank_uses(globs, &path_mods, true);
             if let Some(m) = self.try_use_cands(&matched_globs, &[], Some(last_seg), false, depth, seen, dep_fallback) {
                 return Some(m);
             }
@@ -1097,24 +1081,11 @@ impl Expander {
         if has_mods {
             let last_seg = *segs.last()?;
             for idx in (0..path_mod_segs.len()).rev() {
-                let m_name = path_mod_segs[idx].0;
-                let parent_mods = &path_mods[..idx];
-                let (m_ren, m_plain) = self.renamed_explicit(target_crate, m_name);
+                let (m_ren, m_plain) = self.renamed_explicit(target_crate, path_mod_segs[idx].0);
                 if m_ren.is_empty() && m_plain.is_empty() {
                     continue;
                 }
-                let mut cands: Vec<(u32, usize, u8)> = m_ren
-                    .into_iter()
-                    .chain(m_plain)
-                    .filter_map(|t| {
-                        let mm = self.use_mod_match(t, parent_mods);
-                        let vis = self.use_vis_rank(t);
-                        (mm > 0 && visible_reexport(t, vis)).then_some((t, mm, vis))
-                    })
-                    .collect();
-                if cands.len() > 1 {
-                    cands.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
-                }
+                let cands = rank_uses(m_ren.into_iter().chain(m_plain).collect(), &path_mods[..idx], false);
                 if let Some(m) = self.try_use_cands(
                     &cands,
                     &path_mod_segs[idx + 1..],
@@ -1217,13 +1188,7 @@ impl Expander {
         if m == NONE {
             return 0;
         }
-        let d_mods = self.mod_chain(t);
-        path_mods
-            .iter()
-            .rev()
-            .zip(d_mods.iter().rev())
-            .take_while(|&(&seg, &mn)| self.arena.payload[mn as usize] == seg)
-            .count()
+        self.match_mod_suffix(path_mods, &self.mod_chain(t))
     }
 
     /// Records newly linked, cfg-evaluated submodule ranges so `with_renames` indexes their `use` / `extern crate`
@@ -1320,86 +1285,62 @@ impl Expander {
         self.with_renames(|r| r.externs.get(&(c, alias)).copied())
     }
 
-    /// Computes `(crate, innermost enclosing E_BLOCK|MOD, innermost enclosing MOD)` for `FILE` node `f`.
-    fn file_use_info(
-        &self,
-        f: u32,
-        memo: &concorde_cpu::FxMap<u32, (Option<u16>, u32, u32)>,
-    ) -> (Option<u16>, u32, u32) {
-        let a = &self.arena;
-        let (mut anchor, mut mod_node) = (NONE, NONE);
-        let mut x = f;
-        loop {
-            let p = a.parent[x as usize];
-            if p == NONE {
-                return (self.root_crate.get(&x).copied(), anchor, mod_node);
-            }
-            let pk = a.kind(p as usize);
-            if pk == k::MOD {
-                if anchor == NONE {
-                    anchor = p;
-                }
-                if mod_node == NONE {
-                    mod_node = p;
-                }
-            } else if pk == k::E_BLOCK && anchor == NONE {
-                anchor = p;
-            } else if pk == k::FILE
-                && let Some(&(cr, fa, fm)) = memo.get(&p)
-            {
-                return (
-                    cr,
-                    if anchor == NONE { fa } else { anchor },
-                    if mod_node == NONE { fm } else { mod_node },
-                );
-            }
-            x = p;
-        }
-    }
-
     /// Single upward walk from `n` returning `(crate, innermost enclosing E_BLOCK|MOD, innermost enclosing MOD)`,
     /// memoized at `FILE` nodes so repeated `use` items in the same file stop at their `FILE` root.
-    fn use_walk(
+    fn use_walk_raw(
         &self,
         n: u32,
         memo: &mut concorde_cpu::FxMap<u32, (Option<u16>, u32, u32)>,
-    ) -> Option<(u16, u32, u32)> {
+        cache_file: bool,
+    ) -> (Option<u16>, u32, u32) {
         let a = &self.arena;
         let (mut anchor, mut mod_node) = (NONE, NONE);
         let mut x = n;
         loop {
             let p = a.parent[x as usize];
             if p == NONE {
-                return self.root_crate.get(&x).copied().map(|c| (c, anchor, mod_node));
+                return (self.root_crate.get(&x).copied(), anchor, mod_node);
             }
-            let pk = a.kind(p as usize);
-            if pk == k::MOD {
-                if anchor == NONE {
-                    anchor = p;
+            match a.kind(p as usize) {
+                k::MOD => {
+                    if anchor == NONE {
+                        anchor = p;
+                    }
+                    if mod_node == NONE {
+                        mod_node = p;
+                    }
                 }
-                if mod_node == NONE {
-                    mod_node = p;
+                k::E_BLOCK if anchor == NONE => anchor = p,
+                k::FILE => {
+                    let cached = memo.get(&p).copied().or_else(|| {
+                        if !cache_file {
+                            return None;
+                        }
+                        let v = self.use_walk_raw(p, memo, false);
+                        memo.insert(p, v);
+                        Some(v)
+                    });
+                    if let Some((cr, fa, fm)) = cached {
+                        return (
+                            cr,
+                            if anchor == NONE { fa } else { anchor },
+                            if mod_node == NONE { fm } else { mod_node },
+                        );
+                    }
                 }
-            } else if pk == k::E_BLOCK && anchor == NONE {
-                anchor = p;
-            } else if pk == k::FILE {
-                let (cr, fa, fm) = if let Some(&cached) = memo.get(&p) {
-                    cached
-                } else {
-                    let computed = self.file_use_info(p, memo);
-                    memo.insert(p, computed);
-                    computed
-                };
-                if anchor == NONE {
-                    anchor = fa;
-                }
-                if mod_node == NONE {
-                    mod_node = fm;
-                }
-                return cr.map(|c| (c, anchor, mod_node));
+                _ => {}
             }
             x = p;
         }
+    }
+
+    fn use_walk(
+        &self,
+        n: u32,
+        memo: &mut concorde_cpu::FxMap<u32, (Option<u16>, u32, u32)>,
+    ) -> Option<(u16, u32, u32)> {
+        let (cr, anchor, mod_node) = self.use_walk_raw(n, memo, true);
+        cr.map(|c| (c, anchor, mod_node))
     }
 
     /// Read-only extraction of one `EXTERN_CRATE` or `USE_TREE` node (safe to run in parallel across chunks).
@@ -1531,62 +1472,38 @@ impl Expander {
         };
         if !pending_cands.is_empty() {
             const CAND_CHUNK: usize = 512;
-            let chunks = pending_cands.len().div_ceil(CAND_CHUNK);
-            let mut extracted: Vec<Vec<UseEntry>> = vec![vec![]; chunks];
-            let slot_ptr = super::jobs::SyncSlotPtr::new(extracted.as_mut_ptr());
-            self.pool.for_each_claimed(chunks, 2, |ch| {
+            let extracted = self.par_map_blocks(pending_cands.len().div_ceil(CAND_CHUNK), 1, 256, |ch| {
                 let lo = ch * CAND_CHUNK;
                 let hi = (lo + CAND_CHUNK).min(pending_cands.len());
                 let mut memo = Default::default();
-                let mut v = Vec::new();
-                for &i in &pending_cands[lo..hi] {
-                    if let Some(e) = self.extract_use(i as usize, &mut memo) {
-                        v.push(e);
-                    }
-                }
-                // SAFETY: chunk `ch` is claimed once and exclusively owns `extracted[ch]`.
-                unsafe { slot_ptr.write(ch, v) };
+                pending_cands[lo..hi].iter().filter_map(|&i| self.extract_use(i as usize, &mut memo)).collect::<Vec<_>>()
             });
             let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
-            for chunk in extracted {
-                for e in chunk {
-                    self.insert_use(&mut r, e);
-                }
+            for e in extracted.into_iter().flatten() {
+                self.insert_use(&mut r, e);
             }
-            if r.upto < start {
-                r.upto = start;
-            }
+            r.upto = r.upto.max(start);
         }
         if n >= start + PRESCAN_MIN {
             let a = &self.arena;
-            let chunks = (n - start).div_ceil(PRESCAN_CHUNK);
-            let mut found: Vec<Vec<UseEntry>> = vec![vec![]; chunks];
-            let slot_ptr = super::jobs::SyncSlotPtr::new(found.as_mut_ptr());
-            self.pool.for_each_claimed(chunks, 2, |ch| {
+            let found = self.par_map_blocks((n - start).div_ceil(PRESCAN_CHUNK), 1, 256, |ch| {
                 let lo = start + ch * PRESCAN_CHUNK;
                 let hi = (lo + PRESCAN_CHUNK).min(n);
                 let mut memo = Default::default();
-                let mut v = Vec::new();
-                for (off, &h) in a.head[lo..hi].iter().enumerate() {
-                    let kd = (h & 0xFFFF) as u16;
-                    if matches!(kd, k::EXTERN_CRATE | USE_TREE)
-                        && let Some(e) = self.extract_use(lo + off, &mut memo)
-                    {
-                        v.push(e);
-                    }
-                }
-                // SAFETY: chunk `ch` is claimed once and exclusively owns `found[ch]`.
-                unsafe { slot_ptr.write(ch, v) };
+                a.head[lo..hi]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | USE_TREE))
+                    .filter_map(|(off, _)| self.extract_use(lo + off, &mut memo))
+                    .collect::<Vec<_>>()
             });
             let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
             let mut memo = Default::default();
             for i in std::mem::take(&mut r.cands) {
                 self.take_use(&mut r, i as usize, &mut memo);
             }
-            for chunk in found {
-                for e in chunk {
-                    self.insert_use(&mut r, e);
-                }
+            for e in found.into_iter().flatten() {
+                self.insert_use(&mut r, e);
             }
             r.upto = r.upto.max(n);
             r.ahead = r.ahead.max(n);
@@ -1625,12 +1542,7 @@ impl Expander {
     fn path_crate_in(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>, depth: u32) -> Option<u16> {
         let first = segs.first()?.0;
         if first == DOLLAR_CRATE {
-            if dollar.is_some() {
-                return dollar;
-            }
-            let ctx = self.toks.ctx[segs[0].1 as usize];
-            let m = self.hyg.dollar_crate_macro(ctx)?;
-            return Some(self.macros[m as usize].crate_id);
+            return dollar.or_else(|| self.dollar_crate_of(segs[0].1));
         }
         let own = self.crate_of(at);
         let by_name = |name: &str| {
@@ -1659,6 +1571,7 @@ impl Expander {
         // crate) into an external crate (`use powerfmt::smart_display::{self, ..};` -> `smart_display::padded_width_of!`).
         let (renamed, plain) = self.renamed_explicit(own, first);
         let module = self.module_node(at);
+        let try_ext = |t: u32, path: &[(u32, u32)]| self.path_crate_in(t, path, None, depth + 1).filter(|&c| c != own);
         let mut outer = vec![];
         for t in renamed.into_iter().chain(plain) {
             let tm = self.module_node(t);
@@ -1671,23 +1584,14 @@ impl Expander {
                 continue;
             }
             if same {
-                if let Some(c) = self.path_crate_in(t, &path, None, depth + 1)
-                    && c != own
-                {
+                if let Some(c) = try_ext(t, &path) {
                     return Some(c);
                 }
             } else {
                 outer.push((t, path));
             }
         }
-        for (t, path) in outer {
-            if let Some(c) = self.path_crate_in(t, &path, None, depth + 1)
-                && c != own
-            {
-                return Some(c);
-            }
-        }
-        None
+        outer.into_iter().find_map(|(t, path)| try_ext(t, &path))
     }
 
     /// Bare-name local scopes in `at`'s crate: textual `macro_rules!` scope, then enclosing-block `macro` (2.0) items.

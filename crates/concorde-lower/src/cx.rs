@@ -96,10 +96,6 @@ impl<K: Eq + std::hash::Hash, V> BaseMap<K, V> {
         self.base.iter().flat_map(|b| b.iter()).chain(self.own.iter())
     }
 
-    pub fn own_iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.own.iter()
-    }
-
     pub fn take_own(&mut self) -> FxMap<K, V> {
         std::mem::take(&mut self.own)
     }
@@ -894,15 +890,6 @@ impl<'a> Cx<'a> {
         v
     }
 
-    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`, a `cfg_attr` whose predicate
-    /// holds counts), in order, once each.
-    pub fn link_libs(&self) -> Vec<String> {
-        let mods: Vec<u32> = (0..self.w.defs.len() as u32)
-            .filter(|&d| self.in_user_crates(d) && self.w.kind(d) == dk::FOREIGN_MOD)
-            .collect();
-        self.link_libs_of(&mods)
-    }
-
     /// The tokens of the attribute node `c` of the header AST, each followed by a space.
     fn attr_text(&self, c: usize) -> String {
         let ast = &self.prov.refs.corpus.parsed.ast;
@@ -1287,8 +1274,7 @@ fn skip_ws(bytes: &[u8], i: &mut usize) {
     }
 }
 
-/// Whether attribute token text `text` carries bare flag `name` (outside string literals and not as `name = ...`).
-pub(crate) fn parse_attr_flag(text: &str, name: &str) -> bool {
+fn scan_attr_ident(text: &str, name: &str, want_eq: bool) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1316,51 +1302,9 @@ pub(crate) fn parse_attr_flag(text: &str, name: &str) -> bool {
             if &text[start..i] == name {
                 let mut j = i;
                 skip_ws(bytes, &mut j);
-                if bytes.get(j) != Some(&b'=') {
-                    return true;
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Extracts the string value of `name = <str | concat!(...)>` from tokenized outer attribute text `text` (handles
-/// multi-item `#[unsafe(a = "..", b = "..")]`, raw strings, escapes, and `concat!(...)` including commas inside
-/// string literals).
-pub(crate) fn parse_attr_str(text: &str, name: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        skip_ws(bytes, &mut i);
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'"' || (bytes[i] == b'r' && bytes.get(i + 1).is_some_and(|&c| c == b'"' || c == b'#')) {
-            if parse_rust_str(text, &mut i).is_none() {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            if parse_rust_char(text, &mut i).is_none() {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            if &text[start..i] == name {
-                skip_ws(bytes, &mut i);
-                if bytes.get(i) == Some(&b'=') {
-                    i += 1;
-                    skip_ws(bytes, &mut i);
-                    return parse_attr_value_expr(text, &mut i);
+                let has_eq = bytes.get(j) == Some(&b'=');
+                if has_eq == want_eq {
+                    return Some(if want_eq { j + 1 } else { j });
                 }
             }
             continue;
@@ -1368,6 +1312,20 @@ pub(crate) fn parse_attr_str(text: &str, name: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// Whether attribute token text `text` carries bare flag `name` (outside string literals and not as `name = ...`).
+pub(crate) fn parse_attr_flag(text: &str, name: &str) -> bool {
+    scan_attr_ident(text, name, false).is_some()
+}
+
+/// Extracts the string value of `name = <str | concat!(...)>` from tokenized outer attribute text `text` (handles
+/// multi-item `#[unsafe(a = "..", b = "..")]`, raw strings, escapes, and `concat!(...)` including commas inside
+/// string literals).
+pub(crate) fn parse_attr_str(text: &str, name: &str) -> Option<String> {
+    let mut i = scan_attr_ident(text, name, true)?;
+    skip_ws(text.as_bytes(), &mut i);
+    parse_attr_value_expr(text, &mut i)
 }
 
 fn parse_attr_value_expr(text: &str, i: &mut usize) -> Option<String> {

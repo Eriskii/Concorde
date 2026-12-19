@@ -42,11 +42,6 @@ impl ArenaView<'_> {
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.head.is_empty()
-    }
-
-    #[inline]
     pub fn kind(&self, i: usize) -> u16 {
         ast::kind_of(self.head[i])
     }

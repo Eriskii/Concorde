@@ -453,11 +453,19 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn drop_field_values(&mut self, pl: Pl, t: u32) -> R<()> {
+        self.drop_field_values_mode(pl, t, false)
+    }
+
+    pub(crate) fn drop_field_values_mode(&mut self, pl: Pl, t: u32, async_mode: bool) -> R<()> {
+        let drop_one = |this: &mut Self, fp: Pl, ft: u32| -> R<()> {
+            if async_mode { this.drop_async_or_sync(fp, ft) } else { this.drop_value(fp, ft) }
+        };
         match self.cx.kind_of(t) {
             Kind::Adt(a) => {
                 let tl = self.tl(t)?;
-                let multi = matches!(tl.l.variants, Variants::Multiple { .. });
-                let idx = if multi { Some(self.variant_index(pl, t)?) } else { None };
+                let idx = matches!(tl.l.variants, Variants::Multiple { .. })
+                    .then(|| self.variant_index(pl, t))
+                    .transpose()?;
                 let end = self.b.new_block();
                 for (vi, fs) in a.variants.iter().enumerate() {
                     if !fs.iter().any(|&f| self.cx.needs_drop(f)) {
@@ -471,9 +479,9 @@ impl Fx<'_, '_, '_> {
                     for (fi, &ft) in fs.iter().enumerate() {
                         if self.cx.needs_drop(ft) {
                             let fp = self.field_pl(pl, t, vi, fi)?;
-                            let fp = if self.cx.is_unsized(ft) { Pl { meta: pl.meta, ..fp } } else { fp };
+                            let fp = if !async_mode && self.cx.is_unsized(ft) { Pl { meta: pl.meta, ..fp } } else { fp };
                             let fp = self.aligned_field(fp, ft, a.repr.pack)?;
-                            self.drop_value(fp, ft)?;
+                            drop_one(self, fp, ft)?;
                         }
                     }
                     self.goto(end);
@@ -485,19 +493,19 @@ impl Fx<'_, '_, '_> {
                 for (fi, &ft) in v.iter().enumerate() {
                     if self.cx.needs_drop(ft) {
                         let fp = self.field_pl(pl, t, 0, fi)?;
-                        self.drop_value(fp, ft)?;
+                        drop_one(self, fp, ft)?;
                     }
                 }
             }
-            Kind::Array(e, n) => {
+            Kind::Array(e, n) if !async_mode || n.is_some() => {
                 let etl = self.tl(e)?;
-                self.drop_elems(pl, e, etl.size, None, n.unwrap_or(0))?;
+                self.drop_elems(pl, e, etl.size, None, n.unwrap_or(0), async_mode)?;
             }
-            Kind::Slice(e) => {
+            Kind::Slice(e) if !async_mode => {
                 let etl = self.tl(e)?;
-                self.drop_elems(pl, e, etl.size, pl.meta, 0)?;
+                self.drop_elems(pl, e, etl.size, pl.meta, 0, false)?;
             }
-            Kind::Dyn => {
+            Kind::Dyn if !async_mode => {
                 let vt = pl.meta.ok_or("dyn drop without a vtable")?;
                 let f = self.vtable_fn(vt, 0);
                 let z = self.konst(TY_I64, 0);
@@ -512,11 +520,16 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
-    fn drop_elems(&mut self, pl: Pl, e: u32, size: u32, len: Option<concorde_codegen::ir::Slot>, n: u64) -> R<()> {
-        let len = match len {
-            Some(l) => l,
-            None => self.konst(TY_I64, n),
-        };
+    fn drop_elems(
+        &mut self,
+        pl: Pl,
+        e: u32,
+        size: u32,
+        len: Option<concorde_codegen::ir::Slot>,
+        n: u64,
+        async_mode: bool,
+    ) -> R<()> {
+        let len = len.unwrap_or_else(|| self.konst(TY_I64, n));
         let base = self.addr(pl);
         let i = self.b.slot(TY_I64);
         let z = self.konst(TY_I64, 0);
@@ -524,7 +537,7 @@ impl Fx<'_, '_, '_> {
         let one = self.konst(TY_I64, 1);
         // When the program unwinds, a panic in an element's drop still drops the elements after it: the rest (a slice
         // behind a flag) is a drop entry while the loop runs.
-        let rest = if self.unwinds {
+        let rest = if !async_mode && self.unwinds {
             let (rp, rn) = (self.b.slot(TY_PTR), self.b.slot(TY_I64));
             let flag = self.flag_slot();
             let on = self.konst(TY_I8, 1);
@@ -548,7 +561,12 @@ impl Fx<'_, '_, '_> {
             self.b.bin(OP_SUB, TY_I64, rn, len, i);
             self.b.bin(OP_SUB, TY_I64, rn, rn, one);
         }
-        self.drop_value(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, e)?;
+        let elem = Pl::ptr(p);
+        if async_mode {
+            self.drop_async_or_sync(elem, e)?;
+        } else {
+            self.drop_value(elem, e)?;
+        }
         self.b.bin(OP_ADD, TY_I64, i, i, one);
         self.goto(head);
         self.b.place(done);

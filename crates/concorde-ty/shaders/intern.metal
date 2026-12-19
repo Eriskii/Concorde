@@ -122,6 +122,44 @@ kernel void ty_insert(
     atomic_fetch_or_explicit(&ctl[2], 4u, memory_order_relaxed);
 }
 
+TY_INLINE void commit_ctl(device uint* ctl, uint idx, uint cap, uint bit, uint add) {
+    uint next = ctl[idx] + add;
+    if (next > cap) { ctl[2] |= bit; next = cap; }
+    ctl[idx] = next;
+}
+
+TY_INLINE void scan_block4(
+    uint4 v, uint base, uint n, uint tg_id, uint lane, uint sg_id, uint sg_count,
+    threadgroup uint* sg_totals, device uint* offs, device uint* block_sums, device uint* total
+) {
+    uint t_sum = v.x + v.y + v.z + v.w;
+    uint simd_exc = simd_prefix_exclusive_sum(t_sum);
+    uint simd_tot = simd_sum(t_sum);
+    if (lane == 0u) sg_totals[sg_id] = simd_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint x = (lane < sg_count) ? sg_totals[lane] : 0u;
+        uint sg_exc = simd_prefix_exclusive_sum(x);
+        uint blk_tot = simd_sum(x);
+        if (lane < sg_count) sg_totals[lane] = sg_exc;
+        if (lane == 0u) {
+            if (n <= 1024u) total[0] = blk_tot;
+            else block_sums[tg_id] = blk_tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = sg_totals[sg_id] + simd_exc;
+    if (base + 0u < n) offs[base + 0u] = off;
+    if (base + 1u < n) offs[base + 1u] = off + v.x;
+    if (base + 2u < n) offs[base + 2u] = off + v.x + v.y;
+    if (base + 3u < n) offs[base + 3u] = off + v.x + v.y + v.z;
+}
+
+TY_INLINE uint ty_owns(device const uint* rslot, device const uint* tab, device const uint* tmin, uint idx) {
+    uint s = rslot[idx];
+    return (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == idx) ? 1u : 0u;
+}
+
 kernel void ty_flag(
     device const uint* rslot [[buffer(0)]],
     device const uint* tab [[buffer(1)]],
@@ -130,9 +168,7 @@ kernel void ty_flag(
     constant uint& n [[buffer(4)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= n) return;
-    uint s = rslot[i];
-    flags[i] = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == i) ? 1u : 0u;
+    if (i < n) flags[i] = ty_owns(rslot, tab, tmin, i);
 }
 
 // Fused `ty_flag` + 1024-item block exclusive scan (`offs` + `block_sums`, or directly `total[0]` when `n <= 1024`).
@@ -153,48 +189,11 @@ kernel void ty_flag_scan(
 ) {
     threadgroup uint sg_totals[32];
     uint base = tg_id * 1024u + lid * 4u;
-    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
-    if (base + 0u < n) {
-        uint s = rslot[base + 0u];
-        v0 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 0u) ? 1u : 0u;
-        flags[base + 0u] = v0;
+    uint4 v = uint4(0u);
+    for (uint k = 0u; k < 4u; k++) {  // fuel: bounded
+        if (base + k < n) { uint f = ty_owns(rslot, tab, tmin, base + k); flags[base + k] = f; v[k] = f; }
     }
-    if (base + 1u < n) {
-        uint s = rslot[base + 1u];
-        v1 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 1u) ? 1u : 0u;
-        flags[base + 1u] = v1;
-    }
-    if (base + 2u < n) {
-        uint s = rslot[base + 2u];
-        v2 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 2u) ? 1u : 0u;
-        flags[base + 2u] = v2;
-    }
-    if (base + 3u < n) {
-        uint s = rslot[base + 3u];
-        v3 = (s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 3u) ? 1u : 0u;
-        flags[base + 3u] = v3;
-    }
-    uint t_sum = v0 + v1 + v2 + v3;
-    uint simd_exc = simd_prefix_exclusive_sum(t_sum);
-    uint simd_tot = simd_sum(t_sum);
-    if (lane == 0u) sg_totals[sg_id] = simd_tot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0u) {
-        uint x = (lane < sg_count) ? sg_totals[lane] : 0u;
-        uint sg_exc = simd_prefix_exclusive_sum(x);
-        uint blk_tot = simd_sum(x);
-        if (lane < sg_count) sg_totals[lane] = sg_exc;
-        if (lane == 0u) {
-            if (n <= 1024u) total[0] = blk_tot;
-            else block_sums[tg_id] = blk_tot;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint off = sg_totals[sg_id] + simd_exc;
-    if (base + 0u < n) offs[base + 0u] = off;
-    if (base + 1u < n) offs[base + 1u] = off + v0;
-    if (base + 2u < n) offs[base + 2u] = off + v0 + v1;
-    if (base + 3u < n) offs[base + 3u] = off + v0 + v1 + v2;
+    scan_block4(v, base, n, tg_id, lane, sg_id, sg_count, sg_totals, offs, block_sums, total);
 }
 
 kernel void ty_assign(
@@ -228,11 +227,7 @@ kernel void ty_resolve(
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
-    if (i == 0u) {
-        uint next = ctl[0] + total[0];
-        if (next > p.ty_cap) { ctl[2] |= 1u; next = p.ty_cap; }
-        ctl[0] = next;
-    }
+    if (i == 0u) commit_ctl(ctl, 0u, p.ty_cap, 1u, total[0]);
     uint s = rslot[i];
     res[i] = (s == EMPTY_REF) ? 0u : tab[s];
 }
@@ -254,11 +249,7 @@ kernel void ty_resolve_finish(
     uint slot [[thread_position_in_grid]]
 ) {
     if (slot >= n) return;
-    if (slot == 0u) {
-        uint next = ctl[0] + total[0];
-        if (next > p.ty_cap) { ctl[2] |= 1u; next = p.ty_cap; }
-        ctl[0] = next;
-    }
+    if (slot == 0u) commit_ctl(ctl, 0u, p.ty_cap, 1u, total[0]);
     uint m = tmode[slot];
     uint w = active[slot];
     still[slot] = (m == 0u && out[w] == UNSET) ? 1u : 0u;
@@ -346,6 +337,18 @@ kernel void ls_insert(
     atomic_fetch_or_explicit(&ctl[2], 4u, memory_order_relaxed);
 }
 
+TY_INLINE uint ls_size_one(
+    device const uint2* lreq, device const uint* rslot, device const uint* tab, device const uint* tmin, uint idx
+) {
+    return ty_owns(rslot, tab, tmin, idx) != 0u ? lreq[idx].y + 1u : 0u;
+}
+
+TY_INLINE uint ls_resolve_id(device const uint2* lreq, device const uint* rslot, device const uint* tab, uint i) {
+    uint len = lreq[i].y;
+    uint s = rslot[i];
+    return (len == NO_REQ) ? 0u : (len == 0u) ? EMPTY_LIST : (s == EMPTY_REF) ? 0u : tab[s];
+}
+
 // size[i] = words the list takes in the pool (header + elements) if request i owns a new slot, else 0.
 kernel void ls_flag(
     device const uint2* lreq [[buffer(0)]],
@@ -356,10 +359,7 @@ kernel void ls_flag(
     constant uint& n [[buffer(5)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= n) return;
-    uint s = rslot[i];
-    bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == i;
-    size[i] = own ? lreq[i].y + 1u : 0u;
+    if (i < n) size[i] = ls_size_one(lreq, rslot, tab, tmin, i);
 }
 
 // Fused `ls_flag` + 1024-item block exclusive scan (`offs` + `block_sums`, or directly `total[0]` when `n <= 1024`).
@@ -381,52 +381,11 @@ kernel void ls_flag_scan(
 ) {
     threadgroup uint sg_totals[32];
     uint base = tg_id * 1024u + lid * 4u;
-    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
-    if (base + 0u < n) {
-        uint s = rslot[base + 0u];
-        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 0u;
-        v0 = own ? lreq[base + 0u].y + 1u : 0u;
-        size[base + 0u] = v0;
+    uint4 v = uint4(0u);
+    for (uint k = 0u; k < 4u; k++) {  // fuel: bounded
+        if (base + k < n) { uint sz = ls_size_one(lreq, rslot, tab, tmin, base + k); size[base + k] = sz; v[k] = sz; }
     }
-    if (base + 1u < n) {
-        uint s = rslot[base + 1u];
-        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 1u;
-        v1 = own ? lreq[base + 1u].y + 1u : 0u;
-        size[base + 1u] = v1;
-    }
-    if (base + 2u < n) {
-        uint s = rslot[base + 2u];
-        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 2u;
-        v2 = own ? lreq[base + 2u].y + 1u : 0u;
-        size[base + 2u] = v2;
-    }
-    if (base + 3u < n) {
-        uint s = rslot[base + 3u];
-        bool own = s != EMPTY_REF && (tab[s] & NEWBIT) != 0u && tmin[s] == base + 3u;
-        v3 = own ? lreq[base + 3u].y + 1u : 0u;
-        size[base + 3u] = v3;
-    }
-    uint t_sum = v0 + v1 + v2 + v3;
-    uint simd_exc = simd_prefix_exclusive_sum(t_sum);
-    uint simd_tot = simd_sum(t_sum);
-    if (lane == 0u) sg_totals[sg_id] = simd_tot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0u) {
-        uint x = (lane < sg_count) ? sg_totals[lane] : 0u;
-        uint sg_exc = simd_prefix_exclusive_sum(x);
-        uint blk_tot = simd_sum(x);
-        if (lane < sg_count) sg_totals[lane] = sg_exc;
-        if (lane == 0u) {
-            if (n <= 1024u) total[0] = blk_tot;
-            else block_sums[tg_id] = blk_tot;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint off = sg_totals[sg_id] + simd_exc;
-    if (base + 0u < n) offs[base + 0u] = off;
-    if (base + 1u < n) offs[base + 1u] = off + v0;
-    if (base + 2u < n) offs[base + 2u] = off + v0 + v1;
-    if (base + 3u < n) offs[base + 3u] = off + v0 + v1 + v2;
+    scan_block4(v, base, n, tg_id, lane, sg_id, sg_count, sg_totals, offs, block_sums, total);
 }
 
 kernel void ls_assign(
@@ -471,14 +430,8 @@ kernel void ls_resolve(
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
-    if (i == 0u) {
-        uint next = ctl[1] + total[0];
-        if (next > p.pool_cap) { ctl[2] |= 2u; next = p.pool_cap; }
-        ctl[1] = next;
-    }
-    uint len = lreq[i].y;
-    uint s = rslot[i];
-    res[i] = (len == NO_REQ) ? 0u : (len == 0u) ? EMPTY_LIST : (s == EMPTY_REF) ? 0u : tab[s];
+    if (i == 0u) commit_ctl(ctl, 1u, p.pool_cap, 2u, total[0]);
+    res[i] = ls_resolve_id(lreq, rslot, tab, i);
 }
 
 // Fused `ls_commit` + `ls_resolve` + `ty_step_b` for lowering rounds.
@@ -496,14 +449,8 @@ kernel void ls_resolve_step_b(
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
-    if (i == 0u) {
-        uint next = ctl[1] + total[0];
-        if (next > p.pool_cap) { ctl[2] |= 2u; next = p.pool_cap; }
-        ctl[1] = next;
-    }
-    uint len = lreq[i].y;
-    uint s = rslot[i];
-    uint id = (len == NO_REQ) ? 0u : (len == 0u) ? EMPTY_LIST : (s == EMPTY_REF) ? 0u : tab[s];
+    if (i == 0u) commit_ctl(ctl, 1u, p.pool_cap, 2u, total[0]);
+    uint id = ls_resolve_id(lreq, rslot, tab, i);
     res[i] = id;
     uint m = tmode[i];
     if (m == 2u) treq[i].y = id;

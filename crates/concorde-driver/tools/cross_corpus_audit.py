@@ -25,19 +25,18 @@ usage: cross_corpus_audit.py [--targets T1,T2] [--jobs N] [--concorde PATH]
                              [--fail-log DIR] [name-substring ...]
 """
 import os
-import re
 import shutil
 import sys
 import tempfile
 import time
 
-from harness import CONCORDE, ROOT, TESTS, first_error, run, text, tool_path
-
-LLVM_BIN = os.path.expanduser(
-    "~/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin"
+from harness import (
+    CONCORDE, TESTS, clean_concorde_env, find_cargo_output, find_llvm_tool, find_tool,
+    first_error, inspect_elf_headers, run, text, verify_disasm,
 )
-LLVM_READOBJ = os.path.join(LLVM_BIN, "llvm-readobj")
-LLVM_OBJDUMP = os.path.join(LLVM_BIN, "llvm-objdump")
+
+LLVM_READOBJ = find_llvm_tool("llvm-readobj")
+LLVM_OBJDUMP = find_llvm_tool("llvm-objdump")
 
 TARGET_SPECS = {
     "aarch64-unknown-linux-gnu": {
@@ -69,23 +68,6 @@ CC_MISSING_MARKERS = (
 )
 
 
-def find_tool(name):
-    p = tool_path(name)
-    if os.path.isfile(p):
-        return p
-    home = os.path.expanduser("~")
-    for d in (
-        os.path.join(home, ".rustup", "toolchains", "stable-aarch64-apple-darwin", "bin"),
-        os.path.join(home, ".cargo", "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ):
-        cand = os.path.join(d, name)
-        if os.path.isfile(cand):
-            return cand
-    return shutil.which(name) or p
-
-
 def is_offline_cache_miss(err_s):
     """Detect unambiguous Cargo `--offline` registry cache misses before `RUSTC` is invoked."""
     return "error: failed to download `" in err_s and "offline" in err_s and "Compiling " not in err_s
@@ -102,83 +84,30 @@ def is_missing_c_cross_compiler(err_s):
 
 
 def inspect_elf_and_disasm(path, spec):
-    with open(path, "rb") as f:
-        hdr = f.read(20)
-    if len(hdr) < 20 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
-        return ("ELF", f"not ELF64 little-endian (magic={hdr[:4]!r})", 0, 0)
-
-    rc, out, err, _ = run(
-        [LLVM_READOBJ, "--file-header", "--program-headers", "--sections", "--dynamic-table", path],
-        timeout=60,
-    )
-    if rc != 0:
-        return ("ELF", f"llvm-readobj failed: {first_error(err)}", 0, 0)
-    ro = text(out)
-    if spec["format"] not in ro or spec["machine"] not in ro:
-        return ("ELF", f"expected {spec['format']} / {spec['machine']}", 0, 0)
-    if "SharedObject (0x3)" not in ro:
-        return ("ELF", "expected ET_DYN PIE executable", 0, 0)
-    for seg in ("PT_LOAD", "PT_INTERP", "PT_DYNAMIC", "PT_GNU_EH_FRAME", "PT_GNU_STACK"):
-        if seg not in ro:
-            return ("ELF", f"missing {seg}", 0, 0)
-    with open(path, "rb") as f:
-        raw = f.read()
-    if spec["interp"].encode() not in raw:
-        return ("ELF", f"missing PT_INTERP {spec['interp']!r}", 0, 0)
-    for lib in spec["needed"]:
-        if f"Shared library: [{lib}]" not in ro:
-            return ("ELF", f"missing DT_NEEDED {lib!r}", 0, 0)
-    m_entry = re.search(r"Entry:\s*(0x[0-9a-fA-F]+)", ro)
-    if not m_entry or int(m_entry.group(1), 16) == 0:
-        return ("ELF", "invalid or zero Entry address", 0, 0)
-    entry = int(m_entry.group(1), 16)
-
-    rc, dout, derr, _ = run([LLVM_OBJDUMP, "-d", "--no-show-raw-insn", path], timeout=120)
-    if rc != 0:
-        return ("DISASM", f"llvm-objdump failed: {first_error(derr)}", entry, 0)
-    dis = text(dout)
-    if "<unknown>" in dis:
-        bad = next(l for l in dis.splitlines() if "<unknown>" in l)
-        return ("DISASM", f"<unknown> instruction: {bad.strip()}", entry, 0)
-    n_insns = sum(1 for l in dis.splitlines() if re.match(r"^\s*[0-9a-f]+:\s+\S+", l))
-    if n_insns == 0:
-        return ("DISASM", "llvm-objdump decoded 0 instructions", entry, 0)
+    try:
+        entry = inspect_elf_headers(
+            path,
+            fmt=spec["format"],
+            machine=spec["machine"],
+            expect_type="SharedObject (0x3)",
+            expect_interp=spec["interp"],
+            expect_needed=spec["needed"],
+            expect_eh_frame=True,
+            readobj=LLVM_READOBJ,
+        )
+    except RuntimeError as e:
+        return ("ELF", str(e), 0, 0)
+    try:
+        n_insns = verify_disasm(path, objdump=LLVM_OBJDUMP)
+    except RuntimeError as e:
+        return ("DISASM", str(e), entry, 0)
     return ("PASS", "", entry, n_insns)
 
 
-def find_output_binary(tdir, triple, proj):
-    bin_dir = os.path.join(tdir, triple, "debug")
-    if not os.path.isdir(bin_dir):
-        return None
-    exact = os.path.join(bin_dir, proj)
-    if os.path.isfile(exact):
-        return exact
-    cands = sorted(
-        os.path.join(bin_dir, f)
-        for f in os.listdir(bin_dir)
-        if os.path.isfile(os.path.join(bin_dir, f)) and "." not in f
-    )
-    return cands[0] if cands else None
-
-
-def audit_one(proj, triple, spec, work_dir, cargo_bin, tool_dir, concorde_bin, jobs, fail_log_dir):
+def audit_one(proj, triple, spec, work_dir, cargo_bin, concorde_bin, jobs, fail_log_dir):
     pdir = os.path.join(TESTS, "cargo", proj)
     tdir = os.path.join(work_dir, f"{triple}_{proj}")
-    env = dict(os.environ)
-    for k in (
-        "RUSTC_BOOTSTRAP",
-        "CONCORDE_TRACE",
-        "RUSTC",
-        "RUSTC_WRAPPER",
-        "CARGO_TARGET_DIR",
-        "CONCORDE_CG",
-    ):
-        env.pop(k, None)
-    env["PATH"] = tool_dir + ":" + env.get("PATH", "")
-    env["RUSTC"] = concorde_bin
-    env["CARGO_TARGET_DIR"] = tdir
-    env["CARGO_BUILD_JOBS"] = str(jobs)
-    env["CARGO_TERM_COLOR"] = "never"
+    env = clean_concorde_env(RUSTC=concorde_bin, CARGO_TARGET_DIR=tdir, CARGO_BUILD_JOBS=str(jobs), CARGO_TERM_COLOR="never")
 
     cmd = [cargo_bin, "build", "--offline", "--locked", "--target", triple]
     try:
@@ -217,7 +146,7 @@ def audit_one(proj, triple, spec, work_dir, cargo_bin, tool_dir, concorde_bin, j
                     f.write(err_s)
             return ("STUBS", stub_line, ms, 0, 0, err_s)
 
-        out_bin = find_output_binary(tdir, triple, proj)
+        out_bin = find_cargo_output(tdir, triple, proj)
         if not out_bin:
             return ("FAIL", f"no output binary found in {triple}/debug", ms, 0, 0, err_s)
 
@@ -265,7 +194,6 @@ def main():
             sys.exit(f"required binary not found: {tool}")
 
     cargo_bin = find_tool("cargo")
-    tool_dir = os.path.dirname(os.path.abspath(cargo_bin))
     cargo_root = os.path.join(TESTS, "cargo")
     progs = sorted(
         d for d in os.listdir(cargo_root)
@@ -294,7 +222,7 @@ def main():
 
             for idx, proj in enumerate(progs, start=1):
                 status, detail, ms, size, n_insns, _err_s = audit_one(
-                    proj, triple, spec, work_dir, cargo_bin, tool_dir, concorde_bin, jobs, fail_log_dir
+                    proj, triple, spec, work_dir, cargo_bin, concorde_bin, jobs, fail_log_dir
                 )
                 counts[status] += 1
                 total_insns += n_insns

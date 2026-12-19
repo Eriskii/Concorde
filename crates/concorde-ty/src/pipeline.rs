@@ -1,17 +1,6 @@
-//! The T1 pipeline: preparation (W nodes, generics, kids), the generics stage (parameter types and identity argument
-//! lists), and the lowering rounds. Everything is encoded into command buffers with GPU-resident counts; the host
-//! only decides capacities and whether to run more rounds.
-//!
-//! The dispatches come in groups (`fuel::GROUPS`: the preparation, the W nodes and kids, each instance round, the
-//! generics stage, four lowering rounds at a time, the predicates, the impl index), and a command buffer holds groups
-//! while its worst case in the conservative class stays within `safety::TARGET_MS` (`Submit::fit`; on the std graph two
-//! command buffers: the preparation, then everything else). They are committed one behind the other (`submit.rs`); the
-//! host waits for all of them only to decide whether the rounds have converged. `lower_headers_begin` commits the first
-//! batch of them and returns, for a caller that queues more work behind them (`concorde-front`'s chain).
-//!
-//! A run whose threads run out of fuel (`fuel::FUEL_ERR`) is done again from the start with the wide caps and pools
-//! (`Limits::widened`): legal input that nests deep (a walk to the root as long as its longest expression chain) or is
-//! denser than std's. The same kernels on the same input give the same tables; only a wide run that runs out fails.
+//! T1 GPU pipeline: preparation (W nodes, generics, kids), alias instantiation, binders, generics, lowering rounds,
+//! predicates, and the impl index. All dispatches use GPU-resident counts; `Submit::fit` splits command buffers to
+//! stay within `safety::TARGET_MS`. Tight runs that exhaust fuel retry once with `Limits::widened`.
 
 use crate::consts::NONE;
 use crate::fuel;
@@ -311,29 +300,22 @@ impl Prep<'_> {
                 b.set_buffer(1, &block_tot);
                 b.set_bytes(2, &(n as u32));
                 b.dispatch_threadgroups(n_blocks, crate::gpu::TG);
-                if n_blocks <= crate::gpu::BLOCK_ITEMS {
+                let scan4 = |buf: &GpuBuffer<[u32; 4]>, tot: &GpuBuffer<[u32; 4]>, len: usize, tgs: usize| {
                     b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
-                    b.set_buffer(0, &block_tot);
-                    b.set_buffer(1, &block_tot);
-                    b.set_buffer(2, &totals);
-                    b.set_bytes(3, &(n_blocks as u32));
-                    b.dispatch_threadgroups(1, crate::gpu::TG);
+                    b.set_buffer(0, buf);
+                    b.set_buffer(1, buf);
+                    b.set_buffer(2, tot);
+                    b.set_bytes(3, &(len as u32));
+                    b.dispatch_threadgroups(tgs, crate::gpu::TG);
+                };
+                if n_blocks <= crate::gpu::BLOCK_ITEMS {
+                    scan4(&block_tot, &totals, n_blocks, 1);
                 } else {
                     let nb1 = n_blocks.div_ceil(crate::gpu::BLOCK_ITEMS);
                     assert!(nb1 <= crate::gpu::BLOCK_ITEMS, "arena exceeds 1B nodes");
                     let l1 = ctx.scratch::<[u32; 4]>(b, nb1)?;
-                    b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
-                    b.set_buffer(0, &block_tot);
-                    b.set_buffer(1, &block_tot);
-                    b.set_buffer(2, &l1);
-                    b.set_bytes(3, &(n_blocks as u32));
-                    b.dispatch_threadgroups(nb1, crate::gpu::TG);
-                    b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
-                    b.set_buffer(0, &l1);
-                    b.set_buffer(1, &l1);
-                    b.set_buffer(2, &totals);
-                    b.set_bytes(3, &(nb1 as u32));
-                    b.dispatch_threadgroups(1, crate::gpu::TG);
+                    scan4(&block_tot, &l1, n_blocks, nb1);
+                    scan4(&l1, &totals, nb1, 1);
                     b.bind_pipeline(ctx.pipeline("ty_pack4_add"));
                     b.set_buffer(0, &block_tot);
                     b.set_buffer(1, &l1);

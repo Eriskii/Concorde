@@ -78,71 +78,35 @@ pub fn encode_token_trees(ctx: &MetalContext, batch: &CommandBatch, t: &TokenInp
     }
     let mins = ctx.alloc_buffer::<i32>(total_mins.max(4))?;
 
-    let tg = |b: &CommandBatch, name: &str, threads: usize| {
-        b.bind_pipeline(ctx.pipeline(name));
-        let _ = threads;
-    };
-    // classify
-    tg(batch, "syn_classify", n);
-    batch.set_buffer(0, t.kind);
-    batch.set_buffer(1, t.flags);
-    batch.set_buffer(2, t.aux);
-    batch.set_buffer(3, &class);
-    batch.set_bytes(4, &n32);
+    let nf = t.n_files as u32;
+    use crate::pass::bind;
+    batch.bind_pipeline(ctx.pipeline("syn_classify"));
+    bind!(batch; t.kind, t.flags, t.aux, &class, (bytes &n32));
     batch.dispatch_threads(n, TG);
-    // delta + scan
-    tg(batch, "syn_tree_delta", n);
-    batch.set_buffer(0, &class);
-    batch.set_buffer(1, &dep);
-    batch.set_bytes(2, &n32);
+    batch.bind_pipeline(ctx.pipeline("syn_tree_delta"));
+    bind!(batch; &class, &dep, (bytes &n32));
     batch.dispatch_threads(n + 1, TG);
     scan::encode_scan_u32(ctx, batch, &dep, &dep, n + 1)?;
-    // files
-    let nf = t.n_files as u32;
-    tg(batch, "syn_files_init", n);
-    batch.set_buffer(0, t.lo);
-    batch.set_buffer(1, t.file_start);
-    batch.set_buffer(2, &file_tok);
-    batch.set_buffer(3, &file_err);
-    batch.set_bytes(4, &n32);
-    batch.set_bytes(5, &nf);
+    batch.bind_pipeline(ctx.pipeline("syn_files_init"));
+    bind!(batch; t.lo, t.file_start, &file_tok, &file_err, (bytes &n32), (bytes &nf));
     batch.dispatch_threads(t.n_files + 1, 64);
-    tg(batch, "syn_files_balance", n);
-    batch.set_buffer(0, &dep);
-    batch.set_buffer(1, &file_tok);
-    batch.set_buffer(2, &file_err);
-    batch.set_bytes(3, &nf);
+    batch.bind_pipeline(ctx.pipeline("syn_files_balance"));
+    bind!(batch; &dep, &file_tok, &file_err, (bytes &nf));
     batch.dispatch_threads(t.n_files, 64);
-    // min tree
-    tg(batch, "syn_tree_leaf", n);
-    batch.set_buffer(0, &class);
-    batch.set_buffer(1, &dep);
-    batch.set_buffer(2, &mins);
-    batch.set_buffer(3, &tree_match);
-    batch.set_bytes(4, &n32);
+    batch.bind_pipeline(ctx.pipeline("syn_tree_leaf"));
+    bind!(batch; &class, &dep, &mins, &tree_match, (bytes &n32));
     batch.dispatch_threads(n, TG);
     // `leaf` wrote level 1 at offset 0 of `mins`; deeper levels follow `off`.
     for l in 1..params.levels as usize - 1 {
-        tg(batch, "syn_tree_up", n);
-        batch.set_buffer_offset(0, &mins, params.off[l] as usize * 4);
-        batch.set_buffer_offset(1, &mins, params.off[l + 1] as usize * 4);
-        batch.set_bytes(2, &params.len[l]);
+        batch.bind_pipeline(ctx.pipeline("syn_tree_up"));
+        bind!(batch; (off &mins, params.off[l] as usize * 4), (off &mins, params.off[l + 1] as usize * 4), (bytes &params.len[l]));
         batch.dispatch_threads(params.len[l] as usize, TG);
     }
-    tg(batch, "syn_tree_match", n);
-    batch.set_buffer(0, &dep);
-    batch.set_buffer(1, &mins);
-    batch.set_buffer(2, &class);
-    batch.set_buffer(3, &tree_match);
-    batch.set_bytes(4, &params);
+    batch.bind_pipeline(ctx.pipeline("syn_tree_match"));
+    bind!(batch; &dep, &mins, &class, &tree_match, (bytes &params));
     batch.dispatch_threads(n, TG);
-    tg(batch, "syn_tree_check", n);
-    batch.set_buffer(0, &class);
-    batch.set_buffer(1, &tree_match);
-    batch.set_buffer(2, &file_tok);
-    batch.set_buffer(3, &file_err);
-    batch.set_bytes(4, &n32);
-    batch.set_bytes(5, &nf);
+    batch.bind_pipeline(ctx.pipeline("syn_tree_check"));
+    bind!(batch; &class, &tree_match, &file_tok, &file_err, (bytes &n32), (bytes &nf));
     batch.dispatch_threads(n, TG);
     Ok(TokenTrees { n, n_files: t.n_files, class, tree_match, file_tok, file_err })
 }

@@ -210,46 +210,35 @@ impl Chk<'_> {
             res::DEF => {
                 let d = res::payload(r);
                 match self.w.kind(d) {
-                    dk::STRUCT | dk::ENUM | dk::UNION => {
+                    dk::STRUCT | dk::ENUM | dk::UNION | dk::TY_ALIAS => {
                         let given = match prefix_seg {
                             Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
                             _ => vec![],
                         };
                         let args = self.complete_args(d, &given, true);
-                        self.adt(d, &args)
+                        if self.w.kind(d) != dk::TY_ALIAS {
+                            self.adt(d, &args)
+                        } else {
+                            let at = self.s.tcx.subst(self.w.ty_of[d as usize], &args);
+                            // An alias of a projection normalizes to its target unless rigid/infer.
+                            if self.kind(at) == tk::ALIAS_PROJ {
+                                let e = self.ent(at);
+                                let pargs = self.list(e[2]);
+                                match self.solve_proj(bi, e[1], &pargs) {
+                                    Ok(term) => {
+                                        let r = self.resolve(term);
+                                        if self.is_infer(r) { at } else { term }
+                                    }
+                                    Err(_) => self.norm_aliases(bi, at),
+                                }
+                            } else {
+                                at
+                            }
+                        }
                     }
                     dk::TY_PARAM => {
                         let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
                         self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
-                    }
-                    dk::TY_ALIAS => {
-                        // `HalfRep::<F>::ONE` uses its written args (and trailing defaults when some args are given);
-                        // `spin::Once::new()` with no written args infers omitted params instead of applying defaults
-                        // like `T = ()`, matching `STRUCT | ENUM | UNION` above.
-                        let given = match prefix_seg {
-                            Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
-                            _ => vec![],
-                        };
-                        let args = self.complete_args(d, &given, true);
-                        let at = self.w.ty_of[d as usize];
-                        let at = self.s.tcx.subst(at, &args);
-                        // An alias of a projection (`type ValidRawFd = NotAllOnes<RawFd>`, itself
-                        // `<i32 as NotAllOnesHelper>::Type`) names the type it normalizes to.
-                        if self.kind(at) == tk::ALIAS_PROJ {
-                            let e = self.ent(at);
-                            let pargs = self.list(e[2]);
-                            match self.solve_proj(bi, e[1], &pargs) {
-                                // A projection that does not normalize (`<<F as Float>::Int as DInt>::H`) is the
-                                // rigid type itself.
-                                Ok(term) => {
-                                    let r = self.resolve(term);
-                                    if self.is_infer(r) { at } else { term }
-                                }
-                                Err(_) => self.norm_aliases(bi, at),
-                            }
-                        } else {
-                            at
-                        }
                     }
                     _ => return None,
                 }
@@ -396,24 +385,19 @@ impl Chk<'_> {
     fn trait_item_hits(&mut self, bi: usize, sr: u32, items: &[(u32, u32)]) -> Vec<(bool, u32)> {
         let mut hits = vec![];
         for &(tr, item) in items {
-            let ng = self.w.gen_total[tr as usize] as usize;
-            let mut args_stack = [0u32; 8];
-            let mut args_heap = Vec::new();
-            let args: &[u32] = if ng <= 8 {
-                args_stack[0] = sr;
-                for j in 1..ng {
-                    // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
-                    args_stack[j] = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
-                }
-                &args_stack[..ng.max(1)]
+            let ng = (self.w.gen_total[tr as usize] as usize).max(1);
+            let mut buf = [0u32; 8];
+            let mut heap = Vec::new();
+            let args: &mut [u32] = if ng <= 8 {
+                &mut buf[..ng]
             } else {
-                args_heap.push(sr);
-                for j in 1..ng {
-                    let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
-                    args_heap.push(a);
-                }
-                &args_heap
+                heap.resize(ng, 0);
+                &mut heap
             };
+            args[0] = sr;
+            for (j, slot) in args.iter_mut().enumerate().skip(1) {
+                *slot = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
+            }
             self.use_eval = true;
             let st = self.solve_trait(bi, tr, args, false);
             self.use_eval = false;

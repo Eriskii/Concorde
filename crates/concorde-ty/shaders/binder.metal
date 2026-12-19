@@ -114,14 +114,16 @@ __attribute__((noinline)) BxPkF bx_named_ool(thread const Bx& x, uint n, TyFuel 
     if ((f & (PF_REST_MASK | PF_UNRESOLVED | PF_QSELF)) != 0u || res_class(rv) != RC_DEF) return r;
     uint4 d = x.d0[res_payload(rv)];
     uint item = d.x, dk = d.y & 0xFFu;
-    if (dk == DK_STRUCT || dk == DK_ENUM || dk == DK_UNION) { r.pk.kind = PK_ADT; r.pk.lts = bx_lifetimes(x, item, &r.tf); }
-    else if (dk == DK_TY_ALIAS) { r.pk.kind = PK_ALIAS; r.pk.lts = bx_lifetimes(x, item, &r.tf); }
+    if (dk == DK_STRUCT || dk == DK_ENUM || dk == DK_UNION) r.pk.kind = PK_ADT;
+    else if (dk == DK_TY_ALIAS) r.pk.kind = PK_ALIAS;
     else if (dk == DK_TRAIT) {
         r.pk.kind = PK_TRAIT;
-        r.pk.lts = bx_lifetimes(x, item, &r.tf);
         r.pk.nargs = x.ginfo[item].x > 0u ? x.ginfo[item].x - 1u : 0u;
         r.pk.au = (flags_of(x.head[item]) & A_F_AUTO) != 0u;
+    } else {
+        return r;
     }
+    r.pk.lts = bx_lifetimes(x, item, &r.tf);
     return r;
 }
 
@@ -184,21 +186,12 @@ TY_INLINE uint bx_index_of(thread const Bx& x, uint p, uint c, bool types_only, 
     return NONE;
 }
 
-TY_INLINE uint bx_last_type_child(thread const Bx& x, uint p, thread TyFuel* fu) {
+TY_INLINE uint bx_last_child(thread const Bx& x, uint p, uint kind, thread TyFuel* fu) {
     uint y = p + 1u, end = p + x.size[p], last = NONE, f = 0u;
     while (y < end) {
         FUEL_STEP(fu, f, BND_KIDS);
-        if (bx_is_ty(bx_kind(x, y))) last = y;
-        y += x.size[y];
-    }
-    return last;
-}
-
-TY_INLINE uint bx_last_child_of(thread const Bx& x, uint p, uint kind, thread TyFuel* fu) {
-    uint y = p + 1u, end = p + x.size[p], last = NONE, f = 0u;
-    while (y < end) {
-        FUEL_STEP(fu, f, BND_KIDS);
-        if (bx_kind(x, y) == kind) last = y;
+        uint k = bx_kind(x, y);
+        if (kind == NONE ? bx_is_ty(k) : k == kind) last = y;
         y += x.size[y];
     }
     return last;
@@ -312,10 +305,21 @@ TY_INLINE void bx_add(BxKey id, thread BxKey& d0, thread uint& nd) {
     else if (!bx_key_eq(id, d0)) nd = 2u;
 }
 
+TY_INLINE void bx_elide_seg_lts(
+    thread const Bx& x, uint m, uint holder, uint lts, thread BxKey& d0, thread uint& nd, thread TyFuel* fu
+) {
+    uint n = min(lts, BND_SLOT_CAP);
+    if (n == 0u) return;
+    uint seg = bx_last_child(x, holder, K_PATH_SEG, fu);
+    for (uint i = 0u; i < n; i++) {  // fuel: bounded (n <= 64)
+        bx_add(bx_ident(x, m, i, bx_nth_lifetime(x, seg, i, fu), fu), d0, nd);
+    }
+}
+
 // `Walk::elision`.
 __attribute__((noinline)) BxKeyF bx_elision_ool(thread const Bx& x, uint scope, TyFuel tf) {
     BxKeyF res = {bx_key(KEY_NONE, 0u, 0u), tf};
-    uint ret = (bx_flags(x, scope) & A_F_HAS_RET) != 0u ? bx_last_type_child(x, scope, &res.tf) : NONE;
+    uint ret = (bx_flags(x, scope) & A_F_HAS_RET) != 0u ? bx_last_child(x, scope, NONE, &res.tf) : NONE;
     BxKey found = bx_key(KEY_NONE, 0u, 0u);
     uint nparams = 0u;
     uint c = scope + 1u, end = scope + x.size[scope], fc = 0u;
@@ -333,22 +337,12 @@ __attribute__((noinline)) BxKeyF bx_elision_ool(thread const Bx& x, uint scope, 
                     bx_add(bx_ident(x, m, 0u, bx_ref_lifetime(x, m), &res.tf), d0, nd);
                 } else if (km == K_TY_PATH) {
                     Pk pk = bx_path(x, m, &res.tf);
-                    uint lts = pk.kind == PK_OTHER ? 0u : min(pk.lts, BND_SLOT_CAP);
-                    uint seg = lts > 0u ? bx_last_child_of(x, m, K_PATH_SEG, &res.tf) : NONE;
-                    for (uint i = 0u; i < lts; i++) {  // fuel: bounded (lts <= 64)
-                        bx_add(bx_ident(x, m, i, bx_nth_lifetime(x, seg, i, &res.tf), &res.tf), d0, nd);
-                    }
+                    if (pk.kind != PK_OTHER) bx_elide_seg_lts(x, m, m, pk.lts, d0, nd, &res.tf);
                 } else if (km == K_TY_DYN) {
                     Pk pk;
                     uint tb = bx_principal(x, m, pk, &res.tf);
-                    if (pk.kind == PK_TRAIT) {
-                        uint seg = bx_last_child_of(x, tb, K_PATH_SEG, &res.tf);
-                        uint lts = min(pk.lts, BND_SLOT_CAP);
-                        for (uint i = 0u; i < lts; i++) {  // fuel: bounded (lts <= 64)
-                            bx_add(bx_ident(x, m, i, bx_nth_lifetime(x, seg, i, &res.tf), &res.tf), d0, nd);
-                        }
-                    }
-                    uint lb = bx_last_child_of(x, m, K_LIFETIME_BOUND, &res.tf);
+                    if (pk.kind == PK_TRAIT) bx_elide_seg_lts(x, m, tb, pk.lts, d0, nd, &res.tf);
+                    uint lb = bx_last_child(x, m, K_LIFETIME_BOUND, &res.tf);
                     if (lb != NONE) bx_add(bx_ident(x, m, 0xFFFFu, lb, &res.tf), d0, nd);
                 }
                 m += 1u;
@@ -381,7 +375,7 @@ TY_INLINE BxKey bx_elided_key(thread const Bx& x, uint n, uint slot, thread TyFu
         cur = p;
     }
     if (scope == NONE || !bx_scope_is_root(x, scope)) return bx_key(KEY_NONE, 0u, 0u);
-    bool out = (bx_flags(x, scope) & A_F_HAS_RET) != 0u && cur == bx_last_type_child(x, scope, fu);
+    bool out = (bx_flags(x, scope) & A_F_HAS_RET) != 0u && cur == bx_last_child(x, scope, NONE, fu);
     if (!out) return bx_fresh(n, slot);
     BxKey e = bx_elision(x, scope, fu);
     return e.kind == KEY_FRESH ? e : bx_root_named(x, e);
@@ -463,17 +457,17 @@ TY_INLINE bool bx_path_of(thread const Bx& x, uint n, thread uint* path, thread 
             s0 = bx_index_of(x, p, cur, true, fu);
             if (s0 == NONE) return false;
         } else if (kp == K_TY_PATH) {
-            if (bx_kind(x, cur) != K_PATH_SEG || cur != bx_last_child_of(x, p, K_PATH_SEG, fu)) return false;
+            if (bx_kind(x, cur) != K_PATH_SEG || cur != bx_last_child(x, p, K_PATH_SEG, fu)) return false;
             Pk pk = bx_path(x, p, fu);
             if (pk.kind != PK_ADT && pk.kind != PK_TRAIT) return false;
         } else if (kp == K_PATH_SEG) {
             uint q = x.parent[p];
-            if (p != bx_last_child_of(x, q, K_PATH_SEG, fu)) return false;
+            if (p != bx_last_child(x, q, K_PATH_SEG, fu)) return false;
             if ((bx_flags(x, p) & A_F_PAREN_ARGS) != 0u) {
                 uint na;
                 uint obj = bx_object_of(x, q, na, fu);
                 if (obj == NONE) return false;
-                if ((bx_flags(x, p) & A_F_HAS_RET) != 0u && cur == bx_last_type_child(x, p, fu)) {
+                if ((bx_flags(x, p) & A_F_HAS_RET) != 0u && cur == bx_last_child(x, p, NONE, fu)) {
                     s0 = 1u + bx_rank(x, obj, cur, fu);
                 } else {
                     s0 = bx_index_of(x, p, cur, true, fu);
@@ -542,6 +536,13 @@ TY_INLINE bool bx_less(thread const BxEnts& e, uint a, uint b) {
     return na < nb;
 }
 
+TY_INLINE void bx_pos_seg_lts(thread const Bx& x, thread BxEnts& e, uint n, uint holder, uint lts, thread TyFuel* fu) {
+    uint m = min(lts, BND_SLOT_CAP);
+    if (m == 0u) return;
+    uint seg = bx_last_child(x, holder, K_PATH_SEG, fu);
+    for (uint i = 0u; i < m; i++) bx_pos(x, e, n, i, bx_nth_lifetime(x, seg, i, fu), fu);  // fuel: bounded (m <= 64)
+}
+
 // The holder's entries (`signature`): the scan of its subtree.
 TY_INLINE void bx_collect(thread const Bx& x, thread BxEnts& e, thread TyFuel* fu) {
     e.count = 0u;
@@ -555,59 +556,46 @@ TY_INLINE void bx_collect(thread const Bx& x, thread BxEnts& e, thread TyFuel* f
         } else if (k == K_TY_PATH) {
             Pk pk = bx_path(x, n, fu);
             if (pk.kind == PK_ADT || pk.kind == PK_TRAIT) {
-                uint lts = min(pk.lts, BND_SLOT_CAP);
-                uint seg = (lts > 0u || pk.kind == PK_TRAIT) ? bx_last_child_of(x, n, K_PATH_SEG, fu) : NONE;
-                for (uint i = 0u; i < lts; i++) bx_pos(x, e, n, i, bx_nth_lifetime(x, seg, i, fu), fu);  // fuel: bounded (lts <= 64)
+                bx_pos_seg_lts(x, e, n, n, pk.lts, fu);
                 if (pk.kind == PK_TRAIT) bx_pos(x, e, n, 0xFFFFu, BND_DEFAULT, fu);
             }
         } else if (k == K_TY_DYN) {
             Pk pk;
             uint tb = bx_principal(x, n, pk, fu);
-            if (pk.kind == PK_TRAIT) {
-                uint seg = bx_last_child_of(x, tb, K_PATH_SEG, fu);
-                uint lts = min(pk.lts, BND_SLOT_CAP);
-                for (uint i = 0u; i < lts; i++) bx_pos(x, e, n, i, bx_nth_lifetime(x, seg, i, fu), fu);  // fuel: bounded (lts <= 64)
-            }
-            uint lb = bx_last_child_of(x, n, K_LIFETIME_BOUND, fu);
+            if (pk.kind == PK_TRAIT) bx_pos_seg_lts(x, e, n, tb, pk.lts, fu);
+            uint lb = bx_last_child(x, n, K_LIFETIME_BOUND, fu);
             bx_pos(x, e, n, 0xFFFFu, lb == NONE ? BND_DEFAULT : lb, fu);
         }
         n += 1u;
     }
 }
 
-// The list's words into `out` (at most `BND_MAX_E * (1 + BND_MAX_S)`), or the count only (`out` null): entries sorted
-// by their steps, variables numbered by first occurrence (`encode`).
-TY_INLINE uint bx_encode(thread BxEnts& e, device uint* out) {
-    if (e.over) {
-        if (out) out[0] = BND_OVERFLOW;
-        return 1u;
-    }
+TY_INLINE uint bx_words(thread const BxEnts& e) {
+    if (e.over) return 1u;
+    uint q = 0u;
+    for (uint i = 0u; i < e.count; i++) q += 1u + e.n[i];  // fuel: bounded (BND_MAX_E)
+    return q;
+}
+
+// Writes the list's words into `out` (sorted by steps, variables numbered by first occurrence).
+TY_INLINE void bx_encode(thread const BxEnts& e, device uint* out) {
+    if (e.over) { out[0] = BND_OVERFLOW; return; }
     uint ord[BND_MAX_E];
     for (uint i = 0u; i < e.count; i++) ord[i] = i;  // fuel: bounded (BND_MAX_E)
     for (uint i = 1u; i < e.count; i++) {  // fuel: bounded (BND_MAX_E)
         uint v = ord[i], j = i;
-        while (j > 0u && bx_less(e, v, ord[j - 1u])) {  // fuel: bounded (j <= BND_MAX_E)
-            ord[j] = ord[j - 1u];
-            j--;
-        }
+        while (j > 0u && bx_less(e, v, ord[j - 1u])) { ord[j] = ord[j - 1u]; j--; }  // fuel: bounded (j <= BND_MAX_E)
         ord[j] = v;
     }
     BxKey keys[BND_MAX_E];
     uint nk = 0u, q = 0u;
     for (uint t = 0u; t < e.count; t++) {  // fuel: bounded (BND_MAX_E)
         uint i = ord[t], var = nk;
-        for (uint j = 0u; j < nk; j++) {  // fuel: bounded (BND_MAX_E)
-            if (bx_key_eq(keys[j], e.key[i])) { var = j; break; }
-        }
+        for (uint j = 0u; j < nk; j++) { if (bx_key_eq(keys[j], e.key[i])) { var = j; break; } }  // fuel: bounded (BND_MAX_E)
         if (var == nk) keys[nk++] = e.key[i];
-        if (out) out[q] = (e.n[i] << 8) | var;
-        q++;
-        for (uint j = 0u; j < e.n[i]; j++) {  // fuel: bounded (BND_MAX_S)
-            if (out) out[q] = e.steps[i][j];
-            q++;
-        }
+        out[q++] = (e.n[i] << 8) | var;
+        for (uint j = 0u; j < e.n[i]; j++) out[q++] = e.steps[i][j];  // fuel: bounded (BND_MAX_S)
     }
-    return q;
 }
 
 TY_INLINE bool bx_holder(uint4 r, uint4 info) {
@@ -656,17 +644,11 @@ kernel void ty_binder(
             bp.sym_static, bp.sym_anon, r.x};
     BxEnts e;
     bx_collect(x, e, fu);
-    if (bp.mode == 0u) {
-        boff[w] = (e.count == 0u && !e.over) ? 0u : bx_encode(e, (device uint*)0);
-        return;
-    }
-    if (e.count == 0u && !e.over) return;
+    uint n = bx_words(e);
+    if (bp.mode == 0u) { boff[w] = n; return; }
+    if (n == 0u) return;
     uint off = boff[w];
-    uint n = bx_encode(e, (device uint*)0);
-    if (off + n > bp.cap) {
-        atomic_fetch_or_explicit(&status[0], 1024u, memory_order_relaxed);
-        return;
-    }
+    if (off + n > bp.cap) { atomic_fetch_or_explicit(&status[0], 1024u, memory_order_relaxed); return; }
     bx_encode(e, bsc + off);
     lreq[w] = uint2(off, n);
 }

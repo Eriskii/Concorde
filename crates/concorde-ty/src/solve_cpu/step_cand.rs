@@ -6,7 +6,7 @@
 use super::fold::{Fold, Folder};
 use super::goal::*;
 use super::solver::{Solver, Step, Work};
-use super::tcx::{FxMap, Tcx};
+use super::tcx::Tcx;
 use super::unify::{UState, unify_tgt};
 use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, pk, tf, tk};
 
@@ -69,26 +69,12 @@ impl Solver<'_> {
 
     pub(crate) fn max_var(&self, elems: &[u32]) -> u32 {
         let mut m = 0;
-        let mut stack = elems.to_vec();
-        let mut kids = Vec::new();
-        let mut seen: FxMap<u32, ()> = FxMap::default();
-        while let Some(x) = stack.pop() {
-            if x == UNSET
-                || x == 0
-                || x & CONST_TAG != 0
-                || self.tcx.flags(x) & tf::HAS_INFER == 0
-                || seen.insert(x, ()).is_some()
-            {
-                continue;
-            }
-            if let Some((v, _)) = self.tcx.as_infer(x) {
+        self.tcx.visit_nodes(elems, tf::HAS_INFER, |tcx, x| {
+            if let Some((v, _)) = tcx.as_infer(x) {
                 m = m.max(v + 1);
-                continue;
             }
-            kids.clear();
-            self.tcx.kids(x, &mut kids);
-            stack.extend_from_slice(&kids);
-        }
+            false
+        });
         m
     }
 
@@ -111,34 +97,18 @@ impl Solver<'_> {
     /// Class (`0`/`1`/`2`) of each existential response var `ng..` mentioned in `ts` (empty when none are present).
     pub(crate) fn existential_classes(&self, ts: &[u32], ng: u32) -> Vec<u32> {
         let mut classes = Vec::new();
-        let mut stack = Vec::new();
-        let mut kids = Vec::new();
-        for &t in ts {
-            if t != UNSET && self.tcx.arg_flags(t) & tf::HAS_INFER != 0 {
-                stack.push(t);
-            }
-        }
-        while let Some(x) = stack.pop() {
-            if x & CONST_TAG != 0 {
-                continue;
-            }
-            if let Some((v, c)) = self.tcx.as_infer(x) {
-                if v >= ng {
-                    let idx = (v - ng) as usize;
-                    if classes.len() <= idx {
-                        classes.resize(idx + 1, 0);
-                    }
-                    classes[idx] = c;
+        self.tcx.visit_nodes(ts, tf::HAS_INFER, |tcx, x| {
+            if let Some((v, c)) = tcx.as_infer(x)
+                && v >= ng
+            {
+                let idx = (v - ng) as usize;
+                if classes.len() <= idx {
+                    classes.resize(idx + 1, 0);
                 }
-                continue;
+                classes[idx] = c;
             }
-            if self.tcx.flags(x) & tf::HAS_INFER == 0 {
-                continue;
-            }
-            kids.clear();
-            self.tcx.kids(x, &mut kids);
-            stack.extend_from_slice(&kids);
-        }
+            false
+        });
         classes
     }
 
@@ -324,9 +294,7 @@ impl Solver<'_> {
             let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, &vt) };
             args.push(if r == UNSET || self.has_local_var(r, w.ng) { UNSET } else { r });
         }
-        // Impl parameters left open (a projection of the goal's variables, `<?I as Stream>::Token`, normalized to a
-        // variable of the candidate): with variables in the goal that is ambiguous, as in rustc, which decides them
-        // once the goal's variables are known (rule 700); without, T1 lowered something short (step_trait).
+        // Open impl params: ambiguous if goal has vars (docs/TYPES.md rule 700), else `Why::Unbound`.
         let status = if status == Status::Ok && args.contains(&UNSET) && w.ng > 0 { Status::Ambig } else { status };
         if status == Status::Ok && args.contains(&UNSET) {
             return Answer::err(Why::Unbound);
@@ -547,11 +515,7 @@ impl Solver<'_> {
                 if !unify_tgt(&self.tcx, a, b, &mut w.st) {
                     return OblRes::Fail(Answer::of(Status::No));
                 }
-                // The unification leaves alias pairs to the caller. A projection the normalization above kept (rooted
-                // at a type parameter, no inference variable in it) is a rigid type, as in rustc: against a type of
-                // another head it is a mismatch. `VecDeque<T>: SpecFromIter<?U, <I as IntoIterator>::IntoIter>` matched
-                // the specializing `impl SpecFromIter<T, vec::IntoIter<T>>` and `..<T, vec_deque::IntoIter<T>>` through
-                // that pair, and the two left the generic impl ambiguous.
+                // A rigid param-rooted projection vs a concrete head is a mismatch (not an unnormalized match).
                 for k in before..w.st.deferred.len() {
                     let (x, y, _) = w.st.deferred[k];
                     let (x, y) = (self.resolved(w, x), self.resolved(w, y));
@@ -609,8 +573,7 @@ impl Solver<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::Solver;
-    use super::super::test_util::{def, imp, tcx};
-    use super::super::world::{Pred, World};
+    use super::super::test_util::{WorldB, imp, tcx};
     use super::*;
     use crate::consts::{NONE, ck, ty};
     use concorde_resolve::consts::dk;
@@ -629,33 +592,21 @@ mod tests {
             tcx.intern_list(&[arr_u_3, arr_t_3]),
             tcx.intern_list(&[u_param, t_param]),
         );
-        let impls = vec![
-            imp(&tcx, 2, 1, u8_ty, tref_f32, 0),
-            imp(&tcx, 3, 1, u8_ty, tref_f64, 0),
-            imp(&tcx, 4, 1, arr_u_3, tref_arr, 0),
-        ];
-        let mut tent: Vec<_> = impls.iter().enumerate().map(|(i, im)| [im.trait_def, im.simp, i as u32]).collect();
-        tent.sort_unstable();
-        let w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::TRAIT, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::IMPL, 0, 0),
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
             ],
-            gen_total: vec![0, 2, 0, 0, 2],
-            gen_own: vec![0, 2, 0, 0, 2],
-            pred_first: vec![0, 0, 0, 0, 0],
-            pred_count: vec![0, 0, 0, 0, 1],
-            preds: vec![Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_u_norm_t, b: 1 }],
-            impls,
-            impl_trait: vec![NONE, NONE, 1, 1, 1],
-            tent,
-            tseg: vec![[NONE; 3], [0, NONE, 3], [NONE; 3], [NONE; 3], [NONE; 3]],
-            spec_parent: vec![NONE; 3],
-            ..Default::default()
-        };
+            &[0, 2, 0, 0, 2],
+        );
+        wb.pred(4, pk::TRAIT, pk::TAG_PRED, pred_u_norm_t, 1);
+        wb.imp(imp(&tcx, 2, 1, u8_ty, tref_f32, 0));
+        wb.imp(imp(&tcx, 3, 1, u8_ty, tref_f64, 0));
+        wb.imp(imp(&tcx, 4, 1, arr_u_3, tref_arr, 0));
+        let w = wb.build();
 
         let mut s = Solver::new(&w, tcx);
         let goal_v = s.tcx.infer(42, 0);
@@ -690,49 +641,37 @@ mod tests {
             tcx.intern_list(&[other_alloc]),
             tcx.intern_list(&[p1]),
         );
-        let impls = vec![
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::IMPL, 0, 0),
+            ],
+            &[0, 1, 1, 1, 2, 3, 2, 2, 2, 0, 0, 0, 0],
+        );
+        for (owner, tr) in [(6, 2), (7, 1), (8, 2)] {
+            wb.pred(owner, pk::TRAIT, pk::TAG_PRED, pred_p1, tr);
+        }
+        for im in [
             imp(&tcx, 6, 1, ii_p0_p1, tref_iter_ii, 0),
             imp(&tcx, 7, 5, vec_p0, tref_se_gen, 0),
             imp(&tcx, 8, 5, vec_p0, tref_se_spec, 0),
             imp(&tcx, 10, 2, global_adt, tref_alloc_g, 0),
             imp(&tcx, 12, 2, other_alloc, tref_alloc_o, 0),
-        ];
-        let mut tent: Vec<_> = impls.iter().enumerate().map(|(i, im)| [im.trait_def, im.simp, i as u32]).collect();
-        tent.sort_unstable();
-        let mut tseg = vec![[NONE; 3]; 13];
-        (tseg[1], tseg[2], tseg[5]) = ([0, NONE, 1], [1, NONE, 3], [3, NONE, 5]);
-        let w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::TRAIT, 0, 0),
-                def(dk::TRAIT, 0, 0),
-                def(dk::STRUCT, 0, 0),
-                def(dk::STRUCT, 0, 0),
-                def(dk::TRAIT, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::STRUCT, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::STRUCT, 0, 0),
-                def(dk::IMPL, 0, 0),
-            ],
-            gen_total: vec![0, 1, 1, 1, 2, 3, 2, 2, 2, 0, 0, 0, 0],
-            gen_own: vec![0, 1, 1, 1, 2, 3, 2, 2, 2, 0, 0, 0, 0],
-            pred_first: vec![0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3],
-            pred_count: vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1, b: 2 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p1, b: 2 },
-            ],
-            impls,
-            impl_trait: vec![NONE, NONE, NONE, NONE, NONE, NONE, 1, 5, 5, NONE, 2, NONE, 2],
-            tent,
-            tseg,
-            spec_parent: vec![NONE; 5],
-            ..Default::default()
-        };
+        ] {
+            wb.imp(im);
+        }
+        let w = wb.build();
 
         let mut s = Solver::new(&w, tcx);
         let open_i = s.tcx.infer(7, 0);

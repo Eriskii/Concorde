@@ -161,37 +161,26 @@ impl Tables {
         for i in 0..plen {
             let w = segs[i];
             if roots {
-                if i == 0 && w == seg::ROOT {
-                    if is2015 {
-                        cur = self.croot[cr as usize]
-                    } else {
-                        ext_only = true
+                match (i, w) {
+                    (0, seg::ROOT) => {
+                        if is2015 { cur = self.croot[cr as usize]; } else { ext_only = true; }
+                        roots = false;
+                        continue;
                     }
-                    roots = false;
-                    continue;
-                }
-                if i == 0 && w == seg::CRATE {
-                    cur = self.croot[cr as usize];
-                    roots = false;
-                    continue;
-                }
-                if i == 0 && w & 0xFF00_0000 == seg::DOLLAR {
-                    cur = self.croot[(w & 0xFF_FFFF) as usize];
-                    roots = false;
-                    continue;
-                }
-                if i == 0 && w == seg::SELF_MOD {
-                    cur = m;
-                    continue;
-                }
-                if w == seg::SUPER && (i == 0 || cur != NONE) {
-                    let base = if cur == NONE { m } else { cur };
-                    let p = self.cont_module[base as usize];
-                    if p == NONE {
-                        return Err(false);
+                    (0, seg::CRATE) => { cur = self.croot[cr as usize]; roots = false; continue; }
+                    (0, _) if w & 0xFF00_0000 == seg::DOLLAR => {
+                        cur = self.croot[(w & 0xFF_FFFF) as usize];
+                        roots = false;
+                        continue;
                     }
-                    cur = p;
-                    continue;
+                    (0, seg::SELF_MOD) => { cur = m; continue; }
+                    (_, seg::SUPER) if i == 0 || cur != NONE => {
+                        let p = self.cont_module[if cur == NONE { m } else { cur } as usize];
+                        if p == NONE { return Err(false); }
+                        cur = p;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             roots = false;

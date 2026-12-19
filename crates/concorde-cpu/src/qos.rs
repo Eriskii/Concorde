@@ -53,14 +53,6 @@ impl Qos {
         let rc = unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut priority) };
         if rc != 0 { None } else { Self::from_raw(class as u32) }
     }
-
-    /// Sets the class of a thread that is about to be created (`pthread_attr_t` from `pthread_attr_init`).
-    ///
-    /// # Safety
-    /// `attr` must point to an initialized attribute object.
-    pub unsafe fn apply_to_attr(self, attr: *mut libc::pthread_attr_t) {
-        unsafe { libc::pthread_attr_set_qos_class_np(attr, self.to_raw(), 0) };
-    }
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -72,10 +64,6 @@ impl Qos {
     pub fn current() -> Option<Qos> {
         None
     }
-
-    /// # Safety
-    /// `attr` must point to an initialized attribute object.
-    pub unsafe fn apply_to_attr(self, _attr: *mut libc::pthread_attr_t) {}
 }
 
 /// Same as `Qos::Utility.set_current()`: the class to run boot-window workers in, and the one callers should put

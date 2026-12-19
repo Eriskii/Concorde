@@ -495,49 +495,45 @@ impl Tcx {
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).
     pub fn any_node(&self, t: u32, mask: u32, pred: &dyn Fn(&Tcx, u32) -> bool) -> bool {
+        self.visit_nodes(&[t], mask, |tcx, x| pred(tcx, x))
+    }
+
+    /// Visits every distinct type node reachable from `roots` whose flags intersect `mask` (skipping consts/0/`UNSET`),
+    /// stopping early and returning `true` if `f` returns `true`. Reuses a thread-local stack and visited set.
+    pub(crate) fn visit_nodes(&self, roots: &[u32], mask: u32, mut f: impl FnMut(&Tcx, u32) -> bool) -> bool {
         thread_local! {
-            /// The walk's stack and visited set (reused: the checker asks this for most obligations it fires).
             static WALK: std::cell::RefCell<(Vec<u32>, FxMap<u32, ()>)> = std::cell::RefCell::default();
         }
+        let mut run = |stack: &mut Vec<u32>, seen: &mut FxMap<u32, ()>| {
+            stack.extend_from_slice(roots);
+            while let Some(x) = stack.pop() {
+                if x == UNSET
+                    || x == 0
+                    || x & CONST_TAG != 0
+                    || self.ent(x)[3] & mask == 0
+                    || seen.insert(x, ()).is_some()
+                {
+                    continue;
+                }
+                if f(self, x) {
+                    return true;
+                }
+                self.kids(x, stack);
+            }
+            false
+        };
         WALK.with(|w| match w.try_borrow_mut() {
             Ok(mut w) => {
                 let (stack, seen) = &mut *w;
                 stack.clear();
-                // A large set is not kept (clearing costs its capacity).
                 if seen.capacity() > 4096 {
                     *seen = FxMap::default();
                 }
                 seen.clear();
-                self.any_node_with(t, mask, pred, stack, seen)
+                run(stack, seen)
             }
-            Err(_) => self.any_node_with(t, mask, pred, &mut Vec::new(), &mut FxMap::default()),
+            Err(_) => run(&mut Vec::new(), &mut FxMap::default()),
         })
-    }
-
-    fn any_node_with(
-        &self,
-        t: u32,
-        mask: u32,
-        pred: &dyn Fn(&Tcx, u32) -> bool,
-        stack: &mut Vec<u32>,
-        seen: &mut FxMap<u32, ()>,
-    ) -> bool {
-        stack.push(t);
-        while let Some(x) = stack.pop() {
-            if x == UNSET
-                || x == 0
-                || x & CONST_TAG != 0
-                || self.ent(x)[3] & mask == 0
-                || seen.insert(x, ()).is_some()
-            {
-                continue;
-            }
-            if pred(self, x) {
-                return true;
-            }
-            self.kids(x, stack);
-        }
-        false
     }
 }
 

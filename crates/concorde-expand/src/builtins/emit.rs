@@ -312,6 +312,28 @@ pub fn copy_plain(plan: &mut BuiltinPlan, lo: usize, hi: usize) {
     }
 }
 
+/// Concise token-stream emitter over `&mut Emit` (`@crate`, `@str(s)`, `@id(s)`, `@copy(a, b)`, `@{ code }`).
+macro_rules! emit {
+    ($e:expr; $($toks:tt)*) => {{ $crate::builtins::emit!(@go $e; $($toks)*); }};
+    (@go $e:expr;) => {};
+    (@go $e:expr; @{ $($code:tt)* } $($rest:tt)*) => {{ $($code)* } $crate::builtins::emit!(@go $e; $($rest)*);};
+    (@go $e:expr; @crate $($rest:tt)*) => { $e.dollar_crate(); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; @str($s:expr) $($rest:tt)*) => { $e.str_lit($s); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; @id($s:expr) $($rest:tt)*) => { $e.ident($s); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; @copy($a:expr, $b:expr) $($rest:tt)*) => { $e.copy($a, $b); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; ( $($inner:tt)* ) $($rest:tt)*) => { $e.open('('); $crate::builtins::emit!(@go $e; $($inner)*); $e.close(')'); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; [ $($inner:tt)* ] $($rest:tt)*) => { $e.open('['); $crate::builtins::emit!(@go $e; $($inner)*); $e.close(']'); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; { $($inner:tt)* } $($rest:tt)*) => { $e.open('{'); $crate::builtins::emit!(@go $e; $($inner)*); $e.close('}'); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; :: $($rest:tt)*) => { $e.colons(); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; => $($rest:tt)*) => { $e.punct('=', true); $e.punct('>', false); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; += $($rest:tt)*) => { $e.punct('+', true); $e.punct('=', false); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; _ $($rest:tt)*) => { $e.ident("_"); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; $id:ident $($rest:tt)*) => { $e.ident(stringify!($id)); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; $lit:literal $($rest:tt)*) => { $e.lit($crate::tok::kind::LIT_INT, stringify!($lit).as_bytes()); $crate::builtins::emit!(@go $e; $($rest)*); };
+    (@go $e:expr; $p:tt $($rest:tt)*) => { $e.punct(stringify!($p).as_bytes()[0] as char, false); $crate::builtins::emit!(@go $e; $($rest)*); };
+}
+pub(crate) use emit;
+
 /// Splits `lo..hi` at depth-0 commas.
 pub fn split_commas(t: &Toks, lo: usize, hi: usize) -> Vec<(usize, usize)> {
     let mut v = vec![];

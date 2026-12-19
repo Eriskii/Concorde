@@ -461,190 +461,50 @@ pub mod bst {
 
 /// `#define`s of everything above and of the AST kinds, flags and token classes the shaders test.
 pub fn msl_header() -> String {
+    use std::fmt::Write;
     let mut s = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
-    let mut def = |name: &str, v: u64| s.push_str(&format!("#define {name} {v}u\n"));
-    def("NONE", NONE as u64);
-    def("PUBLIC", PUBLIC as u64);
-    def("NS_TYPE", 0);
-    def("NS_VALUE", 1);
-    def("NS_MACRO", 2);
-    def("ABSENT", ABSENT as u64);
-    def("RES_SHIFT", res::SHIFT as u64);
-    def("RES_MASK", res::MASK as u64);
-    for (n, v) in [
-        ("DEF", res::DEF),
-        ("PRIM", res::PRIM),
-        ("SELF_TY_PARAM", res::SELF_TY_PARAM),
-        ("SELF_TY_ALIAS", res::SELF_TY_ALIAS),
-        ("LOCAL", res::LOCAL),
-        ("ERR", res::ERR),
-        ("SELF_CTOR", res::SELF_CTOR),
-    ] {
-        def(&format!("RC_{n}"), v as u64);
+    macro_rules! defs {
+        ($pfx:literal, $m:path : $($name:ident),+ $(,)?) => {
+            $(let _ = writeln!(s, "#define {}{} {}u", $pfx, stringify!($name), { use $m as _m; _m::$name as u64 });)+
+        };
+        ($($name:ident = $val:expr),+ $(,)?) => {
+            $(let _ = writeln!(s, "#define {} {}u", stringify!($name), $val as u64);)+
+        };
     }
+    defs!(NONE = NONE, PUBLIC = PUBLIC, NS_TYPE = 0, NS_VALUE = 1, NS_MACRO = 2, ABSENT = ABSENT, RES_SHIFT = res::SHIFT, RES_MASK = res::MASK);
+    defs!("RC_", res: DEF, PRIM, SELF_TY_PARAM, SELF_TY_ALIAS, LOCAL, ERR, SELF_CTOR);
     for (i, n) in dk::NAMES.iter().enumerate().skip(1) {
-        def(&format!("DK_{}", n.to_uppercase()), i as u64);
+        let _ = writeln!(s, "#define DK_{} {}u", n.to_uppercase(), i);
     }
-    for (n, v) in [
-        ("MACRO_EXPORT", da::MACRO_EXPORT),
-        ("MACRO_USE", da::MACRO_USE),
-        ("PRELUDE_IMPORT", da::PRELUDE_IMPORT),
-        ("NON_EXHAUSTIVE", da::NON_EXHAUSTIVE),
-        ("NO_IMPLICIT_PRELUDE", da::NO_IMPLICIT_PRELUDE),
-        ("BUILTIN_MACRO", da::BUILTIN_MACRO),
-        ("HAS_CTOR", da::HAS_CTOR),
-        ("IN_TABLE", da::IN_TABLE),
-    ] {
-        def(&format!("DA_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("SPECIAL", seg::SPECIAL),
-        ("ROOT", seg::ROOT),
-        ("CRATE", seg::CRATE),
-        ("SELF_MOD", seg::SELF_MOD),
-        ("SUPER", seg::SUPER),
-        ("SELF_TY", seg::SELF_TY),
-        ("DOLLAR", seg::DOLLAR),
-    ] {
-        def(&format!("SEG_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("REST_MASK", pf::REST_MASK),
-        ("UNRESOLVED", pf::UNRESOLVED),
-        ("PRIVATE", pf::PRIVATE),
-        ("AMBIGUOUS", pf::AMBIGUOUS),
-        ("QSELF", pf::QSELF),
-        ("IN_BODY", pf::IN_BODY),
-    ] {
-        def(&format!("PF_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("GLOB", imp::GLOB),
-        ("SELF_IMPORT", imp::SELF_IMPORT),
-        ("PRELUDE", imp::PRELUDE),
-        ("UNDERSCORE", imp::UNDERSCORE),
-        ("EDITION_2015", imp::EDITION_2015),
-        ("INACTIVE", imp::INACTIVE),
-    ] {
-        def(&format!("IMP_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("MACRO_EXPORT", wk::MACRO_EXPORT),
-        ("MACRO_USE", wk::MACRO_USE),
-        ("PRELUDE_IMPORT", wk::PRELUDE_IMPORT),
-        ("NON_EXHAUSTIVE", wk::NON_EXHAUSTIVE),
-        ("NO_IMPLICIT_PRELUDE", wk::NO_IMPLICIT_PRELUDE),
-        ("BUILTIN_MACRO", wk::BUILTIN_MACRO),
-        ("DOLLAR_CRATE", wk::DOLLAR_CRATE),
-        ("UNDERSCORE", wk::UNDERSCORE),
-        ("PRIM0", wk::PRIM0),
-    ] {
-        def(&format!("WK_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("OVERFLOW", st::OVERFLOW),
-        ("CHANGED0", st::CHANGED0),
-        ("UNRESOLVED", st::UNRESOLVED),
-        ("AMBIGUOUS", st::AMBIGUOUS),
-        ("DUPLICATES", st::DUPLICATES),
-        ("DEPTH_OVERFLOW", st::DEPTH_OVERFLOW),
-        ("PRIVATE", st::PRIVATE),
-        ("DYN_EXT", st::DYN_EXT),
-        ("FUEL", st::FUEL),
-        ("PEND0", st::PEND0),
-        ("FIN_PASS", st::FIN_PASS),
-        ("FIN_NEXT", st::FIN_NEXT),
-        ("FIN_ANY", st::FIN_ANY),
-        ("FIN_DONE", st::FIN_DONE),
-        ("POOL0", st::POOL0),
-        ("ONE", st::ONE),
-    ] {
-        def(&format!("ST_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("UP", fuel::UP),
-        ("KIDS", fuel::KIDS),
-        ("WALK", fuel::WALK),
-        ("DEFS", fuel::DEFS),
-        ("CONTS", fuel::CONTS),
-        ("LOOK", fuel::LOOK),
-        ("SEGS", fuel::SEGS),
-        ("LOCALS", fuel::LOCALS),
-    ] {
-        def(&format!("FUEL_{n}"), v as u64);
-    }
-    def("RES_CHUNK", cap::CHUNK as u64);
+    defs!("DA_", da: MACRO_EXPORT, MACRO_USE, PRELUDE_IMPORT, NON_EXHAUSTIVE, NO_IMPLICIT_PRELUDE, BUILTIN_MACRO, HAS_CTOR, IN_TABLE);
+    defs!("SEG_", seg: SPECIAL, ROOT, CRATE, SELF_MOD, SUPER, SELF_TY, DOLLAR);
+    defs!("PF_", pf: REST_MASK, UNRESOLVED, PRIVATE, AMBIGUOUS, QSELF, IN_BODY);
+    defs!("IMP_", imp: GLOB, SELF_IMPORT, PRELUDE, UNDERSCORE, EDITION_2015, INACTIVE);
+    defs!("WK_", wk: MACRO_EXPORT, MACRO_USE, PRELUDE_IMPORT, NON_EXHAUSTIVE, NO_IMPLICIT_PRELUDE, BUILTIN_MACRO, DOLLAR_CRATE, UNDERSCORE, PRIM0);
+    defs!("ST_", st: OVERFLOW, CHANGED0, UNRESOLVED, AMBIGUOUS, DUPLICATES, DEPTH_OVERFLOW, PRIVATE, DYN_EXT, FUEL, PEND0, FIN_PASS, FIN_NEXT, FIN_ANY, FIN_DONE, POOL0, ONE);
+    defs!("FUEL_", fuel: UP, KIDS, WALK, DEFS, CONTS, LOOK, SEGS, LOCALS);
+    defs!(RES_CHUNK = cap::CHUNK);
     for (n, v, w) in cap::ALL {
-        def(&format!("RES_CAP_{n}"), v as u64);
-        def(&format!("RES_WIDE_{n}"), w as u64);
+        let _ = writeln!(s, "#define RES_CAP_{n} {v}u\n#define RES_WIDE_{n} {w}u");
     }
-    def("OVF_DEPTH", ovf::DEPTH as u64);
-    def("OVF_FUEL", ovf::FUEL as u64);
-    for (n, v) in [
-        ("LOCALS", bst::LOCALS),
-        ("BLOCKS", bst::BLOCKS),
-        ("DEPTH", bst::DEPTH),
-        ("FUEL", bst::FUEL),
-        ("OUT", bst::OUT),
-        ("OWNER", bst::OWNER),
-    ] {
-        def(&format!("BST_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("NODES", slot::NODES),
-        ("BLOCKS", slot::BLOCKS),
-        ("ITEMS", slot::ITEMS),
-        ("PATHS", slot::PATHS),
-        ("DEFS", slot::DEFS),
-        ("CONTS", slot::CONTS),
-        ("IMPORTS", slot::IMPORTS),
-        ("GLOBS", slot::GLOBS),
-        ("ENTRIES", slot::ENTRIES),
-        ("SEGS", slot::SEGS),
-        ("STRIDE", slot::STRIDE),
-        ("IMP_REAL", slot::IMP_REAL),
-    ] {
-        def(&format!("SLOT_{n}"), v as u64);
-    }
-    // AST kinds and flags the shaders test, generated from the single source of truth.
+    defs!(OVF_DEPTH = ovf::DEPTH, OVF_FUEL = ovf::FUEL);
+    defs!("BST_", bst: LOCALS, BLOCKS, DEPTH, FUEL, OUT, OWNER);
+    defs!("SLOT_", slot: NODES, BLOCKS, ITEMS, PATHS, DEFS, CONTS, IMPORTS, GLOBS, ENTRIES, SEGS, STRIDE, IMP_REAL);
     for (name, k) in ast::ALL {
-        def(&format!("K_{name}"), *k as u64);
+        let _ = writeln!(s, "#define K_{name} {}u", *k as u64);
     }
-    for (n, v) in [
-        ("VIS_MASK", ast::VIS_MASK),
-        ("VIS_PRIV", ast::VIS_PRIV),
-        ("VIS_PUB", ast::VIS_PUB),
-        ("VIS_CRATE", ast::VIS_CRATE),
-        ("VIS_SELF", ast::VIS_SELF),
-        ("VIS_SUPER", ast::VIS_SUPER),
-        ("VIS_IN", ast::VIS_IN),
-        ("F_GLOBAL", ast::F_GLOBAL),
-        ("F_QSELF", ast::F_QSELF),
-        ("F_GLOB", ast::F_GLOB),
-        ("F_GROUP", ast::F_GROUP),
-        ("F_NAMED", ast::F_NAMED),
-        ("F_TUPLE", ast::F_TUPLE),
-        ("F_TRAIT", ast::F_TRAIT),
-        ("F_ALIAS", ast::F_ALIAS),
-        ("F_INLINE", ast::F_INLINE),
-        ("F_HAS_DEFAULT", ast::F_HAS_DEFAULT),
-        ("F_HAS_BODY", ast::F_HAS_BODY),
-        ("F_PAT_REF", ast::F_PAT_REF),
-        ("F_PAT_MUT", ast::F_PAT_MUT),
-        ("F_HAS_SUB", ast::F_HAS_SUB),
-        ("F_SHORTHAND", ast::F_SHORTHAND),
-        ("F_FI_SHORTHAND", ast::F_FI_SHORTHAND),
-    ] {
-        def(&format!("A_{n}"), v as u64);
-    }
-    for (n, v) in [
-        ("CRATE", concorde_lex::sym::KW_CRATE),
-        ("SELF_LOWER", concorde_lex::sym::KW_SELF_LOWER),
-        ("SELF_UPPER", concorde_lex::sym::KW_SELF_UPPER),
-        ("SUPER", concorde_lex::sym::KW_SUPER),
-        ("UNDERSCORE", concorde_lex::sym::UNDERSCORE),
-    ] {
-        def(&format!("SYM_{n}"), v as u64);
-    }
+    defs!(
+        "A_", ast:
+        VIS_MASK, VIS_PRIV, VIS_PUB, VIS_CRATE, VIS_SELF, VIS_SUPER, VIS_IN,
+        F_GLOBAL, F_QSELF, F_GLOB, F_GROUP, F_NAMED, F_TUPLE, F_TRAIT, F_ALIAS, F_INLINE,
+        F_HAS_DEFAULT, F_HAS_BODY, F_PAT_REF, F_PAT_MUT, F_HAS_SUB, F_SHORTHAND, F_FI_SHORTHAND,
+    );
+    defs!(
+        SYM_CRATE = concorde_lex::sym::KW_CRATE,
+        SYM_SELF_LOWER = concorde_lex::sym::KW_SELF_LOWER,
+        SYM_SELF_UPPER = concorde_lex::sym::KW_SELF_UPPER,
+        SYM_SUPER = concorde_lex::sym::KW_SUPER,
+        SYM_UNDERSCORE = concorde_lex::sym::UNDERSCORE,
+    );
     s
 }

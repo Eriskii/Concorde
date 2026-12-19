@@ -92,8 +92,7 @@ pub(crate) struct Lane {
 
 impl Lane {
     fn clear(&mut self) {
-        let t = &mut self.toks;
-        (t.kind.clear(), t.flags.clear(), t.lo.clear(), t.hi.clear(), t.aux.clear(), t.ctx.clear());
+        self.toks.clear();
         self.specs.clear();
         self.prov_spec.clear();
         self.host = false;

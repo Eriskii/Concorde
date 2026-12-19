@@ -23,6 +23,27 @@ impl Ours<'_> {
         if p == u32::MAX { "?".into() } else { self.c.syms[p as usize].clone() }
     }
 
+    pub fn find(&self, i: usize, kind: u16) -> Option<usize> {
+        self.f.children(i).into_iter().find(|&c| self.f.kind(c) == kind)
+    }
+
+    pub fn non_attrs(&self, i: usize) -> Vec<usize> {
+        self.kids(i).into_iter().filter(|&c| self.f.kind(c) != k::ATTR).collect()
+    }
+
+    pub fn macro_head(&self, kids: &[usize], fl: u32) -> (S, S) {
+        let segs: Vec<usize> = kids.iter().copied().filter(|&c| self.f.kind(c) == k::PATH_SEG).collect();
+        (self.path(&segs, has(fl, k::F_GLOBAL)), self.delim_count(*kids.last().unwrap()))
+    }
+
+    pub fn qpath(&self, n: usize, kids: &[usize], fl: u32) -> S {
+        if has(fl, k::F_QSELF) {
+            sx!("qpath", self.ty(kids[0]), a(self.f.pay[n].to_string()), self.path(&kids[1..], has(fl, k::F_GLOBAL)))
+        } else {
+            self.path(kids, has(fl, k::F_GLOBAL))
+        }
+    }
+
     /// Leaf tokens in a token range, as `syn`-side counting does: no delimiters, no doc comments.
     pub fn leaf_tokens(&self, lo: u32, hi: u32) -> usize {
         (lo..hi)
@@ -48,7 +69,7 @@ impl Ours<'_> {
     }
 
     pub fn opaque(&self, i: usize) -> S {
-        node("opaque", vec![a(self.leaf_tokens(self.f.lo[i], self.f.hi[i]).to_string())])
+        sx!("opaque", a(self.leaf_tokens(self.f.lo[i], self.f.hi[i]).to_string()))
     }
 
     pub fn kids(&self, i: usize) -> Vec<usize> {
@@ -56,20 +77,22 @@ impl Ours<'_> {
     }
 
     pub fn vis(&self, i: usize) -> S {
-        let fl = self.f.flags(i);
-        let v = match fl & k::VIS_MASK {
+        a(match self.f.flags(i) & k::VIS_MASK {
             k::VIS_PRIV => "-".to_string(),
             k::VIS_PUB => "pub".into(),
             k::VIS_CRATE => "pub(crate)".into(),
             k::VIS_SELF => "pub(self)".into(),
             k::VIS_SUPER => "pub(super)".into(),
             _ => {
-                let p = self.kids(i).into_iter().find(|&c| self.f.kind(c) == k::VIS_PATH).unwrap();
+                let p = self.find(i, k::VIS_PATH).unwrap();
                 let segs: Vec<String> = self.kids(p).iter().map(|&c| self.sym(c)).collect();
                 format!("pub(in {})", segs.join("::"))
             }
-        };
-        a(v)
+        })
+    }
+
+    pub fn attr_leaf(&self, c: usize) -> S {
+        sx!(if has(self.f.flags(c), k::F_INNER) { "attr!" } else { "attr" }, a(self.sym(c)))
     }
 
     /// Outer attributes of `i`, then the inner attributes of its item list (syn hoists those into the item).
@@ -78,39 +101,25 @@ impl Ours<'_> {
         if let Some(list) = all.iter().copied().find(|&c| self.f.kind(c) == k::ITEM_LIST) {
             all.extend(self.kids(list));
         }
-        let v: Vec<S> = all
-            .into_iter()
-            .filter(|&c| self.f.kind(c) == k::ATTR)
-            .map(|c| node(if has(self.f.flags(c), k::F_INNER) { "attr!" } else { "attr" }, vec![a(self.sym(c))]))
-            .collect();
-        node("attrs", v)
+        node("attrs", all.into_iter().filter(|&c| self.f.kind(c) == k::ATTR).map(|c| self.attr_leaf(c)).collect())
     }
 
     pub fn file(&self, i: usize) -> S {
         let mut v = vec![self.attrs(i)];
-        v.extend(self.kids(i).into_iter().filter(|&c| self.f.kind(c) != k::ATTR).map(|c| self.item(c)));
+        v.extend(self.non_attrs(i).into_iter().map(|c| self.item(c)));
         node("file", v)
     }
 
     pub fn items_in(&self, list: usize) -> Vec<S> {
-        self.kids(list).into_iter().filter(|&c| self.f.kind(c) != k::ATTR).map(|c| self.item(c)).collect()
+        self.non_attrs(list).into_iter().map(|c| self.item(c)).collect()
     }
 
     pub fn quals(&self, i: usize) -> S {
         let fl = self.f.flags(i);
-        let mut q = Vec::new();
-        for (bit, name) in [
-            (k::F_DEFAULT, "default"),
-            (k::F_CONST, "const"),
-            (k::F_ASYNC, "async"),
-            (k::F_UNSAFE, "unsafe"),
-            (k::F_SAFE, "safe"),
-            (k::F_GEN, "gen"),
-        ] {
-            if has(fl, bit) {
-                q.push(a(name));
-            }
-        }
+        let mut q = flags_of(fl, &[
+            (k::F_DEFAULT, "default"), (k::F_CONST, "const"), (k::F_ASYNC, "async"),
+            (k::F_UNSAFE, "unsafe"), (k::F_SAFE, "safe"), (k::F_GEN, "gen"),
+        ]);
         if has(fl, k::F_EXTERN) {
             q.push(self.abi(i));
         }
@@ -118,19 +127,14 @@ impl Ours<'_> {
     }
 
     pub fn abi(&self, i: usize) -> S {
-        match self.kids(i).into_iter().find(|&c| self.f.kind(c) == k::ABI) {
-            Some(c) if self.f.pay[c] != u32::MAX => {
-                node("extern", vec![a(self.c.text(self.f.pay[c] as usize).to_string())])
-            }
-            _ => node("extern", vec![]),
+        match self.find(i, k::ABI) {
+            Some(c) if self.f.pay[c] != u32::MAX => sx!("extern", a(self.c.text(self.f.pay[c] as usize).to_string())),
+            _ => sx!("extern"),
         }
     }
 
     pub fn generics_of(&self, i: usize) -> S {
-        match self.kids(i).into_iter().find(|&c| self.f.kind(c) == k::GENERICS) {
-            Some(g) => self.generics(g),
-            None => node("generics", vec![]),
-        }
+        self.find(i, k::GENERICS).map_or_else(|| sx!("generics"), |g| self.generics(g))
     }
 
     pub fn generics(&self, g: usize) -> S {
@@ -138,21 +142,15 @@ impl Ours<'_> {
     }
 
     pub fn gparam(&self, p: usize) -> S {
-        let kids: Vec<usize> = self.kids(p).into_iter().filter(|&c| self.f.kind(c) != k::ATTR).collect();
+        let kids = self.non_attrs(p);
         match self.f.kind(p) {
-            k::LIFETIME_PARAM => {
-                node("lifetime", vec![a(format!("'{}", self.sym(p))), l(kids.iter().map(|&c| self.lt(c)).collect())])
-            }
+            k::LIFETIME_PARAM => sx!("lifetime", self.lt(p), l(kids.iter().map(|&c| self.lt(c)).collect())),
             k::TYPE_PARAM => {
                 let bounds: Vec<S> = kids.iter().filter(|&&c| self.is_bound(c)).map(|&c| self.bound(c)).collect();
                 let def = kids.iter().find(|&&c| !self.is_bound(c)).map(|&c| self.ty(c));
-                node("type", vec![a(self.sym(p)), l(bounds), def.unwrap_or(a("-"))])
+                sx!("type", a(self.sym(p)), l(bounds), def.unwrap_or_else(d))
             }
-            _ => {
-                let ty = self.ty(kids[0]);
-                let def = kids.get(1).map(|&c| self.cexpr(c));
-                node("const", vec![a(self.sym(p)), ty, def.unwrap_or(a("-"))])
-            }
+            _ => sx!("const", a(self.sym(p)), self.ty(kids[0]), kids.get(1).map_or_else(d, |&c| self.cexpr(c))),
         }
     }
 
@@ -170,39 +168,30 @@ impl Ours<'_> {
 
     pub fn bound(&self, b: usize) -> S {
         match self.f.kind(b) {
-            k::LIFETIME_BOUND => node("lifetime-bound", vec![self.lt(b)]),
+            k::LIFETIME_BOUND => sx!("lifetime-bound", self.lt(b)),
             k::USE_BOUND => node(
                 "use",
                 self.kids(b)
                     .into_iter()
-                    .map(|c| a(if self.f.kind(c) == k::LIFETIME { format!("'{}", self.sym(c)) } else { self.sym(c) }))
+                    .map(|c| if self.f.kind(c) == k::LIFETIME { self.lt(c) } else { a(self.sym(c)) })
                     .collect(),
             ),
             _ => {
                 let fl = self.f.flags(b);
-                let mut m = Vec::new();
-                for (bit, n) in [
-                    (k::F_MAYBE, "?"),
-                    (k::F_TILDE_CONST, "~const"),
-                    (k::F_BRACKET_CONST, "[const]"),
-                    (k::F_BOUND_CONST, "const"),
-                    (k::F_BOUND_ASYNC, "async"),
-                    (k::F_BOUND_NEG, "!"),
-                ] {
-                    if has(fl, bit) {
-                        m.push(a(n));
-                    }
-                }
+                let m = flags_of(fl, &[
+                    (k::F_MAYBE, "?"), (k::F_TILDE_CONST, "~const"), (k::F_BRACKET_CONST, "[const]"),
+                    (k::F_BOUND_CONST, "const"), (k::F_BOUND_ASYNC, "async"), (k::F_BOUND_NEG, "!"),
+                ]);
                 let kids = self.kids(b);
                 let binder = kids.iter().find(|&&c| self.f.kind(c) == k::BINDER).map(|&c| self.binder(c));
                 let segs: Vec<usize> = kids.iter().copied().filter(|&c| self.f.kind(c) == k::PATH_SEG).collect();
-                node("bound", vec![l(m), binder.unwrap_or(a("-")), self.path(&segs, has(fl, k::F_GLOBAL))])
+                sx!("bound", l(m), binder.unwrap_or_else(d), self.path(&segs, has(fl, k::F_GLOBAL)))
             }
         }
     }
 
     pub fn path(&self, segs: &[usize], global: bool) -> S {
-        let mut v = vec![a(if global { "::" } else { "-" })];
+        let mut v = vec![flag(global, "::")];
         v.extend(segs.iter().map(|&s| self.seg(s)));
         node("path", v)
     }
@@ -217,19 +206,17 @@ impl Ours<'_> {
             } else {
                 (&kids[..], None)
             };
-            return node(
+            return sx!(
                 "seg",
-                vec![
-                    name,
-                    node("paren", inputs.iter().map(|&c| self.ty(c)).collect()),
-                    ret.map_or(a("-"), |r| self.ty(r)),
-                ],
+                name,
+                node("paren", inputs.iter().map(|&c| self.ty(c)).collect()),
+                ret.map_or_else(d, |r| self.ty(r)),
             );
         }
         if has(fl, k::F_ANGLE) {
-            return node("seg", vec![name, node("args", kids.iter().map(|&c| self.arg(c)).collect())]);
+            return sx!("seg", name, node("args", kids.iter().map(|&c| self.arg(c)).collect()));
         }
-        node("seg", vec![name])
+        sx!("seg", name)
     }
 
     pub fn arg(&self, c: usize) -> S {
@@ -242,14 +229,14 @@ impl Ours<'_> {
                 let (gat, rest) = if has(fl, k::F_HAS_ARGS) {
                     (node("args", self.kids(kids[0]).into_iter().map(|x| self.arg(x)).collect()), &kids[1..])
                 } else {
-                    (a("-"), &kids[..])
+                    (d(), &kids[..])
                 };
                 if has(fl, k::F_ASSOC_BOUND) {
-                    node("constraint", vec![a(self.sym(c)), gat, l(rest.iter().map(|&b| self.bound(b)).collect())])
+                    sx!("constraint", a(self.sym(c)), gat, l(rest.iter().map(|&b| self.bound(b)).collect()))
                 } else if self.f.kind(rest[0]) == k::CONST_ARG {
-                    node("assoc-const", vec![a(self.sym(c)), gat, self.cexpr(rest[0])])
+                    sx!("assoc-const", a(self.sym(c)), gat, self.cexpr(rest[0]))
                 } else {
-                    node("assoc-type", vec![a(self.sym(c)), gat, self.ty(rest[0])])
+                    sx!("assoc-type", a(self.sym(c)), gat, self.ty(rest[0]))
                 }
             }
             _ => self.ty(c),
@@ -260,27 +247,17 @@ impl Ours<'_> {
         let fl = self.f.flags(t);
         let kids = self.kids(t);
         match self.f.kind(t) {
-            k::TY_PATH => {
-                if has(fl, k::F_QSELF) {
-                    let segs: Vec<usize> = kids[1..].to_vec();
-                    node(
-                        "qpath",
-                        vec![self.ty(kids[0]), a(self.f.pay[t].to_string()), self.path(&segs, has(fl, k::F_GLOBAL))],
-                    )
-                } else {
-                    self.path(&kids, has(fl, k::F_GLOBAL))
-                }
-            }
+            k::TY_PATH => self.qpath(t, &kids, fl),
             k::TY_REF => {
                 let (lt, inner) =
-                    if self.f.kind(kids[0]) == k::LIFETIME { (self.lt(kids[0]), kids[1]) } else { (a("-"), kids[0]) };
-                node("&", vec![lt, a(if has(fl, k::F_PTR_MUT) { "mut" } else { "-" }), self.ty(inner)])
+                    if self.f.kind(kids[0]) == k::LIFETIME { (self.lt(kids[0]), kids[1]) } else { (d(), kids[0]) };
+                sx!("&", lt, flag(has(fl, k::F_PTR_MUT), "mut"), self.ty(inner))
             }
-            k::TY_PTR => node("*", vec![a(if has(fl, k::F_PTR_MUT) { "mut" } else { "const" }), self.ty(kids[0])]),
-            k::TY_SLICE => node("[]", vec![self.ty(kids[0])]),
-            k::TY_ARRAY => node("[;]", vec![self.ty(kids[0]), self.cexpr(kids[1])]),
+            k::TY_PTR => sx!("*", a(if has(fl, k::F_PTR_MUT) { "mut" } else { "const" }), self.ty(kids[0])),
+            k::TY_SLICE => sx!("[]", self.ty(kids[0])),
+            k::TY_ARRAY => sx!("[;]", self.ty(kids[0]), self.cexpr(kids[1])),
             k::TY_TUPLE => node("tuple", kids.iter().map(|&c| self.ty(c)).collect()),
-            k::TY_PAREN => node("paren", vec![self.ty(kids[0])]),
+            k::TY_PAREN => sx!("paren", self.ty(kids[0])),
             k::TY_FN => {
                 let binder = kids.iter().find(|&&c| self.f.kind(c) == k::BINDER).map(|&c| self.binder(c));
                 let rest: Vec<usize> =
@@ -290,22 +267,17 @@ impl Ours<'_> {
                 } else {
                     (&rest[..], None)
                 };
-                let mut q = Vec::new();
-                if has(fl, k::F_UNSAFE) {
-                    q.push(a("unsafe"));
-                }
+                let mut q = flags_of(fl, &[(k::F_UNSAFE, "unsafe")]);
                 if has(fl, k::F_EXTERN) {
                     q.push(self.abi(t));
                 }
-                node(
+                sx!(
                     "fn",
-                    vec![
-                        binder.unwrap_or(a("-")),
-                        l(q),
-                        l(inputs.iter().map(|&c| self.ty(c)).collect()),
-                        a(if has(fl, k::F_VARIADIC) { "variadic" } else { "-" }),
-                        ret.map_or(a("-"), |r| self.ty(r)),
-                    ],
+                    binder.unwrap_or_else(d),
+                    l(q),
+                    l(inputs.iter().map(|&c| self.ty(c)).collect()),
+                    flag(has(fl, k::F_VARIADIC), "variadic"),
+                    ret.map_or_else(d, |r| self.ty(r)),
                 )
             }
             k::TY_DYN => {
@@ -315,8 +287,8 @@ impl Ours<'_> {
             k::TY_NEVER => a("!"),
             k::TY_INFER => a("_"),
             k::TY_MACRO => {
-                let segs: Vec<usize> = kids.iter().copied().filter(|&c| self.f.kind(c) == k::PATH_SEG).collect();
-                node("macro", vec![self.path(&segs, has(fl, k::F_GLOBAL)), self.delim_count(*kids.last().unwrap())])
+                let (path, n) = self.macro_head(&kids, fl);
+                sx!("macro", path, n)
             }
             k::TY_TYPEOF => a("verbatim"),
             other => a(format!("?ty{}", k::kind_name(other))),

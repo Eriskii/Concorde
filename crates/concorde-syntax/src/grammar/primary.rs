@@ -82,13 +82,16 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
         &[(&[c::DOT], dot), (&[c::QUESTION], try_l), (&[c::LPAREN], call), (&[c::LBRACK], index)],
         a.ret_target(),
     );
+    let wrap_loop = |a: &mut Asm, l: Label, kind: u16, body: &dyn Fn(&mut Asm)| {
+        a.bind(l);
+        a.wrap(kind);
+        body(a);
+        a.close();
+        a.jmp(top);
+    };
     a.bind(exit);
     a.ret();
-    a.bind(try_l);
-    a.wrap(k::E_TRY);
-    a.adv();
-    a.close();
-    a.jmp(top);
+    wrap_loop(a, try_l, k::E_TRY, &|a| a.adv());
     // Call and index do not continue a block-like expression that ended a statement.
     a.bind(call);
     a.ifx(Look::BlkDone, 0, false, exit);
@@ -109,14 +112,10 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.bind(dot);
     let (method, field, await_l, tfield, ffield, bad, pmatch) =
         (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label());
-    let dot_s = a.s(&[c::DOT]);
-    let await_s = a.s(&[c::KW_AWAIT]);
-    let match_s = a.s(&[c::KW_MATCH]);
-    let yield_s = a.s(&[c::KW_YIELD]);
+    let (dot_s, await_s, match_s, yield_s) = (a.s(&[c::DOT]), a.s(&[c::KW_AWAIT]), a.s(&[c::KW_MATCH]), a.s(&[c::KW_YIELD]));
     let pyield = a.label();
     let (use_s, puse) = (a.s(&[c::KW_USE]), a.label());
-    let int_s = a.s(&[c::LIT_INT]);
-    let float_s = a.s(&[c::LIT_FLOAT]);
+    let (int_s, float_s) = (a.s(&[c::LIT_INT]), a.s(&[c::LIT_FLOAT]));
     a.if_((dot_s, s.ident, s.cc), method);
     a.if_((dot_s, s.ident, s.lparen), method);
     a.if_((dot_s, s.ident), field);
@@ -129,59 +128,31 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.jmp(bad);
     a.bind(bad);
     a.err();
-    a.bind(method);
-    a.wrap(k::E_METHOD);
-    a.adv();
-    a.call(r.path_seg_mod);
-    a.call(r.call_args);
-    a.close();
-    a.jmp(top);
-    a.bind(field);
-    a.wrap(k::E_FIELD);
-    a.adv();
-    a.paytok();
-    a.adv();
-    a.close();
-    a.jmp(top);
-    a.bind(await_l);
-    a.wrap(k::E_AWAIT);
-    a.adv();
-    a.adv();
-    a.close();
-    a.jmp(top);
+    wrap_loop(a, method, k::E_METHOD, &|a| {
+        a.adv();
+        a.call(r.path_seg_mod);
+        a.call(r.call_args);
+    });
+    wrap_loop(a, field, k::E_FIELD, &|a| {
+        a.adv();
+        a.paytok();
+        a.adv();
+    });
+    wrap_loop(a, await_l, k::E_AWAIT, &|a| { a.adv(); a.adv(); });
     // `x.use` (ergonomic_clones).
-    a.bind(puse);
-    a.wrap(k::E_USE);
-    a.adv();
-    a.adv();
-    a.close();
-    a.jmp(top);
+    wrap_loop(a, puse, k::E_USE, &|a| { a.adv(); a.adv(); });
     // `x.match { arms }` (postfix_match): the `E_MATCH` of `match x { arms }`, the receiver its scrutinee.
-    a.bind(pmatch);
-    a.wrap(k::E_MATCH);
-    a.adv();
-    a.adv();
-    a.enter();
-    a.call(r.inner_attrs);
-    a.call(r.arms);
-    a.exit();
-    a.close();
-    a.jmp(top);
+    wrap_loop(a, pmatch, k::E_MATCH, &|a| {
+        a.adv();
+        a.adv();
+        a.enter();
+        a.call(r.inner_attrs);
+        a.call(r.arms);
+        a.exit();
+    });
     // `x.yield` (postfix yield): the `E_YIELD` of `yield x`.
-    a.bind(pyield);
-    a.wrap(k::E_YIELD);
-    a.flag(k::F_HAS_VALUE);
-    a.adv();
-    a.adv();
-    a.close();
-    a.jmp(top);
-    a.bind(tfield);
-    a.wrap(k::E_TUPLE_FIELD);
-    a.adv();
-    a.paypos();
-    a.adv();
-    a.close();
-    a.jmp(top);
+    wrap_loop(a, pyield, k::E_YIELD, &|a| { a.flag(k::F_HAS_VALUE); a.adv(); a.adv(); });
+    wrap_loop(a, tfield, k::E_TUPLE_FIELD, &|a| { a.adv(); a.paypos(); a.adv(); });
     // `x.0.1`: the lexer's float token `0.1` is two tuple fields over one token.
     a.bind(ffield);
     a.wrap(k::E_TUPLE_FIELD);
@@ -201,18 +172,8 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.paypos_back(1);
     a.close();
     a.jmp(top);
-    a.bind(fmethod);
-    a.wrap(k::E_METHOD);
-    a.call(r.path_seg_mod);
-    a.call(r.call_args);
-    a.close();
-    a.jmp(top);
-    a.bind(ffield_name);
-    a.wrap(k::E_FIELD);
-    a.paytok();
-    a.adv();
-    a.close();
-    a.jmp(top);
+    wrap_loop(a, fmethod, k::E_METHOD, &|a| { a.call(r.path_seg_mod); a.call(r.call_args); });
+    wrap_loop(a, ffield_name, k::E_FIELD, &|a| { a.paytok(); a.adv(); });
     let _ = x;
     table
 }

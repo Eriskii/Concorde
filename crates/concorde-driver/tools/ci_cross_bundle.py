@@ -23,17 +23,17 @@ Built on Apple Silicon (`macos-15` or local M-series Mac), this script:
 usage:
   ci_cross_bundle.py build --out /tmp/ci_bundles [--online] [--skip-rosetta] [--skip-cargo] [--concorde PATH]
 """
-import glob
 import json
 import os
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 import time
 
-from harness import CONCORDE, ROOT, cargo_env, first_error, run, text, tool_path
+from harness import (
+    CONCORDE, ROOT, cargo_env, clean_concorde_env, find_llvm_tool, first_error, run, text, tool_path,
+)
 
 CORPUS = os.path.join(ROOT, "crates", "concorde-driver", "tests", "cargo")
 HELLO_M3 = os.path.join(ROOT, "examples", "hello_m3.rs")
@@ -408,33 +408,10 @@ if __name__ == "__main__":
 
 
 def find_llvm_ar():
-    found = shutil.which("llvm-ar")
-    if found:
-        return found
-    rustc = tool_path("rustc")
-    rc, out, _, _ = run([rustc, "--print", "sysroot"], timeout=15)
-    if rc == 0:
-        sr = text(out).strip()
-        for p in glob.glob(os.path.join(sr, "lib", "rustlib", "*", "bin", "llvm-ar")):
-            if os.path.isfile(p):
-                return p
-    home = os.path.expanduser("~")
-    for p in sorted(glob.glob(os.path.join(home, ".rustup", "toolchains", "*", "lib", "rustlib", "*", "bin", "llvm-ar")), reverse=True):
-        if os.path.isfile(p):
-            return p
-    for cand in ("/opt/homebrew/opt/llvm/bin/llvm-ar", "/usr/local/opt/llvm/bin/llvm-ar"):
-        if os.path.isfile(cand):
-            return cand
+    p = find_llvm_tool("llvm-ar")
+    if os.path.isfile(p):
+        return p
     raise RuntimeError("llvm-ar not found (install rustup component `llvm-tools` or LLVM)")
-
-
-def clean_concorde_env():
-    env = dict(os.environ)
-    for k in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_BOOTSTRAP", "CONCORDE_TRACE", "CARGO_TARGET_DIR"):
-        env.pop(k, None)
-    cargo = tool_path("cargo")
-    env["PATH"] = os.path.dirname(os.path.abspath(cargo)) + ":" + env.get("PATH", "")
-    return env
 
 
 def concorde_build(concorde_bin, args, env, cwd):
@@ -597,32 +574,20 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
             binaries = []
             cdylibs = []
 
-            # (a) hello_m3
-            p = os.path.join(bdir, "hello_m3")
-            ms = concorde_build(concorde_bin, ["build", HELLO_M3, "--target", gnu_triple, "-o", p], env, bdir)
-            binaries.append({"name": "hello_m3", "file": "hello_m3", "contains_stdout": "ErisM3 total = 138"})
-            print(f"  hello_m3 ({ms:.0f} ms)", flush=True)
-
-            # (b) unwind_eh
-            p = os.path.join(bdir, "unwind_eh")
-            ms = concorde_build(concorde_bin, ["build", unwind_rs, "--target", gnu_triple, "-o", p], env, bdir)
-            binaries.append({"name": "unwind_eh", "file": "unwind_eh", "exact_stdout": "unwind_eh_ok: drops=3 msg=boom-42\n"})
-            print(f"  unwind_eh ({ms:.0f} ms)", flush=True)
-
-            # (c) tls_threads
-            p = os.path.join(bdir, "tls_threads")
-            ms = concorde_build(concorde_bin, ["build", tls_rs, "--target", gnu_triple, "-o", p], env, bdir)
-            binaries.append({"name": "tls_threads", "file": "tls_threads", "exact_stdout": "tls_threads_ok: main=15 threads=[60, 110, 160, 210]\n"})
-            print(f"  tls_threads ({ms:.0f} ms)", flush=True)
+            # (a)-(c) standalone std programs
+            for name, src, check in (
+                ("hello_m3", HELLO_M3, {"contains_stdout": "ErisM3 total = 138"}),
+                ("unwind_eh", unwind_rs, {"exact_stdout": "unwind_eh_ok: drops=3 msg=boom-42\n"}),
+                ("tls_threads", tls_rs, {"exact_stdout": "tls_threads_ok: main=15 threads=[60, 110, 160, 210]\n"}),
+            ):
+                p = os.path.join(bdir, name)
+                ms = concorde_build(concorde_bin, ["build", src, "--target", gnu_triple, "-o", p], env, bdir)
+                binaries.append({"name": name, "file": name, **check})
+                print(f"  {name} ({ms:.0f} ms)", flush=True)
 
             # (d) libffi_ci.so (cdylib)
             p = os.path.join(bdir, "libffi_ci.so")
-            ms = concorde_build(
-                concorde_bin,
-                ["build", cdylib_rs, "--target", gnu_triple, "--crate-type", "cdylib", "-o", p],
-                env,
-                bdir,
-            )
+            ms = concorde_build(concorde_bin, ["build", cdylib_rs, "--target", gnu_triple, "--crate-type", "cdylib", "-o", p], env, bdir)
             cdylibs.append({"name": "libffi_ci.so", "file": "libffi_ci.so"})
             print(f"  libffi_ci.so ({ms:.0f} ms)", flush=True)
 
@@ -634,8 +599,7 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
             ms = concorde_build(
                 concorde_bin,
                 ["build", ffi_ar_rs, "--target", gnu_triple, "-L", f"native={ar_dir}", "-l", "static=ci_c_helper", "-o", p],
-                env,
-                bdir,
+                env, bdir,
             )
             binaries.append({"name": "ffi_c_archive", "file": "ffi_c_archive", "exact_stdout": "ffi_c_archive_ok: 42\n"})
             print(f"  ffi_c_archive ({ms:.0f} ms)", flush=True)
@@ -647,29 +611,14 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
             p = os.path.join(bdir, "static_pie_musl")
             ms = concorde_build(
                 concorde_bin,
-                [
-                    "build",
-                    static_pie_rs,
-                    "--target",
-                    musl_triple,
-                    "-C",
-                    "target-feature=+crt-static",
-                    "-L",
-                    f"native={crt_dir}",
-                    "-l",
-                    "static=crt_syscall",
-                    "-o",
-                    p,
-                ],
-                env,
-                bdir,
+                ["build", static_pie_rs, "--target", musl_triple, "-C", "target-feature=+crt-static",
+                 "-L", f"native={crt_dir}", "-l", "static=crt_syscall", "-o", p],
+                env, bdir,
             )
             verify_static_pie_elf_local(p)
             binaries.append({
-                "name": "static_pie_musl",
-                "file": "static_pie_musl",
-                "exact_stdout": "static_pie_musl_ok: sum_sq_10=385\n",
-                "static_pie": True,
+                "name": "static_pie_musl", "file": "static_pie_musl",
+                "exact_stdout": "static_pie_musl_ok: sum_sq_10=385\n", "static_pie": True,
             })
             print(f"  static_pie_musl ({ms:.0f} ms, 0 PT_INTERP verified)", flush=True)
 
@@ -677,10 +626,8 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
             p = os.path.join(bdir, "std_musl")
             ms = concorde_build(concorde_bin, ["build", std_musl_rs, "--target", musl_triple, "-o", p], env, bdir)
             binaries.append({
-                "name": "std_musl",
-                "file": "std_musl",
-                "exact_stdout": "std_musl_ok: total=204\n",
-                "requires_musl": True,
+                "name": "std_musl", "file": "std_musl",
+                "exact_stdout": "std_musl_ok: total=204\n", "requires_musl": True,
             })
             print(f"  std_musl ({ms:.0f} ms)", flush=True)
 
@@ -695,12 +642,8 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
                     print(f"  cargo:{crate} ({ms:.0f} ms)", flush=True)
 
             manifest = {
-                "bundle": bundle_name,
-                "gnu_triple": gnu_triple,
-                "musl_triple": musl_triple,
-                "musl_interp": musl_interp,
-                "binaries": binaries,
-                "cdylibs": cdylibs,
+                "bundle": bundle_name, "gnu_triple": gnu_triple, "musl_triple": musl_triple,
+                "musl_interp": musl_interp, "binaries": binaries, "cdylibs": cdylibs,
             }
             with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(manifest, f, indent=2)
@@ -718,31 +661,20 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
         print(f"\n[macos-x86_64] Cross-compiling for {x86_triple}...", flush=True)
 
         x86_checks = []
-        p_hello = os.path.join(x86_dir, "hello_m3")
-        ms = concorde_build(concorde_bin, ["build", HELLO_M3, "--target", x86_triple, "-o", p_hello], env, x86_dir)
-        x86_checks.append(("hello_m3", p_hello, None, "ErisM3 total = 138"))
-        print(f"  hello_m3 ({ms:.0f} ms)", flush=True)
-
-        p_unwind = os.path.join(x86_dir, "unwind_eh")
-        ms = concorde_build(concorde_bin, ["build", unwind_rs, "--target", x86_triple, "-o", p_unwind], env, x86_dir)
-        x86_checks.append(("unwind_eh", p_unwind, "unwind_eh_ok: drops=3 msg=boom-42\n", None))
-        print(f"  unwind_eh ({ms:.0f} ms)", flush=True)
-
-        p_tls = os.path.join(x86_dir, "tls_threads")
-        ms = concorde_build(concorde_bin, ["build", tls_rs, "--target", x86_triple, "-o", p_tls], env, x86_dir)
-        x86_checks.append(("tls_threads", p_tls, "tls_threads_ok: main=15 threads=[60, 110, 160, 210]\n", None))
-        print(f"  tls_threads ({ms:.0f} ms)", flush=True)
+        for name, src, exact, contains in (
+            ("hello_m3", HELLO_M3, None, "ErisM3 total = 138"),
+            ("unwind_eh", unwind_rs, "unwind_eh_ok: drops=3 msg=boom-42\n", None),
+            ("tls_threads", tls_rs, "tls_threads_ok: main=15 threads=[60, 110, 160, 210]\n", None),
+        ):
+            p = os.path.join(x86_dir, name)
+            ms = concorde_build(concorde_bin, ["build", src, "--target", x86_triple, "-o", p], env, x86_dir)
+            x86_checks.append((name, p, exact, contains))
+            print(f"  {name} ({ms:.0f} ms)", flush=True)
 
         p_dylib = os.path.join(x86_dir, "libffi_ci.dylib")
-        ms = concorde_build(
-            concorde_bin,
-            ["build", cdylib_rs, "--target", x86_triple, "--crate-type", "cdylib", "-o", p_dylib],
-            env,
-            x86_dir,
-        )
+        ms = concorde_build(concorde_bin, ["build", cdylib_rs, "--target", x86_triple, "--crate-type", "cdylib", "-o", p_dylib], env, x86_dir)
         print(f"  libffi_ci.dylib ({ms:.0f} ms)", flush=True)
 
-        # C archive linked into x86_64-apple-darwin binary.
         ar_mac = os.path.join(src_dir, "ar_macos_x86_64")
         os.makedirs(ar_mac, exist_ok=True)
         compile_c_archive(c_helper, x86_triple, AR_BSD, ar_mac, "ci_c_helper")
@@ -750,8 +682,7 @@ def build_bundles(out_dir, concorde_bin, online, skip_rosetta, skip_cargo):
         ms = concorde_build(
             concorde_bin,
             ["build", ffi_ar_rs, "--target", x86_triple, "-L", f"native={ar_mac}", "-l", "static=ci_c_helper", "-o", p_ar_bin],
-            env,
-            x86_dir,
+            env, x86_dir,
         )
         x86_checks.append(("ffi_c_archive", p_ar_bin, "ffi_c_archive_ok: 42\n", None))
         print(f"  ffi_c_archive ({ms:.0f} ms)", flush=True)

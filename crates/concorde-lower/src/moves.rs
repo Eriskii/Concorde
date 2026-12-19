@@ -324,12 +324,7 @@ impl Fx<'_, '_, '_> {
                 let vi = self.cx.variant_of_def(def);
                 let Ok(tys) = self.field_tys(ty, vi) else { return };
                 let fields: Vec<(u32, usize, bool)> = if self.nk(pat) == k::PAT_STRUCT {
-                    self.struct_fields(pat, def)
-                        .into_iter()
-                        .map(|(c, fi)| {
-                            if self.fl(c) & k::F_SHORTHAND != 0 { (c, fi, true) } else { (self.kids(c)[0], fi, false) }
-                        })
-                        .collect()
+                    self.pat_struct_fields(pat, def)
                 } else {
                     let pats = self.sub_pats(pat);
                     self.positional(&pats, tys.len()).into_iter().map(|(p, fi)| (p, fi, false)).collect()
@@ -356,11 +351,7 @@ impl Fx<'_, '_, '_> {
             k::PAT_SLICE if self.cx.tkind(ty) == concorde_ty::consts::tk::ARRAY => {
                 let Ok((et, n)) = self.array_parts(ty) else { return };
                 let pats = self.kids(pat);
-                let rest = pats.iter().position(|&p| {
-                    self.nk(p) == k::PAT_REST
-                        || (self.nk(p) == k::PAT_IDENT
-                            && self.kids(p).first().is_some_and(|&c| self.nk(c) == k::PAT_REST))
-                });
+                let rest = pats.iter().position(|&p| self.is_rest_pat(p));
                 for (i, &p) in pats.iter().enumerate() {
                     if Some(i) == rest {
                         // A by-value `rest @ ..` moves the elements it covers, each its own path.

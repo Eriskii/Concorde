@@ -110,6 +110,45 @@ kernel void ty_classify(
     mask[i] = m;
 }
 
+TY_INLINE uint4 simd_sum4(uint4 v) {
+    return uint4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+}
+
+TY_INLINE uint4 simd_exc4(uint4 v) {
+    return uint4(
+        simd_prefix_exclusive_sum(v.x), simd_prefix_exclusive_sum(v.y),
+        simd_prefix_exclusive_sum(v.z), simd_prefix_exclusive_sum(v.w)
+    );
+}
+
+TY_INLINE uint4 unpack4(uchar m0, uchar m1, uchar m2, uchar m3) {
+    return uint4(
+        (m0 & 1u) + (m1 & 1u) + (m2 & 1u) + (m3 & 1u),
+        ((m0 >> 1) & 1u) + ((m1 >> 1) & 1u) + ((m2 >> 1) & 1u) + ((m3 >> 1) & 1u),
+        ((m0 >> 2) & 1u) + ((m1 >> 2) & 1u) + ((m2 >> 2) & 1u) + ((m3 >> 2) & 1u),
+        ((m0 >> 3) & 1u) + ((m1 >> 3) & 1u) + ((m2 >> 3) & 1u) + ((m3 >> 3) & 1u)
+    );
+}
+
+TY_INLINE uint4 block_exc4(
+    uint4 t, uint lane, uint sg_id, uint sg_count, threadgroup uint4* sg_tot,
+    bool write_tot, device uint4* block_sums, uint tg_id
+) {
+    uint4 se = simd_exc4(t);
+    uint4 st = simd_sum4(t);
+    if (lane == 0u) sg_tot[sg_id] = st;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
+        uint4 sge = simd_exc4(x);
+        uint4 bt = simd_sum4(x);
+        if (lane < sg_count) sg_tot[lane] = sge;
+        if (write_tot && lane == 0u) block_sums[tg_id] = bt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sg_tot[sg_id] + se;
+}
+
 // Counts (w, p, o, s) bits per 1024-node block from the packed 1-byte/node `mask` buffer.
 kernel void ty_pack4_blocks(
     device const uchar* mask  [[buffer(0)]],
@@ -123,22 +162,15 @@ kernel void ty_pack4_blocks(
 ) {
     threadgroup uint4 sg_tot[32];
     uint base = tg_id * 1024u + lid * 4u;
-    uchar m0 = (base + 0u < n) ? mask[base + 0u] : 0u;
-    uchar m1 = (base + 1u < n) ? mask[base + 1u] : 0u;
-    uchar m2 = (base + 2u < n) ? mask[base + 2u] : 0u;
-    uchar m3 = (base + 3u < n) ? mask[base + 3u] : 0u;
-    uint4 t = uint4(
-        (m0 & 1u) + (m1 & 1u) + (m2 & 1u) + (m3 & 1u),
-        ((m0 >> 1) & 1u) + ((m1 >> 1) & 1u) + ((m2 >> 1) & 1u) + ((m3 >> 1) & 1u),
-        ((m0 >> 2) & 1u) + ((m1 >> 2) & 1u) + ((m2 >> 2) & 1u) + ((m3 >> 2) & 1u),
-        ((m0 >> 3) & 1u) + ((m1 >> 3) & 1u) + ((m2 >> 3) & 1u) + ((m3 >> 3) & 1u)
+    uint4 t = unpack4(
+        (base + 0u < n) ? mask[base + 0u] : 0u, (base + 1u < n) ? mask[base + 1u] : 0u,
+        (base + 2u < n) ? mask[base + 2u] : 0u, (base + 3u < n) ? mask[base + 3u] : 0u
     );
-    uint4 st = uint4(simd_sum(t.x), simd_sum(t.y), simd_sum(t.z), simd_sum(t.w));
+    uint4 st = simd_sum4(t);
     if (lane == 0u) sg_tot[sg_id] = st;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u) {
-        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
-        uint4 bt = uint4(simd_sum(x.x), simd_sum(x.y), simd_sum(x.z), simd_sum(x.w));
+        uint4 bt = simd_sum4((lane < sg_count) ? sg_tot[lane] : uint4(0u));
         if (lane == 0u) block_tot[tg_id] = bt;
     }
 }
@@ -161,26 +193,7 @@ kernel void ty_pack4_scan(
     uint4 v1 = (base + 1u < n) ? in_data[base + 1u] : uint4(0u);
     uint4 v2 = (base + 2u < n) ? in_data[base + 2u] : uint4(0u);
     uint4 v3 = (base + 3u < n) ? in_data[base + 3u] : uint4(0u);
-    uint4 s = v0 + v1 + v2 + v3;
-    uint4 se = uint4(
-        simd_prefix_exclusive_sum(s.x), simd_prefix_exclusive_sum(s.y),
-        simd_prefix_exclusive_sum(s.z), simd_prefix_exclusive_sum(s.w)
-    );
-    uint4 st = uint4(simd_sum(s.x), simd_sum(s.y), simd_sum(s.z), simd_sum(s.w));
-    if (lane == 0u) sg_tot[sg_id] = st;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0u) {
-        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
-        uint4 sge = uint4(
-            simd_prefix_exclusive_sum(x.x), simd_prefix_exclusive_sum(x.y),
-            simd_prefix_exclusive_sum(x.z), simd_prefix_exclusive_sum(x.w)
-        );
-        uint4 bt = uint4(simd_sum(x.x), simd_sum(x.y), simd_sum(x.z), simd_sum(x.w));
-        if (lane < sg_count) sg_tot[lane] = sge;
-        if (lane == 0u) block_sums[tg_id] = bt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint4 off = sg_tot[sg_id] + se;
+    uint4 off = block_exc4(v0 + v1 + v2 + v3, lane, sg_id, sg_count, sg_tot, true, block_sums, tg_id);
     if (base + 0u < n) out_data[base + 0u] = off;
     if (base + 1u < n) out_data[base + 1u] = off + v0;
     if (base + 2u < n) out_data[base + 2u] = off + v0 + v1;
@@ -196,10 +209,9 @@ kernel void ty_pack4_add(
 ) {
     uint4 add = block_offs[tg_id];
     uint base = tg_id * 1024u + lid * 4u;
-    if (base + 0u < n) data[base + 0u] += add;
-    if (base + 1u < n) data[base + 1u] += add;
-    if (base + 2u < n) data[base + 2u] += add;
-    if (base + 3u < n) data[base + 3u] += add;
+    for (uint k = 0u; k < 4u; k++) {  // fuel: bounded
+        if (base + k < n) data[base + k] += add;
+    }
 }
 
 // Re-reads 1-byte `mask`, computes intra-block uint4 prefix sums in registers/TG memory (zero offsets buffer!),
@@ -224,34 +236,12 @@ kernel void ty_pack4_scatter(
     uchar m1 = (base + 1u < n) ? mask[base + 1u] : 0u;
     uchar m2 = (base + 2u < n) ? mask[base + 2u] : 0u;
     uchar m3 = (base + 3u < n) ? mask[base + 3u] : 0u;
-    uint4 t = uint4(
-        (m0 & 1u) + (m1 & 1u) + (m2 & 1u) + (m3 & 1u),
-        ((m0 >> 1) & 1u) + ((m1 >> 1) & 1u) + ((m2 >> 1) & 1u) + ((m3 >> 1) & 1u),
-        ((m0 >> 2) & 1u) + ((m1 >> 2) & 1u) + ((m2 >> 2) & 1u) + ((m3 >> 2) & 1u),
-        ((m0 >> 3) & 1u) + ((m1 >> 3) & 1u) + ((m2 >> 3) & 1u) + ((m3 >> 3) & 1u)
-    );
-    uint4 se = uint4(
-        simd_prefix_exclusive_sum(t.x), simd_prefix_exclusive_sum(t.y),
-        simd_prefix_exclusive_sum(t.z), simd_prefix_exclusive_sum(t.w)
-    );
-    uint4 st = uint4(simd_sum(t.x), simd_sum(t.y), simd_sum(t.z), simd_sum(t.w));
-    if (lane == 0u) sg_tot[sg_id] = st;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0u) {
-        uint4 x = (lane < sg_count) ? sg_tot[lane] : uint4(0u);
-        uint4 sge = uint4(
-            simd_prefix_exclusive_sum(x.x), simd_prefix_exclusive_sum(x.y),
-            simd_prefix_exclusive_sum(x.z), simd_prefix_exclusive_sum(x.w)
-        );
-        if (lane < sg_count) sg_tot[lane] = sge;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint4 off = block_offs[tg_id] + sg_tot[sg_id] + se;
+    uint4 off = block_offs[tg_id] + block_exc4(unpack4(m0, m1, m2, m3), lane, sg_id, sg_count, sg_tot, false, nullptr, 0u);
     uchar ms[4] = {m0, m1, m2, m3};
     for (uint k = 0u; k < 4u; k++) {  // fuel: bounded
-        uint idx = base + k;
         uchar m = ms[k];
         if (m == 0u) continue;
+        uint idx = base + k;
         if (m & 1u) wlist[off.x++] = idx;
         if (m & 2u) plist[off.y++] = idx;
         if (m & 4u) olist[off.z++] = idx;

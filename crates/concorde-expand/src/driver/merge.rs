@@ -35,105 +35,43 @@ impl Expander {
     /// Appends `seg` (parsed from a token slice starting at global token `tok_base`) to the arena and returns the
     /// index of its first node. Roots get `root_parent`.
     pub(crate) fn append_parsed(&mut self, seg: Seg<'_>, tok_base: u32, root_parent: u32) -> usize {
-        let base = self.arena.len();
-        let n = seg.len();
-        if n < 2 * CHUNK {
-            return self.arena.append(seg, tok_base, root_parent);
-        }
-        let a = &mut self.arena;
-        a.head.reserve(n);
-        a.parent.reserve(n);
-        a.size.reserve(n);
-        a.tok_lo.reserve(n);
-        a.tok_hi.reserve(n);
-        a.payload.reserve(n);
-        // SAFETY: capacity was reserved; chunks write disjoint ranges of the spare capacity.
-        let (head, parent, size, tok_lo, tok_hi, payload) = unsafe {
-            (
-                RawSlice::new(a.head.as_mut_ptr().add(base), n),
-                RawSlice::new(a.parent.as_mut_ptr().add(base), n),
-                RawSlice::new(a.size.as_mut_ptr().add(base), n),
-                RawSlice::new(a.tok_lo.as_mut_ptr().add(base), n),
-                RawSlice::new(a.tok_hi.as_mut_ptr().add(base), n),
-                RawSlice::new(a.payload.as_mut_ptr().add(base), n),
-            )
-        };
-        self.pool.for_each_claimed(n.div_ceil(CHUNK), 0, |c| {
-            let lo = c * CHUNK;
-            let hi = (lo + CHUNK).min(n);
-            let base32 = base as u32;
-            // SAFETY: chunk `lo..hi` of each destination column belongs to this worker only.
-            unsafe {
-                head.slice_mut(lo, hi).copy_from_slice(&seg.head[lo..hi]);
-                size.slice_mut(lo, hi).copy_from_slice(&seg.size[lo..hi]);
-                for (d, &s) in tok_lo.slice_mut(lo, hi).iter_mut().zip(&seg.tok_lo[lo..hi]) {
-                    *d = s.wrapping_add(tok_base);
-                }
-                for (d, &s) in tok_hi.slice_mut(lo, hi).iter_mut().zip(&seg.tok_hi[lo..hi]) {
-                    *d = s.wrapping_add(tok_base);
-                }
-                for (d, &p) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]) {
-                    *d = if p == NONE { root_parent } else { p.wrapping_add(base32) };
-                }
-                let dp = payload.slice_mut(lo, hi);
-                if tok_base == 0 {
-                    dp.copy_from_slice(&seg.payload[lo..hi]);
-                } else {
-                    for ((&h, &pl), d) in seg.head[lo..hi].iter().zip(&seg.payload[lo..hi]).zip(dp.iter_mut()) {
-                        *d = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(tok_base) } else { pl };
-                    }
-                }
-            }
-        });
-        let a = &mut self.arena;
-        // SAFETY: every node of `base..base + n` was written.
-        unsafe {
-            a.head.set_len(base + n);
-            a.parent.set_len(base + n);
-            a.size.set_len(base + n);
-            a.tok_lo.set_len(base + n);
-            a.tok_hi.set_len(base + n);
-            a.payload.set_len(base + n);
-        }
-        base
+        self.append_parsed_inner(seg, tok_base, root_parent, false).0
     }
 
     /// Appends `seg` (parsed from a token slice starting at global token `tok_base`) to the arena and returns
     /// `(first node index, root nodes where seg.parent == NONE)`, avoiding a second pass over `arena.parent` in
     /// `roots_from`. Roots get `root_parent`.
     pub(crate) fn append_parsed_roots(&mut self, seg: Seg<'_>, tok_base: u32, root_parent: u32) -> (usize, Vec<u32>) {
+        self.append_parsed_inner(seg, tok_base, root_parent, true)
+    }
+
+    fn append_parsed_inner(
+        &mut self,
+        seg: Seg<'_>,
+        tok_base: u32,
+        root_parent: u32,
+        collect_roots: bool,
+    ) -> (usize, Vec<u32>) {
         let base = self.arena.len();
         let n = seg.len();
         if n < 2 * CHUNK {
-            let mut roots = vec![];
-            for (idx, &p) in seg.parent.iter().enumerate() {
-                if p == NONE {
-                    roots.push((base + idx) as u32);
-                }
-            }
+            let roots = if collect_roots {
+                seg.parent.iter().enumerate().filter(|&(_, &p)| p == NONE).map(|(i, _)| (base + i) as u32).collect()
+            } else {
+                vec![]
+            };
             self.arena.append(seg, tok_base, root_parent);
             return (base, roots);
         }
         let a = &mut self.arena;
-        a.head.reserve(n);
-        a.parent.reserve(n);
-        a.size.reserve(n);
-        a.tok_lo.reserve(n);
-        a.tok_hi.reserve(n);
-        a.payload.reserve(n);
+        let cols = [&mut a.head, &mut a.parent, &mut a.size, &mut a.tok_lo, &mut a.tok_hi, &mut a.payload];
         // SAFETY: capacity was reserved; chunks write disjoint ranges of the spare capacity.
-        let (head, parent, size, tok_lo, tok_hi, payload) = unsafe {
-            (
-                RawSlice::new(a.head.as_mut_ptr().add(base), n),
-                RawSlice::new(a.parent.as_mut_ptr().add(base), n),
-                RawSlice::new(a.size.as_mut_ptr().add(base), n),
-                RawSlice::new(a.tok_lo.as_mut_ptr().add(base), n),
-                RawSlice::new(a.tok_hi.as_mut_ptr().add(base), n),
-                RawSlice::new(a.payload.as_mut_ptr().add(base), n),
-            )
-        };
+        let [head, parent, size, tok_lo, tok_hi, payload] = cols.map(|v| {
+            v.reserve(n);
+            RawSlice::new(unsafe { v.as_mut_ptr().add(base) }, n)
+        });
         let n_chunks = n.div_ceil(CHUNK);
-        let mut chunk_roots: Vec<Vec<u32>> = vec![vec![]; n_chunks];
+        let mut chunk_roots: Vec<Vec<u32>> = if collect_roots { vec![vec![]; n_chunks] } else { vec![] };
         let root_ptr = SyncSlotPtr::new(chunk_roots.as_mut_ptr());
         self.pool.for_each_claimed(n_chunks, 0, |c| {
             let lo = c * CHUNK;
@@ -153,7 +91,9 @@ impl Expander {
                 for (off, (d, &p)) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]).enumerate() {
                     if p == NONE {
                         *d = root_parent;
-                        local_roots.push((base + lo + off) as u32);
+                        if collect_roots {
+                            local_roots.push((base + lo + off) as u32);
+                        }
                     } else {
                         *d = p.wrapping_add(base32);
                     }
@@ -166,24 +106,19 @@ impl Expander {
                         *d = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(tok_base) } else { pl };
                     }
                 }
-                root_ptr.write(c, local_roots);
+                if collect_roots {
+                    root_ptr.write(c, local_roots);
+                }
             }
         });
         let a = &mut self.arena;
         // SAFETY: every node of `base..base + n` was written.
         unsafe {
-            a.head.set_len(base + n);
-            a.parent.set_len(base + n);
-            a.size.set_len(base + n);
-            a.tok_lo.set_len(base + n);
-            a.tok_hi.set_len(base + n);
-            a.payload.set_len(base + n);
+            for v in [&mut a.head, &mut a.parent, &mut a.size, &mut a.tok_lo, &mut a.tok_hi, &mut a.payload] {
+                v.set_len(base + n);
+            }
         }
-        let total_roots: usize = chunk_roots.iter().map(Vec::len).sum();
-        let mut roots = Vec::with_capacity(total_roots);
-        for r in chunk_roots {
-            roots.extend(r);
-        }
+        let roots = if collect_roots { chunk_roots.into_iter().flatten().collect() } else { vec![] };
         (base, roots)
     }
 
@@ -212,14 +147,7 @@ impl Expander {
             let results: Vec<ScanResult> = if n < PAR_CHUNKS || total_nodes < PAR_CHUNKS * CHUNK {
                 chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses)).collect()
             } else {
-                let mut out: Vec<ScanResult> = (0..n).map(|_| Default::default()).collect();
-                let slot_ptr = SyncSlotPtr::new(out.as_mut_ptr());
-                self.pool.for_each_claimed(n, PAR_CHUNKS, |c| {
-                    let r = self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses);
-                    // SAFETY: chunk `c` is claimed once and exclusively owns `out[c]`.
-                    unsafe { slot_ptr.write(c, r) };
-                });
-                out
+                self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses))
             };
             let mut any_kills = false;
             let mut evs: Vec<(u32, Ev)> = vec![];
@@ -296,18 +224,11 @@ impl Expander {
 
     /// Compiles the definitions, on the pool if there are enough of them.
     fn compile_decls(&self, decls: &[&MacroDecl]) -> Vec<Result<Program, crate::compile::CompileError>> {
-        let n = decls.len();
-        if n < 8 {
-            return decls.iter().map(|d| self.compile_decl(d)).collect();
+        if decls.len() < 8 {
+            decls.iter().map(|d| self.compile_decl(d)).collect()
+        } else {
+            self.par_map_blocks(decls.len(), 1, 256, |j| self.compile_decl(decls[j]))
         }
-        let mut slots: Vec<Option<Result<Program, crate::compile::CompileError>>> = (0..n).map(|_| None).collect();
-        let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
-        self.pool.for_each_claimed(n, 8, |j| {
-            let r = self.compile_decl(decls[j]);
-            // SAFETY: index `j` is claimed once and exclusively owns `slots[j]`.
-            unsafe { slot_ptr.write(j, Some(r)) };
-        });
-        slots.into_iter().map(Option::unwrap).collect()
     }
 
     /// Fused `#[cfg]` evaluation, node classification, and optional `EXTERN_CRATE`/`USE_TREE` collection over `lo..hi`,

@@ -19,28 +19,11 @@ use std::path::Path;
 use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuTimes};
-use crate::elf::{ElfConfig, compile_bytes_gpu, compile_collect_gpu, compile_gpu};
+use crate::elf::{ElfConfig, compile_collect_gpu};
 use crate::ir::ModuleBuf;
 
-/// High-level x86_64 target selector for `concorde-driver`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum X86Target {
-    LinuxGnu,
-    LinuxMusl,
-    Darwin,
-}
-
-/// Compile `m` to an `x86_64` Linux ELF64 executable file (GPU when `gpu` is `Some`, else CPU twin).
-pub fn compile_elf(
-    m: &mut ModuleBuf,
-    cfg: ElfConfig,
-    path: &str,
-    gpu: Option<&mut MetalContext>,
-) -> Result<CpuTimes, String> {
-    compile_gpu(m, cfg, path, gpu)
-}
-
-/// Same as [`compile_elf`], returning [`CompileError::Ops`] so `driver` can stub & retry cleanly.
+/// Compile `m` to an `x86_64` Linux ELF64 executable file (GPU when `gpu` is `Some`, else CPU twin),
+/// returning [`CompileError::Ops`] so `driver` can stub & retry cleanly.
 pub fn compile_elf_collect(
     m: &mut ModuleBuf,
     cfg: ElfConfig,
@@ -50,33 +33,8 @@ pub fn compile_elf_collect(
     compile_collect_gpu(m, cfg, path, gpu)
 }
 
-/// Compile `m` to an in-memory `x86_64` ELF64 executable (GPU when `gpu` is `Some`, else CPU twin).
-pub fn compile_elf_bytes(
-    m: &mut ModuleBuf,
-    cfg: ElfConfig,
-    gpu: Option<&mut MetalContext>,
-) -> Result<(Vec<u8>, CpuTimes), String> {
-    compile_bytes_gpu(m, cfg, gpu)
-}
-
-/// Compile `m` to a signed `x86_64-apple-darwin` Mach-O executable file (GPU when `gpu` is `Some`, else CPU twin).
-pub fn compile_macho(
-    m: &ModuleBuf,
-    path: &str,
-    dead_strip: bool,
-    strip_syms: bool,
-    gpu: Option<&mut MetalContext>,
-) -> Result<CpuTimes, String> {
-    match compile_macho_collect(m, path, dead_strip, strip_syms, gpu) {
-        Ok(tm) if !tm.dead_rejects.is_empty() => {
-            let _ = std::fs::remove_file(path);
-            Err(CompileError::Ops(tm.dead_rejects).message(m))
-        }
-        r => r.map_err(|e| e.message(m)),
-    }
-}
-
-/// Same as [`compile_macho`], returning [`CompileError::Ops`] so `driver` can stub & retry cleanly.
+/// Compile `m` to a signed `x86_64-apple-darwin` Mach-O executable file (GPU when `gpu` is `Some`, else CPU twin),
+/// returning [`CompileError::Ops`] so `driver` can stub & retry cleanly.
 pub fn compile_macho_collect(
     m: &ModuleBuf,
     path: &str,

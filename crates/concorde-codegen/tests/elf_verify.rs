@@ -4,6 +4,8 @@
 //! across both `EM_AARCH64` and `EM_X86_64` (GNU PIE, Musl PIE, Static-PIE `+crt-static`, and `cdylib` `.so`)
 //! without needing QEMU or a remote Linux host!
 
+mod common;
+
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::elf::{ElfArch, ElfConfig, compile_bytes, compile_bytes_gpu};
 use concorde_codegen::ir::{Caps, LPAD_CATCH, ModuleBuf, RelocTarget};
@@ -119,11 +121,59 @@ struct Expect<'a> {
     expect_lsda_count: usize,
 }
 
+impl<'a> Expect<'a> {
+    fn pie(arch: ElfArch, interp: Option<&'a str>, needed: &'a [&'a str]) -> Self {
+        Self {
+            arch,
+            is_shared: false,
+            interp,
+            expect_pie_flag: true,
+            expect_needed: needed,
+            expect_soname: None,
+            expect_func_exports: &[],
+            expect_data_exports: &[],
+            expect_tls: None,
+            expect_min_fdes: 1,
+            expect_lsda_count: 0,
+        }
+    }
+    fn shared(arch: ElfArch, needed: &'a [&'a str]) -> Self {
+        Self {
+            arch,
+            is_shared: true,
+            interp: None,
+            expect_pie_flag: false,
+            expect_needed: needed,
+            expect_soname: Some("libconcorde.so"),
+            expect_func_exports: &[],
+            expect_data_exports: &[],
+            expect_tls: None,
+            expect_min_fdes: 1,
+            expect_lsda_count: 0,
+        }
+    }
+    fn with_verify_exports(mut self, funcs: &'a [&'a str], data: &'a [&'a str]) -> Self {
+        self.expect_func_exports = funcs;
+        self.expect_data_exports = data;
+        self
+    }
+    fn with_tls_unwind(mut self, tls: (u64, u64), min_fdes: usize, lsdas: usize) -> Self {
+        self.expect_tls = Some(tls);
+        self.expect_min_fdes = min_fdes;
+        self.expect_lsda_count = lsdas;
+        self
+    }
+}
+
 struct VerifiedSummary {
     n_relative: usize,
     n_glob_dat: usize,
     n_fdes: usize,
     n_lsdas: usize,
+    e_entry: u64,
+    rx_range: (u64, u64),
+    undefs: Vec<String>,
+    relatives: Vec<(u64, u64)>,
 }
 
 /// Full local `ld-linux.so` + DWARF `.eh_frame_hdr` simulator.
@@ -332,9 +382,18 @@ fn simulate_ld_linux_and_unwind(elf: &[u8], ex: &Expect<'_>) -> VerifiedSummary 
     }
     assert!(gnu_lookup("__concorde_definitely_not_exported_symbol").is_none());
 
+    // Collect all UND dynamic symbol names before `symoffset`.
+    let mut undefs = Vec::with_capacity(symoffset.saturating_sub(1) as usize);
+    for idx in 1..symoffset as usize {
+        let s_at = symtab_off + 24 * idx;
+        assert_eq!(u16_le(elf, s_at + 6), 0, "expected UND symbol before symoffset");
+        undefs.push(cstr(dynstr, u32_le(elf, s_at) as usize).to_string());
+    }
+
     // 4. Simulate `.rela.dyn` relocation pass at non-zero ASLR slide `BASE = 0x5555_0000_0000`!
     let mut n_relative = 0usize;
     let mut n_glob_dat = 0usize;
+    let mut relatives = Vec::new();
     let (want_rel, want_glob) = match ex.arch {
         ElfArch::Aarch64 => (R_AARCH64_RELATIVE, R_AARCH64_GLOB_DAT),
         ElfArch::X86_64 => (R_X86_64_RELATIVE, R_X86_64_GLOB_DAT),
@@ -364,6 +423,7 @@ fn simulate_ld_linux_and_unwind(elf: &[u8], ex: &Expect<'_>) -> VerifiedSummary 
                 // Pre-relocation in-place word matches addend, and ASLR slide target is valid.
                 assert_eq!(u64_le(elf, slot_off), target, "in-place R_*_RELATIVE value mismatch at {r_off:#x}");
                 let _slid = ASLR_BASE.wrapping_add(target);
+                relatives.push((r_off, target));
                 n_relative += 1;
             } else if rtype == want_glob {
                 saw_non_rel = true;
@@ -514,7 +574,17 @@ fn simulate_ld_linux_and_unwind(elf: &[u8], ex: &Expect<'_>) -> VerifiedSummary 
     }
     assert_eq!(n_lsdas, ex.expect_lsda_count, "unexpected number of LSDAs in .eh_frame");
 
-    VerifiedSummary { n_relative, n_glob_dat, n_fdes: fde_count, n_lsdas }
+    let rx_seg = loads.iter().find(|s| (s.p_flags & PF_X) != 0).expect("no PF_X");
+    VerifiedSummary {
+        n_relative,
+        n_glob_dat,
+        n_fdes: fde_count,
+        n_lsdas,
+        e_entry,
+        rx_range: (rx_seg.p_vaddr, rx_seg.p_memsz),
+        undefs,
+        relatives,
+    }
 }
 
 fn build_verify_module(ctx: &MetalContext, as_shared: bool) -> ModuleBuf {
@@ -607,27 +677,18 @@ fn build_verify_module(ctx: &MetalContext, as_shared: bool) -> ModuleBuf {
 #[test]
 fn elf_verify_ld_linux_and_dwarf_unwind_aarch64_and_x86_64() {
     let mut ctx = MetalContext::empty().expect("MetalContext");
+    const GNU_NEEDED: &[&str] = &["libc.so.6", "libm.so.6", "libgcc_s.so.1"];
+    const ALL_FNS: &[&str] = &["verify_helper", "verify_leaf", "verify_entry_api"];
+    const DATA_EX: &[&str] = &["verify_table_data"];
 
     // 1. AArch64 Linux GNU PIE
     {
         let mut m = build_verify_module(&ctx, false);
         let (bytes, _) = compile_bytes(&mut m, ElfConfig::AARCH64_LINUX_GNU).expect("a64 gnu");
-        let sum = simulate_ld_linux_and_unwind(
-            &bytes,
-            &Expect {
-                arch: ElfArch::Aarch64,
-                is_shared: false,
-                interp: Some("/lib/ld-linux-aarch64.so.1"),
-                expect_pie_flag: true,
-                expect_needed: &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
-                expect_soname: None,
-                expect_func_exports: &["verify_helper", "verify_leaf", "verify_entry_api"],
-                expect_data_exports: &["verify_table_data"],
-                expect_tls: Some((16, 32)),
-                expect_min_fdes: 4,
-                expect_lsda_count: 2,
-            },
-        );
+        let ex = Expect::pie(ElfArch::Aarch64, Some("/lib/ld-linux-aarch64.so.1"), GNU_NEEDED)
+            .with_verify_exports(ALL_FNS, DATA_EX)
+            .with_tls_unwind((16, 32), 4, 2);
+        let sum = simulate_ld_linux_and_unwind(&bytes, &ex);
         assert!(sum.n_relative >= 4 && sum.n_glob_dat >= 2 && sum.n_fdes == 4 && sum.n_lsdas == 2);
     }
 
@@ -637,22 +698,10 @@ fn elf_verify_ld_linux_and_dwarf_unwind_aarch64_and_x86_64() {
         let (cpu_b, _) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("x86 gnu cpu");
         let (gpu_b, _) = compile_bytes_gpu(&mut m, ElfConfig::X86_64_LINUX_GNU, Some(&mut ctx)).expect("x86 gnu gpu");
         assert_eq!(gpu_b, cpu_b, "x86_64 Linux GNU PIE GPU != CPU!");
-        let sum = simulate_ld_linux_and_unwind(
-            &gpu_b,
-            &Expect {
-                arch: ElfArch::X86_64,
-                is_shared: false,
-                interp: Some("/lib64/ld-linux-x86-64.so.2"),
-                expect_pie_flag: true,
-                expect_needed: &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
-                expect_soname: None,
-                expect_func_exports: &["verify_helper", "verify_leaf", "verify_entry_api"],
-                expect_data_exports: &["verify_table_data"],
-                expect_tls: Some((16, 32)),
-                expect_min_fdes: 4,
-                expect_lsda_count: 2,
-            },
-        );
+        let ex = Expect::pie(ElfArch::X86_64, Some("/lib64/ld-linux-x86-64.so.2"), GNU_NEEDED)
+            .with_verify_exports(ALL_FNS, DATA_EX)
+            .with_tls_unwind((16, 32), 4, 2);
+        let sum = simulate_ld_linux_and_unwind(&gpu_b, &ex);
         assert!(sum.n_relative >= 4 && sum.n_glob_dat >= 2 && sum.n_fdes == 4 && sum.n_lsdas == 2);
     }
 
@@ -663,65 +712,25 @@ fn elf_verify_ld_linux_and_dwarf_unwind_aarch64_and_x86_64() {
     ] {
         let mut m = build_verify_module(&ctx, false);
         let (bytes, _) = compile_bytes(&mut m, cfg).expect("musl pie");
-        simulate_ld_linux_and_unwind(
-            &bytes,
-            &Expect {
-                arch: cfg.arch,
-                is_shared: false,
-                interp: Some(interp),
-                expect_pie_flag: true,
-                expect_needed: &["libc.so"],
-                expect_soname: None,
-                expect_func_exports: &["verify_helper", "verify_leaf"],
-                expect_data_exports: &["verify_table_data"],
-                expect_tls: Some((16, 32)),
-                expect_min_fdes: 4,
-                expect_lsda_count: 2,
-            },
-        );
+        let ex = Expect::pie(cfg.arch, Some(interp), &["libc.so"])
+            .with_verify_exports(&["verify_helper", "verify_leaf"], DATA_EX)
+            .with_tls_unwind((16, 32), 4, 2);
+        simulate_ld_linux_and_unwind(&bytes, &ex);
     }
 
     // 4. AArch64 & x86_64 Linux `.so` (`cdylib`, `e_entry == 0`, NO `PT_INTERP`, `DT_SONAME`, GPU == CPU on x86_64!)
     {
         let mut m = build_verify_module(&ctx, true);
         let (so_a64, _) = compile_elf_cdylib_bytes(&mut m, ElfConfig::AARCH64_LINUX_CDYLIB, None).expect("a64 .so");
-        simulate_ld_linux_and_unwind(
-            &so_a64,
-            &Expect {
-                arch: ElfArch::Aarch64,
-                is_shared: true,
-                interp: None,
-                expect_pie_flag: false,
-                expect_needed: &[],
-                expect_soname: Some("libconcorde.so"),
-                expect_func_exports: &["verify_helper", "verify_leaf", "verify_entry_api"],
-                expect_data_exports: &["verify_table_data"],
-                expect_tls: Some((16, 32)),
-                expect_min_fdes: 4,
-                expect_lsda_count: 2,
-            },
-        );
+        let ex_a64 = Expect::shared(ElfArch::Aarch64, &[]).with_verify_exports(ALL_FNS, DATA_EX).with_tls_unwind((16, 32), 4, 2);
+        simulate_ld_linux_and_unwind(&so_a64, &ex_a64);
 
         let (so_x86_cpu, _) = compile_elf_cdylib_bytes(&mut m, ElfConfig::X86_64_LINUX_CDYLIB, None).expect("x86 .so");
         let (so_x86_gpu, _) =
             compile_elf_cdylib_bytes(&mut m, ElfConfig::X86_64_LINUX_CDYLIB, Some(&mut ctx)).expect("x86 .so gpu");
         assert_eq!(so_x86_gpu, so_x86_cpu, "x86_64 .so GPU != CPU!");
-        simulate_ld_linux_and_unwind(
-            &so_x86_gpu,
-            &Expect {
-                arch: ElfArch::X86_64,
-                is_shared: true,
-                interp: None,
-                expect_pie_flag: false,
-                expect_needed: &[],
-                expect_soname: Some("libconcorde.so"),
-                expect_func_exports: &["verify_helper", "verify_leaf", "verify_entry_api"],
-                expect_data_exports: &["verify_table_data"],
-                expect_tls: Some((16, 32)),
-                expect_min_fdes: 4,
-                expect_lsda_count: 2,
-            },
-        );
+        let ex_x86 = Expect::shared(ElfArch::X86_64, &[]).with_verify_exports(ALL_FNS, DATA_EX).with_tls_unwind((16, 32), 4, 2);
+        simulate_ld_linux_and_unwind(&so_x86_gpu, &ex_x86);
     }
 
     // 5. AArch64 & x86_64 Static-PIE (`+crt-static`, 0 `PT_INTERP`, 0 `DT_NEEDED`, 0 `GLOB_DAT`, `RELATIVE`-only!)
@@ -730,216 +739,45 @@ fn elf_verify_ld_linux_and_dwarf_unwind_aarch64_and_x86_64() {
         m.entry_func = 3; // entry
         let cfg = ElfConfig { static_pie: true, ..base_cfg };
         let (bytes, _) = compile_bytes(&mut m, cfg).expect("static-pie");
-        let sum = simulate_ld_linux_and_unwind(
-            &bytes,
-            &Expect {
-                arch: cfg.arch,
-                is_shared: false,
-                interp: None,
-                expect_pie_flag: true,
-                expect_needed: &[],
-                expect_soname: None,
-                expect_func_exports: &["verify_helper", "verify_leaf", "verify_entry_api"],
-                expect_data_exports: &["verify_table_data"],
-                expect_tls: Some((16, 32)),
-                expect_min_fdes: 4,
-                expect_lsda_count: 2,
-            },
-        );
+        let ex = Expect::pie(cfg.arch, None, &[]).with_verify_exports(ALL_FNS, DATA_EX).with_tls_unwind((16, 32), 4, 2);
+        let sum = simulate_ld_linux_and_unwind(&bytes, &ex);
         assert_eq!(sum.n_glob_dat, 0, "static-PIE must have 0 GLOB_DAT relocs");
         assert!(sum.n_relative >= 4, "static-PIE must still emit RELATIVE relocs");
     }
 }
 
-/// Extract all undefined (`st_shndx == 0`) dynamic symbol names, `R_*_RELATIVE` pairs, `e_entry`, and `(rx_vaddr, rx_memsz)`.
-fn parse_dynsym_undefs_and_relatives(elf: &[u8]) -> (Vec<String>, Vec<(u64, u64)>, u64, (u64, u64)) {
-    let e_entry = u64_le(elf, 24);
-    let e_phoff = u64_le(elf, 32) as usize;
-    let e_phentsize = u16_le(elf, 54) as usize;
-    let e_phnum = u16_le(elf, 56) as usize;
-    let mut loads = Vec::new();
-    let mut dyn_seg = None;
-    for i in 0..e_phnum {
-        let p = e_phoff + i * e_phentsize;
-        let ph = Phdr {
-            p_type: u32_le(elf, p),
-            p_flags: u32_le(elf, p + 4),
-            p_offset: u64_le(elf, p + 8),
-            p_vaddr: u64_le(elf, p + 16),
-            p_filesz: u64_le(elf, p + 32),
-            p_memsz: u64_le(elf, p + 40),
-            p_align: u64_le(elf, p + 48),
-        };
-        if ph.p_type == PT_LOAD {
-            loads.push(ph);
-        } else if ph.p_type == PT_DYNAMIC {
-            dyn_seg = Some(ph);
-        }
-    }
-    let rx_seg = loads.iter().find(|s| (s.p_flags & PF_X) != 0).expect("no PF_X");
-    let rx_range = (rx_seg.p_vaddr, rx_seg.p_memsz);
-    let v2o = |va: u64| -> usize {
-        for s in &loads {
-            if va >= s.p_vaddr && va < s.p_vaddr + s.p_filesz {
-                return (s.p_offset + (va - s.p_vaddr)) as usize;
-            }
-        }
-        panic!("vaddr {va:#x} outside PT_LOAD");
-    };
-    let dseg = dyn_seg.expect("no PT_DYNAMIC");
-    let mut strtab = 0u64;
-    let mut strsz = 0usize;
-    let mut symtab = 0u64;
-    let mut rela = 0u64;
-    let mut relasz = 0usize;
-    let mut gnu_hash_va = 0u64;
-    let mut dpos = v2o(dseg.p_vaddr);
-    while dpos + 16 <= v2o(dseg.p_vaddr) + dseg.p_filesz as usize {
-        let tag = u64_le(elf, dpos);
-        let val = u64_le(elf, dpos + 8);
-        dpos += 16;
-        match tag {
-            DT_NULL => break,
-            DT_STRTAB => strtab = val,
-            DT_STRSZ => strsz = val as usize,
-            DT_SYMTAB => symtab = val,
-            DT_RELA => rela = val,
-            DT_RELASZ => relasz = val as usize,
-            DT_GNU_HASH => gnu_hash_va = val,
-            _ => {}
-        }
-    }
-    let symoffset = u32_le(elf, v2o(gnu_hash_va) + 4) as usize;
-    let str_slice = &elf[v2o(strtab)..v2o(strtab) + strsz];
-    let mut undefs = Vec::new();
-    let sym_base = v2o(symtab);
-    for idx in 1..symoffset {
-        let at = sym_base + idx * 24;
-        let name_off = u32_le(elf, at) as usize;
-        let shndx = u16_le(elf, at + 6);
-        assert_eq!(shndx, 0, "expected UND symbol before symoffset");
-        undefs.push(cstr(str_slice, name_off).to_string());
-    }
-    let mut relatives = Vec::new();
-    if relasz > 0 {
-        let rbase = v2o(rela);
-        for i in 0..(relasz / 24) {
-            let at = rbase + i * 24;
-            let r_offset = u64_le(elf, at);
-            let r_info = u64_le(elf, at + 8);
-            let r_type = (r_info & 0xFFFF_FFFF) as u32;
-            let r_addend = i64_le(elf, at + 16) as u64;
-            if r_type == R_AARCH64_RELATIVE || r_type == R_X86_64_RELATIVE {
-                relatives.push((r_offset, r_addend));
-            }
-        }
-    }
-    (undefs, relatives, e_entry, rx_range)
-}
-
 #[test]
 fn elf_verify_dso_handle_cdylib_needed_musl_unwind_and_static_pie_entry() {
     let ctx = MetalContext::empty().expect("MetalContext");
-
-    let build_mod = |is_shared: bool| -> ModuleBuf {
-        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
-        let imp_dso = m.import("__dso_handle");
-        let imp_bt = m.import("_Unwind_Backtrace");
-        let imp_del = m.import("_Unwind_DeleteException");
-        let imp_rel = m.import("_Unwind_GetDataRelBase");
-        let imp_res = m.import("_Unwind_Resume");
-        let imp_write = m.import("write");
-        let f = m.declare_func();
-        {
-            let mut b = FuncBuilder::new(&mut m, f, 0);
-            let _ = b.block();
-            let dso = b.slot(TY_PTR);
-            b.got_addr(dso, imp_dso);
-            let zero = b.konst_new(TY_I64, 0);
-            let _ = b.call_ext(imp_bt, &[(TY_I64, zero), (TY_PTR, dso)], Some(TY_I64));
-            let _ = b.call_ext(imp_del, &[(TY_PTR, dso)], None);
-            let _ = b.call_ext(imp_rel, &[(TY_PTR, dso)], Some(TY_I64));
-            let _ = b.call_ext(imp_write, &[(TY_I64, zero), (TY_PTR, dso), (TY_I64, zero)], Some(TY_I64));
-            let c = b.konst_new(TY_I64, 0);
-            let trap_bb = b.new_block();
-            let ok_bb = b.new_block();
-            b.jmp_nz(c, trap_bb);
-            b.br(ok_bb);
-            b.place(trap_bb);
-            let _ = b.call_ext(imp_res, &[(TY_PTR, dso)], None);
-            b.br(ok_bb);
-            b.place(ok_bb);
-            let r = b.konst_new(TY_I32, 0);
-            b.ret_val(TY_I32, r);
-            b.finish();
-        }
-        if is_shared {
-            m.entry_func = u32::MAX;
-            m.add_export("ffi_entry", f);
-        } else {
-            m.entry_func = f.0;
-        }
-        m
-    };
+    const GNU_NEEDED: &[&str] = &["libc.so.6", "libm.so.6", "libgcc_s.so.1"];
 
     // 1. GNU PIE (AArch64 + x86_64): ZERO `UND __dso_handle`, self-pointer RELATIVE in `.data` + GOT RELATIVE.
     for (cfg, interp) in [
         (ElfConfig::AARCH64_LINUX_GNU, "/lib/ld-linux-aarch64.so.1"),
         (ElfConfig::X86_64_LINUX_GNU, "/lib64/ld-linux-x86-64.so.2"),
     ] {
-        let mut m = build_mod(false);
+        let mut m = common::build_dso_unwind_module(&ctx, false, "ffi_entry");
         let (bytes, _) = compile_bytes(&mut m, cfg).expect("gnu pie");
-        simulate_ld_linux_and_unwind(
-            &bytes,
-            &Expect {
-                arch: cfg.arch,
-                is_shared: false,
-                interp: Some(interp),
-                expect_pie_flag: true,
-                expect_needed: &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
-                expect_soname: None,
-                expect_func_exports: &[],
-                expect_data_exports: &[],
-                expect_tls: None,
-                expect_min_fdes: 1,
-                expect_lsda_count: 0,
-            },
-        );
-        let (undefs, rels, _, _) = parse_dynsym_undefs_and_relatives(&bytes);
-        assert!(!undefs.iter().any(|s| s == "__dso_handle"), "GNU PIE must not import __dso_handle: {undefs:?}");
-        assert!(undefs.iter().any(|s| s == "_Unwind_Backtrace"), "GNU PIE keeps _Unwind_* dynamic via libgcc_s");
-        // Verify self-pointing `.data` `__dso_handle` (`r_offset == r_addend`) AND its GOT entry pointing to it.
-        let self_rel = rels.iter().find(|&&(off, add)| off == add).expect("missing self-pointing __dso_handle RELATIVE");
+        let sum = simulate_ld_linux_and_unwind(&bytes, &Expect::pie(cfg.arch, Some(interp), GNU_NEEDED));
+        assert!(!sum.undefs.iter().any(|s| s == "__dso_handle"), "GNU PIE must not import __dso_handle: {:?}", sum.undefs);
+        assert!(sum.undefs.iter().any(|s| s == "_Unwind_Backtrace"), "GNU PIE keeps _Unwind_* dynamic via libgcc_s");
+        let self_rel = sum.relatives.iter().find(|&&(off, add)| off == add).expect("missing self-pointing __dso_handle RELATIVE");
         assert!(
-            rels.iter().any(|&(off, add)| off != self_rel.0 && add == self_rel.0),
-            "missing GOT RELATIVE pointing to __dso_handle {:#x}: {rels:?}",
-            self_rel.0
+            sum.relatives.iter().any(|&(off, add)| off != self_rel.0 && add == self_rel.0),
+            "missing GOT RELATIVE pointing to __dso_handle {:#x}: {:?}",
+            self_rel.0,
+            sum.relatives
         );
     }
 
     // 2. GNU `cdylib` (AArch64 + x86_64): `DT_NEEDED` includes `libgcc_s.so.1` + `libm.so.6` + `libc.so.6`, ZERO `UND __dso_handle`.
     for cfg in [ElfConfig::AARCH64_LINUX_CDYLIB, ElfConfig::X86_64_LINUX_CDYLIB] {
-        let mut m = build_mod(true);
+        let mut m = common::build_dso_unwind_module(&ctx, true, "ffi_entry");
         let (bytes, _) = compile_elf_cdylib_bytes(&mut m, cfg, None).expect("cdylib");
-        simulate_ld_linux_and_unwind(
-            &bytes,
-            &Expect {
-                arch: cfg.arch,
-                is_shared: true,
-                interp: None,
-                expect_pie_flag: false,
-                expect_needed: &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
-                expect_soname: Some("libconcorde.so"),
-                expect_func_exports: &["ffi_entry"],
-                expect_data_exports: &[],
-                expect_tls: None,
-                expect_min_fdes: 1,
-                expect_lsda_count: 0,
-            },
-        );
-        let (undefs, _, _, _) = parse_dynsym_undefs_and_relatives(&bytes);
-        assert!(!undefs.iter().any(|s| s == "__dso_handle"), "cdylib must not import __dso_handle: {undefs:?}");
-        assert!(undefs.iter().any(|s| s == "_Unwind_Backtrace"), "cdylib resolves _Unwind_* via libgcc_s.so.1");
+        let ex = Expect::shared(cfg.arch, GNU_NEEDED).with_verify_exports(&["ffi_entry"], &[]);
+        let sum = simulate_ld_linux_and_unwind(&bytes, &ex);
+        assert!(!sum.undefs.iter().any(|s| s == "__dso_handle"), "cdylib must not import __dso_handle: {:?}", sum.undefs);
+        assert!(sum.undefs.iter().any(|s| s == "_Unwind_Backtrace"), "cdylib resolves _Unwind_* via libgcc_s.so.1");
     }
 
     // 3. `LinuxMusl` PIE (AArch64 + x86_64): `DT_NEEDED: ["libc.so"]` ONLY (NO `libgcc_s.so.1`),
@@ -948,34 +786,23 @@ fn elf_verify_dso_handle_cdylib_needed_musl_unwind_and_static_pie_entry() {
         (ElfConfig::AARCH64_LINUX_MUSL, "/lib/ld-musl-aarch64.so.1"),
         (ElfConfig::X86_64_LINUX_MUSL, "/lib/ld-musl-x86_64.so.1"),
     ] {
-        let mut m = build_mod(false);
+        let mut m = common::build_dso_unwind_module(&ctx, false, "ffi_entry");
         let (bytes, _) = compile_bytes(&mut m, cfg).expect("musl pie");
-        simulate_ld_linux_and_unwind(
-            &bytes,
-            &Expect {
-                arch: cfg.arch,
-                is_shared: false,
-                interp: Some(interp),
-                expect_pie_flag: true,
-                expect_needed: &["libc.so"],
-                expect_soname: None,
-                expect_func_exports: &[],
-                expect_data_exports: &[],
-                expect_tls: None,
-                expect_min_fdes: 1,
-                expect_lsda_count: 0,
-            },
-        );
-        let (undefs, rels, _, (rx_vaddr, rx_memsz)) = parse_dynsym_undefs_and_relatives(&bytes);
-        assert!(!undefs.iter().any(|s| s == "__dso_handle"), "musl PIE must not import __dso_handle: {undefs:?}");
+        let sum = simulate_ld_linux_and_unwind(&bytes, &Expect::pie(cfg.arch, Some(interp), &["libc.so"]));
+        assert!(!sum.undefs.iter().any(|s| s == "__dso_handle"), "musl PIE must not import __dso_handle: {:?}", sum.undefs);
         assert!(
-            !undefs.iter().any(|s| s.starts_with("_Unwind_")),
-            "musl PIE must resolve _Unwind_* locally (0 UND _Unwind_*): {undefs:?}"
+            !sum.undefs.iter().any(|s| s.starts_with("_Unwind_")),
+            "musl PIE must resolve _Unwind_* locally (0 UND _Unwind_*): {:?}",
+            sum.undefs
         );
-        // 4 `_Unwind_*` GOT slots must have RELATIVE targets strictly inside the `PF_X` `.text` segment.
-        let text_rels: Vec<u64> =
-            rels.iter().filter(|&&(_, add)| add >= rx_vaddr && add < rx_vaddr + rx_memsz).map(|&(_, a)| a).collect();
-        assert_eq!(text_rels.len(), 4, "expected 4 musl _Unwind_* GOT RELATIVE entries into .text: {rels:?}");
+        let (rx_vaddr, rx_memsz) = sum.rx_range;
+        let text_rels: Vec<u64> = sum
+            .relatives
+            .iter()
+            .filter(|&&(_, add)| add >= rx_vaddr && add < rx_vaddr + rx_memsz)
+            .map(|&(_, a)| a)
+            .collect();
+        assert_eq!(text_rels.len(), 4, "expected 4 musl _Unwind_* GOT RELATIVE entries into .text: {:?}", sum.relatives);
         let stub_base = *text_rels.iter().min().unwrap();
         assert!(text_rels.contains(&stub_base), "missing +0 (_URC_END_OF_STACK) stub");
         assert!(text_rels.contains(&(stub_base + 8)), "missing +8 (zero) stub");
@@ -988,12 +815,16 @@ fn elf_verify_dso_handle_cdylib_needed_musl_unwind_and_static_pie_entry() {
         m.entry_func = 3;
         let cfg = ElfConfig { static_pie: true, ..base_cfg };
         let (bytes, _) = compile_bytes(&mut m, cfg).expect("static-pie");
-        let (undefs, rels, e_entry, (rx_vaddr, _)) = parse_dynsym_undefs_and_relatives(&bytes);
-        assert!(undefs.is_empty(), "static-PIE must have 0 UND syms: {undefs:?}");
-        assert!(rels.len() >= 4, "static-PIE must have RELATIVE relocs");
+        let ex = Expect::pie(cfg.arch, None, &[])
+            .with_verify_exports(&["verify_helper", "verify_leaf", "verify_entry_api"], &["verify_table_data"])
+            .with_tls_unwind((16, 32), 4, 2);
+        let sum = simulate_ld_linux_and_unwind(&bytes, &ex);
+        assert!(sum.undefs.is_empty(), "static-PIE must have 0 UND syms: {:?}", sum.undefs);
+        assert!(sum.relatives.len() >= 4, "static-PIE must have RELATIVE relocs");
         assert_eq!(
-            e_entry, rx_vaddr,
-            "static-PIE e_entry ({e_entry:#x}) must point to self-relocating trampoline at text_vaddr ({rx_vaddr:#x})"
+            sum.e_entry, sum.rx_range.0,
+            "static-PIE e_entry ({:#x}) must point to self-relocating trampoline at text_vaddr ({:#x})",
+            sum.e_entry, sum.rx_range.0
         );
     }
 }

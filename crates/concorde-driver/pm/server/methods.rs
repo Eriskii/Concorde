@@ -94,20 +94,16 @@ impl Server<'_> {
                     self.put_lit(w, kind, hashes, sym, suffix, cs);
                 } else {
                     self.begin_ask(1).str(s);
-                    let b = self.send_ask();
-                    {
-                        let mut a = R::new(&b);
+                    self.ask_reply(|me, a| {
                         if a.u8() == 0 {
                             let (kind, hashes, sym, suffix) = (a.u8(), a.u8(), a.str(), a.opt_str());
                             w.u8(0);
-                            let cs = self.call_site;
-                            self.put_lit(w, kind, hashes, sym, suffix, cs);
+                            me.put_lit(w, kind, hashes, sym, suffix, me.call_site);
                         } else {
                             w.u8(1);
                             w.str(a.str());
                         }
-                    }
-                    self.recycle_ask(b);
+                    });
                 }
             }
             // emit_diagnostic
@@ -128,17 +124,14 @@ impl Server<'_> {
             8 => {
                 let ts = self.get(r.u32())?;
                 put_stream(self.begin_ask(5), &ts);
-                let b = self.send_ask();
-                {
-                    let mut a = R::new(&b);
+                self.ask_reply(|me, a| {
                     if a.u8() == 0 {
                         w.u8(0);
-                        self.put_ts_h(w, get_stream(&mut a));
+                        me.put_ts_h(w, get_stream(a));
                     } else {
                         w.u8(1);
                     }
-                }
-                self.recycle_ask(b);
+                });
             }
             // ts_from_str
             9 => {
@@ -150,18 +143,15 @@ impl Server<'_> {
                     let q = self.begin_ask(0);
                     q.str(s);
                     put_sp(q, cs);
-                    let b = self.send_ask();
-                    {
-                        let mut a = R::new(&b);
+                    self.ask_reply(|me, a| {
                         if a.u8() == 0 {
                             w.u8(0);
-                            self.put_ts_h(w, get_stream(&mut a));
+                            me.put_ts_h(w, get_stream(a));
                         } else {
                             w.u8(1);
                             w.str(a.str());
                         }
-                    }
-                    self.recycle_ask(b);
+                    });
                 }
             }
             // ts_to_string
@@ -330,17 +320,14 @@ impl Server<'_> {
                     w.str(s);
                 } else {
                     self.begin_ask(3).str(s);
-                    let b = self.send_ask();
-                    {
-                        let mut a = R::new(&b);
+                    self.ask_reply(|_, a| {
                         if a.u8() == 0 {
                             w.u8(0);
                             w.str(a.str());
                         } else {
                             w.u8(1);
                         }
-                    }
-                    self.recycle_ask(b);
+                    });
                 }
             }
         }

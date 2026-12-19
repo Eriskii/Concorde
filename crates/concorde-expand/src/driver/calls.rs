@@ -156,37 +156,25 @@ impl Expander {
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         self.prescan_uses();
         let mut calls: Vec<BodyCall> = vec![];
-        if nodes.len() < 4 * RESOLVE_BLOCK {
+        let found: Vec<Found> = if nodes.len() < 4 * RESOLVE_BLOCK {
             let mut memo = super::scope::ResolveCtxMemo::default();
-            for node in nodes {
-                match self.found(node, &mut memo) {
-                    Found::Skip => {}
-                    Found::Later => self.body_pending.push(node),
-                    Found::Call(c) => calls.push(c),
-                }
-            }
+            nodes.iter().map(|&node| self.found(node, &mut memo)).collect()
         } else {
             // Resolved on the pool into disjoint slots (zero mutexes), then taken in node order.
-            let n = nodes.len();
-            let mut found: Vec<Found> = (0..n).map(|_| Found::Skip).collect();
-            let slot_ptr = SyncSlotPtr::new(found.as_mut_ptr());
-            let n_blocks = n.div_ceil(RESOLVE_BLOCK);
-            self.par_each(n_blocks, n_blocks * PAR_PER_BLOCK, |b| {
-                let lo_i = b * RESOLVE_BLOCK;
-                let hi_i = (lo_i + RESOLVE_BLOCK).min(n);
-                let mut memo = super::scope::ResolveCtxMemo::default();
-                for idx in lo_i..hi_i {
-                    let f = self.found(nodes[idx], &mut memo);
-                    // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `found`.
-                    unsafe { slot_ptr.write(idx, f) };
-                }
-            });
-            for (node, f) in nodes.into_iter().zip(found) {
-                match f {
-                    Found::Skip => {}
-                    Found::Later => self.body_pending.push(node),
-                    Found::Call(c) => calls.push(c),
-                }
+            let n_blocks = nodes.len().div_ceil(RESOLVE_BLOCK);
+            self.par_map_blocks_with(
+                nodes.len(),
+                RESOLVE_BLOCK,
+                n_blocks * PAR_PER_BLOCK,
+                super::scope::ResolveCtxMemo::default,
+                |memo, idx| self.found(nodes[idx], memo),
+            )
+        };
+        for (node, f) in nodes.into_iter().zip(found) {
+            match f {
+                Found::Skip => {}
+                Found::Later => self.body_pending.push(node),
+                Found::Call(c) => calls.push(c),
             }
         }
         // Doc comments in `macro_rules!` arguments as `#[doc = ..]` attributes (`docs_as_attrs`), copied before the
@@ -241,107 +229,87 @@ impl Expander {
                         jobs.push((c.node, c.m, arm, self.last_format.take()));
                         st.invocations += 1;
                     }
-                    Err(msg) => {
-                        if self.toks.len() > start {
-                            self.truncate_toks(start);
-                        }
-                        self.diags.push(Diag { node: c.node, msg });
-                        st.failed += 1;
-                    }
+                    Err(msg) => self.fail_call(c.node, start, msg, &mut st.failed),
                 }
             }
             st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
         } else {
-        // Builtins look symbols up while they are planned.
-        self.syms.prepare(&self.src);
-        let mut k = 0;
-        // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits all of them in order. When an earlier call
-        // shifts `hyg.ctx.len()` (e.g. an eager `concat!(m!(), ..)` or proc macro), subsequent pre-planned calls
-        // rebase their synthesized context base in parallel during `flush` instead of mutating plans serially.
-        while k < calls.len() {
-            let t = std::time::Instant::now();
-            let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
-            let (mut plans, bases) = self.plan_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)], k, &pm_pre);
-            drop(span);
-            st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
-            st.planned_passes += 1;
-            let t = std::time::Instant::now();
-            let span = concorde_cpu::trace::span("bodies: commit macro calls");
-            let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(plans.len());
-            let mut end = self.toks.len();
-            let from = k;
-            for (i, c) in calls[from..from + plans.len()].iter().enumerate() {
-                let global_i = from + i;
-                k += 1;
-                let start = end;
-                self.last_format = None;
-                let r = if self.pm_is(c.m) {
-                    // A proc macro: flush prior outputs, then commit the pre-batched result (or run in place).
-                    self.flush(&mut placed, end);
-                    let r = if let Some((decl, out)) = pm_pre.remove(&global_i) {
-                        self.pm_commit_body_batched(c.node, c.attr, decl, out).map(|_| 0)
+            // Builtins look symbols up while they are planned.
+            self.syms.prepare(&self.src);
+            let mut k = 0;
+            // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits all of them in order. When an earlier call
+            // shifts `hyg.ctx.len()` (e.g. an eager `concat!(m!(), ..)` or proc macro), subsequent pre-planned calls
+            // rebase their synthesized context base in parallel during `flush` instead of mutating plans serially.
+            while k < calls.len() {
+                let t = std::time::Instant::now();
+                let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
+                let (mut plans, bases) = self.plan_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)], k, &pm_pre);
+                drop(span);
+                st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
+                st.planned_passes += 1;
+                let t = std::time::Instant::now();
+                let span = concorde_cpu::trace::span("bodies: commit macro calls");
+                let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(plans.len());
+                let mut end = self.toks.len();
+                let from = k;
+                for (i, c) in calls[from..from + plans.len()].iter().enumerate() {
+                    let global_i = from + i;
+                    k += 1;
+                    let start = end;
+                    self.last_format = None;
+                    let r = if self.pm_is(c.m) {
+                        // A proc macro: flush prior outputs, then commit the pre-batched result (or run in place).
+                        self.flush(&mut placed, end);
+                        let r = if let Some((decl, out)) = pm_pre.remove(&global_i) {
+                            self.pm_commit_body_batched(c.node, c.attr, decl, out).map(|_| 0)
+                        } else {
+                            match c.attr {
+                                NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
+                                attr => self.pm_body_attr_run(c.node, c.m, attr, c.call.args).map(|_| 0),
+                            }
+                        };
+                        end = self.toks.len();
+                        r
+                    } else if self.macros[c.m as usize].builtin != 0 {
+                        match plans[i].take() {
+                            Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
+                                self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
+                            }
+                            _ => self.expand_in_place(c.m, &c.call, None, false, &mut placed, &mut end),
+                        }
                     } else {
-                        match c.attr {
-                            NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
-                            attr => self.pm_body_attr_run(c.node, c.m, attr, c.call.args).map(|_| 0),
+                        let base = self.begin_rules(c.m, &c.call);
+                        match plans[i].take() {
+                            Some(CallPlan::Rules(Planned::Done { arm, plan })) => {
+                                end += plan.n_tok as usize;
+                                placed.push((start, Placed::Rules(plan, bases[i], base)));
+                                Ok(arm)
+                            }
+                            _ => {
+                                st.serial_rules += 1;
+                                self.expand_in_place(c.m, &c.call, Some(base), false, &mut placed, &mut end)
+                            }
                         }
                     };
-                    end = self.toks.len();
-                    r
-                } else if self.macros[c.m as usize].builtin != 0 {
-                    match plans[i].take() {
-                        Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
-                            self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
+                    match r {
+                        Ok(arm) => {
+                            starts.push(start as u32);
+                            entries.push(c.entry);
+                            jobs.push((c.node, c.m, arm, self.last_format.take()));
+                            st.invocations += 1;
                         }
-                        _ => {
-                            // Not planned (`cfg_select!`, `include!`, the `asm!`s) or eager macro arguments: in place.
-                            self.flush(&mut placed, end);
-                            let r = self.expand_call(c.m, &c.call, None, false);
-                            end = self.toks.len();
-                            r
+                        Err(msg) => {
+                            self.fail_call(c.node, start, msg, &mut st.failed);
+                            end = start;
                         }
-                    }
-                } else {
-                    let base = self.begin_rules(c.m, &c.call);
-                    match plans[i].take() {
-                        Some(CallPlan::Rules(Planned::Done { arm, plan })) => {
-                            end += plan.n_tok as usize;
-                            placed.push((start, Placed::Rules(plan, bases[i], base)));
-                            Ok(arm)
-                        }
-                        _ => {
-                            st.serial_rules += 1;
-                            self.flush(&mut placed, end);
-                            let r = self.expand_call(c.m, &c.call, Some(base), false);
-                            end = self.toks.len();
-                            r
-                        }
-                    }
-                };
-                match r {
-                    Ok(arm) => {
-                        starts.push(start as u32);
-                        entries.push(c.entry);
-                        jobs.push((c.node, c.m, arm, self.last_format.take()));
-                        st.invocations += 1;
-                    }
-                    Err(msg) => {
-                        // Only a call expanded in place has tokens out (`end` then is the buffer's end).
-                        if self.toks.len() > start {
-                            self.truncate_toks(start);
-                        }
-                        end = start;
-                        self.diags.push(Diag { node: c.node, msg });
-                        st.failed += 1;
                     }
                 }
+                drop(span);
+                let span = concorde_cpu::trace::span("bodies: write macro outputs");
+                self.flush(&mut placed, end);
+                drop(span);
+                st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
             }
-            drop(span);
-            let span = concorde_cpu::trace::span("bodies: write macro outputs");
-            self.flush(&mut placed, end);
-            drop(span);
-            st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
-        }
         }
         if jobs.is_empty() {
             return Ok(());
@@ -432,16 +400,8 @@ impl Expander {
             starts[j] = dst as u32;
             let copy = |t: &mut Toks, src_lo: usize, src_hi: usize, dst: &mut usize| {
                 let len = src_hi - src_lo;
-                if len == 0 {
-                    return;
-                }
-                if *dst != src_lo {
-                    t.kind.copy_within(src_lo..src_hi, *dst);
-                    t.flags.copy_within(src_lo..src_hi, *dst);
-                    t.lo.copy_within(src_lo..src_hi, *dst);
-                    t.hi.copy_within(src_lo..src_hi, *dst);
-                    t.aux.copy_within(src_lo..src_hi, *dst);
-                    t.ctx.copy_within(src_lo..src_hi, *dst);
+                if len > 0 && *dst != src_lo {
+                    t.copy_within(src_lo..src_hi, *dst);
                 }
                 *dst += len;
             };
@@ -556,26 +516,17 @@ impl Expander {
         }
         self.syms.prepare(&self.src);
         // Blocks of 64 kept round 0's builtins on four threads (0.5 ms each).
-        const BLOCK: usize = 8;
-        let n_blocks = calls.len().div_ceil(BLOCK);
-        let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
-        let slot_ptr = SyncSlotPtr::new(plans.as_mut_ptr());
-        self.par_each(n_blocks, calls.len(), |b| {
-            let lo_i = b * BLOCK;
-            let hi_i = (lo_i + BLOCK).min(calls.len());
-            for i in lo_i..hi_i {
-                let (_, m, call) = calls[i];
-                let id = self.macros[m as usize].builtin;
-                if id == builtins::BI_INCLUDE {
-                    let r = builtins::read_include(self, &call);
-                    // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `plans`.
-                    unsafe { slot_ptr.write(i, Some(CallPlan::Include(r))) };
-                } else if !builtins::is_item(id) {
-                    let mut p = BuiltinPlan::new(bases[i]);
-                    let r = builtins::plan_builtin(self, m, id, &call, &mut p);
-                    // SAFETY: block `b` exclusively owns `lo_i..hi_i` in `plans`.
-                    unsafe { slot_ptr.write(i, Some(CallPlan::Builtin(p, r))) };
-                }
+        let plans = self.par_map_blocks(calls.len(), 8, calls.len(), |i| {
+            let (_, m, call) = calls[i];
+            let id = self.macros[m as usize].builtin;
+            if id == builtins::BI_INCLUDE {
+                Some(CallPlan::Include(builtins::read_include(self, &call)))
+            } else if !builtins::is_item(id) {
+                let mut p = BuiltinPlan::new(bases[i]);
+                let r = builtins::plan_builtin(self, m, id, &call, &mut p);
+                Some(CallPlan::Builtin(p, r))
+            } else {
+                None
             }
         });
         // Batch-lex all successfully pre-read `include!()` files in one `CpuLexer` call (1 pool job + 1 `Regions`
@@ -654,10 +605,7 @@ impl Expander {
                             t.hi.extend(ohi.iter().map(|&x| x.wrapping_add(shift)));
                             t.aux.reserve(n);
                             for (&k, &a) in okind.iter().zip(oaux) {
-                                let mapped = if k == kind::IDENT
-                                    || k == kind::LIFETIME
-                                    || (kind::is_lit(k) && a != NO_SYM)
-                                {
+                                let mapped = if Toks::is_sym(k, a) {
                                     let id = a as usize;
                                     let mut g = sym_map[id];
                                     if g == NONE {
@@ -687,13 +635,7 @@ impl Expander {
                     r
                 }
                 Some(CallPlan::Include(Err(msg))) => Err(msg),
-                _ => {
-                    // Not planned (the item-position builtins) or planned for another context base: in place.
-                    self.flush(&mut placed, end);
-                    let r = self.expand_call(m, &call, None, true);
-                    end = self.toks.len();
-                    r
-                }
+                _ => self.expand_in_place(m, &call, None, true, &mut placed, &mut end),
             };
             match r {
                 Ok(arm) => {
@@ -702,12 +644,8 @@ impl Expander {
                     st.invocations += 1;
                 }
                 Err(msg) => {
-                    if self.toks.len() > start {
-                        self.truncate_toks(start);
-                    }
+                    self.fail_call(node, start, msg, &mut st.failed);
                     end = start;
-                    self.diags.push(Diag { node, msg });
-                    st.failed += 1;
                 }
             }
         }
@@ -717,6 +655,29 @@ impl Expander {
         {
             self.push_bg_drop(std::thread::spawn(move || drop((out, inc_bytes))));
         }
+    }
+
+    fn fail_call(&mut self, node: u32, start: usize, msg: String, failed: &mut usize) {
+        if self.toks.len() > start {
+            self.truncate_toks(start);
+        }
+        self.diags.push(Diag { node, msg });
+        *failed += 1;
+    }
+
+    fn expand_in_place(
+        &mut self,
+        m: u32,
+        call: &Call,
+        base: Option<u32>,
+        in_items: bool,
+        placed: &mut Vec<(usize, Placed)>,
+        end: &mut usize,
+    ) -> Result<u32, String> {
+        self.flush(placed, *end);
+        let r = self.expand_call(m, call, base, in_items);
+        *end = self.toks.len();
+        r
     }
 
     /// Applies a pre-planned builtin's side effects and queues its tokens at `start` (or drops them on error).

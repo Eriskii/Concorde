@@ -39,20 +39,9 @@ fn oracle_dir(name: &str) -> Option<std::path::PathBuf> {
     cmd.args(["--crate-name", name, "--edition=2024"]).arg(lib.join(format!("{name}/src/lib.rs")));
     cmd.args(["--crate-type", "lib", "-C", "embed-bitcode=no", "--check-cfg", "cfg(docsrs,test)"]);
     cmd.args([
-        "--target",
-        "aarch64-apple-darwin",
-        "-C",
-        "strip=debuginfo",
-        "-Z",
-        "force-unstable-if-unmarked",
-        "--cap-lints",
-        "allow",
-    ]);
-    cmd.args([
-        "--check-cfg",
-        "cfg(feature, values(any()))",
-        "--check-cfg",
-        "cfg(no_global_oom_handling, no_rc, no_sync, backtrace_in_libstd)",
+        "--target", "aarch64-apple-darwin", "-C", "strip=debuginfo", "-Z", "force-unstable-if-unmarked",
+        "--cap-lints", "allow", "--check-cfg", "cfg(feature, values(any()))",
+        "--check-cfg", "cfg(no_global_oom_handling, no_rc, no_sync, backtrace_in_libstd)",
     ]);
     match name {
         "core" => {}
@@ -69,19 +58,8 @@ fn oracle_dir(name: &str) -> Option<std::path::PathBuf> {
             cmd.args(["--cfg", "backtrace_in_libstd"]);
             cmd.arg("--extern").arg(format!("priv:compiler_builtins={}", ext("compiler_builtins")));
             for n in [
-                "addr2line",
-                "alloc",
-                "cfg_if",
-                "core",
-                "hashbrown",
-                "libc",
-                "miniz_oxide",
-                "object",
-                "panic_abort",
-                "panic_unwind",
-                "rustc_demangle",
-                "std_detect",
-                "unwind",
+                "addr2line", "alloc", "cfg_if", "core", "hashbrown", "libc", "miniz_oxide",
+                "object", "panic_abort", "panic_unwind", "rustc_demangle", "std_detect", "unwind",
             ] {
                 cmd.arg("--extern").arg(format!("{n}={}", ext(n)));
             }

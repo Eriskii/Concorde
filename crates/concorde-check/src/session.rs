@@ -47,6 +47,10 @@ impl Drop for Session<'_> {
     }
 }
 
+fn empty_tcx() -> Tcx {
+    Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1)
+}
+
 /// `Session::check_sig_consts` without a session, for a thread of the check's own (`exec::run_typed_shared`'s
 /// `after`): the consts checked as one wave into `tcx`, with the param env table `envs` when it is not installed in `w`
 /// (as the check's workers read it); `Session::put_sig_consts` takes the results. The interner ends as
@@ -66,8 +70,7 @@ pub fn check_sig_consts_on(
         return vec![];
     }
     let keys: Vec<(u32, u32)> = bodies.iter().map(|b| (b.def, b.sig_len)).collect();
-    let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
-    let t = std::mem::replace(tcx, spare);
+    let t = std::mem::replace(tcx, empty_tcx());
     let lang = Lang::new(f);
     let refs: Vec<&crate::ast::Body> = bodies.iter().collect();
     let solver = match envs {
@@ -85,12 +88,11 @@ pub fn check_sig_consts_on(
 
 impl<'w> Session<'w> {
     pub fn new(f: &'w Facts, w: &'w World) -> Session<'w> {
-        let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
         Session {
             f,
             w,
             lang: Lang::new(f),
-            spare: Some(spare),
+            spare: Some(empty_tcx()),
             typed: Arc::default(),
             closures: Arc::default(),
             sig_consts: Arc::default(),
@@ -183,13 +185,8 @@ impl<'w> Session<'w> {
         }
     }
 
-    /// Takes the results of a batch check (type ids already in the lowering interner) and closes the session.
-    pub fn fill(&mut self, typed: Vec<TypedBody>) {
-        self.fill_on(typed, 1);
-    }
-
-    /// `fill`, with the results moved into their `Arc`s on `threads` threads (a serial pass took about 3 ms of the
-    /// 4 for std hello's 54k results).
+    /// Takes the results of a batch check (type ids already in the lowering interner), moves them into `Arc`s on
+    /// `threads` threads, and closes the session.
     pub fn fill_on(&mut self, mut typed: Vec<TypedBody>, threads: usize) {
         let arcs: Vec<Arc<TypedBody>> = if threads <= 1 {
             typed.into_iter().map(Arc::new).collect()
@@ -230,12 +227,11 @@ impl<'w> Session<'w> {
     /// Another session over the same typed bodies (for a lowering shard on another thread): shares the bodies and
     /// `on_demand` checker, with its own `missing` set, `local_typed` cache, and reused on-demand solver/scratch.
     pub fn share(&self) -> Session<'w> {
-        let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
         Session {
             f: self.f,
             w: self.w,
             lang: self.lang.clone(),
-            spare: Some(spare),
+            spare: Some(empty_tcx()),
             typed: self.typed.clone(),
             closures: self.closures.clone(),
             sig_consts: self.sig_consts.clone(),
@@ -248,23 +244,6 @@ impl<'w> Session<'w> {
             od_cache: ShardCheckCache::default(),
             is_root: false,
         }
-    }
-
-    /// Checks `bodies` (prepared) as one wave over `tcx` (the interner all type ids live in) and records the results.
-    pub fn check(&mut self, tcx: &mut Tcx, bodies: Vec<crate::ast::Body>) {
-        if bodies.is_empty() {
-            return;
-        }
-        let t0 = std::time::Instant::now();
-        let out = self.run_wave(tcx, &bodies);
-        let (map, clos) = (Arc::make_mut(&mut self.typed), Arc::make_mut(&mut self.closures));
-        for tb in out {
-            for c in &tb.closures {
-                clos.insert(c.def, (tb.def, c.node));
-            }
-            map.insert(tb.def, Arc::new(tb));
-        }
-        self.ms += t0.elapsed().as_secs_f64() * 1e3;
     }
 }
 

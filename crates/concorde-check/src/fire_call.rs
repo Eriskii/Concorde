@@ -158,23 +158,13 @@ impl Chk<'_> {
             tk::FN_DEF => {
                 let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
                 let fargs = copy_list(self.list_ref(e[2]), &mut fargs_stack, &mut fargs_heap);
-                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
                 // A delegated fn's call of a callee that takes `self`, with a target: the target's tail is the
                 // receiver, adjusted toward the callee alone (`prep/deleg.rs`).
                 let recv = b.fl(g - base) & crate::prep::deleg_body::F_DELEG_CALL != 0
                     && !args.is_empty()
                     && self.f.deleg.get(&self.bi[bi].def).is_some_and(|x| x.method && x.target);
                 let pick = if recv {
-                    let at = self.ty[(base + args[0]) as usize];
-                    let rs = self.shallow(at);
-                    if self.is_infer(rs) && self.phase == 0 {
-                        return Fire::Wait;
-                    }
-                    let rr = self.resolve(at);
-                    let (steps, stuck) = self.autoderef(bi, rr);
-                    if stuck && self.phase == 0 {
-                        return Fire::Wait;
-                    }
+                    let Some(steps) = self.deleg_autoderef(bi, base + args[0]) else { return Fire::Wait };
                     match self.probe_fixed(bi, e[1], steps) {
                         Some(p) => Some(p),
                         None if self.phase >= 2 => {
@@ -197,16 +187,7 @@ impl Chk<'_> {
                         if !ms.get(j).copied().unwrap_or(false) || 1 + j >= decl.len() {
                             continue;
                         }
-                        let at = self.ty[(base + a) as usize];
-                        let rs = self.shallow(at);
-                        if self.is_infer(rs) && self.phase == 0 {
-                            return Fire::Wait;
-                        }
-                        let rr = self.resolve(at);
-                        let (steps, stuck) = self.autoderef(bi, rr);
-                        if stuck && self.phase == 0 {
-                            return Fire::Wait;
-                        }
+                        let Some(steps) = self.deleg_autoderef(bi, base + a) else { return Fire::Wait };
                         let want = self.s.tcx.subst(decl[1 + j], &p.pbind);
                         let want = self.resolve(want);
                         if self.s.tcx.flags(want)
@@ -220,15 +201,13 @@ impl Chk<'_> {
                         }
                     }
                 }
-                let sig = if ctor { self.ctor_sig(bi, e[1], fargs) } else { self.inst_sig(bi, e[1], fargs) };
-                let Some((ins, out)) = sig else { return Fire::Done };
-                let variadic = !ctor && self.is_variadic(e[1]);
+                let Some((ins, out, hdr, ctor)) = self.fn_def_call_sig(bi, e[1], fargs) else { return Fire::Done };
                 if let Some(p) = pick {
                     self.unify(ins[0], p.adjusted);
                     self.record_receiver_adjust(base + args[0], &p);
                     if mapped.is_empty() {
-                        let hdr = if variadic { concorde_ty::consts::fnh::VARIADIC } else { 0 };
-                        self.call_args(bi, g, &args[1..], &ins[1..], out, hdr);
+                        let variadic = hdr & concorde_ty::consts::fnh::VARIADIC;
+                        self.call_args(bi, g, &args[1..], &ins[1..], out, variadic);
                         return Fire::Done;
                     }
                     for (j, &a) in args.iter().enumerate().skip(1) {
@@ -246,8 +225,6 @@ impl Chk<'_> {
                     return Fire::Done;
                 }
                 let n0 = self.pend.len();
-                let hdr = if ctor { 0 } else { self.sig_hdr(e[1]) };
-                let hdr = if variadic { hdr | concorde_ty::consts::fnh::VARIADIC } else { hdr };
                 // `#[rustc_legacy_const_generics(1)]` (`vshrn_n_u16(a, 4)`): the arguments at those positions are the
                 // fn's const generic arguments, typed as its const parameters (the lowering evaluates them).
                 let facts = self.f;
@@ -315,9 +292,7 @@ impl Chk<'_> {
                 Fire::Done
             }
             tk::FN_PTR => {
-                let (mut l_stack, mut l_heap) = ([0u32; 10], Vec::new());
-                let l = copy_list(self.list_ref(e[1]), &mut l_stack, &mut l_heap);
-                self.call_args(bi, g, args, &l[1..l.len() - 1], l[l.len() - 1], l[0]);
+                self.call_fn_ptr(bi, g, args, e[1]);
                 Fire::Done
             }
             tk::CLOSURE => {
@@ -343,13 +318,42 @@ impl Chk<'_> {
                 }
                 Fire::Done
             }
-            tk::REF | tk::REF_MUT if self.callable_through_ref(e[1]) => {
-                // `(&f)(x)`, `(&mut f)(x)`: call through the reference's target when it is directly callable.
-                let inner = self.ent(e[1]);
-                let _ = inner;
-                self.overloaded_call(i, h, args)
-            }
             _ => self.overloaded_call(i, h, args),
+        }
+    }
+
+    /// Autoderefs a delegated-call receiver/mapped argument (`None` if Phase 0 should wait on inference).
+    fn deleg_autoderef(&mut self, bi: usize, ga: u32) -> Option<Vec<(u32, bool)>> {
+        let at = self.ty[ga as usize];
+        let rs = self.shallow(at);
+        if self.is_infer(rs) && self.phase == 0 {
+            return None;
+        }
+        let rr = self.resolve(at);
+        let (steps, stuck) = self.autoderef(bi, rr);
+        (!(stuck && self.phase == 0)).then_some(steps)
+    }
+
+    fn fn_def_call_sig(&mut self, bi: usize, def: u32, fargs: &[u32]) -> Option<(Vec<u32>, u32, u32, bool)> {
+        let ctor = matches!(self.w.kind(def), dk::STRUCT | dk::VARIANT);
+        let (ins, out) = if ctor { self.ctor_sig(bi, def, fargs)? } else { self.inst_sig(bi, def, fargs)? };
+        let hdr = if ctor { 0 } else { self.sig_hdr(def) };
+        Some((ins.to_vec(), out, hdr, ctor))
+    }
+
+    fn call_fn_ptr(&mut self, bi: usize, node: u32, args: &[u32], list_id: u32) {
+        let (mut l_stack, mut l_heap) = ([0u32; 10], Vec::new());
+        let l = copy_list(self.list_ref(list_id), &mut l_stack, &mut l_heap);
+        self.call_args(bi, node, args, &l[1..l.len() - 1], l[l.len() - 1], l[0]);
+    }
+
+    fn record_overloaded_derefs(&mut self, bi: usize, node: u32, steps: &[bool]) {
+        if let Some(last) = steps.iter().rposition(|&ov| ov) {
+            let base = self.bi[bi].base;
+            let callee = base + self.bodies[bi].first_kid(node - base).unwrap();
+            for &ov in &steps[..=last] {
+                self.record_adj(callee, Adj::Deref { overloaded: ov });
+            }
         }
     }
 
@@ -357,10 +361,6 @@ impl Chk<'_> {
     fn own_fn_impl(&mut self, bi: usize, t: u32) -> bool {
         let v = self.fresh();
         !matches!(self.solve_trait(bi, self.lang.fn_once, &[t, v], false), Status::No | Status::Err)
-    }
-
-    fn callable_through_ref(&mut self, _t: u32) -> bool {
-        false
     }
 
     /// The inputs of a fn pointer, a fn item or a closure whose signature is known (`None` for other callees).
@@ -374,9 +374,7 @@ impl Chk<'_> {
             tk::FN_DEF => {
                 let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
                 let fargs = copy_list(self.list_ref(e[2]), &mut fargs_stack, &mut fargs_heap);
-                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, e[1], fargs) } else { self.inst_sig(bi, e[1], fargs) };
-                sig.map(|(ins, _)| ins.to_vec())
+                self.fn_def_call_sig(bi, e[1], fargs).map(|(ins, _, _, _)| ins)
             }
             tk::CLOSURE => {
                 let a = self.list(e[2]);
@@ -414,13 +412,6 @@ impl Chk<'_> {
     pub fn sig_hdr(&self, def: u32) -> u32 {
         let t = self.w.ty_of.get(def as usize).copied().unwrap_or(0);
         if t == 0 || self.s.tcx.kind(t) != tk::FN_PTR { 0 } else { self.s.tcx.list(self.s.tcx.ent(t)[1])[0] }
-    }
-
-    fn is_variadic(&self, def: u32) -> bool {
-        let t = self.w.ty_of[def as usize];
-        t != 0
-            && self.s.tcx.kind(t) == tk::FN_PTR
-            && self.s.tcx.list(self.s.tcx.ent(t)[1])[0] & concorde_ty::consts::fnh::VARIADIC != 0
     }
 
     /// `f(args)` where `f: Fn*(A..) -> R`: select the trait, project `FnOnce::Output`.
@@ -516,41 +507,20 @@ impl Chk<'_> {
             tup = self.tuple(&ats);
         }
         // A call through references/boxes/`Deref` to a fn pointer or fn item that does not implement `Fn*`
-        // (`unsafe fn(...)`, `extern "C" fn(...)`, C-variadic fn — e.g. Bevy's `(runner)(...)` where `runner:
-        // &ObserverRunner` = `&unsafe fn(...)`): call its signature directly instead of failing `Fn*` selection.
+        // (`unsafe fn(...)`, `extern "C" fn(...)`, C-variadic fn): call its signature directly.
         if chosen.is_none() && !sync_may {
             let ce = self.ent(callee_ty);
             if ce[0] == tk::FN_PTR {
-                let (mut l_stack, mut l_heap) = ([0u32; 10], Vec::new());
-                let l = copy_list(self.list_ref(ce[1]), &mut l_stack, &mut l_heap);
-                self.call_args(bi, p.node, args, &l[1..l.len() - 1], l[l.len() - 1], l[0]);
-                if let Some(last) = steps.iter().rposition(|&ov| ov) {
-                    let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
-                    for &ov in &steps[..=last] {
-                        self.record_adj(callee, Adj::Deref { overloaded: ov });
-                    }
-                }
+                self.call_fn_ptr(bi, p.node, args, ce[1]);
+                self.record_overloaded_derefs(bi, p.node, &steps);
                 return Fire::Done;
             }
             if ce[0] == tk::FN_DEF {
                 let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
                 let fargs = copy_list(self.list_ref(ce[2]), &mut fargs_stack, &mut fargs_heap);
-                let ctor = matches!(self.w.kind(ce[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, ce[1], fargs) } else { self.inst_sig(bi, ce[1], fargs) };
-                if let Some((ins, out)) = sig {
-                    let hdr = if ctor { 0 } else { self.sig_hdr(ce[1]) };
-                    let hdr = if !ctor && self.is_variadic(ce[1]) {
-                        hdr | concorde_ty::consts::fnh::VARIADIC
-                    } else {
-                        hdr
-                    };
+                if let Some((ins, out, hdr, _)) = self.fn_def_call_sig(bi, ce[1], fargs) {
                     self.call_args(bi, p.node, args, &ins, out, hdr);
-                    if let Some(last) = steps.iter().rposition(|&ov| ov) {
-                        let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
-                        for &ov in &steps[..=last] {
-                            self.record_adj(callee, Adj::Deref { overloaded: ov });
-                        }
-                    }
+                    self.record_overloaded_derefs(bi, p.node, &steps);
                     return Fire::Done;
                 }
             }
@@ -580,13 +550,7 @@ impl Chk<'_> {
         }
         // The callee's derefs up to its last overloaded one are its adjustments (the lowering applies them, then
         // peels the rest).
-        if let Some(last) = steps.iter().rposition(|&ov| ov) {
-            let callee = base + self.bodies[bi].first_kid(p.node - base).unwrap();
-            for &ov in &steps[..=last] {
-                self.record_adj(callee, Adj::Deref { overloaded: ov });
-            }
-        }
-        let _ = k::E_CALL;
+        self.record_overloaded_derefs(bi, p.node, &steps);
         Fire::Done
     }
 }

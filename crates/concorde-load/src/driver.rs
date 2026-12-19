@@ -18,12 +18,9 @@ use std::time::Instant;
 /// loader runs (`LoadOptions::stream` off, a custom parser, or the fallback).
 pub struct Loader {
     pool: Pool,
-    lex_threads: usize,
-    parse_threads: usize,
+    threads: usize,
     lexer: OnceLock<CpuLexer>,
     parser: OnceLock<Arc<dyn HeaderParser>>,
-    /// A parser that is not the CPU one: the streaming loader cannot be used.
-    custom_parser: bool,
     /// Reusable streaming-loader worker state (`LexWorker` + `LoadWorker` megabyte buffers), checked out for one
     /// `load_stream` run and returned on completion (zero reaper OS thread, warm mappings across runs).
     stream_workers: Mutex<Option<crate::stream::StreamWorkers>>,
@@ -55,43 +52,21 @@ impl Loader {
     /// `threads` threads in the pool, and in each of the level-by-level loader's two pools if they are started (0:
     /// `cores - 2` clamped to `2..=16`, or exact pinned count).
     pub fn new(threads: usize) -> Result<Self, String> {
-        Ok(Self::build(thread_count(threads), thread_count(threads), None))
-    }
-
-    /// Different thread counts for the lexer pool (also used for the level-by-level loader's own passes) and the
-    /// parser pool: their idle threads spin after a job, so a big parser pool competes with the lexer's threads
-    /// between levels. The streaming loader's pool has `lex_threads`.
-    pub fn with_threads(lex_threads: usize, parse_threads: usize) -> Result<Self, String> {
-        Ok(Self::build(thread_count(lex_threads), thread_count(parse_threads), None))
-    }
-
-    /// With any header parser (the seam in `parser.rs`); loads level by level.
-    pub fn with_parser(threads: usize, parser: Box<dyn HeaderParser>) -> Self {
-        Self::build(thread_count(threads), thread_count(threads), Some(parser.into()))
-    }
-
-    fn build(lex_threads: usize, parse_threads: usize, parser: Option<Arc<dyn HeaderParser>>) -> Self {
-        let custom_parser = parser.is_some();
-        let cell = OnceLock::new();
-        if let Some(p) = parser {
-            let _ = cell.set(p);
-        }
-        let mut cfg = PoolConfig::new(lex_threads);
+        let n = thread_count(threads);
+        let mut cfg = PoolConfig::new(n);
         if !concorde_cpu::is_beside() {
             cfg.qos = Some(concorde_cpu::Qos::UserInitiated);
         }
-        Loader {
+        Ok(Loader {
             // The streaming loader runs one job on the pool; its workers park right after it (the pool's default),
             // so they take no cores from the stages that follow the load. `thread_count(0)` leaves 2 P-cores free for
             // Metal boot while the load workers run at `UserInitiated` instead of throttling onto E-cores.
             pool: Pool::with_config(cfg),
-            lex_threads,
-            parse_threads,
+            threads: n,
             lexer: OnceLock::new(),
-            parser: cell,
-            custom_parser,
+            parser: OnceLock::new(),
             stream_workers: Mutex::new(None),
-        }
+        })
     }
 
     /// The streaming loader's pool.
@@ -131,7 +106,7 @@ impl Loader {
 
     /// The CPU lexer of the level-by-level loader (started on first use).
     pub fn lexer(&self) -> &CpuLexer {
-        self.lexer.get_or_init(|| CpuLexer::new(self.lex_threads))
+        self.lexer.get_or_init(|| CpuLexer::new(self.threads))
     }
 
     pub fn parser(&self) -> &dyn HeaderParser {
@@ -140,7 +115,7 @@ impl Loader {
 
     fn parser_cell(&self) -> &Arc<dyn HeaderParser> {
         self.parser
-            .get_or_init(|| Arc::new(CpuHeaderParser::new(self.parse_threads).expect("the grammar of the CPU parser")))
+            .get_or_init(|| Arc::new(CpuHeaderParser::new(self.threads).expect("the grammar of the CPU parser")))
     }
 
     pub(crate) fn parser_arc(&self) -> Arc<dyn HeaderParser> {
@@ -229,7 +204,7 @@ impl Loader {
                 inflight: None,
             },
         };
-        let stream = ld.st.opts.stream && !self.custom_parser;
+        let stream = ld.st.opts.stream;
         if !stream {
             ld.syms.prefault();
         }

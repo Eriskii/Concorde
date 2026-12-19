@@ -20,7 +20,6 @@ use crate::matcher::match_arm;
 use super::jobs::SyncSlotPtr;
 use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry, write_plan_raw};
 use concorde_lex::cpu::CpuLexer;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What one staged leaf is made of.
 enum Piece {
@@ -79,6 +78,22 @@ const LEX_THREADS: usize = 6;
 
 fn deferred_err(e: ExpandError) -> String {
     format!("deferred body: {e:?}")
+}
+
+#[inline]
+fn is_sym_tok(k: u8, a: u32) -> bool {
+    k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM)
+}
+
+fn group_runs<T, K: PartialEq>(items: &[T], key: impl Fn(&T) -> K) -> Vec<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = vec![];
+    for (j, item) in items.iter().enumerate() {
+        match groups.last_mut() {
+            Some(g) if key(&items[g.0]) == key(item) => g.1 = j + 1,
+            _ => groups.push((j, j + 1)),
+        }
+    }
+    groups
 }
 
 /// A batch of leaves planned for staging (`Expander::plan_stage`): what each piece is made of and how many tokens it
@@ -215,20 +230,8 @@ impl Expander {
             };
             Some((entry, piece))
         };
-        const BLOCK: usize = 4096;
         let n_leaves = leaves.len();
-        let mut found: Vec<Classified> = (0..n_leaves).map(|_| None).collect();
-        let slot_ptr = SyncSlotPtr::new(found.as_mut_ptr());
-        let n_blocks = n_leaves.div_ceil(BLOCK);
-        self.par_each(n_blocks, n_leaves / 64, |b| {
-            let lo = b * BLOCK;
-            let hi = (lo + BLOCK).min(n_leaves);
-            for i in lo..hi {
-                let c = classify(leaves[i]);
-                // SAFETY: block `b` exclusively owns `lo..hi` in `found`.
-                unsafe { slot_ptr.write(i, c) };
-            }
-        });
+        let found = self.par_map_blocks(n_leaves, 4096, n_leaves / 64, |i| classify(leaves[i]));
         let mut pieces: Vec<Piece> = Vec::with_capacity(n_leaves);
         st.entries.reserve(n_leaves);
         st.order.reserve(n_leaves);
@@ -318,46 +321,29 @@ impl Expander {
             })
             .collect();
         jobs.sort_unstable();
-        let mut groups: Vec<(usize, usize)> = vec![];
-        for (j, &(exp, _)) in jobs.iter().enumerate() {
-            match groups.last_mut() {
-                Some(g) if jobs[g.0].0 == exp => g.1 = j + 1,
-                _ => groups.push((j, j + 1)),
-            }
-        }
+        let groups = group_runs(&jobs, |j| j.0);
         const GROUP_BLOCK: usize = 32;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
-        let mut blocks: Vec<Vec<(usize, Result<PlanOut, String>)>> = (0..n_blocks).map(|_| Vec::new()).collect();
-        let blk_ptr = SyncSlotPtr::new(blocks.as_mut_ptr());
-        let next = AtomicUsize::new(0);
-        let work = |_id: usize| {
+        let blocks = self.par_map_blocks(n_blocks, 1, groups.len(), |b| {
             with_worker_scratch(|scr| {
-                loop {
-                    let b = next.fetch_add(1, Ordering::Relaxed);
-                    if b >= n_blocks {
-                        break;
+                let g_lo = b * GROUP_BLOCK;
+                let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
+                let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
+                for &(lo, hi) in &groups[g_lo..g_hi] {
+                    let e = self.expansions[jobs[lo].0 as usize];
+                    let tab = self.match_expansion(&e, scr);
+                    for &(_, i) in &jobs[lo..hi] {
+                        let Piece::Plan(d) = pieces[i] else { unreachable!() };
+                        let r = match &tab {
+                            Ok(()) => self.plan_region(d, &e, &scr.tab),
+                            Err(msg) => Err(msg.clone()),
+                        };
+                        local.push((i, r));
                     }
-                    let g_lo = b * GROUP_BLOCK;
-                    let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
-                    let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
-                    for &(lo, hi) in &groups[g_lo..g_hi] {
-                        let e = self.expansions[jobs[lo].0 as usize];
-                        let tab = self.match_expansion(&e, scr);
-                        for &(_, i) in &jobs[lo..hi] {
-                            let Piece::Plan(d) = pieces[i] else { unreachable!() };
-                            let r = match &tab {
-                                Ok(()) => self.plan_region(d, &e, &scr.tab),
-                                Err(msg) => Err(msg.clone()),
-                            };
-                            local.push((i, r));
-                        }
-                    }
-                    // SAFETY: block `b` is claimed once and exclusively owns `blocks[b]`.
-                    unsafe { blk_ptr.write(b, local) };
                 }
-            });
-        };
-        self.par(groups.len(), &work);
+                local
+            })
+        });
         let mut out: Vec<Option<PlanOut>> = (0..pieces.len()).map(|_| None).collect();
         let mut first_err: Option<(usize, String)> = None;
         for blk in blocks {
@@ -425,13 +411,7 @@ impl Expander {
             })
             .collect();
         jobs.sort_unstable_by_key(|&(item, _, j)| (item, j));
-        let mut groups: Vec<(usize, usize)> = vec![];
-        for (x, &(item, _, _)) in jobs.iter().enumerate() {
-            match groups.last_mut() {
-                Some(g) if jobs[g.0].0 == item => g.1 = x + 1,
-                _ => groups.push((x, x + 1)),
-            }
-        }
+        let groups = group_runs(&jobs, |j| j.0);
         const GROUP_BLOCK: usize = 32;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
         let mut ordered: Vec<Option<Result<String, String>>> = (0..which.len()).map(|_| None).collect();
@@ -503,7 +483,6 @@ impl Expander {
         // Resolve every dynamic lexer symbol once against `self.syms` (`Symbols::peek`), then scan tokens once to
         // record only unknown symbols per text in first-occurrence order (avoids repeating `syms.peek` / `FxSet`
         // lookups across thousands of derived bodies and avoids contending on `self.pool`).
-        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         let first_dyn = concorde_lex::sym::FIRST_DYNAMIC;
         let n_syms = out.symbol_count();
         let mut sym_known: Vec<Option<u32>> = vec![None; n_syms];
@@ -531,7 +510,7 @@ impl Expander {
                     let a = oaux[q];
                     if a >= first_dyn
                         && a != NO_SYM
-                        && is_sym(okind[q], a)
+                        && is_sym_tok(okind[q], a)
                         && sym_known[a as usize].is_none()
                         && seen_gen[a as usize] != gen_id
                     {
@@ -616,7 +595,6 @@ impl Expander {
     ) {
         let base = self.toks.len();
         let (src, cols) = Cols::spare_with_src(&mut self.toks, total);
-        let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
         let n_blocks = pieces.len().div_ceil(WRITE_BLOCK);
         self.par_each(n_blocks, n_blocks, |blk| {
             for i in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(pieces.len()) {
@@ -660,7 +638,7 @@ impl Expander {
                                 *dst = src_hi + shift;
                             }
                             for ((&kd, &a), dst) in okind[t0..t1].iter().zip(&oaux[t0..t1]).zip(daux.iter_mut()) {
-                                let a = if is_sym(kd, a) { map[a as usize] } else { a };
+                                let a = if is_sym_tok(kd, a) { map[a as usize] } else { a };
                                 *dst = if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a };
                             }
                         }
@@ -668,15 +646,7 @@ impl Expander {
                 }
             }
         });
-        let t = &mut self.toks;
         // SAFETY: every token of `base..base + total` was written by exactly one piece.
-        unsafe {
-            t.kind.set_len(base + total);
-            t.flags.set_len(base + total);
-            t.lo.set_len(base + total);
-            t.hi.set_len(base + total);
-            t.aux.set_len(base + total);
-            t.ctx.set_len(base + total);
-        }
+        unsafe { self.toks.set_len(base + total) };
     }
 }

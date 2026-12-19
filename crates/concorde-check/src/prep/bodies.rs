@@ -94,22 +94,9 @@ pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
         }
         out
     };
-    let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
-    let parts: Vec<Vec<(u32, u32)>> = if n < 65_536 || pieces == 1 {
-        vec![scan(0, n)]
-    } else {
-        let per = n.div_ceil(pieces);
-        let scan_ref = &scan;
-        std::thread::scope(|sc| {
-            let hs: Vec<_> = (1..pieces)
-                .map(|p| sc.spawn(move || scan_ref((p * per).min(n), ((p + 1) * per).min(n))))
-                .collect();
-            let mut out = Vec::with_capacity(pieces);
-            out.push(scan_ref(0, per.min(n)));
-            out.extend(hs.into_iter().map(|h| h.join().expect("items_by_tok chunk")));
-            out
-        })
-    };
+    let pieces = if n < 65_536 { 1 } else { concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4) };
+    let per = n.div_ceil(pieces);
+    let parts = par_index_on(true, pieces, pieces, |p| scan((p * per).min(n), ((p + 1) * per).min(n)));
     let total: usize = parts.iter().map(Vec::len).sum();
     let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total, Default::default());
     for part in parts {
@@ -250,14 +237,11 @@ pub fn resolve_flat(
                 cpu: Vec<usize>,
             }
             const REC_CHUNK: usize = 256;
-            let n = out.bodies.len();
             let leaf_rec = &src.leaf_rec;
             let merged_old = w.merged_old;
             let defs = &sworld.defs;
             let has_blocks = !facts.block_traits.is_empty();
-            let n_chunks = n.div_ceil(REC_CHUNK);
-            let n_threads = threads.max(1).min(n_chunks.max(1));
-            let apply_slice = |base: usize, bs: &mut [Body], ls: &[u32], buf: &mut Vec<(u32, u32)>| {
+            let parts = par_body_leaf_chunks(false, &mut out.bodies, &leaf_of, REC_CHUNK, threads, |base, bs, ls, buf| {
                 let mut sum = ChunkSummary::default();
                 for (j, (b, &leaf)) in bs.iter_mut().zip(ls.iter()).enumerate() {
                     sum.inner_items += b.n_items as usize;
@@ -278,30 +262,7 @@ pub fn resolve_flat(
                     }
                 }
                 sum
-            };
-            let parts: Vec<ChunkSummary> = if n_threads == 1 {
-                let mut buf = Vec::with_capacity(256);
-                vec![apply_slice(0, &mut out.bodies, &leaf_of, &mut buf)]
-            } else {
-                let work =
-                    std::sync::Mutex::new(out.bodies.chunks_mut(REC_CHUNK).zip(leaf_of.chunks(REC_CHUNK)).enumerate());
-                let results: std::sync::Mutex<Vec<(usize, ChunkSummary)>> =
-                    std::sync::Mutex::new(Vec::with_capacity(n_chunks));
-                on_threads(false, n_threads, &|| {
-                    let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
-                    let mut local: Vec<(usize, ChunkSummary)> = Vec::new();
-                    loop {
-                        let Some((ci, (bodies_c, leaves_c))) = work.lock().unwrap().next() else { break };
-                        local.push((ci, apply_slice(ci * REC_CHUNK, bodies_c, leaves_c, &mut buf)));
-                    }
-                    if !local.is_empty() {
-                        results.lock().unwrap().extend(local);
-                    }
-                });
-                let mut parts = results.into_inner().unwrap();
-                parts.sort_unstable_by_key(|p| p.0);
-                parts.into_iter().map(|(_, p)| p).collect()
-            };
+            });
             for p in parts {
                 out.inner_items += p.inner_items;
                 out.bodies_with_items += p.bodies_with_items;
@@ -577,7 +538,12 @@ const BLOCK: usize = 64;
 /// user of the pool that must not wait for it (the bodies' take beside the tables' serial tail).
 pub(super) fn on_threads(own: bool, threads: usize, work: &(dyn Fn() + Sync)) {
     if !own {
-        return on_pool(threads, work);
+        concorde_cpu::shared_pool().run_claimed(&|id| {
+            if id < threads {
+                work()
+            }
+        });
+        return;
     }
     std::thread::scope(|s| {
         for _ in 1..threads {
@@ -587,37 +553,77 @@ pub(super) fn on_threads(own: bool, threads: usize, work: &(dyn Fn() + Sync)) {
     });
 }
 
-fn on_pool(threads: usize, work: &(dyn Fn() + Sync)) {
-    concorde_cpu::shared_pool().run_claimed(&|id| {
-        if id < threads {
-            work()
+/// Runs `f(block_idx)` over `0..n_blocks` on up to `threads` workers, returning results in block order.
+pub(super) fn par_index_on<R: Send>(
+    own: bool,
+    n_blocks: usize,
+    threads: usize,
+    f: impl Fn(usize) -> R + Sync,
+) -> Vec<R> {
+    let n_th = threads.max(1).min(n_blocks.max(1));
+    if n_th == 1 {
+        return (0..n_blocks).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> = (0..n_blocks).map(|_| std::sync::Mutex::new(None)).collect();
+    on_threads(own, n_th, &|| {
+        loop {
+            let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if b >= n_blocks {
+                break;
+            }
+            *slots[b].lock().unwrap() = Some(f(b));
         }
     });
+    slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
+
+/// Processes `(bodies, leaves)` in `chunk`-sized slices with a per-worker reusable scratch buffer, returning per-chunk
+/// results in chunk order.
+pub(super) fn par_body_leaf_chunks<R: Send>(
+    own: bool,
+    bodies: &mut [Body],
+    leaves: &[u32],
+    chunk: usize,
+    threads: usize,
+    f: impl Fn(usize, &mut [Body], &[u32], &mut Vec<(u32, u32)>) -> R + Sync,
+) -> Vec<R> {
+    let n_chunks = bodies.len().div_ceil(chunk);
+    let n_threads = threads.max(1).min(n_chunks.max(1));
+    if n_threads == 1 {
+        let mut buf = Vec::with_capacity(256);
+        return vec![f(0, bodies, leaves, &mut buf)];
+    }
+    let work = std::sync::Mutex::new(bodies.chunks_mut(chunk).zip(leaves.chunks(chunk)).enumerate());
+    let results: std::sync::Mutex<Vec<(usize, R)>> = std::sync::Mutex::new(Vec::with_capacity(n_chunks));
+    on_threads(own, n_threads, &|| {
+        let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
+        let mut local = Vec::new();
+        loop {
+            let Some((ci, (bs, ls))) = work.lock().unwrap().next() else { break };
+            local.push((ci, f(ci * chunk, bs, ls, &mut buf)));
+        }
+        if !local.is_empty() {
+            results.lock().unwrap().extend(local);
+        }
+    });
+    let mut parts = results.into_inner().unwrap();
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().map(|(_, p)| p).collect()
 }
 
 /// `f` over `items` on up to `threads` threads, results in order.
 pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    par_blocks(items, threads, BLOCK, f).into_iter().flatten().collect()
+    par_blocks_on(false, items, threads, BLOCK, f).into_iter().flatten().collect()
 }
 
-/// `par_map` on scoped threads of its own: for long jobs beside other users of the process's pool (the bodies
-/// flattened ahead, beside the front's last stages), which a job on the pool would make wait.
+/// `par_map` on scoped threads of its own (beside other users of the process's pool).
 pub fn par_map_threads<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     par_blocks_on(true, items, threads, BLOCK, f).into_iter().flatten().collect()
 }
 
 /// `f` over `items` (mutably) on up to `threads` threads, in blocks taken as workers go; results in order.
 pub fn par_map_mut<T: Send, R: Send>(items: &mut [T], threads: usize, f: impl Fn(&mut T) -> R + Sync) -> Vec<R> {
-    par_map_mut_on(false, items, threads, f)
-}
-
-/// `par_map_mut`, with `own` as `on_threads` takes it.
-pub(super) fn par_map_mut_on<T: Send, R: Send>(
-    own: bool,
-    items: &mut [T],
-    threads: usize,
-    f: impl Fn(&mut T) -> R + Sync,
-) -> Vec<R> {
     let n_blocks = items.len().div_ceil(BLOCK);
     let threads = threads.max(1).min(n_blocks.max(1));
     if threads == 1 {
@@ -625,7 +631,7 @@ pub(super) fn par_map_mut_on<T: Send, R: Send>(
     }
     let blocks = std::sync::Mutex::new(items.chunks_mut(BLOCK).enumerate());
     let slots: Vec<std::sync::Mutex<Vec<R>>> = (0..n_blocks).map(|_| Default::default()).collect();
-    on_threads(own, threads, &|| {
+    on_threads(false, threads, &|| {
         loop {
             let Some((b, c)) = blocks.lock().unwrap().next() else { break };
             *slots[b].lock().unwrap() = c.iter_mut().map(&f).collect();
@@ -634,13 +640,7 @@ pub(super) fn par_map_mut_on<T: Send, R: Send>(
     slots.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
 }
 
-/// `f` over `items` on up to `threads` threads, in blocks of `block` taken as workers go; the results of each block
-/// in order, block by block.
-fn par_blocks<T: Sync, R: Send>(items: &[T], threads: usize, block: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Vec<R>> {
-    par_blocks_on(false, items, threads, block, f)
-}
-
-/// `par_blocks`, with `own` as `on_threads` takes it.
+/// `f` over `items` on up to `threads` threads, in blocks of `block` taken as workers go.
 pub(super) fn par_blocks_on<T: Sync, R: Send>(
     own: bool,
     items: &[T],
@@ -649,23 +649,9 @@ pub(super) fn par_blocks_on<T: Sync, R: Send>(
     f: impl Fn(&T) -> R + Sync,
 ) -> Vec<Vec<R>> {
     let n_blocks = items.len().div_ceil(block);
-    let threads = threads.max(1).min(n_blocks.max(1));
-    let run = |b: usize| items[b * block..((b + 1) * block).min(items.len())].iter().map(&f).collect::<Vec<R>>();
-    if threads == 1 {
-        return (0..n_blocks).map(run).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Vec<R>>> = (0..n_blocks).map(|_| Default::default()).collect();
-    on_threads(own, threads, &|| {
-        loop {
-            let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if b >= n_blocks {
-                break;
-            }
-            *slots[b].lock().unwrap() = run(b);
-        }
-    });
-    slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+    par_index_on(own, n_blocks, threads, |b| {
+        items[b * block..((b + 1) * block).min(items.len())].iter().map(&f).collect()
+    })
 }
 
 fn query_chunked(w: &WorldRefs<'_>, qs: &[Query]) -> Result<Vec<QueryResult>, String> {
@@ -675,6 +661,29 @@ fn query_chunked(w: &WorldRefs<'_>, qs: &[Query]) -> Result<Vec<QueryResult>, St
         out.extend(w.resolved.query(w.ctx, &arena, c)?);
     }
     Ok(out)
+}
+
+/// Whether a query result for a bare `PAT_IDENT` names a const/static or unit struct/variant item (not a local binding).
+pub(crate) fn is_pat_item_def(sworld: &SWorld, facts: &Facts, r: QueryResult) -> bool {
+    if r.res == 0 || r.rest != 0 || res::class(r.res) != res::DEF {
+        return false;
+    }
+    let d = res::payload(r.res);
+    let kd = sworld.kind(d);
+    matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+        || (matches!(kd, dk::VARIANT | dk::STRUCT) && facts.ctor.get(d as usize).copied() == Some(0))
+}
+
+/// Walks locals in `b`, records item-pattern resolutions from `is_path`, and returns remaining path queries.
+pub(crate) fn walk_body_locals(b: &mut Body, is_path: &FxMap<u32, u32>) -> Vec<locals::PathQ> {
+    let pi = |n: u32| is_path.contains_key(&n);
+    let mut wk = locals::Walker::new(b, &pi);
+    wk.run();
+    let qs = std::mem::take(&mut wk.queries);
+    for (&n, &r) in is_path {
+        b.res[n as usize] = r;
+    }
+    qs
 }
 
 /// Query batches 1 and 2: identifier patterns that name items, then every other path of the bodies. Returns the
@@ -711,32 +720,15 @@ fn resolve_bodies(
     let r1 = query_chunked(w, &q1)?;
     tm.push(("resolve: query set 1 [gpu]", ms(t)));
     let t = Instant::now();
-    let mut is_path: Vec<FxMap<u32, (u32, u32)>> = vec![FxMap::default(); bodies.len()];
+    let mut is_path: Vec<FxMap<u32, u32>> = vec![FxMap::default(); bodies.len()];
     for (i, &(bi, n)) in q1_at.iter().enumerate() {
-        let r = r1[i];
-        if r.res != 0 && r.rest == 0 && res::class(r.res) == res::DEF {
-            let kd = sworld.kind(res::payload(r.res));
-            let unit = facts.ctor.get(res::payload(r.res) as usize).copied() == Some(0);
-            if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC)
-                || (matches!(kd, dk::VARIANT | dk::STRUCT) && unit)
-            {
-                is_path[bi].insert(n, (r.res, 0));
-            }
+        if is_pat_item_def(sworld, facts, r1[i]) {
+            is_path[bi].insert(n, r1[i].res);
         }
     }
     // The locals walk is per body: run it on worker threads, then gather the queries in body order.
-    type Work<'a> = (&'a mut Body, &'a FxMap<u32, (u32, u32)>);
-    let mut work: Vec<Work<'_>> = bodies.iter_mut().zip(is_path.iter()).collect();
-    let walked: Vec<Vec<locals::PathQ>> = par_map_mut(&mut work, threads, |(b, ip)| {
-        let pi = |n: u32| ip.contains_key(&n);
-        let mut wk = locals::Walker::new(b, &pi);
-        wk.run();
-        let qs = std::mem::take(&mut wk.queries);
-        for (&n, &(r, _)) in ip.iter() {
-            b.res[n as usize] = r;
-        }
-        qs
-    });
+    let mut work: Vec<(&mut Body, &FxMap<u32, u32>)> = bodies.iter_mut().zip(is_path.iter()).collect();
+    let walked = par_map_mut(&mut work, threads, |(b, ip)| walk_body_locals(b, ip));
     let mut q2: Vec<Query> = vec![];
     let mut q2_at: Vec<(usize, u32)> = vec![];
     for (bi, qs) in walked.into_iter().enumerate() {

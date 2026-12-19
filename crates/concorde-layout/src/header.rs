@@ -50,20 +50,9 @@ impl<'a> HeaderCx<'a> {
     }
 
     /// As `with_tcx`, with the ADT table built ahead (`AdtTable::build(dump, world)`, on another thread say).
-    pub fn with_adts(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: AdtTable) -> Self {
-        let mut table = table;
-        let mut tcx = tcx;
+    pub fn with_adts(dump: &'a Dump<'a>, world: &'a World, mut tcx: Tcx, mut table: AdtTable) -> Self {
         crate::known::apply(&mut table, &mut tcx);
-        HeaderCx {
-            solver: Solver::new(world, tcx),
-            dump,
-            table: Arc::new(table),
-            shapes: FxMap::default(),
-            pats: vec![],
-            stats: Stats::default(),
-            coro_body: FxMap::default(),
-            shared_below: 0,
-        }
+        Self::with_table(dump, world, tcx, Arc::new(table))
     }
 
     /// A context over `tcx` sharing an already built ADT table (`table()` of a context whose interner `tcx` extends):

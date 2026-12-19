@@ -115,24 +115,7 @@ impl Maps {
     }
 
     /// Merges another `Maps` into `self` in-place (preserving existing entries on key collision).
-    fn merge_from(&mut self, other: Maps) {
-        self.tmap.reserve(other.tmap.len());
-        for (k, v) in other.tmap {
-            self.tmap.entry(k).or_insert(v);
-        }
-        self.lmap.reserve(other.lmap.len());
-        for (h, id) in other.lmap {
-            self.add_list(h, id);
-        }
-        for (h, ids) in other.lmore {
-            for id in ids {
-                self.add_list(h, id);
-            }
-        }
-    }
-
-    /// Merges another `Maps` by reference into `self` in-place (preserving existing entries on key collision).
-    fn merge_ref(&mut self, other: &Maps) {
+    fn merge(&mut self, other: &Maps) {
         self.tmap.reserve(other.tmap.len());
         for (&k, &v) in &other.tmap {
             self.tmap.entry(k).or_insert(v);
@@ -188,50 +171,57 @@ impl Clone for Tcx {
     /// Shares this interner's frozen tables and hash maps via `Arc` (0-byte copy when frozen), starting with empty
     /// `own_*` extensions.
     fn clone(&self) -> Tcx {
-        if self.own_ents.is_empty() && self.own_pool.is_empty() && self.own.is_empty() {
-            return Tcx {
-                base_ents: Arc::clone(&self.base_ents),
-                own_ents: Vec::new(),
-                base_pool: Arc::clone(&self.base_pool),
-                own_pool: Vec::new(),
-                layers: self.layers.clone(),
-                own: Maps::default(),
-                snap: Mutex::new(None),
-                scratch: Default::default(),
-                infer_ids: self.infer_ids.clone(),
-                shared_goals: Arc::clone(&self.shared_goals),
+        let (base_ents, base_pool, layers, shared_goals) =
+            if self.own_ents.is_empty() && self.own_pool.is_empty() && self.own.is_empty() {
+                (
+                    Arc::clone(&self.base_ents),
+                    Arc::clone(&self.base_pool),
+                    self.layers.clone(),
+                    Arc::clone(&self.shared_goals),
+                )
+            } else {
+                let (n_ents, pool_len) = (self.n_ents(), self.pool_len());
+                let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
+                let snap = match g.as_ref() {
+                    Some(s) if s.ents.len() == n_ents && s.pool.len() == pool_len => s,
+                    _ => {
+                        let ents = if self.own_ents.is_empty() {
+                            Arc::clone(&self.base_ents)
+                        } else {
+                            Arc::from(self.to_ents_vec())
+                        };
+                        let pool = if self.own_pool.is_empty() {
+                            Arc::clone(&self.base_pool)
+                        } else {
+                            Arc::from(self.to_pool_vec())
+                        };
+                        let layer = (!self.own.is_empty()).then(|| Arc::new(Layer { maps: self.own.clone() }));
+                        g.insert(Snap { ents, pool, layer })
+                    }
+                };
+                let mut layers = self.layers.clone();
+                if let Some(l) = &snap.layer {
+                    layers.push(Arc::clone(l));
+                }
+                // Unfrozen clone snapshots private `own_*` entries that other workers lack: isolate its shared cache.
+                (
+                    Arc::clone(&snap.ents),
+                    Arc::clone(&snap.pool),
+                    layers,
+                    Arc::new(super::shared_cache::SharedGoalCache::new()),
+                )
             };
-        }
-        let n_ents = self.n_ents();
-        let pool_len = self.pool_len();
-        let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
-        let snap = match g.as_ref() {
-            Some(s) if s.ents.len() == n_ents && s.pool.len() == pool_len => s,
-            _ => {
-                let ents =
-                    if self.own_ents.is_empty() { Arc::clone(&self.base_ents) } else { Arc::from(self.to_ents_vec()) };
-                let pool =
-                    if self.own_pool.is_empty() { Arc::clone(&self.base_pool) } else { Arc::from(self.to_pool_vec()) };
-                let layer = (!self.own.is_empty()).then(|| Arc::new(Layer { maps: self.own.clone() }));
-                g.insert(Snap { ents, pool, layer })
-            }
-        };
-        let mut layers = self.layers.clone();
-        if let Some(l) = &snap.layer {
-            layers.push(Arc::clone(l));
-        }
         Tcx {
-            base_ents: Arc::clone(&snap.ents),
+            base_ents,
             own_ents: Vec::new(),
-            base_pool: Arc::clone(&snap.pool),
+            base_pool,
             own_pool: Vec::new(),
             layers,
             own: Maps::default(),
             snap: Mutex::new(None),
             scratch: Default::default(),
             infer_ids: self.infer_ids.clone(),
-            // Unfrozen clone snapshots private `own_*` entries that other workers lack: isolate its shared cache.
-            shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
+            shared_goals,
         }
     }
 }
@@ -492,13 +482,10 @@ impl Tcx {
             let own = std::mem::take(&mut self.own);
             if let Some(base) = Arc::get_mut(&mut self.layers[0]) {
                 for l in extra {
-                    match Arc::try_unwrap(l) {
-                        Ok(l) => base.maps.merge_from(l.maps),
-                        Err(arc) => base.maps.merge_ref(&arc.maps),
-                    }
+                    base.maps.merge(&l.maps);
                 }
                 if !own.is_empty() {
-                    base.maps.merge_from(own);
+                    base.maps.merge(&own);
                 }
             } else {
                 self.layers.extend(extra);

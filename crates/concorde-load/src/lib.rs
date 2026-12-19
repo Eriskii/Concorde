@@ -1,29 +1,29 @@
 //! CPU loader for the device-boot window. See `FORMAT.md` and `docs/MIDDLE.md` ("concorde-load").
 
-pub mod arena;
+mod arena;
 pub mod attrs;
 mod book;
 pub mod cfgeval;
 pub mod cfgset;
-pub mod columns;
-pub mod driver;
+mod columns;
+mod driver;
 pub mod found;
 pub mod graph;
-pub mod known;
+mod known;
 mod level;
 mod macro_items;
 pub mod merge;
 pub mod modpath;
 pub mod output;
-pub mod parser;
-pub mod passes;
+mod parser;
+mod passes;
 pub mod payload;
 mod pending;
 mod stream;
 pub mod symbols;
-pub mod target;
+mod target;
 pub mod toks;
-pub mod walk;
+mod walk;
 pub use driver::Loader;
 pub use output::{Capacity, LibCrate, LoadOptions, Loaded, UserCrate};
 pub use stream::{StreamStats, gpu_lex_files_count, prewarm_gpu_lexer, warm_gpu_lexer};

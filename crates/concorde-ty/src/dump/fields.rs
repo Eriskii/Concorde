@@ -109,7 +109,6 @@ impl Dump<'_> {
 
     pub(super) fn repr_text(&self, n: u32) -> String {
         let p = &self.c.parsed;
-        let mut out: Vec<String> = Vec::new();
         let (mut c, mut tr, mut packed, mut align, mut simd, mut int) = (false, false, None, None, false, None);
         for a in self.children(n) {
             if self.kind(a) != ast::ATTR || self.sym(self.payload(a)) != "repr" {
@@ -117,45 +116,30 @@ impl Dump<'_> {
             }
             let (t0, t1) = (p.ast.tok_lo.as_slice()[a as usize] as usize, p.ast.tok_hi.as_slice()[a as usize] as usize);
             let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
-            let mut i = 0;
-            while i < toks.len() {
-                match toks[i].as_str() {
+            for (i, tok) in toks.iter().enumerate() {
+                match tok.as_str() {
                     "C" => c = true,
                     "transparent" => tr = true,
                     "simd" => simd = true,
-                    "packed" => {
-                        packed = Some(if toks.get(i + 1).map(|s| s == "(").unwrap_or(false) {
-                            toks[i + 2].clone()
-                        } else {
-                            "1".into()
-                        })
-                    }
+                    "packed" => packed = Some(if toks.get(i + 1).is_some_and(|s| s == "(") { toks[i + 2].clone() } else { "1".into() }),
                     "align" => align = toks.get(i + 2).cloned(),
                     t if INT_NAMES.contains(&t) || UINT_NAMES.contains(&t) => int = Some(t.to_string()),
                     _ => {}
                 }
-                i += 1;
             }
         }
-        if c {
-            out.push("C".into());
-        }
-        if tr {
-            out.push("transparent".into());
-        }
-        if let Some(p) = packed {
-            out.push(format!("packed({p})"));
-        }
-        if let Some(a) = align {
-            out.push(format!("align({a})"));
-        }
-        if simd {
-            out.push("simd".into());
-        }
-        if let Some(i) = int {
-            out.push(i);
-        }
-        out.join(",")
+        [
+            c.then(|| "C".into()),
+            tr.then(|| "transparent".into()),
+            packed.map(|p| format!("packed({p})")),
+            align.map(|a| format!("align({a})")),
+            simd.then(|| "simd".into()),
+            int,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<String>>()
+        .join(",")
     }
 
     /// `container`, `trait_item`, `has_self`, `default` of an associated item.
@@ -239,13 +223,5 @@ fn parse_int(toks: &[String]) -> Option<i128> {
         [m, t] if m == "-" => (true, t),
         _ => return None,
     };
-    let t = t.replace('_', "");
-    let (radix, body) = match t.get(..2) {
-        Some("0x") => (16, &t[2..]),
-        Some("0b") => (2, &t[2..]),
-        Some("0o") => (8, &t[2..]),
-        _ => (10, &t[..]),
-    };
-    let d: String = body.chars().take_while(|c| c.is_digit(radix)).collect();
-    i128::from_str_radix(&d, radix).ok().map(|v| if neg { -v } else { v })
+    crate::const_expr::literal(t).map(|v| if neg { -v } else { v })
 }

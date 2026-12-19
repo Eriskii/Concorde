@@ -26,7 +26,7 @@ use crate::opcodes::*;
 use crate::strip::{Funcs, tlv_ranges};
 use crate::unwind::{R_DIFF, push_lsda_bounded, uleb_fixed};
 use crate::x86::gpu::{X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
-use crate::x86::macho_x86::{build_x86_cies, x86_cfi_for_prologue, x86_fde_len};
+use crate::x86::macho_x86::x86_cfi_for_prologue;
 
 // ELF64 constants.
 const ELFCLASS64: u8 = 2;
@@ -196,62 +196,17 @@ pub struct ElfConfig {
 }
 
 impl ElfConfig {
-    pub const AARCH64_LINUX_GNU: Self = Self {
-        arch: ElfArch::Aarch64,
-        kind: ElfKind::LinuxGnu,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0,
-        static_pie: false,
-    };
-    pub const AARCH64_LINUX_MUSL: Self = Self {
-        arch: ElfArch::Aarch64,
-        kind: ElfKind::LinuxMusl,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0,
-        static_pie: false,
-    };
-    pub const AARCH64_NONE: Self = Self {
-        arch: ElfArch::Aarch64,
-        kind: ElfKind::BareMetal,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0x4000_0000,
-        static_pie: false,
-    };
-    pub const X86_64_LINUX_GNU: Self = Self {
-        arch: ElfArch::X86_64,
-        kind: ElfKind::LinuxGnu,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0,
-        static_pie: false,
-    };
-    pub const X86_64_LINUX_MUSL: Self = Self {
-        arch: ElfArch::X86_64,
-        kind: ElfKind::LinuxMusl,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0,
-        static_pie: false,
-    };
-    pub const AARCH64_LINUX_CDYLIB: Self = Self {
-        arch: ElfArch::Aarch64,
-        kind: ElfKind::SharedLib,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0,
-        static_pie: false,
-    };
-    pub const X86_64_LINUX_CDYLIB: Self = Self {
-        arch: ElfArch::X86_64,
-        kind: ElfKind::SharedLib,
-        strip_syms: false,
-        dead_strip: true,
-        base_vaddr: 0,
-        static_pie: false,
-    };
+    const fn new(arch: ElfArch, kind: ElfKind, base_vaddr: u64) -> Self {
+        Self { arch, kind, strip_syms: false, dead_strip: true, base_vaddr, static_pie: false }
+    }
+
+    pub const AARCH64_LINUX_GNU: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxGnu, 0);
+    pub const AARCH64_LINUX_MUSL: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxMusl, 0);
+    pub const AARCH64_NONE: Self = Self::new(ElfArch::Aarch64, ElfKind::BareMetal, 0x4000_0000);
+    pub const X86_64_LINUX_GNU: Self = Self::new(ElfArch::X86_64, ElfKind::LinuxGnu, 0);
+    pub const X86_64_LINUX_MUSL: Self = Self::new(ElfArch::X86_64, ElfKind::LinuxMusl, 0);
+    pub const AARCH64_LINUX_CDYLIB: Self = Self::new(ElfArch::Aarch64, ElfKind::SharedLib, 0);
+    pub const X86_64_LINUX_CDYLIB: Self = Self::new(ElfArch::X86_64, ElfKind::SharedLib, 0);
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -479,62 +434,111 @@ fn aarch64_cfi_for_prologue(op: Op) -> &'static [u8] {
     }
 }
 
-/// Build CIE 0 (plain `"zR"`) and optional CIE 1 (`"zPLR"` with personality) in `.eh_frame`.
+/// Build DWARF CIE 0 (plain `"zR"`) and optional CIE 1 (`"zPLR"` with personality) in `.eh_frame`.
 /// Returns `(bytes, cie1_off, pers_rel_field_off)` where `pers_rel_field_off` is the offset of the `i32`
 /// personality pcrel pointer inside `bytes` (`0` if no CIE 1).
-fn build_cies(has_personality: bool) -> (Vec<u8>, u32, u32) {
+pub(crate) fn build_dwarf_cies(is_x86: bool, has_personality: bool) -> (Vec<u8>, u32, u32) {
+    let (code_align, ret_reg, init_cfi): (u8, u8, &[u8]) = if is_x86 {
+        (1, 16, &[0x0C, 7, 8, 0x80 | 16, 1]) // rsp+8, rip at CFA-8
+    } else {
+        (4, 30, &[0x0C, 31, 0]) // sp+0, lr=x30
+    };
     let mut b = Vec::with_capacity(64);
-    // CIE 0: "zR"
-    let c0_start = b.len();
-    b.extend_from_slice(&0u32.to_le_bytes()); // length placeholder
-    b.extend_from_slice(&0u32.to_le_bytes()); // CIE_id = 0
-    b.push(1); // version = 1
-    b.extend_from_slice(b"zR\0");
-    b.push(4); // code_alignment_factor = 4
-    b.push(0x78); // data_alignment_factor = -8 (SLEB128)
-    b.push(30); // return_address_register = x30
-    b.push(1); // aug_data_len = 1
-    b.push(0x1B); // FDE encoding: DW_EH_PE_pcrel | DW_EH_PE_sdata4
-    b.extend_from_slice(&[0x0c, 31, 0]); // DW_CFA_def_cfa(sp, 0)
-    while (b.len() - c0_start) % 8 != 0 {
-        b.push(0); // DW_CFA_nop
-    }
-    let len0 = (b.len() - c0_start - 4) as u32;
-    b[c0_start..c0_start + 4].copy_from_slice(&len0.to_le_bytes());
-
+    let mut push_cie = |with_pers: bool| -> (u32, u32) {
+        let start = b.len();
+        b.extend_from_slice(&[0; 8]); // length placeholder + CIE_id = 0
+        b.push(1); // version = 1
+        b.extend_from_slice(if with_pers { b"zPLR\0" } else { b"zR\0" });
+        b.push(code_align);
+        b.push(0x78); // data_alignment_factor = -8 (SLEB128)
+        b.push(ret_reg);
+        let mut pers_off = 0u32;
+        if with_pers {
+            b.extend_from_slice(&[7, 0x1B]); // aug_len = 7, pers_enc = pcrel|sdata4
+            pers_off = b.len() as u32;
+            b.extend_from_slice(&[0; 4]); // pers_ptr patched once layout is known
+            b.extend_from_slice(&[0x1B, 0x1B]); // lsda_enc, fde_enc
+        } else {
+            b.extend_from_slice(&[1, 0x1B]); // aug_len = 1, fde_enc = pcrel|sdata4
+        }
+        b.extend_from_slice(init_cfi);
+        while (b.len() - start) % 8 != 0 {
+            b.push(0); // DW_CFA_nop
+        }
+        let len = (b.len() - start - 4) as u32;
+        b[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        (start as u32, pers_off)
+    };
+    push_cie(false);
     if !has_personality {
         return (b, 0, 0);
     }
-
-    // CIE 1: "zPLR"
-    let c1_start = b.len();
-    b.extend_from_slice(&0u32.to_le_bytes()); // length placeholder
-    b.extend_from_slice(&0u32.to_le_bytes()); // CIE_id = 0
-    b.push(1); // version = 1
-    b.extend_from_slice(b"zPLR\0");
-    b.push(4); // code_alignment_factor = 4
-    b.push(0x78); // data_alignment_factor = -8
-    b.push(30); // return_address_register = x30
-    b.push(7); // aug_data_len = 1 (pers_enc) + 4 (pers_ptr) + 1 (lsda_enc) + 1 (fde_enc)
-    b.push(0x1B); // pers_enc: DW_EH_PE_pcrel | DW_EH_PE_sdata4
-    let pers_field_off = b.len() as u32;
-    b.extend_from_slice(&0i32.to_le_bytes()); // pers_ptr patched once layout is known
-    b.push(0x1B); // lsda_enc: DW_EH_PE_pcrel | DW_EH_PE_sdata4
-    b.push(0x1B); // fde_enc: DW_EH_PE_pcrel | DW_EH_PE_sdata4
-    b.extend_from_slice(&[0x0c, 31, 0]); // DW_CFA_def_cfa(sp, 0)
-    while (b.len() - c1_start) % 8 != 0 {
-        b.push(0);
-    }
-    let len1 = (b.len() - c1_start - 4) as u32;
-    b[c1_start..c1_start + 4].copy_from_slice(&len1.to_le_bytes());
-    (b, c1_start as u32, pers_field_off)
+    let (cie1_off, pers_field_off) = push_cie(true);
+    (b, cie1_off, pers_field_off)
 }
 
 /// Exact byte length of one FDE (total record length aligned to 8 bytes, including its 4-byte length field).
-fn fde_byte_len(cfi: &[u8], has_lsda: bool) -> usize {
-    // 4 (length) + 4 (cie_ptr) + 4 (pc_begin) + 4 (pc_range) + 1 (aug_len) + (4 if lsda) + cfi.len()
-    let raw = 4 + 4 + 4 + 4 + 1 + if has_lsda { 4 } else { 0 } + cfi.len();
+pub(crate) fn fde_byte_len(cfi: &[u8], has_lsda: bool) -> usize {
+    let raw = 17 + if has_lsda { 4 } else { 0 } + cfi.len();
     align_up(raw as u64, 8) as usize
+}
+
+/// Patch LSDA `R_DIFF` ULEB128 offsets in place using `op_byte`.
+pub(crate) fn patch_lsda_offsets(lsda: &mut [u8], recs: &[[u32; 4]], op_byte: impl Fn(u32) -> u64) {
+    for rec in recs {
+        let pos = rec[0] as usize;
+        if (rec[1] & 0xFF) == R_DIFF {
+            let d = op_byte(rec[2]).saturating_sub(op_byte(rec[3]));
+            uleb_fixed(&mut lsda[pos..], d, (rec[1] >> 8) as usize);
+        }
+    }
+}
+
+/// Serialize `.eh_frame` / `__eh_frame` CIEs + FDEs in place (trailing 0u32 terminator assumed pre-zeroed).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_eh_frame_section(
+    eh: &mut [u8],
+    cie_bytes: &[u8],
+    cie1_off: u32,
+    pers_field_off: u32,
+    pers_vaddr: Option<u64>,
+    eh_vaddr: u64,
+    lsda_vaddr: u64,
+    fde_offs: &[u32],
+    prologues: impl ExactSizeIterator<Item = (u64, u64, Op, u32)>, // (fn_vaddr, fn_len, prologue, lsda_off)
+    is_x86: bool,
+) {
+    eh[..cie_bytes.len()].copy_from_slice(cie_bytes);
+    let has_pers = pers_vaddr.is_some();
+    if let Some(pv) = pers_vaddr {
+        let rel = (pv as i64 - (eh_vaddr + pers_field_off as u64) as i64) as i32;
+        let po = pers_field_off as usize;
+        eh[po..po + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    for (idx, (fn_vaddr, fn_len, prologue, lsda_off)) in prologues.enumerate() {
+        let fde_off = fde_offs[idx] as usize;
+        let has_lsda = has_pers && lsda_off != u32::MAX;
+        let cfi = if is_x86 { x86_cfi_for_prologue(prologue) } else { aarch64_cfi_for_prologue(prologue) };
+        let total = fde_byte_len(cfi, has_lsda);
+        eh[fde_off..fde_off + 4].copy_from_slice(&((total - 4) as u32).to_le_bytes());
+        let cie_ptr = (fde_off as u32 + 4) - if has_lsda { cie1_off } else { 0 };
+        eh[fde_off + 4..fde_off + 8].copy_from_slice(&cie_ptr.to_le_bytes());
+        let pc_rel = (fn_vaddr as i64 - (eh_vaddr + fde_off as u64 + 8) as i64) as i32;
+        eh[fde_off + 8..fde_off + 12].copy_from_slice(&pc_rel.to_le_bytes());
+        eh[fde_off + 12..fde_off + 16].copy_from_slice(&(fn_len as u32).to_le_bytes());
+        let mut p = fde_off + 16;
+        if has_lsda {
+            eh[p] = 4;
+            p += 1;
+            let lsda_rel = ((lsda_vaddr + lsda_off as u64) as i64 - (eh_vaddr + p as u64) as i64) as i32;
+            eh[p..p + 4].copy_from_slice(&lsda_rel.to_le_bytes());
+            p += 4;
+        } else {
+            eh[p] = 0;
+            p += 1;
+        }
+        eh[p..p + cfi.len()].copy_from_slice(cfi);
+    }
 }
 
 fn patch_adrp(base: u32, target_vm: u64, pc: u64) -> Result<u32, String> {
@@ -772,6 +776,10 @@ struct Phdr {
 }
 
 impl Phdr {
+    fn new(p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64) -> Self {
+        Self { p_type, p_flags, p_offset, p_vaddr, p_paddr: p_vaddr, p_filesz, p_memsz, p_align }
+    }
+
     fn write(&self, dst: &mut [u8]) {
         dst[0..4].copy_from_slice(&self.p_type.to_le_bytes());
         dst[4..8].copy_from_slice(&self.p_flags.to_le_bytes());
@@ -799,19 +807,19 @@ struct Shdr {
 }
 
 impl Shdr {
+    fn new(sh_type: u32, sh_flags: u64, sh_addr: u64, sh_offset: u64, sh_size: u64, sh_addralign: u64) -> Self {
+        Self { sh_name: 0, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link: 0, sh_info: 0, sh_addralign, sh_entsize: 0 }
+    }
+
+    fn link_info_ent(mut self, sh_link: u32, sh_info: u32, sh_entsize: u64) -> Self {
+        self.sh_link = sh_link;
+        self.sh_info = sh_info;
+        self.sh_entsize = sh_entsize;
+        self
+    }
+
     fn null() -> Self {
-        Self {
-            sh_name: 0,
-            sh_type: SHT_NULL,
-            sh_flags: 0,
-            sh_addr: 0,
-            sh_offset: 0,
-            sh_size: 0,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 0,
-            sh_entsize: 0,
-        }
+        Self::new(SHT_NULL, 0, 0, 0, 0, 0)
     }
 
     fn write(&self, dst: &mut [u8]) {
@@ -848,7 +856,18 @@ fn write_dyn(dst: &mut [u8], tag: u64, val: u64) {
     dst[8..16].copy_from_slice(&val.to_le_bytes());
 }
 
-fn collect_live_relocs(m: &ModuleBuf, funcs: Option<&Funcs>) -> (Vec<Reloc>, Vec<Reloc>) {
+pub(crate) fn is_func_live(fr: Option<&Funcs>, fid: u32, first_op: u32) -> bool {
+    fr.is_none_or(|fs| {
+        if (fid as usize) < fs.of_id.len() {
+            let r = fs.of_id[fid as usize];
+            r == u32::MAX || fs.live[r as usize]
+        } else {
+            fs.holder(first_op).is_none_or(|r| fs.live[r])
+        }
+    })
+}
+
+pub(crate) fn collect_live_relocs(m: &ModuleBuf, funcs: Option<&Funcs>) -> (Vec<Reloc>, Vec<Reloc>) {
     let items = &m.data_items;
     let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
     let prune_items = !items.is_empty() && item_live.len() == items.len();
@@ -1053,17 +1072,13 @@ fn compile_inner(
         }
     }
 
-    let (cie_bytes, cie1_off, pers_field_off) = if is_x86 { build_x86_cies(has_pers) } else { build_cies(has_pers) };
+    let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(is_x86, has_pers);
     let mut eh_frame_size = cie_bytes.len();
     let mut fde_offs: Vec<u32> = Vec::with_capacity(live_fns.len());
     for lf in &live_fns {
         fde_offs.push(eh_frame_size as u32);
-        let has_lsda = has_pers && lf.lsda_off != u32::MAX;
-        eh_frame_size += if is_x86 {
-            x86_fde_len(x86_cfi_for_prologue(lf.prologue), has_lsda)
-        } else {
-            fde_byte_len(aarch64_cfi_for_prologue(lf.prologue), has_lsda)
-        };
+        let cfi = if is_x86 { x86_cfi_for_prologue(lf.prologue) } else { aarch64_cfi_for_prologue(lf.prologue) };
+        eh_frame_size += fde_byte_len(cfi, has_pers && lf.lsda_off != u32::MAX);
     }
     eh_frame_size += 4; // 0-length terminator
     let eh_frame_hdr_size = if live_fns.is_empty() { 0usize } else { 12 + 8 * live_fns.len() };
@@ -1079,20 +1094,10 @@ fn compile_inner(
             if name.is_empty() || name.contains('\0') {
                 continue;
             }
-            let Some(&first) = ffo.get(*f as usize) else { continue };
-            let live = match fr {
-                None => true,
-                Some(fs) => {
-                    if (*f as usize) < fs.of_id.len() {
-                        let r = fs.of_id[*f as usize];
-                        r == u32::MAX || fs.live[r as usize]
-                    } else {
-                        fs.holder(first).is_none_or(|r| fs.live[r])
-                    }
+            if let Some(&first) = ffo.get(*f as usize) {
+                if is_func_live(fr, *f, first) {
+                    live_exports.push((name.as_str(), DynExport::Func(*f)));
                 }
-            };
-            if live {
-                live_exports.push((name.as_str(), DynExport::Func(*f)));
             }
         }
         for &(ref name, off) in &m.data_exports {
@@ -1510,348 +1515,66 @@ fn compile_inner(
     };
 
     if has_interp {
-        add_shdr(
-            &mut shdrs,
-            ".interp",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC,
-                sh_addr: base_vaddr + interp_off,
-                sh_offset: interp_off,
-                sh_size: interp_bytes.len() as u64,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 1,
-                sh_entsize: 0,
-            },
-        );
+        add_shdr(&mut shdrs, ".interp", Shdr::new(SHT_PROGBITS, SHF_ALLOC, base_vaddr + interp_off, interp_off, interp_bytes.len() as u64, 1));
     }
     let gnu_hash_shndx = if is_dyn {
-        add_shdr(
-            &mut shdrs,
-            ".gnu.hash",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_GNU_HASH,
-                sh_flags: SHF_ALLOC,
-                sh_addr: base_vaddr + gnu_hash_off,
-                sh_offset: gnu_hash_off,
-                sh_size: gnu_hash_size as u64,
-                sh_link: 0, // patched below -> dynsym_shndx
-                sh_info: 0,
-                sh_addralign: 8,
-                sh_entsize: 4,
-            },
-        )
+        add_shdr(&mut shdrs, ".gnu.hash", Shdr::new(SHT_GNU_HASH, SHF_ALLOC, base_vaddr + gnu_hash_off, gnu_hash_off, gnu_hash_size as u64, 8).link_info_ent(0, 0, 4))
     } else {
         0
     };
     let dynsym_shndx = if is_dyn {
-        add_shdr(
-            &mut shdrs,
-            ".dynsym",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_DYNSYM,
-                sh_flags: SHF_ALLOC,
-                sh_addr: base_vaddr + dynsym_off,
-                sh_offset: dynsym_off,
-                sh_size: dynsym_size as u64,
-                sh_link: 0, // patched below -> dynstr_shndx
-                sh_info: 1,
-                sh_addralign: 8,
-                sh_entsize: SYM_SIZE,
-            },
-        )
+        add_shdr(&mut shdrs, ".dynsym", Shdr::new(SHT_DYNSYM, SHF_ALLOC, base_vaddr + dynsym_off, dynsym_off, dynsym_size as u64, 8).link_info_ent(0, 1, SYM_SIZE))
     } else {
         0
     };
     let dynstr_shndx = if is_dyn {
-        add_shdr(
-            &mut shdrs,
-            ".dynstr",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_STRTAB,
-                sh_flags: SHF_ALLOC,
-                sh_addr: base_vaddr + dynstr_off,
-                sh_offset: dynstr_off,
-                sh_size: dynstr_size as u64,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 1,
-                sh_entsize: 0,
-            },
-        )
+        add_shdr(&mut shdrs, ".dynstr", Shdr::new(SHT_STRTAB, SHF_ALLOC, base_vaddr + dynstr_off, dynstr_off, dynstr_size as u64, 1))
     } else {
         0
     };
     if is_dyn && rela_size > 0 {
-        add_shdr(
-            &mut shdrs,
-            ".rela.dyn",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_RELA,
-                sh_flags: SHF_ALLOC,
-                sh_addr: base_vaddr + rela_off,
-                sh_offset: rela_off,
-                sh_size: rela_size as u64,
-                sh_link: dynsym_shndx,
-                sh_info: 0,
-                sh_addralign: 8,
-                sh_entsize: RELA_SIZE,
-            },
-        );
+        add_shdr(&mut shdrs, ".rela.dyn", Shdr::new(SHT_RELA, SHF_ALLOC, base_vaddr + rela_off, rela_off, rela_size as u64, 8).link_info_ent(dynsym_shndx, 0, RELA_SIZE));
     }
     if is_dyn {
         shdrs[gnu_hash_shndx as usize].sh_link = dynsym_shndx;
         shdrs[dynsym_shndx as usize].sh_link = dynstr_shndx;
     }
 
-    add_shdr(
-        &mut shdrs,
-        ".rodata",
-        Shdr {
-            sh_name: 0,
-            sh_type: SHT_PROGBITS,
-            sh_flags: SHF_ALLOC,
-            sh_addr: rodata_vaddr,
-            sh_offset: rodata_off,
-            sh_size: rodata_size,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 16,
-            sh_entsize: 0,
-        },
-    );
+    add_shdr(&mut shdrs, ".rodata", Shdr::new(SHT_PROGBITS, SHF_ALLOC, rodata_vaddr, rodata_off, rodata_size, 16));
     if eh_frame_hdr_size > 0 {
-        add_shdr(
-            &mut shdrs,
-            ".eh_frame_hdr",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC,
-                sh_addr: eh_frame_hdr_vaddr,
-                sh_offset: eh_frame_hdr_off,
-                sh_size: eh_frame_hdr_size as u64,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 4,
-                sh_entsize: 0,
-            },
-        );
+        add_shdr(&mut shdrs, ".eh_frame_hdr", Shdr::new(SHT_PROGBITS, SHF_ALLOC, eh_frame_hdr_vaddr, eh_frame_hdr_off, eh_frame_hdr_size as u64, 4));
     }
-    add_shdr(
-        &mut shdrs,
-        ".eh_frame",
-        Shdr {
-            sh_name: 0,
-            sh_type: SHT_PROGBITS,
-            sh_flags: SHF_ALLOC,
-            sh_addr: eh_frame_vaddr,
-            sh_offset: eh_frame_off,
-            sh_size: eh_frame_size as u64,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 8,
-            sh_entsize: 0,
-        },
-    );
+    add_shdr(&mut shdrs, ".eh_frame", Shdr::new(SHT_PROGBITS, SHF_ALLOC, eh_frame_vaddr, eh_frame_off, eh_frame_size as u64, 8));
     if gcc_except_size > 0 {
-        add_shdr(
-            &mut shdrs,
-            ".gcc_except_table",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC,
-                sh_addr: gcc_except_vaddr,
-                sh_offset: gcc_except_off,
-                sh_size: gcc_except_size,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 4,
-                sh_entsize: 0,
-            },
-        );
+        add_shdr(&mut shdrs, ".gcc_except_table", Shdr::new(SHT_PROGBITS, SHF_ALLOC, gcc_except_vaddr, gcc_except_off, gcc_except_size, 4));
     }
-    let text_shndx = add_shdr(
-        &mut shdrs,
-        ".text",
-        Shdr {
-            sh_name: 0,
-            sh_type: SHT_PROGBITS,
-            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
-            sh_addr: text_vaddr,
-            sh_offset: text_off,
-            sh_size: text_size,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 16,
-            sh_entsize: 0,
-        },
-    );
+    let text_shndx = add_shdr(&mut shdrs, ".text", Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, text_off, text_size, 16));
     if has_tls {
-        add_shdr(
-            &mut shdrs,
-            ".tdata",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC | SHF_WRITE | SHF_TLS,
-                sh_addr: tdata_vaddr,
-                sh_offset: tdata_off,
-                sh_size: tdata_size as u64,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: TLS_ALIGN as u64,
-                sh_entsize: 0,
-            },
-        );
+        add_shdr(&mut shdrs, ".tdata", Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata_vaddr, tdata_off, tdata_size as u64, TLS_ALIGN as u64));
         if tbss_size > 0 {
-            add_shdr(
-                &mut shdrs,
-                ".tbss",
-                Shdr {
-                    sh_name: 0,
-                    sh_type: SHT_NOBITS,
-                    sh_flags: SHF_ALLOC | SHF_WRITE | SHF_TLS,
-                    sh_addr: tdata_vaddr + tdata_size as u64,
-                    sh_offset: tdata_off + tdata_size as u64,
-                    sh_size: tbss_size as u64,
-                    sh_link: 0,
-                    sh_info: 0,
-                    sh_addralign: TLS_ALIGN as u64,
-                    sh_entsize: 0,
-                },
-            );
+            add_shdr(&mut shdrs, ".tbss", Shdr::new(SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata_vaddr + tdata_size as u64, tdata_off + tdata_size as u64, tbss_size as u64, TLS_ALIGN as u64));
         }
     }
     if is_dyn {
-        add_shdr(
-            &mut shdrs,
-            ".dynamic",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_DYNAMIC,
-                sh_flags: SHF_ALLOC | SHF_WRITE,
-                sh_addr: dynamic_vaddr,
-                sh_offset: dynamic_off,
-                sh_size: dynamic_size as u64,
-                sh_link: dynstr_shndx,
-                sh_info: 0,
-                sh_addralign: 8,
-                sh_entsize: DYN_SIZE,
-            },
-        );
+        add_shdr(&mut shdrs, ".dynamic", Shdr::new(SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynamic_vaddr, dynamic_off, dynamic_size as u64, 8).link_info_ent(dynstr_shndx, 0, DYN_SIZE));
     }
     if has_got {
-        add_shdr(
-            &mut shdrs,
-            ".got",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC | SHF_WRITE,
-                sh_addr: got_vaddr,
-                sh_offset: got_off,
-                sh_size: got_size as u64,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 8,
-                sh_entsize: 8,
-            },
-        );
+        add_shdr(&mut shdrs, ".got", Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, got_vaddr, got_off, got_size as u64, 8).link_info_ent(0, 0, 8));
     }
-    let data_shndx = add_shdr(
-        &mut shdrs,
-        ".data",
-        Shdr {
-            sh_name: 0,
-            sh_type: SHT_PROGBITS,
-            sh_flags: SHF_ALLOC | SHF_WRITE,
-            sh_addr: data_vaddr,
-            sh_offset: data_off,
-            sh_size: data_size,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 16,
-            sh_entsize: 0,
-        },
-    );
+    let data_shndx = add_shdr(&mut shdrs, ".data", Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_vaddr, data_off, data_size, 16));
     if linked.bss_size > 0 {
-        add_shdr(
-            &mut shdrs,
-            ".bss",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_NOBITS,
-                sh_flags: SHF_ALLOC | SHF_WRITE,
-                sh_addr: bss_vaddr,
-                sh_offset: bss_off,
-                sh_size: linked.bss_size,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 16,
-                sh_entsize: 0,
-            },
-        );
+        add_shdr(&mut shdrs, ".bss", Shdr::new(SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vaddr, bss_off, linked.bss_size, 16));
     }
     if !cfg.strip_syms {
-        let symtab_shndx = add_shdr(
-            &mut shdrs,
-            ".symtab",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_SYMTAB,
-                sh_flags: 0,
-                sh_addr: 0,
-                sh_offset: symtab_off,
-                sh_size: symtab_size,
-                sh_link: 0, // patched below -> strtab_shndx
-                sh_info: symtab_first_global,
-                sh_addralign: 8,
-                sh_entsize: SYM_SIZE,
-            },
-        );
-        let strtab_shndx = add_shdr(
-            &mut shdrs,
-            ".strtab",
-            Shdr {
-                sh_name: 0,
-                sh_type: SHT_STRTAB,
-                sh_flags: 0,
-                sh_addr: 0,
-                sh_offset: strtab_off,
-                sh_size: strtab_size,
-                sh_link: 0,
-                sh_info: 0,
-                sh_addralign: 1,
-                sh_entsize: 0,
-            },
-        );
+        let symtab_shndx = add_shdr(&mut shdrs, ".symtab", Shdr::new(SHT_SYMTAB, 0, 0, symtab_off, symtab_size, 8).link_info_ent(0, symtab_first_global, SYM_SIZE));
+        let strtab_shndx = add_shdr(&mut shdrs, ".strtab", Shdr::new(SHT_STRTAB, 0, 0, strtab_off, strtab_size, 1));
         shdrs[symtab_shndx as usize].sh_link = strtab_shndx;
     }
 
-    let shstrtab_name_off = shstrtab.add(".shstrtab");
     let shstrtab_off = if cfg.strip_syms { symtab_off } else { strtab_off + strtab_size };
+    let shstrtab_shndx = add_shdr(&mut shdrs, ".shstrtab", Shdr::new(SHT_STRTAB, 0, 0, shstrtab_off, 0, 1));
     let shstrtab_size = shstrtab.bytes.len() as u64;
-    let shstrtab_shndx = shdrs.len() as u32;
-    shdrs.push(Shdr {
-        sh_name: shstrtab_name_off,
-        sh_type: SHT_STRTAB,
-        sh_flags: 0,
-        sh_addr: 0,
-        sh_offset: shstrtab_off,
-        sh_size: shstrtab_size,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: 1,
-        sh_entsize: 0,
-    });
+    shdrs[shstrtab_shndx as usize].sh_size = shstrtab_size;
     let shdr_off = align_up(shstrtab_off + shstrtab_size, 8);
     let file_size = (shdr_off + shdrs.len() as u64 * SHDR_SIZE) as usize;
     tm.image_ms = t_img.elapsed().as_secs_f64() * 1e3;
@@ -2019,106 +1742,25 @@ fn compile_inner(
     // --- Program Headers ---
     let mut phdrs: Vec<Phdr> = Vec::with_capacity(n_phdrs as usize);
     if is_dyn {
-        phdrs.push(Phdr {
-            p_type: PT_PHDR,
-            p_flags: PF_R,
-            p_offset: EHDR_SIZE,
-            p_vaddr: base_vaddr + EHDR_SIZE,
-            p_paddr: base_vaddr + EHDR_SIZE,
-            p_filesz: n_phdrs * PHDR_SIZE,
-            p_memsz: n_phdrs * PHDR_SIZE,
-            p_align: 8,
-        });
+        phdrs.push(Phdr::new(PT_PHDR, PF_R, EHDR_SIZE, base_vaddr + EHDR_SIZE, n_phdrs * PHDR_SIZE, n_phdrs * PHDR_SIZE, 8));
     }
     if has_interp {
-        phdrs.push(Phdr {
-            p_type: PT_INTERP,
-            p_flags: PF_R,
-            p_offset: interp_off,
-            p_vaddr: base_vaddr + interp_off,
-            p_paddr: base_vaddr + interp_off,
-            p_filesz: interp_bytes.len() as u64,
-            p_memsz: interp_bytes.len() as u64,
-            p_align: 1,
-        });
+        phdrs.push(Phdr::new(PT_INTERP, PF_R, interp_off, base_vaddr + interp_off, interp_bytes.len() as u64, interp_bytes.len() as u64, 1));
     }
     // 3 PT_LOAD segments (RO, RX, RW) in strictly ascending vaddr order.
-    phdrs.push(Phdr {
-        p_type: PT_LOAD,
-        p_flags: PF_R,
-        p_offset: 0,
-        p_vaddr: base_vaddr,
-        p_paddr: base_vaddr,
-        p_filesz: seg0_filesz,
-        p_memsz: seg0_filesz,
-        p_align: seg_align,
-    });
-    phdrs.push(Phdr {
-        p_type: PT_LOAD,
-        p_flags: PF_R | PF_X,
-        p_offset: text_off,
-        p_vaddr: text_vaddr,
-        p_paddr: text_vaddr,
-        p_filesz: text_size.max(4),
-        p_memsz: text_size.max(4),
-        p_align: seg_align,
-    });
-    phdrs.push(Phdr {
-        p_type: PT_LOAD,
-        p_flags: PF_R | PF_W,
-        p_offset: rw_off,
-        p_vaddr: base_vaddr + rw_off,
-        p_paddr: base_vaddr + rw_off,
-        p_filesz: rw_filesz,
-        p_memsz: rw_memsz,
-        p_align: seg_align,
-    });
+    phdrs.push(Phdr::new(PT_LOAD, PF_R, 0, base_vaddr, seg0_filesz, seg0_filesz, seg_align));
+    phdrs.push(Phdr::new(PT_LOAD, PF_R | PF_X, text_off, text_vaddr, text_size.max(4), text_size.max(4), seg_align));
+    phdrs.push(Phdr::new(PT_LOAD, PF_R | PF_W, rw_off, base_vaddr + rw_off, rw_filesz, rw_memsz, seg_align));
     if is_dyn {
-        phdrs.push(Phdr {
-            p_type: PT_DYNAMIC,
-            p_flags: PF_R | PF_W,
-            p_offset: dynamic_off,
-            p_vaddr: dynamic_vaddr,
-            p_paddr: dynamic_vaddr,
-            p_filesz: dynamic_size as u64,
-            p_memsz: dynamic_size as u64,
-            p_align: 8,
-        });
+        phdrs.push(Phdr::new(PT_DYNAMIC, PF_R | PF_W, dynamic_off, dynamic_vaddr, dynamic_size as u64, dynamic_size as u64, 8));
     }
     if has_tls {
-        phdrs.push(Phdr {
-            p_type: PT_TLS,
-            p_flags: PF_R,
-            p_offset: tdata_off,
-            p_vaddr: tdata_vaddr,
-            p_paddr: tdata_vaddr,
-            p_filesz: tdata_size as u64,
-            p_memsz: (tdata_size + tbss_size) as u64,
-            p_align: TLS_ALIGN as u64,
-        });
+        phdrs.push(Phdr::new(PT_TLS, PF_R, tdata_off, tdata_vaddr, tdata_size as u64, (tdata_size + tbss_size) as u64, TLS_ALIGN as u64));
     }
     if eh_frame_hdr_size > 0 {
-        phdrs.push(Phdr {
-            p_type: PT_GNU_EH_FRAME,
-            p_flags: PF_R,
-            p_offset: eh_frame_hdr_off,
-            p_vaddr: eh_frame_hdr_vaddr,
-            p_paddr: eh_frame_hdr_vaddr,
-            p_filesz: eh_frame_hdr_size as u64,
-            p_memsz: eh_frame_hdr_size as u64,
-            p_align: 4,
-        });
+        phdrs.push(Phdr::new(PT_GNU_EH_FRAME, PF_R, eh_frame_hdr_off, eh_frame_hdr_vaddr, eh_frame_hdr_size as u64, eh_frame_hdr_size as u64, 4));
     }
-    phdrs.push(Phdr {
-        p_type: PT_GNU_STACK,
-        p_flags: PF_R | PF_W,
-        p_offset: 0,
-        p_vaddr: 0,
-        p_paddr: 0,
-        p_filesz: 0,
-        p_memsz: 0,
-        p_align: 16,
-    });
+    phdrs.push(Phdr::new(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16));
     debug_assert_eq!(phdrs.len() as u64, n_phdrs);
     for (i, p) in phdrs.iter().enumerate() {
         let at = EHDR_SIZE as usize + i * PHDR_SIZE as usize;
@@ -2284,61 +1926,28 @@ fn compile_inner(
         base + r.addend as u64
     };
     let mut r_at = rela_off as usize;
-    for r in &data_relocs {
-        let target = resolve_target(r);
-        let slot_file = data_off as usize + r.at as usize;
-        out[slot_file..slot_file + 8].copy_from_slice(&target.to_le_bytes());
+    let push_rela = |out: &mut [u8], r_at: &mut usize, off: u64, sym: u32, rtype: u64, addend: i64| {
         if is_dyn {
-            write_rela(
-                &mut out[r_at..r_at + RELA_SIZE as usize],
-                data_vaddr + r.at as u64,
-                0,
-                cfg.arch.rel_relative(),
-                target as i64,
-            );
-            r_at += RELA_SIZE as usize;
+            write_rela(&mut out[*r_at..*r_at + RELA_SIZE as usize], off, sym, rtype, addend);
+            *r_at += RELA_SIZE as usize;
+        }
+    };
+    let rel_relative = cfg.arch.rel_relative();
+    for (relocs, base_file, base_va) in [(&data_relocs, data_off, data_vaddr), (&tdata_relocs, tdata_off, tdata_vaddr)] {
+        for r in relocs {
+            let target = resolve_target(r);
+            let sf = base_file as usize + r.at as usize;
+            out[sf..sf + 8].copy_from_slice(&target.to_le_bytes());
+            push_rela(out, &mut r_at, base_va + r.at as u64, 0, rel_relative, target as i64);
         }
     }
-    for r in &tdata_relocs {
-        let target = resolve_target(r);
-        let slot_file = tdata_off as usize + r.at as usize;
-        out[slot_file..slot_file + 8].copy_from_slice(&target.to_le_bytes());
-        if is_dyn {
-            write_rela(
-                &mut out[r_at..r_at + RELA_SIZE as usize],
-                tdata_vaddr + r.at as u64,
-                0,
-                cfg.arch.rel_relative(),
-                target as i64,
-            );
-            r_at += RELA_SIZE as usize;
-        }
-    }
-    if is_dyn {
-        for &(slot_vaddr, target) in &linked_data_relatives {
-            write_rela(
-                &mut out[r_at..r_at + RELA_SIZE as usize],
-                slot_vaddr,
-                0,
-                cfg.arch.rel_relative(),
-                target as i64,
-            );
-            r_at += RELA_SIZE as usize;
-        }
+    for &(slot_vaddr, target) in &linked_data_relatives {
+        push_rela(out, &mut r_at, slot_vaddr, 0, rel_relative, target as i64);
     }
     if need_dso_handle {
-        let slot_file = data_off as usize + dso_handle_off as usize;
-        out[slot_file..slot_file + 8].copy_from_slice(&dso_handle_vaddr.to_le_bytes());
-        if is_dyn {
-            write_rela(
-                &mut out[r_at..r_at + RELA_SIZE as usize],
-                dso_handle_vaddr,
-                0,
-                cfg.arch.rel_relative(),
-                dso_handle_vaddr as i64,
-            );
-            r_at += RELA_SIZE as usize;
-        }
+        let sf = data_off as usize + dso_handle_off as usize;
+        out[sf..sf + 8].copy_from_slice(&dso_handle_vaddr.to_le_bytes());
+        push_rela(out, &mut r_at, dso_handle_vaddr, 0, rel_relative, dso_handle_vaddr as i64);
     }
     // Populate statically-resolved GOT slots (`elf_link`, Concorde exports, `__dso_handle`, musl `_Unwind_*`)
     // and emit `R_*_RELATIVE` in `ET_DYN`.
@@ -2358,99 +1967,41 @@ fn compile_inner(
                 }
             })
             .ok_or_else(|| CompileError::Other(format!("elf_link: static GOT target `{name}` vanished")))?;
-        let g_file = got_off as usize + 8 * *slot;
-        out[g_file..g_file + 8].copy_from_slice(&target.to_le_bytes());
-        if is_dyn {
-            write_rela(
-                &mut out[r_at..r_at + RELA_SIZE as usize],
-                got_vaddr + 8 * *slot as u64,
-                0,
-                cfg.arch.rel_relative(),
-                target as i64,
-            );
-            r_at += RELA_SIZE as usize;
-        }
+        let gf = got_off as usize + 8 * *slot;
+        out[gf..gf + 8].copy_from_slice(&target.to_le_bytes());
+        push_rela(out, &mut r_at, got_vaddr + 8 * *slot as u64, 0, rel_relative, target as i64);
     }
     if is_dyn {
         for (slot, &sym_idx) in got_dynsym.iter().enumerate() {
-            if sym_idx == 0 {
-                continue;
+            if sym_idx != 0 {
+                push_rela(out, &mut r_at, got_vaddr + 8 * slot as u64, sym_idx, cfg.arch.rel_glob_dat(), 0);
             }
-            write_rela(
-                &mut out[r_at..r_at + RELA_SIZE as usize],
-                got_vaddr + 8 * slot as u64,
-                sym_idx,
-                cfg.arch.rel_glob_dat(),
-                0,
-            );
-            r_at += RELA_SIZE as usize;
         }
         debug_assert_eq!(r_at, rela_off as usize + rela_size);
     }
 
     // --- `.gcc_except_table` (patch LSDA ULEB128 offsets) ---
     if !gcc_except_tab.is_empty() {
-        for rec in &lsda_recs {
-            let pos = rec[0] as usize;
-            let kind = rec[1] & 0xFF;
-            let width = (rec[1] >> 8) as usize;
-            if kind == R_DIFF {
-                let d = op_byte(rec[2]).saturating_sub(op_byte(rec[3]));
-                uleb_fixed(&mut gcc_except_tab[pos..], d, width);
-            }
-        }
-        out[gcc_except_off as usize..gcc_except_off as usize + gcc_except_tab.len()]
-            .copy_from_slice(&gcc_except_tab);
+        patch_lsda_offsets(&mut gcc_except_tab, &lsda_recs, op_byte);
+        out[gcc_except_off as usize..gcc_except_off as usize + gcc_except_tab.len()].copy_from_slice(&gcc_except_tab);
     }
 
     // --- `.eh_frame` & `.eh_frame_hdr` ---
-    {
-        let eh = &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size];
-        eh[..cie_bytes.len()].copy_from_slice(&cie_bytes);
-        if let Some((pers_fn, _)) = m.personality {
-            let pers_vaddr = code_vaddr + func_byte(pers_fn.0);
-            let field_vaddr = eh_frame_vaddr + pers_field_off as u64;
-            let rel = (pers_vaddr as i64 - field_vaddr as i64) as i32;
-            let po = pers_field_off as usize;
-            eh[po..po + 4].copy_from_slice(&rel.to_le_bytes());
-        }
-        for (idx, lf) in live_fns.iter().enumerate() {
-            let (fn_vaddr, fn_len) = live_fn_bounds(idx);
-            let fde_off = fde_offs[idx] as usize;
-            let has_lsda = has_pers && lf.lsda_off != u32::MAX;
-            let (cfi, total) = if is_x86 {
-                let c = x86_cfi_for_prologue(lf.prologue);
-                (c, x86_fde_len(c, has_lsda))
-            } else {
-                let c = aarch64_cfi_for_prologue(lf.prologue);
-                (c, fde_byte_len(c, has_lsda))
-            };
-            let body_len = (total - 4) as u32;
-            eh[fde_off..fde_off + 4].copy_from_slice(&body_len.to_le_bytes());
-            let cie_base = if has_lsda { cie1_off } else { 0 };
-            let cie_ptr = (fde_off as u32 + 4) - cie_base;
-            eh[fde_off + 4..fde_off + 8].copy_from_slice(&cie_ptr.to_le_bytes());
-            let pc_begin_vaddr = eh_frame_vaddr + fde_off as u64 + 8;
-            let pc_begin_rel = (fn_vaddr as i64 - pc_begin_vaddr as i64) as i32;
-            eh[fde_off + 8..fde_off + 12].copy_from_slice(&pc_begin_rel.to_le_bytes());
-            eh[fde_off + 12..fde_off + 16].copy_from_slice(&(fn_len as u32).to_le_bytes());
-            let mut p = fde_off + 16;
-            if has_lsda {
-                eh[p] = 4; // augmentation data length
-                p += 1;
-                let lsda_vaddr = gcc_except_vaddr + lf.lsda_off as u64;
-                let lsda_field_vaddr = eh_frame_vaddr + p as u64;
-                let lsda_rel = (lsda_vaddr as i64 - lsda_field_vaddr as i64) as i32;
-                eh[p..p + 4].copy_from_slice(&lsda_rel.to_le_bytes());
-                p += 4;
-            } else {
-                eh[p] = 0; // augmentation data length
-                p += 1;
-            }
-            eh[p..p + cfi.len()].copy_from_slice(cfi);
-        }
-        // Trailing 0u32 terminator is already zeroed.
-    }
+    write_eh_frame_section(
+        &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size],
+        &cie_bytes,
+        cie1_off,
+        pers_field_off,
+        m.personality.map(|(f, _)| code_vaddr + func_byte(f.0)),
+        eh_frame_vaddr,
+        gcc_except_vaddr,
+        &fde_offs,
+        live_fns.iter().enumerate().map(|(i, lf)| {
+            let (va, len) = live_fn_bounds(i);
+            (va, len, lf.prologue, lf.lsda_off)
+        }),
+        is_x86,
+    );
     if eh_frame_hdr_size > 0 {
         let hdr = &mut out[eh_frame_hdr_off as usize..eh_frame_hdr_off as usize + eh_frame_hdr_size];
         hdr[0] = 1; // version

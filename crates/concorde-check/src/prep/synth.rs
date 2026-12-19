@@ -41,8 +41,7 @@ impl PathRes<'_> {
 }
 
 /// Replaces the `ERROR(impl-trait)` leaves of `t` in occurrence order by `repl` (no memoization: equal leaves differ).
-pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
-    let _ = leaf;
+pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, repl: &[u32], next: &mut usize) -> u32 {
     if tcx.kind(t) == tk::ERROR && tcx.ent(t)[1] == err::IMPL_TRAIT {
         let r = repl.get(*next).copied().unwrap_or(t);
         *next += 1;
@@ -55,7 +54,7 @@ pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], n
     }
     let new: Vec<u32> = kids
         .iter()
-        .map(|&c| if c & concorde_ty::consts::CONST_TAG != 0 { c } else { replace_in_order(tcx, c, leaf, repl, next) })
+        .map(|&c| if c & concorde_ty::consts::CONST_TAG != 0 { c } else { replace_in_order(tcx, c, repl, next) })
         .collect();
     tcx.rebuild(t, &new)
 }
@@ -83,7 +82,7 @@ const MAX_ASSOC_BOUND_DEPTH: u32 = 4;
 const MAX_NESTED_IMPLS: usize = 64;
 
 /// Minimal AST + lowered-output view needed by `bound_rows` / `assoc_bound_rows` (implemented for `Dump` and unit tests).
-trait AstDump {
+pub(super) trait AstDump {
     fn kind(&self, n: u32) -> u16;
     fn flags(&self, n: u32) -> u32;
     fn payload(&self, n: u32) -> u32;
@@ -143,21 +142,6 @@ fn bound_args(dump: &impl AstDump, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -
 /// `Name: Bounds`) for the type `self_ty`, with `tags`; the associated-type bounds inside them recursively.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bound_rows(
-    dump: &Dump<'_>,
-    paths: &PathRes<'_>,
-    w: &World,
-    tcx: &mut Tcx,
-    holder: u32,
-    self_ty: u32,
-    fn_once_output: u32,
-    tags: u32,
-    depth: u32,
-) -> Vec<Pred> {
-    bound_rows_in(dump, paths, w, tcx, holder, self_ty, fn_once_output, tags, depth)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn bound_rows_in(
     dump: &impl AstDump,
     paths: &PathRes<'_>,
     w: &World,
@@ -241,7 +225,7 @@ fn assoc_bound_rows(
         }
         let Some((item, iargs)) = assoc_item(w, tcx, tr, args, dump.payload(ab)) else { continue };
         let alias = tcx.alias(item, &iargs);
-        rows.extend(bound_rows_in(dump, paths, w, tcx, ab, alias, fn_once_output, tags, depth + 1));
+        rows.extend(bound_rows(dump, paths, w, tcx, ab, alias, fn_once_output, tags, depth + 1));
     }
 }
 
@@ -425,6 +409,29 @@ fn impl_trait_name(dump: &Dump<'_>, im: u32) -> Option<String> {
     s.starts_with("impl ").then_some(s)
 }
 
+fn expand_nested_impls(dump: &Dump<'_>, seeds: &[u32]) -> (Vec<u32>, Vec<std::ops::Range<usize>>) {
+    let mut order: Vec<u32> = seeds.to_vec();
+    let mut inner: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut q = 0;
+    while q < order.len() && order.len() < MAX_NESTED_IMPLS {
+        let start = order.len();
+        impl_nodes(dump, order[q], &mut order);
+        inner.push(start..order.len());
+        q += 1;
+    }
+    inner.resize(order.len(), 0..0);
+    (order, inner)
+}
+
+fn append_def_preds(w: &mut World, d: u32, extra: impl IntoIterator<Item = Pred>) {
+    let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
+    let old: Vec<Pred> = w.preds[first..first + n].to_vec();
+    w.pred_first[d as usize] = w.preds.len() as u32;
+    w.preds.extend(old);
+    w.preds.extend(extra);
+    w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
+}
+
 /// `sites`: `impl_trait_sites(dump)`.
 pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[Site]) {
     let impl_sym = f.syms.len() as u32;
@@ -435,7 +442,6 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     }
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
-    let leaf = ty::ERR0 + err::IMPL_TRAIT;
     let mut impl_name_syms: concorde_cpu::FxMap<String, u32> = concorde_cpu::FxMap::default();
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     let sizedness =
@@ -448,20 +454,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         }
         let explicit = f.param_defs.get(&d).map_or(0, |v| v.len()) as u32;
         let own_off = w.gen_total[d as usize].saturating_sub(w.gen_own[d as usize]);
-        // An `impl Trait` in an associated-type binding of another (`impl IntoIterator<Item = impl Into<OsString>>`,
-        // clap_lex's `insert`) is a synthetic parameter of its own, after the outer ones, that the binding names
-        // (rustc's nested universal `impl Trait`). `order[j]` is the node of parameter `j`, `inner[j]` the slots of
-        // the ones written in its bindings, in order.
-        let mut order: Vec<u32> = impls.clone();
-        let mut inner: Vec<std::ops::Range<usize>> = vec![];
-        let mut q = 0;
-        while q < order.len() && order.len() < MAX_NESTED_IMPLS {
-            let start = order.len();
-            impl_nodes(dump, order[q], &mut order);
-            inner.push(start..order.len());
-            q += 1;
-        }
-        inner.resize(order.len(), 0..0);
+        let (order, inner) = expand_nested_impls(dump, impls);
         if w.gen_own[d as usize] < explicit + order.len() as u32 {
             w.gen_own[d as usize] = explicit + order.len() as u32;
             w.gen_total[d as usize] = own_off + w.gen_own[d as usize];
@@ -497,14 +490,10 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             if !inner[j].is_empty() {
                 let mut next = 0;
                 for r in own.iter_mut().filter(|r| r.kind == ppk::PROJ) {
-                    r.b = replace_in_order(tcx, r.b, leaf, &params[inner[j].clone()], &mut next);
+                    r.b = replace_in_order(tcx, r.b, &params[inner[j].clone()], &mut next);
                 }
             }
             rows.extend(own);
-            // The implicit sizedness bound of a type parameter (`impl Trait` is one): `Sized`, or `MetaSized` with
-            // `?Sized`, none with an explicit sizedness bound (the predicate kernel's `sizedness_of_bounds`). Without
-            // it, `Enumerate<impl Iterator>: Iterator` (whose impl needs `I: Sized`) did not hold, and no method of
-            // the adapter was found.
             let (mut relaxed, mut explicit) = (false, false);
             for b in dump.children(im) {
                 if dump.kind(b) != k::TRAIT_BOUND {
@@ -527,60 +516,39 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
                 }
             }
         }
-        // The def's own rows first (relocated to the end of the table, new ones appended), then the opaque defs.
-        let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
-        let old: Vec<Pred> = w.preds[first..first + n].to_vec();
-        w.pred_first[d as usize] = w.preds.len() as u32;
-        w.preds.extend(old);
-        w.preds.extend(rows);
-        w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
+        append_def_preds(w, d, rows);
         if !ret_impls.is_empty() {
-            // Nested return-position `impl Trait` (`-> impl Iterator<Item = (T, impl FnOnce(...) -> ...)>`,
-            // addr2line's `preload_units`): expand nested `TY_IMPL`s in pre-order into sibling opaque defs and
-            // substitute them into their enclosing opaque's bound/projection rows.
-            let mut ret_order: Vec<u32> = ret_impls.clone();
-            let mut ret_inner: Vec<std::ops::Range<usize>> = vec![];
-            let mut rq = 0;
-            while rq < ret_order.len() && ret_order.len() < MAX_NESTED_IMPLS {
-                let start = ret_order.len();
-                impl_nodes(dump, ret_order[rq], &mut ret_order);
-                ret_inner.push(start..ret_order.len());
-                rq += 1;
-            }
-            ret_inner.resize(ret_order.len(), 0..0);
+            let (ret_order, ret_inner) = expand_nested_impls(dump, ret_impls);
             let ident = identity(f, w, tcx, d, impl_sym);
             let mut ret_ods = Vec::with_capacity(ret_order.len());
             let mut ret_opaques = Vec::with_capacity(ret_order.len());
             for (k_, &im) in ret_order.iter().enumerate() {
-                // The opaque type's id is needed inside its own bounds: every def is created first, rows filled after.
                 let od = new_opaque_def(f, w, d, k_, im, vec![]);
                 let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
                 ret_ods.push(od);
                 ret_opaques.push(o);
             }
             for (j, &im) in ret_order.iter().enumerate() {
-                let od = ret_ods[j];
-                let o = ret_opaques[j];
+                let (od, o) = (ret_ods[j], ret_opaques[j]);
                 let mut rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output, ppk::TAG_PRED, 0);
                 if !ret_inner[j].is_empty() {
                     let sub = &ret_opaques[ret_inner[j].clone()];
                     let mut next = 0;
                     for r in rows.iter_mut() {
                         if r.kind == ppk::PROJ {
-                            r.b = replace_in_order(tcx, r.b, leaf, sub, &mut next);
+                            r.b = replace_in_order(tcx, r.b, sub, &mut next);
                         } else if r.kind == ppk::TRAIT && r.a != 0 {
-                            let list = tcx.list(r.a).to_vec();
+                            let mut list = tcx.list(r.a).to_vec();
                             if list.iter().skip(1).any(|&x| {
                                 x & concorde_ty::consts::CONST_TAG == 0
                                     && tcx.ent(x)[3] & concorde_ty::consts::tf::HAS_ERROR != 0
                             }) {
-                                let mut new_list = list;
-                                for x in new_list.iter_mut().skip(1) {
+                                for x in list.iter_mut().skip(1) {
                                     if *x & concorde_ty::consts::CONST_TAG == 0 {
-                                        *x = replace_in_order(tcx, *x, leaf, sub, &mut next);
+                                        *x = replace_in_order(tcx, *x, sub, &mut next);
                                     }
                                 }
-                                r.a = tcx.intern_list(&new_list);
+                                r.a = tcx.intern_list(&list);
                             }
                         }
                     }
@@ -592,7 +560,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             repl.extend_from_slice(&ret_opaques[..ret_impls.len()]);
         }
         let mut next = 0;
-        w.ty_of[d as usize] = replace_in_order(tcx, sig, leaf, &repl, &mut next);
+        w.ty_of[d as usize] = replace_in_order(tcx, sig, &repl, &mut next);
     }
 }
 
@@ -664,7 +632,7 @@ pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx,
             ods.sort_unstable();
             let repl: Vec<u32> = ods.iter().map(|&(_, o)| tcx.mk_list_ty(tk::ALIAS_OPAQUE, o, &ident)).collect();
             let mut next = 0;
-            replace_in_order(tcx, t, ty::ERR0 + err::IMPL_TRAIT, &repl, &mut next)
+            replace_in_order(tcx, t, &repl, &mut next)
         } else {
             t
         };
@@ -785,21 +753,16 @@ pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx
             add.push((def, rows));
         }
     }
-    // Each owner's rows relocated to the end of the table once, the new ones after them.
     add.sort_by_key(|x| x.0);
     let mut i = 0;
     while i < add.len() {
         let d = add[i].0;
-        let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
-        let old: Vec<Pred> = w.preds[first..first + n].to_vec();
-        w.pred_first[d as usize] = w.preds.len() as u32;
-        w.preds.extend(old);
+        let mut extra = Vec::new();
         while i < add.len() && add[i].0 == d {
-            let rows = std::mem::take(&mut add[i].1);
-            w.preds.extend(rows);
+            extra.extend(std::mem::take(&mut add[i].1));
             i += 1;
         }
-        w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
+        append_def_preds(w, d, extra);
     }
 }
 

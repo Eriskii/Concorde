@@ -325,26 +325,21 @@ fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs, parallel: bo
     SymPlan { kept, chunk_str_bases, nsyms: nsyms as u32, strsize: strsize as u32, strlen, total_bytes }
 }
 
-/// Writes the planned nlist + string table directly into `dst` (at byte `at` of `__LINKEDIT`), writing every byte
-/// deterministically without assuming `dst` is pre-zeroed, and returns the `R_SYM` code-offset records.
-fn write_symbols_into(m: &ModuleBuf, funcs: &Funcs, plan: &SymPlan, at: u32, dst: &mut [u8]) -> Vec<[u32; 4]> {
-    write_symbols_raw(&m.names, funcs, plan, at, dst, true)
-}
-
-/// Writes the planned nlist + string table directly into `dst` and writes the `R_SYM` records (optionally remapping
-/// op indices for live-op compaction) directly into `recs_dst` (`16 * plan.nsyms` bytes), avoiding intermediate Vecs.
-fn write_symbols_packed(
-    m: &ModuleBuf,
+/// Writes the planned nlist + string table directly into `dst` and writes the `R_SYM` records into `recs_ptr`
+/// (16 bytes per symbol in LE `[u32; 4]` order, optionally remapping op indices), avoiding intermediate Vecs.
+#[allow(clippy::too_many_arguments)]
+fn write_symbols_impl(
+    names: &[Box<str>],
     funcs: &Funcs,
     plan: &SymPlan,
     at: u32,
     dst: &mut [u8],
-    recs_dst: &mut [u8],
+    recs_base: usize,
+    parallel: bool,
     remap: Option<&(dyn Fn(u32) -> u32 + Sync)>,
 ) {
     let nsyms = plan.kept.len();
     assert!(dst.len() >= plan.total_bytes);
-    assert!(recs_dst.len() >= 16 * nsyms);
     if nsyms == 0 {
         dst[..plan.total_bytes].fill(0);
         return;
@@ -355,7 +350,6 @@ fn write_symbols_packed(
     if sym_bytes + plan.strlen < plan.total_bytes {
         dst[sym_bytes + plan.strlen..plan.total_bytes].fill(0);
     }
-    let names = &m.names;
     let hi_vm = ((VM_BASE >> 32) as u32).to_le_bytes();
     let write_chunk = |c: usize, syms_ptr: *mut u8, strs_ptr: *mut u8, recs_ptr: *mut u8| {
         let lo = c * SYM_CHUNK;
@@ -389,8 +383,7 @@ fn write_symbols_packed(
     let n_chunks = plan.chunk_str_bases.len();
     let syms_base = dst.as_mut_ptr() as usize;
     let strs_base = unsafe { dst.as_mut_ptr().add(sym_bytes) } as usize;
-    let recs_base = recs_dst.as_mut_ptr() as usize;
-    if nsyms >= 4096 {
+    if parallel && nsyms >= 4096 {
         par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
             for c in lo_c..hi_c {
                 write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut u8);
@@ -411,55 +404,8 @@ fn write_symbols_raw(
     dst: &mut [u8],
     parallel: bool,
 ) -> Vec<[u32; 4]> {
-    let nsyms = plan.kept.len();
-    assert!(dst.len() >= plan.total_bytes);
-    if nsyms == 0 {
-        dst[..plan.total_bytes].fill(0);
-        return Vec::new();
-    }
-    let sym_bytes = 16 * nsyms;
-    dst[sym_bytes] = b' ';
-    dst[sym_bytes + 1] = 0;
-    if sym_bytes + plan.strlen < plan.total_bytes {
-        dst[sym_bytes + plan.strlen..plan.total_bytes].fill(0);
-    }
-    let mut recs = vec![[0u32; 4]; nsyms];
-    let hi_vm = ((VM_BASE >> 32) as u32).to_le_bytes();
-    let write_chunk = |c: usize, syms_ptr: *mut u8, strs_ptr: *mut u8, recs_ptr: *mut [u32; 4]| {
-        let lo = c * SYM_CHUNK;
-        let hi = (lo + SYM_CHUNK).min(nsyms);
-        let mut s = plan.chunk_str_bases[c];
-        for (i, &(r, id)) in plan.kept[lo..hi].iter().enumerate() {
-            let idx = lo + i;
-            let name = names[id as usize].as_bytes();
-            // SAFETY: chunk `c` owns disjoint ranges `syms[lo*16..hi*16]`, `strs[base..base+len]`, and `recs[lo..hi]`.
-            unsafe {
-                let nl = syms_ptr.add(idx * 16);
-                std::ptr::copy_nonoverlapping((s as u32).to_le_bytes().as_ptr(), nl, 4);
-                std::ptr::copy_nonoverlapping([0x0Eu8, 1, 0, 0, 0, 0, 0, 0].as_ptr(), nl.add(4), 8);
-                std::ptr::copy_nonoverlapping(hi_vm.as_ptr(), nl.add(12), 4);
-                std::ptr::copy_nonoverlapping(name.as_ptr(), strs_ptr.add(s), name.len());
-                *strs_ptr.add(s + name.len()) = 0;
-                *recs_ptr.add(idx) = [at + 16 * idx as u32 + 8, crate::unwind::R_SYM, funcs.starts[r as usize], 0];
-            }
-            s += name.len() + 1;
-        }
-    };
-    let n_chunks = plan.chunk_str_bases.len();
-    let syms_base = dst.as_mut_ptr() as usize;
-    let strs_base = unsafe { dst.as_mut_ptr().add(sym_bytes) } as usize;
-    let recs_base = recs.as_mut_ptr() as usize;
-    if parallel && nsyms >= 4096 {
-        par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
-            for c in lo_c..hi_c {
-                write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut [u32; 4]);
-            }
-        });
-    } else {
-        for c in 0..n_chunks {
-            write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut [u32; 4]);
-        }
-    }
+    let mut recs = vec![[0u32; 4]; plan.kept.len()];
+    write_symbols_impl(names, funcs, plan, at, dst, recs.as_mut_ptr() as usize, parallel, None);
     recs
 }
 
@@ -968,12 +914,13 @@ impl ImagePlan {
         let sym_off = self.le_start + (self.fixups_len + self.exports_len) as usize;
         let fs = funcs.or(self.all_funcs.as_ref());
         let sym_recs = match fs {
-            Some(f) if self.sym_plan.nsyms > 0 => write_symbols_into(
-                m,
+            Some(f) if self.sym_plan.nsyms > 0 => write_symbols_raw(
+                &m.names,
                 f,
                 &self.sym_plan,
                 self.fixups_len + self.exports_len,
                 &mut blob[sym_off..sym_off + self.sym_plan.total_bytes],
+                true,
             ),
             _ => Vec::new(),
         };
@@ -1031,13 +978,15 @@ impl ImagePlan {
         match fs {
             Some(f) if n_sym > 0 => {
                 let (blob_part, tail_part) = dst.split_at_mut(sym_recs_off);
-                write_symbols_packed(
-                    m,
+                assert!(tail_part.len() >= n_sym * 16);
+                write_symbols_impl(
+                    &m.names,
                     f,
                     &self.sym_plan,
                     self.fixups_len + self.exports_len,
                     &mut blob_part[sym_off..sym_off + self.sym_plan.total_bytes],
-                    &mut tail_part[..n_sym * 16],
+                    tail_part.as_mut_ptr() as usize,
+                    true,
                     remap,
                 );
             }
@@ -1054,72 +1003,30 @@ impl ImagePlan {
         }
 
         let dst_base = dst.as_mut_ptr() as usize;
-        // SAFETY: `regions_off` and `patches_off` are disjoint and within `dst[..relocs_off]`.
-        unsafe {
-            let out = dst_base as *mut u8;
-            for (i, &r) in self.regions.iter().enumerate() {
-                put_rec(out.add(regions_off + i * 16), r);
-            }
-            for (i, &p) in self.patches.iter().enumerate() {
-                put_rec(out.add(patches_off + i * 16), p);
-            }
-        }
-
-        let relocs = self.data_plan.relocs.as_slice();
-        if relocs.len() >= 16_384 {
-            par_chunks(concorde_cpu::shared_pool(), relocs.len(), 4096, &|lo, hi| {
+        let write_recs = |recs: &[[u32; 4]], base_off: usize, do_remap: bool| {
+            let chunk = if recs.len() >= 16_384 { 4096 } else { recs.len().max(1) };
+            par_chunks(concorde_cpu::shared_pool(), recs.len(), chunk, &|lo, hi| {
                 let out = dst_base as *mut u8;
-                for (j, &r) in relocs[lo..hi].iter().enumerate() {
-                    // SAFETY: disjoint 16-byte slots within `dst[relocs_off..unwind_off]`.
-                    unsafe { put_rec(out.add(relocs_off + (lo + j) * 16), r) };
+                for (j, &(mut r)) in recs[lo..hi].iter().enumerate() {
+                    if do_remap && let Some(map) = remap {
+                        r[2] = map(r[2]);
+                        if (r[1] & 0xFF) == crate::unwind::R_DIFF {
+                            r[3] = map(r[3]);
+                        }
+                    }
+                    // SAFETY: disjoint 16-byte slots within `dst`.
+                    unsafe { put_rec(out.add(base_off + (lo + j) * 16), r) };
                 }
             });
-        } else {
-            // SAFETY: disjoint 16-byte slots within `dst[relocs_off..unwind_off]`.
-            unsafe {
-                let out = dst_base as *mut u8;
-                for (i, &r) in relocs.iter().enumerate() {
-                    put_rec(out.add(relocs_off + i * 16), r);
-                }
-            }
-        }
-
-        let write_unwind_slice = |recs: &[[u32; 4]], base_off: usize| {
-            if recs.len() >= 16_384 {
-                par_chunks(concorde_cpu::shared_pool(), recs.len(), 4096, &|lo, hi| {
-                    let out = dst_base as *mut u8;
-                    for (j, &(mut r)) in recs[lo..hi].iter().enumerate() {
-                        if let Some(map) = remap {
-                            r[2] = map(r[2]);
-                            if (r[1] & 0xFF) == crate::unwind::R_DIFF {
-                                r[3] = map(r[3]);
-                            }
-                        }
-                        // SAFETY: disjoint 16-byte slots within `dst[base_off..sym_recs_off]`.
-                        unsafe { put_rec(out.add(base_off + (lo + j) * 16), r) };
-                    }
-                });
-            } else {
-                // SAFETY: disjoint 16-byte slots within `dst[base_off..sym_recs_off]`.
-                unsafe {
-                    let out = dst_base as *mut u8;
-                    for (i, &(mut r)) in recs.iter().enumerate() {
-                        if let Some(map) = remap {
-                            r[2] = map(r[2]);
-                            if (r[1] & 0xFF) == crate::unwind::R_DIFF {
-                                r[3] = map(r[3]);
-                            }
-                        }
-                        put_rec(out.add(base_off + i * 16), r);
-                    }
-                }
-            }
         };
+        write_recs(&self.regions, regions_off, false);
+        write_recs(&self.patches, patches_off, false);
+        write_recs(&self.data_plan.relocs, relocs_off, false);
         if let Some(u) = &self.uplan {
-            write_unwind_slice(&u.recs, unwind_off);
+            write_recs(&u.recs, unwind_off, true);
         }
         if !self.ex.recs.is_empty() {
-            write_unwind_slice(&self.ex.recs, unwind_off + n_uplan * 16);
+            write_recs(&self.ex.recs, unwind_off + n_uplan * 16, true);
         }
 
         dst[end_pos..end_pos + 16].fill(0);

@@ -16,7 +16,7 @@ use crate::bound::{self, is_fuel};
 use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::ResolveInput;
-use crate::rounds::{ROUNDS, encode_final, encode_paths, encode_rounds};
+use crate::rounds::{ROUNDS, bind, encode_final, encode_paths, encode_rounds};
 use crate::submit::{At, Sent, wait_all};
 use crate::tables::{Limits, Resolved, bits};
 use concorde_gpu::{Len, MetalContext, ops, radix, scan};
@@ -214,14 +214,8 @@ fn begin(
     // Without dead nodes the selection walks nowhere (`node_alive` returns at once): no steps, no share.
     let (sel_cap, sel_share) = if params.has_dead != 0 { (c("SEL"), g.share(pool::SEL)) } else { (0, 0) };
     g.dispatch("res_sel_count", slot::BLOCKS, sel_cap, sel_share, |b| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, dead);
-        b.set_buffer(3, &bc_items);
-        b.set_buffer(4, &bc_paths);
-        b.set_bytes(5, &sel);
-        b.set_buffer_offset(6, &r.status, g.pool_word() * 4);
-        b.set_buffer_offset(29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4);
+        bind!(b; a.head, a.parent, dead, &bc_items, &bc_paths, (bytes &sel),
+            (off &r.status, g.pool_word() * 4), (at 29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4));
     })?;
     let blocks = Len::device_at(&r.counts_aligned, slot::BLOCKS * slot::STRIDE, n_blocks_cap);
     {
@@ -233,36 +227,14 @@ fn begin(
     }
     g.plan();
     g.dispatch("res_sel_emit", slot::BLOCKS, sel_cap, sel_share, |b| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, dead);
-        b.set_buffer(3, &bc_items);
-        b.set_buffer(4, &bc_paths);
-        b.set_buffer(5, &r.inode);
-        b.set_buffer(6, &r.pnode);
-        b.set_bytes(7, &sel);
-        b.set_buffer(8, &r.status);
-        b.set_buffer_offset(9, &r.status, g.pool_word() * 4);
-        b.set_buffer_offset(29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4);
+        bind!(b; a.head, a.parent, dead, &bc_items, &bc_paths, &r.inode, &r.pnode, (bytes &sel),
+            &r.status, (off &r.status, g.pool_word() * 4), (at 29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4));
     })?;
 
     // ---- 2. classify and number ---------------------------------------------------------------------------------
     g.dispatch_parts("res_classify", slot::ITEMS, c("CLASSIFY"), g.share(pool::CLASSIFY), |b, part, parts| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, a.size);
-        b.set_buffer(3, a.payload);
-        b.set_buffer(4, &r.inode);
-        b.set_buffer(5, &r.crates);
-        b.set_buffer(6, &r.wk);
-        b.set_buffer(7, &r.iflags);
-        b.set_buffer(8, &r.ipar);
-        b.set_buffer(9, &r.s_def);
-        b.set_buffer(10, &r.s_imp);
-        b.set_buffer(11, &r.s_ent);
-        b.set_bytes(12, &pp(part, parts));
-        b.set_buffer(13, &r.status);
-        b.set_buffer_offset(14, &r.status, g.pool_word() * 4);
+        bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.crates, &r.wk, &r.iflags, &r.ipar,
+            &r.s_def, &r.s_imp, &r.s_ent, (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
     })?;
     let items = Len::device_at(&r.counts_aligned, slot::ITEMS * slot::STRIDE, lim.items);
     {
@@ -282,44 +254,13 @@ fn begin(
     g.plan();
 
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
-    g.dispatch_parts(
-        "res_def_scatter",
-        slot::ITEMS,
-        c("DEF_SCATTER"),
-        g.share(pool::DEF_SCATTER),
-        |b, part, parts| {
-            b.set_buffer(0, a.head);
-            b.set_buffer(1, a.parent);
-            b.set_buffer(2, a.size);
-            b.set_buffer(3, a.payload);
-            b.set_buffer(4, &r.inode);
-            b.set_buffer(5, &r.crates);
-            b.set_buffer(6, &r.cname);
-            b.set_buffer(7, &r.wk);
-            b.set_buffer(8, &r.iflags);
-            b.set_buffer(9, &r.ipar);
-            b.set_buffer(10, &r.s_def);
-            b.set_buffer(11, &r.dnode);
-            b.set_buffer(12, &r.dinfo);
-            b.set_bytes(13, &pp(part, parts));
-            b.set_buffer(14, &r.status);
-            b.set_buffer_offset(15, &r.status, g.pool_word() * 4);
-        },
-    )?;
+    g.dispatch_parts("res_def_scatter", slot::ITEMS, c("DEF_SCATTER"), g.share(pool::DEF_SCATTER), |b, part, parts| {
+        bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.crates, &r.cname, &r.wk, &r.iflags, &r.ipar,
+            &r.s_def, &r.dnode, &r.dinfo, (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+    })?;
     g.dispatch_parts("res_def_parent", slot::DEFS, c("DEF_PARENT"), g.share(pool::DEF_PARENT), |b, part, parts| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, a.size);
-        b.set_buffer(3, &r.dnode);
-        b.set_buffer(4, &r.dinfo);
-        b.set_buffer(5, &r.crates);
-        b.set_buffer(6, &r.mf_file);
-        b.set_buffer(7, &r.mf_decl);
-        b.set_buffer(8, &r.d0);
-        b.set_buffer(9, &r.s_cont);
-        b.set_bytes(10, &pp(part, parts));
-        b.set_buffer(11, &r.status);
-        b.set_buffer_offset(12, &r.status, g.pool_word() * 4);
+        bind!(b; a.head, a.parent, a.size, &r.dnode, &r.dinfo, &r.crates, &r.mf_file, &r.mf_decl, &r.d0, &r.s_cont,
+            (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
     })?;
     let defs = Len::device_at(&r.counts_aligned, slot::DEFS * slot::STRIDE, lim.defs);
     {
@@ -330,83 +271,30 @@ fn begin(
     }
     g.plan();
     g.dispatch_parts("res_def_module", slot::DEFS, c("DEF_MODULE"), g.share(pool::DEF_MODULE), |b, part, parts| {
-        b.set_buffer(0, &r.d0);
-        b.set_buffer(1, &r.s_cont);
-        b.set_buffer(2, &r.crates);
-        b.set_buffer(3, &r.d1);
-        b.set_buffer(4, &r.cont_def);
-        b.set_buffer(5, &r.cinfo);
-        b.set_bytes(6, &pp(part, parts));
-        b.set_buffer(7, &r.status);
-        b.set_buffer_offset(8, &r.status, g.pool_word() * 4);
+        bind!(b; &r.d0, &r.s_cont, &r.crates, &r.d1, &r.cont_def, &r.cinfo,
+            (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
     })?;
     g.threads("res_croot", nc, c("CROOT"), g.share(pool::CROOT), |b| {
-        b.set_buffer(0, &r.dnode);
-        b.set_buffer(1, &r.d1);
-        b.set_buffer(2, &r.crates);
-        b.set_buffer(3, &r.croot);
-        b.set_buffer(4, &r.croot_def);
-        b.set_bytes(5, &params);
-        b.set_buffer_offset(6, &r.status, g.pool_word() * 4);
-        b.set_buffer_offset(30, &r.counts_aligned, slot::DEFS * slot::STRIDE * 4);
+        bind!(b; &r.dnode, &r.d1, &r.crates, &r.croot, &r.croot_def, (bytes &params),
+            (off &r.status, g.pool_word() * 4), (at 30, &r.counts_aligned, slot::DEFS * slot::STRIDE * 4));
     })?;
     g.dispatch("res_def_vis", slot::DEFS, cap::DEF_VIS, g.share(pool::DEF_VIS), |b| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, a.size);
-        b.set_buffer(3, a.payload);
-        b.set_buffer(4, &r.d0);
-        b.set_buffer(5, &r.d1);
-        b.set_buffer(6, &r.cinfo);
-        b.set_buffer(7, &r.croot);
-        b.set_buffer(8, &r.dvis);
-        b.set_buffer(9, &r.status);
-        b.set_buffer_offset(10, &r.status, g.pool_word() * 4);
+        bind!(b; a.head, a.parent, a.size, a.payload, &r.d0, &r.d1, &r.cinfo, &r.croot, &r.dvis, &r.status,
+            (off &r.status, g.pool_word() * 4));
     })?;
 
     // ---- 4. entries of items -------------------------------------------------------------------------------------
     g.dispatch_parts("res_ent_items", slot::ITEMS, c("ENT_ITEMS"), g.share(pool::ENT_ITEMS), |b, part, parts| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, a.size);
-        b.set_buffer(3, a.payload);
-        b.set_buffer(4, dead);
-        b.set_buffer(5, &r.iflags);
-        b.set_buffer(6, &r.s_def);
-        b.set_buffer(7, &r.s_ent);
-        b.set_buffer(8, &r.d0);
-        b.set_buffer(9, &r.d1);
-        b.set_buffer(10, &r.dvis);
-        b.set_buffer(11, &r.cinfo);
-        b.set_buffer(12, &r.croot);
-        b.set_buffer(13, &r.croot_def);
-        b.set_buffer(14, &r.ext_key);
-        b.set_buffer(15, &r.ext_val);
-        b.set_buffer(16, &r.ekey);
-        b.set_buffer(17, &r.pre_val);
-        b.set_buffer(18, &r.pre_vis);
-        b.set_bytes(19, &pp(part, parts));
-        b.set_buffer(20, &r.status);
-        b.set_buffer(21, &r.dyn_ext);
-        b.set_buffer_offset(22, &r.status, g.pool_word() * 4);
+        bind!(b; a.head, a.parent, a.size, a.payload, dead, &r.iflags, &r.s_def, &r.s_ent, &r.d0, &r.d1, &r.dvis,
+            &r.cinfo, &r.croot, &r.croot_def, &r.ext_key, &r.ext_val, &r.ekey, &r.pre_val, &r.pre_vis,
+            (bytes &pp(part, parts)), &r.status, &r.dyn_ext, (off &r.status, g.pool_word() * 4));
     })?;
 
     // ---- 5. imports ------------------------------------------------------------------------------------------------
-    g.dispatch("res_imp_scatter", slot::ITEMS, 0, 0, |b| {
-        b.set_buffer(0, &r.iflags);
-        b.set_buffer(1, &r.s_imp);
-        b.set_buffer(2, &r.imp_item);
-    })?;
+    g.dispatch("res_imp_scatter", slot::ITEMS, 0, 0, |b| bind!(b; &r.iflags, &r.s_imp, &r.imp_item))?;
     g.dispatch("res_imp_count", slot::IMP_REAL, cap::IMP_COUNT, g.share(pool::IMP_COUNT), |b| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, a.size);
-        b.set_buffer(3, a.payload);
-        b.set_buffer(4, &r.inode);
-        b.set_buffer(5, &r.imp_item);
-        b.set_buffer(6, &r.s_seg);
-        b.set_buffer(7, &r.status);
-        b.set_buffer_offset(8, &r.status, g.pool_word() * 4);
+        bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.imp_item, &r.s_seg, &r.status,
+            (off &r.status, g.pool_word() * 4));
     })?;
     let imps = Len::device_at(&r.counts_aligned, slot::IMP_REAL * slot::STRIDE, lim.imports);
     {
@@ -417,61 +305,18 @@ fn begin(
     }
     let own = (&r.explicit_pre, nc + 1, At::ImpEmit);
     g.dispatch_own_pool("res_imp_emit", slot::IMP_REAL, c("IMP_EMIT"), g.share(pool::IMP_EMIT), own, |b, part, parts| {
-        b.set_buffer(0, a.head);
-        b.set_buffer(1, a.parent);
-        b.set_buffer(2, a.size);
-        b.set_buffer(3, a.tok_lo);
-        b.set_buffer(4, a.payload);
-        b.set_buffer(5, &r.inode);
-        b.set_buffer(6, &r.imp_item);
-        b.set_buffer(7, &r.ipar);
-        b.set_buffer(8, &r.s_ent);
-        b.set_buffer(9, &r.s_seg);
-        b.set_buffer(10, &r.dnode);
-        b.set_buffer(11, &r.d1);
-        b.set_buffer(12, &r.cinfo);
-        b.set_buffer(13, &r.croot);
-        b.set_buffer(14, &r.crates);
-        b.set_buffer(15, &r.mf_file);
-        b.set_buffer(16, &r.mf_decl);
-        b.set_buffer(17, &r.wk);
-        b.set_buffer(18, tok_ctx);
-        b.set_buffer(19, ctx_crate);
-        b.set_buffer(20, &r.segw);
-        b.set_buffer(21, &r.imp0);
-        b.set_buffer(22, &r.imp1);
-        b.set_buffer(23, &r.imp2);
-        b.set_buffer(24, &r.ekey);
-        b.set_buffer(25, &r.pre_val);
-        b.set_buffer(26, &r.pre_vis);
-        b.set_buffer(27, &r.explicit_pre);
-        b.set_bytes(28, &pp(part, parts));
-        b.set_buffer(29, &r.counts);
+        bind!(b; a.head, a.parent, a.size, a.tok_lo, a.payload, &r.inode, &r.imp_item, &r.ipar, &r.s_ent, &r.s_seg,
+            &r.dnode, &r.d1, &r.cinfo, &r.croot, &r.crates, &r.mf_file, &r.mf_decl, &r.wk, tok_ctx, ctx_crate,
+            &r.segw, &r.imp0, &r.imp1, &r.imp2, &r.ekey, &r.pre_val, &r.pre_vis, &r.explicit_pre,
+            (bytes &pp(part, parts)), &r.counts);
     })?;
     g.threads("res_prelude_init", nc, 0, 0, |b| {
-        b.set_buffer(0, &r.croot);
-        b.set_buffer(1, &r.synth);
-        b.set_buffer(2, &r.crates);
-        b.set_buffer(3, &r.explicit_pre);
-        b.set_buffer(4, &r.imp0);
-        b.set_buffer(5, &r.imp1);
-        b.set_buffer(6, &r.cprelude);
-        b.set_bytes(7, &params);
+        bind!(b; &r.croot, &r.synth, &r.crates, &r.explicit_pre, &r.imp0, &r.imp1, &r.cprelude, (bytes &params));
     })?;
 
     g.single("res_synth_entries", c("SYNTH"), g.share(pool::SYNTH).max(nc as u64 * 64), |b| {
-        b.set_buffer(0, &r.croot);
-        b.set_buffer(1, &r.croot_def);
-        b.set_buffer(2, &r.crates);
-        b.set_buffer(3, &r.ext_key);
-        b.set_buffer(4, &r.ext_val);
-        b.set_buffer(5, &r.inject);
-        b.set_buffer(6, &r.ekey);
-        b.set_buffer(7, &r.pre_val);
-        b.set_buffer(8, &r.pre_vis);
-        b.set_buffer(9, &r.counts);
-        b.set_bytes(10, &params);
-        b.set_buffer_offset(11, &r.status, g.pool_word() * 4);
+        bind!(b; &r.croot, &r.croot_def, &r.crates, &r.ext_key, &r.ext_val, &r.inject, &r.ekey, &r.pre_val,
+            &r.pre_vis, &r.counts, (bytes &params), (off &r.status, g.pool_word() * 4));
     })?;
     g.plan();
 
@@ -482,22 +327,9 @@ fn begin(
     radix::encode_radix_sort_u64(ctx, &g.batch(), &r.ekey, &r.eperm, ents, key_bits)?;
     // `r.seg` and `r.gseg` start zero-filled from `reserve::tables` (fresh or untouched `Reserve`).
     g.dispatch("res_ent_post", slot::ENTRIES, 0, 0, |b| {
-        b.set_buffer(0, &r.ekey);
-        b.set_buffer(1, &r.eperm);
-        b.set_buffer(2, &r.pre_val);
-        b.set_buffer(3, &r.pre_vis);
-        b.set_buffer(4, &r.eval);
-        b.set_buffer(5, &r.evis);
-        b.set_buffer(6, &r.epos);
-        b.set_buffer(7, &r.seg);
-        b.set_bytes(8, &params);
-        b.set_buffer(9, &r.status);
+        bind!(b; &r.ekey, &r.eperm, &r.pre_val, &r.pre_vis, &r.eval, &r.evis, &r.epos, &r.seg, (bytes &params), &r.status);
     })?;
-    g.dispatch("res_glob_flag", slot::IMP_REAL, 0, 0, |b| {
-        b.set_buffer(0, &r.imp0);
-        b.set_buffer(1, &r.s_glob);
-        b.set_bytes(2, &params);
-    })?;
+    g.dispatch("res_glob_flag", slot::IMP_REAL, 0, 0, |b| bind!(b; &r.imp0, &r.s_glob, (bytes &params)))?;
     {
         let b = g.batch();
         let t_glob = ctx.scratch::<u32>(&b, 1)?;
@@ -506,21 +338,12 @@ fn begin(
     }
     g.plan();
     g.dispatch("res_glob_emit", slot::IMP_REAL, 0, 0, |b| {
-        b.set_buffer(0, &r.imp0);
-        b.set_buffer(1, &r.s_glob);
-        b.set_buffer(2, &r.gkey);
-        b.set_buffer(3, &r.gval);
-        b.set_bytes(4, &params);
+        bind!(b; &r.imp0, &r.s_glob, &r.gkey, &r.gval, (bytes &params));
     })?;
     let globs = Len::device_at(&r.counts_aligned, slot::GLOBS * slot::STRIDE, lim.imports);
     radix::encode_radix_sort_u64(ctx, &g.batch(), &r.gkey, &r.gval, globs, bits(lim.conts))?;
     g.dispatch("res_glob_seg", slot::GLOBS, 0, 0, |b| {
-        b.set_buffer(0, &r.gkey);
-        b.set_buffer(1, &r.gval);
-        b.set_buffer(2, &r.imp0);
-        b.set_buffer(3, &r.glob0);
-        b.set_buffer(4, &r.gseg);
-        b.set_buffer(5, &r.gp_of_imp);
+        bind!(b; &r.gkey, &r.gval, &r.imp0, &r.glob0, &r.gseg, &r.gp_of_imp);
     })?;
 
     // ---- 7. the import fixpoint --------------------------------------------------------------------------------------

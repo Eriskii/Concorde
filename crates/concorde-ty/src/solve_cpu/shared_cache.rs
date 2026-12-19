@@ -141,30 +141,36 @@ impl SharedGoalCache {
     }
 
     #[inline]
+    fn wait_ready(slot: &Slot, mut st: u8) -> u8 {
+        if st == CLAIMED {
+            for _ in 0..64 {
+                std::hint::spin_loop();
+                st = slot.state.load(Ordering::Acquire);
+                if st != CLAIMED {
+                    break;
+                }
+            }
+        }
+        st
+    }
+
+    #[inline]
+    fn slot_matches(slot: &Slot, hash: u64, key: &SharedKey) -> bool {
+        // SAFETY: Caller verified `Acquire` load of `READY`; payload is immutable.
+        unsafe { *slot.hash.get() == hash && (*slot.key.get()).assume_init_ref() == key }
+    }
+
+    #[inline]
     pub(crate) fn insert(&self, key: SharedKey, entry: SharedEntry) {
         let slots = self.slots.get_or_init(alloc_slots);
         let hash = Self::hash_key(&key);
         let base = (hash as usize) & SLOT_MASK;
         for d in 0..MAX_PROBE {
             let slot = &slots[(base + d) & SLOT_MASK];
-            let mut st = slot.state.load(Ordering::Acquire);
-            if st == CLAIMED {
-                // Bounded spin (~nanoseconds) while another core writes 120 bytes into this cache line so concurrent
-                // inserts of the same hot key deduplicate instead of consuming extra probe slots.
-                for _ in 0..64 {
-                    std::hint::spin_loop();
-                    st = slot.state.load(Ordering::Acquire);
-                    if st != CLAIMED {
-                        break;
-                    }
-                }
-            }
+            let st = Self::wait_ready(slot, slot.state.load(Ordering::Acquire));
             if st == READY {
-                // SAFETY: `Acquire` load of `READY` guarantees immutable initialized payload.
-                unsafe {
-                    if *slot.hash.get() == hash && (*slot.key.get()).assume_init_ref() == &key {
-                        return;
-                    }
+                if Self::slot_matches(slot, hash, &key) {
+                    return;
                 }
                 continue;
             }
@@ -180,23 +186,9 @@ impl SharedGoalCache {
                         slot.state.store(READY, Ordering::Release);
                         return;
                     }
-                    Err(mut cur) => {
-                        if cur == CLAIMED {
-                            for _ in 0..64 {
-                                std::hint::spin_loop();
-                                cur = slot.state.load(Ordering::Acquire);
-                                if cur != CLAIMED {
-                                    break;
-                                }
-                            }
-                        }
-                        if cur == READY {
-                            // SAFETY: `Acquire` load of `READY` guarantees immutable initialized payload.
-                            unsafe {
-                                if *slot.hash.get() == hash && (*slot.key.get()).assume_init_ref() == &key {
-                                    return;
-                                }
-                            }
+                    Err(cur) => {
+                        if Self::wait_ready(slot, cur) == READY && Self::slot_matches(slot, hash, &key) {
+                            return;
                         }
                     }
                 }

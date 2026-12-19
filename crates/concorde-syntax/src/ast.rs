@@ -202,41 +202,18 @@ pub fn flags_of(head: u32) -> u32 {
 /// classification) refer to.
 pub fn msl_defs() -> String {
     let mut s = String::new();
-    for (name, v) in [
-        ("E_BINARY", E_BINARY),
-        ("E_ASSIGN", E_ASSIGN),
-        ("E_ASSIGN_OP", E_ASSIGN_OP),
-        ("E_RANGE", E_RANGE),
-        ("E_CAST", E_CAST),
-        ("PATH_SEG", PATH_SEG),
-    ] {
-        s.push_str(&format!("#define K_{name} {v}u\n"));
+    macro_rules! defs {
+        ($pfx:literal, $($n:ident = $v:expr),* $(,)?) => {
+            $(s.push_str(&format!("#define {}{} {}u\n", $pfx, stringify!($n), $v));)*
+        };
     }
-    for (name, v) in [
-        ("ADD", B_ADD),
-        ("SUB", B_SUB),
-        ("MUL", B_MUL),
-        ("DIV", B_DIV),
-        ("REM", B_REM),
-        ("SHL", B_SHL),
-        ("SHR", B_SHR),
-        ("BITAND", B_BITAND),
-        ("BITXOR", B_BITXOR),
-        ("BITOR", B_BITOR),
-        ("EQ", B_EQ),
-        ("NE", B_NE),
-        ("LT", B_LT),
-        ("LE", B_LE),
-        ("GT", B_GT),
-        ("GE", B_GE),
-        ("AND", B_AND),
-        ("OR", B_OR),
-    ] {
-        s.push_str(&format!("#define BIN_{name} {v}u\n"));
-    }
-    s.push_str(&format!("#define F_GLOBAL {F_GLOBAL}u\n"));
-    s.push_str(&format!(
-        "#define F_RANGE_INCL {F_RANGE_INCL}u\n#define F_RANGE_LO {F_RANGE_LO}u\n#define F_RANGE_HI {F_RANGE_HI}u\n"
-    ));
+    defs!("K_", E_BINARY = E_BINARY, E_ASSIGN = E_ASSIGN, E_ASSIGN_OP = E_ASSIGN_OP, E_RANGE = E_RANGE, E_CAST = E_CAST, PATH_SEG = PATH_SEG);
+    defs!(
+        "BIN_",
+        ADD = B_ADD, SUB = B_SUB, MUL = B_MUL, DIV = B_DIV, REM = B_REM, SHL = B_SHL, SHR = B_SHR,
+        BITAND = B_BITAND, BITXOR = B_BITXOR, BITOR = B_BITOR, EQ = B_EQ, NE = B_NE, LT = B_LT,
+        LE = B_LE, GT = B_GT, GE = B_GE, AND = B_AND, OR = B_OR,
+    );
+    defs!("", F_GLOBAL = F_GLOBAL, F_RANGE_INCL = F_RANGE_INCL, F_RANGE_LO = F_RANGE_LO, F_RANGE_HI = F_RANGE_HI);
     s
 }

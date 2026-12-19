@@ -5,11 +5,10 @@
 //! waited for with a deadline, so a macro that never ends fails the build instead of hanging it. The host never
 //! touches the GPU: it is a plain program.
 
-use concorde_expand::procmacro::{PmDecl, PmHost, PmJob, PmOut, PmServices, PmSpan, PmTok, tag};
+use concorde_expand::procmacro::{PmDecl, PmOut, PmServices, PmSpan, PmTok, tag};
 use std::ffi::CString;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 /// Fixed child descriptor for `CONCORDE_PM_OUT` (`dup2` target in `posix_spawn`): every parent pipe stays `FD_CLOEXEC`,
@@ -21,7 +20,7 @@ fn set_cloexec(fd: i32) {
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
 }
 
-fn pipe_cloexec() -> Result<[i32; 2], String> {
+fn pipe_cloexec() -> Result<[OwnedFd; 2], String> {
     let mut fds = [0i32; 2];
     // SAFETY: `pipe` fills two valid descriptors on success.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -29,23 +28,23 @@ fn pipe_cloexec() -> Result<[i32; 2], String> {
     }
     set_cloexec(fds[0]);
     set_cloexec(fds[1]);
-    Ok(fds)
+    // SAFETY: newly created open descriptors owned by the returned `OwnedFd`s.
+    Ok(unsafe { [OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])] })
 }
 
 /// Ensures `fd != target` so `posix_spawn_file_actions_adddup2(fd, target)` always creates a fresh non-`CLOEXEC`
 /// descriptor at `target` (POSIX `dup2(x, x)` is a no-op that preserves `FD_CLOEXEC`).
-fn move_off_fd(fd: i32, target: i32) -> Result<i32, String> {
-    if fd != target {
+fn move_off_fd(fd: OwnedFd, target: i32) -> Result<OwnedFd, String> {
+    if fd.as_raw_fd() != target {
         return Ok(fd);
     }
-    // SAFETY: `fd` is open; `F_DUPFD_CLOEXEC` returns a fresh fd `>= target + 1` with `FD_CLOEXEC`.
-    let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, target + 1) };
-    // SAFETY: close the original descriptor regardless of dup result.
-    unsafe { libc::close(fd) };
+    // SAFETY: `fd` is open; `F_DUPFD_CLOEXEC` returns a fresh fd `>= target + 1` with `FD_CLOEXEC`; `fd` closes on drop.
+    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, target + 1) };
     if moved < 0 {
         return Err("proc-macro host: fcntl(F_DUPFD_CLOEXEC) failed".into());
     }
-    Ok(moved)
+    // SAFETY: `moved` is a newly duplicated open descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
 /// Builds a `posix_spawn` `envp` vector borrowing current `environ` pointers directly (zero `BTreeMap` / per-var
@@ -271,40 +270,10 @@ impl Host {
     pub fn spawn(exe: &std::path::Path) -> Result<Host, String> {
         let exe_c = CString::new(exe.as_os_str().as_encoded_bytes())
             .map_err(|e| format!("proc-macro host {}: {e}", exe.display()))?;
-        let mut in_fds = pipe_cloexec()?;
-        let mut out_fds = match pipe_cloexec() {
-            Ok(f) => f,
-            Err(e) => {
-                // SAFETY: valid descriptors from `pipe_cloexec`.
-                unsafe {
-                    libc::close(in_fds[0]);
-                    libc::close(in_fds[1]);
-                }
-                return Err(e);
-            }
-        };
-        in_fds[0] = match move_off_fd(in_fds[0], 0) {
-            Ok(fd) => fd,
-            Err(e) => {
-                unsafe {
-                    libc::close(in_fds[1]);
-                    libc::close(out_fds[0]);
-                    libc::close(out_fds[1]);
-                }
-                return Err(e);
-            }
-        };
-        out_fds[1] = match move_off_fd(out_fds[1], CHILD_OUT_FD) {
-            Ok(fd) => fd,
-            Err(e) => {
-                unsafe {
-                    libc::close(in_fds[0]);
-                    libc::close(in_fds[1]);
-                    libc::close(out_fds[0]);
-                }
-                return Err(e);
-            }
-        };
+        let [in_r, in_w] = pipe_cloexec()?;
+        let [out_r, out_w] = pipe_cloexec()?;
+        let in_r = move_off_fd(in_r, 0)?;
+        let out_w = move_off_fd(out_w, CHILD_OUT_FD)?;
         let argv = [exe_c.as_ptr() as *mut libc::c_char, std::ptr::null_mut()];
         let envp = spawn_envp();
         let mut pid: libc::pid_t = 0;
@@ -312,9 +281,9 @@ impl Host {
             let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
             let mut err = libc::posix_spawn_file_actions_init(&mut actions);
             if err == 0 {
-                err = libc::posix_spawn_file_actions_adddup2(&mut actions, in_fds[0], 0);
+                err = libc::posix_spawn_file_actions_adddup2(&mut actions, in_r.as_raw_fd(), 0);
                 if err == 0 {
-                    err = libc::posix_spawn_file_actions_adddup2(&mut actions, out_fds[1], CHILD_OUT_FD);
+                    err = libc::posix_spawn_file_actions_adddup2(&mut actions, out_w.as_raw_fd(), CHILD_OUT_FD);
                 }
                 if err == 0 {
                     err = libc::posix_spawn(
@@ -328,21 +297,13 @@ impl Host {
                 }
                 libc::posix_spawn_file_actions_destroy(&mut actions);
             }
-            libc::close(in_fds[0]);
-            libc::close(out_fds[1]);
             err
         };
+        drop((in_r, out_w));
         if rc != 0 {
-            // SAFETY: remaining parent ends are open and not yet wrapped in `File`.
-            unsafe {
-                libc::close(in_fds[1]);
-                libc::close(out_fds[0]);
-            }
             return Err(format!("proc-macro host {}: {}", exe.display(), std::io::Error::from_raw_os_error(rc)));
         }
-        // SAFETY: parent pipe ends, owned here from now on.
-        let stdin = unsafe { std::fs::File::from_raw_fd(in_fds[1]) };
-        let out = unsafe { std::fs::File::from_raw_fd(out_fds[0]) };
+        let (stdin, out) = (std::fs::File::from(in_w), std::fs::File::from(out_r));
         let secs = std::env::var("CONCORDE_PROC_MACRO_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
         Ok(Host {
             pid,
@@ -446,26 +407,15 @@ impl Host {
         attr: Option<&[PmTok]>,
         input: &[PmTok],
     ) -> Result<(), String> {
-        self.send_job(Some((crate_idx, env)), index, g, attr, input)
-    }
-
-    fn send_job(
-        &mut self,
-        crate_env: Option<(usize, &[(String, String)])>,
-        index: u32,
-        g: [PmSpan; 3],
-        attr: Option<&[PmTok]>,
-        input: &[PmTok],
-    ) -> Result<(), String> {
         self.tx.clear();
-        let switched = crate_env.filter(|&(c, _)| self.last_crate != Some(c));
-        if let Some((_, env)) = switched {
+        let switched = self.last_crate != Some(crate_idx);
+        if switched {
             Self::encode_env(&mut self.tx, b'K', env);
         }
         Self::encode_job(&mut self.tx, index, g, attr, input);
         self.flush_tx()?;
-        if let Some((c, _)) = switched {
-            self.last_crate = Some(c);
+        if switched {
+            self.last_crate = Some(crate_idx);
         }
         Ok(())
     }
@@ -642,18 +592,6 @@ impl Host {
         input: &[PmTok],
         cx: &mut dyn PmServices,
     ) -> Result<PmOut, String> {
-        self.expand_inner(Some((crate_idx, env)), index, g, attr, input, cx)
-    }
-
-    fn expand_inner(
-        &mut self,
-        crate_env: Option<(usize, &[(String, String)])>,
-        index: u32,
-        g: [PmSpan; 3],
-        attr: Option<&[PmTok]>,
-        input: &[PmTok],
-        cx: &mut dyn PmServices,
-    ) -> Result<PmOut, String> {
         let name = self.name(index);
         // A dev aid: each invocation, its input, and (below) its time and the requests it made of the compiler.
         let log = std::env::var_os("CONCORDE_PM_LOG").is_some();
@@ -662,7 +600,7 @@ impl Host {
             eprintln!("[pm] {name} attr {:?} input {}", attr.map(|a| a.len()), text.join(" "));
         }
         let t0 = Instant::now();
-        self.send_job(crate_env, index, g, attr, input)?;
+        self.send_job_with_env(crate_idx, env, index, g, attr, input)?;
         let deadline = Instant::now() + self.timeout;
         let mut asks = 0;
         let mut msg = std::mem::take(&mut self.rx_msg);
@@ -694,31 +632,7 @@ impl Host {
         self.rx_msg = msg;
         res
     }
-}
 
-impl PmHost for Host {
-    fn expand(
-        &mut self,
-        index: u32,
-        g: [PmSpan; 3],
-        attr: Option<&[PmTok]>,
-        input: &[PmTok],
-        cx: &mut dyn PmServices,
-    ) -> Result<PmOut, String> {
-        self.expand_inner(None, index, g, attr, input, cx)
-    }
-
-    fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
-        jobs.iter()
-            .map(|j| {
-                cx.set_node(j.node);
-                self.expand(j.index, j.globals, j.attr.as_deref(), &j.input, cx)
-            })
-            .collect()
-    }
-}
-
-impl Host {
     /// Signals shutdown and kills the child process immediately without waiting, so `Hosts::drop` can terminate all
     /// host processes in parallel before reaping them.
     pub(crate) fn kill_now(&mut self) {
@@ -805,17 +719,15 @@ mod tests {
             .collect();
         let pm_outs: Vec<&[u8]> = entries.into_iter().filter(|e| e.starts_with(b"CONCORDE_PM_OUT=")).collect();
         assert_eq!(pm_outs, vec![&b"CONCORDE_PM_OUT=3"[..]]);
-        let fds = pipe_cloexec().unwrap();
-        for fd in fds {
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let [r, w] = pipe_cloexec().unwrap();
+        for fd in [&r, &w] {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
             assert_ne!(flags & libc::FD_CLOEXEC, 0, "pipe fd must have FD_CLOEXEC");
         }
-        let moved = move_off_fd(fds[1], fds[1]).unwrap();
-        assert_ne!(moved, fds[1]);
-        assert_ne!(unsafe { libc::fcntl(moved, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(moved);
-        }
+        let orig = w.as_raw_fd();
+        let moved = move_off_fd(w, orig).unwrap();
+        assert_ne!(moved.as_raw_fd(), orig);
+        assert_ne!(unsafe { libc::fcntl(moved.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        drop((r, moved));
     }
 }

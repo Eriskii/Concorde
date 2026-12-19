@@ -26,10 +26,10 @@ const ROOTS_RANGE: usize = 1 << 13;
 /// The piece a root belongs to: the last one starting at or before its first token. Roots come in token order, so
 /// a cursor finds it; a root before the cursor (none in a valid parse) is looked up.
 #[derive(Default)]
-pub(super) struct Piece(usize);
+pub(crate) struct Piece(usize);
 
 impl Piece {
-    pub(super) fn of(&mut self, starts: &[u32], tok: u32) -> usize {
+    pub(crate) fn of(&mut self, starts: &[u32], tok: u32) -> usize {
         if starts[self.0] <= tok {
             while self.0 + 1 < starts.len() && starts[self.0 + 1] <= tok {
                 self.0 += 1;
@@ -137,6 +137,19 @@ impl Expander {
         scr: &mut crate::expand::ExpandScratch,
         leaf: u32,
     ) -> Result<Option<LazyBody>, String> {
+        let parse_one = |syn: &mut crate::syntax_glue::Syn,
+                         kind: &[u8],
+                         flags: &[u8],
+                         aux: &[u32],
+                         entry: u32|
+         -> Result<Option<Arena>, String> {
+            let parsed = syn.parse_cols(kind, flags, aux, &[0], &[entry], true)?;
+            if !parsed.errors.is_empty() {
+                return Ok(None);
+            }
+            let arena = parsed.arena.into_arena();
+            Ok((!arena.is_empty()).then_some(arena))
+        };
         let i = leaf as usize;
         if self.dead[i] != 0 {
             return Ok(None);
@@ -153,7 +166,7 @@ impl Expander {
         {
             let dr = self.deferred[d];
             let e = self.expansions[dr.exp as usize];
-            match dr.kind {
+            let (local, src) = match dr.kind {
                 DeferKind::Rules { pc, n, depth, stack } => {
                     let rec = crate::plan::DeferRec { out_off: 0, pc, n, depth, stack: 0 };
                     let st = &self.defer_stack[stack as usize..(stack + 2 * depth) as usize];
@@ -171,22 +184,7 @@ impl Expander {
                         &mut local,
                     )
                     .map_err(|err| format!("lazy deferred body: {err:?}"))?;
-                    let parsed = syn.parse_cols(
-                        &local.kind,
-                        &local.flags,
-                        &local.aux,
-                        &[0],
-                        &[crate::parse::ENTRY_BLOCK],
-                        true,
-                    )?;
-                    if !parsed.errors.is_empty() {
-                        return Ok(None);
-                    }
-                    let arena = parsed.arena.into_arena();
-                    if arena.is_empty() {
-                        return Ok(None);
-                    }
-                    return Ok(Some(LazyBody { arena, toks: Some(local), src: None }));
+                    (local, None)
                 }
                 DeferKind::Derive { item, list_idx } => {
                     use concorde_lex::cpu::stream::{LOCAL_TAG, TokenOut, Worker as LexWorker, lex_file_into};
@@ -217,8 +215,7 @@ impl Expander {
                             n: 0,
                         };
                         let n = lex_file_into(&mut w, &bytes, 0, bytes.len(), &mut out);
-                        let n_syms = w.tab.keys.len();
-                        let mut map = vec![0u32; n_syms];
+                        let mut map = vec![0u32; w.tab.keys.len()];
                         let mut next_synth = 0u32;
                         for (id, key) in w.tab.keys.iter().enumerate().skip(FIRST_DYNAMIC as usize) {
                             let s = &bytes[key.lo as usize..(key.lo + key.len) as usize];
@@ -250,40 +247,19 @@ impl Expander {
                     local.ctx = vec![e.ctx_base; n];
                     let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition);
                     concorde_lex::mark_edition(&local.kind, &mut local.flags, &local.aux, ed);
-                    let parsed = syn.parse_cols(
-                        &local.kind,
-                        &local.flags,
-                        &local.aux,
-                        &[0],
-                        &[crate::parse::ENTRY_BLOCK],
-                        true,
-                    )?;
-                    if !parsed.errors.is_empty() {
-                        return Ok(None);
-                    }
-                    let arena = parsed.arena.into_arena();
-                    if arena.is_empty() {
-                        return Ok(None);
-                    }
-                    return Ok(Some(LazyBody { arena, toks: Some(local), src: Some(bytes) }));
+                    (local, Some(bytes))
                 }
-            }
+            };
+            let Some(arena) = parse_one(syn, &local.kind, &local.flags, &local.aux, crate::parse::ENTRY_BLOCK)? else {
+                return Ok(None);
+            };
+            return Ok(Some(LazyBody { arena, toks: Some(local), src }));
         }
-        let parsed = syn.parse_cols(
-            &self.toks.kind[lo..hi],
-            &self.toks.flags[lo..hi],
-            &self.toks.aux[lo..hi],
-            &[0],
-            &[entry],
-            true,
-        )?;
-        if !parsed.errors.is_empty() {
+        let Some(mut arena) =
+            parse_one(syn, &self.toks.kind[lo..hi], &self.toks.flags[lo..hi], &self.toks.aux[lo..hi], entry)?
+        else {
             return Ok(None);
-        }
-        let mut arena = parsed.arena.into_arena();
-        if arena.is_empty() {
-            return Ok(None);
-        }
+        };
         let dt = lo as u32;
         if dt != 0 {
             for v in &mut arena.tok_lo {
@@ -312,26 +288,6 @@ impl Expander {
         let parsed = syn.parse_fragments(&self.toks, st.lo, st.hi, &st.starts, &st.entries)?;
         self.attach_bodies(&st, &parsed);
         Ok(st.order.len())
-    }
-
-    /// Parses and macro-expands a single lazy body leaf on demand (serial staging, zero pool wakeups, hitting
-    /// `Syn`'s zero-`PageBuf` `FileParser::parse_pieces` fast path), returning its body root node.
-    pub fn materialize_body_one(&mut self, syn: &mut dyn FragParser, leaf: u32) -> Result<Option<u32>, String> {
-        if let Some(&root) = self.body_root.get(&leaf) {
-            return Ok(Some(root));
-        }
-        if self.dead[leaf as usize] != 0 {
-            return Ok(None);
-        }
-        let first_seg = self.arena.len();
-        let st = self.stage_bodies_serial(&[leaf])?;
-        if st.order.is_empty() {
-            return Ok(self.body_root.get(&leaf).copied());
-        }
-        let parsed = syn.parse_fragments(&self.toks, st.lo, st.hi, &st.starts, &st.entries)?;
-        self.attach_bodies(&st, &parsed);
-        self.expand_in_bodies(first_seg, syn, BodyStats::default())?;
-        Ok(self.body_root.get(&leaf).copied())
     }
 
     /// `stage_bodies` one leaf at a time on this thread: the twin the parallel version (`stage.rs`) must equal.
@@ -382,6 +338,15 @@ impl Expander {
         self.link_bodies_with_roots(st, base, errors, roots);
     }
 
+    fn record_body_errors(&mut self, st: &StagedBodies, errors: &[crate::parse::SynError]) {
+        let lo = st.lo as u32;
+        for e in errors {
+            let node = st.order.get(e.file).copied().unwrap_or(NONE);
+            self.syntax_errors.push(SyntaxError { token: e.token + lo, call: NONE, message: e.message.clone() });
+            self.diags.push(Diag { node, msg: format!("parse error in body: {} (token {})", e.message, e.token + lo) });
+        }
+    }
+
     fn link_bodies_with_roots(
         &mut self,
         st: &StagedBodies,
@@ -389,15 +354,7 @@ impl Expander {
         errors: &[crate::parse::SynError],
         roots: Vec<u32>,
     ) {
-        let lo = st.lo;
-        for e in errors {
-            let node = st.order.get(e.file).copied().unwrap_or(NONE);
-            self.syntax_errors.push(SyntaxError { token: e.token + lo as u32, call: NONE, message: e.message.clone() });
-            self.diags.push(Diag {
-                node,
-                msg: format!("parse error in body: {} (token {})", e.message, e.token + lo as u32),
-            });
-        }
+        self.record_body_errors(st, errors);
         // The roots are the nodes the parser gave no parent. (Stepping from root to root by `size` would go wrong
         // after a unit with a parse error, whose sizes need not be consistent, and lose the roots of later units.)
         let span = concorde_cpu::trace::span("link: roots");
@@ -423,15 +380,7 @@ impl Expander {
         errors: &[crate::parse::SynError],
         first_roots: &[u32],
     ) {
-        let lo = st.lo;
-        for e in errors {
-            let node = st.order.get(e.file).copied().unwrap_or(NONE);
-            self.syntax_errors.push(SyntaxError { token: e.token + lo as u32, call: NONE, message: e.message.clone() });
-            self.diags.push(Diag {
-                node,
-                msg: format!("parse error in body: {} (token {})", e.message, e.token + lo as u32),
-            });
-        }
+        self.record_body_errors(st, errors);
         let span = concorde_cpu::trace::span("link: roots");
         self.body_root.reserve(st.order.len());
         for (&leaf, &root) in st.order.iter().zip(first_roots) {

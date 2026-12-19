@@ -96,29 +96,16 @@ TY_INLINE bool inst_template(
     thread const InstCtx& c, device const uint4* wrec, device const uint4* winfo, uint w, uint n_static,
     uint static_kids, thread uint& wl, thread uint& sz, thread uint& kk, thread uint& root, thread bool& ext
 ) {
-    uint4 r = wrec[w];
-    uint4 info = winfo[w];
-    uint dl = 0u, de = 0u;
-    if (r.w == OP_BOUND || r.w == OP_TRAITREF) {
-        // info = (first explicit arg in kids, explicit count, error, self code); the path resolves to the trait.
-        uint p = c.ppos[r.x];
-        if (info.z != 0u || p == NONE || res_class(c.pres[p]) != RC_DEF) return false;
-        if (!inst_defaults(c, wrec, c.d0[res_payload(c.pres[p])].x, info.y, n_static, dl, de)) return false;
-        wl = dl;
-        sz = de - dl;
-        kk = inst_kids(c, dl, de, n_static, static_kids);
-        root = NONE;
-        ext = true;
-        return true;
-    }
-    if (r.w != OP_PATH) return false;
-    bool alias = info.z == 7u;
-    // A plain path (no qualified self, no unresolved tail) without an error has info (explicit args, 0, 0, 0).
-    if (!alias && (info.z != 0u || (info.x >> 28) != 0u)) return false;
+    uint4 r = wrec[w], info = winfo[w];
+    bool bound = r.w == OP_BOUND || r.w == OP_TRAITREF;
+    if (!bound && r.w != OP_PATH) return false;
+    bool alias = !bound && info.z == 7u;
+    if (!alias && (info.z != 0u || (!bound && (info.x >> 28) != 0u))) return false;
     uint p = c.ppos[r.x];
     if (p == NONE || res_class(c.pres[p]) != RC_DEF) return false;
     uint4 d = c.d0[res_payload(c.pres[p])];
-    uint dn = d.x, kind = d.y & 0xFFu, an = info.x;
+    uint dn = d.x, kind = d.y & 0xFFu, an = bound ? info.y : info.x;
+    uint dl = 0u, de = 0u;
     if (alias) {
         uint ch = dn + 1u, end = dn + c.size[dn], body = NONE, f = 0u;
         while (ch < end) {
@@ -136,7 +123,7 @@ TY_INLINE bool inst_template(
         ext = wl != bw;
         return true;
     }
-    if (kind != DK_STRUCT && kind != DK_UNION && kind != DK_ENUM) return false;
+    if (!bound && kind != DK_STRUCT && kind != DK_UNION && kind != DK_ENUM) return false;
     if (!inst_defaults(c, wrec, dn, an, n_static, dl, de)) return false;
     wl = dl;
     sz = de - dl;
@@ -168,25 +155,12 @@ kernel void ty_inst_plan(
     uint cur = cw[0];
     uint c = cur > base ? cur - base : 0u;
     inst_cnt[0] = c;
-    uint tg256 = (c + 255u) / 256u;
     uint tg1024 = (c + 1023u) / 1024u;
     bool multi = c > 1024u;
-    args[0] = tg256;
-    args[1] = 1u;
-    args[2] = 1u;
-    args[3] = c;
-    args[4] = tg1024;
-    args[5] = 1u;
-    args[6] = 1u;
-    args[7] = 0u;
-    args[8] = multi ? 1u : 0u;
-    args[9] = 1u;
-    args[10] = 1u;
-    args[11] = 0u;
-    args[12] = multi ? tg1024 : 0u;
-    args[13] = 1u;
-    args[14] = 1u;
-    args[15] = 0u;
+    args[0] = (c + 255u) / 256u; args[1] = 1u; args[2] = 1u; args[3] = c;
+    args[4] = tg1024;            args[5] = 1u; args[6] = 1u; args[7] = 0u;
+    args[8] = multi ? 1u : 0u;   args[9] = 1u; args[10] = 1u; args[11] = 0u;
+    args[12] = multi ? tg1024 : 0u; args[13] = 1u; args[14] = 1u; args[15] = 0u;
     args[64] = tg1024;
 }
 

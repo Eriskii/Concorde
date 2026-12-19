@@ -73,27 +73,7 @@ impl Expander {
                 self.toks.ctx[i] = if s == t_sym { test_ctx } else { core_ctx };
             }
         }
-        let parsed = syn.parse_items(&self.toks, lo, hi, &[lo as u32])?;
-        for e in &parsed.errors {
-            let token = e.token + lo as u32;
-            self.syntax_errors.push(SyntaxError { token, call: NONE, message: format!("test harness: {}", e.message) });
-        }
-        let base = self.append_parsed(parsed.arena.seg(), lo as u32, root);
-        let out_root = if self.arena.len() > base { base as u32 } else { NONE };
-        let idx = self.expansions.len() as u32;
-        self.expansions.push(Exp {
-            node: root,
-            macro_id: NONE,
-            lo: lo as u32,
-            hi: hi as u32,
-            root: out_root,
-            arm: 0,
-            ctx_base: test_ctx,
-            args: (0, 0),
-        });
-        self.exp_of.insert(root, idx);
-        self.kill_scan(vec![(base, self.arena.len())]);
-        Ok(())
+        self.pm_link_synth_roots(syn, "test harness", &[root], &[(lo, hi)], &[test_ctx])
     }
 
     /// rustc's `EntryPointCleaner` for crate `krate`, after its bodies are expanded: every live `#[rustc_main]` of the
@@ -248,48 +228,11 @@ impl Expander {
         let t = self.sym_text(s);
         let kw = matches!(
             t.as_str(),
-            "as" | "break"
-                | "const"
-                | "continue"
-                | "else"
-                | "enum"
-                | "extern"
-                | "false"
-                | "fn"
-                | "for"
-                | "if"
-                | "impl"
-                | "in"
-                | "let"
-                | "loop"
-                | "match"
-                | "mod"
-                | "move"
-                | "mut"
-                | "pub"
-                | "ref"
-                | "return"
-                | "static"
-                | "struct"
-                | "trait"
-                | "true"
-                | "type"
-                | "unsafe"
-                | "use"
-                | "where"
-                | "while"
-                | "abstract"
-                | "become"
-                | "box"
-                | "do"
-                | "final"
-                | "macro"
-                | "override"
-                | "priv"
-                | "typeof"
-                | "unsized"
-                | "virtual"
-                | "yield"
+            "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if"
+                | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return"
+                | "static" | "struct" | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while"
+                | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv" | "typeof"
+                | "unsized" | "virtual" | "yield"
         ) || (ed >= 2018 && matches!(t.as_str(), "async" | "await" | "dyn" | "try"))
             || (ed >= 2024 && t == "gen");
         if kw { format!("r#{t}") } else { t }
@@ -438,7 +381,7 @@ impl Expander {
     }
 
     /// The unquoted string value of attribute `lo..hi` = `name = "value"` (handles both `"..."` and `r#"..."#`).
-    fn attr_str_unquoted(&self, lo: usize, hi: usize) -> Option<String> {
+    pub(super) fn attr_str_unquoted(&self, lo: usize, hi: usize) -> Option<String> {
         let v = self.attr_value_tok(lo, hi)?;
         let raw = self.src.text(self.toks.lo[v], self.toks.hi[v]);
         crate::builtins::unquote(raw, self.toks.kind[v])
@@ -452,8 +395,6 @@ impl Expander {
             || t.kind[hi - 1] != kind::CLOSE_PAREN
             || t.kind[lo + 2] != kind::IDENT
             || self.sym_text(t.aux[lo + 2]) != "expected"
-            || t.kind[lo + 3] != kind::PUNCT
-            || t.aux[lo + 3] != b'=' as u32
         {
             return None;
         }
@@ -461,8 +402,7 @@ impl Expander {
         if end > lo + 4 && t.kind[end - 1] == kind::PUNCT && t.aux[end - 1] == b',' as u32 {
             end -= 1;
         }
-        let (vlo, vhi) = self.strip_invis_parens(lo + 4, end);
-        (vhi == vlo + 1 && is_str(t.kind[vlo])).then(|| self.tok_text(vlo))
+        self.attr_value(lo + 2, end)
     }
 
     /// The path of `name(path)` over content tokens `clo..chi`, as text.

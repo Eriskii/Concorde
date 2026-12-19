@@ -35,6 +35,34 @@ TY_INLINE void req_list(thread Lw& s, uint n, uint mode) {
     s.tmode[s.slot] = mode;
 }
 
+// Insertion sort of up to 8 `(item, term)` bindings and emission into `row` + `TK_DYN` request.
+TY_INLINE void sort_bindings(thread uint* bi, thread uint* bt, uint nb) {
+    for (uint i = 1u; i < nb; i++) {  // fuel: bounded (nb <= 8)
+        uint vi = bi[i], vt = bt[i], j = i;
+        while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) {  // fuel: bounded (j <= 8)
+            bi[j] = bi[j - 1u];
+            bt[j] = bt[j - 1u];
+            j--;
+        }
+        bi[j] = vi; bt[j] = vt;
+    }
+}
+
+TY_INLINE void finish_dyn(
+    thread Lw& s, device uint* row, uint q, uint total, uint binder, uint af,
+    thread const uint* bi, thread const uint* bt, uint nb,
+    device const uint4* ents, device const uint* pool
+) {
+    row[q++] = nb;
+    for (uint i = 0u; i < nb; i++) {  // fuel: bounded (nb <= 8)
+        row[q++] = bi[i];
+        row[q++] = bt[i];
+        af |= elem_flags(ents, pool, bt[i]);
+    }
+    s.treq[s.slot] = uint4(TK_DYN, 0u, binder, af);
+    req_list(s, total, 2u);
+}
+
 // The const parameter named `sym` visible from `node` (its node, NONE if none): the generics of the enclosing owner
 // and of its parent owner.
 TY_INLINE uint find_const_param(
@@ -180,21 +208,12 @@ kernel void ty_step_a(
                     if (nb < 8u) { bi[nb] = pl; bt[nb] = (kd == 3u) ? TY_UNIT : o; nb++; } else bad = true;
                 }
             }
-            // Insertion sorts of at most 8 elements.
             for (uint i = 1u; i < na; i++) {  // fuel: bounded (na <= 8)
                 uint v = autos[i], j = i;
                 while (j > 0u && autos[j - 1u] > v) { autos[j] = autos[j - 1u]; j--; }  // fuel: bounded (j <= 8)
                 autos[j] = v;
             }
-            for (uint i = 1u; i < nb; i++) {  // fuel: bounded (nb <= 8)
-                uint vi = bi[i], vt = bt[i], j = i;
-                while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) {  // fuel: bounded (j <= 8)
-                    bi[j] = bi[j - 1u];
-                    bt[j] = bt[j - 1u];
-                    j--;
-                }
-                bi[j] = vi; bt[j] = vt;
-            }
+            sort_bindings(bi, bt, nb);
             uint nargs = (principal != NONE && plist != 0u && plist != UNSET) ? pool[plist - 1u] - 1u : 0u;
             uint total = 4u + na + nargs + 2u * nb;
             if (bad || total > nk + ROW_SLACK) { set_out(s, TY_ERR0 + ERR_DYN); break; }
@@ -209,32 +228,13 @@ kernel void ty_step_a(
                 row[q++] = v;
                 af |= elem_flags(ents, pool, v);
             }
-            row[q++] = nb;
-            for (uint i = 0u; i < nb; i++) {  // fuel: bounded (nb <= 8)
-                row[q++] = bi[i];
-                row[q++] = bt[i];
-                af |= elem_flags(ents, pool, bt[i]);
-            }
-            treq[slot] = uint4(TK_DYN, 0u, wleaf[w].w, af);
-            req_list(s, total, 2u);
+            finish_dyn(s, row, q, total, wleaf[w].w, af, bi, bt, nb, ents, pool);
             break;
         }
         case OP_PAREN: set_out(s, out[w + wkids[kid0]]); break;
-        case OP_REF: {
-            uint t = out[w + wkids[kid0]];
-            req_type(s, (fl & A_F_PTR_MUT) != 0u ? TK_REF_MUT : TK_REF, t, 0u, kf);
-            break;
-        }
-        case OP_PTR: {
-            uint t = out[w + wkids[kid0]];
-            req_type(s, (fl & A_F_PTR_MUT) != 0u ? TK_PTR_MUT : TK_PTR_CONST, t, 0u, kf);
-            break;
-        }
-        case OP_SLICE: {
-            uint t = out[w + wkids[kid0]];
-            req_type(s, TK_SLICE, t, 0u, kf);
-            break;
-        }
+        case OP_REF: req_type(s, (fl & A_F_PTR_MUT) != 0u ? TK_REF_MUT : TK_REF, out[w + wkids[kid0]], 0u, kf); break;
+        case OP_PTR: req_type(s, (fl & A_F_PTR_MUT) != 0u ? TK_PTR_MUT : TK_PTR_CONST, out[w + wkids[kid0]], 0u, kf); break;
+        case OP_SLICE: req_type(s, TK_SLICE, out[w + wkids[kid0]], 0u, kf); break;
         case OP_TUPLE: case OP_PAREN_SEG: {
             if (nk == 0u) { set_out(s, TY_UNIT); break; }
             for (uint i = 0u, f = 0u; i < nk; i++) {
@@ -356,15 +356,7 @@ kernel void ty_step_a(
                     bt[nb] = (kd == 3u) ? TY_UNIT : out[w + wkids[kid0 + i]];
                     nb++;
                 }
-                for (uint i = 1u; i < nb; i++) {  // fuel: bounded (nb <= 8)
-                    uint vi = bi[i], vt = bt[i], j = i;
-                    while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) {  // fuel: bounded (j <= 8)
-                        bi[j] = bi[j - 1u];
-                        bt[j] = bt[j - 1u];
-                        j--;
-                    }
-                    bi[j] = vi; bt[j] = vt;
-                }
+                sort_bindings(bi, bt, nb);
                 uint total = 4u + nargs + 2u * nb;
                 if (bad || total + 1u > nk + ROW_SLACK) { set_out(s, TY_ERR0 + ERR_DYN); break; }
                 // An auto trait alone (`Box<Send>`) is an object with no principal.
@@ -380,14 +372,7 @@ kernel void ty_step_a(
                     row[q++] = v;
                     af |= elem_flags(ents, pool, v);
                 }
-                row[q++] = nb;
-                for (uint i = 0u; i < nb; i++) {  // fuel: bounded (nb <= 8)
-                    row[q++] = bi[i];
-                    row[q++] = bt[i];
-                    af |= elem_flags(ents, pool, bt[i]);
-                }
-                treq[slot] = uint4(TK_DYN, 0u, wleaf[w].w, af);
-                req_list(s, total, 2u);
+                finish_dyn(s, row, q, total, wleaf[w].w, af, bi, bt, nb, ents, pool);
                 break;
             }
             if (info.z == 7u) {

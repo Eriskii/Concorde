@@ -124,8 +124,7 @@ fn user_tree_loads_the_same_both_ways() {
     crash_report();
     let root = tricky("stream_tricky");
     for std in [false, true] {
-        let s = loader(4).load(user(&root, std, true)).unwrap();
-        let l = loader(4).load(user(&root, std, false)).unwrap();
+        let (s, l) = both(4, || user(&root, std, true));
         assert!(s.stats.stream.is_some(), "std={std}: the streaming load fell back");
         assert_eq!(first_difference(&s, &l), None, "std={std}");
         assert_eq!(digest(&s), digest(&l), "std={std}");
@@ -163,10 +162,9 @@ fn nested_dead_include_falls_back() {
         "struct S;\nimpl S {\n    #[cfg(any())]\n    fn dead() { include!(\"dead.rs\"); }\n}\nfn main() {}\n",
     );
     write(&r, "dead.rs", "fn dead_included() {}\n");
-    let ld = loader(4).load(user(&r, false, true)).unwrap();
+    let (ld, seq) = both(4, || user(&r, false, true));
     assert!(ld.stats.stream.is_none(), "must have fallen back");
     assert_eq!(ld.n_files(), 1, "the dead include was read");
-    let seq = loader(4).load(user(&r, false, false)).unwrap();
     assert_eq!(digest(&ld), digest(&seq));
 }
 
@@ -178,8 +176,7 @@ fn delimiter_errors_are_reported_the_same_way() {
     write(&r, "ok.rs", "pub fn ok() {}\n");
     write(&r, "broken.rs", "pub fn f() { }}\nmod below;\n");
     write(&r, "below.rs", "pub fn below() {}\n");
-    let s = loader(4).load(user(&r, false, true)).unwrap();
-    let l = loader(4).load(user(&r, false, false)).unwrap();
+    let (s, l) = both(4, || user(&r, false, true));
     assert!(!s.diags.is_empty());
     assert_eq!(digest(&s), digest(&l));
 }
@@ -187,11 +184,11 @@ fn delimiter_errors_are_reported_the_same_way() {
 #[test]
 fn nothing_to_load_is_an_empty_load() {
     crash_report();
-    let mut o = LoadOptions::new(library());
-    o.std = false;
-    let s = loader(3).load(o.clone()).unwrap();
-    o.stream = false;
-    let l = loader(3).load(o).unwrap();
+    let (s, l) = both(3, || {
+        let mut o = LoadOptions::new(library());
+        o.std = false;
+        o
+    });
     assert_eq!((s.n_files(), s.n_tokens, s.n_nodes), (0, 0, 0));
     assert_eq!(first_difference(&s, &l), None);
 }

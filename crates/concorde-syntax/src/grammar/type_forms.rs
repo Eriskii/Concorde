@@ -9,30 +9,7 @@ use crate::isa::*;
 use crate::program::{Asm, Label};
 
 fn ty_tuple(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::TY_TUPLE);
-    a.enter();
-    let (end, tuple, paren) = (a.label(), a.label(), a.label());
-    a.if_(s.eof, end);
-    a.call(g.r.ty);
-    a.if_(s.comma, tuple);
-    a.jmp(paren);
-    a.bind(tuple);
-    a.adv();
-    let (top, done) = (a.label(), a.label());
-    a.bind(top);
-    a.if_(s.eof, done);
-    a.call(g.r.ty);
-    a.ifn(s.comma, done);
-    a.adv();
-    a.jmp(top);
-    a.bind(done);
-    a.jmp(end);
-    a.bind(paren);
-    a.setk(k::TY_PAREN);
-    a.bind(end);
-    a.exit();
-    a.close();
+    super::tuple_or_paren(a, g, k::TY_TUPLE, k::TY_PAREN, g.r.ty);
 }
 
 fn ty_array(a: &mut Asm, g: &G) {

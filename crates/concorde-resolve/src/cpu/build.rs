@@ -91,27 +91,10 @@ impl<'a> Arena<'a> {
 }
 
 fn is_item_kind(kind: u32, fl: u32) -> bool {
-    let kk = kind as u16;
-    match kk {
-        k::FILE
-        | k::MOD
-        | k::EXTERN_CRATE
-        | k::FN
-        | k::STRUCT
-        | k::UNION
-        | k::ENUM
-        | k::TRAIT
-        | k::IMPL
-        | k::TYPE_ALIAS
-        | k::CONST
-        | k::STATIC
-        | k::EXTERN_BLOCK
-        | k::MACRO_RULES
-        | k::MACRO2
-        | k::VARIANT
-        | k::FIELD
-        | k::TYPE_PARAM
-        | k::CONST_PARAM => true,
+    match kind as u16 {
+        k::FILE | k::MOD | k::EXTERN_CRATE | k::FN | k::STRUCT | k::UNION | k::ENUM | k::TRAIT | k::IMPL
+        | k::TYPE_ALIAS | k::CONST | k::STATIC | k::EXTERN_BLOCK | k::MACRO_RULES | k::MACRO2 | k::VARIANT
+        | k::FIELD | k::TYPE_PARAM | k::CONST_PARAM => true,
         k::USE_TREE => fl & k::F_GROUP == 0,
         _ => false,
     }
@@ -165,14 +148,11 @@ pub fn scan(a: &Arena, input: &ResolveInput) -> Scan {
                 let en = up.map_or(NONE, |u| u.1);
                 ek = if en == NONE { 0 } else { a.kind(en) };
             }
-            let ctx = if ek == k::MOD as u32 || ek == k::FILE as u32 {
-                1
-            } else if ek == k::TRAIT as u32 {
-                2
-            } else if ek == k::ENUM as u32 {
-                3
-            } else {
-                0
+            let ctx = match ek as u16 {
+                k::MOD | k::FILE => 1,
+                k::TRAIT => 2,
+                k::ENUM => 3,
+                _ => 0,
             };
             let root = kind == k::FILE as u32 && roots.contains(&i);
             let is_def = if kind == k::FILE as u32 { root } else { is_def_kind(kind) };
@@ -182,30 +162,12 @@ pub fn scan(a: &Arena, input: &ResolveInput) -> Scan {
             let ctor = (kind == k::STRUCT as u32 || kind == k::VARIANT as u32) && fl & k::F_NAMED == 0;
             let name = a.payload[i as usize];
             let nent = match kind as u16 {
-                k::STRUCT => {
-                    if ctx == 1 {
-                        1 + ctor as u32
-                    } else {
-                        0
-                    }
-                }
+                k::STRUCT => if ctx == 1 { 1 + ctor as u32 } else { 0 },
                 k::UNION | k::ENUM | k::TRAIT | k::MOD | k::MACRO2 | k::STATIC => (ctx == 1) as u32,
                 k::FN | k::TYPE_ALIAS => (ctx == 1 || ctx == 2) as u32,
                 k::CONST => ((ctx == 1 || ctx == 2) && name != sym::UNDERSCORE) as u32,
-                k::MACRO_RULES => {
-                    if ctx == 1 {
-                        1 + (a.attr_bits(i, w) & da::MACRO_EXPORT != 0) as u32
-                    } else {
-                        0
-                    }
-                }
-                k::VARIANT => {
-                    if ctx == 3 {
-                        1 + ctor as u32
-                    } else {
-                        0
-                    }
-                }
+                k::MACRO_RULES => if ctx == 1 { 1 + (a.attr_bits(i, w) & da::MACRO_EXPORT != 0) as u32 } else { 0 },
+                k::VARIANT => if ctx == 3 { 1 + ctor as u32 } else { 0 },
                 k::EXTERN_CRATE => {
                     let nm = a.find_child(i, k::NAME as u32);
                     let alias = if nm == NONE { NONE } else { a.payload[nm as usize] };

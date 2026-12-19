@@ -18,43 +18,19 @@ impl CfgSet {
             c.names.insert(n.to_string());
         }
         for (k, v) in [
-            ("target_arch", "aarch64"),
-            ("target_os", "macos"),
-            ("target_family", "unix"),
-            ("target_env", ""),
-            ("target_vendor", "apple"),
-            ("target_endian", "little"),
-            ("target_pointer_width", "64"),
-            ("target_abi", ""),
-            ("panic", "unwind"),
-            ("target_has_atomic", "8"),
-            ("target_has_atomic", "16"),
-            ("target_has_atomic", "32"),
-            ("target_has_atomic", "64"),
-            ("target_has_atomic", "ptr"),
-            ("target_has_atomic_load_store", "8"),
-            ("target_has_atomic_load_store", "16"),
-            ("target_has_atomic_load_store", "32"),
-            ("target_has_atomic_load_store", "64"),
-            ("target_has_atomic_load_store", "ptr"),
-            ("target_has_atomic_equal_alignment", "8"),
-            ("target_has_atomic_equal_alignment", "16"),
-            ("target_has_atomic_equal_alignment", "32"),
-            ("target_has_atomic_equal_alignment", "64"),
-            ("target_has_atomic_equal_alignment", "ptr"),
-            ("target_feature", "neon"),
-            ("target_feature", "fp-armv8"),
-            ("target_feature", "aes"),
-            ("target_feature", "sha2"),
-            ("target_feature", "crc"),
-            ("target_feature", "lse"),
-            ("target_feature", "dotprod"),
-            ("target_feature", "fp16"),
-            ("target_feature", "rdm"),
-            ("target_feature", "sha3"),
-            ("target_feature", "rcpc"),
+            ("target_arch", "aarch64"), ("target_os", "macos"), ("target_family", "unix"), ("target_env", ""),
+            ("target_vendor", "apple"), ("target_endian", "little"), ("target_pointer_width", "64"),
+            ("target_abi", ""), ("panic", "unwind"),
         ] {
             c.pairs.insert((k.to_string(), v.to_string()));
+        }
+        for k in ["target_has_atomic", "target_has_atomic_load_store", "target_has_atomic_equal_alignment"] {
+            for w in ["8", "16", "32", "64", "ptr"] {
+                c.pairs.insert((k.to_string(), w.to_string()));
+            }
+        }
+        for f in ["neon", "fp-armv8", "aes", "sha2", "crc", "lse", "dotprod", "fp16", "rdm", "sha3", "rcpc"] {
+            c.pairs.insert(("target_feature".to_string(), f.to_string()));
         }
         for f in features {
             c.pairs.insert(("feature".to_string(), f.to_string()));

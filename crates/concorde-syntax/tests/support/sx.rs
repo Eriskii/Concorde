@@ -14,6 +14,10 @@ pub fn a(s: impl Into<String>) -> S {
     S::A(s.into())
 }
 
+pub fn d() -> S {
+    a("-")
+}
+
 pub fn l(items: Vec<S>) -> S {
     S::L(items)
 }
@@ -23,6 +27,25 @@ pub fn node(head: &str, mut items: Vec<S>) -> S {
     items.insert(0, a(head));
     S::L(items)
 }
+
+pub fn flag(on: bool, name: &str) -> S {
+    a(if on { name } else { "-" })
+}
+
+pub fn flags_of(fl: u32, pairs: &[(u32, &str)]) -> Vec<S> {
+    pairs.iter().filter(|&&(bit, _)| fl & bit != 0).map(|&(_, n)| a(n)).collect()
+}
+
+pub fn opt_flags(pairs: &[(bool, &str)]) -> Vec<S> {
+    pairs.iter().filter(|&&(on, _)| on).map(|&(_, n)| a(n)).collect()
+}
+
+macro_rules! sx {
+    ($head:expr $(, $arg:expr)* $(,)?) => {
+        node($head, vec![$($arg),*])
+    };
+}
+pub(crate) use sx;
 
 impl std::fmt::Display for S {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -32,30 +32,10 @@ pub struct Gen {
 }
 
 pub(super) const KEYWORDS: [u32; 24] = [
-    sym::KW_FN,
-    sym::KW_STRUCT,
-    sym::KW_ENUM,
-    sym::KW_IMPL,
-    sym::KW_TRAIT,
-    sym::KW_MOD,
-    sym::KW_USE,
-    sym::KW_PUB,
-    sym::KW_CONST,
-    sym::KW_STATIC,
-    sym::KW_TYPE,
-    sym::KW_WHERE,
-    sym::KW_FOR,
-    sym::KW_DYN,
-    sym::KW_UNSAFE,
-    sym::KW_EXTERN,
-    sym::KW_SELF_LOWER,
-    sym::KW_CRATE,
-    sym::KW_SUPER,
-    sym::KW_MUT,
-    sym::KW_AS,
-    sym::KW_ASYNC,
-    sym::UNDERSCORE,
-    sym::UNION,
+    sym::KW_FN, sym::KW_STRUCT, sym::KW_ENUM, sym::KW_IMPL, sym::KW_TRAIT, sym::KW_MOD, sym::KW_USE, sym::KW_PUB,
+    sym::KW_CONST, sym::KW_STATIC, sym::KW_TYPE, sym::KW_WHERE, sym::KW_FOR, sym::KW_DYN, sym::KW_UNSAFE,
+    sym::KW_EXTERN, sym::KW_SELF_LOWER, sym::KW_CRATE, sym::KW_SUPER, sym::KW_MUT, sym::KW_AS, sym::KW_ASYNC,
+    sym::UNDERSCORE, sym::UNION,
 ];
 
 /// Words that are keywords for the lexer but valid names for the grammar.
@@ -100,6 +80,38 @@ impl Gen {
         self.toks.push((close as u8, 0, b')' as u32));
     }
 
+    pub(super) fn parens(&mut self, f: impl FnOnce(&mut Gen)) {
+        self.group(K::OpenParen, K::CloseParen, f);
+    }
+
+    pub(super) fn brackets(&mut self, f: impl FnOnce(&mut Gen)) {
+        self.group(K::OpenBracket, K::CloseBracket, f);
+    }
+
+    pub(super) fn braces(&mut self, f: impl FnOnce(&mut Gen)) {
+        self.group(K::OpenBrace, K::CloseBrace, f);
+    }
+
+    pub(super) fn angles(&mut self, f: impl FnOnce(&mut Gen)) {
+        self.punct("<");
+        f(self);
+        self.punct(">");
+    }
+
+    pub(super) fn lifetime(&mut self) {
+        self.toks.push((K::Lifetime as u8, 0, 70));
+    }
+
+    pub(super) fn qpath(&mut self, ty_d: usize, path: impl FnOnce(&mut Gen)) {
+        self.angles(|g| {
+            g.ty(ty_d);
+            g.kw(sym::KW_AS);
+            path(g);
+        });
+        self.punct("::");
+        self.ident();
+    }
+
     pub(super) fn list(&mut self, max: usize, f: impl FnMut(&mut Gen)) {
         self.list_min(0, max, f)
     }
@@ -128,9 +140,7 @@ impl Gen {
             }
             self.ident();
             if d > 0 && self.rng.chance(25) {
-                self.punct("<");
-                self.list_min(1, 3, |g| g.ty(d - 1));
-                self.punct(">");
+                self.angles(|g| g.list_min(1, 3, |g| g.ty(d - 1)));
             }
         }
     }
@@ -141,23 +151,19 @@ impl Gen {
             2 => {
                 self.punct("&");
                 if self.rng.chance(30) {
-                    self.toks.push((K::Lifetime as u8, 0, 70));
+                    self.lifetime();
                 }
                 if self.rng.chance(30) {
                     self.kw(sym::KW_MUT);
                 }
                 self.ty(d - 1)
             }
-            3 => self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.ty(d - 1))),
-            4 => self.group(K::OpenBracket, K::CloseBracket, |g| {
+            3 => self.parens(|g| g.list(3, |g| g.ty(d - 1))),
+            4 => self.brackets(|g| {
                 g.ty(d - 1);
                 if g.rng.chance(50) {
                     g.punct(";");
-                    if g.rng.chance(60) {
-                        g.lit();
-                    } else {
-                        g.expr(1);
-                    }
+                    if g.rng.chance(60) { g.lit(); } else { g.expr(1); }
                 }
             }),
             5 => {
@@ -167,7 +173,7 @@ impl Gen {
             }
             6 => {
                 self.kw(sym::KW_FN);
-                self.group(K::OpenParen, K::CloseParen, |g| g.list(3, |g| g.ty(d - 1)));
+                self.parens(|g| g.list(3, |g| g.ty(d - 1)));
                 if self.rng.chance(50) {
                     self.punct("->");
                     self.ty(d - 1)
@@ -182,48 +188,40 @@ impl Gen {
                 }
             }
             8 => self.punct("!"),
-            9 => {
-                self.punct("<");
-                self.ty(d - 1);
-                self.kw(sym::KW_AS);
-                self.path(d - 1);
-                self.punct(">");
-                self.punct("::");
-                self.ident();
-            }
+            9 => self.qpath(d - 1, |g| g.path(d - 1)),
             _ => self.kw(sym::UNDERSCORE),
         }
     }
 
     pub(super) fn generics(&mut self) {
         if self.rng.chance(30) {
-            self.punct("<");
-            self.list_min(1, 3, |g| {
-                if g.rng.chance(20) {
-                    g.toks.push((K::Lifetime as u8, 0, 70));
-                } else {
-                    g.ident();
-                    if g.rng.chance(40) {
-                        g.punct(":");
-                        g.path(1);
+            self.angles(|g| {
+                g.list_min(1, 3, |g| {
+                    if g.rng.chance(20) {
+                        g.lifetime();
+                    } else {
+                        g.ident();
+                        if g.rng.chance(40) {
+                            g.punct(":");
+                            g.path(1);
+                        }
+                        if g.rng.chance(15) {
+                            g.punct("=");
+                            g.ty(1);
+                        }
                     }
-                    if g.rng.chance(15) {
-                        g.punct("=");
-                        g.ty(1);
-                    }
-                }
+                });
             });
-            self.punct(">");
         }
     }
 
     pub(super) fn attrs(&mut self) {
         while self.rng.chance(25) {
             self.punct("#");
-            self.group(K::OpenBracket, K::CloseBracket, |g| {
+            self.brackets(|g| {
                 g.ident();
                 if g.rng.chance(50) {
-                    g.group(K::OpenParen, K::CloseParen, |g| g.list_min(1, 3, |g| g.ident()));
+                    g.parens(|g| g.list_min(1, 3, |g| g.ident()));
                 }
             });
         }

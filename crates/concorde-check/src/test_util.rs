@@ -86,3 +86,68 @@ pub(crate) fn push(b: &mut Body, kind: u16, flags: u32, payload: u32, parent: u3
 pub(crate) fn close(b: &mut Body, n: u32) {
     b.size[n as usize] = b.len() as u32 - n;
 }
+
+/// Compact scoped AST builder for unit tests.
+pub(crate) struct Ast(pub(crate) Body);
+
+impl Ast {
+    pub(crate) fn fn_body(def: u32, name: u32, n_params: usize, build: impl FnOnce(&mut Ast, u32, &[u32])) -> Body {
+        let mut a = Ast(Body { def, ..Default::default() });
+        let root = a.node(crate::ast::k::FN, 0, name, NONE);
+        let mut pats = Vec::with_capacity(n_params);
+        a.wrap(crate::ast::k::PARAMS, 0, 0, root, |a, ps| {
+            for _ in 0..n_params {
+                a.wrap(crate::ast::k::PARAM, 0, 0, ps, |a, p| {
+                    pats.push(a.node(crate::ast::k::PAT_IDENT, 0, 0, p));
+                });
+            }
+        });
+        a.wrap(crate::ast::k::E_BLOCK, 0, 0, root, |a, blk| build(a, blk, &pats));
+        a.close(root);
+        a.0
+    }
+
+    pub(crate) fn fn_lit(def: u32, val: u64, is_bool: bool) -> (Body, u32) {
+        let mut lit_n = 0;
+        let b = Self::fn_body(def, 0, 0, |a, blk, _| {
+            a.wrap(crate::ast::k::STMT_EXPR, 0, 0, blk, |a, st| {
+                lit_n = a.lit(st, if is_bool { crate::ast::lit::BOOL } else { crate::ast::lit::INT }, val);
+            });
+        });
+        (b, lit_n)
+    }
+
+    pub(crate) fn node(&mut self, kind: u16, flags: u32, payload: u32, parent: u32) -> u32 {
+        push(&mut self.0, kind, flags, payload, parent)
+    }
+
+    pub(crate) fn close(&mut self, n: u32) {
+        close(&mut self.0, n);
+    }
+
+    pub(crate) fn wrap<R>(&mut self, kind: u16, flags: u32, payload: u32, parent: u32, f: impl FnOnce(&mut Ast, u32) -> R) -> R {
+        let n = self.node(kind, flags, payload, parent);
+        let r = f(self, n);
+        self.close(n);
+        r
+    }
+
+    pub(crate) fn lit(&mut self, parent: u32, kind: u8, val: u64) -> u32 {
+        let n = self.node(crate::ast::k::E_LIT, 0, 0, parent);
+        self.0.lit[n as usize] = kind;
+        self.0.litval[n as usize] = val;
+        n
+    }
+
+    pub(crate) fn def_path(&mut self, parent: u32, d: u32) -> u32 {
+        let n = self.node(crate::ast::k::E_PATH, 0, 0, parent);
+        self.0.res[n as usize] = concorde_resolve::consts::res::def(d);
+        n
+    }
+
+    pub(crate) fn local(&mut self, parent: u32, pat: u32) -> u32 {
+        let n = self.node(crate::ast::k::E_PATH, 0, 0, parent);
+        self.0.res[n as usize] = concorde_resolve::consts::res::make(concorde_resolve::consts::res::LOCAL, pat);
+        n
+    }
+}

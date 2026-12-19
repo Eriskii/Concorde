@@ -121,33 +121,19 @@ TY_INLINE uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
     return s < end ? s : NONE;
 }
 
-// A type path naming a trait `td` (last segment `seg`): a trait object without `dyn` (editions 2015 and 2018, rustc's
-// `TraitObjectSyntax::None`; later editions reject it). info = (0, the trait's argument count, 8, 0); kids = its
-// arguments (the explicit ones, then the defaults of the missing ones; the `Fn(A, B) -> R` sugar: the tuple of the
-// inputs), then one term per associated type binding with OP_DYN's aux words (2 = a binding, 3 = a binding to `()`).
-TY_INLINE uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint td, thread Kids& k) {
-    uint4 info = uint4(0u, 0u, 8u, 0u);
-    if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) { info.z = 3u; return info; }
+// Pushes the associated-type binding kids of trait segment `seg` (paren `Fn(..) -> R` sugar or `<.., Item = T>`).
+TY_INLINE void push_trait_bindings(thread const KidCtx& c, thread Kids& k, uint w, uint seg, uint td) {
     uint hops[3];
     uint nh = 0u;
     if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
-        uint kw = kid_w(c, seg);
-        if (kw == NONE) { info.z = 3u; return info; }
-        push_kid(k, w, kw);
-        info.y = 1u;
         uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.sym_output, hops, nh);
         uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg, c.nt.fu) : NONE;
         if (item != NONE) {
             if (ret != NONE && kid_w(c, ret) != NONE) push_kid_aux(k, w, kid_w(c, ret), (2u << 28) | item);
-            else push_kid_aux(k, w, kw, (3u << 28) | item);
+            else if (kid_w(c, seg) != NONE) push_kid_aux(k, w, kid_w(c, seg), (3u << 28) | item);
         }
-        return info;
+        return;
     }
-    uint tn = c.nt.d0[td].x;
-    uint own = c.ginfo[tn].x - 1u;
-    uint an = push_seg_args(c, k, w, seg);
-    if (an > own || !push_defaults(c, k, w, tn, own, an)) { info.z = 1u; return info; }
-    info.y = own;
     uint a = seg + 1u, aend = seg + c.size[seg], fa = 0u;
     while (a < aend) {
         FUEL_STEP(c.nt.fu, fa, DYN_ARGS);
@@ -164,6 +150,25 @@ TY_INLINE uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint t
         }
         a += c.size[a];
     }
+}
+
+// A type path naming a trait `td` (last segment `seg`): a trait object without `dyn` (editions 2015 and 2018).
+TY_INLINE uint4 bare_trait_kids(thread const KidCtx& c, uint w, uint seg, uint td, thread Kids& k) {
+    uint4 info = uint4(0u, 0u, 8u, 0u);
+    if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) { info.z = 3u; return info; }
+    if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
+        uint kw = kid_w(c, seg);
+        if (kw == NONE) { info.z = 3u; return info; }
+        push_kid(k, w, kw);
+        info.y = 1u;
+    } else {
+        uint tn = c.nt.d0[td].x;
+        uint own = c.ginfo[tn].x - 1u;
+        uint an = push_seg_args(c, k, w, seg);
+        if (an > own || !push_defaults(c, k, w, tn, own, an)) { info.z = 1u; return info; }
+        info.y = own;
+    }
+    push_trait_bindings(c, k, w, seg, td);
     return info;
 }
 
@@ -284,26 +289,13 @@ TY_INLINE uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids
         }
     } else {
         if (rest != 1u || (!uqself && nseg < 2u) || (uqself && nseg != 1u)) { info.z = 5u; return info; }
+        uint pb_cls = NONE, pb_target = NONE;
         if (cls == RC_DEF && (c.nt.d0[pay].y & 0xFFu) == DK_TY_PARAM) {
-            uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
-                                          RC_DEF, c.nt.d0[pay].x, name, hops, nh, item);
-            uint bw = kid_w(c, bnode);
-            if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
-            mode = 3u;
-            push_kid(k, w, bw);
+            pb_cls = RC_DEF;
+            pb_target = c.nt.d0[pay].x;
         } else if (cls == RC_SELF_TY_PARAM) {
             item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, pay, name, hops, nh);
-            if (item != NONE) {
-                mode = 4u;
-                tdef = pay;
-            } else {
-                uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
-                                              RC_SELF_TY_PARAM, NONE, name, hops, nh, item);
-                uint bw = kid_w(c, bnode);
-                if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
-                mode = 3u;
-                push_kid(k, w, bw);
-            }
+            if (item != NONE) { mode = 4u; tdef = pay; } else { pb_cls = RC_SELF_TY_PARAM; }
         } else if (cls == RC_SELF_TY_ALIAS && (c.nt.d0[pay].y & 0xFFu) == DK_IMPL) {
             uint impl_ = c.nt.d0[pay].x;
             if ((flags_of(c.head[impl_]) & A_F_TRAIT) != 0u) {
@@ -316,25 +308,22 @@ TY_INLINE uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids
                 uint kw = (tp < iend) ? kid_w(c, tp) : NONE;
                 if (td != NONE && kw != NONE) {
                     item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, name, hops, nh);
-                    if (item != NONE) {
-                        mode = 5u;
-                        push_kid(k, w, kw);
-                    }
+                    if (item != NONE) { mode = 5u; push_kid(k, w, kw); }
                 }
             }
-            if (item == NONE) {
-                uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
-                                              RC_SELF_TY_ALIAS, pay, name, hops, nh, item);
-                uint bw = kid_w(c, bnode);
-                if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
-                mode = 3u;
-                push_kid(k, w, bw);
-            }
+            if (item == NONE) { pb_cls = RC_SELF_TY_ALIAS; pb_target = pay; }
         } else {
             info.z = 5u;
             return info;
         }
-        if (mode == 3u) { /* hops were found together with the bound */ }
+        if (pb_cls != NONE) {
+            uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
+                                          pb_cls, pb_target, name, hops, nh, item);
+            uint bw = kid_w(c, bnode);
+            if (bnode == NONE || bw == NONE) { info.z = 6u; return info; }
+            mode = 3u;
+            push_kid(k, w, bw);
+        }
         for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= 3)
     }
     if (name_seg != NONE) an_g = push_seg_args(c, k, w, name_seg);
@@ -409,35 +398,7 @@ TY_INLINE uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, th
                 FUEL_STEP(c.nt.fu, f, DYN_BINDINGS);
                 uint td = (kind_of(c.head[ch]) == K_TRAIT_BOUND) ? bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch) : NONE;
                 uint seg = (td == NONE) ? NONE : last_child(c.head, c.size, ch, c.nt.fu);
-                if (seg != NONE && kind_of(c.head[seg]) == K_PATH_SEG) {
-                    uint hops[3];
-                    uint nh = 0u;
-                    if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
-                        uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.sym_output, hops, nh);
-                        uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg, c.nt.fu) : NONE;
-                        if (item != NONE) {
-                            if (ret != NONE && kid_w(c, ret) != NONE) push_kid_aux(k, w, kid_w(c, ret), (2u << 28) | item);
-                            else if (kid_w(c, seg) != NONE) push_kid_aux(k, w, kid_w(c, seg), (3u << 28) | item);
-                        }
-                    } else {
-                        uint a = seg + 1u, aend = seg + c.size[seg], fa = 0u;
-                        while (a < aend) {
-                            FUEL_STEP(c.nt.fu, fa, DYN_ARGS);
-                            if (kind_of(c.head[a]) == K_ASSOC_BINDING && (flags_of(c.head[a]) & A_F_ASSOC_BOUND) == 0u) {
-                                uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.payload[a], hops, nh);
-                                uint x = a + 1u, xend = a + c.size[a], term = NONE, fx = 0u;
-                                while (x < xend && term == NONE) {
-                                    FUEL_STEP(c.nt.fu, fx, DYN_TERM);
-                                    uint xk = kind_of(c.head[x]);
-                                    if (is_ty_kind(xk) || xk == K_CONST_ARG) term = x;
-                                    x += c.size[x];
-                                }
-                                if (item != NONE && kid_w(c, term) != NONE) push_kid_aux(k, w, kid_w(c, term), (2u << 28) | item);
-                            }
-                            a += c.size[a];
-                        }
-                    }
-                }
+                if (seg != NONE && kind_of(c.head[seg]) == K_PATH_SEG) push_trait_bindings(c, k, w, seg, td);
                 ch += c.size[ch];
             }
             break;

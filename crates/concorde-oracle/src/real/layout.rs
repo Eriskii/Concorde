@@ -13,12 +13,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use rustc_abi::{FieldIdx, LayoutData, VariantIdx, Variants};
 use rustc_hir::def::DefKind;
 use rustc_middle::mono::MonoItem;
-use rustc_middle::ty::{self, EarlyBinder, InstanceKind, ShimKind, Ty, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{self, EarlyBinder, InstanceKind, ShimKind, Ty, TyCtxt};
 
 use super::ctx::Cx;
 use super::items::local_defs;
 use super::layout_fmt as fmt;
 use super::out::Sink;
+use super::ty::is_concrete;
 
 pub type Fields = Vec<(String, String)>;
 
@@ -30,24 +31,10 @@ pub struct Collect<'tcx> {
 impl<'tcx> Collect<'tcx> {
     pub fn add(&mut self, cx: &Cx<'tcx>, t: Ty<'tcx>) {
         let t = cx.tcx.erase_and_anonymize_regions(t);
-        if concrete(t) && self.seen.insert(t) {
+        if is_concrete(t) && self.seen.insert(t) {
             self.todo.push(t);
         }
     }
-}
-
-pub fn concrete(t: Ty<'_>) -> bool {
-    !(t.has_param()
-        || t.has_infer()
-        || t.has_placeholders()
-        || t.has_escaping_bound_vars()
-        || t.references_error()
-        || t.has_non_region_infer())
-}
-
-pub fn norm<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> Option<Ty<'tcx>> {
-    let env = ty::TypingEnv::fully_monomorphized();
-    tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(t)).ok()
 }
 
 impl<'tcx> Cx<'tcx> {
@@ -212,8 +199,7 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
     }
     let mut s = Sink::default();
     for (key, f) in &recs {
-        let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        s.rec("layout", key, &f);
+        s.rec_owned("layout", key, f);
     }
     eprintln!("concorde-oracle: layout: {} types, {} without a layout, {} panics", recs.len(), skipped, panics.get());
     s

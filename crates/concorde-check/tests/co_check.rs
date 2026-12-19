@@ -225,6 +225,50 @@ impl Ast {
             }
         });
     }
+
+    fn bin(&mut self, parent: u32, op: u32, l: impl FnOnce(&mut Ast, u32), r: impl FnOnce(&mut Ast, u32)) {
+        self.wrap(k::E_BINARY, op, 0, parent, |a, e| {
+            l(a, e);
+            r(a, e);
+        });
+    }
+
+    fn un(&mut self, parent: u32, op: u32, inner: impl FnOnce(&mut Ast, u32)) {
+        self.wrap(k::E_UNARY, op, 0, parent, inner);
+    }
+
+    fn ret(&mut self, parent: u32, val: impl FnOnce(&mut Ast, u32)) {
+        self.wrap(k::E_RETURN, 0, 0, parent, val);
+    }
+
+    fn blk(&mut self, parent: u32, f: impl FnOnce(&mut Ast, u32)) {
+        self.wrap(k::E_BLOCK, 0, 0, parent, f);
+    }
+
+    fn call(&mut self, parent: u32, d: u32, seg: bool, arg: impl FnOnce(&mut Ast, u32)) {
+        self.wrap(k::E_CALL, 0, 0, parent, |a, c| {
+            if seg { a.def_path_seg(c, d); } else { a.def_path(c, d); }
+            arg(a, c);
+        });
+    }
+
+    fn pat_lit(&mut self, parent: u32, kind: u8) -> u32 {
+        let n = self.node(k::PAT_LIT, 0, 0, parent);
+        self.0.lit[n as usize] = kind;
+        n
+    }
+
+    fn pat_some(&mut self, parent: u32, def_id: u32) -> u32 {
+        self.wrap(k::PAT_TUPLE_STRUCT, 0, 0, parent, |a, pts| {
+            let pn = a.node(k::PAT_PATH, 0, 0, pts);
+            a.0.res[pn as usize] = res::make(res::DEF, def_id);
+            a.node(k::PAT_IDENT, 0, 0, pts)
+        })
+    }
+
+    fn arm(&mut self, parent: u32, f: impl FnOnce(&mut Ast, u32)) {
+        self.wrap(k::ARM, 0, 0, parent, f);
+    }
 }
 
 /// Synthetic world with 9 bodies (defs 2..=10): helper, add_bool, lit_let, tup_const, call_and_ret,
@@ -239,18 +283,21 @@ fn synthetic_world() -> (Facts, World, Tcx, Vec<Body>) {
     w.defs[0] = def(dk::MOD, NONE, 0);
     w.defs[1] = def(dk::CONST, 0, 1);
     w.ty_of[1] = i32_ty;
-    for d in 2..11 {
+    let sigs: &[(usize, &[u32], u32)] = &[
+        (2, &[ty::BOOL], i32_ty),
+        (3, &[ty::BOOL, ty::BOOL], ty::BOOL),
+        (4, &[], i32_ty),
+        (5, &[], tup_ib),
+        (6, &[ty::BOOL], i32_ty),
+        (7, &[i32_ty], i32_ty),
+        (8, &[], ty::UNIT),
+        (9, &[], ty::BOOL),
+        (10, &[mut_ref_i32], mut_ref_i32),
+    ];
+    for &(d, params, ret) in sigs {
         w.defs[d] = def(dk::FN, 0, d as u32);
+        w.ty_of[d] = fn_sig(&mut tcx, params, ret);
     }
-    w.ty_of[2] = fn_sig(&mut tcx, &[ty::BOOL], i32_ty);
-    w.ty_of[3] = fn_sig(&mut tcx, &[ty::BOOL, ty::BOOL], ty::BOOL);
-    w.ty_of[4] = fn_sig(&mut tcx, &[], i32_ty);
-    w.ty_of[5] = fn_sig(&mut tcx, &[], tup_ib);
-    w.ty_of[6] = fn_sig(&mut tcx, &[ty::BOOL], i32_ty);
-    w.ty_of[7] = fn_sig(&mut tcx, &[i32_ty], i32_ty);
-    w.ty_of[8] = fn_sig(&mut tcx, &[], ty::UNIT);
-    w.ty_of[9] = fn_sig(&mut tcx, &[], ty::BOOL);
-    w.ty_of[10] = fn_sig(&mut tcx, &[mut_ref_i32], mut_ref_i32);
     tcx.freeze();
 
     let f = empty_facts(&w, &[]);
@@ -259,11 +306,9 @@ fn synthetic_world() -> (Facts, World, Tcx, Vec<Body>) {
         Ast::fn_body(2, &[0], |a, blk, _| a.stmt_expr(blk, |a, st| { a.lit(st, lit::INT); })),
         // 1 (def 3): fn add_bool(a: bool, b: bool) -> bool { let x = a && b; (x || b) }
         Ast::fn_body(3, &[0, 0], |a, blk, p| {
-            let x = a.let_id(blk, 0, |a, s| {
-                a.wrap(k::E_BINARY, k::B_AND, 0, s, |a, e| { a.local(e, p[0]); a.local(e, p[1]); });
-            });
+            let x = a.let_id(blk, 0, |a, s| a.bin(s, k::B_AND, |a, e| { a.local(e, p[0]); }, |a, e| { a.local(e, p[1]); }));
             a.stmt_expr(blk, |a, st| a.wrap(k::E_PAREN, 0, 0, st, |a, par| {
-                a.wrap(k::E_BINARY, k::B_OR, 0, par, |a, e| { a.local(e, x); a.local(e, p[1]); });
+                a.bin(par, k::B_OR, |a, e| { a.local(e, x); }, |a, e| { a.local(e, p[1]); });
             }));
         }),
         // 2 (def 4): fn lit_let() -> i32 { let x = 42; let y: i32 = x; y }
@@ -288,15 +333,12 @@ fn synthetic_world() -> (Facts, World, Tcx, Vec<Body>) {
         // 4 (def 6): fn call_and_ret(a: bool) -> i32 { let _ = &10; let r = helper(a); r }
         Ast::fn_body(6, &[0], |a, blk, p| {
             a.let_wild(blk, |a, s| a.wrap(k::E_REF, 0, 0, s, |a, rf| { a.lit(rf, lit::INT); }));
-            let r = a.let_id(blk, 0, |a, s| a.wrap(k::E_CALL, 0, 0, s, |a, c| {
-                a.def_path(c, 2);
-                a.local(c, p[0]);
-            }));
+            let r = a.let_id(blk, 0, |a, s| a.call(s, 2, false, |a, c| { a.local(c, p[0]); }));
             a.stmt_expr(blk, |a, st| { a.local(st, r); });
         }),
         // 5 (def 7): fn early_ret(x: i32) -> i32 { return x; 0 }
         Ast::fn_body(7, &[0], |a, blk, p| {
-            a.stmt_semi(blk, |a, s| a.wrap(k::E_RETURN, 0, 0, s, |a, r| { a.local(r, p[0]); }));
+            a.stmt_semi(blk, |a, s| a.ret(s, |a, r| { a.local(r, p[0]); }));
             a.stmt_expr(blk, |a, st| { a.lit(st, lit::INT); });
         }),
         // 6 (def 8): fn empty_unit() {}
@@ -544,10 +586,7 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
                 a.wrap(k::E_FIELD_INIT, 0, sym_x, es, |a, fi| a.field_local(fi, p[0], sym_x));
                 a.wrap(k::E_FIELD_INIT, 0, sym_y, es, |a, fi| a.field_local(fi, p[0], sym_y));
             }));
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add| {
-                a.field_local(add, q, sym_x);
-                a.field_local(add, q, sym_y);
-            }));
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD, |a, e| a.field_local(e, q, sym_x), |a, e| a.field_local(e, q, sym_y)));
         }),
         // Pos 1 (def 18): fn get_x(&self) -> &i32 { &self.x }
         Ast::fn_self_body(18, |a, blk, sp| {
@@ -569,34 +608,26 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
                 a.wrap(k::E_REF, 0, 0, s, |a, rf| { a.local(rf, pa); });
                 pr
             });
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add| {
-                a.local(add, pr);
-                a.wrap(k::E_TUPLE_FIELD, 0, 0, add, |a, tf0| {
-                    a.0.litval[tf0 as usize] = 0;
-                    a.local(tf0, p[0]);
-                });
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD, |a, e| { a.local(e, pr); }, |a, e| {
+                a.wrap(k::E_TUPLE_FIELD, 0, 0, e, |a, tf0| { a.0.litval[tf0 as usize] = 0; a.local(tf0, p[0]); });
             }));
         }),
         // Pos 3 (def 20): let s = (a << b) & 255; let n = -(*p); let f = !b; ((s as i32) + n + (f as i32)) as u64
         Ast::fn_body(20, &[0, 0, 0], |a, blk, p| {
-            let s = a.let_id(blk, 0, |a, st| a.wrap(k::E_BINARY, k::B_BITAND, 0, st, |a, ba| {
-                a.wrap(k::E_BINARY, k::B_SHL, 0, ba, |a, shl| { a.local(shl, p[0]); a.local(shl, p[1]); });
-                a.lit(ba, lit::INT);
-            }));
-            let n = a.let_id(blk, 0, |a, st| a.wrap(k::E_UNARY, k::U_NEG, 0, st, |a, neg| {
-                a.wrap(k::E_UNARY, k::U_DEREF, 0, neg, |a, der| { a.local(der, p[2]); });
-            }));
-            let fv = a.let_id(blk, 0, |a, st| a.wrap(k::E_UNARY, k::U_NOT, 0, st, |a, not| {
-                a.local(not, p[1]);
-            }));
+            let s = a.let_id(blk, 0, |a, st| a.bin(st, k::B_BITAND,
+                |a, e| a.bin(e, k::B_SHL, |a, e| { a.local(e, p[0]); }, |a, e| { a.local(e, p[1]); }),
+                |a, e| { a.lit(e, lit::INT); },
+            ));
+            let n = a.let_id(blk, 0, |a, st| a.un(st, k::U_NEG, |a, e| a.un(e, k::U_DEREF, |a, e| { a.local(e, p[2]); })));
+            let fv = a.let_id(blk, 0, |a, st| a.un(st, k::U_NOT, |a, e| { a.local(e, p[1]); }));
             a.stmt_expr(blk, |a, st| a.wrap(k::E_CAST, 0, 0, st, |a, co| {
-                a.wrap(k::E_BINARY, k::B_ADD, 0, co, |a, add2| {
-                    a.wrap(k::E_BINARY, k::B_ADD, 0, add2, |a, add1| {
-                        a.wrap(k::E_CAST, 0, 0, add1, |a, cs| { a.local(cs, s); a.prim_ty(cs, 2); });
-                        a.local(add1, n);
-                    });
-                    a.wrap(k::E_CAST, 0, 0, add2, |a, cf| { a.local(cf, fv); a.prim_ty(cf, 2); });
-                });
+                a.bin(co, k::B_ADD,
+                    |a, e| a.bin(e, k::B_ADD,
+                        |a, e| a.wrap(k::E_CAST, 0, 0, e, |a, cs| { a.local(cs, s); a.prim_ty(cs, 2); }),
+                        |a, e| { a.local(e, n); },
+                    ),
+                    |a, e| a.wrap(k::E_CAST, 0, 0, e, |a, cf| { a.local(cf, fv); a.prim_ty(cf, 2); }),
+                );
                 a.prim_ty(co, 9); // u64
             }));
         }),
@@ -604,14 +635,12 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
         Ast::fn_body(21, &[0, 0], |a, blk, p| {
             a.stmt_expr(blk, |a, s1| a.wrap(k::E_IF, 0, 0, s1, |a, if1| {
                 a.local(if1, p[0]);
-                a.wrap(k::E_BLOCK, 0, 0, if1, |a, tb| {
-                    a.stmt_semi(tb, |a, rs| a.wrap(k::E_RETURN, 0, 0, rs, |a, er| { a.lit(er, lit::INT); }));
-                });
+                a.blk(if1, |a, tb| a.stmt_semi(tb, |a, rs| a.ret(rs, |a, er| { a.lit(er, lit::INT); })));
             }));
             a.stmt_expr(blk, |a, st| a.wrap(k::E_IF, k::F_HAS_ELSE, 0, st, |a, if2| {
-                a.wrap(k::E_BINARY, k::B_GT, 0, if2, |a, gt| { a.local(gt, p[1]); a.lit(gt, lit::INT); });
-                a.wrap(k::E_BLOCK, 0, 0, if2, |a, tb| a.stmt_expr(tb, |a, ts| { a.local(ts, p[1]); }));
-                a.wrap(k::E_BLOCK, 0, 0, if2, |a, eb| a.stmt_expr(eb, |a, es| { a.lit(es, lit::INT); }));
+                a.bin(if2, k::B_GT, |a, e| { a.local(e, p[1]); }, |a, e| { a.lit(e, lit::INT); });
+                a.blk(if2, |a, tb| a.stmt_expr(tb, |a, ts| { a.local(ts, p[1]); }));
+                a.blk(if2, |a, eb| a.stmt_expr(eb, |a, es| { a.lit(es, lit::INT); }));
             }));
         }),
         // Pos 5 (def 22): let mut i = 0; let mut s = 0; while i < n { i += 1; if i == 3 { continue; } s = s + i; } loop { break; } s
@@ -619,28 +648,21 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
             let pi = a.let_id(blk, k::F_PAT_MUT, |a, s| { a.lit(s, lit::INT); });
             let ps = a.let_id(blk, k::F_PAT_MUT, |a, s| { a.lit(s, lit::INT); });
             a.stmt_expr(blk, |a, sw| a.wrap(k::E_WHILE, 0, 0, sw, |a, wh| {
-                a.wrap(k::E_BINARY, k::B_LT, 0, wh, |a, lt| { a.local(lt, pi); a.local(lt, p[0]); });
-                a.wrap(k::E_BLOCK, 0, 0, wh, |a, wb| {
-                    a.stmt_semi(wb, |a, ws| a.wrap(k::E_ASSIGN_OP, k::B_ADD, 0, ws, |a, op| {
-                        a.local(op, pi);
-                        a.lit(op, lit::INT);
-                    }));
+                a.bin(wh, k::B_LT, |a, e| { a.local(e, pi); }, |a, e| { a.local(e, p[0]); });
+                a.blk(wh, |a, wb| {
+                    a.stmt_semi(wb, |a, ws| a.wrap(k::E_ASSIGN_OP, k::B_ADD, 0, ws, |a, op| { a.local(op, pi); a.lit(op, lit::INT); }));
                     a.stmt_expr(wb, |a, ws| a.wrap(k::E_IF, 0, 0, ws, |a, wif| {
-                        a.wrap(k::E_BINARY, k::B_EQ, 0, wif, |a, eq| { a.local(eq, pi); a.lit(eq, lit::INT); });
-                        a.wrap(k::E_BLOCK, 0, 0, wif, |a, cb| {
-                            a.stmt_semi(cb, |a, cs| { a.node(k::E_CONTINUE, 0, 0, cs); });
-                        });
+                        a.bin(wif, k::B_EQ, |a, e| { a.local(e, pi); }, |a, e| { a.lit(e, lit::INT); });
+                        a.blk(wif, |a, cb| a.stmt_semi(cb, |a, cs| { a.node(k::E_CONTINUE, 0, 0, cs); }));
                     }));
                     a.stmt_semi(wb, |a, ws| a.wrap(k::E_ASSIGN, 0, 0, ws, |a, asg| {
                         a.local(asg, ps);
-                        a.wrap(k::E_BINARY, k::B_ADD, 0, asg, |a, add| { a.local(add, ps); a.local(add, pi); });
+                        a.bin(asg, k::B_ADD, |a, e| { a.local(e, ps); }, |a, e| { a.local(e, pi); });
                     }));
                 });
             }));
             a.stmt_expr(blk, |a, sl| a.wrap(k::E_LOOP, 0, 0, sl, |a, lp| {
-                a.wrap(k::E_BLOCK, 0, 0, lp, |a, lb| {
-                    a.stmt_semi(lb, |a, bs| { a.node(k::E_BREAK, 0, 0, bs); });
-                });
+                a.blk(lp, |a, lb| a.stmt_semi(lb, |a, bs| { a.node(k::E_BREAK, 0, 0, bs); }));
             }));
             a.stmt_expr(blk, |a, st| { a.local(st, ps); });
         }),
@@ -652,10 +674,7 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
                     a.prim_ty(ta, 6); // u8
                     a.wrap(k::ARRAY_LEN, 0, 0, ta, |a, al| { a.lit_val(al, lit::INT, 4); });
                 });
-                a.wrap(k::E_REPEAT, 0, 0, s, |a, rep| {
-                    a.lit(rep, lit::INT);
-                    a.lit_val(rep, lit::INT, 4);
-                });
+                a.wrap(k::E_REPEAT, 0, 0, s, |a, rep| { a.lit(rep, lit::INT); a.lit_val(rep, lit::INT, 4); });
                 pa
             });
             a.let_wild(blk, |a, s| a.wrap(k::E_ARRAY, 0, 0, s, |a, ea| {
@@ -675,10 +694,7 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
         }),
         // Pos 7 (def 24): let _ = Wrap(x); let y = id::<i32>(x); if y == 0 { None } else { Some(y) }
         Ast::fn_body(24, &[0], |a, blk, p| {
-            a.let_wild(blk, |a, s| a.wrap(k::E_CALL, 0, 0, s, |a, c| {
-                a.def_path_seg(c, 7);
-                a.local(c, p[0]);
-            }));
+            a.let_wild(blk, |a, s| a.call(s, 7, true, |a, c| { a.local(c, p[0]); }));
             let y = a.let_id(blk, 0, |a, s| a.wrap(k::E_CALL, 0, 0, s, |a, c| {
                 a.wrap(k::E_PATH, 0, 0, c, |a, pid| {
                     a.0.res[pid as usize] = res::def(13);
@@ -687,47 +703,36 @@ fn wave3_world() -> (Facts, World, Tcx, Vec<Body>, Vec<Body>) {
                 a.local(c, p[0]);
             }));
             a.stmt_expr(blk, |a, st| a.wrap(k::E_IF, k::F_HAS_ELSE, 0, st, |a, eif| {
-                a.wrap(k::E_BINARY, k::B_EQ, 0, eif, |a, eq| { a.local(eq, y); a.lit(eq, lit::INT); });
-                a.wrap(k::E_BLOCK, 0, 0, eif, |a, tb| a.stmt_expr(tb, |a, ts| a.def_path_seg(ts, 10)));
-                a.wrap(k::E_BLOCK, 0, 0, eif, |a, eb| a.stmt_expr(eb, |a, es| a.wrap(k::E_CALL, 0, 0, es, |a, c| {
-                    a.def_path_seg(c, 11);
-                    a.local(c, y);
-                })));
+                a.bin(eif, k::B_EQ, |a, e| { a.local(e, y); }, |a, e| { a.lit(e, lit::INT); });
+                a.blk(eif, |a, tb| a.stmt_expr(tb, |a, ts| a.def_path_seg(ts, 10)));
+                a.blk(eif, |a, eb| a.stmt_expr(eb, |a, es| a.call(es, 11, true, |a, c| { a.local(c, y); })));
             }));
         }),
         // Pos 8 (def 25): fn ret_only_diverging_root() -> i32 { return 7; }
         Ast::fn_body(25, &[], |a, blk, _| {
-            a.stmt_semi(blk, |a, s| a.wrap(k::E_RETURN, 0, 0, s, |a, er| { a.lit(er, lit::INT); }));
+            a.stmt_semi(blk, |a, s| a.ret(s, |a, er| { a.lit(er, lit::INT); }));
         }),
     ];
 
     let neg = vec![
         // Neg 0 (def 26): fn bad_binop(a: i32, b: bool) -> i32 { a + b }
         Ast::fn_body(26, &[0, 0], |a, blk, p| {
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add| {
-                a.local(add, p[0]);
-                a.local(add, p[1]);
-            }));
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD, |a, e| { a.local(e, p[0]); }, |a, e| { a.local(e, p[1]); }));
         }),
         // Neg 1 (def 27): fn bad_neg(a: u32) -> u32 { -a }
         Ast::fn_body(27, &[0], |a, blk, p| {
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_UNARY, k::U_NEG, 0, st, |a, neg| { a.local(neg, p[0]); }));
+            a.stmt_expr(blk, |a, st| a.un(st, k::U_NEG, |a, e| { a.local(e, p[0]); }));
         }),
         // Neg 2 (def 28): fn priv_field(s: Secret) -> i32 { s.priv_f }
         Ast::fn_body(28, &[0], |a, blk, p| a.stmt_expr(blk, |a, st| a.field_local(st, p[0], sym_priv))),
         // Neg 3 (def 29): fn bounded_call(x: i32) -> i32 { bounded(x) }
         Ast::fn_body(29, &[0], |a, blk, p| {
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_CALL, 0, 0, st, |a, c| {
-                a.def_path(c, 15);
-                a.local(c, p[0]);
-            }));
+            a.stmt_expr(blk, |a, st| a.call(st, 15, false, |a, c| { a.local(c, p[0]); }));
         }),
         // Neg 4 (def 30): fn val_break_loop() -> i32 { loop { break 1; } }
         Ast::fn_body(30, &[], |a, blk, _| {
             a.stmt_expr(blk, |a, st| a.wrap(k::E_LOOP, 0, 0, st, |a, lp| {
-                a.wrap(k::E_BLOCK, 0, 0, lp, |a, lb| {
-                    a.stmt_semi(lb, |a, bs| a.wrap(k::E_BREAK, 0, 0, bs, |a, eb| { a.lit(eb, lit::INT); }));
-                });
+                a.blk(lp, |a, lb| a.stmt_semi(lb, |a, bs| a.wrap(k::E_BREAK, 0, 0, bs, |a, eb| { a.lit(eb, lit::INT); })));
             }));
         }),
         // Neg 5 (def 31): fn mut_to_shared_ref(x: &mut i32) -> &i32 { x }
@@ -835,23 +840,14 @@ fn co_check_wave4_match_and_inherent_methods() {
         Ast::fn_body(14, &[0], |a, blk, p| {
             a.stmt_expr(blk, |a, st| a.wrap(k::E_MATCH, 0, 0, st, |a, m| {
                 a.local(m, p[0]);
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
-                    let pl = a.node(k::PAT_LIT, 0, 0, arm);
-                    a.0.lit[pl as usize] = lit::INT;
-                    a.wrap(k::E_BLOCK, 0, 0, arm, |a, db| a.stmt_semi(db, |a, rs| {
-                        a.wrap(k::E_RETURN, 0, 0, rs, |a, er| {
-                            a.wrap(k::E_UNARY, k::U_NEG, 0, er, |a, neg| { a.lit(neg, lit::INT); });
-                        });
-                    }));
+                a.arm(m, |a, arm| {
+                    a.pat_lit(arm, lit::INT);
+                    a.blk(arm, |a, db| a.stmt_semi(db, |a, rs| a.ret(rs, |a, er| a.un(er, k::U_NEG, |a, e| { a.lit(e, lit::INT); }))));
                 });
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
-                    let pl = a.node(k::PAT_LIT, 0, 0, arm);
-                    a.0.lit[pl as usize] = lit::INT;
-                    a.lit(arm, lit::INT);
-                });
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                a.arm(m, |a, arm| { a.pat_lit(arm, lit::INT); a.lit(arm, lit::INT); });
+                a.arm(m, |a, arm| {
                     let pn = a.node(k::PAT_IDENT, 0, 0, arm);
-                    a.wrap(k::E_BINARY, k::B_ADD, 0, arm, |a, add| { a.local(add, pn); a.lit(add, lit::INT); });
+                    a.bin(arm, k::B_ADD, |a, e| { a.local(e, pn); }, |a, e| { a.lit(e, lit::INT); });
                 });
             }));
         }),
@@ -859,53 +855,36 @@ fn co_check_wave4_match_and_inherent_methods() {
         Ast::fn_body(15, &[0, 0], |a, blk, p| {
             let pk = a.let_id(blk, 0, |a, s| a.wrap(k::E_MATCH, 0, 0, s, |a, m| {
                 a.local(m, p[0]);
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                a.arm(m, |a, arm| {
                     let pn = a.node(k::PAT_IDENT, 0, 0, arm);
                     a.0.res[pn as usize] = res::def(11);
                     a.lit(arm, lit::INT);
                 });
-                a.wrap(k::ARM, 0, 0, m, |a, arm| { a.node(k::PAT_WILD, 0, 0, arm); a.lit(arm, lit::INT); });
+                a.arm(m, |a, arm| { a.node(k::PAT_WILD, 0, 0, arm); a.lit(arm, lit::INT); });
             }));
             a.stmt_expr(blk, |a, st| a.wrap(k::E_MATCH, 0, 0, st, |a, m| {
                 a.local(m, p[1]);
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
-                    let pt = a.node(k::PAT_LIT, 0, 0, arm);
-                    a.0.lit[pt as usize] = lit::BOOL;
-                    a.local(arm, pk);
-                });
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
-                    let pf = a.node(k::PAT_LIT, 0, 0, arm);
-                    a.0.lit[pf as usize] = lit::BOOL;
-                    a.lit(arm, lit::INT);
-                });
+                a.arm(m, |a, arm| { a.pat_lit(arm, lit::BOOL); a.local(arm, pk); });
+                a.arm(m, |a, arm| { a.pat_lit(arm, lit::BOOL); a.lit(arm, lit::INT); });
             }));
         }),
         // Pos 2 (def 16): fn methods_by_val(mut p: Point) -> i32 { p.get_ref() + p.bump_mut(1) + p.get_val() }
         Ast::fn_body(16, &[k::F_PAT_MUT], |a, blk, p| {
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add2| {
-                a.wrap(k::E_BINARY, k::B_ADD, 0, add2, |a, add1| {
-                    a.method(add1, p[0], sym_get_ref, false);
-                    a.method(add1, p[0], sym_bump_mut, true);
-                });
-                a.method(add2, p[0], sym_get_val, false);
-            }));
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD,
+                |a, e| a.bin(e, k::B_ADD, |a, e| a.method(e, p[0], sym_get_ref, false), |a, e| a.method(e, p[0], sym_bump_mut, true)),
+                |a, e| a.method(e, p[0], sym_get_val, false),
+            ));
         }),
         // Pos 3 (def 17): fn methods_on_ref(r: &Point) -> i32 { r.get_ref() + r.get_val() }
         Ast::fn_body(17, &[0], |a, blk, p| {
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add| {
-                a.method(add, p[0], sym_get_ref, false);
-                a.method(add, p[0], sym_get_val, false);
-            }));
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD, |a, e| a.method(e, p[0], sym_get_ref, false), |a, e| a.method(e, p[0], sym_get_val, false)));
         }),
         // Pos 4 (def 18): fn methods_on_mut_ref(m: &mut Point) -> i32 { m.bump_mut(2) + m.get_ref() + m.get_val() }
         Ast::fn_body(18, &[0], |a, blk, p| {
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add2| {
-                a.wrap(k::E_BINARY, k::B_ADD, 0, add2, |a, add1| {
-                    a.method(add1, p[0], sym_bump_mut, true);
-                    a.method(add1, p[0], sym_get_ref, false);
-                });
-                a.method(add2, p[0], sym_get_val, false);
-            }));
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD,
+                |a, e| a.bin(e, k::B_ADD, |a, e| a.method(e, p[0], sym_bump_mut, true), |a, e| a.method(e, p[0], sym_get_ref, false)),
+                |a, e| a.method(e, p[0], sym_get_val, false),
+            ));
         }),
     ];
 
@@ -916,7 +895,7 @@ fn co_check_wave4_match_and_inherent_methods() {
             a.local(m, p[0]);
             a.wrap(k::ARM, k::F_HAS_GUARD, 0, m, |a, arm| {
                 let pn = a.node(k::PAT_IDENT, 0, 0, arm);
-                a.wrap(k::E_BINARY, k::B_GT, 0, arm, |a, gt| { a.local(gt, pn); a.lit(gt, lit::INT); });
+                a.bin(arm, k::B_GT, |a, e| { a.local(e, pn); }, |a, e| { a.lit(e, lit::INT); });
                 a.lit(arm, lit::INT);
             });
         }));
@@ -998,15 +977,8 @@ fn co_check_wave46_adt_patterns_if_let_and_inherent_calls() {
         Ast::fn_body(10, &[0], |a, blk, p| {
             a.stmt_expr(blk, |a, st| a.wrap(k::E_MATCH, 0, 0, st, |a, m| {
                 a.local(m, p[0]);
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
-                    let v = a.wrap(k::PAT_TUPLE_STRUCT, 0, 0, arm, |a, pts| {
-                        let pn = a.node(k::PAT_PATH, 0, 0, pts);
-                        a.0.res[pn as usize] = res::make(res::DEF, 6);
-                        a.node(k::PAT_IDENT, 0, 0, pts)
-                    });
-                    a.local(arm, v);
-                });
-                a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                a.arm(m, |a, arm| { let v = a.pat_some(arm, 6); a.local(arm, v); });
+                a.arm(m, |a, arm| {
                     let pn = a.node(k::PAT_PATH, 0, 0, arm);
                     a.0.res[pn as usize] = res::make(res::DEF, 5);
                     a.lit(arm, lit::INT);
@@ -1026,25 +998,14 @@ fn co_check_wave46_adt_patterns_if_let_and_inherent_calls() {
                 a.local(st, p[0]);
                 (x_n, b_n)
             });
-            a.stmt_expr(blk, |a, st| a.wrap(k::E_BINARY, k::B_ADD, 0, st, |a, add| {
-                a.local(add, x_n);
-                a.local(add, b_n);
-            }));
+            a.stmt_expr(blk, |a, st| a.bin(st, k::B_ADD, |a, e| { a.local(e, x_n); }, |a, e| { a.local(e, b_n); }));
         }),
         // 2 (def 12): fn if_let_some(o: Opt<i32>) -> i32 { if let Some(v) = o { v } else { 0 } }
         Ast::fn_body(12, &[0], |a, blk, p| {
             a.stmt_expr(blk, |a, st| a.wrap(k::E_IF, k::F_HAS_ELSE, 0, st, |a, ef| {
-                let v = a.wrap(k::E_LET, 0, 0, ef, |a, el| {
-                    let v = a.wrap(k::PAT_TUPLE_STRUCT, 0, 0, el, |a, pts| {
-                        let pn = a.node(k::PAT_PATH, 0, 0, pts);
-                        a.0.res[pn as usize] = res::make(res::DEF, 6);
-                        a.node(k::PAT_IDENT, 0, 0, pts)
-                    });
-                    a.local(el, p[0]);
-                    v
-                });
-                a.wrap(k::E_BLOCK, 0, 0, ef, |a, b| a.stmt_expr(b, |a, s| { a.local(s, v); }));
-                a.wrap(k::E_BLOCK, 0, 0, ef, |a, b| a.stmt_expr(b, |a, s| { a.lit(s, lit::INT); }));
+                let v = a.wrap(k::E_LET, 0, 0, ef, |a, el| { let v = a.pat_some(el, 6); a.local(el, p[0]); v });
+                a.blk(ef, |a, b| a.stmt_expr(b, |a, s| { a.local(s, v); }));
+                a.blk(ef, |a, b| a.stmt_expr(b, |a, s| { a.lit(s, lit::INT); }));
             }));
         }),
         // 3 (def 13): fn call_inherent() -> i32 { Point::origin().x }

@@ -1,7 +1,7 @@
 //! Twin of the path helpers (`shaders/paths.metal`: `first_named`, `resolve_tail`, `resolve_segs`, `resolve_qself`)
 //! and of the arena helpers they use (`find_child`, `def_of_node0`, `seg_word` in `tables.metal`).
 
-use super::look::{BIN_STEPS, LK_FOUND, Tab};
+use super::look::{LK_FOUND, Tab, bin_search};
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, dk, fuel, ovf, pf, res, seg, wk};
 use concorde_lex::sym;
@@ -85,47 +85,29 @@ pub fn find_child(a: &Arena<'_>, i: u32, kk: u32, o: &mut u32, m: &mut Meter) ->
 /// `def_of_node0`: the DefId whose node is `node`, by binary search over the def table.
 pub fn def_of_node0(d0: &[[u32; 4]], node: u32, m: &mut Meter) -> u32 {
     let n_defs = d0.len() as u32;
-    let (mut lo, mut hi) = (0u32, n_defs);
-    let mut f = 0;
-    while f < BIN_STEPS && lo < hi {
-        f += 1;
-        let mid = (lo + hi) >> 1;
-        if d0[mid as usize][0] < node {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    m.note(class::BIN, f);
+    let lo = bin_search(0, n_defs, m, |mid| d0[mid as usize][0] < node);
     if lo < n_defs && d0[lo as usize][0] == node { lo } else { NONE }
 }
 
 /// `seg_word`: a path segment node as a segment word (codes for `crate`, `self`, `super`, `Self`, `$crate`).
 pub fn seg_word(a: &Arena<'_>, wkt: &[u32], own_crate: u32, seg_node: u32) -> u32 {
-    let s = a.payload[seg_node as usize];
-    if s == sym::KW_CRATE {
-        return seg::CRATE;
-    }
-    if s == sym::KW_SELF_LOWER {
-        return seg::SELF_MOD;
-    }
-    if s == sym::KW_SUPER {
-        return seg::SUPER;
-    }
-    if s == sym::KW_SELF_UPPER {
-        return seg::SELF_TY;
-    }
-    if s == wkt[wk::DOLLAR_CRATE] {
-        let mut kc = own_crate;
-        if !a.tok_ctx.is_empty() {
-            let cc = a.ctx_crate[a.tok_ctx[a.tok_lo[seg_node as usize] as usize] as usize];
-            if cc != NONE {
-                kc = cc;
+    match a.payload[seg_node as usize] {
+        sym::KW_CRATE => seg::CRATE,
+        sym::KW_SELF_LOWER => seg::SELF_MOD,
+        sym::KW_SUPER => seg::SUPER,
+        sym::KW_SELF_UPPER => seg::SELF_TY,
+        s if s == wkt[wk::DOLLAR_CRATE] => {
+            let mut kc = own_crate;
+            if !a.tok_ctx.is_empty() {
+                let cc = a.ctx_crate[a.tok_ctx[a.tok_lo[seg_node as usize] as usize] as usize];
+                if cc != NONE {
+                    kc = cc;
+                }
             }
+            seg::DOLLAR | kc
         }
-        return seg::DOLLAR | kc;
+        s => s,
     }
-    s
 }
 
 /// `generics_lookup`: generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
@@ -160,7 +142,7 @@ fn generics_lookup(a: &Arena<'_>, d0: &[[u32; 4]], def: u32, ns: u32, name: u32,
     r
 }
 
-fn has_generics(kd: u32) -> bool {
+pub(crate) fn has_generics(kd: u32) -> bool {
     matches!(
         kd,
         dk::FN

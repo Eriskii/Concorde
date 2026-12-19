@@ -295,6 +295,40 @@ impl Interner {
         })
     }
 
+    fn encode_flag_scan(
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        launch: &Launch<'_, '_>,
+        vals: &GpuBuffer<u32>,
+        offs: &GpuBuffer<u32>,
+        total: &GpuBuffer<u32>,
+        fast_kernel: &str,
+        fast_n_slot: usize,
+        slow_kernel: &str,
+        slow_n_slot: usize,
+        bind_prefix: impl Fn(&CommandBatch) -> usize,
+    ) -> Result<(), String> {
+        if launch.can_fast_scan() {
+            let nb = launch.n.capacity().div_ceil(crate::gpu::BLOCK_ITEMS).max(1);
+            let block_sums = ctx.scratch::<u32>(batch, nb)?;
+            launch.run_blocks(ctx, batch, fast_kernel, fast_n_slot, |b| {
+                let k = bind_prefix(b);
+                b.set_buffer(k, vals);
+                b.set_buffer(k + 1, offs);
+                b.set_buffer(k + 2, &block_sums);
+                b.set_buffer(k + 3, total);
+            });
+            launch.finish_fused_scan(ctx, batch, offs, &block_sums, total);
+        } else {
+            launch.run(ctx, batch, slow_kernel, slow_n_slot, |b| {
+                let k = bind_prefix(b);
+                b.set_buffer(k, vals);
+            });
+            scan::encode_scan_u32_total(ctx, batch, vals, offs, total, launch.n)?;
+        }
+        Ok(())
+    }
+
     fn encode_types_core(
         &self,
         ctx: &MetalContext,
@@ -303,15 +337,16 @@ impl Interner {
         launch: &Launch<'_, '_>,
         resolve: impl FnOnce(&GpuBuffer<u32>, &GpuBuffer<u32>),
     ) -> Result<(), String> {
-        let n = launch.n;
-        let cap = n.capacity();
+        let cap = launch.n.capacity();
         if cap == 0 {
             return Ok(());
         }
-        let rslot = ctx.scratch::<u32>(batch, cap)?;
-        let flags = ctx.scratch::<u32>(batch, cap)?;
-        let offs = ctx.scratch::<u32>(batch, cap)?;
-        let total = ctx.scratch::<u32>(batch, 1)?;
+        let (rslot, flags, offs, total) = (
+            ctx.scratch::<u32>(batch, cap)?,
+            ctx.scratch::<u32>(batch, cap)?,
+            ctx.scratch::<u32>(batch, cap)?,
+            ctx.scratch::<u32>(batch, 1)?,
+        );
         launch.run(ctx, batch, "ty_insert", 7, |b| {
             b.set_buffer(0, req);
             b.set_buffer(1, &rslot);
@@ -322,28 +357,12 @@ impl Interner {
             b.set_buffer(6, &self.ctl);
             self.bind_fuel(b, "ty_insert");
         });
-        if launch.can_fast_scan() {
-            let nb = cap.div_ceil(crate::gpu::BLOCK_ITEMS).max(1);
-            let block_sums = ctx.scratch::<u32>(batch, nb)?;
-            launch.run_blocks(ctx, batch, "ty_flag_scan", 7, |b| {
-                b.set_buffer(0, &rslot);
-                b.set_buffer(1, &self.ty_tab);
-                b.set_buffer(2, &self.ty_min);
-                b.set_buffer(3, &flags);
-                b.set_buffer(4, &offs);
-                b.set_buffer(5, &block_sums);
-                b.set_buffer(6, &total);
-            });
-            launch.finish_fused_scan(ctx, batch, &offs, &block_sums, &total);
-        } else {
-            launch.run(ctx, batch, "ty_flag", 4, |b| {
-                b.set_buffer(0, &rslot);
-                b.set_buffer(1, &self.ty_tab);
-                b.set_buffer(2, &self.ty_min);
-                b.set_buffer(3, &flags);
-            });
-            scan::encode_scan_u32_total(ctx, batch, &flags, &offs, &total, n)?;
-        }
+        Self::encode_flag_scan(ctx, batch, launch, &flags, &offs, &total, "ty_flag_scan", 7, "ty_flag", 4, |b| {
+            b.set_buffer(0, &rslot);
+            b.set_buffer(1, &self.ty_tab);
+            b.set_buffer(2, &self.ty_min);
+            3
+        })?;
         launch.run(ctx, batch, "ty_assign", 8, |b| {
             b.set_buffer(0, req);
             b.set_buffer(1, &rslot);
@@ -438,15 +457,16 @@ impl Interner {
         launch: &Launch<'_, '_>,
         resolve: impl FnOnce(&GpuBuffer<u32>, &GpuBuffer<u32>),
     ) -> Result<(), String> {
-        let n = launch.n;
-        let cap = n.capacity();
+        let cap = launch.n.capacity();
         if cap == 0 {
             return Ok(());
         }
-        let rslot = ctx.scratch::<u32>(batch, cap)?;
-        let size = ctx.scratch::<u32>(batch, cap)?;
-        let offs = ctx.scratch::<u32>(batch, cap)?;
-        let total = ctx.scratch::<u32>(batch, 1)?;
+        let (rslot, size, offs, total) = (
+            ctx.scratch::<u32>(batch, cap)?,
+            ctx.scratch::<u32>(batch, cap)?,
+            ctx.scratch::<u32>(batch, cap)?,
+            ctx.scratch::<u32>(batch, 1)?,
+        );
         launch.run(ctx, batch, "ls_insert", 8, |b| {
             b.set_buffer(0, lsc);
             b.set_buffer(1, lreq);
@@ -458,30 +478,13 @@ impl Interner {
             b.set_buffer(7, &self.ctl);
             self.bind_fuel(b, "ls_insert");
         });
-        if launch.can_fast_scan() {
-            let nb = cap.div_ceil(crate::gpu::BLOCK_ITEMS).max(1);
-            let block_sums = ctx.scratch::<u32>(batch, nb)?;
-            launch.run_blocks(ctx, batch, "ls_flag_scan", 8, |b| {
-                b.set_buffer(0, lreq);
-                b.set_buffer(1, &rslot);
-                b.set_buffer(2, &self.l_tab);
-                b.set_buffer(3, &self.l_min);
-                b.set_buffer(4, &size);
-                b.set_buffer(5, &offs);
-                b.set_buffer(6, &block_sums);
-                b.set_buffer(7, &total);
-            });
-            launch.finish_fused_scan(ctx, batch, &offs, &block_sums, &total);
-        } else {
-            launch.run(ctx, batch, "ls_flag", 5, |b| {
-                b.set_buffer(0, lreq);
-                b.set_buffer(1, &rslot);
-                b.set_buffer(2, &self.l_tab);
-                b.set_buffer(3, &self.l_min);
-                b.set_buffer(4, &size);
-            });
-            scan::encode_scan_u32_total(ctx, batch, &size, &offs, &total, n)?;
-        }
+        Self::encode_flag_scan(ctx, batch, launch, &size, &offs, &total, "ls_flag_scan", 8, "ls_flag", 5, |b| {
+            b.set_buffer(0, lreq);
+            b.set_buffer(1, &rslot);
+            b.set_buffer(2, &self.l_tab);
+            b.set_buffer(3, &self.l_min);
+            4
+        })?;
         launch.run(ctx, batch, "ls_assign", 9, |b| {
             b.set_buffer(0, lsc);
             b.set_buffer(1, lreq);

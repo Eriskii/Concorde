@@ -7,7 +7,7 @@
 use super::*;
 use crate::arena::{NONE as NO_NODE, k};
 use crate::builtins::split_commas;
-use crate::driver::{Exp, Expander, SyntaxError};
+use crate::driver::Expander;
 use crate::parse::FragParser;
 use crate::tok::*;
 
@@ -16,15 +16,6 @@ const PM_CRATE: &str = "__concorde_proc_macro_crate";
 
 /// Nodes per chunk for the parallel proc-macro declaration scan.
 const DECL_SCAN_CHUNK: usize = 8192;
-
-/// Raw `SlotPtr` helper for disjoint parallel chunk writes.
-struct SlotPtr<T>(*mut T);
-unsafe impl<T: Send> Sync for SlotPtr<T> {}
-impl<T> SlotPtr<T> {
-    unsafe fn write(&self, i: usize, val: T) {
-        unsafe { self.0.add(i).write(val) };
-    }
-}
 
 type PmFnRec = (u8, String, Vec<String>, String);
 
@@ -107,20 +98,10 @@ impl Expander {
             found
         };
         let n_chunks = n.div_ceil(DECL_SCAN_CHUNK);
-        let chunks: Vec<Vec<(u32, PmFnRec)>> = if n_chunks < 4 {
-            vec![scan_range(0, n)]
-        } else {
-            let mut out: Vec<Vec<(u32, PmFnRec)>> = (0..n_chunks).map(|_| vec![]).collect();
-            let slot_ptr = SlotPtr(out.as_mut_ptr());
-            self.pool.for_each_claimed(n_chunks, 4, |c| {
-                let lo = c * DECL_SCAN_CHUNK;
-                let hi = (lo + DECL_SCAN_CHUNK).min(n);
-                let found = scan_range(lo, hi);
-                // SAFETY: chunk `c` is claimed once and exclusively owns `out[c]`.
-                unsafe { slot_ptr.write(c, found) };
-            });
-            out
-        };
+        let chunks = self.par_map_blocks(n_chunks, 1, if n_chunks >= 4 { 256 } else { 0 }, |c| {
+            let lo = c * DECL_SCAN_CHUNK;
+            scan_range(lo, (lo + DECL_SCAN_CHUNK).min(n))
+        });
         let mut per_crate: Vec<Vec<PmFnRec>> = vec![vec![]; krates.len()];
         for chunk in chunks {
             for (slot, rec) in chunk {
@@ -196,48 +177,8 @@ impl Expander {
                 self.toks.aux[i] = DOLLAR_CRATE;
             }
         }
-        let starts: Vec<u32> = ranges.iter().map(|&(lo, _)| lo as u32).collect();
-        let parsed = syn.parse_items(&self.toks, batch_lo, batch_hi, &starts)?;
-        for e in &parsed.errors {
-            let token = e.token + batch_lo as u32;
-            let message = format!("proc-macro declarations: {}", e.message);
-            self.syntax_errors.push(SyntaxError { token, call: NO_NODE, message });
-        }
-        let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), batch_lo as u32, NO_NODE);
-        let first_exp = self.expansions.len();
-        self.expansions.reserve(krates.len());
-        self.exp_of.reserve(krates.len());
-        for (j, &(lo, hi)) in ranges.iter().enumerate() {
-            let root = crate_meta[j].0;
-            let idx = self.expansions.len() as u32;
-            self.expansions.push(Exp {
-                node: root,
-                macro_id: NO_NODE,
-                lo: lo as u32,
-                hi: hi as u32,
-                root: NO_NODE,
-                arm: 0,
-                ctx_base: ctxs[j],
-                args: (0, 0),
-            });
-            self.exp_of.insert(root, idx);
-        }
-        let mut cur = 0usize;
-        for r in roots {
-            let tok = self.arena.tok_lo[r as usize];
-            if starts[cur] <= tok {
-                while cur + 1 < starts.len() && starts[cur + 1] <= tok {
-                    cur += 1;
-                }
-            } else {
-                cur = starts.partition_point(|&s| s <= tok).saturating_sub(1);
-            }
-            self.arena.parent[r as usize] = crate_meta[cur].0;
-            if self.expansions[first_exp + cur].root == NO_NODE {
-                self.expansions[first_exp + cur].root = r;
-            }
-        }
-        self.kill_scan(vec![(base, self.arena.len())]);
+        let roots: Vec<u32> = crate_meta.iter().map(|&(r, _)| r).collect();
+        self.pm_link_synth_roots(syn, "proc-macro declarations", &roots, &ranges, &ctxs)?;
         Ok(decls)
     }
 }

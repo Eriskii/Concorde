@@ -175,31 +175,23 @@ impl<'a> Work<'a> {
             let slots: Vec<concorde_lex::cpu::stream::Owned<Option<Child>>> =
                 (0..load_indices.len()).map(|_| concorde_lex::cpu::stream::Owned::new(None)).collect();
             let crate_id = job.crate_id;
+            let stat_range = |indices: &[usize], slots_slice: &[concorde_lex::cpu::stream::Owned<Option<Child>>]| {
+                for (&mi, slot) in indices.iter().zip(slots_slice) {
+                    let m = &mods[mi];
+                    let c = stat_child(&m.cands, crate_id, PendKind::Module, NONE, NONE, &m.path);
+                    // SAFETY: each helper / owner writes strictly disjoint slot ranges.
+                    unsafe { *slot.get() = Some(c) };
+                }
+            };
             let tasks = (1..parts)
                 .map(|p| {
-                    let lo = load_indices.len() * p / parts;
-                    let hi = load_indices.len() * (p + 1) / parts;
-                    let indices = &load_indices[lo..hi];
-                    let slots_slice = &slots[lo..hi];
-                    Box::new(move |_: &mut LoadWorker| {
-                        for (&mi, slot) in indices.iter().zip(slots_slice) {
-                            let m = &mods[mi];
-                            let c = stat_child(&m.cands, crate_id, PendKind::Module, NONE, NONE, &m.path);
-                            // SAFETY: each helper writes strictly disjoint `lo..hi` slots.
-                            unsafe { *slot.get() = Some(c) };
-                        }
-                    }) as super::split::Help<'_>
+                    let (lo, hi) = (load_indices.len() * p / parts, load_indices.len() * (p + 1) / parts);
+                    let (indices, slots_slice) = (&load_indices[lo..hi], &slots[lo..hi]);
+                    Box::new(move |_: &mut LoadWorker| stat_range(indices, slots_slice)) as super::split::Help<'_>
                 })
                 .collect();
             let hi0 = load_indices.len() / parts;
-            super::split::fork_join(self.sh, lw, tasks, |_| {
-                for (&mi, slot) in load_indices[..hi0].iter().zip(&slots[..hi0]) {
-                    let m = &mods[mi];
-                    let c = stat_child(&m.cands, crate_id, PendKind::Module, NONE, NONE, &m.path);
-                    // SAFETY: owner writes strictly disjoint `0..hi0` slots.
-                    unsafe { *slot.get() = Some(c) };
-                }
-            });
+            super::split::fork_join(self.sh, lw, tasks, |_| stat_range(&load_indices[..hi0], &slots[..hi0]));
             for (&mi, slot) in load_indices.iter().zip(slots) {
                 // SAFETY: `fork_join` completed; `slot` is owned here.
                 kids[mi] = unsafe { slot.get().take() };

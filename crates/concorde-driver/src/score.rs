@@ -309,18 +309,13 @@ impl Score {
     }
 
     pub fn print(&self, file: &str, err: Option<&String>) {
-        let e = |s: String| eprintln!("{s}");
-        e(format!("concorde build {file}: total {:.1} ms", self.total_ms));
-        e(format!("  crates: {} ({} threads)", self.crates.join(", "), self.threads));
+        eprintln!("concorde build {file}: total {:.1} ms", self.total_ms);
+        eprintln!("  crates: {} ({} threads)", self.crates.join(", "), self.threads);
         for (name, v, sub) in &self.stages {
-            if *sub {
-                e(format!("    {name:<36} {v:8.2} ms"));
-            } else {
-                e(format!("  {name:<38} {v:8.2} ms"));
-            }
+            if *sub { eprintln!("    {name:<36} {v:8.2} ms"); } else { eprintln!("  {name:<38} {v:8.2} ms"); }
         }
         for n in &self.notes {
-            e(format!("  {n}"));
+            eprintln!("  {n}");
         }
         let (fns, roots_fns) =
             (self.with_body.saturating_sub(self.with_body_consts), self.roots.saturating_sub(self.roots_consts));
@@ -329,23 +324,23 @@ impl Score {
             self.roots_consts.saturating_sub(self.roots_stubbed[1]),
         );
         let stubbed: usize = self.stubbed.iter().sum::<usize>() + self.codegen_stubs;
-        e("  bodies (every def with a body in the linked crates)".into());
-        e(format!("    total          {:>7}   (fns {fns}, const/static initializers {}; {} more declared without a body)", self.with_body, self.with_body_consts, self.no_body));
-        e(format!("    parsed         {:>7}   {}", self.parsed, pct(self.parsed, self.with_body)));
-        e(format!("    prepared       {:>7}   {}   ({} macro calls expanded, {} bodies with a failed expansion; {} path queries, {} unresolved)", self.prepared, pct(self.prepared, self.with_body), self.invocations, self.expand_failed, self.queries, self.unresolved));
-        e(format!("    inner items    {:>7}   items declared inside {} bodies (defs of their own: their bodies are counted above); {} macro calls left unexpanded", self.inner_items, self.bodies_with_items, self.unexpanded));
-        e(format!("    type-checked   {:>7}   clean {} = {} of all bodies ({} of checked)", self.checked, self.clean, pct(self.clean, self.with_body), pct(self.clean, self.checked)));
-        e(format!("    lowered        {:>7}   of {} non-generic ({}): fns {ok_fns}/{roots_fns}, const/static initializers {ok_consts}/{}", ok_fns + ok_consts, self.roots, pct(ok_fns + ok_consts, self.roots), self.roots_consts));
-        e(format!("    stubbed        {:>7}   functions (all kinds) that trap if called; reachable from main {}, in the user crate {}", stubbed, self.reach_stubs, self.user_stubs));
-        e("  instances (lowered ok / stubbed)".into());
+        eprintln!("  bodies (every def with a body in the linked crates)");
+        eprintln!("    total          {:>7}   (fns {fns}, const/static initializers {}; {} more declared without a body)", self.with_body, self.with_body_consts, self.no_body);
+        eprintln!("    parsed         {:>7}   {}", self.parsed, pct(self.parsed, self.with_body));
+        eprintln!("    prepared       {:>7}   {}   ({} macro calls expanded, {} bodies with a failed expansion; {} path queries, {} unresolved)", self.prepared, pct(self.prepared, self.with_body), self.invocations, self.expand_failed, self.queries, self.unresolved);
+        eprintln!("    inner items    {:>7}   items declared inside {} bodies (defs of their own: their bodies are counted above); {} macro calls left unexpanded", self.inner_items, self.bodies_with_items, self.unexpanded);
+        eprintln!("    type-checked   {:>7}   clean {} = {} of all bodies ({} of checked)", self.checked, self.clean, pct(self.clean, self.with_body), pct(self.clean, self.checked));
+        eprintln!("    lowered        {:>7}   of {} non-generic ({}): fns {ok_fns}/{roots_fns}, const/static initializers {ok_consts}/{}", ok_fns + ok_consts, self.roots, pct(ok_fns + ok_consts, self.roots), self.roots_consts);
+        eprintln!("    stubbed        {:>7}   functions (all kinds) that trap if called; reachable from main {}, in the user crate {}", stubbed, self.reach_stubs, self.user_stubs);
+        eprintln!("  instances (lowered ok / stubbed)");
         for c in 0..class::N {
-            e(format!("    {:<28} {:>7} / {}", class::NAMES[c], self.ok[c], self.stubbed[c]));
+            eprintln!("    {:<28} {:>7} / {}", class::NAMES[c], self.ok[c], self.stubbed[c]);
         }
-        e(format!("    rejected by the back end     {:>7}   (lowered, then stubbed in place)", self.codegen_stubs));
-        e(format!("    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main", self.reach_funcs, self.reach_statics, self.all_statics, self.data_statics, self.reach_statics - self.data_statics));
+        eprintln!("    rejected by the back end     {:>7}   (lowered, then stubbed in place)", self.codegen_stubs);
+        eprintln!("    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main", self.reach_funcs, self.reach_statics, self.all_statics, self.data_statics, self.reach_statics - self.data_statics);
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();
-            e(format!("  failures: {st} ({n})"));
+            eprintln!("  failures: {st} ({n})");
             let mut by: HashMap<String, usize> = HashMap::new();
             for (r, c) in &self.fails[i] {
                 *by.entry(cause_key(r)).or_insert(0) += c;
@@ -353,36 +348,27 @@ impl Score {
             let mut v: Vec<(String, usize)> = by.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             for (r, c) in v.iter().take(TOP) {
-                e(format!("    {c:>7}  {r}"));
+                eprintln!("    {c:>7}  {r}");
             }
             if v.len() > TOP {
                 let rest: usize = v[TOP..].iter().map(|x| x.1).sum();
-                e(format!(
-                    "    {rest:>7}  ({} other causes; CONCORDE_FAIL_LIST=<file> lists every failure)",
-                    v.len() - TOP
-                ));
+                eprintln!("    {rest:>7}  ({} other causes; CONCORDE_FAIL_LIST=<file> lists every failure)", v.len() - TOP);
             }
         }
         for x in &self.reach_examples {
-            e(format!("  reachable stub: {x}"));
+            eprintln!("  reachable stub: {x}");
         }
-        e(format!(
+        eprintln!(
             "  output: {} functions, {} ops, {} blocks, code bound {} KiB, executable {} bytes",
-            self.funcs,
-            self.ops,
-            self.blocks,
-            self.code_bound_words * 4 / 1024,
-            self.out_bytes
-        ));
+            self.funcs, self.ops, self.blocks, self.code_bound_words * 4 / 1024, self.out_bytes
+        );
         let runnable = match err {
             Some(e) => format!("no (build failed: {e})"),
             None if self.user_stubs > 0 => format!("no ({} user functions are stubs)", self.user_stubs),
-            None if self.reach_stubs > 0 => {
-                format!("not reliably ({} reachable functions are stubs)", self.reach_stubs)
-            }
+            None if self.reach_stubs > 0 => format!("not reliably ({} reachable functions are stubs)", self.reach_stubs),
             None => "yes".into(),
         };
-        e(format!("  runnable: {runnable}"));
+        eprintln!("  runnable: {runnable}");
     }
 }
 

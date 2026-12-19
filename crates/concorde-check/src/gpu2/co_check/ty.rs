@@ -6,26 +6,25 @@ use concorde_resolve::consts::{PRIM_NAMES, dk, res};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, fnh, pk as ppk, tf, tk, ty};
 use concorde_ty::solve_cpu::{Tcx, World};
 
+const BAD_SIG: u32 = tf::HAS_ERROR | tf::HAS_PROJ | tf::HAS_OPAQUE | tf::HAS_UNSUPPORTED;
+
+#[inline]
+fn has_no_flags(tcx: &Tcx, t: u32, mask: u32) -> bool {
+    t != 0 && t != UNSET && t & CONST_TAG == 0 && (t as usize) < tcx.n_ents() && tcx.flags(t) & mask == 0
+}
+
 /// True if `t` is a valid interned type containing no inference vars, errors, projections, opaques, or unsupported
 /// leaves. Type parameters (`tk::PARAM`) are permitted because they are rigid inside a generic body.
 #[inline]
 pub(super) fn is_closed(tcx: &Tcx, t: u32) -> bool {
-    t != 0
-        && t != UNSET
-        && t & CONST_TAG == 0
-        && (t as usize) < tcx.n_ents()
-        && tcx.flags(t) & (tf::HAS_INFER | tf::HAS_ERROR | tf::HAS_PROJ | tf::HAS_OPAQUE | tf::HAS_UNSUPPORTED) == 0
+    has_no_flags(tcx, t, BAD_SIG | tf::HAS_INFER)
 }
 
 /// True if `t` (possibly containing `HAS_PARAM` or `HAS_INFER` after substitution) has no errors, projections,
 /// opaques, or unsupported leaves.
 #[inline]
 pub(super) fn is_sig_clean(tcx: &Tcx, t: u32) -> bool {
-    t != 0
-        && t != UNSET
-        && t & CONST_TAG == 0
-        && (t as usize) < tcx.n_ents()
-        && tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_PROJ | tf::HAS_OPAQUE | tf::HAS_UNSUPPORTED) == 0
+    has_no_flags(tcx, t, BAD_SIG)
 }
 
 /// True if coercing `t` to `t` (`from == to`) produces zero `Adj` entries and zero `coerce_to` entries in `Chk`.

@@ -46,10 +46,6 @@ impl Drop for W {
 }
 
 impl W {
-    pub fn new() -> W {
-        W::with_capacity(64)
-    }
-
     pub fn with_capacity(n: usize) -> W {
         let mut v = ManuallyDrop::new(Vec::<u8>::with_capacity(n.max(64)));
         W { p: v.as_mut_ptr(), len: 0, cap: v.capacity() }

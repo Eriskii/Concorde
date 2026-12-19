@@ -87,7 +87,6 @@ impl<'tcx> Cx<'tcx> {
     /// RPITIT types (`fn f() -> impl Trait` in a trait) are not nameable and are left out.
     pub fn projections(&self, tr: TraitRef<'tcx>, panics: &Cell<usize>) -> Vec<(String, String, Option<Ty<'tcx>>)> {
         let tcx = self.tcx;
-        let env = ty::TypingEnv::fully_monomorphized();
         let mut out = Vec::new();
         for item in tcx.associated_items(tr.def_id).in_definition_order() {
             if !item.is_type() || item.is_impl_trait_in_trait() || !tcx.generics_of(item.def_id).own_params.is_empty() {
@@ -96,8 +95,7 @@ impl<'tcx> Cx<'tcx> {
             let mut p = self.printer(false);
             p.projection(item.def_id, tr.args);
             let alias = Ty::new_projection(tcx, ty::IsRigid::No, item.def_id, tr.args);
-            let norm = guarded(panics, || tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(alias)))
-                .and_then(Result::ok);
+            let norm = guarded(panics, || super::ty::norm_mono(tcx, alias)).flatten();
             out.push((p.out, norm.map_or_else(|| "{error}".to_string(), |t| self.ty(t)), norm));
         }
         out

@@ -82,15 +82,11 @@ impl EnvTable {
     }
 }
 
-/// Builds the envs of `defs` on `threads` scoped threads (each interns into its own clone of `tcx`), then imports the
-/// new types into `tcx` (the base interner every solver starts from) in env order. The import is the same sequence of
-/// interner calls as importing every clause in env order (so the ids do not depend on the thread count), split in
-/// three: each worker marks the clauses with a top-level type or list it had not met in an earlier clause of its own
-/// envs; this thread imports only those, in env order (every other clause would be memo hits only); then every worker
-/// rewrites all of its clauses by memo lookups alone, in parallel.
+/// Builds the envs of `defs` on `threads` scoped threads and moves the resulting interner into `tcx`.
 pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable {
-    let sv = solve(w, tcx, defs, threads);
-    finish(sv, tcx, defs.len())
+    let (new_tcx, tab) = build_beside(w, tcx, defs, threads);
+    *tcx = new_tcx;
+    tab
 }
 
 /// `build` without changing `base`: the types go into a copy of it (made beside the workers), which is returned. Every
@@ -351,106 +347,12 @@ struct Imported {
     dst: Mutex<Option<Tcx>>,
 }
 
-/// The envs to build and the workers' results (`build` step 1).
-struct Solved {
-    env_of: FxMap<u32, u32>,
-    reps: usize,
-    contributors: usize,
-    parts: Vec<Part>,
-    threads: usize,
-    n0: usize,
-    p0: usize,
-    keys_ms: f64,
-    t1: Instant,
-}
-
-/// The distinct envs of `defs`, each built by one of `threads` workers on its own copy of `base`.
-fn solve(w: &World, base: &Tcx, defs: &[u32], threads: usize) -> Solved {
-    let t0 = Instant::now();
-    let Keys { env_of, reps, contributors } = keys_of(w, base, defs);
-    let keys_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let t1 = Instant::now();
-    let (n0, p0) = (base.n_ents(), base.pool_len());
-    // One worker too goes through the import, so the interner is the same for every thread count.
-    let threads = threads.max(1);
-    // Env `i` is built by thread `i % threads` (sizes vary from 1 to ~650 clauses, so interleave).
-    let reps_r = &reps;
-    let parts: Vec<Part> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..threads)
-            .map(|t| {
-                sc.spawn(move || {
-                    let _s = concorde_cpu::trace::span("param envs: worker");
-                    let mut s = Solver::new(w, base.clone());
-                    let envs: Vec<Vec<Clause>> =
-                        reps_r.iter().skip(t).step_by(threads).map(|&d| s.env_clauses(d)).collect();
-                    let fresh = fresh_clauses(&envs, n0 as u32, p0 as u32);
-                    Part { tcx: s.tcx, envs, fresh, idx: vec![] }
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().expect("env worker")).collect()
-    });
-    Solved { env_of, reps: reps.len(), contributors, parts, threads, n0, p0, keys_ms, t1 }
-}
-
-/// Imports the workers' new types into `dst` (whose first entries are the workers' base) and rewrites their clauses
-/// (`build` steps 2 and 3).
-fn finish(sv: Solved, dst: &mut Tcx, defs: usize) -> EnvTable {
-    let Solved { env_of, reps, contributors, parts, threads, n0, p0, keys_ms, t1 } = sv;
-    let span = concorde_cpu::trace::span("param envs: import (serial)");
-    let mut ims: Vec<Import> = parts.iter().map(|p| Import::new(&p.tcx, n0, p0)).collect();
-    for i in 0..reps {
-        let (t, j) = (i % threads, i / threads);
-        let env = &parts[t].envs[j];
-        for &c in &parts[t].fresh[j] {
-            import_clause(&mut ims[t], dst, env[c as usize]);
-        }
-    }
-    if dst.n_ents() > n0 || dst.pool_len() > p0 {
-        // Freeze into an immutable snapshot with a fresh `SharedGoalCache` so worker clones are lock-free and share
-        // cached base+env goals.
-        *dst = dst.clone();
-    }
-    drop(span);
-    let ims: Vec<Memo> = ims.into_iter().map(Import::into_memo).collect();
-    let (parts, ims) = (&parts, &ims);
-    let mut mine: Vec<Vec<Vec<Clause>>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..threads)
-            .map(|t| {
-                sc.spawn(move || {
-                    let _s = concorde_cpu::trace::span("param envs: rewrite");
-                    let im = &ims[t];
-                    parts[t]
-                        .envs
-                        .iter()
-                        .map(|e| e.iter().map(|&c| imported_clause(im, c)).collect::<Vec<Clause>>())
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().expect("env rewrite")).collect()
-    });
-    let mut its: Vec<_> = mine.iter_mut().map(|v| v.drain(..)).collect();
-    let envs: Vec<Vec<Clause>> = (0..reps).map(|i| its[i % threads].next().expect("env of thread")).collect();
-    let stats = EnvStats {
-        defs,
-        contributors,
-        envs: envs.len(),
-        clauses: envs.iter().map(|e| e.len()).sum(),
-        max_clauses: envs.iter().map(|e| e.len()).max().unwrap_or(0),
-        types_added: dst.n_ents() - n0,
-        keys_ms,
-        build_ms: t1.elapsed().as_secs_f64() * 1e3,
-    };
-    EnvTable { envs, env_of, stats }
-}
-
 /// One env worker's interner, envs (in its order) and, per env, the clauses `fresh_clauses` marked.
 struct Part {
     tcx: Tcx,
     envs: Vec<Vec<Clause>>,
     fresh: Vec<Vec<u32>>,
-    /// Each env's index among all (`build_beside_then`; empty where env `i` is part `i % threads`'s).
+    /// Each env's index among all.
     idx: Vec<u32>,
 }
 

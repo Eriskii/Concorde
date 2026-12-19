@@ -39,11 +39,6 @@ impl Expander {
         self.kill_scan(roots);
     }
 
-    /// Queued invocations (node indices), for backends that batch them.
-    pub fn pending_nodes(&self) -> Vec<u32> {
-        self.pending.clone()
-    }
-
     /// Expansions still waiting (no macro resolved yet for them).
     pub fn pending_calls(&self) -> usize {
         self.pending.len() + self.derive_pending.len()
@@ -51,25 +46,10 @@ impl Expander {
 
     /// `resolve_call` of the nodes of `calls` that `take` takes (`None` for the others), on the pool for many.
     fn resolve_calls(&self, calls: &[u32], take: &(dyn Fn(u32) -> bool + Sync)) -> Vec<Option<u32>> {
-        const BLOCK: usize = 64;
-        let n = calls.len();
-        let mut out: Vec<Option<u32>> = vec![None; n];
-        let slot_ptr = super::jobs::SyncSlotPtr::new(out.as_mut_ptr());
-        let n_blocks = n.div_ceil(BLOCK);
-        self.par_each(n_blocks, n / 16, |b| {
-            let lo = b * BLOCK;
-            let hi = (lo + BLOCK).min(n);
-            let mut memo = super::scope::ResolveCtxMemo::default();
-            for i in lo..hi {
-                let node = calls[i];
-                if take(node) {
-                    let r = self.resolve_call_memo(node, &mut memo);
-                    // SAFETY: block `b` exclusively owns `lo..hi` in `out`.
-                    unsafe { slot_ptr.write(i, r) };
-                }
-            }
-        });
-        out
+        self.par_map_blocks_with(calls.len(), 64, calls.len() / 16, super::scope::ResolveCtxMemo::default, |memo, i| {
+            let node = calls[i];
+            take(node).then(|| self.resolve_call_memo(node, memo)).flatten()
+        })
     }
 
     /// Expands one invocation on the CPU, appending its output tokens. With `ctx_base` the hygiene contexts were
@@ -235,20 +215,7 @@ impl Expander {
             }
             let (tlo, thi, ctx) = (self.toks.lo[i], self.toks.hi[i], self.toks.ctx[i]);
             let inner = {
-                let text = self.src.text(tlo, thi);
-                let inner = text.get(2).is_some_and(|&c| c == b'!');
-                let block = text.get(1) == Some(&b'*');
-                let data =
-                    if block && text.len() >= 5 { &text[3..text.len() - 2] } else { &text[3.min(text.len())..] };
-                let (mut hashes, mut run) = (0usize, 0usize);
-                for &c in data {
-                    run = match c {
-                        b'"' => 1,
-                        b'#' if run > 0 => run + 1,
-                        _ => 0,
-                    };
-                    hashes = hashes.max(run);
-                }
+                let (inner, data, hashes) = crate::print::doc_comment_parts(self.src.text(tlo, thi));
                 lit.clear();
                 lit.reserve(data.len() + 2 * hashes + 3);
                 lit.push(b'r');
@@ -311,52 +278,34 @@ impl Expander {
             self.prescan_uses();
         }
         let n_calls = calls.len();
-        let mut call_meta: Vec<Option<Call>> = vec![None; n_calls];
-        let mut call_docs: Vec<bool> = vec![false; n_calls];
-        let mut pre_resolved: Vec<Option<u32>> = if no_attrs { vec![None; n_calls] } else { vec![] };
-        if n_calls > 0 {
-            const PREP_BLOCK: usize = 64;
-            let meta_ptr = super::jobs::SyncSlotPtr::new(call_meta.as_mut_ptr());
-            let docs_ptr = super::jobs::SyncSlotPtr::new(call_docs.as_mut_ptr());
-            let res_ptr = super::jobs::SyncSlotPtr::new(pre_resolved.as_mut_ptr());
-            let n_blocks = n_calls.div_ceil(PREP_BLOCK);
-            self.par_each(n_blocks, n_calls / 4, |b| {
-                let lo = b * PREP_BLOCK;
-                let hi = (lo + PREP_BLOCK).min(n_calls);
-                let mut memo = super::scope::ResolveCtxMemo::default();
-                for idx in lo..hi {
-                    let node = calls[idx];
-                    if self.dead[node as usize] != 0 {
-                        continue;
-                    }
-                    if let Some(call) = self.call_of_node(node) {
-                        // SAFETY: block `b` exclusively owns `lo..hi`.
-                        unsafe { meta_ptr.write(idx, Some(call)) };
-                        let skip_docs = held_from != u16::MAX && self.crate_of(node) >= held_from;
-                        if !skip_docs && self.has_docs(call.args.0, call.args.1) {
-                            // SAFETY: block `b` exclusively owns `lo..hi`.
-                            unsafe { docs_ptr.write(idx, true) };
-                        }
-                    }
-                    if no_attrs && !self.pm_in_held(node, &pre_held) {
-                        let m = self.resolve_call_memo(node, &mut memo);
-                        // SAFETY: block `b` exclusively owns `lo..hi` and `pre_resolved.len() == n_calls`.
-                        unsafe { res_ptr.write(idx, m) };
-                    }
+        let prepped = self.par_map_blocks_with(
+            n_calls,
+            64,
+            n_calls / 4,
+            super::scope::ResolveCtxMemo::default,
+            |memo, idx| {
+                let node = calls[idx];
+                if self.dead[node as usize] != 0 {
+                    return (None, false, None);
                 }
-            });
-        }
+                let meta = self.call_of_node(node);
+                let docs = meta.is_some_and(|call| {
+                    !(held_from != u16::MAX && self.crate_of(node) >= held_from)
+                        && self.has_docs(call.args.0, call.args.1)
+                });
+                let res = (no_attrs && !self.pm_in_held(node, &pre_held))
+                    .then(|| self.resolve_call_memo(node, memo))
+                    .flatten();
+                (meta, docs, res)
+            },
+        );
         let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
-        for (idx, &node) in calls.iter().enumerate() {
-            if !call_docs[idx] {
+        for (&node, &(meta, docs, pre)) in calls.iter().zip(&prepped) {
+            if !docs {
                 continue;
             }
-            let Some(call) = call_meta[idx] else { continue };
-            let m = if no_attrs && !self.pm_in_held(node, &pre_held) {
-                pre_resolved[idx]
-            } else {
-                self.resolve_call(node)
-            };
+            let Some(call) = meta else { continue };
+            let m = if no_attrs && !self.pm_in_held(node, &pre_held) { pre } else { self.resolve_call(node) };
             let Some(m) = m else { continue };
             let mut c = call;
             self.docs_as_attrs(m, &mut c);
@@ -381,12 +330,13 @@ impl Expander {
         let held = if no_attrs { pre_held } else { self.pm_held_items() };
         let span = trace::span("expand: resolve calls");
         let resolved = if no_attrs {
-            pre_resolved
+            None
         } else {
             self.prescan_uses();
-            self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held))
+            Some(self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held)))
         };
-        for ((node, m), meta) in calls.into_iter().zip(resolved).zip(call_meta) {
+        for (idx, (&node, &(meta, _, pre))) in calls.iter().zip(&prepped).enumerate() {
+            let m = resolved.as_ref().map_or(pre, |r| r[idx]);
             if self.dead[node as usize] != 0 {
                 continue;
             }
@@ -522,17 +472,9 @@ impl Expander {
         let span = trace::span("expand: link outputs");
         let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
         let mut i = base;
-        let mut cur_start = 0usize;
+        let mut piece = super::body::Piece::default();
         while i < self.arena.len() {
-            let tl = self.arena.tok_lo[i];
-            if starts[cur_start] <= tl {
-                while cur_start + 1 < starts.len() && starts[cur_start + 1] <= tl {
-                    cur_start += 1;
-                }
-            } else {
-                cur_start = starts.partition_point(|&s| s <= tl) - 1;
-            }
-            let j = cur_start;
+            let j = piece.of(&starts, self.arena.tok_lo[i]);
             if outs[j].chain_of == NONE {
                 self.arena.parent[i] = outs[j].node;
             }
@@ -570,53 +512,46 @@ impl Expander {
             }
             let js = &chained[ci..ce];
             ci = ce;
+            let call_tok = |a: &Arena, n: usize| {
+                (a.kind(n) == crate::arena::k::MACRO_CALL)
+                    .then(|| a.children(n).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG).map(|c| a.tok_lo[c]))
+                    .flatten()
+            };
             direct.clear();
             let r_opt = (root_of[pj] != NONE).then_some(root_of[pj] as usize);
             if let Some(r) = r_opt {
-                let a = &self.arena;
-                for n in a.children(r) {
-                    if a.kind(n) == crate::arena::k::MACRO_CALL
-                        && let Some(c) = a.children(n).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)
-                    {
-                        direct.push((a.tok_lo[c], n as u32));
+                for n in self.arena.children(r) {
+                    if let Some(t) = call_tok(&self.arena, n) {
+                        direct.push((t, n as u32));
                     }
                 }
             }
-            let all_direct = r_opt.is_some()
-                && js.iter().all(|&(_, j)| {
-                    let pt = outs[j].path_tok;
-                    direct.iter().any(|&(t, _)| t == pt)
-                });
-            if all_direct {
-                for &(_, j) in js {
-                    let pt = outs[j].path_tok;
-                    let node = direct.iter().rev().find(|&&(t, _)| t == pt).unwrap().1;
-                    outs[j].node = node;
-                    if root_of[j] != NONE {
-                        self.arena.parent[root_of[j] as usize] = node;
-                    }
-                }
-                continue;
-            }
-            nodes.clear();
-            if let Some(r) = r_opt {
-                let a = &self.arena;
-                for n in r..a.end(r) {
-                    if a.kind(n) == crate::arena::k::MACRO_CALL
-                        && let Some(c) = a.children(n).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)
-                    {
-                        nodes.insert(a.tok_lo[c], n as u32);
+            let all_direct =
+                r_opt.is_some() && js.iter().all(|&(_, j)| direct.iter().any(|&(t, _)| t == outs[j].path_tok));
+            if !all_direct {
+                nodes.clear();
+                if let Some(r) = r_opt {
+                    for n in r..self.arena.end(r) {
+                        if let Some(t) = call_tok(&self.arena, n) {
+                            nodes.insert(t, n as u32);
+                        }
                     }
                 }
             }
             for &(_, j) in js {
-                let node = match nodes.get(&outs[j].path_tok) {
-                    Some(&n) => n,
-                    None => {
-                        // The parser did not see a call there: keep the tree consistent and say so.
-                        self.diags
-                            .push(Diag { node: outs[j].scope, msg: "chained macro call not found in the tree".into() });
-                        outs[pj].node
+                let node = if all_direct {
+                    direct.iter().rev().find(|&&(t, _)| t == outs[j].path_tok).unwrap().1
+                } else {
+                    match nodes.get(&outs[j].path_tok) {
+                        Some(&n) => n,
+                        None => {
+                            // The parser did not see a call there: keep the tree consistent and say so.
+                            self.diags.push(Diag {
+                                node: outs[j].scope,
+                                msg: "chained macro call not found in the tree".into(),
+                            });
+                            outs[pj].node
+                        }
                     }
                 };
                 outs[j].node = node;

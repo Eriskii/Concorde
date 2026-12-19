@@ -90,90 +90,34 @@ impl Default for TargetSpec {
     }
 }
 
+const fn spec(
+    triple: &'static str,
+    arch: Arch,
+    os: Os,
+    env: Env,
+    obj: ObjFormat,
+    sym_prefix: &'static str,
+    page_size: u32,
+    bare: bool,
+) -> TargetSpec {
+    TargetSpec { triple, arch, os, env, obj, sym_prefix, page_size, panic_abort_default: bare, no_std_only: bare }
+}
+
 impl TargetSpec {
-    pub const AARCH64_APPLE_DARWIN: TargetSpec = TargetSpec {
-        triple: "aarch64-apple-darwin",
-        arch: Arch::Aarch64,
-        os: Os::MacOs,
-        env: Env::None,
-        obj: ObjFormat::MachO,
-        sym_prefix: "_",
-        page_size: 16_384,
-        panic_abort_default: false,
-        no_std_only: false,
-    };
-
-    pub const AARCH64_UNKNOWN_LINUX_GNU: TargetSpec = TargetSpec {
-        triple: "aarch64-unknown-linux-gnu",
-        arch: Arch::Aarch64,
-        os: Os::Linux,
-        env: Env::Gnu,
-        obj: ObjFormat::Elf,
-        sym_prefix: "",
-        page_size: 4_096,
-        panic_abort_default: false,
-        no_std_only: false,
-    };
-
-    pub const AARCH64_UNKNOWN_LINUX_MUSL: TargetSpec = TargetSpec {
-        triple: "aarch64-unknown-linux-musl",
-        arch: Arch::Aarch64,
-        os: Os::Linux,
-        env: Env::Musl,
-        obj: ObjFormat::Elf,
-        sym_prefix: "",
-        page_size: 4_096,
-        panic_abort_default: false,
-        no_std_only: false,
-    };
-
-    pub const AARCH64_UNKNOWN_NONE: TargetSpec = TargetSpec {
-        triple: "aarch64-unknown-none",
-        arch: Arch::Aarch64,
-        os: Os::None,
-        env: Env::None,
-        obj: ObjFormat::Elf,
-        sym_prefix: "",
-        page_size: 4_096,
-        panic_abort_default: true,
-        no_std_only: true,
-    };
-
-    pub const X86_64_APPLE_DARWIN: TargetSpec = TargetSpec {
-        triple: "x86_64-apple-darwin",
-        arch: Arch::X86_64,
-        os: Os::MacOs,
-        env: Env::None,
-        obj: ObjFormat::MachO,
-        sym_prefix: "_",
-        page_size: 4_096,
-        panic_abort_default: false,
-        no_std_only: false,
-    };
-
-    pub const X86_64_UNKNOWN_LINUX_GNU: TargetSpec = TargetSpec {
-        triple: "x86_64-unknown-linux-gnu",
-        arch: Arch::X86_64,
-        os: Os::Linux,
-        env: Env::Gnu,
-        obj: ObjFormat::Elf,
-        sym_prefix: "",
-        page_size: 4_096,
-        panic_abort_default: false,
-        no_std_only: false,
-    };
-
-    pub const X86_64_UNKNOWN_LINUX_MUSL: TargetSpec = TargetSpec {
-        triple: "x86_64-unknown-linux-musl",
-        arch: Arch::X86_64,
-        os: Os::Linux,
-        env: Env::Musl,
-        obj: ObjFormat::Elf,
-        sym_prefix: "",
-        page_size: 4_096,
-        panic_abort_default: false,
-        no_std_only: false,
-    };
+    pub const AARCH64_APPLE_DARWIN: TargetSpec =
+        spec("aarch64-apple-darwin", Arch::Aarch64, Os::MacOs, Env::None, ObjFormat::MachO, "_", 16_384, false);
+    pub const AARCH64_UNKNOWN_LINUX_GNU: TargetSpec =
+        spec("aarch64-unknown-linux-gnu", Arch::Aarch64, Os::Linux, Env::Gnu, ObjFormat::Elf, "", 4_096, false);
+    pub const AARCH64_UNKNOWN_LINUX_MUSL: TargetSpec =
+        spec("aarch64-unknown-linux-musl", Arch::Aarch64, Os::Linux, Env::Musl, ObjFormat::Elf, "", 4_096, false);
+    pub const AARCH64_UNKNOWN_NONE: TargetSpec =
+        spec("aarch64-unknown-none", Arch::Aarch64, Os::None, Env::None, ObjFormat::Elf, "", 4_096, true);
+    pub const X86_64_APPLE_DARWIN: TargetSpec =
+        spec("x86_64-apple-darwin", Arch::X86_64, Os::MacOs, Env::None, ObjFormat::MachO, "_", 4_096, false);
+    pub const X86_64_UNKNOWN_LINUX_GNU: TargetSpec =
+        spec("x86_64-unknown-linux-gnu", Arch::X86_64, Os::Linux, Env::Gnu, ObjFormat::Elf, "", 4_096, false);
+    pub const X86_64_UNKNOWN_LINUX_MUSL: TargetSpec =
+        spec("x86_64-unknown-linux-musl", Arch::X86_64, Os::Linux, Env::Musl, ObjFormat::Elf, "", 4_096, false);
 
     /// The Apple Silicon macOS host target.
     pub const HOST: TargetSpec = Self::AARCH64_APPLE_DARWIN;
@@ -191,30 +135,19 @@ impl TargetSpec {
 
     /// Looks up a Concorde 1.0 target by its LLVM/rustc target triple string.
     pub fn from_triple(s: &str) -> Option<TargetSpec> {
-        match s {
-            "aarch64-apple-darwin" => Some(Self::AARCH64_APPLE_DARWIN),
-            "aarch64-unknown-linux-gnu" => Some(Self::AARCH64_UNKNOWN_LINUX_GNU),
-            "aarch64-unknown-linux-musl" => Some(Self::AARCH64_UNKNOWN_LINUX_MUSL),
-            "aarch64-unknown-none" => Some(Self::AARCH64_UNKNOWN_NONE),
-            "x86_64-apple-darwin" => Some(Self::X86_64_APPLE_DARWIN),
-            "x86_64-unknown-linux-gnu" => Some(Self::X86_64_UNKNOWN_LINUX_GNU),
-            "x86_64-unknown-linux-musl" => Some(Self::X86_64_UNKNOWN_LINUX_MUSL),
-            _ => None,
-        }
+        Self::ALL.iter().copied().find(|t| t.triple == s)
     }
 
     /// Dense index `0..Self::ALL.len()` for O(1) cache table lookup.
     pub const fn index(self) -> usize {
         match (self.arch, self.os, self.env) {
             (Arch::Aarch64, Os::MacOs, _) => 0,
-            (Arch::Aarch64, Os::Linux, Env::Gnu) => 1,
+            (Arch::Aarch64, Os::Linux, Env::Gnu | Env::None) => 1,
             (Arch::Aarch64, Os::Linux, Env::Musl) => 2,
             (Arch::Aarch64, Os::None, _) => 3,
             (Arch::X86_64, Os::MacOs, _) => 4,
-            (Arch::X86_64, Os::Linux, Env::Gnu) => 5,
+            (Arch::X86_64, Os::Linux, Env::Gnu | Env::None) | (Arch::X86_64, Os::None, _) => 5,
             (Arch::X86_64, Os::Linux, Env::Musl) => 6,
-            (Arch::Aarch64, Os::Linux, Env::None) => 1,
-            (Arch::X86_64, Os::Linux, Env::None) | (Arch::X86_64, Os::None, _) => 5,
         }
     }
 
@@ -226,10 +159,6 @@ impl TargetSpec {
         matches!(self.os, Os::MacOs)
     }
 
-    pub const fn is_linux(self) -> bool {
-        matches!(self.os, Os::Linux)
-    }
-
     pub const fn is_elf(self) -> bool {
         matches!(self.obj, ObjFormat::Elf)
     }
@@ -238,602 +167,167 @@ impl TargetSpec {
         matches!(self.obj, ObjFormat::MachO)
     }
 
-    /// Default panic strategy string (`"abort"` on bare-metal `-none`, `"unwind"` elsewhere).
-    pub const fn default_panic_strategy(self) -> &'static str {
-        if self.panic_abort_default { "abort" } else { "unwind" }
-    }
-
-    /// ELF `e_machine` constant (`EM_AARCH64 = 183`, `EM_X86_64 = 62`).
-    pub const fn elf_machine(self) -> u16 {
-        match self.arch {
-            Arch::Aarch64 => 183,
-            Arch::X86_64 => 62,
-        }
-    }
-
-    /// Default dynamic loader path for `PT_INTERP` on Linux ELF targets (`None` for Mach-O and `-none`).
-    pub const fn elf_interp(self) -> Option<&'static str> {
-        match (self.arch, self.os, self.env) {
-            (Arch::Aarch64, Os::Linux, Env::Gnu) => Some("/lib/ld-linux-aarch64.so.1"),
-            (Arch::Aarch64, Os::Linux, Env::Musl) => Some("/lib/ld-musl-aarch64.so.1"),
-            (Arch::X86_64, Os::Linux, Env::Gnu) => Some("/lib64/ld-linux-x86-64.so.2"),
-            (Arch::X86_64, Os::Linux, Env::Musl) => Some("/lib/ld-musl-x86_64.so.1"),
-            _ => None,
-        }
-    }
-
     /// Exact `RUSTC_BOOTSTRAP=1 rustc --print cfg -C opt-level=3 --target <triple>` entries in `key` / `key=value`
     /// form (without quotes), matching `CfgSet::insert_str`.
     pub const fn target_cfg(self) -> &'static [&'static str] {
-        match self.index() {
-            0 => CFG_AARCH64_APPLE_DARWIN,
-            1 => CFG_AARCH64_UNKNOWN_LINUX_GNU,
-            2 => CFG_AARCH64_UNKNOWN_LINUX_MUSL,
-            3 => CFG_AARCH64_UNKNOWN_NONE,
-            4 => CFG_X86_64_APPLE_DARWIN,
-            5 => CFG_X86_64_UNKNOWN_LINUX_GNU,
-            _ => CFG_X86_64_UNKNOWN_LINUX_MUSL,
-        }
+        CFG_TABLES[self.index()]
     }
 
     /// Exact stable `rustc --print cfg --target <triple>` entries in `key` / `key="value"` form (excluding
     /// `debug_assertions`, `panic="..."`, and `proc_macro`, which the driver emits from CLI flags).
     pub const fn print_cfg(self) -> &'static [&'static str] {
-        match self.index() {
-            0 => PRINT_AARCH64_APPLE_DARWIN,
-            1 => PRINT_AARCH64_UNKNOWN_LINUX_GNU,
-            2 => PRINT_AARCH64_UNKNOWN_LINUX_MUSL,
-            3 => PRINT_AARCH64_UNKNOWN_NONE,
-            4 => PRINT_X86_64_APPLE_DARWIN,
-            5 => PRINT_X86_64_UNKNOWN_LINUX_GNU,
-            _ => PRINT_X86_64_UNKNOWN_LINUX_MUSL,
-        }
+        PRINT_TABLES[self.index()]
     }
 }
 
-pub(crate) const CFG_AARCH64_APPLE_DARWIN: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=aarch64",
-    "target_endian=little",
-    "target_env=",
-    "target_family=unix",
-    "target_feature=aes",
-    "target_feature=crc",
-    "target_feature=dit",
-    "target_feature=dotprod",
-    "target_feature=dpb",
-    "target_feature=dpb2",
-    "target_feature=fcma",
-    "target_feature=fhm",
-    "target_feature=flagm",
-    "target_feature=flagm2",
-    "target_feature=fp16",
-    "target_feature=frintts",
-    "target_feature=jsconv",
-    "target_feature=lor",
-    "target_feature=lse",
-    "target_feature=lse2",
-    "target_feature=neon",
-    "target_feature=paca",
-    "target_feature=pacg",
-    "target_feature=pan",
-    "target_feature=pmuv3",
-    "target_feature=ras",
-    "target_feature=rcpc",
-    "target_feature=rcpc2",
-    "target_feature=rdm",
-    "target_feature=sb",
-    "target_feature=sha2",
-    "target_feature=sha3",
-    "target_feature=ssbs",
-    "target_feature=v8.1a",
-    "target_feature=v8.2a",
-    "target_feature=v8.3a",
-    "target_feature=v8.4a",
-    "target_feature=vh",
-    "target_has_atomic",
-    "target_has_atomic=128",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=128",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=128",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=mach-o",
-    "target_os=macos",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=apple",
-    "unix",
+macro_rules! target_cfgs {
+    (
+        $cfg_vis:vis $cfg_name:ident, $print_name:ident {
+            panic: $panic:literal, reloc: $reloc:literal,
+            arch: $arch:literal, env: $env:literal, os: $os:literal,
+            obj: $obj:literal, vendor: $vendor:literal,
+            unix: [$($unix:tt)?], tls: [$($tls:tt)?], a128: [$($a128:tt)?],
+            cfg_feats: [$($cf:literal),* $(,)?],
+            print_feats: [$($pf:literal),* $(,)?],
+            reliable: [$($rel:literal),* $(,)?],
+        }
+    ) => {
+        $cfg_vis const $cfg_name: &[&str] = &[
+            "fmt_debug=full",
+            concat!("panic=", $panic),
+            concat!("relocation_model=", $reloc),
+            "target_abi=",
+            concat!("target_arch=", $arch),
+            "target_endian=little",
+            concat!("target_env=", $env),
+            $(concat!("target_family=", stringify!($unix)),)?
+            $(concat!("target_feature=", $cf),)*
+            "target_has_atomic",
+            $(concat!("target_has_atomic=", stringify!($a128)),)?
+            "target_has_atomic=16", "target_has_atomic=32", "target_has_atomic=64",
+            "target_has_atomic=8", "target_has_atomic=ptr",
+            "target_has_atomic_load_store",
+            $(concat!("target_has_atomic_load_store=", stringify!($a128)),)?
+            "target_has_atomic_load_store=16", "target_has_atomic_load_store=32",
+            "target_has_atomic_load_store=64", "target_has_atomic_load_store=8",
+            "target_has_atomic_load_store=ptr",
+            $(concat!("target_has_atomic_primitive_alignment=", stringify!($a128)),)?
+            "target_has_atomic_primitive_alignment=16", "target_has_atomic_primitive_alignment=32",
+            "target_has_atomic_primitive_alignment=64", "target_has_atomic_primitive_alignment=8",
+            "target_has_atomic_primitive_alignment=ptr",
+            $(concat!("target_has_reliable_", $rel),)*
+            "target_has_threads",
+            concat!("target_object_format=", $obj),
+            concat!("target_os=", $os),
+            "target_pointer_width=64",
+            $(stringify!($tls),)?
+            concat!("target_vendor=", $vendor),
+            $(stringify!($unix),)?
+        ];
+        const $print_name: &[&str] = &[
+            "target_abi=\"\"",
+            concat!("target_arch=\"", $arch, "\""),
+            "target_endian=\"little\"",
+            concat!("target_env=\"", $env, "\""),
+            $(concat!("target_family=\"", stringify!($unix), "\""),)?
+            $(concat!("target_feature=\"", $pf, "\""),)*
+            $(concat!("target_has_atomic=\"", stringify!($a128), "\""),)?
+            "target_has_atomic=\"16\"", "target_has_atomic=\"32\"", "target_has_atomic=\"64\"",
+            "target_has_atomic=\"8\"", "target_has_atomic=\"ptr\"",
+            $(concat!("target_has_atomic_primitive_alignment=\"", stringify!($a128), "\""),)?
+            "target_has_atomic_primitive_alignment=\"16\"", "target_has_atomic_primitive_alignment=\"32\"",
+            "target_has_atomic_primitive_alignment=\"64\"", "target_has_atomic_primitive_alignment=\"8\"",
+            "target_has_atomic_primitive_alignment=\"ptr\"",
+            concat!("target_os=\"", $os, "\""),
+            "target_pointer_width=\"64\"",
+            concat!("target_vendor=\"", $vendor, "\""),
+            $(stringify!($unix),)?
+        ];
+    };
+}
+
+target_cfgs!(pub(crate) CFG_AARCH64_APPLE_DARWIN, PRINT_AARCH64_APPLE_DARWIN {
+    panic: "unwind", reloc: "pic", arch: "aarch64", env: "", os: "macos", obj: "mach-o", vendor: "apple",
+    unix: [unix], tls: [target_thread_local], a128: [128],
+    cfg_feats: [
+        "aes", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "flagm2", "fp16", "frintts",
+        "jsconv", "lor", "lse", "lse2", "neon", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm",
+        "sb", "sha2", "sha3", "ssbs", "v8.1a", "v8.2a", "v8.3a", "v8.4a", "vh",
+    ],
+    print_feats: [
+        "aes", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "fp16", "frintts", "jsconv",
+        "lor", "lse", "neon", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "sha2",
+        "sha3", "ssbs", "vh",
+    ],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+target_cfgs!(CFG_AARCH64_UNKNOWN_LINUX_GNU, PRINT_AARCH64_UNKNOWN_LINUX_GNU {
+    panic: "unwind", reloc: "pic", arch: "aarch64", env: "gnu", os: "linux", obj: "elf", vendor: "unknown",
+    unix: [unix], tls: [target_thread_local], a128: [128],
+    cfg_feats: ["neon", "outline-atomics"],
+    print_feats: ["neon"],
+    reliable: ["f128", "f128_math", "f16", "f16_math"],
+});
+
+target_cfgs!(CFG_AARCH64_UNKNOWN_LINUX_MUSL, PRINT_AARCH64_UNKNOWN_LINUX_MUSL {
+    panic: "unwind", reloc: "pic", arch: "aarch64", env: "musl", os: "linux", obj: "elf", vendor: "unknown",
+    unix: [unix], tls: [target_thread_local], a128: [128],
+    cfg_feats: ["crt-static", "neon", "outline-atomics"],
+    print_feats: ["crt-static", "neon"],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+target_cfgs!(CFG_AARCH64_UNKNOWN_NONE, PRINT_AARCH64_UNKNOWN_NONE {
+    panic: "abort", reloc: "static", arch: "aarch64", env: "", os: "none", obj: "elf", vendor: "unknown",
+    unix: [], tls: [], a128: [128],
+    cfg_feats: ["neon"],
+    print_feats: ["neon"],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+target_cfgs!(CFG_X86_64_APPLE_DARWIN, PRINT_X86_64_APPLE_DARWIN {
+    panic: "unwind", reloc: "pic", arch: "x86_64", env: "", os: "macos", obj: "mach-o", vendor: "apple",
+    unix: [unix], tls: [target_thread_local], a128: [128],
+    cfg_feats: ["cmpxchg16b", "fxsr", "lahfsahf", "sse", "sse2", "sse3", "sse4.1", "ssse3", "x87"],
+    print_feats: ["cmpxchg16b", "fxsr", "sse", "sse2", "sse3", "sse4.1", "ssse3"],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+target_cfgs!(CFG_X86_64_UNKNOWN_LINUX_GNU, PRINT_X86_64_UNKNOWN_LINUX_GNU {
+    panic: "unwind", reloc: "pic", arch: "x86_64", env: "gnu", os: "linux", obj: "elf", vendor: "unknown",
+    unix: [unix], tls: [target_thread_local], a128: [],
+    cfg_feats: ["fxsr", "sse", "sse2", "x87"],
+    print_feats: ["fxsr", "sse", "sse2"],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+target_cfgs!(CFG_X86_64_UNKNOWN_LINUX_MUSL, PRINT_X86_64_UNKNOWN_LINUX_MUSL {
+    panic: "unwind", reloc: "pic", arch: "x86_64", env: "musl", os: "linux", obj: "elf", vendor: "unknown",
+    unix: [unix], tls: [target_thread_local], a128: [],
+    cfg_feats: ["crt-static", "fxsr", "sse", "sse2", "x87"],
+    print_feats: ["crt-static", "fxsr", "sse", "sse2"],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+const CFG_TABLES: [&[&str]; 7] = [
+    CFG_AARCH64_APPLE_DARWIN,
+    CFG_AARCH64_UNKNOWN_LINUX_GNU,
+    CFG_AARCH64_UNKNOWN_LINUX_MUSL,
+    CFG_AARCH64_UNKNOWN_NONE,
+    CFG_X86_64_APPLE_DARWIN,
+    CFG_X86_64_UNKNOWN_LINUX_GNU,
+    CFG_X86_64_UNKNOWN_LINUX_MUSL,
 ];
 
-const PRINT_AARCH64_APPLE_DARWIN: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"aarch64\"",
-    "target_endian=\"little\"",
-    "target_env=\"\"",
-    "target_family=\"unix\"",
-    "target_feature=\"aes\"",
-    "target_feature=\"crc\"",
-    "target_feature=\"dit\"",
-    "target_feature=\"dotprod\"",
-    "target_feature=\"dpb\"",
-    "target_feature=\"dpb2\"",
-    "target_feature=\"fcma\"",
-    "target_feature=\"fhm\"",
-    "target_feature=\"flagm\"",
-    "target_feature=\"fp16\"",
-    "target_feature=\"frintts\"",
-    "target_feature=\"jsconv\"",
-    "target_feature=\"lor\"",
-    "target_feature=\"lse\"",
-    "target_feature=\"neon\"",
-    "target_feature=\"paca\"",
-    "target_feature=\"pacg\"",
-    "target_feature=\"pan\"",
-    "target_feature=\"pmuv3\"",
-    "target_feature=\"ras\"",
-    "target_feature=\"rcpc\"",
-    "target_feature=\"rcpc2\"",
-    "target_feature=\"rdm\"",
-    "target_feature=\"sb\"",
-    "target_feature=\"sha2\"",
-    "target_feature=\"sha3\"",
-    "target_feature=\"ssbs\"",
-    "target_feature=\"vh\"",
-    "target_has_atomic=\"128\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"macos\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"apple\"",
-    "unix",
-];
-
-const CFG_AARCH64_UNKNOWN_LINUX_GNU: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=aarch64",
-    "target_endian=little",
-    "target_env=gnu",
-    "target_family=unix",
-    "target_feature=neon",
-    "target_feature=outline-atomics",
-    "target_has_atomic",
-    "target_has_atomic=128",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=128",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=128",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f128_math",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=elf",
-    "target_os=linux",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=unknown",
-    "unix",
-];
-
-const PRINT_AARCH64_UNKNOWN_LINUX_GNU: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"aarch64\"",
-    "target_endian=\"little\"",
-    "target_env=\"gnu\"",
-    "target_family=\"unix\"",
-    "target_feature=\"neon\"",
-    "target_has_atomic=\"128\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"linux\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"unknown\"",
-    "unix",
-];
-
-const CFG_AARCH64_UNKNOWN_LINUX_MUSL: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=aarch64",
-    "target_endian=little",
-    "target_env=musl",
-    "target_family=unix",
-    "target_feature=crt-static",
-    "target_feature=neon",
-    "target_feature=outline-atomics",
-    "target_has_atomic",
-    "target_has_atomic=128",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=128",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=128",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=elf",
-    "target_os=linux",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=unknown",
-    "unix",
-];
-
-const PRINT_AARCH64_UNKNOWN_LINUX_MUSL: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"aarch64\"",
-    "target_endian=\"little\"",
-    "target_env=\"musl\"",
-    "target_family=\"unix\"",
-    "target_feature=\"crt-static\"",
-    "target_feature=\"neon\"",
-    "target_has_atomic=\"128\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"linux\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"unknown\"",
-    "unix",
-];
-
-const CFG_AARCH64_UNKNOWN_NONE: &[&str] = &[
-    "fmt_debug=full",
-    "panic=abort",
-    "relocation_model=static",
-    "target_abi=",
-    "target_arch=aarch64",
-    "target_endian=little",
-    "target_env=",
-    "target_feature=neon",
-    "target_has_atomic",
-    "target_has_atomic=128",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=128",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=128",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=elf",
-    "target_os=none",
-    "target_pointer_width=64",
-    "target_vendor=unknown",
-];
-
-const PRINT_AARCH64_UNKNOWN_NONE: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"aarch64\"",
-    "target_endian=\"little\"",
-    "target_env=\"\"",
-    "target_feature=\"neon\"",
-    "target_has_atomic=\"128\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"none\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"unknown\"",
-];
-
-const CFG_X86_64_APPLE_DARWIN: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=x86_64",
-    "target_endian=little",
-    "target_env=",
-    "target_family=unix",
-    "target_feature=cmpxchg16b",
-    "target_feature=fxsr",
-    "target_feature=lahfsahf",
-    "target_feature=sse",
-    "target_feature=sse2",
-    "target_feature=sse3",
-    "target_feature=sse4.1",
-    "target_feature=ssse3",
-    "target_feature=x87",
-    "target_has_atomic",
-    "target_has_atomic=128",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=128",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=128",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=mach-o",
-    "target_os=macos",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=apple",
-    "unix",
-];
-
-const PRINT_X86_64_APPLE_DARWIN: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"x86_64\"",
-    "target_endian=\"little\"",
-    "target_env=\"\"",
-    "target_family=\"unix\"",
-    "target_feature=\"cmpxchg16b\"",
-    "target_feature=\"fxsr\"",
-    "target_feature=\"sse\"",
-    "target_feature=\"sse2\"",
-    "target_feature=\"sse3\"",
-    "target_feature=\"sse4.1\"",
-    "target_feature=\"ssse3\"",
-    "target_has_atomic=\"128\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"macos\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"apple\"",
-    "unix",
-];
-
-const CFG_X86_64_UNKNOWN_LINUX_GNU: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=x86_64",
-    "target_endian=little",
-    "target_env=gnu",
-    "target_family=unix",
-    "target_feature=fxsr",
-    "target_feature=sse",
-    "target_feature=sse2",
-    "target_feature=x87",
-    "target_has_atomic",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=elf",
-    "target_os=linux",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=unknown",
-    "unix",
-];
-
-const PRINT_X86_64_UNKNOWN_LINUX_GNU: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"x86_64\"",
-    "target_endian=\"little\"",
-    "target_env=\"gnu\"",
-    "target_family=\"unix\"",
-    "target_feature=\"fxsr\"",
-    "target_feature=\"sse\"",
-    "target_feature=\"sse2\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"linux\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"unknown\"",
-    "unix",
-];
-
-const CFG_X86_64_UNKNOWN_LINUX_MUSL: &[&str] = &[
-    "fmt_debug=full",
-    "panic=unwind",
-    "relocation_model=pic",
-    "target_abi=",
-    "target_arch=x86_64",
-    "target_endian=little",
-    "target_env=musl",
-    "target_family=unix",
-    "target_feature=crt-static",
-    "target_feature=fxsr",
-    "target_feature=sse",
-    "target_feature=sse2",
-    "target_feature=x87",
-    "target_has_atomic",
-    "target_has_atomic=16",
-    "target_has_atomic=32",
-    "target_has_atomic=64",
-    "target_has_atomic=8",
-    "target_has_atomic=ptr",
-    "target_has_atomic_load_store",
-    "target_has_atomic_load_store=16",
-    "target_has_atomic_load_store=32",
-    "target_has_atomic_load_store=64",
-    "target_has_atomic_load_store=8",
-    "target_has_atomic_load_store=ptr",
-    "target_has_atomic_primitive_alignment=16",
-    "target_has_atomic_primitive_alignment=32",
-    "target_has_atomic_primitive_alignment=64",
-    "target_has_atomic_primitive_alignment=8",
-    "target_has_atomic_primitive_alignment=ptr",
-    "target_has_reliable_f128",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
-    "target_has_threads",
-    "target_object_format=elf",
-    "target_os=linux",
-    "target_pointer_width=64",
-    "target_thread_local",
-    "target_vendor=unknown",
-    "unix",
-];
-
-const PRINT_X86_64_UNKNOWN_LINUX_MUSL: &[&str] = &[
-    "target_abi=\"\"",
-    "target_arch=\"x86_64\"",
-    "target_endian=\"little\"",
-    "target_env=\"musl\"",
-    "target_family=\"unix\"",
-    "target_feature=\"crt-static\"",
-    "target_feature=\"fxsr\"",
-    "target_feature=\"sse\"",
-    "target_feature=\"sse2\"",
-    "target_has_atomic=\"16\"",
-    "target_has_atomic=\"32\"",
-    "target_has_atomic=\"64\"",
-    "target_has_atomic=\"8\"",
-    "target_has_atomic=\"ptr\"",
-    "target_has_atomic_primitive_alignment=\"16\"",
-    "target_has_atomic_primitive_alignment=\"32\"",
-    "target_has_atomic_primitive_alignment=\"64\"",
-    "target_has_atomic_primitive_alignment=\"8\"",
-    "target_has_atomic_primitive_alignment=\"ptr\"",
-    "target_os=\"linux\"",
-    "target_pointer_width=\"64\"",
-    "target_vendor=\"unknown\"",
-    "unix",
+const PRINT_TABLES: [&[&str]; 7] = [
+    PRINT_AARCH64_APPLE_DARWIN,
+    PRINT_AARCH64_UNKNOWN_LINUX_GNU,
+    PRINT_AARCH64_UNKNOWN_LINUX_MUSL,
+    PRINT_AARCH64_UNKNOWN_NONE,
+    PRINT_X86_64_APPLE_DARWIN,
+    PRINT_X86_64_UNKNOWN_LINUX_GNU,
+    PRINT_X86_64_UNKNOWN_LINUX_MUSL,
 ];
 
 #[cfg(test)]

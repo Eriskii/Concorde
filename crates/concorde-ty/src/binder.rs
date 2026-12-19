@@ -1,20 +1,9 @@
-//! Binder signatures of fn pointer and trait object types (`FORMAT.md` "Binder signatures", `docs/TYPES.md` rules
-//! 441-449): the `b` word of a `FN_PTR` or `DYN` type says which region positions of the type are late-bound regions of
-//! its own binder, so `for<'a> fn(&'a u8)` and `fn(&'static u8)` are two types (rustc's `TypeId`, selection with the
-//! leak check, `type_name`), while everything that erases regions (unification in bodies, layout, codegen) ignores it.
+//! Binder signatures of `FN_PTR` and `DYN` types (`FORMAT.md` "Binder signatures", `docs/TYPES.md` rules 441-449):
+//! stored in word `b` so `for<'a> fn(&'a u8)` != `fn(&'static u8)` for `TypeId`, `type_name`, and selection leak checks.
 //!
-//! One walk over the type's syntax computes it, in the shape of a kernel (no recursion, every loop bounded and counted):
-//! the header lowering runs it on the GPU (`shaders/binder.metal`, one thread per holder W node) with this as its CPU
-//! twin (`ArenaSyntax`), and the body checker runs it on the types written in bodies (`concorde-check` `lower_ty.rs`),
-//! so a type written in a signature and in a body gets the same signature.
-//!
-//! The list: entries `[len << 8 | var, step_1, .., step_len]` sorted by their steps (as `u32` sequences, a prefix
-//! first), `var` numbered from 0 by first occurrence in that order (rustc anonymizes a binder's variables by first
-//! occurrence too; any fixed order gives the same equality). A child step is the index of a kid in `Tcx::kids` order of
-//! the type reached so far; the last step `R | s` names region slot `s` of the type reached: a reference's region
-//! (`s = 0`), an ADT's lifetime parameter `s`, the principal trait's lifetime argument `s` of a trait object, or its
-//! region bound (`s = 0xFFFF`). Paths never go through a parameter, an inference variable, a projection or an alias,
-//! so substitution, inference and normalization keep the list valid.
+//! Non-recursive bounded walk mirrored on GPU (`shaders/binder.metal`, twin `ArenaSyntax`) and reused by `concorde-check`.
+//! Entries `[len << 8 | var, step_1..step_len]` are sorted lexicographically, `var` numbered by first occurrence, ending
+//! with region step `R | slot` (`0` = ref, `s` = ADT/principal lifetime param `s`, `0xFFFF` = dyn region bound).
 
 use concorde_syntax::ast as k;
 
@@ -36,19 +25,11 @@ pub const CAP: u32 = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {
     /// A struct, enum or union with `lts` lifetime parameters.
-    Adt {
-        lts: u32,
-    },
+    Adt { lts: u32 },
     /// A type alias with `lts` lifetime parameters (its positions are not recorded; its lifetimes count for elision).
-    Alias {
-        lts: u32,
-    },
+    Alias { lts: u32 },
     /// A trait with `lts` lifetime parameters and `nargs` type and const parameters (`Self` not counted).
-    Trait {
-        lts: u32,
-        nargs: u32,
-        auto: bool,
-    },
+    Trait { lts: u32, nargs: u32, auto: bool },
     Other,
 }
 
@@ -350,6 +331,14 @@ impl<S: Syntax> Walk<'_, S> {
         if self.elided(lt) { KEY_FRESH | (x as u64) << 16 | (slot & 0xFFFF) as u64 } else { self.named_ident(lt) }
     }
 
+    /// Visits the `0..lts.min(64)` lifetime arguments of `seg` (with `NONE` for elided slots).
+    fn for_seg_lifetimes(&mut self, seg: u32, lts: u32, mut f: impl FnMut(&mut Self, u32, u32)) {
+        for i in 0..lts.min(64) {
+            let lt = self.nth_lifetime(seg, i);
+            f(self, i, lt);
+        }
+    }
+
     /// rustc's elision lifetime of a scope's output: the one lifetime of the one input that has lifetimes, else none.
     fn elision(&mut self, scope: u32) -> u64 {
         let ret = if self.sx.flags(scope) & k::F_HAS_RET != 0 { self.last_type_child(scope) } else { NONE };
@@ -370,12 +359,10 @@ impl<S: Syntax> Walk<'_, S> {
                         m += self.sx.size(m);
                         continue;
                     }
-                    let (mut ids, mut ni) = ([0u64; 3], 0usize);
                     match self.sx.kind(m) {
                         k::TY_REF => {
                             let lt = self.ref_lifetime(m);
-                            ids[0] = self.ident(m, 0, lt);
-                            ni = 1;
+                            add_ident(self.ident(m, 0, lt), &mut d0, &mut nd);
                         }
                         k::TY_PATH => {
                             let lts = match self.sx.path(m) {
@@ -383,32 +370,24 @@ impl<S: Syntax> Walk<'_, S> {
                                 PathKind::Other => 0,
                             };
                             let seg = if lts > 0 { self.last_child_of(m, k::PATH_SEG) } else { NONE };
-                            for i in 0..lts.min(64) {
-                                let lt = self.nth_lifetime(seg, i);
-                                let id = self.ident(m, i, lt);
-                                add_ident(id, &mut d0, &mut nd);
-                            }
+                            self.for_seg_lifetimes(seg, lts, |w, i, lt| {
+                                add_ident(w.ident(m, i, lt), &mut d0, &mut nd);
+                            });
                         }
                         k::TY_DYN => {
                             let (tb, pk) = self.principal(m);
                             if let PathKind::Trait { lts, .. } = pk {
                                 let seg = self.last_child_of(tb, k::PATH_SEG);
-                                for i in 0..lts.min(64) {
-                                    let lt = self.nth_lifetime(seg, i);
-                                    let id = self.ident(m, i, lt);
-                                    add_ident(id, &mut d0, &mut nd);
-                                }
+                                self.for_seg_lifetimes(seg, lts, |w, i, lt| {
+                                    add_ident(w.ident(m, i, lt), &mut d0, &mut nd);
+                                });
                             }
                             let lb = self.last_child_of(m, k::LIFETIME_BOUND);
                             if lb != NONE {
-                                ids[0] = self.ident(m, 0xFFFF, lb);
-                                ni = 1;
+                                add_ident(self.ident(m, 0xFFFF, lb), &mut d0, &mut nd);
                             }
                         }
                         _ => {}
-                    }
-                    for &id in &ids[..ni] {
-                        add_ident(id, &mut d0, &mut nd);
                     }
                     m += 1;
                 }
@@ -572,17 +551,11 @@ pub fn signature<S: Syntax>(sx: &S, root: u32) -> (Vec<u32>, Meter) {
             k::TY_PATH => match sx.path(n) {
                 PathKind::Adt { lts } => {
                     let seg = if lts > 0 { w.last_child_of(n, k::PATH_SEG) } else { NONE };
-                    for i in 0..lts.min(64) {
-                        let lt = w.nth_lifetime(seg, i);
-                        pos(&mut w, &mut ents, n, i, lt, &mut overflow);
-                    }
+                    w.for_seg_lifetimes(seg, lts, |w, i, lt| pos(w, &mut ents, n, i, lt, &mut overflow));
                 }
                 PathKind::Trait { lts, .. } => {
                     let seg = w.last_child_of(n, k::PATH_SEG);
-                    for i in 0..lts.min(64) {
-                        let lt = w.nth_lifetime(seg, i);
-                        pos(&mut w, &mut ents, n, i, lt, &mut overflow);
-                    }
+                    w.for_seg_lifetimes(seg, lts, |w, i, lt| pos(w, &mut ents, n, i, lt, &mut overflow));
                     pos(&mut w, &mut ents, n, 0xFFFF, DEFAULT, &mut overflow);
                 }
                 _ => {}
@@ -591,10 +564,7 @@ pub fn signature<S: Syntax>(sx: &S, root: u32) -> (Vec<u32>, Meter) {
                 let (tb, pk) = w.principal(n);
                 if let PathKind::Trait { lts, .. } = pk {
                     let seg = w.last_child_of(tb, k::PATH_SEG);
-                    for i in 0..lts.min(64) {
-                        let lt = w.nth_lifetime(seg, i);
-                        pos(&mut w, &mut ents, n, i, lt, &mut overflow);
-                    }
+                    w.for_seg_lifetimes(seg, lts, |w, i, lt| pos(w, &mut ents, n, i, lt, &mut overflow));
                 }
                 let lb = w.last_child_of(n, k::LIFETIME_BOUND);
                 pos(&mut w, &mut ents, n, 0xFFFF, if lb == NONE { DEFAULT } else { lb }, &mut overflow);
@@ -611,24 +581,14 @@ pub fn signature<S: Syntax>(sx: &S, root: u32) -> (Vec<u32>, Meter) {
 
 /// Sorts the entries by their steps, numbers the keys by first occurrence and writes the list.
 fn encode(ents: &mut [Ent]) -> Vec<u32> {
-    // Insertion sort (at most `MAX_ENTRIES`): stable, so equal paths (none in valid input) keep their order.
-    for i in 1..ents.len() {
-        let mut j = i;
-        while j > 0 && ents[j - 1].steps > ents[j].steps {
-            ents.swap(j - 1, j);
-            j -= 1;
-        }
-    }
+    ents.sort_by(|a, b| a.steps.cmp(&b.steps));
     let mut keys: Vec<u64> = Vec::with_capacity(ents.len());
     let mut out = Vec::new();
     for e in ents.iter() {
-        let var = match keys.iter().position(|&k| k == e.key) {
-            Some(v) => v,
-            None => {
-                keys.push(e.key);
-                keys.len() - 1
-            }
-        };
+        let var = keys.iter().position(|&k| k == e.key).unwrap_or_else(|| {
+            keys.push(e.key);
+            keys.len() - 1
+        });
         out.push((e.steps.len() as u32) << 8 | var as u32);
         out.extend_from_slice(&e.steps);
     }

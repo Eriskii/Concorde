@@ -833,22 +833,7 @@ impl Cx<'_> {
 
     /// Whether `t` is `Freeze` (contains no `UnsafeCell`), lock-free cached for frozen base types on `Shared`.
     pub fn freeze(&mut self, t: u32) -> bool {
-        if matches!(
-            self.tkind(t),
-            tk::BOOL
-                | tk::CHAR
-                | tk::INT
-                | tk::UINT
-                | tk::FLOAT
-                | tk::STR
-                | tk::REF
-                | tk::REF_MUT
-                | tk::PTR_CONST
-                | tk::PTR_MUT
-                | tk::FN_DEF
-                | tk::FN_PTR
-                | tk::NEVER
-        ) {
+        if is_inert_prim_tk(self.tkind(t)) {
             return true;
         }
         let sh_idx = self.lc.tcx.shared_index(t);
@@ -915,20 +900,12 @@ impl Cx<'_> {
 
     /// Whether `t` is `Copy`, lock-free cached across all shards for frozen base types on `Shared`.
     pub fn is_copy(&mut self, t: u32) -> bool {
-        match self.tkind(t) {
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::REF
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::FN_DEF
-            | tk::FN_PTR
-            | tk::NEVER => return true,
-            tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN => return false,
-            _ => {}
+        let k = self.tkind(t);
+        if matches!(k, tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN) {
+            return false;
+        }
+        if is_inert_prim_tk(k) {
+            return true;
         }
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, 1 << 2, 1 << 3) {
@@ -942,22 +919,12 @@ impl Cx<'_> {
 
     /// Does dropping a value of `t` run any code? Checks primitive fast-path and lock-free `Shared` base-type bitset first.
     pub fn needs_drop(&mut self, t: u32) -> bool {
-        match self.tkind(t) {
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::STR
-            | tk::REF
-            | tk::REF_MUT
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::FN_DEF
-            | tk::FN_PTR
-            | tk::NEVER => return false,
-            tk::DYN => return true,
-            _ => {}
+        let k = self.tkind(t);
+        if is_inert_prim_tk(k) {
+            return false;
+        }
+        if k == tk::DYN {
+            return true;
         }
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, 1 << 0, 1 << 1) {
@@ -996,4 +963,24 @@ impl Cx<'_> {
         let sol = self.lc.tcx.solver.select(drop_tr, &[t], 0);
         sol.ans.status == Status::Ok
     }
+}
+
+#[inline]
+fn is_inert_prim_tk(k: u32) -> bool {
+    matches!(
+        k,
+        tk::BOOL
+            | tk::CHAR
+            | tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::STR
+            | tk::REF
+            | tk::REF_MUT
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::NEVER
+    )
 }

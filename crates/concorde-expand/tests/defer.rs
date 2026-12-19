@@ -168,57 +168,35 @@ fn parse_lazy_body_ro_matches_eager() {
     let mut d = expanded(true);
     d.ex.syms.prepare(&d.ex.src);
     let a = &d.ex.arena;
-    let mut plain = vec![];
-    let mut rules = vec![];
-    let mut derives = vec![];
-    let mut consts = vec![];
+    let mut buckets = [Vec::new(), Vec::new(), Vec::new(), Vec::new()]; // plain, rules, derives, consts
     for i in 0..a.len() {
         if a.size[i] != 1 || d.ex.is_dead(i) {
             continue;
         }
-        let kd = a.kind(i);
-        if kd == 91 {
-            if consts.len() < 64 {
-                consts.push(i as u32);
-            }
-            continue;
-        }
-        if kd != k::FN_BODY {
-            continue;
-        }
-        let lo = a.tok_lo[i];
-        match d.ex.deferred_at(lo) {
-            None => {
-                if plain.len() < 64 {
-                    plain.push(i as u32);
-                }
-            }
-            Some(idx) => match d.ex.deferred[idx].kind {
-                DeferKind::Rules { .. } => {
-                    if rules.len() < 64 {
-                        rules.push(i as u32);
-                    }
-                }
-                DeferKind::Derive { .. } => {
-                    if derives.len() < 64 {
-                        derives.push(i as u32);
-                    }
-                }
+        let slot = match a.kind(i) {
+            91 => 3,
+            k::FN_BODY => match d.ex.deferred_at(a.tok_lo[i]).map(|idx| &d.ex.deferred[idx].kind) {
+                None => 0,
+                Some(DeferKind::Rules { .. }) => 1,
+                Some(DeferKind::Derive { .. }) => 2,
             },
+            _ => continue,
+        };
+        if buckets[slot].len() < 64 {
+            buckets[slot].push(i as u32);
         }
-        if plain.len() == 64 && rules.len() == 64 && derives.len() == 64 && consts.len() == 64 {
+        if buckets.iter().all(|b| b.len() == 64) {
             break;
         }
     }
-    assert_eq!(plain.len(), 64);
-    assert_eq!(rules.len(), 64);
-    assert_eq!(derives.len(), 64);
-    assert_eq!(consts.len(), 64);
+    for b in &buckets {
+        assert_eq!(b.len(), 64);
+    }
 
     // Parse all 256 leaves lock-free via `parse_lazy_body_ro` BEFORE mutating `d.ex`.
     let mut syn_ro = Syn::new(1).unwrap();
     let mut scr = ExpandScratch::default();
-    let sample: Vec<u32> = plain.iter().chain(&rules).chain(&derives).chain(&consts).copied().collect();
+    let sample: Vec<u32> = buckets.iter().flatten().copied().collect();
     let lazy_bodies: Vec<_> = sample
         .iter()
         .map(|&leaf| d.ex.parse_lazy_body_ro(&mut syn_ro, &mut scr, leaf).unwrap().expect("lazy body"))

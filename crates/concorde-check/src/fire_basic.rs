@@ -57,6 +57,94 @@ impl Chk<'_> {
         self.record_adj(node, Adj::Borrow { mutable });
     }
 
+    fn record_reborrow_unsize(&mut self, node: u32, mutable: bool) {
+        self.record_reborrow(node, mutable);
+        self.record_adj(node, Adj::Unsize);
+    }
+
+    #[inline]
+    fn mark_coerce_if_adj(&mut self, node: u32, target: u32) {
+        if !self.adj.is_empty() && self.adj.contains_key(&node) {
+            self.coerce_to.insert(node, target);
+        }
+    }
+
+    #[inline]
+    fn unify_array_slice(&mut self, arr: u32, slice: u32) {
+        let (ea, eb) = (self.ent(arr)[1], self.ent(slice)[1]);
+        self.unify(ea, eb);
+    }
+
+    fn unify_list_range(&mut self, lf: u32, lt: u32, start: usize, end: usize) {
+        for k in start..end {
+            let (x, y) = (self.list_ref(lf)[k], self.list_ref(lt)[k]);
+            self.unify(x, y);
+        }
+    }
+
+    fn has_live_pend(&mut self, body: u32, mut pred: impl FnMut(&mut Self, usize, crate::cx::Pending) -> bool) -> bool {
+        let mut k = 0;
+        while let Some(j) = self.body_item(body, k) {
+            k += 1;
+            let q = self.pend[j];
+            if q.alive && pred(self, j, q) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drains this body's own equality queue; returns true if the drain progressed and resolved `t` to a non-infer type.
+    fn drain_own_resolves(&mut self, t: u32) -> bool {
+        let n = self.inf.own_drains;
+        self.inf.drain_own(&mut self.s.tcx);
+        if self.inf.own_drains == n {
+            return false;
+        }
+        let s = self.shallow(t);
+        !self.is_infer(s)
+    }
+
+    #[inline]
+    fn resolve_if_infer(&mut self, t: u32) -> u32 {
+        if t == concorde_ty::consts::UNSET
+            || t == NONE
+            || self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0
+        {
+            t
+        } else {
+            self.resolve(t)
+        }
+    }
+
+    fn intern_fn_ptr(&mut self, head: u32, ins: &[u32], out: u32) -> u32 {
+        let lid = if ins.len() <= 8 {
+            let mut l = [0u32; 10];
+            l[0] = head;
+            l[1..1 + ins.len()].copy_from_slice(ins);
+            l[1 + ins.len()] = out;
+            self.s.tcx.intern_list(&l[..ins.len() + 2])
+        } else {
+            let mut l = Vec::with_capacity(ins.len() + 2);
+            l.push(head);
+            l.extend_from_slice(ins);
+            l.push(out);
+            self.s.tcx.intern_list(&l)
+        };
+        self.mk(tk::FN_PTR, lid, 0)
+    }
+
+    fn fn_def_sig(&mut self, bi: usize, fn_def: u32) -> Option<(crate::sig::SigIns, u32)> {
+        let e = self.ent(fn_def);
+        let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
+        let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
+        if matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT) {
+            self.ctor_sig(bi, e[1], args)
+        } else {
+            self.inst_sig(bi, e[1], args)
+        }
+    }
+
     /// Whether global node `g` of body `bi` is a path to a local binding whose pattern has not given it its type yet:
     /// its binding mode is still unknown, or it is nested in a pattern and its type is still unknown (the pattern's
     /// equalities go in at the end of the round). Also as the tail of blocks and in parentheses (`Err(y) => { ..; y
@@ -97,15 +185,7 @@ impl Chk<'_> {
 
     /// Whether a live projection item of body `body` normalizes into the variable `v` (shallow-resolved).
     fn proj_decides(&mut self, body: u32, v: u32) -> bool {
-        let mut k = 0;
-        while let Some(j) = self.body_item(body, k) {
-            k += 1;
-            let q = self.pend[j];
-            if q.alive && q.kind == pk::PROJ && self.shallow(q.b) == v {
-                return true;
-            }
-        }
-        false
+        self.has_live_pend(body, |s, _, q| q.kind == pk::PROJ && s.shallow(q.b) == v)
     }
 
     /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
@@ -184,11 +264,8 @@ impl Chk<'_> {
             return Some(ensure_unsafe(self, a[a.len() - 2]));
         }
         let e = self.ent(first);
-        let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
-        let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
         let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-        let (ins, out) = if ctor { self.ctor_sig(bi, e[1], args) } else { self.inst_sig(bi, e[1], args) }?;
-        // The header word (safety, ABI) is the def's own (or `unsafe` if any arm is `unsafe`): a constructor's is safe.
+        let (ins, out) = self.fn_def_sig(bi, first)?;
         let sig = self.w.ty_of[e[1] as usize];
         let mut head = if !ctor && sig != 0 && self.s.tcx.kind(sig) == tk::FN_PTR {
             self.s.tcx.list(self.s.tcx.ent(sig)[1])[0]
@@ -198,20 +275,7 @@ impl Chk<'_> {
         if any_unsafe {
             head |= concorde_ty::consts::fnh::UNSAFE;
         }
-        let lid = if ins.len() <= 8 {
-            let mut l = [0u32; 10];
-            l[0] = head;
-            l[1..1 + ins.len()].copy_from_slice(&ins);
-            l[1 + ins.len()] = out;
-            self.s.tcx.intern_list(&l[..ins.len() + 2])
-        } else {
-            let mut l = Vec::with_capacity(ins.len() + 2);
-            l.push(head);
-            l.extend_from_slice(&ins);
-            l.push(out);
-            self.s.tcx.intern_list(&l)
-        };
-        Some(self.mk(tk::FN_PTR, lid, 0))
+        Some(self.intern_fn_ptr(head, &ins, out))
     }
 
     /// Can `x` and `y` (shallow-resolved heads) possibly unify at the top?
@@ -224,8 +288,9 @@ impl Chk<'_> {
             return false;
         }
         match ex[0] {
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::FOREIGN | tk::PARAM => ex[1] == ey[1],
-            tk::INT | tk::UINT | tk::FLOAT => ex[1] == ey[1],
+            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::FOREIGN | tk::PARAM | tk::INT | tk::UINT | tk::FLOAT => {
+                ex[1] == ey[1]
+            }
             tk::TUPLE => self.s.tcx.list(ex[1]).len() == self.s.tcx.list(ey[1]).len(),
             _ => true,
         }
@@ -234,8 +299,8 @@ impl Chk<'_> {
     /// One builtin or overloaded deref step of a resolved type (`&T`, `Box<T>`, `Deref::Target`).
     pub fn deref_step(&mut self, bi: usize, t: u32) -> Option<(u32, bool)> {
         let e = self.ent(t);
-        match e[0] {
-            tk::REF | tk::REF_MUT => Some((e[1], false)),
+        let check_trait = match e[0] {
+            tk::REF | tk::REF_MUT => return Some((e[1], false)),
             tk::ADT => {
                 if e[1] == self.lang.boxed {
                     return self.list_ref(e[2]).first().map(|&x| (x, false));
@@ -249,51 +314,33 @@ impl Chk<'_> {
                 {
                     return None;
                 }
-                let concrete = t != 0
-                    && t != NONE
-                    && t & concorde_ty::consts::CONST_TAG == 0
-                    && self.s.tcx.flags(t) & (concorde_ty::consts::tf::HAS_INFER | concorde_ty::consts::tf::HAS_OPAQUE)
-                        == 0;
-                let scope = self.cache_scope(bi);
-                if concrete && let Some(&cached) = self.deref_cache.get(&(scope, t)) {
-                    return (cached != NONE).then_some((cached, true));
-                }
-                let res = self.solve_proj(bi, self.lang.deref_target, &[t]).ok();
-                if concrete {
-                    self.deref_cache.insert((scope, t), res.unwrap_or(NONE));
-                }
-                res.map(|x| (x, true))
+                false
             }
-            // A type parameter, a rigid projection or an opaque type whose where-clauses (bounds) make it `Deref`:
-            // `<P as Deref>::Target` (`fn f<P: Deref<Target = u32>>(p: P) { *p }`, `Pin::as_ref`'s `&*self.pointer`;
-            // PinHelper's `&mut self.pointer` as `&mut Ptr::Target` derefs `Ptr`: it was unified with the target, and
-            // `Pin::deref_mut` returned the address of the pointer; zerocopy's `b.len()` on `b: &impl ByteSlice`,
-            // `trait ByteSlice: Deref<Target = [u8]>`).
             tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE => {
                 if self.lang.deref == NONE || self.lang.deref_target == NONE {
                     return None;
                 }
-                let concrete = t != 0
-                    && t != NONE
-                    && t & concorde_ty::consts::CONST_TAG == 0
-                    && self.s.tcx.flags(t) & (concorde_ty::consts::tf::HAS_INFER | concorde_ty::consts::tf::HAS_OPAQUE)
-                        == 0;
-                let scope = self.cache_scope(bi);
-                if concrete && let Some(&cached) = self.deref_cache.get(&(scope, t)) {
-                    return (cached != NONE).then_some((cached, true));
-                }
-                let res = if self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok {
-                    self.solve_proj(bi, self.lang.deref_target, &[t]).ok()
-                } else {
-                    None
-                };
-                if concrete {
-                    self.deref_cache.insert((scope, t), res.unwrap_or(NONE));
-                }
-                res.map(|x| (x, true))
+                true
             }
-            _ => None,
+            _ => return None,
+        };
+        let concrete = t != 0
+            && t != NONE
+            && t & concorde_ty::consts::CONST_TAG == 0
+            && self.s.tcx.flags(t) & (concorde_ty::consts::tf::HAS_INFER | concorde_ty::consts::tf::HAS_OPAQUE) == 0;
+        let scope = self.cache_scope(bi);
+        if concrete && let Some(&cached) = self.deref_cache.get(&(scope, t)) {
+            return (cached != NONE).then_some((cached, true));
         }
+        let res = if !check_trait || self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok {
+            self.solve_proj(bi, self.lang.deref_target, &[t]).ok()
+        } else {
+            None
+        };
+        if concrete {
+            self.deref_cache.insert((scope, t), res.unwrap_or(NONE));
+        }
+        res.map(|x| (x, true))
     }
 
     pub fn fire_coerce(&mut self, i: usize) -> Fire {
@@ -305,58 +352,29 @@ impl Chk<'_> {
         }
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
-        // Fast path: identical non-coercing types (primitives, tuples, arrays, params, ADTs, fn ptrs) need no
-        // adjustment and no unification.
-        if from == to
-            && matches!(
-                fk,
-                tk::INT
-                    | tk::UINT
-                    | tk::FLOAT
-                    | tk::BOOL
-                    | tk::CHAR
-                    | tk::TUPLE
-                    | tk::ARRAY
-                    | tk::PARAM
-                    | tk::FOREIGN
-                    | tk::ADT
-                    | tk::FN_PTR
-            )
-        {
-            if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
-                self.coerce_to.insert(p.node, p.b);
-            }
+        let is_plain = |k: u32| {
+            matches!(k, tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::PARAM | tk::FOREIGN)
+        };
+        // Fast paths: identical non-coercing types, two plain types, same non-Pin/non-CoerceUnsized ADT, or concrete ref reborrow.
+        if from == to && (is_plain(fk) || matches!(fk, tk::ADT | tk::FN_PTR)) {
+            self.mark_coerce_if_adj(p.node, p.b);
             return Fire::Done;
         }
-        // Fast path: two scalar/tuple/array/param/foreign types always unify directly with no adjustment.
-        if matches!(
-            fk,
-            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::PARAM | tk::FOREIGN
-        ) && matches!(
-            tk_,
-            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::TUPLE | tk::ARRAY | tk::PARAM | tk::FOREIGN
-        ) {
-            if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
-                self.coerce_to.insert(p.node, p.b);
-            }
+        if is_plain(fk) && is_plain(tk_) {
+            self.mark_coerce_if_adj(p.node, p.b);
             self.unify(from, to);
             return Fire::Done;
         }
-        // Fast path: same non-`Pin`, non-`CoerceUnsized` ADT (`Option`, `Result`, `Vec`, `String`, structs, enums).
         if fk == tk::ADT && tk_ == tk::ADT {
             let (ef, et) = (self.ent(from), self.ent(to));
             if ef[1] == et[1] && ef[1] != self.lang.pin && !self.adt_coerces(ef[1]) {
-                if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
-                    self.coerce_to.insert(p.node, p.b);
-                }
+                self.mark_coerce_if_adj(p.node, p.b);
                 if !self.adt_drops_autos(from, to) {
                     self.unify(from, to);
                 }
                 return Fire::Done;
             }
         }
-        // Fast path: `&T -> &T`, `&mut T -> &mut T`, or `&mut T -> &T` with identical concrete pointee (no infer vars):
-        // pure reborrow (`Deref + Borrow`), skipping `coerce_ref_ref`'s checks and redundant `unify(a, a)`.
         if matches!((fk, tk_), (tk::REF, tk::REF) | (tk::REF_MUT, tk::REF | tk::REF_MUT)) {
             let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
             if a == b && self.s.tcx.arg_flags(a) & concorde_ty::consts::tf::HAS_INFER == 0 {
@@ -413,24 +431,16 @@ impl Chk<'_> {
         match (fk, tk_) {
             (tk::REF | tk::REF_MUT, tk::REF | tk::REF_MUT) => self.coerce_ref_ref(i, from, to),
             (tk::REF | tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => self.coerce_ref_ptr(i, from, to),
-            // Raw pointers: `*mut T` to `*mut dyn Tr` and `*const [T; N]` to `*const [T]` unsize (the source decides
-            // first: `Box::into_raw(Box::new(s))` returned as `*mut dyn Any` is `*mut String`, then unsized), `*mut`
-            // to `*const` drops the mutability.
+            // Raw pointers: `*mut T` / `*const T` unsize to `dyn`/slice, and `*mut` -> `*const` drops mutability.
             (tk::PTR_MUT | tk::PTR_CONST, tk::PTR_MUT | tk::PTR_CONST)
                 if !(fk == tk::PTR_CONST && tk_ == tk::PTR_MUT) =>
             {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
-                let unsizing = matches!(self.kind(sb), tk::DYN | tk::SLICE);
-                if unsizing && self.is_unresolved_var(sa) && self.phase == 0 {
-                    return Fire::Wait;
-                }
-                // Both pointees unknown: rustc has the source's before it coerces, and the target may turn out to be an
-                // object type the source unsizes to. anyhow's `object_ref` passes `addr_of!((*p)._object).cast_mut()`
-                // (a field typed after a projection normalizes) to `NonNull::new_unchecked`, whose output is unsized
-                // to `NonNull<dyn Error>`: unifying the pointees here made the field's type the object type (a thin
-                // pointer read as a fat one, a SIGSEGV when the error was printed).
-                if self.phase == 0 && self.is_unresolved_var(sa) && self.is_unresolved_var(sb) {
+                if self.phase == 0
+                    && self.is_unresolved_var(sa)
+                    && (matches!(self.kind(sb), tk::DYN | tk::SLICE) || self.is_unresolved_var(sb))
+                {
                     return Fire::Wait;
                 }
                 if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa)) {
@@ -439,8 +449,7 @@ impl Chk<'_> {
                 } else if self.is_upcast(sa, sb) {
                     self.record_adj(p.node, Adj::Unsize);
                 } else if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
-                    let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
-                    self.unify(ea, eb);
+                    self.unify_array_slice(sa, sb);
                     self.record_adj(p.node, Adj::Unsize);
                 } else {
                     self.unify(a, b);
@@ -451,27 +460,9 @@ impl Chk<'_> {
                 Fire::Done
             }
             (tk::FN_DEF, tk::FN_PTR) => {
-                let e = self.ent(from);
-                let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
-                let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
-                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, e[1], args) } else { self.inst_sig(bi, e[1], args) };
-                if let Some((ins, out)) = sig {
+                if let Some((ins, out)) = self.fn_def_sig(bi, from) {
                     let head = self.s.tcx.list(self.ent(to)[1])[0];
-                    let lid = if ins.len() <= 8 {
-                        let mut l = [0u32; 10];
-                        l[0] = head;
-                        l[1..1 + ins.len()].copy_from_slice(&ins);
-                        l[1 + ins.len()] = out;
-                        self.s.tcx.intern_list(&l[..ins.len() + 2])
-                    } else {
-                        let mut l = Vec::with_capacity(ins.len() + 2);
-                        l.push(head);
-                        l.extend_from_slice(&ins);
-                        l.push(out);
-                        self.s.tcx.intern_list(&l)
-                    };
-                    let fp = self.mk(tk::FN_PTR, lid, 0);
+                    let fp = self.intern_fn_ptr(head, &ins, out);
                     self.unify(fp, to);
                 }
                 self.record_adj(p.node, Adj::Reify);
@@ -482,27 +473,23 @@ impl Chk<'_> {
                 self.closure_to_fn_ptr(i, from, to);
                 Fire::Done
             }
-            // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` (`Pin`'s `CoerceUnsized`): `Box::pin(fut)` into a pinned
-            // object; decided once `?T` is known.
+            // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` / `Pin<Box<[T]>>` (`Pin`'s `CoerceUnsized`).
             (tk::ADT, tk::ADT) if self.pin_unsize(from, to).is_some() => {
                 let (sx, sy) = self.pin_unsize(from, to).unwrap();
                 if self.is_infer(sx) {
                     return if self.phase == 0 { Fire::Wait } else { self.unify_coerce(from, to) };
                 }
                 if self.kind(sy) == tk::SLICE {
-                    let (ex, ey) = (self.ent(sx)[1], self.ent(sy)[1]);
-                    self.unify(ex, ey);
+                    self.unify_array_slice(sx, sy);
                 } else {
                     self.unsize_hint(bi, sx, sy);
                 }
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
-            // `Box<dyn Tr + Send>` to `Box<dyn Tr>`, `Arc<..>` likewise: the same pointer and vtable (no adjustment);
-            // the objects' arguments and the pointers' other arguments unify.
+            // `Box<dyn Tr + Send>` to `Box<dyn Tr>`: same pointer/vtable, no adjustment.
             (tk::ADT, tk::ADT) if self.adt_drops_autos(from, to) => Fire::Done,
-            // `Box<?T>` to `Box<[U]>`: decided once `?T` is known (`Box::new([a, b])` is `Box<[U; 2]>`, then unsized).
-            // (A call whose arguments waited for this, rule 782, lets them decide it.)
+            // `Box<?T>` to `Box<[U]>`: wait for `?T`, releasing expected-call args (rule 782).
             (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => {
                 self.release_expected_call(p.node);
                 Fire::Wait
@@ -514,26 +501,16 @@ impl Chk<'_> {
                     (ax[0], ay[0], ax.len().min(ay.len()))
                 };
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
-                let (ex, ey) = (self.ent(sx)[1], self.ent(sy)[1]);
-                self.unify(ex, ey);
-                for k in 1..n {
-                    let (a, b) = (self.list_ref(lf)[k], self.list_ref(lt)[k]);
-                    self.unify(a, b);
-                }
+                self.unify_array_slice(sx, sy);
+                self.unify_list_range(lf, lt, 1, n);
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
             (_, tk::DYN) | (tk::ADT, tk::ADT) if self.is_unsize_adt(from, to) => {
                 let (x, y) = (self.list_ref(self.ent(from)[2])[0], self.list_ref(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
-                // `Box<?T>` to `Box<dyn Fn(A) -> R>`: once `?T` is known (a closure gets its signature from the object).
-                // Still unknown after phase 0, the pointee is the target's (rustc's `coerce_unsized` fails on an
-                // unresolved `?T: Unsize<dyn ..>` unless `?T` must be sized, and then unifies: `PtrWrapper<?Trait>`, the
-                // result of `fn f<T, Trait: ?Sized>(..) -> PtrWrapper<Trait>`, against `PtrWrapper<dyn Fn(u32) -> u32>`).
-                // A literal's `{integer}` is sized and stays an unsizing (`Box<{integer}>` to `Box<dyn Bar>`).
                 if self.is_infer(sx) && self.phase == 0 {
-                    // (A call whose arguments waited for this, rule 782, lets them decide `?T`: an unsized target
-                    // pointee is no expected input in rustc.)
+                    // Release expected-call args (rule 782): an unsized target pointee is not an expected input.
                     self.release_expected_call(p.node);
                     return Fire::Wait;
                 }
@@ -541,26 +518,20 @@ impl Chk<'_> {
                     return self.unify_coerce(from, to);
                 }
                 if self.kind(sy) == tk::DYN {
-                    // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide; one that drops auto traits,
-                    // `Box<dyn Tr + Send>` to `Box<dyn Tr>`, its arguments.)
                     if !self.is_upcast(sx, sy) && !self.drops_autos(sx, sy) {
                         self.unsize_hint(bi, sx, sy);
                     }
                 } else {
-                    // `Box<S<A16>>` to `Box<S<dyn Tr>>`: a struct unsizing behind the pointer.
                     self.struct_unsize_unify(bi, sx, sy);
                 }
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
-            // `PtrWrapper<T>` to `PtrWrapper<Trait>` in a fn with `where PtrWrapper<T>: CoerceUnsized<PtrWrapper<Trait>>`:
-            // an unsizing the where-clause (or an impl) proves; the instance does it with its arguments.
             (tk::ADT, tk::ADT) if self.coerce_unsized_holds(bi, from, to) => {
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
-            // A safe fn pointer to an unsafe one of the same ABI (rustc's `UnsafeFnPointer`; the pointer is the same):
-            // the arms' fn pointer of two closures passed as `LocalKey::new`'s `unsafe fn(..)`.
+            // Safe fn pointer to unsafe fn pointer of the same ABI (`UnsafeFnPointer`).
             (tk::FN_PTR, tk::FN_PTR) => {
                 let (lf_id, lt_id) = (self.ent(from)[1], self.ent(to)[1]);
                 let (same_len, safe_to_unsafe, len) = {
@@ -568,24 +539,16 @@ impl Chk<'_> {
                     (lf.len() == lt.len(), lf[0] & 1 == 0 && lf[0] | 1 == lt[0], lf.len())
                 };
                 if same_len && safe_to_unsafe {
-                    for k in 1..len {
-                        let (x, y) = (self.list_ref(lf_id)[k], self.list_ref(lt_id)[k]);
-                        self.unify(x, y);
-                    }
+                    self.unify_list_range(lf_id, lt_id, 1, len);
                 } else {
                     self.unify(from, to);
                 }
                 Fire::Done
             }
-            // `CustomMut<T>` to `CustomRef<T>` by `impl CoerceShared<CustomRef<T>> for CustomMut<T>` (the unstable
-            // `reborrow`: a bitwise copy into the shared type).
             (tk::ADT, tk::ADT) if self.ent(from)[1] != self.ent(to)[1] && self.coerces_shared(bi, from, to) => {
                 Fire::Done
             }
-            _ => {
-                self.unify(from, to);
-                Fire::Done
-            }
+            _ => self.unify_coerce(from, to),
         }
     }
 
@@ -593,89 +556,57 @@ impl Chk<'_> {
     fn coerce_unknown_source(&mut self, i: usize, from: u32) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
-        // An `if` / `match` / block in an expected position (rule 781) whose type is not decided yet: the site's
-        // target is its expected type, which its arms or tail coerce to (rustc checks it with that expectation).
         let to0 = self.shallow(p.b);
         if !self.is_infer(to0) && self.expected_node(p.node) {
-            // A call of rule 782 meets the target by this coercion once its own item has given it its type (an
-            // unsizing to `Box<dyn Tr>` decides nothing of `Box::new`'s `?T`: `show(Box::new('r'))`); a type that is
-            // still the output variable then (`gid(x)`) takes the target, as rustc's expected input (rule 1048).
+            // Expected call (rule 782 / rule 1048): wait for its call item before accepting target.
             let g = self.unparen_g(p.node);
             if matches!(self.node_kind(g), k::E_CALL | k::E_METHOD) {
-                let mut k = 0;
-                while let Some(j) = self.body_item(p.body, k) {
-                    k += 1;
-                    let q = self.pend[j];
-                    if q.alive && q.node == g && matches!(q.kind, pk::CALL | pk::METHOD) {
-                        return Fire::Wait;
-                    }
+                if self.has_live_pend(p.body, |_, _, q| q.node == g && matches!(q.kind, pk::CALL | pk::METHOD)) {
+                    return Fire::Wait;
                 }
                 self.inf.drain_own(&mut self.s.tcx);
-                let from = self.shallow(p.a);
-                if !self.is_infer(from) {
+                let a = self.shallow(p.a);
+                if !self.is_infer(a) {
                     return self.fire_coerce(i);
                 }
             }
             self.unify_now(p.a, p.b);
             return self.fire_coerce(i);
         }
-        // An argument whose input is a variable no earlier argument and no expected output decides (`c = 0`): rustc
-        // checks it against that variable, which its tail or arms then decide (rule 1045). `gapply({ let t =
-        // Box::new(x); t }, |v| v)` waited for a type only it gives.
+        // Argument whose input is still unresolved (rule 1045).
         if p.c == cm::PLAIN && self.is_unresolved_var(to0) && self.expected_node(p.node) && self.is_call_arg(p.node) {
             let n = p.node - self.bi[bi].base;
             self.release_expected(bi, n);
         }
-        // Both sides unknown, or only the target known: the source decides when it is known.
         if self.phase >= 1 {
-            // A call or method call not resolved yet: rustc has its type before it coerces, so the target does
-            // not flow into its signature (`let b: Box<dyn Baz> = v.clone()` with `v: Box<{integer}>` made
-            // `clone`'s `Self` the object box). It waits for the call's own item (a phase 1 pick decides it).
             let to = self.shallow(p.b);
             if self.phase == 1
                 && !self.is_infer(to)
                 && matches!(self.kind(to), tk::ADT | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
                 && matches!(self.node_kind(p.node), k::E_METHOD | k::E_CALL)
-                && self.by_body[bi].iter().any(|&j| {
-                    let q = &self.pend[j as usize];
-                    q.alive && q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL)
-                })
+                && self.has_live_pend(p.body, |_, _, q| q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL))
             {
                 return Fire::Wait;
             }
-            self.unify(p.a, p.b);
-            return Fire::Done;
+            return self.unify_coerce(p.a, p.b);
         }
-        // A class variable meeting a concrete numeric type is just a unification.
         let to = self.shallow(p.b);
-        if matches!(self.ent(from)[2], 1 | 2) && self.kind(to) == tk::NEVER {
-            // A literal where `!` is expected (`fn f() -> ! { 5 }`): the drain does not report `!` mismatches.
-            self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
+        if matches!(self.ent(from)[2], 1 | 2) {
+            if self.kind(to) == tk::NEVER {
+                self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
+            }
+            if self.is_unresolved_var(to)
+                || (!self.is_infer(to) && !matches!(self.kind(to), tk::REF | tk::REF_MUT | tk::ADT))
+            {
+                return self.unify_coerce(p.a, p.b);
+            }
         }
-        // A literal's class variable meeting a still unknown target: nothing but unification can happen.
-        if matches!(self.ent(from)[2], 1 | 2) && self.is_unresolved_var(to) {
-            self.unify(p.a, p.b);
-            return Fire::Done;
-        }
-        if !self.is_infer(to)
-            && matches!(self.ent(from)[2], 1 | 2)
-            && !matches!(self.kind(to), tk::REF | tk::REF_MUT | tk::ADT)
-        {
-            self.unify(p.a, p.b);
-            return Fire::Done;
-        }
-        // A block without a tail is `!` or `()` by its own item, which decides it this round: a `!` coerces to
-        // anything (never-to-any), so the block must not take the target's type first.
         if self.node_kind(p.node) == k::E_BLOCK && !self.block_has_tail(p.node) {
             return Fire::Wait;
         }
-        // A local whose pattern has not been typed yet (`Err(y)` before the scrutinee is known, where `y` may be
-        // `!` and coerce to every type it meets): rustc has typed the pattern before any use of the binding.
         if self.local_pending(bi, p.node) {
             return Fire::Wait;
         }
-        // Target known and not a pointer-like type (or an expected block coercing its tail to a `fn(...)` pointer):
-        // nothing but unification can happen on the block node itself.
         if !self.is_infer(to)
             && (matches!(
                 self.kind(to),
@@ -684,8 +615,7 @@ impl Chk<'_> {
                 && p.node != NONE
                 && self.tail_coerce.get(p.node as usize).copied().unwrap_or(false)))
         {
-            self.unify(p.a, p.b);
-            return Fire::Done;
+            return self.unify_coerce(p.a, p.b);
         }
         Fire::Wait
     }
@@ -780,38 +710,22 @@ impl Chk<'_> {
         if self.phase == 0 && may_coerce && self.proj_decides(p.body, to) {
             return Fire::Wait;
         }
-        // About to take the source's type for an unknown target: rustc has unified everything checked before
-        // this site, so this body's queued equalities go in first, and the target may be known after all (the
-        // expected type of `Ok(&[])`, `Some(&self)` into a field, `LazyCell::new(T::default)`). Only this body's:
-        // a chunk-mate's queue must not change the outcome.
-        if self.phase == 0 {
-            let n = self.inf.own_drains;
-            self.inf.drain_own(&mut self.s.tcx);
-            if self.inf.own_drains != n {
-                let to = self.shallow(p.b);
-                if !self.is_infer(to) {
-                    return self.fire_coerce(i);
-                }
-            }
+        // Drain this body's queued equalities before letting the source decide an unknown target.
+        if self.phase == 0 && self.drain_own_resolves(p.b) {
+            return self.fire_coerce(i);
         }
-        if !self.adj.is_empty() && self.adj.contains_key(&p.node) {
-            self.coerce_to.insert(p.node, p.b);
-        }
-        self.unify(from, to);
-        Fire::Done
+        self.mark_coerce_if_adj(p.node, p.b);
+        self.unify_coerce(from, to)
     }
 
     /// `fire_coerce` from a reference to a reference.
     fn coerce_ref_ref(&mut self, i: usize, from: u32, to: u32) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
-        // rustc reborrows: `deref(builtin)` of the reference, then the autoref (`borrow`) of the target's mutability.
         let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
         let m = self.kind(to) == tk::REF_MUT;
         let (sa, sb) = (self.shallow(a), self.shallow(b));
-        // The operand of the borrow has the target's referent as its expected type when that is sized (rule
-        // 780, rustc's `check_expr_addr_of`): a block's tail or an `if`'s / `match`'s arms coerce to it
-        // (they waited for it, `ref_expect`).
+        // Borrow operand gets sized referent as expected type (rule 780).
         if self.is_infer(sa)
             && !self.is_infer(sb)
             && !matches!(self.kind(sb), tk::SLICE | tk::STR | tk::DYN | tk::PARAM)
@@ -820,51 +734,22 @@ impl Chk<'_> {
             self.unify_now(a, b);
             return self.fire_coerce(i);
         }
-        // `&?X` to `&dyn Trait` / `&[T]` / `&CStr`: an unsize or a deref coercion needs the source type (a
-        // projection still to normalize, `&metadata(ptr)`, a binding of a match arm whose scrutinee is not
-        // known yet, `f(&s)` with `s: CString`); unifying now would make the source the target. rustc has
-        // checked the source before it coerces. Also through the first half of phase 1 (rule 704), where the
-        // closure bodies that waited for their return types decide them first: `let joined = lits.map(|lit|
-        // ..).collect::<Option<Vec<_>>>()..join(" ")` over `v.iter().map(|x| x)` (displaydoc's `display`)
-        // knows `joined` only after the inner closure's body met its return type; `&joined` to `&str` made it
-        // a `str`.
+        // Unsize/deref coercion needs source pointee first (through phase 0, `pat_hold` rule 704, or pending coerce).
         if self.is_infer(sa) && !self.is_infer(sb) {
             if self.phase == 0 || self.pat_hold {
                 return Fire::Wait;
             }
-            // If an assignment or other coercion in this body is still waiting to decide `sa` (`own = make(); &own`
-            // coerced to `&[u32]`), let that coercion bind `sa` first so deref coercion runs instead of unifying `sa`
-            // with `sb`.
-            if self.phase == 1 {
-                let mut k = 0;
-                while let Some(j) = self.body_item(p.body, k) {
-                    k += 1;
-                    let q = self.pend[j];
-                    if j != i && q.alive && q.kind == pk::COERCE && self.shallow(q.b) == sa {
-                        return Fire::Wait;
-                    }
-                }
+            if self.phase == 1 && self.has_live_pend(p.body, |s, j, q| j != i && q.kind == pk::COERCE && s.shallow(q.b) == sa) {
+                return Fire::Wait;
             }
         }
-        // Both pointees unknown (`&mut e.left` coerced to `attr_target: &mut ?E` before `e` and `e.left` are typed, as
-        // in `syn::stmt::parsing::stmt_expr`): wait for the pointees so deref/unsize coercion runs instead of unifying
-        // `?F = ?E` (`Box<Expr>` with `Expr`) without dereferencing `Box`.
         if self.phase == 0 && sa != sb && self.is_unresolved_var(sa) && self.is_unresolved_var(sb) {
             return Fire::Wait;
         }
-        // A constructor argument `&[T; N]` coerced to `&?B` (`Cow::Borrowed(&[])`) waits in phase 0 for an expected
-        // pointee (e.g. `[FontVariation]` from an enclosing `Self::List(...)`) so array-to-slice unsizing runs before
-        // `?B` locks onto `[?T; 0]`. `release_first_waits` releases it if no expectation arrives.
         if p.c == cm::EXPECT && self.is_infer(sb) && self.phase == 0 && self.kind(sa) == tk::ARRAY {
             return Fire::Wait;
         }
-        // A call whose output holds this input's pointee `?T`, in an expected position whose type comes later (rule
-        // 782): its output meets the expected type first (`Err(Clone::clone(&*b))` with `b: Box<Box<String>>`
-        // against a `String` clones the `String`), so the argument waits while its source only derefs or unsizes to
-        // it. (An expected type known when the call fires decided `?T` there, rule 720: `let b: Big = mem::take(&mut
-        // n.left)` with `left: Box<Big>`.) Not when the pointee is a pointer to something unsized:
-        // `mem::replace(&mut self.0, Box::new(()))` with `self.0: Box<dyn Any + Send>` in std's
-        // `RewrapBox::take_box`; its `?T` is the box.
+        // Rule 782 / rule 720: expected call whose output holds this input's pointee `?T` waits for the output.
         if matches!(p.c, cm::POINTEE_OUT | cm::POINTEE_SHARED_OUT)
             && self.is_infer(sb)
             && self.phase == 0
@@ -875,12 +760,6 @@ impl Chk<'_> {
         {
             return Fire::Wait;
         }
-        // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
-        // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
-        // this is a deref coercion; unifying now would make `?T` the guard. A source pointee not known yet waits
-        // too, for it may deref: in `mem::replace(&mut x.ast, Ast::Empty(..))` (regex-syntax's `Ast` drop) the
-        // field is typed after the call fires, and unifying made `?T` the field's `Box<Ast>`, so `replace`
-        // wrote a 16-byte `Ast` over the 8-byte box.
         if matches!(p.c, cm::SHARED_POINTEE | cm::POINTEE_SHARED_OUT)
             && self.is_infer(sb)
             && self.phase == 0
@@ -888,58 +767,38 @@ impl Chk<'_> {
         {
             return Fire::Wait;
         }
-        // A struct unsizing (`&S<A16>` to `&S<dyn Tr>`): it waits for the source's tail (a struct literal's
-        // fields are typed after the borrow meets its target), then only the parts outside the tail unify.
         if self.phase == 0 && self.struct_unsize_waits(sa, sb) {
             return Fire::Wait;
         }
         if self.is_struct_unsize(sa, sb) {
             self.struct_unsize_unify(bi, sa, sb);
-            self.record_reborrow(p.node, m);
-            self.record_adj(p.node, Adj::Unsize);
+            self.record_reborrow_unsize(p.node, m);
             return Fire::Done;
         }
-        // About to decide the target pointee from the source's: what this body's obligations bound before
-        // this argument goes in first (`T: Borrow<?Q>` selected `?Q = T`, so `&&T` derefs to `&T` in
-        // `set.contains(&small_next)`), as rule 32 drains before taking the source's type.
+        // Drain this body's equalities before letting the source decide `?B` (rule 32).
         if self.is_infer(sb) && self.phase == 0 {
-            let n = self.inf.own_drains;
-            self.inf.drain_own(&mut self.s.tcx);
-            let nb = self.shallow(b);
-            if self.inf.own_drains != n && !self.is_infer(nb) {
+            if self.drain_own_resolves(b) {
                 return self.fire_coerce(i);
             }
-            // A pointee a pending projection decides (`x = &[S(3)]` where `x` is `&arr[..]`, the `Index`
-            // output not normalized yet): rustc knows it is `[S]` and unsizes.
+            let nb = self.shallow(b);
             if self.is_infer(nb) && self.proj_decides(p.body, nb) {
                 return Fire::Wait;
             }
         }
         if self.is_upcast(sa, sb) {
-            self.record_reborrow(p.node, m);
-            self.record_adj(p.node, Adj::Unsize);
+            self.record_reborrow_unsize(p.node, m);
             return Fire::Done;
         }
-        // `&(dyn Tr + Send)` to `&dyn Tr` (`&S<dyn Tr + Send>` to `&S<dyn Tr>`): the same pointer and vtable,
-        // a reborrow.
         if self.drops_autos(sa, sb) || (self.kind(sa) == tk::ADT && self.adt_drops_autos(sa, sb)) {
             self.record_reborrow(p.node, m);
             return Fire::Done;
         }
         let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
-        // A literal's class variable (`&22` as `&dyn Foo`) is never an object type: it unsizes (below), and
-        // the object's trait decides it (`unsize_hint`) or the fallback does.
         let lit_to_dyn = self.kind(sb) == tk::DYN && self.is_lit_var(sa);
-        // rustc's `coerce_borrowed_pointer` unifies the whole referent at each autoderef step, not its head: `&mut
-        // v` with `v: Box<Box<D>>` as `&mut Box<D>` derefs once (rule 1041). A head that matches but a referent that
-        // does not fit derefs when a later step fits.
+        // rustc's `coerce_borrowed_pointer` unifies the whole referent at each autoderef step (rule 1041).
         let top = self.heads_compatible(sa, sb) && (self.fits(sa, sb, 0) || !self.deref_fits(bi, sa, sb));
         if top && !arr_slice && !lit_to_dyn {
             if self.is_infer(sb) || self.is_infer(sa) {
-                // The target pointee (or, from phase 1 on, the source's) is decided here: the next sites of
-                // this round see it, as rustc checks arguments in order (the drain takes the last pair first:
-                // `let mut g = Default::default(); m.fill(&mut g); m.take(&g)` made `g` the `[Id]` of `take`'s
-                // `&[Id]`, not `fill`'s `Vec<Id>`; clap's `_do_parse`).
                 self.unify_now(a, b);
             } else {
                 self.unify(a, b);
@@ -947,48 +806,42 @@ impl Chk<'_> {
             self.record_reborrow(p.node, m);
             return Fire::Done;
         }
-        // Unsize: `&[T; N]` to `&[T]`, `&T` to `&dyn Trait`.
         if arr_slice {
-            let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
-            self.unify(ea, eb);
-            self.record_reborrow(p.node, m);
-            self.record_adj(p.node, Adj::Unsize);
+            self.unify_array_slice(sa, sb);
+            self.record_reborrow_unsize(p.node, m);
             return Fire::Done;
         }
         if self.kind(sb) == tk::DYN {
             self.unsize_hint(bi, sa, sb);
-            self.record_reborrow(p.node, m);
-            self.record_adj(p.node, Adj::Unsize);
+            self.record_reborrow_unsize(p.node, m);
             return Fire::Done;
         }
         // Deref coercion: step through `a` until a head matches `b`.
         let mut cur = self.resolve(sa);
         let mut steps = vec![Adj::Deref { overloaded: false }];
-        // (Up to rustc's recursion limit's order: `&&&&&&&&&&&&str` to `&str` in `spec_to_string`.)
         for _ in 0..64 {
             let Some((n, ov)) = self.deref_step(bi, cur) else { break };
             let n = self.resolve(n);
             let sn = self.shallow(n);
-            // A step that reaches a type not known yet (`&mut g` with `g: ScopeGuard<?T, F>`, its `Target` `?T`): rustc
-            // has checked the statement that made the source first, so the coercion waits for it (rule 1049); unifying
-            // made `?T` the target's pointee (`[u8]` where `guard(dst.as_bytes_mut(), ..)` gives `&mut [u8]`).
+            // Wait for an unresolved deref target (rule 1049).
             if self.is_unresolved_var(sn) && (self.phase == 0 || self.pat_hold) {
                 return Fire::Wait;
             }
             steps.push(Adj::Deref { overloaded: ov });
-            if self.heads_compatible(sn, sb) && (self.fits(sn, sb, 0) || !self.deref_fits(bi, sn, sb)) {
+            let matched = if self.heads_compatible(sn, sb) && (self.fits(sn, sb, 0) || !self.deref_fits(bi, sn, sb)) {
                 self.unify(n, b);
+                Some(false)
+            } else if self.kind(sn) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                self.unify_array_slice(sn, sb);
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(unsize) = matched {
                 steps.push(Adj::Borrow { mutable: m });
-                for s in steps {
-                    self.record_adj(p.node, s);
+                if unsize {
+                    steps.push(Adj::Unsize);
                 }
-                return Fire::Done;
-            }
-            if self.kind(sn) == tk::ARRAY && self.kind(sb) == tk::SLICE {
-                let (ea, eb) = (self.ent(sn)[1], self.ent(sb)[1]);
-                self.unify(ea, eb);
-                steps.push(Adj::Borrow { mutable: m });
-                steps.push(Adj::Unsize);
                 for s in steps {
                     self.record_adj(p.node, s);
                 }
@@ -996,8 +849,7 @@ impl Chk<'_> {
             }
             cur = sn;
         }
-        self.unify(from, to);
-        Fire::Done
+        self.unify_coerce(from, to)
     }
 
     /// Whether a deref step of `t` (one or more, as `coerce_ref_ref` takes them) fits the target pointee `to`, or
@@ -1034,28 +886,19 @@ impl Chk<'_> {
         {
             return Fire::Wait;
         }
-        // `&mut []` to `*mut [T]`: the reborrow unsized from array to slice (as `&[T; N]` to `&[T]`), then the
-        // reference to raw pointer.
         if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
-            let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
-            self.unify(ea, eb);
-            self.record_reborrow(p.node, fk == tk::REF_MUT);
-            self.record_adj(p.node, Adj::Unsize);
+            self.unify_array_slice(sa, sb);
+            self.record_reborrow_unsize(p.node, fk == tk::REF_MUT);
         } else if self.kind(sb) == tk::DYN
             && ((self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa))) || self.is_upcast(sa, sb))
         {
-            // `&T` to `*const dyn Tr` (and `&dyn Sub` to `*const dyn Super`): the reference unsizes, then
-            // becomes the raw pointer.
             if self.kind(sa) != tk::DYN {
                 self.unsize_hint(bi, sa, sb);
             }
-            self.record_reborrow(p.node, fk == tk::REF_MUT);
-            self.record_adj(p.node, Adj::Unsize);
+            self.record_reborrow_unsize(p.node, fk == tk::REF_MUT);
         } else if self.is_struct_unsize(sa, sb) {
-            // `&S<A>` to `*const S<dyn Tr>`.
             self.struct_unsize_unify(bi, sa, sb);
-            self.record_reborrow(p.node, fk == tk::REF_MUT);
-            self.record_adj(p.node, Adj::Unsize);
+            self.record_reborrow_unsize(p.node, fk == tk::REF_MUT);
         } else {
             self.unify(a, b);
         }
@@ -1146,10 +989,7 @@ impl Chk<'_> {
         if !self.drops_autos(a0, b0) {
             return false;
         }
-        for k in 1..n {
-            let (x, y) = (self.list_ref(ef[2])[k], self.list_ref(et[2])[k]);
-            self.unify(x, y);
-        }
+        self.unify_list_range(ef[2], et[2], 1, n);
         true
     }
 
@@ -1199,21 +1039,8 @@ impl Chk<'_> {
             let st = w.impls[w.tent[i as usize][2] as usize].self_ty;
             match tcx.kind(st) {
                 tk::ADT => defs.push(tcx.ent(st)[1]),
-                tk::REF
-                | tk::REF_MUT
-                | tk::PTR_CONST
-                | tk::PTR_MUT
-                | tk::SLICE
-                | tk::STR
-                | tk::ARRAY
-                | tk::TUPLE
-                | tk::INT
-                | tk::UINT
-                | tk::FLOAT
-                | tk::BOOL
-                | tk::CHAR
-                | tk::FN_PTR
-                | tk::DYN => {}
+                tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::SLICE | tk::STR | tk::ARRAY
+                | tk::TUPLE | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::FN_PTR | tk::DYN => {}
                 _ => return None,
             }
         }
@@ -1269,30 +1096,23 @@ impl Chk<'_> {
         let adt = self.adt_of(d);
         let facts = self.f;
         let fields: &[u32] = facts.fields.get(&d).map_or(&[], Vec::as_slice);
+        let mut norm_field = |f: u32| {
+            let raw = self.w.ty_of[f as usize];
+            let t = if args.is_empty() || self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                raw
+            } else {
+                self.s.tcx.subst(raw, args)
+            };
+            self.norm_aliases(bi, t)
+        };
         let ins = if fields.len() <= 8 {
             let mut buf = [0u32; 8];
             for (j, &f) in fields.iter().enumerate() {
-                let raw = self.w.ty_of[f as usize];
-                let t = if args.is_empty() || self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
-                    raw
-                } else {
-                    self.s.tcx.subst(raw, args)
-                };
-                buf[j] = self.norm_aliases(bi, t);
+                buf[j] = norm_field(f);
             }
             crate::sig::SigIns::Inline(buf, fields.len() as u8)
         } else {
-            let mut v = Vec::with_capacity(fields.len());
-            for &f in fields {
-                let raw = self.w.ty_of[f as usize];
-                let t = if args.is_empty() || self.s.tcx.arg_flags(raw) & concorde_ty::consts::tf::HAS_PARAM == 0 {
-                    raw
-                } else {
-                    self.s.tcx.subst(raw, args)
-                };
-                v.push(self.norm_aliases(bi, t));
-            }
-            crate::sig::SigIns::Heap(v)
+            crate::sig::SigIns::Heap(fields.iter().map(|&f| norm_field(f)).collect())
         };
         let out = self.adt(adt, args);
         Some((ins, out))
@@ -1309,35 +1129,22 @@ impl Chk<'_> {
         }
         let mut ra_stack = [0u32; 8];
         let ra_heap: Vec<u32>;
-        let mut concrete = true;
         let ra: &[u32] = if n_args <= 8 {
             for j in 0..n_args {
                 let t = self.list_ref(e[2])[j];
-                let r = if t == concorde_ty::consts::UNSET || t == NONE {
-                    concrete = false;
-                    t
-                } else if self.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_INFER == 0 {
-                    t
-                } else {
-                    let r = self.resolve(t);
-                    if self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER != 0 {
-                        concrete = false;
-                    }
-                    r
-                };
-                ra_stack[j] = r;
+                ra_stack[j] = self.resolve_if_infer(t);
             }
             &ra_stack[..n_args]
         } else {
             let args = self.list(e[2]);
             ra_heap = self.resolved(&args);
-            concrete = ra_heap.iter().all(|&r| {
-                r != concorde_ty::consts::UNSET
-                    && r != NONE
-                    && self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER == 0
-            });
             &ra_heap
         };
+        let concrete = ra.iter().all(|&r| {
+            r != concorde_ty::consts::UNSET
+                && r != NONE
+                && self.s.tcx.arg_flags(r) & concorde_ty::consts::tf::HAS_INFER == 0
+        });
         let pkey = if concrete {
             let k = self.oblig_ok_key(bi, e[1], ra, e[2]);
             if let Some(k) = k
@@ -1358,24 +1165,12 @@ impl Chk<'_> {
         let res = self.solve_proj_resolved(bi, e[1], ra);
         match res {
             Ok(term) => {
-                // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
-                // rigid one (the alias itself) is the answer.
-                // The same item on other arguments is no answer yet (`<Filter<I, P> as Iterator>::Item` is `<I as
-                // Iterator>::Item`, which an item bound may normalize: gimli's `RegisterRuleMap::from_iter`).
                 let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1] && {
                     let tl = self.ent(term)[2];
                     let tn = self.list_ref(tl).len();
                     tn == ra.len() && (0..tn).all(|j| {
                         let a = self.list_ref(tl)[j];
-                        let ar = if a == concorde_ty::consts::UNSET
-                            || a == NONE
-                            || self.s.tcx.arg_flags(a) & concorde_ty::consts::tf::HAS_INFER == 0
-                        {
-                            a
-                        } else {
-                            self.resolve(a)
-                        };
-                        ar == ra[j]
+                        self.resolve_if_infer(a) == ra[j]
                     })
                 };
                 if let Some(k) = pkey {
@@ -1440,10 +1235,7 @@ impl Chk<'_> {
                 // this source's.
                 if self.is_unresolved_var(fp)
                     && b.kind[x as usize] == k::E_CAST
-                    && self.by_body[bi].iter().any(|&j| {
-                        let q = &self.pend[j as usize];
-                        q.alive && q.node == base + x && q.kind == pk::CAST
-                    })
+                    && self.has_live_pend(p.body, |_, _, q| q.node == base + x && q.kind == pk::CAST)
                 {
                     return Fire::Wait;
                 }
@@ -1502,14 +1294,9 @@ impl Chk<'_> {
             if self.kind(from) == tk::FN_DEF
                 && (self.s.tcx.arg_flags(from) & infer != 0 || self.s.tcx.flags(target) & infer != 0)
             {
-                let e = self.ent(from);
-                let (mut args_stack, mut args_heap) = ([0u32; 8], Vec::new());
-                let args = crate::fire_call::copy_list(self.list_ref(e[2]), &mut args_stack, &mut args_heap);
-                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
-                let sig = if ctor { self.ctor_sig(bi, e[1], args) } else { self.inst_sig(bi, e[1], args) };
                 let lt_id = self.ent(target)[1];
                 let lt_len = self.list_ref(lt_id).len();
-                if let Some((ins, out)) = sig
+                if let Some((ins, out)) = self.fn_def_sig(bi, from)
                     && ins.len() + 2 == lt_len
                 {
                     for (j, &x) in ins.iter().chain([out].iter()).enumerate() {
@@ -1566,8 +1353,7 @@ impl Chk<'_> {
                 {
                     let (sf, st) = (self.shallow(fa), self.shallow(ta));
                     if self.kind(sf) == tk::ARRAY && self.kind(st) == tk::SLICE {
-                        let (fe, te) = (self.ent(sf)[1], self.ent(st)[1]);
-                        self.unify(fe, te);
+                        self.unify_array_slice(sf, st);
                     }
                 }
             }
@@ -1618,54 +1404,31 @@ impl Chk<'_> {
         };
         let t = self.ty[p.node as usize];
         self.unify(t, arg0);
-        // The target (a closure's return type) not known yet: its error type meets the operand's once it is, as
-        // rustc's `FromResidual` obligation waits for it (winnow's `dispatch!` closure: `peek(any).parse_next(i)?`
-        // with the closure's `Result<_, ErrMode<ContextError>>` from its match arms; rule 701).
-        if e[1] == self.lang.result && self.phase == 0 && self.has_vars(arg1) {
-            let ret = self.try_target_of(bi, n);
-            if self.is_unresolved_var(ret) {
-                return Fire::Wait;
-            }
-        }
-        // rustc's `?` is a `match` whose `Break` arm returns: its type is a diverging variable, so an output nothing
-        // else decides (`Err(())?;`) falls back to `()`.
-        if self.is_unresolved_var(arg0) {
-            self.diverging.push((arg0, bi as u32));
-        }
         if e[1] == self.lang.result {
             let ret = self.try_target_of(bi, n);
+            // Wait in phase 0 for enclosing closure's return type (rule 701).
+            if self.phase == 0 && self.has_vars(arg1) && self.is_unresolved_var(ret) {
+                return Fire::Wait;
+            }
             let r = self.shallow(ret);
             let re = self.ent(r);
             if re[0] == tk::ADT && re[1] == self.lang.result {
-                let ra1 = self.list_ref(re[2])[1];
-                let ev = self.shallow(ra1);
-                if self.is_infer(ev) {
-                    // Wait in phase 0 for an outer expectation on a closure's `Result<_, ?E>` return type (`let write
-                    // = || { write!(..)?; Ok(()) }; write()` returning `Result<(), EmitterError>`) before defaulting
-                    // `?E` to the operand's error type.
+                let ev = self.shallow(self.list_ref(re[2])[1]);
+                if self.is_infer(ev) || self.has_vars(arg1) {
                     if self.phase == 0 {
                         return Fire::Wait;
                     }
-                    self.unify(ev, arg1);
-                } else if self.has_vars(arg1) {
-                    // Wait through phase 0 before emitting `F: From<?E>`: if an operand's own bounds (e.g.
-                    // `F: FnMut(..) -> Result<T, E>` in gimli's `DwarfPackage::load`) bind `?E = E`, emitting
-                    // `E: From<?E>` prematurely hits a `where E: From<Error>` param-env clause and binds `?E = Error`.
-                    if self.phase == 0 {
-                        return Fire::Wait;
-                    }
-                    // The operand's error type (or a wrapper like `WithSpan<?E2>` in naga's `validate_call`) still
-                    // holds inference variables while the function's is known: `?` converts through `F: From<E>`
-                    // (rustc's `FromResidual` impl for `Result`), whose selection decides `E` when one impl applies
-                    // (serde's `missing_field(..)?` in a derived `visit_map`: `E` is `__A::Error` through `impl<T>
-                    // From<T> for T`).
-                    let from = self.lang.from;
-                    if from != u32::MAX {
+                    if self.is_infer(ev) {
+                        self.unify(ev, arg1);
+                    } else if self.lang.from != u32::MAX {
                         let l = self.s.tcx.intern_list(&[ev, arg1]);
-                        self.push(pk::OBLIG, bi, NONE, from, l, 0);
+                        self.push(pk::OBLIG, bi, NONE, self.lang.from, l, 0);
                     }
                 }
             }
+        }
+        if self.is_unresolved_var(arg0) {
+            self.diverging.push((arg0, bi as u32));
         }
         Fire::Done
     }
@@ -1682,18 +1445,17 @@ impl Chk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ast::{Body, NONE, k};
-    use crate::cx::{Chk, Lang};
+    use crate::ast::{Body, NONE, k, lit};
+    use crate::cx::{Adj, Chk, Lang};
     use crate::exec::Verdict;
-    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, impl_rec, push};
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec, push};
     use concorde_resolve::consts::{dk, res};
     use concorde_ty::consts::{fnh, tf, tk, ty};
     use concorde_ty::solve_cpu::world::NS_VALUE;
     use concorde_ty::solve_cpu::{Solver, simp_of};
 
-    /// Regression for `objc2::declare_class!` (`winit::platform_impl::macos::app_state::ApplicationDelegate`):
-    /// `Self::method as extern "C" fn(_, _, _) -> _` must wait in `fire_cast` while `Self::method` is still pending
-    /// `pk::PATHREL` (`tk::INFER`), then unify all 4 `_` holes once `Self::method` resolves to `tk::FN_DEF`.
+    /// Regression for `objc2::declare_class!`: `Self::method as extern "C" fn(_, _, _) -> _` must wait in
+    /// `fire_cast` while `Self::method` is pending `pk::PATHREL`, then unify all 4 `_` holes.
     #[test]
     fn pathrel_method_cast_to_fn_ptr_with_infer_holes() {
         let mut tcx = base_tcx();
@@ -1705,17 +1467,10 @@ mod tests {
         let reg_ty = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=struct App, 2=impl App, 3=fn App::handler(u8, u16, u32) -> bool, 4=fn App::register()
         let sym_handler = 0u32;
         let mut w = empty_world(5);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::STRUCT, 0, 0);
-        w.defs[2] = def(dk::IMPL, 0, 0);
-        w.ty_of[2] = app_ty;
-        w.defs[3] = def(dk::ASSOC_FN, 2, sym_handler);
-        w.ty_of[3] = method_ty;
-        w.defs[4] = def(dk::ASSOC_FN, 2, 1);
-        w.ty_of[4] = reg_ty;
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::IMPL, 0, 0), def(dk::ASSOC_FN, 2, sym_handler), def(dk::ASSOC_FN, 2, 1)];
+        (w.ty_of[2], w.ty_of[3], w.ty_of[4]) = (app_ty, method_ty, reg_ty);
         let simp = simp_of(&tcx, app_ty);
         w.impls.push(impl_rec(2, NONE, app_ty, simp, 0));
         w.assoc.insert((2, NS_VALUE | sym_handler), 3);
@@ -1724,28 +1479,24 @@ mod tests {
         f.syms = vec!["handler".into(), "register".into()];
         f.inherent.insert(simp, vec![0]);
 
-        // `fn register() { Self::handler as extern "C" fn(_, _, _) -> _; }`
-        let mut b = Body { def: 4, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_SEMI, 0, 0, blk);
-        let cast_n = push(&mut b, k::E_CAST, 0, 0, stmt);
-        let self_handler = push(&mut b, k::E_PATH, 0, 0, cast_n);
-        b.res[self_handler as usize] = res::make(res::SELF_TY_ALIAS, 2);
-        b.rest[self_handler as usize] = 1;
-        let seg_handler = push(&mut b, k::PATH_SEG, 0, sym_handler, self_handler);
-        close(&mut b, seg_handler);
-        close(&mut b, self_handler);
-        let fn_ptr_ty = push(&mut b, k::TY_FN, k::F_EXTERN | k::F_HAS_RET, NONE, cast_n);
-        for _ in 0..4 {
-            let hole = push(&mut b, k::TY_INFER, 0, 0, fn_ptr_ty);
-            close(&mut b, hole);
-        }
-        for n in [fn_ptr_ty, cast_n, stmt, blk, fn_n] {
-            close(&mut b, n);
-        }
+        let mut cast_n = 0;
+        let b = Ast::fn_body(4, 1, 0, |a, blk, _| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, stmt| {
+                cast_n = a.wrap(k::E_CAST, 0, 0, stmt, |a, c| {
+                    a.wrap(k::E_PATH, 0, 0, c, |a, p| {
+                        a.0.res[p as usize] = res::make(res::SELF_TY_ALIAS, 2);
+                        a.0.rest[p as usize] = 1;
+                        a.node(k::PATH_SEG, 0, sym_handler, p);
+                    });
+                    a.wrap(k::TY_FN, k::F_EXTERN | k::F_HAS_RET, NONE, c, |a, fp| {
+                        for _ in 0..4 {
+                            a.node(k::TY_INFER, 0, 0, fp);
+                        }
+                    });
+                    c
+                });
+            });
+        });
 
         let lang = Lang::new(&f);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
@@ -1757,45 +1508,37 @@ mod tests {
         assert_eq!(chk.s.tcx.flags(cast_ty) & tf::HAS_INFER, 0);
     }
 
-    /// Regression for `naga::valid::function::validate_call`:
-    /// `Result<i32, Wrap<?E>>?` inside `fn() -> Result<i32, Wrap<u32>>` must emit `Wrap<u32>: From<Wrap<?E>>`
-    /// even though `Wrap<?E>` is an ADT containing an inference variable rather than a bare `tk::INFER`.
+    /// Regression for `naga`: `Result<i32, Wrap<?E>>?` inside `fn() -> Result<i32, Wrap<u32>>` must emit
+    /// `Wrap<u32>: From<Wrap<?E>>` even though `Wrap<?E>` is an ADT containing an inference variable.
     #[test]
     fn try_result_with_wrapped_infer_err_emits_from_oblig() {
         let mut tcx = base_tcx();
         let (i32_ty, u32_ty) = (ty::INT0 + 2, ty::UINT0 + 2);
         let p0 = tcx.mk(tk::PARAM, 0, 0);
-        let wrap_p0 = tcx.adt(2, &[p0]);
-        let wrap_u32 = tcx.adt(2, &[u32_ty]);
-        let res_p0 = tcx.adt(1, &[i32_ty, wrap_p0]);
-        let res_u32 = tcx.adt(1, &[i32_ty, wrap_u32]);
+        let (wrap_p0, wrap_u32) = (tcx.adt(2, &[p0]), tcx.adt(2, &[u32_ty]));
+        let (res_p0, res_u32) = (tcx.adt(1, &[i32_ty, wrap_p0]), tcx.adt(1, &[i32_ty, wrap_u32]));
         let from_tref = tcx.intern_list(&[p0, p0]);
-        let make_sig = fn_sig(&mut tcx, &[], res_p0);
-        let test_sig = fn_sig(&mut tcx, &[], res_u32);
+        let (make_sig, test_sig) = (fn_sig(&mut tcx, &[], res_p0), fn_sig(&mut tcx, &[], res_u32));
         tcx.freeze();
 
-        // Defs: 0=mod, 1=enum Result<T, E>, 2=struct Wrap<E>, 3=trait From<T>, 4=impl<T> From<T> for T,
-        //       5=fn make<E>() -> Result<i32, Wrap<E>>, 6=fn test() -> Result<i32, Wrap<u32>>,
-        //       7=variant Result::Ok, 8=field Ok.0 (Param(0))
         let mut w = empty_world(9);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::ENUM, 0, 0);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::ENUM, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::VARIANT, 1, 0),
+            def(dk::FIELD, 7, 0),
+        ];
         (w.gen_total[1], w.gen_own[1]) = (2, 2);
-        w.defs[2] = def(dk::STRUCT, 0, 0);
         (w.gen_total[2], w.gen_own[2]) = (1, 1);
-        w.defs[3] = def(dk::TRAIT, 0, 0);
         w.gen_total[3] = 2;
-        w.defs[4] = def(dk::IMPL, 0, 0);
         (w.gen_total[4], w.gen_own[4], w.impl_trait[4], w.ty_of[4]) = (1, 1, 3, p0);
-        w.defs[5] = def(dk::FN, 0, 0);
         (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (1, 1, make_sig);
-        w.defs[6] = def(dk::FN, 0, 0);
-        w.ty_of[6] = test_sig;
-        w.defs[7] = def(dk::VARIANT, 1, 0);
-        w.gen_total[7] = 2;
-        w.defs[8] = def(dk::FIELD, 7, 0);
-        w.ty_of[8] = p0;
-
+        (w.ty_of[6], w.gen_total[7], w.ty_of[8]) = (test_sig, 2, p0);
         let simp_blanket = simp_of(&tcx, p0);
         w.impls.push(impl_rec(4, 3, p0, simp_blanket, from_tref));
         w.tent = vec![[3, simp_blanket, 0]];
@@ -1805,24 +1548,17 @@ mod tests {
         f.ctor[7] = 1;
         f.fields.insert(7, vec![8]);
 
-        // `fn test() -> Result<i32, Wrap<u32>> { Ok(make()?) }`
-        let mut b = Body { def: 6, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
-        let ok_call = push(&mut b, k::E_CALL, 0, 0, stmt);
-        let ok_path = push(&mut b, k::E_PATH, 0, 0, ok_call);
-        b.res[ok_path as usize] = res::make(res::DEF, 7);
-        close(&mut b, ok_path);
-        let try_n = push(&mut b, k::E_TRY, 0, 0, ok_call);
-        let make_call = push(&mut b, k::E_CALL, 0, 0, try_n);
-        let make_path = push(&mut b, k::E_PATH, 0, 0, make_call);
-        b.res[make_path as usize] = res::make(res::DEF, 5);
-        for n in [make_path, make_call, try_n, ok_call, stmt, blk, fn_n] {
-            close(&mut b, n);
-        }
+        let mut make_call = 0;
+        let b = Ast::fn_body(6, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                a.wrap(k::E_CALL, 0, 0, st, |a, ok| {
+                    a.def_path(ok, 7);
+                    a.wrap(k::E_TRY, 0, 0, ok, |a, tr| {
+                        make_call = a.wrap(k::E_CALL, 0, 0, tr, |a, mc| { a.def_path(mc, 5); mc });
+                    });
+                });
+            });
+        });
 
         let mut lang = Lang::new(&f);
         (lang.result, lang.from) = (1, 3);
@@ -1833,20 +1569,15 @@ mod tests {
         assert_eq!(typed[0].ty[make_call as usize], res_u32, "`make()?` must bind `?E = u32` inside `Wrap<?E>` via `From`");
     }
 
-    /// Regressions for `alloc::vec::in_place_collect::{impl#1}::from_iter` (fn-item reification through `const { if .. }`)
-    /// and `core::char::methods::encode_utf16_raw` (nested diverging tail `E_BLOCK` propagating `never_to`).
+    /// Regressions for fn-item reification through `const { if .. }` and nested diverging tail `E_BLOCK` propagating `never_to`.
     #[test]
     fn const_block_if_reifies_fn_items_and_nested_never_block_propagates() {
-        use crate::ast::lit;
-        use crate::cx::Adj;
-
         let mut tcx = base_tcx();
         let fn_ptr = fn_sig(&mut tcx, &[], ty::UNIT);
         let div_sig = fn_sig(&mut tcx, &[], ty::NEVER);
         let test_sig = fn_sig(&mut tcx, &[], fn_ptr);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=fn f1(), 2=fn f2(), 3=fn diverge() -> !, 4=fn test() -> fn()
         let mut w = empty_world(5);
         w.defs[0] = def(dk::MOD, NONE, 0);
         for d in 1..=4 {
@@ -1855,53 +1586,46 @@ mod tests {
         (w.ty_of[1], w.ty_of[2], w.ty_of[3], w.ty_of[4]) = (fn_ptr, fn_ptr, div_sig, test_sig);
         let f = empty_facts(&w);
 
-        // `fn test() -> fn() { if true {} else { { diverge() } }; const { if true { f1 } else { f2 } } }`
-        let mut b = Body { def: 4, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let body_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-
-        let s1 = push(&mut b, k::STMT_SEMI, 0, 0, body_blk);
-        let if_div = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, s1);
-        let c1 = push(&mut b, k::E_LIT, 0, 0, if_div);
-        b.lit[c1 as usize] = lit::BOOL;
-        close(&mut b, c1);
-        let unit_arm = push(&mut b, k::E_BLOCK, 0, 0, if_div);
-        close(&mut b, unit_arm);
-        let outer_div = push(&mut b, k::E_BLOCK, 0, 0, if_div);
-        let outer_div_st = push(&mut b, k::STMT_EXPR, 0, 0, outer_div);
-        let inner_div = push(&mut b, k::E_BLOCK, 0, 0, outer_div_st);
-        let inner_div_st = push(&mut b, k::STMT_EXPR, 0, 0, inner_div);
-        let div_call = push(&mut b, k::E_CALL, 0, 0, inner_div_st);
-        let div_path = push(&mut b, k::E_PATH, 0, 0, div_call);
-        b.res[div_path as usize] = res::make(res::DEF, 3);
-        for n in [div_path, div_call, inner_div_st, inner_div, outer_div_st, outer_div, if_div, s1] {
-            close(&mut b, n);
-        }
-
-        let tail_st = push(&mut b, k::STMT_EXPR, 0, 0, body_blk);
-        let const_blk = push(&mut b, k::E_BLOCK, k::F_CONST, 0, tail_st);
-        let const_st = push(&mut b, k::STMT_EXPR, 0, 0, const_blk);
-        let if_fn = push(&mut b, k::E_IF, k::F_HAS_ELSE, 0, const_st);
-        let c2 = push(&mut b, k::E_LIT, 0, 0, if_fn);
-        b.lit[c2 as usize] = lit::BOOL;
-        close(&mut b, c2);
-        let mut arm_fn = |d: u32| {
-            let arm = push(&mut b, k::E_BLOCK, 0, 0, if_fn);
-            let st = push(&mut b, k::STMT_EXPR, 0, 0, arm);
-            let p = push(&mut b, k::E_PATH, 0, 0, st);
-            b.res[p as usize] = res::make(res::DEF, d);
-            for n in [p, st, arm] {
-                close(&mut b, n);
-            }
-            (arm, p)
-        };
-        let (arm1, f1_path) = arm_fn(1);
-        let (arm2, f2_path) = arm_fn(2);
-        for n in [if_fn, const_st, const_blk, tail_st, body_blk, fn_n] {
-            close(&mut b, n);
-        }
+        let (mut outer_div, mut inner_div, mut div_call, mut arm1, mut arm2, mut f1_path, mut f2_path) =
+            (0, 0, 0, 0, 0, 0, 0);
+        let b = Ast::fn_body(4, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, s1| {
+                a.wrap(k::E_IF, k::F_HAS_ELSE, 0, s1, |a, if_d| {
+                    a.lit(if_d, lit::BOOL, 0);
+                    a.node(k::E_BLOCK, 0, 0, if_d);
+                    outer_div = a.wrap(k::E_BLOCK, 0, 0, if_d, |a, ob| {
+                        a.wrap(k::STMT_EXPR, 0, 0, ob, |a, os| {
+                            inner_div = a.wrap(k::E_BLOCK, 0, 0, os, |a, ib| {
+                                a.wrap(k::STMT_EXPR, 0, 0, ib, |a, is| {
+                                    div_call = a.wrap(k::E_CALL, 0, 0, is, |a, c| { a.def_path(c, 3); c });
+                                });
+                                ib
+                            });
+                        });
+                        ob
+                    });
+                });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, ts| {
+                a.wrap(k::E_BLOCK, k::F_CONST, 0, ts, |a, cb| {
+                    a.wrap(k::STMT_EXPR, 0, 0, cb, |a, cs| {
+                        a.wrap(k::E_IF, k::F_HAS_ELSE, 0, cs, |a, if_f| {
+                            a.lit(if_f, lit::BOOL, 0);
+                            let arm_fn = |a: &mut Ast, d: u32| {
+                                let mut p = 0;
+                                let arm = a.wrap(k::E_BLOCK, 0, 0, if_f, |a, ab| {
+                                    a.wrap(k::STMT_EXPR, 0, 0, ab, |a, st| { p = a.def_path(st, d); });
+                                    ab
+                                });
+                                (arm, p)
+                            };
+                            (arm1, f1_path) = arm_fn(a, 1);
+                            (arm2, f2_path) = arm_fn(a, 2);
+                        });
+                    });
+                });
+            });
+        });
 
         let lang = Lang::new(&f);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
@@ -1917,9 +1641,7 @@ mod tests {
         assert_eq!(typed[0].ty[div_call as usize], ty::NEVER, "leaf diverging call must remain !");
     }
 
-    /// Regression for `std::sys::platform_version::darwin::{parse_version_from_plist, string_version_key}`:
-    /// passing a non-mutating closure to `struct Deferred<F: FnMut()>(F)` must register `F: FnMut()` so
-    /// closure kind inference produces `FnMut` (1), matching rustc.
+    /// Passing a non-mutating closure to `struct Deferred<F: FnMut()>(F)` must register `F: FnMut()` -> `FnMut` (1).
     #[test]
     fn tuple_struct_ctor_fn_mut_bound_infers_closure_kind_fn_mut() {
         use concorde_ty::consts::pk as ppk;
@@ -1932,20 +1654,12 @@ mod tests {
         let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=struct Deferred<F: FnMut()>(F), 2=field 0: F, 3=trait FnMut<Args>, 4=fn test()
         let mut w = empty_world(5);
         w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fn_mut_args, b: 3 });
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::STRUCT, 0, 0);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::FIELD, 1, 0), def(dk::TRAIT, 0, 0), def(dk::FN, 0, 0)];
         (w.gen_total[1], w.gen_own[1], w.pred_first[1], w.pred_count[1]) = (1, 1, 0, 1);
-        w.defs[2] = def(dk::FIELD, 1, 0);
-        w.ty_of[2] = p0;
-        w.defs[3] = def(dk::TRAIT, 0, 0);
-        w.gen_total[3] = 2;
-        w.lang[3] = lk::FN_MUT as u8;
-        w.lang_def[lk::FN_MUT as usize - 1] = 3;
-        w.defs[4] = def(dk::FN, 0, 0);
-        w.ty_of[4] = test_sig;
+        (w.ty_of[2], w.gen_total[3], w.lang[3], w.lang_def[lk::FN_MUT as usize - 1], w.ty_of[4]) =
+            (p0, 2, lk::FN_MUT as u8, 3, test_sig);
 
         let mut f = empty_facts(&w);
         for name in ["m", "Deferred", "0", "FnMut", "test"] {
@@ -1954,29 +1668,22 @@ mod tests {
         f.ctor[1] = 1;
         f.fields.insert(1, vec![2]);
 
-        let mut b = Body { def: 4, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_SEMI, 0, 0, blk);
-        let call = push(&mut b, k::E_CALL, 0, 0, stmt);
-        let path = push(&mut b, k::E_PATH, 0, 0, call);
-        b.res[path as usize] = res::make(res::DEF, 1);
-        close(&mut b, path);
-        let cl = push(&mut b, k::E_CLOSURE, 0, 0, call);
-        let cl_body = push(&mut b, k::E_TUPLE, 0, 0, cl);
-        for n in [cl_body, cl, call, stmt, blk, fn_n] {
-            close(&mut b, n);
-        }
+        let mut cl = 0;
+        let b = Ast::fn_body(4, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, stmt| {
+                a.wrap(k::E_CALL, 0, 0, stmt, |a, call| {
+                    a.def_path(call, 1);
+                    cl = a.wrap(k::E_CLOSURE, 0, 0, call, |a, c| { a.node(k::E_TUPLE, 0, 0, c); c });
+                });
+            });
+        });
 
         let mut lang = Lang::new(&f);
         lang.fn_mut = 3;
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         assert_eq!(chk.cl_info.get(&cl).map(|i| i.kind), Some(1), "Deferred<F: FnMut()>(|| ()) must infer FnMut");
-        let (_, verdicts) = chk.typed_with_verdicts(false);
-        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(chk.typed_with_verdicts(false).1, vec![Verdict::Clean]);
     }
 
     #[test]
@@ -1984,22 +1691,15 @@ mod tests {
         let mut tcx = base_tcx();
         let empty = tcx.intern_list(&[]);
         let u32_ty = ty::UINT0 + 2;
-        let ref_str = tcx.mk(tk::REF, ty::STR, 0);
-        let ref_mut_u32 = tcx.mk(tk::REF_MUT, u32_ty, 0);
-        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+        let (ref_str, ref_mut_u32, ref_u32) =
+            (tcx.mk(tk::REF, ty::STR, 0), tcx.mk(tk::REF_MUT, u32_ty, 0), tcx.mk(tk::REF, u32_ty, 0));
         let s_adt = tcx.mk(tk::ADT, 1, empty);
         let sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=struct S, 2=fn f0(), 3=fn f1(), 4=assoc type Target
         let mut w = empty_world(5);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::STRUCT, 0, 0);
-        w.defs[2] = def(dk::FN, 0, 0);
-        w.defs[3] = def(dk::FN, 0, 0);
-        w.defs[4] = def(dk::ASSOC_TY, 0, 0);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0), def(dk::ASSOC_TY, 0, 0)];
         (w.ty_of[2], w.ty_of[3]) = (sig, sig);
-
         let f = empty_facts(&w);
         let mut lang = Lang::new(&f);
         lang.deref_target = 4;
@@ -2015,23 +1715,15 @@ mod tests {
         let (b0, b1) = (make_body(2), make_body(3));
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b0, &b1]);
 
-        for (i, (from, to)) in [(ref_str, ref_str), (ref_mut_u32, ref_mut_u32), (ref_mut_u32, ref_u32)].into_iter().enumerate() {
+        for (i, (from, to, mutable)) in [(ref_str, ref_str, false), (ref_mut_u32, ref_mut_u32, true), (ref_mut_u32, ref_u32, false)].into_iter().enumerate() {
             chk.push(crate::cx::pk::COERCE, 0, i as u32, from, to, crate::cx::cm::PLAIN);
             assert_eq!(chk.fire_coerce(i), crate::fire::Fire::Done);
             assert_eq!(chk.coerce_to.get(&(i as u32)).copied(), Some(to));
+            assert_eq!(
+                chk.adj.get(&(i as u32)).map(Vec::as_slice),
+                Some(&[Adj::Deref { overloaded: false }, Adj::Borrow { mutable }][..])
+            );
         }
-        assert_eq!(
-            chk.adj.get(&0).map(Vec::as_slice),
-            Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: false }][..])
-        );
-        assert_eq!(
-            chk.adj.get(&1).map(Vec::as_slice),
-            Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: true }][..])
-        );
-        assert_eq!(
-            chk.adj.get(&2).map(Vec::as_slice),
-            Some(&[crate::cx::Adj::Deref { overloaded: false }, crate::cx::Adj::Borrow { mutable: false }][..])
-        );
 
         let c0 = chk.stats.solver_calls;
         assert_eq!(chk.deref_step(0, s_adt), None);
@@ -2039,10 +1731,8 @@ mod tests {
         assert!(c1 > c0);
         assert_eq!(chk.deref_step(0, s_adt), None);
         assert_eq!(chk.stats.solver_calls, c1);
-        // Body 1 in the same crate with identical `ParamEnv` (0) shares the concrete `deref_cache` entry.
         assert_eq!(chk.deref_step(1, s_adt), None);
         assert_eq!(chk.stats.solver_calls, c1);
-        // Changing body 1's `ParamEnv` isolates its cache scope and invokes the solver.
         chk.bi[1].env = chk.bi[0].env + 1;
         assert_eq!(chk.deref_step(1, s_adt), None);
         assert!(chk.stats.solver_calls > c1);
@@ -2060,39 +1750,25 @@ mod tests {
         assert_eq!(chk.resolve(v_out), u32_ty);
     }
 
-    /// Regression for SIMD runtime dispatch (`if cond { scalar_fn } else { avx2_unsafe_fn }`):
     /// `arm_lub` must promote the merged fn pointer to `unsafe fn` when a safe fn item precedes an `unsafe fn` item.
     #[test]
     fn arm_lub_joins_safe_and_unsafe_fn_items() {
         let mut tcx = base_tcx();
         let u32_ty = ty::UINT0 + 2;
         let safe_fp = fn_sig(&mut tcx, &[u32_ty], u32_ty);
-        let unsafe_list = tcx.intern_list(&[concorde_ty::consts::fnh::UNSAFE, u32_ty, u32_ty]);
+        let unsafe_list = tcx.intern_list(&[fnh::UNSAFE, u32_ty, u32_ty]);
         let unsafe_fp = tcx.mk(tk::FN_PTR, unsafe_list, 0);
         let empty = tcx.intern_list(&[]);
-        let safe_def = tcx.mk(tk::FN_DEF, 1, empty);
-        let unsafe_def = tcx.mk(tk::FN_DEF, 2, empty);
+        let (safe_def, unsafe_def) = (tcx.mk(tk::FN_DEF, 1, empty), tcx.mk(tk::FN_DEF, 2, empty));
         let test_sig = fn_sig(&mut tcx, &[], unsafe_fp);
         tcx.freeze();
 
         let mut w = empty_world(4);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::FN, 0, 1);
-        w.defs[2] = def(dk::FN, 0, 2);
-        w.defs[3] = def(dk::FN, 0, 3);
-        w.ty_of[1] = safe_fp;
-        w.ty_of[2] = unsafe_fp;
-        w.ty_of[3] = test_sig;
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 1), def(dk::FN, 0, 2), def(dk::FN, 0, 3)];
+        (w.ty_of[1], w.ty_of[2], w.ty_of[3]) = (safe_fp, unsafe_fp, test_sig);
         let f = empty_facts(&w);
         let lang = Lang::new(&f);
-
-        let mut b = Body { def: 3, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 3, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        close(&mut b, blk);
-        close(&mut b, fn_n);
+        let b = Ast::fn_body(3, 3, 0, |_, _, _| {});
 
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         let target = chk.fresh();

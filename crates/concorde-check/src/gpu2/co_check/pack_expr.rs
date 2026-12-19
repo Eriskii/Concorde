@@ -1,17 +1,16 @@
-//! Complex expression packers (`E_BLOCK`, `STMT_LET`, `E_PATH`, `E_STRUCT`, `E_IF`, `E_CALL`, `E_CAST`) for
-//! `gpu2::co_check`.
+//! Complex expression packers (`E_BLOCK`, `STMT_LET`, `E_PATH`, `E_STRUCT`, `E_IF`, `E_CALL`) for `gpu2::co_check`.
 
 use super::known::{
     bind_pat_known, block_diverges_exact, block_has_tail, can_allow_ref_reborrow, expr_known_ty, has_angle_seg,
     stmt_expr_of,
 };
 use super::pack::Packer;
-use super::ty::{field_visible, has_const_params, is_closed, is_sig_clean, lower_seg_args, lower_simple_ty, no_preds};
+use super::ty::{field_visible, has_const_params, is_closed, lower_simple_ty, no_preds};
 use super::{CoerceMode, PostCheck};
 use crate::ast::{NONE, k};
 use crate::cx::is_pat_kind;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{fnh, tk, ty};
+use concorde_ty::consts::{tk, ty};
 
 impl Packer<'_> {
     pub(super) fn pack_block(&mut self, n: u32, t: u32) -> Option<()> {
@@ -39,8 +38,6 @@ impl Packer<'_> {
         if let Some(s) = tail {
             let &e = self.b.kid_list(s).first()?;
             let ek = self.b.kind[e as usize];
-            // Diverging tails (`{ return }`, `{ break }`, `{ continue }`, `{ unsafe { return; } }`) stay on CPU `Chk`
-            // so `co_check` matches `gen_block`'s diverging arm/tail rules bit-for-bit.
             if matches!(ek, k::E_RETURN | k::E_BREAK | k::E_CONTINUE)
                 || (ek == k::E_BLOCK && !block_has_tail(self.b, e) && block_diverges_exact(self.b, e) != Some(false))
             {
@@ -90,50 +87,28 @@ impl Packer<'_> {
         let pat = kids[pi];
         self.bm[pat as usize] = 0;
         let mut i = pi + 1;
-        let ann = if self.b.fl(n) & k::F_HAS_TY != 0 {
-            let a = *kids.get(i)?;
-            i += 1;
-            Some(a)
-        } else {
-            None
-        };
-        let init = if self.b.fl(n) & k::F_LET_INIT != 0 {
-            let e = *kids.get(i)?;
-            i += 1;
-            Some(e)
-        } else {
-            None
-        };
-        if kids.len() != i {
+        let ann = (self.b.fl(n) & k::F_HAS_TY != 0).then(|| { i += 1; kids.get(i - 1).copied() }).flatten();
+        if self.b.fl(n) & k::F_HAS_TY != 0 && ann.is_none() {
             return None;
         }
-        match (ann, init) {
-            (Some(a), Some(e)) => {
-                let at = lower_simple_ty(self.f, self.w, self.tcx, self.b, a)?;
-                self.mark_lowered_ty(a);
-                bind_pat_known(self.f, self.w, self.b, self.tcx, pat, at, &mut self.local_ty);
-                self.pairs.push((self.pexp_var[pat as usize], at, 0));
+        let init = (self.b.fl(n) & k::F_LET_INIT != 0).then(|| { i += 1; kids.get(i - 1).copied() }).flatten();
+        if (self.b.fl(n) & k::F_LET_INIT != 0 && init.is_none()) || kids.len() != i {
+            return None;
+        }
+        if let Some(a) = ann {
+            let at = lower_simple_ty(self.f, self.w, self.tcx, self.b, a)?;
+            self.mark_lowered_ty(a);
+            bind_pat_known(self.f, self.w, self.b, self.tcx, pat, at, &mut self.local_ty);
+            self.pairs.push((self.pexp_var[pat as usize], at, 0));
+            if let Some(e) = init {
                 self.pairs.push((self.v_ty[e as usize], at, 0));
                 self.coercions.push((e, at, CoerceMode::Exact { allow_ref: can_allow_ref_reborrow(self.b, e) }));
             }
-            (Some(a), None) => {
-                let at = lower_simple_ty(self.f, self.w, self.tcx, self.b, a)?;
-                self.mark_lowered_ty(a);
-                bind_pat_known(self.f, self.w, self.b, self.tcx, pat, at, &mut self.local_ty);
-                self.pairs.push((self.pexp_var[pat as usize], at, 0));
+        } else if let Some(e) = init {
+            if let Some(kt) = expr_known_ty(self.f, self.w, self.tcx, self.b, e, &self.local_ty, 0) {
+                self.bind_pat_known_checked(pat, kt)?;
             }
-            (None, Some(e)) => {
-                if let Some(kt) = expr_known_ty(self.f, self.w, self.tcx, self.b, e, &self.local_ty, 0) {
-                    if matches!(self.tcx.kind(kt), tk::REF | tk::REF_MUT)
-                        && matches!(self.b.kind[pat as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE)
-                    {
-                        return None;
-                    }
-                    bind_pat_known(self.f, self.w, self.b, self.tcx, pat, kt, &mut self.local_ty);
-                }
-                self.pairs.push((self.pexp_var[pat as usize], self.v_ty[e as usize], 0));
-            }
-            (None, None) => {}
+            self.pairs.push((self.pexp_var[pat as usize], self.v_ty[e as usize], 0));
         }
         Some(())
     }
@@ -157,10 +132,7 @@ impl Packer<'_> {
         match res::class(r) {
             res::LOCAL => {
                 let l = res::payload(r) as usize;
-                if l >= self.b.len() {
-                    return None;
-                }
-                self.pairs.push((t, self.v_ty[l], 0));
+                (l < self.b.len()).then(|| self.pairs.push((t, self.v_ty[l], 0)))
             }
             res::DEF => {
                 let d = res::payload(r);
@@ -168,29 +140,10 @@ impl Packer<'_> {
                     return None;
                 }
                 match self.w.kind(d) {
-                    dk::CONST | dk::STATIC => {
-                        let ct = self.w.ty_of[d as usize];
-                        if !is_closed(self.tcx, ct) {
-                            return None;
-                        }
-                        self.pairs.push((t, ct, 0));
-                    }
-                    dk::ASSOC_CONST => {
-                        if self.w.kind(self.w.parent(d)) == dk::TRAIT {
-                            return None;
-                        }
-                        let ct = self.w.ty_of[d as usize];
-                        if !is_closed(self.tcx, ct) {
-                            return None;
-                        }
-                        self.pairs.push((t, ct, 0));
-                    }
+                    dk::CONST | dk::STATIC | dk::ASSOC_CONST => self.pack_const_def(d, t),
                     dk::CONST_PARAM => {
                         let &ct = self.f.const_param_ty.get(&d)?;
-                        if !is_closed(self.tcx, ct) {
-                            return None;
-                        }
-                        self.pairs.push((t, ct, 0));
+                        is_closed(self.tcx, ct).then(|| self.pairs.push((t, ct, 0)))
                     }
                     dk::FN | dk::ASSOC_FN => {
                         if self.b.fl(n) & crate::prep::deleg_body::F_DELEG_CALLEE != 0
@@ -204,37 +157,33 @@ impl Packer<'_> {
                         let ft = self.tcx.mk(tk::FN_DEF, d, l);
                         self.pairs.push((t, ft, 0));
                         self.callees.push((n, d, vec![]));
+                        Some(())
                     }
                     dk::STRUCT | dk::VARIANT => {
-                        let adt = if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d };
-                        if !no_preds(self.w, adt)
-                            || has_const_params(self.f, self.w, adt)
-                            || has_angle_seg(self.b, n)
-                        {
+                        if has_angle_seg(self.b, n) {
                             return None;
                         }
-                        let n_gen = self.w.gen_total[adt as usize] as usize;
-                        let args: Vec<u32> = (0..n_gen).map(|_| self.fresh()).collect();
+                        let (_, args, at) = self.fresh_adt(d, true)?;
                         match self.f.ctor.get(d as usize).copied().unwrap_or(2) {
                             0 => {
-                                let at = self.tcx.adt(adt, &args);
                                 self.pairs.push((t, at, 0));
+                                Some(())
                             }
                             1 => {
                                 let l = self.tcx.intern_list(&args);
                                 let ft = self.tcx.mk(tk::FN_DEF, d, l);
                                 self.pairs.push((t, ft, 0));
                                 self.callees.push((n, d, args));
+                                Some(())
                             }
-                            _ => return None,
+                            _ => None,
                         }
                     }
-                    _ => return None,
+                    _ => None,
                 }
             }
-            _ => return None,
+            _ => None,
         }
-        Some(())
     }
 
     pub(super) fn pack_struct(&mut self, n: u32, t: u32) -> Option<()> {
@@ -256,23 +205,18 @@ impl Packer<'_> {
                 let d = res::payload(r);
                 if (d as usize) >= self.w.defs.len()
                     || !matches!(self.w.kind(d), dk::STRUCT | dk::VARIANT | dk::UNION)
+                    || has_angle_seg(self.b, pn)
                 {
                     return None;
                 }
-                let adt = if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d };
-                if !no_preds(self.w, adt) || has_const_params(self.f, self.w, adt) || has_angle_seg(self.b, pn) {
-                    return None;
-                }
-                let n_gen = self.w.gen_total[adt as usize] as usize;
-                let args: Vec<u32> = (0..n_gen).map(|_| self.fresh()).collect();
-                let at = self.tcx.adt(adt, &args);
+                let (_, args, at) = self.fresh_adt(d, true)?;
                 (d, at, args)
             }
             _ => return None,
         };
         self.pairs.push((t, at, 0));
         let fields = self.f.fields.get(&sd)?;
-        let base_expr = if self.b.fl(n) & k::F_HAS_BASE != 0 { self.b.kid_list(n).last().copied() } else { None };
+        let base_expr = (self.b.fl(n) & k::F_HAS_BASE != 0).then(|| self.b.kid_list(n).last().copied()).flatten();
         for c in self.b.children(n) {
             if Some(c) == base_expr {
                 self.pairs.push((self.v_ty[c as usize], at, 0));
@@ -285,17 +229,11 @@ impl Packer<'_> {
                     if !field_visible(self.f, self.def, fd) {
                         return None;
                     }
-                    let ft = self.tcx.subst(self.w.ty_of[fd as usize], &args);
-                    if !is_sig_clean(self.tcx, ft) {
-                        return None;
-                    }
+                    let ft = self.subst_clean(self.w.ty_of[fd as usize], &args)?;
                     self.pairs.push((self.v_ty[c as usize], ft, 0));
                     if self.b.fl(c) & k::F_FI_SHORTHAND != 0 {
                         let cr = self.b.res[c as usize];
-                        if res::class(cr) != res::LOCAL {
-                            return None;
-                        }
-                        let l = res::payload(cr) as usize;
+                        let l = (res::class(cr) == res::LOCAL).then_some(res::payload(cr) as usize)?;
                         if l >= self.b.len() {
                             return None;
                         }
@@ -320,44 +258,19 @@ impl Packer<'_> {
         if cs.len() < 2 + has_else as usize || (cs.len() - has_else as usize) % 2 != 0 {
             return None;
         }
-        let npairs = (cs.len() - has_else as usize) / 2;
         let arm_target = if has_else { t } else { ty::UNIT };
         let mut non_div = 0usize;
-        for i in 0..npairs {
-            let (cond, arm) = (cs[2 * i], cs[2 * i + 1]);
-            self.pairs.push((self.v_ty[cond as usize], ty::BOOL, 0));
-            if self.b.kind[arm as usize] == k::E_BLOCK
-                && !block_has_tail(self.b, arm)
-                && block_diverges_exact(self.b, arm) == Some(true)
-            {
-                self.div_if_arm[arm as usize] = true;
-                self.coercions.push((arm, arm_target, CoerceMode::Exact { allow_ref: false }));
-            } else {
-                non_div += 1;
-                self.pairs.push((self.v_ty[arm as usize], arm_target, 0));
-                self.coercions.push((arm, arm_target, CoerceMode::Trivial));
-            }
+        for i in 0..(cs.len() - has_else as usize) / 2 {
+            self.pairs.push((self.v_ty[cs[2 * i] as usize], ty::BOOL, 0));
+            self.pack_branch_arm(cs[2 * i + 1], arm_target, &mut non_div);
         }
         if has_else {
-            let el = *cs.last().unwrap();
-            if self.b.kind[el as usize] == k::E_BLOCK
-                && !block_has_tail(self.b, el)
-                && block_diverges_exact(self.b, el) == Some(true)
-            {
-                self.div_if_arm[el as usize] = true;
-                self.coercions.push((el, t, CoerceMode::Exact { allow_ref: false }));
-            } else {
-                non_div += 1;
-                self.pairs.push((self.v_ty[el as usize], t, 0));
-                self.coercions.push((el, t, CoerceMode::Trivial));
-            }
-            if non_div == 0 {
-                return None;
-            }
+            self.pack_branch_arm(*cs.last().unwrap(), t, &mut non_div);
+            (non_div > 0).then_some(())
         } else {
             self.pairs.push((t, ty::UNIT, 0));
+            Some(())
         }
-        Some(())
     }
 
     pub(super) fn pack_call(&mut self, n: u32, t: u32) -> Option<()> {
@@ -365,10 +278,7 @@ impl Packer<'_> {
             return None;
         }
         let kids = self.b.kid_list(n);
-        if kids.is_empty() {
-            return None;
-        }
-        let (callee_n, call_args) = (kids[0], &kids[1..]);
+        let (&callee_n, call_args) = kids.split_first()?;
         if self.b.kind[callee_n as usize] != k::E_PATH
             || self.b.fl(callee_n) & (k::F_QSELF | crate::prep::deleg_body::F_DELEG_CALLEE) != 0
         {
@@ -388,91 +298,41 @@ impl Packer<'_> {
         let segs: Vec<u32> = self.b.children(callee_n).filter(|&c| self.b.kind[c as usize] == k::PATH_SEG).collect();
         let (gen_args, ins, out) = match self.w.kind(d) {
             dk::FN | dk::ASSOC_FN => {
-                if !no_preds(self.w, d) || has_const_params(self.f, self.w, d) {
-                    return None;
-                }
-                if segs.len() > 1 && segs[..segs.len() - 1].iter().any(|&s| self.b.fl(s) & k::F_ANGLE != 0) {
+                if !no_preds(self.w, d)
+                    || has_const_params(self.f, self.w, d)
+                    || (segs.len() > 1 && segs[..segs.len() - 1].iter().any(|&s| self.b.fl(s) & k::F_ANGLE != 0))
+                {
                     return None;
                 }
                 let n_gen = self.w.gen_total[d as usize] as usize;
                 let own = self.w.gen_own[d as usize] as usize;
-                let off = n_gen.saturating_sub(own);
                 let args: Vec<u32> = (0..n_gen).map(|_| self.fresh()).collect();
-                if let Some(&last) = segs.last()
-                    && self.b.fl(last) & k::F_ANGLE != 0
-                {
-                    let given = lower_seg_args(self.f, self.w, self.tcx, self.b, last, true)?;
-                    if given.len() > own {
-                        return None;
-                    }
-                    for sub in (last + 1)..self.b.end(last) {
-                        self.allowed_ty_node[sub as usize] = true;
-                    }
-                    for (i, gty) in given.into_iter().enumerate() {
-                        if let Some(gty) = gty {
-                            self.pairs.push((args[off + i], gty, 0));
-                        }
-                    }
+                if let Some(&last) = segs.last() {
+                    self.bind_turbofish(last, own, n_gen.saturating_sub(own), &args)?;
                 }
-                let sig = self.w.ty_of[d as usize];
-                if !is_sig_clean(self.tcx, sig) || self.tcx.kind(sig) != tk::FN_PTR {
-                    return None;
-                }
-                let l = self.tcx.list(self.tcx.ent(sig)[1]).to_vec();
-                if l.len() < 2 || l[0] & fnh::VARIADIC != 0 || fnh::splat(l[0]).is_some() {
-                    return None;
-                }
-                let raw_ins = &l[1..l.len() - 1];
-                if raw_ins.len() != call_args.len() {
-                    return None;
-                }
-                let mut ins = Vec::with_capacity(raw_ins.len());
-                for &x in raw_ins {
-                    let sx = self.tcx.subst(x, &args);
-                    if !is_sig_clean(self.tcx, sx) {
-                        return None;
-                    }
-                    ins.push(sx);
-                }
-                let out = self.tcx.subst(l[l.len() - 1], &args);
-                if !is_sig_clean(self.tcx, out) {
-                    return None;
-                }
+                let l = self.extract_fn_sig(d, 2, call_args.len())?;
+                let ins = self.subst_slice_clean(&l[1..l.len() - 1], &args)?;
+                let out = self.subst_clean(l[l.len() - 1], &args)?;
                 (args, ins, out)
             }
             dk::STRUCT | dk::VARIANT if self.f.ctor.get(d as usize) == Some(&1) => {
-                let adt = if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d };
-                if !no_preds(self.w, adt)
-                    || has_const_params(self.f, self.w, adt)
-                    || has_angle_seg(self.b, callee_n)
-                {
+                if has_angle_seg(self.b, callee_n) {
                     return None;
                 }
-                let n_gen = self.w.gen_total[adt as usize] as usize;
-                let args: Vec<u32> = (0..n_gen).map(|_| self.fresh()).collect();
+                let (_, args, out) = self.fresh_adt(d, true)?;
                 let fields = self.f.fields.get(&d).cloned().unwrap_or_default();
                 if fields.len() != call_args.len() {
                     return None;
                 }
-                let mut ins = Vec::with_capacity(fields.len());
-                for fd in fields {
-                    let sx = self.tcx.subst(self.w.ty_of[fd as usize], &args);
-                    if !is_sig_clean(self.tcx, sx) {
-                        return None;
-                    }
-                    ins.push(sx);
-                }
-                let out = self.tcx.adt(adt, &args);
+                let raw_tys: Vec<u32> = fields.iter().map(|&fd| self.w.ty_of[fd as usize]).collect();
+                let ins = self.subst_slice_clean(&raw_tys, &args)?;
                 (args, ins, out)
             }
             _ => return None,
         };
         self.call_callee_args[callee_n as usize] = Some((d, gen_args));
         self.pairs.push((t, out, 0));
-        for (&a, inp) in call_args.iter().zip(ins) {
-            self.pairs.push((self.v_ty[a as usize], inp, 0));
-            self.coercions.push((a, inp, CoerceMode::Exact { allow_ref: can_allow_ref_reborrow(self.b, a) }));
-        }
+        self.push_call_args(call_args, &ins);
         Some(())
     }
 }

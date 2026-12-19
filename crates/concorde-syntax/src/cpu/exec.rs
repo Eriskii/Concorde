@@ -257,27 +257,13 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 }
                 pc += 1;
             }
-            Op::PayTok => {
-                let val = if pos < end { aux[pos as usize] } else { NONE };
-                if SINGLE {
-                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
-                    unsafe { recs.set_word(par as usize, 4, val) };
-                } else {
-                    owner_word!(4).store(val, Ordering::Relaxed);
-                }
-                pc += 1;
-            }
-            Op::PayImm => {
-                if SINGLE {
-                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
-                    unsafe { recs.set_word(par as usize, 4, t) };
-                } else {
-                    owner_word!(4).store(t, Ordering::Relaxed);
-                }
-                pc += 1;
-            }
-            Op::PayPos => {
-                let val = pos.wrapping_sub(a as u32);
+            Op::PayTok | Op::PayImm | Op::PayPos | Op::PayCnt => {
+                let val = match op {
+                    Op::PayTok => if pos < end { aux[pos as usize] } else { NONE },
+                    Op::PayImm => t,
+                    Op::PayPos => pos.wrapping_sub(a as u32),
+                    _ => stk[fp as usize + 2],
+                };
                 if SINGLE {
                     // SAFETY: `SINGLE` guarantees exclusive access to `par`.
                     unsafe { recs.set_word(par as usize, 4, val) };
@@ -288,16 +274,6 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
             }
             Op::CntInc => {
                 stk[fp as usize + 2] = stk[fp as usize + 2].wrapping_add(1);
-                pc += 1;
-            }
-            Op::PayCnt => {
-                let val = stk[fp as usize + 2];
-                if SINGLE {
-                    // SAFETY: `SINGLE` guarantees exclusive access to `par`.
-                    unsafe { recs.set_word(par as usize, 4, val) };
-                } else {
-                    owner_word!(4).store(val, Ordering::Relaxed);
-                }
                 pc += 1;
             }
             Op::SkipG => {
@@ -363,22 +339,21 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 let ok = v.lookahead(sub, b, pos, end, ctx, blkpos);
                 pc = if ok != (c3 & 1 != 0) { t } else { pc + 1 };
             }
-            Op::SplitIf => match split_items(env, &mut w.batch, pos, end, par) {
-                Split::Fall => pc += 1,
-                Split::Jump(to) => {
-                    pos = to;
-                    pc = t;
+            Op::SplitIf | Op::SplitBody => {
+                let sp_res = if op == Op::SplitIf {
+                    split_items(env, &mut w.batch, pos, end, par)
+                } else {
+                    split_body(env, &mut w.batch, a, pos, end, par, ctx)
+                };
+                match sp_res {
+                    Split::Fall => pc += 1,
+                    Split::Jump(to) => {
+                        pos = to;
+                        pc = t;
+                    }
+                    Split::Fail => fail!(ERR_QUEUE),
                 }
-                Split::Fail => fail!(ERR_QUEUE),
-            },
-            Op::SplitBody => match split_body(env, &mut w.batch, a, pos, end, par, ctx) {
-                Split::Fall => pc += 1,
-                Split::Jump(to) => {
-                    pos = to;
-                    pc = t;
-                }
-                Split::Fail => fail!(ERR_QUEUE),
-            },
+            }
             Op::Switch | Op::SwitchX => {
                 let np = v.jump_to(a, v.switch_value(op == Op::SwitchX, b, pos, end, ctx));
                 if np == JT_RET {

@@ -10,14 +10,12 @@
 use super::classify::Tokens;
 use super::env::Env;
 use super::exec::run_unit;
-use super::pages::PageBuf;
 use super::program::CpuProgram;
-use super::queue::Queue;
 use super::records::{Records, Worker};
-use super::threads::Barrier;
 use super::trees::{Local, NONE, resolve_global};
 use super::{CpuAst, CpuBodies, CpuOptions, CpuTrees, phases};
 use crate::isa::ENTRY_BODY_BASE;
+use concorde_cpu::{Barrier, PageBuf, UnitQueue as Queue};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;

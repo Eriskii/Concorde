@@ -74,6 +74,21 @@ impl Bodies {
     }
 }
 
+fn assert_merged_headers(w: &World, names: &[&str], want: &[(&str, &str)], msg: &str) {
+    let header: Vec<(String, String)> = w
+        .r
+        .paths()
+        .iter()
+        .filter(|p| names.contains(&node_text(&w.corpus, p.0).as_str()))
+        .map(|p| {
+            let r = if p.1 == 0 || res::class(p.1) == res::ERR { "none".into() } else { w.text(p.1) };
+            (node_text(&w.corpus, p.0), r)
+        })
+        .collect();
+    let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    assert_eq!(header, want, "{msg}");
+}
+
 const PRELUDE: &str =
     "pub enum Option<T> { Some(T), None } pub use Option::*; pub struct Thing; impl Thing { pub fn new() {} }
     pub mod m { pub struct Item; pub fn free() {} } const GLOBAL: u8 = 1; pub trait Tr { type Item; } ";
@@ -228,22 +243,18 @@ fn block_local_names_in_the_headers_of_block_items() {
     let br = r.resolve_bodies(&stack.ctx, &arena, corpus.input().hygiene, &nodes, false).unwrap();
     r.merge_body_paths(&stack.ctx, &arena, &br).unwrap();
     let w = World::of(stack, corpus, r);
-    let text = |n: u32| node_text(&w.corpus, n);
-    let header: Vec<(String, String)> =
-        w.r.paths()
-            .iter()
-            .filter(|p| ["Spec", "Local", "Holder"].contains(&text(p.0).as_str()))
-            .map(|p| (text(p.0), if p.1 == 0 || res::class(p.1) == res::ERR { "none".into() } else { w.text(p.1) }))
-            .collect();
-    let want = [
-        ("Spec", "trait t::f::Spec"),
-        ("Local", "struct t::f::Local"),
-        ("Local", "struct t::f::Local"),
-        ("Local", "struct t::f::Local"),
-        ("Holder", "struct t::f::Holder"),
-    ];
-    let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    assert_eq!(header, want, "the block's items, not the module's `Spec`");
+    assert_merged_headers(
+        &w,
+        &["Spec", "Local", "Holder"],
+        &[
+            ("Spec", "trait t::f::Spec"),
+            ("Local", "struct t::f::Local"),
+            ("Local", "struct t::f::Local"),
+            ("Local", "struct t::f::Local"),
+            ("Holder", "struct t::f::Holder"),
+        ],
+        "the block's items, not the module's `Spec`",
+    );
 }
 
 /// A module declared in a body is a scope of its own (syn's `custom_keyword!` in thiserror's `mod kw` inside a fn):
@@ -272,26 +283,25 @@ fn a_module_declared_in_a_body_is_its_own_scope() {
     r.merge_body_paths(&stack.ctx, &corpus.input().arena, &br).unwrap();
     let body_recs = br.paths();
     let w = World::of(stack, corpus, r);
-    let text = |n: u32| node_text(&w.corpus, n);
-    let show = |r: u32| if r == 0 || res::class(r) == res::ERR { "none".to_string() } else { w.text(r) };
-    let header: Vec<(String, String)> =
-        w.r.paths()
-            .iter()
-            .filter(|p| ["Tp", "self::Tp", "super::Tp", "Outer"].contains(&text(p.0).as_str()))
-            .map(|p| (text(p.0), show(p.1)))
-            .collect();
-    let want = [
-        ("Tp", "struct t::f::kw::Tp"),
-        ("self::Tp", "struct t::f::kw::Tp"),
-        ("Tp", "struct t::f::kw::Tp"),
-        ("Outer", "none"),
-        ("super::Tp", "struct t::f::kw::Tp"),
-        ("Tp", "struct t::Tp"),
-    ];
-    let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    assert_eq!(header, want, "the module's items, not the block's or the crate root's");
+    assert_merged_headers(
+        &w,
+        &["Tp", "self::Tp", "super::Tp", "Outer"],
+        &[
+            ("Tp", "struct t::f::kw::Tp"),
+            ("self::Tp", "struct t::f::kw::Tp"),
+            ("Tp", "struct t::f::kw::Tp"),
+            ("Outer", "none"),
+            ("super::Tp", "struct t::f::kw::Tp"),
+            ("Tp", "struct t::Tp"),
+        ],
+        "the module's items, not the block's or the crate root's",
+    );
     // In `mk`'s body: `Tp` is the module's.
-    let in_body: Vec<String> = body_recs.iter().filter(|p| text(p.node) == "Tp").map(|p| show(p.res)).collect();
+    let in_body: Vec<String> = body_recs
+        .iter()
+        .filter(|p| node_text(&w.corpus, p.node) == "Tp")
+        .map(|p| if p.res == 0 || res::class(p.res) == res::ERR { "none".into() } else { w.text(p.res) })
+        .collect();
     assert!(in_body.contains(&"struct t::f::kw::Tp".to_string()), "{in_body:?}");
 }
 

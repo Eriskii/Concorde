@@ -448,35 +448,11 @@ struct CallIn {
 }
 
 /// The call that tokens `lo..hi` are (through invisible groups).
-fn call_in(ex: &Expander, mut lo: usize, mut hi: usize) -> Option<CallIn> {
-    let t = &ex.toks;
-    while hi > lo + 1 && t.flags[lo] & F_INVIS != 0 && t.flags[hi - 1] & F_INVIS != 0 {
-        lo += 1;
-        hi -= 1;
-    }
-    let global = t.kind.get(lo) == Some(&kind::PUNCT) && t.aux[lo] == b':' as u32;
-    let mut i = if global { lo + 2 } else { lo };
-    let mut segs = vec![];
-    while i < hi && t.kind[i] == kind::IDENT {
-        segs.push((t.aux[i], i as u32));
-        i += 1;
-        if i + 1 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.aux[i + 1] == b':' as u32 {
-            i += 2;
-        } else {
-            break;
-        }
-    }
-    if segs.is_empty() || i + 2 >= hi || t.kind[i] != kind::PUNCT || t.aux[i] != b'!' as u32 {
-        return None;
-    }
-    let open = i + 1;
+fn call_in(ex: &Expander, lo: usize, hi: usize) -> Option<CallIn> {
+    let (lo, hi) = ex.strip_invis_parens(lo, hi);
+    let (segs, global, open) = crate::builtins::lit::call_path(ex, lo, hi)?;
     let path_tok = segs[0].1;
-    (kind::is_open(t.kind[open]) && invocation_end(ex, path_tok as usize) == hi - 1).then_some(CallIn {
-        segs,
-        global,
-        path_tok,
-        args: (open + 1, hi - 1),
-    })
+    Some(CallIn { segs, global, path_tok, args: (open + 1, hi - 1) })
 }
 
 /// The last token of the invocation whose path starts at token `lo`: the closing delimiter of `path ! (..)`, else `lo`.
@@ -496,19 +472,8 @@ fn invocation_end(ex: &Expander, lo: usize) -> usize {
     if i + 1 >= n || t.kind[i] != kind::PUNCT || t.aux[i] != b'!' as u32 || !kind::is_open(t.kind[i + 1]) {
         return lo;
     }
-    // The group after `!`: its matching closing delimiter (bounded by the buffer).
-    let mut depth = 0usize;
-    for j in i + 1..n {
-        if kind::is_open(t.kind[j]) {
-            depth += 1;
-        } else if matches!(t.kind[j], kind::CLOSE_PAREN | kind::CLOSE_BRACKET | kind::CLOSE_BRACE) {
-            depth -= 1;
-            if depth == 0 {
-                return j;
-            }
-        }
-    }
-    lo
+    let end = group_end(&t.view(), i + 1, n);
+    if end < n { end } else { lo }
 }
 
 #[cfg(test)]

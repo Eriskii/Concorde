@@ -162,6 +162,51 @@ fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
     true
 }
 
+/// Walks every record-bearing node inside the patterns of fn `up`'s `PARAMS` child (returning the optional `SELF_PARAM`).
+fn walk_fn_params(
+    a: &Arena<'_>,
+    up: u32,
+    o: &mut u32,
+    m: &mut Meter,
+    mut on_node: impl FnMut(u32, u32, &mut u32, &mut Meter),
+) -> u32 {
+    if up == NONE || a.kind(up) != kk(k::FN) {
+        return NONE;
+    }
+    let params = find_child(a, up, kk(k::PARAMS), o, m);
+    if params == NONE {
+        return NONE;
+    }
+    let pend = params.wrapping_add(a.size(params));
+    let self_node = if params + 1 < pend && a.kind(params + 1) == kk(k::SELF_PARAM) { params + 1 } else { NONE };
+    super::scope::walk_kids(a, params, o, m, |cur, o, m| {
+        if a.kind(cur) != kk(k::PARAM) {
+            return false;
+        }
+        let pat = param_pattern(a, cur, o, m);
+        if pat == NONE {
+            return false;
+        }
+        let pe = pat.wrapping_add(a.size(pat));
+        let (mut i, mut fq) = (pat, 0u32);
+        while i < pe {
+            fq += 1;
+            if fq > fuel::KIDS {
+                *o |= ovf::FUEL;
+                break;
+            }
+            let x = a.kind(i);
+            if gets_record(a, i, x) {
+                on_node(i, x, o, m);
+            }
+            i += 1;
+        }
+        m.note(class::KIDS, fq);
+        false
+    });
+    self_node
+}
+
 /// `res_body_count`: the number of records of body `b` (nested items' bodies are their own) and a bound on its locals
 /// (the identifier and shorthand field patterns of the body and of the owner fn's parameters). Out of fuel:
 /// `ovf::FUEL` in `o` (the kernel ORs it into one status word for all bodies).
@@ -190,50 +235,12 @@ pub fn body_count(a: &Arena<'_>, b: u32, m: &mut Meter, o: &mut u32) -> (u32, u3
     }
     m.note(class::WALK, f);
     let up = owner_node(a, b, o, m);
-    if up != NONE && a.kind(up) == kk(k::FN) {
-        let params = find_child(a, up, kk(k::PARAMS), o, m);
-        if params != NONE {
-            let pend = params.wrapping_add(a.size(params));
-            let mut pr = params + 1;
-            let mut fp = 0;
-            while pr < pend {
-                fp += 1;
-                if fp > fuel::KIDS {
-                    *o |= ovf::FUEL;
-                    break;
-                }
-                let cur = pr;
-                pr = pr.wrapping_add(a.size(cur));
-                if a.kind(cur) != kk(k::PARAM) {
-                    continue;
-                }
-                let pat = param_pattern(a, cur, o, m);
-                if pat == NONE {
-                    continue;
-                }
-                let pe = pat.wrapping_add(a.size(pat));
-                let mut i = pat;
-                let mut fq = 0;
-                while i < pe {
-                    fq += 1;
-                    if fq > fuel::KIDS {
-                        *o |= ovf::FUEL;
-                        break;
-                    }
-                    let x = a.kind(i);
-                    if gets_record(a, i, x) {
-                        cnt += 1;
-                        if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
-                            nloc += 1;
-                        }
-                    }
-                    i += 1;
-                }
-                m.note(class::KIDS, fq);
-            }
-            m.note(class::KIDS, fp);
+    walk_fn_params(a, up, o, m, |_, x, _, _| {
+        cnt += 1;
+        if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
+            nloc += 1;
         }
-    }
+    });
     (cnt, nloc)
 }
 
@@ -288,73 +295,27 @@ pub(crate) fn body_paths_with(
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
-    let mut self_node = NONE;
     let mut nc = NameCache::new();
 
     // The patterns of the owner fn's parameters: their bindings are visible in the whole body, their paths resolve in
     // the owner's scope.
-    if a.kind(up) == kk(k::FN) {
-        let params = find_child(a, up, kk(k::PARAMS), &mut o, m);
-        if params != NONE {
-            let pend = params.wrapping_add(a.size(params));
-            let sp0 = params + 1;
-            if sp0 < pend && a.kind(sp0) == kk(k::SELF_PARAM) {
-                self_node = sp0;
+    let self_node = walk_fn_params(a, up, &mut o, m, |i, x, o, m| {
+        let p = if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
+            let name = a.payload[i as usize];
+            if name != NONE && name != sym::UNDERSCORE {
+                if !lc.add(name, i, 0, end, 0, o, m) {
+                    st |= bst::LOCALS;
+                }
+                PathOut { res: res::make(res::LOCAL, i), rest: 0, flags: 0 }
+            } else {
+                PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
             }
-            let mut pr = params + 1;
-            let mut fp = 0;
-            while pr < pend {
-                fp += 1;
-                if fp > fuel::KIDS {
-                    o |= ovf::FUEL;
-                    break;
-                }
-                let cur = pr;
-                pr = pr.wrapping_add(a.size(cur));
-                if a.kind(cur) != kk(k::PARAM) {
-                    continue;
-                }
-                let pat = param_pattern(a, cur, &mut o, m);
-                if pat == NONE {
-                    continue;
-                }
-                let pe = pat.wrapping_add(a.size(pat));
-                let mut i = pat;
-                let mut fq = 0;
-                while i < pe {
-                    fq += 1;
-                    if fq > fuel::KIDS {
-                        o |= ovf::FUEL;
-                        break;
-                    }
-                    let x = a.kind(i);
-                    if !gets_record(a, i, x) {
-                        i += 1;
-                        continue;
-                    }
-                    let p;
-                    if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
-                        let name = a.payload[i as usize];
-                        if name != NONE && name != sym::UNDERSCORE {
-                            if !lc.add(name, i, 0, end, 0, &mut o, m) {
-                                st |= bst::LOCALS;
-                            }
-                            p = PathOut { res: res::make(res::LOCAL, i), rest: 0, flags: 0 };
-                        } else {
-                            p = PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED };
-                        }
-                    } else {
-                        let wd = node_words(t, a, i, x, cr, &mut o, m);
-                        p = resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nb], d, d, mm, cr, ed, &mut o, m);
-                    }
-                    emit(out, first_out + cnt_max as usize, i, p, &mut st);
-                    i += 1;
-                }
-                m.note(class::KIDS, fq);
-            }
-            m.note(class::KIDS, fp);
-        }
-    }
+        } else {
+            let wd = node_words(t, a, i, x, cr, o, m);
+            resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nb], d, d, mm, cr, ed, o, m)
+        };
+        emit(out, first_out + cnt_max as usize, i, p, &mut st);
+    });
 
     let mut fw = 0u32;
     let mut i = b + 1;

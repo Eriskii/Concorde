@@ -167,79 +167,57 @@ impl<'w> Chk<'w> {
         let ng = self.w.gen_total[item as usize] as usize;
         // Fast path for bare `self` (`Param(idx)`) and `&self` / `&mut self` (`&Param(idx)` / `&mut Param(idx)`):
         // ~90% of Rust method signatures bind one parameter with zero unification scratch or canonicalization.
-        if adj != 0 && adj != UNSET && adj & CONST_TAG == 0 {
+        let bind_one = |idx: usize, val: u32, out_pbind: Option<&mut Vec<u32>>| -> bool {
+            if idx >= ng {
+                return false;
+            }
+            if let Some(out) = out_pbind {
+                out.clear();
+                out.resize(ng, UNSET);
+                out[idx] = val;
+            }
+            true
+        };
+        let is_ty = |t: u32| t != 0 && t != UNSET && t & CONST_TAG == 0;
+        if is_ty(adj) {
             let tcx = &self.s.tcx;
             let p0e = tcx.ent(input0);
             if p0e[0] == tk::PARAM {
-                let idx = p0e[1] as usize;
-                if idx >= ng {
-                    return false;
-                }
-                if let Some(out) = out_pbind {
-                    out.clear();
-                    out.resize(ng, UNSET);
-                    out[idx] = adj;
-                }
-                return true;
+                return bind_one(p0e[1] as usize, adj, out_pbind);
             }
             if matches!(p0e[0], tk::REF | tk::REF_MUT) {
                 let ae = tcx.ent(adj);
-                if ae[0] == p0e[0] {
-                    let (inner_p, inner_t) = (p0e[1], ae[1]);
-                    if inner_p != 0
-                        && inner_p != UNSET
-                        && inner_p & CONST_TAG == 0
-                        && inner_t != 0
-                        && inner_t != UNSET
-                        && inner_t & CONST_TAG == 0
-                    {
-                        let ipe = tcx.ent(inner_p);
-                        if ipe[0] == tk::PARAM {
-                            let idx = ipe[1] as usize;
-                            if idx >= ng {
-                                return false;
-                            }
-                            if let Some(out) = out_pbind {
-                                out.clear();
-                                out.resize(ng, UNSET);
-                                out[idx] = inner_t;
-                            }
-                            return true;
-                        }
-                    }
+                if ae[0] == p0e[0] && is_ty(p0e[1]) && is_ty(ae[1]) && tcx.ent(p0e[1])[0] == tk::PARAM {
+                    return bind_one(tcx.ent(p0e[1])[1] as usize, ae[1], out_pbind);
                 }
             }
         }
-        if self.s.tcx.arg_flags(adj) & tf::HAS_INFER == 0 {
-            let tcx = &self.s.tcx;
-            let st = &mut self.scratch_tmp.probe_ustate;
-            st.pbind.clear();
-            st.pbind.resize(ng, UNSET);
-            st.ivar.clear();
-            st.ipat.clear();
-            st.deferred.clear();
-            let matched = unify_args(tcx, &[input0], &[adj], st, false);
-            if matched && let Some(out) = out_pbind {
-                out.clear();
-                out.extend_from_slice(&st.pbind);
-            }
-            return matched;
-        }
+        let has_infer = self.s.tcx.arg_flags(adj) & tf::HAS_INFER != 0;
         let mut st = std::mem::take(&mut self.scratch_tmp.probe_ustate);
         st.pbind.clear();
         st.pbind.resize(ng, UNSET);
         st.ivar.clear();
         st.ipat.clear();
         st.deferred.clear();
-        let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
-        let ok = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false);
-        if ok && let Some(out) = out_pbind {
-            out.clear();
-            out.reserve(st.pbind.len());
-            for &t in &st.pbind {
-                out.push(if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) });
+        let ok = if !has_infer {
+            let matched = unify_args(&self.s.tcx, &[input0], &[adj], &mut st, false);
+            if matched && let Some(out) = out_pbind {
+                out.clear();
+                out.extend_from_slice(&st.pbind);
             }
-        }
+            matched
+        } else {
+            let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
+            let matched = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false);
+            if matched && let Some(out) = out_pbind {
+                out.clear();
+                out.reserve(st.pbind.len());
+                for &t in &st.pbind {
+                    out.push(if t == UNSET { t } else { self.s.tcx.uncanon(t, &vars) });
+                }
+            }
+            matched
+        };
         self.scratch_tmp.probe_ustate = st;
         ok
     }
@@ -330,37 +308,26 @@ impl<'w> Chk<'w> {
             None
         };
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
-        let st = if ng <= 8 {
-            let mut args = [0u32; 8];
-            for i in 0..ng {
-                let t = pbind.get(i).copied().unwrap_or(UNSET);
-                // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable: a type
-                // variable there matched no impl.
-                args[i] = match t {
-                    UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
-                    UNSET => self.fresh(),
-                    _ => t,
-                };
-            }
-            self.use_eval = true;
-            let ans = self.solve_trait_ans(bi, tr, &args[..ng], false);
-            self.use_eval = false;
-            ans.status
+        let mut buf = [0u32; 8];
+        let mut heap = Vec::new();
+        let args: &mut [u32] = if ng <= 8 {
+            &mut buf[..ng]
         } else {
-            let mut args = Vec::with_capacity(ng);
-            for i in 0..ng {
-                let t = pbind.get(i).copied().unwrap_or(UNSET);
-                args.push(match t {
-                    UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
-                    UNSET => self.fresh(),
-                    _ => t,
-                });
-            }
-            self.use_eval = true;
-            let ans = self.solve_trait_ans(bi, tr, &args, false);
-            self.use_eval = false;
-            ans.status
+            heap.resize(ng, 0);
+            &mut heap
         };
+        for (i, slot) in args.iter_mut().enumerate() {
+            let t = pbind.get(i).copied().unwrap_or(UNSET);
+            // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable.
+            *slot = match t {
+                UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
+                UNSET => self.fresh(),
+                _ => t,
+            };
+        }
+        self.use_eval = true;
+        let st = self.solve_trait_ans(bi, tr, args, false).status;
+        self.use_eval = false;
         let out = match st {
             Status::Ok => Some(true),
             Status::Ambig => Some(false),
@@ -464,15 +431,11 @@ impl<'w> Chk<'w> {
                         Some(prev) if prev.as_ptr() == sl.as_ptr() && prev.len() == sl.len() => {}
                         Some(prev) => {
                             ps.inh.extend_from_slice(prev);
-                            for &c in sl {
-                                if !ps.inh.contains(&c) {
-                                    ps.inh.push(c);
-                                }
-                            }
                             inh_merged = true;
                         }
                     }
-                } else {
+                }
+                if inh_merged {
                     for &c in sl {
                         if !ps.inh.contains(&c) {
                             ps.inh.push(c);
@@ -784,42 +747,42 @@ impl<'w> Chk<'w> {
 
     /// Whether `sup` is a supertrait of the trait `sub` (transitively; not `sub` itself).
     pub fn is_supertrait(&self, sup: u32, sub: u32) -> bool {
-        let mut has_direct = false;
-        for pr in self.w.preds_of(sub) {
-            if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 {
-                if pr.b == sup {
-                    return true;
+        let supers = |t: u32| {
+            self.w
+                .preds_of(t)
+                .iter()
+                .filter(|pr| pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0)
+                .map(|pr| pr.b)
+        };
+        let mut first_direct = [0u32; 8];
+        let mut n_dir = 0usize;
+        let mut overflow = Vec::new();
+        for b in supers(sub) {
+            if b == sup {
+                return true;
+            }
+            if n_dir < first_direct.len() {
+                if !first_direct[..n_dir].contains(&b) {
+                    first_direct[n_dir] = b;
+                    n_dir += 1;
                 }
-                has_direct = true;
+            } else if !first_direct.contains(&b) && !overflow.contains(&b) {
+                overflow.push(b);
             }
         }
-        if !has_direct {
+        if n_dir == 0 {
             return false;
         }
-        let mut todo: Vec<u32> = Vec::new();
-        let mut seen: Vec<u32> = Vec::new();
-        for pr in self.w.preds_of(sub) {
-            if pr.kind == concorde_ty::consts::pk::TRAIT
-                && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0
-                && !seen.contains(&pr.b)
-            {
-                seen.push(pr.b);
-                todo.push(pr.b);
-            }
-        }
+        let mut seen: Vec<u32> = first_direct[..n_dir].iter().chain(overflow.iter()).copied().collect();
+        let mut todo = seen.clone();
         while let Some(t) = todo.pop() {
-            for pr in self.w.preds_of(t) {
-                if pr.kind == concorde_ty::consts::pk::TRAIT
-                    && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0
-                    && !seen.contains(&pr.b)
-                {
-                    if pr.b == sup {
-                        return true;
-                    }
-                    if seen.len() < 256 {
-                        seen.push(pr.b);
-                        todo.push(pr.b);
-                    }
+            for b in supers(t) {
+                if b == sup {
+                    return true;
+                }
+                if seen.len() < 256 && !seen.contains(&b) {
+                    seen.push(b);
+                    todo.push(b);
                 }
             }
         }
@@ -865,8 +828,7 @@ impl<'w> Chk<'w> {
     }
 
     pub fn record_receiver_adjust(&mut self, node: u32, pick: &Pick) {
-        for (j, &(_, ov)) in pick.steps.iter().enumerate().take(pick.step + 1).skip(1) {
-            let _ = j;
+        for &(_, ov) in pick.steps.iter().take(pick.step + 1).skip(1) {
             self.record_adj(node, Adj::Deref { overloaded: ov });
         }
         let last = self.shallow(pick.steps[pick.step].0);

@@ -117,6 +117,47 @@ const INT_TYS: [u8; 4] = [TY_I8, TY_I16, TY_I32, TY_I64];
 const INT_PTR_TYS: [u8; 5] = [TY_I8, TY_I16, TY_I32, TY_I64, TY_PTR];
 const MOVE_TYS: [u8; 8] = [TY_I8, TY_I16, TY_I32, TY_I64, TY_I128, TY_F32, TY_F64, TY_PTR];
 
+fn plus_of(sz: u8) -> u8 {
+    match sz {
+        1 => S_PLUS1,
+        2 => S_PLUS2,
+        4 => S_PLUS4,
+        _ => S_PLUS8,
+    }
+}
+
+/// Emit a sized load (`movzx`/`mov`) with prefix/opcode for `sz in {1,2,4,8}` followed by a caller-supplied ModRM/SIB.
+fn emit_sized_load(a: &mut XAsm, sz: u8, reg: u8, idx: u8, base: u8, mem: impl FnOnce(&mut XAsm)) {
+    match sz {
+        1 => { a.slice(&[0x0F, 0xB6]); }
+        2 => { a.slice(&[0x0F, 0xB7]); }
+        4 => { a.b(0x8B); }
+        _ => { a.rex(true, reg, idx, base, false).b(0x8B); }
+    }
+    mem(a);
+}
+
+/// Emit a sized single-byte opcode (`op8` for 1B, `0x66 + op_v` for 2B, `op_v` for 4B, `REX.W + op_v` for 8B) on `[base]`/`[base+idx*s]`.
+fn emit_sized_op(a: &mut XAsm, sz: u8, op8: u8, op_v: u8, reg: u8, idx: u8, base: u8, mem: impl FnOnce(&mut XAsm)) {
+    match sz {
+        1 => { a.b(op8); }
+        2 => { a.b(0x66).b(op_v); }
+        4 => { a.b(op_v); }
+        _ => { a.rex(true, reg, idx, base, false).b(op_v); }
+    }
+    mem(a);
+}
+
+/// Emit a sized `0x0F` two-byte opcode (`[0x0F, op8]` / `0x66 [0x0F, op_v]` / `[0x0F, op_v]` / `REX.W [0x0F, op_v]`) on `[base]`.
+fn emit_sized_0f_base0(a: &mut XAsm, sz: u8, op8: u8, op_v: u8, reg: u8, base: u8) {
+    match sz {
+        1 => { a.slice(&[0x0F, op8]).mem_base0(reg, base); }
+        2 => { a.b(0x66).slice(&[0x0F, op_v]).mem_base0(reg, base); }
+        4 => { a.slice(&[0x0F, op_v]).mem_base0(reg, base); }
+        _ => { a.rex(true, reg, 0, base, false).slice(&[0x0F, op_v]).mem_base0(reg, base); }
+    }
+}
+
 /// Emit standard x86_64 ALU `op r_dst, r_src` at operand width `bytes` (1, 2, 4, or 8; 1/2 use 32-bit clean ops).
 fn alu_rr(a: &mut XAsm, op32: u8, bytes: u8, dst: u8, src: u8) {
     // 1/2-byte operands are loaded zero-extended into 32-bit registers, so 32-bit ALU is exact for add/sub/and/or/xor!
@@ -124,42 +165,25 @@ fn alu_rr(a: &mut XAsm, op32: u8, bytes: u8, dst: u8, src: u8) {
     a.rex(w, src, 0, dst, false).b(op32).modrm_rr(src, dst);
 }
 
+/// Emit a sized `op r/m, r` instruction (`op8` for 1B, `0x66 + op_v` for 2B, `op_v` for 4B, `REX.W + op_v` for 8B).
+fn emit_sized_rr(a: &mut XAsm, sz: u8, op8: u8, op_v: u8, dst: u8, src: u8) {
+    match sz {
+        1 => { a.rex(false, src, 0, dst, dst >= 4 || src >= 4).b(op8); }
+        2 => { a.b(0x66).rex(false, src, 0, dst, false).b(op_v); }
+        4 => { a.rex(false, src, 0, dst, false).b(op_v); }
+        _ => { a.rex(true, src, 0, dst, false).b(op_v); }
+    }
+    a.modrm_rr(src, dst);
+}
+
 /// Emit `cmp r_a, r_b` at exact operand width `bytes` (1, 2, 4, or 8) so flags (CF/OF/SF/ZF) match signed/unsigned width!
 fn cmp_rr(a: &mut XAsm, bytes: u8, lhs: u8, rhs: u8) {
-    match bytes {
-        1 => {
-            a.rex(false, rhs, 0, lhs, lhs >= 4 || rhs >= 4).b(0x38).modrm_rr(rhs, lhs);
-        }
-        2 => {
-            a.b(0x66).rex(false, rhs, 0, lhs, false).b(0x39).modrm_rr(rhs, lhs);
-        }
-        4 => {
-            a.rex(false, rhs, 0, lhs, false).b(0x39).modrm_rr(rhs, lhs);
-        }
-        _ => {
-            a.rex(true, rhs, 0, lhs, false).b(0x39).modrm_rr(rhs, lhs);
-        }
-    }
+    emit_sized_rr(a, bytes, 0x38, 0x39, lhs, rhs);
 }
 
 /// Emit `add`/`sub` at exact operand width `bytes` (1, 2, 4, 8) so `CF`/`OF` reflect exact integer width!
 fn addsub_exact_rr(a: &mut XAsm, is_sub: bool, bytes: u8, dst: u8, src: u8) {
-    let op8 = if is_sub { 0x28 } else { 0x00 };
-    let op_v = if is_sub { 0x29 } else { 0x01 };
-    match bytes {
-        1 => {
-            a.rex(false, src, 0, dst, dst >= 4 || src >= 4).b(op8).modrm_rr(src, dst);
-        }
-        2 => {
-            a.b(0x66).rex(false, src, 0, dst, false).b(op_v).modrm_rr(src, dst);
-        }
-        4 => {
-            a.rex(false, src, 0, dst, false).b(op_v).modrm_rr(src, dst);
-        }
-        _ => {
-            a.rex(true, src, 0, dst, false).b(op_v).modrm_rr(src, dst);
-        }
-    }
+    emit_sized_rr(a, bytes, if is_sub { 0x28 } else { 0x00 }, if is_sub { 0x29 } else { 0x01 }, dst, src);
 }
 
 /// Emit `add`/`sub` with immediate hole `S_B` at exact operand width `bytes` (1, 2, 4, 8).
@@ -416,19 +440,9 @@ fn build_tables() -> X86Tables {
             if sh == 4 {
                 ld.rex(true, 0, 0, RDX, false).b(0xC1).modrm_rr(4, RDX).b(4);
                 alu_rr(&mut ld, 0x01, 8, RCX, RDX);
-                match sz {
-                    1 => ld.slice(&[0x0F, 0xB6]).mem_base0(RAX, RCX),
-                    2 => ld.slice(&[0x0F, 0xB7]).mem_base0(RAX, RCX),
-                    4 => ld.b(0x8B).mem_base0(RAX, RCX),
-                    _ => ld.rex(true, RAX, 0, RCX, false).b(0x8B).mem_base0(RAX, RCX),
-                };
+                emit_sized_load(&mut ld, sz, RAX, 0, RCX, |a| { a.mem_base0(RAX, RCX); });
             } else {
-                match sz {
-                    1 => ld.slice(&[0x0F, 0xB6]).mem_base_idx(RAX, RCX, RDX, sh),
-                    2 => ld.slice(&[0x0F, 0xB7]).mem_base_idx(RAX, RCX, RDX, sh),
-                    4 => ld.b(0x8B).mem_base_idx(RAX, RCX, RDX, sh),
-                    _ => ld.rex(true, RAX, RDX, RCX, false).b(0x8B).mem_base_idx(RAX, RCX, RDX, sh),
-                };
+                emit_sized_load(&mut ld, sz, RAX, RDX, RCX, |a| { a.mem_base_idx(RAX, RCX, RDX, sh); });
             }
             ld.st_rsp(RAX, sz, S_D);
             b.def(OP_LOAD_IDX, ty, sh, ld);
@@ -438,19 +452,9 @@ fn build_tables() -> X86Tables {
             if sh == 4 {
                 st.rex(true, 0, 0, RDX, false).b(0xC1).modrm_rr(4, RDX).b(4);
                 alu_rr(&mut st, 0x01, 8, RCX, RDX);
-                match sz {
-                    1 => st.b(0x88).mem_base0(RAX, RCX),
-                    2 => st.b(0x66).b(0x89).mem_base0(RAX, RCX),
-                    4 => st.b(0x89).mem_base0(RAX, RCX),
-                    _ => st.rex(true, RAX, 0, RCX, false).b(0x89).mem_base0(RAX, RCX),
-                };
+                emit_sized_op(&mut st, sz, 0x88, 0x89, RAX, 0, RCX, |a| { a.mem_base0(RAX, RCX); });
             } else {
-                match sz {
-                    1 => st.b(0x88).mem_base_idx(RAX, RCX, RDX, sh),
-                    2 => st.b(0x66).b(0x89).mem_base_idx(RAX, RCX, RDX, sh),
-                    4 => st.b(0x89).mem_base_idx(RAX, RCX, RDX, sh),
-                    _ => st.rex(true, RAX, RDX, RCX, false).b(0x89).mem_base_idx(RAX, RCX, RDX, sh),
-                };
+                emit_sized_op(&mut st, sz, 0x88, 0x89, RAX, RDX, RCX, |a| { a.mem_base_idx(RAX, RCX, RDX, sh); });
             }
             b.def(OP_STORE_IDX, ty, sh, st);
         }
@@ -534,20 +538,7 @@ fn build_tables() -> X86Tables {
             // Mask shift count to bitwidth - 1 (matches Rust/ARM64 shift masking).
             let mask = (sz as u32 * 8) - 1;
             a.b(0x83).modrm_rr(4, RCX).b(mask as u8); // and ecx, mask
-            match sz {
-                1 => {
-                    a.b(0xD2).modrm_rr(ext, RAX); // shl/shr/sar al, cl
-                }
-                2 => {
-                    a.b(0x66).b(0xD3).modrm_rr(ext, RAX); // shl/shr/sar ax, cl
-                }
-                4 => {
-                    a.b(0xD3).modrm_rr(ext, RAX); // shl/shr/sar eax, cl
-                }
-                _ => {
-                    a.rex(true, 0, 0, RAX, false).b(0xD3).modrm_rr(ext, RAX); // shl/shr/sar rax, cl
-                }
-            }
+            emit_sized_op(&mut a, sz, 0xD2, 0xD3, 0, 0, RAX, |a| { a.modrm_rr(ext, RAX); });
             a.st_rsp(RAX, sz, S_D);
             b.def(code, ty, 0, a);
         }
@@ -667,20 +658,7 @@ fn build_tables() -> X86Tables {
             let sz = ty_bytes(ty);
             let mut a = XAsm::new();
             a.ld_rsp(RAX, sz, S_A);
-            match sz {
-                1 => {
-                    a.b(0xC0).modrm_rr(ext, RAX).hole8(S_B);
-                }
-                2 => {
-                    a.b(0x66).b(0xC1).modrm_rr(ext, RAX).hole8(S_B);
-                }
-                4 => {
-                    a.b(0xC1).modrm_rr(ext, RAX).hole8(S_B);
-                }
-                _ => {
-                    a.rex(true, 0, 0, RAX, false).b(0xC1).modrm_rr(ext, RAX).hole8(S_B);
-                }
-            }
+            emit_sized_op(&mut a, sz, 0xC0, 0xC1, 0, 0, RAX, |a| { a.modrm_rr(ext, RAX).hole8(S_B); });
             a.st_rsp(RAX, sz, S_D);
             b.def(code, ty, 0, a);
         }
@@ -1426,12 +1404,7 @@ fn build_tables() -> X86Tables {
             } else {
                 let sz = ty_bytes(ty);
                 let lsz = if sub == 0 { 8 } else { sz };
-                match lsz {
-                    1 => par.slice(&[0x0F, 0xB6]).mem_rbp_hole(RAX, S_A),
-                    2 => par.slice(&[0x0F, 0xB7]).mem_rbp_hole(RAX, S_A),
-                    4 => par.b(0x8B).mem_rbp_hole(RAX, S_A),
-                    _ => par.rex(true, RAX, 0, RBP, false).b(0x8B).mem_rbp_hole(RAX, S_A),
-                };
+                emit_sized_load(&mut par, lsz, RAX, 0, RBP, |p| { p.mem_rbp_hole(RAX, S_A); });
                 par.st_rsp(RAX, sz, S_D);
             }
             b.def(OP_PARAMSTK, ty, sub, par);
@@ -1477,12 +1450,7 @@ fn build_tables() -> X86Tables {
         {
             let mut a = XAsm::new();
             a.ld_rsp(RCX, 8, S_A);
-            match sz {
-                1 => a.slice(&[0x0F, 0xB6]).mem_base0(RAX, RCX),
-                2 => a.slice(&[0x0F, 0xB7]).mem_base0(RAX, RCX),
-                4 => a.b(0x8B).mem_base0(RAX, RCX),
-                _ => a.rex(true, RAX, 0, RCX, false).b(0x8B).mem_base0(RAX, RCX),
-            };
+            emit_sized_load(&mut a, sz, RAX, 0, RCX, |a| { a.mem_base0(RAX, RCX); });
             a.st_rsp(RAX, sz, S_D);
             b.def_subs(OP_ATOMIC_LOAD, ty, &[0, 1, 2, 3], a);
         }
@@ -1490,54 +1458,29 @@ fn build_tables() -> X86Tables {
         {
             let mut a = XAsm::new();
             a.ld_rsp(RCX, 8, S_D).ld_rsp(RAX, sz, S_A);
-            match sz {
-                1 => a.b(0x88).mem_base0(RAX, RCX),
-                2 => a.b(0x66).b(0x89).mem_base0(RAX, RCX),
-                4 => a.b(0x89).mem_base0(RAX, RCX),
-                _ => a.rex(true, RAX, 0, RCX, false).b(0x89).mem_base0(RAX, RCX),
-            };
+            emit_sized_op(&mut a, sz, 0x88, 0x89, RAX, 0, RCX, |a| { a.mem_base0(RAX, RCX); });
             b.def_subs(OP_ATOMIC_STORE, ty, &[0, 1, 2], a);
 
             let mut sc = XAsm::new();
             sc.ld_rsp(RCX, 8, S_D).ld_rsp(RAX, sz, S_A);
-            match sz {
-                1 => sc.b(0x86).mem_base0(RAX, RCX),
-                2 => sc.b(0x66).b(0x87).mem_base0(RAX, RCX),
-                4 => sc.b(0x87).mem_base0(RAX, RCX),
-                _ => sc.rex(true, RAX, 0, RCX, false).b(0x87).mem_base0(RAX, RCX),
-            };
+            emit_sized_op(&mut sc, sz, 0x86, 0x87, RAX, 0, RCX, |a| { a.mem_base0(RAX, RCX); });
             b.def(OP_ATOMIC_STORE, ty, ORD_ACQREL, sc);
         }
         // ATOMIC_XCHG (`xchg [rcx], rax` — implicit LOCK!)
         {
             let mut a = XAsm::new();
             a.ld_rsp(RCX, 8, S_A).ld_rsp(RAX, sz, S_B);
-            match sz {
-                1 => a.b(0x86).mem_base0(RAX, RCX),
-                2 => a.b(0x66).b(0x87).mem_base0(RAX, RCX),
-                4 => a.b(0x87).mem_base0(RAX, RCX),
-                _ => a.rex(true, RAX, 0, RCX, false).b(0x87).mem_base0(RAX, RCX),
-            };
+            emit_sized_op(&mut a, sz, 0x86, 0x87, RAX, 0, RCX, |a| { a.mem_base0(RAX, RCX); });
             a.st_rsp(RAX, sz, S_D);
             b.def_subs(OP_ATOMIC_XCHG, ty, &[0, 1, 2, 3], a);
         }
         // ATOMIC_CAS: `d` = old, `d + sz` = ok_u8; `a` = ptr; `b` = expected, `b + sz` = desired
         {
-            let plus = match sz {
-                1 => S_PLUS1,
-                2 => S_PLUS2,
-                4 => S_PLUS4,
-                _ => S_PLUS8,
-            };
+            let plus = plus_of(sz);
             let mut a = XAsm::new();
             a.ld_rsp(RSI, 8, S_A).ld_rsp(RAX, sz, S_B).ld_rsp(RCX, sz, S_B | plus);
             a.b(0xF0); // LOCK
-            match sz {
-                1 => a.slice(&[0x0F, 0xB0]).mem_base0(RCX, RSI),
-                2 => a.b(0x66).slice(&[0x0F, 0xB1]).mem_base0(RCX, RSI),
-                4 => a.slice(&[0x0F, 0xB1]).mem_base0(RCX, RSI),
-                _ => a.rex(true, RCX, 0, RSI, false).slice(&[0x0F, 0xB1]).mem_base0(RCX, RSI),
-            };
+            emit_sized_0f_base0(&mut a, sz, 0xB0, 0xB1, RCX, RSI);
             a.setcc(CC_E, RDX);
             a.st_rsp(RAX, sz, S_D).st_rsp(RDX, 1, S_D | plus);
             b.def_subs(OP_ATOMIC_CAS, ty, &[0, 1, 2, 3], a);
@@ -1550,12 +1493,7 @@ fn build_tables() -> X86Tables {
                 a.rex(sz == 8, 0, 0, RAX, false).b(0xF7).modrm_rr(3, RAX); // neg
             }
             a.b(0xF0); // LOCK
-            match sz {
-                1 => a.slice(&[0x0F, 0xC0]).mem_base0(RAX, RCX),
-                2 => a.b(0x66).slice(&[0x0F, 0xC1]).mem_base0(RAX, RCX),
-                4 => a.slice(&[0x0F, 0xC1]).mem_base0(RAX, RCX),
-                _ => a.rex(true, RAX, 0, RCX, false).slice(&[0x0F, 0xC1]).mem_base0(RAX, RCX),
-            };
+            emit_sized_0f_base0(&mut a, sz, 0xC0, 0xC1, RAX, RCX);
             a.st_rsp(RAX, sz, S_D);
             b.def_subs(code, ty, &[0, 1, 2, 3], a);
         }
@@ -1572,13 +1510,7 @@ fn build_tables() -> X86Tables {
         ] {
             let mut a = XAsm::new();
             a.ld_rsp(RSI, 8, S_A).ld_rsp(RCX, sz, S_B);
-            // Initial load of *ptr into rax
-            match sz {
-                1 => a.slice(&[0x0F, 0xB6]).mem_base0(RAX, RSI),
-                2 => a.slice(&[0x0F, 0xB7]).mem_base0(RAX, RSI),
-                4 => a.b(0x8B).mem_base0(RAX, RSI),
-                _ => a.rex(true, RAX, 0, RSI, false).b(0x8B).mem_base0(RAX, RSI),
-            };
+            emit_sized_load(&mut a, sz, RAX, 0, RSI, |a| { a.mem_base0(RAX, RSI); });
             let loop_pos = a.bytes.len();
             a.mov_rr64(RDX, RAX); // rdx = candidate new value
             match code {
@@ -1603,12 +1535,7 @@ fn build_tables() -> X86Tables {
                 }
             }
             a.b(0xF0); // LOCK cmpxchg [rsi], rdx
-            match sz {
-                1 => a.slice(&[0x0F, 0xB0]).mem_base0(RDX, RSI),
-                2 => a.b(0x66).slice(&[0x0F, 0xB1]).mem_base0(RDX, RSI),
-                4 => a.slice(&[0x0F, 0xB1]).mem_base0(RDX, RSI),
-                _ => a.rex(true, RDX, 0, RSI, false).slice(&[0x0F, 0xB1]).mem_base0(RDX, RSI),
-            };
+            emit_sized_0f_base0(&mut a, sz, 0xB0, 0xB1, RDX, RSI);
             let rel = (loop_pos as isize) - (a.bytes.len() as isize + 2);
             a.b(0x75).b(rel as i8 as u8); // jne .loop
             a.st_rsp(RAX, sz, S_D);

@@ -199,6 +199,10 @@ impl Chk<'_> {
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
         let tk_ = |s: &Self, c: u32| s.ty[(s.bi[bi].base + c) as usize];
+        let pair = |n: u32| {
+            let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
+            (it.next().unwrap(), it.next().unwrap())
+        };
         match kd {
             k::E_LIT => self.gen_lit(bi, n),
             // `x.use` (ergonomic_clones): the operand's type (a copy, a clone or the value moved).
@@ -305,11 +309,7 @@ impl Chk<'_> {
                 self.unify(t, at)
             }
             k::E_REPEAT => {
-                // The element is a coercion site to the element type, which waits for an expected one like an array
-                // element's (rustc's `check_expr_repeat` coerces it to the expectation: `[r; 2]` against `[&dyn Foo;
-                // 2]`, `[X; 0]` against `[Weak<dyn Send>; 0]`).
-                let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
-                let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                let (k0, k1) = pair(n);
                 let ct = tk_(self, k0);
                 let e = self.fresh();
                 self.push(pk::COERCE, bi, self.g(bi, k0), ct, e, cm::EXPECT);
@@ -368,21 +368,17 @@ impl Chk<'_> {
                     }
                     k::E_FOR => self.gen_for(bi, n),
                     k::E_ASSIGN => {
-                        let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
-                        let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                        let (k0, k1) = pair(n);
                         let (l, r) = (tk_(self, k0), tk_(self, k1));
                         self.coerce_site(bi, self.g(bi, k1), r, l);
-                        // rustc checks the place first: a value that may coerce waits for the place's type
-                        // (`s.c = &[5, 6]` into a `*const [u32]` field), also through the first half of phase 1
-                        // (`cm::ASSIGN`, rule 783), where what waited before it decides first.
+                        // Wait for place type through phase 0 and pat_hold (`cm::ASSIGN`, rule 783).
                         self.pend.last_mut().unwrap().c = cm::ASSIGN;
                     }
                     _ => self.item(pk::ASSIGN_OP, bi, g),
                 }
             }
             k::E_LET => {
-                let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
-                let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                let (k0, k1) = pair(n);
                 self.unify(t, ty::BOOL);
                 let st = tk_(self, k1);
                 self.unify(self.pexp[self.g(bi, k0) as usize], st);
@@ -402,8 +398,7 @@ impl Chk<'_> {
             k::E_BINARY => {
                 let op = b.fl(n) & k::F_OP_MASK;
                 if op >= k::B_AND {
-                    let mut it = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR);
-                    let (k0, k1) = (it.next().unwrap(), it.next().unwrap());
+                    let (k0, k1) = pair(n);
                     let (l, r) = (tk_(self, k0), tk_(self, k1));
                     self.unify(l, ty::BOOL);
                     self.unify(r, ty::BOOL);
@@ -465,31 +460,12 @@ impl Chk<'_> {
             k::E_BUILTIN if self.f.syms.get(b.payload[n as usize] as usize).is_some_and(|s| s == "offset_of") => {
                 self.unify(t, Self::usize_ty())
             }
-            k::ARRAY_LEN
-            | k::CONST_INIT
-            | k::DISCR
-            | k::FN
-            | k::PARAMS
-            | k::PARAM
-            | k::SELF_PARAM
-            | k::ARM
-            | k::E_FIELD_INIT
-            | k::ATTR
-            | k::ABI
-            | k::LIFETIME
-            // `dyn FnOnce() + Send + '_` in a body (`thread::spawn_unchecked`'s transmute): the type lowering skips it.
-            | k::LIFETIME_BOUND
-            // `for<'a>` in a body's type (`for<'a> fn(&'a T)`, `dyn for<'r> FnMut(&'r usize)`) or on a closure: regions
-            // are erased, so the binder and its lifetime parameters say nothing about types.
-            | k::BINDER
-            | k::LIFETIME_PARAM
-            | k::DELIM
-            | k::PATH_SEG => {}
+            k::ARRAY_LEN | k::CONST_INIT | k::DISCR | k::FN | k::PARAMS | k::PARAM | k::SELF_PARAM
+            | k::ARM | k::E_FIELD_INIT | k::ATTR | k::ABI | k::LIFETIME | k::LIFETIME_BOUND
+            | k::BINDER | k::LIFETIME_PARAM | k::DELIM | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),
             _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd)
-                || kd == k::TRAIT_BOUND
-                || kd == k::CONST_ARG
-                || kd == k::ASSOC_BINDING => {}
+                || matches!(kd, k::TRAIT_BOUND | k::CONST_ARG | k::ASSOC_BINDING) => {}
             _ => self.unsupported(bi, k::kind_name(kd)),
         }
     }

@@ -598,15 +598,7 @@ impl Infer {
             }
             tk::TUPLE => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
-                if lp.len() != lt.len() {
-                    return false;
-                }
-                for i in (0..lp.len()).rev() {
-                    if lp[i] != lt[i] {
-                        self.eqs.push((lp[i], lt[i]));
-                    }
-                }
-                return true;
+                return push_list_eqs(&mut self.eqs, lp, lt);
             }
             tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
                 if pe[1] != te[1] {
@@ -614,27 +606,11 @@ impl Infer {
                 }
                 let lp = if pe[2] != 0 && pe[2] != UNSET { tcx.list(pe[2]) } else { &[] };
                 let lt = if te[2] != 0 && te[2] != UNSET { tcx.list(te[2]) } else { &[] };
-                if lp.len() != lt.len() {
-                    return false;
-                }
-                for i in (0..lp.len()).rev() {
-                    if lp[i] != lt[i] {
-                        self.eqs.push((lp[i], lt[i]));
-                    }
-                }
-                return true;
+                return push_list_eqs(&mut self.eqs, lp, lt);
             }
             tk::FN_PTR => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
-                if lp[0] != lt[0] || lp.len() != lt.len() {
-                    return false;
-                }
-                for i in (1..lp.len()).rev() {
-                    if lp[i] != lt[i] {
-                        self.eqs.push((lp[i], lt[i]));
-                    }
-                }
-                return true;
+                return lp[0] == lt[0] && push_list_eqs(&mut self.eqs, &lp[1..], &lt[1..]);
             }
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
@@ -667,6 +643,19 @@ impl Infer {
         }
         true
     }
+}
+
+#[inline]
+fn push_list_eqs(eqs: &mut Vec<(u32, u32)>, lp: &[u32], lt: &[u32]) -> bool {
+    if lp.len() != lt.len() {
+        return false;
+    }
+    for i in (0..lp.len()).rev() {
+        if lp[i] != lt[i] {
+            eqs.push((lp[i], lt[i]));
+        }
+    }
+    true
 }
 
 #[cfg(test)]

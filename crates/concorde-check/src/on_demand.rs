@@ -17,12 +17,12 @@ use crate::cx::{Chk, ChkScratch, Lang};
 use crate::exec::typed_node;
 use crate::facts::Facts;
 use crate::merge::{Base, Delta, Export, Import, ImportState};
-use crate::prep::{deleg_body, flatten, for_await, locals, records};
+use crate::prep::{bodies, deleg_body, flatten, for_await, records};
 use crate::session::Provider;
 use crate::typed::TypedBody;
 use concorde_expand::expand::ExpandScratch;
 use concorde_expand::syntax_glue::Syn;
-use concorde_resolve::consts::{NS_VALUE, dk, res};
+use concorde_resolve::consts::{NS_VALUE, dk};
 use concorde_resolve::query::Query;
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -148,26 +148,6 @@ impl OnDemand {
             lazy_parsed_count: AtomicUsize::new(0),
             check_ns: AtomicU64::new(0),
         })
-    }
-
-    /// Exports every on-demand body checked so far (and all of their closure mappings) into `dst_tcx` (which must
-    /// extend `base_tcx`). Used by shared-world proc-macro host handoff (`pm/share.rs`) so the program inherits the
-    /// host's checked `std` bodies without checking all 54.5k `std` bodies eagerly.
-    pub fn snapshot_into(&self, dst_tcx: &mut Tcx) -> (FxMap<u32, Arc<TypedBody>>, FxMap<u32, (u32, u32)>) {
-        let mut typed = FxMap::default();
-        let mut closures = FxMap::default();
-        let mut stack = Vec::new();
-        let mut m_tys = Vec::new();
-        let mut m_lists = Vec::new();
-        for (def, slot) in self.slots.iter().enumerate() {
-            let Some(Some(cd)) = slot.get() else { continue };
-            let (tb, _) = self.materialize(cd, dst_tcx, &mut stack, &mut m_tys, &mut m_lists);
-            for c in &tb.closures {
-                closures.insert(c.def, (def as u32, c.node));
-            }
-            typed.insert(def as u32, tb);
-        }
-        (typed, closures)
     }
 
     /// Returns `Some((owner_def, closure_node))` if `def` is an on-demand closure stand-in DefId (O(1) lock-free for
@@ -322,17 +302,11 @@ impl OnDemand {
         let &tok = tok_lo.get(node as usize)?;
         let &fnode = prov.src.fn_by_tok.get(&tok)?;
         let arena = &prov.ex.arena;
-        let mut body = if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
-            let x = facts.deleg.get(&def)?;
-            if !x.error.is_empty() {
-                return None;
-            }
-            let mut db = deleg_body::deleg_body(prov.ex, prov.refs.merged_old, facts, def, x).ok()?;
-            let leaf = arena.children(prov.refs.merged_old[x.reuse as usize] as usize).find(|&c| arena.kind(c) == k::FN_BODY);
-            if let (Some(br), Some(&ti)) = (prov.refs.bodies, leaf.and_then(|l| prov.src.leaf_rec.get(&(l as u32)))) {
+        let apply_res = |body: &mut Body, leaf: Option<u32>, cache: &mut ShardCheckCache<'_>| {
+            if let (Some(br), Some(&ti)) = (prov.refs.bodies, leaf.and_then(|l| prov.src.leaf_rec.get(&l))) {
                 let blocks = facts.block_traits.get(&def).map_or(&[][..], Vec::as_slice);
                 records::apply_with_buf(
-                    &mut db.body,
+                    body,
                     br.of(ti as usize),
                     blocks,
                     prov.refs.merged_old,
@@ -340,20 +314,32 @@ impl OnDemand {
                     &mut cache.rec_buf,
                 );
             } else {
-                resolve_one_cpu(prov, facts, sworld, &mut db.body);
+                resolve_one_cpu(prov, facts, sworld, body);
             }
+        };
+        let mut body = if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
+            let x = facts.deleg.get(&def)?;
+            if !x.error.is_empty() {
+                return None;
+            }
+            let mut db = deleg_body::deleg_body(prov.ex, prov.refs.merged_old, facts, def, x).ok()?;
+            let leaf = arena
+                .children(prov.refs.merged_old[x.reuse as usize] as usize)
+                .find(|&c| arena.kind(c) == k::FN_BODY)
+                .map(|c| c as u32);
+            apply_res(&mut db.body, leaf, cache);
             deleg_body::finish(&mut db);
             db.body
         } else {
             let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
             let leaf = arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind)? as u32;
-            let (mut b, was_lazy) = if prov.ex.body_root.contains_key(&leaf) {
+            let (mut b, rec_leaf) = if prov.ex.body_root.contains_key(&leaf) {
                 let b = if want_kind == k::CONST_INIT {
                     flatten::flatten_const(prov.ex, fnode, leaf, def)?
                 } else {
                     flatten::flatten_fn(prov.ex, fnode, leaf, def)?
                 };
-                (b, false)
+                (b, Some(leaf))
             } else {
                 let syn = match cache.syn.as_mut() {
                     Some(s) => s,
@@ -366,23 +352,9 @@ impl OnDemand {
                 } else {
                     flatten::flatten_fn_lazy(prov.ex, fnode, &lb, def)?
                 };
-                (b, true)
+                (b, None)
             };
-            if !was_lazy
-                && let (Some(br), Some(&ti)) = (prov.refs.bodies, prov.src.leaf_rec.get(&leaf))
-            {
-                let blocks = facts.block_traits.get(&def).map_or(&[][..], Vec::as_slice);
-                records::apply_with_buf(
-                    &mut b,
-                    br.of(ti as usize),
-                    blocks,
-                    prov.refs.merged_old,
-                    &sworld.defs,
-                    &mut cache.rec_buf,
-                );
-            } else {
-                resolve_one_cpu(prov, facts, sworld, &mut b);
-            }
+            apply_res(&mut b, rec_leaf, cache);
             b
         };
         if body.wk {
@@ -396,7 +368,7 @@ impl OnDemand {
     fn check_body_inner<'w>(
         &self,
         def: u32,
-        mut body: Body,
+        body: Body,
         f: &'w Facts,
         w: &'w World,
         lang: &Lang,
@@ -409,31 +381,26 @@ impl OnDemand {
             self.alloc_overflow_block(16)
         };
         let cap = if packed { CLOSURE_CAP as u32 } else { 16 };
-        match self.run_chk_once(def, &body, f, w, lang, base_clo, cap, cache) {
-            ChkAttempt::Ok { mut tb, delta, end_clo } => {
-                body.suffix = Vec::new();
-                body.block_traits = Vec::new();
-                tb.bm = Vec::new();
-                tb.body = body;
-                let closure_nodes = if packed {
-                    self.record_packed_closures(base_clo, end_clo, &tb)
-                } else {
+        let finish_ok = |mut body: Body, mut tb: TypedBody, delta: Delta, packed_range: Option<(u32, u32)>| {
+            body.suffix = Vec::new();
+            body.block_traits = Vec::new();
+            tb.bm = Vec::new();
+            tb.body = body;
+            let closure_nodes = match packed_range {
+                Some((lo, hi)) => self.record_packed_closures(lo, hi, &tb),
+                None => {
                     self.record_overflow_closures(def, &tb);
                     Box::default()
-                };
-                self.finish_checked(tb, delta, closure_nodes)
-            }
+                }
+            };
+            self.finish_checked(tb, delta, closure_nodes)
+        };
+        match self.run_chk_once(def, &body, f, w, lang, base_clo, cap, cache) {
+            ChkAttempt::Ok { tb, delta, end_clo } => finish_ok(body, tb, delta, packed.then_some((base_clo, end_clo))),
             ChkAttempt::ClosureOverflow(needed) => {
                 let ov_base = self.alloc_overflow_block(needed);
                 match self.run_chk_once(def, &body, f, w, lang, ov_base, needed, cache) {
-                    ChkAttempt::Ok { mut tb, delta, .. } => {
-                        body.suffix = Vec::new();
-                        body.block_traits = Vec::new();
-                        tb.bm = Vec::new();
-                        tb.body = body;
-                        self.record_overflow_closures(def, &tb);
-                        self.finish_checked(tb, delta, Box::default())
-                    }
+                    ChkAttempt::Ok { tb, delta, .. } => finish_ok(body, tb, delta, None),
                     ChkAttempt::ClosureOverflow(_) | ChkAttempt::Panic => self.panicked_checked(def),
                 }
             }
@@ -612,29 +579,12 @@ fn resolve_one_cpu(prov: &Provider<'_>, facts: &Facts, sworld: &World, b: &mut B
     if !q1.is_empty() {
         let r1 = prov.refs.resolved.query_cpu(&arena, &q1);
         for (i, &n) in q1_at.iter().enumerate() {
-            let r = r1[i];
-            if r.res != 0 && r.rest == 0 && res::class(r.res) == res::DEF {
-                let d = res::payload(r.res);
-                let kd = sworld.kind(d);
-                let unit = facts.ctor.get(d as usize).copied() == Some(0);
-                if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC)
-                    || (matches!(kd, dk::VARIANT | dk::STRUCT) && unit)
-                {
-                    is_path.insert(n, r.res);
-                }
+            if bodies::is_pat_item_def(sworld, facts, r1[i]) {
+                is_path.insert(n, r1[i].res);
             }
         }
     }
-    let mut qs = {
-        let pi = |n: u32| is_path.contains_key(&n);
-        let mut wk = locals::Walker::new(b, &pi);
-        wk.run();
-        let qs = std::mem::take(&mut wk.queries);
-        for (&n, &r) in &is_path {
-            b.res[n as usize] = r;
-        }
-        qs
-    };
+    let mut qs = bodies::walk_body_locals(b, &is_path);
     if !qs.is_empty() {
         let q2: Vec<Query> =
             qs.iter_mut().map(|q| Query { segs: std::mem::take(&mut q.segs), scope, def: b.def, ns: q.ns }).collect();
@@ -653,8 +603,8 @@ mod tests {
     use super::*;
     use crate::ast::{Body, k, lit};
     use crate::session::Session;
-    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
-    use concorde_resolve::consts::{dk, res};
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
+    use concorde_resolve::consts::dk;
     use concorde_ty::consts::{tk, ty};
 
     fn make_world_with_closure_and_tuple() -> (Facts, World, Tcx, Vec<Body>) {
@@ -662,96 +612,38 @@ mod tests {
         let i32_ty = ty::INT0 + 2;
         let tup_ty = tcx.tuple(&[i32_ty, ty::BOOL]);
         let mut w = empty_world(4);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        // def 1: fn closed_lit() -> i32 { 42 } (zero-delta: uses only base types)
-        w.defs[1] = def(dk::FN, 0, 1);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 1), def(dk::FN, 0, 2), def(dk::FN, 0, 3)];
         w.ty_of[1] = fn_sig(&mut tcx, &[], i32_ty);
-        // def 2: fn delta_ref(x: i32) -> (i32, bool) { let _r = &x; (x, true) } (interns &i32 not in base_tcx!)
-        w.defs[2] = def(dk::FN, 0, 2);
         w.ty_of[2] = fn_sig(&mut tcx, &[i32_ty], tup_ty);
-        // def 3: fn with_closure(x: i32) -> i32 { let f = || x; f() }
-        w.defs[3] = def(dk::FN, 0, 3);
         w.ty_of[3] = fn_sig(&mut tcx, &[i32_ty], i32_ty);
         tcx.freeze();
 
         let mut f = empty_facts(&w);
         f.paths.push_child(NONE, "m");
-        f.paths.push_child(0, "closed_lit");
-        f.paths.push_child(0, "delta_ref");
-        f.paths.push_child(0, "with_closure");
+        for name in ["closed_lit", "delta_ref", "with_closure"] {
+            f.paths.push_child(0, name);
+        }
 
-        // Body 1: fn closed_lit() -> i32 { 42 }
-        let mut b1 = Body { def: 1, ..Default::default() };
-        let fn1 = push(&mut b1, k::FN, 0, 0, NONE);
-        let blk1 = push(&mut b1, k::E_BLOCK, 0, 0, fn1);
-        let st1 = push(&mut b1, k::STMT_EXPR, 0, 0, blk1);
-        let l1 = push(&mut b1, k::E_LIT, 0, 0, st1);
-        b1.lit[l1 as usize] = lit::INT;
-        close(&mut b1, l1);
-        close(&mut b1, st1);
-        close(&mut b1, blk1);
-        close(&mut b1, fn1);
-
-        // Body 2: fn delta_ref(x: i32) -> (i32, bool) { let _ = &x; (x, true) }
-        let mut b2 = Body { def: 2, ..Default::default() };
-        let fn2 = push(&mut b2, k::FN, 0, 0, NONE);
-        let ps2 = push(&mut b2, k::PARAMS, 0, 0, fn2);
-        let p2 = push(&mut b2, k::PARAM, 0, 0, ps2);
-        let px2 = push(&mut b2, k::PAT_IDENT, 0, 0, p2);
-        close(&mut b2, px2);
-        close(&mut b2, p2);
-        close(&mut b2, ps2);
-        let blk2 = push(&mut b2, k::E_BLOCK, 0, 0, fn2);
-        let sl2 = push(&mut b2, k::STMT_LET, k::F_LET_INIT, 0, blk2);
-        let pw2 = push(&mut b2, k::PAT_WILD, 0, 0, sl2);
-        close(&mut b2, pw2);
-        let rf2 = push(&mut b2, k::E_REF, 0, 0, sl2);
-        let lx2 = push(&mut b2, k::E_PATH, 0, 0, rf2);
-        b2.res[lx2 as usize] = res::make(res::LOCAL, px2);
-        close(&mut b2, lx2);
-        close(&mut b2, rf2);
-        close(&mut b2, sl2);
-        let st2 = push(&mut b2, k::STMT_EXPR, 0, 0, blk2);
-        let tp2 = push(&mut b2, k::E_TUPLE, 0, 0, st2);
-        let lx2b = push(&mut b2, k::E_PATH, 0, 0, tp2);
-        b2.res[lx2b as usize] = res::make(res::LOCAL, px2);
-        close(&mut b2, lx2b);
-        let lb2 = push(&mut b2, k::E_LIT, 0, 0, tp2);
-        b2.lit[lb2 as usize] = lit::BOOL;
-        close(&mut b2, lb2);
-        close(&mut b2, tp2);
-        close(&mut b2, st2);
-        close(&mut b2, blk2);
-        close(&mut b2, fn2);
-
-        // Body 3: fn with_closure(x: i32) -> i32 { let f = || x; f() }
-        let mut b3 = Body { def: 3, ..Default::default() };
-        let fn3 = push(&mut b3, k::FN, 0, 0, NONE);
-        let ps3 = push(&mut b3, k::PARAMS, 0, 0, fn3);
-        let p3 = push(&mut b3, k::PARAM, 0, 0, ps3);
-        let px3 = push(&mut b3, k::PAT_IDENT, 0, 0, p3);
-        close(&mut b3, px3);
-        close(&mut b3, p3);
-        close(&mut b3, ps3);
-        let blk3 = push(&mut b3, k::E_BLOCK, 0, 0, fn3);
-        let sl3 = push(&mut b3, k::STMT_LET, k::F_LET_INIT, 0, blk3);
-        let pf3 = push(&mut b3, k::PAT_IDENT, 0, 0, sl3);
-        close(&mut b3, pf3);
-        let cl3 = push(&mut b3, k::E_CLOSURE, 0, 0, sl3);
-        let lx3 = push(&mut b3, k::E_PATH, 0, 0, cl3);
-        b3.res[lx3 as usize] = res::make(res::LOCAL, px3);
-        close(&mut b3, lx3);
-        close(&mut b3, cl3);
-        close(&mut b3, sl3);
-        let st3 = push(&mut b3, k::STMT_EXPR, 0, 0, blk3);
-        let call3 = push(&mut b3, k::E_CALL, 0, 0, st3);
-        let lf3 = push(&mut b3, k::E_PATH, 0, 0, call3);
-        b3.res[lf3 as usize] = res::make(res::LOCAL, pf3);
-        close(&mut b3, lf3);
-        close(&mut b3, call3);
-        close(&mut b3, st3);
-        close(&mut b3, blk3);
-        close(&mut b3, fn3);
+        let (b1, _) = Ast::fn_lit(1, 42, false);
+        let b2 = Ast::fn_body(2, 0, 1, |a, blk, p| {
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, s| {
+                a.node(k::PAT_WILD, 0, 0, s);
+                a.wrap(k::E_REF, 0, 0, s, |a, r| { a.local(r, p[0]); });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, s| {
+                a.wrap(k::E_TUPLE, 0, 0, s, |a, tp| { a.local(tp, p[0]); a.lit(tp, lit::BOOL, 0); });
+            });
+        });
+        let b3 = Ast::fn_body(3, 0, 1, |a, blk, p| {
+            let pf = a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, s| {
+                let pf = a.node(k::PAT_IDENT, 0, 0, s);
+                a.wrap(k::E_CLOSURE, 0, 0, s, |a, cl| { a.local(cl, p[0]); });
+                pf
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, s| {
+                a.wrap(k::E_CALL, 0, 0, s, |a, c| { a.local(c, pf); });
+            });
+        });
 
         (f, w, tcx, vec![b1, b2, b3])
     }

@@ -20,7 +20,7 @@ pub(super) struct MacroDecl {
 impl Expander {
     /// Peels balanced invisible parentheses (`F_INVIS`) wrapping token range `lo..hi` (as `macro_rules!` `$x:expr`
     /// transcription produces).
-    pub(super) fn strip_invis_parens(&self, mut lo: usize, mut hi: usize) -> (usize, usize) {
+    pub(crate) fn strip_invis_parens(&self, mut lo: usize, mut hi: usize) -> (usize, usize) {
         let t = &self.toks;
         while hi > lo + 1
             && t.kind[lo] == kind::OPEN_PAREN
@@ -472,22 +472,14 @@ impl Expander {
     /// Effective `#[path = "..."]` value on `MOD` node `node`, if any (also through `#[cfg_attr]` and
     /// `F_INVIS`-wrapped macro expressions).
     fn mod_path_attr(&self, node: usize) -> Option<String> {
-        let t = &self.toks;
         let mut found = None;
         for (lo, hi) in self.effective_attrs(node) {
-            if lo + 2 < hi
-                && t.kind[lo] == kind::IDENT
-                && self.syms.text(&self.src, t.aux[lo]) == b"path"
-                && t.kind[lo + 1] == kind::PUNCT
-                && t.aux[lo + 1] == b'=' as u32
+            if lo < hi
+                && self.toks.kind[lo] == kind::IDENT
+                && self.syms.text(&self.src, self.toks.aux[lo]) == b"path"
+                && let Some(s) = self.attr_str_unquoted(lo, hi)
             {
-                let (vlo, vhi) = self.strip_invis_parens(lo + 2, hi);
-                if vhi == vlo + 1 && matches!(t.kind[vlo], kind::LIT_STR | kind::LIT_RAW_STR) {
-                    let raw = self.src.text(t.lo[vlo], t.hi[vlo]);
-                    if let Some(s) = crate::builtins::unquote(raw, t.kind[vlo]) {
-                        found = Some(s);
-                    }
-                }
+                found = Some(s);
             }
         }
         found

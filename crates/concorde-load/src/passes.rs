@@ -125,56 +125,36 @@ fn handle_attr<const ATOMIC: bool>(cx: &PassCx, i: usize, f: &mut usize, syms: A
         }
         let set = cx.sets[*f];
         let Some(c) = attrs::content(t, a.tok_lo[i] as usize, a.tok_hi[i] as usize) else { return };
-        if p == syms.cfg {
+        let par = a.parent[i];
+        let (keep, is_test) = if p == syms.cfg {
             or_one::<ATOMIC>(&a.mark[i], mark::INERT);
             let keep = match c.delimited_args(t) {
                 Some((lo, hi)) => cfgeval::eval(t, set, lo, hi),
                 None => Err(CfgError::ExpectedPredicate(c.lo as u32)),
             };
-            match keep {
-                Ok(true) => {}
-                Ok(false) => {
-                    let par = a.parent[i];
-                    if par == NONE {
-                        return;
-                    }
-                    let mut owner = par as usize;
-                    if a.flags(i) & ast::F_INNER != 0 && a.kind(owner) == ast::ITEM_LIST && a.parent[owner] != NONE {
-                        owner = a.parent[owner] as usize;
-                    }
-                    kill::<ATOMIC>(cx, owner);
-                }
-                Err(_) => {
-                    cx.cfg_errors.fetch_add(1, Relaxed);
-                }
-            }
+            (keep, false)
         } else {
-            let par = a.parent[i];
             let check_test = a.flags(i) & ast::F_INNER == 0
                 && par != NONE
                 && a.kind(par as usize) == ast::FN
                 && !set.contains(b"test", None);
             let (keep, expands, is_test) = attrs::eval_cfg_attr_once(t, set, c, check_test);
             or_one::<ATOMIC>(&a.mark[i], if expands { mark::EXPAND } else { mark::INERT });
-            match keep {
-                Ok(true) => {
-                    if is_test {
-                        kill::<ATOMIC>(cx, par as usize);
-                    }
+            (keep, is_test)
+        };
+        match keep {
+            Ok(true) if is_test => kill::<ATOMIC>(cx, par as usize),
+            Ok(true) => {}
+            Ok(false) if par != NONE => {
+                let mut owner = par as usize;
+                if a.flags(i) & ast::F_INNER != 0 && a.kind(owner) == ast::ITEM_LIST && a.parent[owner] != NONE {
+                    owner = a.parent[owner] as usize;
                 }
-                Ok(false) => {
-                    if par == NONE {
-                        return;
-                    }
-                    let mut owner = par as usize;
-                    if a.flags(i) & ast::F_INNER != 0 && a.kind(owner) == ast::ITEM_LIST && a.parent[owner] != NONE {
-                        owner = a.parent[owner] as usize;
-                    }
-                    kill::<ATOMIC>(cx, owner);
-                }
-                Err(_) => {
-                    cx.cfg_errors.fetch_add(1, Relaxed);
-                }
+                kill::<ATOMIC>(cx, owner);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                cx.cfg_errors.fetch_add(1, Relaxed);
             }
         }
     } else if p != NONE && cx.known.is_inert(p) {

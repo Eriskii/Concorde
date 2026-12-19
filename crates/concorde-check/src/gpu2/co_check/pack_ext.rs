@@ -1,33 +1,21 @@
-//! Wave 4 `co_check` expression/pattern extensions: simple `E_MATCH`, `PAT_PATH`/`PAT_IDENT` def patterns, and unique
-//! inherent no-predicate `E_METHOD` calls with exact receiver adjustments.
+//! Expression/pattern extensions: `E_MATCH`, `E_CAST`, `PAT_*`, and unique inherent no-predicate `E_METHOD` calls.
 
-use super::known::{
-    bind_pat_known, block_diverges_exact, block_has_tail, can_allow_ref_reborrow, expr_known_ty, has_angle_seg,
-};
+use super::known::{expr_known_ty, has_angle_seg};
 use super::pack::Packer;
-use super::ty::{
-    field_visible, has_const_params, is_closed, is_sig_clean, lower_seg_args, lower_simple_ty, no_preds, suffix_ty,
-};
-use super::{CoerceMode, PostCheck};
+use super::ty::{field_visible, has_const_params, lower_simple_ty, no_preds, suffix_ty};
+use super::PostCheck;
 use crate::ast::{NONE, k, lit};
 use crate::cx::is_pat_kind;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{fnh, tk, ty};
+use concorde_ty::consts::{tk, ty};
 
 impl Packer<'_> {
     pub(super) fn pack_pat(&mut self, n: u32, kd: u16, t: u32) -> Option<()> {
         let p = self.b.parent[n as usize];
-        if kd == k::PAT_PATH
-            && p != NONE
-            && p + 1 == n
-            && matches!(self.b.kind[p as usize], k::PAT_STRUCT | k::PAT_TUPLE_STRUCT)
+        if (kd == k::PAT_PATH && p != NONE && p + 1 == n && matches!(self.b.kind[p as usize], k::PAT_STRUCT | k::PAT_TUPLE_STRUCT))
+            || (kd == k::PAT_FIELD && p != NONE && self.b.kind[p as usize] == k::PAT_STRUCT)
+            || (kd == k::PAT_REST && p != NONE && matches!(self.b.kind[p as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT))
         {
-            return Some(());
-        }
-        if kd == k::PAT_FIELD && p != NONE && self.b.kind[p as usize] == k::PAT_STRUCT {
-            return Some(());
-        }
-        if kd == k::PAT_REST && p != NONE && matches!(self.b.kind[p as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT) {
             return Some(());
         }
         if self.b.alias[n as usize] != NONE || self.bm[n as usize] != 0 {
@@ -52,9 +40,8 @@ impl Packer<'_> {
                 }
                 match self.b.lit[n as usize] {
                     lit::INT => {
-                        let suf = self.b.suffix[n as usize];
-                        if suf != NONE {
-                            let sty = suffix_ty(self.f, suf)?;
+                        if self.b.suffix[n as usize] != NONE {
+                            let sty = suffix_ty(self.f, self.b.suffix[n as usize])?;
                             self.pairs.push((t, sty, 0));
                         }
                     }
@@ -107,44 +94,19 @@ impl Packer<'_> {
         Some(())
     }
 
-    /// Packs a unit-variant, unit-struct, or constant pattern (`PAT_PATH` or single-segment `PAT_IDENT` with `res::DEF`).
     fn pack_pat_def(&mut self, n: u32, t: u32, d: u32) -> Option<()> {
         if (d as usize) >= self.w.ty_of.len() {
             return None;
         }
         match self.w.kind(d) {
-            dk::CONST | dk::STATIC => {
-                let ct = self.w.ty_of[d as usize];
-                if !is_closed(self.tcx, ct) {
-                    return None;
-                }
-                self.pairs.push((t, ct, 0));
-                self.pairs.push((t, self.pexp_var[n as usize], 0));
-            }
-            dk::ASSOC_CONST => {
-                if self.w.kind(self.w.parent(d)) == dk::TRAIT {
-                    return None;
-                }
-                let ct = self.w.ty_of[d as usize];
-                if !is_closed(self.tcx, ct) {
-                    return None;
-                }
-                self.pairs.push((t, ct, 0));
-                self.pairs.push((t, self.pexp_var[n as usize], 0));
-            }
+            dk::CONST | dk::STATIC | dk::ASSOC_CONST => self.pack_const_def(d, t)?,
             dk::STRUCT | dk::VARIANT if self.f.ctor.get(d as usize) == Some(&0) => {
-                let adt = if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d };
-                if !no_preds(self.w, adt) || has_const_params(self.f, self.w, adt) {
-                    return None;
-                }
-                let n_gen = self.w.gen_total[adt as usize] as usize;
-                let args: Vec<u32> = (0..n_gen).map(|_| self.fresh()).collect();
-                let at = self.tcx.adt(adt, &args);
+                let (_, _, at) = self.fresh_adt(d, true)?;
                 self.pairs.push((t, at, 0));
-                self.pairs.push((t, self.pexp_var[n as usize], 0));
             }
             _ => return None,
         }
+        self.pairs.push((t, self.pexp_var[n as usize], 0));
         Some(())
     }
 
@@ -157,10 +119,9 @@ impl Packer<'_> {
         let target_ty = lower_simple_ty(self.f, self.w, self.tcx, self.b, kids[1])?;
         self.mark_lowered_ty(kids[1]);
         let tk_ = self.tcx.kind(target_ty);
-        if !matches!(tk_, tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT) {
-            return None;
-        }
-        if matches!(tk_, tk::PTR_CONST | tk::PTR_MUT) && self.b.kind[kids[0] as usize] == k::E_REF {
+        if !matches!(tk_, tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT)
+            || (matches!(tk_, tk::PTR_CONST | tk::PTR_MUT) && self.b.kind[kids[0] as usize] == k::E_REF)
+        {
             return None;
         }
         self.pairs.push((t, target_ty, 0));
@@ -174,8 +135,9 @@ impl Packer<'_> {
         }
         if self.b.kind[x as usize] == k::E_LIT && self.b.suffix[x as usize] == NONE {
             match (self.b.lit[x as usize], tk_) {
-                (lit::INT, tk::INT | tk::UINT) => self.pairs.push((self.v_ty[x as usize], target_ty, 0)),
-                (lit::FLOAT, tk::FLOAT) => self.pairs.push((self.v_ty[x as usize], target_ty, 0)),
+                (lit::INT, tk::INT | tk::UINT) | (lit::FLOAT, tk::FLOAT) => {
+                    self.pairs.push((self.v_ty[x as usize], target_ty, 0));
+                }
                 (lit::INT, tk::CHAR) => self.pairs.push((self.v_ty[x as usize], ty::UINT0, 0)),
                 _ => {}
             }
@@ -203,45 +165,25 @@ impl Packer<'_> {
             }
             let (pat, body) = (ak[0], ak[1]);
             if let Some(sk) = scrut_known {
-                if matches!(self.tcx.kind(sk), tk::REF | tk::REF_MUT)
-                    && matches!(self.b.kind[pat as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE)
-                {
-                    return None;
-                }
-                bind_pat_known(self.f, self.w, self.b, self.tcx, pat, sk, &mut self.local_ty);
+                self.bind_pat_known_checked(pat, sk)?;
             }
             self.pairs.push((self.pexp_var[pat as usize], scrut_ty, 0));
             self.bm[pat as usize] = 0;
-            if self.b.kind[body as usize] == k::E_BLOCK
-                && !block_has_tail(self.b, body)
-                && block_diverges_exact(self.b, body) == Some(true)
-            {
-                self.div_if_arm[body as usize] = true;
-                self.coercions.push((body, t, CoerceMode::Exact { allow_ref: false }));
-            } else {
-                non_div += 1;
-                self.pairs.push((self.v_ty[body as usize], t, 0));
-                self.coercions.push((body, t, CoerceMode::Trivial));
-            }
+            self.pack_branch_arm(body, t, &mut non_div);
         }
         (non_div > 0).then_some(())
     }
 
     /// True if any trait in scope for this body defines a method named `name` (conservative: bails if block traits exist).
     fn has_in_scope_trait_method(&self, name: u32) -> bool {
-        let Some(cands) = self.f.methods_by_name.get(&name) else {
+        let Some(cands) = self.f.methods_by_name.get(&name).filter(|c| !c.is_empty()) else {
             return false;
         };
-        if cands.is_empty() {
-            return false;
-        }
         if !self.b.block_traits.is_empty() {
             return true;
         }
         let m = self.f.module_of.get(self.def as usize).copied().unwrap_or(NONE);
-        if let Some(st) = self.f.scope_traits.get(&m)
-            && cands.iter().any(|(tr, _)| st.binary_search(tr).is_ok())
-        {
+        if self.f.scope_traits.get(&m).is_some_and(|st| cands.iter().any(|(tr, _)| st.binary_search(tr).is_ok())) {
             return true;
         }
         let mut d = self.def;
@@ -249,23 +191,17 @@ impl Packer<'_> {
             if d == NONE {
                 break;
             }
-            if let Some(bt) = self.f.body_traits.get(&d)
-                && cands.iter().any(|(tr, _)| bt.contains(tr))
-            {
-                return true;
-            }
-            if self.w.kind(d) == dk::IMPL {
-                let tr = self.w.trait_of_impl(d);
-                if tr != NONE && cands.iter().any(|&(c, _)| c == tr) {
-                    return true;
-                }
-            }
-            if (d as usize) < self.w.pred_first.len()
-                && self.w.preds_of(d).iter().any(|pr| {
-                    pr.kind == concorde_ty::consts::pk::TRAIT
-                        && !pr.neg
-                        && cands.iter().any(|&(tr, _)| tr == pr.b)
+            if self.f.body_traits.get(&d).is_some_and(|bt| cands.iter().any(|(tr, _)| bt.contains(tr)))
+                || (self.w.kind(d) == dk::IMPL && {
+                    let tr = self.w.trait_of_impl(d);
+                    tr != NONE && cands.iter().any(|&(c, _)| c == tr)
                 })
+                || ((d as usize) < self.w.pred_first.len()
+                    && self.w.preds_of(d).iter().any(|pr| {
+                        pr.kind == concorde_ty::consts::pk::TRAIT
+                            && !pr.neg
+                            && cands.iter().any(|&(tr, _)| tr == pr.b)
+                    }))
             {
                 return true;
             }
@@ -279,44 +215,27 @@ impl Packer<'_> {
             return false;
         };
         let kr = self.f.krate.get(self.def as usize).copied().unwrap_or(u32::MAX);
-        if self.f.krate.get(item as usize).copied() == Some(kr) {
-            return false;
-        }
-        !self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == feat))
+        self.f.krate.get(item as usize).copied() != Some(kr)
+            && !self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == feat))
     }
 
-    /// Packs a unique inherent no-predicate method call (`recv.name::<..>(args)`) when `recv` is a known `T`, `&T`, or
-    /// `&mut T` for a closed ADT/primitive/slice/str/ptr, receiver adjustments match `Chk::probe` +
-    /// `record_receiver_adjust` exactly, and either the inherent method matches directly at step 0 / mode 0 (always
-    /// beating traits) or no in-scope trait defines `name`.
+    /// Packs a unique inherent no-predicate method call (`recv.name::<..>(args)`) with exact receiver adjustments.
     pub(super) fn pack_method(&mut self, n: u32, t: u32) -> Option<()> {
         if self.b.fl(n) & crate::prep::deleg_body::F_DELEG_CALL != 0 {
             return None;
         }
         let kids = self.b.kid_list(n);
-        if kids.len() < 2 {
+        if kids.len() < 2 || self.b.kind[kids[1] as usize] != k::PATH_SEG {
             return None;
         }
         let (recv, seg, call_args) = (kids[0], kids[1], &kids[2..]);
-        if self.b.kind[seg as usize] != k::PATH_SEG {
-            return None;
-        }
         let name = self.b.payload[seg as usize];
         let recv_ty = expr_known_ty(self.f, self.w, self.tcx, self.b, recv, &self.local_ty, 0)?;
         let re = self.tcx.ent(recv_ty);
         let is_base = |k: u32| {
             matches!(
                 k,
-                tk::ADT
-                    | tk::INT
-                    | tk::UINT
-                    | tk::FLOAT
-                    | tk::BOOL
-                    | tk::CHAR
-                    | tk::SLICE
-                    | tk::STR
-                    | tk::PTR_CONST
-                    | tk::PTR_MUT
+                tk::ADT | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::SLICE | tk::STR | tk::PTR_CONST | tk::PTR_MUT
             )
         };
         let (base_ty, recv_kind) = match re[0] {
@@ -331,7 +250,7 @@ impl Packer<'_> {
         if cands.len() != 1 {
             return None;
         }
-        let (_imp, item) = cands[0];
+        let item = cands[0].1;
         if !field_visible(self.f, self.def, item)
             || self.unstable_here(item)
             || !no_preds(self.w, item)
@@ -339,71 +258,31 @@ impl Packer<'_> {
         {
             return None;
         }
-        let sig = self.w.ty_of[item as usize];
-        if !is_sig_clean(self.tcx, sig) || self.tcx.kind(sig) != tk::FN_PTR {
-            return None;
-        }
-        let l = self.tcx.list(self.tcx.ent(sig)[1]).to_vec();
-        if l.len() < 3 || l[0] & fnh::VARIADIC != 0 || fnh::splat(l[0]).is_some() || l.len() - 3 != call_args.len() {
-            return None;
-        }
+        let l = self.extract_fn_sig(item, 3, call_args.len())?;
         let n_gen = self.w.gen_total[item as usize] as usize;
         let own = self.w.gen_own[item as usize] as usize;
-        let off = n_gen.saturating_sub(own);
         let fargs: Vec<u32> = (0..n_gen).map(|_| self.fresh()).collect();
-        if self.b.fl(seg) & k::F_ANGLE != 0 {
-            let given = lower_seg_args(self.f, self.w, self.tcx, self.b, seg, true)?;
-            if given.len() > own {
-                return None;
-            }
-            for sub in (seg + 1)..self.b.end(seg) {
-                self.allowed_ty_node[sub as usize] = true;
-            }
-            for (j, gty) in given.into_iter().enumerate() {
-                if let Some(gty) = gty {
-                    self.pairs.push((fargs[off + j], gty, 0));
-                }
-            }
-        }
-        let ins0 = self.tcx.subst(l[1], &fargs);
-        if !is_sig_clean(self.tcx, ins0) {
-            return None;
-        }
-        // Match `Chk::probe` + `record_receiver_adjust` receiver adjustment encoding:
+        self.bind_turbofish(seg, own, n_gen.saturating_sub(own), &fargs)?;
+        let ins0 = self.subst_clean(l[1], &fargs)?;
         // 0: [], 1: [Borrow(false)], 2: [Borrow(true)], 3: [Deref], 4: [Deref, Borrow(false)], 5: [Deref, Borrow(true)].
         let (adjusted, adj_kind) = match (recv_kind, self.tcx.kind(ins0)) {
             (0, k) if k == base_k => (base_ty, 0u8),
             (0, tk::REF) => (self.tcx.mk(tk::REF, base_ty, 0), 1u8),
             (0, tk::REF_MUT) => (self.tcx.mk(tk::REF_MUT, base_ty, 0), 2u8),
             (1, tk::REF) => (recv_ty, 4u8),
-            (1, k) if k == base_k => (base_ty, 3u8),
+            (1 | 2, k) if k == base_k => (base_ty, 3u8),
             (2, tk::REF_MUT) => (recv_ty, 5u8),
             (2, tk::REF) => (self.tcx.mk(tk::REF, base_ty, 0), 4u8),
-            (2, k) if k == base_k => (base_ty, 3u8),
             _ => return None,
         };
-        let direct_step0 = matches!((recv_kind, adj_kind), (0, 0) | (1, 4) | (2, 5));
-        if !direct_step0 && self.has_in_scope_trait_method(name) {
+        if !matches!((recv_kind, adj_kind), (0, 0) | (1, 4) | (2, 5)) && self.has_in_scope_trait_method(name) {
             return None;
         }
         self.pairs.push((ins0, adjusted, 0));
-        let mut ins_rest = Vec::with_capacity(call_args.len());
-        for &raw in &l[2..l.len() - 1] {
-            let sx = self.tcx.subst(raw, &fargs);
-            if !is_sig_clean(self.tcx, sx) {
-                return None;
-            }
-            ins_rest.push(sx);
-        }
-        let out = self.tcx.subst(l[l.len() - 1], &fargs);
-        if !is_sig_clean(self.tcx, out) {
-            return None;
-        }
+        let ins_rest = self.subst_slice_clean(&l[2..l.len() - 1], &fargs)?;
+        let out = self.subst_clean(l[l.len() - 1], &fargs)?;
         self.pairs.push((t, out, 0));
-        for (&a, inp) in call_args.iter().zip(ins_rest) {
-            self.pairs.push((self.v_ty[a as usize], inp, 0));
-            self.coercions.push((a, inp, CoerceMode::Exact { allow_ref: can_allow_ref_reborrow(self.b, a) }));
-        }
+        self.push_call_args(call_args, &ins_rest);
         self.callees.push((n, item, fargs));
         self.checks.push(PostCheck::MethodRecv { recv, expected_recv: recv_ty, adj_kind });
         Some(())

@@ -157,31 +157,24 @@ impl Chk<'_> {
                     Some(l) => {
                         let c = self.len_const(bi, l);
                         let expr = (b.kind[l as usize] == k::ARRAY_LEN).then(|| b.children(l).next()).flatten();
-                        match expr {
-                            // `[i16; { 4 * 3 }]` in a body: an anonymous const of this body, evaluated by lowering
-                            // (as an `E_REPEAT` count is); the expression is a `usize`.
-                            Some(e) if self.s.tcx.list(c).first().is_none_or(|&x| x == ck::ERROR) => {
-                                let g = (self.bi[bi].base + e) as usize;
-                                if let Some(&et) = self.ty.get(g)
-                                    && et != concorde_ty::consts::UNSET
-                                {
-                                    self.unify(et, Self::usize_ty());
-                                }
+                        let is_err = self.s.tcx.list(c).first().is_none_or(|&x| x == ck::ERROR);
+                        if let Some(e) = expr
+                            && (is_err || b.kind[e as usize] == k::E_INFER)
+                        {
+                            let g = (self.bi[bi].base + e) as usize;
+                            if let Some(&et) = self.ty.get(g)
+                                && et != concorde_ty::consts::UNSET
+                            {
+                                self.unify(et, Self::usize_ty());
+                            }
+                            if is_err {
                                 let owner = self.bi[bi].def;
                                 self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | e << 2])
-                            }
-                            // `[u8; _]`: a const variable (rule 622); its `_` is a `usize` like a repeat count's, not a
-                            // type left undecided (rule 662).
-                            Some(e) if b.kind[e as usize] == k::E_INFER => {
-                                let g = (self.bi[bi].base + e) as usize;
-                                if let Some(&et) = self.ty.get(g)
-                                    && et != concorde_ty::consts::UNSET
-                                {
-                                    self.unify(et, Self::usize_ty());
-                                }
+                            } else {
                                 c
                             }
-                            _ => c,
+                        } else {
+                            c
                         }
                     }
                     None => self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0]),
@@ -367,39 +360,28 @@ impl Chk<'_> {
     }
 
     fn prim_int_const(prim: u32, item: &str) -> Option<u64> {
-        let (bits, signed): (u32, bool) = match prim {
-            0 => (8, true),
-            1 => (16, true),
-            2 => (32, true),
-            3 | 5 => (64, true),
-            4 => (128, true),
-            6 => (8, false),
-            7 => (16, false),
-            8 => (32, false),
-            9 | 11 => (64, false),
-            10 => (128, false),
-            _ => return None,
+        if prim >= 12 {
+            return None;
+        }
+        let signed = prim < 6;
+        let bits: u32 = match prim % 6 {
+            0 => 8,
+            1 => 16,
+            2 => 32,
+            3 | 5 => 64,
+            _ => 128,
         };
         match item {
             "BITS" => Some(bits as u64),
-            "MIN" => {
-                if !signed {
-                    Some(0)
-                } else if bits <= 64 {
-                    Some(0u64.wrapping_sub(1u64 << (bits - 1)))
-                } else {
-                    None
-                }
-            }
-            "MAX" if bits <= 64 => {
-                if signed {
-                    Some((1u64 << (bits - 1)) - 1)
-                } else if bits == 64 {
-                    Some(u64::MAX)
-                } else {
-                    Some((1u64 << bits) - 1)
-                }
-            }
+            "MIN" if !signed => Some(0),
+            "MIN" if bits <= 64 => Some(0u64.wrapping_sub(1u64 << (bits - 1))),
+            "MAX" if bits <= 64 => Some(if signed {
+                (1u64 << (bits - 1)) - 1
+            } else if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            }),
             _ => None,
         }
     }
@@ -511,24 +493,10 @@ impl Chk<'_> {
         while let [b'_', rest @ ..] = sel {
             sel = rest;
         }
-        let matches = |fam: &[u8]| match sel.strip_prefix(fam) {
-            Some([]) => true,
-            Some([c, ..]) => !c.is_ascii_lowercase(),
-            None => false,
-        };
-        if matches(b"new") {
-            1
-        } else if matches(b"alloc") {
-            2
-        } else if matches(b"init") {
-            3
-        } else if matches(b"copy") {
-            4
-        } else if matches(b"mutableCopy") {
-            5
-        } else {
-            6
-        }
+        const FAMS: &[&[u8]] = &[b"new", b"alloc", b"init", b"copy", b"mutableCopy"];
+        FAMS.iter()
+            .position(|fam| sel.strip_prefix(*fam).is_some_and(|r| r.first().is_none_or(|c| !c.is_ascii_lowercase())))
+            .map_or(6, |i| i as u64 + 1)
     }
 
     fn prim_assoc_path(&self, bi: usize, e: u32) -> Option<(u32, &str)> {
@@ -610,24 +578,20 @@ impl Chk<'_> {
                         let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
                         self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
                     }
-                    dk::STRUCT | dk::ENUM | dk::UNION => {
+                    dk::STRUCT | dk::ENUM | dk::UNION | dk::TY_ALIAS => {
                         let given = self.seg_args(bi, last).unwrap_or_default();
                         let args = self.complete_args(d, &given, false);
-                        self.adt(d, &args)
-                    }
-                    dk::TY_ALIAS => {
-                        let given = self.seg_args(bi, last).unwrap_or_default();
-                        let args = self.complete_args(d, &given, false);
-                        let t = self.w.ty_of[d as usize];
-                        let t = self.s.tcx.subst(t, &args);
-                        // An alias of a concrete projection (`type MachNlist = <Mach as MachHeader>::Nlist` as a
-                        // closure parameter's type in backtrace's Mach-O reader) is normalized like one written out;
-                        // a method call on it found nothing. (One on a type parameter stays rigid.)
-                        let fl = self.s.tcx.arg_flags(t);
-                        if fl & concorde_ty::consts::tf::HAS_PROJ != 0 && fl & concorde_ty::consts::tf::HAS_PARAM == 0 {
-                            self.norm_aliases(bi, t)
+                        if self.w.kind(d) != dk::TY_ALIAS {
+                            self.adt(d, &args)
                         } else {
-                            t
+                            let t = self.s.tcx.subst(self.w.ty_of[d as usize], &args);
+                            // Normalize concrete projection aliases; leave parametric ones rigid.
+                            let fl = self.s.tcx.arg_flags(t);
+                            if fl & concorde_ty::consts::tf::HAS_PROJ != 0 && fl & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                                self.norm_aliases(bi, t)
+                            } else {
+                                t
+                            }
                         }
                     }
                     // An `extern` type (`VTable` behind `DynMetadata`): the foreign type, as the header lowering makes it.

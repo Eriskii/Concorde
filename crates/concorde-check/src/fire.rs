@@ -188,29 +188,21 @@ impl Chk<'_> {
         if n != r.len() {
             return;
         }
-        let any_proj = (0..n).any(|j| {
-            let ca = self.s.tcx.list(args)[j];
-            let ra = r[j];
+        let is_open_proj = |tcx: &concorde_ty::solve_cpu::Tcx, ra: u32, ca: u32| {
             ra != UNSET
                 && ra != NONE
-                && self.s.tcx.arg_flags(ra) & tf::HAS_INFER != 0
+                && tcx.arg_flags(ra) & tf::HAS_INFER != 0
                 && ca != UNSET
                 && ca != NONE
-                && self.s.tcx.arg_flags(ca) & tf::HAS_PROJ != 0
-        });
-        if !any_proj {
+                && tcx.arg_flags(ca) & tf::HAS_PROJ != 0
+        };
+        if !(0..n).any(|j| is_open_proj(&self.s.tcx, r[j], self.s.tcx.list(args)[j])) {
             return;
         }
         let cargs = self.s.tcx.list(args).to_vec();
         for (j, &ca) in cargs.iter().enumerate() {
             let ra = r[j];
-            if ra == UNSET
-                || ra == NONE
-                || self.s.tcx.arg_flags(ra) & tf::HAS_INFER == 0
-                || ca == UNSET
-                || ca == NONE
-                || self.s.tcx.arg_flags(ca) & tf::HAS_PROJ == 0
-            {
+            if !is_open_proj(&self.s.tcx, ra, ca) {
                 continue;
             }
             let na = self.norm_now(bi, ca);
@@ -541,18 +533,7 @@ impl Chk<'_> {
                     return false;
                 }
                 for s in b.children(e) {
-                    let sk = b.kind[s as usize];
-                    let se = match sk {
-                        k::STMT_SEMI | k::STMT_EXPR => b.first_kid(s),
-                        k::STMT_LET if b.fl(s) & k::F_LET_INIT != 0 => {
-                            let kids = b.kid_list(s);
-                            let pi = kids.iter().position(|&c| crate::cx::is_pat_kind(b.kind[c as usize]));
-                            pi.map(|i| i + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize)
-                                .and_then(|i| kids.get(i).copied())
-                        }
-                        _ => None,
-                    };
-                    if let Some(se) = se
+                    if let Some(se) = Self::stmt_expr(b, s)
                         && child_diverges(self, se)
                     {
                         return true;
@@ -595,22 +576,7 @@ impl Chk<'_> {
         let mut diverges = false;
         for s in b.children(n) {
             let sk = b.kind[s as usize];
-            if sk == crate::ast::k::ATTR {
-                continue;
-            }
-            // An expression statement, or a `let` whose initializer diverges (`let _x: (String, !) = (.., return
-            // v);`: rustc's divergence of the block).
-            let e = match sk {
-                crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR => b.first_kid(s),
-                crate::ast::k::STMT_LET if b.fl(s) & crate::ast::k::F_LET_INIT != 0 => {
-                    let kids = b.kid_list(s);
-                    let pi = kids.iter().position(|&c| crate::cx::is_pat_kind(b.kind[c as usize]));
-                    pi.map(|i| i + 1 + (b.fl(s) & crate::ast::k::F_HAS_TY != 0) as usize)
-                        .and_then(|i| kids.get(i).copied())
-                }
-                _ => None,
-            };
-            let Some(e) = e else { continue };
+            let Some(e) = Self::stmt_expr(b, s) else { continue };
             let et = self.ty[(base + e) as usize];
             let sh = self.shallow(et);
             if self.kind(sh) == tk::NEVER || self.operand_diverges(bi, e, 0) {
@@ -641,15 +607,12 @@ mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Chk, Lang};
     use crate::exec::Verdict;
-    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
-    use concorde_resolve::consts::{dk, res};
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
+    use concorde_resolve::consts::dk;
     use concorde_ty::consts::{CONST_TAG, ck, tk, ty};
     use concorde_ty::solve_cpu::consts::lk;
     use concorde_ty::solve_cpu::{Solver, Status};
 
-    /// Regression for `wgpu_core::pipeline_cache::read_u32` (`self.read_array().map(u32::from_be_bytes)`):
-    /// solving `FN_DEF(u32::from_be_bytes): FnOnce(([u8; ?N],))` via `CandKind::Builtin` must bind `?N = 4`
-    /// inside `bind_consts` instead of leaving `?N` unbound (which fell back to `{const-error}`).
     #[test]
     fn builtin_fn_once_binds_const_array_len() {
         let mut tcx = base_tcx();
@@ -662,16 +625,10 @@ mod tests {
         let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=trait FnOnce<Args>, 2=fn from_be_bytes([u8; 4]) -> u32, 3=fn test()
         let mut w = empty_world(4);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::TRAIT, 0, 0);
-        (w.gen_total[1], w.lang[1]) = (2, lk::FN_ONCE as u8);
-        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
-        w.defs[2] = def(dk::FN, 0, 0);
-        w.ty_of[2] = from_be_sig;
-        w.defs[3] = def(dk::FN, 0, 0);
-        w.ty_of[3] = test_sig;
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0)];
+        (w.gen_total[1], w.lang[1], w.lang_def[lk::FN_ONCE as usize - 1]) = (2, lk::FN_ONCE as u8, 1);
+        (w.ty_of[2], w.ty_of[3]) = (from_be_sig, test_sig);
 
         let f = empty_facts(&w);
         let b = Body { def: 3, ..Default::default() };
@@ -683,12 +640,9 @@ mod tests {
         let arg_tup = chk.tuple(&[arr_n]);
         assert_eq!(chk.solve_trait(0, 1, &[fn_def_ty, arg_tup], true), Status::Ok);
         chk.inf.drain(&mut chk.s.tcx);
-        assert_eq!(chk.resolve(cn), CONST_TAG | c4_raw, "builtin FnOnce must bind const array length `?N = 4`");
+        assert_eq!(chk.resolve(cn), CONST_TAG | c4_raw);
     }
 
-    /// Regression for `naga::proc::constant_evaluator::math` (`Result::map(res, ConcreteInt::U32)`):
-    /// solving `FN_DEF(ConcreteInt::U32, [?N]): FnOnce(([?T; 1],))` via `CandKind::Builtin` must bind BOTH
-    /// `?T = u32` (from `fn_sig`) and `?N = 1` (const var on `tref[1]` bound from concrete `goal[1]`).
     #[test]
     fn builtin_fn_once_tuple_variant_binds_ctor_const_and_arg_ty() {
         let mut tcx = base_tcx();
@@ -699,22 +653,18 @@ mod tests {
         let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=trait FnOnce<Args>, 2=enum ConcreteInt<const N: usize>,
-        //       3=variant ConcreteInt::U32, 4=field U32.0 ([u32; N]), 5=fn test()
         let mut w = empty_world(6);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::TRAIT, 0, 0);
-        (w.gen_total[1], w.lang[1]) = (2, lk::FN_ONCE as u8);
-        w.lang_def[lk::FN_ONCE as usize - 1] = 1;
-        w.defs[2] = def(dk::ENUM, 0, 0);
-        (w.gen_total[2], w.gen_own[2]) = (1, 1);
-        w.defs[3] = def(dk::VARIANT, 2, 0);
-        w.gen_total[3] = 1;
-        w.defs[4] = def(dk::FIELD, 3, 0);
-        w.ty_of[4] = field_ty;
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ENUM, 0, 0),
+            def(dk::VARIANT, 2, 0),
+            def(dk::FIELD, 3, 0),
+            def(dk::FN, 0, 0),
+        ];
+        (w.gen_total[1], w.lang[1], w.lang_def[lk::FN_ONCE as usize - 1]) = (2, lk::FN_ONCE as u8, 1);
+        (w.gen_total[2], w.gen_own[2], w.gen_total[3], w.ty_of[4], w.ty_of[5]) = (1, 1, 1, field_ty, test_sig);
         w.fields.insert(3, vec![4]);
-        w.defs[5] = def(dk::FN, 0, 0);
-        w.ty_of[5] = test_sig;
 
         let f = empty_facts(&w);
         let b = Body { def: 5, ..Default::default() };
@@ -731,14 +681,10 @@ mod tests {
         chk.use_eval = true;
         assert_eq!(chk.solve_trait(0, 1, &[ctor_ty, arg_tup], true), Status::Ok);
         chk.inf.drain(&mut chk.s.tcx);
-        assert_eq!(chk.resolve(elem_v), u32_ty, "tuple variant FnOnce must bind element type `?T = u32`");
-        assert_eq!(chk.resolve(cn), CONST_TAG | c1_raw, "tuple variant FnOnce must bind ctor const `?N = 1`");
+        assert_eq!(chk.resolve(elem_v), u32_ty);
+        assert_eq!(chk.resolve(cn), CONST_TAG | c1_raw);
     }
 
-    /// Regression for `wgpu_core::device::resource::{impl#4}::create_render_pipeline_inner`:
-    /// a labeled block ending in a diverging `break 'error None;` statement (`tail = None`, `has_break = true`)
-    /// must NOT unify the block's type with `!` in `fire_block`, so the `break 'error` values (`Some(x)` and `None`)
-    /// merge to `Option<u32>` instead of leaving `None` as `Option<_>`.
     #[test]
     fn labeled_block_with_trailing_break_stmt_infers_from_breaks() {
         let mut tcx = base_tcx();
@@ -748,92 +694,64 @@ mod tests {
         let test_sig = fn_sig(&mut tcx, &[ty::BOOL, u32_ty], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=enum Option<T>, 2=variant Some(T), 3=field Some.0, 4=variant None, 5=fn test(c: bool, x: u32)
         let mut w = empty_world(6);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::ENUM, 0, 0);
-        (w.gen_total[1], w.gen_own[1]) = (1, 1);
-        w.defs[2] = def(dk::VARIANT, 1, 0);
-        w.gen_total[2] = 1;
-        w.defs[3] = def(dk::FIELD, 2, 0);
-        w.ty_of[3] = param_t;
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::ENUM, 0, 0),
+            def(dk::VARIANT, 1, 0),
+            def(dk::FIELD, 2, 0),
+            def(dk::VARIANT, 1, 0),
+            def(dk::FN, 0, 0),
+        ];
+        (w.gen_total[1], w.gen_own[1], w.gen_total[2], w.ty_of[3], w.gen_total[4], w.ty_of[5]) =
+            (1, 1, 1, param_t, 1, test_sig);
         w.fields.insert(2, vec![3]);
-        w.defs[4] = def(dk::VARIANT, 1, 0);
-        w.gen_total[4] = 1;
-        w.defs[5] = def(dk::FN, 0, 0);
-        w.ty_of[5] = test_sig;
 
         let mut f = empty_facts(&w);
         f.syms = vec!["'error".into()];
         (f.ctor[2], f.ctor[4]) = (1, 0);
         f.fields.insert(2, vec![3]);
 
-        // `fn test(c: bool, x: u32) { let _error = 'error: { if c { break 'error Some(x); } break 'error None; }; }`
-        let mut b = Body { def: 5, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
-        close(&mut b, p0_pat);
-        close(&mut b, p0);
-        let p1 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p1_pat = push(&mut b, k::PAT_IDENT, 0, 0, p1);
-        close(&mut b, p1_pat);
-        close(&mut b, p1);
-        close(&mut b, params_n);
-
-        let fn_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let let_st = push(&mut b, k::STMT_LET, k::F_LET_INIT, 0, fn_blk);
-        let err_pat = push(&mut b, k::PAT_IDENT, 0, 0, let_st);
-        close(&mut b, err_pat);
-
-        let label_blk = push(&mut b, k::E_BLOCK, k::F_BLOCK_LABEL, 0, let_st);
-        let blk_lt = push(&mut b, k::LIFETIME, 0, 0, label_blk);
-        close(&mut b, blk_lt);
-
-        let if_st = push(&mut b, k::STMT_EXPR, 0, 0, label_blk);
-        let if_n = push(&mut b, k::E_IF, 0, 0, if_st);
-        let cond_n = push(&mut b, k::E_PATH, 0, 0, if_n);
-        b.res[cond_n as usize] = res::make(res::LOCAL, p0_pat);
-        close(&mut b, cond_n);
-        let then_blk = push(&mut b, k::E_BLOCK, 0, 0, if_n);
-        let then_st = push(&mut b, k::STMT_SEMI, 0, 0, then_blk);
-        let brk1 = push(&mut b, k::E_BREAK, 0, 0, then_st);
-        let brk1_lt = push(&mut b, k::LIFETIME, 0, 0, brk1);
-        close(&mut b, brk1_lt);
-        let some_call = push(&mut b, k::E_CALL, 0, 0, brk1);
-        let some_path = push(&mut b, k::E_PATH, 0, 0, some_call);
-        b.res[some_path as usize] = res::make(res::DEF, 2);
-        close(&mut b, some_path);
-        let x_path = push(&mut b, k::E_PATH, 0, 0, some_call);
-        b.res[x_path as usize] = res::make(res::LOCAL, p1_pat);
-        for n in [x_path, some_call, brk1, then_st, then_blk, if_n, if_st] {
-            close(&mut b, n);
-        }
-
-        let brk2_st = push(&mut b, k::STMT_SEMI, 0, 0, label_blk);
-        let brk2 = push(&mut b, k::E_BREAK, 0, 0, brk2_st);
-        let brk2_lt = push(&mut b, k::LIFETIME, 0, 0, brk2);
-        close(&mut b, brk2_lt);
-        let none_path = push(&mut b, k::E_PATH, 0, 0, brk2);
-        b.res[none_path as usize] = res::make(res::DEF, 4);
-        for n in [none_path, brk2, brk2_st, label_blk, let_st, fn_blk, fn_n] {
-            close(&mut b, n);
-        }
+        let (mut err_pat, mut label_blk, mut none_path) = (0, 0, 0);
+        let b = Ast::fn_body(5, 0, 2, |a, blk, p| {
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, st| {
+                err_pat = a.node(k::PAT_IDENT, 0, 0, st);
+                label_blk = a.wrap(k::E_BLOCK, k::F_BLOCK_LABEL, 0, st, |a, lb| {
+                    a.node(k::LIFETIME, 0, 0, lb);
+                    a.wrap(k::STMT_EXPR, 0, 0, lb, |a, ist| {
+                        a.wrap(k::E_IF, 0, 0, ist, |a, ifn| {
+                            a.local(ifn, p[0]);
+                            a.wrap(k::E_BLOCK, 0, 0, ifn, |a, tb| {
+                                a.wrap(k::STMT_SEMI, 0, 0, tb, |a, ts| {
+                                    a.wrap(k::E_BREAK, 0, 0, ts, |a, brk| {
+                                        a.node(k::LIFETIME, 0, 0, brk);
+                                        a.wrap(k::E_CALL, 0, 0, brk, |a, c| { a.def_path(c, 2); a.local(c, p[1]); });
+                                    });
+                                });
+                            });
+                        });
+                    });
+                    a.wrap(k::STMT_SEMI, 0, 0, lb, |a, bs| {
+                        a.wrap(k::E_BREAK, 0, 0, bs, |a, brk| {
+                            a.node(k::LIFETIME, 0, 0, brk);
+                            none_path = a.def_path(brk, 4);
+                        });
+                    });
+                    lb
+                });
+            });
+        });
 
         let lang = Lang::new(&f);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
-        assert_eq!(typed[0].ty[label_blk as usize], opt_u32, "labeled block must infer `Option<u32>`, not `!`");
-        assert_eq!(typed[0].ty[none_path as usize], opt_u32, "`break 'error None;` must infer `Option<u32>`");
-        assert_eq!(typed[0].ty[err_pat as usize], opt_u32, "`let _error = 'error: {{ .. }}` must be `Option<u32>`");
+        assert_eq!(typed[0].ty[label_blk as usize], opt_u32);
+        assert_eq!(typed[0].ty[none_path as usize], opt_u32);
+        assert_eq!(typed[0].ty[err_pat as usize], opt_u32);
     }
 
-    /// Regression for `yasna`'s `read_bitvec_impl` / `read_bytes_impl`: a `match` whose every arm diverges
-    /// (`return ..`) followed by a trailing `;` (`STMT_SEMI`) must make the enclosing block diverge (`!`) instead
-    /// of unifying with `()`.
     #[test]
     fn match_with_all_diverging_arms_and_trailing_semi_diverges_block() {
         let mut tcx = base_tcx();
@@ -842,50 +760,31 @@ mod tests {
         tcx.freeze();
 
         let mut w = empty_world(2);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::FN, 0, 0);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0)];
         w.ty_of[1] = test_sig;
-
         let f = empty_facts(&w);
 
-        // `fn test(x: u32) -> u32 { match x { _ => { return x }, _ => { return x } }; }`
-        let mut b = Body { def: 1, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 0, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
-        close(&mut b, p0_pat);
-        close(&mut b, p0);
-        close(&mut b, params_n);
-
-        let fn_blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let match_semi = push(&mut b, k::STMT_SEMI, 0, 0, fn_blk);
-        let match_n = push(&mut b, k::E_MATCH, 0, 0, match_semi);
-        let scrut = push(&mut b, k::E_PATH, 0, 0, match_n);
-        b.res[scrut as usize] = res::make(res::LOCAL, p0_pat);
-        close(&mut b, scrut);
-
-        for _ in 0..2 {
-            let arm = push(&mut b, k::ARM, 0, 0, match_n);
-            let pat = push(&mut b, k::PAT_WILD, 0, 0, arm);
-            close(&mut b, pat);
-            let blk = push(&mut b, k::E_BLOCK, 0, 0, arm);
-            let st = push(&mut b, k::STMT_EXPR, 0, 0, blk);
-            let ret = push(&mut b, k::E_RETURN, 0, 0, st);
-            let x_use = push(&mut b, k::E_PATH, 0, 0, ret);
-            b.res[x_use as usize] = res::make(res::LOCAL, p0_pat);
-            for n in [x_use, ret, st, blk, arm] {
-                close(&mut b, n);
-            }
-        }
-        for n in [match_n, match_semi, fn_blk, fn_n] {
-            close(&mut b, n);
-        }
+        let b = Ast::fn_body(1, 0, 1, |a, blk, p| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, ms| {
+                a.wrap(k::E_MATCH, 0, 0, ms, |a, m| {
+                    a.local(m, p[0]);
+                    for _ in 0..2 {
+                        a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                            a.node(k::PAT_WILD, 0, 0, arm);
+                            a.wrap(k::E_BLOCK, 0, 0, arm, |a, ab| {
+                                a.wrap(k::STMT_EXPR, 0, 0, ab, |a, st| {
+                                    a.wrap(k::E_RETURN, 0, 0, st, |a, r| { a.local(r, p[0]); });
+                                });
+                            });
+                        });
+                    }
+                });
+            });
+        });
 
         let lang = Lang::new(&f);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
-        let (_, verdicts) = chk.typed_with_verdicts(false);
-        assert_eq!(verdicts, vec![Verdict::Clean], "block ending in diverging `match ...;` must diverge cleanly");
+        assert_eq!(chk.typed_with_verdicts(false).1, vec![Verdict::Clean]);
     }
 }

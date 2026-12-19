@@ -98,7 +98,6 @@ fn unit_goals() {
     let mut t = tcx(fx);
     let string = adt(fx, &mut t, "alloc::string::String", &[]);
     let vec_u8 = vec_of(fx, &mut t, U8);
-    let opt_u8 = adt(fx, &mut t, "core::option::Option", &[U8]);
     let mut s = Solver::new(&fx.w, t);
     let display = def(fx, "core::fmt::Display");
     assert!(s.eval(display, &[string], 0).ans.ok());
@@ -121,7 +120,6 @@ fn unit_goals() {
     println!("String: Add<?0>: {:?} binds {:?}", sol.ans.status, s.bindings(&sol));
     assert!(sol.ans.ok());
     assert_eq!(s.bindings(&sol), vec![(0, str_ref)]);
-    let _ = opt_u8;
     println!("{}", s.stats.report());
 }
 
@@ -224,9 +222,8 @@ fn throughput() {
     let n = pool.threads();
     let reps = 20usize;
     let t = std::time::Instant::now();
-    pool.run(&|id| {
+    pool.run(&|_| {
         let mut s = Solver::new(&fx.w, base.clone());
-        let _ = id;
         for _ in 0..reps {
             s.cache_clear();
             run(&mut s, &goals);

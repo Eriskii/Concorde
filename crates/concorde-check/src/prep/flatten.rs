@@ -516,13 +516,6 @@ impl<'a> Flattener<'a> {
     }
 }
 
-/// A body with room for about as many nodes as the parsed body `root` will flatten to (its subtree plus a small
-/// headroom for macro expansions): growing 14 columns from empty, body by body, cost more than the flattening itself.
-fn body_for(ex: &Expander, def: u32, root: u32, extra: usize) -> Body {
-    let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
-    body_with_cap(def, s + (s >> 2) + extra + 8)
-}
-
 fn body_with_cap(def: u32, n: usize) -> Body {
     Body {
         def,
@@ -588,35 +581,31 @@ fn finish_fn(ex: &Expander, toks: &Toks, fnode: u32, body_start: u32, b: &mut Bo
     label_hygiene(toks, b);
 }
 
+fn flatten_fn_inner(ex: &Expander, fnode: u32, def: u32, body_cap: usize, lazy: Option<&LazyBody>, root: usize) -> Body {
+    let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
+    let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
+    let mut f = Flattener { ex, b: body_with_cap(def, body_cap + extra), inline_consts: false, lazy: None };
+    emit_fn_header(&mut f, fnode);
+    let body = f.b.len() as u32;
+    let toks = lazy.and_then(|lb| lb.toks.as_ref()).unwrap_or(&ex.toks);
+    if let Some(lb) = lazy {
+        f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
+    }
+    f.emit(root, 0);
+    finish_fn(ex, toks, fnode, body, &mut f.b);
+    f.b
+}
+
 /// Flattens one function: a synthetic `FN` root with the parameters (patterns only) and the body block.
 pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body> {
     let root = *ex.body_root.get(&leaf)?;
-    let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
-    let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
-    let mut f = Flattener { ex, b: body_for(ex, def, root, extra), inline_consts: false, lazy: None };
-    emit_fn_header(&mut f, fnode);
-    let body = f.b.len() as u32;
-    f.emit(root as usize, 0);
-    finish_fn(ex, &ex.toks, fnode, body, &mut f.b);
-    Some(f.b)
+    let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
+    Some(flatten_fn_inner(ex, fnode, def, s + (s >> 2) + 8, None, root as usize))
 }
 
 /// Flattens one function whose body was parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
 pub fn flatten_fn_lazy(ex: &Expander, fnode: u32, lb: &LazyBody, def: u32) -> Option<Body> {
-    if lb.arena.is_empty() {
-        return None;
-    }
-    let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
-    let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
-    let cap = lb.arena.len() + extra + 4;
-    let mut f = Flattener { ex, b: body_with_cap(def, cap), inline_consts: false, lazy: None };
-    emit_fn_header(&mut f, fnode);
-    let body = f.b.len() as u32;
-    let toks = lb.toks.as_ref().unwrap_or(&ex.toks);
-    f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
-    f.emit(0, 0);
-    finish_fn(ex, toks, fnode, body, &mut f.b);
-    Some(f.b)
+    (!lb.arena.is_empty()).then(|| flatten_fn_inner(ex, fnode, def, lb.arena.len() + 4, Some(lb), 0))
 }
 
 /// Labels are hygienic (rustc compares them with their syntax contexts): a `break 'x` from a macro's call site
@@ -801,49 +790,46 @@ fn unescape_one(b: &[u8]) -> (u32, usize) {
     }
 }
 
-/// A const or static initializer as a body: a synthetic `FN` root with an empty parameter list and a block whose tail
-/// is the initializer expression, so it is checked like `fn() -> T { init }`.
-pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
-    let root = *ex.body_root.get(&leaf)?;
+fn flatten_const_inner(
+    ex: &Expander,
+    item: u32,
+    leaf: u32,
+    def: u32,
+    cap: usize,
+    lazy: Option<&LazyBody>,
+    root: usize,
+) -> Body {
     let inline_consts = matches!(ex.arena.kind(leaf as usize), k::ARRAY_LEN | k::CONST_ARG | k::DISCR);
-    let mut f = Flattener { ex, b: body_for(ex, def, root, 4), inline_consts, lazy: None };
-    let a = &ex.arena;
+    let mut f = Flattener { ex, b: body_with_cap(def, cap), inline_consts, lazy: None };
     let sp = f.span(item as usize);
-    f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
+    f.b.push(k::FN, 0, ex.arena.payload[item as usize], NONE, sp);
     let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
     f.b.size[pn as usize] = 1;
     let blk = f.b.push(k::E_BLOCK, 0, NONE, 0, sp);
     let st = f.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
-    f.emit(root as usize, st);
-    f.b.size[st as usize] = f.b.len() as u32 - st;
-    f.b.size[blk as usize] = f.b.len() as u32 - blk;
-    f.b.size[0] = f.b.len() as u32;
-    label_hygiene(&ex.toks, &mut f.b);
-    Some(f.b)
-}
-
-/// Like [`flatten_const`], for a `CONST_INIT` parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
-pub fn flatten_const_lazy(ex: &Expander, item: u32, leaf: u32, lb: &LazyBody, def: u32) -> Option<Body> {
-    if lb.arena.is_empty() {
-        return None;
+    let toks = lazy.and_then(|lb| lb.toks.as_ref()).unwrap_or(&ex.toks);
+    if let Some(lb) = lazy {
+        f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
     }
-    let inline_consts = matches!(ex.arena.kind(leaf as usize), k::ARRAY_LEN | k::CONST_ARG | k::DISCR);
-    let mut f = Flattener { ex, b: body_with_cap(def, lb.arena.len() + 6), inline_consts, lazy: None };
-    let a = &ex.arena;
-    let sp = f.span(item as usize);
-    f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
-    let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
-    f.b.size[pn as usize] = 1;
-    let blk = f.b.push(k::E_BLOCK, 0, NONE, 0, sp);
-    let st = f.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
-    let toks = lb.toks.as_ref().unwrap_or(&ex.toks);
-    f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
-    f.emit(0, st);
+    f.emit(root, st);
     f.b.size[st as usize] = f.b.len() as u32 - st;
     f.b.size[blk as usize] = f.b.len() as u32 - blk;
     f.b.size[0] = f.b.len() as u32;
     label_hygiene(toks, &mut f.b);
-    Some(f.b)
+    f.b
+}
+
+/// A const or static initializer as a body: a synthetic `FN` root with an empty parameter list and a block whose tail
+/// is the initializer expression, so it is checked like `fn() -> T { init }`.
+pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
+    let root = *ex.body_root.get(&leaf)?;
+    let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
+    Some(flatten_const_inner(ex, item, leaf, def, s + (s >> 2) + 12, None, root as usize))
+}
+
+/// Like [`flatten_const`], for a `CONST_INIT` parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
+pub fn flatten_const_lazy(ex: &Expander, item: u32, leaf: u32, lb: &LazyBody, def: u32) -> Option<Body> {
+    (!lb.arena.is_empty()).then(|| flatten_const_inner(ex, item, leaf, def, lb.arena.len() + 6, Some(lb), 0))
 }
 
 #[cfg(test)]

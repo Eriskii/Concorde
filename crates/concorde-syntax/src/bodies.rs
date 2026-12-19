@@ -49,21 +49,13 @@ pub fn encode_body_table(ctx: &MetalContext, batch: &CommandBatch, ast: &Ast) ->
     let units = ctx.alloc_buffer::<[u32; 4]>(n)?;
     let count = ctx.alloc_buffer::<u32>(1)?;
     let n32 = n as u32;
+    use crate::pass::bind;
     batch.bind_pipeline(ctx.pipeline("syn_body_flags"));
-    batch.set_buffer(0, &ast.head);
-    batch.set_buffer(1, &ast.size);
-    batch.set_buffer(2, &flags);
-    batch.set_bytes(3, &n32);
+    bind!(batch; &ast.head, &ast.size, &flags, (bytes &n32));
     batch.dispatch_threads(n, 256);
     compact::encode_select_indices(ctx, batch, &flags, &nodes, &count, n)?;
     batch.bind_pipeline(ctx.pipeline("syn_body_units"));
-    batch.set_buffer(0, &nodes);
-    batch.set_buffer(1, &ast.head);
-    batch.set_buffer(2, &ast.tok_lo);
-    batch.set_buffer(3, &ast.tok_hi);
-    batch.set_buffer(4, &ast.rec);
-    batch.set_buffer(5, &count);
-    batch.set_buffer(6, &units);
+    bind!(batch; &nodes, &ast.head, &ast.tok_lo, &ast.tok_hi, &ast.rec, &count, &units);
     batch.dispatch_threads(n, 256);
     Ok(BodyTable { nodes, units, count })
 }

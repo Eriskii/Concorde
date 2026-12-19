@@ -165,15 +165,6 @@ impl NativeLibs {
         framework_dirs: &[String],
     ) -> Result<NativeLibs, String> {
         let mut out = NativeLibs::default();
-        if target.is_host() {
-            for name in names.iter().filter(|n| !is_system_lib(n)) {
-                out.add_dylib(name, dirs)?;
-            }
-            for name in frameworks {
-                out.add_framework(name, framework_dirs, dirs)?;
-            }
-            return Ok(out);
-        }
         let cpu = mach_cpu_type(target.arch);
         let clang_arch = match target.arch {
             concorde_load::Arch::Aarch64 => "arm64",
@@ -181,11 +172,12 @@ impl NativeLibs {
         };
         let tbd_target = tbd_target_name(target.arch);
         let mut tbd_cache = TbdCache::default();
+        let host = target.is_host();
         for name in names.iter().filter(|n| !is_system_lib(n)) {
-            out.add_dylib_cross(name, dirs, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+            out.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
         }
         for name in frameworks {
-            out.add_framework_cross(name, framework_dirs, dirs, cpu, tbd_target, &mut tbd_cache)?;
+            out.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)?;
         }
         Ok(out)
     }
@@ -197,11 +189,7 @@ impl NativeLibs {
         }
     }
 
-    fn add_on_disk(&mut self, path: String, fallback_dlopen: bool) -> Result<(), String> {
-        self.add_on_disk_cpu(path, fallback_dlopen, CPU_TYPE_ARM64)
-    }
-
-    fn add_on_disk_cpu(&mut self, path: String, fallback_dlopen: bool, cpu: u32) -> Result<(), String> {
+    fn add_on_disk(&mut self, path: String, fallback_dlopen: bool, cpu: u32) -> Result<(), String> {
         if self.paths.contains(&path) {
             return Ok(());
         }
@@ -217,10 +205,29 @@ impl NativeLibs {
         Ok(())
     }
 
-    fn add_dylib_cross(
+    fn add_tbd(
+        &mut self,
+        p: &Path,
+        sdk: &Path,
+        tbd_target: &str,
+        tbd_cache: &mut TbdCache,
+        fallback_install: impl FnOnce() -> String,
+    ) -> bool {
+        if p.is_file()
+            && let Some((install, syms)) = load_tbd_exports_cached(p, sdk, tbd_target, tbd_cache)
+        {
+            self.push_image(install.unwrap_or_else(fallback_install), Exports::Trie(syms));
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_dylib(
         &mut self,
         name: &str,
         dirs: &[String],
+        host: bool,
         cpu: u32,
         clang_arch: &str,
         tbd_target: &str,
@@ -228,106 +235,83 @@ impl NativeLibs {
     ) -> Result<(), String> {
         let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
-            return self.add_on_disk_cpu(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu);
+            return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu);
         }
+        // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/`.
         let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
-            return self.add_on_disk_cpu(static_archive_to_dylib(&p, clang_arch)?, false, cpu);
+            return self.add_on_disk(static_archive_to_dylib(&p, clang_arch)?, false, cpu);
         }
-        if let Some(sdk) = sdk_root() {
-            let stem = name.strip_suffix(".dylib").unwrap_or(name);
-            let stem = stem.strip_prefix("lib").unwrap_or(stem);
-            for rel in [format!("usr/lib/lib{stem}.tbd"), format!("usr/lib/lib{stem}.A.tbd")] {
-                let p = sdk.join(&rel);
-                if p.is_file()
-                    && let Some((install, syms)) = load_tbd_exports_cached(&p, sdk, tbd_target, tbd_cache)
-                {
-                    let path = install.unwrap_or_else(|| format!("/usr/lib/{file}"));
-                    self.push_image(path, Exports::Trie(syms));
+        if host {
+            let mut cands = vec![format!("/usr/lib/{file}")];
+            if !name.ends_with(".dylib") {
+                cands.push(format!("/usr/lib/lib{name}.A.dylib"));
+            }
+            for cand in &cands {
+                if self.paths.iter().any(|p| image_matches(cand, p)) {
+                    return Ok(());
+                }
+                if Path::new(cand).is_file() {
+                    return self.add_on_disk(cand.clone(), false, cpu);
+                }
+                if let Some((canon, exports)) = dlopen_shared(cand)? {
+                    self.push_image(canon, exports);
                     return Ok(());
                 }
             }
+            Err(format!("could not find native library `{name}` ({file} or {archive_file} in the -L directories or /usr/lib)"))
+        } else {
+            if let Some(sdk) = sdk_root() {
+                let stem = name.strip_suffix(".dylib").unwrap_or(name);
+                let stem = stem.strip_prefix("lib").unwrap_or(stem);
+                for rel in [format!("usr/lib/lib{stem}.tbd"), format!("usr/lib/lib{stem}.A.tbd")] {
+                    if self.add_tbd(&sdk.join(&rel), sdk, tbd_target, tbd_cache, || format!("/usr/lib/{file}")) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(format!("could not find {clang_arch} native library `{name}` ({file}, {archive_file}, or macOS SDK .tbd)"))
         }
-        Err(format!(
-            "could not find {clang_arch} native library `{name}` ({file}, {archive_file}, or macOS SDK .tbd)"
-        ))
     }
 
-    fn add_framework_cross(
+    #[allow(clippy::too_many_arguments)]
+    fn add_framework(
         &mut self,
         name: &str,
         framework_dirs: &[String],
         lib_dirs: &[String],
+        host: bool,
         cpu: u32,
         tbd_target: &str,
         tbd_cache: &mut TbdCache,
     ) -> Result<(), String> {
         let rel = format!("{name}.framework/{name}");
-        for d in framework_dirs.iter().chain(lib_dirs) {
-            let p = Path::new(d).join(&rel);
-            if p.is_file() {
-                let path = p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
-                return self.add_on_disk_cpu(path, false, cpu);
-            }
-            let tbd = Path::new(d).join(format!("{rel}.tbd"));
-            if tbd.is_file()
-                && let Some(sdk) = sdk_root()
-                && let Some((install, syms)) = load_tbd_exports_cached(&tbd, sdk, tbd_target, tbd_cache)
-            {
-                let path = install.unwrap_or_else(|| format!("/System/Library/Frameworks/{rel}"));
-                self.push_image(path, Exports::Trie(syms));
-                return Ok(());
-            }
-        }
-        if let Some(sdk) = sdk_root() {
-            for base in SYSTEM_FRAMEWORK_DIRS {
-                let p = sdk.join(base.trim_start_matches('/')).join(format!("{rel}.tbd"));
-                if p.is_file()
-                    && let Some((install, syms)) = load_tbd_exports_cached(&p, sdk, tbd_target, tbd_cache)
+        if !host {
+            for d in framework_dirs.iter().chain(lib_dirs) {
+                let p = Path::new(d).join(&rel);
+                if p.is_file() {
+                    return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu);
+                }
+                if let Some(sdk) = sdk_root()
+                    && self.add_tbd(&Path::new(d).join(format!("{rel}.tbd")), sdk, tbd_target, tbd_cache, || {
+                        format!("/System/Library/Frameworks/{rel}")
+                    })
                 {
-                    let path = install.unwrap_or_else(|| format!("{base}/{rel}"));
-                    self.push_image(path, Exports::Trie(syms));
                     return Ok(());
                 }
             }
-        }
-        Err(format!("could not find macOS framework `{name}` ({rel}.tbd in -F/-L or macOS SDK)"))
-    }
-
-    fn add_dylib(&mut self, name: &str, dirs: &[String]) -> Result<(), String> {
-        let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
-        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
-            return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false);
-        }
-        // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/`.
-        let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
-        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
-            return self.add_on_disk(static_archive_to_dylib(&p, "arm64")?, false);
-        }
-        let mut cands = vec![format!("/usr/lib/{file}")];
-        if !name.ends_with(".dylib") {
-            cands.push(format!("/usr/lib/lib{name}.A.dylib"));
-        }
-        for cand in &cands {
-            if self.paths.iter().any(|p| image_matches(cand, p)) {
-                return Ok(());
+            if let Some(sdk) = sdk_root() {
+                for base in SYSTEM_FRAMEWORK_DIRS {
+                    let p = sdk.join(base.trim_start_matches('/')).join(format!("{rel}.tbd"));
+                    if self.add_tbd(&p, sdk, tbd_target, tbd_cache, || format!("{base}/{rel}")) {
+                        return Ok(());
+                    }
+                }
             }
-            if Path::new(cand).is_file() {
-                return self.add_on_disk(cand.clone(), false);
-            }
-            if let Some((canon, exports)) = dlopen_shared(cand)? {
-                self.push_image(canon, exports);
-                return Ok(());
-            }
+            return Err(format!("could not find macOS framework `{name}` ({rel}.tbd in -F/-L or macOS SDK)"));
         }
-        Err(format!("could not find native library `{name}` ({file} or {archive_file} in the -L directories or /usr/lib)"))
-    }
-
-    fn add_framework(&mut self, name: &str, framework_dirs: &[String], lib_dirs: &[String]) -> Result<(), String> {
-        let rel = format!("{name}.framework/{name}");
         let mut cands: Vec<String> = vec![];
-        let dirs = framework_dirs.iter().chain(lib_dirs).map(String::as_str).chain(SYSTEM_FRAMEWORK_DIRS.iter().copied());
-        for d in dirs {
+        for d in framework_dirs.iter().chain(lib_dirs).map(String::as_str).chain(SYSTEM_FRAMEWORK_DIRS.iter().copied()) {
             let c = Path::new(d).join(&rel).to_string_lossy().into_owned();
             if !cands.contains(&c) {
                 cands.push(c);
@@ -339,7 +323,7 @@ impl NativeLibs {
             }
             if Path::new(cand).is_file() {
                 let path = Path::new(cand).canonicalize().map_or_else(|_| cand.clone(), |p| p.to_string_lossy().into_owned());
-                return self.add_on_disk(path, true);
+                return self.add_on_disk(path, true, cpu);
             }
             if is_shared_cache_path(cand)
                 && let Some((canon, exports)) = dlopen_shared(cand)?
@@ -918,16 +902,21 @@ fn sdk_tbd_for_install(sdk: &Path, install: &str) -> Option<std::path::PathBuf> 
     None
 }
 
-fn load_tbd_exports(path: &Path, sdk: &Path, want_target: &str) -> Option<(Option<String>, FxSet<String>)> {
-    let mut cache: concorde_cpu::FxMap<std::path::PathBuf, (Option<String>, FxSet<String>, Vec<String>)> =
-        Default::default();
-    load_tbd_exports_cached(path, sdk, want_target, &mut cache)
-}
-
-type TbdCache = concorde_cpu::FxMap<std::path::PathBuf, (Option<String>, FxSet<String>, Vec<String>)>;
+type TbdEntry = (Option<String>, FxSet<String>, Vec<String>);
+type TbdCache = concorde_cpu::FxMap<std::path::PathBuf, TbdEntry>;
 
 fn is_libsystem_install(install: &str) -> bool {
     install == "/usr/lib/libSystem.B.dylib" || install.starts_with("/usr/lib/system/libsystem_")
+}
+
+fn tbd_get(path: &Path, want_target: &str, cache: &mut TbdCache) -> Option<TbdEntry> {
+    if let Some(hit) = cache.get(path) {
+        return Some(hit.clone());
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed = parse_tbd(&text, want_target);
+    cache.insert(path.to_path_buf(), parsed.clone());
+    Some(parsed)
 }
 
 fn load_tbd_exports_cached(
@@ -936,35 +925,19 @@ fn load_tbd_exports_cached(
     want_target: &str,
     cache: &mut TbdCache,
 ) -> Option<(Option<String>, FxSet<String>)> {
-    let parsed = if let Some(hit) = cache.get(path) {
-        hit.clone()
-    } else {
-        let text = std::fs::read_to_string(path).ok()?;
-        let p = parse_tbd(&text, want_target);
-        cache.insert(path.to_path_buf(), p.clone());
-        p
-    };
-    let (install, mut syms, mut queue) = parsed;
+    let (install, mut syms, mut queue) = tbd_get(path, want_target, cache)?;
     let skip_libsystem = install.as_deref() != Some("/usr/lib/libSystem.B.dylib");
-    let mut visited: FxSet<String> = FxSet::default();
-    if let Some(i) = &install {
-        visited.insert(i.clone());
-    }
+    let mut visited: FxSet<String> = install.iter().cloned().collect();
     while let Some(reexp) = queue.pop() {
         if (skip_libsystem && is_libsystem_install(&reexp)) || !visited.insert(reexp.clone()) || visited.len() > 64 {
             continue;
         }
-        let Some(p) = sdk_tbd_for_install(sdk, &reexp) else { continue };
-        let (_, more_syms, more_re) = if let Some(hit) = cache.get(&p) {
-            hit.clone()
-        } else {
-            let Ok(t) = std::fs::read_to_string(&p) else { continue };
-            let parsed = parse_tbd(&t, want_target);
-            cache.insert(p, parsed.clone());
-            parsed
-        };
-        syms.extend(more_syms);
-        queue.extend(more_re);
+        if let Some(p) = sdk_tbd_for_install(sdk, &reexp)
+            && let Some((_, more_syms, more_re)) = tbd_get(&p, want_target, cache)
+        {
+            syms.extend(more_syms);
+            queue.extend(more_re);
+        }
     }
     Some((install, syms))
 }
@@ -978,8 +951,9 @@ pub fn libsystem_tbd_exports(arch: concorde_load::Arch) -> Option<&'static FxSet
             X86_SYMS
                 .get_or_init(|| {
                     let sdk = sdk_root()?;
-                    let p = sdk.join("usr/lib/libSystem.B.tbd");
-                    load_tbd_exports(&p, sdk, "x86_64-macos").map(|(_, syms)| syms)
+                    let mut cache = TbdCache::default();
+                    load_tbd_exports_cached(&sdk.join("usr/lib/libSystem.B.tbd"), sdk, "x86_64-macos", &mut cache)
+                        .map(|(_, syms)| syms)
                 })
                 .as_ref()
         }

@@ -91,13 +91,11 @@ impl Places<'_> {
         let (byte_start, byte_end, source_line) = if let Some(fi) = ex.file_of_tok(tok as usize) {
             let fstart = ex.files[fi].start as usize;
             let fend = ex.files.get(fi + 1).map_or(ex.src.base.len(), |f| f.start as usize).min(ex.src.base.len());
-            let site = ex.site_of(raw_lo) as usize;
-            let bstart = site.saturating_sub(fstart) as u32;
-            let bend = bstart.saturating_add(tok_len);
+            let bstart = (ex.site_of(raw_lo) as usize).saturating_sub(fstart) as u32;
             let sl = (fstart <= fend).then(|| slice_line(&ex.src.base[fstart..fend], line)).flatten();
-            (bstart, bend, sl)
+            (bstart, bstart.saturating_add(tok_len), sl)
         } else {
-            (0, tok_len, std::fs::read(&path).ok().and_then(|b| slice_line(&b, line)))
+            (0, tok_len, None)
         };
         let source_line = source_line.or_else(|| std::fs::read(&path).ok().and_then(|b| slice_line(&b, line)));
         Some(SpanLoc {

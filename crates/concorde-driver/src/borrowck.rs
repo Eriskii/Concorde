@@ -8,12 +8,11 @@
 //! - `on` / `1`: prints user-crate errors and fails the build;
 //! - `off` / `0`: skips borrowck.
 //!
-//! Other knobs: `CONCORDE_BORROWCK_THREADS` (default `cpu_threads / 4` clamped to `2..=6`), `CONCORDE_BORROWCK_GPU`
-//! (`1` or `check`), `CONCORDE_BORROWCK_SHOW=<def path part>`, `CONCORDE_BORROWCK_LIST=<file>`,
-//! `CONCORDE_BORROWCK_REPEAT=N`.
+//! Other knobs: `CONCORDE_BORROWCK_THREADS` (default `cpu_threads / 4` clamped to `2..=6`),
+//! `CONCORDE_BORROWCK_SHOW=<def path part>`, `CONCORDE_BORROWCK_LIST=<file>`, `CONCORDE_BORROWCK_REPEAT=N`.
 
 use crate::sched::PhaseSched;
-use concorde_borrowck::{BodyErrors, Cx, Scratch, Stats, sig, tyq};
+use concorde_borrowck::{BodyErrors, Cx, Stats, sig, tyq};
 use concorde_check::exec::Verdict;
 use concorde_check::facts::Facts;
 use concorde_check::typed::TypedBody;
@@ -21,7 +20,7 @@ use concorde_cpu::{Qos, trace};
 use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,7 +62,6 @@ struct Done {
     stats: Stats,
     snap_ms: f64,
     check_ms: f64,
-    gpu: Option<Result<concorde_borrowck::batch::GpuStats, String>>,
 }
 
 /// A borrow check running concurrently beside session setup and lowering.
@@ -174,7 +172,6 @@ pub(crate) fn start(
             }
         })
         .clamp(1, sched.threads.max(1));
-    let has_gpu = sched.caps.has_gpu();
     let timings = cfg.timings;
     let check_only = cfg.check_only;
     let list = ordered;
@@ -218,120 +215,26 @@ pub(crate) fn start(
             let show = std::env::var("CONCORDE_BORROWCK_SHOW").ok();
             let timing = timings || std::env::var_os("CONCORDE_BORROWCK_REPEAT").is_some();
             let cx = Cx { tys, f: refs.facts, w: refs.sw, ar, show, fn_calls: Cx::fn_calls(refs.facts), timing };
-            let gpu_mode = has_gpu.then(|| std::env::var("CONCORDE_BORROWCK_GPU").ok().filter(|v| v != "0")).flatten();
-            let (errors, stats, gpu) = if let Some(m) = gpu_mode {
-                match concorde_borrowck::batch::check_all_gpu(&cx, &list, &which, threads, m == "check") {
-                    Ok((mut errors, stats, mut gs)) => {
-                        if m == "check" {
-                            let (cpu, _) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-                            let key = |v: &[BodyErrors]| -> Vec<(usize, u16, u32)> {
-                                v.iter().flat_map(|b| b.errors.iter().map(move |e| (b.index, e.code, e.node))).collect()
-                            };
-                            if key(&cpu) != key(&errors) {
-                                gs.mismatches += 1;
-                            }
-                        }
-                        errors.sort_by_key(|b| b.index);
-                        (errors, stats, Some(Ok(gs)))
-                    }
-                    Err(e) => {
-                        let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-                        (errors, stats, Some(Err(e)))
-                    }
+            if let Some(n) = std::env::var("CONCORDE_BORROWCK_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) {
+                for i in 0..n {
+                    let t = Instant::now();
+                    let (_, s) = concorde_borrowck::check_all(&cx, &list, &which, 1);
+                    eprintln!(
+                        "[borrowck repeat {i}] {:.1} ms on 1 thread: build {:.1}, flow {:.1}, walk {:.1}",
+                        crate::pipeline::ms(t),
+                        s.build_ns as f64 / 1e6,
+                        s.flow_ns as f64 / 1e6,
+                        s.check_ns.saturating_sub(s.flow_ns) as f64 / 1e6
+                    );
                 }
-            } else {
-                if let Some(n) = std::env::var("CONCORDE_BORROWCK_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) {
-                    for i in 0..n {
-                        let t = Instant::now();
-                        let (_, s) = concorde_borrowck::check_all(&cx, &list, &which, 1);
-                        eprintln!(
-                            "[borrowck repeat {i}] {:.1} ms on 1 thread: build {:.1}, flow {:.1}, walk {:.1}",
-                            crate::pipeline::ms(t),
-                            s.build_ns as f64 / 1e6,
-                            s.flow_ns as f64 / 1e6,
-                            s.check_ns.saturating_sub(s.flow_ns) as f64 / 1e6
-                        );
-                    }
-                }
-                let (errors, stats) = check_all_qos(&cx, &list, &which, threads, &done_flag);
-                (errors, stats, None)
-            };
-            Done { errors, bodies: list, stats, snap_ms, check_ms: crate::pipeline::ms(t), gpu }
+            }
+            let (errors, stats) = concorde_borrowck::check_all_qos(&cx, &list, &which, threads, Some(&done_flag));
+            Done { errors, bodies: list, stats, snap_ms, check_ms: crate::pipeline::ms(t) }
         })
     else {
         return (None, vec![]);
     };
     (Some(Running { handle: Some(handle), lower_done, own, mode, t0 }), vec![])
-}
-
-/// Runs `concorde_borrowck::check_body` across `threads` work-stealing workers (64-body chunks with reusable `Scratch`),
-/// starting at `Qos::Default` (avoiding throttled E-core pinning) and promoting to `Qos::UserInitiated` as soon as
-/// `lower_done` is set.
-fn check_all_qos(
-    cx: &Cx<'_>,
-    bodies: &[Arc<TypedBody>],
-    which: &[bool],
-    threads: usize,
-    lower_done: &AtomicBool,
-) -> (Vec<BodyErrors>, Stats) {
-    let threads = threads.max(1);
-    const CHUNK: usize = 64;
-    let next = AtomicUsize::new(0);
-    let run_worker = || {
-        let mut promoted = lower_done.load(Ordering::Acquire);
-        if promoted {
-            Qos::UserInitiated.set_current();
-        } else {
-            Qos::Default.set_current();
-        }
-        let mut sc = Scratch::default();
-        let mut st = Stats::default();
-        let mut out = vec![];
-        loop {
-            if !promoted && lower_done.load(Ordering::Acquire) {
-                Qos::UserInitiated.set_current();
-                promoted = true;
-            }
-            let c = next.fetch_add(1, Ordering::Relaxed);
-            let lo = c * CHUNK;
-            if lo >= bodies.len() {
-                break;
-            }
-            for i in lo..(lo + CHUNK).min(bodies.len()) {
-                if !which.get(i).copied().unwrap_or(false) {
-                    st.skipped += 1;
-                    continue;
-                }
-                let tb = &bodies[i];
-                let errors = concorde_borrowck::check_body(cx, tb, &mut sc, &mut st);
-                if !errors.is_empty() {
-                    out.push(BodyErrors { index: i, def: tb.def, errors });
-                }
-            }
-        }
-        (out, st)
-    };
-    let parts: Vec<(Vec<BodyErrors>, Stats)> = if threads == 1 {
-        vec![run_worker()]
-    } else {
-        std::thread::scope(|s| {
-            let hs: Vec<_> = (1..threads).map(|_| s.spawn(&run_worker)).collect();
-            let mut out = Vec::with_capacity(threads);
-            out.push(run_worker());
-            for h in hs {
-                out.push(h.join().expect("borrowck worker"));
-            }
-            out
-        })
-    };
-    let mut all = vec![];
-    let mut st = Stats::default();
-    for (o, s) in parts {
-        all.extend(o);
-        st.add(&s);
-    }
-    all.sort_by_key(|b| b.index);
-    (all, st)
 }
 
 /// Joins the parallel borrow check, records scoreboard notes/timings, reports/fails according to `Mode`, and returns
@@ -407,16 +310,6 @@ pub(crate) fn finish(
         done.snap_ms, done.check_ms, st.build_ns as f64 / 1e6, st.flow_ns as f64 / 1e6,
         (st.check_ns.saturating_sub(st.flow_ns)) as f64 / 1e6, own_errors.len(), codes
     ));
-    match &done.gpu {
-        Some(Ok(g)) => sc.notes.push(format!(
-            "borrowck on the GPU: {} + {} items, {:.2} ms of GPU in {} command buffers, {} problems on the CPU, {} out \
-             of fuel, {} mismatches; stages {:?} ms",
-            g.items[0], g.items[1], g.gpu_ms, g.buffers, g.cpu_problems, g.fuel_out, g.mismatches,
-            g.stage_ms.map(|x| (x * 10.0).round() / 10.0)
-        )),
-        Some(Err(e)) => sc.notes.push(format!("borrowck on the GPU did not run: {e}")),
-        None => {}
-    }
     if own_errors.is_empty() || r.mode == Mode::Silent {
         return Ok(done.bodies);
     }

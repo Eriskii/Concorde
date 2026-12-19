@@ -1,7 +1,7 @@
 //! What the interpreter reads and writes besides its own worker state, and what it reports per unit.
 
 use super::look::View;
-use super::queue::Queue;
+use concorde_cpu::UnitQueue as Queue;
 use super::records::Records;
 use std::sync::atomic::AtomicU32;
 

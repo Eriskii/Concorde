@@ -14,6 +14,7 @@ pub(crate) struct ProjWork {
     pub sel: Option<(u32, Answer)>,
 }
 
+#[derive(Default)]
 pub(crate) struct NormWork {
     pub order: Vec<u32>,
     pub started: bool,
@@ -54,16 +55,10 @@ impl Solver<'_> {
         None
     }
 
-    /// The next impl up the specialization chain of impl record `r`: `spec_parent`, except among impls whose headers
-    /// equal `r`'s, which the index kernel orders by their `default` items only (`ix_spec`). There it is the most
-    /// specific impl whose where-clauses follow from `r`'s, as rustc orders them by their predicates: `Zip`'s
-    /// `TrustedRandomAccess` impl specializes the `TrustedRandomAccessNoCoerce` one (which has `get_unchecked`), which
-    /// specializes the general one (whose `get_unchecked` is `unreachable!("Always specialized")`).
+    /// Next impl up `r`'s specialization chain (`spec_parent`, or predicate-subsumption order among equal-header peers).
     fn spec_next(&mut self, r: u32) -> u32 {
         let p = self.w.spec_parent[r as usize];
         let im = self.w.impls[r as usize];
-        // An impl with `default` items has no parent among its equal-header peers in the kernel's order (`Zip`'s
-        // `TrustedRandomAccessNoCoerce` impl), so equal headers are looked at whatever `p` is.
         if p != crate::consts::NONE && self.w.impls[p as usize].tref != im.tref {
             return p;
         }
@@ -172,11 +167,7 @@ impl Solver<'_> {
                     }
                 }
                 CandKind::Env => {
-                    // A clause that fits exactly wins over one that fits only by taking an unnormalized projection
-                    // for the goal's (`clause_matches` assumes such pairs equal): the item bounds of `&'a I1:
-                    // IntoIterator` and `&'b I2: IntoIterator` both fit `<<&I1 as IntoIterator>::IntoIter as
-                    // Iterator>::Item`, and the second's `Elem2` came out for the first's `Elem1` (strsim's
-                    // `generic_jaro`, docs/TYPES.md rule 664). Else the first that fits, as before.
+                    // Prefer an exact match (no deferred proj) over a deferred match (docs/TYPES.md rule 664).
                     let mut found = None;
                     for c in super::solver::env_clauses(self.table.envs, &self.envs, env).to_vec() {
                         if let Clause::Proj { item: it, args: a, term } = c
@@ -260,22 +251,14 @@ impl Solver<'_> {
         Step::Done(ok(term))
     }
 
-    /// The binding of `item` that the principal trait of the object `obj` (with its arguments `pargs`) or one of its
-    /// supertraits declares (`trait IterTrait<'a, T>: Iterator<Item = &'a T>` makes `<dyn IterTrait<T> as
-    /// Iterator>::Item` `&T`, syn's `punctuated::Iter`): rustc elaborates them into the object type's projection bounds.
+    /// Binding of `item` declared by the object's principal trait or one of its elaborated supertraits.
     fn object_super_binding(&mut self, obj: u32, principal: u32, pargs: &[u32], item: u32) -> Option<u32> {
         if principal == 0 || principal == u32::MAX {
             return None;
         }
         let mut first = vec![obj];
         first.extend_from_slice(pargs);
-        let mut todo = vec![(principal, first)];
-        let mut seen = 0;
-        while let Some((t, targs)) = todo.pop() {
-            seen += 1;
-            if seen > 32 {
-                break;
-            }
+        for (t, targs) in self.elaborate(principal, &first) {
             for c in self.super_projs(t, &targs) {
                 if let Clause::Proj { item: it, args, term } = c
                     && it == item
@@ -283,17 +266,6 @@ impl Solver<'_> {
                 {
                     return Some(term);
                 }
-            }
-            for &pr in self.preds(t) {
-                if pr.kind != crate::consts::pk::TRAIT
-                    || pr.neg
-                    || pr.tags & crate::consts::pk::TAG_SUPER == 0
-                    || pr.a == 0
-                {
-                    continue;
-                }
-                let al = self.tcx.list(pr.a).to_vec();
-                todo.push((pr.b, self.tcx.subst_all(&al, &targs)));
             }
         }
         None
@@ -333,15 +305,7 @@ impl Solver<'_> {
         let (ty, env) = (key.0[1], key.0[2]);
         let mut nw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
             Work::Norm(n) => n,
-            _ => Box::new(NormWork {
-                order: Vec::new(),
-                started: false,
-                map: FxMap::default(),
-                idx: 0,
-                last: None,
-                failed: false,
-                undecided: None,
-            }),
+            _ => Box::default(),
         };
         if !nw.started {
             nw.started = true;
@@ -361,9 +325,7 @@ impl Solver<'_> {
                 nw.idx += 1;
                 continue;
             }
-            // A self type that is an alias left as it is because its own self type is a variable
-            // (`<<?P as Deref>::Target as Future>::Output`, the value of `<Pin<?P> as Future>::Output`): undecided until
-            // the variable is known, not failed (the futures `select!` poller's `poll_unpin(&mut f, cx)` before `f`).
+            // Projection rooted at an infer var is undecided, not failed.
             if self.infer_rooted(elems[0]) {
                 nw.undecided.get_or_insert(Answer::of(Status::Ambig));
                 nw.map.insert(a, a2);
@@ -416,49 +378,18 @@ impl Solver<'_> {
         let term = self.apply_revealed_opaques(term);
         Step::Done(Answer { status: Status::Ok, term, ..Default::default() })
     }
-}
-
-impl Solver<'_> {
-    /// Replaces any revealed `ALIAS_OPAQUE` inside `term` using `self.opaque_hidden`, and when lowering
-    /// (`cur_krate.is_none()`), records any remaining concrete unrevealed `ALIAS_OPAQUE` sub-types so the caller can
-    /// reveal them on demand and retry deterministically across parallel shards.
-    pub(crate) fn apply_revealed_opaques(&mut self, mut term: u32) -> u32 {
-        if term == 0 || term == UNSET || term & CONST_TAG != 0 || self.tcx.flags(term) & tf::HAS_OPAQUE == 0 {
+    /// Replaces any revealed `ALIAS_OPAQUE` inside `term` using `self.opaque_hidden`.
+    pub(crate) fn apply_revealed_opaques(&mut self, term: u32) -> u32 {
+        if self.opaque_hidden.is_empty()
+            || term == 0
+            || term == UNSET
+            || term & CONST_TAG != 0
+            || self.tcx.flags(term) & tf::HAS_OPAQUE == 0
+        {
             return term;
         }
-        if !self.opaque_hidden.is_empty() {
-            let map = self.opaque_hidden.clone();
-            term = self.tcx.fold(term, &mut Replace { map: &map, mask: tf::HAS_OPAQUE });
-        }
-        if self.cur_krate.is_none()
-            && term != 0
-            && term != UNSET
-            && term & CONST_TAG == 0
-            && self.tcx.flags(term) & tf::HAS_OPAQUE != 0
-        {
-            let mut stack = vec![term];
-            let mut kids = Vec::new();
-            while let Some(x) = stack.pop() {
-                if x == 0 || x == UNSET || x & CONST_TAG != 0 || self.tcx.flags(x) & tf::HAS_OPAQUE == 0 {
-                    continue;
-                }
-                if self.tcx.kind(x) == tk::ALIAS_OPAQUE {
-                    if self.tcx.flags(x) & (tf::HAS_INFER | tf::HAS_PARAM) == 0
-                        && !self.opaque_hidden.contains_key(&x)
-                        && !self.unrevealed_opaques.contains(&x)
-                    {
-                        self.unrevealed_opaques.push(x);
-                    }
-                    continue;
-                }
-                kids.clear();
-                self.tcx.kids(x, &mut kids);
-                for &k in &kids {
-                    stack.push(k);
-                }
-            }
-        }
-        term
+        let map = self.opaque_hidden.clone();
+        self.tcx.fold(term, &mut Replace { map: &map, mask: tf::HAS_OPAQUE })
     }
     /// Whether `t` is a projection whose self type is, through projections, an inference variable.
     fn infer_rooted(&self, t: u32) -> bool {

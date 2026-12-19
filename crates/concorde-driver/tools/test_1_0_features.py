@@ -18,46 +18,21 @@ scratch directories (cleaned up immediately on exit):
 usage: test_1_0_features.py [--only 1,2,3,4,5] [--online] [--keep] [--concorde PATH]
 """
 import ctypes
-import glob
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
 import time
 
-from harness import CONCORDE, ROOT, TESTS, first_error, run, text, tool_path
+from harness import (
+    CONCORDE, TESTS, clean_concorde_env as clean_env, find_llvm_tool, find_tool,
+    first_error, run, text, verify_disasm,
+)
 
-
-def _find_llvm_tool(name):
-    found = shutil.which(name)
-    if found:
-        return found
-    rustc = tool_path("rustc")
-    rc, out, _, _ = run([rustc, "--print", "sysroot"], timeout=15)
-    if rc == 0:
-        sr = text(out).strip()
-        for p in glob.glob(os.path.join(sr, "lib", "rustlib", "*", "bin", name)):
-            if os.path.isfile(p):
-                return p
-    home = os.path.expanduser("~")
-    for p in sorted(
-        glob.glob(os.path.join(home, ".rustup", "toolchains", "*", "lib", "rustlib", "*", "bin", name)),
-        reverse=True,
-    ):
-        if os.path.isfile(p):
-            return p
-    for d in ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"):
-        cand = os.path.join(d, name)
-        if os.path.isfile(cand):
-            return cand
-    return name
-
-
-LLVM_AR = _find_llvm_tool("llvm-ar")
-LLVM_READOBJ = _find_llvm_tool("llvm-readobj")
-LLVM_OBJDUMP = _find_llvm_tool("llvm-objdump")
+LLVM_AR = find_llvm_tool("llvm-ar")
+LLVM_READOBJ = find_llvm_tool("llvm-readobj")
+LLVM_OBJDUMP = find_llvm_tool("llvm-objdump")
 CLANG = "/usr/bin/clang"
 OTOOL = "/usr/bin/otool"
 
@@ -65,54 +40,6 @@ ELF_SPECS = {
     "aarch64-unknown-linux-gnu": ("Format: elf64-littleaarch64", "EM_AARCH64"),
     "x86_64-unknown-linux-gnu": ("Format: elf64-x86-64", "EM_X86_64"),
 }
-
-
-def find_tool(name):
-    p = tool_path(name)
-    if os.path.isfile(p):
-        return p
-    home = os.path.expanduser("~")
-    for d in (
-        os.path.join(home, ".rustup", "toolchains", "stable-aarch64-apple-darwin", "bin"),
-        os.path.join(home, ".cargo", "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ):
-        cand = os.path.join(d, name)
-        if os.path.isfile(cand):
-            return cand
-    return shutil.which(name) or p
-
-
-def clean_env():
-    env = dict(os.environ)
-    for k in (
-        "CONCORDE_SYSROOT",
-        "CONCORDE_TRACE",
-        "CONCORDE_CG",
-        "RUSTC",
-        "RUSTC_WRAPPER",
-        "RUSTC_BOOTSTRAP",
-        "CARGO_TARGET_DIR",
-    ):
-        env.pop(k, None)
-    cargo_dir = os.path.dirname(os.path.abspath(find_tool("cargo")))
-    env["PATH"] = cargo_dir + ":" + env.get("PATH", "")
-    return env
-
-
-def verify_disasm(path):
-    rc, dout, derr, _ = run([LLVM_OBJDUMP, "-d", "--no-show-raw-insn", path], timeout=120)
-    if rc != 0:
-        raise RuntimeError(f"llvm-objdump failed on {path}: {first_error(derr)}")
-    dis = text(dout)
-    if "<unknown>" in dis:
-        bad = next(l for l in dis.splitlines() if "<unknown>" in l)
-        raise RuntimeError(f"{path}: <unknown> instruction in disassembly: {bad.strip()}")
-    n = sum(1 for l in dis.splitlines() if re.match(r"^\s*[0-9a-f]+:\s+\S+", l))
-    if n == 0:
-        raise RuntimeError(f"{path}: llvm-objdump decoded 0 instructions")
-    return n
 
 
 def test_1_portable_sysroot(work_dir, concorde_bin):
@@ -313,6 +240,16 @@ def test_3_caret_and_json_diagnostics(work_dir, concorde_bin):
     )
 
 
+def readobj_elf(path, fmt, mach, desc):
+    rc, out, err, _ = run([LLVM_READOBJ, "--file-header", "--program-headers", "--dyn-syms", path], timeout=60)
+    if rc != 0:
+        raise RuntimeError(f"llvm-readobj failed on {path}: {first_error(err)}")
+    ro = text(out)
+    if fmt not in ro or mach not in ro or "SharedObject (0x3)" not in ro:
+        raise RuntimeError(f"{path}: invalid ELF64 {desc} headers")
+    return ro
+
+
 def test_4_cdylib_and_staticlib(work_dir, concorde_bin):
     print("[4/5] `cdylib` (host `.dylib` live `dlopen` + Linux `.so`) & `staticlib` (`.a` + `clang`)", flush=True)
     lib_dir = os.path.join(work_dir, "ffi_lib")
@@ -372,35 +309,13 @@ pub extern "C" fn concorde_sum_range(n: i64) -> i64 {
     for triple, (fmt, mach) in ELF_SPECS.items():
         so_path = os.path.join(lib_dir, f"libffi_lib.{triple}.so")
         rc_so, _, err_so, ms_so = run(
-            [
-                concorde_bin,
-                "rustc",
-                "--target",
-                triple,
-                "--crate-type",
-                "cdylib",
-                "--crate-name",
-                "ffi_lib",
-                "--edition",
-                "2024",
-                lib_rs,
-                "-o",
-                so_path,
-            ],
-            timeout=180,
-            env=env,
-            cwd=lib_dir,
+            [concorde_bin, "rustc", "--target", triple, "--crate-type", "cdylib",
+             "--crate-name", "ffi_lib", "--edition", "2024", lib_rs, "-o", so_path],
+            timeout=180, env=env, cwd=lib_dir,
         )
         if rc_so != 0:
             raise RuntimeError(f"{triple} cdylib (.so) failed (rc={rc_so}): {text(err_so)[-1200:]}")
-        rc_ro, ro_out, ro_err, _ = run(
-            [LLVM_READOBJ, "--file-header", "--program-headers", "--dyn-syms", so_path], timeout=60
-        )
-        if rc_ro != 0:
-            raise RuntimeError(f"llvm-readobj failed on {so_path}: {first_error(ro_err)}")
-        ro = text(ro_out)
-        if fmt not in ro or mach not in ro or "SharedObject (0x3)" not in ro:
-            raise RuntimeError(f"{so_path}: invalid ELF64 shared library headers")
+        ro = readobj_elf(so_path, fmt, mach, "shared library")
         if "PT_INTERP" in ro:
             raise RuntimeError(f"{so_path}: cdylib .so must not contain PT_INTERP")
         if "Entry: 0x0" not in ro:
@@ -499,28 +414,9 @@ fn main() {
             raise RuntimeError(f"llvm-ar failed ({triple}): {text(err_ar)[-800:]}")
 
         rc_b, _, err_b, ms_b = run(
-            [
-                concorde_bin,
-                "rustc",
-                "--target",
-                triple,
-                "--crate-type",
-                "bin",
-                "--crate-name",
-                "use_c",
-                "--edition",
-                "2024",
-                "-L",
-                f"native={tdir}",
-                "-l",
-                "static=chelper",
-                rs_src,
-                "-o",
-                out_elf,
-            ],
-            timeout=180,
-            env=env,
-            cwd=tdir,
+            [concorde_bin, "rustc", "--target", triple, "--crate-type", "bin", "--crate-name", "use_c",
+             "--edition", "2024", "-L", f"native={tdir}", "-l", "static=chelper", rs_src, "-o", out_elf],
+            timeout=180, env=env, cwd=tdir,
         )
         err_bs = text(err_b)
         if rc_b != 0:
@@ -528,14 +424,7 @@ fn main() {
         if "failed to compile and abort if called" in err_bs:
             raise RuntimeError(f"ELF64 .a link ({triple}) had reachable stubs: {err_bs}")
 
-        rc_ro, ro_out, ro_err, _ = run(
-            [LLVM_READOBJ, "--file-header", "--program-headers", "--dyn-syms", out_elf], timeout=60
-        )
-        if rc_ro != 0:
-            raise RuntimeError(f"llvm-readobj failed on {out_elf}: {first_error(ro_err)}")
-        ro = text(ro_out)
-        if fmt not in ro or mach not in ro or "SharedObject (0x3)" not in ro:
-            raise RuntimeError(f"{out_elf}: invalid ELF64 PIE headers")
+        ro = readobj_elf(out_elf, fmt, mach, "PIE")
         if "concorde_c_mix" in ro:
             raise RuntimeError(f"{out_elf}: `concorde_c_mix` still in .dynsym instead of statically linked from .a")
         n_insns = verify_disasm(out_elf)

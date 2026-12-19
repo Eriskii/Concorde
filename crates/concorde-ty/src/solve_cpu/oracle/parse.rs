@@ -44,23 +44,27 @@ impl<'a, P: Paths> Parser<'a, P> {
         }
     }
 
+    fn consume_braces(&mut self) {
+        let mut depth = 0;
+        while let Some(c) = self.rest().chars().next() {
+            self.p += c.len_utf8();
+            if c == '{' {
+                depth += 1;
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     /// A def path: identifier segments joined by `::`, `{...}` segments balanced.
     pub fn path(&mut self) -> R<String> {
         let start = self.p;
         loop {
             if self.rest().starts_with('{') {
-                let mut depth = 0;
-                while let Some(c) = self.rest().chars().next() {
-                    self.p += c.len_utf8();
-                    if c == '{' {
-                        depth += 1;
-                    } else if c == '}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
+                self.consume_braces();
             } else {
                 let n = self
                     .rest()
@@ -140,38 +144,19 @@ impl<'a, P: Paths> Parser<'a, P> {
     }
 
     fn skip_braced(&mut self, why: &'static str) -> usize {
-        let mut depth = 0;
-        while let Some(c) = self.rest().chars().next() {
-            self.p += c.len_utf8();
-            if c == '{' {
-                depth += 1;
-            } else if c == '}' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
+        self.consume_braces();
         self.ast.add(Node::Unsupported(why))
     }
 
     pub fn ty(&mut self) -> R<usize> {
         let r = self.rest();
-        if self.eat("&mut ") {
-            let c = self.ty()?;
-            return Ok(self.ast.add(Node::One(tk::REF_MUT, c)));
-        }
-        if self.eat("&") {
-            let c = self.ty()?;
-            return Ok(self.ast.add(Node::One(tk::REF, c)));
-        }
-        if self.eat("*const ") {
-            let c = self.ty()?;
-            return Ok(self.ast.add(Node::One(tk::PTR_CONST, c)));
-        }
-        if self.eat("*mut ") {
-            let c = self.ty()?;
-            return Ok(self.ast.add(Node::One(tk::PTR_MUT, c)));
+        for (tok, kind) in
+            [("&mut ", tk::REF_MUT), ("&", tk::REF), ("*const ", tk::PTR_CONST), ("*mut ", tk::PTR_MUT)]
+        {
+            if self.eat(tok) {
+                let c = self.ty()?;
+                return Ok(self.ast.add(Node::One(kind, c)));
+            }
         }
         if self.eat("(") {
             let mut v = Vec::new();

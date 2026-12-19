@@ -293,110 +293,41 @@ impl DBuf {
         }
     }
     #[inline]
-    fn load_mem(&mut self, dst: u8, base: u8, disp: i32, sz: u8) {
+    fn load_prefix(&mut self, dst: u8, idx: u8, base: u8, sz: u8) {
+        self.rex(sz == 8, dst, idx, base, false);
         match sz {
-            1 => {
-                self.rex(false, dst, 0, base, false);
-                self.put(0x0F);
-                self.put(0xB6);
-                self.mem_disp(dst, base, disp);
-            }
-            2 => {
-                self.rex(false, dst, 0, base, false);
-                self.put(0x0F);
-                self.put(0xB7);
-                self.mem_disp(dst, base, disp);
-            }
-            4 => {
-                self.rex(false, dst, 0, base, false);
-                self.put(0x8B);
-                self.mem_disp(dst, base, disp);
-            }
-            _ => {
-                self.rex(true, dst, 0, base, false);
-                self.put(0x8B);
-                self.mem_disp(dst, base, disp);
-            }
+            1 => { self.put(0x0F); self.put(0xB6); }
+            2 => { self.put(0x0F); self.put(0xB7); }
+            _ => self.put(0x8B),
         }
+    }
+    #[inline]
+    fn store_prefix(&mut self, src: u8, idx: u8, base: u8, sz: u8) {
+        if sz == 2 {
+            self.put(0x66);
+        }
+        self.rex(sz == 8, src, idx, base, sz == 1 && src >= 4);
+        self.put(if sz == 1 { 0x88 } else { 0x89 });
+    }
+    #[inline]
+    fn load_mem(&mut self, dst: u8, base: u8, disp: i32, sz: u8) {
+        self.load_prefix(dst, 0, base, sz);
+        self.mem_disp(dst, base, disp);
     }
     #[inline]
     fn store_mem(&mut self, src: u8, base: u8, disp: i32, sz: u8) {
-        match sz {
-            1 => {
-                self.rex(false, src, 0, base, src >= 4);
-                self.put(0x88);
-                self.mem_disp(src, base, disp);
-            }
-            2 => {
-                self.put(0x66);
-                self.rex(false, src, 0, base, false);
-                self.put(0x89);
-                self.mem_disp(src, base, disp);
-            }
-            4 => {
-                self.rex(false, src, 0, base, false);
-                self.put(0x89);
-                self.mem_disp(src, base, disp);
-            }
-            _ => {
-                self.rex(true, src, 0, base, false);
-                self.put(0x89);
-                self.mem_disp(src, base, disp);
-            }
-        }
+        self.store_prefix(src, 0, base, sz);
+        self.mem_disp(src, base, disp);
     }
     #[inline]
     fn load_idx(&mut self, dst: u8, base: u8, idx: u8, scale: u8, sz: u8) {
-        match sz {
-            1 => {
-                self.rex(false, dst, idx, base, false);
-                self.put(0x0F);
-                self.put(0xB6);
-                self.mem_idx(dst, base, idx, scale);
-            }
-            2 => {
-                self.rex(false, dst, idx, base, false);
-                self.put(0x0F);
-                self.put(0xB7);
-                self.mem_idx(dst, base, idx, scale);
-            }
-            4 => {
-                self.rex(false, dst, idx, base, false);
-                self.put(0x8B);
-                self.mem_idx(dst, base, idx, scale);
-            }
-            _ => {
-                self.rex(true, dst, idx, base, false);
-                self.put(0x8B);
-                self.mem_idx(dst, base, idx, scale);
-            }
-        }
+        self.load_prefix(dst, idx, base, sz);
+        self.mem_idx(dst, base, idx, scale);
     }
     #[inline]
     fn store_idx(&mut self, src: u8, base: u8, idx: u8, scale: u8, sz: u8) {
-        match sz {
-            1 => {
-                self.rex(false, src, idx, base, src >= 4);
-                self.put(0x88);
-                self.mem_idx(src, base, idx, scale);
-            }
-            2 => {
-                self.put(0x66);
-                self.rex(false, src, idx, base, false);
-                self.put(0x89);
-                self.mem_idx(src, base, idx, scale);
-            }
-            4 => {
-                self.rex(false, src, idx, base, false);
-                self.put(0x89);
-                self.mem_idx(src, base, idx, scale);
-            }
-            _ => {
-                self.rex(true, src, idx, base, false);
-                self.put(0x89);
-                self.mem_idx(src, base, idx, scale);
-            }
-        }
+        self.store_prefix(src, idx, base, sz);
+        self.mem_idx(src, base, idx, scale);
     }
     #[inline]
     fn imm_const(&mut self, dst: u8, raw: u64, sz: u8) {
@@ -536,6 +467,19 @@ fn cmp_cc(code: u8) -> u8 {
     }
 }
 
+fn resolve_src(ctx: Option<&X86EmitCtx<'_>>, src: u8, op: &Op, st: &mut X86OpStatus) -> u64 {
+    match ctx {
+        Some(c) => match c.src_value(src as u32, op) {
+            Some(v) => v,
+            None => {
+                st.bad_id = true;
+                0
+            }
+        },
+        None => 0,
+    }
+}
+
 /// Attempt direct-register / compact x86_64 emission into `db` (exact 1-to-1 twin of `x86_try_direct` in
 /// `shaders/cg_x86.metal`). Returns `Some(status)` if handled directly (skipping the stack stencil), or `None` to
 /// fall back to the stencil table.
@@ -548,6 +492,22 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
     let reg_only = (op.flags & FLAG_REG_ONLY_D) != 0 && rd != 0xFF;
     let mut st = X86OpStatus::default();
     let do_patch = ctx.is_some();
+    let finish = |db: &mut DBuf, dst: u8, sz: u8| {
+        if !reg_only {
+            db.store_mem(dst, RSP, op.d as i32, sz);
+        }
+        Some(st)
+    };
+    let cmp_imm = |db: &mut DBuf, allow_ptr: bool, sz: u8| {
+        if allow_ptr || sz == 8 {
+            db.alu_ri(7, ra, op.b, true);
+        } else if sz == 4 {
+            db.alu_ri(7, ra, op.b, false);
+        } else {
+            db.mov_sext(RAX, ra, sz, true);
+            db.alu_ri(7, RAX, op.b, true);
+        }
+    };
 
     match op.code {
         OP_CONST if sub == 0 && is_gpr_scalar(ty) && op.d <= 0x7FFF_FFFF => {
@@ -555,19 +515,13 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             let val = if sz == 8 { (op.a as u64) | ((op.b as u64) << 32) } else { op.a as u64 };
             let dst = if rd != 0xFF { rd } else { RAX };
             db.imm_const(dst, val, sz);
-            if !reg_only {
-                db.store_mem(dst, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, dst, sz);
         }
         OP_COPY if sub == 0 && is_gpr_scalar(ty) && op.a <= 0x7FFF_FFFF && op.d <= 0x7FFF_FFFF => {
             let sz = ty_bytes(ty);
             if ra != 0xFF && rd != 0xFF {
                 db.mov_copy(rd, ra, sz);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
             if ra != 0xFF {
                 db.store_mem(ra, RSP, op.d as i32, sz);
@@ -575,80 +529,51 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             }
             if rd != 0xFF {
                 db.load_mem(rd, RSP, op.a as i32, sz);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
         }
-        OP_FRAMEADDR if ty == TY_PTR && sub <= 1 && op.a <= 0x7FFF_FFFF && op.d <= 0x7FFF_FFFF => {
+        OP_FRAMEADDR | OP_PARAMADDR
+            if ty == TY_PTR
+                && (if op.code == OP_FRAMEADDR { sub <= 1 } else { sub == 0 })
+                && op.a <= 0x7FFF_FFFF
+                && op.d <= 0x7FFF_FFFF =>
+        {
             let dst = if rd != 0xFF { rd } else { RAX };
-            db.rex(true, dst, 0, RSP, false);
+            let base = if op.code == OP_FRAMEADDR { RSP } else { RBP };
+            db.rex(true, dst, 0, base, false);
             db.put(0x8D);
-            db.mem_disp(dst, RSP, op.a as i32);
-            if !reg_only {
-                db.store_mem(dst, RSP, op.d as i32, 8);
-            }
-            return Some(st);
+            db.mem_disp(dst, base, op.a as i32);
+            return finish(db, dst, 8);
         }
-        OP_PARAMADDR if ty == TY_PTR && sub == 0 && op.a <= 0x7FFF_FFFF && op.d <= 0x7FFF_FFFF => {
-            let dst = if rd != 0xFF { rd } else { RAX };
-            db.rex(true, dst, 0, RBP, false);
-            db.put(0x8D);
-            db.mem_disp(dst, RBP, op.a as i32);
-            if !reg_only {
-                db.store_mem(dst, RSP, op.d as i32, 8);
-            }
-            return Some(st);
-        }
-        OP_GLOBALADDR if ty == TY_PTR && sub <= 2 && rd != 0xFF && reg_only => {
-            let src = if sub == 0 { S_DATA_A } else if sub == 1 { S_RODATA_A } else { S_GOT_A };
-            let target = match ctx {
-                Some(c) => match c.src_value(src as u32, op) {
-                    Some(v) => v,
-                    None => {
-                        st.bad_id = true;
-                        0
-                    }
-                },
-                None => 0,
+        OP_GLOBALADDR | OP_FUNCADDR
+            if ty == TY_PTR
+                && (if op.code == OP_GLOBALADDR { sub <= 2 } else { sub == 0 })
+                && rd != 0xFF
+                && reg_only =>
+        {
+            let src = if op.code == OP_FUNCADDR {
+                S_FUNC_A
+            } else if sub == 0 {
+                S_DATA_A
+            } else if sub == 1 {
+                S_RODATA_A
+            } else {
+                S_GOT_A
             };
+            let target = resolve_src(ctx, src, op, &mut st);
             db.rex(true, rd, 0, 0, false);
-            db.put(if sub == 2 { 0x8B } else { 0x8D });
-            db.put(((rd & 7) << 3) | 5);
-            db.rel32_hole(target, pc0, do_patch, &mut st.bad);
-            return Some(st);
-        }
-        OP_FUNCADDR if ty == TY_PTR && sub == 0 && rd != 0xFF && reg_only => {
-            let target = match ctx {
-                Some(c) => match c.src_value(S_FUNC_A as u32, op) {
-                    Some(v) => v,
-                    None => {
-                        st.bad_id = true;
-                        0
-                    }
-                },
-                None => 0,
-            };
-            db.rex(true, rd, 0, 0, false);
-            db.put(0x8D);
+            db.put(if op.code == OP_GLOBALADDR && sub == 2 { 0x8B } else { 0x8D });
             db.put(((rd & 7) << 3) | 5);
             db.rel32_hole(target, pc0, do_patch, &mut st.bad);
             return Some(st);
         }
         OP_PARAM if is_gpr_scalar(ty) && sub < 6 && rd != 0xFF && op.d <= 0x7FFF_FFFF => {
             let sz = ty_bytes(ty);
-            let preg = SYSV_GPRS[sub as usize];
-            db.mov_zext(rd, preg, sz);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            db.mov_zext(rd, SYSV_GPRS[sub as usize], sz);
+            return finish(db, rd, sz);
         }
         OP_ARG if is_gpr_scalar(ty) && sub < 6 && ra != 0xFF => {
-            let sz = ty_bytes(ty);
-            let areg = SYSV_GPRS[sub as usize];
-            db.mov_copy(areg, ra, sz);
+            db.mov_copy(SYSV_GPRS[sub as usize], ra, ty_bytes(ty));
             return Some(st);
         }
         OP_ARGS if ra != 0xFF => {
@@ -657,31 +582,23 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 return Some(st);
             }
             if matches!(ty, TY_I8 | TY_I16) && sub < 6 {
-                let areg = SYSV_GPRS[sub as usize];
-                db.mov_sext(areg, ra, ty_bytes(ty), true);
+                db.mov_sext(SYSV_GPRS[sub as usize], ra, ty_bytes(ty), true);
                 return Some(st);
             }
         }
         OP_ARGSTK if is_gpr_scalar(ty) && sub <= 1 && ra != 0xFF && op.b <= 0x7FFF_FFFF => {
-            let sz = if sub == 0 { 8 } else { ty_bytes(ty) };
-            db.store_mem(ra, RSP, op.b as i32, sz);
+            db.store_mem(ra, RSP, op.b as i32, if sub == 0 { 8 } else { ty_bytes(ty) });
             return Some(st);
         }
         OP_RETVAL if rd != 0xFF && op.d <= 0x7FFF_FFFF => {
             if sub == 0 && is_gpr_scalar(ty) {
                 let sz = ty_bytes(ty);
                 db.mov_zext(rd, RAX, sz);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
             if sub == 1 && ty == TY_I64 {
                 db.mov_zext(rd, RDX, 8);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, 8);
-                }
-                return Some(st);
+                return finish(db, rd, 8);
             }
         }
         OP_RETI if is_gpr_scalar(ty) && sub <= 5 && ra != 0xFF => {
@@ -689,13 +606,7 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             if sub == 1 {
                 db.put(0xC3);
             } else {
-                let n_saved = match sub {
-                    0 => 0,
-                    2 => 2,
-                    3 => 4,
-                    _ => 5,
-                };
-                db.epilogue(n_saved);
+                db.epilogue(match sub { 0 => 0, 2 => 2, 3 => 4, _ => 5 });
             }
             return Some(st);
         }
@@ -710,10 +621,7 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             let sz = ty_bytes(ty);
             if ra != 0xFF && rd != 0xFF {
                 db.load_mem(rd, ra, op.b as i32, sz);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
             if ra != 0xFF {
                 db.load_mem(RAX, ra, op.b as i32, sz);
@@ -723,10 +631,7 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             if rd != 0xFF && op.a <= 0x7FFF_FFFF {
                 db.load_mem(RAX, RSP, op.a as i32, 8);
                 db.load_mem(rd, RAX, op.b as i32, sz);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
         }
         OP_STORE if sub == 0 && is_gpr_scalar(ty) && op.b <= 0x7FFF_FFFF => {
@@ -751,24 +656,17 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
         {
             let sz = ty_bytes(ty);
             db.load_idx(rd, ra, rb, sub, sz);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, sz);
         }
         OP_STORE_IDX if sub <= 3 && is_gpr_scalar(ty) && ra != 0xFF && rb != 0xFF && rd != 0xFF => {
-            let sz = ty_bytes(ty);
-            db.store_idx(ra, rb, rd, sub, sz);
+            db.store_idx(ra, rb, rd, sub, ty_bytes(ty));
             return Some(st);
         }
         OP_PTRIDX if ty == TY_PTR && sub <= 3 && ra != 0xFF && rb != 0xFF && rd != 0xFF && op.d <= 0x7FFF_FFFF => {
             db.rex(true, rd, rb, ra, false);
             db.put(0x8D);
             db.mem_idx(rd, ra, rb, sub);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, 8);
-            }
-            return Some(st);
+            return finish(db, rd, 8);
         }
         OP_ADD | OP_AND | OP_OR | OP_XOR | OP_MUL if sub == 0 && ra != 0xFF && rb != 0xFF && rd != 0xFF => {
             let narrow_ok = matches!(op.code, OP_AND | OP_OR | OP_XOR) && is_gpr_scalar(ty);
@@ -777,38 +675,22 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 let sz = ty_bytes(ty);
                 let w64 = sz == 8;
                 if op.code == OP_ADD && rd != ra && rd != rb {
-                    // 3-address `lea rd, [ra + rb]` (4-5 B, zero mov!)
                     db.rex(w64, rd, rb, ra, false);
                     db.put(0x8D);
                     db.mem_idx(rd, ra, rb, 0);
                 } else {
-                    let rhs = if rd == ra {
-                        rb
-                    } else if rd == rb {
-                        ra
-                    } else {
-                        db.mov_copy(rd, ra, sz);
-                        rb
-                    };
+                    let rhs = if rd == ra { rb } else if rd == rb { ra } else { db.mov_copy(rd, ra, sz); rb };
                     if op.code == OP_MUL {
                         db.rex(w64, rd, 0, rhs, false);
                         db.put(0x0F);
                         db.put(0xAF);
                         db.modrm_rr(rd, rhs);
                     } else {
-                        let opc = match op.code {
-                            OP_ADD => 0x01,
-                            OP_OR => 0x09,
-                            OP_AND => 0x21,
-                            _ => 0x31,
-                        };
+                        let opc = match op.code { OP_ADD => 0x01, OP_OR => 0x09, OP_AND => 0x21, _ => 0x31 };
                         db.alu_rr(opc, rd, rhs, w64);
                     }
                 }
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
         }
         OP_SUB
@@ -831,10 +713,7 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 db.mov_copy(rd, ra, sz);
                 db.alu_rr(0x29, rd, rb, w64);
             }
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, sz);
         }
         OP_SHL | OP_LSHR | OP_ASHR
             if sub == 0
@@ -845,20 +724,15 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 && op.d <= 0x7FFF_FFFF =>
         {
             let sz = ty_bytes(ty);
-            let w64 = sz == 8;
             let ext = if op.code == OP_SHL { 4 } else if op.code == OP_LSHR { 5 } else { 7 };
-            // Load shift count into `ecx` first (so `rd == rb` never clobbers `cl`!).
             db.mov_copy(RCX, rb, 4);
             db.mov_copy(rd, ra, sz);
-            db.rex(w64, 0, 0, rd, false);
+            db.rex(sz == 8, 0, 0, rd, false);
             db.put(0xD3);
             db.modrm_rr(ext, rd);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, sz);
         }
-        OP_ADDI
+        OP_ADDI | OP_SUBI
             if sub == 0
                 && matches!(ty, TY_I32 | TY_I64 | TY_PTR)
                 && ra != 0xFF
@@ -868,48 +742,22 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
         {
             let sz = ty_bytes(ty);
             let w64 = sz == 8;
-            if op.b == 0 {
-                db.mov_copy(rd, ra, sz);
-            } else if rd != ra {
+            if op.code == OP_ADDI && op.b != 0 && rd != ra {
                 db.rex(w64, rd, 0, ra, false);
                 db.put(0x8D);
                 db.mem_disp(rd, ra, op.b as i32);
             } else {
-                db.alu_ri(0, rd, op.b, w64);
+                db.mov_copy(rd, ra, sz);
+                if op.b != 0 {
+                    db.alu_ri(if op.code == OP_ADDI { 0 } else { 5 }, rd, op.b, w64);
+                }
             }
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
-        }
-        OP_SUBI
-            if sub == 0
-                && matches!(ty, TY_I32 | TY_I64 | TY_PTR)
-                && ra != 0xFF
-                && rd != 0xFF
-                && op.b <= 0x7FFF_FFFF
-                && op.d <= 0x7FFF_FFFF =>
-        {
-            let sz = ty_bytes(ty);
-            let w64 = sz == 8;
-            db.mov_copy(rd, ra, sz);
-            if op.b != 0 {
-                db.alu_ri(5, rd, op.b, w64);
-            }
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, sz);
         }
         OP_ANDI if sub == 0 && is_gpr_scalar(ty) && ra != 0xFF && rd != 0xFF && op.d <= 0x7FFF_FFFF => {
-            let sz = ty_bytes(ty);
-            // 32-bit `and rd32, imm` zero-extends upper 32 bits to 0 (exact for all `u32` `op.b`, even on `TY_I64`!).
             db.mov_copy(rd, ra, 4);
             db.alu_ri(4, rd, op.b, false);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, ty_bytes(ty));
         }
         OP_ORI | OP_XORI
             if sub == 0
@@ -920,21 +768,13 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 && op.d <= 0x7FFF_FFFF =>
         {
             let sz = ty_bytes(ty);
-            let imm_ok = match ty {
-                TY_I8 => op.b < 256,
-                TY_I16 => op.b < 65536,
-                _ => true,
-            };
+            let imm_ok = match ty { TY_I8 => op.b < 256, TY_I16 => op.b < 65536, _ => true };
             if imm_ok {
-                let w64 = sz == 8;
                 db.mov_copy(rd, ra, sz);
                 if op.b != 0 {
-                    db.alu_ri(if op.code == OP_ORI { 1 } else { 6 }, rd, op.b, w64);
+                    db.alu_ri(if op.code == OP_ORI { 1 } else { 6 }, rd, op.b, sz == 8);
                 }
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
         }
         OP_SHLI | OP_LSHRI | OP_ASHRI if sub == 0 && ra != 0xFF && rd != 0xFF && op.d <= 0x7FFF_FFFF => {
@@ -947,25 +787,18 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 if amt != 0 {
                     db.shift_ri(ext, rd, amt, sz == 8);
                 }
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
         }
         OP_NEG | OP_NOT
             if sub == 0 && matches!(ty, TY_I32 | TY_I64) && ra != 0xFF && rd != 0xFF && op.d <= 0x7FFF_FFFF =>
         {
             let sz = ty_bytes(ty);
-            let w64 = sz == 8;
             db.mov_copy(rd, ra, sz);
-            db.rex(w64, 0, 0, rd, false);
+            db.rex(sz == 8, 0, 0, rd, false);
             db.put(0xF7);
             db.modrm_rr(if op.code == OP_NEG { 3 } else { 2 }, rd);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, sz);
         }
         OP_ZEXT
             if (TY_I16..=TY_I64).contains(&ty)
@@ -975,10 +808,7 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                 && op.d <= 0x7FFF_FFFF =>
         {
             db.mov_zext(rd, ra, ty_bytes(sub));
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, ty_bytes(ty));
-            }
-            return Some(st);
+            return finish(db, rd, ty_bytes(ty));
         }
         OP_SEXT
             if (TY_I16..=TY_I64).contains(&ty)
@@ -991,18 +821,12 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             if ty == TY_I16 {
                 db.mov_zext(rd, rd, 2);
             }
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, ty_bytes(ty));
-            }
-            return Some(st);
+            return finish(db, rd, ty_bytes(ty));
         }
         OP_TRUNC if ty <= TY_I64 && sub == 0 && ra != 0xFF && rd != 0xFF && op.d <= 0x7FFF_FFFF => {
             let sz = ty_bytes(ty);
             db.mov_zext(rd, ra, sz);
-            if !reg_only {
-                db.store_mem(rd, RSP, op.d as i32, sz);
-            }
-            return Some(st);
+            return finish(db, rd, sz);
         }
         OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S
             if matches!(sub, 2 | 3)
@@ -1016,14 +840,7 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             let w64 = sz == 8;
             if sub == 2 && rb != 0xFF {
                 if !is_sub {
-                    let rhs = if rd == ra {
-                        rb
-                    } else if rd == rb {
-                        ra
-                    } else {
-                        db.mov_copy(rd, ra, sz);
-                        rb
-                    };
+                    let rhs = if rd == ra { rb } else if rd == rb { ra } else { db.mov_copy(rd, ra, sz); rb };
                     db.alu_rr(0x01, rd, rhs, w64);
                 } else if rd == ra {
                     db.alu_rr(0x29, rd, rb, w64);
@@ -1035,64 +852,26 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
                     db.mov_copy(rd, ra, sz);
                     db.alu_rr(0x29, rd, rb, w64);
                 }
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
             if sub == 3 && op.b <= 0x7FFF_FFFF {
                 db.mov_copy(rd, ra, sz);
                 db.alu_ri(if is_sub { 5 } else { 0 }, rd, op.b, w64);
-                if !reg_only {
-                    db.store_mem(rd, RSP, op.d as i32, sz);
-                }
-                return Some(st);
+                return finish(db, rd, sz);
             }
         }
         OP_ICMP_EQ..=OP_ICMP_SLE if rd != 0xFF && ra != 0xFF && op.d <= 0x7FFF_FFFF => {
             let allow_ptr = op.code <= OP_ICMP_ULE;
             let ty_ok = if allow_ptr { is_gpr_scalar(ty) } else { ty <= TY_I64 };
-            if ty_ok {
+            if ty_ok && ((sub == 0 && rb != 0xFF) || (sub == 1 && op.b <= 0x7FFF_FFFF)) {
                 let sz = ty_bytes(ty);
-                let cc = cmp_cc(op.code);
-                if sub == 0 && rb != 0xFF {
-                    db.cmp_exact(ra, rb, sz);
-                    db.setcc_zext(cc, rd);
-                    if !reg_only {
-                        db.store_mem(rd, RSP, op.d as i32, 1);
-                    }
-                    return Some(st);
-                }
-                if sub == 1 && op.b <= 0x7FFF_FFFF {
-                    if allow_ptr {
-                        db.alu_ri(7, ra, op.b, true);
-                    } else if sz == 8 {
-                        db.alu_ri(7, ra, op.b, true);
-                    } else if sz == 4 {
-                        db.alu_ri(7, ra, op.b, false);
-                    } else {
-                        db.mov_sext(RAX, ra, sz, true);
-                        db.alu_ri(7, RAX, op.b, true);
-                    }
-                    db.setcc_zext(cc, rd);
-                    if !reg_only {
-                        db.store_mem(rd, RSP, op.d as i32, 1);
-                    }
-                    return Some(st);
-                }
+                if sub == 0 { db.cmp_exact(ra, rb, sz); } else { cmp_imm(db, allow_ptr, sz); }
+                db.setcc_zext(cmp_cc(op.code), rd);
+                return finish(db, rd, 1);
             }
         }
         OP_JMPNZ | OP_JMPZ if ty == TY_I8 && sub == 0 && ra != 0xFF => {
-            let target = match ctx {
-                Some(c) => match c.src_value(S_BLOCK_B as u32, op) {
-                    Some(v) => v,
-                    None => {
-                        st.bad_id = true;
-                        0
-                    }
-                },
-                None => 0,
-            };
+            let target = resolve_src(ctx, S_BLOCK_B, op, &mut st);
             db.rex(false, ra, 0, ra, ra >= 4);
             db.put(0x84); // test ra8, ra8
             db.modrm_rr(ra, ra);
@@ -1106,29 +885,10 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             let ty_ok = if allow_ptr { is_gpr_scalar(ty) } else { ty <= TY_I64 };
             if ty_ok && ((sub == 0 && rb != 0xFF) || (sub == 1 && op.b <= 0x7FFF_FFFF)) {
                 let sz = ty_bytes(ty);
-                let cc = cmp_cc(op.code);
-                let target = match ctx {
-                    Some(c) => match c.src_value(S_BLOCK_D as u32, op) {
-                        Some(v) => v,
-                        None => {
-                            st.bad_id = true;
-                            0
-                        }
-                    },
-                    None => 0,
-                };
-                if sub == 0 {
-                    db.cmp_exact(ra, rb, sz);
-                } else if allow_ptr || sz == 8 {
-                    db.alu_ri(7, ra, op.b, true);
-                } else if sz == 4 {
-                    db.alu_ri(7, ra, op.b, false);
-                } else {
-                    db.mov_sext(RAX, ra, sz, true);
-                    db.alu_ri(7, RAX, op.b, true);
-                }
+                let target = resolve_src(ctx, S_BLOCK_D, op, &mut st);
+                if sub == 0 { db.cmp_exact(ra, rb, sz); } else { cmp_imm(db, allow_ptr, sz); }
                 db.put(0x0F);
-                db.put(0x80 | cc);
+                db.put(0x80 | cmp_cc(op.code));
                 db.rel32_hole(target, pc0, do_patch, &mut st.bad);
                 return Some(st);
             }

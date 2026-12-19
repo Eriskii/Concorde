@@ -423,6 +423,15 @@ fn finish_mixed_chunk<'w>(
         (typed, verdicts, st, s, sc)
     }));
 
+    let flush_gpu = |k: &mut usize, gpu_bodies: &mut [Option<TypedBody>], parts: &mut Vec<Part>| {
+        let start = *k;
+        while *k < part.len() && gpu_bodies[*k].is_some() {
+            *k += 1;
+        }
+        let run = (start..*k).map(|j| (j, gpu_bodies[j].take().unwrap()));
+        parts.push(export_gpu_run(gpu_tcx, gpu_base, closure_min, run));
+    };
+
     let mut parts: Vec<Part> = Vec::new();
     match bulk {
         Ok((cpu_typed, cpu_verdicts, st, s, sc)) => {
@@ -435,12 +444,7 @@ fn finish_mixed_chunk<'w>(
             let mut k = 0usize;
             while k < part.len() {
                 if gpu_bodies[k].is_some() {
-                    let start = k;
-                    while k < part.len() && gpu_bodies[k].is_some() {
-                        k += 1;
-                    }
-                    let run = (start..k).map(|j| (j, gpu_bodies[j].take().unwrap()));
-                    parts.push(export_gpu_run(gpu_tcx, gpu_base, closure_min, run));
+                    flush_gpu(&mut k, gpu_bodies, &mut parts);
                 } else {
                     let mut ex = Export::new(&s.tcx, cpu_base);
                     ex.closure_min = closure_min;
@@ -462,12 +466,7 @@ fn finish_mixed_chunk<'w>(
             let mut k = 0usize;
             while k < part.len() {
                 if gpu_bodies[k].is_some() {
-                    let start = k;
-                    while k < part.len() && gpu_bodies[k].is_some() {
-                        k += 1;
-                    }
-                    let run = (start..k).map(|j| (j, gpu_bodies[j].take().unwrap()));
-                    parts.push(export_gpu_run(gpu_tcx, gpu_base, closure_min, run));
+                    flush_gpu(&mut k, gpu_bodies, &mut parts);
                 } else {
                     let (mut ps, st) = check_chunk_cpu(f, w, on.0, on.1, lang, part, solver, scratch, &[k], panics);
                     stats.merge(&st);

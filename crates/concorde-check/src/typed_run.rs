@@ -700,33 +700,9 @@ pub fn run_typed_shared<'w>(
         let gpu_next = AtomicUsize::new(n_chunks);
         let n_workers = if n_chunks == 0 { 0 } else { cpu_threads + n_gpu };
         let left = AtomicUsize::new(n_workers);
-        let (
-            slots,
-            setup,
-            panics,
-            states,
-            heavy,
-            gpu_meta,
-            gpu_meta_ranges,
-            heavy_next,
-            cpu_next,
-            gpu_next,
-            left,
-            check_ns,
-        ) = (
-            &slots,
-            &setup,
-            &panics,
-            &states[..],
-            &heavy[..],
-            &gpu_meta[..],
-            &gpu_meta_ranges[..],
-            &heavy_next,
-            &cpu_next,
-            &gpu_next,
-            &left,
-            &check_ns,
-        );
+        let (slots, setup, panics) = (&slots, &setup, &panics);
+        let (states, heavy, gpu_meta, gpu_meta_ranges) = (&states[..], &heavy[..], &gpu_meta[..], &gpu_meta_ranges[..]);
+        let (heavy_next, cpu_next, gpu_next, left, check_ns) = (&heavy_next, &cpu_next, &gpu_next, &left, &check_ns);
         let (graves, scratch_graves, gpu_graves) = (&graves, &scratch_graves, &gpu_graves);
         fn switch_env<'u, 'a>(
             w: &'u World,
@@ -1099,12 +1075,29 @@ mod tests {
         assert_eq!(done.load(Ordering::Acquire), 5);
     }
 
+    fn assert_runs_identical(
+        a: &crate::exec::TypedRun,
+        at: &concorde_ty::solve_cpu::Tcx,
+        b: &crate::exec::TypedRun,
+        bt: &concorde_ty::solve_cpu::Tcx,
+    ) {
+        assert_eq!(a.verdicts, b.verdicts);
+        assert_eq!(a.typed.len(), b.typed.len());
+        for (x, y) in a.typed.iter().zip(&b.typed) {
+            assert_eq!((x.def, &x.ty, &x.callee, &x.adj), (y.def, &y.ty, &y.callee, &y.adj));
+        }
+        assert_eq!((at.n_ents(), at.pool_len()), (bt.n_ents(), bt.pool_len()));
+        for id in 0..at.n_ents() as u32 {
+            assert_eq!(at.ent(id), bt.ent(id));
+        }
+    }
+
     #[test]
     fn env_later_concurrent_switchover_is_bit_identical() {
         use super::{EnvLater, run_typed_beside};
-        use crate::ast::{Body, k, lit};
+        use crate::ast::Body;
         use crate::exec::Verdict;
-        use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, impl_rec, push};
+        use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec};
         use concorde_resolve::consts::dk;
         use concorde_ty::consts::{NONE, pk, tk, ty};
         use concorde_ty::solve_cpu::simp_of;
@@ -1121,19 +1114,10 @@ mod tests {
 
         let u8_simp = simp_of(&base, u8_ty);
         let mut w = empty_world(5);
-        w.defs = vec![
-            def(dk::MOD, NONE, 0),
-            def(dk::TRAIT, 0, 1),
-            def(dk::TRAIT, 0, 2),
-            def(dk::IMPL, 0, 0),
-            def(dk::FN, 0, 3),
-        ];
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 1), def(dk::TRAIT, 0, 2), def(dk::IMPL, 0, 0), def(dk::FN, 0, 3)];
         w.gen_total = vec![0, 1, 1, 0, 0];
         w.ty_of[4] = fn_ty;
-        w.pred_first[2] = 0;
-        w.pred_count[2] = 1;
-        w.pred_first[4] = 1;
-        w.pred_count[4] = 1;
+        (w.pred_first[2], w.pred_count[2], w.pred_first[4], w.pred_count[4]) = (0, 1, 1, 1);
         w.preds = vec![
             Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
             Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
@@ -1145,29 +1129,13 @@ mod tests {
 
         let mut f = empty_facts(&w);
         f.syms = vec!["m".into(), "SupTr".into(), "MyTr".into(), "f".into()];
+        let (b, lit_n) = Ast::fn_lit(4, 42, false);
+        let bodies: Vec<Body> = vec![b; 16];
 
-        let mut b = Body { def: 4, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 3, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
-        let lit_n = push(&mut b, k::E_LIT, 0, 0, stmt);
-        b.lit[lit_n as usize] = lit::INT;
-        b.litval[lit_n as usize] = 42;
-        close(&mut b, lit_n);
-        close(&mut b, stmt);
-        close(&mut b, blk);
-        close(&mut b, fn_n);
-
-        let bodies: Vec<Body> = (0..16).map(|_| b.clone()).collect();
-
-        // Run 1: EnvLater pre-filled before checking.
         let pre_later = EnvLater::new();
         let _ = pre_later.set(Some(crate::gpu::env::build_beside(&w, &base, &[4], 2)));
         let (pre_run, pre_tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), 4, 4000, 1, Some(&pre_later));
 
-        // Run 2: EnvLater built concurrently beside workers (mid-run switchover).
         let conc_later = EnvLater::new();
         let (conc_run, conc_tcx) = std::thread::scope(|sc| {
             let (w_r, base_r, later_r) = (&w, &base, &conc_later);
@@ -1180,34 +1148,22 @@ mod tests {
         });
 
         assert_eq!(pre_run.verdicts, vec![Verdict::Clean; 16]);
-        assert_eq!(pre_run.verdicts, conc_run.verdicts);
-        assert_eq!(pre_run.typed.len(), conc_run.typed.len());
-        for (a, b) in pre_run.typed.iter().zip(&conc_run.typed) {
-            assert_eq!(a.def, b.def);
-            assert_eq!(a.ty, b.ty);
-            assert_eq!(a.callee, b.callee);
-            assert_eq!(a.ty[lit_n as usize], u8_ty);
-        }
-        assert_eq!(pre_tcx.n_ents(), conc_tcx.n_ents());
-        assert_eq!(pre_tcx.pool_len(), conc_tcx.pool_len());
-        for id in 0..pre_tcx.n_ents() as u32 {
-            assert_eq!(pre_tcx.ent(id), conc_tcx.ent(id));
-        }
+        assert_runs_identical(&pre_run, &pre_tcx, &conc_run, &conc_tcx);
+        assert!(pre_run.typed.iter().all(|t| t.ty[lit_n as usize] == u8_ty));
         join_bg_drops();
     }
 
     #[test]
     fn multi_chip_thread_counts_produce_identical_typed_bodies() {
         use super::run_typed_beside;
-        use crate::ast::{Body, k, lit};
+        use crate::ast::Body;
         use crate::exec::Verdict;
-        use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, push};
+        use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
         use concorde_resolve::consts::dk;
         use concorde_ty::consts::{NONE, ty};
 
         let mut base = base_tcx();
-        let u32_ty = ty::UINT0 + 2;
-        let fn_ty = fn_sig(&mut base, &[], u32_ty);
+        let fn_ty = fn_sig(&mut base, &[], ty::UINT0 + 2);
         base.freeze();
 
         let mut w = empty_world(2);
@@ -1215,38 +1171,14 @@ mod tests {
         w.ty_of[1] = fn_ty;
         let mut f = empty_facts(&w);
         f.syms = vec!["m".into(), "f".into()];
-
-        let mut b = Body { def: 1, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        close(&mut b, params_n);
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
-        let lit_n = push(&mut b, k::E_LIT, 0, 0, stmt);
-        b.lit[lit_n as usize] = lit::INT;
-        b.litval[lit_n as usize] = 7;
-        for n in [lit_n, stmt, blk, fn_n] {
-            close(&mut b, n);
-        }
-        let bodies: Vec<Body> = (0..16).map(|_| b.clone()).collect();
+        let (b, _) = Ast::fn_lit(1, 7, false);
+        let bodies: Vec<Body> = vec![b; 16];
 
         let (ref_run, ref_tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), 1, 4000, 1, None);
         assert_eq!(ref_run.verdicts, vec![Verdict::Clean; 16]);
         for threads in [4usize, 8] {
             let (run, tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), threads, 4000, 1, None);
-            assert_eq!(run.verdicts, ref_run.verdicts, "verdicts differ for threads={threads}");
-            assert_eq!(run.typed.len(), ref_run.typed.len());
-            for (a, b) in ref_run.typed.iter().zip(&run.typed) {
-                assert_eq!(a.def, b.def);
-                assert_eq!(a.ty, b.ty);
-                assert_eq!(a.callee, b.callee);
-                assert_eq!(a.adj, b.adj);
-            }
-            assert_eq!(tcx.n_ents(), ref_tcx.n_ents());
-            assert_eq!(tcx.pool_len(), ref_tcx.pool_len());
-            for id in 0..ref_tcx.n_ents() as u32 {
-                assert_eq!(tcx.ent(id), ref_tcx.ent(id));
-            }
+            assert_runs_identical(&ref_run, &ref_tcx, &run, &tcx);
         }
         join_bg_drops();
     }

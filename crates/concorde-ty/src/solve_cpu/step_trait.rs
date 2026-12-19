@@ -253,21 +253,12 @@ impl Solver<'_> {
         if impls.len() < 2 {
             return true;
         }
+        // Both equal-header pairs and strictly-more-specific pairs require `SPEC(a, b)` to prove `b`'s where-clauses
+        // follow from `a`'s (rustc's specialization graph holds overlapping impls only).
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         for &a in &impls {
             for &b in &impls {
-                if a != b && self.header_covers(b, a) && self.header_covers(a, b) {
-                    pairs.push((a, b));
-                }
-            }
-        }
-        // A strictly more specific header specializes only an impl whose where-clauses it implies (rustc's
-        // specialization graph holds overlapping impls only): `impl Foo for Vec<Box<i32>>` is no child of `impl<T:
-        // MyCopy> Foo for Vec<T>` when `Box<i32>: MyCopy` does not hold, so `Vec<?T>: Foo` stays ambiguous until `?T`
-        // is known (it took the specific one, `?T = Box<i32>`).
-        for &a in &impls {
-            for &b in &impls {
-                if a != b && self.header_covers(b, a) && !self.header_covers(a, b) {
+                if a != b && self.header_covers(b, a) {
                     pairs.push((a, b));
                 }
             }

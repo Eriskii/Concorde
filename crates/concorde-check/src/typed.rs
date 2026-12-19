@@ -283,6 +283,15 @@ impl Chk<'_> {
         self.typed_with_verdicts_inner(false, false).0.pop().expect("single-body typed result")
     }
 
+    #[inline]
+    fn finalize_ty(&mut self, bi: usize, vr: &mut VarRes, cc: &mut Completer, has_cc: bool, t: u32) -> u32 {
+        let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
+        if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
+            r = self.norm_now(bi, r);
+        }
+        if has_cc { cc.complete(&mut self.s.tcx, r) } else { r }
+    }
+
     fn typed_with_verdicts_inner(&mut self, clone_bodies: bool, with_verdicts: bool) -> (Vec<TypedBody>, Vec<Verdict>) {
         // Closure upvar tuples, inner closures first.
         let mut map = std::mem::take(&mut self.scratch_tmp.cc_map);
@@ -445,14 +454,7 @@ impl Chk<'_> {
                 }
                 let pexp_g = self.pexp[g];
                 if pexp_g != UNSET {
-                    let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, pexp_g);
-                    if self.s.tcx.arg_flags(t) & tf::HAS_PROJ != 0 {
-                        t = self.norm_now(bi, t);
-                    }
-                    if has_cc {
-                        t = cc.complete(&mut self.s.tcx, t);
-                    }
-                    tb.pexp[l] = t;
+                    tb.pexp[l] = self.finalize_ty(bi, &mut vr, &mut cc, has_cc, pexp_g);
                 }
             }
             tb.params = if !has_cc {
@@ -461,14 +463,8 @@ impl Chk<'_> {
                 let ps = std::mem::take(&mut self.bi[bi].params);
                 ps.into_iter().map(|t| cc.complete(&mut self.s.tcx, t)).collect()
             };
-            let mut rr = self.resolve(self.bi[bi].ret);
-            if self.s.tcx.arg_flags(rr) & tf::HAS_PROJ != 0 {
-                rr = self.norm_now(bi, rr);
-            }
-            if has_cc {
-                rr = cc.complete(&mut self.s.tcx, rr);
-            }
-            tb.ret = rr;
+            let ret = self.bi[bi].ret;
+            tb.ret = self.finalize_ty(bi, &mut vr, &mut cc, has_cc, ret);
             if !with_verdicts {
                 out.push(tb);
                 continue;
@@ -524,14 +520,7 @@ impl Chk<'_> {
                 let bi = self.body_of(g);
                 let mut args = c.args;
                 for a in args.iter_mut() {
-                    let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, *a);
-                    if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
-                        r = self.norm_now(bi, r);
-                    }
-                    if has_cc {
-                        r = cc.complete(&mut self.s.tcx, r);
-                    }
-                    *a = r;
+                    *a = self.finalize_ty(bi, &mut vr, &mut cc, has_cc, *a);
                 }
                 let l = g - self.bi[bi].base;
                 out[bi].callee.insert(l, (c.def, args));
@@ -546,13 +535,7 @@ impl Chk<'_> {
                 let l = g - self.bi[bi].base;
                 out[bi].adj.insert(l, a);
                 if has_ct && let Some(t) = self.coerce_to.get(&g).copied() {
-                    let mut r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
-                    if self.s.tcx.arg_flags(r) & tf::HAS_PROJ != 0 {
-                        r = self.norm_now(bi, r);
-                    }
-                    if has_cc {
-                        r = cc.complete(&mut self.s.tcx, r);
-                    }
+                    let r = self.finalize_ty(bi, &mut vr, &mut cc, has_cc, t);
                     out[bi].coerce_to.insert(l, r);
                 }
             }

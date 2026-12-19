@@ -281,49 +281,37 @@ impl Chk<'_> {
 mod tests {
     use crate::ast::{Body, NONE, k};
     use crate::cx::{Chk, Lang};
-    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, impl_rec, push};
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec};
     use concorde_resolve::consts::{dk, res};
-    use concorde_ty::consts::{tk, ty};
+    use concorde_ty::consts::ty;
     use concorde_ty::solve_cpu::world::NS_TYPE;
     use concorde_ty::solve_cpu::{Solver, simp_of};
 
-    /// Regression for `bevy_post_process::dof` (`<DepthOfField as SyncComponent<RenderApp>>::Target`):
-    /// `lower_assoc_path` must fill omitted default trait parameters (`trait SyncComponent<L, F = ()>`)
-    /// via `complete_args` so projection normalizes directly to `u32` instead of leaking `_`.
     #[test]
     fn qself_assoc_path_fills_default_trait_param() {
         let mut tcx = base_tcx();
-        let empty = tcx.intern_list(&[]);
         let u32_ty = ty::UINT0 + 2;
-        let dof_ty = tcx.mk(tk::ADT, 1, empty);
-        let app_ty = tcx.mk(tk::ADT, 2, empty);
+        let (dof_ty, app_ty) = (tcx.adt(1, &[]), tcx.adt(2, &[]));
         let tref = tcx.intern_list(&[dof_ty, app_ty, ty::UNIT]);
         let fn_ty = fn_sig(&mut tcx, &[], ty::UNIT);
         tcx.freeze();
 
-        // Defs: 0=mod, 1=struct DepthOfField, 2=struct RenderApp, 3=trait SyncComponent<L, F = ()>,
-        //       4=TY_PARAM L, 5=TY_PARAM F, 6=ASSOC_TY Target, 7=impl SyncComponent<RenderApp, ()> for DepthOfField,
-        //       8=ASSOC_TY impl::Target (= u32), 9=fn test()
         let sym_target = 0u32;
         let mut w = empty_world(10);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::STRUCT, 0, 0);
-        w.defs[2] = def(dk::STRUCT, 0, 0);
-        w.defs[3] = def(dk::TRAIT, 0, 0);
-        w.gen_total[3] = 3; // Self, L, F
-        w.gen_own[3] = 3;
-        w.defs[4] = def(dk::TY_PARAM, 3, 0);
-        w.defs[5] = def(dk::TY_PARAM, 3, 0);
-        w.defs[6] = def(dk::ASSOC_TY, 3, sym_target);
-        w.gen_total[6] = 3;
-        w.defs[7] = def(dk::IMPL, 0, 0);
-        w.impl_trait[7] = 3;
-        w.ty_of[7] = dof_ty;
-        w.defs[8] = def(dk::ASSOC_TY, 7, sym_target);
-        w.ty_of[8] = u32_ty;
-        w.defs[9] = def(dk::FN, 0, 0);
-        w.ty_of[9] = fn_ty;
-
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::TY_PARAM, 3, 0),
+            def(dk::TY_PARAM, 3, 0),
+            def(dk::ASSOC_TY, 3, sym_target),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 7, sym_target),
+            def(dk::FN, 0, 0),
+        ];
+        (w.gen_total[3], w.gen_own[3], w.gen_total[6], w.impl_trait[7]) = (3, 3, 3, 3);
+        (w.ty_of[7], w.ty_of[8], w.ty_of[9]) = (dof_ty, u32_ty, fn_ty);
         let simp = simp_of(&tcx, dof_ty);
         w.impls.push(impl_rec(7, 3, dof_ty, simp, tref));
         w.tent = vec![[3, simp, 0]];
@@ -338,29 +326,19 @@ mod tests {
         f.param_index.insert(5, 2);
         f.param_default.insert(5, ty::UNIT);
 
-        // Build AST for `<DepthOfField as SyncComponent<RenderApp>>::Target` (nt = 1, 2 PATH_SEGs).
-        let mut b = Body { def: 9, ..Default::default() };
-        let qpath = push(&mut b, k::TY_PATH, k::F_QSELF, 1, NONE);
-        b.res[qpath as usize] = res::make(res::DEF, 3);
-        let self_ty = push(&mut b, k::TY_PATH, 0, 0, qpath);
-        b.res[self_ty as usize] = res::make(res::DEF, 1);
-        let self_seg = push(&mut b, k::PATH_SEG, 0, 0, self_ty);
-        close(&mut b, self_seg);
-        close(&mut b, self_ty);
-        let tr_seg = push(&mut b, k::PATH_SEG, k::F_ANGLE, 0, qpath);
-        let arg_ty = push(&mut b, k::TY_PATH, 0, 0, tr_seg);
-        b.res[arg_ty as usize] = res::make(res::DEF, 2);
-        let arg_seg = push(&mut b, k::PATH_SEG, 0, 0, arg_ty);
-        close(&mut b, arg_seg);
-        close(&mut b, arg_ty);
-        close(&mut b, tr_seg);
-        let assoc_seg = push(&mut b, k::PATH_SEG, 0, sym_target, qpath);
-        close(&mut b, assoc_seg);
-        close(&mut b, qpath);
+        let mut a = Ast(Body { def: 9, ..Default::default() });
+        let qpath = a.wrap(k::TY_PATH, k::F_QSELF, 1, NONE, |a, qp| {
+            a.0.res[qp as usize] = res::def(3);
+            a.wrap(k::TY_PATH, 0, 0, qp, |a, st| { a.0.res[st as usize] = res::def(1); a.node(k::PATH_SEG, 0, 0, st); });
+            a.wrap(k::PATH_SEG, k::F_ANGLE, 0, qp, |a, ts| {
+                a.wrap(k::TY_PATH, 0, 0, ts, |a, at| { a.0.res[at as usize] = res::def(2); a.node(k::PATH_SEG, 0, 0, at); });
+            });
+            a.node(k::PATH_SEG, 0, sym_target, qp);
+            qp
+        });
 
         let lang = Lang::new(&f);
-        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
-        let lowered = chk.lower_assoc_path(0, qpath);
-        assert_eq!(lowered, u32_ty, "`<DepthOfField as SyncComponent<RenderApp>>::Target` must normalize to u32");
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&a.0]);
+        assert_eq!(chk.lower_assoc_path(0, qpath), u32_ty);
     }
 }

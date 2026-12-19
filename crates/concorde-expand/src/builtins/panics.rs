@@ -51,36 +51,20 @@ fn panic_2015(ex: &Expander, p: &mut BuiltinPlan, m: u32, call: &Call, std: bool
     let empty_braces = |(a, b): (usize, usize)| is_lit((a, b)) && ex.src.text(t.lo[a], t.hi[a]) == b"\"{}\"";
     let mut e = Emit::new(ex, p, call, m);
     match parts.as_slice() {
-        [] if std => {
-            e.crate_path(&["rt", "begin_panic"]);
-            e.open('(');
-            e.str_lit("explicit panic");
-            e.close(')');
-        }
+        [] if std => emit!(e; @crate::rt::begin_panic(@str("explicit panic"))),
         &[one] => {
-            e.open('{');
-            if std {
-                e.crate_path(&["rt", "begin_panic"]);
+            let path: &[&str] = if std {
+                &["rt", "begin_panic"]
             } else if is_lit(one) {
-                e.crate_path(&["panicking", "panic"]);
+                &["panicking", "panic"]
             } else {
-                e.crate_path(&["panicking", "panic_str_2015"]);
-            }
-            e.open('(');
-            e.copy(one.0, one.1);
-            e.close(')');
-            e.punct(';', false);
-            e.close('}');
+                &["panicking", "panic_str_2015"]
+            };
+            emit!(e; { @{ e.crate_path(path); }(@copy(one.0, one.1)); });
         }
         &[fmt, arg] if empty_braces(fmt) => {
-            e.open('{');
-            e.crate_path(if std { &["rt", "panic_display"] } else { &["panicking", "panic_display"] });
-            e.open('(');
-            e.punct('&', false);
-            e.copy(arg.0, arg.1);
-            e.close(')');
-            e.punct(';', false);
-            e.close('}');
+            let path = if std { &["rt", "panic_display"] } else { &["panicking", "panic_display"] };
+            emit!(e; { @{ e.crate_path(path); }(&@copy(arg.0, arg.1)); });
         }
         _ => return false,
     }
@@ -99,31 +83,16 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         BI_STD_PANIC => {
             let mut e = Emit::new(ex, p, call, m);
             if lo == hi {
-                e.crate_path(&["rt", "panic_fmt"]);
-                e.open('(');
-                e.dollar_crate();
-                e.colons();
-                e.ident("const_format_args");
-                e.punct('!', false);
-                e.open('(');
-                e.str_lit("explicit panic");
-                e.close(')');
-                e.close(')');
+                emit!(e; @crate::rt::panic_fmt(@crate::const_format_args!(@str("explicit panic"))));
             } else {
                 // As core's `panic_2021!`: a block with the call as a statement.
-                e.open('{');
-                panic_fmt_at(&mut e, &["rt", "panic_fmt"], lo, hi, None);
-                e.punct(';', false);
-                e.close('}');
+                emit!(e; { @{ panic_fmt_at(&mut e, &["rt", "panic_fmt"], lo, hi, None); }; });
             }
         }
         BI_CORE_PANIC => {
             let mut e = Emit::new(ex, p, call, m);
             if lo == hi {
-                e.crate_path(&["panicking", "panic"]);
-                e.open('(');
-                e.str_lit("explicit panic");
-                e.close(')');
+                emit!(e; @crate::panicking::panic(@str("explicit panic")));
             } else {
                 panic_fmt(&mut e, lo, hi, None);
             }
@@ -133,19 +102,9 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
             let mut e = Emit::new(ex, p, call, m);
             if parts.len() == 1 && call_edition(ex, call) < 2021 {
                 // `unreachable_2015!($msg)`: the message is displayed, not a format string.
-                e.open('{');
-                e.crate_path(&["panicking", "unreachable_display"]);
-                e.open('(');
-                e.punct('&', false);
-                e.copy(parts[0].0, parts[0].1);
-                e.close(')');
-                e.punct(';', false);
-                e.close('}');
+                emit!(e; { @crate::panicking::unreachable_display(&@copy(parts[0].0, parts[0].1)); });
             } else if lo == hi {
-                e.crate_path(&["panicking", "panic"]);
-                e.open('(');
-                e.str_lit("internal error: entered unreachable code");
-                e.close(')');
+                emit!(e; @crate::panicking::panic(@str("internal error: entered unreachable code")));
             } else {
                 panic_fmt(&mut e, lo, hi, Some("internal error: entered unreachable code: "));
             }
@@ -159,30 +118,18 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
             }
             let text = crate::print_expr::expr_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
             let mut e = Emit::new(ex, p, call, m);
-            e.ident("if");
-            e.punct('!', false);
-            e.open('(');
-            e.copy(cond.0, cond.1);
-            e.close(')');
-            e.open('{');
-            if parts.len() == 1 {
-                e.crate_path(&["panicking", "panic"]);
-                e.open('(');
-                e.str_lit(&format!("assertion failed: {text}"));
-                e.close(')');
-            } else if call_edition(ex, call) < 2021 {
-                // Before 2021 the message goes to the `panic!` in scope at the call (std's or core's), which takes
-                // one argument as it is (`assert!(c, "{}",)` panics with `{}`).
-                e.ident_in("panic", e.call_ctx);
-                e.punct('!', false);
-                e.open('(');
-                e.copy(parts[1].0, hi);
-                e.close(')');
-                e.punct(';', false);
-            } else {
-                panic_fmt(&mut e, parts[1].0, hi, None);
-            }
-            e.close('}');
+            emit!(e; if !(@copy(cond.0, cond.1)) { @{
+                if parts.len() == 1 {
+                    emit!(e; @crate::panicking::panic(@str(&format!("assertion failed: {text}"))));
+                } else if call_edition(ex, call) < 2021 {
+                    // Before 2021 the message goes to the `panic!` in scope at the call (std's or core's), which takes
+                    // one argument as it is (`assert!(c, "{}",)` panics with `{}`).
+                    e.ident_in("panic", e.call_ctx);
+                    emit!(e; !(@copy(parts[1].0, hi)););
+                } else {
+                    panic_fmt(&mut e, parts[1].0, hi, None);
+                }
+            } });
         }
         _ => unreachable!(),
     }
@@ -196,27 +143,10 @@ fn panic_fmt(e: &mut Emit, lo: usize, hi: usize, prefix: Option<&str>) {
 
 /// `$crate::<path>($crate::const_format_args!(args))`, with an optional message prefix.
 fn panic_fmt_at(e: &mut Emit, path: &[&str], lo: usize, hi: usize, prefix: Option<&str>) {
-    e.crate_path(path);
-    e.open('(');
-    e.dollar_crate();
-    e.colons();
-    e.ident("const_format_args");
-    e.punct('!', false);
-    e.open('(');
-    match prefix {
-        Some(p) => {
-            e.str_lit(&format!("{p}{{}}"));
-            e.punct(',', false);
-            e.dollar_crate();
-            e.colons();
-            e.ident("format_args");
-            e.punct('!', false);
-            e.open('(');
-            e.copy(lo, hi);
-            e.close(')');
+    emit!(e; @{ e.crate_path(path); }(@crate::const_format_args!(@{
+        match prefix {
+            Some(p) => emit!(e; @str(&format!("{p}{{}}")), @crate::format_args!(@copy(lo, hi))),
+            None => e.copy(lo, hi),
         }
-        None => e.copy(lo, hi),
-    }
-    e.close(')');
-    e.close(')');
+    })));
 }

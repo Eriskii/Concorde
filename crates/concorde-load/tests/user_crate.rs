@@ -63,18 +63,18 @@ fn main() { let _ = S; }
     r
 }
 
-fn user(root: &Path, std: bool) -> Loaded {
+fn user_opts(root: &Path, std: bool, stream: bool, edition: u16) -> LoadOptions {
     let mut o = LoadOptions::new(library());
     o.std = std;
+    o.stream = stream;
     o.user = Some(UserCrate {
-        name: "app".into(),
-        root: root.join("main.rs"),
-        edition: 2024,
-        debug: true,
-        features: vec![],
-        cfgs: vec![],
+        name: "app".into(), root: root.join("main.rs"), edition, debug: true, features: vec![], cfgs: vec![],
     });
-    loader(4).load(o).unwrap_or_else(|e| panic!("{e}"))
+    o
+}
+
+fn user(root: &Path, std: bool) -> Loaded {
+    loader(4).load(user_opts(root, std, true, 2024)).unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]
@@ -85,22 +85,9 @@ fn module_files_follow_rustc_rules() {
     let mut sorted = rel.clone();
     sorted.sort();
     let expect = [
-        "a.rs",
-        "a/a2.rs",
-        "b/b2.rs",
-        "b/mod.rs",
-        "c/d.rs",
-        "c/e/f.rs",
-        "g/h.rs",
-        "inc.rs",
-        "inner_dead.rs",
-        "main.rs",
-        "pp.rs",
-        "sel_inline/deep.rs",
-        "sel_unix.rs",
-        "unix_only.rs",
-        "weird/x.rs",
-        "weird/y.rs",
+        "a.rs", "a/a2.rs", "b/b2.rs", "b/mod.rs", "c/d.rs", "c/e/f.rs", "g/h.rs", "inc.rs",
+        "inner_dead.rs", "main.rs", "pp.rs", "sel_inline/deep.rs", "sel_unix.rs", "unix_only.rs",
+        "weird/x.rs", "weird/y.rs",
     ];
     assert_eq!(sorted, expect);
     assert_eq!(rel[0], "main.rs");
@@ -162,7 +149,7 @@ fn user_crate_on_top_of_std() {
     assert!(u.user && u.root_file != u32::MAX);
     assert_eq!(
         u.deps.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
-        ["alloc", "compiler_builtins", "core", "panic_unwind", "proc_macro", "std"]
+        ["alloc", "compiler_builtins", "core", "libc", "panic_unwind", "proc_macro", "std", "test"]
     );
     // user cfgs: debug assertions on, the target's cfgs present.
     assert!(u.cfgs.iter().any(|c| c == "debug_assertions") && u.cfgs.iter().any(|c| c == "target_os=macos"));
@@ -179,17 +166,7 @@ fn user_crate_on_top_of_std() {
 fn missing_module_file_is_recorded() {
     let r = scratch("user_missing");
     write(&r, "main.rs", "mod nope;\nfn main() {}\n");
-    let mut o = LoadOptions::new(library());
-    o.std = false;
-    o.user = Some(UserCrate {
-        name: "app".into(),
-        root: r.join("main.rs"),
-        edition: 2024,
-        debug: true,
-        features: vec![],
-        cfgs: vec![],
-    });
-    let ld = loader(2).load(o).expect("loads");
+    let ld = loader(2).load(user_opts(&r, false, true, 2024)).expect("loads");
     assert_eq!(ld.missing_mods.len(), 1);
     let (m, err) = &ld.missing_mods[0];
     assert!(err.contains("nope.rs") && err.contains("nope/mod.rs") && err.contains("main.rs"), "{err}");
@@ -209,21 +186,10 @@ fn parse_error_with_cfg_after_it() {
         write(
             &r,
             "bad.rs",
-            "#![allow(x)]\n#[cfg(unix)]\nfn g() {}\ntype R = Box<E + Send>;\n#[cfg(unix)]\nfn h() {}\n",
+            "#![allow(x)]\n#[cfg(unix)]\nfn g() {}\ntype R = ;\n#[cfg(unix)]\nfn h() {}\n",
         );
         write(&r, "after.rs", "#[cfg(windows)]\npub fn w() {}\n");
-        let mut o = LoadOptions::new(library());
-        o.std = false;
-        o.stream = stream;
-        o.user = Some(UserCrate {
-            name: "app".into(),
-            root: r.join("main.rs"),
-            edition: 2018,
-            debug: true,
-            features: vec![],
-            cfgs: vec![],
-        });
-        let ld = loader(2).load(o).expect("loads");
+        let ld = loader(2).load(user_opts(&r, false, stream, 2018)).expect("loads");
         assert_eq!(ld.diags.len(), 1, "{:?}", ld.diags);
         let names: Vec<String> =
             ld.files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();

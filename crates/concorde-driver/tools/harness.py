@@ -3,7 +3,7 @@ program's output with rustc's build of it.
 
 Imported by `tests/run_m1.py` and the tools beside this file (`sys.path` gets this directory).
 """
-import os, re, shutil, statistics, subprocess, time
+import glob, hashlib, os, re, shutil, statistics, subprocess, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -98,3 +98,147 @@ def median(v):
     """The median of the values that are numbers (a failed run's NaN left out)."""
     v = [x for x in v if x == x]
     return statistics.median(v) if v else float("nan")
+
+
+def sha256_file(path):
+    """Computes the hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_tool(name):
+    """Locates a CLI tool (`cargo`, `rustc`, `docker`, ...) via `tool_path`, rustup, cargo, and Homebrew bins."""
+    p = tool_path(name)
+    if os.path.isfile(p):
+        return p
+    home = os.path.expanduser("~")
+    for d in (
+        os.path.join(home, ".rustup", "toolchains", "stable-aarch64-apple-darwin", "bin"),
+        os.path.join(home, ".cargo", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which(name) or p
+
+
+def find_llvm_tool(name):
+    """Locates an LLVM tool (`llvm-readobj`, `llvm-objdump`, `llvm-ar`) on PATH, active/installed rustup toolchains, or Homebrew."""
+    found = shutil.which(name)
+    if found:
+        return found
+    rc, out, _, _ = run([find_tool("rustc"), "--print", "sysroot"], timeout=15)
+    if rc == 0:
+        for p in glob.glob(os.path.join(text(out).strip(), "lib", "rustlib", "*", "bin", name)):
+            if os.path.isfile(p):
+                return p
+    home = os.path.expanduser("~")
+    for p in sorted(
+        glob.glob(os.path.join(home, ".rustup", "toolchains", "*", "lib", "rustlib", "*", "bin", name)),
+        reverse=True,
+    ):
+        if os.path.isfile(p):
+            return p
+    for d in ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    return name
+
+
+def clean_concorde_env(**extra):
+    """Clean environment for direct Concorde/Cargo verification runs (strips RUSTC/trace/target overrides)."""
+    env = dict(os.environ)
+    for k in (
+        "CONCORDE_SYSROOT", "CONCORDE_TRACE", "CONCORDE_CG",
+        "RUSTC", "RUSTC_WRAPPER", "RUSTC_BOOTSTRAP", "CARGO_TARGET_DIR",
+    ):
+        env.pop(k, None)
+    cargo_dir = os.path.dirname(os.path.abspath(find_tool("cargo")))
+    env["PATH"] = cargo_dir + ":" + env.get("PATH", "")
+    env.update(extra)
+    return env
+
+
+def verify_disasm(path, objdump=None, timeout=120):
+    """Disassembles `path` with `llvm-objdump -d`, asserting zero `<unknown>` instructions; returns instruction count."""
+    rc, dout, derr, _ = run([objdump or find_llvm_tool("llvm-objdump"), "-d", "--no-show-raw-insn", path], timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(f"llvm-objdump failed on {path}: {first_error(derr)}\n{text(derr)[:600]}")
+    dis = text(dout)
+    if "<unknown>" in dis:
+        bad = next(l for l in dis.splitlines() if "<unknown>" in l)
+        raise RuntimeError(f"{path}: <unknown> instruction in disassembly: {bad.strip()}")
+    n_insns = sum(1 for l in dis.splitlines() if re.match(r"^\s*[0-9a-f]+:\s+\S+", l))
+    if n_insns == 0:
+        raise RuntimeError(f"{path}: llvm-objdump decoded 0 instructions")
+    return n_insns
+
+
+def inspect_elf_headers(
+    path, *, fmt, machine, expect_type="SharedObject (0x3)", expect_interp=None,
+    expect_needed=(), expect_eh_frame=False, readobj=None,
+):
+    """Validates an ELF64 little-endian binary's headers, segments, PT_INTERP, DT_NEEDED, and Entry; returns entry addr."""
+    with open(path, "rb") as f:
+        hdr = f.read(20)
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
+        raise RuntimeError(f"{path}: expected ELF64 little-endian binary (magic={hdr[:4]!r})")
+    rc, out, err, _ = run(
+        [readobj or find_llvm_tool("llvm-readobj"), "--file-header", "--program-headers", "--sections", "--dynamic-table", path],
+        timeout=60,
+    )
+    if rc != 0:
+        raise RuntimeError(f"llvm-readobj failed on {path}: {first_error(err)}\n{text(err)[:600]}")
+    ro = text(out)
+    if fmt not in ro or machine not in ro:
+        raise RuntimeError(f"{path}: expected {fmt} / {machine} in llvm-readobj")
+    if expect_type not in ro:
+        raise RuntimeError(f"{path}: expected ELF type {expect_type!r} in llvm-readobj")
+    if "PT_LOAD" not in ro:
+        raise RuntimeError(f"{path}: missing PT_LOAD segment")
+    m_entry = re.search(r"Entry:\s*(0x[0-9a-fA-F]+)", ro)
+    if not m_entry or int(m_entry.group(1), 16) == 0:
+        raise RuntimeError(f"{path}: invalid or zero Entry address")
+    if expect_interp is None:
+        for seg in ("PT_INTERP", "PT_DYNAMIC"):
+            if seg in ro:
+                raise RuntimeError(f"{path}: unexpected {seg} in bare-metal ELF")
+    else:
+        for seg in ("PT_INTERP", "PT_DYNAMIC"):
+            if seg not in ro:
+                raise RuntimeError(f"{path}: missing {seg}")
+        with open(path, "rb") as f:
+            raw = f.read()
+        if expect_interp.encode() not in raw:
+            raise RuntimeError(f"{path}: missing PT_INTERP string {expect_interp!r}")
+        for lib in expect_needed:
+            if f"Shared library: [{lib}]" not in ro:
+                raise RuntimeError(f"{path}: missing DT_NEEDED {lib!r}")
+    if expect_eh_frame:
+        for seg in ("PT_GNU_EH_FRAME", "PT_GNU_STACK"):
+            if seg not in ro:
+                raise RuntimeError(f"{path}: missing {seg}")
+    return int(m_entry.group(1), 16)
+
+
+def find_cargo_output(target_dir, triple, proj=None):
+    """Locates the compiled binary inside `<target_dir>/<triple>/debug`."""
+    bin_dir = os.path.join(target_dir, triple, "debug")
+    if not os.path.isdir(bin_dir):
+        return None
+    if proj:
+        exact = os.path.join(bin_dir, proj)
+        if os.path.isfile(exact):
+            return exact
+    cands = sorted(
+        os.path.join(bin_dir, f)
+        for f in os.listdir(bin_dir)
+        if os.path.isfile(os.path.join(bin_dir, f)) and "." not in f
+    )
+    return cands[0] if cands else None

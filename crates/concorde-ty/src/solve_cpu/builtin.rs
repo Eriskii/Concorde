@@ -168,6 +168,16 @@ impl Solver<'_> {
         false
     }
 
+    /// The possibly-unsized tail field of a tuple or struct entry, if any.
+    fn unsized_tail(&mut self, e: [u32; 4]) -> Option<u32> {
+        let tail = match e[0] {
+            tk::TUPLE => self.tcx.list(e[1]).last().copied()?,
+            tk::ADT => self.struct_tail(e[1], e[2])?,
+            _ => return None,
+        };
+        self.tail_maybe_unsized(tail).then_some(tail)
+    }
+
     /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
     pub(crate) fn builtin_cand(&mut self, lkind: u32, goal: &[u32]) -> Option<Vec<Obl>> {
         let me = goal[0];
@@ -199,21 +209,13 @@ impl Solver<'_> {
                     | tk::FN_PTR
                     | tk::CLOSURE
                     | tk::ARRAY
-                    | tk::ERROR => yes,
+                    | tk::ERROR
                     // `impl Trait` has an implicit `Sized` item bound (`?Sized` opaques are not in std's signatures).
-                    tk::ALIAS_OPAQUE => yes,
+                    | tk::ALIAS_OPAQUE => yes,
                     tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
-                    tk::TUPLE => match self.tcx.list(e[1]).last().copied() {
-                        Some(last) if self.tail_maybe_unsized(last) => {
-                            Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![last] }])
-                        }
-                        _ => yes,
-                    },
-                    tk::ADT => match self.struct_tail(e[1], e[2]) {
-                        Some(tail) if self.tail_maybe_unsized(tail) => {
-                            Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }])
-                        }
-                        _ => yes,
+                    tk::TUPLE | tk::ADT => match self.unsized_tail(e) {
+                        Some(tail) => Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }]),
+                        None => yes,
                     },
                     _ => None,
                 }
@@ -419,16 +421,10 @@ impl Solver<'_> {
                     let d = self.w.lang_def[lk::DYN_METADATA as usize - 1];
                     if d == crate::consts::NONE { BiProj::Unsupported } else { BiProj::Term(self.tcx.adt(d, &[me])) }
                 }
-                tk::TUPLE => match self.tcx.list(e[1]).last().copied() {
-                    Some(l) if self.tail_maybe_unsized(l) => BiProj::Term(self.tcx.alias(item, &[l])),
-                    _ => BiProj::Term(ty::UNIT),
-                },
-                // A struct's is its tail's: through a generic argument (`Foo<[T]>`) or written in the struct
-                // (`struct Qux { f: dyn Tr }`, `CStr`'s `[c_char]`, `OsStr`'s `Slice`).
-                tk::ADT => match self.struct_tail(e[1], e[2]) {
-                    Some(t) if self.tail_maybe_unsized(t) => BiProj::Term(self.tcx.alias(item, &[t])),
-                    _ => BiProj::Term(ty::UNIT),
-                },
+                tk::TUPLE | tk::ADT => BiProj::Term(match self.unsized_tail(e) {
+                    Some(t) => self.tcx.alias(item, &[t]),
+                    None => ty::UNIT,
+                }),
                 _ => BiProj::Term(ty::UNIT),
             },
             _ => BiProj::Unsupported,
@@ -440,8 +436,7 @@ impl Solver<'_> {
 mod tests {
     use super::super::Solver;
     use super::super::goal::Status;
-    use super::super::test_util::{def, tcx};
-    use super::super::world::World;
+    use super::super::test_util::{WorldB, tcx};
     use super::*;
     use crate::consts::NONE;
 
@@ -454,37 +449,30 @@ mod tests {
         let (slice_adt, os_str_adt, extern_ty, extern_wrap) =
             (tcx.adt(5, &[]), tcx.adt(7, &[]), tcx.mk(tk::FOREIGN, 9, 0), tcx.adt(10, &[]));
         let (tup_os_str, ptr_wrap_os_str) = (tcx.tuple(&[u8_ty, os_str_adt]), tcx.adt(12, &[os_str_adt]));
-        let defs = vec![
-            def(dk::MOD, NONE, 0),
-            def(dk::TRAIT, 0, 0),
-            def(dk::TRAIT, 0, 0),
-            def(dk::TRAIT, 0, 0),
-            def(dk::ASSOC_TY, 3, 0),
-            def(dk::STRUCT, 0, 0),
-            def(dk::FIELD, 5, 0),
-            def(dk::STRUCT, 0, 0),
-            def(dk::FIELD, 7, 0),
-            def(dk::FOREIGN_TY, 0, 0),
-            def(dk::STRUCT, 0, 0),
-            def(dk::FIELD, 10, 0),
-            def(dk::STRUCT, 0, 0),
-            def(dk::FIELD, 12, 0),
-        ];
-        let n = defs.len();
-        let (mut lang, mut ty_of, mut gen_total) = (vec![0u8; n], vec![0u32; n], vec![0u32; n]);
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::ASSOC_TY, 3, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::FIELD, 5, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::FIELD, 7, 0),
+                (dk::FOREIGN_TY, 0, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::FIELD, 10, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::FIELD, 12, 0),
+            ],
+            &[0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+        );
         for (i, l) in [(1, lk::SIZED), (2, lk::META_SIZED), (3, lk::POINTEE), (4, lk::METADATA_TYPE)] {
-            lang[i] = l as u8;
-            gen_total[i] = 1;
+            wb.lang(i, l);
         }
-        gen_total[12] = 1;
-        (ty_of[6], ty_of[8], ty_of[11], ty_of[13]) = (slice_u8, slice_adt, extern_ty, ptr_t);
-        let mut w = World { defs, gen_total, gen_own: vec![0; n], lang, ty_of, pred_first: vec![0; n], pred_count: vec![0; n], ..Default::default() };
-        for (i, l) in [(1, lk::SIZED), (2, lk::META_SIZED), (3, lk::POINTEE), (4, lk::METADATA_TYPE)] {
-            w.lang_def[l as usize - 1] = i;
-        }
-        for (s, f) in [(5, 6), (7, 8), (10, 11), (12, 13)] {
-            w.fields.insert(s, vec![f]);
-        }
+        (wb.w.ty_of[6], wb.w.ty_of[8], wb.w.ty_of[11], wb.w.ty_of[13]) = (slice_u8, slice_adt, extern_ty, ptr_t);
+        let w = wb.build();
         let mut s = Solver::new(&w, tcx);
         for (t, sized, meta_sized, meta_ty) in [
             (os_str_adt, Status::No, Status::Ok, Some(usize_ty)),
@@ -512,33 +500,23 @@ mod tests {
         let c1_const = CONST_TAG | c1_raw;
         let (arr_u32_n, arr_u32_1, t_param) =
             (tcx.mk(tk::ARRAY, u32_ty, n_param_const & !CONST_TAG), tcx.mk(tk::ARRAY, u32_ty, c1_raw), tcx.mk(tk::PARAM, 0, 0));
-        let defs = vec![
-            def(dk::MOD, NONE, 0),
-            def(dk::TRAIT, 0, 0),
-            def(dk::ASSOC_TY, 1, 0),
-            def(dk::ENUM, 0, 0),
-            def(dk::VARIANT, 3, 0),
-            def(dk::FIELD, 4, 0),
-            def(dk::STRUCT, 0, 0),
-            def(dk::FIELD, 6, 0),
-        ];
-        let n = defs.len();
-        let (mut lang, mut ty_of) = (vec![0u8; n], vec![0u32; n]);
-        (lang[1], lang[2], ty_of[5], ty_of[7]) = (lk::FN_ONCE as u8, lk::FN_ONCE_OUTPUT as u8, arr_u32_n, t_param);
-        let mut w = World {
-            defs,
-            gen_total: vec![0, 2, 2, 1, 1, 0, 1, 0],
-            gen_own: vec![0; n],
-            lang,
-            ty_of,
-            pred_first: vec![0; n],
-            pred_count: vec![0; n],
-            ..Default::default()
-        };
-        (w.lang_def[lk::FN_ONCE as usize - 1], w.lang_def[lk::FN_ONCE_OUTPUT as usize - 1]) = (1, 2);
-        for (p, c) in [(3, 4), (4, 5), (6, 7)] {
-            w.fields.insert(p, vec![c]);
-        }
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::ASSOC_TY, 1, 0),
+                (dk::ENUM, 0, 0),
+                (dk::VARIANT, 3, 0),
+                (dk::FIELD, 4, 0),
+                (dk::STRUCT, 0, 0),
+                (dk::FIELD, 6, 0),
+            ],
+            &[0, 2, 2, 1, 1, 0, 1, 0],
+        );
+        wb.lang(1, lk::FN_ONCE);
+        wb.lang(2, lk::FN_ONCE_OUTPUT);
+        (wb.w.ty_of[5], wb.w.ty_of[7]) = (arr_u32_n, t_param);
+        let w = wb.build();
         let u32_ctor_args = tcx.intern_list(&[c1_const]);
         let (fn_def_variant, concrete_int_1) = (tcx.mk(tk::FN_DEF, 4, u32_ctor_args), tcx.adt(3, &[c1_const]));
         let wrap_args = tcx.intern_list(&[u32_ty]);

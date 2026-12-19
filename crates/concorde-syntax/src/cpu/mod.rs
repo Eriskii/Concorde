@@ -48,26 +48,22 @@ mod exec;
 mod file;
 mod look;
 mod native;
-mod pages;
 mod parser;
 mod phases;
 mod program;
-mod queue;
 mod records;
 mod reserve;
 mod run;
 mod split;
-mod threads;
 mod trees;
 
 pub use crate::isa::{Look, Op};
 pub use classify::Tokens;
+pub use concorde_cpu::{PageBuf, Pool, RawSlice, page_size, prefault};
 pub use env::UnitResult;
 pub use file::{FileArena, FileParse, FileParser, FileTokens, FileTrees};
-pub use pages::{PageBuf, RawSlice, page_size, prefault};
 pub use parser::{CpuParser, CpuSyntax};
 pub use program::CpuProgram;
-pub use threads::Pool;
 
 use crate::parse::ParseLimits;
 
@@ -123,7 +119,7 @@ impl CpuPositions {
 
 /// Every unit as run, files first (in file order), then the units `SPAWN` and `SPLITIF` queued, in queue order.
 pub struct CpuUnits {
-    rows: PageBuf<queue::Row>,
+    rows: PageBuf<concorde_cpu::Row>,
     len: usize,
 }
 

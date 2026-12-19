@@ -241,23 +241,40 @@ fn is_near_call(op: &Op) -> bool {
     matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
 }
 
+#[inline(always)]
+fn visit_op_bh(op: &Op, n: usize, orig_blocks: &[u32], acc: &mut (u64, u32, u64, u64), mut mark: impl FnMut(usize)) {
+    acc.0 += op_bound(op) as u64;
+    if op.code == OP_COPYN || op.code == OP_MEMCPY {
+        acc.1 = acc.1.max(op.b);
+        acc.2 += crate::ir::copy_chunks(op.b) as u64;
+    } else if is_near_call(op) {
+        acc.3 += 1;
+    }
+    if let Some(bid) = crate::cpu::named_block(op)
+        && let Some(&t) = orig_blocks.get(bid as usize)
+        && (t as usize) < n
+    {
+        mark(t as usize);
+    }
+}
+
+#[inline(always)]
+unsafe fn mark_bh_atomic(bh_base: usize, idx: usize) {
+    // SAFETY: `bh_base` points to an exclusively-borrowed `u32` slice with `idx < n`.
+    unsafe {
+        AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5)).fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+    }
+}
+
+fn merge_scan_acc(partials: Vec<(u64, u32, u64, u64)>) -> (u64, u32, u64, u64) {
+    partials.into_iter().fold((0, 0, 0, 0), |a, p| (a.0 + p.0, a.1.max(p.1), a.2 + p.2, a.3 + p.3))
+}
+
 /// Scans `slice` (from a module of `n` ops), setting block-head bits in `bh` and accumulating
 /// `(bound_words, max_copy, copy_chunks, near_calls)`.
 fn scan_ops_bh(slice: &[Op], n: usize, orig_blocks: &[u32], bh: &mut [u32], acc: &mut (u64, u32, u64, u64)) {
     for op in slice {
-        acc.0 += op_bound(op) as u64;
-        if op.code == OP_COPYN || op.code == OP_MEMCPY {
-            acc.1 = acc.1.max(op.b);
-            acc.2 += crate::ir::copy_chunks(op.b) as u64;
-        } else if is_near_call(op) {
-            acc.3 += 1;
-        }
-        if let Some(bid) = crate::cpu::named_block(op)
-            && let Some(&t) = orig_blocks.get(bid as usize)
-            && (t as usize) < n
-        {
-            set_bit(bh, t as usize);
-        }
+        visit_op_bh(op, n, orig_blocks, acc, |idx| set_bit(bh, idx));
     }
 }
 
@@ -266,13 +283,8 @@ fn scan_ops_bh(slice: &[Op], n: usize, orig_blocks: &[u32], bh: &mut [u32], acc:
 fn scan_all_ops_bh(ops: &[Op], orig_blocks: &[u32], bh: &mut [u32]) -> (u64, u32, u64, u64) {
     let n = ops.len();
     const CHUNK: usize = 32_768;
-    if n < 65_536 {
-        let mut acc = (0u64, 0u32, 0u64, 0u64);
-        scan_ops_bh(ops, n, orig_blocks, bh, &mut acc);
-        return acc;
-    }
     let pool = concorde_cpu::shared_pool();
-    if pool.threads() <= 1 {
+    if n < 65_536 || pool.threads() <= 1 {
         let mut acc = (0u64, 0u32, 0u64, 0u64);
         scan_ops_bh(ops, n, orig_blocks, bh, &mut acc);
         return acc;
@@ -286,37 +298,13 @@ fn scan_all_ops_bh(ops: &[Op], orig_blocks: &[u32], bh: &mut [u32]) -> (u64, u32
             let hi = (lo + CHUNK).min(n);
             let mut acc = (0u64, 0u32, 0u64, 0u64);
             for op in &ops[lo..hi] {
-                acc.0 += op_bound(op) as u64;
-                if op.code == OP_COPYN || op.code == OP_MEMCPY {
-                    acc.1 = acc.1.max(op.b);
-                    acc.2 += crate::ir::copy_chunks(op.b) as u64;
-                } else if is_near_call(op) {
-                    acc.3 += 1;
-                }
-                if let Some(bid) = crate::cpu::named_block(op)
-                    && let Some(&t) = orig_blocks.get(bid as usize)
-                    && (t as usize) < n
-                {
-                    let idx = t as usize;
-                    // SAFETY: `bh` is `u32`-aligned, exclusively borrowed during `par_chunks`, and `idx < n`.
-                    unsafe {
-                        AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
-                            .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
-                    }
-                }
+                visit_op_bh(op, n, orig_blocks, &mut acc, |idx| unsafe { mark_bh_atomic(bh_base, idx) });
             }
             // SAFETY: chunk `c` is uniquely owned by this worker.
             unsafe { *(part_base as *mut (u64, u32, u64, u64)).add(c) = acc };
         }
     });
-    let mut tot = (0u64, 0u32, 0u64, 0u64);
-    for p in partials {
-        tot.0 += p.0;
-        tot.1 = tot.1.max(p.1);
-        tot.2 += p.2;
-        tot.3 += p.3;
-    }
-    tot
+    merge_scan_acc(partials)
 }
 
 /// Fills the 1-bit-per-op `op_live` mask and `block_head` bitset (from live ops' branch/landing-pad targets and live
@@ -378,30 +366,12 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
             let w_hi = hi.div_ceil(32);
             let mut acc = (0u64, 0u32, 0u64, 0u64);
             let mut visit = |op: &Op| {
-                acc.0 += op_bound(op) as u64;
-                if op.code == OP_COPYN || op.code == OP_MEMCPY {
-                    acc.1 = acc.1.max(op.b);
-                    acc.2 += crate::ir::copy_chunks(op.b) as u64;
-                } else if is_near_call(op) {
-                    acc.3 += 1;
-                }
-                if let Some(bid) = crate::cpu::named_block(op)
-                    && let Some(&t) = orig_blocks.get(bid as usize)
-                    && (t as usize) < n
-                {
-                    let idx = t as usize;
-                    // SAFETY: `bh` is `u32`-aligned, exclusively borrowed during `par_chunks`, and `idx < n`.
-                    unsafe {
-                        AtomicU32::from_ptr((bh_base as *mut u32).add(idx >> 5))
-                            .fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
-                    }
-                }
+                visit_op_bh(op, n, orig_blocks, &mut acc, |idx| unsafe { mark_bh_atomic(bh_base, idx) });
             };
             for (wi, &word) in bits[w_lo..w_hi].iter().enumerate() {
                 let base = (w_lo + wi) << 5;
                 if word == u32::MAX {
-                    let end = (base + 32).min(hi);
-                    for op in &ops[base..end] {
+                    for op in &ops[base..(base + 32).min(hi)] {
                         visit(op);
                     }
                 } else {
@@ -419,14 +389,7 @@ fn fill_live_bits(m: &ModuleBuf, fs: &Funcs, bits: &mut [u32], bh: &mut [u32]) -
             unsafe { *(part_base as *mut (u64, u32, u64, u64)).add(c) = acc };
         }
     });
-    let mut tot = (0u64, 0u32, 0u64, 0u64);
-    for p in partials {
-        tot.0 += p.0;
-        tot.1 = tot.1.max(p.1);
-        tot.2 += p.2;
-        tot.3 += p.3;
-    }
-    tot
+    merge_scan_acc(partials)
 }
 
 #[inline]

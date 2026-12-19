@@ -20,7 +20,7 @@ use crate::bound::{self, Bound, FUEL_ERR, is_fuel, pool_of};
 use crate::consts::{bst, cap, pool, st};
 use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
-use crate::rounds::bind_tab;
+use crate::rounds::{bind, bind_tab};
 use crate::submit::{At, Sent};
 use crate::tables::{Params, Resolved};
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, PendingBatch, scan};
@@ -341,13 +341,7 @@ impl Resolved {
         pool: (&GpuBuffer<u32>, usize),
     ) {
         batch.bind_pipeline(ctx.pipeline("res_body_merge"));
-        batch.set_buffer(0, arena.head);
-        batch.set_buffer(1, recs);
-        batch.set_buffer(2, &self.pnode);
-        batch.set_buffer(3, &self.pres);
-        batch.set_buffer(4, &self.pflags);
-        batch.set_buffer(5, &self.counts);
-        batch.set_buffer_offset(7, pool.0, pool.1 * 4);
+        bind!(batch; arena.head, recs, &self.pnode, &self.pres, &self.pflags, &self.counts, (at 7, pool.0, pool.1 * 4));
     }
 
     /// Writes the records of type paths and trait bounds into the header path table (`pres`, `pflags`), in place of
@@ -402,9 +396,6 @@ impl Resolved {
         }
         Ok(ms)
     }
-}
-
-impl Resolved {
     /// A copy of the status words (the lookup tables read `st::DYN_EXT`, queries count `st::FUEL`) with a pool of
     /// `steps` (at most `Limits::pool_max`) at `st::POOL0`, for a command buffer of the queries.
     pub(crate) fn status_with_pool(&self, ctx: &MetalContext, steps: u64) -> Result<(GpuBuffer<u32>, u32), String> {
@@ -413,17 +404,16 @@ impl Resolved {
         s[st::POOL0] = p;
         Ok((ctx.upload_slice(&s)?, p))
     }
-}
 
-impl Resolved {
     /// The parameters of a body pass over `nb` bodies with room for `out_cap` records.
     pub(crate) fn body_params(&self, hyg: Option<Hygiene>, nb: usize, out_cap: usize) -> Params {
-        let mut params = self.params;
-        params.n_bodies = nb as u32;
-        params.out_cap = out_cap as u32;
-        params.has_hyg = hyg.is_some() as u32;
-        params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
-        params
+        Params {
+            n_bodies: nb as u32,
+            out_cap: out_cap as u32,
+            has_hyg: hyg.is_some() as u32,
+            n_ctx: hyg.map_or(0, |h| h.n_ctx),
+            ..self.params
+        }
     }
 
     /// Binds `res_body_paths` or `res_head_paths` but buffers 28 and 29 (the parameters; the locals or the node
@@ -439,19 +429,8 @@ impl Resolved {
     ) {
         let (tok_ctx, ctx_crate) = self.hygiene_bufs(hyg);
         bind_tab(b, self);
-        b.set_buffer(16, stat);
-        b.set_buffer(17, arena.head);
-        b.set_buffer(18, arena.parent);
-        b.set_buffer(19, arena.size);
-        b.set_buffer(20, arena.tok_lo);
-        b.set_buffer(21, arena.payload);
-        b.set_buffer(22, &self.d0);
-        b.set_buffer(23, &self.crates);
-        b.set_buffer(24, &bufs.leaves);
-        b.set_buffer(25, &bufs.counts);
-        b.set_buffer(26, bout);
-        b.set_buffer(27, tok_ctx);
-        b.set_buffer(30, ctx_crate);
+        bind!(b, 16; stat, arena.head, arena.parent, arena.size, arena.tok_lo, arena.payload,
+            &self.d0, &self.crates, &bufs.leaves, &bufs.counts, bout, tok_ctx, (at_buf 30, ctx_crate));
     }
 }
 

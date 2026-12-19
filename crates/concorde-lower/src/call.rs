@@ -1200,31 +1200,63 @@ impl Fx<'_, '_, '_> {
         (l[0] & concorde_ty::consts::fnh::VARIADIC != 0).then(|| l.len() - 2)
     }
 
+    /// C default argument promotions for variadic calls (`f32 -> f64`, narrow ints -> `i32`).
+    fn promote_c_vararg(&mut self, ty: u8, t: u32, s: Slot) -> (u8, Slot) {
+        match ty {
+            TY_F32 => {
+                let d = self.tmp(TY_F64);
+                self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
+                (TY_F64, d)
+            }
+            TY_I8 | TY_I16 => {
+                let signed = self.cx.tkind(t) == tk::INT;
+                (TY_I32, self.int_conv(s, ty, TY_I32, signed))
+            }
+            _ => (ty, s),
+        }
+    }
+
+    fn alloc_c_ret_mem(&mut self, rtl: &crate::ty::TL, need_mem: bool) -> Option<(Pl, Slot)> {
+        need_mem.then(|| {
+            let m = self.obj(rtl.size.max(16).next_multiple_of(8), rtl.align.max(8));
+            (m, self.addr_as(m, crate::coro_live::EV_DEF))
+        })
+    }
+
+    fn emit_callext_tail(&mut self, def: u32, imp: concorde_codegen::ir::Import, al: u32, ret: u32) -> bool {
+        let pad = match self.cx.abi_name(def) {
+            Some("C-unwind" | "system-unwind") => self.unwind_pad(),
+            _ => 0,
+        };
+        self.b.op(OP_CALLEXT, TY_I64, 0, al, imp.0, pad);
+        if self.cx.tkind(ret) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return true;
+        }
+        false
+    }
+
+    fn read_c_scalar_ret(&mut self, rtl: &crate::ty::TL) -> V {
+        let Some(ty) = rtl.sc else { return V::Zst };
+        let d = self.tmp(ty);
+        self.b.op(if matches!(ty, TY_F32 | TY_F64) { OP_RETVALF } else { OP_RETVAL }, ty, 0, d, 0, 0);
+        V::Sc(d, ty)
+    }
+
     /// The variadic arguments of a C-variadic call, on the stack from byte `stk` of the outgoing area, 8 bytes per
     /// argument (16, aligned, for `I128`) after C's default promotions (`f32` to `f64`, narrow integers to `int`): how
     /// Apple arm64 passes them, and where a C-variadic definition's `VaList` reads them (`va_list_param`).
     fn variadic_args(&mut self, vals: &[(V, u32)], mut stk: u32) -> R<()> {
+        let out_args = crate::fx::out_args_for(self.cx.target.arch == concorde_load::Arch::X86_64);
         for &(v, t) in vals {
-            let tl = self.tl(t)?;
-            let ty = tl.sc.ok_or("C-variadic argument of an aggregate type")?;
+            let ty = self.tl(t)?.sc.ok_or("C-variadic argument of an aggregate type")?;
             let s = self.sc(v, ty)?;
-            let (ty, s) = match ty {
-                TY_F32 => {
-                    let d = self.tmp(TY_F64);
-                    self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
-                    (TY_F64, d)
-                }
-                TY_I8 | TY_I16 => {
-                    let signed = self.cx.tkind(t) == tk::INT;
-                    (TY_I32, self.int_conv(s, ty, TY_I32, signed))
-                }
-                _ => (ty, s),
-            };
+            let (ty, s) = self.promote_c_vararg(ty, t, s);
             if ty == TY_I128 {
                 stk = (stk + 15) & !15;
             }
             let size = if ty == TY_I128 { 16 } else { 8 };
-            let out_args = crate::fx::out_args_for(self.cx.target.arch == concorde_load::Arch::X86_64);
             if stk + size > out_args {
                 return Err("C-variadic call with more stack arguments than reserved".into());
             }
@@ -1249,8 +1281,7 @@ impl Fx<'_, '_, '_> {
                 Abi::Ind => irtys.push(TY_PTR),
             }
         }
-        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
-        Ok(crate::abi::arg_places_for(is_x86, &irtys).1)
+        Ok(crate::abi::arg_places_for(self.cx.target.arch == concorde_load::Arch::X86_64, &irtys).1)
     }
 
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
@@ -1261,7 +1292,6 @@ impl Fx<'_, '_, '_> {
         let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
         let imp = self.import_c(&raw);
         let is_darwin = self.cx.target.is_darwin();
-        // `(op, type, register or stack offset, slot, byte offset or packed flag)`.
         let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];
         let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
         let align_stk = |stk: u32, align: u32| (stk + align - 1) & !(align - 1);
@@ -1282,14 +1312,11 @@ impl Fx<'_, '_, '_> {
         let fixed = self.variadic_fixed(def);
         for (i, &(v, t)) in vals.iter().enumerate() {
             let is_vararg = fixed.is_some_and(|n| i >= n);
-            // Darwin ARM64 passes all C-variadic arguments on the stack (`variadic_args` below); standard AAPCS64
-            // (Linux/bare-metal) allocates variadic arguments into remaining `x0..x7` / `v0..v7` registers first.
             if is_darwin && is_vararg {
                 continue;
             }
             let tl = self.tl(t)?;
             let Some(ty) = tl.sc else {
-                // AAPCS64 & Darwin ARM64: composites never split across regs and stack.
                 match self.c_class(t)? {
                     CClass::Ignore => {}
                     CClass::Words(n) => {
@@ -1339,22 +1366,7 @@ impl Fx<'_, '_, '_> {
                 continue;
             };
             let s = self.sc(v, ty)?;
-            let (ty, s) = if is_vararg {
-                match ty {
-                    TY_F32 => {
-                        let d = self.tmp(TY_F64);
-                        self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
-                        (TY_F64, d)
-                    }
-                    TY_I8 | TY_I16 => {
-                        let signed = self.cx.tkind(t) == tk::INT;
-                        (TY_I32, self.int_conv(s, ty, TY_I32, signed))
-                    }
-                    _ => (ty, s),
-                }
-            } else {
-                (ty, s)
-            };
+            let (ty, s) = if is_vararg { self.promote_c_vararg(ty, t, s) } else { (ty, s) };
             match ty {
                 TY_F32 | TY_F64 => {
                     if nf < 8 {
@@ -1405,13 +1417,7 @@ impl Fx<'_, '_, '_> {
         }
         let rtl = self.tl(ret)?;
         let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.c_class(ret)?) } else { None };
-        let rmem = match rclass {
-            Some(CClass::Ignore) | None => None,
-            Some(_) => {
-                let m = self.obj(rtl.size.max(16).next_multiple_of(8), rtl.align.max(8));
-                Some((m, self.addr_as(m, crate::coro_live::EV_DEF)))
-            }
-        };
+        let rmem = self.alloc_c_ret_mem(&rtl, !matches!(rclass, Some(CClass::Ignore) | None));
         if let (Some(CClass::Indirect), Some((_, p))) = (rclass, rmem) {
             moves.push((OP_ARGS, TY_PTR, 0, p, 0));
         }
@@ -1422,14 +1428,7 @@ impl Fx<'_, '_, '_> {
                 _ => self.b.op(op, ty, at as u16, 0, s, 0),
             }
         }
-        let pad = match self.cx.abi_name(def) {
-            Some("C-unwind" | "system-unwind") => self.unwind_pad(),
-            _ => 0,
-        };
-        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, pad);
-        if self.cx.tkind(ret) == tk::NEVER {
-            self.b.trap();
-            self.b.block();
+        if self.emit_callext_tail(def, imp, 0, ret) {
             return Ok(V::Zst);
         }
         if let (Some(class), Some((mem, p))) = (rclass, rmem) {
@@ -1450,10 +1449,7 @@ impl Fx<'_, '_, '_> {
             }
             return self.c_result(mem, ret);
         }
-        let Some(ty) = rtl.sc else { return Ok(V::Zst) };
-        let d = self.tmp(ty);
-        self.b.op(if ty == TY_F32 || ty == TY_F64 { OP_RETVALF } else { OP_RETVAL }, ty, 0, d, 0, 0);
-        Ok(V::Sc(d, ty))
+        Ok(self.read_c_scalar_ret(&rtl))
     }
 
     /// System V AMD64 C call (`x86_64-apple-darwin` & `x86_64-unknown-linux-{gnu,musl}`):
@@ -1466,21 +1462,15 @@ impl Fx<'_, '_, '_> {
         let imp = self.import_c(&raw);
         let rtl = self.tl(ret)?;
         let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.sysv_class(ret)?) } else { None };
-        let rmem = match rclass {
-            Some(SysVClass::Ignore) | None => None,
-            Some(_) => {
-                let m = self.obj(rtl.size.max(16).next_multiple_of(8), rtl.align.max(8));
-                Some((m, self.addr_as(m, crate::coro_live::EV_DEF)))
-            }
-        };
-        // `(op, type, reg or stack offset, slot)`.
+        let rmem = self.alloc_c_ret_mem(&rtl, !matches!(rclass, Some(SysVClass::Ignore) | None));
         let mut moves: Vec<(u8, u8, u32, Slot)> = vec![];
         let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
         let align_stk = |stk: u32, align: u32| (stk + align - 1) & !(align - 1);
         let push_stk = |moves: &mut Vec<(u8, u8, u32, Slot)>, stk: &mut u32, ty: u8, s: Slot, sz: u32| {
-            *stk = align_stk(*stk, sz.max(8));
+            let a = sz.max(8);
+            *stk = align_stk(*stk, a);
             moves.push((OP_ARGSTK, ty, *stk, s));
-            *stk += sz.max(8);
+            *stk += a;
         };
         if let (Some(SysVClass::Memory), Some((_, p))) = (rclass, rmem) {
             moves.push((OP_ARG, TY_PTR, 0, p));
@@ -1498,8 +1488,7 @@ impl Fx<'_, '_, '_> {
                         if tl.align >= 16 {
                             stk = align_stk(stk, 16);
                         }
-                        let nw = tl.size.div_ceil(8);
-                        for k in 0..nw {
+                        for k in 0..tl.size.div_ceil(8) {
                             let w = self.tmp(TY_I64);
                             self.b.load(TY_I64, w, p, 8 * k);
                             push_stk(&mut moves, &mut stk, TY_I64, w, 8);
@@ -1507,24 +1496,18 @@ impl Fx<'_, '_, '_> {
                     }
                     SysVClass::Regs(ebs, n) => {
                         let p = self.c_copy(v, t)?;
-                        let need_gp = ebs[..n as usize].iter().filter(|&&e| matches!(e, SysVEb::Int)).count() as u32;
-                        let need_fp = ebs[..n as usize].iter().filter(|&&e| matches!(e, SysVEb::Sse(_))).count() as u32;
+                        let slice = &ebs[..n as usize];
+                        let need_gp = slice.iter().filter(|&&e| matches!(e, SysVEb::Int)).count() as u32;
+                        let need_fp = slice.iter().filter(|&&e| matches!(e, SysVEb::Sse(_))).count() as u32;
                         if ni + need_gp <= 6 && nf + need_fp <= 8 {
-                            for (k, &eb) in ebs[..n as usize].iter().enumerate() {
-                                match eb {
-                                    SysVEb::Int => {
-                                        let w = self.tmp(TY_I64);
-                                        self.b.load(TY_I64, w, p, 8 * k as u32);
-                                        moves.push((OP_ARG, TY_I64, ni, w));
-                                        ni += 1;
-                                    }
-                                    SysVEb::Sse(fty) => {
-                                        let f = self.tmp(fty);
-                                        self.b.load(fty, f, p, 8 * k as u32);
-                                        moves.push((OP_ARGF, fty, nf, f));
-                                        nf += 1;
-                                    }
-                                }
+                            for (k, &eb) in slice.iter().enumerate() {
+                                let (op, ety, reg) = match eb {
+                                    SysVEb::Int => { let r = ni; ni += 1; (OP_ARG, TY_I64, r) }
+                                    SysVEb::Sse(fty) => { let r = nf; nf += 1; (OP_ARGF, fty, r) }
+                                };
+                                let w = self.tmp(ety);
+                                self.b.load(ety, w, p, 8 * k as u32);
+                                moves.push((op, ety, reg, w));
                             }
                         } else {
                             if tl.align >= 16 {
@@ -1541,36 +1524,12 @@ impl Fx<'_, '_, '_> {
                 continue;
             };
             let s = self.sc(v, ty)?;
-            let (ty, s) = if is_vararg {
-                match ty {
-                    TY_F32 => {
-                        let d = self.tmp(TY_F64);
-                        self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
-                        (TY_F64, d)
-                    }
-                    TY_I8 | TY_I16 => {
-                        let signed = self.cx.tkind(t) == tk::INT;
-                        (TY_I32, self.int_conv(s, ty, TY_I32, signed))
-                    }
-                    _ => (ty, s),
-                }
-            } else {
-                (ty, s)
-            };
+            let (ty, s) = if is_vararg { self.promote_c_vararg(ty, t, s) } else { (ty, s) };
             match ty {
                 TY_F32 | TY_F64 => {
                     if nf < 8 {
                         moves.push((OP_ARGF, ty, nf, s));
                         nf += 1;
-                    } else {
-                        push_stk(&mut moves, &mut stk, ty, s, 8);
-                    }
-                }
-                TY_I8 | TY_I16 | TY_I32 => {
-                    if ni < 6 {
-                        let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
-                        moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s));
-                        ni += 1;
                     } else {
                         push_stk(&mut moves, &mut stk, ty, s, 8);
                     }
@@ -1586,7 +1545,8 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => {
                     if ni < 6 {
-                        moves.push((OP_ARG, ty, ni, s));
+                        let signed = matches!(ty, TY_I8 | TY_I16) && matches!(self.cx.tkind(t), tk::INT);
+                        moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s));
                         ni += 1;
                     } else {
                         push_stk(&mut moves, &mut stk, ty, s, 8);
@@ -1604,43 +1564,25 @@ impl Fx<'_, '_, '_> {
                 self.b.op(op, ty, at as u16, 0, s, 0);
             }
         }
-        let pad = match self.cx.abi_name(def) {
-            Some("C-unwind" | "system-unwind") => self.unwind_pad(),
-            _ => 0,
-        };
-        let al = if fixed.is_some() { nf } else { 0 };
-        self.b.op(OP_CALLEXT, TY_I64, 0, al, imp.0, pad);
-        if self.cx.tkind(ret) == tk::NEVER {
-            self.b.trap();
-            self.b.block();
+        if self.emit_callext_tail(def, imp, if fixed.is_some() { nf } else { 0 }, ret) {
             return Ok(V::Zst);
         }
         if let (Some(class), Some((mem, p))) = (rclass, rmem) {
             if let SysVClass::Regs(ebs, n) = class {
                 let (mut ri, mut rf) = (0u16, 0u16);
                 for (k, &eb) in ebs[..n as usize].iter().enumerate() {
-                    match eb {
-                        SysVEb::Int => {
-                            let d = self.tmp(TY_I64);
-                            self.b.op(OP_RETVAL, TY_I64, ri, d, 0, 0);
-                            self.b.store(TY_I64, p, d, 8 * k as u32);
-                            ri += 1;
-                        }
-                        SysVEb::Sse(fty) => {
-                            let d = self.tmp(fty);
-                            self.b.op(OP_RETVALF, fty, rf, d, 0, 0);
-                            self.b.store(fty, p, d, 8 * k as u32);
-                            rf += 1;
-                        }
-                    }
+                    let (op, ety, reg) = match eb {
+                        SysVEb::Int => { let r = ri; ri += 1; (OP_RETVAL, TY_I64, r) }
+                        SysVEb::Sse(fty) => { let r = rf; rf += 1; (OP_RETVALF, fty, r) }
+                    };
+                    let d = self.tmp(ety);
+                    self.b.op(op, ety, reg, d, 0, 0);
+                    self.b.store(ety, p, d, 8 * k as u32);
                 }
             }
             return self.c_result(mem, ret);
         }
-        let Some(ty) = rtl.sc else { return Ok(V::Zst) };
-        let d = self.tmp(ty);
-        self.b.op(if ty == TY_F32 || ty == TY_F64 { OP_RETVALF } else { OP_RETVAL }, ty, 0, d, 0, 0);
-        Ok(V::Sc(d, ty))
+        Ok(self.read_c_scalar_ret(&rtl))
     }
 
     /// The address of the function a fn item type names (for reification and `as` casts).

@@ -3,14 +3,15 @@
 //! `preflat.rs`) into the batch. `prepare_flat_ahead` does the same with the expander read only, beside the tables'
 //! serial tail, and can put the front's body records onto the bodies there too.
 
-use super::bodies::{BodyBatch, BodySrc, fingerprint, on_threads, par_blocks_on, progress, why};
+use super::bodies::{
+    BodyBatch, BodySrc, fingerprint, on_threads, par_blocks_on, par_body_leaf_chunks, par_index_on, progress, why,
+};
 use super::{WorldRefs, flatten, ms};
 use crate::ast::{Body, k};
 use concorde_expand::driver::Expander;
 use concorde_expand::parse::FragParser;
 use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::dk;
-use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::world::DefInfo;
 use std::time::Instant;
@@ -98,11 +99,7 @@ pub fn prepare_flat_ahead(
     if let (Some((br, merged_old)), Some(leaf_rec)) = (records, leaf_rec.as_ref()) {
         let _span = concorde_cpu::trace::span("prep: records onto the flat bodies (beside the tables)");
         let t = Instant::now();
-        const REC_CHUNK: usize = 128;
-        let n = flat.out.bodies.len();
-        let n_chunks = n.div_ceil(REC_CHUNK);
-        let n_threads = threads.max(1).min(n_chunks.max(1));
-        let apply_slice = |bs: &mut [Body], ls: &[u32], buf: &mut Vec<(u32, u32)>| -> Vec<Option<(usize, usize)>> {
+        let parts = par_body_leaf_chunks(true, &mut flat.out.bodies, &flat.leaf_of, 128, threads, |_, bs, ls, buf| {
             bs.iter_mut()
                 .zip(ls.iter().copied())
                 .map(|(b, leaf)| {
@@ -110,36 +107,13 @@ pub fn prepare_flat_ahead(
                     let recs = br.of(ti);
                     Some((recs.len(), super::records::apply_with_buf(b, recs, &[], merged_old, defs_info, buf)))
                 })
-                .collect()
-        };
-        let got: Vec<Option<(usize, usize)>> = if n_threads == 1 {
-            apply_slice(&mut flat.out.bodies, &flat.leaf_of, &mut Vec::with_capacity(256))
-        } else {
-            let work = std::sync::Mutex::new(
-                flat.out.bodies.chunks_mut(REC_CHUNK).zip(flat.leaf_of.chunks(REC_CHUNK)).enumerate(),
-            );
-            let results: std::sync::Mutex<Vec<(usize, Vec<Option<(usize, usize)>>)>> =
-                std::sync::Mutex::new(Vec::with_capacity(n_chunks));
-            on_threads(true, n_threads, &|| {
-                let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
-                let mut local = Vec::new();
-                loop {
-                    let Some((ci, (bodies_c, leaves_c))) = work.lock().unwrap().next() else { break };
-                    local.push((ci, apply_slice(bodies_c, leaves_c, &mut buf)));
-                }
-                if !local.is_empty() {
-                    results.lock().unwrap().extend(local);
-                }
-            });
-            let mut parts = results.into_inner().unwrap();
-            parts.sort_unstable_by_key(|p| p.0);
-            let mut flat_got = Vec::with_capacity(n);
-            for (_, part) in parts {
-                flat_got.extend(part);
-            }
-            flat_got
-        };
-        flat.applied = Some(got);
+                .collect::<Vec<_>>()
+        });
+        let mut flat_got = Vec::with_capacity(flat.out.bodies.len());
+        for part in parts {
+            flat_got.extend(part);
+        }
+        flat.applied = Some(flat_got);
         flat.out.ms.push(("resolve: GPU body records onto the flat bodies, beside the tables [cpu, threads]", ms(t)));
     }
     Some((flat, leaf_rec))
@@ -335,7 +309,7 @@ fn take(
             }
         }
         let n_blocks = picked.len().div_ceil(TAKE_BLOCK);
-        let run_block = |bi: usize| -> Vec<Option<Body>> {
+        par_index_on(own, n_blocks, threads, |bi| {
             let sl = &picked[bi * TAKE_BLOCK..((bi + 1) * TAKE_BLOCK).min(picked.len())];
             let (mut taken_n, mut missed_n) = (0usize, 0usize);
             let mut out_blk = Vec::with_capacity(sl.len());
@@ -372,25 +346,7 @@ fn take(
                 p.record_counts(taken_n, missed_n);
             }
             out_blk
-        };
-        let n_th = threads.max(1).min(n_blocks.max(1));
-        if n_th == 1 {
-            (0..n_blocks).map(run_block).collect()
-        } else {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Vec<Option<Body>>>> =
-                (0..n_blocks).map(|_| Default::default()).collect();
-            on_threads(own, n_th, &|| {
-                loop {
-                    let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if b >= n_blocks {
-                        break;
-                    }
-                    *slots[b].lock().unwrap() = run_block(b);
-                }
-            });
-            slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
-        }
+        })
     });
     drop(span);
     let span = concorde_cpu::trace::span("prep: collect flat bodies");
@@ -488,19 +444,4 @@ fn move_kept(
     }
     // SAFETY: all `n` slots were written above (a panic in a worker propagates before this point).
     unsafe { out.set_len(n) };
-}
-
-/// The `use`s in blocks of every body, from its records (`Tables::add_block_uses`), made on a thread of its own while
-/// this one runs `f`. The thread only reads `dump`'s arrays (`Ro`).
-pub fn block_uses_beside<R>(br: &BodyRes, dump: &Dump<'_>, f: impl FnOnce() -> R) -> (super::BlockUses, R) {
-    let (dr, b) = (super::Ro(dump), super::Ro(br));
-    std::thread::scope(|s| {
-        let h = s.spawn(move || {
-            let (dump, br) = (dr, b);
-            let _sp = concorde_cpu::trace::span("tables: block uses from the body records (beside)");
-            super::facts_build::block_uses(Some(br.0), dump.0)
-        });
-        let r = f();
-        (h.join().expect("block uses thread"), r)
-    })
 }

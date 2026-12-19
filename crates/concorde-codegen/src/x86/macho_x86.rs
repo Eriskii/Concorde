@@ -11,13 +11,15 @@ use std::time::Instant;
 use concorde_cpu::shared_pool;
 use concorde_gpu::MetalContext;
 
-use crate::cpu::{CompileError, CpuTimes, par_chunks, sha256, write_file};
-use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget};
+use crate::cpu::{CompileError, CpuTimes, write_file};
+use crate::elf::{build_dwarf_cies, fde_byte_len, patch_lsda_offsets, write_eh_frame_section};
+use crate::ir::{ModuleBuf, Op, RelocTarget};
+use crate::libout::{Buf, align_up, build_chained_fixups, plan_macho_data, push_section, push_segment, write_adhoc_codesig};
 use crate::macho::check_ids;
-use crate::macho_fixups::{ImportTable, TLV_DESC, import_table, par_copy_bytes};
+use crate::macho_fixups::{import_table, par_copy_bytes};
 use crate::opcodes::*;
-use crate::strip::{Funcs, tlv_ranges};
-use crate::unwind::{R_DIFF, push_lsda_bounded, uleb_fixed};
+use crate::strip::Funcs;
+use crate::unwind::push_lsda_bounded;
 
 use super::gpu::{X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
 
@@ -25,14 +27,6 @@ const VM_BASE: u64 = 0x1_0000_0000;
 const PAGE4K: u64 = 0x1000;
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_SUBTYPE_X86_64_ALL: u32 = 3;
-
-fn align_up(v: u64, a: u64) -> u64 {
-    (v + a - 1) & !(a - 1)
-}
-
-fn align16(v: u32) -> u32 {
-    (v + 15) & !15
-}
 
 /// DWARF CFI instructions for one x86_64 `OP_PROLOGUE` op (code_align = 1, data_align = -8, rip = 16, rsp = 7, rbp = 6).
 pub(crate) fn x86_cfi_for_prologue(op: Op) -> &'static [u8] {
@@ -74,241 +68,6 @@ pub(crate) fn x86_cfi_for_prologue(op: Op) -> &'static [u8] {
         (TY_PTR, 4..=7) => FRAME_5,
         _ => STD_FRAME,
     }
-}
-
-/// Build x86_64 DWARF CIE 0 (`"zR"`) and optional CIE 1 (`"zPLR"`) for `.eh_frame`.
-/// Returns `(bytes, cie1_off, pers_field_off)`.
-pub(crate) fn build_x86_cies(has_personality: bool) -> (Vec<u8>, u32, u32) {
-    let mut b = Vec::with_capacity(64);
-    let c0_start = b.len();
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.push(1); // version
-    b.extend_from_slice(b"zR\0");
-    b.push(1); // code_alignment_factor = 1 (x86_64 byte instructions)
-    b.push(0x78); // data_alignment_factor = -8
-    b.push(16); // return_address_register = rip (16)
-    b.push(1); // aug_data_len = 1
-    b.push(0x1B); // FDE encoding: pcrel | sdata4
-    b.extend_from_slice(&[0x0C, 7, 8, 0x80 | 16, 1]); // def_cfa(rsp, 8); offset(rip, -8)
-    while (b.len() - c0_start) % 8 != 0 {
-        b.push(0);
-    }
-    let len0 = (b.len() - c0_start - 4) as u32;
-    b[c0_start..c0_start + 4].copy_from_slice(&len0.to_le_bytes());
-    if !has_personality {
-        return (b, 0, 0);
-    }
-    let c1_start = b.len();
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.push(1);
-    b.extend_from_slice(b"zPLR\0");
-    b.push(1);
-    b.push(0x78);
-    b.push(16);
-    b.push(7);
-    b.push(0x1B);
-    let pers_field_off = b.len() as u32;
-    b.extend_from_slice(&0i32.to_le_bytes());
-    b.push(0x1B);
-    b.push(0x1B);
-    b.extend_from_slice(&[0x0C, 7, 8, 0x80 | 16, 1]);
-    while (b.len() - c1_start) % 8 != 0 {
-        b.push(0);
-    }
-    let len1 = (b.len() - c1_start - 4) as u32;
-    b[c1_start..c1_start + 4].copy_from_slice(&len1.to_le_bytes());
-    (b, c1_start as u32, pers_field_off)
-}
-
-pub(crate) fn x86_fde_len(cfi: &[u8], has_lsda: bool) -> usize {
-    let raw = 4 + 4 + 4 + 4 + 1 + if has_lsda { 4 } else { 0 } + cfi.len();
-    align_up(raw as u64, 8) as usize
-}
-
-/// 4 KiB-page `__DATA` plan (rebases + Darwin TLV descriptors) for x86_64 Mach-O.
-struct DataPlan4K {
-    bytes: Vec<u8>,
-    total: u32,
-    tvars_off: u32,
-    tvars_size: u32,
-    tdata_off: u32,
-    tdata_size: u32,
-    tbss_off: u32,
-    tbss_size: u32,
-    /// `(at, next_stride4, Reloc)`
-    rebases: Vec<(u32, u32, Reloc)>,
-    page_start: Vec<u16>,
-    n_fixups: usize,
-}
-
-fn plan_data_4k(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> DataPlan4K {
-    let data_len = align16(m.data.len() as u32);
-    let tvars_off = data_len;
-    let tvars_size = m.tlvs.len() as u32 * TLV_DESC;
-    let tdata_off = align16(tvars_off + tvars_size);
-    let tdata_size = align16(m.tdata.len() as u32);
-    let tbss_off = tdata_off + tdata_size;
-    let tbss_size = align16(m.tbss_len);
-    let total = tbss_off + tbss_size;
-    let mut bytes = vec![0u8; total as usize];
-    par_copy_bytes(&mut bytes[..m.data.len()], &m.data);
-    par_copy_bytes(&mut bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()], &m.tdata);
-
-    let items = &m.data_items;
-    let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
-    let prune_items = !items.is_empty() && item_live.len() == items.len();
-    let item_dead = |o: u32| -> bool {
-        if !prune_items {
-            return false;
-        }
-        let Some(i) = items.partition_point(|x| x.0 <= o).checked_sub(1) else { return false };
-        o < items[i].0 + items[i].1 && !item_live[i]
-    };
-    let vfe_dead = funcs.map_or(&[][..], |f| &f.vfe_dead[..]);
-    let vfe_pruned = |r: &Reloc| {
-        !vfe_dead.is_empty() && matches!(r.target, RelocTarget::Func(_)) && vfe_dead.binary_search(&r.at).is_ok()
-    };
-    let tlv_live = funcs.map_or(&[][..], |f| &f.tlv_live[..]);
-    let tlv_spans: Vec<(u32, u32, usize)> =
-        if !m.tdata_relocs.is_empty() && !m.tlvs.is_empty() && tlv_live.len() == m.tlvs.len() {
-            tlv_ranges(m)
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, (lo, hi))| (lo < hi).then_some((lo, hi, i)))
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let tlv_dead = |o: u32| -> bool {
-        if tlv_spans.is_empty() {
-            return false;
-        }
-        let Some(k) = tlv_spans.partition_point(|x| x.0 <= o).checked_sub(1) else { return false };
-        o < tlv_spans[k].1 && !tlv_live[tlv_spans[k].2]
-    };
-
-    let mut all: Vec<Reloc> = m.relocs.iter().copied().filter(|r| !item_dead(r.at) && !vfe_pruned(r)).collect();
-    for r in &m.tdata_relocs {
-        if !tlv_dead(r.at) {
-            all.push(Reloc { at: tdata_off + r.at, ..*r });
-        }
-    }
-    let mut fx: Vec<(u32, bool, usize)> = Vec::with_capacity(all.len() + m.tlvs.len());
-    fx.extend(all.iter().enumerate().map(|(i, r)| (r.at, true, i)));
-    fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));
-    fx.sort_unstable();
-
-    let tlv_import = if m.tlvs.is_empty() {
-        0
-    } else {
-        m.imports.iter().position(|s| s == "__tlv_bootstrap").map_or(0, |i| it.ordinal[i]) as u64
-    };
-    let tls_base = if m.tdata.is_empty() { tbss_off } else { tdata_off };
-    let pages = total.max(1).div_ceil(PAGE4K as u32) as usize;
-    let mut page_start = vec![0xFFFFu16; pages];
-    let mut rebases = Vec::with_capacity(all.len());
-    for (k, &(at, is_rebase, idx)) in fx.iter().enumerate() {
-        let page = (at / PAGE4K as u32) as usize;
-        if page_start[page] == 0xFFFF {
-            page_start[page] = (at % PAGE4K as u32) as u16;
-        }
-        let next = match fx.get(k + 1) {
-            Some(&(nat, ..)) if nat / PAGE4K as u32 == at / PAGE4K as u32 => (nat - at) / 4,
-            _ => 0,
-        };
-        if is_rebase {
-            rebases.push((at, next, all[idx]));
-        } else {
-            let t = m.tlvs[idx];
-            let entry = tlv_import | (next as u64) << 51 | (1u64 << 63);
-            let a = at as usize;
-            bytes[a..a + 8].copy_from_slice(&entry.to_le_bytes());
-            let off = if t.zero { tbss_off - tls_base + t.off } else { tdata_off - tls_base + t.off };
-            bytes[a + 16..a + 24].copy_from_slice(&(off as u64).to_le_bytes());
-        }
-    }
-    DataPlan4K {
-        bytes,
-        total,
-        tvars_off,
-        tvars_size,
-        tdata_off,
-        tdata_size,
-        tbss_off,
-        tbss_size,
-        rebases,
-        page_start,
-        n_fixups: fx.len(),
-    }
-}
-
-struct Buf(Vec<u8>);
-impl Buf {
-    fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn be32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_be_bytes());
-    }
-    fn be64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_be_bytes());
-    }
-    fn name16(&mut self, s: &str) {
-        let mut a = [0u8; 16];
-        let b = s.as_bytes();
-        a[..b.len().min(16)].copy_from_slice(&b[..b.len().min(16)]);
-        self.0.extend_from_slice(&a);
-    }
-    fn cstr_pad(&mut self, s: &str, len: usize) {
-        let b = s.as_bytes();
-        let n = b.len().min(len.saturating_sub(1));
-        self.0.extend_from_slice(&b[..n]);
-        self.0.resize(self.0.len() + len - n, 0);
-    }
-    fn pad_to(&mut self, a: usize) {
-        let rem = self.0.len() % a;
-        if rem != 0 {
-            self.0.resize(self.0.len() + a - rem, 0);
-        }
-    }
-}
-
-fn push_segment(b: &mut Buf, name: &str, vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64, prot: u32, nsect: u32, flags: u32) {
-    b.u32(0x19); // LC_SEGMENT_64
-    b.u32(72 + 80 * nsect);
-    b.name16(name);
-    b.u64(vmaddr);
-    b.u64(vmsize);
-    b.u64(fileoff);
-    b.u64(filesize);
-    b.u32(prot);
-    b.u32(prot);
-    b.u32(nsect);
-    b.u32(flags);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_section(b: &mut Buf, sect: &str, seg: &str, addr: u64, size: u64, off: u32, align: u32, flags: u32) {
-    b.name16(sect);
-    b.name16(seg);
-    b.u64(addr);
-    b.u64(size);
-    b.u32(off);
-    b.u32(align);
-    b.u32(0); // reloff
-    b.u32(0); // nreloc
-    b.u32(flags);
-    b.u32(0);
-    b.u32(0);
-    b.u32(0);
 }
 
 /// Compile `m` to a signed `x86_64-apple-darwin` Mach-O executable (on Metal GPU when `gpu` is `Some`, else CPU twin).
@@ -404,17 +163,17 @@ pub fn compile_macho_inner(
             }
         }
     }
-    let (cie_bytes, cie1_off, pers_field_off) = build_x86_cies(has_pers);
+    let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(true, has_pers);
     let mut eh_frame_size = cie_bytes.len();
     let mut fde_offs = Vec::with_capacity(live_fns.len());
     for lf in &live_fns {
         fde_offs.push(eh_frame_size as u32);
-        eh_frame_size += x86_fde_len(x86_cfi_for_prologue(lf.3), has_pers && lf.4 != u32::MAX);
+        eh_frame_size += fde_byte_len(x86_cfi_for_prologue(lf.3), has_pers && lf.4 != u32::MAX);
     }
     eh_frame_size += 4; // 0 terminator
 
     let it = import_table(m);
-    let dplan = plan_data_4k(m, &it, fr);
+    let dplan = plan_macho_data(m, &it, fr, PAGE4K as u32);
 
     // 3. Mach-O header & segment layout (4 KiB pages!).
     let ro_present = !m.rodata.is_empty();
@@ -445,8 +204,8 @@ pub fn compile_macho_inner(
     let data_seg_size = align_up((dplan.total as u64).max(1), PAGE4K);
     let le_off = data_off + data_seg_size;
 
-    // Build chained fixups blob (with exact `got_off` and `data_off` already known!).
-    let fixups = build_chained_fixups_4k(m, &dplan, &it, got_pages as u32, got_off, data_off);
+    // Build chained fixups blob (5 segments: 0=__PAGEZERO, 1=__TEXT, 2=__DATA_CONST, 3=__DATA, 4=__LINKEDIT; `DYLD_CHAINED_PTR_64 = 2`).
+    let fixups = build_chained_fixups(m, &dplan, &it, PAGE4K as u16, 5, 2, 3, 2, got_pages as u16, got_off, data_off);
 
     // Build local symbol table (`LC_SYMTAB`).
     let mut syms_nlist = Vec::new();
@@ -632,67 +391,34 @@ pub fn compile_macho_inner(
     par_copy_bytes(&mut out[ro_off as usize..ro_off as usize + m.rodata.len()], &m.rodata);
 
     // Unwind: `__gcc_except_tab` + `__eh_frame`
-    let op_byte = |i: u32| -> u32 {
-        plan.op_byte_off.get(i as usize).copied().unwrap_or(plan.total_bytes)
+    let op_byte = |i: u32| -> u64 {
+        plan.op_byte_off.get(i as usize).copied().unwrap_or(plan.total_bytes) as u64
     };
     if !lsda.is_empty() {
-        for rec in &lsda_recs {
-            let pos = rec[0] as usize;
-            let kind = rec[1] & 0xFF;
-            let width = (rec[1] >> 8) as usize;
-            if kind == R_DIFF {
-                let d = (op_byte(rec[2]) as u64).saturating_sub(op_byte(rec[3]) as u64);
-                uleb_fixed(&mut lsda[pos..], d, width);
-            }
-        }
+        patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte);
         out[lsda_off as usize..lsda_off as usize + lsda.len()].copy_from_slice(&lsda);
     }
-    {
-        let eh = &mut out[eh_off as usize..eh_off as usize + eh_frame_size];
-        let eh_vaddr = VM_BASE + eh_off;
-        let lsda_vaddr = VM_BASE + lsda_off;
-        eh[..cie_bytes.len()].copy_from_slice(&cie_bytes);
-        if let Some((pers_fn, _)) = m.personality {
-            let pers_vaddr = VM_BASE + text_off + plan.func_byte_off[pers_fn.0 as usize] as u64;
-            let rel = (pers_vaddr as i64 - (eh_vaddr + pers_field_off as u64) as i64) as i32;
-            let po = pers_field_off as usize;
-            eh[po..po + 4].copy_from_slice(&rel.to_le_bytes());
-        }
-        for (idx, lf) in live_fns.iter().enumerate() {
+    write_eh_frame_section(
+        &mut out[eh_off as usize..eh_off as usize + eh_frame_size],
+        &cie_bytes,
+        cie1_off,
+        pers_field_off,
+        m.personality.map(|(f, _)| VM_BASE + text_off + plan.func_byte_off[f.0 as usize] as u64),
+        VM_BASE + eh_off,
+        VM_BASE + lsda_off,
+        &fde_offs,
+        live_fns.iter().enumerate().map(|(idx, lf)| {
             let s_b = op_byte(lf.0);
-            let e_b = live_fns.get(idx + 1).map_or(plan.total_bytes, |next| op_byte(next.0));
-            let fn_vaddr = VM_BASE + text_off + s_b as u64;
-            let fn_len = e_b.saturating_sub(s_b);
-            let fde_off = fde_offs[idx] as usize;
-            let has_lsda = has_pers && lf.4 != u32::MAX;
-            let cfi = x86_cfi_for_prologue(lf.3);
-            let total = x86_fde_len(cfi, has_lsda);
-            eh[fde_off..fde_off + 4].copy_from_slice(&((total - 4) as u32).to_le_bytes());
-            let cie_ptr = (fde_off as u32 + 4) - if has_lsda { cie1_off } else { 0 };
-            eh[fde_off + 4..fde_off + 8].copy_from_slice(&cie_ptr.to_le_bytes());
-            let pc_rel = (fn_vaddr as i64 - (eh_vaddr + fde_off as u64 + 8) as i64) as i32;
-            eh[fde_off + 8..fde_off + 12].copy_from_slice(&pc_rel.to_le_bytes());
-            eh[fde_off + 12..fde_off + 16].copy_from_slice(&fn_len.to_le_bytes());
-            let mut p = fde_off + 16;
-            if has_lsda {
-                eh[p] = 4;
-                p += 1;
-                let lsda_rel = ((lsda_vaddr + lf.4 as u64) as i64 - (eh_vaddr + p as u64) as i64) as i32;
-                eh[p..p + 4].copy_from_slice(&lsda_rel.to_le_bytes());
-                p += 4;
-            } else {
-                eh[p] = 0;
-                p += 1;
-            }
-            eh[p..p + cfi.len()].copy_from_slice(cfi);
-        }
-    }
+            let e_b = live_fns.get(idx + 1).map_or(plan.total_bytes as u64, |next| op_byte(next.0));
+            (VM_BASE + text_off + s_b, e_b.saturating_sub(s_b), lf.3, lf.4)
+        }),
+        true,
+    );
 
     // GOT chained bind entries (512 entries per 4 KiB page, stride 4 -> next = 2)
     const GOT_PER_PAGE_4K: usize = (PAGE4K / 8) as usize;
     for (i, &ord) in it.ordinal.iter().enumerate() {
-        let last_in_page = i + 1 == it.ordinal.len() || (i + 1) % GOT_PER_PAGE_4K == 0;
-        let next: u64 = if last_in_page { 0 } else { 2 };
+        let next: u64 = if i + 1 == it.ordinal.len() || (i + 1) % GOT_PER_PAGE_4K == 0 { 0 } else { 2 };
         let entry = (ord as u64) | (next << 51) | (1u64 << 63);
         let at = got_off as usize + 8 * i;
         out[at..at + 8].copy_from_slice(&entry.to_le_bytes());
@@ -720,51 +446,12 @@ pub fn compile_macho_inner(
     }
     let st0 = (le_off + str_off_in_le) as usize;
     out[st0..st0 + syms_str.len()].copy_from_slice(&syms_str);
-
-    let mut cd = Buf(Vec::with_capacity(20 + hash_off as usize));
-    cd.be32(0xFADE_0CC0);
-    cd.be32(sb_len as u32);
-    cd.be32(1);
-    cd.be32(0);
-    cd.be32(20);
-    cd.be32(0xFADE_0C02);
-    cd.be32(cd_len as u32);
-    cd.be32(0x0002_0400);
-    cd.be32(0x0002_0002);
-    cd.be32(hash_off);
-    cd.be32(88);
-    cd.be32(0);
-    cd.be32(nslots as u32);
-    cd.be32(sig_off as u32);
-    cd.0.extend_from_slice(&[32, 2, 0, 12]);
-    for _ in 0..4 {
-        cd.be32(0);
-    }
-    cd.be64(0);
-    cd.be64(0);
-    cd.be64(text_seg_size);
-    cd.be64(1);
-    cd.cstr_pad(std::str::from_utf8(ident_trunc).unwrap_or("concorde_x86"), (hash_off - 88) as usize);
-    out[sig_off as usize..sig_off as usize + cd.0.len()].copy_from_slice(&cd.0);
     tm.layout_image_ms = t_lay.elapsed().as_secs_f64() * 1e3;
 
     // Parallel SHA-256 code-signature hashing
     let t_sha = Instant::now();
-    let hash_base = sig_off as usize + 20 + hash_off as usize;
-    let out_base = out.as_mut_ptr() as usize;
-    let sha_chunk = (nslots as usize).div_ceil(pool.threads() * 8).clamp(16, 128);
-    par_chunks(pool, nslots as usize, sha_chunk, &|lo, hi| {
-        for g in lo..hi {
-            let start = g * 4096;
-            let end = (start + 4096).min(sig_off as usize);
-            // SAFETY: reads `[0..sig_off)` (immutable) and writes disjoint 32-byte slot at `hash_base + 32*g`.
-            let bytes = unsafe { std::slice::from_raw_parts((out_base as *const u8).add(start), end - start) };
-            let h = sha256(bytes);
-            unsafe {
-                std::ptr::copy_nonoverlapping(h.as_ptr(), (out_base as *mut u8).add(hash_base + 32 * g), 32);
-            }
-        }
-    });
+    let ident_str = std::str::from_utf8(ident_trunc).unwrap_or("concorde_x86");
+    write_adhoc_codesig(pool, &mut out, sig_off, hash_off, nslots as usize, text_seg_size, 1, ident_str);
     tm.sha_ms = t_sha.elapsed().as_secs_f64() * 1e3;
 
     tm.file_bytes = file_size;
@@ -780,79 +467,4 @@ pub fn compile_macho_inner(
     tm.write_ms = t_wr.elapsed().as_secs_f64() * 1e3;
     tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     Ok((ret, tm))
-}
-
-fn build_chained_fixups_4k(
-    m: &ModuleBuf,
-    d: &DataPlan4K,
-    it: &ImportTable<'_>,
-    got_pages: u32,
-    got_off: u64,
-    data_off: u64,
-) -> Vec<u8> {
-    let n = m.imports.len() as u32;
-    let n_names = it.names.len() as u32;
-    let mut syms = Vec::new();
-    let mut offs = Vec::new();
-    for s in &it.names {
-        offs.push(syms.len() as u32);
-        syms.extend_from_slice(s.as_bytes());
-        syms.push(0);
-    }
-    let starts = 32u32;
-    let got_starts = 24u32;
-    let got_len = if n > 0 { (22 + 2 * got_pages + 7) & !7 } else { 0 };
-    let data_starts = got_starts + got_len;
-    let data_len = if d.n_fixups > 0 { (22 + 2 * d.page_start.len() as u32 + 7) & !7 } else { 0 };
-    let imports = starts + data_starts + data_len;
-    let symbols = imports + 4 * n_names;
-    let mut w = Buf(Vec::with_capacity(symbols as usize + syms.len() + 16));
-    w.u32(0); // fixups_version
-    w.u32(starts);
-    w.u32(imports);
-    w.u32(symbols);
-    w.u32(n_names);
-    w.u32(1); // DYLD_CHAINED_IMPORT
-    w.u32(0);
-    w.u32(0);
-    w.u32(5); // seg_count
-    for i in 0..5u32 {
-        w.u32(match i {
-            2 if n > 0 => got_starts,
-            3 if d.n_fixups > 0 => data_starts,
-            _ => 0,
-        });
-    }
-    if n > 0 {
-        w.u32(got_len);
-        w.u16(PAGE4K as u16);
-        w.u16(2); // DYLD_CHAINED_PTR_64
-        w.u64(got_off);
-        w.u32(0);
-        w.u16(got_pages as u16);
-        for _ in 0..got_pages {
-            w.u16(0);
-        }
-        w.pad_to(8);
-    }
-    if d.n_fixups > 0 {
-        w.u32(data_len);
-        w.u16(PAGE4K as u16);
-        w.u16(2); // DYLD_CHAINED_PTR_64
-        w.u64(data_off);
-        w.u32(0);
-        w.u16(d.page_start.len() as u16);
-        for &p in &d.page_start {
-            w.u16(p);
-        }
-        w.pad_to(8);
-    }
-    debug_assert_eq!(w.0.len() as u32, imports);
-    for (&o, s) in offs.iter().zip(&it.names) {
-        let lib = m.import_lib.get(*s).copied().unwrap_or(1) as u32;
-        w.u32(lib | (o << 9));
-    }
-    w.0.extend_from_slice(&syms);
-    w.pad_to(8);
-    w.0
 }

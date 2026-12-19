@@ -34,6 +34,12 @@ impl<T> SyncSlotPtr<T> {
     }
 
     #[inline]
+    pub(crate) unsafe fn init(&self, i: usize, v: T) {
+        // SAFETY: caller guarantees `i` is in bounds, uninitialized, and exclusively owned by this worker.
+        unsafe { self.0.add(i).write(v) };
+    }
+
+    #[inline]
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn get_mut(&self, i: usize) -> &mut T {
         // SAFETY: caller guarantees `i` is in bounds and no other thread accesses slot `i` concurrently.
@@ -98,6 +104,43 @@ impl Expander {
     /// jobs of work are not worth waking the pool (as `par`).
     pub(crate) fn par_each(&self, n: usize, weight: usize, f: impl Fn(usize) + Sync) {
         Self::par_each_on(self.pool, n, weight, f);
+    }
+
+    /// Maps `0..n` in blocks of `block` items across the pool (or serially if `weight < PAR_MIN`), giving each block
+    /// its own state `init()`.
+    pub(crate) fn par_map_blocks_with<R: Send, S>(
+        &self,
+        n: usize,
+        block: usize,
+        weight: usize,
+        init: impl Fn() -> S + Sync,
+        f: impl Fn(&mut S, usize) -> R + Sync,
+    ) -> Vec<R> {
+        let mut out: Vec<R> = Vec::with_capacity(n);
+        let ptr = SyncSlotPtr::new(out.as_mut_ptr());
+        self.par_each(n.div_ceil(block), weight, |b| {
+            let lo = b * block;
+            let hi = (lo + block).min(n);
+            let mut st = init();
+            for i in lo..hi {
+                // SAFETY: block `b` exclusively owns uninitialized slots `lo..hi` in `out`'s reserved capacity.
+                unsafe { ptr.init(i, f(&mut st, i)) };
+            }
+        });
+        // SAFETY: every slot in `0..n` was initialized by exactly one block above.
+        unsafe { out.set_len(n) };
+        out
+    }
+
+    /// Maps `0..n` in blocks of `block` items across the pool (or serially if `weight < PAR_MIN`).
+    pub(crate) fn par_map_blocks<R: Send>(
+        &self,
+        n: usize,
+        block: usize,
+        weight: usize,
+        f: impl Fn(usize) -> R + Sync,
+    ) -> Vec<R> {
+        self.par_map_blocks_with(n, block, weight, || (), |_, i| f(i))
     }
 
     /// Matches and transcribes every job (no token is written); `defer` leaves template bodies out (`ExpandOptions`).

@@ -5,31 +5,17 @@ use super::emit::*;
 use super::*;
 use crate::cfg::CfgCx;
 
-fn strip_invis(ex: &Expander, mut lo: usize, mut hi: usize) -> (usize, usize) {
-    while hi > lo + 1
-        && ex.toks.kind[lo] == kind::OPEN_PAREN
-        && ex.toks.flags[lo] & F_INVIS != 0
-        && ex.toks.kind[hi - 1] == kind::CLOSE_PAREN
-        && ex.toks.flags[hi - 1] & F_INVIS != 0
-        && group_end(&ex.toks.view(), lo, hi) == hi - 1
-    {
-        lo += 1;
-        hi -= 1;
-    }
-    (lo, hi)
-}
-
 fn int_text(text: &[u8]) -> String {
     // Value as rustc prints it: no suffix, no separators, decimal.
     let s: String = String::from_utf8_lossy(text).replace('_', "");
     let (digits, radix) = if let Some(r) = s.strip_prefix("0x") {
-        (r.to_string(), 16)
+        (r, 16)
     } else if let Some(r) = s.strip_prefix("0o") {
-        (r.to_string(), 8)
+        (r, 8)
     } else if let Some(r) = s.strip_prefix("0b") {
-        (r.to_string(), 2)
+        (r, 2)
     } else {
-        (s.clone(), 10)
+        (s.as_str(), 10)
     };
     let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
     u128::from_str_radix(&digits[..end], radix).map(|v| v.to_string()).unwrap_or(s)
@@ -37,7 +23,7 @@ fn int_text(text: &[u8]) -> String {
 
 /// The string `concat!` and friends make of one argument (a literal or a nested builtin call).
 pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
-    let (lo, hi) = strip_invis(ex, lo, hi);
+    let (lo, hi) = ex.strip_invis_parens(lo, hi);
     if lo >= hi {
         return Err("expected a literal".into());
     }
@@ -89,7 +75,7 @@ type CallPath = (Vec<(u32, u32)>, bool, usize);
 
 /// The call `[::] seg (:: seg)* ! (..)` that tokens `lo..hi` are: its path's `(name, token)` segments (`$crate`
 /// included), whether it starts with `::`, and its opening delimiter.
-fn call_path(ex: &Expander, lo: usize, hi: usize) -> Option<CallPath> {
+pub(crate) fn call_path(ex: &Expander, lo: usize, hi: usize) -> Option<CallPath> {
     let t = &ex.toks;
     let colons =
         |i: usize| i + 1 < hi && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.aux[i + 1] == b':' as u32;
@@ -115,7 +101,7 @@ fn call_path(ex: &Expander, lo: usize, hi: usize) -> Option<CallPath> {
 /// The bytes `concat_bytes!` makes of one argument: a byte or byte string literal, an array of byte and integer
 /// literals (`[68, b'E', 70]`, `[73u8; 3]`), or a nested `concat_bytes!` call.
 fn arg_bytes(ex: &Expander, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(), String> {
-    let (lo, hi) = strip_invis(ex, lo, hi);
+    let (lo, hi) = ex.strip_invis_parens(lo, hi);
     if lo >= hi {
         return Err("expected a byte literal".into());
     }
@@ -154,8 +140,8 @@ fn arg_bytes(ex: &Expander, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(
         let parts = split_commas(t, lo + 1, hi - 1);
         // `[x; n]`
         if let Some(semi) = (lo + 1..hi - 1).find(|&i| t.kind[i] == kind::PUNCT && t.aux[i] == b';' as u32) {
-            let (a, b) = strip_invis(ex, lo + 1, semi);
-            let (c, d) = strip_invis(ex, semi + 1, hi - 1);
+            let (a, b) = ex.strip_invis_parens(lo + 1, semi);
+            let (c, d) = ex.strip_invis_parens(semi + 1, hi - 1);
             if b != a + 1 || d != c + 1 || t.kind[c] != kind::LIT_INT {
                 return Err("expected `[byte; count]`".into());
             }
@@ -165,7 +151,7 @@ fn arg_bytes(ex: &Expander, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(
             return Ok(());
         }
         for (a, b) in parts {
-            let (a, b) = strip_invis(ex, a, b);
+            let (a, b) = ex.strip_invis_parens(a, b);
             if b != a + 1 {
                 return Err("expected a byte literal or an integer literal".into());
             }

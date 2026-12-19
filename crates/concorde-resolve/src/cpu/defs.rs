@@ -12,6 +12,23 @@ pub(super) fn crate_of(input: &ResolveInput, node: u32) -> u32 {
     input.crates.iter().position(|c| node >= c.node_lo && node < c.node_hi).map_or(NONE, |c| c as u32)
 }
 
+pub(super) fn pnode_def(a: &Arena, input: &ResolveInput, def_of: &[u32], pn: u32) -> u32 {
+    if pn == NONE {
+        NONE
+    } else if a.kind(pn) == k::FILE as u32 {
+        if input.crates.iter().any(|c| c.root_node == pn) {
+            def_of[pn as usize]
+        } else {
+            match input.mod_files.binary_search_by_key(&pn, |m| m.file_node) {
+                Ok(j) => def_of[input.mod_files[j].decl_node as usize],
+                Err(_) => NONE,
+            }
+        }
+    } else {
+        def_of[pn as usize]
+    }
+}
+
 /// Defs, containers and visibilities.
 pub fn defs(a: &Arena, input: &ResolveInput, s: &Scan) -> Tables {
     let w = &input.wk.syms;
@@ -29,36 +46,12 @@ pub fn defs(a: &Arena, input: &ResolveInput, s: &Scan) -> Tables {
             k::UNION => dk::UNION,
             k::ENUM => dk::ENUM,
             k::VARIANT => dk::VARIANT,
-            k::TRAIT => {
-                if fl & k::F_ALIAS != 0 {
-                    dk::TRAIT_ALIAS
-                } else {
-                    dk::TRAIT
-                }
-            }
-            k::TYPE_ALIAS => {
-                if assoc {
-                    dk::ASSOC_TY
-                } else if pk == k::EXTERN_BLOCK as u32 {
-                    dk::FOREIGN_TY
-                } else {
-                    dk::TY_ALIAS
-                }
-            }
-            k::FN => {
-                if assoc {
-                    dk::ASSOC_FN
-                } else {
-                    dk::FN
-                }
-            }
-            k::CONST => {
-                if assoc {
-                    dk::ASSOC_CONST
-                } else {
-                    dk::CONST
-                }
-            }
+            k::TRAIT => if fl & k::F_ALIAS != 0 { dk::TRAIT_ALIAS } else { dk::TRAIT },
+            k::TYPE_ALIAS if assoc => dk::ASSOC_TY,
+            k::TYPE_ALIAS if pk == k::EXTERN_BLOCK as u32 => dk::FOREIGN_TY,
+            k::TYPE_ALIAS => dk::TY_ALIAS,
+            k::FN => if assoc { dk::ASSOC_FN } else { dk::FN },
+            k::CONST => if assoc { dk::ASSOC_CONST } else { dk::CONST },
             k::STATIC => dk::STATIC,
             k::IMPL => {
                 name = NONE;
@@ -105,24 +98,10 @@ pub fn defs(a: &Arena, input: &ResolveInput, s: &Scan) -> Tables {
         });
     }
     // Parents.
-    let roots: Vec<u32> = input.crates.iter().map(|c| c.root_node).collect();
     for d in 0..t.defs.len() {
         let i = t.defs[d].node;
         let pn = s.items.binary_search_by_key(&i, |it| it.node).map(|x| s.items[x].pnode).unwrap_or(NONE);
-        t.defs[d].parent = if pn == NONE {
-            NONE
-        } else if a.kind(pn) == k::FILE as u32 {
-            if roots.contains(&pn) {
-                def_of[pn as usize]
-            } else {
-                match input.mod_files.binary_search_by_key(&pn, |m| m.file_node) {
-                    Ok(j) => def_of[input.mod_files[j].decl_node as usize],
-                    Err(_) => NONE,
-                }
-            }
-        } else {
-            def_of[pn as usize]
-        };
+        t.defs[d].parent = pnode_def(a, input, &def_of, pn);
     }
     // Containers, modules.
     for d in 0..t.defs.len() {

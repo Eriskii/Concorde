@@ -5,11 +5,13 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use rustc_abi::ExternAbi;
 use rustc_hir::Safety;
-use rustc_middle::ty::{self, GenericArg, GenericArgsRef, Instance, InstanceKind, ShimKind, Ty, TypeVisitableExt};
+use rustc_middle::ty::{self, GenericArg, GenericArgsRef, Instance, InstanceKind, ShimKind, Ty};
 
 use super::ctx::Cx;
 use super::instances::guarded;
+use super::ty::{closure_kind_str, is_concrete, norm_mono};
 
 type Fields = Vec<(&'static str, String)>;
 
@@ -39,7 +41,7 @@ impl<'tcx> Closures<'tcx> {
                 _ => continue,
             };
             walk.skip_current_subtree();
-            if matches!(t.kind(), ty::Closure(..) | ty::CoroutineClosure(..)) && concrete(t) && self.found.insert(t) {
+            if matches!(t.kind(), ty::Closure(..) | ty::CoroutineClosure(..)) && is_concrete(t) && self.found.insert(t) {
                 self.todo.push(t);
             }
             for p in parent {
@@ -90,27 +92,16 @@ impl<'tcx> Closures<'tcx> {
     /// future resolves to) and `upvars` (the tupled capture types).
     fn describe(&mut self, cx: &Cx<'tcx>, t: Ty<'tcx>) -> Option<Fields> {
         let tcx = cx.tcx;
-        fn norm<'tcx, T: ty::TypeFoldable<ty::TyCtxt<'tcx>>>(tcx: ty::TyCtxt<'tcx>, v: T) -> Option<T> {
-            let env = ty::TypingEnv::fully_monomorphized();
-            tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(v)).ok()
-        }
-        let (kind, tupled_inputs, output, unsafe_, upvars, is_async) = match *t.kind() {
+        let (kind, tupled_inputs, output, safety, upvars, is_async) = match *t.kind() {
             ty::Closure(_, args) => {
                 let c = args.as_closure();
-                let sig = norm(tcx, c.sig())?.skip_binder();
-                (
-                    c.kind_ty(),
-                    sig.inputs()[0],
-                    sig.output(),
-                    sig.safety() == Safety::Unsafe,
-                    c.tupled_upvars_ty(),
-                    false,
-                )
+                let sig = norm_mono(tcx, c.sig())?.skip_binder();
+                (c.kind_ty(), sig.inputs()[0], sig.output(), sig.safety(), c.tupled_upvars_ty(), false)
             }
             ty::CoroutineClosure(_, args) => {
                 let c = args.as_coroutine_closure();
-                let sig = norm(tcx, c.coroutine_closure_sig())?.skip_binder();
-                (c.kind_ty(), sig.tupled_inputs_ty, sig.return_ty, false, c.tupled_upvars_ty(), true)
+                let sig = norm_mono(tcx, c.coroutine_closure_sig())?.skip_binder();
+                (c.kind_ty(), sig.tupled_inputs_ty, sig.return_ty, Safety::Safe, c.tupled_upvars_ty(), true)
             }
             _ => return None,
         };
@@ -118,32 +109,16 @@ impl<'tcx> Closures<'tcx> {
             ty::Tuple(ts) => ts.iter().collect(),
             _ => vec![tupled_inputs],
         };
-        let (output, upvars) = (norm(tcx, output)?, norm(tcx, upvars)?);
+        let (output, upvars) = (norm_mono(tcx, output)?, norm_mono(tcx, upvars)?);
         for t in inputs.iter().copied().chain([output, upvars]) {
             self.scan(t.into());
         }
-        let kind = match kind.to_opt_closure_kind()? {
-            ty::ClosureKind::Fn => "Fn",
-            ty::ClosureKind::FnMut => "FnMut",
-            ty::ClosureKind::FnOnce => "FnOnce",
-        };
+        let kind = closure_kind_str(kind.to_opt_closure_kind()?);
         let mut p = cx.printer(false);
-        p.out.push_str(match (is_async, unsafe_) {
-            (true, _) => "async fn(",
-            (false, true) => "unsafe fn(",
-            (false, false) => "fn(",
-        });
-        p.ty_list(&inputs);
-        p.out.push(')');
-        if !output.is_unit() {
-            p.out.push_str(" -> ");
-            p.ty(output);
+        if is_async {
+            p.out.push_str("async ");
         }
+        p.fn_sig_parts(safety, ExternAbi::Rust, &inputs, false, output);
         Some(vec![("kind", kind.into()), ("sig", p.out), ("upvars", cx.ty(upvars))])
     }
-}
-
-/// A closure type usable in a concrete record: no params, inference variables or errors.
-fn concrete(t: Ty<'_>) -> bool {
-    !(t.has_param() || t.has_infer() || t.has_placeholders() || t.has_escaping_bound_vars() || t.references_error())
 }

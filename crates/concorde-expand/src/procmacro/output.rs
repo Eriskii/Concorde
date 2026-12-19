@@ -181,6 +181,12 @@ impl Expander {
         let mut open: Vec<(u8, bool)> = Vec::with_capacity(16);
         let mut scratch = String::with_capacity(64);
         let mut last_ext: (u32, Option<PmSpan>) = (u32::MAX, None);
+        let intern_sym = |syms: &mut Symbols, src: &mut Source, j: usize, bytes: &[u8]| {
+            pre_syms
+                .and_then(|ps| ps.get(j).copied())
+                .filter(|&id| id != NO_SYM)
+                .unwrap_or_else(|| syms.intern(src, bytes))
+        };
         for (j, t) in toks.iter().enumerate() {
             let ctx = t.span.ctx;
             let next_op = toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);
@@ -190,10 +196,7 @@ impl Expander {
                         let (lo, hi) = pm_text_in(src, pm.as_deref_mut(), t.span, "$crate", t.spacing, &mut last_ext);
                         push_tok!(kind::IDENT, 0, lo, hi, DOLLAR_CRATE, ctx);
                     } else {
-                        let aux = match pre_syms.and_then(|ps| ps.get(j).copied()).filter(|&id| id != NO_SYM) {
-                            Some(id) => id,
-                            None => syms.intern(src, t.text.as_bytes()),
-                        };
+                        let aux = intern_sym(syms, src, j, t.text.as_bytes());
                         let (lo, hi) = if t.raw {
                             scratch.clear();
                             scratch.push_str("r#");
@@ -206,10 +209,7 @@ impl Expander {
                     }
                 }
                 tag::LIFETIME => {
-                    let aux = match pre_syms.and_then(|ps| ps.get(j).copied()).filter(|&id| id != NO_SYM) {
-                        Some(id) => id,
-                        None => syms.intern(src, t.text.as_bytes()),
-                    };
+                    let aux = intern_sym(syms, src, j, t.text.as_bytes());
                     scratch.clear();
                     scratch.push_str(if t.raw { "'r#" } else { "'" });
                     scratch.push_str(&t.text);
@@ -225,13 +225,7 @@ impl Expander {
                     }
                     scratch.clear();
                     write_lit_text(&mut scratch, t.kind, t.hashes, sym, t.suffix.as_deref());
-                    let aux = match &t.suffix {
-                        Some(x) => match pre_syms.and_then(|ps| ps.get(j).copied()).filter(|&id| id != NO_SYM) {
-                            Some(id) => id,
-                            None => syms.intern(src, x.as_bytes()),
-                        },
-                        None => NO_SYM,
-                    };
+                    let aux = t.suffix.as_ref().map_or(NO_SYM, |x| intern_sym(syms, src, j, x.as_bytes()));
                     let (lo, hi) = pm_text_in(src, pm.as_deref_mut(), t.span, &scratch, t.spacing, &mut last_ext);
                     push_tok!(tok_kind(t.kind), 0, lo, hi, aux, ctx);
                 }

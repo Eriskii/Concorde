@@ -240,6 +240,20 @@ impl ProcMacros {
     pub fn ext_site(&self, lo: u32) -> Option<u32> {
         self.ext_span(lo).map(|s| s.lo)
     }
+
+    fn register_decls(&mut self, stub: u16, decls: &[PmDecl], syms: &mut crate::tok::Symbols, src: &mut crate::tok::Source) {
+        self.stub_min = self.stub_min.min(stub);
+        self.stub_max = self.stub_max.max(stub);
+        for (idx, d) in decls.iter().enumerate() {
+            let s = syms.intern(src, d.name.as_bytes());
+            self.decl_idx.entry((stub, s)).or_insert(idx);
+            match d.kind {
+                ATTR => self.attr_names.insert(s),
+                DERIVE => self.derive_names.insert(s),
+                _ => true,
+            };
+        }
+    }
 }
 
 impl crate::driver::Expander {
@@ -251,48 +265,34 @@ impl crate::driver::Expander {
         }
         self.pm.as_ref().and_then(|p| p.ext_site(lo)).unwrap_or(lo)
     }
-}
 
-impl crate::driver::Expander {
     /// Turns on proc macros: `crates` are the stub crates (expander crate id) and their macros. Before `start`.
     pub fn pm_setup(
         &mut self,
         host: std::sync::Arc<std::sync::Mutex<Box<dyn PmHost>>>,
         crates: FxMap<u16, Vec<PmDecl>>,
     ) {
-        let mut attr_names = FxSet::default();
-        let mut derive_names = FxSet::default();
-        let mut decl_idx = FxMap::default();
-        let (mut stub_min, mut stub_max) = (u16::MAX, 0u16);
-        let mut ids: Vec<u16> = crates.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            stub_min = stub_min.min(id);
-            stub_max = stub_max.max(id);
-            for (idx, d) in crates[&id].iter().enumerate() {
-                let s = self.syms.intern(&mut self.src, d.name.as_bytes());
-                decl_idx.entry((id, s)).or_insert(idx);
-                match d.kind {
-                    ATTR => attr_names.insert(s),
-                    DERIVE => derive_names.insert(s),
-                    _ => true,
-                };
-            }
-        }
-        self.pm = Some(Box::new(ProcMacros {
+        let mut pm = ProcMacros {
             host,
             crates,
-            stub_min,
-            stub_max,
-            decl_idx,
-            attr_names,
-            derive_names,
+            stub_min: u16::MAX,
+            stub_max: 0,
+            decl_idx: FxMap::default(),
+            attr_names: FxSet::default(),
+            derive_names: FxSet::default(),
             body_targets: Default::default(),
             invocations: 0,
             hold: false,
             held_from: u16::MAX,
             ext_pos: vec![],
-        }));
+        };
+        let mut ids: Vec<u16> = pm.crates.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let decls = pm.crates[&id].clone();
+            pm.register_decls(id, &decls, &mut self.syms, &mut self.src);
+        }
+        self.pm = Some(Box::new(pm));
     }
 
     /// Holds back everything in the crates from expander id `from` on (`None`: nothing): their macro calls, derives and
@@ -302,6 +302,63 @@ impl crate::driver::Expander {
         if let Some(pm) = self.pm.as_mut() {
             pm.held_from = from.unwrap_or(u16::MAX);
         }
+    }
+
+    /// Links synthesized crate-root expansions (`roots`, `ranges`, `ctxs`), parsing non-empty pieces and scanning them.
+    pub(crate) fn pm_link_synth_roots(
+        &mut self,
+        syn: &mut dyn crate::parse::FragParser,
+        label: &str,
+        roots: &[u32],
+        ranges: &[(usize, usize)],
+        ctxs: &[u32],
+    ) -> Result<(), String> {
+        use crate::arena::NONE as NO_NODE;
+        use crate::driver::{Exp, Piece, SyntaxError};
+        let first_exp = self.expansions.len();
+        self.expansions.reserve(roots.len());
+        self.exp_of.reserve(roots.len());
+        let mut parse_starts: Vec<u32> = Vec::with_capacity(roots.len());
+        let mut parse_map: Vec<usize> = Vec::with_capacity(roots.len());
+        for (j, &(lo, hi)) in ranges.iter().enumerate() {
+            let root = roots[j];
+            let idx = self.expansions.len() as u32;
+            self.expansions.push(Exp {
+                node: root,
+                macro_id: NO_NODE,
+                lo: lo as u32,
+                hi: hi as u32,
+                root: NO_NODE,
+                arm: 0,
+                ctx_base: ctxs[j],
+                args: (0, 0),
+            });
+            self.exp_of.insert(root, idx);
+            if lo < hi {
+                parse_starts.push(lo as u32);
+                parse_map.push(j);
+            }
+        }
+        if parse_starts.is_empty() {
+            return Ok(());
+        }
+        let (batch_lo, batch_hi) = (ranges[0].0, ranges.last().unwrap().1);
+        let parsed = syn.parse_items(&self.toks, batch_lo, batch_hi, &parse_starts)?;
+        for e in &parsed.errors {
+            let token = e.token + batch_lo as u32;
+            self.syntax_errors.push(SyntaxError { token, call: NO_NODE, message: format!("{label}: {}", e.message) });
+        }
+        let (base, parsed_roots) = self.append_parsed_roots(parsed.arena.seg(), batch_lo as u32, NO_NODE);
+        let mut piece = Piece::default();
+        for r in parsed_roots {
+            let j = parse_map[piece.of(&parse_starts, self.arena.tok_lo[r as usize])];
+            self.arena.parent[r as usize] = roots[j];
+            if self.expansions[first_exp + j].root == NO_NODE {
+                self.expansions[first_exp + j].root = r;
+            }
+        }
+        self.kill_scan(vec![(base, self.arena.len())]);
+        Ok(())
     }
 
     /// Gives the stub crates their macros once the host's crates have listed them (`expand_proc_macro_decls`, in a world
@@ -315,7 +372,6 @@ impl crate::driver::Expander {
         stubs: Vec<(u16, Vec<PmDecl>)>,
         scan: &[(usize, usize)],
     ) -> Result<(), String> {
-        use crate::driver::{Exp, SyntaxError};
         if self.pm.is_none() {
             return Err("proc macros: no host set up".into());
         }
@@ -326,20 +382,10 @@ impl crate::driver::Expander {
             if self.exp_of.contains_key(&root) || roots.contains(&root) {
                 return Err("proc macros: a stub crate's root was expanded already".into());
             }
-            for (idx, d) in decls.iter().enumerate() {
-                let s = self.syms.intern(&mut self.src, d.name.as_bytes());
-                let pm = self.pm.as_mut().unwrap();
-                pm.stub_min = pm.stub_min.min(stub);
-                pm.stub_max = pm.stub_max.max(stub);
-                pm.decl_idx.entry((stub, s)).or_insert(idx);
-                match d.kind {
-                    ATTR => pm.attr_names.insert(s),
-                    DERIVE => pm.derive_names.insert(s),
-                    _ => true,
-                };
-            }
             let text = stub_text(&decls);
-            self.pm.as_mut().unwrap().crates.insert(stub, decls);
+            let pm = self.pm.as_mut().unwrap();
+            pm.register_decls(stub, &decls, &mut self.syms, &mut self.src);
+            pm.crates.insert(stub, decls);
             roots.push(root);
             texts.push(text);
         }
@@ -347,59 +393,7 @@ impl crate::driver::Expander {
             let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let ctxs = vec![0u32; texts.len()];
             let ranges = self.add_synth_batch(&text_refs, &ctxs)?;
-            let first_exp = self.expansions.len();
-            self.expansions.reserve(roots.len());
-            self.exp_of.reserve(roots.len());
-            let mut parse_starts: Vec<u32> = Vec::with_capacity(roots.len());
-            let mut parse_map: Vec<usize> = Vec::with_capacity(roots.len());
-            for (j, &(lo, hi)) in ranges.iter().enumerate() {
-                let root = roots[j];
-                let idx = self.expansions.len() as u32;
-                self.expansions.push(Exp {
-                    node: root,
-                    macro_id: crate::arena::NONE,
-                    lo: lo as u32,
-                    hi: hi as u32,
-                    root: crate::arena::NONE,
-                    arm: 0,
-                    ctx_base: 0,
-                    args: (0, 0),
-                });
-                self.exp_of.insert(root, idx);
-                if lo < hi {
-                    parse_starts.push(lo as u32);
-                    parse_map.push(j);
-                }
-            }
-            if !parse_starts.is_empty() {
-                let batch_lo = ranges[0].0;
-                let batch_hi = ranges.last().unwrap().1;
-                let parsed = syn.parse_items(&self.toks, batch_lo, batch_hi, &parse_starts)?;
-                for e in &parsed.errors {
-                    let token = e.token + batch_lo as u32;
-                    let message = format!("proc-macro stub: {}", e.message);
-                    self.syntax_errors.push(SyntaxError { token, call: crate::arena::NONE, message });
-                }
-                let (base, parsed_roots) =
-                    self.append_parsed_roots(parsed.arena.seg(), batch_lo as u32, crate::arena::NONE);
-                let mut cur = 0usize;
-                for r in parsed_roots {
-                    let tok = self.arena.tok_lo[r as usize];
-                    if parse_starts[cur] <= tok {
-                        while cur + 1 < parse_starts.len() && parse_starts[cur + 1] <= tok {
-                            cur += 1;
-                        }
-                    } else {
-                        cur = parse_starts.partition_point(|&s| s <= tok).saturating_sub(1);
-                    }
-                    let j = parse_map[cur];
-                    self.arena.parent[r as usize] = roots[j];
-                    if self.expansions[first_exp + j].root == crate::arena::NONE {
-                        self.expansions[first_exp + j].root = r;
-                    }
-                }
-                self.kill_scan(vec![(base, self.arena.len())]);
-            }
+            self.pm_link_synth_roots(syn, "proc-macro stub", &roots, &ranges, &ctxs)?;
         }
         self.attr_scan(scan);
         Ok(())

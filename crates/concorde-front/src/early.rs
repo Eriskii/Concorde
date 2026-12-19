@@ -95,15 +95,11 @@ impl Early {
         let (mut cpu_ranges, mut cpu_entries) = (vec![], vec![]);
         let mut pieces = Vec::with_capacity(all.len());
         for (i, &(leaf, entry, range)) in all.iter().enumerate() {
-            if to_cpu[i] {
-                pieces.push((leaf, true, cpu_ranges.len() as u32, range));
-                cpu_ranges.push(range);
-                cpu_entries.push(entry);
-            } else {
-                pieces.push((leaf, false, gpu_ranges.len() as u32, range));
-                gpu_ranges.push(range);
-                gpu_entries.push(entry);
-            }
+            let (ranges, entries) =
+                if to_cpu[i] { (&mut cpu_ranges, &mut cpu_entries) } else { (&mut gpu_ranges, &mut gpu_entries) };
+            pieces.push((leaf, to_cpu[i], ranges.len() as u32, range));
+            ranges.push(range);
+            entries.push(entry);
         }
         // In arena order already (`unparsed_leaves`).
         if !pieces.is_sorted_by_key(|p| p.0) {
@@ -228,28 +224,23 @@ impl Early {
             gpu_at.push(gpu_n as u32);
             // Overlap CPU late-piece gathering (`gather_cpu`) with GPU command-buffer encoding (`begin_frags_after`),
             // while serializing the GPU late batch after `deferred` (via `after_gpu`) so Metal never overlaps them.
-            let (pending, cpu_gathered) = if on_cpu.0.is_empty() {
-                let p = if gpu_n > 0 {
-                    Some(
+            let begin_gpu = || -> Result<Option<PendingFrags>, String> {
+                if gpu_n > 0 {
+                    Ok(Some(
                         gpu.1
                             .begin_frags_after(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None, after_gpu)?
                             .ok_or("no late parse")?,
-                    )
+                    ))
                 } else {
-                    None
-                };
-                (p, (vec![], vec![], vec![], vec![], 0))
+                    Ok(None)
+                }
+            };
+            let (pending, cpu_gathered) = if on_cpu.0.is_empty() {
+                (begin_gpu()?, (vec![], vec![], vec![], vec![], 0))
             } else {
                 let (p, cg) = std::thread::scope(|s| {
                     let h = s.spawn(|| gather_cpu(ex, &on_cpu.0));
-                    let p = if gpu_n > 0 {
-                        gpu.1
-                            .begin_frags_after(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None, after_gpu)
-                            .and_then(|o| o.ok_or_else(|| "no late parse".to_string()).map(Some))
-                    } else {
-                        Ok(None)
-                    };
-                    (p, h.join().expect("late gather_cpu thread panicked"))
+                    (begin_gpu(), h.join().expect("late gather_cpu thread panicked"))
                 });
                 (p?, cg)
             };
@@ -433,38 +424,21 @@ fn gather_into(
     flags: RawSlice<u8>,
     aux: RawSlice<u32>,
 ) {
-    let t = &ex.toks;
-    ex.pool.for_each_claimed(3, 1, |col| {
+    fn copy_col<T: Copy>(src: &[T], dst: RawSlice<T>, ranges: &[(u32, u32)]) {
         let mut d = 0usize;
-        match col {
-            0 => {
-                for &(a, b) in ranges {
-                    let (a, b) = (a as usize, b as usize);
-                    let e = d + (b - a);
-                    // SAFETY: column 0 is owned exclusively by this task; total length equals `aux.len()`.
-                    unsafe { aux.slice_mut(d, e).copy_from_slice(&t.aux[a..b]) };
-                    d = e;
-                }
-            }
-            1 => {
-                for &(a, b) in ranges {
-                    let (a, b) = (a as usize, b as usize);
-                    let e = d + (b - a);
-                    // SAFETY: column 1 is owned exclusively by this task; total length equals `kind.len()`.
-                    unsafe { kind.slice_mut(d, e).copy_from_slice(&t.kind[a..b]) };
-                    d = e;
-                }
-            }
-            _ => {
-                for &(a, b) in ranges {
-                    let (a, b) = (a as usize, b as usize);
-                    let e = d + (b - a);
-                    // SAFETY: column 2 is owned exclusively by this task; total length equals `flags.len()`.
-                    unsafe { flags.slice_mut(d, e).copy_from_slice(&t.flags[a..b]) };
-                    d = e;
-                }
-            }
+        for &(a, b) in ranges {
+            let (a, b) = (a as usize, b as usize);
+            let e = d + (b - a);
+            // SAFETY: caller gives exclusive column ownership and total length equals `dst.len()`.
+            unsafe { dst.slice_mut(d, e).copy_from_slice(&src[a..b]) };
+            d = e;
         }
+    }
+    let t = &ex.toks;
+    ex.pool.for_each_claimed(3, 1, |col| match col {
+        0 => copy_col(&t.aux, aux, ranges),
+        1 => copy_col(&t.kind, kind, ranges),
+        _ => copy_col(&t.flags, flags, ranges),
     });
 }
 

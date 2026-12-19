@@ -9,7 +9,7 @@
 //! (address space only: it costs one `mmap`), so `continue_pass` normally extends the pool in place; if the pass needs
 //! more than was reserved, `grown` copies the pool into a larger one.
 
-use super::pages::{PageBuf, RawSlice};
+use concorde_cpu::{PageBuf, RawSlice};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Records per block.

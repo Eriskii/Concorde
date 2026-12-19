@@ -10,25 +10,33 @@ use concorde_gpu::CommandBatch;
 /// Rounds of the import fixpoint per command buffer.
 pub const ROUNDS: usize = 8;
 
-/// Binds the lookup tables at buffers 0..14 (`TAB_PARAMS` in `shaders/imports.metal`).
+/// Binds sequential Metal buffers/bytes/offset-buffers to `CommandBatch` starting at slot `0` (or `start`).
+macro_rules! bind {
+    ($b:expr; $($rest:tt)+) => {{ let mut _slot: usize = 0; $crate::rounds::bind!(@munch $b, _slot; $($rest)+); let _ = _slot; }};
+    ($b:expr, $start:expr; $($rest:tt)+) => {{ let mut _slot: usize = $start; $crate::rounds::bind!(@munch $b, _slot; $($rest)+); let _ = _slot; }};
+    (@munch $b:expr, $i:expr;) => {};
+    (@munch $b:expr, $i:expr; (bytes $v:expr) $(, $($rest:tt)*)?) => {
+        $b.set_bytes($i, $v); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
+    };
+    (@munch $b:expr, $i:expr; (off $buf:expr, $off:expr) $(, $($rest:tt)*)?) => {
+        $b.set_buffer_offset($i, $buf, $off); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
+    };
+    (@munch $b:expr, $i:expr; (at $slot:expr, $buf:expr, $off:expr) $(, $($rest:tt)*)?) => {
+        $b.set_buffer_offset($slot, $buf, $off); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
+    };
+    (@munch $b:expr, $i:expr; (at_buf $slot:expr, $buf:expr) $(, $($rest:tt)*)?) => {
+        $b.set_buffer($slot, $buf); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
+    };
+    (@munch $b:expr, $i:expr; $buf:expr $(, $($rest:tt)*)?) => {
+        $b.set_buffer($i, $buf); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
+    };
+}
+pub(crate) use bind;
+
+/// Binds the lookup tables at buffers 0..16 (`TAB_PARAMS` in `shaders/imports.metal`).
 pub(crate) fn bind_tab(b: &CommandBatch, r: &Resolved) {
-    b.set_buffer(0, &r.d1);
-    b.set_buffer(1, &r.cinfo);
-    b.set_buffer(2, &r.ekey);
-    b.set_buffer(3, &r.eval);
-    b.set_buffer(4, &r.evis);
-    b.set_buffer(5, &r.seg);
-    b.set_buffer(6, &r.glob0);
-    b.set_buffer(7, &r.gtarget);
-    b.set_buffer(8, &r.gseg);
-    b.set_buffer(9, &r.cprelude);
-    b.set_buffer(10, &r.croot);
-    b.set_buffer(11, &r.croot_def);
-    b.set_buffer(12, &r.ext_key);
-    b.set_buffer(13, &r.ext_val);
-    b.set_buffer(14, &r.wk);
-    b.set_buffer(15, &r.dyn_ext);
-    b.set_buffer(16, &r.status);
+    bind!(b; &r.d1, &r.cinfo, &r.ekey, &r.eval, &r.evis, &r.seg, &r.glob0, &r.gtarget, &r.gseg,
+        &r.cprelude, &r.croot, &r.croot_def, &r.ext_key, &r.ext_val, &r.wk, &r.dyn_ext, &r.status);
 }
 
 /// Encodes `ROUNDS` rounds numbered from `first`, never past `st::ROUNDS_MAX` (each round has its status words);
@@ -41,15 +49,8 @@ pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) -> Result<usize
             let mut params = r.params;
             (params.pool, params.part, params.parts) = (g.pool_word() as u32, part, parts);
             bind_tab(b, r);
-            b.set_buffer(17, &r.imp0);
-            b.set_buffer(18, &r.imp1);
-            b.set_buffer(19, &r.segw);
-            b.set_buffer(20, &r.istate);
-            b.set_buffer(21, &r.epos);
-            b.set_buffer(22, &r.gp_of_imp);
-            b.set_buffer(23, &r.status);
-            b.set_bytes(24, &params);
-            b.set_bytes(25, &(round as u32));
+            bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, &r.status,
+                (bytes &params), (bytes &(round as u32)));
         })?;
     }
     Ok(n)
@@ -61,15 +62,8 @@ pub(crate) fn encode_final(g: &Gpu, r: &Resolved) -> Result<(), String> {
     params.pool = g.pool_word() as u32;
     g.single("res_import_final", cap::FINAL, pool::FINAL, |b| {
         bind_tab(b, r);
-        b.set_buffer(17, &r.imp0);
-        b.set_buffer(18, &r.imp1);
-        b.set_buffer(19, &r.segw);
-        b.set_buffer(20, &r.istate);
-        b.set_buffer(21, &r.epos);
-        b.set_buffer(22, &r.gp_of_imp);
-        b.set_buffer(23, &r.status);
-        b.set_bytes(24, &params);
-        b.set_buffer(26, &r.counts);
+        bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, &r.status,
+            (bytes &params), (at_buf 26, &r.counts));
     })
 }
 
@@ -84,18 +78,7 @@ pub(crate) fn encode_paths(g: &Gpu, r: &Resolved, input: &ResolveInput) -> Resul
         let mut params = r.params;
         (params.pool, params.part, params.parts) = (g.pool_word() as u32, part, parts);
         bind_tab(b, r);
-        b.set_buffer(17, a.head);
-        b.set_buffer(18, a.parent);
-        b.set_buffer(19, a.size);
-        b.set_buffer(20, a.tok_lo);
-        b.set_buffer(21, a.payload);
-        b.set_buffer(22, tok_ctx);
-        b.set_buffer(23, ctx_crate);
-        b.set_buffer(24, &r.d0);
-        b.set_buffer(25, &r.pnode);
-        b.set_buffer(26, &r.pres);
-        b.set_buffer(27, &r.pflags);
-        b.set_bytes(28, &params);
-        b.set_buffer(29, &r.crates);
+        bind!(b, 17; a.head, a.parent, a.size, a.tok_lo, a.payload, tok_ctx, ctx_crate,
+            &r.d0, &r.pnode, &r.pres, &r.pflags, (bytes &params), &r.crates);
     })
 }

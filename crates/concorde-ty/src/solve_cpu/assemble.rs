@@ -107,14 +107,17 @@ impl Solver<'_> {
         self.find_alias_bound(tr, want.first().copied().unwrap_or(0), |_, a2| a2 == want.as_slice()).is_some()
     }
 
-    /// The first declared bound of the associated type that `g0` projects, elaborated with its supertraits, whose trait
-    /// is `tr` and whose arguments `hit` accepts. At most 64 bounds of one item are read.
-    fn find_alias_bound(&mut self, tr: u32, g0: u32, hit: impl Fn(&Tcx, &[u32]) -> bool) -> Option<Vec<u32>> {
+    fn alias_proj_parts(&self, g0: u32) -> Option<(u32, Vec<u32>)> {
         if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
             return None;
         }
         let e = self.tcx.ent(g0);
-        let (item, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
+        Some((e[1], self.tcx.list(e[2]).to_vec()))
+    }
+
+    /// First declared bound of the associated type `g0` projects (elaborated) for `tr` accepted by `hit` (cap 64).
+    fn find_alias_bound(&mut self, tr: u32, g0: u32, hit: impl Fn(&Tcx, &[u32]) -> bool) -> Option<Vec<u32>> {
+        let (item, pargs) = self.alias_proj_parts(g0)?;
         for &pr in self.preds(item).iter().take(64) {
             if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 || pr.kind != pk::TRAIT {
                 continue;
@@ -130,15 +133,9 @@ impl Solver<'_> {
         None
     }
 
-    /// The term of `<args[0] as Tr>::item` from the bounds of the associated type `args[0]` projects: a binding in
-    /// one (`type D: DInt<H = Self>`), or a supertrait's (`Int: BitAnd<Output = Self>`). `None`: rigid.
+    /// Term of `<args[0] as Tr>::item` from the bounds of the associated type `args[0]` projects, or `None` (rigid).
     pub(crate) fn alias_bound_proj(&mut self, item: u32, args: &[u32]) -> Option<u32> {
-        let g0 = args[0];
-        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
-            return None;
-        }
-        let e = self.tcx.ent(g0);
-        let (aitem, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
+        let (aitem, pargs) = self.alias_proj_parts(args[0])?;
         let mut clauses = vec![];
         for &pr in self.preds(aitem).iter().take(64) {
             if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
@@ -174,15 +171,11 @@ impl Solver<'_> {
             if let Clause::Trait { trait_def, args } = *c
                 && trait_def == tr
             {
-                // A clause about a projection says nothing about a concrete type (it would have been normalized).
+                // Skip clauses on projections for concrete goals, or concrete-head clauses for rigid param-rooted projections (docs/TYPES.md rule 664).
                 let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
                     continue;
                 }
-                // Nor does a clause about another type head say anything about a rigid projection (rooted at a type
-                // parameter, through references too): the where-clause `&'a I: IntoIterator` does not fit the goal
-                // `<&'a I as IntoIterator>::IntoIter: IntoIterator` (rustc takes the blanket impl through the item bound
-                // `IntoIter: Iterator`); with two such clauses the goal was ambiguous (docs/TYPES.md rule 664).
                 if g0 == tk::ALIAS_PROJ
                     && !matches!(
                         self.tcx.kind(c0),
@@ -198,14 +191,7 @@ impl Solver<'_> {
                 }
             }
         }
-        // Several where-clauses match: rustc's choice between them, approximated.
-        // - A clause that matches only by taking an unnormalized projection for the goal's type (`clause_matches`
-        //   assumes such pairs equal) loses to one that matches exactly: `<<R as Try>::Residual as Residual<Option<I>>>
-        //   ::TryType: Try` is the item bound of that very alias, not of `<.. as Residual<<R as Try>::Output>>::TryType`.
-        // - The env holds the item bounds of the projections it mentions next to the where-clauses (`env.rs`); rustc
-        //   keeps them apart (alias-bound candidates) and takes a where-clause over them. In `try_collect`, the goal
-        //   `<I::Item as Try>::Residual: Residual<?U>` matches the where-clause `..: Residual<B>` and the item bound
-        //   `..: Residual<<I::Item as Try>::Output>` (`type Residual: Residual<Self::Output>`): rustc picks the first.
+        // Multiple matching env clauses: prefer exact matches (no deferred proj) and where-clauses over item bounds.
         if a.cands.len() >= 2 {
             let args: Vec<u32> = {
                 let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
@@ -295,10 +281,7 @@ impl Solver<'_> {
                         a.reserved = true;
                     }
                 } else if im.flags & iflag::NEG != 0 {
-                    // A negative impl (`impl !Iterator for &mut Box<[I], A>`) only rejects a goal whose header it
-                    // actually matches without deferring a rigid/open `ALIAS_PROJ` equality or constraining a goal
-                    // inference variable (`&mut <I as IntoIterator>::IntoIter: Iterator` must not be killed by
-                    // `!Iterator for &mut Box<[I], A>`).
+                    // Negative impl rejects only on exact match (no deferred proj or constrained goal infer var).
                     if st.deferred.is_empty() && st.ivar.iter().all(|&v| v == UNSET) {
                         a.neg = true;
                     }
@@ -307,40 +290,24 @@ impl Solver<'_> {
                 }
             }
         }
-        // A where-clause that names no parameter (a global bound: zerocopy-derive's `where u16: KnownLayout` on the
-        // derived impl) loses to an impl, as rustc drops global where-bounds when an impl applies: the impl's items
-        // normalize (`<u16 as KnownLayout>::PointerMetadata` is the impl's `()`; the bound has no projection clause
-        // for it, so the projection failed). Not a clause about an alias: an opaque type's bounds are in its env as
-        // clauses, rustc's alias-bound candidates, which beat blanket impls (`(opt(..), eof).void()`, m4 f90).
-        // docs/TYPES.md rule 666.
+        // Drop global (parameter/alias-free) where-bounds without assoc bindings when an impl matches (docs/TYPES.md rule 666).
         if a.cands.iter().any(|c| c.kind == CandKind::Impl) && a.cands.iter().any(|c| c.kind == CandKind::Env) {
             let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
-            // (A global bound with an associated-type binding, `where B: A<X = i32>` under `trivial_bounds`, is kept:
-            // rustc normalizes `<B as A>::X` by it, to `i32`, not by the impl.)
             let bound = |args: u32| {
                 cl.iter()
                     .any(|c| matches!(*c, Clause::Proj { item, args: a, .. } if a == args && self.w.parent(item) == tr))
             };
+            const NON_GLOBAL: u32 =
+                tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_PROJ | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
             let global: Vec<bool> = a
                 .cands
                 .iter()
                 .map(|c| {
                     c.kind == CandKind::Env
-                        && match cl.get(c.id as usize) {
-                            Some(&Clause::Trait { args, .. }) if !bound(args) => self.tcx.list(args).iter().all(|&x| {
-                                x != 0
-                                    && x & crate::consts::CONST_TAG == 0
-                                    && self.tcx.flags(x)
-                                        & (tf::HAS_PARAM
-                                            | tf::HAS_INFER
-                                            | tf::HAS_PROJ
-                                            | tf::HAS_OPAQUE
-                                            | tf::HAS_FREE_ALIAS
-                                            | tf::HAS_ERROR)
-                                        == 0
-                            }),
-                            _ => false,
-                        }
+                        && matches!(cl.get(c.id as usize), Some(&Clause::Trait { args, .. }) if !bound(args)
+                            && self.tcx.list(args).iter().all(|&x| {
+                                x != 0 && x & crate::consts::CONST_TAG == 0 && self.tcx.flags(x) & NON_GLOBAL == 0
+                            }))
                 })
                 .collect();
             let mut k = 0;
@@ -353,10 +320,7 @@ impl Solver<'_> {
         a
     }
 
-    /// rustc's drop rules that need no evaluation: where-clauses beat everything, objects beat impls, builtins
-    /// without nested obligations beat impls and objects (`dyn Iterator<Item = char>: MetaSized` holds by the builtin
-    /// impl, not ambiguously by the object's elaborated `MetaSized` supertrait too), impls beat builtins with nested
-    /// obligations.
+    /// Static candidate winnowing: env > trivial builtin > object > impl > non-trivial builtin.
     fn winnow_static(&self, c: &mut Vec<Cand>) {
         if c.len() < 2 {
             return;
@@ -369,7 +333,7 @@ impl Solver<'_> {
             CandKind::Env => true,
             _ if env => false,
             CandKind::Impl => !(obj || triv),
-            CandKind::Builtin => !(x.id != 0 && (imp || triv)) && !(x.id == 0 && false),
+            CandKind::Builtin => !(x.id != 0 && (imp || triv)),
             CandKind::Object => !triv,
             _ => true,
         });
@@ -388,10 +352,9 @@ impl Solver<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_util::{def, imp, tcx};
+    use super::super::test_util::{WorldB, imp, tcx};
     use super::*;
     use crate::consts::{NONE, ty};
-    use crate::solve_cpu::world::{Pred, World};
     use concorde_resolve::consts::dk;
 
     #[test]
@@ -400,22 +363,15 @@ mod tests {
         let u32_ty = ty::UINT0 + 2;
         let value_ty = tcx.adt(2, &[]);
         let (tref_u32, tref_val) = (tcx.intern_list(&[u32_ty, u32_ty]), tcx.intern_list(&[u32_ty, value_ty]));
-        let simp_u32 = simp_of(&tcx, u32_ty);
-        let w = World {
-            defs: vec![def(dk::MOD, NONE, 0), def(dk::TRAIT, 0, 0), def(dk::STRUCT, 0, 0), def(dk::IMPL, 0, 0), def(dk::IMPL, 0, 0)],
-            gen_total: vec![0, 2, 0, 0, 0],
-            gen_own: vec![0, 2, 0, 0, 0],
-            pred_first: vec![0; 5],
-            pred_count: vec![0; 5],
-            impls: vec![imp(&tcx, 3, 1, u32_ty, tref_u32, 0), imp(&tcx, 4, 1, u32_ty, tref_val, 0)],
-            impl_krate: vec![0, 2],
-            crate_deps: vec![vec![0b001], vec![0b011], vec![0b101]],
-            impl_trait: vec![NONE, NONE, NONE, 1, 1],
-            tent: vec![[1, simp_u32, 0], [1, simp_u32, 1]],
-            tseg: vec![[NONE; 3], [0, NONE, 2], [NONE; 3], [NONE; 3], [NONE; 3]],
-            spec_parent: vec![NONE; 2],
-            ..Default::default()
-        };
+        let mut wb = WorldB::new(
+            &[(dk::MOD, NONE, 0), (dk::TRAIT, 0, 0), (dk::STRUCT, 0, 0), (dk::IMPL, 0, 0), (dk::IMPL, 0, 0)],
+            &[0, 2, 0, 0, 0],
+        );
+        wb.imp(imp(&tcx, 3, 1, u32_ty, tref_u32, 0));
+        wb.imp(imp(&tcx, 4, 1, u32_ty, tref_val, 0));
+        wb.w.impl_krate = vec![0, 2];
+        wb.w.crate_deps = vec![vec![0b001], vec![0b011], vec![0b101]];
+        let w = wb.build();
         let mut s = Solver::new(&w, tcx);
         let rv = s.tcx.infer(9, 0);
         assert_eq!(s.eval(1, &[u32_ty, rv], 0).ans.status, Status::Ambig);
@@ -450,50 +406,37 @@ mod tests {
             tcx.intern_list(&[p0]),
             tcx.intern_list(&[i_into_iter]),
         );
-        let simp_refmut = simp_of(&tcx, ref_mut_p0);
-        let mut assoc = super::super::tcx::FxMap::default();
-        assoc.insert((7, super::super::world::NS_TYPE | 42), 8);
-        let mut trait_tys = super::super::tcx::FxMap::default();
-        trait_tys.insert(2, vec![3]);
         let mut imp_blanket = imp(&tcx, 7, 2, p0, tref_into_blanket, 0);
         imp_blanket.simp = u32::MAX;
-        let w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::TRAIT, 0, 1),
-                def(dk::TRAIT, 0, 2),
-                def(dk::ASSOC_TY, 2, 42),
-                def(dk::STRUCT, 0, 4),
-                def(dk::IMPL, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::ASSOC_TY, 7, 42),
-                def(dk::FN, 0, 9),
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),
+                (dk::TRAIT, 0, 2),
+                (dk::ASSOC_TY, 2, 42),
+                (dk::STRUCT, 0, 4),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::ASSOC_TY, 7, 42),
+                (dk::FN, 0, 9),
             ],
-            gen_total: vec![0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-            gen_own: vec![0, 1, 1, 0, 1, 1, 1, 1, 0, 1],
-            ty_of: vec![0, 0, 0, 0, 0, ref_mut_p0, ref_mut_box_slice_p0, p0, p0, 0],
-            pred_first: vec![0, 0, 0, 0, 1, 1, 2, 2, 3, 3],
-            pred_count: vec![0, 0, 0, 1, 0, 1, 0, 1, 0, 1],
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: pred_into_iter_proj, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p0, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p0, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: pred_p0, b: 2 },
-            ],
-            impls: vec![
-                imp(&tcx, 5, 1, ref_mut_p0, tref_iter_refmut, 0),
-                imp(&tcx, 6, 1, ref_mut_box_slice_p0, tref_neg_iter_box, iflag::NEG),
-                imp_blanket,
-            ],
-            impl_trait: vec![NONE, NONE, NONE, NONE, NONE, 1, 1, 2, NONE, NONE],
-            tent: vec![[1, simp_refmut, 0], [1, simp_refmut, 1], [2, u32::MAX, 2]],
-            tseg: vec![[NONE; 3], [0, NONE, 2], [2, 2, 3], [NONE; 3], [NONE; 3]],
-            spec_parent: vec![NONE; 3],
-            assoc,
-            trait_tys,
-            ..Default::default()
-        };
+            &[0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        );
+        wb.w.ty_of[5..9].copy_from_slice(&[ref_mut_p0, ref_mut_box_slice_p0, p0, p0]);
+        wb.w.assoc.insert((7, super::super::world::NS_TYPE | 42), 8);
+        for (owner, tags, a, b) in [
+            (3, pk::TAG_BOUND, pred_into_iter_proj, 1),
+            (5, pk::TAG_PRED, pred_p0, 1),
+            (7, pk::TAG_PRED, pred_p0, 1),
+            (9, pk::TAG_PRED, pred_p0, 2),
+        ] {
+            wb.pred(owner, pk::TRAIT, tags, a, b);
+        }
+        wb.imp(imp(&tcx, 5, 1, ref_mut_p0, tref_iter_refmut, 0));
+        wb.imp(imp(&tcx, 6, 1, ref_mut_box_slice_p0, tref_neg_iter_box, iflag::NEG));
+        wb.imp(imp_blanket);
+        let w = wb.build();
         let mut s = Solver::new(&w, tcx);
         let env = s.env_of_def(9);
         assert_eq!(s.eval(1, &[ref_mut_i_into_iter], env).ans.status, Status::Ok);

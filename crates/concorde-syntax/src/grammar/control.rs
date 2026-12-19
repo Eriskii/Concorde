@@ -63,31 +63,25 @@ fn define_control(a: &mut Asm, g: &G, x: &ExprSets) {
     a.bind(done);
     a.ret();
 
-    a.def(r.loop_expr, "loop_expr");
-    a.open(k::E_LOOP);
-    a.call(r.loop_tail);
-    a.close();
-    a.ret();
+    for (rule, kind, tail, name) in [
+        (r.loop_expr, k::E_LOOP, r.loop_tail, "loop_expr"),
+        (r.while_expr, k::E_WHILE, r.while_tail, "while_expr"),
+        (r.for_expr, k::E_FOR, r.for_tail, "for_expr"),
+    ] {
+        a.def(rule, name);
+        a.open(kind);
+        a.call(tail);
+        a.close();
+        a.ret();
+    }
     a.def(r.loop_tail, "loop_tail");
     a.adv();
     a.call(r.block_expr);
-    a.ret();
-
-    a.def(r.while_expr, "while_expr");
-    a.open(k::E_WHILE);
-    a.call(r.while_tail);
-    a.close();
     a.ret();
     a.def(r.while_tail, "while_tail");
     a.adv();
     a.callx(r.expr, CTX_NOSTRUCT, CTX_ALL);
     a.call(r.block_expr);
-    a.ret();
-
-    a.def(r.for_expr, "for_expr");
-    a.open(k::E_FOR);
-    a.call(r.for_tail);
-    a.close();
     a.ret();
     a.def(r.for_tail, "for_tail");
     a.adv();
@@ -113,16 +107,25 @@ fn define_control(a: &mut Asm, g: &G, x: &ExprSets) {
     a.close();
     a.ret();
 
-    // return / yield [expr]
-    for (rule, kind, name) in [(r.return_expr, k::E_RETURN, "return_expr"), (r.yield_expr, k::E_YIELD, "yield_expr")] {
-        a.def(rule, name);
-        a.open(kind);
-        a.adv();
+    let opt_value = |a: &mut Asm| {
         let none = a.label();
         a.ifx(Look::RangeRhs, x.expr_start, true, none);
         a.flag(k::F_HAS_VALUE);
         a.callx(r.expr, 0, CTX_RHS);
         a.bind(none);
+    };
+    let opt_label = |a: &mut Asm| {
+        a.when(x.lifetime, |a| {
+            a.flag(k::F_LABEL);
+            a.leaf(k::LIFETIME);
+        });
+    };
+    // return / yield [expr]
+    for (rule, kind, name) in [(r.return_expr, k::E_RETURN, "return_expr"), (r.yield_expr, k::E_YIELD, "yield_expr")] {
+        a.def(rule, name);
+        a.open(kind);
+        a.adv();
+        opt_value(a);
         a.close();
         a.ret();
     }
@@ -138,11 +141,7 @@ fn define_control(a: &mut Asm, g: &G, x: &ExprSets) {
     a.open(k::E_YEET);
     a.adv();
     a.exp(s.ident);
-    let none = a.label();
-    a.ifx(Look::RangeRhs, x.expr_start, true, none);
-    a.flag(k::F_HAS_VALUE);
-    a.callx(r.expr, 0, CTX_RHS);
-    a.bind(none);
+    opt_value(a);
     a.close();
     a.ret();
 
@@ -150,25 +149,15 @@ fn define_control(a: &mut Asm, g: &G, x: &ExprSets) {
     a.def(r.break_expr, "break_expr");
     a.open(k::E_BREAK);
     a.adv();
-    a.when(x.lifetime, |a| {
-        a.flag(k::F_LABEL);
-        a.leaf(k::LIFETIME);
-    });
-    let none = a.label();
-    a.ifx(Look::RangeRhs, x.expr_start, true, none);
-    a.flag(k::F_HAS_VALUE);
-    a.callx(r.expr, 0, CTX_RHS);
-    a.bind(none);
+    opt_label(a);
+    opt_value(a);
     a.close();
     a.ret();
 
     a.def(r.continue_expr, "continue_expr");
     a.open(k::E_CONTINUE);
     a.adv();
-    a.when(x.lifetime, |a| {
-        a.flag(k::F_LABEL);
-        a.leaf(k::LIFETIME);
-    });
+    opt_label(a);
     a.close();
     a.ret();
 }
@@ -227,28 +216,20 @@ fn define_closure(a: &mut Asm, g: &G, x: &ExprSets) {
         a.flag(k::F_CL_BINDER);
         a.call(r.binder);
     });
-    a.when(x.kw_const, |a| {
-        a.flag(k::F_CONST);
-        a.adv();
-    });
     let kw_static = a.s(&[c::KW_STATIC]);
-    a.when(kw_static, |a| {
-        a.flag(k::F_CL_STATIC);
-        a.adv();
-    });
-    a.when(x.kw_async, |a| {
-        a.flag(k::F_ASYNC);
-        a.adv();
-    });
-    a.when(x.kw_move, |a| {
-        a.flag(k::F_MOVE);
-        a.adv();
-    });
     let kw_use = a.s(&[c::KW_USE]);
-    a.when(kw_use, |a| {
-        a.flag(k::F_CL_USE);
-        a.adv();
-    });
+    for (set, flag) in [
+        (x.kw_const, k::F_CONST),
+        (kw_static, k::F_CL_STATIC),
+        (x.kw_async, k::F_ASYNC),
+        (x.kw_move, k::F_MOVE),
+        (kw_use, k::F_CL_USE),
+    ] {
+        a.when(set, |a| {
+            a.flag(flag);
+            a.adv();
+        });
+    }
     // params
     let (empty, plist, body) = (a.label(), a.label(), a.label());
     a.if_((x.pipe, x.pipe), empty);

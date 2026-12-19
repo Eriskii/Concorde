@@ -81,31 +81,9 @@ fn fuzz_corpus_identical() {
 fn malformed_utf8_identical() {
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     let pieces: &[&[u8]] = &[
-        b"\xC0\x80",
-        b"\xE0\x80\x80",
-        b"\xED\xA0\x80",
-        b"\xF4\x90\x80\x80",
-        b"\xF8",
-        b"\xFF",
-        b"\x80",
-        b"\xC2",
-        b"\xE2\x82",
-        b"\xF0\x9F\x98",
-        b"\xE2\x80\xA8",
-        b"\xC2\x85",
-        "é".as_bytes(),
-        "😀".as_bytes(),
-        b"a",
-        b" ",
-        b"'",
-        b"\"",
-        b"/*",
-        b"//",
-        b"\n",
-        b"r#",
-        b"b'",
-        b"1",
-        b"x",
+        b"\xC0\x80", b"\xE0\x80\x80", b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xF8", b"\xFF", b"\x80", b"\xC2",
+        b"\xE2\x82", b"\xF0\x9F\x98", b"\xE2\x80\xA8", b"\xC2\x85", "é".as_bytes(), "😀".as_bytes(), b"a", b" ",
+        b"'", b"\"", b"/*", b"//", b"\n", b"r#", b"b'", b"1", b"x",
     ];
     for batch in 0..200 {
         let files: Vec<Vec<u8>> = (0..16)

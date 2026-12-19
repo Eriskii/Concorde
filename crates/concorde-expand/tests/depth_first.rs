@@ -71,6 +71,89 @@ fn fn_body_leaves(ex: &Expander) -> Vec<u32> {
         .collect()
 }
 
+fn run_bodies_clean(ex: &mut Expander, syn: &mut Syn, leaves: &[u32]) -> concorde_expand::driver::BodyStats {
+    let bs = ex.expand_bodies(syn, leaves).unwrap();
+    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
+    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+    bs
+}
+
+fn run_fn_bodies_clean(ex: &mut Expander, syn: &mut Syn) -> concorde_expand::driver::BodyStats {
+    ex.start();
+    ex.run(syn, 16).unwrap();
+    let leaves = fn_body_leaves(ex);
+    run_bodies_clean(ex, syn, &leaves)
+}
+
+fn run_crate_bodies_clean(ex: &mut Expander, syn: &mut Syn, root: u32) -> concorde_expand::driver::BodyStats {
+    ex.start();
+    ex.run(syn, 16).unwrap();
+    let leaves = ex.body_leaves(root);
+    run_bodies_clean(ex, syn, &leaves)
+}
+
+fn setup_pm_one<H: concorde_expand::procmacro::PmHost + 'static>(
+    ex: &mut Expander,
+    crate_id: u16,
+    name: &str,
+    kind: u8,
+    host: H,
+) {
+    let mut crates = concorde_cpu::FxMap::default();
+    crates.insert(crate_id, vec![concorde_expand::procmacro::PmDecl { name: name.into(), kind, index: 0, attrs: vec![] }]);
+    ex.pm_setup(std::sync::Arc::new(std::sync::Mutex::new(Box::new(host))), crates);
+}
+
+fn asm_crate(name: &str, edition: u16, code: &str) -> (Expander, Syn) {
+    single_crate(name, edition, &format!("#[rustc_builtin_macro]\nmacro_rules! asm {{ () => {{}} }}\n{code}"))
+}
+
+fn assert_asm_insns(ex: &Expander, expected: &[&[u32]]) {
+    assert_eq!(ex.inline_asms.len(), expected.len());
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(ex.inline_asms[i].insns.as_slice(), *want, "inline_asms[{i}]");
+    }
+}
+
+fn exp_text(ex: &Expander, e: &concorde_expand::driver::Exp) -> String {
+    if e.root == concorde_expand::arena::NONE {
+        String::new()
+    } else {
+        let r = e.root as usize;
+        concorde_expand::print::tokens_to_string(
+            &ex.toks,
+            &ex.src,
+            &ex.syms,
+            ex.arena.tok_lo[r] as usize,
+            ex.arena.tok_hi[r] as usize,
+        )
+    }
+}
+
+struct FnHost<F>(F);
+impl<F> concorde_expand::procmacro::PmHost for FnHost<F>
+where
+    F: FnMut([concorde_expand::procmacro::PmSpan; 3], &[concorde_expand::procmacro::PmTok])
+        -> Result<concorde_expand::procmacro::PmOut, String>
+        + Send,
+{
+    fn expand(
+        &mut self,
+        _index: u32,
+        globals: [concorde_expand::procmacro::PmSpan; 3],
+        _attr: Option<&[concorde_expand::procmacro::PmTok]>,
+        input: &[concorde_expand::procmacro::PmTok],
+        _cx: &mut dyn concorde_expand::procmacro::PmServices,
+    ) -> Result<concorde_expand::procmacro::PmOut, String> {
+        (self.0)(globals, input)
+    }
+}
+
+fn pm_tok(tag: u8, text: &str, span: concorde_expand::procmacro::PmSpan) -> concorde_expand::procmacro::PmTok {
+    concorde_expand::procmacro::PmTok { tag, text: text.into(), span, ..Default::default() }
+}
+
 fn rounds(code: &str, depth_first: bool) -> Expander {
     let (mut ex, mut syn) = single_crate("t", 2024, code);
     ex.opts.depth_first = depth_first;
@@ -164,46 +247,18 @@ fn cross_crate_use_self_module_macro() {
         }
     "#;
     let (mut ex, mut syn) = two_crates("powerfmt", powerfmt, "time", time);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
     let root1 = ex.crates[1].root;
-    let leaves = ex.body_leaves(root1);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_crate_bodies_clean(&mut ex, &mut syn, root1);
     assert_eq!(bs.invocations, 1, "expected smart_display::padded_width_of! to expand; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
 
 /// A `macro_rules!` expansion emitting a function-like proc macro (`paste::paste! { struct $name; }`) must NOT expand
 /// the proc-macro stub as a chained `macro_rules!` in DFS or wave mode (regression: `p07_paste`).
 #[test]
 fn macro_rules_chain_defers_proc_macro_stub() {
-    use concorde_expand::procmacro::{BANG, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, tag};
+    use concorde_expand::procmacro::{BANG, PmOut, tag};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    struct PasteHost(Arc<AtomicUsize>);
-    impl PmHost for PasteHost {
-        fn expand(
-            &mut self,
-            _index: u32,
-            globals: [PmSpan; 3],
-            _attr: Option<&[PmTok]>,
-            _input: &[PmTok],
-            _cx: &mut dyn PmServices,
-        ) -> Result<PmOut, String> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            let span = globals[1];
-            Ok(PmOut {
-                tokens: Ok(vec![
-                    PmTok { tag: tag::IDENT, text: "struct".into(), span, ..Default::default() },
-                    PmTok { tag: tag::IDENT, text: "Point".into(), span, ..Default::default() },
-                    PmTok { tag: tag::OP, text: ";".into(), span, ..Default::default() },
-                ]),
-                diags: vec![],
-            })
-        }
-    }
 
     let paste_stub = "#[macro_export] macro_rules! paste { ($($t:tt)*) => {} }";
     let user = r#"
@@ -216,11 +271,18 @@ fn macro_rules_chain_defers_proc_macro_stub() {
     "#;
     for depth_first in [true, false] {
         let calls = Arc::new(AtomicUsize::new(0));
+        let calls_h = calls.clone();
+        let host = FnHost(move |globals: [concorde_expand::procmacro::PmSpan; 3], _: &[concorde_expand::procmacro::PmTok]| {
+            calls_h.fetch_add(1, Ordering::Relaxed);
+            let sp = globals[1];
+            Ok(PmOut {
+                tokens: Ok(vec![pm_tok(tag::IDENT, "struct", sp), pm_tok(tag::IDENT, "Point", sp), pm_tok(tag::OP, ";", sp)]),
+                diags: vec![],
+            })
+        });
         let (mut ex, mut syn) = two_crates("paste", paste_stub, "user", user);
         ex.opts.depth_first = depth_first;
-        let mut crates = concorde_cpu::FxMap::default();
-        crates.insert(0u16, vec![PmDecl { name: "paste".into(), kind: BANG, index: 0, attrs: vec![] }]);
-        ex.pm_setup(Arc::new(Mutex::new(Box::new(PasteHost(calls.clone())))), crates);
+        setup_pm_one(&mut ex, 0, "paste", BANG, host);
         ex.start();
         ex.run(&mut syn, 16).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1, "depth_first={depth_first}: proc-macro host must run paste!");
@@ -328,47 +390,22 @@ fn local_module_reexported_macro_aliases() {
 /// instead of failing with `"no source position"`.
 #[test]
 fn locate_proc_macro_output_file_and_line() {
-    use concorde_expand::procmacro::{BANG, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, tag};
-    use std::sync::{Arc, Mutex};
+    use concorde_expand::procmacro::{BANG, PmOut, PmTok, delim, tag};
 
-    struct EmitLocHost;
-    impl PmHost for EmitLocHost {
-        fn expand(
-            &mut self,
-            _index: u32,
-            globals: [PmSpan; 3],
-            _attr: Option<&[PmTok]>,
-            _input: &[PmTok],
-            _cx: &mut dyn PmServices,
-        ) -> Result<PmOut, String> {
-            let span = globals[1];
-            Ok(PmOut {
-                tokens: Ok(vec![
-                    PmTok { tag: tag::IDENT, text: "const".into(), span, ..Default::default() },
-                    PmTok { tag: tag::IDENT, text: "LINE".into(), span, ..Default::default() },
-                    PmTok { tag: tag::OP, text: ":".into(), span, ..Default::default() },
-                    PmTok { tag: tag::IDENT, text: "u32".into(), span, ..Default::default() },
-                    PmTok { tag: tag::OP, text: "=".into(), span, ..Default::default() },
-                    PmTok { tag: tag::IDENT, text: "line".into(), span, ..Default::default() },
-                    PmTok { tag: tag::OP, text: "!".into(), span, ..Default::default() },
-                    PmTok {
-                        tag: tag::OPEN,
-                        kind: concorde_expand::procmacro::delim::PAREN,
-                        span,
-                        ..Default::default()
-                    },
-                    PmTok {
-                        tag: tag::CLOSE,
-                        kind: concorde_expand::procmacro::delim::PAREN,
-                        span,
-                        ..Default::default()
-                    },
-                    PmTok { tag: tag::OP, text: ";".into(), span, ..Default::default() },
-                ]),
-                diags: vec![],
-            })
-        }
-    }
+    let host = FnHost(|globals: [concorde_expand::procmacro::PmSpan; 3], _: &[concorde_expand::procmacro::PmTok]| {
+        let sp = globals[1];
+        Ok(PmOut {
+            tokens: Ok(vec![
+                pm_tok(tag::IDENT, "const", sp), pm_tok(tag::IDENT, "LINE", sp), pm_tok(tag::OP, ":", sp),
+                pm_tok(tag::IDENT, "u32", sp), pm_tok(tag::OP, "=", sp), pm_tok(tag::IDENT, "line", sp),
+                pm_tok(tag::OP, "!", sp),
+                PmTok { tag: tag::OPEN, kind: delim::PAREN, span: sp, ..Default::default() },
+                PmTok { tag: tag::CLOSE, kind: delim::PAREN, span: sp, ..Default::default() },
+                pm_tok(tag::OP, ";", sp),
+            ]),
+            diags: vec![],
+        })
+    });
 
     let stub = r#"
         #[rustc_builtin_macro]
@@ -383,9 +420,7 @@ fn locate_proc_macro_output_file_and_line() {
         concorde_expand::driver::FileMeta { path: "pm.rs".into(), start: 0 },
         concorde_expand::driver::FileMeta { path: "user.rs".into(), start: stub.len() as u32 },
     ];
-    let mut crates = concorde_cpu::FxMap::default();
-    crates.insert(0u16, vec![PmDecl { name: "emit_loc".into(), kind: BANG, index: 0, attrs: vec![] }]);
-    ex.pm_setup(Arc::new(Mutex::new(Box::new(EmitLocHost))), crates);
+    setup_pm_one(&mut ex, 0, "emit_loc", BANG, host);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     let leaves: Vec<u32> = (0..ex.arena.len())
@@ -393,10 +428,8 @@ fn locate_proc_macro_output_file_and_line() {
         .map(|i| i as u32)
         .collect();
     assert_eq!(leaves.len(), 1, "expected 1 CONST_INIT leaf emitted by proc macro");
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_bodies_clean(&mut ex, &mut syn, &leaves);
     assert_eq!(bs.invocations, 1, "expected line!() in proc-macro output to expand; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
 
 /// Expands all 12 `half-2.7.1/src/binary16/arch/aarch64.rs` `asm!` blocks and verifies exact 32-bit AArch64 machine
@@ -406,9 +439,6 @@ fn inline_asm_assembles_all_half_aarch64_blocks() {
     use concorde_expand::builtins::asm::{AsmIn, AsmOut, AsmRegClass};
 
     let code = r#"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
-
 fn f1(i: u16) -> f32 {
     let result: f32;
     unsafe { asm!("fcvt {0:s}, {1:h}", out(vreg) result, in(vreg) i, options(pure, nomem, nostack, preserves_flags)); }
@@ -493,24 +523,26 @@ fn f12(a: u16, b: u16) -> u16 {
     result
 }
 "#;
-    let (mut ex, mut syn) = single_crate("half_asm_test", 2021, code);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let (mut ex, mut syn) = asm_crate("half_asm_test", 2021, code);
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 12);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
-    assert_eq!(ex.inline_asms.len(), 12);
-
-    assert_eq!(ex.inline_asms[0].insns, vec![0x1EE2_4020]); // fcvt s0, h1
-    assert_eq!(ex.inline_asms[1].insns, vec![0x1EE2_C020]); // fcvt d0, h1
-    assert_eq!(ex.inline_asms[2].insns, vec![0x1E23_C020]); // fcvt h0, s1
-    assert_eq!(ex.inline_asms[3].insns, vec![0x1E63_C020]); // fcvt h0, d1
-    assert_eq!(ex.inline_asms[4].insns, vec![0x0E21_7820]); // fcvtl v0.4s, v1.4h
-    assert_eq!(ex.inline_asms[5].insns, vec![0x0E21_6820]); // fcvtn v0.4h, v1.4s
-    assert_eq!(ex.inline_asms[6].insns, vec![0x0E21_7862, 0x0E61_7840, 0x4E61_7841]);
+    assert_asm_insns(
+        &ex,
+        &[
+            &[0x1EE2_4020], // fcvt s0, h1
+            &[0x1EE2_C020], // fcvt d0, h1
+            &[0x1E23_C020], // fcvt h0, s1
+            &[0x1E63_C020], // fcvt h0, d1
+            &[0x0E21_7820], // fcvtl v0.4s, v1.4h
+            &[0x0E21_6820], // fcvtn v0.4h, v1.4s
+            &[0x0E21_7862, 0x0E61_7840, 0x4E61_7841],
+            &[0x0E61_6841, 0x4E61_6861, 0x0E21_6820],
+            &[0x1EE2_2820], // fadd h0, h1, h2
+            &[0x1EE2_3820], // fsub h0, h1, h2
+            &[0x1EE2_0820], // fmul h0, h1, h2
+            &[0x1EE2_1820], // fdiv h0, h1, h2
+        ],
+    );
     assert_eq!(
         ex.inline_asms[6].outputs,
         vec![
@@ -520,11 +552,6 @@ fn f12(a: u16, b: u16) -> u16 {
         ]
     );
     assert_eq!(ex.inline_asms[6].inputs, vec![AsmIn { class: AsmRegClass::Vreg, reg: 3 }]);
-    assert_eq!(ex.inline_asms[7].insns, vec![0x0E61_6841, 0x4E61_6861, 0x0E21_6820]);
-    assert_eq!(ex.inline_asms[8].insns, vec![0x1EE2_2820]); // fadd h0, h1, h2
-    assert_eq!(ex.inline_asms[9].insns, vec![0x1EE2_3820]); // fsub h0, h1, h2
-    assert_eq!(ex.inline_asms[10].insns, vec![0x1EE2_0820]); // fmul h0, h1, h2
-    assert_eq!(ex.inline_asms[11].insns, vec![0x1EE2_1820]); // fdiv h0, h1, h2
 }
 
 /// Zero-operand `nop` stays a 0-token expansion (preserving `std`'s digest), `inout`/named GP operands assemble
@@ -534,9 +561,6 @@ fn inline_asm_nop_inout_and_unknown_mnemonic_error() {
     use concorde_expand::builtins::asm::{AsmIn, AsmOut, AsmRegClass};
 
     let code = r#"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
-
 fn hint_nop() {
     unsafe { asm!("nop", options(nomem, nostack, preserves_flags)); }
 }
@@ -548,7 +572,7 @@ fn bad(x: u64) {
     unsafe { asm!("bogus_insn {0}", in(reg) x); }
 }
 "#;
-    let (mut ex, mut syn) = single_crate("asm_edge_test", 2021, code);
+    let (mut ex, mut syn) = asm_crate("asm_edge_test", 2021, code);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     let leaves = fn_body_leaves(&ex);
@@ -557,8 +581,7 @@ fn bad(x: u64) {
     assert_eq!(bs.failed, 1, "expected bogus_insn to fail; diags: {:?}", ex.diags);
     assert!(ex.diags.iter().any(|d| d.msg.contains("bogus_insn")), "diags: {:?}", ex.diags);
     // `hint_nop` must not record an entry; only `add_inout` records index 0.
-    assert_eq!(ex.inline_asms.len(), 1);
-    assert_eq!(ex.inline_asms[0].insns, vec![0x8B01_0000]); // add x0, x0, x1
+    assert_asm_insns(&ex, &[&[0x8B01_0000]]); // add x0, x0, x1
     assert_eq!(
         ex.inline_asms[0].inputs,
         vec![AsmIn { class: AsmRegClass::Reg, reg: 0 }, AsmIn { class: AsmRegClass::Reg, reg: 1 }]
@@ -574,9 +597,6 @@ fn bad(x: u64) {
 #[test]
 fn inline_asm_barriers_libm_and_constant_time_eq() {
     let code = r#"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
-
 fn zmij_barriers(mut p: u64, mut v: u128, mut exp: i32) {
     unsafe {
         asm!("/*{0}*/", inout(reg) p);
@@ -612,31 +632,18 @@ fn cteq_dit_neon(a: u128, b: u128) -> u64 {
     mask
 }
 "#;
-    let (mut ex, mut syn) = single_crate("asm_extra_test", 2021, code);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let (mut ex, mut syn) = asm_crate("asm_extra_test", 2021, code);
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 18);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
     // 4 zmij barriers emit 0 entries; 6 libm + 8 cteq/objc2 = 14 recorded entries.
-    assert_eq!(ex.inline_asms.len(), 14);
-    assert_eq!(ex.inline_asms[0].insns, vec![0x1F01_0800]); // fmadd s0, s0, s1, s2
-    assert_eq!(ex.inline_asms[1].insns, vec![0x1F41_0800]); // fmadd d0, d0, d1, d2
-    assert_eq!(ex.inline_asms[2].insns, vec![0x1EE4_4000]); // frintn h0, h0
-    assert_eq!(ex.inline_asms[3].insns, vec![0x1E24_4000]); // frintn s0, s0
-    assert_eq!(ex.inline_asms[4].insns, vec![0x1E64_4000]); // frintn d0, d0
-    assert_eq!(ex.inline_asms[5].insns, vec![0x1E61_C000]); // fsqrt d0, d0
-    assert_eq!(ex.inline_asms[6].insns, vec![0xD53B_42A0]); // mrs x0, dit
-    assert_eq!(ex.inline_asms[7].insns, vec![0xD503_415F]); // msr dit, #1
-    assert_eq!(ex.inline_asms[8].insns, vec![0xD503_30FF]); // sb
-    assert_eq!(ex.inline_asms[9].insns, vec![0x6E22_8C20]); // cmeq v0.16b, v1.16b, v2.16b
-    assert_eq!(ex.inline_asms[10].insns, vec![0x4E22_1C20]); // and v0.16b, v1.16b, v2.16b
-    assert_eq!(ex.inline_asms[11].insns, vec![0x0F0C_8420]); // shrn v0.8b, v1.8h, #4
-    assert_eq!(ex.inline_asms[12].insns, vec![0xD51B_42A0]); // msr dit, x0
-    assert_eq!(ex.inline_asms[13].insns, vec![0xAA1D_03FD]); // mov fp, fp (objc2 ARC marker)
+    assert_asm_insns(
+        &ex,
+        &[
+            &[0x1F01_0800], &[0x1F41_0800], &[0x1EE4_4000], &[0x1E24_4000], &[0x1E64_4000], &[0x1E61_C000],
+            &[0xD53B_42A0], &[0xD503_415F], &[0xD503_30FF], &[0x6E22_8C20], &[0x4E22_1C20], &[0x0F0C_8420],
+            &[0xD51B_42A0], &[0xAA1D_03FD],
+        ],
+    );
 }
 
 /// Eager builtins like `objc2`'s `concat!(__sel_data!(...), '\0')` interleaved with `macro_rules!` and regular
@@ -665,16 +672,10 @@ macro_rules! wrap {
         ));
     }
     let (mut ex, mut syn) = single_crate("eager_rebase_test", 2021, &code);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     // All 240 body macro calls (80 eager concat + 80 stringify + 80 wrap) must finish in 1 planning pass (no replan!).
     assert_eq!(bs.planned_passes, 1, "expected 1 planning pass without replanning, got {}", bs.planned_passes);
     assert_eq!(bs.invocations, 240);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
     let n_ctx = ex.hyg.ctx.len() as u32;
     assert!(ex.toks.ctx.iter().all(|&c| c < n_ctx), "rebased token context out of range");
 }
@@ -800,11 +801,8 @@ fn explicit_use_shadows_dep_macro_export_select_biased() {
         "futures_util::select_biased must be exported from document_select_macro!"
     );
     let leaves = ex.body_leaves(root2);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_bodies_clean(&mut ex, &mut syn, &leaves);
     assert_eq!(bs.invocations, 5, "expected 5 body macro calls to expand; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
 }
 
 /// Regression for Bevy 0.20.1 (`bevy_anti_alias::smaa::SmaaPlugin::build` / `bevy_asset::embedded_asset!`):
@@ -931,36 +929,18 @@ fn module_reexport_explicit_shadows_glob_and_private_sibling_use() {
             ("bevy_anti_alias", 2024, 3, &[("bevy_render", 2)]),
         ],
     );
-    let r3 = roots[3];
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = ex.body_leaves(r3);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_crate_bodies_clean(&mut ex, &mut syn, roots[3]);
     assert_eq!(bs.invocations, 5, "expected 5 macro expansions; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
 }
 
 #[test]
 fn attr_scan_and_late_linked_submodules_keep_crate_renames() {
     use concorde_expand::driver::ModResolver;
-    use concorde_expand::procmacro::{ATTR, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok};
-    use std::sync::{Arc, Mutex};
+    use concorde_expand::procmacro::{ATTR, PmOut};
 
-    struct NoopHost;
-    impl PmHost for NoopHost {
-        fn expand(
-            &mut self,
-            _index: u32,
-            _globals: [PmSpan; 3],
-            _attr: Option<&[PmTok]>,
-            input: &[PmTok],
-            _cx: &mut dyn PmServices,
-        ) -> Result<PmOut, String> {
-            Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
-        }
-    }
+    let host = FnHost(|_: [concorde_expand::procmacro::PmSpan; 3], input: &[concorde_expand::procmacro::PmTok]| {
+        Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+    });
 
     // Replicates separate-host (`opts.share = None`) where `pm.attr_names` is populated before `ex.start()`:
     // crate 0 has an attribute matching `pm.attr_names` in its root, while crate 2 (`icu_locale_core`) links a
@@ -1011,9 +991,7 @@ fn attr_scan_and_late_linked_submodules_keep_crate_renames() {
             _ => None,
         }
     }));
-    let mut pm_crates = concorde_cpu::FxMap::default();
-    pm_crates.insert(1u16, vec![PmDecl { name: "make_ule".into(), kind: ATTR, index: 0, attrs: vec![] }]);
-    ex.pm_setup(Arc::new(Mutex::new(Box::new(NoopHost))), pm_crates);
+    setup_pm_one(&mut ex, 1, "make_ule", ATTR, host);
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     assert_eq!(ex.pending_calls(), 0, "all macro calls must resolve; diags: {:?}", ex.diags);
@@ -1115,15 +1093,8 @@ fn dollar_crate_submodule_reexport_does_not_self_loop_memoffset() {
             ("user", 2024, 2, &[("core", 0), ("memoffset", 1)]),
         ],
     );
-    let r2 = roots[2];
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = ex.body_leaves(r2);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_crate_bodies_clean(&mut ex, &mut syn, roots[2]);
     assert_eq!(bs.invocations, 3, "offset_of! -> _impl! -> core::mem::offset_of!; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
 }
 
 /// An infinitely self-recursive body macro must stop at `expand_in_bodies`'s round cap with a diagnostic rather than
@@ -1203,19 +1174,14 @@ fn resolve_cache_invalidates_on_late_use_and_respects_block_shadowing() {
     assert!(ex.syntax_errors.is_empty(), "item syntax errors: {:?}", ex.syntax_errors);
     assert_eq!(ex.pending_calls(), 0, "aliased_late! must resolve once emit_use! adds the use item");
     let leaves = ex.body_leaves(r2);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_bodies_clean(&mut ex, &mut syn, &leaves);
     assert_eq!(bs.invocations, 2, "both block-shadowed tag! calls must expand; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "block-shadowed tag! calls failed: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
 
 /// Verifies AArch64 `prfm`, `umaddl`/`umulh` multiply-accumulate instructions, and `#`-comment barriers (`zeroize`).
 #[test]
 fn inline_asm_prfm_umaddl_and_hash_barrier() {
     let code = r##"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
-
 fn ops(p: *const u8, a: u32, b: u32, c: u64, x: u64, y: u64) -> (u64, u64) {
     let mut res: u64;
     let mut hi: u64;
@@ -1236,21 +1202,11 @@ fn ops(p: *const u8, a: u32, b: u32, c: u64, x: u64, y: u64) -> (u64, u64) {
     (res, hi)
 }
 "##;
-    let (mut ex, mut syn) = single_crate("asm_prfm_umaddl", 2024, code);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let (mut ex, mut syn) = asm_crate("asm_prfm_umaddl", 2024, code);
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 5);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
     // `# {}` barrier records 0 entries; 4 real instructions record 4 entries.
-    assert_eq!(ex.inline_asms.len(), 4);
-    assert_eq!(ex.inline_asms[0].insns, vec![0xF980_0000]); // prfm pldl1keep, [x0]
-    assert_eq!(ex.inline_asms[1].insns, vec![0xF980_2000]); // prfm pldl1keep, [x0, #64]
-    assert_eq!(ex.inline_asms[2].insns, vec![0x9BA2_0C20]); // umaddl x0, w1, w2, x3
-    assert_eq!(ex.inline_asms[3].insns, vec![0x9BC2_7C20]); // umulh x0, x1, x2
+    assert_asm_insns(&ex, &[&[0xF980_0000], &[0xF980_2000], &[0x9BA2_0C20], &[0x9BC2_7C20]]);
 }
 
 /// Hardened `--test` harness: prelude-qualified `#[core::prelude::v1::test]` / `#[::core::prelude::v1::test]` /
@@ -1377,14 +1333,8 @@ mod tests {
         &[std_crate, user],
         &[("std", 2024, 0, &[]), ("user", 2024, 1, &[("std", 0)])],
     );
-    let r1 = roots[1];
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = ex.body_leaves(r1);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_crate_bodies_clean(&mut ex, &mut syn, roots[1]);
     assert_eq!(bs.invocations, 4, "all 4 assert_eq! calls must expand; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
 }
 
 /// Verifies Linux / bare-metal AArch64 inline `asm!` (`svc #0` with bridged `in("x8")`, `mrs`/`msr tpidr_el0`,
@@ -1395,8 +1345,6 @@ fn inline_asm_linux_svc_x8_bridge_sysregs_and_raw_cfg() {
     use concorde_expand::cfg::CfgSet;
 
     let code = r##"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
 #[rustc_builtin_macro]
 macro_rules! naked_asm { () => {} }
 #[rustc_builtin_macro]
@@ -1421,28 +1369,26 @@ fn linux_ops(nr: u64, status: u64, mut a0: u64) -> (u64, u64, bool) {
     (ret + tp, el, cfg!(target_os = r"linux"))
 }
 "##;
-    let (mut ex, mut syn) = single_crate("linux_asm_test", 2024, code);
+    let (mut ex, mut syn) = asm_crate("linux_asm_test", 2024, code);
     ex.crates[0].cfg = CfgSet::from_lines(["target_os=\"linux\"", "target_arch=\"aarch64\""]);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 8, "6 asm! + 1 naked_asm! + 1 cfg!; diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
-    assert_eq!(ex.inline_asms.len(), 6);
-    assert_eq!(ex.inline_asms[0].insns, vec![0xAA01_03E8, 0xD400_0001]); // mov x8, x1; svc #0
+    assert_asm_insns(
+        &ex,
+        &[
+            &[0xAA01_03E8, 0xD400_0001], // mov x8, x1; svc #0
+            &[0xD53B_D040],              // mrs x0, tpidr_el0
+            &[0xD51B_D040],              // msr tpidr_el0, x0
+            &[0xD503_3F5F, 0xD503_229F, 0xD503_229F, 0x0000_0001],
+            &[0xD538_4240],              // mrs x0, currentel
+            &[0xAA01_03E8, 0xD400_0001], // mov x8, x1; svc #0 (noreturn)
+        ],
+    );
     assert_eq!(
         ex.inline_asms[0].inputs,
         vec![AsmIn { class: AsmRegClass::Reg, reg: 1 }, AsmIn { class: AsmRegClass::Reg, reg: 0 }]
     );
     assert_eq!(ex.inline_asms[0].outputs, vec![AsmOut { class: AsmRegClass::Reg, reg: 0, discard: false }]);
-    assert_eq!(ex.inline_asms[1].insns, vec![0xD53B_D040]); // mrs x0, tpidr_el0
-    assert_eq!(ex.inline_asms[2].insns, vec![0xD51B_D040]); // msr tpidr_el0, x0
-    assert_eq!(ex.inline_asms[3].insns, vec![0xD503_3F5F, 0xD503_229F, 0xD503_229F, 0x0000_0001]);
-    assert_eq!(ex.inline_asms[4].insns, vec![0xD538_4240]); // mrs x0, currentel
-    assert_eq!(ex.inline_asms[5].insns, vec![0xAA01_03E8, 0xD400_0001]); // mov x8, x1; svc #0 (noreturn)
     assert!(ex.inline_asms[5].noreturn);
 }
 
@@ -1454,9 +1400,6 @@ fn inline_asm_x86_64_typecheck_expansion() {
     use concorde_expand::cfg::CfgSet;
 
     let code = r##"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
-
 fn x86_ops(leaf: u32, xcr: u32, nr: usize, fd: usize, buf: *const u8, len: usize) -> (u32, u32, u32, u64, isize, usize) {
     let mut eax = leaf;
     let mut ecx: u32;
@@ -1470,37 +1413,10 @@ fn x86_ops(leaf: u32, xcr: u32, nr: usize, fd: usize, buf: *const u8, len: usize
     unsafe {
         asm!("pause", options(nomem, nostack, preserves_flags));
         asm!("nop; lfence; mfence; sfence", options(nostack));
-        asm!(
-            "cpuid",
-            inout("eax") eax,
-            lateout("ecx") ecx,
-            lateout("edx") edx,
-            options(nomem, nostack, preserves_flags),
-        );
-        asm!(
-            "xgetbv",
-            in("ecx") xcr,
-            out("eax") xlo,
-            out("edx") xhi,
-            options(nomem, nostack, preserves_flags),
-        );
-        asm!(
-            "rdtsc",
-            out("eax") tlo,
-            out("edx") thi,
-            options(nomem, nostack, preserves_flags),
-        );
-        asm!(
-            "syscall",
-            in("rax") nr,
-            in("rdi") fd,
-            in("rsi") buf,
-            in("rdx") len,
-            lateout("rax") ret,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
+        asm!("cpuid", inout("eax") eax, lateout("ecx") ecx, lateout("edx") edx, options(nomem, nostack, preserves_flags));
+        asm!("xgetbv", in("ecx") xcr, out("eax") xlo, out("edx") xhi, options(nomem, nostack, preserves_flags));
+        asm!("rdtsc", out("eax") tlo, out("edx") thi, options(nomem, nostack, preserves_flags));
+        asm!("syscall", in("rax") nr, in("rdi") fd, in("rsi") buf, in("rdx") len, lateout("rax") ret, out("rcx") _, out("r11") _, options(nostack));
         asm!("/* {0} */", inout(reg) len => copied, options(nomem, nostack, preserves_flags));
     }
     (eax, ecx, edx, ((xhi as u64) << 32) | (xlo as u64) | (tlo as u64) | (thi as u64), ret, copied)
@@ -1510,32 +1426,12 @@ fn x86_trap() -> ! {
     unsafe { asm!("ud2", options(noreturn, nomem, nostack)) }
 }
 "##;
-    let (mut ex, mut syn) = single_crate("x86_asm_test", 2024, code);
+    let (mut ex, mut syn) = asm_crate("x86_asm_test", 2024, code);
     ex.crates[0].cfg = CfgSet::from_lines(["target_arch=\"x86_64\"", "target_os=\"linux\""]);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 8, "diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
     assert!(ex.inline_asms.is_empty(), "x86_64 expansion must not record ARM64 entries");
-    let exp_text = |e: &concorde_expand::driver::Exp| {
-        if e.root == concorde_expand::arena::NONE {
-            String::new()
-        } else {
-            let r = e.root as usize;
-            concorde_expand::print::tokens_to_string(
-                &ex.toks,
-                &ex.src,
-                &ex.syms,
-                ex.arena.tok_lo[r] as usize,
-                ex.arena.tok_hi[r] as usize,
-            )
-        }
-    };
-    let texts: Vec<String> = ex.expansions.iter().map(exp_text).collect();
+    let texts: Vec<String> = ex.expansions.iter().map(|e| exp_text(&ex, e)).collect();
     assert!(texts.iter().any(|t| t.contains("loop")), "noreturn ud2 must emit `loop {{}}`: {texts:?}");
     assert!(texts.iter().all(|t| !t.contains("__concorde_asm_id")), "x86_64 must not emit ARM64 marker: {texts:?}");
 }
@@ -1546,8 +1442,6 @@ fn x86_trap() -> ! {
 #[test]
 fn inline_asm_x86_64_barriers_preserve_inout_and_respect_target_opt() {
     let code = r##"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
 #[rustc_builtin_macro]
 macro_rules! concat { () => {} }
 
@@ -1565,31 +1459,14 @@ fn barriers(mut p: usize, ptr: *const u8) -> usize {
     p
 }
 "##;
-    let (mut ex, mut syn) = single_crate("x86_barriers", 2024, code);
+    let (mut ex, mut syn) = asm_crate("x86_barriers", 2024, code);
     ex.opts.target_x86_64 = true;
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 8, "diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
     assert!(ex.inline_asms.is_empty(), "x86_64 barriers must not record ARM64 entries");
     let mut non_empty = 0usize;
     for e in &ex.expansions {
-        let text = if e.root == concorde_expand::arena::NONE {
-            String::new()
-        } else {
-            let r = e.root as usize;
-            concorde_expand::print::tokens_to_string(
-                &ex.toks,
-                &ex.src,
-                &ex.syms,
-                ex.arena.tok_lo[r] as usize,
-                ex.arena.tok_hi[r] as usize,
-            )
-        };
+        let text = exp_text(&ex, e);
         assert!(!text.contains("MaybeUninit"), "pure x86_64 barrier must NOT clobber inout variable: {text}");
         assert!(!text.contains("__concorde_asm_id"), "x86_64 barrier must not emit ARM64 marker: {text}");
         if !text.trim().is_empty() {
@@ -1629,11 +1506,8 @@ fn use_pool() -> usize {
     ex.start();
     ex.run(&mut syn, 16).unwrap();
     let leaves = ex.body_leaves(0);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    let bs = run_bodies_clean(&mut ex, &mut syn, &leaves);
     assert_eq!(bs.invocations, 3, "diags: {:?}", ex.diags);
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
 }
 
 /// Regression for `cmov` & `ctutils`: nested `macro_rules!` passing `$tst:expr` / `$csel:expr` into brace-delimited
@@ -1642,9 +1516,6 @@ fn use_pool() -> usize {
 #[test]
 fn inline_asm_cmov_tst_cmp_csel_and_bitwise() {
     let code = r#"
-#[rustc_builtin_macro]
-macro_rules! asm { () => {} }
-
 macro_rules! csel {
     ($tst:expr, $csel:expr, $dst:expr, $src:expr, $condition:expr) => {
         unsafe {
@@ -1691,27 +1562,14 @@ fn extra_ops(a: u64, b: u64) -> u64 {
     out
 }
 "#;
-    let (mut ex, mut syn) = single_crate("cmov_asm_test", 2024, code);
-    ex.start();
-    ex.run(&mut syn, 16).unwrap();
-    let leaves = fn_body_leaves(&ex);
-    let bs = ex.expand_bodies(&mut syn, &leaves).unwrap();
-    assert_eq!(bs.failed, 0, "diags: {:?}", ex.diags);
-    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
-    assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
-    assert_eq!(ex.inline_asms.len(), 2);
+    let (mut ex, mut syn) = asm_crate("cmov_asm_test", 2024, code);
+    let _ = run_fn_bodies_clean(&mut ex, &mut syn);
     // `extra_ops`'s direct `asm!` expands in body round 1; `cmovnz`'s `csel32!` -> `csel!` -> `asm!` expands in round 3.
-    assert_eq!(
-        ex.inline_asms[0].insns,
-        vec![
-            0xEB02_003F, // cmp x1, x2
-            0x9A82_0020, // csel x0, x1, x2, eq
-            0x9A9F_07E0, // cset x0, ne
-            0x1A81_1420, // cinc w0, w1, eq
-            0x8A02_0020, // and x0, x1, x2
-            0x7200_1C20, // ands w0, w1, #0xff
-            0xAA21_03E0, // mvn x0, x1
-        ]
+    assert_asm_insns(
+        &ex,
+        &[
+            &[0xEB02_003F, 0x9A82_0020, 0x9A9F_07E0, 0x1A81_1420, 0x8A02_0020, 0x7200_1C20, 0xAA21_03E0],
+            &[0x7200_1C1F, 0x1A83_1041],
+        ],
     );
-    assert_eq!(ex.inline_asms[1].insns, vec![0x7200_1C1F, 0x1A83_1041]); // tst w0, #0xff; csel w1, w2, w3, ne
 }

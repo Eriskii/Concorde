@@ -68,6 +68,17 @@ const SNIPPETS: [&str; 21] = [
     "fn pr() { if let ::A ... ::m::B = 1 {} match x { ::A ..= ::m::B => {}, ::A.. => {}, <T>::MIN ..= <T as Tr>::MAX => {}, _ => {} } }",
 ];
 
+fn check_decomps(e: &Env, h: &Host, rep: &cpu_support::lockstep::Report) {
+    assert!(rep.last.errors.is_empty(), "{:?}", rep.last.errors.first());
+    for coarse in [true, false] {
+        for body in [None, Some((2, 1)), Some((8, 2)), Some((32, 8))] {
+            let c = Config { coarse, body, ..cfg() };
+            let r = run(e, h, &c, &mut all);
+            assert_eq!(r.last.arena, rep.last.arena, "coarse {coarse} body {body:?}");
+        }
+    }
+}
+
 #[test]
 fn snippet_bodies_match() {
     let e = env(4);
@@ -75,15 +86,7 @@ fn snippet_bodies_match() {
     let h = e.gpu.lex_sources(&files);
     let rep = run(&e, &h, &cfg(), &mut all);
     assert!(rep.passes >= 2, "nested items need a second pass, ran {}", rep.passes);
-    assert!(rep.last.errors.is_empty(), "{:?}", rep.last.errors.first());
-    // The other decompositions: the arena only.
-    for coarse in [true, false] {
-        for body in [None, Some((2, 1)), Some((8, 2)), Some((32, 8))] {
-            let c = Config { coarse, body, ..cfg() };
-            let r = run(&e, &h, &c, &mut all);
-            assert_eq!(r.last.arena, rep.last.arena, "coarse {coarse} body {body:?}");
-        }
-    }
+    check_decomps(&e, &h, &rep);
 }
 
 /// The constructs of the grammar check's last gaps: fn delegation (`reuse`, items, statements, lists, globs,
@@ -105,14 +108,7 @@ fn new_syntax_bodies_match() {
     ];
     let h = e.gpu.lex_sources(&src);
     let rep = run(&e, &h, &cfg(), &mut all);
-    assert!(rep.last.errors.is_empty(), "{:?}", rep.last.errors.first());
-    for coarse in [true, false] {
-        for body in [None, Some((2, 1)), Some((8, 2)), Some((32, 8))] {
-            let c = Config { coarse, body, ..cfg() };
-            let r = run(&e, &h, &c, &mut all);
-            assert_eq!(r.last.arena, rep.last.arena, "coarse {coarse} body {body:?}");
-        }
-    }
+    check_decomps(&e, &h, &rep);
 }
 
 /// Edition 2015 (`concorde_lex::mark_edition`): `try`, `async`, `await` and `dyn` as identifiers, `dyn` as a trait
@@ -130,14 +126,7 @@ fn edition_2015_bodies_match() {
     let n = h.n();
     concorde_lex::mark_edition(&h.kind[..n], &mut h.flags[..n], &h.aux[..n], 2015);
     let rep = run(&e, &h, &cfg(), &mut all);
-    assert!(rep.last.errors.is_empty(), "{:?}", rep.last.errors.first());
-    for coarse in [true, false] {
-        for body in [None, Some((2, 1)), Some((8, 2)), Some((32, 8))] {
-            let c = Config { coarse, body, ..cfg() };
-            let r = run(&e, &h, &c, &mut all);
-            assert_eq!(r.last.arena, rep.last.arena, "coarse {coarse} body {body:?}");
-        }
-    }
+    check_decomps(&e, &h, &rep);
 }
 
 #[test]

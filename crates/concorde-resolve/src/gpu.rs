@@ -248,6 +248,33 @@ impl<'a> Gpu<'a> {
         b.dispatch_threads(slot::N, 32);
     }
 
+    fn encode_indirect(&self, kernel: &'static str, slot: usize, bind: impl FnOnce(&CommandBatch)) {
+        let off = slot * slot::STRIDE * 4;
+        assert!(off.is_multiple_of(256), "concorde-resolve constant buffer offset {off} must be 256-byte aligned");
+        let b = &self.batch();
+        b.bind_pipeline(self.ctx.pipeline(kernel));
+        bind(b);
+        b.set_buffer_offset(BUF_N, self.counts_aligned, off);
+        b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
+    }
+
+    fn launch(
+        &self,
+        kernel: &'static str,
+        threads: usize,
+        tg: usize,
+        cap: u32,
+        share: u64,
+        bind: impl FnOnce(&CommandBatch),
+    ) -> Result<(), String> {
+        self.need(kernel, cap, share, None)?;
+        let b = &self.batch();
+        b.bind_pipeline(self.ctx.pipeline(kernel));
+        bind(b);
+        b.dispatch_threads(threads, tg);
+        Ok(())
+    }
+
     /// Launches `kernel` over the items of `slot` (threads = count, or threadgroups = count for `slot::BLOCKS`), each
     /// thread with at most `cap` steps and all of them a share of `share` steps of the pool. `bind` sets the kernel's
     /// buffers (the pool at `pool_word()`); the count is bound at buffer 30.
@@ -260,13 +287,7 @@ impl<'a> Gpu<'a> {
         bind: impl FnOnce(&CommandBatch),
     ) -> Result<(), String> {
         self.need(kernel, cap, share, None)?;
-        let off = slot * slot::STRIDE * 4;
-        assert!(off.is_multiple_of(256), "concorde-resolve constant buffer offset {off} must be 256-byte aligned");
-        let b = &self.batch();
-        b.bind_pipeline(self.ctx.pipeline(kernel));
-        bind(b);
-        b.set_buffer_offset(BUF_N, self.counts_aligned, off);
-        b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
+        self.encode_indirect(kernel, slot, bind);
         Ok(())
     }
 
@@ -303,11 +324,7 @@ impl<'a> Gpu<'a> {
         let k = Self::parts_for(cap, share);
         let per = n.div_ceil(k as usize).max(1);
         for part in 0..k {
-            self.need(kernel, cap, share.div_ceil(k as u64), None)?;
-            let b = &self.batch();
-            b.bind_pipeline(self.ctx.pipeline(kernel));
-            bind(b, part, k);
-            b.dispatch_threads(per, tg);
+            self.launch(kernel, per, tg, cap, share.div_ceil(k as u64), |b| bind(b, part, k))?;
         }
         Ok(())
     }
@@ -335,22 +352,13 @@ impl<'a> Gpu<'a> {
                 let w = self.pool_word();
                 let b = &self.batch();
                 b.bind_pipeline(self.ctx.pipeline("res_arm"));
-                if part == 0 {
-                    b.set_buffer_offset(0, &self.status, w * 4);
-                } else {
-                    b.set_buffer_offset(0, to.0, to.1 * 4);
-                }
+                let (src, src_off) = if part == 0 { (&self.status, w * 4) } else { (to.0, to.1 * 4) };
+                b.set_buffer_offset(0, src, src_off);
                 b.set_buffer_offset(1, to.0, to.1 * 4);
                 b.set_bytes(2, &value);
                 b.dispatch_threads(1, 1);
             }
-            let off = slot * slot::STRIDE * 4;
-            assert!(off.is_multiple_of(256), "concorde-resolve constant buffer offset {off} must be 256-byte aligned");
-            let b = &self.batch();
-            b.bind_pipeline(self.ctx.pipeline(kernel));
-            bind(b, part, k);
-            b.set_buffer_offset(BUF_N, self.counts_aligned, off);
-            b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
+            self.encode_indirect(kernel, slot, |b| bind(b, part, k));
         }
         Ok(())
     }
@@ -363,12 +371,7 @@ impl<'a> Gpu<'a> {
         share: u64,
         bind: impl FnOnce(&CommandBatch),
     ) -> Result<(), String> {
-        self.need(kernel, cap, share, None)?;
-        let b = &self.batch();
-        b.bind_pipeline(self.ctx.pipeline(kernel));
-        bind(b);
-        b.dispatch_threads(1, 1);
-        Ok(())
+        self.launch(kernel, 1, 1, cap, share, bind)
     }
 
     /// `threads` threads with a host-known count, each with at most `cap` steps, all of them a share of `share`.
@@ -380,12 +383,7 @@ impl<'a> Gpu<'a> {
         share: u64,
         bind: impl FnOnce(&CommandBatch),
     ) -> Result<(), String> {
-        self.need(kernel, cap, share, None)?;
-        let b = &self.batch();
-        b.bind_pipeline(self.ctx.pipeline(kernel));
-        bind(b);
-        b.dispatch_threads(threads, TG);
-        Ok(())
+        self.launch(kernel, threads, TG, cap, share, bind)
     }
 
     /// Copies up to four 1-element totals (scan totals) into count slots, adding a constant to each.

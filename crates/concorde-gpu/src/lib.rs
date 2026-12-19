@@ -27,7 +27,6 @@ pub mod safety;
 pub mod scan;
 mod scratch;
 mod sendable;
-pub mod stage;
 mod wrap;
 
 pub use buffer::{GpuBuffer, ensure_cap};

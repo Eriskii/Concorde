@@ -276,21 +276,9 @@ pub fn piece_cuts(t: &Toks, bytes: usize, threads: usize, split: usize) -> Vec<u
             } else if kd == ident {
                 matches!(
                     t.aux[i],
-                    sym::KW_PUB
-                        | sym::KW_FN
-                        | sym::KW_STRUCT
-                        | sym::KW_ENUM
-                        | sym::KW_IMPL
-                        | sym::KW_TRAIT
-                        | sym::KW_CONST
-                        | sym::KW_STATIC
-                        | sym::KW_TYPE
-                        | sym::KW_MOD
-                        | sym::KW_USE
-                        | sym::KW_EXTERN
-                        | sym::KW_UNSAFE
-                        | sym::KW_ASYNC
-                        | sym::MACRO_RULES
+                    sym::KW_PUB | sym::KW_FN | sym::KW_STRUCT | sym::KW_ENUM | sym::KW_IMPL | sym::KW_TRAIT
+                        | sym::KW_CONST | sym::KW_STATIC | sym::KW_TYPE | sym::KW_MOD | sym::KW_USE | sym::KW_EXTERN
+                        | sym::KW_UNSAFE | sym::KW_ASYNC | sym::MACRO_RULES
                 )
             } else {
                 false

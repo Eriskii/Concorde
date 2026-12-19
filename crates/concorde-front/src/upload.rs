@@ -266,32 +266,11 @@ fn col_chunk_elems<T>(len: usize) -> usize {
     len.div_ceil(parts).next_multiple_of(page_elems).max(page_elems)
 }
 
-/// A copy of `src` with room for `cap` elements, returning its page-aligned chunk tasks separately so the caller can
-/// interleave independent columns across cores without contending on one VM object.
-pub fn pending_col<'a, T: Copy + Send + Sync + 'a>(src: &'a [T], cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
-    let mut v = Vec::<T>::with_capacity(cap.max(src.len()));
-    let mut tasks: Vec<Task<'a>> = Vec::new();
-    if !src.is_empty() {
-        let dst = Dst(v.as_mut_ptr());
-        let chunk = col_chunk_elems::<T>(src.len());
-        let mut off = 0;
-        while off < src.len() {
-            let end = (off + chunk).min(src.len());
-            let s = &src[off..end];
-            let at = off;
-            tasks.push(Box::new(move || {
-                let dst = dst;
-                // SAFETY: chunks cover disjoint ranges below `src.len() <= capacity`.
-                unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), dst.0.add(at), s.len()) };
-            }));
-            off = end;
-        }
-    }
-    (Pending { v, n: src.len() }, tasks)
-}
-
-/// A zero-initialized `Vec<T>` of length `len` with room for `cap` elements, returning page-aligned chunk tasks.
-pub fn pending_zero<'a, T: Copy + Send + Sync + 'a>(len: usize, cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
+fn pending_chunks<'a, T: Copy + Send + Sync + 'a>(
+    len: usize,
+    cap: usize,
+    make: impl Fn(Dst<T>, usize, usize) -> Task<'a>,
+) -> (Pending<T>, Vec<Task<'a>>) {
     let mut v = Vec::<T>::with_capacity(cap.max(len));
     let mut tasks: Vec<Task<'a>> = Vec::new();
     if len > 0 {
@@ -300,16 +279,35 @@ pub fn pending_zero<'a, T: Copy + Send + Sync + 'a>(len: usize, cap: usize) -> (
         let mut off = 0;
         while off < len {
             let n = (len - off).min(chunk);
-            let at = off;
-            tasks.push(Box::new(move || {
-                let dst = dst;
-                // SAFETY: chunks cover disjoint ranges in `0..len <= capacity`.
-                unsafe { std::ptr::write_bytes(dst.0.add(at), 0, n) };
-            }));
+            tasks.push(make(dst, off, n));
             off += n;
         }
     }
     (Pending { v, n: len }, tasks)
+}
+
+/// A copy of `src` with room for `cap` elements, returning its page-aligned chunk tasks separately so the caller can
+/// interleave independent columns across cores without contending on one VM object.
+pub fn pending_col<'a, T: Copy + Send + Sync + 'a>(src: &'a [T], cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
+    pending_chunks(src.len(), cap, |dst: Dst<T>, at, n| {
+        let s = &src[at..at + n];
+        Box::new(move || {
+            let dst = dst;
+            // SAFETY: chunks cover disjoint ranges below `src.len() <= capacity`.
+            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), dst.0.add(at), s.len()) };
+        })
+    })
+}
+
+/// A zero-initialized `Vec<T>` of length `len` with room for `cap` elements, returning page-aligned chunk tasks.
+pub fn pending_zero<'a, T: Copy + Send + Sync + 'a>(len: usize, cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
+    pending_chunks(len, cap, |dst: Dst<T>, at, n| {
+        Box::new(move || {
+            let dst = dst;
+            // SAFETY: chunks cover disjoint ranges in `0..len <= capacity`.
+            unsafe { std::ptr::write_bytes(dst.0.add(at), 0, n) };
+        })
+    })
 }
 
 /// Interleaves per-column task lists round-robin (largest columns first) so each worker claims a distinct VM object

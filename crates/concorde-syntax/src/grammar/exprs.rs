@@ -38,42 +38,12 @@ impl ExprSets {
         let mut start = path_segment_classes();
         start.extend(c::LIT_INT..=c::LIT_OTHER);
         start.extend([
-            c::LPAREN,
-            c::LBRACK,
-            c::LBRACE,
-            c::PIPE,
-            c::MINUS,
-            c::BANG,
-            c::STAR,
-            c::AMP,
-            c::DOTDOT,
-            c::DOTDOTEQ,
-            c::LT,
-            c::COLONCOLON,
-            c::LIFETIME,
-            c::HASH,
-            c::KW_IF,
-            c::KW_MATCH,
-            c::KW_LOOP,
-            c::KW_WHILE,
-            c::KW_FOR,
-            c::KW_UNSAFE,
-            c::KW_RETURN,
-            c::KW_BREAK,
-            c::KW_CONTINUE,
-            c::KW_MOVE,
-            c::KW_ASYNC,
-            c::KW_STATIC,
-            c::KW_CONST,
-            c::KW_LET,
-            c::KW_TRUE,
-            c::KW_FALSE,
-            c::KW_YIELD,
-            c::KW_BECOME,
-            c::KW_DO,
-            c::KW_GEN,
-            c::KW_TRY,
-            c::UNDERSCORE,
+            c::LPAREN, c::LBRACK, c::LBRACE, c::PIPE, c::MINUS, c::BANG, c::STAR, c::AMP,
+            c::DOTDOT, c::DOTDOTEQ, c::LT, c::COLONCOLON, c::LIFETIME, c::HASH,
+            c::KW_IF, c::KW_MATCH, c::KW_LOOP, c::KW_WHILE, c::KW_FOR, c::KW_UNSAFE,
+            c::KW_RETURN, c::KW_BREAK, c::KW_CONTINUE, c::KW_MOVE, c::KW_ASYNC, c::KW_STATIC,
+            c::KW_CONST, c::KW_LET, c::KW_TRUE, c::KW_FALSE, c::KW_YIELD, c::KW_BECOME,
+            c::KW_DO, c::KW_GEN, c::KW_TRY, c::UNDERSCORE,
         ]);
         ExprSets {
             expr_start: a.s(&start),
@@ -131,40 +101,9 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
     a.def(r.unary, "unary");
     let ls: Vec<Label> = (0..40).map(|_| a.label()).collect();
     let [
-        neg,
-        not,
-        deref,
-        refl,
-        prange,
-        closure,
-        async_l,
-        const_l,
-        unsafe_l,
-        gen_l,
-        try_l,
-        for_l,
-        if_l,
-        match_l,
-        loop_l,
-        while_l,
-        block_l,
-        label_l,
-        ret_l,
-        break_l,
-        cont_l,
-        yield_l,
-        become_l,
-        do_l,
-        let_l,
-        lit,
-        paren,
-        array,
-        hash,
-        under,
-        path,
-        err,
-        use_l,
-        ..,
+        neg, not, deref, refl, prange, closure, async_l, const_l, unsafe_l, gen_l, try_l, for_l,
+        if_l, match_l, loop_l, while_l, block_l, label_l, ret_l, break_l, cont_l, yield_l, become_l,
+        do_l, let_l, lit, paren, array, hash, under, path, err, use_l, ..,
     ] = ls[..]
     else {
         unreachable!()
@@ -347,29 +286,7 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
 
     // Parenthesized / tuple.
     a.bind(paren);
-    a.open(k::E_TUPLE);
-    a.enter();
-    let (end, tup, par) = (a.label(), a.label(), a.label());
-    a.if_(s.eof, end);
-    a.call(r.elem);
-    a.if_(s.comma, tup);
-    a.jmp(par);
-    a.bind(tup);
-    a.adv();
-    let (top, done) = (a.label(), a.label());
-    a.bind(top);
-    a.if_(s.eof, done);
-    a.call(r.elem);
-    a.ifn(s.comma, done);
-    a.adv();
-    a.jmp(top);
-    a.bind(done);
-    a.jmp(end);
-    a.bind(par);
-    a.setk(k::E_PAREN);
-    a.bind(end);
-    a.exit();
-    a.close();
+    super::tuple_or_paren(a, g, k::E_TUPLE, k::E_PAREN, r.elem);
     a.switch_again(postfix_table);
 
     // Array / repeat.

@@ -1,7 +1,7 @@
 //! Param envs from predicate rows: the where-clauses of a def and its generics parents (`World::generics_parent`), plus
 //! `Self: Trait` inside a trait, elaborated with supertraits.
 
-use super::fold::{Fold, Folder};
+use super::fold::Replace;
 use super::goal::*;
 use super::solver::Solver;
 use super::tcx::{FxMap, Tcx};
@@ -24,14 +24,12 @@ impl Solver<'_> {
         if let Some(&e) = self.def_envs.get(&def) {
             return e;
         }
-        // The env is a function of the defs on the chain that add clauses (`contributes`): defs with the same ones
-        // (the methods of an impl without where-clauses of their own) share it, as in the table built ahead
-        // (`concorde_check::gpu::env`).
         let key = self.contributors(def);
         let e = match self.contrib_envs.get(&key) {
             Some(&e) => e,
             None => {
-                let e = self.build_env_of_def(def);
+                let clauses = self.env_clauses(def);
+                let e = self.add_env(clauses);
                 self.contrib_envs.insert(key, e);
                 e
             }
@@ -74,11 +72,6 @@ impl Solver<'_> {
                     _ => false,
                 }
         })
-    }
-
-    fn build_env_of_def(&mut self, def: u32) -> u32 {
-        let clauses = self.env_clauses(def);
-        self.add_env(clauses)
     }
 
     /// The elaborated clauses of `def`'s param env (what `env_of_def` registers), without registering them.
@@ -197,29 +190,29 @@ impl Solver<'_> {
 
     /// Pushes `super_projs(t, args)` directly into `clauses`/`seen` without allocating an intermediate `Vec`.
     fn push_super_projs(&mut self, t: u32, args: &[u32], clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
-        for &pr in self.preds(t) {
-            if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
-                continue;
-            }
-            if let Some(c) = self.proj_clause(pr, args)
-                && seen.insert(c, ()).is_none()
-            {
+        self.visit_super_projs(t, args, |c| {
+            if seen.insert(c, ()).is_none() {
                 clauses.push(c);
             }
-        }
+        });
     }
 
     /// The associated-type bindings of the supertrait bounds of `t` (`trait Int: BitAnd<Output = Self>`) for the trait
     /// ref `args`: `<args[0] as BitAnd<..>>::Output == args[0]`. rustc elaborates them with the supertraits.
     pub(crate) fn super_projs(&mut self, t: u32, args: &[u32]) -> Vec<Clause> {
         let mut v = vec![];
-        for &pr in self.preds(t) {
-            if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
-                continue;
-            }
-            v.extend(self.proj_clause(pr, args));
-        }
+        self.visit_super_projs(t, args, |c| v.push(c));
         v
+    }
+
+    fn visit_super_projs(&mut self, t: u32, args: &[u32], mut push: impl FnMut(Clause)) {
+        for &pr in self.preds(t) {
+            if pr.kind == pk::PROJ && !pr.neg && pr.tags & pk::TAG_SUPER != 0 && pr.a != 0
+                && let Some(c) = self.proj_clause(pr, args)
+            {
+                push(c);
+            }
+        }
     }
 
     /// The clause of the projection predicate `pr` (`<P as Tr<..>>::item == term`) with the parameters it speaks of
@@ -257,11 +250,7 @@ impl Solver<'_> {
                 continue;
             };
             let first = self.tcx.list(args).first().copied().unwrap_or(0);
-            // Item bounds nest without end (`<X as DInt>::H: HInt<D = X>` gives `<<X as DInt>::H as HInt>::D: DInt`,
-            // whose `H` is again `HInt`, ...; `Try::Residual` and `Residual::TryType` likewise). rustc reads an
-            // alias's item bounds when a goal is about that alias; here they are elaborated ahead, to a nesting of
-            // `MAX_BOUND_DEPTH` projections in the self type. (Deeper ones made envs of 600 clauses whose deepest
-            // self types the rooted-at-parameter test no longer saw through, so they matched any projection.)
+            // Cap item-bound elaboration at `MAX_BOUND_DEPTH` to avoid cyclic chains (`DInt::H -> HInt::D`).
             if self.proj_depth(first) >= MAX_BOUND_DEPTH {
                 continue;
             }
@@ -304,57 +293,43 @@ impl Solver<'_> {
         self.normalize_env_clauses(clauses, seen);
     }
 
-    /// Normalizes `clauses` in-place against the env's projection-free `Clause::Proj` equalities (as rustc's
-    /// `normalize_param_env_or_error` does), so item bounds elaborated with unnormalized projections (e.g.
-    /// `T1: TemplateLineNames<<P as CoreStyle>::CustomIdent>` alongside `<P as CoreStyle>::CustomIdent = S`) match
-    /// normalized goals (`T1: TemplateLineNames<S>`).
-    ///
-    /// Two invariants guarantee zero projection cycles and preserve rigid-alias clauses like `FlattenCompat<I, U>`:
-    /// 1. Only `Clause::Proj` equalities whose RHS has no `ALIAS_PROJ` (`tf::HAS_PROJ == 0`) enter the rewrite map, so
-    ///    every rewrite strictly reduces projection count (DAG chains like `P::A = P::B, P::B = S` still converge
-    ///    across passes).
-    /// 2. For `args[0]` (`Self`), only strict subterms of a top-level `ALIAS_PROJ` are rewritten — never replacing a
-    ///    bare `Self` projection itself (which would turn `<<I::Item as IntoIterator>::IntoIter as Iterator>::Item =
-    ///    <I::Item as IntoIterator>::Item` into `<U as Iterator>::Item = <I::Item as IntoIterator>::Item`, cycling with
-    ///    `<I::Item as IntoIterator>::Item = <U as Iterator>::Item`).
+    /// Normalizes `clauses` in-place against projection-free `Clause::Proj` equalities (preserving bare `Self`
+    /// projections on `args[0]` so rigid-alias clauses cannot cycle).
     fn normalize_env_clauses(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
         if !clauses.iter().any(|c| matches!(c, Clause::Proj { .. })) {
             return;
         }
-        struct NormProj<'a>(&'a FxMap<u32, u32>);
-        impl Folder for NormProj<'_> {
-            fn mask(&self) -> u32 {
-                tf::HAS_PROJ
+        let fold_ty = |tcx: &mut Tcx, x: u32, projs: &FxMap<u32, u32>| {
+            if tcx.arg_flags(x) & tf::HAS_PROJ != 0 {
+                tcx.fold(x, &mut Replace { map: projs, mask: tf::HAS_PROJ })
+            } else {
+                x
             }
-            fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-                if t & CONST_TAG == 0
-                    && tcx.kind(t) == tk::ALIAS_PROJ
-                    && let Some(&rep) = self.0.get(&t)
-                {
-                    return Fold::Replace(rep);
-                }
-                Fold::Keep
-            }
-        }
+        };
         let fold_self = |tcx: &mut Tcx, x: u32, projs: &FxMap<u32, u32>| -> u32 {
             if tcx.arg_flags(x) & tf::HAS_PROJ == 0 {
                 return x;
             }
-            let mut f = NormProj(projs);
             if x & CONST_TAG == 0 && tcx.kind(x) == tk::ALIAS_PROJ {
                 let e = tcx.ent(x);
                 let orig = tcx.list(e[2]).to_vec();
-                let mut next = Vec::with_capacity(orig.len());
-                let mut diff = false;
-                for &a in &orig {
-                    let y = if tcx.arg_flags(a) & tf::HAS_PROJ != 0 { tcx.fold(a, &mut f) } else { a };
-                    diff |= y != a;
-                    next.push(y);
-                }
-                if diff { tcx.alias(e[1], &next) } else { x }
+                let next: Vec<u32> = orig.iter().map(|&a| fold_ty(tcx, a, projs)).collect();
+                if next != orig { tcx.alias(e[1], &next) } else { x }
             } else {
-                tcx.fold(x, &mut f)
+                fold_ty(tcx, x, projs)
             }
+        };
+        let fold_args = |tcx: &mut Tcx, args: u32, projs: &FxMap<u32, u32>| -> u32 {
+            if !tcx.list(args).iter().any(|&x| tcx.arg_flags(x) & tf::HAS_PROJ != 0) {
+                return args;
+            }
+            let orig = tcx.list(args).to_vec();
+            let next: Vec<u32> = orig
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| if i == 0 { fold_self(tcx, x, projs) } else { fold_ty(tcx, x, projs) })
+                .collect();
+            if next != orig { tcx.intern_list(&next) } else { args }
         };
         let contains = |tcx: &Tcx, hay: u32, needle: u32| -> bool {
             hay == needle
@@ -379,27 +354,6 @@ impl Solver<'_> {
             if projs.is_empty() {
                 break;
             }
-            let fold_args = |tcx: &mut Tcx, args: u32, projs: &FxMap<u32, u32>| -> u32 {
-                if !tcx.list(args).iter().any(|&x| tcx.arg_flags(x) & tf::HAS_PROJ != 0) {
-                    return args;
-                }
-                let orig = tcx.list(args).to_vec();
-                let mut f = NormProj(projs);
-                let mut next = Vec::with_capacity(orig.len());
-                let mut diff = false;
-                for (idx, &x) in orig.iter().enumerate() {
-                    let y = if idx == 0 {
-                        fold_self(tcx, x, projs)
-                    } else if tcx.arg_flags(x) & tf::HAS_PROJ != 0 {
-                        tcx.fold(x, &mut f)
-                    } else {
-                        x
-                    };
-                    diff |= y != x;
-                    next.push(y);
-                }
-                if diff { tcx.intern_list(&next) } else { args }
-            };
             let mut changed = false;
             for c in clauses.iter_mut() {
                 match *c {
@@ -412,11 +366,7 @@ impl Solver<'_> {
                     }
                     Clause::Proj { item, args, term } => {
                         let new_args = fold_args(&mut self.tcx, args, &projs);
-                        let new_term = if self.tcx.arg_flags(term) & tf::HAS_PROJ != 0 {
-                            self.tcx.fold(term, &mut NormProj(&projs))
-                        } else {
-                            term
-                        };
+                        let new_term = fold_ty(&mut self.tcx, term, &projs);
                         if new_args != args || new_term != term {
                             let lhs = self.tcx.mk(tk::ALIAS_PROJ, item, new_args);
                             if !contains(&self.tcx, new_term, lhs) {
@@ -442,8 +392,7 @@ impl Solver<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::Solver;
-    use super::super::test_util::{def, tcx};
-    use super::super::world::{Pred, World};
+    use super::super::test_util::{WorldB, tcx};
     use super::*;
     use crate::consts::NONE;
 
@@ -452,23 +401,21 @@ mod tests {
         let mut tcx = tcx();
         let (p0, p1) = (tcx.mk(tk::PARAM, 0, 0), tcx.mk(tk::PARAM, 1, 0));
         let (on_p0, on_p1) = (tcx.intern_list(&[p0]), tcx.intern_list(&[p1]));
-        let pred = |a, b| Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a, b };
-        let w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::IMPL, 0, 0),
-                def(dk::ASSOC_FN, 1, 0),
-                def(dk::FN, 2, 0),
-                def(dk::TRAIT, 0, 0),
-                def(dk::TRAIT, 0, 0),
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::IMPL, 0, 0),
+                (dk::ASSOC_FN, 1, 0),
+                (dk::FN, 2, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::TRAIT, 0, 0),
             ],
-            gen_total: vec![0, 2, 2, 3, 1, 1],
-            gen_own: vec![0, 2, 0, 3, 1, 1],
-            pred_first: vec![0, 0, 1, 1, 2, 2],
-            pred_count: vec![0, 1, 0, 1, 0, 0],
-            preds: vec![pred(on_p0, 4), pred(on_p1, 5)],
-            ..Default::default()
-        };
+            &[0, 2, 2, 3, 1, 1],
+        );
+        wb.w.gen_own = vec![0, 2, 0, 3, 1, 1];
+        wb.pred(1, pk::TRAIT, pk::TAG_PRED, on_p0, 4);
+        wb.pred(3, pk::TRAIT, pk::TAG_PRED, on_p1, 5);
+        let w = wb.build();
         assert_eq!((w.generics_parent(2), w.generics_parent(1), w.generics_parent(3)), (1, NONE, NONE));
         let mut s = Solver::new(&w, tcx);
         assert_eq!(s.env_clauses(2), vec![Clause::Trait { trait_def: 4, args: on_p0 }]);
@@ -483,23 +430,18 @@ mod tests {
         let pack_self = tcx.intern_list(&[ty::SELF_PARAM, c_param]);
         let prev_proj = tcx.alias(3, &[ty::SELF_PARAM, c_param]);
         let prev_pack = tcx.intern_list(&[prev_proj, c_param]);
-        let mut w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::TRAIT, 0, 1),
-                def(dk::TY_PARAM, 1, c_sym),
-                def(dk::ASSOC_TY, 1, 2),
-                def(dk::ASSOC_CONST, 1, 3),
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),
+                (dk::TY_PARAM, 1, c_sym),
+                (dk::ASSOC_TY, 1, 2),
+                (dk::ASSOC_CONST, 1, 3),
             ],
-            gen_total: vec![0, 2, 0, 2, 2],
-            gen_own: vec![0, 2, 0, 0, 0],
-            pred_first: vec![0, 0, 0, 0, 1],
-            pred_count: vec![0, 0, 0, 1, 0],
-            preds: vec![Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: prev_pack, b: 1 }],
-            ..Default::default()
-        };
-        w.trait_params.insert(1, vec![2]);
-        w.trait_tys.insert(1, vec![3]);
+            &[0, 2, 0, 2, 2],
+        );
+        wb.pred(3, pk::TRAIT, pk::TAG_BOUND, prev_pack, 1);
+        let w = wb.build();
         assert_eq!(w.generics_parent(4), 1);
         let mut s = Solver::new(&w, tcx);
         let clauses = s.env_clauses(4);
@@ -521,43 +463,39 @@ mod tests {
         let (p_grid_list, p_custom_ident) = (tcx.intern_list(&[p_param]), tcx.alias(4, &[p_param]));
         let (a_p, b_p) = (tcx.mk(tk::PARAM, 0, 20), tcx.mk(tk::PARAM, 1, 21));
         let (a_x, b_x) = (tcx.alias(11, &[a_p]), tcx.alias(11, &[b_p]));
-        let mut w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::TRAIT, 0, 1),
-                def(dk::ASSOC_TY, 1, 2),
-                def(dk::TRAIT, 0, 3),
-                def(dk::ASSOC_TY, 3, 4),
-                def(dk::TRAIT, 0, 5),
-                def(dk::ASSOC_TY, 5, 6),
-                def(dk::TRAIT, 0, 7),
-                def(dk::ASSOC_TY, 7, 8),
-                def(dk::FN, 0, 9),
-                def(dk::TRAIT, 0, 10),
-                def(dk::ASSOC_TY, 10, 11),
-                def(dk::FN, 0, 12),
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),
+                (dk::ASSOC_TY, 1, 2),
+                (dk::TRAIT, 0, 3),
+                (dk::ASSOC_TY, 3, 4),
+                (dk::TRAIT, 0, 5),
+                (dk::ASSOC_TY, 5, 6),
+                (dk::TRAIT, 0, 7),
+                (dk::ASSOC_TY, 7, 8),
+                (dk::FN, 0, 9),
+                (dk::TRAIT, 0, 10),
+                (dk::ASSOC_TY, 10, 11),
+                (dk::FN, 0, 12),
             ],
-            gen_total: vec![0, 1, 1, 1, 1, 2, 2, 1, 1, 2, 1, 1, 2],
-            gen_own: vec![0; 13],
-            pred_first: vec![0, 0, 0, 0, 0, 0, 2, 4, 5, 6, 8, 8, 8],
-            pred_count: vec![0, 0, 0, 0, 0, 2, 2, 1, 1, 2, 0, 0, 2],
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: self_list, b: 1 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_SUPER, neg: false, a: self_iter_item, b: self_lns },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: lns_iter_list, b: 1 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_BOUND, neg: false, a: lns_iter_item, b: ref_tr_s },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: self_list, b: 3 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: self_tln_bound, b: 5 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: p_grid_list, b: 7 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: p_custom_ident, b: s_param },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: a_x, b: b_x },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: b_x, b: a_x },
-            ],
-            ..Default::default()
-        };
-        for (tr, at) in [(1, 2), (3, 4), (5, 6), (7, 8)] {
-            w.trait_tys.insert(tr, vec![at]);
+            &[0, 1, 1, 1, 1, 2, 2, 1, 1, 2, 1, 1, 2],
+        );
+        for (owner, kind, tags, a, b) in [
+            (5, pk::TRAIT, pk::TAG_SUPER, self_list, 1),
+            (5, pk::PROJ, pk::TAG_SUPER, self_iter_item, self_lns),
+            (6, pk::TRAIT, pk::TAG_BOUND, lns_iter_list, 1),
+            (6, pk::PROJ, pk::TAG_BOUND, lns_iter_item, ref_tr_s),
+            (7, pk::TRAIT, pk::TAG_SUPER, self_list, 3),
+            (8, pk::TRAIT, pk::TAG_BOUND, self_tln_bound, 5),
+            (9, pk::TRAIT, pk::TAG_PRED, p_grid_list, 7),
+            (9, pk::PROJ, pk::TAG_PRED, p_custom_ident, s_param),
+            (12, pk::PROJ, pk::TAG_PRED, a_x, b_x),
+            (12, pk::PROJ, pk::TAG_PRED, b_x, a_x),
+        ] {
+            wb.pred(owner, kind, tags, a, b);
         }
+        let w = wb.build();
         let t1 = tcx.alias(8, &[p_param]);
         let (want_lns, want_ref_s) = (tcx.alias(6, &[t1, s_param]), tcx.mk(tk::REF, s_param, 0));
 
@@ -588,33 +526,30 @@ mod tests {
             tcx.alias(4, &[i_item]),
             tcx.alias(2, &[u_param]),
         );
-        let mut w = World {
-            defs: vec![
-                def(dk::MOD, NONE, 0),
-                def(dk::TRAIT, 0, 1),
-                def(dk::ASSOC_TY, 1, 2),
-                def(dk::TRAIT, 0, 3),
-                def(dk::ASSOC_TY, 3, 4),
-                def(dk::ASSOC_TY, 3, 5),
-                def(dk::IMPL, 0, 6),
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),
+                (dk::ASSOC_TY, 1, 2),
+                (dk::TRAIT, 0, 3),
+                (dk::ASSOC_TY, 3, 4),
+                (dk::ASSOC_TY, 3, 5),
+                (dk::IMPL, 0, 6),
             ],
-            gen_total: vec![0, 1, 1, 1, 1, 1, 2],
-            gen_own: vec![0; 7],
-            pred_first: vec![0, 0, 0, 0, 0, 0, 2],
-            pred_count: vec![0, 0, 0, 0, 0, 2, 5],
-            preds: vec![
-                Pred { kind: pk::TRAIT, tags: pk::TAG_BOUND, neg: false, a: self_into_iter_list, b: 1 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_BOUND, neg: false, a: self_into_iter_item, b: self_into_item },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: i_list, b: 1 },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: i_item_list, b: 3 },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: i_item_into_iter, b: u_param },
-                Pred { kind: pk::PROJ, tags: pk::TAG_PRED, neg: false, a: i_item_into_item, b: u_item },
-                Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: u_list, b: 1 },
-            ],
-            ..Default::default()
-        };
-        w.trait_tys.insert(1, vec![2]);
-        w.trait_tys.insert(3, vec![4, 5]);
+            &[0, 1, 1, 1, 1, 1, 2],
+        );
+        for (owner, kind, tags, a, b) in [
+            (5, pk::TRAIT, pk::TAG_BOUND, self_into_iter_list, 1),
+            (5, pk::PROJ, pk::TAG_BOUND, self_into_iter_item, self_into_item),
+            (6, pk::TRAIT, pk::TAG_PRED, i_list, 1),
+            (6, pk::TRAIT, pk::TAG_PRED, i_item_list, 3),
+            (6, pk::PROJ, pk::TAG_PRED, i_item_into_iter, u_param),
+            (6, pk::PROJ, pk::TAG_PRED, i_item_into_item, u_item),
+            (6, pk::TRAIT, pk::TAG_PRED, u_list, 1),
+        ] {
+            wb.pred(owner, kind, tags, a, b);
+        }
+        let w = wb.build();
         let mut s = Solver::new(&w, tcx);
         let env = s.env_of_def(6);
         let u_sol = s.project(2, &[u_param], env);

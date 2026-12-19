@@ -509,27 +509,18 @@ fn usage() -> ! {
 
 /// Locates `cargo` on `$PATH`, then `<sysroot>/bin/cargo`, then `$HOME/.cargo/bin/cargo`.
 fn find_cargo() -> std::path::PathBuf {
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let cand = dir.join("cargo");
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    if let Ok(sr) = sysroot::resolve(None) {
-        let cand = sr.join("bin").join("cargo");
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let cand = std::path::PathBuf::from(home).join(".cargo").join("bin").join("cargo");
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    std::path::PathBuf::from("cargo")
+    let path_dirs = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
+    let fallbacks = [
+        sysroot::resolve(None).ok().map(|sr| sr.join("bin")),
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cargo").join("bin")),
+    ]
+    .into_iter()
+    .flatten();
+    path_dirs
+        .chain(fallbacks)
+        .map(|d| d.join("cargo"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("cargo"))
 }
 
 /// `concorde cargo <args...>`: sets `RUSTC=<current_exe>` and `exec`s `cargo` in place (zero wrapper overhead).
@@ -645,15 +636,10 @@ fn main() {
                     cfg.output_kind = pipeline::OutputKind::Bin;
                     cfg.out = out_arg.unwrap_or_else(|| "a.out".into());
                 }
-                "cdylib" => {
-                    cfg.output_kind = pipeline::OutputKind::Cdylib;
+                "cdylib" | "staticlib" => {
+                    cfg.output_kind = if ty == "cdylib" { pipeline::OutputKind::Cdylib } else { pipeline::OutputKind::Staticlib };
                     let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
-                    cfg.out = out_arg.unwrap_or_else(|| rustc::file_name("cdylib", &name, "", cfg.target));
-                }
-                "staticlib" => {
-                    cfg.output_kind = pipeline::OutputKind::Staticlib;
-                    let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
-                    cfg.out = out_arg.unwrap_or_else(|| rustc::file_name("staticlib", &name, "", cfg.target));
+                    cfg.out = out_arg.unwrap_or_else(|| rustc::file_name(&ty, &name, "", cfg.target));
                 }
                 _ => {
                     // A library (`lib`/`rlib`/`proc-macro`/`dylib`): its manifest, nothing compiled (`libs.rs`).
@@ -733,16 +719,9 @@ fn run(
                 error(&e);
                 std::process::exit(1);
             }
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
             // All outputs, dep-info, trace files, temp dirs, unlinks, and proc-macro hosts have been cleanly flushed
             // and reaped above; bypass C++/ObjC/Metal/TLS `atexit` teardown on one-shot CLI success.
-            #[cfg(unix)]
-            // SAFETY: all stdio buffers and side effects are flushed and closed above.
-            unsafe {
-                libc::_exit(0);
-            }
+            exit_rustc(0);
         }
         Ok(Err(e)) => {
             error(&e);

@@ -337,6 +337,11 @@ pub(crate) fn back(
     };
     let mut deferred_drops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
     let defer_prep_drops = !keep && !cfg.pm_host && shared.ordered.len() <= 120_000;
+    macro_rules! maybe_defer {
+        ($v:expr) => {
+            if defer_prep_drops { deferred_drops.push(Box::new($v)); } else { drop($v); }
+        };
+    }
     // Free prep-only buffers immediately on massive multi-hundred-crate builds (e.g. 380-crate Bevy) to cap peak RSS,
     // or defer them into `Teardown` on normal one-shot builds to keep them off the post-check critical path.
     if let Some(pre) = src.pre.take() {
@@ -344,9 +349,7 @@ pub(crate) fn back(
             let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
             sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
         }
-        if defer_prep_drops {
-            deferred_drops.push(Box::new(pre));
-        }
+        maybe_defer!(pre);
     }
     if on_demand {
         // Kept for `OnDemand`, which prepares `std` bodies during lowering from the GPU body-path records.
@@ -375,11 +378,7 @@ pub(crate) fn back(
         }
         sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
     }
-    if defer_prep_drops {
-        deferred_drops.push(Box::new(body_kind));
-    } else {
-        drop(body_kind);
-    }
+    maybe_defer!(body_kind);
     sc.roots = roots.len();
 
     if let Some(et) = env_tab {
@@ -453,21 +452,13 @@ pub(crate) fn back(
             sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
         }
     }
-    if defer_prep_drops {
-        deferred_drops.push(Box::new(batch));
-    } else {
-        drop(batch);
-    }
+    maybe_defer!(batch);
     let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
         crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
     } else {
         (None, ordered)
     };
-    if defer_prep_drops {
-        deferred_drops.push(Box::new(tr));
-    } else {
-        drop(tr);
-    }
+    maybe_defer!(tr);
 
     // Fast `cargo check` / `concorde check` (`--emit=metadata` without `link`): full `front + tables + bodies +
     // typeck + NLL borrowck` already ran; stop cleanly before `session`, `lower`, `codegen`, and `codesign`.
@@ -698,44 +689,36 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    if bck.as_ref().is_some_and(|b| !b.is_finished()) {
+    let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
+    let overlapped = bck.as_ref().is_some_and(|b| !b.is_finished());
+    let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
-        let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
-        let cg_res = crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake);
-        let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors);
-        let bck_bodies = match (cg_res, bck_res) {
-            (Err(e), _) => return Err(e),
-            (Ok(()), Err(e)) => {
-                let _ = std::fs::remove_file(&cfg.out);
-                return Err(e);
-            }
-            (Ok(()), Ok(bodies)) => bodies,
-        };
-        if !bck_bodies.is_empty() {
-            keep_alive = bck_bodies;
+        crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake.take())
+    });
+    let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors);
+    let bck_bodies = match (cg_res, bck_res) {
+        (Some(Err(e)), _) => return Err(e),
+        (Some(Ok(())), Err(e)) => {
+            let _ = std::fs::remove_file(&cfg.out);
+            return Err(e);
         }
-        drop(dump);
-        let teardown = Teardown {
-            bodies: keep_alive,
-            fn_by_tok: std::mem::take(&mut src.fn_by_tok),
-            lazy: keep_lazy,
-            extra: deferred_drops,
-        };
-        crate::generate::finish_teardown(cfg.threads, keep || cfg.pm_host, world, p.facts, p.sworld, lowered, teardown);
-        return Ok(BackOut { user_files, keep: None, typed: None });
-    }
-    let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors)?;
+        (_, Err(e)) => return Err(e),
+        (_, Ok(bodies)) => bodies,
+    };
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }
     drop(dump);
-    let lowered = Lowered { m, ls, root_const, missing, link_frameworks };
     let teardown = Teardown {
         bodies: keep_alive,
         fn_by_tok: std::mem::take(&mut src.fn_by_tok),
         lazy: keep_lazy,
         extra: deferred_drops,
     };
+    if overlapped {
+        crate::generate::finish_teardown(cfg.threads, keep || cfg.pm_host, world, p.facts, p.sworld, lowered, teardown);
+        return Ok(BackOut { user_files, keep: None, typed: None });
+    }
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, keep, typed })
 }

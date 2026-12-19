@@ -387,21 +387,7 @@ fn inner_call(ex: &Expander, call: &Call, a: usize, b: usize) -> Option<(usize, 
     let t = &ex.toks;
     let (a, b) = unwrap_parens_and_refs(t, a, b);
     // `[::] seg (:: seg)* ! ( .. )`
-    let mut i = a;
-    let global = i + 1 < b && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32;
-    if global {
-        i += 2;
-    }
-    let mut segs = vec![];
-    while i < b && t.kind[i] == kind::IDENT {
-        segs.push((t.aux[i], i as u32));
-        i += 1;
-        if i + 2 < b && t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32 && t.kind[i + 1] == kind::PUNCT {
-            i += 2;
-        } else {
-            break;
-        }
-    }
+    let (segs, global, i) = ex.pm_attr_path(a, b);
     if segs.is_empty()
         || i + 1 >= b
         || !(t.kind[i] == kind::PUNCT && t.aux[i] == b'!' as u32)

@@ -212,17 +212,15 @@ impl<'a> Server<'a> {
         &mut self.io.tx
     }
 
-    pub fn send_ask(&mut self) -> Vec<u8> {
+    pub fn ask_reply<T>(&mut self, f: impl FnOnce(&mut Self, &mut R) -> T) -> T {
         self.io.send_frame();
         let mut buf = std::mem::take(&mut self.io.ask_msg);
         if !self.io.recv_into(&mut buf) {
             std::process::exit(0);
         }
-        buf
-    }
-
-    pub fn recycle_ask(&mut self, buf: Vec<u8>) {
+        let out = f(self, &mut R::new(&buf));
         self.io.ask_msg = buf;
+        out
     }
 
     /// `Span::parent`, cached per syntax context (immutable across expansions).
@@ -234,12 +232,7 @@ impl<'a> Server<'a> {
             return p;
         }
         put_sp(self.begin_ask(4), s);
-        let b = self.send_ask();
-        let p = {
-            let mut r = R::new(&b);
-            if r.u8() == 0 { Some(get_sp(&mut r)) } else { None }
-        };
-        self.recycle_ask(b);
+        let p = self.ask_reply(|_, r| if r.u8() == 0 { Some(get_sp(r)) } else { None });
         self.cache.parents.insert(s.ctx, p);
         p
     }
@@ -247,20 +240,15 @@ impl<'a> Server<'a> {
     pub fn span_info(&mut self, s: Sp) -> &SpanInfo {
         if !self.cache.info.contains_key(&s) {
             put_sp(self.begin_ask(2), s);
-            let b = self.send_ask();
-            let info = {
-                let mut r = R::new(&b);
-                SpanInfo {
-                    file: r.str().to_string(),
-                    local: r.opt_str().map(str::to_string),
-                    line: r.u32(),
-                    col: r.u32(),
-                    byte_lo: r.u32(),
-                    byte_hi: r.u32(),
-                    text: r.opt_str().map(str::to_string),
-                }
-            };
-            self.recycle_ask(b);
+            let info = self.ask_reply(|_, r| SpanInfo {
+                file: r.str().to_string(),
+                local: r.opt_str().map(str::to_string),
+                line: r.u32(),
+                col: r.u32(),
+                byte_lo: r.u32(),
+                byte_hi: r.u32(),
+                text: r.opt_str().map(str::to_string),
+            });
             self.cache.info.insert(s, info);
         }
         self.cache.info.get(&s).unwrap()

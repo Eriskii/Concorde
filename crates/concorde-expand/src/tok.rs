@@ -76,6 +76,17 @@ pub struct Toks {
     pub ctx: Vec<u32>,
 }
 
+macro_rules! for_tok_cols {
+    ($self:ident, $op:ident($($arg:expr),*)) => {
+        $self.kind.$op($($arg),*);
+        $self.flags.$op($($arg),*);
+        $self.lo.$op($($arg),*);
+        $self.hi.$op($($arg),*);
+        $self.aux.$op($($arg),*);
+        $self.ctx.$op($($arg),*);
+    };
+}
+
 impl Toks {
     #[inline]
     pub fn len(&self) -> usize {
@@ -86,12 +97,7 @@ impl Toks {
         self.kind.is_empty()
     }
     pub fn reserve(&mut self, additional: usize) {
-        self.kind.reserve(additional);
-        self.flags.reserve(additional);
-        self.lo.reserve(additional);
-        self.hi.reserve(additional);
-        self.aux.reserve(additional);
-        self.ctx.reserve(additional);
+        for_tok_cols!(self, reserve(additional));
     }
     pub fn push(&mut self, kind: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32) -> u32 {
         let i = self.kind.len() as u32;
@@ -110,45 +116,38 @@ impl Toks {
     pub unsafe fn set_len(&mut self, n: usize) {
         // SAFETY: the caller's contract.
         unsafe {
-            self.kind.set_len(n);
-            self.flags.set_len(n);
-            self.lo.set_len(n);
-            self.hi.set_len(n);
-            self.aux.set_len(n);
-            self.ctx.set_len(n);
+            for_tok_cols!(self, set_len(n));
         }
     }
     /// Truncates every column to length `n`.
     pub fn truncate(&mut self, n: usize) {
-        self.kind.truncate(n);
-        self.flags.truncate(n);
-        self.lo.truncate(n);
-        self.hi.truncate(n);
-        self.aux.truncate(n);
-        self.ctx.truncate(n);
+        for_tok_cols!(self, truncate(n));
+    }
+    /// Clears every column.
+    pub fn clear(&mut self) {
+        for_tok_cols!(self, clear());
+    }
+    /// Copies tokens `src` to `dst` within every column.
+    pub fn copy_within(&mut self, src: std::ops::Range<usize>, dst: usize) {
+        for_tok_cols!(self, copy_within(src.clone(), dst));
     }
     /// Moves the tokens from `from` on down to `to` (`to <= from`), dropping the tokens between.
     pub fn move_down(&mut self, from: usize, to: usize) {
         let n = self.len();
-        self.kind.copy_within(from..n, to);
-        self.flags.copy_within(from..n, to);
-        self.lo.copy_within(from..n, to);
-        self.hi.copy_within(from..n, to);
-        self.aux.copy_within(from..n, to);
-        self.ctx.copy_within(from..n, to);
+        self.copy_within(from..n, to);
         self.truncate(to + (n - from));
+    }
+    /// Whether token `(k, aux)` carries a symbol id in `aux`.
+    #[inline]
+    pub fn is_sym(k: u8, aux: u32) -> bool {
+        k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && aux != NO_SYM)
     }
     pub fn copy_from(&mut self, i: usize, ctx: u32) {
         self.push(self.kind[i], self.flags[i], self.lo[i], self.hi[i], self.aux[i], ctx);
     }
     /// Appends a copy of tokens `a..b` (with their contexts): `copy_from(i, ctx[i])` for each, column by column.
     pub fn copy_range(&mut self, a: usize, b: usize) {
-        self.kind.extend_from_within(a..b);
-        self.flags.extend_from_within(a..b);
-        self.lo.extend_from_within(a..b);
-        self.hi.extend_from_within(a..b);
-        self.aux.extend_from_within(a..b);
-        self.ctx.extend_from_within(a..b);
+        for_tok_cols!(self, extend_from_within(a..b));
     }
     #[inline]
     pub fn view(&self) -> TokView<'_> {
@@ -221,29 +220,14 @@ impl Source {
     /// `(lo, hi)` of the decimal text of `n` (`n < NUM_TEXTS`).
     pub fn num_text(&self, n: u32) -> (u32, u32) {
         debug_assert!(n < NUM_TEXTS);
-        let off = |k: u32| -> u32 {
-            // Offsets of "0".."1023" concatenated: 10 one-digit, 90 two-digit, 900 three-digit, 24 four-digit.
-            if k < 10 {
-                k
-            } else if k < 100 {
-                10 + (k - 10) * 2
-            } else if k < 1000 {
-                190 + (k - 100) * 3
-            } else {
-                2890 + (k - 1000) * 4
-            }
+        // Offsets of "0".."1023" concatenated: 10 one-digit, 90 two-digit, 900 three-digit, 24 four-digit.
+        let (off, len) = match n {
+            0..=9 => (n, 1),
+            10..=99 => (10 + (n - 10) * 2, 2),
+            100..=999 => (190 + (n - 100) * 3, 3),
+            _ => (2890 + (n - 1000) * 4, 4),
         };
-        let lo = EXT_BASE + off(n);
-        let len = if n < 10 {
-            1
-        } else if n < 100 {
-            2
-        } else if n < 1000 {
-            3
-        } else {
-            4
-        };
-        (lo, lo + len)
+        (EXT_BASE + off, EXT_BASE + off + len)
     }
 }
 
@@ -539,26 +523,21 @@ mod tests {
 
     #[test]
     fn group_end_neon_matches_scalar() {
-        let mut kinds = Vec::new();
-        kinds.push(kind::OPEN_BRACE);
-        for _ in 0..37 {
-            kinds.push(kind::IDENT);
+        let mut kinds = vec![kind::OPEN_BRACE];
+        for (n, k) in [
+            (37, kind::IDENT),
+            (1, kind::OPEN_PAREN),
+            (19, kind::PUNCT),
+            (1, kind::OPEN_BRACKET),
+            (1, kind::CLOSE_BRACKET),
+            (16, kind::DOC),
+            (1, kind::CLOSE_PAREN),
+            (53, kind::LIT_INT),
+            (1, kind::CLOSE_BRACE),
+            (1, kind::IDENT),
+        ] {
+            kinds.extend(std::iter::repeat_n(k, n));
         }
-        kinds.push(kind::OPEN_PAREN);
-        for _ in 0..19 {
-            kinds.push(kind::PUNCT);
-        }
-        kinds.push(kind::OPEN_BRACKET);
-        kinds.push(kind::CLOSE_BRACKET);
-        for _ in 0..16 {
-            kinds.push(kind::DOC);
-        }
-        kinds.push(kind::CLOSE_PAREN);
-        for _ in 0..53 {
-            kinds.push(kind::LIT_INT);
-        }
-        kinds.push(kind::CLOSE_BRACE);
-        kinds.push(kind::IDENT);
         let flags = vec![0u8; kinds.len()];
         let aux = vec![0u32; kinds.len()];
         let v = TokView { kind: &kinds, flags: &flags, aux: &aux };

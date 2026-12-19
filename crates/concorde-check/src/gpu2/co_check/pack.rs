@@ -2,7 +2,7 @@
 
 use super::known::{
     bind_pat_known, block_has_tail, can_allow_ref_reborrow, expr_known_ty, lookup_field, mark_sig_ty_subtree,
-    resolve_jump_targets,
+    ref_kind_of, resolve_jump_targets,
 };
 use super::ty::{const_usize, is_closed, lit_len, suffix_ty};
 use super::{CoerceMode, MAX_BODY_NODES, PackedBody, PostCheck};
@@ -141,15 +141,7 @@ impl Packer<'_> {
                 if self.b.fl(n) & k::F_REF_PIN != 0 || kids.len() != 1 {
                     return None;
                 }
-                let c = self.v_ty[kids[0] as usize];
-                let tk_kind = if self.b.fl(n) & k::F_REF_RAW != 0 {
-                    if self.b.fl(n) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }
-                } else if self.b.fl(n) & k::F_REF_MUT != 0 {
-                    tk::REF_MUT
-                } else {
-                    tk::REF
-                };
-                let tt = self.tcx.mk(tk_kind, c, 0);
+                let tt = self.tcx.mk(ref_kind_of(self.b.fl(n)), self.v_ty[kids[0] as usize], 0);
                 self.pairs.push((t, tt, 0));
             }
             k::E_BINARY => {
@@ -256,12 +248,7 @@ impl Packer<'_> {
                 self.bm[kids[0] as usize] = 0;
                 self.checks.push(PostCheck::NonNever { expr: kids[1] });
                 if let Some(st) = expr_known_ty(self.f, self.w, self.tcx, self.b, kids[1], &self.local_ty, 0) {
-                    if matches!(self.tcx.kind(st), tk::REF | tk::REF_MUT)
-                        && matches!(self.b.kind[kids[0] as usize], k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE)
-                    {
-                        return None;
-                    }
-                    bind_pat_known(self.f, self.w, self.b, self.tcx, kids[0], st, &mut self.local_ty);
+                    self.bind_pat_known_checked(kids[0], st)?;
                 }
             }
             k::E_LOOP => {

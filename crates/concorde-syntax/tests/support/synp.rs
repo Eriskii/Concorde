@@ -27,6 +27,17 @@ pub fn id(i: &Ident) -> String {
     s.strip_prefix("r#").map(str::to_string).unwrap_or(s)
 }
 
+pub fn lt(l: &Lifetime) -> S {
+    a(format!("'{}", id(&l.ident)))
+}
+
+pub fn member_name(m: &Member) -> String {
+    match m {
+        Member::Named(i) => id(i),
+        Member::Unnamed(i) => i.index.to_string(),
+    }
+}
+
 impl Syn<'_> {
     pub fn verb(&self) -> S {
         self.verbatim.set(true);
@@ -34,12 +45,12 @@ impl Syn<'_> {
     }
 
     pub fn opaque<T: ToTokens>(&self, t: &T) -> S {
-        node("opaque", vec![a(leaf_count(t.to_token_stream(), self.text).to_string())])
+        sx!("opaque", a(leaf_count(t.to_token_stream(), self.text).to_string()))
     }
 
     /// Source text of a literal (a negative literal syn builds in patterns and const arguments includes its sign).
-    pub fn lit_text(&self, l: &Lit) -> String {
-        let r = l.span().byte_range();
+    pub fn lit_text(&self, lit: &Lit) -> String {
+        let r = lit.span().byte_range();
         self.text[r.start..r.end].to_string()
     }
 
@@ -64,7 +75,7 @@ impl Syn<'_> {
             .filter(|at| !self.is_doc_attr(at) && !(drop_inner && matches!(at.style, AttrStyle::Inner(_))))
             .map(|at| {
                 let name = at.path().segments.first().map_or("?".into(), |s| id(&s.ident));
-                node(if matches!(at.style, AttrStyle::Inner(_)) { "attr!" } else { "attr" }, vec![a(name)])
+                sx!(if matches!(at.style, AttrStyle::Inner(_)) { "attr!" } else { "attr" }, a(name))
             })
             .collect();
         node("attrs", v)
@@ -76,11 +87,8 @@ impl Syn<'_> {
             Visibility::Public(_) => "pub".into(),
             Visibility::Restricted(r) => {
                 let path: Vec<String> = r.path.segments.iter().map(|s| id(&s.ident)).collect();
-                if r.in_token.is_some() {
-                    format!("pub(in {})", path.join("::"))
-                } else {
-                    format!("pub({})", path.join("::"))
-                }
+                let pfx = if r.in_token.is_some() { "in " } else { "" };
+                format!("pub({pfx}{})", path.join("::"))
             }
         })
     }
@@ -90,19 +98,12 @@ impl Syn<'_> {
     }
 
     pub fn sig_quals(&self, defaultness: bool, sig: &Signature) -> S {
-        let mut q = Vec::new();
-        if defaultness {
-            q.push(a("default"));
-        }
-        if sig.constness.is_some() {
-            q.push(a("const"));
-        }
-        if sig.asyncness.is_some() {
-            q.push(a("async"));
-        }
-        if sig.unsafety.is_some() {
-            q.push(a("unsafe"));
-        }
+        let mut q = opt_flags(&[
+            (defaultness, "default"),
+            (sig.constness.is_some(), "const"),
+            (sig.asyncness.is_some(), "async"),
+            (sig.unsafety.is_some(), "unsafe"),
+        ]);
         if let Some(abi) = &sig.abi {
             q.push(self.abi(abi));
         }
@@ -115,49 +116,32 @@ impl Syn<'_> {
 
     pub fn gparam(&self, p: &GenericParam) -> S {
         match p {
-            GenericParam::Lifetime(l) => node(
-                "lifetime",
-                vec![
-                    a(format!("'{}", id(&l.lifetime.ident))),
-                    l_(l.bounds.iter().map(|b| a(format!("'{}", id(&b.ident)))).collect()),
-                ],
-            ),
-            GenericParam::Type(t) => node(
+            GenericParam::Lifetime(lp) => sx!("lifetime", lt(&lp.lifetime), l(lp.bounds.iter().map(lt).collect())),
+            GenericParam::Type(t) => sx!(
                 "type",
-                vec![
-                    a(id(&t.ident)),
-                    l_(t.bounds.iter().map(|b| self.bound(b)).collect()),
-                    t.default.as_ref().map_or(a("-"), |d| self.ty(d)),
-                ],
+                a(id(&t.ident)),
+                l(t.bounds.iter().map(|b| self.bound(b)).collect()),
+                t.default.as_ref().map_or_else(d, |ty| self.ty(ty)),
             ),
-            GenericParam::Const(c) => node(
-                "const",
-                vec![a(id(&c.ident)), self.ty(&c.ty), c.default.as_ref().map_or(a("-"), |d| self.cexpr(d))],
-            ),
+            GenericParam::Const(c) => {
+                sx!("const", a(id(&c.ident)), self.ty(&c.ty), c.default.as_ref().map_or_else(d, |e| self.cexpr(e)))
+            }
         }
     }
 
     pub fn where_clause(&self, g: &Generics) -> S {
-        let Some(w) = &g.where_clause else { return node("where", vec![]) };
+        let Some(w) = &g.where_clause else { return sx!("where") };
         node(
             "where",
             w.predicates
                 .iter()
                 .map(|p| match p {
-                    WherePredicate::Lifetime(l) => node(
-                        "wl",
-                        vec![
-                            a(format!("'{}", id(&l.lifetime.ident))),
-                            l_(l.bounds.iter().map(|b| a(format!("'{}", id(&b.ident)))).collect()),
-                        ],
-                    ),
-                    WherePredicate::Type(t) => node(
+                    WherePredicate::Lifetime(lp) => sx!("wl", lt(&lp.lifetime), l(lp.bounds.iter().map(lt).collect())),
+                    WherePredicate::Type(t) => sx!(
                         "wt",
-                        vec![
-                            self.binder(&t.lifetimes),
-                            self.ty(&t.bounded_ty),
-                            l_(t.bounds.iter().map(|b| self.bound(b)).collect()),
-                        ],
+                        self.binder(&t.lifetimes),
+                        self.ty(&t.bounded_ty),
+                        l(t.bounds.iter().map(|b| self.bound(b)).collect()),
                     ),
                     _ => self.verb(),
                 })
@@ -166,25 +150,24 @@ impl Syn<'_> {
     }
 
     pub fn binder(&self, b: &Option<BoundLifetimes>) -> S {
-        match b {
-            None => a("-"),
-            Some(b) => node("for", b.lifetimes.iter().map(|p| self.gparam(p)).collect()),
-        }
+        b.as_ref().map_or_else(d, |b| node("for", b.lifetimes.iter().map(|p| self.gparam(p)).collect()))
     }
 
     pub fn bound(&self, b: &TypeParamBound) -> S {
         match b {
-            TypeParamBound::Lifetime(lt) => node("lifetime-bound", vec![a(format!("'{}", id(&lt.ident)))]),
-            TypeParamBound::Trait(t) => {
-                let m = if matches!(t.modifier, TraitBoundModifier::Maybe(_)) { vec![a("?")] } else { vec![] };
-                node("bound", vec![l_(m), self.binder(&t.lifetimes), self.path(&t.path)])
-            }
+            TypeParamBound::Lifetime(l) => sx!("lifetime-bound", lt(l)),
+            TypeParamBound::Trait(t) => sx!(
+                "bound",
+                l(opt_flags(&[(matches!(t.modifier, TraitBoundModifier::Maybe(_)), "?")])),
+                self.binder(&t.lifetimes),
+                self.path(&t.path),
+            ),
             TypeParamBound::PreciseCapture(p) => node(
                 "use",
                 p.params
                     .iter()
                     .map(|c| match c {
-                        CapturedParam::Lifetime(lt) => a(format!("'{}", id(&lt.ident))),
+                        CapturedParam::Lifetime(l) => lt(l),
                         CapturedParam::Ident(i) => a(id(i)),
                         _ => a("?"),
                     })
@@ -199,7 +182,7 @@ impl Syn<'_> {
     }
 
     pub fn path_with(&self, p: &Path, leading: bool) -> S {
-        let mut v = vec![a(if leading { "::" } else { "-" })];
+        let mut v = vec![flag(leading, "::")];
         v.extend(p.segments.iter().map(|s| self.seg(s)));
         node("path", v)
     }
@@ -207,44 +190,43 @@ impl Syn<'_> {
     fn seg(&self, s: &PathSegment) -> S {
         let name = a(id(&s.ident));
         match &s.arguments {
-            PathArguments::None => node("seg", vec![name]),
-            PathArguments::AngleBracketed(ab) => node("seg", vec![name, self.args(ab)]),
-            PathArguments::Parenthesized(p) => node(
-                "seg",
-                vec![name, node("paren", p.inputs.iter().map(|t| self.ty(t)).collect()), self.ret(&p.output)],
-            ),
+            PathArguments::None => sx!("seg", name),
+            PathArguments::AngleBracketed(ab) => sx!("seg", name, self.args(ab)),
+            PathArguments::Parenthesized(p) => {
+                sx!("seg", name, node("paren", p.inputs.iter().map(|t| self.ty(t)).collect()), self.ret(&p.output))
+            }
         }
     }
 
-    fn ret(&self, r: &ReturnType) -> S {
+    pub fn ret(&self, r: &ReturnType) -> S {
         match r {
-            ReturnType::Default => a("-"),
+            ReturnType::Default => d(),
             ReturnType::Type(_, t) => self.ty(t),
         }
     }
 
-    fn args(&self, ab: &AngleBracketedGenericArguments) -> S {
+    pub fn args(&self, ab: &AngleBracketedGenericArguments) -> S {
         node("args", ab.args.iter().map(|g| self.arg(g)).collect())
     }
 
     fn gat(&self, g: &Option<AngleBracketedGenericArguments>) -> S {
-        g.as_ref().map_or(a("-"), |g| self.args(g))
+        g.as_ref().map_or_else(d, |g| self.args(g))
     }
 
     pub fn arg(&self, g: &GenericArgument) -> S {
         match g {
-            GenericArgument::Lifetime(lt) => a(format!("'{}", id(&lt.ident))),
+            GenericArgument::Lifetime(l) => lt(l),
             GenericArgument::Type(t) => self.ty(t),
             GenericArgument::Const(e) => self.cexpr(e),
-            GenericArgument::AssocType(t) => {
-                node("assoc-type", vec![a(id(&t.ident)), self.gat(&t.generics), self.ty(&t.ty)])
-            }
+            GenericArgument::AssocType(t) => sx!("assoc-type", a(id(&t.ident)), self.gat(&t.generics), self.ty(&t.ty)),
             GenericArgument::AssocConst(c) => {
-                node("assoc-const", vec![a(id(&c.ident)), self.gat(&c.generics), self.cexpr(&c.value)])
+                sx!("assoc-const", a(id(&c.ident)), self.gat(&c.generics), self.cexpr(&c.value))
             }
-            GenericArgument::Constraint(c) => node(
+            GenericArgument::Constraint(c) => sx!(
                 "constraint",
-                vec![a(id(&c.ident)), self.gat(&c.generics), l_(c.bounds.iter().map(|b| self.bound(b)).collect())],
+                a(id(&c.ident)),
+                self.gat(&c.generics),
+                l(c.bounds.iter().map(|b| self.bound(b)).collect()),
             ),
             _ => self.verb(),
         }
@@ -254,39 +236,29 @@ impl Syn<'_> {
         match t {
             Type::Path(p) => match &p.qself {
                 None => self.path(&p.path),
-                Some(q) => node("qpath", vec![self.ty(&q.ty), a(q.position.to_string()), self.path(&p.path)]),
+                Some(q) => sx!("qpath", self.ty(&q.ty), a(q.position.to_string()), self.path(&p.path)),
             },
-            Type::Reference(r) => node(
-                "&",
-                vec![
-                    r.lifetime.as_ref().map_or(a("-"), |lt| a(format!("'{}", id(&lt.ident)))),
-                    a(if r.mutability.is_some() { "mut" } else { "-" }),
-                    self.ty(&r.elem),
-                ],
-            ),
-            Type::Ptr(p) => node("*", vec![a(if p.mutability.is_some() { "mut" } else { "const" }), self.ty(&p.elem)]),
-            Type::Slice(s) => node("[]", vec![self.ty(&s.elem)]),
-            Type::Array(arr) => node("[;]", vec![self.ty(&arr.elem), self.cexpr(&arr.len)]),
+            Type::Reference(r) => {
+                sx!("&", r.lifetime.as_ref().map_or_else(d, lt), flag(r.mutability.is_some(), "mut"), self.ty(&r.elem))
+            }
+            Type::Ptr(p) => sx!("*", a(if p.mutability.is_some() { "mut" } else { "const" }), self.ty(&p.elem)),
+            Type::Slice(s) => sx!("[]", self.ty(&s.elem)),
+            Type::Array(arr) => sx!("[;]", self.ty(&arr.elem), self.cexpr(&arr.len)),
             Type::Tuple(t) => node("tuple", t.elems.iter().map(|e| self.ty(e)).collect()),
-            Type::Paren(p) => node("paren", vec![self.ty(&p.elem)]),
+            Type::Paren(p) => sx!("paren", self.ty(&p.elem)),
             Type::Group(g) => self.ty(&g.elem),
             Type::BareFn(f) => {
-                let mut q = Vec::new();
-                if f.unsafety.is_some() {
-                    q.push(a("unsafe"));
-                }
+                let mut q = opt_flags(&[(f.unsafety.is_some(), "unsafe")]);
                 if let Some(abi) = &f.abi {
                     q.push(self.abi(abi));
                 }
-                node(
+                sx!(
                     "fn",
-                    vec![
-                        self.binder(&f.lifetimes),
-                        l_(q),
-                        l_(f.inputs.iter().map(|i| self.ty(&i.ty)).collect()),
-                        a(if f.variadic.is_some() { "variadic" } else { "-" }),
-                        self.ret(&f.output),
-                    ],
+                    self.binder(&f.lifetimes),
+                    l(q),
+                    l(f.inputs.iter().map(|i| self.ty(&i.ty)).collect()),
+                    flag(f.variadic.is_some(), "variadic"),
+                    self.ret(&f.output),
                 )
             }
             Type::TraitObject(o) => node(
@@ -297,13 +269,10 @@ impl Syn<'_> {
             Type::Never(_) => a("!"),
             Type::Infer(_) => a("_"),
             Type::Macro(m) => {
-                node("macro", vec![self.path(&m.mac.path), a(leaf_count(m.mac.tokens.clone(), self.text).to_string())])
+                let (path, n) = self.macro_call(&m.mac);
+                sx!("macro", path, n)
             }
             _ => self.verb(),
         }
     }
-}
-
-fn l_(v: Vec<S>) -> S {
-    l(v)
 }

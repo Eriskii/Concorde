@@ -145,20 +145,6 @@ pub fn path_value<'a>(t: &Toks<'a>, set: &CfgSet, a: Attr) -> Result<Option<&'a 
     Ok(found)
 }
 
-/// Whether a `cfg_attr(pred, ..)` attribute's predicate holds (the attribute is then replaced by its attributes).
-pub fn cfg_attr_holds(t: &Toks, set: &CfgSet, a: Attr) -> Result<bool, CfgError> {
-    let Some((lo, hi)) = a.delimited_args(t) else { return Ok(false) };
-    let mut res = Ok(false);
-    let mut first = true;
-    split_commas(t, lo, hi, |cl, ch| {
-        if first {
-            res = cfgeval::eval(t, set, cl, ch);
-            first = false;
-        }
-    });
-    res
-}
-
 /// Evaluates a `cfg_attr(pred, a1, a2, ..)` attribute in one pass, returning:
 /// - `keep`: whether all effective `cfg(..)` sub-attributes hold (or `Err` on a malformed predicate),
 /// - `expands`: whether `pred` held (`mark::EXPAND` vs `mark::INERT`),

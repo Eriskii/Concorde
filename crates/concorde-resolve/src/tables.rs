@@ -229,11 +229,8 @@ impl Resolved {
         reserve: Option<crate::reserve::Reserve>,
     ) -> Result<Resolved, String> {
         let nc = input.crates.len();
-        // Static inputs.
-        let mut crates = Vec::new();
-        let mut cname = Vec::new();
-        let mut ext = Vec::new();
-        let mut synth = Vec::new();
+        let (mut crates, mut cname, mut ext, mut synth) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut segw_init = vec![0u32; nc * 4];
         let w = input.wk;
         for (k, c) in input.crates.iter().enumerate() {
             let ed = ((c.edition.max(2015) - 2015) / 3).min(3);
@@ -248,19 +245,9 @@ impl Resolved {
             let edn = w.rust_edition[ed as usize];
             let ok = !c.no_core && std_or_core != consts::NONE && w.prelude != consts::NONE && edn != consts::NONE;
             synth.push([if ok { 0 } else { consts::imp::INACTIVE }, if ok { 4 } else { 0 }, 0, 0]);
+            segw_init[k * 4..k * 4 + 4].copy_from_slice(&[consts::seg::ROOT, std_or_core, w.prelude, edn]);
         }
         ext.sort_unstable();
-        let mut segw_init = vec![0u32; nc * 4];
-        for (k, c) in input.crates.iter().enumerate() {
-            let ed = ((c.edition.max(2015) - 2015) / 3).min(3) as usize;
-            let std_or_core = if c.no_std { w.core } else { w.std };
-            segw_init[k * 4..k * 4 + 4].copy_from_slice(&[
-                consts::seg::ROOT,
-                std_or_core,
-                w.prelude,
-                w.rust_edition[ed],
-            ]);
-        }
         let mut wk = [consts::NONE; N_WK];
         wk.copy_from_slice(&w.syms);
         let params = Params {

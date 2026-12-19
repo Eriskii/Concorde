@@ -100,6 +100,21 @@ pub(super) fn status_of(o: u32) -> u32 {
     (if o & ovf::DEPTH != 0 { bst::DEPTH } else { 0 }) | (if o & ovf::FUEL != 0 { bst::FUEL } else { 0 })
 }
 
+fn last_child(a: &Arena<'_>, node: u32, end: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let (mut last, mut c, mut f) = (node + 1, node + 1, 0u32);
+    while c < end {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        last = c;
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    last
+}
+
 /// Where binding node `i` (inside body `b`, which ends at `end`) becomes visible and where its scope ends: a `let`
 /// binds after the statement until the end of its block, a match arm from its pattern on, closure parameters in the
 /// closure, a `for` pattern in the loop body, `if let` / `while let` bindings after the `let` until the end of the then
@@ -138,19 +153,7 @@ pub(super) fn binding_scope(a: &Arena<'_>, b: u32, i: u32, end: u32, o: &mut u32
         vf = owner + 1;
         se = oend;
     } else if ok == kk(k::E_FOR) {
-        let (mut last, mut c) = (owner + 1, owner + 1);
-        let mut f = 0;
-        while c < oend {
-            f += 1;
-            if f > fuel::KIDS {
-                *o |= ovf::FUEL;
-                break;
-            }
-            last = c;
-            c = c.wrapping_add(a.size(c));
-        }
-        m.note(class::KIDS, f);
-        vf = last;
+        vf = last_child(a, owner, oend, o, m);
         se = oend;
     } else if ok == kk(k::E_LET) {
         // After the `let` expression, until the end of the then block (while: the loop block).
@@ -170,26 +173,16 @@ pub(super) fn binding_scope(a: &Arena<'_>, b: u32, i: u32, end: u32, o: &mut u32
         se = vf;
         if q != NONE && q > b {
             let qend = q.wrapping_add(a.size(q));
-            let mut c = q + 1;
-            let mut f = 0;
             if a.kind(q) == kk(k::ARM) {
                 // An `if let` guard: its bindings are visible in the arm's body.
                 se = qend;
+                m.note(class::KIDS, 0);
             } else if a.kind(q) == kk(k::E_WHILE) {
-                let mut lc = q + 1;
-                while c < qend {
-                    f += 1;
-                    if f > fuel::KIDS {
-                        *o |= ovf::FUEL;
-                        break;
-                    }
-                    lc = c;
-                    c = c.wrapping_add(a.size(c));
-                }
+                let lc = last_child(a, q, qend, o, m);
                 se = lc.wrapping_add(a.size(lc));
             } else {
                 se = qend;
-                let mut in_cond = false;
+                let (mut c, mut f, mut in_cond) = (q + 1, 0u32, false);
                 while c < qend {
                     f += 1;
                     if f > fuel::KIDS {
@@ -207,8 +200,8 @@ pub(super) fn binding_scope(a: &Arena<'_>, b: u32, i: u32, end: u32, o: &mut u32
                         break;
                     }
                 }
+                m.note(class::KIDS, f);
             }
-            m.note(class::KIDS, f);
         }
     }
     (vf, se)

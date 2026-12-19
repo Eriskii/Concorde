@@ -50,17 +50,7 @@ impl Chk<'_> {
                 // A block's tail: the block's type is the tail's (the last statement, an expression without `;`).
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
-                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK {
-                        return None;
-                    }
-                    if b.fl(blk) & k::F_TRY != 0 || Self::coro_block_flavor(b, blk).is_some() {
-                        return None;
-                    }
-                    let last = b
-                        .children(blk)
-                        .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
-                        .last();
-                    if last != Some(p) {
+                    if Self::plain_block_tail(b, blk) != Some(p) {
                         return None;
                     }
                     n = blk;
@@ -416,18 +406,7 @@ impl Chk<'_> {
                 k::E_ARRAY if kids.first() == Some(&c) => c = p,
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
-                    if blk == NONE
-                        || b.kind[blk as usize] != k::E_BLOCK
-                        || b.fl(blk) & k::F_TRY != 0
-                        || Self::coro_block_flavor(b, blk).is_some()
-                    {
-                        return false;
-                    }
-                    let last = b
-                        .children(blk)
-                        .filter(|&s| matches!(b.kind[s as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
-                        .last();
-                    if last != Some(p) {
+                    if Self::plain_block_tail(b, blk) != Some(p) {
                         return false;
                     }
                     c = blk;

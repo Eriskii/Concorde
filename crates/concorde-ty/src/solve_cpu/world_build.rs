@@ -147,24 +147,15 @@ fn crate_deps(d: &Dump<'_>) -> Vec<Vec<u64>> {
     let words = n.div_ceil(64);
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (c, ci) in d.c.crates.iter().enumerate() {
-        for &(_, dep) in &ci.extern_prelude {
-            let dep = dep as usize;
+        let mut push = |dep: usize| {
             if dep < n {
                 adj[c].push(dep);
             }
-        }
-        for &dep in &ci.macro_use {
-            let dep = dep as usize;
-            if dep < n {
-                adj[c].push(dep);
-            }
-        }
+        };
+        ci.extern_prelude.iter().for_each(|&(_, dep)| push(dep as usize));
+        ci.macro_use.iter().for_each(|&dep| push(dep as usize));
         if let Some(sp) = d.c.specs.get(c) {
-            for &(_, dep) in &sp.deps {
-                if dep < n {
-                    adj[c].push(dep);
-                }
-            }
+            sp.deps.iter().for_each(|&(_, dep)| push(dep));
         }
     }
     let mut out = vec![vec![0u64; words]; n];
@@ -219,12 +210,17 @@ fn per_def(i: &In) -> PerDef {
     let n_defs = i.defs.len();
     let in_order = i.defs.iter().enumerate().all(|(k, d)| d.id as usize == k);
     if !in_order {
-        let mut defs = vec_with_slack(n_defs, DefInfo { kind: 0, parent: 0, name: 0, node: 0 }, SYNTH_SLACK);
+        let mut defs = vec_with_slack(n_defs, DefInfo::default(), SYNTH_SLACK);
         let (mut gen_total, mut gen_own) =
             (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
         let (mut ty_of, mut dflags) =
             (vec_with_slack(n_defs, 0u32, SYNTH_SLACK), vec_with_slack(n_defs, 0u32, SYNTH_SLACK));
-        per_def_range(i, 0, n_defs, (&mut defs, &mut gen_total, &mut gen_own, &mut ty_of, &mut dflags));
+        for (k, def) in i.defs.iter().enumerate() {
+            let (info, gt, go, ty, df) = compute_def_row(i, def);
+            defs[k] = info;
+            let id = def.id as usize;
+            (gen_total[id], gen_own[id], ty_of[id], dflags[id]) = (gt, go, ty, df);
+        }
         return (defs, gen_total, gen_own, ty_of, dflags);
     }
     // Allocate uninitialized with slack and write every element in parallel across `PIECES` threads so page faults
@@ -319,7 +315,6 @@ fn compute_def_row(i: &In, def: &Def) -> (DefInfo, u32, u32, u32, u32) {
     (info, gt, go, ty, df)
 }
 
-type PerDefOut<'a> = (&'a mut [DefInfo], &'a mut [u32], &'a mut [u32], &'a mut [u32], &'a mut [u32]);
 type PerDefUninit<'a> = (
     &'a mut [std::mem::MaybeUninit<DefInfo>],
     &'a mut [std::mem::MaybeUninit<u32>],
@@ -338,20 +333,6 @@ fn per_def_range_uninit(i: &In, lo: usize, hi: usize, out: PerDefUninit<'_>) {
         gen_own[k].write(go);
         ty_of[k].write(ty);
         dflags[k].write(df);
-    }
-}
-
-/// Fallback `per_def` when ids are not in index order.
-fn per_def_range(i: &In, lo: usize, hi: usize, out: PerDefOut<'_>) {
-    let (defs, gen_total, gen_own, ty_of, dflags) = out;
-    for (k, def) in i.defs[lo..hi].iter().enumerate() {
-        let (info, gt, go, ty, df) = compute_def_row(i, def);
-        defs[k + lo] = info;
-        let id = def.id as usize;
-        gen_total[id] = gt;
-        gen_own[id] = go;
-        ty_of[id] = ty;
-        dflags[id] = df;
     }
 }
 
@@ -470,47 +451,27 @@ fn maps(i: &In) -> Maps {
         });
         let gi = i.gi;
         let head_len = i.head.len();
-        let mut fields: FxMap<u32, Vec<u32>> = FxMap::default();
-        fields.reserve(nd / 8);
-        let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::default();
-        trait_fns.reserve(nd / 32);
-        let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::default();
-        trait_tys.reserve(nd / 64);
-        let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::default();
-        trait_params.reserve(nd / 64);
+        let mut fields: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 8, Default::default());
+        let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 32, Default::default());
+        let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 64, Default::default());
+        let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 64, Default::default());
         for def in i.defs {
             if def.parent == NONE {
                 continue;
             }
-            match def.kind {
-                dk::FIELD => {
-                    let pk_ = i.defs[def.parent as usize].kind;
-                    if matches!(pk_, dk::STRUCT | dk::UNION | dk::VARIANT) {
-                        fields.entry(def.parent).or_default().push(def.id);
-                    }
+            let pk_ = i.defs[def.parent as usize].kind;
+            match (def.kind, pk_) {
+                (dk::FIELD, dk::STRUCT | dk::UNION | dk::VARIANT) | (dk::VARIANT, dk::ENUM) => {
+                    fields.entry(def.parent).or_default().push(def.id);
                 }
-                dk::VARIANT => {
-                    if i.defs[def.parent as usize].kind == dk::ENUM {
-                        fields.entry(def.parent).or_default().push(def.id);
-                    }
+                (dk::ASSOC_FN, dk::TRAIT) => trait_fns.entry(def.parent).or_default().push(def.id),
+                (dk::ASSOC_TY, dk::TRAIT)
+                    if def.node == NONE || (def.node as usize) >= head_len || gi[def.node as usize][0] == 0 =>
+                {
+                    trait_tys.entry(def.parent).or_default().push(def.id);
                 }
-                dk::ASSOC_FN => {
-                    if i.defs[def.parent as usize].kind == dk::TRAIT {
-                        trait_fns.entry(def.parent).or_default().push(def.id);
-                    }
-                }
-                dk::ASSOC_TY => {
-                    if i.defs[def.parent as usize].kind == dk::TRAIT {
-                        let own = if def.node != NONE && (def.node as usize) < head_len { gi[def.node as usize][0] } else { 0 };
-                        if own == 0 {
-                            trait_tys.entry(def.parent).or_default().push(def.id);
-                        }
-                    }
-                }
-                dk::TY_PARAM | dk::CONST_PARAM => {
-                    if i.defs[def.parent as usize].kind == dk::TRAIT {
-                        trait_params.entry(def.parent).or_default().push(def.id);
-                    }
+                (dk::TY_PARAM | dk::CONST_PARAM, dk::TRAIT) => {
+                    trait_params.entry(def.parent).or_default().push(def.id);
                 }
                 _ => {}
             }

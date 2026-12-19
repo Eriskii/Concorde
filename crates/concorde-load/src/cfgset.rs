@@ -175,11 +175,6 @@ impl CfgSet {
             .clone()
     }
 
-    /// The cfgs a std-graph crate is compiled with on the host target.
-    pub fn for_std_crate(spec: &CrateSpec) -> Self {
-        Self::for_std_crate_target(spec, TargetSpec::HOST)
-    }
-
     /// The cfgs a std-graph crate is compiled with on `target`: the target's, its features and its build-script cfgs.
     pub fn for_std_crate_target(spec: &CrateSpec, target: TargetSpec) -> Self {
         let mut s = Self::for_target(target);

@@ -396,13 +396,8 @@ impl Parser {
             for p in range.clone() {
                 if p == 0 {
                     b.bind_pipeline(ctx.pipeline("syn_frag_seeds"));
-                    b.set_buffer(0, &trees.file_tok);
-                    b.set_buffer(1, &trees.file_err);
-                    b.set_buffer(2, entries);
-                    b.set_buffer(3, &pass.uq);
-                    b.set_buffer(4, &pass.ctl);
-                    b.set_buffer(5, &pass.lvl);
-                    b.set_bytes(6, &(tokens.n_files as u32));
+                    crate::pass::bind!(b; &trees.file_tok, &trees.file_err, entries, &pass.uq, &pass.ctl, &pass.lvl,
+                        (bytes &(tokens.n_files as u32)));
                     b.dispatch_threads(tokens.n_files.max(1), 64);
                     let mut lp = params;
                     for level in 0..lay.l0 {
@@ -526,13 +521,7 @@ fn encode_queue(ctx: &MetalContext, b: &CommandBatch, pass: &Pass, pool: &Pool, 
     // The dispatch arguments (one thread per record) are those `encode_counts` just planned.
     let pcap = pool.cap as u32;
     b.bind_pipeline(ctx.pipeline("syn_deep_queue"));
-    b.set_buffer(0, &pool.head);
-    b.set_buffer(1, &pool.pref);
-    b.set_buffer(2, &pool.tok);
-    b.set_buffer(3, &pool.thi);
-    b.set_buffer(4, &pass.scan);
-    b.set_buffer(5, &pass.uq);
-    b.set_buffer(6, &pass.ctl);
-    b.set_bytes(7, &[pcap, unit_cap as u32, count_only as u32, RANK_FUEL]);
+    crate::pass::bind!(b; &pool.head, &pool.pref, &pool.tok, &pool.thi, &pass.scan, &pass.uq, &pass.ctl,
+        (bytes &[pcap, unit_cap as u32, count_only as u32, RANK_FUEL]));
     b.dispatch_threadgroups_indirect(&pass.arena_args, 0, 256);
 }

@@ -238,8 +238,7 @@ pub struct Pt {
 
 #[derive(Default)]
 pub struct Ir {
-    pub pts: Vec<Pt>,
-    /// Block `b`'s points: `pts[blk[b]..blk[b + 1]]` (built as `blocks`, then flattened).
+    /// Block `b`'s points.
     pub blocks: Vec<Vec<Pt>>,
     /// Successors (block -> blocks).
     pub succ: Vec<Vec<u32>>,
@@ -269,7 +268,6 @@ pub struct Ir {
 
 impl Ir {
     pub fn clear(&mut self) {
-        self.pts.clear();
         for mut b in self.blocks.drain(..) {
             b.clear();
             self.spare_pts.push(b);

@@ -203,30 +203,17 @@ impl Expander {
             }
             (found, targets)
         };
-        let (found, targets) = if chunks.len() >= 4 {
+        let slots = if chunks.len() >= 4 {
             self.prescan_uses();
-            let mut slots: Vec<(Vec<u32>, Vec<u32>)> = (0..chunks.len()).map(|_| (Vec::new(), Vec::new())).collect();
-            let slot_ptr = super::jobs::SyncSlotPtr::new(slots.as_mut_ptr());
-            self.par_each(chunks.len(), chunks.len() * 16, |c| {
-                let r = scan_one(chunks[c], true);
-                // SAFETY: chunk `c` is claimed once and exclusively owns `slots[c]`.
-                unsafe { slot_ptr.write(c, r) };
-            });
-            let (mut found, mut targets) = (vec![], vec![]);
-            for (f, t) in slots {
-                found.extend(f);
-                targets.extend(t);
-            }
-            (found, targets)
+            self.par_map_blocks(chunks.len(), 1, chunks.len() * 16, |c| scan_one(chunks[c], true))
         } else {
-            let (mut found, mut targets) = (vec![], vec![]);
-            for ch in chunks {
-                let (f, t) = scan_one(ch, false);
-                found.extend(f);
-                targets.extend(t);
-            }
-            (found, targets)
+            chunks.into_iter().map(|ch| scan_one(ch, false)).collect()
         };
+        let (mut found, mut targets) = (vec![], vec![]);
+        for (f, t) in slots {
+            found.extend(f);
+            targets.extend(t);
+        }
         self.attr_pending.extend(found);
         if let Some(pm) = self.pm.as_mut() {
             pm.body_targets.extend(targets.iter().copied());
@@ -483,24 +470,15 @@ impl Expander {
                 1
             }
         };
-        const BLOCK: usize = 64;
         let tags: Vec<u8> = if items.len() >= 128 {
             self.prescan_uses();
-            let n = items.len();
-            let mut tags = vec![0u8; n];
-            let tag_ptr = super::jobs::SyncSlotPtr::new(tags.as_mut_ptr());
-            let n_blocks = n.div_ceil(BLOCK);
-            self.par_each(n_blocks, n / 16, |b| {
-                let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(n);
-                let mut memo = super::scope::ResolveCtxMemo::default();
-                for i in lo..hi {
-                    let t = classify(items[i], Some(&mut memo));
-                    // SAFETY: block `b` exclusively owns `lo..hi` in `tags`.
-                    unsafe { tag_ptr.write(i, t) };
-                }
-            });
-            tags
+            self.par_map_blocks_with(
+                items.len(),
+                64,
+                items.len() / 16,
+                super::scope::ResolveCtxMemo::default,
+                |memo, i| classify(items[i], Some(memo)),
+            )
         } else {
             items.iter().map(|&it| classify(it, None)).collect()
         };

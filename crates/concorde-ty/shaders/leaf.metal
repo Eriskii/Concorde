@@ -6,8 +6,6 @@
 // words 1 and 2 are equal (a = w0, b = w1 = w2, c = w3: `u128::MAX`, `i128::MAX`, `-i128::MAX`, `i128::MIN`). Signature
 // headers: x = header word (`FNH_*`, ABI code << FNH_ABI_SHIFT), y = 1 for `async`.
 
-struct LeafParams { uint n_syms_unused; uint pad0; uint pad1; uint pad2; };
-
 TY_INLINE uint abi_code_of(device const uchar* src, uint lo, uint hi) {
     // `lo..hi` is the string literal including its quotes.
     uint n = hi - lo - 2u;

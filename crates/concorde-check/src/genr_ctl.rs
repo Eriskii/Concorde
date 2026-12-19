@@ -5,6 +5,34 @@ use crate::cx::{Chk, is_pat_kind, pk};
 use concorde_ty::consts::ty;
 
 impl Chk<'_> {
+    /// Returns the expression child of `STMT_SEMI`/`STMT_EXPR` or the initializer of `STMT_LET`, if any.
+    pub(crate) fn stmt_expr(b: &crate::ast::Body, s: u32) -> Option<u32> {
+        match b.kind[s as usize] {
+            k::STMT_SEMI | k::STMT_EXPR => b.first_kid(s),
+            k::STMT_LET if b.fl(s) & k::F_LET_INIT != 0 => {
+                let kids = b.kid_list(s);
+                let pi = kids.iter().position(|&c| is_pat_kind(b.kind[c as usize]))?;
+                kids.get(pi + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the tail `STMT_EXPR` child of a plain (non-`try`, non-coroutine) block `blk`, if any.
+    pub(crate) fn plain_block_tail(b: &crate::ast::Body, blk: u32) -> Option<u32> {
+        if blk == NONE
+            || b.kind[blk as usize] != k::E_BLOCK
+            || b.fl(blk) & k::F_TRY != 0
+            || Self::coro_block_flavor(b, blk).is_some()
+        {
+            return None;
+        }
+        b.children(blk)
+            .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
+            .last()
+            .filter(|&c| b.kind[c as usize] == k::STMT_EXPR)
+    }
+
     pub fn gen_lit(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         let t = self.ty[self.g(bi, n) as usize];
@@ -103,16 +131,7 @@ impl Chk<'_> {
                     self.coro_block_tail(bi, e, t);
                 } else if self.tail_coerce[self.g(bi, n) as usize]
                     && match tail_kind {
-                        k::E_BLOCK => {
-                            b.fl(e) & k::F_TRY == 0
-                                && Self::coro_block_flavor(b, e).is_none()
-                                && b.children(e)
-                                    .filter(|&c| {
-                                        matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI)
-                                    })
-                                    .last()
-                                    .is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR)
-                        }
+                        k::E_BLOCK => Self::plain_block_tail(b, e).is_some(),
                         k::E_IF => b.fl(e) & k::F_HAS_ELSE != 0,
                         k::E_MATCH => b.has_two_kids(e),
                         _ => false,
@@ -178,16 +197,7 @@ impl Chk<'_> {
                     // (A `let` counts by its initializer: `let _x: (String, !) = (.., return v);` diverges.)
                     let last = b
                         .children(n)
-                        .filter(|&s| matches!(b.kind[s as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
-                        .filter_map(|s| {
-                            if b.kind[s as usize] != k::STMT_LET {
-                                return Some(b.kid_list(s)[0]);
-                            }
-                            let kids = b.kid_list(s);
-                            let pi = kids.iter().position(|&c| is_pat_kind(b.kind[c as usize]))?;
-                            let ii = pi + 1 + (b.fl(s) & k::F_HAS_TY != 0) as usize;
-                            (b.fl(s) & k::F_LET_INIT != 0).then(|| kids.get(ii).copied()).flatten()
-                        })
+                        .filter_map(|s| Self::stmt_expr(b, s))
                         .last();
                     match last {
                         Some(e) => {
@@ -281,14 +291,7 @@ impl Chk<'_> {
             } else {
                 let arm = cs[2 * i + 1];
                 let ga = self.g(bi, arm);
-                let arm_has_tail = b.kind[arm as usize] == k::E_BLOCK
-                    && b.fl(arm) & k::F_TRY == 0
-                    && Self::coro_block_flavor(b, arm).is_none()
-                    && b.children(arm)
-                        .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
-                        .last()
-                        .is_some_and(|c| b.kind[c as usize] == k::STMT_EXPR);
-                if arm_has_tail {
+                if Self::plain_block_tail(b, arm).is_some() {
                     self.tail_coerce[ga as usize] = true;
                     self.unify(bt, ty::UNIT);
                 } else {
@@ -382,16 +385,14 @@ impl Chk<'_> {
         }
     }
 
-    /// The return type `return`/`?` in node `n` targets: the enclosing closure's, else the fn's.
-    /// The type a `?` at `n` returns its residual into: the innermost `try` block's, else the closure's or fn's.
-    pub fn try_target_of(&mut self, bi: usize, n: u32) -> u32 {
+    fn enclosing_ret(&mut self, bi: usize, n: u32, stop_at_try: bool) -> u32 {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];
         while p != NONE {
             if crate::coroutine::is_closure_like(b, p) {
                 return self.closure_ret_var(bi, p);
             }
-            if b.kind[p as usize] == k::E_BLOCK && b.fl(p) & k::F_TRY != 0 {
+            if stop_at_try && b.kind[p as usize] == k::E_BLOCK && b.fl(p) & k::F_TRY != 0 {
                 return self.ty[self.g(bi, p) as usize];
             }
             p = b.parent[p as usize];
@@ -399,15 +400,12 @@ impl Chk<'_> {
         self.bi[bi].ret
     }
 
+    /// The type a `?` at `n` returns its residual into: the innermost `try` block's, else the closure's or fn's.
+    pub fn try_target_of(&mut self, bi: usize, n: u32) -> u32 {
+        self.enclosing_ret(bi, n, true)
+    }
+
     pub fn closure_ret_of(&mut self, bi: usize, n: u32) -> u32 {
-        let b = self.bodies[bi];
-        let mut p = b.parent[n as usize];
-        while p != NONE {
-            if crate::coroutine::is_closure_like(b, p) {
-                return self.closure_ret_var(bi, p);
-            }
-            p = b.parent[p as usize];
-        }
-        self.bi[bi].ret
+        self.enclosing_ret(bi, n, false)
     }
 }

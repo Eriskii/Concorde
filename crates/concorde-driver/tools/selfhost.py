@@ -7,14 +7,13 @@ usage: selfhost.py [--debug | --release] [--stages 2|3] [--skip-workloads] [--sk
 All temporary target directories live under `/tmp/concorde_selfhost_*` and are removed automatically on exit unless
 `--keep` is given. Never overwrites `target/release/concorde` (`Stage 0`).
 """
-import hashlib
 import os
 import shutil
 import sys
 import tempfile
 import time
 
-from harness import CONCORDE, ROOT, TESTS, first_error, run, text, tool_path
+from harness import CONCORDE, ROOT, TESTS, clean_concorde_env, find_tool, first_error, run, sha256_file, text
 
 CANON_MTIME = 1_700_000_000
 
@@ -38,42 +37,10 @@ SELF_TEST_CRATES = [
 GPU_LIB_CRATE = "concorde-gpu"
 
 
-def find_tool(name):
-    p = tool_path(name)
-    if os.path.isfile(p):
-        return p
-    home = os.path.expanduser("~")
-    for d in (
-        os.path.join(home, ".rustup", "toolchains", "stable-aarch64-apple-darwin", "bin"),
-        os.path.join(home, ".cargo", "bin"),
-    ):
-        cand = os.path.join(d, name)
-        if os.path.isfile(cand):
-            return cand
-    return p
-
-
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def build_env(rustc_bin, target_dir, cargo_bin, rustc_id=None):
-    env = dict(os.environ)
-    for k in ("RUSTC_BOOTSTRAP", "CONCORDE_TRACE", "RUSTC", "RUSTC_WRAPPER", "CARGO_TARGET_DIR", "CONCORDE_RUSTC_ID"):
-        env.pop(k, None)
-    tool_dir = os.path.dirname(os.path.abspath(cargo_bin))
-    env["PATH"] = tool_dir + ":" + env.get("PATH", "")
-    env["RUSTC"] = rustc_bin
-    env["CARGO_TARGET_DIR"] = target_dir
-    env["CARGO_BUILD_JOBS"] = "6"
-    env["CARGO_TERM_COLOR"] = "never"
+def build_env(rustc_bin, target_dir, rustc_id=None):
+    extra = {"RUSTC": rustc_bin, "CARGO_TARGET_DIR": target_dir, "CARGO_BUILD_JOBS": "6", "CARGO_TERM_COLOR": "never"}
+    env = clean_concorde_env(**extra)
+    env.pop("CONCORDE_RUSTC_ID", None)
     if rustc_id is not None:
         env["CONCORDE_RUSTC_ID"] = rustc_id
     return env
@@ -95,7 +62,7 @@ def build_stage(stage_num, compiler_bin, work_dir, profile, cargo_bin):
     cmd = [cargo_bin, "build", "--offline", "--locked", "-p", "concorde-driver", "--bin", "concorde"]
     if profile == "release":
         cmd.append("--release")
-    env = build_env(runner, target_dir, cargo_bin, rustc_id="bootstrap")
+    env = build_env(runner, target_dir, rustc_id="bootstrap")
     rc, out, err, ms = run(cmd, timeout=600, env=env, cwd=ROOT)
     err_s = text(err)
     if rc != 0:
@@ -180,55 +147,32 @@ def run_self_tests(compiler_bin, work_dir, cargo_bin):
     print("\n[3/3] Concorde workspace unit tests compiled & executed by Concorde", flush=True)
     target_dir = os.path.join(work_dir, "self_tests")
     shutil.rmtree(target_dir, ignore_errors=True)
-    env = build_env(compiler_bin, target_dir, cargo_bin)
+    env = build_env(compiler_bin, target_dir)
     total_passed = 0
 
     def parse_passed(stdout_s):
-        n = 0
-        for line in stdout_s.splitlines():
-            if line.startswith("test result: ok."):
-                parts = line.split()
-                for i, tok in enumerate(parts):
-                    if tok == "passed;" and i > 0:
-                        n += int(parts[i - 1])
-        return n
+        return sum(
+            int(parts[i - 1])
+            for line in stdout_s.splitlines()
+            if line.startswith("test result: ok.")
+            for parts in [line.split()]
+            for i, tok in enumerate(parts)
+            if tok == "passed;" and i > 0
+        )
 
-    # 1. All CPU/non-GPU-lock `--lib` suites in one Cargo invocation.
-    cmd = [cargo_bin, "test", "--offline", "--locked", "--lib"]
-    for c in SELF_TEST_CRATES:
-        cmd.extend(["-p", c])
-    rc, out, err, ms = run(cmd, timeout=600, env=env, cwd=ROOT)
-    if rc != 0:
-        raise RuntimeError(f"workspace --lib tests failed (rc={rc}): {first_error(err)}\n{text(out)[-1200:]}\n{text(err)[-1200:]}")
-    n_lib = parse_passed(text(out))
-    total_passed += n_lib
-    print(f"  workspace --lib ({len(SELF_TEST_CRATES)} crates): {n_lib} passed in {ms / 1e3:.2f} s", flush=True)
-
-    # 2. `concorde-gpu --lib` single-threaded (shared GPU lock).
-    rc, out, err, ms = run(
-        [cargo_bin, "test", "--offline", "--locked", "-p", GPU_LIB_CRATE, "--lib", "--", "--test-threads=1"],
-        timeout=300,
-        env=env,
-        cwd=ROOT,
-    )
-    if rc != 0:
-        raise RuntimeError(f"concorde-gpu --lib failed (rc={rc}): {first_error(err)}\n{text(out)[-800:]}")
-    n_gpu = parse_passed(text(out))
-    total_passed += n_gpu
-    print(f"  {GPU_LIB_CRATE} --lib (--test-threads=1): {n_gpu} passed in {ms / 1e3:.2f} s", flush=True)
-
-    # 3. `concorde-driver --bin concorde` unit tests.
-    rc, out, err, ms = run(
-        [cargo_bin, "test", "--offline", "--locked", "-p", "concorde-driver", "--bin", "concorde"],
-        timeout=300,
-        env=env,
-        cwd=ROOT,
-    )
-    if rc != 0:
-        raise RuntimeError(f"concorde-driver --bin concorde tests failed (rc={rc}): {first_error(err)}\n{text(out)[-800:]}")
-    n_drv = parse_passed(text(out))
-    total_passed += n_drv
-    print(f"  concorde-driver --bin concorde: {n_drv} passed in {ms / 1e3:.2f} s", flush=True)
+    lib_args = ["--lib"] + [x for c in SELF_TEST_CRATES for x in ("-p", c)]
+    groups = [
+        (f"workspace --lib ({len(SELF_TEST_CRATES)} crates)", lib_args, 600),
+        (f"{GPU_LIB_CRATE} --lib (--test-threads=1)", ["-p", GPU_LIB_CRATE, "--lib", "--", "--test-threads=1"], 300),
+        ("concorde-driver --bin concorde", ["-p", "concorde-driver", "--bin", "concorde"], 300),
+    ]
+    for label, extra_args, timeout in groups:
+        rc, out, err, ms = run([cargo_bin, "test", "--offline", "--locked"] + extra_args, timeout=timeout, env=env, cwd=ROOT)
+        if rc != 0:
+            raise RuntimeError(f"{label} failed (rc={rc}): {first_error(err)}\n{text(out)[-1200:]}\n{text(err)[-1200:]}")
+        n = parse_passed(text(out))
+        total_passed += n
+        print(f"  {label}: {n} passed in {ms / 1e3:.2f} s", flush=True)
 
     shutil.rmtree(target_dir, ignore_errors=True)
     print(f"  SELF_TESTS_OK: {total_passed} total workspace unit tests passed under Concorde", flush=True)

@@ -645,33 +645,9 @@ impl CpuBackend {
         // measure + exclusive scan. Every op is measured. Stripping (`funcs`), only the kept functions' ops get places
         // here: one after the other in the image.
         let t = Instant::now();
-        let ops = m.ops();
-        let n = ops.len();
-        let tab = &self.tables;
-        let bh = block_heads(pool, m, funcs);
-        let (mut sizes, mut op_off, mut total, mut placed, mut all_words) = match funcs {
-            Some(fs) => {
-                let (total, all, p) = self.place_by_function(m, fs, &bh, false);
-                (vec![], vec![], total, Some(p), all)
-            }
-            None => {
-                let (sizes, op_off, total) = self.place(m, &bh, false);
-                (sizes, op_off, total, None, total)
-            }
-        };
-        let far_calls = total >= self.far_threshold;
-        if far_calls {
-            (sizes, op_off, total, placed, all_words) = match funcs {
-                Some(fs) => {
-                    let (total, all, p) = self.place_by_function(m, fs, &bh, true);
-                    (vec![], vec![], total, Some(p), all)
-                }
-                None => {
-                    let (sizes, op_off, total) = self.place(m, &bh, true);
-                    (sizes, op_off, total, None, total)
-                }
-            };
-        }
+        let n = m.n_ops;
+        let plan = self.plan_code(m, funcs);
+        let (total, entry_off) = (plan.total_words, plan.entry_off);
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
         let join = |h: std::thread::ScopedJoinHandle<'_, (crate::macho::Image, f64)>| {
             h.join().map_err(|_| CompileError::Other("image template panicked".into()))
@@ -681,12 +657,6 @@ impl CpuBackend {
         // the template's thread failed: from the whole image).
         let t = Instant::now();
         let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
-        let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
-        let func_off = placed.as_ref().map(|p| &p.func_off[..]);
-        let entry_off = match func_off {
-            Some(fo) => fo.get(m.entry_func as usize).copied().unwrap_or(0),
-            None => op_off.get(*func_first.get(m.entry_func as usize).unwrap_or(&0) as usize).copied().unwrap_or(0),
-        };
         // Stripping: the kept ops' places, written where they are emitted, for the unwind tables.
         let mut kept_off: Vec<std::mem::MaybeUninit<u32>> = Vec::new();
         if funcs.is_some() {
@@ -709,135 +679,12 @@ impl CpuBackend {
         let (l0, bound) = l0;
         // (Sized for the file at most; pages past its end are never touched.)
         let mut out = vec![0u32; bound.div_ceil(4)];
-        let op = Shared(out.as_mut_ptr());
-        let l = &l0;
+        let text_words = l0[LF_TEXT_WORDS as usize] as usize;
         tm.layout_image_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // emit
         let t = Instant::now();
-        // Every op it could not emit, and whether its function is kept.
-        let bad_ops: std::sync::Mutex<Vec<(u32, &'static str, bool)>> = Default::default();
-        let text_words = l[LF_TEXT_WORDS as usize] as usize;
-        let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
-        let text_vm = l[LF_TEXT_VM as usize];
-        let ctx = emit::EmitCtx { t: tab, op_off: &op_off, block_first, func_first, layout: l, func_off, local: None };
-        // The ops `s..e` into the image, their words and places from `sizes` and `op_off`.
-        let emit_all = |s: usize, e: usize, bad: &mut Vec<(u32, &'static str, bool)>| {
-            for i in s..e {
-                let (w0, nw) = (op_off[i] as usize, sizes[i] as usize);
-                debug_assert!(w0 + nw <= text_words);
-                let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
-                let op_i = with_far_call(ops[i], far_calls);
-                let (id, _, skip, skip_st, mov_d) = measure_op_at(ops, tab, &bh, i, n, far_calls);
-                let can_prev = !skip && i > 0 && !is_bit(&bh, i);
-                let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
-                let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
-                let st = emit::emit_op_id(
-                    &ctx,
-                    &op_i,
-                    id,
-                    skip,
-                    skip_st,
-                    mov_b,
-                    fwd_x9,
-                    mov_d,
-                    words,
-                    text_vm + 4 * w0 as u64,
-                );
-                if st.bad_id {
-                    bad.push((i as u32, BAD_ID_MSG, true));
-                }
-                if st.no_stencil || st.bad {
-                    bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, true));
-                }
-            }
-        };
-        match (funcs, &placed) {
-            (Some(fs), Some(p)) => {
-                // Each function on its own, its ops' places worked out here (`EmitCtx::local`): a kept one into the image
-                // (and its places into `kept_off`), the others into scratch, each at the place it would have with every
-                // function kept. An op may name only blocks of its own function.
-                let ko = KeptOff(kept_off.as_mut_ptr());
-                par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
-                    let (mut bad, mut scratch) = (vec![], Vec::<u32>::new());
-                    // Per op of the function: `(stencil_id, skip_first, skip_store, mov_d)`, and its offset (one more: end).
-                    let (mut ids, mut offs) = (Vec::<(u32, bool, bool, u32)>::new(), Vec::<u32>::new());
-                    for u in lo..hi {
-                        // Unit 0: the ops before the first function.
-                        let (s, e, live, b0) = match u.checked_sub(1) {
-                            None => (0, p.pre, true, 0),
-                            Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, fs.live[r], p.base[r]),
-                        };
-                        let unit_far = far_calls || (!live && all_words >= self.far_threshold);
-                        ids.clear();
-                        offs.clear();
-                        let mut b = b0;
-                        for idx in s..e {
-                            let (id, w, skip, skip_st, mov_d) = measure_op_at(ops, tab, &bh, idx, e, unit_far);
-                            ids.push((id, skip, skip_st, mov_d));
-                            offs.push(b);
-                            b = b.wrapping_add(w);
-                        }
-                        offs.push(b);
-                        let lctx = emit::EmitCtx { local: Some((s, &offs[..e - s])), ..ctx };
-                        for i in s..e {
-                            let (w0, nw) = (offs[i - s], (offs[i - s + 1] - offs[i - s]) as usize);
-                            if let Some(&o) = named_block(&ops[i]).and_then(|b| block_first.get(b as usize))
-                                && !(s..e).contains(&(o as usize))
-                            {
-                                bad.push((i as u32, OUT_MSG, live));
-                                continue;
-                            }
-                            let words = if live {
-                                debug_assert!(w0 as usize + nw <= text_words);
-                                // SAFETY: op `i`'s own slot and words, written by this thread only.
-                                unsafe {
-                                    (*ko.p().add(i)).write(w0);
-                                    std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0 as usize), nw)
-                                }
-                            } else {
-                                scratch.resize(nw.max(scratch.len()), 0);
-                                &mut scratch[..nw]
-                            };
-                            let op_i = with_far_call(ops[i], unit_far);
-                            let (id, skip, skip_st, mov_d) = ids[i - s];
-                            let can_prev = !skip && i > s && !is_bit(&bh, i);
-                            let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
-                            let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
-                            let st = emit::emit_op_id(
-                                &lctx,
-                                &op_i,
-                                id,
-                                skip,
-                                skip_st,
-                                mov_b,
-                                fwd_x9,
-                                mov_d,
-                                words,
-                                text_vm + 4 * w0 as u64,
-                            );
-                            if st.bad_id {
-                                bad.push((i as u32, BAD_ID_MSG, live));
-                            }
-                            if st.no_stencil || st.bad {
-                                bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
-                            }
-                        }
-                    }
-                    if !bad.is_empty() {
-                        bad_ops.lock().unwrap().extend(bad);
-                    }
-                });
-            }
-            _ => par_chunks(pool, n, 4096, &|lo, hi| {
-                let mut bad = vec![];
-                emit_all(lo, hi, &mut bad);
-                if !bad.is_empty() {
-                    bad_ops.lock().unwrap().extend(bad);
-                }
-            }),
-        }
-
+        let emit_res = self.emit_code_words(m, funcs, &plan, &l0, &mut out, &mut kept_off);
         tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // The whole image, whose layout must be the code's (its error first, as on the GPU path).
@@ -881,24 +728,17 @@ impl CpuBackend {
         tm.layout_image_ms += t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        let mut bad = bad_ops.into_inner().unwrap();
-        bad.sort_unstable();
-        let rejects: Vec<(u32, &'static str)> = bad.iter().map(|&(i, why, _)| (i, why)).collect();
-        if bad.iter().any(|x| x.2) {
-            return Err(CompileError::Ops(rejects));
-        }
-        // Only functions the image leaves out failed: the image is complete without them.
-        tm.dead_rejects = rejects;
+        tm.dead_rejects = emit_res?;
 
         let bytes_ptr = Shared(op.p());
-        let reloc_fo = placed.as_ref().map(|p| &p.reloc_func_off[..]);
-        reloc::apply(&img.relocs, &op_off, func_first, reloc_fo, &l, bytes_ptr.p() as *mut u8);
+        let reloc_fo = plan.placed.as_ref().map(|p| &p.reloc_func_off[..]);
+        reloc::apply(&img.relocs, &plan.op_off, func_first, reloc_fo, &l, bytes_ptr.p() as *mut u8);
         // The unwind tables name kept ops only (and `n`, the end of the code).
         let off = |i: u32| match (funcs, i as usize) {
             (_, i) if i >= n => total,
             // SAFETY: a kept op's place, written by its emit (every kept op was emitted: none failed).
             (Some(_), i) => unsafe { kept_off[i].assume_init() },
-            (None, i) => op_off[i],
+            (None, i) => plan.op_off[i],
         };
         crate::unwind::apply(&img.unwind_recs, off, &l, bytes_ptr.p() as *mut u8);
         tm.emit_ms += t.elapsed().as_secs_f64() * 1e3;
@@ -1008,6 +848,27 @@ impl CpuBackend {
         };
         let bh = &plan.bh;
         let far_calls = plan.far_calls;
+        let emit_one = |ectx: &emit::EmitCtx<'_>,
+                        i: usize,
+                        s_lo: usize,
+                        w0: usize,
+                        live: bool,
+                        far: bool,
+                        (id, skip, skip_st, mov_d): (u32, bool, bool, u32),
+                        words: &mut [u32],
+                        bad: &mut Vec<(u32, &'static str, bool)>| {
+            let op_i = with_far_call(ops[i], far);
+            let can_prev = !skip && i > s_lo && !is_bit(bh, i);
+            let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
+            let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
+            let st = emit::emit_op_id(ectx, &op_i, id, skip, skip_st, mov_b, fwd_x9, mov_d, words, text_vm + 4 * w0 as u64);
+            if st.bad_id {
+                bad.push((i as u32, BAD_ID_MSG, live));
+            }
+            if st.no_stencil || st.bad {
+                bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
+            }
+        };
         match (funcs, &plan.placed) {
             (Some(fs), Some(p)) => {
                 let ko = KeptOff(kept_off.as_mut_ptr());
@@ -1049,29 +910,7 @@ impl CpuBackend {
                                 scratch.resize(nw.max(scratch.len()), 0);
                                 &mut scratch[..nw]
                             };
-                            let op_i = with_far_call(ops[i], unit_far);
-                            let (id, skip, skip_st, mov_d) = ids[i - s];
-                            let can_prev = !skip && i > s && !is_bit(bh, i);
-                            let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
-                            let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
-                            let st = emit::emit_op_id(
-                                &lctx,
-                                &op_i,
-                                id,
-                                skip,
-                                skip_st,
-                                mov_b,
-                                fwd_x9,
-                                mov_d,
-                                words,
-                                text_vm + 4 * w0 as u64,
-                            );
-                            if st.bad_id {
-                                bad.push((i as u32, BAD_ID_MSG, live));
-                            }
-                            if st.no_stencil || st.bad {
-                                bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
-                            }
+                            emit_one(&lctx, i, s, w0 as usize, live, unit_far, ids[i - s], words, &mut bad);
                         }
                     }
                     if !bad.is_empty() {
@@ -1085,29 +924,8 @@ impl CpuBackend {
                     let (w0, nw) = (plan.op_off[i] as usize, plan.sizes[i] as usize);
                     debug_assert!(w0 + nw <= text_words);
                     let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
-                    let op_i = with_far_call(ops[i], far_calls);
                     let (id, _, skip, skip_st, mov_d) = measure_op_at(ops, tab, bh, i, n, far_calls);
-                    let can_prev = !skip && i > 0 && !is_bit(bh, i);
-                    let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
-                    let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
-                    let st = emit::emit_op_id(
-                        &ctx,
-                        &op_i,
-                        id,
-                        skip,
-                        skip_st,
-                        mov_b,
-                        fwd_x9,
-                        mov_d,
-                        words,
-                        text_vm + 4 * w0 as u64,
-                    );
-                    if st.bad_id {
-                        bad.push((i as u32, BAD_ID_MSG, true));
-                    }
-                    if st.no_stencil || st.bad {
-                        bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, true));
-                    }
+                    emit_one(&ctx, i, 0, w0, true, far_calls, (id, skip, skip_st, mov_d), words, &mut bad);
                 }
                 if !bad.is_empty() {
                     bad_ops.lock().unwrap().extend(bad);

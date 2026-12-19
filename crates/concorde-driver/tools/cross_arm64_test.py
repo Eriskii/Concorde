@@ -9,20 +9,18 @@ All temporary build artifacts live under `/tmp/concorde_cross_arm64_*` and are d
 immediately after each check (and on exit unless `--keep` is given).
 """
 import os
-import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
-from harness import CONCORDE, ROOT, TESTS, first_error, run, text, tool_path
-
-LLVM_BIN = os.path.expanduser(
-    "~/.rustup/toolchains/nightly-2026-11-02-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin"
+from harness import (
+    CONCORDE, ROOT, TESTS, clean_concorde_env, find_cargo_output, find_llvm_tool, find_tool,
+    first_error, inspect_elf_headers, run, text, verify_disasm,
 )
-LLVM_READOBJ = os.path.join(LLVM_BIN, "llvm-readobj")
-LLVM_OBJDUMP = os.path.join(LLVM_BIN, "llvm-objdump")
+
+LLVM_READOBJ = find_llvm_tool("llvm-readobj")
+LLVM_OBJDUMP = find_llvm_tool("llvm-objdump")
 
 ALL_TRIPLES = [
     ("aarch64-apple-darwin", "aarch64", "macos", ""),
@@ -77,85 +75,18 @@ CARGO_PROJECTS = [
 ]
 
 
-def find_tool(name):
-    p = tool_path(name)
-    if os.path.isfile(p):
-        return p
-    home = os.path.expanduser("~")
-    for d in (
-        os.path.join(home, ".rustup", "toolchains", "stable-aarch64-apple-darwin", "bin"),
-        os.path.join(home, ".cargo", "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ):
-        cand = os.path.join(d, name)
-        if os.path.isfile(cand):
-            return cand
-    return shutil.which(name) or p
-
-
-def check_elf_magic(path):
-    with open(path, "rb") as f:
-        hdr = f.read(20)
-    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
-        raise RuntimeError(f"{path}: not an ELF file (magic={hdr[:4]!r})")
-    if hdr[4] != 2 or hdr[5] != 1:
-        raise RuntimeError(f"{path}: expected ELF64 little-endian (class={hdr[4]} data={hdr[5]})")
-
-
 def inspect_elf(path, *, expect_type, expect_interp=None, expect_needed=(), expect_eh_frame=False):
-    check_elf_magic(path)
-    rc, out, err, _ = run(
-        [LLVM_READOBJ, "--file-header", "--program-headers", "--sections", "--dynamic-table", "--symbols", path],
-        timeout=60,
+    entry = inspect_elf_headers(
+        path,
+        fmt="Format: elf64-littleaarch64",
+        machine="EM_AARCH64",
+        expect_type=expect_type,
+        expect_interp=expect_interp,
+        expect_needed=expect_needed,
+        expect_eh_frame=expect_eh_frame,
+        readobj=LLVM_READOBJ,
     )
-    if rc != 0:
-        raise RuntimeError(f"llvm-readobj failed on {path}: {first_error(err)}\n{text(err)[:600]}")
-    ro = text(out)
-    if "Format: elf64-littleaarch64" not in ro:
-        raise RuntimeError(f"{path}: expected elf64-littleaarch64 in llvm-readobj")
-    if "EM_AARCH64" not in ro:
-        raise RuntimeError(f"{path}: expected EM_AARCH64 in llvm-readobj")
-    if expect_type not in ro:
-        raise RuntimeError(f"{path}: expected ELF type {expect_type!r} in llvm-readobj")
-    if "PT_LOAD" not in ro:
-        raise RuntimeError(f"{path}: missing PT_LOAD segment")
-    m_entry = re.search(r"Entry:\s*(0x[0-9a-fA-F]+)", ro)
-    if not m_entry or int(m_entry.group(1), 16) == 0:
-        raise RuntimeError(f"{path}: invalid or zero Entry address")
-
-    if expect_interp is None:
-        if "PT_INTERP" in ro:
-            raise RuntimeError(f"{path}: unexpected PT_INTERP in bare-metal ELF")
-        if "PT_DYNAMIC" in ro:
-            raise RuntimeError(f"{path}: unexpected PT_DYNAMIC in bare-metal ELF")
-    else:
-        if "PT_INTERP" not in ro or "PT_DYNAMIC" not in ro:
-            raise RuntimeError(f"{path}: missing PT_INTERP or PT_DYNAMIC")
-        with open(path, "rb") as f:
-            raw = f.read()
-        if expect_interp.encode() not in raw:
-            raise RuntimeError(f"{path}: missing PT_INTERP string {expect_interp!r}")
-        for lib in expect_needed:
-            if f"Shared library: [{lib}]" not in ro:
-                raise RuntimeError(f"{path}: missing DT_NEEDED {lib!r}")
-
-    if expect_eh_frame:
-        if "PT_GNU_EH_FRAME" not in ro:
-            raise RuntimeError(f"{path}: missing PT_GNU_EH_FRAME")
-        if "PT_GNU_STACK" not in ro:
-            raise RuntimeError(f"{path}: missing PT_GNU_STACK")
-
-    # Verify disassembly succeeds cleanly via llvm-objdump.
-    rc, dout, derr, _ = run([LLVM_OBJDUMP, "-d", "--no-show-raw-insn", path], timeout=60)
-    if rc != 0:
-        raise RuntimeError(f"llvm-objdump failed on {path}: {first_error(derr)}\n{text(derr)[:600]}")
-    dis = text(dout)
-    if "<unknown>" in dis:
-        bad = next(l for l in dis.splitlines() if "<unknown>" in l)
-        raise RuntimeError(f"{path}: invalid AArch64 encoding in disassembly: {bad.strip()}")
-    n_insns = sum(1 for l in dis.splitlines() if re.match(r"^\s*[0-9a-f]+:\s+\S+", l))
-    return int(m_entry.group(1), 16), n_insns
+    return entry, verify_disasm(path, objdump=LLVM_OBJDUMP, timeout=60)
 
 
 def verify_target_prints():
@@ -282,7 +213,6 @@ def verify_linux_hello(work_dir, runner):
 def verify_cargo_cross(work_dir, projects, runner):
     print("\n[4/4] Real Cargo cross-compilation (--target aarch64-unknown-linux-gnu)", flush=True)
     cargo_bin = find_tool("cargo")
-    tool_dir = os.path.dirname(os.path.abspath(cargo_bin))
     cargo_root = os.path.join(TESTS, "cargo")
     for proj in projects:
         pdir = os.path.join(cargo_root, proj)
@@ -290,14 +220,7 @@ def verify_cargo_cross(work_dir, projects, runner):
             raise RuntimeError(f"missing cargo corpus project: {pdir}")
         tdir = os.path.join(work_dir, f"cargo_{proj}")
         shutil.rmtree(tdir, ignore_errors=True)
-        env = dict(os.environ)
-        for k in ("RUSTC_BOOTSTRAP", "CONCORDE_TRACE", "RUSTC", "RUSTC_WRAPPER", "CARGO_TARGET_DIR"):
-            env.pop(k, None)
-        env["PATH"] = tool_dir + ":" + env.get("PATH", "")
-        env["RUSTC"] = CONCORDE
-        env["CARGO_TARGET_DIR"] = tdir
-        env["CARGO_BUILD_JOBS"] = "6"
-        env["CARGO_TERM_COLOR"] = "never"
+        env = clean_concorde_env(RUSTC=CONCORDE, CARGO_TARGET_DIR=tdir, CARGO_BUILD_JOBS="6", CARGO_TERM_COLOR="never")
         cmd = [cargo_bin, "build", "--offline", "--locked", "--target", "aarch64-unknown-linux-gnu"]
         rc, _, err, ms = run(cmd, timeout=300, env=env, cwd=pdir)
         err_s = text(err)
@@ -307,16 +230,10 @@ def verify_cargo_cross(work_dir, projects, runner):
         if "failed to compile and abort if called" in err_s:
             shutil.rmtree(tdir, ignore_errors=True)
             raise RuntimeError(f"cargo cross {proj} has reachable stubs: {err_s}")
-        bin_dir = os.path.join(tdir, "aarch64-unknown-linux-gnu", "debug")
-        cands = [
-            os.path.join(bin_dir, f)
-            for f in os.listdir(bin_dir)
-            if os.path.isfile(os.path.join(bin_dir, f)) and "." not in f
-        ]
-        if not cands:
+        out_bin = find_cargo_output(tdir, "aarch64-unknown-linux-gnu", proj)
+        if not out_bin:
             shutil.rmtree(tdir, ignore_errors=True)
-            raise RuntimeError(f"cargo cross {proj}: no output binary found in {bin_dir}")
-        out_bin = cands[0]
+            raise RuntimeError(f"cargo cross {proj}: no output binary found in {tdir}/aarch64-unknown-linux-gnu/debug")
         entry, n_insns = inspect_elf(
             out_bin,
             expect_type="SharedObject (0x3)",

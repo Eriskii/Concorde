@@ -1,7 +1,6 @@
 //! The expansions of a round as records (`Out`), and the `macro_rules!` invocations of a round expanded on the pool.
 
-use super::chain::TokCall;
-use super::jobs::{Planned, RuleJob, SyncSlotPtr};
+use super::jobs::{Planned, RuleJob};
 use super::*;
 use crate::builtins::Call;
 
@@ -160,12 +159,8 @@ impl Expander {
     fn chained_jobs(&mut self, wave: &[Out]) -> Vec<RuleJob> {
         let _span = concorde_cpu::trace::span("rules: chained calls");
         let mut jobs = vec![];
-        let mut found: Vec<Vec<TokCall>> = (0..wave.len()).map(|_| Vec::new()).collect();
-        let slot_ptr = SyncSlotPtr::new(found.as_mut_ptr());
-        self.par_each(wave.len(), wave.len(), |x| {
-            let v = self.item_calls(wave[x].lo as usize, wave[x].hi as usize);
-            // SAFETY: index `x` is claimed once and exclusively owns `found[x]`.
-            unsafe { slot_ptr.write(x, v) };
+        let found = self.par_map_blocks(wave.len(), 1, wave.len(), |x| {
+            self.item_calls(wave[x].lo as usize, wave[x].hi as usize)
         });
         for (o, calls) in wave.iter().zip(found) {
             for c in calls {

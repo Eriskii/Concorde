@@ -296,8 +296,9 @@ fn verify_macho_header(bytes: &[u8], want_cpu: u32) -> Result<String, String> {
     Ok(format!("Mach-O 64 cpu=0x{cpu:08x}"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ProbeKind {
+    #[default]
     HostExec,
     CheckOnly,
     ElfArm64,
@@ -394,6 +395,7 @@ const PROBES: &[ProbeSpec] = &[
     },
 ];
 
+#[derive(Default)]
 struct ProbeOutcome {
     name: &'static str,
     kind: ProbeKind,
@@ -415,6 +417,65 @@ struct ProbeOutcome {
     compile_stderr: String,
     tripwire_tripped: bool,
     parity: String,
+}
+
+impl ProbeOutcome {
+    fn run_col(&self) -> String {
+        match (&self.run_status, self.run_ms) {
+            (Some(st), Some(ms)) => format!("{st} ({ms:.1} ms)"),
+            (Some(st), None) => st.clone(),
+            (None, _) => self.compile_status.clone(),
+        }
+    }
+
+    fn exec_cmd(&mut self, mut cmd: Command, prefix: &str) {
+        let tr = Instant::now();
+        match cmd.output() {
+            Ok(ro) => {
+                self.run_ms = Some(tr.elapsed().as_secs_f64() * 1e3);
+                self.run_ok = ro.status.success();
+                let st = format_exit_status(ro.status);
+                self.run_status = Some(if prefix.is_empty() { st } else { format!("{prefix} {st}") });
+                self.run_stdout = Some(String::from_utf8_lossy(&ro.stdout).into_owned());
+                self.run_stderr = Some(String::from_utf8_lossy(&ro.stderr).into_owned());
+            }
+            Err(e) => {
+                let tag = if prefix.is_empty() { "exec" } else { prefix };
+                self.run_status = Some(format!("{tag} err: {e}"));
+            }
+        }
+    }
+
+    fn status_label(&self, extra_ok: bool) -> &'static str {
+        if self.skipped.is_some() { "SKIP" }
+        else if self.tripwire_tripped { "TRIP" }
+        else if self.compile_ok && self.run_ok && extra_ok { "PASS" }
+        else { "FAIL" }
+    }
+}
+
+fn run_micro_section(report: &mut String, label: &str, f: impl FnOnce() -> Result<(String, bool), String>) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok((txt, ok))) => {
+            report.push_str(&txt);
+            ok
+        }
+        Ok(Err(e)) => {
+            let _ = writeln!(report, "  [FAIL] {label} errored: {e}");
+            false
+        }
+        Err(p) => {
+            let _ = writeln!(report, "  [FAIL] {label} panicked: {}", crate::panic_message(&p));
+            false
+        }
+    }
+}
+
+fn write_tripwire_dump(report: &mut String, trip_path: &Path) {
+    let txt = std::fs::read_to_string(trip_path).unwrap_or_else(|e| format!("<read err: {e}>"));
+    for line in txt.lines() {
+        let _ = writeln!(report, "  | {line}");
+    }
 }
 
 /// Runs Section 2's Metal GPU compute primitive sanity checks (4,096 elements each) against CPU reference.
@@ -446,7 +507,7 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         let _ = writeln!(report, "  (GPU tripwire already set before run; skipping GPU primitive micro-checks)");
         return false;
     }
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(String, bool), String> {
+    run_micro_section(report, "Metal GPU micro-checks", || {
         let mut s = String::new();
         let mut all_ok = true;
         let mut ctx = concorde_gpu::MetalContext::empty()?;
@@ -465,15 +526,17 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         }
         concorde_gpu::register_all(&mut ctx)?;
         const N: usize = 4096;
+        let mut record = |ok: bool, desc: std::fmt::Arguments<'_>, ms: f64| {
+            all_ok &= ok;
+            let _ = writeln!(s, "  [{}] {desc}: {ms:.2} ms", if ok { "PASS" } else { "FAIL" });
+        };
 
         // 1. fill_u32
         let fill_buf = ctx.alloc_buffer::<u32>(N)?;
         let b = ctx.begin_batch()?;
         concorde_gpu::ops::encode_fill_u32(&ctx, &b, &fill_buf, N, 0xA55A_1234)?;
         let ms_fill = b.commit_and_wait()?;
-        let ok_fill = fill_buf.as_slice().iter().all(|&v| v == 0xA55A_1234);
-        all_ok &= ok_fill;
-        let _ = writeln!(s, "  [{}] gpu fill_u32 ({N} elems): {ms_fill:.2} ms", if ok_fill { "PASS" } else { "FAIL" });
+        record(fill_buf.as_slice().iter().all(|&v| v == 0xA55A_1234), format_args!("gpu fill_u32 ({N} elems)"), ms_fill);
 
         // 2. scan_u32 (exclusive prefix sum + total)
         let scan_in_cpu: Vec<u32> = (0..N as u32).map(|i| (i % 7) + 1).collect();
@@ -489,14 +552,8 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         let b = ctx.begin_batch()?;
         concorde_gpu::scan::encode_scan_u32_total(&ctx, &b, &scan_in, &scan_out, &scan_tot, N)?;
         let ms_scan = b.commit_and_wait()?;
-        let ok_scan = scan_out.as_slice() == scan_ref.as_slice() && scan_tot.as_slice()[0] == acc;
-        all_ok &= ok_scan;
-        let _ = writeln!(
-            s,
-            "  [{}] gpu scan_u32 ({N} elems, total={}): {ms_scan:.2} ms",
-            if ok_scan { "PASS" } else { "FAIL" },
-            scan_tot.as_slice()[0]
-        );
+        let tot = scan_tot.as_slice()[0];
+        record(scan_out.as_slice() == scan_ref.as_slice() && tot == acc, format_args!("gpu scan_u32 ({N} elems, total={tot})"), ms_scan);
 
         // 3. reduce_sum_u32
         let red_in_cpu: Vec<u32> = (0..N as u32).map(|i| (i % 13) + 1).collect();
@@ -506,14 +563,8 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         let b = ctx.begin_batch()?;
         concorde_gpu::reduce::encode_reduce_u32(&ctx, &b, concorde_gpu::reduce::ReduceOp::Sum, &red_in, &red_out, N)?;
         let ms_red = b.commit_and_wait()?;
-        let ok_red = red_out.as_slice()[0] == red_ref;
-        all_ok &= ok_red;
-        let _ = writeln!(
-            s,
-            "  [{}] gpu reduce_sum_u32 ({N} elems, sum={}): {ms_red:.2} ms",
-            if ok_red { "PASS" } else { "FAIL" },
-            red_out.as_slice()[0]
-        );
+        let sum = red_out.as_slice()[0];
+        record(sum == red_ref, format_args!("gpu reduce_sum_u32 ({N} elems, sum={sum})"), ms_red);
 
         // 4. compact_u32
         let cmp_flags_cpu: Vec<u32> = (0..N as u32).map(|i| u32::from(i % 3 == 0 || i % 5 == 0)).collect();
@@ -527,13 +578,7 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         concorde_gpu::compact::encode_select_u32(&ctx, &b, &cmp_flags, &cmp_src, &cmp_dst, &cmp_cnt, N)?;
         let ms_cmp = b.commit_and_wait()?;
         let got_cnt = cmp_cnt.as_slice()[0] as usize;
-        let ok_cmp = got_cnt == cmp_ref.len() && &cmp_dst.as_slice()[..got_cnt] == cmp_ref.as_slice();
-        all_ok &= ok_cmp;
-        let _ = writeln!(
-            s,
-            "  [{}] gpu compact_u32 ({N} elems -> {got_cnt} kept): {ms_cmp:.2} ms",
-            if ok_cmp { "PASS" } else { "FAIL" }
-        );
+        record(got_cnt == cmp_ref.len() && &cmp_dst.as_slice()[..got_cnt] == cmp_ref.as_slice(), format_args!("gpu compact_u32 ({N} elems -> {got_cnt} kept)"), ms_cmp);
 
         // 5. radix_sort_u32 (stability + ascending order check)
         let keys_cpu: Vec<u32> = (0..N as u32).map(|i| (i.wrapping_mul(2654435761) ^ (i >> 3)) & 0x3FFF).collect();
@@ -545,60 +590,31 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         let b = ctx.begin_batch()?;
         concorde_gpu::radix::encode_radix_sort_u32(&ctx, &b, &keys_buf, &vals_buf, N, 16)?;
         let ms_rad = b.commit_and_wait()?;
-        let ok_rad = keys_buf
-            .as_slice()
-            .iter()
-            .copied()
-            .zip(vals_buf.as_slice().iter().copied())
-            .eq(pairs_ref.iter().copied());
-        all_ok &= ok_rad;
-        let _ = writeln!(
-            s,
-            "  [{}] gpu radix_sort_u32 ({N} pairs, stable 16-bit): {ms_rad:.2} ms",
-            if ok_rad { "PASS" } else { "FAIL" }
-        );
+        let ok_rad = keys_buf.as_slice().iter().copied().zip(vals_buf.as_slice().iter().copied()).eq(pairs_ref.iter().copied());
+        record(ok_rad, format_args!("gpu radix_sort_u32 ({N} pairs, stable 16-bit)"), ms_rad);
 
         let _ = writeln!(s, "\nMetal shader library build report:\n{}", ctx.report());
         drop(ctx);
         concorde_gpu::release_lock_when_idle();
         Ok((s, all_ok))
-    }));
-
-    match res {
-        Ok(Ok((txt, ok))) => {
-            report.push_str(&txt);
-            ok
-        }
-        Ok(Err(e)) => {
-            let _ = writeln!(report, "  [FAIL] Metal GPU micro-checks errored: {e}");
-            false
-        }
-        Err(p) => {
-            let _ = writeln!(report, "  [FAIL] Metal GPU micro-checks panicked: {}", crate::panic_message(&p));
-            false
-        }
-    }
+    })
 }
 
 /// Runs Section 2's CPU SIMD vs scalar micro-parity checks (`CpuLexer` + `concorde_cpu::digest::aes128`).
 fn run_cpu_simd_micro_checks(report: &mut String, stress_src_path: &Path) -> bool {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(String, bool), String> {
+    run_micro_section(report, "CPU SIMD micro-checks", || {
         let mut s = String::new();
-        let mut all_ok = true;
         let orig = concorde_cpu::Capabilities::discover();
         let scalar = concorde_cpu::Capabilities::from_spec("no-gpu,no-neon,no-crc,no-aes");
 
         // 1. CpuLexer SIMD/CRC vs scalar parity.
-        concorde_cpu::Capabilities::set_global(orig);
-        let t0 = Instant::now();
-        let lex_fast = concorde_lex::cpu::CpuLexer::new(1).lex_paths(&[stress_src_path])?;
-        let ms_fast = t0.elapsed().as_secs_f64() * 1e3;
-
-        concorde_cpu::Capabilities::set_global(scalar);
-        let t1 = Instant::now();
-        let lex_scalar = concorde_lex::cpu::CpuLexer::new(1).lex_paths(&[stress_src_path])?;
-        let ms_scalar = t1.elapsed().as_secs_f64() * 1e3;
-
+        let lex_timed = |caps| -> Result<(_, f64), String> {
+            concorde_cpu::Capabilities::set_global(caps);
+            let t = Instant::now();
+            Ok((concorde_lex::cpu::CpuLexer::new(1).lex_paths(&[stress_src_path])?, t.elapsed().as_secs_f64() * 1e3))
+        };
+        let (lex_fast, ms_fast) = lex_timed(orig)?;
+        let (lex_scalar, ms_scalar) = lex_timed(scalar)?;
         let ok_lex = lex_fast.lex.token_count() == lex_scalar.lex.token_count()
             && lex_fast.lex.symbol_count() == lex_scalar.lex.symbol_count()
             && lex_fast.lex.kind() == lex_scalar.lex.kind()
@@ -606,7 +622,6 @@ fn run_cpu_simd_micro_checks(report: &mut String, stress_src_path: &Path) -> boo
             && lex_fast.lex.lo() == lex_scalar.lex.lo()
             && lex_fast.lex.hi() == lex_scalar.lex.hi()
             && lex_fast.lex.aux() == lex_scalar.lex.aux();
-        all_ok &= ok_lex;
         let _ = writeln!(
             s,
             "  [{}] cpu_lex SIMD ({}) vs scalar parity: {} tokens, {} symbols ({ms_fast:.2} ms vs {ms_scalar:.2} ms)",
@@ -618,45 +633,25 @@ fn run_cpu_simd_micro_checks(report: &mut String, stress_src_path: &Path) -> boo
 
         // 2. Digest determinism & 1-bit sensitivity under both discovered (AES) and scalar modes.
         let mut payload: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
+        let mut check_digest = |caps| {
+            concorde_cpu::Capabilities::set_global(caps);
+            let a = concorde_cpu::digest::aes128(&payload);
+            let b = concorde_cpu::digest::aes128(&payload);
+            payload[4095] ^= 1;
+            let flip = concorde_cpu::digest::aes128(&payload);
+            payload[4095] ^= 1;
+            (a == b && a != flip, a)
+        };
+        let (ok_hw, d_hw_a) = check_digest(orig);
+        let (ok_sc, d_sc_a) = check_digest(scalar);
         concorde_cpu::Capabilities::set_global(orig);
-        let d_hw_a = concorde_cpu::digest::aes128(&payload);
-        let d_hw_b = concorde_cpu::digest::aes128(&payload);
-        payload[4095] ^= 1;
-        let d_hw_flip = concorde_cpu::digest::aes128(&payload);
-        payload[4095] ^= 1;
-        let ok_hw = d_hw_a == d_hw_b && d_hw_a != d_hw_flip;
-
-        concorde_cpu::Capabilities::set_global(scalar);
-        let d_sc_a = concorde_cpu::digest::aes128(&payload);
-        let d_sc_b = concorde_cpu::digest::aes128(&payload);
-        payload[4095] ^= 1;
-        let d_sc_flip = concorde_cpu::digest::aes128(&payload);
-        let ok_sc = d_sc_a == d_sc_b && d_sc_a != d_sc_flip;
-
-        concorde_cpu::Capabilities::set_global(orig);
-        all_ok &= ok_hw && ok_sc;
         let _ = writeln!(
             s,
             "  [{}] cpu digest determinism & sensitivity: hw_aes={ok_hw} ({d_hw_a:032x}) scalar={ok_sc} ({d_sc_a:032x})",
             if ok_hw && ok_sc { "PASS" } else { "FAIL" },
         );
-        Ok((s, all_ok))
-    }));
-
-    match res {
-        Ok(Ok((txt, ok))) => {
-            report.push_str(&txt);
-            ok
-        }
-        Ok(Err(e)) => {
-            let _ = writeln!(report, "  [FAIL] CPU SIMD micro-checks errored: {e}");
-            false
-        }
-        Err(p) => {
-            let _ = writeln!(report, "  [FAIL] CPU SIMD micro-checks panicked: {}", crate::panic_message(&p));
-            false
-        }
-    }
+        Ok((s, ok_lex && ok_hw && ok_sc))
+    })
 }
 
 fn format_exit_status(st: std::process::ExitStatus) -> String {
@@ -786,10 +781,7 @@ pub fn run(args: &[String]) -> ! {
     let tripwire_before = trip_path.exists();
     let _ = writeln!(report, "\nGPU tripwire ({}): exists={tripwire_before}", trip_path.display());
     if tripwire_before {
-        let txt = std::fs::read_to_string(&trip_path).unwrap_or_else(|e| format!("<read err: {e}>"));
-        for line in txt.lines() {
-            let _ = writeln!(report, "  | {line}");
-        }
+        write_tripwire_dump(&mut report, &trip_path);
     }
 
     let sysroot_str = match crate::sysroot::resolve(None) {
@@ -868,20 +860,10 @@ pub fn run(args: &[String]) -> ! {
                 env_desc,
                 skipped: Some("GPU tripwire set".into()),
                 compile_status: "SKIP".into(),
-                compile_ok: false,
-                compile_ms: 0.0,
-                out_bytes: 0,
                 sha256: "-".into(),
                 header_note: "skipped (tripwire)".into(),
-                run_status: None,
-                run_ok: false,
-                run_ms: None,
-                run_stdout: None,
-                run_stderr: None,
-                compile_stdout: String::new(),
-                compile_stderr: String::new(),
-                tripwire_tripped: false,
                 parity: "SKIP".into(),
+                ..Default::default()
             };
             println!("  {:<20} | {:<7} | {:>9} | {:>10} | {:<18} | {}", o.name, "SKIP", "-", "-", "-", "GPU tripwire set");
             outcomes.push(o);
@@ -945,140 +927,77 @@ pub fn run(args: &[String]) -> ! {
             }
         }
 
-        let mut out_bytes = 0u64;
-        let mut sha256 = "-".to_string();
-        let mut header_note = String::new();
-        let mut run_status = None;
-        let mut run_ok = false;
-        let mut run_ms = None;
-        let mut run_stdout = None;
-        let mut run_stderr = None;
-
-        if compile_ok && probe.kind != ProbeKind::CheckOnly {
-            match std::fs::read(&out_bin) {
-                Ok(bytes) => {
-                    out_bytes = bytes.len() as u64;
-                    sha256 = hex_of(&concorde_codegen::cpu::sha256(&bytes));
-                    match probe.kind {
-                        ProbeKind::HostExec => {
-                            header_note = verify_macho_header(&bytes, 0x0100_000C).unwrap_or_else(|e| format!("ERR: {e}"));
-                            let tr = Instant::now();
-                            match Command::new(&out_bin).output() {
-                                Ok(ro) => {
-                                    run_ms = Some(tr.elapsed().as_secs_f64() * 1e3);
-                                    run_ok = ro.status.success();
-                                    run_status = Some(format_exit_status(ro.status));
-                                    run_stdout = Some(String::from_utf8_lossy(&ro.stdout).into_owned());
-                                    run_stderr = Some(String::from_utf8_lossy(&ro.stderr).into_owned());
-                                }
-                                Err(e) => {
-                                    run_status = Some(format!("exec err: {e}"));
-                                }
-                            }
-                        }
-                        ProbeKind::DarwinX86 => {
-                            match verify_macho_header(&bytes, 0x0100_0007) {
-                                Ok(h) => header_note = h,
-                                Err(e) => header_note = format!("ERR: {e}"),
-                            }
-                            if has_rosetta {
-                                let tr = Instant::now();
-                                match Command::new("/usr/bin/arch").arg("-x86_64").arg(&out_bin).output() {
-                                    Ok(ro) => {
-                                        run_ms = Some(tr.elapsed().as_secs_f64() * 1e3);
-                                        run_ok = ro.status.success();
-                                        run_status = Some(format!("rosetta {}", format_exit_status(ro.status)));
-                                        run_stdout = Some(String::from_utf8_lossy(&ro.stdout).into_owned());
-                                        run_stderr = Some(String::from_utf8_lossy(&ro.stderr).into_owned());
-                                    }
-                                    Err(e) => {
-                                        run_status = Some(format!("rosetta err: {e}"));
-                                    }
-                                }
-                            } else {
-                                run_ok = !header_note.starts_with("ERR:");
-                                run_status = Some("no rosetta (header OK)".into());
-                            }
-                        }
-                        ProbeKind::ElfArm64 => match verify_elf_header(&bytes, 183) {
-                            Ok(h) => {
-                                header_note = h;
-                                run_ok = true;
-                                run_status = Some("ELF64 AArch64 OK".into());
-                            }
-                            Err(e) => {
-                                header_note = format!("ERR: {e}");
-                                run_status = Some(format!("ELF ERR: {e}"));
-                            }
-                        },
-                        ProbeKind::ElfX86 => match verify_elf_header(&bytes, 62) {
-                            Ok(h) => {
-                                header_note = h;
-                                run_ok = true;
-                                run_status = Some("ELF64 x86_64 OK".into());
-                            }
-                            Err(e) => {
-                                header_note = format!("ERR: {e}");
-                                run_status = Some(format!("ELF ERR: {e}"));
-                            }
-                        },
-                        ProbeKind::CheckOnly => {}
-                    }
-                }
-                Err(e) => {
-                    header_note = format!("read err: {e}");
-                }
-            }
-            let _ = std::fs::remove_file(&out_bin);
-        } else if compile_ok && probe.kind == ProbeKind::CheckOnly {
-            header_note = "metadata/check".into();
-            run_ok = true;
-            run_status = Some("check OK".into());
-        }
-
-        let builtin_ok = !using_builtin
-            || run_stdout.as_deref().is_none_or(|s| s.lines().any(|l| l.starts_with("CHIP_TEST_OK:")));
-        let step_ok = compile_ok && run_ok && builtin_ok && !tripped_after;
-        let status_label = if tripped_after {
-            "TRIP"
-        } else if step_ok {
-            "PASS"
-        } else {
-            "FAIL"
-        };
-        let short_id = if sha256.len() >= 16 { sha256[..16].to_string() } else { header_note.clone() };
-        let run_desc = match (&run_status, run_ms) {
-            (Some(st), Some(ms)) => format!("{st} ({ms:.1} ms)"),
-            (Some(st), None) => st.clone(),
-            (None, _) => compile_status.clone(),
-        };
-        println!(
-            "  {:<20} | {:<7} | {:>6.1} ms | {:>10} | {:<18} | {}",
-            probe.name, status_label, compile_ms, out_bytes, short_id, run_desc
-        );
-
-        outcomes.push(ProbeOutcome {
+        let mut o = ProbeOutcome {
             name: probe.name,
             kind: probe.kind,
             cmd_line,
             env_desc,
-            skipped: None,
             compile_status,
             compile_ok,
             compile_ms,
-            out_bytes,
-            sha256,
-            header_note,
-            run_status,
-            run_ok,
-            run_ms,
-            run_stdout,
-            run_stderr,
+            sha256: "-".into(),
             compile_stdout,
             compile_stderr,
             tripwire_tripped: tripped_after,
-            parity: String::new(),
-        });
+            ..Default::default()
+        };
+
+        if o.compile_ok && probe.kind != ProbeKind::CheckOnly {
+            match std::fs::read(&out_bin) {
+                Ok(bytes) => {
+                    o.out_bytes = bytes.len() as u64;
+                    o.sha256 = hex_of(&concorde_codegen::cpu::sha256(&bytes));
+                    match probe.kind {
+                        ProbeKind::HostExec => {
+                            o.header_note = verify_macho_header(&bytes, 0x0100_000C).unwrap_or_else(|e| format!("ERR: {e}"));
+                            o.exec_cmd(Command::new(&out_bin), "");
+                        }
+                        ProbeKind::DarwinX86 => {
+                            o.header_note = verify_macho_header(&bytes, 0x0100_0007).unwrap_or_else(|e| format!("ERR: {e}"));
+                            if has_rosetta {
+                                let mut cmd = Command::new("/usr/bin/arch");
+                                cmd.arg("-x86_64").arg(&out_bin);
+                                o.exec_cmd(cmd, "rosetta");
+                            } else {
+                                o.run_ok = !o.header_note.starts_with("ERR:");
+                                o.run_status = Some("no rosetta (header OK)".into());
+                            }
+                        }
+                        ProbeKind::ElfArm64 | ProbeKind::ElfX86 => {
+                            let (mach, label) = if probe.kind == ProbeKind::ElfArm64 { (183, "AArch64") } else { (62, "x86_64") };
+                            match verify_elf_header(&bytes, mach) {
+                                Ok(h) => {
+                                    o.header_note = h;
+                                    o.run_ok = true;
+                                    o.run_status = Some(format!("ELF64 {label} OK"));
+                                }
+                                Err(e) => {
+                                    o.header_note = format!("ERR: {e}");
+                                    o.run_status = Some(format!("ELF ERR: {e}"));
+                                }
+                            }
+                        }
+                        ProbeKind::CheckOnly => {}
+                    }
+                }
+                Err(e) => o.header_note = format!("read err: {e}"),
+            }
+            let _ = std::fs::remove_file(&out_bin);
+        } else if o.compile_ok && probe.kind == ProbeKind::CheckOnly {
+            o.header_note = "metadata/check".into();
+            o.run_ok = true;
+            o.run_status = Some("check OK".into());
+        }
+
+        let builtin_ok = !using_builtin
+            || o.run_stdout.as_deref().is_none_or(|s| s.lines().any(|l| l.starts_with("CHIP_TEST_OK:")));
+        let status_label = o.status_label(builtin_ok);
+        let short_id = if o.sha256.len() >= 16 { &o.sha256[..16] } else { &o.header_note };
+        println!(
+            "  {:<20} | {:<7} | {:>6.1} ms | {:>10} | {:<18} | {}",
+            probe.name, status_label, o.compile_ms, o.out_bytes, short_id, o.run_col()
+        );
+        outcomes.push(o);
     }
 
     // Finalize parity against `cpu-scalar-only` reference stdout.
@@ -1152,25 +1071,12 @@ pub fn run(args: &[String]) -> ! {
         "", "", "", "", "", "", ""
     );
     for o in &outcomes {
-        let res_str = if o.skipped.is_some() {
-            "SKIP"
-        } else if o.tripwire_tripped {
-            "TRIP"
-        } else if o.compile_ok && o.run_ok && !o.parity.starts_with("MISMATCH") && !o.parity.starts_with("MISSING") {
-            "PASS"
-        } else {
-            "FAIL"
-        };
+        let res_str = o.status_label(!o.parity.starts_with("MISMATCH") && !o.parity.starts_with("MISSING"));
         let short_sha = if o.sha256.len() >= 16 { &o.sha256[..16] } else { &o.sha256 };
-        let run_col = match (&o.run_status, o.run_ms) {
-            (Some(st), Some(ms)) => format!("{st} ({ms:.1} ms)"),
-            (Some(st), None) => st.clone(),
-            (None, _) => o.compile_status.clone(),
-        };
         let _ = writeln!(
             report,
             "{:<20} | {:<7} | {:>6.1} ms | {:>10} | {:<16} | {:<22} | {}",
-            o.name, res_str, o.compile_ms, o.out_bytes, short_sha, run_col, o.parity
+            o.name, res_str, o.compile_ms, o.out_bytes, short_sha, o.run_col(), o.parity
         );
     }
     let _ = writeln!(
@@ -1180,10 +1086,7 @@ pub fn run(args: &[String]) -> ! {
 
     if trip_path.exists() {
         let _ = writeln!(report, "\nGPU tripwire after matrix ({}): PRESENT", trip_path.display());
-        let txt = std::fs::read_to_string(&trip_path).unwrap_or_else(|e| format!("<read err: {e}>"));
-        for line in txt.lines() {
-            let _ = writeln!(report, "  | {line}");
-        }
+        write_tripwire_dump(&mut report, &trip_path);
     } else {
         let _ = writeln!(report, "\nGPU tripwire after matrix ({}): CLEAN", trip_path.display());
     }
@@ -1214,21 +1117,15 @@ pub fn run(args: &[String]) -> ! {
         if o.tripwire_tripped {
             let _ = writeln!(report, "TRIPWIRE:      NEWLY TRIPPED BY THIS PROBE!");
         }
-        if let Some(out) = &o.run_stdout
-            && !out.is_empty()
-        {
-            let _ = writeln!(report, "--- run stdout ---\n{}", out.trim_end());
-        }
-        if let Some(err) = &o.run_stderr
-            && !err.is_empty()
-        {
-            let _ = writeln!(report, "--- run stderr ---\n{}", err.trim_end());
-        }
-        if !o.compile_stdout.is_empty() {
-            let _ = writeln!(report, "--- compile stdout (--timings) ---\n{}", o.compile_stdout.trim_end());
-        }
-        if !o.compile_stderr.is_empty() {
-            let _ = writeln!(report, "--- compile stderr ---\n{}", o.compile_stderr.trim_end());
+        for (label, text) in [
+            ("run stdout", o.run_stdout.as_deref().unwrap_or("")),
+            ("run stderr", o.run_stderr.as_deref().unwrap_or("")),
+            ("compile stdout (--timings)", o.compile_stdout.as_str()),
+            ("compile stderr", o.compile_stderr.as_str()),
+        ] {
+            if !text.is_empty() {
+                let _ = writeln!(report, "--- {label} ---\n{}", text.trim_end());
+            }
         }
         let _ = writeln!(report);
     }

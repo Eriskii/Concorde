@@ -52,6 +52,23 @@ pub struct Arena<'a> {
     pub sym_self: u32,
 }
 
+#[inline]
+fn is_ty(kd: u16) -> bool {
+    (k::TY_PATH..=k::TY_TYPEOF).contains(&kd)
+}
+
+fn retain_from(out: &mut Vec<u64>, base: usize, keep: impl Fn(u64) -> bool) {
+    let mut write = base;
+    for read in base..out.len() {
+        let a = out[read];
+        if keep(a) {
+            out[write] = a;
+            write += 1;
+        }
+    }
+    out.truncate(write);
+}
+
 impl Arena<'_> {
     #[inline]
     fn kind(&self, n: u32) -> u16 {
@@ -215,17 +232,10 @@ impl W<'_, '_> {
                                 }
                             }
                             if n_bound > 0 {
-                                let mut write = base;
-                                for read in base..out.len() {
-                                    let a = out[read];
-                                    let is_hr = a & !0xFFFF_FFFF == A_NAMED
-                                        && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32));
-                                    if !is_hr {
-                                        out[write] = a;
-                                        write += 1;
-                                    }
-                                }
-                                out.truncate(write);
+                                retain_from(out, base, |a| {
+                                    !(a & !0xFFFF_FFFF == A_NAMED
+                                        && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32)))
+                                });
                             }
                         }
                         _ => {}
@@ -239,15 +249,7 @@ impl W<'_, '_> {
                     if kd != k::BINDER && kd != k::ABI {
                         let base = out.len();
                         self.atoms(c, out);
-                        let mut write = base;
-                        for read in base..out.len() {
-                            let a = out[read];
-                            if a & !0xFFFF_FFFF == A_PARAM || a == A_SELF {
-                                out[write] = a;
-                                write += 1;
-                            }
-                        }
-                        out.truncate(write);
+                        retain_from(out, base, |a| a & !0xFFFF_FFFF == A_PARAM || a == A_SELF);
                     }
                 }
             }
@@ -255,7 +257,7 @@ impl W<'_, '_> {
             k::TY_PTR => {}
             k::TY_SLICE | k::TY_ARRAY | k::TY_TUPLE | k::TY_PAREN => {
                 for c in ar.kids(t) {
-                    if (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c)) {
+                    if is_ty(ar.kind(c)) {
                         self.atoms(c, out);
                     }
                 }
@@ -306,20 +308,11 @@ impl W<'_, '_> {
         // lifetimes in `Fn(..) -> &..` are higher-ranked (bound by the `Fn` trait, not free lifetimes of the outer fn).
         if fl & k::F_PAREN_ARGS != 0 {
             if fl & k::F_HAS_RET != 0
-                && let Some(r) =
-                    ar.kids(s).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c))).last()
+                && let Some(r) = ar.kids(s).filter(|&c| is_ty(ar.kind(c))).last()
             {
                 let base = out.len();
                 self.atoms(r, out);
-                let mut write = base;
-                for read in base..out.len() {
-                    let a = out[read];
-                    if a & !0xFFFF_FFFF != A_ELIDED {
-                        out[write] = a;
-                        write += 1;
-                    }
-                }
-                out.truncate(write);
+                retain_from(out, base, |a| a & !0xFFFF_FFFF != A_ELIDED);
             }
             return;
         }
@@ -336,12 +329,12 @@ impl W<'_, '_> {
                                 let x = self.lifetime(Some(c));
                                 out.push(x);
                             }
-                            kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => self.atoms(c, out),
+                            kd if is_ty(kd) => self.atoms(c, out),
                             _ => {}
                         }
                     }
                 }
-                kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => self.atoms(a, out),
+                kd if is_ty(kd) => self.atoms(a, out),
                 _ => {}
             }
         }
@@ -350,6 +343,7 @@ impl W<'_, '_> {
 
 /// One input as written: the atoms its outermost reference's region stands for (`Some` for `&'a X` and `&self`),
 /// the atoms of the rest, and whether it is a `&mut`.
+#[derive(Default)]
 struct Input {
     top: Option<u64>,
     inner: Vec<u64>,
@@ -373,8 +367,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             gather_generics(ar, pnode, &mut sc);
             // The self type: the type child after the trait (if any).
             let skip = usize::from(ar.flags(pnode) & k::F_TRAIT != 0);
-            let self_ty = ar.kids(pnode).filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(c))).nth(skip);
-            if let Some(st) = self_ty {
+            if let Some(st) = ar.kids(pnode).filter(|&c| is_ty(ar.kind(c))).nth(skip) {
                 let mut wk = W { ar, sc: &sc, fresh: 1 << 20, budget: 4096 };
                 let mut v = vec![];
                 wk.atoms(st, &mut v);
@@ -399,21 +392,14 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
                     match ar.kind(p) {
                         k::SELF_PARAM => inputs.push(self_input(&mut wk, p)),
                         k::PARAM => {
-                            let ty = ar.kids(p).filter(|&x| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(x))).last();
-                            inputs.push(match ty {
-                                Some(t) => input_of(&mut wk, t),
-                                None => Input { top: None, inner: vec![], mutable: false, self_ref: false },
-                            });
+                            let ty = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last();
+                            inputs.push(ty.map_or_else(Input::default, |t| input_of(&mut wk, t)));
                         }
                         _ => {}
                     }
                 }
             }
-            kd if seen_params && ret.is_none() && (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {
-                if ar.flags(node) & k::F_HAS_RET != 0 {
-                    ret = Some(c);
-                }
-            }
+            kd if seen_params && ret.is_none() && is_ty(kd) && ar.flags(node) & k::F_HAS_RET != 0 => ret = Some(c),
             _ => {}
         }
     }
@@ -549,15 +535,11 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
     let ar = wk.ar;
     let fl = ar.flags(p);
     if fl & k::F_TYPED != 0 {
-        let ty = ar.kids(p).filter(|&x| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(x))).last();
-        return match ty {
-            Some(t) => {
-                let mut i = input_of(wk, t);
-                i.self_ref = i.top.is_some();
-                i
-            }
-            None => Input { top: None, inner: vec![], mutable: false, self_ref: false },
-        };
+        return ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map_or_else(Input::default, |t| {
+            let mut i = input_of(wk, t);
+            i.self_ref = i.top.is_some();
+            i
+        });
     }
     let inner = wk.sc.self_atoms.clone();
     if fl & k::F_REF != 0 {
@@ -565,7 +547,7 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
         let top = wk.lifetime(lt);
         Input { top: Some(top), inner, mutable: fl & k::F_SELF_MUT != 0, self_ref: true }
     } else {
-        Input { top: None, inner, mutable: false, self_ref: false }
+        Input { inner, ..Input::default() }
     }
 }
 
@@ -677,61 +659,32 @@ fn impls_in(ar: Arena<'_>, t: u32) -> Vec<u32> {
 
 /// Type parameters, lifetime parameters' bounds and where-clauses of item node `item`.
 fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
+    let mut push_lt_bounds = |lhs: u64, kids: &mut dyn Iterator<Item = u32>, bound_kind: u16| {
+        for b in kids {
+            if ar.kind(b) == bound_kind {
+                sc.outlives.push((lhs, A_NAMED | ar.payload(b) as u64));
+            }
+        }
+    };
     for c in ar.kids(item) {
         match ar.kind(c) {
-            k::GENERICS => {
+            k::GENERICS | k::WHERE => {
                 for g in ar.kids(c) {
                     match ar.kind(g) {
-                        k::LIFETIME_PARAM => {
-                            let a = A_NAMED | ar.payload(g) as u64;
-                            for b in ar.kids(g) {
-                                if ar.kind(b) == k::LIFETIME {
-                                    sc.outlives.push((a, A_NAMED | ar.payload(b) as u64));
-                                }
-                            }
+                        k::LIFETIME_PARAM | k::WHERE_LIFETIME => {
+                            push_lt_bounds(A_NAMED | ar.payload(g) as u64, &mut ar.kids(g), k::LIFETIME);
                         }
                         k::TYPE_PARAM => {
                             let s = ar.payload(g);
                             sc.params.push(s);
-                            for b in ar.kids(g) {
-                                if ar.kind(b) == k::LIFETIME_BOUND {
-                                    sc.outlives.push((A_PARAM | s as u64, A_NAMED | ar.payload(b) as u64));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            k::WHERE => {
-                for p in ar.kids(c) {
-                    match ar.kind(p) {
-                        k::WHERE_LIFETIME => {
-                            let a = A_NAMED | ar.payload(p) as u64;
-                            for b in ar.kids(p) {
-                                if ar.kind(b) == k::LIFETIME {
-                                    sc.outlives.push((a, A_NAMED | ar.payload(b) as u64));
-                                }
-                            }
+                            push_lt_bounds(A_PARAM | s as u64, &mut ar.kids(g), k::LIFETIME_BOUND);
                         }
                         k::WHERE_TYPE => {
-                            let mut kids = ar.kids(p).filter(|&x| ar.kind(x) != k::BINDER);
-                            let Some(bt) = kids.next() else { continue };
-                            // `T: 'a` with `T` a single-segment path.
-                            if ar.kind(bt) != k::TY_PATH {
-                                continue;
-                            }
+                            let mut kids = ar.kids(g).filter(|&x| ar.kind(x) != k::BINDER);
+                            let Some(bt) = kids.next().filter(|&n| ar.kind(n) == k::TY_PATH) else { continue };
                             let mut segs = ar.kids(bt);
-                            let Some(seg0) = segs.next() else { continue };
-                            if segs.next().is_some() {
-                                continue;
-                            }
-                            let s = ar.payload(seg0);
-                            for b in kids {
-                                if ar.kind(b) == k::LIFETIME_BOUND {
-                                    sc.outlives.push((A_PARAM | s as u64, A_NAMED | ar.payload(b) as u64));
-                                }
-                            }
+                            let (Some(seg0), None) = (segs.next(), segs.next()) else { continue };
+                            push_lt_bounds(A_PARAM | ar.payload(seg0) as u64, &mut kids, k::LIFETIME_BOUND);
                         }
                         _ => {}
                     }
@@ -748,31 +701,19 @@ pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
     if ar.kind(node) != k::FN {
         return 0;
     }
-    for c in ar.kids(node) {
-        if ar.kind(c) == k::PARAMS {
-            if let Some(p) = ar.kids(c).next()
-                && ar.kind(p) == k::SELF_PARAM
-            {
-                let fl = ar.flags(p);
-                if fl & k::F_TYPED != 0 {
-                    let Some(t) = ar.kids(p).filter(|&x| (k::TY_PATH..=k::TY_TYPEOF).contains(&ar.kind(x))).last()
-                    else {
-                        return 0;
-                    };
-                    let t = ar.strip_parens(t);
-                    if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
-                        return 1 + (ar.flags(t) & k::F_PTR_MUT != 0) as u8;
-                    }
-                    return 0;
-                }
-                if fl & k::F_REF != 0 {
-                    return 1 + (fl & k::F_SELF_MUT != 0) as u8;
-                }
-            }
+    let Some(params) = ar.kids(node).find(|&c| ar.kind(c) == k::PARAMS) else { return 0 };
+    let Some(p) = ar.kids(params).next().filter(|&p| ar.kind(p) == k::SELF_PARAM) else { return 0 };
+    let fl = ar.flags(p);
+    if fl & k::F_TYPED != 0 {
+        let Some(t) = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map(|t| ar.strip_parens(t)) else {
             return 0;
+        };
+        if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
+            return 1 + (ar.flags(t) & k::F_PTR_MUT != 0) as u8;
         }
+        return 0;
     }
-    0
+    if fl & k::F_REF != 0 { 1 + (fl & k::F_SELF_MUT != 0) as u8 } else { 0 }
 }
 
 /// Signatures read so far (L1 cache per worker thread, backed by `SharedCache` across threads).
@@ -782,16 +723,6 @@ pub struct Sigs {
 }
 
 impl Sigs {
-    pub fn get(
-        &mut self,
-        ar: Arena<'_>,
-        w: &World,
-        def: u32,
-        edition_2024: impl FnOnce() -> bool,
-    ) -> std::sync::Arc<Sig> {
-        self.map.entry(def).or_insert_with(|| std::sync::Arc::new(read(ar, w, def, edition_2024()))).clone()
-    }
-
     #[inline]
     pub fn get_shared_ref(
         &mut self,
@@ -801,16 +732,5 @@ impl Sigs {
         edition_2024: bool,
     ) -> &Sig {
         &**self.map.entry(def).or_insert_with(|| shared.sig_cached(cx, def, edition_2024))
-    }
-
-    #[inline]
-    pub fn get_shared(
-        &mut self,
-        shared: &crate::build::SharedCache,
-        cx: &crate::Cx<'_>,
-        def: u32,
-        edition_2024: bool,
-    ) -> std::sync::Arc<Sig> {
-        self.map.entry(def).or_insert_with(|| shared.sig_cached(cx, def, edition_2024)).clone()
     }
 }

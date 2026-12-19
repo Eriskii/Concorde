@@ -205,44 +205,54 @@ impl<'a> Printer<'a> {
                 });
                 self.at_kid(here, 0, || self.ty_into(e.a, out));
             }
-            // A fn item whose path goes through an impl: the caller names it (`krate::S<_>::m::f`, `<S as Tr>::m`).
-            tk::FN_DEF if self.rust.is_some_and(|f| f(id).is_some()) => {
-                out.push_str(&self.rust.unwrap()(id).unwrap().0)
-            }
-            tk::FN_DEF if self.rust.is_some() => self.def_args(e.a, e.b, out),
             tk::FN_DEF | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
-                out.push_str(match e.kind {
-                    tk::FN_DEF => "{fn ",
-                    tk::ALIAS_OPAQUE => "{opaque ",
-                    tk::ALIAS_INHERENT => "{inherent ",
-                    _ => "{alias ",
-                });
-                self.def_args(e.a, e.b, out);
-                out.push('}');
+                if e.kind == tk::FN_DEF && let Some(f) = self.rust {
+                    if let Some((owner, ..)) = f(id) {
+                        out.push_str(&owner);
+                    } else {
+                        self.def_args(e.a, e.b, out);
+                    }
+                } else {
+                    out.push_str(match e.kind {
+                        tk::FN_DEF => "{fn ",
+                        tk::ALIAS_OPAQUE => "{opaque ",
+                        tk::ALIAS_INHERENT => "{inherent ",
+                        _ => "{alias ",
+                    });
+                    self.def_args(e.a, e.b, out);
+                    out.push('}');
+                }
             }
             tk::FN_PTR => self.fn_sig_at(e.a, out, here),
-            tk::CLOSURE if self.rust.is_some_and(|f| f(id).is_some()) => {
-                let (owner, levels, once) = self.rust.unwrap()(id).unwrap();
-                out.push_str(&owner);
-                for _ in 0..levels {
-                    out.push_str("::{{closure}}");
-                }
-                if once {
-                    out.push_str("::{{call_once}}");
-                }
-            }
             tk::CLOSURE => {
-                // The own kind, signature and upvar arguments are implied: only the parent's are printed.
-                out.push_str("{closure ");
-                out.push_str(&self.names.def_path(e.a));
-                let l = v.list(e.b);
-                self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
-                out.push('}');
+                if let Some((owner, levels, once)) = self.rust.and_then(|f| f(id)) {
+                    out.push_str(&owner);
+                    for _ in 0..levels {
+                        out.push_str("::{{closure}}");
+                    }
+                    if once {
+                        out.push_str("::{{call_once}}");
+                    }
+                } else {
+                    // The own kind, signature and upvar arguments are implied: only the parent's are printed.
+                    out.push_str("{closure ");
+                    out.push_str(&self.names.def_path(e.a));
+                    let l = v.list(e.b);
+                    self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
+                    out.push('}');
+                }
             }
-            // A type declared in a method's body: the caller names it through the impl.
-            tk::ADT if self.rust.is_some_and(|f| f(id).is_some()) => out.push_str(&self.rust.unwrap()(id).unwrap().0),
-            tk::ADT if self.rust.is_some() => self.rust_args(id, e.a, self.view.list(e.b), out, here),
-            tk::ADT => self.def_args(e.a, e.b, out),
+            tk::ADT => {
+                if let Some(f) = self.rust {
+                    if let Some((owner, ..)) = f(id) {
+                        out.push_str(&owner);
+                    } else {
+                        self.rust_args(id, e.a, v.list(e.b), out, here);
+                    }
+                } else {
+                    self.def_args(e.a, e.b, out);
+                }
+            }
             tk::FOREIGN => out.push_str(&self.names.def_path(e.a)),
             tk::DYN => self.dyn_ty(e.a, out, here),
             tk::PARAM => out.push_str(&self.names.sym(e.b)),
@@ -351,12 +361,10 @@ impl<'a> Printer<'a> {
             first = false;
         } else if l[0] != u32::MAX {
             out.push_str(&self.names.def_path(l[0]));
-            if self.rust.is_some() {
-                for i in 0..self.names.lifetimes(l[0]) {
-                    out.push_str(if i > 0 { ", '_" } else { "<'_" });
-                }
-            }
             let lts = if self.rust.is_some() { self.names.lifetimes(l[0]) } else { 0 };
+            for i in 0..lts {
+                out.push_str(if i > 0 { ", '_" } else { "<'_" });
+            }
             let mut items: Vec<String> = args
                 .iter()
                 .enumerate()

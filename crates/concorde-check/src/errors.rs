@@ -91,6 +91,11 @@ impl Chk<'_> {
         Some(self.lang.crate_flags.get(kr as usize).copied().unwrap_or(0) & flag != 0)
     }
 
+    #[inline]
+    pub(crate) fn has_feature(&self, bi: usize, flag: u8, name: &str) -> bool {
+        self.crate_flag(bi, flag).unwrap_or_else(|| self.crate_feature(bi, name))
+    }
+
     fn origin_loc(&self, o: u32) -> Option<(usize, u32)> {
         let (bi, node) = match o {
             UNSET => return None,
@@ -102,11 +107,8 @@ impl Chk<'_> {
 
     /// Records a type error of body `bi` at global node `node` (`UNSET`: the body's); one of a lenient group as such.
     pub fn type_err(&mut self, bi: usize, kind: u8, node: u32, a: u32, b: u32) {
-        // A projection that does not normalize in a crate with `specialization`: the solver does not normalize
-        // through a `default impl`'s items (`<u32 as Marker>::A` from `default impl<T> Marker for T { type A = u8; }`
-        // and an empty `impl Marker for u32 {}`), rule 518.
-        let has_spec = self.crate_flag(bi, cf::SPECIALIZATION).unwrap_or_else(|| self.crate_feature(bi, "specialization"));
-        let spec = kind == ek::PROJ && !strict_all() && has_spec;
+        // Specialization projection gap (rule 518).
+        let spec = kind == ek::PROJ && !strict_all() && self.has_feature(bi, cf::SPECIALIZATION, "specialization");
         let off = spec
             || (node != UNSET && self.body_of(node) == bi && self.lenient(bi, node))
             || (kind == ek::MISMATCH && self.alias_gap(bi, a, b));
@@ -239,13 +241,9 @@ impl Chk<'_> {
         false
     }
 
-    /// A mismatch with a type parameter on one side in a crate that enables `trait_alias`: the solver does not
-    /// elaborate a trait alias's where-clauses (`x: &impl SendEqAlias<i32>` with `trait SendEqAlias<T> = Send where T:
-    /// PartialEq<Self>` makes `22_i32 == *x` select `PartialEq<i32>`), off by default (rule 501).
+    /// A mismatch with a type parameter on one side in a crate that enables `trait_alias` (rule 501).
     fn alias_gap(&mut self, bi: usize, a: u32, b: u32) -> bool {
-        let has_trait_alias =
-            self.crate_flag(bi, cf::TRAIT_ALIAS).unwrap_or_else(|| self.crate_feature(bi, "trait_alias"));
-        if strict_all() || !has_trait_alias {
+        if strict_all() || !self.has_feature(bi, cf::TRAIT_ALIAS, "trait_alias") {
             return false;
         }
         [a, b].into_iter().any(|t| {

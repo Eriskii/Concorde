@@ -134,9 +134,9 @@ impl<'ast> Visitor<'ast> for Walk<'ast> {
                     owner: self.owners.last().copied(),
                 });
             }
-            ast::PatKind::Path(_, path) => self.add(p.id, path.span, "pat", path),
-            ast::PatKind::TupleStruct(_, path, _) => self.add(p.id, path.span, "pat", path),
-            ast::PatKind::Struct(_, path, ..) => self.add(p.id, path.span, "pat", path),
+            ast::PatKind::Path(_, path) | ast::PatKind::TupleStruct(_, path, _) | ast::PatKind::Struct(_, path, ..) => {
+                self.add(p.id, path.span, "pat", path)
+            }
             _ => {}
         }
         visit::walk_pat(self, p);

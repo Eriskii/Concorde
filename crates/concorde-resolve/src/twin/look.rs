@@ -14,6 +14,22 @@ const LK_DEPTH: usize = 8;
 /// Iterations of a binary search: more than any `u32` range needs.
 pub const BIN_STEPS: u32 = 40;
 
+/// Fuel-exact binary search on `lo..hi`, metering `class::BIN`.
+pub(super) fn bin_search(mut lo: u32, mut hi: u32, m: &mut Meter, mut lt: impl FnMut(u32) -> bool) -> u32 {
+    let mut f = 0;
+    while f < BIN_STEPS && lo < hi {
+        f += 1;
+        let mid = (lo + hi) >> 1;
+        if lt(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    m.note(class::BIN, f);
+    lo
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub status: u32,
@@ -83,18 +99,7 @@ impl<'a> Tab<'a> {
     /// `ext_lookup`: `(crate << 32 | name)` in the ascending extern prelude table.
     pub fn ext_lookup(&self, krate: u32, name: u32, m: &mut Meter) -> u32 {
         let key = (krate as u64) << 32 | name as u64;
-        let (mut lo, mut hi) = (0u32, self.n_ext);
-        let mut f = 0;
-        while f < BIN_STEPS && lo < hi {
-            f += 1;
-            let mid = (lo + hi) >> 1;
-            if self.ext_key[mid as usize] < key {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        m.note(class::BIN, f);
+        let lo = bin_search(0, self.n_ext, m, |mid| self.ext_key[mid as usize] < key);
         if lo < self.n_ext && self.ext_key[lo as usize] == key { self.ext_val[lo as usize] } else { NONE }
     }
 
@@ -159,18 +164,7 @@ impl<'a> Tab<'a> {
     fn find_entry(&self, c: u32, ns: u32, name: u32, m: &mut Meter) -> u32 {
         let s = self.seg[c as usize];
         let key = self.ent_key(c, ns, name);
-        let (mut lo, mut hi) = (s[0], s[1]);
-        let mut f = 0;
-        while f < BIN_STEPS && lo < hi {
-            f += 1;
-            let mid = (lo + hi) >> 1;
-            if self.ekey[mid as usize] < key {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        m.note(class::BIN, f);
+        let lo = bin_search(s[0], s[1], m, |mid| self.ekey[mid as usize] < key);
         if lo < s[1] && self.ekey[lo as usize] == key { lo } else { NONE }
     }
 

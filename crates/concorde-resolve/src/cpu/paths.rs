@@ -28,23 +28,7 @@ fn generics_lookup(a: &Arena, t: &Tables, def: u32, ns: u32, name: u32) -> u32 {
     0
 }
 
-fn has_generics(kind: u32) -> bool {
-    matches!(
-        kind,
-        dk::FN
-            | dk::ASSOC_FN
-            | dk::STRUCT
-            | dk::UNION
-            | dk::ENUM
-            | dk::TRAIT
-            | dk::TRAIT_ALIAS
-            | dk::TY_ALIAS
-            | dk::ASSOC_TY
-            | dk::IMPL
-            | dk::CONST
-            | dk::ASSOC_CONST
-    )
-}
+use crate::twin::paths::has_generics;
 
 fn self_res(t: &Tables, d: u32) -> u32 {
     let mut x = d;

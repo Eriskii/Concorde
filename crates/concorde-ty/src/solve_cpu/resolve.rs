@@ -215,9 +215,9 @@ impl Solver<'_> {
             if self.w.assoc_like(self.w.impls[r as usize].def, item).is_some() {
                 break;
             }
-            r = match self.spec_parent_of(r) {
-                Some(p) => p,
-                None => {
+            r = match self.w.spec_parent[r as usize] {
+                p if p != crate::consts::NONE => p,
+                _ => {
                     searched = true;
                     let (exact, blanket) = self.w.impls_for(sel.trait_def, sel.simp);
                     let cands: Vec<u32> = exact
@@ -242,10 +242,7 @@ impl Solver<'_> {
         }
         let imp = self.w.impls[r as usize];
         let mut pbind = header(self, r)?;
-        // Only the case `leaf_impl` cannot do: parameters the header leaves open. (A header that binds everything
-        // was `leaf_impl`'s to take; the index's specialization parents are by header only, so `impl<F> Pattern for F
-        // where F: FnMut(char) -> bool` is recorded above `impl Pattern for MultiCharEqPattern<C>`, whose items are
-        // the trait's defaults, not the blanket impl's.)
+        // Only handle headers leaving unbound params (headers binding all params belong to `leaf_impl`).
         if !searched && !pbind.contains(&UNSET) {
             return None;
         }
@@ -311,33 +308,13 @@ impl Solver<'_> {
         Some((r, pbind))
     }
 
-    /// The parent of impl record `r` in its specialization chain (`None` at the root).
-    fn spec_parent_of(&mut self, r: u32) -> Option<u32> {
-        let p = self.w.spec_parent[r as usize];
-        (p != crate::consts::NONE).then_some(p)
-    }
-
     /// Whether every type parameter in `t` has a binding in `pbind` (a walk of at most 256 nodes).
     fn params_bound(&self, t: u32, pbind: &[u32]) -> bool {
-        let mut stack = vec![t];
-        let mut kids = vec![];
-        let mut n = 0;
-        while let Some(x) = stack.pop() {
+        let mut n = 0u32;
+        !self.tcx.visit_nodes(&[t], crate::consts::tf::HAS_PARAM, |tcx, x| {
             n += 1;
-            if n > 256 {
-                return false;
-            }
-            if x == 0 || x == UNSET || x & crate::consts::CONST_TAG != 0 {
-                continue;
-            }
-            if self.tcx.kind(x) == tk::PARAM && pbind.get(self.tcx.ent(x)[1] as usize).is_none_or(|&b| b == UNSET) {
-                return false;
-            }
-            kids.clear();
-            self.tcx.kids(x, &mut kids);
-            stack.extend(kids.iter().copied());
-        }
-        true
+            n > 256 || (tcx.kind(x) == tk::PARAM && pbind.get(tcx.ent(x)[1] as usize).is_none_or(|&b| b == UNSET))
+        })
     }
 
     /// Resolves `item<args>` (full argument list, parent first) the way codegen does, with `env` as param env.

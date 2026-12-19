@@ -61,34 +61,9 @@ pub mod tk {
     pub const ERROR: u32 = 27;
     pub const N: u32 = 28;
     pub const NAMES: [&str; 28] = [
-        "?",
-        "bool",
-        "char",
-        "str",
-        "never",
-        "int",
-        "uint",
-        "float",
-        "tuple",
-        "array",
-        "slice",
-        "ptr_const",
-        "ptr_mut",
-        "ref",
-        "ref_mut",
-        "fn_def",
-        "fn_ptr",
-        "closure",
-        "adt",
-        "foreign",
-        "dyn",
-        "param",
-        "alias_proj",
-        "alias_opaque",
-        "alias_inherent",
-        "alias_free",
-        "infer",
-        "error",
+        "?", "bool", "char", "str", "never", "int", "uint", "float", "tuple", "array", "slice", "ptr_const", "ptr_mut",
+        "ref", "ref_mut", "fn_def", "fn_ptr", "closure", "adt", "foreign", "dyn", "param", "alias_proj", "alias_opaque",
+        "alias_inherent", "alias_free", "infer", "error",
     ];
 }
 
@@ -111,26 +86,12 @@ pub mod err {
     pub const ASSOC_SHORTHAND: u32 = 2;
     pub const DYN: u32 = 3;
     pub const IMPL_TRAIT: u32 = 4;
-    pub const BARE_TRAIT: u32 = 5;
     pub const DEPTH: u32 = 6;
     pub const MACRO: u32 = 7;
-    pub const SELF_ALIAS: u32 = 8;
-    pub const ALIAS_PARAMS: u32 = 9;
-    pub const DEFAULT_PARAMS: u32 = 10;
     pub const ASYNC: u32 = 11;
     pub const NAMES: [&str; 12] = [
-        "error",
-        "const-expr",
-        "assoc-shorthand",
-        "dyn",
-        "impl-trait",
-        "bare-trait",
-        "depth",
-        "macro",
-        "self-alias",
-        "alias-params",
-        "default-params",
-        "async",
+        "error", "const-expr", "assoc-shorthand", "dyn", "impl-trait", "bare-trait", "depth", "macro", "self-alias",
+        "alias-params", "default-params", "async",
     ];
 }
 
@@ -189,28 +150,9 @@ pub mod fnh {
 
 /// ABI codes (index into `ABI_NAMES`; 0 is the default `"Rust"`).
 pub const ABI_NAMES: [&str; 22] = [
-    "Rust",
-    "C",
-    "system",
-    "rust-intrinsic",
-    "unadjusted",
-    "C-unwind",
-    "cdecl",
-    "stdcall",
-    "fastcall",
-    "vectorcall",
-    "thiscall",
-    "aapcs",
-    "win64",
-    "sysv64",
-    "ptx-kernel",
-    "msp430-interrupt",
-    "x86-interrupt",
-    "efiapi",
-    "rust-call",
-    "rust-cold",
-    "system-unwind",
-    "other",
+    "Rust", "C", "system", "rust-intrinsic", "unadjusted", "C-unwind", "cdecl", "stdcall", "fastcall", "vectorcall",
+    "thiscall", "aapcs", "win64", "sysv64", "ptx-kernel", "msp430-interrupt", "x86-interrupt", "efiapi", "rust-call",
+    "rust-cold", "system-unwind", "other",
 ];
 
 /// Const lists `[kind, x, y, z]`.
@@ -260,37 +202,15 @@ pub mod op {
 /// `lang` also records the token of its string literal in `lang_tok`.
 pub mod attr {
     pub const NAMES: [&str; 32] = [
-        "lang",
-        "rustc_intrinsic",
-        "rustc_allow_incoherent_impl",
-        "rustc_nounwind",
-        "rustc_inherit_overflow_checks",
-        "rustc_legacy_const_generics",
-        "rustc_builtin_macro",
-        "rustc_reservation_impl",
-        "rustc_comptime",
-        "target_feature",
-        "rustc_has_incoherent_inherent_impls",
-        "rustc_coinductive",
-        "rustc_paren_sugar",
-        "rustc_deny_explicit_impl",
-        "rustc_dyn_incompatible_trait",
-        "rustc_specialization_trait",
-        "rustc_unsafe_specialization_marker",
-        "rustc_layout_scalar_valid_range_start",
-        "rustc_layout_scalar_valid_range_end",
-        "rustc_nonnull_optimization_guaranteed",
-        "rustc_skip_during_method_dispatch",
-        "rustc_must_implement_one_of",
-        "rustc_intrinsic_const_stable_indirect",
-        "rustc_force_inline",
-        "rustc_insignificant_dtor",
-        "rustc_std_internal_symbol",
-        "rustc_do_not_const_check",
-        "rustc_never_returns_null_ptr",
-        "rustc_main",
-        "rustc_pass_by_value",
-        "rustc_diagnostic_item",
+        "lang", "rustc_intrinsic", "rustc_allow_incoherent_impl", "rustc_nounwind", "rustc_inherit_overflow_checks",
+        "rustc_legacy_const_generics", "rustc_builtin_macro", "rustc_reservation_impl", "rustc_comptime",
+        "target_feature", "rustc_has_incoherent_inherent_impls", "rustc_coinductive", "rustc_paren_sugar",
+        "rustc_deny_explicit_impl", "rustc_dyn_incompatible_trait", "rustc_specialization_trait",
+        "rustc_unsafe_specialization_marker", "rustc_layout_scalar_valid_range_start",
+        "rustc_layout_scalar_valid_range_end", "rustc_nonnull_optimization_guaranteed",
+        "rustc_skip_during_method_dispatch", "rustc_must_implement_one_of", "rustc_intrinsic_const_stable_indirect",
+        "rustc_force_inline", "rustc_insignificant_dtor", "rustc_std_internal_symbol", "rustc_do_not_const_check",
+        "rustc_never_returns_null_ptr", "rustc_main", "rustc_pass_by_value", "rustc_diagnostic_item",
         "rustc_non_const_trait_method",
     ];
     /// Index of `Output` in the symbol table the shaders get (after the attribute names).

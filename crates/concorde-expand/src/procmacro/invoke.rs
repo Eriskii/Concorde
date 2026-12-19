@@ -241,8 +241,11 @@ impl Expander {
             Ok(_) if err.is_some() => Err(fail(self, err.unwrap())),
             Ok(t) => Ok(t),
             Err(p) => {
-                let what = if d.kind == DERIVE { "proc-macro derive" } else { "custom attribute" };
-                let what = if d.kind == BANG { "proc macro" } else { what };
+                let what = match d.kind {
+                    BANG => "proc macro",
+                    DERIVE => "proc-macro derive",
+                    _ => "custom attribute",
+                };
                 let msg = match p {
                     Some(m) => format!("{what} panicked\n  = help: message: {m}"),
                     None => format!("{what} panicked"),
@@ -540,21 +543,7 @@ impl Expander {
             Some((node, m, d, call_tok, end_tok, attr_toks, input))
         };
         let prepped: Vec<Option<PrepItem>> = if batch.len() >= 16 {
-            const BLOCK: usize = 8;
-            let n = batch.len();
-            let mut out: Vec<Option<PrepItem>> = (0..n).map(|_| None).collect();
-            let slot_ptr = crate::driver::jobs::SyncSlotPtr::new(out.as_mut_ptr());
-            let n_blocks = n.div_ceil(BLOCK);
-            this.par_each(n_blocks, n * 4, |b| {
-                let lo = b * BLOCK;
-                let hi = (lo + BLOCK).min(n);
-                for idx in lo..hi {
-                    let v = prep_one(&batch[idx]);
-                    // SAFETY: block `b` exclusively owns `lo..hi` in `out`.
-                    unsafe { slot_ptr.write(idx, v) };
-                }
-            });
-            out
+            self.par_map_blocks(batch.len(), 8, batch.len() * 4, |idx| prep_one(&batch[idx]))
         } else {
             batch.iter().map(prep_one).collect()
         };

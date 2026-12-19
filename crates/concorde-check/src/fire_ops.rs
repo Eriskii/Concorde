@@ -275,21 +275,12 @@ impl Chk<'_> {
             return Fire::Done;
         }
         let Some(h) = self.head(ot) else { return Fire::Wait };
-        let (tr, item) = if is_neg {
-            let out = if self.lang.neg_output != 0 {
-                self.lang.neg_output
-            } else {
-                self.f.lookup("core::ops::arith::Neg::Output")
-            };
-            (self.lang.neg, out)
+        let (tr, item, path) = if is_neg {
+            (self.lang.neg, self.lang.neg_output, "core::ops::arith::Neg::Output")
         } else {
-            let out = if self.lang.not_output != 0 {
-                self.lang.not_output
-            } else {
-                self.f.lookup("core::ops::bit::Not::Output")
-            };
-            (self.lang.not, out)
+            (self.lang.not, self.lang.not_output, "core::ops::bit::Not::Output")
         };
+        let item = if item != 0 { item } else { self.f.lookup(path) };
         let _ = self.solve_trait(bi, tr, &[h], true);
         let out = self.fresh();
         let alias = self.mk_alias(item, &[h]);
@@ -397,18 +388,8 @@ impl Chk<'_> {
                     let sl_ = self.shallow(l);
                     let class = self.ent(sl_)[2];
                     const INTS: [u32; 12] = [
-                        ty::INT0,
-                        ty::UINT0,
-                        ty::INT0 + 1,
-                        ty::UINT0 + 1,
-                        ty::INT0 + 2,
-                        ty::UINT0 + 2,
-                        ty::INT0 + 3,
-                        ty::UINT0 + 3,
-                        ty::INT0 + 4,
-                        ty::UINT0 + 4,
-                        ty::INT0 + 5,
-                        ty::UINT0 + 5,
+                        ty::INT0, ty::UINT0, ty::INT0 + 1, ty::UINT0 + 1, ty::INT0 + 2, ty::UINT0 + 2,
+                        ty::INT0 + 3, ty::UINT0 + 3, ty::INT0 + 4, ty::UINT0 + 4, ty::INT0 + 5, ty::UINT0 + 5,
                     ];
                     const FLOATS: [u32; 4] = [ty::FLOAT0, ty::FLOAT0 + 1, ty::FLOAT0 + 2, ty::FLOAT0 + 3];
                     let tys: &[u32] = if class == 1 { &INTS } else { &FLOATS };
@@ -515,51 +496,41 @@ impl Chk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ast::{Body, NONE, k, lit};
+    use crate::ast::{NONE, k, lit};
     use crate::cx::{Chk, Lang};
     use crate::exec::Verdict;
-    use crate::test_util::{base_tcx, close, def, empty_facts, empty_world, fn_sig, impl_rec, push};
-    use concorde_resolve::consts::{dk, res};
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec};
+    use concorde_resolve::consts::dk;
     use concorde_ty::consts::{tk, ty};
     use concorde_ty::solve_cpu::world::NS_TYPE;
     use concorde_ty::solve_cpu::{Solver, simp_of};
 
-    /// Regression for `bevy_camera::visibility::range::entity_is_in_range_of_view`:
-    /// `(&u32 & (1 << &u8)) != 0` must keep `1 << &u8` as `{integer}` (NOT `u8`) so
-    /// `impl BitAnd<u32> for &u32` resolves `1` and `1 << &u8` to `u32`.
     #[test]
     fn ref_bitand_with_ref_shift_preserves_int_infer() {
         let mut tcx = base_tcx();
         let (u8_ty, u32_ty) = (ty::UINT0, ty::UINT0 + 2);
         let (ref_u8, ref_u32) = (tcx.mk(tk::REF, u8_ty, 0), tcx.mk(tk::REF, u32_ty, 0));
         let fn_ty = fn_sig(&mut tcx, &[ref_u32, ref_u8], ty::BOOL);
-        let tref_val = tcx.intern_list(&[ref_u32, u32_ty]);
-        let tref_ref = tcx.intern_list(&[ref_u32, ref_u32]);
+        let (tref_val, tref_ref) = (tcx.intern_list(&[ref_u32, u32_ty]), tcx.intern_list(&[ref_u32, ref_u32]));
         tcx.freeze();
 
-        // Defs: 0=mod, 1=BitAnd, 2=BitAnd::Output, 3=impl BitAnd<u32> for &u32, 4=Output0,
-        //       5=impl BitAnd<&u32> for &u32, 6=Output1, 7=fn test(&u32, &u8) -> bool
         let sym_output = 0u32;
         let mut w = empty_world(8);
         w.spec_parent = vec![NONE; 2];
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::TRAIT, 0, 1);
-        w.gen_total[1] = 2;
-        w.defs[2] = def(dk::ASSOC_TY, 1, sym_output);
-        w.defs[3] = def(dk::IMPL, 0, 0);
-        (w.impl_trait[3], w.ty_of[3]) = (1, ref_u32);
-        w.defs[4] = def(dk::ASSOC_TY, 3, sym_output);
-        w.ty_of[4] = u32_ty;
-        w.defs[5] = def(dk::IMPL, 0, 0);
-        (w.impl_trait[5], w.ty_of[5]) = (1, ref_u32);
-        w.defs[6] = def(dk::ASSOC_TY, 5, sym_output);
-        w.ty_of[6] = u32_ty;
-        w.defs[7] = def(dk::FN, 0, 2);
-        w.ty_of[7] = fn_ty;
-
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 1),
+            def(dk::ASSOC_TY, 1, sym_output),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 3, sym_output),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 5, sym_output),
+            def(dk::FN, 0, 2),
+        ];
+        (w.gen_total[1], w.impl_trait[3], w.ty_of[3], w.ty_of[4], w.impl_trait[5], w.ty_of[5], w.ty_of[6], w.ty_of[7]) =
+            (2, 1, ref_u32, u32_ty, 1, ref_u32, u32_ty, fn_ty);
         let simp = simp_of(&tcx, ref_u32);
-        w.impls.push(impl_rec(3, 1, ref_u32, simp, tref_val));
-        w.impls.push(impl_rec(5, 1, ref_u32, simp, tref_ref));
+        w.impls = vec![impl_rec(3, 1, ref_u32, simp, tref_val), impl_rec(5, 1, ref_u32, simp, tref_ref)];
         w.tent = vec![[1, simp, 0], [1, simp, 1]];
         w.tseg[1] = [0, NONE, 2];
         let key = NS_TYPE | (sym_output & 0x7FFF_FFFF);
@@ -570,79 +541,50 @@ mod tests {
         let mut f = empty_facts(&w);
         f.syms = vec!["Output".into(), "BitAnd".into(), "test".into()];
 
-        // `fn test(mask: &u32, idx: &u8) -> bool { (mask & (1 << idx)) != 0 }`
-        let mut b = Body { def: 7, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 2, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
-        close(&mut b, p0_pat);
-        close(&mut b, p0);
-        let p1 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p1_pat = push(&mut b, k::PAT_IDENT, 0, 0, p1);
-        close(&mut b, p1_pat);
-        close(&mut b, p1);
-        close(&mut b, params_n);
-
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
-        let ne_n = push(&mut b, k::E_BINARY, k::B_NE, 0, stmt);
-        let and_n = push(&mut b, k::E_BINARY, k::B_BITAND, 0, ne_n);
-        let mask_n = push(&mut b, k::E_PATH, 0, 0, and_n);
-        b.res[mask_n as usize] = res::make(res::LOCAL, p0_pat);
-        close(&mut b, mask_n);
-        let shl_n = push(&mut b, k::E_BINARY, k::B_SHL, 0, and_n);
-        let one_n = push(&mut b, k::E_LIT, 0, 0, shl_n);
-        (b.lit[one_n as usize], b.litval[one_n as usize]) = (lit::INT, 1);
-        close(&mut b, one_n);
-        let idx_n = push(&mut b, k::E_PATH, 0, 0, shl_n);
-        b.res[idx_n as usize] = res::make(res::LOCAL, p1_pat);
-        for n in [idx_n, shl_n, and_n] {
-            close(&mut b, n);
-        }
-        let zero_n = push(&mut b, k::E_LIT, 0, 0, ne_n);
-        (b.lit[zero_n as usize], b.litval[zero_n as usize]) = (lit::INT, 0);
-        for n in [zero_n, ne_n, stmt, blk, fn_n] {
-            close(&mut b, n);
-        }
+        let (mut ne_n, mut and_n, mut shl_n, mut one_n, mut zero_n) = (0, 0, 0, 0, 0);
+        let b = Ast::fn_body(7, 2, 2, |a, blk, p| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                ne_n = a.wrap(k::E_BINARY, k::B_NE, 0, st, |a, ne| {
+                    and_n = a.wrap(k::E_BINARY, k::B_BITAND, 0, ne, |a, ba| {
+                        a.local(ba, p[0]);
+                        shl_n = a.wrap(k::E_BINARY, k::B_SHL, 0, ba, |a, sh| {
+                            one_n = a.lit(sh, lit::INT, 1);
+                            a.local(sh, p[1]);
+                            sh
+                        });
+                        ba
+                    });
+                    zero_n = a.lit(ne, lit::INT, 0);
+                    ne
+                });
+            });
+        });
 
         let mut lang = Lang::new(&f);
-        lang.ops[k::B_BITAND as usize] = 1;
-        lang.ops_output[k::B_BITAND as usize] = 2;
-
+        (lang.ops[k::B_BITAND as usize], lang.ops_output[k::B_BITAND as usize]) = (1, 2);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
-        assert_eq!(typed[0].ty[one_n as usize], u32_ty, "`1` must resolve to u32, not u8 or i32");
-        assert_eq!(typed[0].ty[shl_n as usize], u32_ty, "`1 << &u8` must resolve to u32");
-        assert_eq!(typed[0].ty[and_n as usize], u32_ty, "`&u32 & (1 << &u8)` must resolve to u32");
-        assert_eq!(typed[0].ty[zero_n as usize], u32_ty, "`0` must resolve to u32");
+        assert_eq!(typed[0].ty[one_n as usize], u32_ty);
+        assert_eq!(typed[0].ty[shl_n as usize], u32_ty);
+        assert_eq!(typed[0].ty[and_n as usize], u32_ty);
+        assert_eq!(typed[0].ty[zero_n as usize], u32_ty);
         assert_eq!(typed[0].ty[ne_n as usize], ty::BOOL);
     }
 
-    /// Regression for `wgsl_types::builtin::ops::{impl#12}::op_shr`:
-    /// `(&i64 >> 1).wrapping_shr(r - 1)` must immediately type `&i64 >> {integer}` as `i64` (before integer
-    /// fallback) so `.wrapping_shr(..)` finds inherent `i64::wrapping_shr` instead of failing on `_`.
     #[test]
     fn ref_int_shift_by_int_literal_yields_int_before_fallback() {
         let mut tcx = base_tcx();
         let (i32_ty, i64_ty, u32_ty) = (ty::INT0 + 2, ty::INT0 + 3, ty::UINT0 + 2);
         let ref_i64 = tcx.mk(tk::REF, i64_ty, 0);
-        let wrap_sig = fn_sig(&mut tcx, &[i64_ty, u32_ty], i64_ty);
-        let fn_ty = fn_sig(&mut tcx, &[ref_i64, u32_ty], i64_ty);
+        let (wrap_sig, fn_ty) = (fn_sig(&mut tcx, &[i64_ty, u32_ty], i64_ty), fn_sig(&mut tcx, &[ref_i64, u32_ty], i64_ty));
         tcx.freeze();
 
-        // Defs: 0=mod, 1=impl i64, 2=fn i64::wrapping_shr(self, u32) -> i64, 3=fn f(&i64, u32) -> i64
         let sym_wrap = 0u32;
         let mut w = empty_world(4);
-        w.defs[0] = def(dk::MOD, NONE, 0);
-        w.defs[1] = def(dk::IMPL, 0, 0);
-        w.ty_of[1] = i64_ty;
-        w.defs[2] = def(dk::ASSOC_FN, 1, sym_wrap);
-        w.ty_of[2] = wrap_sig;
-        w.defs[3] = def(dk::FN, 0, 1);
-        w.ty_of[3] = fn_ty;
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::IMPL, 0, 0), def(dk::ASSOC_FN, 1, sym_wrap), def(dk::FN, 0, 1)];
+        (w.ty_of[1], w.ty_of[2], w.ty_of[3]) = (i64_ty, wrap_sig, fn_ty);
         let simp_i64 = simp_of(&tcx, i64_ty);
         w.impls.push(impl_rec(1, NONE, i64_ty, simp_i64, 0));
 
@@ -651,53 +593,36 @@ mod tests {
         f.has_self[2] = true;
         f.inherent_methods.insert((simp_i64, sym_wrap), vec![(1, 2)]);
 
-        // `fn f(l: &i64, r: u32) -> i64 { (l >> 1).wrapping_shr(r - 1) }`
-        let mut b = Body { def: 3, ..Default::default() };
-        let fn_n = push(&mut b, k::FN, 0, 1, NONE);
-        let params_n = push(&mut b, k::PARAMS, 0, 0, fn_n);
-        let p0 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p0_pat = push(&mut b, k::PAT_IDENT, 0, 0, p0);
-        close(&mut b, p0_pat);
-        close(&mut b, p0);
-        let p1 = push(&mut b, k::PARAM, 0, 0, params_n);
-        let p1_pat = push(&mut b, k::PAT_IDENT, 0, 0, p1);
-        close(&mut b, p1_pat);
-        close(&mut b, p1);
-        close(&mut b, params_n);
-
-        let blk = push(&mut b, k::E_BLOCK, 0, 0, fn_n);
-        let stmt = push(&mut b, k::STMT_EXPR, 0, 0, blk);
-        let meth = push(&mut b, k::E_METHOD, 0, 0, stmt);
-        let paren = push(&mut b, k::E_PAREN, 0, 0, meth);
-        let shr = push(&mut b, k::E_BINARY, k::B_SHR, 0, paren);
-        let l_n = push(&mut b, k::E_PATH, 0, 0, shr);
-        b.res[l_n as usize] = res::make(res::LOCAL, p0_pat);
-        close(&mut b, l_n);
-        let one_shift = push(&mut b, k::E_LIT, 0, 0, shr);
-        (b.lit[one_shift as usize], b.litval[one_shift as usize]) = (lit::INT, 1);
-        for n in [one_shift, shr, paren] {
-            close(&mut b, n);
-        }
-        let seg = push(&mut b, k::PATH_SEG, 0, sym_wrap, meth);
-        close(&mut b, seg);
-        let sub = push(&mut b, k::E_BINARY, k::B_SUB, 0, meth);
-        let r_n = push(&mut b, k::E_PATH, 0, 0, sub);
-        b.res[r_n as usize] = res::make(res::LOCAL, p1_pat);
-        close(&mut b, r_n);
-        let one_sub = push(&mut b, k::E_LIT, 0, 0, sub);
-        (b.lit[one_sub as usize], b.litval[one_sub as usize]) = (lit::INT, 1);
-        for n in [one_sub, sub, meth, stmt, blk, fn_n] {
-            close(&mut b, n);
-        }
+        let (mut meth, mut shr, mut one_shift, mut sub) = (0, 0, 0, 0);
+        let b = Ast::fn_body(3, 1, 2, |a, blk, p| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                meth = a.wrap(k::E_METHOD, 0, 0, st, |a, m| {
+                    a.wrap(k::E_PAREN, 0, 0, m, |a, par| {
+                        shr = a.wrap(k::E_BINARY, k::B_SHR, 0, par, |a, s| {
+                            a.local(s, p[0]);
+                            one_shift = a.lit(s, lit::INT, 1);
+                            s
+                        });
+                    });
+                    a.node(k::PATH_SEG, 0, sym_wrap, m);
+                    sub = a.wrap(k::E_BINARY, k::B_SUB, 0, m, |a, s| {
+                        a.local(s, p[1]);
+                        a.lit(s, lit::INT, 1);
+                        s
+                    });
+                    m
+                });
+            });
+        });
 
         let lang = Lang::new(&f);
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, verdicts) = chk.typed_with_verdicts(false);
         assert_eq!(verdicts, vec![Verdict::Clean]);
-        assert_eq!(typed[0].ty[shr as usize], i64_ty, "`l >> 1` must resolve to i64");
-        assert_eq!(typed[0].ty[one_shift as usize], i32_ty, "shift count `1` must fall back to i32");
-        assert_eq!(typed[0].ty[sub as usize], u32_ty, "`r - 1` must resolve to u32");
-        assert_eq!(typed[0].ty[meth as usize], i64_ty, "`.wrapping_shr(..)` must resolve to i64");
+        assert_eq!(typed[0].ty[shr as usize], i64_ty);
+        assert_eq!(typed[0].ty[one_shift as usize], i32_ty);
+        assert_eq!(typed[0].ty[sub as usize], u32_ty);
+        assert_eq!(typed[0].ty[meth as usize], i64_ty);
     }
 }

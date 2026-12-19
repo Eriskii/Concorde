@@ -2,15 +2,48 @@
 
 use super::*;
 
+macro_rules! emit_ops {
+    (zero: $($fn0:ident => $op0:ident),* $(,)?;
+     one: $($fn1:ident($a1:ident : $t1:ty) => $op1:ident),* $(,)?;
+     jump: $($fnj:ident($aj:ident : $tj:ty) => $opj:ident),* $(,)?) => {
+        $(pub fn $fn0(&mut self) { self.emit(Op::$op0, 0, 0, 0, 0); })*
+        $(pub fn $fn1(&mut self, $a1: $t1) { self.emit(Op::$op1, $a1, 0, 0, 0); })*
+        $(pub fn $fnj(&mut self, $aj: $tj) { self.emit_jump(Op::$opj, 0, 0, 0, $aj); })*
+    };
+}
+
 impl Asm {
-    pub fn jmp(&mut self, l: Label) {
-        self.emit_jump(Op::Jmp, 0, 0, 0, l);
-    }
-    pub fn call(&mut self, r: Rule) {
-        self.emit_jump(Op::Call, 0, 0, 0, r);
-    }
-    pub fn ret(&mut self) {
-        self.emit(Op::Ret, 0, 0, 0, 0);
+    emit_ops! {
+        zero:
+            ret => Ret,
+            adv => Adv,
+            close => Close,
+            paytok => PayTok,
+            paypos => PayPos,
+            cntinc => CntInc,
+            paycnt => PayCnt,
+            skipg => SkipG,
+            enter => Enter,
+            exit => Exit,
+            toend => ToEnd,
+            err => Err,
+            blkmark => BlkMark;
+        one:
+            exp(s: Set) => Exp,
+            open(kind: u16) => Open,
+            leaf(kind: u16) => Leaf,
+            setk(kind: u16) => SetK,
+            paypos_back(back: u16) => PayPos,
+            skipset(set: Set) => SkipSet,
+            attr(kind: u16) => Attr,
+            wrap(kind: u16) => Wrap,
+            leafpos(kind: u16) => LeafPos,
+            switch_again(table: u16) => Switch;
+        jump:
+            jmp(l: Label) => Jmp,
+            call(r: Rule) => Call,
+            spawn(done: Label) => Spawn,
+            splitif(done: Label) => SplitIf,
     }
     /// Jump if the condition holds.
     pub fn if_(&mut self, c: impl Into<Cond>, l: Label) {
@@ -28,95 +61,22 @@ impl Asm {
         };
         self.emit_jump(op, a, b, c3, l);
     }
-    /// Consume one terminal of the set or fail.
-    pub fn exp(&mut self, s: Set) {
-        self.emit(Op::Exp, s, 0, 0, 0);
-    }
-    pub fn adv(&mut self) {
-        self.emit(Op::Adv, 0, 0, 0, 0);
-    }
-    pub fn open(&mut self, kind: u16) {
-        self.emit(Op::Open, kind, 0, 0, 0);
-    }
-    pub fn close(&mut self) {
-        self.emit(Op::Close, 0, 0, 0, 0);
-    }
-    pub fn leaf(&mut self, kind: u16) {
-        self.emit(Op::Leaf, kind, 0, 0, 0);
-    }
-    pub fn setk(&mut self, kind: u16) {
-        self.emit(Op::SetK, kind, 0, 0, 0);
-    }
     /// OR flag bits (as in `ast::F_*`) into the innermost open node.
     pub fn flag(&mut self, bits: u32) {
         assert!(bits < 1 << 16);
         self.emit(Op::Flag, 0, 0, bits, 0);
     }
-    pub fn paytok(&mut self) {
-        self.emit(Op::PayTok, 0, 0, 0, 0);
-    }
-    pub fn paypos(&mut self) {
-        self.emit(Op::PayPos, 0, 0, 0, 0);
-    }
-    /// Payload = index of the terminal `back` tokens before the current one.
-    pub fn paypos_back(&mut self, back: u16) {
-        self.emit(Op::PayPos, back, 0, 0, 0);
-    }
-    pub fn cntinc(&mut self) {
-        self.emit(Op::CntInc, 0, 0, 0, 0);
-    }
-    pub fn paycnt(&mut self) {
-        self.emit(Op::PayCnt, 0, 0, 0, 0);
-    }
-    pub fn skipg(&mut self) {
-        self.emit(Op::SkipG, 0, 0, 0, 0);
-    }
     /// Skip an opaque expression ending before a depth-0 token of `term`.
     pub fn skipx(&mut self, term: Set, angles: bool) {
         self.emit(Op::SkipX, term, angles as u16, 0, 0);
-    }
-    /// Skip any number of terminals of the set.
-    pub fn skipset(&mut self, set: Set) {
-        self.emit(Op::SkipSet, set, 0, 0, 0);
-    }
-    pub fn enter(&mut self) {
-        self.emit(Op::Enter, 0, 0, 0, 0);
-    }
-    pub fn exit(&mut self) {
-        self.emit(Op::Exit, 0, 0, 0, 0);
-    }
-    pub fn toend(&mut self) {
-        self.emit(Op::ToEnd, 0, 0, 0, 0);
-    }
-    pub fn spawn(&mut self, done: Label) {
-        self.emit_jump(Op::Spawn, 0, 0, 0, done);
-    }
-    pub fn err(&mut self) {
-        self.emit(Op::Err, 0, 0, 0, 0);
-    }
-    /// Split a big item list into queued chunks and jump to `done`.
-    pub fn splitif(&mut self, done: Label) {
-        self.emit_jump(Op::SplitIf, 0, 0, 0, done);
-    }
-    pub fn attr(&mut self, kind: u16) {
-        self.emit(Op::Attr, kind, 0, 0, 0);
-    }
-    /// Open a node of `kind` adopting the last completed node as its first child.
-    pub fn wrap(&mut self, kind: u16) {
-        self.emit(Op::Wrap, kind, 0, 0, 0);
-    }
-    /// Leaf over one terminal with the token index as payload.
-    pub fn leafpos(&mut self, kind: u16) {
-        self.emit(Op::LeafPos, kind, 0, 0, 0);
     }
     /// Binary operator step: see `Op::BinOp`. `rhs` is the rule that parses an operand (the expression rule).
     pub fn binop(&mut self, exit: Label, cast: Label, range: Label, rhs: Rule) {
         let at = self.code.len();
         self.emit(Op::BinOp, 0, 0, 0, 0);
-        self.fixups.push((at, exit.0, 0));
-        self.fixups.push((at, cast.0, 1));
-        self.fixups.push((at, range.0, 2));
-        self.fixups.push((at, rhs.0, 3));
+        for (slot, target) in [(0, exit.0), (1, cast.0), (2, range.0), (3, rhs.0)] {
+            self.fixups.push((at, target, slot));
+        }
     }
     /// Call `r` with `ctx = (ctx & !mask) | (val & mask)`; the caller's context returns with the callee.
     pub fn callx(&mut self, r: Rule, val: u16, mask: u16) {
@@ -125,9 +85,6 @@ impl Asm {
     /// Change the context of the current rule (restored when it returns).
     pub fn ctx(&mut self, val: u16, mask: u16) {
         self.emit(Op::Ctx, val, mask, 0, 0);
-    }
-    pub fn blkmark(&mut self) {
-        self.emit(Op::BlkMark, 0, 0, 0, 0);
     }
     /// `blkmark` for a brace macro call: not in a match arm (`CTX_ARM`).
     pub fn blkmark_macro(&mut self) {
@@ -154,11 +111,6 @@ impl Asm {
     /// A label that, as a jump table target, means `RET`.
     pub fn ret_target(&self) -> Label {
         Label(usize::MAX)
-    }
-
-    /// Another `SWITCH` instruction over an existing jump table (see the table id `switch` returned).
-    pub fn switch_again(&mut self, table: u16) {
-        self.emit(Op::Switch, table, 0, 0, 0);
     }
 
     /// Fused plain path (see `Op::Path`); jumps to `slow` when the path is not plain.

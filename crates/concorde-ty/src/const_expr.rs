@@ -9,7 +9,16 @@ pub fn eval(toks: &[String]) -> Option<i128> {
 /// `eval` with `name` giving the value of an identifier or path (`FOO`, `Foo::X`: a const item of the enum's module, a
 /// variant of another enum).
 pub fn eval_with(toks: &[String], name: &dyn Fn(&str) -> Option<i128>) -> Option<i128> {
-    // `<<` and `>>` may arrive as two tokens.
+    eval_opts(toks, name, false)
+}
+
+/// Like [`eval_with`], with wrapping `+`/`-`/`*`/unary `-` (for pattern-type range bounds).
+pub(crate) fn eval_wrapping(toks: &[String], name: &dyn Fn(&str) -> Option<i128>) -> Option<i128> {
+    eval_opts(toks, name, true)
+}
+
+fn eval_opts(toks: &[String], name: &dyn Fn(&str) -> Option<i128>, wrapping: bool) -> Option<i128> {
+    // `<<`, `>>` and `::` may arrive as two tokens.
     let mut t: Vec<String> = Vec::new();
     for s in toks {
         match (t.last().map(|x| x.as_str()), s.as_str()) {
@@ -19,7 +28,7 @@ pub fn eval_with(toks: &[String], name: &dyn Fn(&str) -> Option<i128>) -> Option
             _ => t.push(s.clone()),
         }
     }
-    let mut p = P { t: &t, i: 0, name };
+    let mut p = P { t: &t, i: 0, name, wrapping };
     let v = p.expr(0)?;
     (p.i == t.len()).then_some(v)
 }
@@ -28,10 +37,11 @@ struct P<'a> {
     t: &'a [String],
     i: usize,
     name: &'a dyn Fn(&str) -> Option<i128>,
+    wrapping: bool,
 }
 
 /// Binding power of a binary operator.
-pub(crate) fn prec(op: &str) -> Option<u8> {
+fn prec(op: &str) -> Option<u8> {
     Some(match op {
         "|" => 1,
         "^" => 2,
@@ -60,6 +70,9 @@ impl P<'_> {
                 "&" => lhs & rhs,
                 "<<" => lhs.checked_shl(u32::try_from(rhs).ok()?)?,
                 ">>" => lhs.checked_shr(u32::try_from(rhs).ok()?)?,
+                "+" if self.wrapping => lhs.wrapping_add(rhs),
+                "-" if self.wrapping => lhs.wrapping_sub(rhs),
+                "*" if self.wrapping => lhs.wrapping_mul(rhs),
                 "+" => lhs.checked_add(rhs)?,
                 "-" => lhs.checked_sub(rhs)?,
                 "*" => lhs.checked_mul(rhs)?,
@@ -86,7 +99,8 @@ impl P<'_> {
         match self.peek()? {
             "-" => {
                 self.i += 1;
-                self.unary()?.checked_neg()
+                let v = self.unary()?;
+                if self.wrapping { Some(v.wrapping_neg()) } else { v.checked_neg() }
             }
             "!" => {
                 self.i += 1;
@@ -109,7 +123,7 @@ impl P<'_> {
                 if !s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                     return None;
                 }
-                // A path: `NAME`, `Foo::X`, or an integer type's `MAX` / `MIN` / `BITS`.
+                // A path: `NAME`, `Foo::X`, or a primitive type's `MAX` / `MIN` / `BITS`.
                 let mut path = s.to_string();
                 self.i += 1;
                 while self.peek() == Some("::")
@@ -123,20 +137,33 @@ impl P<'_> {
                     self.i += 2;
                 }
                 if let Some((ty, item)) = path.split_once("::")
-                    && let Some((bits, signed)) = int_type(ty)
+                    && let Some(v) = prim_const(ty, item)
                 {
-                    return match item {
-                        "MAX" if signed => Some(((1u128 << (bits - 1)) - 1) as i128),
-                        "MAX" => Some((u128::MAX >> (128 - bits)) as i128),
-                        "MIN" if signed => Some(i128::MIN >> (128 - bits)),
-                        "MIN" => Some(0),
-                        "BITS" => Some(bits as i128),
-                        _ => None,
-                    };
+                    return Some(v);
                 }
                 (self.name)(&path)
             }
         }
+    }
+}
+
+/// `MAX` / `MIN` / `BITS` of an integer type or `char`.
+pub(crate) fn prim_const(ty: &str, item: &str) -> Option<i128> {
+    if ty == "char" {
+        return match item {
+            "MAX" => Some(0x10_FFFF),
+            "MIN" => Some(0),
+            _ => None,
+        };
+    }
+    let (bits, signed) = int_type(ty)?;
+    match item {
+        "MAX" if signed => Some(((1u128 << (bits - 1)) - 1) as i128),
+        "MAX" => Some((u128::MAX >> (128 - bits)) as i128),
+        "MIN" if signed => Some(i128::MIN >> (128 - bits)),
+        "MIN" => Some(0),
+        "BITS" => Some(bits as i128),
+        _ => None,
     }
 }
 
@@ -163,7 +190,30 @@ fn wrap(v: i128, bits: u32, signed: bool) -> i128 {
     if signed && low >> (bits - 1) & 1 == 1 { (low | !((1u128 << bits) - 1)) as i128 } else { low as i128 }
 }
 
-fn literal(s: &str) -> Option<i128> {
+/// Integer literal (`_` separators, `0x`/`0b`/`0o`, optional integer suffix) or char literal (`'a'`, `'\u{..}'`).
+pub(crate) fn literal(s: &str) -> Option<i128> {
+    if let Some(body) = s.strip_prefix('\'').and_then(|b| b.strip_suffix('\'')) {
+        let c = match body.strip_prefix("\\u{").and_then(|h| h.strip_suffix('}')) {
+            Some(hex) => u32::from_str_radix(&hex.replace('_', ""), 16).ok()?,
+            None => match body {
+                "\\n" => 10,
+                "\\r" => 13,
+                "\\t" => 9,
+                "\\0" => 0,
+                "\\\\" => 92,
+                "\\'" => 39,
+                _ => {
+                    let mut it = body.chars();
+                    let c = it.next()?;
+                    if it.next().is_some() {
+                        return None;
+                    }
+                    c as u32
+                }
+            },
+        };
+        return Some(c as i128);
+    }
     let t = s.replace('_', "");
     let (radix, body) = match t.get(..2) {
         Some("0x") => (16, &t[2..]),
@@ -179,7 +229,7 @@ fn literal(s: &str) -> Option<i128> {
     if digits.is_empty() || !ok {
         return None;
     }
-    i128::from_str_radix(&digits, radix).ok()
+    u128::from_str_radix(&digits, radix).ok().map(|v| v as i128)
 }
 
 #[cfg(test)]

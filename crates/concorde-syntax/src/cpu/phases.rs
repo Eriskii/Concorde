@@ -4,7 +4,7 @@
 use super::env::Env;
 use super::exec::run_unit;
 use super::look::View;
-use super::pages::RawSlice;
+use concorde_cpu::RawSlice;
 use super::records::{BLK, Rec, Worker};
 use super::run::{Final, Leaf, Pass, Run};
 use super::trees::{NONE, match_file};

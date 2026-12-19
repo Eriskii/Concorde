@@ -53,6 +53,11 @@ impl Head<'_> {
         self.header_with(trait_path, Some(bound))
     }
 
+    fn same(&self, rel_path: &str) -> String {
+        let p = format!("{C}::{rel_path}");
+        self.header(&p, &p)
+    }
+
     /// `header`, with `bound: None` adding no bound at all (rustc's `skip_path_as_bound`: `derive(Default)` of an enum
     /// with a `#[default]` variant bounds neither the type parameters nor the field types that mention them).
     fn header_with(&self, trait_path: &str, bound: Option<&str>) -> String {
@@ -100,17 +105,7 @@ fn where_text(preds: Vec<String>) -> String {
 }
 
 fn pat(v: &VariantInfo, enum_name: &str, is_enum: bool, prefix: &str) -> String {
-    let path = if is_enum { format!("{enum_name}::{}", v.name) } else { v.name.clone() };
-    if v.named {
-        let fs: Vec<String> =
-            v.fields.iter().enumerate().map(|(n, f)| format!("{}: {prefix}{n}", f.name.as_ref().unwrap())).collect();
-        format!("{path} {{ {} }}", fs.join(", "))
-    } else if v.tuple {
-        let fs: Vec<String> = (0..v.fields.len()).map(|n| format!("{prefix}{n}")).collect();
-        format!("{path}({})", fs.join(", "))
-    } else {
-        path
-    }
+    construct(v, enum_name, is_enum, |n| format!("{prefix}{n}"))
 }
 
 fn construct(v: &VariantInfo, enum_name: &str, is_enum: bool, f: impl Fn(usize) -> String) -> String {
@@ -132,11 +127,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
     let n = &i.name;
     let e = i.is_enum;
     Some(match name {
-        "Copy" => format!("{} {{}}", h.header(&format!("{C}::marker::Copy"), &format!("{C}::marker::Copy"))),
-        "Eq" => format!("{} {{}}", h.header(&format!("{C}::cmp::Eq"), &format!("{C}::cmp::Eq"))),
-        "ConstParamTy" => {
-            format!("{} {{}}", h.header(&format!("{C}::marker::ConstParamTy_"), &format!("{C}::marker::ConstParamTy_")))
-        }
+        "Copy" => format!("{} {{}}", h.same("marker::Copy")),
+        "Eq" => format!("{} {{}}", h.same("cmp::Eq")),
+        "ConstParamTy" => format!("{} {{}}", h.same("marker::ConstParamTy_")),
         "Clone" => {
             let body = || -> String {
                 // A union, or an item that also derives `Copy` and has no type parameters: a copy (rustc's
@@ -160,14 +153,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     format!("match self {{ {} }}", arms.join(", "))
                 }
             };
-            let mut out = format!(
-                "{} {{ #[inline] fn clone(&self) -> {n}{} {} }}",
-                h.header(&format!("{C}::clone::Clone"), &format!("{C}::clone::Clone")),
-                generic_args(i),
-                bd.fmt(body)
-            );
+            let mut out = format!("{} {{ #[inline] fn clone(&self) -> {n}{} {} }}", h.same("clone::Clone"), generic_args(i), bd.fmt(body));
             if has_copy && i.params.is_empty() {
-                let t = h.header(&format!("{C}::clone::TrivialClone"), &format!("{C}::clone::TrivialClone"));
+                let t = h.same("clone::TrivialClone");
                 out.push_str(&format!(
                     " {} {{}}",
                     t.replacen("impl", "#[doc(hidden)] unsafe impl", 1).replacen(
@@ -224,7 +212,7 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
             };
             format!(
                 "{} {{ #[inline] fn eq(&self, other: &{n}{}) -> bool {} }} {} {{}}",
-                h.header(&format!("{C}::cmp::PartialEq"), &format!("{C}::cmp::PartialEq")),
+                h.same("cmp::PartialEq"),
                 generic_args(i),
                 bd.fmt(body),
                 Head { info: i, is_const: false }
@@ -278,10 +266,10 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     }
                 }
             };
-            let tr = if ord { "Ord" } else { "PartialOrd" };
+            let tr = if ord { "cmp::Ord" } else { "cmp::PartialOrd" };
             format!(
                 "{} {{ #[inline] fn {mname}(&self, other: &{n}{}) -> {ret_ty} {} }}",
-                h.header(&format!("{C}::cmp::{tr}"), &format!("{C}::cmp::{tr}")),
+                h.same(tr),
                 generic_args(i),
                 bd.fmt(body)
             )
@@ -317,7 +305,7 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
             };
             format!(
                 "{} {{ #[inline] fn hash<__H: {C}::hash::Hasher>(&self, state: &mut __H) {} }}",
-                h.header(&format!("{C}::hash::Hash"), &format!("{C}::hash::Hash")),
+                h.same("hash::Hash"),
                 bd.fmt(body)
             )
         }
@@ -357,7 +345,7 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
             };
             format!(
                 "{} {{ fn fmt(&self, f: &mut {C}::fmt::Formatter<'_>) -> {C}::fmt::Result {} }}",
-                h.header(&format!("{C}::fmt::Debug"), &format!("{C}::fmt::Debug")),
+                h.same("fmt::Debug"),
                 bd.fmt(body)
             )
         }

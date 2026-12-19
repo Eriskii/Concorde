@@ -156,6 +156,26 @@ fn write_ret(mut b: FuncBuilder, write: Import, msg: u32, len: u64, reti_sub: u1
     b.finish();
 }
 
+fn ro(k: u16) -> u16 {
+    pack_fd(k) | FLAG_REG_ONLY_D
+}
+
+fn ro_k(b: &mut FuncBuilder, ty: u8, k: u16, dst: u32, val: u64) {
+    b.op(OP_CONST, ty, ro(k), dst, val as u32, (val >> 32) as u32);
+}
+
+fn exact_leaf(t: &Twin, name: &str, words: usize, pro: (Option<u8>, u16, u32), build: impl FnOnce(&mut FuncBuilder)) {
+    let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 64, funcs: 2, blocks: 8 }).unwrap();
+    let f = ms.declare_func();
+    ms.entry_func = f.0;
+    let start = ms.n_ops;
+    let mut b = FuncBuilder::new(&mut ms, f, 0);
+    build(&mut b);
+    b.finish();
+    set_pro(&mut ms, start, pro.0, pro.1, pro.2);
+    t.exact_words(&ms, name, words);
+}
+
 fn set_pro(m: &mut ModuleBuf, start: usize, ty: Option<u8>, flags: u16, pad: u32) {
     let op = &mut m.ops.as_mut_slice()[start];
     if let Some(t) = ty {
@@ -1851,32 +1871,25 @@ fn direct_reg_1w_ops_shrink_text_execute_and_match_cpu_twin() {
 #[test]
 fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
     let t = Twin::new();
-    let (ca, cb, fd) = (pack_ca, pack_cb, pack_fd);
-    {
-        let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
-        let f = ms.declare_func();
-        ms.entry_func = f.0;
-        let start = ms.n_ops;
-        let mut b = FuncBuilder::new(&mut ms, f, 0);
+    let (ca, cb) = (pack_ca, pack_cb);
+    exact_leaf(&t, "direct_w26", 16, (None, 4, 0), |b| {
         let (p0, s2, s3, s1, ovf) =
             (b.slot(TY_I8), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I8), b.slot_bytes(16, 8));
-        b.op(OP_PARAM, TY_I8, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0);
-        b.op(OP_ZEXT, TY_I64, ca(1) | fd(2) | FLAG_REG_ONLY_D, s2, p0, 0);
-        b.op(OP_SEXT, TY_I64, ca(1) | fd(3) | FLAG_REG_ONLY_D, s3, p0, 0);
-        b.op(OP_TRUNC, TY_I16, 3 | ca(2) | fd(2) | FLAG_REG_ONLY_D, s2, s2, 0);
-        b.op(OP_TRUNC, TY_I64, 3 | ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0);
-        b.op(OP_NEG, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0);
-        b.op(OP_NOT, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0);
-        b.op(OP_ANDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0xFF);
-        b.op(OP_ORI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0x8000);
-        b.op(OP_ORI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s3, s3, 0);
-        b.op(OP_ICMP_EQ, TY_I64, 1 | ca(3) | fd(1) | FLAG_REG_ONLY_D, s1, s3, 0);
+        b.op(OP_PARAM, TY_I8, ro(1), p0, 0, 0);
+        b.op(OP_ZEXT, TY_I64, ca(1) | ro(2), s2, p0, 0);
+        b.op(OP_SEXT, TY_I64, ca(1) | ro(3), s3, p0, 0);
+        b.op(OP_TRUNC, TY_I16, 3 | ca(2) | ro(2), s2, s2, 0);
+        b.op(OP_TRUNC, TY_I64, 3 | ca(3) | ro(3), s3, s3, 0);
+        for op in [OP_NEG, OP_NOT] {
+            b.op(op, TY_I64, ca(3) | ro(3), s3, s3, 0);
+        }
+        for (op, imm) in [(OP_ANDI, 0xFFu32), (OP_ORI, 0x8000), (OP_ORI, 0)] {
+            b.op(op, TY_I64, ca(3) | ro(3), s3, s3, imm);
+        }
+        b.op(OP_ICMP_EQ, TY_I64, 1 | ca(3) | ro(1), s1, s3, 0);
         b.op(OP_ADDOVF_U, TY_I64, ca(2) | cb(3), ovf, s2, s3);
         b.op(OP_RETI, TY_I8, 1 | ca(1), 0, s1, 0);
-        b.finish();
-        set_pro(&mut ms, start, None, 4, 0);
-        t.exact_words(&ms, "direct_w26", 16);
-    }
+    });
 
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 1024, funcs: 4, blocks: 128 }).unwrap();
     let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
@@ -1898,57 +1911,57 @@ fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
         );
 
         // A. Casts (`OP_ZEXT`/`OP_SEXT`/`OP_TRUNC`).
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, 0x1234_FE80, 0xABCD_0000);
-        b.op(OP_TRUNC, TY_I8, 3 | ca(1) | fd(2) | FLAG_REG_ONLY_D, s8, s64, 0);
+        ro_k(&mut b, TY_I64, 1, s64, 0xABCD_0000_1234_FE80);
+        b.op(OP_TRUNC, TY_I8, 3 | ca(1) | ro(2), s8, s64, 0);
         eq_imm(&mut b, TY_I8, ca(2), s8, 0x80, trap);
-        b.op(OP_ZEXT, TY_I64, ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s8, 0);
+        b.op(OP_ZEXT, TY_I64, ca(2) | ro(3), s64_b, s8, 0);
         eq_imm(&mut b, TY_I64, ca(3), s64_b, 128, trap);
-        b.op(OP_SEXT, TY_I32, ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s8, 0);
-        b.op(OP_ADDI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 128);
+        b.op(OP_SEXT, TY_I32, ca(2) | ro(3), s32, s8, 0);
+        b.op(OP_ADDI, TY_I32, ca(3) | ro(3), s32, s32, 128);
         eq_imm(&mut b, TY_I32, ca(3), s32, 0, trap);
-        b.op(OP_SEXT, TY_I64, ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s8, 0);
-        b.op(OP_ADDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 128);
+        b.op(OP_SEXT, TY_I64, ca(2) | ro(3), s64_b, s8, 0);
+        b.op(OP_ADDI, TY_I64, ca(3) | ro(3), s64_b, s64_b, 128);
         eq_imm(&mut b, TY_I64, ca(3), s64_b, 0, trap);
-        b.op(OP_TRUNC, TY_I16, 3 | ca(1) | fd(2) | FLAG_REG_ONLY_D, s16, s64, 0);
-        b.op(OP_ZEXT, TY_I32, 1 | ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s16, 0);
-        b.op(OP_SEXT, TY_I64, 1 | ca(2) | fd(4) | FLAG_REG_ONLY_D, s64_b, s16, 0);
-        b.op(OP_ADDI, TY_I64, ca(4) | fd(4) | FLAG_REG_ONLY_D, s64_b, s64_b, 384);
+        b.op(OP_TRUNC, TY_I16, 3 | ca(1) | ro(2), s16, s64, 0);
+        b.op(OP_ZEXT, TY_I32, 1 | ca(2) | ro(3), s32, s16, 0);
+        b.op(OP_SEXT, TY_I64, 1 | ca(2) | ro(4), s64_b, s16, 0);
+        b.op(OP_ADDI, TY_I64, ca(4) | ro(4), s64_b, s64_b, 384);
         eq_imm(&mut b, TY_I64, ca(4), s64_b, 0, trap);
-        b.op(OP_TRUNC, TY_I32, 3 | ca(1) | fd(2) | FLAG_REG_ONLY_D, s32, s64, 0);
-        b.op(OP_ZEXT, TY_I64, 2 | ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s32, 0);
-        b.op(OP_LSHRI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 32);
+        b.op(OP_TRUNC, TY_I32, 3 | ca(1) | ro(2), s32, s64, 0);
+        b.op(OP_ZEXT, TY_I64, 2 | ca(2) | ro(3), s64_b, s32, 0);
+        b.op(OP_LSHRI, TY_I64, ca(3) | ro(3), s64_b, s64_b, 32);
         eq_imm(&mut b, TY_I64, ca(3), s64_b, 0, trap);
-        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32, (-7i32) as u32, 0);
-        b.op(OP_SEXT, TY_I64, 2 | ca(2) | fd(3) | FLAG_REG_ONLY_D, s64_b, s32, 0);
-        b.op(OP_TRUNC, TY_I64, 3 | ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 0);
-        b.op(OP_ADDI, TY_I64, ca(3) | fd(3) | FLAG_REG_ONLY_D, s64_b, s64_b, 7);
+        ro_k(&mut b, TY_I32, 2, s32, (-7i32) as u32 as u64);
+        b.op(OP_SEXT, TY_I64, 2 | ca(2) | ro(3), s64_b, s32, 0);
+        b.op(OP_TRUNC, TY_I64, 3 | ca(3) | ro(3), s64_b, s64_b, 0);
+        b.op(OP_ADDI, TY_I64, ca(3) | ro(3), s64_b, s64_b, 7);
         eq_imm(&mut b, TY_I64, ca(3), s64_b, 0, trap);
 
         // B. Unary `OP_NEG`/`OP_NOT` + `OP_ANDI`/`OP_ORI`.
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 42, 0);
-        b.op(OP_NEG, TY_I32, ca(1) | fd(2) | FLAG_REG_ONLY_D, s32_b, s32, 0);
-        b.op(OP_NOT, TY_I32, ca(2) | fd(2) | FLAG_REG_ONLY_D, s32_b, s32_b, 0);
-        b.op(OP_ORI, TY_I32, ca(2) | fd(2) | FLAG_REG_ONLY_D, s32_b, s32_b, 0x8000);
-        b.op(OP_ANDI, TY_I32, ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s32_b, 0x8000);
-        b.op(OP_LSHRI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 15);
+        ro_k(&mut b, TY_I32, 1, s32, 42);
+        b.op(OP_NEG, TY_I32, ca(1) | ro(2), s32_b, s32, 0);
+        b.op(OP_NOT, TY_I32, ca(2) | ro(2), s32_b, s32_b, 0);
+        b.op(OP_ORI, TY_I32, ca(2) | ro(2), s32_b, s32_b, 0x8000);
+        b.op(OP_ANDI, TY_I32, ca(2) | ro(3), s32, s32_b, 0x8000);
+        b.op(OP_LSHRI, TY_I32, ca(3) | ro(3), s32, s32, 15);
         eq_imm(&mut b, TY_I32, ca(3), s32, 1, trap);
-        b.op(OP_ANDI, TY_I32, ca(2) | fd(3) | FLAG_REG_ONLY_D, s32, s32_b, 0xFF);
-        b.op(OP_ORI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 0);
-        b.op(OP_ANDI, TY_I32, ca(3) | fd(4) | FLAG_REG_ONLY_D, s32_b, s32, 5);
+        b.op(OP_ANDI, TY_I32, ca(2) | ro(3), s32, s32_b, 0xFF);
+        b.op(OP_ORI, TY_I32, ca(3) | ro(3), s32, s32, 0);
+        b.op(OP_ANDI, TY_I32, ca(3) | ro(4), s32_b, s32, 5);
         eq_imm(&mut b, TY_I32, ca(4), s32_b, 1, trap);
-        b.op(OP_ANDI, TY_I32, ca(3) | fd(3) | FLAG_REG_ONLY_D, s32, s32, 0);
+        b.op(OP_ANDI, TY_I32, ca(3) | ro(3), s32, s32, 0);
         eq_imm(&mut b, TY_I32, ca(3), s32, 0, trap);
 
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, 100, 0);
-        b.op(OP_NEG, TY_I64, ca(1) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64, 0);
-        b.op(OP_NOT, TY_I64, ca(2) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64_b, 0);
-        b.op(OP_ORI, TY_I64, ca(2) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64_b, 0x8000);
-        b.op(OP_ANDI, TY_I64, ca(2) | fd(2) | FLAG_REG_ONLY_D, s64_b, s64_b, 0x7F);
+        ro_k(&mut b, TY_I64, 1, s64, 100);
+        b.op(OP_NEG, TY_I64, ca(1) | ro(2), s64_b, s64, 0);
+        b.op(OP_NOT, TY_I64, ca(2) | ro(2), s64_b, s64_b, 0);
+        b.op(OP_ORI, TY_I64, ca(2) | ro(2), s64_b, s64_b, 0x8000);
+        b.op(OP_ANDI, TY_I64, ca(2) | ro(2), s64_b, s64_b, 0x7F);
         eq_imm(&mut b, TY_I64, ca(2), s64_b, 99, trap);
 
         // C. 2w direct-reg `OP_ICMP_EQ..=OP_ICMP_SLE`.
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, (-5i64) as u32, ((-5i64) >> 32) as u32);
-        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, 3, 0);
+        ro_k(&mut b, TY_I64, 1, s64, (-5i64) as u64);
+        ro_k(&mut b, TY_I64, 2, s64_b, 3);
         for (code, flags, a, rhs, want) in [
             (OP_ICMP_EQ, ca(1) | cb(2), s64, s64_b, 0u32),
             (OP_ICMP_NE, ca(1) | cb(2), s64, s64_b, 1),
@@ -1962,56 +1975,45 @@ fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
             (OP_ICMP_ULE, 1 | ca(2), s64_b, 2, 0),
             (OP_ICMP_SLE, 1 | ca(2), s64_b, 3, 1),
         ] {
-            b.op(code, TY_I64, flags | fd(4) | FLAG_REG_ONLY_D, sb, a, rhs);
+            b.op(code, TY_I64, flags | ro(4), sb, a, rhs);
             eq_imm(&mut b, TY_I8, ca(4), sb, want, trap);
         }
 
         // D. 4w direct-reg checked overflow (`TY_I32` & `TY_I64`).
         let (ovf32, ovf64, p_ovf32, p_ovf64) = (b.slot_bytes(8, 4), b.slot_bytes(16, 8), b.slot(TY_PTR), b.slot(TY_PTR));
-        b.op(OP_FRAMEADDR, TY_PTR, fd(4) | FLAG_REG_ONLY_D, p_ovf32, ovf32, 0);
-        b.op(OP_FRAMEADDR, TY_PTR, fd(5) | FLAG_REG_ONLY_D, p_ovf64, ovf64, 0);
-
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, u32::MAX - 1, 0);
-        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 1, 0);
-        b.op(OP_ADDOVF_U, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
-        b.op(OP_LOAD, TY_I32, ca(4) | fd(3) | FLAG_REG_ONLY_D, s32, p_ovf32, 0);
-        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
-        eq_imm(&mut b, TY_I8, ca(1), sb, 0, trap);
-        b.op(OP_ADDOVF_U, TY_I32, ca(3) | cb(2), ovf32, s32, s32_b);
-        b.op(OP_LOAD, TY_I32, ca(4) | fd(3) | FLAG_REG_ONLY_D, s32, p_ovf32, 0);
-        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
-        eq_imm(&mut b, TY_I32, ca(3), s32, 0, trap);
-        eq_imm(&mut b, TY_I8, ca(1), sb, 1, trap);
-
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 5, 0);
-        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 3, 0);
-        b.op(OP_SUBOVF_U, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
-        b.op(OP_LOAD, TY_I32, ca(4) | fd(3) | FLAG_REG_ONLY_D, s32, p_ovf32, 0);
-        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
-        eq_imm(&mut b, TY_I32, ca(3), s32, 2, trap);
-        eq_imm(&mut b, TY_I8, ca(1), sb, 0, trap);
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 3, 0);
-        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 5, 0);
-        b.op(OP_SUBOVF_U, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
-        b.op(OP_LOAD, TY_I8, ca(4) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf32, 4);
-        eq_imm(&mut b, TY_I8, ca(1), sb, 1, trap);
-
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, i64::MAX as u32, (i64::MAX >> 32) as u32);
-        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, 1, 0);
-        b.op(OP_ADDOVF_S, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b);
-        b.op(OP_LOAD, TY_I8, ca(5) | fd(3) | FLAG_REG_ONLY_D, sb, p_ovf64, 8);
-        eq_imm(&mut b, TY_I8, ca(3), sb, 1, trap);
-        b.op(OP_LOAD, TY_I64, ca(5) | fd(1) | FLAG_REG_ONLY_D, s64, p_ovf64, 0);
-        b.op(OP_SUBOVF_S, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b);
-        b.op(OP_LOAD, TY_I8, ca(5) | fd(3) | FLAG_REG_ONLY_D, sb, p_ovf64, 8);
-        eq_imm(&mut b, TY_I8, ca(3), sb, 1, trap);
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, 10, 0);
-        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, (-3i64) as u32, ((-3i64) >> 32) as u32);
-        b.op(OP_ADDOVF_S, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b);
-        b.op(OP_LOAD, TY_I64, ca(5) | fd(3) | FLAG_REG_ONLY_D, s64, p_ovf64, 0);
-        b.op(OP_LOAD, TY_I8, ca(5) | fd(1) | FLAG_REG_ONLY_D, sb, p_ovf64, 8);
-        eq_imm(&mut b, TY_I64, ca(3), s64, 7, trap);
-        eq_imm(&mut b, TY_I8, ca(1), sb, 0, trap);
+        b.op(OP_FRAMEADDR, TY_PTR, ro(4), p_ovf32, ovf32, 0);
+        b.op(OP_FRAMEADDR, TY_PTR, ro(5), p_ovf64, ovf64, 0);
+        for (op, va, vb, exp_v, exp_ov) in [
+            (OP_ADDOVF_U, u32::MAX - 1, 1u32, None, 0u32),
+            (OP_ADDOVF_U, u32::MAX, 1, Some(0u32), 1),
+            (OP_SUBOVF_U, 5, 3, Some(2), 0),
+            (OP_SUBOVF_U, 3, 5, None, 1),
+        ] {
+            ro_k(&mut b, TY_I32, 1, s32, va as u64);
+            ro_k(&mut b, TY_I32, 2, s32_b, vb as u64);
+            b.op(op, TY_I32, ca(1) | cb(2), ovf32, s32, s32_b);
+            b.op(OP_LOAD, TY_I8, ca(4) | ro(1), sb, p_ovf32, 4);
+            eq_imm(&mut b, TY_I8, ca(1), sb, exp_ov, trap);
+            if let Some(ev) = exp_v {
+                b.op(OP_LOAD, TY_I32, ca(4) | ro(3), s32, p_ovf32, 0);
+                eq_imm(&mut b, TY_I32, ca(3), s32, ev, trap);
+            }
+        }
+        for (op, va, vb, exp_v, exp_ov) in [
+            (OP_ADDOVF_S, i64::MAX as u64, 1u64, None, 1u32),
+            (OP_SUBOVF_S, i64::MIN as u64, 1, None, 1),
+            (OP_ADDOVF_S, 10, (-3i64) as u64, Some(7u32), 0),
+        ] {
+            ro_k(&mut b, TY_I64, 1, s64, va);
+            ro_k(&mut b, TY_I64, 2, s64_b, vb);
+            b.op(op, TY_I64, ca(1) | cb(2), ovf64, s64, s64_b);
+            b.op(OP_LOAD, TY_I8, ca(5) | ro(3), sb, p_ovf64, 8);
+            eq_imm(&mut b, TY_I8, ca(3), sb, exp_ov, trap);
+            if let Some(ev) = exp_v {
+                b.op(OP_LOAD, TY_I64, ca(5) | ro(1), s64, p_ovf64, 0);
+                eq_imm(&mut b, TY_I64, ca(1), s64, ev, trap);
+            }
+        }
 
         // E. Guard: `OP_CONST | FLAG_DEAD_D` immediately before direct-reg `OP_ADDOVF_U` must keep its store.
         let (g_keep, g_rd) = (b.konst_new(TY_I64, 999), b.slot(TY_I64));
@@ -2029,23 +2031,15 @@ fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
 fn br_ovf_scalar_adds_subs_execute_and_match_cpu_twin() {
     let t = Twin::new();
     let (ca, cb, fd) = (pack_ca, pack_cb, pack_fd);
-    {
-        let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 32, funcs: 2, blocks: 4 }).unwrap();
-        let f = ms.declare_func();
-        ms.entry_func = f.0;
-        let start = ms.n_ops;
-        let mut b = FuncBuilder::new(&mut ms, f, 0);
+    exact_leaf(&t, "br_ovf_leaf", 7, (None, 4, 0), |b| {
         let (p0, ovf_blk) = (b.slot(TY_I64), b.new_block());
-        b.op(OP_PARAM, TY_I64, fd(1) | FLAG_REG_ONLY_D, p0, 0, 0);
-        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, p0, p0, 1);
+        b.op(OP_PARAM, TY_I64, ro(1), p0, 0, 0);
+        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(1) | ro(1), p0, p0, 1);
         b.op(OP_BR_OVF, TY_I8, 0, 0, 0, ovf_blk.0);
         b.op(OP_RETI, TY_I64, 1 | ca(1), 0, p0, 0);
         b.place(ovf_blk);
         b.trap();
-        b.finish();
-        set_pro(&mut ms, start, None, 4, 0);
-        t.exact_words(&ms, "br_ovf_leaf", 7);
-    }
+    });
 
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 1024, funcs: 4, blocks: 128 }).unwrap();
     let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
@@ -2058,76 +2052,71 @@ fn br_ovf_scalar_adds_subs_execute_and_match_cpu_twin() {
         let trap = b.new_block();
         let (s32, s32_b, s64, s64_b, s_i, s_sum) =
             (b.slot(TY_I32), b.slot(TY_I32), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
-        let ovf_taken = |b: &mut FuncBuilder, sub: u16| {
-            let ok = b.new_block();
-            b.op(OP_BR_OVF, TY_I8, sub, 0, 0, ok.0);
-            b.br(trap);
-            b.place(ok);
+        let check_br = |b: &mut FuncBuilder, sub: u16, taken: bool| {
+            if taken {
+                let ok = b.new_block();
+                b.op(OP_BR_OVF, TY_I8, sub, 0, 0, ok.0);
+                b.br(trap);
+                b.place(ok);
+            } else {
+                b.op(OP_BR_OVF, TY_I8, sub, 0, 0, trap.0);
+            }
         };
 
         let (hdr, done) = (b.new_block(), b.new_block());
-        b.op(OP_CONST, TY_I64, fd(4) | FLAG_REG_ONLY_D, s_i, 0, 0);
-        b.op(OP_CONST, TY_I64, fd(5) | FLAG_REG_ONLY_D, s_sum, 0, 0);
+        ro_k(&mut b, TY_I64, 4, s_i, 0);
+        ro_k(&mut b, TY_I64, 5, s_sum, 0);
         b.place(hdr);
         b.op(OP_JMP_EQ, TY_I64, 1 | ca(4), done.0, s_i, 10);
-        b.op(OP_ADDOVF_U, TY_I64, 2 | ca(5) | cb(4) | fd(5) | FLAG_REG_ONLY_D, s_sum, s_sum, s_i);
+        b.op(OP_ADDOVF_U, TY_I64, 2 | ca(5) | cb(4) | ro(5), s_sum, s_sum, s_i);
         b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
-        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(4) | fd(4) | FLAG_REG_ONLY_D, s_i, s_i, 1);
+        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(4) | ro(4), s_i, s_i, 1);
         b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
         b.br(hdr);
         b.place(done);
         eq_imm(&mut b, TY_I64, ca(5), s_sum, 45, trap);
 
         // `TY_I32` non-overflow + overflow boundaries.
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, u32::MAX - 1, 0);
-        b.op(OP_ADDOVF_U, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
-        b.op(OP_ADDOVF_U, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        ovf_taken(&mut b, 0);
-
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 1, 0);
-        b.op(OP_SUBOVF_U, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        b.op(OP_BR_OVF, TY_I8, 1, 0, 0, trap.0);
-        b.op(OP_CONST, TY_I32, fd(2) | FLAG_REG_ONLY_D, s32_b, 1, 0);
-        b.op(OP_SUBOVF_U, TY_I32, 2 | ca(1) | cb(2) | fd(1) | FLAG_REG_ONLY_D, s32, s32, s32_b);
-        ovf_taken(&mut b, 1);
-
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, (-1i32) as u32, 0);
-        b.op(OP_ADDOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, trap.0);
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, i32::MAX as u32, 0);
-        b.op(OP_ADDOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        ovf_taken(&mut b, 2);
-
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, 0, 0);
-        b.op(OP_SUBOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, trap.0);
-        b.op(OP_CONST, TY_I32, fd(1) | FLAG_REG_ONLY_D, s32, i32::MIN as u32, 0);
-        b.op(OP_SUBOVF_S, TY_I32, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s32, s32, 1);
-        ovf_taken(&mut b, 2);
+        ro_k(&mut b, TY_I32, 2, s32_b, 1);
+        for (init, op, use_reg, br_sub, taken) in [
+            (u32::MAX - 1, OP_ADDOVF_U, false, 0u16, false),
+            (u32::MAX, OP_ADDOVF_U, false, 0, true),
+            (1, OP_SUBOVF_U, false, 1, false),
+            (0, OP_SUBOVF_U, true, 1, true),
+            ((-1i32) as u32, OP_ADDOVF_S, false, 2, false),
+            (i32::MAX as u32, OP_ADDOVF_S, false, 2, true),
+            (0, OP_SUBOVF_S, false, 2, false),
+            (i32::MIN as u32, OP_SUBOVF_S, false, 2, true),
+        ] {
+            ro_k(&mut b, TY_I32, 1, s32, init as u64);
+            let (fl, rhs) = if use_reg { (2 | ca(1) | cb(2) | ro(1), s32_b) } else { (3 | ca(1) | ro(1), 1) };
+            b.op(op, TY_I32, fl, s32, s32, rhs);
+            check_br(&mut b, br_sub, taken);
+        }
 
         // `TY_I64` all 4 overflow boundaries.
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, u32::MAX, u32::MAX);
-        b.op(OP_ADDOVF_U, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s64, s64, 1);
-        ovf_taken(&mut b, 0);
-        b.op(OP_CONST, TY_I64, fd(2) | FLAG_REG_ONLY_D, s64_b, 1, 0);
-        b.op(OP_SUBOVF_U, TY_I64, 2 | ca(1) | cb(2) | fd(1) | FLAG_REG_ONLY_D, s64, s64, s64_b);
-        ovf_taken(&mut b, 1);
-        b.op(OP_CONST, TY_I64, fd(1) | FLAG_REG_ONLY_D, s64, i64::MAX as u32, (i64::MAX >> 32) as u32);
-        b.op(OP_ADDOVF_S, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s64, s64, 1);
-        ovf_taken(&mut b, 2);
-        b.op(OP_SUBOVF_S, TY_I64, 3 | ca(1) | fd(1) | FLAG_REG_ONLY_D, s64, s64, 1);
-        ovf_taken(&mut b, 2);
+        ro_k(&mut b, TY_I64, 2, s64_b, 1);
+        for (init, op, use_reg, br_sub) in [
+            (u64::MAX, OP_ADDOVF_U, false, 0u16),
+            (0u64, OP_SUBOVF_U, true, 1),
+            (i64::MAX as u64, OP_ADDOVF_S, false, 2),
+            (i64::MIN as u64, OP_SUBOVF_S, false, 2),
+        ] {
+            ro_k(&mut b, TY_I64, 1, s64, init);
+            let (fl, rhs) = if use_reg { (2 | ca(1) | cb(2) | ro(1), s64_b) } else { (3 | ca(1) | ro(1), 1) };
+            b.op(op, TY_I64, fl, s64, s64, rhs);
+            check_br(&mut b, br_sub, true);
+        }
 
         // Stencil `sub = 2` & `sub = 3` (`NZCV` preserved across `str` + `mov`).
         let (st_a, st_b, st_d) = (b.konst_new(TY_I64, u64::MAX - 5), b.konst_new(TY_I64, 5), b.slot(TY_I64));
         b.op(OP_ADDOVF_U, TY_I64, 2 | fd(1), st_d, st_a, st_b);
-        b.op(OP_BR_OVF, TY_I8, 0, 0, 0, trap.0);
+        check_br(&mut b, 0, false);
         b.op(OP_ADDOVF_U, TY_I64, 3, st_d, st_d, 1);
-        ovf_taken(&mut b, 0);
+        check_br(&mut b, 0, true);
         let (st_neg, st_res) = (b.konst_new(TY_I64, (-5i64) as u64), b.slot(TY_I64));
         b.op(OP_ADDOVF_S, TY_I64, 3, st_res, st_neg, 10);
-        b.op(OP_BR_OVF, TY_I8, 2, 0, 0, trap.0);
+        check_br(&mut b, 2, false);
         eq_imm(&mut b, TY_I64, 0, st_res, 5, trap);
         write_ret(b, write, msg, 3, 2, Some(trap));
         set_pro(&mut m, main_start, None, 5, 16);
@@ -2138,21 +2127,13 @@ fn br_ovf_scalar_adds_subs_execute_and_match_cpu_twin() {
 #[test]
 fn callee_saved_x19_x26_and_x15_ptridx_execute_and_match_cpu_twin() {
     let t = Twin::new();
-    {
-        let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 32, funcs: 2, blocks: 4 }).unwrap();
-        let f = ms.declare_func();
-        ms.entry_func = f.0;
-        let start = ms.n_ops;
-        let mut b = FuncBuilder::new(&mut ms, f, 0);
+    exact_leaf(&t, "w28_ptridx", 18, (Some(TY_PTR), 6, 64), |b| {
         let (p0, p1, out) = (b.slot(TY_PTR), b.slot(TY_I64), b.slot(TY_PTR));
-        b.op(OP_PARAM, TY_PTR, pack_fd(13) | FLAG_REG_ONLY_D, p0, 0, 0);
-        b.op(OP_PARAM, TY_I64, 1 | pack_fd(9) | FLAG_REG_ONLY_D, p1, 0, 0);
-        b.op(OP_PTRIDX, TY_I64, 3 | pack_ca(13) | pack_cb(9) | pack_fd(12) | FLAG_REG_ONLY_D, out, p0, p1);
+        b.op(OP_PARAM, TY_PTR, ro(13), p0, 0, 0);
+        b.op(OP_PARAM, TY_I64, 1 | ro(9), p1, 0, 0);
+        b.op(OP_PTRIDX, TY_I64, 3 | pack_ca(13) | pack_cb(9) | ro(12), out, p0, p1);
         b.op(OP_RETI, TY_I64, 5 | pack_ca(12), 0, out, 0);
-        b.finish();
-        set_pro(&mut ms, start, Some(TY_PTR), 6, 64);
-        t.exact_words(&ms, "w28_ptridx", 18);
-    }
+    });
 
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 1024, funcs: 16, blocks: 64 }).unwrap();
     let (write, u_raise, u_get_ip, u_set_gr, u_set_ip) = (
@@ -2370,24 +2351,16 @@ fn callee_saved_x19_x26_and_x15_ptridx_execute_and_match_cpu_twin() {
 #[test]
 fn direct_reg_jmpz_jmpnz_execute_and_match_cpu_twin() {
     let t = Twin::new();
-    {
-        let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 32, funcs: 2, blocks: 8 }).unwrap();
-        let f = ms.declare_func();
-        ms.entry_func = f.0;
-        let start = ms.n_ops;
-        let mut b = FuncBuilder::new(&mut ms, f, 0);
+    exact_leaf(&t, "w29_jmpz", 7, (None, 4, 0), |b| {
         let (p, b_z, b_nz) = (b.slot(TY_I8), b.new_block(), b.new_block());
-        b.op(OP_PARAM, TY_I8, pack_fd(1) | FLAG_REG_ONLY_D, p, 0, 0);
+        b.op(OP_PARAM, TY_I8, ro(1), p, 0, 0);
         b.op(OP_JMPZ, TY_I8, pack_ca(1), 0, p, b_z.0);
         b.op(OP_JMPNZ, TY_I8, pack_ca(1), 0, p, b_nz.0);
         for blk in [b_z, b_nz] {
             b.place(blk);
             b.op(OP_RET, TY_I8, 1, 0, 0, 0);
         }
-        b.finish();
-        set_pro(&mut ms, start, None, 4, 0);
-        t.exact_words(&ms, "w29_jmpz", 7);
-    }
+    });
 
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 512, funcs: 8, blocks: 32 }).unwrap();
     let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
@@ -2458,35 +2431,17 @@ fn direct_reg_jmpz_jmpnz_execute_and_match_cpu_twin() {
 #[test]
 fn direct_reg_store_idx_and_cached_index_fallback_match_cpu_twin() {
     let t = Twin::new();
-    {
-        let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 32, funcs: 2, blocks: 4 }).unwrap();
-        let f = ms.declare_func();
-        ms.entry_func = f.0;
-        let start = ms.n_ops;
-        let mut b = FuncBuilder::new(&mut ms, f, 0);
+    exact_leaf(&t, "w30_store_idx", 13, (None, 4, 0), |b| {
         let (p_base, p_idx, p_val) = (b.slot(TY_PTR), b.slot(TY_I64), b.slot(TY_I64));
-        b.op(OP_PARAM, TY_PTR, pack_fd(1) | FLAG_REG_ONLY_D, p_base, 0, 0);
-        b.op(OP_PARAM, TY_I64, 1 | pack_fd(2) | FLAG_REG_ONLY_D, p_idx, 0, 0);
-        b.op(OP_PARAM, TY_I64, 2 | pack_fd(13) | FLAG_REG_ONLY_D, p_val, 0, 0);
+        b.op(OP_PARAM, TY_PTR, ro(1), p_base, 0, 0);
+        b.op(OP_PARAM, TY_I64, 1 | ro(2), p_idx, 0, 0);
+        b.op(OP_PARAM, TY_I64, 2 | ro(13), p_val, 0, 0);
         let regs = pack_ca(13) | pack_cb(1) | pack_fd(2);
-        for (ty, sub) in [
-            (TY_I8, 0u16),
-            (TY_I16, 0),
-            (TY_I16, 1),
-            (TY_I32, 0),
-            (TY_I32, 2),
-            (TY_I64, 0),
-            (TY_I64, 3),
-            (TY_PTR, 0),
-            (TY_PTR, 3),
-        ] {
+        for (ty, sub) in [(TY_I8, 0u16), (TY_I16, 0), (TY_I16, 1), (TY_I32, 0), (TY_I32, 2), (TY_I64, 0), (TY_I64, 3), (TY_PTR, 0), (TY_PTR, 3)] {
             b.op(OP_STORE_IDX, ty, sub | regs, p_base, p_val, p_idx);
         }
         b.op(OP_RET, TY_I8, 1, 0, 0, 0);
-        b.finish();
-        set_pro(&mut ms, start, None, 4, 0);
-        t.exact_words(&ms, "w30_store_idx", 13);
-    }
+    });
 
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 512, funcs: 8, blocks: 32 }).unwrap();
     let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
@@ -2754,12 +2709,7 @@ fn retval_sub01_and_i128_pair_abi_match_cpu_twin() {
 #[test]
 fn direct_reg_const_and_narrow_bitwise_xori_twin_and_execute() {
     let t = Twin::new();
-    {
-        let mut ms = ModuleBuf::new(&t.ctx, Caps { ops: 64, funcs: 4, blocks: 8 }).unwrap();
-        let f = ms.declare_func();
-        ms.entry_func = f.0;
-        let start = ms.n_ops;
-        let mut b = FuncBuilder::new(&mut ms, f, 0);
+    exact_leaf(&t, "w37", 28, (None, 4, 0), |b| {
         let s = b.slot(TY_I64);
         for (ty, k, lo, hi) in [
             (TY_I8, 1u16, 0x55u32, 0u32),
@@ -2769,9 +2719,9 @@ fn direct_reg_const_and_narrow_bitwise_xori_twin_and_execute() {
             (TY_I32, 5, 0x1234_5678, 0),
             (TY_I64, 11, 0x89AB_CDEF, 0x0123_4567),
         ] {
-            b.op(OP_CONST, ty, pack_fd(k) | FLAG_REG_ONLY_D, s, lo, hi);
+            b.op(OP_CONST, ty, ro(k), s, lo, hi);
         }
-        let rf = pack_ca(1) | pack_cb(2) | pack_fd(3) | FLAG_REG_ONLY_D;
+        let rf = pack_ca(1) | pack_cb(2) | ro(3);
         for ty in [TY_I8, TY_I16] {
             for op in [OP_AND, OP_OR, OP_XOR] {
                 b.op(op, ty, rf, s, s, s);
@@ -2792,13 +2742,10 @@ fn direct_reg_const_and_narrow_bitwise_xori_twin_and_execute() {
             (OP_LSHRI, TY_I8, 1, 3, 7),
             (OP_LSHRI, TY_I16, 2, 3, 15),
         ] {
-            b.op(op, ty, pack_ca(ca) | pack_fd(fd) | FLAG_REG_ONLY_D, s, s, imm);
+            b.op(op, ty, pack_ca(ca) | ro(fd), s, s, imm);
         }
         b.op(OP_RET, TY_I8, 1, 0, 0, 0);
-        b.finish();
-        set_pro(&mut ms, start, None, 4, 0);
-        t.exact_words(&ms, "w37", 28);
-    }
+    });
 
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 512, funcs: 4, blocks: 64 }).unwrap();
     let (write, msg, main) = (m.import("_write"), m.add_rodata(b"ok\n", 1), m.declare_func());

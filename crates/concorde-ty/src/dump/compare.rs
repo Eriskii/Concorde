@@ -228,26 +228,22 @@ pub fn compare(
                 continue;
             }
             st.wrong += 1;
-            let cand = rest.next();
-            match cand {
+            let mut record_wrong = |field: &str, msg: String| {
+                let e = ag.wrong_fields.entry(format!("{}.{field}", r.tag)).or_default();
+                e.0 += 1;
+                if e.1.len() < samples {
+                    e.1.push(msg);
+                }
+            };
+            match rest.next() {
                 Some(cand) => {
                     for ((k, a), (_, b)) in mine.iter().zip(cand.iter()) {
                         if a != b {
-                            let e = ag.wrong_fields.entry(format!("{}.{}", r.tag, k)).or_default();
-                            e.0 += 1;
-                            if e.1.len() < samples {
-                                e.1.push(format!("{}: ours `{a}` oracle `{b}`", r.key));
-                            }
+                            record_wrong(k, format!("{}: ours `{a}` oracle `{b}`", r.key));
                         }
                     }
                 }
-                None => {
-                    let e = ag.wrong_fields.entry(format!("{}.(extra record)", r.tag)).or_default();
-                    e.0 += 1;
-                    if e.1.len() < samples {
-                        e.1.push(format!("{}: ours `{}` oracle none", r.key, line));
-                    }
-                }
+                None => record_wrong("(extra record)", format!("{}: ours `{line}` oracle none", r.key)),
             }
         }
     }

@@ -3,10 +3,30 @@
 use rustc_abi::ExternAbi;
 use rustc_hir::Safety;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, Const, ConstKind, GenericArg, GenericArgKind, Region, Ty, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{
+    self, Const, ConstKind, GenericArg, GenericArgKind, Region, Ty, TyCtxt, TypeFoldable, TypeVisitableExt,
+};
 
 use super::ctx::Cx;
 use super::defpath::{def_path, name_of};
+
+/// Whether `v` is fully concrete (no params, inference vars, placeholders, escaping bound vars, or errors).
+pub fn is_concrete<'tcx, T: TypeVisitableExt<TyCtxt<'tcx>>>(v: T) -> bool {
+    !(v.has_param() || v.has_infer() || v.has_placeholders() || v.has_escaping_bound_vars() || v.references_error())
+}
+
+/// Normalizes `v` in `TypingEnv::fully_monomorphized()`, erasing regions.
+pub fn norm_mono<'tcx, T: TypeFoldable<TyCtxt<'tcx>>>(tcx: TyCtxt<'tcx>, v: T) -> Option<T> {
+    tcx.try_normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), ty::Unnormalized::new_wip(v)).ok()
+}
+
+pub fn closure_kind_str(k: ty::ClosureKind) -> &'static str {
+    match k {
+        ty::ClosureKind::Fn => "Fn",
+        ty::ClosureKind::FnMut => "FnMut",
+        ty::ClosureKind::FnOnce => "FnOnce",
+    }
+}
 
 pub struct TyPrinter<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -75,6 +95,39 @@ impl<'tcx> TyPrinter<'tcx> {
             self.arg(*a);
         }
         self.w(close);
+    }
+
+    pub fn term(&mut self, t: ty::Term<'tcx>) {
+        match t.kind() {
+            ty::TermKind::Ty(t) => self.ty(t),
+            ty::TermKind::Const(c) => self.konst(c),
+        }
+    }
+
+    pub fn fn_sig_parts(
+        &mut self,
+        safety: Safety,
+        abi: ExternAbi,
+        inputs: &[Ty<'tcx>],
+        c_variadic: bool,
+        output: Ty<'tcx>,
+    ) {
+        if safety == Safety::Unsafe {
+            self.w("unsafe ");
+        }
+        if abi != ExternAbi::Rust {
+            self.w(&format!("extern \"{}\" ", abi.as_str()));
+        }
+        self.w("fn(");
+        self.ty_list(inputs);
+        if c_variadic {
+            self.w(if inputs.is_empty() { "..." } else { ", ..." });
+        }
+        self.w(")");
+        if !output.is_unit() {
+            self.w(" -> ");
+            self.ty(output);
+        }
     }
 
     pub fn arg(&mut self, a: GenericArg<'tcx>) {
@@ -159,24 +212,8 @@ impl<'tcx> TyPrinter<'tcx> {
                 if self.regions {
                     self.binder_vars(sig.bound_vars());
                 }
-                if hdr.safety() == Safety::Unsafe {
-                    self.w("unsafe ");
-                }
-                let abi = hdr.abi();
-                if abi != ExternAbi::Rust {
-                    self.w(&format!("extern \"{}\" ", abi.as_str()));
-                }
                 let sig = sig.skip_binder();
-                self.w("fn(");
-                self.ty_list(sig.inputs());
-                if hdr.c_variadic() {
-                    self.w(if sig.inputs().is_empty() { "..." } else { ", ..." });
-                }
-                self.w(")");
-                if !sig.output().is_unit() {
-                    self.w(" -> ");
-                    self.ty(sig.output());
-                }
+                self.fn_sig_parts(hdr.safety(), hdr.abi(), sig.inputs(), hdr.c_variadic(), sig.output());
             }
             ty::UnsafeBinder(_) => self.w("{unsafe-binder}"),
             ty::Dynamic(preds, r) => {
@@ -199,10 +236,7 @@ impl<'tcx> TyPrinter<'tcx> {
                         let mut sub = TyPrinter { tcx: self.tcx, regions: self.regions, out: String::new() };
                         sub.w(&name_of(self.tcx, b.def_id));
                         sub.w(" = ");
-                        match b.term.kind() {
-                            ty::TermKind::Ty(t) => sub.ty(t),
-                            ty::TermKind::Const(c) => sub.konst(c),
-                        }
+                        sub.term(b.term);
                         binds.push(sub.out);
                     }
                     binds.sort();
@@ -271,34 +305,16 @@ impl<'tcx> TyPrinter<'tcx> {
 
     fn alias(&mut self, a: ty::AliasTy<'tcx>) {
         match a.kind {
-            ty::AliasTyKind::Projection { def_id } => {
-                // `<Self as Trait<Args>>::Name<OwnArgs>`; the trait's args are the first `n` of the projection's.
-                let tcx = self.tcx;
-                let trait_id = tcx.parent(def_id);
-                let n = tcx.generics_of(trait_id).count();
-                let (head, own) = a.args.split_at(n.min(a.args.len()));
-                self.w("<");
-                if let Some(s) = head.first() {
-                    self.arg(*s);
-                }
-                self.w(" as ");
-                self.def_args(trait_id, head.get(1..).unwrap_or(&[]));
-                self.w(">::");
-                self.w(&name_of(tcx, def_id));
-                self.arg_list(own, "<", ">");
-            }
-            ty::AliasTyKind::Inherent { def_id } => {
-                self.w("{inherent ");
-                self.def_args(def_id, a.args);
-                self.w("}");
-            }
-            ty::AliasTyKind::Free { def_id } => {
-                self.w("{alias ");
-                self.def_args(def_id, a.args);
-                self.w("}");
-            }
-            ty::AliasTyKind::Opaque { def_id } => {
-                self.w("{opaque ");
+            ty::AliasTyKind::Projection { def_id } => self.projection(def_id, a.args),
+            ty::AliasTyKind::Inherent { def_id }
+            | ty::AliasTyKind::Free { def_id }
+            | ty::AliasTyKind::Opaque { def_id } => {
+                let tag = match a.kind {
+                    ty::AliasTyKind::Inherent { .. } => "inherent",
+                    ty::AliasTyKind::Free { .. } => "alias",
+                    _ => "opaque",
+                };
+                self.w(&format!("{{{tag} "));
                 self.def_args(def_id, a.args);
                 self.w("}");
             }
@@ -363,11 +379,7 @@ impl<'tcx> TyPrinter<'tcx> {
 
     /// The value of a const that mentions no generic params, if it evaluates.
     fn evaluate(&self, c: Const<'tcx>) -> Option<ty::Value<'tcx>> {
-        if c.has_non_region_param() {
-            return None;
-        }
-        let env = ty::TypingEnv::fully_monomorphized();
-        self.tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(c)).ok()?.try_to_value()
+        (!c.has_non_region_param()).then(|| norm_mono(self.tcx, c)?.try_to_value()).flatten()
     }
 
     /// A scalar const value in Rust syntax; anything structured prints as `{const-value}`.

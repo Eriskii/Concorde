@@ -330,12 +330,8 @@ pub const CTL_WORDS: usize = (CTL_USED0 + 2 * CTL_SLOTS) as usize;
 
 /// `UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * range`, at most `UNIT_FUEL_MAX` (`range` wraps like the shader's `end - pos`).
 pub const fn unit_fuel(range: u32) -> u32 {
-    let r = if range > (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN {
-        (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN
-    } else {
-        range
-    };
-    UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * r
+    let cap = (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN;
+    UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * if range > cap { cap } else { range }
 }
 
 /// `unit_fuel` without the cap, for a unit that is a whole file on a CPU thread (`cpu::FileParser`): the cap bounds a
@@ -351,50 +347,33 @@ pub const CHUNK: u32 = 16;
 pub fn msl_defs() -> String {
     let mut s = Op::msl_defs();
     s.push_str(&Look::msl_defs());
-    let errs = [
-        ("STACK", ERR_STACK),
-        ("POOL", ERR_POOL),
-        ("QUEUE", ERR_QUEUE),
-        ("EMPTY_NODE", ERR_EMPTY_NODE),
-        ("EOF_NODE", ERR_EOF_NODE),
-        ("SKIPG", ERR_SKIPG),
-        ("ENTER", ERR_ENTER),
-        ("EXIT", ERR_EXIT),
-        ("SKIPX", ERR_SKIPX),
-        ("WRAP", ERR_WRAP),
-        ("FUEL", ERR_FUEL),
-    ];
-    for (n, v) in errs {
+    for (n, v) in [
+        ("STACK", ERR_STACK), ("POOL", ERR_POOL), ("QUEUE", ERR_QUEUE), ("EMPTY_NODE", ERR_EMPTY_NODE),
+        ("EOF_NODE", ERR_EOF_NODE), ("SKIPG", ERR_SKIPG), ("ENTER", ERR_ENTER), ("EXIT", ERR_EXIT),
+        ("SKIPX", ERR_SKIPX), ("WRAP", ERR_WRAP), ("FUEL", ERR_FUEL),
+    ] {
         s.push_str(&format!("#define ERR_{n} {v}u\n"));
     }
     s.push_str(&format!(
         "#define SETID_PATHSEG {SET_PATHSEG}u\n#define SETID_RANGE_OPS {SET_RANGE_OPS}u\n\
-         #define SETID_ITEM_START {SET_ITEM_START}u\n#define SETID_STMT_AFTER_BRACE {SET_STMT_AFTER_BRACE}u\n"
-    ));
-    s.push_str(&format!(
-        "#define ENTRY_FILE {ENTRY_FILE}u\n#define ENTRY_ITEMS {ENTRY_ITEMS}u\n#define CHUNK {CHUNK}u\n"
-    ));
-    s.push_str(&format!(
-        "#define BODY_KIND_FIRST {}u\n#define BODY_KIND_LAST {}u\n#define ENTRY_BODY_BASE {ENTRY_BODY_BASE}u\n",
-        crate::ast::FN_BODY,
-        crate::ast::CONST_ARG
-    ));
-    s.push_str("#define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n#define CTL_FUEL 4\n#define CTL_POOL 5\n");
-    s.push_str("#define CTL_LVLMAX 6\n#define CTL_PATH 7\n#define CTL_CHAIN 8\n");
-    s.push_str(&format!("#define CTL_USED0 {CTL_USED0}u\n#define CTL_SLOTS {CTL_SLOTS}u\n"));
-    s.push_str(&format!(
-        "#define UNIT_FUEL_BASE {UNIT_FUEL_BASE}u\n#define UNIT_FUEL_PER_TOKEN {UNIT_FUEL_PER_TOKEN}u\n\
-         #define UNIT_FUEL_MAX {UNIT_FUEL_MAX}u\n#define UNIT_FUEL_FREE {UNIT_FUEL_FREE}u\n#define WALK_FREE {WALK_FREE}u\n\
-         #define UNIT_FUEL_CHUNK {UNIT_FUEL_CHUNK}u\n\
-         #define WALK_CHUNK {WALK_CHUNK}u\n#define REC_WALK_MAX {REC_WALK_MAX}u\n#define PATH_MAX {PATH_MAX}u\n"
-    ));
-    s.push_str(&format!("#define JT_RET {JT_RET}u\n"));
-    s.push_str(&format!(
-        "#define ENTRY_ELSE {ENTRY_ELSE}u\n#define ENTRY_STMTS {ENTRY_STMTS}u\n#define ENTRY_ELEMS {ENTRY_ELEMS}u\n\
+         #define SETID_ITEM_START {SET_ITEM_START}u\n#define SETID_STMT_AFTER_BRACE {SET_STMT_AFTER_BRACE}u\n\
+         #define ENTRY_FILE {ENTRY_FILE}u\n#define ENTRY_ITEMS {ENTRY_ITEMS}u\n#define CHUNK {CHUNK}u\n\
+         #define BODY_KIND_FIRST {}u\n#define BODY_KIND_LAST {}u\n#define ENTRY_BODY_BASE {ENTRY_BODY_BASE}u\n\
+         #define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n\
+         #define CTL_FUEL 4\n#define CTL_POOL 5\n#define CTL_LVLMAX 6\n#define CTL_PATH 7\n#define CTL_CHAIN 8\n\
+         #define CTL_USED0 {CTL_USED0}u\n#define CTL_SLOTS {CTL_SLOTS}u\n\
+         #define UNIT_FUEL_BASE {UNIT_FUEL_BASE}u\n#define UNIT_FUEL_PER_TOKEN {UNIT_FUEL_PER_TOKEN}u\n\
+         #define UNIT_FUEL_MAX {UNIT_FUEL_MAX}u\n#define UNIT_FUEL_FREE {UNIT_FUEL_FREE}u\n\
+         #define WALK_FREE {WALK_FREE}u\n#define UNIT_FUEL_CHUNK {UNIT_FUEL_CHUNK}u\n\
+         #define WALK_CHUNK {WALK_CHUNK}u\n#define REC_WALK_MAX {REC_WALK_MAX}u\n#define PATH_MAX {PATH_MAX}u\n\
+         #define JT_RET {JT_RET}u\n\
+         #define ENTRY_ELSE {ENTRY_ELSE}u\n#define ENTRY_STMTS {ENTRY_STMTS}u\n#define ENTRY_ELEMS {ENTRY_ELEMS}u\n\
          #define ENTRY_ARMS {ENTRY_ARMS}u\n#define ENTRY_FIELDS {ENTRY_FIELDS}u\n\
          #define ENTRY_PAT {ENTRY_PAT}u\n#define ENTRY_TYPE {ENTRY_TYPE}u\n\
          #define CTX_MINP_MASK {CTX_MINP_MASK}u\n#define CTX_NOSTRUCT {CTX_NOSTRUCT}u\n#define CTX_STMT {CTX_STMT}u\n\
-         #define CTX_INLINE {CTX_INLINE}u\n#define CTX_TOP {CTX_TOP}u\n#define CTX_ARM {CTX_ARM}u\n"
+         #define CTX_INLINE {CTX_INLINE}u\n#define CTX_TOP {CTX_TOP}u\n#define CTX_ARM {CTX_ARM}u\n",
+        crate::ast::FN_BODY,
+        crate::ast::CONST_ARG,
     ));
     s.push_str(&crate::ast::msl_defs());
     s

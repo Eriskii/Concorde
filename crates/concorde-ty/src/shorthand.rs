@@ -1,11 +1,6 @@
-//! CPU twin of the trait refs the associated type shorthand builds (GPU safety rule 0): the `[Self, args..]` list of
-//! the trait that owns the item of a type-relative or qualified path (`ty_step_a`, `shaders/lower.metal`, `mode != 0`:
-//! `<T as Tr<..>>::Name`, `P::Name`, `Self::Name`) and of a projection bound (`put_projection`, `shaders/preds.metal`:
-//! `P: Tr<.., Name = X>`), through the supertrait hops. In the kernels' shape: per argument a walk back through the
-//! hops to the argument of the starting ref it is; the arguments are read where they are, never copied into an array
-//! (the kernels had arrays of 16, and a trait ref with more arguments lost the rest without a word). The same loops
-//! count the same fuel sites (`inst::Steps`). `compare` runs it over every shorthand W node of a lowering and checks the
-//! kernel's alias types (`tests/shorthand.rs`: a 20-argument trait, and the std graph).
+//! CPU twin of associated-type shorthand trait refs (`shaders/lower.metal` `ty_step_a`, `shaders/preds.metal`
+//! `put_projection`; GPU safety rule 0): walks supertrait hops per argument without fixed-size arrays, counting fuel
+//! sites (`inst::Steps`), and checks GPU alias outputs in `compare` (`tests/shorthand.rs`).
 
 use crate::consts::{CONST_TAG, NONE, UNSET, ck, err, op, tf, tk, ty};
 use crate::inst::Steps;

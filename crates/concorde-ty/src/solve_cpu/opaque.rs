@@ -5,7 +5,7 @@
 
 use super::goal::*;
 use super::solver::Solver;
-use crate::consts::{CONST_TAG, UNSET, pk, tf, tk};
+use crate::consts::{pk, tf, tk};
 
 impl Solver<'_> {
     /// `env` extended with the bounds of the opaque types in `elems`, a goal's canonical arguments. An env made for
@@ -17,21 +17,17 @@ impl Solver<'_> {
             return env;
         }
         let mut ops: Vec<u32> = vec![];
-        let mut stack: Vec<u32> = elems.to_vec();
-        let mut kids = vec![];
-        let mut seen = 0;
-        while let Some(x) = stack.pop() {
+        let mut seen = 0u32;
+        self.tcx.visit_nodes(elems, tf::HAS_OPAQUE, |tcx, x| {
             seen += 1;
-            if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.tcx.flags(x) & tf::HAS_OPAQUE == 0 || seen > 4096 {
-                continue;
+            if seen > 4096 {
+                return true;
             }
-            if self.tcx.kind(x) == tk::ALIAS_OPAQUE && !ops.contains(&x) {
+            if tcx.kind(x) == tk::ALIAS_OPAQUE {
                 ops.push(x);
             }
-            kids.clear();
-            self.tcx.kids(x, &mut kids);
-            stack.extend(kids.iter().copied());
-        }
+            false
+        });
         if ops.is_empty() {
             return env;
         }
@@ -42,6 +38,11 @@ impl Solver<'_> {
             return e;
         }
         let mut clauses = super::solver::env_clauses(self.table.envs, &self.envs, env).to_vec();
+        let push = |clauses: &mut Vec<Clause>, c: Clause| {
+            if !clauses.contains(&c) {
+                clauses.push(c);
+            }
+        };
         for o in ops {
             let e = self.tcx.ent(o);
             let args = self.tcx.list(e[2]).to_vec();
@@ -55,24 +56,16 @@ impl Solver<'_> {
                         let sub = self.tcx.subst_all(&el, &args);
                         for (t, a2) in self.elaborate(pr.b, &sub) {
                             let l = self.tcx.intern_list(&a2);
-                            let c = Clause::Trait { trait_def: t, args: l };
-                            if !clauses.contains(&c) {
-                                clauses.push(c);
-                            }
-                            // The bindings of the supertrait bounds, as for a where-clause (`env.rs`): `-> &impl
-                            // ByteSlice` with `trait ByteSlice: Deref<Target = [u8]>` derefs to `[u8]` (zerocopy).
+                            push(&mut clauses, Clause::Trait { trait_def: t, args: l });
+                            // Supertrait projection bindings (`-> &impl ByteSlice` where `ByteSlice: Deref<Target = [u8]>`).
                             for c in self.super_projs(t, &a2) {
-                                if !clauses.contains(&c) {
-                                    clauses.push(c);
-                                }
+                                push(&mut clauses, c);
                             }
                         }
                     }
                     pk::PROJ => {
-                        if let Some(c) = self.proj_clause(pr, &args)
-                            && !clauses.contains(&c)
-                        {
-                            clauses.push(c);
+                        if let Some(c) = self.proj_clause(pr, &args) {
+                            push(&mut clauses, c);
                         }
                     }
                     _ => {}

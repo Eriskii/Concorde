@@ -1,6 +1,8 @@
 //! `typeck`: per body, the type of every expression and pattern, callee resolutions with generic args,
 //! adjustments, closure kinds and captures. Read straight from `TypeckResults`.
 
+use rustc_abi::ExternAbi;
+use rustc_hir::Safety;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::LocalDefId;
 use rustc_hir::{ExprKind, HirId, ItemLocalId, Node, PatKind};
@@ -11,6 +13,7 @@ use super::ctx::Cx;
 use super::defpath::{def_path, kind_str};
 use super::nodes::node_label;
 use super::out::Sink;
+use super::ty::closure_kind_str;
 
 /// All typeck roots (fns, consts, statics, anon consts; closures belong to their root).
 fn roots(cx: &Cx<'_>) -> Vec<LocalDefId> {
@@ -91,28 +94,17 @@ fn body_dump(cx: &Cx<'_>, s: &mut Sink, root: LocalDefId) {
                 closures.push(d);
             }
             let c = args.as_closure();
-            let kind = match c.kind() {
-                ty::ClosureKind::Fn => "Fn",
-                ty::ClosureKind::FnMut => "FnMut",
-                ty::ClosureKind::FnOnce => "FnOnce",
-            };
+            let kind = closure_kind_str(c.kind());
             let sig = c.sig().skip_binder();
             let inputs: Vec<Ty<'_>> = match sig.inputs()[0].kind() {
                 ty::Tuple(ts) => ts.iter().collect(),
                 _ => vec![sig.inputs()[0]],
             };
             let mut p = cx.printer(false);
-            p.out.push_str("fn(");
-            p.ty_list(&inputs);
-            p.out.push(')');
-            if !sig.output().is_unit() {
-                p.out.push_str(" -> ");
-                p.ty(sig.output());
-            }
+            p.fn_sig_parts(Safety::Safe, ExternAbi::Rust, &inputs, false, sig.output());
             s.rec("closure", &key, &[("def", &def_path(tcx, d)), ("kind", kind), ("sig", &p.out)]);
         }
-        let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
-        s.rec(tag, &key, &f);
+        s.rec_owned(tag, &key, &f);
 
         if let Some((dk, did)) = callee_res(results, node, id) {
             let args = results.node_args_opt(id).map(|a| cx.args(a)).unwrap_or_default();

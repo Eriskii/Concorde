@@ -112,40 +112,7 @@ fn define_pats(a: &mut Asm, g: &G) {
     a.close();
     a.ret();
     a.bind(q);
-    a.open(k::PAT_PATH);
-    a.flag(k::F_QSELF);
-    a.adv();
-    a.call(r.ty);
-    a.when(s.kw_as, |a| {
-        a.adv();
-        a.when(s.cc, |a| {
-            a.flag(k::F_GLOBAL);
-            a.adv();
-        });
-        let (top, more, done) = (a.label(), a.label(), a.label());
-        a.bind(top);
-        a.call(r.path_seg_ty);
-        a.cntinc();
-        a.if_((s.cc, s.pathseg), more);
-        a.jmp(done);
-        a.bind(more);
-        a.adv();
-        a.jmp(top);
-        a.bind(done);
-    });
-    a.exp(s.gt);
-    a.paycnt();
-    a.exp(s.cc);
-    let (top, more, done) = (a.label(), a.label(), a.label());
-    a.bind(top);
-    a.call(r.path_seg_mod);
-    a.if_((s.cc, s.pathseg), more);
-    a.jmp(done);
-    a.bind(more);
-    a.adv();
-    a.jmp(top);
-    a.bind(done);
-    a.close();
+    super::types::qpath_with(a, g, k::PAT_PATH, r.path_seg_ty, r.path_seg_mod);
     a.ret();
 
     // pat_single
@@ -191,29 +158,7 @@ fn define_pats(a: &mut Asm, g: &G) {
     a.ret();
     // tuple or parenthesized
     a.bind(tuple);
-    a.open(k::PAT_TUPLE);
-    a.enter();
-    let (end, tup, paren) = (a.label(), a.label(), a.label());
-    a.if_(s.eof, end);
-    a.call(r.pat);
-    a.if_(s.comma, tup);
-    a.jmp(paren);
-    a.bind(tup);
-    a.adv();
-    let (top, done) = (a.label(), a.label());
-    a.bind(top);
-    a.if_(s.eof, done);
-    a.call(r.pat);
-    a.ifn(s.comma, done);
-    a.adv();
-    a.jmp(top);
-    a.bind(done);
-    a.jmp(end);
-    a.bind(paren);
-    a.setk(k::PAT_PAREN);
-    a.bind(end);
-    a.exit();
-    a.close();
+    super::tuple_or_paren(a, g, k::PAT_TUPLE, k::PAT_PAREN, r.pat);
     a.ret();
     a.bind(slice);
     a.open(k::PAT_SLICE);

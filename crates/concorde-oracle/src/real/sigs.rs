@@ -98,40 +98,15 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
         match kind {
             DefKind::Struct | DefKind::Union | DefKind::Enum => {
                 let adt = tcx.adt_def(id);
-                let r = adt.repr();
-                let mut repr = Vec::new();
-                if r.c() {
-                    repr.push("C".to_string());
-                }
-                if r.transparent() {
-                    repr.push("transparent".into());
-                }
-                if let Some(p) = r.pack {
-                    repr.push(format!("packed({})", p.bytes()));
-                }
-                if let Some(a) = r.align {
-                    repr.push(format!("align({})", a.bytes()));
-                }
-                if r.simd() {
-                    repr.push("simd".into());
-                }
-                match r.int {
-                    Some(rustc_abi::IntegerType::Pointer(signed)) => {
-                        repr.push(if signed { "isize" } else { "usize" }.to_string())
-                    }
-                    Some(rustc_abi::IntegerType::Fixed(i, signed)) => {
-                        repr.push(format!("{}{}", if signed { 'i' } else { 'u' }, i.size().bits()))
-                    }
-                    None => {}
-                }
+                let repr = super::layout_ty::repr_text(&adt.repr(), false);
                 s.rec(
                     "adt",
                     &path,
                     &[
-                        ("kind", &k),
+                        ("kind", k.as_str()),
                         ("vis", &vis),
                         ("params", &params),
-                        ("repr", &repr.join(",")),
+                        ("repr", &repr),
                         ("variants", &adt.variants().len().to_string()),
                     ],
                 );
@@ -184,8 +159,7 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
                 if kind == DefKind::AssocFn {
                     f.extend(cx.assoc_fields(id));
                 }
-                let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
-                s.rec(&k, &path, &f);
+                s.rec_owned(&k, &path, &f);
                 preds(cx, &mut s, id, &path);
             }
             DefKind::Impl { of_trait } => {
@@ -237,8 +211,7 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
                 let ty = if cx.assoc_has_type(id) { cx.type_of_str(id) } else { String::new() };
                 let mut f: Vec<(&str, String)> = vec![("ty", ty), ("params", params), ("vis", vis)];
                 f.extend(cx.assoc_fields(id));
-                let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
-                s.rec("assoc_ty", &path, &f);
+                s.rec_owned("assoc_ty", &path, &f);
                 preds(cx, &mut s, id, &path);
                 if tcx.associated_item(id).container == AssocContainer::Trait {
                     for (c, _) in tcx.explicit_item_bounds(id).skip_binder() {
@@ -252,16 +225,14 @@ pub fn dump(cx: &Cx<'_>) -> Sink {
                 }
             }
             DefKind::Const { .. } | DefKind::Static { .. } | DefKind::AssocConst { .. } => {
-                let assoc = kind == (DefKind::AssocConst { is_type_const: false })
-                    || matches!(kind, DefKind::AssocConst { .. });
+                let assoc = matches!(kind, DefKind::AssocConst { .. });
                 let ty = if !assoc || cx.assoc_has_type(id) { cx.type_of_str(id) } else { String::new() };
                 let mut f: Vec<(&str, String)> = vec![("ty", ty), ("vis", vis)];
                 if assoc {
                     f.push(("params", params));
                     f.extend(cx.assoc_fields(id));
                 }
-                let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
-                s.rec(&k, &path, &f);
+                s.rec_owned(&k, &path, &f);
             }
             _ => {}
         }

@@ -564,10 +564,7 @@ impl Fx<'_, '_, '_> {
                 self.enter(done);
                 Ok(self.load_v(res, &rtl))
             }
-            _ => {
-                let _ = tk::BOOL;
-                Err(format!("intrinsic `{name}` is not supported yet"))
-            }
+            _ => Err(format!("intrinsic `{name}` is not supported yet")),
         }
     }
 
@@ -589,8 +586,7 @@ impl Fx<'_, '_, '_> {
             "minimum_number_nsz" | "minnum" => Some(false),
             _ => None,
         } {
-            let a = self.sc(vals[0].0, fty)?;
-            let b = self.sc(vals[1].0, fty)?;
+            let (a, b) = (self.sc(vals[0].0, fty)?, self.sc(vals[1].0, fty)?);
             return Ok(Some(V::Sc(self.lane_fmax(max, fty, a, b), fty)));
         }
         let c = match base.trim_end_matches('_') {
@@ -603,8 +599,7 @@ impl Fx<'_, '_, '_> {
             "round_ties_even" => "rint",
             "powi" => {
                 let imp = self.import_c(if fty == TY_F64 { "__powidf2" } else { "__powisf2" });
-                let x = self.sc(vals[0].0, fty)?;
-                let n = self.sc(vals[1].0, TY_I32)?;
+                let (x, n) = (self.sc(vals[0].0, fty)?, self.sc(vals[1].0, TY_I32)?);
                 self.b.op(OP_ARGF, fty, 0, 0, x, 0);
                 self.b.op(OP_ARG, TY_I32, 0, 0, n, 0);
                 self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
@@ -614,16 +609,8 @@ impl Fx<'_, '_, '_> {
             }
             _ => return Ok(None),
         };
-        let sym = format!("{c}{}", if fty == TY_F32 { "f" } else { "" });
-        let imp = self.import_c(&sym);
-        for (i, &(v, _)) in vals.iter().enumerate() {
-            let s = self.sc(v, fty)?;
-            self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);
-        }
-        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
-        let d = self.tmp(fty);
-        self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
-        Ok(Some(V::Sc(d, fty)))
+        let args: Vec<_> = vals.iter().map(|&(v, _)| self.sc(v, fty)).collect::<R<_>>()?;
+        Ok(Some(V::Sc(self.lane_libm(c, fty, &args), fty)))
     }
 
     /// `core::intrinsics::atomic_*`: every ordering is lowered as sequentially consistent (stronger than asked, the

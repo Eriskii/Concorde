@@ -11,7 +11,7 @@ use concorde_layout::tycx::Kind;
 
 impl Fx<'_, '_, '_> {
     /// `(element type, lanes)` of a vector or array type.
-    fn vec_shape(&mut self, t: u32) -> R<(u32, u64)> {
+    pub(crate) fn vec_shape(&mut self, t: u32) -> R<(u32, u64)> {
         match self.cx.kind_of(t) {
             Kind::Array(e, Some(n)) => return Ok((e, n)),
             Kind::Adt(_) => {}
@@ -36,7 +36,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// A per-lane call of the libm function `c` (`floor`, `fmax`, ..; the `f` suffix added for `f32` lanes).
-    fn lane_libm(&mut self, c: &str, fty: u8, args: &[Slot]) -> Slot {
+    pub(crate) fn lane_libm(&mut self, c: &str, fty: u8, args: &[Slot]) -> Slot {
         let imp = self.import_c(&format!("{c}{}", if fty == TY_F32 { "f" } else { "" }));
         for (i, &s) in args.iter().enumerate() {
             self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);

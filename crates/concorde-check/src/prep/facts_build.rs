@@ -10,6 +10,44 @@ use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
+/// Runs `f` over `slice` in up to `max_pieces` scoped threads (first chunk on the calling thread) when
+/// `slice.len() >= min_len && max_pieces > 1`.
+pub(super) fn par_chunks<T: Sync, R: Send>(
+    slice: &[T],
+    max_pieces: usize,
+    min_len: usize,
+    f: impl Fn(&[T]) -> R + Sync,
+) -> Vec<R> {
+    let pieces = max_pieces.max(1);
+    if slice.len() < min_len || pieces == 1 {
+        return vec![f(slice)];
+    }
+    let per = slice.len().div_ceil(pieces);
+    let f_ref = &f;
+    std::thread::scope(|sc| {
+        let mut it = slice.chunks(per);
+        let first = it.next().unwrap();
+        let hs: Vec<_> = it.map(|ch| sc.spawn(move || f_ref(ch))).collect();
+        let mut out = Vec::with_capacity(pieces);
+        out.push(f_ref(first));
+        out.extend(hs.into_iter().map(|h| h.join().expect("par_chunks worker")));
+        out
+    })
+}
+
+/// Iterates direct children of AST node `node` in a flat preorder arena (`size` array).
+fn ast_kids(size: &[u32], node: u32) -> impl Iterator<Item = u32> + '_ {
+    let mut ch = node + 1;
+    let end = node + size[node as usize];
+    std::iter::from_fn(move || {
+        (ch < end).then(|| {
+            let cur = ch;
+            ch += size[cur as usize].max(1);
+            cur
+        })
+    })
+}
+
 /// `(own, total)` generics counts of def `p` from the collected tables (what `SWorld::build` records).
 fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
     let node = d.defs[p as usize].node;
@@ -109,23 +147,15 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
                 f.variants.entry(def.parent).or_default().push(id);
             }
             // Lifetime parameters of types and traits (`type_name` prints them as `'_`).
-            if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE {
-                let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
-                while ch < end {
-                    if concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS {
-                        let (mut g, gend) = (ch + 1, ch + size[ch as usize]);
-                        let mut n = 0u8;
-                        while g < gend {
-                            n += (concorde_syntax::ast::kind_of(head[g as usize])
-                                == concorde_syntax::ast::LIFETIME_PARAM) as u8;
-                            g += size[g as usize].max(1);
-                        }
-                        if n > 0 {
-                            f.lifetimes.insert(id, n);
-                        }
-                        break;
-                    }
-                    ch += size[ch as usize].max(1);
+            if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE
+                && let Some(gn) = ast_kids(size, def.node)
+                    .find(|&ch| concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS)
+            {
+                let n = ast_kids(size, gn)
+                    .filter(|&g| concorde_syntax::ast::kind_of(head[g as usize]) == concorde_syntax::ast::LIFETIME_PARAM)
+                    .count() as u8;
+                if n > 0 {
+                    f.lifetimes.insert(id, n);
                 }
             }
             if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
@@ -137,41 +167,27 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
                 let own_off = total.saturating_sub(own);
                 let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
                 f.param_index.insert(id, own_off + self_off + pos);
+                let is_ty_kind = |kd| (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd);
                 if def.kind == dk::CONST_PARAM {
                     f.const_params.entry(p).or_default().push(own_off + self_off + pos);
-                    if def.node != NONE {
-                        let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
-                        while ch < end {
-                            let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
-                            if (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd) {
-                                if let Some(t) = d.out_of(ch) {
-                                    f.const_param_ty.insert(id, t);
-                                }
-                                break;
-                            }
-                            ch += size[ch as usize].max(1);
-                        }
+                    if def.node != NONE
+                        && let Some(ch) = ast_kids(size, def.node)
+                            .find(|&ch| is_ty_kind(concorde_syntax::ast::kind_of(head[ch as usize])))
+                        && let Some(t) = d.out_of(ch)
+                    {
+                        f.const_param_ty.insert(id, t);
                     }
                 }
-                if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM)
-                    && def.node != NONE
+                if def.node != NONE
                     && concorde_syntax::ast::flags_of(head[def.node as usize]) & concorde_syntax::ast::F_HAS_DEFAULT != 0
                 {
-                    let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
-                    let mut last = NONE;
-                    while ch < end {
-                        let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
-                        let is_default = if def.kind == dk::CONST_PARAM {
-                            kd == concorde_syntax::ast::CONST_ARG
-                        } else {
-                            (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd)
-                        };
-                        if is_default {
-                            last = ch;
-                        }
-                        ch += size[ch as usize].max(1);
-                    }
-                    if last != NONE
+                    let last = ast_kids(size, def.node)
+                        .filter(|&ch| {
+                            let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
+                            if def.kind == dk::CONST_PARAM { kd == concorde_syntax::ast::CONST_ARG } else { is_ty_kind(kd) }
+                        })
+                        .last();
+                    if let Some(last) = last
                         && let Some(t) = d.out_of(last)
                     {
                         f.param_default.insert(id, t);
@@ -458,21 +474,7 @@ pub fn stability(d: &Dump<'_>) -> Stability {
         (unst, leg)
     };
     let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
-    let parts: Vec<(Vec<(u32, String)>, Vec<(u32, Vec<u32>)>)> = if d.defs.len() >= 4096 && pieces > 1 {
-        let per = d.defs.len().div_ceil(pieces);
-        let scan_ref = &scan_slice;
-        std::thread::scope(|sc| {
-            let mut it = d.defs.chunks(per);
-            let first = it.next().unwrap();
-            let hs: Vec<_> = it.map(|ch| sc.spawn(move || scan_ref(ch))).collect();
-            let mut out = Vec::with_capacity(pieces);
-            out.push(scan_ref(first));
-            out.extend(hs.into_iter().map(|h| h.join().expect("stability chunk")));
-            out
-        })
-    } else {
-        vec![scan_slice(&d.defs)]
-    };
+    let parts = par_chunks(&d.defs, pieces, 4096, scan_slice);
     let total_unst: usize = parts.iter().map(|p| p.0.len()).sum();
     f.unstable = FxMap::with_capacity_and_hasher(total_unst + total_unst / 4, Default::default());
     let mut any_unstable_trait = false;
@@ -610,15 +612,7 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
         let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
         method_indices_of(impls, assoc.into_iter(), inh_cap, |x| d.defs[x as usize].kind, has_self)
     };
-    let parts: Vec<MethodIndices> = if shards == 1 {
-        vec![shard(0)]
-    } else {
-        std::thread::scope(|sc| {
-            let hs: Vec<_> = (1..shards).map(|s| sc.spawn(move || shard(s))).collect();
-            let first = shard(0);
-            std::iter::once(first).chain(hs.into_iter().map(|h| h.join().expect("method index shard"))).collect()
-        })
-    };
+    let parts = super::bodies::par_index_on(true, shards as usize, shards as usize, |s| shard(s as u32));
     // The shards' lists of one key together, sorted once at the end.
     fn merge_sorted<K: Eq + std::hash::Hash, V: Ord>(dst: &mut FxMap<K, Vec<V>>, src: FxMap<K, Vec<V>>) {
         for (k, v) in src {
@@ -715,19 +709,12 @@ fn has_self_all(defs: &[concorde_resolve::output::Def], head: &[u32], size: &[u3
 
 /// Whether the fn whose item node is `node` takes `self` (`Facts::has_self`): its params' first child.
 fn has_self_param(head: &[u32], size: &[u32], node: u32) -> bool {
-    if node == NONE {
-        return false;
-    }
-    let (mut ch, end) = (node + 1, node + size[node as usize]);
-    while ch < end {
-        if concorde_syntax::ast::kind_of(head[ch as usize]) == k::PARAMS {
-            let first = ch + 1;
-            return first < ch + size[ch as usize]
-                && concorde_syntax::ast::kind_of(head[first as usize]) == k::SELF_PARAM;
-        }
-        ch += size[ch as usize].max(1);
-    }
-    false
+    node != NONE
+        && ast_kids(size, node).any(|ch| {
+            concorde_syntax::ast::kind_of(head[ch as usize]) == k::PARAMS
+                && ch + 1 < ch + size[ch as usize]
+                && concorde_syntax::ast::kind_of(head[(ch + 1) as usize]) == k::SELF_PARAM
+        })
 }
 
 /// The text of every symbol (`Facts::syms`).
@@ -762,19 +749,8 @@ pub type Scopes = FxMap<u32, Vec<u32>>;
 fn has_checked_body_or_const(kind: u32) -> bool {
     matches!(
         kind,
-        dk::FN
-            | dk::ASSOC_FN
-            | dk::CONST
-            | dk::ASSOC_CONST
-            | dk::STATIC
-            | dk::VARIANT
-            | dk::STRUCT
-            | dk::ENUM
-            | dk::UNION
-            | dk::TY_ALIAS
-            | dk::FIELD
-            | dk::IMPL
-            | dk::TRAIT
+        dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::VARIANT
+            | dk::STRUCT | dk::ENUM | dk::UNION | dk::TY_ALIAS | dk::FIELD | dk::IMPL | dk::TRAIT
     )
 }
 
@@ -1130,30 +1106,10 @@ impl ScopeIndex {
             chunk_out
         };
         let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
-        let mut out = Scopes::with_capacity_and_hasher(want.len(), Default::default());
-        if want.len() >= 1024 && pieces > 1 {
-            let want_vec: Vec<u32> = want.into_iter().collect();
-            let per = want_vec.len().div_ceil(pieces);
-            let build_ref = &build_chunk;
-            let parts: Vec<Vec<(u32, Vec<u32>)>> = std::thread::scope(|sc| {
-                let mut it = want_vec.chunks(per);
-                let first = it.next().unwrap();
-                let hs: Vec<_> = it.map(|ch| sc.spawn(move || build_ref(ch))).collect();
-                let mut res = Vec::with_capacity(pieces);
-                res.push(build_ref(first));
-                res.extend(hs.into_iter().map(|h| h.join().expect("scopes chunk")));
-                res
-            });
-            for part in parts {
-                for (m, set) in part {
-                    out.insert(m, set);
-                }
-            }
-        } else {
-            let want_vec: Vec<u32> = want.into_iter().collect();
-            for (m, set) in build_chunk(&want_vec) {
-                out.insert(m, set);
-            }
+        let want_vec: Vec<u32> = want.into_iter().collect();
+        let mut out = Scopes::with_capacity_and_hasher(want_vec.len(), Default::default());
+        for part in par_chunks(&want_vec, pieces, 1024, build_chunk) {
+            out.extend(part);
         }
         out
     }
@@ -1220,12 +1176,6 @@ pub struct BlockUses {
     pub aliases: Vec<(u32, u32, u32)>,
     /// `(owner_def, block, leaf_node)` for block `use` leaves unresolved by the body kernel (resolved via `ScopeIndex`).
     pub unresolved: Vec<(u32, u32, u32)>,
-}
-
-impl BlockUses {
-    fn is_empty(&self) -> bool {
-        self.traits.is_empty() && self.globs.is_empty() && self.aliases.is_empty() && self.unresolved.is_empty()
-    }
 }
 
 pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) -> BlockUses {
@@ -1307,36 +1257,15 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
     };
     let n = br.bodies.len();
     const CHUNK: usize = 256;
-    let pool = concorde_cpu::shared_pool();
-    if n < CHUNK * 2 || pool.threads() <= 1 {
+    let threads = concorde_cpu::shared_pool().threads();
+    if n < CHUNK * 2 || threads <= 1 {
         return scan(0..n);
     }
-    let n_chunks = n.div_ceil(CHUNK);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: std::sync::Mutex<Vec<(usize, BlockUses)>> = std::sync::Mutex::new(Vec::new());
-    let scan_ref = &scan;
-    pool.run_claimed(&|_| {
-        let mut local: Vec<(usize, BlockUses)> = Vec::new();
-        loop {
-            let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if ci >= n_chunks {
-                break;
-            }
-            let lo = ci * CHUNK;
-            let hi = (lo + CHUNK).min(n);
-            let got = scan_ref(lo..hi);
-            if !got.is_empty() {
-                local.push((ci, got));
-            }
-        }
-        if !local.is_empty() {
-            parts.lock().unwrap().extend(local);
-        }
+    let parts = super::bodies::par_index_on(false, n.div_ceil(CHUNK), threads, |ci| {
+        scan(ci * CHUNK..((ci + 1) * CHUNK).min(n))
     });
-    let mut parts = parts.into_inner().unwrap();
-    parts.sort_unstable_by_key(|p| p.0);
     let mut out = BlockUses::default();
-    for (_, p) in parts {
+    for p in parts {
         out.traits.extend(p.traits);
         out.globs.extend(p.globs);
         out.aliases.extend(p.aliases);
@@ -1404,12 +1333,9 @@ mod tests {
         assert_eq!(exp.get(&(5, 2)), Some(&vec![100, 101, 102, 103, 104]));
     }
 
-    /// Regression for `naga::keywords::wgsl::RESERVED_SET`: a module with only `static`/`const`/type items
-    /// (zero `fn` items) must still be included in `fn_modules` so its traits/prelude are in `Facts::scope_traits`.
-    #[test]
-    fn fn_modules_includes_const_static_and_type_modules() {
-        let mk = |kind: u32, module: u32| concorde_resolve::output::Def {
-            id: 0,
+    fn test_def(id: u32, kind: u32, module: u32) -> concorde_resolve::output::Def {
+        concorde_resolve::output::Def {
+            id,
             node: 0,
             kind,
             attrs: 0,
@@ -1419,15 +1345,19 @@ mod tests {
             cidx: NONE,
             krate: 0,
             vis: PUBLIC,
-        };
+        }
+    }
+
+    #[test]
+    fn fn_modules_includes_const_static_and_type_modules() {
         let defs = vec![
-            mk(dk::MOD, 0),
-            mk(dk::STATIC, 1),
-            mk(dk::CONST, 2),
-            mk(dk::VARIANT, 3),
-            mk(dk::STRUCT, 4),
-            mk(dk::FN, 5),
-            mk(dk::EXTERN_CRATE, 6),
+            test_def(0, dk::MOD, 0),
+            test_def(0, dk::STATIC, 1),
+            test_def(0, dk::CONST, 2),
+            test_def(0, dk::VARIANT, 3),
+            test_def(0, dk::STRUCT, 4),
+            test_def(0, dk::FN, 5),
+            test_def(0, dk::EXTERN_CRATE, 6),
         ];
         let mods = fn_modules_of(&defs);
         for m in [1, 2, 3, 4, 5] {
@@ -1439,23 +1369,11 @@ mod tests {
 
     #[test]
     fn lookup_type_entry_matches_entries_last_wins_and_filters_kinds() {
-        let mk = |id: u32, kind: u32| concorde_resolve::output::Def {
-            id,
-            node: 0,
-            kind,
-            attrs: 0,
-            name: 0,
-            parent: NONE,
-            module: 0,
-            cidx: NONE,
-            krate: 0,
-            vis: PUBLIC,
-        };
         let defs = vec![
-            mk(0, dk::MOD),
-            mk(1, dk::TRAIT),
-            mk(2, dk::STRUCT),
-            mk(3, dk::TRAIT_ALIAS),
+            test_def(0, dk::MOD, 0),
+            test_def(1, dk::TRAIT, 0),
+            test_def(2, dk::STRUCT, 0),
+            test_def(3, dk::TRAIT_ALIAS, 0),
         ];
         let sh = 12u32;
         let enc = |c: u32, ns: u32, name: u32| ((c as u64) << (sh + 2)) | ((ns as u64) << sh) | (name as u64);

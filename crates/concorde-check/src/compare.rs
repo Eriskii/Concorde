@@ -54,21 +54,9 @@ fn norm_steps(st: &str) -> Vec<String> {
 fn is_numeric(s: &str) -> bool {
     matches!(
         s,
-        "i8" | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "f16"
-            | "f32"
-            | "f64"
-            | "f128"
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+            | "f16" | "f32" | "f64" | "f128"
     )
 }
 
@@ -134,16 +122,8 @@ fn construct(kd: u16) -> &'static str {
 pub fn comparable(b: &Body, n: u32) -> bool {
     let kd = b.kind[n as usize];
     match kd {
-        k::E_PAREN
-        | k::E_FIELD_INIT
-        | k::STMT_LET
-        | k::STMT_EXPR
-        | k::STMT_SEMI
-        | k::PARAM
-        | k::PARAMS
-        | k::FN
-        | k::ARM => false,
-        k::SELF_PARAM | k::PAT_REST => false,
+        k::E_PAREN | k::E_FIELD_INIT | k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI | k::PARAM
+        | k::PARAMS | k::FN | k::ARM | k::SELF_PARAM | k::PAT_REST => false,
         k::PAT_FIELD => b.fl(n) & k::F_SHORTHAND != 0,
         _ => (k::PAT_WILD..=k::PAT_CONST).contains(&kd) || (k::E_LIT..=k::E_USE).contains(&kd),
     }

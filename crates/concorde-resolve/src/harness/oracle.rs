@@ -12,8 +12,8 @@ use concorde_gpu::MetalContext;
 /// `prim u32`, `self_ty ...`, `err`, `local`, `none`.
 pub fn canon_res(s: &str) -> String {
     let norm_path = |p: &str| -> String {
-        let p = p.trim_end_matches('!');
-        p.split("::")
+        p.trim_end_matches('!')
+            .split("::")
             .map(|seg| match seg.rfind('#') {
                 Some(i) if seg[i + 1..].trim_end_matches('}').bytes().all(|b| b.is_ascii_digit()) => {
                     if seg.starts_with('{') { "{anon}" } else { &seg[..i] }
@@ -28,13 +28,13 @@ pub fn canon_res(s: &str) -> String {
         if kind == "ctor" {
             // def:ctor:struct:fn:PATH::{constructor#0}
             let mut it = path.splitn(3, ':');
-            let (what, _how, p) = (it.next().unwrap_or(""), it.next(), it.next().unwrap_or(""));
-            let p = p.rsplit_once("::{constructor").map(|x| x.0).unwrap_or(p);
+            let (what, _, p) = (it.next().unwrap_or(""), it.next(), it.next().unwrap_or(""));
+            let p = p.rsplit_once("::{constructor").map_or(p, |x| x.0);
             return format!("{what} {}", norm_path(p));
         }
         // `def:macro:bang:PATH` / `def:macro:bang+attr:PATH`: drop the macro flavour.
         let path = if kind.starts_with("macro") && ["bang", "attr", "derive"].iter().any(|f| path.starts_with(f)) {
-            path.split_once(':').map(|x| x.1).unwrap_or(path)
+            path.split_once(':').map_or(path, |x| x.1)
         } else {
             path
         };
@@ -86,31 +86,31 @@ impl OracleDump {
         let (mut names, mut paths) = (Vec::new(), Vec::new());
         for line in text.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
+            let f = |k| field(&parts[2..], k);
             match parts.first().copied() {
                 Some("name") if parts.len() >= 3 => {
-                    let key = parts[1];
-                    let (module, ident) = key.rsplit_once("::").unwrap_or(("", key));
-                    let ns = match field(&parts[2..], "ns") {
+                    let (module, ident) = parts[1].rsplit_once("::").unwrap_or(("", parts[1]));
+                    let ns = match f("ns") {
                         "type" => NS_TYPE,
                         "value" => NS_VALUE,
                         _ => NS_MACRO,
                     };
                     names.push(NameRec {
-                        module: module.to_string(),
-                        ident: ident.to_string(),
+                        module: module.into(),
+                        ident: ident.into(),
                         ns,
-                        res: field(&parts[2..], "res").to_string(),
-                        vis: field(&parts[2..], "vis").to_string(),
-                        chain: field(&parts[2..], "chain").to_string(),
+                        res: f("res").into(),
+                        vis: f("vis").into(),
+                        chain: f("chain").into(),
                     });
                 }
                 Some("path") if parts.len() >= 3 => paths.push(PathRec {
-                    span: parts[1].to_string(),
-                    ctx: field(&parts[2..], "ctx").to_string(),
-                    text: field(&parts[2..], "text").to_string(),
-                    res: field(&parts[2..], "res").to_string(),
-                    unresolved: field(&parts[2..], "unresolved").parse().unwrap_or(0),
-                    owner: field(&parts[2..], "owner").to_string(),
+                    span: parts[1].into(),
+                    ctx: f("ctx").into(),
+                    text: f("text").into(),
+                    res: f("res").into(),
+                    unresolved: f("unresolved").parse().unwrap_or(0),
+                    owner: f("owner").into(),
                 }),
                 _ => {}
             }
@@ -152,6 +152,10 @@ impl Diff {
     }
 }
 
+fn push_capped(v: &mut Vec<String>, limit: usize, msg: impl FnOnce() -> String) {
+    v.push(if v.len() < limit { msg() } else { String::new() });
+}
+
 /// Module path text (`core::option`) of container `c`, with the crate root named by its crate.
 fn cont_path(r: &Resolved, name: &dyn Fn(u32) -> String, c: u32) -> String {
     r.def_path(r.cont_def(c), name)
@@ -167,6 +171,24 @@ pub struct Compare<'a> {
 impl Compare<'_> {
     fn name(&self, id: u32) -> String {
         self.corpus.sym_text(id)
+    }
+
+    fn our_defs(&self) -> FxSet<String> {
+        let n = &|id| self.name(id);
+        (0..self.r.n(slot::DEFS) as u32)
+            .map(|d| canon_res(&format!("def:{}:{}", crate::consts::dk::NAMES[self.r.def(d).kind as usize], self.r.def_path(d, n))))
+            .collect()
+    }
+
+    fn res_canon(&self, rs: u32, with_local: bool) -> String {
+        let n = &|id| self.name(id);
+        match res::class(rs) {
+            res::LOCAL if with_local => "local".into(),
+            res::ERR => "none".into(),
+            _ if rs == 0 => "none".into(),
+            res::PRIM => self.r.res_text(rs, n),
+            _ => canon_res(&format!("def:{}", self.r.res_text(rs, n).replacen(' ', ":", 1))),
+        }
     }
 
     /// Container index by module path text, for the modules of crate `krate`.
@@ -190,9 +212,9 @@ impl Compare<'_> {
     fn oracle_vis_canon(s: &str, module: &str, root: &str) -> String {
         match s {
             "pub" => "pub".into(),
-            "pub(crate)" => root.to_string(),
-            "priv" => module.to_string(),
-            s => s.strip_prefix("pub(in ").and_then(|x| x.strip_suffix(')')).unwrap_or(s).to_string(),
+            "pub(crate)" => root.into(),
+            "priv" => module.into(),
+            s => s.strip_prefix("pub(in ").and_then(|x| x.strip_suffix(')')).unwrap_or(s).into(),
         }
     }
 
@@ -201,21 +223,9 @@ impl Compare<'_> {
         let mut diff = Diff::default();
         let mods = self.modules();
         let syms = self.corpus.symbols();
-        let our_defs: FxSet<String> = {
-            let n = &|id| self.name(id);
-            (0..self.r.n(slot::DEFS) as u32)
-                .map(|d| {
-                    canon_res(&format!(
-                        "def:{}:{}",
-                        crate::consts::dk::NAMES[self.r.def(d).kind as usize],
-                        self.r.def_path(d, n)
-                    ))
-                })
-                .collect()
-        };
+        let our_defs = self.our_defs();
         let root_path = self.corpus.specs[self.krate].name.clone();
-        let mut queries = Vec::new();
-        let mut recs: Vec<&NameRec> = Vec::new();
+        let (mut queries, mut recs) = (Vec::new(), Vec::new());
         for rec in &dump.names {
             let (Some(&scope), Some(&sym)) = (mods.get(&rec.module), syms.get(rec.ident.as_bytes())) else {
                 diff.skipped += 1;
@@ -229,38 +239,22 @@ impl Compare<'_> {
             recs.push(rec);
         }
         let results = self.r.query(self.ctx, &self.corpus.input().arena, &queries).expect("query");
-        let n = &|id| self.name(id);
         for (rec, q) in recs.iter().zip(&results) {
             diff.compared += 1;
             let want = canon_res(&rec.res);
-            let got = if q.res == 0 || res::class(q.res) == res::ERR {
-                "none".to_string()
-            } else {
-                canon_res(&format!("def:{}", self.r.res_text(q.res, n).replacen(' ', ":", 1)))
-            };
-            let got = if res::class(q.res) == res::PRIM { self.r.res_text(q.res, n) } else { got };
+            let got = self.res_canon(q.res, false);
             if got == want {
                 diff.matched += 1;
             } else if got == "none" {
                 if our_defs.contains(&want) || want.starts_with("prim") {
-                    if diff.missed.len() < limit {
-                        diff.missed.push(format!("{}::{} ({}): want {want}", rec.module, rec.ident, rec.chain));
-                    } else {
-                        diff.missed.push(String::new());
-                    }
+                    push_capped(&mut diff.missed, limit, || format!("{}::{} ({}): want {want}", rec.module, rec.ident, rec.chain));
                 } else {
                     diff.excused += 1;
                 }
-            } else if diff.wrong.len() < limit {
-                diff.wrong.push(format!(
-                    "{}::{} [{}]: got {got}, want {want} ({})",
-                    rec.module,
-                    rec.ident,
-                    Resolved::ns_name(rec.ns),
-                    rec.chain
-                ));
             } else {
-                diff.wrong.push(String::new());
+                push_capped(&mut diff.wrong, limit, || {
+                    format!("{}::{} [{}]: got {got}, want {want} ({})", rec.module, rec.ident, Resolved::ns_name(rec.ns), rec.chain)
+                });
             }
         }
         // Visibilities of explicit entries.
@@ -268,53 +262,43 @@ impl Compare<'_> {
             dump.names.iter().map(|r| ((r.module.as_str(), r.ident.as_str(), r.ns), r)).collect();
         let mod_of: FxMap<u32, &str> = mods.iter().map(|(k, v)| (*v, k.as_str())).collect();
         for (c, ns, name, val, vis) in self.r.entries() {
-            let (Some(module), true) = (mod_of.get(&c), val != 0 && val != crate::consts::ABSENT && ns != NS_MACRO)
-            else {
+            let (Some(module), true) = (mod_of.get(&c), val != 0 && val != crate::consts::ABSENT && ns != NS_MACRO) else {
                 continue;
             };
             let ident = self.name(name);
             let Some(rec) = by_key.get(&(*module, ident.as_str(), ns)) else { continue };
             diff.vis_compared += 1;
-            let want = Self::oracle_vis_canon(&rec.vis, module, &root_path);
-            let got = self.vis_canon(vis);
+            let (want, got) = (Self::oracle_vis_canon(&rec.vis, module, &root_path), self.vis_canon(vis));
             if got != want {
-                if diff.vis_wrong.len() < limit {
-                    diff.vis_wrong
-                        .push(format!("{module}::{ident} [{}]: got {got}, want {want}", Resolved::ns_name(ns)));
-                } else {
-                    diff.vis_wrong.push(String::new());
-                }
+                push_capped(&mut diff.vis_wrong, limit, || {
+                    format!("{module}::{ident} [{}]: got {got}, want {want}", Resolved::ns_name(ns))
+                });
             }
         }
         diff
     }
 
-    /// Compares header paths by span with the oracle's `path` records of the same crate files.
-    pub fn paths(&self, dump: &OracleDump, strip: &str, limit: usize) -> Diff {
+    fn compare_path_recs(
+        &self,
+        dump: &OracleDump,
+        ctxs: &[&str],
+        items: impl Iterator<Item = (u32, u32, u32)>,
+        body_mode: bool,
+        strip: &str,
+        limit: usize,
+    ) -> Diff {
         let mut diff = Diff::default();
         let parsed = &self.corpus.parsed;
         let (tlo, thi) = (parsed.ast.tok_lo.as_slice(), parsed.ast.tok_hi.as_slice());
         let (lo, hi) = (parsed.lex.lo.as_slice(), parsed.lex.hi.as_slice());
         let mut want: FxMap<&str, Vec<&PathRec>> = FxMap::default();
         for p in &dump.paths {
-            if !p.span.contains('^') && matches!(p.ctx.as_str(), "ty" | "trait_ref") {
+            if !p.span.contains('^') && ctxs.contains(&p.ctx.as_str()) {
                 want.entry(p.span.split('@').next().unwrap_or("")).or_default().push(p);
             }
         }
-        let n = &|id| self.name(id);
-        let our_defs: FxSet<String> = (0..self.r.n(slot::DEFS) as u32)
-            .map(|d| {
-                canon_res(&format!(
-                    "def:{}:{}",
-                    crate::consts::dk::NAMES[self.r.def(d).kind as usize],
-                    self.r.def_path(d, n)
-                ))
-            })
-            .collect();
-        for (node, rs, fl) in self.r.paths() {
-            if fl & pf::IN_BODY != 0 {
-                continue;
-            }
+        let our_defs = self.our_defs();
+        for (node, rs, fl) in items {
             let (t0, t1) = (tlo[node as usize] as usize, thi[node as usize] as usize);
             let f = parsed.file_tok.partition_point(|&t| t as usize <= t0) - 1;
             let file = parsed.paths[f].to_string_lossy().replace(strip, "");
@@ -325,114 +309,54 @@ impl Compare<'_> {
             };
             diff.compared += 1;
             let rest = fl & pf::REST_MASK;
-            let got = if res::class(rs) == res::ERR || rs == 0 {
-                "none".to_string()
-            } else if res::class(rs) == res::PRIM {
-                self.r.res_text(rs, n)
-            } else {
-                canon_res(&format!("def:{}", self.r.res_text(rs, n).replacen(' ', ":", 1)))
-            };
+            let got = self.res_canon(rs, body_mode);
             let ok = cands.iter().any(|c| {
                 let w = canon_res(&c.res);
-                (got == w || (got.starts_with("Self") && w.starts_with("self_"))) && c.unresolved == rest
+                let res_ok = got == w
+                    || (got.starts_with("Self") && w.starts_with("self_"))
+                    || (body_mode && got == "none" && (w == "err" || w == "none"));
+                res_ok && (c.unresolved == rest || (body_mode && got == "none"))
             });
             if ok {
                 diff.matched += 1;
             } else if got == "none"
-                && !cands.iter().any(|c| our_defs.contains(&canon_res(&c.res)) || c.res.starts_with("prim"))
-            {
-                diff.excused += 1;
-            } else {
-                let c = cands[0];
-                let msg = format!(
-                    "{key} `{}` in {}: got {got} +{rest}, want {} +{}",
-                    c.text,
-                    c.owner,
-                    canon_res(&c.res),
-                    c.unresolved
-                );
-                let v = if got == "none" { &mut diff.missed } else { &mut diff.wrong };
-                if v.len() < limit { v.push(msg) } else { v.push(String::new()) }
-            }
-        }
-        diff
-    }
-}
-
-impl Compare<'_> {
-    /// Compares the paths of bodies (`resolve_bodies`) with the oracle's records of the same spans. `got` come from
-    /// `Resolved::resolve_bodies`; `local` results match any `local:` of the oracle (the binding identity is checked
-    /// by the unit tests).
-    pub fn bodies(&self, dump: &OracleDump, got: &[crate::bodies::BodyPath], strip: &str, limit: usize) -> Diff {
-        let mut diff = Diff::default();
-        let parsed = &self.corpus.parsed;
-        let (tlo, thi) = (parsed.ast.tok_lo.as_slice(), parsed.ast.tok_hi.as_slice());
-        let (lo, hi) = (parsed.lex.lo.as_slice(), parsed.lex.hi.as_slice());
-        let mut want: FxMap<&str, Vec<&PathRec>> = FxMap::default();
-        for p in &dump.paths {
-            if !p.span.contains('^')
-                && matches!(p.ctx.as_str(), "expr" | "struct_expr" | "pat" | "ty" | "trait_ref" | "binding")
-            {
-                want.entry(p.span.split('@').next().unwrap_or("")).or_default().push(p);
-            }
-        }
-        let n = &|id| self.name(id);
-        let our_defs: FxSet<String> = (0..self.r.n(slot::DEFS) as u32)
-            .map(|d| {
-                canon_res(&format!(
-                    "def:{}:{}",
-                    crate::consts::dk::NAMES[self.r.def(d).kind as usize],
-                    self.r.def_path(d, n)
-                ))
-            })
-            .collect();
-        for p in got {
-            let (t0, t1) = (tlo[p.node as usize] as usize, thi[p.node as usize] as usize);
-            let f = parsed.file_tok.partition_point(|&t| t as usize <= t0) - 1;
-            let file = parsed.paths[f].to_string_lossy().replace(strip, "");
-            let key = format!("{file}:{}-{}", lo[t0] - parsed.file_start[f], hi[t1 - 1] - parsed.file_start[f]);
-            let Some(cands) = want.get(key.as_str()) else {
-                diff.skipped += 1;
-                continue;
-            };
-            diff.compared += 1;
-            let rest = p.flags & pf::REST_MASK;
-            let g = match res::class(p.res) {
-                res::LOCAL => "local".to_string(),
-                res::ERR => "none".to_string(),
-                _ if p.res == 0 => "none".to_string(),
-                res::PRIM => self.r.res_text(p.res, n),
-                _ => canon_res(&format!("def:{}", self.r.res_text(p.res, n).replacen(' ', ":", 1))),
-            };
-            let ok = cands.iter().any(|c| {
-                let w = canon_res(&c.res);
-                (g == w
-                    || (g.starts_with("Self") && w.starts_with("self_"))
-                    || (g == "none" && (w == "err" || w == "none")))
-                    && (c.unresolved == rest || g == "none")
-            });
-            if ok {
-                diff.matched += 1;
-            } else if g == "none"
                 && !cands.iter().any(|c| {
-                    our_defs.contains(&canon_res(&c.res)) || c.res.starts_with("prim") || c.res.starts_with("local")
+                    our_defs.contains(&canon_res(&c.res))
+                        || c.res.starts_with("prim")
+                        || (body_mode && c.res.starts_with("local"))
                 })
             {
                 diff.excused += 1;
             } else {
                 let c = cands[0];
-                let msg = format!(
-                    "{key} `{}` in {}: got {g} +{rest}, want {} +{}",
-                    c.text,
-                    c.owner,
-                    canon_res(&c.res),
-                    c.unresolved
-                );
-                let v = if g == "none" { &mut diff.missed } else { &mut diff.wrong };
-                if v.len() < limit { v.push(msg) } else { v.push(String::new()) }
+                let v = if got == "none" { &mut diff.missed } else { &mut diff.wrong };
+                push_capped(v, limit, || {
+                    format!("{key} `{}` in {}: got {got} +{rest}, want {} +{}", c.text, c.owner, canon_res(&c.res), c.unresolved)
+                });
             }
         }
         diff
+    }
+
+    /// Compares header paths by span with the oracle's `path` records of the same crate files.
+    pub fn paths(&self, dump: &OracleDump, strip: &str, limit: usize) -> Diff {
+        let items = self.r.paths().into_iter().filter(|&(_, _, fl)| fl & pf::IN_BODY == 0);
+        self.compare_path_recs(dump, &["ty", "trait_ref"], items, false, strip, limit)
+    }
+
+    /// Compares the paths of bodies (`resolve_bodies`) with the oracle's records of the same spans. `got` come from
+    /// `Resolved::resolve_bodies`; `local` results match any `local:` of the oracle (the binding identity is checked
+    /// by the unit tests).
+    pub fn bodies(&self, dump: &OracleDump, got: &[crate::bodies::BodyPath], strip: &str, limit: usize) -> Diff {
+        let items = got.iter().map(|p| (p.node, p.res, p.flags));
+        self.compare_path_recs(
+            dump,
+            &["expr", "struct_expr", "pat", "ty", "trait_ref", "binding"],
+            items,
+            true,
+            strip,
+            limit,
+        )
     }
 }
 

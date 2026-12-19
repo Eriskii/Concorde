@@ -29,14 +29,23 @@ pub fn esc(s: &str) -> String {
 }
 
 impl Sink {
-    /// Adds `tag\tkey\tname=value...`. Empty values print as `-`.
-    pub fn rec(&mut self, tag: &str, key: &str, fields: &[(&str, &str)]) {
+    fn rec_any<K: AsRef<str>, V: AsRef<str>>(&mut self, tag: &str, key: &str, fields: &[(K, V)]) {
         let mut l = String::with_capacity(64 + key.len());
         let _ = write!(l, "{tag}\t{}", esc(key));
         for (k, v) in fields {
+            let (k, v) = (k.as_ref(), v.as_ref());
             let _ = write!(l, "\t{k}={}", if v.is_empty() { "-".to_string() } else { esc(v) });
         }
         self.lines.push(l);
+    }
+
+    /// Adds `tag\tkey\tname=value...`. Empty values print as `-`.
+    pub fn rec(&mut self, tag: &str, key: &str, fields: &[(&str, &str)]) {
+        self.rec_any(tag, key, fields);
+    }
+
+    pub fn rec_owned<K: AsRef<str>, V: AsRef<str>>(&mut self, tag: &str, key: &str, fields: &[(K, V)]) {
+        self.rec_any(tag, key, fields);
     }
 
     pub fn finish(mut self) -> Vec<String> {

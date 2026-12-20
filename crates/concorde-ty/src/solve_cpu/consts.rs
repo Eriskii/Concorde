@@ -70,6 +70,7 @@ pub mod lk {
     pub const METADATA_TYPE: u32 = 17;
     pub const DISCRIMINANT_TYPE: u32 = 18;
     pub const DYN_METADATA: u32 = 19;
+    pub const PHANTOM_DATA: u32 = 24;
     pub const FUTURE: u32 = 25;
     pub const ITERATOR: u32 = 26;
     pub const FN_PTR_TRAIT: u32 = 29;

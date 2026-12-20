@@ -365,6 +365,27 @@ impl Chk<'_> {
         let vr_memo = std::mem::take(&mut self.scratch_tmp.vr_memo);
         let vr_path = std::mem::take(&mut self.scratch_tmp.vr_path);
         let mut vr = VarRes::from_scratch(self.inf.ivar.len(), vr_memo, vr_path);
+        // Re-evaluate auto-trait obligations (`Send`/`Sync`) on completed closure/coroutine types (now carrying real
+        // upvar tuples instead of placeholder `()`), so `thread::spawn(move || drop(rc))` fails with E0277.
+        if with_verdicts && !self.auto_obligs.is_empty() && !cc.map.is_empty() {
+            let auto_obligs = std::mem::take(&mut self.auto_obligs);
+            for &(bi_u32, node, tr, raw_self) in &auto_obligs {
+                let bi = bi_u32 as usize;
+                let completed = self.finalize_ty(bi, &mut vr, &mut cc, true, raw_self);
+                if completed == raw_self || completed == 0 || completed == UNSET {
+                    continue;
+                }
+                let prev = self.use_eval;
+                self.use_eval = true;
+                let st = self.solve_trait_resolved_ans(bi, tr, &[completed], false).status;
+                self.use_eval = prev;
+                if st == concorde_ty::solve_cpu::Status::No {
+                    let l = self.s.tcx.intern_list(&[completed]);
+                    self.type_err(bi, ek::OBLIG, node, tr, l);
+                }
+            }
+            self.auto_obligs = auto_obligs;
+        }
         let n_bodies = self.bodies.len();
         let mut out = Vec::with_capacity(n_bodies);
         let mut verdicts = if with_verdicts { Vec::with_capacity(n_bodies) } else { Vec::new() };
@@ -464,14 +485,31 @@ impl Chk<'_> {
                 out.push(tb);
                 continue;
             }
-            let found = if errs_by_body.is_empty() { Vec::new() } else { std::mem::take(&mut errs_by_body[bi]) };
+            let mut found = if errs_by_body.is_empty() { Vec::new() } else { std::mem::take(&mut errs_by_body[bi]) };
+            // Suppress noisy cascade errors (`STUCK`, `OBLIG`, `PROJ`, `SOLVER`) when a root method/path/field error
+            // already poisoned the body.
+            let has_root_err = found.iter().any(|e| {
+                e.kind & ek::LENIENT == 0
+                    && matches!(e.kind, ek::NO_METHOD | ek::UNRESOLVED | ek::NO_FIELD | ek::NO_STRUCT_FIELD)
+            });
+            if has_root_err {
+                found.retain(|e| {
+                    e.kind & ek::LENIENT != 0
+                        || !matches!(
+                            e.kind,
+                            ek::STUCK | ek::OBLIG | ek::PROJ | ek::SOLVER | ek::ERROR_TYPE | ek::INFER_LEFT
+                        )
+                });
+            }
             if found.is_empty() && tb.unsupported.is_none() && err.is_none() && left.is_none() {
                 verdicts.push(Verdict::Clean);
                 out.push(tb);
                 continue;
             }
+            let has_strict_err = found.iter().any(|e| e.kind & ek::LENIENT == 0);
             let err_unsup = !strict && err.is_some_and(|l| crate::errors::unsupported_leaf(&self.s.tcx, tb.ty[l]));
             let kind_at = |l: usize| concorde_syntax::ast::kind_name(self.bodies[bi].kind[l]);
+            let human_at = |l: usize| crate::errors::human_node_kind(self.bodies[bi].kind[l]);
             verdicts.push(match (&tb.unsupported, found.iter().find(|e| e.kind & ek::LENIENT == 0), err, left) {
                 (Some(u), ..) => Verdict::Unsupported(u.clone()),
                 (None, Some(e), ..) => Verdict::TypeError(e.msg.clone()),
@@ -486,14 +524,16 @@ impl Chk<'_> {
                 let msg = format!("unsupported: {u}");
                 tb.errors.insert(0, TypeErr { kind: ek::UNSUPPORTED, node, msg });
             }
-            if let Some(l) = err {
-                let msg = format!("this {} has an error type", kind_at(l));
-                let kind = if err_unsup { ek::ERROR_TYPE | ek::LENIENT } else { ek::ERROR_TYPE };
-                tb.errors.push(TypeErr { kind, node: l as u32, msg });
-            }
-            if let Some(l) = left {
-                let msg = format!("type annotations needed: this {} has an undecided type", kind_at(l));
-                tb.errors.push(TypeErr { kind: ek::INFER_LEFT, node: l as u32, msg });
+            if !has_strict_err {
+                if let Some(l) = err {
+                    let msg = format!("cannot determine type of this {}", human_at(l));
+                    let kind = if err_unsup { ek::ERROR_TYPE | ek::LENIENT } else { ek::ERROR_TYPE };
+                    tb.errors.push(TypeErr { kind, node: l as u32, msg });
+                }
+                if let Some(l) = left {
+                    let msg = format!("type annotations needed: cannot infer type for this {}", human_at(l));
+                    tb.errors.push(TypeErr { kind: ek::INFER_LEFT, node: l as u32, msg });
+                }
             }
             out.push(tb);
         }

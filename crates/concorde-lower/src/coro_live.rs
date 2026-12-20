@@ -426,8 +426,8 @@ impl Fx<'_, '_, '_> {
         self.b.m.bound_words = bound as u64;
         // Save what is live at each suspension point; restore it where it resumes and before its drop path.
         let c = self.coro.as_ref().unwrap();
-        let (saves, restores, resumes, drops, tmp) =
-            (c.saves.clone(), c.restores.clone(), c.resumes.clone(), c.drop_paths.clone(), c.scratch[0]);
+        let (saves, restores, resumes, drops, tmp, fr_tmp) =
+            (c.saves.clone(), c.restores.clone(), c.resumes.clone(), c.drop_paths.clone(), c.scratch[0], c.scratch[2]);
         for k in 0..saves.len() {
             let units: Vec<(Unit, u64)> = an.saved_units[k]
                 .iter()
@@ -438,7 +438,7 @@ impl Fx<'_, '_, '_> {
             {
                 self.b.place(blk);
                 for &(u, at) in &units {
-                    self.move_unit(u, env, at, tmp, save);
+                    self.move_unit(u, env, at, tmp, fr_tmp, save);
                 }
                 self.b.br(to);
             }
@@ -448,23 +448,44 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Copies slot unit `u` to the coroutine at `at` (`save`) or back.
-    fn move_unit(&mut self, u: Unit, env: Slot, at: u64, tmp: Slot, save: bool) {
+    /// Guards natural alignment and direct frame reach for each scalar chunk so unaligned/packed `Base::Fr` units
+    /// (e.g. `+2`-aligned 4/6-byte locals saved across `.await`) never emit unaligned `OP_STORE`/`OP_LOAD` slots.
+    fn move_unit(&mut self, u: Unit, env: Slot, at: u64, tmp: Slot, fr_tmp: Slot, save: bool) {
+        use crate::place::reach;
         let mut done = 0;
         while done < u.size {
-            let (ty, n) = match u.size - done {
-                16.. if (u.off + done).is_multiple_of(16) && u.size == 16 => (TY_I128, 16),
-                8.. => (TY_I64, 8),
-                4.. => (TY_I32, 4),
-                2.. => (TY_I16, 2),
-                _ => (TY_I8, 1),
+            let off = u.off + done;
+            let rem = u.size - done;
+            let chunk = if rem >= 16 && u.size == 16 && off.is_multiple_of(16) && off + 16 <= reach(TY_I128) {
+                Some((TY_I128, 16))
+            } else if rem >= 8 && off.is_multiple_of(8) && off + 8 <= reach(TY_I64) {
+                Some((TY_I64, 8))
+            } else if rem >= 4 && off.is_multiple_of(4) && off + 4 <= reach(TY_I32) {
+                Some((TY_I32, 4))
+            } else if rem >= 2 && off.is_multiple_of(2) && off + 2 <= reach(TY_I16) {
+                Some((TY_I16, 2))
+            } else if off + 1 <= reach(TY_I8) {
+                Some((TY_I8, 1))
+            } else {
+                None
             };
             self.b.imm(OP_ADDI, TY_I64, tmp, env, (at + done as u64) as u32);
-            if save {
-                self.b.store(ty, tmp, u.off + done, 0);
+            if let Some((ty, n)) = chunk {
+                if save {
+                    self.b.store(ty, tmp, off, 0);
+                } else {
+                    self.b.load(ty, off, tmp, 0);
+                }
+                done += n;
             } else {
-                self.b.load(ty, u.off + done, tmp, 0);
+                self.b.frame_addr(fr_tmp, off);
+                if save {
+                    self.b.op(OP_MEMCPY, TY_I8, 0, tmp, fr_tmp, rem);
+                } else {
+                    self.b.op(OP_MEMCPY, TY_I8, 0, fr_tmp, tmp, rem);
+                }
+                break;
             }
-            done += n;
         }
     }
 }

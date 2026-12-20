@@ -12,13 +12,21 @@ use concorde_cpu::{FxMap, shared_pool};
 use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuBackend, CpuTimes, par_chunks, sha256, write_file};
-use crate::elf::{ElfArch, ElfConfig, ElfKind, collect_live_relocs, compile_bytes_gpu, compile_collect_gpu, is_func_live};
+use crate::elf::{
+    ElfArch, ElfConfig, ElfKind, aarch64_cfi_for_prologue, build_dwarf_cies, collect_live_relocs, compile_bytes_gpu,
+    compile_collect_gpu, fde_byte_len, is_func_live, patch_lsda_offsets,
+};
 use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget, with_far_call};
 use crate::macho::check_ids_opt;
 use crate::macho_fixups::{ImportTable, TLV_DESC, import_table, par_copy_bytes};
 use crate::opcodes::*;
 use crate::strip::Funcs;
+use crate::unwind::{
+    ENC_FRAME, ENC_FRAME_X19_X20, ENC_FRAME_X21_X22, ENC_FRAME_X23_X24, ENC_FRAME_X25_X26, ENC_FRAMELESS, ENC_LSDA,
+    ENC_PERSONALITY1, push_lsda_bounded,
+};
 use crate::x86::gpu::{X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
+use crate::x86::macho_x86::x86_cfi_for_prologue;
 
 // ============================================================================
 // Shared helpers (also reused by `x86::macho_x86`)
@@ -569,6 +577,242 @@ impl DualCodePlan {
             4 * w
         }
     }
+
+    fn op_byte_or_end(&self, fr: Option<&Funcs>, kept_off: &[MaybeUninit<u32>], n_ops: usize, i: u32) -> u64 {
+        if (i as usize) >= n_ops {
+            self.code_bytes as u64
+        } else {
+            self.op_byte(fr, kept_off, i as usize) as u64
+        }
+    }
+
+    fn far_calls(&self) -> bool {
+        self.arm.as_ref().is_some_and(|p| p.far_calls)
+    }
+}
+
+struct LiveFn {
+    start_op: u32,
+    end_op: u32,
+    next_live_op: u32,
+    has_pads: bool,
+    prologue: Op,
+    lsda_off: u32,
+}
+
+fn collect_live_fns(ops: &[Op], fr: Option<&Funcs>) -> Vec<LiveFn> {
+    let n_ops = ops.len();
+    let mut live_fns = Vec::new();
+    if let Some(fs) = fr {
+        for r in 0..fs.starts.len() {
+            if fs.live[r] {
+                let s = fs.starts[r];
+                live_fns.push(LiveFn {
+                    start_op: s,
+                    end_op: fs.end(r, n_ops),
+                    next_live_op: n_ops as u32,
+                    has_pads: fs.pads[r],
+                    prologue: ops[s as usize],
+                    lsda_off: u32::MAX,
+                });
+            }
+        }
+    } else {
+        let (starts, pads) = crate::unwind::functions(ops);
+        for (r, &s) in starts.iter().enumerate() {
+            let e = starts.get(r + 1).copied().unwrap_or(n_ops as u32);
+            live_fns.push(LiveFn {
+                start_op: s,
+                end_op: e,
+                next_live_op: n_ops as u32,
+                has_pads: pads[r],
+                prologue: ops[s as usize],
+                lsda_off: u32::MAX,
+            });
+        }
+    }
+    for i in 0..live_fns.len() {
+        live_fns[i].next_live_op = live_fns.get(i + 1).map_or(n_ops as u32, |n| n.start_op);
+    }
+    live_fns
+}
+
+fn build_lsda_table(
+    m: &ModuleBuf,
+    code: &DualCodePlan,
+    live_fns: &mut [LiveFn],
+) -> Result<(Vec<u8>, Vec<[u32; 4]>), CompileError> {
+    let mut lsda = Vec::new();
+    let mut lsda_recs = Vec::new();
+    if m.personality.is_none() {
+        return Ok((lsda, lsda_recs));
+    }
+    let ops = m.ops();
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let far_calls = code.far_calls();
+    let mut sites = Vec::new();
+    for lf in live_fns.iter_mut() {
+        if !lf.has_pads {
+            continue;
+        }
+        let min_byte_bound = if let Some(xp) = &code.x86 {
+            let s_b = xp.op_byte_off.get(lf.start_op as usize).copied().unwrap_or(xp.total_bytes);
+            let e_b = xp.op_byte_off.get(lf.next_live_op as usize).copied().unwrap_or(xp.total_bytes);
+            e_b.saturating_sub(s_b) as u64
+        } else {
+            0
+        };
+        lf.lsda_off = lsda.len() as u32;
+        if let Some(bad) = push_lsda_bounded(
+            ops,
+            blocks,
+            lf.start_op,
+            lf.end_op,
+            lf.next_live_op,
+            far_calls,
+            min_byte_bound,
+            &mut sites,
+            &mut lsda,
+            &mut lsda_recs,
+        ) {
+            return Err(CompileError::Other(format!(
+                "codegen error at op {bad}: landing pad names a block that does not exist"
+            )));
+        }
+    }
+    Ok((lsda, lsda_recs))
+}
+
+/// Compact unwind encoding (without `ENC_LSDA` / `ENC_PERSONALITY1` bits) for a function's `OP_PROLOGUE`.
+fn compact_unwind_encoding(is_x86: bool, prologue: Op, has_pads: bool) -> u32 {
+    if is_x86 {
+        if prologue.code != OP_PROLOGUE {
+            return 0x0100_0000; // UNWIND_X86_64_MODE_RBP_FRAME
+        }
+        match (prologue.ty, prologue.flags & 7) {
+            (TY_I64, 4) if !has_pads => 0x0201_0000, // UNWIND_X86_64_MODE_STACK_IMMD (8 B return address)
+            (TY_I64, 5) | (TY_PTR, 3) => 0x0102_0011, // RBP_FRAME: rbx@-8, r12@-16
+            (TY_I64, 6 | 7) => 0x0104_08D1,           // RBP_FRAME: rbx..-32 (4 regs)
+            (TY_PTR, 4..=7) => 0x0105_58D1,           // RBP_FRAME: rbx..-40 (5 regs)
+            _ => 0x0100_0000,                         // RBP_FRAME: no saved GPRs
+        }
+    } else {
+        if prologue.code != OP_PROLOGUE {
+            return ENC_FRAME;
+        }
+        match (prologue.ty, prologue.flags & 7) {
+            (TY_I64, 4) if !has_pads => ENC_FRAMELESS,
+            (TY_I64, 5) | (TY_PTR, 3) => ENC_FRAME | ENC_FRAME_X19_X20,
+            (TY_I64, 6 | 7) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
+            (TY_PTR, 4 | 5) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24,
+            (TY_PTR, 6 | 7) => {
+                ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24 | ENC_FRAME_X25_X26
+            }
+            _ => ENC_FRAME,
+        }
+    }
+}
+
+/// Coalesced compact unwind entries `(live_fn_idx, encoding)` matching `unwind.rs` (511 entries per regular page).
+fn compact_unwind_entries(is_x86: bool, has_pers: bool, live_fns: &[LiveFn]) -> Vec<(usize, u32)> {
+    let mut ents: Vec<(usize, u32)> = Vec::new();
+    for (idx, lf) in live_fns.iter().enumerate() {
+        let has_lsda = has_pers && lf.lsda_off != u32::MAX;
+        let base_enc = compact_unwind_encoding(is_x86, lf.prologue, has_lsda);
+        if has_lsda {
+            ents.push((idx, base_enc | ENC_LSDA | ENC_PERSONALITY1));
+        } else if ents.last().is_none_or(|e| e.1 != base_enc) {
+            ents.push((idx, base_enc));
+        }
+    }
+    ents
+}
+
+const UNWIND_PAGE_ENTRIES: usize = 511;
+
+fn macho_unwind_info_len(has_pers: bool, ents: &[(usize, u32)], n_lsdas: usize) -> usize {
+    if ents.is_empty() {
+        return 0;
+    }
+    let pers_count = usize::from(has_pers);
+    let n_pages = ents.len().div_ceil(UNWIND_PAGE_ENTRIES);
+    let index_off = 28 + 4 * pers_count;
+    let lsda_index_off = index_off + 12 * (n_pages + 1);
+    let mut total = lsda_index_off + 8 * n_lsdas;
+    for p in 0..n_pages {
+        let cnt = (ents.len() - p * UNWIND_PAGE_ENTRIES).min(UNWIND_PAGE_ENTRIES);
+        total += 8 + 8 * cnt;
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_macho_unwind_info(
+    has_pers: bool,
+    pers_data_img_off: u32,
+    text_off: u64,
+    code_bytes: u64,
+    lsda_sec_off: u64,
+    live_fns: &[LiveFn],
+    ents: &[(usize, u32)],
+    op_byte: impl Fn(u32) -> u64,
+) -> Vec<u8> {
+    if ents.is_empty() {
+        return Vec::new();
+    }
+    let pers_count = u32::from(has_pers);
+    let n_pages = ents.len().div_ceil(UNWIND_PAGE_ENTRIES);
+    let lsda_fns: Vec<usize> =
+        live_fns.iter().enumerate().filter(|(_, lf)| has_pers && lf.lsda_off != u32::MAX).map(|(i, _)| i).collect();
+    let pers_off = 28u32;
+    let index_off = pers_off + 4 * pers_count;
+    let lsda_index_off = index_off + 12 * (n_pages as u32 + 1);
+    let mut page_offs = Vec::with_capacity(n_pages);
+    let mut cur = lsda_index_off + 8 * lsda_fns.len() as u32;
+    for p in 0..n_pages {
+        page_offs.push(cur);
+        let cnt = (ents.len() - p * UNWIND_PAGE_ENTRIES).min(UNWIND_PAGE_ENTRIES) as u32;
+        cur += 8 + 8 * cnt;
+    }
+
+    let mut b = Buf::new(cur as usize);
+    for v in [1u32, pers_off, 0, pers_off, pers_count, index_off, n_pages as u32 + 1] {
+        b.u32(v);
+    }
+    if has_pers {
+        b.u32(pers_data_img_off);
+    }
+    let mut lsda_before = 0u32;
+    for p in 0..n_pages {
+        let page = &ents[p * UNWIND_PAGE_ENTRIES..((p + 1) * UNWIND_PAGE_ENTRIES).min(ents.len())];
+        let fn_off = (text_off + op_byte(live_fns[page[0].0].start_op)) as u32;
+        b.u32(fn_off);
+        b.u32(page_offs[p]);
+        b.u32(lsda_index_off + 8 * lsda_before);
+        lsda_before += page.iter().filter(|e| e.1 & ENC_LSDA != 0).count() as u32;
+    }
+    // Sentinel first-level index entry
+    b.u32((text_off + code_bytes) as u32);
+    b.u32(0);
+    b.u32(lsda_index_off + 8 * lsda_before);
+
+    for &fi in &lsda_fns {
+        let lf = &live_fns[fi];
+        b.u32((text_off + op_byte(lf.start_op)) as u32);
+        b.u32((lsda_sec_off + lf.lsda_off as u64) as u32);
+    }
+    for p in 0..n_pages {
+        let page = &ents[p * UNWIND_PAGE_ENTRIES..((p + 1) * UNWIND_PAGE_ENTRIES).min(ents.len())];
+        b.u32(2); // UNWIND_SECOND_LEVEL_REGULAR
+        b.u16(8);
+        b.u16(page.len() as u16);
+        for &(fi, enc) in page {
+            b.u32((text_off + op_byte(live_fns[fi].start_op)) as u32);
+            b.u32(enc);
+        }
+    }
+    debug_assert_eq!(b.0.len(), cur as usize);
+    b.0
 }
 
 fn live_op_ranges(fr: Option<&Funcs>, n_ops: usize) -> Vec<(usize, usize)> {
@@ -661,13 +905,23 @@ fn compile_macho_cdylib_inner(
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let func_byte = |fid: u32| code.func_byte(ffo, fid);
 
-    // 2. Plan segments (`VM_BASE = 0`, NO `__PAGEZERO`!).
+    // 2. Plan unwind tables (`__TEXT,__unwind_info` + `__TEXT,__gcc_except_tab`) and segments (`VM_BASE = 0`, NO `__PAGEZERO`!).
     let t_img = Instant::now();
+    let ops = m.ops();
+    let has_pers = m.personality.is_some();
+    let mut live_fns = collect_live_fns(ops, fr);
+    let (mut lsda, lsda_recs) = build_lsda_table(m, &code, &mut live_fns)?;
+    let unwind_ents = compact_unwind_entries(is_x86, has_pers, &live_fns);
+    let n_lsdas = live_fns.iter().filter(|lf| has_pers && lf.lsda_off != u32::MAX).count();
+    let unwind_info_len = macho_unwind_info_len(has_pers, &unwind_ents, n_lsdas) as u64;
+    let has_unwind = unwind_info_len > 0;
+    let has_lsda = !lsda.is_empty();
+
     let it = import_table(m);
     let dplan = plan_macho_data(m, &it, fr, page as u32);
     let ro_present = !m.rodata.is_empty();
     let got_bytes = m.imports.len() as u64 * 8;
-    let n_tsect = 1 + u32::from(ro_present);
+    let n_tsect = 1 + u32::from(ro_present) + u32::from(has_unwind) + u32::from(has_lsda);
     let n_gsect = u32::from(got_bytes > 0);
     let n_dsect = u32::from(!m.data.is_empty())
         + u32::from(dplan.tvars_size > 0)
@@ -708,7 +962,9 @@ fn compile_macho_cdylib_inner(
 
     let text_off = align_up(32 + size_cmds as u64, 16);
     let ro_off = align_up(text_off + code_bytes, 16);
-    let text_seg_size = align_up(ro_off + m.rodata.len() as u64, page).max(page);
+    let unwind_off = align_up(ro_off + m.rodata.len() as u64, 4);
+    let lsda_off = align_up(unwind_off + unwind_info_len, 4);
+    let text_seg_size = align_up(lsda_off + lsda.len() as u64, page).max(page);
 
     let got_off = text_seg_size;
     let got_seg_size = align_up(got_bytes.max(1), page);
@@ -782,11 +1038,11 @@ fn compile_macho_cdylib_inner(
     layout[LF_DATA_VM as usize] = data_off;
     layout[LF_TVARS_REL as usize] = dplan.tvars_off as u64;
 
-    let (code_buf, _, dead_rejects) = code.emit_bytes(m, fr, &layout, &gpu)?;
+    let (code_buf, kept_off, dead_rejects) = code.emit_bytes(m, fr, &layout, &gpu)?;
     tm.dead_rejects = dead_rejects;
     tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
 
-    // 4. Write Mach-O header, segments, load commands, code, rodata, GOT binds, data rebases, fixups, trie, symtab, signature.
+    // 4. Write Mach-O header, segments, load commands, code, rodata, unwind tables, GOT binds, data rebases, fixups, trie, symtab, signature.
     let t_lay = Instant::now();
     let mut out = vec![0u8; file_size];
     out[text_off as usize..text_off as usize + code_buf.len()].copy_from_slice(&code_buf);
@@ -806,6 +1062,12 @@ fn compile_macho_cdylib_inner(
     push_section(&mut hdr, "__text", "__TEXT", text_off, code_bytes, text_off as u32, 4, 0x8000_0400);
     if ro_present {
         push_section(&mut hdr, "__const", "__TEXT", ro_off, m.rodata.len() as u64, ro_off as u32, 4, 0);
+    }
+    if has_unwind {
+        push_section(&mut hdr, "__unwind_info", "__TEXT", unwind_off, unwind_info_len, unwind_off as u32, 2, 0);
+    }
+    if has_lsda {
+        push_section(&mut hdr, "__gcc_except_tab", "__TEXT", lsda_off, lsda.len() as u64, lsda_off as u32, 2, 0);
     }
     push_segment(&mut hdr, "__DATA_CONST", got_off, got_seg_size, got_off, got_seg_size, 3, n_gsect, 0x10);
     if got_bytes > 0 {
@@ -892,6 +1154,26 @@ fn compile_macho_cdylib_inner(
     out[..hdr.0.len()].copy_from_slice(&hdr.0);
 
     par_copy_bytes(&mut out[ro_off as usize..ro_off as usize + m.rodata.len()], &m.rodata);
+    if has_unwind {
+        let op_byte_fn = |i: u32| code.op_byte_or_end(fr, &kept_off, m.n_ops, i);
+        if has_lsda {
+            patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte_fn);
+            out[lsda_off as usize..lsda_off as usize + lsda.len()].copy_from_slice(&lsda);
+        }
+        let pers_img_off = m.personality.map_or(0, |(_, at)| (data_off + at as u64) as u32);
+        let unwind_bytes = build_macho_unwind_info(
+            has_pers,
+            pers_img_off,
+            text_off,
+            code_bytes,
+            lsda_off,
+            &live_fns,
+            &unwind_ents,
+            op_byte_fn,
+        );
+        debug_assert_eq!(unwind_bytes.len() as u64, unwind_info_len);
+        out[unwind_off as usize..unwind_off as usize + unwind_bytes.len()].copy_from_slice(&unwind_bytes);
+    }
 
     // GOT chained bind entries
     let got_per_page = (page / 8) as usize;
@@ -1092,45 +1374,103 @@ fn compile_macho_staticlib_inner(
     let ops = m.ops();
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let op_byte = |i: usize| code.op_byte(fr, &kept_off, i);
+    let op_byte_end = |i: u32| code.op_byte_or_end(fr, &kept_off, m.n_ops, i);
     let func_byte = |fid: u32| code.func_byte(ffo, fid);
 
-    // 2. Collect live ops, imports, exports, and build `MH_OBJECT` sections & symbol table.
-    // Sections: 1 = __TEXT,__text; [__TEXT,__const]; [__DATA,__data]; [__DATA,__thread_vars]; [__DATA,__thread_data]; [__DATA,__thread_bss]
+    // 2. Plan unwind tables (`__TEXT,__gcc_except_tab` + `__LD,__compact_unwind`), sections & symbol table.
+    let has_pers = m.personality.is_some();
+    let mut live_fns = collect_live_fns(ops, fr);
+    let (mut lsda, lsda_recs) = build_lsda_table(m, &code, &mut live_fns)?;
+    if !lsda.is_empty() {
+        patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte_end);
+    }
+    let cu_fns: Vec<(u64, u64, Op, u32)> = live_fns
+        .iter()
+        .filter_map(|lf| {
+            let s = op_byte_end(lf.start_op);
+            let e = op_byte_end(lf.next_live_op);
+            let len = e.saturating_sub(s);
+            (len > 0).then_some((s, len, lf.prologue, lf.lsda_off))
+        })
+        .collect();
+
+    // Sections: 1 = __TEXT,__text; [__TEXT,__const]; [__TEXT,__gcc_except_tab]; [__DATA,__data];
+    // [__DATA,__thread_vars]; [__DATA,__thread_data]; [__LD,__compact_unwind]; [__DATA,__thread_bss]
     let has_ro = !m.rodata.is_empty();
+    let has_lsda = !lsda.is_empty();
     let has_data = !m.data.is_empty();
     let has_tvars = !m.tlvs.is_empty();
     let has_tdata = has_tvars && !m.tdata.is_empty();
+    let has_cu = !cu_fns.is_empty();
     let has_tbss = has_tvars && m.tbss_len > 0;
     let mut next_sect = 2u8;
     let mut alloc_sect = |cond: bool| -> u8 {
         if cond { let s = next_sect; next_sect += 1; s } else { 0 }
     };
     let ro_sect = alloc_sect(has_ro);
+    let lsda_sect = alloc_sect(has_lsda);
     let data_sect = alloc_sect(has_data);
     let tvars_sect = alloc_sect(has_tvars);
     let tdata_sect = alloc_sect(has_tdata);
+    let _cu_sect = alloc_sect(has_cu);
     let tbss_sect = alloc_sect(has_tbss);
     let nsects: u32 = (next_sect - 1) as u32;
 
     let tvars_size = (m.tlvs.len() as u64) * TLV_DESC as u64;
     let tdata_size = align16(m.tdata.len() as u32) as u64;
+    let cu_size = (cu_fns.len() as u64) * 32;
     let tbss_size = align16(m.tbss_len) as u64;
     let text_vm: u64 = 0;
     let ro_vm: u64 = align_up(code_bytes as u64, 16);
-    let data_vm: u64 = align_up(ro_vm + m.rodata.len() as u64, 16);
+    let lsda_vm: u64 = align_up(ro_vm + m.rodata.len() as u64, 4);
+    let data_vm: u64 = align_up(lsda_vm + lsda.len() as u64, 16);
     let tvars_vm: u64 = align_up(data_vm + m.data.len() as u64, 16);
     let tdata_vm: u64 = align_up(tvars_vm + tvars_size, 16);
-    let tbss_vm: u64 = align_up(tdata_vm + tdata_size, 16);
+    let cu_vm: u64 = align_up(tdata_vm + tdata_size, 8);
+    let tbss_vm: u64 = align_up(cu_vm + cu_size, 16);
 
     let live_ranges = live_op_ranges(fr, ops.len());
 
-    // Symbol table layout: local anchors, then extdef exports, then undef imports.
+    // Symbol table layout: local anchors & per-function/LSDA atoms, then extdef exports, then undef imports.
     struct SymEntry {
         name: String,
         n_type: u8,
         n_sect: u8,
         n_value: u64,
     }
+    let mut extdef_syms: Vec<SymEntry> = Vec::new();
+    let mut extdef_fn_offs: FxMap<u64, usize> = FxMap::default();
+    let mut exported_names: Vec<String> = Vec::new();
+    let mut seen_exp: concorde_cpu::FxSet<String> = concorde_cpu::FxSet::default();
+    let mut push_export = |raw: &str, sect: u8, val: u64| -> Option<usize> {
+        let sname = ensure_macho_sym(raw);
+        if seen_exp.insert(sname.clone()) {
+            let idx = extdef_syms.len();
+            exported_names.push(sname.clone());
+            extdef_syms.push(SymEntry { name: sname, n_type: 0x0F, n_sect: sect, n_value: val });
+            Some(idx)
+        } else {
+            None
+        }
+    };
+    for (name, f) in &m.exports {
+        if !name.is_empty() && !name.contains('\0') {
+            if let Some(&first) = ffo.get(*f as usize) {
+                if is_func_live(fr, *f, first) {
+                    let off = func_byte(*f);
+                    if let Some(eidx) = push_export(name, 1, text_vm + off) {
+                        extdef_fn_offs.entry(off).or_insert(eidx);
+                    }
+                }
+            }
+        }
+    }
+    for (name, off) in &m.data_exports {
+        if has_data && !name.is_empty() && !name.contains('\0') && (*off as usize) <= m.data.len() {
+            push_export(name, data_sect, data_vm + *off as u64);
+        }
+    }
+
     let mut local_syms: Vec<SymEntry> = Vec::new();
     let sym_text = local_syms.len() as u32;
     local_syms.push(SymEntry { name: "L_concorde_text".into(), n_type: 0x0E, n_sect: 1, n_value: text_vm });
@@ -1155,31 +1495,39 @@ fn compile_macho_staticlib_inner(
             local_syms.push(SymEntry { name: format!("l_concorde_tlv_{i}$tlv$init"), n_type: 0x0E, n_sect: sect, n_value: val });
         }
     }
-
-    let mut extdef_syms: Vec<SymEntry> = Vec::new();
-    let mut exported_names: Vec<String> = Vec::new();
-    let mut seen_exp: concorde_cpu::FxSet<String> = concorde_cpu::FxSet::default();
-    let mut push_export = |raw: &str, sect: u8, val: u64| {
-        let sname = ensure_macho_sym(raw);
-        if seen_exp.insert(sname.clone()) {
-            exported_names.push(sname.clone());
-            extdef_syms.push(SymEntry { name: sname, n_type: 0x0F, n_sect: sect, n_value: val });
+    // Non-`L` local symbols for every non-exported live function and LSDA so Apple `ld` binds every
+    // `__LD,__compact_unwind` row cleanly to its atom.
+    let mut local_fn_offs: FxMap<u64, u32> = FxMap::default();
+    let mut lsda_syms: Vec<u32> = vec![u32::MAX; cu_fns.len()];
+    for (k, &(fn_off, _, _, lsda_off)) in cu_fns.iter().enumerate() {
+        if !extdef_fn_offs.contains_key(&fn_off) && !local_fn_offs.contains_key(&fn_off) {
+            let idx = local_syms.len() as u32;
+            local_syms.push(SymEntry { name: format!("l_concorde_fn_{k}"), n_type: 0x0E, n_sect: 1, n_value: text_vm + fn_off });
+            local_fn_offs.insert(fn_off, idx);
         }
+        if has_pers && lsda_off != u32::MAX {
+            let idx = local_syms.len() as u32;
+            local_syms.push(SymEntry { name: format!("l_concorde_lsda_{k}"), n_type: 0x0E, n_sect: lsda_sect, n_value: lsda_vm + lsda_off as u64 });
+            lsda_syms[k] = idx;
+        }
+    }
+    if let Some((pers_fid, _)) = m.personality {
+        let pers_off = func_byte(pers_fid.0);
+        if !extdef_fn_offs.contains_key(&pers_off) && !local_fn_offs.contains_key(&pers_off) {
+            let idx = local_syms.len() as u32;
+            local_syms.push(SymEntry { name: "l_concorde_personality".into(), n_type: 0x0E, n_sect: 1, n_value: text_vm + pers_off });
+            local_fn_offs.insert(pers_off, idx);
+        }
+    }
+    let extdef_base = local_syms.len() as u32;
+    let fn_sym_at = |off: u64| -> u32 {
+        local_fn_offs
+            .get(&off)
+            .copied()
+            .or_else(|| extdef_fn_offs.get(&off).map(|&e| extdef_base + e as u32))
+            .unwrap_or(sym_text)
     };
-    for (name, f) in &m.exports {
-        if !name.is_empty() && !name.contains('\0') {
-            if let Some(&first) = ffo.get(*f as usize) {
-                if is_func_live(fr, *f, first) {
-                    push_export(name, 1, text_vm + func_byte(*f));
-                }
-            }
-        }
-    }
-    for (name, off) in &m.data_exports {
-        if has_data && !name.is_empty() && !name.contains('\0') && (*off as usize) <= m.data.len() {
-            push_export(name, data_sect, data_vm + *off as u64);
-        }
-    }
+    let pers_sym = m.personality.map(|(f, _)| fn_sym_at(func_byte(f.0)));
 
     // Collect live imports referenced by live ops -> undef symbols (deduplicated by Mach-O symbol name).
     let mut name_to_undef: FxMap<String, u32> = FxMap::default();
@@ -1311,21 +1659,42 @@ fn compile_macho_staticlib_inner(
         Vec::new()
     };
 
+    // Build `__LD,__compact_unwind` 32-byte entries + relocations.
+    let mut cu_buf = vec![0u8; cu_size as usize];
+    let mut cu_relocs: Vec<(i32, u32)> = Vec::with_capacity(cu_fns.len() * 3);
+    for (k, &(fn_off, fn_len, prologue, lsda_off)) in cu_fns.iter().enumerate() {
+        let entry_off = k * 32;
+        let has_entry_lsda = has_pers && lsda_off != u32::MAX;
+        let enc = compact_unwind_encoding(is_x86, prologue, has_entry_lsda) | if has_entry_lsda { ENC_LSDA } else { 0 };
+        cu_buf[entry_off + 8..entry_off + 12].copy_from_slice(&(fn_len as u32).to_le_bytes());
+        cu_buf[entry_off + 12..entry_off + 16].copy_from_slice(&enc.to_le_bytes());
+        cu_relocs.push((entry_off as i32, macho_reloc_info(fn_sym_at(fn_off), false, 3, true, 0)));
+        if has_entry_lsda {
+            if let Some(ps) = pers_sym {
+                cu_relocs.push(((entry_off + 16) as i32, macho_reloc_info(ps, false, 3, true, 0)));
+            }
+            cu_relocs.push(((entry_off + 24) as i32, macho_reloc_info(lsda_syms[k], false, 3, true, 0)));
+        }
+    }
+
     // 4. Serialize `MH_OBJECT` `.o`.
     let size_cmds = (72 + 80 * nsects) + 24 + 24; // LC_SEGMENT_64 + LC_BUILD_VERSION + LC_SYMTAB
     let text_file_off = align_up(32 + size_cmds as u64, 16);
     let ro_file_off = align_up(text_file_off + code_bytes as u64, 16);
-    let data_file_off = align_up(ro_file_off + m.rodata.len() as u64, 16);
+    let lsda_file_off = align_up(ro_file_off + m.rodata.len() as u64, 4);
+    let data_file_off = align_up(lsda_file_off + lsda.len() as u64, 16);
     let tvars_file_off = align_up(data_file_off + data_buf.len() as u64, 16);
     let tdata_file_off = align_up(tvars_file_off + tvars_buf.len() as u64, 16);
-    let seg_filesize = (tdata_file_off + tdata_buf.len() as u64) - text_file_off;
+    let cu_file_off = align_up(tdata_file_off + tdata_buf.len() as u64, 8);
+    let seg_filesize = (cu_file_off + cu_buf.len() as u64) - text_file_off;
     let seg_vmsize = (tbss_vm + tbss_size).max(1);
 
     let text_reloff = align_up(text_file_off + seg_filesize, 8);
     let data_reloff = text_reloff + text_relocs.len() as u64 * 8;
     let tvars_reloff = data_reloff + data_relocs.len() as u64 * 8;
     let tdata_reloff = tvars_reloff + tvars_relocs.len() as u64 * 8;
-    let symoff = align_up(tdata_reloff + tdata_relocs.len() as u64 * 8, 8);
+    let cu_reloff = tdata_reloff + tdata_relocs.len() as u64 * 8;
+    let symoff = align_up(cu_reloff + cu_relocs.len() as u64 * 8, 8);
 
     let all_syms_len = local_syms.len() + extdef_syms.len() + undef_syms.len();
     let mut nlist = Buf::new(all_syms_len * 16);
@@ -1359,6 +1728,9 @@ fn compile_macho_staticlib_inner(
     if has_ro {
         push_section(&mut hdr, "__const", "__TEXT", ro_vm, m.rodata.len() as u64, ro_file_off as u32, 4, 0);
     }
+    if has_lsda {
+        push_section(&mut hdr, "__gcc_except_tab", "__TEXT", lsda_vm, lsda.len() as u64, lsda_file_off as u32, 2, 0);
+    }
     if has_data {
         push_section_rel(&mut hdr, "__data", "__DATA", data_vm, data_buf.len() as u64, data_file_off as u32, 4, rel_off_if(&data_relocs, data_reloff), data_relocs.len() as u32, 0);
     }
@@ -1367,6 +1739,9 @@ fn compile_macho_staticlib_inner(
     }
     if has_tdata {
         push_section_rel(&mut hdr, "__thread_data", "__DATA", tdata_vm, tdata_size, tdata_file_off as u32, 4, rel_off_if(&tdata_relocs, tdata_reloff), tdata_relocs.len() as u32, 0x11);
+    }
+    if has_cu {
+        push_section_rel(&mut hdr, "__compact_unwind", "__LD", cu_vm, cu_size, cu_file_off as u32, 3, rel_off_if(&cu_relocs, cu_reloff), cu_relocs.len() as u32, 0x0200_0000);
     }
     if has_tbss {
         push_section(&mut hdr, "__thread_bss", "__DATA", tbss_vm, tbss_size, 0, 4, 0x12);
@@ -1379,9 +1754,11 @@ fn compile_macho_staticlib_inner(
     for (off, data) in [
         (text_file_off, code_buf.as_slice()),
         (ro_file_off, if has_ro { m.rodata.as_slice() } else { &[] }),
+        (lsda_file_off, if has_lsda { lsda.as_slice() } else { &[] }),
         (data_file_off, if has_data { data_buf.as_slice() } else { &[] }),
         (tvars_file_off, if has_tvars { tvars_buf.as_slice() } else { &[] }),
         (tdata_file_off, if has_tdata { tdata_buf.as_slice() } else { &[] }),
+        (cu_file_off, if has_cu { cu_buf.as_slice() } else { &[] }),
         (symoff, nlist.0.as_slice()),
         (stroff, strtab.as_slice()),
     ] {
@@ -1394,6 +1771,7 @@ fn compile_macho_staticlib_inner(
         (data_reloff, &data_relocs),
         (tvars_reloff, &tvars_relocs),
         (tdata_reloff, &tdata_relocs),
+        (cu_reloff, &cu_relocs),
     ] {
         for (i, &(addr, info)) in rels.iter().enumerate() {
             let at = base as usize + i * 8;
@@ -1488,6 +1866,7 @@ fn compile_elf_staticlib_inner(
     let ops = m.ops();
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let op_byte = |i: usize| code.op_byte(fr, &kept_off, i) as u64;
+    let op_byte_end = |i: u32| code.op_byte_or_end(fr, &kept_off, m.n_ops, i);
     let func_byte = |fid: u32| code.func_byte(ffo, fid);
     let far_calls = code.arm.as_ref().is_some_and(|p| p.far_calls);
 
@@ -1498,9 +1877,28 @@ fn compile_elf_staticlib_inner(
     let tbss_size = if has_tbss { align16(m.tbss_len) as u64 } else { 0 };
     let has_rela_tdata = has_tdata && !live_tdata_relocs.is_empty();
 
+    // Unwind tables (`.gcc_except_table` + `.eh_frame` + `.rela.eh_frame`).
+    let has_pers = m.personality.is_some();
+    let mut live_fns = collect_live_fns(ops, fr);
+    let (mut lsda, lsda_recs) = build_lsda_table(m, &code, &mut live_fns)?;
+    if !lsda.is_empty() {
+        patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte_end);
+    }
+    let eh_fns: Vec<(u64, u64, Op, u32)> = live_fns
+        .iter()
+        .filter_map(|lf| {
+            let s = op_byte_end(lf.start_op);
+            let e = op_byte_end(lf.next_live_op);
+            let len = e.saturating_sub(s);
+            (len > 0).then_some((s, len, lf.prologue, lf.lsda_off))
+        })
+        .collect();
+    let has_lsda = !lsda.is_empty();
+    let has_eh = !eh_fns.is_empty();
+
     // Sections in ET_REL:
-    // [0] NULL, [1] .text, [2] .rodata, [3] .data, [.tdata], [.tbss],
-    // .rela.text, .rela.data, [.rela.tdata], .symtab, .strtab, .shstrtab
+    // [0] NULL, [1] .text, [2] .rodata, [3] .data, [.tdata], [.tbss], [.gcc_except_table], [.eh_frame],
+    // .rela.text, .rela.data, [.rela.tdata], [.rela.eh_frame], .symtab, .strtab, .shstrtab
     const SH_TEXT: u16 = 1;
     const SH_RODATA: u16 = 2;
     const SH_DATA: u16 = 3;
@@ -1518,9 +1916,12 @@ fn compile_elf_staticlib_inner(
     };
     let sh_tdata = alloc_sh(has_tdata);
     let sh_tbss = alloc_sh(has_tbss);
+    let sh_gcc_except = alloc_sh(has_lsda);
+    let sh_eh_frame = alloc_sh(has_eh);
     let sh_rela_text = alloc_sh(true).unwrap();
     let sh_rela_data = alloc_sh(true).unwrap();
     let sh_rela_tdata = alloc_sh(has_rela_tdata);
+    let sh_rela_eh = alloc_sh(has_eh);
     let sh_symtab = alloc_sh(true).unwrap();
     let sh_strtab = alloc_sh(true).unwrap();
     let sh_shstrtab = alloc_sh(true).unwrap();
@@ -1547,6 +1948,11 @@ fn compile_elf_staticlib_inner(
         ElfSym { name: 0, info: 3, shndx: SH_RODATA, value: 0, size: 0 },
         ElfSym { name: 0, info: 3, shndx: SH_DATA, value: 0, size: 0 },
     ];
+    let sym_gcc_except = sh_gcc_except.map(|sh| {
+        let idx = syms.len() as u32;
+        syms.push(ElfSym { name: 0, info: 3, shndx: sh, value: 0, size: 0 });
+        idx
+    });
     let mut sym_tlvs: Vec<u32> = Vec::with_capacity(m.tlvs.len());
     for (i, t) in m.tlvs.iter().enumerate() {
         let end = m.tlvs[i + 1..]
@@ -1682,6 +2088,50 @@ fn compile_elf_staticlib_inner(
         tdata_buf[..m.tdata.len()].copy_from_slice(&m.tdata);
     }
 
+    // Build `.eh_frame` + `.rela.eh_frame` (no 0-length terminator in ET_REL; linker appends it).
+    let mut eh_frame_buf = Vec::new();
+    let mut rela_eh: Vec<(u64, u32, u32, i64)> = Vec::new();
+    if has_eh {
+        let prel32_type: u32 = if is_x86 { 2 } else { 261 }; // R_X86_64_PC32 | R_AARCH64_PREL32
+        let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(is_x86, has_pers);
+        let mut fde_offs = Vec::with_capacity(eh_fns.len());
+        let mut eh_size = cie_bytes.len();
+        for &(_, _, prologue, lsda_off) in &eh_fns {
+            fde_offs.push(eh_size as u32);
+            let cfi = if is_x86 { x86_cfi_for_prologue(prologue) } else { aarch64_cfi_for_prologue(prologue) };
+            eh_size += fde_byte_len(cfi, has_pers && lsda_off != u32::MAX);
+        }
+        eh_frame_buf.resize(eh_size, 0);
+        eh_frame_buf[..cie_bytes.len()].copy_from_slice(&cie_bytes);
+        if let Some((pers_fid, _)) = m.personality {
+            rela_eh.push((pers_field_off as u64, SYM_TEXT, prel32_type, func_byte(pers_fid.0) as i64));
+        }
+        for (idx, &(fn_off, fn_len, prologue, lsda_off)) in eh_fns.iter().enumerate() {
+            let fde_off = fde_offs[idx] as usize;
+            let has_fn_lsda = has_pers && lsda_off != u32::MAX;
+            let cfi = if is_x86 { x86_cfi_for_prologue(prologue) } else { aarch64_cfi_for_prologue(prologue) };
+            let total = fde_byte_len(cfi, has_fn_lsda);
+            eh_frame_buf[fde_off..fde_off + 4].copy_from_slice(&((total - 4) as u32).to_le_bytes());
+            let cie_ptr = (fde_off as u32 + 4) - if has_fn_lsda { cie1_off } else { 0 };
+            eh_frame_buf[fde_off + 4..fde_off + 8].copy_from_slice(&cie_ptr.to_le_bytes());
+            rela_eh.push((fde_off as u64 + 8, SYM_TEXT, prel32_type, fn_off as i64));
+            eh_frame_buf[fde_off + 12..fde_off + 16].copy_from_slice(&(fn_len as u32).to_le_bytes());
+            let mut p = fde_off + 16;
+            if has_fn_lsda {
+                eh_frame_buf[p] = 4;
+                p += 1;
+                if let Some(sym_lsda) = sym_gcc_except {
+                    rela_eh.push((p as u64, sym_lsda, prel32_type, lsda_off as i64));
+                }
+                p += 4;
+            } else {
+                eh_frame_buf[p] = 0;
+                p += 1;
+            }
+            eh_frame_buf[p..p + cfi.len()].copy_from_slice(cfi);
+        }
+    }
+
     // Build `.shstrtab` & layout ET_REL sections.
     let mut shstr = vec![0u8];
     let mut add_sh = |s: &str| -> u32 {
@@ -1694,17 +2144,23 @@ fn compile_elf_staticlib_inner(
         [".text", ".rodata", ".data", ".rela.text", ".rela.data", ".symtab", ".strtab", ".shstrtab"].map(&mut add_sh);
     let n_tdata = has_tdata.then(|| add_sh(".tdata")).unwrap_or(0);
     let n_tbss = has_tbss.then(|| add_sh(".tbss")).unwrap_or(0);
+    let n_gcc_except = has_lsda.then(|| add_sh(".gcc_except_table")).unwrap_or(0);
+    let n_eh_frame = has_eh.then(|| add_sh(".eh_frame")).unwrap_or(0);
     let n_rela_tdata = has_rela_tdata.then(|| add_sh(".rela.tdata")).unwrap_or(0);
+    let n_rela_eh = has_eh.then(|| add_sh(".rela.eh_frame")).unwrap_or(0);
 
     let text_off = 64u64;
     let rodata_off = align_up(text_off + code_buf.len() as u64, 16);
     let data_off = align_up(rodata_off + m.rodata.len() as u64, 16);
     let tdata_off = align_up(data_off + m.data.len() as u64, 16);
     let tbss_off = tdata_off + tdata_size;
-    let rela_text_off = align_up(tbss_off, 8);
+    let gcc_except_off = align_up(tbss_off, 4);
+    let eh_frame_off = align_up(gcc_except_off + lsda.len() as u64, 8);
+    let rela_text_off = align_up(eh_frame_off + eh_frame_buf.len() as u64, 8);
     let rela_data_off = rela_text_off + rela_text.len() as u64 * 24;
     let rela_tdata_off = rela_data_off + rela_data.len() as u64 * 24;
-    let symtab_off = align_up(rela_tdata_off + rela_tdata.len() as u64 * 24, 8);
+    let rela_eh_off = rela_tdata_off + rela_tdata.len() as u64 * 24;
+    let symtab_off = align_up(rela_eh_off + rela_eh.len() as u64 * 24, 8);
     let symtab_sz = syms.len() as u64 * 24;
     let strtab_off = symtab_off + symtab_sz;
     let shstr_off = strtab_off + strtab.len() as u64;
@@ -1727,6 +2183,8 @@ fn compile_elf_staticlib_inner(
         (rodata_off, m.rodata.as_slice()),
         (data_off, m.data.as_slice()),
         (tdata_off, tdata_buf.as_slice()),
+        (gcc_except_off, lsda.as_slice()),
+        (eh_frame_off, eh_frame_buf.as_slice()),
         (strtab_off, strtab.as_slice()),
         (shstr_off, shstr.as_slice()),
     ] {
@@ -1738,6 +2196,7 @@ fn compile_elf_staticlib_inner(
         (rela_text_off, &rela_text),
         (rela_data_off, &rela_data),
         (rela_tdata_off, &rela_tdata),
+        (rela_eh_off, &rela_eh),
     ] {
         for (i, &(off, sym, rt, add)) in rels.iter().enumerate() {
             let at = base as usize + i * 24;
@@ -1777,10 +2236,20 @@ fn compile_elf_staticlib_inner(
     if let Some(idx) = sh_tbss {
         write_sh(&mut obj, idx, n_tbss, 8, 0x403, tbss_off, tbss_size, 0, 0, 16, 0);
     }
+    if let Some(idx) = sh_gcc_except {
+        write_sh(&mut obj, idx, n_gcc_except, 1, 2, gcc_except_off, lsda.len() as u64, 0, 0, 4, 0);
+    }
+    if let Some(idx) = sh_eh_frame {
+        let eh_ty = if is_x86 { 0x7000_0001 } else { 1 }; // SHT_X86_64_UNWIND | SHT_PROGBITS
+        write_sh(&mut obj, idx, n_eh_frame, eh_ty, 2, eh_frame_off, eh_frame_buf.len() as u64, 0, 0, 8, 0);
+    }
     write_sh(&mut obj, sh_rela_text, n_rela_text, 4, 0x40, rela_text_off, rela_text.len() as u64 * 24, sh_symtab as u32, SH_TEXT as u32, 8, 24);
     write_sh(&mut obj, sh_rela_data, n_rela_data, 4, 0x40, rela_data_off, rela_data.len() as u64 * 24, sh_symtab as u32, SH_DATA as u32, 8, 24);
     if let Some(idx) = sh_rela_tdata {
         write_sh(&mut obj, idx, n_rela_tdata, 4, 0x40, rela_tdata_off, rela_tdata.len() as u64 * 24, sh_symtab as u32, sh_tdata.unwrap() as u32, 8, 24);
+    }
+    if let Some(idx) = sh_rela_eh {
+        write_sh(&mut obj, idx, n_rela_eh, 4, 0x40, rela_eh_off, rela_eh.len() as u64 * 24, sh_symtab as u32, sh_eh_frame.unwrap() as u32, 8, 24);
     }
     write_sh(&mut obj, sh_symtab, n_symtab, 2, 0, symtab_off, symtab_sz, sh_strtab as u32, first_global, 8, 24);
     write_sh(&mut obj, sh_strtab, n_strtab, 3, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0);

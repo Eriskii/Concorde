@@ -10,6 +10,9 @@ pub const NONE: u32 = u32::MAX;
 /// name symbol (`prep::flatten`, `lower_ty`).
 pub const FIELD_INDEX: u32 = 1 << 31;
 
+/// `Body::fmt_reqs` trait code for a dynamic width/precision argument (must be `usize`).
+pub const FMT_USIZE: u8 = u8::MAX;
+
 /// Literal classes (`Body::lit`).
 pub mod lit {
     pub const INT: u8 = 1;
@@ -63,6 +66,9 @@ pub struct Body {
     pub lits: Vec<u8>,
     /// Traits in scope in part of the body only (block `use`s): `[first node, end node, trait]`.
     pub block_traits: Vec<[u32; 3]>,
+    /// Format-argument trait requirements from `Expanded::formats` (`(e_format_args_node, arg_idx, fmt_trait_code)`
+    /// where `0..=8` maps `Lang::fmt_traits` and `FMT_USIZE` requires `usize`).
+    pub fmt_reqs: Vec<(u32, u16, u8)>,
     /// Paths flattening made hold placeholders for well-known defs (`prep/for_await.rs`).
     pub wk: bool,
 }
@@ -107,6 +113,9 @@ impl Body {
         self.litval.truncate(len);
         self.alias.truncate(len);
         self.old.truncate(len);
+        if !self.fmt_reqs.is_empty() {
+            self.fmt_reqs.retain(|&(n, _, _)| (n as usize) < len);
+        }
     }
     pub fn end(&self, n: u32) -> u32 {
         n + self.size[n as usize]

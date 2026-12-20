@@ -58,12 +58,31 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
             None => ex.sym_text(segs.last().map_or(0, |s| s.0)),
         };
         let (a, b) = (open + 1, hi - 1);
+        let nested_call = Call { path_tok: segs[0].1, ..*call };
         return match name.as_str() {
             "stringify" => Ok(crate::print::tts_to_string(&ex.toks, &ex.src, &ex.syms, a, b)),
-            "concat" => concat_string(ex, call, a, b),
-            "line" | "column" | "file" => position(ex, call, &name),
+            "concat" => concat_string(ex, &nested_call, a, b),
+            "line" | "column" | "file" => position(ex, &nested_call, &name),
             "module_path" => Ok(ex.module_path(call.node)),
-            "env" => env_value(ex, call, a, b),
+            "env" => env_value(ex, &nested_call, a, b),
+            "include_str" => {
+                let parts = split_commas(&ex.toks, a, b);
+                if parts.is_empty() {
+                    return Err("include_str! takes 1 argument".into());
+                }
+                let rel = arg_string(ex, &nested_call, parts[0].0, parts[0].1)?;
+                let (_, bytes) = ex.read_relative(segs[0].1 as usize, &rel)?;
+                String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())
+            }
+            "cfg" => {
+                let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
+                let end =
+                    if b > a + 1 && t.kind[b - 1] == kind::PUNCT && t.aux[b - 1] == b',' as u32 { b - 1 } else { b };
+                let v = CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms }
+                    .eval(&ex.crates[cr].cfg, a, end)
+                    .map_err(|e| e.0)?;
+                Ok(if v { "true" } else { "false" }.to_string())
+            }
             _ => Err(format!("{EAGER}expected a literal, found a call to `{name}!`")),
         };
     }
@@ -100,7 +119,7 @@ pub(crate) fn call_path(ex: &Expander, lo: usize, hi: usize) -> Option<CallPath>
 
 /// The bytes `concat_bytes!` makes of one argument: a byte or byte string literal, an array of byte and integer
 /// literals (`[68, b'E', 70]`, `[73u8; 3]`), or a nested `concat_bytes!` call.
-fn arg_bytes(ex: &Expander, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(), String> {
+fn arg_bytes(ex: &Expander, call: &Call, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(), String> {
     let (lo, hi) = ex.strip_invis_parens(lo, hi);
     if lo >= hi {
         return Err("expected a byte literal".into());
@@ -159,19 +178,34 @@ fn arg_bytes(ex: &Expander, lo: usize, hi: usize, out: &mut Vec<u8>) -> Result<(
         }
         return Ok(());
     }
-    if t.kind[lo] == kind::IDENT
-        && t.kind[lo + 1] == kind::PUNCT
-        && t.aux[lo + 1] == b'!' as u32
-        && kind::is_open(t.kind[lo + 2])
-    {
-        let name = ex.sym_text(t.aux[lo]);
-        if name == "concat_bytes" {
-            for (a, b) in split_commas(t, lo + 3, hi - 1) {
-                arg_bytes(ex, a, b, out)?;
+    if let Some((segs, global, open)) = call_path(ex, lo, hi) {
+        let m = if call.node == NONE { None } else { ex.resolve_path(call.node, &segs, global) };
+        let name = match m {
+            Some(m) if ex.macros[m as usize].builtin != 0 => super::builtin_name(ex.macros[m as usize].builtin).into(),
+            Some(_) => return Err(format!("{EAGER}expected a byte literal, found a macro call")),
+            None => ex.sym_text(segs.last().map_or(0, |s| s.0)),
+        };
+        let (a, b) = (open + 1, hi - 1);
+        let nested_call = Call { path_tok: segs[0].1, ..*call };
+        return match name.as_str() {
+            "concat_bytes" => {
+                for (x, y) in split_commas(t, a, b) {
+                    arg_bytes(ex, &nested_call, x, y, out)?;
+                }
+                Ok(())
             }
-            return Ok(());
-        }
-        return Err(format!("{EAGER}expected a byte literal, found a call to `{name}!`"));
+            "include_bytes" => {
+                let parts = split_commas(&ex.toks, a, b);
+                if parts.is_empty() {
+                    return Err("include_bytes! takes 1 argument".into());
+                }
+                let rel = arg_string(ex, &nested_call, parts[0].0, parts[0].1)?;
+                let (_, bytes) = ex.read_relative(segs[0].1 as usize, &rel)?;
+                out.extend_from_slice(&bytes);
+                Ok(())
+            }
+            _ => Err(format!("{EAGER}expected a byte literal, found a call to `{name}!`")),
+        };
     }
     Err("expected a byte literal".into())
 }
@@ -304,7 +338,7 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
         BI_CONCAT_BYTES => {
             let mut bytes = vec![];
             for (a, b) in split_commas(&ex.toks, lo, hi) {
-                arg_bytes(ex, a, b, &mut bytes)?;
+                arg_bytes(ex, call, a, b, &mut bytes)?;
             }
             Emit::new(ex, p, call, m).byte_str_lit(&bytes);
         }

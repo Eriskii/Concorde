@@ -1,9 +1,11 @@
 [package]
 name = "concorde-front"
-version = "0.1.0"
-description = "The front half in one driver: load, item-position expansion, name resolution, header collection, solver world"
+version.workspace = true
+description = "Front-end pipeline driver: load, item expansion, GPU name resolution, header collection, and solver world"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

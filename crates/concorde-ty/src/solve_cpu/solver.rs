@@ -290,7 +290,9 @@ impl<'w> Solver<'w> {
 
     fn cycle_answer(&self, key: Key) -> Answer {
         let mut a = match key.op() {
-            op::TRAIT | op::EVAL if self.w.flags(key.def()) & super::consts::dyf::COINDUCTIVE != 0 => {
+            op::TRAIT | op::EVAL
+                if self.w.flags(key.def()) & (super::consts::dyf::COINDUCTIVE | super::consts::dyf::AUTO) != 0 =>
+            {
                 Answer { status: Status::Ok, cand: CandKind::Auto, ..Default::default() }
             }
             op::TRAIT | op::EVAL | op::CANDEVAL | op::SPEC => Answer::of(Status::No),

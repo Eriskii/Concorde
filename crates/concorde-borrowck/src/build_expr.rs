@@ -518,39 +518,48 @@ impl B<'_, '_> {
         }
         let n_live = inputs.iter().filter(|&&v| v != NONE).count();
         let may_flow = (n_live >= 1 && r != NONE) || n_live >= 2;
-        if may_flow && let Some(d) = def {
+        if n_live >= 1 && let Some(d) = def {
             let e24 = self.edition_2024;
             let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
             let ed = self.cx.f.crate_edition.get(krate as usize).map_or(e24, |&e| e >= 2024);
             let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
-            let tb = self.tb;
-            let cx = self.cx;
-            let shared = self.shared;
-            let carry_memo = &mut *self.carry_memo;
-            let edges = &mut self.ir.edges;
-            let mut callee_args: Option<&[u32]> = None;
-            for (&[i, sb, dst, db], cond) in sig.flows.iter().zip(&sig.conds) {
-                let Some(&src) = inputs.get(i as usize) else { continue };
-                if src == NONE {
-                    continue;
-                }
-                let target = if dst == OUT { r } else { inputs.get(dst as usize).copied().unwrap_or(NONE) };
-                if target == NONE {
-                    continue;
-                }
-                // A flow only through type parameters instantiated with types that hold no region carries nothing.
-                if !cond.is_empty() {
-                    let args = *callee_args.get_or_insert_with(|| {
-                        tb.callee
-                            .get(&n)
-                            .or_else(|| tb.body.kid_list(n).first().and_then(|c| tb.callee.get(c)))
-                            .map_or(&[], |a| a.1.as_slice())
-                    });
-                    if !args.is_empty() && !cond.iter().any(|&p| param_carries_with(cx, shared, carry_memo, d, p, args)) {
-                        continue;
+            if sig.static_inputs != 0 {
+                for (i, &src) in inputs.iter().enumerate() {
+                    if i < 32 && (sig.static_inputs & (1u32 << i)) != 0 && src != NONE {
+                        self.ir.param_vals.push(src);
                     }
                 }
-                push_flow(edges, src, sb, target, db);
+            }
+            if may_flow {
+                let tb = self.tb;
+                let cx = self.cx;
+                let shared = self.shared;
+                let carry_memo = &mut *self.carry_memo;
+                let edges = &mut self.ir.edges;
+                let mut callee_args: Option<&[u32]> = None;
+                for (&[i, sb, dst, db], cond) in sig.flows.iter().zip(&sig.conds) {
+                    let Some(&src) = inputs.get(i as usize) else { continue };
+                    if src == NONE {
+                        continue;
+                    }
+                    let target = if dst == OUT { r } else { inputs.get(dst as usize).copied().unwrap_or(NONE) };
+                    if target == NONE {
+                        continue;
+                    }
+                    // A flow only through type parameters instantiated with types that hold no region carries nothing.
+                    if !cond.is_empty() {
+                        let args = *callee_args.get_or_insert_with(|| {
+                            tb.callee
+                                .get(&n)
+                                .or_else(|| tb.body.kid_list(n).first().and_then(|c| tb.callee.get(c)))
+                                .map_or(&[], |a| a.1.as_slice())
+                        });
+                        if !args.is_empty() && !cond.iter().any(|&p| param_carries_with(cx, shared, carry_memo, d, p, args)) {
+                            continue;
+                        }
+                    }
+                    push_flow(edges, src, sb, target, db);
+                }
             }
         }
         // A call that does not return (its node's type may be the `!`'s coercion target): what follows is unreachable.
@@ -949,6 +958,7 @@ impl B<'_, '_> {
         }
         let Some(&ci) = self.k.closures.get(&n) else { return Ok(Op::val(r, ty)) };
         let tb = self.tb;
+        let before = self.ir.loans.len();
         for cap in &tb.closures[ci].caps {
             let Some((place, pty)) = self.cap_place(cap.var, &cap.projs) else { continue };
             let o = Op::place(place, if cap.place_ty != 0 { cap.place_ty } else { pty });
@@ -965,6 +975,11 @@ impl B<'_, '_> {
                 self.flow(v, ALL, r, ALL);
             } else {
                 self.flow_same(v, r);
+            }
+        }
+        if self.kind(n) == k::E_CLOSURE {
+            for l in &mut self.ir.loans[before..] {
+                l.closure_cap = true;
             }
         }
         Ok(Op::val(r, ty))

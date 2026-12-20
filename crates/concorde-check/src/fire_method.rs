@@ -44,13 +44,19 @@ impl Chk<'_> {
             self.pend[i].seen = fp;
             if self.phase >= 2 {
                 let rs = self.resolve(rt);
-                let names = Printer::new(self.s.tcx.view(), self.f);
-                let msg = format!(
-                    "method not found: .{} on {}",
-                    self.f.syms.get(name as usize).cloned().unwrap_or_default(),
-                    names.ty(rs)
-                );
-                self.unsupported(bi, &msg);
+                if self.is_infer(rs)
+                    && self.has_live_pend(p.body, |_, j, q| j != i && q.node == base + recv)
+                {
+                    return Fire::Wait;
+                }
+                let out_ty = self.ty[g as usize];
+                self.unify(out_ty, concorde_ty::consts::ty::ERROR);
+                if self.kind(rs) != tk::ERROR {
+                    let names = Printer::new(self.s.tcx.view(), self.f);
+                    let mname = self.f.syms.get(name as usize).map_or("", String::as_str);
+                    let msg = format!("no method named `{mname}` found for type `{}`", names.ty(rs));
+                    self.user_err(bi, crate::errors::ek::NO_METHOD, g, msg);
+                }
                 return Fire::Done;
             }
             return Fire::Wait;

@@ -1,9 +1,11 @@
 [package]
 name = "concorde-driver"
-version = "0.1.0"
-description = "The `concorde` binary: Rust in, signed Mach-O out (front half, check, lower, codegen)"
+version.workspace = true
+description = "The `concorde` compiler driver and rustc-compatible Cargo CLI (ARM64/x86_64 Mach-O & ELF)"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 build = "build.rs"
 

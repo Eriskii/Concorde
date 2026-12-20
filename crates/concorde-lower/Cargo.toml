@@ -1,9 +1,11 @@
 [package]
 name = "concorde-lower"
-version = "0.1.0"
-description = "Lowering: typed bodies straight to codegen IR per instance, every function once, on many threads"
+version.workspace = true
+description = "Parallel monomorphization, const eval, and lowering from typed bodies to codegen IR"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

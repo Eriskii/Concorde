@@ -124,6 +124,67 @@ fn unit_goals() {
 }
 
 #[test]
+fn auto_trait_send_sync_on_std() {
+    use concorde_ty::consts::tk;
+    let fx = fixture();
+    let mut t = tcx(fx);
+    let send = def(fx, "core::marker::Send");
+    let sync = def(fx, "core::marker::Sync");
+    let display = def(fx, "core::fmt::Display");
+    let global = adt(fx, &mut t, "alloc::alloc::Global", &[]);
+    let string = adt(fx, &mut t, "alloc::string::String", &[]);
+    let rc_u8 = adt(fx, &mut t, "alloc::rc::Rc", &[U8, global]);
+    let arc_u8 = adt(fx, &mut t, "alloc::sync::Arc", &[U8, global]);
+    let arc_rc = adt(fx, &mut t, "alloc::sync::Arc", &[rc_u8, global]);
+    let refcell_u8 = adt(fx, &mut t, "core::cell::RefCell", &[U8]);
+    let arc_refcell = adt(fx, &mut t, "alloc::sync::Arc", &[refcell_u8, global]);
+    let vec_u8 = vec_of(fx, &mut t, U8);
+    let vec_rc = vec_of(fx, &mut t, rc_u8);
+    let ptr_u8 = t.mk(tk::PTR_CONST, U8, 0);
+    let ptr_mut_u8 = t.mk(tk::PTR_MUT, U8, 0);
+    let ref_u8 = t.mk(tk::REF, U8, 0);
+    let ref_refcell = t.mk(tk::REF, refcell_u8, 0);
+    let ref_mut_u8 = t.mk(tk::REF_MUT, U8, 0);
+    let ref_mut_rc = t.mk(tk::REF_MUT, rc_u8, 0);
+    let dyn_disp = {
+        let l = t.intern_list(&[display, 0, 0, 0]);
+        t.mk(tk::DYN, l, 0)
+    };
+    let dyn_disp_send = {
+        let l = t.intern_list(&[display, 1, send, 0, 0]);
+        t.mk(tk::DYN, l, 0)
+    };
+    let box_dyn_disp = adt(fx, &mut t, "alloc::boxed::Box", &[dyn_disp, global]);
+    let box_dyn_disp_send = adt(fx, &mut t, "alloc::boxed::Box", &[dyn_disp_send, global]);
+    let mut s = Solver::new(&fx.w, t);
+
+    for (name, ty, want_send, want_sync) in [
+        ("u8", U8, Status::Ok, Status::Ok),
+        ("String", string, Status::Ok, Status::Ok),
+        ("Vec<u8>", vec_u8, Status::Ok, Status::Ok),
+        ("Vec<Rc<u8>>", vec_rc, Status::No, Status::No),
+        ("Rc<u8>", rc_u8, Status::No, Status::No),
+        ("Arc<u8>", arc_u8, Status::Ok, Status::Ok),
+        ("Arc<Rc<u8>>", arc_rc, Status::No, Status::No),
+        ("RefCell<u8>", refcell_u8, Status::Ok, Status::No),
+        ("Arc<RefCell<u8>>", arc_refcell, Status::No, Status::No),
+        ("*const u8", ptr_u8, Status::No, Status::No),
+        ("*mut u8", ptr_mut_u8, Status::No, Status::No),
+        ("&u8", ref_u8, Status::Ok, Status::Ok),
+        ("&RefCell<u8>", ref_refcell, Status::No, Status::No),
+        ("&mut u8", ref_mut_u8, Status::Ok, Status::Ok),
+        ("&mut Rc<u8>", ref_mut_rc, Status::No, Status::No),
+        ("dyn Display", dyn_disp, Status::No, Status::No),
+        ("dyn Display + Send", dyn_disp_send, Status::Ok, Status::No),
+        ("Box<dyn Display>", box_dyn_disp, Status::No, Status::No),
+        ("Box<dyn Display + Send>", box_dyn_disp_send, Status::Ok, Status::No),
+    ] {
+        assert_eq!(s.eval(send, &[ty], 0).ans.status, want_send, "{name}: Send");
+        assert_eq!(s.eval(sync, &[ty], 0).ans.status, want_sync, "{name}: Sync");
+    }
+}
+
+#[test]
 fn budget_reports_overflow_instead_of_looping() {
     let fx = fixture();
     let mut s = Solver::new(&fx.w, tcx(fx));

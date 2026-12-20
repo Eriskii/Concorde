@@ -44,6 +44,8 @@ pub struct Lang {
     pub result: u32,
     pub range: [u32; 6],
     pub arguments: u32,
+    /// `Display`, `Debug`, `LowerExp`, `UpperExp`, `Octal`, `Pointer`, `Binary`, `LowerHex`, `UpperHex`.
+    pub fmt_traits: [u32; 9],
     pub try_: u32,
     pub from_residual: u32,
     pub residual_try_type: u32,
@@ -189,6 +191,17 @@ impl Lang {
                 l("core::ops::range::RangeToInclusive"),
             ],
             arguments: l("core::fmt::Arguments"),
+            fmt_traits: [
+                l("core::fmt::Display"),
+                l("core::fmt::Debug"),
+                l("core::fmt::LowerExp"),
+                l("core::fmt::UpperExp"),
+                l("core::fmt::Octal"),
+                l("core::fmt::Pointer"),
+                l("core::fmt::Binary"),
+                l("core::fmt::LowerHex"),
+                l("core::fmt::UpperHex"),
+            ],
             try_: l("core::ops::try_trait::Try"),
             from_residual: l("core::ops::try_trait::FromResidual"),
             residual_try_type: item("core::ops::try_trait::Residual", "TryType"),
@@ -412,7 +425,9 @@ pub struct ChkScratch {
     /// Per-worker self-validating caches mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)` / `INFER(v, CLASS_INT)`.
     pub(crate) infer_ty0: Vec<u32>,
     pub(crate) infer_ty1: Vec<u32>,
+    pub(crate) auto_obligs: Vec<(u32, u32, u32, u32)>,
     pub(crate) errs: Vec<crate::errors::RawErr>,
+    pub(crate) err_msgs: Vec<String>,
     pub(crate) tmp: ChkTmp,
 }
 
@@ -533,8 +548,13 @@ pub struct Chk<'w> {
     /// When true (on-demand std/registry bodies only — never eager/`own` user code), skips purely concrete non-closure
     /// `pk::OBLIG` checks which cannot bind any inference variable or change any node type, callee, or adjustment.
     pub(crate) skip_concrete_obligs: bool,
+    /// Auto-trait obligations `(bi, node, trait_def, raw_self)` whose `Self` may hold a closure of this chunk:
+    /// re-checked in `typed.rs` after `Completer` fills in real upvar tuples.
+    pub(crate) auto_obligs: Vec<(u32, u32, u32, u32)>,
     /// Type errors found (`errors.rs`): a body with one is not clean.
     pub errs: Vec<crate::errors::RawErr>,
+    /// Pre-formatted user error messages indexed by `RawErr::a` for `ek::NO_METHOD`/`UNRESOLVED`/`NO_FIELD`/`NO_STRUCT_FIELD`.
+    pub(crate) err_msgs: Vec<String>,
     /// Reusable per-worker scratch buffers for setup & typed export.
     pub(crate) scratch_tmp: ChkTmp,
 }

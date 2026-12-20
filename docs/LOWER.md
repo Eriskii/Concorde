@@ -479,8 +479,9 @@ lowering; the per-shard world queries (layouts, substitution, instance resolutio
    substitution as a gather for generic instances; then the walk reduces to the calls.
 2. Each `(callee, generic arguments)` resolved once per build, between the rounds of a GPU-driven worklist, not per call
    per shard (`MIDDLE.md`'s mono worklist).
-3. Per-node decisions on the GPU via `concorde_gpu::stage`: count, scan and emit per typed node (Euler tour over
-   unified-memory columns from `docs/GPU-FIRST.md`), with drop elaboration as prefix sums over scope exits.
+3. Per-node decisions on the GPU via bounded `CommandBatch` + `Len::device` indirect dispatches: count, scan and emit
+   per typed node (Euler tour over unified-memory columns from `docs/GPU-FIRST.md`), with drop elaboration as prefix
+   sums over scope exits.
 4. Zero copies: shared Metal buffers consumed directly by GPU codegen.
 
 ## Not done

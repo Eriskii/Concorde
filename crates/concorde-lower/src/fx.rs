@@ -109,7 +109,7 @@ pub struct CoroFx {
     pub mode: Slot,
     pub resumes: Vec<Block>,
     pub suspend_live: Vec<Vec<DropEnt>>,
-    pub scratch: [Slot; 2],
+    pub scratch: [Slot; 3],
     pub state_ty: u32,
     pub yield_ty: u32,
     pub value_ty: u32,

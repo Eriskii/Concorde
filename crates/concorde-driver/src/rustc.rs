@@ -24,6 +24,146 @@ const WITH_VALUE: &[&str] = &[
     "--crate-attr", "--unpretty", "--units",
 ];
 
+/// Valid `--crate-type` values accepted by rustc and Concorde.
+pub const VALID_CRATE_TYPES: &[&str] = &["bin", "lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+
+/// Validates that every `--crate-type` value is one of [`VALID_CRATE_TYPES`].
+pub fn validate_crate_types(types: &[String]) -> Result<(), String> {
+    for t in types {
+        if !VALID_CRATE_TYPES.contains(&t.as_str()) {
+            return Err(format!("unknown crate type: `{t}` (valid: {})", VALID_CRATE_TYPES.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+/// Expands `@path` response files (one argument per line, matching rustc) up to depth 8.
+pub fn expand_response_files(args: &[String]) -> Result<Vec<String>, String> {
+    fn expand_into(args: &[String], out: &mut Vec<String>, depth: usize) -> Result<(), String> {
+        if depth > 8 {
+            return Err("response file nesting limit exceeded".into());
+        }
+        for a in args {
+            if let Some(path) = a.strip_prefix('@').filter(|p| !p.is_empty()) {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read response file `{path}`: {e}"))?;
+                let inner: Vec<String> = text.lines().map(|l| l.trim_end_matches('\r').to_string()).filter(|l| !l.is_empty()).collect();
+                expand_into(&inner, out, depth + 1)?;
+            } else {
+                out.push(a.clone());
+            }
+        }
+        Ok(())
+    }
+    if !args.iter().skip(1).any(|a| a.starts_with('@') && a.len() > 1) {
+        return Ok(args.to_vec());
+    }
+    let mut out = Vec::with_capacity(args.len() + 8);
+    if let Some(first) = args.first() {
+        out.push(first.clone());
+        expand_into(&args[1..], &mut out, 0)?;
+    }
+    Ok(out)
+}
+
+const KNOWN_CODEGEN_OPTS: &[&str] = &[
+    "ar", "code-model", "codegen-units", "collapse-macro-debuginfo", "control-flow-guard", "debug-assertions",
+    "debuginfo", "default-linker-libraries", "dlltool", "embed-bitcode", "extra-filename", "force-frame-pointers",
+    "force-unwind-tables", "incremental", "inline-threshold", "instrument-coverage", "jump-tables", "link-arg",
+    "link-args", "link-dead-code", "link-self-contained", "linker", "linker-features", "linker-flavor",
+    "linker-plugin-lto", "llvm-args", "lto", "metadata", "no-prepopulate-passes", "no-redzone", "no-stack-check",
+    "no-vectorize-loops", "no-vectorize-slp", "opt-level", "overflow-checks", "panic", "passes", "prefer-dynamic",
+    "profile-generate", "profile-use", "relocation-model", "relro-level", "remark", "rpath", "save-temps",
+    "soft-float", "split-debuginfo", "strip", "symbol-mangling-version", "target-cpu", "target-feature",
+    "use-sync-unwind",
+];
+
+const KNOWN_UNSTABLE_OPTS: &[&str] = &[
+    "allow-features", "build-std", "check-cfg", "crate-attr", "dep-info-omit-d-target", "dual-proc-macros",
+    "dylib-lto", "emit-stack-sizes", "external-macro-backtrace", "fmt-debug", "force-unstable-if-unmarked",
+    "function-sections", "hint-mostly-unused", "inline-mir", "location-detail", "macro-backtrace", "mir-opt-level",
+    "next-solver", "no-codegen", "no-parallel-llvm", "osx-rpath-install-name", "packed-bundled-libs",
+    "panic-abort-tests", "parse-crate-root-only", "polonius", "proc-macro-backtrace", "randomize-layout", "regparm",
+    "relro-level", "remap-cwd-prefix", "sanitizer", "share-generics", "split-dwarf-inlining", "src-hash-algorithm",
+    "stack-protector", "strict-init-checks", "teach", "terminal-urls", "threads", "time-passes", "tls-model",
+    "track-diagnostics", "treat-err-as-bug", "tune-cpu", "ub-checks", "unpretty", "unstable-options",
+    "verbose-internals", "verify-llvm-ir", "wasm-c-abi",
+];
+
+/// Validates CLI flags (and `-C`/`-Z` option names), rejecting typos and unknown flags while preserving all valid
+/// Cargo/rustc/Concorde options.
+pub fn validate_args(args: &[String]) -> Result<(), String> {
+    let check_kv = |kind: &str, known: &[&str], raw: &str| -> Result<(), String> {
+        let key = raw.split_once('=').map_or(raw, |(k, _)| k).replace('_', "-");
+        if key.is_empty() || !known.contains(&key.as_str()) {
+            return Err(format!("unknown {kind} option: `{key}`"));
+        }
+        Ok(())
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-" || !a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-v" | "-V" | "-vV" | "-Vv" | "-h" | "-g" | "-O" | "--version" | "--verbose" | "--help" | "--test"
+                | "--fast" | "--timings" | "--dump-ir" | "--no-borrowck"
+        ) {
+            i += 1;
+            continue;
+        }
+        if let Some(lvl) = a.strip_prefix("-O").filter(|s| !s.is_empty()) {
+            if matches!(lvl, "0" | "1" | "2" | "3" | "s" | "S" | "z" | "Z") || lvl.bytes().all(|b| b.is_ascii_digit()) {
+                i += 1;
+                continue;
+            }
+            return Err(format!("unrecognized option: `{a}`"));
+        }
+        if WITH_VALUE.contains(&a) {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("option `{a}` requires a value"));
+            };
+            if a == "-C" || a == "--codegen" {
+                check_kv("codegen", KNOWN_CODEGEN_OPTS, val)?;
+            } else if a == "-Z" {
+                check_kv("unstable", KNOWN_UNSTABLE_OPTS, val)?;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag, val)) = a.split_once('=')
+            && flag.starts_with("--")
+            && WITH_VALUE.contains(&flag)
+        {
+            if flag == "--codegen" {
+                check_kv("codegen", KNOWN_CODEGEN_OPTS, val)?;
+            }
+            i += 1;
+            continue;
+        }
+        if a.len() > 2 && a.starts_with('-') && !a.starts_with("--") {
+            let short = &a[..2];
+            if WITH_VALUE.contains(&short) {
+                let val = &a[2..];
+                if short == "-C" {
+                    check_kv("codegen", KNOWN_CODEGEN_OPTS, val)?;
+                } else if short == "-Z" {
+                    check_kv("unstable", KNOWN_UNSTABLE_OPTS, val)?;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        return Err(format!("unrecognized option: `{a}`"));
+    }
+    Ok(())
+}
+
 /// Whether the command line is rustc's: `concorde rustc ..`, or a first argument that is not a concorde command.
 pub fn wanted(args: &[String]) -> bool {
     !crate::chip_test::is_requested(args)
@@ -46,7 +186,7 @@ pub fn is_check_only(args: &[String]) -> bool {
 /// the GPU).
 pub fn builds_program(args: &[String]) -> bool {
     let prints = crate::long_values(args, "--print");
-    if asks_version(args) || (!prints.is_empty() && prints_end_run(&prints)) {
+    if asks_version(args) || (!prints.is_empty() && (prints_end_run(&prints) || input(args).is_none())) {
         return false;
     }
     if args.iter().any(|a| a == "--test") {
@@ -106,15 +246,41 @@ pub struct Report {
 }
 
 impl Report {
-    fn of(args: &[String]) -> Report {
+    pub fn of(args: &[String]) -> Report {
         let json = crate::long_values(args, "--error-format").last().is_some_and(|f| f.starts_with("json"));
         let artifacts = json && list(args, "--json").iter().any(|j| j == "artifacts");
         Report { json, artifacts }
     }
 
+    /// Splits a leading `E0554: ...`, `[E0428] ...`, or `error[E0428]: ...` prefix into `(code, body)`.
+    pub fn split_code(msg: &str) -> (Option<&str>, &str) {
+        let m = msg.strip_prefix("error: ").unwrap_or(msg);
+        if let Some(rest) = m.strip_prefix("error[")
+            && let Some((code, body)) = rest.split_once("]: ")
+        {
+            return (Some(code), body);
+        }
+        if let Some(rest) = m.strip_prefix('[')
+            && let Some((code, body)) = rest.split_once("] ")
+            && code.starts_with('E')
+            && code.len() == 5
+            && code[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return (Some(code), body);
+        }
+        if let Some((code, body)) = m.split_once(": ")
+            && code.starts_with('E')
+            && code.len() == 5
+            && code[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return (Some(code), body);
+        }
+        (None, m)
+    }
+
     /// An error as rustc reports it: a JSON diagnostic (Cargo prints its `rendered` text), or `error: ..` on stderr.
     pub fn error(&self, msg: &str) {
-        let (code, msg) = msg.strip_prefix("E0554: ").map_or((None, msg), |m| (Some("E0554"), m));
+        let (code, msg) = Self::split_code(msg);
         let head = code.map_or_else(|| "error".to_string(), |c| format!("error[{c}]"));
         if self.json {
             let code = code.map_or_else(|| "null".to_string(), |c| format!("{{\"code\":\"{c}\",\"explanation\":null}}"));
@@ -257,6 +423,55 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
                 String::new()
             }
         }
+        "native-static-libs" => {
+            let mut flags: Vec<String> = Vec::new();
+            for l in &cfg.libs {
+                flags.push(format!("-l{l}"));
+            }
+            for f in &cfg.frameworks {
+                flags.push(format!("-framework {f}"));
+            }
+            if cfg.target.is_darwin() {
+                flags.extend(["-lSystem".into(), "-lc".into(), "-lm".into()]);
+            } else if cfg.target.is_elf() && !cfg.target.no_std_only {
+                flags.extend(["-lgcc_s".into(), "-lutil".into(), "-lrt".into(), "-lpthread".into(), "-lm".into(), "-ldl".into(), "-lc".into()]);
+            }
+            format!(
+                "note: Link against the following native artifacts when linking against this static library. \
+                 The order and any duplication can be significant on some platforms.\n\nnote: native-static-libs: {}\n",
+                flags.join(" ")
+            )
+        }
+        "link-args" => {
+            let mut parts: Vec<String> = Vec::new();
+            for d in &cfg.lib_dirs {
+                parts.push(format!("-L{d}"));
+            }
+            for d in &cfg.framework_dirs {
+                parts.push(format!("-F{d}"));
+            }
+            for l in &cfg.libs {
+                parts.push(format!("-l{l}"));
+            }
+            for f in &cfg.frameworks {
+                parts.push(format!("-framework {f}"));
+            }
+            format!("{}\n", parts.join(" "))
+        }
+        "target-cpus" => {
+            if cfg.target.triple.starts_with("x86_64") {
+                "Available CPUs for this target:\n    native\n    x86-64\n    x86-64-v2\n    x86-64-v3\n".into()
+            } else {
+                "Available CPUs for this target:\n    native\n    generic\n    apple-m1\n    apple-m2\n    apple-m3\n    apple-m4\n".into()
+            }
+        }
+        "target-features" => {
+            if cfg.target.triple.starts_with("x86_64") {
+                "Features supported by concorde for this target:\n    crt-static\n    sse2\n    sse4.2\n    avx\n    avx2\n".into()
+            } else {
+                "Features supported by concorde for this target:\n    crt-static\n    neon\n    fp16\n    lse\n    aes\n    sha2\n".into()
+            }
+        }
         "file-names" => types.iter().map(|t| file_name(t, name, extra, cfg.target) + "\n").collect(),
         "cfg" => {
             let mut v: Vec<String> = cfg.target.print_cfg().iter().map(|s| s.to_string()).collect();
@@ -285,8 +500,8 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
 }
 
 const PRINTS: &[&str] = &[
-    "cfg", "crate-name", "deployment-target", "file-names", "host-tuple", "split-debuginfo", "sysroot",
-    "target-libdir", "target-list",
+    "cfg", "crate-name", "deployment-target", "file-names", "host-tuple", "link-args", "native-static-libs",
+    "split-debuginfo", "sysroot", "target-cpus", "target-features", "target-libdir", "target-list",
 ];
 
 /// The rustc command line `args` (without the program name): a job to run, or what it printed.
@@ -298,6 +513,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
         print!("{}", version(verbose));
         return Ok(Job::Exit(0));
     }
+    validate_args(args).map_err(fail)?;
     let target = crate::parse_target(args).map_err(fail)?;
     // The same settings `concorde build` reads, with rustc's default edition (2015).
     let mut cfg = crate::cfg_of(args, 2015, target);
@@ -307,6 +523,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let extra = codegen.last("extra-filename").flatten().unwrap_or("").to_string();
     let test = cfg.test.is_some();
     let mut types = list(args, "--crate-type");
+    validate_crate_types(&types).map_err(fail)?;
     if types.is_empty() {
         types.push("bin".into());
     }
@@ -338,7 +555,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             }
         }
         print!("{out}");
-        if prints_end_run(&prints) {
+        if prints_end_run(&prints) || input.is_none() {
             return Ok(Job::Exit(0));
         }
     }
@@ -459,7 +676,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
 
 /// rustc's E0554 on a stable toolchain: `#![feature]` (also through a `cfg_attr` that holds) in a crate root, unless
 /// `RUSTC_BOOTSTRAP` is `1` or lists the crate (`-1` forbids it everywhere).
-fn feature_gate(src: &str, name: &str, cfg: &Cfg) -> Result<(), String> {
+pub(crate) fn feature_gate(src: &str, name: &str, cfg: &Cfg) -> Result<(), String> {
     let boot = std::env::var("RUSTC_BOOTSTRAP").unwrap_or_default();
     if boot == "1" || boot.split(',').any(|c| c.trim() == name) {
         return Ok(());
@@ -650,5 +867,35 @@ mod tests {
         assert!(libdir.ends_with("/lib/rustlib/aarch64-unknown-linux-gnu/lib\n"), "{libdir}");
         assert_eq!(file_name("dylib", "foo", "", TargetSpec::AARCH64_UNKNOWN_LINUX_GNU), "libfoo.so");
         assert_eq!(file_name("dylib", "foo", "", TargetSpec::HOST), "libfoo.dylib");
+        let nsl = print("native-static-libs", &[], &host, "x", &["staticlib".into()], "").unwrap();
+        assert!(nsl.contains("native-static-libs:") && nsl.contains("-lSystem"), "{nsl}");
+        let cpus = print("target-cpus", &[], &host, "x", &["bin".into()], "").unwrap();
+        assert!(cpus.contains("apple-m1"), "{cpus}");
+        let feats = print("target-features", &[], &host, "x", &["bin".into()], "").unwrap();
+        assert!(feats.contains("crt-static"), "{feats}");
+    }
+
+    #[test]
+    fn validates_flags_crate_types_response_files_and_error_codes() {
+        assert!(validate_args(&v(&["--edition=2024", "-O2", "-C", "opt-level=3", "-Z", "ub-checks=no", "a.rs"])).is_ok());
+        assert!(validate_args(&v(&["--typo-flag", "a.rs"])).is_err());
+        assert!(validate_args(&v(&["-Z", "bogus", "a.rs"])).is_err());
+        assert!(validate_args(&v(&["-C", "bogus=1", "a.rs"])).is_err());
+        assert!(validate_crate_types(&v(&["bin", "lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"])).is_ok());
+        assert!(validate_crate_types(&v(&["bogus"])).is_err());
+
+        assert_eq!(Report::split_code("[E0428] duplicate"), (Some("E0428"), "duplicate"));
+        assert_eq!(Report::split_code("error[E0428]: duplicate"), (Some("E0428"), "duplicate"));
+        assert_eq!(Report::split_code("E0554: nightly"), (Some("E0554"), "nightly"));
+        assert_eq!(Report::split_code("plain error"), (None, "plain error"));
+
+        let dir = std::env::temp_dir().join(format!("concorde-rsp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rsp = dir.join("args.txt");
+        std::fs::write(&rsp, "--edition\n2024\n-O2\nmain.rs\n").unwrap();
+        let expanded = expand_response_files(&v(&["concorde", "build", &format!("@{}", rsp.display())])).unwrap();
+        assert_eq!(expanded, v(&["concorde", "build", "--edition", "2024", "-O2", "main.rs"]));
+        assert!(expand_response_files(&v(&["concorde", "@nonexistent-rsp-file-xyz.txt"])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

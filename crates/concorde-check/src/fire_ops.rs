@@ -111,7 +111,18 @@ impl Chk<'_> {
             }
         }
         if self.phase >= 2 {
-            self.unsupported(bi, "field not found");
+            let out_ty = self.ty[p.node as usize];
+            self.unify(out_ty, concorde_ty::consts::ty::ERROR);
+            if self.kind(rr) != tk::ERROR {
+                let names = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
+                let fname = if tuple {
+                    idx.to_string()
+                } else {
+                    self.f.syms.get(name as usize).cloned().unwrap_or_default()
+                };
+                let msg = format!("no field `{fname}` on type `{}`", names.ty(rr));
+                self.user_err(bi, crate::errors::ek::NO_FIELD, p.node, msg);
+            }
             return Fire::Done;
         }
         Fire::Wait

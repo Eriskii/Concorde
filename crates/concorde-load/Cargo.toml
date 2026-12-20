@@ -1,9 +1,11 @@
 [package]
 name = "concorde-load"
-version = "0.1.0"
-description = "CPU loader for the device-boot window: crate graph, cfg, module discovery, lex and header-parse of the whole std graph"
+version.workspace = true
+description = "Multi-target crate loader: crate graph, cfg evaluation, module discovery, lex, and header parse"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

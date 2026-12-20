@@ -1,9 +1,11 @@
 [package]
 name = "concorde-lex"
-version = "0.1.0"
-description = "GPU lexer: source bytes to token stream and symbol table"
+version.workspace = true
+description = "GPU & CPU lexer: source bytes to token stream and symbol table"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 build = "build.rs"
 

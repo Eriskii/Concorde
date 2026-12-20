@@ -29,8 +29,9 @@ Finish line, measured against `rustc 1.99.1`:
 4. Self-host.
 
 Targets (`docs/TARGETS-1.0.md`, all 7 built in with zero external cross-linkers): `aarch64-apple-darwin` (host Mach-O),
-`x86_64-apple-darwin` (Mach-O), `aarch64-unknown-linux-{gnu,musl}` (ELF64, dynamic or `+crt-static` static-PIE),
-`aarch64-unknown-none` (bare-metal ELF64), and `x86_64-unknown-linux-{gnu,musl}` (ELF64, dynamic or static-PIE).
+`x86_64-apple-darwin` (Mach-O), `aarch64-unknown-linux-{gnu,musl}` (ELF64 dynamic PIE; `#![no_std]` `+crt-static` emits
+zero-`PT_INTERP` static ELF), `aarch64-unknown-none` (bare-metal static ELF64), and `x86_64-unknown-linux-{gnu,musl}`
+(ELF64 dynamic PIE; `#![no_std]` `+crt-static` emits zero-`PT_INTERP` static ELF).
 Artifacts: `bin`, `--test`, `cdylib` (`.dylib`/`.so`), `staticlib` (`.a`), and Cargo `rlib`/`lib`/`proc-macro` manifests.
 
 ## Speed strategy
@@ -46,11 +47,13 @@ Artifacts: `bin`, `--test`, `cdylib` (`.dylib`/`.so`), `staticlib` (`.a`), and C
   pinned at zero discovery cost via `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `cpu:16`, `gpu`,
   `no-gpu`, `no-neon`, `threads=N`). When `METAL_GPU` is enabled, `concorde-load` co-lexes large files on the GPU as
   soon as `concorde_gpu::boot::is_ready()` becomes true, per-body and per-item passes run on the GPU over flat
-  unified-memory columns (`concorde_gpu::stage`, `concorde_check::gpu2::co_check`), lowering merges shard ops/blocks on
-  the GPU (`concorde_lower::gpu_merge`) concurrently with CPU `refs::replay`, dead-stripped codegen compacts live ops on
-  the GPU by default (`concorde_codegen::compile::Backend::compile_stripped`), and `concorde_gpu::awake::Awake` keeps
-  the GPU warm across the back-end pipeline (`docs/GPU-FIRST.md`, `docs/FLOOR.md`). With `CONCORDE_UNITS=cpu` (or
-  `--units cpu`), Metal is never initialized.
+  unified-memory columns (`CommandBatch` + `Len::device`, `concorde_check::gpu2::co_check`), lowering merges shard
+  ops/blocks on the GPU (`concorde_lower::gpu_merge`) concurrently with CPU `refs::replay`, dead-stripped codegen
+  compacts live ops on the GPU by default (`concorde_codegen::compile::Backend::compile_stripped`), and
+  `concorde_gpu::awake::Awake` keeps the GPU warm across the back-end pipeline (`docs/GPU-FIRST.md`, `docs/FLOOR.md`).
+  With `CONCORDE_UNITS=cpu` (or `--units cpu`), body-parse, co-lexing, `co_check`, lower merge, codegen, and boot-time
+  shader prewarm run CPU-only (borrowck is always CPU-only), while front-end resolve and type collection still require
+  Metal GPU in v1.0.
 - **Overlap fixed costs.** The Metal device is created with `MTLCopyAllDevices` (`MTLCreateSystemDefaultDevice`
   blocks on tccd and WindowServer) from a process-start constructor thread (`concorde_gpu::boot`,
   `boot_at_start!`), beside helper threads that pre-touch what Metal needs and prewarm pipelines. Boot-window CPU
@@ -107,7 +110,7 @@ Artifacts: `bin`, `--test`, `cdylib` (`.dylib`/`.so`), `staticlib` (`.a`), and C
 ```
 crates/
   concorde-gpu       Metal context, buffers, batches, the guard; primitives (scan, compaction, radix sort, segmented
-                     ops); stage interpreter (`stage`) & keep-awake lease (`awake`); boot (`boot_at_start!`)
+                     ops); keep-awake lease (`awake`); boot (`boot_at_start!`)
   concorde-cpu       CPU-side shared pieces: hardware capability registry (`Capabilities`/`Units`), three-tier `FastAlloc`
                      global allocator, page-aligned buffers, the thread pool, CRC32C hash maps (`FxMap`/`FxSet`),
                      timeline tracer (`CONCORDE_TRACE`), crash reports
@@ -116,14 +119,14 @@ crates/
   concorde-syntax    token trees, the AST arena, the header and body parsers (GPU, CPU twin)
   concorde-expand    macro expansion: macro_rules, builtins, derives, proc macros, the test harness
   concorde-resolve   DefIds, module name tables, the import fixpoint, header and body paths
-  concorde-ty        the type interner, item signatures (collect), the impl index, the CPU solver
+  concorde-ty        the type interner, item signatures (collect), the impl index, the CPU solver (incl. sound `Send`/`Sync`)
   concorde-front     the front half in one driver: load, expansion, parse, splice, resolve, collect
   concorde-check     body type checking (CPU; data-parallel GPU kernels in `gpu::punify` & `gpu2::co_check`)
-  concorde-borrowck  NLL borrow checker with bounded Metal GPU bit-word dataflow solver (runs beside lowering)
+  concorde-borrowck  CPU NLL borrow checker (enabled by default, incl. closure & `async`/`gen` bodies, runs beside lowering)
   concorde-layout    type layouts & ABI classification matching rustc 1.99 across all 7 ARM64 & x86_64 targets
   concorde-lower     typed bodies to codegen IR per instance, the mono worklist in shards, drops, const evaluation, library roots
   concorde-codegen   ARM64 + direct-reg x86_64 GPU/CPU stencil emitters, Mach-O + ELF64 (`elf.rs`, `elf_link.rs`), `cdylib`/`staticlib` (`libout.rs`), signing
-  concorde-driver    the `concorde` binary: CLI (`build`, `check`, `cargo`, `scoreboard`), rustc shim, portable sysroot, diagnostics, proc macros
+  concorde-driver    the `concorde` binary: CLI (`build`, `check`, `cargo`, `--chip-test`, `scoreboard`), rustc shim, portable sysroot, diagnostics, proc macros
   concorde-oracle    rustc's own expansion, resolution, type and mono facts as text (FORMAT.md)
 ```
 
@@ -225,7 +228,8 @@ library named by `.rlib` and by `.rmeta` (Cargo gives dependents the `.rmeta`, t
 
 `concorde cargo <args...>` (which sets `RUSTC=<current_exe>` and `exec`s `cargo` in place) or
 `RUSTC=path/to/concorde cargo build` (`concorde-driver/src/rustc.rs`): the driver takes rustc's command line when its
-first argument is not one of its own commands (`build`, `check`, `cargo`, `scoreboard`) or after `concorde rustc`.
+first argument is not one of its own commands (`build`, `check`, `cargo`, `--chip-test`/`chip-test`, `scoreboard`, or
+`--help`/`-h`/`help`, which prints usage immediately with zero GPU boot) or after `concorde rustc`.
 `-vV` prints rustc 1.99.1's lines plus a `concorde:` line naming the executable (Cargo hashes them into fingerprints
 and `-C metadata`, so a rebuilt compiler rebuilds everything and rustc's artifacts are never taken for ours); `--print`
 answers `cfg`, `sysroot`, `target-list`, `target-libdir`, `file-names`, `crate-name`, `split-debuginfo`,
@@ -234,13 +238,15 @@ answers `cfg`, `sysroot`, `target-list`, `target-libdir`, `file-names`, `crate-n
 - **Portable zero-spawn sysroot discovery (`src/sysroot.rs`)**: resolves `lib/rustlib/src/rust/library` in `< 0.01 ms`
   with zero subprocesses via 5 tiers: `--sysroot` -> `$CONCORDE_SYSROOT` -> standalone bundle `<exe>/../lib/...` ->
   pure-`stat` `$RUSTUP_HOME` (`$RUSTUP_TOOLCHAIN`, `settings.toml`, `toolchains/*`) -> cold fallback.
-- **Libraries (`rlib`/`lib`/`proc-macro`)**: write manifests under every name `--emit` asks for (`libfoo-H.rlib`,
-  `libfoo-H.rmeta`; `libfoo-H.dylib` for a proc-macro crate), a `foo-H.d` dep-info listing every source of the crate
-  (the loader's module walk of that crate alone, its cfgs applied), and rustc's JSON artifact notices for Cargo
-  pipelining. Starts no GPU work (`wants_gpu` returns false) and takes ~5 ms.
+- **Libraries (`rlib`/`lib`/`proc-macro`)**: write `concorde-lib 1` manifests under every name `--emit` asks for
+  (`libfoo-H.rlib`, `libfoo-H.rmeta`; `libfoo-H.dylib` for a proc-macro crate), a `foo-H.d` dep-info listing every
+  source of the crate (the loader's module walk of that crate alone, its cfgs applied), and rustc's JSON artifact
+  notices for Cargo pipelining. Starts no GPU work (`wants_gpu` returns false) and takes ~5 ms. (Use `cargo check --lib`
+  to type-check/borrow-check a library crate directly, and `cargo test --lib --tests --bins` to avoid `rustdoc --test`
+  attempting to parse `concorde-lib 1` manifests.)
 - **Fast `cargo check` / `concorde check`**: when invoked as `concorde check` or with `--emit=metadata` without `link`,
-  Concorde runs the full front end, type checker, and NLL borrow checker (skipping lowering, codegen, and codegen GPU
-  shader boot) and exits cleanly after writing metadata/dep-info.
+  Concorde runs the full front end, type checker, and default-ON NLL borrow checker (skipping lowering, codegen, and
+  codegen GPU shader boot) and exits cleanly after writing metadata/dep-info.
 - **Compiled artifacts (`bin`, `--test`, `cdylib`, `staticlib`)**: compile the whole crate graph from source and emit
   signed Mach-O or ELF64 executables, shared libraries (`.dylib`/`.so`), or C-linkable static archives (`.a`). Unpinned
   Cargo `build.rs` scripts automatically run in `opt_mode::FAST` with stripped symbols and adaptive thread caps (`4..=8`).
@@ -280,7 +286,7 @@ needs it: lexing text, where a span is, a span's parent, whether a string is an 
 expansion (`TokenStream::expand_expr`).
 
 **Several hosts.** The host runs as several processes of its executable (`pm/hosts.rs`; `CONCORDE_PM_HOSTS`, default
-half the cores), started together when it is built. A round's proc-macro turn (`concorde-expand` `procmacro/turn.rs`)
+`clamp(cpu_threads, 1, 16)`), started together when it is built. A round's proc-macro turn (`concorde-expand` `procmacro/turn.rs`)
 prepares every invocation in the order the turn expands them (hygiene contexts, inputs, the items attribute macros
 consume), deals them out in that order (each to the host with the least input so far, so a host runs its share in
 order), and makes the expansions in that order once their outputs are in: an item's builtin derives, then each proc

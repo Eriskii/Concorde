@@ -39,6 +39,8 @@ pub struct Sig {
     pub known: bool,
     /// The receiver: 0 none or by value, 1 `&self`, 2 `&mut self`.
     pub self_ref: u8,
+    /// Bitmask of input indices `0..32` whose type requires `'static` (e.g. `f: F where F: 'static`, `x: &'static T`).
+    pub static_inputs: u32,
 }
 
 /// The header arena (the merged tree `World::defs[..].node` indexes).
@@ -137,6 +139,8 @@ struct Scope {
     params: Vec<u32>,
     /// `a: b` edges (atoms).
     outlives: Vec<(u64, u64)>,
+    /// Type-parameter atoms (`A_PARAM | sym`) bounded by `'static` (e.g. `F: Send + 'static`).
+    static_params: Vec<u64>,
     /// The atoms `Self` stands for (an impl's self type), or `[A_SELF]` (a trait).
     self_atoms: Vec<u64>,
 }
@@ -350,6 +354,8 @@ struct Input {
     mutable: bool,
     /// `&self` / `&mut self` / `self: &Self`: the receiver elision picks.
     self_ref: bool,
+    /// Argument-position `impl Trait + 'static`.
+    is_static: bool,
 }
 
 /// Reads the signature of fn def `def`.
@@ -410,9 +416,23 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         Some(i) if i.self_ref => 1 + i.mutable as u8,
         _ => 0,
     };
+    let mut static_inputs = 0u32;
+    for (i, inp) in inputs.iter().enumerate() {
+        if i >= 32 {
+            break;
+        }
+        let req_static = inp.top == Some(A_STATIC)
+            || inp.is_static
+            || (inp.top.is_none()
+                && !inp.inner.is_empty()
+                && inp.inner.iter().all(|&a| a == A_STATIC || sc.static_params.contains(&a)));
+        if req_static {
+            static_inputs |= 1u32 << i;
+        }
+    }
     let has_mut_in = inputs.iter().any(|i| i.mutable);
     if (ret.is_none() && !has_mut_in) || inputs.iter().all(|i| i.top.is_none() && i.inner.is_empty()) {
-        return Sig { flows: vec![], conds: vec![], known: true, self_ref };
+        return Sig { flows: vec![], conds: vec![], known: true, self_ref, static_inputs };
     }
     // The elided output lifetime: the receiver's, else the only lifetime of the inputs, else any input's.
     let elided_to: Vec<u64> = match inputs.iter().find(|i| i.self_ref).and_then(|i| i.top) {
@@ -518,7 +538,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         flows.push(f);
         conds.push(c);
     }
-    Sig { flows, conds, known: true, self_ref }
+    Sig { flows, conds, known: true, self_ref, static_inputs }
 }
 
 /// Whether loans in atom `from` reach atom `to`: the same atom, `ANY`, or an outlives chain `from: .. : to`.
@@ -573,7 +593,7 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
     if fl & k::F_REF != 0 {
         let lt = ar.kids(p).find(|&c| ar.kind(c) == k::LIFETIME);
         let top = wk.lifetime(lt);
-        Input { top: Some(top), inner, mutable: fl & k::F_SELF_MUT != 0, self_ref: true }
+        Input { top: Some(top), inner, mutable: fl & k::F_SELF_MUT != 0, self_ref: true, is_static: false }
     } else {
         Input { inner, ..Input::default() }
     }
@@ -589,7 +609,7 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
         if let Some(x) = x {
             wk.atoms(x, &mut inner);
         }
-        return Input { top: Some(top), inner, mutable: ar.flags(t) & k::F_PTR_MUT != 0, self_ref: false };
+        return Input { top: Some(top), inner, mutable: ar.flags(t) & k::F_PTR_MUT != 0, self_ref: false, is_static: false };
     }
     // Single-reference wrapper input (e.g. `self: Pin<&mut Self>`): split the wrapped reference's outer lifetime
     // into `TOP` and its pointee's regions into `INNER`, matching `output_atoms` (so `Pin<&mut MaybeDone<F>>::take_output`
@@ -604,16 +624,18 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
         if let Some(x) = x {
             wk.atoms(x, &mut inner);
         }
-        return Input { top: Some(top), inner, mutable: ar.flags(ft) & k::F_PTR_MUT != 0, self_ref: false };
+        return Input { top: Some(top), inner, mutable: ar.flags(ft) & k::F_PTR_MUT != 0, self_ref: false, is_static: false };
     }
     let mut inner = vec![];
     wk.atoms(t, &mut inner);
+    let mut is_static = false;
     // An argument-position `impl Trait` is a type parameter of its own.
     if ar.kind(t) == k::TY_IMPL {
         wk.fresh += 1;
         inner.push(A_PARAM | (1 << 31) | wk.fresh as u64);
+        is_static = ar.kids(t).any(|b| ar.kind(b) == k::LIFETIME_BOUND && ar.payload(b) == ar.sym_static);
     }
-    Input { top: None, inner, mutable: false, self_ref: false }
+    Input { top: None, inner, mutable: false, self_ref: false, is_static }
 }
 
 /// If `TY_PATH` `t` has no lifetime args and exactly one type arg which is a non-pin `TY_REF` (e.g. `Pin<&mut Self>`,
@@ -830,7 +852,14 @@ fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
     let mut push_lt_bounds = |lhs: u64, kids: &mut dyn Iterator<Item = u32>, bound_kind: u16| {
         for b in kids {
             if ar.kind(b) == bound_kind {
-                sc.outlives.push((lhs, A_NAMED | ar.payload(b) as u64));
+                let sym = ar.payload(b);
+                if sym == ar.sym_static {
+                    if lhs & !0xFFFF_FFFF == A_PARAM && !sc.static_params.contains(&lhs) {
+                        sc.static_params.push(lhs);
+                    }
+                } else {
+                    sc.outlives.push((lhs, A_NAMED | sym as u64));
+                }
             }
         }
     };

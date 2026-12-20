@@ -134,7 +134,12 @@ impl Chk<'_> {
             let tr = res::payload(r);
             let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
             else {
-                self.unsupported(bi, "trait item not found");
+                let out_ty = self.ty[g as usize];
+                self.unify(out_ty, ty::ERROR);
+                let iname = self.f.syms.get((name & 0x7FFF_FFFF) as usize).map_or("", String::as_str);
+                let tname = self.f.paths.get(tr as usize).map_or("trait", String::as_str);
+                let msg = format!("no associated item named `{iname}` found for trait `{tname}`");
+                self.user_err(bi, crate::errors::ek::NO_METHOD, g, msg);
                 return Fire::Done;
             };
             self.use_item(bi, g, item, None, last);
@@ -375,7 +380,14 @@ impl Chk<'_> {
             }
             None if self.phase == 0 && self.is_infer(sr) => Fire::Wait,
             None => {
-                self.unsupported(bi, "associated item not found");
+                let out_ty = self.ty[g as usize];
+                self.unify(out_ty, ty::ERROR);
+                if self.kind(sr) != tk::ERROR {
+                    let names = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
+                    let iname = self.f.syms.get((name & 0x7FFF_FFFF) as usize).map_or("", String::as_str);
+                    let msg = format!("no associated item named `{iname}` found for type `{}`", names.ty(sr));
+                    self.user_err(bi, crate::errors::ek::NO_METHOD, g, msg);
+                }
                 Fire::Done
             }
         }

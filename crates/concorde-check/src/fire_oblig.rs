@@ -104,6 +104,15 @@ impl Chk<'_> {
             });
             &ra_heap
         };
+        let is_auto = self.w.flags(p.a) & concorde_ty::solve_cpu::consts::dyf::AUTO != 0;
+        let is_fmt = p.c == 1 || self.lang.fmt_traits.contains(&p.a);
+        let auto_closure_cand = !self.skip_concrete_obligs
+            && is_auto
+            && ra.len() == 1
+            && ra[0] != 0
+            && ra[0] != concorde_ty::consts::UNSET
+            && ra[0] & concorde_ty::consts::CONST_TAG == 0
+            && ra[0] >= self.ents0;
         let ok_key = if concrete {
             if self.skip_concrete_obligs
                 && (ra.is_empty()
@@ -117,13 +126,19 @@ impl Chk<'_> {
                 return Fire::Done;
             }
             let k = self.oblig_ok_key(bi, p.a, ra, p.b);
-            if k.is_some_and(|k| self.oblig_ok.contains_key(&k)) {
+            if !auto_closure_cand && k.is_some_and(|k| self.oblig_ok.contains_key(&k)) {
                 return Fire::Done;
             }
             k
         } else {
             None
         };
+        if auto_closure_cand {
+            let entry = (bi as u32, self.pend_node(i), p.a, ra[0]);
+            if !self.auto_obligs.contains(&entry) {
+                self.auto_obligs.push(entry);
+            }
+        }
         let fp = Self::hash_resolved(ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
@@ -145,7 +160,8 @@ impl Chk<'_> {
         let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
         let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a)
             || self.lang.async_fns.contains(&p.a);
-        self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
+        self.use_eval =
+            (fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF)) || is_auto || (concrete && is_fmt);
         self.register_nested = true;
         let ans = self.solve_trait_resolved_ans(bi, p.a, ra, true);
         self.register_nested = false;
@@ -160,6 +176,7 @@ impl Chk<'_> {
         self.use_eval = false;
         if st == Status::Ok
             && let Some(k) = ok_key
+            && !auto_closure_cand
             && !(fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF))
         {
             self.oblig_ok.insert(k, ());

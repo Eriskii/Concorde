@@ -393,7 +393,7 @@ impl Score {
             self.funcs, self.ops, self.blocks, self.code_bound_words * 4 / 1024, self.out_bytes
         );
         let runnable = match err {
-            Some(e) => format!("no (build failed: {e})"),
+            Some(e) => format!("no (build failed: {})", e.strip_prefix(crate::errors::ALREADY_REPORTED_PREFIX).unwrap_or(e)),
             None if self.user_stubs > 0 => format!("no ({} user functions are stubs)", self.user_stubs),
             None if self.reach_stubs > 0 => format!("not reliably ({} reachable functions are stubs)", self.reach_stubs),
             None => "yes".into(),

@@ -432,7 +432,12 @@ pub(crate) fn back(
     }
     // Type errors in the user crate and its path libraries fail the build (docs/TYPES.md, rules 240-259).
     if !(cfg.pm_host && cfg.keep_going && !cfg.timings) {
-        let places = crate::errors::Places { ex: &world.ex, merged_old: &world.merged_old, user_file: &cfg.file };
+        let places = crate::errors::Places {
+            ex: &world.ex,
+            merged_old: &world.merged_old,
+            user_file: &cfg.file,
+            remap: &cfg.remap,
+        };
         let names = || world.corpus.specs.iter().map(|s| s.name.clone()).collect();
         let failing = crate::errors::of_build(
             &places,
@@ -464,7 +469,7 @@ pub(crate) fn back(
     // typeck + NLL borrowck` already ran; stop cleanly before `session`, `lower`, `codegen`, and `codesign`.
     if cfg.check_only && host.is_none() && !cfg.pm_host {
         sig?;
-        let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors)?;
+        let bck_bodies = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, &cfg.remap, cfg.json_errors)?;
         if !bck_bodies.is_empty() {
             keep_alive = bck_bodies;
         }
@@ -695,7 +700,7 @@ pub(crate) fn back(
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake.take())
     });
-    let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, cfg.json_errors);
+    let bck_res = crate::borrowck::finish(bck, sc, &world.ex, &p.facts, &cfg.file, &cfg.remap, cfg.json_errors);
     let bck_bodies = match (cg_res, bck_res) {
         (Some(Err(e)), _) => return Err(e),
         (Some(Ok(())), Err(e)) => {

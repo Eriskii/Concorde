@@ -202,20 +202,14 @@ impl Chk<'_> {
                 self.push(pk::PATHREL, bi, g, NONE, NONE, NONE);
             }
             _ => {
-                let w: Vec<String> = b
+                let w: Vec<&str> = b
                     .children(n)
                     .filter(|&c| b.kind[c as usize] == k::PATH_SEG)
-                    .map(|c| self.f.syms.get(b.payload[c as usize] as usize).cloned().unwrap_or_default())
+                    .map(|c| self.f.syms.get(b.payload[c as usize] as usize).map_or("", String::as_str))
                     .collect();
-                self.unsupported(
-                    bi,
-                    &format!(
-                        "unresolved path: {} (res {:x}, words {:x?})",
-                        w.join("::"),
-                        r,
-                        crate::prep::locals::path_words(b, n)
-                    ),
-                )
+                self.unify(t, concorde_ty::consts::ty::ERROR);
+                let msg = format!("cannot find value `{}` in this scope", w.join("::"));
+                self.user_err(bi, crate::errors::ek::UNRESOLVED, g, msg);
             }
         }
     }
@@ -298,7 +292,15 @@ impl Chk<'_> {
                 k::E_FIELD_INIT => {
                     let fd = b.field_pos(c, fields, |f| self.w.defs[f as usize].name).map(|i| fields[i]);
                     let Some(fd) = fd else {
-                        self.unsupported(bi, "unknown or numeric field in a struct literal");
+                        let gc = self.g(bi, c);
+                        let fname = if b.litval[c as usize] != 0 {
+                            (b.litval[c as usize] - 1).to_string()
+                        } else {
+                            self.f.syms.get(b.payload[c as usize] as usize).cloned().unwrap_or_default()
+                        };
+                        let tname = self.f.paths.get(def as usize).map_or("struct", String::as_str);
+                        let msg = format!("struct `{tname}` has no field named `{fname}`");
+                        self.user_err(bi, crate::errors::ek::NO_STRUCT_FIELD, gc, msg);
                         continue;
                     };
                     let raw = self.w.ty_of[fd as usize];

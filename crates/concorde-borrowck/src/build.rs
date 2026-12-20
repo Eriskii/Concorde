@@ -1336,6 +1336,7 @@ impl B<'_, '_> {
             place,
             mutable,
             two_phase: two_phase.is_some(),
+            closure_cap: false,
             node,
             slot: Ir::slot(t, TOP),
         });

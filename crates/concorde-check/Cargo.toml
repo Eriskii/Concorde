@@ -1,9 +1,11 @@
 [package]
 name = "concorde-check"
-version = "0.1.0"
-description = "T4: body type checking in data-parallel rounds (CPU-first prototype)"
+version.workspace = true
+description = "Parallel body type checking, trait obligation solving, coercions, and capture analysis"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

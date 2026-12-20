@@ -313,6 +313,7 @@ pub fn check_all_qos(
 /// Rustc's message head for an error code.
 pub fn code_name(code: u16) -> &'static str {
     match code {
+        373 => "closure may outlive the current function, but it borrows a local variable",
         381 => "used binding is possibly-uninitialized",
         382 => "use of moved value",
         384 => "cannot assign twice to immutable variable",
@@ -330,5 +331,14 @@ pub fn code_name(code: u16) -> &'static str {
         597 => "borrowed value does not live long enough",
         716 => "temporary value dropped while borrowed",
         _ => "borrow check error",
+    }
+}
+
+/// Rustc's message head for a specific error (distinguishes the two directions of `E0502`).
+pub fn headline(e: &Error) -> &'static str {
+    if e.code == 502 && e.msg.starts_with("cannot borrow as immutable") {
+        "cannot borrow as immutable because it is also borrowed as mutable"
+    } else {
+        code_name(e.code)
     }
 }

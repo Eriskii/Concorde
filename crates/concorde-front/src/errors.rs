@@ -174,7 +174,7 @@ pub(crate) fn duplicate_defs(
         let prev = ex
             .locate(d.first_tok as usize)
             .map_or(String::new(), |(p, l, c)| format!(" (previous definition at {}:{l}:{c})", p.display()));
-        format!("error[E0428]: the name `{name}` is defined multiple times in the {ns} namespace{at}{prev}")
+        format!("[E0428] the name `{name}` is defined multiple times in the {ns} namespace{at}{prev}")
     };
     if concorde_cpu::trace::front("errors") {
         for d in &dups {

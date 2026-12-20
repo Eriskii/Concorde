@@ -29,14 +29,19 @@ impl Stack {
 
     /// Reads, lexes and header-parses `paths` (each its own file of one shared buffer).
     pub fn parse_files(&self, paths: &[PathBuf]) -> Result<Parsed, String> {
-        self.parse_files_opts(paths, false)
+        self.parse_files_editions(paths, &[], false)
     }
 
     /// `bodies`: also parse every function body, constant initialiser, ... (and those of items inside them).
     pub fn parse_files_opts(&self, paths: &[PathBuf], bodies: bool) -> Result<Parsed, String> {
+        self.parse_files_editions(paths, &[], bodies)
+    }
+
+    /// Reads, lexes (marking per-file edition keywords via [`concorde_lex::mark_edition`]) and parses `paths`.
+    pub fn parse_files_editions(&self, paths: &[PathBuf], editions: &[u16], bodies: bool) -> Result<Parsed, String> {
         let ctx = &self.ctx;
         let loaded = ctx.load_files(paths, 4)?;
-        let lex = self.lex(&loaded.bytes, &loaded.file_start)?;
+        let lex = self.lex(&loaded.bytes, &loaded.file_start, editions)?;
         let n = lex.token_count();
         let file_start = ctx.upload_slice(&loaded.file_start)?;
         let input = TokenInput {
@@ -79,12 +84,34 @@ impl Stack {
 
 impl Stack {
     /// Lexes on the CPU (`concorde_lex::cpu::CpuLexer`), or on the GPU with `CONCORDE_GPU_UNBOUNDED=1`.
-    fn lex(&self, bytes: &GpuBuffer<u8>, file_start: &[u32]) -> Result<LexOutput, String> {
+    fn lex(&self, bytes: &GpuBuffer<u8>, file_start: &[u32], editions: &[u16]) -> Result<LexOutput, String> {
         let ctx = &self.ctx;
         if concorde_gpu::safety::unbounded("the GPU lexer").is_ok() {
-            return Ok(self.lexer.lex_blocking(ctx, bytes, file_start)?.0);
+            let mut out = self.lexer.lex_blocking(ctx, bytes, file_start)?.0;
+            if editions.iter().any(|&ed| ed < 2024) {
+                let n = out.token_count();
+                let lo = out.lo.as_slice();
+                let kind = out.kind.as_slice();
+                let aux = out.aux.as_slice();
+                let mut flags = out.flags.as_slice()[..n].to_vec();
+                for (f, &ed) in editions.iter().enumerate() {
+                    if ed < 2024 && f + 1 < file_start.len() {
+                        let a = lo[..n].partition_point(|&b| b < file_start[f]);
+                        let b = lo[..n].partition_point(|&b| b < file_start[f + 1]);
+                        concorde_lex::mark_edition(&kind[a..b], &mut flags[a..b], &aux[a..b], ed);
+                    }
+                }
+                out.flags = ctx.upload_slice(&flags)?;
+            }
+            return Ok(out);
         }
-        let out = concorde_lex::cpu::CpuLexer::new(8).lex_blocking(bytes.as_slice(), file_start)?;
+        let mut out = concorde_lex::cpu::CpuLexer::new(8).lex_blocking(bytes.as_slice(), file_start)?;
+        for (f, &ed) in editions.iter().enumerate() {
+            if ed < 2024 && f + 1 < out.file_token_start.len() {
+                let (a, b) = (out.file_token_start[f] as usize, out.file_token_start[f + 1] as usize);
+                out.mark_edition(a, b, ed);
+            }
+        }
         Ok(LexOutput::from_columns(
             ctx.upload_slice(out.kind())?,
             ctx.upload_slice(out.flags())?,

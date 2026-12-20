@@ -242,6 +242,108 @@ pub static STD_GRAPH: [CrateSpec; 25] = [
 pub const PROC_MACRO_CRATES: &[&str] = &["proc_macro", "rustc_literal_escaper"];
 pub const TEST_CRATES: &[&str] = &["test", "getopts", "rustc_std_workspace_std"];
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Index of `library/vendor/<pkg>-<ver>` directories built in a single `read_dir` scan (<0.05 ms), so std crate roots
+/// resolve across any Rust toolchain version (`1.94`–`1.101+` / nightly) even when vendored crate versions change.
+#[derive(Debug, Default)]
+pub struct VendorIndex {
+    exact: HashMap<String, String>,
+    by_pkg: HashMap<String, Vec<String>>,
+}
+
+impl VendorIndex {
+    /// Scans `library/vendor/` once. Missing or unreadable `vendor/` produces an empty index (exact paths still tried).
+    pub fn scan(library: &Path) -> VendorIndex {
+        let mut idx = VendorIndex::default();
+        let Ok(rd) = std::fs::read_dir(library.join("vendor")) else { return idx };
+        for entry in rd.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Some((pkg, _)) = split_pkg_version(&name) {
+                let key = normalize_pkg(pkg);
+                idx.by_pkg.entry(key).or_default().push(name.clone());
+            }
+            idx.exact.insert(name.clone(), name);
+        }
+        // Highest version first when multiple versions of the same vendored crate coexist.
+        for dirs in idx.by_pkg.values_mut() {
+            dirs.sort_by(|a, b| {
+                let va = split_pkg_version(a).map(|(_, v)| parse_semver(v));
+                let vb = split_pkg_version(b).map(|(_, v)| parse_semver(v));
+                vb.cmp(&va).then_with(|| b.cmp(a))
+            });
+        }
+        idx
+    }
+
+    /// Resolves a `CrateSpec::root` relative path against `library`:
+    /// - `vendor/<pkg>-<ver>/<tail>`: exact match first, else highest matching `vendor/<pkg>-*/<tail>`.
+    /// - `compiler-builtins/compiler-builtins/src/lib.rs`: falls back to `vendor/compiler_builtins-*/src/lib.rs` on
+    ///   older toolchains where `compiler_builtins` lived under `vendor/`.
+    pub fn resolve(&self, library: &Path, rel: &str) -> PathBuf {
+        if let Some(rest) = rel.strip_prefix("vendor/")
+            && let Some((dir, tail)) = rest.split_once('/')
+        {
+            if self.exact.contains_key(dir) {
+                return library.join(rel);
+            }
+            if let Some((pkg, _)) = split_pkg_version(dir)
+                && let Some(cands) = self.by_pkg.get(&normalize_pkg(pkg))
+            {
+                for cand in cands {
+                    let p = library.join("vendor").join(cand).join(tail);
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+            }
+            return library.join(rel);
+        }
+        let direct = library.join(rel);
+        if rel == "compiler-builtins/compiler-builtins/src/lib.rs"
+            && !direct.is_file()
+            && let Some(cands) = self.by_pkg.get("compiler_builtins")
+        {
+            for cand in cands {
+                let p = library.join("vendor").join(cand).join("src/lib.rs");
+                if p.is_file() {
+                    return p;
+                }
+            }
+        }
+        direct
+    }
+}
+
+/// Splits `"rustc-literal-escaper-0.0.8"` into `("rustc-literal-escaper", "0.0.8")` at the last `'-'` followed by an
+/// ASCII digit.
+fn split_pkg_version(dir: &str) -> Option<(&str, &str)> {
+    let bytes = dir.as_bytes();
+    for i in (1..bytes.len().saturating_sub(1)).rev() {
+        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
+            return Some((&dir[..i], &dir[i + 1..]));
+        }
+    }
+    None
+}
+
+fn normalize_pkg(pkg: &str) -> String {
+    pkg.replace('-', "_")
+}
+
+fn parse_semver(ver: &str) -> (u32, u32, u32, String) {
+    let (core, rest) = ver.split_once(['-', '+']).map_or((ver, ""), |(c, r)| (c, r));
+    let mut it = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let major = it.next().unwrap_or(0);
+    let minor = it.next().unwrap_or(0);
+    let patch = it.next().unwrap_or(0);
+    (major, minor, patch, rest.to_string())
+}
+
 /// Id of the crate called `name` in the std graph.
 pub fn crate_id(name: &str) -> Option<CrateId> {
     STD_GRAPH.iter().position(|c| c.name == name).map(|i| i as CrateId)
@@ -275,5 +377,68 @@ mod tests {
         for (c, _, _) in MACRO_MODULES {
             assert_eq!(STD_GRAPH[*c as usize].name, "libc");
         }
+    }
+
+    #[test]
+    fn vendor_index_resolves_across_toolchain_versions() {
+        let root = std::env::temp_dir().join(format!("concorde-vendor-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "// lib\n").unwrap();
+        };
+        // Simulate an older toolchain (e.g. 1.94.0) with different vendored crate versions and multiple libc versions.
+        mk("core/src/lib.rs");
+        mk("vendor/hashbrown-0.15.2/src/lib.rs");
+        mk("vendor/rustc-demangle-0.1.24/src/lib.rs");
+        mk("vendor/miniz_oxide-0.8.0/src/lib.rs");
+        mk("vendor/cfg-if-1.0.0/src/lib.rs");
+        mk("vendor/libc-0.2.99/src/lib.rs");
+        mk("vendor/libc-0.2.170/src/lib.rs");
+        mk("vendor/rustc-literal-escaper-0.0.5/src/lib.rs");
+        mk("vendor/compiler_builtins-0.1.150/src/lib.rs");
+
+        let idx = VendorIndex::scan(&root);
+        // Non-vendor path unchanged.
+        assert_eq!(idx.resolve(&root, "core/src/lib.rs"), root.join("core/src/lib.rs"));
+        // Dynamic version match across hyphenated, underscored, and multi-version crates (0.2.170 > 0.2.99).
+        assert_eq!(
+            idx.resolve(&root, "vendor/hashbrown-0.17.1/src/lib.rs"),
+            root.join("vendor/hashbrown-0.15.2/src/lib.rs")
+        );
+        assert_eq!(
+            idx.resolve(&root, "vendor/rustc-demangle-0.1.28/src/lib.rs"),
+            root.join("vendor/rustc-demangle-0.1.24/src/lib.rs")
+        );
+        assert_eq!(
+            idx.resolve(&root, "vendor/miniz_oxide-0.9.1/src/lib.rs"),
+            root.join("vendor/miniz_oxide-0.8.0/src/lib.rs")
+        );
+        assert_eq!(
+            idx.resolve(&root, "vendor/cfg-if-1.0.4/src/lib.rs"),
+            root.join("vendor/cfg-if-1.0.0/src/lib.rs")
+        );
+        assert_eq!(
+            idx.resolve(&root, "vendor/libc-0.2.189/src/lib.rs"),
+            root.join("vendor/libc-0.2.170/src/lib.rs")
+        );
+        assert_eq!(
+            idx.resolve(&root, "vendor/rustc-literal-escaper-0.0.8/src/lib.rs"),
+            root.join("vendor/rustc-literal-escaper-0.0.5/src/lib.rs")
+        );
+        // Older toolchain compiler-builtins fallback to vendor/compiler_builtins-*.
+        assert_eq!(
+            idx.resolve(&root, "compiler-builtins/compiler-builtins/src/lib.rs"),
+            root.join("vendor/compiler_builtins-0.1.150/src/lib.rs")
+        );
+        // Exact match wins if present alongside another version.
+        mk("vendor/libc-0.2.189/src/lib.rs");
+        let idx2 = VendorIndex::scan(&root);
+        assert_eq!(
+            idx2.resolve(&root, "vendor/libc-0.2.189/src/lib.rs"),
+            root.join("vendor/libc-0.2.189/src/lib.rs")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

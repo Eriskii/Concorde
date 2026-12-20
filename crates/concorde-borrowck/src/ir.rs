@@ -192,6 +192,7 @@ pub struct Loan {
     pub place: u32,
     pub mutable: bool,
     pub two_phase: bool,
+    pub closure_cap: bool,
     pub node: u32,
     /// The slot loans of this borrow start in (`Ir::slot`).
     pub slot: u32,

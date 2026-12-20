@@ -25,7 +25,7 @@ everything").
 | lowering: every non-generic body and every needed instance | `concorde-lower` | CPU, 16 shards | 40 | `docs/LOWER.md` |
 | codegen, link, sign | `concorde-codegen` | CPU | 6 | `concorde-codegen/IR.md` |
 
-Live GPU stages include the data-parallel GPU checker (`concorde_check::gpu::punify`, `concorde_check::gpu2::co_check`), the default GPU codegen back end (`concorde-codegen`, CPU twin via `--units no-gpu`), the bounded GPU borrow checker (`concorde-borrowck`), and the bounded GPU lexer (`concorde-lex`). `concorde_gpu::stage` and `concorde_gpu::awake` provide the bounded GPU stage interpreter and keep-awake lease.
+Live GPU stages include the data-parallel GPU checker (`concorde_check::gpu::punify`, `concorde_check::gpu2::co_check`), the default GPU codegen back end (`concorde-codegen`, CPU twin via `--units no-gpu`), and the bounded GPU lexer (`concorde-lex`). NLL borrow checking (`concorde-borrowck`, enabled by default) runs CPU-only beside lowering. `concorde_gpu::awake` and single-command-buffer `CommandBatch` + `Len::device` indirect dispatches minimize host/GPU boundary latency.
 
 ## Crates and their contracts
 

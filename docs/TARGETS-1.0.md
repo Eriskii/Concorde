@@ -3,10 +3,10 @@
 ## 1. The 1.0 vs. 2.0+ Release Boundary
 
 ### Concorde 1.0 Scope
-1. **Host Platform:** **Apple Silicon macOS (`aarch64-apple-darwin`)** across the full M-series lineup (`M1`..`M5`, Base / Air / Pro / Max / Ultra, `8 GB`..`192+ GB` unified memory).
-   - Zero hardcoded M5 Pro core counts or memory ceilings: `Capabilities::global()` (`crates/concorde-cpu/src/caps.rs`) and `MetalContext` dynamically adapt CPU worker pool widths, GPU threadgroup sizes, and arena/reservation sizing to the host chip, with `--units` / `CONCORDE_UNITS` overrides allowing deterministic simulation of 4-, 8-, 10-, and 12-core chips and `--units no-gpu` CPU-twin fallback.
+1. **Host Platform:** **Apple Silicon macOS (`aarch64-apple-darwin`)** across the full M-series lineup (`M1`..`M6`, Base / Air / Pro / Max / Ultra, `8 GB`..`192+ GB` unified memory).
+   - Zero hardcoded M5 Pro core counts or memory ceilings: `Capabilities::global()` (`crates/concorde-cpu/src/caps.rs`) and `MetalContext` dynamically adapt CPU worker pool widths, GPU threadgroup sizes, and arena/reservation sizing to the host chip, with `--units` / `CONCORDE_UNITS` overrides allowing deterministic simulation of 4-, 8-, 10-, and 12-core chips and `--units no-gpu` CPU-twin back-end/check fallback (front-end resolve/type collection still uses Metal GPU in v1.0).
 2. **Modes & Performance Bar (Default Debug `-O0` + `--fast`):**
-   - **Never regress current compile speeds, runtime speeds, or binary sizes:** Default (`-O0`, full `debug_assertions` + `overflow_checks` + `RUST_BACKTRACE=1` symbols) and `--fast` (`-C opt-level=fast`, also auto-selected on unpinned Cargo `build.rs` scripts) must stay at or surpass Wave 37 baselines (`<= 181 ms` cold `hello_m3`, `< 2.00 MiB` stripped / `< 2.50 MiB` default `std` binary, `4 / 4` Axis-A runtime wins over `-O3`-prebuilt `rustc`, `< 12 s` Bevy `Probe C1` / `< 13 s` Bevy `Probe C2`).
+   - **Wave 48–50 verified baselines (M5 Pro, default `CONCORDE_BORROWCK=on` + strict `E0277`):** `hello_m3` Default **`118.6 ms`** wall (`98.5 ms` internal, `2,099,000 B`, exec `2.31 ms`), `--fast` **`113.1 ms`** wall (`92.3 ms` internal, `2,891,240 B`, exec `2.26 ms`), `bevy` 380-crate Cargo build **`7.06 s`** Apple / **`7.35 s`** x86 (`77.4 MB`, exec `30.7 ms`), `bevy_ecs` **`1.39 s`** Apple / **`1.34 s`** ARM & x86, 2-stage release self-host **`11.28 s`** (`Stage 1 2.16 s`, `Stage 2 9.01 s`, `60,105,808 B`, 100% bit-exact).
 3. **Top-Shelf Correctness & Clean Architecture:**
    - Lean, deslopped codebase (Waves 1 + 38 dead-subsystem demolition & deduplication).
    - **Self-Hosting Fixed Point:** Concorde compiling Concorde (`Stage 0 -> Stage 1 -> Stage 2` deterministic bootstrap) + running Concorde's own test suites under `RUSTC=concorde`.
@@ -32,7 +32,7 @@ In Concorde:
 
 ---
 
-## 3. Multi-Chip Apple Silicon Readiness (`M1`..`M5`, `8 GB`..`192 GB`)
+## 3. Multi-Chip Apple Silicon Readiness (`M1`..`M6`, `8 GB`..`192 GB`)
 
 Before 1.0 ships across varied Apple Silicon machines, three host invariants keep performance smooth from an 8-core / 8 GB M1 MacBook Air up to an Ultra workstation:
 1. **Dynamic Thread & Arena Scaling:** Worker counts derive exclusively from `Capabilities::global().cpu_threads` (or `--units threads=N`), never fixed array bounds assuming 18 cores; virtual `mmap` codegen reservations rely on demand paging so untouched virtual pages consume 0 physical RAM on 8 GB / 16 GB systems, capped proportionally when `hw.memsize <= 8 GiB`.
@@ -52,7 +52,7 @@ Introduce a compact `TargetSpec` (`Copy`, 16–24 bytes) threaded into `concorde
 ### Seam 2 — Direct ELF64 Emitter, Static Archive Linker & Library Outputs (`elf.rs`, `elf_link.rs`, `libout.rs`)
 Complete native ELF64 + FFI library backend alongside `macho.rs`, emitting Linux / bare-metal ELF64 (`EM_AARCH64 = 183`, `EM_X86_64 = 62`) and Mach-O/ELF `cdylib`/`staticlib` artifacts directly from `ModuleBuf` with zero external linkers:
 - **Segments (`elf.rs`):** `PT_PHDR`, `PT_INTERP` (`/lib/ld-linux-aarch64.so.1`, `/lib64/ld-linux-x86-64.so.2`, `/lib/ld-musl-*.so.1` for dynamic PIE; omitted for `-C target-feature=+crt-static` static-PIE and bare-metal `-none`), `PT_LOAD` (`R|X` `.text`, `R` `.rodata` + `.eh_frame_hdr`/`.eh_frame`, `R|W` `.tdata`/`.dynamic`/`.got`/`.data`/`.bss`), `PT_DYNAMIC`, `PT_TLS`, `PT_GNU_EH_FRAME`, `PT_GNU_STACK` (`RW`), and `PT_GNU_RELRO`.
-- **Zero-Sysroot Dynamic Imports & Static-PIE:** Dynamic ELF symbol imports (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, `ld-linux*.so`) resolve by flat symbol name via `.dynsym` + `.gnu.hash` + `.rela.dyn` (`GLOB_DAT` / `JUMP_SLOT`) + `DT_NEEDED`. Passing `-C target-feature=+crt-static` enables `ElfConfig::static_pie` (zero `PT_INTERP`, self-relocating static-PIE). Bare-metal `aarch64-unknown-none` (`#![no_std]`) emits static `ET_EXEC` with zero `PT_INTERP`/`PT_DYNAMIC`.
+- **Zero-Sysroot Dynamic Imports & Static-PIE:** Dynamic ELF symbol imports (`libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, `ld-linux*.so`, or `libc.so` via `/lib/ld-musl-aarch64.so.1` / `/lib/ld-musl-x86_64.so.1` for `std` musl binaries in v1.0) resolve by flat symbol name via `.dynsym` + `.gnu.hash` + `.rela.dyn` (`GLOB_DAT` / `JUMP_SLOT`) + `DT_NEEDED`. Passing `-C target-feature=+crt-static` enables `ElfConfig::static_pie`, emitting a zero-`PT_INTERP` self-relocating static-PIE ELF whenever zero dynamic imports remain (e.g. `#![no_std]` Linux binaries). Bare-metal `aarch64-unknown-none` (`#![no_std]`) emits static `ET_EXEC` with zero `PT_INTERP`/`PT_DYNAMIC`.
 - **In-Memory ELF64 Static Archive Linker (`elf_link.rs`):** Extracts `.a` archives and `.o` (`ET_REL`) objects (`ModuleBuf::static_archives`), resolving symbols and applying `R_AARCH64_*` and `R_X86_64_*` relocations directly into the output image (mirroring macOS `native.rs`).
 - **Standalone FFI Libraries (`libout.rs`):** Emits `--crate-type cdylib` (signed Mach-O `MH_DYLIB` `.dylib` & ELF64 `ET_DYN` `.so`) and `--crate-type staticlib` (BSD `.a` wrapping 8-byte-aligned `MH_OBJECT` with `__.SYMDEF SORTED` + per-TLV local symbols for Apple `ld64`, and GNU `.a` wrapping `ET_REL` with `/` symbol index for Linux `ld`/`gcc`).
 - **Unwinding (`.eh_frame` + `.eh_frame_hdr`):** Emits standard DWARF CIE + per-function FDE (`e_machine`-aware ARM64 `x29/x30` & x86_64 `rbp/rip`) + binary-searchable `.eh_frame_hdr` + GCC-style `.gcc_except_tab` LSDAs, verified by the local `ld-linux.so` + DWARF unwind simulator (`tests/elf_verify.rs`).
@@ -93,20 +93,22 @@ Reuses **98%+** of the existing ARM64 `stencil_gen`, 12-GPR register cache (`x12
 
 ---
 
-## 6. Verified 1.0 Implementation Status (Waves 40–43)
+## 6. Verified v1.0.0 Implementation Status (Waves 40–50, `32efa00e`)
 
-All **7 Concorde 1.0 target triples** and all **4 artifact kinds** (`bin`, `--test`, `cdylib`, `staticlib`) are live and verified end-to-end on Apple Silicon CPU + Metal GPU with **0.0 ms host regression**:
+All **7 Concorde 1.0 target triples** and all **4 artifact kinds** (`bin`, `--test`, `cdylib`, `staticlib`) are live and verified end-to-end on Apple Silicon CPU + Metal GPU under **default `CONCORDE_BORROWCK=on` (`Mode::On`)** and strict `E0277` bounds:
 
-- **All 7 / 7 Sysroot Graphs (`365,372 / 365,372` Bodies) `100.00%` Clean Across Type-Check & NLL Borrow-Check:**
-  - `aarch64-apple-darwin` (`54,511/54,511`), `aarch64-unknown-linux-gnu` (`58,188/58,188`), `aarch64-unknown-linux-musl` (`57,919/57,919`), `aarch64-unknown-none` (`35,428/35,428`), `x86_64-apple-darwin` (`50,812/50,812`), `x86_64-unknown-linux-gnu` (`54,395/54,395`), `x86_64-unknown-linux-musl` (`54,119/54,119`) — verified via `examples/check_targets.rs --all` and `concorde-borrowck/tests/targets.rs`.
-- **Generic ARM64 Direct ELF64 Cross-Compilation (`elf.rs`, `elf_link.rs`, `tools/cross_arm64_test.py`):**
-  - `aarch64-unknown-none` (`151.9 ms`, static `ET_EXEC`), `aarch64-unknown-linux-gnu` (`213.7 ms`, `ET_DYN` PIE), `aarch64-unknown-linux-musl` (`218.0 ms`, dynamic or `-C target-feature=+crt-static` static-PIE), in-memory `.a`/`.o` static linking (`elf_link.rs`), and real Cargo cross-builds (`itoa`, `hashbrown`, `regex`, `tokio`, `serde_derive`) with native macOS proc-macro hosts.
-- **Wave 42 Rule-0 Direct-Register `x86_64` Metal GPU + CPU Twin (`x86/`, `shaders/cg_x86.metal`, `llvm_x86.rs`):**
-  - GPU `cg_x86.metal` == CPU `x86/` byte-identical direct-register synthesis cuts x86_64 binary sizes by **-20% to -24%** (`hello_m3` `2.35 MiB`, 380-crate `bevy` `118.98 MB` in `14.88 s`), verified across 120-program `randir` differential fuzz (`GPU == CPU` & `x86_exec == native ARM64`) and `219/219` M1–M12 Rosetta 2 live execution parity (`102M+` instructions).
-- **Wave 43 FFI Libraries (`cdylib` / `staticlib`), Static-PIE & Local Cross-Target Verification (`libout.rs`, `tests/elf_verify.rs`):**
-  - Live host macOS `cdylib` (`ctypes.CDLL` / `dlopen`) and `staticlib` (`clang main.c lib*.a` with full `std` `Vec` + multi-TLV TLS + exported `#[no_mangle]` functions & statics) verified end-to-end.
-  - Offline cross-target `ld-linux.so` dynamic-loader + DWARF `.eh_frame_hdr`/`.eh_frame`/LSDA unwinding simulator (`tests/elf_verify.rs`, `73/73` `concorde-codegen` tests PASS).
-- **Concorde 1.0 Ergonomics, Self-Hosting & Ecosystem Proof:**
-  - Zero-spawn 5-tier portable sysroot (`src/sysroot.rs`), `concorde cargo`, fast `concorde check` / `cargo check`, cold-path caret & JSON span diagnostics (`src/errors.rs`), `Stage 1 == Stage 2` byte-identical self-hosting, `110/110` Cargo corpus, and `81+` upstream `#[test]` suites (`4,056+` tests).
-- **Multi-Chip Apple Silicon Scaling (`concorde-cpu`, `concorde-load`, `concorde-borrowck`, `concorde-check`):**
-  - Dynamic `Capabilities::global().cpu_threads` + `host_memory_bytes()` (`<= 8 GiB` demand-paged low-memory mode) verified bit-identical (`UNITS_DISTINCT=1`) across `threads = 1..16` and `--units no-gpu`.
+- **All 7 / 7 Sysroot Graphs (`check_targets --all` & `concorde-borrowck/tests/targets.rs`) `100.00%` Clean Across Type-Check & NLL Borrow-Check:**
+  - `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-unknown-none`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` (`7/7` `100.00%`).
+- **Wave 50 Verified M5 Pro Benchmarks & Test Matrix (`32efa00e`, default `Mode::On` borrowck):**
+  - `hello_m3` Default: **`118.6 ms`** wall / `98.5 ms` internal (`2,099,000 B`, exec `2.31 ms`); `--fast`: **`113.1 ms`** wall / `92.3 ms` internal (`2,891,240 B`, exec `2.26 ms`).
+  - Cargo crates: `c10_hashbrown` **`152.3 ms`** (`103.5 ms` total, `2,335,784 B`), `c22_regex` **`204.4 ms`** (`150.6 ms` total, `6,198,320 B`), `c76_tokio` **`496.6 ms`** (`221.7 ms` total, `2,974,872 B`), `c80_rkyv` **`0.56 s`**; Wave 48 `bevy_ecs` **`1.39 s`** Apple / **`1.34 s`** ARM & x86, 380-crate `bevy` **`7.06 s`** Apple / **`7.35 s`** x86 (`77.4 MB`, exec `30.7 ms`).
+  - 2-Stage Release Self-Host (`selfhost.py --release --stages 2`, full 230k LOC Concorde): **`11.28 s`** total (Stage 1 `2.16 s`, Stage 2 `9.01 s`, `60,105,808 B`, 100% bit-exact).
+  - Full Test Matrix: `m1..m12` **`485/485`**, `cargo_corpus --set gate` **`32/32`**, `check_targets --all` **`7/7` (`100.00%`)**, `crate_tests` **`10/10`** (`1,832` upstream tests incl. `brotli-decompressor`, `xml-rs`, `num-traits`, `bytes`), `ci_cross_bundle` **`9/9`** Rosetta 2, `--chip-test` **`14/14`**.
+- **Generic ARM64 & x86_64 Direct ELF64/Mach-O Cross-Compilation & FFI Libraries (`elf.rs`, `elf_link.rs`, `libout.rs`, `cg_x86.metal`):**
+  - Real C ABI (AAPCS64 `x8` sret, HFAs, SysV mixed structs) for Rust-defined `extern "C"` functions and indirect function pointers, real Linux `cdylib` TLSDESC TLS on AArch64 and x86_64, ELF64/Mach-O `staticlib` (`ET_REL`/`MH_OBJECT`) archives linkable with `clang`/`gcc`, `#![no_std]` zero-`PT_INTERP` static ELF (`aarch64-unknown-none` / `+crt-static`), and dynamic `std` musl/glibc PIE binaries.
+- **Verified External Multi-Chip Apple Silicon Matrix (`M1 Pro`, `M3`, `M4 Max`, `M5 Pro`, `M6`):**
+  - **Apple M1 Pro** (`Apple7`): 10-core macOS 27.3 (`rustc 1.99.1`) **14/14 PASS** (`246–278 ms` warm, live Rosetta 2 PASS, `TRIPWIRE: CLEAN`); 8-core macOS 14.6.1 (`rustc 1.100.1`) `281–301 ms` warm; Wave 50 Metal AGX `thread&` fix verified across all 5 shader crates.
+  - **Apple M3** (`Apple9`, `Mac15,12`, macOS 26.3, 4P+4E, 16 GiB, `rustc 1.100.1`): **14/14 PASS** (`check-only` `198.2 ms`, `--fast` `216.3 ms`, default warm `228.3 ms`, `TRIPWIRE: CLEAN`).
+  - **Apple M4 Max** (`Apple9`, macOS 26.6.2, `rustc 1.100.0`): `160–181 ms` warm (`check-only` `160.4 ms`, `--fast` `167.5 ms`), multi-crate & `--chip-test` portability verified (dynamic `library/vendor/` discovery).
+  - **Apple M5 Pro** (`Apple10`, macOS 26): primary dev/CI machine (`113–119 ms` warm compile, `14/14` `--chip-test`, `7.06 s` `bevy`, `11.28 s` 2-stage self-host).
+  - **Apple M6** (`Apple10`, macOS 27.0.1, 3-tier 12-core, `rustc 1.99.1`): **14/14 PASS** (`127.8 ms` `check-only`, `134.1 ms` `--fast`, `155.5 ms` default warm) + real-world 29-crate Metal LLM inference engine (`objc2-metal`, `rayon`, `crossbeam`, `serde_json`, `minijinja`, `fancy-regex`, `memmap2`): clean `--release` **`2.36 s`** vs `rustc --release` `34.75 s` (**14.7x faster**) vs `rustc cargo check` `6.32 s` (**2.7x faster than check-only**); runtime `29.66 tok/s` vs `rustc` `29.93 tok/s` (within 1% of LLVM `-O3` + thin-LTO, 32/32 tokens bit-exact).

@@ -10,7 +10,7 @@ Concorde is a standalone, GPU-accelerated Rust compiler for Apple Silicon macOS 
 
 Concorde compiles Rust's standard library from source on every build. You need:
 
-- **Apple Silicon Mac** running macOS 14+ (M1 / M2 / M3 / M4 / M5, 8 GB RAM and up).
+- **Apple Silicon Mac** running macOS 14+ (M1 / M2 / M3 / M4 / M5 / M6, 8 GB RAM and up).
 - **Rust standard library sources (`rust-src`)**:
   ```bash
   rustup component add rust-src
@@ -20,7 +20,7 @@ Concorde compiles Rust's standard library from source on every build. You need:
 ### Building from source
 
 ```bash
-git clone https://github.com/your-org/Concorde.git
+git clone https://github.com/Eriskii/Concorde.git
 cd Concorde
 cargo build --release -p concorde-driver
 ```
@@ -72,11 +72,11 @@ Run `concorde --print sysroot` to verify which sysroot Concorde resolved.
 `concorde cargo <args...>` sets `RUSTC` to the running `concorde` binary and `exec`s `cargo` in place with zero wrapper overhead:
 
 ```bash
-concorde cargo build              # debug build (with Concorde's aggressive -O0 defaults)
-concorde cargo build --release    # release build (-O3)
-concorde cargo check              # fast front + typeck + NLL borrowck (skips lowering & codegen)
-concorde cargo test               # compile and run #[test] suites
-concorde cargo run -- arg1 arg2   # build and execute your binary
+concorde cargo build                      # debug build (with Concorde's aggressive -O0 defaults)
+concorde cargo build --release            # release build (-O3)
+concorde cargo check                      # fast front + typeck + NLL borrowck (skips lowering & codegen)
+concorde cargo test --lib --tests --bins  # compile and run #[test] suites (skips rustdoc doctests)
+concorde cargo run -- arg1 arg2           # build and execute your binary
 ```
 
 ### Using `RUSTC` directly
@@ -86,17 +86,18 @@ Concorde is a drop-in `rustc` frontend (`rustc 1.99.1` compatible CLI):
 ```bash
 RUSTC=/path/to/concorde cargo build
 RUSTC=/path/to/concorde cargo check
-RUSTC=/path/to/concorde cargo test
+RUSTC=/path/to/concorde cargo test --lib --tests --bins
 RUSTC=/path/to/concorde cargo run
 ```
 
 ### How Cargo builds work under Concorde
 
-- **Library dependencies (`rlib` / `lib`)**: Each dependency crate writes a lightweight manifest + `.d` dep-info in ~5 ms with **no GPU boot**. Cargo pipelines dependent crates immediately via `--json=artifacts`.
+- **Library dependencies (`rlib` / `lib`) are manifest-only for maximum multi-crate speed**: Each dependency crate — and `cargo build --lib` on a library crate — writes a lightweight `concorde-lib 1` manifest + `.d` dep-info in ~5 ms with **no GPU boot** and does not type-check or compile the library on its own. Cargo pipelines dependent crates immediately via `--json=artifacts`. To type-check and borrow-check library code directly, run **`concorde cargo check --lib`** or build a binary / `--test` target that links it.
+- **Doctests (`cargo test`)**: Plain `cargo test` also invokes `rustdoc --test`, which tries to parse Concorde's text `concorde-lib 1` `.rlib` manifests as binary LLVM/rustc metadata and fails. Pass **`cargo test --lib --tests --bins`** (or `--test <name>`) to run unit, integration, and binary test harnesses cleanly.
 - **Whole-world final build**: The final binary, test harness, `cdylib`, or `staticlib` compiles the entire linked crate graph (`std` + all dependencies + your crate) together in unified CPU+GPU memory.
-- **Fast `cargo check`**: When Cargo passes `--emit=metadata` without `link`, Concorde runs the full front end, type checker, and NLL borrow checker (emitting rich source-span caret or JSON diagnostics) and stops before lowering and codegen — skipping GPU codegen shader boot completely.
+- **Fast `cargo check`**: When Cargo passes `--emit=metadata` without `link`, Concorde runs the full front end, type checker, and default-ON NLL borrow checker (emitting rich source-span caret or JSON diagnostics) and stops before lowering and codegen — skipping GPU codegen shader boot completely.
 - **Build scripts (`build.rs`)**: Automatically detected (`--crate-name build_script_build` under Cargo), built with `opt_mode::FAST` + stripped symbols and adaptive thread caps (`4..=8` threads) so concurrent build scripts saturate the chip without thread thrashing. Override with explicit `-C opt-level=...` or `-C strip=none`.
-- **Proc macros (`#[derive(...)]`, attributes, function-like macros)**: Automatically compiled in a **shared-world** macro host (`std` loaded, parsed, checked, and lowered once for both host and program) and executed in parallel across `CONCORDE_PM_HOSTS` worker processes (default: half your cores) with deterministic output ordering.
+- **Proc macros (`#[derive(...)]`, attributes, function-like macros)**: Automatically compiled in a **shared-world** macro host (`std` loaded, parsed, checked, and lowered once for both host and program) and executed in parallel across `CONCORDE_PM_HOSTS` worker processes (default: `clamp(cpu_threads, 1, 16)`) with deterministic output ordering.
 
 ---
 
@@ -106,10 +107,11 @@ RUSTC=/path/to/concorde cargo run
 
 | Command | Description |
 | --- | --- |
-| `concorde build <file.rs> [flags]` | Compile a Rust file into a native executable (`bin`), shared library (`cdylib`), static library (`staticlib`), or library manifest (`rlib`/`lib`). |
+| `concorde --help` / `-h` / `help` | Print CLI usage immediately with **zero GPU boot** (also works on subcommands, e.g. `concorde build --help`). |
+| `concorde build <file.rs> [flags]` | Compile a Rust file into a native executable (`bin`), shared library (`cdylib`), static library (`staticlib`), or library manifest (`rlib`/`lib`). NLL borrow checking is **enabled by default** (`CONCORDE_BORROWCK=on`). |
 | `concorde check <file.rs> [flags]` | Run full front end + type checking + NLL borrow checking with zero lowering or codegen. |
 | `concorde cargo <cargo-args...>` | Set `RUSTC=<this concorde>` and `exec` `cargo` with all forwarded arguments. |
-| `concorde --chip-test [file.rs] [-o report.txt] [--no-cross]` | Hardware & fastpath diagnostic harness (alias `concorde chip-test`, `--chip-test=report.txt`): probes CPU/Metal/SIMD micro-parity and runs an isolated 14-probe fastpath & cross-target matrix, writing a self-contained debug report file. |
+| `concorde --chip-test [file.rs] [-o report.txt \| --out report.txt] [--no-cross]` | Hardware & fastpath diagnostic harness (aliases `concorde chip-test`, `--chip-test=report.txt`): probes CPU/Metal/SIMD micro-parity and runs an isolated 14-probe fastpath & cross-target matrix, writing a self-contained debug report file. |
 | `concorde scoreboard [file.rs] [-o out]` | Diagnostic benchmark mode (`--timings`, keeps going past errors; builds a `std` hello world if `file.rs` is omitted). |
 | `concorde [rustc] <rustc-args...>` | Full `rustc`-compatible invocation mode (automatically selected whenever the first argument is not one of the subcommands above). |
 
@@ -133,7 +135,7 @@ RUSTC=/path/to/concorde cargo run
 | `--error-format=<fmt>` | `human` | Diagnostic format: `human` (caret source spans) or `json` (rustc/Cargo JSON diagnostics). |
 | `--units <spec>` | auto-detected | Pin hardware capabilities (CPU/GPU/NEON/CRC/AES/threads; see [Section 4](#4-hardware-capabilities--units)). |
 | `--fast` | off | Raw iteration floor (`-C opt-level=fast`): full typeck + NLL borrowck, skips optional passes, auto-strips local symbols. |
-| `--no-borrowck` | off | Skip NLL borrow checking for unchecked rapid prototyping (independent of `--fast`). |
+| `--no-borrowck` | off | Opt out of default-ON NLL borrow checking (`CONCORDE_BORROWCK=off`) for unchecked rapid prototyping (independent of `--fast`). |
 | `--dump-ir` | off | Dump lowered codegen IR before machine-code emission. |
 | `--remap-path-prefix <from>=<to>` | — | Remap source file paths in diagnostics and `#[track_caller]` locations. |
 
@@ -156,7 +158,7 @@ Other supported `-C` options:
 - `-C panic=unwind` | `-C panic=abort` (default: `unwind` on Darwin/Linux, `abort` on `aarch64-unknown-none`)
 - `-C debug-assertions=y|n`, `-C overflow-checks=y|n`
 - `-C strip=symbols|true|none|false|debuginfo`
-- `-C target-feature=+crt-static` (emit zero-dependency static-PIE Linux ELF64 binaries with no `PT_INTERP`)
+- `-C target-feature=+crt-static` (emit zero-`PT_INTERP` static ELF / static-PIE for `#![no_std]` / zero-import Linux binaries; `std` `*-unknown-linux-musl` targets emit dynamically linked binaries in v1.0)
 - `-C metadata=<hash>`, `-C extra-filename=<suffix>`
 
 ---
@@ -170,10 +172,10 @@ Override or pin hardware units with `--units <spec>` or the `CONCORDE_UNITS=<spe
 | Token | Effect |
 | --- | --- |
 | `all` | Enable all auto-detected CPU cores, SIMD/crypto extensions, and Metal GPU. |
-| `cpu` | **CPU-only mode**: disable Metal GPU completely (zero GPU boot, zero Metal device init). |
-| `cpu:<N>` | CPU-only mode pinned to `<N>` worker threads (e.g. `--units cpu:8`). |
-| `gpu` / `metal` | Enable Metal GPU acceleration. |
-| `no-gpu` / `no-metal` | Disable Metal GPU while keeping all other auto-detected CPU features. |
+| `cpu` | **CPU-only back-end/check mode**: disables optional GPU stages (body-parse, co-lexing, `co_check`, lower merge, codegen, and boot-time shader prewarm; borrowck is already CPU-only). **v1.0 note:** a Metal GPU is still required for front-end name resolution and type collection (`concorde-resolve` / `concorde-ty`). |
+| `cpu:<N>` | Same as `cpu`, pinned to `<N>` worker threads (e.g. `--units cpu:8`). |
+| `gpu` / `metal` | Enable Metal GPU acceleration across all GPU-capable stages. |
+| `no-gpu` / `no-metal` | Same optional-GPU disable as `cpu` while keeping all other auto-detected CPU SIMD/crypto features (front-end resolve/type collection still uses Metal in v1.0). |
 | `neon` / `no-neon` | Enable / disable ARM64 NEON SIMD fast paths (lexer, newline scan). |
 | `crc` / `crc32` / `no-crc` | Enable / disable hardware CRC32 hashing fast paths. |
 | `aes` / `no-aes` | Enable / disable hardware AES/SHA acceleration. |
@@ -182,14 +184,14 @@ Override or pin hardware units with `--units <spec>` or the `CONCORDE_UNITS=<spe
 ### Examples
 
 ```bash
-# Pure CPU build (useful on headless CI VMs or when GPU is occupied by ML training)
+# Run codegen, type checking, body-parse, and borrowck CPU-only (front-end resolve/type lowering still uses Metal)
 concorde build main.rs --units cpu -o app
 concorde build main.rs --units no-gpu -o app
 
 # Cap CPU threads to 6 while keeping Metal GPU active (great on 8 GB / thermally constrained laptops)
 CONCORDE_UNITS=gpu,threads=6 concorde cargo build --release
 
-# Deterministic single-threaded CPU-only build
+# Deterministic single-threaded CPU-only back-end/check build
 concorde build main.rs --units cpu:1 -o app
 ```
 
@@ -235,12 +237,14 @@ concorde build main.rs --target x86_64-unknown-linux-musl -o app-linux-musl
 concorde build kernel.rs --target aarch64-unknown-none -o kernel.elf
 ```
 
-### Zero-dependency static-PIE Linux binaries (`+crt-static`)
+### Static Linux binaries (`+crt-static`) & `musl` behavior in v1.0
 
-Pass `-C target-feature=+crt-static` on any Linux ELF target to emit a self-contained **static-PIE** executable with **no `PT_INTERP`** and no dynamic loader dependency (ideal for `FROM scratch` containers and initramfs):
+- **`#![no_std]` / zero-import static Linux binaries**: Passing `-C target-feature=+crt-static` on a `#![no_std]` Linux target (or any binary with zero dynamic imports) emits a self-contained **zero-`PT_INTERP` static-PIE** ELF64 executable (and `--target aarch64-unknown-none` emits a static bare-metal `ET_EXEC` ELF with no `PT_INTERP`/`PT_DYNAMIC`).
+- **`std` `*-unknown-linux-musl` targets**: Because Concorde does not bundle a static `libc.a` archive in v1.0, `std` binaries built for `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` emit dynamically linked ELF64 PIE executables referencing `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1` (linking system `libc.so` on Alpine/musl systems).
 
 ```bash
-concorde build main.rs \
+# #![no_std] zero-PT_INTERP static-PIE Linux binary
+concorde build nostd_app.rs \
   --target x86_64-unknown-linux-musl \
   -C target-feature=+crt-static \
   -o app-static
@@ -365,11 +369,12 @@ clang main.c libmathlib.a -o c_app && ./c_app
 | --- | --- | --- |
 | `CONCORDE_SYSROOT` | *(auto)* | Override Rust sysroot path (Tier 2 of sysroot discovery). |
 | `CONCORDE_UNITS` | *(auto)* | Hardware capability spec (`all`, `cpu`, `cpu:8`, `no-gpu`, `threads=6`, etc.). |
+| `CONCORDE_BORROWCK` | `on` | NLL borrow checker mode: `on`/`1` (default, fails build on user-crate errors, incl. closure & `async`/`gen` bodies and `std::thread::spawn` `'static` captures), `report` (warns without failing), `silent` (stats only), `off`/`0` (skip; same as `--no-borrowck`). |
 | `CONCORDE_THREADS` | `clamp(cores-2, 1, 16)` | Override worker thread count for type checking, lowering shards, and CPU stages. |
 | `CONCORDE_STRIP_SYMS` | `0` (`1` in `--fast`/`-Oz`) | Set `1` to strip local `LC_SYMTAB` symbols (`-C strip=none` still overrides). |
 | `CONCORDE_CG` | `gpu` (when GPU enabled) | Set `cpu` to force CPU codegen instead of compacted dead-stripped GPU codegen. |
 | `CONCORDE_TRACE` | *(off)* | Write a whole-process CPU+GPU timeline trace to `<file>` (inspect with `crates/concorde-driver/tools/timeline.py`). |
-| `CONCORDE_PM_HOSTS` | `cores / 2` | Max parallel proc-macro host processes; set `1` for macros that rely on shared in-process state across invocations. |
+| `CONCORDE_PM_HOSTS` | `clamp(cpu_threads, 1, 16)` | Max parallel proc-macro host processes; set `1` for macros that rely on shared in-process state across invocations. |
 | `CONCORDE_PROC_MACRO_TIMEOUT` | `120` | Seconds before an unresponsive proc-macro host is terminated. |
 | `CONCORDE_GPU_MAX_MS` | `1000` | Per-command-buffer Metal GPU execution limit (ms); safety guard. |
 | `CONCORDE_GPU_ABORT_MS` | `60000` | Maximum GPU wait before aborting and writing a watchdog tripwire. |
@@ -391,9 +396,18 @@ clang main.c libmathlib.a -o c_app && ./c_app
   concorde build main.rs --sysroot "$(rustc --print sysroot)"
   ```
 
+**`cargo test` fails in doctests (`rustdoc --test` error reading `.rlib`)**
+- Concorde writes text `concorde-lib 1` manifests for `.rlib` crates; `rustdoc --test` expects binary LLVM/rustc metadata. Run unit, integration, and binary tests directly with:
+  ```bash
+  concorde cargo test --lib --tests --bins
+  ```
+
+**`cargo build --lib` finishes in ~5 ms without reporting type errors**
+- By design, `cargo build --lib` writes a manifest only (skipping compilation until a final binary/test/`cdylib`/`staticlib` links it). Run `concorde cargo check --lib` to type-check and borrow-check library crates directly.
+
 **Metal GPU watchdog tripwire refuses to start**
 - If a Metal command buffer ever exceeds its safety timeout, `concorde_gpu::guard` writes a tripwire file and blocks subsequent GPU launches to protect macOS stability (see [GPU-SAFETY.md](GPU-SAFETY.md)).
-- To continue compiling immediately on CPU while investigating, pass `--units cpu` or set `CONCORDE_UNITS=cpu`.
+- Run `concorde --chip-test` once the tripwire is cleared to generate a full hardware/fastpath diagnostic report. Note that `--units cpu` moves codegen, type checking, body-parse, and borrowck to CPU-only, while front-end resolve/type collection still uses Metal in v1.0.
 
 **Proc macro depends on global static state across invocations**
 - Concorde executes independent derives across `CONCORDE_PM_HOSTS` parallel host processes by default. If a third-party macro assumes a single process shares `static` state across invocations, run with:
@@ -407,5 +421,5 @@ clang main.c libmathlib.a -o c_app && ./c_app
   RUSTC_BOOTSTRAP=1 concorde cargo build
   ```
 
-**Cross-compiled Linux binary needs glibc vs. musl or zero dependencies**
-- Use `*-unknown-linux-gnu` for standard glibc distributions (Debian/Ubuntu/Fedora), `*-unknown-linux-musl` for Alpine/musl systems, or add `-C target-feature=+crt-static` for a zero-`PT_INTERP` static-PIE executable that runs on any Linux kernel of that architecture.
+**Cross-compiled Linux binary needs glibc vs. musl vs. zero-`PT_INTERP` static**
+- Use `*-unknown-linux-gnu` for standard glibc distributions (Debian/Ubuntu/Fedora), `*-unknown-linux-musl` for Alpine/musl systems (`/lib/ld-musl-aarch64.so.1` / `/lib/ld-musl-x86_64.so.1` for `std` binaries in v1.0), or `#![no_std]` with `-C target-feature=+crt-static` (or `aarch64-unknown-none`) for a zero-`PT_INTERP` static ELF binary.

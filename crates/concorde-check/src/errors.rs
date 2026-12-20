@@ -37,11 +37,19 @@ pub mod ek {
     pub const INFER_LEFT: u8 = 11;
     /// The solver cannot answer `T: Trait` (overflow, an unsupported type, a builtin it lacks).
     pub const SOLVER: u8 = 12;
+    /// Method or associated item not found on a type (rustc: E0599).
+    pub const NO_METHOD: u8 = 13;
+    /// Path / value not found in scope (rustc: E0425).
+    pub const UNRESOLVED: u8 = 14;
+    /// Field not found on a type (rustc: E0609).
+    pub const NO_FIELD: u8 = 15;
+    /// Struct literal names a field that does not exist (rustc: E0560).
+    pub const NO_STRUCT_FIELD: u8 = 16;
     /// Bit on a kind: an error of a group whose strict check is off by default (`Chk::lenient`, rules 253-254 and
     /// 500-519): listed by `CONCORDE_TYPE_ERRORS` (and only recorded then), never failing a build or making a body
     /// unclean; `CONCORDE_STRICT_ALL=1` makes them errors.
     pub const LENIENT: u8 = 0x80;
-    pub const N: usize = 13;
+    pub const N: usize = 17;
     pub const NAMES: [&str; N] = [
         "?",
         "mismatched types",
@@ -56,7 +64,55 @@ pub mod ek {
         "error type",
         "inference variable left",
         "solver gave up",
+        "no method",
+        "unresolved path",
+        "no field",
+        "unknown struct field",
     ];
+
+    /// Rustc diagnostic error code for an `ek::*` kind (`None` for internal/unsupported kinds).
+    pub fn code(kind: u8) -> Option<&'static str> {
+        match kind & !LENIENT {
+            MISMATCH | PAT => Some("E0308"),
+            ARGS => Some("E0061"),
+            OBLIG => Some("E0277"),
+            CALL => Some("E0618"),
+            DEREF => Some("E0614"),
+            STUCK | INFER_LEFT => Some("E0282"),
+            NO_METHOD => Some("E0599"),
+            UNRESOLVED => Some("E0425"),
+            NO_FIELD => Some("E0609"),
+            NO_STRUCT_FIELD => Some("E0560"),
+            _ => None,
+        }
+    }
+}
+
+/// Human-readable description of an AST node kind for user-facing type errors (never leaks raw `E_*`/`PAT_*` names).
+pub(crate) fn human_node_kind(kd: u16) -> &'static str {
+    match kd {
+        k::E_CALL | k::E_METHOD => "call",
+        k::E_TRY => "`?` expression",
+        k::E_PATH => "path",
+        k::E_FIELD | k::E_TUPLE_FIELD => "field access",
+        k::E_INDEX => "index expression",
+        k::E_CLOSURE => "closure",
+        k::E_BLOCK => "block",
+        k::E_IF => "`if` expression",
+        k::E_MATCH => "`match` expression",
+        k::E_STRUCT => "struct literal",
+        k::E_TUPLE => "tuple",
+        k::E_ARRAY | k::E_REPEAT => "array",
+        k::E_REF => "borrow expression",
+        k::E_CAST => "cast expression",
+        k::E_RETURN => "`return` expression",
+        k::E_BREAK => "`break` expression",
+        k::E_AWAIT => "`.await` expression",
+        k::E_FORMAT_ARGS => "format argument",
+        k::PAT_IDENT => "binding",
+        x if (k::PAT_WILD..=k::PAT_CONST).contains(&x) => "pattern",
+        _ => "expression",
+    }
 }
 
 /// A type error as the checker found it: the body (index in the wave), the node (global, `UNSET` if none) and up to
@@ -135,6 +191,14 @@ impl Chk<'_> {
     pub fn type_err_here(&mut self, bi: usize, kind: u8, a: u32, b: u32) {
         let node = self.inf.cur_node;
         self.type_err(bi, kind, node, a, b);
+    }
+
+    /// Records a user-facing error with a pre-formatted message (`ek::NO_METHOD`, `ek::UNRESOLVED`, `ek::NO_FIELD`,
+    /// `ek::NO_STRUCT_FIELD`) at global node `node` without triggering `unsupported:`.
+    pub fn user_err(&mut self, bi: usize, kind: u8, node: u32, msg: String) {
+        let idx = self.err_msgs.len() as u32;
+        self.err_msgs.push(msg);
+        self.type_err(bi, kind, node, idx, 0);
     }
 
     /// After the last phase: the failed unifications by origin, and the items still pending.
@@ -344,20 +408,19 @@ impl Chk<'_> {
             ek::DEREF => format!("type `{}` cannot be dereferenced", ty(self, e.a)),
             ek::PAT => format!("mismatched types: this pattern does not match `{}`", ty(self, e.a)),
             ek::STUCK => {
-                let kind = pk::NAMES.get(e.a as usize).copied().unwrap_or("?");
                 if e.b != UNSET {
-                    format!("type annotations needed: `{}` undecided", path(self, e.b))
+                    format!("type annotations needed for `{}`", path(self, e.b))
                 } else if e.node != UNSET {
-                    let nk = concorde_syntax::ast::kind_name(self.node_kind(e.node));
-                    let why = if e.a == pk::PAT as u32 && self.bm[e.node as usize] == 255 {
-                        ", binding mode unknown"
-                    } else {
-                        ""
-                    };
-                    format!("type annotations needed: {kind} undecided at {nk}{why}")
+                    let nk = human_node_kind(self.node_kind(e.node));
+                    format!("type annotations needed: cannot infer type for this {nk}")
                 } else {
-                    format!("type annotations needed: {kind} undecided")
+                    "type annotations needed".to_string()
                 }
+            }
+            ek::NO_METHOD | ek::UNRESOLVED | ek::NO_FIELD | ek::NO_STRUCT_FIELD => {
+                self.err_msgs.get(e.a as usize).cloned().unwrap_or_else(|| {
+                    ek::NAMES.get((e.kind & !ek::LENIENT) as usize).copied().unwrap_or("?").to_string()
+                })
             }
             k => ek::NAMES.get(k as usize).copied().unwrap_or("?").to_string(),
         }

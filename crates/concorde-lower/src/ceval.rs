@@ -156,10 +156,21 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.rodata.clear();
     m.data.clear();
     m.imports.clear();
+    m.dylibs.clear();
+    m.import_lib.clear();
     m.relocs.clear();
     m.tlvs.clear();
     m.tdata.clear();
     m.tdata_relocs.clear();
+    m.personality = None;
+    m.data_items.clear();
+    m.measured = None;
+    m.names.clear();
+    m.exports.clear();
+    m.data_exports.clear();
+    m.strip_plan = None;
+    m.vtable_method_relocs.clear();
+    m.virt_called.clear();
     m
 }
 

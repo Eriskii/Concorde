@@ -15,8 +15,8 @@ checker (`TYPES.md`, since deleted) lost for two reasons:
   cost more than the decisions moved to the GPU.
 
 Data-parallel compilers (Co-dfns, Pareas, GPU Datalog, ECL-CC) avoid both: ASTs live as flat columns, tree walks become
-scans / pointer-jumping fixed points / group-by joins, and dependent rounds stay inside one command buffer or
-`concorde_gpu::stage` lease, meeting the CPU only at stage boundaries.
+scans / pointer-jumping fixed points / group-by joins, and dependent rounds stay inside one bounded `CommandBatch` with
+`Len::device` indirect counts, meeting the CPU only at stage boundaries.
 
 Hindley-Milner inference with traits is P-complete in the worst case, so its parallel depth is the length of the
 variable-dependency chain, not the input size. On std, that chain is short: at most 16 links after compression, and 92%
@@ -60,8 +60,8 @@ loads/us on GPU).
 
 ### Rounds without the CPU
 
-Each round is a fixed dispatch sequence inside a `concorde_gpu::stage` lease (`Len::device` indirect counts, ~1.3 us
-per dependent dispatch, `MEGAKERNEL.md`), crossing to the CPU only at lease boundaries (kept <= 50 ms worst case):
+Each round is a fixed dispatch sequence inside a bounded `CommandBatch` (`Len::device` indirect counts, ~1.3 us per
+dependent dispatch, `MEGAKERNEL.md`), crossing to the CPU only at stage boundaries (kept <= 50 ms worst case):
 
 1. **Generation (once):** kind-sorted pass over all nodes emitting variable classes, child equalities, and deferred
    items via measure -> scan -> emit in node order.
@@ -140,5 +140,5 @@ At 2,700-3,850 steps/us, 65M steps is **17-24 ms** of GPU time (+ ~2 ms fixed co
 - **Build-wide layout & instance tables:** compute concrete layouts by type-DAG levels (prefix sums for struct fields,
   reductions for sizes/aligns/enum niches) and resolve each distinct `(callee, args)` once via sorted joins, then lower
   and emit over flat columns.
-- **GPU borrow checking (`concorde-borrowck`, `docs/BORROWCK.md`):** NLL bitset dataflow over checker fact columns
-  (90%+ of bodies fit in a single 64-bit word), running on the GPU in 2-5 ms off the critical path beside lowering.
+- **Borrow checking (`concorde-borrowck`, `docs/BORROWCK.md`):** CPU-only NLL bitset dataflow (enabled by default),
+  running off the critical path beside lowering (`~0 ms` critical-path wall time).

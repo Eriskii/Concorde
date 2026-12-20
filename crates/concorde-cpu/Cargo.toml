@@ -1,9 +1,11 @@
 [package]
 name = "concorde-cpu"
-version = "0.1.0"
-description = "CPU-side utilities shared by Concorde stages: page-aligned buffers and a persistent thread pool"
+version.workspace = true
+description = "CPU utilities shared across Concorde stages: capabilities, allocator, page buffers, and thread pool"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

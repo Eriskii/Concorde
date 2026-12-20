@@ -257,18 +257,103 @@ pub fn sysroot_extern_flags(src: &str) -> (bool, bool) {
     (ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro"))
 }
 
+/// Whether environment variable `k` is a Cargo/rustc build variable safe to persist in a `concorde-lib 1` manifest
+/// (filtering out unrelated host secrets/tokens such as `AWS_*`, `GITHUB_TOKEN`, `SSH_*`, etc.).
+pub(crate) fn is_build_env_var(k: &str) -> bool {
+    k.starts_with("CARGO_")
+        || k.starts_with("RUSTC")
+        || k.starts_with("DEP_")
+        || matches!(k, "OUT_DIR" | "OPT_LEVEL" | "TARGET" | "HOST" | "PROFILE" | "DEBUG" | "NUM_JOBS" | "RUSTFLAGS")
+}
+
+/// Environment variable names referenced via `env!("KEY")` or `option_env!("KEY")` in `src`.
+pub(crate) fn scan_env_macros(src: &str, out: &mut Vec<String>) {
+    if !src.contains("env!") {
+        return;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = src.as_bytes();
+    let mut pos = 0;
+    while let Some(off) = src[pos..].find("env!") {
+        let at = pos + off;
+        pos = at + 4;
+        let ok_prefix = if at == 0 || !is_ident(bytes[at - 1]) {
+            true
+        } else if let Some(opt) = at.checked_sub("option_".len())
+            && src[opt..at] == *"option_"
+            && (opt == 0 || !is_ident(bytes[opt - 1]))
+        {
+            true
+        } else {
+            false
+        };
+        if !ok_prefix {
+            continue;
+        }
+        let rest = src[pos..].trim_start();
+        let Some(first) = rest.as_bytes().first().copied() else { continue };
+        if !matches!(first, b'(' | b'[' | b'{') {
+            continue;
+        }
+        let after = rest[1..].trim_start();
+        let key = if let Some(s) = after.strip_prefix('"') {
+            let mut end = 0;
+            let sb = s.as_bytes();
+            while end < sb.len() && sb[end] != b'"' {
+                end += if sb[end] == b'\\' { 2 } else { 1 };
+            }
+            (end < sb.len()).then(|| &s[..end])
+        } else if let Some(s) = after.strip_prefix('r') {
+            let hashes = s.bytes().take_while(|&b| b == b'#').count();
+            if s.as_bytes().get(hashes) == Some(&b'"') {
+                let body = &s[hashes + 1..];
+                let close = format!("\"{}", "#".repeat(hashes));
+                body.find(&close).map(|end| &body[..end])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(k) = key
+            && !k.is_empty()
+            && !k.contains(['\n', '\r', '\t', '='])
+            && !out.iter().any(|x| x == k)
+        {
+            out.push(k.to_string());
+        }
+    }
+}
+
+/// Custom environment variable keys referenced by `env!`/`option_env!` in this library crate (supports `cargo:rustc-env`).
+fn crate_env_vars(root: &Path, src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if src.contains("mod ") || src.contains("mod\t") || src.contains("mod\n") || src.contains("mod\r") {
+        for (_, text) in crate::modwalk::crate_files(root) {
+            scan_env_macros(&text, &mut out);
+        }
+    } else {
+        scan_env_macros(src, &mut out);
+    }
+    out
+}
+
 /// The library step: the manifest of `cfg.file` as a crate of type `ty`, written to `cfg.out`.
 pub fn write_manifest(cfg: &Cfg, ty: &str) -> Result<(), String> {
     let m = manifest_of(cfg, ty)?;
     let out = if cfg.out.is_empty() {
-        Path::new(cfg.out_dir.as_deref().unwrap_or(".")).join(format!("lib{}.rlib", m.name))
+        let dir = Path::new(cfg.out_dir.as_deref().unwrap_or("."));
+        if cfg.out_dir.is_some() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        dir.join(format!("lib{}.rlib", m.name))
     } else {
         PathBuf::from(&cfg.out)
     };
     std::fs::write(&out, m.to_text()).map_err(|e| format!("{}: {e}", out.display()))
 }
 
-/// The manifest of `cfg.file` as a crate of type `ty`: its settings, and the environment of this process.
+/// The manifest of `cfg.file` as a crate of type `ty`: its settings, and the build environment of this process.
 pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
     let root = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     let src = std::fs::read_to_string(&root).map_err(|e| format!("{}: {e}", cfg.file))?;
@@ -278,11 +363,12 @@ pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
 /// Like `manifest_of`, reusing already-read root source text `src` (avoids reading `lib.rs` twice in `rustc.rs`).
 pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Manifest, String> {
     let name = crate_name(root, src, cfg.crate_name.as_deref());
-    let mut env: Vec<(String, String)> = Vec::with_capacity(cfg.env_set.len() + 80);
+    let extra_env = crate_env_vars(root, src);
+    let mut env: Vec<(String, String)> = Vec::with_capacity(cfg.env_set.len() + extra_env.len() + 32);
     env.extend(cfg.env_set.iter().cloned());
     let n_set = env.len();
     for (k, v) in std::env::vars() {
-        if !env[..n_set].iter().any(|e| e.0 == k) {
+        if (is_build_env_var(&k) || extra_env.iter().any(|x| x == &k)) && !env[..n_set].iter().any(|e| e.0 == k) {
             env.push((k, v));
         }
     }
@@ -593,5 +679,26 @@ mod tests {
         assert_eq!(leaf_from_mid, leaf_from_user);
         assert_eq!(leaf_from_user, leaf_from_alias);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_env_filter_keeps_build_vars_and_drops_host_secrets() {
+        for keep in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "OUT_DIR", "OPT_LEVEL", "TARGET", "HOST", "PROFILE", "DEBUG", "NUM_JOBS", "RUSTC_BOOTSTRAP", "DEP_OPENSSL_INCLUDE"] {
+            assert!(is_build_env_var(keep), "expected {keep} kept");
+        }
+        for drop in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY", "SSH_AUTH_SOCK", "HOME", "USER", "PATH"] {
+            assert!(!is_build_env_var(drop), "expected {drop} filtered out");
+        }
+        let mut refs = Vec::new();
+        scan_env_macros(
+            r##"
+            const A: &str = env!("CONCORDE_M10_LIB");
+            const B: Option<&str> = core::option_env!("MY_CUSTOM_BUILD_VAR", "msg");
+            const C: &str = std::env![r#"RAW_KEY"#];
+            const D: &str = my_env!("IGNORED_MACRO");
+            "##,
+            &mut refs,
+        );
+        assert_eq!(refs, ["CONCORDE_M10_LIB", "MY_CUSTOM_BUILD_VAR", "RAW_KEY"]);
     }
 }

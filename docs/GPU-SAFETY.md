@@ -182,7 +182,7 @@ Paths whose kernels are not bounded yet run only with `CONCORDE_GPU_UNBOUNDED=1`
 `T` is a dispatch's thread count, `n` tokens, `N` arena nodes; std-graph values are measured or derived from the limits
 (`Limits::for_nodes` at 2.5M nodes). "Default" means it runs in every `concorde build`.
 
-### concorde-gpu (primitives, stage interpreter, keep-awake, boot)
+### concorde-gpu (primitives, keep-awake, boot)
 
 | kernel | loops and bounds | cap | threads | worst per dispatch |
 | --- | --- | --- | --- | --- |
@@ -192,7 +192,6 @@ Paths whose kernels are not bounded yet run only with `CONCORDE_GPU_UNBOUNDED=1`
 | `ops_fill/iota/copy/gather/scatter` | none | 2 | n | 2n / 3.85e6 ms |
 | `ops_plan_chain` | `l < levels` (at most 4) | 4 | 1 | 0; clamps a device count to its capacity (a count past it would size every grid of the chain: 1.1 s for a scan) |
 | `radix_hist`, `radix_scatter` (u32, u64) | constants of at most 16 | 17, 35 | n/16 | a pass about 3.3n / 3.85e6 ms; a u64 sort 27n / 3.85e6 ms |
-| `vm_gate` (`concorde_gpu::stage`) | none | 1 | 1 | a lease's slots summed (gate 1 us + each run op's steps at its cap, branchy class), checked against 50 ms before each commit |
 | `mk_count_0` (`concorde_gpu::awake`) | 10,000 steps | 10,000 | 1 | 10 ms by construction (~4 ms real), two leases in flight, stopped on drop |
 | boot wake (blit) | none | - | 1 KiB fill | about 0 |
 
@@ -345,8 +344,8 @@ parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), and th
   units at the cap: 26-37 ms) and one that scans level after level past the path budget (10 levels of 65,536
   identifiers: 23 ms wall); the parse fails with the fuel error. `tests/deep_fallback.rs`: a 6,000-term chain in a body
   and a batch over the token limit go to the CPU twin and equal it (also through `begin_frags`).
-- `crates/concorde-gpu/src/flight.rs` (unit tests) & `crates/concorde-gpu/tests/stage.rs`: flight tracking, `MAX_LIVE`,
-  and the bounded stage interpreter vs its CPU twin.
+- `crates/concorde-gpu/src/flight.rs` (unit tests) & `crates/concorde-gpu/tests/awake.rs`: flight tracking, `MAX_LIVE`,
+  and bounded keep-awake leases.
 - `crates/concorde-gpu/tests/call_conv.rs`: no out-of-line function of any crate's shaders writes its caller's memory
   through a `thread` reference (no GPU), the allowed call forms equal their twin on every thread (GPU, about 1 s), and
   `--ignored` probes the forbidden ones. `crates/concorde-resolve/tests/determinism.rs`: 60 header resolutions of the

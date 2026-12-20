@@ -13,19 +13,33 @@ git: `git show 26211dcc:docs/SPEED.md`.
 
 ## Current numbers
 
-### Concorde 1.0 Headline Benchmarks (M5 Pro, release build, warm shader cache)
+### Concorde v1.0.0 Headline Benchmarks (Apple M5 Pro, Wave 50 `32efa00e`, default `CONCORDE_BORROWCK=on` + strict `E0277`, warm shader cache)
 
-| Workload | Wall Time | Output Size | Notes |
-| --- | ---: | ---: | --- |
-| `examples/hello_m3.rs` (ARM64 default `-O0`) | ~186 ms | ~2.35 MiB | Full `std` graph from source; `< 2.00 MiB` stripped (`--fast` / `-Oz`) |
-| `concorde check examples/hello_m3.rs` | ~150 ms | — | Full front + typeck + NLL borrowck; skips lowering, codegen & codegen shader boot |
-| `bevy` 380-crate Cargo build (ARM64 macOS) | 12.94 s | 96.89 MB | Full Cargo graph from source + proc macros |
-| `bevy` 380-crate Cargo build (`x86_64-apple-darwin`) | 14.88 s | 118.98 MB | Wave 42 Rule-0 direct-reg x86_64 (`-20%..-24%` vs stencil baseline) |
-| Self-host Stage 1 (Concorde built by host Concorde) | ~2.6 s | — | Full 16-crate workspace; `Stage 1 == Stage 2` bit-exact SHA-256 fixed point |
-| Self-host Stage 2 (Concorde built by Stage 1) | ~14.0 s | — | Unoptimized Stage 1 compiling full 16-crate Concorde |
-| Real-world Cargo corpus (`tools/cargo_corpus.py`) | 1.55x–3.45x faster than prebuilt-`std` `rustc` | — | `110/110` crates (20x–35x faster than `rustc -Zbuild-std`) |
+| Workload | Wall Time | Internal Total | Output Size | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `examples/hello_m3.rs` (ARM64 default `-O0`) | **118.6 ms** | 98.5 ms | 2,099,000 B | Full `std` graph from source; exec `2.31 ms` |
+| `examples/hello_m3.rs` (`--fast`) | **113.1 ms** | 92.3 ms | 2,891,240 B | Full `std` graph from source; exec `2.26 ms` |
+| `c10_hashbrown` | **152.3 ms** | 103.5 ms | 2,335,784 B | Full `std` + `hashbrown` from source |
+| `c22_regex` | **204.4 ms** | 150.6 ms | 6,198,320 B | Full `std` + `regex` from source |
+| `c76_tokio` | **496.6 ms** | 221.7 ms | 2,974,872 B | Full `std` + `tokio` + proc macros |
+| `c80_rkyv` | **0.56 s** | — | — | Full `std` + `rkyv` + proc macros |
+| `bevy_ecs` (Wave 48) | **1.39 s** (Apple) / **1.34 s** (ARM & x86) | — | — | Full `std` + `bevy_ecs` + proc macros |
+| `bevy` 380-crate Cargo build (Wave 48) | **7.06 s** (Apple) / **7.35 s** (x86) | — | 77.4 MB | Full Cargo graph + proc macros; exec `30.7 ms` |
+| Self-host (`selfhost.py --release --stages 2`, full 230k LOC) | **11.28 s** | — | 60,105,808 B | Stage 1 `2.16 s`, Stage 2 `9.01 s`, 100% bit-exact under default `Mode::On` borrowck |
 
-### Per-stage breakdown reference
+**Verified Test Matrix (`32efa00e`):** `m1..m12` **`485/485`**, `cargo_corpus --set gate` **`32/32`**, `check_targets --all` **`7/7` (`100.00%`)**, `crate_tests` **`10/10`** (`1,832` upstream tests incl. `brotli-decompressor`, `xml-rs`, `num-traits`, `bytes`), `ci_cross_bundle` **`9/9`** Rosetta 2, `--chip-test` **`14/14`**.
+
+### Verified Multi-Chip Apple Silicon Matrix
+
+| Chip | Metal GPU / OS / Toolchain | Verified Results |
+| --- | --- | --- |
+| **Apple M1 Pro** | `Apple7`, 10-core macOS 27.3 (`rustc 1.99.1`) & 8-core macOS 14.6.1 (`rustc 1.100.1`) | 10-core: **14/14 PASS** (`246–278 ms` warm, live Rosetta 2 PASS, `TRIPWIRE: CLEAN`); 8-core: `281–301 ms` warm; Wave 50 Metal AGX `thread&` fix verified |
+| **Apple M3** | `Apple9`, `Mac15,12`, macOS 26.3 (4P+4E, 16 GiB, `rustc 1.100.1`) | **14/14 PASS** (`check-only` `198.2 ms`, `--fast` `216.3 ms`, default warm `228.3 ms`, `TRIPWIRE: CLEAN`) |
+| **Apple M4 Max** | `Apple9`, macOS 26.6.2 (`rustc 1.100.0`) | `160–181 ms` warm (`check-only` `160.4 ms`, `--fast` `167.5 ms`), multi-crate & `--chip-test` portability verified (dynamic `library/vendor/` discovery) |
+| **Apple M5 Pro** | `Apple10`, macOS 26 | Primary dev/CI machine: `113–119 ms` warm compile, `14/14` `--chip-test`, `7.06 s` 380-crate `bevy`, `11.28 s` 2-stage bit-exact self-host |
+| **Apple M6** | `Apple10`, macOS 27.0.1 (3-tier 12-core, `rustc 1.99.1`) | **14/14 PASS** (`127.8 ms` `check-only`, `134.1 ms` `--fast`, `155.5 ms` default warm) + real-world 29-crate Metal LLM inference engine (`objc2-metal`, `rayon`, `crossbeam`, `serde_json`, `minijinja`, `fancy-regex`, `memmap2`): clean `--release` **`2.36 s`** vs `rustc --release` `34.75 s` (**14.7x faster**) vs `rustc cargo check` `6.32 s` (**2.7x faster than check-only**); runtime `29.66 tok/s` vs `rustc` `29.93 tok/s` (within 1% of LLVM `-O3` + thin-LTO, 32/32 tokens bit-exact) |
+
+### Historical per-stage breakdown reference (pre-Wave-47 baseline)
 
 Std hello (`examples/hello_m3.rs`, `--timings`), medians of 7 fresh builds of main at `26211dcc`, load average 9, no
 GPU-lock wait:
@@ -76,8 +90,9 @@ the cores and the GPU. What does not depend on a stage's end runs beside it:
   whichever thread finds the next one checked. Beside the check, on the driver thread: the signature consts' preparation
   (checked by the import thread after the middle chunk), lowering's module and right-sized shard allocations
   (`pipeline::Ahead`), lowering's roots; on another thread lowering's ADT table.
-- **Borrow check** (`concorde-borrowck`, `docs/BORROWCK.md`): NLL borrow checker with bounded Metal GPU bit-word
-  dataflow solver, scheduled in parallel beside lowering via `PhaseSched` off the critical path, sharing the frozen
+- **Borrow check** (`concorde-borrowck`, `docs/BORROWCK.md`): CPU-only NLL borrow checker (**enabled by default**,
+  `CONCORDE_BORROWCK=on`, including closure & `async`/`gen` block bodies and `std::thread::spawn` `'static` capture
+  enforcement), scheduled in parallel beside lowering via `PhaseSched` off the critical path, sharing the frozen
   interner with zero copies via `tyq::Snapshot::from_tcx(tcx)`.
 - **Lowering** (`concorde-lower`, docs/LOWER.md): persistent shard workers (prewarmed via `warm_pool`) claim
   instances in a shared set (each function lowered once) with `Arc`-backed `BaseMap`s, idle shards take each other's
@@ -170,7 +185,7 @@ the program's proc macros, its world's splice, resolve and collect, its tables, 
 lowering and code generation. The host's lowering of the rest runs beside the program's front on half the shards.
 
 A round's proc-macro invocations run side by side on several host processes (ARCHITECTURE.md, "Several hosts";
-`CONCORDE_PM_HOSTS`, default half the cores), so the round takes about its longest host's share. A derive's expansion
+`CONCORDE_PM_HOSTS`, default `clamp(cpu_threads, 1, 16)`), so the round takes about its longest host's share. A derive's expansion
 costs what the macro does in the host: 0.6-1.4 ms for a small one (`CONCORDE_PM_LOG=1` times each invocation and each
 turn), 2-25 ms for serde's, 3-90 ms for zerocopy's; a function-like macro without requests to the compiler about
 0.2 ms, two pipe round trips. The same invocations run in a host built by rustc take 30-50x less: the host's
@@ -226,13 +241,15 @@ and the ones the tools, gates.sh and docs/AGENTS.md use.
 limit), `CONCORDE_GPU_ABORT_MS` (the wait that aborts the process), `CONCORDE_GPU_LOCK` (the cross-process GPU lock;
 never `0`), the fuel limits (docs/GPU-SAFETY.md), `CONCORDE_MAX_RSS_MB` (the driver aborts past this much memory,
 default 10240), `CONCORDE_PROC_MACRO_TIMEOUT` (seconds a macro host may take to answer, default 120),
-`CONCORDE_PM_HOSTS` (the most macro host processes a round's proc macros run on, default half the cores; `1` for macros
-that keep state between invocations).
+`CONCORDE_PM_HOSTS` (the most macro host processes a round's proc macros run on, default `clamp(cpu_threads, 1, 16)`;
+`1` for macros that keep state between invocations).
 
-**Hardware capabilities, sysroot & backend selection:** `CONCORDE_SYSROOT=<dir>` (Tier 2 of zero-spawn portable sysroot
-discovery; overridden by `--sysroot`), `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`, `cpu:16`, `gpu`,
-`no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery syscalls),
-`CONCORDE_STRIP_SYMS=1` (strip local `LC_SYMTAB` symbols; auto-set in `--fast`/`-Oz`/unpinned `build.rs`),
+**Hardware capabilities, sysroot, borrowck & backend selection:** `CONCORDE_SYSROOT=<dir>` (Tier 2 of zero-spawn
+portable sysroot discovery; overridden by `--sysroot`), `--units <spec>` / `CONCORDE_UNITS=<spec>` (e.g., `all`, `cpu`,
+`cpu:16`, `gpu`, `no-gpu`, `no-neon`, `threads=N` — sets `concorde_cpu::Capabilities` pinned with zero discovery
+syscalls; note that front-end resolve/type collection still uses Metal GPU in v1.0 while `--units cpu` runs codegen,
+check, body-parse, and borrowck CPU-only), `CONCORDE_BORROWCK=on|report|silent|off` (default `on`; `--no-borrowck` sets
+`off`), `CONCORDE_STRIP_SYMS=1` (strip local `LC_SYMTAB` symbols; auto-set in `--fast`/`-Oz`/unpinned `build.rs`),
 `CONCORDE_LOAD_LEX=cpu` (disable GPU co-lexing in `concorde-load`), `CONCORDE_CHECK_CPU_ONLY=1` (disable GPU
 co-checking), `CONCORDE_LOWER_MERGE=cpu` (disable GPU shard-op merge in `concorde-lower`), `CONCORDE_CG=cpu` (force CPU
 codegen instead of the default compacted dead-stripped GPU path).
@@ -266,7 +283,7 @@ Each measured on this machine; the numbers are the reason.
 
 - **Per-round CPU-GPU lockstep type checking** (removed): going back to the host every round (0.25-0.55 ms round
   trips, up to 29 rounds a chunk) and per-round CPU apply/uploads lost to the CPU check. Replaced by the GPU-first
-  bulk-column + stage-interpreter architecture (`docs/GPU-FIRST.md`, `concorde_gpu::stage`).
+  bulk-column architecture (`docs/GPU-FIRST.md`, `concorde_check::gpu2::co_check`, `CommandBatch` + `Len::device`).
 - **CPU-walk + GPU-emit flat lowering** (removed): emission is 10-15% of lowering; the world queries the CPU walk made
   (layouts, instances, consts) were the rest. GPU lowering starts from build-wide layout & instance tables
   (`docs/GPU-FIRST.md`, `docs/LOWER.md`).

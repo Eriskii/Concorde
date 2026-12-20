@@ -59,6 +59,7 @@ impl Corpus {
     /// `bodies`: the final parse includes the bodies (see `bodies.rs` of this crate).
     pub fn build_opts(stack: &Stack, specs: Vec<CrateSpec>, bodies: bool) -> Result<Corpus, String> {
         let mut all_files = Vec::new();
+        let mut all_editions = Vec::new();
         let mut crate_files = vec![0];
         let mut decls = Vec::new(); // (global parent file, local tok, global child file)
         let mut cfgs = Vec::new();
@@ -71,16 +72,17 @@ impl Corpus {
             if s.debug_assertions {
                 cfg.add_name("debug_assertions");
             }
-            let d = discover::discover(stack, &s.root, &cfg)?;
+            let d = discover::discover(stack, &s.root, &cfg, s.edition as u16)?;
             let base = all_files.len();
             for dc in &d.decls {
                 decls.push((base + dc.parent, dc.tok, base + dc.child));
             }
+            all_editions.resize(all_files.len() + d.files.len(), s.edition as u16);
             all_files.extend(d.files);
             crate_files.push(all_files.len());
             cfgs.push(cfg);
         }
-        let parsed = stack.parse_files_opts(&all_files, bodies)?;
+        let parsed = stack.parse_files_editions(&all_files, &all_editions, bodies)?;
         let n = parsed.ast.n_nodes;
         let (head, size, tlo) = (parsed.ast.head.as_slice(), parsed.ast.size.as_slice(), parsed.ast.tok_lo.as_slice());
         // Arena node of the FILE of every file.

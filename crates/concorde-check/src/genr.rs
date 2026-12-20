@@ -450,7 +450,28 @@ impl Chk<'_> {
             k::E_STRUCT => self.gen_struct(bi, n),
             k::E_FORMAT_ARGS => {
                 let tt = self.adt(self.lang.arguments, &[]);
-                self.unify(t, tt)
+                self.unify(t, tt);
+                if !b.fmt_reqs.is_empty() {
+                    let kids = b.kid_list(n);
+                    for i in 0..b.fmt_reqs.len() {
+                        let (fn_node, arg_idx, code) = b.fmt_reqs[i];
+                        if fn_node != n {
+                            continue;
+                        }
+                        let Some(&arg_n) = kids.get(arg_idx as usize) else { continue };
+                        let ga = self.g(bi, arg_n);
+                        let at = self.ty[ga as usize];
+                        if code == crate::ast::FMT_USIZE {
+                            self.coerce_site(bi, ga, at, Self::usize_ty());
+                        } else if let Some(&tr) = self.lang.fmt_traits.get(code as usize)
+                            && tr != NONE
+                            && tr != 0
+                        {
+                            let l = self.s.tcx.intern_list(&[at]);
+                            self.push(pk::OBLIG, bi, ga, tr, l, 1);
+                        }
+                    }
+                }
             }
             k::E_CLOSURE => self.gen_closure(bi, n),
             k::E_YIELD => self.gen_yield(bi, n),

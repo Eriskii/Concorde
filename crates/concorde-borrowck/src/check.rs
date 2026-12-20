@@ -86,6 +86,8 @@ struct Loans {
     of_local_data: Vec<u32>,
     /// Loans the return place carries (`nw` words).
     ret_loans: Vec<u64>,
+    /// Loans escaping via parameters or `'static`-bounded call arguments (`nw` words).
+    param_loans: Vec<u64>,
 }
 
 impl Loans {
@@ -194,6 +196,15 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
         let r = ir.ret_val as usize;
         for w in 0..nw {
             lo.ret_loans[w] = slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
+        }
+    }
+    reset(&mut lo.param_loans, nw);
+    for &pv in &ir.param_vals {
+        if pv != NONE && (pv as usize) < ir.n_vals as usize {
+            let r = pv as usize;
+            for w in 0..nw {
+                lo.param_loans[w] |= slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
+            }
         }
     }
     // Loans rooted at each local (CSR).
@@ -476,8 +487,9 @@ fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
             clr(s, fs.events[ev].1 as usize);
             ev += 1;
         }
+        let in_exit = b == ir.exit as usize;
         for (i, pt) in pts.iter().enumerate() {
-            check_point(ir, lo, pt, s, m, e, np, &mut acc_path, &mut errors);
+            check_point(ir, lo, pt, in_exit, s, m, e, np, &mut acc_path, &mut errors);
             match pt.op {
                 op::LOAN if need.loans => set(s, pt.a as usize),
                 op::ACTIVATE if need.loans => {
@@ -743,6 +755,7 @@ fn check_point(
     ir: &Ir,
     lo: &Loans,
     pt: &Pt,
+    in_exit: bool,
     s: &[u64],
     m: &[u64],
     e: &[u64],
@@ -779,7 +792,14 @@ fn check_point(
                 };
                 if let Some(c) = code {
                     let mut e = err(c, pt.node, subject(ir, lp));
-                    e.msg = format!("conflicting loan at node {}", loan.node);
+                    e.msg = if c == 502 && kind == acc::BORROW {
+                        format!(
+                            "cannot borrow as immutable because it is also borrowed as mutable (conflicting loan at node {})",
+                            loan.node
+                        )
+                    } else {
+                        format!("conflicting loan at node {}", loan.node)
+                    };
                     out.push(e);
                     break;
                 }
@@ -815,8 +835,17 @@ fn check_point(
                 let lp = &ir.places[loan.place as usize];
                 if lp.root == Root::Local(pt.a) && conflict(&Place::local(pt.a), lp, Depth::Shallow) {
                     let to_ret = l < lo.ret_loans.len() * 64 && get(&lo.ret_loans, l);
+                    let to_param = l < lo.param_loans.len() * 64 && get(&lo.param_loans, l);
                     let code = match loc.temp {
-                        TempKind::None => if to_ret { 515 } else { 597 },
+                        TempKind::None => {
+                            if to_ret {
+                                515
+                            } else if (in_exit || to_param) && loan.closure_cap {
+                                373
+                            } else {
+                                597
+                            }
+                        }
                         TempKind::Block => {
                             if !to_ret {
                                 continue;

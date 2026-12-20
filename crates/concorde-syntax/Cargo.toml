@@ -1,9 +1,11 @@
 [package]
 name = "concorde-syntax"
-version = "0.1.0"
-description = "GPU syntax stage: token trees, AST arena and header parser for Concorde"
+version.workspace = true
+description = "GPU & CPU syntax stage: token trees, AST arena, and header/body parser for Concorde"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

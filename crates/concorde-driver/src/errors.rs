@@ -35,14 +35,19 @@ impl SpanLoc {
     }
 }
 
+/// Prefix marking an `Err(String)` whose individual diagnostics were already emitted to stderr, so `main::run` exits
+/// with status 1 without printing a redundant summary `error:` line (preventing inflated Cargo error counts).
+pub const ALREADY_REPORTED_PREFIX: &str = "\x00";
+
 /// Where errors are shown: a token's place is the first token of the outermost macro call whose expansion made it
 /// (tokens a macro copied from its arguments keep their own place), as `file:line:col` with the file as the user named
-/// it.
+/// it (after `--remap-path-prefix`).
 pub struct Places<'a> {
     pub ex: &'a Expander,
     /// The arena node of each node of the merged tree (`World::merged_old`).
     pub merged_old: &'a [u32],
     pub user_file: &'a str,
+    pub remap: &'a [(String, String)],
 }
 
 /// Extracts the 1-based `line_no`-th line from raw UTF-8/lossy bytes (stripping trailing `\r`).
@@ -98,8 +103,9 @@ impl Places<'_> {
             (0, tok_len, None)
         };
         let source_line = source_line.or_else(|| std::fs::read(&path).ok().and_then(|b| slice_line(&b, line)));
+        let file = apply_remap(&shown(&path, self.user_file), self.remap);
         Some(SpanLoc {
-            file: shown(&path, self.user_file),
+            file,
             line,
             col,
             len: tok_len,
@@ -221,6 +227,14 @@ pub fn emit_diagnostic(json: bool, code: Option<&str>, msg: &str, span: Option<&
     } else {
         eprint!("{rendered}");
     }
+}
+
+/// Applies `--remap-path-prefix FROM=TO` (last matching prefix wins) to a diagnostic file path.
+pub fn apply_remap(path: &str, remap: &[(String, String)]) -> String {
+    if let Some((from, to)) = remap.iter().rev().find(|(f, _)| !f.is_empty() && path.starts_with(f.as_str())) {
+        return format!("{to}{}", &path[from.len()..]);
+    }
+    path.to_string()
 }
 
 /// `path` as rustc names it: the root file as given on the command line, the crate's other files relative to its
@@ -345,7 +359,8 @@ pub fn of_build(
     failing
 }
 
-/// Prints the user crate's errors (with cold-path caret snippets or JSON spans) and returns the summary build error.
+/// Prints the user crate's errors (with cold-path caret snippets or JSON spans) and returns the summary build error
+/// (prefixed with [`ALREADY_REPORTED_PREFIX`] so `main::run` does not emit a duplicate summary `error:` diagnostic).
 pub fn report(found: &[Found], f: &Facts, json: bool) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut n = 0;
@@ -356,10 +371,10 @@ pub fn report(found: &[Found], f: &Facts, json: bool) -> String {
         }
         n += 1;
         let item = f.paths.get(e.def as usize).map_or("", |s| s.as_str());
-        emit_diagnostic(json, None, &e.msg, e.at.as_ref(), item);
+        emit_diagnostic(json, ek::code(e.kind), &e.msg, e.at.as_ref(), item);
     }
     let s = if n == 1 { "" } else { "s" };
-    format!("could not compile: {n} type error{s} in the user crate (the checker could not type it as rustc does)")
+    format!("{ALREADY_REPORTED_PREFIX}could not compile: {n} type error{s}")
 }
 
 /// `CONCORDE_TYPE_ERRORS=<file>` (a dev aid): every error of every crate, one line each,
@@ -499,5 +514,13 @@ mod tests {
         assert_eq!(slice_line(src, 2).as_deref(), Some("second"));
         assert_eq!(slice_line(src, 3).as_deref(), Some("third"));
         assert_eq!(slice_line(src, 4), None);
+    }
+
+    #[test]
+    fn remaps_diagnostic_file_paths() {
+        let remap = vec![("/tmp/work".into(), "/src".into()), ("/tmp/work/sub".into(), "/sub".into())];
+        assert_eq!(apply_remap("/tmp/work/main.rs", &remap), "/src/main.rs");
+        assert_eq!(apply_remap("/tmp/work/sub/lib.rs", &remap), "/sub/lib.rs");
+        assert_eq!(apply_remap("/other/a.rs", &remap), "/other/a.rs");
     }
 }

@@ -48,7 +48,7 @@ macro_rules! move_chk_scratch {
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
             padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
             coerce_to, expect_at, opaque_vars, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
-            infer_ty1, errs,
+            infer_ty1, auto_obligs, errs, err_msgs,
         })
     };
     (to_scratch $this:ident) => {
@@ -57,7 +57,7 @@ macro_rules! move_chk_scratch {
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
             padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
             coerce_to, expect_at, opaque_vars, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
-            infer_ty1, errs,
+            infer_ty1, auto_obligs, errs, err_msgs,
         })
     };
 }
@@ -343,7 +343,7 @@ impl<'w> Chk<'w> {
             sc.pend, sc.alive, sc.pend_org, sc.callee, sc.adj, sc.const_vars, sc.closure_count, sc.closure_path,
             sc.closure_g, sc.closure_ret, sc.async_ret, sc.closures, sc.ref_expect, sc.padj, sc.pover, sc.pmut,
             sc.cl_info, sc.cap_copy, sc.cl_expected, sc.coro, sc.cl_upvars, sc.never_to, sc.diverging,
-            sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.errs,
+            sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.auto_obligs, sc.errs, sc.err_msgs,
         );
         if !keep_solver_caches || !single_krate {
             clear_all!(sc.oblig_ok, sc.deref_cache, sc.proj_cache, sc.trait_eval_cache);

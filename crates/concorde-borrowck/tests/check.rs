@@ -56,7 +56,7 @@ impl T {
         };
         self.pt(op::ACCESS, p, kind, node);
         let l = self.ir.loans.len() as u32;
-        self.ir.loans.push(Loan { place: p, mutable, two_phase, node, slot: Ir::slot(val, 0) });
+        self.ir.loans.push(Loan { place: p, mutable, two_phase, closure_cap: false, node, slot: Ir::slot(val, 0) });
         self.pt(op::LOAN, l, 0, node);
         l
     }
@@ -1426,4 +1426,53 @@ mod e2e {
         });
         assert_eq!(env.run(&tb, &mut sc), vec![382]);
     }
+}
+
+#[test]
+fn e0502_headline_direction_and_e0373_static_closure_capture() {
+    let run_errs = |ir: &Ir| {
+        let mut fs = flow::Scratch::default();
+        let mut st = Stats::default();
+        let mut e = check::run(ir, &mut fs, &mut st, false);
+        concorde_borrowck::group(&mut e);
+        e
+    };
+
+    // 1. E0502: immutable borrow while mutably borrowed -> "cannot borrow as immutable ...".
+    let mut t = T::new(3);
+    t.borrow(Place::local(0), true, false, 1, 10);
+    t.borrow(Place::local(0), false, false, 2, 20);
+    t.pt(op::USE, 1, 0, 30);
+    let errs = run_errs(&t.ir);
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].code, 502);
+    assert_eq!(
+        concorde_borrowck::headline(&errs[0]),
+        "cannot borrow as immutable because it is also borrowed as mutable"
+    );
+
+    // 2. E0502: mutable borrow while immutably borrowed -> "cannot borrow as mutable ...".
+    let mut t2 = T::new(3);
+    t2.borrow(Place::local(0), false, false, 1, 10);
+    t2.borrow(Place::local(0), true, false, 2, 20);
+    t2.pt(op::USE, 1, 0, 30);
+    let errs2 = run_errs(&t2.ir);
+    assert_eq!(errs2.len(), 1);
+    assert_eq!(errs2[0].code, 502);
+    assert_eq!(
+        concorde_borrowck::headline(&errs2[0]),
+        "cannot borrow as mutable because it is also borrowed as immutable"
+    );
+
+    // 3. E0373: closure capture loan outliving function exit (`ir.exit`, e.g. `std::thread::spawn`).
+    let mut t3 = T::new(2);
+    t3.ir.exit = 0;
+    t3.borrow(Place::local(0), false, false, 1, 10);
+    t3.ir.loans[0].closure_cap = true;
+    t3.pt(op::DEAD, 0, 0, 40);
+    t3.pt(op::USE, 1, 0, 40);
+    let errs3 = run_errs(&t3.ir);
+    assert_eq!(errs3.len(), 1);
+    assert_eq!(errs3[0].code, 373);
+    assert!(concorde_borrowck::headline(&errs3[0]).contains("closure may outlive"));
 }

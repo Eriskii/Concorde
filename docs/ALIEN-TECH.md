@@ -128,9 +128,9 @@ On real Cargo ecosystems (`p04_zerocopy`, `serde`, 380-crate Bevy with `#[derive
 
 ---
 
-## Move 4 (Wave 28): GPU Prefix-Scan Brace-Tree Lexer + Single-Lease `concorde_gpu::stage` Relational Megakernel
+## Move 4 (Wave 28): GPU Prefix-Scan Brace-Tree Lexer + Single-Buffer Relational Pipeline
 
-**Module hooks:** `crates/concorde-lex/src/{lexer.rs, stages.rs, shaders/}`, `crates/concorde-syntax/src/`, `crates/concorde-expand/src/driver/{dfs.rs, round.rs}`, `crates/concorde-front/src/{run.rs, chain.rs}`, `crates/concorde-gpu/src/stage.rs`, `crates/concorde-check/src/gpu/`
+**Module hooks:** `crates/concorde-lex/src/{lexer.rs, stages.rs, shaders/}`, `crates/concorde-syntax/src/`, `crates/concorde-expand/src/driver/{dfs.rs, round.rs}`, `crates/concorde-front/src/{run.rs, chain.rs}`, `crates/concorde-gpu/src/{context.rs, len.rs, awake.rs}`, `crates/concorde-check/src/gpu/`
 
 ### The Problem
 [`docs/FLOOR.md`](FLOOR.md) proves why today's CPU-bound front+check cannot go below `~110 ms` on cold `std`: sequential CPU token-skipping to locate `54.5k` body spans and `129k` item headers, multi-round item-expansion barriers, and per-stage host/GPU command-buffer boundaries (`front: load -> expand -> splice -> resolve -> header_paths -> collect -> body_paths -> tables -> check`).
@@ -147,9 +147,9 @@ On real Cargo ecosystems (`p04_zerocopy`, `serde`, 380-crate Bevy with `#[derive
 2. **Worker-Local Depth-First `macro_rules!` Expansion (`concorde-expand/src/driver/dfs.rs`):**
    - Extend `dfs.rs` so that whenever a worker encounters a `macro_rules!` call whose definition is already resolved in the current scope (true for `>95%` of `std` + user invocations after Round 0), the worker expands nested calls **in worker-local scratch buffers** without hitting the global round barrier — cutting item expansion rounds from `7 -> 2` and body passes from `13 -> 3–4`.
 
-3. **Single-Lease `concorde_gpu::stage` Relational Megakernel (`concorde-front/src/chain.rs`, `concorde-gpu/src/stage.rs`, `concorde-check/src/gpu/`):**
+3. **Single-Buffer Relational Pipeline (`concorde-front/src/chain.rs`, `concorde-gpu/src/{context.rs, len.rs}`, `concorde-check/src/gpu/`):**
    - Today, `resolve -> header_paths -> collect -> body_paths` already chain in `chain.rs`, while `tables`, `method_probe`, `punify`, and `AdtLayout` bounce back to the CPU.
-   - Reformulate the bulk relational pipeline into **one persistent `concorde_gpu::stage::Program` lease** (bounded strictly under `safety::TARGET_MS = 50 ms` per lease, `~1 us/step` GPU-side `vm_gate` dispatch with zero host round trips):
+   - Reformulate the bulk relational pipeline into **bounded single-command-buffer `CommandBatch` chains** with `Len::device` indirect dispatches (bounded strictly under `safety::TARGET_MS = 50 ms` per buffer, `~1.3 us/step` indirect dispatch with zero host round trips):
      ```
      [GPU Lease 1: Front Relational]
        lex_brace_scan -> parse_headers + parse_bodies (parallel!) -> resolve_headers
@@ -209,7 +209,7 @@ Today, GPU codegen emits the entire `__TEXT,__text` segment into unified memory 
 | **25** | Pre-Lowering `ShapeKey` Polymorphization | `concorde-lower` | **-20%..-40%** lowered fns (faster `lower`+`merge`+`cg`) | Smaller `__text`, hotter L1i before ICF |
 | **25–26** | 2-Word Aggregate SROA + 1-Word 5-Bit Reg-Patched Stencils (`x19..x26`, `d8..d11`) | `concorde-lower`, `concorde-codegen` | **<= 0 ms** (3–4x fewer emitted/hashed code bytes) | **-O2-class inner loops** inside Default `-O0` (`vecsum`/`btree`/`bench_compute`) |
 | **27** | `OptPolicy::O2` PM Hosts + Zero-Copy Shared Columns + `MAP_JIT` Host | `concorde-driver/pm`, `concorde-expand`, `concorde-codegen` | **-2..3 s** on 380-crate Bevy (`Logos`/`Reflect`), **-400 ms** on `p04_zerocopy` | Zero 48 MB host Mach-O disk write / pipe copy |
-| **28** | GPU Brace-Tree Lexer + Single-Lease `concorde_gpu::stage` Megakernel | `concorde-lex`, `concorde-front`, `concorde-gpu`, `concorde-check` | Cold `std` **`~175 ms -> ~40–60 ms`** hardware floor | Beats `rustc` *incremental* debug rebuild with 0 cache |
+| **28** | GPU Brace-Tree Lexer + Single-Buffer Relational Pipeline | `concorde-lex`, `concorde-front`, `concorde-gpu`, `concorde-check` | Cold `std` **`~175 ms -> ~40–60 ms`** hardware floor | Beats `rustc` *incremental* debug rebuild with 0 cache |
 | **29** | Demand-Specialized `fmt` + `16 KiB` Hot/Cold Packing + Fused `cg_emit`+SHA256 | `concorde-lower/fmt`, `concorde-codegen` | **-40%..50%** GPU codegen DRAM traffic on Bevy `C1`/`C2` | **5–10x** faster `fmt`, cleaner `16 KiB` L1i/iTLB pages |
 
 ---

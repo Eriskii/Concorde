@@ -484,6 +484,40 @@ impl<'a> Flattener<'a> {
             self.b.suffix[me as usize] = s;
             self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
+        if kd == k::E_FORMAT_ARGS
+            && a.payload[i] != NONE
+            && let Some(rec) = self.ex.formats.get(a.payload[i] as usize)
+        {
+            use concorde_expand::builtins::format::{Count, FmtTrait, Piece};
+            let mut push_req = |arg: u32, code: u8| {
+                let entry = (me, arg as u16, code);
+                if !self.b.fmt_reqs.contains(&entry) {
+                    self.b.fmt_reqs.push(entry);
+                }
+            };
+            for piece in &rec.pieces {
+                if let Piece::Arg(p) = piece {
+                    let code = match p.trait_ {
+                        FmtTrait::Display => 0,
+                        FmtTrait::Debug => 1,
+                        FmtTrait::LowerExp => 2,
+                        FmtTrait::UpperExp => 3,
+                        FmtTrait::Octal => 4,
+                        FmtTrait::Pointer => 5,
+                        FmtTrait::Binary => 6,
+                        FmtTrait::LowerHex => 7,
+                        FmtTrait::UpperHex => 8,
+                    };
+                    push_req(p.arg, code);
+                    if let Count::Arg(w) = p.width {
+                        push_req(w, crate::ast::FMT_USIZE);
+                    }
+                    if let Count::Arg(pr) = p.precision {
+                        push_req(pr, crate::ast::FMT_USIZE);
+                    }
+                }
+            }
+        }
         // An `async` closure whose body is not a block (`async |x| x + 1`): the body is the tail of an `async` block,
         // as a block body is one (`mark_async_closures`).
         let wrap = (kd == k::E_CLOSURE && a.flags(i) & k::F_ASYNC != 0)

@@ -117,6 +117,45 @@ const GRAPH: &[Row] = &[
     ),
 ];
 
+fn resolve_vendor_root(lib: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    let direct = lib.join(rel);
+    if direct.is_file() {
+        return direct;
+    }
+    let Some(rest) = rel.strip_prefix("vendor/") else { return direct };
+    let Some((dir, tail)) = rest.split_once('/') else { return direct };
+    let pkg = dir
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(i, &b)| i > 0 && b == b'-' && dir.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))
+        .map(|(i, _)| dir[..i].replace('-', "_"));
+    let Some(pkg) = pkg else { return direct };
+    let Ok(rd) = std::fs::read_dir(lib.join("vendor")) else { return direct };
+    let mut best: Option<(String, std::path::PathBuf)> = None;
+    for e in rd.flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let Some(i) = name
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, &b)| i > 0 && b == b'-' && name.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))
+            .map(|(i, _)| i)
+        else {
+            continue;
+        };
+        if name[..i].replace('-', "_") == pkg {
+            let p = lib.join("vendor").join(&name).join(tail);
+            if p.is_file() && best.as_ref().is_none_or(|(b, _)| name > *b) {
+                best = Some((name, p));
+            }
+        }
+    }
+    best.map_or(direct, |(_, p)| p)
+}
+
 /// Specs of the named crates (all of them for `None`), keeping dependency indices consistent. Dependencies that
 /// are not selected are dropped.
 pub fn std_graph(names: Option<&[&str]>) -> Vec<CrateSpec> {
@@ -125,7 +164,7 @@ pub fn std_graph(names: Option<&[&str]>) -> Vec<CrateSpec> {
     keep.iter()
         .map(|&&(name, root, edition, deps, features, cfgs)| CrateSpec {
             name: name.to_string(),
-            root: lib.join(root),
+            root: resolve_vendor_root(&lib, root),
             edition,
             deps: deps.iter().filter_map(|d| keep.iter().position(|c| c.0 == *d).map(|i| (d.to_string(), i))).collect(),
             features: features.iter().map(|f| f.to_string()).collect(),

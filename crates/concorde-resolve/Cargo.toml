@@ -1,9 +1,11 @@
 [package]
 name = "concorde-resolve"
-version = "0.1.0"
-description = "GPU name resolution: DefIds, module name tables, import fixpoint, header paths"
+version.workspace = true
+description = "GPU name resolution: DefIds, module name tables, import fixpoint, header paths, and duplicate detection"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

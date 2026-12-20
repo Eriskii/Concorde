@@ -1,9 +1,11 @@
 [package]
 name = "concorde-borrowck"
-version = "0.1.0"
-description = "Borrow checking of every typed body (NLL facts, bitset dataflow on the CPU)"
+version.workspace = true
+description = "NLL borrow checking of typed bodies, closures, and async/gen blocks on the CPU"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

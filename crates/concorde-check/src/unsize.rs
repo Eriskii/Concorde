@@ -47,7 +47,24 @@ impl Chk<'_> {
         }
         let (la, lb) = (self.list(self.ent(a)[1]), self.list(self.ent(b)[1]));
         let none = |p: u32| p == 0 || p == u32::MAX;
-        !none(la[0]) && !none(lb[0]) && la[0] != lb[0]
+        if none(la[0]) || none(lb[0]) || la[0] == lb[0] {
+            return false;
+        }
+        let (pa, pb) = (dyn_parts(&la), dyn_parts(&lb));
+        let (aa, ab) = (&la[pa.autos], &lb[pb.autos]);
+        if ab.iter().all(|t| aa.contains(t)) {
+            return true;
+        }
+        let bi = self.inf.cur_body;
+        if bi == UNSET {
+            return false;
+        }
+        let ab = ab.to_vec();
+        let prev = self.use_eval;
+        self.use_eval = true;
+        let ok = ab.iter().all(|&t| aa.contains(&t) || self.solve_trait(bi as usize, t, &[a], false) == Status::Ok);
+        self.use_eval = prev;
+        ok
     }
 
     /// `dyn Tr + Send` to `dyn Tr` (rustc's unsizing that drops auto traits; the vtable is the same): both object types
@@ -208,6 +225,16 @@ impl Chk<'_> {
     /// variables (`[{integer}; 2]` as `dyn Foo`) gets the object's principal trait as an obligation, as rustc's
     /// `Unsize` selection registers it, so the impl decides the variables (`impl Foo for [u8; 2]`).
     pub fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
+        if self.kind(to) == tk::DYN {
+            let l = self.list(self.ent(to)[1]);
+            let parts = dyn_parts(&l);
+            if !parts.autos.is_empty() {
+                let li = self.s.tcx.intern_list(&[from]);
+                for &auto_tr in &l[parts.autos] {
+                    self.push(pk::OBLIG, bi, NONE, auto_tr, li, 0);
+                }
+            }
+        }
         if self.kind(from) == tk::CLOSURE {
             let tr = if self.lang.unsize != 0 { self.lang.unsize } else { self.f.lookup("core::marker::Unsize") };
             let st = if tr != u32::MAX {

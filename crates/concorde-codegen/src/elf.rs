@@ -442,7 +442,7 @@ struct LiveFn {
 }
 
 /// DWARF CFI instructions for one AArch64 `OP_PROLOGUE` op.
-fn aarch64_cfi_for_prologue(op: Op) -> &'static [u8] {
+pub(crate) fn aarch64_cfi_for_prologue(op: Op) -> &'static [u8] {
     // Code alignment factor = 4 (1 unit = 1 instruction = 4 B), data alignment factor = -8.
     // DW_CFA_advance_loc(n) = 0x40 | n; DW_CFA_def_cfa(reg, off) = [0x0c, reg, off];
     // DW_CFA_offset(reg, fact) = [0x80 | reg, fact] -> saved at CFA - 8 * fact.

@@ -123,6 +123,18 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
             (x, y) = (start, ex.toks.len());
             any = true;
         }
+        // Also eagerly expand user-macro arguments nested inside `concat!(include_str!(mac!()), ...)`.
+        if let Some((open, inner_call)) = eager_builtin_call(ex, call.node, x, y)
+            && let Some((ia, ib)) = eager_args(ex, &inner_call)?
+        {
+            let start = ex.toks.len();
+            let (xs, ys) = ex.strip_invis_parens(x, y);
+            ex.toks.copy_range(xs, open + 1);
+            ex.toks.copy_range(ia, ib);
+            ex.toks.copy_range(ys - 1, ys);
+            (x, y) = (start, ex.toks.len());
+            any = true;
+        }
         ranges.push((x, y));
     }
     ex.last = Default::default();
@@ -138,6 +150,23 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
         ex.toks.copy_range(a, b);
     }
     Ok(Some((start, ex.toks.len())))
+}
+
+/// A nested eager builtin call (`concat!`, `include_str!`, `include_bytes!`, `env!`, `concat_bytes!`) spanning `lo..hi`:
+/// returns `(open_delim_tok, Call)`.
+fn eager_builtin_call(ex: &Expander, node: u32, lo: usize, hi: usize) -> Option<(usize, Call)> {
+    let (lo, hi) = ex.strip_invis_parens(lo, hi);
+    let (segs, global, open) = lit::call_path(ex, lo, hi)?;
+    let bid = if node == crate::arena::NONE {
+        builtin_id(&ex.sym_text(segs.last()?.0))
+    } else {
+        let m = ex.resolve_path(node, &segs, global)?;
+        ex.macros[m as usize].builtin
+    };
+    if !matches!(bid, BI_CONCAT | BI_CONCAT_BYTES | BI_ENV | BI_INCLUDE_STR | BI_INCLUDE_BYTES) {
+        return None;
+    }
+    Some((open, Call { node, args: (open + 1, hi - 1), path_tok: segs[0].1 }))
 }
 
 /// The call `path ! (..)` that tokens `lo..hi` are (through invisible groups), when its macro is not a builtin: the

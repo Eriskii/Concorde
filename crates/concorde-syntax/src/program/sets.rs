@@ -14,7 +14,7 @@ pub fn path_segment_classes() -> Vec<u8> {
 /// written in 2015 (`DYN_2015`) and the contextual keywords `reuse` and `pin`.
 pub fn ident_like_classes() -> Vec<u8> {
     use classes::*;
-    vec![IDENT, MACRO_RULES, RAW, SAFE, UNION, AUTO, DEFAULT, BUILTIN, KW_GEN, DYN_2015, REUSE, PIN]
+    vec![IDENT, MACRO_RULES, RAW, SAFE, UNION, AUTO, DEFAULT, BUILTIN, DYN_2015, REUSE, PIN]
 }
 
 /// Classes after which a 2015 `dyn` starts a trait object type rather than a path (rustc's
@@ -61,6 +61,7 @@ pub fn stmt_after_brace_classes() -> Vec<u8> {
         KW_CONST,
         KW_EXTERN,
         KW_ASYNC,
+        KW_GEN,
         KW_MOVE,
         KW_YIELD,
         KW_BECOME,
@@ -79,7 +80,7 @@ pub fn item_start_classes() -> Vec<u8> {
     let mut v = path_segment_classes();
     v.extend([
         HASH, DOC_OUTER, KW_PUB, KW_FN, KW_STRUCT, KW_ENUM, KW_TRAIT, KW_IMPL, KW_TYPE, KW_STATIC, KW_CONST, KW_MOD,
-        KW_USE, KW_UNSAFE, KW_EXTERN, KW_ASYNC, KW_MACRO, KW_FINAL, COLONCOLON,
+        KW_USE, KW_UNSAFE, KW_EXTERN, KW_ASYNC, KW_GEN, KW_MACRO, KW_FINAL, COLONCOLON,
     ]);
     v
 }

@@ -92,13 +92,14 @@ fn path_attr(p: &Parsed, i: usize, cfg: &CfgSet) -> Option<String> {
 }
 
 /// Finds all files of the crate rooted at `root` by BFS over the module tree.
-pub fn discover(stack: &Stack, root: &Path, cfg: &CfgSet) -> Result<Discovered, String> {
+pub fn discover(stack: &Stack, root: &Path, cfg: &CfgSet, edition: u16) -> Result<Discovered, String> {
     let mut metas = vec![file_meta(root, true)];
     let mut decls = Vec::new();
     let mut level = vec![0usize];
     while !level.is_empty() {
         let paths: Vec<PathBuf> = level.iter().map(|&f| metas[f].path.clone()).collect();
-        let p = stack.parse_files(&paths)?;
+        let editions = vec![edition; paths.len()];
+        let p = stack.parse_files_editions(&paths, &editions, false)?;
         let mut next = Vec::new();
         let mut memo = FxMap::default();
         let (kinds, flags_of) = (p.ast.head.as_slice(), |i: usize| ast::flags_of(p.ast.head.as_slice()[i]));

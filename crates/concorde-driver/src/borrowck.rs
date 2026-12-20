@@ -252,6 +252,7 @@ pub(crate) fn finish(
     ex: &concorde_expand::driver::Expander,
     facts: &Facts,
     user_file: &str,
+    remap: &[(String, String)],
     json_errors: bool,
 ) -> Result<Vec<Arc<TypedBody>>, String> {
     let Some(mut r) = r else { return Ok(vec![]) };
@@ -264,7 +265,7 @@ pub(crate) fn finish(
     let Some(done) = done else { return Err("internal error: the borrow checker's thread panicked".into()) };
     let st = &done.stats;
     let krate = |d: u32| facts.krate.get(d as usize).copied().unwrap_or(u32::MAX);
-    let places = crate::errors::Places { ex, merged_old: &[], user_file };
+    let places = crate::errors::Places { ex, merged_old: &[], user_file, remap };
     let mut own_errors = vec![];
     let mut other: FxMap<u16, usize> = FxMap::default();
     let list_path = std::env::var_os("CONCORDE_BORROWCK_LIST");
@@ -284,7 +285,7 @@ pub(crate) fn finish(
             let name = (e.subject != concorde_borrowck::ir::NONE)
                 .then(|| facts.syms.get(tb.body.payload[e.subject as usize] as usize))
                 .flatten();
-            let what = concorde_borrowck::code_name(e.code);
+            let what = concorde_borrowck::headline(e);
             let code_s = format!("E{:04}", e.code);
             let msg = match name {
                 Some(n) => format!("{what} (`{n}`)"),
@@ -331,7 +332,7 @@ pub(crate) fn finish(
         return Ok(done.bodies);
     }
     let s = if own_errors.len() == 1 { "" } else { "s" };
-    Err(format!("could not compile: {} borrow check error{s}", own_errors.len()))
+    Err(format!("{}could not compile: {} borrow check error{s}", crate::errors::ALREADY_REPORTED_PREFIX, own_errors.len()))
 }
 
 #[cfg(test)]

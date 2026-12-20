@@ -8,6 +8,7 @@ mod support;
 use concorde_expand::arena::k;
 use concorde_expand::driver::{CrateInfo, ExpandInput, Expander};
 use concorde_expand::expand::ExpandScratch;
+use concorde_expand::parse::FragParser;
 use concorde_expand::print::tokens_to_string;
 use concorde_expand::syntax_glue::Syn;
 use concorde_expand::tok::{Source, Symbols, Toks};
@@ -208,4 +209,118 @@ fn cfg_select_turbofish_and_generic_type_arms_handle_inner_commas() {
     }
     assert!(expanded_text.contains("b::< T, F >"), "expected `b::<T, F>` expansion, got:\n{expanded_text}");
     assert!(expanded_text.contains("Option < A >"), "expected `Option<A>` expansion, got:\n{expanded_text}");
+}
+
+#[test]
+fn concat_expands_nested_include_str_cfg_env_and_user_macros() {
+    let dir = std::env::temp_dir().join(format!("concorde-concat-inc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "hello ").unwrap();
+    std::fs::write(dir.join("b.txt"), "world").unwrap();
+    std::fs::write(dir.join("a.bin"), b"AB").unwrap();
+    std::fs::write(dir.join("b.bin"), b"CD").unwrap();
+
+    let code = r#"
+        #[rustc_builtin_macro] macro_rules! concat { () => {} }
+        #[rustc_builtin_macro] macro_rules! concat_bytes { () => {} }
+        #[rustc_builtin_macro] macro_rules! include_str { () => {} }
+        #[rustc_builtin_macro] macro_rules! include_bytes { () => {} }
+        #[rustc_builtin_macro] macro_rules! env { () => {} }
+        #[rustc_builtin_macro] macro_rules! cfg { () => {} }
+        #[rustc_builtin_macro] macro_rules! stringify { () => {} }
+        macro_rules! b_path { () => { "b.txt" }; }
+        const S: &str = concat!(include_str!("a.txt"), include_str!(b_path!()), "-", env!("GREETING"), "-", cfg!(unix), "-", stringify!(ok));
+        const B: &[u8] = concat_bytes!(include_bytes!("a.bin"), include_bytes!("b.bin"));
+    "#;
+    let bytes = code.as_bytes().to_vec();
+    let fs = [0u32, bytes.len() as u32];
+    let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(1).unwrap();
+    let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+    let arena = parsed.arena.into_arena();
+
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![CrateInfo {
+            name: "testcrate".into(),
+            edition: 2024,
+            root: 0,
+            cfg: concorde_expand::cfg::CfgSet::from_lines(["unix"]),
+            env: vec![("GREETING".into(), "hi".into())],
+            deps: vec![],
+        }],
+    });
+    ex.files = vec![concorde_expand::driver::FileMeta { path: dir.join("main.rs"), start: 0 }];
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == 91 && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 2, "expected 2 CONST_INIT leaves");
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut texts = Vec::new();
+    for e in &ex.expansions {
+        assert_ne!(e.root, concorde_expand::arena::NONE);
+        let r = e.root as usize;
+        texts.push(tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize));
+    }
+    assert!(texts.iter().any(|t| t == r#""hello world-hi-true-ok""#), "unexpected concat output: {texts:?}");
+    assert!(texts.iter().any(|t| t == r#"b"ABCD""#), "unexpected concat_bytes output: {texts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edition_2024_rejects_gen_as_ident_while_2021_and_raw_gen_pass() {
+    let parse_with_ed = |code: &str, ed: u16| {
+        let bytes = code.as_bytes().to_vec();
+        let fs = [0u32, bytes.len() as u32];
+        let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+        let mut toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+        concorde_lex::mark_edition(&toks.kind, &mut toks.flags, &toks.aux, ed);
+        let mut syn = Syn::new(1).unwrap();
+        let p = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+        let a = p.arena.into_arena();
+        let body = (0..a.len()).find(|&i| a.kind(i) == k::FN_BODY);
+        let body_errs = if let Some(b) = body {
+            let bp = syn
+                .parse_fragments(
+                    &toks,
+                    a.tok_lo[b] as usize,
+                    a.tok_hi[b] as usize,
+                    &[a.tok_lo[b]],
+                    &[concorde_expand::parse::ENTRY_BLOCK],
+                )
+                .unwrap();
+            bp.errors
+        } else {
+            vec![]
+        };
+        (p.errors, body_errs)
+    };
+
+    // Edition 2024: `let gen = 42;` and `fn gen() {}` MUST be syntax errors.
+    let (h24, b24) = parse_with_ed("fn main() { let gen = 42; }", 2024);
+    assert!(!h24.is_empty() || !b24.is_empty(), "expected edition 2024 to reject `let gen = 42;`");
+    let (h24_fn, _) = parse_with_ed("fn gen() {}", 2024);
+    assert!(!h24_fn.is_empty(), "expected edition 2024 to reject `fn gen() {{}}`");
+
+    // Edition 2024: `r#gen`, `gen fn`, and `gen move { yield 1; }` MUST parse cleanly.
+    let (h24_raw, b24_raw) = parse_with_ed("fn r#gen() { let r#gen = 42; }", 2024);
+    assert!(h24_raw.is_empty() && b24_raw.is_empty(), "2024 r#gen failed: {h24_raw:?} {b24_raw:?}");
+    let (h24_kw, b24_kw) = parse_with_ed("gen fn f() { let _ = gen move { yield 1; }; }", 2024);
+    assert!(h24_kw.is_empty() && b24_kw.is_empty(), "2024 gen kw failed: {h24_kw:?} {b24_kw:?}");
+
+    // Edition 2021: `let gen = 42;` and `fn gen() {}` MUST parse cleanly.
+    let (h21, b21) = parse_with_ed("fn gen() { let gen = 42; }", 2021);
+    assert!(h21.is_empty() && b21.is_empty(), "2021 gen ident failed: {h21:?} {b21:?}");
 }

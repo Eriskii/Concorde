@@ -232,7 +232,7 @@ impl Fx<'_, '_, '_> {
     /// A call of the `extern "unadjusted"` fn `def` with the argument nodes `argn`: the intrinsic's code from the
     /// table. `None` when `def` is not such a fn, or is a barrier (`call.rs`, `llvm_intrinsic`).
     pub fn arch_call(&mut self, def: u32, argn: &[u32], _ret: u32) -> R<Option<V>> {
-        if !self.cx.is_foreign(def) || !self.cx.is_unadjusted(def) {
+        if !self.cx.is_llvm_intrinsic(def) {
             return Ok(None);
         }
         let Some(link) = self.cx.link_name(def) else { return Ok(None) };

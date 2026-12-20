@@ -77,7 +77,7 @@ impl Solver<'_> {
                     a.binds = b;
                 }
             }
-            CandKind::Builtin if c.id != 0 => a.flags |= af::NESTED,
+            CandKind::Builtin | CandKind::Auto if c.id != 0 => a.flags |= af::NESTED,
             // An alias bound (`assemble`, `alias_bound_args`) binds the goal's variables as a where-clause does:
             // `<F as Family>::Member<u8>: Collection<?T>` by `type Member<T>: Collection<T>` gives `?T = u8`.
             CandKind::Builtin if self.w.lk(tr) == 0 => {
@@ -116,16 +116,6 @@ impl Solver<'_> {
                 if self.tcx.kind(me) == tk::ERROR && self.is_poisoned(me) {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
-                // An auto trait is assumed to hold, except for a type parameter: it holds for one only through a
-                // where-clause (specialization asks whether `T: FreezeMarker` follows from an impl's bounds).
-                if self.is_auto(tr) && self.tcx.kind(me) != tk::PARAM {
-                    return Step::Done(Answer {
-                        status: Status::Ok,
-                        cand: CandKind::Auto,
-                        flags: af::AUTO_ASSUMED,
-                        ..Default::default()
-                    });
-                }
                 let asm = self.assemble(tr, &goal, env);
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
@@ -148,7 +138,7 @@ impl Solver<'_> {
         for i in 0..tw.cands.len() {
             let c = tw.cands[i];
             let needs_eval = c.kind == CandKind::Impl
-                || (c.kind == CandKind::Builtin && c.id != 0)
+                || (matches!(c.kind, CandKind::Builtin | CandKind::Auto) && c.id != 0)
                 || (c.kind == CandKind::Env && self.env_cand_needs_eval(c.id, &goal, env));
             if !needs_eval {
                 evals.push(None);

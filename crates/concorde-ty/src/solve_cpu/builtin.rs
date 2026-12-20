@@ -178,6 +178,124 @@ impl Solver<'_> {
         self.tail_maybe_unsized(tail).then_some(tail)
     }
 
+    /// Default structural obligations of an auto trait (`Send`, `Sync`, `Unpin`, `Freeze`, etc.) for `me` when no
+    /// explicit positive/negative impl, env clause, alias bound, or `dyn` object candidate applies.
+    /// `None` means `me` does not structurally implement `tr` (`PARAM`, `DYN`, unnormalized aliases, open infer vars).
+    pub(crate) fn auto_cand(&mut self, tr: u32, me: u32) -> Option<Vec<Obl>> {
+        if me == 0 || me == crate::consts::UNSET || me & crate::consts::CONST_TAG != 0 {
+            return None;
+        }
+        let e = self.tcx.ent(me);
+        let yes = Some(Vec::new());
+        let mut obls = Vec::new();
+        let mut seen = Vec::new();
+        let mut push_ty = |s: &Self, ft: u32| {
+            if ft == 0 || ft == crate::consts::UNSET || ft & crate::consts::CONST_TAG != 0 {
+                return;
+            }
+            let fk = s.tcx.kind(ft);
+            if matches!(
+                fk,
+                tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::NEVER
+                    | tk::STR
+                    | tk::FN_DEF
+                    | tk::FN_PTR
+                    | tk::ERROR
+            ) && s.w.impls_for(tr, super::assemble::simp_of(&s.tcx, ft)).0.next().is_none()
+            {
+                return;
+            }
+            if !seen.contains(&ft) {
+                seen.push(ft);
+                obls.push(Obl::Trait { def: tr, args: vec![ft] });
+            }
+        };
+        match e[0] {
+            tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::BOOL
+            | tk::CHAR
+            | tk::NEVER
+            | tk::STR
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::FOREIGN
+            | tk::ERROR
+            // Opaque `impl Trait` / `async fn` futures leak auto traits from their hidden type in rustc; during
+            // type-checking (before hidden types are revealed) assume structurally satisfied unless negatively impl'd.
+            | tk::ALIAS_OPAQUE => yes,
+            // Integer / float class inference vars (`{integer}`, `{float}`) can only resolve to scalar primitives.
+            tk::INFER if matches!(e[2], 1 | 2) => yes,
+            tk::REF | tk::REF_MUT | tk::ARRAY | tk::SLICE => {
+                push_ty(self, e[1]);
+                Some(obls)
+            }
+            tk::TUPLE => {
+                let elems = self.tcx.list(e[1]).to_vec();
+                for ft in elems {
+                    push_ty(self, ft);
+                }
+                Some(obls)
+            }
+            tk::CLOSURE => {
+                let up = *self.tcx.list(e[2]).last()?;
+                push_ty(self, up);
+                Some(obls)
+            }
+            tk::ADT => {
+                let adt = e[1];
+                let args = self.tcx.list(e[2]).to_vec();
+                let phantom = self.w.lang_def[lk::PHANTOM_DATA as usize - 1];
+                if phantom != crate::consts::NONE && adt == phantom {
+                    if let Some(&t) = args.first() {
+                        push_ty(self, t);
+                    }
+                    return Some(obls);
+                }
+                let mut fdefs: Vec<u32> = Vec::new();
+                match self.w.kind(adt) {
+                    dk::STRUCT | dk::UNION => {
+                        if let Some(fs) = self.w.fields.get(&adt) {
+                            fdefs.extend_from_slice(fs);
+                        }
+                    }
+                    dk::ENUM => {
+                        if let Some(vars) = self.w.fields.get(&adt) {
+                            for &v in vars {
+                                if let Some(fs) = self.w.fields.get(&v) {
+                                    fdefs.extend_from_slice(fs);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for f in fdefs {
+                    let ft = self.w.ty_of.get(f as usize).copied().unwrap_or(0);
+                    if ft == 0 || ft == crate::consts::UNSET {
+                        continue;
+                    }
+                    let inst = if args.is_empty() || self.tcx.flags(ft) & crate::consts::tf::HAS_PARAM == 0 {
+                        ft
+                    } else {
+                        self.tcx.subst(ft, &args)
+                    };
+                    push_ty(self, inst);
+                }
+                Some(obls)
+            }
+            _ => None,
+        }
+    }
+
     /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
     pub(crate) fn builtin_cand(&mut self, lkind: u32, goal: &[u32]) -> Option<Vec<Obl>> {
         let me = goal[0];
@@ -603,5 +721,122 @@ mod tests {
         assert_eq!(s.eval(6, &[arr_u16_4, slice_u16], 0).ans.status, Status::Ok);
         assert_eq!(s.eval(6, &[fn_u32_u32, dyn_fn], 0).ans.status, Status::Ok);
         let _ = CONST_TAG;
+    }
+
+    #[test]
+    fn auto_trait_send_sync_structural_neg_dyn_closure_and_cycle() {
+        use super::super::consts::dyf;
+        use super::super::test_util::imp;
+        use crate::consts::pk;
+        use crate::index::iflag;
+
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let ptr_p0 = tcx.mk(tk::PTR_CONST, p0, 0);
+        let ptr_u32 = tcx.mk(tk::PTR_CONST, u32_ty, 0);
+        let rc_p0 = tcx.adt(4, &[p0]);
+        let rc_u32 = tcx.adt(4, &[u32_ty]);
+        let arc_p0 = tcx.adt(5, &[p0]);
+        let arc_u32 = tcx.adt(5, &[u32_ty]);
+        let arc_rc = tcx.adt(5, &[rc_u32]);
+        let phantom_p0 = tcx.adt(6, &[p0]);
+        let vec_u32 = tcx.adt(7, &[u32_ty]);
+        let vec_rc = tcx.adt(7, &[rc_u32]);
+        let node_ty = tcx.adt(9, &[]);
+        let box_node = tcx.adt(11, &[node_ty]);
+        let bad_node_ty = tcx.adt(13, &[]);
+        let box_bad_node = tcx.adt(11, &[bad_node_ty]);
+        // `dyn LocalJob`: [principal(3), nauto(0), nargs(0), nbinds(0)]
+        let dyn_local = {
+            let l = tcx.intern_list(&[3, 0, 0, 0]);
+            tcx.mk(tk::DYN, l, 0)
+        };
+        // `dyn LocalJob + Send`: [principal(3), nauto(1), Send(1), nargs(0), nbinds(0)]
+        let dyn_local_send = {
+            let l = tcx.intern_list(&[3, 1, 1, 0, 0]);
+            tcx.mk(tk::DYN, l, 0)
+        };
+        // `dyn Send`: [principal(MAX), nauto(1), Send(1), nargs(0), nbinds(0)]
+        let dyn_send = {
+            let l = tcx.intern_list(&[u32::MAX, 1, 1, 0, 0]);
+            tcx.mk(tk::DYN, l, 0)
+        };
+        let box_dyn_local = tcx.adt(11, &[dyn_local]);
+        let box_dyn_local_send = tcx.adt(11, &[dyn_local_send]);
+        let sig_unit = {
+            let l = tcx.intern_list(&[0, ty::UNIT]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        let cl_ok = {
+            let up = tcx.tuple(&[u32_ty]);
+            tcx.mk_list_ty(tk::CLOSURE, 16, &[ty::INT0, sig_unit, up])
+        };
+        let cl_rc = {
+            let up = tcx.tuple(&[rc_u32]);
+            tcx.mk_list_ty(tk::CLOSURE, 17, &[ty::INT0, sig_unit, up])
+        };
+        let (tref_ptr_p0, tref_rc_p0, tref_arc_p0, tref_p0) = (
+            tcx.intern_list(&[ptr_p0]),
+            tcx.intern_list(&[rc_p0]),
+            tcx.intern_list(&[arc_p0]),
+            tcx.intern_list(&[p0]),
+        );
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),  // 1: auto trait Send
+                (dk::TRAIT, 0, 0),  // 2: auto trait Sync
+                (dk::TRAIT, 0, 0),  // 3: trait LocalJob
+                (dk::STRUCT, 0, 0), // 4: Rc<T>
+                (dk::STRUCT, 0, 0), // 5: Arc<T>
+                (dk::STRUCT, 0, 0), // 6: PhantomData<T>
+                (dk::STRUCT, 0, 0), // 7: VecLike<T> (field: PhantomData<T>)
+                (dk::FIELD, 7, 0),  // 8: VecLike._marker
+                (dk::STRUCT, 0, 0), // 9: Node { next: BoxLike<Node> }
+                (dk::FIELD, 9, 0),  // 10: Node.next
+                (dk::STRUCT, 0, 0), // 11: BoxLike<T> { val: T }
+                (dk::FIELD, 11, 0), // 12: BoxLike.val
+                (dk::STRUCT, 0, 0), // 13: BadNode { next: BoxLike<BadNode>, rc: Rc<u32> }
+                (dk::FIELD, 13, 0), // 14: BadNode.next
+                (dk::FIELD, 13, 0), // 15: BadNode.rc
+                (dk::FN, 0, 0),     // 16: closure ok
+                (dk::FN, 0, 0),     // 17: closure rc
+                (dk::IMPL, 0, 0),   // 18: impl<T> !Send for *const T
+                (dk::IMPL, 0, 0),   // 19: impl<T> !Send for Rc<T>
+                (dk::IMPL, 0, 0),   // 20: unsafe impl<T: Send + Sync> Send for Arc<T>
+                (dk::IMPL, 0, 0),   // 21: impl<T> !Sync for Rc<T>
+            ],
+            &[0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
+        );
+        wb.w.dflags[1] |= dyf::AUTO;
+        wb.w.dflags[2] |= dyf::AUTO;
+        wb.lang(6, lk::PHANTOM_DATA);
+        wb.w.ty_of[8] = phantom_p0;
+        wb.w.ty_of[10] = box_node;
+        wb.w.ty_of[12] = p0;
+        wb.w.ty_of[14] = box_bad_node;
+        wb.w.ty_of[15] = rc_u32;
+        wb.imp(imp(&tcx, 18, 1, ptr_p0, tref_ptr_p0, iflag::NEG));
+        wb.imp(imp(&tcx, 19, 1, rc_p0, tref_rc_p0, iflag::NEG));
+        wb.imp(imp(&tcx, 20, 1, arc_p0, tref_arc_p0, 0));
+        wb.pred(20, pk::TRAIT, pk::TAG_PRED, tref_p0, 1);
+        wb.pred(20, pk::TRAIT, pk::TAG_PRED, tref_p0, 2);
+        wb.imp(imp(&tcx, 21, 2, rc_p0, tref_rc_p0, iflag::NEG));
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        // Positive cases
+        for ty in [u32_ty, arc_u32, vec_u32, node_ty, dyn_local_send, dyn_send, box_dyn_local_send, cl_ok] {
+            assert_eq!(s.eval(1, &[ty], 0).ans.status, Status::Ok, "expected Send for {ty}");
+        }
+        let int_v = s.tcx.infer(50, 1);
+        assert_eq!(s.eval(1, &[int_v], 0).ans.status, Status::Ok);
+
+        // Negative cases
+        for ty in [ptr_u32, rc_u32, arc_rc, vec_rc, bad_node_ty, dyn_local, box_dyn_local, cl_rc, p0] {
+            assert_eq!(s.eval(1, &[ty], 0).ans.status, Status::No, "expected !Send for {ty}");
+        }
     }
 }

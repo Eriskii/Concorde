@@ -94,9 +94,12 @@ the critical path.
 - object candidates for `dyn` (rules 5, 24, 250, 251)
 
 **Policy:**
-- **Auto traits** (`Send`, `Sync`, `Unpin`, ...) are assumed to hold on the critical path, except that a type parameter
-  has one only through a where-clause (rule 7). They never change codegen, and the off-path checker verifies them for
-  the user crate.
+- **Auto traits** (`Send`, `Sync`, `Unpin`, ...): `Send` and `Sync` are evaluated soundly via `CandKind::Auto` in the
+  trait solver (`solve_cpu`): direct negative impls (`!Send`/`!Sync`, e.g. `Rc`, `*const`/`*mut`, `UnsafeCell`), `dyn`
+  objects missing the required auto trait, and type parameters lacking a where-clause (rule 7) fail in both `select`
+  and `eval`, while recursive ADT field / closure & coroutine upvar walks (re-checked after `Completer` fills concrete
+  upvar tuples) and explicit impl where-clauses (e.g. `Arc<T>: Send where T: Send + Sync`) evaluate recursively in
+  `eval` (`use_eval = true`), including `dyn Trait + Send`/`Sync` unsizing obligations (`unsize.rs`).
 - **Specialization:** with concrete types, pick the most specialized applicable impl; a more specific header drops a
   more general impl only when its `SPEC` goal holds (see the items after rule 339).
 
@@ -228,11 +231,13 @@ comma-separated list of topics (`obl`, `coerce`, `cap`, `stuck`; any other word 
 
 ## T4 on the GPU
 
-The CPU path (`exec::run_typed`) is the default and the authority. Everything here is opt-in: the kernel-shaped twin of
-the item rules, the hybrid round loop (`gpu::lockstep`) that decides items on the GPU, and pieces of a GPU-resident
-round (`gpu::resident`, `gpu::punify`). None beats the CPU check yet. GPU work follows `AGENTS.md`'s GPU safety rules
-(twin first, fuel on every loop, first runs at `CONCORDE_GPU_MAX_MS=100`). Numbers are std hello's (54,149 bodies, 1.56M
-nodes, 878 chunks), measured 2026-12-10 to 2026-12-13 under load from other agents, medians of interleaved runs.
+The CPU path (`exec::run_typed`) is the authority, complemented by two live data-parallel GPU modules in
+`concorde-check`: parallel unification (`gpu::punify`, `shaders/check_punify.metal`) and the bulk co-checker
+(`gpu2::co_check`, `docs/GPU-FIRST.md`). Earlier host-roundtrip lockstep and per-body resident-drain prototypes were
+retired because per-round CPU/GPU round trips and host apply/upload overhead cost more than the CPU check. GPU work
+follows `AGENTS.md`'s GPU safety rules (twin first, fuel on every loop, first runs at `CONCORDE_GPU_MAX_MS=100`).
+Numbers below are std hello's (54,149 bodies, 1.56M nodes, 878 chunks), measured under load, medians of interleaved
+runs.
 
 ### The CPU check's machinery, measured
 
@@ -285,166 +290,28 @@ clauses indexed by trait (about 6 ms of one thread), the export fused into typed
 generation fused with the first round (the snapshot order of a round would change), a non-blocking commit of the
 finished chunks (`typed_run.rs`: threads waited for its lock about 20 ms summed per check).
 
-### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
+### Live GPU check architecture (`gpu2::co_check`, `gpu::punify`)
 
-The GPU takes the parts of each round that are pure table work; results must equal `exec::run`'s, body for body.
+Earlier host-roundtrip lockstep item kernels, per-body resident-drain lanes, and GPU typed-result resolution prototypes
+were retired in Wave 49 cleanup because per-round CPU/GPU round trips (0.25-0.55 ms each) and per-round host apply/upload
+cost more than the 31 ms CPU check (`docs/SPEED.md`, "Tried and lost"). The live GPU check pieces are:
 
-- **A round:** drain; one kernel thread per live item runs the item rule against the round's snapshot and writes a
-  fixed-size record (`gpu::out`: `DONE`, `WAIT` or `CPU`, plus the CPU rule's side effects: at most 8 equalities, 8
-  binding modes, 8 adjustments, the `coerce_to` / `never_to` / pattern-peel facts, a mismatch count); the host applies
-  the records in item order and calls `Chk::fire` for `CPU` items, so stack, maps and variable numbering come out in the
-  CPU's order; drain, normalize deferred alias pairs, drain.
-- **The kernels decide** what reads only the type, variable and AST tables (builtin derefs and scalar operators, integer
-  indexing, `?` on `Option` / `Result`, fields of closed or parameter types, coercions that are unifications, reborrows
-  and simple unsizings, patterns needing no fresh variables) and the `WAIT`s of method, call, obligation and projection
-  items. `CPU` means the rule would intern a type, ask T3, or report. A pattern item's binding modes are read by later
-  sub-pattern items in the same round; the host re-decides a pattern item whose mode changed.
-- **Twin first:** `gpu::rules`, `gpu::rules_pat`, `gpu::unify` are the kernels as Rust over flat arrays, one function
-  per `Chk::fire_*` with the same tests in the same order, every loop bounded (`check --twin`, `tests/gpu_twin.rs`).
-  Measured maxima, which size the fuel: 90 loop iterations per item, a variable chain of 13, 1,739 drain steps per
-  chunk, occurs stack 11, 5,513 variables per chunk, 1,412 live items per chunk-round.
-- **Kernels** (`gpu::metal`, `shaders/check_*.metal`): `chk_fire`, `chk_fire_field`, `chk_fire_pat` (split so each
-  compiles cold in under a second) and `chk_drain`, whose status word (fuel 65,536 steps, a full buffer, an out-of-range
-  read) returns the drain to the twin. `check --gpu`; `tests/gpu_twin.rs` with `CONCORDE_CHECK_GPU=1`.
-
-One chunk at a time (`gpu::run`) lost: 1.4-1.8 s against 255-267 ms for `exec::run` on one thread, mostly serial drains
-on a GPU thread (1.2-1.9 us per unify step against about 16 ns on a CPU core) and a round trip per chunk and round.
-`gpu::lockstep` removes both.
-
-### The check stage on the GPU (`gpu::lockstep`, off by default, `CONCORDE_CHECK_GPU=1`)
-
-`run_typed_gpu` is `exec::run_typed` with each chunk's rounds split at the GPU (it falls back to `run_typed` without a
-GPU context).
-
-- **Equality with the CPU path.** `driver::Stepper` runs `Chk::run`'s rounds and phases as a state machine (`begin`
-  drains and lists live items, `end` applies records in item order with the CPU fires), with the same `Chk::fallback`,
-  `Chk::settle_consts` and halves of phase 1 (rule 563), and drains with `Infer::drain` itself (`unify::drain` /
-  `chk_drain` lack const variables). `driver::STALE` lists the kinds whose records are ignored, so the CPU rule fires:
-  coercions and tuple fields, whose rules changed after the kernels (rules 22-30 and later). The patterns kernel treats
-  `deref!` as `box` (rule 260). The host re-decides the later items of a body whose queue a CPU fire drained. Checks:
-  `check --lockstep`, `--twin`, `--sweep` (0 bodies differ), `CONCORDE_CHECK_GPU_VERIFY=1` (every record of a build
-  against the twin), the same executables from both paths.
-- **Workers and slots.** Each worker owns a solver and up to `2 * window` chunks in two groups (window 12,
-  `CONCORDE_CHECK_GPU_WINDOW`); a chunk stays on its worker, whose interner holds its types. A group's round: `begin`
-  its chunks, submit items, variables, binding modes and new types in the group's slot, serve the other group, `end`.
-  The GPU thread puts every ready submission into one command buffer (at most 2^20 items), up to
-  `concorde_gpu::MAX_IN_FLIGHT` (2) in flight. Drains stay on the CPU: a GPU drain adds a round trip (2-3 per round) to
-  save about 16 ns per unify step. A solver panic poisons the worker's interner, so its chunks in flight are checked
-  again on the CPU path; a GPU error moves every later round to the twin (`GpuStats::error`).
-- **Measured** (16 threads, the GPU 35-70% busy with other processes): the CPU check 31.4 ms of a 228.5 ms build, the
-  lockstep 83.6 ms of 281.8 (33.8 ms of GPU time in 266 buffers). **It loses** because its own CPU work per round (flat
-  AST 25, node upload 24, submit 19, apply 44, begin 12 ms summed) costs more than the item decisions it takes over,
-  mostly cheap `WAIT`s, and 59% of rounds have a `CPU` item. Winning needs whole rounds on the GPU without a per-round
-  host apply ("The GPU-resident check") or moving the solver-bound fires (method, obligation, call).
-
-### Next: T3 on the GPU (measured, not built)
-
-The plan: answer on the GPU, after a lockstep round's item kernels, the root goals the `CPU` items will ask, filling the
-workers' root caches before their CPU fires (a kernel-shaped twin, `solve_twin`, answering FALLBACK or exactly the CPU's
-answer). The "v1 class" is 88.4% of the selection's root goals that miss the root cache: only TRAIT/EVAL/CANDEVAL/PROJ
-nodes with impl, env or builtin candidates, no cycle, at most 32 steps / 32 goals / queue 16; over the std build 99.30%
-of solved roots, the most work of one 655 units, almost all env clause scans (the starting fuel budgets). **Not built:**
-all solved roots' `drive` time is about 147 ms of 889 ms of worker time and the `Deref::Target` roots' about 8 ms, so v1
-could save about 1 ms of wall. The work log that measured it (`CONCORDE_T3_PROBE`, `gpu::t3probe`, over
-`concorde_ty::solve_cpu::probe`) was removed in 5c62d7b7, the solver's hooks for it later; 3492d4bf has it.
-
-**The lead's conditions** for any GPU solver: (1) v1 scope (`Deref::Target` projections and their TRAIT/EVAL subgoals,
-impl/env/builtin candidates) until it is merged, measured and pays; (2) one total fuel counter per thread taken by every
-inner iteration, FALLBACK at zero, twice the measured maximum, per-loop caps too; (3) per-thread and per-buffer worst
-cases stated, buffers under 50 ms (start at 4k goals); (4) no shared mutable cache inside a dispatch; (5) a goal equal
-to one on the thread's stack is a FALLBACK; (6) every loop of the concorde-ty interner kernels audited first
-(`node_alive` in `common.metal` has a fuel-less `while (true)`); (7) a fuel-exhaustion test on tiny inputs; (8) on by
-default only if the check gets faster end to end with identical outputs.
-
-### Status of the approved GPU steps
-
-Measured 2026-12-10 with the GPU 83-99% busy with other work (medians +-30% between sets).
-
-1. **Two command buffers in flight (built, on).** `concorde_gpu::CommandBatch::commit_notify` commits a batch and calls
-   a closure from its completion handler; the guard watches it from the commit, `wait` applies `CONCORDE_GPU_MAX_MS` to
-   each batch, and at most `MAX_IN_FLIGHT` (2) may be pending (`tests/guard_inflight.rs`). Depth 2 was lowest or level
-   against depth 1, not resolved.
-2. **Typed results on the GPU (`gpu::resolve`, `chk_resolve`; built, off).** One thread per node follows the variable
-   chain (at most 64 links) and returns a closed type or an unbound variable, else `UNSET` for the CPU; finished chunks
-   are resolved in their group's next buffer (`typed_with(.., Some(pre))`; `CONCORDE_CHECK_GPU_RESOLVE=1` parks while
-   chunks keep coming, `=2` always; twin `resolve_node`, `ECHK_RESOLVE=1 ECHK_RESOLVE_TWIN=1`). It decides 90% of node
-   types, equal to the CPU path, but the check got slower (245 -> 329 ms): its GPU time lands in the buffers the round
-   trips wait for, against about 20 ms of worker CPU saved.
-3. **`gen_all` as a kernel (not built):** every type the GPU makes would also have to enter the worker's CPU hash maps
-   (`tmap`, `lmap`), which is most of what `mk` costs, and variable numbering must match the CPU's.
-
-### The GPU-resident check
-
-Rounds that stay on the GPU, the host solving only what the GPU cannot (`gpu::resident`, `shaders/check_resident.metal`,
-`gpu::punify`, `shaders/check_punify.metal`). Two drain pieces are built and measured; nothing on the build path calls
-them. With their switches off `Infer::drain` is the sequential `drain_seq`.
-
-#### What a resident round must reproduce
-
-`ECHK_CENSUS=1` (`gpu::census`):
-
-- Rounds per chunk p50 9, p90 15, p99 22, max 29 (phase 0 max 26, phase 1 max 8, phase 2 max 4). A body's last item
-  finishes in phase-0 round 0 for 20% of bodies, 1 for 30%, 2 for 26%, 3 for 16%, then a tail to 24.
-- 1,385,489 item attempts: 44% `WAIT`, 30% `DONE`, 26% `CPU` (oblig 143k, call 68k, proj 50k, method 45k, pathrel 21k,
-  pat 15k, coerce 5.6k, field 5.3k, binop 2.3k, index 1.3k); 41.4% of chunk-rounds have no `CPU` item.
-- 33,209 drains, 1.44M steps; per body and drain 79% take at most 7 steps, 99.6% at most 127, the longest 4,467. 305k
-  fresh variables (at most 5,474 variables per chunk), 229k new interner entries.
-- Bodies whose items never need the CPU: 22.5% (7.3% of nodes); with kinds ported greedily, cumulative: call 45.1%
-  (25.1% of nodes), method 51.5 (30.6), oblig 61.0 (38.8), pathrel 69.8 (49.5), proj 84.0 (64.2), pat 87.1 (71.0),
-  coerce 90.4 (82.3), field 95.2 (88.9). Whole chunks: 10.7% (2.3% of nodes), 65.4% (53.6%) after those kinds.
-
-#### Bodies are independent in their variables, not in their results: made body-local (rules 31-35)
-
-0 of 1,138,572 bindings hold another body's variable, and results are body-local (rules 31-35), so the unit of exact
-equality is the body: a body can leave the GPU alone when an item of it cannot be decided there (22.5% of bodies against
-10.7% of chunks). Two other ways measured, `unify_now` draining only its own pair and an eager drain after every fire,
-lost fidelity against the oracle.
-
-#### The GPU-resident round: design
-
-All of a wave's chunks resident, each running its own rounds (at most 29). A round: drain, one lane per body; every live
-item decided by the existing rules; records applied in item order by prefix scans over their counts per chunk, giving
-the CPU's orders and numbering (an item that would `unify_now` splits the round); deferred alias pairs normalized;
-drain. GPU type ids need not match a worker's (the merged interner depends only on the typed results); new types are
-hash-consed in a per-chunk delta over the uploaded base interner. Goals outside the v1 solver's class park their item
-for the host between buffers. A `GpuFuel` per thread (`concorde_gpu::safety`); running out sends the body to the CPU.
-Order of work, each step twin = `exec::run` and GPU = twin: per-body drain (built), apply and item kernels, interner,
-`gen_all`, calls, method probe, GPU solver, the other kinds, typed results; nothing gets faster before the probe and the
-solver.
-
-#### First piece: the drain, one lane per body (`gpu::resident::drain_lane`, kernel `chk_drain_lanes`)
-
-A chunk's equality stack splits into one stack per body and each lane drains on its own thread, leaving the table
-exactly as `Infer::drain` does (the twin is `Infer::step` in kernel shape, const variables included).
-`ECHK_DRAIN_TWIN=1` compares every drain, `ECHK_DRAIN_GPU=N` runs the first N per worker (0 all) on the GPU against the
-twin, `tests/resident_drain.rs`: 0 differ. Fuel: `LANE_FUEL` 16,384 steps, 1,024 free, a pool of 2^20 per buffer, 24.6
-ms per buffer at worst (`resident_metal::worst_case_ms`). **It loses:** even `ECHK_DRAIN_GPU_FAST=1`
-(`resident_metal::Limits::FAST`: up to 65,536 lanes in one dispatch, longest first) drains the whole build's k-th round
-(`ECHK_DRAIN_GPU_ROUND=k`) in 3-6 ms, and a chunk's check is some 90 dependent drains, against about 31 ms of wall for
-the whole CPU check: this branchy code costs 0.5-3 us a step on the GPU against 16 ns on a CPU core.
-
-#### Second piece: the drain as parallel unification (`gpu::punify`, `gpu::punify_metal`)
-
-Variable tables may be only equivalent to `Infer::drain`'s; typed results, verdicts and binaries stay identical. One
-thread per queued pair of a whole round unifies it on its own stack: a variable binds by compare-and-swap of its root
-from `UNSET`, two unbound roots link the larger key to the smaller (class, then id), chain walks point links at the
-root; leftovers go to the next of four passes per buffer, then a cycle check (27.2 ms at worst). A mismatch, a loose
-equality reached through a variable (parameters of one index with different ids, error types, loose consts) or an alias
-pair reached through a variable marks the pair's body for the sequential drain. `ECHK_PAR_DRAIN=1` drains this way,
-`ECHK_PAR_CHECK=1` compares every variable's resolved type with the sequential drain's, `ECHK_PUNIFY_GPU=all|k` runs it
-on the GPU: 0 differ; std hello redoes 2.4% of drains. Cost: the first drain (626,869 pairs) 1.93 ms, later rounds
-0.05-0.1 ms.
-
-#### The exact drain round on the GPU
-
-Marks are per body, and the same command buffer redoes the marked bodies: their binds are undone (each bind logged with
-its body; chains compress only over links older than the round), then their pairs run as `chk_drain_lanes` lanes,
-exactly as the CPU (38.1 ms per buffer at worst). Exact on the selection, core and std hello. Cost (median, the GPU
-45-63% busy): the first drain 0.60 ms, later rounds 0.25-0.55 ms, 0.17-0.3 of it the redo of the longest marked body
-(37-187 pairs at about 1 us a sequential step). At about 3 drains a round over up to 29 rounds that is 20-50 ms of a
-chunk's critical path, against about 35 ms for the whole CPU check. The drain stops being the obstacle only if
-mismatching bodies stop needing a sequential redo: fewer mismatches in the CPU rules (74% of redone drains are real
-mismatches) or a redo of only the variables a mismatch touches.
+- **Bulk GPU co-checker (`concorde_check::gpu2::co_check`, `docs/GPU-FIRST.md`):** routes GPU-eligible bodies over flat
+  unified-memory columns concurrently with CPU `exec::run_typed` (`CONCORDE_CHECK_CPU_ONLY=1` or `--units cpu` forces
+  the byte-identical CPU twin).
+- **Two command buffers in flight (built, on):** `concorde_gpu::CommandBatch::commit_notify` commits a batch and calls
+  a closure from its completion handler; the guard watches it from commit, `wait` applies `CONCORDE_GPU_MAX_MS` to each
+  batch, and at most `MAX_IN_FLIGHT` (2) may be pending (`tests/guard_inflight.rs`).
+- **Parallel unification (`gpu::punify`, `gpu::punify_metal`, `shaders/check_punify.metal`):** variable tables may be
+  equivalent to `Infer::drain`'s while keeping typed results, verdicts, and binaries identical. One thread per queued
+  pair of a whole round unifies on its own stack via CAS root binding, larger-key-to-smaller hooking, and path
+  compression (bounded fuel, cycle check, 27.2 ms worst case); mismatches, loose equalities, or alias pairs reached
+  through a variable mark the body for exact sequential redo. `ECHK_PAR_DRAIN=1` drains this way, `ECHK_PAR_CHECK=1`
+  verifies every resolved variable against sequential drain, and `ECHK_PUNIFY_GPU=all|k` runs it on the GPU (0 differ;
+  first drain of 626,869 pairs in 0.60 ms, later rounds 0.25-0.55 ms).
+- **Body-local independence (rules 31-35):** 0 of 1,138,572 bindings hold another body's variable and results are
+  body-local, so any body that hits fuel, overflow, or a late construct cleanly falls back to CPU `Chk` without
+  affecting other bodies.
 
 ## Typing rules
 
@@ -454,10 +321,6 @@ depends on them. A rule says what is decided, where, the rustc behavior it match
 identifiers cited from code; they were handed out in blocks, so there are gaps, and 36-38 each name two rules. A rule a
 later one replaced says so. "M4 `f..`", "M7 `d..`" and the like are the regression programs under
 `crates/concorde-driver/tests/`.
-
-The lockstep kernels (`gpu::rules`, `gpu::rules_pat`, `check_*.metal`) implement the item rules as of the M2 port
-(346030f); a rule changed a kernel only where it names one, and `driver::STALE` keeps the kernels from deciding
-coercions and tuple fields. Solver rules need no kernel but change the answers the item rules see.
 
 ### Rules by topic
 

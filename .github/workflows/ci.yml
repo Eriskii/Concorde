@@ -23,6 +23,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: "6"
+      CONCORDE_GPU_MAX_MS: "100"
       RUSTUP_TOOLCHAIN: "1.99.1-aarch64-apple-darwin"
     steps:
       - name: Checkout repository
@@ -30,55 +31,7 @@ jobs:
 
       - name: Preflight Metal device discovery (physical or Apple Paravirtual VM)
         id: metal
-        run: |
-          python3 - <<'PY'
-          import ctypes, os
-          cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-          objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-          metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
-          metal.MTLCopyAllDevices.restype = ctypes.c_void_p
-          metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
-          cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
-          cf.CFArrayGetCount.restype = ctypes.c_long
-          cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
-          cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
-          objc.sel_registerName.argtypes = [ctypes.c_char_p]
-          objc.sel_registerName.restype = ctypes.c_void_p
-          msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-          msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-          msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-          msg_bool_i = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
-          sel_name = objc.sel_registerName(b"name")
-          sel_utf8 = objc.sel_registerName(b"UTF8String")
-          sel_unified = objc.sel_registerName(b"hasUnifiedMemory")
-          sel_family = objc.sel_registerName(b"supportsFamily:")
-
-          def describe(d):
-              ns = msg_ptr(d, sel_name)
-              name = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<unknown>"
-              extra = []
-              try:
-                  extra.append(f"unified={bool(msg_bool(d, sel_unified))}")
-                  fams = [k for k, v in (("Mac2", 2002), ("Apple7", 1007), ("Apple8", 1008), ("Apple9", 1009)) if msg_bool_i(d, sel_family, v)]
-                  extra.append(f"families={fams}")
-              except Exception:
-                  pass
-              return f"{name} ({', '.join(extra)})" if extra else name
-
-          devs = []
-          arr = metal.MTLCopyAllDevices()
-          if arr:
-              for i in range(cf.CFArrayGetCount(arr)):
-                  devs.append(describe(cf.CFArrayGetValueAtIndex(arr, i)))
-          if not devs:
-              d = metal.MTLCreateSystemDefaultDevice()
-              if d:
-                  devs.append(describe(d))
-          has_metal = "true" if devs else "false"
-          print(f"Detected Metal devices ({len(devs)}): {devs or ['NONE (0-GPU headless VM)']}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"has_metal={has_metal}\n")
-          PY
+        run: python3 crates/concorde-driver/tools/metal_preflight.py
 
       - name: Install Rust 1.99.1 toolchain (with rust-src & llvm-tools)
         uses: dtolnay/rust-toolchain@master
@@ -119,19 +72,22 @@ jobs:
             -p concorde-lower \
             -p concorde-codegen
           cargo test --release -p concorde-cpu --tests
+          cargo test --release -p concorde-borrowck --test check
           cargo test --release -p concorde-gpu --test headless
           cargo test --release -p concorde-driver --bin concorde
 
-      - name: Run codegen ELF, static archive, cdylib/staticlib, and x86_64 twin tests
+      - name: Run codegen ELF, static archive, cdylib/staticlib, cross-target lower, and x86_64 twin tests
         if: steps.metal.outputs.has_metal == 'true'
         run: |
           cargo test --release -p concorde-codegen --test elf --test elf_verify --test x86_twin -- --test-threads=1
+          cargo test --release -p concorde-lower --test cross_targets -- --test-threads=1
 
-      - name: Verify Metal primitives, resolver, and type-header GPU twins
+      - name: Verify Metal primitives, resolver, borrowck std targets, and type-header GPU twins
         if: steps.metal.outputs.has_metal == 'true'
         run: |
           set -euo pipefail
           cargo test --release -p concorde-gpu --test call_conv --test ops --test scan --test reduce --test compact --test radix --test pipeline -- --test-threads=1
+          cargo test --release -p concorde-borrowck --test targets -- --test-threads=1
           cargo test --release -p concorde-resolve --test cpu_vs_gpu --test rules --test std_spot --test determinism --test bodies --test heads -- --test-threads=1
           cargo test --release --no-fail-fast -p concorde-ty --test interner --test index --test binder --test bare_dyn --test defaults --test determinism --test shorthand -- --test-threads=1
           cargo test --release -p concorde-ty --test shorthand std_graph -- --ignored --nocapture --test-threads=1
@@ -180,6 +136,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: "6"
+      CONCORDE_GPU_MAX_MS: "100"
       RUSTUP_TOOLCHAIN: "1.99.1-aarch64-apple-darwin"
     steps:
       - name: Checkout repository
@@ -187,55 +144,7 @@ jobs:
 
       - name: Preflight Metal device discovery (physical or Apple Paravirtual VM)
         id: metal
-        run: |
-          python3 - <<'PY'
-          import ctypes, os
-          cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-          objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-          metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
-          metal.MTLCopyAllDevices.restype = ctypes.c_void_p
-          metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
-          cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
-          cf.CFArrayGetCount.restype = ctypes.c_long
-          cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
-          cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
-          objc.sel_registerName.argtypes = [ctypes.c_char_p]
-          objc.sel_registerName.restype = ctypes.c_void_p
-          msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-          msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-          msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-          msg_bool_i = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
-          sel_name = objc.sel_registerName(b"name")
-          sel_utf8 = objc.sel_registerName(b"UTF8String")
-          sel_unified = objc.sel_registerName(b"hasUnifiedMemory")
-          sel_family = objc.sel_registerName(b"supportsFamily:")
-
-          def describe(d):
-              ns = msg_ptr(d, sel_name)
-              name = msg_cstr(ns, sel_utf8).decode("utf-8", errors="replace") if ns else "<unknown>"
-              extra = []
-              try:
-                  extra.append(f"unified={bool(msg_bool(d, sel_unified))}")
-                  fams = [k for k, v in (("Mac2", 2002), ("Apple7", 1007), ("Apple8", 1008), ("Apple9", 1009)) if msg_bool_i(d, sel_family, v)]
-                  extra.append(f"families={fams}")
-              except Exception:
-                  pass
-              return f"{name} ({', '.join(extra)})" if extra else name
-
-          devs = []
-          arr = metal.MTLCopyAllDevices()
-          if arr:
-              for i in range(cf.CFArrayGetCount(arr)):
-                  devs.append(describe(cf.CFArrayGetValueAtIndex(arr, i)))
-          if not devs:
-              d = metal.MTLCreateSystemDefaultDevice()
-              if d:
-                  devs.append(describe(d))
-          has_metal = "true" if devs else "false"
-          print(f"Detected Metal devices ({len(devs)}): {devs or ['NONE (0-GPU headless VM)']}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"has_metal={has_metal}\n")
-          PY
+        run: python3 crates/concorde-driver/tools/metal_preflight.py
 
       - name: Install Rust 1.99.1 toolchain (with rust-src & llvm-tools)
         uses: dtolnay/rust-toolchain@master

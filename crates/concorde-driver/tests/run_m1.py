@@ -110,7 +110,7 @@ def build_aux(pset, src, out_dir, concorde):
         os.makedirs(dst, exist_ok=True)
         if concorde:
             cmd = [CONCORDE, "build", rel, "--crate-type", ty, "--edition", edition, "--out-dir", dst, "-L", out_dir]
-            env = dict(os.environ, CONCORDE_BOOT="0", **cenv)
+            env = dict(os.environ, CONCORDE_BOOT="0", RUSTC_BOOTSTRAP="1", **cenv)
         else:
             cmd = ["rustc", "--crate-type", ty, "--edition", edition, rel, "--out-dir", dst, "-L", out_dir]
             cmd += ["--extern", "proc_macro"] if proc else []
@@ -217,7 +217,7 @@ def main():
         # report. Retried, and said so, so a real failure is never hidden.
         for attempt in range(3):
             crc, _, cerr, wall = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra + caux,
-                                     120, dict(os.environ, **penv_build) if penv_build else None, cwd=HERE)
+                                     120, dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             cerr = cerr.decode(errors="replace")
             if not died_at_launch(crc, cerr):
                 break

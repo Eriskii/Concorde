@@ -1173,7 +1173,7 @@ impl Fx<'_, '_, '_> {
     /// libSystem lacks (the Rust name of an LLVM intrinsic), which the driver looked up only to stub the caller then
     /// (1,610 functions of std hello, 2,309 imports, 8-13 ms of lookups).
     fn llvm_intrinsic(&mut self, def: u32) -> R<Option<V>> {
-        if !self.cx.is_unadjusted(def) {
+        if !self.cx.is_llvm_intrinsic(def) {
             return Ok(None);
         }
         let link = self.cx.link_name(def).unwrap_or_default();

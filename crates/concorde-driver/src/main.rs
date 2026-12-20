@@ -89,8 +89,16 @@ fn is_help_request(args: &[String]) -> bool {
 /// help, prints, `concorde cargo`, libraries (whose builds write a manifest and compile nothing), and CPU-only unit
 /// specs do not.
 fn wants_gpu() -> bool {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() <= 1 || args.get(1).is_some_and(|a| a == "cargo") || chip_test::is_requested(&args) || is_help_request(&args) {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.len() <= 1
+        || raw_args.get(1).is_some_and(|a| a == "cargo")
+        || chip_test::is_requested(&raw_args)
+        || is_help_request(&raw_args)
+    {
+        return false;
+    }
+    let args = rustc::expand_response_files(&raw_args).unwrap_or(raw_args);
+    if is_help_request(&args) {
         return false;
     }
     if rustc::wanted(&args) {
@@ -505,13 +513,94 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 const USAGE: &str = "\
-usage: concorde build file.rs [-o out] [--target TRIPLE] [--sysroot DIR] [--timings] [--units SPEC] \
-[--edition N] [--cfg SPEC]... [--test] [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... \
-[--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR]
-       concorde check file.rs [--target TRIPLE] [--sysroot DIR] [--timings] [--edition N] [--cfg SPEC]...
-       concorde cargo <cargo-args...>
-       concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
-       concorde scoreboard [file.rs] [-o out]";
+Concorde — GPU-accelerated Rust compiler
+
+Usage:
+  concorde build <file.rs> [OPTIONS]
+  concorde check <file.rs> [OPTIONS]
+  concorde cargo <cargo-args...>
+  concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
+  concorde scoreboard [file.rs] [-o out]
+  concorde [rustc] <rustc-args...>
+
+Run `concorde <subcommand> --help` for subcommand-specific options.
+Supported --target triples:
+  aarch64-apple-darwin, x86_64-apple-darwin, aarch64-unknown-linux-gnu,
+  x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-unknown-linux-musl,
+  aarch64-unknown-none
+Supported --crate-type values:
+  bin, lib, rlib, dylib, cdylib, staticlib, proc-macro";
+
+const USAGE_BUILD: &str = "\
+usage: concorde build <file.rs> [OPTIONS]
+
+Options:
+  -o <path>                    Write output binary/library to <path>
+  --out-dir <dir>              Write output artifact(s) into <dir>
+  --crate-name <name>          Override crate name
+  --crate-type <type>          bin, lib, rlib, dylib, cdylib, staticlib, proc-macro
+  --target <triple>            aarch64-apple-darwin (default), x86_64-apple-darwin,
+                               aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu,
+                               aarch64-unknown-linux-musl, x86_64-unknown-linux-musl,
+                               aarch64-unknown-none
+  --edition <year>             Rust edition (2015, 2018, 2021 [default], 2024)
+  --cfg <spec>                 Pass a cfg predicate (`name` or `name=\"value\"`)
+  --test                       Compile the #[test] harness
+  --fast, -O[0|1|2|3|4..|s|z]  Optimization level (`--fast` for fast debug builds)
+  -C <opt>[=<val>]             Codegen options (opt-level, panic, strip, target-feature, ...)
+  --no-borrowck                Disable NLL borrow checking (on by default)
+  --units <spec>               Execution units override (e.g. `all`, `cpu`, `cpu:4`)
+  --timings                    Print per-stage compilation timings
+  --dump-ir                    Print lowered IR summary counts
+  --error-format=json          Emit rustc-compatible JSON diagnostics
+  --remap-path-prefix F=T      Remap source and diagnostic paths
+  --extern <name>[=<path>]     Link an external crate
+  -L <dir>, -l <lib>           Library search paths and native libraries/frameworks
+  --sysroot <dir>              Override Rust sysroot (must contain rust-src)
+  @<file>                      Read additional arguments (one per line) from <file>";
+
+const USAGE_CHECK: &str = "\
+usage: concorde check <file.rs> [OPTIONS]
+
+Runs front-end, type checking, and NLL borrow checking without lowering or codegen.
+
+Options:
+  --target <triple>            Target triple (see `concorde --help`)
+  --edition <year>             Rust edition (2015, 2018, 2021 [default], 2024)
+  --cfg <spec>                 Pass a cfg predicate
+  --test                       Enable cfg(test)
+  --no-borrowck                Disable NLL borrow checking (on by default)
+  --timings                    Print per-stage timings
+  --error-format=json          Emit rustc-compatible JSON diagnostics
+  --remap-path-prefix F=T      Remap source and diagnostic paths
+  --extern <name>[=<path>]     External crate path
+  -L <dir>                     Library search path
+  --sysroot <dir>              Override Rust sysroot
+  @<file>                      Read additional arguments from <file>";
+
+const USAGE_SCOREBOARD: &str = "\
+usage: concorde scoreboard [file.rs] [-o out] [OPTIONS]
+
+Compiles with --timings and keep-going diagnostics (defaults to built-in hello world).";
+
+const USAGE_RUSTC: &str = "\
+usage: concorde [rustc] <rustc-args...>
+
+rustc-compatible CLI (used by Cargo via `RUSTC=concorde` or `concorde cargo ...`).
+Supports -V/-vV, --print (cfg, crate-name, deployment-target, file-names, host-tuple,
+link-args, native-static-libs, split-debuginfo, sysroot, target-cpus, target-features,
+target-libdir, target-list), --emit, --crate-type, --out-dir, -o, -C, -Z, --extern,
+-L/-l, --error-format=json, --json=artifacts, --remap-path-prefix, and @<response-file>.";
+
+fn usage_for(subcmd: Option<&str>) -> &'static str {
+    match subcmd {
+        Some("build") => USAGE_BUILD,
+        Some("check") => USAGE_CHECK,
+        Some("scoreboard") => USAGE_SCOREBOARD,
+        Some("rustc") => USAGE_RUSTC,
+        _ => USAGE,
+    }
+}
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -587,19 +676,32 @@ fn dispatch_rustc(rargs: &[String]) -> (pipeline::Cfg, rustc::Outputs) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "cargo") {
-        exec_cargo(&args[2..]);
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).is_some_and(|a| a == "cargo") {
+        exec_cargo(&raw_args[2..]);
     }
-    if chip_test::is_requested(&args) {
-        chip_test::run(&args);
+    if chip_test::is_requested(&raw_args) {
+        chip_test::run(&raw_args);
     }
-    if is_help_request(&args) {
-        println!("{USAGE}");
+    if is_help_request(&raw_args) {
+        let sub = raw_args.get(1).map(String::as_str).filter(|s| matches!(*s, "build" | "check" | "scoreboard" | "rustc"));
+        println!("{}", usage_for(sub));
         std::process::exit(0);
     }
-    if args.len() <= 1 {
+    if raw_args.len() <= 1 {
         usage();
+    }
+    let args = match rustc::expand_response_files(&raw_args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("concorde: error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if is_help_request(&args) {
+        let sub = args.get(1).map(String::as_str).filter(|s| matches!(*s, "build" | "check" | "scoreboard" | "rustc"));
+        println!("{}", usage_for(sub));
+        std::process::exit(0);
     }
     // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
     let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));
@@ -612,7 +714,8 @@ fn main() {
         apply_strip_symbols(rargs, is_cargo_build_script(rargs));
         concorde_gpu::boot::main_entered();
         concorde_cpu::crash::install();
-        return run(cfg, None, Some(out), t0);
+        let report = out.report;
+        return run(cfg, None, Some(out), report, t0);
     }
     apply_units(&args);
     let strip_args = rustc_args.as_deref().unwrap_or(&args);
@@ -624,47 +727,86 @@ fn main() {
     concorde_cpu::trace::start_sampler();
     if let Some(rargs) = rustc_args.as_deref() {
         let (cfg, out) = dispatch_rustc(rargs);
-        return run(cfg, None, Some(out), t0);
+        let report = out.report;
+        return run(cfg, None, Some(out), report, t0);
     }
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
-    let file_arg = args.get(2..).and_then(rustc::input).filter(|a| a != "-");
-    let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
-    let target = match parse_target(&args) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("concorde: error: {e}");
-            std::process::exit(1);
+    let sub_args = &args[2..];
+    let report = rustc::Report::of(sub_args);
+    let fail = |e: &str| -> ! {
+        if report.json {
+            report.error(e);
+        } else {
+            let (code, body) = rustc::Report::split_code(e);
+            match code {
+                Some(c) => eprintln!("error[{c}]: {body}"),
+                None => eprintln!("concorde: error: {body}"),
+            }
         }
+        std::process::exit(1);
+    };
+    if let Err(e) = rustc::validate_args(sub_args) {
+        fail(&e);
+    }
+    let file_arg = rustc::input(sub_args).filter(|a| a != "-");
+    let out_arg = flag_values(sub_args, "-o").pop();
+    let target = match parse_target(sub_args) {
+        Ok(t) => t,
+        Err(e) => fail(&e),
     };
     // The user crate's edition: `--edition`, default 2021 here.
-    let mut cfg = cfg_of(&args, 2021, target);
+    let mut cfg = cfg_of(sub_args, 2021, target);
+    cfg.json_errors = report.json;
+    let explicit_types: Vec<String> = long_values(sub_args, "--crate-type")
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_string())
+        .collect();
+    if let Err(e) = rustc::validate_crate_types(&explicit_types) {
+        fail(&e);
+    }
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).
     let mut scratch: Option<std::path::PathBuf> = None;
     match mode {
         "build" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
             let src = std::fs::read_to_string(&cfg.file).unwrap_or_default();
+            let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
+            if let Err(e) = rustc::feature_gate(&src, &name, &cfg) {
+                fail(&e);
+            }
             let ty = if cfg.test.is_some() {
                 "bin".to_string()
             } else {
                 libs::crate_type(&src, cfg.crate_type.as_deref())
             };
+            let resolve_out = |default_no_dir: String, default_in_dir: String| -> String {
+                if let Some(o) = out_arg.clone() {
+                    return o;
+                }
+                if let Some(dir) = cfg.out_dir.as_deref() {
+                    if let Err(e) = std::fs::create_dir_all(dir) {
+                        fail(&format!("{dir}: {e}"));
+                    }
+                    return std::path::Path::new(dir).join(default_in_dir).to_string_lossy().into_owned();
+                }
+                default_no_dir
+            };
             match ty.as_str() {
                 "bin" => {
                     cfg.output_kind = pipeline::OutputKind::Bin;
-                    cfg.out = out_arg.unwrap_or_else(|| "a.out".into());
+                    cfg.out = resolve_out("a.out".into(), rustc::file_name("bin", &name, "", cfg.target));
                 }
                 "cdylib" | "staticlib" => {
                     cfg.output_kind = if ty == "cdylib" { pipeline::OutputKind::Cdylib } else { pipeline::OutputKind::Staticlib };
-                    let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
-                    cfg.out = out_arg.unwrap_or_else(|| rustc::file_name(&ty, &name, "", cfg.target));
+                    let fname = rustc::file_name(&ty, &name, "", cfg.target);
+                    cfg.out = resolve_out(fname.clone(), fname);
                 }
                 _ => {
                     // A library (`lib`/`rlib`/`proc-macro`/`dylib`): its manifest, nothing compiled (`libs.rs`).
                     cfg.out = out_arg.unwrap_or_default();
                     if let Err(e) = libs::write_manifest(&cfg, &ty) {
-                        eprintln!("concorde: error: {e}");
-                        std::process::exit(1);
+                        fail(&e);
                     }
                     return;
                 }
@@ -672,6 +814,11 @@ fn main() {
         }
         "check" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
+            let src = std::fs::read_to_string(&cfg.file).unwrap_or_default();
+            let name = libs::crate_name(std::path::Path::new(&cfg.file), &src, cfg.crate_name.as_deref());
+            if let Err(e) = rustc::feature_gate(&src, &name, &cfg) {
+                fail(&e);
+            }
             cfg.check_only = true;
         }
         "scoreboard" => {
@@ -695,7 +842,7 @@ fn main() {
         }
         _ => usage(),
     }
-    run(cfg, scratch, None, t0)
+    run(cfg, scratch, None, report, t0)
 }
 
 /// The build of `cfg` on a big stack, then the exit: `scratch` is removed, `outputs` (rustc's command line) are written
@@ -704,6 +851,7 @@ fn run(
     cfg: pipeline::Cfg,
     scratch: Option<std::path::PathBuf>,
     outputs: Option<rustc::Outputs>,
+    report: rustc::Report,
     t0: std::time::Instant,
 ) {
     // Lowering and checking catch panics per function / chunk and count them; keep their messages off stderr
@@ -725,9 +873,19 @@ fn run(
     }
     concorde_cpu::trace::mark("exit");
     concorde_cpu::trace::finish();
-    let error = |e: &str| match &outputs {
-        Some(o) => o.report.error(e),
-        None => eprintln!("concorde: error: {e}"),
+    let error = |e: &str| {
+        if e.starts_with(errors::ALREADY_REPORTED_PREFIX) {
+            return;
+        }
+        if outputs.is_some() || report.json {
+            report.error(e);
+        } else {
+            let (code, body) = rustc::Report::split_code(e);
+            match code {
+                Some(c) => eprintln!("error[{c}]: {body}"),
+                None => eprintln!("concorde: error: {body}"),
+            }
+        }
     };
     match r {
         Ok(Ok(files)) => {

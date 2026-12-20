@@ -49,17 +49,24 @@ pub fn simp_of(tcx: &super::tcx::Tcx, ty: u32) -> u32 {
 }
 
 impl Solver<'_> {
-    /// `(trait def, args)` of the principal of a `dyn` type and of its elaborated supertraits (principal first).
+    /// `(trait def, args)` of the principal of a `dyn` type, its elaborated supertraits, and its explicit auto-trait
+    /// bounds (`dyn Trait + Send + Sync`, `dyn Send`).
     pub(crate) fn object_traits(&mut self, dyn_ty: u32) -> Vec<(u32, Vec<u32>)> {
         let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]).to_vec();
         let p = dyn_parts(&l);
-        // `dyn Send` (auto traits only) has no principal.
-        if p.principal == u32::MAX {
-            return vec![];
+        let mut out = if p.principal == u32::MAX {
+            vec![]
+        } else {
+            let mut args = vec![dyn_ty];
+            args.extend_from_slice(&l[p.args]);
+            self.elaborate(p.principal, &args)
+        };
+        for &auto_tr in &l[p.autos] {
+            if !out.iter().any(|(t, _)| *t == auto_tr) {
+                out.push((auto_tr, vec![dyn_ty]));
+            }
         }
-        let mut args = vec![dyn_ty];
-        args.extend_from_slice(&l[p.args]);
-        self.elaborate(p.principal, &args)
+        out
     }
 
     /// The trait ref `args[0]: tr<..>` and all its supertraits (a worklist, no recursion).
@@ -326,6 +333,16 @@ impl Solver<'_> {
                 k += 1;
                 !global[k - 1]
             });
+        }
+        // Default structural auto-trait impl: applies only when no explicit impl (positive or negative), reservation
+        // impl, env clause, alias bound, or `dyn` object candidate matched.
+        if self.is_auto(tr)
+            && !a.neg
+            && !a.reserved
+            && a.cands.is_empty()
+            && let Some(obls) = self.auto_cand(tr, goal[0])
+        {
+            a.cands.push(Cand { kind: CandKind::Auto, id: (!obls.is_empty()) as u32 });
         }
         self.winnow_static(&mut a.cands, goal, env);
         a

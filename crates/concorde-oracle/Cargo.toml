@@ -1,9 +1,11 @@
 [package]
 name = "concorde-oracle"
-version = "0.1.0"
-description = "Correctness oracle for the middle stages: dumps rustc's own expansion, resolution, type and mono facts as stable text"
+version.workspace = true
+description = "Correctness oracle for middle stages: dumps rustc expansion, resolution, type, and mono facts"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [lib]

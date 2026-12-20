@@ -584,6 +584,14 @@ impl<'a> Cx<'a> {
         self.abi_name(def) == Some("unadjusted")
     }
 
+    /// Is `def` a foreign LLVM intrinsic declared in `core_arch` (`extern "unadjusted"`, or any foreign fn whose
+    /// `#[link_name]` starts with `"llvm."` — rustc 1.100+ migrated several `core_arch` intrinsics like
+    /// `llvm.aarch64.isb`, `llvm.aarch64.neon.umaxp.v16i8`, and `llvm.x86.sse2.pause` off `extern "unadjusted"`).
+    pub fn is_llvm_intrinsic(&mut self, def: u32) -> bool {
+        self.is_foreign(def)
+            && (self.is_unadjusted(def) || self.link_name(def).is_some_and(|l| l.starts_with("llvm.")))
+    }
+
     /// The edition of the crate that defines `def` (2024 when unknown).
     pub fn edition_of(&self, def: u32) -> u16 {
         let k = self.f.krate.get(def as usize).copied().unwrap_or(u32::MAX);

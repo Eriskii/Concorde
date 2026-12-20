@@ -155,6 +155,13 @@ impl Solver<'_> {
                 }
                 w.st.ivar = vec![UNSET; ng as usize];
             }
+            CandKind::Auto => {
+                match self.auto_cand(tr, goal[0]) {
+                    Some(o) => w.obls = o,
+                    None => return Err(Answer::of(Status::No)),
+                }
+                w.st.ivar = vec![UNSET; ng as usize];
+            }
             CandKind::Env => {
                 let Clause::Trait { args, .. } =
                     super::solver::env_clauses(self.table.envs, &self.envs, env)[cand.id as usize]

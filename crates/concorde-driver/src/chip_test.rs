@@ -478,9 +478,36 @@ fn write_tripwire_dump(report: &mut String, trip_path: &Path) {
     }
 }
 
+/// Pipe-safe stdout line writer (ignores `BrokenPipe` when piped to `head`, etc., so the report still gets saved).
+macro_rules! outln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetalMicroStatus {
+    Pass,
+    Fail,
+    Skipped,
+}
+
+impl MetalMicroStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Skipped => "SKIPPED",
+        }
+    }
+    fn ok(self) -> bool {
+        !matches!(self, Self::Fail)
+    }
+}
+
 /// Runs Section 2's Metal GPU compute primitive sanity checks (4,096 elements each) against CPU reference.
-fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
-    let devs = concorde_gpu::all_device_diagnostics();
+fn run_metal_micro_checks(report: &mut String, devs: &[concorde_gpu::DeviceDiagnostics], tripwire_before: bool) -> MetalMicroStatus {
     let _ = writeln!(report, "Detected Metal devices: {}", devs.len());
     for (i, d) in devs.iter().enumerate() {
         let _ = writeln!(report, "  Device[{i}]: {}", d.name);
@@ -501,13 +528,13 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
     }
     if devs.is_empty() {
         let _ = writeln!(report, "  (no Metal device present; skipping GPU primitive micro-checks)");
-        return true;
+        return MetalMicroStatus::Skipped;
     }
     if tripwire_before {
         let _ = writeln!(report, "  (GPU tripwire already set before run; skipping GPU primitive micro-checks)");
-        return false;
+        return MetalMicroStatus::Fail;
     }
-    run_micro_section(report, "Metal GPU micro-checks", || {
+    if run_micro_section(report, "Metal GPU micro-checks", || {
         let mut s = String::new();
         let mut all_ok = true;
         let mut ctx = concorde_gpu::MetalContext::empty()?;
@@ -597,7 +624,11 @@ fn run_metal_micro_checks(report: &mut String, tripwire_before: bool) -> bool {
         drop(ctx);
         concorde_gpu::release_lock_when_idle();
         Ok((s, all_ok))
-    })
+    }) {
+        MetalMicroStatus::Pass
+    } else {
+        MetalMicroStatus::Fail
+    }
 }
 
 /// Runs Section 2's CPU SIMD vs scalar micro-parity checks (`CpuLexer` + `concorde_cpu::digest::aes128`).
@@ -670,6 +701,11 @@ fn format_exit_status(st: std::process::ExitStatus) -> String {
 
 /// Entry point for `concorde --chip-test ...` / `concorde chip-test ...`.
 pub fn run(args: &[String]) -> ! {
+    #[cfg(unix)]
+    // Ignore SIGPIPE so piping `concorde --chip-test | head` never terminates before the report is written.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let parsed = match parse_args(args) {
         Ok(p) => p,
         Err(e) => {
@@ -735,6 +771,7 @@ pub fn run(args: &[String]) -> ! {
         "hw.logicalcpu",
         "hw.perflevel0.physicalcpu",
         "hw.perflevel1.physicalcpu",
+        "hw.perflevel2.physicalcpu",
         "hw.memsize",
         "hw.pagesize",
         "hw.cachelinesize",
@@ -743,6 +780,7 @@ pub fn run(args: &[String]) -> ! {
         "hw.l2cachesize",
         "hw.perflevel0.l2cachesize",
         "hw.perflevel1.l2cachesize",
+        "hw.perflevel2.l2cachesize",
     ] {
         let _ = writeln!(report, "  {key} = {}", sysctl_val(key));
     }
@@ -752,7 +790,11 @@ pub fn run(args: &[String]) -> ! {
         let _ = writeln!(report, "  {line}");
     }
 
-    let caps = concorde_cpu::Capabilities::discover();
+    let metal_devs = concorde_gpu::all_device_diagnostics();
+    let mut caps = concorde_cpu::Capabilities::discover();
+    if metal_devs.is_empty() {
+        caps.units.0 &= !concorde_cpu::Units::METAL_GPU.0;
+    }
     let _ = writeln!(report, "\nConcorde auto-discovered capabilities:");
     let _ = writeln!(report, "  units bitmask:     0x{:08x} ({})", caps.units.0, decode_units(caps.units));
     let _ = writeln!(report, "  cpu_threads:       {}", caps.cpu_threads);
@@ -798,33 +840,33 @@ pub fn run(args: &[String]) -> ! {
     // -------------------------------------------------------------------------
     // Section 2 — Metal GPU Deep Probe & Micro-Fastpath Parity
     // -------------------------------------------------------------------------
-    println!("Concorde --chip-test on {brand} (units={}, threads={})", decode_units(caps.units), caps.cpu_threads);
-    println!("  input: {} | report: {}", src_path.display(), report_path.display());
-    println!("[1/2] Running Metal GPU & CPU SIMD micro-checks...");
+    outln!("Concorde --chip-test on {brand} (units={}, threads={})", decode_units(caps.units), caps.cpu_threads);
+    outln!("  input: {} | report: {}", src_path.display(), report_path.display());
+    outln!("[1/2] Running Metal GPU & CPU SIMD micro-checks...");
 
     let _ = writeln!(report, "\n================================================================================");
     let _ = writeln!(report, "## SECTION 2: METAL GPU DEEP PROBE & MICRO-FASTPATH PARITY\n");
-    let gpu_micro_ok = run_metal_micro_checks(&mut report, tripwire_before);
+    let gpu_micro = run_metal_micro_checks(&mut report, &metal_devs, tripwire_before);
     let _ = writeln!(report, "\nCPU SIMD vs scalar micro-parity:");
     let cpu_micro_ok = run_cpu_simd_micro_checks(&mut report, &src_path);
-    println!(
+    outln!(
         "  micro-checks: metal_gpu={} cpu_simd={}",
-        if gpu_micro_ok { "PASS" } else { "FAIL" },
+        gpu_micro.label(),
         if cpu_micro_ok { "PASS" } else { "FAIL" }
     );
 
     // -------------------------------------------------------------------------
     // Section 3 — Exhaustive Fastpath Matrix
     // -------------------------------------------------------------------------
-    println!(
+    outln!(
         "\n[2/2] Running fastpath matrix ({} probes)...",
         PROBES.iter().filter(|p| !parsed.no_cross || matches!(p.kind, ProbeKind::HostExec | ProbeKind::CheckOnly)).count()
     );
-    println!(
+    outln!(
         "  {:<20} | {:<7} | {:>9} | {:>10} | {:<18} | {}",
         "probe", "status", "compile", "size", "sha256 / header", "run / parity"
     );
-    println!("  {:-<20}-+-{:-<7}-+-{:-<9}-+-{:-<10}-+-{:-<18}-+-{:-<26}", "", "", "", "", "", "");
+    outln!("  {:-<20}-+-{:-<7}-+-{:-<9}-+-{:-<10}-+-{:-<18}-+-{:-<26}", "", "", "", "", "", "");
 
     let mut outcomes: Vec<ProbeOutcome> = Vec::with_capacity(PROBES.len());
     let mut tripwire_now = trip_path.exists();
@@ -865,7 +907,7 @@ pub fn run(args: &[String]) -> ! {
                 parity: "SKIP".into(),
                 ..Default::default()
             };
-            println!("  {:<20} | {:<7} | {:>9} | {:>10} | {:<18} | {}", o.name, "SKIP", "-", "-", "-", "GPU tripwire set");
+            outln!("  {:<20} | {:<7} | {:>9} | {:>10} | {:<18} | {}", o.name, "SKIP", "-", "-", "-", "GPU tripwire set");
             outcomes.push(o);
             continue;
         }
@@ -1021,7 +1063,7 @@ pub fn run(args: &[String]) -> ! {
             || o.run_stdout.as_deref().is_none_or(|s| s.lines().any(|l| l.starts_with("CHIP_TEST_OK:")));
         let status_label = o.status_label(builtin_ok);
         let short_id = if o.sha256.len() >= 16 { &o.sha256[..16] } else { &o.header_note };
-        println!(
+        outln!(
             "  {:<20} | {:<7} | {:>6.1} ms | {:>10} | {:<18} | {}",
             probe.name, status_label, o.compile_ms, o.out_bytes, short_id, o.run_col()
         );
@@ -1109,7 +1151,8 @@ pub fn run(args: &[String]) -> ! {
     }
     let _ = writeln!(
         report,
-        "\nTotals: {total_pass} passed, {total_fail} failed, {total_skip} skipped (gpu_micro={gpu_micro_ok}, cpu_micro={cpu_micro_ok})"
+        "\nTotals: {total_pass} passed, {total_fail} failed, {total_skip} skipped (gpu_micro={}, cpu_micro={cpu_micro_ok})",
+        gpu_micro.label()
     );
 
     if trip_path.exists() {
@@ -1170,12 +1213,12 @@ pub fn run(args: &[String]) -> ! {
         std::process::exit(1);
     }
 
-    let all_green = gpu_micro_ok && cpu_micro_ok && total_fail == 0 && total_skip == 0 && !trip_path.exists();
-    println!(
+    let all_green = gpu_micro.ok() && cpu_micro_ok && total_fail == 0 && total_skip == 0 && !trip_path.exists();
+    outln!(
         "\nSummary: {total_pass} passed, {total_fail} failed, {total_skip} skipped | tripwire={}",
         if trip_path.exists() { "TRIPPED" } else { "CLEAN" }
     );
-    println!("Report saved to: {}", report_path.display());
+    outln!("Report saved to: {}", report_path.display());
     std::process::exit(if all_green { 0 } else { 1 });
 }
 

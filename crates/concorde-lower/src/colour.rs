@@ -54,7 +54,7 @@ impl CoroFx {
             mode: 0,
             resumes: vec![],
             suspend_live: vec![],
-            scratch: [0; 2],
+            scratch: [0; 3],
             state_ty: 0,
             yield_ty: 0,
             value_ty: 0,

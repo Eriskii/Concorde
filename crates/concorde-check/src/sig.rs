@@ -337,13 +337,25 @@ impl Chk<'_> {
         let is_closure0 = es
             .first()
             .is_some_and(|&a| a != 0 && a & concorde_ty::consts::CONST_TAG == 0 && self.kind(a) == tk::CLOSURE);
-        if (self.skip_concrete_obligs && concrete && !is_closure0)
-            || (concrete && self.oblig_ok_key(bi, tr, es, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k)))
+        let auto_closure_cand = !self.skip_concrete_obligs
+            && self.w.flags(tr) & concorde_ty::solve_cpu::consts::dyf::AUTO != 0
+            && es.len() == 1
+            && es[0] != 0
+            && es[0] != concorde_ty::consts::UNSET
+            && es[0] & concorde_ty::consts::CONST_TAG == 0
+            && es[0] >= self.ents0;
+        if !auto_closure_cand
+            && ((self.skip_concrete_obligs && concrete && !is_closure0)
+                || (concrete && self.oblig_ok_key(bi, tr, es, NONE).is_some_and(|k| self.oblig_ok.contains_key(&k))))
         {
             return;
         }
         let l = self.s.tcx.intern_list(es);
-        if concrete && es.len() > 2 && self.oblig_ok_key(bi, tr, es, l).is_some_and(|k| self.oblig_ok.contains_key(&k)) {
+        if !auto_closure_cand
+            && concrete
+            && es.len() > 2
+            && self.oblig_ok_key(bi, tr, es, l).is_some_and(|k| self.oblig_ok.contains_key(&k))
+        {
             return;
         }
         self.push(pk::OBLIG, bi, NONE, tr, l, 0);

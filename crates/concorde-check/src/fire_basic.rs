@@ -91,7 +91,7 @@ impl Chk<'_> {
         }
     }
 
-    fn has_live_pend(&mut self, body: u32, mut pred: impl FnMut(&mut Self, usize, crate::cx::Pending) -> bool) -> bool {
+    pub(crate) fn has_live_pend(&mut self, body: u32, mut pred: impl FnMut(&mut Self, usize, crate::cx::Pending) -> bool) -> bool {
         let mut k = 0;
         while let Some(j) = self.body_item(body, k) {
             k += 1;
@@ -2212,5 +2212,263 @@ mod tests {
         chk.run();
         let (_, v) = chk.typed_with_verdicts(false);
         assert!(matches!(v[0], Verdict::TypeError(_)), "Pin<&i32> -> Pin<&mut i32> must fail, got {:?}", v[0]);
+    }
+
+    /// Wave 51: `E_FORMAT_ARGS` checks `Display`/`Debug`/etc. obligations and dynamic width `usize`.
+    #[test]
+    fn format_args_checks_display_debug_and_usize_width() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let no_fmt = tcx.mk(tk::ADT, 1, empty);
+        let ok_fmt = tcx.mk(tk::ADT, 2, empty);
+        let args_adt = tcx.mk(tk::ADT, 3, empty);
+        let disp_args = tcx.intern_list(&[ok_fmt]);
+        let sig_bad = fn_sig(&mut tcx, &[no_fmt], args_adt);
+        let sig_ok = fn_sig(&mut tcx, &[ok_fmt, ty::UINT0 + 5], args_adt);
+        tcx.freeze();
+
+        let simp_ok = simp_of(&tcx, ok_fmt);
+        let mut w = empty_world(9);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0), // 1: NoFmt
+            def(dk::STRUCT, 0, 0), // 2: OkFmt
+            def(dk::STRUCT, 0, 0), // 3: Arguments
+            def(dk::TRAIT, 0, 0),  // 4: Display
+            def(dk::TRAIT, 0, 0),  // 5: Debug
+            def(dk::IMPL, 0, 0),   // 6: impl Display for OkFmt
+            def(dk::FN, 0, 0),     // 7: fn bad(x: NoFmt) -> Arguments
+            def(dk::FN, 0, 0),     // 8: fn ok(x: OkFmt, w: usize) -> Arguments
+        ];
+        (w.gen_total[4], w.gen_total[5]) = (1, 1);
+        (w.impl_trait[6], w.ty_of[6], w.ty_of[7], w.ty_of[8]) = (4, ok_fmt, sig_bad, sig_ok);
+        w.impls.push(impl_rec(6, 4, ok_fmt, simp_ok, disp_args));
+        w.tent = vec![[4, simp_ok, 0]];
+        w.tseg[4] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        for name in ["m", "NoFmt", "OkFmt", "Arguments", "Display", "Debug", "impl_disp", "bad", "ok"] {
+            f.paths.push_child(NONE, name);
+        }
+        let mut lang = Lang::new(&f);
+        lang.arguments = 3;
+        lang.fmt_traits[0] = 4; // Display
+        lang.fmt_traits[1] = 5; // Debug
+
+        // Bad: NoFmt with Display requirement -> strict E0277.
+        let mut fmt_node = 0;
+        let mut b_bad = Ast::fn_body(7, 0, 1, |a, blk, ps| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                fmt_node = a.wrap(k::E_FORMAT_ARGS, 0, 0, st, |a, fa| {
+                    a.local(fa, ps[0]);
+                    fa
+                });
+            });
+        });
+        b_bad.fmt_reqs.push((fmt_node, 0, 0));
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_bad]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "got {:?}", v[0]);
+        assert_eq!(crate::errors::ek::code(typed[0].errors[0].kind), Some("E0277"));
+
+        // Good: OkFmt with Display + usize dynamic width -> Clean.
+        let mut fmt_node_ok = 0;
+        let mut b_ok = Ast::fn_body(8, 0, 2, |a, blk, ps| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                fmt_node_ok = a.wrap(k::E_FORMAT_ARGS, 0, 0, st, |a, fa| {
+                    a.local(fa, ps[0]);
+                    a.local(fa, ps[1]);
+                    fa
+                });
+            });
+        });
+        b_ok.fmt_reqs.push((fmt_node_ok, 0, 0));
+        b_ok.fmt_reqs.push((fmt_node_ok, 1, crate::ast::FMT_USIZE));
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_ok]);
+        chk.run();
+        assert_eq!(chk.typed_with_verdicts(false).1, vec![Verdict::Clean]);
+    }
+
+    /// Wave 51: normal user errors (`NO_METHOD`, `UNRESOLVED`, `NO_FIELD`, `NO_STRUCT_FIELD`) drop `unsupported:`,
+    /// attach rustc error codes, never leak raw AST kind names, and suppress cascade errors in the same body.
+    #[test]
+    fn diagnostics_polish_codes_no_unsupported_and_cascade_suppression() {
+        use crate::errors::{ek, human_node_kind};
+
+        assert_eq!(ek::code(ek::MISMATCH), Some("E0308"));
+        assert_eq!(ek::code(ek::OBLIG), Some("E0277"));
+        assert_eq!(ek::code(ek::NO_METHOD), Some("E0599"));
+        assert_eq!(ek::code(ek::UNRESOLVED), Some("E0425"));
+        assert_eq!(ek::code(ek::NO_FIELD), Some("E0609"));
+        assert_eq!(ek::code(ek::NO_STRUCT_FIELD), Some("E0560"));
+        assert_eq!(ek::code(ek::ARGS), Some("E0061"));
+        assert!(!human_node_kind(k::E_TRY).contains("E_"));
+        assert!(!human_node_kind(k::PAT_IDENT).contains("PAT_"));
+        assert!(!human_node_kind(k::E_CALL).contains("E_"));
+
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let s_ty = tcx.mk(tk::ADT, 1, empty);
+        let sig = fn_sig(&mut tcx, &[s_ty], ty::UNIT);
+        tcx.freeze();
+
+        let mut w = empty_world(3);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::FN, 0, 0)];
+        w.ty_of[2] = sig;
+        let mut f = empty_facts(&w);
+        for name in ["m", "MyStruct", "test"] {
+            f.paths.push_child(NONE, name);
+        }
+        f.syms = vec!["bogus".into(), "nope".into(), "missing_var".into()];
+        let lang = Lang::new(&f);
+
+        // Chained missing method `x.bogus().nope()` must report ONE clean E0599 without `unsupported:` or cascades.
+        let b_meth = Ast::fn_body(2, 0, 1, |a, blk, ps| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                a.wrap(k::E_METHOD, 0, 0, st, |a, m2| {
+                    a.wrap(k::E_METHOD, 0, 0, m2, |a, m1| {
+                        a.local(m1, ps[0]);
+                        a.node(k::PATH_SEG, 0, 0, m1);
+                    });
+                    a.node(k::PATH_SEG, 0, 1, m2);
+                });
+            });
+        });
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_meth]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(v[0], Verdict::TypeError(_)), "expected TypeError, got {:?}", v[0]);
+        assert_eq!(typed[0].errors.len(), 1, "chained missing method must not cascade: {:?}", typed[0].errors);
+        assert_eq!(ek::code(typed[0].errors[0].kind), Some("E0599"));
+        assert!(!typed[0].errors[0].msg.contains("unsupported:"), "{}", typed[0].errors[0].msg);
+        assert!(typed[0].errors[0].msg.contains("no method named `bogus`"), "{}", typed[0].errors[0].msg);
+
+        // Unresolved path must report E0425 without `unsupported:` or `(res ..., words ...)`.
+        let b_unres = Ast::fn_body(2, 0, 1, |a, blk, _| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                a.wrap(k::E_PATH, 0, 0, st, |a, p| {
+                    a.node(k::PATH_SEG, 0, 2, p);
+                });
+            });
+        });
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_unres]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(v[0], Verdict::TypeError(_)), "expected TypeError, got {:?}", v[0]);
+        assert_eq!(typed[0].errors.len(), 1, "unresolved path must not cascade: {:?}", typed[0].errors);
+        assert_eq!(ek::code(typed[0].errors[0].kind), Some("E0425"));
+        assert!(typed[0].errors[0].msg.contains("cannot find value `missing_var`"));
+        assert!(!typed[0].errors[0].msg.contains("words"));
+    }
+
+    /// Wave 51: `unsize_hint` emits auto-trait obligations for `dyn Trait + Send`, and `is_upcast` rejects adding
+    /// an unproven `+ Send` auto trait during trait upcasting.
+    #[test]
+    fn unsize_and_upcast_enforce_dyn_auto_traits() {
+        use concorde_ty::solve_cpu::consts::dyf;
+
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let s_ty = tcx.mk(tk::ADT, 1, empty);
+        let l_sub = tcx.intern_list(&[2, 0, 0, 0]);
+        let l_super_send = tcx.intern_list(&[3, 1, 4, 0, 0]);
+        let l_sub_send = tcx.intern_list(&[2, 1, 4, 0, 0]);
+        let dyn_sub = tcx.mk(tk::DYN, l_sub, 0);
+        let dyn_super_send = tcx.mk(tk::DYN, l_super_send, 0);
+        let dyn_sub_send = tcx.mk(tk::DYN, l_sub_send, 0);
+        let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        tcx.freeze();
+
+        let mut w = empty_world(6);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0), // 1: S
+            def(dk::TRAIT, 0, 0),  // 2: Sub
+            def(dk::TRAIT, 0, 0),  // 3: Super
+            def(dk::TRAIT, 0, 0),  // 4: Send (auto)
+            def(dk::FN, 0, 0),     // 5: fn test
+        ];
+        w.dflags[4] = dyf::AUTO;
+        w.ty_of[5] = sig;
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+        let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        let before = chk.pend.len();
+        chk.unsize_hint(0, s_ty, dyn_super_send);
+        let pushed_send = chk.pend[before..].iter().any(|p| p.kind == crate::cx::pk::OBLIG && p.a == 4);
+        assert!(pushed_send, "unsize_hint to `dyn Super + Send` must emit `Send` obligation");
+        assert!(chk.is_upcast(dyn_sub_send, dyn_super_send), "dyn Sub + Send -> dyn Super + Send is valid");
+        assert!(!chk.is_upcast(dyn_sub, dyn_super_send), "dyn Sub -> dyn Super + Send must be rejected");
+    }
+
+    /// Wave 51: post-`Completer` auto-trait re-check catches a closure capturing a `!Send` local when passed to
+    /// `fn req_send<F: Send>(_: F)` (modeling `std::thread::spawn(move || drop(rc))`).
+    #[test]
+    fn closure_post_capture_auto_trait_recheck_rejects_non_send_capture() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::consts::dyf;
+        use concorde_ty::solve_cpu::world::Pred;
+
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let not_send = tcx.mk(tk::ADT, 1, empty);
+        let send_p0 = tcx.intern_list(&[p0]);
+        let send_ns = tcx.intern_list(&[not_send]);
+        let req_sig = fn_sig(&mut tcx, &[p0], ty::UNIT);
+        let test_sig = fn_sig(&mut tcx, &[not_send], ty::UNIT);
+        tcx.freeze();
+
+        let simp_ns = simp_of(&tcx, not_send);
+        let mut w = empty_world(6);
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: send_p0, b: 2 });
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0), // 1: NotSend
+            def(dk::TRAIT, 0, 0),  // 2: Send (auto)
+            def(dk::IMPL, 0, 0),   // 3: impl !Send for NotSend
+            def(dk::FN, 0, 0),     // 4: fn req_send<F: Send>(_: F)
+            def(dk::FN, 0, 0),     // 5: fn test(x: NotSend)
+        ];
+        w.dflags[2] = dyf::AUTO;
+        w.gen_total[2] = 1;
+        (w.impl_trait[3], w.ty_of[3]) = (2, not_send);
+        let mut neg_im = impl_rec(3, 2, not_send, simp_ns, send_ns);
+        neg_im.flags |= concorde_ty::index::iflag::NEG;
+        w.impls.push(neg_im);
+        w.tent = vec![[2, simp_ns, 0]];
+        w.tseg[2] = [0, NONE, 1];
+        (w.gen_total[4], w.gen_own[4], w.pred_first[4], w.pred_count[4], w.ty_of[4]) = (1, 1, 0, 1, req_sig);
+        w.ty_of[5] = test_sig;
+
+        let mut f = empty_facts(&w);
+        for name in ["m", "NotSend", "Send", "neg_impl", "req_send", "test"] {
+            f.paths.push_child(NONE, name);
+        }
+        let lang = Lang::new(&f);
+
+        let b = Ast::fn_body(5, 0, 1, |a, blk, ps| {
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                a.wrap(k::E_CALL, 0, 0, st, |a, call| {
+                    a.def_path(call, 4);
+                    a.wrap(k::E_CLOSURE, k::F_MOVE, 0, call, |a, cl| {
+                        a.wrap(k::E_BLOCK, 0, 0, cl, |a, cblk| {
+                            a.wrap(k::STMT_SEMI, 0, 0, cblk, |a, cs| {
+                                a.local(cs, ps[0]);
+                            });
+                        });
+                    });
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "expected !Send E0277, got {:?}", v[0]);
+        assert_eq!(crate::errors::ek::code(typed[0].errors[0].kind), Some("E0277"));
     }
 }

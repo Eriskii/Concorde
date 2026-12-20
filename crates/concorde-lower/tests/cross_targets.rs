@@ -913,6 +913,14 @@ pub struct Big4 {
 #[derive(Copy, Clone)]
 pub struct NegI8(pub i8);
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MTLSize {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn add_f64(a: f64, b: f64) -> f64 {
     a + b
@@ -962,6 +970,25 @@ pub extern "C" fn call_local_c(a: f64, b: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn neg_i8_ext(x: NegI8) -> i32 {
     x.0 as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_objc_msgsend_mtlsize(
+    msg_send: unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> MTLSize,
+    obj: *mut core::ffi::c_void,
+    sel: *mut core::ffi::c_void,
+) -> usize {
+    let sz = unsafe { msg_send(obj, sel) };
+    sz.width.wrapping_mul(10000) + sz.height.wrapping_mul(100) + sz.depth
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_objc_msgsend_f64(
+    msg_send: unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> f64,
+    obj: *mut core::ffi::c_void,
+    sel: *mut core::ffi::c_void,
+) -> f64 {
+    unsafe { msg_send(obj, sel) }
 }
 "#;
 
@@ -1014,8 +1041,15 @@ typedef struct { float x, y; } Vec2f;
 typedef struct { double a, b, c, d; } Vec4d;
 typedef struct { int64_t i; double f; } PairIF;
 typedef struct { uint64_t a, b, c, d; } Big4;
+typedef struct { size_t width, height, depth; } MTLSize;
 
 static double c_mul_cb(double a, double b) { return a * b + 1.0; }
+static MTLSize fake_objc_msgsend_mtlsize(void *self, void *cmd) {
+    return (MTLSize){ (size_t)(uintptr_t)self, (size_t)(uintptr_t)cmd, 7 };
+}
+static double fake_objc_msgsend_f64(void *self, void *cmd) {
+    return (double)(uintptr_t)self + (double)(uintptr_t)cmd * 0.25;
+}
 
 int main(int argc, char **argv) {
     void *h = dlopen(argv[1], RTLD_NOW);
@@ -1030,6 +1064,8 @@ int main(int argc, char **argv) {
     double (*apply_cb)(double (*)(double, double), double, double) = dlsym(h, "apply_cb");
     double (*call_local_c)(double, double) = dlsym(h, "call_local_c");
     int32_t (*neg_i8_ext)(int8_t) = dlsym(h, "neg_i8_ext");
+    size_t (*call_objc_msgsend_mtlsize)(MTLSize (*)(void*, void*), void*, void*) = dlsym(h, "call_objc_msgsend_mtlsize");
+    double (*call_objc_msgsend_f64)(double (*)(void*, void*), void*, void*) = dlsym(h, "call_objc_msgsend_f64");
 
     if (fabs(add_f64(1.25, 2.5) - 3.75) > 1e-12) return 2;
     if (fabs(mix_scalars(-3, 1.5f, 100, 0.25) - 98.75) > 1e-12) return 3;
@@ -1045,6 +1081,8 @@ int main(int argc, char **argv) {
     if (fabs(apply_cb(c_mul_cb, 3.0, 4.0) - 13.0) > 1e-12) return 9;
     if (fabs(call_local_c(2.0, 5.5) - 15.0) > 1e-12) return 10;
     if (neg_i8_ext(-5) != -5) return 11;
+    if (call_objc_msgsend_mtlsize(fake_objc_msgsend_mtlsize, (void*)12, (void*)34) != 123407) return 12;
+    if (fabs(call_objc_msgsend_f64(fake_objc_msgsend_f64, (void*)10, (void*)6) - 11.5) > 1e-12) return 13;
     return 0;
 }
 "#;
@@ -1110,4 +1148,322 @@ fn invalid_layouts_and_const_eval_fail_even_when_unreferenced() {
         let r = try_lower_source_with_kind(TargetSpec::HOST, src, tag, true, CrateKind::Bin);
         assert!(r.is_err(), "{tag}: expected clean compile error, got Ok");
     }
+}
+
+#[test]
+fn packed_and_unaligned_coro_locals_compile_and_run_cleanly() {
+    let src = r#"
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+#[repr(packed)]
+#[derive(Copy, Clone)]
+struct PackedPair(u16, i32);
+
+struct YieldOnce(bool);
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending }
+    }
+}
+
+fn noop_waker() -> Waker {
+    unsafe fn clone(_: *const ()) -> RawWaker { RawWaker::new(core::ptr::null(), &VTABLE) }
+    unsafe fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = Box::pin(fut);
+    let w = noop_waker();
+    let mut cx = Context::from_waker(&w);
+    loop {
+        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+async fn coro_with_unaligned_locals(seed: i32) -> i32 {
+    let pad_a: u8 = 7;
+    let mut p = PackedPair(11, seed);
+    let pad_b: u16 = 3;
+    let bytes: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    YieldOnce(false).await;
+    let x = { p.1 };
+    p.1 = x + pad_a as i32 + pad_b as i32 + bytes[5] as i32;
+    YieldOnce(false).await;
+    let a = { p.0 };
+    let b = { p.1 };
+    a as i32 + b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run_packed_coro(seed: i32) -> i32 {
+    let mut sync_p = PackedPair(5, seed);
+    let sv = { sync_p.1 };
+    sync_p.1 = sv + 1;
+    let sync_res = { sync_p.0 } as i32 + { sync_p.1 };
+    sync_res + block_on(coro_with_unaligned_locals(seed))
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "packed_coro", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-packed-coro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libpacked_coro.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("ARM64 codegen must succeed on unaligned/packed coroutine locals");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    int32_t (*run_packed_coro)(int32_t) = dlsym(h, "run_packed_coro");
+    int32_t got = run_packed_coro(100);
+    // sync: 5 + 101 = 106; coro: 11 + (100 + 7 + 3 + 6) = 127; total = 233
+    if (got != 233) { fprintf(stderr, "got %d expected 233\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "packed_coro harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn extern_c_llvm_intrinsics_lower_without_libsystem_imports() {
+    let arm_src = r#"
+unsafe extern "C" {
+    #[link_name = "llvm.aarch64.isb"]
+    fn test_isb(x: i32);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn do_isb() {
+    unsafe { test_isb(15); }
+}
+fn main() { do_isb(); }
+"#;
+    let arm = lower_source_with_kind(TargetSpec::HOST, arm_src, "llvm_extern_c_arm", true, CrateKind::Bin);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &arm.st);
+    assert!(
+        !arm.m.imports.iter().any(|s| s.contains("llvm.")),
+        "ARM64 extern \"C\" llvm.* intrinsic leaked as libSystem import: {:?}",
+        arm.m.imports.iter().filter(|s| s.contains("llvm.")).collect::<Vec<_>>()
+    );
+
+    let x86_src = r#"
+unsafe extern "C" {
+    #[link_name = "llvm.x86.sse2.pause"]
+    fn test_pause();
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn do_pause() {
+    unsafe { test_pause(); }
+}
+fn main() { do_pause(); }
+"#;
+    let x86 = lower_source_with_kind(
+        TargetSpec::X86_64_APPLE_DARWIN,
+        x86_src,
+        "llvm_extern_c_x86",
+        true,
+        CrateKind::Bin,
+    );
+    assert_zero_reachable_stubs(TargetSpec::X86_64_APPLE_DARWIN, &x86.st);
+    assert!(
+        !x86.m.imports.iter().any(|s| s.contains("llvm.")),
+        "x86_64 extern \"C\" llvm.* intrinsic leaked as libSystem import: {:?}",
+        x86.m.imports.iter().filter(|s| s.contains("llvm.")).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn minijinja_style_oncelock_btreemap_value_clone_runs_cleanly() {
+    let src = r#"
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+#[repr(packed)]
+#[derive(Copy, Clone)]
+struct Packed<T>(T);
+
+#[derive(Copy, Clone)]
+enum StringType { Normal, Safe }
+
+#[derive(Copy, Clone)]
+struct SmallStr { len: u8, buf: [u8; 22] }
+
+struct ObjectVTable {
+    incref: unsafe fn(*const ()),
+    decref: unsafe fn(*const ()),
+    call: unsafe fn(*const (), i64) -> i64,
+}
+
+struct DynObject {
+    ptr: *const (),
+    vtable: &'static ObjectVTable,
+}
+
+unsafe impl Send for DynObject {}
+unsafe impl Sync for DynObject {}
+
+impl DynObject {
+    fn from_fn<F: Fn(i64) -> i64 + Send + Sync + 'static>(f: F) -> Self {
+        unsafe fn incref<F>(p: *const ()) { unsafe { Arc::increment_strong_count(p as *const F); } }
+        unsafe fn decref<F>(p: *const ()) { unsafe { Arc::decrement_strong_count(p as *const F); } }
+        unsafe fn call<F: Fn(i64) -> i64>(p: *const (), x: i64) -> i64 { unsafe { (&*(p as *const F))(x) } }
+        let vt: &'static ObjectVTable = &ObjectVTable {
+            incref: incref::<F>,
+            decref: decref::<F>,
+            call: call::<F>,
+        };
+        let ptr = Arc::into_raw(Arc::new(f)) as *const ();
+        Self { ptr, vtable: vt }
+    }
+    fn invoke(&self, x: i64) -> i64 {
+        unsafe { (self.vtable.call)(self.ptr, x) }
+    }
+}
+
+impl Clone for DynObject {
+    fn clone(&self) -> Self {
+        unsafe { (self.vtable.incref)(self.ptr) };
+        Self { ptr: self.ptr, vtable: self.vtable }
+    }
+}
+
+impl Drop for DynObject {
+    fn drop(&mut self) {
+        unsafe { (self.vtable.decref)(self.ptr) };
+    }
+}
+
+#[derive(Clone)]
+enum ValueRepr {
+    Undefined,
+    None,
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    U128(Packed<u128>),
+    I128(Packed<i128>),
+    String(Arc<str>, StringType),
+    SmallStr(SmallStr),
+    Bytes(Arc<Vec<u8>>),
+    Object(DynObject),
+}
+
+#[derive(Clone)]
+struct Value(ValueRepr);
+
+impl Value {
+    fn from_function<F: Fn(i64) -> i64 + Send + Sync + 'static>(f: F) -> Self {
+        Value(ValueRepr::Object(DynObject::from_fn(f)))
+    }
+    fn invoke(&self, x: i64) -> i64 {
+        match &self.0 {
+            ValueRepr::Object(o) => o.invoke(x),
+            _ => -1,
+        }
+    }
+}
+
+fn is_odd(x: i64) -> i64 { x & 1 }
+fn is_even(x: i64) -> i64 { (x + 1) & 1 }
+fn is_eq(x: i64) -> i64 { if x == 0 { 1 } else { 0 } }
+fn is_ne(x: i64) -> i64 { if x != 0 { 1 } else { 0 } }
+fn is_lt(x: i64) -> i64 { if x < 0 { 1 } else { 0 } }
+fn is_gt(x: i64) -> i64 { if x > 0 { 1 } else { 0 } }
+
+fn build_builtin_tests() -> BTreeMap<Cow<'static, str>, Value> {
+    let mut rv = BTreeMap::new();
+    rv.insert(Cow::Borrowed("odd"), Value::from_function(is_odd));
+    rv.insert(Cow::Borrowed("even"), Value::from_function(is_even));
+    let eq = Value::from_function(is_eq);
+    rv.insert(Cow::Borrowed("eq"), eq.clone());
+    rv.insert(Cow::Borrowed("equalto"), eq.clone());
+    rv.insert(Cow::Borrowed("=="), eq);
+    let ne = Value::from_function(is_ne);
+    rv.insert(Cow::Borrowed("ne"), ne.clone());
+    rv.insert(Cow::Borrowed("!="), ne);
+    let lt = Value::from_function(is_lt);
+    rv.insert(Cow::Borrowed("lt"), lt.clone());
+    rv.insert(Cow::Borrowed("lessthan"), lt.clone());
+    rv.insert(Cow::Borrowed("<"), lt);
+    let gt = Value::from_function(is_gt);
+    rv.insert(Cow::Borrowed("gt"), gt.clone());
+    rv.insert(Cow::Borrowed("greaterthan"), gt.clone());
+    rv.insert(Cow::Borrowed(">"), gt);
+    for i in 0..24u64 {
+        rv.insert(Cow::Owned(format!("k{i}")), Value::from_function(move |x| x + i as i64));
+    }
+    rv.insert(Cow::Borrowed("s1"), Value(ValueRepr::String(Arc::from("hello"), StringType::Normal)));
+    rv.insert(Cow::Borrowed("u1"), Value(ValueRepr::U128(Packed(42))));
+    rv.insert(Cow::Borrowed("b1"), Value(ValueRepr::Bool(true)));
+    rv
+}
+
+static DEFAULT_TESTS: OnceLock<BTreeMap<Cow<'static, str>, Value>> = OnceLock::new();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run_minijinja_env() -> i64 {
+    let map = DEFAULT_TESTS.get_or_init(build_builtin_tests).clone();
+    let mut sum = map.len() as i64;
+    sum += map.get("odd").unwrap().invoke(3);
+    sum += map.get("==").unwrap().invoke(0);
+    sum += map.get("equalto").unwrap().invoke(0);
+    sum += map.get("k10").unwrap().invoke(5);
+    sum
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "minijinja_env", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-minijinja-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libminijinja_env.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit minijinja_env cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    int64_t (*run_minijinja_env)(void) = dlsym(h, "run_minijinja_env");
+    int64_t got = run_minijinja_env();
+    // 40 entries + 1 (odd(3)) + 1 (==(0)) + 1 (equalto(0)) + 15 (k10(5)) = 58
+    if (got != 58) { fprintf(stderr, "got %lld expected 58\n", (long long)got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "minijinja_env harness failed: {}", String::from_utf8_lossy(&run.stderr));
 }

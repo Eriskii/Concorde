@@ -384,6 +384,7 @@ impl OnDemand {
         let finish_ok = |mut body: Body, mut tb: TypedBody, delta: Delta, packed_range: Option<(u32, u32)>| {
             body.suffix = Vec::new();
             body.block_traits = Vec::new();
+            body.fmt_reqs = Vec::new();
             tb.bm = Vec::new();
             tb.body = body;
             let closure_nodes = match packed_range {

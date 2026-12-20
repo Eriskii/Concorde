@@ -131,6 +131,7 @@ impl Loader {
         let mut crates = Vec::with_capacity(total_crates);
         let mut crate_cfg = Vec::with_capacity(total_crates);
         let mut roots: Vec<(u16, std::path::PathBuf)> = Vec::with_capacity(total_crates);
+        let vendor = opts.std.then(|| graph::VendorIndex::scan(&opts.library));
         for (i, spec) in STD_GRAPH.iter().enumerate() {
             let cfg = CfgSet::for_std_crate_target(spec, target);
             crates.push(std_crate_row(spec, &cfg, target));
@@ -145,7 +146,10 @@ impl Loader {
                 spec.default
             };
             if opts.std && wanted {
-                roots.push((i as u16, opts.library.join(spec.root)));
+                let root = vendor
+                    .as_ref()
+                    .map_or_else(|| opts.library.join(spec.root), |v| v.resolve(&opts.library, spec.root));
+                roots.push((i as u16, root));
             }
         }
         // The libraries, then the user crate (always the last crate).

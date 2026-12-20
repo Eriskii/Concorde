@@ -1,9 +1,11 @@
 [package]
 name = "concorde-expand"
-version = "0.1.0"
-description = "Macro expansion for Concorde: macro_rules bytecode, transcription, builtins, derives"
+version.workspace = true
+description = "Macro expansion for Concorde: macro_rules bytecode, transcription, builtins, derives, and proc-macros"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

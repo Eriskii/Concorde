@@ -6,21 +6,22 @@ floor (`docs/GPU-FIRST.md`, `docs/MEGAKERNEL.md`, `docs/ALIEN-TECH.md`).
 
 ## Summary
 
-| | Wave-37 std hello (idle) | practical floor | hard floor |
+| | Wave-50 std hello (`32efa00e`, default `Mode::On` borrowck) | practical floor | hard floor |
 | --- | ---: | ---: | ---: |
-| build, exec to exit, lock wait out | 181.1 ms (`170.1 ms` `--fast` min) | about 40 ms | about 28 ms |
+| build, exec to exit, lock wait out | 118.6 ms (`113.1 ms` `--fast`; `98.5 ms` / `92.3 ms` internal) | about 40 ms | about 28 ms |
 
 - **Today's CPU algorithms cannot go below ~110 ms** even spread perfectly over 16 cores: reaching the 40 ms floor
   needs both leaner per-item work AND shifting data-parallel bulk passes onto the GPU.
-- **GPU-First Stage Interpreter + flat unified-memory columns (`docs/GPU-FIRST.md`, `concorde_gpu::stage`,
+- **GPU-First bulk passes + flat unified-memory columns (`docs/GPU-FIRST.md`, `CommandBatch` + `Len::device`,
   `concorde_gpu::awake`).** Porting branchy CPU-shaped interpreters to the GPU with per-round host round trips loses,
   but reformulating passes as whole-build bulk operations over flat unified-memory columns (scans, sorts, joins, binary
   searches, pointer jumping) wins decisively: the GPU executes **3,850 dependent loads/us** (5-10x+ 16 CPU cores),
   runs bulk method probing at **2.6-3.2x 16 CPU cores** (0.87 ms for all 43k std calls), bulk parallel unification in
-  **0.60 ms**, and bulk interning in **3.0 ms** without serial merges. With `concorde_gpu::stage` keeping dependent
-  rounds on the GPU (~1 us/step) and `concorde_gpu::awake` cutting boundary waits 2-3x (~30 us), the GPU handles
-  lexing, body parsing, resolution, collection, co-checking, borrow checking, shard merge, and dead-stripped codegen
-  while CPU cores run file I/O, macro expansion, complex trait solving, and lowering concurrently.
+  **0.60 ms**, and bulk interning in **3.0 ms** without serial merges. With single-command-buffer `Len::device`
+  indirect dispatches keeping dependent rounds on the GPU (~1.3 us/step) and `concorde_gpu::awake` cutting boundary
+  waits 2-3x (~30 us), the GPU handles lexing, body parsing, resolution, collection, co-checking, shard merge, and
+  dead-stripped codegen while CPU cores run file I/O, macro expansion, complex trait solving, NLL borrow checking, and
+  lowering concurrently.
 - **Overlap only helps across independent units.** Overlapping CPU work with GPU bulk passes (and hiding serial tails)
   recovers the full chip; overlapping two 16-thread CPU stages merely shares the same cores.
 - **At the floor, Concorde's full zero-cache rebuild (~45-60 ms + Cargo's 15-20 ms) beats rustc's incremental debug
@@ -92,8 +93,8 @@ Floor of getting sources into memory is the 1,038 `open` syscalls (~4 ms on 12 t
 - Keeping data in flat unified-memory columns avoids copies between CPU (190-240 GB/s) and GPU (265-270 GB/s).
 - Lookup-shaped bulk passes over flat columns run at **2,700-3,850 steps/us** (2.6-10x 16 CPU cores) by hiding memory
   latency with massive thread occupancy; branchy per-item interpreters lose (~1.2-1.5k steps/us).
-- Multi-round GPU stages stay inside bounded `concorde_gpu::stage` leases (~1 us/step) and cross to the CPU only at
-  stage boundaries (~30 us with `concorde_gpu::awake`).
+- Multi-round GPU stages stay inside bounded `CommandBatch` chains with `Len::device` indirect dispatches (~1.3 us/step)
+  and cross to the CPU only at stage boundaries (~30 us with `concorde_gpu::awake`).
 - Reusing unified-memory arenas avoids 1.0-1.6 us first-touch page faults on the critical path.
 
 ## Workload sizes (std hello)
@@ -127,7 +128,7 @@ Floor of getting sources into memory is the 1,038 `open` syscalls (~4 ms on 12 t
 | resolve, header paths, collect, body paths | 3 ms | 1.5 ms | 648k path lookups (~6.5M loads at 3,850/us = 1.7 ms GPU) in one lease |
 | tables and prep | 2 ms | 1 ms | 150k table entries + 248k env clauses + <1 ms serial tail |
 | type check | 10 ms | 6 ms | 1.56M body nodes split across CPU workers + GPU `co_check` |
-| borrow check (`concorde-borrowck`) | 0 ms (overlapped) | 0 ms | 2-5 ms GPU bitset dataflow running off the critical path beside lowering |
+| borrow check (`concorde-borrowck`) | 0 ms (overlapped) | 0 ms | CPU-only NLL bitset dataflow (default ON) running off the critical path beside lowering |
 | lower | 6 ms | 4 ms | build-wide layout/instance tables + parallel emission (~40 ns/op) |
 | codegen, link, sign | 1 ms | 0.3 ms | compacted dead-stripped GPU codegen + fused SHA-256 (~3.6 ms today) |
 | exit | 1 ms | 0.3 ms | lean ~400 MB working set teardown |
@@ -142,7 +143,7 @@ One schedule at the ~40 ms practical floor (ms from exec):
  12-17     bodies: GPU early batch beside CPU + body macro rounds
  17-20     resolve, paths, collect in one GPU lease | CPU: flatten bodies, solver world, envs
  20-21     tables' tail
- 21-35     check (CPU + GPU co_check) overlapped with lowering + GPU borrowck beside lowering
+ 21-35     check (CPU + GPU co_check) overlapped with lowering + CPU borrowck beside lowering
  35-38     lowering tail + dead-stripped GPU codegen + link + sign
  38-40     exit (lean resident working set)
 ```
@@ -151,10 +152,11 @@ One schedule at the ~40 ms practical floor (ms from exec):
 
 1. **Front-end dependent rounds (`concorde-front`, `concorde-expand`, `concorde-lex`, `concorde-syntax`)**: GPU
    prefix-scan brace-tree lexing for O(1) body skipping, deeper DFS macro expansion to eliminate pool-wake round
-   barriers, and chaining `resolve -> header_paths -> collect -> body_paths` inside a single `concorde_gpu::stage`
-   lease with `concorde_gpu::awake`.
+   barriers, and chaining `resolve -> header_paths -> collect -> body_paths` inside a single bounded `CommandBatch`
+   with `concorde_gpu::awake`.
 2. **GPU-first bulk type checking (`concorde-check/src/gpu2`)**: expand `gpu2::co_check` coverage over flat unified
-   columns inside `concorde_gpu::stage` leases while CPU workers check remaining bodies concurrently.
+   columns inside bounded `CommandBatch` + `Len::device` dispatches while CPU workers check remaining bodies
+   concurrently.
 3. **Build-wide lowering tables + pre-lowering polymorphization (`concorde-lower`, `concorde-layout`)**: compute
    layouts and resolved instances once per build, shrink per-shard world queries, and move hot emission paths toward
    bulk column passes (`docs/ALIEN-TECH.md`).

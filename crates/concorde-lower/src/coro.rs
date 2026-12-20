@@ -380,7 +380,7 @@ impl Fx<'_, '_, '_> {
             si += 1;
         }
         let mode = slots[si];
-        let scratch = [self.b.slot(TY_PTR), self.b.slot(TY_I32)];
+        let scratch = [self.b.slot(TY_PTR), self.b.slot(TY_I32), self.b.slot(TY_PTR)];
         let zero = self.b.slot(TY_I8);
         // The objects the layout places: the upvars in order, then the tag.
         let ups = self.cx.coro_upvars(cty);

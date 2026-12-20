@@ -1,0 +1,21 @@
+[package]
+name = "concorde-webgpu"
+version.workspace = true
+description = "WebGPU compute runtime (WGSL) for Concorde"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+wgpu = { version = "30.0.1", default-features = false, features = [
+    "std",
+    "wgsl",
+    "metal",
+    "vulkan",
+    "dx12",
+    "gles",
+] }

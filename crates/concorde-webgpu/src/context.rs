@@ -1,0 +1,480 @@
+//! WebGPU compute runtime (WGSL) over `wgpu`.
+//!
+//! Mirrors the shape of `concorde-gpu`'s Metal context: a context owns the device/queue and lazily built pipelines,
+//! a `CommandBatch` records dispatches in one compute pass, and primitives encode into it with host or GPU-resident
+//! item counts. Differences imposed by WebGPU are documented on the affected methods:
+//!
+//! - No unified memory: buffers are read/written through `upload_slice` / `write_buffer` / `read_buffer`.
+//! - All kernel parameters are storage-buffer bindings (there is no `setBytes`); small host parameters are staged in
+//!   a per-batch arena of 256-byte-aligned slots.
+//! - Storage-buffer binding offsets must be multiples of `min_storage_buffer_offset_alignment` (256 bytes).
+//! - A buffer cannot be bound as both INDIRECT and STORAGE in the same dispatch, and an exclusive usage
+//!   (write storage) cannot share a dispatch with another binding of the same buffer. The planner therefore writes
+//!   grids and counts into two buffers, and in-place scan uses a dedicated one-binding kernel.
+//! - Bindings are consumed by each dispatch: bind a pipeline and all its buffer slots before every dispatch.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::buffer::GpuBuffer;
+
+/// A lazily built compute pipeline and its default bind group layout.
+pub struct PipelineEntry {
+    pub(crate) pipeline: wgpu::ComputePipeline,
+    pub(crate) layout: wgpu::BindGroupLayout,
+}
+
+/// A WebGPU device, queue, and pipeline cache.
+pub struct WebGpuContext {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    limits: wgpu::Limits,
+    adapter_name: String,
+    pipelines: RefCell<HashMap<&'static str, Rc<PipelineEntry>>>,
+}
+
+pub(crate) const COPY_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC).union(wgpu::BufferUsages::COPY_DST);
+
+const ARENA_CHUNK_BYTES: u64 = 64 * 1024;
+
+fn align_up(value: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
+fn padded_size<T>(len: usize) -> Result<u64, String> {
+    let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or("buffer size overflow")?;
+    Ok(align_up((bytes as u64).max(16), 4))
+}
+
+impl WebGpuContext {
+    /// Creates a WebGPU device on the best available adapter (Metal on Apple Silicon, Vulkan/DX12 elsewhere).
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no WebGPU adapter: {e}"))?;
+        let adapter_name = {
+            let info = adapter.get_info();
+            format!("{} ({:?})", info.name, info.backend)
+        };
+        let required_limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("concorde-webgpu"),
+            required_limits,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("failed to create WebGPU device: {e}"))?;
+        let limits = device.limits();
+        Ok(Self { device, queue, limits, adapter_name, pipelines: RefCell::new(HashMap::new()) })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn limits(&self) -> &wgpu::Limits {
+        &self.limits
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Returns the cached pipeline for `name`, compiling its WGSL module on first use.
+    pub fn pipeline(&self, name: &'static str) -> Result<Rc<PipelineEntry>, String> {
+        if let Some(entry) = self.pipelines.borrow().get(name) {
+            return Ok(entry.clone());
+        }
+        let source = crate::shaders::kernel_source(name).ok_or_else(|| format!("unknown WebGPU kernel '{name}'"))?;
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name),
+            layout: None,
+            module: &module,
+            entry_point: Some(name),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(format!("failed to build WebGPU kernel '{name}': {err}"));
+        }
+        let layout = pipeline.get_bind_group_layout(0);
+        let entry = Rc::new(PipelineEntry { pipeline, layout });
+        self.pipelines.borrow_mut().insert(name, entry.clone());
+        Ok(entry)
+    }
+
+    /// Builds every registered kernel now, returning the first compile error.
+    pub fn prewarm_all(&self) -> Result<(), String> {
+        for name in crate::shaders::ALL_KERNELS {
+            self.pipeline(name)?;
+        }
+        Ok(())
+    }
+
+    /// Builds the named kernels now.
+    pub fn prewarm(&self, names: &[&'static str]) -> Result<(), String> {
+        for name in names {
+            self.pipeline(name)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alloc_with_usage<T: Copy>(
+        &self,
+        len: usize,
+        extra: wgpu::BufferUsages,
+    ) -> Result<GpuBuffer<T>, String> {
+        let size = padded_size::<T>(len)?;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("concorde-webgpu buffer"),
+            size,
+            usage: COPY_USAGE | extra,
+            mapped_at_creation: false,
+        });
+        Ok(GpuBuffer::new(buffer, len))
+    }
+
+    /// Allocates a zero-initialized buffer of `len` elements.
+    pub fn alloc_buffer<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
+        self.alloc_with_usage(len, wgpu::BufferUsages::empty())
+    }
+
+    /// Alias of [`Self::alloc_buffer`]: WebGPU guarantees new buffers are zero-initialized.
+    pub fn alloc_zeroed<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
+        self.alloc_buffer(len)
+    }
+
+    /// Uploads `data` into a new GPU buffer.
+    pub fn upload_slice<T: bytemuck::Pod>(&self, data: &[T]) -> Result<GpuBuffer<T>, String> {
+        let buf = self.alloc_buffer::<T>(data.len())?;
+        if !data.is_empty() {
+            self.write_buffer(&buf, data)?;
+        }
+        Ok(buf)
+    }
+
+    /// Writes the first `data.len()` elements of `buf` from the host.
+    pub fn write_buffer<T: Copy + bytemuck::Pod>(&self, buf: &GpuBuffer<T>, data: &[T]) -> Result<(), String> {
+        if data.len() > buf.len {
+            return Err(format!("write_buffer: {} elements exceed buffer length {}", data.len(), buf.len));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.queue.write_buffer(&buf.buffer, 0, bytemuck::cast_slice(data));
+        Ok(())
+    }
+
+    /// Copies `buf` back to the host and blocks until the readback has completed.
+    pub fn read_buffer<T: Copy + bytemuck::Pod>(&self, buf: &GpuBuffer<T>) -> Result<Vec<T>, String> {
+        let elem = std::mem::size_of::<T>();
+        let byte_len = buf.len * elem;
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        let padded = align_up(byte_len as u64, 4);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("concorde-webgpu readback"),
+            size: padded,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
+        encoder.copy_buffer_to_buffer(&buf.buffer, 0, &staging, 0, byte_len as u64);
+        self.queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("device poll failed: {e:?}"))?;
+        rx.recv()
+            .map_err(|_| "buffer map callback dropped".to_string())?
+            .map_err(|e| format!("buffer map failed: {e:?}"))?;
+        let mapped = slice.get_mapped_range().map_err(|e| format!("mapped range failed: {e:?}"))?;
+        let mut bytes = vec![0u8; byte_len];
+        bytes.copy_from_slice(&mapped[..byte_len]);
+        drop(mapped);
+        staging.unmap();
+        Ok(bytes.chunks_exact(elem).map(bytemuck::pod_read_unaligned).collect())
+    }
+
+    /// Allocates a temporary buffer owned by the caller. No pooling yet; matches the Metal primitive API shape.
+    pub(crate) fn scratch<T: Copy>(&self, _batch: &CommandBatch, len: usize) -> Result<GpuBuffer<T>, String> {
+        self.alloc_buffer(len)
+    }
+
+    /// Starts recording a command batch (one compute pass, dispatches in encode order).
+    pub fn begin_batch(&self) -> Result<CommandBatch, String> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("concorde-webgpu batch") });
+        let pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default()).forget_lifetime();
+        Ok(CommandBatch {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            limits: self.limits.clone(),
+            encoder: RefCell::new(Some(encoder)),
+            pass: RefCell::new(Some(pass)),
+            pipeline: RefCell::new(None),
+            bindings: RefCell::new(Vec::new()),
+            arena: RefCell::new(ParamArena::default()),
+            dispatches: Cell::new(0),
+            committed: Cell::new(false),
+        })
+    }
+}
+
+#[derive(Default)]
+struct ParamArena {
+    chunks: Vec<wgpu::Buffer>,
+    used: u64,
+}
+
+impl ParamArena {
+    fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        limits: &wgpu::Limits,
+        bytes: &[u8],
+    ) -> (wgpu::Buffer, u64) {
+        let align = u64::from(limits.min_storage_buffer_offset_alignment.max(4));
+        let data_len = align_up((bytes.len() as u64).max(4), 4);
+        let slot_len = align_up(data_len, align);
+        let need_new = self.chunks.is_empty() || self.used + slot_len > ARENA_CHUNK_BYTES;
+        if need_new {
+            let chunk_size = align_up(slot_len.max(ARENA_CHUNK_BYTES), 256);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("concorde-webgpu params"),
+                size: chunk_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.chunks.push(buffer);
+            self.used = 0;
+        }
+        let chunk = self.chunks.last().expect("arena has a chunk").clone();
+        let offset = self.used;
+        let mut padded = vec![0u8; data_len as usize];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        queue.write_buffer(&chunk, offset, &padded);
+        self.used += slot_len;
+        (chunk, offset)
+    }
+}
+
+#[derive(Clone)]
+struct Slot {
+    buffer: wgpu::Buffer,
+    offset: u64,
+}
+
+/// An open command batch: one WebGPU compute pass with dispatches in encode order.
+pub struct CommandBatch {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    limits: wgpu::Limits,
+    encoder: RefCell<Option<wgpu::CommandEncoder>>,
+    pass: RefCell<Option<wgpu::ComputePass<'static>>>,
+    pipeline: RefCell<Option<Rc<PipelineEntry>>>,
+    bindings: RefCell<Vec<Option<Slot>>>,
+    arena: RefCell<ParamArena>,
+    dispatches: Cell<u32>,
+    committed: Cell<bool>,
+}
+
+impl Drop for CommandBatch {
+    fn drop(&mut self) {
+        // Drop the pass before the encoder it was recorded into.
+        let pass = self.pass.borrow_mut().take();
+        drop(pass);
+        let encoder = self.encoder.borrow_mut().take();
+        drop(encoder);
+    }
+}
+
+impl CommandBatch {
+    /// Makes `pipeline` the active pipeline for following dispatches.
+    pub fn bind_pipeline(&self, pipeline: Rc<PipelineEntry>) {
+        *self.pipeline.borrow_mut() = Some(pipeline);
+        self.bindings.borrow_mut().clear();
+    }
+
+    fn bind_slot(&self, index: usize, slot: Slot) {
+        let mut bindings = self.bindings.borrow_mut();
+        if bindings.len() <= index {
+            bindings.resize(index + 1, None);
+        }
+        bindings[index] = Some(slot);
+    }
+
+    /// Binds a whole buffer at slot `index`.
+    pub fn set_buffer<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>) {
+        self.set_buffer_offset(index, buf, 0);
+    }
+
+    /// Binds `buf` starting at `byte_offset` bytes. WebGPU requires storage binding offsets to be multiples of
+    /// `min_storage_buffer_offset_alignment` (256 bytes).
+    pub fn set_buffer_offset<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>, byte_offset: usize) {
+        let align = u64::from(self.limits.min_storage_buffer_offset_alignment.max(4));
+        assert!(
+            (byte_offset as u64).is_multiple_of(align),
+            "WebGPU storage buffer binding offset {byte_offset} must be a multiple of {align}"
+        );
+        self.bind_slot(index, Slot { buffer: buf.buffer.clone(), offset: byte_offset as u64 });
+    }
+
+    /// Stages a copy of `val` (up to a few KiB) as a read-only storage binding and binds it at slot `index`.
+    pub fn set_bytes<T: Copy + bytemuck::Pod>(&self, index: usize, val: &T) {
+        let bytes = bytemuck::bytes_of(val);
+        let mut arena = self.arena.borrow_mut();
+        let (buffer, offset) = arena.stage(&self.device, &self.queue, &self.limits, bytes);
+        drop(arena);
+        self.bind_slot(index, Slot { buffer, offset });
+    }
+
+    /// Number of dispatches encoded so far.
+    pub fn dispatch_count(&self) -> u32 {
+        self.dispatches.get()
+    }
+
+    fn build_bind_group(&self, entry: &PipelineEntry) -> wgpu::BindGroup {
+        let bindings = self.bindings.borrow();
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(binding, slot)| {
+                slot.as_ref().map(|slot| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &slot.buffer,
+                        offset: slot.offset,
+                        size: None,
+                    }),
+                })
+            })
+            .collect();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("concorde-webgpu dispatch"),
+            layout: &entry.layout,
+            entries: &entries,
+        });
+        drop(bindings);
+        self.bindings.borrow_mut().clear();
+        group
+    }
+
+    /// Dispatch `num_groups` workgroups. `tg_size` is checked against the pipeline's workgroup size by wgpu and kept
+    /// in the signature to mirror the Metal runtime.
+    pub fn dispatch_threadgroups(&self, num_groups: usize, _tg_size: usize) -> Result<(), String> {
+        if num_groups == 0 {
+            self.bindings.borrow_mut().clear();
+            return Ok(());
+        }
+        let max = self.limits.max_compute_workgroups_per_dimension as usize;
+        if num_groups > max {
+            return Err(format!("dispatch needs {num_groups} workgroups, WebGPU limit is {max} per dimension"));
+        }
+        let entry = self.pipeline.borrow().clone().ok_or("no pipeline bound")?;
+        let group = self.build_bind_group(&entry);
+        let mut pass = self.pass.borrow_mut();
+        let pass = pass.as_mut().ok_or("batch already committed")?;
+        pass.set_pipeline(&entry.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(num_groups as u32, 1, 1);
+        self.dispatches.set(self.dispatches.get() + 1);
+        Ok(())
+    }
+
+    /// Dispatch with the workgroup count read on the GPU from `args[at..at + 3]` (`[x, y, z]`, 4-byte aligned).
+    pub fn dispatch_threadgroups_indirect(
+        &self,
+        args: &GpuBuffer<u32>,
+        at: usize,
+        _tg_size: usize,
+    ) -> Result<(), String> {
+        assert!(args.len() >= at + 3, "indirect args buffer too small");
+        let byte_offset = (at * 4) as u64;
+        if !byte_offset.is_multiple_of(4) {
+            return Err(format!("indirect dispatch offset {byte_offset} must be a multiple of 4"));
+        }
+        let entry = self.pipeline.borrow().clone().ok_or("no pipeline bound")?;
+        let group = self.build_bind_group(&entry);
+        let mut pass = self.pass.borrow_mut();
+        let pass = pass.as_mut().ok_or("batch already committed")?;
+        pass.set_pipeline(&entry.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups_indirect(&args.buffer, byte_offset);
+        self.dispatches.set(self.dispatches.get() + 1);
+        Ok(())
+    }
+
+    /// Dispatch exact total threads (`ceil(total / tg_size)` groups); the kernel's own bounds check keeps it safe
+    /// when `total` is not a multiple of `tg_size`.
+    pub fn dispatch_threads(&self, total_threads: usize, tg_size: usize) -> Result<(), String> {
+        if total_threads == 0 {
+            return Ok(());
+        }
+        let tg = tg_size.min(total_threads).max(1);
+        let groups = total_threads.div_ceil(tg);
+        self.dispatch_threadgroups(groups, tg)
+    }
+
+    /// Ends recording, submits to the queue, and returns a handle to wait on.
+    pub fn commit(self) -> PendingBatch {
+        self.committed.set(true);
+        let pass = self.pass.borrow_mut().take();
+        drop(pass);
+        let encoder = self.encoder.borrow_mut().take().expect("batch encoder");
+        let command = encoder.finish();
+        let submission = self.queue.submit(Some(command));
+        let chunks = std::mem::take(&mut self.arena.borrow_mut().chunks);
+        PendingBatch { device: self.device.clone(), submission, dispatches: self.dispatches.get(), _keepalive: chunks }
+    }
+
+    /// Commit and block until the GPU completes.
+    pub fn commit_and_wait(self) -> Result<f64, String> {
+        self.commit().wait()
+    }
+}
+
+/// A submitted batch. `wait` blocks until it completes.
+#[must_use = "a committed batch must be waited on before its results are read"]
+pub struct PendingBatch {
+    device: wgpu::Device,
+    submission: wgpu::SubmissionIndex,
+    dispatches: u32,
+    _keepalive: Vec<wgpu::Buffer>,
+}
+
+impl PendingBatch {
+    pub fn dispatch_count(&self) -> u32 {
+        self.dispatches
+    }
+
+    /// Blocks until the GPU finished this submission. WebGPU timestamps are not enabled, so the returned time is
+    /// `0.0` (the Metal runtime returns hardware GPU time here).
+    pub fn wait(self) -> Result<f64, String> {
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: Some(self.submission), timeout: None })
+            .map_err(|e| format!("device poll failed: {e:?}"))?;
+        Ok(0.0)
+    }
+}

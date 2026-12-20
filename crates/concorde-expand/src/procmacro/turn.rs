@@ -40,16 +40,22 @@ enum Unit {
     Bang { node: u32, m: u32, args: (u32, u32), step: Step },
 }
 
+/// Per-item entry in [`BatchedBuiltins`].
+struct BatchedBuiltinEntry {
+    lex_idx: Option<usize>,
+    bodies: Vec<u32>,
+    lex_crate_sym: Option<u32>,
+    lex_body_sym: Option<u32>,
+}
+
 /// Pre-generated and single-call-lexed builtin derives for all top-level `Unit::Derive` items of one `pm_turn`.
 struct BatchedBuiltins {
     bytes: Vec<u8>,
     fs: Vec<u32>,
     lexed: Result<Option<CpuLexOutput>, String>,
     sym_map: Vec<u32>,
-    lex_crate_sym: Option<u32>,
-    lex_body_sym: Option<u32>,
     bi_clone: u32,
-    entries: Vec<Option<Result<Option<(Option<usize>, Vec<u32>)>, String>>>,
+    entries: Vec<Option<Result<Option<BatchedBuiltinEntry>, String>>>,
 }
 
 /// The turn's invocations and expansions, prepared.
@@ -135,10 +141,23 @@ impl Expander {
             (vec![], b)
         } else if !builtin_gens.is_empty() {
             // Overlap CPU builtin-derive lexing with proc-macro host execution over the bridge pipes.
+            let n_entries = builtin_gens.len();
             std::thread::scope(|sc| {
                 let lex_h = sc.spawn(move || lex_batched_builtins(builtin_gens, lex_threads));
                 let res = self.pm_expand_many(&p.jobs);
-                let b = lex_h.join().expect("builtin derive lex thread panicked");
+                let b = match lex_h.join() {
+                    Ok(b) => b,
+                    Err(_) => BatchedBuiltins {
+                        bytes: vec![],
+                        fs: vec![],
+                        lexed: Err("builtin derive lex thread panicked".into()),
+                        sym_map: vec![],
+                        bi_clone: NO_NODE,
+                        entries: (0..n_entries)
+                            .map(|_| Some(Err("builtin derive lex thread panicked".into())))
+                            .collect(),
+                    },
+                };
                 (res, Some(b))
             })
         } else {
@@ -415,7 +434,7 @@ impl Expander {
                 self.diags.push(Diag { node: item, msg });
                 (empty(0), false)
             }
-            Ok(Some((lex_idx, bodies))) => {
+            Ok(Some(BatchedBuiltinEntry { lex_idx, bodies, lex_crate_sym, lex_body_sym })) => {
                 let call_tok = self.arena.tok_lo[item as usize];
                 let call_ctx = self.toks.ctx[call_tok as usize];
                 let ctx =
@@ -473,7 +492,7 @@ impl Expander {
                             } else {
                                 raw_a
                             };
-                            if kd == kind::IDENT && Some(raw_a) == batched.lex_crate_sym {
+                            if kd == kind::IDENT && Some(raw_a) == lex_crate_sym {
                                 DOLLAR_CRATE
                             } else {
                                 mapped
@@ -481,7 +500,15 @@ impl Expander {
                         } else {
                             raw_a
                         };
-                        if !bodies.is_empty() && kd == kind::IDENT && Some(raw_a) == batched.lex_body_sym && off > 0 {
+                        if !bodies.is_empty()
+                            && kd == kind::IDENT
+                            && Some(raw_a) == lex_body_sym
+                            && off > 0
+                            && off + 1 < count
+                            && okind[q - 1] == kind::OPEN_BRACE
+                            && okind[q + 1] == kind::CLOSE_BRACE
+                            && body_k < bodies.len()
+                        {
                             derive_defers.push(((lo + off) as u32 - 1, bodies[body_k]));
                             body_k += 1;
                         }
@@ -610,26 +637,27 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
         builtin_gens.iter().filter_map(|r| r.as_ref().ok().and_then(|o| o.as_ref())).map(|g| g.text.len()).sum();
     let mut bytes = Vec::with_capacity(total);
     let mut fs = vec![0u32];
-    let mut entries: Vec<Option<Result<Option<(Option<usize>, Vec<u32>)>, String>>> =
-        Vec::with_capacity(builtin_gens.len());
+    let mut raw_entries: Vec<
+        Result<Option<(Option<usize>, Vec<u32>, std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>)>, String>,
+    > = Vec::with_capacity(builtin_gens.len());
     for gen_res in builtin_gens {
         match gen_res {
-            Ok(Some(Gen { text, bodies })) => {
+            Ok(Some(Gen { text, bodies, crate_marker, body_marker })) => {
                 if text.is_empty() {
-                    entries.push(Some(Ok(Some((None, bodies)))));
+                    raw_entries.push(Ok(Some((None, bodies, crate_marker, body_marker))));
                 } else {
                     let lex_idx = fs.len() - 1;
                     bytes.extend_from_slice(text.as_bytes());
                     fs.push(bytes.len() as u32);
-                    entries.push(Some(Ok(Some((Some(lex_idx), bodies)))));
+                    raw_entries.push(Ok(Some((Some(lex_idx), bodies, crate_marker, body_marker))));
                 }
             }
-            Ok(None) => entries.push(Some(Ok(None))),
-            Err(e) => entries.push(Some(Err(e))),
+            Ok(None) => raw_entries.push(Ok(None)),
+            Err(e) => raw_entries.push(Err(e)),
         }
     }
-    let (lexed, sym_map, lex_crate_sym, lex_body_sym) = if bytes.is_empty() {
-        (Ok(None), vec![], None, None)
+    let (lexed, sym_map, default_crate_sym, default_body_sym, custom_syms) = if bytes.is_empty() {
+        (Ok(None), vec![], None, None, concorde_cpu::FxMap::default())
     } else {
         let lex_res = if bytes.len() < 16_384 || threads <= 1 {
             concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs)
@@ -649,23 +677,59 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
                 for (i, slot) in sym_map.iter_mut().enumerate().take(first_dyn.min(n_syms)) {
                     *slot = i as u32;
                 }
+                let mut custom_need: concorde_cpu::FxMap<String, Option<u32>> = concorde_cpu::FxMap::default();
+                for e in &raw_entries {
+                    if let Ok(Some((_, _, cm, bm))) = e {
+                        if cm != crate::derive::DEFAULT_CRATE_MARKER {
+                            custom_need.entry(cm.to_string()).or_insert(None);
+                        }
+                        if bm != crate::derive::DEFAULT_BODY_MARKER {
+                            custom_need.entry(bm.to_string()).or_insert(None);
+                        }
+                    }
+                }
                 let (slo, shi) = (out.sym_lo(), out.sym_hi());
                 let mut lex_crate_sym = None;
                 let mut lex_body_sym = None;
                 for a in first_dyn..n_syms {
                     let s = &bytes[slo[a] as usize..shi[a] as usize];
-                    if s == b"__concorde_crate" {
+                    if s == crate::derive::DEFAULT_CRATE_MARKER.as_bytes() {
                         lex_crate_sym = Some(a as u32);
-                    } else if s == b"__concorde_body" {
+                    } else if s == crate::derive::DEFAULT_BODY_MARKER.as_bytes() {
                         lex_body_sym = Some(a as u32);
+                    } else if !custom_need.is_empty()
+                        && let Ok(st) = std::str::from_utf8(s)
+                        && let Some(slot) = custom_need.get_mut(st)
+                    {
+                        *slot = Some(a as u32);
                     }
                 }
-                (Ok(Some(out)), sym_map, lex_crate_sym, lex_body_sym)
+                (Ok(Some(out)), sym_map, lex_crate_sym, lex_body_sym, custom_need)
             }
-            Err(e) => (Err(e), vec![], None, None),
+            Err(e) => (Err(e), vec![], None, None, concorde_cpu::FxMap::default()),
         }
     };
-    BatchedBuiltins { bytes, fs, lexed, sym_map, lex_crate_sym, lex_body_sym, bi_clone: NO_NODE, entries }
+    let entries = raw_entries
+        .into_iter()
+        .map(|r| {
+            Some(r.map(|o| {
+                o.map(|(lex_idx, bodies, cm, bm)| {
+                    let lex_crate_sym = if cm == crate::derive::DEFAULT_CRATE_MARKER {
+                        default_crate_sym
+                    } else {
+                        custom_syms.get(cm.as_ref()).copied().flatten()
+                    };
+                    let lex_body_sym = if bm == crate::derive::DEFAULT_BODY_MARKER {
+                        default_body_sym
+                    } else {
+                        custom_syms.get(bm.as_ref()).copied().flatten()
+                    };
+                    BatchedBuiltinEntry { lex_idx, bodies, lex_crate_sym, lex_body_sym }
+                })
+            }))
+        })
+        .collect();
+    BatchedBuiltins { bytes, fs, lexed, sym_map, bi_clone: NO_NODE, entries }
 }
 
 /// What the host made of the turn's jobs, taken as the expansions are made.

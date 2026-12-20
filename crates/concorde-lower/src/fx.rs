@@ -257,6 +257,8 @@ pub struct Fx<'c, 'a, 'm> {
     pub level_stack: Vec<Option<u32>>,
     pub callee_nounwind: bool,
     pub nounwind: bool,
+    /// Function uses the platform C ABI (AAPCS64 / Darwin ARM64 or System V AMD64) instead of internal ABI.
+    pub c_abi: bool,
     pub terminate: [Option<Block>; 2],
     pub coro: Option<Box<CoroFx>>,
     /// Direct destination for aggregates/blocks/calls (`expr_dest` / `take_dest`).
@@ -381,6 +383,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             term_block: false,
             level_stack: sc.level_stack,
             nounwind: false,
+            c_abi: false,
             terminate: [None; 2],
             coro,
             dest: None,

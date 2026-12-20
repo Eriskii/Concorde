@@ -285,13 +285,14 @@ impl X86GpuBackend {
         code_out: &mut [u8],
     ) -> Result<(), CompileError> {
         let n = m.n_ops;
-        if n == 0 || plan.total_bytes == 0 {
+        if n == 0 {
             return Ok(());
         }
         let strip_flag: u32 = if plan.op_live_bits.is_empty() { 0 } else { 1 };
         let op_off_buf = ctx.upload_slice(&plan.op_byte_off).map_err(CompileError::Other)?;
         let layout_buf = ctx.upload_slice(layout).map_err(CompileError::Other)?;
-        let code_buf: GpuBuffer<u8> = ctx.alloc_buffer(plan.total_bytes as usize).map_err(CompileError::Other)?;
+        let code_buf: GpuBuffer<u8> =
+            ctx.alloc_buffer((plan.total_bytes as usize).max(1)).map_err(CompileError::Other)?;
         let status_buf = ctx.upload_slice(&[0u32; 4]).map_err(CompileError::Other)?;
         let live_buf = if plan.op_live_bits.is_empty() {
             ctx.alloc_buffer::<u32>(1).map_err(CompileError::Other)?
@@ -337,7 +338,10 @@ impl X86GpuBackend {
         if st[1] != 0 {
             return Err(CompileError::Ops(vec![(st[1] - 1, NO_FIT_MSG)]));
         }
-        crate::macho_fixups::par_copy_bytes(&mut code_out[..plan.total_bytes as usize], code_buf.as_slice());
+        crate::macho_fixups::par_copy_bytes(
+            &mut code_out[..plan.total_bytes as usize],
+            &code_buf.as_slice()[..plan.total_bytes as usize],
+        );
         Ok(())
     }
 }

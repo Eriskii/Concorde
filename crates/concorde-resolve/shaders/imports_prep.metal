@@ -4,7 +4,7 @@
 // arena order.
 
 // Total segment words of an import and whether its trailing `self` is dropped (`use a::{self}`).
-inline uint imp_seg_count(
+__attribute__((always_inline)) inline uint imp_seg_count(
     thread const Arena& a, uint leaf, thread uint& drop_self, thread bool& root_global, thread RFuel& ovf
 ) {
     uint chain[CHAIN_MAX];

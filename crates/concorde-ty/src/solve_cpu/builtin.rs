@@ -192,6 +192,8 @@ impl Solver<'_> {
             lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT => yes,
             // `FnPtr` (its `addr` is a compiler-made body): fn pointers only, not fn items.
             lk::FN_PTR_TRAIT => (kind == tk::FN_PTR).then(Vec::new),
+            // `core::any::TryAsDynCompatible`: builtin for `dyn Trait` trait objects only.
+            lk::TRY_AS_DYN => (kind == tk::DYN).then(Vec::new),
             lk::META_SIZED | lk::SIZED => {
                 let unsized_ok = lkind == lk::META_SIZED;
                 match kind {
@@ -212,6 +214,8 @@ impl Solver<'_> {
                     | tk::ERROR
                     // `impl Trait` has an implicit `Sized` item bound (`?Sized` opaques are not in std's signatures).
                     | tk::ALIAS_OPAQUE => yes,
+                    // Integer / float class inference vars (`{integer}`, `{float}`) can only resolve to sized scalars.
+                    tk::INFER if matches!(e[2], 1 | 2) => yes,
                     tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
                     tk::TUPLE | tk::ADT => match self.unsized_tail(e) {
                         Some(tail) => Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }]),
@@ -536,5 +540,68 @@ mod tests {
             assert_eq!(out.ans.status, Status::Ok);
             assert_eq!(s.term(&out), expect);
         }
+    }
+
+    #[test]
+    fn class_var_meta_sized_try_as_dyn_and_open_unsize_target() {
+        use crate::consts::{CONST_TAG, ck};
+        let mut tcx = tcx();
+        let u16_ty = ty::UINT0 + 1;
+        let u32_ty = ty::UINT0 + 2;
+        let usize_ty = ty::UINT0 + 5;
+        let c4 = tcx.intern_list(&[ck::VALUE, usize_ty, 4, 0]);
+        let arr_u16_4 = tcx.mk(tk::ARRAY, u16_ty, c4);
+        let slice_u16 = tcx.mk(tk::SLICE, u16_ty, 0);
+        let fn_u32_u32 = {
+            let sig = tcx.intern_list(&[0, u32_ty, u32_ty]);
+            tcx.mk(tk::FN_PTR, sig, 0)
+        };
+        // `dyn Fn<(u32,), Output = u32>`: [principal(4), nauto(0), nargs(1), (u32,), nbinds(1), assoc(5), u32]
+        let arg_tup = tcx.tuple(&[u32_ty]);
+        let dyn_fn = {
+            let l = tcx.intern_list(&[4, 0, 1, arg_tup, 1, 5, u32_ty]);
+            tcx.mk(tk::DYN, l, 0)
+        };
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0), // 1: Sized
+                (dk::TRAIT, 0, 0), // 2: MetaSized
+                (dk::TRAIT, 0, 0), // 3: TryAsDynCompatible
+                (dk::TRAIT, 0, 0), // 4: Fn
+                (dk::ASSOC_TY, 4, 0), // 5: FnOnce::Output
+                (dk::TRAIT, 0, 0), // 6: Unsize
+            ],
+            &[0, 1, 1, 1, 2, 2, 2],
+        );
+        wb.lang(1, lk::SIZED);
+        wb.lang(2, lk::META_SIZED);
+        wb.lang(3, lk::TRY_AS_DYN);
+        wb.lang(4, lk::FN);
+        wb.lang(5, lk::FN_ONCE_OUTPUT);
+        wb.lang(6, lk::UNSIZE);
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        // 1. `{integer}` and `{float}` class vars satisfy `Sized` and `MetaSized`.
+        let int_v = s.tcx.infer(1, 1);
+        let float_v = s.tcx.infer(2, 2);
+        for v in [int_v, float_v] {
+            assert_eq!(s.select(1, &[v], 0).ans.status, Status::Ok);
+            assert_eq!(s.select(2, &[v], 0).ans.status, Status::Ok);
+            assert_eq!(s.eval(2, &[v], 0).ans.status, Status::Ok);
+        }
+
+        // 2. `TryAsDynCompatible` holds for `dyn Trait` only, never concrete non-`dyn` types.
+        assert_eq!(s.eval(3, &[dyn_fn], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(3, &[u32_ty], 0).ans.status, Status::No);
+
+        // 3. `Unsize<?T>` with an open target infer var is `Ambig`, not `No`; concrete targets succeed.
+        let open_tgt = s.tcx.infer(3, 0);
+        assert_eq!(s.select(6, &[arr_u16_4, open_tgt], 0).ans.status, Status::Ambig);
+        assert_eq!(s.select(6, &[fn_u32_u32, open_tgt], 0).ans.status, Status::Ambig);
+        assert_eq!(s.eval(6, &[arr_u16_4, slice_u16], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(6, &[fn_u32_u32, dyn_fn], 0).ans.status, Status::Ok);
+        let _ = CONST_TAG;
     }
 }

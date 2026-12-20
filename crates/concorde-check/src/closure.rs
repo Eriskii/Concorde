@@ -1,8 +1,7 @@
 //! Closures: a closure type `CLOSURE(def, [parent args.., kind, sig, upvars])` with variables for the parameters and
 //! the return type. The signature is not deduced here: it is the pending `Fn*` obligations and projections on the
 //! closure's type that bind the variables, once the closure has been unified with the type parameter they mention
-//! (this is rustc's "deduce from pending obligations", done by the rounds themselves).
-//! Not done: capture analysis, so the kind is always `Fn` and the upvar tuple is `()`.
+//! (this is rustc's "deduce from pending obligations", done by the rounds themselves). Captures are `capture.rs`.
 
 use crate::ast::{NONE, k};
 use crate::cx::{Chk, pk};
@@ -198,15 +197,21 @@ impl Chk<'_> {
         }
     }
 
-    /// `closure as fn(..)`: the closure's signature is the pointer's.
-    pub fn closure_to_fn_ptr(&mut self, _i: usize, from: u32, to: u32) {
-        let a = self.list(self.ent(from)[2]);
-        let sig = a[a.len() - 2];
+    /// `closure as fn(..)`: the closure's signature is the pointer's. False when rustc rejects the coercion (E0308): a
+    /// closure that captures (`upvars_mentioned`), a pointer of another ABI or C-variadic, or another number of inputs.
+    pub fn closure_to_fn_ptr(&mut self, from: u32, to: u32) -> bool {
+        use concorde_ty::consts::fnh;
+        let e = self.ent(from);
+        let a = self.list(e[2]);
+        let (marker, sig) = (a[a.len() - 3], a[a.len() - 2]);
         let (ls, lt) = (self.list(self.ent(sig)[1]), self.list(self.ent(to)[1]));
-        if ls.len() == lt.len() {
-            for (x, y) in ls[1..].iter().zip(lt[1..].iter()) {
-                self.unify(*x, *y);
-            }
+        if ls.len() != lt.len() {
+            return false;
         }
+        for (x, y) in ls[1..].iter().zip(lt[1..].iter()) {
+            self.unify(*x, *y);
+        }
+        let captures = self.cl_upvars.get(&e[1]).copied().unwrap_or(false);
+        !captures && marker == ty::INT0 && lt[0] >> fnh::ABI_SHIFT == 0 && lt[0] & fnh::VARIADIC == 0
     }
 }

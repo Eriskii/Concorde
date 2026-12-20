@@ -71,7 +71,7 @@ inline bool gets_record(device const uint* head, uint i, uint k) {
 }
 
 // The pattern of parameter `pr` (its first child of a pattern kind), or NONE.
-inline uint param_pattern(thread const Arena& a, uint pr, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint param_pattern(thread const Arena& a, uint pr, thread RFuel& ovf) {
     uint end = pr + a.size[pr];
     uint f = 0u;
     for (uint c = pr + 1u; c < end; c += a.size[c]) {
@@ -155,7 +155,7 @@ struct Scope {
 };
 
 // Adds a local (compacting expired ones first when the slice is full). Returns false on overflow (or out of fuel).
-inline bool add_local(
+__attribute__((always_inline)) inline bool add_local(
     device uint4* locals, uint cap, thread Scope& sc, uint name, uint node, uint vis_from, uint scope_end, uint now,
     thread RFuel& ovf
 ) {
@@ -250,7 +250,7 @@ __attribute__((noinline)) ScopeF binding_scope_ool(thread const Arena& a, uint b
 }
 
 // `binding_scope_ool` with the thread's fuel in and out.
-inline void binding_scope(
+__attribute__((always_inline)) inline void binding_scope(
     thread const Arena& a, uint b, uint i, uint end, thread uint& vf, thread uint& se, thread RFuel& ovf
 ) {
     ScopeF r = binding_scope_ool(a, b, i, end, ovf);
@@ -262,7 +262,7 @@ inline void binding_scope(
 // Def-site hygiene of `macro` (2.0): a path such a macro wrote that the call site left unresolved resolves in the
 // module of the macro's definition, if that is another module (`const_eval_select(..)` of `const_eval_select!` in a
 // `const_panic!`). Twin: `twin::scope::def_site_retry`.
-inline PathOut def_site(
+__attribute__((always_inline)) inline PathOut def_site(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, device const uint4* crates,
     thread const Words& wd, uint i, uint k, uint dd, uint m, device const uint* tok_ctx, device const uint* ctx_crate,
     uint hy, uint n_ctx, PathOut o, thread RFuel& ovf

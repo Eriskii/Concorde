@@ -266,6 +266,15 @@ impl Finish<'_> {
     }
 
     fn run(&self, j: Job) {
+        struct FailGuard<'a, 'b>(&'a Finish<'b>, bool);
+        impl Drop for FailGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.fail();
+                }
+            }
+        }
+        let mut guard = FailGuard(self, false);
         let t = Instant::now();
         let _span = concorde_cpu::trace::span("check: finish a chunk");
         let lo = self.ranges[j.c].start;
@@ -288,6 +297,7 @@ impl Finish<'_> {
             self.try_commit();
         }
         self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        guard.1 = true;
     }
 
     /// Finishes jobs until there are none left (the import is done), then waits for the other threads' jobs.
@@ -1181,5 +1191,36 @@ mod tests {
             assert_runs_identical(&ref_run, &ref_tcx, &run, &tcx);
         }
         join_bg_drops();
+    }
+
+    #[test]
+    fn finish_run_panic_does_not_deadlock_drain() {
+        use super::{Bodies, Commit, Finish, Job};
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let mut bodies = vec![crate::ast::Body::default()];
+        let ranges = vec![0..1];
+        let fin = Finish {
+            queue: Mutex::new((VecDeque::new(), false)),
+            more: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            ready: Mutex::new(vec![None]),
+            commit_next: AtomicUsize::new(0),
+            commit: Mutex::new(Commit { next: 0, out: super::Shared::default() }),
+            done_mu: Mutex::new(false),
+            all_done: Condvar::new(),
+            bodies: Bodies(bodies.as_mut_ptr()),
+            ranges: &ranges,
+            ns: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+        };
+        // Out-of-bounds chunk index triggers a panic inside `Finish::run`; `FailGuard` must mark `failed` and wake `drain`.
+        let bad_job = Job { c: 99, parts: vec![] };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fin.run(bad_job)));
+        assert!(res.is_err());
+        assert!(fin.failed.load(Ordering::SeqCst));
+        let _ = fin.drain();
     }
 }

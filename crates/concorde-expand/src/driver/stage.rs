@@ -40,14 +40,14 @@ struct LexedStage {
     out: concorde_lex::cpu::CpuLexOutput,
     map: Vec<u32>,
     shift_ctx: Vec<(u32, u32)>,
-    crate_sym: Option<u32>,
+    crate_syms: Vec<Option<u32>>,
 }
 
 /// Generated derived-body texts (`Expander::derived_texts`), ready to be concatenated and lexed on a background thread
 /// without contending on `Expander::pool`.
 pub struct DerivedTexts {
     which: Vec<usize>,
-    texts: Vec<String>,
+    texts: Vec<(String, std::borrow::Cow<'static, str>)>,
 }
 
 impl DerivedTexts {
@@ -64,6 +64,7 @@ pub struct DerivedLexed {
     n_texts: usize,
     bytes: Vec<u8>,
     fs: Vec<u32>,
+    crate_markers: Vec<std::borrow::Cow<'static, str>>,
     out: Option<concorde_lex::cpu::CpuLexOutput>,
     sym_known: Vec<Option<u32>>,
     unknowns: Vec<Vec<u32>>,
@@ -414,7 +415,8 @@ impl Expander {
         let groups = group_runs(&jobs, |j| j.0);
         const GROUP_BLOCK: usize = 32;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
-        let mut ordered: Vec<Option<Result<String, String>>> = (0..which.len()).map(|_| None).collect();
+        let mut ordered: Vec<Option<Result<(String, std::borrow::Cow<'static, str>), String>>> =
+            (0..which.len()).map(|_| None).collect();
         let ord_ptr = SyncSlotPtr::new(ordered.as_mut_ptr());
         self.par_each(n_blocks, groups.len(), |b| {
             let g_lo = b * GROUP_BLOCK;
@@ -431,7 +433,7 @@ impl Expander {
             }
         });
         // The first failure in leaf order, as the serial path would report it.
-        let mut texts: Vec<String> = Vec::with_capacity(which.len());
+        let mut texts: Vec<(String, std::borrow::Cow<'static, str>)> = Vec::with_capacity(which.len());
         for s in ordered {
             texts.push(s.expect("every text generated")?);
         }
@@ -448,6 +450,7 @@ impl Expander {
                 n_texts: 0,
                 bytes: vec![],
                 fs: vec![],
+                crate_markers: vec![],
                 out: None,
                 sym_known: vec![],
                 unknowns: vec![],
@@ -455,15 +458,15 @@ impl Expander {
         }
         let _span = concorde_cpu::trace::span("stage: derived bodies, lex");
         let n_texts = texts.len();
-        let mut bytes: Vec<u8> = Vec::with_capacity(texts.iter().map(|t| t.len()).sum());
+        let mut bytes: Vec<u8> = Vec::with_capacity(texts.iter().map(|(t, _)| t.len()).sum());
         let mut fs = Vec::with_capacity(n_texts + 1);
+        let mut crate_markers = Vec::with_capacity(n_texts);
         fs.push(0u32);
-        for t in &texts {
+        for (t, marker) in texts {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
+            crate_markers.push(marker);
         }
-        // Drop the per-body `String`s now on the background thread rather than on the critical path of `lex_derived`.
-        drop(texts);
         // Generated derive bodies are punctuation-dense (>0.33 tokens/byte vs normal Rust's ~0.25); size token
         // capacity at `bytes.len() / 2` so `lex_blocking_with` finishes in 1 pass instead of overflowing and re-lexing.
         let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
@@ -522,14 +525,14 @@ impl Expander {
             }
             unknowns
         };
-        Ok(DerivedLexed { which, n_texts, bytes, fs, out: Some(out), sym_known, unknowns })
+        Ok(DerivedLexed { which, n_texts, bytes, fs, crate_markers, out: Some(out), sym_known, unknowns })
     }
 
     /// Adds the derived bodies' text and new symbols in piece order (as `derive_body_tokens` does one body at a
     /// time) and prepares `LexedStage` so `write_pieces` writes tokens directly into `self.toks` with no intermediate
     /// copy. Sets the text and token range of each `Piece::Lexed`.
     fn lex_derived(&mut self, pieces: &mut [Piece], lexed: DerivedLexed) -> Result<Option<LexedStage>, String> {
-        let DerivedLexed { which, n_texts, bytes, fs, out, sym_known, unknowns } = lexed;
+        let DerivedLexed { which, n_texts, bytes, fs, crate_markers, out, sym_known, unknowns } = lexed;
         let Some(out) = out else { return Ok(None) };
         let n_syms = out.symbol_count();
         let mut map: Vec<u32> = (0..n_syms as u32).collect();
@@ -580,8 +583,18 @@ impl Expander {
                 add_run(&mut self.src, &mut shift_ctx, run_lo, n_texts);
             }
         }
-        let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
-        Ok(Some(LexedStage { out, map, shift_ctx, crate_sym }))
+        let default_crate_sym = self.syms.find(&self.src, crate::derive::DEFAULT_CRATE_MARKER.as_bytes());
+        let crate_syms: Vec<Option<u32>> = crate_markers
+            .iter()
+            .map(|m| {
+                if m == crate::derive::DEFAULT_CRATE_MARKER {
+                    default_crate_sym
+                } else {
+                    self.syms.find(&self.src, m.as_bytes())
+                }
+            })
+            .collect();
+        Ok(Some(LexedStage { out, map, shift_ctx, crate_syms }))
     }
 
     /// Writes every piece at `at[i]` (`total` tokens from the end of the buffer on), in parallel.
@@ -627,7 +640,7 @@ impl Expander {
                             }
                             cols.ctx.slice_mut(d, e).fill(c);
                             let map = &ls.map;
-                            let crate_sym = ls.crate_sym;
+                            let crate_sym = ls.crate_syms[text];
                             let dlo = cols.lo.slice_mut(d, e);
                             let dhi = cols.hi.slice_mut(d, e);
                             let daux = cols.aux.slice_mut(d, e);

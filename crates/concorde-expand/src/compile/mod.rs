@@ -49,6 +49,8 @@ pub(crate) struct Cx<'a> {
     pub classes: Vec<u32>,
     /// A definition written before edition 2021: `pat` is `pat_param` (no top-level `|`).
     pub pat_param: bool,
+    /// A definition written before edition 2024: `expr` is `expr_2021` (rejects `const { .. }` and `_`).
+    pub expr_2021: bool,
 }
 
 impl Cx<'_> {
@@ -74,7 +76,11 @@ impl Cx<'_> {
             let name = self.env.syms.text(self.env.src, t.aux[tok]);
             if let Some(p) = FRAG_NAMES.iter().position(|n| n.as_bytes() == name) {
                 let p = p as u32;
-                return Ok(if p == FK_PAT && self.pat_param { FK_PAT_PARAM } else { p });
+                return Ok(match p {
+                    FK_PAT if self.pat_param => FK_PAT_PARAM,
+                    FK_EXPR if self.expr_2021 => FK_EXPR_2021,
+                    _ => p,
+                });
             }
         }
         err(tok, "invalid fragment specifier")
@@ -105,6 +111,9 @@ impl Cx<'_> {
 /// 2021, where a `pat` fragment is `pat_param`, which stops at a top-level `|` (rustc reads the edition off the
 /// fragment specifier's span).
 pub const CF_PAT_PARAM: u32 = 1 << 17;
+/// Compile-time flag in `kind_flags` of `compile_macro` (not stored): the definition's tokens are of an edition before
+/// 2024, where an `expr` fragment is `expr_2021` (does not match `const { .. }` or `_`).
+pub const CF_EXPR_2021: u32 = 1 << 18;
 
 /// Where the rules of a definition are.
 #[derive(Clone)]
@@ -134,8 +143,9 @@ type Rule = (Tag, (usize, usize), Option<(usize, usize)>, (usize, usize));
 /// rules' matchers match as two groups, whatever delimiters the rule wrote.
 pub fn compile_macro(env: &Env, prog: &mut Program, rules: Rules, kind_flags: u32) -> R<u32> {
     let pat_param = kind_flags & CF_PAT_PARAM != 0;
-    let kind_flags = kind_flags & !CF_PAT_PARAM;
-    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], pat_param };
+    let expr_2021 = kind_flags & CF_EXPR_2021 != 0;
+    let kind_flags = kind_flags & !(CF_PAT_PARAM | CF_EXPR_2021);
+    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], pat_param, expr_2021 };
     let mut spans: Vec<Rule> = vec![];
     match rules {
         Rules::Single { args, body } => spans.push((Tag::Bang, args, None, body)),

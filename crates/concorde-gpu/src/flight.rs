@@ -177,6 +177,13 @@ pub(crate) fn live_is_empty() -> bool {
     lock(&FLIGHTS).live.is_empty()
 }
 
+/// Registers a keep-awake command buffer (`Awake`) only if this process already owns the GPU lock and is not
+/// releasing it; returns `None` immediately (without blocking on `flock`) otherwise.
+pub(crate) fn register_awake(cmd: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<u64> {
+    let commit = crate::guard::try_begin_awake_commit()?;
+    Some(register_with_guard(cmd, Vec::new(), "awake lease", None, true, commit))
+}
+
 /// Registers `cmd` (about to be committed): its scheduled and completed handlers fill in its record. Returns its id
 /// (what `guard::WaitWatch` names). `kernels` are the pipelines bound; a command buffer made outside `CommandBatch`
 /// has a `label`, its name in the timeline (the committing span's otherwise).
@@ -187,8 +194,19 @@ pub(crate) fn register(
     start: Option<&StartMark>,
 ) -> u64 {
     wait_for_room();
-    let _commit = crate::guard::begin_commit();
+    let commit = crate::guard::begin_commit();
     let is_awake = label == "awake lease";
+    register_with_guard(cmd, kernels, label, start, is_awake, commit)
+}
+
+fn register_with_guard(
+    cmd: &ProtocolObject<dyn MTLCommandBuffer>,
+    kernels: Vec<usize>,
+    label: &'static str,
+    start: Option<&StartMark>,
+    is_awake: bool,
+    _commit: crate::guard::CommitGuard,
+) -> u64 {
     if !is_awake && REAL_FLIGHTS.fetch_add(1, AcqRel) == 0 {
         crate::awake::pause_for_real_work();
     }

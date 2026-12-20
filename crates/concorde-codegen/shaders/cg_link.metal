@@ -129,7 +129,7 @@ inline uint bswap32(uint x) { return (rotate(x, 8u) & 0x00FF00FFu) | (rotate(x, 
 
 // One compression of the 16-word block in `w` (big-endian words, destroyed) into `h`. Fully unrolled so that the
 // working variables and the message schedule stay in registers.
-inline void sha_block(thread uint* h, thread uint* w) {
+__attribute__((always_inline)) inline void sha_block(thread uint* h, thread uint* w) {
     uint a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
 #pragma clang loop unroll(disable)
     for (uint grp = 0; grp < 4u; grp++) {

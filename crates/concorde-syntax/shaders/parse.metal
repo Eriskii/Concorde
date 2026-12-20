@@ -10,7 +10,7 @@ struct ParseParams {
     uint entry_pc[16];
 };
 
-inline bool alloc_rec(thread uint& cbase, thread uint& cleft, device atomic_uint* ctl, constant ParseParams& P,
+__attribute__((always_inline)) inline bool alloc_rec(thread uint& cbase, thread uint& cleft, device atomic_uint* ctl, constant ParseParams& P,
                       thread uint& rec) {
     if (cleft == 0) {
         uint ch = atomic_fetch_add_explicit(&ctl[CTL_CHUNK], 1u, memory_order_relaxed);
@@ -22,7 +22,7 @@ inline bool alloc_rec(thread uint& cbase, thread uint& cleft, device atomic_uint
 }
 
 // Class of the terminal at p through a register window of eight classes (one 8-byte load per eight tokens).
-inline uint cls_w(device const uchar* cls, thread ulong& win, thread uint& wbase, uint p, uint end) {
+__attribute__((always_inline)) inline uint cls_w(device const uchar* cls, thread ulong& win, thread uint& wbase, uint p, uint end) {
     if (p >= end) return C_EOF;
     uint off = p - wbase;
     if (off >= 8u) {

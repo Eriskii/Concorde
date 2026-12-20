@@ -253,31 +253,53 @@ pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) 
                 if !is_closed(tcx, from) {
                     return None;
                 }
+                if from == target {
+                    continue;
+                }
+                let thin_pointee = |pt: u32| {
+                    matches!(
+                        tcx.kind(pt),
+                        tk::INT
+                            | tk::UINT
+                            | tk::FLOAT
+                            | tk::BOOL
+                            | tk::CHAR
+                            | tk::PTR_CONST
+                            | tk::PTR_MUT
+                            | tk::REF
+                            | tk::REF_MUT
+                            | tk::FN_PTR
+                            | tk::ARRAY
+                            | tk::TUPLE
+                    )
+                };
                 let (fk, tk_) = (tcx.kind(from), tcx.kind(target));
-                match tk_ {
-                    tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR => {
-                        if !matches!(
-                            fk,
-                            tk::INT
-                                | tk::UINT
-                                | tk::FLOAT
-                                | tk::BOOL
-                                | tk::CHAR
-                                | tk::PTR_CONST
-                                | tk::PTR_MUT
-                                | tk::FN_PTR
-                        ) {
-                            return None;
-                        }
+                let ok = match tk_ {
+                    tk::BOOL => false,
+                    tk::CHAR => from == ty::UINT0,
+                    tk::FLOAT => matches!(fk, tk::INT | tk::UINT | tk::FLOAT),
+                    tk::INT | tk::UINT => {
+                        matches!(fk, tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::FN_PTR)
+                            || (matches!(fk, tk::PTR_CONST | tk::PTR_MUT) && thin_pointee(tcx.ent(from)[1]))
                     }
                     tk::PTR_CONST | tk::PTR_MUT => {
-                        let ok = matches!(fk, tk::INT | tk::UINT | tk::PTR_CONST | tk::PTR_MUT)
-                            || (matches!(fk, tk::REF | tk::REF_MUT) && tcx.kind(tcx.ent(from)[1]) != tk::ARRAY);
-                        if !ok {
-                            return None;
+                        let tp = tcx.ent(target)[1];
+                        match fk {
+                            tk::INT | tk::UINT => thin_pointee(tp),
+                            tk::PTR_CONST | tk::PTR_MUT => {
+                                let fp = tcx.ent(from)[1];
+                                fp == tp || (thin_pointee(fp) && thin_pointee(tp))
+                            }
+                            tk::REF | tk::REF_MUT => {
+                                !(fk == tk::REF && tk_ == tk::PTR_MUT) && tcx.ent(from)[1] == tp
+                            }
+                            _ => false,
                         }
                     }
-                    _ => return None,
+                    _ => false,
+                };
+                if !ok {
+                    return None;
                 }
             }
         }
@@ -316,4 +338,64 @@ pub fn finish_body(tcx: &mut Tcx, body: &Body, packed: &PackedBody, res: &PRes) 
     }
 
     Some(tb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::punify_metal::PIn;
+    use crate::gpu2::co_check::PackedBody;
+    use crate::test_util::base_tcx;
+
+    #[test]
+    fn post_check_cast_rejects_invalid_casts() {
+        let mut tcx = base_tcx();
+        let (u8_ty, i32_ty, f32_ty, f64_ty) = (ty::UINT0, ty::INT0 + 2, ty::FLOAT0 + 1, ty::FLOAT0 + 2);
+        let r_i32 = tcx.mk(tk::REF, i32_ty, 0);
+        let rm_i32 = tcx.mk(tk::REF_MUT, i32_ty, 0);
+        let pc_i32 = tcx.mk(tk::PTR_CONST, i32_ty, 0);
+        let pm_i32 = tcx.mk(tk::PTR_MUT, i32_ty, 0);
+        let pc_u8 = tcx.mk(tk::PTR_CONST, u8_ty, 0);
+
+        let body = Body {
+            def: 1,
+            kind: vec![k::E_TUPLE],
+            parent: vec![crate::ast::NONE],
+            size: vec![1],
+            ..Default::default()
+        };
+        let res = PRes { ivar: vec![], marked: vec![], cpu: false };
+
+        for (from, target, expect_some) in [
+            (ty::BOOL, f64_ty, false),
+            (ty::CHAR, f64_ty, false),
+            (f32_ty, ty::BOOL, false),
+            (f32_ty, ty::CHAR, false),
+            (i32_ty, ty::BOOL, false),
+            (i32_ty, ty::CHAR, false),
+            (pc_u8, f64_ty, false),
+            (r_i32, pm_i32, false),
+            (r_i32, pc_u8, false),
+            (u8_ty, ty::CHAR, true),
+            (i32_ty, f64_ty, true),
+            (r_i32, pc_i32, true),
+            (rm_i32, pm_i32, true),
+            (rm_i32, pc_i32, true),
+        ] {
+            let packed = PackedBody {
+                drain: PIn { ivar: vec![], pairs: vec![], n_bodies: 1 },
+                class: vec![],
+                v_ty: vec![from],
+                pexp_var: vec![UNSET],
+                bm: vec![0],
+                params: vec![],
+                ret: ty::UNIT,
+                callees: vec![],
+                coercions: vec![],
+                checks: vec![PostCheck::Cast { from_node: 0, target }],
+            };
+            let got = finish_body(&mut tcx, &body, &packed, &res);
+            assert_eq!(got.is_some(), expect_some, "PostCheck::Cast mismatch for {from} as {target}");
+        }
+    }
 }

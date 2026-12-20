@@ -75,7 +75,7 @@ inline RangeResult lex_range(thread const Src& s, thread const Emit& e, uint4 st
 
 // Where lexing of a file starts: after a UTF-8 BOM, and after a shebang line. `s.ce` bounds how far the prologue may
 // scan; sets `fuel_hit` if the prologue runs past `s.ce` before the file ends.
-inline uint file_prologue(thread const Src& s, uint a, thread bool& fuel_hit) {
+__attribute__((always_inline)) inline uint file_prologue(thread const Src& s, uint a, thread bool& fuel_hit) {
     uint p = a;
     if (a + 3u <= s.fe && s.b[a] == 0xEFu && s.b[a + 1u] == 0xBBu && s.b[a + 2u] == 0xBFu) p += 3u;
     if (rd(s, p) == '#' && rd(s, p + 1u) == '!') {

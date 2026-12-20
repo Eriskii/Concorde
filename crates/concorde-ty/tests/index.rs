@@ -150,3 +150,87 @@ fn index_matches_host_recomputation() {
     }
     let _ = dk::IMPL;
 }
+
+/// Regression for P0 #12 (`shaders/index.metal::header_ge` on `TK_FN_PTR`):
+/// `TK_FN_PTR` list slot 0 stores a packed `(abi << 8) | safety` header word, NOT a `TyId`. Reading `ents[pool[pl]]`
+/// on an ABI-bearing fn pointer (e.g. `extern "system-unwind" fn(u32)` -> header `20 << 8 = 5120`) previously read
+/// out-of-bounds past `ents` on small crates and failed to reject ABI/safety mismatches during specialization.
+#[test]
+fn fn_ptr_header_ge_checks_abi_and_safety() {
+    const SRC: &str = r#"
+pub trait Tr {
+    fn f();
+}
+impl<T> Tr for fn(T) {
+    default fn f() {}
+}
+impl Tr for fn(u32) {
+    fn f() {}
+}
+impl Tr for unsafe fn(u32) {
+    fn f() {}
+}
+impl<T> Tr for extern "C" fn(T) {
+    default fn f() {}
+}
+impl Tr for extern "C" fn(u32) {
+    fn f() {}
+}
+impl Tr for extern "system-unwind" fn(u32) {
+    fn f() {}
+}
+"#;
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("concorde-ty-index-fn-ptr");
+    let w = World::new(vec![concorde_resolve::harness::write_crate(&dir, "fnptr_spec", &[("lib.rs", SRC)], 2021, &[])])
+        .unwrap();
+    let l = w.lower().unwrap();
+    assert_eq!(l.status.as_slice()[0], 0, "lowering overflowed");
+
+    let ix = &l.index;
+    let ni = ix.n_impls.as_slice()[0] as usize;
+    assert_eq!(ni, 6, "expected 6 fn-ptr impls");
+    let r0 = ix.irec0.as_slice();
+    let v = l.interner.view();
+
+    // Identify each impl by its lowered self-type header word `(abi << 8) | safety` and whether its arg is generic.
+    let find = |abi: u32, unsafe_flag: u32, concrete: bool| -> usize {
+        (0..ni)
+            .find(|&i| {
+                let e = v.ty(r0[i][2]);
+                if e.kind != tk::FN_PTR {
+                    return false;
+                }
+                let list = v.list(e.a);
+                let hdr = list[0];
+                let arg_is_u32 = list.len() >= 3 && v.ty(list[1]).kind == tk::UINT;
+                hdr == ((abi << 8) | unsafe_flag) && arg_is_u32 == concrete
+            })
+            .unwrap_or_else(|| panic!("missing fn-ptr impl abi={abi} unsafe={unsafe_flag} concrete={concrete}"))
+    };
+
+    let gen_rust = find(0, 0, false);
+    let con_rust = find(0, 0, true);
+    let con_unsafe = find(0, 1, true);
+    let gen_c = find(1, 0, false);
+    let con_c = find(1, 0, true);
+    // `extern "system-unwind"` has ABI code >= 18 -> header word >= 4608, well past `ents.len()` on this tiny crate.
+    let con_sys_unwind = (0..ni)
+        .find(|&i| {
+            let e = v.ty(r0[i][2]);
+            e.kind == tk::FN_PTR && (v.list(e.a)[0] >> 8) > 10
+        })
+        .expect("missing extern \"system-unwind\" fn-ptr impl");
+    let n_live_types = l.interner.ctl.as_slice()[0] as usize;
+    assert!(
+        v.list(v.ty(r0[con_sys_unwind][2]).a)[0] as usize > n_live_types,
+        "test must exercise header word > live type count ({n_live_types}) to catch invalid ents[hdr] reads"
+    );
+
+    let sp = ix.spec_parent.as_slice();
+    assert_eq!(sp[gen_rust], NONE, "generic fn(T) has no parent");
+    assert_eq!(sp[con_rust], gen_rust as u32, "fn(u32) specializes fn(T)");
+    assert_eq!(sp[con_unsafe], NONE, "unsafe fn(u32) must NOT specialize safe fn(T)");
+    assert_eq!(sp[gen_c], NONE, "extern \"C\" fn(T) has no parent");
+    assert_eq!(sp[con_c], gen_c as u32, "extern \"C\" fn(u32) specializes extern \"C\" fn(T)");
+    assert_eq!(sp[con_sys_unwind], NONE, "extern \"system-unwind\" fn(u32) must NOT specialize fn(T) or extern \"C\" fn(T)");
+}

@@ -67,7 +67,7 @@ impl MetalContext {
         if !offset.is_multiple_of(page_size() as u64) {
             return Err(format!("map_file_region: offset {offset} is not page aligned"));
         }
-        if offset + len as u64 > file_len {
+        if offset.checked_add(len as u64).is_none_or(|end| end > file_len) {
             return Err(format!("map_file_region: region {offset}+{len} exceeds file length {file_len}"));
         }
         self.map_file_region_of(&file, offset, len, path)
@@ -84,13 +84,13 @@ impl MetalContext {
         if ptr == libc::MAP_FAILED {
             return Err(format!("mmap {}: {}", path.display(), std::io::Error::last_os_error()));
         }
-        self.wrap_mapping(ptr, map_len, len)
+        self.wrap_mapping(ptr, map_len, len, true)
     }
 
     /// Wraps an existing page-aligned mapping; unmaps it (also on failure).
-    fn wrap_mapping(&self, ptr: *mut c_void, map_len: usize, len: usize) -> Result<GpuBuffer<u8>, String> {
+    fn wrap_mapping(&self, ptr: *mut c_void, map_len: usize, len: usize, read_only: bool) -> Result<GpuBuffer<u8>, String> {
         let raw = self.wrap_raw(ptr, map_len, Mapping { ptr, len: map_len })?;
-        Ok(GpuBuffer::from_raw(raw, len))
+        Ok(if read_only { GpuBuffer::from_raw_ro(raw, len) } else { GpuBuffer::from_raw(raw, len) })
     }
 
     /// Creates (or truncates) `path`, sizes it to at least `capacity` bytes, and maps it read-write and shared, so
@@ -119,7 +119,7 @@ impl MetalContext {
         if ptr == libc::MAP_FAILED {
             return Err(format!("mmap {}: {}", path.display(), std::io::Error::last_os_error()));
         }
-        let buffer = self.wrap_mapping(ptr, map_len, capacity)?;
+        let buffer = self.wrap_mapping(ptr, map_len, capacity, false)?;
         Ok(OutputFile { buffer, file, path: path.to_path_buf() })
     }
 }

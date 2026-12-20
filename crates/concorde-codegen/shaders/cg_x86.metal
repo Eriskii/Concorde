@@ -382,7 +382,7 @@ inline ulong x86_plus_addend(uint p) {
     return (p == 1u) ? 1ul : (p == 2u) ? 2ul : (p == 3u) ? 4ul : (p == 4u) ? 8ul : 0ul;
 }
 
-inline ulong x86_first_vm(uint id, device const uint* first, uint n, device const uint* op_byte_off,
+__attribute__((always_inline)) inline ulong x86_first_vm(uint id, device const uint* first, uint n, device const uint* op_byte_off,
                           uint n_ops, ulong text_vm, thread bool& bad_id) {
     if (id >= n) { bad_id = true; return 0ul; }
     uint o = first[id];
@@ -390,7 +390,7 @@ inline ulong x86_first_vm(uint id, device const uint* first, uint n, device cons
     return text_vm + ulong(op_byte_off[o]);
 }
 
-inline ulong x86_src_value(uint src, X86Op op, device const uint* op_byte_off, device const uint* block_first,
+__attribute__((always_inline)) inline ulong x86_src_value(uint src, X86Op op, device const uint* op_byte_off, device const uint* block_first,
                            device const uint* func_first, device const ulong* L, uint4 counts, thread bool& bad_id) {
     uint id = src & 15u;
     ulong v = 0ul;
@@ -423,11 +423,11 @@ struct DBuf {
     uint          n;
 };
 
-inline void db_put(thread DBuf& d, uchar v) {
+__attribute__((always_inline)) inline void db_put(thread DBuf& d, uchar v) {
     if (d.out != nullptr) d.out[d.n] = v;
     d.n++;
 }
-inline void db_u32(thread DBuf& d, uint v) {
+__attribute__((always_inline)) inline void db_u32(thread DBuf& d, uint v) {
     if (d.out != nullptr) {
         d.out[d.n]      = uchar(v & 0xFFu);
         d.out[d.n + 1u] = uchar((v >> 8) & 0xFFu);
@@ -436,18 +436,18 @@ inline void db_u32(thread DBuf& d, uint v) {
     }
     d.n += 4u;
 }
-inline void db_u64(thread DBuf& d, ulong v) {
+__attribute__((always_inline)) inline void db_u64(thread DBuf& d, ulong v) {
     db_u32(d, uint(v & 0xFFFFFFFFul));
     db_u32(d, uint(v >> 32));
 }
-inline void db_rex(thread DBuf& d, bool w, uint r, uint x, uint b, bool force) {
+__attribute__((always_inline)) inline void db_rex(thread DBuf& d, bool w, uint r, uint x, uint b, bool force) {
     uint v = 0x40u | (w ? 8u : 0u) | (((r >> 3) & 1u) << 2) | (((x >> 3) & 1u) << 1) | ((b >> 3) & 1u);
     if (v != 0x40u || force) db_put(d, uchar(v));
 }
-inline void db_modrm_rr(thread DBuf& d, uint reg, uint rm) {
+__attribute__((always_inline)) inline void db_modrm_rr(thread DBuf& d, uint reg, uint rm) {
     db_put(d, uchar(0xC0u | ((reg & 7u) << 3) | (rm & 7u)));
 }
-inline void db_mem_disp(thread DBuf& d, uint reg, uint base, int disp) {
+__attribute__((always_inline)) inline void db_mem_disp(thread DBuf& d, uint reg, uint base, int disp) {
     uint r3 = reg & 7u, b3 = base & 7u;
     if (disp == 0 && b3 != 5u) {
         db_put(d, uchar((r3 << 3) | b3));
@@ -462,7 +462,7 @@ inline void db_mem_disp(thread DBuf& d, uint reg, uint base, int disp) {
         db_u32(d, uint(disp));
     }
 }
-inline void db_mem_idx(thread DBuf& d, uint reg, uint base, uint idx, uint scale) {
+__attribute__((always_inline)) inline void db_mem_idx(thread DBuf& d, uint reg, uint base, uint idx, uint scale) {
     uint r3 = reg & 7u, b3 = base & 7u, i3 = idx & 7u;
     uchar sib = uchar((scale << 6) | (i3 << 3) | b3);
     if (b3 == 5u) {
@@ -474,13 +474,13 @@ inline void db_mem_idx(thread DBuf& d, uint reg, uint base, uint idx, uint scale
         db_put(d, sib);
     }
 }
-inline void db_mov_copy(thread DBuf& d, uint dst, uint src, uint sz) {
+__attribute__((always_inline)) inline void db_mov_copy(thread DBuf& d, uint dst, uint src, uint sz) {
     if (dst == src) return;
     db_rex(d, sz == 8u, src, 0u, dst, false);
     db_put(d, 0x89u);
     db_modrm_rr(d, src, dst);
 }
-inline void db_mov_zext(thread DBuf& d, uint dst, uint src, uint sz) {
+__attribute__((always_inline)) inline void db_mov_zext(thread DBuf& d, uint dst, uint src, uint sz) {
     if (sz == 1u) {
         db_rex(d, false, dst, 0u, src, src >= 4u);
         db_put(d, 0x0Fu); db_put(d, 0xB6u); db_modrm_rr(d, dst, src);
@@ -495,7 +495,7 @@ inline void db_mov_zext(thread DBuf& d, uint dst, uint src, uint sz) {
         db_put(d, 0x89u); db_modrm_rr(d, src, dst);
     }
 }
-inline void db_mov_sext(thread DBuf& d, uint dst, uint src, uint src_sz, bool w64) {
+__attribute__((always_inline)) inline void db_mov_sext(thread DBuf& d, uint dst, uint src, uint src_sz, bool w64) {
     if (src_sz == 1u) {
         db_rex(d, w64, dst, 0u, src, src >= 4u);
         db_put(d, 0x0Fu); db_put(d, 0xBEu); db_modrm_rr(d, dst, src);
@@ -507,7 +507,7 @@ inline void db_mov_sext(thread DBuf& d, uint dst, uint src, uint src_sz, bool w6
         db_put(d, 0x63u); db_modrm_rr(d, dst, src);
     }
 }
-inline void db_load_mem(thread DBuf& d, uint dst, uint base, int disp, uint sz) {
+__attribute__((always_inline)) inline void db_load_mem(thread DBuf& d, uint dst, uint base, int disp, uint sz) {
     if (sz == 1u) {
         db_rex(d, false, dst, 0u, base, false);
         db_put(d, 0x0Fu); db_put(d, 0xB6u); db_mem_disp(d, dst, base, disp);
@@ -522,7 +522,7 @@ inline void db_load_mem(thread DBuf& d, uint dst, uint base, int disp, uint sz) 
         db_put(d, 0x8Bu); db_mem_disp(d, dst, base, disp);
     }
 }
-inline void db_store_mem(thread DBuf& d, uint src, uint base, int disp, uint sz) {
+__attribute__((always_inline)) inline void db_store_mem(thread DBuf& d, uint src, uint base, int disp, uint sz) {
     if (sz == 1u) {
         db_rex(d, false, src, 0u, base, src >= 4u);
         db_put(d, 0x88u); db_mem_disp(d, src, base, disp);
@@ -538,7 +538,7 @@ inline void db_store_mem(thread DBuf& d, uint src, uint base, int disp, uint sz)
         db_put(d, 0x89u); db_mem_disp(d, src, base, disp);
     }
 }
-inline void db_load_idx(thread DBuf& d, uint dst, uint base, uint idx, uint scale, uint sz) {
+__attribute__((always_inline)) inline void db_load_idx(thread DBuf& d, uint dst, uint base, uint idx, uint scale, uint sz) {
     if (sz == 1u) {
         db_rex(d, false, dst, idx, base, false);
         db_put(d, 0x0Fu); db_put(d, 0xB6u); db_mem_idx(d, dst, base, idx, scale);
@@ -553,7 +553,7 @@ inline void db_load_idx(thread DBuf& d, uint dst, uint base, uint idx, uint scal
         db_put(d, 0x8Bu); db_mem_idx(d, dst, base, idx, scale);
     }
 }
-inline void db_store_idx(thread DBuf& d, uint src, uint base, uint idx, uint scale, uint sz) {
+__attribute__((always_inline)) inline void db_store_idx(thread DBuf& d, uint src, uint base, uint idx, uint scale, uint sz) {
     if (sz == 1u) {
         db_rex(d, false, src, idx, base, src >= 4u);
         db_put(d, 0x88u); db_mem_idx(d, src, base, idx, scale);
@@ -569,7 +569,7 @@ inline void db_store_idx(thread DBuf& d, uint src, uint base, uint idx, uint sca
         db_put(d, 0x89u); db_mem_idx(d, src, base, idx, scale);
     }
 }
-inline void db_imm_const(thread DBuf& d, uint dst, ulong raw, uint sz) {
+__attribute__((always_inline)) inline void db_imm_const(thread DBuf& d, uint dst, ulong raw, uint sz) {
     ulong v = (sz == 1u) ? (raw & 0xFFul) : (sz == 2u) ? (raw & 0xFFFFul) : (sz == 4u) ? (raw & 0xFFFFFFFFul) : raw;
     if (v == 0ul) {
         db_rex(d, false, dst, 0u, dst, false);
@@ -590,12 +590,12 @@ inline void db_imm_const(thread DBuf& d, uint dst, ulong raw, uint sz) {
         db_u64(d, v);
     }
 }
-inline void db_alu_rr(thread DBuf& d, uchar op32, uint dst, uint src, bool w64) {
+__attribute__((always_inline)) inline void db_alu_rr(thread DBuf& d, uchar op32, uint dst, uint src, bool w64) {
     db_rex(d, w64, src, 0u, dst, false);
     db_put(d, op32);
     db_modrm_rr(d, src, dst);
 }
-inline void db_alu_ri(thread DBuf& d, uint ext, uint dst, uint imm, bool w64) {
+__attribute__((always_inline)) inline void db_alu_ri(thread DBuf& d, uint ext, uint dst, uint imm, bool w64) {
     db_rex(d, w64, 0u, 0u, dst, false);
     if (imm <= 127u) {
         db_put(d, 0x83u);
@@ -607,7 +607,7 @@ inline void db_alu_ri(thread DBuf& d, uint ext, uint dst, uint imm, bool w64) {
         db_u32(d, imm);
     }
 }
-inline void db_cmp_exact(thread DBuf& d, uint lhs, uint rhs, uint sz) {
+__attribute__((always_inline)) inline void db_cmp_exact(thread DBuf& d, uint lhs, uint rhs, uint sz) {
     if (sz == 1u) {
         db_rex(d, false, rhs, 0u, lhs, lhs >= 4u || rhs >= 4u);
         db_put(d, 0x38u); db_modrm_rr(d, rhs, lhs);
@@ -623,7 +623,7 @@ inline void db_cmp_exact(thread DBuf& d, uint lhs, uint rhs, uint sz) {
         db_put(d, 0x39u); db_modrm_rr(d, rhs, lhs);
     }
 }
-inline void db_shift_ri(thread DBuf& d, uint ext, uint dst, uint amt, bool w64) {
+__attribute__((always_inline)) inline void db_shift_ri(thread DBuf& d, uint ext, uint dst, uint amt, bool w64) {
     db_rex(d, w64, 0u, 0u, dst, false);
     if (amt == 1u) {
         db_put(d, 0xD1u); db_modrm_rr(d, ext, dst);
@@ -631,13 +631,13 @@ inline void db_shift_ri(thread DBuf& d, uint ext, uint dst, uint amt, bool w64) 
         db_put(d, 0xC1u); db_modrm_rr(d, ext, dst); db_put(d, uchar(amt));
     }
 }
-inline void db_setcc_zext(thread DBuf& d, uint cc, uint dst) {
+__attribute__((always_inline)) inline void db_setcc_zext(thread DBuf& d, uint cc, uint dst) {
     db_rex(d, false, 0u, 0u, dst, dst >= 4u);
     db_put(d, 0x0Fu); db_put(d, uchar(0x90u | cc)); db_modrm_rr(d, 0u, dst);
     db_rex(d, false, dst, 0u, dst, dst >= 4u);
     db_put(d, 0x0Fu); db_put(d, 0xB6u); db_modrm_rr(d, dst, dst);
 }
-inline void db_rel32_hole(thread DBuf& d, ulong target, ulong pc0, bool do_patch, thread bool& bad) {
+__attribute__((always_inline)) inline void db_rel32_hole(thread DBuf& d, ulong target, ulong pc0, bool do_patch, thread bool& bad) {
     if (do_patch) {
         ulong pc_next = pc0 + ulong(d.n) + 4ul;
         long rel = long(target) - long(pc_next);
@@ -647,7 +647,7 @@ inline void db_rel32_hole(thread DBuf& d, ulong target, ulong pc0, bool do_patch
         db_u32(d, 0u);
     }
 }
-inline void db_epilogue(thread DBuf& d, uint n_saved) {
+__attribute__((always_inline)) inline void db_epilogue(thread DBuf& d, uint n_saved) {
     const uint SAVED[5] = { 3u, 12u, 13u, 14u, 15u };
     for (uint i = 0u; i < n_saved; i++) {
         uint r = SAVED[i];
@@ -673,7 +673,7 @@ inline uint x86_cmp_cc(uint code) {
 }
 
 // Returns true if emitted directly into `db` (skipping the stack stencil).
-inline bool x86_try_direct(
+__attribute__((always_inline)) inline bool x86_try_direct(
     X86Op op, bool do_patch, ulong pc0,
     device const uint* op_byte_off, device const uint* block_first, device const uint* func_first,
     device const ulong* L, uint4 counts,

@@ -12,7 +12,7 @@ inline bool queue_chunk(device uint4* uq, device atomic_uint* ctl, uint unit_cap
 }
 
 // Skips the type after `as` starting at p (only as much as can hide a comma: `Vec<A, B>`, `fn(A, B)`), returns its end.
-inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end,
+__attribute__((always_inline)) inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end,
                            thread GpuFuel& gf) {
     for (;;) {
         if (!fuel_take(gf)) return p;
@@ -61,7 +61,7 @@ inline bool ends_operand(uint c) {
 // closure parameter lists and qualified paths are consumed whole so a comma inside them is never taken as a
 // separator. `prev_op`: the previous item ended an operand. Returns the new position; stops without consuming
 // when it sees a depth-0 COMMA.
-inline uint scan_expr_item(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p,
+__attribute__((always_inline)) inline uint scan_expr_item(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p,
                            uint end, thread bool& prev_op, thread GpuFuel& gf) {
     uint c = cls[p];
     if (is_open_c(c)) { prev_op = true; return tm[p] + 1; }
@@ -92,7 +92,7 @@ inline uint scan_expr_item(device const uchar* cls, device const uint* tm, threa
 // kind 0: statements (cut after a depth-0 `;`, or after a `{..}` group that is followed by a token that can only
 // start a new statement); 1: comma separated expressions; 2: match arms; 3: struct literal fields.
 // Returns the number of cuts, or SPLIT_ABORT. With `emit`, queues the chunks (and sets `overflow` on queue overflow).
-inline uint scan_cuts(uint kind, device const uchar* cls, device const uint* tm, threadgroup const uint* sets,
+__attribute__((always_inline)) inline uint scan_cuts(uint kind, device const uchar* cls, device const uint* tm, threadgroup const uint* sets,
                       uint pos, uint end, uint par, uint chunk, device uint4* uq, device atomic_uint* ctl,
                       uint unit_cap, bool emit, thread bool& overflow, thread GpuFuel& gf) {
     uint entry = ENTRY_STMTS + kind;
@@ -145,7 +145,7 @@ inline uint scan_cuts(uint kind, device const uchar* cls, device const uint* tm,
 // The rest of an `if` chain starting at the `else` at pos: returns the end of the chain, or `pos` if it cannot be
 // found for sure (a condition containing a block-like token could hide the block's `{`). With `emit`, queues the
 // branches (each starts at `else`) as chunks of about `chunk` tokens.
-inline uint scan_else_chain(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos,
+__attribute__((always_inline)) inline uint scan_else_chain(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos,
                             uint end, uint par, uint chunk, device uint4* uq, device atomic_uint* ctl, uint unit_cap,
                             bool emit, thread bool& overflow, thread uint& cuts, thread GpuFuel& gf) {
     uint p = pos, cs = pos;

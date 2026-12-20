@@ -11,7 +11,7 @@ inline ulong plus_addend(uint p) {
 
 // The address of the first op of entry `id` of `first` (a block or function table of `n` entries); a bad id sets
 // `bad_id` and gives 0.
-inline ulong first_addr(uint id, device const uint* first, uint n, device const uint* op_off, uint n_ops, ulong text_vm,
+__attribute__((always_inline)) inline ulong first_addr(uint id, device const uint* first, uint n, device const uint* op_off, uint n_ops, ulong text_vm,
                         thread bool& bad_id) {
     if (id >= n) { bad_id = true; return 0ul; }
     uint o = first[id];
@@ -19,7 +19,7 @@ inline ulong first_addr(uint id, device const uint* first, uint n, device const 
     return text_vm + 4ul * op_off[o];
 }
 
-inline ulong src_value(uint src, Op op, device const uint* op_off, device const uint* block_first,
+__attribute__((always_inline)) inline ulong src_value(uint src, Op op, device const uint* op_off, device const uint* block_first,
                        device const uint* func_first, device const ulong* L, uint3 counts, thread bool& bad_id) {
     uint id = src & 15u;
     ulong v = 0;
@@ -42,7 +42,7 @@ inline ulong src_value(uint src, Op op, device const uint* op_off, device const 
     return v + plus_addend((src >> 4) & 15u);
 }
 
-inline uint patch_word(uint w, uint kind, ulong v, ulong pc, thread bool& bad) {
+__attribute__((always_inline)) inline uint patch_word(uint w, uint kind, ulong v, ulong pc, thread bool& bad) {
     if (kind >= K_LDST0 && kind <= K_LDST4) {
         uint s = kind - K_LDST0;
         if ((v & ((1ul << s) - 1ul)) != 0ul || (v >> s) >= 4096ul) bad = true;

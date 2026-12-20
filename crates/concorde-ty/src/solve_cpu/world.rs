@@ -5,6 +5,18 @@
 use super::consts::LANG;
 use super::tcx::FxMap;
 use crate::consts::NONE;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic per-instance identity for `World` (prevents `SharedGoalCache` pointer-reuse ABA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorldId(pub(crate) u64);
+
+impl Default for WorldId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        WorldId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefInfo {
@@ -42,6 +54,7 @@ pub struct ImplRec {
 
 #[derive(Default)]
 pub struct World {
+    pub(crate) id: WorldId,
     pub defs: Vec<DefInfo>,
     pub gen_total: Vec<u32>,
     pub gen_own: Vec<u32>,

@@ -96,6 +96,9 @@ pub struct SharedCache {
     all_drop_adts: OnceLock<FxMap<u32, ()>>,
     unsafe_cell: OnceLock<Option<u32>>,
     sym_promotable: OnceLock<Option<u32>>,
+    pin_adt: OnceLock<Option<u32>>,
+    use_cloned_trait: OnceLock<Option<u32>>,
+    use_cloned_adts: OnceLock<FxMap<u32, ()>>,
 }
 
 static SHARED_CACHE: Mutex<Option<Arc<SharedCache>>> = Mutex::new(None);
@@ -125,6 +128,9 @@ impl SharedCache {
             all_drop_adts: OnceLock::new(),
             unsafe_cell: OnceLock::new(),
             sym_promotable: OnceLock::new(),
+            pin_adt: OnceLock::new(),
+            use_cloned_trait: OnceLock::new(),
+            use_cloned_adts: OnceLock::new(),
         }
     }
 
@@ -286,6 +292,38 @@ impl SharedCache {
             .sym_promotable
             .get_or_init(|| cx.f.syms.iter().position(|s| s == "rustc_promotable").map(|i| i as u32))
     }
+
+    #[inline]
+    pub fn pin_adt(&self, cx: &Cx<'_>) -> Option<u32> {
+        *self.pin_adt.get_or_init(|| cx.f.def("core::pin::Pin"))
+    }
+
+    #[inline]
+    pub fn use_cloned_trait(&self, cx: &Cx<'_>) -> Option<u32> {
+        *self.use_cloned_trait.get_or_init(|| cx.f.def("core::clone::UseCloned"))
+    }
+
+    #[inline]
+    pub fn use_cloned_adts(&self, cx: &Cx<'_>) -> &FxMap<u32, ()> {
+        self.use_cloned_adts.get_or_init(|| {
+            let mut m = FxMap::default();
+            let Some(tr) = self.use_cloned_trait(cx) else { return m };
+            if let Some(&seg) = cx.w.tseg.get(tr as usize)
+                && seg[0] < seg[2]
+                && (seg[2] as usize) <= cx.w.tent.len()
+            {
+                for entry in &cx.w.tent[seg[0] as usize..seg[2] as usize] {
+                    let st = cx.w.impls[entry[2] as usize].self_ty;
+                    if let Some(&e) = cx.tys.ents.get(st as usize)
+                        && e[0] == tk::ADT
+                    {
+                        m.insert(e[1], ());
+                    }
+                }
+            }
+            m
+        })
+    }
 }
 
 /// An evaluated expression before it is consumed: a place, a value (its value id, or NONE when it carries no loans),
@@ -350,8 +388,9 @@ pub(crate) struct B<'a, 'c> {
     /// Initializer expression of the innermost enclosing `STMT_LET` (`NONE` when outside one), for temporary lifetime
     /// extension checks.
     pub let_init: u32,
-    /// True while binding a `super let` (`k::F_SUPER`): bindings and extended temporaries live in the parent scope.
-    pub super_let: bool,
+    /// Target `scope_marks` index for `super let` bindings (`k::F_SUPER`): bindings and nested `super let`s hoist to
+    /// the enclosing parent scope (`None` outside a `super let`).
+    pub super_scope: Option<usize>,
     pub errors: Vec<crate::Error>,
     pub edition_2024: bool,
     /// The default binding mode while binding a pattern: 0 by value, 1 `ref`, 2 `ref mut`.
@@ -401,7 +440,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
     }
     if !tb.callee.is_empty() {
         for &(d, _) in tb.callee.values() {
-            if d == cx.fn_calls[0] || d == cx.fn_calls[1] {
+            if d == cx.fn_calls[0] || d == cx.fn_calls[1] || d == cx.fn_calls[3] || d == cx.fn_calls[4] {
                 return false;
             }
         }
@@ -645,6 +684,25 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
 }
 
 pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec<crate::Error>, Gave> {
+    build_with(cx, tb, sc, None)
+}
+
+/// Builds the borrowck IR for closure / `async` / `gen` block `ci` inside `tb.closures`.
+pub fn build_closure(
+    cx: &Cx<'_>,
+    tb: &TypedBody,
+    ci: usize,
+    sc: &mut crate::Scratch,
+) -> Result<Vec<crate::Error>, Gave> {
+    build_with(cx, tb, sc, Some(ci))
+}
+
+fn build_with(
+    cx: &Cx<'_>,
+    tb: &TypedBody,
+    sc: &mut crate::Scratch,
+    closure: Option<usize>,
+) -> Result<Vec<crate::Error>, Gave> {
     sc.ir.clear();
     SharedCache::ensure_slot(cx, &mut sc.shared);
     let shared: &SharedCache = sc.shared.as_deref().unwrap();
@@ -704,12 +762,15 @@ pub fn build(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) -> Result<Vec
         reachable: true,
         k: keep,
         let_init: NONE,
-        super_let: false,
+        super_scope: None,
         errors: vec![],
         edition_2024,
         dbm: 0,
     };
-    let r = b.body();
+    let r = match closure {
+        Some(ci) => b.closure_body(ci),
+        None => b.body(),
+    };
     let errors = std::mem::take(&mut b.errors);
     for &n in &b.k.local_dirty {
         b.k.local_of[n as usize] = NONE;
@@ -1393,10 +1454,14 @@ impl B<'_, '_> {
     }
 
     pub fn declare(&mut self, l: u32) {
-        if self.super_let && self.k.scope_marks.len() > 2 {
-            let pos = *self.k.scope_marks.last().unwrap();
+        if let Some(d) = self.super_scope
+            && d < self.k.scope_marks.len()
+        {
+            let pos = self.k.scope_marks[d];
             self.k.scope_locals.insert(pos, l);
-            *self.k.scope_marks.last_mut().unwrap() += 1;
+            for m in &mut self.k.scope_marks[d..] {
+                *m += 1;
+            }
         } else if !self.k.scope_marks.is_empty() {
             self.k.scope_locals.push(l);
         }
@@ -1454,6 +1519,24 @@ impl B<'_, '_> {
 
     // ---- the body
 
+    fn finish_body(&mut self, v: u32, tail_node: u32, exit_node: u32) {
+        if self.reachable {
+            let rv = self.ir.ret_val;
+            self.merge_into(v, rv, tail_node);
+        }
+        self.goto(self.ir.exit);
+        // The exit: every local dies, the return place and the parameters are used (their regions outlive the body).
+        self.cur = self.ir.exit;
+        self.reachable = true;
+        self.kill_from(0, exit_node);
+        let rv = self.ir.ret_val;
+        self.use_val(rv, exit_node);
+        for i in 0..self.ir.param_vals.len() {
+            let pv = self.ir.param_vals[i];
+            self.use_val(pv, exit_node);
+        }
+    }
+
     fn body(&mut self) -> Result<(), Gave> {
         let b = &self.tb.body;
         if b.is_empty() {
@@ -1474,44 +1557,111 @@ impl B<'_, '_> {
             match self.tb.body.kind[c as usize] {
                 k::PARAMS => {
                     for p in self.tb.body.kid_list(c) {
-                        self.param(p, pi)?;
+                        self.param(p, 0)?;
                         pi += 1;
                     }
                 }
                 _ => body_expr = Some(c),
             }
         }
+        let _ = pi;
         let Some(e) = body_expr else { return Err("no body expression") };
         let v = self.val_node(e)?;
-        if self.reachable {
-            let rv = self.ir.ret_val;
-            self.def_val(rv, e);
-            self.use_val(v, e);
-            self.flow_same(v, rv);
+        self.finish_body(v, e, 0);
+        Ok(())
+    }
+
+    /// Walks the body of closure or `async`/`gen` block `ci` as its own CFG, initializing captured upvars and
+    /// closure parameters at entry so borrowck catches use-after-move, aliasing, and dangling-ref errors inside.
+    fn closure_body(&mut self, ci: usize) -> Result<(), Gave> {
+        let cl = &self.tb.closures[ci];
+        let node = cl.node;
+        if node as usize >= self.tb.body.len() {
+            return Err("bad closure node");
         }
-        self.goto(self.ir.exit);
-        // The exit: every local dies, the return place and the parameters are used (their regions outlive the body).
-        self.cur = self.ir.exit;
-        self.reachable = true;
-        self.kill_from(0, 0);
-        let rv = self.ir.ret_val;
-        self.use_val(rv, 0);
-        for i in 0..self.ir.param_vals.len() {
-            let pv = self.ir.param_vals[i];
-            self.use_val(pv, 0);
+        self.is_fn_body = true;
+        let entry = self.new_block();
+        self.ir.exit = self.new_block();
+        self.enter(entry);
+        let ret_ty = cl.ret;
+        let ret = self.add_local(NONE, ret_ty, true, false);
+        self.ir.ret_val = self.ir.locals[ret as usize].val;
+        self.push_scope();
+        // Initialize every outer variable captured by this closure/coroutine. By-value captures are owned by the
+        // closure (declared in scope 0 so returning a ref to them is `E0515`, except for `async` closures whose
+        // returned lending `CallRefFuture<'_>` is allowed to borrow `self`'s captures); borrow captures
+        // (`IMM`/`MUT`/`UNIQUE`) live in the outer frame (initialized at entry, not killed at closure exit).
+        let is_async_closure = self.kind(node) == k::E_CLOSURE && self.fl(node) & k::F_ASYNC != 0;
+        let mut cap_roots: Vec<(u32, bool)> = Vec::new();
+        for cap in &self.tb.closures[ci].caps {
+            let root = self.alias_root(cap.var);
+            if root as usize >= self.tb.body.len() {
+                continue;
+            }
+            let by_val = cap.kind == concorde_check::capture_place::VALUE;
+            if let Some(entry) = cap_roots.iter_mut().find(|(r, _)| *r == root) {
+                entry.1 &= by_val;
+            } else {
+                cap_roots.push((root, by_val));
+            }
         }
+        for (root, all_by_val) in cap_roots {
+            let l = self.local(root);
+            let v = self.ir.locals[l as usize].val;
+            if v != NONE {
+                self.ir.param_vals.push(v);
+            }
+            if all_by_val && !is_async_closure {
+                self.declare(l);
+            }
+            let path = self.ir.locals[l as usize].path;
+            self.pt(op::INIT, path, 0, node);
+        }
+        let (v, tail_node) = match self.kind(node) {
+            k::E_BLOCK => {
+                let o = self.block_body(node, ret_ty)?;
+                (self.consume(o, node), node)
+            }
+            k::E_CLOSURE => {
+                let kids = self.kids(node);
+                let mut pi = 0usize;
+                let mut body_expr = None;
+                for &c in &kids {
+                    match self.kind(c) {
+                        k::PARAM => {
+                            let fallback = self.tb.closures[ci].params.get(pi).copied().unwrap_or(0);
+                            self.param(c, fallback)?;
+                            pi += 1;
+                        }
+                        kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {}
+                        _ => body_expr = Some(c),
+                    }
+                }
+                let Some(e) = body_expr else { return Err("no closure body") };
+                (self.val_node(e)?, e)
+            }
+            kd => return Err(k::kind_name(kd)),
+        };
+        self.finish_body(v, tail_node, node);
         Ok(())
     }
 
     /// Parameter `p` (a `PARAM` or `SELF_PARAM` node): its pattern binds the incoming value.
-    fn param(&mut self, p: u32, _i: usize) -> Result<(), Gave> {
+    fn param(&mut self, p: u32, fallback_ty: u32) -> Result<(), Gave> {
         let kd = self.tb.body.kind[p as usize];
         let pat = match kd {
             k::PARAM => self.tb.body.kid_list(p).into_iter().find(|&c| is_pat(self.tb.body.kind[c as usize])),
             _ => Some(p),
         };
         let Some(pat) = pat else { return Ok(()) };
-        let ty = self.tb.pexp.get(pat as usize).copied().filter(|&t| t != 0).unwrap_or(self.tb.ty[pat as usize]);
+        let ty = self
+            .tb
+            .pexp
+            .get(pat as usize)
+            .copied()
+            .filter(|&t| t != 0)
+            .or_else(|| self.tb.ty.get(pat as usize).copied().filter(|&t| t != 0))
+            .unwrap_or(fallback_ty);
         let v = self.val_for(ty);
         if v != NONE {
             self.ir.param_vals.push(v);

@@ -26,7 +26,7 @@ inline FirstF firstf(uint res, uint flags, RFuel f) {
 }
 
 // Generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
-inline uint generics_lookup(
+__attribute__((always_inline)) inline uint generics_lookup(
     thread const Arena& a, device const uint4* d0, uint n_defs, uint def, uint ns, uint name, thread RFuel& ovf
 ) {
     uint g = find_child(a, d0[def].x, K_GENERICS, ovf);
@@ -55,7 +55,7 @@ inline bool has_generics(uint dk) {
 }
 
 // `Self` for a path written inside def `d`.
-inline uint self_res(device const uint4* d0, uint d, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint self_res(device const uint4* d0, uint d, thread RFuel& ovf) {
     uint x = d;
     uint f = 0u;
     while (x != NONE) {
@@ -103,7 +103,7 @@ __attribute__((noinline)) FirstF first_named_ool(
 }
 
 // `first_named_ool` with the thread's fuel in and out; the flags it finds are added to `flags`.
-inline uint first_named(
+__attribute__((always_inline)) inline uint first_named(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr, uint w,
     uint ns0, uint ns_last, uint n, thread uint& flags, thread RFuel& ovf
 ) {
@@ -156,7 +156,7 @@ __attribute__((noinline)) PathOutF resolve_tail_ool(
 }
 
 // `resolve_tail_ool` with the thread's fuel in and out.
-inline PathOut resolve_tail(
+__attribute__((always_inline)) inline PathOut resolve_tail(
     thread const Tab& t, device const uint4* d0, thread const uint* sw, uint n, uint i, uint res, uint cur, uint m,
     uint ns_last, uint flags, thread RFuel& ovf
 ) {
@@ -234,7 +234,7 @@ __attribute__((noinline)) PathOutF resolve_segs_ool(
 }
 
 // `resolve_segs_ool` with the thread's fuel in and out.
-inline PathOut resolve_segs(
+__attribute__((always_inline)) inline PathOut resolve_segs(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
     thread const uint* sw, uint n, uint ns_last, uint ed_idx, thread RFuel& ovf
 ) {
@@ -245,7 +245,7 @@ inline PathOut resolve_segs(
 
 // `<T as Trait>::Name` from the resolution `o` of its trait path (the first `nt` of `n` segments): the trait's item
 // `Name` when it has one, else the trait with the rest left. Twin: `twin::paths::qself_finish`.
-inline PathOut qself_finish(
+__attribute__((always_inline)) inline PathOut qself_finish(
     thread const Tab& t, PathOut o, thread const uint* sw, uint n, uint nt, uint ns_last, uint m, thread RFuel& ovf
 ) {
     o.rest += n - nt;
@@ -277,7 +277,7 @@ __attribute__((noinline)) PathOutF resolve_qself_ool(
 }
 
 // `resolve_qself_ool` with the thread's fuel in and out.
-inline PathOut resolve_qself(
+__attribute__((always_inline)) inline PathOut resolve_qself(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
     thread const uint* sw, uint n, uint nt, uint ns_last, uint ed_idx, thread RFuel& ovf
 ) {

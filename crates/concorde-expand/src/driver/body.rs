@@ -193,7 +193,12 @@ impl Expander {
                     thread_local! {
                         static DERIVE_LEX: RefCell<LexWorker> = RefCell::new(LexWorker::new());
                     }
-                    let bytes = self.derive_body_text(item, list_idx)?.into_bytes();
+                    assert!(
+                        self.syms.is_prepared(),
+                        "parse_lazy_body_ro requires Symbols::prepare() before read-only calls"
+                    );
+                    let (text, crate_marker) = self.derive_body_text(item, list_idx)?;
+                    let bytes = text.into_bytes();
                     let cap = bytes.len() + 1;
                     let mut local = Toks {
                         kind: vec![0; cap],
@@ -217,9 +222,10 @@ impl Expander {
                         let n = lex_file_into(&mut w, &bytes, 0, bytes.len(), &mut out);
                         let mut map = vec![0u32; w.tab.keys.len()];
                         let mut next_synth = 0u32;
+                        let crate_marker_bytes = crate_marker.as_bytes();
                         for (id, key) in w.tab.keys.iter().enumerate().skip(FIRST_DYNAMIC as usize) {
                             let s = &bytes[key.lo as usize..(key.lo + key.len) as usize];
-                            map[id] = if s == b"__concorde_crate" {
+                            map[id] = if s == crate_marker_bytes {
                                 DOLLAR_CRATE
                             } else if let Some(g) = self.syms.peek(&self.src, s) {
                                 g

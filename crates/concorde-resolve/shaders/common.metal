@@ -83,7 +83,7 @@ __attribute__((noinline)) RTake rtake_slow(RFuel o, bool spent) {
 
 // One more loop step: false, with OVF_FUEL, when the loop's own budget is spent (`spent`) or the thread's fuel is.
 // `fuel_take`, with its common step inline.
-inline bool rtake(thread RFuel& o, bool spent) {
+__attribute__((always_inline)) inline bool rtake(thread RFuel& o, bool spent) {
     if (!spent && o.g.run != 0u) {
         o.g.run--;
         return true;
@@ -94,7 +94,7 @@ inline bool rtake(thread RFuel& o, bool spent) {
 }
 
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped).
-inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread RFuel& ovf) {
+__attribute__((always_inline)) inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread RFuel& ovf) {
     if (has_dead == 0u) return true;
     uint n = i;
     for (uint f = 0u;; f++) {
@@ -119,7 +119,7 @@ inline bool is_def_kind(uint k) {
 }
 
 // Index of `key` in the sorted array `a[0..n)`: the first element >= key.
-inline uint lower_bound_u32(device const uint* a, uint n, uint key, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint lower_bound_u32(device const uint* a, uint n, uint key, thread RFuel& ovf) {
     uint lo = 0, hi = n;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         if (!rtake(ovf, false)) break;
@@ -130,7 +130,7 @@ inline uint lower_bound_u32(device const uint* a, uint n, uint key, thread RFuel
 }
 
 // Number of elements of the ascending `a[0..n)` that are <= key.
-inline uint upper_bound_u32(device const uint* a, uint n, uint key, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint upper_bound_u32(device const uint* a, uint n, uint key, thread RFuel& ovf) {
     uint lo = 0, hi = n;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         if (!rtake(ovf, false)) break;

@@ -323,8 +323,8 @@ impl Loaded {
             col(&c.payload, nodes),
             col(&c.mark, nodes),
         ];
-        // SAFETY: the columns and the source buffer live in `self` until the run is over, and `finish` is called
-        // before `load_stream` returns.
+        // SAFETY: the columns and the source buffer live in `self` beyond `load_stream`, which finishes (or, unwinding,
+        // drops) the `Prefault` before it returns.
         Some(unsafe { prefault::Prefault::start(streams, 2) })
     }
 

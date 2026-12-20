@@ -9,7 +9,7 @@
 
 struct SelParams { uint has_dead; uint items_cap; uint paths_cap; uint wide; };
 
-inline uint2 sel_class(
+__attribute__((always_inline)) inline uint2 sel_class(
     device const uint* head, device const uint* parent, device const uint* dead, uint i, uint has_dead,
     thread RFuel& ovf
 ) {

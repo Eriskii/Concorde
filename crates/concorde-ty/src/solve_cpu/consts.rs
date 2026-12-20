@@ -1,7 +1,7 @@
 //! Constants of the CPU solver: lang items by index, result codes, budgets.
 
 /// Lang items the solver looks up by def: `World::lang[def]` is the index + 1 into `LANG` (0 for none).
-pub const LANG: [&str; 44] = [
+pub const LANG: [&str; 45] = [
     "sized",
     "meta_sized",
     "pointee_sized",
@@ -46,6 +46,7 @@ pub const LANG: [&str; 44] = [
     "field_base",
     "field_type",
     "field_representing_type",
+    "try_as_dyn",
 ];
 
 /// Indices (+1) into `LANG`.
@@ -88,6 +89,8 @@ pub mod lk {
     pub const FIELD_BASE: u32 = 42;
     pub const FIELD_TYPE: u32 = 43;
     pub const FRT: u32 = 44;
+    /// `core::any::TryAsDynCompatible` (`#[lang = "try_as_dyn"]`).
+    pub const TRY_AS_DYN: u32 = 45;
 }
 
 /// Per-def flags (`World::dflags`).

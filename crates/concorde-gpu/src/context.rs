@@ -97,15 +97,28 @@ pub struct PendingBatch {
     pub(crate) flight: u64,
     mark: Option<StartMark>,
     marks: MarkPool,
+    finished: bool,
 }
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
+        if !self.finished && !self.is_complete() {
+            if std::thread::panicking() {
+                // Do not block unwinding or recycle `StartMark` while the GPU has not yet signaled it.
+                self.mark = None;
+            } else {
+                let _watch = if self.watch.is_none() { Some(guard::WaitWatch::start(self.flight)) } else { None };
+                self.cmd.waitUntilCompleted();
+                flight::retire(self.flight);
+            }
+        }
         if let Some(n) = self.in_flight.take() {
-            n.set(n.get() - 1);
+            n.set(n.get().saturating_sub(1));
         }
         if let Some(m) = self.mark.take() {
-            flight::return_mark(&self.marks, m);
+            if self.finished || self.is_complete() {
+                flight::return_mark(&self.marks, m);
+            }
         }
     }
 }
@@ -204,6 +217,7 @@ impl CommandBatch {
             flight,
             mark,
             marks: self.marks.clone(),
+            finished: false,
         }
     }
 
@@ -274,6 +288,7 @@ impl PendingBatch {
     }
 
     fn finish(mut self) -> Result<f64, String> {
+        self.finished = true;
         self.watch = None;
         // Retire synchronously now that the command buffer has completed so `release_lock_when_idle()` does not wait
         // on Metal's async completion-handler GCD queue (`flight::retire` is idempotent).

@@ -432,7 +432,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     // Each flow with what justifies it: a type parameter (or `Self`) it goes through, or 0 (a lifetime: always).
     let mut raw: Vec<(Flow, u64)> = vec![];
     let via = |x: u64| if x & !0xFFFF_FFFF == A_PARAM || x == A_SELF { x } else { 0 };
-    let mut push_flows = |a: u64, dst: u8, db: u8, skip: Option<usize>| {
+    let push_flows = |raw: &mut Vec<(Flow, u64)>, a: u64, dst: u8, db: u8, skip: Option<usize>| {
         for (i, inp) in inputs.iter().enumerate() {
             if skip == Some(i) {
                 continue;
@@ -452,9 +452,37 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     };
     if let Some(rt) = ret {
         let (otop, oinner) = output_atoms(&mut wk, rt, &elided_to, &sc, edition_2024);
-        for (bucket, atoms) in [(TOP, otop), (INNER, oinner)] {
-            for a in atoms {
-                push_flows(a, OUT, bucket, None);
+        if oinner.is_empty()
+            && otop.len() == 1
+            && otop[0] & !0xFFFF_FFFF == A_PARAM
+            && inputs.iter().any(|inp| inp.top.is_none() && inp.inner.len() == 1 && inp.inner[0] == otop[0])
+        {
+            // Pure polymorphic pass-through (`fn id<T>(x: T) -> T`, `Pin::new_unchecked(p: Ptr) -> Pin<Ptr>`,
+            // `poll_fn(f: F) -> PollFn<F>`): preserve `TOP -> TOP` and `INNER -> INNER` separately.
+            let a = otop[0];
+            for (i, inp) in inputs.iter().enumerate() {
+                if inp.top.is_none() && inp.inner.len() == 1 && inp.inner[0] == a {
+                    raw.push(([i as u8, TOP, OUT, TOP], via(a)));
+                    raw.push(([i as u8, INNER, OUT, INNER], via(a)));
+                } else {
+                    if let Some(t) = inp.top
+                        && reaches(&sc, t, a)
+                    {
+                        raw.push(([i as u8, TOP, OUT, TOP], via(t)));
+                    }
+                    let sb = if inp.top.is_some() { INNER } else { ALL };
+                    for &x in &inp.inner {
+                        if reaches(&sc, x, a) {
+                            raw.push(([i as u8, sb, OUT, TOP], via(x)));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (bucket, atoms) in [(TOP, otop), (INNER, oinner)] {
+                for a in atoms {
+                    push_flows(&mut raw, a, OUT, bucket, None);
+                }
             }
         }
     }
@@ -462,7 +490,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     for (j, inp) in inputs.iter().enumerate() {
         if inp.mutable {
             for &a in &inp.inner {
-                push_flows(a, j as u8, INNER, Some(j));
+                push_flows(&mut raw, a, j as u8, INNER, Some(j));
             }
         }
     }
@@ -563,6 +591,21 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
         }
         return Input { top: Some(top), inner, mutable: ar.flags(t) & k::F_PTR_MUT != 0, self_ref: false };
     }
+    // Single-reference wrapper input (e.g. `self: Pin<&mut Self>`): split the wrapped reference's outer lifetime
+    // into `TOP` and its pointee's regions into `INNER`, matching `output_atoms` (so `Pin<&mut MaybeDone<F>>::take_output`
+    // flows `F`'s regions from `INNER` to `Option<F::Output>` without pulling in the outer `&mut` loan from `TOP`).
+    if ar.kind(t) == k::TY_PATH
+        && ar.flags(t) & k::F_QSELF == 0
+        && let Some(ft) = single_ref_wrapper_arg(ar, t)
+    {
+        let (lt, x) = ar.ref_parts(ft);
+        let top = wk.lifetime(lt);
+        let mut inner = vec![];
+        if let Some(x) = x {
+            wk.atoms(x, &mut inner);
+        }
+        return Input { top: Some(top), inner, mutable: ar.flags(ft) & k::F_PTR_MUT != 0, self_ref: false };
+    }
     let mut inner = vec![];
     wk.atoms(t, &mut inner);
     // An argument-position `impl Trait` is a type parameter of its own.
@@ -571,6 +614,53 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
         inner.push(A_PARAM | (1 << 31) | wk.fresh as u64);
     }
     Input { top: None, inner, mutable: false, self_ref: false }
+}
+
+/// If `TY_PATH` `t` has no lifetime args and exactly one type arg which is a non-pin `TY_REF` (e.g. `Pin<&mut Self>`,
+/// `Option<&mut T>`), returns that `TY_REF` node.
+fn single_ref_wrapper_arg(ar: Arena<'_>, t: u32) -> Option<u32> {
+    let mut last_seg = None;
+    for s in ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG) {
+        if let Some(prev) = last_seg
+            && ar.kids(prev).next().is_some()
+        {
+            return None;
+        }
+        last_seg = Some(s);
+    }
+    let seg = last_seg?;
+    if ar.flags(seg) & k::F_PAREN_ARGS != 0 {
+        return None;
+    }
+    let mut only_ty = None;
+    for a in ar.kids(seg) {
+        match ar.kind(a) {
+            k::LIFETIME => return None,
+            k::GENERIC_ARGS => {
+                for c in ar.kids(a) {
+                    match ar.kind(c) {
+                        k::LIFETIME => return None,
+                        kd if is_ty(kd) => {
+                            if only_ty.is_some() {
+                                return None;
+                            }
+                            only_ty = Some(c);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            kd if is_ty(kd) => {
+                if only_ty.is_some() {
+                    return None;
+                }
+                only_ty = Some(a);
+            }
+            _ => {}
+        }
+    }
+    let ft = ar.strip_parens(only_ty?);
+    (ar.kind(ft) == k::TY_REF && ar.flags(ft) & k::F_TY_PIN == 0).then_some(ft)
 }
 
 /// The output's atoms by bucket, elided lifetimes replaced by `elided_to`.
@@ -641,6 +731,84 @@ fn output_atoms(
             }
         }
         return (fix(vec![top]), fix(inner));
+    }
+    // A wrapper like `Option<&'a [mut] T>` or `Result<&'a [mut] T, E>`: keep the wrapped reference's outer lifetime
+    // in `TOP` and its pointee's regions in `INNER`, so unwrapping via `?` or `if let Some(r)` preserves `TOP` vs
+    // `INNER` (e.g. `self.opt.as_mut()?.next()` does not tie `Iterator::next`'s output to `&mut self.opt`).
+    if ar.kind(t) == k::TY_PATH && ar.flags(t) & k::F_QSELF == 0 {
+        let mut segs = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG);
+        let mut last_seg = None;
+        let mut prev_has_args = false;
+        while let Some(s) = segs.next() {
+            if let Some(prev) = last_seg {
+                if ar.kids(prev).next().is_some() {
+                    prev_has_args = true;
+                }
+            }
+            last_seg = Some(s);
+        }
+        if !prev_has_args
+            && let Some(seg) = last_seg
+            && ar.flags(seg) & k::F_PAREN_ARGS == 0
+        {
+            let mut first_ty = None;
+            let mut rest_tys = vec![];
+            let mut has_lt = false;
+            for a in ar.kids(seg) {
+                match ar.kind(a) {
+                    k::LIFETIME => has_lt = true,
+                    k::GENERIC_ARGS => {
+                        for c in ar.kids(a) {
+                            match ar.kind(c) {
+                                k::LIFETIME => has_lt = true,
+                                kd if is_ty(kd) => {
+                                    if first_ty.is_none() {
+                                        first_ty = Some(c);
+                                    } else {
+                                        rest_tys.push(c);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    kd if is_ty(kd) => {
+                        if first_ty.is_none() {
+                            first_ty = Some(a);
+                        } else {
+                            rest_tys.push(a);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !has_lt
+                && let Some(ft) = first_ty.map(|x| ar.strip_parens(x))
+                && ar.kind(ft) == k::TY_REF
+                && ar.flags(ft) & k::F_TY_PIN == 0
+            {
+                let (lt, x) = ar.ref_parts(ft);
+                let mut top = vec![wk.lifetime(lt)];
+                let mut inner = vec![];
+                if let Some(x) = x {
+                    if ar.kind(x) == k::TY_IMPL {
+                        inner = opaque(wk, x);
+                    } else {
+                        wk.atoms(x, &mut inner);
+                        for imp in impls_in(ar, x) {
+                            inner.extend(opaque(wk, imp));
+                        }
+                    }
+                }
+                for rt in rest_tys {
+                    wk.atoms(rt, &mut top);
+                    for imp in impls_in(ar, rt) {
+                        top.extend(opaque(wk, imp));
+                    }
+                }
+                return (fix(top), fix(inner));
+            }
+        }
     }
     let mut v = vec![];
     wk.atoms(t, &mut v);
@@ -714,6 +882,44 @@ pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
         return 0;
     }
     if fl & k::F_REF != 0 { 1 + (fl & k::F_SELF_MUT != 0) as u8 } else { 0 }
+}
+
+/// For a `Pin<&mut T>` receiver under `pin_ergonomics`, returns `true` for `&pin const self` / `self: Pin<&Self>`
+/// (rustc's `ReborrowPin`, which reborrows `Pin<&mut T>` as `Pin<&T>` rather than moving it; `self: Pin<&mut Self>`
+/// takes `Pin<&mut T>` by value and must not borrow the `Pin` local itself).
+pub fn pin_shared_self_of(ar: Arena<'_>, w: &World, def: u32) -> bool {
+    let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
+    if ar.kind(node) != k::FN {
+        return false;
+    }
+    let Some(params) = ar.kids(node).find(|&c| ar.kind(c) == k::PARAMS) else { return false };
+    let Some(p) = ar.kids(params).next().filter(|&p| ar.kind(p) == k::SELF_PARAM) else { return false };
+    if ar.flags(p) & k::F_TYPED == 0 {
+        return false;
+    }
+    let Some(t) = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map(|t| ar.strip_parens(t)) else { return false };
+    if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN != 0 {
+        return ar.flags(t) & k::F_PTR_MUT == 0;
+    }
+    if ar.kind(t) == k::TY_PATH
+        && ar.flags(t) & k::F_QSELF == 0
+        && let Some(last_seg) = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG).last()
+    {
+        let is_shared_ref = |c: u32| {
+            let c = ar.strip_parens(c);
+            ar.kind(c) == k::TY_REF && ar.flags(c) & (k::F_TY_PIN | k::F_PTR_MUT) == 0
+        };
+        for a in ar.kids(last_seg) {
+            if ar.kind(a) == k::GENERIC_ARGS {
+                if ar.kids(a).any(is_shared_ref) {
+                    return true;
+                }
+            } else if is_shared_ref(a) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Signatures read so far (L1 cache per worker thread, backed by `SharedCache` across threads).

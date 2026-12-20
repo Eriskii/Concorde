@@ -218,11 +218,53 @@ impl B<'_, '_> {
 
     /// `*Deref::deref(&o)` / `*DerefMut::deref_mut(&mut o)`: a place behind the call's reference, which holds the
     /// borrow of `o`.
-    fn deref_overloaded(&mut self, expr_node: Option<u32>, o: Op, mutable: bool, n: u32) -> Op {
+    pub(crate) fn deref_overloaded(&mut self, expr_node: Option<u32>, o: Op, mutable: bool, n: u32) -> Op {
         let t = self.borrow_expr(expr_node, o, mutable, None, n, true);
         self.use_val(t, n);
         let ptr = if mutable { Ptr::Mut } else { Ptr::Shared };
         Op::place(Place::temp(t, Proj::Deref(ptr)), 0)
+    }
+
+    fn is_pin_mut(&self, t: u32) -> bool {
+        let Some(pin) = self.shared.pin_adt(self.cx) else { return false };
+        let e = self.cx.tys.ent(t);
+        e[0] == tk::ADT
+            && e[1] == pin
+            && self.cx.tys.list(e[2]).first().is_some_and(|&inner| self.cx.tys.kind(inner) == tk::REF_MUT)
+    }
+
+    fn is_fn_mut_future(&self, t: u32) -> bool {
+        let e = self.cx.tys.ent(t);
+        if e[0] != tk::ADT {
+            return false;
+        }
+        self.cx.tys.list(e[2]).iter().any(|&a| {
+            let ae = self.cx.tys.ent(a);
+            if ae[0] != tk::CLOSURE {
+                return false;
+            }
+            let args = self.cx.tys.list(ae[2]);
+            args.len().checked_sub(3).is_some_and(|i| args[i].wrapping_sub(concorde_ty::consts::ty::INT0) == 1)
+        })
+    }
+
+    fn is_use_cloned(&self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        if e[0] == tk::ADT && self.shared.use_cloned_adts(self.cx).contains_key(&e[1]) {
+            return true;
+        }
+        if let Some(tr) = self.shared.use_cloned_trait(self.cx) {
+            return self.env.iter().any(|c| match *c {
+                concorde_ty::solve_cpu::goal::Clause::Trait { trait_def, args } => {
+                    trait_def == tr && self.cx.tys.list(args).first().copied() == Some(t)
+                }
+                _ => false,
+            });
+        }
+        false
     }
 
     /// The field key of field `sym` of a value of type `t`.
@@ -360,9 +402,40 @@ impl B<'_, '_> {
                 }
                 Op::val(NONE, ty)
             }
-            k::E_CAST | k::E_AWAIT | k::E_USE | k::E_TRY => {
+            k::E_USE => {
+                let c = self.kids(n)[0];
+                let o = self.adj(c)?;
+                if !self.is_copy(o.ty) && self.is_use_cloned(o.ty) {
+                    // `UseCloned`: `x.use` clones via `&x` rather than moving `x`.
+                    let t = self.borrow_expr(Some(c), o, false, None, n, false);
+                    self.use_val(t, n);
+                    let r = self.val_for(ty);
+                    self.def_val(r, n);
+                    self.flow(t, INNER, r, ALL);
+                    Op::val(r, ty)
+                } else {
+                    let v = self.consume(o, c);
+                    self.fold_vals(&[v], ty, n, false)
+                }
+            }
+            k::E_AWAIT => {
+                let c = self.kids(n)[0];
+                let v = self.val_node(c)?;
+                if self.is_fn_mut_future(self.nty(c)) {
+                    // `PollFn<F>` where `F: FnMut(&mut Context) -> Poll<T>` cannot return its own `&mut` capture
+                    // (`TOP`), only regions inside those captures (`INNER`) or `IMM` captures (which flow into both).
+                    let r = self.val_for(ty);
+                    self.def_val(r, n);
+                    self.use_val(v, n);
+                    self.flow(v, INNER, r, ALL);
+                    Op::val(r, ty)
+                } else {
+                    self.fold_vals(&[v], ty, n, true)
+                }
+            }
+            k::E_CAST | k::E_TRY => {
                 let v = self.val_node(self.kids(n)[0])?;
-                let out = self.fold_vals(&[v], ty, n, !matches!(kd, k::E_CAST | k::E_USE));
+                let out = self.fold_vals(&[v], ty, n, false);
                 if kd == k::E_TRY {
                     // The residual returns early (every scope but the parameters' dies).
                     let exit = self.ir.exit;
@@ -532,8 +605,8 @@ impl B<'_, '_> {
         let c = self.adj(callee)?;
         let cty = c.ty;
         let e = self.cx.tys.ent(cty);
-        // The kind: the `Fn*` method the call goes through, else a closure type's own kind.
-        let through = self.tb.callee.get(&n).and_then(|c| self.cx.fn_calls.iter().position(|&d| d == c.0));
+        // The kind: the `Fn*` / `AsyncFn*` method the call goes through, else a closure type's own kind.
+        let through = self.tb.callee.get(&n).and_then(|c| self.cx.fn_calls.iter().position(|&d| d == c.0)).map(|i| i % 3);
         let kind = match through {
             Some(k) => Some(k as u32),
             None if e[0] == tk::CLOSURE => {
@@ -581,6 +654,11 @@ impl B<'_, '_> {
                     (2, _) => Some(true),
                     (0, tk::REF) if !recv_ref => Some(false),
                     (0, tk::REF_MUT) if !recv_ref => Some(true),
+                    // `pin_ergonomics`: `pn.method()` where `pn: Pin<&mut T>` and `self` is `&pin const self` /
+                    // `Pin<&Self>` (`ReborrowPin`) reborrows `pn` shared rather than moving it.
+                    (0, _) if self.is_pin_mut(recv.ty) && crate::sig::pin_shared_self_of(self.cx.ar, self.cx.w, *d) => {
+                        Some(false)
+                    }
                     // An unsized receiver cannot be moved: the method took it by reference.
                     _ if self.is_unsized(recv.ty) => Some(false),
                     _ => None,
@@ -654,8 +732,50 @@ impl B<'_, '_> {
     /// `lhs = rhs`.
     fn assign(&mut self, n: u32) -> Result<(), Gave> {
         let kids = self.kids(n);
+        if self.has_discard_lhs(kids[0]) {
+            let o = self.adj(kids[1])?;
+            return self.assign_op_place(kids[0], kids[1], o, n);
+        }
         let v = self.val_node(kids[1])?;
         self.assign_to(kids[0], v, n)
+    }
+
+    fn has_discard_lhs(&self, lhs: u32) -> bool {
+        match self.kind(lhs) {
+            k::E_INFER => true,
+            k::E_PAREN => self.kids(lhs).first().is_some_and(|&c| self.has_discard_lhs(c)),
+            k::E_TUPLE | k::E_ARRAY => self.kids(lhs).iter().any(|&c| self.has_discard_lhs(c)),
+            _ => false,
+        }
+    }
+
+    fn assign_op_place(&mut self, lhs: u32, rhs_node: u32, o: Op, n: u32) -> Result<(), Gave> {
+        match self.kind(lhs) {
+            k::E_INFER => {
+                self.inspect(&o, n);
+                return Ok(());
+            }
+            k::E_PAREN => {
+                let c = self.kids(lhs)[0];
+                return self.assign_op_place(c, rhs_node, o, n);
+            }
+            k::E_TUPLE if matches!(o.k, OpK::P(_)) => {
+                let e = self.cx.tys.ent(o.ty);
+                let elem_tys = if e[0] == tk::TUPLE { self.cx.tys.list(e[1]) } else { &[] };
+                for (i, c) in self.kids(lhs).into_iter().enumerate() {
+                    if self.kind(c) == k::E_RANGE {
+                        continue;
+                    }
+                    let sub_ty = elem_tys.get(i).copied().unwrap_or(0);
+                    let sub = self.project(&o, Proj::Field(i as u32), sub_ty);
+                    self.assign_op_place(c, rhs_node, sub, n)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let v = self.consume(o, rhs_node);
+        self.assign_to(lhs, v, n)
     }
 
     /// Writes value `v` to the assignee expression `lhs` (a place, or a destructuring of places).
@@ -840,7 +960,12 @@ impl B<'_, '_> {
                 _ => NONE,
             };
             self.use_val(v, n);
-            self.flow_same(v, r);
+            if cap.kind == IMM {
+                // An `IMM` capture (`&'a T`) can be copied out of `&mut self` in a `FnMut` closure (including `PollFn`).
+                self.flow(v, ALL, r, ALL);
+            } else {
+                self.flow_same(v, r);
+            }
         }
         Ok(Op::val(r, ty))
     }
@@ -1033,12 +1158,15 @@ impl B<'_, '_> {
                     && kids[1..].iter().all(|&c| self.promotable_expr(c, false, depth + 1))
             }
             k::E_FIELD | k::E_TUPLE_FIELD => kids.first().is_some_and(|&c| {
-                !self.adt_blocks_promotion(self.nty(c)) && self.promotable_expr(c, false, depth + 1)
+                !self.adt_blocks_promotion(self.nty(c)) && self.promotable_expr(c, top, depth + 1)
             }),
             k::E_INDEX => {
                 kids.len() >= 2
                     && self.promotable_expr(kids[0], false, depth + 1)
-                    && self.promotable_expr(kids[1], false, depth + 1)
+                    && ((top
+                        && !self.tb.callee.contains_key(&n)
+                        && matches!(self.cx.tys.kind(self.nty(kids[0])), tk::ARRAY | tk::SLICE))
+                        || self.promotable_expr(kids[1], false, depth + 1))
             }
             k::E_CAST => kids.first().is_some_and(|&c| self.promotable_expr(c, false, depth + 1)),
             k::E_UNARY => {

@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 static LOCK_FILE: OnceLock<Option<File>> = OnceLock::new();
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
+/// True iff this process currently holds the cross-process GPU `flock` AND no release is pending.
+static LOCK_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 struct LockState {
     held: bool,
@@ -55,6 +57,7 @@ fn ensure_flock(st: &mut LockState) {
     st.release_pending = false;
     RELEASE_PENDING.store(false, Ordering::Release);
     if st.held {
+        LOCK_AVAILABLE.store(true, Ordering::SeqCst);
         return;
     }
     refuse_if_tripped();
@@ -66,17 +69,23 @@ fn ensure_flock(st: &mut LockState) {
             }
             let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
             let t = Instant::now();
-            // SAFETY: as above.
-            unsafe { libc::flock(fd, libc::LOCK_EX) };
+            // SAFETY: as above; retry on `EINTR` so a signal never leaves `st.held = true` without the flock.
+            while unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
             LOCK_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             // Re-check after waiting for another process in case that process tripped the watchdog.
             refuse_if_tripped();
         }
     }
     st.held = true;
+    LOCK_AVAILABLE.store(true, Ordering::SeqCst);
 }
 
 fn unlock_held(st: &mut LockState) {
+    LOCK_AVAILABLE.store(false, Ordering::SeqCst);
     if st.held {
         if let Some(fd) = lock_fd() {
             // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process.
@@ -141,6 +150,24 @@ pub(crate) fn begin_commit() -> CommitGuard {
     CommitGuard
 }
 
+/// Lock-free check: true iff this process currently owns the GPU lock and is not releasing it.
+pub(crate) fn lock_is_held() -> bool {
+    LOCK_AVAILABLE.load(Ordering::SeqCst)
+}
+
+/// Non-blocking commit guard for keep-awake leases (`Awake`): succeeds only when this process already owns the GPU
+/// lock and no `release_lock_when_idle()` is pending. Never calls `flock`, never blocks, and never re-acquires a
+/// released/deferred lock.
+pub(crate) fn try_begin_awake_commit() -> Option<CommitGuard> {
+    start_watchdog();
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.held || st.release_pending {
+        return None;
+    }
+    st.committing += 1;
+    Some(CommitGuard)
+}
+
 impl Drop for CommitGuard {
     fn drop(&mut self) {
         let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,19 +179,25 @@ impl Drop for CommitGuard {
 }
 
 /// Releases the cross-process GPU `flock` as soon as zero command buffers are in flight, letting other processes use
-/// the GPU during CPU-only phases. Any subsequent command buffer commit automatically re-acquires the lock via
+/// the GPU during CPU-only phases. Any subsequent real command buffer commit automatically re-acquires the lock via
 /// `flight::register`.
 pub fn release_lock_when_idle() {
-    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if !st.held {
-        return;
+    {
+        let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.held {
+            return;
+        }
+        // Publish `release_pending` BEFORE cancelling awake / checking `live_is_empty()` (`SeqCst` pairs with
+        // `on_flights_empty()`'s `SeqCst` load after `flight::retire()` empties `FLIGHTS.live`), preventing a lost
+        // unlock if the last command buffer retires concurrently on Metal's completion queue.
+        LOCK_AVAILABLE.store(false, Ordering::SeqCst);
+        st.release_pending = true;
+        RELEASE_PENDING.store(true, Ordering::SeqCst);
     }
-    // Publish `release_pending` BEFORE checking `live_is_empty()` (`SeqCst` pairs with `on_flights_empty()`'s
-    // `SeqCst` load after `flight::retire()` empties `FLIGHTS.live`), preventing a lost unlock if the last command
-    // buffer retires concurrently on Metal's completion queue.
-    st.release_pending = true;
-    RELEASE_PENDING.store(true, Ordering::SeqCst);
-    if st.committing == 0 && crate::flight::live_is_empty() {
+    // Cancel any running keep-awake leases outside `LOCK_STATE` so they drain in ~12 us and never re-acquire `flock`.
+    crate::awake::pause_for_lock_release();
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.held && st.release_pending && st.committing == 0 && crate::flight::live_is_empty() {
         unlock_held(&mut st);
     }
 }

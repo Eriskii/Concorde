@@ -484,41 +484,179 @@ fn calls_through_thread_references_go_wrong() {
     }
 }
 
-/// The parameters of every `__attribute__((noinline))` function in `src`: (function, parameter) pairs that are a
-/// `thread` or `threadgroup` pointer or reference without `const`.
-fn mutable_refs(src: &str) -> Vec<(String, String)> {
-    let mut out = vec![];
-    let mut rest = src;
-    while let Some(i) = rest.find("__attribute__((noinline))") {
-        rest = &rest[i + "__attribute__((noinline))".len()..];
-        let Some(open) = rest.find('(') else { break };
-        let name = rest[..open].split_whitespace().last().unwrap_or("?").to_string();
-        let mut depth = 0;
-        let mut close = open;
-        for (j, ch) in rest[open..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = open + j;
-                        break;
-                    }
+/// Strips `//` line comments, `/* ... */` block comments, and preprocessor directive lines (`#...` including `\`
+/// line continuations) while preserving whitespace structure.
+fn strip_comments_and_preproc(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    let mut line_start = true;
+    while i < n {
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
                 }
-                _ => {}
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        if line_start && bytes[i] == b'#' {
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'\n' {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            line_start = true;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        if ch == '\n' {
+            line_start = true;
+        } else if !ch.is_ascii_whitespace() {
+            line_start = false;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Collect object-like `#define <NAME> ...` macros whose replacement contains `always_inline` (and not `noinline`),
+/// such as `#define TY_INLINE __attribute__((always_inline)) inline`.
+fn collect_always_inline_macros(sources: &[&str]) -> Vec<String> {
+    let mut macros = vec![];
+    for src in sources {
+        for line in src.lines() {
+            let t = line.trim_start();
+            let Some(rest) = t.strip_prefix("#define") else { continue };
+            if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            if name_len == 0 {
+                continue;
+            }
+            let (name, body) = rest.split_at(name_len);
+            // Skip function-like macros (`#define FOO(...)`).
+            if body.starts_with('(') {
+                continue;
+            }
+            if body.contains("always_inline") && !body.contains("noinline") && !macros.iter().any(|m| m == name) {
+                macros.push(name.to_string());
             }
         }
-        for p in rest[open + 1..close].split(',') {
-            let words: Vec<&str> = p.split_whitespace().collect();
-            let space = words.iter().position(|w| *w == "thread" || *w == "threadgroup");
-            let by_ref = p.contains('&') || p.contains('*');
-            if let Some(s) = space
-                && by_ref
-                && !words[..s].contains(&"const")
-                && words.get(s + 1) != Some(&"const")
-            {
-                out.push((name.clone(), p.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    macros
+}
+
+/// Checks every function definition in `src` (not `kernel` and not `__attribute__((always_inline))`) for parameters
+/// that are a mutable `thread` or `threadgroup` pointer (`*`) or reference (`&`) without `const`.
+///
+/// On Apple Silicon GPUs (M1–M5), any function the Metal compiler chooses NOT to inline (including plain `inline`
+/// helpers without `__attribute__((always_inline))` as well as `__attribute__((noinline))` functions) can corrupt
+/// caller stack slots when writing through a `thread`/`threadgroup` pointer or reference.
+fn mutable_refs(src: &str, always_inline_macros: &[String]) -> Vec<(String, String)> {
+    let clean = strip_comments_and_preproc(src);
+    let bytes = clean.as_bytes();
+    let n = bytes.len();
+    let mut out = vec![];
+    let mut brace_depth = 0usize;
+    let mut stmt_start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                if brace_depth == 0 {
+                    let header = clean[stmt_start..i].trim();
+                    if let Some(close) = header.rfind(')') {
+                        // Find matching '(' for the parameter list ending at `close`.
+                        let mut depth = 0i32;
+                        let mut open = None;
+                        for (j, ch) in header[..=close].char_indices().rev() {
+                            match ch {
+                                ')' => depth += 1,
+                                '(' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        open = Some(j);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(open) = open {
+                            let prefix = header[..open].trim();
+                            let params = &header[open + 1..close];
+                            let is_always_inline = prefix.contains("always_inline")
+                                || always_inline_macros.iter().any(|m| {
+                                    prefix
+                                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                        .any(|w| w == m)
+                                });
+                            let is_kernel = prefix.split_whitespace().any(|w| w == "kernel");
+                            let name = prefix
+                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .rfind(|s| !s.is_empty())
+                                .unwrap_or("?");
+                            let is_control_or_type = matches!(
+                                name,
+                                "if" | "for" | "while" | "switch" | "struct" | "union" | "enum" | "namespace"
+                            );
+                            if !is_always_inline && !is_kernel && !is_control_or_type {
+                                for p in params.split(',') {
+                                    let words: Vec<&str> = p.split_whitespace().collect();
+                                    let space = words.iter().position(|w| *w == "thread" || *w == "threadgroup");
+                                    let by_ref = p.contains('&') || p.contains('*');
+                                    if let Some(s) = space
+                                        && by_ref
+                                        && !words[..s].contains(&"const")
+                                        && words.get(s + 1) != Some(&"const")
+                                    {
+                                        out.push((
+                                            name.to_string(),
+                                            p.split_whitespace().collect::<Vec<_>>().join(" "),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                brace_depth += 1;
+                i += 1;
             }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    stmt_start = i + 1;
+                }
+                i += 1;
+            }
+            b';' if brace_depth == 0 => {
+                stmt_start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
     out
@@ -526,11 +664,21 @@ fn mutable_refs(src: &str) -> Vec<(String, String)> {
 
 #[test]
 fn out_of_line_functions_write_no_caller_memory() {
-    // The checker itself.
-    let bad = "__attribute__((noinline)) uint f(thread const Tab& t, thread RFuel& o, uint x) { return 0; }";
-    assert_eq!(mutable_refs(bad), vec![("f".to_string(), "thread RFuel& o".to_string())]);
-    let ok = "__attribute__((noinline)) F f(thread const Tab& t, const thread uint* sw, device uint* d, RFuel o) {}";
-    assert!(mutable_refs(ok).is_empty());
+    // The checker itself: catches both `noinline` AND plain `inline` (or unannotated) functions without `always_inline`.
+    let bad_noinline = "__attribute__((noinline)) uint f(thread const Tab& t, thread RFuel& o, uint x) { return 0; }";
+    assert_eq!(mutable_refs(bad_noinline, &[]), vec![("f".to_string(), "thread RFuel& o".to_string())]);
+    let bad_plain_inline = "inline void g(thread uint& out, threadgroup uint* tg) { out = tg[0]; }";
+    assert_eq!(
+        mutable_refs(bad_plain_inline, &[]),
+        vec![("g".to_string(), "thread uint& out".to_string()), ("g".to_string(), "threadgroup uint* tg".to_string())]
+    );
+    let ok = "#define MY_INLINE __attribute__((always_inline)) inline\n\
+              __attribute__((noinline)) F f(thread const Tab& t, const thread uint* sw, device uint* d, RFuel o) {}\n\
+              __attribute__((always_inline)) inline void h(thread uint& out, threadgroup uint* tg) { out = tg[0]; }\n\
+              MY_INLINE void h2(thread uint& out) { out = 1; }\n\
+              kernel void k(threadgroup uint* scratch [[threadgroup(0)]]) {}";
+    let ok_macros = collect_always_inline_macros(&[ok]);
+    assert!(mutable_refs(ok, &ok_macros).is_empty(), "{:?}", mutable_refs(ok, &ok_macros));
 
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = 0;
@@ -538,6 +686,7 @@ fn out_of_line_functions_write_no_caller_memory() {
     for c in std::fs::read_dir(crates).unwrap() {
         let dir = c.unwrap().path().join("shaders");
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut crate_shaders = vec![];
         for e in entries {
             let p = e.unwrap().path();
             if !matches!(p.extension().and_then(|x| x.to_str()), Some("metal" | "h")) {
@@ -545,11 +694,20 @@ fn out_of_line_functions_write_no_caller_memory() {
             }
             files += 1;
             let src = std::fs::read_to_string(&p).unwrap();
-            for (f, param) in mutable_refs(&src) {
+            crate_shaders.push((p, src));
+        }
+        let srcs: Vec<&str> = crate_shaders.iter().map(|(_, s)| s.as_str()).collect();
+        let macros = collect_always_inline_macros(&srcs);
+        for (p, src) in &crate_shaders {
+            for (f, param) in mutable_refs(src, &macros) {
                 found.push(format!("{}: {f}({param})", p.display()));
             }
         }
     }
     assert!(files > 50, "only {files} shader files found under {}", crates.display());
-    assert!(found.is_empty(), "out-of-line functions that write their caller's memory:\n{}", found.join("\n"));
+    assert!(
+        found.is_empty(),
+        "non-always_inline functions that write caller thread/threadgroup memory:\n{}",
+        found.join("\n")
+    );
 }

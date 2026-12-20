@@ -1434,8 +1434,20 @@ impl Backend {
         tm.encode_ms += t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let spin_wait = pending.len() == 1;
+        let mut first_err: Option<String> = None;
         for p in pending {
-            tm.gpu_busy_ms += if spin_wait { p.wait_spin()? } else { p.wait()? };
+            match if spin_wait { p.wait_spin() } else { p.wait() } {
+                Ok(ms) => tm.gpu_busy_ms += ms,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
         tm.gpu_wall_ms += t.elapsed().as_secs_f64() * 1e3;
 
@@ -1471,18 +1483,19 @@ impl Backend {
                 // The GPU wrote the pages behind the VM's back: one atomic RMW per page is a write fault that marks the
                 // page dirty, so the kernel cannot treat it as clean (and discard or re-read it).
                 let base = out.buffer().as_ptr() as usize;
-                let pages = file_size.div_ceil(16384);
+                let ps = concorde_cpu::page_size();
+                let pages = file_size.div_ceil(ps);
                 if pages >= 256 {
                     crate::cpu::par_chunks(concorde_cpu::shared_pool(), pages, 256, &|lo, hi| {
                         let p = base as *mut u8;
                         for pg in lo..hi {
-                            unsafe { AtomicU8::from_ptr(p.add(pg * 16384)).fetch_or(0, Ordering::Relaxed) };
+                            unsafe { AtomicU8::from_ptr(p.add(pg * ps)).fetch_or(0, Ordering::Relaxed) };
                         }
                     });
                 } else {
                     let p = base as *mut u8;
                     for pg in 0..pages {
-                        unsafe { AtomicU8::from_ptr(p.add(pg * 16384)).fetch_or(0, Ordering::Relaxed) };
+                        unsafe { AtomicU8::from_ptr(p.add(pg * ps)).fetch_or(0, Ordering::Relaxed) };
                     }
                 }
             }

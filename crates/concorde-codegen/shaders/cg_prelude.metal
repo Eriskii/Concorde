@@ -363,7 +363,7 @@ inline ulong const_value(Op op) {
 
 // Materialization plan: `neg` selects movn, `first` is the chunk emitted by movz/movn, `count` is the number of
 // move-wide instructions (the rest are movk).
-inline void const_plan(Op op, thread uint& count, thread bool& neg, thread bool& wide) {
+__attribute__((always_inline)) inline void const_plan(Op op, thread uint& count, thread bool& neg, thread bool& wide) {
     ulong v = const_value(op);
     wide = (op.ty == 3u || op.ty == 6u || op.ty == 7u);
     uint nch = wide ? 4u : 2u;

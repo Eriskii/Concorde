@@ -22,7 +22,7 @@ fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, St
     let n = b.len();
     let mut out: Vec<PmTok> = Vec::with_capacity((n / 3).max(4));
     let mut i = 0usize;
-    let mut depth = 0i32;
+    let mut delims: Vec<u8> = Vec::new();
     let mut prev_hi = usize::MAX;
     while i < n {
         let c = b[i];
@@ -138,18 +138,24 @@ fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, St
             }
         } else if matches!(c, b'(' | b'[' | b'{') {
             i += 1;
-            depth += 1;
             let d = match c {
                 b'(' => delim::PAREN,
                 b'[' => delim::BRACKET,
                 _ => delim::BRACE,
             };
+            delims.push(d);
             PmTok { tag: tag::OPEN, kind: d, span, ..Default::default() }
         } else if matches!(c, b')' | b']' | b'}') {
             i += 1;
-            depth -= 1;
-            if depth < 0 {
-                return Some(Err(format!("unexpected closing delimiter: `{}`", &text[tok_lo..i])));
+            let expected = match c {
+                b')' => delim::PAREN,
+                b']' => delim::BRACKET,
+                _ => delim::BRACE,
+            };
+            match delims.pop() {
+                Some(d) if d == expected => {}
+                Some(_) => return Some(Err(format!("mismatched closing delimiter: `{}`", &text[tok_lo..i]))),
+                None => return Some(Err(format!("unexpected closing delimiter: `{}`", &text[tok_lo..i]))),
             }
             PmTok { tag: tag::CLOSE, span, ..Default::default() }
         } else if c == b'/' {
@@ -184,7 +190,7 @@ fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, St
     if let Some(last) = out.last_mut() {
         last.spacing = spacing::ALONE;
     }
-    if depth != 0 {
+    if !delims.is_empty() {
         return Some(Err("unclosed delimiter".into()));
     }
     Some(Ok(out))
@@ -205,7 +211,7 @@ fn lex_toks_slow(ex: &mut Expander, text: &str, span: PmSpan) -> Result<Vec<PmTo
     let n = out.token_count();
     let (kd, fl, lo, hi, aux) = (out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
     let mut v = Vec::with_capacity(n);
-    let mut depth = 0i32;
+    let mut delims: Vec<u8> = Vec::new();
     for i in 0..n {
         let s = &text[lo[i] as usize..hi[i] as usize];
         let mut t = PmTok { span, ..Default::default() };
@@ -232,13 +238,19 @@ fn lex_toks_slow(ex: &mut Expander, text: &str, span: PmSpan) -> Result<Vec<PmTo
                     kind::OPEN_BRACKET => delim::BRACKET,
                     _ => delim::BRACE,
                 };
-                depth += 1;
+                delims.push(t.kind);
             }
             kind::CLOSE_PAREN | kind::CLOSE_BRACKET | kind::CLOSE_BRACE => {
                 t.tag = tag::CLOSE;
-                depth -= 1;
-                if depth < 0 {
-                    return Err(format!("unexpected closing delimiter: `{s}`"));
+                let expected = match kd[i] {
+                    kind::CLOSE_PAREN => delim::PAREN,
+                    kind::CLOSE_BRACKET => delim::BRACKET,
+                    _ => delim::BRACE,
+                };
+                match delims.pop() {
+                    Some(d) if d == expected => {}
+                    Some(_) => return Err(format!("mismatched closing delimiter: `{s}`")),
+                    None => return Err(format!("unexpected closing delimiter: `{s}`")),
                 }
             }
             kind::DOC => {
@@ -266,7 +278,7 @@ fn lex_toks_slow(ex: &mut Expander, text: &str, span: PmSpan) -> Result<Vec<PmTo
         };
         v.push(t);
     }
-    if depth != 0 {
+    if !delims.is_empty() {
         return Err("unclosed delimiter".into());
     }
     Ok(v)
@@ -279,7 +291,16 @@ fn suffix_len(k: u8, s: &str) -> usize {
         kind::LIT_INT | kind::LIT_FLOAT => {
             let hex = s.starts_with("0x") || s.starts_with("0X");
             let b = s.as_bytes();
-            let mut i = if hex || s.starts_with("0o") || s.starts_with("0b") { 2 } else { 0 };
+            let mut i = if hex
+                || s.starts_with("0o")
+                || s.starts_with("0O")
+                || s.starts_with("0b")
+                || s.starts_with("0B")
+            {
+                2
+            } else {
+                0
+            };
             while i < b.len() {
                 let c = b[i];
                 let digit = c.is_ascii_digit() || c == b'_' || (hex && c.is_ascii_hexdigit());
@@ -508,11 +529,30 @@ mod tests {
             "(a[b{c}])",
             "foo)",
             "(unclosed",
+            "(]",
+            "{)",
+            "[}",
+            "((])",
         ];
         for s in fast_cases {
             let fast = lex_toks_ascii_fast(s, span).expect("expected ASCII fast path");
             let slow = lex_toks_slow(&mut ex, s, span);
             assert_eq!(fast, slow, "mismatch on `{s}`");
+        }
+        for bad in ["(]", "{)", "[}", "((])", "(/*c*/]"] {
+            assert!(lex_toks(&mut ex, bad, span).is_err(), "expected delimiter error on `{bad}`");
+        }
+        for (lit, exp_text, exp_suf) in [
+            ("0B101u32", "0B101", Some("u32")),
+            ("0O77usize", "0O77", Some("usize")),
+            ("0b101_i64", "0b101_", Some("i64")),
+            ("0XFFu8", "0XFF", Some("u8")),
+        ] {
+            let toks = lex_toks(&mut ex, lit, span).expect("uppercase radix literal");
+            assert_eq!(toks.len(), 1);
+            assert_eq!(toks[0].tag, tag::LIT);
+            assert_eq!(toks[0].text, exp_text, "bad text for `{lit}`");
+            assert_eq!(toks[0].suffix.as_deref(), exp_suf, "bad suffix for `{lit}`");
         }
         let fallback_cases = [
             "r\"raw\"",

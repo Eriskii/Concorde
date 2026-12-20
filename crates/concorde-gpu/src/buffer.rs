@@ -114,33 +114,84 @@ pub struct GpuBuffer<T: Copy> {
     /// Objective-C message each, about 3% of lowering's CPU, whose every op went through `as_mut_slice`).
     ptr: usize,
     len: usize,
+    /// True for read-only file mappings (`map_file` / `map_file_region`); `as_mut_slice` and `zero` refuse them.
+    read_only: bool,
     _marker: PhantomData<T>,
 }
 
 impl<T: Copy> GpuBuffer<T> {
     /// Wraps an existing raw buffer holding at least `len` elements.
     pub(crate) fn from_raw(raw: RawBuffer, len: usize) -> Self {
-        debug_assert!(raw.length() >= len * std::mem::size_of::<T>());
+        Self::from_raw_access(raw, len, false)
+    }
+
+    pub(crate) fn from_raw_ro(raw: RawBuffer, len: usize) -> Self {
+        Self::from_raw_access(raw, len, true)
+    }
+
+    fn from_raw_access(raw: RawBuffer, len: usize, read_only: bool) -> Self {
+        let bytes = len.checked_mul(std::mem::size_of::<T>()).expect("GpuBuffer::from_raw: byte length overflow");
+        assert!(
+            raw.length() >= bytes,
+            "GpuBuffer::from_raw: backing buffer ({} bytes) smaller than requested {bytes} bytes",
+            raw.length()
+        );
         let ptr = raw.contents_ptr() as usize;
-        Self { raw, ptr, len, _marker: PhantomData }
+        assert!(
+            len == 0 || (ptr != 0 && ptr.is_multiple_of(std::mem::align_of::<T>())),
+            "GpuBuffer::from_raw: buffer pointer {ptr:#x} misaligned for align {}",
+            std::mem::align_of::<T>()
+        );
+        Self { raw, ptr, len, read_only, _marker: PhantomData }
     }
 
     pub(crate) fn retained(&self) -> RawBuffer {
         self.raw.clone()
     }
 
+    /// Consumes `self` and returns an exclusively-owned view of the same backing memory as elements of type `U`
+    /// (`len * size_of::<T>() / size_of::<U>()`, rounding down). Prefer this over [`Self::reinterpret`] whenever
+    /// exclusive ownership can be transferred, as it avoids creating aliased handles.
+    ///
+    /// # Panics
+    /// If `U` is zero-sized, requires stricter alignment than 16 bytes, or the buffer address is misaligned for `U`.
+    pub fn into_reinterpreted<U: Copy>(self) -> GpuBuffer<U> {
+        let elem = std::mem::size_of::<U>();
+        assert!(elem > 0, "reinterpret: target type cannot be zero-sized");
+        assert!(std::mem::align_of::<U>() <= 16, "reinterpret: alignment of the target type exceeds 16");
+        assert!(
+            self.ptr.is_multiple_of(std::mem::align_of::<U>()),
+            "reinterpret: buffer pointer {:#x} is not aligned to {}",
+            self.ptr,
+            std::mem::align_of::<U>()
+        );
+        let len = self.byte_len() / elem;
+        GpuBuffer { raw: self.raw, ptr: self.ptr, len, read_only: self.read_only, _marker: PhantomData }
+    }
+
     /// A view of the same memory as elements of type `U` (`len * size_of::<T>() / size_of::<U>()` of them, rounding
     /// down). The view shares the memory and keeps the backing buffer alive; writes through either are visible to
-    /// both, so the usual rule applies: no CPU access while an uncompleted batch uses the buffer.
+    /// both, so callers must never hold overlapping `&mut [T]`/`&mut [U]` CPU slices across aliases and must not
+    /// touch the buffer on the CPU while an uncompleted GPU batch uses it. `U` must be valid for any bit pattern
+    /// stored in the buffer (plain-old-data integers/floats/structs) and non-zero-sized.
     ///
     /// `U` must not need stricter alignment than 16 bytes (buffers start 16-byte aligned; file mappings start
     /// page-aligned).
     pub fn reinterpret<U: Copy>(&self) -> GpuBuffer<U> {
+        let elem = std::mem::size_of::<U>();
+        assert!(elem > 0, "reinterpret: target type cannot be zero-sized");
         assert!(std::mem::align_of::<U>() <= 16, "reinterpret: alignment of the target type exceeds 16");
+        assert!(
+            self.ptr.is_multiple_of(std::mem::align_of::<U>()),
+            "reinterpret: buffer pointer {:#x} is not aligned to {}",
+            self.ptr,
+            std::mem::align_of::<U>()
+        );
         GpuBuffer {
             raw: self.raw.clone(),
             ptr: self.ptr,
-            len: self.byte_len() / std::mem::size_of::<U>(),
+            len: self.byte_len() / elem,
+            read_only: self.read_only,
             _marker: PhantomData,
         }
     }
@@ -194,8 +245,10 @@ impl<T: Copy> GpuBuffer<T> {
         unsafe { std::slice::from_raw_parts(ptr, self.len) }
     }
 
-    /// CPU view. Only use while no uncompleted batch reads or writes this buffer.
+    /// CPU view. Only use while no uncompleted batch reads or writes this buffer, and never on a read-only `map_file`
+    /// buffer or concurrently with an overlapping `reinterpret` slice.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
+        assert!(!self.read_only, "GpuBuffer::as_mut_slice called on a read-only mapping");
         if self.len == 0 {
             return &mut [];
         }
@@ -204,6 +257,7 @@ impl<T: Copy> GpuBuffer<T> {
     }
 
     pub fn zero(&mut self) {
+        assert!(!self.read_only, "GpuBuffer::zero called on a read-only mapping");
         if self.len == 0 {
             return;
         }
@@ -252,5 +306,39 @@ pub fn ensure_cap<'a, T: Copy>(
             let new_len = min_len.max(64);
             Ok(slot.insert(ctx.alloc_buffer::<T>(new_len)?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::MetalContext;
+
+    #[test]
+    fn into_reinterpreted_transfers_ownership_and_preserves_bytes() {
+        let ctx = MetalContext::host_only();
+        let mut buf = ctx.alloc_zeroed::<u32>(4).unwrap();
+        buf.as_mut_slice().copy_from_slice(&[0x0403_0201, 0x0807_0605, 0, 0]);
+        let bytes = buf.into_reinterpreted::<u8>();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(&bytes.as_slice()[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "zero-sized")]
+    fn reinterpret_rejects_zst() {
+        let ctx = MetalContext::host_only();
+        let buf = ctx.alloc_zeroed::<u32>(4).unwrap();
+        let _ = buf.reinterpret::<()>();
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only")]
+    fn map_file_rejects_as_mut_slice() {
+        let path = std::env::temp_dir().join(format!("concorde-ro-test-{}.bin", std::process::id()));
+        std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
+        let ctx = MetalContext::host_only();
+        let mut buf = ctx.map_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = buf.as_mut_slice();
     }
 }

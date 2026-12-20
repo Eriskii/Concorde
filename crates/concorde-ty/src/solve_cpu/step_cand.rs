@@ -155,6 +155,23 @@ impl Solver<'_> {
                 }
                 w.st.ivar = vec![UNSET; ng as usize];
             }
+            CandKind::Env => {
+                let Clause::Trait { args, .. } =
+                    super::solver::env_clauses(self.table.envs, &self.envs, env)[cand.id as usize]
+                else {
+                    return Err(Answer { status: Status::Ok, cand: cand.kind, rec: cand.id, ..Default::default() });
+                };
+                let mut st = UState::new(0);
+                if !super::unify::unify_args(&self.tcx, self.tcx.list(args), &goal, &mut st, true) {
+                    return Err(Answer::of(Status::No));
+                }
+                st.ivar.resize(ng as usize, UNSET);
+                for &(p, t, _) in &st.deferred {
+                    w.obls.push(Obl::Eq(p, t));
+                }
+                st.deferred.clear();
+                w.st = st;
+            }
             _ => return Err(Answer { status: Status::Ok, cand: cand.kind, rec: cand.id, ..Default::default() }),
         }
         w.done = vec![false; w.obls.len()];

@@ -72,13 +72,23 @@ impl<'a> B<'a, '_> {
 
     fn bind_pat_in(&mut self, p: u32, o: Op, declare: bool, may_move: bool) -> Result<(), Gave> {
         let mut o = o;
-        // Default binding modes: the references the pattern matched through make its bindings `ref` (`ref mut` when
-        // every one of them is `&mut`).
+        // Default binding modes and `deref_patterns` smart-pointer peels: references peeled make bindings `ref`
+        // (`ref mut` when every one is `&mut`); `pderef` bits mark overloaded `Deref`/`DerefMut` (or `Box`) peels.
         let peel = self.tb.padj.get(&p).copied().unwrap_or(0);
-        for _ in 0..peel.min(16) {
-            let shared = self.cx.tys.kind(o.ty) != tk::REF_MUT;
-            self.dbm = if shared || self.dbm == 1 { 1 } else { 2 };
-            o = self.deref_builtin(o, p);
+        let pderef = self.tb.pderef.get(&p).copied().unwrap_or(0);
+        let pderef_mut = pderef & (1 << 31) != 0;
+        for i in 0..peel.min(16) {
+            if (pderef >> i) & 1 != 0 {
+                if self.ptr_of(o.ty) == Some(Ptr::Box) {
+                    o = self.deref_builtin(o, p);
+                } else {
+                    o = self.deref_overloaded(None, o, pderef_mut, p);
+                }
+            } else {
+                let shared = self.cx.tys.kind(o.ty) != tk::REF_MUT;
+                self.dbm = if shared || self.dbm == 1 { 1 } else { 2 };
+                o = self.deref_builtin(o, p);
+            }
         }
         let pexp = self.pexp(p);
         if pexp != 0 && o.ty == 0 {
@@ -163,11 +173,16 @@ impl<'a> B<'a, '_> {
                     self.bind_pat_mode(self.first_pat(f).unwrap_or(f), sub, declare, may_move)?;
                 }
             }
-            k::PAT_REF | k::PAT_BOX => {
-                if self.kind(p) == k::PAT_REF {
-                    self.dbm = 0;
-                }
+            k::PAT_REF => {
+                self.dbm = 0;
                 let d = self.deref_builtin(o, p);
+                if let Some(c) = self.first_pat(p) {
+                    self.bind_pat_mode(c, d, declare, may_move)?;
+                }
+            }
+            k::PAT_BOX => {
+                let ty = self.cx.tys.pointee(o.ty).unwrap_or(0);
+                let d = self.project(&o, Proj::Deref(Ptr::Box), ty);
                 if let Some(c) = self.first_pat(p) {
                     self.bind_pat_mode(c, d, declare, may_move)?;
                 }

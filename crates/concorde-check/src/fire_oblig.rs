@@ -209,12 +209,22 @@ impl Chk<'_> {
                 self.type_err(bi, crate::errors::ek::SOLVER, node, p.a, p.b);
                 Fire::Done
             }
-            // The bound does not hold (rustc: E0277). Off by default (`CONCORDE_STRICT_ALL=1`): the solver also says
-            // `No` for bounds that hold (`i32: MetaSized`, `String: Default`, `Chars: DoubleEndedIterator` in m4
-            // programs that run right; docs/TYPES.md, rule 254).
+            // The bound does not hold (rustc: E0277), except for `<Res as Residual<O>>::TryType: FromResidual<Res>`
+            // implied by `Residual`'s item bound `type TryType: Try<Output = O, Residual = Self>` + `Try: FromResidual<Self::Residual>`.
             Status::No => {
+                if p.a == self.lang.from_residual
+                    && self.lang.residual_try_type != crate::ast::NONE
+                    && ra.len() == 2
+                    && ra[0] != 0
+                    && ra[0] & concorde_ty::consts::CONST_TAG == 0
+                    && self.kind(ra[0]) == tk::ALIAS_PROJ
+                    && self.ent(ra[0])[1] == self.lang.residual_try_type
+                    && self.list_ref(self.ent(ra[0])[2]).first().copied() == Some(ra[1])
+                {
+                    return Fire::Done;
+                }
                 let node = self.pend_node(i);
-                self.type_err_off(bi, crate::errors::ek::OBLIG, node, p.a, p.b);
+                self.type_err(bi, crate::errors::ek::OBLIG, node, p.a, p.b);
                 Fire::Done
             }
             _ => Fire::Done,

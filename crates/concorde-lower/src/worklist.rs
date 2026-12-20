@@ -321,12 +321,13 @@ pub fn lower_all<'a>(
     // (`#[no_mangle]`/`#[export_name]`), `#[used]`/`#[link_section]` static candidates, `#[thread_local]` statics,
     // and (for `cdylib`/`staticlib`) user-crate `pub` non-generic fns — parallelized across `ShardWorkers` for large
     // worlds while preserving exact ascending `d` order.
-    let (mut foreign_mods, mut export_cands, mut tls_defs, mut used_cands, mut pub_c_cands) =
-        (vec![], vec![], vec![], vec![], vec![]);
+    let (mut foreign_mods, mut export_cands, mut tls_defs, mut used_cands, mut pub_c_cands, mut user_adts, mut user_consts) =
+        (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let mut user_ph = None;
     let n_defs = cx.w.defs.len();
     let scan_range = |cx: &Cx<'_>, lo: usize, hi: usize| {
-        let (mut fm, mut ec, mut td, mut uc, mut pc) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut fm, mut ec, mut td, mut uc, mut pc, mut ua, mut uco) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut ph = None;
         for d in lo as u32..hi as u32 {
             let kd = cx.w.kind(d);
@@ -337,8 +338,16 @@ pub fn lower_all<'a>(
             if !cx.in_user_crates(d) {
                 continue;
             }
+            let in_user_krate = cx.f.krate.get(d as usize) == Some(&cx.user_krate);
             match kd {
                 dk::FOREIGN_MOD => fm.push(d),
+                dk::STRUCT | dk::ENUM | dk::UNION if in_user_krate => ua.push(d),
+                dk::CONST | dk::ASSOC_CONST if in_user_krate && !cx.is_foreign(d) && cx.w.gen_total[d as usize] == 0 => {
+                    let parent = cx.w.parent(d);
+                    if parent == concorde_ty::consts::NONE || cx.w.kind(parent) != dk::TRAIT {
+                        uco.push(d);
+                    }
+                }
                 dk::FN | dk::ASSOC_FN | dk::STATIC => {
                     if kd == dk::FN && ph.is_none() && cx.has_attr(d, "panic_handler") {
                         ph = Some(d);
@@ -352,7 +361,7 @@ pub fn lower_all<'a>(
                         }
                         if is_lib
                             && kd == dk::FN
-                            && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
+                            && in_user_krate
                             && cx.w.gen_total[d as usize] == 0
                             && cx.prov.refs.resolved.dvis.as_slice().get(d as usize)
                                 == Some(&concorde_resolve::consts::PUBLIC)
@@ -372,7 +381,7 @@ pub fn lower_all<'a>(
                 _ => {}
             }
         }
-        (fm, ec, td, uc, pc, ph)
+        (fm, ec, td, uc, pc, ua, uco, ph)
     };
     if opts.shards > 1 && n_defs >= 8192 {
         struct ScanCx<'a, 'b>(&'b Cx<'a>);
@@ -382,7 +391,7 @@ pub fn lower_all<'a>(
         let scx_ref = &scx;
         let n = opts.shards.clamp(2, 16);
         let chunk = n_defs.div_ceil(n);
-        type ScanPart = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Option<u32>);
+        type ScanPart = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Option<u32>);
         let parts: std::sync::Mutex<Vec<Option<ScanPart>>> =
             std::sync::Mutex::new((0..n).map(|_| None).collect());
         let run_part = |scx: &ScanCx<'_, '_>, idx: usize| {
@@ -398,15 +407,19 @@ pub fn lower_all<'a>(
             tls_defs.extend(part.2);
             used_cands.extend(part.3);
             pub_c_cands.extend(part.4);
+            user_adts.extend(part.5);
+            user_consts.extend(part.6);
             if user_ph.is_none() {
-                user_ph = part.5;
+                user_ph = part.7;
             }
         }
     } else {
-        (foreign_mods, export_cands, tls_defs, used_cands, pub_c_cands, user_ph) = scan_range(&cx, 0, n_defs);
+        (foreign_mods, export_cands, tls_defs, used_cands, pub_c_cands, user_adts, user_consts, user_ph) =
+            scan_range(&cx, 0, n_defs);
     }
     st.link_libs = cx.link_libs_of(&foreign_mods);
     cx.init_exports(&export_cands);
+    validate_user_adts_and_consts(&mut cx, &user_adts, &user_consts)?;
     let (main, is_bare_start) = if is_lib {
         (None, false)
     } else if let Some(d) = rustc_main(&cx)
@@ -512,7 +525,6 @@ pub fn lower_all<'a>(
             if !cx.item_attr(d, "thread_local")
                 && let Ok(t) = cx.static_ty(d)
                 && let Ok(off) = cx.static_data(&mut m, d, t)
-                && is_lib
             {
                 let obj_sym = cx.fixed_symbol(d).map_or_else(|| cx.obj_symbol(&sym), String::from);
                 m.add_data_export(&obj_sym, off);
@@ -684,6 +696,64 @@ fn lower_serial(
         inits.push((FuncId(fid_of[&def]), off, t));
     }
     Ok(inits)
+}
+
+/// Validates user-crate ADTs (invalid `#[repr(...)]`, out-of-range enum discriminants, infinite-size / `TooDeep`
+/// types, empty unions, size overflows) and non-generic `const` items (e.g. `const X: i32 = 1 / 0;`) eagerly so
+/// invalid definitions fail compilation even when unreferenced by `main`.
+fn validate_user_adts_and_consts(cx: &mut Cx<'_>, user_adts: &[u32], user_consts: &[u32]) -> R<()> {
+    use concorde_layout::LayoutError;
+    use concorde_ty::consts::{NONE, tf, ty as tyc};
+    for &d in user_adts {
+        if let Some(info) = cx.lc.tcx.table().adts.get(&d) {
+            if let Err(e) = info.repr.validate() {
+                return Err(format!("invalid `#[repr(...)]` on `{}`: {e}", cx.path(d)));
+            }
+            if let Err(ref msg) = info.discrs {
+                return Err(format!("invalid enum discriminant on `{}`: {msg}", cx.path(d)));
+            }
+        }
+        let n_gen = cx.w.gen_total[d as usize] as usize;
+        let adt_ty = if n_gen == 0 {
+            cx.tcx().adt(d, &[])
+        } else {
+            let args = vec![tyc::UNIT; n_gen];
+            cx.tcx().adt(d, &args)
+        };
+        if let Err(e) = cx.lc.layout_of(adt_ty) {
+            match e {
+                LayoutError::TooDeep => {
+                    return Err(format!("recursive type `{}` has infinite size", cx.path(d)));
+                }
+                LayoutError::ReprConflict | LayoutError::SizeOverflow | LayoutError::EmptyUnion => {
+                    return Err(format!("invalid layout for `{}`: {e}", cx.path(d)));
+                }
+                _ => {}
+            }
+        }
+    }
+    for &d in user_consts {
+        let mut cur = cx.w.parent(d);
+        let mut generic_ancestor = false;
+        while cur != NONE && (cur as usize) < cx.w.gen_total.len() {
+            if cx.w.gen_total[cur as usize] > 0 {
+                generic_ancestor = true;
+                break;
+            }
+            cur = cx.w.parent(cur);
+        }
+        if generic_ancestor || cx.body_of(d).is_err() {
+            continue;
+        }
+        let t = cx.w.ty_of.get(d as usize).copied().unwrap_or(0);
+        if t == 0 || cx.tcx().flags(t) & (tf::HAS_ERROR | tf::HAS_PARAM) != 0 {
+            continue;
+        }
+        if let Err(e) = cx.eval_const(d, &[]) {
+            return Err(format!("evaluation of constant `{}` failed: {e}", cx.path(d)));
+        }
+    }
+    Ok(())
 }
 
 impl Stats {

@@ -43,6 +43,7 @@ pub fn univariant(fields: &[L], repr: &Repr, kind: StructKind) -> R<Layout> {
 }
 
 fn univariant_biased(fields: &[L], repr: &Repr, kind: StructKind, bias: NicheBias) -> R<Layout> {
+    repr.validate()?;
     let pack = repr.pack;
     let mut align = if pack.is_some() { 1 } else { AGGREGATE_ALIGN };
     let mut max_repr_align = repr.align;

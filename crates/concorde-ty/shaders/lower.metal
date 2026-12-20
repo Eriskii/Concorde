@@ -214,7 +214,7 @@ kernel void ty_step_a(
                 autos[j] = v;
             }
             sort_bindings(bi, bt, nb);
-            uint nargs = (principal != NONE && plist != 0u && plist != UNSET) ? pool[plist - 1u] - 1u : 0u;
+            uint nargs = (principal != NONE && plist != 0u && plist != UNSET && pool[plist - 1u] > 0u) ? pool[plist - 1u] - 1u : 0u;
             uint total = 4u + na + nargs + 2u * nb;
             if (bad || total > nk + ROW_SLACK) { set_out(s, TY_ERR0 + ERR_DYN); break; }
             uint q = 0u, af = 0u;

@@ -55,6 +55,43 @@ pub struct ItemInfo {
     pub pointee: Option<String>,
 }
 
+pub(crate) const DEFAULT_CRATE_MARKER: &str = "__concorde_crate";
+pub(crate) const DEFAULT_BODY_MARKER: &str = "__concorde_body";
+
+impl ItemInfo {
+    fn mentions(&self, needle: &str) -> bool {
+        self.name.contains(needle)
+            || self.params.iter().any(|s| s.contains(needle))
+            || self.args.iter().any(|s| s.contains(needle))
+            || self.where_preds.iter().any(|s| s.contains(needle))
+            || self.projections.iter().any(|s| s.contains(needle))
+            || self.coerce_shared.as_deref().is_some_and(|s| s.contains(needle))
+            || self.pointee.as_deref().is_some_and(|s| s.contains(needle))
+            || self.variants.iter().any(|v| {
+                v.name.contains(needle)
+                    || v.fields
+                        .iter()
+                        .any(|f| f.name.as_deref().is_some_and(|s| s.contains(needle)) || f.ty.contains(needle))
+            })
+    }
+
+    /// Returns `base` (zero-alloc fast path) unless user text in `self` already mentions `base`, in which case
+    /// picks a fresh `{base}_{k}` identifier that cannot collide with any user name, generic, or field type.
+    pub(crate) fn fresh_marker(&self, base: &'static str) -> std::borrow::Cow<'static, str> {
+        if !self.mentions(base) {
+            return std::borrow::Cow::Borrowed(base);
+        }
+        let mut k = 0u32;
+        loop {
+            let cand = format!("{base}_{k}");
+            if !self.mentions(&cand) {
+                return std::borrow::Cow::Owned(cand);
+            }
+            k += 1;
+        }
+    }
+}
+
 fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo) {
     let a = &ex.arena;
     for p in a.children(g) {

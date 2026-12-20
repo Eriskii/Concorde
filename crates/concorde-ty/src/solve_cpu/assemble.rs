@@ -171,9 +171,17 @@ impl Solver<'_> {
             if let Clause::Trait { trait_def, args } = *c
                 && trait_def == tr
             {
-                // Skip clauses on projections for concrete goals, or concrete-head clauses for rigid param-rooted projections (docs/TYPES.md rule 664).
+                // Skip clauses on abstract/open projections for concrete goals, or concrete-head clauses for rigid
+                // param-rooted projections (docs/TYPES.md rule 664). Only purely concrete normalizable projections
+                // (no param/infer/opaque/free-alias/error, e.g. `<Vec<Kind> as Archive>::Archived`) are kept and
+                // verified via `CANDEVAL`.
+                const ABSTRACT_PROJ: u32 =
+                    tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
                 let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));
-                if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
+                if self.tcx.kind(c0) == tk::ALIAS_PROJ
+                    && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR)
+                    && self.tcx.flags(c0) & ABSTRACT_PROJ != 0
+                {
                     continue;
                 }
                 if g0 == tk::ALIAS_PROJ
@@ -286,6 +294,9 @@ impl Solver<'_> {
                         a.neg = true;
                     }
                 } else {
+                    if self.impl_violates_fn_ptr_bound(im.def, &st.pbind) {
+                        continue;
+                    }
                     a.cands.push(Cand { kind: CandKind::Impl, id: rec });
                 }
             }
@@ -316,28 +327,84 @@ impl Solver<'_> {
                 !global[k - 1]
             });
         }
-        self.winnow_static(&mut a.cands);
+        self.winnow_static(&mut a.cands, goal, env);
         a
     }
 
-    /// Static candidate winnowing: env > trivial builtin > object > impl > non-trivial builtin.
-    fn winnow_static(&self, c: &mut Vec<Cand>) {
+    /// Whether an `Env` candidate's header unification deferred a concrete (non-param-rooted) projection equality that
+    /// `CANDEVAL` must normalize and verify (e.g. `<Vec<Kind> as Archive>::Archived == ArchivedVec<ArchivedKind>`).
+    pub(crate) fn env_cand_needs_eval(&self, id: u32, goal: &[u32], env: u32) -> bool {
+        let Some(&Clause::Trait { args, .. }) = super::solver::env_clauses(self.table.envs, &self.envs, env).get(id as usize)
+        else {
+            return false;
+        };
+        let mut st = UState::new(0);
+        if !clause_matches(&self.tcx, self.tcx.list(args), goal, &mut st) || st.deferred.is_empty() {
+            return false;
+        }
+        const ABSTRACT_PROJ: u32 =
+            tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
+        let concrete_proj = |x: u32| {
+            x != 0
+                && x != UNSET
+                && x & crate::consts::CONST_TAG == 0
+                && self.tcx.kind(x) == tk::ALIAS_PROJ
+                && self.tcx.flags(x) & ABSTRACT_PROJ == 0
+        };
+        st.deferred.iter().any(|&(p, t, _)| concrete_proj(p) || concrete_proj(t))
+    }
+
+    /// Static candidate winnowing: exact env > trivial builtin > object > impl > non-trivial builtin.
+    /// An `Env` candidate with an unverified concrete deferred projection does not statically drop other candidates.
+    fn winnow_static(&self, c: &mut Vec<Cand>, goal: &[u32], env: u32) {
         if c.len() < 2 {
             return;
         }
         let has = |k: CandKind| c.iter().any(|x| x.kind == k);
-        let (env, obj) = (has(CandKind::Env), has(CandKind::Object));
+        let exact_env = c.iter().any(|x| x.kind == CandKind::Env && !self.env_cand_needs_eval(x.id, goal, env));
+        let obj = has(CandKind::Object);
         let triv = c.iter().any(|x| x.kind == CandKind::Builtin && x.id == 0);
         let imp = has(CandKind::Impl);
         c.retain(|x| match x.kind {
             CandKind::Env => true,
-            _ if env => false,
+            _ if exact_env => false,
             CandKind::Impl => !(obj || triv),
             CandKind::Builtin => !(x.id != 0 && (imp || triv)),
             CandKind::Object => !triv,
             _ => true,
         });
         c.dedup();
+    }
+
+    /// Whether any `PARAM(p): FnPtr` where-clause of `impl_def` binds `p` to a concrete non-`FN_PTR` type.
+    /// `FnPtr` is a sealed compiler-only trait (`#[rustc_deny_explicit_impl]`), so blanket `core::ptr` impls
+    /// (`impl<F: FnPtr> Debug/PartialEq/Hash/... for F`) can never apply to concrete ADTs, primitives, or `FN_DEF`s.
+    fn impl_violates_fn_ptr_bound(&self, impl_def: u32, pbind: &[u32]) -> bool {
+        let fn_ptr_tr = self.w.lang_def[super::consts::lk::FN_PTR_TRAIT as usize - 1];
+        if fn_ptr_tr == crate::consts::NONE || pbind.is_empty() {
+            return false;
+        }
+        for &pr in self.preds(impl_def) {
+            if pr.kind != pk::TRAIT || pr.neg || pr.tags & pk::TAG_PRED == 0 || pr.b != fn_ptr_tr || pr.a == 0 {
+                continue;
+            }
+            let Some(&arg0) = self.tcx.list(pr.a).first() else { continue };
+            if arg0 == 0 || arg0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(arg0) != tk::PARAM {
+                continue;
+            }
+            let idx = self.tcx.ent(arg0)[1] as usize;
+            let Some(&bound) = pbind.get(idx) else { continue };
+            if bound == 0 || bound == UNSET || bound & crate::consts::CONST_TAG != 0 {
+                continue;
+            }
+            if !matches!(
+                self.tcx.kind(bound),
+                tk::FN_PTR | tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::INFER | tk::ERROR
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn is_auto(&self, tr: u32) -> bool {
@@ -447,5 +514,131 @@ mod tests {
         let open_y = s.tcx.infer(5, 0);
         let ref_mut_open = s.tcx.mk(tk::REF_MUT, open_y, 0);
         assert_eq!(s.eval(1, &[ref_mut_open], env).ans.status, Status::Ambig);
+    }
+
+    #[test]
+    fn blanket_fn_ptr_impl_rejected_for_non_fn_ptr_adt() {
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let no_debug = tcx.adt(3, &[]);
+        let fn_ptr = {
+            let sig = tcx.intern_list(&[0, u32_ty, ty::UNIT]);
+            tcx.mk(tk::FN_PTR, sig, 0)
+        };
+        let tref_p0 = tcx.intern_list(&[p0]);
+        let mut imp_dbg = imp(&tcx, 4, 2, p0, tref_p0, 0);
+        imp_dbg.simp = u32::MAX;
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),  // 1: FnPtr
+                (dk::TRAIT, 0, 0),  // 2: Debug
+                (dk::STRUCT, 0, 0), // 3: NoDebug
+                (dk::IMPL, 0, 0),   // 4: impl<F: FnPtr> Debug for F
+            ],
+            &[0, 1, 1, 0, 1],
+        );
+        wb.lang(1, super::super::consts::lk::FN_PTR_TRAIT);
+        wb.pred(4, pk::TRAIT, pk::TAG_PRED, tref_p0, 1);
+        wb.imp(imp_dbg);
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.select(2, &[no_debug], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[no_debug], 0).ans.status, Status::No);
+        assert_eq!(s.select(2, &[fn_ptr], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[fn_ptr], 0).ans.status, Status::Ok);
+        let env = s.add_env(vec![Clause::Trait { trait_def: 1, args: tref_p0 }]);
+        assert_eq!(s.eval(2, &[p0], env).ans.status, Status::Ok);
+    }
+
+    #[test]
+    fn concrete_projection_env_clause_normalizes_and_rejects_mismatch() {
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let d_param = tcx.mk(tk::PARAM, 1, 2);
+        let kind_ty = tcx.adt(4, &[]);
+        let arch_kind = tcx.adt(5, &[]);
+        let vec_p0 = tcx.adt(6, &[p0]);
+        let vec_kind = tcx.adt(6, &[kind_ty]);
+        let arch_vec_kind = tcx.adt(7, &[arch_kind]);
+        let p0_arch = tcx.alias(2, &[p0]);
+        let arch_vec_p0_arch = tcx.adt(7, &[p0_arch]);
+        let vec_kind_arch = tcx.alias(2, &[vec_kind]);
+        let u32_arch = tcx.alias(2, &[u32_ty]);
+        let wrong_ty = tcx.adt(8, &[]);
+
+        let tref_arch_kind = tcx.intern_list(&[kind_ty]);
+        let tref_arch_vec = tcx.intern_list(&[vec_p0]);
+        let tref_arch_u32 = tcx.intern_list(&[u32_ty]);
+        let env_good_args = tcx.intern_list(&[vec_kind_arch, vec_kind, d_param]);
+        let env_bad_args = tcx.intern_list(&[u32_arch, vec_kind, d_param]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),     // 1: Archive
+                (dk::ASSOC_TY, 1, 10), // 2: Archive::Archived
+                (dk::TRAIT, 0, 2),     // 3: Deserialize<T, D>
+                (dk::STRUCT, 0, 3),    // 4: Kind
+                (dk::STRUCT, 0, 4),    // 5: ArchivedKind
+                (dk::STRUCT, 0, 5),    // 6: Vec<T>
+                (dk::STRUCT, 0, 6),    // 7: ArchivedVec<T>
+                (dk::STRUCT, 0, 7),    // 8: WrongArchived
+                (dk::IMPL, 0, 0),      // 9: impl Archive for Kind
+                (dk::ASSOC_TY, 9, 10), // 10: type Archived = ArchivedKind
+                (dk::IMPL, 0, 0),      // 11: impl<T> Archive for Vec<T>
+                (dk::ASSOC_TY, 11, 10),// 12: type Archived = ArchivedVec<T::Archived>
+                (dk::IMPL, 0, 0),      // 13: impl Archive for u32
+                (dk::ASSOC_TY, 13, 10),// 14: type Archived = WrongArchived
+            ],
+            &[0, 1, 1, 3, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0],
+        );
+        wb.w.ty_of[10] = arch_kind;
+        wb.w.ty_of[12] = arch_vec_p0_arch;
+        wb.w.ty_of[14] = wrong_ty;
+        wb.w.assoc.insert((9, super::super::world::NS_TYPE | 10), 10);
+        wb.w.assoc.insert((11, super::super::world::NS_TYPE | 10), 12);
+        wb.w.assoc.insert((13, super::super::world::NS_TYPE | 10), 14);
+        wb.imp(imp(&tcx, 9, 1, kind_ty, tref_arch_kind, 0));
+        wb.imp(imp(&tcx, 11, 1, vec_p0, tref_arch_vec, 0));
+        wb.imp(imp(&tcx, 13, 1, u32_ty, tref_arch_u32, 0));
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        // Positive (`c80_rkyv`): `<Vec<Kind> as Archive>::Archived: Deserialize<Vec<Kind>, D>` satisfies
+        // `ArchivedVec<ArchivedKind>: Deserialize<Vec<Kind>, D>` via normalization in `CANDEVAL`.
+        let env_good = s.add_env(vec![Clause::Trait { trait_def: 3, args: env_good_args }]);
+        assert_eq!(s.select(3, &[arch_vec_kind, vec_kind, d_param], env_good).ans.status, Status::Ok);
+        assert_eq!(s.eval(3, &[arch_vec_kind, vec_kind, d_param], env_good).ans.status, Status::Ok);
+
+        // Negative (soundness): `<u32 as Archive>::Archived` normalizes to `WrongArchived != ArchivedVec<ArchivedKind>`.
+        let env_bad = s.add_env(vec![Clause::Trait { trait_def: 3, args: env_bad_args }]);
+        assert_eq!(s.select(3, &[arch_vec_kind, vec_kind, d_param], env_bad).ans.status, Status::No);
+        assert_eq!(s.eval(3, &[arch_vec_kind, vec_kind, d_param], env_bad).ans.status, Status::No);
+
+        // Parameterized non-param-rooted projection (`<Vec<T> as Archive>::Archived`, `HAS_PARAM != 0`) must NOT
+        // shadow `impl<T> Archive for Vec<T>` when normalizing `<Vec<T> as Archive>::Archived`.
+        let vec_p0_arch = s.tcx.alias(2, &[vec_p0]);
+        let env_param_proj_args = s.tcx.intern_list(&[vec_p0_arch]);
+        let env_t_arch = s.tcx.intern_list(&[p0]);
+        let env_param_proj = s.add_env(vec![
+            Clause::Trait { trait_def: 1, args: env_param_proj_args },
+            Clause::Trait { trait_def: 1, args: env_t_arch },
+        ]);
+        let norm = s.project(2, &[vec_p0], env_param_proj);
+        assert_eq!(norm.ans.status, Status::Ok);
+        assert_eq!(s.term(&norm), arch_vec_p0_arch);
+
+        // Opaque-rooted projection (`<{opaque} as Archive>::Archived`, `HAS_OPAQUE != 0`) must NOT match a concrete
+        // ADT goal like `Kind: Archive` (regression for `cc::tool::from_find_msvc_tools` / `c45_blake3`).
+        let opaque = s.tcx.mk_list_ty(tk::ALIAS_OPAQUE, 4, &[]);
+        let opaque_arch = s.tcx.alias(2, &[opaque]);
+        let env_opaque_args = s.tcx.intern_list(&[opaque_arch]);
+        let env_opaque = s.add_env(vec![Clause::Trait { trait_def: 1, args: env_opaque_args }]);
+        let norm_kind = s.project(2, &[kind_ty], env_opaque);
+        assert_eq!(norm_kind.ans.status, Status::Ok);
+        assert_eq!(s.term(&norm_kind), arch_kind);
     }
 }

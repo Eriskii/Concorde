@@ -57,6 +57,12 @@ impl B<'_, '_> {
         if fl & (k::F_ASYNC | k::F_GEN) != 0 {
             return self.closure(n, ty);
         }
+        self.block_body(n, ty)
+    }
+
+    /// Evaluates block `n`'s statements and tail expression directly (bypassing the `F_ASYNC`/`F_GEN` closure hook).
+    pub(crate) fn block_body(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
+        let fl = self.fl(n);
         if fl & k::F_CONST != 0 {
             return Ok(Op::val(NONE, ty));
         }
@@ -152,8 +158,13 @@ impl B<'_, '_> {
         let init = if fl & k::F_LET_INIT != 0 { rest.next() } else { None };
         let els = if fl & k::F_LET_ELSE != 0 { rest.next() } else { None };
         let is_super = fl & k::F_SUPER != 0;
-        let saved_super = self.super_let;
-        self.super_let = is_super;
+        let saved_super = self.super_scope;
+        let cur_super = if is_super {
+            saved_super.or_else(|| (self.k.scope_marks.len() > 2).then_some(self.k.scope_marks.len() - 1))
+        } else {
+            None
+        };
+        self.super_scope = cur_super;
         let Some(init) = init else {
             // Declared without a value: its bindings start uninitialized.
             for &b in self.bindings(pat).as_slice() {
@@ -162,17 +173,53 @@ impl B<'_, '_> {
                 let path = self.ir.locals[l as usize].path;
                 self.pt(op::DECL, path, 0, b);
             }
-            self.super_let = saved_super;
+            self.super_scope = saved_super;
             return Ok(());
         };
         let saved_init = self.let_init;
         self.let_init = init;
         self.push_stmt_temps();
+        // `let (p0, p1, ...) = (e0, e1, ...);`: keep each element's loans separate instead of merging all elements
+        // through one tuple aggregate value (which would falsely tie `p1` to borrows in `e0`).
+        if els.is_none()
+            && self.kind(pat) == k::PAT_TUPLE
+            && self.kind(init) == k::E_TUPLE
+            && !self.tb.padj.contains_key(&pat)
+            && !self.k.has_adj.get(init as usize).copied().unwrap_or(false)
+        {
+            let pk = self.kids(pat);
+            let ik = self.kids(init);
+            if pk.len() == ik.len() && pk.iter().all(|&p| self.kind(p) != k::PAT_REST) {
+                let mut ops = Vec::with_capacity(ik.len());
+                for &e in ik.iter() {
+                    match self.adj(e) {
+                        Ok(o) => ops.push(o),
+                        Err(err) => {
+                            self.let_init = saved_init;
+                            self.super_scope = saved_super;
+                            self.pop_stmt_temps(s);
+                            return Err(err);
+                        }
+                    }
+                }
+                self.let_init = saved_init;
+                let mut res = Ok(());
+                for (&p, o) in pk.iter().zip(ops) {
+                    if let Err(err) = self.bind_pat(p, o, true) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                self.super_scope = saved_super;
+                self.pop_stmt_temps(s);
+                return res;
+            }
+        }
         let o = match self.adj(init) {
             Ok(o) => o,
             Err(e) => {
                 self.let_init = saved_init;
-                self.super_let = saved_super;
+                self.super_scope = saved_super;
                 self.pop_stmt_temps(s);
                 return Err(e);
             }
@@ -181,19 +228,17 @@ impl B<'_, '_> {
         if let Some(e) = els {
             self.inspect(&o, s);
             let ok = self.branch();
-            self.super_let = saved_super;
+            self.super_scope = saved_super;
             if let Err(err) = self.effect(e) {
                 self.pop_stmt_temps(s);
                 return Err(err);
             }
             self.unreachable();
             self.enter(ok);
-            if is_super {
-                self.super_let = true;
-            }
+            self.super_scope = cur_super;
         }
         let r = self.bind_pat(pat, o, true);
-        self.super_let = saved_super;
+        self.super_scope = saved_super;
         self.pop_stmt_temps(s);
         r
     }
@@ -370,12 +415,17 @@ impl B<'_, '_> {
             _ => {
                 // `for pat in iter { body }`: the iterator lives through the loop (`next(&mut iter)` each time).
                 let (pat, iter, body) = (kids[0], kids[1], kids[2]);
+                let iter_ty = self.nty(iter);
+                let pty = match self.pexp(pat) { 0 => self.nty(pat), t => t };
+                // Iterating by reference (`&slice`, `&mut vec`) yields `&T`/`&mut T` whose `TOP` is the outer borrow
+                // and `INNER` is `T`'s regions; preserve the two buckets separately so `*elem` does not inherit `TOP`.
+                let ref_iter = matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
+                    && matches!(self.cx.tys.kind(pty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT);
                 let it = self.val_node(iter)?;
-                let iv = self.fold_val(&[it], self.nty(iter), iter, true);
+                let iv = self.fold_val(&[it], iter_ty, iter, !ref_iter);
                 self.goto(header);
                 self.enter(header);
-                let pty = match self.pexp(pat) { 0 => self.nty(pat), t => t };
-                let item = self.fold_vals(&[iv], pty, n, true);
+                let item = self.fold_vals(&[iv], pty, n, !ref_iter);
                 let body_b = self.new_block();
                 self.goto(body_b);
                 self.goto(brk);

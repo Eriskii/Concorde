@@ -75,12 +75,22 @@ fn build_script_threads(cpu_threads: usize) -> usize {
     (cpu_threads / 2).clamp(4, 8).min(cpu_threads.max(1))
 }
 
+/// Whether `args` asks for Concorde CLI help (`-h`, `--help`, `help`, or `<subcommand> -h|--help`, excluding
+/// `concorde cargo` and `concorde --chip-test`, which handle their own help flags).
+fn is_help_request(args: &[String]) -> bool {
+    match args.get(1).map(String::as_str) {
+        Some("-h" | "--help" | "help") => true,
+        Some("build" | "check" | "scoreboard" | "rustc") => args[2..].iter().any(|a| a == "-h" || a == "--help"),
+        _ => false,
+    }
+}
+
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
-/// prints, `concorde cargo`, libraries (whose builds write a manifest and compile nothing), and CPU-only unit specs do
-/// not.
+/// help, prints, `concorde cargo`, libraries (whose builds write a manifest and compile nothing), and CPU-only unit
+/// specs do not.
 fn wants_gpu() -> bool {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "cargo") || chip_test::is_requested(&args) {
+    if args.len() <= 1 || args.get(1).is_some_and(|a| a == "cargo") || chip_test::is_requested(&args) || is_help_request(&args) {
         return false;
     }
     if rustc::wanted(&args) {
@@ -494,16 +504,17 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
     p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
 }
 
+const USAGE: &str = "\
+usage: concorde build file.rs [-o out] [--target TRIPLE] [--sysroot DIR] [--timings] [--units SPEC] \
+[--edition N] [--cfg SPEC]... [--test] [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... \
+[--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR]
+       concorde check file.rs [--target TRIPLE] [--sysroot DIR] [--timings] [--edition N] [--cfg SPEC]...
+       concorde cargo <cargo-args...>
+       concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
+       concorde scoreboard [file.rs] [-o out]";
+
 fn usage() -> ! {
-    eprintln!(
-        "usage: concorde build file.rs [-o out] [--target TRIPLE] [--sysroot DIR] [--timings] [--units SPEC] \
-         [--edition N] [--cfg SPEC]... [--test] [--fast] [--no-borrowck] [-O[0|1|2|3|4..|s|z]] [-C OPT[=VALUE]]... \
-         [--extern NAME[=PATH]]... [-L DIR]... [--crate-name N] [--crate-type T] [--out-dir DIR]\n       \
-         concorde check file.rs [--target TRIPLE] [--sysroot DIR] [--timings] [--edition N] [--cfg SPEC]...\n       \
-         concorde cargo <cargo-args...>\n       \
-         concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]\n       \
-         concorde scoreboard [file.rs] [-o out]"
-    );
+    eprintln!("{USAGE}");
     std::process::exit(2);
 }
 
@@ -582,6 +593,13 @@ fn main() {
     }
     if chip_test::is_requested(&args) {
         chip_test::run(&args);
+    }
+    if is_help_request(&args) {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    if args.len() <= 1 {
+        usage();
     }
     // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
     let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));
@@ -842,5 +860,23 @@ mod tests {
         assert_eq!(default_threads_for(8, false), 6);
         assert_eq!(default_threads_for(18, false), 16);
         assert_eq!(default_threads_for(18, true), 18);
+    }
+
+    #[test]
+    fn recognizes_help_requests_without_clobbering_cargo() {
+        for yes in [
+            &["concorde", "--help"][..], &["concorde", "-h"], &["concorde", "help"],
+            &["concorde", "build", "--help"], &["concorde", "build", "foo.rs", "-h"],
+            &["concorde", "check", "--help"], &["concorde", "scoreboard", "-h"],
+            &["concorde", "rustc", "--help"],
+        ] {
+            assert!(is_help_request(&args(yes)), "expected help for {yes:?}");
+        }
+        for no in [
+            &["concorde"][..], &["concorde", "cargo", "--help"], &["concorde", "--chip-test", "--help"],
+            &["concorde", "build", "foo.rs"], &["concorde", "-V"], &["concorde", "--print", "sysroot"],
+        ] {
+            assert!(!is_help_request(&args(no)), "unexpected help for {no:?}");
+        }
     }
 }

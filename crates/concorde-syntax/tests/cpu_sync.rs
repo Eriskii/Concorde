@@ -21,9 +21,9 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 const SHADERS: [(&str, &str, u64); 5] = [
-    ("parse.metal", include_str!("../shaders/parse.metal"), 0x27eab210cc95ee5e),
-    ("parse_look.metal", include_str!("../shaders/parse_look.metal"), 0x6743e8001dc48cef),
-    ("parse_split.metal", include_str!("../shaders/parse_split.metal"), 0xe089d5461cabb85b),
+    ("parse.metal", include_str!("../shaders/parse.metal"), 0xee8d10c458beca56),
+    ("parse_look.metal", include_str!("../shaders/parse_look.metal"), 0x8d503e4934b89cfc),
+    ("parse_split.metal", include_str!("../shaders/parse_split.metal"), 0x790721e3f3ce3c45),
     ("arena.metal", include_str!("../shaders/arena.metal"), 0x54dd8a6633e69a11),
     ("tokens.metal", include_str!("../shaders/tokens.metal"), 0xff56277421e67efb),
 ];

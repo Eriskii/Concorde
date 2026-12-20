@@ -989,6 +989,34 @@ pub fn run(args: &[String]) -> ! {
             o.run_status = Some("check OK".into());
         }
 
+        // On runtime failure or any back-end rejection/stub, capture the exact `CONCORDE_FAIL_LIST` symbols & reasons
+        // into Section 4 (zero overhead on clean passing probes).
+        let needs_fail_list = !tripwire_now
+            && ((!o.run_ok && o.compile_ok)
+                || o.compile_stderr.contains("rejected by the back end")
+                || o.compile_stderr.contains("failed to compile and abort"));
+        if needs_fail_list {
+            let fl_path = work_dir.join(format!("fail_list_{:02}_{}.tsv", idx + 1, probe.name));
+            let _ = std::fs::remove_file(&fl_path);
+            let mut diag_cmd = make_cmd(false);
+            diag_cmd.env("CONCORDE_FAIL_LIST", &fl_path);
+            let _ = diag_cmd.output();
+            if let Ok(tsv) = std::fs::read_to_string(&fl_path) {
+                let lines: Vec<&str> = tsv.lines().take(60).collect();
+                if !lines.is_empty() {
+                    let _ = writeln!(o.compile_stderr, "\n--- CONCORDE_FAIL_LIST (first {} lines) ---", lines.len());
+                    for l in lines {
+                        let _ = writeln!(o.compile_stderr, "{l}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&fl_path);
+            let _ = std::fs::remove_file(&out_bin);
+            if !tripwire_now && trip_path.exists() {
+                tripwire_now = true;
+            }
+        }
+
         let builtin_ok = !using_builtin
             || o.run_stdout.as_deref().is_none_or(|s| s.lines().any(|l| l.starts_with("CHIP_TEST_OK:")));
         let status_label = o.status_label(builtin_ok);

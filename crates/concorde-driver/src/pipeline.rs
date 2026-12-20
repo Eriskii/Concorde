@@ -112,11 +112,26 @@ pub(crate) fn host_report(cfg: &Cfg, sc: &Score, err: Option<&String>) {
     }
 }
 
+/// Whether `CONCORDE_ALLOW_STUBS=1` explicitly allows emitting trapping stubs for reachable lowering/codegen failures.
+fn allow_stubs_env() -> bool {
+    std::env::var_os("CONCORDE_ALLOW_STUBS").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn should_fail_on_reach_stubs(reach_stubs: usize, keep_going: bool, pm_host: bool, allow_stubs: bool) -> bool {
+    reach_stubs > 0 && !keep_going && !pm_host && !allow_stubs
+}
+
 /// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
-    let r = stages(cfg, t0, &mut sc);
+    let mut r = stages(cfg, t0, &mut sc);
     crate::codegen::join_unlinks();
+    if r.is_ok() && should_fail_on_reach_stubs(sc.reach_user_stubs, cfg.keep_going, cfg.pm_host, allow_stubs_env()) {
+        if !cfg.out.is_empty() && !cfg.check_only {
+            let _ = std::fs::remove_file(&cfg.out);
+        }
+        r = Err(sc.reach_stub_error().unwrap_or_else(|| "reachable user functions failed to compile".into()));
+    }
     sc.total_ms = ms(t0);
     let lock = concorde_gpu::lock_wait_ms();
     if lock > 0.0 {
@@ -124,7 +139,9 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
     }
     if cfg.timings || (cfg.keep_going && r.is_err()) {
         sc.print(&cfg.file, r.as_ref().err());
-    } else if let Some(msg) = sc.reach_stub_warning(false) {
+    } else if r.is_ok()
+        && let Some(msg) = sc.reach_stub_warning(false)
+    {
         eprintln!("{msg}");
     }
     r
@@ -455,7 +472,16 @@ pub(crate) fn lib_krates(
 
 #[cfg(test)]
 mod tests {
-    use super::{LOWER_CAPS, lower_caps_for};
+    use super::{LOWER_CAPS, lower_caps_for, should_fail_on_reach_stubs};
+
+    #[test]
+    fn reachable_stubs_fail_by_default_with_escape_hatch() {
+        assert!(!should_fail_on_reach_stubs(0, false, false, false));
+        assert!(should_fail_on_reach_stubs(1, false, false, false));
+        assert!(!should_fail_on_reach_stubs(1, false, false, true));
+        assert!(!should_fail_on_reach_stubs(1, true, false, false));
+        assert!(!should_fail_on_reach_stubs(1, false, true, false));
+    }
 
     #[test]
     fn lower_caps_for_scales_across_all_tiers() {

@@ -11,7 +11,7 @@ inline bool is_close_c(uint c) { return c == C_RPAREN || c == C_RBRACK || c == C
 // `>` of `->`, which the classifier folded into a glued terminal). Returns p of the stopper on failure.
 // The scans here and in parse_split.metal charge every step to the unit's fuel `gf` (docs/GPU-SAFETY.md) and stop when
 // it is out: the pool is then empty, which fails the parse, so what they return no longer matters.
-inline uint skip_angles(device const uchar* cls, device const uint* tm, uint p, uint end, thread GpuFuel& gf) {
+__attribute__((always_inline)) inline uint skip_angles(device const uchar* cls, device const uint* tm, uint p, uint end, thread GpuFuel& gf) {
     uint depth = 0;
     for (;;) {
         if (!fuel_take(gf)) return p;
@@ -25,7 +25,7 @@ inline uint skip_angles(device const uchar* cls, device const uint* tm, uint p, 
 }
 
 // End of a path starting at p: [`::`] seg (`::` seg | `::<..>`)* or a qualified `<..>::seg...`.
-inline uint path_end(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end,
+__attribute__((always_inline)) inline uint path_end(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end,
                      thread GpuFuel& gf) {
     uint c = cls_at(cls, p, end);
     if (c == C_LT) { p = skip_angles(cls, tm, p, end, gf); if (cls_at(cls, p, end) != C_COLONCOLON) return p; p += 2; }
@@ -82,7 +82,7 @@ inline bool item_at(device const uchar* cls, threadgroup const uint* sets, uint 
 }
 
 // Statement classification (see X_STMT_KIND).
-inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end,
+__attribute__((always_inline)) inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end,
                       thread GpuFuel& gf) {
     uint p = pos;
     for (;;) {
@@ -117,7 +117,7 @@ inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgrou
 }
 
 // Path expression classification (see X_PATH_KIND).
-inline uint path_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end,
+__attribute__((always_inline)) inline uint path_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end,
                       uint ctx, thread GpuFuel& gf) {
     uint c0 = cls_at(cls, pos, end), c1 = cls_at(cls, pos + 1, end);
     if (in_set(sets, SETID_PATHSEG, c0) && c1 != C_COLONCOLON && c1 != C_BANG && c1 != C_LBRACE) return 0;
@@ -128,7 +128,7 @@ inline uint path_kind(device const uchar* cls, device const uint* tm, threadgrou
     return 0;
 }
 
-inline bool lookahead(uint sub, uint setid, device const uchar* cls, device const uint* tm, threadgroup const uint* sets,
+__attribute__((always_inline)) inline bool lookahead(uint sub, uint setid, device const uchar* cls, device const uint* tm, threadgroup const uint* sets,
                       uint pos, uint end, uint ctx, uint blkpos, thread GpuFuel& gf) {
     uint c0 = cls_at(cls, pos, end);
     switch (sub) {

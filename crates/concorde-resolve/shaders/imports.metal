@@ -3,7 +3,7 @@
 // a lenient final pass resolves what is still blocked (cycles of invalid programs), resumable across command buffers.
 
 // Looks the first segment of a single-segment path or import up in the scope of module m.
-inline Look first_seg_lookup(
+__attribute__((always_inline)) inline Look first_seg_lookup(
     thread const Tab& t, uint m, uint cr, bool is2015, uint ns, uint name, uint ignore_gp, uint3 own, thread RFuel& ovf
 ) {
     if (is2015) {
@@ -124,7 +124,7 @@ __attribute__((noinline)) ImportF process_import_ool(
 }
 
 // `process_import_ool` with the thread's fuel in and out.
-inline bool process_import(
+__attribute__((always_inline)) inline bool process_import(
     thread const Tab& t, device const uint4* imp0, device const uint4* imp1, device const uint* segw,
     device atomic_uint* istate, device const uint* epos, device const uint* gp_of_imp, device atomic_uint* status,
     uint ik, bool lenient, thread RFuel& ovf

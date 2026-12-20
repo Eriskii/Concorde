@@ -135,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "concorde-cpu",
  "concorde-gpu",
+ "libc",
  "proc-macro2",
  "ra-ap-rustc_lexer",
  "syn 3.0.10",

@@ -1,15 +1,15 @@
-//! The text of derived impls. Paths into the library start with `__concorde_crate` (turned into `$crate`).
+//! The text of derived impls. Paths into the library start with a crate marker (default `__concorde_crate`, or a
+//! fresh non-colliding identifier when user code mentions it), which is turned into `$crate`.
 
 use super::*;
-
-const C: &str = "__concorde_crate";
+use std::borrow::Cow;
 
 /// What the text of a method body is replaced by.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BodyMode {
     /// `{ body }`.
     Eager,
-    /// `{ __concorde_body }`: a placeholder the expander finds again after lexing (see `Expander::expand_derives`).
+    /// `{ <body_marker> }`: a placeholder the expander finds again after lexing (see `Expander::expand_derives`).
     Marker,
     /// `{ body }`, also kept in `Bd::captured`: the text is generated to get this one piece.
     Only,
@@ -17,14 +17,16 @@ pub enum BodyMode {
 
 pub struct Bd {
     pub mode: BodyMode,
+    pub crate_marker: Cow<'static, str>,
+    pub body_marker: Cow<'static, str>,
     pub captured: Option<String>,
     /// Number of bodies written so far.
     pub n: usize,
 }
 
 impl Bd {
-    pub fn new(mode: BodyMode) -> Bd {
-        Bd { mode, captured: None, n: 0 }
+    pub fn new(mode: BodyMode, crate_marker: Cow<'static, str>, body_marker: Cow<'static, str>) -> Bd {
+        Bd { mode, crate_marker, body_marker, captured: None, n: 0 }
     }
 
     /// The braces of a method body. The body text is only built when it is written out.
@@ -32,7 +34,7 @@ impl Bd {
         self.n += 1;
         match self.mode {
             BodyMode::Eager => format!("{{ {} }}", body()),
-            BodyMode::Marker => "{ __concorde_body }".to_string(),
+            BodyMode::Marker => format!("{{ {} }}", self.body_marker),
             BodyMode::Only => {
                 let t = format!("{{ {} }}", body());
                 self.captured = Some(t.clone());
@@ -45,6 +47,7 @@ impl Bd {
 struct Head<'a> {
     info: &'a ItemInfo,
     is_const: bool,
+    c: &'a str,
 }
 
 impl Head<'_> {
@@ -54,7 +57,7 @@ impl Head<'_> {
     }
 
     fn same(&self, rel_path: &str) -> String {
-        let p = format!("{C}::{rel_path}");
+        let p = format!("{}::{rel_path}", self.c);
         self.header(&p, &p)
     }
 
@@ -123,7 +126,10 @@ fn construct(v: &VariantInfo, enum_name: &str, is_enum: bool, f: impl Fn(usize) 
 }
 
 pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut Bd) -> Option<String> {
-    let h = Head { info: i, is_const };
+    let crate_marker = bd.crate_marker.clone();
+    #[allow(non_snake_case)]
+    let C: &str = &crate_marker;
+    let h = Head { info: i, is_const, c: C };
     let n = &i.name;
     let e = i.is_enum;
     Some(match name {
@@ -215,7 +221,7 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                 h.same("cmp::PartialEq"),
                 generic_args(i),
                 bd.fmt(body),
-                Head { info: i, is_const: false }
+                Head { info: i, is_const: false, c: C }
                     .header(&format!("{C}::marker::StructuralPartialEq"), &format!("{C}::cmp::PartialEq"))
             )
         }

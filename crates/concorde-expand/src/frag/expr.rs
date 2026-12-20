@@ -7,9 +7,21 @@
 use super::*;
 
 pub fn can_begin_expr(r: &Rec, i: usize) -> bool {
+    can_begin_expr_in(r, i, true)
+}
+
+/// Edition 2021 and earlier `expr` (`expr_2021` in 2024): rejects leading `const { .. }` and `_`.
+pub fn can_begin_expr_2021(r: &Rec, i: usize) -> bool {
+    can_begin_expr_in(r, i, false)
+}
+
+fn can_begin_expr_in(r: &Rec, i: usize, allow_2024: bool) -> bool {
     let (k, a) = (r.k(i), if i < r.end { r.v.aux[i] } else { 0 });
     match k {
         kind::IDENT => {
+            if !allow_2024 && !r.raw(i) && (a == UNDERSCORE || a == KW_CONST) {
+                return false;
+            }
             r.raw(i)
                 || !reserved(a)
                 || matches!(
@@ -59,7 +71,15 @@ fn is_term(r: &Rec, i: usize) -> bool {
 }
 
 pub fn skip_expr(r: &Rec, start: usize) -> u32 {
-    if !can_begin_expr(r, start) {
+    skip_expr_in(r, start, true)
+}
+
+pub fn skip_expr_2021(r: &Rec, start: usize) -> u32 {
+    skip_expr_in(r, start, false)
+}
+
+fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
+    if !can_begin_expr_in(r, start, allow_2024) {
         return NONE;
     }
     let mut i = start;
@@ -149,7 +169,12 @@ pub fn skip_expr(r: &Rec, start: usize) -> u32 {
                 }
             }
             prefix = true;
-        } else if r.kw(i, KW_MOVE) || r.kw(i, KW_STATIC) || r.kw(i, KW_ASYNC) || r.kw(i, KW_CONST) || r.kw(i, KW_UNSAFE)
+        } else if r.kw(i, KW_MOVE)
+            || r.kw(i, KW_STATIC)
+            || r.kw(i, KW_ASYNC)
+            || r.kw(i, KW_GEN)
+            || r.kw(i, KW_CONST)
+            || r.kw(i, KW_UNSAFE)
         {
             i += 1;
         } else if k == kind::PUNCT {

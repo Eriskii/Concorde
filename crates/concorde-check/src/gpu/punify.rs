@@ -128,10 +128,9 @@ impl Px<'_, '_> {
         (e[0] == tk::INFER).then_some(e[1])
     }
 
-    /// `Infer::shallow`, compressing the links it walks: every variable on the way then points at the last one (the
-    /// root, unbound or bound to a type). `None` when the fuel ran out.
+    /// `Infer::shallow` without mutating `ivar` (mirrors `check_punify.metal`'s `pfind`). `None` when fuel runs out.
     fn find(&mut self, t: u32) -> Option<u32> {
-        let (mut x, mut last, mut n) = (t, t, 0);
+        let (mut x, mut n) = (t, 0);
         while let Some(v) = self.var(x) {
             let b = self.ivar.get(v as usize).copied().unwrap_or(UNSET);
             if b == UNSET {
@@ -140,25 +139,10 @@ impl Px<'_, '_> {
             if !self.take() {
                 return None;
             }
-            last = x;
             x = b;
             n += 1;
         }
         self.max_chain = self.max_chain.max(n);
-        // `last` is the root's variable when the end is a type; the end itself when it is an unbound variable.
-        let root = if self.var(x).is_some() { x } else { last };
-        if n > 1 {
-            let mut y = t;
-            while y != root {
-                let Some(v) = self.var(y) else { break };
-                let next = self.ivar[v as usize];
-                if next == root || self.var(next).is_none() {
-                    break;
-                }
-                self.ivar[v as usize] = root;
-                y = next;
-            }
-        }
         Some(x)
     }
 
@@ -269,8 +253,20 @@ impl Px<'_, '_> {
                         return Step::Mismatch;
                     }
                 }
-                if self.tys.elem(lp, 2 + np) != self.tys.elem(lt, 2 + nt) {
+                let ap = 2 + np;
+                let nargs = self.tys.elem(lp, ap);
+                if nargs != self.tys.elem(lt, ap) {
                     return Step::Mismatch;
+                }
+                let bp = ap + 1 + nargs;
+                let nassoc = self.tys.elem(lp, bp);
+                if nassoc != self.tys.elem(lt, bp) {
+                    return Step::Mismatch;
+                }
+                for i in 0..nassoc {
+                    if self.tys.elem(lp, bp + 1 + 2 * i) != self.tys.elem(lt, bp + 1 + 2 * i) {
+                        return Step::Mismatch;
+                    }
                 }
             }
             _ => {}
@@ -394,4 +390,49 @@ pub fn drain_par(tys: &Tys, ivar: &mut [u32], pairs: &[(u32, u32, u32)], caps: P
     o.marked.sort_unstable();
     o.marked.dedup();
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::punify_metal::{PIn, PunifyGpu};
+    use crate::test_util::base_tcx;
+    use concorde_ty::consts::ty;
+
+    #[test]
+    fn dyn_assoc_item_def_mismatch_marks_body_cpu_and_gpu() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        // Layout: [principal=10, n_auto=0, n_args=0, n_assoc=1, assoc_def, assoc_val]
+        let l1 = tcx.intern_list(&[10, 0, 0, 1, 20, u32_ty]);
+        let l2 = tcx.intern_list(&[10, 0, 0, 1, 21, u32_ty]);
+        let d1 = tcx.mk(tk::DYN, l1, 0);
+        let d2 = tcx.mk(tk::DYN, l2, 0);
+        let d1_same = tcx.mk(tk::DYN, l1, 0);
+
+        let ents = tcx.to_ents_vec();
+        let pool = tcx.to_pool_vec();
+        let tys = Tys { ents: &ents, pool: &pool };
+
+        let mut iv = vec![UNSET];
+        let o = drain_par(&tys, &mut iv, &[(d1, d2, 0)], PCaps::DEFAULT);
+        assert_eq!(o.marked, vec![0], "CPU punify must reject dyn with different assoc-type DefIds");
+
+        let mut iv_ok = vec![UNSET];
+        let o_ok = drain_par(&tys, &mut iv_ok, &[(d1, d1_same, 0)], PCaps::DEFAULT);
+        assert!(o_ok.marked.is_empty());
+
+        if concorde_cpu::Capabilities::global().has_gpu() {
+            let mut gpu = PunifyGpu::new().expect("PunifyGpu::new");
+            gpu.set_types(&ents, &pool).expect("set_types");
+            let (res, _, _, _) = gpu
+                .run(&[
+                    PIn { ivar: vec![UNSET], pairs: vec![(d1, d2, 0)], n_bodies: 1 },
+                    PIn { ivar: vec![UNSET], pairs: vec![(d1, d1_same, 0)], n_bodies: 1 },
+                ])
+                .expect("PunifyGpu::run");
+            assert_eq!(res[0].marked, vec![0], "GPU punify must reject dyn with different assoc-type DefIds");
+            assert!(res[1].marked.is_empty());
+        }
+    }
 }

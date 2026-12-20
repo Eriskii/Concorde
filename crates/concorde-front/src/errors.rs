@@ -114,3 +114,72 @@ pub(crate) fn syntax_errors(ex: &Expander) -> Result<(), String> {
 pub(crate) fn more(first: String, n: usize) -> String {
     if n > 1 { format!("{first} (and {} more)", n - 1) } else { first }
 }
+
+/// Whether syntax context `c` carries any opaque (`TRANSP_OPAQUE`) mark (`macro` 2.0 or proc-macro `Span::def_site()`).
+fn has_opaque_mark(ex: &Expander, mut c: u32) -> bool {
+    for _ in 0..256 {
+        if c == 0 {
+            return false;
+        }
+        let Some(d) = ex.hyg.ctx.get(c as usize) else {
+            return false;
+        };
+        if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
+            return true;
+        }
+        if d.parent >= c {
+            return false;
+        }
+        c = d.parent;
+    }
+    false
+}
+
+/// Rejects duplicate item definitions in the same container and namespace (rustc E0428) across non-std crates.
+/// Zero cost on std-only runs (`first_crate == crates.len()`) and O(1) when `status[st::DUPLICATES] == 0`.
+pub(crate) fn duplicate_defs(
+    ex: &Expander,
+    map: &crate::adapt::CrateMap,
+    staged: &crate::inputs::Staged,
+    resolved: &concorde_resolve::Resolved,
+) -> Result<(), String> {
+    let std_n = concorde_load::graph::STD_GRAPH.len() as u32;
+    let first_crate =
+        map.to_load.iter().position(|&ld_c| ld_c >= std_n).map_or(staged.crates.len() as u32, |i| i as u32);
+    let arena = staged.arena();
+    let hyg = staged.resolve_input().hygiene;
+    let aux = staged.aux.as_slice();
+    let raw = resolved.duplicate_defs(&arena, hyg, Some(aux), first_crate);
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let tok_ctx = staged.tok_ctx.as_slice();
+    let dups: Vec<_> = raw
+        .into_iter()
+        .filter(|d| {
+            let c1 = tok_ctx.get(d.first_tok as usize).copied().unwrap_or(0);
+            let c2 = tok_ctx.get(d.dup_tok as usize).copied().unwrap_or(0);
+            c1 == c2 || !(has_opaque_mark(ex, c1) || has_opaque_mark(ex, c2))
+        })
+        .collect();
+    if dups.is_empty() {
+        return Ok(());
+    }
+    let fmt_one = |d: &concorde_resolve::DuplicateDef| {
+        let name = String::from_utf8_lossy(ex.syms.text(&ex.src, d.name));
+        let ns = concorde_resolve::Resolved::ns_name(d.ns);
+        let at = ex
+            .locate(d.dup_tok as usize)
+            .map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
+        let prev = ex
+            .locate(d.first_tok as usize)
+            .map_or(String::new(), |(p, l, c)| format!(" (previous definition at {}:{l}:{c})", p.display()));
+        format!("error[E0428]: the name `{name}` is defined multiple times in the {ns} namespace{at}{prev}")
+    };
+    if concorde_cpu::trace::front("errors") {
+        for d in &dups {
+            eprintln!("{}", fmt_one(d));
+        }
+    }
+    Err(more(fmt_one(&dups[0]), dups.len()))
+}

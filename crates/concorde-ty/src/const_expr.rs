@@ -28,14 +28,17 @@ fn eval_opts(toks: &[String], name: &dyn Fn(&str) -> Option<i128>, wrapping: boo
             _ => t.push(s.clone()),
         }
     }
-    let mut p = P { t: &t, i: 0, name, wrapping };
+    let mut p = P { t: &t, i: 0, depth: 0, name, wrapping };
     let v = p.expr(0)?;
     (p.i == t.len()).then_some(v)
 }
 
+const MAX_DEPTH: usize = 256;
+
 struct P<'a> {
     t: &'a [String],
     i: usize,
+    depth: usize,
     name: &'a dyn Fn(&str) -> Option<i128>,
     wrapping: bool,
 }
@@ -59,28 +62,36 @@ impl P<'_> {
     }
 
     fn expr(&mut self, min: u8) -> Option<i128> {
-        let mut lhs = self.cast()?;
-        while let Some(op) = self.peek().map(str::to_string) {
-            let Some(pr) = prec(&op).filter(|&p| p >= min) else { break };
-            self.i += 1;
-            let rhs = self.expr(pr + 1)?;
-            lhs = match op.as_str() {
-                "|" => lhs | rhs,
-                "^" => lhs ^ rhs,
-                "&" => lhs & rhs,
-                "<<" => lhs.checked_shl(u32::try_from(rhs).ok()?)?,
-                ">>" => lhs.checked_shr(u32::try_from(rhs).ok()?)?,
-                "+" if self.wrapping => lhs.wrapping_add(rhs),
-                "-" if self.wrapping => lhs.wrapping_sub(rhs),
-                "*" if self.wrapping => lhs.wrapping_mul(rhs),
-                "+" => lhs.checked_add(rhs)?,
-                "-" => lhs.checked_sub(rhs)?,
-                "*" => lhs.checked_mul(rhs)?,
-                "/" => lhs.checked_div(rhs)?,
-                _ => lhs.checked_rem(rhs)?,
-            };
+        if self.depth >= MAX_DEPTH {
+            return None;
         }
-        Some(lhs)
+        self.depth += 1;
+        let res = (|| {
+            let mut lhs = self.cast()?;
+            while let Some(op) = self.peek().map(str::to_string) {
+                let Some(pr) = prec(&op).filter(|&p| p >= min) else { break };
+                self.i += 1;
+                let rhs = self.expr(pr + 1)?;
+                lhs = match op.as_str() {
+                    "|" => lhs | rhs,
+                    "^" => lhs ^ rhs,
+                    "&" => lhs & rhs,
+                    "<<" => lhs.checked_shl(u32::try_from(rhs).ok()?)?,
+                    ">>" => lhs.checked_shr(u32::try_from(rhs).ok()?)?,
+                    "+" if self.wrapping => lhs.wrapping_add(rhs),
+                    "-" if self.wrapping => lhs.wrapping_sub(rhs),
+                    "*" if self.wrapping => lhs.wrapping_mul(rhs),
+                    "+" => lhs.checked_add(rhs)?,
+                    "-" => lhs.checked_sub(rhs)?,
+                    "*" => lhs.checked_mul(rhs)?,
+                    "/" => lhs.checked_div(rhs)?,
+                    _ => lhs.checked_rem(rhs)?,
+                };
+            }
+            Some(lhs)
+        })();
+        self.depth -= 1;
+        res
     }
 
     /// A unary expression and its casts: `x as T` keeps the bits of integer type `T` (`!0 as u8` is 255, `-1 as u8`
@@ -96,54 +107,62 @@ impl P<'_> {
     }
 
     fn unary(&mut self) -> Option<i128> {
-        match self.peek()? {
-            "-" => {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = match self.peek() {
+            Some("-") => {
                 self.i += 1;
-                let v = self.unary()?;
-                if self.wrapping { Some(v.wrapping_neg()) } else { v.checked_neg() }
+                self.unary().and_then(|v| if self.wrapping { Some(v.wrapping_neg()) } else { v.checked_neg() })
             }
-            "!" => {
+            Some("!") => {
                 self.i += 1;
-                Some(!self.unary()?)
+                self.unary().map(|v| !v)
             }
-            "(" => {
+            Some("(") => {
                 self.i += 1;
-                let v = self.expr(0)?;
-                if self.peek()? != ")" {
-                    return None;
-                }
-                self.i += 1;
-                Some(v)
+                self.expr(0).and_then(|v| {
+                    if self.peek() != Some(")") {
+                        return None;
+                    }
+                    self.i += 1;
+                    Some(v)
+                })
             }
-            s => {
+            Some(s) => {
                 if let Some(v) = literal(s) {
                     self.i += 1;
-                    return Some(v);
+                    Some(v)
+                } else if !s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    None
+                } else {
+                    // A path: `NAME`, `Foo::X`, or a primitive type's `MAX` / `MIN` / `BITS`.
+                    let mut path = s.to_string();
+                    self.i += 1;
+                    while self.peek() == Some("::")
+                        && self
+                            .t
+                            .get(self.i + 1)
+                            .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                    {
+                        path.push_str("::");
+                        path.push_str(&self.t[self.i + 1]);
+                        self.i += 2;
+                    }
+                    if let Some((ty, item)) = path.split_once("::")
+                        && let Some(v) = prim_const(ty, item)
+                    {
+                        Some(v)
+                    } else {
+                        (self.name)(&path)
+                    }
                 }
-                if !s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                    return None;
-                }
-                // A path: `NAME`, `Foo::X`, or a primitive type's `MAX` / `MIN` / `BITS`.
-                let mut path = s.to_string();
-                self.i += 1;
-                while self.peek() == Some("::")
-                    && self
-                        .t
-                        .get(self.i + 1)
-                        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
-                {
-                    path.push_str("::");
-                    path.push_str(&self.t[self.i + 1]);
-                    self.i += 2;
-                }
-                if let Some((ty, item)) = path.split_once("::")
-                    && let Some(v) = prim_const(ty, item)
-                {
-                    return Some(v);
-                }
-                (self.name)(&path)
             }
-        }
+            None => None,
+        };
+        self.depth -= 1;
+        res
     }
 }
 
@@ -258,5 +277,36 @@ mod tests {
         assert_eq!(ev("300 as u8"), Some(44));
         assert_eq!(ev("Bar :: Y"), None);
         assert_eq!(ev("1 as f32"), None);
+    }
+
+    #[test]
+    fn deep_nesting_returns_none_without_stack_overflow() {
+        let mut parens = Vec::with_capacity(2_001);
+        for _ in 0..1_000 {
+            parens.push("(".to_string());
+        }
+        parens.push("1".to_string());
+        for _ in 0..1_000 {
+            parens.push(")".to_string());
+        }
+        assert_eq!(eval_with(&parens, &|_| None), None);
+
+        let mut unary = Vec::with_capacity(1_001);
+        for _ in 0..1_000 {
+            unary.push("-".to_string());
+        }
+        unary.push("1".to_string());
+        assert_eq!(eval_with(&unary, &|_| None), None);
+
+        // Shallow nesting well within MAX_DEPTH still evaluates normally.
+        let mut shallow = Vec::new();
+        for _ in 0..32 {
+            shallow.push("(".to_string());
+        }
+        shallow.push("7".to_string());
+        for _ in 0..32 {
+            shallow.push(")".to_string());
+        }
+        assert_eq!(eval_with(&shallow, &|_| None), Some(7));
     }
 }

@@ -396,6 +396,17 @@ fn build_tables() -> X86Tables {
         a.st_rsp(RAX, 8, S_D);
         b.def_subs(OP_TLSADDR, TY_PTR, &[1, 2], a);
     }
+    // sub 3: Linux x86_64 ELF `.so` GNU2 TLSDESC (`a` = GOT slot index of 16-byte descriptor):
+    // `lea rax, [rip + S_GOT_A]; call qword ptr [rax]; add rax, qword ptr fs:[0]; mov [rsp + d], rax`
+    // Preserves every GPR/XMM except `rax`, matching Darwin sub 0 so the r8-r11 register cache stays valid.
+    {
+        let mut a = XAsm::new();
+        a.lea_rip(RAX, S_GOT_A);
+        a.slice(&[0xFF, 0x10]); // call qword ptr [rax]
+        a.slice(&[0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0]); // add rax, qword ptr fs:[0]
+        a.st_rsp(RAX, 8, S_D);
+        b.def(OP_TLSADDR, TY_PTR, 3, a);
+    }
 
     // --- OP_LOAD & OP_STORE ---
     for &ty in &MOVE_TYS {

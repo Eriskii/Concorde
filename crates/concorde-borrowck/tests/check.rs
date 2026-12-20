@@ -498,7 +498,7 @@ mod e2e {
                 sym_anon: 1,
                 sym_self: 2,
             };
-            Cx { tys, f: &self.f, w: &self.w, ar, show: None, fn_calls: [u32::MAX; 3], timing: false }
+            Cx { tys, f: &self.f, w: &self.w, ar, show: None, fn_calls: [u32::MAX; 6], timing: false }
         }
 
         fn run(&self, tb: &TypedBody, sc: &mut Scratch) -> Vec<u16> {
@@ -1330,5 +1330,100 @@ mod e2e {
             });
         });
         assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn closure_and_async_block_bodies_are_borrow_checked() {
+        use concorde_check::capture_place::{IMM, MUT, VALUE};
+        use concorde_check::typed::{CapT, ClosT};
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        // 1. Use-after-move of captured non-copy `x` inside a closure: `|| { let _ = x; let _ = x; }` -> E0382.
+        let mut cl_node = 0u32;
+        let mut cap_var = 0u32;
+        let mut tb = env.build_param(env.ty_noncopy, false, env.ty_unit, |a, x, blk| {
+            cap_var = x;
+            cl_node = a.node(k::E_CLOSURE, 0, 0, blk, env.ty_unit, |a, cl| {
+                a.block(cl, env.ty_unit, |a, b| {
+                    a.let_init(b, 0, 10, env.ty_noncopy, |a, st| { a.local_path(st, x, env.ty_noncopy); });
+                    a.let_init(b, 0, 11, env.ty_noncopy, |a, st| { a.local_path(st, x, env.ty_noncopy); });
+                });
+            });
+        });
+        tb.closures.push(ClosT {
+            def: 100, node: cl_node, kind: 2,
+            caps: vec![CapT { var: cap_var, projs: vec![], kind: VALUE, place_ty: env.ty_noncopy, field_ty: env.ty_noncopy }],
+            ty: env.ty_unit, params: vec![], ret: env.ty_unit,
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![382]);
+
+        // 2. Double `&mut` alias of captured `mut x` inside a closure -> E0499.
+        let mut tb = env.build_param(env.ty_noncopy, true, env.ty_unit, |a, x, blk| {
+            cap_var = x;
+            cl_node = a.node(k::E_CLOSURE, 0, 0, blk, env.ty_unit, |a, cl| {
+                a.block(cl, env.ty_unit, |a, b| {
+                    let r1 = a.let_init(b, 0, 12, env.ty_ref_mut_noncopy, |a, st| {
+                        a.ref_expr(st, true, env.ty_ref_mut_noncopy, |a, rf| { a.local_path(rf, x, env.ty_noncopy); });
+                    });
+                    let r2 = a.let_init(b, 0, 13, env.ty_ref_mut_noncopy, |a, st| {
+                        a.ref_expr(st, true, env.ty_ref_mut_noncopy, |a, rf| { a.local_path(rf, x, env.ty_noncopy); });
+                    });
+                    a.call_var_stmt(b, env.fn_consume_ref, r1, env.ty_ref_mut_noncopy, env.ty_unit);
+                    a.call_var_stmt(b, env.fn_consume_ref, r2, env.ty_ref_mut_noncopy, env.ty_unit);
+                });
+            });
+        });
+        tb.closures.push(ClosT {
+            def: 101, node: cl_node, kind: 1,
+            caps: vec![CapT { var: cap_var, projs: vec![], kind: MUT, place_ty: env.ty_noncopy, field_ty: env.ty_ref_mut_noncopy }],
+            ty: env.ty_unit, params: vec![], ret: env.ty_unit,
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![499]);
+
+        // 3. Returning ref to closure-local binding `|| { let y = make_noncopy(); &y }` -> E0515.
+        let mut tb = env.build(env.ty_unit, |a, blk| {
+            cl_node = a.node(k::E_CLOSURE, 0, 0, blk, env.ty_unit, |a, cl| {
+                a.block(cl, env.ty_ref_noncopy, |a, b| {
+                    let y = a.let_init(b, 0, 14, env.ty_noncopy, |a, st| {
+                        a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+                    });
+                    a.ref_expr(b, false, env.ty_ref_noncopy, |a, rf| { a.local_path(rf, y, env.ty_noncopy); });
+                });
+            });
+        });
+        tb.closures.push(ClosT {
+            def: 102, node: cl_node, kind: 0, caps: vec![], ty: env.ty_unit, params: vec![], ret: env.ty_ref_noncopy,
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![515]);
+
+        // 4. Valid `Fn` closure returning `&x` of `IMM`-captured outer var -> clean (no false E0515).
+        let mut tb = env.build_param(env.ty_noncopy, false, env.ty_unit, |a, x, blk| {
+            cap_var = x;
+            cl_node = a.node(k::E_CLOSURE, 0, 0, blk, env.ty_unit, |a, cl| {
+                a.ref_expr(cl, false, env.ty_ref_noncopy, |a, rf| { a.local_path(rf, x, env.ty_noncopy); });
+            });
+        });
+        tb.closures.push(ClosT {
+            def: 103, node: cl_node, kind: 0,
+            caps: vec![CapT { var: cap_var, projs: vec![], kind: IMM, place_ty: env.ty_noncopy, field_ty: env.ty_ref_noncopy }],
+            ty: env.ty_unit, params: vec![], ret: env.ty_ref_noncopy,
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // 5. Use-after-move inside an `async { ... }` block (`E_BLOCK | F_ASYNC`) -> E0382.
+        let mut tb = env.build_param(env.ty_noncopy, false, env.ty_unit, |a, x, blk| {
+            cap_var = x;
+            cl_node = a.node(k::E_BLOCK, k::F_ASYNC, 0, blk, env.ty_unit, |a, ab| {
+                a.let_init(ab, 0, 15, env.ty_noncopy, |a, st| { a.local_path(st, x, env.ty_noncopy); });
+                a.let_init(ab, 0, 16, env.ty_noncopy, |a, st| { a.local_path(st, x, env.ty_noncopy); });
+            });
+        });
+        tb.closures.push(ClosT {
+            def: 104, node: cl_node, kind: 2,
+            caps: vec![CapT { var: cap_var, projs: vec![], kind: VALUE, place_ty: env.ty_noncopy, field_ty: env.ty_noncopy }],
+            ty: env.ty_unit, params: vec![], ret: env.ty_unit,
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![382]);
     }
 }

@@ -7,6 +7,7 @@ mod bound;
 pub mod chained;
 pub mod consts;
 pub mod cpu;
+pub mod dups;
 mod gpu;
 pub mod harness;
 mod input;
@@ -21,6 +22,7 @@ pub mod twin;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
 
+pub use dups::DuplicateDef;
 pub use input::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
 pub use pipeline::{
     ResolveBegun, resolve_headers, resolve_headers_begin, resolve_headers_begin_reserved, resolve_headers_with,

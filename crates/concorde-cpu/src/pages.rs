@@ -77,8 +77,9 @@ fn split_pieces(base: *mut u8, from: usize, to: usize, len: usize) -> Result<(),
 }
 
 /// Regions that `prefault` mapped and touched ahead of time, or that `crate::recycle` zeroed after a `PageBuf` let go
-/// of them, waiting for the `PageBuf` that needs them: `(address, length, recycled)`.
-static CACHE: std::sync::Mutex<Vec<(usize, usize, bool)>> = std::sync::Mutex::new(Vec::new());
+/// of them, waiting for the `PageBuf` that needs them: `(address, length, session)`, `session` being the recycling
+/// session that zeroed it (`crate::recycle`), or 0 for a prefaulted region.
+static CACHE: std::sync::Mutex<Vec<(usize, usize, u32)>> = std::sync::Mutex::new(Vec::new());
 static CACHE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// The smallest cached region of at least `need` bytes (and at most 4x as much), as `(address, length)`.
@@ -89,26 +90,26 @@ fn take_cached(need: usize) -> Option<(*mut u8, usize)> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let best =
         (0..cache.len()).filter(|&i| cache[i].1 >= need && cache[i].1 <= 4 * need).min_by_key(|&i| cache[i].1)?;
-    let (addr, len, recycled) = cache.swap_remove(best);
+    let (addr, len, session) = cache.swap_remove(best);
     CACHE_LEN.store(cache.len(), Ordering::Release);
     drop(cache);
-    if recycled {
-        crate::recycle::taken(len);
+    if session != 0 {
+        crate::recycle::taken(len, session);
     }
     Some((addr as *mut u8, len))
 }
 
-/// Puts a zero-filled mapping into the cache.
-pub(crate) fn cache_put(addr: usize, len: usize, recycled: bool) {
+/// Puts a zero-filled mapping into the cache (`session` 0: prefaulted, else the recycling session that zeroed it).
+pub(crate) fn cache_put(addr: usize, len: usize, session: u32) {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.push((addr, len, recycled));
+    cache.push((addr, len, session));
     CACHE_LEN.store(cache.len(), Ordering::Release);
 }
 
-/// Takes every recycled region out of the cache.
-pub(crate) fn cache_take_recycled() -> Vec<(usize, usize)> {
+/// Takes every region recycling session `session` put into the cache.
+pub(crate) fn cache_take_recycled(session: u32) -> Vec<(usize, usize)> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let (out, keep): (Vec<_>, Vec<_>) = cache.drain(..).partition(|e| e.2);
+    let (out, keep): (Vec<_>, Vec<_>) = cache.drain(..).partition(|e| e.2 == session);
     *cache = keep;
     CACHE_LEN.store(cache.len(), Ordering::Release);
     out.into_iter().map(|(a, l, _)| (a, l)).collect()
@@ -133,7 +134,7 @@ pub fn prefault(pool: &Pool, specs: &[(usize, usize)]) -> Result<(), String> {
     }
     touch_pages(pool, &regions);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.extend(regions.iter().map(|&(addr, len, _)| (addr, len, false)));
+    cache.extend(regions.iter().map(|&(addr, len, _)| (addr, len, 0)));
     CACHE_LEN.store(cache.len(), Ordering::Release);
     Ok(())
 }

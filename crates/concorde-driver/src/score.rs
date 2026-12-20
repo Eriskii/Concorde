@@ -42,6 +42,9 @@ pub struct Score {
     pub reach_stubs: usize,
     /// First reachable stub (`"{name}: {reason}"`) for zero-cost 1-line warnings when `reach_stubs > 0`.
     pub first_reach_stub: Option<String>,
+    /// Reachable stubs belonging to user (`own`) crates: hard compile error on normal builds.
+    pub reach_user_stubs: usize,
+    pub first_reach_user_stub: Option<String>,
     /// Functions lowered fine but rejected by the back end (stubbed in place).
     pub codegen_stubs: usize,
     pub user_stubs: usize,
@@ -188,13 +191,20 @@ impl Score {
         *self.fails[stage].entry(reason_key(&why)).or_insert(0) += 1;
     }
 
-    fn note_reach(&mut self, full: bool, entry: impl FnOnce() -> String) {
+    fn note_reach(&mut self, full: bool, user: bool, entry: impl FnOnce() -> String) {
         self.reach_stubs += 1;
+        if user {
+            self.reach_user_stubs += 1;
+        }
         let want_ex = full && self.reach_examples.len() < 8;
-        if self.first_reach_stub.is_none() || want_ex {
+        let need_user = user && self.first_reach_user_stub.is_none();
+        if self.first_reach_stub.is_none() || need_user || want_ex {
             let s = entry();
             if self.first_reach_stub.is_none() {
                 self.first_reach_stub = Some(s.clone());
+            }
+            if need_user {
+                self.first_reach_user_stub = Some(s.clone());
             }
             if want_ex {
                 self.reach_examples.push(s);
@@ -225,7 +235,7 @@ impl Score {
                 s.roots_stubbed[c as usize] += 1;
             }
             if st.reachable {
-                s.note_reach(true, || format!("{}: {}", st.name, st.reason));
+                s.note_reach(true, st.user, || format!("{}: {}", st.name, st.reason));
             }
             s.user_stubs += st.user as usize;
         }
@@ -252,6 +262,10 @@ impl Score {
         if self.first_reach_stub.is_none() {
             self.first_reach_stub = l.first_reach_stub;
         }
+        self.reach_user_stubs += l.reach_user_stubs;
+        if self.first_reach_user_stub.is_none() {
+            self.first_reach_user_stub = l.first_reach_user_stub;
+        }
         self.reach_examples.extend(l.reach_examples);
         self.user_stubs += l.user_stubs;
     }
@@ -259,14 +273,15 @@ impl Score {
     /// Fast path when no scoreboard is printed: counts only reachable lowering stubs and records the first.
     pub fn take_lowering_reach(&mut self, ls: &Stats) {
         for st in ls.stubs.iter().filter(|st| st.reachable) {
-            self.note_reach(false, || format!("{}: {}", st.name, st.reason));
+            self.note_reach(false, st.user, || format!("{}: {}", st.name, st.reason));
         }
     }
 
     /// Fast path when no scoreboard is printed: counts only reachable back-end rejections and records the first.
     pub fn take_rejected_reach(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
         for r in rj.iter().filter(|r| ls.reachable.get(r.func) == Some(&true)) {
-            self.note_reach(false, || format!("{}: {}", ls.name(r.func, paths), r.reason));
+            let user = ls.user.get(r.func) == Some(&true);
+            self.note_reach(false, user, || format!("{}: {}", ls.name(r.func, paths), r.reason));
         }
     }
 
@@ -288,6 +303,20 @@ impl Score {
         ))
     }
 
+    /// Hard compile error message when `reach_user_stubs > 0` on a normal build (`CONCORDE_ALLOW_STUBS!=1`).
+    pub fn reach_stub_error(&self) -> Option<String> {
+        if self.reach_user_stubs == 0 {
+            return None;
+        }
+        let s = if self.reach_user_stubs == 1 { "" } else { "s" };
+        let first = self.first_reach_user_stub.as_deref().or(self.first_reach_stub.as_deref());
+        let tail = match first {
+            Some(first) => format!(" (first: {first}; pass --timings for all or CONCORDE_ALLOW_STUBS=1 to emit stubs)"),
+            None => " (pass --timings for details or CONCORDE_ALLOW_STUBS=1 to emit stubs)".into(),
+        };
+        Some(format!("{} user function{s} reachable from main failed to compile{tail}", self.reach_user_stubs))
+    }
+
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
     pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
         if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
@@ -301,10 +330,11 @@ impl Score {
                 self.roots_stubbed[c as usize] += 1;
             }
             self.codegen_stubs += 1;
+            let user = ls.user.get(r.func) == Some(&true);
             if ls.reachable.get(r.func) == Some(&true) {
-                self.note_reach(true, || format!("{}: {}", ls.name(r.func, paths), r.reason));
+                self.note_reach(true, user, || format!("{}: {}", ls.name(r.func, paths), r.reason));
             }
-            self.user_stubs += (ls.user.get(r.func) == Some(&true)) as usize;
+            self.user_stubs += user as usize;
         }
     }
 
@@ -458,5 +488,19 @@ mod tests {
         assert_eq!(sc.reach_stubs, 1);
         assert_eq!(sc.first_reach_stub.as_deref(), Some("std::ops::try_fold: missing proj"));
         assert_eq!(sc.reach_examples[0], "thread-local starts zeroed: std::tls::FOO: non-const init");
+        // Non-user std reachable stubs warn without triggering hard user-stub errors (e.g. macOS 14 weak libSystem).
+        assert_eq!(sc.reach_user_stubs, 0);
+        assert_eq!(sc.reach_stub_error(), None);
+
+        // User reachable stubs produce a hard compile error naming the first user stub.
+        let mut user_stub = stub("my_crate::bad_fn", "unsupported inline asm", true, 5);
+        user_stub.user = true;
+        let ls_user = Stats { stubs: vec![stub("std::weak::foo", "missing sym", true, 4), user_stub], ..Default::default() };
+        let mut sc_u = Score::default();
+        sc_u.take_lowering_reach(&ls_user);
+        assert_eq!(sc_u.reach_stubs, 2);
+        assert_eq!(sc_u.reach_user_stubs, 1);
+        let err = sc_u.reach_stub_error().expect("user reachable stub must error");
+        assert!(err.contains("my_crate::bad_fn: unsupported inline asm"), "{err}");
     }
 }

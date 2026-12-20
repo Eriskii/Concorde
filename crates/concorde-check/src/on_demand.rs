@@ -409,8 +409,16 @@ impl OnDemand {
     }
 
     fn alloc_overflow_block(&self, count: u32) -> u32 {
-        let off = self.overflow_next.fetch_add(count.max(1), Ordering::Relaxed);
-        ON_DEMAND_CLOSURE_BIT | OVERFLOW_CLOSURE_BIT | off
+        let n = count.max(1);
+        let mut cur = self.overflow_next.load(Ordering::Relaxed);
+        loop {
+            let end = cur.checked_add(n).filter(|&e| e <= OVERFLOW_CLOSURE_BIT)
+                .expect("OnDemand overflow closure DefId space exhausted (>= 2^29)");
+            match self.overflow_next.compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return ON_DEMAND_CLOSURE_BIT | OVERFLOW_CLOSURE_BIT | cur,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     fn record_packed_closures(&self, base_clo: u32, end_clo: u32, tb: &TypedBody) -> Box<[u32]> {
@@ -727,5 +735,17 @@ mod tests {
         assert_eq!(tb3_m.closures[0].def, expected_clo_def);
         assert_eq!(namer_tcx.kind(tb3_m.closures[0].ty), tk::CLOSURE);
         assert_eq!(namer_tcx.ent(tb3_m.closures[0].ty)[1], expected_clo_def);
+    }
+
+    #[test]
+    fn alloc_overflow_block_guards_exhaustion() {
+        let mut base = base_tcx();
+        base.freeze();
+        let od = OnDemand::new(base, 4);
+        od.overflow_next.store(OVERFLOW_CLOSURE_BIT - 4, Ordering::Relaxed);
+        let d = od.alloc_overflow_block(4);
+        assert_eq!(d, ON_DEMAND_CLOSURE_BIT | OVERFLOW_CLOSURE_BIT | (OVERFLOW_CLOSURE_BIT - 4));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| od.alloc_overflow_block(1)));
+        assert!(res.is_err(), "overflow past OVERFLOW_CLOSURE_BIT must panic instead of colliding");
     }
 }

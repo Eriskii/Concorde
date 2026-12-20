@@ -39,7 +39,7 @@ struct Tab {
 
 // Extern prelude lookup: the dependencies given by the host, then the `extern crate` items of crate roots (the table's
 // rows, `Params::dyn_cap`; a step of fuel per 32 rows past the first 32).
-inline uint ext_find(thread const Tab& t, uint crate, uint name, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint ext_find(thread const Tab& t, uint crate, uint name, thread RFuel& ovf) {
     uint r = ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name, ovf);
     if (r != NONE) return r;
     uint n = load_u32(&t.status[ST_DYN_EXT]);
@@ -65,7 +65,7 @@ inline LookF lookf(Look l, RFuel f) {
 }
 
 // First entry of (container c, ns, name), or NONE.
-inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name, thread RFuel& ovf) {
     uint2 s = t.seg[c];
     ulong key = ent_key(c, ns, name, t.sb);
     uint lo = s.x, hi = s.y;
@@ -166,7 +166,7 @@ __attribute__((noinline)) LookF look_in_ool(
 }
 
 // `look_in_ool` with the thread's fuel in and out.
-inline Look look_in(
+__attribute__((always_inline)) inline Look look_in(
     thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, thread RFuel& ovf
 ) {
     LookF r = look_in_ool(t, c0, ns, name, ignore_gp, own, from0, ovf);
@@ -209,7 +209,7 @@ __attribute__((noinline)) LookF lex_lookup_ool(
 }
 
 // `lex_lookup_ool` with the thread's fuel in and out.
-inline Look lex_lookup(
+__attribute__((always_inline)) inline Look lex_lookup(
     thread const Tab& t, uint m, uint cr, uint ns, uint name, uint ignore_gp, uint3 own, thread RFuel& ovf
 ) {
     LookF r = lex_lookup_ool(t, m, cr, ns, name, ignore_gp, own, ovf);
@@ -230,7 +230,7 @@ inline Walk walk_make(uint status, uint cont, uint res, uint rest, uint flags) {
 // Walks segments segw[off .. off + plen) as module-like prefixes. `m` is the scope module of the path, `cr` its
 // crate, `is2015` marks root-relative import paths. Returns the container the prefix leads to (NONE when the
 // prefix is empty). Out of fuel: PW_INDET.
-inline Walk walk_prefix(
+__attribute__((always_inline)) inline Walk walk_prefix(
     thread const Tab& t, device const uint* segw, uint off, uint plen, uint m, uint cr, bool is2015, uint ignore_gp,
     uint3 own, thread RFuel& ovf
 ) {

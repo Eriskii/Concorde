@@ -38,7 +38,7 @@ inline uint hash_bytes(device const uchar* p, uint n) {
 
 // Does the text of table ref `r` equal `n` bytes at `p`? Charges each comparison against `budget`; sets `budget = 0`
 // if the byte budget runs out.
-inline bool ref_equals(thread const InternCtx& c, uint r, device const uchar* p, uint n, thread uint& budget) {
+__attribute__((always_inline)) inline bool ref_equals(thread const InternCtx& c, uint r, device const uchar* p, uint n, thread uint& budget) {
     device const uchar* q;
     uint m;
     if ((r & PRE) != 0u) {

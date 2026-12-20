@@ -7,18 +7,23 @@ use super::impls::{self, Bd, BodyMode};
 use super::*;
 use crate::driver::jobs::SyncSlotPtr;
 use crate::driver::{Diag, Out};
+use std::borrow::Cow;
 
 /// The text generated for one item.
 pub(crate) struct Gen {
     pub text: String,
     /// For each marker in the text, in order: the index of its derive in the item's derive list.
     pub bodies: Vec<u32>,
+    pub crate_marker: Cow<'static, str>,
+    pub body_marker: Cow<'static, str>,
 }
 
 /// One item's generated and lexed derive impls, ready to commit into `Expander::{src, syms, toks}`.
 struct LexedGen {
     text: Vec<u8>,
     bodies: Vec<u32>,
+    crate_marker: Cow<'static, str>,
+    body_marker: Cow<'static, str>,
     kind: Vec<u8>,
     flags: Vec<u8>,
     lo: Vec<u32>,
@@ -43,9 +48,16 @@ pub(crate) fn generate_with_custom(
     }
     // Fast path: if every derive on `item` is custom (e.g. `#[derive(Component, Reflect)]`), skip `item_info`.
     if (0..list.len() as u32).all(|k| custom.contains(&k)) {
-        return Ok(Some(Gen { text: String::new(), bodies: vec![] }));
+        return Ok(Some(Gen {
+            text: String::new(),
+            bodies: vec![],
+            crate_marker: Cow::Borrowed(DEFAULT_CRATE_MARKER),
+            body_marker: Cow::Borrowed(DEFAULT_BODY_MARKER),
+        }));
     }
     let info = item_info(ex, item as usize);
+    let crate_marker = info.fresh_marker(DEFAULT_CRATE_MARKER);
+    let body_marker = info.fresh_marker(DEFAULT_BODY_MARKER);
     let has_copy = list.iter().any(|(n, _)| n == "Copy");
     let mut text = String::new();
     let mut bodies = vec![];
@@ -53,7 +65,7 @@ pub(crate) fn generate_with_custom(
         if custom.contains(&(k as u32)) {
             continue;
         }
-        let mut bd = Bd::new(mode);
+        let mut bd = Bd::new(mode, crate_marker.clone(), body_marker.clone());
         match impls::derive(&info, name, *is_const, has_copy, &mut bd) {
             Some(s) => text.push_str(&s),
             None => return Err(format!("cannot find derive macro `{name}` in this scope")),
@@ -63,7 +75,7 @@ pub(crate) fn generate_with_custom(
             bodies.push(k as u32);
         }
     }
-    Ok(Some(Gen { text, bodies }))
+    Ok(Some(Gen { text, bodies, crate_marker, body_marker }))
 }
 
 impl Expander {
@@ -105,6 +117,8 @@ impl Expander {
                     return Ok(Some(LexedGen {
                         text: bytes,
                         bodies: g.bodies,
+                        crate_marker: g.crate_marker,
+                        body_marker: g.body_marker,
                         kind: Vec::new(),
                         flags: Vec::new(),
                         lo: Vec::new(),
@@ -155,6 +169,8 @@ impl Expander {
                 Ok(Some(LexedGen {
                     text: bytes,
                     bodies: g.bodies,
+                    crate_marker: g.crate_marker,
+                    body_marker: g.body_marker,
                     kind: tk,
                     flags: tf,
                     lo: tl,
@@ -223,8 +239,24 @@ impl Expander {
                 unk_maps.push(m);
             }
         }
-        let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
-        let marker = self.syms.find(&self.src, b"__concorde_body");
+        let default_crate_sym = self.syms.find(&self.src, DEFAULT_CRATE_MARKER.as_bytes());
+        let default_body_sym = self.syms.find(&self.src, DEFAULT_BODY_MARKER.as_bytes());
+        let marker_syms: Vec<(Option<u32>, Option<u32>)> = who
+            .iter()
+            .map(|(_, lg)| {
+                let cs = if lg.crate_marker == DEFAULT_CRATE_MARKER {
+                    default_crate_sym
+                } else {
+                    self.syms.find(&self.src, lg.crate_marker.as_bytes())
+                };
+                let bs = if lg.body_marker == DEFAULT_BODY_MARKER {
+                    default_body_sym
+                } else {
+                    self.syms.find(&self.src, lg.body_marker.as_bytes())
+                };
+                (cs, bs)
+            })
+            .collect();
         let first = self.toks.len();
         let editions: Vec<u16> = who
             .iter()
@@ -263,10 +295,12 @@ impl Expander {
                     for (dst, &v) in cols.hi.slice_mut(t0, t1).iter_mut().zip(&lg.hi) {
                         *dst = v + boff;
                     }
+                    let (crate_sym, marker) = marker_syms[j];
                     let daux = cols.aux.slice_mut(t0, t1);
                     let mk = (!bodies.is_empty()).then_some(marker).flatten();
                     let mut k = 0usize;
                     let mut dv = mk.map(|_| Vec::with_capacity(bodies.len()));
+                    let n_lg = lg.kind.len();
                     for (off, ((&kd, &a), dst)) in lg.kind.iter().zip(&lg.aux).zip(daux.iter_mut()).enumerate() {
                         let mapped = if is_sym(kd, a) && (a & LOCAL_TAG) != 0 {
                             umap[(a & !LOCAL_TAG) as usize]
@@ -275,7 +309,14 @@ impl Expander {
                         };
                         let final_a = if kd == kind::IDENT && Some(mapped) == crate_sym { DOLLAR_CRATE } else { mapped };
                         *dst = final_a;
-                        if mk == Some(final_a) && off > 0 && kd == kind::IDENT {
+                        if mk == Some(final_a)
+                            && kd == kind::IDENT
+                            && off > 0
+                            && off + 1 < n_lg
+                            && lg.kind[off - 1] == kind::OPEN_BRACE
+                            && lg.kind[off + 1] == kind::CLOSE_BRACE
+                            && k < bodies.len()
+                        {
                             dv.as_mut().unwrap().push(((first + t0 + off) as u32 - 1, bodies[k]));
                             k += 1;
                         }
@@ -308,9 +349,9 @@ impl Expander {
         concorde_lex::mark_edition(&t.kind[lo..hi], &mut t.flags[lo..hi], &t.aux[lo..hi], ed);
     }
 
-    /// `__concorde_crate` in derive text is `$crate`.
-    pub(crate) fn fix_derive_tokens(&mut self, lo: usize, hi: usize) {
-        let Some(crate_sym) = self.syms.find(&self.src, b"__concorde_crate") else { return };
+    /// `crate_marker` in derive text is `$crate`.
+    pub(crate) fn fix_derive_tokens_with(&mut self, lo: usize, hi: usize, crate_marker: &str) {
+        let Some(crate_sym) = self.syms.find(&self.src, crate_marker.as_bytes()) else { return };
         let kind = &self.toks.kind[lo..hi];
         let aux = &mut self.toks.aux[lo..hi];
         for (k, a) in kind.iter().zip(aux.iter_mut()) {
@@ -323,29 +364,35 @@ impl Expander {
     /// The `{ body }` tokens of the derive `list_idx` of `item`, generated again (appended to the token buffer with
     /// the context of the expansion `ctx`).
     pub(crate) fn derive_body_tokens(&mut self, item: u32, list_idx: u32, ctx: u32) -> Result<(usize, usize), String> {
-        let text = self.derive_body_text(item, list_idx)?;
+        let (text, crate_marker) = self.derive_body_text(item, list_idx)?;
         let r = self.add_synth_batch(&[text.as_str()], &[ctx])?[0];
-        self.fix_derive_tokens(r.0, r.1);
+        self.fix_derive_tokens_with(r.0, r.1, &crate_marker);
         self.mark_derive_edition(item, r.0, r.1);
         Ok(r)
     }
 
-    /// The text of the `{ body }` of the derive `list_idx` of `item`.
-    pub(crate) fn derive_body_text(&self, item: u32, list_idx: u32) -> Result<String, String> {
+    /// The text and crate-marker sentinel of the `{ body }` of the derive `list_idx` of `item`.
+    pub(crate) fn derive_body_text(&self, item: u32, list_idx: u32) -> Result<(String, Cow<'static, str>), String> {
         self.derive_body_texts(item, &[list_idx]).pop().expect("one text")
     }
 
-    /// The texts of the `{ body }` of the derives `list_idxs` of `item`, which is looked at once for all of them
-    /// (read-only, so many items can be done at once).
-    pub(crate) fn derive_body_texts(&self, item: u32, list_idxs: &[u32]) -> Vec<Result<String, String>> {
+    /// The texts and crate-marker sentinels of the `{ body }` of the derives `list_idxs` of `item`, which is looked
+    /// at once for all of them (read-only, so many items can be done at once).
+    pub(crate) fn derive_body_texts(
+        &self,
+        item: u32,
+        list_idxs: &[u32],
+    ) -> Vec<Result<(String, Cow<'static, str>), String>> {
         let list = derive_list(self, item as usize);
         let info = item_info(self, item as usize);
+        let crate_marker = info.fresh_marker(DEFAULT_CRATE_MARKER);
+        let body_marker = Cow::Borrowed(DEFAULT_BODY_MARKER);
         let has_copy = list.iter().any(|(n, _)| n == "Copy");
-        let text = |list_idx: u32| -> Result<String, String> {
+        let text = |list_idx: u32| -> Result<(String, Cow<'static, str>), String> {
             let (name, is_const) = list.get(list_idx as usize).cloned().ok_or("derive list changed")?;
-            let mut bd = Bd::new(BodyMode::Only);
+            let mut bd = Bd::new(BodyMode::Only, crate_marker.clone(), body_marker.clone());
             impls::derive(&info, &name, is_const, has_copy, &mut bd).ok_or("derive disappeared")?;
-            Ok(bd.captured.ok_or("derive has no body")?)
+            Ok((bd.captured.ok_or("derive has no body")?, crate_marker.clone()))
         };
         list_idxs.iter().map(|&i| text(i)).collect()
     }

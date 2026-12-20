@@ -128,13 +128,23 @@ pub(crate) fn pause_for_real_work() {
     }
 }
 
+/// Called by `guard::release_lock_when_idle` so running keep-awake leases cancel in ~12 us and never re-acquire `flock`.
+pub(crate) fn pause_for_lock_release() {
+    pause_for_real_work();
+}
+
 /// Called by `flight::retire` when the last real GPU command buffer completes: resumes keep-awake leases so GPU
-/// clocks stay warm across CPU-only compilation phases.
+/// clocks stay warm across CPU-only compilation phases. Re-checks `has_real_flights()` and `lock_is_held()` under
+/// `ACTIVE_CONTROLS` so a delayed GCD completion callback cannot race ahead of a newly-committed real batch or a
+/// released/deferred GPU lock.
 pub(crate) fn resume_when_idle() {
     if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
     let ctrls = ACTIVE_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::flight::has_real_flights() || !crate::guard::lock_is_held() {
+        return;
+    }
     for c in ctrls.iter() {
         c.resume();
     }
@@ -172,7 +182,7 @@ impl Awake {
         let out = ctx.alloc_zeroed::<u32>(64)?;
         let log = ctx.alloc_zeroed::<u32>(4)?;
         safety::check_budget("awake lease", STEPS as f64 * safety::POLL_STEP_NS / 1e6)?;
-        let initially_paused = crate::flight::has_real_flights();
+        let initially_paused = crate::flight::has_real_flights() || !crate::guard::lock_is_held();
         let ctrl = Arc::new(AwakeControl {
             out: Shared(out),
             state: Mutex::new(AwakeState { stopped: false, paused: initially_paused }),
@@ -185,8 +195,8 @@ impl Awake {
             let mut ctrls = ACTIVE_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
             ctrls.push(ctrl.clone());
             ACTIVE_COUNT.store(ctrls.len(), Ordering::Release);
-            // Re-check after registration so we cannot miss a 0->1 or 1->0 transition that raced with push.
-            if crate::flight::has_real_flights() {
+            // Re-check after registration so we cannot miss a 0->1 or 1->0 transition or lock release that raced push.
+            if crate::flight::has_real_flights() || !crate::guard::lock_is_held() {
                 ctrl.pause();
             } else {
                 ctrl.resume();
@@ -260,7 +270,13 @@ impl Awake {
                         MTLSize { width: 32, height: 1, depth: 1 },
                     );
                     enc.endEncoding();
-                    let flight = crate::register_command_buffer(&cmd, "awake lease");
+                    let Some(flight) = crate::flight::register_awake(&cmd) else {
+                        let mut st = ctrl_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.stopped {
+                            st.paused = true;
+                        }
+                        continue;
+                    };
                     cmd.commit();
                     leases += 1;
                     live.push_back((cmd, flight));
@@ -317,4 +333,51 @@ fn wait_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>, flight: u64) -> Result<(
         return Err(format!("awake lease ran {ms:.1} ms on the GPU, over CONCORDE_GPU_MAX_MS"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn awake_respects_release_lock_when_idle_and_drop_never_hangs_on_external_flock() {
+        let mut ctx = MetalContext::empty().unwrap();
+        if !ctx.has_device() || !concorde_cpu::Capabilities::global().has_gpu() {
+            return;
+        }
+        guard::acquire_process_lock();
+        let awake = Awake::start(&mut ctx).unwrap();
+        // Let at least one lease start, then release the cross-process lock.
+        std::thread::sleep(Duration::from_millis(5));
+        guard::release_lock_when_idle();
+
+        let lock_path = std::env::temp_dir().join("concorde-gpu.lock");
+        let probe = OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).unwrap();
+        // Wait briefly for any in-flight awake lease to drain via cancel flag and release the flock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut acquired = false;
+        while Instant::now() < deadline {
+            // SAFETY: valid open file descriptor.
+            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                acquired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if std::env::var_os("CONCORDE_GPU_LOCK").is_none_or(|v| v != "0") {
+            assert!(acquired, "Awake must yield and allow release_lock_when_idle() to unlock flock");
+        }
+        // Hold the external flock across RESUME_GRACE and across Awake::finish() — must stay unlocked and never hang!
+        std::thread::sleep(Duration::from_millis(10));
+        let t0 = Instant::now();
+        let _ = awake.finish();
+        assert!(t0.elapsed() < Duration::from_secs(1), "Awake::finish() must never block on another process's flock");
+        if acquired {
+            // SAFETY: valid open file descriptor we locked above.
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }

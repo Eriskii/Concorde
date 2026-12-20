@@ -17,7 +17,6 @@
 //! the arena full is lexed into memory of its own (`Loc::Heap`) instead of waiting for room; `drain` runs only
 //! after the thread's last file is lexed and published. `tests/cpu_stress.rs` has the regression tests.
 
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering::*;
 
 use super::cls::Src;
@@ -193,32 +192,24 @@ pub fn read_files(cx: &Ctx, id: usize) {
 
 /// Faults in the first `prefault_tokens` entries of the token arrays before lexing starts, so the page faults of the
 /// copy-outs (which contend in the kernel when all threads take them at once) are mostly gone. One task per
-/// array, in separate mappings, run by the first few threads; the others start lexing at once. Each page is
-/// touched with an atomic `fetch_or(0)`, a write that cannot change data another thread already stored there.
+/// array, in separate mappings, run by the first few threads; the others start lexing at once. The pages are faulted
+/// in with `madvise(MADV_WILLNEED)` (`PageRegion::will_need`), which leaves their contents alone, so it cannot race
+/// with the threads already copying tokens there.
 pub fn prefault(cx: &Ctx, id: usize, threads: usize) {
     let tokens = cx.prefault_tokens;
     if tokens == 0 {
         return;
     }
-    let page = super::region::page_size();
-    let touch = |r: &super::region::PageRegion, bytes: usize| {
-        let mut o = 0;
-        while o < bytes.min(r.len()) {
-            // SAFETY: inside the mapping; `AtomicU8` has the layout of `u8`.
-            unsafe { AtomicU8::from_ptr(r.as_ptr().add(o)) }.fetch_or(0, Relaxed);
-            o += page;
-        }
-    };
     // The tasks go to the threads after the readers (which are busy reading), wrapping around.
     let me = (id + threads - cx.readers) % threads;
     for task in (me..4).step_by(threads) {
         match task {
-            0 => touch(&cx.out.lo, tokens * 4),
-            1 => touch(&cx.out.hi, tokens * 4),
-            2 => touch(&cx.out.aux, tokens * 4),
+            0 => cx.out.lo.will_need(tokens * 4),
+            1 => cx.out.hi.will_need(tokens * 4),
+            2 => cx.out.aux.will_need(tokens * 4),
             _ => {
-                touch(&cx.out.kind, tokens);
-                touch(&cx.out.flags, tokens);
+                cx.out.kind.will_need(tokens);
+                cx.out.flags.will_need(tokens);
             }
         }
     }

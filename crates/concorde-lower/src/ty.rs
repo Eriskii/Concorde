@@ -205,7 +205,10 @@ impl Cx<'_> {
             .table()
             .adts
             .iter()
-            .filter(|(_, a)| a.kind == concorde_layout::AdtKind::Enum && a.discrs.is_err())
+            .filter(|(_, a)| {
+                a.kind == concorde_layout::AdtKind::Enum
+                    && matches!(&a.discrs, Err(e) if e == "discriminant needs const evaluation")
+            })
             .map(|(&d, _)| d)
             .collect();
         todo.sort_unstable();

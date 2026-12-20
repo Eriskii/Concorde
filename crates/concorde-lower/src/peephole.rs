@@ -3092,7 +3092,9 @@ pub(crate) fn optimize_ops(
     let is_barrier = |op: &Op| {
         op.code == OP_TLSADDR
             || op.code == OP_INSN
-            || (is_x86 && matches!(op.code, OP_ARG | OP_ARGS) && (op.flags & 7) >= 4)
+            || (is_x86
+                && ((matches!(op.code, OP_ARG | OP_ARGS) && (op.flags & 7) >= 4)
+                    || (matches!(op.code, OP_ARGSTK | OP_PARAMSTK) && op.ty == TY_I128)))
     };
     let op_slot_rw = |oj: &Op, slot: u32| -> (u32, bool) {
         if oj.d != slot && oj.a != slot && oj.b != slot {
@@ -3882,5 +3884,39 @@ mod tests {
         assert!(fas[0] >= 192 && (6400 - fas[0]).is_multiple_of(16));
         assert_eq!(fas[2] - fas[1], 48, "relative offset inside Base::Far block must stay exact");
         assert!(fas[1] >= fas[0] + 32 && fas[1] < 384 && (fas[1] as usize).is_multiple_of(16));
+    }
+
+    #[test]
+    fn x86_64_argstk_and_paramstk_i128_flush_r11_scratch_cache() {
+        let mut sc = Scratch::default();
+        // Force 4 live scratch values (filling tags 1=r8, 2=r9, 3=r10, 13=r11), then emit `OP_ARGSTK(TY_I128)`
+        // which clobbers `r11` on x86_64 (`x86/table.rs:1390`), followed by consumers of all 4 values.
+        let mut ops = vec![
+            pro(256),
+            prm(0, TY_I64, 16),
+            kn(TY_I64, 24, 11),
+            kn(TY_I64, 32, 22),
+            kn(TY_I64, 40, 33),
+            kn(TY_I64, 48, 44),
+            op(OP_ADD, TY_I64, 56, 16, 24),
+            op(OP_ADD, TY_I64, 64, 16, 32),
+            op(OP_ADD, TY_I64, 72, 16, 40),
+            op(OP_ADD, TY_I64, 80, 16, 48),
+            // `OP_ARGSTK(TY_I128)` clobbers `r11` -> must act as Pass F barrier on x86_64!
+            op(OP_ARGSTK, TY_I128, 0, 96, 0),
+            op(OP_ADD, TY_I64, 112, 56, 64),
+            op(OP_ADD, TY_I64, 120, 72, 80),
+            op(OP_ADD, TY_I64, 128, 112, 120),
+            reti(TY_I64, 128),
+        ];
+        let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, true, None);
+        let barrier = ops[1..n].iter().position(|o| o.code == OP_ARGSTK && o.ty == TY_I128).unwrap() + 1;
+        // None of the ops AFTER `OP_ARGSTK(TY_I128)` may read a scratch tag (`1, 2, 3, 13`) produced BEFORE it.
+        for o in &ops[barrier + 1..n] {
+            if o.code == OP_ADD && (o.a == 56 || o.a == 72) {
+                assert!(!is_scratch_tag(unpack_ca(o.flags)), "scratch tag leaked across OP_ARGSTK(I128): {o:?}");
+                assert!(!is_scratch_tag(unpack_cb(o.flags)), "scratch tag leaked across OP_ARGSTK(I128): {o:?}");
+            }
+        }
     }
 }

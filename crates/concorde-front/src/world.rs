@@ -257,6 +257,12 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     // window, so joining costs ~0 ms and guarantees zero detached threads survive past `front`).
     merged.bg_drop.join();
     ex.join_bg_drops();
+    if let Err(e) = crate::errors::duplicate_defs(&ex, &map, &staged, &resolved) {
+        if let Some(b) = body_paths_pending {
+            b.abandon();
+        }
+        return Err(e);
+    }
     tm.total = ms(t0);
     let diags = ex.diags.clone();
     let front = Front {

@@ -1,9 +1,9 @@
 //! Build-wide lock-free write-once goal cache shared across all frozen `Tcx` clones (check workers + lowering shards).
 //!
 //! Only canonical goals whose input types/env and output types lie strictly inside the frozen immutable base `Tcx`
-//! (`t < base_ents.len()`, `l <= base_pool.len()`) are stored here, keyed by `(world_ptr, env_ptr, w0, env, krate,
-//! canon_elems)` so IDs need zero translation and determinism + crate-visibility isolation (`cur_krate`) are 100%
-//! preserved.
+//! (`t < base_ents.len()`, `l <= base_pool.len()`) are stored here, keyed by `(world_id, env_tag, w0, env, krate,
+//! canon_elems)` using monotonic `World` IDs and content-hashed env tags (zero pointer-ABA across reused addresses) so
+//! IDs need zero translation and determinism + crate-visibility isolation (`cur_krate`) are 100% preserved.
 //!
 //! Uses a lazily allocated `65_536`-slot 128-byte cache-line-aligned open-addressed table (`OnceLock<Box<[Slot]>>`,
 //! `alloc_zeroed`, zero physical RAM for untouched pages / unused caches) with a strictly monotonic `0 -> 1 -> 2`
@@ -28,9 +28,10 @@ const READY: u8 = 2;
 /// Canonical lookup key for a base-only goal (`len <= 4` canonical argument elements).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SharedKey {
-    pub world: usize,
-    /// `0` when `env == 0` (empty env), else `table.envs.as_ptr() as usize`.
-    pub env_ptr: usize,
+    /// Monotonic `WorldId` (never reused across `World` allocations, eliminating pointer ABA).
+    pub world: u64,
+    /// `0` when `env == 0` (empty env), else content fingerprint of the active `EnvTable::envs`.
+    pub env_tag: u64,
     pub w0: u32,
     pub env: u32,
     /// `cur_krate.unwrap_or(u32::MAX)` so crate-scoped impl visibility never leaks across crates.
@@ -99,8 +100,8 @@ impl SharedGoalCache {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mix = |h: u64, x: u64| (h.rotate_left(5) ^ x).wrapping_mul(K);
         let mut h = 0x9E37_79B9_7F4A_7C15u64;
-        h = mix(h, key.world as u64);
-        h = mix(h, key.env_ptr as u64);
+        h = mix(h, key.world);
+        h = mix(h, key.env_tag);
         h = mix(h, key.w0 as u64 | ((key.env as u64) << 32));
         h = mix(h, key.krate as u64 | ((key.len as u64) << 32));
         h = mix(h, key.elems[0] as u64 | ((key.elems[1] as u64) << 32));
@@ -205,8 +206,8 @@ mod tests {
 
     fn mk_key(i: u32) -> SharedKey {
         SharedKey {
-            world: 0x1000_0000,
-            env_ptr: 0x2000_0000,
+            world: 1,
+            env_tag: 2,
             w0: (1 << 24) | (i & 0xFF_FFFF),
             env: i & 63,
             krate: 7,

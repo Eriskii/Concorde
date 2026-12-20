@@ -13,7 +13,7 @@ use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuBackend, CpuTimes, par_chunks, sha256, write_file};
 use crate::elf::{ElfArch, ElfConfig, ElfKind, collect_live_relocs, compile_bytes_gpu, compile_collect_gpu, is_func_live};
-use crate::ir::{ModuleBuf, Reloc, RelocTarget};
+use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget, with_far_call};
 use crate::macho::check_ids_opt;
 use crate::macho_fixups::{ImportTable, TLV_DESC, import_table, par_copy_bytes};
 use crate::opcodes::*;
@@ -594,6 +594,15 @@ fn clear_arm64_adrp_pair(buf: &mut [u8], o: usize) {
     buf[o..o + 4].copy_from_slice(&w0.to_le_bytes());
     let w1 = u32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()) & 0xFFC0_03FF;
     buf[o + 4..o + 8].copy_from_slice(&w1.to_le_bytes());
+}
+
+fn clear_arm64_tlsdesc_seq(buf: &mut [u8], o: usize) {
+    let w0 = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) & 0x9F00_001F;
+    buf[o..o + 4].copy_from_slice(&w0.to_le_bytes());
+    let w1 = u32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()) & 0xFFC0_03FF;
+    buf[o + 4..o + 8].copy_from_slice(&w1.to_le_bytes());
+    let w2 = u32::from_le_bytes(buf[o + 8..o + 12].try_into().unwrap()) & 0xFFC0_03FF;
+    buf[o + 8..o + 12].copy_from_slice(&w2.to_le_bytes());
 }
 
 fn write_or_return(
@@ -1190,40 +1199,54 @@ fn compile_macho_staticlib_inner(
     };
 
     // 3. Collect `__text`, `__data`, `__thread_vars`, and `__thread_data` Mach-O relocations.
+    let far_calls = code.arm.as_ref().is_some_and(|p| p.far_calls);
     let mut text_relocs: Vec<(i32, u32)> = Vec::new();
-    let push_arm64_page_pair = |buf: &mut [u8], rels: &mut Vec<(i32, u32)>, o: u32, sym: u32, add: u32, hi_ty: u32, lo_ty: u32| {
+    let push_arm64_page_pair = |buf: &mut [u8],
+                                rels: &mut Vec<(i32, u32)>,
+                                o: u32,
+                                sym: u32,
+                                add: u64,
+                                hi_ty: u32,
+                                lo_ty: u32|
+     -> Result<(), CompileError> {
         clear_arm64_adrp_pair(buf, o as usize);
         if add != 0 {
-            rels.push((o as i32, macho_reloc_info(add, false, 2, false, 10))); // ARM64_RELOC_ADDEND
+            if add >= (1u64 << 23) {
+                return Err(CompileError::Other(format!(
+                    "Mach-O ARM64_RELOC_ADDEND overflow: addend {add:#x} exceeds signed 24-bit limit (< 0x800000)"
+                )));
+            }
+            rels.push((o as i32, macho_reloc_info(add as u32, false, 2, false, 10))); // ARM64_RELOC_ADDEND
         }
         rels.push((o as i32, macho_reloc_info(sym, true, 2, true, hi_ty)));
         if add != 0 {
-            rels.push((o as i32 + 4, macho_reloc_info(add, false, 2, false, 10)));
+            rels.push((o as i32 + 4, macho_reloc_info(add as u32, false, 2, false, 10)));
         }
         rels.push((o as i32 + 4, macho_reloc_info(sym, false, 2, true, lo_ty)));
+        Ok(())
     };
     for &(lo, hi) in &live_ranges {
         for i in lo..hi {
             let op = ops[i];
-            let sub = (op.flags & 7) as u8;
+            let sub = (with_far_call(op, far_calls).flags & 7) as u8;
             let off = op_byte(i);
             if !is_x86 {
                 match op.code {
-                    OP_CALLEXT => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(op.a), 0, 5, 6),
-                    OP_GLOBALADDR if sub == 2 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(op.a), 0, 5, 6),
+                    OP_CALLEXT => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(op.a), 0, 5, 6)?,
+                    OP_GLOBALADDR if sub == 2 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(op.a), 0, 5, 6)?,
                     OP_GLOBALADDR if sub == 0 || sub == 1 => {
                         if let Some(sym) = if sub == 0 { sym_data } else { sym_ro } {
-                            push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, op.a, 3, 4);
+                            push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, op.a as u64, 3, 4)?;
                         }
                     }
                     OP_TLSADDR if sub == 0 => {
                         if let Some(&sym) = sym_tlv_vars.get(op.a as usize) {
-                            push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, 0, 3, 4);
+                            push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, 0, 3, 4)?;
                         }
                     }
-                    OP_FUNCADDR => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym_text, func_byte(op.a) as u32, 3, 4),
-                    OP_CALL if sub == 1 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym_text, func_byte(op.a) as u32, 3, 4),
-                    OP_TAILCALL if sub == 1 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off + 8, sym_text, func_byte(op.a) as u32, 3, 4),
+                    OP_FUNCADDR => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym_text, func_byte(op.a), 3, 4)?,
+                    OP_CALL if sub == 1 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym_text, func_byte(op.a), 3, 4)?,
+                    OP_TAILCALL if sub == 1 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off + 8, sym_text, func_byte(op.a), 3, 4)?,
                     _ => {}
                 }
             } else {
@@ -1268,8 +1291,9 @@ fn compile_macho_staticlib_inner(
         }
         out
     };
+    let (live_data_relocs, live_tdata_relocs) = collect_live_relocs(m, fr);
     let mut data_buf = m.data.clone();
-    let data_relocs = if has_data { collect_macho_ptr_relocs(&mut data_buf, &m.relocs) } else { Vec::new() };
+    let data_relocs = if has_data { collect_macho_ptr_relocs(&mut data_buf, &live_data_relocs) } else { Vec::new() };
     let tvars_buf = vec![0u8; tvars_size as usize];
     let mut tvars_relocs: Vec<(i32, u32)> = Vec::new();
     if let Some(boot_sym) = sym_tlv_boot {
@@ -1282,7 +1306,7 @@ fn compile_macho_staticlib_inner(
     let mut tdata_buf = vec![0u8; tdata_size as usize];
     let tdata_relocs = if has_tdata {
         tdata_buf[..m.tdata.len()].copy_from_slice(&m.tdata);
-        collect_macho_ptr_relocs(&mut tdata_buf, &m.tdata_relocs)
+        collect_macho_ptr_relocs(&mut tdata_buf, &live_tdata_relocs)
     } else {
         Vec::new()
     };
@@ -1388,6 +1412,45 @@ fn compile_macho_staticlib_inner(
 // ELF64 `ET_REL` relocatable `.o` -> GNU `.a` (`staticlib`, AArch64 & x86_64)
 // ============================================================================
 
+/// Sub-opcode of `OP_TLSADDR` for ELF TLSDESC (shared with `.so` dynamic TLS in `elf.rs` / stencil tables).
+const ELF_TLSDESC_SUB: u16 = 3;
+
+/// RAII guard rewriting Darwin `OP_TLSADDR` (`sub == 0`, `a = tlv_idx`) to ELF TLSDESC (`sub == 3`, `a = tlv_idx`)
+/// for `ET_REL` emission, restoring `m.ops` on drop.
+struct ElfStaticTlsGuard<'a> {
+    m: &'a mut ModuleBuf,
+    saved: Vec<(usize, Op)>,
+}
+
+impl<'a> ElfStaticTlsGuard<'a> {
+    fn lower_tlsdesc(m: &'a mut ModuleBuf) -> Self {
+        let mut saved = Vec::new();
+        if !m.tlvs.is_empty() {
+            let n = m.n_ops;
+            let ops = &mut m.ops.as_mut_slice()[..n];
+            for (i, op) in ops.iter_mut().enumerate() {
+                if op.code == OP_TLSADDR && (op.flags & 7) == 0 && (op.a as usize) < m.tlvs.len() {
+                    saved.push((i, *op));
+                    op.flags = (op.flags & !7) | ELF_TLSDESC_SUB;
+                }
+            }
+        }
+        Self { m, saved }
+    }
+}
+
+impl Drop for ElfStaticTlsGuard<'_> {
+    fn drop(&mut self) {
+        let n = self.m.n_ops;
+        let ops = &mut self.m.ops.as_mut_slice()[..n];
+        for &(i, orig) in &self.saved {
+            if i < ops.len() {
+                ops[i] = orig;
+            }
+        }
+    }
+}
+
 fn compile_elf_staticlib_inner(
     m: &mut ModuleBuf,
     cfg: ElfConfig,
@@ -1399,10 +1462,15 @@ fn compile_elf_staticlib_inner(
     let pool = shared_pool();
     let is_x86 = cfg.arch == ElfArch::X86_64;
 
+    // 1. Dead-stripping runs BEFORE rewriting OP_TLSADDR so `strip.rs` sees `flags & 7 == 0` TLV indices.
     let t = Instant::now();
     let owned_funcs = (cfg.dead_strip && m.strip_plan.is_none()).then(|| Funcs::reachable(m));
-    let fr: Option<&Funcs> = if cfg.dead_strip { owned_funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
     tm.strip_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // 2. Rewrite Darwin OP_TLSADDR (`sub == 0`) -> ELF TLSDESC (`sub == 3`), restored on drop.
+    let tls_guard = ElfStaticTlsGuard::lower_tlsdesc(m);
+    let m: &ModuleBuf = tls_guard.m;
+    let fr: Option<&Funcs> = if cfg.dead_strip { owned_funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
 
     let t = Instant::now();
     let mut no_gpu = None;
@@ -1421,16 +1489,42 @@ fn compile_elf_staticlib_inner(
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let op_byte = |i: usize| code.op_byte(fr, &kept_off, i) as u64;
     let func_byte = |fid: u32| code.func_byte(ffo, fid);
+    let far_calls = code.arm.as_ref().is_some_and(|p| p.far_calls);
+
+    let (live_data_relocs, live_tdata_relocs) = collect_live_relocs(m, fr);
+    let has_tdata = !m.tdata.is_empty() || m.tlvs.iter().any(|t| !t.zero);
+    let has_tbss = m.tbss_len > 0 || m.tlvs.iter().any(|t| t.zero);
+    let tdata_size = if has_tdata { align16(m.tdata.len() as u32) as u64 } else { 0 };
+    let tbss_size = if has_tbss { align16(m.tbss_len) as u64 } else { 0 };
+    let has_rela_tdata = has_tdata && !live_tdata_relocs.is_empty();
 
     // Sections in ET_REL:
-    // [0] NULL, [1] .text, [2] .rodata, [3] .data, [4] .rela.text, [5] .rela.data, [6] .symtab, [7] .strtab, [8] .shstrtab
+    // [0] NULL, [1] .text, [2] .rodata, [3] .data, [.tdata], [.tbss],
+    // .rela.text, .rela.data, [.rela.tdata], .symtab, .strtab, .shstrtab
     const SH_TEXT: u16 = 1;
     const SH_RODATA: u16 = 2;
     const SH_DATA: u16 = 3;
     const SYM_TEXT: u32 = 1;
     const SYM_RODATA: u32 = 2;
     const SYM_DATA: u32 = 3;
-    const FIRST_GLOBAL: u32 = 4;
+
+    let mut next_sh = 4u16;
+    let mut alloc_sh = |cond: bool| -> Option<u16> {
+        cond.then(|| {
+            let s = next_sh;
+            next_sh += 1;
+            s
+        })
+    };
+    let sh_tdata = alloc_sh(has_tdata);
+    let sh_tbss = alloc_sh(has_tbss);
+    let sh_rela_text = alloc_sh(true).unwrap();
+    let sh_rela_data = alloc_sh(true).unwrap();
+    let sh_rela_tdata = alloc_sh(has_rela_tdata);
+    let sh_symtab = alloc_sh(true).unwrap();
+    let sh_strtab = alloc_sh(true).unwrap();
+    let sh_shstrtab = alloc_sh(true).unwrap();
+    let n_shdrs = next_sh;
 
     let mut strtab = vec![0u8];
     let mut add_str = |s: &str| -> u32 {
@@ -1445,13 +1539,34 @@ fn compile_elf_staticlib_inner(
         info: u8,
         shndx: u16,
         value: u64,
+        size: u64,
     }
     let mut syms = vec![
-        ElfSym { name: 0, info: 0, shndx: 0, value: 0 },
-        ElfSym { name: 0, info: 3, shndx: SH_TEXT, value: 0 }, // STB_LOCAL | STT_SECTION
-        ElfSym { name: 0, info: 3, shndx: SH_RODATA, value: 0 },
-        ElfSym { name: 0, info: 3, shndx: SH_DATA, value: 0 },
+        ElfSym { name: 0, info: 0, shndx: 0, value: 0, size: 0 },
+        ElfSym { name: 0, info: 3, shndx: SH_TEXT, value: 0, size: 0 }, // STB_LOCAL | STT_SECTION
+        ElfSym { name: 0, info: 3, shndx: SH_RODATA, value: 0, size: 0 },
+        ElfSym { name: 0, info: 3, shndx: SH_DATA, value: 0, size: 0 },
     ];
+    let mut sym_tlvs: Vec<u32> = Vec::with_capacity(m.tlvs.len());
+    for (i, t) in m.tlvs.iter().enumerate() {
+        let end = m.tlvs[i + 1..]
+            .iter()
+            .find(|n| n.zero == t.zero)
+            .map_or(if t.zero { m.tbss_len } else { m.tdata.len() as u32 }, |n| n.off);
+        let noff = add_str(&format!(".L_concorde_tlv_{i}"));
+        let shndx = if t.zero { sh_tbss.unwrap() } else { sh_tdata.unwrap() };
+        sym_tlvs.push(syms.len() as u32);
+        // STB_LOCAL (0 << 4) | STT_TLS (6)
+        syms.push(ElfSym {
+            name: noff,
+            info: 6,
+            shndx,
+            value: t.off as u64,
+            size: end.saturating_sub(t.off) as u64,
+        });
+    }
+    let first_global = syms.len() as u32;
+
     let mut exported_names: Vec<String> = Vec::new();
     for (name, f) in &m.exports {
         if !name.is_empty() && !name.contains('\0') {
@@ -1460,7 +1575,7 @@ fn compile_elf_staticlib_inner(
                     let raw = strip_leading_us(name).to_string();
                     let noff = add_str(&raw);
                     exported_names.push(raw);
-                    syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value: func_byte(*f) });
+                    syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value: func_byte(*f), size: 0 });
                 }
             }
         }
@@ -1470,7 +1585,7 @@ fn compile_elf_staticlib_inner(
             let raw = strip_leading_us(name).to_string();
             let noff = add_str(&raw);
             exported_names.push(raw);
-            syms.push(ElfSym { name: noff, info: (1 << 4) | 1, shndx: SH_DATA, value: *off as u64 });
+            syms.push(ElfSym { name: noff, info: (1 << 4) | 1, shndx: SH_DATA, value: *off as u64, size: 0 });
         }
     }
 
@@ -1480,31 +1595,47 @@ fn compile_elf_staticlib_inner(
             let idx = syms.len() as u32;
             let raw = m.imports.get(imp_idx as usize).map(String::as_str).unwrap_or("abort");
             let noff = add_str(strip_leading_us(raw));
-            syms.push(ElfSym { name: noff, info: 1 << 4, shndx: 0, value: 0 });
+            syms.push(ElfSym { name: noff, info: 1 << 4, shndx: 0, value: 0, size: 0 });
             idx
         })
     };
 
     let live_ranges = live_op_ranges(fr, ops.len());
 
-    // Collect `.rela.text` & `.rela.data` (`(offset, sym_idx, rtype, addend)`).
+    // Collect `.rela.text`, `.rela.data`, and `.rela.tdata` (`(offset, sym_idx, rtype, addend)`).
     let mut rela_text: Vec<(u64, u32, u32, i64)> = Vec::new();
     for &(lo, hi) in &live_ranges {
         for i in lo..hi {
             let op = ops[i];
-            let sub = (op.flags & 7) as u8;
+            let sub = (with_far_call(op, far_calls).flags & 7) as u8;
             let off = op_byte(i);
             if !is_x86 {
-                let mut push_pair = |sym: u32, hi_ty: u32, lo_ty: u32, add: i64| {
-                    clear_arm64_adrp_pair(&mut code_buf, off as usize);
-                    rela_text.push((off, sym, hi_ty, add));
-                    rela_text.push((off + 4, sym, lo_ty, add));
+                let mut push_pair = |at: u64, sym: u32, hi_ty: u32, lo_ty: u32, add: i64| {
+                    clear_arm64_adrp_pair(&mut code_buf, at as usize);
+                    rela_text.push((at, sym, hi_ty, add));
+                    rela_text.push((at + 4, sym, lo_ty, add));
                 };
                 match op.code {
-                    OP_CALLEXT => push_pair(get_imp_sym(op.a, &mut syms), 311, 312, 0),
-                    OP_GLOBALADDR if sub == 2 => push_pair(get_imp_sym(op.a, &mut syms), 311, 312, 0),
-                    OP_GLOBALADDR if sub == 0 || sub == 1 => push_pair(if sub == 0 { SYM_DATA } else { SYM_RODATA }, 275, 277, op.a as i64),
-                    OP_FUNCADDR | OP_CALL if op.code == OP_FUNCADDR || sub == 1 => push_pair(SYM_TEXT, 275, 277, func_byte(op.a) as i64),
+                    OP_CALLEXT => push_pair(off, get_imp_sym(op.a, &mut syms), 311, 312, 0),
+                    OP_GLOBALADDR if sub == 2 => push_pair(off, get_imp_sym(op.a, &mut syms), 311, 312, 0),
+                    OP_GLOBALADDR if sub == 0 || sub == 1 => {
+                        push_pair(off, if sub == 0 { SYM_DATA } else { SYM_RODATA }, 275, 277, op.a as i64);
+                    }
+                    OP_TLSADDR if sub == ELF_TLSDESC_SUB as u8 => {
+                        if let Some(&sym) = sym_tlvs.get(op.a as usize) {
+                            clear_arm64_tlsdesc_seq(&mut code_buf, off as usize);
+                            rela_text.push((off, sym, 562, 0));      // R_AARCH64_TLSDESC_ADR_PAGE21
+                            rela_text.push((off + 4, sym, 563, 0));  // R_AARCH64_TLSDESC_LD64_LO12
+                            rela_text.push((off + 8, sym, 564, 0));  // R_AARCH64_TLSDESC_ADD_LO12
+                            rela_text.push((off + 12, sym, 569, 0)); // R_AARCH64_TLSDESC_CALL
+                        }
+                    }
+                    OP_FUNCADDR | OP_CALL if op.code == OP_FUNCADDR || sub == 1 => {
+                        push_pair(off, SYM_TEXT, 275, 277, func_byte(op.a) as i64);
+                    }
+                    OP_TAILCALL if sub == 1 => {
+                        push_pair(off + 8, SYM_TEXT, 275, 277, func_byte(op.a) as i64);
+                    }
                     _ => {}
                 }
             } else {
@@ -1515,7 +1646,15 @@ fn compile_elf_staticlib_inner(
                 match op.code {
                     OP_CALLEXT => push_x86(off + 7, get_imp_sym(op.a, &mut syms), 9, -4), // R_X86_64_GOTPCREL
                     OP_GLOBALADDR if sub == 2 => push_x86(off + 3, get_imp_sym(op.a, &mut syms), 9, -4),
-                    OP_GLOBALADDR if sub == 0 || sub == 1 => push_x86(off + 3, if sub == 0 { SYM_DATA } else { SYM_RODATA }, 2, op.a as i64 - 4),
+                    OP_GLOBALADDR if sub == 0 || sub == 1 => {
+                        push_x86(off + 3, if sub == 0 { SYM_DATA } else { SYM_RODATA }, 2, op.a as i64 - 4);
+                    }
+                    OP_TLSADDR if sub == ELF_TLSDESC_SUB as u8 => {
+                        if let Some(&sym) = sym_tlvs.get(op.a as usize) {
+                            push_x86(off + 3, sym, 34, -4);        // R_X86_64_GOTPC32_TLSDESC
+                            rela_text.push((off + 7, sym, 35, 0)); // R_X86_64_TLSDESC_CALL
+                        }
+                    }
                     OP_FUNCADDR => push_x86(off + 3, SYM_TEXT, 2, func_byte(op.a) as i64 - 4),
                     _ => {}
                 }
@@ -1523,15 +1662,24 @@ fn compile_elf_staticlib_inner(
         }
     }
 
-    let mut rela_data: Vec<(u64, u32, u32, i64)> = Vec::new();
     let abs64_type: u32 = if is_x86 { 1 } else { 257 }; // R_X86_64_64 | R_AARCH64_ABS64
-    for r in &m.relocs {
-        let (s, add) = match r.target {
-            RelocTarget::Func(f) => (SYM_TEXT, func_byte(f.0) as i64 + r.addend as i64),
-            RelocTarget::Rodata(o) => (SYM_RODATA, o as i64 + r.addend as i64),
-            RelocTarget::Data(o) => (SYM_DATA, o as i64 + r.addend as i64),
-        };
-        rela_data.push((r.at as u64, s, abs64_type, add));
+    let collect_elf_ptr_relocs = |relocs: &[Reloc]| -> Vec<(u64, u32, u32, i64)> {
+        let mut out = Vec::with_capacity(relocs.len());
+        for r in relocs {
+            let (s, add) = match r.target {
+                RelocTarget::Func(f) => (SYM_TEXT, func_byte(f.0) as i64 + r.addend as i64),
+                RelocTarget::Rodata(o) => (SYM_RODATA, o as i64 + r.addend as i64),
+                RelocTarget::Data(o) => (SYM_DATA, o as i64 + r.addend as i64),
+            };
+            out.push((r.at as u64, s, abs64_type, add));
+        }
+        out
+    };
+    let rela_data = collect_elf_ptr_relocs(&live_data_relocs);
+    let rela_tdata = if has_rela_tdata { collect_elf_ptr_relocs(&live_tdata_relocs) } else { Vec::new() };
+    let mut tdata_buf = vec![0u8; tdata_size as usize];
+    if has_tdata {
+        tdata_buf[..m.tdata.len()].copy_from_slice(&m.tdata);
     }
 
     // Build `.shstrtab` & layout ET_REL sections.
@@ -1544,18 +1692,24 @@ fn compile_elf_staticlib_inner(
     };
     let [n_text, n_rodata, n_data, n_rela_text, n_rela_data, n_symtab, n_strtab, n_shstrtab] =
         [".text", ".rodata", ".data", ".rela.text", ".rela.data", ".symtab", ".strtab", ".shstrtab"].map(&mut add_sh);
+    let n_tdata = has_tdata.then(|| add_sh(".tdata")).unwrap_or(0);
+    let n_tbss = has_tbss.then(|| add_sh(".tbss")).unwrap_or(0);
+    let n_rela_tdata = has_rela_tdata.then(|| add_sh(".rela.tdata")).unwrap_or(0);
 
     let text_off = 64u64;
     let rodata_off = align_up(text_off + code_buf.len() as u64, 16);
     let data_off = align_up(rodata_off + m.rodata.len() as u64, 16);
-    let rela_text_off = align_up(data_off + m.data.len() as u64, 8);
+    let tdata_off = align_up(data_off + m.data.len() as u64, 16);
+    let tbss_off = tdata_off + tdata_size;
+    let rela_text_off = align_up(tbss_off, 8);
     let rela_data_off = rela_text_off + rela_text.len() as u64 * 24;
-    let symtab_off = align_up(rela_data_off + rela_data.len() as u64 * 24, 8);
+    let rela_tdata_off = rela_data_off + rela_data.len() as u64 * 24;
+    let symtab_off = align_up(rela_tdata_off + rela_tdata.len() as u64 * 24, 8);
     let symtab_sz = syms.len() as u64 * 24;
     let strtab_off = symtab_off + symtab_sz;
     let shstr_off = strtab_off + strtab.len() as u64;
     let shoff = align_up(shstr_off + shstr.len() as u64, 8);
-    let mut obj = vec![0u8; (shoff + 9 * 64) as usize];
+    let mut obj = vec![0u8; (shoff + n_shdrs as u64 * 64) as usize];
 
     // ELF64 header (`ET_REL = 1`)
     obj[0..7].copy_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1]);
@@ -1565,19 +1719,26 @@ fn compile_elf_staticlib_inner(
     obj[40..48].copy_from_slice(&shoff.to_le_bytes());
     obj[52..54].copy_from_slice(&64u16.to_le_bytes());
     obj[58..60].copy_from_slice(&64u16.to_le_bytes());
-    obj[60..62].copy_from_slice(&9u16.to_le_bytes());
-    obj[62..64].copy_from_slice(&8u16.to_le_bytes()); // e_shstrndx
+    obj[60..62].copy_from_slice(&n_shdrs.to_le_bytes());
+    obj[62..64].copy_from_slice(&sh_shstrtab.to_le_bytes()); // e_shstrndx
 
     for (off, data) in [
         (text_off, code_buf.as_slice()),
         (rodata_off, m.rodata.as_slice()),
         (data_off, m.data.as_slice()),
+        (tdata_off, tdata_buf.as_slice()),
         (strtab_off, strtab.as_slice()),
         (shstr_off, shstr.as_slice()),
     ] {
-        obj[off as usize..off as usize + data.len()].copy_from_slice(data);
+        if !data.is_empty() {
+            obj[off as usize..off as usize + data.len()].copy_from_slice(data);
+        }
     }
-    for (base, rels) in [(rela_text_off, &rela_text), (rela_data_off, &rela_data)] {
+    for (base, rels) in [
+        (rela_text_off, &rela_text),
+        (rela_data_off, &rela_data),
+        (rela_tdata_off, &rela_tdata),
+    ] {
         for (i, &(off, sym, rt, add)) in rels.iter().enumerate() {
             let at = base as usize + i * 24;
             obj[at..at + 8].copy_from_slice(&off.to_le_bytes());
@@ -1591,9 +1752,12 @@ fn compile_elf_staticlib_inner(
         obj[at + 4] = s.info;
         obj[at + 6..at + 8].copy_from_slice(&s.shndx.to_le_bytes());
         obj[at + 8..at + 16].copy_from_slice(&s.value.to_le_bytes());
+        obj[at + 16..at + 24].copy_from_slice(&s.size.to_le_bytes());
     }
 
-    let write_sh = |dst: &mut [u8], nm: u32, ty: u32, fl: u64, off: u64, sz: u64, lnk: u32, inf: u32, al: u64, es: u64| {
+    let write_sh = |obj: &mut [u8], idx: u16, nm: u32, ty: u32, fl: u64, off: u64, sz: u64, lnk: u32, inf: u32, al: u64, es: u64| {
+        let base = shoff as usize + idx as usize * 64;
+        let dst = &mut obj[base..base + 64];
         dst[0..4].copy_from_slice(&nm.to_le_bytes());
         dst[4..8].copy_from_slice(&ty.to_le_bytes());
         dst[8..16].copy_from_slice(&fl.to_le_bytes());
@@ -1604,15 +1768,23 @@ fn compile_elf_staticlib_inner(
         dst[48..56].copy_from_slice(&al.to_le_bytes());
         dst[56..64].copy_from_slice(&es.to_le_bytes());
     };
-    let s = shoff as usize;
-    write_sh(&mut obj[s + 64..s + 128], n_text, 1, 6, text_off, code_buf.len() as u64, 0, 0, 16, 0);
-    write_sh(&mut obj[s + 128..s + 192], n_rodata, 1, 2, rodata_off, m.rodata.len() as u64, 0, 0, 16, 0);
-    write_sh(&mut obj[s + 192..s + 256], n_data, 1, 3, data_off, m.data.len() as u64, 0, 0, 16, 0);
-    write_sh(&mut obj[s + 256..s + 320], n_rela_text, 4, 0x40, rela_text_off, rela_text.len() as u64 * 24, 6, 1, 8, 24);
-    write_sh(&mut obj[s + 320..s + 384], n_rela_data, 4, 0x40, rela_data_off, rela_data.len() as u64 * 24, 6, 3, 8, 24);
-    write_sh(&mut obj[s + 384..s + 448], n_symtab, 2, 0, symtab_off, symtab_sz, 7, FIRST_GLOBAL, 8, 24);
-    write_sh(&mut obj[s + 448..s + 512], n_strtab, 3, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0);
-    write_sh(&mut obj[s + 512..s + 576], n_shstrtab, 3, 0, shstr_off, shstr.len() as u64, 0, 0, 1, 0);
+    write_sh(&mut obj, SH_TEXT, n_text, 1, 6, text_off, code_buf.len() as u64, 0, 0, 16, 0);
+    write_sh(&mut obj, SH_RODATA, n_rodata, 1, 2, rodata_off, m.rodata.len() as u64, 0, 0, 16, 0);
+    write_sh(&mut obj, SH_DATA, n_data, 1, 3, data_off, m.data.len() as u64, 0, 0, 16, 0);
+    if let Some(idx) = sh_tdata {
+        write_sh(&mut obj, idx, n_tdata, 1, 0x403, tdata_off, tdata_size, 0, 0, 16, 0);
+    }
+    if let Some(idx) = sh_tbss {
+        write_sh(&mut obj, idx, n_tbss, 8, 0x403, tbss_off, tbss_size, 0, 0, 16, 0);
+    }
+    write_sh(&mut obj, sh_rela_text, n_rela_text, 4, 0x40, rela_text_off, rela_text.len() as u64 * 24, sh_symtab as u32, SH_TEXT as u32, 8, 24);
+    write_sh(&mut obj, sh_rela_data, n_rela_data, 4, 0x40, rela_data_off, rela_data.len() as u64 * 24, sh_symtab as u32, SH_DATA as u32, 8, 24);
+    if let Some(idx) = sh_rela_tdata {
+        write_sh(&mut obj, idx, n_rela_tdata, 4, 0x40, rela_tdata_off, rela_tdata.len() as u64 * 24, sh_symtab as u32, sh_tdata.unwrap() as u32, 8, 24);
+    }
+    write_sh(&mut obj, sh_symtab, n_symtab, 2, 0, symtab_off, symtab_sz, sh_strtab as u32, first_global, 8, 24);
+    write_sh(&mut obj, sh_strtab, n_strtab, 3, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0);
+    write_sh(&mut obj, sh_shstrtab, n_shstrtab, 3, 0, shstr_off, shstr.len() as u64, 0, 0, 1, 0);
 
     let ar = wrap_gnu_archive("concorde.o", &obj, &exported_names);
     tm.file_bytes = ar.len();

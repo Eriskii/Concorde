@@ -73,22 +73,25 @@ fn layout_of_struct(i: &Input, v: usize) -> R<Layout> {
 }
 
 /// `Integer::discr_range_of_repr`: the integer (and signedness) of the tag for the discriminant range.
-fn discr_range_of_repr(repr: &Repr, min_negative: i128, max_positive: u128) -> (Integer, bool) {
+fn discr_range_of_repr(repr: &Repr, min_negative: i128, max_positive: u128) -> R<(Integer, bool)> {
     let unsigned_fit = Integer::fit_unsigned((min_negative as u128).max(max_positive));
     let signed_fit = Integer::fit_signed(min_negative).max(Integer::fit_signed(max_positive as i128));
     if let Some(ity) = repr.int {
         let discr = ity.integer();
         let fit = if ity.is_signed() { signed_fit } else { unsigned_fit };
-        assert!(discr >= fit, "repr hint too small for discriminant range");
-        return (discr, ity.is_signed());
+        if discr < fit {
+            return Err(LayoutError::ReprConflict);
+        }
+        return Ok((discr, ity.is_signed()));
     }
     // `c_enum_min_size` is I32 on this target; repr(Rust) enums try to be as small as possible.
     let at_least = if repr.c { Integer::I32 } else { Integer::I8 };
-    if unsigned_fit <= signed_fit { (unsigned_fit.max(at_least), false) } else { (signed_fit.max(at_least), true) }
+    Ok(if unsigned_fit <= signed_fit { (unsigned_fit.max(at_least), false) } else { (signed_fit.max(at_least), true) })
 }
 
 fn layout_of_enum(i: &Input) -> R<Layout> {
     let (repr, variants) = (i.repr, i.variants);
+    repr.validate()?;
     if repr.packed() {
         return Err(LayoutError::ReprConflict);
     }
@@ -109,7 +112,7 @@ fn layout_of_enum(i: &Input) -> R<Layout> {
     } else {
         (0, necessary.iter().copied().max().unwrap_or(0))
     };
-    let (min_ity, signed) = discr_range_of_repr(repr, min_negative, max_positive);
+    let (min_ity, signed) = discr_range_of_repr(repr, min_negative, max_positive)?;
 
     let mut align = AGGREGATE_ALIGN;
     let mut max_repr_align = repr.align;
@@ -146,7 +149,9 @@ fn layout_of_enum(i: &Input) -> R<Layout> {
         return Err(LayoutError::SizeOverflow);
     }
     let typeck_ity = discr_type.integer();
-    assert!(typeck_ity >= min_ity, "layout decided on a larger discriminant type than typeck");
+    if typeck_ity < min_ity {
+        return Err(LayoutError::ReprConflict);
+    }
 
     // Use the initial field alignment as the tag size when that is larger, unless repr(C) / repr(int).
     let mut ity =

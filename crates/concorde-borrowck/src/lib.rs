@@ -27,21 +27,24 @@ pub struct Cx<'a> {
     pub ar: sig::Arena<'a>,
     /// `CONCORDE_BORROWCK_SHOW`: print the bodies whose def path contains it, and their points.
     pub show: Option<String>,
-    /// `Fn::call`, `FnMut::call_mut`, `FnOnce::call_once` (a call of a value through them borrows it, borrows it
-    /// mutably, or moves it).
-    pub fn_calls: [u32; 3],
+    /// `Fn::call`, `FnMut::call_mut`, `FnOnce::call_once`, and `AsyncFn::async_call`, `AsyncFnMut::async_call_mut`,
+    /// `AsyncFnOnce::async_call_once` (`idx % 3`: 0 shared borrow, 1 mutable borrow, 2 move).
+    pub fn_calls: [u32; 6],
     /// Time the phases (`Stats::build_ns`, `flow_ns`, `check_ns`; a clock read costs about as much as a small body's
     /// whole check).
     pub timing: bool,
 }
 
 impl Cx<'_> {
-    /// The defs of `Fn::call`, `FnMut::call_mut`, `FnOnce::call_once`.
-    pub fn fn_calls(f: &Facts) -> [u32; 3] {
+    /// The defs of `Fn*` and `AsyncFn*` call methods.
+    pub fn fn_calls(f: &Facts) -> [u32; 6] {
         [
             "core::ops::function::Fn::call",
             "core::ops::function::FnMut::call_mut",
             "core::ops::function::FnOnce::call_once",
+            "core::ops::async_function::AsyncFn::async_call",
+            "core::ops::async_function::AsyncFnMut::async_call_mut",
+            "core::ops::async_function::AsyncFnOnce::async_call_once",
         ]
         .map(|p| f.def(p).unwrap_or(u32::MAX))
     }
@@ -119,33 +122,12 @@ pub struct Scratch {
     pub shared: Option<Arc<build::SharedCache>>,
 }
 
-/// Checks body `tb` (its index `index` in the run).
-pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats) -> Vec<Error> {
-    if cx.show.is_none() && build::is_trivial_clean(cx, tb, sc) {
-        st.bodies += 1;
-        return vec![];
-    }
-    let t0 = cx.timing.then(std::time::Instant::now);
-    let built = build::build(cx, tb, sc);
-    let t1 = cx.timing.then(std::time::Instant::now);
-    if let (Some(a), Some(b)) = (t0, t1) {
-        st.build_ns += (b - a).as_nanos() as u64;
-    }
-    if cx.show.is_some() {
-        let p = cx.show.as_deref().unwrap_or("");
-        if cx.f.paths.get(tb.def as usize).is_some_and(|x| x.contains(p)) {
-            eprint!("{}", show::body(cx, tb));
-            match &built {
-                Ok(_) => eprint!("{}", show::ir(&sc.ir)),
-                Err(e) => eprintln!("gave up: {e}"),
-            }
-        }
-    }
-    let Ok(mut errors) = built else {
-        st.gave_up += 1;
-        return vec![];
-    };
-    st.bodies += 1;
+fn run_built(
+    cx: &Cx<'_>,
+    sc: &mut Scratch,
+    st: &mut Stats,
+    mut errors: Vec<Error>,
+) -> Vec<Error> {
     st.blocks += sc.ir.blocks.len();
     st.max_blocks = st.max_blocks.max(sc.ir.blocks.len());
     st.loans += sc.ir.loans.len();
@@ -154,9 +136,59 @@ pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats)
     if cx.timing {
         st.points += sc.ir.blocks.iter().map(|b| b.len()).sum::<usize>();
     }
+    let t1 = cx.timing.then(std::time::Instant::now);
     errors.extend(check::run(&sc.ir, &mut sc.flow, st, cx.timing));
     if let Some(b) = t1 {
         st.check_ns += b.elapsed().as_nanos() as u64;
+    }
+    errors
+}
+
+/// Checks body `tb` (including every closure / `async` / `gen` block body inside `tb.closures`).
+pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats) -> Vec<Error> {
+    if cx.show.is_none() && build::is_trivial_clean(cx, tb, sc) {
+        st.bodies += 1;
+        return vec![];
+    }
+    let show_match = cx.show.as_deref().is_some_and(|p| cx.f.paths.get(tb.def as usize).is_some_and(|x| x.contains(p)));
+    let t0 = cx.timing.then(std::time::Instant::now);
+    let built = build::build(cx, tb, sc);
+    if let Some(a) = t0 {
+        st.build_ns += a.elapsed().as_nanos() as u64;
+    }
+    if show_match {
+        eprint!("{}", show::body(cx, tb));
+        match &built {
+            Ok(_) => eprint!("{}", show::ir(&sc.ir)),
+            Err(e) => eprintln!("gave up: {e}"),
+        }
+    }
+    let mut errors = match built {
+        Ok(errs) => {
+            st.bodies += 1;
+            run_built(cx, sc, st, errs)
+        }
+        Err(_) => {
+            st.gave_up += 1;
+            return vec![];
+        }
+    };
+    for ci in 0..tb.closures.len() {
+        let tc = cx.timing.then(std::time::Instant::now);
+        let cbuilt = build::build_closure(cx, tb, ci, sc);
+        if let Some(a) = tc {
+            st.build_ns += a.elapsed().as_nanos() as u64;
+        }
+        if show_match {
+            eprintln!("-- closure #{ci} (node {}) --", tb.closures[ci].node);
+            match &cbuilt {
+                Ok(_) => eprint!("{}", show::ir(&sc.ir)),
+                Err(e) => eprintln!("closure gave up: {e}"),
+            }
+        }
+        if let Ok(cerrs) = cbuilt {
+            errors.extend(run_built(cx, sc, st, cerrs));
+        }
     }
     if errors.len() > 1 {
         group(&mut errors);

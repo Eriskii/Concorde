@@ -45,6 +45,9 @@ impl Solver<'_> {
                 a.binds = self.header_binds(&st, ng);
             }
             CandKind::Env => {
+                if self.env_cand_needs_eval(c.id, goal, env) {
+                    return None;
+                }
                 let Clause::Trait { args, .. } =
                     super::solver::env_clauses(self.table.envs, &self.envs, env)[c.id as usize]
                 else {
@@ -101,6 +104,15 @@ impl Solver<'_> {
                 if self.tcx.kind(me) == tk::INFER && !matches!(self.tcx.as_infer(me), Some((_, 1 | 2))) {
                     return Step::Done(Answer::of(Status::Ambig));
                 }
+                // `Unsize<U>` depends on the target's outer constructor (`[T]`, `dyn Tr`, `Adt`); an open target var is
+                // ambiguous rather than rejected before unification determines `U`.
+                if self.w.lk(tr) == super::consts::lk::UNSIZE
+                    && goal
+                        .get(1)
+                        .is_some_and(|&t| t != 0 && t & crate::consts::CONST_TAG == 0 && self.tcx.kind(t) == tk::INFER)
+                {
+                    return Step::Done(Answer::of(Status::Ambig));
+                }
                 if self.tcx.kind(me) == tk::ERROR && self.is_poisoned(me) {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
@@ -135,7 +147,10 @@ impl Solver<'_> {
         let mut waiting = false;
         for i in 0..tw.cands.len() {
             let c = tw.cands[i];
-            if !(c.kind == CandKind::Impl || (c.kind == CandKind::Builtin && c.id != 0)) {
+            let needs_eval = c.kind == CandKind::Impl
+                || (c.kind == CandKind::Builtin && c.id != 0)
+                || (c.kind == CandKind::Env && self.env_cand_needs_eval(c.id, &goal, env));
+            if !needs_eval {
                 evals.push(None);
                 continue;
             }
@@ -163,6 +178,11 @@ impl Solver<'_> {
             } else {
                 Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
             });
+        }
+        if alive.len() > 1
+            && alive.iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok))
+        {
+            alive.retain(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok));
         }
         if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
             self.nodes[g as usize].work = Work::Trait(tw);

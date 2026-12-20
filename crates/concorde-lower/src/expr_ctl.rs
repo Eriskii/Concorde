@@ -587,6 +587,9 @@ impl Fx<'_, '_, '_> {
 
     /// Returns `v` (of the fn's return type), dropping every live entry first when `drop`.
     pub fn emit_ret_value(&mut self, v: Option<(V, u32)>, drop: bool) -> R<()> {
+        if self.c_abi {
+            return self.emit_ret_value_c(v, drop);
+        }
         let rt = self.ret_ty;
         let rtl = self.tl(rt)?;
         let abi = Abi::of(&rtl);

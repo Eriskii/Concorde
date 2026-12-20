@@ -80,6 +80,84 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
+    /// Packs a pure-literal scalar (or nested scalar) array expression directly into raw little-endian bytes so
+    /// large lookup tables (e.g. `brotli-decompressor`'s 122 KiB `kBrotliDictionary`) emit 1 rodata blob + 1 copy
+    /// instead of hundreds of thousands of `OP_CONST`/`OP_STORE` IR ops.
+    fn pack_const_array_into(&mut self, n: u32, t: u32, out: &mut Vec<u8>) -> R<bool> {
+        let mut cur = n;
+        loop {
+            if self.tb.adj.get(&cur).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&cur) {
+                return Ok(false);
+            }
+            if self.nk(cur) == k::E_PAREN {
+                cur = self.kids(cur)[0];
+                continue;
+            }
+            break;
+        }
+        if self.cx.tkind(t) == tk::ARRAY {
+            if self.nk(cur) != k::E_ARRAY {
+                return Ok(false);
+            }
+            let (et, _) = self.array_parts(t)?;
+            let kids = self.kids(cur);
+            for &c in &kids {
+                if !self.pack_const_array_into(c, et, out)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let tl = self.tl(t)?;
+        let Some(sc) = tl.sc else { return Ok(false) };
+        if sc == TY_I128 || self.is_f16(t) || self.is_f128(t) {
+            return Ok(false);
+        }
+        let neg = if self.nk(cur) == k::E_UNARY && (self.fl(cur) & k::F_OP_MASK) == k::U_NEG {
+            let inner = self.kids(cur)[0];
+            if self.tb.adj.get(&inner).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&inner) {
+                return Ok(false);
+            }
+            cur = inner;
+            true
+        } else {
+            false
+        };
+        if self.nk(cur) != k::E_LIT {
+            return Ok(false);
+        }
+        let (class, val) = (self.tb.body.lit[cur as usize], self.tb.body.litval[cur as usize]);
+        let bits: u64 = match class {
+            lit::INT | lit::CHAR | lit::BYTE | lit::BOOL => {
+                if sc == TY_F32 || sc == TY_F64 {
+                    let f = val as f64;
+                    let b = if sc == TY_F32 {
+                        lit_f32_bits(self.cx, &self.tb, cur, f)
+                    } else {
+                        lit_f64_bits(self.cx, &self.tb, cur, f)
+                    };
+                    if neg { b ^ if sc == TY_F32 { 1 << 31 } else { 1 << 63 } } else { b }
+                } else if neg {
+                    if self.cx.tkind(t) != tk::INT {
+                        return Ok(false);
+                    }
+                    0u64.wrapping_sub(val)
+                } else {
+                    val
+                }
+            }
+            lit::FLOAT => {
+                let f = f64::from_bits(val);
+                let b = if sc == TY_F32 { lit_f32_bits(self.cx, &self.tb, cur, f) } else { f.to_bits() };
+                if neg { b ^ if sc == TY_F32 { 1 << 31 } else { 1 << 63 } } else { b }
+            }
+            _ => return Ok(false),
+        };
+        let sz = tl.size as usize;
+        out.extend_from_slice(&bits.to_le_bytes()[..sz]);
+        Ok(true)
+    }
+
     pub fn array_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let tl = self.tl(t)?;
@@ -87,6 +165,25 @@ impl Fx<'_, '_, '_> {
             // `[]`: nothing to store (its element type may be one the checker left open).
             let p = self.obj(0, tl.align);
             return Ok(self.load_v(p, &tl));
+        }
+        if tl.size >= 16 {
+            let mut bytes = Vec::with_capacity(tl.size as usize);
+            if self.pack_const_array_into(n, t, &mut bytes)? && bytes.len() == tl.size as usize {
+                let p = self.dest_or_obj(n, &tl);
+                let off = self.cx.rodata(self.b.m, &bytes);
+                let ro = self.tmp(TY_PTR);
+                self.b.global_addr(ro, true, off);
+                if tl.size > 256 {
+                    let kind = self.write_kind(p, tl.size);
+                    let dst = self.addr_as(p, kind);
+                    let len = self.konst(TY_I64, tl.size as u64);
+                    let imp = self.import_c("memcpy");
+                    self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, ro), (TY_I64, len)], None);
+                } else {
+                    self.copy(p, crate::fx::Pl::ptr(ro), tl.size);
+                }
+                return Ok(self.load_v(p, &tl));
+            }
         }
         let (et, _) = self.array_parts(t)?;
         let etl = self.tl(et)?;

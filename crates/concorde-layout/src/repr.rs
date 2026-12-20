@@ -16,9 +16,26 @@ pub struct Repr {
     pub scalable: bool,
     /// `#[rustc_scalable_vector(N)]`: the lanes per 128 bits (0 for a tuple). A lane's container is `128 / N` bits.
     pub scalable_lanes: u8,
+    /// Malformed `#[repr(align(...))]` or `#[repr(packed(...))]` (non-power-of-two, zero, or out of range).
+    pub invalid: bool,
 }
 
+/// Rust's maximum valid `#[repr(align(N))]` / `#[repr(packed(N))]` (`2^29` bytes).
+pub const MAX_REPR_ALIGN: u64 = 1 << 29;
+
 impl Repr {
+    pub fn validate(&self) -> R<()> {
+        let valid_pow2 = |v: u64| v > 0 && v.is_power_of_two() && v <= MAX_REPR_ALIGN;
+        if self.invalid
+            || (self.pack.is_some() && self.align.is_some())
+            || self.pack.is_some_and(|p| !valid_pow2(p))
+            || self.align.is_some_and(|a| !valid_pow2(a))
+        {
+            return Err(LayoutError::ReprConflict);
+        }
+        Ok(())
+    }
+
     pub fn packed(&self) -> bool {
         self.pack.is_some()
     }

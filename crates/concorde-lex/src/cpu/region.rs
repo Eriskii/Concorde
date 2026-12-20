@@ -45,6 +45,17 @@ impl PageRegion {
     pub fn discard(&self, offset: usize, bytes: usize) {
         self.buf.discard(offset, bytes);
     }
+
+    /// Faults in the pages of the first `bytes` bytes (`madvise(MADV_WILLNEED)`, which XNU honours for anonymous
+    /// memory). It neither reads nor writes the contents, so other threads may fill the region meanwhile.
+    pub fn will_need(&self, bytes: usize) {
+        let len = round_up_page(bytes.min(self.len()));
+        if len > 0 {
+            // SAFETY: a page-aligned range inside the mapping; the advice leaves its contents alone, and a failure
+            // only means no prefetch.
+            unsafe { libc::madvise(self.buf.as_ptr().cast(), len, libc::MADV_WILLNEED) };
+        }
+    }
 }
 
 /// Source bytes in page-aligned memory: all files back to back, followed by `SRC_PAD` zero bytes. This is what

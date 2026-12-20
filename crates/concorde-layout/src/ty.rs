@@ -322,4 +322,72 @@ mod tests {
         let err = cx.layout_of(0).expect_err("by-value unmeasured coroutine must still error");
         assert!(matches!(err, LayoutError::Unsupported(ref msg) if msg.contains("has not been measured")));
     }
+
+    #[test]
+    fn invalid_reprs_out_of_range_discr_and_infinite_types_return_errors_without_panicking() {
+        struct BadCx;
+        impl TyCx for BadCx {
+            type Ty = u32;
+            fn kind(&mut self, t: u32) -> Kind<u32> {
+                match t {
+                    0 => Kind::Int(Integer::I8, false),
+                    // 1: #[repr(packed(0))] struct S(u8);
+                    1 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr { pack: Some(0), ..Repr::default() },
+                        variants: vec![vec![0]],
+                        discrs: vec![],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    // 2: #[repr(align(3))] struct S(u8);
+                    2 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr { align: Some(3), ..Repr::default() },
+                        variants: vec![vec![0]],
+                        discrs: vec![],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    // 3: #[repr(packed, align(4))] struct S(u8);
+                    3 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr { pack: Some(1), align: Some(4), ..Repr::default() },
+                        variants: vec![vec![0]],
+                        discrs: vec![],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    // 4: #[repr(u8)] enum E { A = 0, B = 300 } (out-of-range discriminant)
+                    4 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Enum,
+                        repr: Repr { int: Some(IntegerType::Fixed(Integer::I8, false)), ..Repr::default() },
+                        variants: vec![vec![], vec![]],
+                        discrs: vec![0, 300],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    // 5: struct Loop(Loop); (infinite size)
+                    5 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr::default(),
+                        variants: vec![vec![5]],
+                        discrs: vec![],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    _ => Kind::Bad("unknown".into()),
+                }
+            }
+            fn text(&mut self, t: u32) -> String {
+                format!("bad#{t}")
+            }
+        }
+        let mut cx = LayoutCx::new(BadCx);
+        assert_eq!(cx.layout_of(1).unwrap_err(), LayoutError::ReprConflict);
+        assert_eq!(cx.layout_of(2).unwrap_err(), LayoutError::ReprConflict);
+        assert_eq!(cx.layout_of(3).unwrap_err(), LayoutError::ReprConflict);
+        assert_eq!(cx.layout_of(4).unwrap_err(), LayoutError::ReprConflict);
+        assert_eq!(cx.layout_of(5).unwrap_err(), LayoutError::TooDeep);
+    }
 }

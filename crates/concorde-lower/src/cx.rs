@@ -616,6 +616,50 @@ impl<'a> Cx<'a> {
         concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied()
     }
 
+    /// Whether `def` uses the platform C ABI (`"C"`, `"C-unwind"`, `"system"`, `"system-unwind"`).
+    /// Skipped in `ceval.mode` (closed-world scratch interpreter) and for C-variadic defs (`va_list_param`).
+    pub fn is_c_abi_def(&mut self, def: u32) -> bool {
+        if self.ceval.mode {
+            return false;
+        }
+        if !matches!(self.abi_name(def), Some("C" | "C-unwind" | "system" | "system-unwind")) {
+            return false;
+        }
+        let sig = self.w.ty_of[def as usize];
+        if sig != 0 && self.tkind(sig) == concorde_ty::consts::tk::FN_PTR {
+            let hl = self.ent(sig)[1];
+            if self.tcx().list(hl).first().is_some_and(|&h| h & concorde_ty::consts::fnh::VARIADIC != 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `tk::FN_PTR` type `t` uses the platform C ABI (non-variadic, outside `ceval.mode`).
+    pub fn is_c_abi_fn_ptr(&mut self, t: u32) -> bool {
+        if self.ceval.mode || self.tkind(t) != concorde_ty::consts::tk::FN_PTR {
+            return false;
+        }
+        let hl = self.ent(t)[1];
+        let hdr = self.tcx().list(hl).first().copied().unwrap_or(0);
+        if hdr & concorde_ty::consts::fnh::VARIADIC != 0 {
+            return false;
+        }
+        let abi = concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied();
+        matches!(abi, Some("C" | "C-unwind" | "system" | "system-unwind"))
+    }
+
+    /// Whether a C-ABI `tk::FN_PTR` type `t` permits unwinding (`"C-unwind"` / `"system-unwind"`).
+    pub fn fn_ptr_can_unwind(&mut self, t: u32) -> bool {
+        if self.tkind(t) != concorde_ty::consts::tk::FN_PTR {
+            return false;
+        }
+        let hl = self.ent(t)[1];
+        let hdr = self.tcx().list(hl).first().copied().unwrap_or(0);
+        let abi = concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied();
+        matches!(abi, Some("C-unwind" | "system-unwind"))
+    }
+
     /// A fn that cannot unwind, as rustc's `fn_can_unwind` decides: an ABI without unwinding (`nounwind_abi`) or
     /// `#[rustc_nounwind]`. Cached.
     pub fn cannot_unwind(&mut self, def: u32) -> bool {

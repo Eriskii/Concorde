@@ -7,7 +7,7 @@ inline bool is_type_item(uint k) {
 }
 
 // The item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values, `type`s types).
-inline uint foreign_item(
+__attribute__((always_inline)) inline uint foreign_item(
     thread const Arena& a, device const uint4* d0, uint n_defs, uint eb, uint name, uint ns, thread RFuel& ovf
 ) {
     uint end = eb + a.size[eb];
@@ -32,7 +32,7 @@ inline uint foreign_item(
 
 // Items declared directly in block `blk` named `name`, in namespace `ns`, or an item of an `extern` block declared
 // there (`extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`). Twin: `twin::scope`.
-inline uint block_item(
+__attribute__((always_inline)) inline uint block_item(
     thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns, thread RFuel& ovf
 ) {
     uint end = blk + a.size[blk];
@@ -60,7 +60,7 @@ inline uint block_item(
 
 // The crate an `extern crate x [as y];` declared directly in block `blk` binds under `name` (its alias, else its
 // crate name) in the type namespace: that crate's root (`self`: the body's crate `cr`). Twin: `twin::scope`.
-inline uint block_extern_crate(
+__attribute__((always_inline)) inline uint block_extern_crate(
     thread const Tab& t, thread const Arena& a, uint blk, uint name, uint cr, thread RFuel& ovf
 ) {
     uint end = blk + a.size[blk];
@@ -97,7 +97,7 @@ inline uint block_extern_crate(
 #define BS_ALL      31u
 
 // Bitmask of scope items/uses declared directly in block `blk` (0 when none).
-inline uint block_scope_mask(thread const Arena& a, uint blk, thread RFuel& ovf) {
+__attribute__((always_inline)) inline uint block_scope_mask(thread const Arena& a, uint blk, thread RFuel& ovf) {
     uint end = blk + a.size[blk];
     uint f = 0u;
     uint mask = 0u;
@@ -137,7 +137,7 @@ inline uint block_scope_mask(thread const Arena& a, uint blk, thread RFuel& ovf)
 
 // The segment words of use-tree leaf `lf` into `sw` (the trees from the root down to it; a trailing `self` of a
 // non-glob leaf dropped); returns their number. Twin: `twin::scope::use_words`.
-inline uint use_words(
+__attribute__((always_inline)) inline uint use_words(
     thread const Tab& t, thread const Arena& a, uint lf, uint cr, device const uint* tok_ctx,
     device const uint* ctx_crate, uint has_hyg, thread uint* sw, thread RFuel& ovf
 ) {
@@ -238,7 +238,7 @@ __attribute__((noinline)) PathOutF resolve_block_use_segs_ool(
 }
 
 // `resolve_block_use_segs_ool` with the thread's fuel in and out.
-inline PathOut resolve_block_use_segs(
+__attribute__((always_inline)) inline PathOut resolve_block_use_segs(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks,
     uint nb, uint d, uint m, uint cr, thread const uint* sw, uint cnt, uint skip_lf, uint ns_last, uint ed,
     device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
@@ -270,7 +270,7 @@ __attribute__((noinline)) PathOutF use_leaf_res_ool(
 }
 
 // `use_leaf_res_ool` with the thread's fuel in and out.
-inline PathOut use_leaf_res(
+__attribute__((always_inline)) inline PathOut use_leaf_res(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, thread const uint2* blocks,
     uint nb, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg,
     thread RFuel& ovf
@@ -335,7 +335,7 @@ __attribute__((noinline)) ResF block_use_ool(
 }
 
 // `block_use_ool` with the thread's fuel in and out.
-inline uint block_use(
+__attribute__((always_inline)) inline uint block_use(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks, uint nb,
     uint name, uint ns, bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx,
     device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
@@ -357,7 +357,7 @@ struct Words {
 };
 
 // The segment words of record node `i` (of kind `k`) in crate `cr`. Inline: it writes the caller's `Words`.
-inline void node_words(
+__attribute__((always_inline)) inline void node_words(
     thread const Tab& t, thread const Arena& a, uint i, uint k, uint cr, device const uint* tok_ctx,
     device const uint* ctx_crate, uint hy, thread Words& wd, thread RFuel& ovf
 ) {
@@ -433,7 +433,7 @@ __attribute__((noinline)) FirstF scope_first_ool(
 }
 
 // `scope_first_ool` through the cache. Inline: it writes the caller's cache.
-inline uint scope_first(
+__attribute__((always_inline)) inline uint scope_first(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
     thread const uint2* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
     device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
@@ -459,7 +459,7 @@ inline uint scope_first(
 // A path from its words; `first` is what the locals gave its first segment (0: nothing). Then the block items and
 // `use`s (innermost first), the generics of `dd` and the module scope, and the rest of the path. Inline: it writes the
 // caller's cache (`scope_first`).
-inline PathOut resolve_words(
+__attribute__((always_inline)) inline PathOut resolve_words(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const Words& wd,
     uint first, thread NameCache& nc, thread const uint2* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed,
     device const uint* tok_ctx, device const uint* ctx_crate, uint hy, thread RFuel& ovf

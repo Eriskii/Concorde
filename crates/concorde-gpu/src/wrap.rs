@@ -98,8 +98,11 @@ impl<T: Copy> GpuBuffer<T> {
             raw.storageMode() == MTLStorageMode::Shared,
             "GpuBuffer::from_metal_buffer: the buffer must use StorageModeShared"
         );
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("GpuBuffer::from_metal_buffer: byte length overflow");
         assert!(
-            raw.length() >= len * std::mem::size_of::<T>(),
+            raw.length() >= bytes,
             "GpuBuffer::from_metal_buffer: {} bytes cannot hold {len} elements of {} bytes",
             raw.length(),
             std::mem::size_of::<T>()

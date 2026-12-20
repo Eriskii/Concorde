@@ -124,7 +124,7 @@ inline Tok lex_raw_string(thread const Src& s, uint i0, uint kind) {
     return mk_err(LEX_ERR_RAW_BAD_START, i < s.fe ? i + clen(s, i) : s.fe);
 }
 
-inline bool eat_dec(thread const Src& s, thread uint& i) {
+__attribute__((always_inline)) inline bool eat_dec(thread const Src& s, thread uint& i) {
     bool any = false;
     while (i < s.ce) {
         uint c = uint(s.b[i]);
@@ -140,7 +140,7 @@ inline bool eat_dec(thread const Src& s, thread uint& i) {
     return any;
 }
 
-inline bool eat_hex(thread const Src& s, thread uint& i) {
+__attribute__((always_inline)) inline bool eat_hex(thread const Src& s, thread uint& i) {
     bool any = false;
     while (i < s.ce) {
         uint c = uint(s.b[i]);
@@ -156,7 +156,7 @@ inline bool eat_hex(thread const Src& s, thread uint& i) {
     return any;
 }
 
-inline bool eat_exponent(thread const Src& s, thread uint& i) {
+__attribute__((always_inline)) inline bool eat_exponent(thread const Src& s, thread uint& i) {
     uint c = rd(s, i);
     if (c == '-' || c == '+') i++;
     return eat_dec(s, i);

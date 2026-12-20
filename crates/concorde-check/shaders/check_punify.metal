@@ -43,23 +43,23 @@ struct Px {
     uint undo_cap;
 };
 
-inline uint4 pent(thread Px& x, uint t) {
+__attribute__((always_inline)) inline uint4 pent(thread Px& x, uint t) {
     if (t == UNSET || t == 0u || (t & CONST_TAG) != 0u) return uint4(0u);
     if (t < x.n_types) return x.eb[t];
     x.bad = true;
     return uint4(0u);
 }
 
-inline uint ppool(thread Px& x, uint i) {
+__attribute__((always_inline)) inline uint ppool(thread Px& x, uint i) {
     if (i < x.pool_len) return x.pb[i];
     x.bad = true;
     return 0u;
 }
 
-inline uint plen(thread Px& x, uint id) { return id == 0u ? 0u : ppool(x, id - 1u); }
-inline uint pelem(thread Px& x, uint id, uint i) { return ppool(x, id + i); }
+__attribute__((always_inline)) inline uint plen(thread Px& x, uint id) { return id == 0u ? 0u : ppool(x, id - 1u); }
+__attribute__((always_inline)) inline uint pelem(thread Px& x, uint id, uint i) { return ppool(x, id + i); }
 
-inline uint pvar_load(thread Px& x, uint v) {
+__attribute__((always_inline)) inline uint pvar_load(thread Px& x, uint v) {
     if (v >= x.n_vars) {
         x.bad = true;
         return UNSET;
@@ -69,7 +69,7 @@ inline uint pvar_load(thread Px& x, uint v) {
 
 // Binds variable `v` (compare-and-swap from UNSET); a bind is stamped with the round and logged with its body, so a
 // marked body's binds can be undone (every bind starts from UNSET).
-inline bool pcas(thread Px& x, uint v, uint t) {
+__attribute__((always_inline)) inline bool pcas(thread Px& x, uint v, uint t) {
     if (v >= x.n_vars) {
         x.bad = true;
         return false;
@@ -84,13 +84,13 @@ inline bool pcas(thread Px& x, uint v, uint t) {
     return true;
 }
 
-inline bool ptake(thread Px& x) {
+__attribute__((always_inline)) inline bool ptake(thread Px& x) {
     if (!fuel_take(x.f)) return false;
     x.steps++;
     return true;
 }
 
-inline uint pnkids(thread Px& x, uint t) {
+__attribute__((always_inline)) inline uint pnkids(thread Px& x, uint t) {
     uint4 e = pent(x, t);
     switch (e.x) {
         case TK_TUPLE: return plen(x, e.y);
@@ -120,7 +120,7 @@ inline uint pnkids(thread Px& x, uint t) {
     }
 }
 
-inline uint pkid(thread Px& x, uint t, uint j) {
+__attribute__((always_inline)) inline uint pkid(thread Px& x, uint t, uint j) {
     uint4 e = pent(x, t);
     switch (e.x) {
         case TK_TUPLE: return pelem(x, e.y, j);
@@ -141,50 +141,33 @@ inline uint pkid(thread Px& x, uint t, uint j) {
     }
 }
 
-// `Infer::shallow` with compression; UNSET when the fuel ran out.
-inline uint pfind(thread Px& x, uint t) {
-    uint y = t, last = t, n = 0u;
-    // Whether a link walked was made in this round: then nothing is compressed (an undone bind must not be skipped
-    // over by a link that stays).
-    bool fresh = false;
+// `Infer::shallow` without mutating `iv` (avoids relaxed path-compression racing `pcas`/`stamp`/`chk_punify_restore`);
+// returns UNSET when fuel runs out.
+__attribute__((always_inline)) inline uint pfind(thread Px& x, uint t) {
+    uint y = t;
     for (;;) {
         uint4 e = pent(x, y);
         if (e.x != TK_INFER) break;
         uint b = pvar_load(x, e.y);
         if (b == UNSET) break;
         if (!ptake(x)) return UNSET;
-        if (e.y < x.n_vars && atomic_load_explicit(&x.stamp[e.y], memory_order_relaxed) == x.round) fresh = true;
-        last = y;
         y = b;
-        n++;
-    }
-    uint root = pent(x, y).x == TK_INFER ? y : last;
-    if (n > 1u && !fresh) {
-        uint z = t;
-        for (uint i = 0u; i < n && z != root; i++) {
-            uint4 e = pent(x, z);
-            if (e.x != TK_INFER) break;
-            uint next = pvar_load(x, e.y);
-            if (next == root || pent(x, next).x != TK_INFER) break;
-            atomic_store_explicit(&x.iv[e.y], root, memory_order_relaxed);
-            z = next;
-        }
     }
     return y;
 }
 
 // `[CK_INFER, v, ..]`: the variable, or UNSET.
-inline uint pconst_var(thread Px& x, uint c) {
+__attribute__((always_inline)) inline uint pconst_var(thread Px& x, uint c) {
     uint l = c & ~CONST_TAG;
     return (plen(x, l) >= 2u && pelem(x, l, 0u) == CK_INFER) ? pelem(x, l, 1u) : UNSET;
 }
 
-inline uint pconst_head(thread Px& x, uint c) {
+__attribute__((always_inline)) inline uint pconst_head(thread Px& x, uint c) {
     uint l = c & ~CONST_TAG;
     return plen(x, l) > 0u ? pelem(x, l, 0u) : UNSET;
 }
 
-inline uint pshallow_const(thread Px& x, uint c) {
+__attribute__((always_inline)) inline uint pshallow_const(thread Px& x, uint c) {
     for (uint i = 0u; i < P_CONST_CHAIN; i++) {
         uint v = pconst_var(x, c);
         if (v == UNSET || v >= x.n_vars) break;
@@ -195,7 +178,7 @@ inline uint pshallow_const(thread Px& x, uint c) {
     return c;
 }
 
-inline bool pclass_ok(thread Px& x, uint cls, uint t) {
+__attribute__((always_inline)) inline bool pclass_ok(thread Px& x, uint cls, uint t) {
     uint k = pent(x, t).x;
     if (cls == 1u) return k == TK_INT || k == TK_UINT || k == TK_INFER || k == TK_ERROR;
     if (cls == 2u) return k == TK_FLOAT || k == TK_INFER || k == TK_ERROR;
@@ -203,7 +186,7 @@ inline bool pclass_ok(thread Px& x, uint cls, uint t) {
 }
 
 // `Infer::occurs` against the table as it is; a full work list or no fuel answers "occurs".
-inline bool poccurs(thread Px& x, uint v, uint t) {
+__attribute__((always_inline)) inline bool poccurs(thread Px& x, uint v, uint t) {
     if ((pent(x, t).w & TF_HAS_INFER) == 0u) return false;
     uint occ[P_OCC];
     uint on = 0u;
@@ -236,8 +219,8 @@ inline ulong pkey(uint cls, uint v) { return (ulong(cls == 0u ? 1u : 0u) << 32) 
 struct PSt { uint p, t, via; };
 
 // One pair (`Infer::step`). Kids go onto `st`; a binding of a variable to a type with variables is reported in `bv`.
-uint pstep(thread Px& x, uint p, uint t, thread PSt* st, thread uint& n, uint via, thread uint& defp,
-           thread uint& deft, thread uint& bv) {
+__attribute__((always_inline)) inline uint pstep(thread Px& x, uint p, uint t, thread PSt* st, thread uint& n, uint via,
+                                                 thread uint& defp, thread uint& deft, thread uint& bv) {
     if (p == t) return P_DONE;
     if (p == UNSET || t == UNSET || p == 0u || t == 0u) return P_MISMATCH;
     if (((p ^ t) & CONST_TAG) != 0u) {
@@ -317,10 +300,20 @@ uint pstep(thread Px& x, uint p, uint t, thread PSt* st, thread uint& n, uint vi
         case TK_DYN: {
             uint np = pelem(x, pe.y, 1u), nt = pelem(x, te.y, 1u);
             if (pelem(x, pe.y, 0u) != pelem(x, te.y, 0u) || np != nt) return P_MISMATCH;
-            for (uint i = 0u; i < np && i < P_STACK; i++) {
+            if (np > P_STACK) return P_FULL;
+            for (uint i = 0u; i < np; i++) {
                 if (pelem(x, pe.y, 2u + i) != pelem(x, te.y, 2u + i)) return P_MISMATCH;
             }
-            if (pelem(x, pe.y, 2u + np) != pelem(x, te.y, 2u + nt)) return P_MISMATCH;
+            uint ap = 2u + np;
+            uint nargs = pelem(x, pe.y, ap);
+            if (nargs != pelem(x, te.y, ap)) return P_MISMATCH;
+            uint bp = ap + 1u + nargs;
+            uint nassoc = pelem(x, pe.y, bp);
+            if (nassoc != pelem(x, te.y, bp)) return P_MISMATCH;
+            if (nassoc > P_STACK) return P_FULL;
+            for (uint i = 0u; i < nassoc; i++) {
+                if (pelem(x, pe.y, bp + 1u + 2u * i) != pelem(x, te.y, bp + 1u + 2u * i)) return P_MISMATCH;
+            }
             break;
         }
         default: break;

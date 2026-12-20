@@ -25,18 +25,34 @@ pub(crate) fn eval_cfg_select(ex: &Expander, call: &Call) -> Result<Option<std::
         if j + 2 >= hi {
             return Err("cfg_select!: expected `=> ..`".into());
         }
-        // The arm is `{ tokens }` or, in expression position, an expression up to a depth-0 `,`.
+        // The arm is `{ tokens }` or, in expression/type position, an expression or type up to a depth-0 `,`.
         let (body, next) = if t.kind[j + 2] == kind::OPEN_BRACE {
             // A `,` may follow the braces (`a => { .. }, _ => { .. }`).
             let close = group_end(&t.view(), j + 2, hi);
             let comma = close + 1 < hi && t.kind[close + 1] == kind::PUNCT && t.aux[close + 1] == b',' as u32;
             (j + 3..close, close + 1 + comma as usize)
         } else {
-            let mut e = j + 2;
-            while e < hi && !(t.kind[e] == kind::PUNCT && t.aux[e] == b',' as u32) {
-                e = if kind::is_open(t.kind[e]) { group_end(&t.view(), e, hi) + 1 } else { e + 1 };
-            }
-            (j + 2..e, e + 1)
+            let rec = crate::frag::Rec { v: t.view(), end: hi };
+            let at_comma_or_end = |e: u32| {
+                e != NONE
+                    && ((e as usize) == hi
+                        || (t.kind[e as usize] == kind::PUNCT && t.aux[e as usize] == b',' as u32))
+            };
+            let e_expr = crate::frag::expr::skip_expr(&rec, j + 2);
+            let e_ty = crate::frag::ty::skip_ty(&rec, j + 2);
+            let end = match (at_comma_or_end(e_expr), at_comma_or_end(e_ty)) {
+                (true, true) => e_expr.max(e_ty) as usize,
+                (true, false) => e_expr as usize,
+                (false, true) => e_ty as usize,
+                (false, false) => {
+                    let mut e = j + 2;
+                    while e < hi && !(t.kind[e] == kind::PUNCT && t.aux[e] == b',' as u32) {
+                        e = if kind::is_open(t.kind[e]) { group_end(&t.view(), e, hi) + 1 } else { e + 1 };
+                    }
+                    e
+                }
+            };
+            (j + 2..end, (end + 1).min(hi))
         };
         let wildcard = j == i + 1 && t.kind[i] == kind::IDENT && t.aux[i] == concorde_lex::sym::UNDERSCORE;
         let cx = CfgCx { t, src: &ex.src, syms: &ex.syms };

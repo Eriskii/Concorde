@@ -299,8 +299,13 @@ impl Expander {
                 Some(m) if (m as usize) < self.macros.len() => self.macros[m as usize].crate_id,
                 _ => d.crate_id,
             };
-            if self.crates.get(cr as usize).is_some_and(|c| c.edition < 2021) {
-                flags |= crate::compile::CF_PAT_PARAM;
+            if let Some(c) = self.crates.get(cr as usize) {
+                if c.edition < 2021 {
+                    flags |= crate::compile::CF_PAT_PARAM;
+                }
+                if c.edition < 2024 {
+                    flags |= crate::compile::CF_EXPR_2021;
+                }
             }
             compile_macro(&env, &mut prog, d.rules.clone(), flags)?;
         }

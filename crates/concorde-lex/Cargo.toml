@@ -10,6 +10,7 @@ build = "build.rs"
 [dependencies]
 concorde-gpu.workspace = true
 concorde-cpu = { path = "../concorde-cpu" }
+libc = "0.2"
 
 [build-dependencies]
 unicode-ident = "1.0.27"

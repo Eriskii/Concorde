@@ -238,14 +238,15 @@ impl Expander {
                         let (lo, hi) = pm_text_in(src, pm.as_deref_mut(), t.span, &t.text, t.spacing, &mut last_ext);
                         push_tok!(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
                     } else {
-                        let whole = (t.span.hi.wrapping_sub(t.span.lo)) as usize == n;
+                        let whole = t.span.lo <= t.span.hi && (t.span.hi - t.span.lo) as usize == n;
                         for (i, &ch) in bytes.iter().enumerate() {
                             let last = i + 1 == n;
                             let joint = !last || (t.spacing == spacing::JOINT && next_op);
                             let one = [ch];
                             let s = std::str::from_utf8(&one).unwrap_or("?");
                             let sp = if whole {
-                                PmSpan { lo: t.span.lo + i as u32, hi: t.span.lo + i as u32 + 1, ..t.span }
+                                let lo = t.span.lo.saturating_add(i as u32);
+                                PmSpan { lo, hi: lo.saturating_add(1), ..t.span }
                             } else {
                                 t.span
                             };

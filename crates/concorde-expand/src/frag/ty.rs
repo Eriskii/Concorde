@@ -102,7 +102,15 @@ fn machine(r: &Rec, mut i: usize, entry: u8) -> u32 {
                         break;
                     }
                 }
-                if r.kw(i, KW_DYN) || r.kw(i, KW_IMPL) {
+                let dyn_kw = r.kw(i, KW_DYN)
+                    || (r.ident(i)
+                        && r.v.aux[i] == KW_DYN
+                        && r.v.flags[i] & F_RAW == 0
+                        && (r.ident(i + 1)
+                            || r.lifetime(i + 1)
+                            || r.k(i + 1) == kind::OPEN_PAREN
+                            || r.p(i + 1, b'?')));
+                if dyn_kw || r.kw(i, KW_IMPL) {
                     if sp >= DEPTH {
                         return NONE;
                     }

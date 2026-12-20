@@ -18,6 +18,13 @@ pub enum Target {
     Indirect(Slot),
 }
 
+/// Target of a platform C ABI call (external GOT import, direct local `extern "C"` fn, or indirect `extern "C" fn` ptr).
+pub enum CTarget {
+    Import(concorde_codegen::ir::Import),
+    Direct(FuncId),
+    Indirect(Slot),
+}
+
 fn fr_pl(s: Slot) -> Pl {
     Pl { b: Base::Fr(s), off: 0, meta: None }
 }
@@ -384,6 +391,10 @@ impl Fx<'_, '_, '_> {
                         return self.emit_call(Target::Direct(f), &vals, ret);
                     }
                 }
+                if self.cx.is_c_abi_fn_ptr(ct) {
+                    let cu = self.cx.fn_ptr_can_unwind(ct);
+                    return self.extern_call_target(CTarget::Indirect(p), None, &vals, ret, cu);
+                }
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             _ => self.call_callable(n, callee, argn, ret),
@@ -613,6 +624,10 @@ impl Fx<'_, '_, '_> {
                 let p = self.ld(pl, TY_PTR);
                 let mut vals = self.eval_args(argn)?;
                 self.splat_args(t, &mut vals, false)?;
+                if self.cx.is_c_abi_fn_ptr(t) {
+                    let cu = self.cx.fn_ptr_can_unwind(t);
+                    return self.extern_call_target(CTarget::Indirect(p), None, &vals, ret, cu);
+                }
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             tk::DYN => {
@@ -917,6 +932,13 @@ impl Fx<'_, '_, '_> {
                     vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
                 let f = self.cx.func_id(self.b.m, Key::item(d, a));
+                if self.cx.is_c_abi_def(d) {
+                    if self.become_call.is_some() && self.become_call == self.cur_call {
+                        self.become_call = None;
+                    }
+                    let cu = self.unwinds && !self.cx.cannot_unwind(d);
+                    return self.extern_call_target(CTarget::Direct(f), None, &vals, ret, cu);
+                }
                 self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
                 self.emit_call(Target::Direct(f), &vals, ret)
             }
@@ -1113,6 +1135,9 @@ impl Fx<'_, '_, '_> {
             ));
         };
         let f = self.cx.func_id(self.b.m, Key::item(d, vec![]));
+        if self.cx.is_c_abi_def(d) {
+            return self.extern_call_target(CTarget::Direct(f), None, vals, ret, false).map(Some);
+        }
         self.emit_call(Target::Direct(f), vals, ret).map(Some)
     }
 
@@ -1200,6 +1225,28 @@ impl Fx<'_, '_, '_> {
         (l[0] & concorde_ty::consts::fnh::VARIADIC != 0).then(|| l.len() - 2)
     }
 
+    /// Whether scalar type `t` (peeling `#[repr(transparent)]` single non-ZST newtypes) is a signed integer.
+    fn is_signed_int_ty(&mut self, mut t: u32) -> bool {
+        for _ in 0..8 {
+            match self.cx.tkind(t) {
+                tk::INT => return true,
+                tk::ADT => {
+                    let concorde_layout::tycx::Kind::Adt(a) = self.cx.kind_of(t) else { return false };
+                    if !a.repr.transparent || a.variants.len() != 1 {
+                        return false;
+                    }
+                    let Ok(fts) = self.field_tys(t, 0) else { return false };
+                    let Some(inner) = fts.into_iter().find(|&ft| self.tl(ft).is_ok_and(|tl| tl.size != 0)) else {
+                        return false;
+                    };
+                    t = inner;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// C default argument promotions for variadic calls (`f32 -> f64`, narrow ints -> `i32`).
     fn promote_c_vararg(&mut self, ty: u8, t: u32, s: Slot) -> (u8, Slot) {
         match ty {
@@ -1209,7 +1256,7 @@ impl Fx<'_, '_, '_> {
                 (TY_F64, d)
             }
             TY_I8 | TY_I16 => {
-                let signed = self.cx.tkind(t) == tk::INT;
+                let signed = self.is_signed_int_ty(t);
                 (TY_I32, self.int_conv(s, ty, TY_I32, signed))
             }
             _ => (ty, s),
@@ -1223,12 +1270,13 @@ impl Fx<'_, '_, '_> {
         })
     }
 
-    fn emit_callext_tail(&mut self, def: u32, imp: concorde_codegen::ir::Import, al: u32, ret: u32) -> bool {
-        let pad = match self.cx.abi_name(def) {
-            Some("C-unwind" | "system-unwind") => self.unwind_pad(),
-            _ => 0,
-        };
-        self.b.op(OP_CALLEXT, TY_I64, 0, al, imp.0, pad);
+    fn emit_c_call_tail(&mut self, target: CTarget, al: u32, ret: u32, can_unwind: bool) -> bool {
+        let pad = if can_unwind { self.unwind_pad() } else { 0 };
+        match target {
+            CTarget::Import(imp) => self.b.op(OP_CALLEXT, TY_I64, 0, al, imp.0, pad),
+            CTarget::Direct(fid) => self.b.op(OP_CALL, TY_I64, 0, 0, fid.0, pad),
+            CTarget::Indirect(ptr) => self.b.op(OP_CALLIND, TY_I64, 0, al, ptr, pad),
+        }
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
             self.b.block();
@@ -1285,12 +1333,25 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
-        if self.cx.target.arch == concorde_load::Arch::X86_64 {
-            return self.extern_call_sysv(def, vals, ret);
-        }
-        use crate::cabi::CClass;
         let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
         let imp = self.import_c(&raw);
+        let fixed = self.variadic_fixed(def);
+        let can_unwind = matches!(self.cx.abi_name(def), Some("C-unwind" | "system-unwind"));
+        self.extern_call_target(CTarget::Import(imp), fixed, vals, ret, can_unwind)
+    }
+
+    pub fn extern_call_target(
+        &mut self,
+        target: CTarget,
+        fixed: Option<usize>,
+        vals: &[(V, u32)],
+        ret: u32,
+        can_unwind: bool,
+    ) -> R<V> {
+        if self.cx.target.arch == concorde_load::Arch::X86_64 {
+            return self.extern_call_sysv(target, fixed, vals, ret, can_unwind);
+        }
+        use crate::cabi::CClass;
         let is_darwin = self.cx.target.is_darwin();
         let mut moves: Vec<(u8, u8, u32, Slot, u32)> = vec![];
         let (mut ni, mut nf, mut stk) = (0u32, 0u32, 0u32);
@@ -1309,7 +1370,6 @@ impl Fx<'_, '_, '_> {
                 push_stk(moves, stk, ty, s, 8, stk_packed);
             }
         };
-        let fixed = self.variadic_fixed(def);
         for (i, &(v, t)) in vals.iter().enumerate() {
             let is_vararg = fixed.is_some_and(|n| i >= n);
             if is_darwin && is_vararg {
@@ -1380,15 +1440,11 @@ impl Fx<'_, '_, '_> {
                 }
                 TY_I8 | TY_I16 | TY_I32 => {
                     if ni < 8 {
-                        let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
+                        let signed = ty != TY_I32 && self.is_signed_int_ty(t);
                         moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s, 0));
                         ni += 1;
                     } else if is_darwin {
-                        let composite = matches!(
-                            self.cx.kind_of(t),
-                            concorde_layout::tycx::Kind::Adt(a) if !a.repr.transparent && a.kind != concorde_layout::AdtKind::Enum
-                        ) || matches!(self.cx.kind_of(t), concorde_layout::tycx::Kind::Tuple(_));
-                        let (sz, packed) = if composite { (8, 0) } else { (tsize(ty), 1) };
+                        let (sz, packed) = if self.is_darwin_c_composite(t) { (8, 0) } else { (tsize(ty), 1) };
                         push_stk(&mut moves, &mut stk, ty, s, sz, packed);
                     } else {
                         push_stk(&mut moves, &mut stk, ty, s, 8, 0);
@@ -1428,7 +1484,7 @@ impl Fx<'_, '_, '_> {
                 _ => self.b.op(op, ty, at as u16, 0, s, 0),
             }
         }
-        if self.emit_callext_tail(def, imp, 0, ret) {
+        if self.emit_c_call_tail(target, 0, ret, can_unwind) {
             return Ok(V::Zst);
         }
         if let (Some(class), Some((mem, p))) = (rclass, rmem) {
@@ -1456,10 +1512,15 @@ impl Fx<'_, '_, '_> {
     /// 6 GPR arg regs (`0..=5`: `rdi, rsi, rdx, rcx, r8, r9`), 8 FP arg regs (`0..=7`: `xmm0..xmm7`),
     /// hidden `sret` pointer in `rdi` shifting remaining GPRs to `1..=5`, eightbyte aggregate classification,
     /// `i128`/2-word spill without consuming `r9` when `ni == 5`, and variadic vector count `nf` in `OP_CALLEXT.d` (`al`).
-    fn extern_call_sysv(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
+    fn extern_call_sysv(
+        &mut self,
+        target: CTarget,
+        fixed: Option<usize>,
+        vals: &[(V, u32)],
+        ret: u32,
+        can_unwind: bool,
+    ) -> R<V> {
         use crate::cabi::{SysVClass, SysVEb};
-        let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
-        let imp = self.import_c(&raw);
         let rtl = self.tl(ret)?;
         let rclass = if rtl.sc.is_none() && self.cx.tkind(ret) != tk::NEVER { Some(self.sysv_class(ret)?) } else { None };
         let rmem = self.alloc_c_ret_mem(&rtl, !matches!(rclass, Some(SysVClass::Ignore) | None));
@@ -1476,7 +1537,6 @@ impl Fx<'_, '_, '_> {
             moves.push((OP_ARG, TY_PTR, 0, p));
             ni = 1;
         }
-        let fixed = self.variadic_fixed(def);
         for (i, &(v, t)) in vals.iter().enumerate() {
             let is_vararg = fixed.is_some_and(|n| i >= n);
             let tl = self.tl(t)?;
@@ -1545,7 +1605,7 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => {
                     if ni < 6 {
-                        let signed = matches!(ty, TY_I8 | TY_I16) && matches!(self.cx.tkind(t), tk::INT);
+                        let signed = matches!(ty, TY_I8 | TY_I16) && self.is_signed_int_ty(t);
                         moves.push((if signed { OP_ARGS } else { OP_ARG }, ty, ni, s));
                         ni += 1;
                     } else {
@@ -1564,7 +1624,7 @@ impl Fx<'_, '_, '_> {
                 self.b.op(op, ty, at as u16, 0, s, 0);
             }
         }
-        if self.emit_callext_tail(def, imp, if fixed.is_some() { nf } else { 0 }, ret) {
+        if self.emit_c_call_tail(target, if fixed.is_some() { nf } else { 0 }, ret, can_unwind) {
             return Ok(V::Zst);
         }
         if let (Some(class), Some((mem, p))) = (rclass, rmem) {

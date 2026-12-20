@@ -45,8 +45,10 @@ const DF_1_PIE: u64 = 0x0800_0000;
 
 const R_AARCH64_GLOB_DAT: u32 = 1025;
 const R_AARCH64_RELATIVE: u32 = 1027;
+const R_AARCH64_TLSDESC: u32 = 1031;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_RELATIVE: u32 = 8;
+const R_X86_64_TLSDESC: u32 = 36;
 
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
@@ -393,10 +395,11 @@ fn simulate_ld_linux_and_unwind(elf: &[u8], ex: &Expect<'_>) -> VerifiedSummary 
     // 4. Simulate `.rela.dyn` relocation pass at non-zero ASLR slide `BASE = 0x5555_0000_0000`!
     let mut n_relative = 0usize;
     let mut n_glob_dat = 0usize;
+    let mut n_tlsdesc = 0usize;
     let mut relatives = Vec::new();
-    let (want_rel, want_glob) = match ex.arch {
-        ElfArch::Aarch64 => (R_AARCH64_RELATIVE, R_AARCH64_GLOB_DAT),
-        ElfArch::X86_64 => (R_X86_64_RELATIVE, R_X86_64_GLOB_DAT),
+    let (want_rel, want_glob, want_tlsdesc) = match ex.arch {
+        ElfArch::Aarch64 => (R_AARCH64_RELATIVE, R_AARCH64_GLOB_DAT, R_AARCH64_TLSDESC),
+        ElfArch::X86_64 => (R_X86_64_RELATIVE, R_X86_64_GLOB_DAT, R_X86_64_TLSDESC),
     };
     if let Some(rela_va) = dt_rela {
         assert_eq!(dt_relaent, 24);
@@ -435,11 +438,24 @@ fn simulate_ld_linux_and_unwind(elf: &[u8], ex: &Expect<'_>) -> VerifiedSummary 
                 assert_eq!(elf[s_at + 4] >> 4, STB_GLOBAL);
                 assert_eq!(u16_le(elf, s_at + 6), 0, "GLOB_DAT symbol `{s_name}` should be SHN_UNDEF");
                 n_glob_dat += 1;
+            } else if rtype == want_tlsdesc {
+                assert!(ex.is_shared, "TLSDESC reloc must only appear in SharedLib (.so), not executables");
+                saw_non_rel = true;
+                assert_eq!(sym, 0, "local TLSDESC must have sym == 0");
+                assert!(r_add >= 0, "TLSDESC module TLS offset addend must be non-negative: {r_add}");
+                assert_eq!(r_off & 7, 0, "TLSDESC GOT descriptor must be 8-byte aligned");
+                assert_eq!(&elf[slot_off..slot_off + 16], &[0u8; 16], "TLSDESC 16-byte GOT descriptor must be zeroed");
+                n_tlsdesc += 1;
             } else {
                 panic!("unexpected dynamic reloc type {rtype} at index {i}");
             }
         }
         assert_eq!(dt_relacount as usize, n_relative, "DT_RELACOUNT != actual leading R_*_RELATIVE count");
+    }
+    if ex.is_shared && ex.expect_tls.is_some() {
+        assert!(n_tlsdesc > 0, "SharedLib with PT_TLS must emit R_*_TLSDESC relocations");
+    } else {
+        assert_eq!(n_tlsdesc, 0, "non-SharedLib or TLS-less image must not emit R_*_TLSDESC");
     }
 
     // 5. Validate PT_TLS Variant-I (AArch64) & Variant-II (x86_64) layout math!

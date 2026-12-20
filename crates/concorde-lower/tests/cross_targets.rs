@@ -57,6 +57,17 @@ fn lower_source_with_kind(
     user_only_roots: bool,
     crate_kind: CrateKind,
 ) -> Lowered {
+    try_lower_source_with_kind(target, src_code, tag, user_only_roots, crate_kind)
+        .unwrap_or_else(|e| panic!("lower_all({}): {e}", target.triple))
+}
+
+fn try_lower_source_with_kind(
+    target: TargetSpec,
+    src_code: &str,
+    tag: &str,
+    user_only_roots: bool,
+    crate_kind: CrateKind,
+) -> Result<Lowered, String> {
     let (library, strip) = sysroot_library();
     let dir = std::env::temp_dir().join(format!("concorde-lower-cross-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -152,9 +163,9 @@ fn lower_source_with_kind(
         keep: false,
         opt_mode: opt_mode::DEFAULT,
     };
-    let (m, st) = lower_all(env, sess, prov, m, &opts).unwrap_or_else(|e| panic!("lower_all({}): {e}", target.triple));
+    let res = lower_all(env, sess, prov, m, &opts);
     let _ = std::fs::remove_dir_all(&dir);
-    Lowered { m, st }
+    res.map(|(m, st)| Lowered { m, st })
 }
 
 const STD_AND_VARIADIC_SRC: &str = r#"
@@ -862,5 +873,241 @@ fn cdylib_and_staticlib_lower_without_main_and_export_functions_and_statics() {
             !res.m.names.iter().any(|n| n.as_ref() == format!("{pfx}main")),
             "{tag}: library must not stamp main entry symbol"
         );
+    }
+}
+
+const C_ABI_FFI_SRC: &str = r#"
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Vec2f {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Vec4d {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PairIF {
+    pub i: i64,
+    pub f: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Big4 {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub struct NegI8(pub i8);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn add_f64(a: f64, b: f64) -> f64 {
+    a + b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mix_scalars(i: i32, a: f32, j: i64, b: f64) -> f64 {
+    (i as f64) + (a as f64) + (j as f64) + b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn add_vec2f(u: Vec2f, v: Vec2f) -> Vec2f {
+    Vec2f { x: u.x + v.x, y: u.y + v.y }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn scale_vec4d(v: Vec4d, s: f64) -> Vec4d {
+    Vec4d { a: v.a * s, b: v.b * s, c: v.c * s, d: v.d * s }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn make_pair_if(i: i64, f: f64) -> PairIF {
+    PairIF { i: i + 10, f: f * 2.0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn make_big(x: u64) -> Big4 {
+    Big4 { a: x, b: x + 1, c: x + 2, d: x + 3 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sum_big(b: Big4) -> u64 {
+    b.a + b.b + b.c + b.d
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apply_cb(cb: extern "C" fn(f64, f64) -> f64, a: f64, b: f64) -> f64 {
+    cb(a, b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_local_c(a: f64, b: f64) -> f64 {
+    let f: extern "C" fn(f64, f64) -> f64 = add_f64;
+    add_f64(a, b) + apply_cb(f, a, b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neg_i8_ext(x: NegI8) -> i32 {
+    x.0 as i32
+}
+"#;
+
+#[test]
+fn c_abi_live_ffi_floats_hfa_large_structs_and_callbacks() {
+    // 1. Verify x86_64 SysV lowering emits OP_PARAMF / OP_ARGF with 0 stubs and 0 ARM64 ops.
+    let x86 = lower_source_with_kind(
+        TargetSpec::X86_64_UNKNOWN_LINUX_GNU,
+        C_ABI_FFI_SRC,
+        "c_abi_x86",
+        true,
+        CrateKind::Cdylib,
+    );
+    assert_zero_reachable_stubs(TargetSpec::X86_64_UNKNOWN_LINUX_GNU, &x86.st);
+    assert!(x86.m.ops().iter().any(|o| o.code == OP_PARAMF), "x86_64 C ABI must emit OP_PARAMF");
+    assert!(x86.m.ops().iter().any(|o| o.code == OP_ARGF), "x86_64 C ABI must emit OP_ARGF");
+    for op in x86.m.ops() {
+        assert!(!matches!(op.code, OP_INSN | OP_VLD | OP_VST | OP_ZLD | OP_ZST), "unexpected ARM64 op on x86_64");
+    }
+
+    // 2. Lower host ARM64 cdylib, emit real Mach-O dylib, compile & run live C FFI harness via `/usr/bin/cc`.
+    let arm = lower_source_with_kind(TargetSpec::HOST, C_ABI_FFI_SRC, "c_abi_arm64", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &arm.st);
+    assert!(arm.m.ops().iter().any(|o| o.code == OP_PARAMF), "ARM64 C ABI must emit OP_PARAMF");
+    assert!(arm.m.ops().iter().any(|o| o.code == OP_ARGF), "ARM64 C ABI must emit OP_ARGF");
+    assert!(
+        arm.m.ops().iter().any(|o| o.code == OP_INSN && o.a == 0xAA08_03E0),
+        "ARM64 C ABI `make_big` must capture `x8` sret via `mov x0, x8`"
+    );
+
+    let dir = std::env::temp_dir().join(format!("concorde-c-abi-ffi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib_path = dir.join("libffi_test.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(
+        &arm.m,
+        dylib_path.to_str().unwrap(),
+        true,
+    )
+    .expect("emit arm64 cdylib");
+
+    let c_src = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <math.h>
+#include <dlfcn.h>
+
+typedef struct { float x, y; } Vec2f;
+typedef struct { double a, b, c, d; } Vec4d;
+typedef struct { int64_t i; double f; } PairIF;
+typedef struct { uint64_t a, b, c, d; } Big4;
+
+static double c_mul_cb(double a, double b) { return a * b + 1.0; }
+
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    double (*add_f64)(double, double) = dlsym(h, "add_f64");
+    double (*mix_scalars)(int32_t, float, int64_t, double) = dlsym(h, "mix_scalars");
+    Vec2f (*add_vec2f)(Vec2f, Vec2f) = dlsym(h, "add_vec2f");
+    Vec4d (*scale_vec4d)(Vec4d, double) = dlsym(h, "scale_vec4d");
+    PairIF (*make_pair_if)(int64_t, double) = dlsym(h, "make_pair_if");
+    Big4 (*make_big)(uint64_t) = dlsym(h, "make_big");
+    uint64_t (*sum_big)(Big4) = dlsym(h, "sum_big");
+    double (*apply_cb)(double (*)(double, double), double, double) = dlsym(h, "apply_cb");
+    double (*call_local_c)(double, double) = dlsym(h, "call_local_c");
+    int32_t (*neg_i8_ext)(int8_t) = dlsym(h, "neg_i8_ext");
+
+    if (fabs(add_f64(1.25, 2.5) - 3.75) > 1e-12) return 2;
+    if (fabs(mix_scalars(-3, 1.5f, 100, 0.25) - 98.75) > 1e-12) return 3;
+    Vec2f v2 = add_vec2f((Vec2f){1.5f, -2.0f}, (Vec2f){0.25f, 5.5f});
+    if (fabsf(v2.x - 1.75f) > 1e-6f || fabsf(v2.y - 3.5f) > 1e-6f) return 4;
+    Vec4d v4 = scale_vec4d((Vec4d){1.0, 2.0, 3.0, 4.0}, 2.5);
+    if (fabs(v4.a - 2.5) > 1e-12 || fabs(v4.b - 5.0) > 1e-12 || fabs(v4.c - 7.5) > 1e-12 || fabs(v4.d - 10.0) > 1e-12) return 5;
+    PairIF pf = make_pair_if(32, 3.5);
+    if (pf.i != 42 || fabs(pf.f - 7.0) > 1e-12) return 6;
+    Big4 bg = make_big(100);
+    if (bg.a != 100 || bg.b != 101 || bg.c != 102 || bg.d != 103) return 7;
+    if (sum_big(bg) != 406) return 8;
+    if (fabs(apply_cb(c_mul_cb, 3.0, 4.0) - 13.0) > 1e-12) return 9;
+    if (fabs(call_local_c(2.0, 5.5) - 15.0) > 1e-12) return 10;
+    if (neg_i8_ext(-5) != -5) return 11;
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C harness");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("run cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path)
+        .arg(&dylib_path)
+        .output()
+        .expect("run C FFI harness");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        run.status.success(),
+        "live C<->Rust FFI harness failed with {:?}: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn brotli_style_122kib_static_byte_array_lowers_without_op_overflow() {
+    use std::fmt::Write as _;
+    let mut src = String::with_capacity(600_000);
+    src.push_str("#[unsafe(no_mangle)]\npub static K_DICT: [u8; 122784] = [\n");
+    for i in 0..122_784usize {
+        let b = ((i * 131 + 17) & 0xFF) as u8;
+        let _ = write!(src, "{b},");
+        if (i + 1) % 32 == 0 {
+            src.push('\n');
+        }
+    }
+    src.push_str("];\nfn main() { let x = K_DICT[0] as u32 + K_DICT[65535] as u32 + K_DICT[122783] as u32; std::hint::black_box(x); }\n");
+    let res = lower_source_with_kind(TargetSpec::HOST, &src, "brotli_122k", true, CrateKind::Bin);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let &(_, off) = res
+        .m
+        .data_exports
+        .iter()
+        .find(|(s, _)| s == "_K_DICT")
+        .expect("Bin mode must export #[no_mangle] static _K_DICT");
+    let slice = &res.m.data[off as usize..off as usize + 122_784];
+    assert_eq!(slice[0], 17);
+    assert_eq!(slice[65535], ((65535 * 131 + 17) & 0xFF) as u8);
+    assert_eq!(slice[122783], ((122783 * 131 + 17) & 0xFF) as u8);
+}
+
+#[test]
+fn invalid_layouts_and_const_eval_fail_even_when_unreferenced() {
+    let cases = [
+        ("infinite_struct", "struct Loop(Loop); fn main() {}"),
+        ("const_div_zero", "const X: i32 = 1 / 0; fn main() {}"),
+        ("bad_discr_i8", "#[repr(i8)] enum E { A = 200 } fn main() {}"),
+        ("repr_packed_zero", "#[repr(packed(0))] struct S(u8); fn main() {}"),
+        ("repr_align_non_pow2", "#[repr(align(3))] struct S(u8); fn main() {}"),
+        ("repr_packed_and_align", "#[repr(packed, align(4))] struct S(u8); fn main() {}"),
+    ];
+    for (tag, src) in cases {
+        let r = try_lower_source_with_kind(TargetSpec::HOST, src, tag, true, CrateKind::Bin);
+        assert!(r.is_err(), "{tag}: expected clean compile error, got Ok");
     }
 }

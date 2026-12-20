@@ -43,7 +43,7 @@ inline uint next_start(device const uint* slot_s, uint from, uint last, uint fal
 
 // Smallest slot in [k, last) whose bit is set in the bitmap `bad`, or `last`. Charges each bitmap word read to
 // `steps` so `LEX_CHAIN` stays bounded even across huge clean files.
-inline uint next_bad(device const uint* bad, uint k, uint last, thread uint& steps) {
+__attribute__((always_inline)) inline uint next_bad(device const uint* bad, uint k, uint last, thread uint& steps) {
     while (k < last) {
         if (++steps > MAX_CHAIN_STEPS) return last;
         uint w = bad[k >> 5] >> (k & 31u);

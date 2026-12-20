@@ -20,6 +20,7 @@ const SHT_NOBITS: u32 = 8;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
+const SHF_TLS: u64 = 0x400;
 
 const SHN_UNDEF: u16 = 0;
 const SHN_ABS: u16 = 0xFFF1;
@@ -152,9 +153,8 @@ pub struct LinkLayout<'a> {
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
-    let a = a.max(1);
-    debug_assert!(a.is_power_of_two());
-    (v + a - 1) & !(a - 1)
+    let a = a.max(1).next_power_of_two();
+    v.saturating_add(a - 1) & !(a - 1)
 }
 
 fn u16_le(b: &[u8], o: usize) -> u16 {
@@ -200,7 +200,10 @@ fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedO
     let e_shoff = u64_le(&bytes, 40) as usize;
     let e_shentsize = u16_le(&bytes, 58) as usize;
     let e_shnum = u16_le(&bytes, 60) as usize;
-    if e_shoff + e_shnum * e_shentsize > bytes.len() || e_shentsize < 64 {
+    let sh_table_end = e_shnum
+        .checked_mul(e_shentsize)
+        .and_then(|sz| e_shoff.checked_add(sz));
+    if e_shentsize < 64 || sh_table_end.is_none_or(|end| end > bytes.len()) {
         return Err(format!("elf_link: `{label}` section header table out of bounds"));
     }
 
@@ -214,7 +217,7 @@ fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedO
         let sh_link = u32_le(&bytes, s + 40);
         let sh_info = u32_le(&bytes, s + 44);
         let sh_addralign = u64_le(&bytes, s + 48).max(1);
-        if sh_type != SHT_NOBITS && sh_offset.saturating_add(sh_size) > bytes.len() {
+        if sh_type != SHT_NOBITS && sh_offset.checked_add(sh_size).is_none_or(|end| end > bytes.len()) {
             return Err(format!("elf_link: `{label}` section {i} out of bounds"));
         }
         secs.push(ObjSec { sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_info, sh_addralign });
@@ -223,6 +226,9 @@ fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedO
     let mut syms = Vec::new();
     if let Some(sym_sec) = secs.iter().find(|s| s.sh_type == SHT_SYMTAB) {
         let str_sec = secs.get(sym_sec.sh_link as usize).ok_or_else(|| format!("elf_link: `{label}` bad strtab"))?;
+        if str_sec.sh_type == SHT_NOBITS || str_sec.sh_offset.checked_add(str_sec.sh_size).is_none_or(|end| end > bytes.len()) {
+            return Err(format!("elf_link: `{label}` strtab out of bounds"));
+        }
         let strtab = &bytes[str_sec.sh_offset..str_sec.sh_offset + str_sec.sh_size];
         let n_syms = sym_sec.sh_size / 24;
         syms.reserve(n_syms);
@@ -297,12 +303,14 @@ fn parse_archive_into(
             .parse()
             .map_err(|_| format!("elf_link: invalid member size `{size_str}` in `{path_label}`"))?;
         let data_start = pos + 60;
-        let data_end = data_start + size;
+        let Some(data_end) = data_start.checked_add(size) else {
+            return Err(format!("elf_link: member size overflow in `{path_label}`"));
+        };
         if data_end > bytes.len() {
             return Err(format!("elf_link: truncated member in `{path_label}`"));
         }
         let mut payload = &bytes[data_start..data_end];
-        pos = data_end + (size & 1);
+        pos = data_end.saturating_add(size & 1);
 
         // Skip symbol tables (`/` or `/SYM64/` or `__.SYMDEF*`) and record `//` long-name table.
         if raw_name == "/" || raw_name == "/SYM64/" || raw_name.starts_with("__.SYMDEF") {
@@ -366,18 +374,21 @@ fn is_call_or_pc32_reloc(arch: ElfArch, rtype: u32) -> bool {
     }
 }
 
-fn classify_section(s: &ObjSec) -> Option<OutSec> {
+fn classify_section(s: &ObjSec) -> Result<Option<OutSec>, String> {
     if (s.sh_flags & SHF_ALLOC) == 0 {
-        return None;
+        return Ok(None);
+    }
+    if (s.sh_flags & SHF_TLS) != 0 {
+        return Err("elf_link: SHF_TLS sections in static archives are not supported yet".to_string());
     }
     if (s.sh_flags & SHF_EXECINSTR) != 0 {
-        Some(OutSec::Text)
+        Ok(Some(OutSec::Text))
     } else if s.sh_type == SHT_NOBITS {
-        Some(OutSec::Bss)
+        Ok(Some(OutSec::Bss))
     } else if (s.sh_flags & SHF_WRITE) != 0 {
-        Some(OutSec::Data)
+        Ok(Some(OutSec::Data))
     } else {
-        Some(OutSec::Rodata)
+        Ok(Some(OutSec::Rodata))
     }
 }
 
@@ -422,9 +433,10 @@ pub fn link_archives(
                        members: &mut [InputMember],
                        out: &mut LinkedArchives,
                        worklist: &mut Vec<String>,
-                       seen_needs: &mut FxSet<String>| {
+                       seen_needs: &mut FxSet<String>|
+     -> Result<(), String> {
         if members[mi].pulled {
-            return;
+            return Ok(());
         }
         members[mi].pulled = true;
         let obj = &members[mi].obj;
@@ -440,7 +452,7 @@ pub fn link_archives(
             o
         };
         for (si, s) in obj.secs.iter().enumerate() {
-            let Some(kind) = classify_section(s) else { continue };
+            let Some(kind) = classify_section(s)? else { continue };
             let align = s.sh_addralign.max(1);
             let off = match kind {
                 OutSec::Text => append_sec(&mut out.text, s, align.max(4), if arch == ElfArch::X86_64 { 0x90 } else { 0 }),
@@ -514,12 +526,13 @@ pub fn link_archives(
                 });
             }
         }
+        Ok(())
     };
 
     // Always pull standalone `.o` files first.
     for mi in 0..members.len() {
         if members[mi].always_pull {
-            pull_member(mi, &mut members, &mut out, &mut worklist, &mut seen_needs);
+            pull_member(mi, &mut members, &mut out, &mut worklist, &mut seen_needs)?;
         }
     }
     // Pull `.a` archive members transitively on demand.
@@ -531,7 +544,7 @@ pub fn link_archives(
             continue;
         }
         if let Some(&(mi, _)) = sym_provider.get(&sym) {
-            pull_member(mi, &mut members, &mut out, &mut worklist, &mut seen_needs);
+            pull_member(mi, &mut members, &mut out, &mut worklist, &mut seen_needs)?;
         }
     }
 
@@ -540,7 +553,7 @@ pub fn link_archives(
     let mut dyn_set: FxSet<String> = FxSet::default();
     let mut plt_needed: Vec<String> = Vec::new();
     for pr in &out.pending {
-        if pr.sec == OutSec::Data && is_abs64_reloc(arch, pr.rtype) {
+        if pr.sec == OutSec::Data && is_abs64_reloc(arch, pr.rtype) && !matches!(pr.target, RelocSymTarget::Abs(_)) {
             out.n_data_relatives += 1;
         }
         if let RelocSymTarget::Named(name) = &pr.target {
@@ -686,26 +699,39 @@ impl LinkedArchives {
                 }
             };
 
+            let check_bounds = |buf: &[u8], width: usize| -> Result<(), String> {
+                if loc.checked_add(width).is_none_or(|end| end > buf.len()) {
+                    return Err(format!(
+                        "elf_link: relocation offset {loc:#x}..+{width} out of bounds for section len {:#x}",
+                        buf.len()
+                    ));
+                }
+                Ok(())
+            };
             let patch_i32 = |buf: &mut [u8], val: i64, what: &str| -> Result<(), String> {
+                check_bounds(buf, 4)?;
                 if val < i32::MIN as i64 || val > i32::MAX as i64 {
                     return Err(format!("elf_link: {what} overflow ({val})"));
                 }
                 buf[loc..loc + 4].copy_from_slice(&(val as i32).to_le_bytes());
                 Ok(())
             };
-            let patch_abs64 = |buf: &mut [u8], s: u64, relatives: &mut Vec<(u64, u64)>| {
+            let patch_abs64 = |buf: &mut [u8], s: u64, relatives: &mut Vec<(u64, u64)>| -> Result<(), String> {
+                check_bounds(buf, 8)?;
                 let val = (s as i64).wrapping_add(pr.addend) as u64;
                 buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
-                if lay.is_dyn && pr.sec == OutSec::Data {
+                if lay.is_dyn && pr.sec == OutSec::Data && !matches!(pr.target, RelocSymTarget::Abs(_)) {
                     relatives.push((p_va, val));
                 }
+                Ok(())
             };
 
             match arch {
                 ElfArch::Aarch64 => match pr.rtype {
                     R_AARCH64_NONE => {}
-                    R_AARCH64_ABS64 => patch_abs64(buf, sym_vaddr(true)?, &mut relatives),
+                    R_AARCH64_ABS64 => patch_abs64(buf, sym_vaddr(true)?, &mut relatives)?,
                     R_AARCH64_PREL64 => {
+                        check_bounds(buf, 8)?;
                         let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
                     }
@@ -714,6 +740,7 @@ impl LinkedArchives {
                         patch_i32(buf, val, "R_AARCH64_PREL32")?;
                     }
                     R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
+                        check_bounds(buf, 4)?;
                         let diff = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         let imm26 = diff >> 2;
                         if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
@@ -723,6 +750,7 @@ impl LinkedArchives {
                         buf[loc..loc + 4].copy_from_slice(&patched.to_le_bytes());
                     }
                     R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_GOT_PAGE => {
+                        check_bounds(buf, 4)?;
                         let target = if pr.rtype == R_AARCH64_ADR_GOT_PAGE {
                             got_entry_vaddr()?
                         } else {
@@ -744,6 +772,7 @@ impl LinkedArchives {
                     | R_AARCH64_LDST64_ABS_LO12_NC
                     | R_AARCH64_LDST128_ABS_LO12_NC
                     | R_AARCH64_LD64_GOT_LO12_NC => {
+                        check_bounds(buf, 4)?;
                         let target = if pr.rtype == R_AARCH64_LD64_GOT_LO12_NC {
                             got_entry_vaddr()?
                         } else {
@@ -763,7 +792,7 @@ impl LinkedArchives {
                 },
                 ElfArch::X86_64 => match pr.rtype {
                     R_X86_64_NONE => {}
-                    R_X86_64_64 => patch_abs64(buf, sym_vaddr(true)?, &mut relatives),
+                    R_X86_64_64 => patch_abs64(buf, sym_vaddr(true)?, &mut relatives)?,
                     R_X86_64_PC32 | R_X86_64_PLT32 => {
                         let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         patch_i32(buf, val, "R_X86_64_PC32/PLT32")?;
@@ -773,6 +802,7 @@ impl LinkedArchives {
                         patch_i32(buf, val, "R_X86_64_GOTPCREL")?;
                     }
                     R_X86_64_32 => {
+                        check_bounds(buf, 4)?;
                         let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend) as u64;
                         if val > u32::MAX as u64 {
                             return Err(format!("elf_link: R_X86_64_32 overflow ({val:#x})"));
@@ -784,6 +814,7 @@ impl LinkedArchives {
                         patch_i32(buf, val, "R_X86_64_32S")?;
                     }
                     R_X86_64_PC64 => {
+                        check_bounds(buf, 8)?;
                         let val = (sym_vaddr(true)? as i64).wrapping_add(pr.addend).wrapping_sub(p_va as i64);
                         buf[loc..loc + 8].copy_from_slice(&val.to_le_bytes());
                     }
@@ -792,5 +823,128 @@ impl LinkedArchives {
             }
         }
         Ok(relatives)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_rel_elf(arch: ElfArch, sections: &[(u32, u64, usize, usize, u32, u32, u64)], payload: &[u8]) -> Vec<u8> {
+        let shoff = 64 + payload.len();
+        let mut b = vec![0u8; shoff + sections.len() * 64];
+        b[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        b[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        let mach: u16 = match arch {
+            ElfArch::Aarch64 => 183,
+            ElfArch::X86_64 => 62,
+        };
+        b[18..20].copy_from_slice(&mach.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        b[52..54].copy_from_slice(&64u16.to_le_bytes());
+        b[58..60].copy_from_slice(&64u16.to_le_bytes());
+        b[60..62].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        b[64..64 + payload.len()].copy_from_slice(payload);
+        for (i, &(ty, fl, off, sz, lnk, inf, al)) in sections.iter().enumerate() {
+            let s = shoff + i * 64;
+            b[s + 4..s + 8].copy_from_slice(&ty.to_le_bytes());
+            b[s + 8..s + 16].copy_from_slice(&fl.to_le_bytes());
+            b[s + 24..s + 32].copy_from_slice(&(off as u64).to_le_bytes());
+            b[s + 32..s + 40].copy_from_slice(&(sz as u64).to_le_bytes());
+            b[s + 40..s + 44].copy_from_slice(&lnk.to_le_bytes());
+            b[s + 44..s + 48].copy_from_slice(&inf.to_le_bytes());
+            b[s + 48..s + 56].copy_from_slice(&al.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn rejects_nobits_strtab_and_shoff_overflow() {
+        // SHT_SYMTAB pointing sh_link to an SHT_NOBITS section with huge sh_offset must return Err, not panic.
+        let mut sym_bytes = [0u8; 24];
+        sym_bytes[4] = STB_GLOBAL << 4;
+        let obj = minimal_rel_elf(
+            ElfArch::Aarch64,
+            &[
+                (0, 0, 0, 0, 0, 0, 0),
+                (SHT_SYMTAB, 0, 64, 24, 2, 0, 8),
+                (SHT_NOBITS, 0, usize::MAX / 2, 4096, 0, 0, 1),
+            ],
+            &sym_bytes,
+        );
+        let err = parse_elf_rel(obj, "bad_strtab.o".into(), ElfArch::Aarch64).err().expect("must reject");
+        assert!(err.contains("strtab"), "{err}");
+
+        // e_shoff overflow must return Err, not panic.
+        let mut bad_hdr = vec![0u8; 64];
+        bad_hdr[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        bad_hdr[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        bad_hdr[18..20].copy_from_slice(&183u16.to_le_bytes());
+        bad_hdr[40..48].copy_from_slice(&(u64::MAX - 16).to_le_bytes());
+        bad_hdr[58..60].copy_from_slice(&64u16.to_le_bytes());
+        bad_hdr[60..62].copy_from_slice(&2u16.to_le_bytes());
+        assert!(parse_elf_rel(bad_hdr, "overflow.o".into(), ElfArch::Aarch64).is_err());
+    }
+
+    #[test]
+    fn rejects_shf_tls_and_oob_reloc_and_skips_relative_for_shn_abs() {
+        let tls_sec = ObjSec {
+            sh_type: 1,
+            sh_flags: SHF_ALLOC | SHF_WRITE | SHF_TLS,
+            sh_offset: 0,
+            sh_size: 8,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 8,
+        };
+        assert!(classify_section(&tls_sec).is_err());
+
+        // SHN_ABS target in OutSec::Data must NOT produce an R_*_RELATIVE entry, and OOB offset returns Err.
+        let linked = LinkedArchives {
+            arch: Some(ElfArch::Aarch64),
+            data: vec![0u8; 8],
+            pending: vec![PendingReloc {
+                sec: OutSec::Data,
+                off: 0,
+                rtype: R_AARCH64_ABS64,
+                addend: 5,
+                target: RelocSymTarget::Abs(0x1000),
+            }],
+            n_data_relatives: 0,
+            ..Default::default()
+        };
+        let empty = FxMap::default();
+        let empty_slots = FxMap::default();
+        let lay = LinkLayout {
+            text_vaddr: 0x10000,
+            rodata_vaddr: 0x20000,
+            data_vaddr: 0x30000,
+            bss_vaddr: 0x40000,
+            got_vaddr: 0x50000,
+            is_dyn: true,
+            concorde_syms: &empty,
+            got_slot_of: &empty_slots,
+        };
+        let mut data_out = vec![0u8; 8];
+        let rels = linked.apply_relocs(&lay, &mut [], &mut [], &mut data_out).unwrap();
+        assert!(rels.is_empty(), "SHN_ABS must not emit R_*_RELATIVE");
+        assert_eq!(u64::from_le_bytes(data_out.try_into().unwrap()), 0x1005);
+
+        let oob = LinkedArchives {
+            arch: Some(ElfArch::Aarch64),
+            data: vec![0u8; 8],
+            pending: vec![PendingReloc {
+                sec: OutSec::Data,
+                off: 4,
+                rtype: R_AARCH64_ABS64,
+                addend: 0,
+                target: RelocSymTarget::Abs(1),
+            }],
+            ..Default::default()
+        };
+        let mut data_out2 = vec![0u8; 8];
+        let err = oob.apply_relocs(&lay, &mut [], &mut [], &mut data_out2).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
     }
 }

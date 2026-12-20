@@ -96,6 +96,7 @@ fn int_lit_bytes(raw: &[u8]) -> Option<u64> {
 
 /// Applies one `repr(..)` token sequence to `r` via zero-allocation byte slice lookup.
 fn apply_repr_bytes<'a>(len: usize, tok: impl Fn(usize) -> &'a [u8], r: &mut Repr) {
+    let valid_pow2 = |v: u64| v > 0 && v.is_power_of_two() && v <= crate::repr::MAX_REPR_ALIGN;
     let num = |i: usize| (i + 2 < len).then(|| int_lit_bytes(tok(i + 2))).flatten();
     for i in 0..len {
         match tok(i) {
@@ -103,10 +104,19 @@ fn apply_repr_bytes<'a>(len: usize, tok: impl Fn(usize) -> &'a [u8], r: &mut Rep
             b"transparent" => r.transparent = true,
             b"simd" => r.simd = true,
             b"packed" => {
-                let n = if i + 1 < len && tok(i + 1) == b"(" { num(i).unwrap_or(1) } else { 1 };
-                r.pack = Some(r.pack.map_or(n, |p| p.min(n)));
+                if i + 1 < len && tok(i + 1) == b"(" {
+                    match num(i) {
+                        Some(n) if valid_pow2(n) => r.pack = Some(r.pack.map_or(n, |p| p.min(n))),
+                        _ => r.invalid = true,
+                    }
+                } else {
+                    r.pack = Some(1);
+                }
             }
-            b"align" => r.align = r.align.max(num(i)),
+            b"align" => match num(i) {
+                Some(n) if valid_pow2(n) => r.align = r.align.max(Some(n)),
+                _ => r.invalid = true,
+            },
             s => {
                 if let Some(it) = int_type_bytes(s) {
                     r.int = Some(it);
@@ -283,8 +293,20 @@ fn build_one_adt(d: &Dump, field_ty: &FxMap<u32, u32>, def_id: u32, kind: AdtKin
         });
         let variants = vars.iter().map(|&v| fields_of(v)).collect();
         let discrs = if !has_discr {
-            let bytes = repr.discr_type().integer().size();
-            Ok((0..vars.len()).map(|i| truncate(i as u128, bytes)).collect())
+            let dt = repr.discr_type();
+            let bits = dt.integer().size() * 8;
+            let max_n: u128 = if bits >= 128 {
+                u128::MAX
+            } else if dt.is_signed() {
+                1u128 << (bits - 1)
+            } else {
+                1u128 << bits
+            };
+            if (vars.len() as u128) > max_n {
+                Err(format!("enum has {} variants, exceeding discriminant range of `{dt:?}`", vars.len()))
+            } else {
+                Ok((0..vars.len()).map(|i| truncate(i as u128, dt.integer().size())).collect())
+            }
         } else {
             enum_discrs(d, n, &vars, &repr)
         };
@@ -425,26 +447,50 @@ fn enum_discrs(d: &Dump, e: u32, vars: &[u32], repr: &Repr) -> Result<Vec<u128>,
     enum_discrs_at(d, e, vars, repr, 4)
 }
 
+fn fits_discr_type(x: i128, dt: IntegerType) -> bool {
+    let bits = dt.integer().size() * 8;
+    if bits >= 128 {
+        return true;
+    }
+    if dt.is_signed() {
+        let lim = 1i128 << (bits - 1);
+        x >= -lim && x < lim
+    } else {
+        x >= 0 && x < (1i128 << bits)
+    }
+}
+
 /// `enum_discrs` with `depth` bounding the chain of names the expressions follow.
 fn enum_discrs_at(d: &Dump, e: u32, vars: &[u32], repr: &Repr, depth: u32) -> Result<Vec<u128>, String> {
     let p = &d.c.parsed;
-    let bytes = repr.discr_type().integer().size();
+    let dt = repr.discr_type();
+    let bytes = dt.integer().size();
     let mut next: Option<i128> = Some(0);
     let mut out = Vec::new();
     for &v in vars {
+        let mut had_bitnot = false;
         if let Some(dn) = d.children(v).into_iter().find(|&c| d.kind(c) == ast::DISCR) {
             let (t0, t1) =
                 (p.ast.tok_lo.as_slice()[dn as usize] as usize, p.ast.tok_hi.as_slice()[dn as usize] as usize);
             let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+            had_bitnot = toks.iter().any(|t| t == "!");
             // A bare name is a const item of the enum's module whose initializer evaluates the same way (miniz's
             // `FailedCannotMakeProgress = TINFL_STATUS_FAILED_CANNOT_MAKE_PROGRESS as i8`).
             next = crate::const_expr::eval_with(&toks, &|nm| module_const(d, e, nm, depth));
         }
         match next {
-            Some(x) => out.push(truncate(x as u128, bytes)),
+            Some(x) => {
+                if !fits_discr_type(x, dt) {
+                    if had_bitnot {
+                        return Err("discriminant needs const evaluation".into());
+                    }
+                    return Err(format!("discriminant {x} out of range for `{dt:?}`"));
+                }
+                out.push(truncate(x as u128, bytes));
+            }
             None => return Err("discriminant needs const evaluation".into()),
         }
-        next = next.map(|x| x + 1);
+        next = next.and_then(|x| x.checked_add(1));
     }
     Ok(out)
 }

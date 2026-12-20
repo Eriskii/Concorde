@@ -34,16 +34,19 @@ impl Rec<'_> {
     }
     #[inline]
     pub fn kw(&self, i: usize, s: u32) -> bool {
-        i < self.end && self.v.kind[i] == kind::IDENT && self.v.aux[i] == s && self.v.flags[i] & F_RAW == 0
+        i < self.end
+            && self.v.kind[i] == kind::IDENT
+            && self.v.aux[i] == s
+            && self.v.flags[i] & (F_RAW | F_WEAK) == 0
     }
     #[inline]
     pub fn ident(&self, i: usize) -> bool {
         self.k(i) == kind::IDENT
     }
-    /// A raw identifier (`r#struct`): never a keyword.
+    /// A raw identifier (`r#struct`) or an older-edition keyword that is a plain identifier here (`F_WEAK`): never a keyword.
     #[inline]
     pub fn raw(&self, i: usize) -> bool {
-        self.ident(i) && self.v.flags[i] & F_RAW != 0
+        self.ident(i) && self.v.flags[i] & (F_RAW | F_WEAK) != 0
     }
     #[inline]
     pub fn p(&self, i: usize, c: u8) -> bool {
@@ -110,7 +113,8 @@ pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
         FK_PATH => k == kind::IDENT || r.p2(i, b':', b':') || r.p(i, b'<'),
         FK_TY => ty::can_begin_type(r, i),
         FK_PAT | FK_PAT_PARAM => item::can_begin_pat(r, i),
-        FK_EXPR | FK_EXPR_2021 => expr::can_begin_expr(r, i),
+        FK_EXPR => expr::can_begin_expr(r, i),
+        FK_EXPR_2021 => expr::can_begin_expr_2021(r, i),
         // rustc's empty statement `;` too.
         FK_STMT => expr::can_begin_expr(r, i) || item::can_begin_item(r, i) || r.p(i, b';'),
         FK_ITEM => item::can_begin_item(r, i),
@@ -149,7 +153,8 @@ pub fn recognize(fk: u32, r: &Rec, i: usize) -> u32 {
         FK_TY => ty::skip_ty(r, i),
         FK_PAT => item::skip_pat(r, i, true),
         FK_PAT_PARAM => item::skip_pat(r, i, false),
-        FK_EXPR | FK_EXPR_2021 => expr::skip_expr(r, i),
+        FK_EXPR => expr::skip_expr(r, i),
+        FK_EXPR_2021 => expr::skip_expr_2021(r, i),
         FK_STMT => item::skip_stmt(r, i),
         FK_ITEM => item::skip_item(r, i),
         FK_GUARD => item::skip_guard(r, i),

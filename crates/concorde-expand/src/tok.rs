@@ -55,6 +55,7 @@ pub mod kind {
 pub const F_JOINT: u8 = 1;
 pub const F_RAW: u8 = 2;
 pub const F_INVIS: u8 = 1 << 4;
+pub const F_WEAK: u8 = concorde_lex::TokenFlags::WEAK;
 /// Flag bit 6: rustc gives the token `Spacing::Alone` whatever followed it in its source (`print::tts_to_string`): an
 /// identifier or lifetime substituted for `$x:ident` / `$x:lifetime` (rustc's `NtIdent` / `NtLifetime`, which the
 /// identifier rules of rustc's `space_between` do not apply to), or the last token of a fragment of another kind but
@@ -302,6 +303,10 @@ impl Symbols {
     }
     pub fn is_empty(&self) -> bool {
         self.lo.is_empty()
+    }
+    /// Whether `prepare` (or `intern`) has built the lookup index (required for read-only `peek` calls).
+    pub fn is_prepared(&self) -> bool {
+        self.index.is_some()
     }
     pub fn text<'a>(&self, src: &'a Source, id: u32) -> &'a [u8] {
         let i = id as usize;

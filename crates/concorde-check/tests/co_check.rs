@@ -57,20 +57,18 @@ fn def(kind: u32, parent: u32, name: u32) -> DefInfo {
 }
 
 fn empty_world(n_defs: usize) -> World {
-    let mut w = World {
-        defs: vec![DefInfo::default(); n_defs],
-        gen_total: vec![0; n_defs],
-        gen_own: vec![0; n_defs],
-        ty_of: vec![0; n_defs],
-        lang: vec![0; n_defs],
-        dflags: vec![0; n_defs],
-        pred_first: vec![0; n_defs],
-        pred_count: vec![0; n_defs],
-        impl_trait: vec![NONE; n_defs],
-        spec_parent: vec![NONE; n_defs],
-        tseg: vec![[0; 3]; n_defs],
-        ..Default::default()
-    };
+    let mut w = World::default();
+    w.defs = vec![DefInfo::default(); n_defs];
+    w.gen_total = vec![0; n_defs];
+    w.gen_own = vec![0; n_defs];
+    w.ty_of = vec![0; n_defs];
+    w.lang = vec![0; n_defs];
+    w.dflags = vec![0; n_defs];
+    w.pred_first = vec![0; n_defs];
+    w.pred_count = vec![0; n_defs];
+    w.impl_trait = vec![NONE; n_defs];
+    w.spec_parent = vec![NONE; n_defs];
+    w.tseg = vec![[0; 3]; n_defs];
     w.lang_def.0.fill(NONE);
     w
 }

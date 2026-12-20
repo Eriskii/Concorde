@@ -108,6 +108,7 @@ impl World {
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
         let ((assoc, fields, trait_fns, trait_tys, trait_params), discr_ty) = mp;
         World {
+            id: super::world::WorldId::default(),
             defs,
             gen_total,
             gen_own,

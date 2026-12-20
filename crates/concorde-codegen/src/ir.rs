@@ -354,6 +354,7 @@ pub fn op_bound(op: &Op) -> u32 {
         OP_COPYN | OP_MEMCPY => 2 + 2 * copy_chunks(op.b),
         OP_CALL if (op.flags & 7) == 0 => 1,
         OP_TAILCALL if (op.flags & 7) == 0 => 3,
+        OP_TLSADDR if (op.flags & 7) <= 2 => 5,
         c => MAX_WORDS[c as usize] as u32,
     };
     base + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)

@@ -512,18 +512,20 @@ impl<'a> LazyFilter<'a> {
                 return true;
             }
             // Any macro invocation `ident ! ( / [ / {` (ignores `!=` via `F_JOINT == 0`, `if !x` via `is_open`, and
-            // keyword prefix expressions like `if !(cond)` / `return !(x)`).
-            if !matches!(
-                s,
-                sym::KW_IF
-                    | sym::KW_WHILE
-                    | sym::KW_RETURN
-                    | sym::KW_MATCH
-                    | sym::KW_BREAK
-                    | sym::KW_ELSE
-                    | sym::KW_IN
-                    | sym::KW_MOVE
-            ) && j + 2 < hi
+            // keyword prefix expressions like `if !(cond)` / `return !(x)` — raw idents like `r#match!(...)` stay eager).
+            if ((t.flags[j] & concorde_expand::tok::F_RAW) != 0
+                || !matches!(
+                    s,
+                    sym::KW_IF
+                        | sym::KW_WHILE
+                        | sym::KW_RETURN
+                        | sym::KW_MATCH
+                        | sym::KW_BREAK
+                        | sym::KW_ELSE
+                        | sym::KW_IN
+                        | sym::KW_MOVE
+                ))
+                && j + 2 < hi
                 && t.kind[j + 1] == kind::PUNCT
                 && t.aux[j + 1] == b'!' as u32
                 && (t.flags[j + 1] & F_JOINT) == 0
@@ -574,12 +576,29 @@ impl<'a> LazyFilter<'a> {
                             T_COPY => {
                                 let dlo = ins[1] as usize;
                                 let dhi = dlo + ins[2] as usize;
-                                // Also catch `$mac!(` split across `T_VAR` + `T_COPY` starting with `!(`.
-                                if (dlo + 1 < dhi
+                                // Catch patterns split across `T_COPY` / `T_VAR` boundaries:
+                                // - `$mac!(` (`T_VAR` followed by `T_COPY` starting with `!(`)
+                                // - `const $NAME: ...` (`T_COPY` ending in `const`, not `*const`)
+                                // - `foo! $tt` (`T_COPY` ending in `ident !` with `F_JOINT == 0`)
+                                let starts_bang_open = dlo + 1 < dhi
                                     && ex.toks.kind[dlo] == concorde_expand::tok::kind::PUNCT
                                     && ex.toks.aux[dlo] == b'!' as u32
                                     && (ex.toks.flags[dlo] & concorde_expand::tok::F_JOINT) == 0
-                                    && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1]))
+                                    && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1]);
+                                let ends_const = dlo < dhi
+                                    && ex.toks.kind[dhi - 1] == concorde_expand::tok::kind::IDENT
+                                    && ex.toks.aux[dhi - 1] == concorde_lex::sym::KW_CONST
+                                    && !(dhi >= dlo + 2
+                                        && ex.toks.kind[dhi - 2] == concorde_expand::tok::kind::PUNCT
+                                        && ex.toks.aux[dhi - 2] == b'*' as u32);
+                                let ends_ident_bang = dhi >= dlo + 2
+                                    && ex.toks.kind[dhi - 2] == concorde_expand::tok::kind::IDENT
+                                    && ex.toks.kind[dhi - 1] == concorde_expand::tok::kind::PUNCT
+                                    && ex.toks.aux[dhi - 1] == b'!' as u32
+                                    && (ex.toks.flags[dhi - 1] & concorde_expand::tok::F_JOINT) == 0;
+                                if starts_bang_open
+                                    || ends_const
+                                    || ends_ident_bang
                                     || self.tokens_need_eager(ex, dlo, dhi)
                                 {
                                     eager = true;

@@ -358,7 +358,8 @@ impl Fx<'_, '_, '_> {
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let (pts, ret) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
         fx.ret_ty = ret;
-        let pls = fx.incoming(&pts, ret)?;
+        fx.c_abi = fx.cx.is_c_abi_def(def);
+        let pls = if fx.c_abi { fx.incoming_c(&pts, ret)? } else { fx.incoming(&pts, ret)? };
         fx.begin_body();
         let mut vals = vec![];
         for (pl, &t) in pls.into_iter().zip(&pts) {
@@ -382,6 +383,7 @@ impl Fx<'_, '_, '_> {
         // A panic must not unwind out of an `extern "C"` or `#[rustc_nounwind]` fn: its landing pads abort instead of
         // resuming.
         fx.nounwind = fx.unwinds && key.kind == crate::inst::kind::ITEM && fx.cx.cannot_unwind(def);
+        fx.c_abi = key.kind == crate::inst::kind::ITEM && fx.cx.is_c_abi_def(def);
         let ret = fx.mono(tb.ret)?;
         fx.ret_ty = ret;
         let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
@@ -390,7 +392,7 @@ impl Fx<'_, '_, '_> {
         if tracks {
             pts.push(fx.cx.loc_ref_ty()?);
         }
-        let pls = fx.incoming(&pts, ret)?;
+        let pls = if fx.c_abi { fx.incoming_c(&pts, ret)? } else { fx.incoming(&pts, ret)? };
         if tracks {
             let p = fx.ld(pls[pls.len() - 1], TY_PTR);
             fx.caller_loc = Some(p);
@@ -540,7 +542,12 @@ impl Fx<'_, '_, '_> {
             tk::FN_PTR => {
                 let p = Pl { b: Base::Ptr(data), off: 0, meta: None };
                 let f = fx.ld(p, TY_PTR);
-                fx.emit_call(crate::call::Target::Indirect(f), &vals, ret)?
+                if fx.cx.is_c_abi_fn_ptr(st) {
+                    let cu = fx.cx.fn_ptr_can_unwind(st);
+                    fx.extern_call_target(crate::call::CTarget::Indirect(f), None, &vals, ret, cu)?
+                } else {
+                    fx.emit_call(crate::call::Target::Indirect(f), &vals, ret)?
+                }
             }
             tk::FN_DEF => {
                 let a = fx.cx.list(se[2]);

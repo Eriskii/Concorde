@@ -108,6 +108,8 @@ pub struct Solver<'w> {
     pub tcx: Tcx,
     pub w: &'w World,
     pub(crate) table: EnvTable<'w>,
+    /// Content fingerprint of `table.envs` (`0` if empty), avoiding raw-pointer ABA in `SharedKey`.
+    env_table_tag: u64,
     pub cfg: Config,
     pub stats: Stats,
     pub(crate) nodes: Vec<Node>,
@@ -152,10 +154,12 @@ impl<'w> Solver<'w> {
     /// A solver that reads `table` as the envs computed ahead of time instead of the world's (`tcx` must hold their
     /// types): a table built while solvers without it already run.
     pub fn with_envs(w: &'w World, tcx: Tcx, table: EnvTable<'w>) -> Solver<'w> {
+        let env_table_tag = hash_env_table(table.envs);
         Solver {
             tcx,
             w,
             table,
+            env_table_tag,
             cfg: Config::default(),
             stats: Stats::default(),
             nodes: Vec::new(),
@@ -427,8 +431,8 @@ impl<'w> Solver<'w> {
         let mut elems = [UNSET; 4];
         elems[..canon.len()].copy_from_slice(canon);
         Some(SharedKey {
-            world: self.w as *const World as usize,
-            env_ptr: if env == 0 { 0 } else { self.table.envs.as_ptr() as usize },
+            world: self.w.id.0,
+            env_tag: if env == 0 { 0 } else { self.env_table_tag },
             w0,
             env,
             krate: self.cur_krate.unwrap_or(u32::MAX),
@@ -624,6 +628,32 @@ impl<'w> Solver<'w> {
     }
 }
 
+/// Content fingerprint of an ahead-of-time param env table (`0` when empty, guaranteed non-zero otherwise).
+/// Content-based (never pointer-based) so distinct tables allocated at reused addresses never alias in `SharedGoalCache`.
+fn hash_env_table(envs: &[Vec<Clause>]) -> u64 {
+    if envs.is_empty() {
+        return 0;
+    }
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |h: u64, x: u64| (h.rotate_left(5) ^ x).wrapping_mul(K);
+    let mut h = mix(0x9E37_79B9_7F4A_7C15, envs.len() as u64);
+    for env in envs {
+        h = mix(h, env.len() as u64);
+        for &c in env {
+            match c {
+                Clause::Trait { trait_def, args } => {
+                    h = mix(h, 1u64 | ((trait_def as u64) << 1) | ((args as u64) << 33));
+                }
+                Clause::Proj { item, args, term } => {
+                    h = mix(h, ((item as u64) << 1) | ((args as u64) << 33));
+                    h = mix(h, term as u64);
+                }
+            }
+        }
+    }
+    (h ^ (h >> 29)) | 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_util::{WorldB, imp, tcx};
@@ -706,5 +736,52 @@ mod tests {
         assert_eq!((p1.ans.status, p1.ans.term), (Status::Ok, u8_ty));
         let n1 = s.normalize(opaque, 0);
         assert_eq!((n1.ans.status, n1.ans.term), (Status::Ok, u8_ty));
+    }
+
+    #[test]
+    fn shared_goal_cache_isolates_distinct_worlds_and_env_tables() {
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let args_u8 = tcx.intern_list(&[u8_ty]);
+        tcx.freeze();
+
+        // Build and drop `w1` (has impl for trait 2) in a boxed slot, then construct `w2` (no impl for trait 2)
+        // sharing the same frozen `tcx` (and its `SharedGoalCache`). Monotonic `WorldId` prevents ABA hits even when
+        // the allocator reuses `w1`'s heap address.
+        let mut wb1 = WorldB::new(
+            &[(dk::MOD, NONE, 0), (dk::TRAIT, 0, 0), (dk::TRAIT, 0, 0), (dk::IMPL, 0, 0)],
+            &[0, 1, 1, 0],
+        );
+        wb1.lang(1, lk::SIZED);
+        wb1.imp(imp(&tcx, 3, 2, u8_ty, args_u8, 0));
+        let w1 = Box::new(wb1.build());
+        let id1 = w1.id.0;
+        {
+            let mut s1 = Solver::new(&w1, tcx.clone());
+            assert_eq!(s1.eval(2, &[u8_ty], 0).ans.status, Status::Ok);
+            assert_eq!(tcx.shared_goals.len(), 1);
+        }
+        drop(w1);
+
+        let mut wb2 =
+            WorldB::new(&[(dk::MOD, NONE, 0), (dk::TRAIT, 0, 0), (dk::TRAIT, 0, 0)], &[0, 1, 1]);
+        wb2.lang(1, lk::SIZED);
+        let w2 = Box::new(wb2.build());
+        assert_ne!(id1, w2.id.0);
+        let mut s2 = Solver::new(&w2, tcx.clone());
+        assert_eq!(s2.eval(2, &[u8_ty], 0).ans.status, Status::No);
+
+        // Two distinct external `EnvTable`s over the same `World` and `env == 1` must also stay isolated even when
+        // allocated sequentially in identical slots.
+        let empty_of = FxMap::default();
+        let envs_a = vec![vec![Clause::Trait { trait_def: 2, args: args_u8 }]];
+        let mut sa = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_a, env_of: &empty_of });
+        assert_eq!(sa.eval(2, &[u8_ty], 1).ans.status, Status::Ok);
+        drop(sa);
+        drop(envs_a);
+
+        let envs_b = vec![vec![Clause::Trait { trait_def: 1, args: args_u8 }]];
+        let mut sb = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_b, env_of: &empty_of });
+        assert_eq!(sb.eval(2, &[u8_ty], 1).ans.status, Status::No);
     }
 }

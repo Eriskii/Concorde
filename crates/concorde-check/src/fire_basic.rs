@@ -8,6 +8,15 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
 use concorde_ty::solve_cpu::Status;
 
+/// Whether a fn item of header `src` reifies to a fn pointer of header `dst`: the same ABI and variadicity, and safe
+/// to `unsafe` at most (rustc's `ReifyFnPointer` + `UnsafeFnPointer`).
+fn fn_hdr_coerces(src: u32, dst: u32) -> bool {
+    use concorde_ty::consts::fnh;
+    src >> fnh::ABI_SHIFT == dst >> fnh::ABI_SHIFT
+        && (src & fnh::VARIADIC) == (dst & fnh::VARIADIC)
+        && (src & fnh::UNSAFE == 0 || dst & fnh::UNSAFE != 0)
+}
+
 impl Chk<'_> {
     /// Whether the pointer `t` (a reference, raw pointer or pointer-like ADT) points at a `dyn`, a slice or a `str`
     /// (its first type argument for an ADT).
@@ -383,11 +392,11 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         }
-        // (Off by default: `label_break_value.rs` meets it with a block whose `!` was decided early.)
         if tk_ == tk::NEVER && fk != tk::NEVER {
             // A value where `!` is expected (`fn f() -> ! { 5u8 }`): the drain does not report `!` mismatches, which
             // are coercions the other way (`Infer::fail`).
-            self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
+            self.type_err(bi, ek::MISMATCH, p.node, to, from);
+            return Fire::Done;
         }
         if fk == tk::NEVER {
             self.coerce_to.insert(p.node, p.b);
@@ -418,13 +427,25 @@ impl Chk<'_> {
             return self.coerce_to_unknown(i, from, to);
         }
         self.coerce_to.insert(p.node, p.b);
-        // pin_ergonomics: `&mut T` / `&T` to `Pin<&mut T>` / `Pin<&T>` and back, `Pin<&mut T>` to `Pin<&T>` (the same
-        // pointer: no adjustment).
-        if (fk == tk::ADT || tk_ == tk::ADT)
+        // pin_ergonomics: `Pin<&mut T>` to `Pin<&T>`, or `&[mut] T` <-> `Pin<&[mut] T>` when `T: Unpin` (never
+        // upgrading `&` to `&mut`).
+        if self.bi[bi].pin_ergonomics
+            && (fk == tk::ADT || tk_ == tk::ADT)
             && self.lang.pin != NONE
             && self.lang.pin != 0
-            && let Some((a, b)) = self.pin_coerce(from, to)
+            && let Some((a, b, need_unpin)) = self.pin_coerce(from, to)
         {
+            if need_unpin {
+                // `LANG[20] == "unpin"` (`concorde_ty::solve_cpu::consts::LANG`).
+                const LK_UNPIN_IDX: usize = 20;
+                debug_assert_eq!(concorde_ty::solve_cpu::consts::LANG[LK_UNPIN_IDX], "unpin");
+                let unpin_tr = self.w.lang_def[LK_UNPIN_IDX];
+                if unpin_tr == 0 || unpin_tr == NONE {
+                    return self.unify_coerce(from, to);
+                }
+                let l = self.s.tcx.intern_list(&[a]);
+                self.push(pk::OBLIG, bi, p.node, unpin_tr, l, 0);
+            }
             self.unify(a, b);
             return Fire::Done;
         }
@@ -461,7 +482,13 @@ impl Chk<'_> {
             }
             (tk::FN_DEF, tk::FN_PTR) => {
                 if let Some((ins, out)) = self.fn_def_sig(bi, from) {
+                    let def = self.ent(from)[1];
+                    let src = if matches!(self.w.kind(def), dk::STRUCT | dk::VARIANT) { 0 } else { self.sig_hdr(def) };
                     let head = self.s.tcx.list(self.ent(to)[1])[0];
+                    // Reifying keeps the item's own safety and ABI; only safe -> `unsafe` may change after (E0308).
+                    if !fn_hdr_coerces(src, head) {
+                        self.type_err(bi, ek::MISMATCH, p.node, to, from);
+                    }
                     let fp = self.intern_fn_ptr(head, &ins, out);
                     self.unify(fp, to);
                 }
@@ -470,7 +497,9 @@ impl Chk<'_> {
             }
             (tk::CLOSURE, tk::FN_PTR) => {
                 self.record_adj(p.node, Adj::ClosureFnPtr);
-                self.closure_to_fn_ptr(i, from, to);
+                if !self.closure_to_fn_ptr(from, to) {
+                    self.type_err(bi, ek::MISMATCH, p.node, to, from);
+                }
                 Fire::Done
             }
             // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` / `Pin<Box<[T]>>` (`Pin`'s `CoerceUnsized`).
@@ -593,7 +622,8 @@ impl Chk<'_> {
         let to = self.shallow(p.b);
         if matches!(self.ent(from)[2], 1 | 2) {
             if self.kind(to) == tk::NEVER {
-                self.type_err_off(bi, ek::MISMATCH, p.node, to, from);
+                self.type_err(bi, ek::MISMATCH, p.node, to, from);
+                return Fire::Done;
             }
             if self.is_unresolved_var(to)
                 || (!self.is_infer(to) && !matches!(self.kind(to), tk::REF | tk::REF_MUT | tk::ADT))
@@ -724,6 +754,12 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
         let m = self.kind(to) == tk::REF_MUT;
+        // `&T` never becomes `&mut T`, by any deref or unsizing (rustc's `coerce_mutbls`: E0308).
+        if m && self.kind(from) == tk::REF {
+            self.type_err(bi, ek::MISMATCH, p.node, to, from);
+            self.unify(a, b);
+            return Fire::Done;
+        }
         let (sa, sb) = (self.shallow(a), self.shallow(b));
         // Borrow operand gets sized referent as expected type (rule 780).
         if self.is_infer(sa)
@@ -876,6 +912,12 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let fk = self.kind(from);
         let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
+        // `&T` to `*mut T` (rustc's `coerce_mutbls`: E0308).
+        if fk == tk::REF && self.kind(to) == tk::PTR_MUT {
+            self.type_err(bi, ek::MISMATCH, p.node, to, from);
+            self.unify(a, b);
+            return Fire::Done;
+        }
         let (sa, sb) = (self.shallow(a), self.shallow(b));
         // `&x` to `*const dyn Tr`, `&S { .. }` to `*const S<dyn Tr>`, `&*p` to `*const [T]`: the source decides
         // first (an unsizing, not a unification: unifying made `&*p` of a `*const [u8; 2]` a `&[u8]`, whose
@@ -906,9 +948,9 @@ impl Chk<'_> {
         Fire::Done
     }
 
-    /// A pin coercion (pin_ergonomics) from `from` to `to`, each a reference or a `Pin` of one, at least one a `Pin`,
-    /// not both of the same form: the pointees `(T, U)` to unify.
-    fn pin_coerce(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
+    /// A sound `pin_ergonomics` coercion from `from` to `to`, each a reference or a `Pin` of one, at least one a
+    /// `Pin`, not both of the same form: `(pointee_a, pointee_b, needs_unpin)`. Never upgrades `&` to `&mut`.
+    fn pin_coerce(&mut self, from: u32, to: u32) -> Option<(u32, u32, bool)> {
         let pin = self.lang.pin;
         if pin == crate::ast::NONE || !matches!(self.kind(from), tk::REF | tk::REF_MUT | tk::ADT) {
             return None;
@@ -927,7 +969,10 @@ impl Chk<'_> {
         };
         let (a, pa, ma) = parts(self, from)?;
         let (b, pb, mb) = parts(self, to)?;
-        ((pa || pb) && (pa, ma) != (pb, mb)).then_some((a, b))
+        if !(pa || pb) || (pa, ma) == (pb, mb) || (!ma && mb) {
+            return None;
+        }
+        Some((a, b, pa != pb))
     }
 
     /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box): the pointees `(X, dyn ..)`.
@@ -964,7 +1009,16 @@ impl Chk<'_> {
             return false;
         }
         let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
-        tr != 0 && tr != concorde_ty::consts::NONE && self.solve_trait(bi, tr, &[rf, rt], false) == Status::Ok
+        if tr == 0 || tr == concorde_ty::consts::NONE {
+            return false;
+        }
+        // Full evaluation (not header-only selection!) so `where` clauses (`Ptr: CoerceUnsized<U>`, `T: Unsize<U>`)
+        // are proven — e.g. `Pin<&i32> -> Pin<&mut i32>` and `Box<i32> -> Box<String>` must NOT match the blanket header.
+        let prev = self.use_eval;
+        self.use_eval = true;
+        let ok = self.solve_trait(bi, tr, &[rf, rt], false) == Status::Ok;
+        self.use_eval = prev;
+        ok
     }
 
     fn unify_coerce(&mut self, from: u32, to: u32) -> Fire {
@@ -1057,7 +1111,14 @@ impl Chk<'_> {
         } else {
             self.f.lookup("core::marker::CoerceShared")
         };
-        tr != u32::MAX && self.solve_trait(bi, tr, &[from, to], false) == Status::Ok
+        if tr == u32::MAX {
+            return false;
+        }
+        let prev = self.use_eval;
+        self.use_eval = true;
+        let ok = self.solve_trait(bi, tr, &[from, to], false) == Status::Ok;
+        self.use_eval = prev;
+        ok
     }
 
     /// First type arguments `(x, y)` when `from` and `to` are instances of the same `CoerceUnsized` ADT.
@@ -1369,6 +1430,44 @@ impl Chk<'_> {
                     (lit::INT, tk::CHAR) if class == 1 => self.unify(sf, ty::UINT0),
                     _ => {}
                 }
+            }
+        }
+        // Reject casts that rustc never allows (E0054/E0604/E0605/E0606).
+        let from = self.shallow(self.ty[(base + first_op) as usize]);
+        if from != target && !self.is_infer(from) && !self.is_infer(target) {
+            let (fk, tk_) = (self.kind(from), self.kind(target));
+            let invalid = !matches!(fk, tk::NEVER | tk::ERROR)
+                && match tk_ {
+                    tk::BOOL => fk != tk::BOOL,
+                    tk::CHAR => fk != tk::CHAR && from != ty::UINT0,
+                    tk::FLOAT => !matches!(
+                        fk,
+                        tk::INT
+                            | tk::UINT
+                            | tk::FLOAT
+                            | tk::PARAM
+                            | tk::ALIAS_PROJ
+                            | tk::ALIAS_OPAQUE
+                            | tk::ALIAS_INHERENT
+                            | tk::ALIAS_FREE
+                    ),
+                    tk::PTR_MUT => fk == tk::REF,
+                    tk::FN_PTR if fk == tk::FN_DEF => {
+                        let def = self.ent(from)[1];
+                        let src =
+                            if matches!(self.w.kind(def), dk::STRUCT | dk::VARIANT) { 0 } else { self.sig_hdr(def) };
+                        let dst = self.s.tcx.list(self.ent(target)[1])[0];
+                        !fn_hdr_coerces(src, dst)
+                    }
+                    tk::FN_PTR if fk == tk::FN_PTR => {
+                        let src = self.s.tcx.list(self.ent(from)[1])[0];
+                        let dst = self.s.tcx.list(self.ent(target)[1])[0];
+                        !fn_hdr_coerces(src, dst)
+                    }
+                    _ => false,
+                };
+            if invalid {
+                self.type_err(bi, ek::MISMATCH, p.node, target, from);
             }
         }
         Fire::Done
@@ -1776,5 +1875,342 @@ mod tests {
         chk.push(crate::cx::pk::COERCE, 0, 0, safe_def, target, crate::cx::cm::ARM);
         chk.push(crate::cx::pk::COERCE, 0, 1, unsafe_def, target, crate::cx::cm::ARM);
         assert_eq!(chk.arm_lub(i0), Some(unsafe_fp));
+    }
+
+    /// P0 #3: `&T -> &mut T` and `&T -> *mut T` must be rejected; `&mut T -> &T` / `&T -> *const T` stay clean.
+    #[test]
+    fn rejects_ref_to_mut_ref_and_ref_to_mut_ptr_coercion() {
+        let mut tcx = base_tcx();
+        let i32_ty = ty::INT0 + 2;
+        let (r_imm, r_mut) = (tcx.mk(tk::REF, i32_ty, 0), tcx.mk(tk::REF_MUT, i32_ty, 0));
+        let (p_imm, p_mut) = (tcx.mk(tk::PTR_CONST, i32_ty, 0), tcx.mk(tk::PTR_MUT, i32_ty, 0));
+        let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        tcx.freeze();
+
+        let mut w = empty_world(2);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0)];
+        w.ty_of[1] = sig;
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+        let b = Ast::fn_body(1, 0, 0, |_, _, _| {});
+
+        for (from, to, expect_ok) in [
+            (r_imm, r_mut, false),
+            (r_imm, p_mut, false),
+            (r_mut, r_imm, true),
+            (r_imm, p_imm, true),
+            (r_mut, p_mut, true),
+            (r_mut, p_imm, true),
+        ] {
+            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
+            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
+            chk.run();
+            let (_, verdicts) = chk.typed_with_verdicts(false);
+            if expect_ok {
+                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
+            } else {
+                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
+            }
+        }
+    }
+
+    /// P0 #4: `pin_coerce` requires `pin_ergonomics`, never upgrades `&` to `&mut`, and requires `T: Unpin` when
+    /// wrapping or unwrapping `Pin`.
+    #[test]
+    fn pin_coerce_rejects_unsound_and_requires_unpin_and_feature() {
+        const LK_UNPIN_IDX: usize = 20;
+
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let not_unpin = tcx.mk(tk::ADT, 2, empty);
+        let is_unpin = tcx.mk(tk::ADT, 3, empty);
+        let r_nu = tcx.mk(tk::REF, not_unpin, 0);
+        let rm_nu = tcx.mk(tk::REF_MUT, not_unpin, 0);
+        let pin_r_nu = tcx.adt(1, &[r_nu]);
+        let pin_rm_nu = tcx.adt(1, &[rm_nu]);
+        let rm_iu = tcx.mk(tk::REF_MUT, is_unpin, 0);
+        let pin_rm_iu = tcx.adt(1, &[rm_iu]);
+        let unpin_args = tcx.intern_list(&[is_unpin]);
+        let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        tcx.freeze();
+
+        let simp_iu = simp_of(&tcx, is_unpin);
+        let mut w = empty_world(7);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0), // 1: Pin
+            def(dk::STRUCT, 0, 0), // 2: NotUnpin
+            def(dk::STRUCT, 0, 0), // 3: IsUnpin
+            def(dk::TRAIT, 0, 0),  // 4: Unpin
+            def(dk::IMPL, 0, 0),   // 5: impl Unpin for IsUnpin
+            def(dk::FN, 0, 0),     // 6: fn
+        ];
+        (w.gen_total[1], w.gen_own[1]) = (1, 1);
+        w.gen_total[4] = 1;
+        w.lang[4] = (LK_UNPIN_IDX + 1) as u8;
+        w.lang_def[LK_UNPIN_IDX] = 4;
+        (w.impl_trait[5], w.ty_of[5], w.ty_of[6]) = (4, is_unpin, sig);
+        w.impls.push(impl_rec(5, 4, is_unpin, simp_iu, unpin_args));
+        w.tent = vec![[4, simp_iu, 0]];
+        w.tseg[4] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        f.krate = vec![0; 7];
+        f.crate_features = vec![vec![]];
+        let b = Ast::fn_body(6, 0, 0, |_, _, _| {});
+
+        // Without `pin_ergonomics`, ALL Pin coercions must fail.
+        let mut lang = Lang::new(&f);
+        lang.pin = 1;
+        for (from, to) in [(pin_rm_nu, pin_r_nu), (pin_rm_iu, rm_iu), (rm_iu, pin_rm_iu)] {
+            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
+            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
+            chk.run();
+            assert!(matches!(chk.typed_with_verdicts(false).1[0], Verdict::TypeError(_)));
+        }
+
+        // With `pin_ergonomics`: reject `& -> &mut` and `!Unpin` unpinning/pinning; allow `Pin<&mut T> -> Pin<&T>` and `Unpin`.
+        f.crate_features = vec![vec!["pin_ergonomics".into()]];
+        let mut lang = Lang::new(&f);
+        lang.pin = 1;
+        for (from, to, expect_ok) in [
+            (pin_r_nu, rm_nu, false),     // Pin<&T> -> &mut T (mutability upgrade)
+            (r_nu, pin_rm_nu, false),     // &T -> Pin<&mut T> (mutability upgrade)
+            (pin_r_nu, pin_rm_nu, false), // Pin<&T> -> Pin<&mut T> (mutability upgrade)
+            (pin_rm_nu, rm_nu, false),    // Pin<&mut !Unpin> -> &mut !Unpin (missing Unpin)
+            (rm_nu, pin_rm_nu, false),    // &mut !Unpin -> Pin<&mut !Unpin> (missing Unpin)
+            (pin_rm_nu, pin_r_nu, true),  // Pin<&mut !Unpin> -> Pin<&!Unpin> (ReborrowPin)
+            (pin_rm_iu, rm_iu, true),     // Pin<&mut Unpin> -> &mut Unpin
+            (rm_iu, pin_rm_iu, true),     // &mut Unpin -> Pin<&mut Unpin>
+        ] {
+            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
+            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
+            chk.run();
+            let (_, verdicts) = chk.typed_with_verdicts(false);
+            if expect_ok {
+                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
+            } else {
+                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
+            }
+        }
+    }
+
+    /// P0 #5: fn-item and closure-to-fn-ptr coercions must enforce safety, ABI, variadicity, captures, and arity.
+    #[test]
+    fn rejects_unsound_fn_item_and_closure_to_fn_ptr_coercions() {
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let u8_ty = ty::UINT0;
+        let safe_fp = fn_sig(&mut tcx, &[], ty::UNIT);
+        let safe_1_fp = fn_sig(&mut tcx, &[u8_ty], ty::UNIT);
+        let unsafe_list = tcx.intern_list(&[fnh::UNSAFE, ty::UNIT]);
+        let unsafe_fp = tcx.mk(tk::FN_PTR, unsafe_list, 0);
+        let c_list = tcx.intern_list(&[1 << fnh::ABI_SHIFT, ty::UNIT]);
+        let c_fp = tcx.mk(tk::FN_PTR, c_list, 0);
+        let c_var_list = tcx.intern_list(&[(1 << fnh::ABI_SHIFT) | fnh::VARIADIC, ty::UNIT]);
+        let c_var_fp = tcx.mk(tk::FN_PTR, c_var_list, 0);
+        let safe_def = tcx.mk(tk::FN_DEF, 1, empty);
+        let unsafe_def = tcx.mk(tk::FN_DEF, 2, empty);
+        let c_def = tcx.mk(tk::FN_DEF, 3, empty);
+        let c_var_def = tcx.mk(tk::FN_DEF, 4, empty);
+        let cl_args = tcx.intern_list(&[ty::INT0, safe_fp, ty::UNIT]);
+        let cl_free = tcx.mk(tk::CLOSURE, 100, cl_args);
+        let cl_cap = tcx.mk(tk::CLOSURE, 101, cl_args);
+        tcx.freeze();
+
+        let mut w = empty_world(6);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+        ];
+        (w.ty_of[1], w.ty_of[2], w.ty_of[3], w.ty_of[4], w.ty_of[5]) = (safe_fp, unsafe_fp, c_fp, c_var_fp, safe_fp);
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+        let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
+
+        for (from, to, expect_ok) in [
+            (unsafe_def, safe_fp, false),  // unsafe fn -> safe fn
+            (c_def, safe_fp, false),       // extern "C" fn -> Rust fn
+            (c_var_def, c_fp, false),      // variadic -> non-variadic
+            (safe_def, unsafe_fp, true),   // safe fn -> unsafe fn
+            (c_def, c_fp, true),           // extern "C" fn -> extern "C" fn
+            (cl_cap, safe_fp, false),      // capturing closure -> fn()
+            (cl_free, safe_1_fp, false),   // wrong arity closure -> fn(u8)
+            (cl_free, c_fp, false),        // closure -> extern "C" fn()
+            (cl_free, safe_fp, true),      // non-capturing closure -> fn()
+            (cl_free, unsafe_fp, true),    // non-capturing closure -> unsafe fn()
+        ] {
+            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
+            chk.cl_upvars.insert(100, false);
+            chk.cl_upvars.insert(101, true);
+            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
+            chk.run();
+            let (_, verdicts) = chk.typed_with_verdicts(false);
+            if expect_ok {
+                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
+            } else {
+                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
+            }
+        }
+    }
+
+    /// P0 #6: eager unsatisfied trait bounds (`E0277`), value-to-`!` coercions, invalid casts, and unrelated errors in
+    /// bodies touching `{unsupported:}` must NOT be silently accepted.
+    #[test]
+    fn rejects_eager_oblig_value_to_never_invalid_casts_and_keeps_unrelated_errors() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::world::Pred;
+
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let u8_ty = ty::UINT0;
+        let i32_ty = ty::INT0 + 2;
+        let f64_ty = ty::FLOAT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let no_ty = tcx.mk(tk::ADT, 1, empty);
+        let tr_args = tcx.intern_list(&[p0]);
+        let req_sig = fn_sig(&mut tcx, &[p0], ty::UNIT);
+        let never_sig = fn_sig(&mut tcx, &[], ty::NEVER);
+        let unit_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        let r_i32 = tcx.mk(tk::REF, i32_ty, 0);
+        let pm_i32 = tcx.mk(tk::PTR_MUT, i32_ty, 0);
+        let pc_i32 = tcx.mk(tk::PTR_CONST, i32_ty, 0);
+        let unsup_ty = tcx.mk(tk::ERROR, 1, 0);
+        tcx.freeze();
+
+        let mut w = empty_world(6);
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: tr_args, b: 2 });
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0), // 1: No
+            def(dk::TRAIT, 0, 0),  // 2: MyTrait
+            def(dk::FN, 0, 0),     // 3: fn req<T: MyTrait>(_: T)
+            def(dk::FN, 0, 0),     // 4: fn div() -> !
+            def(dk::FN, 0, 0),     // 5: fn test()
+        ];
+        w.gen_total[2] = 1;
+        (w.gen_total[3], w.gen_own[3], w.pred_first[3], w.pred_count[3], w.ty_of[3]) = (1, 1, 0, 1, req_sig);
+        (w.ty_of[4], w.ty_of[5]) = (never_sig, unit_sig);
+        let mut f = empty_facts(&w);
+        for name in ["m", "No", "MyTrait", "req", "div", "test"] {
+            f.paths.push_child(NONE, name);
+        }
+        let lang = Lang::new(&f);
+
+        // 1. Eager E0277: `No: MyTrait` does not hold -> strict Verdict::TypeError.
+        let b_oblig = Ast::fn_body(5, 0, 0, |_, _, _| {});
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_oblig]);
+        let l = chk.s.tcx.intern_list(&[no_ty]);
+        chk.push(crate::cx::pk::OBLIG, 0, 0, 2, l, 0);
+        chk.run();
+        let (_, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "expected E0277, got {:?}", v[0]);
+
+        // 2. Value -> `!` coercion (`5u8` where `!` is expected) -> strict Verdict::TypeError.
+        let b_nev = Ast::fn_body(4, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                let n = a.lit(st, lit::INT, 5);
+                a.0.suffix[n as usize] = 0;
+            });
+        });
+        f.syms.push("u8".into());
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_nev]);
+        chk.run();
+        let (_, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(v[0], Verdict::TypeError(_)), "expected value->! TypeError, got {:?}", v[0]);
+
+        // 3. Invalid CPU casts (`bool as f64`, `i32 as bool`, `i32 as char`, `&i32 as *mut i32`) rejected; valid accepted.
+        let mut b_cast = Body { def: 5, ..Default::default() };
+        let cast_node = push(&mut b_cast, k::E_CAST, 0, 0, NONE);
+        let op_node = push(&mut b_cast, k::E_TUPLE, 0, 0, cast_node);
+        b_cast.size[cast_node as usize] = 2;
+        b_cast.size[op_node as usize] = 1;
+        for (from, to, expect_ok) in [
+            (ty::BOOL, f64_ty, false),
+            (i32_ty, ty::BOOL, false),
+            (i32_ty, ty::CHAR, false),
+            (r_i32, pm_i32, false),
+            (u8_ty, ty::CHAR, true),
+            (i32_ty, f64_ty, true),
+            (r_i32, pc_i32, true),
+        ] {
+            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_cast]);
+            chk.ty[op_node as usize] = from;
+            chk.ty[cast_node as usize] = to;
+            let idx = chk.pend.len();
+            chk.push(crate::cx::pk::CAST, 0, cast_node, to, 0, 0);
+            assert_eq!(chk.fire_cast(idx), crate::fire::Fire::Done);
+            let (_, v) = chk.typed_with_verdicts(false);
+            if expect_ok {
+                assert_eq!(v, vec![Verdict::Clean], "expected clean cast {from} as {to}");
+            } else {
+                assert!(matches!(v[0], Verdict::TypeError(_)), "expected invalid cast TypeError for {from} as {to}, got {:?}", v[0]);
+            }
+        }
+
+        // 4. Unrelated real error is NOT silenced when the same body also has an `{unsupported:}` error.
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_oblig]);
+        chk.type_err(0, crate::errors::ek::MISMATCH, 0, unsup_ty, u8_ty);
+        chk.type_err(0, crate::errors::ek::MISMATCH, 0, ty::BOOL, u8_ty);
+        let (_, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(v[0], Verdict::TypeError(_)), "unrelated error must not be silenced, got {:?}", v[0]);
+    }
+
+    /// `coerce_unsized_holds` must evaluate `where` clauses (not header-only select), so `Pin<&i32> -> Pin<&mut i32>`
+    /// cannot bypass checking via `impl<P: CoerceUnsized<U>, U> CoerceUnsized<Pin<U>> for Pin<P>`.
+    #[test]
+    fn coerce_unsized_evaluates_where_clauses_rejects_pin_ref_to_mut() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::consts::lk;
+        use concorde_ty::solve_cpu::world::Pred;
+
+        let mut tcx = base_tcx();
+        let i32_ty = ty::INT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let pin_p0 = tcx.adt(1, &[p0]);
+        let pin_p1 = tcx.adt(1, &[p1]);
+        let cu_pin_args = tcx.intern_list(&[pin_p0, pin_p1]);
+        let cu_where_args = tcx.intern_list(&[p0, p1]);
+        let r_i32 = tcx.mk(tk::REF, i32_ty, 0);
+        let rm_i32 = tcx.mk(tk::REF_MUT, i32_ty, 0);
+        let pin_r = tcx.adt(1, &[r_i32]);
+        let pin_rm = tcx.adt(1, &[rm_i32]);
+        let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        tcx.freeze();
+
+        let simp_pin = simp_of(&tcx, pin_p0);
+        let mut w = empty_world(5);
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: cu_where_args, b: 2 });
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0), // 1: Pin<P>
+            def(dk::TRAIT, 0, 0),  // 2: CoerceUnsized<U>
+            def(dk::IMPL, 0, 0),   // 3: impl<P, U> CoerceUnsized<Pin<U>> for Pin<P> where P: CoerceUnsized<U>
+            def(dk::FN, 0, 0),     // 4: fn test()
+        ];
+        (w.gen_total[1], w.gen_own[1]) = (1, 1);
+        w.gen_total[2] = 2;
+        w.lang[2] = lk::COERCE_UNSIZED as u8;
+        w.lang_def[lk::COERCE_UNSIZED as usize - 1] = 2;
+        (w.gen_total[3], w.gen_own[3], w.impl_trait[3], w.ty_of[3]) = (2, 2, 2, pin_p0);
+        (w.pred_first[3], w.pred_count[3], w.ty_of[4]) = (0, 1, sig);
+        w.impls.push(impl_rec(3, 2, pin_p0, simp_pin, cu_pin_args));
+        w.tent = vec![[2, simp_pin, 0]];
+        w.tseg[2] = [0, NONE, 1];
+
+        let f = empty_facts(&w);
+        let mut lang = Lang::new(&f);
+        lang.pin = 1;
+        let b = Ast::fn_body(4, 0, 0, |_, _, _| {});
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.push(crate::cx::pk::COERCE, 0, 0, pin_r, pin_rm, crate::cx::cm::PLAIN);
+        chk.run();
+        let (_, v) = chk.typed_with_verdicts(false);
+        assert!(matches!(v[0], Verdict::TypeError(_)), "Pin<&i32> -> Pin<&mut i32> must fail, got {:?}", v[0]);
     }
 }

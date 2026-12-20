@@ -2,11 +2,11 @@
 //! lowering via `PhaseSched`: started once the type check finishes (`start`), joined before codegen (`finish`).
 //!
 //! `CONCORDE_BORROWCK`:
-//! - unset / `silent` (default): runs borrowck across all clean bodies beside lowering and records stats/timings in
-//!   `--timings` notes without printing to stderr or failing the build (preserves `rustc` stderr parity in gate suites);
+//! - unset / `on` / `1` (default): runs borrowck on own crates (`check_all` under `--keep-going` /
+//!   `CONCORDE_BORROWCK_ALL=1`), prints user-crate errors and fails the build (exit 1);
 //! - `report`: prints user-crate errors to stderr with a warning without failing the build;
-//! - `on` / `1`: prints user-crate errors and fails the build;
-//! - `off` / `0`: skips borrowck.
+//! - `silent`: runs borrowck and records stats/timings in `--timings` notes without printing or failing;
+//! - `off` / `0`: skips borrowck (same as `--no-borrowck`).
 //!
 //! Other knobs: `CONCORDE_BORROWCK_THREADS` (default `cpu_threads / 4` clamped to `2..=6`),
 //! `CONCORDE_BORROWCK_SHOW=<def path part>`, `CONCORDE_BORROWCK_LIST=<file>`, `CONCORDE_BORROWCK_REPEAT=N`.
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Off,
     Silent,
@@ -31,13 +31,20 @@ pub(crate) enum Mode {
     On,
 }
 
-pub(crate) fn mode() -> Mode {
-    match std::env::var("CONCORDE_BORROWCK").as_deref() {
-        Ok("0" | "off") => Mode::Off,
-        Ok("on" | "1") => Mode::On,
-        Ok("report") => Mode::Report,
-        _ => Mode::Silent,
+fn mode_from(val: Option<&str>, keep_going: bool) -> Mode {
+    match val {
+        Some("0" | "off") => Mode::Off,
+        Some("silent") => Mode::Silent,
+        Some("report") => Mode::Report,
+        Some("1" | "on") => Mode::On,
+        _ if keep_going => Mode::Report,
+        _ => Mode::On,
     }
+}
+
+pub(crate) fn mode(keep_going: bool) -> Mode {
+    let v = std::env::var("CONCORDE_BORROWCK").ok();
+    mode_from(v.as_deref(), keep_going)
 }
 
 /// Whether borrow checking runs across all linked crates (including `std` and registry crates) instead of only `own`
@@ -121,7 +128,7 @@ pub(crate) fn start(
     dump: &concorde_ty::dump::Dump<'_>,
     own: Vec<u32>,
 ) -> (Option<Running>, Vec<Arc<TypedBody>>) {
-    let mode = mode();
+    let mode = mode(cfg.keep_going);
     if mode == Mode::Off {
         return (None, ordered);
     }
@@ -329,7 +336,7 @@ pub(crate) fn finish(
 
 #[cfg(test)]
 mod tests {
-    use super::check_all_bodies_with;
+    use super::{Mode, check_all_bodies_with, mode_from};
 
     #[test]
     fn borrowck_defaults_to_own_crates_unless_keep_going_or_env_all() {
@@ -337,5 +344,18 @@ mod tests {
         assert!(check_all_bodies_with(true, false));
         assert!(check_all_bodies_with(false, true));
         assert!(check_all_bodies_with(true, true));
+    }
+
+    #[test]
+    fn borrowck_mode_defaults_on_with_explicit_opt_outs() {
+        assert_eq!(mode_from(None, false), Mode::On);
+        assert_eq!(mode_from(Some("1"), false), Mode::On);
+        assert_eq!(mode_from(Some("on"), false), Mode::On);
+        assert_eq!(mode_from(Some("0"), false), Mode::Off);
+        assert_eq!(mode_from(Some("off"), false), Mode::Off);
+        assert_eq!(mode_from(Some("report"), false), Mode::Report);
+        assert_eq!(mode_from(Some("silent"), false), Mode::Silent);
+        assert_eq!(mode_from(None, true), Mode::Report);
+        assert_eq!(mode_from(Some("1"), true), Mode::On);
     }
 }

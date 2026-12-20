@@ -745,6 +745,43 @@ impl<'m> Interp<'m> {
                 self.s.x[0] = r as u64;
                 self.s.x[1] = (r >> 64) as u64;
             }
+            "___floattisf" | "__floattisf" | "___floattidf" | "__floattidf"
+            | "___floatuntisf" | "__floatuntisf" | "___floatuntidf" | "__floatuntidf" => {
+                let a = self.s.x[0] as u128 | (self.s.x[1] as u128) << 64;
+                self.s.f[0] = match name.trim_start_matches('_') {
+                    "floattisf" => (a as i128 as f32).to_bits() as u64,
+                    "floattidf" => (a as i128 as f64).to_bits(),
+                    "floatuntisf" => (a as f32).to_bits() as u64,
+                    _ => (a as f64).to_bits(),
+                };
+            }
+            "___fixsfti" | "__fixsfti" | "___fixdfti" | "__fixdfti"
+            | "___fixunssfti" | "__fixunssfti" | "___fixunsdfti" | "__fixunsdfti" => {
+                let r: u128 = match name.trim_start_matches('_') {
+                    "fixsfti" => (f32::from_bits(self.s.f[0] as u32) as i128) as u128,
+                    "fixdfti" => (f64::from_bits(self.s.f[0]) as i128) as u128,
+                    "fixunssfti" => f32::from_bits(self.s.f[0] as u32) as u128,
+                    _ => f64::from_bits(self.s.f[0]) as u128,
+                };
+                self.s.x[0] = r as u64;
+                self.s.x[1] = (r >> 64) as u64;
+            }
+            "_fmodf" | "fmodf" => {
+                let r = f32::from_bits(self.s.f[0] as u32) % f32::from_bits(self.s.f[1] as u32);
+                self.s.f[0] = r.to_bits() as u64;
+            }
+            "_fmod" | "fmod" => {
+                let r = f64::from_bits(self.s.f[0]) % f64::from_bits(self.s.f[1]);
+                self.s.f[0] = r.to_bits();
+            }
+            "___powisf2" | "__powisf2" => {
+                let r = f32::from_bits(self.s.f[0] as u32).powi(self.s.x[0] as i32);
+                self.s.f[0] = r.to_bits() as u64;
+            }
+            "___powidf2" | "__powidf2" => {
+                let r = f64::from_bits(self.s.f[0]).powi(self.s.x[0] as i32);
+                self.s.f[0] = r.to_bits();
+            }
             // Const evaluation's own intrinsics (lowered so only in a scratch module: `Fx::ceval_intrinsic`).
             "#const_allocate" => {
                 let (size, align) = (a0, a1);

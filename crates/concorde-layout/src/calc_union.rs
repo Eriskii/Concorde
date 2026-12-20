@@ -5,6 +5,7 @@ use crate::data::*;
 use crate::repr::*;
 
 pub fn layout_of_union(repr: &Repr, fields: &[L]) -> R<Layout> {
+    repr.validate()?;
     let mut align = if repr.pack.is_some() { 1 } else { AGGREGATE_ALIGN };
     let mut max_repr_align = repr.align;
     // `Err(())` once the non-ZST fields disagree on their representation (or repr(C) forbids the optimization).

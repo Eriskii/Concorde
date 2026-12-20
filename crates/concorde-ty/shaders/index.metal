@@ -206,7 +206,8 @@ TY_INLINE bool header_ge(device const uint4* ents, device const uint* pool, uint
     uint sp[64], st[64];
     uint top = 0u;
     uint len = pool[pat - 1u];
-    for (uint k = 0u; k < len && top < 64u; k++) { sp[top] = pool[pat + k]; st[top] = pool[tgt + k]; top++; }  // fuel: bounded
+    if (len > 64u) return false;
+    for (uint k = 0u; k < len; k++) { sp[top] = pool[pat + k]; st[top] = pool[tgt + k]; top++; }  // fuel: bounded (len <= 64)
     for (uint f = 0u; top > 0u;) {
         FUEL_STEP(fu, f, MATCH);
         top--;
@@ -215,7 +216,7 @@ TY_INLINE bool header_ge(device const uint4* ents, device const uint* pool, uint
         if (((p ^ t) & CONST_TAG) != 0u) return false;
         if ((p & CONST_TAG) != 0u) {
             uint pc = p & ~CONST_TAG;
-            if (pool[pc] != CK_PARAM) return false;
+            if (pc == 0u || pool[pc - 1u] < 2u || pool[pc] != CK_PARAM) return false;
             uint idx = pool[pc + 1u];
             if (idx >= 16u) return false;
             if (binds[idx] == UNSET) binds[idx] = t; else if (binds[idx] != t) return false;
@@ -244,8 +245,11 @@ TY_INLINE bool header_ge(device const uint4* ents, device const uint* pool, uint
                 uint tl = (te.x == TK_TUPLE || te.x == TK_FN_PTR) ? te.y : te.z;
                 if ((pe.x == TK_ADT || pe.x == TK_ALIAS_PROJ) && pe.y != te.y) return false;
                 uint m = pool[pl - 1u];
-                if (m != pool[tl - 1u] || top + m > 64u) return false;
-                for (uint k = 0u; k < m; k++) { sp[top] = pool[pl + k]; st[top] = pool[tl + k]; top++; }  // fuel: bounded (top + m <= 64)
+                uint start = (pe.x == TK_FN_PTR) ? 1u : 0u;
+                if (m != pool[tl - 1u] || m < start) return false;
+                if (pe.x == TK_FN_PTR && (pe.z != te.z || pool[pl] != pool[tl])) return false;
+                if (top + (m - start) > 64u) return false;
+                for (uint k = start; k < m; k++) { sp[top] = pool[pl + k]; st[top] = pool[tl + k]; top++; }  // fuel: bounded (top + m <= 64)
                 break;
             }
             default: return false;

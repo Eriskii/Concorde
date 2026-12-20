@@ -83,8 +83,10 @@ const DF_1_PIE: u64 = 0x0800_0000;
 
 const R_AARCH64_GLOB_DAT: u64 = 1025;
 const R_AARCH64_RELATIVE: u64 = 1027;
+const R_AARCH64_TLSDESC: u64 = 1031;
 const R_X86_64_GLOB_DAT: u64 = 6;
 const R_X86_64_RELATIVE: u64 = 8;
+const R_X86_64_TLSDESC: u64 = 36;
 
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
@@ -135,6 +137,13 @@ impl ElfArch {
         match self {
             ElfArch::Aarch64 => R_AARCH64_RELATIVE,
             ElfArch::X86_64 => R_X86_64_RELATIVE,
+        }
+    }
+
+    const fn rel_tlsdesc(self) -> u64 {
+        match self {
+            ElfArch::Aarch64 => R_AARCH64_TLSDESC,
+            ElfArch::X86_64 => R_X86_64_TLSDESC,
         }
     }
 }
@@ -226,7 +235,7 @@ fn gnu_hash(name: &[u8]) -> u32 {
     h
 }
 
-/// RAII guard restoring `OP_TLSADDR` ops rewritten for ELF Local-Exec TLS back to their original `ModuleBuf` form.
+/// RAII guard restoring `OP_TLSADDR` ops rewritten for ELF TLS (Local-Exec or `.so` TLSDESC) back to their original `ModuleBuf` form.
 struct TlsRestoreGuard<'a> {
     m: &'a mut ModuleBuf,
     saved: Vec<(usize, Op)>,
@@ -259,6 +268,70 @@ impl<'a> TlsRestoreGuard<'a> {
             }
         }
         TlsRestoreGuard { m, saved }
+    }
+
+    /// Lower Darwin `OP_TLSADDR` (`flags&7==0`, `a=tlv_idx`) to ELF `.so` TLSDESC (`flags&7==3`, `a=got_slot`),
+    /// allocating one 16-byte (2-slot) `.got` descriptor per live TLV starting at `first_got_slot`.
+    /// Returns `(guard, descriptors)` where each descriptor is `(got_slot, offset_in_module_tls_block)`.
+    fn lower_tlsdesc(
+        m: &'a mut ModuleBuf,
+        owned_funcs: Option<&Funcs>,
+        dead_strip: bool,
+        tdata_size: u32,
+        first_got_slot: usize,
+    ) -> (Self, Vec<(usize, u32)>) {
+        let n = m.n_ops;
+        let n_tlvs = m.tlvs.len();
+        let mut live = vec![false; n_tlvs];
+        {
+            let fs = if dead_strip { owned_funcs.or(m.strip_plan.as_deref()) } else { None };
+            let ops = &m.ops.as_slice()[..n];
+            if let Some(f) = fs
+                && f.tlv_live.len() == n_tlvs
+            {
+                live.copy_from_slice(&f.tlv_live);
+                let pre = f.starts.first().map_or(n, |&s| (s as usize).min(n));
+                for op in &ops[..pre] {
+                    if op.code == OP_TLSADDR && (op.flags & 7) == 0 && (op.a as usize) < n_tlvs {
+                        live[op.a as usize] = true;
+                    }
+                }
+            } else {
+                for op in ops {
+                    if op.code == OP_TLSADDR && (op.flags & 7) == 0 && (op.a as usize) < n_tlvs {
+                        live[op.a as usize] = true;
+                    }
+                }
+            }
+        }
+
+        let mut slot_of: Vec<Option<usize>> = vec![None; n_tlvs];
+        let mut descs: Vec<(usize, u32)> = Vec::new();
+        let mut next_slot = first_got_slot;
+        for (i, t) in m.tlvs.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            let off = if t.zero { tdata_size + t.off } else { t.off };
+            slot_of[i] = Some(next_slot);
+            descs.push((next_slot, off));
+            next_slot += 2;
+        }
+
+        let mut saved = Vec::new();
+        if !descs.is_empty() {
+            let ops = &mut m.ops.as_mut_slice()[..n];
+            for (i, op) in ops.iter_mut().enumerate() {
+                if op.code == OP_TLSADDR && (op.flags & 7) == 0 {
+                    if let Some(&Some(slot)) = slot_of.get(op.a as usize) {
+                        saved.push((i, *op));
+                        op.flags = (op.flags & !7) | 3;
+                        op.a = slot as u32;
+                    }
+                }
+            }
+        }
+        (TlsRestoreGuard { m, saved }, descs)
     }
 }
 
@@ -946,8 +1019,14 @@ fn compile_inner(
     let tbss_size = align16(m.tbss_len);
     let has_tls = !m.tlvs.is_empty() || tdata_size > 0 || tbss_size > 0;
 
-    // 2. Lower Darwin OP_TLSADDR (flags=0, a=tlv_idx) -> Linux Local-Exec OP_TLSADDR (flags=1/2, a=tpoff).
-    let tls_guard = TlsRestoreGuard::lower_local_exec(m, cfg.arch, tdata_size, tbss_size);
+    // 2. Lower Darwin OP_TLSADDR (flags=0, a=tlv_idx) -> Linux Local-Exec (executables, flags=1/2, a=tpoff)
+    //    or ELF TLSDESC (SharedLib `.so`, flags=3, a=got_slot of 16-byte descriptor).
+    let (tls_guard, tlsdesc_entries) = if is_shared {
+        let first_got_slot = m.imports.len();
+        TlsRestoreGuard::lower_tlsdesc(m, owned_funcs.as_ref(), cfg.dead_strip, tdata_size, first_got_slot)
+    } else {
+        (TlsRestoreGuard::lower_local_exec(m, cfg.arch, tdata_size, tbss_size), Vec::new())
+    };
     let m: &ModuleBuf = tls_guard.m;
     let fr: Option<&Funcs> = if cfg.dead_strip { owned_funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
     if let Some(f) = fr {
@@ -1130,14 +1209,14 @@ fn compile_inner(
     let has_linked = !linked.is_empty();
 
     let mut dynstr = StrTab::new();
-    // Map GOT slot index `i` -> dynsym index (`0` if unused/dead or statically resolved by `elf_link`).
-    let mut got_dynsym: Vec<u32> = vec![0; m.imports.len()];
+    let mut got_slots: usize = m.imports.len() + 2 * tlsdesc_entries.len();
+    // Map GOT slot index `i` -> dynsym index (`0` if unused/dead, TLSDESC descriptor, or statically resolved by `elf_link`).
+    let mut got_dynsym: Vec<u32> = vec![0; got_slots];
     // GOT slots resolved statically to a linked `.a`, Concorde export, `__dso_handle`, or musl `_Unwind_*` stub.
     let mut got_static: Vec<(usize, String)> = Vec::new();
     let mut got_slot_of: FxMap<String, usize> = FxMap::default();
     let mut imp_sym_names: Vec<u32> = Vec::new(); // dynstr offsets for undefined dynsym entries `1..`
     let mut lsm_got_slot: usize = 0;
-    let mut got_slots: usize = m.imports.len();
     let mut needed_offs: Vec<u32> = Vec::new();
     let mut soname_off: u32 = 0;
     let mut need_dso_handle = false;
@@ -1298,6 +1377,7 @@ fn compile_inner(
     let dynstr_size = if is_dyn { dynstr.bytes.len() } else { 0 };
 
     let n_glob_dat = if is_dyn { got_dynsym.iter().filter(|&&s| s != 0).count() } else { 0 };
+    let n_tlsdesc = if is_dyn { tlsdesc_entries.len() } else { 0 };
     let n_relative = if is_dyn {
         data_relocs.len()
             + tdata_relocs.len()
@@ -1307,7 +1387,7 @@ fn compile_inner(
     } else {
         0
     };
-    let n_relas = n_relative + n_glob_dat;
+    let n_relas = n_relative + n_glob_dat + n_tlsdesc;
     let rela_size = n_relas * RELA_SIZE as usize;
 
     // Count dynamic entries for `.dynamic`.
@@ -1406,7 +1486,7 @@ fn compile_inner(
     };
 
     // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data (+ ext_data [+ __dso_handle]) [+ .bss] ---
-    let rw_off = align_up(text_off + text_size, seg_align);
+    let rw_off = align_up(text_off + text_size.max(4), seg_align);
     let mut rw_cur = rw_off;
 
     let tdata_off = align_up(rw_cur, TLS_ALIGN as u64);
@@ -1976,6 +2056,10 @@ fn compile_inner(
             if sym_idx != 0 {
                 push_rela(out, &mut r_at, got_vaddr + 8 * slot as u64, sym_idx, cfg.arch.rel_glob_dat(), 0);
             }
+        }
+        let rel_tlsdesc = cfg.arch.rel_tlsdesc();
+        for &(slot, tls_off) in &tlsdesc_entries {
+            push_rela(out, &mut r_at, got_vaddr + 8 * slot as u64, 0, rel_tlsdesc, tls_off as i64);
         }
         debug_assert_eq!(r_at, rela_off as usize + rela_size);
     }

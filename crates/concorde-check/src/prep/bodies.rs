@@ -866,7 +866,202 @@ fn resolve_bodies(
             }
         }
     }
+    let t = Instant::now();
+    resolve_block_scoped_paths(w, dump, sworld, bodies)?;
+    tm.push(("resolve: block scoped paths of local sig consts [gpu]", ms(t)));
     Ok((q1.len() + q2.len(), unresolved))
+}
+
+/// Paths in a signature anonymous const whose item is declared inside a body (`struct S([u8; N]);` inside a fn)
+/// are resolved by the query sets in the module only. Rustc also has the enclosing block's items and `use`s in
+/// scope there; this adds them for the synthetic sig-const body, whose owner def's AST node is inside the block.
+fn resolve_block_scoped_paths(
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    sworld: &SWorld,
+    bodies: &mut [Body],
+) -> Result<(), String> {
+    use crate::ast::NONE;
+    use concorde_lex::sym;
+    use concorde_resolve::consts::{NS_TYPE, seg};
+    use concorde_syntax::ast as syn;
+    let ast = &w.corpus.parsed.ast;
+    let (head, parent, size, payload) =
+        (ast.head.as_slice(), ast.parent.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
+    let kind = |n: u32| syn::kind_of(head[n as usize]);
+    let flags = |n: u32| syn::flags_of(head[n as usize]);
+    for b in bodies.iter_mut().filter(|b| b.sig_len != 0) {
+        let Some(owner) = dump.defs.get(b.def as usize) else { continue };
+        let on = owner.node;
+        if on == NONE || on as usize >= head.len() {
+            continue;
+        }
+        // Enclosing blocks of the item declaring the const (stop at that item's fn/const/static boundary).
+        let mut blocks = Vec::new();
+        let mut q = parent[on as usize];
+        let mut guard = 0;
+        while q != NONE && guard < 128 {
+            guard += 1;
+            let kd = kind(q);
+            if kd == k::E_BLOCK {
+                blocks.push(q);
+            } else if matches!(kd, k::FN | k::CONST | k::STATIC | k::FILE | k::MOD) {
+                break;
+            }
+            q = parent[q as usize];
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        let scope = owner.module;
+        let mut bindings: FxMap<(u32, u32), u32> = FxMap::default();
+        let mut queries: Vec<Query> = Vec::new();
+        let mut qbind: Vec<(Option<u32>, u32)> = Vec::new(); // (binding name, ns)
+        // Outer blocks first; inner blocks override.
+        for &blk in blocks.iter().rev() {
+            let end = blk.wrapping_add(size[blk as usize]);
+            let mut c = blk + 1;
+            while c < end {
+                let kd = kind(c);
+                if kd == k::USE {
+                    // Every non-group `USE_TREE` in the use item is one imported path.
+                    let uend = c.wrapping_add(size[c as usize]);
+                    for leaf in c + 1..uend {
+                        if kind(leaf) != k::USE_TREE || flags(leaf) & k::F_GROUP != 0 {
+                            continue;
+                        }
+                        let mut chain = Vec::with_capacity(8);
+                        let mut t = leaf;
+                        for _ in 0..32 {
+                            chain.push(t);
+                            let p = parent[t as usize];
+                            if p == NONE || kind(p) != k::USE_TREE {
+                                break;
+                            }
+                            t = p;
+                        }
+                        let global = flags(*chain.last().unwrap()) & k::F_GLOBAL != 0;
+                        let mut raw = Vec::new();
+                        for &tn in chain.iter().rev() {
+                            let te = tn.wrapping_add(size[tn as usize]);
+                            let mut cc = tn + 1;
+                            while cc < te {
+                                if kind(cc) == k::PATH_SEG {
+                                    raw.push(payload[cc as usize]);
+                                }
+                                cc += size[cc as usize].max(1);
+                            }
+                        }
+                        let glob = flags(leaf) & k::F_GLOB != 0;
+                        if !glob && raw.last() == Some(&sym::KW_SELF_LOWER) {
+                            raw.pop();
+                        }
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        let alias = payload[leaf as usize];
+                        let bind = if alias != NONE && alias != sym::UNDERSCORE {
+                            Some(alias)
+                        } else if glob {
+                            None
+                        } else {
+                            raw.last().copied()
+                        };
+                        let mut segs = Vec::with_capacity(raw.len() + 1);
+                        if global {
+                            segs.push(seg::ROOT);
+                        }
+                        for &s in &raw {
+                            segs.push(match s {
+                                sym::KW_CRATE => seg::CRATE,
+                                sym::KW_SELF_LOWER => seg::SELF_MOD,
+                                sym::KW_SUPER => seg::SUPER,
+                                sym::KW_SELF_UPPER => seg::SELF_TY,
+                                s => s,
+                            });
+                        }
+                        for ns in [NS_TYPE, NS_VALUE] {
+                            queries.push(Query { segs: segs.clone(), scope, def: b.def, ns });
+                            qbind.push((bind, ns));
+                        }
+                    }
+                } else if kd != k::E_BLOCK {
+                    if let Some(d) = dump.def_of(c) {
+                        let name = dump.defs[d as usize].name;
+                        if name != NONE {
+                            let dk_ = sworld.kind(d);
+                            let ty = matches!(
+                                dk_,
+                                dk::STRUCT
+                                    | dk::UNION
+                                    | dk::ENUM
+                                    | dk::TRAIT
+                                    | dk::TRAIT_ALIAS
+                                    | dk::TY_ALIAS
+                                    | dk::FOREIGN_TY
+                                    | dk::ASSOC_TY
+                                    | dk::MOD
+                                    | dk::EXTERN_CRATE
+                            );
+                            let val = matches!(
+                                dk_,
+                                dk::STRUCT | dk::UNION | dk::VARIANT | dk::FN | dk::CONST | dk::STATIC
+                            );
+                            if ty {
+                                bindings.insert((name, NS_TYPE), res::def(d));
+                            }
+                            if val {
+                                bindings.insert((name, NS_VALUE), res::def(d));
+                            }
+                        }
+                    }
+                }
+                c += size[c as usize].max(1);
+            }
+        }
+        if !queries.is_empty() {
+            let rs = query_chunked(w, &queries)?;
+            for (&(bind, ns), r) in qbind.iter().zip(rs.iter()) {
+                if let Some(bind) = bind
+                    && r.rest == 0
+                    && res::class(r.res) == res::DEF
+                {
+                    bindings.insert((bind, ns), r.res);
+                }
+            }
+        }
+        if bindings.is_empty() {
+            continue;
+        }
+        for n in 1..b.len() as u32 {
+            let kd = b.kind[n as usize];
+            let ns = match kd {
+                k::TY_PATH | k::TRAIT_BOUND => NS_TYPE,
+                k::E_PATH | k::PAT_PATH => NS_VALUE,
+                k::PAT_IDENT => NS_VALUE,
+                _ => continue,
+            };
+            let cur = b.res[n as usize];
+            if cur != 0 && res::class(cur) != res::ERR {
+                continue;
+            }
+            let name = if kd == k::PAT_IDENT {
+                b.payload[n as usize]
+            } else {
+                let mut segs = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG);
+                let (Some(s), None) = (segs.next(), segs.next()) else { continue };
+                b.payload[s as usize]
+            };
+            if name == NONE || name >= seg::SPECIAL {
+                continue;
+            }
+            if let Some(&r) = bindings.get(&(name, ns)) {
+                b.res[n as usize] = r;
+                b.rest[n as usize] = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `items`: `(crate name, oracle items.txt text)` for the impl numbering; `strip`: the rust-src prefix to remove from

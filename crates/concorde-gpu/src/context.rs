@@ -181,6 +181,12 @@ impl CommandBatch {
         );
     }
 
+    /// Dispatch `total_threads` threads for a kernel that loops over the whole grid with a grid-size stride, clamped
+    /// to the device's maximum workgroup count. Metal has no workgroup limit here, so this is `dispatch_threads`.
+    pub fn dispatch_threads_strided(&self, total_threads: usize, tg_size: usize) {
+        self.dispatch_threads(total_threads, tg_size);
+    }
+
     /// Dispatch exact number of threadgroups (for block scans / threadgroup-cooperative kernels). Does nothing for
     /// 0 groups.
     pub fn dispatch_threadgroups(&self, num_groups: usize, tg_size: usize) {

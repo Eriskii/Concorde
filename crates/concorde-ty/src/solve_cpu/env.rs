@@ -279,7 +279,10 @@ impl Solver<'_> {
     fn add_item_bounds_seen(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
         let mut i = 0;
         let mut targs_buf: Vec<u32> = Vec::new();
-        while i < clauses.len() && clauses.len() < MAX_ENV_CLAUSES {
+        // Every trait clause the def starts with must have its associated-type bounds added, even when another
+        // generic parameter's trait (e.g. `S: fearless_simd::Simd`) expands past the transitive clause cap.
+        let initial = clauses.len();
+        while i < clauses.len() && (i < initial || clauses.len() < MAX_ENV_CLAUSES) {
             let Clause::Trait { trait_def, args } = clauses[i] else {
                 i += 1;
                 continue;

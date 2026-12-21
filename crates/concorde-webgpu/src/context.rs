@@ -21,6 +21,7 @@ use crate::buffer::GpuBuffer;
 
 /// A lazily built compute pipeline and its default bind group layout.
 pub struct PipelineEntry {
+    pub(crate) name: String,
     pub(crate) pipeline: wgpu::ComputePipeline,
     pub(crate) layout: wgpu::BindGroupLayout,
     /// True for dynamically registered stage kernels that address buffers through a byte-offset table at
@@ -328,7 +329,7 @@ impl WebGpuContext {
             return Err(format!("failed to build WebGPU kernel '{name}': {err}"));
         }
         let layout = pipeline.get_bind_group_layout(0);
-        let entry = Rc::new(PipelineEntry { pipeline, layout, offset_table, writable });
+        let entry = Rc::new(PipelineEntry { name: name.to_string(), pipeline, layout, offset_table, writable });
         self.pipelines.borrow_mut().insert(name.to_string(), entry.clone());
         Ok(entry)
     }
@@ -673,16 +674,19 @@ impl CommandBatch {
 
     /// Dispatch `num_groups` workgroups. `tg_size` is checked against the pipeline's workgroup size by wgpu and kept
     /// in the signature to mirror the Metal runtime.
-    pub fn dispatch_threadgroups(&self, num_groups: usize, _tg_size: usize) -> Result<(), String> {
+    pub fn dispatch_threadgroups(&self, num_groups: usize, tg_size: usize) -> Result<(), String> {
         if num_groups == 0 {
             self.bindings.borrow_mut().clear();
             return Ok(());
         }
+        let entry = self.pipeline.borrow().clone().ok_or("no pipeline bound")?;
         let max = self.limits.max_compute_workgroups_per_dimension as usize;
         if num_groups > max {
-            return Err(format!("dispatch needs {num_groups} workgroups, WebGPU limit is {max} per dimension"));
+            return Err(format!(
+                "dispatch of kernel '{}' needs {num_groups} workgroups of {tg_size} threads, WebGPU limit is {max} per dimension",
+                entry.name
+            ));
         }
-        let entry = self.pipeline.borrow().clone().ok_or("no pipeline bound")?;
         let group = self.build_bind_group(&entry);
         let mut pass = self.pass.borrow_mut();
         let pass = pass.as_mut().ok_or("batch already committed")?;
@@ -724,6 +728,18 @@ impl CommandBatch {
         }
         let tg = tg_size.min(total_threads).max(1);
         let groups = total_threads.div_ceil(tg);
+        self.dispatch_threadgroups(groups, tg)
+    }
+
+    /// Dispatch `total_threads` for a kernel that strides over the grid (`num_workgroups.x * workgroup_size`),
+    /// clamping the grid to `max_compute_workgroups_per_dimension` so large tables fit WebGPU's 1D limit.
+    pub fn dispatch_threads_strided(&self, total_threads: usize, tg_size: usize) -> Result<(), String> {
+        if total_threads == 0 {
+            return Ok(());
+        }
+        let tg = tg_size.min(total_threads).max(1);
+        let max = self.limits.max_compute_workgroups_per_dimension as usize;
+        let groups = total_threads.div_ceil(tg).min(max);
         self.dispatch_threadgroups(groups, tg)
     }
 

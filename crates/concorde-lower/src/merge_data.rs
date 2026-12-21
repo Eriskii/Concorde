@@ -547,12 +547,24 @@ pub fn layout(
 }
 
 /// The shards' imports merged by name into `imports` (the base's), new ones in name order; returns the merged id of
-/// each shard's imports.
-pub fn imports(imports: &mut Vec<String>, base: &Base, shards: &[Appendix]) -> Vec<Vec<u32>> {
+/// each shard's imports. Weak-import names from all shards are likewise merged into `weak_imports`.
+pub fn imports(
+    imports: &mut Vec<String>,
+    weak_imports: &mut Vec<String>,
+    base: &Base,
+    shards: &[Appendix],
+) -> Vec<Vec<u32>> {
     let mut names: Vec<&str> =
         shards.iter().flat_map(|sh| sh.m.imports[base.imports..].iter().map(|s| s.as_str())).collect();
     names.sort_unstable();
     names.dedup();
+    for sh in shards {
+        for n in &sh.m.weak_imports {
+            if !weak_imports.iter().any(|w| w == n) {
+                weak_imports.push(n.clone());
+            }
+        }
+    }
     let known: FxMap<&str, u32> = imports.iter().enumerate().map(|(i, n)| (n.as_str(), i as u32)).collect();
     let mut ids: FxMap<&str, u32> = FxMap::default();
     let mut added = vec![];

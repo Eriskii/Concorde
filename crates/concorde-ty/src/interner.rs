@@ -279,7 +279,7 @@ impl Interner {
         batch.set_buffer(2, &self.l_tab);
         batch.set_buffer(3, &self.l_min);
         batch.set_bytes(4, &self.params);
-        batch.dispatch_threads(self.ty_tab.len().max(self.l_tab.len()), 256);
+        batch.dispatch_threads_strided(self.ty_tab.len().max(self.l_tab.len()), 256);
         let seeds = crate::header::preseeded();
         assert!(seeds.len() <= 64);
         let mut seed_arr = [[0u32; 4]; 64];

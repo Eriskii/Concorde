@@ -136,15 +136,25 @@ fn scan_block4(v: vec4<u32>, base: u32, n: u32, tg_id: u32, lid: u32) {
 @group(0) @binding(4) var<storage, read> g_p: array<u32>;
 
 @compute @workgroup_size(256)
-fn ty_tab_init(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i <= ld_g_p(0)) {
-        st_g_ty_tab(i, EMPTY_REF);
-        st_g_ty_min(i, EMPTY_REF);
-    }
-    if (i <= ld_g_p(2)) {
-        st_g_l_tab(i, EMPTY_REF);
-        st_g_l_min(i, EMPTY_REF);
+fn ty_tab_init(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let ty_mask = ld_g_p(0);
+    let l_mask = ld_g_p(2);
+    let mask = max(ty_mask, l_mask);
+    let stride = nw.x * 256u;
+    var i = gid.x;
+    loop {
+        if (!(i <= mask)) {
+            break;
+        }
+        if (i <= ty_mask) {
+            st_g_ty_tab(i, EMPTY_REF);
+            st_g_ty_min(i, EMPTY_REF);
+        }
+        if (i <= l_mask) {
+            st_g_l_tab(i, EMPTY_REF);
+            st_g_l_min(i, EMPTY_REF);
+        }
+        i = i + stride;
     }
 }
 

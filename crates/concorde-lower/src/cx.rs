@@ -1527,6 +1527,17 @@ impl<'a> Cx<'a> {
         }
         m.import(&format!("{prefix}{sym}"))
     }
+
+    /// Like [`Self::import_c`] for an `extern_weak` symbol: ELF marks it `STB_WEAK`, so an absent definition resolves
+    /// to zero instead of failing the dynamic loader.
+    #[inline]
+    pub(crate) fn import_c_weak(&self, m: &mut ModuleBuf, sym: &str) -> concorde_codegen::ir::Import {
+        let name = match sym.strip_prefix('\x01') {
+            Some(raw) => raw.to_string(),
+            None => format!("{}{}", self.target.sym_prefix, sym),
+        };
+        m.import_weak(&name)
+    }
 }
 
 /// Formats a Rust `#[export_name]` / `#[link_name]` / C symbol for `prefix` (`"_"` on Mach-O, `""` on ELF): LLVM's

@@ -334,12 +334,7 @@ fn merge_inner<T: Send>(
             return Err("lowering shards: a shard added thread-locals (the merge does not place them)".into());
         }
     }
-    let imports = crate::merge_data::imports(&mut out.imports, &base, shards);
-    if shards.iter().any(|sh| sh.m.weak_imports.len() > out.weak_imports.len()) {
-        out.weak_imports.extend(shards.iter().flat_map(|sh| sh.m.weak_imports.iter().cloned()));
-        out.weak_imports.sort_unstable();
-        out.weak_imports.dedup();
-    }
+    let imports = crate::merge_data::imports(&mut out.imports, &mut out.weak_imports, &base, shards);
     // The imports are final: whether the system has them is asked now, beside the rest of the merge.
     let missing = import_check.map(|f| {
         let names = out.imports.clone();

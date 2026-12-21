@@ -454,11 +454,41 @@ impl<'w> Chk<'w> {
                 self.set_body_krate(self.body_of(o));
             }
             let ra = self.resolve(a);
+            let rb = self.resolve(b);
+            // Equal projections of the same associated item (`<M::O as Mode>::Output<T>` and `...::Output<Vec<_>>`):
+            // equate their own (GAT) arguments when the self/trait prefix is identical, as rustc's alias unification
+            // does; the solver cannot normalize a projection rooted in a parameter projection, so it would otherwise
+            // leave the argument variables unconstrained.
+            if ra & concorde_ty::consts::CONST_TAG == 0
+                && rb & concorde_ty::consts::CONST_TAG == 0
+            {
+                use concorde_ty::consts::tk;
+                let ea = self.s.tcx.ent(ra);
+                let eb = self.s.tcx.ent(rb);
+                if ea[0] == tk::ALIAS_PROJ && eb[0] == tk::ALIAS_PROJ && ea[1] == eb[1] {
+                    let item = ea[1] as usize;
+                    if let (Some(&gt), Some(&go)) =
+                        (self.w.gen_total.get(item), self.w.gen_own.get(item))
+                    {
+                        let prefix = (gt as usize).saturating_sub(go as usize);
+                        let la = self.s.tcx.list(ea[2]).to_vec();
+                        let lb = self.s.tcx.list(eb[2]).to_vec();
+                        if la.len() == lb.len() && la.len() >= prefix && la[..prefix] == lb[..prefix] {
+                            for (&x, &y) in la[prefix..].iter().zip(&lb[prefix..]) {
+                                if x != y {
+                                    self.inf.push_org(x, y, o);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             let sol = self.s.normalize(ra, 0);
             if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET {
                 let t = self.s.term(&sol);
                 if t != ra {
-                    self.inf.push_org(t, b, o);
+                    self.inf.push_org(t, rb, o);
                 }
             }
         }

@@ -329,6 +329,22 @@ impl Expander {
         self.with_renames(|r| r.alias_names.contains(&name))
     }
 
+    /// Runs `f` with a shared reference to the set of `use ... as alias;` symbol names (single lock for batch scans).
+    pub(crate) fn with_use_aliases<T>(&self, f: impl FnOnce(&concorde_cpu::FxSet<u32>) -> T) -> T {
+        self.with_renames(|r| f(&r.alias_names))
+    }
+
+    /// Revision of the alias-name set, catching renames up first (call only after cfg/links are settled).
+    pub(crate) fn use_aliases_rev(&self) -> u64 {
+        self.with_renames(|r| r.alias_rev)
+    }
+
+    /// Runs `f` with the alias-name set currently indexed, without scanning or advancing renames.
+    pub(crate) fn cached_use_aliases<T>(&self, f: impl FnOnce(&concorde_cpu::FxSet<u32>) -> T) -> T {
+        let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
+        f(&r.alias_names)
+    }
+
     /// Resolves a macro path as written at node `at`: `segs` are `(name, first token)` of its segments.
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
         self.resolve_path_top(at, segs, global, None, None)

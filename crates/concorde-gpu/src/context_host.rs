@@ -504,6 +504,19 @@ impl CommandBatch {
         self.record(r);
     }
 
+    /// Dispatch `total_threads` for a kernel that loops with a grid-size stride; the WebGPU grid is clamped to the
+    /// adapter's workgroup-dimension limit, and the kernel covers the remaining items. Errors are returned from `wait`.
+    pub fn dispatch_threads_strided(&self, total_threads: usize, tg_size: usize) {
+        if total_threads == 0 {
+            return;
+        }
+        let r = self.dispatch_with(|b| b.dispatch_threads_strided(total_threads, tg_size));
+        if r.is_ok() {
+            self.dispatches.set(self.dispatches.get() + 1);
+        }
+        self.record(r);
+    }
+
     /// Dispatch with the grid read on the GPU from `args[at..at + 3]`.
     pub fn dispatch_threadgroups_indirect(&self, args: &GpuBuffer<u32>, at: usize, tg_size: usize) {
         let r = (|| -> Result<(), String> {

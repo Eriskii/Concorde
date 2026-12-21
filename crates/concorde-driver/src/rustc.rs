@@ -544,7 +544,11 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
         return Ok(Job::Exit(0));
     }
     validate_args(args).map_err(fail)?;
-    let target = crate::parse_target(args).map_err(fail)?;
+    let target = if crate::long_values(args, "--target").is_empty() {
+        crate::runtime_host_target()
+    } else {
+        crate::parse_target(args).map_err(fail)?
+    };
     let for_compile = builds_program(args);
     // The same settings `concorde build` reads, with rustc's default edition (2015); skip hardware/thread/superopt
     // discovery on non-compiled `--crate-type=lib` manifests and `--print` probes.

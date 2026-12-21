@@ -178,6 +178,71 @@ impl P<'_> {
     fn emit_punct(&mut self, c: u8, at: u32) -> bool {
         self.emit(kind::PUNCT, F_INVIS, self.t.lo[at as usize], self.t.lo[at as usize], c as u32, 0)
     }
+    /// Emits a punctuation token with explicit flags; `cont` keeps its `F_JOINT` spacing (the next op continues the
+    /// token run), as `P_COPY_*` does with `PF_CONT`.
+    fn emit_punct_joined(&mut self, c: u8, at: u32, flags: u8, cont: bool) -> bool {
+        let w0 = P_EMIT
+            | (kind::PUNCT as u32) << 8
+            | (flags as u32) << 16
+            | if cont { PF_CONT } else { 0 };
+        self.push(w0, self.t.lo[at as usize], self.t.lo[at as usize], c as u32, 0, 1)
+    }
+    /// Copies a `$p:path` fragment, turning outer segment generic arguments `<..>` into turbofish `::<..>`: rustc
+    /// substitutes a `path` fragment as an `NtPath` (so `Punctuated<Meta, Token![,]>::parse_terminated` stays a
+    /// path in expression position), while our tokens have no such nonterminal and the parser requires `::<` there.
+    fn copy_path_arg(&mut self, lo: u32, hi: u32, last: u32) -> bool {
+        let (lo, hi) = (lo as usize, hi as usize);
+        let mut start = lo;
+        let mut i = lo;
+        let mut group = 0u32;
+        let mut angle = 0u32;
+        while i < hi {
+            let k = self.t.kind[i];
+            if kind::is_open(k) {
+                group += 1;
+                i += 1;
+                continue;
+            }
+            if kind::is_close(k) {
+                group = group.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if group == 0 && k == kind::PUNCT {
+                let ch = self.t.aux[i];
+                if ch == b'<' as u32 {
+                    if angle == 0 && i > lo && self.t.kind[i - 1] == kind::IDENT {
+                        if !self.copy_with(P_COPY_ARG, start as u32, (i - start) as u32, 0, 0) {
+                            return false;
+                        }
+                        if !self.emit_punct_joined(b':', i as u32, F_JOINT, true) {
+                            return false;
+                        }
+                        if !self.emit_punct_joined(b':', i as u32, 0, false) {
+                            return false;
+                        }
+                        start = i;
+                    }
+                    angle += 1;
+                    i += 1;
+                    continue;
+                }
+                if ch == b'>' as u32 && angle > 0 {
+                    let arrow = i > lo
+                        && self.t.kind[i - 1] == kind::PUNCT
+                        && matches!(self.t.aux[i - 1], x if x == b'-' as u32 || x == b'=' as u32)
+                        && self.t.flags[i - 1] & F_JOINT != 0;
+                    if !arrow {
+                        angle -= 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        self.copy_with(P_COPY_ARG, start as u32, (hi - start) as u32, 0, last)
+    }
 }
 
 fn lookup_err(e: LookupErr) -> u32 {
@@ -323,7 +388,11 @@ fn run(
                     // rustc's substitution is `Alone` (an `NtIdent`, or the invisible group around a fragment): the
                     // fragment's last token says so, unless invisible parentheses (whose close is `Alone`) wrap it.
                     let alone = if !matches!(w, Wrap::Paren) { PF_ALONE } else { 0 };
-                    ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
+                    ok!(if fk == FK_PATH {
+                        p.copy_path_arg(lo, hi, alone)
+                    } else {
+                        p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone)
+                    });
                     match w {
                         Wrap::None => {}
                         Wrap::Paren => {

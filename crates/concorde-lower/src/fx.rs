@@ -871,6 +871,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     pub(crate) fn import_c(&mut self, sym: &str) -> concorde_codegen::ir::Import {
         self.cx.import_c(self.b.m, sym)
     }
+
+    /// Like [`Self::import_c`] for an `extern_weak` symbol.
+    #[inline]
+    pub(crate) fn import_c_weak(&mut self, sym: &str) -> concorde_codegen::ir::Import {
+        self.cx.import_c_weak(self.b.m, sym)
+    }
 }
 
 /// Reconstructs exact, strictly pairwise-disjoint `(offset, size)` frame objects for a `did_far == true` function

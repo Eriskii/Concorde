@@ -241,6 +241,8 @@ pub struct Expander {
     pub(crate) derive_rule_names: concorde_cpu::FxSet<u32>,
     /// `attr_rule_names.len()` when the scan last looked for attribute macros (`attr_scan`).
     attr_names_scanned: usize,
+    /// `Renames::alias_rev` when `attr_scan` last ran with the current alias set.
+    attr_alias_rev_scanned: u64,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
     /// Per crate: `#![feature(generic_assert)]` (`builtins/asserting.rs`), read on the first `assert!`.
@@ -373,6 +375,7 @@ impl Expander {
             attr_rule_names: Default::default(),
             derive_rule_names: Default::default(),
             attr_names_scanned: 0,
+            attr_alias_rev_scanned: 0,
             attr_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
@@ -490,6 +493,7 @@ impl Expander {
             attr_rule_names: Default::default(),
             derive_rule_names: Default::default(),
             attr_names_scanned: self.attr_names_scanned,
+            attr_alias_rev_scanned: self.attr_alias_rev_scanned,
             attr_pending: vec![],
             generic_assert: self.generic_assert.clone(),
             lanes: vec![],

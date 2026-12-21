@@ -5,7 +5,7 @@
 //! and can run beside the resolver, and its paths pass. Each returns a handle to `finish` (wait and check, as the
 //! synchronous versions do, with the CPU twin for a pass that runs out of fuel) or `abandon`.
 
-use crate::bodies::{BodyCount, BodyRes, PATHS_MARGIN, PathsBegun, body_share, count_bufs, encode_count};
+use crate::bodies::{BodyCount, BodyRes, MERGE_STEPS, PATHS_MARGIN, PathsBegun, body_share, count_bufs, encode_count};
 use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
@@ -43,7 +43,7 @@ impl Resolved {
         let t0 = Instant::now();
         let nb = bodies.len();
         if nb == 0 {
-            return Ok(HeadsBegun { paths: None, bodies: vec![], t0 });
+            return Ok(HeadsBegun { paths: None, bodies: vec![], t0, count_ok: true });
         }
         let bout = ctx.alloc_buffer::<[u32; 4]>(cap + nb)?;
         let params = self.body_params(hyg, nb, cap);
@@ -103,17 +103,32 @@ impl Resolved {
             b.set_bytes(2, &1u32);
             b.dispatch_threads(1, 1);
         }
-        let share = (pool::MARGIN * pool::MERGE).saturating_mul(cap as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
         let merge_n = cap.max(1);
-        g.threads_parts("res_body_merge", merge_n, 64, cap::MERGE, share, |b, part, parts| {
+        let mut parts = 1u32;
+        let per = loop {
             let per = merge_n.div_ceil(parts as usize).max(1);
-            self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
-            b.set_buffer(6, &n_rec);
-            b.set_bytes(8, &((part as usize * per) as u32));
-        })?;
+            let need = Gpu::parts_for(cap::MERGE, (per as u64).saturating_mul(MERGE_STEPS));
+            if need <= parts {
+                break per;
+            }
+            parts = need;
+        };
+        let part_share = (per as u64).saturating_mul(MERGE_STEPS);
+        for part in 0..parts {
+            let base = part as usize * per;
+            if base >= merge_n {
+                break;
+            }
+            let len = (merge_n - base).min(per);
+            g.threads_tg("res_body_merge", len, 64, cap::MERGE, part_share, |b| {
+                self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
+                b.set_buffer(6, &n_rec);
+                b.set_bytes(8, &(base as u32));
+            })?;
+        }
         let sent = g.finish()?.into_iter().map(|s| (s, stat.reinterpret::<u32>())).collect();
         let paths = PathsBegun { nb, out_cap: cap, bufs, bout, gpu_ms: vec![], fuel: vec![], sent };
-        Ok(HeadsBegun { paths: Some(paths), bodies: bodies.to_vec(), t0 })
+        Ok(HeadsBegun { paths: Some(paths), bodies: bodies.to_vec(), t0, count_ok: count_alive })
     }
 
     /// Every body's paths (`resolve_bodies` without the merge), for a caller that waits later (`BodiesBegun::finish`):
@@ -184,9 +199,18 @@ pub struct HeadsBegun {
     paths: Option<PathsBegun>,
     bodies: Vec<u32>,
     t0: Instant,
+    /// Whether the counting pass completed without running out of fuel (known when `body_heads_begin` returns: it
+    /// waits for that pass). When false the GPU pass cannot produce records and the CPU twin will replace them.
+    count_ok: bool,
 }
 
 impl HeadsBegun {
+    /// Whether the GPU counting pass succeeded (`false`: `finish` will redo the header pass on the CPU twin, so a
+    /// caller can avoid committing work that reads the header path table, like collect, only to abandon it).
+    pub fn count_alive(&self) -> bool {
+        self.count_ok
+    }
+
     /// Waits for the command buffers; the records as `resolve_body_heads` returns them, or its errors. If the kernels
     /// ran out of fuel, the CPU twin's records (`BodyRes::redone`), which nothing merged yet: the caller merges them
     /// (`Resolved::merge_body_paths`) after what read the header path table behind the pass (collect) is abandoned.

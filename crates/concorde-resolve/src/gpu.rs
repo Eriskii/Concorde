@@ -410,6 +410,19 @@ impl<'a> Gpu<'a> {
         self.launch(kernel, threads, TG, cap, share, bind)
     }
 
+    /// [`Gpu::threads`] with an explicit workgroup size (for a kernel whose `@workgroup_size` is not `TG`).
+    pub fn threads_tg(
+        &self,
+        kernel: &'static str,
+        threads: usize,
+        tg: usize,
+        cap: u32,
+        share: u64,
+        bind: impl FnOnce(&CommandBatch),
+    ) -> Result<(), String> {
+        self.launch(kernel, threads, tg, cap, share, bind)
+    }
+
     /// Copies up to four 1-element totals (scan totals) into count slots, adding a constant to each.
     pub fn collect(&self, items: &[(usize, &GpuBuffer<u32>, u32)]) {
         assert!(items.len() <= 4);

@@ -184,7 +184,7 @@ fn node_alive(i: u32, has_dead: u32, fu: ptr<function, TyFuel>) -> bool {
         if (!fuel_step(fu, &f, FS_ALIVE, FB_ALIVE)) {
             break;
         }
-        if (ld_g_dead(n) != 0u) {
+        if (ld_g_dead(n) & 1u) != 0u {
             return false;
         }
         let p = ld_g_parent(n);

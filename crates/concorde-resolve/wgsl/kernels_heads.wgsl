@@ -16,7 +16,7 @@ fn res_head_count(@builtin(global_invocation_id) gid: vec3<u32>) {
         f = f + 1u;
         if (!rtake(&ovf, f > FUEL_WALK)) { break; }
         let k = kind_of(ld_head(i));
-        if (k == K_FN_BODY || k == K_CONST_INIT || (ld_flags(i) & 1u) != 0u) {
+        if (k == K_FN_BODY || k == K_CONST_INIT || (ld_flags(i) & 3u) != 0u) {
             i = i + ld_size(i);
             continue;
         }
@@ -117,7 +117,7 @@ fn res_head_paths(@builtin(global_invocation_id) gid: vec3<u32>) {
         fw = fw + 1u;
         if (!rtake(&ovf, fw > FUEL_WALK)) { break; }
         let k = kind_of(ld_head(i));
-        if (k == K_FN_BODY || k == K_CONST_INIT || (ld_flags(i) & 1u) != 0u) {
+        if (k == K_FN_BODY || k == K_CONST_INIT || (ld_flags(i) & 3u) != 0u) {
             i = i + ld_size(i);
             continue;
         }

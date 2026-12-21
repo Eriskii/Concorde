@@ -55,9 +55,10 @@ pub struct Options {
     /// headers of items declared inside bodies resolve.
     pub bodies: bool,
     /// With `bodies`: skip eagerly parsing, macro-expanding, and splicing pure-expression, item-free `FN_BODY` (incl.
-    /// `DeferKind::Rules`/`DeferKind::Derive`) and `CONST_INIT` leaves of std-graph crates (leaving their token ranges
-    /// intact in `Expander` for lock-free on-demand materialization via `Expander::parse_lazy_body_ro`). 100% of
-    /// user/library crates, nested items inside bodies, and item/use/macro/semantic-attr-bearing `std` bodies stay eager.
+    /// `DeferKind::Rules`/`DeferKind::Derive`) and `CONST_INIT` leaves of std-graph and Cargo registry crates (leaving
+    /// their token ranges intact in `Expander` for lock-free on-demand materialization via
+    /// `Expander::parse_lazy_body_ro`). 100% of user and local library crates, nested items inside bodies, and
+    /// item/use/macro/semantic-attr-bearing bodies stay eager.
     pub lazy_std_bodies: bool,
     /// With `bodies`: leave every body's paths to the caller (`World::body_paths`, on the thread that owns the Metal
     /// context, about 20 ms of GPU time with the CPU idle), which can build the solver world and its tables on other
@@ -803,15 +804,42 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), side)
 }
 
-/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): only std-graph
-/// crates (`0..STD_GRAPH.len()` in the loader), never user or library crates.
+/// Whether `root` is under Cargo's registry source cache (same test as the driver's `libs::in_registry`): a published
+/// crate whose non-own bodies are checked on demand like the std graph's.
+fn in_registry(root: &std::path::Path) -> bool {
+    let mut prev_registry = false;
+    for c in root.components() {
+        if let std::path::Component::Normal(s) = c {
+            if prev_registry && s == "src" {
+                return true;
+            }
+            prev_registry = s == "registry";
+        } else {
+            prev_registry = false;
+        }
+    }
+    false
+}
+
+/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): std-graph crates
+/// (`0..STD_GRAPH.len()` in the loader) and published registry crates (checked on demand like std), never the user crate
+/// or local library crates.
 pub(crate) fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -> Vec<bool> {
     if !opts.lazy_std_bodies {
         return vec![];
     }
     let std_n = concorde_load::graph::STD_GRAPH.len();
     (0..n_crates)
-        .map(|c| map.to_load.get(c).is_some_and(|&ld_c| (ld_c as usize) < std_n))
+        .map(|c| {
+            map.to_load.get(c).is_some_and(|&ld_c| {
+                let ld_c = ld_c as usize;
+                ld_c < std_n
+                    || opts
+                        .libs
+                        .get(ld_c - std_n)
+                        .is_some_and(|l| in_registry(&l.krate.root))
+            })
+        })
         .collect()
 }
 

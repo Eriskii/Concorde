@@ -140,9 +140,18 @@ pub fn resolve_and_collect(
     let span = trace::span("front: chain: commit header paths");
     f.heads = Some(resolved.body_heads_begin(ctx, &arena, rin.hygiene, flags, head_leaves, merged.head_cap)?);
     drop(span);
-    let span = trace::span("front: chain: commit collect");
-    f.lowering = Some(concorde_ty::lower_headers_begin(ctx, &staged.ty_input(&resolved), reserve)?);
-    drop(span);
+    let early_heads = !f.heads.as_ref().is_none_or(|h| h.count_alive());
+    let mut reserve_later = None;
+    if early_heads {
+        // The GPU counting pass already ran out of fuel (`body_heads_begin` waits for it): `finish` will use the CPU
+        // twin's records, so committing collect now would only make it read a header path table before the records are
+        // merged and have to be abandoned and redone. Keep the reserve for collect after the merge.
+        reserve_later = Some(reserve);
+    } else {
+        let span = trace::span("front: chain: commit collect");
+        f.lowering = Some(concorde_ty::lower_headers_begin(ctx, &staged.ty_input(&resolved), reserve)?);
+        drop(span);
+    }
 
     let span = trace::span("front: resolve");
     let (resolved, valid) = f.resolve.take().unwrap().finish(ctx, &rin, resolved)?;
@@ -166,7 +175,8 @@ pub fn resolve_and_collect(
     }
     // Every body's paths, on the final tables: queued behind collect on split builds, or resolved immediately on the
     // CPU twin below (overlapping both `heads` and `collect` on the GPU) on wide builds.
-    if !cpu_all
+    if !early_heads
+        && !cpu_all
         && let Some(c) = f.count.take()
     {
         let _span = trace::span("front: chain: commit body paths");
@@ -180,6 +190,53 @@ pub fn resolve_and_collect(
     // All GPU work of the front is committed: stop the keep-awake lease on a helper thread beside header-paths/collect
     // so its final lease drains in parallel with zero critical-path overhead (zero thread spawn when `awake` is None).
     let mut run_tail = || -> Result<Lowered, String> {
+        if early_heads {
+            // The header pass's CPU twin makes the records: finish and merge them before collect starts, then commit
+            // collect once and queue every body's paths behind it.
+            let span = trace::span("front: header paths");
+            let heads = f.heads.take().unwrap().finish(&resolved, &arena, rin.hygiene, flags)?;
+            drop(span);
+            if heads.redone {
+                resolved.merge_body_paths(ctx, &arena, &heads)?;
+            }
+            tm.head_resolve = ms(t);
+            let t = Instant::now();
+            f.lowering = Some(concorde_ty::lower_headers_begin(
+                ctx,
+                &staged.ty_input(&resolved),
+                reserve_later.take().expect("early header fallback keeps the collect reserve"),
+            )?);
+            if !cpu_all
+                && let Some(c) = f.count.take()
+            {
+                let _span = trace::span("front: chain: commit body paths");
+                let after = f.lowering.as_ref().map(|l| l.status());
+                let begun = resolved.body_paths_begin(ctx, &arena, rin.hygiene, c, after)?;
+                f.bodies = Some(match split.take() {
+                    Some(s) => begun.with_split(s),
+                    None => begun,
+                });
+            }
+            if cpu_all && !paths.is_empty() {
+                let span = trace::span("front: body paths, CPU twin (beside collect)");
+                f.bodies = Some(resolved.body_paths_cpu(&arena, rin.hygiene, paths, twin_threads())?);
+                drop(span);
+            }
+            if !cpu_all
+                && let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut())
+            {
+                let _span = trace::span("front: body paths, the CPU share (beside collect)");
+                s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
+            }
+            let span = trace::span("front: collect");
+            let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
+            drop(span);
+            if defer_gpu_lock && f.bodies.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
+                concorde_gpu::release_lock_when_idle();
+            }
+            tm.collect = ms(t);
+            return Ok(lowered);
+        }
         if cpu_all && !paths.is_empty() {
             // Resolver tables (d0/d1/entries/imports/globs) are final right after `resolve.finish()` (`body_paths`
             // never reads `pres`/`pflags`), so resolve all body paths on the CPU twin now while the GPU runs both

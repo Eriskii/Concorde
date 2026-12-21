@@ -37,7 +37,7 @@ pub fn head_count(a: &Arena<'_>, flags: &[u32], b: u32, m: &mut Meter, o: &mut u
             break;
         }
         let x = a.kind(i);
-        if x == kk(k::FN_BODY) || x == kk(k::CONST_INIT) || flags[i as usize] & NOT_HEADER != 0 {
+        if x == kk(k::FN_BODY) || x == kk(k::CONST_INIT) || flags[i as usize] & 3 != 0 {
             i = i.wrapping_add(a.size(i));
             continue;
         }
@@ -93,7 +93,7 @@ pub fn head_paths(
             break;
         }
         let x = a.kind(i);
-        if x == kk(k::FN_BODY) || x == kk(k::CONST_INIT) || flags[i as usize] & NOT_HEADER != 0 {
+        if x == kk(k::FN_BODY) || x == kk(k::CONST_INIT) || flags[i as usize] & 3 != 0 {
             i = i.wrapping_add(a.size(i));
             continue;
         }

@@ -159,9 +159,11 @@ impl MirrorCache {
         let host_gen = slot.raw.host_generation();
         let mut st = entry.state.lock().map_err(|_| "WebGPU mirror state poisoned".to_string())?;
         if st.uploaded_gen != Some(host_gen) {
-            // SAFETY: `slot.raw` keeps the backing allocation alive and `slot.len` is its length.
-            let bytes = unsafe { std::slice::from_raw_parts(slot.ptr as *const u8, slot.len) };
-            ctx.write_buffer(&st.gpu, bytes)?;
+            if !(host_gen == 0 && slot.raw.is_untouched_zero()) {
+                // SAFETY: `slot.raw` keeps the backing allocation alive and `slot.len` is its length.
+                let bytes = unsafe { std::slice::from_raw_parts(slot.ptr as *const u8, slot.len) };
+                ctx.write_buffer(&st.gpu, bytes)?;
+            }
             st.uploaded_gen = Some(host_gen);
             st.stale = false;
             st.exposed = false;
@@ -833,6 +835,7 @@ impl MetalContext {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), raw.contents_ptr().cast::<u8>(), byte_len);
         }
+        raw.touch_host();
         Ok(GpuBuffer::from_raw(raw, data.len()))
     }
 

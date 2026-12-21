@@ -142,6 +142,19 @@ impl RawBuffer {
         }
     }
 
+    /// True only for a freshly allocated anonymous host mapping that no host write has touched: both the host
+    /// mapping and a new WebGPU storage buffer are zero-filled, so a new mirror can skip uploading it.
+    #[inline]
+    pub(crate) fn is_untouched_zero(&self) -> bool {
+        match self {
+            Self::Host(h) => {
+                matches!(h.backing, HostBacking::Mmap) && h.generation.load(Ordering::Relaxed) == 0
+            }
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn touch_host(&self) {
         match self {

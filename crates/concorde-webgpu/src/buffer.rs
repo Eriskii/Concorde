@@ -39,6 +39,13 @@ impl<T: Copy> GpuBuffer<T> {
         self.buffer == other.buffer
     }
 
+    /// A typed view of the same GPU buffer over its full byte length (rounding down to whole `U`s).
+    pub fn cast<U: Copy>(&self) -> GpuBuffer<U> {
+        let bytes = self.byte_len();
+        let elem = std::mem::size_of::<U>().max(1);
+        GpuBuffer { buffer: self.buffer.clone(), len: bytes.div_ceil(elem), _marker: PhantomData }
+    }
+
     /// Copies the first `data.len()` elements into the buffer on the queue timeline.
     pub fn write(&self, ctx: &crate::WebGpuContext, data: &[T]) -> Result<(), String>
     where

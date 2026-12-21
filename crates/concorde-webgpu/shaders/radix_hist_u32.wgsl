@@ -8,8 +8,8 @@
 @group(0) @binding(3) var<storage, read> pass_info: array<u32>; // [shift, bits]
 
 const TG_SIZE: u32 = 256u;
-const TILE_ITEMS: u32 = 2048u;
-const ITEMS_PER_THREAD: u32 = 8u;
+const TILE_ITEMS: u32 = 4096u;
+const ITEMS_PER_THREAD: u32 = 16u;
 
 var<workgroup> counts: array<atomic<u32>, 256>;
 

@@ -7,10 +7,10 @@
 @group(0) @binding(6) var<storage, read> pass_info: array<u32>;
 
 const TG_SIZE: u32 = 256u;
-const TILE_ITEMS: u32 = 2048u;
-const ITEMS_PER_THREAD: u32 = 8u;
+const TILE_ITEMS: u32 = 4096u;
+const ITEMS_PER_THREAD: u32 = 16u;
 
-var<workgroup> digits: array<u32, 2048>;
+var<workgroup> digits: array<u32, 4096>;
 
 fn radix_digit_u64(key: vec2<u32>, shift: u32, bits: u32) -> u32 {
     var w = 0u;

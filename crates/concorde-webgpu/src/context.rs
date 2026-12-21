@@ -31,7 +31,7 @@ pub struct WebGpuContext {
     queue: wgpu::Queue,
     limits: wgpu::Limits,
     adapter_name: String,
-    pipelines: RefCell<HashMap<&'static str, Rc<PipelineEntry>>>,
+    pipelines: RefCell<HashMap<String, Rc<PipelineEntry>>>,
 }
 
 pub(crate) const COPY_USAGE: wgpu::BufferUsages =
@@ -91,7 +91,7 @@ impl WebGpuContext {
     }
 
     /// Returns the cached pipeline for `name`, compiling its WGSL module on first use.
-    pub fn pipeline(&self, name: &'static str) -> Result<Rc<PipelineEntry>, String> {
+    pub fn pipeline(&self, name: &str) -> Result<Rc<PipelineEntry>, String> {
         if let Some(entry) = self.pipelines.borrow().get(name) {
             return Ok(entry.clone());
         }
@@ -114,7 +114,7 @@ impl WebGpuContext {
         }
         let layout = pipeline.get_bind_group_layout(0);
         let entry = Rc::new(PipelineEntry { pipeline, layout });
-        self.pipelines.borrow_mut().insert(name, entry.clone());
+        self.pipelines.borrow_mut().insert(name.to_string(), entry.clone());
         Ok(entry)
     }
 
@@ -134,7 +134,8 @@ impl WebGpuContext {
         Ok(())
     }
 
-    pub(crate) fn alloc_with_usage<T: Copy>(
+    /// Allocates a zero-initialized buffer of `len` elements with extra `wgpu::BufferUsages` (e.g. `INDIRECT`).
+    pub fn alloc_buffer_with_usage<T: Copy>(
         &self,
         len: usize,
         extra: wgpu::BufferUsages,
@@ -151,7 +152,12 @@ impl WebGpuContext {
 
     /// Allocates a zero-initialized buffer of `len` elements.
     pub fn alloc_buffer<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
-        self.alloc_with_usage(len, wgpu::BufferUsages::empty())
+        self.alloc_buffer_with_usage(len, wgpu::BufferUsages::empty())
+    }
+
+    /// Allocates a zero-initialized buffer usable as an indirect dispatch argument buffer.
+    pub fn alloc_indirect_buffer<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
+        self.alloc_buffer_with_usage(len, wgpu::BufferUsages::INDIRECT)
     }
 
     /// Alias of [`Self::alloc_buffer`]: WebGPU guarantees new buffers are zero-initialized.
@@ -343,7 +349,11 @@ impl CommandBatch {
 
     /// Stages a copy of `val` (up to a few KiB) as a read-only storage binding and binds it at slot `index`.
     pub fn set_bytes<T: Copy + bytemuck::Pod>(&self, index: usize, val: &T) {
-        let bytes = bytemuck::bytes_of(val);
+        self.set_bytes_raw(index, bytemuck::bytes_of(val));
+    }
+
+    /// Stages a raw byte string as a read-only storage binding at slot `index` (padded to a 4-byte multiple).
+    pub fn set_bytes_raw(&self, index: usize, bytes: &[u8]) {
         let mut arena = self.arena.borrow_mut();
         let (buffer, offset) = arena.stage(&self.device, &self.queue, &self.limits, bytes);
         drop(arena);

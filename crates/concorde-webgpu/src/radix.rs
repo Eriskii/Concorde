@@ -8,7 +8,7 @@ use crate::scan::encode_scan_u32_total;
 
 const TG_SIZE: usize = 256;
 /// Matches TILE_ITEMS in the WGSL radix kernels.
-const TILE_ITEMS: usize = 2048;
+const TILE_ITEMS: usize = 4096;
 
 /// `(passes, digit_bits)` for `key_bits > 0`: an even number of passes of equal width.
 fn plan(key_bits: u32) -> (u32, u32) {

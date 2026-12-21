@@ -18,6 +18,16 @@ WebGPU (WGSL) port of `concorde-gpu`'s Metal compute runtime and shared primitiv
 Tests (`tests/ops.rs`, `scan_reduce.rs`, `radix.rs`, `fuel.rs`) compare GPU results against CPU expectations for
 host and GPU-resident (`Len::Device`) counts, including in-place scan/sort and boundary sizes.
 
+## Wiring into `concorde-gpu`
+
+On non-Apple hosts (`crates/concorde-gpu/src/context_host.rs`), `MetalContext` now owns a `WebGpuContext` and
+mirrors host `GpuBuffer` allocations into WebGPU storage buffers per `CommandBatch`, translating the Metal-style
+binding slots to the WGSL kernels (splitting grids/counts for `ops_plan_chain`, remapping in-place
+`scan_u32_blocks` to the one-binding kernel, and copying writable mirrors back on batch completion). The existing
+`concorde-gpu` primitive integration tests (`ops`, `scan`, `reduce`, `compact`, `radix`) compile for Linux and
+exercise this backend. `Capabilities::has_gpu()` is still false on Linux, so compiler stages stay on their CPU twins
+until the stage shaders are ported to WGSL.
+
 ## WebGPU constraints found while porting
 
 These are invariants for the remaining port of `concorde-lex`, `concorde-syntax`, `concorde-resolve`, `concorde-ty`,

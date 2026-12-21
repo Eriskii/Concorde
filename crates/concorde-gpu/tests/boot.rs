@@ -1,3 +1,4 @@
+#![cfg(target_vendor = "apple")]
 //! Boot: the constructor, context adoption, and wrapping page-aligned memory.
 //!
 //! This test binary invokes `boot_at_start!`, so boot starts before `main`, as in the driver.

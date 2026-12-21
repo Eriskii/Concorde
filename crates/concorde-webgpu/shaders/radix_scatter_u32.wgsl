@@ -7,10 +7,10 @@
 @group(0) @binding(6) var<storage, read> pass_info: array<u32>;
 
 const TG_SIZE: u32 = 256u;
-const TILE_ITEMS: u32 = 2048u;
-const ITEMS_PER_THREAD: u32 = 8u;
+const TILE_ITEMS: u32 = 4096u;
+const ITEMS_PER_THREAD: u32 = 16u;
 
-var<workgroup> digits: array<u32, 2048>;
+var<workgroup> digits: array<u32, 4096>;
 
 @compute @workgroup_size(256)
 fn radix_scatter_u32(

@@ -21,3 +21,9 @@ objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSArray"] }
 objc2-metal = { workspace = true, features = ["block2", "MTLBlitCommandEncoder", "MTLEvent"] }
 
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+concorde-webgpu = { path = "../concorde-webgpu" }
+
+[dev-dependencies]
+concorde-webgpu = { path = "../concorde-webgpu" }
+

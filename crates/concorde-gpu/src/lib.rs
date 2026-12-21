@@ -27,6 +27,10 @@ mod context;
 #[cfg(not(target_vendor = "apple"))]
 #[path = "context_host.rs"]
 mod context;
+// Keep the WebGPU host backend compiled under unit tests on Apple hosts so its bridge can be exercised locally.
+#[cfg(all(test, target_vendor = "apple"))]
+#[path = "context_host.rs"]
+mod context_host_for_tests;
 #[cfg(target_vendor = "apple")]
 pub mod device;
 #[cfg(not(target_vendor = "apple"))]

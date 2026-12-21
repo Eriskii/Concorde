@@ -126,7 +126,7 @@ pub(crate) fn plan_chain<'a>(
     let mut grids = None;
     let mut counts = None;
     if len.is_device() && (mult > 0 || caps[0].div_ceil(per_group) > 1) {
-        let grid_buf = ctx.alloc_with_usage::<u32>(levels * CHAIN_STRIDE, wgpu::BufferUsages::INDIRECT)?;
+        let grid_buf = ctx.alloc_buffer_with_usage::<u32>(levels * CHAIN_STRIDE, wgpu::BufferUsages::INDIRECT)?;
         let count_buf = ctx.alloc_buffer::<u32>(levels * CHAIN_STRIDE)?;
         let pso = ctx.pipeline("ops_plan_chain")?;
         batch.bind_pipeline(pso);

@@ -156,6 +156,21 @@ impl<T: Copy> GpuBuffer<T> {
         self.raw.clone()
     }
 
+    /// Base address of the backing allocation (page- or 16-byte-aligned on host-memory buffers).
+    pub(crate) fn backing_ptr(&self) -> *mut u8 {
+        self.ptr as *mut u8
+    }
+
+    /// Byte length of the backing allocation (not just this view).
+    pub(crate) fn backing_len(&self) -> usize {
+        self.raw.length()
+    }
+
+    /// Whether this view came from a read-only mapping (`map_file`).
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Consumes `self` and returns an exclusively-owned view of the same backing memory as elements of type `U`
     /// (`len * size_of::<T>() / size_of::<U>()`, rounding down). Prefer this over [`Self::reinterpret`] whenever
     /// exclusive ownership can be transferred, as it avoids creating aliased handles.

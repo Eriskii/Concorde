@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! The crash report: a child process (this test binary again) installs it and faults on a named thread; the parent
 //! checks the report and that the child still died of SIGSEGV.
 

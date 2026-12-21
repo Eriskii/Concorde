@@ -136,6 +136,7 @@ impl Capabilities {
     /// Probes runtime hardware capabilities without hardcoded chip constants.
     pub fn discover() -> Self {
         let cpu_threads = default_cpu_threads();
+        #[allow(unused_mut)]
         let mut units = Units::CPU;
         #[cfg(target_os = "macos")]
         {

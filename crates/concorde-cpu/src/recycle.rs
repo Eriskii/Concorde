@@ -44,6 +44,21 @@ fn release(held: &AtomicUsize, len: usize) {
     }
 }
 
+/// Zeroes a whole mapping without unmapping it. macOS has `MADV_ZERO` (zeroes in place, pages stay resident);
+/// Linux has no equivalent, so `MADV_DONTNEED` drops the pages and the next access faults in the shared zero page.
+fn zero_mapping(addr: usize, len: usize) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: a whole mapping owned by the recycled `PageBuf`.
+        unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_ZERO) == 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: as above.
+        unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED) == 0 }
+    }
+}
+
 /// Starts recycling dropped `PageBuf`s, holding at most `cap` bytes at once (a no-op if it is on).
 pub fn recycle_start(cap: usize) {
     let mut s = state();
@@ -57,8 +72,7 @@ pub fn recycle_start(cap: usize) {
     let zeroer = std::thread::spawn(move || {
         let _span = crate::trace::span("recycle: zero dropped PageBufs");
         for (addr, len) in rx {
-            // SAFETY: a whole mapping the dropped `PageBuf` owned and nothing else refers to.
-            if unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_ZERO) } == 0 {
+            if zero_mapping(addr, len) {
                 crate::pages::cache_put(addr, len, session);
             } else {
                 release(&h, len);

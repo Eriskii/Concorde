@@ -271,3 +271,44 @@ kernel void cg_add_u32(
     if (gid >= params.x) return;
     buf[gid] += params.z;
 }
+
+// Stage 1b (only when total_words >= far_threshold && safe_reach > 0): pack 1-bit-per-op `far_bits` marking near
+// direct calls whose probe distance to their callee >= safe_reach. 1 thread per 32 ops -> zero atomics.
+kernel void cg_mark_far(
+    device const uint4* ops        [[buffer(0)]], // Op = (code|ty<<8|flags<<16, d, a, b)
+    device const uint*  op_off     [[buffer(1)]],
+    device const uint*  func_first [[buffer(2)]],
+    device const uint*  op_live    [[buffer(3)]],
+    device uint*        far_bits   [[buffer(4)]],
+    constant uint4&     dims       [[buffer(5)]], // x = n_ops, y = n_funcs, z = safe_reach, w = flags (bit 0: strip)
+    constant uint&      base_wid   [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint wid = base_wid + tid;
+    uint base = wid << 5;
+    if (base >= dims.x) return;
+    bool strip = (dims.w & 1u) != 0u;
+    uint live_w = strip ? op_live[wid] : 0xFFFFFFFFu;
+    uint mask = 0u;
+    uint end = min(base + 32u, dims.x);
+    for (uint gid = base; gid < end; gid++) {
+        uint bit = gid & 31u;
+        if (((live_w >> bit) & 1u) == 0u) continue;
+        uint4 raw = ops[gid];
+        uint code = raw.x & 0xFFu;
+        uint sub = (raw.x >> 16u) & 7u;
+        uint callee = raw.z;
+        if ((code == OP_CALL || code == OP_TAILCALL) && sub == 0u && callee < dims.y) {
+            uint callee_op = func_first[callee];
+            if (callee_op < dims.x) {
+                uint a = op_off[gid];
+                uint b = op_off[callee_op];
+                uint dist = (b >= a) ? (b - a) : (a - b);
+                if (dist >= dims.z) {
+                    mask |= (1u << bit);
+                }
+            }
+        }
+    }
+    far_bits[wid] = mask;
+}

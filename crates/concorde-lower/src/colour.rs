@@ -98,7 +98,15 @@ impl Fx<'_, '_, '_> {
                 borrowed[o as usize] = true;
             }
         }
-        let conflicts = colour_conflicts(&flow, entry, &c.events, n, &borrowed)?;
+        let mut unb_idx = vec![u32::MAX; n];
+        let mut n_unb = 0usize;
+        for o in 0..n {
+            if !borrowed[o] {
+                unb_idx[o] = n_unb as u32;
+                n_unb += 1;
+            }
+        }
+        let (conflicts, cw) = colour_conflicts(&flow, entry, &c.events, n_unb, &unb_idx)?;
         // Room: borrowed objects first, each its own; then the others, largest first, each at the lowest offset that
         // overlaps no object it conflicts with that already has room.
         let mut at = vec![u32::MAX; n];
@@ -118,8 +126,10 @@ impl Fx<'_, '_, '_> {
         let mut busy: Vec<(u32, u32)> = vec![];
         for &o in &order {
             let (size, align) = (c.objs[o].size, c.objs[o].align.max(1));
+            let ou = unb_idx[o] as usize;
+            let row = &conflicts[ou * cw..(ou + 1) * cw];
             busy.clear();
-            busy.extend(placed.iter().filter(|&&p| conflicts.contains_key(&(o.min(p), o.max(p)))).map(|&p| {
+            busy.extend(placed.iter().filter(|&&p| bit(row, unb_idx[p] as usize)).map(|&p| {
                 let lo = at[p] - shared_base;
                 (lo, lo + c.objs[p].size)
             }));
@@ -152,33 +162,59 @@ impl Fx<'_, '_, '_> {
     }
 }
 
-/// The pairs of unborrowed objects (smaller first) live at the same time. An object is live from a write of it to the
-/// last read after it; the pairs are found where one of them is written (the other then live after the write, the
-/// last write before any point both are live at), and at the entry.
+/// Symmetric flat bitmatrix (`n_unb * w` words) of unborrowed objects (`0..n_unb`, compacted via `unb_idx`) live at
+/// the same time. An object is live from a write of it to the last read after it; conflicts are recorded where one is
+/// written (against every object live after the write) and at the entry.
 #[allow(clippy::needless_range_loop)]
 fn colour_conflicts(
     flow: &Flow,
     entry: usize,
     events: &[(u32, u8, u32)],
-    n: usize,
-    borrowed: &[bool],
-) -> R<FxMap<(usize, usize), ()>> {
+    n_unb: usize,
+    unb_idx: &[u32],
+) -> R<(Vec<u64>, usize)> {
+    if n_unb == 0 {
+        return Ok((Vec::new(), 1));
+    }
     let ops = &flow.ops;
     let nb = flow.blocks.len();
-    let w = n.div_ceil(64).max(1);
-    let mut evs: Vec<Vec<(u8, u32)>> = vec![vec![]; ops.len() + 1];
-    // (Reads and writes of unborrowed objects: the ends of storage say nothing more of them; an `EV_DEADALL`'s
-    // operand is no object.)
+    let w = n_unb.div_ceil(64).max(1);
+    let n_ev_slots = ops.len() + 1;
+    // Flat CSR of unborrowed object events (`ev_off`, `ev_data`), preserving exact original event order per op.
+    let mut ev_off = vec![0u32; n_ev_slots + 1];
     for &(at, kind, o) in events {
         let i = at as usize;
         if matches!(kind, EV_USE | EV_DEF | EV_PART | EV_ALLOC)
             && i >= flow.base
             && i - flow.base <= ops.len()
-            && !borrowed[o as usize]
+            && unb_idx[o as usize] != u32::MAX
         {
-            evs[i - flow.base].push((kind, o));
+            ev_off[i - flow.base + 1] += 1;
         }
     }
+    for i in 0..n_ev_slots {
+        ev_off[i + 1] += ev_off[i];
+    }
+    let total_evs = ev_off[n_ev_slots] as usize;
+    let mut ev_data = vec![(0u8, 0u32); total_evs];
+    let mut ev_cur = ev_off[..n_ev_slots].to_vec();
+    for &(at, kind, o) in events {
+        let i = at as usize;
+        if matches!(kind, EV_USE | EV_DEF | EV_PART | EV_ALLOC)
+            && i >= flow.base
+            && i - flow.base <= ops.len()
+        {
+            let u = unb_idx[o as usize];
+            if u != u32::MAX {
+                let rel = i - flow.base;
+                let idx = ev_cur[rel] as usize;
+                ev_data[idx] = (kind, u);
+                ev_cur[rel] += 1;
+            }
+        }
+    }
+    let evs_of = |i: usize| -> &[(u8, u32)] { &ev_data[ev_off[i] as usize..ev_off[i + 1] as usize] };
+
     // Per block: the edges out (op, target) and the ops that run (to the first terminator).
     let (mut edges, mut stop, mut tg) = (vec![vec![]; nb], vec![0usize; nb], vec![]);
     for b in 0..nb {
@@ -196,95 +232,149 @@ fn colour_conflicts(
             }
         }
     }
-    // Backward liveness of the objects' bytes: a read makes an object live, a whole write (or its making) ends it.
-    let transfer = |i: usize, live: &mut [u64]| {
-        for &(k, o) in evs[i].iter().rev() {
-            match k {
-                EV_USE => set(live, o as usize),
-                EV_DEF | EV_ALLOC => clr(live, o as usize),
-                _ => {}
-            }
-        }
-    };
-    let block_live = |b: usize, live_in: &Vec<Vec<u64>>, out: Option<&mut Vec<Vec<u64>>>| -> Vec<u64> {
-        let (s, _) = flow.blocks[b];
-        let mut live = vec![0u64; w];
-        let mut ei = edges[b].len();
-        let mut after: Vec<Vec<u64>> = vec![];
-        for i in (s..stop[b]).rev() {
-            while ei > 0 && edges[b][ei - 1].0 == i {
-                ei -= 1;
-                union(&mut live, &live_in[edges[b][ei].1]);
-            }
-            if out.is_some() {
-                after.push(live.clone());
-            }
-            transfer(i, &mut live);
-        }
-        if let Some(o) = out {
-            after.reverse();
-            *o = after;
-        }
-        live
-    };
-    let preds = crate::coro_live::build_preds(nb, &edges);
-    let mut live_in: Vec<Vec<u64>> = vec![vec![0; w]; nb];
-    let mut work: Vec<usize> = (0..nb).collect();
-    let mut queued = vec![true; nb];
-    let mut visits = vec![0usize; nb];
-    while let Some(b) = work.pop() {
-        queued[b] = false;
-        visits[b] += 1;
-        if visits[b] > MAX_VISITS {
-            return Err("colouring: liveness does not settle".into());
-        }
-        let l = block_live(b, &live_in, None);
-        if l != live_in[b] {
-            live_in[b] = l;
-            for &p in &preds[b] {
-                if !queued[p] {
-                    queued[p] = true;
-                    work.push(p);
-                }
-            }
-        }
-    }
-    // The pairs: at each write, the written object against every other object live after the op; at the entry, the
-    // objects live there pairwise.
-    let mut pairs: FxMap<(usize, usize), ()> = FxMap::default();
-    let mut add = |a: usize, b: usize| {
-        if a != b {
-            pairs.insert((a.min(b), a.max(b)), ());
-        }
-    };
-    let entry_live: Vec<usize> = (0..n).filter(|&o| bit(&live_in[entry], o)).collect();
-    for (x, &a) in entry_live.iter().enumerate() {
-        for &b in &entry_live[x + 1..] {
-            add(a, b);
-        }
-    }
-    let mut after: Vec<Vec<u64>> = vec![];
-    for b in 0..nb {
-        let (s, _) = flow.blocks[b];
-        if evs[s..stop[b]].iter().all(|e| e.iter().all(|&(k, _)| !matches!(k, EV_DEF | EV_PART | EV_ALLOC))) {
-            continue;
-        }
-        block_live(b, &live_in, Some(&mut after));
-        for i in s..stop[b] {
-            for &(k, o) in &evs[i] {
-                if matches!(k, EV_DEF | EV_PART | EV_ALLOC) {
-                    let live = &after[i - s];
-                    for (wi, &word) in live.iter().enumerate() {
-                        let mut m = word;
-                        while m != 0 {
-                            let t = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            add(o as usize, wi * 64 + t);
+    let rpo = crate::coro_live::compute_rpo(nb, entry, &edges);
+    let mut single_exit = vec![false; nb];
+    let mut bb_gen = vec![0u64; nb * w];
+    let mut bb_kill = vec![0u64; nb * w];
+    for &b in &rpo {
+        let (s, stp) = (flow.blocks[b].0, stop[b]);
+        if edges[b].is_empty() || edges[b].iter().all(|&(i, _)| i + 1 == stp) {
+            single_exit[b] = true;
+            let (g, k) = (&mut bb_gen[b * w..(b + 1) * w], &mut bb_kill[b * w..(b + 1) * w]);
+            for i in (s..stp).rev() {
+                for &(ek, u) in evs_of(i).iter().rev() {
+                    match ek {
+                        EV_USE => set(g, u as usize),
+                        EV_DEF | EV_ALLOC => {
+                            clr(g, u as usize);
+                            set(k, u as usize);
                         }
+                        _ => {}
                     }
                 }
             }
         }
     }
-    Ok(pairs)
+    // Backward liveness of the objects' bytes via reverse-RPO iterative sweep (flat `nb * w` bitset).
+    let preds = crate::coro_live::build_preds(nb, &edges);
+    let mut live_in = vec![0u64; nb * w];
+    let mut dirty = vec![false; nb];
+    for &b in &rpo {
+        dirty[b] = true;
+    }
+    let mut visits = vec![0usize; nb];
+    let mut live_buf = vec![0u64; w];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().rev() {
+            if !dirty[b] {
+                continue;
+            }
+            dirty[b] = false;
+            visits[b] += 1;
+            if visits[b] > MAX_VISITS {
+                return Err("colouring: liveness does not settle".into());
+            }
+            live_buf.fill(0);
+            if single_exit[b] {
+                for &(_, t) in &edges[b] {
+                    union(&mut live_buf, &live_in[t * w..(t + 1) * w]);
+                }
+                let (g, k) = (&bb_gen[b * w..(b + 1) * w], &bb_kill[b * w..(b + 1) * w]);
+                for j in 0..w {
+                    live_buf[j] = g[j] | (live_buf[j] & !k[j]);
+                }
+            } else {
+                let (s, _) = flow.blocks[b];
+                let mut ei = edges[b].len();
+                for i in (s..stop[b]).rev() {
+                    while ei > 0 && edges[b][ei - 1].0 == i {
+                        ei -= 1;
+                        let t = edges[b][ei].1;
+                        union(&mut live_buf, &live_in[t * w..(t + 1) * w]);
+                    }
+                    for &(ek, u) in evs_of(i).iter().rev() {
+                        match ek {
+                            EV_USE => set(&mut live_buf, u as usize),
+                            EV_DEF | EV_ALLOC => clr(&mut live_buf, u as usize),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let cur = &mut live_in[b * w..(b + 1) * w];
+            if live_buf.as_slice() != cur {
+                cur.copy_from_slice(&live_buf);
+                for &p in &preds[b] {
+                    dirty[p] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Flat symmetric conflict bitmatrix: word-OR `live` into `adj[u]` at each write and at entry.
+    let mut adj = vec![0u64; n_unb * w];
+    let entry_live = &live_in[entry * w..(entry + 1) * w];
+    for (wi, &word) in entry_live.iter().enumerate() {
+        let mut m = word;
+        while m != 0 {
+            let t = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let a = wi * 64 + t;
+            let row = &mut adj[a * w..(a + 1) * w];
+            for (r, &lv) in row.iter_mut().zip(entry_live) {
+                *r |= lv;
+            }
+        }
+    }
+    for &b in &rpo {
+        let (s, stp) = (flow.blocks[b].0, stop[b]);
+        let ev_lo = ev_off[s] as usize;
+        let ev_hi = ev_off[stp] as usize;
+        if ev_data[ev_lo..ev_hi].iter().all(|&(k, _)| !matches!(k, EV_DEF | EV_PART | EV_ALLOC)) {
+            continue;
+        }
+        live_buf.fill(0);
+        let mut ei = edges[b].len();
+        for i in (s..stp).rev() {
+            while ei > 0 && edges[b][ei - 1].0 == i {
+                ei -= 1;
+                let t = edges[b][ei].1;
+                union(&mut live_buf, &live_in[t * w..(t + 1) * w]);
+            }
+            let evs_i = evs_of(i);
+            for &(k, u) in evs_i {
+                if matches!(k, EV_DEF | EV_PART | EV_ALLOC) {
+                    let row = &mut adj[u as usize * w..(u as usize + 1) * w];
+                    for (r, &lv) in row.iter_mut().zip(&live_buf) {
+                        *r |= lv;
+                    }
+                }
+            }
+            for &(ek, u) in evs_i.iter().rev() {
+                match ek {
+                    EV_USE => set(&mut live_buf, u as usize),
+                    EV_DEF | EV_ALLOC => clr(&mut live_buf, u as usize),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Symmetrize and clear self-bits.
+    for a in 0..n_unb {
+        clr(&mut adj[a * w..(a + 1) * w], a);
+        for wi in 0..w {
+            let mut m = adj[a * w + wi];
+            while m != 0 {
+                let t = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let b = wi * 64 + t;
+                if b != a {
+                    set(&mut adj[b * w..(b + 1) * w], a);
+                }
+            }
+        }
+    }
+    Ok((adj, w))
 }

@@ -286,27 +286,13 @@ impl<'a> B<'a, '_> {
             }
         };
         if mode == 0 && lv != NONE && v != NONE {
-            if self.is_ref_only_top_val(v) {
-                self.k.ref_only_top_vals.push(lv);
-            }
-            if self.is_summarized_val(v) {
-                self.k.summarized_vals.push(lv);
-            }
-            if self.is_split_iter_val(v) {
-                self.k.split_iter_vals.push(lv);
-            }
+            self.set_val_flag(lv, self.val_flags(v));
             let tmask = self.tuple_inner_only_mask(v);
             if tmask != 0 {
                 self.k.tuple_inner_only_vals.push((lv, tmask));
             }
             if let Some(tv) = self.temp_ref_val(v) {
                 self.k.temp_ref_vals.push((lv, tv));
-            }
-            if self.is_split_out_val(v) {
-                self.k.split_out_vals.push(lv);
-            }
-            if self.is_split_future_val(v) {
-                self.k.split_future_vals.push(lv);
             }
         }
         // `local = v`: the local is written where `v` is last used (no point in between holds neither).

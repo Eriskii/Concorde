@@ -15,7 +15,7 @@ use crate::builtins::Call;
 use crate::derive::{Gen, generate_with_custom};
 use crate::driver::attrs::Custom;
 use crate::driver::{Diag, Expander, Out, RoundStats};
-use crate::tok::{DOLLAR_CRATE, NO_SYM, kind};
+use crate::tok::{DOLLAR_CRATE, kind};
 use concorde_lex::cpu::CpuLexOutput;
 use concorde_lex::sym::FIRST_DYNAMIC;
 
@@ -184,18 +184,27 @@ impl Expander {
         if results.len() != p.jobs.len() {
             results = (0..p.jobs.len()).map(|_| Some(Err("proc-macro host: outputs missing".into()))).collect();
         }
-        let (pre_syms, pre_ranges) = self.pre_resolve_pm_syms(&results);
-        let total_pm_toks: usize = if let Some(&(_, hi)) = pre_ranges.last() {
-            hi
+        let staged = self.pm_stage_outputs(&p.jobs, &results);
+        let (total_pm_toks, total_pm_bytes) = if !staged.is_empty() {
+            let mut nt = 0usize;
+            let mut nb = 0usize;
+            for s in &staged {
+                if let Some(Ok(st)) = s.as_ref() {
+                    nt += st.toks.len();
+                    nb += st.ext_bytes.len() + st.new_sym_buf.len();
+                }
+            }
+            (nt, nb)
         } else {
-            results
+            let nt: usize = results
                 .iter()
                 .filter_map(|r| r.as_ref()?.as_ref().ok()?.tokens.as_ref().ok())
                 .map(Vec::len)
-                .sum()
+                .sum();
+            (nt, nt.saturating_mul(6))
         };
         let add_toks = builtin_toks + total_pm_toks + total_pm_toks / 8;
-        let add_bytes = builtin_bytes + total_pm_toks.saturating_mul(6);
+        let add_bytes = builtin_bytes + total_pm_bytes;
         if add_toks > 0 {
             self.toks.reserve(add_toks);
         }
@@ -203,7 +212,7 @@ impl Expander {
             self.src.ext.reserve(add_bytes);
         }
         let Prep { jobs, decls, units } = p;
-        let mut done = Done { jobs, decls, results, builtins, pre_syms, pre_ranges };
+        let mut done = Done { jobs, decls, results, builtins, staged };
         for u in units {
             self.pm_apply(u, &mut done, outs, st);
         }
@@ -226,6 +235,8 @@ impl Expander {
     }
 
     /// `expand_attrs` on the proc-macro turn, prepared: each item's derives before its attribute, then the attribute.
+    /// Read-only attribute resolution and input token conversion run in parallel across `self.pool` for batches >= 8,
+    /// while hygiene contexts and `dead` marks are committed serially in exact sorted node order.
     fn pm_prep_attrs(&mut self, p: &mut Prep) {
         if self.attr_pending.is_empty() {
             return;
@@ -234,35 +245,91 @@ impl Expander {
         items.sort_unstable();
         items.dedup();
         self.prescan_uses();
-        let mut memo = crate::driver::scope::ResolveCtxMemo::default();
         let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
-        for item in items {
+        enum AttrPrep {
+            Skip,
+            Keep,
+            Ready {
+                attr: u32,
+                m: u32,
+                content: (usize, usize),
+                before: Vec<u32>,
+                stmts: bool,
+                pre: Option<(PmDecl, Vec<PmTok>, Vec<PmTok>)>,
+            },
+        }
+        let prep_one = |memo: &mut crate::driver::scope::ResolveCtxMemo, item: u32| -> AttrPrep {
             let n = item as usize;
             if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
-                continue;
+                return AttrPrep::Skip;
             }
             if held_from != u16::MAX && self.crate_of(item) >= held_from {
-                self.attr_pending.push(item);
-                continue;
+                return AttrPrep::Keep;
             }
-            let Some((attr, Custom::Pm(m), content)) = self.attr_macro_of_with(n, Some(&mut memo)) else {
-                self.attr_pending.push(item);
-                continue;
+            let Some((attr, Custom::Pm(m), content)) = self.attr_macro_of_with(n, Some(memo)) else {
+                return AttrPrep::Keep;
             };
             let before = self.derives_before(n, attr);
             let stmts = self.stmt_position(n);
-            let derives = (!before.is_empty()).then(|| {
-                self.record_derive_helpers(item);
-                let dead = self.dead[n..self.arena.end(n)].to_vec();
-                let u = self.pm_prep_derive(p, item, true);
-                for &d in &before {
-                    let end = self.arena.end(d as usize);
-                    self.dead[d as usize..end].fill(1);
+            let pre = if before.is_empty()
+                && let Some(d) = self.pm_decl(m)
+            {
+                let attr_toks = self.pm_attr_args(content.0, content.1);
+                let pieces = self.pm_configured(n, false, attr);
+                let input = self.pm_tokens(&pieces);
+                Some((d, attr_toks, input))
+            } else {
+                None
+            };
+            AttrPrep::Ready { attr, m, content, before, stmts, pre }
+        };
+        let prepped: Vec<AttrPrep> = if items.len() >= 8 {
+            let _span = concorde_cpu::trace::span("pm_turn: prep attr inputs (parallel)");
+            self.par_map_blocks_with(
+                items.len(),
+                4,
+                items.len() * 16,
+                crate::driver::scope::ResolveCtxMemo::default,
+                |memo, idx| prep_one(memo, items[idx]),
+            )
+        } else {
+            let mut memo = crate::driver::scope::ResolveCtxMemo::default();
+            items.iter().map(|&item| prep_one(&mut memo, item)).collect()
+        };
+        for (item, ap) in items.into_iter().zip(prepped) {
+            let n = item as usize;
+            // Re-check `dead[n]` because an earlier item in this batch may have consumed `item` as a descendant.
+            if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
+                continue;
+            }
+            match ap {
+                AttrPrep::Skip => {}
+                AttrPrep::Keep => self.attr_pending.push(item),
+                AttrPrep::Ready { attr, m, content, before, stmts, pre } => {
+                    let derives = (!before.is_empty()).then(|| {
+                        self.record_derive_helpers(item);
+                        let dead = self.dead[n..self.arena.end(n)].to_vec();
+                        let u = self.pm_prep_derive(p, item, true);
+                        for &d in &before {
+                            let end = self.arena.end(d as usize);
+                            self.dead[d as usize..end].fill(1);
+                        }
+                        (Box::new(u), dead)
+                    });
+                    let (step, mixed) = if derives.is_none()
+                        && let Some((d, attr_toks, input)) = pre
+                    {
+                        let g = self.pm_begin(m, content.0 as u32, content.1 as u32);
+                        let end = self.arena.end(n);
+                        self.dead[n + 1..end].fill(1);
+                        let job = PmJob { index: d.index, globals: g, attr: Some(attr_toks), input, node: item };
+                        (p.job(d, job), g[2].ctx)
+                    } else {
+                        self.pm_prep_attr(p, item, attr, m, content)
+                    };
+                    p.units.push(Unit::Attr { item, m, derives, step, mixed, stmts });
                 }
-                (Box::new(u), dead)
-            });
-            let (step, mixed) = self.pm_prep_attr(p, item, attr, m, content);
-            p.units.push(Unit::Attr { item, m, derives, step, mixed, stmts });
+            }
         }
     }
 
@@ -358,70 +425,6 @@ impl Expander {
             steps.push(p.job(d, PmJob { index, globals: g, attr: None, input, node: item }));
         }
         Unit::Derive { item, steps, eager, builtin }
-    }
-
-    /// Resolves already-known identifiers, lifetimes, and literal suffixes across all `PmOut` streams in parallel
-    /// (read-only `syms.peek`) into one flat table so `pm_append_with_syms` skips serial hash probes on ~99% of tokens
-    /// while preserving exact serial interning order for genuinely new symbols.
-    fn pre_resolve_pm_syms(
-        &mut self,
-        results: &[Option<Result<PmOut, String>>],
-    ) -> (Vec<u32>, Vec<(usize, usize)>) {
-        let mut total = 0usize;
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(results.len());
-        for r in results {
-            let len = r
-                .as_ref()
-                .and_then(|o| o.as_ref().ok())
-                .and_then(|p| p.tokens.as_ref().ok())
-                .map_or(0, Vec::len);
-            ranges.push((total, total + len));
-            total += len;
-        }
-        if total < 4096 {
-            return (Vec::new(), Vec::new());
-        }
-        let _span = concorde_cpu::trace::span("pm_turn: pre-resolve output symbols (parallel)");
-        self.syms.prepare(&self.src);
-        const CHUNK: usize = 2048;
-        let mut chunks: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(total.div_ceil(CHUNK) + results.len());
-        for (j, &(lo, hi)) in ranges.iter().enumerate() {
-            let len = hi - lo;
-            let mut off = 0usize;
-            while off < len {
-                let end = (off + CHUNK).min(len);
-                chunks.push((j, off, end, lo + off));
-                off = end;
-            }
-        }
-        let mut buf: Vec<u32> = Vec::with_capacity(total);
-        let dst = concorde_cpu::RawSlice::new(buf.as_mut_ptr(), total);
-        let this: &Expander = &*self;
-        this.par_each(chunks.len(), total / 64, |ci| {
-            let (j, off, end, base) = chunks[ci];
-            let toks = results[j]
-                .as_ref()
-                .and_then(|o| o.as_ref().ok())
-                .and_then(|p| p.tokens.as_ref().ok())
-                .expect("chunk belongs to Ok tokens");
-            // SAFETY: chunks partition `0..total` into disjoint slices of `buf`'s reserved capacity.
-            let out = unsafe { dst.slice_mut(base, base + (end - off)) };
-            for (slot, t) in out.iter_mut().zip(&toks[off..end]) {
-                *slot = match t.tag {
-                    tag::IDENT if t.text != "$crate" => this.syms.peek(&this.src, t.text.as_bytes()).unwrap_or(NO_SYM),
-                    tag::LIFETIME => this.syms.peek(&this.src, t.text.as_bytes()).unwrap_or(NO_SYM),
-                    tag::LIT => t
-                        .suffix
-                        .as_deref()
-                        .and_then(|s| this.syms.peek(&this.src, s.as_bytes()))
-                        .unwrap_or(NO_SYM),
-                    _ => NO_SYM,
-                };
-            }
-        });
-        // SAFETY: every index in `0..total` was written by exactly one chunk above.
-        unsafe { buf.set_len(total) };
-        (buf, ranges)
     }
 
     /// Appends one pre-lexed builtin derive from `BatchedBuiltins` in exact `derives_on_cpu` order.
@@ -616,7 +619,7 @@ impl Expander {
         }
     }
 
-    /// A step's output appended (`pm_received`, `pm_append_with_syms`): its token range.
+    /// A step's output appended (`pm_received`, `pm_commit_staged` / `pm_append`): its token range.
     fn pm_output(&mut self, s: Step, done: &mut Done) -> Result<(usize, usize), String> {
         let j = match s {
             Step::Job(j) => j,
@@ -625,8 +628,10 @@ impl Expander {
         let out = done.results[j].take().unwrap_or_else(|| Err("proc-macro host: an output taken twice".into()));
         let node = done.jobs[j].node;
         let toks = self.pm_received(node, &done.decls[j], out)?;
-        let pre = done.pre_ranges.get(j).map(|&(lo, hi)| &done.pre_syms[lo..hi]);
-        self.pm_append_with_syms(&toks, pre, self.crate_of(node))
+        if let Some(res) = done.staged.get_mut(j).and_then(Option::take) {
+            return res.map(|st| self.pm_commit_staged(st));
+        }
+        self.pm_append(&toks, self.crate_of(node))
     }
 }
 
@@ -739,6 +744,5 @@ struct Done {
     decls: Vec<PmDecl>,
     results: Vec<Option<Result<PmOut, String>>>,
     builtins: Option<BatchedBuiltins>,
-    pre_syms: Vec<u32>,
-    pre_ranges: Vec<(usize, usize)>,
+    staged: Vec<Option<Result<output::StagedPmOut, String>>>,
 }

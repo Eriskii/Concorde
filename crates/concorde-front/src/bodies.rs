@@ -19,22 +19,29 @@ const MAX_NESTING: usize = 32;
 /// a body a macro's output came with) is parsed again as a body like the others, as body preparation always did: its
 /// macros are expanded and the splice emits the body in place of those children.
 pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
-    unparsed_leaves_but(ex, from, &[], None)
+    unparsed_leaves_but(ex, from, &[], None, None)
 }
 
-/// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id), optionally filtering out
-/// pure-expression, macro-free, item-free, `#[cfg]`-free `FN_BODY` leaves of crates marked in `lazy`.
-fn unparsed_leaves_but(ex: &Expander, from: usize, skip: &[bool], lazy: Option<&LazyFilter<'_>>) -> Vec<u32> {
+/// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id), skipping nodes `< before` in crates
+/// already processed in the pre-proc-macro body pass (`done_before`), and optionally filtering out pure-expression,
+/// macro-free, item-free, `#[cfg]`-free `FN_BODY` leaves of crates marked in `lazy`.
+fn unparsed_leaves_but(
+    ex: &Expander,
+    from: usize,
+    skip: &[bool],
+    done_before: Option<(usize, &[bool])>,
+    lazy: Option<&LazyFilter<'_>>,
+) -> Vec<u32> {
     let n = ex.arena.len().max(from);
     let chunks = (n - from).div_ceil(LEAF_CHUNK);
     if chunks < 2 {
-        return leaves_in(ex, skip, lazy, from, n);
+        return leaves_in(ex, skip, done_before, lazy, from, n);
     }
     let mut found: Vec<Vec<u32>> = vec![vec![]; chunks];
     let slot_ptr = Dst(found.as_mut_ptr());
     ex.pool.for_each_claimed(chunks, 2, |c| {
         let lo = from + c * LEAF_CHUNK;
-        let v = leaves_in(ex, skip, lazy, lo, (lo + LEAF_CHUNK).min(n));
+        let v = leaves_in(ex, skip, done_before, lazy, lo, (lo + LEAF_CHUNK).min(n));
         // SAFETY: chunk `c` is claimed once and exclusively owns `found[c]`.
         unsafe { slot_ptr.write(c, v) };
     });
@@ -72,7 +79,14 @@ fn declares_macro(ex: &Expander, i: usize) -> bool {
 const LEAF_CHUNK: usize = 1 << 13;
 
 /// `unparsed_leaves` among the nodes `lo..hi`.
-fn leaves_in(ex: &Expander, skip: &[bool], lazy: Option<&LazyFilter<'_>>, lo: usize, hi: usize) -> Vec<u32> {
+fn leaves_in(
+    ex: &Expander,
+    skip: &[bool],
+    done_before: Option<(usize, &[bool])>,
+    lazy: Option<&LazyFilter<'_>>,
+    lo: usize,
+    hi: usize,
+) -> Vec<u32> {
     let a = &ex.arena;
     let has_body_roots = !ex.body_root.is_empty();
     let root_crate = |r: u32| -> Option<u16> {
@@ -149,6 +163,12 @@ fn leaves_in(ex: &Expander, skip: &[bool], lazy: Option<&LazyFilter<'_>>, lo: us
             res
         };
         if let Some((cr, in_body)) = live_cr {
+            if let Some((before, done)) = done_before
+                && i < before
+                && done.get(cr as usize).copied().unwrap_or(false)
+            {
+                continue;
+            }
             if let Some(lf) = lazy
                 && lf.is_lazy_crate(cr)
             {
@@ -333,11 +353,12 @@ pub fn expand_all_but(
     room: Option<(usize, usize)>,
     skip: &[bool],
 ) -> Result<BodyStats, String> {
-    expand_all_with_hook(ex, syn, gpu, early, room, skip, &[], &mut || Ok(()))
+    expand_all_with_hook(ex, syn, gpu, early, room, skip, None, &[], &mut || Ok(()))
 }
 
 /// `expand_all_but` with an `on_gpu_idle` callback invoked right after each body round's GPU parse completes (before
-/// CPU linking & body macro expansion), allowing the caller to submit buffer residency on the idle GPU window, and an
+/// CPU linking & body macro expansion), allowing the caller to submit buffer residency on the idle GPU window, an
+/// optional `done_before` `(arena_len, crate_mask)` skipping leaves already handled before proc macros ran, and an
 /// optional `lazy_crates` mask skipping pure, macro-free, `#[cfg]`-free, item-free `FN_BODY` leaves of those crates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_all_with_hook(
@@ -347,6 +368,7 @@ pub(crate) fn expand_all_with_hook(
     early: Option<Early>,
     room: Option<(usize, usize)>,
     skip: &[bool],
+    done_before: Option<(usize, &[bool])>,
     lazy_crates: &[bool],
     on_gpu_idle: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<BodyStats, String> {
@@ -358,7 +380,13 @@ pub(crate) fn expand_all_with_hook(
         let span = concorde_cpu::trace::span("bodies: find leaves");
         // Only lazify top-level items in round 0; nested items discovered inside bodies (round >= 1) depend on their
         // enclosing block's local items and must stay eager.
-        let leaves = unparsed_leaves_but(ex, from, skip, if round == 0 { lazy_filter.as_ref() } else { None });
+        let leaves = unparsed_leaves_but(
+            ex,
+            from,
+            skip,
+            if round == 0 { done_before } else { None },
+            if round == 0 { lazy_filter.as_ref() } else { None },
+        );
         if round == 0
             && let Some(lf) = lazy_filter.as_ref()
         {
@@ -393,6 +421,7 @@ pub(crate) fn expand_all_with_hook(
 /// demand if reachable.
 struct LazyFilter<'a> {
     lazy_crates: &'a [bool],
+    eager_bloom: u64,
     eager_syms: concorde_cpu::FxSet<u32>,
     trace: bool,
     c_skipped: std::sync::atomic::AtomicUsize,
@@ -406,6 +435,7 @@ struct LazyFilter<'a> {
 impl<'a> LazyFilter<'a> {
     fn new(ex: &mut Expander, lazy_crates: &'a [bool]) -> Self {
         let mut eager_syms = concorde_cpu::FxSet::default();
+        let mut eager_bloom = 0u64;
         for name in [
             b"cfg".as_slice(),
             b"cfg_attr",
@@ -427,11 +457,13 @@ impl<'a> LazyFilter<'a> {
             b"include",
         ] {
             if let Some(id) = ex.syms.find(&ex.src, name) {
+                eager_bloom |= 1u64 << (id & 63);
                 eager_syms.insert(id);
             }
         }
         Self {
             lazy_crates,
+            eager_bloom,
             eager_syms,
             trace: concorde_cpu::trace::front(""),
             c_skipped: Default::default(),
@@ -509,7 +541,7 @@ impl<'a> LazyFilter<'a> {
             {
                 return true;
             }
-            if self.eager_syms.contains(&s) {
+            if (self.eager_bloom & (1u64 << (s & 63))) != 0 && self.eager_syms.contains(&s) {
                 return true;
             }
             // Any macro invocation `ident ! ( / [ / {` (ignores `!=` via `F_JOINT == 0`, `if !x` via `is_open`, and
@@ -694,8 +726,13 @@ pub struct S {
 
         // Lazy filter keeps the macro-containing default eager (`mk!()`) and skips the macro-free literal (`7`).
         let lazy = LazyFilter::new(&mut ex, &[true]);
-        let eager_leaves = unparsed_leaves_but(&ex, 0, &[], Some(&lazy));
+        let eager_leaves = unparsed_leaves_but(&ex, 0, &[], None, Some(&lazy));
         assert_eq!(eager_leaves, vec![leaves[0]], "expected only `with_macro = mk!()` to be eager under lazy filter");
+        // `done_before` skips leaves `< before` in already-processed crates without re-running `LazyFilter`.
+        let skipped_before = unparsed_leaves_but(&ex, 0, &[], Some((ex.arena.len(), &[true])), Some(&lazy));
+        assert!(skipped_before.is_empty(), "expected done_before to skip prior leaves, got {skipped_before:?}");
+        let kept_after = unparsed_leaves_but(&ex, 0, &[], Some((leaves[0] as usize, &[true])), Some(&lazy));
+        assert_eq!(kept_after, vec![leaves[0]], "expected done_before to keep leaves >= before");
 
         // Full body expansion populates `ex.body_root` for both defaulted fields and expands `mk!()`.
         let st = expand_all(&mut ex, &mut syn, None, None, None).unwrap();

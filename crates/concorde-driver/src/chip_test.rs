@@ -170,7 +170,10 @@ fn main() {
     let big: i128 = 1_000_000_000_000i128 * 987_654_321i128 + 42;
     let flt = ((1..=100).map(|i| (i as f64).sqrt()).sum::<f64>() * 1000.0) as u64;
 
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
     let caught = catch_unwind(AssertUnwindSafe(panic_inner)).is_err();
+    std::panic::set_hook(prev);
     let drops = DROPS.load(Ordering::SeqCst);
     assert!(caught && drops == 2);
 
@@ -1265,5 +1268,12 @@ mod tests {
         assert_eq!(sanitize_chip_name("Apple M5 Pro"), "apple-m5-pro");
         assert_eq!(sanitize_chip_name("Apple M1 Max (Virtual)"), "apple-m1-max-virtual");
         assert_eq!(sanitize_chip_name("   "), "unknown-chip");
+    }
+
+    #[test]
+    fn stress_program_silences_intentional_unwind_panic_hook() {
+        assert!(STRESS_PROGRAM.contains("std::panic::take_hook()"));
+        assert!(STRESS_PROGRAM.contains("std::panic::set_hook(Box::new(|_| {}))"));
+        assert!(STRESS_PROGRAM.contains("std::panic::set_hook(prev)"));
     }
 }

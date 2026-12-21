@@ -170,34 +170,43 @@ impl Expander {
         if a.size[n] <= 1 {
             return None;
         }
+        let mut found = None;
         for c in a.children(n) {
-            if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 || self.dead[c] != 0 {
+            if a.kind(c) != k::ATTR {
+                break;
+            }
+            if a.flags(c) & 1 != 0 || self.dead[c] != 0 {
                 continue;
             }
             if !self.attr_maybe_matches(c, |s| self.attr_name(s)) {
                 continue;
             }
-            for (lo, hi) in self.attr_effective(c) {
+            self.for_each_attr_effective(c, |lo, hi| {
+                if found.is_some() {
+                    return;
+                }
                 let (segs, global, _) = self.pm_attr_path(lo, hi);
-                let Some(&(last, _)) = segs.last() else { continue };
+                let Some(&(last, _)) = segs.last() else { return };
                 if !self.attr_name(last) {
-                    continue;
+                    return;
                 }
                 if segs.len() == 1 && !global && self.is_derive_helper_of(n, last, memo.as_deref_mut()) {
-                    continue;
+                    return;
                 }
                 let Some(m) = (match memo.as_deref_mut() {
                     Some(m) => self.resolve_path_memo(n as u32, &segs, global, m),
                     None => self.resolve_path(n as u32, &segs, global),
                 }) else {
-                    continue;
+                    return;
                 };
                 if self.pm_decl_ref(m).is_some_and(|d| d.kind == ATTR) {
-                    return Some((c as u32, Custom::Pm(m), (lo, hi)));
+                    found = Some((c as u32, Custom::Pm(m), (lo, hi)));
+                } else if self.macros[m as usize].attr != NONE {
+                    found = Some((c as u32, Custom::Rules(self.macros[m as usize].attr), (lo, hi)));
                 }
-                if self.macros[m as usize].attr != NONE {
-                    return Some((c as u32, Custom::Rules(self.macros[m as usize].attr), (lo, hi)));
-                }
+            });
+            if found.is_some() {
+                return found;
             }
         }
         None
@@ -253,7 +262,9 @@ impl Expander {
                 let kd = (h & 0xFFFF) as u16;
                 if is_item_kind(kd) {
                     let n = lo + off;
-                    if self.dead[n] != 0 {
+                    // Outer `k::ATTR` children are strictly first on every item node (`AST.md`), so items without a
+                    // leading `ATTR` child cannot carry an attribute macro.
+                    if n + 1 >= a.len() || a.kind(n + 1) != k::ATTR || self.dead[n] != 0 {
                         continue;
                     }
                     let m = if use_memo {
@@ -292,7 +303,26 @@ impl Expander {
             found.extend(f);
             targets.extend(t);
         }
-        self.attr_pending.extend(found);
+        if !found.is_empty() {
+            let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
+            if held_from != u16::MAX {
+                let mut active = false;
+                for n in found {
+                    if self.crate_of(n) >= held_from {
+                        self.pm.as_mut().unwrap().held_attrs.push(n);
+                    } else {
+                        self.attr_pending.push(n);
+                        active = true;
+                    }
+                }
+                if active {
+                    self.bump_item_epoch();
+                }
+            } else {
+                self.attr_pending.extend(found);
+                self.bump_item_epoch();
+            }
+        }
         if let Some(pm) = self.pm.as_mut() {
             pm.body_targets.extend(targets.iter().copied());
             self.body_pending.extend(targets);
@@ -303,7 +333,7 @@ impl Expander {
     /// attribute names no macro yet (defined later) stays queued, and so does one an attribute proc macro will
     /// consume, unless this is the round's proc-macro turn (`pm_turn`: proc macros go last, `round_with`).
     pub(crate) fn expand_attrs(&mut self, outs: &mut Vec<Out>, st: &mut RoundStats, pm_turn: bool) {
-        if self.attr_pending.is_empty() {
+        if self.attr_pending.is_empty() || (!pm_turn && self.attr_rule_names.is_empty()) {
             return;
         }
         let mut items = std::mem::take(&mut self.attr_pending);
@@ -366,11 +396,20 @@ impl Expander {
     pub(crate) fn derives_before(&self, n: usize, attr: u32) -> Vec<u32> {
         let (mut before, mut after) = (vec![], false);
         for c in self.arena.children(n) {
-            if self.arena.kind(c) != k::ATTR || self.arena.flags(c) & 1 != 0 || self.dead[c] != 0 {
+            if self.arena.kind(c) != k::ATTR {
+                break;
+            }
+            if self.arena.flags(c) & 1 != 0 || self.dead[c] != 0 {
                 continue;
             }
-            let eff = self.attr_effective(c);
-            if !eff.is_empty() && eff.iter().all(|&(x, y)| self.derive_head(x, y).is_some()) {
+            let (mut any, mut all_derive) = (false, true);
+            self.for_each_attr_effective(c, |x, y| {
+                any = true;
+                if self.derive_head(x, y).is_none() {
+                    all_derive = false;
+                }
+            });
+            if any && all_derive {
                 if (c as u32) < attr {
                     before.push(c as u32);
                 } else {
@@ -481,51 +520,73 @@ impl Expander {
     pub(crate) fn custom_derives_of_with(
         &self,
         item: usize,
+        memo: Option<&mut super::scope::ResolveCtxMemo>,
+    ) -> Vec<(u32, Custom, u32)> {
+        self.custom_derives_of_in(item, memo, None)
+    }
+
+    fn custom_derives_of_in(
+        &self,
+        item: usize,
         mut memo: Option<&mut super::scope::ResolveCtxMemo>,
+        aliases: Option<&concorde_cpu::FxSet<u32>>,
     ) -> Vec<(u32, Custom, u32)> {
         if !self.any_derive_names() {
             return vec![];
         }
         let t = &self.toks;
+        let a = &self.arena;
         let mut out = vec![];
         let mut k = 0u32;
-        for (lo, hi) in self.effective_attrs(item) {
-            let Some(name) = self.derive_head(lo, hi) else { continue };
-            for (a, b) in split_commas(t, name + 2, hi - 1) {
-                if !(a..b).any(|i| t.kind[i] == kind::IDENT) {
-                    continue;
-                }
-                let (segs, global, _) = self.pm_attr_path(a, b);
-                let custom = |m: u32| {
-                    self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) || self.macros[m as usize].derive != NONE
-                };
-                if let Some(&(last, _)) = segs.last()
-                    && (self.derive_name(last) || self.is_use_alias(last))
-                    && let Some(m) = (match memo.as_deref_mut() {
-                        Some(m) => self.resolve_path_memo(item as u32, &segs, global, m),
-                        None => self.resolve_path(item as u32, &segs, global),
-                    })
-                    .and_then(|m| {
-                        // (A bare name the crate imports: the import first, `resolve_imported`.)
-                        if custom(m) || segs.len() > 1 || global {
-                            Some(m)
-                        } else {
-                            let imp = match memo.as_deref_mut() {
-                                Some(mm) => self.resolve_imported_memo(item as u32, last, mm),
-                                None => self.resolve_imported(item as u32, last),
-                            };
-                            imp.filter(|&i| custom(i)).or(Some(m))
-                        }
-                    })
-                {
-                    if self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) {
-                        out.push((k, Custom::Pm(m), a as u32));
-                    } else if self.macros[m as usize].derive != NONE {
-                        out.push((k, Custom::Rules(self.macros[m as usize].derive), segs[0].1));
-                    }
-                }
-                k += 1;
+        for c in a.children(item) {
+            if a.kind(c) != k::ATTR {
+                break;
             }
+            if a.flags(c) & 1 != 0 {
+                continue;
+            }
+            self.for_each_attr_effective(c, |lo, hi| {
+                let Some(name) = self.derive_head(lo, hi) else { return };
+                for (x, y) in split_commas(t, name + 2, hi - 1) {
+                    if !(x..y).any(|i| t.kind[i] == kind::IDENT) {
+                        continue;
+                    }
+                    let (segs, global, _) = self.pm_attr_path(x, y);
+                    let custom = |m: u32| {
+                        self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) || self.macros[m as usize].derive != NONE
+                    };
+                    if let Some(&(last, _)) = segs.last()
+                        && (self.derive_name(last)
+                            || match aliases {
+                                Some(al) => al.contains(&last),
+                                None => self.is_use_alias(last),
+                            })
+                        && let Some(m) = (match memo.as_deref_mut() {
+                            Some(m) => self.resolve_path_memo(item as u32, &segs, global, m),
+                            None => self.resolve_path(item as u32, &segs, global),
+                        })
+                        .and_then(|m| {
+                            // (A bare name the crate imports: the import first, `resolve_imported`.)
+                            if custom(m) || segs.len() > 1 || global {
+                                Some(m)
+                            } else {
+                                let imp = match memo.as_deref_mut() {
+                                    Some(mm) => self.resolve_imported_memo(item as u32, last, mm),
+                                    None => self.resolve_imported(item as u32, last),
+                                };
+                                imp.filter(|&i| custom(i)).or(Some(m))
+                            }
+                        })
+                    {
+                        if self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) {
+                            out.push((k, Custom::Pm(m), x as u32));
+                        } else if self.macros[m as usize].derive != NONE {
+                            out.push((k, Custom::Rules(self.macros[m as usize].derive), segs[0].1));
+                        }
+                    }
+                    k += 1;
+                }
+            });
         }
         out
     }
@@ -538,11 +599,15 @@ impl Expander {
     /// Classifies the round's derive items in one pass (parallelized on the pool for large batches):
     /// `(builtin_only, rules_custom, pm_custom)`, preserving exact input order.
     pub(crate) fn classify_derives(&self, items: Vec<u32>) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-        if !self.any_derive_names() {
+        if !self.any_derive_names() || items.is_empty() {
             return (items, vec![], vec![]);
         }
+        self.prescan_uses();
+        // Snapshot `alias_names` once per batch (typically a few hundred symbols) so workers never acquire
+        // `self.renames.read()` per derive token while resolving paths.
+        let aliases = self.with_use_aliases(|al| al.clone());
         let classify = |item: u32, memo: Option<&mut super::scope::ResolveCtxMemo>| -> u8 {
-            let cs = self.custom_derives_of_with(item as usize, memo);
+            let cs = self.custom_derives_of_in(item as usize, memo, Some(&aliases));
             if cs.is_empty() {
                 0
             } else if cs.iter().any(|d| matches!(d.1, Custom::Pm(_))) {
@@ -552,7 +617,6 @@ impl Expander {
             }
         };
         let tags: Vec<u8> = if items.len() >= 128 {
-            self.prescan_uses();
             self.par_map_blocks_with(
                 items.len(),
                 64,
@@ -561,7 +625,8 @@ impl Expander {
                 |memo, i| classify(items[i], Some(memo)),
             )
         } else {
-            items.iter().map(|&it| classify(it, None)).collect()
+            let mut memo = super::scope::ResolveCtxMemo::default();
+            items.iter().map(|&it| classify(it, Some(&mut memo))).collect()
         };
         let (mut builtin, mut rules, mut pm) = (vec![], vec![], vec![]);
         for (it, tag) in items.into_iter().zip(tags) {

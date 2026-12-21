@@ -576,6 +576,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let body_room = |opts: &Options, ld: &Loaded| {
         if opts.lazy_std_bodies { (ld.n_tokens / 6, ld.n_nodes / 2) } else { (ld.n_tokens / 2, ld.n_nodes * 2) }
     };
+    let mut pre_pm_done: Option<(usize, Vec<bool>)> = None;
     if pm_split {
         // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
@@ -587,9 +588,11 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let room = Some(body_room(opts, &ld));
             let skip = ex.pm_dependent_crates();
             let lazy = lazy_std_crates(opts, &map, ex.crates.len());
-            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, &lazy, &mut || {
+            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, None, &lazy, &mut || {
                 finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
             })?;
+            let done: Vec<bool> = skip.into_iter().map(|dep| !dep).collect();
+            pre_pm_done = Some((ex.arena.len(), done));
             tm.bodies = ms(tb);
         }
         if let (Some(host), Some(lo)) = (host.take(), program_lo) {
@@ -655,7 +658,8 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
         let room = (!pm_split).then_some(body_room(opts, &ld));
         let lazy = lazy_std_crates(opts, &map, ex.crates.len());
-        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], &lazy, &mut || {
+        let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
+        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], done_before, &lazy, &mut || {
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
         })?;
         tm.bodies += ms(t);

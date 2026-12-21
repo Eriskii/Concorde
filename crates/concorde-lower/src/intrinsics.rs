@@ -186,12 +186,12 @@ impl Fx<'_, '_, '_> {
                 };
                 Ok(V::Sc(self.konst(TY_I64, n as u64), TY_I64))
             }
-            "abort" | "unreachable" => {
+            "abort" | "abort_immediate" | "unreachable" => {
                 self.b.trap();
                 self.b.block();
                 Ok(V::Zst)
             }
-            "breakpoint" => {
+            "breakpoint" | "resumable_breakpoint" => {
                 if self.cx.target.arch == concorde_load::Arch::X86_64 {
                     self.b.trap();
                 } else {
@@ -518,7 +518,7 @@ impl Fx<'_, '_, '_> {
             }
             // A `TypeId` is a 128-bit hash of the (monomorphic) type's structure (`canon::type_hash`): unique per type,
             // and independent of interner ids (which differ between shards and with the order types were interned).
-            "type_id" => {
+            "type_id" | "reflection::type_id" => {
                 let out = self.obj(rtl.size, rtl.align);
                 self.zero(out, rtl.size);
                 let h = crate::canon::type_hash(&self.cx.lc.tcx.solver.tcx, targs[0]);
@@ -529,7 +529,7 @@ impl Fx<'_, '_, '_> {
                 Ok(self.load_v(out, &rtl))
             }
             // `TypeId == TypeId`: the 16 bytes compared.
-            "type_id_eq" => {
+            "type_id_eq" | "reflection::type_id_eq" => {
                 let (a, b) = (vals[0], vals[1]);
                 let (atl, btl) = (self.tl(a.1)?, self.tl(b.1)?);
                 let (pa, pb) = (self.v_place(a.0, &atl), self.v_place(b.0, &btl));
@@ -539,7 +539,7 @@ impl Fx<'_, '_, '_> {
                 let e1 = self.b.cmp_new(OP_ICMP_EQ, TY_I64, x1, y1);
                 Ok(V::Sc(self.b.bin_new(OP_AND, TY_I8, e0, e1), TY_I8))
             }
-            "type_name" => {
+            "type_name" | "reflection::type_name" => {
                 let name = self.cx.type_name(targs[0]);
                 let off = self.cx.rodata(self.b.m, name.as_bytes());
                 let p = self.tmp(TY_PTR);
@@ -568,16 +568,22 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// The `f32`/`f64` intrinsics without a fallback body, as the libSystem calls LLVM makes of them on this target:
-    /// libm's `sqrt`, `fma`, `floor`, `ceil`, `trunc`, `round`, `rint` (ties to even, the default rounding mode) and
-    /// compiler-rt's `__powidf2`/`__powisf2` (in libSystem).
+    /// The `f32`/`f64` intrinsics without a fallback body (both `1.99` suffixed `sqrtf64` and `1.101+` generic
+    /// `sqrt<f64>` forms), as the libSystem calls LLVM makes of them on this target: libm's `sqrt`, `fma`, `floor`,
+    /// `ceil`, `trunc`, `round`, `rint`, `pow`, `sin`, `cos`, `exp`, `exp2`, `log`, `log2`, `log10` and compiler-rt's
+    /// `__powidf2`/`__powisf2`.
     fn float_libcall(&mut self, name: &str, vals: &[(V, u32)]) -> R<Option<V>> {
-        let (base, fty) = match name.strip_suffix("f64") {
-            Some(b) => (b, TY_F64),
-            None => match name.strip_suffix("f32") {
-                Some(b) => (b, TY_F32),
-                None => return Ok(None),
-            },
+        let (base, fty) = if let Some(b) = name.strip_suffix("f64") {
+            (b, TY_F64)
+        } else if let Some(b) = name.strip_suffix("f32") {
+            (b, TY_F32)
+        } else if let Some(&(_, t0)) = vals.first()
+            && let Ok(tl) = self.tl(t0)
+            && matches!(tl.sc, Some(TY_F32 | TY_F64))
+        {
+            (name, tl.sc.unwrap())
+        } else {
+            return Ok(None);
         };
         // `f64::max` / `f64::min`: LLVM's `maxnum` / `minnum` in rustc's builds, AArch64's `fmaxnm` / `fminnm`
         // (`lane_fmax`); the fallback body returned the second of two equal operands, `-0.0` for `0.0f64.max(-0.0)`.
@@ -589,26 +595,19 @@ impl Fx<'_, '_, '_> {
             let (a, b) = (self.sc(vals[0].0, fty)?, self.sc(vals[1].0, fty)?);
             return Ok(Some(V::Sc(self.lane_fmax(max, fty, a, b), fty)));
         }
-        let c = match base.trim_end_matches('_') {
-            "sqrt" => "sqrt",
-            "fma" => "fma",
-            "floor" => "floor",
-            "ceil" => "ceil",
-            "trunc" => "trunc",
-            "round" => "round",
-            "round_ties_even" => "rint",
-            "powi" => {
-                let imp = self.import_c(if fty == TY_F64 { "__powidf2" } else { "__powisf2" });
-                let (x, n) = (self.sc(vals[0].0, fty)?, self.sc(vals[1].0, TY_I32)?);
-                self.b.op(OP_ARGF, fty, 0, 0, x, 0);
-                self.b.op(OP_ARG, TY_I32, 0, 0, n, 0);
-                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
-                let d = self.tmp(fty);
-                self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
-                return Ok(Some(V::Sc(d, fty)));
-            }
-            _ => return Ok(None),
+        let Some(c) = float_libm_name(base) else {
+            return Ok(None);
         };
+        if c == "__powi" {
+            let imp = self.import_c(if fty == TY_F64 { "__powidf2" } else { "__powisf2" });
+            let (x, n) = (self.sc(vals[0].0, fty)?, self.sc(vals[1].0, TY_I32)?);
+            self.b.op(OP_ARGF, fty, 0, 0, x, 0);
+            self.b.op(OP_ARG, TY_I32, 0, 0, n, 0);
+            self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+            let d = self.tmp(fty);
+            self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+            return Ok(Some(V::Sc(d, fty)));
+        }
         let args: Vec<_> = vals.iter().map(|&(v, _)| self.sc(v, fty)).collect::<R<_>>()?;
         Ok(Some(V::Sc(self.lane_libm(c, fty, &args), fty)))
     }
@@ -666,5 +665,49 @@ impl Fx<'_, '_, '_> {
             }
             _ => Err(format!("intrinsic `atomic_{op}` is not supported yet")),
         }
+    }
+}
+
+/// Maps a suffixed (`1.99`) or generic (`1.101+`) float intrinsic stem to its libm symbol stem (`"__powi"` for
+/// compiler-rt `__powidf2`/`__powisf2`).
+fn float_libm_name(base: &str) -> Option<&'static str> {
+    Some(match base.trim_end_matches('_') {
+        "sqrt" => "sqrt",
+        "fma" | "fmuladd" => "fma",
+        "floor" => "floor",
+        "ceil" => "ceil",
+        "trunc" => "trunc",
+        "round" => "round",
+        "round_ties_even" => "rint",
+        "pow" | "powf" => "pow",
+        "sin" => "sin",
+        "cos" => "cos",
+        "exp" => "exp",
+        "exp2" => "exp2",
+        "log" => "log",
+        "log2" => "log2",
+        "log10" => "log10",
+        "powi" => "__powi",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::float_libm_name;
+
+    #[test]
+    fn float_libm_name_handles_stable_suffixed_and_nightly_generic_stems() {
+        assert_eq!(float_libm_name("sqrt"), Some("sqrt"));
+        assert_eq!(float_libm_name("fma"), Some("fma"));
+        assert_eq!(float_libm_name("fmuladd"), Some("fma"));
+        assert_eq!(float_libm_name("round_ties_even_"), Some("rint"));
+        assert_eq!(float_libm_name("round_ties_even"), Some("rint"));
+        assert_eq!(float_libm_name("pow"), Some("pow"));
+        assert_eq!(float_libm_name("powf"), Some("pow"));
+        assert_eq!(float_libm_name("powi"), Some("__powi"));
+        assert_eq!(float_libm_name("sin"), Some("sin"));
+        assert_eq!(float_libm_name("log10"), Some("log10"));
+        assert_eq!(float_libm_name("unknown_op"), None);
     }
 }

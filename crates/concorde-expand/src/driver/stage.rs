@@ -322,14 +322,17 @@ impl Expander {
             })
             .collect();
         jobs.sort_unstable();
-        let groups = group_runs(&jobs, |j| j.0);
-        const GROUP_BLOCK: usize = 32;
+        let mut groups = group_runs(&jobs, |j| j.0);
+        // Largest expansion groups first so mega-macros (e.g. Bevy `all_tuples!`, `glam`) do not become tail stragglers.
+        groups.sort_unstable_by_key(|&(lo, hi)| std::cmp::Reverse(hi - lo));
+        const GROUP_BLOCK: usize = 8;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
         let blocks = self.par_map_blocks(n_blocks, 1, groups.len(), |b| {
             with_worker_scratch(|scr| {
                 let g_lo = b * GROUP_BLOCK;
                 let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
-                let mut local = Vec::with_capacity(groups[g_hi - 1].1 - groups[g_lo].0);
+                let cap: usize = groups[g_lo..g_hi].iter().map(|&(lo, hi)| hi - lo).sum();
+                let mut local = Vec::with_capacity(cap);
                 for &(lo, hi) in &groups[g_lo..g_hi] {
                     let e = self.expansions[jobs[lo].0 as usize];
                     let tab = self.match_expansion(&e, scr);
@@ -412,8 +415,9 @@ impl Expander {
             })
             .collect();
         jobs.sort_unstable_by_key(|&(item, _, j)| (item, j));
-        let groups = group_runs(&jobs, |j| j.0);
-        const GROUP_BLOCK: usize = 32;
+        let mut groups = group_runs(&jobs, |j| j.0);
+        groups.sort_unstable_by_key(|&(lo, hi)| std::cmp::Reverse(hi - lo));
+        const GROUP_BLOCK: usize = 8;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
         let mut ordered: Vec<Option<Result<(String, std::borrow::Cow<'static, str>), String>>> =
             (0..which.len()).map(|_| None).collect();

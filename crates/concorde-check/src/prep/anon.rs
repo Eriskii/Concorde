@@ -103,6 +103,36 @@ struct Rw<'a, 'b> {
     facts: &'a crate::facts::Facts,
 }
 
+/// Collects token text for `[t0..t1)` with invisible paren groups mapped to `(` / `)`, stripping outer `{ ... }`.
+/// When `idents` is provided, also records unique `(text, sym)` identifier pairs seen in the span.
+fn span_tokens(d: &Dump<'_>, t0: usize, t1: usize, mut idents: Option<&mut Vec<(String, u32)>>) -> Vec<String> {
+    let p = &d.c.parsed;
+    let kind = p.lex.kind.as_slice();
+    let aux = p.lex.aux.as_slice();
+    let mut toks: Vec<String> = Vec::with_capacity(t1 - t0);
+    for t in t0..t1 {
+        let s = match kind[t] {
+            k if k == concorde_lex::TokenKind::OpenParen as u8 => "(".into(),
+            k if k == concorde_lex::TokenKind::CloseParen as u8 => ")".into(),
+            _ => p.tok_text(t),
+        };
+        if let Some(ids) = idents.as_deref_mut()
+            && kind[t] == concorde_lex::TokenKind::Ident as u8
+        {
+            let sym = aux[t];
+            if !ids.iter().any(|(_, x)| *x == sym) {
+                ids.push((s.clone(), sym));
+            }
+        }
+        toks.push(s);
+    }
+    if toks.len() >= 2 && toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
+        toks.pop();
+        toks.remove(0);
+    }
+    toks
+}
+
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
 /// `array_impl_default!`, `{ 4 * 3 }`) and of the sizes and alignments of primitive types (`{ size_of::<u16>() }`,
 /// `mem::align_of::<u64>()`), from its tokens.
@@ -112,19 +142,7 @@ fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     if t1 <= t0 || t1 - t0 > 512 {
         return None;
     }
-    // An invisible group (an interpolated `expr` fragment: rand's `impl_fill_arrays!` writes `[T; $n - 1]` with `$n`
-    // one, 32 deep) has no text: it groups as parentheses.
-    let kind = p.lex.kind.as_slice();
-    let mut toks: Vec<String> = (t0..t1)
-        .map(|t| match kind[t] {
-            k if k == concorde_lex::TokenKind::OpenParen as u8 => "(".into(),
-            k if k == concorde_lex::TokenKind::CloseParen as u8 => ")".into(),
-            _ => p.tok_text(t),
-        })
-        .collect();
-    if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
-        toks = toks[1..toks.len() - 1].to_vec();
-    }
+    let toks = span_tokens(d, t0, t1, None);
     let v = concorde_ty::const_expr::eval(&fold_prim_layout(&toks))?;
     u64::try_from(v).ok()
 }
@@ -193,28 +211,8 @@ fn eval_const_span_in_mod(
     if depth > 4 || t1 <= t0 || t1 - t0 > 512 {
         return None;
     }
-    let p = &d.c.parsed;
-    let kind = p.lex.kind.as_slice();
-    let aux = p.lex.aux.as_slice();
-    let mut toks: Vec<String> = Vec::with_capacity(t1 - t0);
     let mut idents: Vec<(String, u32)> = Vec::new();
-    for t in t0..t1 {
-        let s = match kind[t] {
-            k if k == concorde_lex::TokenKind::OpenParen as u8 => "(".into(),
-            k if k == concorde_lex::TokenKind::CloseParen as u8 => ")".into(),
-            _ => p.tok_text(t),
-        };
-        if kind[t] == concorde_lex::TokenKind::Ident as u8 {
-            let sym = aux[t];
-            if !idents.iter().any(|(_, x)| *x == sym) {
-                idents.push((s.clone(), sym));
-            }
-        }
-        toks.push(s);
-    }
-    if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
-        toks = toks[1..toks.len() - 1].to_vec();
-    }
+    let toks = span_tokens(d, t0, t1, Some(&mut idents));
     let folded = fold_prim_layout(&toks);
     let mut resolved: Vec<(String, i128)> = Vec::new();
     if module != u32::MAX {
@@ -319,16 +317,34 @@ fn eval_const_item(d: &Dump<'_>, w: &World, tcx: &mut Tcx, it: u32, try_item_val
     }
 }
 
+fn last_path_seg(d: &Dump<'_>, n: u32) -> Option<u32> {
+    d.children(n).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG)
+}
+
 fn seg_type_args(d: &Dump<'_>, n: u32) -> Vec<u32> {
-    d.children(n)
-        .into_iter()
-        .rev()
-        .find(|&c| d.kind(c) == k::PATH_SEG)
+    last_path_seg(d, n)
         .map(|s| d.children(s))
         .unwrap_or_default()
         .into_iter()
         .filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING))
         .collect()
+}
+
+fn paren_bound_arg_tys(d: &Dump<'_>, seg: u32) -> Vec<u32> {
+    let mut tys: Vec<u32> = d.children(seg).into_iter().filter(|&c| is_type(d.kind(c))).collect();
+    if d.flags(seg) & k::F_HAS_RET != 0 && !tys.is_empty() {
+        tys.pop();
+    }
+    tys
+}
+
+fn identity_args(facts: &crate::facts::Facts, w: &World, tcx: &mut Tcx, def: u32) -> u32 {
+    if w.gen_total[def as usize] > 0 {
+        let id = super::synth::identity(facts, w, tcx, def, facts.impl_sym);
+        tcx.intern_list(&id)
+    } else {
+        0
+    }
 }
 
 fn param_default_of(facts: &crate::facts::Facts, owner: u32, idx: u32) -> Option<u32> {
@@ -487,6 +503,13 @@ impl Rw<'_, '_> {
         len_item_in_mod(self.d, self.w, module, n)
     }
 
+    fn inherent_assoc_const(&self, tcx: &Tcx, ty: u32, sym: u32) -> Option<u32> {
+        let simp = concorde_ty::solve_cpu::simp_of(tcx, ty);
+        let recs = self.facts.inherent.get(&simp)?;
+        let key = concorde_ty::solve_cpu::world::NS_VALUE | (sym & 0x7FFF_FFFF);
+        recs.iter().find_map(|&ri| self.w.assoc.get(&(self.w.impls[ri as usize].def, key)).copied())
+    }
+
     /// Resolves a path-shaped `ARRAY_LEN` / `CONST_ARG` in an impl header (`OUT_LEN`, `foo::LEN`,
     /// `sizes::U4::USIZE`).
     fn impl_len_const(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
@@ -545,20 +568,10 @@ impl Rw<'_, '_> {
         let mut start = 0usize;
         if !global && segs.len() == 2 && segs[0] == concorde_lex::sym::KW_SELF_UPPER {
             let ty = self.w.ty_of[self.def as usize];
-            if ty != 0 {
-                let simp = concorde_ty::solve_cpu::simp_of(tcx, ty);
-                if let Some(recs) = self.facts.inherent.get(&simp) {
-                    let key = concorde_ty::solve_cpu::world::NS_VALUE | (segs[1] & 0x7FFF_FFFF);
-                    for &ri in recs {
-                        let imp = self.w.impls[ri as usize].def;
-                        if let Some(&item) = self.w.assoc.get(&(imp, key)) {
-                            if let Some(v) = const_item_value(self.d, self.w, tcx, item) {
-                                return Some(usize_value(tcx, v));
-                            }
-                            return Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, item, 0, CONST_ITEM]));
-                        }
-                    }
-                }
+            if ty != 0
+                && let Some(item) = self.inherent_assoc_const(tcx, ty, segs[1])
+            {
+                return Some(eval_const_item(self.d, self.w, tcx, item, false));
             }
             return None;
         }
@@ -604,17 +617,10 @@ impl Rw<'_, '_> {
                 {
                     return Some(usize_value(tcx, v));
                 }
-                let simp = concorde_ty::solve_cpu::simp_of(tcx, ty);
-                if let Some(recs) = self.facts.inherent.get(&simp) {
-                    let key = concorde_ty::solve_cpu::world::NS_VALUE | (last_sym & 0x7FFF_FFFF);
-                    for &ri in recs {
-                        let imp = self.w.impls[ri as usize].def;
-                        if let Some(&item) = self.w.assoc.get(&(imp, key))
-                            && let Some(v) = const_item_value(self.d, self.w, tcx, item)
-                        {
-                            return Some(usize_value(tcx, v));
-                        }
-                    }
+                if let Some(item) = self.inherent_assoc_const(tcx, ty, last_sym)
+                    && let Some(v) = const_item_value(self.d, self.w, tcx, item)
+                {
+                    return Some(usize_value(tcx, v));
                 }
             }
             return None;
@@ -737,26 +743,24 @@ impl Rw<'_, '_> {
             k::TY_PATH => item(self, tcx),
             k::ARRAY_LEN | k::CONST_ARG => {
                 if let Some(v) = literal_len(self.d, n) {
-                    Some(usize_value(tcx, v))
-                } else if self.d.kind(n) == k::ARRAY_LEN
+                    return Some(usize_value(tcx, v));
+                }
+                if self.d.kind(n) == k::ARRAY_LEN
                     && let Some(v) = self.mod_array_len(tcx, n)
                 {
-                    Some(usize_value(tcx, v))
-                } else if self.values_only || self.d.kind(n) == k::ARRAY_LEN {
-                    if let Some(v) = self.impl_len_const(tcx, n) {
-                        Some(v)
-                    } else if !self.values_only {
-                        let args = self.const_args_for(tcx, n);
-                        self.sites.push((self.def, n));
-                        Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, args, 3 | n << 2]))
-                    } else {
-                        None
-                    }
-                } else {
-                    let args = self.const_args_for(tcx, n);
-                    self.sites.push((self.def, n));
-                    Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, args, 3 | n << 2]))
+                    return Some(usize_value(tcx, v));
                 }
+                if (self.values_only || self.d.kind(n) == k::ARRAY_LEN)
+                    && let Some(v) = self.impl_len_const(tcx, n)
+                {
+                    return Some(v);
+                }
+                if self.values_only {
+                    return None;
+                }
+                let args = self.const_args_for(tcx, n);
+                self.sites.push((self.def, n));
+                Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, args, 3 | n << 2]))
             }
             _ => None,
         }
@@ -909,8 +913,7 @@ impl Rw<'_, '_> {
                 let l = tcx.list(tcx.ent(t)[1]).to_vec();
                 let parts = concorde_ty::solve_cpu::tcx::dyn_parts(&l);
                 let bound = d.children(n).into_iter().find(|&c| d.kind(c) == k::TRAIT_BOUND);
-                let seg = bound.and_then(|b| d.children(b).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG));
-                let written = seg.map(|s| d.children(s)).unwrap_or_default();
+                let written = bound.and_then(|b| last_path_seg(d, b)).map(|s| d.children(s)).unwrap_or_default();
                 let mut syn: Vec<u32> =
                     written.iter().copied().filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING)).collect();
                 if syn.len() != parts.args.len() {
@@ -972,13 +975,8 @@ impl Rw<'_, '_> {
     fn walk_paren_trait_args(&mut self, tcx: &mut Tcx, args: &[u32], b: u32) -> Vec<u32> {
         let mut new = args.to_vec();
         let Some(&tup) = args.get(1) else { return new };
-        let Some(seg) = self.d.children(b).into_iter().rev().find(|&c| self.d.kind(c) == k::PATH_SEG) else {
-            return new;
-        };
-        let mut tys: Vec<u32> = self.d.children(seg).into_iter().filter(|&c| is_type(self.d.kind(c))).collect();
-        if self.d.flags(seg) & k::F_HAS_RET != 0 && !tys.is_empty() {
-            tys.pop();
-        }
+        let Some(seg) = last_path_seg(self.d, b) else { return new };
+        let tys = paren_bound_arg_tys(self.d, seg);
         if tup & CONST_TAG == 0 && tcx.kind(tup) == tk::TUPLE {
             let elems = tcx.list(tcx.ent(tup)[1]).to_vec();
             if elems.len() == tys.len() {
@@ -992,6 +990,21 @@ impl Rw<'_, '_> {
             }
         }
         new
+    }
+
+    fn walk_bound_args(&mut self, tcx: &mut Tcx, args: &[u32], b: u32, ws: Option<u32>) -> Vec<u32> {
+        let mut out = if is_paren_bound(self.d, b) {
+            self.walk_paren_trait_args(tcx, args, b)
+        } else {
+            self.walk_trait_args(tcx, args, b)
+        };
+        if let Some(ws_node) = ws
+            && !out.is_empty()
+            && is_cand_arg(tcx, out[0])
+        {
+            out[0] = self.walk_kid(tcx, out[0], ws_node);
+        }
+        out
     }
 }
 
@@ -1255,13 +1268,7 @@ pub(super) fn anon_consts(
             }
             _ => None,
         };
-        let args = match generics {
-            Some(g) if w.gen_total[g as usize] > 0 => {
-                let id = super::synth::identity(facts, w, tcx, g, facts.impl_sym);
-                tcx.intern_list(&id)
-            }
-            _ => 0,
-        };
+        let args = generics.map_or(0, |g| identity_args(facts, w, tcx, g));
         let values_only = def.kind == dk::IMPL;
         let mut rw = Rw {
             d: dump,
@@ -1354,11 +1361,7 @@ pub(super) fn anon_consts(
 }
 
 fn is_paren_bound(dump: &Dump<'_>, b: u32) -> bool {
-    dump.children(b)
-        .into_iter()
-        .rev()
-        .find(|&c| dump.kind(c) == k::PATH_SEG)
-        .is_some_and(|s| dump.flags(s) & k::F_PAREN_ARGS != 0)
+    last_path_seg(dump, b).is_some_and(|s| dump.flags(s) & k::F_PAREN_ARGS != 0)
 }
 
 /// Collects `(trait_bound_node, optional_where_self_ty_node)` from the header of item `root` (generics, fn params /
@@ -1446,13 +1449,8 @@ fn find_matching_trait_bound(
             continue;
         }
         let ok = if is_paren_bound(dump, b) {
-            let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else {
-                continue;
-            };
-            let mut tys: Vec<u32> = dump.children(seg).into_iter().filter(|&c| is_type(dump.kind(c))).collect();
-            if dump.flags(seg) & k::F_HAS_RET != 0 && !tys.is_empty() {
-                tys.pop();
-            }
+            let Some(seg) = last_path_seg(dump, b) else { continue };
+            let tys = paren_bound_arg_tys(dump, seg);
             match l.get(1).copied() {
                 Some(tup) if tup & CONST_TAG == 0 && tcx.kind(tup) == tk::TUPLE => {
                     let elems = tcx.list(tcx.ent(tup)[1]);
@@ -1487,9 +1485,7 @@ fn find_matching_proj_bound(
         {
             continue;
         }
-        let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else {
-            continue;
-        };
+        let Some(seg) = last_path_seg(dump, b) else { continue };
         if dump.flags(seg) & k::F_PAREN_ARGS != 0 {
             if dump.flags(seg) & k::F_HAS_RET == 0 {
                 continue;
@@ -1556,12 +1552,7 @@ fn pred_bound_consts(
         if bounds.is_empty() {
             continue;
         }
-        let args = if w.gen_total[def.id as usize] > 0 {
-            let id = super::synth::identity(facts, w, tcx, def.id, facts.impl_sym);
-            tcx.intern_list(&id)
-        } else {
-            0
-        };
+        let args = identity_args(facts, w, tcx, def.id);
         let mut rw = Rw {
             d: dump,
             paths,
@@ -1585,17 +1576,7 @@ fn pred_bound_consts(
                     let Some((b, ws)) = find_matching_trait_bound(dump, paths, tcx, &bounds, p.b, &l) else {
                         continue;
                     };
-                    let mut nl = if is_paren_bound(dump, b) {
-                        rw.walk_paren_trait_args(tcx, &l, b)
-                    } else {
-                        rw.walk_trait_args(tcx, &l, b)
-                    };
-                    if let Some(ws_node) = ws
-                        && !nl.is_empty()
-                        && is_cand_arg(tcx, nl[0])
-                    {
-                        nl[0] = rw.walk_kid(tcx, nl[0], ws_node);
-                    }
+                    let nl = rw.walk_bound_args(tcx, &l, b, ws);
                     if nl != l {
                         new_rows.push((i, tcx.intern_list(&nl), p.b));
                     }
@@ -1620,17 +1601,7 @@ fn pred_bound_consts(
                         nb = rw.walk_kid(tcx, nb, tn);
                     }
                     if is_cand_arg(tcx, na) {
-                        let mut new_a = if is_paren_bound(dump, b) {
-                            rw.walk_paren_trait_args(tcx, &alias_args, b)
-                        } else {
-                            rw.walk_trait_args(tcx, &alias_args, b)
-                        };
-                        if let Some(ws_node) = ws
-                            && !new_a.is_empty()
-                            && is_cand_arg(tcx, new_a[0])
-                        {
-                            new_a[0] = rw.walk_kid(tcx, new_a[0], ws_node);
-                        }
+                        let new_a = rw.walk_bound_args(tcx, &alias_args, b, ws);
                         if new_a != alias_args {
                             na = tcx.alias(item, &new_a);
                         }
@@ -1679,12 +1650,7 @@ fn opaque_bound_consts(
         if !any {
             continue;
         }
-        let args = if w.gen_total[fd as usize] > 0 {
-            let id = super::synth::identity(facts, w, tcx, fd, facts.impl_sym);
-            tcx.intern_list(&id)
-        } else {
-            0
-        };
+        let args = identity_args(facts, w, tcx, fd);
         let bounds: Vec<u32> = dump.children(node).into_iter().filter(|&c| dump.kind(c) == k::TRAIT_BOUND).collect();
         // (No impl's `Self` in a fn's opaque bounds.)
         let no_impls = concorde_cpu::FxMap::default();
@@ -1719,7 +1685,7 @@ fn opaque_bound_consts(
                 concorde_ty::consts::pk::PROJ if tcx.kind(p.a) == tk::ALIAS_PROJ => {
                     let name = rw.w.defs[tcx.ent(p.a)[1] as usize].name;
                     let binding = bounds.iter().find_map(|&b| {
-                        let seg = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG)?;
+                        let seg = last_path_seg(dump, b)?;
                         dump.children(seg)
                             .into_iter()
                             .find(|&c| dump.kind(c) == k::ASSOC_BINDING && dump.payload(c) == name)
@@ -1784,17 +1750,37 @@ mod tests {
         assert!(!has_candidate(&tcx, got_def.unwrap()));
     }
 
-    /// Regression for `jiff-0.2.16` (`Wave 52M`):
-    /// `type SpanZoneOffset = Ri32<{ -MAX_SEC }, MAX_SEC>;` used inside argument-position `impl Trait`
-    /// (`seconds: impl RInto<SpanZoneOffset>`) and `where` clauses (`where T: RInto<SpanZoneOffset>`) must have its
-    /// `{unsupported:const-expr}` and `{error}` const arguments rewritten in `w.preds` (including when a fn has
-    /// multiple `impl RInto<...>` bounds).
-    #[test]
-    fn pred_bound_consts_rewrites_apit_and_where_const_expr_aliases() {
+    fn run_temp_front(name: &str, src: &str, bodies: bool) -> concorde_front::World {
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
         let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
-        let path = std::env::temp_dir().join(format!("concorde_anon_pred_test_{}.rs", std::process::id()));
+        let path = std::env::temp_dir().join(format!("concorde_{name}_{}.rs", std::process::id()));
+        std::fs::write(&path, src).expect("write temp crate");
+        let mut opts = concorde_front::Options::new(library);
+        opts.lazy = true;
+        opts.bodies = bodies;
+        opts.lazy_std_bodies = bodies;
+        opts.user = Some(concorde_load::UserCrate {
+            name: name.into(),
+            root: path.clone(),
+            edition: 2021,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        let world = concorde_front::run(&opts, std::time::Instant::now())
+            .expect("front")
+            .into_world()
+            .expect("world");
+        let _ = std::fs::remove_file(&path);
+        world
+    }
+
+    /// `type SpanZoneOffset = Ri32<{ -MAX_SEC }, MAX_SEC>;` used inside argument-position `impl Trait`
+    /// (`seconds: impl RInto<SpanZoneOffset>`) and `where` clauses (`where T: RInto<SpanZoneOffset>`) must have its
+    /// `{unsupported:const-expr}` and `{error}` const arguments rewritten in `w.preds`.
+    #[test]
+    fn pred_bound_consts_rewrites_apit_and_where_const_expr_aliases() {
         let src = r#"#![no_std]
 pub struct Ri32<const MIN: i128, const MAX: i128>(pub i32);
 pub trait RInto<T> { fn rinto(self) -> T; }
@@ -1811,25 +1797,9 @@ pub fn where_ranged<T: RInto<SpanZoneOffset>>(seconds: T) -> SpanZoneOffset {
     seconds.rinto()
 }
 "#;
-        std::fs::write(&path, src).expect("write temp crate");
-        let mut opts = concorde_front::Options::new(library);
-        opts.lazy = true;
-        opts.bodies = false;
-        opts.user = Some(concorde_load::UserCrate {
-            name: "anon_pred_test".into(),
-            root: path.clone(),
-            edition: 2021,
-            debug: true,
-            features: vec![],
-            cfgs: vec![],
-        });
-        let world = concorde_front::run(&opts, std::time::Instant::now())
-            .expect("front")
-            .into_world()
-            .expect("world");
+        let world = run_temp_front("anon_pred_test", src, false);
         let dump = crate::prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
         let prep = crate::prep::prepare_world(&world, &dump, &[], 1);
-        let _ = std::fs::remove_file(&path);
 
         for fn_name in ["anon_pred_test::from_seconds_ranged", "anon_pred_test::where_ranged"] {
             let d = prep.facts.def(fn_name).unwrap_or_else(|| panic!("missing def {fn_name}"));
@@ -1851,16 +1821,10 @@ pub fn where_ranged<T: RInto<SpanZoneOffset>>(seconds: T) -> SpanZoneOffset {
         }
     }
 
-    /// Regression for `aws-lc-rs::signature::Signature::new` / `ec::key_pair::sign` (`Wave 52N`):
-    /// `fn new<F>(fill: F) where F: FnOnce(&mut [u8; MAX_LEN]) -> usize` (and `MAX_LEN + 1`, `N + 1`) must NOT
-    /// capture the unmentioned closure type parameter `F` in the array-length `UNEVAL` args (which caused an
-    /// occurs-check failure leaving `|slice|` as an unbound inference variable `_`).
+    /// `fn new<F>(fill: F) where F: FnOnce(&mut [u8; MAX_LEN]) -> usize` (and `MAX_LEN + 1`) must NOT capture the
+    /// unmentioned closure type parameter `F` in the array-length `UNEVAL` args (avoiding occurs-check failure).
     #[test]
     fn fn_once_const_array_len_bound_infers_closure_param_without_occurs_cycle() {
-        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
-        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
-        let path = std::env::temp_dir().join(format!("concorde_anon_fnonce_test_{}.rs", std::process::id()));
         let src = r#"#![no_std]
 pub const MAX_LEN: usize = 4627;
 pub fn new_const<F>(fill: F) -> usize
@@ -1890,26 +1854,9 @@ pub fn caller_expr() -> usize {
     })
 }
 "#;
-        std::fs::write(&path, src).expect("write temp crate");
-        let mut opts = concorde_front::Options::new(library);
-        opts.lazy = true;
-        opts.bodies = true;
-        opts.lazy_std_bodies = true;
-        opts.user = Some(concorde_load::UserCrate {
-            name: "anon_fnonce_test".into(),
-            root: path.clone(),
-            edition: 2021,
-            debug: true,
-            features: vec![],
-            cfgs: vec![],
-        });
-        let mut world = concorde_front::run(&opts, std::time::Instant::now())
-            .expect("front")
-            .into_world()
-            .expect("world");
+        let mut world = run_temp_front("anon_fnonce_test", src, true);
         let want = vec!["anon_fnonce_test::caller_const".to_string(), "anon_fnonce_test::caller_expr".to_string()];
         let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
-        let _ = std::fs::remove_file(&path);
         drop(world);
 
         let lang = crate::cx::Lang::new(&prep.facts);

@@ -139,7 +139,8 @@ impl Server<'_> {
                 Client::Punct { ch, joint, span: self.sp(span)? }
             }
             2 => {
-                let (sym, raw, span) = (Txt::new(r.str()), r.bool(), r.u32());
+                // 1.99.1 encodes `is_raw: bool` (0/1); 1.100+ encodes `IdentKind` (0 = Normal, 1 = Raw, 2 = ForcedKeyword).
+                let (sym, raw, span) = (Txt::new(r.str()), r.u8() == 1, r.u32());
                 Client::Ident { sym, raw, span: self.sp(span)? }
             }
             _ => {

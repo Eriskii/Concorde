@@ -33,8 +33,23 @@ impl Expander {
     /// the same whenever the host comes up: a program's front runs while its host is still being built, and holds the
     /// invocations until the bodies that cannot depend on them are done (`concorde-front` `run_with`).
     pub fn pm_hold(&mut self, hold: bool) {
-        if let Some(pm) = self.pm.as_mut() {
+        let parked = if let Some(pm) = self.pm.as_mut() {
+            let changed = pm.hold != hold;
             pm.hold = hold;
+            if !hold {
+                let calls = std::mem::take(&mut pm.pm_call_pending);
+                (changed || !calls.is_empty(), calls)
+            } else {
+                (changed, vec![])
+            }
+        } else {
+            return;
+        };
+        if !parked.1.is_empty() {
+            self.pending.extend(parked.1);
+        }
+        if parked.0 {
+            self.bump_item_epoch();
         }
     }
 
@@ -73,28 +88,40 @@ impl Expander {
         // start of every round) and the statements and expressions waiting for one.
         let mut out = concorde_cpu::FxSet::default();
         if !self.attr_pending.is_empty() {
-            let mut memo = crate::driver::scope::ResolveCtxMemo::default();
-            for &i in &self.attr_pending {
-                if self.dead[i as usize] == 0
+            let is_pm_attr = |i: u32, memo: &mut crate::driver::scope::ResolveCtxMemo| -> bool {
+                self.dead[i as usize] == 0
                     && !self.exp_of.contains_key(&i)
                     && matches!(
-                        self.attr_macro_of_with(i as usize, Some(&mut memo)),
+                        self.attr_macro_of_with(i as usize, Some(memo)),
                         Some((_, crate::driver::attrs::Custom::Pm(_), _))
                     )
-                {
-                    out.insert(i);
+            };
+            if self.attr_pending.len() >= 64 {
+                self.prescan_uses();
+                let flags = self.par_map_blocks_with(
+                    self.attr_pending.len(),
+                    32,
+                    self.attr_pending.len(),
+                    crate::driver::scope::ResolveCtxMemo::default,
+                    |memo, idx| is_pm_attr(self.attr_pending[idx], memo),
+                );
+                for (&i, keep) in self.attr_pending.iter().zip(flags) {
+                    if keep {
+                        out.insert(i);
+                    }
+                }
+            } else {
+                let mut memo = crate::driver::scope::ResolveCtxMemo::default();
+                for &i in &self.attr_pending {
+                    if is_pm_attr(i, &mut memo) {
+                        out.insert(i);
+                    }
                 }
             }
         }
         for &i in &pm.body_targets {
             if self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i) {
                 out.insert(i);
-            }
-        }
-        // The roots of the held crates (`pm_hold_crates`): everything in them is below one.
-        for c in self.crates.iter().skip(pm.held_from as usize) {
-            if c.root != NO_NODE {
-                out.insert(c.root);
             }
         }
         out
@@ -512,14 +539,13 @@ impl Expander {
     }
 
     /// Runs all eligible body proc-macro calls (`pm_bang` and `pm_body_attr`) of a body round in one parallel
-    /// `PmHost::expand_many` batch across all host processes. Real `pm_begin` hygiene contexts are allocated in exact
-    /// call order BEFORE `expand_many` so `Span::mixed_site().parent()` and `Span::def_site()` resolve their real
-    /// parent expansion during host execution.
+    /// `PmHost::expand_many` batch across all host processes, staging output tokens in parallel when large.
     pub(crate) fn pm_run_body_batch(
         &mut self,
         batch: &[(u32, u32, Call, u32)],
-    ) -> Vec<Option<(PmDecl, Result<PmOut, String>)>> {
-        let mut results: Vec<Option<(PmDecl, Result<PmOut, String>)>> = (0..batch.len()).map(|_| None).collect();
+    ) -> Vec<Option<(PmDecl, Result<PmOut, String>, Option<Result<output::StagedPmOut, String>>)>> {
+        let mut results: Vec<Option<(PmDecl, Result<PmOut, String>, Option<Result<output::StagedPmOut, String>>)>> =
+            (0..batch.len()).map(|_| None).collect();
         if batch.len() < 2 || self.pm.is_none() {
             return results;
         }
@@ -568,8 +594,11 @@ impl Expander {
         if raw.len() != jobs.len() {
             raw = (0..jobs.len()).map(|_| Err("proc-macro host: outputs missing".into())).collect();
         }
-        for ((orig_i, decl), out) in idx_map.into_iter().zip(decls).zip(raw) {
-            results[orig_i] = Some((decl, out));
+        let opt_raw: Vec<Option<Result<PmOut, String>>> = raw.into_iter().map(Some).collect();
+        let mut staged = self.pm_stage_outputs(&jobs, &opt_raw);
+        for (j, ((orig_i, decl), out)) in idx_map.into_iter().zip(decls).zip(opt_raw).enumerate() {
+            let st = staged.get_mut(j).and_then(Option::take);
+            results[orig_i] = Some((decl, out.unwrap(), st));
         }
         results
     }
@@ -582,11 +611,17 @@ impl Expander {
         attr: u32,
         decl: PmDecl,
         out: Result<PmOut, String>,
+        staged: Option<Result<output::StagedPmOut, String>>,
     ) -> Result<(), String> {
         if attr != NO_NODE {
             self.pm_kill_body_attr(node, attr);
         }
         let toks = self.pm_received(node, &decl, out)?;
+        if let Some(res) = staged {
+            return res.map(|st| {
+                self.pm_commit_staged(st);
+            });
+        }
         self.pm_append(&toks, self.crate_of(node)).map(|_| ())
     }
 }

@@ -587,7 +587,7 @@ impl DualCodePlan {
     }
 
     fn far_calls(&self) -> bool {
-        self.arm.as_ref().is_some_and(|p| p.far_calls)
+        self.arm.as_ref().is_some_and(|p| p.any_far_calls())
     }
 }
 
@@ -1567,7 +1567,6 @@ fn compile_macho_staticlib_inner(
     };
 
     // 3. Collect `__text`, `__data`, `__thread_vars`, and `__thread_data` Mach-O relocations.
-    let far_calls = code.arm.as_ref().is_some_and(|p| p.far_calls);
     let mut text_relocs: Vec<(i32, u32)> = Vec::new();
     let push_arm64_page_pair = |buf: &mut [u8],
                                 rels: &mut Vec<(i32, u32)>,
@@ -1596,7 +1595,7 @@ fn compile_macho_staticlib_inner(
     for &(lo, hi) in &live_ranges {
         for i in lo..hi {
             let op = ops[i];
-            let sub = (with_far_call(op, far_calls).flags & 7) as u8;
+            let sub = (with_far_call(op, code.arm.as_ref().is_some_and(|p| p.is_far_call(i))).flags & 7) as u8;
             let off = op_byte(i);
             if !is_x86 {
                 match op.code {
@@ -1898,7 +1897,6 @@ fn compile_elf_staticlib_inner(
     let op_byte = |i: usize| code.op_byte(fr, &kept_off, i) as u64;
     let op_byte_end = |i: u32| code.op_byte_or_end(fr, &kept_off, m.n_ops, i);
     let func_byte = |fid: u32| code.func_byte(ffo, fid);
-    let far_calls = code.arm.as_ref().is_some_and(|p| p.far_calls);
 
     let (live_data_relocs, live_tdata_relocs) = collect_live_relocs(m, fr);
     let has_tdata = !m.tdata.is_empty() || m.tlvs.iter().any(|t| !t.zero);
@@ -2043,7 +2041,7 @@ fn compile_elf_staticlib_inner(
     for &(lo, hi) in &live_ranges {
         for i in lo..hi {
             let op = ops[i];
-            let sub = (with_far_call(op, far_calls).flags & 7) as u8;
+            let sub = (with_far_call(op, code.arm.as_ref().is_some_and(|p| p.is_far_call(i))).flags & 7) as u8;
             let off = op_byte(i);
             if !is_x86 {
                 let mut push_pair = |at: u64, sym: u32, hi_ty: u32, lo_ty: u32, add: i64| {

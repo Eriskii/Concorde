@@ -92,8 +92,26 @@ pub trait Dispatch {
 extern "C" fn call<D: Dispatch>(env: *mut u8, buf: Buffer) -> Buffer {
     // SAFETY: `env` is the `&mut D` `run` was given, alive for the whole call.
     let d = unsafe { &mut *(env as *mut D) };
-    let reply = d.dispatch(buf.bytes());
-    buf.rewrite(&reply)
+    // Never unwind across `extern "C"` (which aborts with SIGABRT); encode any server panic as `Err(PanicMessage)`.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let reply = d.dispatch(buf.bytes());
+        buf.rewrite(reply)
+    })) {
+        Ok(out) => out,
+        Err(p) => {
+            let msg = if let Some(s) = p.downcast_ref::<&'static str>() {
+                *s
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "proc-macro server panicked"
+            };
+            let mut w = super::wire::W::with_capacity(16 + msg.len());
+            w.u8(1);
+            w.opt_str(Some(msg));
+            Buffer::from_vec(w.into_vec())
+        }
+    }
 }
 
 /// Runs the client `run` on `input` (the encoded `(ExpnGlobals, inputs)`), serving its requests with `d`; returns the

@@ -1,6 +1,9 @@
 //! Expressions: places, adjustments, calls and their signatures' flows, operators, aggregates, closures' captures.
 
-use crate::build::{B, BorrowRead, Gave, Op, OpK, SharedCache, SmallU32, is_scalar_ty, push_flow};
+use crate::build::{
+    B, BorrowRead, Gave, Op, OpK, SharedCache, SmallU32, VF_REF_ONLY_TOP, VF_SPLIT_FUTURE, VF_SPLIT_FUTURE_ITER,
+    VF_SPLIT_ITER, VF_SPLIT_OUT, VF_SUMMARIZED, is_scalar_ty, push_flow,
+};
 use crate::ir::*;
 use crate::sig::{ALL, INNER, OUT, TOP};
 use concorde_check::ast::k;
@@ -27,6 +30,38 @@ impl B<'_, '_> {
     }
     pub fn kids(&self, n: u32) -> concorde_check::ast::Kids {
         self.tb.body.kid_list(n)
+    }
+
+    #[inline]
+    fn fn_edition(&self, d: u32) -> bool {
+        let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
+        self.cx.f.crate_edition.get(krate as usize).map_or(self.edition_2024, |&e| e >= 2024)
+    }
+
+    /// If expression `n` is a direct argument to a non-constructor call or method call `p`,
+    /// returns `(p, callee_def, arg_idx)` where `arg_idx < 32` matches `Sig` input numbering.
+    fn parent_call_arg(&self, n: u32) -> Option<(u32, u32, usize)> {
+        let p = self.tb.body.parent[n as usize];
+        if p == concorde_check::ast::NONE {
+            return None;
+        }
+        let kids = self.kids(p);
+        let (def, arg_idx) = match self.kind(p) {
+            k::E_CALL => {
+                let pos = kids.get(1..)?.iter().position(|&x| x == n)?;
+                let (def, ctor) = self.call_callee(p, kids[0], true);
+                if ctor {
+                    return None;
+                }
+                (def?, pos)
+            }
+            k::E_METHOD => {
+                let pos = kids.get(2..)?.iter().position(|&x| x == n)?;
+                (self.tb.callee.get(&p)?.0, 1 + pos)
+            }
+            _ => return None,
+        };
+        (arg_idx < 32).then_some((p, def, arg_idx))
     }
 
     /// Node `n`'s value: evaluated, adjusted, consumed.
@@ -500,9 +535,7 @@ impl B<'_, '_> {
                     if let OpK::V(ov) = out.k
                         && ov != NONE
                     {
-                        if self.is_ref_only_top_val(v) {
-                            self.k.ref_only_top_vals.push(ov);
-                        }
+                        self.set_val_flag(ov, self.val_flags(v) & VF_REF_ONLY_TOP);
                         let tmask = self.tuple_inner_only_mask(v);
                         if tmask != 0 {
                             self.k.tuple_inner_only_vals.push((ov, tmask));
@@ -594,11 +627,17 @@ impl B<'_, '_> {
             let is_method = self.tb.body.kind[n as usize] == k::E_METHOD;
             let recv_ty = if is_method && !kids.is_empty() { self.nty(kids[0]) } else { 0 };
             let recv_is_split_val = !inputs.is_empty() && self.is_split_iter_val(inputs[0]);
+            let recv_is_split_future_iter = !inputs.is_empty() && self.is_split_future_iter_val(inputs[0]);
             let recv_is_multi_adt = recv_ty != 0 && self.is_multi_region_adt(recv_ty);
             let recv_is_ref_vec = is_method
                 && self.shared.is_vec_push(self.cx, d)
                 && recv_ty != 0
                 && self.is_ref_elem_seq_ty(recv_ty);
+            let recv_is_split_future_vec = is_method
+                && self.shared.is_vec_push(self.cx, d)
+                && inputs.len() == 2
+                && inputs[1] != NONE
+                && self.is_split_future_val(inputs[1]);
             let is_option_map_ref = is_method
                 && r != NONE
                 && inputs.len() == 2
@@ -608,29 +647,44 @@ impl B<'_, '_> {
             let inputs_all_split_future = !inputs.is_empty()
                 && inputs.iter().any(|&v| self.is_split_future_val(v))
                 && inputs.iter().all(|&v| v == NONE || self.is_split_future_val(v));
+            let inputs_all_split_future_iter = !inputs.is_empty()
+                && inputs.iter().any(|&v| self.is_split_future_iter_val(v))
+                && inputs.iter().all(|&v| v == NONE || self.is_split_future_iter_val(v));
             let is_poll_fn_summarized =
                 r != NONE && inputs.len() == 1 && self.is_summarized_val(inputs[0]) && self.is_fn_mut_future(ty);
-            let e24 = self.edition_2024;
-            let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
-            let ed = self.cx.f.crate_edition.get(krate as usize).map_or(e24, |&e| e >= 2024);
+            let ret_is_output_only_future =
+                r != NONE && inputs_all_split_future_iter && self.shared.future_adt_output_only_assoc(self.cx, ty);
+            let ed = self.fn_edition(d);
             let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
-            if r != NONE && sig.self_ref_in_ref_only {
-                self.k.ref_only_top_vals.push(r);
-            }
-            if r != NONE && sig.returns_split_iter {
-                self.k.split_iter_vals.push(r);
-            }
-            if r != NONE && sig.tuple_inner_only_mask != 0 {
-                self.k.tuple_inner_only_vals.push((r, sig.tuple_inner_only_mask));
-            }
-            if r != NONE && sig.returns_split_out {
-                self.k.split_out_vals.push(r);
-            }
-            if r != NONE
-                && (sig.returns_split_future
-                    || (sig.is_passthrough && (inputs_all_split_future || is_poll_fn_summarized)))
-            {
-                self.k.split_future_vals.push(r);
+            if r != NONE {
+                let mut flags = 0u8;
+                if sig.self_ref_in_ref_only {
+                    flags |= VF_REF_ONLY_TOP;
+                }
+                if sig.returns_split_iter {
+                    flags |= VF_SPLIT_ITER;
+                }
+                if sig.returns_split_out {
+                    flags |= VF_SPLIT_OUT;
+                }
+                if sig.returns_split_future
+                    || (sig.is_passthrough
+                        && (inputs_all_split_future || is_poll_fn_summarized || ret_is_output_only_future))
+                {
+                    flags |= VF_SPLIT_FUTURE;
+                } else if sig.is_passthrough && inputs_all_split_future_iter {
+                    flags |= VF_SPLIT_FUTURE_ITER;
+                }
+                if flags != 0 {
+                    let i = r as usize;
+                    if i >= self.k.val_flags.len() {
+                        self.k.val_flags.resize(i + 1, 0);
+                    }
+                    self.k.val_flags[i] |= flags;
+                }
+                if sig.tuple_inner_only_mask != 0 {
+                    self.k.tuple_inner_only_vals.push((r, sig.tuple_inner_only_mask));
+                }
             }
             if sig.static_inputs != 0 {
                 for (i, &src) in inputs.iter().enumerate() {
@@ -643,15 +697,29 @@ impl B<'_, '_> {
                 let tb = self.tb;
                 let cx = self.cx;
                 let shared = self.shared;
+                let mut mark_val = |v: u32, flag: u8| {
+                    if v != NONE && flag != 0 {
+                        let i = v as usize;
+                        if i >= self.k.val_flags.len() {
+                            self.k.val_flags.resize(i + 1, 0);
+                        }
+                        self.k.val_flags[i] |= flag;
+                    }
+                };
                 let val_consumer_split = is_method
+                    && !recv_is_split_future_iter
                     && shared.is_val_iter_item_consumer(cx, d)
                     && (recv_is_split_val || (recv_ty != 0 && shared.is_split_iter_adapter(cx, recv_ty)));
                 let val_consumer_inner = !val_consumer_split
+                    && !recv_is_split_future_iter
                     && is_method
                     && shared.is_val_iter_item_consumer(cx, d)
                     && recv_ty != 0
                     && cx.tys.kind(recv_ty) == tk::ADT
                     && shared.iter_adt_inner_only(cx, cx.tys.ent(recv_ty)[1]);
+                let arg_node = |idx: u8| -> Option<u32> {
+                    if is_method && idx == 0 { kids.first().copied() } else { kids.get(1 + idx as usize).copied() }
+                };
                 // Split-bucket iterator adapters (`Filter`, `TakeWhile`, `SkipWhile`, `Inspect`,
                 // `Map`, `FilterMap`, `FlatMap`, `MapWhile`, `Cloned`, `Copied`): keep item-producing loans in
                 // `TOP` and adapter/closure-only loans in `INNER`.
@@ -667,37 +735,39 @@ impl B<'_, '_> {
                 {
                     // `opt.map(|x| &body... )` returning `Option<&'a T<'tcx>>` when `opt` carries no loans:
                     // keep outer borrow loans (`ret_val.TOP`) in `r.TOP` and pointee loans (`ret_val.INNER`) in `r.INNER`.
-                    let top_masks = sum.item_cap_mask.clone();
-                    let inner_masks = sum.ret_inner_cap_mask.clone();
-                    let caps = tb.closures[ci].caps.clone();
-                    for (k, cap) in caps.iter().enumerate() {
+                    let edges = &mut self.ir.edges;
+                    for (k, cap) in tb.closures[ci].caps.iter().enumerate() {
                         let root = crate::build::alias_root_in(&tb.body.alias, cap.var);
                         let Some(&l) = self.k.local_of.get(root as usize) else { continue };
                         if l == NONE {
                             continue;
                         }
                         let lv = self.ir.locals[l as usize].val;
-                        for (mask, dst_b) in [(top_masks.get(k).copied().unwrap_or(7), TOP), (inner_masks.get(k).copied().unwrap_or(7), INNER)] {
+                        for (mask, dst_b) in [
+                            (sum.item_cap_mask.get(k).copied().unwrap_or(7), TOP),
+                            (sum.ret_inner_cap_mask.get(k).copied().unwrap_or(7), INNER),
+                        ] {
                             if mask & 1 != 0 && inputs[1] != NONE {
-                                push_flow(&mut self.ir.edges, inputs[1], TOP, r, dst_b);
+                                push_flow(edges, inputs[1], TOP, r, dst_b);
                             }
                             if mask & 2 != 0 && lv != NONE {
-                                push_flow(&mut self.ir.edges, lv, TOP, r, dst_b);
+                                push_flow(edges, lv, TOP, r, dst_b);
                             }
                             if mask & 4 != 0 && lv != NONE {
-                                push_flow(&mut self.ir.edges, lv, INNER, r, dst_b);
+                                push_flow(edges, lv, INNER, r, dst_b);
                             }
                         }
                     }
-                } else if recv_is_ref_vec
+                } else if (recv_is_ref_vec || recv_is_split_future_vec)
                     && inputs.len() == 2
                     && inputs[1] != NONE
-                    && self.tb.body.kind[kids[0] as usize] == k::E_PATH
-                    && res::class(self.tb.body.res[kids[0] as usize]) == res::LOCAL
+                    && let Some(&k0) = kids.first()
+                    && tb.body.kind[k0 as usize] == k::E_PATH
+                    && res::class(tb.body.res[k0 as usize]) == res::LOCAL
                 {
-                    // `vec.push(elem)` on `Vec<&'a T<'tcx>>` / `Vec<(u128, &'a T<'tcx>)>`: preserve `elem.TOP -> vec.TOP`
-                    // and `elem.INNER -> vec.INNER` so `vec.INNER` stays free of the outer element borrow `'a`.
-                    let root = crate::build::alias_root_in(&tb.body.alias, res::payload(tb.body.res[kids[0] as usize]));
+                    // `vec.push(elem)` on `Vec<&'a T<'tcx>>`, `Vec<(u128, &'a T<'tcx>)>`, or `Vec<SplitFuture>`:
+                    // preserve `elem.TOP -> vec.TOP` and `elem.INNER -> vec.INNER`.
+                    let root = crate::build::alias_root_in(&tb.body.alias, res::payload(tb.body.res[k0 as usize]));
                     if let Some(&l) = self.k.local_of.get(root as usize)
                         && l != NONE
                     {
@@ -705,9 +775,28 @@ impl B<'_, '_> {
                         let edges = &mut self.ir.edges;
                         push_flow(edges, inputs[1], TOP, lv, TOP);
                         push_flow(edges, inputs[1], INNER, lv, INNER);
+                        if recv_is_split_future_vec {
+                            mark_val(lv, VF_SPLIT_FUTURE_ITER);
+                        }
                     } else {
                         push_flow(&mut self.ir.edges, inputs[1], ALL, inputs[0], INNER);
                     }
+                } else if is_method
+                    && recv_is_split_future_iter
+                    && r != NONE
+                    && inputs.len() == 1
+                    && shared.is_iter_collect(cx, d)
+                    && (ret_is_output_only_future
+                        || (cx.tys.ok(ty)
+                            && cx.tys.ent(ty)[0] == tk::ADT
+                            && (shared.is_vec_adt(cx, cx.tys.ent(ty)[1]) || cx.tys.ent(ty)[1] == cx.tys.boxed)))
+                {
+                    // `iter.collect::<Vec<_>>()` / `iter.collect::<Box<[_]>>()` / `iter.collect::<JoinAll<_>>()`
+                    // over split futures preserves `TOP` (`Future::Output`) and `INNER` (captures) separately.
+                    let edges = &mut self.ir.edges;
+                    push_flow(edges, inputs[0], TOP, r, TOP);
+                    push_flow(edges, inputs[0], INNER, r, INNER);
+                    mark_val(r, if ret_is_output_only_future { VF_SPLIT_FUTURE } else { VF_SPLIT_FUTURE_ITER });
                 } else if r != NONE && inputs.len() == 1 && shared.is_deref_item_iter(cx, ty) {
                     let edges = &mut self.ir.edges;
                     if inputs[0] != NONE {
@@ -723,8 +812,8 @@ impl B<'_, '_> {
                     && inputs.len() == 2
                     && let Some((inner_iter_ty, is_map)) = shared.split_iter_inner(cx, ty)
                 {
-                    let param_mask = if !is_map {
-                        7u8
+                    let (param_mask, cb_ret_split_future) = if !is_map {
+                        (7u8, false)
                     } else {
                         let cb_arg = kids.get(2).copied().unwrap_or(NONE);
                         if cb_arg != NONE
@@ -733,20 +822,30 @@ impl B<'_, '_> {
                             && let Some(sum) = self.k.closure_summaries.get(ci)
                             && sum.known
                         {
-                            sum.param_mask
+                            if sum.ret_split_future {
+                                (sum.item_param_mask, true)
+                            } else {
+                                (sum.param_mask, false)
+                            }
                         } else {
-                            7u8
+                            (7u8, false)
                         }
                     };
+                    let out_split_future_iter = cb_ret_split_future || (!is_map && recv_is_split_future_iter);
                     let edges = &mut self.ir.edges;
                     if inputs[0] != NONE {
                         if param_mask == 0 {
                             push_flow(edges, inputs[0], ALL, r, INNER);
-                        } else if shared.is_split_iter_adapter(cx, inner_iter_ty) || recv_is_split_val {
+                        } else if (!is_map && recv_is_split_future_iter)
+                            || (!recv_is_split_future_iter
+                                && (shared.is_split_iter_adapter(cx, inner_iter_ty) || recv_is_split_val))
+                            || (cb_ret_split_future && recv_is_split_future_iter)
+                        {
                             push_flow(edges, inputs[0], TOP, r, TOP);
                             push_flow(edges, inputs[0], INNER, r, INNER);
-                        } else if cx.tys.kind(inner_iter_ty) == tk::REF_MUT
-                            || ((param_mask & (1 | 2)) == 0 && recv_is_multi_adt)
+                        } else if !recv_is_split_future_iter
+                            && (cx.tys.kind(inner_iter_ty) == tk::REF_MUT
+                                || ((param_mask & (1 | 2)) == 0 && recv_is_multi_adt))
                         {
                             // `impl<I: Iterator> Iterator for &mut I`, or mapping a multi-region `Iter<'a, T>`
                             // where the closure only forwards `param.INNER` (never `param.TOP` = `'a`):
@@ -755,6 +854,9 @@ impl B<'_, '_> {
                             push_flow(edges, inputs[0], TOP, r, INNER);
                         } else {
                             push_flow(edges, inputs[0], ALL, r, TOP);
+                            if out_split_future_iter {
+                                push_flow(edges, inputs[0], ALL, r, INNER);
+                            }
                         }
                     }
                     if inputs[1] != NONE {
@@ -763,7 +865,22 @@ impl B<'_, '_> {
                         }
                         push_flow(edges, inputs[1], ALL, r, INNER);
                     }
+                    if out_split_future_iter {
+                        mark_val(r, VF_SPLIT_FUTURE_ITER);
+                    }
                 } else {
+                    let local_val = |node: u32| -> Option<u32> {
+                        if tb.body.kind[node as usize] != k::E_PATH {
+                            return None;
+                        }
+                        let res = tb.body.res[node as usize];
+                        if res::class(res) != res::LOCAL {
+                            return None;
+                        }
+                        let root = crate::build::alias_root_in(&tb.body.alias, res::payload(res));
+                        let &l = self.k.local_of.get(root as usize)?;
+                        (l != NONE).then(|| self.ir.locals[l as usize].val)
+                    };
                     let orig_self_split_val = if sig.self_adt_split_out && is_method && r != NONE && !inputs.is_empty() {
                         self.k
                             .temp_ref_vals
@@ -771,19 +888,9 @@ impl B<'_, '_> {
                             .find(|&&(x, _)| x == inputs[0])
                             .map(|&(_, tv)| tv)
                             .or_else(|| {
-                                if recv_is_multi_adt
-                                    && let Some(&k0) = kids.first()
-                                    && tb.body.kind[k0 as usize] == k::E_PATH
-                                    && res::class(tb.body.res[k0 as usize]) == res::LOCAL
-                                {
-                                    let root = crate::build::alias_root_in(&tb.body.alias, res::payload(tb.body.res[k0 as usize]));
-                                    let l = self.k.local_of.get(root as usize).copied().unwrap_or(NONE);
-                                    if l != NONE {
-                                        let lv = self.ir.locals[l as usize].val;
-                                        return (lv != NONE).then_some(lv);
-                                    }
-                                }
-                                None
+                                recv_is_multi_adt
+                                    .then(|| kids.first().copied().and_then(local_val).filter(|&lv| lv != NONE))
+                                    .flatten()
                             })
                     } else {
                         None
@@ -816,34 +923,17 @@ impl B<'_, '_> {
                         // parameter (via `impl<F: FnMut> FnMut for &mut F`), the closure's return loans sit in
                         // `f.TOP`, not in the `&mut f` borrow loan (`src.TOP`).
                         let mut flow_src = src;
-                        if sb == TOP && (i as usize) < 32 && (sig.cb_out_inputs & (1u32 << i)) != 0 {
-                            let arg_node = if is_method {
-                                if i == 0 { kids.first().copied() } else { kids.get(1 + i as usize).copied() }
-                            } else {
-                                kids.get(1 + i as usize).copied()
-                            };
-                            if let Some(an) = arg_node
-                                && tb.body.kind[an as usize] == k::E_REF
-                                && tb.body.flags[an as usize] & k::F_REF_RAW == 0
-                                && let Some(&target_node) = tb.body.kid_list(an).first()
-                                && tb.body.kind[target_node as usize] == k::E_PATH
-                            {
-                                let res = tb.body.res[target_node as usize];
-                                if res::class(res) == res::LOCAL {
-                                    let root = crate::build::alias_root_in(&tb.body.alias, res::payload(res));
-                                    if let Some(&l) = self.k.local_of.get(root as usize)
-                                        && l != NONE
-                                    {
-                                        let lv = self.ir.locals[l as usize].val;
-                                        if lv == NONE
-                                            || (!self.k.summarized_vals.is_empty()
-                                                && self.k.summarized_vals.contains(&lv))
-                                        {
-                                            flow_src = lv;
-                                        }
-                                    }
-                                }
-                            }
+                        if sb == TOP
+                            && (i as usize) < 32
+                            && (sig.cb_out_inputs & (1u32 << i)) != 0
+                            && let Some(an) = arg_node(i)
+                            && tb.body.kind[an as usize] == k::E_REF
+                            && tb.body.flags[an as usize] & k::F_REF_RAW == 0
+                            && let Some(&target_node) = tb.body.kid_list(an).first()
+                            && let Some(lv) = local_val(target_node)
+                            && (lv == NONE || self.k.val_flags.get(lv as usize).is_some_and(|&f| f & VF_SUMMARIZED != 0))
+                        {
+                            flow_src = lv;
                         }
                         let flow_sb = if val_consumer_split && i == 0 && dst == OUT {
                             TOP
@@ -866,12 +956,7 @@ impl B<'_, '_> {
                             // Write-back targeting only the leading lifetime `'a` of `&mut Adt<'a, Rest...>`:
                             // when the argument is `&mut local` of a multi-region ADT, write directly into
                             // `local.TOP` so `'a` does not pollute `local.INNER` (`Rest...`).
-                            let dst_node = if is_method {
-                                if dst == 0 { kids.first().copied() } else { kids.get(1 + dst as usize).copied() }
-                            } else {
-                                kids.get(1 + dst as usize).copied()
-                            };
-                            let local_node = dst_node.and_then(|an| {
+                            let local_node = arg_node(dst).and_then(|an| {
                                 if tb.body.kind[an as usize] == k::E_REF && tb.body.flags[an as usize] & k::F_REF_RAW == 0 {
                                     tb.body.kid_list(an).first().copied()
                                 } else if is_method && dst == 0 {
@@ -882,36 +967,13 @@ impl B<'_, '_> {
                             });
                             let mut redirected = false;
                             if let Some(ln) = local_node
-                                && tb.body.kind[ln as usize] == k::E_PATH
-                                && res::class(tb.body.res[ln as usize]) == res::LOCAL
+                                && let Some(lv) = local_val(ln)
+                                && lv != NONE
+                                && let lty = tb.ty.get(ln as usize).copied().unwrap_or(0)
+                                && shared.is_multi_region_adt_cached(cx, lty, self.carry_memo)
                             {
-                                let lty = tb.ty.get(ln as usize).copied().unwrap_or(0);
-                                let is_multi = cx.tys.ok(lty) && {
-                                    let e = cx.tys.ent(lty);
-                                    if e[0] == tk::ADT {
-                                        let n_lt = cx.tys.lifetimes.get(&e[1]).copied().unwrap_or(0);
-                                        n_lt >= 2
-                                            || (n_lt >= 1
-                                                && cx.tys.list(e[2]).iter().any(|&a| {
-                                                    a & concorde_ty::consts::CONST_TAG == 0
-                                                        && shared.carries_fast(cx, a, self.carry_memo)
-                                                }))
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if is_multi {
-                                    let root = crate::build::alias_root_in(&tb.body.alias, res::payload(tb.body.res[ln as usize]));
-                                    if let Some(&l) = self.k.local_of.get(root as usize)
-                                        && l != NONE
-                                    {
-                                        let lv = self.ir.locals[l as usize].val;
-                                        if lv != NONE {
-                                            push_flow(&mut self.ir.edges, flow_src, flow_sb, lv, TOP);
-                                            redirected = true;
-                                        }
-                                    }
-                                }
+                                push_flow(&mut self.ir.edges, flow_src, flow_sb, lv, TOP);
+                                redirected = true;
                             }
                             if !redirected {
                                 push_flow(&mut self.ir.edges, flow_src, flow_sb, target, INNER);
@@ -925,11 +987,9 @@ impl B<'_, '_> {
         } else if r != NONE
             && let Some(d) = def
         {
-            let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
-            let ed = self.cx.f.crate_edition.get(krate as usize).map_or(self.edition_2024, |&e| e >= 2024);
-            let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
-            if sig.returns_split_future {
-                self.k.split_future_vals.push(r);
+            let ed = self.fn_edition(d);
+            if self.sigs.get_shared_ref(self.shared, self.cx, d, ed).returns_split_future {
+                self.set_val_flag(r, VF_SPLIT_FUTURE);
             }
         }
         // A call that does not return (its node's type may be the `!`'s coercion target): what follows is unreachable.
@@ -971,12 +1031,12 @@ impl B<'_, '_> {
             }
             let e = self.cx.tys.ent(ty);
             if e[0] == tk::ADT
-                && let Some(buckets) = self.shared.struct_field_buckets(self.cx, e[1])
-                && buckets.len() == vs.len()
+                && self.sigs.struct_field_buckets(self.shared, self.cx, e[1]).is_some_and(|b| b.len() == vs.len())
             {
                 let r = self.val_for(ty);
                 self.def_val(r, n);
-                for (&v, &mask) in vs.iter().zip(buckets.iter()) {
+                for (i, &v) in vs.iter().enumerate() {
+                    let mask = self.sigs.struct_fields[&e[1]].as_deref().unwrap()[i];
                     self.use_val(v, n);
                     self.flow_struct_field(v, r, mask);
                 }
@@ -1314,8 +1374,7 @@ impl B<'_, '_> {
             };
             if let Some(odef) = owner_def
                 && let Some(fields) = self.cx.f.fields.get(&odef)
-                && let Some(buckets) = self.shared.struct_field_buckets(self.cx, odef)
-                && buckets.len() == fields.len()
+                && self.sigs.struct_field_buckets(self.shared, self.cx, odef).is_some_and(|b| b.len() == fields.len())
             {
                 let r = self.val_for(ty);
                 self.def_val(r, n);
@@ -1327,7 +1386,7 @@ impl B<'_, '_> {
                         .tb
                         .body
                         .field_pos(c, fields, |d| self.cx.w.defs[d as usize].name)
-                        .and_then(|pos| buckets.get(pos).copied())
+                        .and_then(|pos| self.sigs.struct_fields[&odef].as_deref()?.get(pos).copied())
                         .unwrap_or(3);
                     if mask & 8 != 0
                         && self.kind(c) == k::E_FIELD_INIT
@@ -1399,7 +1458,18 @@ impl B<'_, '_> {
             }
         }
         let merge = self.is_multi_region_adt(ty);
-        Ok(self.fold_vals(vs.as_slice(), ty, n, merge))
+        let out = self.fold_vals(vs.as_slice(), ty, n, merge);
+        if kd == k::E_ARRAY
+            && !merge
+            && let OpK::V(rv) = out.k
+            && rv != NONE
+            && !vs.is_empty()
+            && vs.iter().any(|&v| self.is_split_future_val(v))
+            && vs.iter().all(|&v| v == NONE || self.is_split_future_val(v))
+        {
+            self.set_val_flag(rv, VF_SPLIT_FUTURE_ITER);
+        }
+        Ok(out)
     }
 
     /// Chooses `BorrowRead` for the `&self`/`&mut self` receiver of `call_node`:
@@ -1415,8 +1485,7 @@ impl B<'_, '_> {
         let Some(&(d, _)) = self.tb.callee.get(&call_node) else { return BorrowRead::All };
         let ret_carries = self.carries(self.nty(call_node));
         let is_split_val = self.is_split_iter_val(recv_val);
-        let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
-        let ed = self.cx.f.crate_edition.get(krate as usize).map_or(self.edition_2024, |&e| e >= 2024);
+        let ed = self.fn_edition(d);
         let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
         if mutable && sig.known {
             let is_read = sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && (dst != OUT || ret_carries));
@@ -1457,7 +1526,9 @@ impl B<'_, '_> {
             return BorrowRead::InnerOnly;
         }
         if self.shared.is_mut_iter_item_consumer(self.cx, d) {
-            if is_split_val || self.shared.is_split_iter_adapter(self.cx, recv_ty) {
+            if !self.is_split_future_iter_val(recv_val)
+                && (is_split_val || self.shared.is_split_iter_adapter(self.cx, recv_ty))
+            {
                 return BorrowRead::TopOnly;
             }
             if self.cx.tys.kind(recv_ty) == tk::ADT
@@ -1478,32 +1549,8 @@ impl B<'_, '_> {
     /// True if call/method expression `n` is passed directly as an argument whose callee's `arg_adt_inner_only`
     /// bit is set (e.g. `self.match_candidates(..., expanded_candidates.as_mut_slice())`).
     fn call_arg_is_adt_inner_only(&mut self, n: u32) -> bool {
-        let p = self.tb.body.parent[n as usize];
-        if p == concorde_check::ast::NONE {
-            return false;
-        }
-        let kids = self.kids(p);
-        let (def, arg_idx) = match self.kind(p) {
-            k::E_CALL => {
-                let Some(pos) = kids.get(1..).and_then(|a| a.iter().position(|&x| x == n)) else { return false };
-                let (def, ctor) = self.call_callee(p, kids[0], true);
-                if ctor {
-                    return false;
-                }
-                (def, pos)
-            }
-            k::E_METHOD => {
-                let Some(pos) = kids.get(2..).and_then(|a| a.iter().position(|&x| x == n)) else { return false };
-                (self.tb.callee.get(&p).map(|c| c.0), 1 + pos)
-            }
-            _ => return false,
-        };
-        let Some(d) = def else { return false };
-        if arg_idx >= 32 {
-            return false;
-        }
-        let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
-        let ed = self.cx.f.crate_edition.get(krate as usize).map_or(self.edition_2024, |&e| e >= 2024);
+        let Some((_, d, arg_idx)) = self.parent_call_arg(n) else { return false };
+        let ed = self.fn_edition(d);
         let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
         sig.known && (sig.arg_adt_inner_only & (1u32 << arg_idx)) != 0
     }
@@ -1524,38 +1571,9 @@ impl B<'_, '_> {
         {
             return BorrowRead::All;
         }
-        let p = self.tb.body.parent[n as usize];
-        if p == concorde_check::ast::NONE {
-            return BorrowRead::All;
-        }
-        let pk = self.kind(p);
-        let kids = self.kids(p);
-        let (def, arg_idx) = match pk {
-            k::E_CALL => {
-                let Some(pos) = kids.get(1..).and_then(|a| a.iter().position(|&x| x == n)) else {
-                    return BorrowRead::All;
-                };
-                let (def, ctor) = self.call_callee(p, kids[0], true);
-                if ctor {
-                    return BorrowRead::All;
-                }
-                (def, pos)
-            }
-            k::E_METHOD => {
-                let Some(pos) = kids.get(2..).and_then(|a| a.iter().position(|&x| x == n)) else {
-                    return BorrowRead::All;
-                };
-                (self.tb.callee.get(&p).map(|c| c.0), 1 + pos)
-            }
-            _ => return BorrowRead::All,
-        };
-        let Some(d) = def else { return BorrowRead::All };
-        if arg_idx >= 32 {
-            return BorrowRead::All;
-        }
+        let Some((p, d, arg_idx)) = self.parent_call_arg(n) else { return BorrowRead::All };
         let ret_carries = self.carries(self.nty(p));
-        let krate = self.cx.f.krate.get(d as usize).copied().unwrap_or(0);
-        let ed = self.cx.f.crate_edition.get(krate as usize).map_or(self.edition_2024, |&e| e >= 2024);
+        let ed = self.fn_edition(d);
         let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
         if !sig.known {
             return BorrowRead::All;
@@ -1617,10 +1635,13 @@ impl B<'_, '_> {
             && self.k.closure_summaries.get(ci).is_some_and(|s| !s.item_cap_mask.is_empty())
             && {
                 let p = self.tb.body.parent[n as usize];
+                let ret_split_fut = self.k.closure_summaries.get(ci).is_some_and(|s| s.ret_split_future);
                 p != concorde_check::ast::NONE
-                    && self.kind(p) == k::E_METHOD
+                    && matches!(self.kind(p), k::E_METHOD | k::E_CALL)
                     && self.kids(p).get(2) == Some(&n)
-                    && self.shared.is_flat_map_ty(self.cx, self.nty(p))
+                    && (self.shared.is_flat_map_ty(self.cx, self.nty(p))
+                        || (ret_split_fut
+                            && self.shared.split_iter_inner(self.cx, self.nty(p)).is_some_and(|(_, is_map)| is_map)))
             };
         for (k, cap) in tb.closures[ci].caps.iter().enumerate() {
             let Some((place, pty)) = self.cap_place(cap.var, &cap.projs) else { continue };
@@ -1681,11 +1702,11 @@ impl B<'_, '_> {
             for l in &mut self.ir.loans[before..] {
                 l.closure_cap = true;
             }
-            if has_summary && r != NONE {
-                self.k.summarized_vals.push(r);
+            if has_summary {
+                self.set_val_flag(r, VF_SUMMARIZED);
             }
-        } else if is_async_block && has_summary && r != NONE {
-            self.k.split_future_vals.push(r);
+        } else if is_async_block && has_summary {
+            self.set_val_flag(r, VF_SPLIT_FUTURE);
         }
         Ok(Op::val(r, ty))
     }

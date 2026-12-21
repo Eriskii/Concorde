@@ -286,6 +286,34 @@ impl<'w> Chk<'w> {
         Some(self.pin_(shared))
     }
 
+    /// Whether `autoderef` stopped at an unresolved deref target: either an open projection (`<?0 as Deref>::Target`,
+    /// produced when `Pin<?0>` projects through `impl<P: Deref> Deref for Pin<P>`) or an ADT holding inference
+    /// variables (`Pin<?0>`, `RefMut<?0>`, `MutexGuard<?0>`) whose `Deref::Target` projection is `Status::Ambig`.
+    fn deref_tail_open(&mut self, bi: usize, t: u32) -> bool {
+        let s = self.shallow(t);
+        if self.s.tcx.arg_flags(s) & tf::HAS_INFER == 0 {
+            return false;
+        }
+        let kd = self.kind(s);
+        if kd == tk::ALIAS_PROJ {
+            return true;
+        }
+        if kd != tk::ADT || self.lang.deref_target == NONE {
+            return false;
+        }
+        let e = self.ent(s);
+        if e[1] == self.lang.boxed {
+            return false;
+        }
+        if !self.bi[bi].has_deref_pred
+            && let Some(defs) = self.lang.deref_adts.get().and_then(|o| o.as_deref())
+            && defs.binary_search(&e[1]).is_err()
+        {
+            return false;
+        }
+        self.solve_proj(bi, self.lang.deref_target, &[s]) == Err(Status::Ambig)
+    }
+
     fn trait_applicable(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> bool {
         self.trait_applies(bi, tr, pbind).is_some()
     }
@@ -710,16 +738,22 @@ impl<'w> Chk<'w> {
                         && let Some(proven) = self.trait_applies(bi, tr, &ps.pb)
                     {
                         // A trait method whose impl is still unproven (`Ambig`) cannot be picked while `phase < 2`
-                        // when `Self` is an unresolved general infer var (`&?A` in `alloc::str::join_generic_copy`)
-                        // or when the receiver's autoderef chain ends in one (`&mut ?V` matching blanket
-                        // `impl<I: ExactSizeIterator> ExactSizeIterator for &mut I` in `strum_macros`'s
-                        // `for (_, arms) in built_arms.iter_mut() { if arms.len() ... }`, or `Box<?V>`): Phase 1
-                        // coercions/obligations may still decide `?V = Vec<T>` / `[T]` so inherent `len` wins,
-                        // matching the bare-`?A` wait above.
+                        // when:
+                        // - `Self` is an unresolved general infer var (`&?A`) or left unbound (`UNSET`) while `adj`
+                        //   holds an infer var (e.g. `Pin<&mut Self>` matched against `Pin<?0>` in
+                        //   `Pin::new(&mut self.io).poll_flush(cx)`), or
+                        // - the receiver's autoderef chain ended at an unresolved var (`&mut ?V`, `Box<?V>`) or at a
+                        //   `HAS_INFER` `Deref` ADT (`Pin<?0>`, `RefMut<?0>`, `MutexGuard<?0>`) whose `Deref::Target`
+                        //   projection was `Ambig`.
+                        // Phase 0/1 equalities may still decide `?0` so an inherent method on the target wins.
                         if !proven
                             && self.phase < 2
-                            && (ps.pb.first().is_some_and(|&x| x != UNSET && self.is_unresolved_var(x))
-                                || steps.last().is_some_and(|&(t, _)| self.is_unresolved_var(t)))
+                            && (ps.pb.first().is_some_and(|&x| {
+                                (x == UNSET && self.s.tcx.arg_flags(adj) & tf::HAS_INFER != 0)
+                                    || (x != UNSET && self.is_unresolved_var(x))
+                            }) || steps.last().is_some_and(|&(t, _)| {
+                                self.is_unresolved_var(t) || self.deref_tail_open(bi, t)
+                            }))
                         {
                             return None;
                         }
@@ -1480,6 +1514,159 @@ mod tests {
             typed[0].adj.get(&recv_node).map(Vec::as_slice),
             Some(&[Adj::Deref { overloaded: true }, Adj::Borrow { mutable: false }][..]),
             "receiver must apply overloaded Deref::deref before Borrow"
+        );
+    }
+
+    /// `Pin::new(&mut self.io).poll_flush()` (`hyper` `proto/h1/conn.rs:859`): while `Pin::new` still has return type
+    /// `Pin<?0>`, matching `Write::poll_flush(self: Pin<&mut Self>)` leaves `ps.pb[0] == UNSET` (and a blanket
+    /// `impl<P: Deref> Write2 for Pin<P>` has `Pin<?0>` with `Ambig` `Deref::Target`). Both unproven candidates must
+    /// defer while `phase < 2` so `?0 = &mut Buffered` resolves and inherent `Buffered::poll_flush(&mut self)` wins.
+    #[test]
+    fn pin_infer_receiver_defers_unproven_pin_self_trait_method_until_target_resolves() {
+        use crate::ast::{NONE, k};
+        use crate::cx::{Chk, Lang};
+        use crate::exec::Verdict;
+        use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::{pk as ppk, tk, ty};
+        use concorde_ty::solve_cpu::world::{NS_TYPE, NS_VALUE, Pred};
+        use concorde_ty::solve_cpu::{Solver, simp_of};
+
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        // Defs: 0=mod, 1=trait Deref, 2=Deref::Target, 3=struct Pin<P>, 4=impl<P: Deref> Deref for Pin<P>,
+        //       5=assoc type Pin::Target = P::Target, 6=impl<T> Deref for &mut T, 7=assoc type Target = T,
+        //       8=fn Pin::new<P>(P) -> Pin<P>, 9=trait Write { fn poll_flush(self: Pin<&mut Self>) },
+        //       10=Write::poll_flush, 11=trait Write2 { fn flush2(&self) }, 12=Write2::flush2,
+        //       13=impl<P: Deref> Write2 for Pin<P> where P::Target: Write2, 14=struct Buffered,
+        //       15=impl Buffered, 16=Buffered::poll_flush(&mut self), 17=fn test(b: &mut Buffered)
+        let pin_p0 = tcx.adt(3, &[p0]);
+        let ref_mut_p0 = tcx.mk(tk::REF_MUT, p0, 0);
+        let pin_ref_mut_p0 = tcx.adt(3, &[ref_mut_p0]);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let deref_p0_args = tcx.intern_list(&[p0]);
+        let deref_pin_args = tcx.intern_list(&[pin_p0]);
+        let deref_ref_mut_args = tcx.intern_list(&[ref_mut_p0]);
+        let p0_target = tcx.alias(2, &[p0]);
+        let write2_pin_args = tcx.intern_list(&[pin_p0]);
+        let write2_target_args = tcx.intern_list(&[p0_target]);
+        let buffered_ty = tcx.adt(14, &[]);
+        let ref_mut_buf = tcx.mk(tk::REF_MUT, buffered_ty, 0);
+
+        let sig_pin_new = fn_sig(&mut tcx, &[p0], pin_p0);
+        let sig_write_flush = fn_sig(&mut tcx, &[pin_ref_mut_p0], ty::UNIT);
+        let sig_write2_flush = fn_sig(&mut tcx, &[ref_p0], ty::UNIT);
+        let sig_buf_flush = fn_sig(&mut tcx, &[ref_mut_buf], ty::UNIT);
+        let sig_test = fn_sig(&mut tcx, &[ref_mut_buf], ty::UNIT);
+        tcx.freeze();
+
+        let (sym_target, sym_poll_flush, sym_flush2) = (0u32, 1u32, 2u32);
+        let mut w = empty_world(18);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, sym_target),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 4, sym_target),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 6, sym_target),
+            def(dk::FN, 0, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_FN, 9, sym_poll_flush),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_FN, 11, sym_flush2),
+            def(dk::IMPL, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_FN, 15, sym_poll_flush),
+            def(dk::FN, 0, 0),
+        ];
+        (w.gen_total[1], w.gen_total[2]) = (1, 1);
+        (w.gen_total[3], w.gen_own[3]) = (1, 1);
+        (w.gen_total[4], w.gen_own[4], w.impl_trait[4], w.ty_of[4]) = (1, 1, 1, pin_p0);
+        (w.gen_total[5], w.ty_of[5]) = (1, p0_target);
+        (w.gen_total[6], w.gen_own[6], w.impl_trait[6], w.ty_of[6]) = (1, 1, 1, ref_mut_p0);
+        (w.gen_total[7], w.ty_of[7]) = (1, p0);
+        (w.gen_total[8], w.gen_own[8], w.ty_of[8]) = (1, 1, sig_pin_new);
+        (w.gen_total[9], w.gen_total[10], w.ty_of[10]) = (1, 1, sig_write_flush);
+        (w.gen_total[11], w.gen_total[12], w.ty_of[12]) = (1, 1, sig_write2_flush);
+        (w.gen_total[13], w.gen_own[13], w.impl_trait[13], w.ty_of[13]) = (1, 1, 11, pin_p0);
+        (w.ty_of[15], w.ty_of[16], w.ty_of[17]) = (buffered_ty, sig_buf_flush, sig_test);
+
+        w.preds = vec![
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: deref_p0_args, b: 1 },
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: deref_p0_args, b: 1 },
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: write2_target_args, b: 11 },
+        ];
+        (w.pred_first[4], w.pred_count[4]) = (0, 1);
+        (w.pred_first[13], w.pred_count[13]) = (1, 2);
+
+        w.assoc.insert((1, NS_TYPE | sym_target), 2);
+        w.assoc.insert((4, NS_TYPE | sym_target), 5);
+        w.assoc.insert((6, NS_TYPE | sym_target), 7);
+        w.assoc.insert((9, NS_VALUE | sym_poll_flush), 10);
+        w.assoc.insert((11, NS_VALUE | sym_flush2), 12);
+        w.assoc.insert((15, NS_VALUE | sym_poll_flush), 16);
+
+        let (simp_pin, simp_rm, simp_buf) =
+            (simp_of(&tcx, pin_p0), simp_of(&tcx, ref_mut_p0), simp_of(&tcx, buffered_ty));
+        w.impls.push(impl_rec(4, 1, pin_p0, simp_pin, deref_pin_args));
+        w.impls.push(impl_rec(6, 1, ref_mut_p0, simp_rm, deref_ref_mut_args));
+        w.impls.push(impl_rec(13, 11, pin_p0, simp_pin, write2_pin_args));
+        w.impls.push(impl_rec(15, NONE, buffered_ty, simp_buf, 0));
+        // `w.tent` entries per trait must be sorted by `simp`.
+        let mut deref_tent = vec![[1, simp_pin, 0], [1, simp_rm, 1]];
+        deref_tent.sort_by_key(|e| e[1]);
+        w.tent = vec![deref_tent[0], deref_tent[1], [11, simp_pin, 2]];
+        w.tseg[1] = [0, NONE, 2];
+        w.tseg[11] = [2, NONE, 3];
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["Target".into(), "poll_flush".into(), "flush2".into()];
+        (f.has_self[10], f.has_self[12], f.has_self[16]) = (true, true, true);
+        f.scope_traits.insert(0, vec![9, 11]);
+        f.methods_by_name.insert(sym_poll_flush, vec![(9, 10)]);
+        f.methods_by_name.insert(sym_flush2, vec![(11, 12)]);
+        f.inherent_methods.insert((simp_buf, sym_poll_flush), vec![(15, 16)]);
+
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target, lang.pin) = (1, 2, 3);
+
+        // fn test(b: &mut Buffered) { Pin::new(b).poll_flush() }
+        let mut mc_node = 0u32;
+        let b = Ast::fn_body(17, 0, 1, |a, blk, ps| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                mc_node = a.wrap(k::E_METHOD, 0, 0, st, |a, mc| {
+                    a.wrap(k::E_CALL, 0, 0, mc, |a, c| {
+                        a.def_path(c, 8);
+                        a.local(c, ps[0]);
+                    });
+                    a.node(k::PATH_SEG, 0, sym_poll_flush, mc);
+                    mc
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        let v0 = chk.fresh();
+        let pin_v0 = chk.adt(3, &[v0]);
+        assert!(
+            chk.probe(0, 0, pin_v0, sym_poll_flush, None).is_none(),
+            "Pin<?0>.poll_flush() must defer unproven Write::poll_flush(self: Pin<&mut Self>) in phase 0"
+        );
+        assert!(
+            chk.probe(0, 0, pin_v0, sym_flush2, None).is_none(),
+            "Pin<?0>.flush2() must defer unproven blanket Write2 for Pin<P> while Deref::Target is Ambig"
+        );
+
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "Pin::new(b).poll_flush() must be Clean: {:?}", verdicts[0]);
+        assert_eq!(
+            typed[0].callee.get(&mc_node).map(|c| c.0),
+            Some(16),
+            "must resolve to inherent Buffered::poll_flush (16), not Write::poll_flush (10)"
         );
     }
 }

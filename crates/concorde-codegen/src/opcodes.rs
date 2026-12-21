@@ -145,6 +145,7 @@ numbered! {
     K_PAGEOFF0 = 15, K_PAGEOFF3 = 16, // imm12 = (v & 0xfff) >> s
     K_MOVW0_CHK = 17, // imm16 = v, must be < 65536 (checked)
     K_WORD = 18,      // the whole word: w | v (the stencil word is 0)
+    K_B19 = 19,       // v is an absolute address: imm19 [23:5] = (v - pc) / 4 (checked, +-1 MiB)
 }
 
 // Hole value sources (low 4 bits).

@@ -9,6 +9,7 @@ use super::solver::{Solver, Step, Work};
 use super::tcx::FxMap;
 use super::unify::{UState, unify_args};
 use crate::consts::{EMPTY_LIST, UNSET, tk};
+use concorde_cpu::FxSet;
 
 pub(crate) struct TraitWork {
     pub cands: Vec<Cand>,
@@ -424,24 +425,53 @@ impl Solver<'_> {
     /// Drops impl candidates that another alive impl specializes. Impls with equal headers are ordered by their
     /// predicates (`SPEC` goals); returns false when those goals are still open (children were requested).
     fn spec_winnow(&mut self, g: u32, tw: &mut TraitWork, alive: &mut Vec<(Cand, Option<Answer>)>) -> bool {
-        let impls: Vec<u32> = alive.iter().filter(|(c, _)| c.kind == CandKind::Impl).map(|(c, _)| c.id).collect();
+        // An impl `a` can specialize and drop a more general impl `b` only when `a` actually holds (`Status::Ok`)
+        // without constraining goal inference variables beyond what `b` also constrained (`aa.binds == 0` or
+        // `aa.binds == ba.binds`): otherwise `Vec<u8, Global>: SpecExtend<u8, ?0>` drops the general `I: Iterator`
+        // impl in favor of the `Status::Ambig` `IntoIter<T, A2>` impl and hijacks `?0` to `IntoIter<u8, _>`.
+        let impls: Vec<(u32, Option<Answer>)> =
+            alive.iter().filter(|(c, _)| c.kind == CandKind::Impl).map(|(c, a)| (c.id, *a)).collect();
         if impls.len() < 2 {
             return true;
         }
+        let can_drop = |aa: Option<Answer>, ba: Option<Answer>| -> bool {
+            let Some(aa) = aa else { return true };
+            if aa.status != Status::Ok {
+                return false;
+            }
+            aa.binds == 0 || ba.is_some_and(|ba| aa.binds == ba.binds)
+        };
+        let droppers: Vec<(u32, Option<Answer>)> =
+            impls.iter().copied().filter(|&(_, aa)| aa.is_none_or(|a| a.status == Status::Ok)).collect();
+        if droppers.is_empty() {
+            return true;
+        }
         // Both equal-header pairs and strictly-more-specific pairs require `SPEC(a, b)` to prove `b`'s where-clauses
-        // follow from `a`'s (rustc's specialization graph holds overlapping impls only).
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
-        for &a in &impls {
-            for &b in &impls {
-                if a != b && self.header_covers(b, a) {
-                    pairs.push((a, b));
+        // follow from `a`'s (rustc's specialization graph holds overlapping impls only). Equal-header pairs also need
+        // `SPEC(b, a)` so tie-breaking (`SPEC(a, b) && !SPEC(b, a)`) stays symmetric.
+        let mut drop_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut spec_goals: Vec<(u32, u32)> = Vec::new();
+        let mut seen_goal: FxSet<(u32, u32)> = FxSet::default();
+        for &(a, aa) in &droppers {
+            for &(b, ba) in &impls {
+                if a != b && can_drop(aa, ba) && self.header_covers(b, a) {
+                    drop_pairs.push((a, b));
+                    if seen_goal.insert((a, b)) {
+                        spec_goals.push((a, b));
+                    }
+                    if self.header_covers(a, b) && seen_goal.insert((b, a)) {
+                        spec_goals.push((b, a));
+                    }
                 }
             }
         }
-        tw.spec_last.resize(pairs.len(), None);
+        if drop_pairs.is_empty() {
+            return true;
+        }
+        tw.spec_last.resize(spec_goals.len(), None);
         let mut res: FxMap<(u32, u32), bool> = FxMap::default();
         let mut waiting = false;
-        for (i, &(a, b)) in pairs.iter().enumerate() {
+        for (i, &(a, b)) in spec_goals.iter().enumerate() {
             match self.child(g, Key([op::SPEC << 24, a, b, 0]), &mut tw.spec_last[i]) {
                 None => waiting = true,
                 Some((_, ans)) => {
@@ -452,35 +482,18 @@ impl Solver<'_> {
         if waiting {
             return false;
         }
-        let spec = |s: &mut Self, a: u32, b: u32| -> bool {
-            if a == b || !s.header_covers(b, a) {
-                return false;
+        let mut drop_set: FxSet<u32> = FxSet::default();
+        for &(a, b) in &drop_pairs {
+            if !res.get(&(a, b)).copied().unwrap_or(false) {
+                continue;
             }
-            if !s.header_covers(a, b) {
-                return res.get(&(a, b)).copied().unwrap_or(false);
+            if !self.header_covers(a, b) || !res.get(&(b, a)).copied().unwrap_or(false) {
+                drop_set.insert(b);
             }
-            res.get(&(a, b)).copied().unwrap_or(false) && !res.get(&(b, a)).copied().unwrap_or(false)
-        };
-        // An impl `a` can specialize and drop a more general impl `b` only when `a` actually holds (`Status::Ok`)
-        // without constraining goal inference variables beyond what `b` also constrained (`aa.binds == 0` or
-        // `aa.binds == ba.binds`): otherwise `Vec<u8, Global>: SpecExtend<u8, ?0>` drops the general `I: Iterator`
-        // impl in favor of the `Status::Ambig` `IntoIter<T, A2>` impl and hijacks `?0` to `IntoIter<u8, _>`.
-        let ans_of = |id: u32| -> Option<Answer> {
-            alive.iter().find(|(c, _)| c.kind == CandKind::Impl && c.id == id).and_then(|(_, e)| *e)
-        };
-        let can_drop = |a: u32, b: u32| -> bool {
-            let Some(aa) = ans_of(a) else { return true };
-            if aa.status != Status::Ok {
-                return false;
-            }
-            aa.binds == 0 || ans_of(b).is_some_and(|ba| aa.binds == ba.binds)
-        };
-        let drop: Vec<u32> = impls
-            .iter()
-            .copied()
-            .filter(|&b| impls.iter().any(|&a| can_drop(a, b) && spec(self, a, b)))
-            .collect();
-        alive.retain(|(c, _)| !(c.kind == CandKind::Impl && drop.contains(&c.id)));
+        }
+        if !drop_set.is_empty() {
+            alive.retain(|(c, _)| !(c.kind == CandKind::Impl && drop_set.contains(&c.id)));
+        }
         true
     }
 }

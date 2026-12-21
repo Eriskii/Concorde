@@ -13,6 +13,47 @@ struct Op {
 
 constant uint NO_STENCIL = 0xFFFFu;
 constant uint NO_DIRECT = 0xFFu;
+constant uint SHORT_BR_OPS = 8192u;
+
+// Whether `op` at `gid` is a redundant fallthrough `OP_BR` (skipping up to 3 `OP_NOP`s) to the next op in the same
+// function (twin: `is_fallthrough_br` in `ir.rs`).
+inline bool is_fallthrough_br(
+    device const Op* ops,
+    Op op,
+    uint gid,
+    uint end,
+    device const uint* block_first,
+    uint n_blocks,
+    device const uint* op_live,
+    bool strip
+) {
+    if (op.code != OP_BR || op.ty != 0u || (uint(op.flags) & 7u) != 0u || op.a >= n_blocks) return false;
+    uint t = block_first[op.a];
+    if (t <= gid || t >= end || (t - gid) > 4u) return false;
+    for (uint j = gid + 1u; j < t; j++) {
+        if ((strip && ((op_live[j >> 5] >> (j & 31u)) & 1u) == 0u) || ops[j].code != OP_NOP) return false;
+    }
+    if (strip && ((op_live[t >> 5] >> (t & 31u)) & 1u) == 0u) return false;
+    return ops[t].code != OP_PROLOGUE;
+}
+
+// Promotes intra-function conditional branches within `SHORT_BR_OPS` ops to their 1-word `K_B19` variant (`sub |= 4`).
+// Twin: `with_short_branch` in `ir.rs`.
+inline Op with_short_branch(Op op, uint gid, uint end, device const uint* block_first, uint n_blocks) {
+    uint sub = uint(op.flags) & 7u;
+    uint tb = 0xFFFFFFFFu;
+    if ((op.code == OP_JMPNZ || op.code == OP_JMPZ) && sub == 0u) tb = op.b;
+    else if (op.code == OP_BR_OVF && sub <= 2u) tb = op.b;
+    else if (op.code >= OP_JMP_EQ && op.code <= OP_JMP_SLE && sub <= 1u) tb = op.d;
+    if (tb < n_blocks) {
+        uint target = block_first[tb];
+        uint dist = (target >= gid) ? (target - gid) : (gid - target);
+        if (target < end && dist < SHORT_BR_OPS) {
+            op.flags |= 4u;
+        }
+    }
+    return op;
+}
 
 // 4-bit register-cache tag extraction & `FLAG_DEAD_D` guard (bit 15 = `FLAG_FD_HI` when `fd_lo != 0`, else `FLAG_DEAD_D`).
 // Twin: `unpack_ca`, `unpack_cb`, `unpack_fd`, `has_dead_d` in `opcodes.rs`.
@@ -46,6 +87,22 @@ inline uint cache_reg(uint k) {
     return 0u;
 }
 
+// Cached pointer register `r` (`12..=15` / `19..=26`) when word 0 (`ldr x9, [sp, #ptr]`) of `OP_LOAD` /
+// `OP_LOAD_IDX` / `OP_STORE` / `OP_STORE_IDX` can be skipped and `rn = 9` patched directly to `r` in the stencil's
+// memory/address word(s). Twin: `skip_x9_base_reg` in `cpu/tables.rs`.
+inline uint skip_x9_base_reg(Op op) {
+    uint flags = uint(op.flags);
+    if (op.code == OP_LOAD || op.code == OP_LOAD_IDX) {
+        uint ra = cache_reg(unpack_ca(flags));
+        return (ra != 0u && (op.a & 7u) == 0u && (op.a >> 3u) < 4096u) ? ra : 0u;
+    }
+    if (op.code == OP_STORE || op.code == OP_STORE_IDX) {
+        uint rb = cache_reg(unpack_cb(flags));
+        return (rb != 0u && (op.d & 7u) == 0u && (op.d >> 3u) < 4096u) ? rb : 0u;
+    }
+    return 0u;
+}
+
 // Cache register `rd` (`12..=15` / `19..=26`) when `OP_CONST` writes directly into `w/x{rd}` via `movz`/`movn`/`movk`
 // with zero stack store and zero `mov rd, r0` (omitting `r0` entirely), else `0`. Twin: `const_direct_reg`.
 inline uint const_direct_reg(Op op) {
@@ -61,16 +118,25 @@ inline uint const_direct_reg(Op op) {
 inline uint direct_reg_words(Op op, uint id) {
     if (id == NO_STENCIL) return NO_DIRECT;
     uint flags = uint(op.flags);
-    uint ra = cache_reg(unpack_ca(flags));
-    if (ra == 0u) return NO_DIRECT;
-    uint rb = cache_reg(unpack_cb(flags));
     uint rd = cache_reg(unpack_fd(flags));
     bool reg_only = (flags & 0x1000u) != 0u;
     uint ty = uint(op.ty);
+    if (op.code == OP_FRAMEADDR) {
+        return ((flags & 7u) == 0u && op.a < 4096u && ty == 7u && rd != 0u && reg_only) ? 1u : NO_DIRECT;
+    }
+    uint ra = cache_reg(unpack_ca(flags));
+    if (ra == 0u) return NO_DIRECT;
+    uint rb = cache_reg(unpack_cb(flags));
     switch (uint(op.code)) {
         case OP_COPY:
-            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
-                return (ra == rd) ? 0u : 1u;
+            if (ty <= 3u || ty == 7u) {
+                if (rd != 0u && reg_only) {
+                    return (ra == rd) ? 0u : 1u;
+                }
+                if (rd == 0u && !has_dead_d(flags)) {
+                    uint s = (ty == 7u) ? 3u : ty;
+                    return ((op.d & ((1u << s) - 1u)) == 0u && (op.d >> s) < 4096u) ? 1u : NO_DIRECT;
+                }
             }
             return NO_DIRECT;
         case OP_ADD: case OP_SUB: case OP_MUL:
@@ -143,14 +209,20 @@ inline uint direct_reg_words(Op op, uint id) {
             uint sub = flags & 7u;
             return (rd != 0u && reg_only && ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) ? 2u : NO_DIRECT;
         }
-        case OP_JMPNZ: case OP_JMPZ:
-            return (ty == 0u) ? 2u : NO_DIRECT;
+        case OP_JMPNZ: case OP_JMPZ: {
+            uint sub = flags & 7u;
+            return (ty == 0u && (sub == 0u || sub == 4u)) ? ((sub == 4u) ? 1u : 2u) : NO_DIRECT;
+        }
         case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
         case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE: {
             bool is_signed = uint(op.code) >= OP_JMP_SLT;
             bool ty_ok = is_signed ? (ty == 2u || ty == 3u) : (ty <= 3u || ty == 7u);
             uint sub = flags & 7u;
-            return (ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) ? 3u : NO_DIRECT;
+            uint base_sub = sub & 3u;
+            bool is_short = (sub & 4u) != 0u;
+            return (ty_ok && ((base_sub == 0u && rb != 0u) || (base_sub == 1u && op.b < 4096u)))
+                ? (is_short ? 2u : 3u)
+                : NO_DIRECT;
         }
         case OP_ADDOVF_U: case OP_ADDOVF_S: case OP_SUBOVF_U: case OP_SUBOVF_S:
             if (ty == 2u || ty == 3u) {
@@ -182,7 +254,13 @@ inline uint direct_reg_word0(Op op) {
     bool wide = (op.ty == 3u || op.ty == 7u);
     uint sf = wide ? (1u << 31u) : 0u;
     switch (uint(op.code)) {
-        case OP_COPY:  return (wide ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u) | rd;
+        case OP_COPY:
+            if (rd != 0u) {
+                return (wide ? 0xAA0003E0u : 0x2A0003E0u) | (ra << 16u) | rd;
+            } else {
+                uint s = (op.ty == 7u) ? 3u : uint(op.ty);
+                return 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u) | ra;
+            }
         case OP_ADD:   return 0x0B000000u | sf | (rb << 16u) | (ra << 5u) | rd;
         case OP_SUB:   return 0x4B000000u | sf | (rb << 16u) | (ra << 5u) | rd;
         case OP_MUL:   return 0x1B007C00u | sf | (rb << 16u) | (ra << 5u) | rd;
@@ -271,17 +349,19 @@ inline uint direct_reg_word0(Op op) {
             uint scaled = ((flags & 7u) != 0u) ? 1u : 0u;
             return 0x38206800u | (s << 30u) | (rd << 16u) | (scaled << 12u) | (rb << 5u) | ra;
         }
+        case OP_FRAMEADDR:
+            return 0x910003E0u | (op.a << 10u) | rd;
         case OP_PTRIDX:
             return 0x8B000000u | (rb << 16u) | ((flags & 7u) << 10u) | (ra << 5u) | rd;
         case OP_JMPNZ:
-            return 0x34000040u | ra;
+            return ((flags & 7u) == 4u) ? (0x35000000u | ra) : (0x34000040u | ra);
         case OP_JMPZ:
-            return 0x35000040u | ra;
+            return ((flags & 7u) == 4u) ? (0x34000000u | ra) : (0x35000040u | ra);
         case OP_ICMP_EQ: case OP_ICMP_NE: case OP_ICMP_ULT:
         case OP_ICMP_ULE: case OP_ICMP_SLT: case OP_ICMP_SLE:
         case OP_JMP_EQ: case OP_JMP_NE: case OP_JMP_ULT:
         case OP_JMP_ULE: case OP_JMP_SLT: case OP_JMP_SLE:
-            return ((flags & 7u) == 0u)
+            return ((flags & 3u) == 0u)
                 ? (0x6B00001Fu | sf | (rb << 16u) | (ra << 5u))
                 : (0x7100001Fu | sf | (op.b << 10u) | (ra << 5u));
         case OP_ADDOVF_U: case OP_ADDOVF_S: {
@@ -322,6 +402,11 @@ inline uint direct_reg_jmp_bcond(uchar code) {
     return 0x54000040u | direct_reg_inv_cond(code);
 }
 
+// Direct `b.<cond> #0` template for 2-word short `K_B19` direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin: `direct_reg_jmp_bcond_short`).
+inline uint direct_reg_jmp_bcond_short(uchar code) {
+    return 0x54000000u | (direct_reg_inv_cond(code) ^ 1u);
+}
+
 // `cset w3, <ovf>` word for 4-word direct-reg `OP_ADDOVF_*`/`OP_SUBOVF_*` (twin: `direct_reg_ovf_cset`).
 inline uint direct_reg_ovf_cset(uchar code) {
     return (code == OP_ADDOVF_U) ? 0x1A9F37E3u
@@ -339,6 +424,7 @@ inline uint stencil_id(device const uint* blob, Op op) {
     uint rule = (blob[blob[6] + (code >> 2)] >> ((code & 3u) * 8u)) & 0xFFu;
     if (rule == RULE_B12) sub = (op.b >= 4096u) ? 1u : 0u;
     else if (code == OP_PROLOGUE && sub == 0u && op.a < 4096u) sub = (op.a == 0u) ? 3u : 2u;
+    else if (code == OP_FRAMEADDR && sub == 0u && op.a < 4096u) sub = 2u;
     return blob_lut(blob, ((code * 8u) + op.ty) * 8u + sub);
 }
 
@@ -346,9 +432,17 @@ inline uint stencil_words(device const uint* blob, uint id) {
     return (blob[blob[3] + 2u * id] >> 16) & 0xFFu;
 }
 
-// Bytes copied by CopyN / Memcpy in 32-byte (q-register pair) and then 8/4/2/1-byte chunks.
-inline uint copy_chunks(uint n) {
-    return (n >> 5) + ((n >> 3) & 3u) + ((n >> 2) & 1u) + ((n >> 1) & 1u) + (n & 1u);
+inline bool is_copyn_16_fast(Op op) {
+    return op.code == OP_COPYN && op.b == 16u && (op.a & 7u) == 0u && (op.d & 7u) == 0u && op.a <= 504u && op.d <= 504u;
+}
+
+// Exact word count emitted by CopyN / Memcpy (unrolled < 128 B, compact 4-insn loop >= 128 B, 16 B q0 tail; twin: `copy_words`).
+inline uint copy_words(uint n) {
+    uint q32 = n >> 5;
+    uint has16 = (n >> 4) & 1u;
+    uint tail = ((n >> 3) & 1u) + ((n >> 2) & 1u) + ((n >> 1) & 1u) + (n & 1u);
+    uint body = (q32 >= 4u) ? (5u + ((q32 >= 65536u) ? 1u : 0u)) : (2u * q32);
+    return 2u + body + 2u * (has16 + tail);
 }
 
 inline ulong const_value(Op op) {
@@ -359,6 +453,13 @@ inline ulong const_value(Op op) {
         case 2: case 5: return v & 0xFFFFFFFFul;
         default: return v;
     }
+}
+
+// Whether `OP_CONST 0` emits a single `str{b,h,} wzr/xzr, [sp, #d]` (twin: `const_zero_store` in `cpu/tables.rs`).
+inline bool const_zero_store(Op op) {
+    uint flags = uint(op.flags);
+    return op.code == OP_CONST && const_value(op) == 0ul && const_direct_reg(op) == 0u
+        && cache_reg(unpack_fd(flags)) == 0u && !has_dead_d(flags);
 }
 
 // Materialization plan: `neg` selects movn, `first` is the chunk emitted by movz/movn, `count` is the number of
@@ -384,7 +485,7 @@ inline uint op_words(device const uint* blob, Op op) {
         return count + 1u;
     }
     if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
-        return 2u + 2u * copy_chunks(op.b);
+        return is_copyn_16_fast(op) ? 2u : copy_words(op.b);
     }
     uint id = stencil_id(blob, op);
     return (id == NO_STENCIL) ? 0u : stencil_words(blob, id);
@@ -396,9 +497,10 @@ inline uint fwd_scale(uint kind) {
     return (kind <= 4u) ? (kind - 1u) : (kind - 3u);
 }
 
-inline uint op_prod_kind(device const uint* blob, Op op) {
+inline uint op_prod_kind_ex(device const uint* blob, Op op, bool for_fwd) {
     if (op.code == OP_CONST) {
         if (const_direct_reg(op) != 0u) return 0u;
+        if (for_fwd && const_zero_store(op)) return 0u;
         if (op.ty == 0u) return 1u;
         if (op.ty == 1u) return 2u;
         if (op.ty == 2u || op.ty == 5u) return 3u;
@@ -409,29 +511,35 @@ inline uint op_prod_kind(device const uint* blob, Op op) {
     if (op.code == OP_RETVAL && (uint(op.flags) & 7u) == 1u) return 0u;
     uint id = stencil_id(blob, op);
     if (id == NO_STENCIL || direct_reg_words(op, id) != NO_DIRECT) return 0u;
-    return (blob[blob[3] + 2u * id + 1u] >> 16) & 7u;
+    uint info1 = blob[blob[3] + 2u * id + 1u];
+    if (for_fwd && (uint(op.flags) & 0x1000u) != 0u && cache_reg(unpack_fd(uint(op.flags))) != 0u && ((info1 >> 29u) & 1u) != 0u) {
+        return 0u;
+    }
+    return (info1 >> 16) & 7u;
+}
+
+inline uint op_prod_kind(device const uint* blob, Op op) {
+    return op_prod_kind_ex(blob, op, true);
+}
+
+inline bool can_forward_p(uint prod, uint info1, Op prev, Op curr) {
+    uint cons = (info1 >> 19) & 7u;
+    if (cons == 0u || prod != cons || prev.d != curr.a) return false;
+    uint s = fwd_scale(cons);
+    return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
 }
 
 // Whether `curr` (stencil `curr_id`) can skip its leading `ldr{b,h,w,x,s,d} r0, [sp, #a]` because `prev` just stored
 // that exact register and width into slot `prev.d == curr.a` (twin: `Tables::can_forward`).
 inline bool can_forward(device const uint* blob, Op prev, Op curr, uint curr_id) {
     if (curr_id == NO_STENCIL) return false;
-    uint cons = (blob[blob[3] + 2u * curr_id + 1u] >> 19) & 7u;
-    if (cons == 0u) return false;
-    uint prod = op_prod_kind(blob, prev);
-    if (prod != cons || prev.d != curr.a) return false;
-    uint s = fwd_scale(cons);
-    return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
+    return can_forward_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
 }
 
-// Zero-word-delta `S_B` forwarding: returns the `mov r1, r0` / `fmov r1, r0` word to emit at `out[0]` (moving `sw[0]`
-// to `out[1]` and dropping `sw[1]`) when `prev` just stored `curr.b` into `r0`, else `0` (twin: `Tables::forward_b_mov`).
-inline uint forward_b_mov(device const uint* blob, Op prev, Op curr, uint curr_id) {
-    if (curr_id == NO_STENCIL) return 0u;
-    uint cons_b = (blob[blob[3] + 2u * curr_id + 1u] >> 22) & 7u;
-    if (cons_b == 0u) return 0u;
-    uint prod = op_prod_kind(blob, prev);
-    if (prod != cons_b || prev.d != curr.b || curr.a == curr.b) return 0u;
+inline uint forward_b_mov_p(uint prod, uint info1, Op prev, Op curr) {
+    if (skip_x9_base_reg(curr) != 0u) return 0u;
+    uint cons_b = (info1 >> 22) & 7u;
+    if (cons_b == 0u || prod != cons_b || prev.d != curr.b || curr.a == curr.b) return 0u;
     uint s = fwd_scale(cons_b);
     if ((curr.b & ((1u << s) - 1u)) != 0u || (curr.b >> s) >= 4096u) return 0u;
     if (cons_b <= 3u) return 0x2A0003E1u;
@@ -439,15 +547,26 @@ inline uint forward_b_mov(device const uint* blob, Op prev, Op curr, uint curr_i
     return (cons_b == 5u) ? 0x1E204001u : 0x1E604001u;
 }
 
+// Zero-word-delta `S_B` forwarding: returns the `mov r1, r0` / `fmov r1, r0` word to emit at `out[0]` (moving `sw[0]`
+// to `out[1]` and dropping `sw[1]`) when `prev` just stored `curr.b` into `r0`, else `0` (twin: `Tables::forward_b_mov`).
+inline uint forward_b_mov(device const uint* blob, Op prev, Op curr, uint curr_id) {
+    if (curr_id == NO_STENCIL) return 0u;
+    return forward_b_mov_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
+}
+
+inline bool can_forward_x9_p(uint prod, uint info1, Op prev, Op curr) {
+    if (prod != 4u || skip_x9_base_reg(curr) != 0u) return false;
+    uint cx9 = (info1 >> 25) & 3u;
+    if (cx9 == 0u) return false;
+    uint slot = (cx9 == 2u) ? curr.d : curr.a;
+    return prev.d == slot && (slot & 7u) == 0u && (slot >> 3) < 4096u;
+}
+
 // Zero-word-delta pointer forwarding into `x9`: replaces leading `ldr x9, [sp, #slot]` with `mov x9, x0`
 // (`0xAA0003E9`) when `prev` just stored 64-bit `x0` into `#slot` (twin: `Tables::can_forward_x9`).
 inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_id) {
     if (curr_id == NO_STENCIL) return false;
-    uint cx9 = (blob[blob[3] + 2u * curr_id + 1u] >> 25) & 3u;
-    if (cx9 == 0u) return false;
-    if (op_prod_kind(blob, prev) != 4u) return false;
-    uint slot = (cx9 == 2u) ? curr.d : curr.a;
-    return prev.d == slot && (slot & 7u) == 0u && (slot >> 3) < 4096u;
+    return can_forward_x9_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
 }
 
 // Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
@@ -458,9 +577,11 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
     if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) return false;
     uint next_id = stencil_id(blob, next);
     if (next_id == NO_STENCIL || direct_reg_words(next, next_id) != NO_DIRECT) return false;
+    uint prod = op_prod_kind(blob, curr);
+    if (prod == 0u) return false;
     uint info1 = blob[blob[3] + 2u * next_id + 1u];
     bool dead_d = has_dead_d(uint(curr.flags));
-    if (can_forward(blob, curr, next, next_id)) {
+    if (can_forward_p(prod, info1, curr, next)) {
         if (dead_d) {
             uint cons_b = (info1 >> 22) & 7u;
             if (cons_b == 0u) return true;
@@ -479,14 +600,14 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
         return nb + sz <= cd || nb >= cd + sz;
     }
     if (!dead_d) return false;
-    if (forward_b_mov(blob, curr, next, next_id) != 0u) {
+    if (forward_b_mov_p(prod, info1, curr, next) != 0u) {
         uint cons_b = (info1 >> 22) & 7u;
         ulong sz = 1ul << fwd_scale(cons_b);
         ulong na_sz = (((info1 >> 25) & 3u) == 3u) ? 8ul : sz;
         ulong na = ulong(next.a), cd = ulong(curr.d);
         return na + na_sz <= cd || na >= cd + sz;
     }
-    if (can_forward_x9(blob, curr, next, next_id)) {
+    if (can_forward_x9_p(prod, info1, curr, next)) {
         uint cx9 = (info1 >> 25) & 3u;
         if (cx9 == 1u) return true;
         ulong cd = ulong(curr.d);
@@ -523,7 +644,7 @@ inline uint fill_d_mov(device const uint* blob, Op op) {
         if (op.ty == 3u || op.ty == 7u) return 0xAA0003E0u | (src << 16u) | rd; // mov x{rd}, x{src}
         return 0u;
     }
-    uint prod = op_prod_kind(blob, op);
+    uint prod = op_prod_kind_ex(blob, op, false);
     if (prod < 1u || prod > 4u) return 0u;
     return ((prod == 4u) ? 0xAA0003E0u : 0x2A0003E0u) | rd;
 }

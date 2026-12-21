@@ -1410,3 +1410,471 @@ fn begin(quest_id: u32, actor_id: u32, editor_id: &str) {
     assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
     assert_eq!(ex.expansions.len(), 2, "expected tracing info! and debug! via 11-glob bevy::prelude::* to expand");
 }
+
+#[test]
+fn wave53a_pm_hold_crates_quiescence_and_parallel_pm_prep_attrs_are_exact() {
+    use concorde_expand::procmacro::{ATTR, BANG, DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let pm_decls = vec![
+        PmDecl { name: "tag".into(), kind: ATTR, index: 0, attrs: vec![] },
+        PmDecl { name: "MyDerive".into(), kind: DERIVE, index: 1, attrs: vec![] },
+        PmDecl { name: "bang".into(), kind: BANG, index: 2, attrs: vec![] },
+    ];
+    let pm_src = stub_text(&pm_decls);
+    let host_src = r#"
+macro_rules! make_host {
+    ($name:ident) => {
+        #[derive(Clone)]
+        pub struct $name(pub u32);
+    };
+}
+make_host!(HostItem);
+"#;
+    let mut app_src = String::from(
+        r#"
+use pm_crate::{tag, MyDerive, bang};
+
+macro_rules! decl_const {
+    ($name:ident, $v:expr) => { pub const $name: u32 = $v; };
+}
+decl_const!(DECL_A, 1);
+
+bang!(const FROM_BANG: u32 = 7;);
+
+#[derive(Clone, MyDerive)]
+pub struct DerivedOne { pub x: u32 }
+
+#[derive(MyDerive)]
+pub struct DerivedTwo { pub y: u32 }
+
+#[tag(outer_drop)]
+pub mod consumed_mod {
+    #[tag(inner_dead)]
+    pub struct NeverExpanded;
+}
+
+pub fn with_body_macro() -> u32 {
+    macro_rules! local_val { () => { 42u32 }; }
+    macro_rules! mk_inner { () => { #[derive(Clone)] pub struct BodyDerived; }; }
+    mk_inner!();
+    let x = local_val!();
+    x
+}
+"#,
+    );
+    // 10 more `#[tag]` items (11 live + 1 nested-dead = 12 total -> crosses parallel `pm_prep_attrs` >= 8 threshold),
+    // including `#[derive(Clone)]` before `#[tag]` to cover `derives_before`.
+    for i in 0..10 {
+        app_src.push_str(&format!(
+            "#[derive(Clone)]\n#[tag(n{i})]\npub struct Item{i} {{ pub f: u32 }}\n"
+        ));
+    }
+
+    let run_once = || {
+        let (mut ex, mut syn) = multi_crate_pm(
+            &[&pm_src, host_src, &app_src],
+            &[
+                ("pm_crate", 2021, 0, &[]),
+                ("host_lib", 2021, 1, &[]),
+                ("app", 2021, 2, &[("pm_crate", 0), ("host_lib", 1)]),
+            ],
+        );
+
+        let log = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));
+        struct Host(Arc<Mutex<Vec<(u32, String)>>>);
+        impl PmHost for Host {
+            fn expand(
+                &mut self,
+                index: u32,
+                globals: [PmSpan; 3],
+                attr: Option<&[PmTok]>,
+                input: &[PmTok],
+                cx: &mut dyn PmServices,
+            ) -> Result<PmOut, String> {
+                let tag = match index {
+                    0 => attr
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    1 => input
+                        .iter()
+                        .skip_while(|t| t.text != "struct")
+                        .nth(1)
+                        .map(|t| t.text.clone())
+                        .unwrap_or_default(),
+                    2 => "bang".into(),
+                    _ => unreachable!(),
+                };
+                self.0.lock().unwrap().push((index, tag.clone()));
+                match index {
+                    0 => {
+                        assert_ne!(tag, "inner_dead", "nested #[tag] inside consumed item must not fire");
+                        if tag == "outer_drop" {
+                            let toks = cx.lex("pub const DROPPED_OK: u32 = 1;", globals[1])?;
+                            Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+                        } else {
+                            Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+                        }
+                    }
+                    1 => {
+                        let toks = cx.lex(&format!("const _DERIVE_{tag}: u32 = 1;"), globals[1])?;
+                        Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+                    }
+                    2 => Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] }),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let mut pm_crates = concorde_cpu::FxMap::default();
+        pm_crates.insert(0u16, pm_decls.clone());
+        ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(log.clone())))), pm_crates);
+
+        // Phase 1: hold program crate (`id >= 2`) while host crate expands.
+        ex.pm_hold_crates(Some(2));
+        ex.start();
+        ex.run(&mut syn, 32).unwrap();
+        assert!(log.lock().unwrap().is_empty(), "proc macros must not run while crate 2 is held");
+
+        // Phase 2: release crate 2, hold proc-macro turns (`pm_hold(true)`), run declarative rounds + body expansion.
+        ex.pm_hold_crates(None);
+        ex.pm_hold(true);
+        ex.run(&mut syn, 32).unwrap();
+        // Second call immediately hits quiescence fast-exit.
+        ex.run(&mut syn, 32).unwrap();
+        let leaves: Vec<u32> = (0..ex.arena.len())
+            .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+            .map(|i| i as u32)
+            .collect();
+        assert_eq!(leaves.len(), 2, "expected HostItem::clone + with_body_macro leaves");
+        ex.expand_bodies(&mut syn, &leaves).unwrap();
+        assert!(log.lock().unwrap().is_empty(), "proc macros must stay held while pm_hold(true)");
+
+        // Phase 3: release `pm_hold(false)` -> parked `pm_call_pending`, `pm_derive_pending`, and parallel `pm_prep_attrs` all fire.
+        ex.pm_hold(false);
+        ex.run(&mut syn, 32).unwrap();
+        assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+        assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+
+        let events = log.lock().unwrap().clone();
+        let texts: Vec<String> = ex
+            .expansions
+            .iter()
+            .filter_map(|e| {
+                let (lo, hi) = if e.lo < e.hi {
+                    (e.lo as usize, e.hi as usize)
+                } else if e.root != concorde_expand::arena::NONE {
+                    let r = e.root as usize;
+                    (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+                } else {
+                    return None;
+                };
+                Some(tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi))
+            })
+            .collect();
+        (events, texts)
+    };
+
+    let (events_a, texts_a) = run_once();
+    let (events_b, texts_b) = run_once();
+    assert_eq!(events_a, events_b, "proc-macro invocation log must be deterministic");
+    assert_eq!(texts_a, texts_b, "expanded token outputs must be deterministic");
+
+    let n_attr = events_a.iter().filter(|(k, _)| *k == 0).count();
+    let n_derive = events_a.iter().filter(|(k, _)| *k == 1).count();
+    let n_bang = events_a.iter().filter(|(k, _)| *k == 2).count();
+    assert_eq!((n_attr, n_derive, n_bang), (11, 2, 1), "unexpected pm counts: {events_a:?}");
+    let joined = texts_a.join("\n");
+    assert!(joined.contains("DROPPED_OK"), "missing outer_drop expansion:\n{joined}");
+    assert!(joined.contains("_DERIVE_DerivedOne") && joined.contains("_DERIVE_DerivedTwo"), "missing parked derives:\n{joined}");
+    assert!(joined.contains("FROM_BANG"), "missing parked bang expansion:\n{joined}");
+    assert!(joined.contains("42u32"), "missing body-local macro expansion:\n{joined}");
+    assert!(joined.contains("for BodyDerived"), "quiescence skipped inner-block derive expansion:\n{joined}");
+}
+
+#[test]
+fn wave53b_parallel_pm_stage_outputs_is_deterministic_with_new_syms_and_literals() {
+    use concorde_expand::procmacro::{DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let pm_decls = vec![PmDecl { name: "BigGen".into(), kind: DERIVE, index: 0, attrs: vec![] }];
+    let pm_src = stub_text(&pm_decls);
+    // 20 derived structs * ~300 output tokens each = ~6,000 tokens -> crosses parallel `pm_stage_outputs` >= 4096 threshold.
+    let mut app_src = String::from("use pm_big::BigGen;\n");
+    for i in 0..20 {
+        app_src.push_str(&format!("#[derive(BigGen)]\npub struct Big{i} {{ pub v: i64 }}\n"));
+    }
+
+    let run_once = || {
+        let (mut ex, mut syn) = multi_crate_pm(
+            &[&pm_src, &app_src],
+            &[("pm_big", 2021, 0, &[]), ("app", 2021, 1, &[("pm_big", 0)])],
+        );
+        struct Host;
+        impl PmHost for Host {
+            fn expand(
+                &mut self,
+                _index: u32,
+                globals: [PmSpan; 3],
+                _attr: Option<&[PmTok]>,
+                input: &[PmTok],
+                cx: &mut dyn PmServices,
+            ) -> Result<PmOut, String> {
+                let name = input
+                    .iter()
+                    .skip_while(|t| t.text != "struct")
+                    .nth(1)
+                    .map(|t| t.text.clone())
+                    .unwrap();
+                let mut code = format!("impl {name} {{\n");
+                for k in 0..16 {
+                    code.push_str(&format!(
+                        "    pub fn r#gen_{name}_{k}<'a>(x: &'a i64) -> i64 {{ let _s = \"k{k}\"; *x + (-{k}i64) }}\n"
+                    ));
+                }
+                code.push_str("}\n");
+                let toks = cx.lex(&code, globals[1])?;
+                Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+            }
+        }
+        let mut pm_crates = concorde_cpu::FxMap::default();
+        pm_crates.insert(0u16, pm_decls.clone());
+        ex.pm_setup(Arc::new(Mutex::new(Box::new(Host))), pm_crates);
+        ex.start();
+        ex.run(&mut syn, 16).unwrap();
+        assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+        assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+        assert_eq!(ex.expansions.len(), 20);
+        let texts: Vec<String> = ex
+            .expansions
+            .iter()
+            .map(|e| tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize))
+            .collect();
+        (ex.toks.kind.clone(), ex.toks.flags.clone(), ex.toks.aux.clone(), ex.toks.lo.clone(), ex.toks.hi.clone(), texts)
+    };
+
+    let a = run_once();
+    let b = run_once();
+    assert_eq!(a.0, b.0, "toks.kind mismatch");
+    assert_eq!(a.1, b.1, "toks.flags mismatch");
+    assert_eq!(a.2, b.2, "toks.aux mismatch");
+    assert_eq!(a.3, b.3, "toks.lo mismatch");
+    assert_eq!(a.4, b.4, "toks.hi mismatch");
+    assert_eq!(a.5, b.5, "expanded texts mismatch");
+    assert!(a.5[0].contains("r#gen_Big0_0"), "missing raw ident in staged output: {}", a.5[0]);
+    assert!(a.5[19].contains("r#gen_Big19_15"), "missing last staged output: {}", a.5[19]);
+}
+
+#[test]
+fn local_mod_and_use_crate_log_shadow_extern_log_like_ort_sys() {
+    let extern_log_src = r#"
+#[macro_export]
+macro_rules! debug {
+    ($($t:tt)*) => { 100u32 };
+}
+"#;
+    let ort_sys_build_src = r#"
+mod log {
+    macro_rules! debug {
+        ($($t:tt)*) => { 1u32 };
+    }
+    macro_rules! warning {
+        ($($t:tt)*) => { 2u32 };
+    }
+    pub(crate) use {debug, warning};
+}
+
+fn from_root() -> u32 {
+    log::warning!("root");
+    log::debug!("root")
+}
+
+mod static_link {
+    use crate::log;
+
+    pub fn link() -> u32 {
+        log::warning!("missing lib");
+        log::debug!("ok")
+    }
+
+    pub mod apple {
+        use crate::log;
+
+        pub fn framework() -> u32 {
+            log::warning!("missing framework");
+            log::debug!("apple")
+        }
+    }
+}
+
+mod global_escape {
+    use crate::log;
+
+    pub fn ext() -> u32 {
+        ::log::debug!("extern")
+    }
+}
+
+mod no_local_import {
+    pub fn ext_default() -> u32 {
+        log::debug!("extern")
+    }
+
+    pub fn block_shadow() -> u32 {
+        use crate::log;
+        log::warning!("block local")
+    }
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[extern_log_src, ort_sys_build_src],
+        &[("log", 2021, 0, &[]), ("ort_sys_build", 2021, 1, &[("log", 0)])],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 6);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.expansions.len(), 9, "expected all 9 log::* macro calls to expand");
+
+    let outs: Vec<String> = ex
+        .expansions
+        .iter()
+        .map(|e| {
+            let r = e.root as usize;
+            tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        })
+        .collect();
+    // Order: from_root (warning=2, debug=1), static_link::link (warning=2, debug=1),
+    // static_link::apple::framework (warning=2, debug=1), global_escape::ext (::log::debug=100),
+    // no_local_import::ext_default (log::debug=100), no_local_import::block_shadow (warning=2).
+    assert_eq!(
+        outs,
+        vec!["2u32", "1u32", "2u32", "1u32", "2u32", "1u32", "100u32", "100u32", "2u32"],
+        "unexpected macro resolution outcomes"
+    );
+}
+
+#[test]
+fn aarch64_inline_asm_lzma_rust2_labels_const_scratch_and_bit_exact_words() {
+    let code = r##"
+#[rustc_builtin_macro]
+macro_rules! asm { () => {} }
+
+const SHIFT_BITS: u32 = 8;
+
+unsafe fn decode_direct_bits_aarch64(
+    mut range: u32,
+    mut code: u32,
+    mut pos: usize,
+    count: u32,
+    buf_ptr: *const u8,
+    limit: usize,
+) -> i32 {
+    let mut result: i32 = 0;
+    asm!(r#"
+            // Setup constants
+            mov    {top_value_reg:w}, #{top_value}
+
+        2:
+            // Calculate result = result << 1
+            lsl    {result:w}, {result:w}, #1
+
+            // Then, calculate the value for "bit == 1" case
+            orr    {result_bit1:w}, {result:w}, #1
+
+            // Normalize if range is below the top value
+            cmp    {range:w}, {top_value_reg:w}
+            b.hs   3f
+            lsl    {code:w}, {code:w}, #{shift_bits}
+            lsl    {range:w}, {range:w}, #{shift_bits}
+
+            // To prevent reading past the buffer, we clamp the read index
+            cmp    {pos}, {limit}
+            csel   {clamped_pos}, {limit}, {pos}, hi
+
+            // Read byte and update code using indexed addressing
+            ldrb   {tmp:w}, [{buf_ptr}, {clamped_pos}]
+            orr    {code:w}, {code:w}, {tmp:w}
+            add    {pos}, {pos}, #1
+
+        3:
+            // Halve the range and check if code < new_range
+            lsr    {range:w}, {range:w}, #1
+            subs   {tmp:w}, {code:w}, {range:w}
+
+            // Use CSEL to update code and result without branching
+            csel   {code:w}, {tmp:w}, {code:w}, hs
+            csel   {result:w}, {result_bit1:w}, {result:w}, hs
+
+            // Decrement loop counter and loop
+            subs   {count:w}, {count:w}, #1
+            b.ne   2b
+        "#,
+        range = inout(reg) range,
+        code = inout(reg) code,
+        pos = inout(reg) pos,
+        count = inout(reg) count => _,
+        result = inout(reg) result,
+        buf_ptr = in(reg) buf_ptr,
+        limit = in(reg) limit,
+        top_value_reg = out(reg) _,
+        clamped_pos = out(reg) _,
+        result_bit1 = out(reg) _,
+        tmp = out(reg) _,
+        top_value = const 0x0100_0000,
+        shift_bits = const SHIFT_BITS,
+        options(nostack, readonly, pure)
+    );
+    result
+}
+"##;
+    let (mut ex, mut syn) = expand_snippet(code, 2021, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.inline_asms.len(), 1, "expected 1 recorded InlineAsm");
+    let asm = &ex.inline_asms[0];
+    assert_eq!(asm.inputs.len(), 7, "expected 7 live inputs (x0..x6)");
+    assert!(asm.inputs.iter().all(|i| i.reg < 8), "all live inputs must use x0..x7: {:?}", asm.inputs);
+    let live_outs: Vec<_> = asm.outputs.iter().filter(|o| !o.discard).collect();
+    assert_eq!(live_outs.len(), 4, "expected 4 live outputs (range, code, pos, result)");
+    assert!(live_outs.iter().all(|o| o.reg < 8), "all live outputs must use x0..x7: {live_outs:?}");
+    // Exact 18 ARM64 machine words verified against `clang -c -arch arm64` + `objdump -d`:
+    assert_eq!(
+        asm.insns,
+        vec![
+            0x52a0_2008, // mov  w8, #0x1000000
+            0x531f_7884, // lsl  w4, w4, #1
+            0x3200_008a, // orr  w10, w4, #0x1
+            0x6b08_001f, // cmp  w0, w8
+            0x5400_0102, // b.hs +8 (3f)
+            0x5318_5c21, // lsl  w1, w1, #8
+            0x5318_5c00, // lsl  w0, w0, #8
+            0xeb06_005f, // cmp  x2, x6
+            0x9a82_80c9, // csel x9, x6, x2, hi
+            0x3869_68ab, // ldrb w11, [x5, x9]
+            0x2a0b_0021, // orr  w1, w1, w11
+            0x9100_0442, // add  x2, x2, #1
+            0x5301_7c00, // lsr  w0, w0, #1
+            0x6b00_002b, // subs w11, w1, w0
+            0x1a81_2161, // csel w1, w11, w1, hs
+            0x1a84_2144, // csel w4, w10, w4, hs
+            0x7100_0463, // subs w3, w3, #1
+            0x54ff_fe01, // b.ne -16 (2b)
+        ]
+    );
+}

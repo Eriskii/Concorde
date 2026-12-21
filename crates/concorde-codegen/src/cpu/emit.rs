@@ -1,10 +1,11 @@
 //! Rust twin of `cg_emit.metal`: copy the stencil of one op to its words and patch the holes.
 
 use super::tables::{
-    NO_DIRECT, NO_STENCIL, Tables, const_direct_reg, const_plan, const_value, direct_reg_icmp_cset,
-    direct_reg_jmp_bcond, direct_reg_ovf_cset, direct_reg_word0, direct_reg_words,
+    NO_DIRECT, NO_STENCIL, Tables, cache_reg, const_direct_reg, const_plan, const_value, const_zero_store,
+    direct_reg_icmp_cset, direct_reg_jmp_bcond, direct_reg_jmp_bcond_short, direct_reg_ovf_cset, direct_reg_word0,
+    direct_reg_words, skip_x9_base_reg,
 };
-use crate::ir::Op;
+use crate::ir::{Op, is_copyn_16_fast};
 use crate::opcodes::*;
 
 /// What `emit_op` needs from the layout, op offsets and block/function tables.
@@ -120,6 +121,13 @@ fn patch_word(w: u32, kind: u32, v: u64, pc: u64, bad: &mut bool) -> u32 {
             }
             w | (rel & 0x3FF_FFFF) as u32
         }
+        K_B19 => {
+            let rel = (v as i64).wrapping_sub(pc as i64) >> 2;
+            if !(-(1 << 18)..(1 << 18)).contains(&rel) {
+                *bad = true;
+            }
+            w | (((rel & 0x7_FFFF) as u32) << 5)
+        }
         K_ADRP => {
             let pg = ((v >> 12) as i64).wrapping_sub((pc >> 12) as i64);
             if !(-(1 << 20)..(1 << 20)).contains(&pg) {
@@ -158,6 +166,19 @@ pub fn emit_op_id(
 ) -> OpStatus {
     let (mut bad, mut bad_id) = (false, false);
     if op.code == OP_CONST {
+        if const_zero_store(op) {
+            let s = match op.ty {
+                0 => 0,
+                1 => 1,
+                2 | 5 => 2,
+                _ => 3,
+            };
+            if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
+                bad = true;
+            }
+            out[0] = 0x3900_03FF | (s << 30) | ((op.d >> s) << 10);
+            return OpStatus { no_stencil: false, bad, bad_id };
+        }
         let (_, neg, wide) = const_plan(op);
         let direct_rd = const_direct_reg(op);
         let v = const_value(op);
@@ -207,6 +228,11 @@ pub fn emit_op_id(
             }
         }
     } else if op.code == OP_COPYN || op.code == OP_MEMCPY {
+        if is_copyn_16_fast(op) {
+            out[0] = 0xA940_07E0 | ((op.a >> 3) << 15);
+            out[1] = 0xA900_07E0 | ((op.d >> 3) << 15);
+            return OpStatus { no_stencil: false, bad, bad_id };
+        }
         let n = op.b;
         if op.code == OP_COPYN {
             if op.a >= 4096 || op.d >= 4096 {
@@ -221,18 +247,36 @@ pub fn emit_op_id(
             out[0] = 0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9;
             out[1] = 0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10;
         }
-        // 32 bytes at a time with `ldp q0, q1, [x10], #32; stp q0, q1, [x9], #32` (the bases advance), then the rest
-        // (under 32 bytes) at small offsets.
         let mut k = 2usize;
-        for _ in 0..n >> 5 {
-            out[k] = 0xACC1_0540;
-            out[k + 1] = 0xAC81_0520;
-            k += 2;
+        let q32 = n >> 5;
+        if q32 >= 4 {
+            out[k] = 0xD280_000B | ((q32 & 0xFFFF) << 5);
+            k += 1;
+            if q32 >= 65536 {
+                out[k] = 0xF2A0_000B | (((q32 >> 16) & 0xFFFF) << 5);
+                k += 1;
+            }
+            out[k] = 0xACC1_0540;     // ldp q0, q1, [x10], #32
+            out[k + 1] = 0xAC81_0520; // stp q0, q1, [x9], #32
+            out[k + 2] = 0xF100_056B; // subs x11, x11, #1
+            out[k + 3] = 0x54FF_FFA1; // b.ne -12
+            k += 4;
+        } else {
+            for _ in 0..q32 {
+                out[k] = 0xACC1_0540;
+                out[k + 1] = 0xAC81_0520;
+                k += 2;
+            }
         }
         let mut o = 0u32;
+        if ((n >> 4) & 1) != 0 {
+            out[k] = 0x3DC0_0140; // ldr q0, [x10]
+            out[k + 1] = 0x3D80_0120; // str q0, [x9]
+            k += 2;
+            o = 16;
+        }
         for s in (0..=3u32).rev() {
-            let cnt = if s == 3 { (n >> 3) & 3 } else { (n >> s) & 1 };
-            for _ in 0..cnt {
+            if ((n >> s) & 1) != 0 {
                 let imm = (o >> s) & 0xFFF;
                 if (o >> s) >= 4096 {
                     bad = true;
@@ -250,7 +294,15 @@ pub fn emit_op_id(
         let drw = direct_reg_words(op, id);
         if drw != NO_DIRECT {
             if drw == 1 {
-                out[0] = direct_reg_word0(op);
+                if op.code == OP_JMPNZ || op.code == OP_JMPZ {
+                    let v = x.src_value(S_BLOCK_B as u32, op, pc0).unwrap_or_else(|| {
+                        bad_id = true;
+                        0
+                    });
+                    out[0] = patch_word(direct_reg_word0(op), K_B19 as u32, v, pc0, &mut bad);
+                } else {
+                    out[0] = direct_reg_word0(op);
+                }
             } else if drw == 2 {
                 if op.code == OP_JMPNZ || op.code == OP_JMPZ {
                     let v = x.src_value(S_BLOCK_B as u32, op, pc0).unwrap_or_else(|| {
@@ -259,6 +311,13 @@ pub fn emit_op_id(
                     });
                     out[0] = direct_reg_word0(op);
                     out[1] = patch_word(0x1400_0000, K_B26 as u32, v, pc0 + 4, &mut bad);
+                } else if (OP_JMP_EQ..=OP_JMP_SLE).contains(&op.code) {
+                    let v = x.src_value(S_BLOCK_D as u32, op, pc0).unwrap_or_else(|| {
+                        bad_id = true;
+                        0
+                    });
+                    out[0] = direct_reg_word0(op);
+                    out[1] = patch_word(direct_reg_jmp_bcond_short(op.code), K_B19 as u32, v, pc0 + 4, &mut bad);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
@@ -369,7 +428,37 @@ pub fn emit_op_id(
             });
             out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4 * dst_i as u64, &mut bad);
         }
-        if mov_d != 0 {
+        let x9_reg = skip_x9_base_reg(op);
+        if x9_reg != 0 {
+            let rn_mask = !0x3E0u32;
+            let rn_bits = x9_reg << 5;
+            match op.code {
+                OP_LOAD => {
+                    out[0] = (out[0] & rn_mask) | rn_bits;
+                    if op.ty == TY_I128 {
+                        out[1] = (out[1] & rn_mask) | rn_bits;
+                    }
+                }
+                OP_LOAD_IDX => out[1] = (out[1] & rn_mask) | rn_bits,
+                OP_STORE => {
+                    if op.ty == TY_I128 {
+                        out[2] = (out[2] & rn_mask) | rn_bits;
+                        out[3] = (out[3] & rn_mask) | rn_bits;
+                    } else {
+                        out[1] = (out[1] & rn_mask) | rn_bits;
+                    }
+                }
+                OP_STORE_IDX => out[2] = (out[2] & rn_mask) | rn_bits,
+                _ => {}
+            }
+        }
+        let patch_rd = mov_d != 0
+            && (op.flags & FLAG_REG_ONLY_D) != 0
+            && ((info1 >> 29) & 1) != 0
+            && body_len >= 1;
+        if patch_rd {
+            out[body_len - 1] |= cache_reg(unpack_fd(op.flags));
+        } else if mov_d != 0 {
             out[body_len] = mov_d;
         }
     }

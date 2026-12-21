@@ -104,14 +104,14 @@ impl Expander {
         // While the invocations are held (`pm_hold`: the host is not up yet) they wait in the queue.
         let held = self.pm.as_ref().is_some_and(|p| p.hold);
         if let Some(pm) = self.pm.as_ref().filter(|p| !p.body_targets.is_empty()) {
-            if pm.body_targets.contains(&node) && held {
-                return Found::Later;
-            }
-            if pm.body_targets.contains(&node)
-                && let Some((attr, m, args, entry)) = self.pm_body_attr(node as usize)
-            {
-                let call = Call { node, args, path_tok: args.0 as u32 };
-                return Found::Call(BodyCall { node, m, call, entry, attr, has_docs: false });
+            if pm.body_targets.contains(&node) {
+                if held {
+                    return Found::Later;
+                }
+                if let Some((attr, m, args, entry)) = self.pm_body_attr(node as usize) {
+                    let call = Call { node, args, path_tok: args.0 as u32 };
+                    return Found::Call(BodyCall { node, m, call, entry, attr, has_docs: false });
+                }
             }
             let p = self.arena.parent[node as usize];
             if p != NONE && self.pm_in_held(p, &pm.body_targets) {
@@ -148,10 +148,18 @@ impl Expander {
         st: &mut BodyStats,
     ) -> Result<(), String> {
         let mut nodes = nodes;
-        if self.pm.as_ref().is_some_and(|p| !p.body_targets.is_empty()) {
-            // A macro statement an attribute macro stands on is queued twice (as a call and as the attribute's target).
-            let mut seen = concorde_cpu::FxSet::default();
-            nodes.retain(|&n| seen.insert(n));
+        if let Some(pm) = self.pm.as_mut()
+            && !pm.body_targets.is_empty()
+        {
+            // Prune dead/already-expanded targets so subsequent body rounds skip ancestor walks once all body attrs finish.
+            let dead = &self.dead;
+            let exp_of = &self.exp_of;
+            pm.body_targets.retain(|&n| dead[n as usize] == 0 && !exp_of.contains_key(&n));
+            if !pm.body_targets.is_empty() {
+                // A macro statement an attribute macro stands on is queued twice (as a call and as the attribute's target).
+                let mut seen = concorde_cpu::FxSet::default();
+                nodes.retain(|&n| seen.insert(n));
+            }
         }
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         self.prescan_uses();
@@ -195,20 +203,29 @@ impl Expander {
         self.hyg.ctx.reserve(calls.len());
         // Pre-batch all body proc-macro calls across all hosts in one parallel `expand_many` call instead of
         // running them one-by-one serially inside the commit loop.
-        let mut pm_pre: concorde_cpu::FxMap<usize, (crate::procmacro::PmDecl, Result<crate::procmacro::PmOut, String>)> =
-            Default::default();
+        let mut pm_pre: concorde_cpu::FxMap<
+            usize,
+            (
+                crate::procmacro::PmDecl,
+                Result<crate::procmacro::PmOut, String>,
+                Option<Result<crate::procmacro::StagedPmOut, String>>,
+            ),
+        > = Default::default();
+        let mut any_pm = false;
         if self.pm.is_some() {
             let mut pm_idxs: Vec<usize> = vec![];
             let mut pm_batch: Vec<(u32, u32, Call, u32)> = vec![];
             for (idx, c) in calls.iter().enumerate() {
                 if self.pm_is(c.m) {
+                    any_pm = true;
                     pm_idxs.push(idx);
                     pm_batch.push((c.node, c.m, c.call, c.attr));
                 }
             }
             if pm_batch.len() >= 2 {
                 let _span = concorde_cpu::trace::span_with(|| format!("bodies: proc macros ({})", pm_batch.len()));
-                for (idx, entry) in pm_idxs.into_iter().zip(self.pm_run_body_batch(&pm_batch)) {
+                let entries = self.pm_run_body_batch(&pm_batch);
+                for (idx, entry) in pm_idxs.into_iter().zip(entries) {
                     if let Some(v) = entry {
                         pm_pre.insert(idx, v);
                     }
@@ -217,7 +234,7 @@ impl Expander {
         }
         // Fast serial path for tiny tail body rounds (< 16 calls, no proc macros): avoids allocating `plan_calls`
         // scratch/mutexes/boxes/flush buffers and reuses `self.scr` directly (byte-identical to `plan_calls` + `flush`).
-        if calls.len() < 16 && self.pm.is_none() {
+        if calls.len() < 16 && !any_pm {
             let t = std::time::Instant::now();
             for c in &calls {
                 let start = self.toks.len();
@@ -260,8 +277,8 @@ impl Expander {
                     let r = if self.pm_is(c.m) {
                         // A proc macro: flush prior outputs, then commit the pre-batched result (or run in place).
                         self.flush(&mut placed, end);
-                        let r = if let Some((decl, out)) = pm_pre.remove(&global_i) {
-                            self.pm_commit_body_batched(c.node, c.attr, decl, out).map(|_| 0)
+                        let r = if let Some((decl, out, staged)) = pm_pre.remove(&global_i) {
+                            self.pm_commit_body_batched(c.node, c.attr, decl, out, staged).map(|_| 0)
                         } else {
                             match c.attr {
                                 NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
@@ -437,7 +454,14 @@ impl Expander {
         &self,
         calls: &[BodyCall],
         from: usize,
-        pm_pre: &concorde_cpu::FxMap<usize, (crate::procmacro::PmDecl, Result<crate::procmacro::PmOut, String>)>,
+        pm_pre: &concorde_cpu::FxMap<
+            usize,
+            (
+                crate::procmacro::PmDecl,
+                Result<crate::procmacro::PmOut, String>,
+                Option<Result<crate::procmacro::StagedPmOut, String>>,
+            ),
+        >,
     ) -> (Vec<Option<CallPlan>>, Vec<u32>) {
         let mut next = self.hyg.ctx.len() as u32;
         let mut bases = Vec::with_capacity(calls.len());

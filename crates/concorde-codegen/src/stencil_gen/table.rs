@@ -49,6 +49,36 @@ fn writes_w0_zero_ext(w: u32) -> bool {
     (w >> 31) == 0 && matches!(op0, 0b1000 | 0b1001 | 0b0101 | 0b1101)
 }
 
+/// Whether ARM64 instruction `w` writes its scalar result purely to `Rd`/`Rt = r0` (bits `[4:0] == 0`) with
+/// bits `[4:0]` unused as an input register, so `w | rd` redirects its output directly into cache register `rd`.
+fn writes_r0_patchable(w: u32) -> bool {
+    if (w & 31) != 0 {
+        return false;
+    }
+    // Unsigned-offset integer loads: ldrb/ldrh/ldr w/x/ldrsb/ldrsh/ldrsw r0, [rn, #imm].
+    if (w & 0x3B00_0000) == 0x3900_0000 && ((w >> 22) & 3) != 0 {
+        return true;
+    }
+    // Register-offset integer loads: ldrb/ldrh/ldr w/x r0, [rn, rm{, lsl #s}].
+    if matches!(w & 0xFFE0_0C1F, 0x3860_0800 | 0x7860_0800 | 0xB860_0800 | 0xF860_0800) {
+        return true;
+    }
+    // Integer Data Processing — Immediate (`100x`), excluding `movk` and `bfm` (which read Rd).
+    let op0 = (w >> 25) & 0xF;
+    if matches!(op0, 0b1000 | 0b1001)
+        && (w & 0x7F80_0000) != 0x7280_0000
+        && (w & 0x7F80_0000) != 0x3300_0000
+    {
+        return true;
+    }
+    // Integer Data Processing — Register (`x101`), excluding `ccmp`/`ccmn` (bits [3:0] = nzcv).
+    if matches!(op0, 0b0101 | 0b1101) && (w & 0x5FE0_0C00) != 0x1A40_0000 {
+        return true;
+    }
+    // FP-to-Int conversions (`fcvtzs`/`fcvtzu` -> w0/x0) and `fmov w0, s0` / `fmov x0, d0`.
+    matches!(w & 0x7FBF_FC1F, 0x1E38_0000 | 0x1E39_0000 | 0x1E26_0000)
+}
+
 /// Whether word `w` with hole `kind` is an unsigned-offset `sp`-relative load into register 0 (`w0`/`x0`/`s0`/`d0`).
 fn is_sp_load_r0(w: u32, kind: u8) -> bool {
     matches!(
@@ -209,7 +239,13 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
             }
         }
     }
-    (prod << 16) | (cons << 19) | (cons_b << 22) | (cons_x9 << 25) | (ow << 27)
+    let can_patch_rd = u32::from(
+        (1..=4).contains(&prod)
+            && nw >= 2
+            && writes_r0_patchable(s.words[nw - 2])
+            && !s.holes.iter().any(|h| h.word as usize == nw - 2 && matches!(h.kind, K_WORD | K_B26)),
+    );
+    (prod << 16) | (cons << 19) | (cons_b << 22) | (cons_x9 << 25) | (ow << 27) | (can_patch_rd << 29)
 }
 
 /// Layout (all `u32` words): header | lut (u16 packed) | info (2 words each) | code words | holes | rules (u8 packed).
@@ -273,6 +309,7 @@ pub fn metal_defines() -> String {
         ("OP_CONST", OP_CONST),
         ("OP_COPY", OP_COPY),
         ("OP_COPYN", OP_COPYN),
+        ("OP_FRAMEADDR", OP_FRAMEADDR),
         ("OP_LOAD", OP_LOAD),
         ("OP_STORE", OP_STORE),
         ("OP_MEMCPY", OP_MEMCPY),
@@ -309,6 +346,7 @@ pub fn metal_defines() -> String {
         ("OP_ICMP_ULE", OP_ICMP_ULE),
         ("OP_ICMP_SLT", OP_ICMP_SLT),
         ("OP_ICMP_SLE", OP_ICMP_SLE),
+        ("OP_BR", OP_BR),
         ("OP_JMPNZ", OP_JMPNZ),
         ("OP_JMPZ", OP_JMPZ),
         ("OP_JMP_EQ", OP_JMP_EQ),
@@ -317,6 +355,7 @@ pub fn metal_defines() -> String {
         ("OP_JMP_ULE", OP_JMP_ULE),
         ("OP_JMP_SLT", OP_JMP_SLT),
         ("OP_JMP_SLE", OP_JMP_SLE),
+        ("OP_BR_OVF", OP_BR_OVF),
         ("OP_NOP", OP_NOP),
         ("OP_CALL", OP_CALL),
         ("OP_TAILCALL", OP_TAILCALL),
@@ -339,6 +378,7 @@ pub fn metal_defines() -> String {
         ("K_PAGEOFF3", K_PAGEOFF3),
         ("K_MOVW0_CHK", K_MOVW0_CHK),
         ("K_WORD", K_WORD),
+        ("K_B19", K_B19),
         ("S_D", S_D),
         ("S_A", S_A),
         ("S_B", S_B),

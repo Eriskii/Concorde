@@ -3,7 +3,7 @@
 
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
-use crate::ir::{Op, copy_chunks};
+use crate::ir::{Op, copy_words_op};
 use crate::opcodes::*;
 
 pub const NO_STENCIL: u32 = 0xFFFF;
@@ -42,6 +42,8 @@ impl Tables {
             sub = (op.b >= 4096) as u32;
         } else if code == OP_PROLOGUE as u32 && sub == 0 && op.a < 4096 {
             sub = if op.a == 0 { 3 } else { 2 };
+        } else if code == OP_FRAMEADDR as u32 && sub == 0 && op.a < 4096 {
+            sub = 2;
         }
         self.lut((((code * 8) + op.ty as u32) * 8 + sub) as usize)
     }
@@ -68,16 +70,14 @@ impl Tables {
             return (NO_STENCIL, const_plan(op).0 + 1);
         }
         if op.code == OP_COPYN || op.code == OP_MEMCPY {
-            return (NO_STENCIL, 2 + 2 * copy_chunks(op.b));
+            return (NO_STENCIL, copy_words_op(op));
         }
         let id = self.stencil_id(op);
         (id, if id == NO_STENCIL { 0 } else { self.stencil_words(id) })
     }
 
-    /// Store-to-load forwarding producer kind (twin of `op_prod_kind` in `cg_prelude.metal`):
-    /// 0 none, 1 byte-clean `strb w0`, 2 half-clean `strh w0`, 3 zero-ext `str w0`, 4 `str x0`, 5 `str s0`, 6 `str d0`.
     #[inline]
-    pub fn op_prod_kind(&self, op: &Op) -> u32 {
+    pub fn op_prod_kind_raw(&self, op: &Op) -> u32 {
         if op.code == OP_CONST {
             if const_direct_reg(op) != 0 {
                 return 0;
@@ -98,6 +98,26 @@ impl Tables {
             return 0;
         }
         (self.info(id).1 >> 16) & 7
+    }
+
+    /// Store-to-load forwarding producer kind (twin of `op_prod_kind` in `cg_prelude.metal`):
+    /// 0 none, 1 byte-clean `strb w0`, 2 half-clean `strh w0`, 3 zero-ext `str w0`, 4 `str x0`, 5 `str s0`, 6 `str d0`.
+    #[inline]
+    pub fn op_prod_kind(&self, op: &Op) -> u32 {
+        if const_zero_store(op) {
+            return 0;
+        }
+        let raw = self.op_prod_kind_raw(op);
+        if raw == 0 || op.code == OP_CONST {
+            return raw;
+        }
+        if (op.flags & FLAG_REG_ONLY_D) != 0 && cache_reg(unpack_fd(op.flags)) != 0 {
+            let id = self.stencil_id(op);
+            if id != NO_STENCIL && ((self.info(id).1 >> 29) & 1) != 0 {
+                return 0;
+            }
+        }
+        raw
     }
 
     /// Whether `curr` (stencil `curr_id`) can skip its leading `ldr{b,h,w,x,s,d} r0, [sp, #a]` because `prev` just
@@ -124,7 +144,7 @@ impl Tables {
     /// `forward_b_mov` in `cg_prelude.metal`).
     #[inline]
     pub fn forward_b_mov(&self, prev: &Op, curr: &Op, curr_id: u32) -> u32 {
-        if curr_id == NO_STENCIL {
+        if curr_id == NO_STENCIL || skip_x9_base_reg(curr) != 0 {
             return 0;
         }
         let cons_b = (self.info(curr_id).1 >> 22) & 7;
@@ -155,7 +175,7 @@ impl Tables {
     /// `cg_prelude.metal`).
     #[inline]
     pub fn can_forward_x9(&self, prev: &Op, curr: &Op, curr_id: u32) -> bool {
-        if curr_id == NO_STENCIL {
+        if curr_id == NO_STENCIL || skip_x9_base_reg(curr) != 0 {
             return false;
         }
         let cx9 = (self.info(curr_id).1 >> 25) & 3;
@@ -275,7 +295,7 @@ impl Tables {
                 _ => 0,
             };
         }
-        let prod = self.op_prod_kind(op);
+        let prod = self.op_prod_kind_raw(op);
         if !(1..=4).contains(&prod) {
             return 0;
         }
@@ -341,7 +361,7 @@ impl Tables {
 }
 
 #[inline]
-fn cache_reg(k: u32) -> u32 {
+pub fn cache_reg(k: u32) -> u32 {
     match k {
         1..=3 => 11 + k,
         4..=7 => 15 + k,
@@ -349,6 +369,34 @@ fn cache_reg(k: u32) -> u32 {
         13 => 15,
         _ => 0,
     }
+}
+
+/// Cached pointer register `r` (`12..=15` / `19..=26`) when word 0 (`ldr x9, [sp, #ptr]`) of `OP_LOAD` /
+/// `OP_LOAD_IDX` / `OP_STORE` / `OP_STORE_IDX` can be skipped and `rn = 9` patched directly to `r` in the stencil's
+/// memory/address word(s). Twin of `skip_x9_base_reg` in `cg_prelude.metal`.
+#[inline]
+pub fn skip_x9_base_reg(op: &Op) -> u32 {
+    match op.code {
+        OP_LOAD | OP_LOAD_IDX => {
+            let ra = cache_reg(unpack_ca(op.flags));
+            if ra != 0 && (op.a & 7) == 0 && (op.a >> 3) < 4096 { ra } else { 0 }
+        }
+        OP_STORE | OP_STORE_IDX => {
+            let rb = cache_reg(unpack_cb(op.flags));
+            if rb != 0 && (op.d & 7) == 0 && (op.d >> 3) < 4096 { rb } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether `OP_CONST 0` emits a single `str{b,h,} wzr/xzr, [sp, #d]` (twin of `const_zero_store` in `cg_prelude.metal`).
+#[inline]
+pub fn const_zero_store(op: &Op) -> bool {
+    op.code == OP_CONST
+        && const_value(op) == 0
+        && const_direct_reg(op) == 0
+        && cache_reg(unpack_fd(op.flags)) == 0
+        && !has_dead_d(op.flags)
 }
 
 /// Cache register `rd` (`12..=15` / `19..=26`) when `OP_CONST` writes directly into `w/x{rd}` via `movz`/`movn`/`movk`
@@ -372,18 +420,28 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
         return NO_DIRECT;
     }
     let flags = op.flags as u32;
+    let rd = cache_reg(unpack_fd(op.flags));
+    let reg_only = (flags & FLAG_REG_ONLY_D as u32) != 0;
+    let ty = op.ty;
+    if op.code == OP_FRAMEADDR {
+        return if (flags & 7) == 0 && op.a < 4096 && ty == TY_PTR && rd != 0 && reg_only { 1 } else { NO_DIRECT };
+    }
     let ra = cache_reg(unpack_ca(op.flags));
     if ra == 0 {
         return NO_DIRECT;
     }
     let rb = cache_reg(unpack_cb(op.flags));
-    let rd = cache_reg(unpack_fd(op.flags));
-    let reg_only = (flags & FLAG_REG_ONLY_D as u32) != 0;
-    let ty = op.ty;
     match op.code {
         OP_COPY => {
-            if rd != 0 && reg_only && (ty <= TY_I64 || ty == TY_PTR) {
-                if ra == rd { 0 } else { 1 }
+            if ty <= TY_I64 || ty == TY_PTR {
+                if rd != 0 && reg_only {
+                    if ra == rd { 0 } else { 1 }
+                } else if rd == 0 && !has_dead_d(op.flags) {
+                    let s = if ty == TY_PTR { 3u32 } else { ty as u32 };
+                    if (op.d & ((1u32 << s) - 1)) == 0 && (op.d >> s) < 4096 { 1 } else { NO_DIRECT }
+                } else {
+                    NO_DIRECT
+                }
             } else {
                 NO_DIRECT
             }
@@ -497,13 +555,20 @@ pub fn direct_reg_words(op: &Op, id: u32) -> u32 {
             }
         }
         OP_JMPNZ | OP_JMPZ => {
-            if ty == TY_I8 { 2 } else { NO_DIRECT }
+            let sub = flags & 7;
+            if ty == TY_I8 && (sub == 0 || sub == 4) { if sub == 4 { 1 } else { 2 } } else { NO_DIRECT }
         }
         OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
             let is_signed = op.code >= OP_JMP_SLT;
             let ty_ok = if is_signed { ty == TY_I32 || ty == TY_I64 } else { ty <= TY_I64 || ty == TY_PTR };
             let sub = flags & 7;
-            if ty_ok && ((sub == 0 && rb != 0) || (sub == 1 && op.b < 4096)) { 3 } else { NO_DIRECT }
+            let base_sub = sub & 3;
+            let is_short = (sub & 4) != 0;
+            if ty_ok && ((base_sub == 0 && rb != 0) || (base_sub == 1 && op.b < 4096)) {
+                if is_short { 2 } else { 3 }
+            } else {
+                NO_DIRECT
+            }
         }
         OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S => {
             if ty == TY_I32 || ty == TY_I64 {
@@ -537,7 +602,14 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
     let wide = op.ty == TY_I64 || op.ty == TY_PTR;
     let sf = u32::from(wide) << 31;
     match op.code {
-        OP_COPY => (if wide { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16) | rd,
+        OP_COPY => {
+            if rd != 0 {
+                (if wide { 0xAA00_03E0 } else { 0x2A00_03E0 }) | (ra << 16) | rd
+            } else {
+                let s = if op.ty == TY_PTR { 3u32 } else { op.ty as u32 };
+                0x3900_03E0 | (s << 30) | ((op.d >> s) << 10) | ra
+            }
+        }
         OP_ADD => 0x0B00_0000 | sf | (rb << 16) | (ra << 5) | rd,
         OP_SUB => 0x4B00_0000 | sf | (rb << 16) | (ra << 5) | rd,
         OP_MUL => 0x1B00_7C00 | sf | (rb << 16) | (ra << 5) | rd,
@@ -639,12 +711,13 @@ pub fn direct_reg_word0(op: &Op) -> u32 {
             let scaled = u32::from((flags & 7) != 0);
             0x3820_6800 | (s << 30) | (rd << 16) | (scaled << 12) | (rb << 5) | ra
         }
+        OP_FRAMEADDR => 0x9100_03E0 | (op.a << 10) | rd,
         OP_PTRIDX => 0x8B00_0000 | (rb << 16) | ((flags & 7) << 10) | (ra << 5) | rd,
-        OP_JMPNZ => 0x3400_0040 | ra,
-        OP_JMPZ => 0x3500_0040 | ra,
+        OP_JMPNZ => if (flags & 7) == 4 { 0x3500_0000 | ra } else { 0x3400_0040 | ra },
+        OP_JMPZ => if (flags & 7) == 4 { 0x3400_0000 | ra } else { 0x3500_0040 | ra },
         OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_EQ | OP_JMP_NE
         | OP_JMP_ULT | OP_JMP_ULE | OP_JMP_SLT | OP_JMP_SLE => {
-            if (flags & 7) == 0 {
+            if (flags & 3) == 0 {
                 0x6B00_001F | sf | (rb << 16) | (ra << 5)
             } else {
                 0x7100_001F | sf | (op.b << 10) | (ra << 5)
@@ -699,6 +772,13 @@ pub fn direct_reg_icmp_cset(op: &Op) -> u32 {
 #[inline]
 pub fn direct_reg_jmp_bcond(code: u8) -> u32 {
     0x5400_0040 | direct_reg_inv_cond(code)
+}
+
+/// Direct `b.<cond> #0` template for 2-word short `K_B19` direct-reg `OP_JMP_EQ..=OP_JMP_SLE` (twin:
+/// `direct_reg_jmp_bcond_short`).
+#[inline]
+pub fn direct_reg_jmp_bcond_short(code: u8) -> u32 {
+    0x5400_0000 | (direct_reg_inv_cond(code) ^ 1)
 }
 
 /// `cset w3, <ovf>` word for 4-word direct-reg `OP_ADDOVF_*`/`OP_SUBOVF_*` (twin: `direct_reg_ovf_cset`).

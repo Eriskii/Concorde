@@ -84,14 +84,22 @@ impl Expander {
         self.macros.iter().position(|m| m.builtin == BI_CLONE).unwrap_or(0) as u32
     }
 
-    /// Expands the derives of `items` (queued builtin-only items from `classify_derives`, none dead), generating and
-    /// lexing each item in one fused parallel pass (zero `CpuLexer` `mmap`/`munmap` or `merge` overhead) and
-    /// committing symbols/bytes/tokens in exact item order (byte-identical to `lex_synth_batch`).
+    /// Expands the derives of `items` (queued builtin-only items from `classify_derives`, none dead), skipping
+    /// redundant `custom_derives_of` checks when `known_builtin_only` is true.
     pub(crate) fn derives_on_cpu(&mut self, items: &[u32], outs: &mut Vec<Out>) -> usize {
+        self.derives_on_cpu_inner(items, outs, false)
+    }
+
+    /// Fast path of `derives_on_cpu` for items already proven builtin-only by `classify_derives`.
+    pub(crate) fn derives_on_cpu_builtin_only(&mut self, items: &[u32], outs: &mut Vec<Out>) -> usize {
+        self.derives_on_cpu_inner(items, outs, true)
+    }
+
+    fn derives_on_cpu_inner(&mut self, items: &[u32], outs: &mut Vec<Out>, known_builtin_only: bool) -> usize {
         use concorde_lex::cpu::stream::{LOCAL_TAG, TokenOut, Worker as LexWorker, lex_file_into};
         use concorde_lex::sym::FIRST_DYNAMIC;
         let defer = self.opts.defer_bodies;
-        let has_custom = self.any_derive_names();
+        let has_custom = !known_builtin_only && self.any_derive_names();
         let n = items.len();
         if n == 0 {
             return 0;

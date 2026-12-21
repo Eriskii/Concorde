@@ -1078,6 +1078,205 @@ pub async fn invalid_tokio_join_double_ref_pat_escape<'a>(out: &'a i32) -> &'a m
     })
     .await
 }
+
+pub struct Tick {
+    pub val: i32,
+}
+impl Tick {
+    pub fn read(&self) -> i32 { self.val }
+    pub fn mutate(&mut self) { self.val += 1; }
+}
+
+pub trait HelperTryFuture {
+    type Ok;
+    type Error;
+}
+impl<F, T, E> HelperTryFuture for F
+where
+    F: Future<Output = Result<T, E>>,
+{
+    type Ok = T;
+    type Error = E;
+}
+
+pub struct HelperJoinAll<F: Future>(Vec<F>);
+impl<F: Future> Future for HelperJoinAll<F> {
+    type Output = Vec<F::Output>;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+pub fn helper_join_all<I>(iter: I) -> HelperJoinAll<I::Item>
+where
+    I: IntoIterator,
+    I::Item: Future,
+{
+    HelperJoinAll(iter.into_iter().collect())
+}
+
+pub struct HelperTryJoinAll<F: HelperTryFuture>(Vec<F>);
+impl<F: HelperTryFuture> Future for HelperTryJoinAll<F> {
+    type Output = Result<Vec<F::Ok>, F::Error>;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+pub fn helper_try_join_all<I>(iter: I) -> HelperTryJoinAll<I::Item>
+where
+    I: IntoIterator,
+    I::Item: HelperTryFuture,
+{
+    HelperTryJoinAll(iter.into_iter().collect())
+}
+
+pub struct HelperSelectAll<F: Future>(Vec<F>);
+impl<F: Future> Future for HelperSelectAll<F> {
+    type Output = (F::Output, usize, Vec<F>);
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+pub fn helper_select_all<I>(iter: I) -> HelperSelectAll<I::Item>
+where
+    I: IntoIterator,
+    I::Item: Future,
+{
+    HelperSelectAll(iter.into_iter().collect())
+}
+
+pub async fn helper_async_work(item: i32, base: &Tick) -> i32 {
+    item + base.read()
+}
+
+// 41. Valid (exact `coda-session` `join_all` pattern): `join_all(items.into_iter().map(|item| async move { ... base ... })).await`
+//     releases `base = &tick` once `.await` completes so `tick.mutate()` succeeds.
+pub async fn valid_join_all_map_async_move_releases_base(items: Vec<i32>) -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let out = helper_join_all(items.into_iter().map(|item| async move { item + base.read() })).await;
+    tick.mutate();
+    let _ = tick.val;
+    out
+}
+
+// 42. Valid: `try_join_all` over `.map(|item| async move { Ok(base.read()) }).await` releases `base`.
+pub async fn valid_try_join_all_map_async_move_releases_base(items: Vec<i32>) -> Result<Vec<i32>, u32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let out = helper_try_join_all(items.into_iter().map(|item| async move { Ok::<i32, u32>(item + base.read()) })).await?;
+    tick.mutate();
+    Ok(out)
+}
+
+// 43. Valid: `join_all(items.iter().map(|item| async move { *item + 1 })).await` releases `items` borrow.
+pub async fn valid_join_all_iter_map_releases_items(mut items: Vec<i32>) -> Vec<i32> {
+    let out = helper_join_all(items.iter().map(|item| async move { *item + 1 })).await;
+    items.push(42);
+    out
+}
+
+// 44. Valid: `let futs: Vec<_> = items.into_iter().map(|item| async move { ... base ... }).collect(); join_all(futs).await`.
+pub async fn valid_join_all_collected_vec_releases_base(items: Vec<i32>) -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let futs: Vec<_> = items.into_iter().map(|item| async move { item + base.read() }).collect();
+    let out = helper_join_all(futs).await;
+    tick.mutate();
+    out
+}
+
+// 45. Valid: `Vec::push` of `async move` blocks passed to `join_all(futs).await` releases `base`.
+pub async fn valid_join_all_pushed_vec_releases_base(items: Vec<i32>) -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let mut futs = Vec::new();
+    for item in items {
+        futs.push(async move { item + base.read() });
+    }
+    let out = helper_join_all(futs).await;
+    tick.mutate();
+    out
+}
+
+// 46. Valid: chained `.take(2)` on `.map(|item| async move { ... base ... })` passed to `join_all`.
+pub async fn valid_join_all_map_take_releases_base(items: Vec<i32>) -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let out = helper_join_all(items.into_iter().map(|item| async move { item + base.read() }).take(2)).await;
+    tick.mutate();
+    out
+}
+
+// 47. Valid: array of `async move` blocks passed to `join_all([f1, f2]).await` releases `base`.
+pub async fn valid_join_all_array_releases_base() -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let f1 = async move { base.read() };
+    let out = helper_join_all([f1]).await;
+    tick.mutate();
+    out
+}
+
+// 48. Valid: `join_all(items.into_iter().map(|item| helper_async_work(item, base))).await` (`async fn`) releases `base`.
+pub async fn valid_join_all_map_async_fn_releases_base(items: Vec<i32>) -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let out = helper_join_all(items.into_iter().map(|item| helper_async_work(item, base))).await;
+    tick.mutate();
+    out
+}
+
+// 49. Unsound: `async move` returns `base` (`&Tick`) in `Output`, then `tick.mutate()` while `out` is live -> E0502.
+pub async fn invalid_join_all_map_returns_base(items: Vec<i32>) -> i32 {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let out = helper_join_all(items.into_iter().map(|_| async move { base })).await;
+    tick.mutate();
+    out[0].read()
+}
+
+// 50. Unsound: `tick.mutate()` before `join_all(...)` is awaited -> E0502.
+pub async fn invalid_join_all_mutate_before_await(items: Vec<i32>) -> Vec<i32> {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let fut = helper_join_all(items.into_iter().map(|item| async move { item + base.read() }));
+    tick.mutate();
+    fut.await
+}
+
+// 51. Unsound: taking an unawaited future via `.next()` and mutating `tick` before `f.await` -> E0502.
+pub async fn invalid_map_async_next_mutate_before_await(items: Vec<i32>) -> i32 {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let mut it = items.into_iter().map(|item| async move { item + base.read() });
+    let f = it.next().unwrap();
+    tick.mutate();
+    f.await
+}
+
+// 52. Unsound: `join_all(items.iter().map(|item| async move { item })).await` returns `&i32` borrowing `items` -> E0502.
+pub async fn invalid_join_all_iter_map_returns_item(mut items: Vec<i32>) -> i32 {
+    let out = helper_join_all(items.iter().map(|item| async move { item })).await;
+    items.push(42);
+    *out[0]
+}
+
+// 53. Unsound: `select_all` returns `(F::Output, usize, Vec<F>)` containing unawaited futures borrowing `tick` -> E0502.
+pub async fn invalid_select_all_returns_unawaited_futures(items: Vec<i32>) -> usize {
+    let mut tick = Tick { val: 1 };
+    let base = &tick;
+    let out = helper_select_all(items.into_iter().map(|item| async move { item + base.read() })).await;
+    tick.mutate();
+    out.2.len()
+}
+
+// 54. Unsound: mutating `tick` while an `async fn` future borrowing `&tick` is still unawaited -> E0502.
+pub async fn invalid_async_fn_mutate_before_await() -> i32 {
+    let mut tick = Tick { val: 1 };
+    let f = helper_async_work(1, &tick);
+    tick.mutate();
+    f.await
+}
 "#;
 
     let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_52o_{}", std::process::id()));
@@ -1215,6 +1414,20 @@ pub async fn invalid_tokio_join_double_ref_pat_escape<'a>(out: &'a i32) -> &'a m
         ("wave52o_bck_reg::invalid_poll_fn_mutate_before_await", &[506]),
         ("wave52o_bck_reg::valid_tokio_join_exact_double_ref_pat", &[]),
         ("wave52o_bck_reg::invalid_tokio_join_double_ref_pat_escape", &[515]),
+        ("wave52o_bck_reg::valid_join_all_map_async_move_releases_base", &[]),
+        ("wave52o_bck_reg::valid_try_join_all_map_async_move_releases_base", &[]),
+        ("wave52o_bck_reg::valid_join_all_iter_map_releases_items", &[]),
+        ("wave52o_bck_reg::valid_join_all_collected_vec_releases_base", &[]),
+        ("wave52o_bck_reg::valid_join_all_pushed_vec_releases_base", &[]),
+        ("wave52o_bck_reg::valid_join_all_map_take_releases_base", &[]),
+        ("wave52o_bck_reg::valid_join_all_array_releases_base", &[]),
+        ("wave52o_bck_reg::valid_join_all_map_async_fn_releases_base", &[]),
+        ("wave52o_bck_reg::invalid_join_all_map_returns_base", &[502]),
+        ("wave52o_bck_reg::invalid_join_all_mutate_before_await", &[502]),
+        ("wave52o_bck_reg::invalid_map_async_next_mutate_before_await", &[502]),
+        ("wave52o_bck_reg::invalid_join_all_iter_map_returns_item", &[502]),
+        ("wave52o_bck_reg::invalid_select_all_returns_unawaited_futures", &[502]),
+        ("wave52o_bck_reg::invalid_async_fn_mutate_before_await", &[502]),
     ];
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);

@@ -24,6 +24,7 @@ use concorde_cpu::{FxMap, FxSet};
 
 pub(crate) use input::Piece;
 pub use input::literal_parts;
+pub(crate) use output::StagedPmOut;
 pub use output::lit_text;
 pub use services::span_text;
 
@@ -230,6 +231,17 @@ pub struct ProcMacros {
     /// Crates from this expander id on expand nothing (`Expander::pm_hold_crates`): in a world shared with the macro
     /// host, the program's crates wait while the host's crates expand and list their macros. `u16::MAX`: none.
     pub held_from: u16,
+    /// Pending queues parked while `held_from != u16::MAX` (program crates waiting during host expansion) so host
+    /// rounds never iterate or ancestor-walk program-crate items.
+    pub(crate) held_calls: Vec<u32>,
+    pub(crate) held_derives: Vec<u32>,
+    pub(crate) held_attrs: Vec<u32>,
+    /// Classified proc-macro derives parked across non-`pm_turn` rounds (avoiding re-running `classify_derives` on
+    /// every round before the proc-macro turn).
+    pub(crate) pm_derive_pending: Vec<u32>,
+    /// Resolved proc-macro bang calls parked once item expansion quiesces under `hold == true`, restored on
+    /// `pm_hold(false)`.
+    pub(crate) pm_call_pending: Vec<u32>,
     /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and their span, in order: a token
     /// keeps its span when it goes to another macro, and its place is its span's (`site_of`).
     pub ext_pos: Vec<(u32, u32, PmSpan)>,
@@ -308,6 +320,11 @@ impl crate::driver::Expander {
             invocations: 0,
             hold: false,
             held_from: u16::MAX,
+            held_calls: vec![],
+            held_derives: vec![],
+            held_attrs: vec![],
+            pm_derive_pending: vec![],
+            pm_call_pending: vec![],
             ext_pos: vec![],
         };
         let mut ids: Vec<u16> = pm.crates.keys().copied().collect();
@@ -317,15 +334,73 @@ impl crate::driver::Expander {
             pm.register_decls(id, &decls, &mut self.syms, &mut self.src);
         }
         self.pm = Some(Box::new(pm));
+        self.bump_item_epoch();
     }
 
     /// Holds back everything in the crates from expander id `from` on (`None`: nothing): their macro calls, derives and
-    /// attribute macros wait in the queues (a world shared with the macro host, `concorde-front` `run_shared`: the
-    /// program's crates wait until the host's crates have expanded and listed their macros, `pm_fill`).
+    /// attribute macros are parked off the active queues until `from` is lifted, so host rounds in a shared world pay
+    /// zero per-round scan cost for program crates.
     pub fn pm_hold_crates(&mut self, from: Option<u16>) {
-        if let Some(pm) = self.pm.as_mut() {
-            pm.held_from = from.unwrap_or(u16::MAX);
+        if self.pm.is_none() {
+            return;
         }
+        // Restore any previously parked items in exact order first.
+        let (hc, hd, ha) = {
+            let pm = self.pm.as_mut().unwrap();
+            (
+                std::mem::take(&mut pm.held_calls),
+                std::mem::take(&mut pm.held_derives),
+                std::mem::take(&mut pm.held_attrs),
+            )
+        };
+        if !hc.is_empty() {
+            self.pending.extend(hc);
+        }
+        if !hd.is_empty() {
+            self.derive_pending.extend(hd);
+        }
+        if !ha.is_empty() {
+            self.attr_pending.extend(ha);
+        }
+        let lo = from.unwrap_or(u16::MAX);
+        if lo != u16::MAX {
+            let mut keep_c = Vec::new();
+            let mut park_c = Vec::new();
+            for n in std::mem::take(&mut self.pending) {
+                if self.crate_of(n) >= lo {
+                    park_c.push(n);
+                } else {
+                    keep_c.push(n);
+                }
+            }
+            self.pending = keep_c;
+            let mut keep_d = Vec::new();
+            let mut park_d = Vec::new();
+            for n in std::mem::take(&mut self.derive_pending) {
+                if self.crate_of(n) >= lo {
+                    park_d.push(n);
+                } else {
+                    keep_d.push(n);
+                }
+            }
+            self.derive_pending = keep_d;
+            let mut keep_a = Vec::new();
+            let mut park_a = Vec::new();
+            for n in std::mem::take(&mut self.attr_pending) {
+                if self.crate_of(n) >= lo {
+                    park_a.push(n);
+                } else {
+                    keep_a.push(n);
+                }
+            }
+            self.attr_pending = keep_a;
+            let pm = self.pm.as_mut().unwrap();
+            pm.held_calls = park_c;
+            pm.held_derives = park_d;
+            pm.held_attrs = park_a;
+        }
+        self.pm.as_mut().unwrap().held_from = lo;
+        self.bump_item_epoch();
     }
 
     /// Links synthesized crate-root expansions (`roots`, `ranges`, `ctxs`), parsing non-empty pieces and scanning them.
@@ -420,18 +495,49 @@ impl crate::driver::Expander {
             self.pm_link_synth_roots(syn, "proc-macro stub", &roots, &ranges, &ctxs)?;
         }
         self.attr_scan(scan);
+        self.bump_item_epoch();
         Ok(())
+    }
+
+    /// Invokes `f(lo, hi)` for each effective attribute content of `ATTR` node `attr` (expanding `#[cfg_attr]` only
+    /// when the head is `cfg_attr`, avoiding `crate_of` walks and `Vec` allocations on ordinary attributes).
+    #[inline]
+    pub(crate) fn for_each_attr_effective(&self, attr: usize, mut f: impl FnMut(usize, usize)) {
+        let (lo, hi) = self.attr_content(attr);
+        if lo < hi
+            && self.toks.kind[lo] == crate::tok::kind::IDENT
+            && self.toks.aux[lo] == self.names.cfg_attr
+            && lo + 1 < hi
+        {
+            let cr = self.crate_of(attr as u32) as usize;
+            let cx = crate::cfg::CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
+            let mut out = vec![];
+            self.push_attr(&cx, cr, lo, hi, &mut out);
+            for (x, y) in out {
+                f(x, y);
+            }
+        } else {
+            f(lo, hi);
+        }
     }
 
     /// The effective attributes of the attribute node `attr` (a `cfg_attr` gives what it holds when its predicate
     /// holds), as token ranges of their contents.
     pub(crate) fn attr_effective(&self, attr: usize) -> Vec<(usize, usize)> {
         let (lo, hi) = self.attr_content(attr);
-        let cr = self.crate_of(attr as u32) as usize;
-        let cx = crate::cfg::CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
-        let mut out = vec![];
-        self.push_attr(&cx, cr, lo, hi, &mut out);
-        out
+        if lo < hi
+            && self.toks.kind[lo] == crate::tok::kind::IDENT
+            && self.toks.aux[lo] == self.names.cfg_attr
+            && lo + 1 < hi
+        {
+            let cr = self.crate_of(attr as u32) as usize;
+            let cx = crate::cfg::CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
+            let mut out = vec![];
+            self.push_attr(&cx, cr, lo, hi, &mut out);
+            out
+        } else {
+            vec![(lo, hi)]
+        }
     }
 }
 

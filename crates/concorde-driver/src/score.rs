@@ -367,7 +367,7 @@ impl Score {
             eprintln!("    {:<28} {:>7} / {}", class::NAMES[c], self.ok[c], self.stubbed[c]);
         }
         eprintln!("    rejected by the back end     {:>7}   (lowered, then stubbed in place)", self.codegen_stubs);
-        eprintln!("    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main", self.reach_funcs, self.reach_statics, self.all_statics, self.data_statics, self.reach_statics - self.data_statics);
+        eprintln!("    main reaches {} functions and {} of {} statics; {} of those are data, {} initialized before main", self.reach_funcs, self.reach_statics, self.all_statics, self.data_statics, self.reach_statics.saturating_sub(self.data_statics));
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();
             eprintln!("  failures: {st} ({n})");

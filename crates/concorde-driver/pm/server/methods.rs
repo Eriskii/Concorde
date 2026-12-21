@@ -1,6 +1,7 @@
-//! The bridge's methods (`proc_macro::bridge`'s `with_api!` of 1.99.1, in its order), each answered from the
-//! expansion's state (`state.rs`) or, for what needs the compiler, by asking it.
+//! The bridge's methods (`proc_macro::bridge`'s `with_api!`), mapped from the active sysroot's wire opcodes
+//! (`abi::WIRE_TO_CANON`) to canonical IDs (`0..=31`), each answered from `state.rs` or by asking the compiler.
 
+use super::abi;
 use super::state::{Diag, Server};
 use super::stream::{get_stream, put_sp, put_stream};
 use super::tokens::*;
@@ -57,7 +58,8 @@ impl bridge::Dispatch for Server<'_> {
         w.clear();
         let r = self.method(req, &mut w);
         if let (Some(t), Some(st)) = (t, self.stats.as_mut()) {
-            let m = (req.first().copied().unwrap_or(0) as usize).min(31);
+            let raw = req.first().copied().unwrap_or(0) as usize;
+            let m = (abi::WIRE_TO_CANON.get(raw).copied().unwrap_or(31) as usize).min(31);
             st.calls[m] += 1;
             st.ns[m] += t.elapsed().as_nanos() as u64;
         }
@@ -72,11 +74,12 @@ impl bridge::Dispatch for Server<'_> {
 }
 
 impl Server<'_> {
-    /// One bridge method (`with_api!`'s order); the answer is `Ok` and the method's value.
+    /// One bridge method (`abi::WIRE_TO_CANON` -> canonical 0..=31); the answer is `Ok` and the method's value.
     fn method(&mut self, req: &[u8], w: &mut W) -> Result<(), &'static str> {
         let mut r = R::new(req);
         w.u8(0);
-        let op = r.u8();
+        let raw_op = r.u8();
+        let op = abi::WIRE_TO_CANON.get(raw_op as usize).copied().unwrap_or(u8::MAX);
         match op {
             // injected_env_var
             0 => {
@@ -313,7 +316,7 @@ impl Server<'_> {
                 self.put_sp_h(w, s);
             }
             // symbol_normalize_and_validate_ident
-            _ => {
+            31 => {
                 let s = r.str();
                 if lex::is_ascii_ident(s) {
                     w.u8(0);
@@ -330,6 +333,7 @@ impl Server<'_> {
                     });
                 }
             }
+            _ => return Err("proc-macro server: unknown proc_macro bridge method opcode"),
         }
         Ok(())
     }

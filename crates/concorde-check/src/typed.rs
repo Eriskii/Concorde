@@ -370,17 +370,24 @@ impl Chk<'_> {
         // upvar tuples instead of placeholder `()`), so `thread::spawn(move || drop(rc))` fails with E0277.
         if with_verdicts && !self.auto_obligs.is_empty() && !cc.map.is_empty() {
             let auto_obligs = std::mem::take(&mut self.auto_obligs);
+            let mut seen_ok = concorde_cpu::FxSet::default();
             for &(bi_u32, node, tr, raw_self) in &auto_obligs {
                 let bi = bi_u32 as usize;
                 let completed = self.finalize_ty(bi, &mut vr, &mut cc, true, raw_self);
                 if completed == raw_self || completed == 0 || completed == UNSET {
                     continue;
                 }
+                let dedup_key = (self.cache_scope(bi), tr, completed);
+                if seen_ok.contains(&dedup_key) {
+                    continue;
+                }
                 let prev = self.use_eval;
                 self.use_eval = true;
                 let st = self.solve_trait_resolved_ans(bi, tr, &[completed], false).status;
                 self.use_eval = prev;
-                if st == concorde_ty::solve_cpu::Status::No {
+                if st == concorde_ty::solve_cpu::Status::Ok {
+                    seen_ok.insert(dedup_key);
+                } else if st == concorde_ty::solve_cpu::Status::No {
                     let l = self.s.tcx.intern_list(&[completed]);
                     self.type_err(bi, ek::OBLIG, node, tr, l);
                 }

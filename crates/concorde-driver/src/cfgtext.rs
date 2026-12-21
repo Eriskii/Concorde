@@ -160,6 +160,55 @@ fn enables_feature(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) ->
     }
 }
 
+/// Strict cfg predicate evaluation: returns `None` on any unrecognized predicate form (so static scanners can fall
+/// back conservatively instead of mis-evaluating).
+fn holds_strict(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> Option<bool> {
+    if depth > 32 {
+        return None;
+    }
+    let items = m.list.as_deref().unwrap_or(&[]);
+    match (m.name.as_str(), &m.value, m.list.is_some()) {
+        ("all", None, true) => {
+            for x in items {
+                if !holds_strict(x, cfgs, target, depth + 1)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        ("any", None, true) => {
+            for x in items {
+                if holds_strict(x, cfgs, target, depth + 1)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        ("not", None, true) => (items.len() == 1).then(|| holds_strict(&items[0], cfgs, target, depth + 1)).flatten().map(|b| !b),
+        ("true", None, false) => Some(true),
+        ("false", None, false) => Some(false),
+        (_, _, true) => None,
+        (k, v, false) => {
+            let want = match v {
+                Some(v) => format!("{k}={v}"),
+                None => k.to_string(),
+            };
+            Some(cfgs.contains(&want) || target.target_cfg().contains(&want.as_str()))
+        }
+    }
+}
+
+/// Evaluates a `cfg(...)` predicate text `pred` strictly for a crate with `cfgs` on `target`; returns `None` if the
+/// predicate cannot be parsed completely or uses an unrecognized form.
+pub fn eval_cfg(pred: &str, cfgs: &[String], target: TargetSpec) -> Option<bool> {
+    let mut p = Parser { t: lex(pred), i: 0 };
+    let m = p.meta(0)?;
+    if p.i != p.t.len() {
+        return None;
+    }
+    holds_strict(&m, cfgs, target, 0)
+}
+
 /// Whether the inner attribute with text `attr` (inside `#![..]`) enables a feature for a crate with `cfgs` on `target`.
 pub fn attr_enables_feature(attr: &str, cfgs: &[String], target: TargetSpec) -> bool {
     parse(attr).is_some_and(|m| enables_feature(&m, cfgs, target, 0))
@@ -200,5 +249,10 @@ mod tests {
             &cfgs,
             TargetSpec::AARCH64_UNKNOWN_LINUX_GNU,
         ));
+        assert_eq!(eval_cfg("feature = \"std\"", &cfgs, TargetSpec::HOST), Some(true));
+        assert_eq!(eval_cfg("all(unix, not(feature = \"missing\"))", &cfgs, TargetSpec::HOST), Some(true));
+        assert_eq!(eval_cfg("any(windows, feature = \"missing\")", &cfgs, TargetSpec::HOST), Some(false));
+        assert_eq!(eval_cfg("unknown_fn(a)", &cfgs, TargetSpec::HOST), None);
+        assert_eq!(eval_cfg("feature = \"std\" trailing", &cfgs, TargetSpec::HOST), None);
     }
 }

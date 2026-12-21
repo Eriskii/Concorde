@@ -207,8 +207,8 @@ pub struct Expander {
     /// Definitions per `(crate_id, name)` so local resolution avoids scanning every crate in `by_name`.
     local_defs: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     exports: concorde_cpu::FxMap<(u16, u32), u32>,
-    pending: Vec<u32>,
-    derive_pending: Vec<u32>,
+    pub(crate) pending: Vec<u32>,
+    pub(crate) derive_pending: Vec<u32>,
     scr: ExpandScratch,
     /// Links `mod name;` declarations to preloaded files (see `link_file`).
     pub mod_resolver: Option<ModResolver>,
@@ -240,6 +240,11 @@ pub struct Expander {
     pub(crate) lanes: Vec<dfs::Lane>,
     /// Tracked background drop / prefault threads (joined explicitly before returning from `front` and on drop).
     bg_drops: BgDrops,
+    /// Monotonic counter incremented whenever item-level expansion inputs change (new calls, derives, attrs, macros,
+    /// `use`s, kills, or proc-macro hold state). When `round()` finishes with no progress it records `quiescent_epoch`
+    /// so subsequent `expand_in_bodies` calls skip redundant scans in O(1).
+    pub(crate) item_epoch: u64,
+    pub(crate) quiescent_epoch: u64,
 }
 
 /// Joinable background helper threads (memory drops, prefaults); joined automatically when dropped so no detached
@@ -361,7 +366,14 @@ impl Expander {
             generic_assert: Default::default(),
             lanes: vec![],
             bg_drops: BgDrops::default(),
+            item_epoch: 1,
+            quiescent_epoch: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn bump_item_epoch(&mut self) {
+        self.item_epoch = self.item_epoch.wrapping_add(1);
     }
 
     /// Registers a background helper thread (drop / prefault) to be joined before `front` completes (and on drop).
@@ -458,6 +470,8 @@ impl Expander {
             generic_assert: self.generic_assert.clone(),
             lanes: vec![],
             bg_drops: BgDrops::default(),
+            item_epoch: 1,
+            quiescent_epoch: 0,
         }
     }
 
@@ -493,6 +507,9 @@ impl Expander {
     }
 
     pub fn node_has_attr(&self, n: usize, name: u32) -> bool {
-        self.arena.children(n).any(|c| self.arena.kind(c) == k::ATTR && self.arena.payload[c] == name)
+        self.arena
+            .children(n)
+            .take_while(|&c| self.arena.kind(c) == k::ATTR)
+            .any(|c| self.arena.payload[c] == name)
     }
 }

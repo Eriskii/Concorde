@@ -379,6 +379,17 @@ impl Asm {
         self.raw(b | (words << 5) | rt, format!("{} w{rt}, #{}", if nz { "cbnz" } else { "cbz" }, words * 4))
     }
 
+    pub fn b_cond_hole(&mut self, cond: u32, src: u8) -> &mut Self {
+        self.raw(0x5400_0000 | cond, format!("b.{} #0", cond_name(cond)));
+        self.hole(K_B19, src)
+    }
+
+    pub fn cbz_hole(&mut self, nz: bool, rt: u32, src: u8) -> &mut Self {
+        let b = if nz { 0x3500_0000u32 } else { 0x3400_0000 };
+        self.raw(b | rt, format!("{} w{rt}, #0", if nz { "cbnz" } else { "cbz" }));
+        self.hole(K_B19, src)
+    }
+
     pub fn blr(&mut self, r: u32) -> &mut Self {
         self.raw(0xD63F_0000 | (r << 5), format!("blr x{r}"))
     }

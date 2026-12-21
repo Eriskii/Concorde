@@ -108,33 +108,6 @@ fn host_only_mask(host_root: usize, program: &[usize], libs: &[(Manifest, Vec<(S
     (0..host_root).map(|i| !prog_reach[i]).collect()
 }
 
-/// Slices the macro host's dependency graph directly from the already-parsed program `graph` (rooted at `pms`),
-/// avoiding redundant disk reads, `canonicalize` syscalls, and manifest re-parsing for every host crate.
-fn slice_host_graph(graph: &Graph, pms: &[usize]) -> Graph {
-    let n = graph.libs.len();
-    let mut remap: Vec<Option<usize>> = vec![None; n];
-    let mut out = Graph::default();
-    fn visit(graph: &Graph, i: usize, remap: &mut [Option<usize>], out: &mut Graph) -> usize {
-        if let Some(id) = remap[i] {
-            return id;
-        }
-        let id = out.libs.len();
-        remap[i] = Some(id);
-        out.libs.push(graph.libs[i].clone());
-        out.deps.push(Vec::new());
-        out.paths.push(graph.paths[i].clone());
-        let deps: Vec<(String, usize)> =
-            graph.deps[i].iter().map(|(name, d)| (name.clone(), visit(graph, *d, remap, out))).collect();
-        out.deps[id] = deps;
-        id
-    }
-    for (j, &i) in pms.iter().enumerate() {
-        let id = visit(graph, i, &mut remap, &mut out);
-        out.user.push((alias(j), id));
-    }
-    out
-}
-
 /// Builds the program `cfg` names and the macro host of its proc-macro crates `pms` (`used`) in one world; `None` when
 /// the world cannot be shared (the caller builds the two worlds). Returns the user crate's source files.
 pub fn build(
@@ -150,14 +123,15 @@ pub fn build(
         return Ok(None);
     }
     let t = Instant::now();
-    let (scratch, root, mut host_cfg) = host_sources(cfg, graph, pms, None)?;
-    let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
-    let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let host_graph = slice_host_graph(graph, pms);
-    // A host whose crates use proc macros needs a host of its own: the two worlds of `mod.rs` build it.
+    // A host whose crates use proc macros needs a host of its own: bail before creating a scratch dir so `mod.rs`
+    // builds the layered host without wasted temp-file I/O.
     if !used(&host_graph, true)?.is_empty() {
         return Ok(None);
     }
+    let (scratch, root, mut host_cfg) = host_sources(cfg, graph, pms, None)?;
+    let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
+    let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     // The host's root as its panic locations name it (and those of its server's modules, beside it): not the scratch
     // directory, whose name changes from run to run. The program's lowering starts from the host's module (its
     // images included), and two builds of one program give one executable.

@@ -2913,3 +2913,128 @@ int main(int argc, char **argv) {
     assert_eq!(run0.status.code(), Some(0), "exit(0) failed: {}", String::from_utf8_lossy(&run0.stderr));
     assert_eq!(run42.status.code(), Some(42), "exit(42) failed: {}", String::from_utf8_lossy(&run42.stderr));
 }
+
+#[test]
+fn large_drop_glue_linear_and_tuple_array_const_pack_run_cleanly() {
+    let src = r#"
+use std::cell::RefCell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+struct Track<'a>(u32, bool, &'a RefCell<Vec<u32>>);
+
+impl Drop for Track<'_> {
+    fn drop(&mut self) {
+        self.2.borrow_mut().push(self.0);
+        if self.1 {
+            panic!("boom at {}", self.0);
+        }
+    }
+}
+
+struct ManyDrop<'a> {
+    f0: Track<'a>,  f1: Track<'a>,  f2: Track<'a>,  f3: Track<'a>,
+    f4: Track<'a>,  f5: Track<'a>,  f6: Track<'a>,  f7: Track<'a>,
+    f8: Track<'a>,  f9: Track<'a>,  f10: Track<'a>, f11: Track<'a>,
+    f12: Track<'a>, f13: Track<'a>, f14: Track<'a>, f15: Track<'a>,
+    f16: Track<'a>, f17: Track<'a>, f18: Track<'a>, f19: Track<'a>,
+    f20: Track<'a>, f21: Track<'a>, f22: Track<'a>, f23: Track<'a>,
+    f24: Track<'a>, f25: Track<'a>, f26: Track<'a>, f27: Track<'a>,
+    f28: Track<'a>, f29: Track<'a>, f30: Track<'a>, f31: Track<'a>,
+}
+
+fn make_many<'a>(log: &'a RefCell<Vec<u32>>, panic_idx: u32) -> ManyDrop<'a> {
+    let t = |i: u32| Track(i, i == panic_idx, log);
+    ManyDrop {
+        f0: t(0),   f1: t(1),   f2: t(2),   f3: t(3),
+        f4: t(4),   f5: t(5),   f6: t(6),   f7: t(7),
+        f8: t(8),   f9: t(9),   f10: t(10), f11: t(11),
+        f12: t(12), f13: t(13), f14: t(14), f15: t(15),
+        f16: t(16), f17: t(17), f18: t(18), f19: t(19),
+        f20: t(20), f21: t(21), f22: t(22), f23: t(23),
+        f24: t(24), f25: t(25), f26: t(26), f27: t(27),
+        f28: t(28), f29: t(29), f30: t(30), f31: t(31),
+    }
+}
+
+// Nested tuple-array and padded-tuple-array static tables (exercising `pack_const_into` `tk::TUPLE`).
+static TUPLE_PAIRS: &'static [(u16, u16)] = &[
+    (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60), (7, 70), (8, 80),
+    (9, 90), (10, 100), (11, 110), (12, 120), (13, 130), (14, 140), (15, 150), (16, 160),
+];
+static PADDED_TUPLES: &'static [((u8, u16), i32)] = &[
+    ((1, 258), -5), ((2, 515), 10), ((3, 772), -15), ((4, 1029), 20),
+];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_linear_drop_and_tuple_pack() -> u64 {
+    let expected: Vec<u32> = (0..32).collect();
+    let log1 = RefCell::new(Vec::new());
+    {
+        let _m = make_many(&log1, 999);
+    }
+    assert_eq!(*log1.borrow(), expected);
+
+    let log2 = RefCell::new(Vec::new());
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _m = make_many(&log2, 3);
+    }));
+    assert!(res.is_err());
+    assert_eq!(*log2.borrow(), expected);
+
+    let mut sum = 0i64;
+    for &(a, b) in TUPLE_PAIRS {
+        sum += (a as i64) + (b as i64);
+    }
+    for &((x, y), z) in PADDED_TUPLES {
+        sum += (x as i64) + (y as i64) + (z as i64);
+    }
+    // TUPLE_PAIRS: 16*17/2 * 11 = 1496; PADDED_TUPLES: (1+2+3+4)+(258+515+772+1029)+(-5+10-15+20) = 10+2574+10 = 2594
+    assert_eq!(sum, 4090);
+    sum as u64
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "linear_drop_tuple_pack", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    // Verify `drop_glue::<ManyDrop>` is O(N), NOT O(N^2) (`drop.rs::drop_fields` using `drop_in_order`).
+    let plan = res.m.strip_plan.as_ref().expect("strip_plan");
+    let drop_fid = res
+        .m
+        .names
+        .iter()
+        .position(|n| n.contains("drop_glue") && n.contains("ManyDrop"))
+        .expect("ManyDrop drop_glue symbol");
+    let r = plan.of_id[drop_fid] as usize;
+    let drop_ops = plan.end(r, res.m.n_ops) - plan.starts[r];
+    assert!(drop_ops <= 2500, "ManyDrop drop_glue blew up to {drop_ops} ops (expected O(N) <= 2500)");
+
+    let dir = std::env::temp_dir().join(format!("concorde-linear-drop-tuple-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("liblinear_drop_tuple.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit linear_drop_tuple cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_linear_drop_and_tuple_pack");
+    uint64_t got = f();
+    if (got != 4090ULL) { fprintf(stderr, "got %llu expected 4090\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "linear_drop_tuple harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}

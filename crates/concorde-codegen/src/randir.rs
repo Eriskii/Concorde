@@ -77,7 +77,7 @@ pub fn random_module(ctx: &MetalContext, seed: u64, p: &Params) -> Result<Module
                 OP_CALL | OP_FUNCADDR | OP_TAILCALL => a = rng.below(p.funcs as u64) as u32,
                 OP_CALLEXT => a = rng.below(imports.len() as u64) as u32,
                 OP_GLOBALADDR => a = rng.below(2900) as u32,
-                OP_FRAMEADDR => a = rng.below(1 << 24) as u32,
+                OP_FRAMEADDR => a = rng.below(if sub == 2 { 4096 } else { 1 << 24 }) as u32,
                 OP_CONST => {
                     a = rng.next_u64() as u32;
                     b = rng.next_u64() as u32;

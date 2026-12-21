@@ -507,9 +507,37 @@ fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> p
     }
 }
 
-/// The message of a caught panic (empty if its payload is not a string).
+/// Last non-wrapper panic message + source location recorded by the panic hook, surfaced if an outer `.join().unwrap()`
+/// obscures the inner worker thread's panic as `called Result::unwrap() on an Err value: Any { .. }`.
+static LAST_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn format_panic_info(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let msg = info
+        .payload()
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| info.payload().downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic");
+    match info.location() {
+        Some(loc) => format!("{msg} at {}:{}:{}", loc.file(), loc.line(), loc.column()),
+        None => msg.to_string(),
+    }
+}
+
+/// The message of a caught panic (enriching opaque `JoinHandle::join().unwrap()` `Any { .. }` wrappers with the last
+/// recorded inner worker panic location/message when available).
 fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
-    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+    let raw = p
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    if raw.is_empty() || raw.contains("Err` value: Any") || raw.contains("Err value: Any") {
+        if let Some(root) = LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return if raw.is_empty() { root } else { format!("{raw} (inner panic: {root})") };
+        }
+    }
+    raw
 }
 
 const USAGE: &str = "\
@@ -857,6 +885,10 @@ fn run(
     // Lowering and checking catch panics per function / chunk and count them; keep their messages off stderr
     // (`CONCORDE_PANICS=1` prints them). A panic that escapes is reported below from its payload.
     std::panic::set_hook(Box::new(|info| {
+        let formatted = format_panic_info(info);
+        if !formatted.contains("Err` value: Any") && !formatted.contains("Err value: Any") {
+            *LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(formatted);
+        }
         if std::env::var_os("CONCORDE_PANICS").is_some() {
             eprintln!("{info}");
             if std::env::var_os("CONCORDE_PANICS").is_some_and(|v| v == "bt") {

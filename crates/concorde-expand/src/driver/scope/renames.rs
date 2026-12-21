@@ -1,0 +1,468 @@
+//! Incremental `use`, `mod`, and `extern crate` index (`Renames`) scanned on demand or in parallel (`prescan_uses`).
+
+use super::{F_GLOB, F_GROUP, NAME, USE_TREE};
+use crate::arena::{NONE, k};
+use crate::driver::Expander;
+use crate::tok::kind;
+
+/// New nodes worth a pool job for `prescan_uses` (a serial scan takes about 0.5 ns a node).
+const PRESCAN_MIN: usize = 1 << 17;
+/// Nodes per unit of work of `prescan_uses`.
+const PRESCAN_CHUNK: usize = 1 << 13;
+
+/// Extracted `EXTERN_CRATE` / `MOD` / `USE_TREE` entry produced in parallel by `prescan_uses`.
+#[derive(Clone, Copy)]
+enum UseEntry {
+    Extern { cr: u16, anchor: u32, alias: u32, target: u32, macro_use_node: u32 },
+    Mod { cr: u16, parent_mod_sym: u32, name: u32 },
+    Glob { cr: u16, anchor: u32, mod_sym: u32, node: u32 },
+    Renamed { cr: u16, anchor: u32, name: u32, node: u32 },
+    Plain { cr: u16, anchor: u32, name: u32, node: u32 },
+}
+
+/// A `#[macro_use]` (or `#[macro_use(a, b)]`) `extern crate target;` declaration in a crate.
+pub(super) struct MacroUseExtern {
+    pub(super) node: u32,
+    pub(super) anchor: u32,
+    pub(super) target: u32,
+    /// `None` for unfiltered `#[macro_use]`; `Some(names)` for `#[macro_use(name1, name2)]`.
+    pub(super) filter: Option<Vec<u32>>,
+}
+
+/// The `use`, `mod`, and `extern crate` index of the arena's first `upto` nodes.
+#[derive(Default)]
+pub struct Renames {
+    upto: usize,
+    /// Monotonic revision incremented whenever a new `use`, `mod`, or `extern crate` entry is inserted.
+    pub(super) rev: u64,
+    pub(super) map: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
+    pub(super) plain: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
+    pub(super) globs: concorde_cpu::FxMap<u16, Vec<u32>>,
+    /// Scope-anchored indexes keyed by `(crate, anchor, name)` / `(crate, anchor)` where `anchor` is the innermost
+    /// enclosing `E_BLOCK` or `MOD` (`NONE` for crate root).
+    pub(super) scoped_ren: concorde_cpu::FxMap<(u16, u32, u32), Vec<u32>>,
+    pub(super) scoped_plain: concorde_cpu::FxMap<(u16, u32, u32), Vec<u32>>,
+    pub(super) scoped_globs: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
+    /// Glob leaves indexed by `(crate, trailing_mod_name_sym)` (`NONE` for crate root) for O(1) qualified-path globs.
+    pub(super) globs_by_mod: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
+    /// Declared live `mod <name>` items indexed by `(crate, parent_mod_sym, name)` (`NONE` for crate root).
+    pub(super) submods: concorde_cpu::FxSet<(u16, u32, u32)>,
+    /// `E_BLOCK` nodes directly containing at least one `USE_TREE`.
+    pub(super) block_anchors: concorde_cpu::FxSet<u32>,
+    /// `extern crate name as alias;` items: `(crate, alias) -> name`.
+    pub(super) externs: concorde_cpu::FxMap<(u16, u32), u32>,
+    /// All alias symbol names introduced by `use ... as alias;` across loaded crates.
+    pub(super) alias_names: concorde_cpu::FxSet<u32>,
+    /// `#[macro_use] extern crate name;` declarations by crate, in declaration order.
+    pub(super) macro_use_externs: concorde_cpu::FxMap<u16, Vec<MacroUseExtern>>,
+    /// Candidates collected ahead by `kill_scan` over `upto..ahead`.
+    ahead: usize,
+    cands: Vec<u32>,
+    /// Preloaded submodule ranges (`lo..hi`) linked after `upto` moved past them.
+    relink: Vec<(usize, usize)>,
+}
+
+impl Expander {
+    /// Whether `Renames` has not yet scanned any nodes (`ex.start()` initial fused scan).
+    pub(in crate::driver) fn renames_upto_is_zero(&self) -> bool {
+        let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
+        r.upto == 0 && r.ahead == 0
+    }
+
+    /// Records newly linked, cfg-evaluated submodule ranges so `with_renames` indexes their items if the scan already
+    /// moved past them before their `mod name;` declaration linked them.
+    pub(in crate::driver) fn note_linked_uses(&mut self, ranges: &[(usize, usize)]) {
+        let r = self.renames.get_mut().unwrap_or_else(|e| e.into_inner());
+        let scanned = r.upto.max(r.ahead);
+        if scanned == 0 {
+            return;
+        }
+        for &(lo, hi) in ranges {
+            if lo < scanned {
+                r.relink.push((lo, hi.min(scanned)));
+            }
+        }
+    }
+
+    /// Runs `f` with a shared read guard on an up-to-date `Renames` (write-locking only when the arena grew or a
+    /// preloaded submodule file below `upto` was newly linked).
+    pub(super) fn with_renames<T>(&self, f: impl FnOnce(&Renames) -> T) -> T {
+        let n = self.arena.len().min(self.dead.len());
+        {
+            let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
+            if r.upto >= n && r.relink.is_empty() {
+                return f(&r);
+            }
+        }
+        self.scan_uses_write();
+        let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
+        f(&r)
+    }
+
+    /// Scans any newly added (or newly linked) `EXTERN_CRATE`, `MOD`, and `USE_TREE` nodes into `self.renames`.
+    fn scan_uses_write(&self) {
+        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+        let a = &self.arena;
+        let n = a.len().min(self.dead.len());
+        let mut memo = Default::default();
+        if !r.relink.is_empty() {
+            let relink = std::mem::take(&mut r.relink);
+            let limit = r.upto.min(n);
+            for (lo, hi) in relink {
+                for i in lo..hi.min(limit) {
+                    if matches!(a.kind(i), k::EXTERN_CRATE | k::MOD | USE_TREE)
+                        && let Some(e) = self.extract_use(i, &mut memo)
+                    {
+                        self.insert_use(&mut r, e);
+                    }
+                }
+            }
+        }
+        if r.upto < n {
+            for i in std::mem::take(&mut r.cands) {
+                if let Some(e) = self.extract_use(i as usize, &mut memo) {
+                    self.insert_use(&mut r, e);
+                }
+            }
+            let from = r.upto.max(r.ahead);
+            for i in from..n {
+                if matches!(a.kind(i), k::EXTERN_CRATE | k::MOD | USE_TREE)
+                    && let Some(e) = self.extract_use(i, &mut memo)
+                {
+                    self.insert_use(&mut r, e);
+                }
+            }
+        }
+        r.upto = r.upto.max(n);
+        r.ahead = r.ahead.max(r.upto);
+    }
+
+    /// Single upward walk from `n` returning `(crate, innermost enclosing E_BLOCK|MOD, innermost enclosing MOD)`,
+    /// memoized at `FILE` nodes so repeated `use` items in the same file stop at their `FILE` root.
+    fn use_walk_raw(
+        &self,
+        n: u32,
+        memo: &mut concorde_cpu::FxMap<u32, (Option<u16>, u32, u32)>,
+        cache_file: bool,
+    ) -> (Option<u16>, u32, u32) {
+        let a = &self.arena;
+        let (mut anchor, mut mod_node) = (NONE, NONE);
+        let mut x = n;
+        loop {
+            let p = a.parent[x as usize];
+            if p == NONE {
+                return (self.root_crate.get(&x).copied(), anchor, mod_node);
+            }
+            match a.kind(p as usize) {
+                k::MOD => {
+                    if anchor == NONE {
+                        anchor = p;
+                    }
+                    if mod_node == NONE {
+                        mod_node = p;
+                    }
+                }
+                k::E_BLOCK if anchor == NONE => anchor = p,
+                k::FILE => {
+                    let cached = memo.get(&p).copied().or_else(|| {
+                        if !cache_file {
+                            return None;
+                        }
+                        let v = self.use_walk_raw(p, memo, false);
+                        memo.insert(p, v);
+                        Some(v)
+                    });
+                    if let Some((cr, fa, fm)) = cached {
+                        return (
+                            cr,
+                            if anchor == NONE { fa } else { anchor },
+                            if mod_node == NONE { fm } else { mod_node },
+                        );
+                    }
+                }
+                _ => {}
+            }
+            x = p;
+        }
+    }
+
+    /// Extracts active `#[macro_use]` / `#[macro_use(a, b)]` (including through `#[cfg_attr]`) on `EXTERN_CRATE` node
+    /// `i`: `None` if absent, `Some(None)` for unfiltered `#[macro_use]`, or `Some(Some(names))` for an explicit list.
+    fn extern_macro_use(&self, i: usize) -> Option<Option<Vec<u32>>> {
+        let a = &self.arena;
+        let t = &self.toks;
+        let (mut found, mut all, mut names) = (false, false, Vec::new());
+        for c in a.children(i) {
+            if a.kind(c) != k::ATTR {
+                break;
+            }
+            if a.flags(c) & 1 != 0 || self.dead[c] != 0 {
+                continue;
+            }
+            self.for_each_attr_effective(c, |lo, hi| {
+                if lo < hi && t.kind[lo] == kind::IDENT && t.aux[lo] == self.names.macro_use {
+                    found = true;
+                    if lo + 1 >= hi {
+                        all = true;
+                    } else if kind::is_open(t.kind[lo + 1]) {
+                        for k in (lo + 2)..hi.saturating_sub(1) {
+                            if t.kind[k] == kind::IDENT {
+                                let s = t.aux[k];
+                                if !names.contains(&s) {
+                                    names.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if !found {
+            None
+        } else if all {
+            Some(None)
+        } else {
+            Some(Some(names))
+        }
+    }
+
+    /// Read-only extraction of one `EXTERN_CRATE`, `MOD`, or `USE_TREE` node (safe to run in parallel across chunks).
+    fn extract_use(
+        &self,
+        i: usize,
+        memo: &mut concorde_cpu::FxMap<u32, (Option<u16>, u32, u32)>,
+    ) -> Option<UseEntry> {
+        let a = &self.arena;
+        let kd = a.kind(i);
+        let walk = |this: &Self, memo: &mut _| {
+            let (cr, anc, mn) = this.use_walk_raw(i as u32, memo, true);
+            cr.map(|c| (c, anc, mn))
+        };
+        if kd == k::EXTERN_CRATE {
+            if self.is_dead(i) {
+                return None;
+            }
+            let alias = a.children(i).find(|&c| a.kind(c) == NAME).map_or(NONE, |c| a.payload[c]);
+            let macro_use_node = if self.extern_macro_use(i).is_some() { i as u32 } else { NONE };
+            if alias == NONE && macro_use_node == NONE {
+                return None;
+            }
+            let (cr, anchor, _) = walk(self, memo)?;
+            return Some(UseEntry::Extern { cr, anchor, alias, target: a.payload[i], macro_use_node });
+        }
+        if kd == k::MOD {
+            if self.is_dead(i) || a.payload[i] == NONE {
+                return None;
+            }
+            let (cr, anchor, parent_mn) = walk(self, memo)?;
+            if anchor != parent_mn {
+                return None;
+            }
+            let parent_mod_sym = if parent_mn == NONE { NONE } else { a.payload[parent_mn as usize] };
+            return Some(UseEntry::Mod { cr, parent_mod_sym, name: a.payload[i] });
+        }
+        if kd != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
+            return None;
+        }
+        let flags = a.flags(i);
+        if flags & F_GROUP != 0 {
+            return None;
+        }
+        if flags & F_GLOB != 0 {
+            let (cr, anchor, mn) = walk(self, memo)?;
+            let mod_sym = if mn == NONE { NONE } else { a.payload[mn as usize] };
+            return Some(UseEntry::Glob { cr, anchor, mod_sym, node: i as u32 });
+        }
+        if a.payload[i] != NONE {
+            let (cr, anchor, _) = walk(self, memo)?;
+            return Some(UseEntry::Renamed { cr, anchor, name: a.payload[i], node: i as u32 });
+        }
+        let seg = a.children(i).filter(|&s| a.kind(s) == k::PATH_SEG).last()?;
+        let mut name = a.payload[seg];
+        // `use ext::submod::{self, ..}` imports `submod` (the parent `USE_TREE`'s last segment), not `self`.
+        if name == concorde_lex::sym::KW_SELF_LOWER {
+            let mut p = a.parent[i];
+            let mut steps = 0;
+            while p != NONE && a.kind(p as usize) == USE_TREE && steps < 64 {
+                if let Some(ps) = a.children(p as usize).filter(|&s| a.kind(s) == k::PATH_SEG).last() {
+                    name = a.payload[ps];
+                    break;
+                }
+                p = a.parent[p as usize];
+                steps += 1;
+            }
+        }
+        if name == concorde_lex::sym::KW_SELF_LOWER {
+            return None;
+        }
+        let (cr, anchor, _) = walk(self, memo)?;
+        Some(UseEntry::Plain { cr, anchor, name, node: i as u32 })
+    }
+
+    /// Commits one extracted `UseEntry` into `Renames`.
+    fn insert_use(&self, r: &mut Renames, e: UseEntry) {
+        let record_anchor = |r: &mut Renames, anchor: u32| {
+            if anchor != NONE && self.arena.kind(anchor as usize) == k::E_BLOCK {
+                r.block_anchors.insert(anchor);
+            }
+            r.rev += 1;
+        };
+        match e {
+            UseEntry::Extern { cr, anchor, alias, target, macro_use_node } => {
+                if alias != NONE {
+                    r.externs.insert((cr, alias), target);
+                }
+                if macro_use_node != NONE
+                    && let Some(filter) = self.extern_macro_use(macro_use_node as usize)
+                {
+                    let entry = r.macro_use_externs.entry(cr).or_default();
+                    if !entry.iter().any(|x| x.node == macro_use_node) {
+                        entry.push(MacroUseExtern { node: macro_use_node, anchor, target, filter });
+                    }
+                }
+                r.rev += 1;
+            }
+            UseEntry::Mod { cr, parent_mod_sym, name } => {
+                if r.submods.insert((cr, parent_mod_sym, name)) {
+                    r.rev += 1;
+                }
+            }
+            UseEntry::Glob { cr, anchor, mod_sym, node } => {
+                record_anchor(r, anchor);
+                r.globs.entry(cr).or_default().push(node);
+                r.scoped_globs.entry((cr, anchor)).or_default().push(node);
+                r.globs_by_mod.entry((cr, mod_sym)).or_default().push(node);
+            }
+            UseEntry::Renamed { cr, anchor, name, node } => {
+                record_anchor(r, anchor);
+                r.map.entry((cr, name)).or_default().push(node);
+                r.scoped_ren.entry((cr, anchor, name)).or_default().push(node);
+                r.alias_names.insert(name);
+            }
+            UseEntry::Plain { cr, anchor, name, node } => {
+                record_anchor(r, anchor);
+                r.plain.entry((cr, name)).or_default().push(node);
+                r.scoped_plain.entry((cr, anchor, name)).or_default().push(node);
+            }
+        }
+    }
+
+    /// Commits all reachable `EXTERN_CRATE`/`MOD`/`USE_TREE` candidates collected during the initial `ex.start()`
+    /// `kill_scan` (crate roots + linked submodule waves), advancing `r.ahead` so `prescan_uses` never re-sweeps
+    /// the entire loaded arena.
+    pub(in crate::driver) fn record_initial_uses(&self, hi: usize, uses: Vec<u32>) {
+        if hi == 0 || hi > self.arena.len().min(self.dead.len()) {
+            return;
+        }
+        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+        if r.upto == 0 && r.ahead == 0 {
+            r.cands.extend(uses);
+            r.ahead = hi;
+        }
+    }
+
+    /// Feeds `EXTERN_CRATE`, `MOD`, and `USE_TREE` candidates already collected during `kill_scan` over contiguous
+    /// range `lo..hi` straight into `renames`, advancing `r.ahead` so `prescan_uses` / `scan_uses_write` never rescan.
+    pub(in crate::driver) fn record_scanned_uses(&self, lo: usize, hi: usize, uses: Vec<u32>) {
+        if hi <= lo || hi > self.arena.len().min(self.dead.len()) {
+            return;
+        }
+        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+        if lo == r.upto.max(r.ahead) {
+            r.cands.extend(uses);
+            r.ahead = hi;
+        }
+    }
+
+    /// Finds and extracts, on the pool, unscanned `EXTERN_CRATE`/`MOD`/`USE_TREE` nodes and large queued batches,
+    /// committing them into `renames` so parallel resolution workers never serialize on `renames.write()`.
+    pub(crate) fn prescan_uses(&self) {
+        let n = self.arena.len().min(self.dead.len());
+        {
+            let r = self.renames.read().unwrap_or_else(|e| e.into_inner());
+            if r.upto >= n && r.relink.is_empty() && r.cands.is_empty() {
+                return;
+            }
+        }
+        let (pending_cands, relink_chunks, start) = {
+            let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+            let cands = if r.cands.len() >= 1024 { std::mem::take(&mut r.cands) } else { Vec::new() };
+            let relink_nodes: usize = r.relink.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).sum();
+            let relink_chunks = if relink_nodes >= PRESCAN_MIN {
+                let limit = r.upto.max(r.ahead).min(n);
+                let mut ch = Vec::new();
+                for (lo, hi) in std::mem::take(&mut r.relink) {
+                    let mut a = lo;
+                    let end = hi.min(limit);
+                    while a < end {
+                        ch.push((a, (a + PRESCAN_CHUNK).min(end)));
+                        a += PRESCAN_CHUNK;
+                    }
+                }
+                ch
+            } else {
+                Vec::new()
+            };
+            let start = r.upto.max(r.ahead);
+            (cands, relink_chunks, start)
+        };
+        if !relink_chunks.is_empty() {
+            let a = &self.arena;
+            let extracted = self.par_map_blocks(relink_chunks.len(), 1, 256, |ch| {
+                let (lo, hi) = relink_chunks[ch];
+                let mut memo = Default::default();
+                a.head[lo..hi]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE))
+                    .filter_map(|(off, _)| self.extract_use(lo + off, &mut memo))
+                    .collect::<Vec<_>>()
+            });
+            let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+            for e in extracted.into_iter().flatten() {
+                self.insert_use(&mut r, e);
+            }
+        }
+        if !pending_cands.is_empty() {
+            const CAND_CHUNK: usize = 512;
+            let extracted = self.par_map_blocks(pending_cands.len().div_ceil(CAND_CHUNK), 1, 256, |ch| {
+                let lo = ch * CAND_CHUNK;
+                let hi = (lo + CAND_CHUNK).min(pending_cands.len());
+                let mut memo = Default::default();
+                pending_cands[lo..hi].iter().filter_map(|&i| self.extract_use(i as usize, &mut memo)).collect::<Vec<_>>()
+            });
+            let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+            for e in extracted.into_iter().flatten() {
+                self.insert_use(&mut r, e);
+            }
+            r.upto = r.upto.max(start);
+        }
+        if n >= start + PRESCAN_MIN {
+            let a = &self.arena;
+            let found = self.par_map_blocks((n - start).div_ceil(PRESCAN_CHUNK), 1, 256, |ch| {
+                let lo = start + ch * PRESCAN_CHUNK;
+                let hi = (lo + PRESCAN_CHUNK).min(n);
+                let mut memo = Default::default();
+                a.head[lo..hi]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE))
+                    .filter_map(|(off, _)| self.extract_use(lo + off, &mut memo))
+                    .collect::<Vec<_>>()
+            });
+            let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+            let mut memo = Default::default();
+            for i in std::mem::take(&mut r.cands) {
+                if let Some(e) = self.extract_use(i as usize, &mut memo) {
+                    self.insert_use(&mut r, e);
+                }
+            }
+            for e in found.into_iter().flatten() {
+                self.insert_use(&mut r, e);
+            }
+            r.upto = r.upto.max(n);
+            r.ahead = r.ahead.max(n);
+        }
+        self.with_renames(|_| ());
+    }
+}

@@ -94,10 +94,12 @@ pub(crate) fn ms(t: Instant) -> f64 {
 pub(crate) const LOWER_SHARDS: usize = 16;
 
 /// The build of a proc-macro host (`pm.rs`): its stages, with what failed to compile reported.
-pub fn build_host(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
+/// `host_graph`, when pre-sliced from the parent build's graph, avoids redundant manifest disk I/O.
+pub fn build_host(cfg: &Cfg, host_graph: Option<crate::libs::Graph>, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
-    let r = stages(cfg, t0, &mut sc);
+    let r = stages(cfg, host_graph, t0, &mut sc);
     crate::codegen::join_unlinks();
+    sc.total_ms = ms(t0);
     host_report(cfg, &sc, r.as_ref().err());
     r
 }
@@ -124,7 +126,7 @@ fn should_fail_on_reach_stubs(reach_stubs: usize, keep_going: bool, pm_host: boo
 /// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
-    let mut r = stages(cfg, t0, &mut sc);
+    let mut r = stages(cfg, None, t0, &mut sc);
     crate::codegen::join_unlinks();
     if r.is_ok() && should_fail_on_reach_stubs(sc.reach_user_stubs, cfg.keep_going, cfg.pm_host, allow_stubs_env()) {
         if !cfg.out.is_empty() && !cfg.check_only {
@@ -235,7 +237,12 @@ pub(crate) fn front_options(
     opts
 }
 
-fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathBuf>, String> {
+fn stages(
+    cfg: &Cfg,
+    host_graph: Option<crate::libs::Graph>,
+    t0: Instant,
+    sc: &mut Score,
+) -> Result<Vec<std::path::PathBuf>, String> {
     let (_, strip) = crate::sysroot::library_paths(cfg.sysroot.as_deref())?;
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
@@ -243,7 +250,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<Vec<std::path::PathB
     let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
     let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
-    let mut graph = crate::libs::graph(&abs, cfg)?;
+    let mut graph = match host_graph {
+        Some(g) => g,
+        None => crate::libs::graph(&abs, cfg)?,
+    };
     // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host and
     // this build share one world (`pm/share.rs`), compiled in this process; or (what the shared world does not
     // support) the host is built on a thread of its own and started, each proc-macro crate becomes a stub crate here as

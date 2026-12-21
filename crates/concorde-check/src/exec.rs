@@ -202,17 +202,26 @@ fn attempt_chunk<'w, R>(
     extract: impl FnOnce(&mut Chk<'w>) -> R,
 ) -> Option<(R, WaveStats)> {
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
+    let chunk_krate = refs.first().map(|b| f.krate.get(b.def as usize).copied());
+    let had_solver = solver.is_some();
     let s = solver.take().unwrap_or_else(|| match table {
         Some(t) => Solver::with_envs(w, tcx.clone(), t),
         None => Solver::new(w, tcx.clone()),
     });
     let sc = scratch.take().unwrap_or_default();
+    let warm = had_solver && chunk_krate.is_some() && sc.warm_krate == chunk_krate;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = Chk::new_with_scratch(f, w, s, lang, refs, sc);
+        let mut chk = if warm {
+            Chk::new_with_scratch_warm(f, w, s, lang, refs, sc)
+        } else {
+            Chk::new_with_scratch(f, w, s, lang, refs, sc)
+        };
         chk.run();
         let out = extract(&mut chk);
         let st = chk.stats.clone();
-        let (s, sc) = chk.into_parts();
+        let single_krate = chk.single_krate;
+        let (s, mut sc) = chk.into_parts();
+        sc.warm_krate = if single_krate { chunk_krate } else { None };
         (out, st, s, sc)
     }));
     match r {
@@ -530,5 +539,61 @@ mod tests {
         assert!(plan.gpu_meta_ranges[1].is_empty());
         assert!(plan.gpu_meta_ranges[2].is_empty());
         assert!(plan.gpu_meta_ranges[3].is_empty());
+    }
+
+    #[test]
+    fn same_crate_chunks_reuse_warm_solver_caches_and_reset_on_krate_change() {
+        use super::{attempt_chunk, part_of};
+        use crate::cx::{ChkScratch, Lang};
+        use crate::merge::Base;
+        use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::{NONE, ty};
+        use concorde_ty::solve_cpu::Solver;
+
+        let mut tcx = base_tcx();
+        let sig_u32 = fn_sig(&mut tcx, &[], ty::UINT0 + 2);
+        tcx.freeze();
+        let base = Base::of(&tcx);
+
+        let mut w = empty_world(4);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0)];
+        (w.ty_of[1], w.ty_of[2], w.ty_of[3]) = (sig_u32, sig_u32, sig_u32);
+        let mut f = empty_facts(&w);
+        f.krate = vec![0, 0, 0, 1];
+        let lang = Lang::new(&f);
+        let bodies = vec![Ast::fn_lit(1, 1, false).0, Ast::fn_lit(2, 2, false).0, Ast::fn_lit(3, 3, false).0];
+
+        let mut solver = Some(Solver::new(&w, tcx.clone()));
+        let mut scratch: Option<ChkScratch> = None;
+
+        let (p0, _) = attempt_chunk(&f, &w, &tcx, None, &lang, &bodies, &mut solver, &mut scratch, &[0], |c| {
+            c.oblig_ok.insert((0, 99, ty::BOOL, NONE), ());
+            part_of(c, &[0], base)
+        })
+        .expect("chunk 0");
+        assert_eq!(p0.verdicts, vec![super::Verdict::Clean]);
+        assert_eq!(scratch.as_ref().unwrap().warm_krate, Some(Some(0)));
+
+        // Second chunk in same crate 0 must keep `oblig_ok` warm.
+        let mut saw_warm = false;
+        let (p1, _) = attempt_chunk(&f, &w, &tcx, None, &lang, &bodies, &mut solver, &mut scratch, &[1], |c| {
+            saw_warm = c.oblig_ok.contains_key(&(0, 99, ty::BOOL, NONE));
+            part_of(c, &[1], base)
+        })
+        .expect("chunk 1");
+        assert!(saw_warm, "same-crate chunk must reuse warm solver caches");
+        assert_eq!(p1.verdicts, vec![super::Verdict::Clean]);
+
+        // Third chunk in crate 1 must clear `oblig_ok` and update `warm_krate` to crate 1.
+        let mut saw_stale = true;
+        let (p2, _) = attempt_chunk(&f, &w, &tcx, None, &lang, &bodies, &mut solver, &mut scratch, &[2], |c| {
+            saw_stale = c.oblig_ok.contains_key(&(0, 99, ty::BOOL, NONE));
+            part_of(c, &[2], base)
+        })
+        .expect("chunk 2");
+        assert!(!saw_stale, "cross-crate chunk must clear warm solver caches");
+        assert_eq!(scratch.as_ref().unwrap().warm_krate, Some(Some(1)));
+        assert_eq!(p2.verdicts, vec![super::Verdict::Clean]);
     }
 }

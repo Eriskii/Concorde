@@ -105,6 +105,28 @@ impl Cx<'_> {
                 continue;
             }
             let key = self.coro_key(x, kind::CORO);
+            // Share measured coroutine shapes across lowering shards so large async fns are measured once per build
+            // instead of re-lowered in every shard that lays out a caller's future.
+            let coro_canon = if self.coro.placeholders.is_empty()
+                && let Some(p) = self.shares()
+            {
+                let mut buf = Vec::new();
+                let mut again = FxMap::default();
+                if crate::canon::canon_ty_into(&self.lc.tcx.solver.tcx, p, x, &mut buf, &mut again) {
+                    buf.push(u32::from(self.overflow_checks(&key)));
+                    Some(buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(ref ckey) = coro_canon
+                && let Some(shared_shape) = self.sh.coros.get(ckey)
+            {
+                self.lc.tcx.coro_body.insert(x, Rc::new((*shared_shape).clone()));
+                continue;
+            }
             self.coro.active.push(x);
             self.coro.last = None;
             let r = self.scratch_lower(key.clone());
@@ -167,6 +189,11 @@ impl Cx<'_> {
                     return Err(format!("the coroutine {} holds itself", self.show(x)));
                 }
             } else {
+                if let Some(ref ckey) = coro_canon
+                    && self.coro.placeholders.is_empty()
+                {
+                    self.sh.coros.put(ckey, std::sync::Arc::new((*shape).clone()));
+                }
                 self.lc.tcx.coro_body.insert(x, shape);
             }
         }

@@ -22,6 +22,18 @@ impl B<'_, '_> {
 
     /// Assigns value `v` to the merge value `r` of a construct (a branch's result): `v` is used, `r` written.
     pub(crate) fn merge_into(&mut self, v: u32, r: u32, node: u32) {
+        if r == self.ir.ret_val && r != NONE && v != NONE {
+            if self.is_split_future_val(v) {
+                if self.ret_split_future_state == 0 {
+                    self.ret_split_future_state = 1;
+                }
+            } else {
+                self.ret_split_future_state = 2;
+            }
+            if self.is_split_future_iter_val(v) {
+                self.ret_has_split_future_iter = true;
+            }
+        }
         self.def_val(r, node);
         self.use_val(v, node);
         self.flow_same(v, r);
@@ -179,6 +191,24 @@ impl B<'_, '_> {
         let saved_init = self.let_init;
         self.let_init = init;
         self.push_stmt_temps();
+        let r = self.let_stmt_body(s, pat, init, els, saved_init, saved_super, cur_super);
+        self.let_init = saved_init;
+        self.super_scope = saved_super;
+        self.pop_stmt_temps(s);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn let_stmt_body(
+        &mut self,
+        s: u32,
+        pat: u32,
+        init: u32,
+        els: Option<u32>,
+        saved_init: u32,
+        saved_super: Option<usize>,
+        cur_super: Option<usize>,
+    ) -> Result<(), Gave> {
         // `let (p0, p1, ...) = (e0, e1, ...);` or `let (p0, p1, ...) = match ... { ... => (e0, e1, ...) };`:
         // keep each element's loans separate instead of merging all elements through one tuple aggregate value.
         if els.is_none()
@@ -192,60 +222,29 @@ impl B<'_, '_> {
                     let ik = self.kids(init);
                     let mut ops = Vec::with_capacity(ik.len());
                     for &e in ik.iter() {
-                        match self.adj(e) {
-                            Ok(o) => ops.push(o),
-                            Err(err) => {
-                                self.let_init = saved_init;
-                                self.super_scope = saved_super;
-                                self.pop_stmt_temps(s);
-                                return Err(err);
-                            }
-                        }
+                        ops.push(self.adj(e)?);
                     }
                     self.let_init = saved_init;
-                    let mut res = Ok(());
                     for (&p, o) in pk.iter().zip(ops) {
-                        if let Err(err) = self.bind_pat(p, o, true) {
-                            res = Err(err);
-                            break;
-                        }
+                        self.bind_pat(p, o, true)?;
                     }
-                    self.super_scope = saved_super;
-                    self.pop_stmt_temps(s);
-                    return res;
+                    return Ok(());
                 }
                 if self.kind(init) == k::E_MATCH && self.can_match_tuple_arms(init, pk.len()) {
-                    let elem_tys: SmallU32 = {
-                        let e = self.cx.tys.ent(self.nty(init));
-                        let mut ts = SmallU32::default();
-                        if e[0] == concorde_ty::consts::tk::TUPLE {
-                            for &t in self.cx.tys.list(e[1]) {
-                                ts.push(t);
-                            }
+                    let mut elem_tys = SmallU32::default();
+                    let e = self.cx.tys.ent(self.nty(init));
+                    if e[0] == concorde_ty::consts::tk::TUPLE {
+                        for &t in self.cx.tys.list(e[1]) {
+                            elem_tys.push(t);
                         }
-                        ts
-                    };
+                    }
                     if elem_tys.len() == pk.len() {
-                        let ops = match self.match_tuple_expr(init, elem_tys.as_slice()) {
-                            Ok(ops) => ops,
-                            Err(err) => {
-                                self.let_init = saved_init;
-                                self.super_scope = saved_super;
-                                self.pop_stmt_temps(s);
-                                return Err(err);
-                            }
-                        };
+                        let ops = self.match_tuple_expr(init, elem_tys.as_slice())?;
                         self.let_init = saved_init;
-                        let mut res = Ok(());
                         for (&p, o) in pk.iter().zip(ops) {
-                            if let Err(err) = self.bind_pat(p, o, true) {
-                                res = Err(err);
-                                break;
-                            }
+                            self.bind_pat(p, o, true)?;
                         }
-                        self.super_scope = saved_super;
-                        self.pop_stmt_temps(s);
-                        return res;
+                        return Ok(());
                     }
                 }
             }
@@ -263,50 +262,25 @@ impl B<'_, '_> {
             && matches!(self.cx.tys.kind(self.nty(inner)), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
         {
             let is_mut = self.fl(init) & k::F_REF_MUT != 0;
-            let o = match self.adj(inner) {
-                Ok(o) => o,
-                Err(e) => {
-                    self.let_init = saved_init;
-                    self.super_scope = saved_super;
-                    self.pop_stmt_temps(s);
-                    return Err(e);
-                }
-            };
+            let o = self.adj(inner)?;
             self.let_init = saved_init;
-            if is_mut && let crate::build::OpK::P(ref p) = o.k {
+            if is_mut && let OpK::P(ref p) = o.k {
                 self.check_mutable(p, init, true);
             }
-            let r = self.bind_pat_skip_ref(pat, o, true, if is_mut { 2 } else { 1 });
-            self.super_scope = saved_super;
-            self.pop_stmt_temps(s);
-            return r;
+            return self.bind_pat_skip_ref(pat, o, true, if is_mut { 2 } else { 1 });
         }
-        let o = match self.adj(init) {
-            Ok(o) => o,
-            Err(e) => {
-                self.let_init = saved_init;
-                self.super_scope = saved_super;
-                self.pop_stmt_temps(s);
-                return Err(e);
-            }
-        };
+        let o = self.adj(init)?;
         self.let_init = saved_init;
         if let Some(e) = els {
             self.inspect(&o, s);
             let ok = self.branch();
             self.super_scope = saved_super;
-            if let Err(err) = self.effect(e) {
-                self.pop_stmt_temps(s);
-                return Err(err);
-            }
+            self.effect(e)?;
             self.unreachable();
             self.enter(ok);
             self.super_scope = cur_super;
         }
-        let r = self.bind_pat(pat, o, true);
-        self.super_scope = saved_super;
-        self.pop_stmt_temps(s);
-        r
+        self.bind_pat(pat, o, true)
     }
 
     /// A shallow read of a scrutinee place (its discriminant).
@@ -779,7 +753,10 @@ impl B<'_, '_> {
         let ref_iter = matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
             && matches!(self.cx.tys.kind(pty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT);
         let it = self.val_node(iter)?;
-        let split_iter = !ref_iter && (self.shared.is_split_iter_adapter(self.cx, iter_ty) || self.is_split_iter_val(it));
+        let is_split_fut_iter = self.is_split_future_iter_val(it);
+        let split_iter = !ref_iter
+            && !is_split_fut_iter
+            && (self.shared.is_split_iter_adapter(self.cx, iter_ty) || self.is_split_iter_val(it));
         let inner_only_iter = !ref_iter
             && !split_iter
             && self.cx.tys.kind(iter_ty) == concorde_ty::consts::tk::ADT

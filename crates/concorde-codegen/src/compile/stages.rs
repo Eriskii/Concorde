@@ -65,14 +65,45 @@ pub(super) struct Bufs<'a> {
     pub(super) op_live: &'a GpuBuffer<u32>,
     /// Per-op block/function start bitset (`n_ops.div_ceil(32)` u32s) gating store-to-load forwarding.
     pub(super) block_head: &'a GpuBuffer<u32>,
+    /// Per-op selective far-call bitset (`n_ops.div_ceil(32)` u32s) when `far_mode == 4`, else 1 dummy word.
+    pub(super) far_bits: &'a GpuBuffer<u32>,
     pub(super) strip: bool,
-    /// Promote near direct calls (`OP_CALL`/`OP_TAILCALL` `sub = 0`) to far `adrp`/`add`/`blr` (`sub = 1`).
-    pub(super) far_calls: bool,
+    /// Far-call promotion flags: `0` = none, `2` = global all-far, `4` = selective per-op `far_bits`.
+    pub(super) far_mode: u32,
     /// Upper bound on the number of 4 KiB pages of the output; the SHA stage launches this many threads.
     pub(super) out_pages: usize,
 }
 
 impl Backend {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_mark_far_range(
+        &self,
+        ctx: &MetalContext,
+        ops: &GpuBuffer<crate::ir::Op>,
+        op_off: &GpuBuffer<u32>,
+        func_first: &GpuBuffer<u32>,
+        op_live: &GpuBuffer<u32>,
+        far_bits: &GpuBuffer<u32>,
+        n_ops: usize,
+        n_funcs: usize,
+        safe_reach: u32,
+        strip: bool,
+        base_wid: usize,
+        count_wids: usize,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_mark_far");
+        b.bind_pipeline(p);
+        b.set_buffer(0, ops);
+        b.set_buffer(1, op_off);
+        b.set_buffer(2, func_first);
+        b.set_buffer(3, op_live);
+        b.set_buffer(4, far_bits);
+        b.set_bytes(5, &[n_ops as u32, n_funcs as u32, safe_reach, strip as u32]);
+        b.set_bytes(6, &(base_wid as u32));
+        b.dispatch_threads(count_wids, tg(p));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_measure_range(
         &self,
@@ -82,23 +113,28 @@ impl Backend {
         status: &GpuBuffer<u32>,
         op_live: &GpuBuffer<u32>,
         block_head: &GpuBuffer<u32>,
+        block_first: &GpuBuffer<u32>,
+        far_bits: &GpuBuffer<u32>,
         n_ops: usize,
+        n_blocks: usize,
         strip: bool,
-        far_calls: bool,
+        far_mode: u32,
         base_gid: usize,
         count: usize,
         b: &CommandBatch,
     ) {
-        let flags = (strip as u32) | ((far_calls as u32) << 1);
+        let flags = (strip as u32) | far_mode;
         let p = ctx.pipeline("cg_measure");
         b.bind_pipeline(p);
         b.set_buffer(0, ops);
         b.set_buffer(1, &self.stencils);
         b.set_buffer(2, sizes);
         b.set_buffer(3, status);
-        b.set_bytes(4, &[n_ops as u32, flags, base_gid as u32, 0u32]);
+        b.set_bytes(4, &[n_ops as u32, flags, base_gid as u32, n_blocks as u32]);
         b.set_buffer(5, op_live);
         b.set_buffer(6, block_head);
+        b.set_buffer(7, block_first);
+        b.set_buffer(8, far_bits);
         b.dispatch_threads(count, tg(p));
     }
 
@@ -113,13 +149,32 @@ impl Backend {
         status: &GpuBuffer<u32>,
         op_live: &GpuBuffer<u32>,
         block_head: &GpuBuffer<u32>,
+        block_first: &GpuBuffer<u32>,
+        far_bits: &GpuBuffer<u32>,
         n_ops: usize,
         n_scan: usize,
+        n_blocks: usize,
         strip: bool,
-        far_calls: bool,
+        far_mode: u32,
         b: &CommandBatch,
     ) -> Result<(), String> {
-        self.encode_measure_range(ctx, ops, sizes, status, op_live, block_head, n_ops, strip, far_calls, 0, n_ops, b);
+        self.encode_measure_range(
+            ctx,
+            ops,
+            sizes,
+            status,
+            op_live,
+            block_head,
+            block_first,
+            far_bits,
+            n_ops,
+            n_blocks,
+            strip,
+            far_mode,
+            0,
+            n_ops,
+            b,
+        );
         concorde_gpu::scan::encode_scan_u32_total(ctx, b, sizes, op_off, total, n_scan)
     }
 
@@ -150,7 +205,7 @@ impl Backend {
         count: usize,
         b: &CommandBatch,
     ) {
-        let flags = (x.strip as u32) | ((x.far_calls as u32) << 1);
+        let flags = (x.strip as u32) | x.far_mode;
         let p = ctx.pipeline("cg_emit");
         b.bind_pipeline(p);
         b.set_buffer(0, x.ops);
@@ -165,6 +220,7 @@ impl Backend {
         b.set_buffer(9, x.op_live);
         b.set_buffer(10, x.block_head);
         b.set_bytes(11, &(base_gid as u32));
+        b.set_buffer(12, x.far_bits);
         b.dispatch_threads(count, tg(p));
     }
 
@@ -252,7 +308,21 @@ impl Backend {
         match stage {
             Stage::Measure => {
                 self.encode_measure_range(
-                    ctx, x.ops, x.sizes, x.status, x.op_live, x.block_head, n, x.strip, x.far_calls, 0, n, b,
+                    ctx,
+                    x.ops,
+                    x.sizes,
+                    x.status,
+                    x.op_live,
+                    x.block_head,
+                    x.block_first,
+                    x.far_bits,
+                    n,
+                    x.n_blocks,
+                    x.strip,
+                    x.far_mode,
+                    0,
+                    n,
+                    b,
                 );
             }
             Stage::Scan => {
@@ -358,6 +428,6 @@ pub(super) fn worst_ms(
         + x.out_pages as u64 * 66
         + x.n_relocs as u64 * 3
         + x.n_unwind as u64 * 12;
-    let longest = ((max_copy >> 5) as u64 + 7).max(5 + stencil_steps) + 66 + 6 * 8 + 12;
+    let longest = (max_copy as u64).max(5 + stencil_steps) + 66 + 6 * 8 + 12;
     steps_ms(steps, longest)
 }

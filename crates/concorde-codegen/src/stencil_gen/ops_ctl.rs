@@ -24,15 +24,23 @@ pub fn define(g: &mut Gen) {
         a.cbz_skip(nz, 0, 2);
         a.b_hole(S_BLOCK_B);
         g.def(code, TY_I8, 0, a);
+        // Short 19-bit variant (`sub = 4`, +-1 MiB): single `cbnz`/`cbz w0, target`.
+        let mut a = Asm::new();
+        a.ld(0, Ext::Zero, 0, SP, S_A);
+        a.cbz_hole(!nz, 0, S_BLOCK_B);
+        g.def(code, TY_I8, 4, a);
     }
     // Hardware-`NZCV` overflow branch paired immediately after `OP_ADDOVF_*`/`OP_SUBOVF_*` (`sub = 2|3`):
     // `sub = 0` unsigned add (`HS` -> skip `LO`), `sub = 1` unsigned sub (`LO` -> skip `HS`),
-    // `sub = 2` signed add/sub (`VS` -> skip `VC`).
-    for (sub, skip_cond) in [(0u8, LO), (1u8, HS), (2u8, VC)] {
+    // `sub = 2` signed add/sub (`VS` -> skip `VC`); `sub = 4|5|6` are their 1-word `K_B19` twins.
+    for (sub, skip_cond, take_cond) in [(0u8, LO, HS), (1u8, HS, LO), (2u8, VC, VS)] {
         let mut a = Asm::new();
         a.b_cond_skip(skip_cond, 2);
         a.b_hole(S_BLOCK_B);
         g.def(OP_BR_OVF, TY_I8, sub, a);
+        let mut a = Asm::new();
+        a.b_cond_hole(take_cond, S_BLOCK_B);
+        g.def(OP_BR_OVF, TY_I8, sub | 4, a);
     }
     for (i, code) in [OP_JMP_EQ, OP_JMP_NE, OP_JMP_ULT, OP_JMP_ULE, OP_JMP_SLT, OP_JMP_SLE].into_iter().enumerate() {
         g.each_ty(code, &INT_TYS128, |ty, a| {
@@ -40,6 +48,12 @@ pub fn define(g: &mut Gen) {
             a.b_cond_skip(c ^ 1, 2);
             a.b_hole(S_BLOCK_D);
         });
+        for &ty in &INT_TYS128 {
+            let mut a = Asm::new();
+            let c = emit_cmp(&mut a, ty, i as u8);
+            a.b_cond_hole(c, S_BLOCK_D);
+            g.def(code, ty, 4, a);
+        }
         let imm_tys: &[u8] = if i < 4 { &CMP_IMM_UTYS } else { &INT_TYS };
         for &ty in imm_tys {
             let mut a = Asm::new();
@@ -47,6 +61,10 @@ pub fn define(g: &mut Gen) {
             a.b_cond_skip(c ^ 1, 2);
             a.b_hole(S_BLOCK_D);
             g.def(code, ty, 1, a);
+            let mut a = Asm::new();
+            let c = emit_cmp_imm(&mut a, ty, i as u8);
+            a.b_cond_hole(c, S_BLOCK_D);
+            g.def(code, ty, 5, a);
         }
     }
     let mut a = Asm::new();

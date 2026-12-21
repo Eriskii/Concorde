@@ -41,7 +41,10 @@ impl Expander {
 
     /// Expansions still waiting (no macro resolved yet for them).
     pub fn pending_calls(&self) -> usize {
-        self.pending.len() + self.derive_pending.len()
+        let pm = self.pm.as_ref().map_or(0, |p| {
+            p.held_calls.len() + p.held_derives.len() + p.pm_call_pending.len() + p.pm_derive_pending.len()
+        });
+        self.pending.len() + self.derive_pending.len() + pm
     }
 
     /// `resolve_call` of the nodes of `calls` that `take` takes (`None` for the others), on the pool for many.
@@ -266,24 +269,30 @@ impl Expander {
 
     /// One round on the CPU. Returns `None` when nothing was expandable.
     pub fn round(&mut self, syn: &mut dyn FragParser) -> Result<Option<RoundStats>, String> {
+        if self.quiescent_epoch == self.item_epoch {
+            return Ok(None);
+        }
+        let has_pm_parked = self.pm.as_ref().is_some_and(|p| !p.hold && !p.pm_derive_pending.is_empty());
         if self.pending.is_empty()
             && self.derive_pending.is_empty()
             && self.attr_pending.is_empty()
             && self.unlinked.is_empty()
+            && !has_pm_parked
         {
+            self.quiescent_epoch = self.item_epoch;
             return Ok(None);
         }
         let t0 = std::time::Instant::now();
         let calls = std::mem::take(&mut self.pending);
-        let derives = std::mem::take(&mut self.derive_pending);
+        let mut derives = std::mem::take(&mut self.derive_pending);
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
         // The doc comments of `macro_rules!` calls' arguments, as `#[doc = ..]` attributes: copies made before this
-        // round's outputs, so no copy sits in the range parsed below. Compute each live call's metadata, `has_docs`
-        // flag, and (when no attribute macros will mutate `dead` first) resolved macro id in one parallel pass.
+        // round's outputs, so no copy sits in the range parsed below. When no `macro_rules!` attribute rules can run
+        // ahead of `calls` (`no_rules_attrs`), compute call metadata, `has_docs`, and resolved macro id in one pass.
         let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
-        let no_attrs = self.attr_pending.is_empty();
-        let pre_held = if no_attrs { self.pm_held_items() } else { Default::default() };
-        if no_attrs {
+        let no_rules_attrs = self.attr_pending.is_empty() || self.attr_rule_names.is_empty();
+        let pre_held = if no_rules_attrs { self.pm_held_items() } else { Default::default() };
+        if no_rules_attrs && !calls.is_empty() {
             self.prescan_uses();
         }
         let n_calls = calls.len();
@@ -295,26 +304,25 @@ impl Expander {
             |memo, idx| {
                 let node = calls[idx];
                 if self.dead[node as usize] != 0 {
-                    return (None, false, None);
+                    return (None, false, false, None);
                 }
                 let meta = self.call_of_node(node);
                 let docs = meta.is_some_and(|call| {
                     !(held_from != u16::MAX && self.crate_of(node) >= held_from)
                         && self.has_docs(call.args.0, call.args.1)
                 });
-                let res = (no_attrs && !self.pm_in_held(node, &pre_held))
-                    .then(|| self.resolve_call_memo(node, memo))
-                    .flatten();
-                (meta, docs, res)
+                let is_held = no_rules_attrs && self.pm_in_held(node, &pre_held);
+                let res = (no_rules_attrs && !is_held).then(|| self.resolve_call_memo(node, memo)).flatten();
+                (meta, docs, is_held, res)
             },
         );
         let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
-        for (&node, &(meta, docs, pre)) in calls.iter().zip(&prepped) {
+        for (&node, &(meta, docs, is_held, pre)) in calls.iter().zip(&prepped) {
             if !docs {
                 continue;
             }
             let Some(call) = meta else { continue };
-            let m = if no_attrs && !self.pm_in_held(node, &pre_held) { pre } else { self.resolve_call(node) };
+            let m = if no_rules_attrs && !is_held { pre } else { self.resolve_call(node) };
             let Some(m) = m else { continue };
             let mut c = call;
             self.docs_as_attrs(m, &mut c);
@@ -330,26 +338,28 @@ impl Expander {
         // Attribute macros first (the items they consume expand nothing else): those of `macro_rules!` now, proc
         // macros' in the proc-macro turn below (`attrs.rs`).
         let mut pm_jobs: Vec<(u32, u32, Call)> = vec![];
-        self.expand_attrs(&mut outs, &mut st, false);
+        if !no_rules_attrs {
+            self.expand_attrs(&mut outs, &mut st, false);
+        }
         // The items they replaced take no derive any more (their expansions are recorded at the end of the round).
         let replaced: concorde_cpu::FxSet<u32> = outs.iter().map(|o| o.node).collect();
         // Proc macros (`crate::procmacro`) go last: a round expands them only when nothing else is left (so their
         // order does not depend on when the host comes up). Nothing inside an item an attribute macro will consume
         // expands before it.
-        let held = if no_attrs { pre_held } else { self.pm_held_items() };
+        let held = if no_rules_attrs { pre_held } else { self.pm_held_items() };
         let span = trace::span("expand: resolve calls");
-        let resolved = if no_attrs {
+        let resolved = if no_rules_attrs {
             None
         } else {
             self.prescan_uses();
             Some(self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held)))
         };
-        for (idx, (&node, &(meta, _, pre))) in calls.iter().zip(&prepped).enumerate() {
+        for (idx, (&node, &(meta, _, is_held, pre))) in calls.iter().zip(&prepped).enumerate() {
             let m = resolved.as_ref().map_or(pre, |r| r[idx]);
             if self.dead[node as usize] != 0 {
                 continue;
             }
-            if self.pm_in_held(node, &held) {
+            if if no_rules_attrs { is_held } else { self.pm_in_held(node, &held) } {
                 still.push(node);
                 continue;
             }
@@ -384,14 +394,23 @@ impl Expander {
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
         drop(span);
         let span = trace::span("expand: derives");
+        let can_park_pm = self.attr_rule_names.is_empty() && self.derive_rule_names.is_empty();
+        if !can_park_pm
+            && let Some(pm) = self.pm.as_mut()
+            && !pm.pm_derive_pending.is_empty()
+        {
+            let mut parked = std::mem::take(&mut pm.pm_derive_pending);
+            parked.append(&mut derives);
+            derives = parked;
+        }
         let (derives, mut derive_still): (Vec<u32>, Vec<u32>) = derives
             .into_iter()
             .filter(|&n| self.dead[n as usize] == 0 && !self.exp_of.contains_key(&n) && !replaced.contains(&n))
             .partition(|&n| !self.pm_in_held(n, &held));
-        let (derives, custom, pm_derives) = self.classify_derives(derives);
+        let (derives, custom, mut pm_derives) = self.classify_derives(derives);
         if !derives.is_empty() {
             let before = outs.len();
-            st.failed += self.derives_on_cpu(&derives, &mut outs);
+            st.failed += self.derives_on_cpu_builtin_only(&derives, &mut outs);
             st.derives += outs.len() - before;
         }
         if !custom.is_empty() {
@@ -400,15 +419,40 @@ impl Expander {
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
         drop(span);
         if self.pm.is_some() {
-            let pm_turn = outs.is_empty() && self.pm.as_ref().is_some_and(|p| !p.hold);
+            let pm_hold = self.pm.as_ref().is_some_and(|p| p.hold);
+            let pm_turn = outs.is_empty() && !pm_hold;
             if pm_turn {
+                let parked = std::mem::take(&mut self.pm.as_mut().unwrap().pm_derive_pending);
+                if !parked.is_empty() {
+                    let mut all_pm = Vec::with_capacity(parked.len() + pm_derives.len());
+                    for n in parked {
+                        if self.dead[n as usize] != 0 || self.exp_of.contains_key(&n) || replaced.contains(&n) {
+                            continue;
+                        }
+                        if self.pm_in_held(n, &held) {
+                            derive_still.push(n);
+                        } else {
+                            all_pm.push(n);
+                        }
+                    }
+                    all_pm.append(&mut pm_derives);
+                    pm_derives = all_pm;
+                }
                 let _span = trace::span("expand: proc macros");
                 // Attribute macros first (the items they consume expand nothing else), then calls, then derives
                 // (`procmacro/turn.rs`: on the hosts at once).
                 self.pm_turn(&pm_jobs, &pm_derives, &mut outs, &mut st);
             } else {
-                still.extend(pm_jobs.iter().map(|j| j.0));
-                derive_still.extend(pm_derives);
+                if can_park_pm && outs.is_empty() && pm_hold {
+                    self.pm.as_mut().unwrap().pm_call_pending.extend(pm_jobs.iter().map(|j| j.0));
+                } else {
+                    still.extend(pm_jobs.iter().map(|j| j.0));
+                }
+                if can_park_pm {
+                    self.pm.as_mut().unwrap().pm_derive_pending.extend(pm_derives);
+                } else {
+                    derive_still.extend(pm_derives);
+                }
             }
         }
         st.unresolved = still.len();
@@ -419,6 +463,9 @@ impl Expander {
         if outs.is_empty() {
             // The files of `mod name;` declarations the last round's outputs made: another round expands them.
             let loaded = self.load_macro_mods(syn)?;
+            if !loaded {
+                self.quiescent_epoch = self.item_epoch;
+            }
             self.stats.push(st.clone());
             return Ok(loaded.then_some(st));
         }

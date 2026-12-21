@@ -128,6 +128,8 @@ impl Expander {
         let mut ranges = ranges;
         let mut all_chunks: Vec<(usize, usize)> = vec![];
         let mut macro_nodes: Vec<u32> = vec![];
+        let initial_scan = self.renames_upto_is_zero();
+        let mut initial_uses: Vec<u32> = vec![];
         let mut linked_wave = false;
         while !ranges.is_empty() {
             self.dead.resize(self.arena.len(), 0);
@@ -143,7 +145,7 @@ impl Expander {
             let total_nodes: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
             // Fused cfg + classify + use-prescan pass: one memory sweep over the arena chunks. Any events whose nodes
             // (or derive attributes) are killed by this wave's `#[cfg]` results are filtered after `self.dead` updates.
-            let collect_uses = !linked_wave && ranges.len() == 1;
+            let collect_uses = initial_scan || (!linked_wave && ranges.len() == 1);
             let results: Vec<ScanResult> = if n < PAR_CHUNKS || total_nodes < PAR_CHUNKS * CHUNK {
                 chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses)).collect()
             } else {
@@ -169,32 +171,62 @@ impl Expander {
                     uses.extend(us);
                 }
             }
-            if collect_uses {
+            if initial_scan {
+                initial_uses.extend(uses);
+            } else if collect_uses {
                 let (lo, hi) = ranges[0];
+                if !uses.is_empty() {
+                    self.bump_item_epoch();
+                }
                 self.record_scanned_uses(lo, hi, uses);
             }
-            if linked_wave {
+            if linked_wave && !initial_scan {
                 self.note_linked_uses(&ranges);
+                self.bump_item_epoch();
             }
             if any_kills {
+                self.bump_item_epoch();
                 evs.retain(|&(i, ev)| {
                     self.dead[i as usize] == 0 && (!matches!(ev, Ev::Derive) || self.has_derive(i as usize))
                 });
             }
+            let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
+            let mut item_ev = false;
             for (i, ev) in evs {
                 match ev {
-                    Ev::Macro => macro_nodes.push(i),
+                    Ev::Macro => {
+                        macro_nodes.push(i);
+                        item_ev = true;
+                    }
                     // A call that was expanded already (chained, see `chain.rs`) has its expansion attached.
                     Ev::Call => {
                         if !self.exp_of.contains_key(&i) {
-                            self.pending.push(i);
+                            if held_from != u16::MAX && self.crate_of(i) >= held_from {
+                                self.pm.as_mut().unwrap().held_calls.push(i);
+                            } else {
+                                self.pending.push(i);
+                                item_ev = true;
+                            }
                         }
                     }
                     Ev::Body => self.body_pending.push(i),
-                    Ev::Derive => self.derive_pending.push(i),
-                    Ev::Link => self.link_mod(i as usize),
+                    Ev::Derive => {
+                        if held_from != u16::MAX && self.crate_of(i) >= held_from {
+                            self.pm.as_mut().unwrap().held_derives.push(i);
+                        } else {
+                            self.derive_pending.push(i);
+                            item_ev = true;
+                        }
+                    }
+                    Ev::Link => {
+                        self.link_mod(i as usize);
+                        item_ev = true;
+                    }
                     Ev::Invis => self.arena.head[i as usize] |= crate::arena::F_PAREN_INVISIBLE << 16,
                 }
+            }
+            if item_ev {
+                self.bump_item_epoch();
             }
             all_chunks.extend_from_slice(&chunks);
             ranges = std::mem::take(&mut self.linked)
@@ -202,6 +234,12 @@ impl Expander {
                 .map(|f| (f as usize, self.arena.end(f as usize)))
                 .collect();
             linked_wave = true;
+        }
+        if initial_scan {
+            if !initial_uses.is_empty() {
+                self.bump_item_epoch();
+            }
+            self.record_initial_uses(self.arena.len(), initial_uses);
         }
         // Compile all macro definitions discovered across every wave in one parallel batch (before `attr_scan`),
         // committing them in exact wave/node order.

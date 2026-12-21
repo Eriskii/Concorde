@@ -48,12 +48,24 @@ impl Fx<'_, '_, '_> {
         Ok((self.call_def(def, vec![], args, ret)?, ret))
     }
 
-    /// The `f128` float intrinsics (`sqrtf128`, `floorf128`, .., `powif128`) as libm's and compiler_builtins' functions.
+    /// The `f128` float intrinsics (both `1.99` `sqrtf128`..`powif128` and `1.101+` generic `sqrt<f128>`..`powi<f128>`
+    /// forms) as libm's and compiler_builtins' functions.
     pub fn intrinsic_f128(&mut self, name: &str, vals: &[(V, u32)]) -> R<Option<V>> {
         let f = match name {
             "sqrtf128" | "floorf128" | "ceilf128" | "truncf128" | "roundf128" | "fmaf128" => name,
             "round_ties_even_f128" => "roundevenf128",
             "powif128" => "__powitf2",
+            _ if vals.first().is_some_and(|&(_, t)| self.is_f128(t)) => match name {
+                "sqrt" => "sqrtf128",
+                "floor" => "floorf128",
+                "ceil" => "ceilf128",
+                "trunc" => "truncf128",
+                "round" => "roundf128",
+                "fma" | "fmuladd" => "fmaf128",
+                "round_ties_even" => "roundevenf128",
+                "powi" => "__powitf2",
+                _ => return Ok(None),
+            },
             _ => return Ok(None),
         };
         Ok(Some(self.soft(f, vals.to_vec())?.0))

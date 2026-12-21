@@ -57,6 +57,28 @@ fn every_stencil_matches_clang_assembly() {
         }
     }
     assert_eq!(bad, 0);
+
+    // Every stencil marked `CAN_PATCH_RD` (`info1` bit 29) must write `w0` or `x0` as its sole destination operand
+    // (never `str`, `cmp`, `movk`, `ccmp`, etc.), guaranteeing `words[nw - 2] | rd` redirects the result cleanly.
+    let (blob, _) = serialize(&t);
+    let info_off = blob[table::H_INFO] as usize;
+    let mut patchable = 0usize;
+    for (i, s) in t.stencils.iter().enumerate() {
+        let info1 = blob[info_off + 2 * i + 1];
+        if ((info1 >> 29) & 1) != 0 {
+            let line = &s.text[s.words.len() - 2];
+            let mut parts = line.split_whitespace();
+            let mn = parts.next().unwrap_or("");
+            let dst = parts.next().unwrap_or("");
+            assert!(
+                matches!(dst, "w0," | "x0,") && !matches!(mn, "str" | "strb" | "strh" | "movk" | "bfm" | "bfi" | "bfxil" | "cmp" | "ccmp" | "ccmn"),
+                "CAN_PATCH_RD set on non-pure-r0-dest instruction `{line}` (stencil {i})"
+            );
+            assert_eq!(s.words[s.words.len() - 2] & 31, 0, "CAN_PATCH_RD word Rd != 0 for `{line}`");
+            patchable += 1;
+        }
+    }
+    assert!(patchable >= 150, "expected >= 150 CAN_PATCH_RD stencils, got {patchable}");
 }
 
 #[test]
@@ -68,4 +90,11 @@ fn table_is_sane() {
     for (&code, name) in [(&OP_ADD, "add"), (&OP_CALL, "call"), (&OP_PROLOGUE, "prologue")] {
         assert!(t.max_words[code as usize] > 0, "{name}");
     }
+    let max_op_words = (t.max_words.iter().copied().max().unwrap() as u32 + 1).max(20);
+    assert!(
+        crate::ir::SHORT_BR_OPS * max_op_words < (1 << 18),
+        "SHORT_BR_OPS={} * max_op_words={} must stay strictly below +-1 MiB K_B19 limit (262144 words)",
+        crate::ir::SHORT_BR_OPS,
+        max_op_words
+    );
 }

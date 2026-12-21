@@ -1049,7 +1049,14 @@ impl Fx<'_, '_, '_> {
         } else {
             max_depth
         };
-        if self.inline_env_blocked(depth, d, vals.len()) || depth >= eff_max_depth || self.tb.body.kind.len() > max_caller {
+        // Cap accumulated caller IR ops so unrolled loops (e.g. `sha256::unroll::compress_block`) do not blow past
+        // `NORMAL_MAX_OPS` (disabling peephole) and direct slot reach into multi-hundred-KiB functions.
+        let max_caller_ops = if self.cx.is_pm_host || policy.inline_attr_tier >= 2 { 16384 } else { 3500 };
+        if self.inline_env_blocked(depth, d, vals.len())
+            || depth >= eff_max_depth
+            || self.tb.body.kind.len() > max_caller
+            || self.b.m.n_ops.saturating_sub(self.b.first_op()) >= max_caller_ops
+        {
             return Ok(None);
         }
         let _ = self.cx.item_attr(d, "inline");

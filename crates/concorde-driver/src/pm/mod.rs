@@ -6,6 +6,7 @@
 
 pub mod host;
 pub mod hosts;
+mod scan;
 pub mod share;
 
 use crate::libs::{Graph, Manifest};
@@ -42,8 +43,37 @@ pub fn is_pm(m: &Manifest) -> bool {
     m.crate_type == "proc-macro"
 }
 
-fn decl_sigs(decls: &[(u32, PmDecl)]) -> Vec<(u32, u8, String)> {
-    decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone())).collect()
+type DeclSig = (u32, u8, String, Vec<String>);
+
+fn decl_sigs(decls: &[(u32, PmDecl)]) -> Vec<DeclSig> {
+    decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone(), d.attrs.clone())).collect()
+}
+
+/// Slices the macro host's dependency graph directly from the already-parsed program `graph` (rooted at `pms`),
+/// avoiding redundant disk reads, `canonicalize` syscalls, and manifest re-parsing for every host crate.
+pub(super) fn slice_host_graph(graph: &Graph, pms: &[usize]) -> Graph {
+    let n = graph.libs.len();
+    let mut remap: Vec<Option<usize>> = vec![None; n];
+    let mut out = Graph::default();
+    fn visit(graph: &Graph, i: usize, remap: &mut [Option<usize>], out: &mut Graph) -> usize {
+        if let Some(id) = remap[i] {
+            return id;
+        }
+        let id = out.libs.len();
+        remap[i] = Some(id);
+        out.libs.push(graph.libs[i].clone());
+        out.deps.push(Vec::new());
+        out.paths.push(graph.paths[i].clone());
+        let deps: Vec<(String, usize)> =
+            graph.deps[i].iter().map(|(name, d)| (name.clone(), visit(graph, *d, remap, out))).collect();
+        out.deps[id] = deps;
+        id
+    }
+    for (j, &i) in pms.iter().enumerate() {
+        let id = visit(graph, i, &mut remap, &mut out);
+        out.user.push((alias(j), id));
+    }
+    out
 }
 
 /// A directory of the build's own (host sources, host executable, stub roots), removed with it.
@@ -150,8 +180,8 @@ struct Shared {
     host_ms: Mutex<f64>,
     /// Microseconds the program's invocations waited for the host to run.
     waited_us: std::sync::atomic::AtomicU64,
-    /// The macros as the host's build listed them (`(crate, kind, name)`), which the running host must list too.
-    listed: std::sync::OnceLock<Vec<(u32, u8, String)>>,
+    /// The macros as the host's build listed them (`(crate, kind, name, attrs)`), which the running host must list too.
+    listed: std::sync::OnceLock<Vec<DeclSig>>,
     /// An invocation may wait for the host to come up (it is built on another thread). In a shared world
     /// (`share.rs`) this starts `false` until `start_thread` spawns after the host executable is written, so an
     /// invocation before the handoff fails immediately instead of hanging forever.
@@ -325,6 +355,197 @@ fn configure_standalone_host(host: &mut Cfg, pm_debug: bool) {
     configure_host_opt(host, pm_debug, true);
 }
 
+/// Canonical bridge method names in the 1.99.1 `with_api!` order (`pm/server/methods.rs` IDs `0..=31`).
+const CANON_BRIDGE_METHODS: &[&str] = &[
+    "injected_env_var",
+    "track_env_var",
+    "track_path",
+    "literal_from_str",
+    "emit_diagnostic",
+    "ts_drop",
+    "ts_clone",
+    "ts_is_empty",
+    "ts_expand_expr",
+    "ts_from_str",
+    "ts_to_string",
+    "ts_from_token_tree",
+    "ts_concat_trees",
+    "ts_concat_streams",
+    "ts_into_trees",
+    "span_debug",
+    "span_parent",
+    "span_source",
+    "span_byte_range",
+    "span_start",
+    "span_end",
+    "span_line",
+    "span_column",
+    "span_file",
+    "span_local_file",
+    "span_join",
+    "span_subspan",
+    "span_resolved_at",
+    "span_source_text",
+    "span_save_span",
+    "span_recover_proc_macro_span",
+    "symbol_normalize_and_validate_ident",
+];
+
+/// Extracts the ordered `fn <name>(` method list inside `macro_rules! with_api { ... }` from a sysroot's
+/// `library/proc_macro/src/bridge/mod.rs`, stripping `//` and nested `/* ... */` comments first so doc-comment
+/// examples above the macro are ignored.
+fn parse_bridge_api_methods(src: &str) -> Vec<String> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut clean = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < n && b[i] != b'\n' {
+                clean.push(b' ');
+                i += 1;
+            }
+        } else if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            clean.extend_from_slice(b"  ");
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    clean.extend_from_slice(b"  ");
+                    i += 2;
+                } else if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    clean.extend_from_slice(b"  ");
+                    i += 2;
+                } else {
+                    clean.push(b' ');
+                    i += 1;
+                }
+            }
+        } else {
+            clean.push(b[i]);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8_lossy(&clean);
+    let cb = s.as_bytes();
+    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut pos = 0;
+    let body_start = loop {
+        let Some(rel) = s[pos..].find("macro_rules!") else { return Vec::new() };
+        let at = pos + rel;
+        let after_mr = at + "macro_rules!".len();
+        if at == 0 || !is_id(cb[at - 1]) {
+            let mut p = after_mr;
+            while p < cb.len() && cb[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let id_start = p;
+            while p < cb.len() && is_id(cb[p]) {
+                p += 1;
+            }
+            if &s[id_start..p] == "with_api" {
+                while p < cb.len() && cb[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if cb.get(p) == Some(&b'{') {
+                    break p;
+                }
+            }
+        }
+        pos = after_mr;
+    };
+    let mut depth = 0usize;
+    let mut body_end = body_start;
+    for (off, &ch) in cb[body_start..].iter().enumerate() {
+        match ch {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    body_end = body_start + off;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = &cb[body_start..body_end];
+    let mut methods = Vec::new();
+    let mut k = 0;
+    while k < body.len() {
+        if is_id(body[k]) {
+            let start = k;
+            while k < body.len() && is_id(body[k]) {
+                k += 1;
+            }
+            if &body[start..k] == b"fn" {
+                let mut p = k;
+                while p < body.len() && body[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                let name_start = p;
+                while p < body.len() && is_id(body[p]) {
+                    p += 1;
+                }
+                let mut q = p;
+                while q < body.len() && body[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if name_start < p && body.get(q) == Some(&b'(') {
+                    methods.push(String::from_utf8_lossy(&body[name_start..p]).into_owned());
+                    k = q;
+                }
+            }
+        } else {
+            k += 1;
+        }
+    }
+    methods
+}
+
+/// Maps wire `ApiTags` indices (order of `with_api!` in the active sysroot) to canonical IDs (`0..=31`, or `u8::MAX`
+/// for unknown methods). Falls back to the 1.99.1 layout (`0..32`) when `methods` is empty.
+fn wire_to_canon(methods: &[String]) -> Vec<u8> {
+    if methods.is_empty() {
+        return (0..CANON_BRIDGE_METHODS.len() as u8).collect();
+    }
+    methods
+        .iter()
+        .map(|name| CANON_BRIDGE_METHODS.iter().position(|&c| c == name).map_or(u8::MAX, |idx| idx as u8))
+        .collect()
+}
+
+/// Renders `server/abi.rs` for the active sysroot's `proc_macro::bridge::ApiTags` wire layout.
+fn render_bridge_abi(methods: &[String]) -> String {
+    let table = wire_to_canon(methods);
+    let mut s = String::from(
+        "//! Generated from the active sysroot's `library/proc_macro/src/bridge/mod.rs` (`with_api!`).\n\
+         pub const WIRE_TO_CANON: &[u8] = &[",
+    );
+    for (i, v) in table.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&v.to_string());
+    }
+    s.push_str("];\n");
+    s
+}
+
+/// Reads `<sysroot>/lib/rustlib/src/rust/library/proc_macro/src/bridge/mod.rs` and generates `server/abi.rs`.
+fn generate_bridge_abi(sysroot: Option<&str>) -> String {
+    let methods = crate::sysroot::library_paths(sysroot)
+        .ok()
+        .and_then(|(lib_dir, _)| {
+            std::fs::read_to_string(Path::new(&lib_dir).join("proc_macro/src/bridge/mod.rs")).ok()
+        })
+        .map(|src| parse_bridge_api_methods(&src))
+        .unwrap_or_default();
+    render_bridge_abi(&methods)
+}
+
 /// A macro host's sources, written to a scratch directory of the build's own: the server and a root that links the
 /// proc-macro crates `pms` of `graph` (`alias(j)` each) and serves their macros; with the host's build settings (the
 /// executable in the directory; `decls`: where its front sends the macro list). Returns the directory, the root and
@@ -342,6 +563,7 @@ fn host_sources(
     for (f, text) in SERVER {
         write(&dir.join(f), text)?;
     }
+    write(&dir.join("server/abi.rs"), &generate_bridge_abi(cfg.sysroot.as_deref()))?;
     let root = dir.join("host.rs");
     write(&root, &host_root(pms.len()))?;
     let externs = pms.iter().enumerate().map(|(j, &i)| (alias(j), Some(graph.paths[i].to_string_lossy().into_owned())));
@@ -351,6 +573,7 @@ fn host_sources(
         // Proc-macro hosts always compile and execute natively on the Apple Silicon macOS host, even when
         // cross-compiling a target binary with `--target`.
         target: concorde_load::TargetSpec::HOST,
+        sysroot: cfg.sysroot.clone(),
         timings: std::env::var_os("CONCORDE_PM_TIMINGS").is_some(),
         debug_assertions: false,
         ub_checks: false,
@@ -373,22 +596,34 @@ fn host_sources(
 }
 
 /// Starts building the macro host of `graph`'s proc-macro crates `pms` (`used`) on a thread of its own (it is started
-/// when built), and turns `graph` into the build's own as soon as the host's build has listed the macros (after its
-/// item rounds): each of them a stub crate, the libraries only they need left out. The build then runs beside the
-/// host's; its invocations wait for the host (`Pending`).
+/// when built), and turns `graph` into the build's own as soon as the macros are listed (either immediately via
+/// `static_scan_decls` for plain `#[proc_macro*]` crate roots, or from the host build's front end after its item
+/// rounds): each of them a stub crate, the libraries only they need left out. The build then runs beside the host's;
+/// its invocations wait for the host (`Pending`).
 pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Result<Prepared, String> {
     let t = Instant::now();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (scratch, _, mut host_cfg) = host_sources(cfg, graph, pms, Some(tx))?;
+    let host_graph = slice_host_graph(graph, pms);
+    let static_listed = scan::scan_decls(graph, pms);
+    let (tx, rx) = if static_listed.is_some() {
+        (None, None)
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Some(tx), Some(rx))
+    };
+    let (scratch, _, mut host_cfg) = host_sources(cfg, graph, pms, tx)?;
     configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
     let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     // The host's files as its panic locations name them: under `concorde_pm_host/` (as a shared world's host,
     // `share.rs`), not the scratch directory, whose name changes from run to run (with it the host's executable).
     host_cfg.remap = vec![(format!("{}/", dir.display()), "concorde_pm_host/".into())];
     let shared = Arc::new(Shared::new(true));
+    if let Some(l) = &static_listed {
+        let _ = shared.listed.set(decl_sigs(l));
+    }
     let (sh, env) = (shared.clone(), cfg.env_set.clone());
-    let user_root = std::fs::canonicalize(&cfg.file).unwrap_or_else(|_| PathBuf::from(&cfg.file));
-    let crate_envs = hosts::CrateEnvs::from_graph(cfg, &user_root, graph);
+    // Compute `CrateEnvs::from_graph` after spawning the host build thread so canonicalizing 250-400 crate paths
+    // overlaps with host front-end startup (0 ms added to host spawn latency).
+    let (env_tx, env_rx) = std::sync::mpsc::sync_channel::<hosts::CrateEnvs>(1);
     // The host's build runs on a thread of its own, with the driver thread's stack (`main.rs`).
     std::thread::Builder::new()
         .name("proc-macro host build".into())
@@ -398,14 +633,16 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             let th = Instant::now();
             let mut cfg = host_cfg;
             // A panic of the build fails it as an error does (the program's build waits for this thread's answer).
-            let built =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::pipeline::build_host(&cfg, t0)));
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::pipeline::build_host(&cfg, Some(host_graph), t0)
+            }));
             let r = match built {
                 Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}")),
                 Err(p) => {
                     Err(format!("building the proc-macro host: the compiler panicked: {}", crate::panic_message(&p)))
                 }
             };
+            let crate_envs = env_rx.recv().unwrap_or_default();
             let r = r.and_then(|_| hosts::Hosts::start(&exe, &env, crate_envs)).and_then(|h| {
                 match sh.listed.get() {
                     Some(l) if *l != decl_sigs(h.decls()) => Err("the proc-macro host lists other macros than its build".into()),
@@ -422,15 +659,20 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             sh.ready.notify_all();
         })
         .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
-    // The program's build starts from the host build's list of the macros.
-    let listed = match rx.recv() {
-        Ok(l) => l,
-        Err(_) => {
-            return match &*shared.wait() {
-                State::Failed(e) => Err(e.clone()),
-                _ => Err("building the proc-macro host: it listed no macros".into()),
-            };
-        }
+    let user_root = std::fs::canonicalize(&cfg.file).unwrap_or_else(|_| PathBuf::from(&cfg.file));
+    let _ = env_tx.send(hosts::CrateEnvs::from_graph(cfg, &user_root, graph));
+    // The program's build starts from the static scan (instant) or the host build's list of the macros.
+    let listed = match static_listed {
+        Some(l) => l,
+        None => match rx.expect("channel").recv() {
+            Ok(l) => l,
+            Err(_) => {
+                return match &*shared.wait() {
+                    State::Failed(e) => Err(e.clone()),
+                    _ => Err("building the proc-macro host: it listed no macros".into()),
+                };
+            }
+        },
     };
     let list_ms = t.elapsed().as_secs_f64() * 1e3;
     let _ = shared.listed.set(decl_sigs(&listed));
@@ -505,6 +747,11 @@ fn prune(g: &mut Graph) -> Vec<Option<usize>> {
     g.user = fix(&old.user);
     remap
 }
+
+#[cfg(test)]
+#[allow(warnings)]
+#[path = "../../pm/server/bridge.rs"]
+mod bridge;
 
 #[cfg(test)]
 #[allow(warnings)]
@@ -833,5 +1080,239 @@ mod tests {
         assert!(!should_strip_host_syms(false, Some("full")));
         assert!(!should_strip_host_syms(true, None));
         assert!(!should_strip_host_syms(true, Some("0")));
+    }
+
+    #[test]
+    fn static_scan_pm_decls_extracts_plain_and_bails_on_dynamic() {
+        let cfgs = vec!["feature=full".to_string()];
+        let src = r##"
+            #![allow(unused)]
+            extern crate proc_macro;
+            use proc_macro::TokenStream;
+            /* nested /* comment with #[proc_macro] */ */
+            const MAGIC: &str = "#[proc_macro] pub fn fake() {}";
+            const RAW: &str = r#"#[proc_macro] pub fn fake2() {}"#;
+            const CH: char = '{';
+            macro_rules! helper { () => {}; }
+            const fn helper_const() -> usize { 1 }
+
+            /// doc comment
+            #[proc_macro_derive(MyDerive, attributes(foo, bar,))]
+            pub fn my_derive(input: TokenStream) -> TokenStream { input }
+
+            #[cfg(feature = "full")]
+            #[proc_macro_attribute]
+            pub fn my_attr(_a: TokenStream, i: TokenStream) -> TokenStream { i }
+
+            #[cfg(feature = "disabled")]
+            #[proc_macro]
+            pub fn gated_off(i: TokenStream) -> TokenStream { i }
+
+            #[cfg(false)]
+            compile_error!("unreachable");
+
+            #[proc_macro]
+            pub fn r#match(i: TokenStream) -> TokenStream { i }
+        "##;
+        use concorde_expand::procmacro::{ATTR, BANG, DERIVE};
+        assert_eq!(
+            scan::scan_crate(src, &cfgs, &[]),
+            Some(vec![
+                (DERIVE, "MyDerive".into(), vec!["foo".into(), "bar".into()]),
+                (ATTR, "my_attr".into(), vec![]),
+                (BANG, "match".into(), vec![]),
+            ])
+        );
+
+        // `synstructure::decl_derive!`, bare `#[proc_macro_hack]`, and `#[darling(...)]` on structs are recognized ONLY
+        // when the crate actually links the corresponding dependency, and round-0 items precede macro-expanded items.
+        let syn_src = r#"
+            use synstructure::decl_derive;
+            decl_derive!([StableHash, attributes(stable_hash)] => stable_hash::derive);
+            #[cfg(feature = "disabled")]
+            synstructure::decl_derive!([Skipped] => skip_fn);
+            #[proc_macro]
+            pub fn late_bang(i: TokenStream) -> TokenStream { i }
+            decl_derive! { [PrintAttribute] => print_attr }
+        "#;
+        assert_eq!(scan::scan_crate(syn_src, &cfgs, &[]), None);
+        assert_eq!(
+            scan::scan_crate(syn_src, &cfgs, &["synstructure"]),
+            Some(vec![
+                (BANG, "late_bang".into(), vec![]),
+                (DERIVE, "StableHash".into(), vec!["stable_hash".into()]),
+                (DERIVE, "PrintAttribute".into(), vec![]),
+            ])
+        );
+
+        let hack_src = "#[proc_macro_hack] pub fn langid(x: T) -> T { x }";
+        assert_eq!(scan::scan_crate(hack_src, &cfgs, &[]), None);
+        assert_eq!(
+            scan::scan_crate(hack_src, &cfgs, &["proc_macro_hack"]),
+            Some(vec![
+                (DERIVE, "_proc_macro_hack_langid".into(), vec![]),
+                (BANG, "proc_macro_hack_langid".into(), vec![]),
+            ])
+        );
+
+        let darling_src = r#"
+            #[derive(FromDeriveInput)]
+            #[darling(attributes(setters))]
+            struct Opts { x: bool }
+            #[proc_macro_derive(Setters, attributes(setters))]
+            pub fn derive_setters(x: T) -> T { x }
+        "#;
+        assert_eq!(scan::scan_crate(darling_src, &cfgs, &[]), None);
+        assert_eq!(
+            scan::scan_crate(darling_src, &cfgs, &["darling"]),
+            Some(vec![(DERIVE, "Setters".into(), vec!["setters".into()])])
+        );
+        assert_eq!(
+            scan::scan_crate("#[darling(a)] pub fn not_struct(x: T) -> T { x }", &cfgs, &["darling"]),
+            None
+        );
+
+        // `#[cfg_attr(pred, proc_macro_derive(...))]` evaluates `pred` cleanly and bails on unknown predicates.
+        let cfg_attr_src = r#"
+            #[cfg_attr(not(feature = "full"), proc_macro_derive(DeriveWhere, attributes(derive_where)))]
+            #[cfg_attr(feature = "full", proc_macro_derive(DeriveWhere, attributes(derive_where, serde)))]
+            pub fn derive_where_actual(x: T) -> T { x }
+        "#;
+        assert_eq!(
+            scan::scan_crate(cfg_attr_src, &cfgs, &[]),
+            Some(vec![(DERIVE, "DeriveWhere".into(), vec!["derive_where".into(), "serde".into()])])
+        );
+        assert_eq!(
+            scan::scan_crate(cfg_attr_src, &[], &[]),
+            Some(vec![(DERIVE, "DeriveWhere".into(), vec!["derive_where".into()])])
+        );
+
+        // Must conservatively bail out (`None`) on top-level macro invocations, unknown attr macros, or unknown `cfg`.
+        for dynamic in [
+            "include!(\"gen.rs\"); #[proc_macro] pub fn a(x: T) -> T { x }",
+            "decl_derive!([Foo] => foo_impl);",
+            "#[proc_macro_hack] pub fn langid(x: T) -> T { x }",
+            "#[proc_macro_hack(only_hack_old_rustc)] pub fn langid(x: T) -> T { x }",
+            "#[manyhow] pub fn attr(x: T) -> T { x }",
+            "#[cfg_attr(unknown_pred(a), proc_macro)] pub fn a(x: T) -> T { x }",
+            "#[cfg_attr(feature = \"full\", manyhow)] pub fn a(x: T) -> T { x }",
+            "#[cfg(unknown_pred(a, b))] #[proc_macro] pub fn a(x: T) -> T { x }",
+        ] {
+            assert_eq!(scan::scan_crate(dynamic, &cfgs, &[]), None, "expected bail-out for: {dynamic}");
+        }
+    }
+
+    #[test]
+    fn bridge_abi_adapts_to_1_99_and_1_100_nightly_layouts_and_catches_server_panics() {
+        // 1. Stable 1.99.1 layout (32 methods, starts with `injected_env_var`, doc-comment `fn` examples ignored).
+        let src_199 = r#"
+            /// ```rust,ignore
+            /// fn ts_clone(stream: &MyTokenStream) -> MyTokenStream;
+            /// ```
+            macro_rules! with_api {
+                ($m:ident, $TokenStream: path, $Span: path, $Symbol: path) => {
+                    $m! {
+                        fn injected_env_var(var: &str) -> Option<String>;
+                        fn track_env_var(var: &str, value: Option<&str>);
+                        fn track_path(path: &str);
+                        fn literal_from_str(s: &str) -> Result<Literal<$Span, $Symbol>, String>;
+                        fn emit_diagnostic(diagnostic: Diagnostic<$Span>);
+                        fn ts_drop(stream: $TokenStream);
+                        fn ts_clone(stream: &$TokenStream) -> $TokenStream;
+                        fn ts_is_empty(stream: &$TokenStream) -> bool;
+                        fn ts_expand_expr(stream: &$TokenStream) -> Result<$TokenStream, ()>;
+                        fn ts_from_str(src: &str) -> Result<$TokenStream, String>;
+                        fn ts_to_string(stream: &$TokenStream) -> String;
+                        fn ts_from_token_tree(tree: TokenTree<$TokenStream, $Span, $Symbol>) -> $TokenStream;
+                        fn ts_concat_trees(base: Option<$TokenStream>, trees: Vec<TokenTree<$TokenStream, $Span, $Symbol>>) -> $TokenStream;
+                        fn ts_concat_streams(base: Option<$TokenStream>, streams: Vec<$TokenStream>) -> $TokenStream;
+                        fn ts_into_trees(stream: $TokenStream) -> Vec<TokenTree<$TokenStream, $Span, $Symbol>>;
+                        fn span_debug(span: $Span) -> String;
+                        fn span_parent(span: $Span) -> Option<$Span>;
+                        fn span_source(span: $Span) -> $Span;
+                        fn span_byte_range(span: $Span) -> Range<usize>;
+                        fn span_start(span: $Span) -> $Span;
+                        fn span_end(span: $Span) -> $Span;
+                        fn span_line(span: $Span) -> usize;
+                        fn span_column(span: $Span) -> usize;
+                        fn span_file(span: $Span) -> String;
+                        fn span_local_file(span: $Span) -> Option<String>;
+                        fn span_join(span: $Span, other: $Span) -> Option<$Span>;
+                        fn span_subspan(span: $Span, start: Bound<usize>, end: Bound<usize>) -> Option<$Span>;
+                        fn span_resolved_at(span: $Span, at: $Span) -> $Span;
+                        fn span_source_text(span: $Span) -> Option<String>;
+                        fn span_save_span(span: $Span) -> usize;
+                        fn span_recover_proc_macro_span(id: usize) -> $Span;
+                        fn symbol_normalize_and_validate_ident(string: &str) -> Result<$Symbol, ()>;
+                    }
+                };
+            }
+        "#;
+        let m199 = parse_bridge_api_methods(src_199);
+        assert_eq!(m199.len(), 32);
+        let t199 = wire_to_canon(&m199);
+        assert_eq!(t199, (0u8..32).collect::<Vec<_>>());
+        assert!(render_bridge_abi(&m199).contains("&[0, 1, 2, 3, 4, 5,"));
+
+        // 2. Nightly 1.100+ layout (31 methods, `injected_env_var` removed so every opcode shifts down by 1).
+        let src_1100 = src_199.replace("fn injected_env_var(var: &str) -> Option<String>;", "");
+        let m1100 = parse_bridge_api_methods(&src_1100);
+        assert_eq!(m1100.len(), 31);
+        let t1100 = wire_to_canon(&m1100);
+        assert_eq!(t1100, (1u8..32).collect::<Vec<_>>());
+        // Wire opcode 4 on nightly 1.100+ is `ts_drop` (canonical 5), NOT `emit_diagnostic` (4).
+        assert_eq!(t1100[4], 5);
+        assert_eq!(t1100[30], 31);
+        assert!(render_bridge_abi(&m1100).contains("&[1, 2, 3, 4, 5,"));
+
+        // 3. Future rustc adding an unknown method or reordering methods maps safely (`u8::MAX` for unknown).
+        let src_future = r#"
+            macro_rules! with_api {
+                ($m:ident, $T:path, $S:path, $Y:path) => {
+                    $m! {
+                        /* comment with fn fake() */
+                        fn span_debug(s: $S) -> String;
+                        fn brand_new_future_op(x: u8);
+                        fn ts_drop(s: $T);
+                    }
+                };
+            }
+        "#;
+        let mf = parse_bridge_api_methods(src_future);
+        assert_eq!(mf, vec!["span_debug", "brand_new_future_op", "ts_drop"]);
+        assert_eq!(wire_to_canon(&mf), vec![15, u8::MAX, 5]);
+
+        // Empty parse falls back to 1.99.1 identity mapping.
+        assert_eq!(wire_to_canon(&[]), (0u8..32).collect::<Vec<_>>());
+
+        // 4. `bridge::call` catches panics inside `Dispatch::dispatch` across `extern "C"` instead of aborting.
+        struct PanickingDispatch;
+        impl bridge::Dispatch for PanickingDispatch {
+            fn dispatch(&mut self, _req: &[u8]) -> &[u8] {
+                panic!("boom inside server dispatch");
+            }
+        }
+        extern "C" fn invoke_once(cfg: bridge::BridgeConfig) -> bridge::Buffer {
+            // Re-declare matching `#[repr(C)]` layout to call `cfg.dispatch` directly.
+            #[repr(C)]
+            struct RawClosure {
+                call: extern "C" fn(*mut u8, bridge::Buffer) -> bridge::Buffer,
+                env: *mut u8,
+            }
+            #[repr(C)]
+            struct RawCfg {
+                input: bridge::Buffer,
+                dispatch: RawClosure,
+                force_show_panics: bool,
+            }
+            // SAFETY: `RawCfg` matches `bridge::BridgeConfig` field-for-field (`#[repr(C)]`).
+            let raw: RawCfg = unsafe { std::mem::transmute(cfg) };
+            (raw.dispatch.call)(raw.dispatch.env, raw.input)
+        }
+        let mut d = PanickingDispatch;
+        let out = bridge::run(invoke_once, vec![99], &mut d);
+        let mut r = wire::R::new(out.bytes());
+        assert_eq!(r.u8(), 1, "expected Result::Err tag");
+        assert_eq!(r.opt_str(), Some("boom inside server dispatch"));
     }
 }

@@ -329,6 +329,11 @@ impl ModuleBuf {
     }
 }
 
+/// Maximum op-index distance for short 19-bit conditional branches (`K_B19`, +-1 MiB = +-262,144 words).
+/// Since every IR op emits at most 20 words (`OP_COPYN`/`OP_MEMCPY` loop <= 20w, largest stencil <= 17w),
+/// `8192 * 20 = 163,840 < 262,144` words — mathematically guaranteed never to overflow `K_B19`.
+pub const SHORT_BR_OPS: u32 = 8192;
+
 /// Code-size threshold (in 32-bit instruction words = 128 MiB) at or above which ARM64 `BL`/`B` (`K_B26`, +-128 MiB)
 /// can no longer reach across `.text` and near direct calls (`OP_CALL`/`OP_TAILCALL` with `flags & 7 == 0`) are
 /// promoted to far `adrp`/`add x16` + `blr`/`br x16` (`sub = 1`, +-4 GiB).
@@ -338,8 +343,71 @@ pub const FAR_CALL_WORDS: u32 = 1 << 25;
 /// `OP_TAILCALL` with `flags & 7 == 0`).
 #[inline]
 pub fn with_far_call(mut op: Op, far_calls: bool) -> Op {
-    if far_calls && matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0 {
+    if far_calls && is_near_call(&op) {
         op.flags |= 1;
+    }
+    op
+}
+
+/// Whether `op` is a near direct call (`OP_CALL` or `OP_TAILCALL` with `flags & 7 == 0`).
+#[inline]
+pub fn is_near_call(op: &Op) -> bool {
+    matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
+}
+
+/// Safe near-call word reach after selectively widening any subset of `near_calls` (`+2` words each, `+16` slack for
+/// tailcall epilogue offset). Any near call whose probe distance `< safe_far_reach` is mathematically guaranteed to
+/// stay within `far_threshold` even if every other near call widens; returns `0` (promote all) on tiny thresholds.
+#[inline]
+pub fn safe_far_reach(far_threshold: u32, near_calls: u64) -> u32 {
+    far_threshold.saturating_sub((2 * near_calls).min(u32::MAX as u64) as u32).saturating_sub(16)
+}
+
+/// Whether `op` at index `gid` is a redundant unconditional branch to the next non-`OP_NOP` op (within 4 ops) in the
+/// same function (`b .+4`), which elides to 0 instruction words.
+#[inline]
+pub fn is_fallthrough_br(
+    ops: &[Op],
+    op: &Op,
+    gid: usize,
+    end: usize,
+    block_first: &[u32],
+    next_ok: impl Fn(usize) -> bool,
+) -> bool {
+    if op.code != OP_BR || op.ty != TY_I8 || (op.flags & 7) != 0 {
+        return false;
+    }
+    let Some(&target) = block_first.get(op.a as usize) else {
+        return false;
+    };
+    let t = target as usize;
+    if t <= gid || t >= end || t - gid > 4 {
+        return false;
+    }
+    for j in (gid + 1)..t {
+        if !next_ok(j) || ops[j].code != OP_NOP {
+            return false;
+        }
+    }
+    next_ok(t) && ops[t].code != OP_PROLOGUE
+}
+
+/// Promotes intra-function conditional branches whose target block is within `SHORT_BR_OPS` ops to their 1-word
+/// `K_B19` variant (`sub |= 4`: direct `cbz`/`cbnz`/`b.<cond>` instead of `skip + b26`).
+#[inline]
+pub fn with_short_branch(mut op: Op, gid: usize, start: usize, end: usize, block_first: &[u32]) -> Op {
+    let sub = op.flags & 7;
+    let tb = match op.code {
+        OP_JMPNZ | OP_JMPZ if sub == 0 => op.b,
+        OP_BR_OVF if sub <= 2 => op.b,
+        OP_JMP_EQ..=OP_JMP_SLE if sub <= 1 => op.d,
+        _ => return op,
+    };
+    if let Some(&target) = block_first.get(tb as usize) {
+        let t = target as usize;
+        if t >= start && t < end && t.abs_diff(gid) < SHORT_BR_OPS as usize {
+            op.flags |= 4;
+        }
     }
     op
 }
@@ -351,13 +419,36 @@ pub fn with_far_call(mut op: Op, far_calls: bool) -> Op {
 pub fn op_bound(op: &Op) -> u32 {
     let base = match op.code {
         OP_CONST => 5,
-        OP_COPYN | OP_MEMCPY => 2 + 2 * copy_chunks(op.b),
+        OP_COPYN | OP_MEMCPY => copy_words(op.b),
         OP_CALL if (op.flags & 7) == 0 => 1,
         OP_TAILCALL if (op.flags & 7) == 0 => 3,
         OP_TLSADDR if (op.flags & 7) <= 2 => 5,
         c => MAX_WORDS[c as usize] as u32,
     };
     base + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)
+}
+
+/// Whether `OP_COPYN` of 16 bytes can use 2-word direct `ldp x0, x1, [sp, #a]; stp x0, x1, [sp, #d]`.
+#[inline]
+pub fn is_copyn_16_fast(op: &Op) -> bool {
+    op.code == OP_COPYN && op.b == 16 && (op.a & 7) == 0 && (op.d & 7) == 0 && op.a <= 504 && op.d <= 504
+}
+
+/// Exact instruction word count emitted for `OP_COPYN` / `OP_MEMCPY` of `n` bytes:
+/// unrolled 32 B chunks for `< 128 B` (`n >> 5 < 4`), compact 4-insn `ldp`/`stp`/`subs`/`b.ne` loop for `>= 128 B`,
+/// plus a 16 B `ldr`/`str q0` chunk and 8/4/2/1 B tail pairs (capped at 18 words for any `u32` `n`).
+#[inline]
+pub fn copy_words(n: u32) -> u32 {
+    let q32 = n >> 5;
+    let has16 = (n >> 4) & 1;
+    let tail = ((n >> 3) & 1) + ((n >> 2) & 1) + ((n >> 1) & 1) + (n & 1);
+    let body = if q32 >= 4 { 5 + u32::from(q32 >= 65536) } else { 2 * q32 };
+    2 + body + 2 * (has16 + tail)
+}
+
+#[inline]
+pub fn copy_words_op(op: &Op) -> u32 {
+    if is_copyn_16_fast(op) { 2 } else { copy_words(op.b) }
 }
 
 pub fn copy_chunks(n: u32) -> u32 {

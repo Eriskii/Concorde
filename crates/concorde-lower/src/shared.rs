@@ -130,6 +130,8 @@ pub struct Shared {
     pub needs_drop: OnceLock<Box<[AtomicU8]>>,
     /// 64-stripe shared layout cache for shard-local monomorphized types (`t >= shared_below`) keyed by canonical form.
     pub canon_layouts: Stripes<concorde_layout::L>,
+    /// 64-stripe shared coroutine layout shape cache keyed by canonical coroutine type form (`coro.rs`).
+    pub coros: Stripes<std::sync::Arc<concorde_layout::calc_coro::CoroShape>>,
     /// That prefix (`Cx::shares`).
     pub prefix: OnceLock<crate::canon::Prefix>,
     /// Const values and failed evaluations, by `[kind, def, args..]` (`ceval_share.rs`).
@@ -422,6 +424,7 @@ impl Shared {
             clean_shapes: OnceLock::new(),
             needs_drop: OnceLock::new(),
             canon_layouts: Stripes::new(),
+            coros: Stripes::new(),
             prefix: OnceLock::new(),
             consts: Stripes::new(),
             fast_instances: FastInstCache::new(),
@@ -450,6 +453,7 @@ impl Shared {
                     clean_shapes: OnceLock::new(),
                     needs_drop: OnceLock::new(),
                     canon_layouts: Stripes { stripes: Box::default() },
+                    coros: Stripes { stripes: Box::default() },
                     prefix: OnceLock::new(),
                     consts: Stripes { stripes: Box::default() },
                     fast_instances: FastInstCache { slots: Box::default() },

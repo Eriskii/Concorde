@@ -66,7 +66,7 @@ macro_rules! move_chk_scratch {
         })
     };
     (to_scratch $this:ident) => {
-        scratch_move!(ChkScratch, $this, { tmp: $this.scratch_tmp }, {
+        scratch_move!(ChkScratch, $this, { tmp: $this.scratch_tmp, warm_krate: None }, {
             inf, ty, pexp, bm, pend, alive, by_body, pend_org, callee, adj, target, has_break, const_vars,
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
             padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
@@ -359,7 +359,7 @@ impl<'w> Chk<'w> {
             sc.cl_info, sc.cap_copy, sc.cl_expected, sc.coro, sc.cl_upvars, sc.never_to, sc.diverging,
             sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.opaque_opened, sc.auto_obligs, sc.errs, sc.err_msgs,
         );
-        if !keep_solver_caches || !single_krate {
+        if !keep_solver_caches || !single_krate || sc.oblig_ok.len() > 32_768 {
             clear_all!(sc.oblig_ok, sc.deref_cache, sc.proj_cache, sc.trait_eval_cache);
         }
         move_chk_scratch!(to_chk sc, {

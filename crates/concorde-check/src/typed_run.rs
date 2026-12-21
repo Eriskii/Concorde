@@ -737,6 +737,7 @@ pub fn run_typed_shared<'w>(
             if let Some(sc) = scratch.as_mut() {
                 sc.infer_ty0.clear();
                 sc.infer_ty1.clear();
+                sc.warm_krate = None;
             }
             *on = (t, Some(table.view()));
             Some(t)

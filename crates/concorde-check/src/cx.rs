@@ -423,6 +423,8 @@ pub struct ChkScratch {
     pub(crate) deref_cache: FxMap<(u32, u32), u32>,
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
     pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
+    /// Crate id for which the four concrete solver caches above remain valid on this worker's active `Solver`.
+    pub(crate) warm_krate: Option<Option<u32>>,
     /// Per-worker self-validating caches mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)` / `INFER(v, CLASS_INT)`.
     pub(crate) infer_ty0: Vec<u32>,
     pub(crate) infer_ty1: Vec<u32>,

@@ -1054,7 +1054,7 @@ fn compile_inner(
     } else {
         None
     };
-    let far_calls = arm_plan.as_ref().is_some_and(|p| p.far_calls);
+    let far_calls = arm_plan.as_ref().is_some_and(|p| p.any_far_calls());
     tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let ops = m.ops();

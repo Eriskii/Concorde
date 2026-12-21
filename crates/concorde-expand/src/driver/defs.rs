@@ -147,7 +147,10 @@ impl Expander {
         let mut cr: Option<usize> = None;
         let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
         for c in self.arena.children(n) {
-            if self.arena.kind(c) != k::ATTR || self.arena.flags(c) & 1 != 0 {
+            if self.arena.kind(c) != k::ATTR {
+                break;
+            }
+            if self.arena.flags(c) & 1 != 0 {
                 continue;
             }
             let (lo, hi) = self.attr_content(c);
@@ -384,6 +387,7 @@ impl Expander {
                 if d.exported {
                     self.exports.insert((d.crate_id, d.name), id);
                 }
+                self.bump_item_epoch();
             }
             Err(e) => {
                 self.diags.push(Diag { node: d.node, msg: format!("macro definition: {} (token {})", e.msg, e.tok) })
@@ -433,6 +437,7 @@ impl Expander {
             i += 1;
         }
         self.scanned = hi;
+        self.bump_item_epoch();
     }
 
     pub(super) fn has_derive(&self, n: usize) -> bool {
@@ -441,7 +446,10 @@ impl Expander {
         let mut cr: Option<usize> = None;
         let mut tmp: Vec<(usize, usize)> = Vec::new();
         for c in a.children(n) {
-            if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 {
+            if a.kind(c) != k::ATTR {
+                break;
+            }
+            if a.flags(c) & 1 != 0 {
                 continue;
             }
             let (lo, hi) = self.attr_content(c);

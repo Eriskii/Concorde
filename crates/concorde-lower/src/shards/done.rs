@@ -453,11 +453,16 @@ impl<'a> SymShared<'a> {
     }
 
     /// Mangled symbols for every `(f, k)` in `keys` where `map_want(f)` yields `Some(merged_fid)`.
-    fn name(&self, (tcx, mangle, keys): &mut NamerShard, map_want: impl Fn(u32) -> Option<u32>, out: &mut Symbols) {
+    fn name_with(
+        &self,
+        (tcx, mangle, keys): &mut NamerShard,
+        map_want: impl Fn(u32) -> Option<u32>,
+        mut emit: impl FnMut(u32, Box<str>),
+    ) {
         let mut sc = self.sym_cx(tcx, mangle);
         for (f, k) in keys.iter() {
             if let Some(mf) = map_want(*f) {
-                out.push((mf, sc.symbol(k)));
+                emit(mf, sc.symbol(k));
             }
         }
     }
@@ -532,59 +537,63 @@ impl Namer {
     }
 
     /// Sets `names[f]` for every function `f` that `kept` marks, mangling all shards in parallel on
-    /// `concorde_cpu::shared_pool()` (LPT-ordered by exact kept count, zero `Tcx::freeze()` overhead) and freeing
-    /// shard interners, mangle caches, and key tables asynchronously on a `Qos::Utility` background thread.
+    /// `concorde_cpu::shared_pool()` directly into disjoint `names[mf]` slots (zero intermediate `Symbols` buffers,
+    /// zero serial scatter, zero `Tcx::freeze()` overhead) and freeing shard interners, mangle caches, and key tables
+    /// asynchronously on a `Qos::Utility` background thread.
     pub(crate) fn name(mut self, cx: &Cx, kept: &[bool], names: &mut [Box<str>]) {
         let _span = trace::span("lower: symbols of what the executable keeps");
         let shards = std::mem::take(&mut self.shards);
         if shards.is_empty() {
             return;
         }
-        // Order shards by exact kept count (descending) so the heaviest shard starts first on a P-core.
-        let mut ranked: Vec<(usize, (NamerShard, Shift))> = shards
-            .into_iter()
-            .map(|(sh, shift)| {
-                let n_kept = sh
-                    .2
-                    .iter()
-                    .filter(|(f, _)| kept.get(shift.func(*f) as usize) == Some(&true))
-                    .count();
-                (n_kept, (sh, shift))
-            })
-            .collect();
-        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        #[derive(Clone, Copy)]
+        struct NamesPtr(*mut Box<str>, usize);
+        // SAFETY: every shard's `NamerShard.2` contains strictly functions with `f >= base.funcs` that this shard
+        // lowered, each assigned a unique disjoint merged function id `mf = shift.func(f)` by `merge.rs`.
+        unsafe impl Send for NamesPtr {}
+        unsafe impl Sync for NamesPtr {}
+        impl NamesPtr {
+            #[inline]
+            fn len(self) -> usize {
+                self.1
+            }
+            #[inline]
+            unsafe fn set(self, idx: usize, sym: Box<str>) {
+                // SAFETY: caller guarantees `idx < self.1` and exclusive disjoint ownership of `idx`.
+                unsafe { *self.0.add(idx) = sym };
+            }
+        }
+        let names_ptr = NamesPtr(names.as_mut_ptr(), names.len());
+        // Order shards by total key count (descending, O(1)) and claim 1-by-1 so all P-cores share the heaviest
+        // shards simultaneously without pre-scanning 400k+ keys serially.
+        let mut ranked = shards;
+        ranked.sort_unstable_by(|a, b| b.0.2.len().cmp(&a.0.2.len()));
         let shared = SymShared::of(cx);
-        let slots: Vec<Mutex<(Option<(NamerShard, Shift)>, Symbols)>> =
-            ranked.into_iter().map(|(_, s)| Mutex::new((Some(s), Vec::new()))).collect();
-        concorde_cpu::shared_pool().for_each_claimed(slots.len(), 2, |i| {
+        let slots: Vec<Mutex<Option<(NamerShard, Shift)>>> =
+            ranked.into_iter().map(|s| Mutex::new(Some(s))).collect();
+        concorde_cpu::shared_pool().for_each_claimed(slots.len(), 1, |i| {
             let (mut sh, shift) = {
                 let mut g = slots[i].lock().unwrap_or_else(|e| e.into_inner());
-                let Some(pair) = g.0.take() else { return };
+                let Some(pair) = g.take() else { return };
                 pair
             };
-            let mut out = Symbols::new();
-            shared.name(
+            shared.name_with(
                 &mut sh,
                 |f| {
                     let mf = shift.func(f);
-                    (kept.get(mf as usize) == Some(&true)).then_some(mf)
+                    ((mf as usize) < names_ptr.len() && kept.get(mf as usize) == Some(&true)).then_some(mf)
                 },
-                &mut out,
+                |mf, sym| {
+                    // SAFETY: `mf < names_ptr.len()` and lowered merged function ids are strictly disjoint across shards.
+                    unsafe { names_ptr.set(mf as usize, sym) };
+                },
             );
-            let mut g = slots[i].lock().unwrap_or_else(|e| e.into_inner());
-            g.0 = Some((sh, shift));
-            g.1 = out;
+            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((sh, shift));
         });
         let mut dead_vec = Vec::with_capacity(slots.len());
         for slot in slots {
-            let (sh, out) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
-            if let Some(pair) = sh {
+            if let Some(pair) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 dead_vec.push(pair);
-            }
-            for (f, n) in out {
-                if let Some(x) = names.get_mut(f as usize) {
-                    *x = n;
-                }
             }
         }
         // Free shard interners, mangle caches, and key tables off the critical path.

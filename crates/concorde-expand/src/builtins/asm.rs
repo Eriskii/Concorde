@@ -8,6 +8,7 @@
 
 use super::lit::arg_string;
 use super::*;
+use crate::arena::k;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsmRegClass {
@@ -281,7 +282,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         let dir_kw = ex.sym_text(t.aux[p]);
         if dir_kw == "const" {
             if !is_x86_64 {
-                let val = arg_string(ex, call, p + 1, b)?;
+                let val = eval_asm_const(ex, call, cr, p + 1, b)?;
                 ops.push(ParsedOp {
                     name, dir: Dir::Const, class: AsmRegClass::Reg, explicit_reg: None,
                     reg: 0, asm_reg: 0, const_val: Some(val), in_expr: None, out_expr: None, discard: false,
@@ -331,24 +332,70 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         return Ok(());
     }
 
-    // Two-pass physical register allocation (`0..8` per class): reserve explicit `0..8` first, then assign free slots.
-    let (mut used_reg, mut used_vreg) = (0u8, 0u8);
+    // Physical register allocation:
+    // 1. Reserve explicit physical registers (`x0..x15` / `v0..v7`).
+    // 2. When a block has > 8 GP operands, allocate live inputs/outputs into ABI slots `0..8` first and place
+    //    discard-only scratch `out(reg) _` into caller-saved `x8..x15` (`OP_INSN` may freely clobber `x0..x15`, and
+    //    `inline_asm.rs` skips `discard` outputs). Otherwise preserve operand-order `0..8` allocation.
+    let spill_gp_scratch = ops.iter().filter(|o| o.dir != Dir::Const && o.class == AsmRegClass::Reg).count() > 8;
+    let is_spilled_scratch = |o: &ParsedOp| {
+        spill_gp_scratch
+            && o.class == AsmRegClass::Reg
+            && o.dir == Dir::Out
+            && o.discard
+            && o.in_expr.is_none()
+            && o.explicit_reg.is_none()
+    };
+    let (mut used_reg, mut used_vreg) = (0u16, 0u8);
     for op in ops.iter_mut().filter(|o| o.dir != Dir::Const) {
-        if let Some(r) = op.explicit_reg.filter(|&r| r < 8) {
-            let mask = if op.class == AsmRegClass::Reg { &mut used_reg } else { &mut used_vreg };
-            *mask |= 1 << r;
-            (op.reg, op.asm_reg) = (r, r);
+        if let Some(r) = op.explicit_reg {
+            match op.class {
+                AsmRegClass::Reg => {
+                    used_reg |= 1u16 << r;
+                    if r < 8 {
+                        (op.reg, op.asm_reg) = (r, r);
+                    }
+                }
+                AsmRegClass::Vreg if r < 8 => {
+                    used_vreg |= 1u8 << r;
+                    (op.reg, op.asm_reg) = (r, r);
+                }
+                _ => {}
+            }
         }
     }
-    for op in ops.iter_mut().filter(|o| o.dir != Dir::Const && o.explicit_reg.is_none_or(|r| r >= 8)) {
-        let mask = if op.class == AsmRegClass::Reg { &mut used_reg } else { &mut used_vreg };
-        let free = (!*mask).trailing_zeros() as u8;
-        if free >= 8 {
-            return Err("too many asm! register operands (max 8 per class)".into());
-        }
-        *mask |= 1 << free;
+    for op in ops.iter_mut().filter(|o| o.dir != Dir::Const && o.explicit_reg.is_none_or(|r| r >= 8) && !is_spilled_scratch(o)) {
+        let free = match op.class {
+            AsmRegClass::Reg => {
+                let f = (!(used_reg as u8)).trailing_zeros() as u8;
+                if f >= 8 {
+                    return Err("too many asm! live register operands (max 8 per class)".into());
+                }
+                used_reg |= 1u16 << f;
+                f
+            }
+            AsmRegClass::Vreg => {
+                let f = (!used_vreg).trailing_zeros() as u8;
+                if f >= 8 {
+                    return Err("too many asm! register operands (max 8 per class)".into());
+                }
+                used_vreg |= 1u8 << f;
+                f
+            }
+        };
         op.reg = free;
         op.asm_reg = op.explicit_reg.unwrap_or(free);
+    }
+    if spill_gp_scratch {
+        for op in ops.iter_mut().filter(|o| is_spilled_scratch(o)) {
+            let hi = (!((used_reg >> 8) as u8)).trailing_zeros() as u8;
+            let free = if hi < 8 { 8 + hi } else { (!(used_reg as u8)).trailing_zeros() as u8 };
+            if free >= 16 {
+                return Err("too many asm! register operands (max 16 GP registers)".into());
+            }
+            used_reg |= 1u16 << free;
+            (op.reg, op.asm_reg) = (free, free);
+        }
     }
 
     let template = templates.join("\n");
@@ -366,9 +413,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
     for op in ops.iter().filter(|o| o.class == AsmRegClass::Reg && o.asm_reg != o.reg && o.in_expr.is_some()) {
         insns.push(0xAA00_03E0 | ((op.reg as u32) << 16) | (op.asm_reg as u32));
     }
-    for line in iter_asm_lines(&stripped) {
-        insns.push(assemble_line(line)?);
-    }
+    assemble_block(&stripped, &mut insns)?;
     for op in ops
         .iter()
         .filter(|o| o.class == AsmRegClass::Reg && o.asm_reg != o.reg && matches!(o.dir, Dir::Out | Dir::InOut) && !o.discard)
@@ -489,8 +534,296 @@ fn lookup_ci(tab: &[(&str, u32)], key: &str) -> Option<u32> {
     tab.iter().find_map(|&(k, v)| key.eq_ignore_ascii_case(k).then_some(v))
 }
 
+/// Evaluates an `asm!` `const <expr>` operand: tries `arg_string` (literals/builtins), then simple integer
+/// constant expressions referencing crate `const` items (e.g. `const SHIFT_BITS`).
+fn eval_asm_const(ex: &Expander, call: &Call, cr: usize, lo: usize, hi: usize) -> Result<String, String> {
+    if let Ok(s) = arg_string(ex, call, lo, hi) {
+        return Ok(s);
+    }
+    let val = eval_const_int(ex, cr, lo, hi, 0)?;
+    Ok(val.to_string())
+}
+
+fn find_const_init(ex: &Expander, cr: usize, sym: u32) -> Option<(usize, usize)> {
+    const CONST_INIT: u16 = 91;
+    let a = &ex.arena;
+    let root = ex.crates.get(cr).map_or(NONE, |c| c.root);
+    let init_of = |n: usize| -> Option<(usize, usize)> {
+        if ex.dead.get(n).copied().unwrap_or(1) != 0 {
+            return None;
+        }
+        a.children(n)
+            .find(|&c| a.kind(c) == CONST_INIT && ex.dead.get(c).copied().unwrap_or(1) == 0)
+            .map(|c| (a.tok_lo[c] as usize, a.tok_hi[c] as usize))
+    };
+    if root != NONE {
+        let end = a.end(root as usize).min(a.len());
+        for n in (root as usize)..end {
+            if a.kind(n) == k::CONST && a.payload[n] == sym
+                && let Some(r) = init_of(n)
+            {
+                return Some(r);
+            }
+        }
+    }
+    for n in 0..a.len() {
+        if a.kind(n) == k::CONST && a.payload[n] == sym && ex.crate_of(n as u32) as usize == cr
+            && let Some(r) = init_of(n)
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn parse_rust_int_lit(bytes: &[u8]) -> Option<i128> {
+    let s = String::from_utf8_lossy(bytes).replace('_', "");
+    let (digits, radix) = if let Some(r) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (r, 16)
+    } else if let Some(r) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        (r, 2)
+    } else if let Some(r) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        (r, 8)
+    } else {
+        (s.as_str(), 10)
+    };
+    let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+    u128::from_str_radix(&digits[..end], radix).ok().map(|v| v as i128)
+}
+
+fn eval_const_int(ex: &Expander, cr: usize, lo: usize, hi: usize, depth: u8) -> Result<i128, String> {
+    if depth >= 8 {
+        return Err("asm! const expression recursion limit".into());
+    }
+    let (lo, hi) = ex.strip_invis_parens(lo, hi);
+    if lo >= hi {
+        return Err("empty asm! const expression".into());
+    }
+    struct P<'a> {
+        ex: &'a Expander,
+        cr: usize,
+        pos: usize,
+        hi: usize,
+        depth: u8,
+    }
+    impl<'a> P<'a> {
+        fn is_p(&self, ch: u8) -> bool {
+            self.pos < self.hi && self.ex.toks.kind[self.pos] == kind::PUNCT && self.ex.toks.aux[self.pos] == ch as u32
+        }
+        fn is_p2(&self, a: u8, b: u8) -> bool {
+            self.pos + 1 < self.hi
+                && self.ex.toks.kind[self.pos] == kind::PUNCT
+                && self.ex.toks.aux[self.pos] == a as u32
+                && self.ex.toks.kind[self.pos + 1] == kind::PUNCT
+                && self.ex.toks.aux[self.pos + 1] == b as u32
+        }
+        fn expr(&mut self) -> Result<i128, String> { self.bitor() }
+        fn bitor(&mut self) -> Result<i128, String> {
+            let mut v = self.bitxor()?;
+            while self.is_p(b'|') && !self.is_p2(b'|', b'|') {
+                self.pos += 1;
+                v |= self.bitxor()?;
+            }
+            Ok(v)
+        }
+        fn bitxor(&mut self) -> Result<i128, String> {
+            let mut v = self.bitand()?;
+            while self.is_p(b'^') {
+                self.pos += 1;
+                v ^= self.bitand()?;
+            }
+            Ok(v)
+        }
+        fn bitand(&mut self) -> Result<i128, String> {
+            let mut v = self.shift()?;
+            while self.is_p(b'&') && !self.is_p2(b'&', b'&') {
+                self.pos += 1;
+                v &= self.shift()?;
+            }
+            Ok(v)
+        }
+        fn shift(&mut self) -> Result<i128, String> {
+            let mut v = self.add()?;
+            loop {
+                if self.is_p2(b'<', b'<') {
+                    self.pos += 2;
+                    v = v.wrapping_shl(self.add()? as u32);
+                } else if self.is_p2(b'>', b'>') {
+                    self.pos += 2;
+                    v = v.wrapping_shr(self.add()? as u32);
+                } else {
+                    break;
+                }
+            }
+            Ok(v)
+        }
+        fn add(&mut self) -> Result<i128, String> {
+            let mut v = self.mul()?;
+            loop {
+                if self.is_p(b'+') {
+                    self.pos += 1;
+                    v = v.wrapping_add(self.mul()?);
+                } else if self.is_p(b'-') {
+                    self.pos += 1;
+                    v = v.wrapping_sub(self.mul()?);
+                } else {
+                    break;
+                }
+            }
+            Ok(v)
+        }
+        fn mul(&mut self) -> Result<i128, String> {
+            let mut v = self.cast()?;
+            loop {
+                if self.is_p(b'*') {
+                    self.pos += 1;
+                    v = v.wrapping_mul(self.cast()?);
+                } else if self.is_p(b'/') {
+                    self.pos += 1;
+                    let r = self.cast()?;
+                    if r == 0 {
+                        return Err("division by zero in asm! const expression".into());
+                    }
+                    v = v.wrapping_div(r);
+                } else if self.is_p(b'%') {
+                    self.pos += 1;
+                    let r = self.cast()?;
+                    if r == 0 {
+                        return Err("remainder by zero in asm! const expression".into());
+                    }
+                    v = v.wrapping_rem(r);
+                } else {
+                    break;
+                }
+            }
+            Ok(v)
+        }
+        fn cast(&mut self) -> Result<i128, String> {
+            let v = self.unary()?;
+            while self.pos + 1 < self.hi
+                && self.ex.toks.kind[self.pos] == kind::IDENT
+                && self.ex.sym_text(self.ex.toks.aux[self.pos]) == "as"
+                && self.ex.toks.kind[self.pos + 1] == kind::IDENT
+            {
+                self.pos += 2;
+            }
+            Ok(v)
+        }
+        fn unary(&mut self) -> Result<i128, String> {
+            if self.is_p(b'-') {
+                self.pos += 1;
+                return Ok(self.unary()?.wrapping_neg());
+            }
+            if self.is_p(b'!') {
+                self.pos += 1;
+                return Ok(!self.unary()?);
+            }
+            self.atom()
+        }
+        fn atom(&mut self) -> Result<i128, String> {
+            if self.pos >= self.hi {
+                return Err("unexpected end of asm! const expression".into());
+            }
+            let t = &self.ex.toks;
+            match t.kind[self.pos] {
+                kind::OPEN_PAREN => {
+                    let close = group_end(&t.view(), self.pos, self.hi);
+                    let v = eval_const_int(self.ex, self.cr, self.pos + 1, close, self.depth + 1)?;
+                    self.pos = close + 1;
+                    Ok(v)
+                }
+                kind::LIT_INT => {
+                    let bytes = self.ex.src.text(t.lo[self.pos], t.hi[self.pos]);
+                    self.pos += 1;
+                    parse_rust_int_lit(bytes).ok_or_else(|| "bad integer literal in asm! const".into())
+                }
+                kind::IDENT | kind::PUNCT if t.kind[self.pos] == kind::IDENT || self.is_p2(b':', b':') => {
+                    if self.is_p2(b':', b':') {
+                        self.pos += 2;
+                    }
+                    let mut last_sym = NONE;
+                    while self.pos < self.hi && t.kind[self.pos] == kind::IDENT {
+                        last_sym = t.aux[self.pos];
+                        self.pos += 1;
+                        if self.is_p2(b':', b':') {
+                            self.pos += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    if last_sym == NONE {
+                        return Err("invalid path in asm! const expression".into());
+                    }
+                    let (ilo, ihi) = find_const_init(self.ex, self.cr, last_sym)
+                        .ok_or_else(|| format!("unresolved asm! const `{}`", self.ex.sym_text(last_sym)))?;
+                    eval_const_int(self.ex, self.cr, ilo, ihi, self.depth + 1)
+                }
+                _ => Err("unsupported token in asm! const expression".into()),
+            }
+        }
+    }
+    let mut p = P { ex, cr, pos: lo, hi, depth };
+    let v = p.expr()?;
+    if p.pos != hi {
+        return Err("trailing tokens in asm! const expression".into());
+    }
+    Ok(v)
+}
+
+fn strip_leading_label(s: &str) -> Option<(&str, &str)> {
+    let colon = s.find(':')?;
+    let lbl = s[..colon].trim();
+    if lbl.is_empty() || !lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+        return None;
+    }
+    // Avoid matching a colon inside an operand (label must appear before any whitespace).
+    if s[..colon].bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some((lbl, s[colon + 1..].trim()))
+}
+
+fn assemble_block(stripped: &str, insns: &mut Vec<u32>) -> Result<(), String> {
+    let mut labels: Vec<(usize, &str)> = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    for raw in iter_asm_lines(stripped) {
+        let mut s = raw.trim();
+        while let Some((lbl, rest)) = strip_leading_label(s) {
+            labels.push((lines.len(), lbl));
+            s = rest;
+        }
+        if !s.is_empty() {
+            lines.push(s);
+        }
+    }
+    for (pc, line) in lines.iter().enumerate() {
+        insns.push(assemble_line_with_labels(line, pc, &labels)?);
+    }
+    Ok(())
+}
+
+fn resolve_label(target: &str, pc: usize, labels: &[(usize, &str)]) -> Option<i32> {
+    let t = target.trim();
+    if t.len() >= 2 {
+        let (num, dir) = (&t[..t.len() - 1], t.as_bytes()[t.len() - 1]);
+        if num.bytes().all(|b| b.is_ascii_digit()) {
+            if dir == b'f' || dir == b'F' {
+                return labels.iter().find(|&&(pos, name)| name == num && pos > pc).map(|&(pos, _)| pos as i32 - pc as i32);
+            }
+            if dir == b'b' || dir == b'B' {
+                return labels.iter().rev().find(|&&(pos, name)| name == num && pos <= pc).map(|&(pos, _)| pos as i32 - pc as i32);
+            }
+        }
+    }
+    labels.iter().find(|&&(_, name)| name == t).map(|&(pos, _)| pos as i32 - pc as i32)
+}
+
 /// Assembles a single formatted AArch64 assembly instruction line into its exact 32-bit machine word.
 pub fn assemble_line(line: &str) -> Result<u32, String> {
+    assemble_line_with_labels(line, 0, &[])
+}
+
+fn assemble_line_with_labels(line: &str, pc: usize, labels: &[(usize, &str)]) -> Result<u32, String> {
     let line = line.trim();
     if line.is_empty() {
         return Err("empty asm! instruction".into());
@@ -660,9 +993,190 @@ pub fn assemble_line(line: &str) -> Result<u32, String> {
         }
         "mvn" | "mov" => {
             need(2)?;
-            let ((w, rd), (wm, rm)) = (gp(0)?, gp(1)?);
-            chk_w(w == wm)?;
-            Ok(sf(w) | (if mnem == "mvn" { 0x2A20_03E0 } else { 0x2A00_03E0 }) | (rm << 16) | rd)
+            let (w, rd) = gp(0)?;
+            if let Some((wm, rm)) = parse_gp_reg(ops[1]) {
+                chk_w(w == wm)?;
+                return Ok(sf(w) | (if mnem == "mvn" { 0x2A20_03E0 } else { 0x2A00_03E0 }) | (rm << 16) | rd);
+            }
+            if mnem == "mov"
+                && let Some(raw) = parse_imm_i64_or_u64(ops[1])
+            {
+                let width_mask = if w { u64::MAX } else { u32::MAX as u64 };
+                let val = raw & width_mask;
+                let max_hw = if w { 4u32 } else { 2u32 };
+                for hw in 0..max_hw {
+                    if (val & !(0xFFFFu64 << (hw * 16))) == 0 {
+                        let imm16 = ((val >> (hw * 16)) & 0xFFFF) as u32;
+                        return Ok(sf(w) | 0x5280_0000 | (hw << 21) | (imm16 << 5) | rd);
+                    }
+                }
+                let inv = (!val) & width_mask;
+                for hw in 0..max_hw {
+                    if (inv & !(0xFFFFu64 << (hw * 16))) == 0 {
+                        let imm16 = ((inv >> (hw * 16)) & 0xFFFF) as u32;
+                        return Ok(sf(w) | 0x1280_0000 | (hw << 21) | (imm16 << 5) | rd);
+                    }
+                }
+                if let Some((n, immr, imms)) = encode_logical_imm(val, w) {
+                    return Ok(sf(w) | 0x3200_0000 | (n << 22) | (immr << 16) | (imms << 10) | (31 << 5) | rd);
+                }
+                return Err(format!("mov immediate `{}` cannot be encoded in `{line}`", ops[1]));
+            }
+            Err(format!("invalid operand `{}` in `{line}`", ops[1]))
+        }
+        "movz" | "movn" | "movk" => {
+            if !matches!(ops.len(), 2 | 3) {
+                return Err(format!("expected 2 or 3 operands in `{line}`"));
+            }
+            let (w, rd) = gp(0)?;
+            let imm16 = imm32(ops[1])?;
+            if imm16 > 0xFFFF {
+                return Err(format!("{mnem} immediate out of 16-bit range in `{line}`"));
+            }
+            let hw = if ops.len() == 3 {
+                let s = ops[2].trim();
+                let sh_s = s.strip_prefix("lsl").or_else(|| s.strip_prefix("LSL"))
+                    .ok_or_else(|| format!("expected `lsl #shift` in `{line}`"))?;
+                let sh = imm32(sh_s)?;
+                if sh % 16 != 0 || sh >= if w { 64 } else { 32 } {
+                    return Err(format!("invalid {mnem} shift in `{line}`"));
+                }
+                sh / 16
+            } else {
+                0
+            };
+            let base = match mnem.as_str() {
+                "movz" => 0x5280_0000,
+                "movn" => 0x1280_0000,
+                _ => 0x7280_0000,
+            };
+            Ok(sf(w) | base | (hw << 21) | (imm16 << 5) | rd)
+        }
+        "lsl" | "lsr" | "asr" | "ror" | "lslv" | "lsrv" | "asrv" | "rorv" => {
+            need(3)?;
+            let ((w, rd), (wn, rn)) = (gp(0)?, gp(1)?);
+            chk_w(w == wn)?;
+            if let Some((wm, rm)) = parse_gp_reg(ops[2]) {
+                chk_w(w == wm)?;
+                let op2 = match mnem.as_str() {
+                    "lsl" | "lslv" => 0u32,
+                    "lsr" | "lsrv" => 1,
+                    "asr" | "asrv" => 2,
+                    _ => 3,
+                };
+                return Ok(sf(w) | 0x1AC0_2000 | (rm << 16) | (op2 << 10) | (rn << 5) | rd);
+            }
+            let width = if w { 64u32 } else { 32u32 };
+            let shift = imm32(ops[2])?;
+            if shift >= width {
+                return Err(format!("shift immediate out of range in `{line}`"));
+            }
+            let n_bit = u32::from(w) << 22;
+            match mnem.as_str() {
+                "lsl" => {
+                    if shift == 0 {
+                        Ok(sf(w) | 0x2A00_03E0 | (rn << 16) | rd)
+                    } else {
+                        Ok(sf(w) | 0x5300_0000 | n_bit | ((width - shift) << 16) | ((width - 1 - shift) << 10) | (rn << 5) | rd)
+                    }
+                }
+                "lsr" => Ok(sf(w) | 0x5300_0000 | n_bit | (shift << 16) | ((width - 1) << 10) | (rn << 5) | rd),
+                "asr" => Ok(sf(w) | 0x1300_0000 | n_bit | (shift << 16) | ((width - 1) << 10) | (rn << 5) | rd),
+                "ror" => Ok(sf(w) | 0x1380_0000 | n_bit | (rn << 16) | (shift << 10) | (rn << 5) | rd),
+                _ => Err(format!("register operand required for `{mnem}` in `{line}`")),
+            }
+        }
+        "ldrb" | "ldrh" | "ldr" | "strb" | "strh" | "str" => {
+            if !matches!(ops.len(), 2 | 3) {
+                return Err(format!("expected 2 or 3 operands in `{line}`"));
+            }
+            let (wt, rt) = gp(0)?;
+            let is_load = mnem.starts_with("ldr");
+            let size: u32 = match mnem.as_str() {
+                "ldrb" | "strb" => {
+                    chk_w(!wt)?;
+                    0
+                }
+                "ldrh" | "strh" => {
+                    chk_w(!wt)?;
+                    1
+                }
+                _ => if wt { 3 } else { 2 },
+            };
+            let opc = u32::from(is_load) << 22;
+            if ops.len() == 2 {
+                let inner = ops[1]
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or_else(|| format!("invalid memory operand `{}` in `{line}`", ops[1]))?;
+                let rn = parse_base_reg(inner).ok_or_else(|| format!("invalid base reg `{inner}` in `{line}`"))?;
+                return Ok((size << 30) | 0x3900_0000 | opc | (rn << 5) | rt);
+            }
+            let base_s = ops[1]
+                .strip_prefix('[')
+                .ok_or_else(|| format!("invalid memory operand `{}` in `{line}`", ops[1]))?;
+            let idx_s = ops[2]
+                .strip_suffix(']')
+                .ok_or_else(|| format!("invalid memory operand `{}` in `{line}`", ops[2]))?
+                .trim();
+            let rn = parse_base_reg(base_s).ok_or_else(|| format!("invalid base reg `{base_s}` in `{line}`"))?;
+            if let Some((wm, rm)) = parse_gp_reg(idx_s) {
+                if !wm {
+                    return Err(format!("expected 64-bit index register `{idx_s}` in `{line}`"));
+                }
+                return Ok((size << 30) | 0x3820_6800 | opc | (rm << 16) | (rn << 5) | rt);
+            }
+            let off = imm32(idx_s)?;
+            let align_mask = (1u32 << size) - 1;
+            if (off & align_mask) != 0 || (off >> size) >= (1 << 12) {
+                return Err(format!("memory offset out of range in `{line}`"));
+            }
+            Ok((size << 30) | 0x3900_0000 | opc | ((off >> size) << 10) | (rn << 5) | rt)
+        }
+        "b" => {
+            need(1)?;
+            let delta = resolve_label(ops[0], pc, labels)
+                .ok_or_else(|| format!("unresolved asm! branch label `{}` in `{line}`", ops[0]))?;
+            if !(-(1 << 25)..(1 << 25)).contains(&delta) {
+                return Err(format!("branch target out of range in `{line}`"));
+            }
+            Ok(0x1400_0000 | ((delta as u32) & 0x03FF_FFFF))
+        }
+        s if s.starts_with("b.") => {
+            need(1)?;
+            let c = parse_cond(&s[2..]).ok_or_else(|| format!("invalid branch condition `{s}` in `{line}`"))?;
+            let delta = resolve_label(ops[0], pc, labels)
+                .ok_or_else(|| format!("unresolved asm! branch label `{}` in `{line}`", ops[0]))?;
+            if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+                return Err(format!("conditional branch target out of range in `{line}`"));
+            }
+            Ok(0x5400_0000 | (((delta as u32) & 0x7_FFFF) << 5) | c)
+        }
+        "cbz" | "cbnz" => {
+            need(2)?;
+            let (w, rt) = gp(0)?;
+            let delta = resolve_label(ops[1], pc, labels)
+                .ok_or_else(|| format!("unresolved asm! branch label `{}` in `{line}`", ops[1]))?;
+            if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+                return Err(format!("{mnem} target out of range in `{line}`"));
+            }
+            let base = if mnem == "cbnz" { 0x3500_0000 } else { 0x3400_0000 };
+            Ok(sf(w) | base | (((delta as u32) & 0x7_FFFF) << 5) | rt)
+        }
+        "tbz" | "tbnz" => {
+            need(3)?;
+            let (w, rt) = gp(0)?;
+            let bit = imm32(ops[1])?;
+            if bit >= if w { 64 } else { 32 } {
+                return Err(format!("{mnem} bit index out of range in `{line}`"));
+            }
+            let delta = resolve_label(ops[2], pc, labels)
+                .ok_or_else(|| format!("unresolved asm! branch label `{}` in `{line}`", ops[2]))?;
+            if !(-(1 << 13)..(1 << 13)).contains(&delta) {
+                return Err(format!("{mnem} target out of range in `{line}`"));
+            }
+            let base = if mnem == "tbnz" { 0x3700_0000 } else { 0x3600_0000 };
+            Ok(((bit >> 5) << 31) | base | ((bit & 31) << 19) | (((delta as u32) & 0x3FFF) << 5) | rt)
         }
         "cmp" | "cmn" | "add" | "sub" | "adds" | "subs" => {
             let is_cmp = matches!(mnem.as_str(), "cmp" | "cmn");
@@ -909,6 +1423,14 @@ fn parse_imm_u64(s: &str) -> Option<u64> {
         }
     }
     s.parse::<u64>().ok()
+}
+
+fn parse_imm_i64_or_u64(s: &str) -> Option<u64> {
+    let s = s.trim().strip_prefix('#').unwrap_or(s.trim()).trim();
+    if let Some(rest) = s.strip_prefix('-') {
+        return parse_imm_u64(rest).map(|v| v.wrapping_neg());
+    }
+    parse_imm_u64(s)
 }
 
 fn parse_cond(s: &str) -> Option<u32> {

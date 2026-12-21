@@ -31,10 +31,11 @@ pub(crate) fn lower_all_env() -> bool {
 }
 
 /// Whether lowering uses reachability-only roots (`roots = vec![]`) for `cfg`: enabled on normal non-`keep_going`
-/// `Bin` builds (including `--test` and `build.rs`) unless `CONCORDE_LOWER_ALL=1` is set; keeps full `roots_of` for
-/// `keep_going` / `scoreboard`, `Cdylib`, `Staticlib`, shared-world `host`, and standalone `pm_host`.
+/// `Bin` builds (including `--test` and `build.rs`) and standalone `pm_host` builds (where `host.rs`'s `main`
+/// registers every served proc macro directly) unless `CONCORDE_LOWER_ALL=1` is set; keeps full `roots_of` for
+/// user `keep_going` / `scoreboard`, `Cdylib`, `Staticlib`, and shared-world `host` (`keep == true`).
 pub(crate) fn use_main_only_lower(cfg: &Cfg, keep: bool, lower_all: bool) -> bool {
-    !lower_all && !cfg.keep_going && cfg.output_kind == OutputKind::Bin && !keep && !cfg.pm_host
+    !lower_all && (!cfg.keep_going || cfg.pm_host) && cfg.output_kind == OutputKind::Bin && !keep
 }
 
 /// Whether `std`/registry bodies are type-checked on demand during reachability-only lowering (`OnDemand`) while the
@@ -781,12 +782,17 @@ mod tests {
         let check = Cfg { check_only: true, ..Default::default() };
         assert!(!use_on_demand(&check, false, false));
         assert!(eager_own_only(&check, false, false));
-        // Scoreboard, libraries and standalone proc-macro hosts keep the full eager check (and a coupled shared world).
+        // Standalone proc-macro hosts (even with `keep_going: true`) check std/registry on demand and lower only what
+        // `host.rs`'s `main` reaches (matching decoupled shared-world hosts, skipping eager std body parse/PreFlat).
+        let pm = Cfg { pm_host: true, keep_going: true, ..Default::default() };
+        assert!(use_on_demand(&pm, false, false));
+        assert!(eager_own_only(&pm, false, false));
+        assert!(!use_on_demand(&pm, true, false));
+        // Scoreboard and library outputs keep the full eager check (and a coupled shared world).
         for cfg in [
             Cfg { keep_going: true, ..Default::default() },
             Cfg { output_kind: OutputKind::Cdylib, ..Default::default() },
             Cfg { output_kind: OutputKind::Staticlib, ..Default::default() },
-            Cfg { pm_host: true, ..Default::default() },
         ] {
             assert!(!use_on_demand(&cfg, false, false));
             assert!(!eager_own_only(&cfg, false, false));
@@ -799,11 +805,13 @@ mod tests {
         assert!(use_main_only_lower(&base, false, false));
         assert!(use_main_only_lower(&Cfg { test: Some(false), ..Default::default() }, false, false));
         assert!(use_main_only_lower(&Cfg { build_script: true, ..Default::default() }, false, false));
-        // Override / scoreboard / library / host modes keep full root enumeration.
+        assert!(use_main_only_lower(&Cfg { pm_host: true, keep_going: true, ..Default::default() }, false, false));
+        // Override / scoreboard / library / shared-world host modes keep full root enumeration.
         assert!(!use_main_only_lower(&base, false, true));
         assert!(!use_main_only_lower(&base, true, false));
+        assert!(!use_main_only_lower(&Cfg { pm_host: true, keep_going: true, ..Default::default() }, true, false));
+        assert!(!use_main_only_lower(&Cfg { pm_host: true, keep_going: true, ..Default::default() }, false, true));
         assert!(!use_main_only_lower(&Cfg { keep_going: true, ..Default::default() }, false, false));
-        assert!(!use_main_only_lower(&Cfg { pm_host: true, ..Default::default() }, false, false));
         assert!(!use_main_only_lower(&Cfg { output_kind: OutputKind::Cdylib, ..Default::default() }, false, false));
         assert!(!use_main_only_lower(&Cfg { output_kind: OutputKind::Staticlib, ..Default::default() }, false, false));
     }

@@ -2031,7 +2031,7 @@ fn direct_reg_casts_unary_icmp_ovf_execute_and_match_cpu_twin() {
 fn br_ovf_scalar_adds_subs_execute_and_match_cpu_twin() {
     let t = Twin::new();
     let (ca, cb, fd) = (pack_ca, pack_cb, pack_fd);
-    exact_leaf(&t, "br_ovf_leaf", 7, (None, 4, 0), |b| {
+    exact_leaf(&t, "br_ovf_leaf", 6, (None, 4, 0), |b| {
         let (p0, ovf_blk) = (b.slot(TY_I64), b.new_block());
         b.op(OP_PARAM, TY_I64, ro(1), p0, 0, 0);
         b.op(OP_ADDOVF_U, TY_I64, 3 | ca(1) | ro(1), p0, p0, 1);
@@ -2347,11 +2347,11 @@ fn callee_saved_x19_x26_and_x15_ptridx_execute_and_match_cpu_twin() {
     t.exec_both(&m, "w28_x19_x26", "ok\n");
 }
 
-/// 2-word direct-register `OP_JMPZ`/`OP_JMPNZ` across low/high tags, taken/not-taken, `can_skip_store` guard.
+/// 1-word short `K_B19` direct-register `OP_JMPZ`/`OP_JMPNZ` across low/high tags, taken/not-taken, `can_skip_store` guard.
 #[test]
 fn direct_reg_jmpz_jmpnz_execute_and_match_cpu_twin() {
     let t = Twin::new();
-    exact_leaf(&t, "w29_jmpz", 7, (None, 4, 0), |b| {
+    exact_leaf(&t, "w29_jmpz", 5, (None, 4, 0), |b| {
         let (p, b_z, b_nz) = (b.slot(TY_I8), b.new_block(), b.new_block());
         b.op(OP_PARAM, TY_I8, ro(1), p, 0, 0);
         b.op(OP_JMPZ, TY_I8, pack_ca(1), 0, p, b_z.0);
@@ -2918,4 +2918,291 @@ fn far_composite_subfield_jmpnz_jmpz_and_long_branch_exec() {
     write_ret(b, write, msg, 3, 5, Some(trap));
 
     t.exec_both(&m, "far_composite_jmpnz_long_branch", "ok\n");
+}
+
+#[test]
+fn wave53a_copyn_loop_frameaddr_short_br_and_selective_far_calls() {
+    let t = Twin::new();
+    // 1. Exact word-count checks for Win #1 (`OP_COPYN` loop), Win #2 (`OP_FRAMEADDR` < 4096 & direct-reg),
+    //    Win #3A (fallthrough `OP_BR` elision -> 0w), and Win #3B (`K_B19` short branches).
+    // - `OP_COPYN` 512 B (16 chunks of 32 B): 2 setup + 1 movz + 4 loop = 7 words (+ 1w `ret` = 8w total, vs 35w unrolled).
+    exact_leaf(&t, "w53_copyn_512", 8, (None, 4, 0), |b| {
+        b.op(OP_COPYN, TY_I8, 0, 512, 0, 512);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);
+    });
+    // - `OP_FRAMEADDR` < 4096: direct-reg (`1w`), stencil (`2w`), and >= 4096 (`3w`) + `ret` (`1w`) = 7w total.
+    exact_leaf(&t, "w53_frameaddr", 7, (None, 4, 0), |b| {
+        let (s1, s2, s3) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR));
+        b.op(OP_FRAMEADDR, TY_PTR, ro(1), s1, 64, 0);    // 1w: add x12, sp, #64
+        b.op(OP_FRAMEADDR, TY_PTR, 0, s2, 64, 0);        // 2w: add x0, sp, #64; str x0, [sp, #s2]
+        b.op(OP_FRAMEADDR, TY_PTR, 0, s3, 4096, 0);      // 3w: add lo; add hi; str
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);                 // 1w: ret
+    });
+    // - Fallthrough `OP_BR` elision (0w) + chained fallthrough + 2w direct-reg `OP_JMP_EQ` (`K_B19`):
+    //   `OP_PARAM` (1w) + `OP_JMP_EQ` imm12 short direct-reg (2w) + fallthrough `OP_BR` (0w) + `OP_BR` (0w) + `OP_RET` (1w) = 4w.
+    exact_leaf(&t, "w53_fallthrough_short_jmp", 4, (None, 4, 0), |b| {
+        let (p, b1, b2) = (b.slot(TY_I64), b.new_block(), b.new_block());
+        b.op(OP_PARAM, TY_I64, ro(1), p, 0, 0);
+        b.op(OP_JMP_EQ, TY_I64, 1 | pack_ca(1), b2.0, p, 42);
+        b.br(b1);
+        b.place(b1);
+        b.br(b2);
+        b.place(b2);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);
+    });
+
+    // 2. End-to-end execution of `OP_COPYN` and `OP_MEMCPY` loop across aligned/unaligned sizes (96, 128, 131, 512, 1039 B),
+    //    `OP_FRAMEADDR` direct-reg + short stencil + >= 4096, and fallthrough `OP_BR` + `K_B19` backward/forward loops.
+    {
+        let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 2048, funcs: 4, blocks: 64 }).unwrap();
+        let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
+        let main = m.declare_func();
+        m.entry_func = main.0;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        let src = b.slot_bytes(1056, 16);
+        let dst = b.slot_bytes(1056, 16);
+        // Use direct-reg `OP_FRAMEADDR` (< 4096) to get `src` and `dst` pointers.
+        let (p_src, p_dst) = (b.slot(TY_PTR), b.slot(TY_PTR));
+        b.op(OP_FRAMEADDR, TY_PTR, pack_fd(1), p_src, src, 0);
+        b.op(OP_FRAMEADDR, TY_PTR, pack_fd(2), p_dst, dst, 0);
+        // Fill `src[0..1039]` with byte `(i * 7 + 3) & 0xFF` using a backward `K_B19` loop.
+        let (i, lim, val, tmp) = (b.konst_new(TY_I64, 0), b.konst_new(TY_I64, 1039), b.slot(TY_I8), b.slot(TY_I64));
+        let (lp, lp_end) = (b.new_block(), b.new_block());
+        b.br(lp); // fallthrough -> 0w
+        b.place(lp);
+        let seven = b.konst_new(TY_I64, 7);
+        b.bin(OP_MUL, TY_I64, tmp, i, seven);
+        b.op(OP_ADDI, TY_I64, 0, tmp, tmp, 3);
+        b.op(OP_TRUNC, TY_I8, 0, val, tmp, 0);
+        b.op(OP_STORE_IDX, TY_I8, 0, p_src, val, i);
+        b.op(OP_ADDI, TY_I64, 0, i, i, 1);
+        b.jmp_cmp(OP_JMP_ULT, TY_I64, i, lim, lp);
+        b.br(lp_end); // fallthrough -> 0w
+        b.place(lp_end);
+        // Exercise both `OP_COPYN` (131 B, 512 B) and `OP_MEMCPY` (128 B, 1039 B) looped paths.
+        b.op(OP_COPYN, TY_I8, 0, dst, src, 131);
+        b.op(OP_MEMCPY, TY_I8, 0, p_dst, p_src, 1039);
+        // Verify every copied byte in `dst[0..1039]` matches `src[0..1039]`.
+        let (j, a_b, b_b) = (b.konst_new(TY_I64, 0), b.slot(TY_I8), b.slot(TY_I8));
+        let vlp = b.new_block();
+        b.br(vlp); // fallthrough -> 0w
+        b.place(vlp);
+        b.op(OP_LOAD_IDX, TY_I8, 0, a_b, p_src, j);
+        b.op(OP_LOAD_IDX, TY_I8, 0, b_b, p_dst, j);
+        b.jmp_cmp(OP_JMP_NE, TY_I8, a_b, b_b, trap);
+        b.op(OP_ADDI, TY_I64, 0, j, j, 1);
+        b.jmp_cmp(OP_JMP_ULT, TY_I64, j, lim, vlp);
+        write_ret(b, write, msg, 3, 0, Some(trap));
+        t.exec_both(&m, "w53_copyn_memcpy_exec", "ok\n");
+    }
+
+    // 3. Selective per-call `far_calls` (Win #4): with `far_threshold = 200` and 3 near calls (`safe_reach = 178`),
+    //    a close call (`dist < 178`) stays 1-word `bl` while a distant call (`dist >= 178`) widens to 3-word
+    //    `adrp+add+blr`, producing strictly fewer bytes than global all-far AND bit-exact GPU==CPU output!
+    {
+        let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 2048, funcs: 8, blocks: 32 }).unwrap();
+        let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
+        let (far_callee, pad_fn, close_callee, dead_fn, main) =
+            (m.declare_func(), m.declare_func(), m.declare_func(), m.declare_func(), m.declare_func());
+        m.entry_func = main.0;
+        {
+            let mut b = FuncBuilder::new(&mut m, far_callee, 0);
+            let x = b.param(TY_I64, 0);
+            let r = b.slot(TY_I64);
+            b.op(OP_ADDI, TY_I64, 0, r, x, 1);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        {
+            // ~240 words of live padding separating `far_callee` (at start) from `close_callee` & `main` (at end).
+            let mut b = FuncBuilder::new(&mut m, pad_fn, 0);
+            let mut acc = b.param(TY_I64, 0);
+            let one = b.konst_new(TY_I64, 1);
+            for _ in 0..80 {
+                acc = b.bin_new(OP_ADD, TY_I64, acc, one);
+            }
+            b.ret_val(TY_I64, acc);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, close_callee, 0);
+            let x = b.param(TY_I64, 0);
+            let r = b.slot(TY_I64);
+            b.op(OP_ADDI, TY_I64, 0, r, x, 2);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, dead_fn, 0);
+            b.ret();
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, main, 0);
+            let trap = b.new_block();
+            let v10 = b.konst_new(TY_I64, 10);
+            // Far call: `main` -> `far_callee` (distance > 250 words >= safe_reach).
+            b.op(OP_ARG, TY_I64, 0, 0, v10, 0);
+            b.op(OP_CALL, TY_I64, 0, 0, far_callee.0, 0);
+            let r1 = b.slot(TY_I64);
+            b.op(OP_RETVAL, TY_I64, 0, r1, 0, 0);
+            // Keep `pad_fn` live (also far from `main` -> widens too).
+            b.op(OP_ARG, TY_I64, 0, 0, r1, 0);
+            b.op(OP_CALL, TY_I64, 0, 0, pad_fn.0, 0);
+            let r2 = b.slot(TY_I64);
+            b.op(OP_RETVAL, TY_I64, 0, r2, 0, 0);
+            // Close call: `main` -> `close_callee` (distance ~25 words << safe_reach -> stays 1-word `bl`!).
+            b.op(OP_ARG, TY_I64, 0, 0, r2, 0);
+            b.op(OP_CALL, TY_I64, 0, 0, close_callee.0, 0);
+            let r3 = b.slot(TY_I64);
+            b.op(OP_RETVAL, TY_I64, 0, r3, 0, 0);
+            eq_const(&mut b, TY_I64, r3, 93, trap);
+            write_ret(b, write, msg, 3, 0, Some(trap));
+        }
+        let mut ctx = MetalContext::empty().unwrap();
+        let (be_sel, _) = Backend::new(&mut ctx, None).unwrap();
+        let cpu_near = CpuBackend::new();
+        let near_tm = cpu_near.compile(&m, &format!("{}/w53_sel_near_ref", dirs().1)).unwrap();
+        let total_w = (near_tm.text_bytes / 4) as u32;
+        // Set threshold slightly below `total_w`: `main -> far_callee` and `main -> pad_fn` cross `safe_reach`
+        // (+16 B total), while `main -> close_callee` stays 1-word `bl` (0 B extra)!
+        let thresh = total_w - 40;
+        let be_sel = be_sel.far_call_threshold(thresh);
+        let cpu_sel = CpuBackend::new().far_call_threshold(thresh);
+        let cpu_sel_strip = CpuBackend::new().dead_strip(true).far_call_threshold(thresh);
+        let sel_tm = cpu_sel.compile(&m, &format!("{}/w53_sel_far_ref", dirs().1)).unwrap();
+        assert_eq!(
+            sel_tm.text_bytes,
+            near_tm.text_bytes + 2 * 8,
+            "selective far_calls should widen only the 2 distant calls and keep close_callee near (near={} sel={} total_w={total_w} thresh={thresh})",
+            near_tm.text_bytes,
+            sel_tm.text_bytes
+        );
+        let (path, _) = both(&ctx, &be_sel, &cpu_sel, &m, "w53_sel_far_whole").expect("sel_far compiles");
+        assert!(codesign_ok(&path) && run(&path) == (true, "ok\n".into()));
+        let (gp, cp) = (format!("{}/w53_sel_far_strip", dirs().0), format!("{}/w53_sel_far_strip", dirs().1));
+        be_sel.compile_stripped(&ctx, &m, &gp, true).unwrap();
+        cpu_sel_strip.compile(&m, &cp).unwrap();
+        assert_files_eq(&gp, &cp, "w53_sel_far_strip");
+        assert!(codesign_ok(&cp) && run(&cp) == (true, "ok\n".into()));
+    }
+}
+
+#[test]
+fn wave53b_x9_base_patch_rd_const0_copy_and_16b_copyn_exec_and_match_cpu_twin() {
+    let t = Twin::new();
+    // 1. Exact word-count checks for all 5 Wave 53B wins:
+    // - `OP_COPYN` 16 B aligned <= 504: `2w` (`ldp/stp x0,x1,[sp]`) + `1w` `ret` = `3w` (was `7w`, -57%!).
+    exact_leaf(&t, "w53b_copyn16_fast", 3, (None, 4, 0), |b| {
+        b.op(OP_COPYN, TY_I8, 0, 16, 0, 16);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);
+    });
+    // - `OP_MEMCPY` 16 B: `2w` setup + `2w` `ldr/str q0` = `4w`, `OP_MEMCPY` 24 B: `6w` + `1w` `ret` = `11w` (was `15w`).
+    exact_leaf(&t, "w53b_memcpy16_24", 11, (None, 4, 0), |b| {
+        let (p0, p1) = (b.slot(TY_PTR), b.slot(TY_PTR));
+        b.op(OP_MEMCPY, TY_I8, 0, p0, p1, 16);
+        b.op(OP_MEMCPY, TY_I8, 0, p0, p1, 24);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);
+    });
+    // - `OP_CONST 0` (`1w` `str zr`), direct-reg `OP_COPY` `ra->stack` (`1w` `str r{ra}`), `CAN_PATCH_RD` `OP_COPY`
+    //   `stack->rd` (`1w` `ldr r{rd}`), `skip_x9_base_reg` `OP_LOAD` (`2w` `ldr r0,[x{ra}]; str`) & `OP_STORE` (`2w`),
+    //   multi-`OP_NOP` fallthrough `OP_BR` (`0w`), + `OP_PARAM` (`1w`) + `OP_RET` (`1w`) = `9w` total!
+    exact_leaf(&t, "w53b_density_bundle", 9, (None, 4, 0), |b| {
+        let (p, s0, s1, s2, blk) = (b.slot(TY_PTR), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.new_block());
+        b.op(OP_PARAM, TY_PTR, ro(1), p, 0, 0);           // 1w: mov x12, x0
+        b.op(OP_CONST, TY_I64, 0, s0, 0, 0);              // 1w: str xzr, [sp, #s0]
+        b.op(OP_COPY, TY_I64, pack_ca(1), s1, p, 0);      // 1w: str x12, [sp, #s1]
+        b.op(OP_COPY, TY_I64, ro(2), s2, s0, 0);          // 1w: ldr x13, [sp, #s0]
+        b.op(OP_LOAD, TY_I64, pack_ca(1), s2, p, 8);      // 2w: ldr x0, [x12, #8]; str x0, [sp, #s2]
+        b.op(OP_STORE, TY_I64, pack_cb(1), p, s2, 16);    // 2w: ldr x0, [sp, #s2]; str x0, [x12, #16]
+        b.br(blk);                                        // 0w: fallthrough across OP_NOP
+        b.op(OP_NOP, TY_I8, 0, 0, 0, 0);                  // 0w
+        b.op(OP_NOP, TY_I8, 0, 0, 0, 0);                  // 0w
+        b.place(blk);
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);                  // 1w: ret
+    });
+
+    // 2. End-to-end execution of all 5 Wave 53B wins (GPU==CPU whole & stripped, codesign, native run).
+    let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 2048, funcs: 4, blocks: 64 }).unwrap();
+    let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
+    let ro_tag = m.add_rodata(b"W53B", 4);
+    let main = m.declare_func();
+    m.entry_func = main.0;
+    {
+        let start = m.n_ops;
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let trap = b.new_block();
+        let buf = b.slot_bytes(128, 16);
+        let dst = b.slot_bytes(128, 16);
+        // Zero-store `OP_CONST 0` across I8, I16, I32, I64, F64 (verify non-zero sentinel overwritten with 0).
+        let (z8, z16, z32, z64) = (b.konst_new(TY_I8, 0x5A), b.konst_new(TY_I16, 0x5A5A), b.konst_new(TY_I32, 0x5A5A5A5A), b.konst_new(TY_I64, 0x123456789ABCDEF0));
+        b.op(OP_CONST, TY_I8, 0, z8, 0, 0);
+        b.op(OP_CONST, TY_I16, 0, z16, 0, 0);
+        b.op(OP_CONST, TY_I32, 0, z32, 0, 0);
+        b.op(OP_CONST, TY_I64, 0, z64, 0, 0);
+        eq_const(&mut b, TY_I8, z8, 0, trap);
+        eq_const(&mut b, TY_I16, z16, 0, trap);
+        eq_const(&mut b, TY_I32, z32, 0, trap);
+        eq_const(&mut b, TY_I64, z64, 0, trap);
+
+        // Cache `p_buf` in `x19` (`pack_fd(4)`) via direct-reg `OP_FRAMEADDR`; `p_dst` in `x20` (`pack_fd(5)`).
+        let (p_buf, p_dst) = (b.slot(TY_PTR), b.slot(TY_PTR));
+        b.op(OP_FRAMEADDR, TY_PTR, pack_fd(4), p_buf, buf, 0);
+        b.op(OP_FRAMEADDR, TY_PTR, pack_fd(5), p_dst, dst, 0);
+
+        // `OP_STORE` with cached `rb = x19` and stack value (skip `mov x9, x19`, patch `rn = 19`!) + `I128` store/load!
+        let (v0, v1, v128) = (b.konst_new(TY_I64, 0x1111_2222_3333_4444), b.konst_new(TY_I64, 0x5555_6666_7777_8888), b.slot(TY_I128));
+        b.op(OP_STORE, TY_I64, pack_cb(4), p_buf, v0, 0);
+        b.op(OP_STORE, TY_I64, pack_cb(4), p_buf, v1, 8);
+        // `OP_LOAD` `TY_I128` with cached `ra = x19` -> `v128`, then `OP_STORE` `TY_I128` at `p_buf + 16`!
+        b.op(OP_LOAD, TY_I128, pack_ca(4), v128, p_buf, 0);
+        b.op(OP_STORE, TY_I128, pack_cb(4), p_buf, v128, 16);
+        // `OP_LOAD_IDX` (both scale 3 and mismatched scale 1) + `OP_STORE_IDX` with cached ptr `x19` & `CAN_PATCH_RD`!
+        let (idx2, idx16, ld_r, ld_s) = (b.konst_new(TY_I64, 2), b.konst_new(TY_I64, 12), b.slot(TY_I64), b.slot(TY_I64));
+        b.op(OP_LOAD_IDX, TY_I64, 3 | pack_ca(4) | ro(1), ld_r, p_buf, idx2); // x12 = *(p_buf + 16) = v0
+        b.op(OP_COPY, TY_I64, pack_ca(1), ld_s, ld_r, 0);                     // 1w `str x12, [sp, #ld_s]`
+        eq_const(&mut b, TY_I64, ld_s, 0x1111_2222_3333_4444, trap);
+        b.op(OP_STORE_IDX, TY_I64, 1 | pack_cb(4), p_buf, v1, idx16);         // *(p_buf + 24) = v1
+        let ld_check = b.slot(TY_I64);
+        b.op(OP_LOAD, TY_I64, pack_ca(4), ld_check, p_buf, 24);
+        eq_const(&mut b, TY_I64, ld_check, 0x5555_6666_7777_8888, trap);
+
+        // `CAN_PATCH_RD` on `OP_GLOBALADDR` (rodata), `OP_COPY` (stack -> reg_only), `OP_ADDI` (stack -> reg_only),
+        // AND `OP_COPY` forwarded (`skip == 1, body_len == 0` -> must still emit `mov r{rd}, r0`!).
+        let (p_ro, b0, b0_s) = (b.slot(TY_PTR), b.slot(TY_I8), b.slot(TY_I8));
+        b.op(OP_GLOBALADDR, TY_PTR, 1 | ro(1), p_ro, ro_tag, 0);              // 2w: adrp x0; add x12, x0, #lo
+        b.op(OP_LOAD, TY_I8, pack_ca(1) | ro(2), b0, p_ro, 0);                // 1w: ldrb w13, [x12] = 'W'
+        b.op(OP_COPY, TY_I8, pack_ca(2), b0_s, b0, 0);                        // 1w: strb w13, [sp, #b0_s]
+        eq_const(&mut b, TY_I8, b0_s, b'W' as u64, trap);
+        // Forwarded `OP_COPY` (`skip == 1` + `FLAG_REG_ONLY_D`):
+        let (f_src, f_dst, f_out) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+        b.op(OP_ADDI, TY_I64, 0, f_src, ld_s, 1);                             // writes x0 & [sp, #f_src]
+        b.op(OP_COPY, TY_I64, ro(3), f_dst, f_src, 0);                        // skip=1, body_len=0 -> `mov x14, x0`!
+        b.op(OP_COPY, TY_I64, pack_ca(3), f_out, f_dst, 0);
+        eq_const(&mut b, TY_I64, f_out, 0x1111_2222_3333_4445, trap);
+
+        // `OP_COPYN` 16 B fast (`ldp/stp`), `OP_MEMCPY` 24 B (`q0` + 8B), `OP_MEMCPY` 55 B (`32+16+4+2+1`)!
+        b.op(OP_COPYN, TY_I8, 0, dst, buf, 16);
+        let (d0, d1) = (b.slot(TY_I64), b.slot(TY_I64));
+        b.op(OP_LOAD, TY_I64, pack_ca(5), d0, p_dst, 0);
+        b.op(OP_LOAD, TY_I64, pack_ca(5), d1, p_dst, 8);
+        eq_const(&mut b, TY_I64, d0, 0x1111_2222_3333_4444, trap);
+        eq_const(&mut b, TY_I64, d1, 0x5555_6666_7777_8888, trap);
+        b.op(OP_STORE, TY_I64, pack_cb(4), p_buf, v0, 48);
+        b.op(OP_MEMCPY, TY_I8, 0, p_dst, p_buf, 55);
+        let d54 = b.slot(TY_I8);
+        b.op(OP_LOAD, TY_I8, pack_ca(5), d54, p_dst, 54);
+        eq_const(&mut b, TY_I8, d54, 0x11, trap);
+
+        // Multi-`OP_NOP` fallthrough `OP_BR` -> 0w!
+        let done = b.new_block();
+        b.br(done);
+        b.op(OP_NOP, TY_I8, 0, 0, 0, 0);
+        b.op(OP_NOP, TY_I8, 0, 0, 0, 0);
+        b.place(done);
+        write_ret(b, write, msg, 3, 2, Some(trap));
+        set_pro(&mut m, start, None, 5, 32);
+    }
+    t.exec_both(&m, "w53b_all_wins", "ok\n");
 }

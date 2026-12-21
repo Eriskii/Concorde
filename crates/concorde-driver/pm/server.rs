@@ -1,9 +1,10 @@
 //! The proc-macro server of a Concorde macro host (`docs/ARCHITECTURE.md`, "Proc macros"): compiled from source into
 //! the host executable with `proc_macro` (the client side of its bridge) and the proc-macro crates, it owns the token
-//! streams, spans and diagnostics of every expansion, and speaks rustc's 1.99.1 bridge to the macros. The compiler
-//! sends each invocation over a pipe and gets the output back; only what needs the compiler (lexing text, span
-//! positions) goes back over the pipe while a macro runs.
+//! streams, spans and diagnostics of every expansion, and speaks the active sysroot's `proc_macro::bridge` (1.99.1 and
+//! 1.100+ nightly via generated `abi.rs`). The compiler sends each invocation over a pipe and gets the output back;
+//! only what needs the compiler (lexing text, span positions) goes back over the pipe while a macro runs.
 
+mod abi;
 mod bridge;
 mod lex;
 mod methods;

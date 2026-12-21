@@ -80,10 +80,21 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
-    /// Packs a pure-literal scalar (or nested scalar) array expression directly into raw little-endian bytes so
-    /// large lookup tables (e.g. `brotli-decompressor`'s 122 KiB `kBrotliDictionary`) emit 1 rodata blob + 1 copy
-    /// instead of hundreds of thousands of `OP_CONST`/`OP_STORE` IR ops.
-    fn pack_const_array_into(&mut self, n: u32, t: u32, out: &mut Vec<u8>) -> R<bool> {
+    /// Whether `t` is a pure scalar, array, or tuple of packable types (`pack_const_into`).
+    fn is_packable_const_ty(&mut self, t: u32) -> bool {
+        match self.cx.tkind(t) {
+            tk::ARRAY => self.array_parts(t).is_ok_and(|(et, _)| self.is_packable_const_ty(et)),
+            tk::TUPLE => self.field_tys(t, 0).is_ok_and(|fts| fts.into_iter().all(|ft| self.is_packable_const_ty(ft))),
+            _ => {
+                self.tl(t).is_ok_and(|tl| tl.sc.is_some_and(|sc| sc != TY_I128)) && !self.is_f16(t) && !self.is_f128(t)
+            }
+        }
+    }
+
+    /// Packs a pure-literal scalar, tuple, or nested array expression directly into pre-zeroed little-endian `dst`
+    /// bytes so large lookup tables (e.g. `brotli-decompressor`'s `kBrotliDictionary`, `unicode_names2`'s 13,491-tuple
+    /// `NAME2CODE_DISP`) emit 1 rodata blob + 1 copy instead of hundreds of thousands of `OP_CONST`/`OP_STORE` IR ops.
+    fn pack_const_into(&mut self, n: u32, t: u32, dst: &mut [u8]) -> R<bool> {
         let mut cur = n;
         loop {
             if self.tb.adj.get(&cur).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&cur) {
@@ -95,22 +106,48 @@ impl Fx<'_, '_, '_> {
             }
             break;
         }
-        if self.cx.tkind(t) == tk::ARRAY {
-            if self.nk(cur) != k::E_ARRAY {
-                return Ok(false);
-            }
-            let (et, _) = self.array_parts(t)?;
-            let kids = self.kids(cur);
-            for &c in &kids {
-                if !self.pack_const_array_into(c, et, out)? {
+        match self.cx.tkind(t) {
+            tk::ARRAY => {
+                if self.nk(cur) != k::E_ARRAY {
                     return Ok(false);
                 }
+                let (et, _) = self.array_parts(t)?;
+                let esz = self.tl(et)?.size as usize;
+                let kids = self.kids(cur);
+                if kids.len().checked_mul(esz) != Some(dst.len()) {
+                    return Ok(false);
+                }
+                for (i, &c) in kids.iter().enumerate() {
+                    if !self.pack_const_into(c, et, &mut dst[i * esz..(i + 1) * esz])? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
-            return Ok(true);
+            tk::TUPLE => {
+                if self.nk(cur) != k::E_TUPLE {
+                    return Ok(false);
+                }
+                let tl = self.tl(t)?;
+                let fts = self.field_tys(t, 0)?;
+                let kids = self.kids(cur);
+                if kids.len() != fts.len() || tl.size as usize != dst.len() {
+                    return Ok(false);
+                }
+                for (fi, (&c, &ft)) in kids.iter().zip(&fts).enumerate() {
+                    let off = self.field_off(&tl, 0, fi)? as usize;
+                    let fsz = self.tl(ft)?.size as usize;
+                    if !self.pack_const_into(c, ft, &mut dst[off..off + fsz])? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            _ => {}
         }
         let tl = self.tl(t)?;
         let Some(sc) = tl.sc else { return Ok(false) };
-        if sc == TY_I128 || self.is_f16(t) || self.is_f128(t) {
+        if sc == TY_I128 || self.is_f16(t) || self.is_f128(t) || tl.size as usize != dst.len() {
             return Ok(false);
         }
         let neg = if self.nk(cur) == k::E_UNARY && (self.fl(cur) & k::F_OP_MASK) == k::U_NEG {
@@ -153,8 +190,7 @@ impl Fx<'_, '_, '_> {
             }
             _ => return Ok(false),
         };
-        let sz = tl.size as usize;
-        out.extend_from_slice(&bits.to_le_bytes()[..sz]);
+        dst.copy_from_slice(&bits.to_le_bytes()[..dst.len()]);
         Ok(true)
     }
 
@@ -166,9 +202,9 @@ impl Fx<'_, '_, '_> {
             let p = self.obj(0, tl.align);
             return Ok(self.load_v(p, &tl));
         }
-        if tl.size >= 16 {
-            let mut bytes = Vec::with_capacity(tl.size as usize);
-            if self.pack_const_array_into(n, t, &mut bytes)? && bytes.len() == tl.size as usize {
+        if tl.size >= 16 && self.is_packable_const_ty(t) {
+            let mut bytes = vec![0u8; tl.size as usize];
+            if self.pack_const_into(n, t, &mut bytes)? {
                 let p = self.dest_or_obj(n, &tl);
                 let off = self.cx.rodata(self.b.m, &bytes);
                 let ro = self.tmp(TY_PTR);

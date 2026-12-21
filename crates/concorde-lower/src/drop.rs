@@ -376,9 +376,7 @@ impl Fx<'_, '_, '_> {
             }
             self.drop_impl(pl, t)?;
             let ents = self.scopes.last().unwrap().clone();
-            for e in ents.iter().rev() {
-                self.drop_ent(*e)?;
-            }
+            self.drop_in_order(ents.iter().rev().copied())?;
             self.pop_drop_scope();
             return Ok(());
         }

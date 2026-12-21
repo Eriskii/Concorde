@@ -60,6 +60,11 @@ __attribute__((always_inline)) inline uint patch_word(uint w, uint kind, ulong v
             if (rel < -(1l << 25) || rel >= (1l << 25)) bad = true;
             return w | uint(rel & 0x3FFFFFFl);
         }
+        case K_B19: {
+            long rel = (long(v) - long(pc)) >> 2;
+            if (rel < -(1l << 18) || rel >= (1l << 18)) bad = true;
+            return w | (uint(rel & 0x7FFFFl) << 5u);
+        }
         case K_ADRP: {
             long pg = long(v >> 12) - long(pc >> 12);
             if (pg < -(1l << 20) || pg >= (1l << 20)) bad = true;
@@ -85,89 +90,124 @@ kernel void cg_emit(
     device const ulong* L           [[buffer(5)]],
     device uint*        file        [[buffer(6)]],
     device atomic_uint* status      [[buffer(7)]],
-    constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = flags (bit 0: strip, bit 1: far_calls)
+    constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = flags (bit 0: strip, bit 1: all_far, bit 2: sel_far)
     device const uint*  op_live     [[buffer(9)]],
     device const uint*  block_head  [[buffer(10)]],
     constant uint&      base_gid    [[buffer(11)]],
+    device const uint*  far_bits    [[buffer(12)]],
     uint tid [[thread_position_in_grid]]
 ) {
     uint gid = base_gid + tid;
     if (gid >= counts.x) return;
     if ((counts.w & 1u) != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return;
     Op op = ops[gid];
-    if ((counts.w & 2u) != 0u && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
+    bool strip = (counts.w & 1u) != 0u;
+    bool next_live = gid + 1u < counts.x
+        && (!strip || ((op_live[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) != 0u);
+    if (is_fallthrough_br(ops, op, gid, counts.x, block_first, counts.z, op_live, strip)) {
+        return;
+    }
+    op = with_short_branch(op, gid, counts.x, block_first, counts.z);
+    bool is_far = ((counts.w & 2u) != 0u)
+        || (((counts.w & 4u) != 0u) && (((far_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u));
+    if (is_far && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
         op.flags |= 1u;
     }
-    bool can_next = gid + 1u < counts.x && ((block_head[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) == 0u
-        && ((counts.w & 1u) == 0u || ((op_live[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) != 0u);
+    bool can_next = next_live && ((block_head[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) == 0u;
     uint w0 = op_off[gid];
     device uint* out = file + (L[LF_TEXT_OFF] >> 2) + w0;
     ulong pc0 = L[LF_TEXT_VM] + 4ul * w0;
     bool bad = false, bad_id = false;
 
     if (op.code == OP_CONST) {
-        uint count; bool neg, wide;
-        const_plan(op, count, neg, wide);
-        uint direct_rd = const_direct_reg(op);
-        ulong v = const_value(op);
-        uint nch = wide ? 4u : 2u;
-        uint skip = neg ? 0xFFFFu : 0u;
-        uint n = 0;
-        for (uint k = 0; k < nch; k++) {
-            uint c = uint((v >> (16u * k)) & 0xFFFFul);
-            if (c == skip) continue;
-            if (n == 0u) {
-                out[0] = (neg ? movw(0x92800000u, 0x12800000u, wide, (~c) & 0xFFFFu, k)
-                              : movw(0xD2800000u, 0x52800000u, wide, c, k)) | direct_rd;
-            } else {
-                out[n] = movw(0xF2800000u, 0x72800000u, wide, c, k) | direct_rd;
-            }
-            n++;
-        }
-        if (n == 0u) {
-            out[0] = (neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u)
-                          : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u)) | direct_rd;
-            n = 1u;
-        }
-        if (direct_rd == 0u) {
-            uint mov_d = fill_d_mov(blob, op);
-            bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
-                || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
-            if (!skip_st) {
-                uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
-                if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
-                out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+        if (const_zero_store(op)) {
+            uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
+            if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
+            out[0] = 0x390003FFu | (s << 30u) | ((op.d >> s) << 10u);
+        } else {
+            uint count; bool neg, wide;
+            const_plan(op, count, neg, wide);
+            uint direct_rd = const_direct_reg(op);
+            ulong v = const_value(op);
+            uint nch = wide ? 4u : 2u;
+            uint skip = neg ? 0xFFFFu : 0u;
+            uint n = 0;
+            for (uint k = 0; k < nch; k++) {
+                uint c = uint((v >> (16u * k)) & 0xFFFFul);
+                if (c == skip) continue;
+                if (n == 0u) {
+                    out[0] = (neg ? movw(0x92800000u, 0x12800000u, wide, (~c) & 0xFFFFu, k)
+                                  : movw(0xD2800000u, 0x52800000u, wide, c, k)) | direct_rd;
+                } else {
+                    out[n] = movw(0xF2800000u, 0x72800000u, wide, c, k) | direct_rd;
+                }
                 n++;
             }
-            if (mov_d != 0u) {
-                out[n] = mov_d;
+            if (n == 0u) {
+                out[0] = (neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u)
+                              : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u)) | direct_rd;
+                n = 1u;
+            }
+            if (direct_rd == 0u) {
+                uint mov_d = fill_d_mov(blob, op);
+                bool skip_st = (mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
+                    || (can_next && can_skip_store(blob, op, ops[gid + 1u]));
+                if (!skip_st) {
+                    uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
+                    if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
+                    out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+                    n++;
+                }
+                if (mov_d != 0u) {
+                    out[n] = mov_d;
+                }
             }
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
-        uint n = op.b;
-        if (op.code == OP_COPYN) {
-            if (op.a >= 4096u || op.d >= 4096u) bad = true;
-            out[0] = 0x910003E0u | (op.d << 10) | 9u;   // add x9, sp, #d
-            out[1] = 0x910003E0u | (op.a << 10) | 10u;  // add x10, sp, #a
+        if (is_copyn_16_fast(op)) {
+            out[0] = 0xA94007E0u | ((op.a >> 3u) << 15u); // ldp x0, x1, [sp, #a]
+            out[1] = 0xA90007E0u | ((op.d >> 3u) << 15u); // stp x0, x1, [sp, #d]
         } else {
-            if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) bad = true;
-            out[0] = 0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u;   // ldr x9, [sp, #d]
-            out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
-        }
-        uint k = 2u, o = 0u;
-        // 32 bytes at a time: ldp q0, q1, [x10], #32; stp q0, q1, [x9], #32 (at most 1024 for 32 KiB).
-        for (uint i = 0; i < (n >> 5); i++) {
-            out[k++] = 0xACC10540u;
-            out[k++] = 0xAC810520u;
-        }
-        for (uint s = 3; s != 0xFFFFFFFFu; s--) {
-            uint cnt = (s == 3u) ? ((n >> 3) & 3u) : ((n >> s) & 1u);
-            for (uint i = 0; i < cnt; i++) {
-                uint imm = (o >> s) & 0xFFFu;
-                if ((o >> s) >= 4096u) bad = true;
-                out[k++] = (0x39400000u | (s << 30)) | (imm << 10) | (10u << 5);  // ldr{b,h,w,x} x0, [x10, #o]
-                out[k++] = (0x39000000u | (s << 30)) | (imm << 10) | (9u << 5);   // str  x0, [x9, #o]
-                o += 1u << s;
+            uint n = op.b;
+            if (op.code == OP_COPYN) {
+                if (op.a >= 4096u || op.d >= 4096u) bad = true;
+                out[0] = 0x910003E0u | (op.d << 10) | 9u;   // add x9, sp, #d
+                out[1] = 0x910003E0u | (op.a << 10) | 10u;  // add x10, sp, #a
+            } else {
+                if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) bad = true;
+                out[0] = 0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u;   // ldr x9, [sp, #d]
+                out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
+            }
+            uint k = 2u, o = 0u;
+            uint q32 = n >> 5;
+            if (q32 >= 4u) {
+                out[k++] = 0xD280000Bu | ((q32 & 0xFFFFu) << 5u);
+                if (q32 >= 65536u) {
+                    out[k++] = 0xF2A0000Bu | (((q32 >> 16) & 0xFFFFu) << 5u);
+                }
+                out[k++] = 0xACC10540u; // ldp q0, q1, [x10], #32
+                out[k++] = 0xAC810520u; // stp q0, q1, [x9], #32
+                out[k++] = 0xF100056Bu; // subs x11, x11, #1
+                out[k++] = 0x54FFFFA1u; // b.ne -12
+            } else {
+                for (uint i = 0; i < q32; i++) {
+                    out[k++] = 0xACC10540u;
+                    out[k++] = 0xAC810520u;
+                }
+            }
+            if (((n >> 4) & 1u) != 0u) {
+                out[k++] = 0x3DC00140u; // ldr q0, [x10]
+                out[k++] = 0x3D800120u; // str q0, [x9]
+                o = 16u;
+            }
+            for (uint s = 3; s != 0xFFFFFFFFu; s--) {
+                if (((n >> s) & 1u) != 0u) {
+                    uint imm = (o >> s) & 0xFFFu;
+                    if ((o >> s) >= 4096u) bad = true;
+                    out[k++] = (0x39400000u | (s << 30)) | (imm << 10) | (10u << 5);  // ldr{b,h,w,x} x0, [x10, #o]
+                    out[k++] = (0x39000000u | (s << 30)) | (imm << 10) | (9u << 5);   // str  x0, [x9, #o]
+                    o += 1u << s;
+                }
             }
         }
     } else {
@@ -179,12 +219,21 @@ kernel void cg_emit(
         uint drw = direct_reg_words(op, id);
         if (drw != NO_DIRECT) {
             if (drw == 1u) {
-                out[0] = direct_reg_word0(op);
+                if (op.code == OP_JMPNZ || op.code == OP_JMPZ) {
+                    ulong v = first_addr(op.b, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
+                    out[0] = patch_word(direct_reg_word0(op), K_B19, v, pc0, bad);
+                } else {
+                    out[0] = direct_reg_word0(op);
+                }
             } else if (drw == 2u) {
                 if (op.code == OP_JMPNZ || op.code == OP_JMPZ) {
                     ulong v = first_addr(op.b, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
                     out[0] = direct_reg_word0(op);
                     out[1] = patch_word(0x14000000u, K_B26, v, pc0 + 4ul, bad);
+                } else if (op.code >= OP_JMP_EQ && op.code <= OP_JMP_SLE) {
+                    ulong v = first_addr(op.d, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
+                    out[0] = direct_reg_word0(op);
+                    out[1] = patch_word(direct_reg_jmp_bcond_short(op.code), K_B19, v, pc0 + 4ul, bad);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
@@ -203,8 +252,9 @@ kernel void cg_emit(
             }
         } else {
             bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
-                && ((counts.w & 1u) == 0u || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
-            uint skip = (can_prev && can_forward(blob, ops[gid - 1u], op, id)) ? 1u : 0u;
+                && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
+            uint x9_reg = skip_x9_base_reg(op);
+            uint skip = (x9_reg != 0u || (can_prev && can_forward(blob, ops[gid - 1u], op, id))) ? 1u : 0u;
             uint mov_d = fill_d_mov(blob, op);
             uint skip_st = ((mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
                 || (can_next && can_skip_store(blob, op, ops[gid + 1u]))) ? 1u : 0u;
@@ -275,7 +325,30 @@ kernel void cg_emit(
                 ulong v = src_value(src, op, op_off, block_first, func_first, L, counts.xyz, bad_id);
                 out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4ul * dst_i, bad);
             }
-            if (mov_d != 0u) {
+            if (x9_reg != 0u) {
+                uint rn_mask = ~0x3E0u;
+                uint rn_bits = x9_reg << 5u;
+                if (op.code == OP_LOAD) {
+                    out[0] = (out[0] & rn_mask) | rn_bits;
+                    if (op.ty == 4u) out[1] = (out[1] & rn_mask) | rn_bits;
+                } else if (op.code == OP_LOAD_IDX) {
+                    out[1] = (out[1] & rn_mask) | rn_bits;
+                } else if (op.code == OP_STORE) {
+                    if (op.ty == 4u) {
+                        out[2] = (out[2] & rn_mask) | rn_bits;
+                        out[3] = (out[3] & rn_mask) | rn_bits;
+                    } else {
+                        out[1] = (out[1] & rn_mask) | rn_bits;
+                    }
+                } else if (op.code == OP_STORE_IDX) {
+                    out[2] = (out[2] & rn_mask) | rn_bits;
+                }
+            }
+            bool patch_rd = (mov_d != 0u) && ((uint(op.flags) & 0x1000u) != 0u)
+                && (((info1 >> 29u) & 1u) != 0u) && (body_len >= 1u);
+            if (patch_rd) {
+                out[body_len - 1u] |= cache_reg(unpack_fd(uint(op.flags)));
+            } else if (mov_d != 0u) {
                 out[body_len] = mov_d;
             }
         }

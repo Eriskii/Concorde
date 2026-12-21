@@ -154,13 +154,10 @@ impl Chk<'_> {
         }
     }
 
-    /// Whether global node `g` of body `bi` is a path to a local binding whose pattern has not given it its type yet:
-    /// its binding mode is still unknown, or it is nested in a pattern and its type is still unknown (the pattern's
-    /// equalities go in at the end of the round). Also as the tail of blocks and in parentheses (`Err(y) => { ..; y
-    /// }`).
-    fn local_pending(&mut self, bi: usize, g: u32) -> bool {
+    /// Unwraps parens and plain single-tail blocks from `g` to a local binding `(local_node, global_node)`.
+    fn resolve_local_binding(&self, bi: usize, g: u32) -> Option<(u32, u32)> {
         if g == NONE || self.body_of(g) != bi {
-            return false;
+            return None;
         }
         let b = self.bodies[bi];
         let mut n = g - self.bi[bi].base;
@@ -169,27 +166,36 @@ impl Chk<'_> {
                 k::E_PAREN => n = b.first_kid(n).unwrap(),
                 k::E_BLOCK => match b.last_kid(n) {
                     Some(s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.first_kid(s).unwrap(),
-                    _ => return false,
+                    _ => return None,
                 },
                 k::E_PATH => {
                     let r = b.res[n as usize];
                     if r == 0 || res::class(r) != res::LOCAL {
-                        return false;
+                        return None;
                     }
                     let l = res::payload(r);
-                    let gl = self.g(bi, l);
-                    if self.bm[gl as usize] == 255 {
-                        return true;
-                    }
-                    let par = b.parent[l as usize];
-                    return par != NONE
-                        && (k::PAT_WILD..=k::PAT_CONST).contains(&b.kind[par as usize])
-                        && self.is_unresolved_var(self.ty[gl as usize]);
+                    return Some((l, self.g(bi, l)));
                 }
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
+    }
+
+    /// Whether global node `g` of body `bi` is a path to a local binding whose pattern has not given it its type yet:
+    /// its binding mode is still unknown, or it is nested in a pattern and its type is still unknown (the pattern's
+    /// equalities go in at the end of the round). Also as the tail of blocks and in parentheses (`Err(y) => { ..; y
+    /// }`).
+    fn local_pending(&mut self, bi: usize, g: u32) -> bool {
+        let Some((l, gl)) = self.resolve_local_binding(bi, g) else { return false };
+        if self.bm[gl as usize] == 255 {
+            return true;
+        }
+        let b = self.bodies[bi];
+        let par = b.parent[l as usize];
+        par != NONE
+            && (k::PAT_WILD..=k::PAT_CONST).contains(&b.kind[par as usize])
+            && self.is_unresolved_var(self.ty[gl as usize])
     }
 
     /// Whether a live projection item of body `body` normalizes into the variable `v` (shallow-resolved).
@@ -221,34 +227,9 @@ impl Chk<'_> {
     /// Whether `g` names a local whose pattern binding still has a live `pk::PAT` (e.g. `for obj in ...` waiting on
     /// `into_flat_iter`) or whose binding mode is still unknown.
     fn local_pat_live(&mut self, bi: usize, g: u32) -> bool {
-        if g == NONE || self.body_of(g) != bi {
-            return false;
-        }
-        let b = self.bodies[bi];
-        let mut n = g - self.bi[bi].base;
-        for _ in 0..16 {
-            match b.kind[n as usize] {
-                k::E_PAREN => n = b.first_kid(n).unwrap(),
-                k::E_BLOCK => match b.last_kid(n) {
-                    Some(s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.first_kid(s).unwrap(),
-                    _ => return false,
-                },
-                k::E_PATH => {
-                    let r = b.res[n as usize];
-                    if r == 0 || res::class(r) != res::LOCAL {
-                        return false;
-                    }
-                    let l = res::payload(r);
-                    let gl = self.g(bi, l);
-                    if self.bm[gl as usize] == 255 {
-                        return true;
-                    }
-                    return self.has_live_pend(bi as u32, |_, _, q| q.kind == pk::PAT && q.node == gl);
-                }
-                _ => return false,
-            }
-        }
-        false
+        let Some((_, gl)) = self.resolve_local_binding(bi, g) else { return false };
+        self.bm[gl as usize] == 255
+            || self.has_live_pend(bi as u32, |_, _, q| q.kind == pk::PAT && q.node == gl)
     }
 
     /// Whether `g` names an untyped parameter of a closure (`|field| ...`), whose type may still come from an outer
@@ -275,8 +256,7 @@ impl Chk<'_> {
         cl != NONE && b.kind[cl as usize] == k::E_CLOSURE && Self::closure_is_arg(b, cl)
     }
 
-    /// Whether another live coercion of the same kind into the same target already has a known (non-infer) source.
-    fn has_known_other_arm_source(&mut self, i: usize) -> bool {
+    fn any_other_arm(&mut self, i: usize, mut pred: impl FnMut(&mut Self, crate::cx::Pending) -> bool) -> bool {
         let p = self.pend[i];
         let to = self.shallow(p.b);
         let mut k = 0;
@@ -286,33 +266,25 @@ impl Chk<'_> {
                 continue;
             }
             let q = self.pend[j];
-            if q.kind == pk::COERCE && q.c == p.c && self.shallow(q.b) == to {
-                let sa = self.shallow(q.a);
-                if !self.is_infer(sa) {
-                    return true;
-                }
+            if q.kind == pk::COERCE && q.c == p.c && self.shallow(q.b) == to && pred(self, q) {
+                return true;
             }
         }
         false
     }
 
+    /// Whether another coercion of the same kind into the same target already has a known (non-infer) source.
+    fn has_known_other_arm_source(&mut self, i: usize) -> bool {
+        self.any_other_arm(i, |s, q| {
+            let sa = s.shallow(q.a);
+            !s.is_infer(sa)
+        })
+    }
+
     /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
     /// same type: arms, `break` values, array elements).
     pub(crate) fn has_other_arm_source(&mut self, i: usize) -> bool {
-        let p = self.pend[i];
-        let to = self.shallow(p.b);
-        let mut k = 0;
-        while let Some(j) = self.body_item(p.body, k) {
-            k += 1;
-            if j == i {
-                continue;
-            }
-            let q = self.pend[j];
-            if q.kind == pk::COERCE && q.c == p.c && self.shallow(q.b) == to {
-                return true;
-            }
-        }
-        false
+        self.any_other_arm(i, |_, _| true)
     }
 
     pub(crate) fn arm_sources(&mut self, i: usize) -> Vec<u32> {
@@ -619,8 +591,7 @@ impl Chk<'_> {
                 Fire::Done
             }
             // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` / `Pin<Box<[T]>>` (`Pin`'s `CoerceUnsized`).
-            (tk::ADT, tk::ADT) if self.pin_unsize(from, to).is_some() => {
-                let (sx, sy) = self.pin_unsize(from, to).unwrap();
+            (tk::ADT, tk::ADT) if let Some((sx, sy)) = self.pin_unsize(from, to) => {
                 if self.is_infer(sx) {
                     return if self.phase == 0 { Fire::Wait } else { self.unify_coerce(from, to) };
                 }
@@ -706,35 +677,34 @@ impl Chk<'_> {
             return self.fire_coerce(i);
         }
         // A live `pk::CALL` / `pk::METHOD` on this node (`exit_rustc(code) -> !` coerced to a tuple in Phase 0, or
-        // `let bar: Box<dyn Bar> = v.clone()` in Phase 1): let the call fire before unifying `?ret` directly with
-        // `to0`, preserving both `Adj::NeverToAny` (`tb.ty[call] == !`) and `Adj::Unsize` (rule 94).
+        // `let bar: Box<dyn Bar> = v.clone()` in Phase 1, or expected-call rule 782/1048): let the call fire before
+        // unifying `?ret` directly with `to0`, preserving both `Adj::NeverToAny` and `Adj::Unsize` (rule 94).
         let g = self.unparen_g(p.node);
-        if !self.is_infer(to0)
-            && self.phase < 2
-            && matches!(self.node_kind(g), k::E_CALL | k::E_METHOD)
-            && self.has_live_pend(p.body, |_, _, q| q.node == g && matches!(q.kind, pk::CALL | pk::METHOD))
-        {
-            return Fire::Wait;
-        }
-        if !self.is_infer(to0) && self.expected_node(p.node) {
-            // Expected call (rule 782 / rule 1048): wait for its call item before accepting target.
-            if matches!(self.node_kind(g), k::E_CALL | k::E_METHOD) {
-                if self.has_live_pend(p.body, |_, _, q| q.node == g && matches!(q.kind, pk::CALL | pk::METHOD)) {
-                    return Fire::Wait;
-                }
-                self.inf.drain_own(&mut self.s.tcx);
-                let a = self.shallow(p.a);
-                if !self.is_infer(a) {
-                    return self.fire_coerce(i);
-                }
-                // Wait for a live projection deciding the call's return type (e.g. `CollectAndApply::Output` ->
-                // `&RawList` deref-coercing to `&[GenericArg]` in `impl_interner.rs:296`).
-                if self.phase < 2 && self.proj_decides(p.body, a) {
-                    return Fire::Wait;
-                }
+        let is_call_node = matches!(self.node_kind(g), k::E_CALL | k::E_METHOD);
+        if !self.is_infer(to0) {
+            let expected = self.expected_node(p.node);
+            if is_call_node
+                && (self.phase < 2 || expected)
+                && self.has_live_pend(p.body, |_, _, q| q.node == g && matches!(q.kind, pk::CALL | pk::METHOD))
+            {
+                return Fire::Wait;
             }
-            self.unify_now(p.a, p.b);
-            return self.fire_coerce(i);
+            if expected {
+                if is_call_node {
+                    self.inf.drain_own(&mut self.s.tcx);
+                    let a = self.shallow(p.a);
+                    if !self.is_infer(a) {
+                        return self.fire_coerce(i);
+                    }
+                    // Wait for a live projection deciding the call's return type (e.g. `CollectAndApply::Output` ->
+                    // `&RawList` deref-coercing to `&[GenericArg]` in `impl_interner.rs:296`).
+                    if self.phase < 2 && self.proj_decides(p.body, a) {
+                        return Fire::Wait;
+                    }
+                }
+                self.unify_now(p.a, p.b);
+                return self.fire_coerce(i);
+            }
         }
         // Argument whose input is still unresolved (rule 1045).
         if p.c == cm::PLAIN && self.is_unresolved_var(to0) && self.expected_node(p.node) && self.is_call_arg(p.node) {
@@ -830,9 +800,10 @@ impl Chk<'_> {
         // (A pointer to something unsized already, `Box<dyn Tr>`, `&[T]`, `&str`, has nothing left to unsize to: it
         // decides at once. Waiting let a later statement decide the type: `let mut v = vec![if c { b as Box<dyn Tr> }
         // else { .. }].pop().unwrap(); .. v = Box::new(String::new());` made it a `Box<String>`.)
-        let unsizes = (matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
-            || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1]))))
-            && !self.points_to_unsized(from);
+        let smart_ptr =
+            fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1]));
+        let unsizes =
+            (matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT) || smart_ptr) && !self.points_to_unsized(from);
         if self.phase == 0
             && (((unsizes || matches!(fk, tk::FN_DEF | tk::CLOSURE))
                 && p.c == cm::TAIL
@@ -855,7 +826,7 @@ impl Chk<'_> {
         // typed the call `str`).
         let pointer_like =
             matches!(fk, tk::REF | tk::REF_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::PTR_MUT | tk::PTR_CONST)
-                || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1])));
+                || smart_ptr;
         if pointer_like
             && (p.c == cm::ARM
                 || (p.c == cm::EXPECT
@@ -878,20 +849,13 @@ impl Chk<'_> {
         // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), or a `CoerceUnsized`
         // smart pointer (`Box`, `Arc`, `Rc`, `Pin`, etc.) unless its pointee is already a slice/`str` (which cannot
         // unsize, upcast, or drop auto traits: `own = make(); &own` with `Box<[u32]>` decides `own` at once).
-        let adt_coerces = fk == tk::ADT && {
-            let def = self.ent(from)[1];
-            if def == self.lang.pin {
-                true
-            } else if def == self.lang.boxed || self.adt_coerces(def) {
-                let first = self.list_ref(self.ent(from)[2]).first().copied();
-                !first.is_some_and(|a| {
-                    let s = self.shallow(a);
-                    matches!(self.kind(s), tk::SLICE | tk::STR)
-                })
-            } else {
-                false
-            }
-        };
+        let adt_coerces = fk == tk::ADT
+            && (self.ent(from)[1] == self.lang.pin
+                || (smart_ptr
+                    && !self.list_ref(self.ent(from)[2]).first().copied().is_some_and(|a| {
+                        let s = self.shallow(a);
+                        matches!(self.kind(s), tk::SLICE | tk::STR)
+                    })));
         let safe_fn_ptr =
             fk == tk::FN_PTR && self.s.tcx.list(self.ent(from)[1])[0] & concorde_ty::consts::fnh::UNSAFE == 0;
         let may_coerce = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
@@ -1208,6 +1172,14 @@ impl Chk<'_> {
         (to_dyn || to_slice).then_some((px, py))
     }
 
+    fn eval_trait(&mut self, bi: usize, tr: u32, args: &[u32]) -> bool {
+        let prev = self.use_eval;
+        self.use_eval = true;
+        let ok = self.solve_trait(bi, tr, args, false) == Status::Ok;
+        self.use_eval = prev;
+        ok
+    }
+
     /// Two different instances of one `CoerceUnsized` ADT without unknowns, `from: CoerceUnsized<to>` proven (by a
     /// where-clause of the body's fn, or an impl).
     fn coerce_unsized_holds(&mut self, bi: usize, from: u32, to: u32) -> bool {
@@ -1221,16 +1193,7 @@ impl Chk<'_> {
             return false;
         }
         let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
-        if tr == 0 || tr == concorde_ty::consts::NONE {
-            return false;
-        }
-        // Full evaluation (not header-only selection!) so `where` clauses (`Ptr: CoerceUnsized<U>`, `T: Unsize<U>`)
-        // are proven — e.g. `Pin<&i32> -> Pin<&mut i32>` and `Box<i32> -> Box<String>` must NOT match the blanket header.
-        let prev = self.use_eval;
-        self.use_eval = true;
-        let ok = self.solve_trait(bi, tr, &[rf, rt], false) == Status::Ok;
-        self.use_eval = prev;
-        ok
+        tr != 0 && tr != concorde_ty::consts::NONE && self.eval_trait(bi, tr, &[rf, rt])
     }
 
     fn unify_coerce(&mut self, from: u32, to: u32) -> Fire {
@@ -1315,7 +1278,6 @@ impl Chk<'_> {
         Some(defs)
     }
 
-    /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
     /// Whether `from: CoerceShared<to>` holds (the unstable `reborrow`).
     fn coerces_shared(&mut self, bi: usize, from: u32, to: u32) -> bool {
         let tr = if self.lang.coerce_shared != 0 {
@@ -1323,14 +1285,7 @@ impl Chk<'_> {
         } else {
             self.f.lookup("core::marker::CoerceShared")
         };
-        if tr == u32::MAX {
-            return false;
-        }
-        let prev = self.use_eval;
-        self.use_eval = true;
-        let ok = self.solve_trait(bi, tr, &[from, to], false) == Status::Ok;
-        self.use_eval = prev;
-        ok
+        tr != u32::MAX && self.eval_trait(bi, tr, &[from, to])
     }
 
     /// First type arguments `(x, y)` when `from` and `to` are instances of the same `CoerceUnsized` ADT.
@@ -1821,6 +1776,29 @@ mod tests {
 
     /// Regression for `objc2::declare_class!`: `Self::method as extern "C" fn(_, _, _) -> _` must wait in
     /// `fire_cast` while `Self::method` is pending `pk::PATHREL`, then unify all 4 `_` holes.
+    fn assert_coerces(
+        f: &crate::facts::Facts,
+        w: &concorde_ty::solve_cpu::World,
+        tcx: &concorde_ty::solve_cpu::Tcx,
+        lang: &Lang,
+        b: &Body,
+        cases: &[(u32, u32, bool)],
+        init: impl Fn(&mut Chk<'_>),
+    ) {
+        for &(from, to, expect_ok) in cases {
+            let mut chk = Chk::new(f, w, Solver::new(w, tcx.clone()), lang, vec![b]);
+            init(&mut chk);
+            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
+            chk.run();
+            let (_, verdicts) = chk.typed_with_verdicts(false);
+            if expect_ok {
+                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
+            } else {
+                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
+            }
+        }
+    }
+
     #[test]
     fn pathrel_method_cast_to_fn_ptr_with_infer_holes() {
         let mut tcx = base_tcx();
@@ -2143,7 +2121,7 @@ mod tests {
         assert_eq!(chk.arm_lub(i0), Some(unsafe_fp));
     }
 
-    /// P0 #3: `&T -> &mut T` and `&T -> *mut T` must be rejected; `&mut T -> &T` / `&T -> *const T` stay clean.
+    /// `&T -> &mut T` and `&T -> *mut T` must be rejected; `&mut T -> &T` / `&T -> *const T` stay clean.
     #[test]
     fn rejects_ref_to_mut_ref_and_ref_to_mut_ptr_coercion() {
         let mut tcx = base_tcx();
@@ -2160,24 +2138,22 @@ mod tests {
         let lang = Lang::new(&f);
         let b = Ast::fn_body(1, 0, 0, |_, _, _| {});
 
-        for (from, to, expect_ok) in [
-            (r_imm, r_mut, false),
-            (r_imm, p_mut, false),
-            (r_mut, r_imm, true),
-            (r_imm, p_imm, true),
-            (r_mut, p_mut, true),
-            (r_mut, p_imm, true),
-        ] {
-            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
-            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
-            chk.run();
-            let (_, verdicts) = chk.typed_with_verdicts(false);
-            if expect_ok {
-                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
-            } else {
-                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
-            }
-        }
+        assert_coerces(
+            &f,
+            &w,
+            &tcx,
+            &lang,
+            &b,
+            &[
+                (r_imm, r_mut, false),
+                (r_imm, p_mut, false),
+                (r_mut, r_imm, true),
+                (r_imm, p_imm, true),
+                (r_mut, p_mut, true),
+                (r_mut, p_imm, true),
+            ],
+            |_| {},
+        );
     }
 
     /// P0 #4: `pin_coerce` requires `pin_ergonomics`, never upgrades `&` to `&mut`, and requires `T: Unpin` when
@@ -2228,40 +2204,33 @@ mod tests {
         // Without `pin_ergonomics`, ALL Pin coercions must fail.
         let mut lang = Lang::new(&f);
         lang.pin = 1;
-        for (from, to) in [(pin_rm_nu, pin_r_nu), (pin_rm_iu, rm_iu), (rm_iu, pin_rm_iu)] {
-            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
-            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
-            chk.run();
-            assert!(matches!(chk.typed_with_verdicts(false).1[0], Verdict::TypeError(_)));
-        }
+        assert_coerces(&f, &w, &tcx, &lang, &b, &[(pin_rm_nu, pin_r_nu, false), (pin_rm_iu, rm_iu, false), (rm_iu, pin_rm_iu, false)], |_| {});
 
         // With `pin_ergonomics`: reject `& -> &mut` and `!Unpin` unpinning/pinning; allow `Pin<&mut T> -> Pin<&T>` and `Unpin`.
         f.crate_features = vec![vec!["pin_ergonomics".into()]];
         let mut lang = Lang::new(&f);
         lang.pin = 1;
-        for (from, to, expect_ok) in [
-            (pin_r_nu, rm_nu, false),     // Pin<&T> -> &mut T (mutability upgrade)
-            (r_nu, pin_rm_nu, false),     // &T -> Pin<&mut T> (mutability upgrade)
-            (pin_r_nu, pin_rm_nu, false), // Pin<&T> -> Pin<&mut T> (mutability upgrade)
-            (pin_rm_nu, rm_nu, false),    // Pin<&mut !Unpin> -> &mut !Unpin (missing Unpin)
-            (rm_nu, pin_rm_nu, false),    // &mut !Unpin -> Pin<&mut !Unpin> (missing Unpin)
-            (pin_rm_nu, pin_r_nu, true),  // Pin<&mut !Unpin> -> Pin<&!Unpin> (ReborrowPin)
-            (pin_rm_iu, rm_iu, true),     // Pin<&mut Unpin> -> &mut Unpin
-            (rm_iu, pin_rm_iu, true),     // &mut Unpin -> Pin<&mut Unpin>
-        ] {
-            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
-            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
-            chk.run();
-            let (_, verdicts) = chk.typed_with_verdicts(false);
-            if expect_ok {
-                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
-            } else {
-                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
-            }
-        }
+        assert_coerces(
+            &f,
+            &w,
+            &tcx,
+            &lang,
+            &b,
+            &[
+                (pin_r_nu, rm_nu, false),     // Pin<&T> -> &mut T (mutability upgrade)
+                (r_nu, pin_rm_nu, false),     // &T -> Pin<&mut T> (mutability upgrade)
+                (pin_r_nu, pin_rm_nu, false), // Pin<&T> -> Pin<&mut T> (mutability upgrade)
+                (pin_rm_nu, rm_nu, false),    // Pin<&mut !Unpin> -> &mut !Unpin (missing Unpin)
+                (rm_nu, pin_rm_nu, false),    // &mut !Unpin -> Pin<&mut !Unpin> (missing Unpin)
+                (pin_rm_nu, pin_r_nu, true),  // Pin<&mut !Unpin> -> Pin<&!Unpin> (ReborrowPin)
+                (pin_rm_iu, rm_iu, true),     // Pin<&mut Unpin> -> &mut Unpin
+                (rm_iu, pin_rm_iu, true),     // &mut Unpin -> Pin<&mut Unpin>
+            ],
+            |_| {},
+        );
     }
 
-    /// P0 #5: fn-item and closure-to-fn-ptr coercions must enforce safety, ABI, variadicity, captures, and arity.
+    /// Fn-item and closure-to-fn-ptr coercions must enforce safety, ABI, variadicity, captures, and arity.
     #[test]
     fn rejects_unsound_fn_item_and_closure_to_fn_ptr_coercions() {
         let mut tcx = base_tcx();
@@ -2298,30 +2267,29 @@ mod tests {
         let lang = Lang::new(&f);
         let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
 
-        for (from, to, expect_ok) in [
-            (unsafe_def, safe_fp, false),  // unsafe fn -> safe fn
-            (c_def, safe_fp, false),       // extern "C" fn -> Rust fn
-            (c_var_def, c_fp, false),      // variadic -> non-variadic
-            (safe_def, unsafe_fp, true),   // safe fn -> unsafe fn
-            (c_def, c_fp, true),           // extern "C" fn -> extern "C" fn
-            (cl_cap, safe_fp, false),      // capturing closure -> fn()
-            (cl_free, safe_1_fp, false),   // wrong arity closure -> fn(u8)
-            (cl_free, c_fp, false),        // closure -> extern "C" fn()
-            (cl_free, safe_fp, true),      // non-capturing closure -> fn()
-            (cl_free, unsafe_fp, true),    // non-capturing closure -> unsafe fn()
-        ] {
-            let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b]);
-            chk.cl_upvars.insert(100, false);
-            chk.cl_upvars.insert(101, true);
-            chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
-            chk.run();
-            let (_, verdicts) = chk.typed_with_verdicts(false);
-            if expect_ok {
-                assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
-            } else {
-                assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
-            }
-        }
+        assert_coerces(
+            &f,
+            &w,
+            &tcx,
+            &lang,
+            &b,
+            &[
+                (unsafe_def, safe_fp, false), // unsafe fn -> safe fn
+                (c_def, safe_fp, false),      // extern "C" fn -> Rust fn
+                (c_var_def, c_fp, false),     // variadic -> non-variadic
+                (safe_def, unsafe_fp, true),  // safe fn -> unsafe fn
+                (c_def, c_fp, true),          // extern "C" fn -> extern "C" fn
+                (cl_cap, safe_fp, false),     // capturing closure -> fn()
+                (cl_free, safe_1_fp, false),  // wrong arity closure -> fn(u8)
+                (cl_free, c_fp, false),       // closure -> extern "C" fn()
+                (cl_free, safe_fp, true),     // non-capturing closure -> fn()
+                (cl_free, unsafe_fp, true),   // non-capturing closure -> unsafe fn()
+            ],
+            |chk| {
+                chk.cl_upvars.insert(100, false);
+                chk.cl_upvars.insert(101, true);
+            },
+        );
     }
 
     /// P0 #6: eager unsatisfied trait bounds (`E0277`), value-to-`!` coercions, invalid casts, and unrelated errors in
@@ -3037,33 +3005,27 @@ mod tests {
     /// `opt.map_or(null(), |c| c)` where `opt: Opt<&u32>` and `null() -> *const ?T` — the closure's
     /// `FnOnce::Output == ?U` projection must not defer arg 1 (`null()`) via `cm::DECIDED_EARLIER`, so `null()`
     /// sets `?U = *const ?T` and `|c| c` coerces `&u32 -> *const u32`.
-    #[test]
-    fn map_or_null_ptr_before_closure_coerces_ref_to_const_ptr() {
+    /// Shared `Opt<T>::map_or<U, F>(self, default: U, f: F) -> U where F: FnOnce<(T,), Output = U>` test fixture.
+    fn check_opt_map_or(
+        mk_tys: impl FnOnce(&mut concorde_ty::solve_cpu::Tcx, u32) -> (u32, u32, Option<u32>),
+        mk_default: impl FnOnce(&mut Ast, u32),
+        msg: &str,
+    ) {
         use concorde_ty::consts::pk as ppk;
         use concorde_ty::solve_cpu::world::NS_TYPE;
         let mut tcx = base_tcx();
-        let u32_ty = ty::UINT0 + 2;
-        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
-        let ptr_u32 = tcx.mk(tk::PTR_CONST, u32_ty, 0);
-        let p0 = tcx.mk(tk::PARAM, 0, 0);
-        let p1 = tcx.mk(tk::PARAM, 1, 0);
-        let p2 = tcx.mk(tk::PARAM, 2, 0);
-        let ptr_p0 = tcx.mk(tk::PTR_CONST, p0, 0);
-        // Defs: 0=mod, 1=trait FnOnce<A>, 2=FnOnce::Output, 3=struct Opt<T>, 4=impl<T> Opt<T>,
-        //       5=Opt::map_or<U, F>(self, default: U, f: F) -> U where F: FnOnce<(T,), Output = U>,
-        //       6=fn null<T>() -> *const T, 7=fn test(opt: Opt<&u32>) -> *const u32
-        let opt_p0 = tcx.adt(3, &[p0]);
-        let opt_ref_u32 = tcx.adt(3, &[ref_u32]);
+        let (p0, p1, p2) = (tcx.mk(tk::PARAM, 0, 0), tcx.mk(tk::PARAM, 1, 0), tcx.mk(tk::PARAM, 2, 0));
+        let (elem_ty, ret_ty, extra_fn_sig) = mk_tys(&mut tcx, p0);
+        let (opt_p0, opt_elem) = (tcx.adt(3, &[p0]), tcx.adt(3, &[elem_ty]));
         let tup_p0 = tcx.tuple(&[p0]);
         let fnonce_args = tcx.intern_list(&[p2, tup_p0]);
         let proj_out = tcx.mk(tk::ALIAS_PROJ, 2, fnonce_args);
         let map_or_sig = fn_sig(&mut tcx, &[opt_p0, p1, p2], p1);
-        let null_sig = fn_sig(&mut tcx, &[], ptr_p0);
-        let test_sig = fn_sig(&mut tcx, &[opt_ref_u32], ptr_u32);
+        let test_sig = fn_sig(&mut tcx, &[opt_elem], ret_ty);
         tcx.freeze();
 
-        let sym_map_or = 0u32;
-        let mut w = empty_world(8);
+        let (sym_map_or, test_def) = (0u32, if extra_fn_sig.is_some() { 7usize } else { 6 });
+        let mut w = empty_world(test_def + 1);
         w.defs = vec![
             def(dk::MOD, NONE, 0),
             def(dk::TRAIT, 0, 0),
@@ -3071,16 +3033,19 @@ mod tests {
             def(dk::STRUCT, 0, 0),
             def(dk::IMPL, 0, 0),
             def(dk::ASSOC_FN, 4, sym_map_or),
-            def(dk::FN, 0, 0),
-            def(dk::FN, 0, 0),
         ];
-        w.gen_total[1] = 2;
-        w.gen_total[2] = 2;
+        if extra_fn_sig.is_some() {
+            w.defs.push(def(dk::FN, 0, 0));
+        }
+        w.defs.push(def(dk::FN, 0, 0));
+        (w.gen_total[1], w.gen_total[2]) = (2, 2);
         (w.gen_total[3], w.gen_own[3]) = (1, 1);
         (w.gen_total[4], w.gen_own[4], w.ty_of[4]) = (1, 1, opt_p0);
         (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (3, 2, map_or_sig);
-        (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (1, 1, null_sig);
-        w.ty_of[7] = test_sig;
+        if let Some(sig) = extra_fn_sig {
+            (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (1, 1, sig);
+        }
+        w.ty_of[test_def] = test_sig;
         w.lang[1] = concorde_ty::solve_cpu::consts::lk::FN_ONCE as u8;
         w.lang[2] = concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as u8;
         w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE as usize - 1] = 1;
@@ -3097,27 +3062,28 @@ mod tests {
 
         let mut f = empty_facts(&w);
         f.syms = vec!["map_or".into(), "Output".into()];
-        for name in ["m", "m::FnOnce", "m::FnOnce::Output", "m::Opt", "m::impl", "m::map_or", "m::null", "m::test"] {
+        for name in ["m", "m::FnOnce", "m::FnOnce::Output", "m::Opt", "m::impl", "m::map_or"] {
             f.paths.push_child(NONE, name);
         }
+        if extra_fn_sig.is_some() {
+            f.paths.push_child(NONE, "m::null");
+        }
+        f.paths.push_child(NONE, "m::test");
         f.has_self[5] = true;
         f.inherent_methods.insert((simp_opt, sym_map_or), vec![(4, 5)]);
 
         let mut lang = Lang::new(&f);
         (lang.fn_once, lang.fn_once_output) = (1, 2);
 
-        // fn test(opt: Opt<&u32>) -> *const u32 { let p = opt.map_or(null(), |c| c); p }
         let mut mc_node = 0u32;
-        let b = Ast::fn_body(7, 0, 1, |a, blk, ps| {
-            let mut pat_p = 0u32;
+        let b = Ast::fn_body(test_def as u32, 0, 1, |a, blk, ps| {
+            let mut pat_x = 0u32;
             a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
-                pat_p = a.node(k::PAT_IDENT, 0, 0, sl);
+                pat_x = a.node(k::PAT_IDENT, 0, 0, sl);
                 mc_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
                     a.local(mc, ps[0]);
                     a.node(k::PATH_SEG, 0, sym_map_or, mc);
-                    a.wrap(k::E_CALL, 0, 0, mc, |a, c| {
-                        a.def_path(c, 6);
-                    });
+                    mk_default(a, mc);
                     a.wrap(k::E_CLOSURE, 0, 0, mc, |a, cl| {
                         let mut c_pat = 0u32;
                         a.wrap(k::PARAM, 0, 0, cl, |a, par| {
@@ -3129,114 +3095,51 @@ mod tests {
                 });
             });
             a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
-                a.local(se, pat_p);
+                a.local(se, pat_x);
             });
         });
 
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         let (typed, v) = chk.typed_with_verdicts(false);
-        assert_eq!(v, vec![Verdict::Clean], "opt.map_or(null(), |c| c) must resolve to *const u32: {:?}", v[0]);
-        assert_eq!(typed[0].ty[mc_node as usize], ptr_u32);
+        assert_eq!(v, vec![Verdict::Clean], "{msg}: {:?}", v[0]);
+        assert_eq!(typed[0].ty[mc_node as usize], ret_ty);
     }
 
-    /// Regression for `rustc_middle/src/hir/mod.rs:497` (`Wave 52K`):
-    /// `opt.map_or(&[], |xs| xs)` where `opt: Opt<&[u32]>` — `&[]` (an array ref) must wait for `<F as FnOnce>::Output`
-    /// so `|xs| xs` sets `?U = &[u32]` and `&[]` unsizes to `&[u32]`.
+    #[test]
+    fn map_or_null_ptr_before_closure_coerces_ref_to_const_ptr() {
+        check_opt_map_or(
+            |tcx, p0| {
+                let u32_ty = ty::UINT0 + 2;
+                let ptr_p0 = tcx.mk(tk::PTR_CONST, p0, 0);
+                (tcx.mk(tk::REF, u32_ty, 0), tcx.mk(tk::PTR_CONST, u32_ty, 0), Some(fn_sig(tcx, &[], ptr_p0)))
+            },
+            |a, mc| {
+                a.wrap(k::E_CALL, 0, 0, mc, |a, c| {
+                    a.def_path(c, 6);
+                });
+            },
+            "opt.map_or(null(), |c| c) must resolve to *const u32",
+        );
+    }
+
+    /// `opt.map_or(&[], |xs| xs)` where `opt: Opt<&[u32]>` — `&[]` must wait for `<F as FnOnce>::Output` so `|xs| xs`
+    /// sets `?U = &[u32]` and `&[]` unsizes to `&[u32]`.
     #[test]
     fn map_or_empty_array_ref_before_closure_unsizes_to_slice() {
-        use concorde_ty::consts::pk as ppk;
-        use concorde_ty::solve_cpu::world::NS_TYPE;
-        let mut tcx = base_tcx();
-        let u32_ty = ty::UINT0 + 2;
-        let slice_u32 = tcx.mk(tk::SLICE, u32_ty, 0);
-        let ref_slice_u32 = tcx.mk(tk::REF, slice_u32, 0);
-        let p0 = tcx.mk(tk::PARAM, 0, 0);
-        let p1 = tcx.mk(tk::PARAM, 1, 0);
-        let p2 = tcx.mk(tk::PARAM, 2, 0);
-        let opt_p0 = tcx.adt(3, &[p0]);
-        let opt_slice = tcx.adt(3, &[ref_slice_u32]);
-        let tup_p0 = tcx.tuple(&[p0]);
-        let fnonce_args = tcx.intern_list(&[p2, tup_p0]);
-        let proj_out = tcx.mk(tk::ALIAS_PROJ, 2, fnonce_args);
-        let map_or_sig = fn_sig(&mut tcx, &[opt_p0, p1, p2], p1);
-        let test_sig = fn_sig(&mut tcx, &[opt_slice], ref_slice_u32);
-        tcx.freeze();
-
-        let sym_map_or = 0u32;
-        let mut w = empty_world(7);
-        w.defs = vec![
-            def(dk::MOD, NONE, 0),
-            def(dk::TRAIT, 0, 0),
-            def(dk::ASSOC_TY, 1, 0),
-            def(dk::STRUCT, 0, 0),
-            def(dk::IMPL, 0, 0),
-            def(dk::ASSOC_FN, 4, sym_map_or),
-            def(dk::FN, 0, 0),
-        ];
-        w.gen_total[1] = 2;
-        w.gen_total[2] = 2;
-        (w.gen_total[3], w.gen_own[3]) = (1, 1);
-        (w.gen_total[4], w.gen_own[4], w.ty_of[4]) = (1, 1, opt_p0);
-        (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (3, 2, map_or_sig);
-        w.ty_of[6] = test_sig;
-        w.lang[1] = concorde_ty::solve_cpu::consts::lk::FN_ONCE as u8;
-        w.lang[2] = concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as u8;
-        w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE as usize - 1] = 1;
-        w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as usize - 1] = 2;
-        w.assoc.insert((1, NS_TYPE | 1), 2);
-        let simp_opt = simp_of(&tcx, opt_p0);
-        w.impls.push(impl_rec(4, NONE, opt_p0, simp_opt, 0));
-        w.assoc.insert((4, NS_VALUE | sym_map_or), 5);
-        w.preds = vec![
-            concorde_ty::solve_cpu::world::Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fnonce_args, b: 1 },
-            concorde_ty::solve_cpu::world::Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: proj_out, b: p1 },
-        ];
-        (w.pred_first[5], w.pred_count[5]) = (0, 2);
-
-        let mut f = empty_facts(&w);
-        f.syms = vec!["map_or".into(), "Output".into()];
-        for name in ["m", "m::FnOnce", "m::FnOnce::Output", "m::Opt", "m::impl", "m::map_or", "m::test"] {
-            f.paths.push_child(NONE, name);
-        }
-        f.has_self[5] = true;
-        f.inherent_methods.insert((simp_opt, sym_map_or), vec![(4, 5)]);
-
-        let mut lang = Lang::new(&f);
-        (lang.fn_once, lang.fn_once_output) = (1, 2);
-
-        // fn test(opt: Opt<&[u32]>) -> &[u32] { let s = opt.map_or(&[], |xs| xs); s }
-        let mut mc_node = 0u32;
-        let b = Ast::fn_body(6, 0, 1, |a, blk, ps| {
-            let mut pat_s = 0u32;
-            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
-                pat_s = a.node(k::PAT_IDENT, 0, 0, sl);
-                mc_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
-                    a.local(mc, ps[0]);
-                    a.node(k::PATH_SEG, 0, sym_map_or, mc);
-                    a.wrap(k::E_REF, 0, 0, mc, |a, rf| {
-                        a.node(k::E_ARRAY, 0, 0, rf);
-                    });
-                    a.wrap(k::E_CLOSURE, 0, 0, mc, |a, cl| {
-                        let mut xs_pat = 0u32;
-                        a.wrap(k::PARAM, 0, 0, cl, |a, par| {
-                            xs_pat = a.node(k::PAT_IDENT, 0, 0, par);
-                        });
-                        a.local(cl, xs_pat);
-                    });
-                    mc
+        check_opt_map_or(
+            |tcx, _| {
+                let slice_u32 = tcx.mk(tk::SLICE, ty::UINT0 + 2, 0);
+                let ref_slice = tcx.mk(tk::REF, slice_u32, 0);
+                (ref_slice, ref_slice, None)
+            },
+            |a, mc| {
+                a.wrap(k::E_REF, 0, 0, mc, |a, rf| {
+                    a.node(k::E_ARRAY, 0, 0, rf);
                 });
-            });
-            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
-                a.local(se, pat_s);
-            });
-        });
-
-        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
-        chk.run();
-        let (typed, v) = chk.typed_with_verdicts(false);
-        assert_eq!(v, vec![Verdict::Clean], "opt.map_or(&[], |xs| xs) must unsize &[] to &[u32]: {:?}", v[0]);
-        assert_eq!(typed[0].ty[mc_node as usize], ref_slice_u32);
+            },
+            "opt.map_or(&[], |xs| xs) must unsize &[] to &[u32]",
+        );
     }
 
     /// Regression for `http::header::value::HeaderValue::from_static` (`Wave 52M`):

@@ -138,12 +138,6 @@ impl Flow {
     }
 }
 
-/// Per op: what it does to slot units (`(unit, def)` writes, unit reads).
-struct OpUnits {
-    writes: Vec<(u32, bool)>,
-    reads: Vec<u32>,
-}
-
 impl Fx<'_, '_, '_> {
     /// Records `kind` for object `obj` at the current point, if that point is inside a block (after a terminator,
     /// before the next block is placed, it would land wherever the next block starts: it is dropped, which only makes
@@ -328,6 +322,18 @@ impl Fx<'_, '_, '_> {
             }
             Some(_) => {}
             None => {
+                if !measuring_self
+                    && self.cx.coro.placeholders.is_empty()
+                    && let Some(p) = self.cx.shares()
+                {
+                    let mut buf = Vec::new();
+                    let mut again = FxMap::default();
+                    if crate::canon::canon_ty_into(&self.cx.lc.tcx.solver.tcx, p, cty, &mut buf, &mut again) {
+                        let key = self.cx.coro_key(cty, crate::inst::kind::CORO);
+                        buf.push(u32::from(self.cx.overflow_checks(&key)));
+                        self.cx.sh.coros.put(&buf, std::sync::Arc::new((*shape).clone()));
+                    }
+                }
                 self.cx.lc.tcx.coro_body.insert(cty, shape.clone());
             }
         }
@@ -562,14 +568,13 @@ impl Analysis {
             let i = units.partition_point(|u| u.off + u.size <= off);
             (i < units.len() && units[i].off <= off).then_some(i)
         };
-        let units_in = |lo: u32, n: u32| -> Vec<usize> {
-            let mut v = vec![];
-            let mut i = units.partition_point(|u| u.off + u.size <= lo);
-            while i < units.len() && units[i].off < lo + n {
-                v.push(i);
-                i += 1;
+        let units_in = |lo: u32, n: u32| -> std::ops::Range<usize> {
+            let s = units.partition_point(|u| u.off + u.size <= lo);
+            let mut e = s;
+            while e < units.len() && units[e].off < lo + n {
+                e += 1;
             }
-            v
+            s..e
         };
         let nu = units.len();
         // Split 16-byte `TY_I128` ABI pairs and 2-word `TY_I64` copies/loads create two 8-byte units; taking `&d`
@@ -591,20 +596,25 @@ impl Analysis {
                 }
             }
         }
-        // Per op: unit reads and writes; units whose address is taken (never constant); entry-defined units.
+        // Per op: flat CSR of unit reads and writes (eliminating `2 * ops.len()` heap `Vec` allocations), units
+        // whose address is taken (never constant), and entry-defined units.
         let mut escaped = vec![false; nu];
         let mut entry_units = vec![false; nu];
-        let mut per_op: Vec<OpUnits> = Vec::with_capacity(ops.len());
+        let mut read_off: Vec<u32> = Vec::with_capacity(ops.len() + 1);
+        let mut write_off: Vec<u32> = Vec::with_capacity(ops.len() + 1);
+        let mut op_reads: Vec<u32> = Vec::with_capacity(ops.len() * 2);
+        let mut op_writes: Vec<(u32, bool)> = Vec::with_capacity(ops.len());
+        read_off.push(0);
+        write_off.push(0);
         for op in ops {
-            let mut ou = OpUnits { writes: vec![], reads: vec![] };
             for o in operands(op) {
                 let off = [op.d, op.a, op.b][o.field as usize];
                 for u in units_in(off, o.size) {
                     if o.input {
-                        ou.reads.push(u as u32);
+                        op_reads.push(u as u32);
                     } else {
                         let full = off <= units[u].off && units[u].off + units[u].size <= off + o.size;
-                        ou.writes.push((u as u32, full));
+                        op_writes.push((u as u32, full));
                         if matches!(op.code, OP_PARAM | OP_PARAMF | OP_PARAMSTK) {
                             entry_units[u] = true;
                         }
@@ -616,12 +626,12 @@ impl Analysis {
                 // through the pointer is not seen, so such a slot is never a known constant.
                 OP_COPYN => {
                     for u in units_in(op.a, op.b) {
-                        ou.reads.push(u as u32);
+                        op_reads.push(u as u32);
                         escaped[u] = true;
                     }
                     for u in units_in(op.d, op.b) {
                         let full = op.d <= units[u].off && units[u].off + units[u].size <= op.d + op.b;
-                        ou.writes.push((u as u32, full));
+                        op_writes.push((u as u32, full));
                         escaped[u] = true;
                     }
                 }
@@ -629,28 +639,49 @@ impl Analysis {
                     if pair16.contains(&op.a) {
                         for u in units_in(op.a, 16) {
                             escaped[u] = true;
-                            ou.reads.push(u as u32);
+                            op_reads.push(u as u32);
                         }
                     } else if let Some(u) = unit_at(op.a) {
                         escaped[u] = true;
-                        ou.reads.push(u as u32);
+                        op_reads.push(u as u32);
                     }
                 }
                 _ => {}
             }
-            per_op.push(ou);
+            read_off.push(op_reads.len() as u32);
+            write_off.push(op_writes.len() as u32);
         }
         if let Some(u) = unit_at(c.zero) {
             entry_units[u] = true;
         }
-        // Object events by relative op index (they apply before the op).
-        let mut evs: Vec<Vec<(u8, u32)>> = vec![vec![]; ops.len() + 1];
+        let op_reads_of = |i: usize| -> &[u32] { &op_reads[read_off[i] as usize..read_off[i + 1] as usize] };
+        let op_writes_of = |i: usize| -> &[(u32, bool)] { &op_writes[write_off[i] as usize..write_off[i + 1] as usize] };
+
+        // Object events by relative op index in a flat CSR (they apply before the op, preserving original order).
+        let n_ev_slots = ops.len() + 1;
+        let mut ev_off = vec![0u32; n_ev_slots + 1];
         for &(at, kind, o) in &c.events {
             let i = at as usize;
             if i >= flow.base && i - flow.base <= ops.len() && ((o as usize) >= fixed || kind == EV_DEADALL) {
-                evs[i - flow.base].push((kind, o));
+                ev_off[i - flow.base + 1] += 1;
             }
         }
+        for i in 0..n_ev_slots {
+            ev_off[i + 1] += ev_off[i];
+        }
+        let mut ev_data = vec![(0u8, 0u32); ev_off[n_ev_slots] as usize];
+        let mut ev_cur = ev_off[..n_ev_slots].to_vec();
+        for &(at, kind, o) in &c.events {
+            let i = at as usize;
+            if i >= flow.base && i - flow.base <= ops.len() && ((o as usize) >= fixed || kind == EV_DEADALL) {
+                let rel = i - flow.base;
+                let idx = ev_cur[rel] as usize;
+                ev_data[idx] = (kind, o);
+                ev_cur[rel] += 1;
+            }
+        }
+        let evs_of = |i: usize| -> &[(u8, u32)] { &ev_data[ev_off[i] as usize..ev_off[i + 1] as usize] };
+
         // The objects each `EV_DEADALL` keeps, as masks.
         let w0 = n_objs.div_ceil(64).max(1);
         let keeps: Vec<Vec<u64>> = c
@@ -667,114 +698,192 @@ impl Analysis {
         let nb = flow.blocks.len();
         let mut tg = vec![];
 
-        // 1. Constant propagation of 1-byte slots (drop flags): which branches on them are decided, which blocks run.
-        let tracked: Vec<bool> = (0..nu).map(|u| units[u].size == 1 && !escaped[u]).collect();
-        let mut sin: Vec<Option<Vec<Val>>> = vec![None; nb];
-        sin[entry] = Some(vec![Val::Top; nu]);
-        let mut work = vec![entry];
-        let mut visits = vec![0usize; nb];
-        let mut walk_bb = |b: usize, st: &mut [Val], on_op: &mut dyn FnMut(usize, Option<Fold>, &[usize], &[Val])| -> usize {
-            let (s, e) = flow.blocks[b];
-            for i in s..e {
-                let op = &ops[i];
-                match op.code {
-                    OP_CONST if op.ty == TY_I8 => {
-                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
-                            st[u] = Val::C(op.a as u8);
-                        }
-                    }
-                    OP_COPY if op.ty == TY_I8 => {
-                        if let Some(u) = unit_at(op.d).filter(|&u| tracked[u]) {
-                            st[u] = unit_at(op.a).filter(|&a| tracked[a]).map_or(Val::Top, |a| st[a]);
-                        }
-                    }
-                    _ => {
-                        for &(u, _) in &per_op[i].writes {
-                            st[u as usize] = Val::Top;
-                        }
-                    }
-                }
-                let tested = matches!(op.code, OP_JMPZ | OP_JMPNZ)
-                    .then(|| unit_at(op.a).filter(|&u| tracked[u]))
-                    .flatten();
-                let fold = tested.and_then(|u| match st[u] {
-                    Val::C(v) => Some(if (v == 0) == (op.code == OP_JMPZ) { Fold::Taken } else { Fold::NotTaken }),
-                    Val::Top => None,
-                });
-                let (to, term) = Flow::exit(op);
-                tg.clear();
-                if let Some(id) = to && fold != Some(Fold::NotTaken) {
-                    flow.targets(id, &mut tg);
-                }
-                // Path-sensitive narrowing on zero-tests (`drop_ent`'s `jmp_z flag, skip`): `flag` is provably 0
-                // along the taken edge of `OP_JMPZ` and along the fallthrough of `OP_JMPNZ`.
-                if fold.is_none() && op.code == OP_JMPZ && let Some(u) = tested {
-                    let prev = st[u];
-                    st[u] = Val::C(0);
-                    on_op(i, fold, &tg, st);
-                    st[u] = prev;
-                } else {
-                    on_op(i, fold, &tg, st);
-                    if fold.is_none() && op.code == OP_JMPNZ && let Some(u) = tested {
-                        st[u] = Val::C(0);
-                    }
-                }
-                if term || fold == Some(Fold::Taken) {
-                    return i + 1;
-                }
+        // 1. Constant propagation of 1-byte non-escaped slots (drop flags): compact tracked slots to dense `0..n_tr`
+        // and precompute per-op tracked-slot indices once so `walk_bb` performs zero `unit_at` binary searches.
+        let mut unit_to_tr = vec![u32::MAX; nu];
+        let mut n_tr = 0usize;
+        for u in 0..nu {
+            if units[u].size == 1 && !escaped[u] {
+                unit_to_tr[u] = n_tr as u32;
+                n_tr += 1;
             }
-            e
-        };
-        while let Some(b) = work.pop() {
-            visits[b] += 1;
-            if visits[b] > MAX_VISITS * 4 {
-                return Err("coroutine analysis: constant propagation does not settle".into());
-            }
-            let mut st = sin[b].clone().unwrap();
-            walk_bb(b, &mut st, &mut |_, _, targets, st| {
-                for &t in targets {
-                    let ch = match &mut sin[t] {
-                        None => {
-                            sin[t] = Some(st.to_vec());
-                            true
-                        }
-                        Some(x) => x.iter_mut().zip(st).fold(false, |ch, (a, &bv)| {
-                            if *a != bv && *a != Val::Top { *a = Val::Top; true } else { ch }
-                        }),
-                    };
-                    if ch && !work.contains(&t) {
-                        work.push(t);
-                    }
-                }
-            });
         }
-        // The decided branches, and per block the ops that run and the edges out (relative op, target block).
+        let op_tr: Vec<(u32, u32)> = if n_tr > 0 {
+            let tr_at = |off: u32| -> u32 { unit_at(off).map_or(u32::MAX, |u| unit_to_tr[u]) };
+            ops.iter()
+                .map(|op| match op.code {
+                    OP_CONST if op.ty == TY_I8 => (tr_at(op.d), u32::MAX),
+                    OP_COPY if op.ty == TY_I8 => (tr_at(op.d), tr_at(op.a)),
+                    OP_JMPZ | OP_JMPNZ => (u32::MAX, tr_at(op.a)),
+                    _ => (u32::MAX, u32::MAX),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut folds: FxMap<usize, Fold> = FxMap::default();
+        let mut is_folded = vec![false; ops.len()];
         let mut edges: Vec<Vec<(usize, usize)>> = vec![vec![]; nb];
         let mut stop = vec![0usize; nb];
-        for b in 0..nb {
-            let Some(mut st) = sin[b].clone() else { continue };
-            stop[b] = walk_bb(b, &mut st, &mut |i, fold, targets, _| {
-                if let Some(f) = fold {
-                    folds.insert(i, f);
+        let reached: Vec<bool> = if n_tr == 0 {
+            let mut seen = vec![false; nb];
+            seen[entry] = true;
+            let mut work = std::collections::VecDeque::from([entry]);
+            while let Some(b) = work.pop_front() {
+                let (s, e) = flow.blocks[b];
+                stop[b] = e;
+                for i in s..e {
+                    let (to, term) = Flow::exit(&ops[i]);
+                    if let Some(id) = to {
+                        flow.targets(id, &mut tg);
+                        for &t in &tg {
+                            edges[b].push((i, t));
+                            if !seen[t] {
+                                seen[t] = true;
+                                work.push_back(t);
+                            }
+                        }
+                    }
+                    if term {
+                        stop[b] = i + 1;
+                        break;
+                    }
                 }
-                for &t in targets {
-                    edges[b].push((i, t));
+            }
+            seen
+        } else {
+            let mut sin: Vec<Option<Vec<Val>>> = vec![None; nb];
+            sin[entry] = Some(vec![Val::Top; n_tr]);
+            let mut work = std::collections::VecDeque::from([entry]);
+            let mut queued = vec![false; nb];
+            queued[entry] = true;
+            let mut visits = vec![0usize; nb];
+            let mut walk_bb =
+                |b: usize, st: &mut [Val], on_op: &mut dyn FnMut(usize, Option<Fold>, &[usize], &[Val])| -> usize {
+                    let (s, e) = flow.blocks[b];
+                    for i in s..e {
+                        let op = &ops[i];
+                        let (tr_d, tr_a) = op_tr[i];
+                        match op.code {
+                            OP_CONST if op.ty == TY_I8 => {
+                                if tr_d != u32::MAX {
+                                    st[tr_d as usize] = Val::C(op.a as u8);
+                                }
+                            }
+                            OP_COPY if op.ty == TY_I8 => {
+                                if tr_d != u32::MAX {
+                                    st[tr_d as usize] = if tr_a != u32::MAX { st[tr_a as usize] } else { Val::Top };
+                                }
+                            }
+                            _ => {
+                                for &(u, _) in op_writes_of(i) {
+                                    let tr = unit_to_tr[u as usize];
+                                    if tr != u32::MAX {
+                                        st[tr as usize] = Val::Top;
+                                    }
+                                }
+                            }
+                        }
+                        let tested = (matches!(op.code, OP_JMPZ | OP_JMPNZ) && tr_a != u32::MAX).then_some(tr_a as usize);
+                        let fold = tested.and_then(|tr| match st[tr] {
+                            Val::C(v) => Some(if (v == 0) == (op.code == OP_JMPZ) { Fold::Taken } else { Fold::NotTaken }),
+                            Val::Top => None,
+                        });
+                        let (to, term) = Flow::exit(op);
+                        tg.clear();
+                        if let Some(id) = to
+                            && fold != Some(Fold::NotTaken)
+                        {
+                            flow.targets(id, &mut tg);
+                        }
+                        // Path-sensitive narrowing on zero-tests (`drop_ent`'s `jmp_z flag, skip`): `flag` is provably 0
+                        // along the taken edge of `OP_JMPZ` and along the fallthrough of `OP_JMPNZ`.
+                        if fold.is_none()
+                            && op.code == OP_JMPZ
+                            && let Some(tr) = tested
+                        {
+                            let prev = st[tr];
+                            st[tr] = Val::C(0);
+                            on_op(i, fold, &tg, st);
+                            st[tr] = prev;
+                        } else {
+                            on_op(i, fold, &tg, st);
+                            if fold.is_none()
+                                && op.code == OP_JMPNZ
+                                && let Some(tr) = tested
+                            {
+                                st[tr] = Val::C(0);
+                            }
+                        }
+                        if term || fold == Some(Fold::Taken) {
+                            return i + 1;
+                        }
+                    }
+                    e
+                };
+            let mut st_buf = vec![Val::Top; n_tr];
+            while let Some(b) = work.pop_front() {
+                queued[b] = false;
+                visits[b] += 1;
+                if visits[b] > MAX_VISITS * 4 {
+                    return Err("coroutine analysis: constant propagation does not settle".into());
                 }
-            });
-        }
-        let reached: Vec<bool> = sin.iter().map(Option::is_some).collect();
+                st_buf.copy_from_slice(sin[b].as_ref().unwrap());
+                walk_bb(b, &mut st_buf, &mut |_, _, targets, st| {
+                    for &t in targets {
+                        let ch = match &mut sin[t] {
+                            None => {
+                                sin[t] = Some(st.to_vec());
+                                true
+                            }
+                            Some(x) => {
+                                let mut c = false;
+                                for (a, &bv) in x.iter_mut().zip(st) {
+                                    if *a != bv && *a != Val::Top {
+                                        *a = Val::Top;
+                                        c = true;
+                                    }
+                                }
+                                c
+                            }
+                        };
+                        if ch && !queued[t] {
+                            queued[t] = true;
+                            work.push_back(t);
+                        }
+                    }
+                });
+            }
+            for b in 0..nb {
+                let Some(ref sb) = sin[b] else { continue };
+                st_buf.copy_from_slice(sb);
+                stop[b] = walk_bb(b, &mut st_buf, &mut |i, fold, targets, _| {
+                    if let Some(f) = fold {
+                        folds.insert(i, f);
+                        is_folded[i] = true;
+                    }
+                    for &t in targets {
+                        edges[b].push((i, t));
+                    }
+                });
+            }
+            sin.iter().map(Option::is_some).collect()
+        };
+        let rpo = compute_rpo(nb, entry, &edges);
 
-        // 2. Forward: objects that need storage, borrowed objects, objects whose storage may have ended.
+        // 2. Forward (RPO iterative sweep, flat `nb * w` bitsets): objects that need storage, borrowed objects,
+        // objects whose storage may have ended.
         let w = n_objs.div_ceil(64).max(1);
-        let mut rs_in: Vec<Option<Vec<u64>>> = vec![None; nb];
-        let mut bo_in: Vec<Vec<u64>> = vec![vec![0; w]; nb];
-        let mut dd_in: Vec<Vec<u64>> = vec![vec![0; w]; nb];
-        rs_in[entry] = Some(vec![0; w]);
-        let mut work = vec![entry];
+        let mut rs_set = vec![false; nb];
+        let mut rs_in = vec![0u64; nb * w];
+        let mut bo_in = vec![0u64; nb * w];
+        let mut dd_in = vec![0u64; nb * w];
+        rs_set[entry] = true;
+        let mut dirty = vec![false; nb];
+        dirty[entry] = true;
         let mut visits = vec![0usize; nb];
-        let step = |i: usize, rs: &mut Vec<u64>, bo: &mut Vec<u64>, dd: &mut Vec<u64>, pend: &mut Vec<u64>| {
-            for &(k, o) in &evs[i] {
+        let step = |i: usize, rs: &mut [u64], bo: &mut [u64], dd: &mut [u64], pend: &mut [u64]| {
+            for &(k, o) in evs_of(i) {
                 let o = o as usize;
                 match k {
                     EV_DEADALL => {
@@ -805,8 +914,8 @@ impl Analysis {
                 }
             }
         };
-        let after = |i: usize, rs: &mut Vec<u64>, bo: &Vec<u64>, pend: &mut Vec<u64>| {
-            for &(k, o) in &evs[i] {
+        let after = |i: usize, rs: &mut [u64], bo: &[u64], pend: &mut [u64]| {
+            for &(k, o) in evs_of(i) {
                 let o = o as usize;
                 if matches!(k, EV_USE | EV_BORROW) && bit(pend, o) {
                     if !bit(bo, o) {
@@ -816,85 +925,152 @@ impl Analysis {
                 }
             }
         };
-        while let Some(b) = work.pop() {
-            visits[b] += 1;
-            if visits[b] > MAX_VISITS * 4 {
-                return Err("coroutine analysis: storage does not settle".into());
-            }
-            let (mut rs, mut bo, mut dd) = (rs_in[b].clone().unwrap(), bo_in[b].clone(), dd_in[b].clone());
-            let mut pend = vec![0u64; w];
-            let (s, _) = flow.blocks[b];
-            let mut ei = 0;
-            for i in s..stop[b] {
-                step(i, &mut rs, &mut bo, &mut dd, &mut pend);
-                after(i, &mut rs, &bo, &mut pend);
-                while ei < edges[b].len() && edges[b][ei].0 == i {
-                    let t = edges[b][ei].1;
-                    ei += 1;
-                    let mut ch = false;
-                    match &mut rs_in[t] {
-                        None => {
-                            rs_in[t] = Some(rs.clone());
-                            ch = true;
-                        }
-                        Some(x) => ch |= union(x, &rs),
+        let (mut rs_buf, mut bo_buf, mut dd_buf, mut pend_buf) =
+            (vec![0u64; w], vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &rpo {
+                if !dirty[b] {
+                    continue;
+                }
+                dirty[b] = false;
+                visits[b] += 1;
+                if visits[b] > MAX_VISITS * 4 {
+                    return Err("coroutine analysis: storage does not settle".into());
+                }
+                rs_buf.copy_from_slice(&rs_in[b * w..(b + 1) * w]);
+                bo_buf.copy_from_slice(&bo_in[b * w..(b + 1) * w]);
+                dd_buf.copy_from_slice(&dd_in[b * w..(b + 1) * w]);
+                pend_buf.fill(0);
+                let (s, _) = flow.blocks[b];
+                let mut ei = 0;
+                for i in s..stop[b] {
+                    if !evs_of(i).is_empty() {
+                        step(i, &mut rs_buf, &mut bo_buf, &mut dd_buf, &mut pend_buf);
+                        after(i, &mut rs_buf, &bo_buf, &mut pend_buf);
                     }
-                    ch |= union(&mut bo_in[t], &bo);
-                    ch |= union(&mut dd_in[t], &dd);
-                    if ch && !work.contains(&t) {
-                        work.push(t);
+                    while ei < edges[b].len() && edges[b][ei].0 == i {
+                        let t = edges[b][ei].1;
+                        ei += 1;
+                        let mut ch = false;
+                        if !rs_set[t] {
+                            rs_set[t] = true;
+                            rs_in[t * w..(t + 1) * w].copy_from_slice(&rs_buf);
+                            ch = true;
+                        } else {
+                            ch |= union(&mut rs_in[t * w..(t + 1) * w], &rs_buf);
+                        }
+                        ch |= union(&mut bo_in[t * w..(t + 1) * w], &bo_buf);
+                        ch |= union(&mut dd_in[t * w..(t + 1) * w], &dd_buf);
+                        if ch {
+                            dirty[t] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
         }
 
-        // 3. Backward: live slot units and objects.
+        // 3. Backward (reverse-RPO iterative sweep with precomputed flat `(gen, kill)` for single-exit blocks): live
+        // slot units and objects.
         let lw = (nu + n_objs).div_ceil(64).max(1);
-        let mut live_in: Vec<Vec<u64>> = vec![vec![0; lw]; nb];
-        let mut work: Vec<usize> = (0..nb).filter(|&b| reached[b]).collect();
-        let mut visits = vec![0usize; nb];
-        let back = |b: usize, live_in: &Vec<Vec<u64>>| -> Vec<u64> {
-            let (s, _) = flow.blocks[b];
-            let mut live = vec![0u64; lw];
-            let mut ei = edges[b].len();
-            for i in (s..stop[b]).rev() {
-                while ei > 0 && edges[b][ei - 1].0 == i {
-                    ei -= 1;
-                    union(&mut live, &live_in[edges[b][ei].1]);
-                }
-                let ou = &per_op[i];
-                for &(u, full) in &ou.writes {
-                    if full {
-                        clr(&mut live, u as usize);
+        let mut live_in = vec![0u64; nb * lw];
+        let mut single_exit = vec![false; nb];
+        let mut bb_gen = vec![0u64; nb * lw];
+        let mut bb_kill = vec![0u64; nb * lw];
+        for &b in &rpo {
+            let (s, stp) = (flow.blocks[b].0, stop[b]);
+            if edges[b].is_empty() || edges[b].iter().all(|&(i, _)| i + 1 == stp) {
+                single_exit[b] = true;
+                let (g, k) = (&mut bb_gen[b * lw..(b + 1) * lw], &mut bb_kill[b * lw..(b + 1) * lw]);
+                for i in (s..stp).rev() {
+                    for &(u, full) in op_writes_of(i) {
+                        if full {
+                            clr(g, u as usize);
+                            set(k, u as usize);
+                        }
                     }
-                }
-                if !folds.contains_key(&i) {
-                    for &u in &ou.reads {
-                        set(&mut live, u as usize);
+                    if !is_folded[i] {
+                        for &u in op_reads_of(i) {
+                            set(g, u as usize);
+                        }
                     }
-                }
-                for &(k, o) in evs[i].iter().rev() {
-                    match k {
-                        EV_USE | EV_BORROW => set(&mut live, nu + o as usize),
-                        EV_DEF | EV_ALLOC => clr(&mut live, nu + o as usize),
-                        _ => {}
+                    for &(ek, o) in evs_of(i).iter().rev() {
+                        match ek {
+                            EV_USE | EV_BORROW => set(g, nu + o as usize),
+                            EV_DEF | EV_ALLOC => {
+                                clr(g, nu + o as usize);
+                                set(k, nu + o as usize);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
-            live
-        };
+        }
         let preds = build_preds(nb, &edges);
-        while let Some(b) = work.pop() {
-            visits[b] += 1;
-            if visits[b] > MAX_VISITS * 8 {
-                return Err("coroutine analysis: liveness does not settle".into());
-            }
-            let l = back(b, &live_in);
-            if l != live_in[b] {
-                live_in[b] = l;
-                for &p in &preds[b] {
-                    if !work.contains(&p) {
-                        work.push(p);
+        dirty.fill(false);
+        for &b in &rpo {
+            dirty[b] = true;
+        }
+        visits.fill(0);
+        let mut live_buf = vec![0u64; lw];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().rev() {
+                if !dirty[b] {
+                    continue;
+                }
+                dirty[b] = false;
+                visits[b] += 1;
+                if visits[b] > MAX_VISITS * 8 {
+                    return Err("coroutine analysis: liveness does not settle".into());
+                }
+                live_buf.fill(0);
+                if single_exit[b] {
+                    for &(_, t) in &edges[b] {
+                        union(&mut live_buf, &live_in[t * lw..(t + 1) * lw]);
+                    }
+                    let (g, k) = (&bb_gen[b * lw..(b + 1) * lw], &bb_kill[b * lw..(b + 1) * lw]);
+                    for j in 0..lw {
+                        live_buf[j] = g[j] | (live_buf[j] & !k[j]);
+                    }
+                } else {
+                    let (s, _) = flow.blocks[b];
+                    let mut ei = edges[b].len();
+                    for i in (s..stop[b]).rev() {
+                        while ei > 0 && edges[b][ei - 1].0 == i {
+                            ei -= 1;
+                            let t = edges[b][ei].1;
+                            union(&mut live_buf, &live_in[t * lw..(t + 1) * lw]);
+                        }
+                        for &(u, full) in op_writes_of(i) {
+                            if full {
+                                clr(&mut live_buf, u as usize);
+                            }
+                        }
+                        if !is_folded[i] {
+                            for &u in op_reads_of(i) {
+                                set(&mut live_buf, u as usize);
+                            }
+                        }
+                        for &(ek, o) in evs_of(i).iter().rev() {
+                            match ek {
+                                EV_USE | EV_BORROW => set(&mut live_buf, nu + o as usize),
+                                EV_DEF | EV_ALLOC => clr(&mut live_buf, nu + o as usize),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let cur = &mut live_in[b * lw..(b + 1) * lw];
+                if live_buf.as_slice() != cur {
+                    cur.copy_from_slice(&live_buf);
+                    for &p in &preds[b] {
+                        dirty[p] = true;
+                        changed = true;
                     }
                 }
             }
@@ -906,24 +1082,29 @@ impl Analysis {
         let mut at_susp: Vec<Option<(Vec<u64>, Vec<u64>)>> = vec![None; ns];
         let mut live_susp: Vec<Vec<u64>> = vec![vec![0; lw]; ns];
         for b in 0..nb {
-            let Some(rs0) = rs_in[b].clone() else { continue };
+            if !rs_set[b] {
+                continue;
+            }
             let (s, _) = flow.blocks[b];
             let last = stop[b].saturating_sub(1);
             if stop[b] <= s || ops[last].code != OP_BR {
                 continue;
             }
             let Some(&k) = save_ids.get(&ops[last].a) else { continue };
-            let (mut rs, mut bo, mut dd) = (rs0, bo_in[b].clone(), dd_in[b].clone());
-            let mut pend = vec![0u64; w];
+            rs_buf.copy_from_slice(&rs_in[b * w..(b + 1) * w]);
+            bo_buf.copy_from_slice(&bo_in[b * w..(b + 1) * w]);
+            dd_buf.copy_from_slice(&dd_in[b * w..(b + 1) * w]);
+            pend_buf.fill(0);
             for i in s..stop[b] {
-                step(i, &mut rs, &mut bo, &mut dd, &mut pend);
-                after(i, &mut rs, &bo, &mut pend);
+                if !evs_of(i).is_empty() {
+                    step(i, &mut rs_buf, &mut bo_buf, &mut dd_buf, &mut pend_buf);
+                    after(i, &mut rs_buf, &bo_buf, &mut pend_buf);
+                }
             }
-            at_susp[k] = Some((rs, bo));
+            at_susp[k] = Some((rs_buf.clone(), bo_buf.clone()));
             for &(i, t) in &edges[b] {
                 if i == last {
-                    let l = live_in[t].clone();
-                    union(&mut live_susp[k], &l);
+                    union(&mut live_susp[k], &live_in[t * lw..(t + 1) * lw]);
                 }
             }
         }
@@ -991,26 +1172,168 @@ impl Analysis {
         }
         let saved_list: Vec<usize> = (fixed..n_objs).filter(|&o| any_obj[o]).collect();
         if !saved_list.is_empty() {
-            let observe = |rs: &[u64], conflicts: &mut [u64]| {
-                let cur: Vec<usize> = saved_list.iter().copied().filter(|&o| bit(rs, o)).collect();
-                for &a in &cur {
-                    for &b in &cur {
-                        set(conflicts, obj_local[a] as usize * n + obj_local[b] as usize);
+            // Incremental dense saved-object conflict matrix (`n_saved_objs * sw` words):
+            // the first observation in each block records all pairs in `cur_saved` via word-OR; subsequent events
+            // within the same block only OR rows for saved objects newly added since the previous observation.
+            let sw = n_saved_objs.div_ceil(64).max(1);
+            let mut obj_conf = vec![0u64; n_saved_objs * sw];
+            let keeps_saved: Vec<Vec<u64>> = c
+                .keeps
+                .iter()
+                .map(|k| {
+                    let mut m = vec![0u64; sw];
+                    for &o in k {
+                        let a = obj_local[o as usize];
+                        if a != u32::MAX {
+                            set(&mut m, a as usize);
+                        }
                     }
+                    m
+                })
+                .collect();
+            let mut cur_saved = vec![0u64; sw];
+            let mut added: Vec<usize> = Vec::new();
+            let observe = |observed_once: &mut bool,
+                           cur_saved: &[u64],
+                           added: &mut Vec<usize>,
+                           obj_conf: &mut [u64]| {
+                if !*observed_once {
+                    *observed_once = true;
+                    added.clear();
+                    for (wi, &word) in cur_saved.iter().enumerate() {
+                        let mut m = word;
+                        while m != 0 {
+                            let t = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let a = wi * 64 + t;
+                            let row = &mut obj_conf[a * sw..(a + 1) * sw];
+                            for (r, &cv) in row.iter_mut().zip(cur_saved) {
+                                *r |= cv;
+                            }
+                        }
+                    }
+                } else if !added.is_empty() {
+                    for &a in added.iter() {
+                        if bit(cur_saved, a) {
+                            let row = &mut obj_conf[a * sw..(a + 1) * sw];
+                            for (r, &cv) in row.iter_mut().zip(cur_saved) {
+                                *r |= cv;
+                            }
+                        }
+                    }
+                    added.clear();
                 }
             };
-            for b in 0..nb {
-                let Some(mut rs) = rs_in[b].clone() else { continue };
-                let (mut bo, mut dd, mut pend) = (bo_in[b].clone(), dd_in[b].clone(), vec![0u64; w]);
-                // (As rustc, after each op's early effects and at block end, not at entry: pads cut down joins.)
-                for i in flow.blocks[b].0..stop[b] {
-                    if !evs[i].is_empty() {
-                        step(i, &mut rs, &mut bo, &mut dd, &mut pend);
-                        observe(&rs, &mut conflicts);
-                        after(i, &mut rs, &bo, &mut pend);
+            for &b in &rpo {
+                if !rs_set[b] {
+                    continue;
+                }
+                rs_buf.copy_from_slice(&rs_in[b * w..(b + 1) * w]);
+                bo_buf.copy_from_slice(&bo_in[b * w..(b + 1) * w]);
+                dd_buf.copy_from_slice(&dd_in[b * w..(b + 1) * w]);
+                pend_buf.fill(0);
+                cur_saved.fill(0);
+                for &o in &saved_list {
+                    if bit(&rs_buf, o) {
+                        set(&mut cur_saved, obj_local[o] as usize);
                     }
                 }
-                observe(&rs, &mut conflicts);
+                let mut observed_once = false;
+                added.clear();
+                // (As rustc, after each op's early effects and at block end, not at entry: pads cut down joins.)
+                for i in flow.blocks[b].0..stop[b] {
+                    let evs_i = evs_of(i);
+                    if !evs_i.is_empty() {
+                        for &(k, o) in evs_i {
+                            let o = o as usize;
+                            match k {
+                                EV_DEADALL => {
+                                    for (j, m) in keeps[o].iter().enumerate() {
+                                        rs_buf[j] &= m;
+                                        bo_buf[j] &= m;
+                                        pend_buf[j] &= m;
+                                    }
+                                    for (j, m) in keeps_saved[o].iter().enumerate() {
+                                        cur_saved[j] &= m;
+                                    }
+                                }
+                                EV_DEAD => {
+                                    clr(&mut rs_buf, o);
+                                    clr(&mut bo_buf, o);
+                                    set(&mut dd_buf, o);
+                                    clr(&mut pend_buf, o);
+                                    let a = obj_local[o];
+                                    if a != u32::MAX {
+                                        clr(&mut cur_saved, a as usize);
+                                    }
+                                }
+                                EV_ALLOC => clr(&mut dd_buf, o),
+                                EV_DEF => {
+                                    set(&mut rs_buf, o);
+                                    clr(&mut dd_buf, o);
+                                    let a = obj_local[o];
+                                    if a != u32::MAX && !bit(&cur_saved, a as usize) {
+                                        set(&mut cur_saved, a as usize);
+                                        if observed_once {
+                                            added.push(a as usize);
+                                        }
+                                    }
+                                }
+                                EV_PART => {
+                                    set(&mut rs_buf, o);
+                                    let a = obj_local[o];
+                                    if a != u32::MAX && !bit(&cur_saved, a as usize) {
+                                        set(&mut cur_saved, a as usize);
+                                        if observed_once {
+                                            added.push(a as usize);
+                                        }
+                                    }
+                                }
+                                EV_BORROW => {
+                                    set(&mut rs_buf, o);
+                                    set(&mut bo_buf, o);
+                                    let a = obj_local[o];
+                                    if a != u32::MAX && !bit(&cur_saved, a as usize) {
+                                        set(&mut cur_saved, a as usize);
+                                        if observed_once {
+                                            added.push(a as usize);
+                                        }
+                                    }
+                                }
+                                EV_MOVE => set(&mut pend_buf, o),
+                                _ => {}
+                            }
+                        }
+                        observe(&mut observed_once, &cur_saved, &mut added, &mut obj_conf);
+                        for &(k, o) in evs_i {
+                            let o = o as usize;
+                            if matches!(k, EV_USE | EV_BORROW) && bit(&pend_buf, o) {
+                                if !bit(&bo_buf, o) {
+                                    clr(&mut rs_buf, o);
+                                    let a = obj_local[o];
+                                    if a != u32::MAX {
+                                        clr(&mut cur_saved, a as usize);
+                                    }
+                                }
+                                clr(&mut pend_buf, o);
+                            }
+                        }
+                    }
+                }
+                observe(&mut observed_once, &cur_saved, &mut added, &mut obj_conf);
+            }
+            for a in 0..n_saved_objs {
+                let row = &obj_conf[a * sw..(a + 1) * sw];
+                for (wi, &word) in row.iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let t = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let b = wi * 64 + t;
+                        set(&mut conflicts, a * n + b);
+                        set(&mut conflicts, b * n + a);
+                    }
+                }
             }
         }
         // A read of an object whose storage may have ended would lose its value where it is not saved: refuse.
@@ -1019,21 +1342,21 @@ impl Analysis {
                 continue;
             }
             let (s, _) = flow.blocks[b];
-            let mut dd = dd_in[b].clone();
+            dd_buf.copy_from_slice(&dd_in[b * w..(b + 1) * w]);
             for i in s..stop[b] {
-                for &(k, o) in &evs[i] {
+                for &(k, o) in evs_of(i) {
                     let o = o as usize;
                     match k {
-                        EV_DEAD => set(&mut dd, o),
-                        EV_ALLOC | EV_DEF => clr(&mut dd, o),
-                        EV_USE | EV_BORROW if bit(&dd, o) => {
+                        EV_DEAD => set(&mut dd_buf, o),
+                        EV_ALLOC | EV_DEF => clr(&mut dd_buf, o),
+                        EV_USE | EV_BORROW if bit(&dd_buf, o) => {
                             let from: Vec<String> = preds[b]
                                 .iter()
-                                .map(|&p| format!("B{p}@{}:{}", flow.blocks[p].0, bit(&dd_in[p], o) as u8))
+                                .map(|&p| format!("B{p}@{}:{}", flow.blocks[p].0, bit(&dd_in[p * w..(p + 1) * w], o) as u8))
                                 .collect();
                             return Err(format!(
                                 "coroutine object {o} used after its storage ended (op {i}, B{b}, in {}, from {})",
-                                bit(&dd_in[b], o) as u8,
+                                bit(&dd_in[b * w..(b + 1) * w], o) as u8,
                                 from.join(" ")
                             ));
                         }
@@ -1053,6 +1376,29 @@ impl Analysis {
     }
 }
 
+pub(crate) fn compute_rpo(nb: usize, entry: usize, edges: &[Vec<(usize, usize)>]) -> Vec<usize> {
+    let mut seen = vec![false; nb];
+    let mut post = Vec::with_capacity(nb);
+    let mut stack = vec![(entry, 0usize)];
+    seen[entry] = true;
+    while let Some((b, ei)) = stack.last_mut() {
+        let b = *b;
+        if *ei < edges[b].len() {
+            let t = edges[b][*ei].1;
+            *ei += 1;
+            if !seen[t] {
+                seen[t] = true;
+                stack.push((t, 0));
+            }
+        } else {
+            post.push(b);
+            stack.pop();
+        }
+    }
+    post.reverse();
+    post
+}
+
 pub(crate) fn build_preds(nb: usize, edges: &[Vec<(usize, usize)>]) -> Vec<Vec<usize>> {
     let mut preds: Vec<Vec<usize>> = vec![vec![]; nb];
     for (b, es) in edges.iter().enumerate() {
@@ -1063,4 +1409,30 @@ pub(crate) fn build_preds(nb: usize, edges: &[Vec<(usize, usize)>]) -> Vec<Vec<u
         }
     }
     preds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_rpo;
+
+    #[test]
+    fn compute_rpo_orders_diamond_loop_and_skips_unreachable() {
+        // 0 -> {1, 2}, 1 -> 3, 2 -> 3, 3 -> {1 (back-edge), 4}; block 5 unreachable.
+        let edges = vec![
+            vec![(0, 1), (0, 2)],
+            vec![(1, 3)],
+            vec![(2, 3)],
+            vec![(3, 1), (3, 4)],
+            vec![],
+            vec![],
+        ];
+        let rpo = compute_rpo(6, 0, &edges);
+        assert_eq!(rpo.len(), 5);
+        assert_eq!(rpo[0], 0);
+        assert!(!rpo.contains(&5));
+        let pos = |b: usize| rpo.iter().position(|&x| x == b).unwrap();
+        assert!(pos(0) < pos(1) && pos(0) < pos(2));
+        assert!(pos(1) < pos(3) && pos(2) < pos(3));
+        assert!(pos(3) < pos(4));
+    }
 }

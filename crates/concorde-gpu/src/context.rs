@@ -21,12 +21,16 @@ use objc2_metal::{
 
 use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
-use crate::build::{Libraries, LibrarySpec};
+use crate::build::Libraries;
+use crate::LibrarySpec;
 use crate::device::{GpuCaps, select_device};
 use crate::flight::{self, MarkPool, StartMark};
 use crate::guard;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
+
+/// A compiled compute pipeline (a `MTLComputePipelineState` on the Metal backend).
+pub type Pipeline = ProtocolObject<dyn MTLComputePipelineState>;
 
 /// One-time costs paid when the context is created.
 #[derive(Debug, Clone, Copy, Default)]
@@ -526,9 +530,14 @@ impl MetalContext {
 
     /// The compute pipeline of kernel `name`, built on first use if it was not prewarmed. Panics if the kernel is
     /// not registered, does not build, or no Metal device is available.
-    pub fn pipeline(&self, name: &str) -> &ProtocolObject<dyn MTLComputePipelineState> {
+    pub fn pipeline(&self, name: &str) -> &Pipeline {
         let device = self.device.as_deref().unwrap_or_else(|| panic!("{NO_METAL_DEVICE_MSG} (kernel '{name}')"));
         self.libs.pipeline(device, name)
+    }
+
+    /// Threadgroup size a pipeline was compiled with (capped at 256 threads).
+    pub fn pipeline_threads(&self, pipeline: &Pipeline) -> usize {
+        pipeline.maxTotalThreadsPerThreadgroup().min(256)
     }
 
     /// Allocates a raw shared buffer of at least `bytes` bytes (or a 16-KiB page-aligned host mapping without Metal).

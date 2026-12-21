@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
-use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
-use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLComputePipelineState;
+use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, Pipeline, ensure_cap};
 
 use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound};
 use crate::macho::plan_image_with_far;
@@ -204,8 +202,8 @@ const MY_KERNELS: [&str; 10] = [
     "cg_add_u32",
 ];
 
-fn tg(p: &ProtocolObject<dyn MTLComputePipelineState>) -> usize {
-    p.maxTotalThreadsPerThreadgroup().min(256)
+fn tg(ctx: &MetalContext, p: &Pipeline) -> usize {
+    ctx.pipeline_threads(p)
 }
 
 fn set_bits(bits: &mut [u32], lo: usize, hi: usize) {

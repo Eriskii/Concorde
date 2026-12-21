@@ -7,8 +7,11 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+#[cfg(target_vendor = "apple")]
 use objc2::rc::Retained;
+#[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_vendor = "apple")]
 use objc2_metal::MTLBuffer;
 
 enum HostBacking {
@@ -43,6 +46,7 @@ impl Drop for HostBuf {
 /// when running without a Metal device.
 #[derive(Clone)]
 pub(crate) enum RawBuffer {
+    #[cfg(target_vendor = "apple")]
     Metal(Retained<ProtocolObject<dyn MTLBuffer>>),
     Host(Arc<HostBuf>),
 }
@@ -83,6 +87,7 @@ impl RawBuffer {
     #[inline]
     pub(crate) fn length(&self) -> usize {
         match self {
+            #[cfg(target_vendor = "apple")]
             Self::Metal(b) => b.length(),
             Self::Host(h) => h.len,
         }
@@ -91,11 +96,13 @@ impl RawBuffer {
     #[inline]
     pub(crate) fn contents_ptr(&self) -> *mut c_void {
         match self {
+            #[cfg(target_vendor = "apple")]
             Self::Metal(b) => b.contents().as_ptr(),
             Self::Host(h) => h.ptr.as_ptr().cast::<c_void>(),
         }
     }
 
+    #[cfg(target_vendor = "apple")]
     #[inline]
     pub(crate) fn as_metal(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
         match self {
@@ -232,6 +239,7 @@ impl<T: Copy> GpuBuffer<T> {
     }
 
     /// The underlying `MTLBuffer` (panics on a host-only buffer created without a Metal device).
+    #[cfg(target_vendor = "apple")]
     pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
         self.raw.as_metal().expect("GpuBuffer::raw() called on a host-only buffer (no Metal device)")
     }

@@ -1,6 +1,6 @@
 //! `u32` reductions: sum (wrapping), max, min.
 
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 use crate::len::{Len, levels_for, need_len, plan_chain};
 use crate::ops;

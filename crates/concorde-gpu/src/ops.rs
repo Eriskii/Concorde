@@ -9,7 +9,7 @@
 //! - Dispatches run in encode order, so a later primitive in the same batch sees all earlier results.
 //! - Distinct buffer arguments must not alias unless the function says so.
 
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 use crate::len::{Len, need_len, plan_chain};
 

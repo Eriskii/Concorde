@@ -12,5 +12,3 @@ build = "build.rs"
 [dependencies]
 concorde-gpu.workspace = true
 concorde-cpu = { path = "../concorde-cpu" }
-objc2.workspace = true
-objc2-metal.workspace = true

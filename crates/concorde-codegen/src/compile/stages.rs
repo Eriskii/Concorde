@@ -104,7 +104,7 @@ impl Backend {
         b.set_buffer(4, far_bits);
         b.set_bytes(5, &[n_ops as u32, n_funcs as u32, safe_reach, strip as u32]);
         b.set_bytes(6, &(base_wid as u32));
-        b.dispatch_threads(count_wids, tg(p));
+        b.dispatch_threads(count_wids, tg(ctx, p));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -138,7 +138,7 @@ impl Backend {
         b.set_buffer(6, block_head);
         b.set_buffer(7, block_first);
         b.set_buffer(8, far_bits);
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196,7 +196,7 @@ impl Backend {
         b.set_buffer(2, x.layout);
         b.set_buffer(3, x.out);
         b.set_bytes(4, &[(x.blob_len / 4) as u32, x.n_regions as u32, base_gid as u32, 0u32]);
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     pub(super) fn encode_emit_range(
@@ -225,7 +225,7 @@ impl Backend {
         b.set_bytes(11, &[base_gid as u32, x.raw_a64_len]);
         b.set_buffer(12, x.far_bits);
         b.set_buffer(13, x.raw_a64);
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     pub(super) fn encode_reloc_range(
@@ -245,7 +245,7 @@ impl Backend {
         b.set_buffer(3, x.layout);
         b.set_buffer(4, x.out);
         b.set_bytes(5, &[x.n_relocs as u32, m.n_funcs as u32, x.n_scan as u32, base_gid as u32]);
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     pub(super) fn encode_unwind_range(
@@ -264,7 +264,7 @@ impl Backend {
         b.set_buffer(3, x.layout);
         b.set_buffer(4, x.out);
         b.set_bytes(5, &[x.n_unwind as u32, x.n_ops as u32, base_gid as u32, 0u32]);
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     pub(super) fn encode_add_u32_range(
@@ -281,7 +281,7 @@ impl Backend {
         b.bind_pipeline(p);
         b.set_buffer(0, buf);
         b.set_bytes(1, &[end_gid as u32, base_gid as u32, addend, 0u32]);
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     pub(super) fn encode_sha_range(
@@ -297,7 +297,7 @@ impl Backend {
         b.set_buffer(0, x.out);
         b.set_buffer(1, x.layout);
         b.set_bytes(2, &(base_page as u32));
-        b.dispatch_threads(count, tg(p));
+        b.dispatch_threads(count, tg(ctx, p));
     }
 
     pub(super) fn encode(
@@ -348,7 +348,7 @@ impl Backend {
                 b.set_buffer_offset(1, x.imgbuf, x.patches_off);
                 b.set_buffer(2, x.layout);
                 b.set_bytes(3, &(x.n_patches as u32));
-                b.dispatch_threads(x.n_patches, tg(p));
+                b.dispatch_threads(x.n_patches, tg(ctx, p));
             }
             Stage::ImageCopy => {
                 self.encode_image_copy_range(ctx, x, 0, x.blob_len / 4, b);

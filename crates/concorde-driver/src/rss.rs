@@ -13,7 +13,15 @@ fn rusage() -> libc::rusage {
 
 /// Peak resident set size of this process, in bytes.
 pub fn max_rss() -> u64 {
-    rusage().ru_maxrss as u64
+    #[cfg(target_os = "linux")]
+    {
+        // Linux `ru_maxrss` is in KiB; macOS reports bytes.
+        (rusage().ru_maxrss as u64).saturating_mul(1024)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rusage().ru_maxrss as u64
+    }
 }
 
 /// User and system time of the process so far (ms).
@@ -24,6 +32,7 @@ pub fn cpu_ms() -> f64 {
 }
 
 /// Physical footprint of this process (resident plus compressed pages), in bytes; 0 when it can't be read.
+#[cfg(target_vendor = "apple")]
 pub fn footprint() -> u64 {
     let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     // SAFETY: `proc_pid_rusage` fills a `rusage_info_v2` for the flavor `RUSAGE_INFO_V2`.
@@ -35,6 +44,12 @@ pub fn footprint() -> u64 {
         )
     };
     if r == 0 { ri.ri_phys_footprint } else { 0 }
+}
+
+/// Physical footprint is macOS-specific; Linux memory use is measured by `max_rss` (`getrusage`).
+#[cfg(not(target_vendor = "apple"))]
+pub fn footprint() -> u64 {
+    0
 }
 
 /// Physical system RAM in bytes (`hw.memsize` on Apple targets), or `None` if unavailable.
@@ -57,7 +72,8 @@ fn physical_ram_bytes() -> Option<u64> {
 
 #[cfg(not(target_vendor = "apple"))]
 fn physical_ram_bytes() -> Option<u64> {
-    None
+    let bytes = concorde_cpu::host_memory_bytes();
+    (bytes > 0).then_some(bytes)
 }
 
 /// Default RSS/footprint ceiling in MiB: 60% of physical RAM clamped to `10240..=28672` MiB (`10..=28 GiB`).

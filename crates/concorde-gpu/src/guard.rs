@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 //! Protection for the machine we run on. A runaway kernel once ran ~100 s, starved WindowServer and made macOS reboot.
 //! Three guards, all on by default:
 //!

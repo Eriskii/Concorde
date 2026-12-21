@@ -22,18 +22,11 @@ use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary};
 use crate::boot;
 use crate::registry::{LibraryReport, PipelineReport};
 use crate::sendable::Shared;
+use crate::LibrarySpec;
 
 pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
 type Device = ProtocolObject<dyn MTLDevice>;
-
-/// Source text and kernel list of one library. `sources` are concatenated in order.
-#[derive(Clone, Copy)]
-pub struct LibrarySpec<'a> {
-    pub label: &'a str,
-    pub sources: &'a [(&'a str, &'a str)],
-    pub kernels: &'a [&'a str],
-}
 
 struct LibSlot {
     label: String,

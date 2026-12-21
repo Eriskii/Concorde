@@ -17,7 +17,8 @@ use objc2_foundation::NSString;
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary};
 
 use super::{BootGpu, threads};
-use crate::build::{LibrarySpec, combine};
+use crate::build::combine;
+use crate::LibrarySpec;
 use crate::sendable::Shared;
 
 type Library = Retained<ProtocolObject<dyn MTLLibrary>>;

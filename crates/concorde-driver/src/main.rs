@@ -59,6 +59,7 @@ fn cached_args() -> &'static Result<Vec<String>, String> {
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
 /// help, prints, `concorde cargo`, libraries (whose builds write a manifest and compile nothing), and CPU-only unit
 /// specs do not.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 fn wants_gpu() -> bool {
     let Ok(args) = cached_args() else {
         return false;
@@ -122,6 +123,7 @@ fn wants_gpu() -> bool {
 }
 
 /// Whether this invocation stops after typeck + NLL borrowck (skipping lowering and codegen GPU shader boot).
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 fn is_check_only_invocation(args: &[String]) -> bool {
     if args.get(1).is_some_and(|a| a == "check") {
         return true;
@@ -160,6 +162,7 @@ fn boot_shader_flags(args: &[String], no_ssa_env: bool, lower_merge_gpu: bool) -
 }
 
 /// The front half's libraries plus only the optional GPU stages enabled for this build, compiled on boot threads.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     if !concorde_cpu::Capabilities::global().has_gpu() {
         return vec![];

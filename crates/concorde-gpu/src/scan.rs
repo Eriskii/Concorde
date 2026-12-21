@@ -2,7 +2,7 @@
 //!
 //! 1024 elements per threadgroup, one level per factor 1024. Sums wrap modulo 2^32.
 
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 use crate::len::{Chain, Len, levels_for, need_len, plan_chain};
 use crate::ops;

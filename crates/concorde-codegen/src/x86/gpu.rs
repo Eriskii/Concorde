@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use concorde_cpu::shared_pool;
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext};
-use objc2_metal::MTLComputePipelineState;
 
 use crate::cpu::{BAD_ID_MSG, CompileError, NO_FIT_MSG, NO_STENCIL_MSG, par_chunks};
 use crate::ir::ModuleBuf;
@@ -220,7 +219,7 @@ impl X86GpuBackend {
         let sizes_buf: GpuBuffer<u32> = ctx.alloc_buffer(n)?;
         let counts = [n as u32, m.n_funcs as u32, m.n_blocks as u32, strip_flag];
         let p = ctx.pipeline("x86_measure");
-        let tg = p.maxTotalThreadsPerThreadgroup().min(256);
+        let tg = ctx.pipeline_threads(p);
 
         // Chunked Metal command buffers for strict GPU Rule 0 (< 10 ms per CB).
         let mut base = 0usize;
@@ -301,7 +300,7 @@ impl X86GpuBackend {
         };
         let counts = [n as u32, m.n_funcs as u32, m.n_blocks as u32, strip_flag];
         let p = ctx.pipeline("x86_emit");
-        let tg = p.maxTotalThreadsPerThreadgroup().min(256);
+        let tg = ctx.pipeline_threads(p);
 
         let mut base = 0usize;
         while base < n {

@@ -48,7 +48,7 @@ use objc2_metal::{
 pub(crate) use prewarm::{Built, LibBuild, find_build};
 pub use prewarm::prewarm;
 
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::MetalContext;
 use crate::device::select_device;
 

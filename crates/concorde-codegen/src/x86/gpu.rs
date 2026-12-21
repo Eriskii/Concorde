@@ -199,10 +199,17 @@ pub struct X86GpuBackend {
     bytes_buf: GpuBuffer<u8>,
 }
 
+/// Registers the x86_64 codegen WGSL kernels on the context (no-op on Metal) so a front's `prewarm` can build
+/// them with the other stage kernels instead of compiling them lazily at the end of lowering.
+pub fn register_wgsl(ctx: &mut MetalContext) -> Result<(), String> {
+    ctx.register_wgsl("x86_measure", &x86_wgsl_source(X86_MEASURE_BINDINGS_WGSL, X86_MEASURE_WGSL))?;
+    ctx.register_wgsl("x86_emit", &x86_wgsl_source(X86_EMIT_BINDINGS_WGSL, X86_EMIT_WGSL))?;
+    Ok(())
+}
+
 impl X86GpuBackend {
     pub fn new(ctx: &mut MetalContext) -> Result<Self, String> {
-        ctx.register_wgsl("x86_measure", &x86_wgsl_source(X86_MEASURE_BINDINGS_WGSL, X86_MEASURE_WGSL))?;
-        ctx.register_wgsl("x86_emit", &x86_wgsl_source(X86_EMIT_BINDINGS_WGSL, X86_EMIT_WGSL))?;
+        register_wgsl(ctx)?;
         let spec = LibrarySpec {
             label: "concorde-codegen/x86",
             sources: &[("cg_consts", CONSTS), ("cg_x86", X86_METAL)],

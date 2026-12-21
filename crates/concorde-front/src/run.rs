@@ -73,6 +73,8 @@ pub struct Options {
     pub target: TargetSpec,
     /// A program's world shared with its macro host (`run_shared`; docs/ARCHITECTURE.md, "Proc macros").
     pub share: Option<ShareOpts>,
+    /// Registers backend-specific GPU kernels (e.g. x86_64 codegen) before the front prewarms its pipelines.
+    pub register_gpu: Option<fn(&mut concorde_gpu::MetalContext) -> Result<(), String>>,
 }
 
 impl Options {
@@ -98,6 +100,7 @@ impl Options {
             max_rounds: 200,
             target: TargetSpec::HOST,
             share: None,
+            register_gpu: None,
         }
     }
 }
@@ -431,6 +434,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let caps = concorde_cpu::Capabilities::global();
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
+    if let Some(register) = opts.register_gpu {
+        register(&mut ctx)?;
+    }
     // WebGPU compiles pipelines lazily and serially on first bind; warm the registered stage kernels in parallel
     // while the front's CPU expansion still lies ahead. (Metal's boot constructor already prewarms its libraries.)
     #[cfg(not(target_vendor = "apple"))]

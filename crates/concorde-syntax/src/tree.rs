@@ -96,10 +96,13 @@ pub fn encode_token_trees(ctx: &MetalContext, batch: &CommandBatch, t: &TokenInp
     batch.bind_pipeline(ctx.pipeline("syn_tree_leaf"));
     bind!(batch; &class, &dep, &mins, &tree_match, (bytes &n32));
     batch.dispatch_threads(n, TG);
-    // `leaf` wrote level 1 at offset 0 of `mins`; deeper levels follow `off`.
+    // `leaf` wrote level 1 at offset 0 of `mins`; deeper levels follow `off`. WebGPU forbids the same buffer
+    // in two storage slots of one dispatch, so the whole `mins` buffer is bound once and the offsets are passed
+    // as scalar words `[in, out, len]`.
     for l in 1..params.levels as usize - 1 {
         batch.bind_pipeline(ctx.pipeline("syn_tree_up"));
-        bind!(batch; (off &mins, params.off[l] as usize * 4), (off &mins, params.off[l + 1] as usize * 4), (bytes &params.len[l]));
+        batch.set_buffer(0, &mins);
+        batch.set_bytes(1, &[params.off[l], params.off[l + 1], params.len[l]]);
         batch.dispatch_threads(params.len[l] as usize, TG);
     }
     batch.bind_pipeline(ctx.pipeline("syn_tree_match"));

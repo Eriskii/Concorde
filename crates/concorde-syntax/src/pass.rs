@@ -305,6 +305,9 @@ impl Parser {
     ) -> Result<f64, String> {
         let (lim, n) = (inp.lim, inp.tokens.n);
         let b = ctx.begin_batch()?;
+        // Arm before the first dispatch that binds `ctl`: the WebGPU host bridge mirrors host memory into the
+        // batch's GPU buffer on first bind, so host writes after that bind would not be visible to the kernels.
+        pass.arm_fuel();
         encode_init(&b)?;
         self.encode_levels(ctx, &b, pass, pool, inp, 0..=lim.levels);
         self.encode_counts(ctx, &b, pass, pool, prior, first_rec, n)?;

@@ -16,6 +16,8 @@ use concorde_codegen::opcodes::*;
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, safety};
 
 const SHADER: &str = include_str!("../shaders/merge.metal");
+const WGSL: &str = include_str!("../wgsl/merge.wgsl");
+const KERNELS: [&str; 3] = ["lower_merge_ops", "lower_merge_blocks", "lower_merge_funcs"];
 
 pub const SPEC: LibrarySpec<'static> = LibrarySpec {
     label: "concorde-lower/merge",
@@ -28,9 +30,40 @@ pub fn specs() -> Vec<LibrarySpec<'static>> {
     vec![SPEC]
 }
 
-/// Declares lowering's Metal merge kernels on `ctx` (lazy, idempotent).
+/// WGSL constants mirroring `shaders/merge.metal`'s hardcoded constants from the same Rust constants.
+fn wgsl_header() -> String {
+    let mut h = String::new();
+    let mut d = |name: &str, v: u32| h.push_str(&format!("const {name}: u32 = {v}u;\n"));
+    d("OP_GLOBALADDR", OP_GLOBALADDR as u32);
+    d("OP_FUNCADDR", OP_FUNCADDR as u32);
+    d("OP_BR", OP_BR as u32);
+    d("OP_JMPNZ", OP_JMPNZ as u32);
+    d("OP_JMPZ", OP_JMPZ as u32);
+    d("OP_JMP_EQ", OP_JMP_EQ as u32);
+    d("OP_JMP_SLE", OP_JMP_SLE as u32);
+    d("OP_CALL", OP_CALL as u32);
+    d("OP_CALLIND", OP_CALLIND as u32);
+    d("OP_CALLEXT", OP_CALLEXT as u32);
+    d("OP_TAILCALL", OP_TAILCALL as u32);
+    d("LPAD_CATCH", LPAD_CATCH as u32);
+    d("MAX_BSEARCH", MAX_BSEARCH_LEN.trailing_zeros());
+    h
+}
+
+fn wgsl_source() -> String {
+    let mut s = wgsl_header();
+    s.push_str(WGSL);
+    s
+}
+
+/// Declares lowering's Metal merge kernels and registers their WGSL ports on `ctx` (lazy, idempotent).
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    ctx.declare_libraries(&specs())
+    ctx.declare_libraries(&specs())?;
+    let source = wgsl_source();
+    for kernel in KERNELS {
+        ctx.register_wgsl(kernel, &source)?;
+    }
+    Ok(())
 }
 
 /// Whether GPU shard merge is opted in (`Capabilities::has_gpu()` and `CONCORDE_LOWER_MERGE=gpu`).
@@ -153,7 +186,10 @@ impl PendingMerge {
 thread_local! {
     /// Lazily-initialized fallback context used only when a caller passed an unregistered `&MetalContext` (e.g.,
     /// `CONCORDE_BOOT=0`). Shares the singleton Apple Silicon `MTLDevice`, so all `GpuBuffer`s remain valid.
-    static LOCAL_CTX: RefCell<Option<MetalContext>> = const { RefCell::new(None) };
+    ///
+    /// Leaked on purpose: dropping a WebGPU context from a TLS destructor calls back into wgpu-core after its own
+    /// TLS has been destroyed, which aborts the thread on non-Apple hosts.
+    static LOCAL_CTX: RefCell<Option<&'static MetalContext>> = const { RefCell::new(None) };
 }
 
 fn with_registered_ctx<R>(
@@ -168,7 +204,7 @@ fn with_registered_ctx<R>(
         if slot.is_none() {
             let mut local = MetalContext::empty()?;
             register(&mut local)?;
-            *slot = Some(local);
+            *slot = Some(Box::leak(Box::new(local)));
         }
         f(slot.as_ref().unwrap())
     })

@@ -5,22 +5,20 @@
 //! dispatch records (`args`), `dispatch` binds a slot's count at buffer 30 and launches a kernel over it. Every
 //! looping launch names the per-thread cap of its kernel (`consts::cap`) and its share of a pool (`consts::pool`).
 //!
-//! `Gpu` is a chain of command buffers (`docs/GPU-SAFETY.md`): dispatches go into the current one while its worst case
-//! in the conservative class (`crate::bound`) with theirs stays within `safety::TARGET_MS`; the next one that does not
-//! fit ends it (committed at once, so the GPU starts on it) and starts the next. A dispatch whose share does not fit
-//! beside its own cap is cut into parts (`dispatch_parts`, `Params::part`), each a share that does. Command buffer `k`
-//! of the chain charges the pool word `st::POOL0 + k % st::POOLS`; its first dispatch arms it (`res_arm`) with the
-//! value the host wrote before the commit (word `k % st::POOLS` of a small buffer of the chain's own, which the GPU only
-//! reads) if the word of the buffer before it is still alive, so a thread that runs out of fuel stops the rest of the
-//! chain, and the host reads each word after completion (`submit::wait_all`). The host writes the status words only
-//! before the chain's first commit (the GPU writes their neighbours while the chain runs).
+//! `Gpu` is a chain of command buffers (`docs/GPU-SAFETY.md`). On the WebGPU bridge each command buffer gets its own
+//! mirror of every host buffer, uploaded on the first binding and copied back on completion, so host-written inputs
+//! from an earlier buffer are only visible after waiting for it. Each looping dispatch therefore starts a fresh command
+//! buffer armed with its own pool value before any dispatch binds the status buffer, and `cut` waits for the buffer it
+//! finished (`submit::wait_all` still reports the final pools and timings). A dispatch whose share does not fit beside
+//! its own cap is cut into parts (`dispatch_parts`, `Params::part`), each a share that does. Command buffer `k` charges
+//! the pool word `st::POOL0 + k % st::POOLS`; an emptied pool stops the chain at the next cut with the fuel error.
 
 use crate::bound::{Bound, pool_of};
 use crate::consts::{slot, st};
 use crate::submit::{At, Sent};
 use crate::tables::Resolved;
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, safety};
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 
 pub const TG: usize = 256;
 /// Buffer index of the dispatch count in every kernel that has one.
@@ -33,7 +31,7 @@ struct State {
     bound: Bound,
     /// Its place in the chain (its pool word is `st::POOL0 + k % st::POOLS`).
     k: usize,
-    /// Its looping dispatches, and the sum of their shares.
+    /// Its looping dispatches and the sum of their shares.
     loops: usize,
     shares: u64,
     /// Pools of its own besides its word (`res_imp_emit`'s), as armed.
@@ -47,10 +45,10 @@ pub struct Gpu<'a> {
     pub counts: &'a GpuBuffer<u32>,
     pub counts_aligned: &'a GpuBuffer<u32>,
     pub args: &'a GpuBuffer<u32>,
-    /// The status words (the pool words are zeroed before the first commit), and the pool values the host writes before
-    /// each commit, which the GPU only reads.
+    /// The status words (each command buffer's pool word is written by the host before that buffer binds them).
     status: GpuBuffer<u32>,
-    values: GpuBuffer<u32>,
+    /// Whether the current command buffer already has a dispatch encoded.
+    used: Cell<bool>,
     /// The arena size the shares scale with, every pool's limit (`Limits::pool_max`), and whether the caps are wide.
     nodes: u64,
     pool_max: u64,
@@ -64,20 +62,17 @@ const UNNAMED: &str = "resolver";
 impl<'a> Gpu<'a> {
     /// A new chain over the tables of `r`, its first command buffer begun, its pools in `r.status`.
     pub fn begin(ctx: &'a MetalContext, r: &'a Resolved) -> Result<Gpu<'a>, String> {
-        let g = Gpu::over(ctx, r, r.status.reinterpret::<u32>(), r.n_nodes_cap as u64)?;
-        g.arm_from(&g.status, st::ONE);
-        Ok(g)
+        Gpu::over(ctx, r, r.status.reinterpret::<u32>(), r.n_nodes_cap as u64)
     }
 
     /// A new chain over the tables of `r` whose pools live in `status` (a copy of the status words, for the body
-    /// resolver), its shares scaled to `nodes` nodes. Its first command buffer arms its pool only where the caller says
-    /// (`arm_from`).
+    /// resolver), its shares scaled to `nodes` nodes.
     pub fn over(ctx: &'a MetalContext, r: &'a Resolved, status: GpuBuffer<u32>, nodes: u64) -> Result<Gpu<'a>, String> {
         let mut status = status;
         // Nothing of the chain is committed yet, and whatever wrote these words before it is complete.
         status.as_mut_slice()[st::ONE] = 1;
         status.as_mut_slice()[st::POOL0..st::POOL0 + st::POOLS].fill(0);
-        let values = ctx.alloc_zeroed::<u32>(st::POOLS * slot::STRIDE)?;
+        status.as_mut_slice()[st::POOL0] = 1;
         let batch = ctx.begin_batch()?;
         Ok(Gpu {
             ctx,
@@ -85,7 +80,7 @@ impl<'a> Gpu<'a> {
             counts_aligned: &r.counts_aligned,
             args: &r.args,
             status,
-            values,
+            used: Cell::new(false),
             nodes,
             pool_max: r.limits.pool_max,
             wide: r.limits.wide,
@@ -103,6 +98,7 @@ impl<'a> Gpu<'a> {
 
     /// The command buffer being encoded.
     pub fn batch(&self) -> Ref<'_, CommandBatch> {
+        self.used.set(true);
         Ref::map(self.st.borrow(), |s| s.batch.as_ref().expect("a command buffer being encoded"))
     }
 
@@ -148,48 +144,59 @@ impl<'a> Gpu<'a> {
         // redone, `pipeline.rs`); `dispatch_parts` cuts it into parts instead.
         let own = extra.map_or(0, |e| e.1 as u64);
         let share = share.min(Self::room(cap).saturating_sub(own));
-        let fits = {
-            let s = self.st.borrow();
-            let pool_now = s.shares.max(1) + s.extra.iter().map(|e| e.1 as u64).sum::<u64>();
-            s.loops == 0
-                || safety::branchy_buffer_ms(&s.bound.caps, 0, pool_now)
-                    + safety::branchy_buffer_ms(&[cap as u64], 0, share + own)
-                    <= safety::TARGET_MS
-        };
-        if !fits {
+        // On the WebGPU bridge each command buffer has its own mirrored copies of the host buffers, uploaded when a
+        // dispatch first binds them, so a host-written pool value has to be in place before the first dispatch of the
+        // buffer binds the status buffer. Put every looping dispatch in a command buffer of its own: the value of its
+        // pool is known here, before the dispatch encodes, and waiting for the previous buffer (`cut` settles it)
+        // keeps the host mirrors the next buffer uploads up to date.
+        if self.used.get() {
             self.cut()?;
         }
-        let mut s = self.st.borrow_mut();
-        if s.loops == 0 {
-            s.bound.name = kernel;
-        }
-        s.bound.cap(cap);
-        s.shares += share;
-        s.extra.extend(extra);
-        s.loops += 1;
+        let value = {
+            let mut s = self.st.borrow_mut();
+            if s.loops == 0 {
+                s.bound.name = kernel;
+            }
+            s.bound.cap(cap);
+            s.shares += share;
+            s.extra.extend(extra);
+            s.loops += 1;
+            let w = s.k % st::POOLS;
+            let value = pool_of(s.shares.max(1), self.pool_max).max(1);
+            (w, value)
+        };
+        self.status.reinterpret::<u32>().as_mut_slice()[st::POOL0 + value.0] = value.1;
         Ok(())
     }
 
-    /// Ends the command buffer being encoded: writes its pool's value, checks its worst case, commits it and begins the
-    /// next, whose first dispatch arms its pool from this one's.
+    /// Ends the command buffer being encoded: checks its worst case, commits it, waits for it (so the host mirrors
+    /// the next buffer uploads include what it wrote) and begins the next.
     fn cut(&self) -> Result<(), String> {
-        let from = self.commit_current()?;
-        let mut s = self.st.borrow_mut();
-        s.k += 1;
-        // The word the next buffer takes was the pool of the one `POOLS` before it: wait for every buffer so far (the
-        // host writes the status words only while none of the chain runs), then empty it.
-        if s.k >= st::POOLS {
-            for x in s.sent.iter_mut() {
-                x.settle(self.status.as_slice())?;
+        self.commit_current()?;
+        let mut fuel = None;
+        {
+            let mut s = self.st.borrow_mut();
+            let status = self.status.as_slice();
+            if let Some(last) = s.sent.last_mut() {
+                last.settle(status)?;
             }
-            let w = st::POOL0 + s.k % st::POOLS;
-            self.status.reinterpret::<u32>().as_mut_slice()[w] = 0;
+            if status[st::POOL0 + s.k % st::POOLS] == 0 {
+                let last = s.sent.last().expect("a committed command buffer");
+                let p = last.pools.first().map_or(0, |p| p.1);
+                fuel = Some(crate::bound::spent(last.bound.name, "status", p, 0).unwrap_err());
+            } else {
+                s.k += 1;
+                let w = st::POOL0 + s.k % st::POOLS;
+                self.status.reinterpret::<u32>().as_mut_slice()[w] = 1;
+                s.batch = Some(self.ctx.begin_batch()?);
+                s.bound = Bound::new(UNNAMED);
+                (s.loops, s.shares) = (0, 0);
+            }
         }
-        s.batch = Some(self.ctx.begin_batch()?);
-        s.bound = Bound::new(UNNAMED);
-        (s.loops, s.shares) = (0, 0);
-        drop(s);
-        self.arm_from(&self.status, from);
+        self.used.set(false);
+        if let Some(e) = fuel {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -207,9 +214,6 @@ impl<'a> Gpu<'a> {
             }
             return Err(e);
         }
-        // A word of a buffer the GPU only reads (and that no command buffer committed yet has read): the value the
-        // first dispatch of this one arms its pool with (256-byte strided for `MTLGPUFamilyMac2` constant bindings).
-        self.values.reinterpret::<u32>().as_mut_slice()[w * slot::STRIDE] = value;
         let batch = s.batch.take().expect("a command buffer being encoded");
         let mut pools = vec![(At::Status(st::POOL0 + w), value)];
         pools.extend(extra);
@@ -217,18 +221,10 @@ impl<'a> Gpu<'a> {
         Ok(st::POOL0 + w)
     }
 
-    /// Arms the pool word of the command buffer being encoded with its value if word `from` of `buf` is alive (the
-    /// body resolver's header pass: from its counting pass's pool, so the paths do not run on a count that ran out).
-    pub fn arm_from(&self, buf: &GpuBuffer<u32>, from: usize) {
-        let w = self.st.borrow().k % st::POOLS;
-        let val_off = w * slot::STRIDE * 4;
-        assert!(val_off.is_multiple_of(256), "concorde-resolve constant buffer offset {val_off} must be 256-byte aligned");
-        let b = &self.batch();
-        b.bind_pipeline(self.ctx.pipeline("res_arm"));
-        b.set_buffer_offset(0, buf, from * 4);
-        b.set_buffer_offset(1, &self.status, (st::POOL0 + w) * 4);
-        b.set_buffer_offset(2, &self.values, val_off);
-        b.dispatch_threads(1, 1);
+    /// Commits the current command buffer (if it has any dispatch) and waits for it, beginning a fresh one; after
+    /// this the host mirrors hold what its kernels wrote.
+    pub fn flush(&self) -> Result<(), String> {
+        self.cut()
     }
 
     /// Ends the chain: commits the command buffer being encoded and returns every committed one, in order.

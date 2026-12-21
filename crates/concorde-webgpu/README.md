@@ -28,6 +28,21 @@ binding slots to the WGSL kernels (splitting grids/counts for `ops_plan_chain`, 
 exercise this backend. `Capabilities::has_gpu()` is still false on Linux, so compiler stages stay on their CPU twins
 until the stage shaders are ported to WGSL.
 
+## Adapter selection
+
+`WebGpuContext::new` picks the default high-performance adapter. To target a specific GPU (e.g. an integrated GPU
+on a multi-GPU Linux machine), set one of:
+
+- `CONCORDE_WGPU_ADAPTER_INDEX=<n>` — enumeration index (list them with `CONCORDE_WGPU_LIST=1`).
+- `CONCORDE_WGPU_ADAPTER_TYPE=integrated|discrete|virtual|cpu|other`
+- `CONCORDE_WGPU_ADAPTER=<substring>` (also `WGPU_ADAPTER_NAME`), case-insensitive adapter-name match; the
+  keywords above select by type. Vulkan adapters win a tie.
+- `WGPU_POWER_PREF=low` (or `CONCORDE_WGPU_POWER_PREF=low`) when no explicit selector is set.
+- `CONCORDE_WGPU_TRACE=1` prints the chosen adapter.
+
+On Linux, `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` plus
+`CONCORDE_WGPU_ADAPTER=integrated` targets the AMD RADV integrated GPU without touching a wedged discrete GPU.
+
 ## WebGPU constraints found while porting
 
 These are invariants for the remaining port of `concorde-lex`, `concorde-syntax`, `concorde-resolve`, `concorde-ty`,

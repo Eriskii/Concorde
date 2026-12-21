@@ -25,6 +25,7 @@ pub mod shorthand;
 pub mod solve_cpu;
 mod submit;
 pub mod tables;
+mod wgsl;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
 
@@ -104,6 +105,7 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
 /// `register` with the given fuel options.
 pub fn register_with(ctx: &mut MetalContext, opts: &FuelOpts) -> Result<(), String> {
     concorde_gpu::register_all(ctx)?;
+    wgsl::register(ctx, opts)?;
     let header = header::msl_header_with(opts);
     for lib in LIBS {
         let mut sources: Vec<(&str, &str)> = vec![("header", &header)];

@@ -412,6 +412,11 @@ impl MetalContext {
         self.libs.set_salt(salt);
     }
 
+    /// Registers WGSL source for kernel `kernel`; a no-op on the Metal backend.
+    pub fn register_wgsl(&mut self, _kernel: &str, _source: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Registers libraries **lazily**: records the source and kernel names, compiles nothing (see `build`).
     ///
     /// Idempotent per label (a registered label is skipped). Kernel names are global: a name already used, or

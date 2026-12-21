@@ -11,7 +11,9 @@ fn main() {
             println!("cargo:rustc-env=CONCORDE_SYSROOT={trimmed}");
         }
     }
-    println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
-    println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");
+    if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }

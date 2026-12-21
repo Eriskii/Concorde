@@ -153,7 +153,42 @@ impl Solver<'_> {
             }
         }
         self.add_item_bounds_seen(&mut clauses, &mut seen);
+        self.dedup_clauses_semantic(&mut clauses);
         clauses
+    }
+
+    /// Drops clauses whose trait/item and argument list contents equal an earlier clause's. `intern_list` does not
+    /// canonicalise lists, so elaborating a bound can yield the same clause under another list id (`T: Clone` implies
+    /// `T: MetaSized` -> `T: PointeeSized` -> `T: Sized`, repeated beside an explicit `T: Sized`); two Env candidates
+    /// with the same meaning would otherwise make a goal ambiguous.
+    fn dedup_clauses_semantic(&self, clauses: &mut Vec<Clause>) {
+        if clauses.len() < 2 {
+            return;
+        }
+        let mut traits: FxMap<u32, Vec<u32>> = FxMap::default();
+        let mut projs: FxMap<(u32, u32), Vec<u32>> = FxMap::default();
+        clauses.retain(|&c| match c {
+            Clause::Trait { trait_def, args } => {
+                let seen = traits.entry(trait_def).or_default();
+                let a = self.tcx.list(args);
+                if seen.iter().any(|&x| self.tcx.list(x) == a) {
+                    false
+                } else {
+                    seen.push(args);
+                    true
+                }
+            }
+            Clause::Proj { item, args, term } => {
+                let seen = projs.entry((item, term)).or_default();
+                let a = self.tcx.list(args);
+                if seen.iter().any(|&x| self.tcx.list(x) == a) {
+                    false
+                } else {
+                    seen.push(args);
+                    true
+                }
+            }
+        });
     }
 
     /// How many projections nest in `t`'s self-type chain (`<<F as Float>::Int as DInt>::H`: 2), at most 64.
@@ -237,6 +272,7 @@ impl Solver<'_> {
     pub(crate) fn add_item_bounds(&mut self, clauses: &mut Vec<Clause>) {
         let mut seen: FxMap<Clause, ()> = clauses.iter().map(|&c| (c, ())).collect();
         self.add_item_bounds_seen(clauses, &mut seen);
+        self.dedup_clauses_semantic(clauses);
     }
 
     /// `add_item_bounds` with `seen` the set of `clauses` (kept up to date).

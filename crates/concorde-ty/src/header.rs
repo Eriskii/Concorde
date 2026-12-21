@@ -62,6 +62,81 @@ pub fn msl_header_with(opts: &FuelOpts) -> String {
     s
 }
 
+/// The WGSL header: every `#define` and text table of [`msl_header_with`] as WGSL `const` declarations, plus the
+/// shader-local constants derived from this crate's Rust constants. Uses the same Rust constant lists as the MSL
+/// header so the two cannot drift.
+pub fn wgsl_header_with(opts: &FuelOpts) -> String {
+    let msl = msl_header_with(opts);
+    let mut out = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in msl.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("#define ") {
+            let mut it = rest.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            let val = it.next().unwrap_or("0").trim_end_matches('u');
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+            let v = if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).unwrap_or(0)
+            } else {
+                val.parse::<u64>().unwrap_or(0)
+            };
+            out.push_str(&format!("const {name}: u32 = 0x{:X}u;\n", v as u32));
+        } else if let Some(rest) = line.strip_prefix("constant ") {
+            let Some(eq) = rest.find('=') else { continue };
+            let lhs = rest[..eq].trim();
+            let Some(name) = lhs.split_whitespace().last() else { continue };
+            let name = name.trim_end_matches("[]");
+            let rhs = rest[eq + 1..].trim().trim_end_matches(';').trim();
+            let Some(inner) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else { continue };
+            let vals: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            let n = vals.len();
+            out.push_str(&format!("const {name}: array<u32, {n}> = array<u32, {n}>("));
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let num = v.parse::<u64>().unwrap_or(0);
+                out.push_str(&format!("0x{:X}u", num as u32));
+            }
+            out.push_str(");\n");
+        }
+    }
+    out.push_str(&format!("const LK: u32 = {}u;\n", crate::LK));
+    out.push_str(&format!("const ROW_SLACK: u32 = {}u;\n", crate::ROW_SLACK));
+    out.push_str(&format!("const N_ATTR: u32 = {}u;\n", crate::consts::attr::NAMES.len()));
+    out.push_str(&format!("const SYM_OUTPUT: u32 = {}u;\n", crate::consts::attr::SYM_OUTPUT));
+    out.push_str(
+        "const NO_REQ: u32 = 0xFFFFFFFFu;\nconst EMPTY_REF: u32 = 0xFFFFFFFFu;\nconst NEWBIT: u32 = 0x80000000u;\n\
+         const TOK_IDENT: u32 = 0u;\nconst TOK_LIT_INT: u32 = 2u;\nconst TOK_LIT_CHAR: u32 = 4u;\n\
+         const TOK_LIT_STR: u32 = 6u;\nconst TOK_PUNCT: u32 = 12u;\n",
+    );
+    out.push_str(&format!("const SIMP_BLANKET: u32 = 0x{:X}u;\n", crate::index::SIMP_BLANKET));
+    for (name, v) in [
+        ("IF_NEG", crate::index::iflag::NEG),
+        ("IF_DEFAULT_IMPL", crate::index::iflag::DEFAULT_IMPL),
+        ("IF_DEFAULT_ITEMS", crate::index::iflag::DEFAULT_ITEMS),
+        ("IF_UNSAFE", crate::index::iflag::UNSAFE),
+        ("IF_CONST", crate::index::iflag::CONST),
+        ("IF_TRAIT", crate::index::iflag::TRAIT),
+        ("IF_ERROR", crate::index::iflag::ERROR),
+    ] {
+        out.push_str(&format!("const {name}: u32 = {}u;\n", v));
+    }
+    out.push_str(&format!("const PK_TRAIT: u32 = {}u;\n", crate::consts::pk::TRAIT));
+    out.push_str(&format!("const PK_PROJ: u32 = {}u;\n", crate::consts::pk::PROJ));
+    out.push_str(&format!("const PK_CONST: u32 = {}u;\n", crate::consts::pk::CONST));
+    out.push_str(&format!("const PK_HOST: u32 = {}u;\n", crate::consts::pk::HOST));
+    out.push_str(&format!("const BND_R: u32 = 0x{:X}u;\n", crate::binder::R));
+    out.push_str(&format!("const BND_R_BOUND: u32 = 0x{:X}u;\n", crate::binder::R_BOUND));
+    out.push_str(&format!("const BND_MAX_E: u32 = {}u;\n", crate::binder::MAX_ENTRIES));
+    out.push_str(&format!("const BND_MAX_S: u32 = {}u;\n", crate::binder::MAX_STEPS));
+    out.push_str(&format!("const BND_OVERFLOW: u32 = 0x{:X}u;\n", crate::binder::OVERFLOW));
+    out
+}
+
 /// `constant uchar {name}_TEXT[]` with the strings back to back and `constant uint {name}_OFF[]` with their starts
 /// and the end.
 fn text_table(name: &str, strs: &[&str]) -> String {

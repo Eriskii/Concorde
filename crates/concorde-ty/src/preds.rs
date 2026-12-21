@@ -56,11 +56,19 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(21, &l.dof);
         bb.set_buffer(22, &l.slist);
     };
+    let dummies = (0..3)
+        .map(|_| ctx.scratch::<u32>(b, 4))
+        .collect::<Result<Vec<_>, _>>()?;
     sl.run(ctx, b, "ty_pred_count", 24, |bb| {
         bind_common(bb);
         l.interner.bind_fuel(bb, "ty_pred_count");
         bb.set_buffer(23, &poff);
         bb.set_buffer(25, &l.status);
+        // The count pass shares the row helpers; its row buffers are never written (`emit == 0`).
+        // Bindings 20/21 are gident/dof (used as unused row placeholders), 26..28 are scratch.
+        bb.set_buffer(26, &dummies[0]);
+        bb.set_buffer(27, &dummies[1]);
+        bb.set_buffer(28, &dummies[2]);
     });
     sl.scan_u32_total(ctx, b, &poff, &poff, &l.crows)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {

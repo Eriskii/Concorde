@@ -11,6 +11,8 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, safety};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
 
 const RES: &str = include_str!("../../shaders/check_punify.metal");
+const WGSL: &str = include_str!("../../wgsl/check_punify.wgsl");
+const KERNELS: [&str; 4] = ["chk_punify", "chk_punify_args", "chk_punify_cycles", "chk_punify_restore"];
 
 /// A thread's own stack, its fuel, its free steps, occurs-check stack.
 pub const P_STACK: u32 = 32;
@@ -71,6 +73,46 @@ pub fn specs() -> Vec<LibrarySpec<'static>> {
         sources,
         kernels: &["chk_punify", "chk_punify_args", "chk_punify_cycles", "chk_punify_restore"],
     }]
+}
+
+/// WGSL constant declarations mirroring the generated Metal header (same Rust constants).
+fn wgsl_header() -> String {
+    let mut h = String::new();
+    let mut d = |name: &str, v: u32| h.push_str(&format!("const {name}: u32 = {v}u;\n"));
+    d("UNSET", UNSET);
+    d("CONST_TAG", CONST_TAG);
+    for (i, n) in tk::NAMES.iter().enumerate().skip(1) {
+        d(&format!("TK_{}", n.to_uppercase()), i as u32);
+    }
+    d("TF_HAS_INFER", tf::HAS_INFER);
+    d("CK_PARAM", ck::PARAM);
+    d("CK_UNEVAL", ck::UNEVAL);
+    d("CK_ERROR", ck::ERROR);
+    d("CK_INFER", ck::INFER);
+    d("P_STACK", P_STACK);
+    d("P_FUEL", P_FUEL);
+    d("P_FREE", P_FREE);
+    d("P_OCC", P_OCC);
+    d("P_OCCURS_POPS", super::punify::OCCURS_POPS);
+    d("P_CONST_CHAIN", super::punify::CONST_CHAIN);
+    d("P_NO_BODY", NO_BODY);
+    h
+}
+
+fn wgsl_source() -> String {
+    let mut s = wgsl_header();
+    s.push_str(WGSL);
+    s
+}
+
+/// Registers the Metal library and the WebGPU WGSL kernels for parallel unification on `ctx`.
+pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
+    ctx.add_libraries(&specs())?;
+    let source = wgsl_source();
+    for kernel in KERNELS {
+        ctx.register_wgsl(kernel, &source)?;
+    }
+    Ok(())
 }
 
 fn grow<T: Copy>(ctx: &MetalContext, buf: &mut GpuBuffer<T>, need: usize) -> Result<(), String> {
@@ -157,7 +199,7 @@ impl PunifyGpu {
         let w = worst_case_ms();
         assert!(w < safety::TARGET_MS, "chk_punify: worst case {w:.1} ms");
         let mut ctx = MetalContext::empty()?;
-        ctx.add_libraries(&specs())?;
+        register(&mut ctx)?;
         Ok(PunifyGpu {
             eb: ctx.alloc_buffer(1 << 18)?,
             pb: ctx.alloc_buffer(1 << 19)?,
@@ -273,7 +315,17 @@ impl PunifyGpu {
         self.round += 1;
         let caps2: [u32; 4] = [self.round, 2 * MAX_PAIRS as u32, 0, 0];
         let b = self.ctx.begin_batch()?;
-        let bind = |b: &concorde_gpu::CommandBatch, ins: &GpuBuffer<PPair>, outs: &GpuBuffer<PPair>| {
+        for pass in 0..P_PASSES {
+            let (ins, outs) = if pass % 2 == 0 { (&self.a, &self.b) } else { (&self.b, &self.a) };
+            if pass > 0 {
+                b.bind_pipeline(self.ctx.pipeline("chk_punify_args"));
+                b.set_buffer(7, &self.ctl);
+                b.set_bytes(11, &caps);
+                b.set_buffer(12, &self.n_in);
+                b.set_buffer(13, &self.args);
+                b.dispatch_threads(1, 1);
+            }
+            b.bind_pipeline(self.ctx.pipeline("chk_punify"));
             b.set_buffer(0, &self.eb);
             b.set_buffer(1, &self.pb);
             b.set_buffer(2, &self.ivar);
@@ -286,22 +338,10 @@ impl PunifyGpu {
             b.set_buffer(9, &self.bound);
             b.set_buffer(10, &self.marks);
             b.set_bytes(11, &caps);
-            b.set_buffer(12, &self.n_in);
-            b.set_buffer(13, &self.args);
             b.set_buffer(14, &self.stamp);
             b.set_bytes(15, &caps2);
             b.set_buffer(16, &self.undo);
             b.set_buffer(30, &self.pool);
-        };
-        for pass in 0..P_PASSES {
-            let (ins, outs) = if pass % 2 == 0 { (&self.a, &self.b) } else { (&self.b, &self.a) };
-            if pass > 0 {
-                b.bind_pipeline(self.ctx.pipeline("chk_punify_args"));
-                bind(&b, ins, outs);
-                b.dispatch_threads(1, 1);
-            }
-            b.bind_pipeline(self.ctx.pipeline("chk_punify"));
-            bind(&b, ins, outs);
             if pass == 0 {
                 b.dispatch_threads(n_pairs, 64);
             } else {
@@ -309,10 +349,22 @@ impl PunifyGpu {
             }
         }
         b.bind_pipeline(self.ctx.pipeline("chk_punify_cycles"));
-        bind(&b, &self.a, &self.b);
+        b.set_buffer(0, &self.eb);
+        b.set_buffer(1, &self.pb);
+        b.set_buffer(2, &self.ivar);
+        b.set_buffer(3, &self.drains);
+        b.set_buffer(7, &self.ctl);
+        b.set_buffer(9, &self.bound);
+        b.set_buffer(10, &self.marks);
+        b.set_bytes(11, &caps);
+        b.set_buffer(30, &self.pool);
         b.dispatch_threads(MAX_PAIRS, 64);
         b.bind_pipeline(self.ctx.pipeline("chk_punify_restore"));
-        bind(&b, &self.a, &self.b);
+        b.set_buffer(2, &self.ivar);
+        b.set_buffer(7, &self.ctl);
+        b.set_buffer(10, &self.marks);
+        b.set_bytes(15, &caps2);
+        b.set_buffer(16, &self.undo);
         b.dispatch_threads(2 * MAX_PAIRS, 64);
         let ms = b.commit_and_wait()?;
         let ctl = self.ctl.as_slice();

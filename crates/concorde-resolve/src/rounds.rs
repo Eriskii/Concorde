@@ -43,7 +43,10 @@ pub(crate) fn bind_tab(b: &CommandBatch, r: &Resolved) {
 /// returns how many.
 pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) -> Result<usize, String> {
     let n = ROUNDS.min(st::ROUNDS_MAX.saturating_sub(first));
-    let share = pool::round(r.n_nodes_cap as u64);
+    // Each round runs in its own command buffer on the WebGPU bridge, so it cannot borrow the unused shares of the
+    // later rounds; `pool::round` is a raw-step bound (one sixth on std), and doubling it covers the per-thread prepay
+    // chunk overhead of the first, fully pending round on the harness arena.
+    let share = pool::round(r.n_nodes_cap as u64).saturating_mul(2);
     for round in first..first + n {
         g.dispatch_parts("res_import_round", slot::IMPORTS, cap::of("ROUND", g.wide), share, |b, part, parts| {
             let mut params = r.params;

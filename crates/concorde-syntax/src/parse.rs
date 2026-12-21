@@ -49,6 +49,11 @@ pub(crate) fn msl_defs() -> String {
     )
 }
 
+/// WGSL `const` prelude for the parser-machine constants (opcodes, lookahead ids, errors, body kinds, fuel).
+pub(crate) fn wgsl_defs() -> String {
+    crate::shaderdefs::defs_to_wgsl(&msl_defs())
+}
+
 #[derive(Clone, Debug)]
 pub struct ParseLimits {
     pub unit_cap: usize,

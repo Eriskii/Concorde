@@ -20,6 +20,31 @@ use std::time::Instant;
 pub const ROUNDS: usize = 16;
 /// Maximum batches of lowering rounds (each `ROUNDS` long) before giving up.
 const MAX_BATCHES: usize = 4;
+
+/// The `PREP_CLASSIFY` parts for an arena of `n` nodes: the part count and the per-part group.
+fn classify_plan(n: usize, lim: Limits) -> (usize, fuel::Group) {
+    let cap = fuel::cap("ty_classify", lim.wide) as u64;
+    let room = fuel::room(&[cap]).max(1);
+    let share = fuel::PREP_CLASSIFY.share(n as u64, lim.wide);
+    let k = share.div_ceil(room).clamp(1, 64) as usize;
+    let group = fuel::Group {
+        name: fuel::PREP_CLASSIFY.name,
+        kernels: fuel::PREP_CLASSIFY.kernels,
+        steps: fuel::PREP_CLASSIFY.steps.div_ceil(k as u64),
+    };
+    (k, group)
+}
+
+/// The groups of one lowering batch (rounds, then predicates and the impl index).
+fn batch_groups(batches: usize) -> Vec<&'static fuel::Group> {
+    let mut v = Vec::with_capacity(6);
+    for first in (0..ROUNDS).step_by(fuel::ROUNDS_PER_GROUP) {
+        v.push(if first == 0 && batches == 1 { &fuel::ROUND_GROUP } else { &fuel::ROUND_LATER });
+    }
+    v.push(&fuel::PREDS);
+    v.push(&fuel::INDEX);
+    v
+}
 /// Rounds of alias instantiation (uses of aliases with parameters inside alias bodies nest this deep).
 pub const INST_ROUNDS: usize = 3;
 
@@ -193,6 +218,29 @@ fn begin_run(
     let mut sub = Submit::new();
     let it = &l.interner;
     it.set_run(lim.wide, n);
+    {
+        let (k, part_group) = classify_plan(n, lim);
+        let mut groups: Vec<&fuel::Group> = vec![&fuel::PREP_INIT];
+        if k == 1 {
+            groups.push(&fuel::PREP_CLASSIFY);
+        } else {
+            let per = n.div_ceil(k).max(1);
+            for part in 0..k {
+                if n.saturating_sub(part * per) == 0 {
+                    break;
+                }
+                groups.push(&part_group);
+            }
+        }
+        groups.push(&fuel::PREP_B);
+        groups.push(&fuel::INST);
+        groups.push(&fuel::INST_LATER);
+        groups.push(&fuel::INST_LATER);
+        groups.push(&fuel::BINDERS);
+        groups.push(&fuel::GENERICS);
+        groups.extend(batch_groups(1));
+        sub.set_plan(it.plan_groups(&groups));
+    }
     let mut b = sub.begin(ctx, it)?;
     let g = Prep { input, l: &l, lim, pp, dead };
     sub.fit(ctx, it, &mut b, &fuel::PREP_INIT)?;
@@ -272,11 +320,8 @@ impl Prep<'_> {
     fn prep_classify(&self, ctx: &MetalContext, sub: &mut Submit, b: &mut CommandBatch) -> Result<(), String> {
         let (input, l, lim, pp, dead) = (self.input, self.l, self.lim, self.pp, self.dead);
         let (a, n, it) = (input.arena, input.n_nodes, &l.interner);
-        let cap = fuel::cap("ty_classify", lim.wide) as u64;
-        let room = fuel::room(&[cap]).max(1);
-        let share = fuel::PREP_CLASSIFY.share(n as u64, lim.wide);
-        let k = share.div_ceil(room).clamp(1, 64) as usize;
-        let dispatch = |b: &CommandBatch, mask: &GpuBuffer<u8>, base: usize, len: usize| {
+        let (k, part_group) = classify_plan(n, lim);
+        let dispatch = |b: &CommandBatch, mask: &GpuBuffer<u32>, base: usize, len: usize| {
             thr(ctx, b, "ty_classify", len, |b| {
                 b.set_buffer(0, a.head);
                 b.set_buffer(1, a.parent);
@@ -288,7 +333,7 @@ impl Prep<'_> {
                 it.bind_fuel(b, "ty_classify");
             });
         };
-        let pack4_compact = |b: &CommandBatch, mask: &GpuBuffer<u8>| -> Result<(), String> {
+        let pack4_compact = |b: &CommandBatch, mask: &GpuBuffer<u32>| -> Result<(), String> {
             let n_blocks = n.div_ceil(crate::gpu::BLOCK_ITEMS);
             let totals = ctx.scratch::<[u32; 4]>(b, 1)?;
             if n_blocks == 0 {
@@ -303,7 +348,6 @@ impl Prep<'_> {
                 let scan4 = |buf: &GpuBuffer<[u32; 4]>, tot: &GpuBuffer<[u32; 4]>, len: usize, tgs: usize| {
                     b.bind_pipeline(ctx.pipeline("ty_pack4_scan"));
                     b.set_buffer(0, buf);
-                    b.set_buffer(1, buf);
                     b.set_buffer(2, tot);
                     b.set_bytes(3, &(len as u32));
                     b.dispatch_threadgroups(tgs, crate::gpu::TG);
@@ -345,17 +389,12 @@ impl Prep<'_> {
         };
         if k == 1 {
             sub.fit(ctx, it, b, &fuel::PREP_CLASSIFY)?;
-            let mask = ctx.scratch::<u8>(b, n.max(1))?;
+            let mask = ctx.scratch::<u32>(b, n.max(1))?;
             dispatch(b, &mask, 0, n);
             pack4_compact(b, &mask)?;
         } else {
-            let mask = ctx.alloc_buffer::<u8>(n.max(1))?;
+            let mask = ctx.alloc_buffer::<u32>(n.max(1))?;
             let per = n.div_ceil(k).max(1);
-            let part_group = fuel::Group {
-                name: fuel::PREP_CLASSIFY.name,
-                kernels: fuel::PREP_CLASSIFY.kernels,
-                steps: fuel::PREP_CLASSIFY.steps.div_ceil(k as u64),
-            };
             for part in 0..k {
                 let base = part * per;
                 let len = n.saturating_sub(base).min(per);
@@ -434,6 +473,8 @@ impl Prep<'_> {
             b.set_buffer(15, &l.wrec);
             b.set_buffer(16, &l.winfo);
             b.set_buffer(17, kcount);
+            b.set_buffer(19, &l.wkaux);
+            b.set_buffer(20, &l.wkids);
             b.set_bytes(21, &input.wk.attrs[crate::consts::attr::SYM_OUTPUT]);
         });
         wl.scan_u32_total(ctx, b, kcount, koff, &l.ck)?;
@@ -490,7 +531,7 @@ impl Prep<'_> {
         }
         let nwt = lim.nwt();
         let inst_cnt = ctx.scratch::<u32>(b, 1)?;
-        let args = ctx.scratch::<u32>(b, 128)?;
+        let args = ctx.alloc_buffer::<u32>(128)?;
         thr(ctx, b, "ty_inst_plan", 1, |b| {
             b.set_buffer(0, &l.cw);
             b.set_buffer(1, &l.inst_st);
@@ -532,8 +573,6 @@ impl Prep<'_> {
             b.set_buffer(12, &ioff_k);
             b.set_buffer(13, &l.cw);
             b.set_buffer(14, &l.ck);
-            b.set_buffer(15, &l.wrec);
-            b.set_buffer(16, &l.winfo);
             b.set_buffer(17, &l.wleaf);
             b.set_buffer(18, &l.wkids);
             b.set_buffer(19, &l.wenv);
@@ -709,6 +748,10 @@ fn encode_batch(
     let per = fuel::ROUNDS_PER_GROUP;
     run.batches += 1;
     let mut enc_ms = 0.0;
+    if open.is_none() {
+        let groups = batch_groups(run.batches);
+        sub.set_plan(it.plan_groups(&groups));
+    }
     let mut b = match open {
         Some(b) => b,
         None => sub.begin(ctx, it)?,

@@ -43,3 +43,25 @@ pub fn header() -> String {
     s.push_str(&classes::msl_defs());
     s
 }
+
+/// Converts the `#define NAME VALUE` lines of an MSL header into WGSL `const NAME: u32 = VALUE;` declarations,
+/// so the WGSL kernels derive every geometry/token constant from the same Rust constants as the Metal shaders.
+pub(crate) fn defs_to_wgsl(msl: &str) -> String {
+    let mut s = String::new();
+    for line in msl.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("#define ") else { continue };
+        let mut parts = rest.split_whitespace();
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else { continue };
+        if parts.next().is_some() {
+            continue;
+        }
+        s.push_str(&format!("const {name}: u32 = {value};\n"));
+    }
+    s
+}
+
+/// WGSL prelude for the token contract and class alphabet (`shaderdefs::header()` as WGSL constants).
+pub fn wgsl_header() -> String {
+    defs_to_wgsl(&header())
+}

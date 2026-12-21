@@ -26,4 +26,5 @@ fn main() {
     let _ = writeln!(m, "pub const MAX_WORDS: [u8; 128] = {:?};", table.max_words);
     std::fs::write(out.join("stencil_meta.rs"), m).unwrap();
     std::fs::write(out.join("cg_consts.metal"), stencil_gen::metal_defines()).unwrap();
+    std::fs::write(out.join("cg_consts.wgsl"), stencil_gen::wgsl_consts()).unwrap();
 }

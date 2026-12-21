@@ -103,6 +103,9 @@ pub fn encode_copy_u32<'a>(
     let n = n.into();
     need_len("copy src", src, n.capacity())?;
     need_len("copy dst", dst, n.capacity())?;
+    if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
+        return Ok(());
+    }
     encode_elementwise(ctx, batch, n, "ops_copy_u32", |b| {
         b.set_buffer(0, src);
         b.set_buffer(1, dst);

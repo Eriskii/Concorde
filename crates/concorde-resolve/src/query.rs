@@ -78,9 +78,7 @@ impl Resolved {
             bind_tab(&batch, self);
             batch.set_buffer(16, &stat);
             batch.set_buffer(17, arena.head);
-            batch.set_buffer(18, arena.parent);
             batch.set_buffer(19, arena.size);
-            batch.set_buffer(20, arena.tok_lo);
             batch.set_buffer(21, arena.payload);
             batch.set_buffer(22, &self.d0);
             batch.set_buffer(23, &self.crates);

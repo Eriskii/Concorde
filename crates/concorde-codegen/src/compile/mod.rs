@@ -26,6 +26,37 @@ const EMIT: &str = include_str!("../../shaders/cg_emit.metal");
 const LINK: &str = include_str!("../../shaders/cg_link.metal");
 const STENCILS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stencils.bin"));
 
+// WGSL ports of the same kernels for the WebGPU backend.
+const CONSTS_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cg_consts.wgsl"));
+const U64_WGSL: &str = include_str!("../../wgsl/u64.wgsl");
+const CG_COMMON_WGSL: &str = include_str!("../../wgsl/cg_common.wgsl");
+const MEASURE_WGSL: &str = include_str!("../../wgsl/cg_measure.wgsl");
+const EMIT_WGSL: &str = include_str!("../../wgsl/cg_emit.wgsl");
+const LAYOUT_WGSL: &str = include_str!("../../wgsl/cg_layout.wgsl");
+const IMAGE_PATCH_WGSL: &str = include_str!("../../wgsl/cg_image_patch.wgsl");
+const IMAGE_COPY_WGSL: &str = include_str!("../../wgsl/cg_image_copy.wgsl");
+const SHA_PAGES_WGSL: &str = include_str!("../../wgsl/cg_sha_pages.wgsl");
+const RELOC_WGSL: &str = include_str!("../../wgsl/cg_reloc.wgsl");
+const UNWIND_WGSL: &str = include_str!("../../wgsl/cg_unwind.wgsl");
+const ADD_U32_WGSL: &str = include_str!("../../wgsl/cg_add_u32.wgsl");
+
+fn join_wgsl(parts: &[&str]) -> String {
+    parts.join("\n")
+}
+
+fn register_codegen_wgsl(ctx: &mut MetalContext) -> Result<(), String> {
+    ctx.register_wgsl("cg_measure", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, CG_COMMON_WGSL, MEASURE_WGSL]))?;
+    ctx.register_wgsl("cg_emit", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, CG_COMMON_WGSL, EMIT_WGSL]))?;
+    ctx.register_wgsl("cg_layout", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, LAYOUT_WGSL]))?;
+    ctx.register_wgsl("cg_image_patch", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, IMAGE_PATCH_WGSL]))?;
+    ctx.register_wgsl("cg_image_copy", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, IMAGE_COPY_WGSL]))?;
+    ctx.register_wgsl("cg_sha_pages", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, SHA_PAGES_WGSL]))?;
+    ctx.register_wgsl("cg_reloc", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, RELOC_WGSL]))?;
+    ctx.register_wgsl("cg_unwind", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, UNWIND_WGSL]))?;
+    ctx.register_wgsl("cg_add_u32", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, ADD_U32_WGSL]))?;
+    Ok(())
+}
+
 /// Layout parameters passed to `cg_layout` (matches `LayoutParams` in `cg_link.metal`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -717,6 +748,7 @@ impl Backend {
         if let Some(salt) = salt {
             ctx.set_source_salt(Some(salt.to_string()));
         }
+        register_codegen_wgsl(ctx)?;
         ctx.declare_libraries(&specs())?;
         concorde_gpu::scan::register(ctx)?;
         let mut all: Vec<&str> = MY_KERNELS.to_vec();

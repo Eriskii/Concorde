@@ -345,9 +345,19 @@ impl Backend {
                 let p = ctx.pipeline("cg_image_patch");
                 b.bind_pipeline(p);
                 b.set_buffer(0, x.imgbuf);
-                b.set_buffer_offset(1, x.imgbuf, x.patches_off);
-                b.set_buffer(2, x.layout);
-                b.set_bytes(3, &(x.n_patches as u32));
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    // WebGPU: read the patch records from the image buffer itself (no read/write aliasing) and pass
+                    // the word offset in the parameter binding.
+                    b.set_buffer(2, x.layout);
+                    b.set_bytes(3, &[x.n_patches as u32, (x.patches_off / 4) as u32, 0u32, 0u32]);
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    b.set_buffer_offset(1, x.imgbuf, x.patches_off);
+                    b.set_buffer(2, x.layout);
+                    b.set_bytes(3, &(x.n_patches as u32));
+                }
                 b.dispatch_threads(x.n_patches, tg(ctx, p));
             }
             Stage::ImageCopy => {

@@ -96,7 +96,7 @@ impl MirrorMap {
             });
         }
         let ctx = self.ctx.clone();
-        let gpu = ctx.alloc_buffer::<u8>(slot.len)?;
+        let gpu = ctx.alloc_indirect_buffer::<u8>(slot.len)?;
         // SAFETY: `slot.raw` keeps the backing allocation alive for the batch and `slot.len` is its length.
         let bytes = unsafe { std::slice::from_raw_parts(slot.ptr as *const u8, slot.len) };
         ctx.write_buffer(&gpu, bytes)?;
@@ -254,12 +254,6 @@ impl CommandBatch {
                 }
                 Slot::Buffer { slot } => {
                     let target = mirrors.plain(slot)?;
-                    if !slot.offset.is_multiple_of(256) {
-                        return Err(format!(
-                            "WebGPU storage binding offset {} at slot {index} is not 256-byte aligned",
-                            slot.offset
-                        ));
-                    }
                     batch.set_buffer_offset(index, &target, slot.offset);
                     Ok(())
                 }
@@ -507,6 +501,14 @@ impl MetalContext {
     #[inline]
     pub fn has_device(&self) -> bool {
         self.wgpu.is_some()
+    }
+
+    /// Registers WGSL source for kernel `kernel` on the WebGPU backend; a no-op for host-only contexts.
+    pub fn register_wgsl(&mut self, kernel: &str, source: &str) -> Result<(), String> {
+        if let Some(wgpu) = &self.wgpu {
+            wgpu.register_source(kernel, source.to_string());
+        }
+        Ok(())
     }
 
     pub fn set_source_salt(&mut self, _salt: Option<String>) {}

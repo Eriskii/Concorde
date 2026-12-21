@@ -15,6 +15,6 @@ concorde-lex = { path = "../concorde-lex" }
 concorde-syntax = { path = "../concorde-syntax" }
 libc = "0.2"
 
-[dev-dependencies]
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
 objc2.workspace = true
 objc2-metal = { workspace = true }

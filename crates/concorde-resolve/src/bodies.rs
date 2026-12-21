@@ -579,7 +579,9 @@ pub(crate) fn encode_count(
     }
     batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));
     batch.set_buffer(0, arena.head);
-    batch.set_buffer(1, arena.parent);
+    if heads.is_none() {
+        batch.set_buffer(1, arena.parent);
+    }
     batch.set_buffer(2, arena.size);
     batch.set_buffer(3, &b.leaves);
     batch.set_buffer(4, &b.counts);

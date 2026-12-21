@@ -14,6 +14,14 @@ use crate::tables::Resolved;
 use concorde_gpu::{GpuBuffer, MetalContext};
 use std::time::Instant;
 
+/// The single-word copy kernel: the Metal build uses the shared `concorde-gpu` kernel (its host offset lands on the
+/// Metal buffer binding); the WebGPU port's static `ops_copy_u32` has no offset table, so unaligned word copies use
+/// the resolver's own offset-table kernel (registered only there).
+#[cfg(target_vendor = "apple")]
+const COPY_U32: &str = "ops_copy_u32";
+#[cfg(not(target_vendor = "apple"))]
+const COPY_U32: &str = "res_copy_u32";
+
 impl Resolved {
     /// The header pass (`resolve_body_heads`) as a chain of command buffers (`crate::gpu::Gpu`; one on the std graph),
     /// for a caller that commits it right behind `resolve_headers_begin` without waiting (`concorde-front`): count,
@@ -50,8 +58,10 @@ impl Resolved {
             g.need("res_head_count", bufs.cap, 0, Some((At::Count, value)))?;
             encode_count(ctx, &g.batch(), arena, &bufs, Some(flags), j, k)?;
         }
-        // The paths run only if the counting pass did not run out.
-        g.arm_from(&bufs.cstat, 1);
+        // The paths run only if the counting pass did not run out. Flush and wait for the counting pass first: on the
+        // WebGPU bridge its host mirrors have to be current before they are read or re-uploaded by the next buffer.
+        g.flush()?;
+        let count_alive = bufs.cstat.as_slice()[1] != 0;
         // `Params::n_defs`: the resolver's def count, known on the GPU only; one copy of the parameters per part.
         // `pool::HEAD_PATHS` is calibrated against `std` (sparse body-local items); proc-macro crates (`serde_derive`,
         // `bevy`, `mlua`) can have denser header paths per arena node, so floor the share by `cap * 256` (~6.8x std's
@@ -63,29 +73,31 @@ impl Resolved {
         for _ in 0..parts {
             pbufs.push(ctx.upload_slice(std::slice::from_ref(&params))?);
         }
-        g.threads_parts("res_head_paths", nb, 32, cap::HEAD_PATHS, share, |b, part, _| {
-            let pb = &pbufs[part as usize];
-            {
-                let mut p = pb.reinterpret::<crate::tables::Params>();
-                let p = &mut p.as_mut_slice()[0];
-                (p.pool, p.part, p.parts) = (g.pool_word() as u32, part, parts);
-            }
-            b.bind_pipeline(ctx.pipeline("ops_copy_u32"));
-            b.set_buffer_offset(0, &self.counts, slot::DEFS * 4);
-            b.set_buffer_offset(1, pb, std::mem::offset_of!(crate::tables::Params, n_defs));
-            b.set_bytes(2, &1u32);
-            b.dispatch_threads(1, 1);
-            b.bind_pipeline(ctx.pipeline("res_head_paths"));
-            self.bind_paths(b, hyg, &stat, arena, &bufs, &bout);
-            b.set_buffer(28, pb);
-            b.set_buffer(29, flags);
-        })?;
+        if count_alive {
+            g.threads_parts("res_head_paths", nb, 32, cap::HEAD_PATHS, share, |b, part, _| {
+                let pb = &pbufs[part as usize];
+                {
+                    let mut p = pb.reinterpret::<crate::tables::Params>();
+                    let p = &mut p.as_mut_slice()[0];
+                    (p.pool, p.part, p.parts) = (g.pool_word() as u32, part, parts);
+                }
+                b.bind_pipeline(ctx.pipeline(COPY_U32));
+                b.set_buffer_offset(0, &self.counts, slot::DEFS * 4);
+                b.set_buffer_offset(1, pb, std::mem::offset_of!(crate::tables::Params, n_defs));
+                b.set_bytes(2, &1u32);
+                b.dispatch_threads(1, 1);
+                b.bind_pipeline(ctx.pipeline("res_head_paths"));
+                self.bind_paths(b, hyg, &stat, arena, &bufs, &bout);
+                b.set_buffer(28, pb);
+                b.set_buffer(29, flags);
+            })?;
+        }
         // The merge, over the scanned record count at `counts[nb]`: copy into a 1-word buffer so `constant uint& total`
         // at buffer 6 is bound at offset 0 (256-byte aligned for `MTLGPUFamilyMac2`).
         let n_rec = ctx.alloc_zeroed::<u32>(1)?;
         {
             let b = g.batch();
-            b.bind_pipeline(ctx.pipeline("ops_copy_u32"));
+            b.bind_pipeline(ctx.pipeline(COPY_U32));
             b.set_buffer_offset(0, &bufs.counts, nb * 4);
             b.set_buffer(1, &n_rec);
             b.set_bytes(2, &1u32);

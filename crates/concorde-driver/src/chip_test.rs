@@ -220,6 +220,43 @@ fn sysctl_val(key: &str) -> String {
     cmd_capture("/usr/sbin/sysctl", &["-n", key])
 }
 
+/// The target triple of the machine this diagnostic runs on (used for host-executing probes).
+fn host_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    }
+}
+
+/// Human-readable CPU/host brand; Linux has no sysctl.
+fn host_brand() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/cpuinfo") {
+            for line in s.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim() == "model name"
+                    && !v.trim().is_empty()
+                {
+                    return v.trim().to_string();
+                }
+            }
+        }
+        return format!("unknown-{}", std::env::consts::ARCH);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sysctl_val("machdep.cpu.brand_string")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        format!("unknown-{}", std::env::consts::ARCH)
+    }
+}
+
 fn sanitize_chip_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = true;
@@ -529,9 +566,12 @@ fn run_metal_micro_checks(report: &mut String, devs: &[concorde_gpu::DeviceDiagn
         );
         let _ = writeln!(report, "    families: {:?}", d.families);
     }
-    if devs.is_empty() {
+    if devs.is_empty() && cfg!(target_vendor = "apple") {
         let _ = writeln!(report, "  (no Metal device present; skipping GPU primitive micro-checks)");
         return MetalMicroStatus::Skipped;
+    }
+    if devs.is_empty() {
+        let _ = writeln!(report, "  (no Metal devices; probing the WebGPU backend through MetalContext)");
     }
     if tripwire_before {
         let _ = writeln!(report, "  (GPU tripwire already set before run; skipping GPU primitive micro-checks)");
@@ -717,7 +757,7 @@ pub fn run(args: &[String]) -> ! {
         }
     };
     let unix_ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let brand = sysctl_val("machdep.cpu.brand_string");
+    let brand = host_brand();
     let chip_slug = sanitize_chip_name(&brand);
     let report_path = parsed
         .out
@@ -761,36 +801,44 @@ pub fn run(args: &[String]) -> ! {
     let _ = writeln!(report, "Concorde version: {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(report, "Host arch/OS:     {}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let _ = writeln!(report, "uname -a:         {}", cmd_capture("/usr/bin/uname", &["-a"]));
-    let sw_vers = cmd_capture("/usr/bin/sw_vers", &[]);
-    let _ = writeln!(report, "sw_vers:\n{}", sw_vers.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"));
+    if cfg!(target_os = "macos") {
+        let sw_vers = cmd_capture("/usr/bin/sw_vers", &[]);
+        let _ = writeln!(report, "sw_vers:\n{}", sw_vers.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"));
 
-    let _ = writeln!(report, "\nHardware sysctl:");
-    for key in [
-        "machdep.cpu.brand_string",
-        "hw.model",
-        "hw.machine",
-        "hw.ncpu",
-        "hw.physicalcpu",
-        "hw.logicalcpu",
-        "hw.perflevel0.physicalcpu",
-        "hw.perflevel1.physicalcpu",
-        "hw.perflevel2.physicalcpu",
-        "hw.memsize",
-        "hw.pagesize",
-        "hw.cachelinesize",
-        "hw.l1icachesize",
-        "hw.l1dcachesize",
-        "hw.l2cachesize",
-        "hw.perflevel0.l2cachesize",
-        "hw.perflevel1.l2cachesize",
-        "hw.perflevel2.l2cachesize",
-    ] {
-        let _ = writeln!(report, "  {key} = {}", sysctl_val(key));
-    }
-    let arm_opt = cmd_capture("/usr/sbin/sysctl", &["hw.optional.arm"]);
-    let _ = writeln!(report, "\nhw.optional.arm:");
-    for line in arm_opt.lines() {
-        let _ = writeln!(report, "  {line}");
+        let _ = writeln!(report, "\nHardware sysctl:");
+        for key in [
+            "machdep.cpu.brand_string",
+            "hw.model",
+            "hw.machine",
+            "hw.ncpu",
+            "hw.physicalcpu",
+            "hw.logicalcpu",
+            "hw.perflevel0.physicalcpu",
+            "hw.perflevel1.physicalcpu",
+            "hw.perflevel2.physicalcpu",
+            "hw.memsize",
+            "hw.pagesize",
+            "hw.cachelinesize",
+            "hw.l1icachesize",
+            "hw.l1dcachesize",
+            "hw.l2cachesize",
+            "hw.perflevel0.l2cachesize",
+            "hw.perflevel1.l2cachesize",
+            "hw.perflevel2.l2cachesize",
+        ] {
+            let _ = writeln!(report, "  {key} = {}", sysctl_val(key));
+        }
+        let arm_opt = cmd_capture("/usr/sbin/sysctl", &["hw.optional.arm"]);
+        let _ = writeln!(report, "\nhw.optional.arm:");
+        for line in arm_opt.lines() {
+            let _ = writeln!(report, "  {line}");
+        }
+    } else {
+        let _ = writeln!(report, "sw_vers: n/a (not macOS)");
+        let _ = writeln!(report, "\nHost details:");
+        let _ = writeln!(report, "  cpu brand: {}", host_brand());
+        let _ = writeln!(report, "  logical cpus: {}", std::thread::available_parallelism().map_or(0, |n| n.get()));
+        let _ = writeln!(report, "  host target: {}", host_target());
     }
 
     let metal_devs = concorde_gpu::all_device_diagnostics();
@@ -889,6 +937,10 @@ pub fn run(args: &[String]) -> ! {
         }
         for &a in &probe.args[1..] {
             cmd_args.push(a.to_string());
+        }
+        if matches!(probe.kind, ProbeKind::HostExec) && !cmd_args.iter().any(|a| a == "--target") {
+            cmd_args.push("--target".into());
+            cmd_args.push(host_target().into());
         }
         let cmd_line = format!("{} {}", exe.display(), cmd_args.join(" "));
         let env_desc = if probe.env.is_empty() {
@@ -994,8 +1046,22 @@ pub fn run(args: &[String]) -> ! {
                     o.sha256 = hex_of(&concorde_codegen::cpu::sha256(&bytes));
                     match probe.kind {
                         ProbeKind::HostExec => {
-                            o.header_note = verify_macho_header(&bytes, 0x0100_000C).unwrap_or_else(|e| format!("ERR: {e}"));
-                            o.exec_cmd(Command::new(&out_bin), "");
+                            if cfg!(target_os = "linux") {
+                                let mach = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
+                                match verify_elf_header(&bytes, mach) {
+                                    Ok(h) => {
+                                        o.header_note = h;
+                                        o.exec_cmd(Command::new(&out_bin), "");
+                                    }
+                                    Err(e) => {
+                                        o.header_note = format!("ERR: {e}");
+                                        o.run_status = Some(format!("ELF ERR: {e}"));
+                                    }
+                                }
+                            } else {
+                                o.header_note = verify_macho_header(&bytes, 0x0100_000C).unwrap_or_else(|e| format!("ERR: {e}"));
+                                o.exec_cmd(Command::new(&out_bin), "");
+                            }
                         }
                         ProbeKind::DarwinX86 => {
                             o.header_note = verify_macho_header(&bytes, 0x0100_0007).unwrap_or_else(|e| format!("ERR: {e}"));

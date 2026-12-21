@@ -17,7 +17,7 @@ mod table;
 use std::collections::HashMap;
 
 pub use asm::{Asm, Hole};
-pub use table::{metal_defines, serialize};
+pub use table::{metal_defines, serialize, wgsl_consts};
 #[cfg(test)]
 mod tests;
 

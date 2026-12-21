@@ -144,6 +144,8 @@ struct Begun {
     /// Import rounds encoded so far.
     done_rounds: usize,
     t0: Instant,
+    /// A fuel error found while a pool emptied during encoding (the rest of the chain was not encoded).
+    err: Option<String>,
 }
 
 fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
@@ -173,7 +175,8 @@ fn begin(
     r.explicit_pre.as_mut_slice()[nc + 1] = 0;
     let t0 = Instant::now();
     let r = r;
-    let g = Gpu::begin(ctx, &r)?;
+    let encoded = (|| -> Result<(Vec<Sent>, usize), String> {
+        let g = Gpu::begin(ctx, &r)?;
     let wide = lim.wide;
     let c = |name: &str| cap::of(name, wide);
     let dead = input.dead.unwrap_or(&r.dummy);
@@ -311,7 +314,13 @@ fn begin(
             (bytes &pp(part, parts)), &r.counts);
     })?;
     g.threads("res_prelude_init", nc, 0, 0, |b| {
-        bind!(b; &r.croot, &r.synth, &r.crates, &r.explicit_pre, &r.imp0, &r.imp1, &r.cprelude, (bytes &params));
+        b.set_buffer(0, &r.croot);
+        b.set_buffer(1, &r.synth);
+        b.set_buffer(3, &r.explicit_pre);
+        b.set_buffer(4, &r.imp0);
+        b.set_buffer(5, &r.imp1);
+        b.set_buffer(6, &r.cprelude);
+        b.set_bytes(7, &params);
     })?;
 
     g.single("res_synth_entries", c("SYNTH"), g.share(pool::SYNTH).max(nc as u64 * 64), |b| {
@@ -350,16 +359,32 @@ fn begin(
     let done_rounds = encode_rounds(&g, &r, 0)?;
     // ---- 8. header paths ---------------------------------------------------------------------------------------------
     encode_paths(&g, &r, input)?;
-    let sent = g.finish()?;
+        let sent = g.finish()?;
+        Ok((sent, done_rounds))
+    })();
+    let (sent, done_rounds) = match encoded {
+        Ok(x) => x,
+        Err(e) if is_fuel(&e) => {
+            return Ok((r, Begun { sent: Vec::new(), done_rounds: 0, t0, err: Some(e) }));
+        }
+        Err(e) => return Err(e),
+    };
     let mut r = r;
     r.stats.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((r, Begun { sent, done_rounds, t0 }))
+    // On the WebGPU bridge every command buffer has its own mirrored copies of the host buffers, uploaded when a
+    // dispatch binds them, so a later command buffer committed behind this chain sees the tables only after this
+    // chain completed and copied its writable mirrors back to host memory.
+    wait_all(&mut r, sent, t0)?;
+    Ok((r, Begun { sent: Vec::new(), done_rounds, t0, err: None }))
 }
 
 /// Waits for the first command buffers, then continues the import fixpoint until a round changes nothing and resolves
 /// what is blocked leniently. Returns the tables and whether any command buffer followed the first ones.
 fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begun) -> Result<(Resolved, bool), String> {
-    let Begun { sent, mut done_rounds, t0 } = begun;
+    let Begun { sent, mut done_rounds, t0, err } = begun;
+    if let Some(e) = err {
+        return Err(e);
+    }
     wait_all(&mut r, sent, t0)?;
     let mut more = false;
     // Continue until a round changes nothing; then resolve what is blocked leniently.

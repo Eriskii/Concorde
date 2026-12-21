@@ -72,8 +72,19 @@ thread_local! {
     static GPU: RefCell<Option<MetalContext>> = const { RefCell::new(None) };
 }
 
+// wgpu-core's debug snatch-lock trace is itself a thread-local; on non-Apple hosts touch it once before `GPU` is
+// registered so it outlives `GPU` during thread teardown.
+#[cfg(not(target_vendor = "apple"))]
+thread_local! {
+    static WGPU_TLS: () = {
+        let _ = MetalContext::empty();
+    };
+}
+
 /// Runs `f` with this thread's context and a lexer using chunks of `chunk_bytes` bytes.
 pub fn with_gpu<R>(chunk_bytes: u32, f: impl FnOnce(&MetalContext, &Lexer) -> R) -> R {
+    #[cfg(not(target_vendor = "apple"))]
+    WGPU_TLS.with(|_| {});
     GPU.with(|g| {
         let mut g = g.borrow_mut();
         let ctx = g.get_or_insert_with(|| MetalContext::empty().unwrap());

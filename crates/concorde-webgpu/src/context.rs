@@ -23,6 +23,9 @@ use crate::buffer::GpuBuffer;
 pub struct PipelineEntry {
     pub(crate) pipeline: wgpu::ComputePipeline,
     pub(crate) layout: wgpu::BindGroupLayout,
+    /// True for dynamically registered stage kernels that address buffers through a byte-offset table at
+    /// `@binding(31)` (`wgpu_off`), allowing non-32-byte-aligned Metal storage buffer offsets.
+    pub(crate) offset_table: bool,
 }
 
 /// A WebGPU device, queue, and pipeline cache.
@@ -32,6 +35,8 @@ pub struct WebGpuContext {
     limits: wgpu::Limits,
     adapter_name: String,
     pipelines: RefCell<HashMap<String, Rc<PipelineEntry>>>,
+    /// WGSL sources registered by compiler-stage crates, keyed by kernel name.
+    sources: RefCell<HashMap<String, String>>,
 }
 
 pub(crate) const COPY_USAGE: wgpu::BufferUsages =
@@ -49,20 +54,122 @@ fn padded_size<T>(len: usize) -> Result<u64, String> {
     Ok(align_up((bytes as u64).max(16), 4))
 }
 
-impl WebGpuContext {
-    /// Creates a WebGPU device on the best available adapter (Metal on Apple Silicon, Vulkan/DX12 elsewhere).
-    pub fn new() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+fn adapter_candidates(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    if std::env::var_os("CONCORDE_WGPU_LIST").is_some() {
+        for (i, a) in adapters.iter().enumerate() {
+            let info = a.get_info();
+            eprintln!("[wgpu] adapter {i}: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        }
+    }
+    adapters
+}
+
+/// Picks a WebGPU adapter. `CONCORDE_WGPU_ADAPTER_INDEX` selects by enumeration index;
+/// `CONCORDE_WGPU_ADAPTER_TYPE` selects `integrated`/`discrete`/`virtual`/`cpu`/`other`; and
+/// `CONCORDE_WGPU_ADAPTER` (or `WGPU_ADAPTER_NAME`) matches a case-insensitive substring of the adapter name
+/// (the keywords `integrated`, `discrete`, `cpu` are treated as device types). Without any selector, asks for
+/// a high-performance adapter as before. Vulkan adapters are preferred when several match.
+fn select_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, String> {
+    let idx = std::env::var("CONCORDE_WGPU_ADAPTER_INDEX").ok().and_then(|s| s.trim().parse::<usize>().ok());
+    let mut name = std::env::var("CONCORDE_WGPU_ADAPTER")
+        .ok()
+        .or_else(|| std::env::var("WGPU_ADAPTER_NAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut kind = std::env::var("CONCORDE_WGPU_ADAPTER_TYPE").ok().map(|s| s.trim().to_ascii_lowercase());
+    if let Some(n) = &name {
+        let lower = n.to_ascii_lowercase();
+        if matches!(lower.as_str(), "integrated" | "discrete" | "virtual" | "cpu" | "other") {
+            if kind.is_none() {
+                kind = Some(lower);
+            }
+            name = None;
+        }
+    }
+    if idx.is_none() && name.is_none() && kind.is_none() {
+        let pref = std::env::var("CONCORDE_WGPU_POWER_PREF")
+            .or_else(|_| std::env::var("WGPU_POWER_PREF"))
+            .unwrap_or_default();
+        let power_preference = if matches!(pref.to_ascii_lowercase().as_str(), "low" | "low-power" | "lowpower") {
+            wgpu::PowerPreference::LowPower
+        } else {
+            wgpu::PowerPreference::HighPerformance
+        };
+        return pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .map_err(|e| format!("no WebGPU adapter: {e}"))?;
+        .map_err(|e| format!("no WebGPU adapter: {e}"));
+    }
+    let adapters = adapter_candidates(instance);
+    if let Some(i) = idx {
+        let n_adapters = adapters.len();
+        return adapters.into_iter().nth(i).ok_or_else(|| {
+            format!("CONCORDE_WGPU_ADAPTER_INDEX={i} out of range ({n_adapters} adapters)")
+        });
+    }
+    let info_list = |ads: &[wgpu::Adapter]| -> String {
+        ads.iter()
+            .map(|a| {
+                let i = a.get_info();
+                format!("{} [{:?}, {:?}]", i.name, i.backend, i.device_type)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut matched: Vec<wgpu::Adapter> = adapters
+        .into_iter()
+        .filter(|a| {
+            let info = a.get_info();
+            let type_ok = match kind.as_deref() {
+                None => true,
+                Some("integrated") => info.device_type == wgpu::DeviceType::IntegratedGpu,
+                Some("discrete") => info.device_type == wgpu::DeviceType::DiscreteGpu,
+                Some("virtual") => info.device_type == wgpu::DeviceType::VirtualGpu,
+                Some("cpu") => info.device_type == wgpu::DeviceType::Cpu,
+                Some("other") => info.device_type == wgpu::DeviceType::Other,
+                Some(_) => false,
+            };
+            let name_ok = match name.as_deref() {
+                None => true,
+                Some(n) => info.name.to_ascii_lowercase().contains(&n.to_ascii_lowercase()),
+            };
+            type_ok && name_ok
+        })
+        .collect();
+    if matched.is_empty() {
+        let all = adapter_candidates(instance);
+        return Err(format!(
+            "no WebGPU adapter matches selector {:?}/{:?}; available: {}",
+            name,
+            kind,
+            info_list(&all)
+        ));
+    }
+    // Prefer Vulkan when a name/type can match multiple backends (e.g. Vulkan and GL).
+    matched.sort_by_key(|a| match a.get_info().backend {
+        wgpu::Backend::Vulkan => 0u8,
+        wgpu::Backend::Metal => 0,
+        _ => 1,
+    });
+    Ok(matched.swap_remove(0))
+}
+
+impl WebGpuContext {
+    /// Creates a WebGPU device on the best available adapter (Metal on Apple Silicon, Vulkan/DX12 elsewhere).
+    /// See [`select_adapter`] for the adapter-selection environment variables.
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = select_adapter(&instance)?;
         let adapter_name = {
             let info = adapter.get_info();
             format!("{} ({:?})", info.name, info.backend)
         };
+        if std::env::var_os("CONCORDE_WGPU_TRACE").is_some() {
+            eprintln!("[wgpu] using {adapter_name}");
+        }
         let required_limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("concorde-webgpu"),
@@ -71,7 +178,24 @@ impl WebGpuContext {
         }))
         .map_err(|e| format!("failed to create WebGPU device: {e}"))?;
         let limits = device.limits();
-        Ok(Self { device, queue, limits, adapter_name, pipelines: RefCell::new(HashMap::new()) })
+        Ok(Self {
+            device,
+            queue,
+            limits,
+            adapter_name,
+            pipelines: RefCell::new(HashMap::new()),
+            sources: RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// Registers WGSL source for kernel `name` (compiler-stage ports call this from `register`).
+    pub fn register_source(&self, name: &str, source: String) {
+        self.sources.borrow_mut().insert(name.to_string(), source);
+    }
+
+    /// Whether a kernel source (static or registered) is known.
+    pub fn has_source(&self, name: &str) -> bool {
+        crate::shaders::kernel_source(name).is_some() || self.sources.borrow().contains_key(name)
     }
 
     pub fn device_name(&self) -> &str {
@@ -95,7 +219,20 @@ impl WebGpuContext {
         if let Some(entry) = self.pipelines.borrow().get(name) {
             return Ok(entry.clone());
         }
-        let source = crate::shaders::kernel_source(name).ok_or_else(|| format!("unknown WebGPU kernel '{name}'"))?;
+        let owned;
+        let mut offset_table = false;
+        let source = if let Some(s) = crate::shaders::kernel_source(name) {
+            s
+        } else {
+            owned = self
+                .sources
+                .borrow()
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown WebGPU kernel '{name}'"))?;
+            offset_table = owned.contains("wgpu_off");
+            &owned
+        };
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
@@ -113,14 +250,16 @@ impl WebGpuContext {
             return Err(format!("failed to build WebGPU kernel '{name}': {err}"));
         }
         let layout = pipeline.get_bind_group_layout(0);
-        let entry = Rc::new(PipelineEntry { pipeline, layout });
+        let entry = Rc::new(PipelineEntry { pipeline, layout, offset_table });
         self.pipelines.borrow_mut().insert(name.to_string(), entry.clone());
         Ok(entry)
     }
 
     /// Builds every registered kernel now, returning the first compile error.
     pub fn prewarm_all(&self) -> Result<(), String> {
-        for name in crate::shaders::ALL_KERNELS {
+        let mut names: Vec<String> = crate::shaders::ALL_KERNELS.iter().map(|s| s.to_string()).collect();
+        names.extend(self.sources.borrow().keys().cloned());
+        for name in &names {
             self.pipeline(name)?;
         }
         Ok(())
@@ -240,6 +379,7 @@ impl WebGpuContext {
             pass: RefCell::new(Some(pass)),
             pipeline: RefCell::new(None),
             bindings: RefCell::new(Vec::new()),
+            offsets: RefCell::new([0; 32]),
             arena: RefCell::new(ParamArena::default()),
             dispatches: Cell::new(0),
             committed: Cell::new(false),
@@ -301,6 +441,7 @@ pub struct CommandBatch {
     pass: RefCell<Option<wgpu::ComputePass<'static>>>,
     pipeline: RefCell<Option<Rc<PipelineEntry>>>,
     bindings: RefCell<Vec<Option<Slot>>>,
+    offsets: RefCell<[u32; 32]>,
     arena: RefCell<ParamArena>,
     dispatches: Cell<u32>,
     committed: Cell<bool>,
@@ -321,6 +462,7 @@ impl CommandBatch {
     pub fn bind_pipeline(&self, pipeline: Rc<PipelineEntry>) {
         *self.pipeline.borrow_mut() = Some(pipeline);
         self.bindings.borrow_mut().clear();
+        *self.offsets.borrow_mut() = [0; 32];
     }
 
     fn bind_slot(&self, index: usize, slot: Slot) {
@@ -336,9 +478,23 @@ impl CommandBatch {
         self.set_buffer_offset(index, buf, 0);
     }
 
-    /// Binds `buf` starting at `byte_offset` bytes. WebGPU requires storage binding offsets to be multiples of
-    /// `min_storage_buffer_offset_alignment` (256 bytes).
+    /// Binds `buf` starting at `byte_offset` bytes. Stage kernels registered through `register_wgsl` with
+    /// `wgpu_off` in their source take the offset through the binding-31 byte-offset table instead, so any
+    /// 4-byte-aligned offset works; other kernels require a multiple of `min_storage_buffer_offset_alignment`.
     pub fn set_buffer_offset<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>, byte_offset: usize) {
+        let table = self.pipeline.borrow().as_ref().is_some_and(|p| p.offset_table);
+        if table {
+            assert!(
+                byte_offset % 4 == 0,
+                "WebGPU offset-table binding {index} offset {byte_offset} must be 4-byte aligned"
+            );
+            assert!(index < 32, "WebGPU offset-table binding index {index} out of range");
+            let mut offs = self.offsets.borrow_mut();
+            offs[index] = u32::try_from(byte_offset).expect("storage buffer offset exceeds u32");
+            drop(offs);
+            self.bind_slot(index, Slot { buffer: buf.buffer.clone(), offset: 0 });
+            return;
+        }
         let align = u64::from(self.limits.min_storage_buffer_offset_alignment.max(4));
         assert!(
             (byte_offset as u64).is_multiple_of(align),
@@ -357,6 +513,9 @@ impl CommandBatch {
         let mut arena = self.arena.borrow_mut();
         let (buffer, offset) = arena.stage(&self.device, &self.queue, &self.limits, bytes);
         drop(arena);
+        if index < 32 {
+            self.offsets.borrow_mut()[index] = 0;
+        }
         self.bind_slot(index, Slot { buffer, offset });
     }
 
@@ -366,8 +525,16 @@ impl CommandBatch {
     }
 
     fn build_bind_group(&self, entry: &PipelineEntry) -> wgpu::BindGroup {
+        let off_stage = if entry.offset_table {
+            let offs = *self.offsets.borrow();
+            let bytes = bytemuck::cast_slice::<u32, u8>(&offs);
+            let mut arena = self.arena.borrow_mut();
+            Some(arena.stage(&self.device, &self.queue, &self.limits, bytes))
+        } else {
+            None
+        };
         let bindings = self.bindings.borrow();
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
             .iter()
             .enumerate()
             .filter_map(|(binding, slot)| {
@@ -381,11 +548,22 @@ impl CommandBatch {
                 })
             })
             .collect();
+        if let Some((buf, offset)) = &off_stage {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 31,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: buf,
+                    offset: *offset,
+                    size: Some(wgpu::BufferSize::new(128).unwrap()),
+                }),
+            });
+        }
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("concorde-webgpu dispatch"),
             layout: &entry.layout,
             entries: &entries,
         });
+        drop(entries);
         drop(bindings);
         self.bindings.borrow_mut().clear();
         group

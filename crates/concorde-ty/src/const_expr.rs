@@ -309,4 +309,23 @@ mod tests {
         }
         assert_eq!(eval_with(&shallow, &|_| None), Some(7));
     }
+
+    #[test]
+    fn i128_min_and_overflow_edges_never_panic() {
+        let ev_wrap = |s: &str| {
+            let toks: Vec<String> = s.split_whitespace().map(str::to_string).collect();
+            eval_wrapping(&toks, &|_| None)
+        };
+        assert_eq!(ev("- i128 :: MIN"), None);
+        assert_eq!(ev("i128 :: MIN / - 1"), None);
+        assert_eq!(ev("i128 :: MIN % - 1"), None);
+        assert_eq!(ev("i128 :: MIN - 1"), None);
+        assert_eq!(ev("i128 :: MAX + 1"), None);
+        assert_eq!(ev("1 << 128"), None);
+        assert_eq!(ev("i128 :: MIN as i128"), Some(i128::MIN));
+        assert_eq!(ev_wrap("- i128 :: MIN"), Some(i128::MIN));
+        assert_eq!(ev_wrap("- 170141183460469231731687303715884105728"), Some(i128::MIN));
+        assert_eq!(ev_wrap("i128 :: MIN - 1"), Some(i128::MAX));
+        assert_eq!(ev_wrap("i128 :: MAX + 1"), Some(i128::MIN));
+    }
 }

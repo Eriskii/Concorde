@@ -110,7 +110,7 @@ impl<'a, P: Paths> Parser<'a, P> {
             let n = self.rest().find(|c: char| !c.is_ascii_digit()).unwrap_or(self.rest().len());
             let v: u128 = self.rest()[..n].parse().map_err(|_| "bad int")?;
             self.p += n;
-            let v = if neg { (-(v as i128)) as u64 } else { v as u64 };
+            let v = if neg { (v as i128).wrapping_neg() as u64 } else { v as u64 };
             return Ok(self.ast.add(Node::Const(v, false)));
         }
         if r.starts_with("true") && !r[4..].starts_with(|c: char| c.is_alphanumeric() || c == ':') {

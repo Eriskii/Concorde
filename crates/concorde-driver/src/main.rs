@@ -98,7 +98,7 @@ fn wants_gpu() -> bool {
         return false;
     }
     let args = rustc::expand_response_files(&raw_args).unwrap_or(raw_args);
-    if is_help_request(&args) {
+    if is_help_request(&args) || is_rustdoc_test(&args) {
         return false;
     }
     if rustc::wanted(&args) {
@@ -651,7 +651,79 @@ fn find_cargo() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("cargo"))
 }
 
-/// `concorde cargo <args...>`: sets `RUSTC=<current_exe>` and `exec`s `cargo` in place (zero wrapper overhead).
+/// Detects whether `concorde cargo <cargo_args...>` invokes `cargo test` (or alias `t`), returning `Some(explicit_doc)`
+/// where `explicit_doc` is `true` iff `--doc` was passed before `--`.
+fn cargo_test_mode(cargo_args: &[String]) -> Option<bool> {
+    let mut i = 0;
+    let sub_idx = loop {
+        let a = cargo_args.get(i)?.as_str();
+        if a == "--" {
+            return None;
+        }
+        if a.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if matches!(a, "-C" | "--color" | "--config" | "-Z" | "--explain") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break i;
+    };
+    if !matches!(cargo_args[sub_idx].as_str(), "test" | "t") {
+        return None;
+    }
+    let explicit_doc = cargo_args[sub_idx + 1..]
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--doc");
+    Some(explicit_doc)
+}
+
+/// Whether `args` is a Cargo `rustdoc --test` invocation (always passes `--test` alongside a rustdoc-only flag such
+/// as `--test-run-directory`, `--test-args`, `--persist-doctests`, or `--test-builder`, never passed to `rustc`).
+fn is_rustdoc_test(args: &[String]) -> bool {
+    let has_test = args.iter().any(|a| a == "--test");
+    let has_rustdoc_flag = args.iter().any(|a| {
+        matches!(a.as_str(), "--test-run-directory" | "--test-args" | "--persist-doctests" | "--test-builder")
+            || a.starts_with("--test-run-directory=")
+            || a.starts_with("--test-args=")
+            || a.starts_with("--persist-doctests=")
+            || a.starts_with("--test-builder=")
+    });
+    has_test && has_rustdoc_flag
+}
+
+/// Handles Cargo's `Doc-tests` step when invoked via `RUSTDOC=<concorde>` under `concorde cargo test`:
+/// stock `rustdoc` cannot parse Concorde's `.rlib` manifests (`E0786`), so explicit `--doc` fails with an actionable
+/// message while default `concorde cargo test` reports 0 doc-tests cleanly so unit/integration tests succeed.
+fn handle_rustdoc_test(args: &[String]) -> ! {
+    if std::env::var_os("CONCORDE_CARGO_DOC_EXPLICIT").is_some() {
+        eprintln!(
+            "concorde: error: doc-tests (`--doc`) are not yet supported by Concorde \
+             (stock rustdoc cannot read Concorde `.rlib` manifests); run `cargo test --doc` with rustc"
+        );
+        exit_rustc(1);
+    }
+    let krate = long_values(args, "--crate-name").pop().unwrap_or_else(|| "crate".into());
+    println!();
+    println!("running 0 tests");
+    eprintln!(
+        "concorde: note: skipping doc-tests for `{krate}` under `concorde cargo test` \
+         (stock rustdoc cannot read Concorde `.rlib` manifests; run `cargo test --doc` with rustc)"
+    );
+    println!();
+    println!("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s");
+    println!();
+    exit_rustc(0);
+}
+
+/// `concorde cargo <args...>`: sets `RUSTC=<current_exe>` (and `RUSTDOC=<current_exe>` for `cargo test` when `RUSTDOC`
+/// is unset so Cargo's trailing `Doc-tests` step doesn't fail with `E0786` on Concorde `.rlib`s) and `exec`s `cargo`.
 fn exec_cargo(cargo_args: &[String]) -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         eprintln!("concorde: error: cannot locate concorde executable: {e}");
@@ -660,6 +732,16 @@ fn exec_cargo(cargo_args: &[String]) -> ! {
     let cargo = find_cargo();
     let mut cmd = std::process::Command::new(&cargo);
     cmd.args(cargo_args).env("RUSTC", &exe);
+    if let Some(explicit_doc) = cargo_test_mode(cargo_args)
+        && std::env::var_os("RUSTDOC").is_none()
+    {
+        cmd.env("RUSTDOC", &exe);
+        if explicit_doc {
+            cmd.env("CONCORDE_CARGO_DOC_EXPLICIT", "1");
+        } else {
+            cmd.env_remove("CONCORDE_CARGO_DOC_EXPLICIT");
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -730,6 +812,9 @@ fn main() {
         let sub = args.get(1).map(String::as_str).filter(|s| matches!(*s, "build" | "check" | "scoreboard" | "rustc"));
         println!("{}", usage_for(sub));
         std::process::exit(0);
+    }
+    if is_rustdoc_test(&args) {
+        handle_rustdoc_test(&args);
     }
     // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
     let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));
@@ -1068,5 +1153,26 @@ mod tests {
         ] {
             assert!(!is_help_request(&args(no)), "unexpected help for {no:?}");
         }
+    }
+
+    #[test]
+    fn detects_cargo_test_and_rustdoc_doctest_invocations() {
+        assert_eq!(cargo_test_mode(&args(&["test"])), Some(false));
+        assert_eq!(cargo_test_mode(&args(&["t", "--workspace"])), Some(false));
+        assert_eq!(cargo_test_mode(&args(&["+nightly", "-q", "-C", "dir", "test", "--lib"])), Some(false));
+        assert_eq!(cargo_test_mode(&args(&["test", "--", "--doc", "--nocapture"])), Some(false));
+        assert_eq!(cargo_test_mode(&args(&["test", "--doc"])), Some(true));
+        assert_eq!(cargo_test_mode(&args(&["--offline", "test", "--workspace", "--doc"])), Some(true));
+        assert_eq!(cargo_test_mode(&args(&["build"])), None);
+        assert_eq!(cargo_test_mode(&args(&["doc", "--no-deps"])), None);
+        assert_eq!(cargo_test_mode(&args(&["--", "test"])), None);
+
+        assert!(is_rustdoc_test(&args(&[
+            "concorde", "--edition=2024", "--crate-type", "lib", "--crate-name", "resona",
+            "--test", "src/lib.rs", "--test-run-directory", "/tmp/resona",
+        ])));
+        assert!(is_rustdoc_test(&args(&["concorde", "--test", "--test-args=--nocapture", "src/lib.rs"])));
+        assert!(!is_rustdoc_test(&args(&["concorde", "--crate-name", "resona", "--test", "src/lib.rs", "--emit=link"])));
+        assert!(!is_rustdoc_test(&args(&["concorde", "build", "--test", "src/lib.rs"])));
     }
 }

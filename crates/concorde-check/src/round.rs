@@ -462,16 +462,50 @@ impl<'w> Chk<'w> {
     }
 
     /// Between phases 1 and 2: integer and float variables, then diverging type variables fall back to `()`, or to `!`
-    /// in a body of edition 2024 (rustc's `diverging_fallback_behavior`).
+    /// in a body of edition 2024 (rustc's `diverging_fallback_behavior`). Variables still targeted by a live
+    /// non-diverging coercion or live pattern are deferred until after phase 2 so patterns (e.g. under
+    /// `deref_patterns`) can decide them first.
     pub(crate) fn fallback(&mut self) {
         self.int_fallback();
+        let mut deferred = Vec::new();
+        for i in 0..self.diverging.len() {
+            let (v, bi) = self.diverging[i];
+            if !self.is_unresolved_var(v) {
+                continue;
+            }
+            let sv = self.shallow(v);
+            let blocked = self.has_live_pend(bi, |c, _, q| {
+                (q.kind == crate::cx::pk::COERCE && c.shallow(q.b) == sv && {
+                    let sa = c.shallow(q.a);
+                    c.kind(sa) != tk::NEVER
+                }) || (q.kind == crate::cx::pk::PAT
+                    && q.node != NONE
+                    && c.shallow(c.pexp[q.node as usize]) == sv)
+            });
+            if blocked {
+                deferred.push((v, bi));
+            } else {
+                self.unify(v, if self.edition(bi as usize) >= 2024 { ty::NEVER } else { ty::UNIT });
+            }
+        }
+        self.diverging = deferred;
+    }
+
+    /// After phase 2: any diverging variable deferred past phase 2 that is still unresolved falls back to `()` / `!`.
+    fn fallback_deferred_diverging(&mut self) -> bool {
+        if self.diverging.is_empty() {
+            return false;
+        }
+        let mut any = false;
         for i in 0..self.diverging.len() {
             let (v, bi) = self.diverging[i];
             if self.is_unresolved_var(v) {
                 self.unify(v, if self.edition(bi as usize) >= 2024 { ty::NEVER } else { ty::UNIT });
+                any = true;
             }
         }
         self.diverging.clear();
+        any
     }
 
     /// After the last phase: const variables nothing determined are the error const again (no const inference beyond
@@ -529,6 +563,9 @@ impl<'w> Chk<'w> {
         self.fallback();
         self.phase = 2;
         if self.has_work() {
+            total += self.rounds();
+        }
+        if self.fallback_deferred_diverging() && self.has_work() {
             total += self.rounds();
         }
         self.stats.fallback_phases = 2;

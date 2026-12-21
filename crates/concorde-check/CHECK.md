@@ -115,8 +115,8 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their
   bounds. A goal on a projection rooted at a parameter is not fitted by a clause about another type head, and an exactly
   fitting projection clause wins (rule 664).
-* Flattening decodes literals (`Body::lits`, `litval`), drops `assert_unsafe_precondition!` (UB checks are off), and
-  types byte strings `&[u8; N]`. Labels are hygienic (`flatten.rs`, `label_hygiene`): a `break` / `continue` label is
+* Flattening decodes literals (`Body::lits`, `litval`) and types byte strings `&[u8; N]`. Labels are hygienic
+  (`flatten.rs`, `label_hygiene`): a `break` / `continue` label is
   matched to the innermost enclosing label of the same name and syntax context (else of the same name), and labels a
   macro expansion declares get payloads of their own (`0xC000_0000 | node`) that their uses share.
 

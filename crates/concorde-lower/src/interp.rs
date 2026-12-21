@@ -840,18 +840,25 @@ fn ovf(code: u8, ty: u8, x: u128, y: u128) -> (u128, bool) {
     let (ux, uy) = (x & m, y & m);
     let (sx, sy) = (sext(x, ty), sext(y, ty));
     let bits = size(ty) as u32 * 8;
-    let smin = -(1i128 << (bits - 1));
-    let smax = (1i128 << (bits - 1)) - 1;
+    let smin = i128::MIN >> (128 - bits);
+    let smax = ((1u128 << (bits - 1)) - 1) as i128;
     let (v, o) = match code {
-        OP_ADDOVF_U => (ux + uy, ux + uy > m),
+        OP_ADDOVF_U => {
+            let (sum, carry) = ux.overflowing_add(uy);
+            (sum, carry || sum > m)
+        }
         OP_SUBOVF_U => (ux.wrapping_sub(uy), uy > ux),
         OP_MULOVF_U => {
             let r = ux.checked_mul(uy);
             (ux.wrapping_mul(uy), r.is_none_or(|r| r > m))
         }
-        OP_ADDOVF_S | OP_SUBOVF_S => {
-            let r = if code == OP_ADDOVF_S { sx + sy } else { sx - sy };
-            (r as u128, r < smin || r > smax)
+        OP_ADDOVF_S => {
+            let (sum, ov) = sx.overflowing_add(sy);
+            (sum as u128, ov || sum < smin || sum > smax)
+        }
+        OP_SUBOVF_S => {
+            let (diff, ov) = sx.overflowing_sub(sy);
+            (diff as u128, ov || diff < smin || diff > smax)
         }
         _ => match sx.checked_mul(sy) {
             Some(r) => (r as u128, r < smin || r > smax),
@@ -884,5 +891,26 @@ fn f16_to_f64(h: u16) -> f64 {
         // A NaN keeps its payload, quieted (as `fcvt` does).
         0x1F => f64::from_bits(((h as u64 & 0x8000) << 48) | 0x7FF8_0000_0000_0000 | ((h as u64 & 0x3FF) << 42)),
         _ => sign * (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ovf_handles_i128_u128_and_narrow_extremes_without_debug_overflow() {
+        assert_eq!(ovf(OP_ADDOVF_U, TY_I128, u128::MAX, 1), (0, true));
+        assert_eq!(ovf(OP_ADDOVF_U, TY_I128, u128::MAX - 1, 1), (u128::MAX, false));
+        assert_eq!(ovf(OP_SUBOVF_U, TY_I128, 0, 1), (u128::MAX, true));
+        assert_eq!(ovf(OP_MULOVF_U, TY_I128, 1u128 << 64, 1u128 << 64), (0, true));
+        assert_eq!(ovf(OP_ADDOVF_S, TY_I128, i128::MAX as u128, 1), (i128::MIN as u128, true));
+        assert_eq!(ovf(OP_ADDOVF_S, TY_I128, i128::MIN as u128, (-1i128) as u128), (i128::MAX as u128, true));
+        assert_eq!(ovf(OP_SUBOVF_S, TY_I128, i128::MIN as u128, 1), (i128::MAX as u128, true));
+        assert_eq!(ovf(OP_SUBOVF_S, TY_I128, i128::MAX as u128, (-1i128) as u128), (i128::MIN as u128, true));
+        assert_eq!(ovf(OP_MULOVF_S, TY_I128, i128::MIN as u128, (-1i128) as u128), (i128::MIN as u128, true));
+        assert_eq!(ovf(OP_ADDOVF_S, TY_I8, 127, 1), (128, true));
+        assert_eq!(ovf(OP_SUBOVF_S, TY_I8, 128, 1), (127, true));
+        assert_eq!(ovf(OP_ADDOVF_U, TY_I8, 255, 1), (0, true));
     }
 }

@@ -273,11 +273,15 @@ impl Chk<'_> {
         false
     }
 
-    /// Whether another coercion of the same kind into the same target already has a known (non-infer) source.
+    /// Whether another live, non-diverging coercion of the same kind into the same target already has a known
+    /// (non-infer) source that can still resolve the target via `coerce_many`.
     fn has_known_other_arm_source(&mut self, i: usize) -> bool {
         self.any_other_arm(i, |s, q| {
+            if !q.alive {
+                return false;
+            }
             let sa = s.shallow(q.a);
-            !s.is_infer(sa)
+            !s.is_infer(sa) && s.kind(sa) != tk::NEVER
         })
     }
 

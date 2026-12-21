@@ -194,7 +194,7 @@ impl Fx<'_, '_, '_> {
     /// The place of field `fi` of variant `vi` of the value at `pl` of type `t`.
     pub fn field_pl(&mut self, pl: Pl, t: u32, vi: usize, fi: usize) -> R<Pl> {
         let tl = self.tl(t)?;
-        let off = self.field_off(&tl, vi, fi)?;
+        let off = self.field_off(&tl, vi, fi).map_err(|e| format!("{e} (ty={}, vi={vi})", self.cx.show(t)))?;
         // The unsized last field of a value behind a fat pointer: its offset is static unless its alignment comes from
         // a vtable (a `dyn` tail, possibly inside nested structs). Then the layout's offset is the unadjusted one
         // (`dyn` has alignment 1 there), rounded up at run time to the field's dynamic alignment, as rustc's

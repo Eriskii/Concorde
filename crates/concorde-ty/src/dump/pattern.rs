@@ -47,11 +47,7 @@ pub fn valid_range(d: &Dump, node: u32, base: u32) -> Result<ValidRange, String>
         _ => return Err(format!("range pattern on a base of kind {}", tk::NAMES[e.kind.min(tk::N - 1) as usize])),
     };
     let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
-    let (min, max): (i128, i128) = match (e.kind, signed) {
-        (tk::CHAR, _) => (0, 0x10_FFFF),
-        (_, true) => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)).wrapping_sub(1)),
-        (_, false) => (0, if bits == 128 { -1 } else { ((1u128 << bits) - 1) as i128 }),
-    };
+    let (min, max) = int_range_bounds(e.kind, bits, signed);
     let scope = scope_module(d, node);
     let eval = |toks: &[String]| eval_bound(d, scope, toks, 0);
     let mut joined: Option<(u128, u128)> = None;
@@ -114,9 +110,21 @@ fn eval_bound(d: &Dump, scope: u32, toks: &[String], depth: u32) -> Result<i128,
     .ok_or_else(|| format!("pattern type: cannot evaluate `{}`", toks.join(" ")))
 }
 
+/// Full `(min, max)` bounds of a pattern-type base (`char` or `bits`-wide signed/unsigned integer) without
+/// debug-mode overflow on `bits == 128` (`i128::MIN`).
+fn int_range_bounds(kind: u32, bits: u32, signed: bool) -> (i128, i128) {
+    match (kind, signed) {
+        (tk::CHAR, _) => (0, 0x10_FFFF),
+        (_, true) => (i128::MIN >> (128 - bits), ((1u128 << (bits - 1)) - 1) as i128),
+        (_, false) => (0, (u128::MAX >> (128 - bits)) as i128),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::int_range_bounds;
     use crate::const_expr::{literal, prim_const};
+    use crate::consts::tk;
 
     #[test]
     fn literals_and_prim_consts() {
@@ -130,5 +138,20 @@ mod tests {
         assert_eq!(prim_const("usize", "MAX"), Some(u64::MAX as i128));
         assert_eq!(prim_const("u128", "MAX"), Some(-1));
         assert_eq!(prim_const("f32", "MAX"), None);
+    }
+
+    #[test]
+    fn int_range_bounds_all_widths_including_i128_min() {
+        assert_eq!(int_range_bounds(tk::CHAR, 32, false), (0, 0x10_FFFF));
+        assert_eq!(int_range_bounds(tk::INT, 8, true), (i8::MIN as i128, i8::MAX as i128));
+        assert_eq!(int_range_bounds(tk::INT, 16, true), (i16::MIN as i128, i16::MAX as i128));
+        assert_eq!(int_range_bounds(tk::INT, 32, true), (i32::MIN as i128, i32::MAX as i128));
+        assert_eq!(int_range_bounds(tk::INT, 64, true), (i64::MIN as i128, i64::MAX as i128));
+        assert_eq!(int_range_bounds(tk::INT, 128, true), (i128::MIN, i128::MAX));
+        assert_eq!(int_range_bounds(tk::UINT, 8, false), (0, u8::MAX as i128));
+        assert_eq!(int_range_bounds(tk::UINT, 16, false), (0, u16::MAX as i128));
+        assert_eq!(int_range_bounds(tk::UINT, 32, false), (0, u32::MAX as i128));
+        assert_eq!(int_range_bounds(tk::UINT, 64, false), (0, u64::MAX as i128));
+        assert_eq!(int_range_bounds(tk::UINT, 128, false), (0, u128::MAX as i128));
     }
 }

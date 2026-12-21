@@ -41,22 +41,34 @@ impl Chk<'_> {
         }
     }
 
-    /// Whether any live direct producer (`COERCE`, `FIELD`, `METHOD`, `CALL`, `DEREF`, `INDEX`, `PROJ`) in the
-    /// current body still targets the scrutinee variable `sx`.
+    /// Whether any live direct producer (`COERCE` with a concrete source or transitive producer, `FIELD`, `METHOD`,
+    /// `CALL`, `DEREF`, `INDEX`, `PROJ`) in the current body still targets the scrutinee variable `sx`.
     fn pat_producer_live(&mut self, bi: usize, skip_item: usize, sx: u32) -> bool {
+        self.pat_producer_live_depth(bi, skip_item, sx, 0)
+    }
+
+    fn pat_producer_live_depth(&mut self, bi: usize, skip_item: usize, sx: u32, depth: u8) -> bool {
+        if depth >= 4 {
+            return true;
+        }
         self.has_live_pend(bi as u32, |s, j, q| {
-            j != skip_item
-                && ((q.kind == crate::cx::pk::COERCE && s.shallow(q.b) == sx)
-                    || (matches!(
-                        q.kind,
-                        crate::cx::pk::FIELD
-                            | crate::cx::pk::METHOD
-                            | crate::cx::pk::CALL
-                            | crate::cx::pk::DEREF
-                            | crate::cx::pk::INDEX
-                    ) && q.node != NONE
-                        && s.shallow(s.ty[q.node as usize]) == sx)
-                    || (q.kind == crate::cx::pk::PROJ && s.shallow(q.b) == sx))
+            if j == skip_item {
+                return false;
+            }
+            if q.kind == crate::cx::pk::COERCE && s.shallow(q.b) == sx {
+                let sa = s.shallow(q.a);
+                return !s.is_infer(sa) || (sa != sx && s.pat_producer_live_depth(bi, j, sa, depth + 1));
+            }
+            (matches!(
+                q.kind,
+                crate::cx::pk::FIELD
+                    | crate::cx::pk::METHOD
+                    | crate::cx::pk::CALL
+                    | crate::cx::pk::DEREF
+                    | crate::cx::pk::INDEX
+            ) && q.node != NONE
+                && s.shallow(s.ty[q.node as usize]) == sx)
+                || (q.kind == crate::cx::pk::PROJ && s.shallow(q.b) == sx)
         })
     }
 
@@ -870,3 +882,130 @@ fn path_def_of(b: &crate::ast::Body, kids: &[u32], n: u32) -> Option<u32> {
 /// `pat_adt` answers: no ADT named, or any ADT stops the peeling.
 const STOP_NONE: u32 = u32::MAX;
 const STOP_ALL: u32 = u32::MAX - 1;
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::k;
+    use crate::cx::{Chk, Lang};
+    use crate::exec::Verdict;
+    use concorde_ty::consts::{tk, ty};
+    use concorde_ty::solve_cpu::Solver;
+
+    /// Regression for `criterion-0.5.1/src/html/mod.rs:719-720` (`resona` `cargo bench`):
+    /// `let SavedSample { iters, times, .. } = match generic_load() { Ok(x) => x, Err(_) => return None };`
+    /// must not deadlock Phase 1 on the dead `!` arm or poison the `match` type to `()` during diverging fallback
+    /// in Edition 2018, Edition 2021, or under `#![feature(deref_patterns)]`.
+    #[test]
+    fn struct_pat_on_generic_match_with_diverging_arm_resolves_struct_not_unit() {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+
+        for (edition, extra_attr, tag) in [
+            (2018u16, "", "ed2018"),
+            (2021u16, "", "ed2021"),
+            (2021u16, "#![feature(deref_patterns)]\n", "ed2021_dp"),
+        ] {
+            let path = std::env::temp_dir().join(format!("concorde_pat_div_{tag}_{}.rs", std::process::id()));
+            let src = format!(
+                r#"{extra_attr}extern crate alloc;
+use alloc::vec::Vec;
+
+pub trait Loadable: Sized {{}}
+
+pub struct SavedSample {{
+    pub mode: u8,
+    pub iters: Vec<f64>,
+    pub times: Vec<f64>,
+}}
+
+impl Loadable for SavedSample {{}}
+
+fn generic_load<A: Loadable>() -> Result<A, ()> {{
+    Err(())
+}}
+
+pub fn direct() -> Option<Vec<f64>> {{
+    let SavedSample {{ iters, times, .. }} = match generic_load() {{
+        Ok(x) => x,
+        Err(_) => return None,
+    }};
+    Some(iters.into_iter().zip(times.into_iter()).map(|(a, b)| b / a).collect())
+}}
+
+pub fn in_filter_map(ids: &[u32]) -> Vec<(u32, Vec<f64>)> {{
+    ids.iter()
+        .filter_map(|id| {{
+            let SavedSample {{ iters, times, .. }} = match generic_load() {{
+                Ok(x) => x,
+                Err(_) => {{
+                    let closure = || None;
+                    return closure();
+                }}
+            }};
+            let avg = iters
+                .into_iter()
+                .zip(times.into_iter())
+                .map(|(a, b)| b / a)
+                .collect::<Vec<_>>();
+            Some((*id, avg))
+        }})
+        .collect::<Vec<_>>()
+}}
+"#
+            );
+            std::fs::write(&path, src).expect("write temp crate");
+            let mut opts = concorde_front::Options::new(&library);
+            opts.lazy = true;
+            opts.bodies = true;
+            opts.lazy_std_bodies = true;
+            opts.user = Some(concorde_load::UserCrate {
+                name: format!("pat_div_{tag}"),
+                root: path.clone(),
+                edition,
+                debug: true,
+                features: vec![],
+                cfgs: vec![],
+            });
+            let mut world = concorde_front::run(&opts, std::time::Instant::now())
+                .expect("front")
+                .into_world()
+                .expect("world");
+            let want = vec![format!("pat_div_{tag}::direct"), format!("pat_div_{tag}::in_filter_map")];
+            let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+            let _ = std::fs::remove_file(&path);
+            drop(world);
+
+            let lang = Lang::new(&prep.facts);
+            let body_refs: Vec<&crate::ast::Body> = prep.bodies.iter().collect();
+            let mut chk = Chk::new(
+                &prep.facts,
+                &prep.sworld,
+                Solver::new(&prep.sworld, prep.tcx),
+                &lang,
+                body_refs,
+            );
+            chk.run();
+            let (typed, verdicts) = chk.typed_with_verdicts(false);
+            assert_eq!(verdicts.len(), 2, "{tag}: expected 2 bodies");
+            for (bi, (tb, v)) in typed.iter().zip(verdicts.iter()).enumerate() {
+                assert_eq!(v, &Verdict::Clean, "{tag} body {} must be Clean: {v:?}", prep.body_paths[bi]);
+                let b = &prep.bodies[bi];
+                let match_node = b
+                    .kind
+                    .iter()
+                    .position(|&kd| kd == k::E_MATCH)
+                    .unwrap_or_else(|| panic!("{tag}: missing E_MATCH in {}", prep.body_paths[bi]));
+                let mty = tb.ty[match_node];
+                assert_ne!(mty, ty::UNIT, "{tag}: match in {} must not fall back to ()", prep.body_paths[bi]);
+                assert_eq!(
+                    chk.s.tcx.kind(mty),
+                    tk::ADT,
+                    "{tag}: match in {} must resolve to SavedSample ADT, got kind {}",
+                    prep.body_paths[bi],
+                    chk.s.tcx.kind(mty)
+                );
+            }
+        }
+    }
+}

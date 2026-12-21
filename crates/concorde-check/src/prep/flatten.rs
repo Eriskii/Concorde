@@ -60,39 +60,6 @@ impl<'a> Flattener<'a> {
         }
     }
 
-    fn mentions(&self, node: usize, needle: &[u8]) -> bool {
-        let a = self.arena();
-        let t = self.toks();
-        let (lo, hi) = (a.tok_lo[node] as usize, a.tok_hi[node] as usize);
-        let nlen = needle.len() as u32;
-        (lo..hi.min(t.lo.len()))
-            .any(|i| t.hi[i].saturating_sub(t.lo[i]) == nlen && self.src_text(t.lo[i], t.hi[i]) == needle)
-    }
-
-    fn is_ub_check(&self, stmt: usize) -> bool {
-        let a = self.arena();
-        let Some(inner) = a.children(stmt).find(|&c| a.kind(c) != k::ATTR) else { return false };
-        if a.kind(inner) == xk::E_MACRO {
-            return self.mentions(inner, b"assert_unsafe_precondition");
-        }
-        if a.kind(inner) != k::E_IF {
-            return false;
-        }
-        let Some(cond) = a.children(inner).next() else { return false };
-        let (lo, hi) = (a.tok_lo[cond] as usize, a.tok_hi[cond] as usize);
-        let t = self.toks();
-        (lo..hi.min(t.lo.len())).any(|i| {
-            if (t.hi[i].saturating_sub(t.lo[i]) as usize) < 16 {
-                return false;
-            }
-            let b = self.src_text(t.lo[i], t.hi[i]);
-            b == b"check_language_ub"
-                || b == b"check_library_ub"
-                || b.windows(16).any(|w| w == b"check_library_ub")
-                || b.windows(17).any(|w| w == b"check_language_ub")
-        })
-    }
-
     fn lit_class(&self, tok: u32) -> (u8, u32) {
         let t = self.toks();
         let (kd, aux) = (t.kind[tok as usize], t.aux[tok as usize]);
@@ -233,9 +200,6 @@ impl<'a> Flattener<'a> {
         let a = self.arena();
         let toks = self.toks();
         let kd = a.kind(i);
-        if kd == xk::STMT_MACRO && self.mentions(i, b"assert_unsafe_precondition") {
-            return;
-        }
         if kd == k::E_FOR && a.flags(i) & k::F_FOR_AWAIT != 0 {
             self.for_await(i, parent);
             return;
@@ -371,11 +335,6 @@ impl<'a> Flattener<'a> {
                 self.semi_last(parent as usize + 1, parent);
             }
             self.b.n_items += 1;
-            return;
-        }
-        // `assert_unsafe_precondition!` expands to `if ub_checks::check_language_ub() { precondition_check(..) }` with a
-        // nested fn item. Undefined-behavior checks are off in our builds (as with `-C debug-assertions=off` of std).
-        if matches!(kd, k::STMT_SEMI | k::STMT_EXPR) && self.is_ub_check(i) {
             return;
         }
         // `m!(..);` as a statement: the expansion is a list of statements that replaces this statement.
@@ -993,5 +952,223 @@ mod tests {
         assert_eq!(unescape_one(b"\\n"), (10, 2));
         assert_eq!(unescape_one(b"\\x7f"), (0x7f, 4));
         assert_eq!(unescape_one(b"\\u{1_F600}"), (0x1F600, 10));
+    }
+
+    /// Regression: flattening must never drop `if check_language_ub()` / `if s == "check_library_ub"` statements or
+    /// `assert_unsafe_precondition!` macro invocations based on token text.
+    #[test]
+    fn ub_check_like_stmts_and_macros_are_never_dropped_during_flatten() {
+        let mut src_bytes = Vec::new();
+        let mut toks = Toks::default();
+        let mut push_tok = |kind: u8, text: &[u8]| -> u32 {
+            let lo = src_bytes.len() as u32;
+            src_bytes.extend_from_slice(text);
+            let hi = src_bytes.len() as u32;
+            let idx = toks.lo.len() as u32;
+            toks.kind.push(kind);
+            toks.flags.push(0);
+            toks.lo.push(lo);
+            toks.hi.push(hi);
+            toks.aux.push(NONE);
+            toks.ctx.push(0);
+            idx
+        };
+        let t_lang_ub = push_tok(concorde_expand::tok::kind::IDENT, b"check_language_ub");
+        let t_lib_str = push_tok(concorde_expand::tok::kind::LIT_STR, b"\"check_library_ub\"");
+        let t_macro = push_tok(concorde_expand::tok::kind::IDENT, b"assert_unsafe_precondition");
+
+        let mut a = Arena::default();
+        let blk = push_arena(&mut a, k::E_BLOCK, 0, NONE);
+
+        // Stmt 1: `if check_language_ub() { .. } else { .. }`
+        let st1 = push_arena(&mut a, k::STMT_EXPR, 0, blk as u32);
+        let if1 = push_arena(&mut a, k::E_IF, k::F_HAS_ELSE, st1 as u32);
+        let cond1 = push_arena(&mut a, k::E_PATH, 0, if1 as u32);
+        a.tok_lo[cond1] = t_lang_ub;
+        a.tok_hi[cond1] = t_lang_ub + 1;
+        close_arena(&mut a, cond1);
+        let then1 = push_arena(&mut a, k::E_BLOCK, 0, if1 as u32);
+        close_arena(&mut a, then1);
+        let else1 = push_arena(&mut a, k::E_BLOCK, 0, if1 as u32);
+        close_arena(&mut a, else1);
+        close_arena(&mut a, if1);
+        close_arena(&mut a, st1);
+
+        // Stmt 2: `if "check_library_ub" { .. };`
+        let st2 = push_arena(&mut a, k::STMT_SEMI, 0, blk as u32);
+        let if2 = push_arena(&mut a, k::E_IF, 0, st2 as u32);
+        let cond2 = push_arena(&mut a, k::E_LIT, 0, if2 as u32);
+        a.tok_lo[cond2] = t_lib_str;
+        a.tok_hi[cond2] = t_lib_str + 1;
+        a.payload[cond2] = t_lib_str;
+        close_arena(&mut a, cond2);
+        let then2 = push_arena(&mut a, k::E_BLOCK, 0, if2 as u32);
+        close_arena(&mut a, then2);
+        close_arena(&mut a, if2);
+        close_arena(&mut a, st2);
+
+        // Stmt 3: `assert_unsafe_precondition!();` as `STMT_MACRO`
+        let st3 = push_arena(&mut a, xk::STMT_MACRO, 0, blk as u32);
+        a.tok_lo[st3] = t_macro;
+        a.tok_hi[st3] = t_macro + 1;
+        close_arena(&mut a, st3);
+
+        close_arena(&mut a, blk);
+
+        let ex = Expander::new(ExpandInput {
+            toks,
+            src: Source::new(src_bytes),
+            syms: Symbols::default(),
+            arena: a,
+            crates: vec![],
+        });
+        let mut f = Flattener { ex: &ex, b: Body::default(), inline_consts: false, lazy: None };
+        f.emit(blk, NONE);
+
+        let stmts = f.b.kid_list(0);
+        assert_eq!(stmts.len(), 3, "all three statements must be preserved, got kinds {:?}", stmts.iter().map(|&n| f.b.kind[n as usize]).collect::<Vec<_>>());
+        assert_eq!(f.b.kind[stmts[0] as usize], k::STMT_EXPR);
+        assert_eq!(f.b.kind[f.b.kid_list(stmts[0])[0] as usize], k::E_IF);
+        assert_eq!(f.b.kind[stmts[1] as usize], k::STMT_SEMI);
+        assert_eq!(f.b.kind[f.b.kid_list(stmts[1])[0] as usize], k::E_IF);
+        assert_eq!(f.b.kind[stmts[2] as usize], xk::STMT_MACRO);
+    }
+
+    /// End-to-end regression: user code with `if check_language_ub() { .. } else { .. }`,
+    /// `if s == "check_library_ub" { .. }`, and a user-defined `assert_unsafe_precondition!()` must never be
+    /// dropped during flattening and must retain full type checking and side-effect AST nodes.
+    #[test]
+    fn user_ub_check_names_and_macro_are_preserved_and_typechecked() {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+        let path = std::env::temp_dir().join(format!("concorde_ub_names_keep_{}.rs", std::process::id()));
+        let src = r#"
+fn check_language_ub() -> bool { true }
+
+macro_rules! assert_unsafe_precondition {
+    ($v:expr) => {
+        let _: i32 = $v;
+    };
+}
+
+pub fn if_else_clean(x: &mut i32) -> i32 {
+    if check_language_ub() {
+        *x = 1;
+        10
+    } else {
+        *x = 2;
+        20
+    }
+}
+
+pub fn if_else_type_err() -> i32 {
+    if check_language_ub() {
+        "bad"
+    } else {
+        1
+    }
+}
+
+pub fn if_no_else_type_err() {
+    if check_language_ub() {
+        let _: i32 = "bad";
+    }
+}
+
+pub fn str_cond_clean(s: &str, out: &mut bool) {
+    if s == "check_library_ub" {
+        *out = true;
+    }
+}
+
+pub fn str_cond_type_err(s: &str) {
+    if s == "check_library_ub" {
+        let _: i32 = "not_an_int";
+    }
+}
+
+pub fn user_macro_clean() {
+    assert_unsafe_precondition!(42);
+}
+
+pub fn user_macro_type_err() {
+    assert_unsafe_precondition!("wrong_type");
+}
+"#;
+        std::fs::write(&path, src).expect("write temp crate");
+        let mut opts = concorde_front::Options::new(library);
+        opts.lazy = true;
+        opts.bodies = true;
+        opts.lazy_std_bodies = true;
+        opts.user = Some(concorde_load::UserCrate {
+            name: "ub_names_keep_test".into(),
+            root: path.clone(),
+            edition: 2021,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        let mut world = concorde_front::run(&opts, std::time::Instant::now())
+            .expect("front")
+            .into_world()
+            .expect("world");
+        let want = vec![
+            "ub_names_keep_test::if_else_clean".to_string(),
+            "ub_names_keep_test::if_else_type_err".to_string(),
+            "ub_names_keep_test::if_no_else_type_err".to_string(),
+            "ub_names_keep_test::str_cond_clean".to_string(),
+            "ub_names_keep_test::str_cond_type_err".to_string(),
+            "ub_names_keep_test::user_macro_clean".to_string(),
+            "ub_names_keep_test::user_macro_type_err".to_string(),
+        ];
+        let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+        let _ = std::fs::remove_file(&path);
+        drop(world);
+
+        let lang = crate::cx::Lang::new(&prep.facts);
+        let body_refs: Vec<&crate::ast::Body> = prep.bodies.iter().collect();
+        let mut chk = crate::cx::Chk::new(
+            &prep.facts,
+            &prep.sworld,
+            concorde_ty::solve_cpu::Solver::new(&prep.sworld, prep.tcx),
+            &lang,
+            body_refs,
+        );
+        chk.run();
+        let (_typed, verdicts) = chk.typed_with_verdicts(false);
+        let by_name = |name: &str| -> (&crate::ast::Body, &crate::exec::Verdict) {
+            let idx = prep.body_paths.iter().position(|p| p == name).unwrap_or_else(|| panic!("missing {name}"));
+            (&prep.bodies[idx], &verdicts[idx])
+        };
+
+        // Clean bodies must preserve their `E_IF` / expanded `STMT_LET` nodes and type-check cleanly.
+        let (b, v) = by_name("ub_names_keep_test::if_else_clean");
+        assert_eq!(v, &crate::exec::Verdict::Clean, "if_else_clean must be Clean: {v:?}");
+        assert!(b.kind.contains(&k::E_IF), "if_else_clean must retain E_IF");
+        assert!(b.kind.contains(&k::E_ASSIGN), "if_else_clean must retain branch assignments");
+
+        let (b, v) = by_name("ub_names_keep_test::str_cond_clean");
+        assert_eq!(v, &crate::exec::Verdict::Clean, "str_cond_clean must be Clean: {v:?}");
+        assert!(b.kind.contains(&k::E_IF), "str_cond_clean must retain E_IF");
+        assert!(b.kind.contains(&k::E_ASSIGN), "str_cond_clean must retain assignment");
+
+        let (b, v) = by_name("ub_names_keep_test::user_macro_clean");
+        assert_eq!(v, &crate::exec::Verdict::Clean, "user_macro_clean must be Clean: {v:?}");
+        assert!(b.kind.contains(&k::STMT_LET), "user_macro_clean must retain expanded STMT_LET");
+
+        // Ill-typed bodies must NOT have their statements dropped — each must report a TypeError verdict.
+        for bad in [
+            "ub_names_keep_test::if_else_type_err",
+            "ub_names_keep_test::if_no_else_type_err",
+            "ub_names_keep_test::str_cond_type_err",
+            "ub_names_keep_test::user_macro_type_err",
+        ] {
+            let (_, v) = by_name(bad);
+            assert!(
+                matches!(v, crate::exec::Verdict::TypeError(_)),
+                "{bad} must report a TypeError (not be silently dropped), got {v:?}"
+            );
+        }
     }
 }

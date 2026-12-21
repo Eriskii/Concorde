@@ -210,7 +210,7 @@ impl Dump<'_> {
                 next = parse_int(&toks);
             }
             v.push(next.map(|x| x.to_string()).unwrap_or_else(|| "{unsupported:const-expr}".into()));
-            next = next.map(|x| x + 1);
+            next = next.map(|x| x.wrapping_add(1));
         }
         v
     }
@@ -223,5 +223,20 @@ fn parse_int(toks: &[String]) -> Option<i128> {
         [m, t] if m == "-" => (true, t),
         _ => return None,
     };
-    crate::const_expr::literal(t).map(|v| if neg { -v } else { v })
+    crate::const_expr::literal(t).map(|v| if neg { v.wrapping_neg() } else { v })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_int;
+
+    #[test]
+    fn parse_int_handles_i128_extremes_without_debug_overflow() {
+        let neg_min = vec!["-".to_string(), "170141183460469231731687303715884105728".to_string()];
+        assert_eq!(parse_int(&neg_min), Some(i128::MIN));
+        let pos_max = vec!["170141183460469231731687303715884105727".to_string()];
+        assert_eq!(parse_int(&pos_max), Some(i128::MAX));
+        let u128_max = vec!["340282366920938463463374607431768211455".to_string()];
+        assert_eq!(parse_int(&u128_max), Some(-1));
+    }
 }

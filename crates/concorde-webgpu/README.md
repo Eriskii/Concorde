@@ -20,13 +20,16 @@ host and GPU-resident (`Len::Device`) counts, including in-place scan/sort and b
 
 ## Wiring into `concorde-gpu`
 
-On non-Apple hosts (`crates/concorde-gpu/src/context_host.rs`), `MetalContext` now owns a `WebGpuContext` and
-mirrors host `GpuBuffer` allocations into WebGPU storage buffers per `CommandBatch`, translating the Metal-style
-binding slots to the WGSL kernels (splitting grids/counts for `ops_plan_chain`, remapping in-place
-`scan_u32_blocks` to the one-binding kernel, and copying writable mirrors back on batch completion). The existing
-`concorde-gpu` primitive integration tests (`ops`, `scan`, `reduce`, `compact`, `radix`) compile for Linux and
-exercise this backend. `Capabilities::has_gpu()` is still false on Linux, so compiler stages stay on their CPU twins
-until the stage shaders are ported to WGSL.
+On non-Apple hosts (`crates/concorde-gpu/src/context_host.rs`), `MetalContext` owns a `WebGpuContext` and
+mirrors host `GpuBuffer` allocations into persistent WebGPU storage buffers keyed by host allocation, translating
+the Metal-style binding slots to the WGSL kernels (splitting grids/counts for `ops_plan_chain`, remapping in-place
+`scan_u32_blocks` to the one-binding kernel). A mirror uploads only when the host generation changes; GPU writes
+are tracked from each kernel's `read_write` storage bindings and copied back lazily on the next CPU access, or
+eagerly on `wait` when the CPU already holds a host slice. The existing `concorde-gpu` primitive integration tests
+(`ops`, `scan`, `reduce`, `compact`, `radix`) compile for Linux and exercise this backend. Compiler-stage kernels
+(`concorde-lex`, `syntax`, `resolve`, `ty`, `check`, `lower`, `codegen`) are also registered here from their crates'
+`wgsl/` directories. `Capabilities::has_gpu()` is still false on Linux, so capability-gated paths stay conservative
+while those WGSL stage paths run through this backend.
 
 ## Adapter selection
 

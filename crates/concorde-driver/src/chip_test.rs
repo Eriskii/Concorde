@@ -546,9 +546,9 @@ impl MetalMicroStatus {
     }
 }
 
-/// Runs Section 2's Metal GPU compute primitive sanity checks (4,096 elements each) against CPU reference.
+/// Runs Section 2's GPU compute primitive sanity checks (4,096 elements each) against CPU reference.
 fn run_metal_micro_checks(report: &mut String, devs: &[concorde_gpu::DeviceDiagnostics], tripwire_before: bool) -> MetalMicroStatus {
-    let _ = writeln!(report, "Detected Metal devices: {}", devs.len());
+    let _ = writeln!(report, "Detected GPU devices: {}", devs.len());
     for (i, d) in devs.iter().enumerate() {
         let _ = writeln!(report, "  Device[{i}]: {}", d.name);
         let _ = writeln!(
@@ -577,7 +577,7 @@ fn run_metal_micro_checks(report: &mut String, devs: &[concorde_gpu::DeviceDiagn
         let _ = writeln!(report, "  (GPU tripwire already set before run; skipping GPU primitive micro-checks)");
         return MetalMicroStatus::Fail;
     }
-    if run_micro_section(report, "Metal GPU micro-checks", || {
+    if run_micro_section(report, "GPU micro-checks", || {
         let mut s = String::new();
         let mut all_ok = true;
         let mut ctx = concorde_gpu::MetalContext::empty()?;
@@ -889,19 +889,19 @@ pub fn run(args: &[String]) -> ! {
     let _ = writeln!(report, "  rustc -vV:\n{}", rustc_v.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"));
 
     // -------------------------------------------------------------------------
-    // Section 2 — Metal GPU Deep Probe & Micro-Fastpath Parity
+    // Section 2 — GPU Deep Probe & Micro-Fastpath Parity
     // -------------------------------------------------------------------------
     outln!("Concorde --chip-test on {brand} (units={}, threads={})", decode_units(caps.units), caps.cpu_threads);
     outln!("  input: {} | report: {}", src_path.display(), report_path.display());
-    outln!("[1/2] Running Metal GPU & CPU SIMD micro-checks...");
+    outln!("[1/2] Running GPU & CPU SIMD micro-checks...");
 
     let _ = writeln!(report, "\n================================================================================");
-    let _ = writeln!(report, "## SECTION 2: METAL GPU DEEP PROBE & MICRO-FASTPATH PARITY\n");
+    let _ = writeln!(report, "## SECTION 2: GPU DEEP PROBE & MICRO-FASTPATH PARITY\n");
     let gpu_micro = run_metal_micro_checks(&mut report, &metal_devs, tripwire_before);
     let _ = writeln!(report, "\nCPU SIMD vs scalar micro-parity:");
     let cpu_micro_ok = run_cpu_simd_micro_checks(&mut report, &src_path);
     outln!(
-        "  micro-checks: metal_gpu={} cpu_simd={}",
+        "  micro-checks: gpu={} cpu_simd={}",
         gpu_micro.label(),
         if cpu_micro_ok { "PASS" } else { "FAIL" }
     );

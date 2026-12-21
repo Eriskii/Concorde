@@ -204,7 +204,8 @@ impl MirrorMap {
         }
     }
 
-    fn finish_written(&mut self, completed: bool) {
+    fn finish_written(&mut self, completed: bool) -> Result<(), String> {
+        let mut error = None;
         for entry in self.written.drain().map(|(_, e)| e) {
             let Ok(mut st) = entry.state.lock() else { continue };
             st.pending = st.pending.saturating_sub(1);
@@ -218,13 +219,21 @@ impl MirrorMap {
                 // from `wait`, matching the eager host-mirror semantics callers rely on.
                 // SAFETY: `raw` keeps the allocation alive for `len` bytes while `st` is locked.
                 let dst = unsafe { std::slice::from_raw_parts_mut(st.host_ptr as *mut u8, st.len) };
-                if st.readback.read_into(dst).is_ok() {
-                    st.stale = false;
-                    st.exposed = false;
-                    st.raw.clear_stale();
+                match st.readback.read_into(dst) {
+                    Ok(()) => {
+                        st.stale = false;
+                        st.exposed = false;
+                        st.raw.clear_stale();
+                    }
+                    Err(e) => {
+                        if error.is_none() {
+                            error = Some(e);
+                        }
+                    }
                 }
             }
         }
+        error.map_or(Ok(()), Err)
     }
 
     fn plain(&mut self, slot: &BufferSlot) -> Result<concorde_webgpu::GpuBuffer<u32>, String> {
@@ -603,11 +612,15 @@ impl PendingBatch {
             return Ok(0.0);
         };
         let wait = pending.wait();
-        if let Some(mut mirrors) = self.mirrors.take() {
-            mirrors.finish_written(wait.is_ok());
-        }
+        let sync = match self.mirrors.take() {
+            Some(mut mirrors) => mirrors.finish_written(wait.is_ok()).err(),
+            None => None,
+        };
         self.release();
         wait?;
+        if let Some(e) = sync {
+            return Err(e);
+        }
         Ok(0.0)
     }
 
@@ -625,7 +638,7 @@ impl PendingBatch {
 impl Drop for PendingBatch {
     fn drop(&mut self) {
         if let Some(mut mirrors) = self.mirrors.take() {
-            mirrors.finish_written(false);
+            let _ = mirrors.finish_written(false);
         }
         self.release();
     }

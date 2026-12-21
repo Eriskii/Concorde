@@ -353,20 +353,41 @@ kernel void res_paths(
     // body (`node_words`).
     bool global = (flags_of(head[node]) & A_F_GLOBAL) != 0u;
     if (global) sw[ns_++] = SEG_ROOT;
+    uint first_seg_tok = tok_lo[node];
+    bool have_first = false;
     for (uint c = node + 1u; c < end; c += size[c]) {
         if (!rtake(ovf, ++fk > FUEL_KIDS)) break;
         if (kind_of(head[c]) != K_PATH_SEG) continue;
         if (ns_ >= PATH_MAX_SEGS) break;
+        if (!have_first) { first_seg_tok = tok_lo[c]; have_first = true; }
         sw[ns_++] = seg_word(payload, tok_lo, wk, tok_ctx, ctx_crate, P.has_hyg, cr, c);
     }
     uint hd = head[node];
     bool qself = kind_of(hd) == K_TY_PATH && (flags_of(hd) & A_F_QSELF) != 0u;
     uint ed = crates[cr].w & 3u;
+    uint nt = payload[node] + (global ? 1u : 0u);
     PathOut o;
-    if (qself) {
-        o = resolve_qself(t, a, d0, n_defs, d, m, cr, sw, ns_, payload[node] + (global ? 1u : 0u), NS_TYPE, ed, ovf);
-    } else {
-        o = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, ns_, NS_TYPE, ed, ovf);
+    o.res = 0u; o.rest = 0u; o.flags = PF_UNRESOLVED;
+    // Def-site hygiene of opaque `macro` (2.0) / `Span::def_site()`: resolve in the macro's defining module first
+    // (so a call-site item of the same name cannot shadow a def-site import, e.g. `compile_time_machine!`'s
+    // `MemoryKind`), falling back to the call-site module if unresolved.
+    if (P.has_hyg != 0u && P.n_ctx != 0u) {
+        uint site = ctx_crate[P.n_ctx + tok_ctx[first_seg_tok]];
+        uint sd = (site == NONE) ? NONE : def_of_node0(d0, n_defs, site, ovf);
+        uint sm = (sd == NONE) ? NONE : t.d1[sd].x;
+        if (sm == NONE && sd != NONE) sm = t.d1[sd].y;
+        if (sm != NONE && sm != m) {
+            uint scr = t.d1[sd].z;
+            uint sed = crates[scr].w & 3u;
+            o = qself
+                ? resolve_qself(t, a, d0, n_defs, d, sm, scr, sw, ns_, nt, NS_TYPE, sed, ovf)
+                : resolve_segs(t, a, d0, n_defs, d, sm, scr, sw, ns_, NS_TYPE, sed, ovf);
+        }
+    }
+    if (o.res == 0u || res_class(o.res) == RC_ERR || (o.flags & PF_UNRESOLVED) != 0u) {
+        o = qself
+            ? resolve_qself(t, a, d0, n_defs, d, m, cr, sw, ns_, nt, NS_TYPE, ed, ovf)
+            : resolve_segs(t, a, d0, n_defs, d, m, cr, sw, ns_, NS_TYPE, ed, ovf);
     }
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     pres[p] = o.res;

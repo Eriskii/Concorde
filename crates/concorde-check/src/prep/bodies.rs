@@ -76,9 +76,11 @@ pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
     let scan = |lo: usize, hi: usize| -> Vec<(u32, u32)> {
         let mut out = Vec::with_capacity((hi - lo) / 32);
         for i in lo..hi {
-            // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`).
+            // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`); a struct/variant field with a
+            // default initializer (`#![feature(default_field_values)]`) has a `CONST_INIT` child.
+            let kd = ex.arena.kind(i);
             if matches!(
-                ex.arena.kind(i),
+                kd,
                 k::FN
                     | k::CONST
                     | k::STATIC
@@ -88,7 +90,8 @@ pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
                     | k::TYPE_ALIAS
                     | k::REUSE
                     | k::REUSE_ITEM
-            ) {
+            ) || (kd == k::FIELD && ex.arena.children(i).any(|c| ex.arena.kind(c) == k::CONST_INIT))
+            {
                 out.push((ex.arena.tok_lo[i], i as u32));
             }
         }
@@ -454,7 +457,7 @@ pub fn prepare_sig_consts(
 /// module only, so a one-segment value path left unresolved there is looked up among the consts and statics of the
 /// bodies that hold the item, the innermost first (rule 462).
 fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
-    let holds = |d: u32| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+    let holds = |d: u32| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD);
     // The holders of each body's item, innermost first (including `b.def` itself for items declared inside its own
     // signature anonymous const, such as `static_assertions::const_assert!`).
     let holders: Vec<Vec<u32>> = bodies

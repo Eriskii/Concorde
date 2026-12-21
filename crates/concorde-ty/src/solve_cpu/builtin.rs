@@ -296,6 +296,39 @@ impl Solver<'_> {
         }
     }
 
+    /// Whether trait alias `tr` (`pub trait Alias<..> = Foo + Bar;`) has any constituent trait/projection obligations.
+    pub(crate) fn trait_alias_has_obls(&self, tr: u32) -> bool {
+        self.preds(tr).iter().any(|pr| {
+            !pr.neg
+                && pr.tags & (crate::consts::pk::TAG_PRED | crate::consts::pk::TAG_SUPER) != 0
+                && ((pr.kind == crate::consts::pk::TRAIT && pr.a != 0 && pr.a != crate::consts::UNSET)
+                    || pr.kind == crate::consts::pk::PROJ)
+        })
+    }
+
+    /// Constituent obligations of trait alias `tr` (`pub trait Alias<..> = Foo + Bar where ..;`) for `goal = [Self, args..]`.
+    pub(crate) fn trait_alias_obls(&mut self, tr: u32, goal: &[u32]) -> Vec<Obl> {
+        let mut obls = Vec::new();
+        for &pr in self.preds(tr) {
+            if pr.neg || pr.tags & (crate::consts::pk::TAG_PRED | crate::consts::pk::TAG_SUPER) == 0 {
+                continue;
+            }
+            match pr.kind {
+                crate::consts::pk::TRAIT if pr.a != 0 && pr.a != crate::consts::UNSET => {
+                    let el = self.tcx.list(pr.a).to_vec();
+                    let args = self.tcx.subst_all(&el, goal);
+                    obls.push(Obl::Trait { def: pr.b, args });
+                }
+                crate::consts::pk::PROJ => {
+                    let (alias, term) = (self.tcx.subst(pr.a, goal), self.tcx.subst(pr.b, goal));
+                    obls.push(Obl::Proj { alias, term });
+                }
+                _ => {}
+            }
+        }
+        obls
+    }
+
     /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
     pub(crate) fn builtin_cand(&mut self, lkind: u32, goal: &[u32]) -> Option<Vec<Obl>> {
         let me = goal[0];
@@ -838,5 +871,142 @@ mod tests {
         for ty in [ptr_u32, rc_u32, arc_rc, vec_rc, bad_node_ty, dyn_local, box_dyn_local, cl_rc, p0] {
             assert_eq!(s.eval(1, &[ty], 0).ans.status, Status::No, "expected !Send for {ty}");
         }
+    }
+
+    #[test]
+    fn wide_auto_trait_enum_does_not_hit_depth_limit() {
+        // Reproduces `rustc_hir::attrs::AttributeKind` / `GlobalCtxt`: a single enum with > MAX_DEPTH (256) distinct
+        // field types has nesting depth 3, not 300, and must solve `DynSend`/`DynSync` without `Why::Depth`.
+        use super::super::consts::dyf;
+        use super::super::test_util::imp;
+        use crate::consts::pk;
+        use crate::index::iflag;
+
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        // Defs: 0 mod, 1 DynSend, 2 DynSync, 3 impl<T: DynSync> DynSend for &T, 4 WideEnum, 5 Variant,
+        // 6 NegCell, 7 impl !DynSync for NegCell, 8 BadEnum, 9 BadVariant, 10 BadField,
+        // then 300 distinct leaf structs + 300 fields on Variant.
+        let mut defs = vec![
+            (dk::MOD, NONE, 0),
+            (dk::TRAIT, 0, 1),   // 1: auto trait DynSend
+            (dk::TRAIT, 0, 2),   // 2: auto trait DynSync
+            (dk::IMPL, 0, 3),    // 3: unsafe impl<T: DynSync> DynSend for &T
+            (dk::ENUM, 0, 4),    // 4: WideEnum
+            (dk::VARIANT, 4, 5), // 5: WideEnum::V
+            (dk::STRUCT, 0, 6),  // 6: NegCell
+            (dk::IMPL, 0, 7),    // 7: impl !DynSync for NegCell
+            (dk::ENUM, 0, 8),    // 8: BadEnum
+            (dk::VARIANT, 8, 9), // 9: BadEnum::Bad
+            (dk::FIELD, 9, 10),  // 10: BadEnum::Bad.0
+        ];
+        let mut gens = vec![0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+        let first_leaf = defs.len() as u32;
+        for i in 0..300u32 {
+            defs.push((dk::STRUCT, 0, 1000 + i));
+            gens.push(0);
+        }
+        let first_field = defs.len() as u32;
+        for i in 0..300u32 {
+            defs.push((dk::FIELD, 5, 2000 + i));
+            gens.push(0);
+        }
+        let tref_ref_p0 = tcx.intern_list(&[ref_p0]);
+        let tref_p0 = tcx.intern_list(&[p0]);
+        let neg_cell_ty = tcx.adt(6, &[]);
+        let tref_neg = tcx.intern_list(&[neg_cell_ty]);
+        let wide_ty = tcx.adt(4, &[]);
+        let ref_wide_ty = tcx.mk(tk::REF, wide_ty, 0);
+        let bad_ty = tcx.adt(8, &[]);
+        let ref_bad_ty = tcx.mk(tk::REF, bad_ty, 0);
+
+        let mut wb = WorldB::new(&defs, &gens);
+        wb.w.dflags[1] |= dyf::AUTO;
+        wb.w.dflags[2] |= dyf::AUTO;
+        wb.imp(imp(&tcx, 3, 1, ref_p0, tref_ref_p0, 0));
+        wb.pred(3, pk::TRAIT, pk::TAG_PRED, tref_p0, 2);
+        wb.imp(imp(&tcx, 7, 2, neg_cell_ty, tref_neg, iflag::NEG));
+        wb.w.ty_of[10] = neg_cell_ty;
+        for i in 0..300u32 {
+            wb.w.ty_of[(first_field + i) as usize] = tcx.adt(first_leaf + i, &[]);
+        }
+        let _ = u32_ty;
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        let sync_sol = s.eval(2, &[wide_ty], 0);
+        assert_eq!(sync_sol.ans.status, Status::Ok, "WideEnum: DynSync failed: {:?}", sync_sol.ans);
+        let send_sol = s.eval(1, &[ref_wide_ty], 0);
+        assert_eq!(send_sol.ans.status, Status::Ok, "&WideEnum: DynSend failed: {:?}", send_sol.ans);
+        assert_eq!(s.stats.depth_overflows, 0);
+        assert_eq!(s.eval(1, &[ref_bad_ty], 0).ans.status, Status::No);
+    }
+
+    #[test]
+    fn trait_alias_evaluates_constituent_trait_and_proj_bounds() {
+        // Reproduces `pub trait Cacheable = Copy + PartialEq;` and `pub trait IterOf<T> = Iterator<Item = T>;`.
+        use super::super::test_util::imp;
+        use crate::consts::pk;
+
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let self_ty = ty::SELF_PARAM;
+        let p1 = tcx.mk(tk::PARAM, 1, 10);
+        let span_ty = tcx.adt(6, &[]);
+        let not_copy_ty = tcx.adt(7, &[]);
+        let my_iter_ty = tcx.adt(8, &[]);
+
+        let self_list = tcx.intern_list(&[self_ty]);
+        let self_iter_item = tcx.alias(5, &[self_ty]);
+        let tref_span = tcx.intern_list(&[span_ty]);
+        let tref_not_copy = tcx.intern_list(&[not_copy_ty]);
+        let tref_my_iter = tcx.intern_list(&[my_iter_ty]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),       // 1: Copy
+                (dk::TRAIT, 0, 2),       // 2: PartialEq
+                (dk::TRAIT_ALIAS, 0, 3), // 3: trait Cacheable = Copy + PartialEq
+                (dk::TRAIT, 0, 4),       // 4: Iterator
+                (dk::ASSOC_TY, 4, 5),    // 5: Iterator::Item
+                (dk::STRUCT, 0, 6),      // 6: Span
+                (dk::STRUCT, 0, 7),      // 7: NotCopy
+                (dk::STRUCT, 0, 8),      // 8: MyIter
+                (dk::TRAIT_ALIAS, 0, 9), // 9: trait IterOf<T> = Iterator<Item = T>
+                (dk::IMPL, 0, 10),       // 10: impl Copy for Span
+                (dk::IMPL, 0, 11),       // 11: impl PartialEq for Span
+                (dk::IMPL, 0, 12),       // 12: impl PartialEq for NotCopy
+                (dk::IMPL, 0, 13),       // 13: impl Iterator for MyIter { type Item = u8; }
+                (dk::ASSOC_TY, 13, 14),  // 14: <MyIter as Iterator>::Item = u8
+            ],
+            &[0, 1, 1, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+        );
+        // Cacheable = Copy + PartialEq
+        wb.pred(3, pk::TRAIT, pk::TAG_PRED | pk::TAG_SUPER, self_list, 1);
+        wb.pred(3, pk::TRAIT, pk::TAG_PRED | pk::TAG_SUPER, self_list, 2);
+        // IterOf<T> = Iterator<Item = T>
+        wb.pred(9, pk::TRAIT, pk::TAG_PRED | pk::TAG_SUPER, self_list, 4);
+        wb.pred(9, pk::PROJ, pk::TAG_PRED | pk::TAG_SUPER, self_iter_item, p1);
+        // Impls
+        wb.imp(imp(&tcx, 10, 1, span_ty, tref_span, 0));
+        wb.imp(imp(&tcx, 11, 2, span_ty, tref_span, 0));
+        wb.imp(imp(&tcx, 12, 2, not_copy_ty, tref_not_copy, 0));
+        wb.imp(imp(&tcx, 13, 4, my_iter_ty, tref_my_iter, 0));
+        wb.w.ty_of[14] = u8_ty;
+        wb.w.assoc.insert((13, 5), 14);
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        assert_eq!(s.eval(3, &[span_ty], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(3, &[not_copy_ty], 0).ans.status, Status::No);
+        assert_eq!(s.eval(9, &[my_iter_ty, u8_ty], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(9, &[my_iter_ty, ty::BOOL], 0).ans.status, Status::No);
+        let v0 = s.tcx.infer(0, 0);
+        let sol = s.eval(9, &[my_iter_ty, v0], 0);
+        assert_eq!(sol.ans.status, Status::Ok, "MyIter: IterOf<?0> failed: {:?}", sol.ans);
+        assert_eq!(s.bindings(&sol), vec![(0, u8_ty)]);
     }
 }

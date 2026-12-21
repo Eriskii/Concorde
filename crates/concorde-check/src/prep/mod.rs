@@ -451,9 +451,6 @@ fn tables<
             let sp = span("prepare_world tail: type alias impl Trait");
             tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &tait_s);
             drop(sp);
-            let sp = span("prepare_world tail: ctor_sigs");
-            tail::ctor_sigs(&facts, &mut sworld, &mut tcx, &tuple_ctors);
-            drop(sp);
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &impl_s);
             drop(sp);
@@ -472,6 +469,12 @@ fn tables<
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts =
                 anon::anon_consts(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &discr_sites, threads);
+            drop(sp);
+            // After `anon_consts`: tuple struct/variant fields whose types hold const expressions (e.g.
+            // `Array(ArrayVec<(K, V), SSO_ARRAY_SIZE>)`) have their rewritten field types before we build their
+            // constructor signatures.
+            let sp = span("prepare_world tail: ctor_sigs");
+            tail::ctor_sigs(&facts, &mut sworld, &mut tcx, &tuple_ctors);
             drop(sp);
             // The interner every check worker, env worker and lowering shard copies: its maps are shared from here on.
             tcx.freeze();
@@ -609,8 +612,10 @@ fn body_traits(
         let end = blk + size[blk as usize];
         let (lo, hi) = (dump.defs.partition_point(|x| x.node <= blk), dump.defs.partition_point(|x| x.node < end));
         for d in &dump.defs[lo..hi.max(lo)] {
-            if matches!(d.kind, dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
-            {
+            if matches!(
+                d.kind,
+                dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD
+            ) {
                 push(&mut out, d.id, t);
             }
         }

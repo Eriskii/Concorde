@@ -155,19 +155,59 @@ __attribute__((always_inline)) inline uint scan_else_chain(device const uchar* c
         uint q = p + 1;
         if (cls_at(cls, q, end) == C_KW_IF) {
             q++;
-            // condition: up to the first depth-0 `{`
+            // condition: up to the first depth-0 `{` after an operand (`let <pat> =` skips its pattern up to `=`,
+            // and a `{..}` after a non-operand like `&& {..}` or `mac! {..}` is part of the condition)
+            uint prev = C_KW_IF;
             for (;;) {
                 if (!fuel_take(gf)) return pos;
                 uint c = cls_at(cls, q, end);
-                if (c == C_LBRACE) break;
+                if (c == C_KW_LET) {
+                    q++;
+                    for (;;) {
+                        if (!fuel_take(gf)) return pos;
+                        uint pc = cls_at(cls, q, end);
+                        if (pc == C_EQ) { prev = C_EQ; q++; break; }
+                        if (pc == C_EOF || pc == C_SEMI || pc == C_KW_ELSE || is_close_c(pc)) return pos;
+                        if (is_open_c(pc)) {
+                            uint m = tm[q];
+                            if (m >= end || m <= q) return pos;
+                            q = m + 1;
+                        } else {
+                            q += glue(pc);
+                        }
+                    }
+                    continue;
+                }
+                if (c == C_LBRACE) {
+                    if (prev == C_KW_IF || prev == C_BANG || prev == C_AMP || prev == C_PIPE || prev == C_EQ) {
+                        uint m = tm[q];
+                        if (m >= end || m <= q) return pos;
+                        if (cls_at(cls, m + 1, end) != C_KW_ELSE) {
+                            prev = C_RPAREN;
+                            q = m + 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
                 if (c == C_EOF || c == C_SEMI || is_close_c(c) || c == C_KW_UNSAFE || c == C_KW_CONST || c == C_KW_ASYNC ||
                     c == C_KW_TRY || c == C_KW_MATCH || c == C_KW_LOOP || c == C_KW_WHILE || c == C_KW_FOR ||
                     c == C_KW_IF || c == C_LIFETIME || c == C_KW_GEN)
                     return pos;
-                q = is_open_c(c) ? tm[q] + 1 : q + glue(c);
+                if (is_open_c(c)) {
+                    uint m = tm[q];
+                    if (m >= end || m <= q) return pos;
+                    prev = C_RPAREN;
+                    q = m + 1;
+                } else {
+                    prev = c;
+                    q += glue(c);
+                }
             }
         } else if (cls_at(cls, q, end) != C_LBRACE) return pos;
-        uint after = tm[q] + 1;                       // end of this branch
+        uint m = tm[q];
+        if (m >= end || m <= q) return pos;
+        uint after = m + 1;                           // end of this branch
         bool more = cls_at(cls, after, end) == C_KW_ELSE;
         if (more && after - cs >= chunk) {
             cuts++;

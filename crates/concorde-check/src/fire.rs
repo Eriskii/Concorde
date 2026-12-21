@@ -144,6 +144,25 @@ impl Chk<'_> {
         // obligations that held): rustc's fulfillment makes that progress too.
         if matches!(sol.ans.status, Status::Ok | Status::Ambig)
             && apply
+            && r.iter().any(|&a| a != UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0)
+            && let Some((imp_def, tref_l)) = self.impl_missing_const_arg(&sol)
+        {
+            let ia = self.fresh_args(imp_def);
+            let tl = self.s.tcx.list(tref_l).to_vec();
+            for (j, &goal_a) in r.iter().enumerate() {
+                if let Some(&pat) = tl.get(j) {
+                    let inst = self.s.tcx.subst(pat, &ia);
+                    let inst = self.norm_open_aliases(bi, inst);
+                    self.unify(goal_a, inst);
+                }
+            }
+            if sol.ans.status == Status::Ok && self.register_nested {
+                self.nested_obligations_with(bi, imp_def, &ia);
+            }
+            return sol.ans;
+        }
+        if matches!(sol.ans.status, Status::Ok | Status::Ambig)
+            && apply
             && !sol.vars.is_empty()
             && sol.ans.binds != 0
             && sol.ans.binds != UNSET
@@ -169,6 +188,32 @@ impl Chk<'_> {
             self.nested_obligations(bi, &sol);
         }
         sol.ans
+    }
+
+    /// When `sol` selected an impl whose const generic parameter(s) were left unmatched by the header (so the solver's
+    /// `fresh_params` instantiated them as type variables and `subst` turned them into `{const-error}`, e.g.
+    /// `impl<T, C, const M: usize> AsArrays<[[T; M]]> for [C] where C: ArrayCast<Array = [T; M]>`), returns
+    /// `(impl_def, tref_list)` so the checker can instantiate the impl with real `fresh_const()` variables instead.
+    fn impl_missing_const_arg(&self, sol: &concorde_ty::solve_cpu::Solution) -> Option<(u32, u32)> {
+        if sol.ans.cand != concorde_ty::solve_cpu::CandKind::Impl {
+            return None;
+        }
+        let rec = self.s.w.impls.get(sol.ans.rec as usize)?;
+        let cparams = self.f.const_params.get(&rec.def)?;
+        if cparams.is_empty() {
+            return None;
+        }
+        if sol.ans.args == 0 || sol.ans.args == UNSET {
+            return Some((rec.def, rec.tref));
+        }
+        let args = self.s.tcx.list(sol.ans.args);
+        let missing = cparams.iter().any(|&idx| {
+            let Some(&a) = args.get(idx as usize) else { return true };
+            a == UNSET
+                || a & CONST_TAG == 0
+                || self.s.tcx.list(a & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR)
+        });
+        missing.then_some((rec.def, rec.tref))
     }
 
     /// When a `CandKind::Env` clause matched a goal with open inference variables via deferred unnormalized
@@ -246,13 +291,22 @@ impl Chk<'_> {
         for a in &mut ia {
             *a = self.s.tcx.uncanon(*a, &sol.vars);
         }
+        self.nested_obligations_with(bi, def, &ia);
+    }
+
+    fn nested_obligations_with(&mut self, bi: usize, def: u32, ia: &[u32]) {
+        let w = self.w;
+        let w_preds = w.preds_of(def);
+        if w_preds.is_empty() {
+            return;
+        }
         // Projection where-clauses too (`F: FnOnce() -> T` is `<F as FnOnce<()>>::Output == T`): once `F` is known
         // its output decides `T` (rule 461).
         for pr in w_preds {
             if pr.kind != concorde_ty::consts::pk::PROJ || pr.neg {
                 continue;
             }
-            let (alias, term) = (self.s.tcx.subst(pr.a, &ia), self.s.tcx.subst(pr.b, &ia));
+            let (alias, term) = (self.s.tcx.subst(pr.a, ia), self.s.tcx.subst(pr.b, ia));
             let open = [alias, term].iter().any(|&x| {
                 let r = self.resolve(x);
                 self.s.tcx.arg_flags(r) & tf::HAS_INFER != 0
@@ -272,7 +326,7 @@ impl Chk<'_> {
             let mut any_proj = false;
             for j in 0..n {
                 let x = self.s.tcx.list(pr.a)[j];
-                let s = self.s.tcx.subst(x, &ia);
+                let s = self.s.tcx.subst(x, ia);
                 if self.s.tcx.arg_flags(s) & tf::HAS_PROJ != 0 {
                     any_proj = true;
                 }
@@ -786,5 +840,114 @@ mod tests {
         let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
         chk.run();
         assert_eq!(chk.typed_with_verdicts(false).1, vec![Verdict::Clean]);
+    }
+
+    /// Regression for `quantette` / `palette::cast::AsArrays` (`Wave 52L`):
+    /// `impl<T, C, const M: usize> AsArrays<[[T; M]]> for [C] where C: ArrayCast<Array = [T; M]>`
+    /// called on `[Color]` with open `?A` leaves `M` unmatched by the header; `solve_trait_resolved_ans` must
+    /// instantiate the selected impl with a real `fresh_const()` variable so `<Color as ArrayCast>::Array == [?T; ?M]`
+    /// binds `?M = N` instead of turning `M` into `{const-error}`.
+    #[test]
+    fn impl_with_unmatched_const_param_instantiates_fresh_const_for_nested_proj() {
+        use crate::test_util::impl_rec;
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::simp_of;
+        use concorde_ty::solve_cpu::world::{NS_TYPE, NS_VALUE, Pred};
+
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let cn_raw = tcx.intern_list(&[ck::PARAM, 2, 0, 0]);
+        // Trait `AsArrays<A>`: `fn as_arrays(&self) -> &A` (Self=p0, A=p1).
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let ref_p1 = tcx.mk(tk::REF, p1, 0);
+        let as_arrays_sig = fn_sig(&mut tcx, &[ref_p0], ref_p1);
+
+        // Impl `<T=p0, C=p1, const M=2> AsArrays<[[T; M]]> for [C] where C: ArrayCast<Array = [T; M]>`.
+        let slice_c = tcx.mk(tk::SLICE, p1, 0);
+        let arr_t_m = tcx.mk(tk::ARRAY, p0, cn_raw);
+        let slice_arr_t_m = tcx.mk(tk::SLICE, arr_t_m, 0);
+        let impl_tref = tcx.intern_list(&[slice_c, slice_arr_t_m]);
+        let c_ac_args = tcx.intern_list(&[p1]);
+        let c_ac_proj = tcx.mk(tk::ALIAS_PROJ, 2, c_ac_args);
+
+        // Fn `test<Color=p0, Comp=p1, const N=2>(xs: &[Color]) -> &[[Comp; N]] where Color: ArrayCast<Array = [Comp; N]>`.
+        let slice_color = tcx.mk(tk::SLICE, p0, 0);
+        let ref_slice_color = tcx.mk(tk::REF, slice_color, 0);
+        let arr_comp_n = tcx.mk(tk::ARRAY, p1, cn_raw);
+        let slice_arr_comp_n = tcx.mk(tk::SLICE, arr_comp_n, 0);
+        let ref_slice_arr_comp_n = tcx.mk(tk::REF, slice_arr_comp_n, 0);
+        let test_sig = fn_sig(&mut tcx, &[ref_slice_color], ref_slice_arr_comp_n);
+        let color_ac_args = tcx.intern_list(&[p0]);
+        let color_ac_proj = tcx.mk(tk::ALIAS_PROJ, 2, color_ac_args);
+        tcx.freeze();
+
+        let sym_as_arrays = 0u32;
+        let mut w = empty_world(7);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_FN, 3, sym_as_arrays),
+            def(dk::IMPL, 0, 0),
+            def(dk::FN, 0, 0),
+        ];
+        (w.gen_total[1], w.gen_total[2]) = (1, 1);
+        (w.gen_total[3], w.gen_own[3]) = (2, 1);
+        (w.gen_total[4], w.ty_of[4]) = (2, as_arrays_sig);
+        (w.gen_total[5], w.gen_own[5], w.impl_trait[5], w.ty_of[5]) = (3, 3, 3, slice_c);
+        (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (3, 3, test_sig);
+        w.assoc.insert((1, NS_TYPE | 1), 2);
+        w.assoc.insert((3, NS_VALUE | sym_as_arrays), 4);
+        let simp_slice = simp_of(&tcx, slice_c);
+        w.impls.push(impl_rec(5, 3, slice_c, simp_slice, impl_tref));
+        w.tent = vec![[3, simp_slice, 0]];
+        w.tseg[3] = [0, NONE, 1];
+        w.preds = vec![
+            // Impl 5 preds (0..2): `C: ArrayCast`, `<C as ArrayCast>::Array == [T; M]`.
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: c_ac_args, b: 1 },
+            Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: c_ac_proj, b: arr_t_m },
+            // Fn 6 preds (2..4): `Color: ArrayCast`, `<Color as ArrayCast>::Array == [Comp; N]`.
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: color_ac_args, b: 1 },
+            Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: color_ac_proj, b: arr_comp_n },
+        ];
+        (w.pred_first[5], w.pred_count[5]) = (0, 2);
+        (w.pred_first[6], w.pred_count[6]) = (2, 2);
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["as_arrays".into(), "Array".into()];
+        f.has_self[4] = true;
+        f.const_params.insert(5, vec![2]);
+        f.const_params.insert(6, vec![2]);
+        f.methods_by_name.insert(sym_as_arrays, vec![(3, 4)]);
+        f.scope_traits.insert(0, vec![1, 3]);
+
+        // fn test(xs: &[Color]) -> &[[Comp; N]] { let a = xs.as_arrays(); a }
+        let mut call_node = 0u32;
+        let b = Ast::fn_body(6, 0, 1, |a, blk, ps| {
+            let mut pat_a = 0u32;
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                pat_a = a.node(k::PAT_IDENT, 0, 0, sl);
+                call_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
+                    a.local(mc, ps[0]);
+                    a.node(k::PATH_SEG, 0, sym_as_arrays, mc);
+                    mc
+                });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                a.local(se, pat_a);
+            });
+        });
+
+        let lang = Lang::new(&f);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "xs.as_arrays() must pass cleanly: {:?}", verdicts[0]);
+        assert_eq!(
+            typed[0].ty[call_node as usize], ref_slice_arr_comp_n,
+            "xs.as_arrays() must resolve to &[[Comp; N]], not {{const-error}}"
+        );
     }
 }

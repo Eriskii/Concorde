@@ -610,7 +610,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
         // The parent's arguments come first; a trait's `Self` is not printed among its own.
         let np = match k {
-            dk::VARIANT => args.len(),
+            dk::VARIANT | dk::FIELD => args.len(),
             dk::TRAIT => 0,
             _ if w.generics_parent(def) != NONE => (w.gen_total[parent as usize] as usize).min(args.len()),
             _ => 0,
@@ -637,7 +637,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             return;
         }
         let ns = match k {
-            dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC => 'v',
+            dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD => 'v',
             _ => 't',
         };
         self.sc.out.push('N');

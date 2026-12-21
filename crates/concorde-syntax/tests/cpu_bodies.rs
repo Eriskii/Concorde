@@ -251,6 +251,10 @@ fn pathological_bodies_match() {
     let parens = format!("fn parens() {{ {}1{}; }}", "(".repeat(700), ")".repeat(700));
     let blocks = format!("fn blocks() {{ {}{} }}", "{ ".repeat(400), "} ".repeat(400));
     let ifs = format!("fn ifs(a: u8) -> u8 {{ {}{{ 0 }} }}", "if a == 1 { 1 } else ".repeat(900));
+    let ifs_let = format!(
+        "fn ifs_let(a: u8) -> u8 {{ {}if let IsMacroRulesItem::Yes {{ has_bang }} = f() {{ 2 }} else if a == 2 && {{ true }} {{ 3 }} else if mac! {{ x }} {{ 4 }} else {{ 0 }} }}",
+        "if a == 1 { 1 } else ".repeat(300)
+    );
     let arms = format!("fn arms(a: u8) -> u8 {{ match a {{ {} _ => 0 }} }}", "1 | 2 => 5, ".repeat(3000));
     let lets = format!("fn lets() {{ {} }}", "let a = (1, [2, 3], S { x: 4 }); ".repeat(2000));
     let too_deep = format!("fn deep() {{ {}1{}; }}", "(".repeat(12000), ")".repeat(12000));
@@ -260,6 +264,7 @@ fn pathological_bodies_match() {
         ("parens", &parens, false),
         ("blocks", &blocks, false),
         ("ifs", &ifs, false),
+        ("ifs_let", &ifs_let, false),
         ("arms", &arms, false),
         ("lets", &lets, false),
         ("too deep", &too_deep, true),

@@ -735,7 +735,7 @@ impl<'a> Cx<'a> {
         let ctx = self.user_ovf != key.inh;
         match key.kind {
             kind::ITEM => {
-                if matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+                if matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) {
                     return true;
                 }
                 match own(self, key.def) {

@@ -215,6 +215,7 @@ impl Chk<'_> {
             res::DEF => {
                 let d = res::payload(r);
                 match self.w.kind(d) {
+                    dk::FOREIGN_TY => self.mk(tk::FOREIGN, d, 0),
                     dk::STRUCT | dk::ENUM | dk::UNION | dk::TY_ALIAS => {
                         let given = match prefix_seg {
                             Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),

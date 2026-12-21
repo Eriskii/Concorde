@@ -120,6 +120,84 @@ fn bare_trait_objects_with_plus() {
 }
 
 #[test]
+fn edition_2015_anonymous_trait_method_params() {
+    let (ctx, parser) = setup();
+    let src = "\
+        pub trait Sample: Sized {\n\
+            fn read<R: io::Read>(reader: &mut R, SampleFormat, bytes: u16, bits: u16) -> Result<Self>;\n\
+            fn variety(\n\
+                &mut self,\n\
+                &str,\n\
+                &'a mut [u8],\n\
+                Option<Vec<u32>>,\n\
+                fn(a: i32, b: u8) -> bool,\n\
+                impl Iterator<Item: Copy>,\n\
+                <Self as Sample>::Out,\n\
+                *const u8,\n\
+                (u32, i32),\n\
+                #[allow(unused)] SampleFormat,\n\
+                named: (u8, u8),\n\
+                Foo { a: x }: Foo,\n\
+            );\n\
+            fn bad_pat_still_errors(x: u32) {}\n\
+        }\n\
+    ";
+    let (corpus, gpu) = parse_src(&ctx, &parser, src);
+    assert!(gpu.errors.is_empty(), "GPU errors: {:?}", gpu.errors);
+    let f = Flat::new(&gpu.ast);
+    f.check();
+
+    // CPU twin must produce the exact same AST.
+    let program = concorde_syntax::grammar::build().unwrap();
+    let cpu_parser = concorde_syntax::cpu::CpuParser::new(&program).unwrap();
+    let pool = concorde_syntax::cpu::Pool::new(1);
+    let toks = concorde_syntax::cpu::Tokens {
+        kind: &corpus.toks.kind,
+        flags: &corpus.toks.flags,
+        lo: &corpus.toks.lo,
+        aux: &corpus.toks.aux,
+        file_start: &corpus.file_start,
+    };
+    let cpu = cpu_parser.parse(&pool, &toks, &concorde_syntax::cpu::CpuOptions::exact()).unwrap();
+    assert!(cpu.errors.is_empty(), "CPU errors: {:?}", cpu.errors);
+    assert_eq!(cpu.ast.n_nodes, gpu.ast.n_nodes);
+    assert_eq!(&cpu.ast.head.as_slice()[..cpu.ast.n_nodes], &gpu.ast.head.as_slice()[..gpu.ast.n_nodes]);
+    assert_eq!(&cpu.ast.parent.as_slice()[..cpu.ast.n_nodes], &gpu.ast.parent.as_slice()[..gpu.ast.n_nodes]);
+    assert_eq!(&cpu.ast.size.as_slice()[..cpu.ast.n_nodes], &gpu.ast.size.as_slice()[..gpu.ast.n_nodes]);
+
+    // Check `fn read`: 4 PARAMs; param #1 (`SampleFormat`) has 1 child (TY_PATH), others have 2 (pat + ty).
+    let params_nodes: Vec<usize> =
+        (0..f.head.len()).filter(|&i| f.kind(i) == concorde_syntax::ast::PARAMS).collect();
+    assert_eq!(params_nodes.len(), 3);
+    let read_params = f.children(params_nodes[0]);
+    assert_eq!(read_params.len(), 4);
+    assert_eq!(f.children(read_params[0]).len(), 2);
+    assert_eq!(f.children(read_params[1]).len(), 1);
+    assert_eq!(f.kind(f.children(read_params[1])[0]), concorde_syntax::ast::TY_PATH);
+    assert_eq!(f.children(read_params[2]).len(), 2);
+    assert_eq!(f.children(read_params[3]).len(), 2);
+
+    // Check `fn variety`: 1 SELF_PARAM + 9 unnamed PARAMs + 2 named PARAMs (`named` and `Foo { a: x }`).
+    let var_params = f.children(params_nodes[1]);
+    assert_eq!(var_params.len(), 12);
+    assert_eq!(f.kind(var_params[0]), concorde_syntax::ast::SELF_PARAM);
+    for &p in &var_params[1..=8] {
+        assert_eq!(f.children(p).len(), 1, "expected unnamed param with 1 ty child");
+    }
+    // param 9 has `#[allow(unused)] SampleFormat` -> [ATTR, TY_PATH].
+    assert_eq!(f.children(var_params[9]).len(), 2);
+    assert_eq!(f.kind(f.children(var_params[9])[0]), concorde_syntax::ast::ATTR);
+    assert_eq!(f.kind(f.children(var_params[9])[1]), concorde_syntax::ast::TY_PATH);
+    // params 10 and 11 are named `pat: ty`.
+    assert_eq!(f.children(var_params[10]).len(), 2);
+    assert_eq!(f.children(var_params[11]).len(), 2);
+
+    // Malformed `fn f(mut x) {}` (no colon, `mut` cannot start a type) must still fail to parse.
+    let (_, bad) = parse_src(&ctx, &parser, "fn f(mut x) {}");
+    assert!(!bad.errors.is_empty(), "expected parse error for `fn f(mut x) {{}}`");
+}
+
+#[test]
 fn program_size() {
     let p = concorde_syntax::grammar::build().unwrap();
     println!(

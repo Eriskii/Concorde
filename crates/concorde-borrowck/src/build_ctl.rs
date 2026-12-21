@@ -1,6 +1,6 @@
 //! Control flow: blocks and statements, `if` and `let` chains, `match`, loops, `break` / `continue` / `return`.
 
-use crate::build::{B, Exit, Gave, Op, SmallU32};
+use crate::build::{B, Exit, Gave, Op, OpK, SmallU32};
 use crate::ir::*;
 use concorde_check::ast::k;
 
@@ -179,41 +179,107 @@ impl B<'_, '_> {
         let saved_init = self.let_init;
         self.let_init = init;
         self.push_stmt_temps();
-        // `let (p0, p1, ...) = (e0, e1, ...);`: keep each element's loans separate instead of merging all elements
-        // through one tuple aggregate value (which would falsely tie `p1` to borrows in `e0`).
+        // `let (p0, p1, ...) = (e0, e1, ...);` or `let (p0, p1, ...) = match ... { ... => (e0, e1, ...) };`:
+        // keep each element's loans separate instead of merging all elements through one tuple aggregate value.
         if els.is_none()
             && self.kind(pat) == k::PAT_TUPLE
-            && self.kind(init) == k::E_TUPLE
             && !self.tb.padj.contains_key(&pat)
             && !self.k.has_adj.get(init as usize).copied().unwrap_or(false)
         {
             let pk = self.kids(pat);
-            let ik = self.kids(init);
-            if pk.len() == ik.len() && pk.iter().all(|&p| self.kind(p) != k::PAT_REST) {
-                let mut ops = Vec::with_capacity(ik.len());
-                for &e in ik.iter() {
-                    match self.adj(e) {
-                        Ok(o) => ops.push(o),
-                        Err(err) => {
-                            self.let_init = saved_init;
-                            self.super_scope = saved_super;
-                            self.pop_stmt_temps(s);
-                            return Err(err);
+            if pk.iter().all(|&p| self.kind(p) != k::PAT_REST) {
+                if self.kind(init) == k::E_TUPLE && pk.len() == self.kids(init).len() {
+                    let ik = self.kids(init);
+                    let mut ops = Vec::with_capacity(ik.len());
+                    for &e in ik.iter() {
+                        match self.adj(e) {
+                            Ok(o) => ops.push(o),
+                            Err(err) => {
+                                self.let_init = saved_init;
+                                self.super_scope = saved_super;
+                                self.pop_stmt_temps(s);
+                                return Err(err);
+                            }
                         }
                     }
+                    self.let_init = saved_init;
+                    let mut res = Ok(());
+                    for (&p, o) in pk.iter().zip(ops) {
+                        if let Err(err) = self.bind_pat(p, o, true) {
+                            res = Err(err);
+                            break;
+                        }
+                    }
+                    self.super_scope = saved_super;
+                    self.pop_stmt_temps(s);
+                    return res;
                 }
-                self.let_init = saved_init;
-                let mut res = Ok(());
-                for (&p, o) in pk.iter().zip(ops) {
-                    if let Err(err) = self.bind_pat(p, o, true) {
-                        res = Err(err);
-                        break;
+                if self.kind(init) == k::E_MATCH && self.can_match_tuple_arms(init, pk.len()) {
+                    let elem_tys: SmallU32 = {
+                        let e = self.cx.tys.ent(self.nty(init));
+                        let mut ts = SmallU32::default();
+                        if e[0] == concorde_ty::consts::tk::TUPLE {
+                            for &t in self.cx.tys.list(e[1]) {
+                                ts.push(t);
+                            }
+                        }
+                        ts
+                    };
+                    if elem_tys.len() == pk.len() {
+                        let ops = match self.match_tuple_expr(init, elem_tys.as_slice()) {
+                            Ok(ops) => ops,
+                            Err(err) => {
+                                self.let_init = saved_init;
+                                self.super_scope = saved_super;
+                                self.pop_stmt_temps(s);
+                                return Err(err);
+                            }
+                        };
+                        self.let_init = saved_init;
+                        let mut res = Ok(());
+                        for (&p, o) in pk.iter().zip(ops) {
+                            if let Err(err) = self.bind_pat(p, o, true) {
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                        self.super_scope = saved_super;
+                        self.pop_stmt_temps(s);
+                        return res;
                     }
                 }
-                self.super_scope = saved_super;
-                self.pop_stmt_temps(s);
-                return res;
             }
+        }
+        // `let (.., fut, ..) = &[mut] r;` where `r` is already `&[mut] T` and `padj >= 2` peels both refs:
+        // cancel the outer `E_REF` against the first builtin `padj` peel so `r.TOP` and `r.INNER` stay split
+        // instead of merging through a temporary `&[mut] (&[mut] T)` reference (e.g. `tokio::join!`).
+        if els.is_none()
+            && self.kind(init) == k::E_REF
+            && self.fl(init) & k::F_REF_RAW == 0
+            && !self.k.has_adj.get(init as usize).copied().unwrap_or(false)
+            && self.tb.padj.get(&pat).copied().unwrap_or(0) >= 2
+            && self.tb.pderef.get(&pat).copied().unwrap_or(0) & 1 == 0
+            && let Some(&inner) = self.kids(init).first()
+            && matches!(self.cx.tys.kind(self.nty(inner)), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
+        {
+            let is_mut = self.fl(init) & k::F_REF_MUT != 0;
+            let o = match self.adj(inner) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.let_init = saved_init;
+                    self.super_scope = saved_super;
+                    self.pop_stmt_temps(s);
+                    return Err(e);
+                }
+            };
+            self.let_init = saved_init;
+            if is_mut && let crate::build::OpK::P(ref p) = o.k {
+                self.check_mutable(p, init, true);
+            }
+            let r = self.bind_pat_skip_ref(pat, o, true, if is_mut { 2 } else { 1 });
+            self.super_scope = saved_super;
+            self.pop_stmt_temps(s);
+            return r;
         }
         let o = match self.adj(init) {
             Ok(o) => o,
@@ -331,16 +397,127 @@ impl B<'_, '_> {
         Ok(Op::val(r, ty))
     }
 
+    /// Whether `pat` can be bound element-wise against a `len`-element tuple scrutinee (`PAT_TUPLE` of `len`
+    /// non-rest subpatterns, `PAT_WILD`, `PAT_PAREN`, or `PAT_OR` of such patterns).
+    fn can_bind_tuple_pat(&self, pat: u32, len: usize) -> bool {
+        if self.tb.padj.contains_key(&pat) {
+            return false;
+        }
+        match self.kind(pat) {
+            k::PAT_WILD => true,
+            k::PAT_PAREN => self.first_pat(pat).is_some_and(|c| self.can_bind_tuple_pat(c, len)),
+            k::PAT_TUPLE => {
+                let pk = self.kids(pat);
+                pk.len() == len && pk.iter().all(|&c| self.kind(c) != k::PAT_REST)
+            }
+            k::PAT_OR => self
+                .kids(pat)
+                .iter()
+                .filter(|&&c| crate::build::is_pat(self.kind(c)))
+                .all(|&a| self.can_bind_tuple_pat(a, len)),
+            _ => false,
+        }
+    }
+
+    fn bind_tuple_pat(&mut self, pat: u32, ops: &[Op], declare: bool, may_move: bool) -> Result<(), Gave> {
+        match self.kind(pat) {
+            k::PAT_WILD => Ok(()),
+            k::PAT_PAREN => {
+                if let Some(c) = self.first_pat(pat) {
+                    self.bind_tuple_pat(c, ops, declare, may_move)?;
+                }
+                Ok(())
+            }
+            k::PAT_TUPLE => {
+                let pk = self.kids(pat);
+                for (&p, o) in pk.iter().zip(ops.iter()) {
+                    if may_move {
+                        self.bind_pat(p, o.clone(), declare)?;
+                    } else {
+                        self.bind_pat_guard(p, o.clone(), declare)?;
+                    }
+                }
+                Ok(())
+            }
+            k::PAT_OR => {
+                let mut alts = SmallU32::default();
+                for c in self.kids(pat) {
+                    if crate::build::is_pat(self.kind(c)) {
+                        alts.push(c);
+                    }
+                }
+                let join = self.new_block();
+                let head = self.cur;
+                let reach = self.reachable;
+                for (i, &a) in alts.iter().enumerate() {
+                    let b = self.new_block();
+                    self.cur = head;
+                    self.reachable = reach;
+                    self.goto(b);
+                    self.enter(b);
+                    self.bind_tuple_pat(a, ops, declare && i == 0, may_move)?;
+                    self.goto(join);
+                }
+                self.cur = join;
+                self.reachable = reach;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn match_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
         let kids = self.kids(n);
-        let o = self.adj(kids[0])?;
-        self.inspect(&o, n);
         let mut arms = SmallU32::default();
         for &c in &kids[1..] {
             if self.kind(c) == k::ARM {
                 arms.push(c);
             }
         }
+        // `match (e0, e1, ...) { (p0, p1, ...) => ... }`: keep each tuple element's loans separate instead of
+        // merging them into a single tuple aggregate value (e.g. `match (a.peek(), b.peek()) { (Some(&x), Some(&y)) => ... }`).
+        let scrut = kids[0];
+        let tuple_ops: Option<Vec<Op>> = if self.kind(scrut) == k::E_TUPLE
+            && !self.k.has_adj.get(scrut as usize).copied().unwrap_or(false)
+        {
+            let ek = self.kids(scrut);
+            if !ek.is_empty()
+                && arms.iter().all(|&arm| {
+                    self.kids(arm).first().is_some_and(|&pat| self.can_bind_tuple_pat(pat, ek.len()))
+                })
+            {
+                let mut ops = Vec::with_capacity(ek.len());
+                for &e in &ek {
+                    let eo = self.adj(e)?;
+                    self.inspect(&eo, n);
+                    // Constructing `(e0, e1)` moves/copies each element into a mutable tuple temporary;
+                    // materialize immutable local places as values so `ref mut` bindings in arms do not trigger E0596.
+                    let eo = if let OpK::P(ref p) = eo.k
+                        && let Root::Local(l) = p.root
+                        && !self.ir.locals[l as usize].mutable
+                    {
+                        let ty = eo.ty;
+                        let v = self.consume(eo, e);
+                        Op::val(v, ty)
+                    } else {
+                        eo
+                    };
+                    ops.push(eo);
+                }
+                Some(ops)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let o = if tuple_ops.is_none() {
+            let o = self.adj(scrut)?;
+            self.inspect(&o, n);
+            Some(o)
+        } else {
+            None
+        };
         let r = self.val_for(ty);
         if arms.is_empty() {
             self.unreachable();
@@ -363,14 +540,24 @@ impl B<'_, '_> {
             if has_guard && ak.len() >= 3 {
                 // During a guard, pattern bindings read/borrow without moving out of the scrutinee so a false guard
                 // leaves the scrutinee intact for subsequent arms; the real move happens only when the guard succeeds.
-                self.bind_pat_guard(pat, o.clone(), true)?;
+                if let Some(ref ops) = tuple_ops {
+                    self.bind_tuple_pat(pat, ops, true, false)?;
+                } else {
+                    self.bind_pat_guard(pat, o.as_ref().unwrap().clone(), true)?;
+                }
                 let else_b = self.cond(ak[1])?;
                 if let Some(&next) = blocks.get(i + 1) {
                     self.goto_from(else_b, next);
                 }
-                self.bind_pat(pat, o.clone(), false)?;
+                if let Some(ref ops) = tuple_ops {
+                    self.bind_tuple_pat(pat, ops, false, true)?;
+                } else {
+                    self.bind_pat(pat, o.as_ref().unwrap().clone(), false)?;
+                }
+            } else if let Some(ref ops) = tuple_ops {
+                self.bind_tuple_pat(pat, ops, true, true)?;
             } else {
-                self.bind_pat(pat, o.clone(), true)?;
+                self.bind_pat(pat, o.as_ref().unwrap().clone(), true)?;
             }
             let body = *ak.last().unwrap();
             let v = self.val_node(body)?;
@@ -380,6 +567,103 @@ impl B<'_, '_> {
         }
         self.enter(join);
         Ok(Op::val(r, ty))
+    }
+
+    /// Unwraps a plain single-tail `{ expr }` block (no statements/async/gen/unsafe/const/try).
+    fn unwrap_simple_block(&self, mut n: u32) -> u32 {
+        for _ in 0..4 {
+            if self.kind(n) == k::E_BLOCK
+                && self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) == 0
+                && !self.k.has_adj.get(n as usize).copied().unwrap_or(false)
+            {
+                let ks = self.kids(n);
+                if ks.len() == 1 {
+                    let c = ks[0];
+                    if self.kind(c) == k::STMT_EXPR {
+                        if let Some(&e) = self.kids(c).last() {
+                            n = e;
+                            continue;
+                        }
+                    } else if !matches!(self.kind(c), k::STMT_LET | k::STMT_SEMI | k::LIFETIME) {
+                        n = c;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        n
+    }
+
+    fn can_match_tuple_arms(&self, n: u32, arity: usize) -> bool {
+        let kids = self.kids(n);
+        let mut saw_arm = false;
+        for &c in &kids[1..] {
+            if self.kind(c) != k::ARM {
+                continue;
+            }
+            saw_arm = true;
+            let Some(&body) = self.kids(c).last() else { return false };
+            let inner = self.unwrap_simple_block(body);
+            if self.kind(inner) != k::E_TUPLE
+                || self.k.has_adj.get(inner as usize).copied().unwrap_or(false)
+                || self.kids(inner).len() != arity
+            {
+                return false;
+            }
+        }
+        saw_arm
+    }
+
+    fn match_tuple_expr(&mut self, n: u32, elem_tys: &[u32]) -> Result<Vec<Op>, Gave> {
+        let kids = self.kids(n);
+        let mut arms = SmallU32::default();
+        for &c in &kids[1..] {
+            if self.kind(c) == k::ARM {
+                arms.push(c);
+            }
+        }
+        let o = self.adj(kids[0])?;
+        self.inspect(&o, n);
+        let mut rs = Vec::with_capacity(elem_tys.len());
+        for &et in elem_tys {
+            rs.push(self.val_for(et));
+        }
+        let join = self.new_block();
+        let mut blocks = SmallU32::default();
+        for _ in arms.iter() {
+            blocks.push(self.new_block());
+        }
+        for &b in blocks.iter() {
+            self.goto(b);
+        }
+        for (i, &arm) in arms.iter().enumerate() {
+            self.enter(blocks[i]);
+            self.push_scope();
+            let ak = self.kids(arm);
+            let has_guard = self.fl(arm) & k::F_HAS_GUARD != 0;
+            let pat = ak[0];
+            if has_guard && ak.len() >= 3 {
+                self.bind_pat_guard(pat, o.clone(), true)?;
+                let else_b = self.cond(ak[1])?;
+                if let Some(&next) = blocks.get(i + 1) {
+                    self.goto_from(else_b, next);
+                }
+                self.bind_pat(pat, o.clone(), false)?;
+            } else {
+                self.bind_pat(pat, o.clone(), true)?;
+            }
+            let body = self.unwrap_simple_block(*ak.last().unwrap());
+            let ek = self.kids(body);
+            for (&e, &rv) in ek.iter().zip(rs.iter()) {
+                let v = self.val_node(e)?;
+                self.merge_into(v, rv, e);
+            }
+            self.pop_scope(arm);
+            self.goto(join);
+        }
+        self.enter(join);
+        Ok(rs.into_iter().zip(elem_tys.iter().copied()).map(|(v, t)| Op::val(v, t)).collect())
     }
 
     pub fn loop_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
@@ -415,34 +699,114 @@ impl B<'_, '_> {
             _ => {
                 // `for pat in iter { body }`: the iterator lives through the loop (`next(&mut iter)` each time).
                 let (pat, iter, body) = (kids[0], kids[1], kids[2]);
-                let iter_ty = self.nty(iter);
-                let pty = match self.pexp(pat) { 0 => self.nty(pat), t => t };
-                // Iterating by reference (`&slice`, `&mut vec`) yields `&T`/`&mut T` whose `TOP` is the outer borrow
-                // and `INNER` is `T`'s regions; preserve the two buckets separately so `*elem` does not inherit `TOP`.
-                let ref_iter = matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
-                    && matches!(self.cx.tys.kind(pty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT);
-                let it = self.val_node(iter)?;
-                let iv = self.fold_val(&[it], iter_ty, iter, !ref_iter);
-                self.goto(header);
-                self.enter(header);
-                let item = self.fold_vals(&[iv], pty, n, !ref_iter);
-                let body_b = self.new_block();
-                self.goto(body_b);
-                self.goto(brk);
-                self.enter(body_b);
-                self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
-                self.push_scope();
-                self.bind_pat(pat, item, true)?;
-                self.effect(body)?;
-                self.pop_scope(n);
-                self.goto(header);
-                self.k.exits.pop();
+                if let Some((p0, p1, a, b)) = self.for_zip_pair(pat, iter) {
+                    let (ia, mode_a, ty_a) = self.eval_for_iter(a, p0)?;
+                    let (ib, mode_b, ty_b) = self.eval_for_iter(b, p1)?;
+                    self.goto(header);
+                    self.enter(header);
+                    let item_a = self.yield_for_item(ia, mode_a, ty_a, n);
+                    let item_b = self.yield_for_item(ib, mode_b, ty_b, n);
+                    let body_b = self.new_block();
+                    self.goto(body_b);
+                    self.goto(brk);
+                    self.enter(body_b);
+                    self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
+                    self.push_scope();
+                    self.bind_pat(p0, item_a, true)?;
+                    self.bind_pat(p1, item_b, true)?;
+                    self.effect(body)?;
+                    self.pop_scope(n);
+                    self.goto(header);
+                    self.k.exits.pop();
+                } else {
+                    let (iv, mode, pty) = self.eval_for_iter(iter, pat)?;
+                    self.goto(header);
+                    self.enter(header);
+                    let item = self.yield_for_item(iv, mode, pty, n);
+                    let body_b = self.new_block();
+                    self.goto(body_b);
+                    self.goto(brk);
+                    self.enter(body_b);
+                    self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
+                    self.push_scope();
+                    self.bind_pat(pat, item, true)?;
+                    self.effect(body)?;
+                    self.pop_scope(n);
+                    self.goto(header);
+                    self.k.exits.pop();
+                }
             }
         }
         self.unreachable();
         self.cur = brk;
         self.reachable = true;
         Ok(Op::val(r, ty))
+    }
+
+    /// Detects `for (p0, p1) in iter::zip(a, b)` or `for (p0, p1) in a.zip(b)` so `p0` and `p1` do not merge loans.
+    fn for_zip_pair(&self, pat: u32, iter: u32) -> Option<(u32, u32, u32, u32)> {
+        if self.kind(pat) != k::PAT_TUPLE || self.tb.padj.contains_key(&pat) {
+            return None;
+        }
+        let pk = self.kids(pat);
+        if pk.len() != 2 || pk.iter().any(|&p| self.kind(p) == k::PAT_REST) {
+            return None;
+        }
+        if self.k.has_adj.get(iter as usize).copied().unwrap_or(false) {
+            return None;
+        }
+        let ik = self.kids(iter);
+        match self.kind(iter) {
+            k::E_CALL if ik.len() == 3 => {
+                let (def, ctor) = self.call_callee(iter, ik[0], true);
+                if !ctor && def.is_some_and(|d| self.shared.is_zip_fn(self.cx, d)) {
+                    return Some((pk[0], pk[1], ik[1], ik[2]));
+                }
+            }
+            k::E_METHOD if ik.len() == 3 => {
+                if self.tb.callee.get(&iter).is_some_and(|&(d, _)| self.shared.is_zip_fn(self.cx, d)) {
+                    return Some((pk[0], pk[1], ik[0], ik[2]));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn eval_for_iter(&mut self, iter: u32, pat: u32) -> Result<(u32, u8, u32), Gave> {
+        let iter_ty = self.nty(iter);
+        let pty = match self.pexp(pat) { 0 => self.nty(pat), t => t };
+        let ref_iter = matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
+            && matches!(self.cx.tys.kind(pty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT);
+        let it = self.val_node(iter)?;
+        let split_iter = !ref_iter && (self.shared.is_split_iter_adapter(self.cx, iter_ty) || self.is_split_iter_val(it));
+        let inner_only_iter = !ref_iter
+            && !split_iter
+            && self.cx.tys.kind(iter_ty) == concorde_ty::consts::tk::ADT
+            && self.shared.iter_adt_inner_only(self.cx, self.cx.tys.ent(iter_ty)[1]);
+        let iv = self.fold_val(&[it], iter_ty, iter, false);
+        let mode = if split_iter { 1 } else if inner_only_iter { 2 } else { 0 };
+        Ok((iv, mode, pty))
+    }
+
+    fn yield_for_item(&mut self, iv: u32, mode: u8, pty: u32, n: u32) -> Op {
+        match mode {
+            1 => {
+                let v = self.val_for(pty);
+                self.def_val(v, n);
+                self.use_val(iv, n);
+                self.flow(iv, crate::sig::TOP, v, crate::sig::TOP);
+                Op::val(v, pty)
+            }
+            2 => {
+                let v = self.val_for(pty);
+                self.def_val(v, n);
+                self.use_val(iv, n);
+                self.flow(iv, crate::sig::INNER, v, crate::sig::ALL);
+                Op::val(v, pty)
+            }
+            _ => self.fold_vals(&[iv], pty, n, false),
+        }
     }
 
     pub fn jump_expr(&mut self, n: u32) -> Result<(), Gave> {

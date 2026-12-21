@@ -751,8 +751,9 @@ impl Fx<'_, '_, '_> {
         let mark = self.temps.len();
         let g0 = self.scopes.last().unwrap().len();
         let (ok, no) = (self.b.new_block(), self.b.new_block());
+        let is_let = self.has_let(g);
         let ext = std::mem::replace(&mut self.extending, false);
-        let r = self.cond_jump(g, ok, no);
+        let r = if is_let { self.cond_jump_let(g, ok, no, true) } else { self.cond_jump(g, ok, no) };
         self.extending = ext;
         r?;
         let ents = self.temps[mark..].to_vec();
@@ -760,13 +761,15 @@ impl Fx<'_, '_, '_> {
         for root in std::mem::take(&mut self.guard_aliased) {
             self.locals.remove(&root);
         }
-        let mut bound: Vec<_> = self.scopes.last().unwrap()[g0..].iter().chain(&ents).copied().collect();
-        bound.sort_by_key(|e| e.seq);
         self.b.place(no);
-        self.drop_ents(&bound)?;
+        if !is_let {
+            let mut bound: Vec<_> = self.scopes.last().unwrap()[g0..].iter().chain(&ents).copied().collect();
+            bound.sort_by_key(|e| e.seq);
+            self.drop_ents(&bound)?;
+        }
         self.goto(next);
         self.b.place(ok);
-        if self.has_let(g) {
+        if is_let {
             // Each `let` of a chain is a scope of its own: its bindings, then its scrutinee's temporaries, the last
             // `let`'s first (creation order, newest first), as in an `if let` chain.
             let s = self.scopes.last_mut().unwrap();

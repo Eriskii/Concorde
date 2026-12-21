@@ -54,6 +54,10 @@ impl Expander {
                             root = cur;
                             cur = a.parent[cur as usize];
                         }
+                        _ if self.exp_of.contains_key(&cur) => {
+                            root = cur;
+                            cur = a.parent[cur as usize];
+                        }
                         _ => {
                             in_root = false;
                             break;

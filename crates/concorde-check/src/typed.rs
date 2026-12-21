@@ -293,6 +293,7 @@ impl Chk<'_> {
     }
 
     fn typed_with_verdicts_inner(&mut self, clone_bodies: bool, with_verdicts: bool) -> (Vec<TypedBody>, Vec<Verdict>) {
+        self.inf.compress_all(&self.s.tcx);
         // Closure upvar tuples, inner closures first.
         let mut map = std::mem::take(&mut self.scratch_tmp.cc_map);
         let mut memo = std::mem::take(&mut self.scratch_tmp.cc_memo);
@@ -473,11 +474,13 @@ impl Chk<'_> {
                     tb.pexp[l] = self.finalize_ty(bi, &mut vr, &mut cc, has_cc, pexp_g);
                 }
             }
-            tb.params = if !has_cc {
-                std::mem::take(&mut self.bi[bi].params)
+            let ps = std::mem::take(&mut self.bi[bi].params);
+            let params_need_finalize =
+                has_cc || ps.iter().any(|&t| self.s.tcx.arg_flags(t) & tf::HAS_INFER != 0);
+            tb.params = if !params_need_finalize {
+                ps
             } else {
-                let ps = std::mem::take(&mut self.bi[bi].params);
-                ps.into_iter().map(|t| cc.complete(&mut self.s.tcx, t)).collect()
+                ps.into_iter().map(|t| self.finalize_ty(bi, &mut vr, &mut cc, has_cc, t)).collect()
             };
             let ret = self.bi[bi].ret;
             tb.ret = self.finalize_ty(bi, &mut vr, &mut cc, has_cc, ret);

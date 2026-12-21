@@ -83,6 +83,61 @@ impl Slots {
 /// Packs `carries` (bits `0..2`) and parameter-free `is_copy` (bits `2..4`) into `type_bits` (`AtomicU8` per type),
 /// `self_ref` (bits `0..2`) and `#[rustc_promotable]` (bits `2..4`) into `def_bits` (`AtomicU8` per def), and
 /// 64-stripe shared callee signatures `sigs`, cutting per-worker parsing and page faults across threads.
+/// Summary of which captures/parameters of a closure body flow into its return value (`ret_val`).
+#[derive(Clone, Default)]
+pub struct ClosureSummary {
+    /// Per capture index in `tb.closures[ci].caps`:
+    /// - bit 0 (`1`): a borrow of the capture local inside the closure body reaches `ret_val`
+    /// - bit 1 (`2`): the capture local's `TOP` slot reaches `ret_val`
+    /// - bit 2 (`4`): the capture local's `INNER` slot reaches `ret_val`
+    pub cap_mask: Vec<u8>,
+    /// When the closure returns a split-bucket iterator adapter (`Filter`/`Map`/etc.) or a reference (`&T`/`&mut T`),
+    /// per-capture mask reaching `ret_val.TOP` only.
+    pub item_cap_mask: Vec<u8>,
+    /// When the closure returns a reference (`&T`/`&mut T`), per-capture mask reaching `ret_val.INNER` only.
+    pub ret_inner_cap_mask: Vec<u8>,
+    /// Bitmask of non-capture closure parameter (`PARAM`) flows reaching `ret_val`:
+    /// - bit 0 (`1`): a borrow of a parameter local reaches `ret_val`
+    /// - bit 1 (`2`): a parameter's `TOP` slot reaches `ret_val`
+    /// - bit 2 (`4`): a parameter's `INNER` slot reaches `ret_val`
+    pub param_mask: u8,
+    /// False if `build_closure` gave up (callers fall back conservatively to `ALL -> ALL`).
+    pub known: bool,
+}
+
+struct PredIterAdts {
+    /// Predicate/observer iterator adapters (`Filter<I, P>`, `TakeWhile<I, P>`, `SkipWhile<I, P>`, `Inspect<I, F>`)
+    /// whose `Item` comes strictly from `I` (`TOP`) while the closure `P`/`F` lives in `INNER`.
+    pred: [u32; 4],
+    /// Mapping iterator adapters (`Map<I, F>`, `FilterMap<I, F>`, `FlatMap<I, F>`, `MapWhile<I, F>`)
+    /// whose `Item` comes from `I` (if the closure param escapes) plus `F`'s return-value loans (`F.TOP`),
+    /// while `F`'s non-escaping captures stay in `INNER`.
+    map: [u32; 4],
+    /// Transparent single-iterator wrappers (`Take<I>`, `Skip<I>`, `StepBy<I>`, `Enumerate<I>`, `Rev<I>`, `Fuse<I>`,
+    /// `Peekable<I>`, `Cycle<I>`) that preserve `I`'s `TOP`/`INNER` split.
+    wrap: [u32; 8],
+    /// Reference-stripping adapters (`Cloned<I>`, `Copied<I>`) whose `Item = T` comes strictly from `I.INNER`
+    /// while `I.TOP` (the outer `&` borrow) stays in `INNER`.
+    deref_item: [u32; 2],
+    /// `Iterator`/`Peekable` consumer methods (`&mut self`) whose return value reads only `Item` (`TOP`).
+    mut_item_consumers: [u32; 12],
+    /// `Iterator` consumer methods (by-value `self`) whose return value reads only `Item` (`TOP`).
+    val_item_consumers: [u32; 12],
+    /// `iter::zip` and `Iterator::zip` defs (for element-wise `for (a, b) in zip(...)` destructuring).
+    zip_fns: [u32; 2],
+    /// `alloc::vec::Vec::push`, `as_slice`, `as_mut_slice`, and `Vec` ADT def (for preserving ref-elem `TOP`/`INNER`).
+    vec_push: u32,
+    vec_as_slice: [u32; 2],
+    vec_adt: u32,
+    flat_map_adt: u32,
+    option_map: u32,
+    /// `alloc::slice::<impl [T]>::concat` and `join` (clone inner `T` out of `&[&[T]]` / `&[&str]`).
+    slice_concat: [u32; 2],
+    /// `core::pin::Pin::{as_ref, as_mut}` (reborrows `Pin<&[mut] T>` as `Pin<&[mut] T>` whose `Target` is `T`,
+    /// never the outer pointer lifetime `'p` in `TOP`).
+    pin_as_ref: [u32; 2],
+}
+
 pub struct SharedCache {
     ents_ptr: usize,
     ents_len: usize,
@@ -99,6 +154,12 @@ pub struct SharedCache {
     pin_adt: OnceLock<Option<u32>>,
     use_cloned_trait: OnceLock<Option<u32>>,
     use_cloned_adts: OnceLock<FxMap<u32, ()>>,
+    deref_trait: OnceLock<Option<(u32, u32)>>,
+    deref_inner_only: Mutex<FxMap<u32, bool>>,
+    iter_trait: OnceLock<Option<(u32, u32)>>,
+    iter_inner_only: Mutex<FxMap<u32, bool>>,
+    pred_iter_adts: OnceLock<PredIterAdts>,
+    struct_fields: Mutex<FxMap<u32, Option<Arc<[u8]>>>>,
 }
 
 static SHARED_CACHE: Mutex<Option<Arc<SharedCache>>> = Mutex::new(None);
@@ -131,6 +192,12 @@ impl SharedCache {
             pin_adt: OnceLock::new(),
             use_cloned_trait: OnceLock::new(),
             use_cloned_adts: OnceLock::new(),
+            deref_trait: OnceLock::new(),
+            deref_inner_only: Mutex::new(FxMap::default()),
+            iter_trait: OnceLock::new(),
+            iter_inner_only: Mutex::new(FxMap::default()),
+            pred_iter_adts: OnceLock::new(),
+            struct_fields: Mutex::new(FxMap::default()),
         }
     }
 
@@ -323,6 +390,373 @@ impl SharedCache {
             }
             m
         })
+    }
+
+    fn pred_iter_adts(&self, cx: &Cx<'_>) -> &PredIterAdts {
+        self.pred_iter_adts.get_or_init(|| {
+            let def = |p: &str| cx.f.def(p).unwrap_or(u32::MAX);
+            let vec_adt = def("alloc::vec::Vec");
+            let peekable_adt = def("core::iter::adapters::peekable::Peekable");
+            let option_adt = def("core::option::Option");
+            let pin_adt = def("core::pin::Pin");
+            let sym = |name: &str| cx.f.syms.iter().position(|s| s == name).map(|i| i as u32);
+            let inherent = |adt: u32, name: &str| -> u32 {
+                if adt == u32::MAX {
+                    return u32::MAX;
+                }
+                let Some(s) = sym(name) else { return u32::MAX };
+                let key = concorde_ty::solve_cpu::world::NS_VALUE | (s & 0x7FFF_FFFF);
+                for imp in &cx.w.impls {
+                    if imp.trait_def == concorde_ty::consts::NONE
+                        && let Some(&e) = cx.tys.ents.get(imp.self_ty as usize)
+                        && e[0] == tk::ADT
+                        && e[1] == adt
+                        && let Some(&m) = cx.w.assoc.get(&(imp.def, key))
+                    {
+                        return m;
+                    }
+                }
+                u32::MAX
+            };
+            let inherent_slice = |name: &str| -> u32 {
+                let Some(s) = sym(name) else { return u32::MAX };
+                let key = concorde_ty::solve_cpu::world::NS_VALUE | (s & 0x7FFF_FFFF);
+                for imp in &cx.w.impls {
+                    if imp.trait_def == concorde_ty::consts::NONE
+                        && let Some(&e) = cx.tys.ents.get(imp.self_ty as usize)
+                        && e[0] == tk::SLICE
+                        && let Some(&m) = cx.w.assoc.get(&(imp.def, key))
+                    {
+                        return m;
+                    }
+                }
+                u32::MAX
+            };
+            PredIterAdts {
+                pred: [
+                    def("core::iter::adapters::filter::Filter"),
+                    def("core::iter::adapters::take_while::TakeWhile"),
+                    def("core::iter::adapters::skip_while::SkipWhile"),
+                    def("core::iter::adapters::inspect::Inspect"),
+                ],
+                map: [
+                    def("core::iter::adapters::map::Map"),
+                    def("core::iter::adapters::filter_map::FilterMap"),
+                    def("core::iter::adapters::flatten::FlatMap"),
+                    def("core::iter::adapters::map_while::MapWhile"),
+                ],
+                wrap: [
+                    def("core::iter::adapters::take::Take"),
+                    def("core::iter::adapters::skip::Skip"),
+                    def("core::iter::adapters::step_by::StepBy"),
+                    def("core::iter::adapters::enumerate::Enumerate"),
+                    def("core::iter::adapters::rev::Rev"),
+                    def("core::iter::adapters::fuse::Fuse"),
+                    peekable_adt,
+                    def("core::iter::adapters::cycle::Cycle"),
+                ],
+                deref_item: [
+                    def("core::iter::adapters::cloned::Cloned"),
+                    def("core::iter::adapters::copied::Copied"),
+                ],
+                mut_item_consumers: [
+                    def("core::iter::traits::iterator::Iterator::next"),
+                    def("core::iter::traits::iterator::Iterator::try_collect"),
+                    def("core::iter::traits::iterator::Iterator::find"),
+                    def("core::iter::traits::iterator::Iterator::find_map"),
+                    def("core::iter::traits::iterator::Iterator::try_find"),
+                    def("core::iter::traits::iterator::Iterator::nth"),
+                    def("core::iter::traits::iterator::Iterator::try_fold"),
+                    def("core::iter::traits::iterator::Iterator::try_for_each"),
+                    inherent(peekable_adt, "peek"),
+                    inherent(peekable_adt, "peek_mut"),
+                    inherent(peekable_adt, "next_if"),
+                    inherent(peekable_adt, "next_if_eq"),
+                ],
+                val_item_consumers: [
+                    def("core::iter::traits::iterator::Iterator::collect"),
+                    def("core::iter::traits::iterator::Iterator::last"),
+                    def("core::iter::traits::iterator::Iterator::min"),
+                    def("core::iter::traits::iterator::Iterator::max"),
+                    def("core::iter::traits::iterator::Iterator::min_by"),
+                    def("core::iter::traits::iterator::Iterator::max_by"),
+                    def("core::iter::traits::iterator::Iterator::min_by_key"),
+                    def("core::iter::traits::iterator::Iterator::max_by_key"),
+                    def("core::iter::traits::iterator::Iterator::fold"),
+                    def("core::iter::traits::iterator::Iterator::reduce"),
+                    def("core::iter::traits::iterator::Iterator::try_reduce"),
+                    def("core::iter::traits::iterator::Iterator::partition"),
+                ],
+                zip_fns: [
+                    def("core::iter::adapters::zip::zip"),
+                    def("core::iter::traits::iterator::Iterator::zip"),
+                ],
+                vec_push: inherent(vec_adt, "push"),
+                vec_as_slice: [
+                    inherent(vec_adt, "as_slice"),
+                    inherent(vec_adt, "as_mut_slice"),
+                ],
+                vec_adt,
+                flat_map_adt: def("core::iter::adapters::flatten::FlatMap"),
+                option_map: inherent(option_adt, "map"),
+                slice_concat: [inherent_slice("concat"), inherent_slice("join")],
+                pin_as_ref: [inherent(pin_adt, "as_ref"), inherent(pin_adt, "as_mut")],
+            }
+        })
+    }
+
+    #[inline]
+    pub fn is_pin_as_ref(&self, cx: &Cx<'_>, d: u32) -> bool {
+        d != u32::MAX && self.pred_iter_adts(cx).pin_as_ref.contains(&d)
+    }
+
+    #[inline]
+    pub fn is_slice_concat(&self, cx: &Cx<'_>, d: u32) -> bool {
+        d != u32::MAX && self.pred_iter_adts(cx).slice_concat.contains(&d)
+    }
+
+    /// For a `&[mut] self` method on `impl<P> OuterAdt<P>` returning `P::Assoc` (e.g. `UnificationTable::new_key -> S::Key`),
+    /// checks whether concrete `recv_ty = OuterAdt<InnerAdt<Args...>>` has a trait impl on `InnerAdt` where `type Assoc = T_pos`
+    /// selects a concrete arg `Args[pos]` containing no `&`/`&mut`/`dyn`/`closure`, while another arg of `InnerAdt` IS `&`/`&mut`.
+    pub fn assoc_ty_param_drops_refs(&self, cx: &Cx<'_>, recv_ty: u32, assoc_sym: u32) -> bool {
+        if !cx.tys.ok(recv_ty) {
+            return false;
+        }
+        let oe = cx.tys.ent(recv_ty);
+        if oe[0] != tk::ADT {
+            return false;
+        }
+        let oargs = cx.tys.list(oe[2]);
+        if oargs.len() != 1 || !cx.tys.ok(oargs[0]) {
+            return false;
+        }
+        let ie = cx.tys.ent(oargs[0]);
+        if ie[0] != tk::ADT {
+            return false;
+        }
+        let inner_adt = ie[1];
+        let iargs = cx.tys.list(ie[2]);
+        if !iargs.iter().any(|&a| {
+            a & concorde_ty::consts::CONST_TAG == 0
+                && cx.tys.ok(a)
+                && matches!(cx.tys.kind(a), tk::REF | tk::REF_MUT)
+        }) {
+            return false;
+        }
+        let key = concorde_ty::solve_cpu::world::NS_TYPE | (assoc_sym & 0x7FFF_FFFF);
+        let mut chosen_pos = None;
+        for imp in &cx.w.impls {
+            if imp.trait_def == concorde_ty::consts::NONE {
+                continue;
+            }
+            if let Some(&se) = cx.tys.ents.get(imp.self_ty as usize)
+                && se[0] == tk::ADT
+                && se[1] == inner_adt
+                && let Some(&assoc_def) = cx.w.assoc.get(&(imp.def, key))
+            {
+                let impl_node = cx.w.defs.get(imp.def as usize).map_or(u32::MAX, |d| d.node);
+                let assoc_node = cx.w.defs.get(assoc_def as usize).map_or(u32::MAX, |d| d.node);
+                if let Some(pos) = crate::sig::assoc_ty_param_index(cx.ar, impl_node, assoc_node) {
+                    chosen_pos = Some(pos);
+                    break;
+                }
+            }
+        }
+        let Some(pos) = chosen_pos else { return false };
+        let Some(&chosen_arg) = iargs.get(pos) else { return false };
+        if chosen_arg & concorde_ty::consts::CONST_TAG != 0 || !cx.tys.ok(chosen_arg) {
+            return false;
+        }
+        fn ty_has_ref(cx: &Cx<'_>, t: u32, depth: u32) -> bool {
+            if depth > 16 || !cx.tys.ok(t) {
+                return true;
+            }
+            let e = cx.tys.ent(t);
+            match e[0] {
+                tk::REF | tk::REF_MUT | tk::DYN | tk::CLOSURE => true,
+                tk::ARRAY | tk::SLICE => ty_has_ref(cx, e[1], depth + 1),
+                tk::TUPLE => cx.tys.list(e[1]).iter().any(|&a| ty_has_ref(cx, a, depth + 1)),
+                tk::ADT => cx.tys.list(e[2]).iter().any(|&a| a & concorde_ty::consts::CONST_TAG == 0 && ty_has_ref(cx, a, depth + 1)),
+                _ => false,
+            }
+        }
+        !ty_has_ref(cx, chosen_arg, 0)
+    }
+
+    #[inline]
+    pub fn is_option_map(&self, cx: &Cx<'_>, d: u32) -> bool {
+        let m = self.pred_iter_adts(cx).option_map;
+        m != u32::MAX && d == m
+    }
+
+    #[inline]
+    pub fn is_zip_fn(&self, cx: &Cx<'_>, d: u32) -> bool {
+        d != u32::MAX && self.pred_iter_adts(cx).zip_fns.contains(&d)
+    }
+
+    #[inline]
+    pub fn is_vec_push(&self, cx: &Cx<'_>, d: u32) -> bool {
+        let p = self.pred_iter_adts(cx).vec_push;
+        p != u32::MAX && d == p
+    }
+
+    #[inline]
+    pub fn is_vec_as_slice(&self, cx: &Cx<'_>, d: u32) -> bool {
+        d != u32::MAX && self.pred_iter_adts(cx).vec_as_slice.contains(&d)
+    }
+
+    #[inline]
+    pub fn is_vec_adt(&self, cx: &Cx<'_>, adt: u32) -> bool {
+        let v = self.pred_iter_adts(cx).vec_adt;
+        v != u32::MAX && adt == v
+    }
+
+    #[inline]
+    pub fn is_flat_map_ty(&self, cx: &Cx<'_>, t: u32) -> bool {
+        if !cx.tys.ok(t) {
+            return false;
+        }
+        let e = cx.tys.ent(t);
+        let fm = self.pred_iter_adts(cx).flat_map_adt;
+        e[0] == tk::ADT && fm != u32::MAX && e[1] == fm
+    }
+
+    #[inline]
+    pub fn is_deref_item_iter(&self, cx: &Cx<'_>, t: u32) -> bool {
+        if !cx.tys.ok(t) {
+            return false;
+        }
+        let e = cx.tys.ent(t);
+        e[0] == tk::ADT && self.pred_iter_adts(cx).deref_item.contains(&e[1])
+    }
+
+    #[inline]
+    pub fn is_mut_iter_item_consumer(&self, cx: &Cx<'_>, d: u32) -> bool {
+        d != u32::MAX && self.pred_iter_adts(cx).mut_item_consumers.contains(&d)
+    }
+
+    #[inline]
+    pub fn is_val_iter_item_consumer(&self, cx: &Cx<'_>, d: u32) -> bool {
+        d != u32::MAX && self.pred_iter_adts(cx).val_item_consumers.contains(&d)
+    }
+
+    /// Whether `impl Trait for Adt<'a, Rest...>` has an associated type (`Deref::Target` or `Iterator::Item`)
+    /// that never mentions the leading borrow lifetime `'a`.
+    fn assoc_ty_adt_inner_only(cx: &Cx<'_>, trait_and_assoc: Option<(u32, u32)>, adt: u32) -> bool {
+        let Some((tr, assoc_item)) = trait_and_assoc else { return false };
+        let Some(&seg) = cx.w.tseg.get(tr as usize) else { return false };
+        if seg[0] >= seg[2] || (seg[2] as usize) > cx.w.tent.len() {
+            return false;
+        }
+        for entry in &cx.w.tent[seg[0] as usize..seg[2] as usize] {
+            let imp = &cx.w.impls[entry[2] as usize];
+            if let Some(&e) = cx.tys.ents.get(imp.self_ty as usize)
+                && e[0] == tk::ADT
+                && e[1] == adt
+                && let Some(assoc_def) = cx.w.assoc_like(imp.def, assoc_item)
+            {
+                let impl_node = cx.w.defs.get(imp.def as usize).map_or(u32::MAX, |d| d.node);
+                let assoc_node = cx.w.defs.get(assoc_def as usize).map_or(u32::MAX, |d| d.node);
+                if crate::sig::assoc_ty_impl_inner_only(cx.ar, impl_node, assoc_node) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `impl Deref for Adt<'a, Rest...>` has a `Target` that never mentions `'a` (e.g. `Ref`, `MutexGuard`,
+    /// `LockGuard`, `Builder<'a, 'll, 'tcx>`), so `*guard` exposes only `guard.INNER` while `t.TOP` keeps `guard` borrowed.
+    pub fn deref_adt_inner_only(&self, cx: &Cx<'_>, adt: u32) -> bool {
+        if let Some(&hit) = self.deref_inner_only.lock().unwrap_or_else(|e| e.into_inner()).get(&adt) {
+            return hit;
+        }
+        let tr = *self.deref_trait.get_or_init(|| {
+            Some((cx.f.def("core::ops::deref::Deref")?, cx.f.def("core::ops::deref::Deref::Target")?))
+        });
+        let res = Self::assoc_ty_adt_inner_only(cx, tr, adt);
+        self.deref_inner_only.lock().unwrap_or_else(|e| e.into_inner()).insert(adt, res);
+        res
+    }
+
+    /// Whether `impl Iterator for Adt<'a, Rest...>` has an `Item` that never mentions `'a` (e.g. `Vec::Drain<'a, T>`),
+    /// so iterating yields only `INNER` (`T`) without `'a` (`&mut vec`).
+    pub fn iter_adt_inner_only(&self, cx: &Cx<'_>, adt: u32) -> bool {
+        if let Some(&hit) = self.iter_inner_only.lock().unwrap_or_else(|e| e.into_inner()).get(&adt) {
+            return hit;
+        }
+        let tr = *self.iter_trait.get_or_init(|| {
+            Some((
+                cx.f.def("core::iter::traits::iterator::Iterator")?,
+                cx.f.def("core::iter::traits::iterator::Iterator::Item")?,
+            ))
+        });
+        let res = Self::assoc_ty_adt_inner_only(cx, tr, adt);
+        self.iter_inner_only.lock().unwrap_or_else(|e| e.into_inner()).insert(adt, res);
+        res
+    }
+
+    /// If `t` is a predicate/observer adapter (`Filter`/`TakeWhile`/`SkipWhile`/`Inspect`) returns
+    /// `Some((I, false))`; if it is a mapping adapter (`Map`/`FilterMap`/`FlatMap`/`MapWhile`) returns
+    /// `Some((I, true))`.
+    #[inline]
+    pub fn split_iter_inner(&self, cx: &Cx<'_>, t: u32) -> Option<(u32, bool)> {
+        if !cx.tys.ok(t) {
+            return None;
+        }
+        let e = cx.tys.ent(t);
+        if e[0] != tk::ADT {
+            return None;
+        }
+        let adts = self.pred_iter_adts(cx);
+        if adts.pred.contains(&e[1]) {
+            cx.tys.list(e[2]).first().copied().map(|i| (i, false))
+        } else if adts.map.contains(&e[1]) {
+            cx.tys.list(e[2]).first().copied().map(|i| (i, true))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `t` is a split-bucket iterator adapter (`Filter`/`TakeWhile`/`SkipWhile`/`Inspect`/
+    /// `Map`/`FilterMap`/`FlatMap`/`MapWhile`/`Cloned`/`Copied`, possibly wrapped in transparent adapters like
+    /// `Take`, `Skip`, `Enumerate`, `Rev`, `Fuse`, `Peekable`, `StepBy`, `Cycle`) whose `TOP` holds item loans
+    /// and `INNER` holds non-item closure/iterator loans.
+    pub fn is_split_iter_adapter(&self, cx: &Cx<'_>, mut t: u32) -> bool {
+        let adts = self.pred_iter_adts(cx);
+        for _ in 0..8 {
+            if !cx.tys.ok(t) {
+                return false;
+            }
+            let e = cx.tys.ent(t);
+            if e[0] != tk::ADT {
+                return false;
+            }
+            if adts.pred.contains(&e[1]) || adts.map.contains(&e[1]) || adts.deref_item.contains(&e[1]) {
+                return true;
+            }
+            if adts.wrap.contains(&e[1]) {
+                t = cx.tys.list(e[2]).first().copied().unwrap_or(0);
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Cached per-field region bucket masks for multi-region struct `adt` (`sig::struct_field_buckets`).
+    pub fn struct_field_buckets(&self, cx: &Cx<'_>, adt: u32) -> Option<Arc<[u8]>> {
+        if let Some(hit) = self.struct_fields.lock().unwrap_or_else(|e| e.into_inner()).get(&adt) {
+            return hit.clone();
+        }
+        let val = cx
+            .f
+            .fields
+            .get(&adt)
+            .and_then(|fs| crate::sig::struct_field_buckets(cx.ar, cx.w, fs, adt))
+            .map(Arc::<[u8]>::from);
+        self.struct_fields.lock().unwrap_or_else(|e| e.into_inner()).insert(adt, val.clone());
+        val
     }
 }
 
@@ -729,6 +1163,13 @@ fn build_with(
     keep.stmt_marks.clear();
     keep.exits.clear();
     keep.pending.clear();
+    keep.ref_only_top_vals.clear();
+    keep.summarized_vals.clear();
+    keep.split_iter_vals.clear();
+    keep.tuple_inner_only_vals.clear();
+    keep.temp_ref_vals.clear();
+    keep.split_out_vals.clear();
+    keep.split_future_vals.clear();
     if !tb.adj.is_empty() {
         if keep.has_adj.len() < body_len {
             keep.has_adj.resize(body_len, false);
@@ -768,7 +1209,13 @@ fn build_with(
         dbm: 0,
     };
     let r = match closure {
-        Some(ci) => b.closure_body(ci),
+        Some(ci) => {
+            let res = b.closure_body(ci);
+            if res.is_ok() && ci < b.k.closure_summaries.len() {
+                b.k.closure_summaries[ci] = summarize_closure(&b, ci);
+            }
+            res
+        }
         None => b.body(),
     };
     let errors = std::mem::take(&mut b.errors);
@@ -787,6 +1234,186 @@ fn build_with(
     r.map(|_| errors)
 }
 
+/// Computes which captures and parameters of closure `ci` can flow into its `ret_val` via reverse-BFS over `ir.edges`.
+fn summarize_closure(b: &B<'_, '_>, ci: usize) -> ClosureSummary {
+    let cl = &b.tb.closures[ci];
+    let n_caps = cl.caps.len();
+    let rv = b.ir.ret_val;
+    if rv == NONE {
+        return ClosureSummary {
+            cap_mask: vec![0; n_caps],
+            item_cap_mask: vec![],
+            ret_inner_cap_mask: vec![],
+            param_mask: 0,
+            known: true,
+        };
+    }
+    let n_slots = (b.ir.n_vals as usize) * 2;
+    if n_slots == 0 {
+        return ClosureSummary {
+            cap_mask: vec![0; n_caps],
+            item_cap_mask: vec![],
+            ret_inner_cap_mask: vec![],
+            param_mask: 0,
+            known: true,
+        };
+    }
+    // Build reverse adjacency CSR (`to -> from`) over `b.ir.edges`.
+    let mut rev_off = vec![0u32; n_slots + 1];
+    for &(from, to) in &b.ir.edges {
+        if (from as usize) < n_slots && (to as usize) < n_slots {
+            rev_off[to as usize + 1] += 1;
+        }
+    }
+    for i in 0..n_slots {
+        rev_off[i + 1] += rev_off[i];
+    }
+    let total = rev_off[n_slots] as usize;
+    let mut rev_data = vec![0u32; total];
+    let mut cur = rev_off[..n_slots].to_vec();
+    for &(from, to) in &b.ir.edges {
+        if (from as usize) < n_slots && (to as usize) < n_slots {
+            let p = cur[to as usize] as usize;
+            rev_data[p] = from;
+            cur[to as usize] += 1;
+        }
+    }
+    let mut reach = vec![false; n_slots];
+    let mut stack = Vec::with_capacity(16);
+    for s in [Ir::slot(rv, TOP), Ir::slot(rv, INNER)] {
+        if (s as usize) < n_slots && !reach[s as usize] {
+            reach[s as usize] = true;
+            stack.push(s);
+        }
+    }
+    while let Some(s) = stack.pop() {
+        let a = rev_off[s as usize] as usize;
+        let z = rev_off[s as usize + 1] as usize;
+        for &pred in &rev_data[a..z] {
+            if !reach[pred as usize] {
+                reach[pred as usize] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    // Check which locals have a loan whose slot reaches `ret_val`.
+    // For parameters, reborrows through a leading shared reference (`&*param` / `&**param`) do not borrow
+    // the parameter's own stack slot; their lifetimes are tracked through `param.TOP` / `param.INNER`.
+    let mut local_loan_reaches = vec![false; b.ir.locals.len()];
+    let mut param_own_loan_reaches = vec![false; b.ir.locals.len()];
+    for l in &b.ir.loans {
+        if (l.slot as usize) < n_slots
+            && reach[l.slot as usize]
+            && let place = &b.ir.places[l.place as usize]
+            && let Root::Local(loc) = place.root
+            && (loc as usize) < local_loan_reaches.len()
+        {
+            local_loan_reaches[loc as usize] = true;
+            if !matches!(place.projs.first(), Some(Proj::Deref(Ptr::Shared))) {
+                param_own_loan_reaches[loc as usize] = true;
+            }
+        }
+    }
+    let mut param_mask = 0u8;
+    for (li, loc) in b.ir.locals.iter().enumerate() {
+        if !loc.param {
+            continue;
+        }
+        if param_own_loan_reaches[li] {
+            param_mask |= 1;
+        }
+        if loc.val != NONE {
+            if (Ir::slot(loc.val, TOP) as usize) < n_slots && reach[Ir::slot(loc.val, TOP) as usize] {
+                param_mask |= 2;
+            }
+            if (Ir::slot(loc.val, INNER) as usize) < n_slots && reach[Ir::slot(loc.val, INNER) as usize] {
+                param_mask |= 4;
+            }
+        }
+    }
+    let mut cap_mask = vec![0u8; n_caps];
+    for (k, cap) in cl.caps.iter().enumerate() {
+        let root = b.alias_root(cap.var);
+        let li = b.k.local_of.get(root as usize).copied().unwrap_or(NONE);
+        if li == NONE || (li as usize) >= b.ir.locals.len() {
+            continue;
+        }
+        let mut m = 0u8;
+        if local_loan_reaches[li as usize] {
+            m |= 1;
+        }
+        let lv = b.ir.locals[li as usize].val;
+        if lv != NONE {
+            if (Ir::slot(lv, TOP) as usize) < n_slots && reach[Ir::slot(lv, TOP) as usize] {
+                m |= 2;
+            }
+            if (Ir::slot(lv, INNER) as usize) < n_slots && reach[Ir::slot(lv, INNER) as usize] {
+                m |= 4;
+            }
+        }
+        cap_mask[k] = m;
+    }
+    let compute_slot_mask = |seed: u32| -> Vec<u8> {
+        let mut r = vec![false; n_slots];
+        let mut st = Vec::with_capacity(16);
+        if (seed as usize) < n_slots {
+            r[seed as usize] = true;
+            st.push(seed);
+            while let Some(s) = st.pop() {
+                let a = rev_off[s as usize] as usize;
+                let z = rev_off[s as usize + 1] as usize;
+                for &pred in &rev_data[a..z] {
+                    if !r[pred as usize] {
+                        r[pred as usize] = true;
+                        st.push(pred);
+                    }
+                }
+            }
+        }
+        let mut lr = vec![false; b.ir.locals.len()];
+        for l in &b.ir.loans {
+            if (l.slot as usize) < n_slots
+                && r[l.slot as usize]
+                && let Root::Local(loc) = b.ir.places[l.place as usize].root
+                && (loc as usize) < lr.len()
+            {
+                lr[loc as usize] = true;
+            }
+        }
+        let mut im = vec![0u8; n_caps];
+        for (k, cap) in cl.caps.iter().enumerate() {
+            let root = b.alias_root(cap.var);
+            let li = b.k.local_of.get(root as usize).copied().unwrap_or(NONE);
+            if li == NONE || (li as usize) >= b.ir.locals.len() {
+                continue;
+            }
+            let mut m = 0u8;
+            if lr[li as usize] {
+                m |= 1;
+            }
+            let lv = b.ir.locals[li as usize].val;
+            if lv != NONE {
+                if (Ir::slot(lv, TOP) as usize) < n_slots && r[Ir::slot(lv, TOP) as usize] {
+                    m |= 2;
+                }
+                if (Ir::slot(lv, INNER) as usize) < n_slots && r[Ir::slot(lv, INNER) as usize] {
+                    m |= 4;
+                }
+            }
+            im[k] = m;
+        }
+        im
+    };
+    let ret_is_ref = matches!(b.cx.tys.kind(cl.ret), tk::REF | tk::REF_MUT);
+    let item_cap_mask = if ret_is_ref || b.shared.is_split_iter_adapter(b.cx, cl.ret) {
+        compute_slot_mask(Ir::slot(rv, TOP))
+    } else {
+        vec![]
+    };
+    let ret_inner_cap_mask = if ret_is_ref { compute_slot_mask(Ir::slot(rv, INNER)) } else { vec![] };
+    ClosureSummary { cap_mask, item_cap_mask, ret_inner_cap_mask, param_mask, known: true }
+}
+
 /// The walk's maps, kept from body to body (cleared, their memory reused).
 #[derive(Default)]
 pub struct Keep {
@@ -801,6 +1428,44 @@ pub struct Keep {
     pub has_adj: Vec<bool>,
     pub path_ix: FxMap<Place, u32>,
     pub closures: FxMap<u32, usize>,
+    pub closure_summaries: Vec<ClosureSummary>,
+    /// Values whose `TOP` bucket comes strictly from `TY_REF` components (`Sig::self_ref_in_ref_only`).
+    pub ref_only_top_vals: Vec<u32>,
+    /// Closure values whose `TOP` bucket holds strictly return-escaping loans (from `ClosureSummary`).
+    pub summarized_vals: Vec<u32>,
+    /// Values whose `TOP` holds iterator `Item` loans and `INNER` holds iterator-only capture loans
+    /// (from `Sig::returns_split_iter` or `PredIterAdts`).
+    pub split_iter_vals: Vec<u32>,
+    /// Tuple values `(val, inner_only_mask)` from `Sig::tuple_inner_only_mask`.
+    pub tuple_inner_only_vals: Vec<(u32, u8)>,
+    /// `(ref_val, temp_adt_val)` for `&[mut] temp` borrowing a multi-region ADT temporary (e.g. `let selcx = &mut SelectionContext::new(&infcx)`).
+    pub temp_ref_vals: Vec<(u32, u32)>,
+    /// Values returned by a call with `Sig::returns_split_out` (both `TOP` and `INNER` populated separately).
+    pub split_out_vals: Vec<u32>,
+    /// Future values whose `TOP` holds 100% of `Output` loans and whose `INNER` holds capture-only loans
+    /// (summarized `async { ... }` blocks, single-bucket `async fn` futures, and pure pass-through combinators
+    /// such as `race`/`or`/`zip` over split futures).
+    pub split_future_vals: Vec<u32>,
+}
+
+/// Controls how `borrow_expr_mode` flows the borrowed place's existing loans into the reference's `INNER` slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BorrowRead {
+    /// Standard borrow: flow both `TOP` and `INNER` of the borrowed place into `t.INNER`.
+    All,
+    /// `&self`/`&mut self` or `&Adt`/`&mut Adt` whose callee/deref never reads `'a` (`TOP`): flow only `INNER`.
+    InnerOnly,
+    /// `&mut self` iterator consumer on a split-bucket iterator (`TOP` = item, `INNER` = iterator-only): flow only `TOP`.
+    TopOnly,
+    /// `&mut closure` coerced to `&mut dyn Fn*` / `&mut impl Fn*`: flow `v.ALL -> t.INNER` and `t.INNER -> v.INNER`
+    /// (never polluting `v.TOP` return-value loans with `v.INNER` captures).
+    ClosureRef,
+    /// `&mut` capture in a closure (`v.ALL -> r.INNER` is strictly one-way): flow `v.ALL -> t.INNER` without
+    /// the self-pollution write-back `t.INNER -> v.ALL`.
+    NoWriteBack,
+    /// `&mut` argument never read as a flow source by the callee: omit `v -> t.INNER` (preventing
+    /// `v.TOP -> t.INNER -> v.INNER` self-pollution) while keeping `t.INNER -> v` write-back.
+    WriteOnly,
 }
 
 impl B<'_, '_> {
@@ -998,16 +1663,134 @@ impl B<'_, '_> {
         }
     }
 
+    /// Whether `t` is an ADT with no lifetime parameters whose first type arg is `&`/`&mut` and whose
+    /// remaining type args (if any, e.g. `E` in `Result<&T, E>`) carry no regions — matching `sig.rs`'s
+    /// split of the wrapped reference's outer lifetime (`TOP`) from its pointee's regions (`INNER`).
+    pub(crate) fn is_single_ref_wrapper_ty(&mut self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        if e[0] != tk::ADT || self.cx.tys.lifetimes.contains_key(&e[1]) {
+            return false;
+        }
+        let args = self.cx.tys.list(e[2]);
+        let Some(&first) = args.first() else { return false };
+        if first & concorde_ty::consts::CONST_TAG != 0
+            || !matches!(self.cx.tys.kind(first), tk::REF | tk::REF_MUT)
+        {
+            return false;
+        }
+        args[1..].iter().all(|&a| {
+            a & concorde_ty::consts::CONST_TAG != 0
+                || !self.carries(a)
+                || (matches!(self.cx.tys.kind(a), tk::REF | tk::REF_MUT)
+                    && self.cx.tys.pointee(a).is_some_and(|p| !self.carries(p)))
+        })
+    }
+
+    /// If `p` projects directly into a field of a multi-region struct, returns its bucket mask from
+    /// `sig::struct_field_buckets` (bit 0 = `TOP`, bit 1 = `INNER`, bit 2 = `outer_ref_top`, bit 4 = `outer_ref_inner`).
+    fn field_bucket_mask(&self, p: &Place, root_ty: u32) -> Option<u8> {
+        let Some(&Proj::Field(idx)) = p.projs.first() else { return None };
+        if idx >= 0x3FFF_FFFF {
+            return None;
+        }
+        let rty = match p.root {
+            Root::Local(l) => self.ir.locals[l as usize].ty,
+            _ => root_ty,
+        };
+        if !self.cx.tys.ok(rty) {
+            return None;
+        }
+        let e = self.cx.tys.ent(rty);
+        if e[0] != tk::ADT {
+            return None;
+        }
+        self.shared.struct_field_buckets(self.cx, e[1]).and_then(|b| b.get(idx as usize).copied())
+    }
+
     /// The slots the value at place `p` holds its loans in: `(top sources, inner sources)`.
-    pub(crate) fn place_slots(&self, p: &Place) -> Slots {
+    pub(crate) fn place_slots(&mut self, p: &Place, root_ty: u32) -> Slots {
         let v = self.root_val(p);
         if v == NONE {
             return Slots { top: [0; 2], n_top: 0, inner: [0; 2], n_inner: 0 };
         }
         let (t, i) = (Ir::slot(v, TOP), Ir::slot(v, INNER));
+        if let Some(mask) = self.field_bucket_mask(p, root_ty) {
+            let has_deref = p.projs[1..].iter().any(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })));
+            match mask {
+                1 => return Slots { top: [t, 0], n_top: 1, inner: [t, 0], n_inner: 1 },
+                2 => return Slots { top: [i, 0], n_top: 1, inner: [i, 0], n_inner: 1 },
+                m if m & 4 != 0 && !has_deref => return Slots { top: [t, 0], n_top: 1, inner: [i, 0], n_inner: 1 },
+                m if m & 4 != 0 && p.projs.len() >= 2 && matches!(p.projs[1], Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })) => {
+                    return Slots { top: [i, 0], n_top: 1, inner: [i, 0], n_inner: 1 };
+                }
+                m if m & 16 != 0 && !has_deref => return Slots { top: [i, 0], n_top: 1, inner: [t, 0], n_inner: 1 },
+                m if m & 16 != 0 && p.projs.len() >= 2 && matches!(p.projs[1], Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })) => {
+                    return Slots { top: [t, 0], n_top: 1, inner: [t, 0], n_inner: 1 };
+                }
+                _ => {}
+            }
+        }
+        // `(*ref_to_temp_adt).field` (e.g. `let selcx = &mut SelectionContext::new(&infcx); selcx.infcx`):
+        // preserve the underlying temporary ADT's `TOP`/`INNER` field split across the outer reference.
+        if p.projs.len() >= 2
+            && matches!(p.projs[0], Proj::Deref(Ptr::Shared | Ptr::Mut))
+            && let Proj::Field(idx) = p.projs[1]
+            && idx < 0x3FFF_FFFF
+            && let Some(tv) = self.temp_ref_val(v)
+        {
+            let rty = match p.root {
+                Root::Local(l) => self.ir.locals[l as usize].ty,
+                _ => root_ty,
+            };
+            if let Some(pty) = self.cx.tys.pointee(rty)
+                && self.cx.tys.ok(pty)
+            {
+                let e = self.cx.tys.ent(pty);
+                if e[0] == tk::ADT
+                    && let Some(mask) =
+                        self.shared.struct_field_buckets(self.cx, e[1]).and_then(|b| b.get(idx as usize).copied())
+                {
+                    let (tt, ti) = (Ir::slot(tv, TOP), Ir::slot(tv, INNER));
+                    let has_deref = p.projs[2..]
+                        .iter()
+                        .any(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })));
+                    match mask {
+                        1 => return Slots { top: [tt, 0], n_top: 1, inner: [tt, 0], n_inner: 1 },
+                        2 => return Slots { top: [ti, 0], n_top: 1, inner: [ti, 0], n_inner: 1 },
+                        m if m & 4 != 0 && !has_deref => {
+                            return Slots { top: [tt, 0], n_top: 1, inner: [ti, 0], n_inner: 1 };
+                        }
+                        m if m & 4 != 0
+                            && p.projs.len() >= 3
+                            && matches!(p.projs[2], Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })) =>
+                        {
+                            return Slots { top: [ti, 0], n_top: 1, inner: [ti, 0], n_inner: 1 };
+                        }
+                        m if m & 16 != 0 && !has_deref => {
+                            return Slots { top: [ti, 0], n_top: 1, inner: [tt, 0], n_inner: 1 };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         match p.projs.iter().position(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. }))) {
             None => Slots { top: [t, 0], n_top: 1, inner: [i, 0], n_inner: 1 },
             Some(0) => Slots { top: [i, 0], n_top: 1, inner: [i, 0], n_inner: 1 },
+            Some(1) if matches!(p.projs[0], Proj::Field(0)) => {
+                let rty = match p.root {
+                    Root::Local(l) => self.ir.locals[l as usize].ty,
+                    _ => root_ty,
+                };
+                if rty != 0 && self.is_single_ref_wrapper_ty(rty) {
+                    Slots { top: [i, 0], n_top: 1, inner: [i, 0], n_inner: 1 }
+                } else {
+                    Slots { top: [t, i], n_top: 2, inner: [t, i], n_inner: 2 }
+                }
+            }
             Some(_) => Slots { top: [t, i], n_top: 2, inner: [t, i], n_inner: 2 },
         }
     }
@@ -1025,6 +1808,106 @@ impl B<'_, '_> {
         match o.k {
             OpK::V(v) => v,
             OpK::P(p) => self.read_place(&p, o.ty, o.root_ty, node, true),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_ref_only_top_val(&self, v: u32) -> bool {
+        v != NONE && !self.k.ref_only_top_vals.is_empty() && self.k.ref_only_top_vals.contains(&v)
+    }
+
+    #[inline]
+    pub(crate) fn is_summarized_val(&self, v: u32) -> bool {
+        v != NONE && !self.k.summarized_vals.is_empty() && self.k.summarized_vals.contains(&v)
+    }
+
+    #[inline]
+    pub(crate) fn is_split_iter_val(&self, v: u32) -> bool {
+        v != NONE && !self.k.split_iter_vals.is_empty() && self.k.split_iter_vals.contains(&v)
+    }
+
+    #[inline]
+    pub(crate) fn tuple_inner_only_mask(&self, v: u32) -> u8 {
+        if v == NONE || self.k.tuple_inner_only_vals.is_empty() {
+            return 0;
+        }
+        self.k.tuple_inner_only_vals.iter().find(|&&(x, _)| x == v).map_or(0, |&(_, m)| m)
+    }
+
+    #[inline]
+    pub(crate) fn temp_ref_val(&self, v: u32) -> Option<u32> {
+        if v == NONE || self.k.temp_ref_vals.is_empty() {
+            return None;
+        }
+        self.k.temp_ref_vals.iter().find(|&&(x, _)| x == v).map(|&(_, tv)| tv)
+    }
+
+    #[inline]
+    pub(crate) fn is_split_out_val(&self, v: u32) -> bool {
+        v != NONE && !self.k.split_out_vals.is_empty() && self.k.split_out_vals.contains(&v)
+    }
+
+    #[inline]
+    pub(crate) fn is_split_future_val(&self, v: u32) -> bool {
+        v != NONE && !self.k.split_future_vals.is_empty() && self.k.split_future_vals.contains(&v)
+    }
+
+    /// Whether `t` is `&T`/`&mut T`, or a tuple with exactly one region-carrying element which is `&T`/`&mut T`
+    /// (e.g. `(u128, &StatementKind<'tcx>)`), or a `Vec` / slice / array of such elements.
+    pub(crate) fn is_ref_elem_ty(&mut self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        match e[0] {
+            tk::REF | tk::REF_MUT => true,
+            tk::TUPLE => {
+                let mut ref_count = 0usize;
+                for &a in self.cx.tys.list(e[1]) {
+                    if matches!(self.cx.tys.kind(a), tk::REF | tk::REF_MUT) {
+                        ref_count += 1;
+                    } else if self.carries(a) {
+                        return false;
+                    }
+                }
+                ref_count == 1
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_ref_elem_seq_ty(&mut self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        match e[0] {
+            tk::ARRAY | tk::SLICE => self.is_ref_elem_ty(e[1]),
+            tk::ADT if self.shared.is_vec_adt(self.cx, e[1]) => {
+                self.cx.tys.list(e[2]).first().copied().is_some_and(|el| self.is_ref_elem_ty(el))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether type `t` syntactically contains a `&` / `&mut` / `dyn` / closure component (at the type-expression
+    /// level, without expanding ADT field definitions). Used with `Sig::self_ref_in_ref_only`.
+    pub(crate) fn has_ref_ty(&self, t: u32, depth: u32) -> bool {
+        if depth > 16 || !self.cx.tys.ok(t) {
+            return true;
+        }
+        let e = self.cx.tys.ent(t);
+        match e[0] {
+            tk::REF | tk::REF_MUT | tk::DYN | tk::CLOSURE => true,
+            tk::ARRAY | tk::SLICE => self.has_ref_ty(e[1], depth + 1),
+            tk::TUPLE => self.cx.tys.list(e[1]).iter().any(|&a| self.has_ref_ty(a, depth + 1)),
+            tk::ADT => self
+                .cx
+                .tys
+                .list(e[2])
+                .iter()
+                .any(|&a| a & concorde_ty::consts::CONST_TAG == 0 && self.has_ref_ty(a, depth + 1)),
+            _ => false,
         }
     }
 
@@ -1048,12 +1931,28 @@ impl B<'_, '_> {
         }
         self.use_root(p, node);
         if v != NONE {
-            let slots = self.place_slots(p);
-            for &s in slots.tops() {
-                self.edge(s, Ir::slot(v, TOP));
-            }
-            for &s in slots.inners() {
-                self.edge(s, Ir::slot(v, INNER));
+            let rv = self.root_val(p);
+            let tuple_inner = matches!(p.projs.first(), Some(&Proj::Field(k)) if k < 8 && (self.tuple_inner_only_mask(rv) & (1u8 << k)) != 0);
+            if tuple_inner
+                || (!p.projs.is_empty() && ty != 0 && self.is_ref_only_top_val(rv) && !self.has_ref_ty(ty, 0))
+            {
+                let i = Ir::slot(rv, INNER);
+                self.edge(i, Ir::slot(v, TOP));
+                self.edge(i, Ir::slot(v, INNER));
+            } else {
+                let slots = self.place_slots(p, root_ty);
+                for &s in slots.tops() {
+                    self.edge(s, Ir::slot(v, TOP));
+                }
+                for &s in slots.inners() {
+                    self.edge(s, Ir::slot(v, INNER));
+                }
+                if p.projs.is_empty() && self.is_split_future_val(rv) {
+                    self.k.split_future_vals.push(v);
+                }
+                if p.projs.is_empty() && self.is_summarized_val(rv) {
+                    self.k.summarized_vals.push(v);
+                }
             }
         }
         v
@@ -1170,6 +2069,29 @@ impl B<'_, '_> {
         self.borrow_expr(None, o, mutable, two_phase, node, check_mut)
     }
 
+    /// Whether `t` is an ADT with multiple region slots (`>= 2` lifetime params, or `>= 1` lifetime param
+    /// plus a region-carrying type arg, e.g. `At<'a, 'tcx>`, `CmResolver<'r, 'ra, 'tcx>`, `OccupiedEntry<'a, T>`).
+    pub(crate) fn is_multi_region_adt(&mut self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        if e[0] != tk::ADT {
+            return false;
+        }
+        let n_lt = self.cx.tys.lifetimes.get(&e[1]).copied().unwrap_or(0);
+        if n_lt >= 2 {
+            return true;
+        }
+        n_lt >= 1
+            && self
+                .cx
+                .tys
+                .list(e[2])
+                .iter()
+                .any(|&a| a & concorde_ty::consts::CONST_TAG == 0 && self.carries(a))
+    }
+
     /// Borrows `o` coming from AST expression `expr_node`: like `borrow`, and for non-promoted temporaries in a
     /// function body, creates a block-extended (`E0515`) or statement-scoped (`E0716`/`E0515`) temporary local.
     pub fn borrow_expr(
@@ -1181,13 +2103,36 @@ impl B<'_, '_> {
         node: u32,
         check_mut: bool,
     ) -> u32 {
+        self.borrow_expr_mode(expr_node, o, mutable, two_phase, node, check_mut, BorrowRead::All)
+    }
+
+    /// Like `borrow_expr`, with explicit `BorrowRead` mode for `t.INNER` flow.
+    pub(crate) fn borrow_expr_mode(
+        &mut self,
+        expr_node: Option<u32>,
+        o: Op,
+        mutable: bool,
+        two_phase: Option<u32>,
+        node: u32,
+        check_mut: bool,
+        read: BorrowRead,
+    ) -> u32 {
         let t = self.new_val();
         // The reference is made before the loan comes into scope, so the loan's region starts with it.
         self.def_val(t, node);
         match o.k {
             OpK::V(v) => {
                 // A borrow of a temporary: the reference holds what the value holds.
-                self.flow(v, ALL, t, INNER);
+                self.use_val(v, node);
+                match read {
+                    BorrowRead::All | BorrowRead::ClosureRef | BorrowRead::NoWriteBack => self.flow(v, ALL, t, INNER),
+                    BorrowRead::InnerOnly => self.flow(v, INNER, t, INNER),
+                    BorrowRead::TopOnly => self.flow(v, TOP, t, INNER),
+                    BorrowRead::WriteOnly => {}
+                }
+                if v != NONE && self.is_multi_region_adt(o.ty) {
+                    self.k.temp_ref_vals.push((t, v));
+                }
                 if self.is_fn_body && let Some(c) = expr_node {
                     self.maybe_temp_loan(c, o.ty, mutable, two_phase, node, t);
                 }
@@ -1219,7 +2164,17 @@ impl B<'_, '_> {
                 }
                 // A borrow uses the local (its regions must be live where the reference is made).
                 self.use_root(&p, node);
-                self.reborrow_flows(&p, t, mutable);
+                let read = if read == BorrowRead::All
+                    && !p.projs.is_empty()
+                    && o.ty != 0
+                    && self.is_ref_only_top_val(self.root_val(&p))
+                    && !self.has_ref_ty(o.ty, 0)
+                {
+                    BorrowRead::InnerOnly
+                } else {
+                    read
+                };
+                self.reborrow_flows(&p, o.root_ty, t, mutable, read);
             }
         }
         t
@@ -1360,7 +2315,7 @@ impl B<'_, '_> {
     /// through references holds the regions of its supporting prefixes (NLL): the references dereferenced, from the
     /// last one back, stopping after the first shared one. A mutable borrow writes back into where the data's regions
     /// live (invariance).
-    fn reborrow_flows(&mut self, p: &Place, t: u32, mutable: bool) {
+    fn reborrow_flows(&mut self, p: &Place, root_ty: u32, t: u32, mutable: bool, read: BorrowRead) {
         let mut derefs = [0usize; MAX_PROJS];
         let mut n_derefs = 0usize;
         for (i, x) in p.projs.iter().enumerate() {
@@ -1371,28 +2326,76 @@ impl B<'_, '_> {
         }
         if n_derefs == 0 {
             let v = self.root_val(p);
-            self.flow(v, ALL, t, INNER);
-            if mutable {
-                self.flow(t, INNER, v, ALL);
+            let field_mask = self.field_bucket_mask(p, root_ty);
+            let field_sb = match field_mask {
+                Some(1) => Some(TOP),
+                Some(2) => Some(INNER),
+                _ => None,
+            };
+            match read {
+                BorrowRead::WriteOnly if mutable => {
+                    // Callee never reads `t`'s loans as a flow source: omit `v -> t.INNER` so `v.TOP`
+                    // cannot loop through `t.INNER` back into `v.INNER`, while keeping `t.INNER -> v` write-back.
+                    self.flow(t, INNER, v, field_sb.unwrap_or(ALL));
+                }
+                BorrowRead::ClosureRef if mutable => {
+                    self.flow(v, ALL, t, INNER);
+                    self.flow(t, INNER, v, INNER);
+                }
+                BorrowRead::NoWriteBack => {
+                    self.flow(v, field_sb.unwrap_or(ALL), t, INNER);
+                }
+                BorrowRead::TopOnly => {
+                    let sb = field_sb.unwrap_or(TOP);
+                    self.flow(v, sb, t, INNER);
+                    if mutable {
+                        self.flow(t, INNER, v, sb);
+                    }
+                }
+                _ => {
+                    let sb = if let Some(b) = field_sb {
+                        b
+                    } else if read == BorrowRead::InnerOnly {
+                        INNER
+                    } else {
+                        ALL
+                    };
+                    self.flow(v, sb, t, INNER);
+                    if mutable {
+                        self.flow(t, INNER, v, sb);
+                    }
+                }
             }
             return;
         }
         let last = derefs[n_derefs - 1];
-        let slots = self.place_slots(&p.prefix(last));
+        let slots = self.place_slots(&p.prefix(last), root_ty);
         for &s in slots.tops() {
             self.edge(s, Ir::slot(t, TOP));
         }
-        for &s in slots.inners() {
-            self.edge(s, Ir::slot(t, INNER));
+        if read == BorrowRead::InnerOnly
+            && n_derefs == 1
+            && p.projs.len() == 1
+            && let Some(tv) = self.temp_ref_val(self.root_val(p))
+        {
+            let ti = Ir::slot(tv, INNER);
+            self.edge(ti, Ir::slot(t, INNER));
             if mutable {
-                self.edge(Ir::slot(t, INNER), s);
+                self.edge(Ir::slot(t, INNER), ti);
+            }
+        } else {
+            for &s in slots.inners() {
+                self.edge(s, Ir::slot(t, INNER));
+                if mutable {
+                    self.edge(Ir::slot(t, INNER), s);
+                }
             }
         }
         for &d in derefs[..n_derefs].iter().rev() {
             if matches!(p.projs[d], Proj::Deref(Ptr::Shared)) {
                 break;
             }
-            let slots = self.place_slots(&p.prefix(d));
+            let slots = self.place_slots(&p.prefix(d), root_ty);
             for &s in slots.tops() {
                 self.edge(s, Ir::slot(t, TOP));
             }
@@ -1593,6 +2596,7 @@ impl B<'_, '_> {
         // returned lending `CallRefFuture<'_>` is allowed to borrow `self`'s captures); borrow captures
         // (`IMM`/`MUT`/`UNIQUE`) live in the outer frame (initialized at entry, not killed at closure exit).
         let is_async_closure = self.kind(node) == k::E_CLOSURE && self.fl(node) & k::F_ASYNC != 0;
+        let is_move_closure = self.kind(node) == k::E_CLOSURE && self.fl(node) & k::F_MOVE != 0;
         let mut cap_roots: Vec<(u32, bool)> = Vec::new();
         for cap in &self.tb.closures[ci].caps {
             let root = self.alias_root(cap.var);
@@ -1609,10 +2613,25 @@ impl B<'_, '_> {
         for (root, all_by_val) in cap_roots {
             let l = self.local(root);
             let v = self.ir.locals[l as usize].val;
+            let lty = self.ir.locals[l as usize].ty;
             if v != NONE {
                 self.ir.param_vals.push(v);
+                // If an outer `let f = async { ... };` binding was already summarized as a split future,
+                // preserve its `TOP`/`INNER` split when awaited inside a later `async` block capturing `f`.
+                let p = self.tb.body.parent[root as usize];
+                if p != concorde_check::ast::NONE
+                    && self.kind(p) == k::STMT_LET
+                    && let Some(&init) = self.kids(p).last()
+                    && init != root
+                    && self.kind(init) == k::E_BLOCK
+                    && self.fl(init) & k::F_ASYNC != 0
+                    && let Some(&ici) = self.k.closures.get(&init)
+                    && self.k.closure_summaries.get(ici).is_some_and(|s| s.known)
+                {
+                    self.k.split_future_vals.push(v);
+                }
             }
-            if all_by_val && !is_async_closure {
+            if all_by_val && !is_async_closure && (is_move_closure || !self.is_copy(lty)) {
                 self.declare(l);
             }
             let path = self.ir.locals[l as usize].path;

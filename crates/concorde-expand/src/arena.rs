@@ -37,6 +37,7 @@ pub mod k {
     pub const PAT_TUPLE: u16 = 78;
     pub const PAT_MACRO: u16 = 85;
     pub const FN_BODY: u16 = 90;
+    pub const CONST_INIT: u16 = 91;
     pub const DELIM: u16 = 95;
     pub const STMT_LET: u16 = 100;
     pub const STMT_EXPR: u16 = 101;

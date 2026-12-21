@@ -152,6 +152,11 @@ impl Chk<'_> {
                 res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
                     self.w.ty_of[res::payload(r) as usize]
                 }
+                res::SELF_TY_ALIAS if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
+                    let d = res::payload(r);
+                    let args = self.identity_args(d);
+                    self.adt(d, &args)
+                }
                 res::DEF if self.w.kind(res::payload(r)) == dk::TY_PARAM => {
                     let d = res::payload(r);
                     let idx = self.f.param_index.get(&d).copied().unwrap_or(0);

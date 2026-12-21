@@ -62,6 +62,8 @@ fn define_params(a: &mut Asm, g: &G) {
     });
     a.jmp(done);
     a.bind(plain);
+    let ty_only = a.label();
+    a.ifx(Look::ParamColon, 0, true, ty_only);
     a.call(r.pat_single);
     a.exp(s.colon);
     a.when_else(
@@ -72,6 +74,9 @@ fn define_params(a: &mut Asm, g: &G) {
         },
         |a| a.call(r.ty),
     );
+    a.jmp(done);
+    a.bind(ty_only);
+    a.call(r.ty);
     a.bind(done);
     a.close();
     a.ret();

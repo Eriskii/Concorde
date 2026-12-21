@@ -403,7 +403,11 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
         }
         "Default" => {
             let v = if e { i.variants.iter().find(|v| v.is_default)? } else { i.variants.first()? };
-            let body = || construct(v, n, e, |_| format!("{C}::default::Default::default()"));
+            let body = || {
+                construct(v, n, e, |idx| {
+                    v.fields[idx].default.clone().unwrap_or_else(|| format!("{C}::default::Default::default()"))
+                })
+            };
             let bound = format!("{C}::default::Default");
             format!(
                 "{} {{ #[inline] fn default() -> {n}{} {} }}",

@@ -429,7 +429,7 @@ impl Fx<'_, '_, '_> {
     pub fn aligned_field(&mut self, fp: Pl, ft: u32, pack: Option<u64>) -> R<Pl> {
         let Some(p) = pack else { return Ok(fp) };
         let ftl = self.tl(ft)?;
-        if ftl.align as u64 <= p || self.cx.is_unsized(ft) {
+        if ftl.align as u64 <= p || !ftl.l.is_sized() {
             return Ok(fp);
         }
         let tmp = self.obj(ftl.size, ftl.align);

@@ -307,17 +307,44 @@ impl Fx<'_, '_, '_> {
         let base = if self.fl(n) & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
         let inits: Vec<u32> =
             kids[1..].iter().copied().filter(|&c| Some(c) != base && self.nk(c) == k::E_FIELD_INIT).collect();
-        let mark = self.arg_ents.len();
-        for (ii, &c) in inits.iter().enumerate() {
+        let has_default_rest = self.fl(n) & k::F_STRUCT_REST != 0 && base.is_none();
+        let mut init_fis = Vec::with_capacity(inits.len());
+        for &c in &inits {
             let fi = (self.tb.body)
                 .field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
                 .ok_or("unknown field in a struct literal")?;
+            init_fis.push(fi);
+            given[fi] = true;
+        }
+        let omitted: Vec<usize> =
+            if has_default_rest { (0..fields.len()).filter(|&fi| !given[fi]).collect() } else { Vec::new() };
+        let mark = self.arg_ents.len();
+        for (ii, (&c, &fi)) in inits.iter().zip(&init_fis).enumerate() {
             let fp = self.field_pl(p, t, vi, fi)?;
             let (v, _) = self.expr_dest(c, Some(fp))?;
             let ftl = self.tl(ftys[fi])?;
             self.store_v(fp, v, &ftl);
-            self.hold_part(fp, ftys[fi], ii + 1 == inits.len());
-            given[fi] = true;
+            self.hold_part(fp, ftys[fi], omitted.is_empty() && ii + 1 == inits.len());
+        }
+        // `#![feature(default_field_values)]`: `S { a, .. }` evaluates each omitted field's `CONST_INIT` default.
+        if !omitted.is_empty() {
+            let targs = self.cx.targs(t);
+            for (oi, &fi) in omitted.iter().enumerate() {
+                let fdef = fields[fi];
+                let fp = self.field_pl(p, t, vi, fi)?;
+                let ft = ftys[fi];
+                let ftl = self.tl(ft)?;
+                let key = crate::inst::Key::item(fdef, targs.clone());
+                let v = match self.const_evaluated(key.clone(), ft)? {
+                    Some(v) => v,
+                    None => {
+                        let f = self.cx.func_id(self.b.m, key);
+                        self.emit_call(crate::call::Target::Direct(f), &[], ft)?
+                    }
+                };
+                self.store_v(fp, v, &ftl);
+                self.hold_part(fp, ft, oi + 1 == omitted.len());
+            }
         }
         self.arg_ents.truncate(mark);
         // In a closure, a base it captured only field by field (`S { a, ..s }` captures `s.b`, edition 2021): each

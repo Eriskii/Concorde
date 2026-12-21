@@ -347,16 +347,26 @@ impl Chk<'_> {
         self.unify(t, ty::NEVER);
         let val = b.kid_list(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME);
         match b.kind[n as usize] {
-            // `become f(..)` (an explicit tail call) returns the call's value.
+            // `become f(..)` (an explicit tail call) returns the call's value; `do yeet` (`F_TRY`) targets the
+            // innermost `try` block if inside one, else the enclosing closure or fn.
             k::E_RETURN | k::E_BECOME => {
-                let ret = self.closure_ret_of(bi, n);
+                let ret = if b.fl(n) & k::F_TRY != 0 {
+                    self.try_target_of(bi, n)
+                } else {
+                    self.closure_ret_of(bi, n)
+                };
                 let vt = match val {
                     Some(v) => self.ty[self.g(bi, v) as usize],
                     None => ty::UNIT,
                 };
                 if let Some(v) = val {
                     self.expect_has_type(bi, v, ret);
-                    self.coerce_site(bi, self.g(bi, v), vt, ret);
+                    let sr = self.shallow(ret);
+                    if self.is_infer(sr) {
+                        self.push(pk::COERCE, bi, self.g(bi, v), vt, ret, crate::cx::cm::EXPECT);
+                    } else {
+                        self.coerce_site(bi, self.g(bi, v), vt, ret);
+                    }
                 } else {
                     self.unify(ret, ty::UNIT);
                 }
@@ -385,27 +395,32 @@ impl Chk<'_> {
         }
     }
 
-    fn enclosing_ret(&mut self, bi: usize, n: u32, stop_at_try: bool) -> u32 {
+    fn enclosing_ret_kind(&mut self, bi: usize, n: u32, stop_at_try: bool) -> (u32, bool) {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];
         while p != NONE {
             if crate::coroutine::is_closure_like(b, p) {
-                return self.closure_ret_var(bi, p);
+                return (self.closure_ret_var(bi, p), false);
             }
             if stop_at_try && b.kind[p as usize] == k::E_BLOCK && b.fl(p) & k::F_TRY != 0 {
-                return self.ty[self.g(bi, p) as usize];
+                return (self.ty[self.g(bi, p) as usize], true);
             }
             p = b.parent[p as usize];
         }
-        self.bi[bi].ret
+        (self.bi[bi].ret, false)
+    }
+
+    /// The type a `?` at `n` returns its residual into, plus whether that target is a `try { ... }` block.
+    pub fn try_target_is_try_block(&mut self, bi: usize, n: u32) -> (u32, bool) {
+        self.enclosing_ret_kind(bi, n, true)
     }
 
     /// The type a `?` at `n` returns its residual into: the innermost `try` block's, else the closure's or fn's.
     pub fn try_target_of(&mut self, bi: usize, n: u32) -> u32 {
-        self.enclosing_ret(bi, n, true)
+        self.enclosing_ret_kind(bi, n, true).0
     }
 
     pub fn closure_ret_of(&mut self, bi: usize, n: u32) -> u32 {
-        self.enclosing_ret(bi, n, false)
+        self.enclosing_ret_kind(bi, n, false).0
     }
 }

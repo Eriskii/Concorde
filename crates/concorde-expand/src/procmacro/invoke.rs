@@ -370,7 +370,9 @@ impl Expander {
             return None;
         }
         let (p, pk) = (p as usize, a.kind(p as usize));
-        if crate::driver::attrs::is_item_kind(pk) {
+        if crate::driver::attrs::is_item_kind(pk)
+            || matches!(pk, k::FIELD | k::VARIANT | k::LIFETIME_PARAM | k::TYPE_PARAM | k::CONST_PARAM)
+        {
             return None;
         }
         if is_stmt(pk) && a.children(p).take_while(|&c| a.kind(c) == k::ATTR).any(|c| c == attr) {

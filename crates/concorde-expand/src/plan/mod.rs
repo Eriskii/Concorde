@@ -77,6 +77,16 @@ impl PlanOut {
             }
         }
     }
+
+    /// Rewrites copied definition tokens (`P_COPY_DEF`) to `call_ctx` for `MF_TRANSPARENT` macros while keeping
+    /// `P_EMIT` (`$crate`) contexts at `ctx_base + class`.
+    pub fn make_transparent(&mut self, call_ctx: u32) {
+        for o in &mut self.ops {
+            if o[0] & 0xFF == P_COPY_DEF {
+                o[4] = call_ctx;
+            }
+        }
+    }
 }
 
 struct P<'a> {

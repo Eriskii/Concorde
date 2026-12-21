@@ -223,8 +223,8 @@ impl Fx<'_, '_, '_> {
                 let (mut principal, mut autos) = (u32::MAX, vec![]);
                 loop {
                     if !p.eat_lifetime() {
-                        let segs = self.offset_of_path(p, d)?;
-                        let (def, _) = self.offset_of_def(&segs, &[dk::TRAIT])?;
+                        let (leading_root, segs) = self.offset_of_path(p, d)?;
+                        let (def, _) = self.offset_of_def(leading_root, &segs, &[dk::TRAIT])?;
                         if self.cx.w.flags(def) & concorde_ty::solve_cpu::consts::dyf::AUTO != 0 {
                             autos.push(def);
                         } else if principal == u32::MAX && segs.last().is_some_and(|s| s.1.is_empty()) {
@@ -251,8 +251,9 @@ impl Fx<'_, '_, '_> {
                 Ok(ty::NEVER)
             }
             _ => {
-                let segs = self.offset_of_path(p, d)?;
-                if let [(name, args)] = &segs[..]
+                let (leading_root, segs) = self.offset_of_path(p, d)?;
+                if !leading_root
+                    && let [(name, args)] = &segs[..]
                     && args.is_empty()
                 {
                     if name == "Self" {
@@ -285,7 +286,8 @@ impl Fx<'_, '_, '_> {
                         cur = self.cx.w.parent(cur);
                     }
                 }
-                let (def, args) = self.offset_of_def(&segs, &[dk::STRUCT, dk::UNION, dk::ENUM, dk::TY_ALIAS])?;
+                let (def, args) =
+                    self.offset_of_def(leading_root, &segs, &[dk::STRUCT, dk::UNION, dk::ENUM, dk::TY_ALIAS])?;
                 let n = self.cx.w.gen_total[def as usize] as usize;
                 if args.len() != n {
                     return Err(format!("offset_of: {} takes {n} generic arguments", self.cx.path(def)));
@@ -299,9 +301,9 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// `a::b::C<T>` (turbofish or not): each segment's name and generic arguments (lifetimes dropped).
-    fn offset_of_path(&mut self, p: &mut Toks, depth: u32) -> R<Vec<(String, Vec<u32>)>> {
-        p.eat_path_sep();
+    /// `a::b::C<T>` (turbofish or not): `(leading_::, [(seg, generic_args), ..])` (lifetimes dropped).
+    fn offset_of_path(&mut self, p: &mut Toks, depth: u32) -> R<(bool, Vec<(String, Vec<u32>)>)> {
+        let leading_root = p.eat_path_sep();
         let mut segs = vec![];
         loop {
             let name = p.next();
@@ -328,16 +330,58 @@ impl Fx<'_, '_, '_> {
             }
             segs.push((name, args));
             if !p.eat_path_sep() {
-                return Ok(segs);
+                return Ok((leading_root, segs));
             }
         }
     }
 
+    /// Resolves `names` directly in `body_def`'s module scope via the finalized resolver tables (`query_cpu`, lock-free
+    /// CPU twin, zero GPU calls): handles `use` imports, renamed imports, globs, and multi-version crates exactly.
+    fn offset_of_resolve_in_scope(&self, leading_root: bool, names: &[&str], kinds: &[u32]) -> Option<u32> {
+        use concorde_resolve::consts::{NONE, NS_TYPE, res, seg};
+        use concorde_resolve::query::Query;
+        let body_def = self.tb.def;
+        let scope = self.cx.prov.dump.defs.get(body_def as usize)?.module;
+        if scope == NONE {
+            return None;
+        }
+        let mut q_segs = Vec::with_capacity(names.len() + usize::from(leading_root));
+        if leading_root {
+            q_segs.push(seg::ROOT);
+        }
+        for &s in names {
+            let w = match s {
+                "crate" => seg::CRATE,
+                "self" => seg::SELF_MOD,
+                "super" => seg::SUPER,
+                "Self" => seg::SELF_TY,
+                _ => self.cx.f.syms.iter().position(|x| x == s)? as u32,
+            };
+            q_segs.push(w);
+        }
+        let arena = self.cx.prov.refs.corpus.input().arena;
+        let out = self.cx.prov.refs.resolved.query_cpu(
+            &arena,
+            &[Query { segs: q_segs, scope, def: body_def, ns: NS_TYPE }],
+        );
+        let qr = out.first()?;
+        if qr.rest != 0 || res::class(qr.res) != res::DEF {
+            return None;
+        }
+        let d = res::payload(qr.res);
+        kinds.contains(&self.cx.w.kind(d)).then_some(d)
+    }
+
     /// The def a path names, among defs of the kinds `kinds`, and its generic arguments.
-    fn offset_of_def(&mut self, segs: &[(String, Vec<u32>)], kinds: &[u32]) -> R<(u32, Vec<u32>)> {
+    fn offset_of_def(&mut self, leading_root: bool, segs: &[(String, Vec<u32>)], kinds: &[u32]) -> R<(u32, Vec<u32>)> {
         let names: Vec<&str> = segs.iter().map(|s| s.0.as_str()).collect();
+        let args = segs.iter().rev().find(|s| !s.1.is_empty()).map(|s| s.1.clone()).unwrap_or_default();
+        if let Some(d) = self.offset_of_resolve_in_scope(leading_root, &names, kinds) {
+            return Ok((d, args));
+        }
         let last = *names.last().ok_or("offset_of: no type")?;
         let w = self.cx.w;
+        let specs = &self.cx.prov.refs.corpus.specs;
         let body_def = self.tb.def;
         let krate = self.cx.f.krate.get(body_def as usize).copied();
         let module = self.cx.f.module_of.get(body_def as usize).copied();
@@ -345,21 +389,6 @@ impl Fx<'_, '_, '_> {
             .filter(|&d| kinds.contains(&w.kind(d)))
             .filter(|&d| self.cx.name_str(d) == last)
             .collect();
-        if names.len() > 1 {
-            // The written path starts the def's (`libc::sockaddr_un`; std's re-export core's and alloc's items) or
-            // ends it (`inner::Pair` in the crate, `crate::inner::Pair`).
-            let rest = names.iter().skip_while(|n| matches!(**n, "crate" | "self" | "super" | "Self")).copied();
-            let tail = format!("::{}", rest.collect::<Vec<_>>().join("::"));
-            let pre = format!("{}::", names[0]);
-            let alt = match names[0] {
-                "std" => vec!["core::".to_string(), "alloc::".to_string()],
-                _ => vec![],
-            };
-            cands.retain(|&d| {
-                let p = self.cx.path(d);
-                p.ends_with(&tail) || p.starts_with(&pre) || alt.iter().any(|a| p.starts_with(a))
-            });
-        }
         let narrow = |cands: &mut Vec<u32>, keep: &dyn Fn(u32) -> bool| {
             if cands.len() > 1 {
                 let same: Vec<u32> = cands.iter().copied().filter(|&d| keep(d)).collect();
@@ -368,8 +397,131 @@ impl Fx<'_, '_, '_> {
                 }
             }
         };
-        narrow(&mut cands, &|d| self.cx.f.krate.get(d as usize).copied() == krate);
-        narrow(&mut cands, &|d| self.cx.f.module_of.get(d as usize).copied() == module);
+        let mut target_krates: Vec<u32> = vec![];
+        if names.len() > 1 {
+            // Resolve leading crate qualifier (`crate`/`self`/`super`, extern dep name in `specs[krate].deps`,
+            // or the body's own crate name) so multi-version dependencies (e.g. two `object` versions in Cargo)
+            // and renamed extern crates disambiguate cleanly.
+            let is_rel_kw = matches!(names[0], "crate" | "self" | "super" | "Self");
+            if is_rel_kw {
+                if let Some(bk) = krate {
+                    target_krates.push(bk);
+                }
+            } else if let Some(bk) = krate
+                && let Some(spec) = specs.get(bk as usize)
+            {
+                for &(ref ext, dep_idx) in &spec.deps {
+                    if ext == names[0] {
+                        target_krates.push(dep_idx as u32);
+                        if names[0] == "std"
+                            && let Some(std_spec) = specs.get(dep_idx)
+                        {
+                            for &(ref sub_ext, sub_idx) in &std_spec.deps {
+                                if matches!(sub_ext.as_str(), "core" | "alloc") {
+                                    target_krates.push(sub_idx as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+                if target_krates.is_empty() && spec.name == names[0] {
+                    target_krates.push(bk);
+                }
+            }
+            let dep_crate_name = if !is_rel_kw && target_krates.len() == 1 {
+                specs.get(target_krates[0] as usize).map(|s| s.name.as_str()).filter(|&n| n != names[0])
+            } else {
+                None
+            };
+            let rel: Vec<&str> =
+                names.iter().skip_while(|n| matches!(**n, "crate" | "self" | "super" | "Self")).copied().collect();
+            let rel_str = rel.join("::");
+            let mod_segs = &rel[..rel.len().saturating_sub(1)];
+            let tail = format!("::{rel_str}");
+            let full = names.join("::");
+            let pre = format!("{}::", names[0]);
+            let dep_rest = names[1..].join("::");
+            let dep_full = dep_crate_name.map(|n| format!("{n}::{dep_rest}"));
+            let dep_tail = dep_crate_name.map(|_| format!("::{dep_rest}"));
+            let dep_pre = dep_crate_name.map(|n| format!("{n}::"));
+            let alt: Vec<String> = match names[0] {
+                "std" => vec!["core::".to_string(), "alloc::".to_string()],
+                _ => vec![],
+            };
+            cands.retain(|&d| {
+                let p = self.cx.path_str(d);
+                let in_target = self.cx.f.krate.get(d as usize).is_some_and(|dk| target_krates.contains(dk));
+                in_target
+                    || p == full
+                    || p.ends_with(&tail)
+                    || p.starts_with(&pre)
+                    || dep_pre.as_deref().is_some_and(|dp| p.starts_with(dp))
+                    || alt.iter().any(|a| p.starts_with(a))
+                    || (!mod_segs.is_empty() && path_has_mod_segs(p, mod_segs))
+            });
+            if !target_krates.is_empty() {
+                narrow(&mut cands, &|d| {
+                    self.cx.f.krate.get(d as usize).is_some_and(|dk| target_krates.contains(dk))
+                });
+            }
+            if matches!(names[0], "self" | "super")
+                && let Some(mut anc) = module
+            {
+                let n_supers = names.iter().take_while(|&&n| n == "super").count();
+                for _ in 0..n_supers {
+                    let par = w.parent(anc);
+                    if par == concorde_ty::consts::NONE {
+                        break;
+                    }
+                    anc = par;
+                }
+                narrow(&mut cands, &|d| def_under_mod(w, d, anc));
+            }
+            // Narrow by path specificity: exact full path -> exact suffix -> module prefix -> intermediate segments.
+            narrow(&mut cands, &|d| {
+                let p = self.cx.path_str(d);
+                p == full
+                    || dep_full.as_deref() == Some(p)
+                    || (names[0] == "std"
+                        && (p.strip_prefix("core::") == Some(dep_rest.as_str())
+                            || p.strip_prefix("alloc::") == Some(dep_rest.as_str())))
+            });
+            narrow(&mut cands, &|d| {
+                let p = self.cx.path_str(d);
+                p == rel_str
+                    || p.ends_with(&tail)
+                    || dep_tail.as_deref().is_some_and(|dt| p.ends_with(dt))
+            });
+            if names.len() >= 3 {
+                let mod_pre = format!("{}::", names[..names.len() - 1].join("::"));
+                let dep_mod_pre = dep_crate_name.map(|n| format!("{n}::{}::", names[1..names.len() - 1].join("::")));
+                let std_mod_tail = (names[0] == "std").then(|| format!("{}::", names[1..names.len() - 1].join("::")));
+                narrow(&mut cands, &|d| {
+                    let p = self.cx.path_str(d);
+                    p.starts_with(&mod_pre)
+                        || dep_mod_pre.as_deref().is_some_and(|mp| p.starts_with(mp))
+                        || std_mod_tail.as_deref().is_some_and(|mt| {
+                            p.strip_prefix("core::").is_some_and(|r| r.starts_with(mt))
+                                || p.strip_prefix("alloc::").is_some_and(|r| r.starts_with(mt))
+                        })
+                });
+            }
+            if !mod_segs.is_empty() {
+                narrow(&mut cands, &|d| path_has_mod_segs(self.cx.path_str(d), mod_segs));
+            }
+        }
+        if target_krates.is_empty() {
+            narrow(&mut cands, &|d| self.cx.f.krate.get(d as usize).copied() == krate);
+            narrow(&mut cands, &|d| self.cx.f.module_of.get(d as usize).copied() == module);
+        }
+        if cands.len() > 1
+            && let Some(bk) = krate
+        {
+            let reach = reachable_krates(specs, bk);
+            narrow(&mut cands, &|d| {
+                self.cx.f.krate.get(d as usize).is_some_and(|&dk| reach.get(dk as usize).copied().unwrap_or(false))
+            });
+        }
         // Prelude items (`Option`, `Result`, `Vec`, `String`, `Box`) win over same-named aliases.
         if cands.len() > 1 && names.len() == 1 {
             const PRELUDE: &[&str] =
@@ -378,7 +530,7 @@ impl Fx<'_, '_, '_> {
                 .iter()
                 .copied()
                 .filter(|&d| {
-                    let p = self.cx.path(d);
+                    let p = self.cx.path_str(d);
                     PRELUDE.iter().any(|m| p.strip_prefix(m).is_some_and(|r| !r.contains("::")))
                 })
                 .collect();
@@ -391,7 +543,6 @@ impl Fx<'_, '_, '_> {
             [] => return Err(format!("offset_of: no type {}", names.join("::"))),
             _ => return Err(format!("offset_of: {} names several types", names.join("::"))),
         };
-        let args = segs.iter().rev().find(|s| !s.1.is_empty()).map(|s| s.1.clone()).unwrap_or_default();
         Ok((def, args))
     }
 
@@ -444,5 +595,77 @@ fn prim(name: &str) -> Option<u32> {
         "char" => Some(ty::CHAR),
         "str" => Some(ty::STR),
         _ => None,
+    }
+}
+
+/// Whether every segment in `mod_segs` appears as an exact `::`-delimited component of `path` in order.
+fn path_has_mod_segs(path: &str, mod_segs: &[&str]) -> bool {
+    let mut it = path.split("::");
+    for &want in mod_segs {
+        if !it.any(|s| s == want) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `def` is defined directly or transitively under ancestor module `anc`.
+fn def_under_mod(w: &concorde_ty::solve_cpu::World, mut def: u32, anc: u32) -> bool {
+    while def != concorde_ty::consts::NONE {
+        let p = w.parent(def);
+        if p == anc {
+            return true;
+        }
+        def = p;
+    }
+    false
+}
+
+/// Bitset of crate indices transitively reachable from `start` through `specs[..].deps`.
+fn reachable_krates(specs: &[concorde_resolve::harness::CrateSpec], start: u32) -> Vec<bool> {
+    let mut seen = vec![false; specs.len()];
+    let s = start as usize;
+    if s >= seen.len() {
+        return seen;
+    }
+    seen[s] = true;
+    let mut stack = vec![s];
+    while let Some(k) = stack.pop() {
+        for &(_, dep) in &specs[k].deps {
+            if dep < seen.len() && !seen[dep] {
+                seen[dep] = true;
+                stack.push(dep);
+            }
+        }
+    }
+    seen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_of_path_mod_segs_and_reachable_krates() {
+        assert!(path_has_mod_segs("object::xcoff::AuxHeader64", &["object", "xcoff"]));
+        assert!(path_has_mod_segs("object::xcoff::file::AuxHeader64", &["object", "xcoff"]));
+        assert!(!path_has_mod_segs("object::coff::AuxHeader64", &["object", "xcoff"]));
+        assert!(!path_has_mod_segs("object::read::pe::AuxHeader64", &["object", "xcoff"]));
+        assert!(!path_has_mod_segs("xcoff::object::AuxHeader64", &["object", "xcoff"]));
+
+        let mk = |name: &str, deps: Vec<(&str, usize)>| concorde_resolve::harness::CrateSpec {
+            name: name.into(),
+            root: std::path::PathBuf::new(),
+            edition: 2021,
+            deps: deps.into_iter().map(|(s, i)| (s.into(), i)).collect(),
+            features: vec![],
+            cfgs: vec![],
+            debug_assertions: false,
+            no_core: false,
+            no_std: false,
+        };
+        // Crate 0 (`ar_archive_writer`) depends on crate 1 (`object` 0.37), NOT crate 2 (`object` 0.36).
+        let specs = vec![mk("ar_archive_writer", vec![("object", 1)]), mk("object", vec![]), mk("object", vec![])];
+        assert_eq!(reachable_krates(&specs, 0), vec![true, true, false]);
     }
 }

@@ -249,8 +249,15 @@ impl Fx<'_, '_, '_> {
             }
             k::E_UNARY
                 if self.fl(c) & 3 == k::U_NOT && {
-                    let t = self.nty(c)?;
-                    self.cx.tkind(t) == tk::BOOL
+                    let kid = self.kids(c)[0];
+                    if self.tb.adj.get(&c).is_none_or(Vec::is_empty) && self.tb.adj.get(&kid).is_none_or(Vec::is_empty)
+                    {
+                        let tc = self.nty(c)?;
+                        let tk = self.nty(kid)?;
+                        self.cx.tkind(tc) == tk::BOOL && self.cx.tkind(tk) == tk::BOOL
+                    } else {
+                        false
+                    }
                 } =>
             {
                 self.cond_jump(self.kids(c)[0], f, t)
@@ -280,6 +287,74 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// Flattens top-level `&&` chains (`E_BINARY` with `B_AND`, through `E_PAREN`) left-to-right.
+    fn collect_and_clauses(&self, c: u32, out: &mut Vec<u32>) {
+        match self.nk(c) {
+            k::E_PAREN => self.collect_and_clauses(self.kids(c)[0], out),
+            k::E_BINARY if self.fl(c) & k::F_OP_MASK == k::B_AND => {
+                let kids = self.kids(c);
+                self.collect_and_clauses(kids[0], out);
+                self.collect_and_clauses(kids[1], out);
+            }
+            _ => out.push(c),
+        }
+    }
+
+    /// Like `cond_jump` for conditions containing `let` (`if let`, `while let`, `match` `if let` guards, and `&&`
+    /// let-chains): lowers clauses left-to-right with a per-clause failure ladder `fails[j] -> fails[j-1] -> .. -> f`
+    /// so each failing clause drops ONLY its own scrutinee temps (when `drop_temps`) and earlier clauses' bindings in
+    /// exact reverse creation order, never merging an uninitialized later binding's dead storage with a live path.
+    pub fn cond_jump_let(&mut self, c: u32, t: Block, f: Block, drop_temps: bool) -> R<()> {
+        let mut clauses = vec![];
+        self.collect_and_clauses(c, &mut clauses);
+        let k = clauses.len();
+        let s0 = self.scopes.last().unwrap().len();
+        let t0 = self.temps.len();
+        let fails: Vec<Block> = (0..k).map(|_| self.b.new_block()).collect();
+        let mut s_marks = Vec::with_capacity(k + 1);
+        let mut t_marks = Vec::with_capacity(k + 1);
+        s_marks.push(s0);
+        t_marks.push(t0);
+        for (j, &cl) in clauses.iter().enumerate() {
+            let ok_j = if j + 1 == k { t } else { self.b.new_block() };
+            self.cond_jump(cl, ok_j, fails[j])?;
+            s_marks.push(self.scopes.last().unwrap().len());
+            t_marks.push(self.temps.len());
+            if j + 1 < k {
+                self.b.place(ok_j);
+            }
+        }
+        let all_temps = self.temps.split_off(t0);
+        let all_binds = self.scopes.last_mut().unwrap().split_off(s0);
+        for j in (0..k).rev() {
+            self.b.place(fails[j]);
+            self.temps.extend_from_slice(&all_temps[..t_marks[j + 1] - t0]);
+            self.scopes.last_mut().unwrap().extend_from_slice(&all_binds[..s_marks[j] - s0]);
+            if drop_temps {
+                let n_drop = t_marks[j + 1] - t_marks[j];
+                for _ in 0..n_drop {
+                    let e = self.temps.pop().unwrap();
+                    self.drop_ent(e)?;
+                    self.coro_flush_temp_end(&e);
+                }
+            }
+            if j > 0 {
+                let n_drop = s_marks[j] - s_marks[j - 1];
+                for _ in 0..n_drop {
+                    let e = self.scopes.last_mut().unwrap().pop().unwrap();
+                    self.drop_ent(e)?;
+                    self.coro_temp_end(&e);
+                }
+            }
+            self.goto(if j > 0 { fails[j - 1] } else { f });
+            self.temps.truncate(t0);
+            self.scopes.last_mut().unwrap().truncate(s0);
+        }
+        self.temps.extend(all_temps);
+        self.scopes.last_mut().unwrap().extend(all_binds);
+        Ok(())
+    }
+
     /// Evaluates a side-effect-free compile-time boolean condition (e.g. `T::IS_ZST`, `!T::IS_ZST`, or a bool
     /// `ASSOC_CONST`/`CONST`) so `if_expr` can elide dead monomorphization branches (`slice::Iter::next`, `Vec`,
     /// `BTreeMap`, `hashbrown`).
@@ -293,7 +368,12 @@ impl Fx<'_, '_, '_> {
             }
             k::E_PAREN => self.try_const_bool(self.kids(n)[0]),
             k::E_UNARY
-                if self.fl(n) & 3 == k::U_NOT && self.nty(n).ok() == Some(concorde_ty::consts::ty::BOOL) =>
+                if self.fl(n) & 3 == k::U_NOT && {
+                    let kid = self.kids(n)[0];
+                    self.tb.adj.get(&kid).is_none_or(Vec::is_empty)
+                        && self.nty(n).ok() == Some(concorde_ty::consts::ty::BOOL)
+                        && self.nty(kid).ok() == Some(concorde_ty::consts::ty::BOOL)
+                } =>
             {
                 Some(!self.try_const_bool(self.kids(n)[0])?)
             }
@@ -359,11 +439,16 @@ impl Fx<'_, '_, '_> {
             self.push_scope();
             let mark = self.temps.len();
             let is_let = self.has_let(cond);
+            let late = is_let && self.node_edition(n) < 2024;
             if is_let {
                 self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
             }
             let ext = std::mem::replace(&mut self.extending, false);
-            let r = self.cond_jump(cond, then, next);
+            let r = if is_let {
+                self.cond_jump_let(cond, then, next, !late)
+            } else {
+                self.cond_jump(cond, then, next)
+            };
             self.extending = ext;
             self.tail_level = None;
             r?;
@@ -375,7 +460,6 @@ impl Fx<'_, '_, '_> {
                 self.drop_ents(&ents)?;
             }
             self.term_into(blk, dst)?;
-            let late = is_let && self.node_edition(n) < 2024;
             if is_let && !late {
                 let s = self.scopes.last().unwrap().clone();
                 self.drop_ents(&by_seq(&s, &ents))?;
@@ -385,8 +469,10 @@ impl Fx<'_, '_, '_> {
             }
             self.goto(end);
             self.b.place(next);
-            if late {
-                self.drop_ents(&binds)?;
+            if is_let {
+                if !late {
+                    self.temps.truncate(mark);
+                }
             } else {
                 self.temps.truncate(mark);
                 self.drop_ents(&by_seq(&binds, &ents))?;
@@ -429,18 +515,14 @@ impl Fx<'_, '_, '_> {
                 if is_let {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
-                // A let chain's failure first drops what its earlier lets bound.
-                let fail = if is_let { self.b.new_block() } else { done };
-                let r = self.cond_jump(kids[0], body, fail);
+                let r = if is_let {
+                    self.cond_jump_let(kids[0], body, done, true)
+                } else {
+                    self.cond_jump(kids[0], body, done)
+                };
                 self.tail_level = None;
                 r?;
                 let ents = self.temps[mark..].to_vec();
-                let binds = self.scopes.last().unwrap().clone();
-                if is_let {
-                    self.b.place(fail);
-                    self.drop_ents(&by_seq(&binds, &ents))?;
-                    self.goto(done);
-                }
                 self.b.place(body);
                 if !is_let {
                     self.temps.truncate(mark);
@@ -455,9 +537,9 @@ impl Fx<'_, '_, '_> {
                     self.temps.truncate(mark);
                 } else {
                     self.pop_scope()?;
+                    exit_ents = ents;
                 }
                 self.goto(head);
-                exit_ents = ents;
             }
             _ => return self.for_loop(n, label, &kids, done, head, dst, tl),
         }

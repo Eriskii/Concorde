@@ -2,12 +2,14 @@
 
 use crate::R;
 use crate::cx::Cx;
+use concorde_check::ast::k;
+use concorde_check::typed::TypedBody;
 use concorde_codegen::opcodes::*;
 use concorde_layout::TyCx;
 use concorde_layout::abi::{Integer, Primitive};
 use concorde_layout::data::BackendRepr;
 use concorde_layout::tycx::Kind;
-use concorde_resolve::consts::dk;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{CONST_TAG, tf, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::goal::Status;
@@ -79,7 +81,19 @@ impl Cx<'_> {
             let f = self.w.parent(e[1]);
             // Normalize the opaque's generic arguments first (e.g. `<E as EntityEvent>::Components` in RPITIT
             // `Bundle::component_ids`) so trait-method resolution sees concrete types instead of unnormalized aliases.
-            let args: Vec<u32> = self.list(e[2]).into_iter().map(|a| self.norm(a)).collect::<R<_>>()?;
+            // Arguments that still carry type parameters (e.g. generic ADT fields in `reveal_field_opaques`) are only
+            // revealed here and normalized once monomorphized.
+            let args: Vec<u32> = self
+                .list(e[2])
+                .into_iter()
+                .map(|a| {
+                    if a != 0 && a & CONST_TAG == 0 && self.tcx().arg_flags(a) & tf::HAS_PARAM != 0 {
+                        self.reveal(a)
+                    } else {
+                        self.norm(a)
+                    }
+                })
+                .collect::<R<_>>()?;
             let decl = self.w.ty_of[f as usize];
             let decl_out = (decl != 0 && self.tkind(decl) == tk::FN_PTR).then(|| {
                 let dl = self.ent(decl)[1];
@@ -115,16 +129,24 @@ impl Cx<'_> {
                     }
                 }
                 if let Ok(tb) = self.body_of(g) {
-                    let hidden = self.hidden_opaque(Some(dout), tb.ret, e[1]);
+                    let hidden = self.hidden_opaque(g, Some(dout), &tb, e[1])?;
                     let h = self.tcx().subst(hidden, &ga);
                     let r = self.reveal(h)?;
                     return Ok(record(self, r));
                 }
             }
             let tb = self.body_of(f)?;
-            let hidden = self.hidden_opaque(decl_out, tb.ret, e[1]);
+            let hidden = self.hidden_opaque(f, decl_out, &tb, e[1])?;
             let h = self.tcx().subst(hidden, &args);
             let r = self.reveal(h)?;
+            let r = if r != 0
+                && r & CONST_TAG == 0
+                && self.tcx().arg_flags(r) & (tf::HAS_PROJ | tf::HAS_PARAM) == tf::HAS_PROJ
+            {
+                self.norm(r).unwrap_or(r)
+            } else {
+                r
+            };
             return Ok(record(self, r));
         }
         let mut kids = vec![];
@@ -133,10 +155,44 @@ impl Cx<'_> {
         Ok(self.tcx().rebuild(t, &new))
     }
 
-    fn hidden_opaque(&mut self, decl_out: Option<u32>, ret: u32, op: u32) -> u32 {
-        decl_out
-            .and_then(|d| self.opaque_at(d, ret, op).or_else(|| self.async_output_opaque(d, ret, op)))
-            .unwrap_or(ret)
+    fn hidden_opaque(&mut self, f: u32, decl_out: Option<u32>, tb: &TypedBody, op: u32) -> R<u32> {
+        let ret = tb.ret;
+        if let Some(d) = decl_out {
+            if let Some(h) = self.opaque_at(d, ret, op).or_else(|| self.async_output_opaque(d, ret, op)) {
+                return Ok(h);
+            }
+            // ATPIT (`impl Trait for Foo { type IntoIter = impl Iterator<...>; fn into_iter(self) -> Self::IntoIter }`):
+            // `decl_out` holds `<Self as Trait>::IntoIter` (`ALIAS_PROJ`), whose sibling `ASSOC_TY` in the same `IMPL`
+            // holds `ALIAS_OPAQUE(op, ...)`.
+            if d & CONST_TAG == 0 && self.tcx().arg_flags(d) & tf::HAS_PROJ != 0 {
+                let expanded = self.expand_impl_assoc_opaques(f, d);
+                if expanded != d
+                    && let Some(h) = self.opaque_at(expanded, ret, op)
+                {
+                    return Ok(h);
+                }
+            }
+        }
+        // Body-defined TAIT (`#[define_opaque(T)]` where `T` appears in a struct field, constructor arg, or param
+        // rather than directly in `decl_out`, e.g. `ObligationForest::new` defining `ObligationTreeIdGenerator`).
+        if let Some(h) = self.opaque_in_body(f, tb, op) {
+            return Ok(h);
+        }
+        if decl_out.is_none_or(|d| d & CONST_TAG == 0 && self.tcx().arg_flags(d) & tf::HAS_OPAQUE != 0) {
+            Ok(ret)
+        } else {
+            Err(format!("cannot find hidden type for opaque def {op} in def {f}"))
+        }
+    }
+
+    fn expand_impl_assoc_opaques(&mut self, f: u32, t: u32) -> u32 {
+        let w = self.w;
+        expand_impl_assoc_opaques_in(w, self.tcx(), f, t)
+    }
+
+    fn opaque_in_body(&mut self, f: u32, tb: &TypedBody, op: u32) -> Option<u32> {
+        let (w, facts) = (self.w, self.f);
+        opaque_in_body_in(w, facts, self.tcx(), f, tb, op)
     }
 
     /// Field types that hold an opaque type (only a type alias `impl Trait` can: `Inner::Captured(LazyLock<Capture,
@@ -270,23 +326,7 @@ impl Cx<'_> {
 
     /// The part of `body` (a body's return type) at the position of the opaque `op` in `decl` (its declared one).
     fn opaque_at(&mut self, decl: u32, body: u32, op: u32) -> Option<u32> {
-        if decl == 0 || decl & CONST_TAG != 0 || self.tcx().arg_flags(decl) & tf::HAS_OPAQUE == 0 {
-            return None;
-        }
-        let e = self.ent(decl);
-        if e[0] == tk::ALIAS_OPAQUE {
-            return (e[1] == op).then_some(body);
-        }
-        if body == 0 || body & CONST_TAG != 0 || self.tkind(body) != e[0] {
-            return None;
-        }
-        let (mut dk, mut bk) = (vec![], vec![]);
-        self.tcx().kids(decl, &mut dk);
-        self.tcx().kids(body, &mut bk);
-        if dk.len() != bk.len() {
-            return None;
-        }
-        dk.into_iter().zip(bk).find_map(|(d, b)| self.opaque_at(d, b, op))
+        opaque_at_in(self.tcx(), decl, body, op)
     }
 
     pub fn norm(&mut self, s: u32) -> R<u32> {
@@ -801,11 +841,11 @@ impl Cx<'_> {
         self.targs(t).first().copied()
     }
 
-    /// Whether pointers to `t` carry metadata (slices, `str`, `dyn`).
+    /// Whether pointers to `t` carry metadata (slices, `str`, `dyn`; `extern type` tails have thin pointers).
     pub fn is_unsized(&mut self, t: u32) -> bool {
         match self.tkind(t) {
             tk::SLICE | tk::STR | tk::DYN => true,
-            tk::ADT | tk::TUPLE => self.tl(t).map(|x| !x.l.is_sized()).unwrap_or(false),
+            tk::ADT | tk::TUPLE => self.tl(t).map(|x| !x.l.is_sized()).unwrap_or(false) && !self.foreign_tail(t),
             _ => false,
         }
     }
@@ -851,6 +891,21 @@ impl Cx<'_> {
         };
         self.set_shared_flag(sh_idx, 1 << 4, 1 << 5, r);
         r
+    }
+
+    /// Whether the unsized tail of `t` is an `extern type` (`Kind::Foreign`), whose pointers are thin.
+    pub fn foreign_tail(&mut self, mut t: u32) -> bool {
+        for _ in 0..64 {
+            match self.kind_of(t) {
+                Kind::Foreign => return true,
+                Kind::Adt(a) if a.kind == concorde_layout::tycx::AdtKind::Struct && !a.variants[0].is_empty() => {
+                    t = *a.variants[0].last().unwrap()
+                }
+                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether the unsized tail of `t` is a trait object (its alignment is known only from the vtable).
@@ -904,7 +959,7 @@ impl Cx<'_> {
     /// Whether `t` is `Copy`, lock-free cached across all shards for frozen base types on `Shared`.
     pub fn is_copy(&mut self, t: u32) -> bool {
         let k = self.tkind(t);
-        if matches!(k, tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN) {
+        if matches!(k, tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN) {
             return false;
         }
         if is_inert_prim_tk(k) {
@@ -986,4 +1041,331 @@ fn is_inert_prim_tk(k: u32) -> bool {
             | tk::FN_PTR
             | tk::NEVER
     )
+}
+
+fn opaque_at_in(tcx: &Tcx, decl: u32, body: u32, op: u32) -> Option<u32> {
+    if decl == 0 || decl & CONST_TAG != 0 || tcx.arg_flags(decl) & tf::HAS_OPAQUE == 0 {
+        return None;
+    }
+    let e = tcx.ent(decl);
+    if e[0] == tk::ALIAS_OPAQUE {
+        return (e[1] == op).then_some(body);
+    }
+    if body == 0 || body & CONST_TAG != 0 || tcx.kind(body) != e[0] {
+        return None;
+    }
+    let (mut dk, mut bk) = (vec![], vec![]);
+    tcx.kids(decl, &mut dk);
+    tcx.kids(body, &mut bk);
+    if dk.len() != bk.len() {
+        return None;
+    }
+    dk.into_iter().zip(bk).find_map(|(d, b)| opaque_at_in(tcx, d, b, op))
+}
+
+fn contains_opaque_in(tcx: &Tcx, t: u32, op: u32) -> bool {
+    if t == 0 || t & CONST_TAG != 0 || tcx.arg_flags(t) & tf::HAS_OPAQUE == 0 {
+        return false;
+    }
+    let e = tcx.ent(t);
+    if e[0] == tk::ALIAS_OPAQUE {
+        return e[1] == op;
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    kids.into_iter().any(|k| contains_opaque_in(tcx, k, op))
+}
+
+/// Replaces `<Self as Trait>::Assoc` (`ALIAS_PROJ`) in an impl method `f`'s declared return type with the impl's
+/// own associated type definition when that definition contains an `ALIAS_OPAQUE` (ATPIT).
+fn expand_impl_assoc_opaques_in(w: &concorde_ty::solve_cpu::World, tcx: &mut Tcx, f: u32, t: u32) -> u32 {
+    if t == 0 || t & CONST_TAG != 0 || tcx.arg_flags(t) & tf::HAS_PROJ == 0 {
+        return t;
+    }
+    let imp = w.parent(f);
+    if imp == concorde_ty::consts::UNSET || w.kind(imp) != dk::IMPL {
+        return t;
+    }
+    let e = tcx.ent(t);
+    if e[0] == tk::ALIAS_PROJ
+        && let Some(impl_item) = w.assoc_like(imp, e[1])
+        && let rhs = w.ty_of.get(impl_item as usize).copied().unwrap_or(0)
+        && rhs != 0
+        && rhs & CONST_TAG == 0
+        && tcx.arg_flags(rhs) & tf::HAS_OPAQUE != 0
+    {
+        return rhs;
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    if kids.is_empty() {
+        return t;
+    }
+    let new: Vec<u32> = kids.iter().map(|&k| expand_impl_assoc_opaques_in(w, tcx, f, k)).collect();
+    if new == kids { t } else { tcx.rebuild(t, &new) }
+}
+
+/// Extracts the hidden type of a body-defined TAIT `op` from its defining body `tb` when `op` does not appear
+/// directly in `f`'s declared return type (parameters, struct-literal field initializers, and call/method args).
+fn opaque_in_body_in(
+    w: &concorde_ty::solve_cpu::World,
+    facts: &concorde_check::facts::Facts,
+    tcx: &mut Tcx,
+    f: u32,
+    tb: &TypedBody,
+    op: u32,
+) -> Option<u32> {
+    let decl = w.ty_of.get(f as usize).copied().unwrap_or(0);
+    if decl != 0 && decl & CONST_TAG == 0 && tcx.kind(decl) == tk::FN_PTR {
+        let dl = tcx.ent(decl)[1];
+        let sig = tcx.list(dl).to_vec();
+        let dparams = if sig.len() >= 2 { &sig[1..sig.len() - 1] } else { &[] };
+        for (&dparam, &bparam) in dparams.iter().zip(tb.params.iter()) {
+            if let Some(h) = opaque_at_in(tcx, dparam, bparam, op)
+                && !contains_opaque_in(tcx, h, op)
+            {
+                return Some(h);
+            }
+        }
+    }
+    let b = &tb.body;
+    for n in 0..b.len() as u32 {
+        match b.kind[n as usize] {
+            k::E_STRUCT => {
+                let t = tb.ty.get(n as usize).copied().unwrap_or(0);
+                if t == 0 || t & CONST_TAG != 0 || tcx.kind(t) != tk::ADT {
+                    continue;
+                }
+                let kids = b.kids(n);
+                let Some(&path) = kids.first() else { continue };
+                let r = b.res[path as usize];
+                let def = match res::class(r) {
+                    res::DEF if matches!(w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT | dk::UNION) => {
+                        res::payload(r)
+                    }
+                    _ => match tb.callee.get(&path) {
+                        Some(c) => c.0,
+                        None => tcx.ent(t)[1],
+                    },
+                };
+                let Some(fields) = facts.fields.get(&def) else { continue };
+                if !fields.iter().any(|&fd| {
+                    let ft = w.ty_of.get(fd as usize).copied().unwrap_or(0);
+                    ft != 0 && ft & CONST_TAG == 0 && tcx.arg_flags(ft) & tf::HAS_OPAQUE != 0
+                }) {
+                    continue;
+                }
+                let adt_args = tcx.list(tcx.ent(t)[2]).to_vec();
+                let base = if b.flags[n as usize] & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
+                for &c in &kids[1..] {
+                    if Some(c) == base || b.kind[c as usize] != k::E_FIELD_INIT {
+                        continue;
+                    }
+                    let Some(fi) = b.field_pos(c, fields, |fd| w.defs[fd as usize].name) else { continue };
+                    let raw_fty = w.ty_of.get(fields[fi] as usize).copied().unwrap_or(0);
+                    if raw_fty == 0 || raw_fty & CONST_TAG != 0 || tcx.arg_flags(raw_fty) & tf::HAS_OPAQUE == 0 {
+                        continue;
+                    }
+                    let fty = if tcx.arg_flags(raw_fty) & tf::HAS_PARAM == 0 {
+                        raw_fty
+                    } else {
+                        tcx.subst(raw_fty, &adt_args)
+                    };
+                    let vty = if let Some(v) = b.first_kid(c) {
+                        tb.ty.get(v as usize).copied().unwrap_or(0)
+                    } else if res::class(b.res[c as usize]) == res::LOCAL {
+                        tb.ty.get(res::payload(b.res[c as usize]) as usize).copied().unwrap_or(0)
+                    } else {
+                        tb.ty.get(c as usize).copied().unwrap_or(0)
+                    };
+                    if let Some(h) = opaque_at_in(tcx, fty, vty, op)
+                        && !contains_opaque_in(tcx, h, op)
+                    {
+                        return Some(h);
+                    }
+                }
+            }
+            k::E_CALL | k::E_METHOD => {
+                let kids = b.kids(n);
+                let (callee_def, cargs): (u32, Vec<u32>) = if let Some((d, a)) = tb.callee.get(&n) {
+                    (*d, a.clone())
+                } else if b.kind[n as usize] == k::E_CALL
+                    && let Some(&callee_n) = kids.first()
+                    && let ct = tb.ty.get(callee_n as usize).copied().unwrap_or(0)
+                    && ct != 0
+                    && ct & CONST_TAG == 0
+                    && tcx.kind(ct) == tk::FN_DEF
+                {
+                    let ce = tcx.ent(ct);
+                    (ce[1], tcx.list(ce[2]).to_vec())
+                } else {
+                    continue;
+                };
+                let sig = w.ty_of.get(callee_def as usize).copied().unwrap_or(0);
+                if sig == 0 || sig & CONST_TAG != 0 || tcx.kind(sig) != tk::FN_PTR {
+                    continue;
+                }
+                let has_op = tcx.arg_flags(sig) & tf::HAS_OPAQUE != 0
+                    || cargs
+                        .iter()
+                        .any(|&a| a != 0 && a & CONST_TAG == 0 && tcx.arg_flags(a) & tf::HAS_OPAQUE != 0);
+                if !has_op {
+                    continue;
+                }
+                let sl = tcx.ent(sig)[1];
+                let sig_list = tcx.list(sl).to_vec();
+                let params = if sig_list.len() >= 2 { &sig_list[1..sig_list.len() - 1] } else { &[] };
+                let arg_nodes: Vec<u32> = if b.kind[n as usize] == k::E_METHOD {
+                    kids.into_iter().filter(|&c| b.kind[c as usize] != k::PATH_SEG).collect()
+                } else {
+                    kids.into_iter().skip(1).collect()
+                };
+                for (&pty, &arg_n) in params.iter().zip(arg_nodes.iter()) {
+                    let pty_sub = if pty == 0 || pty & CONST_TAG != 0 || tcx.arg_flags(pty) & tf::HAS_PARAM == 0 {
+                        pty
+                    } else {
+                        tcx.subst(pty, &cargs)
+                    };
+                    if pty_sub == 0 || pty_sub & CONST_TAG != 0 || tcx.arg_flags(pty_sub) & tf::HAS_OPAQUE == 0 {
+                        continue;
+                    }
+                    let vty = tb.ty.get(arg_n as usize).copied().unwrap_or(0);
+                    if let Some(h) = opaque_at_in(tcx, pty_sub, vty, op)
+                        && !contains_opaque_in(tcx, h, op)
+                    {
+                        return Some(h);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_impl_assoc_opaques_in, opaque_at_in, opaque_in_body_in};
+    use concorde_check::ast::{Body, NONE, k};
+    use concorde_check::facts::Facts;
+    use concorde_check::typed::TypedBody;
+    use concorde_resolve::consts::{dk, res};
+    use concorde_ty::consts::{tk, ty};
+    use concorde_ty::interner::TyView;
+    use concorde_ty::solve_cpu::world::{DefInfo, NS_TYPE};
+    use concorde_ty::solve_cpu::{Tcx, World};
+
+    fn test_tcx() -> Tcx {
+        let mut ents = vec![[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[ty::UNIT as usize] = [tk::TUPLE, 0, 0, 0];
+        ents[ty::BOOL as usize] = [tk::BOOL, 0, 0, 0];
+        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
+        ents[(ty::UINT0 + 2) as usize] = [tk::UINT, 2, 0, 0]; // u32
+        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0]; // usize
+        Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1)
+    }
+
+    fn empty_world(n: usize) -> World {
+        let mut w = World::default();
+        w.defs = vec![DefInfo::default(); n];
+        w.gen_total = vec![0; n];
+        w.gen_own = vec![0; n];
+        w.ty_of = vec![0; n];
+        w.lang = vec![0; n];
+        w.dflags = vec![0; n];
+        w.pred_first = vec![0; n];
+        w.pred_count = vec![0; n];
+        w.impl_trait = vec![NONE; n];
+        w.tseg = vec![[NONE; 3]; n];
+        w
+    }
+
+    #[test]
+    fn atpit_expands_impl_assoc_proj_in_direct_and_wrapped_returns() {
+        let mut tcx = test_tcx();
+        let mut w = empty_world(8);
+        // Defs: 0=mod, 1=trait IntoIterator, 2=IntoIterator::IntoIter, 3=struct Foo,
+        //       4=impl IntoIterator for Foo, 5=impl::IntoIter, 6=impl::into_iter, 7=opaque_def
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: NONE };
+        w.defs[1] = DefInfo { kind: dk::TRAIT, parent: 0, name: 1, node: NONE };
+        w.defs[2] = DefInfo { kind: dk::ASSOC_TY, parent: 1, name: 10, node: NONE };
+        w.defs[3] = DefInfo { kind: dk::STRUCT, parent: 0, name: 2, node: NONE };
+        w.defs[4] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: NONE };
+        w.defs[5] = DefInfo { kind: dk::ASSOC_TY, parent: 4, name: 10, node: NONE };
+        w.defs[6] = DefInfo { kind: dk::ASSOC_FN, parent: 4, name: 11, node: NONE };
+        w.defs[7] = DefInfo { kind: dk::TY_ALIAS, parent: 6, name: 12, node: NONE };
+        w.assoc.insert((4, NS_TYPE | 10), 5);
+
+        let foo_ty = tcx.adt(3, &[]);
+        let op_ty = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 7, &[]);
+        w.ty_of[5] = op_ty;
+        let proj = tcx.alias(2, &[foo_ty]);
+        let opt_proj = tcx.adt(3, &[proj]);
+        let concrete_iter = ty::UINT0 + 5;
+        let opt_concrete = tcx.adt(3, &[concrete_iter]);
+
+        let exp_direct = expand_impl_assoc_opaques_in(&w, &mut tcx, 6, proj);
+        assert_eq!(exp_direct, op_ty);
+        assert_eq!(opaque_at_in(&tcx, exp_direct, concrete_iter, 7), Some(concrete_iter));
+
+        let exp_wrapped = expand_impl_assoc_opaques_in(&w, &mut tcx, 6, opt_proj);
+        assert_eq!(opaque_at_in(&tcx, exp_wrapped, opt_concrete, 7), Some(concrete_iter));
+    }
+
+    #[test]
+    fn field_defined_tait_extracts_hidden_type_from_struct_literal_and_call_args() {
+        let mut tcx = test_tcx();
+        let mut w = empty_world(10);
+        // Defs: 0=mod, 1=struct Forest<O>, 2=field gen: ALIAS_OPAQUE(5), 3=impl<O> Forest<O>,
+        //       4=fn Forest::new() -> Forest<O>, 5=opaque_def, 6=fn take(x: ALIAS_OPAQUE(5))
+        w.defs[0] = DefInfo { kind: dk::MOD, parent: NONE, name: 0, node: NONE };
+        w.defs[1] = DefInfo { kind: dk::STRUCT, parent: 0, name: 1, node: NONE };
+        w.defs[2] = DefInfo { kind: dk::FIELD, parent: 1, name: 42, node: NONE };
+        w.defs[3] = DefInfo { kind: dk::IMPL, parent: 0, name: 0, node: NONE };
+        w.defs[4] = DefInfo { kind: dk::ASSOC_FN, parent: 3, name: 2, node: NONE };
+        w.defs[5] = DefInfo { kind: dk::TY_ALIAS, parent: 4, name: 3, node: NONE };
+        w.defs[6] = DefInfo { kind: dk::FN, parent: 0, name: 4, node: NONE };
+
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let op_ty = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 5, &[]);
+        let forest_p0 = tcx.adt(1, &[p0]);
+        let concrete_gen = ty::UINT0 + 5; // concrete hidden iterator stand-in
+        w.ty_of[2] = op_ty;
+        let new_sig_l = tcx.intern_list(&[0, forest_p0]);
+        let new_sig = tcx.mk(tk::FN_PTR, new_sig_l, 0);
+        w.ty_of[4] = new_sig;
+        let take_sig_l = tcx.intern_list(&[0, op_ty, ty::UNIT]);
+        let take_sig = tcx.mk(tk::FN_PTR, take_sig_l, 0);
+        w.ty_of[6] = take_sig;
+        let take_fn_def = tcx.mk_list_ty(tk::FN_DEF, 6, &[]);
+
+        let mut facts = Facts::default();
+        facts.fields.insert(1, vec![2]);
+
+        // Case 1: `Forest { gen: concrete_gen }` (mirrors `ObligationForest::<O>::new`).
+        let mut body = Body { def: 4, ..Body::default() };
+        let n_struct = body.push(k::E_STRUCT, 0, 0, NONE, [0, 0]);
+        let n_path = body.push(k::E_PATH, 0, 0, n_struct, [0, 0]);
+        body.res[n_path as usize] = res::def(1);
+        let n_fi = body.push(k::E_FIELD_INIT, 0, 42, n_struct, [0, 0]);
+        let n_val = body.push(k::E_PATH, 0, 0, n_fi, [0, 0]);
+        body.size[n_fi as usize] = 2;
+        body.size[n_struct as usize] = 4;
+        let mut tb = TypedBody { body, def: 4, ty: vec![forest_p0, 0, op_ty, concrete_gen], ret: forest_p0, ..Default::default() };
+        assert_eq!(opaque_in_body_in(&w, &facts, &mut tcx, 4, &tb, 5), Some(concrete_gen));
+
+        // Self-referential opaque value must NOT be returned as the hidden type.
+        tb.ty[n_val as usize] = op_ty;
+        assert_eq!(opaque_in_body_in(&w, &facts, &mut tcx, 4, &tb, 5), None);
+
+        // Case 2: Call-arg defined TAIT (`take(concrete_gen)` via `FN_DEF` on callee node).
+        let mut body2 = Body { def: 4, ..Body::default() };
+        let n_call = body2.push(k::E_CALL, 0, 0, NONE, [0, 0]);
+        let _n_callee = body2.push(k::E_PATH, 0, 0, n_call, [0, 0]);
+        let _n_arg = body2.push(k::E_PATH, 0, 0, n_call, [0, 0]);
+        body2.size[n_call as usize] = 3;
+        let tb2 =
+            TypedBody { body: body2, def: 4, ty: vec![ty::UNIT, take_fn_def, concrete_gen], ret: ty::UNIT, ..Default::default() };
+        assert_eq!(opaque_in_body_in(&w, &facts, &mut tcx, 4, &tb2, 5), Some(concrete_gen));
+    }
 }

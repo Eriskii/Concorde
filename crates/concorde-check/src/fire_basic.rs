@@ -104,7 +104,7 @@ impl Chk<'_> {
     }
 
     /// Drains this body's own equality queue; returns true if the drain progressed and resolved `t` to a non-infer type.
-    fn drain_own_resolves(&mut self, t: u32) -> bool {
+    pub(crate) fn drain_own_resolves(&mut self, t: u32) -> bool {
         let n = self.inf.own_drains;
         self.inf.drain_own(&mut self.s.tcx);
         if self.inf.own_drains == n {
@@ -197,8 +197,124 @@ impl Chk<'_> {
         self.has_live_pend(body, |s, _, q| q.kind == pk::PROJ && s.shallow(q.b) == v)
     }
 
+    /// Like `proj_decides`, ignoring a closure's own `FnOnce::Output == v` projection (whose RHS is the closure's
+    /// uninferred return variable and should be decided by earlier arguments like `opt.map_or(ptr::null(), |c| c)`).
+    fn non_closure_proj_decides(&mut self, body: u32, v: u32) -> bool {
+        let fn_out = self.lang.fn_once_output;
+        self.has_live_pend(body, |s, _, q| {
+            if q.kind != pk::PROJ || s.shallow(q.b) != v {
+                return false;
+            }
+            if fn_out != NONE && s.ent(q.a)[1] == fn_out {
+                let st = s.list_ref(s.ent(q.a)[2]).first().copied();
+                if st.is_some_and(|x| {
+                    let sx = s.shallow(x);
+                    matches!(s.kind(sx), tk::CLOSURE | tk::INFER)
+                }) {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
+    /// Whether `g` names a local whose pattern binding still has a live `pk::PAT` (e.g. `for obj in ...` waiting on
+    /// `into_flat_iter`) or whose binding mode is still unknown.
+    fn local_pat_live(&mut self, bi: usize, g: u32) -> bool {
+        if g == NONE || self.body_of(g) != bi {
+            return false;
+        }
+        let b = self.bodies[bi];
+        let mut n = g - self.bi[bi].base;
+        for _ in 0..16 {
+            match b.kind[n as usize] {
+                k::E_PAREN => n = b.first_kid(n).unwrap(),
+                k::E_BLOCK => match b.last_kid(n) {
+                    Some(s) if b.kind[s as usize] == k::STMT_EXPR && b.fl(n) == 0 => n = b.first_kid(s).unwrap(),
+                    _ => return false,
+                },
+                k::E_PATH => {
+                    let r = b.res[n as usize];
+                    if r == 0 || res::class(r) != res::LOCAL {
+                        return false;
+                    }
+                    let l = res::payload(r);
+                    let gl = self.g(bi, l);
+                    if self.bm[gl as usize] == 255 {
+                        return true;
+                    }
+                    return self.has_live_pend(bi as u32, |_, _, q| q.kind == pk::PAT && q.node == gl);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether `g` names an untyped parameter of a closure (`|field| ...`), whose type may still come from an outer
+    /// higher-order call like `.filter(|field| ...)` (allowing `&&T -> &T` deref coercion once bound).
+    fn is_untyped_closure_param(&self, bi: usize, g: u32) -> bool {
+        if g == NONE || self.body_of(g) != bi {
+            return false;
+        }
+        let b = self.bodies[bi];
+        let n = b.unparen(g - self.bi[bi].base);
+        if b.kind[n as usize] != k::E_PATH {
+            return false;
+        }
+        let r = b.res[n as usize];
+        if r == 0 || res::class(r) != res::LOCAL {
+            return false;
+        }
+        let l = res::payload(r);
+        let par = b.parent[l as usize];
+        if par == NONE || b.kind[par as usize] != k::PARAM || b.fl(par) & k::F_HAS_TY != 0 {
+            return false;
+        }
+        let cl = b.parent[par as usize];
+        cl != NONE && b.kind[cl as usize] == k::E_CLOSURE && Self::closure_is_arg(b, cl)
+    }
+
+    /// Whether another live coercion of the same kind into the same target already has a known (non-infer) source.
+    fn has_known_other_arm_source(&mut self, i: usize) -> bool {
+        let p = self.pend[i];
+        let to = self.shallow(p.b);
+        let mut k = 0;
+        while let Some(j) = self.body_item(p.body, k) {
+            k += 1;
+            if j == i {
+                continue;
+            }
+            let q = self.pend[j];
+            if q.kind == pk::COERCE && q.c == p.c && self.shallow(q.b) == to {
+                let sa = self.shallow(q.a);
+                if !self.is_infer(sa) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The other arms of the `if` / `match` whose arm `i` is (coercions of the same kind, `c`, of the same body into the
     /// same type: arms, `break` values, array elements).
+    pub(crate) fn has_other_arm_source(&mut self, i: usize) -> bool {
+        let p = self.pend[i];
+        let to = self.shallow(p.b);
+        let mut k = 0;
+        while let Some(j) = self.body_item(p.body, k) {
+            k += 1;
+            if j == i {
+                continue;
+            }
+            let q = self.pend[j];
+            if q.kind == pk::COERCE && q.c == p.c && self.shallow(q.b) == to {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn arm_sources(&mut self, i: usize) -> Vec<u32> {
         let p = self.pend[i];
         let to = self.shallow(p.b);
@@ -325,7 +441,7 @@ impl Chk<'_> {
                 }
                 false
             }
-            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE => {
+            tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::DYN => {
                 if self.lang.deref == NONE || self.lang.deref_target == NONE {
                     return None;
                 }
@@ -519,7 +635,7 @@ impl Chk<'_> {
             // `Box<dyn Tr + Send>` to `Box<dyn Tr>`: same pointer/vtable, no adjustment.
             (tk::ADT, tk::ADT) if self.adt_drops_autos(from, to) => Fire::Done,
             // `Box<?T>` to `Box<[U]>`: wait for `?T`, releasing expected-call args (rule 782).
-            (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => {
+            (tk::ADT, tk::ADT) if (self.phase == 0 || self.pat_hold) && self.waits_for_unsize_source(from, to) => {
                 self.release_expected_call(p.node);
                 Fire::Wait
             }
@@ -538,7 +654,7 @@ impl Chk<'_> {
             (_, tk::DYN) | (tk::ADT, tk::ADT) if self.is_unsize_adt(from, to) => {
                 let (x, y) = (self.list_ref(self.ent(from)[2])[0], self.list_ref(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
-                if self.is_infer(sx) && self.phase == 0 {
+                if self.is_infer(sx) && (self.phase == 0 || self.pat_hold) {
                     // Release expected-call args (rule 782): an unsized target pointee is not an expected input.
                     self.release_expected_call(p.node);
                     return Fire::Wait;
@@ -586,9 +702,22 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let to0 = self.shallow(p.b);
+        if (!self.is_infer(to0) || self.phase >= 1) && self.drain_own_resolves(p.a) {
+            return self.fire_coerce(i);
+        }
+        // A live `pk::CALL` / `pk::METHOD` on this node (`exit_rustc(code) -> !` coerced to a tuple in Phase 0, or
+        // `let bar: Box<dyn Bar> = v.clone()` in Phase 1): let the call fire before unifying `?ret` directly with
+        // `to0`, preserving both `Adj::NeverToAny` (`tb.ty[call] == !`) and `Adj::Unsize` (rule 94).
+        let g = self.unparen_g(p.node);
+        if !self.is_infer(to0)
+            && self.phase < 2
+            && matches!(self.node_kind(g), k::E_CALL | k::E_METHOD)
+            && self.has_live_pend(p.body, |_, _, q| q.node == g && matches!(q.kind, pk::CALL | pk::METHOD))
+        {
+            return Fire::Wait;
+        }
         if !self.is_infer(to0) && self.expected_node(p.node) {
             // Expected call (rule 782 / rule 1048): wait for its call item before accepting target.
-            let g = self.unparen_g(p.node);
             if matches!(self.node_kind(g), k::E_CALL | k::E_METHOD) {
                 if self.has_live_pend(p.body, |_, _, q| q.node == g && matches!(q.kind, pk::CALL | pk::METHOD)) {
                     return Fire::Wait;
@@ -597,6 +726,11 @@ impl Chk<'_> {
                 let a = self.shallow(p.a);
                 if !self.is_infer(a) {
                     return self.fire_coerce(i);
+                }
+                // Wait for a live projection deciding the call's return type (e.g. `CollectAndApply::Output` ->
+                // `&RawList` deref-coercing to `&[GenericArg]` in `impl_interner.rs:296`).
+                if self.phase < 2 && self.proj_decides(p.body, a) {
+                    return Fire::Wait;
                 }
             }
             self.unify_now(p.a, p.b);
@@ -608,14 +742,39 @@ impl Chk<'_> {
             self.release_expected(bi, n);
         }
         if self.phase >= 1 {
-            let to = self.shallow(p.b);
-            if self.phase == 1
-                && !self.is_infer(to)
-                && matches!(self.kind(to), tk::ADT | tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
-                && matches!(self.node_kind(p.node), k::E_METHOD | k::E_CALL)
-                && self.has_live_pend(p.body, |_, _, q| q.node == p.node && matches!(q.kind, pk::METHOD | pk::CALL))
-            {
-                return Fire::Wait;
+            if self.phase == 1 {
+                // Multi-source arm / closure-return coercions (e.g. `#[instrument(ret)]`, `demand.rs:606`, `cmse.rs:22`):
+                // only while `to0` is still unknown (never delay once `to0` is concrete, or for `{int}`/`{float}` vars):
+                // wait while `pat_hold`, while another arm/return into `to` is already known (it will resolve `to` via
+                // `coerce_many` without destroying this coercion site), or while an inner coercion targets `from`.
+                if self.is_infer(to0)
+                    && !matches!(self.ent(from)[2], 1 | 2)
+                    && matches!(p.c, cm::ARM | cm::EXPECT)
+                    && self.has_other_arm_source(i)
+                    && (self.pat_hold
+                        || self.has_known_other_arm_source(i)
+                        || self.has_live_pend(p.body, |s, j, q| {
+                            j != i && q.kind == pk::COERCE && s.shallow(q.b) == from
+                        }))
+                {
+                    return Fire::Wait;
+                }
+                // Untyped closure param passed to a `&T` parameter (`expr.rs:3370`: `.filter(|field| f(field))`):
+                // wait through `pat_hold` so `.filter` binds `field: &&T` before deref-coercing to `&T`.
+                if self.pat_hold
+                    && matches!(self.kind(to0), tk::REF | tk::REF_MUT)
+                    && self.is_untyped_closure_param(bi, p.node)
+                {
+                    return Fire::Wait;
+                }
+                // Local whose `for`/`match` pattern binding or iterator-item projection is still live
+                // (`link.rs:2362`: `for obj in ...`): wait so `&Cow<str>` deref-coerces to `&str`.
+                if !self.is_infer(to0)
+                    && matches!(self.kind(to0), tk::REF | tk::REF_MUT)
+                    && (self.local_pat_live(bi, p.node) || self.proj_decides(p.body, from))
+                {
+                    return Fire::Wait;
+                }
             }
             return self.unify_coerce(p.a, p.b);
         }
@@ -654,6 +813,14 @@ impl Chk<'_> {
     fn coerce_to_unknown(&mut self, i: usize, from: u32, to: u32) -> Fire {
         let p = self.pend[i];
         let fk = self.kind(from);
+        // A reference whose pointee is still an unresolved variable (`&child.shape` before `pk::FIELD` resolves
+        // `Box<Shape>`) must wait in phase 0 / `pat_hold` before unifying `?E = &?F` and bypassing deref coercion.
+        if (self.phase == 0 || self.pat_hold) && matches!(fk, tk::REF | tk::REF_MUT) {
+            let pt = self.ent(from)[1];
+            if self.is_unresolved_var(pt) {
+                return Fire::Wait;
+            }
+        }
         // An arm of an `if` / `match` in an expected position (a borrow's operand, an argument, a field's value, an
         // array element: rules 780, 781) waits in phase 0 for the type the position gives it, when it could unsize
         // (`&mut if c { Box::new(a) } else { Box::new(b) }` against `&mut Box<dyn Tr>`; `f(if c { Box::new(D) } else {
@@ -687,8 +854,14 @@ impl Chk<'_> {
         // Unifying with the first arm to fire made the others coerce to it, or not at all (`if c { &s() } else { "" }`
         // typed the call `str`).
         let pointer_like =
-            matches!(fk, tk::REF | tk::REF_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::PTR_MUT | tk::PTR_CONST);
-        if pointer_like && (p.c == cm::ARM || (p.c == cm::EXPECT && self.phase >= 1 && self.in_array(p.node))) {
+            matches!(fk, tk::REF | tk::REF_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::PTR_MUT | tk::PTR_CONST)
+                || (fk == tk::ADT && (self.ent(from)[1] == self.lang.boxed || self.adt_coerces(self.ent(from)[1])));
+        if pointer_like
+            && (p.c == cm::ARM
+                || (p.c == cm::EXPECT
+                    && self.phase >= 1
+                    && (self.in_array(p.node) || self.has_other_arm_source(i))))
+        {
             match self.coerce_many(i) {
                 crate::lub::Many::Ty(m) => {
                     self.unify_now(to, m);
@@ -719,7 +892,10 @@ impl Chk<'_> {
                 false
             }
         };
+        let safe_fn_ptr =
+            fk == tk::FN_PTR && self.s.tcx.list(self.ent(from)[1])[0] & concorde_ty::consts::fnh::UNSAFE == 0;
         let may_coerce = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
+            || safe_fn_ptr
             || adt_coerces;
         // `cm::DECIDED_EARLIER`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`), or an
         // obligation of the method selects (`fn join<S>(&self, sep: S) where Self: Join<S>`): it also waits through
@@ -736,8 +912,22 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         // A target a pending projection decides (an input `<<T::A as Tr2>::B as Tr3>::C` that normalizes to `fn()
-        // -> u8`): rustc has normalized the signature before it coerces, so a closure source reifies.
-        if self.phase == 0 && may_coerce && self.proj_decides(p.body, to) {
+        // -> u8`, or `&[]` in `opt.map_or(&[], |xs| &xs[..])` unsizing to `&[T]`): rustc has normalized the signature
+        // before it coerces. For array refs (`&[]`), also wait in phase 0 for a closure's `FnOnce::Output` or live
+        // `cm::EXPECT`/`cm::ARM` coercion targeting `to`, while non-array sources like `ptr::null()` in
+        // `superclass.map_or(ptr::null(), |c| c)` let `ptr::null()` decide `*const ?T` first.
+        let target_proj = if self.is_array_ref(from) {
+            self.proj_decides(p.body, to)
+                || self.has_live_pend(p.body, |s, j, q| {
+                    j != i
+                        && q.kind == pk::COERCE
+                        && matches!(q.c, cm::EXPECT | cm::ARM)
+                        && s.shallow(q.b) == to
+                })
+        } else {
+            self.non_closure_proj_decides(p.body, to)
+        };
+        if self.phase == 0 && may_coerce && target_proj {
             return Fire::Wait;
         }
         // Drain this body's queued equalities before letting the source decide an unknown target.
@@ -761,6 +951,11 @@ impl Chk<'_> {
             return Fire::Done;
         }
         let (sa, sb) = (self.shallow(a), self.shallow(b));
+        // Drain this body's queued equalities before assuming `sa` is still unknown (e.g. `pk::FIELD` just fired
+        // earlier in the same round on `&child.shape` / `&defining_use.arg_regions`).
+        if self.is_infer(sa) && !self.is_infer(sb) && self.drain_own_resolves(a) {
+            return self.fire_coerce(i);
+        }
         // Borrow operand gets sized referent as expected type (rule 780).
         if self.is_infer(sa)
             && !self.is_infer(sb)
@@ -770,19 +965,33 @@ impl Chk<'_> {
             self.unify_now(a, b);
             return self.fire_coerce(i);
         }
-        // Unsize/deref coercion needs source pointee first (through phase 0, `pat_hold` rule 704, or pending coerce).
+        // Unsize/deref coercion needs source pointee first (through phase 0, `pat_hold` rule 704, or a live producer
+        // targeting `sa` directly — never an unrelated body item, which would deadlock `let x; x = ...; x.m()`).
         if self.is_infer(sa) && !self.is_infer(sb) {
             if self.phase == 0 || self.pat_hold {
                 return Fire::Wait;
             }
-            if self.phase == 1 && self.has_live_pend(p.body, |s, j, q| j != i && q.kind == pk::COERCE && s.shallow(q.b) == sa) {
+            if self.phase == 1
+                && self.has_live_pend(p.body, |s, j, q| {
+                    j != i
+                        && ((q.kind == pk::COERCE && s.shallow(q.b) == sa)
+                            || (matches!(q.kind, pk::FIELD | pk::METHOD | pk::CALL | pk::INDEX)
+                                && q.node != NONE
+                                && s.shallow(s.ty[q.node as usize]) == sa)
+                            || (q.kind == pk::PROJ && s.shallow(q.b) == sa))
+                })
+            {
                 return Fire::Wait;
             }
         }
         if self.phase == 0 && sa != sb && self.is_unresolved_var(sa) && self.is_unresolved_var(sb) {
             return Fire::Wait;
         }
-        if p.c == cm::EXPECT && self.is_infer(sb) && self.phase == 0 && self.kind(sa) == tk::ARRAY {
+        if matches!(p.c, cm::EXPECT | cm::ASSIGN)
+            && self.is_infer(sb)
+            && (self.phase == 0 || (p.c == cm::ASSIGN && self.pat_hold))
+            && self.kind(sa) == tk::ARRAY
+        {
             return Fire::Wait;
         }
         // Rule 782 / rule 720: expected call whose output holds this input's pointee `?T` waits for the output.
@@ -796,11 +1005,14 @@ impl Chk<'_> {
         {
             return Fire::Wait;
         }
-        if matches!(p.c, cm::SHARED_POINTEE | cm::POINTEE_SHARED_OUT)
+        if ((p.c == cm::SHARED_POINTEE && (self.phase == 0 || self.pat_hold))
+            || (p.c == cm::POINTEE_SHARED_OUT && self.phase == 0))
             && self.is_infer(sb)
-            && self.phase == 0
             && (self.is_unresolved_var(sa) || self.deref_step(bi, sa).is_some())
         {
+            if self.drain_own_resolves(b) {
+                return self.fire_coerce(i);
+            }
             return Fire::Wait;
         }
         if self.phase == 0 && self.struct_unsize_waits(sa, sb) {
@@ -1050,7 +1262,7 @@ impl Chk<'_> {
     /// Whether the ADT `def` has a `CoerceUnsized` impl (`Box`, `Rc`, `Pin`, a program's own smart pointer): only such
     /// an ADT coerces by unsizing what it points at. For any other (`ThinBox<?D>` to `ThinBox<dyn Error>`) the
     /// coercion is a unification, which decides the variable.
-    fn adt_coerces(&self, def: u32) -> bool {
+    pub(crate) fn adt_coerces(&self, def: u32) -> bool {
         match self.lang.coerce_adts.get().and_then(|o| o.as_deref()) {
             Some(defs) => defs.binary_search(&def).is_ok(),
             None => true,
@@ -1407,7 +1619,16 @@ impl Chk<'_> {
             }
             let (ef, et) = (self.ent(from), self.ent(target));
             if ef[0] == tk::ADT && ef[1] == et[1] {
-                if !self.adt_coerces(et[1]) {
+                if let Some((sx, sy)) = self.pin_unsize(from, target) {
+                    if self.is_infer(sx) && self.phase == 0 {
+                        return Fire::Wait;
+                    }
+                    if self.kind(sy) == tk::SLICE {
+                        self.unify_array_slice(sx, sy);
+                    } else if self.kind(sy) == tk::DYN {
+                        self.unsize_hint(bi, sx, sy);
+                    }
+                } else if !self.adt_coerces(et[1]) {
                     self.unify(from, target);
                 } else if let (Some(fa), Some(ta)) =
                     (self.list_ref(ef[2]).first().copied(), self.list_ref(et[2]).first().copied())
@@ -1415,8 +1636,25 @@ impl Chk<'_> {
                     let (sf, st) = (self.shallow(fa), self.shallow(ta));
                     if self.kind(sf) == tk::ARRAY && self.kind(st) == tk::SLICE {
                         self.unify_array_slice(sf, st);
+                    } else if self.kind(st) == tk::DYN && self.kind(sf) != tk::DYN {
+                        if self.is_infer(sf) && self.phase == 0 {
+                            return Fire::Wait;
+                        }
+                        self.unsize_hint(bi, sf, st);
                     }
                 }
+            }
+        }
+        // `[] as [u8; 0]`, `[1, 2] as [u8; 2]`, `(1, 2) as (u8, u16)`: an identity cast between arrays or tuples
+        // unifies source and target so `[] as [u8; 0]` binds `[?T; 0]` to `[u8; 0]` instead of falling back to
+        // `[(); 0]` (e.g. `http::header::value::HeaderValue::from_static`).
+        if matches!(self.kind(target), tk::ARRAY | tk::TUPLE) {
+            let from = self.shallow(self.ty[(base + first_op) as usize]);
+            if self.is_infer(from) && self.phase == 0 {
+                return Fire::Wait;
+            }
+            if self.kind(from) == self.kind(target) {
+                self.unify(from, target);
             }
         }
         if b.kind[x as usize] == k::E_LIT {
@@ -1482,39 +1720,70 @@ impl Chk<'_> {
         let ot = self.ty[(base + op) as usize];
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let e = self.ent(h);
-        if e[0] != tk::ADT || (e[1] != self.lang.option && e[1] != self.lang.result) {
-            // Any other `Try` type: the output is `<T as Try>::Output`.
-            let out = self.fresh();
-            let try_out = if self.lang.try_output != 0 {
-                self.lang.try_output
+        let is_opt = e[0] == tk::ADT && e[1] == self.lang.option;
+        let is_res = e[0] == tk::ADT && e[1] == self.lang.result;
+        if p.a == NONE {
+            if is_opt || is_res {
+                let arg0 = self.list_ref(e[2])[0];
+                let t = self.ty[p.node as usize];
+                self.unify(t, arg0);
+                if self.is_unresolved_var(arg0) {
+                    self.diverging.push((arg0, bi as u32));
+                }
             } else {
-                self.f.lookup("core::ops::try_trait::Try::Output")
-            };
-            let alias = self.mk_alias(try_out, &[h]);
-            self.push_proj(bi, alias, out);
-            let t = self.ty[p.node as usize];
-            self.unify(t, out);
-            self.diverging.push((out, bi as u32));
-            return Fire::Done;
+                // Any other `Try` type: the output is `<T as Try>::Output`.
+                let out = self.fresh();
+                let try_out = if self.lang.try_output != 0 {
+                    self.lang.try_output
+                } else {
+                    self.f.lookup("core::ops::try_trait::Try::Output")
+                };
+                let alias = self.mk_alias(try_out, &[h]);
+                self.push_proj(bi, alias, out);
+                let t = self.ty[p.node as usize];
+                self.unify(t, out);
+                self.diverging.push((out, bi as u32));
+            }
+            self.pend[i].a = 1;
         }
-        let (arg0, arg1) = {
-            let args = self.list_ref(e[2]);
-            (args[0], args.get(1).copied().unwrap_or(0))
-        };
-        let t = self.ty[p.node as usize];
-        self.unify(t, arg0);
-        if e[1] == self.lang.result {
-            let ret = self.try_target_of(bi, n);
-            // Wait in phase 0 for enclosing closure's return type (rule 701).
-            if self.phase == 0 && self.has_vars(arg1) && self.is_unresolved_var(ret) {
+        let (ret, in_try_block) = self.try_target_is_try_block(bi, n);
+        // Wait while `ret` is still unresolved so closure return statements (`automerge` `chunk.rs:251`) and outer
+        // `.collect::<Result<_, E>>()` consumers (`kiem` `bulk.rs:167`) decide `ret` before `fire_try` checks `From`.
+        // Only infer `Option`/`Result`/`ControlFlow` for an unannotated `try { ... }` block (at `phase >= 1`,
+        // including `pat_hold`, so outer coercions like `Box::new(..)` see the concrete `Option`/`Result`).
+        if self.is_unresolved_var(ret) {
+            if self.phase == 0 || (!in_try_block && self.pat_hold) {
                 return Fire::Wait;
             }
+            if in_try_block {
+                if is_opt {
+                    let ov = self.fresh();
+                    let opt_ty = self.adt(self.lang.option, &[ov]);
+                    self.unify_now(ret, opt_ty);
+                } else if is_res {
+                    let rv = self.fresh();
+                    let re = self.fresh();
+                    let res_ty = self.adt(self.lang.result, &[rv, re]);
+                    self.unify_now(ret, res_ty);
+                } else if e[0] == tk::ADT {
+                    let cf = self.f.lookup("core::ops::control_flow::ControlFlow");
+                    if cf != NONE && e[1] == cf {
+                        let b_ty = self.list_ref(e[2])[0];
+                        let cv = self.fresh();
+                        let cf_ty = self.adt(cf, &[b_ty, cv]);
+                        self.unify_now(ret, cf_ty);
+                    }
+                }
+            }
+        }
+        if is_res {
+            let arg1 = self.list_ref(e[2]).get(1).copied().unwrap_or(0);
             let r = self.shallow(ret);
             let re = self.ent(r);
             if re[0] == tk::ADT && re[1] == self.lang.result {
                 let ev = self.shallow(self.list_ref(re[2])[1]);
                 if self.is_infer(ev) || self.has_vars(arg1) {
-                    if self.phase == 0 {
+                    if self.phase == 0 || (!in_try_block && self.pat_hold) {
                         return Fire::Wait;
                     }
                     if self.is_infer(ev) {
@@ -1525,9 +1794,6 @@ impl Chk<'_> {
                     }
                 }
             }
-        }
-        if self.is_unresolved_var(arg0) {
-            self.diverging.push((arg0, bi as u32));
         }
         Fire::Done
     }
@@ -2470,5 +2736,757 @@ mod tests {
         let (typed, v) = chk.typed_with_verdicts(false);
         assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "expected !Send E0277, got {:?}", v[0]);
         assert_eq!(crate::errors::ek::code(typed[0].errors[0].kind), Some("E0277"));
+    }
+
+    /// Wave 52 (`derive_where`): `deref_step` must autoderef through `dyn Trait` when `Trait: Deref<Target = U>`.
+    #[test]
+    fn deref_step_autoderefs_through_dyn_trait_with_deref_supertrait() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::consts::lk;
+        use concorde_ty::solve_cpu::world::Pred;
+
+        let mut tcx = base_tcx();
+        let empty = tcx.intern_list(&[]);
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let target_ty = tcx.mk(tk::ADT, 1, empty);
+        let deref_self = tcx.intern_list(&[p0]);
+        let deref_alias = tcx.alias(3, &[p0]);
+        let dyn_list = tcx.intern_list(&[4, 0, 0, 0]);
+        let dyn_tr = tcx.mk(tk::DYN, dyn_list, 0);
+        let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        tcx.freeze();
+
+        let mut w = empty_world(6);
+        w.preds = vec![
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_SUPER, neg: false, a: deref_self, b: 2 },
+            Pred { kind: ppk::PROJ, tags: ppk::TAG_SUPER, neg: false, a: deref_alias, b: target_ty },
+        ];
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0),   // 1: Target
+            def(dk::TRAIT, 0, 0),    // 2: Deref
+            def(dk::ASSOC_TY, 2, 0), // 3: Deref::Target
+            def(dk::TRAIT, 0, 0),    // 4: TraitImpl: Deref<Target = Target>
+            def(dk::FN, 0, 0),       // 5: fn test
+        ];
+        w.gen_total[2] = 1;
+        w.lang[2] = 31; // `LANG[30] == "deref"`
+        w.lang_def[30] = 2;
+        (w.gen_total[4], w.pred_first[4], w.pred_count[4]) = (1, 0, 2);
+        w.ty_of[5] = sig;
+
+        let f = empty_facts(&w);
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target) = (2, 3);
+        let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        assert_eq!(
+            chk.deref_step(0, dyn_tr),
+            Some((target_ty, true)),
+            "deref_step must resolve `<dyn TraitImpl as Deref>::Target` to `Target` (overloaded)"
+        );
+        let _ = lk::SIZED;
+    }
+
+    /// Wave 52C (`rustc 1.99.1`): unannotated `try { opt?; }` infers `Option<()>`, `dk::FOREIGN_TY` works in
+    /// `rel_prefix`, `open_opaques` preserves nested assoc-type projections, and `Box<[T; 0]>` coerces to `Box<[T]>`.
+    #[test]
+    fn wave52c_try_block_foreign_prefix_nested_opaque_and_box_lub() {
+        use concorde_ty::consts::{ck, pk as ppk};
+        use concorde_ty::solve_cpu::world::Pred;
+
+        let mut tcx = base_tcx();
+        let (u32_ty, usize_ty) = (ty::UINT0 + 2, ty::UINT0 + 5);
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let opt_u32 = tcx.adt(1, &[u32_ty]);
+        let opt_p0 = tcx.adt(1, &[p0]);
+        let opt_try_args = tcx.intern_list(&[opt_p0]);
+        let box_arr0 = {
+            let z = tcx.intern_list(&[ck::VALUE, usize_ty, 0, 0]);
+            let arr = tcx.mk(tk::ARRAY, u32_ty, z);
+            tcx.adt(6, &[arr])
+        };
+        let box_slice = {
+            let sl = tcx.mk(tk::SLICE, u32_ty, 0);
+            tcx.adt(6, &[sl])
+        };
+        let sig_try = fn_sig(&mut tcx, &[opt_u32], ty::UNIT);
+        // Def 8 = opaque `{opaque#0}` of fn 7 with nested projection `<<O as Iter>::Item as Iter>::Item = u32`.
+        let opq = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 8, &[]);
+        let opq_iter = tcx.intern_list(&[opq]);
+        let opq_item = tcx.alias(10, &[opq]);
+        let opq_item_iter = tcx.intern_list(&[opq_item]);
+        let opq_item_item = tcx.alias(10, &[opq_item]);
+        let sig_opq = fn_sig(&mut tcx, &[], opq);
+        tcx.freeze();
+
+        let mut w = empty_world(12);
+        w.preds = vec![
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: opq_iter, b: 9 },
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: opq_item_iter, b: 9 },
+            Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: opq_item_item, b: u32_ty },
+        ];
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::ENUM, 0, 0),       // 1: Option<T>
+            def(dk::TRAIT, 0, 0),      // 2: Try
+            def(dk::ASSOC_TY, 2, 0),   // 3: Try::Output
+            def(dk::IMPL, 0, 0),       // 4: impl<T> Try for Option<T>
+            def(dk::ASSOC_TY, 4, 0),   // 5: type Output = T
+            def(dk::STRUCT, 0, 0),     // 6: Box<T>
+            def(dk::FN, 0, 0),         // 7: fn with opaque return + try block
+            def(0, 7, NONE),           // 8: {opaque#0}
+            def(dk::TRAIT, 0, 0),      // 9: Iterator
+            def(dk::ASSOC_TY, 9, 0),   // 10: Iterator::Item
+            def(dk::FOREIGN_TY, 0, 0), // 11: extern { type RustString; }
+        ];
+        w.gen_total[1] = 1;
+        w.gen_total[2] = 1;
+        w.gen_total[4] = 1;
+        w.gen_total[6] = 1;
+        w.gen_total[9] = 1;
+        w.ty_of[5] = p0;
+        w.ty_of[7] = sig_opq;
+        (w.pred_first[8], w.pred_count[8]) = (0, 3);
+        w.assoc.insert((4, concorde_ty::solve_cpu::world::NS_TYPE | 0), 5);
+        w.assoc.insert((2, concorde_ty::solve_cpu::world::NS_TYPE | 0), 3);
+        let simp_opt = simp_of(&tcx, opt_p0);
+        w.impl_trait[4] = 2;
+        w.impls.push(impl_rec(4, 2, opt_p0, simp_opt, opt_try_args));
+        w.tent = vec![[2, simp_opt, 0]];
+        w.tseg[2] = [0, NONE, 1];
+
+        // 1. Test `open_opaques` preserves nested `<<?v as Iter>::Item as Iter>::Item = u32` (not `<?v as Iter>::Item`).
+        let f = empty_facts(&w);
+        let mut lang = Lang::new(&f);
+        (lang.option, lang.try_, lang.try_output, lang.boxed) = (1, 2, 3, 6);
+        let b_opq = Ast::fn_body(7, 0, 0, |_, _, _| {});
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_opq]);
+        chk.define_opaque_returns();
+        let projs: Vec<_> = chk.pend.iter().filter(|p| p.kind == crate::cx::pk::PROJ).collect();
+        assert_eq!(
+            projs.len(),
+            2,
+            "nested `<<?v as Iter>::Item as Iter>::Item = u32` must flatten into 2 PROJs, not overwrite `es[0]`"
+        );
+        assert_ne!(projs[0].b, u32_ty, "inner `<?v as Iter>::Item` must bind to fresh var, not `u32`");
+        assert_eq!(projs[1].b, u32_ty, "outer `<?inner as Iter>::Item` must bind to `u32`");
+        let outer_self = chk.s.tcx.list(chk.s.tcx.ent(projs[1].a)[2])[0];
+        assert_eq!(outer_self, projs[0].b, "outer PROJ self must equal inner PROJ result");
+        // 2. Test `coerces_to` unsizes `Box<[u32; 0]>` -> `Box<[u32]>`.
+        assert!(chk.coerces_to(0, box_arr0, box_slice), "Box<[u32; 0]> must coerce to Box<[u32]>");
+        // 3. Test `rel_prefix` on `dk::FOREIGN_TY` returns `tk::FOREIGN`.
+        let mut path_node = 0u32;
+        let b_for = Ast::fn_body(7, 0, 0, |a, blk, _| {
+            path_node = a.node(k::E_PATH, 0, 0, blk);
+            a.0.res[path_node as usize] = res::def(11);
+        });
+        let mut chk_f = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_for]);
+        let fp = chk_f.rel_prefix(0, path_node, None);
+        assert!(fp.is_some_and(|t| chk_f.kind(t) == tk::FOREIGN), "expected tk::FOREIGN, got {fp:?}");
+
+        // 4. Test unannotated `let _ = try { opt?; };` infers `Option<()>`.
+        w.ty_of[7] = sig_try;
+        let mut try_node = 0u32;
+        let b_try = Ast::fn_body(7, 0, 1, |a, blk, ps| {
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                a.node(k::PAT_WILD, 0, 0, sl);
+                try_node = a.wrap(k::E_BLOCK, k::F_TRY, 0, sl, |a, tb| {
+                    a.wrap(k::STMT_SEMI, 0, 0, tb, |a, se| {
+                        a.wrap(k::E_TRY, 0, 0, se, |a, tr| {
+                            a.local(tr, ps[0]);
+                        });
+                    });
+                    tb
+                });
+            });
+        });
+        let mut chk_t = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_try]);
+        chk_t.run();
+        let (typed, v) = chk_t.typed_with_verdicts(false);
+        assert_eq!(v, vec![Verdict::Clean], "expected unannotated `try {{ opt?; }}` to pass, got {:?}", v[0]);
+        let tty = typed[0].ty[try_node as usize];
+        assert_eq!(chk_t.kind(tty), tk::ADT, "expected Option<()> ADT");
+        assert_eq!(chk_t.ent(tty)[1], 1, "expected Option def 1");
+    }
+
+    /// Regression for `rustc_demangle::v0::demangle` (`#1392` Wave 52C P0):
+    /// `let x; x = s; x.as_bytes();` where `s: &str` and `str::as_bytes(&self) -> &[u8]` must resolve without
+    /// deadlocking `cm::ASSIGN` against the downstream `pk::METHOD`.
+    #[test]
+    fn deferred_assign_before_method_call_does_not_deadlock() {
+        let mut tcx = base_tcx();
+        let ref_str = tcx.mk(tk::REF, ty::STR, 0);
+        let slice_u8 = tcx.mk(tk::SLICE, ty::UINT0, 0);
+        let ref_u8 = tcx.mk(tk::REF, slice_u8, 0);
+        let as_bytes_sig = fn_sig(&mut tcx, &[ref_str], ref_u8);
+        let fn_main_sig = fn_sig(&mut tcx, &[ref_str], ref_u8);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=impl str, 2=as_bytes, 3=fn main(s: &str) -> &[u8]
+        let sym_as_bytes = 0u32;
+        let mut w = empty_world(4);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_FN, 1, sym_as_bytes),
+            def(dk::FN, 0, 1),
+        ];
+        w.ty_of[1] = ty::STR;
+        w.ty_of[2] = as_bytes_sig;
+        w.ty_of[3] = fn_main_sig;
+        let simp = simp_of(&tcx, ty::STR);
+        w.impls.push(impl_rec(1, NONE, ty::STR, simp, 0));
+        w.assoc.insert((1, NS_VALUE | sym_as_bytes), 2);
+
+        let mut f = empty_facts(&w);
+        f.syms.push("as_bytes".to_string());
+        f.inherent_methods.insert((simp, sym_as_bytes), vec![(1, 2)]);
+        let lang = Lang::new(&f);
+
+        // fn main(s: &str) -> &[u8] { let x; x = s; x.as_bytes() }
+        let b = Ast::fn_body(3, 0, 1, |a, blk, ps| {
+            let mut pat_x = 0u32;
+            a.wrap(k::STMT_LET, 0, 0, blk, |a, sl| {
+                pat_x = a.node(k::PAT_IDENT, 0, 0, sl);
+            });
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, se| {
+                a.wrap(k::E_ASSIGN, 0, 0, se, |a, asgn| {
+                    a.local(asgn, pat_x);
+                    a.local(asgn, ps[0]);
+                });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                a.wrap(k::E_METHOD, 0, 0, se, |a, mc| {
+                    a.local(mc, pat_x);
+                    a.node(k::PATH_SEG, 0, sym_as_bytes, mc);
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (_, v) = chk.typed_with_verdicts(false);
+        assert_eq!(v, vec![Verdict::Clean], "deferred `let x; x = s; x.as_bytes()` deadlocked: {:?}", v[0]);
+    }
+
+    /// Regression for `rustc_mir_build/src/builder/matches/mod.rs:885`:
+    /// `let visit = |subpat| take_ref(subpat); visit(&bx);` where `bx: Box<u32>` and `take_ref(&u32)` — a local
+    /// closure (not an argument of a higher-order call) must let its body bind `subpat: &u32` so calling
+    /// `visit(&bx)` deref-coerces `&Box<u32>` to `&u32`.
+    #[test]
+    fn local_closure_untyped_param_binds_from_body_for_caller_deref_coerce() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+        let box_u32 = tcx.adt(1, &[u32_ty]);
+        let ref_box_u32 = tcx.mk(tk::REF, box_u32, 0);
+        let take_ref_sig = fn_sig(&mut tcx, &[ref_u32], ty::UNIT);
+        let caller_sig = fn_sig(&mut tcx, &[ref_box_u32], ty::UNIT);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=struct Box<T>, 2=fn take_ref(&u32), 3=fn caller(&Box<u32>)
+        let mut w = empty_world(4);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 1),
+        ];
+        (w.gen_total[1], w.gen_own[1]) = (1, 1);
+        w.ty_of[2] = take_ref_sig;
+        w.ty_of[3] = caller_sig;
+
+        let mut f = empty_facts(&w);
+        for name in ["m", "m::Box", "m::take_ref", "m::caller"] {
+            f.paths.push_child(NONE, name);
+        }
+        let mut lang = Lang::new(&f);
+        lang.boxed = 1;
+
+        let b = Ast::fn_body(3, 0, 1, |a, blk, ps| {
+            let mut pat_visit = 0u32;
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                pat_visit = a.node(k::PAT_IDENT, 0, 0, sl);
+                a.wrap(k::E_CLOSURE, 0, 0, sl, |a, cl| {
+                    let mut subpat = 0u32;
+                    a.wrap(k::PARAM, 0, 0, cl, |a, par| {
+                        subpat = a.node(k::PAT_IDENT, 0, 0, par);
+                    });
+                    a.wrap(k::E_CALL, 0, 0, cl, |a, call| {
+                        a.def_path(call, 2);
+                        a.local(call, subpat);
+                    });
+                });
+            });
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, se| {
+                a.wrap(k::E_CALL, 0, 0, se, |a, call| {
+                    a.local(call, pat_visit);
+                    a.local(call, ps[0]);
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (_, v) = chk.typed_with_verdicts(false);
+        assert_eq!(v, vec![Verdict::Clean], "local closure param must bind `&u32` from body: {:?}", v[0]);
+    }
+
+    /// Regression for `objc2::runtime::declare::ClassBuilder::with_superclass` (`fnvrust` Wave 52J):
+    /// `opt.map_or(null(), |c| c)` where `opt: Opt<&u32>` and `null() -> *const ?T` — the closure's
+    /// `FnOnce::Output == ?U` projection must not defer arg 1 (`null()`) via `cm::DECIDED_EARLIER`, so `null()`
+    /// sets `?U = *const ?T` and `|c| c` coerces `&u32 -> *const u32`.
+    #[test]
+    fn map_or_null_ptr_before_closure_coerces_ref_to_const_ptr() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::world::NS_TYPE;
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+        let ptr_u32 = tcx.mk(tk::PTR_CONST, u32_ty, 0);
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let p2 = tcx.mk(tk::PARAM, 2, 0);
+        let ptr_p0 = tcx.mk(tk::PTR_CONST, p0, 0);
+        // Defs: 0=mod, 1=trait FnOnce<A>, 2=FnOnce::Output, 3=struct Opt<T>, 4=impl<T> Opt<T>,
+        //       5=Opt::map_or<U, F>(self, default: U, f: F) -> U where F: FnOnce<(T,), Output = U>,
+        //       6=fn null<T>() -> *const T, 7=fn test(opt: Opt<&u32>) -> *const u32
+        let opt_p0 = tcx.adt(3, &[p0]);
+        let opt_ref_u32 = tcx.adt(3, &[ref_u32]);
+        let tup_p0 = tcx.tuple(&[p0]);
+        let fnonce_args = tcx.intern_list(&[p2, tup_p0]);
+        let proj_out = tcx.mk(tk::ALIAS_PROJ, 2, fnonce_args);
+        let map_or_sig = fn_sig(&mut tcx, &[opt_p0, p1, p2], p1);
+        let null_sig = fn_sig(&mut tcx, &[], ptr_p0);
+        let test_sig = fn_sig(&mut tcx, &[opt_ref_u32], ptr_u32);
+        tcx.freeze();
+
+        let sym_map_or = 0u32;
+        let mut w = empty_world(8);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_FN, 4, sym_map_or),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+        ];
+        w.gen_total[1] = 2;
+        w.gen_total[2] = 2;
+        (w.gen_total[3], w.gen_own[3]) = (1, 1);
+        (w.gen_total[4], w.gen_own[4], w.ty_of[4]) = (1, 1, opt_p0);
+        (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (3, 2, map_or_sig);
+        (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (1, 1, null_sig);
+        w.ty_of[7] = test_sig;
+        w.lang[1] = concorde_ty::solve_cpu::consts::lk::FN_ONCE as u8;
+        w.lang[2] = concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as u8;
+        w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE as usize - 1] = 1;
+        w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as usize - 1] = 2;
+        w.assoc.insert((1, NS_TYPE | 1), 2);
+        let simp_opt = simp_of(&tcx, opt_p0);
+        w.impls.push(impl_rec(4, NONE, opt_p0, simp_opt, 0));
+        w.assoc.insert((4, NS_VALUE | sym_map_or), 5);
+        w.preds = vec![
+            concorde_ty::solve_cpu::world::Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fnonce_args, b: 1 },
+            concorde_ty::solve_cpu::world::Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: proj_out, b: p1 },
+        ];
+        (w.pred_first[5], w.pred_count[5]) = (0, 2);
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["map_or".into(), "Output".into()];
+        for name in ["m", "m::FnOnce", "m::FnOnce::Output", "m::Opt", "m::impl", "m::map_or", "m::null", "m::test"] {
+            f.paths.push_child(NONE, name);
+        }
+        f.has_self[5] = true;
+        f.inherent_methods.insert((simp_opt, sym_map_or), vec![(4, 5)]);
+
+        let mut lang = Lang::new(&f);
+        (lang.fn_once, lang.fn_once_output) = (1, 2);
+
+        // fn test(opt: Opt<&u32>) -> *const u32 { let p = opt.map_or(null(), |c| c); p }
+        let mut mc_node = 0u32;
+        let b = Ast::fn_body(7, 0, 1, |a, blk, ps| {
+            let mut pat_p = 0u32;
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                pat_p = a.node(k::PAT_IDENT, 0, 0, sl);
+                mc_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
+                    a.local(mc, ps[0]);
+                    a.node(k::PATH_SEG, 0, sym_map_or, mc);
+                    a.wrap(k::E_CALL, 0, 0, mc, |a, c| {
+                        a.def_path(c, 6);
+                    });
+                    a.wrap(k::E_CLOSURE, 0, 0, mc, |a, cl| {
+                        let mut c_pat = 0u32;
+                        a.wrap(k::PARAM, 0, 0, cl, |a, par| {
+                            c_pat = a.node(k::PAT_IDENT, 0, 0, par);
+                        });
+                        a.local(cl, c_pat);
+                    });
+                    mc
+                });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                a.local(se, pat_p);
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert_eq!(v, vec![Verdict::Clean], "opt.map_or(null(), |c| c) must resolve to *const u32: {:?}", v[0]);
+        assert_eq!(typed[0].ty[mc_node as usize], ptr_u32);
+    }
+
+    /// Regression for `rustc_middle/src/hir/mod.rs:497` (`Wave 52K`):
+    /// `opt.map_or(&[], |xs| xs)` where `opt: Opt<&[u32]>` — `&[]` (an array ref) must wait for `<F as FnOnce>::Output`
+    /// so `|xs| xs` sets `?U = &[u32]` and `&[]` unsizes to `&[u32]`.
+    #[test]
+    fn map_or_empty_array_ref_before_closure_unsizes_to_slice() {
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::world::NS_TYPE;
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let slice_u32 = tcx.mk(tk::SLICE, u32_ty, 0);
+        let ref_slice_u32 = tcx.mk(tk::REF, slice_u32, 0);
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let p2 = tcx.mk(tk::PARAM, 2, 0);
+        let opt_p0 = tcx.adt(3, &[p0]);
+        let opt_slice = tcx.adt(3, &[ref_slice_u32]);
+        let tup_p0 = tcx.tuple(&[p0]);
+        let fnonce_args = tcx.intern_list(&[p2, tup_p0]);
+        let proj_out = tcx.mk(tk::ALIAS_PROJ, 2, fnonce_args);
+        let map_or_sig = fn_sig(&mut tcx, &[opt_p0, p1, p2], p1);
+        let test_sig = fn_sig(&mut tcx, &[opt_slice], ref_slice_u32);
+        tcx.freeze();
+
+        let sym_map_or = 0u32;
+        let mut w = empty_world(7);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_FN, 4, sym_map_or),
+            def(dk::FN, 0, 0),
+        ];
+        w.gen_total[1] = 2;
+        w.gen_total[2] = 2;
+        (w.gen_total[3], w.gen_own[3]) = (1, 1);
+        (w.gen_total[4], w.gen_own[4], w.ty_of[4]) = (1, 1, opt_p0);
+        (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (3, 2, map_or_sig);
+        w.ty_of[6] = test_sig;
+        w.lang[1] = concorde_ty::solve_cpu::consts::lk::FN_ONCE as u8;
+        w.lang[2] = concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as u8;
+        w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE as usize - 1] = 1;
+        w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as usize - 1] = 2;
+        w.assoc.insert((1, NS_TYPE | 1), 2);
+        let simp_opt = simp_of(&tcx, opt_p0);
+        w.impls.push(impl_rec(4, NONE, opt_p0, simp_opt, 0));
+        w.assoc.insert((4, NS_VALUE | sym_map_or), 5);
+        w.preds = vec![
+            concorde_ty::solve_cpu::world::Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fnonce_args, b: 1 },
+            concorde_ty::solve_cpu::world::Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: proj_out, b: p1 },
+        ];
+        (w.pred_first[5], w.pred_count[5]) = (0, 2);
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["map_or".into(), "Output".into()];
+        for name in ["m", "m::FnOnce", "m::FnOnce::Output", "m::Opt", "m::impl", "m::map_or", "m::test"] {
+            f.paths.push_child(NONE, name);
+        }
+        f.has_self[5] = true;
+        f.inherent_methods.insert((simp_opt, sym_map_or), vec![(4, 5)]);
+
+        let mut lang = Lang::new(&f);
+        (lang.fn_once, lang.fn_once_output) = (1, 2);
+
+        // fn test(opt: Opt<&[u32]>) -> &[u32] { let s = opt.map_or(&[], |xs| xs); s }
+        let mut mc_node = 0u32;
+        let b = Ast::fn_body(6, 0, 1, |a, blk, ps| {
+            let mut pat_s = 0u32;
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                pat_s = a.node(k::PAT_IDENT, 0, 0, sl);
+                mc_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
+                    a.local(mc, ps[0]);
+                    a.node(k::PATH_SEG, 0, sym_map_or, mc);
+                    a.wrap(k::E_REF, 0, 0, mc, |a, rf| {
+                        a.node(k::E_ARRAY, 0, 0, rf);
+                    });
+                    a.wrap(k::E_CLOSURE, 0, 0, mc, |a, cl| {
+                        let mut xs_pat = 0u32;
+                        a.wrap(k::PARAM, 0, 0, cl, |a, par| {
+                            xs_pat = a.node(k::PAT_IDENT, 0, 0, par);
+                        });
+                        a.local(cl, xs_pat);
+                    });
+                    mc
+                });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                a.local(se, pat_s);
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert_eq!(v, vec![Verdict::Clean], "opt.map_or(&[], |xs| xs) must unsize &[] to &[u32]: {:?}", v[0]);
+        assert_eq!(typed[0].ty[mc_node as usize], ref_slice_u32);
+    }
+
+    /// Regression for `http::header::value::HeaderValue::from_static` (`Wave 52M`):
+    /// `[] as [u8; 0]` must unify `[?T; 0]` with `[u8; 0]` instead of letting `?T` fall back to `()`.
+    #[test]
+    fn empty_array_identity_cast_unifies_element_ty() {
+        let mut tcx = base_tcx();
+        let u8_ty = ty::UINT0;
+        let usize_ty = ty::UINT0 + 5;
+        let len0 = tcx.intern_list(&[concorde_ty::consts::ck::VALUE, usize_ty, 0, 0]);
+        let arr_u8_0 = tcx.mk(tk::ARRAY, u8_ty, len0);
+        let test_sig = fn_sig(&mut tcx, &[], arr_u8_0);
+        tcx.freeze();
+
+        let mut w = empty_world(2);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0)];
+        w.ty_of[1] = test_sig;
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+
+        // fn test() -> [u8; 0] { [] as [u8; 0] }
+        let mut arr_node = 0u32;
+        let mut cast_node = 0u32;
+        let b = Ast::fn_body(1, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                cast_node = a.wrap(k::E_CAST, 0, 0, se, |a, c| {
+                    arr_node = a.node(k::E_ARRAY, 0, 0, c);
+                    a.wrap(k::TY_ARRAY, 0, 0, c, |a, ta| {
+                        a.wrap(k::TY_PATH, 0, 0, ta, |a, tp| {
+                            a.0.res[tp as usize] = res::make(res::PRIM, 6); // u8
+                            a.node(k::PATH_SEG, 0, 0, tp);
+                        });
+                        a.wrap(k::ARRAY_LEN, 0, 0, ta, |a, len| {
+                            a.0.litval[len as usize] = 0;
+                            let lit = a.node(k::E_LIT, 0, 0, len);
+                            a.0.lit[lit as usize] = crate::ast::lit::INT;
+                            a.0.litval[lit as usize] = 0;
+                        });
+                    });
+                    c
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, v) = chk.typed_with_verdicts(false);
+        assert_eq!(v, vec![Verdict::Clean], "[] as [u8; 0] must pass cleanly: {:?}", v[0]);
+        assert_eq!(typed[0].ty[arr_node as usize], arr_u8_0);
+        assert_eq!(typed[0].ty[cast_node as usize], arr_u8_0);
+    }
+
+    /// Regression for `m4/f32_panic_2015_upcast_clone` (`Wave 52W`, rule 94):
+    /// `let v = Box::new(1); let bar: Box<dyn Bar> = v.clone();` — `v.clone()` waits in Phase 0 because
+    /// `autoderef(Box<{int}>)` reaches `{int}`. At Phase 1 entry, `STMT_LET`'s `pk::COERCE(?ret, Box<dyn Bar>)`
+    /// must wait for `v.clone()` (`pk::METHOD`) to fire rather than unifying `?ret = Box<dyn Bar>` early and
+    /// triggering E0308 `mismatched types: i32 and dyn Bar`.
+    #[test]
+    fn box_int_clone_unsizes_to_box_dyn_trait_in_phase_1() {
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        // Defs:
+        //   0=mod, 1=trait Deref, 2=Deref::Target, 3=trait Clone, 4=Clone::clone(&self) -> Self,
+        //   5=trait Bar, 6=struct Box<T>, 7=impl<T> Deref for Box<T>, 8=Target=T,
+        //   9=impl<T> Clone for Box<T>, 10=Box::clone, 11=fn box_new<T>(T) -> Box<T>,
+        //   12=impl Bar for i32, 13=fn test()
+        let box_p0 = tcx.adt(6, &[p0]);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let ref_box_p0 = tcx.mk(tk::REF, box_p0, 0);
+        let deref_tref = tcx.intern_list(&[box_p0]);
+        let clone_tref = tcx.intern_list(&[box_p0]);
+        let bar_i32_tref = tcx.intern_list(&[ty::INT0 + 2]);
+        let dyn_bar = {
+            let l = tcx.intern_list(&[5, 0, 0, 0]);
+            tcx.mk(tk::DYN, l, 0)
+        };
+        let box_dyn_bar = tcx.adt(6, &[dyn_bar]);
+        let box_i32 = tcx.adt(6, &[ty::INT0 + 2]);
+        let sig_clone_tr = fn_sig(&mut tcx, &[ref_p0], p0);
+        let sig_clone_box = fn_sig(&mut tcx, &[ref_box_p0], box_p0);
+        let sig_box_new = fn_sig(&mut tcx, &[p0], box_p0);
+        let sig_test = fn_sig(&mut tcx, &[], box_dyn_bar);
+        tcx.freeze();
+
+        let sym_target = 0u32;
+        let sym_clone = 1u32;
+        let mut w = empty_world(14);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, sym_target),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_FN, 3, sym_clone),
+            def(dk::TRAIT, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 7, sym_target),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_FN, 9, sym_clone),
+            def(dk::FN, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::FN, 0, 0),
+        ];
+        w.gen_total[1] = 1;
+        w.gen_total[2] = 1;
+        w.gen_total[3] = 1;
+        w.gen_total[4] = 1;
+        w.ty_of[4] = sig_clone_tr;
+        w.gen_total[5] = 1;
+        (w.gen_total[6], w.gen_own[6]) = (1, 1);
+        (w.gen_total[7], w.gen_own[7], w.impl_trait[7], w.ty_of[7]) = (1, 1, 1, box_p0);
+        (w.gen_total[8], w.ty_of[8]) = (1, p0);
+        (w.gen_total[9], w.gen_own[9], w.impl_trait[9], w.ty_of[9]) = (1, 1, 3, box_p0);
+        (w.gen_total[10], w.ty_of[10]) = (1, sig_clone_box);
+        (w.gen_total[11], w.gen_own[11], w.ty_of[11]) = (1, 1, sig_box_new);
+        (w.impl_trait[12], w.ty_of[12]) = (5, ty::INT0 + 2);
+        w.ty_of[13] = sig_test;
+
+        let simp_box = simp_of(&tcx, box_p0);
+        let simp_i32 = simp_of(&tcx, ty::INT0 + 2);
+        w.impls = vec![
+            impl_rec(7, 1, box_p0, simp_box, deref_tref),
+            impl_rec(9, 3, box_p0, simp_box, clone_tref),
+            impl_rec(12, 5, ty::INT0 + 2, simp_i32, bar_i32_tref),
+        ];
+        w.tent = vec![[1, simp_box, 0], [3, simp_box, 1], [5, simp_i32, 2]];
+        w.tseg[1] = [0, NONE, 1];
+        w.tseg[3] = [1, NONE, 2];
+        w.tseg[5] = [2, NONE, 3];
+        w.assoc.insert((1, concorde_ty::solve_cpu::world::NS_TYPE | sym_target), 2);
+        w.assoc.insert((7, concorde_ty::solve_cpu::world::NS_TYPE | sym_target), 8);
+        w.assoc.insert((3, NS_VALUE | sym_clone), 4);
+        w.assoc.insert((9, NS_VALUE | sym_clone), 10);
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["Target".into(), "clone".into()];
+        f.has_self[4] = true;
+        f.has_self[10] = true;
+        f.methods_by_name.insert(sym_clone, vec![(3, 4)]);
+        f.scope_traits.insert(0, vec![3]);
+
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target, lang.boxed) = (1, 2, 6);
+
+        let mut clone_node = 0u32;
+        let b = Ast::fn_body(13, 0, 0, |a, blk, _| {
+            // let v = box_new(1);
+            let v_pat = a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                let pat = a.node(k::PAT_IDENT, 0, 0, sl);
+                a.wrap(k::E_CALL, 0, 0, sl, |a, c| {
+                    let p = a.node(k::E_PATH, 0, 0, c);
+                    a.0.res[p as usize] = res::def(11);
+                    a.lit(c, lit::INT, 1);
+                });
+                pat
+            });
+            // let bar: Box<dyn Bar> = v.clone();
+            let bar_pat = a.wrap(k::STMT_LET, k::F_HAS_TY | k::F_LET_INIT, 0, blk, |a, sl| {
+                let pat = a.node(k::PAT_IDENT, 0, 0, sl);
+                a.wrap(k::TY_PATH, 0, 0, sl, |a, tp| {
+                    a.0.res[tp as usize] = res::def(6);
+                    a.wrap(k::PATH_SEG, k::F_ANGLE, 0, tp, |a, seg| {
+                        a.wrap(k::TY_DYN, 0, 0, seg, |a, td| {
+                            a.wrap(k::TRAIT_BOUND, 0, 0, td, |a, tb| {
+                                a.0.res[tb as usize] = res::def(5);
+                                a.node(k::PATH_SEG, 0, 0, tb);
+                            });
+                        });
+                    });
+                });
+                clone_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
+                    a.local(mc, v_pat);
+                    a.node(k::PATH_SEG, 0, sym_clone, mc);
+                    mc
+                });
+                pat
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                a.local(se, bar_pat);
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "Box::new(1).clone() must unsize to Box<dyn Bar>: {:?}", verdicts[0]);
+        assert_eq!(typed[0].ty[clone_node as usize], box_i32, "v.clone() itself keeps type Box<i32>");
+        assert_eq!(
+            typed[0].adj.get(&clone_node).map(Vec::as_slice),
+            Some(&[Adj::Unsize][..]),
+            "v.clone() must carry Adj::Unsize to Box<dyn Bar>"
+        );
+    }
+
+    /// Regression for `selfhost` Stage-1 exit code 96 (`#1575` / `#1576`):
+    /// a diverging call (`exit_rustc(code) -> !`) in a match arm of a tuple-returning function must keep
+    /// `tb.ty[call] == ty::NEVER` with `Adj::NeverToAny` + `coerce_to == tuple_ty` rather than unifying
+    /// `?call_ret` directly with the tuple target before `fire_call` runs (which caused lowering to pass `sret`
+    /// in `x0` into a `-> !` callee).
+    #[test]
+    fn diverging_call_coerced_to_tuple_keeps_never_type_and_records_adj() {
+        let mut tcx = base_tcx();
+        let i32_ty = ty::INT0 + 2;
+        let u64_ty = ty::UINT0 + 3;
+        let tup_ty = tcx.tuple(&[u64_ty, u64_ty, u64_ty]);
+        let sig_exit = fn_sig(&mut tcx, &[i32_ty], ty::NEVER);
+        let sig_dispatch = fn_sig(&mut tcx, &[ty::BOOL, i32_ty], tup_ty);
+        tcx.freeze();
+
+        let mut w = empty_world(3);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0)];
+        (w.ty_of[1], w.ty_of[2]) = (sig_exit, sig_dispatch);
+        let f = empty_facts(&w);
+        let lang = Lang::new(&f);
+
+        let mut call_node = 0u32;
+        let b = Ast::fn_body(2, 0, 2, |a, blk, p| {
+            // if p[0] { my_exit(p[1]) } else { (1, 2, 3) }
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+                a.wrap(k::E_IF, k::F_HAS_ELSE, 0, se, |a, eif| {
+                    a.local(eif, p[0]);
+                    a.wrap(k::E_BLOCK, 0, 0, eif, |a, b1| {
+                        a.wrap(k::STMT_EXPR, 0, 0, b1, |a, s1| {
+                            call_node = a.wrap(k::E_CALL, 0, 0, s1, |a, c| {
+                                let cp = a.node(k::E_PATH, 0, 0, c);
+                                a.0.res[cp as usize] = res::def(1);
+                                a.local(c, p[1]);
+                                c
+                            });
+                        });
+                    });
+                    a.wrap(k::E_BLOCK, 0, 0, eif, |a, b2| {
+                        a.wrap(k::STMT_EXPR, 0, 0, b2, |a, s2| {
+                            a.wrap(k::E_TUPLE, 0, 0, s2, |a, tp| {
+                                a.lit(tp, lit::INT, 1);
+                                a.lit(tp, lit::INT, 2);
+                                a.lit(tp, lit::INT, 3);
+                            });
+                        });
+                    });
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "diverging call coerced to tuple must be Clean: {:?}", verdicts[0]);
+        assert_eq!(typed[0].ty[call_node as usize], ty::NEVER, "call to `-> !` must keep type `!`");
+        assert_eq!(typed[0].adj.get(&call_node).map(Vec::as_slice), Some(&[Adj::NeverToAny][..]));
+        assert_eq!(typed[0].coerce_to.get(&call_node).copied(), Some(tup_ty));
     }
 }

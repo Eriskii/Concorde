@@ -263,6 +263,7 @@ pub(crate) fn is_build_env_var(k: &str) -> bool {
     k.starts_with("CARGO_")
         || k.starts_with("RUSTC")
         || k.starts_with("DEP_")
+        || k.starts_with("CFG_")
         || matches!(k, "OUT_DIR" | "OPT_LEVEL" | "TARGET" | "HOST" | "PROFILE" | "DEBUG" | "NUM_JOBS" | "RUSTFLAGS")
 }
 
@@ -520,7 +521,7 @@ impl Walk<'_> {
                 // different trait from the program's `quote::ToTokens`).
                 let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 let key = match key.extension().and_then(|e| e.to_str()) {
-                    Some("rlib" | "rmeta") => key.with_extension(""),
+                    Some("rlib" | "rmeta" | "dylib" | "so") => key.with_extension(""),
                     _ => key,
                 };
                 match self.seen.get(&key) {
@@ -644,9 +645,11 @@ mod tests {
         };
         let leaf_rmeta = dir.join("libleaf-1.rmeta");
         let leaf_rlib = dir.join("libleaf-1.rlib");
+        let leaf_dylib = dir.join("libleaf-1.dylib");
         let leaf_txt = leaf_m.to_text();
         std::fs::write(&leaf_rmeta, &leaf_txt).unwrap();
         std::fs::write(&leaf_rlib, &leaf_txt).unwrap();
+        std::fs::write(&leaf_dylib, &leaf_txt).unwrap();
 
         let mid_m = Manifest {
             name: "mid".into(),
@@ -661,13 +664,13 @@ mod tests {
         let mid_rlib = dir.join("libmid-1.rlib");
         std::fs::write(&mid_rlib, mid_m.to_text()).unwrap();
 
-        // Main depends on both `mid` (which depends on `libleaf-1.rmeta`) and `leaf` (`libleaf-1.rlib` twice):
-        // all three references to `leaf` must resolve to one single crate index in `g.libs`.
+        // Main depends on both `mid` (which depends on `libleaf-1.rmeta`) and `leaf` (`libleaf-1.rlib`, `.dylib`):
+        // all references to `leaf` (rlib, rmeta, dylib) must resolve to one single crate index in `g.libs`.
         let cfg = Cfg {
             externs: vec![
                 ("mid".into(), Some(mid_rlib.to_string_lossy().into_owned())),
                 ("leaf".into(), Some(leaf_rlib.to_string_lossy().into_owned())),
-                ("leaf_alias".into(), Some(leaf_rlib.to_string_lossy().into_owned())),
+                ("leaf_alias".into(), Some(leaf_dylib.to_string_lossy().into_owned())),
             ],
             ..Default::default()
         };
@@ -683,7 +686,7 @@ mod tests {
 
     #[test]
     fn manifest_env_filter_keeps_build_vars_and_drops_host_secrets() {
-        for keep in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "OUT_DIR", "OPT_LEVEL", "TARGET", "HOST", "PROFILE", "DEBUG", "NUM_JOBS", "RUSTC_BOOTSTRAP", "DEP_OPENSSL_INCLUDE"] {
+        for keep in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CFG_VERSION", "CFG_RELEASE", "OUT_DIR", "OPT_LEVEL", "TARGET", "HOST", "PROFILE", "DEBUG", "NUM_JOBS", "RUSTC_BOOTSTRAP", "DEP_OPENSSL_INCLUDE"] {
             assert!(is_build_env_var(keep), "expected {keep} kept");
         }
         for drop in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY", "SSH_AUTH_SOCK", "HOME", "USER", "PATH"] {

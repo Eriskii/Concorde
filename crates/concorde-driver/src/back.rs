@@ -149,9 +149,12 @@ pub(crate) fn back(
     let host_typed = from_host.as_ref().map(|h| &*h.typed);
     let host_defs_cell: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     let own_ref = &own;
+    let ast_n = world.corpus.parsed.ast.n_nodes;
+    let ast_head = &world.corpus.parsed.ast.head.as_slice()[..ast_n];
+    let ast_size = &world.corpus.parsed.ast.size.as_slice()[..ast_n];
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
         let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
-        let all = body_defs(f, sw, &linked);
+        let all = body_defs(f, sw, ast_head, ast_size, &linked);
         let total_body_defs = all.len();
         let defs = match host_typed {
             Some(h) => {

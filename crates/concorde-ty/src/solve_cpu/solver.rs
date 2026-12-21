@@ -122,10 +122,12 @@ pub struct Solver<'w> {
     pub(crate) def_envs: FxMap<u32, u32>,
     pub(crate) contrib_envs: FxMap<[u32; 8], u32>,
     pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
+    /// Concrete opaque envs -> `(base_env, sorted opaque ty ids)` so child goals never re-stack duplicate opaque envs.
+    pub(crate) opaque_env_base: FxMap<u32, (u32, Vec<u32>)>,
     /// Open opaque envs (holding canonical vars) -> base env they extend (`child_env`).
     pub(crate) open_envs: FxMap<u32, u32>,
     cur_root: u32,
-    dstack: Vec<u32>,
+    dstack: Vec<(u32, usize)>,
     pub(crate) covers: FxMap<(u32, u32), bool>,
     /// Optional crate visibility filter (`Some(k)` hides impls unreachable from `k` in `World::crate_deps`).
     pub(crate) cur_krate: Option<u32>,
@@ -170,6 +172,7 @@ impl<'w> Solver<'w> {
             def_envs: FxMap::default(),
             contrib_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
+            opaque_env_base: FxMap::default(),
             open_envs: FxMap::default(),
             cur_root: 0,
             dstack: Vec::new(),
@@ -327,15 +330,15 @@ impl<'w> Solver<'w> {
         let (mut steps, mut qmax) = (0u32, 1usize);
         let mut stack = std::mem::take(&mut self.dstack);
         stack.clear();
-        stack.push(root);
-        while let Some(&g) = stack.last() {
+        stack.push((root, 0));
+        while let Some(&(g, depth)) = stack.last() {
             if self.nodes[g as usize].st == St::Done {
                 stack.pop();
                 continue;
             }
             if steps >= self.cfg.step_budget {
                 self.stats.note_overflow(false);
-                for &s in &stack {
+                for &(s, _) in &stack {
                     if self.nodes[s as usize].st != St::Done {
                         self.finish(s, Answer::err(Why::Overflow));
                         self.nodes[s as usize].cyc = true;
@@ -353,22 +356,23 @@ impl<'w> Solver<'w> {
                 }
                 Step::Wait => {
                     let want = std::mem::take(&mut self.want);
+                    let child_depth = depth + 1;
                     for &c in want.iter().rev() {
                         if self.nodes[c as usize].st != St::New {
                             continue;
                         }
-                        if stack.len() >= self.cfg.max_depth {
+                        if child_depth >= self.cfg.max_depth {
                             self.stats.note_overflow(true);
                             self.finish(c, Answer::err(Why::Depth));
                             self.nodes[c as usize].cyc = true;
                         } else {
-                            stack.push(c);
+                            stack.push((c, child_depth));
+                            qmax = qmax.max(child_depth + 1);
                         }
                     }
                     self.want = want;
                 }
             }
-            qmax = qmax.max(stack.len());
         }
         self.dstack = stack;
         // Results that rest on a provisional cycle are valid for this root only.

@@ -87,7 +87,9 @@ impl<'a, 'w> Vis<'a, 'w> {
         }
         let name =
             if b.kind[d as usize] == k::SELF_PARAM { concorde_lex::sym::KW_SELF_LOWER } else { b.payload[d as usize] };
-        let t = self.ty(n);
+        // Shorthand `S { text }` stores the coerced field type on `n` (`gen_misc.rs:332`), while adjustments on `n`
+        // start from the local binding `d`'s pre-adjustment type (e.g. `&&str -> &str` or `&String -> &str`).
+        let t = if b.kind[n as usize] == k::E_FIELD_INIT { self.ty(d) } else { self.ty(n) };
         Some(Place { var: d, name, base_ty: t, projs: vec![] })
     }
 
@@ -328,6 +330,86 @@ impl<'a, 'w> Vis<'a, 'w> {
             }
             k::E_STRUCT => self.struct_expr(n, &kids),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Regression for `fancy_regex::{impl#20}::get` (`Wave 52O`):
+    /// shorthand `E_FIELD_INIT` (`Match { text }`) coerced via deref (`&&str -> &str` and `&String -> &str`) inside a
+    /// closure must read the local binding `d`'s pre-adjustment type in `local_place` so `walk_adjust` peels all
+    /// `Adj::Deref` steps cleanly and records the capture of `text`.
+    #[test]
+    fn shorthand_field_init_deref_coerced_closure_captures_local() {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+        let path = std::env::temp_dir().join(format!("concorde_capture_shorthand_{}.rs", std::process::id()));
+        let src = r#"extern crate alloc;
+use alloc::string::String;
+
+pub struct Match<'t> {
+    pub text: &'t str,
+}
+
+pub fn from_ref_ref<'t>(text: &'t &'t str) -> Match<'t> {
+    let f = || Match { text };
+    f()
+}
+
+pub fn from_ref_string<'t>(text: &'t String) -> Match<'t> {
+    let f = || Match { text };
+    f()
+}
+"#;
+        std::fs::write(&path, src).expect("write temp crate");
+        let mut opts = concorde_front::Options::new(library);
+        opts.lazy = true;
+        opts.bodies = true;
+        opts.lazy_std_bodies = true;
+        opts.user = Some(concorde_load::UserCrate {
+            name: "capture_shorthand_test".into(),
+            root: path.clone(),
+            edition: 2021,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        let mut world = concorde_front::run(&opts, std::time::Instant::now())
+            .expect("front")
+            .into_world()
+            .expect("world");
+        let want = vec![
+            "capture_shorthand_test::from_ref_ref".to_string(),
+            "capture_shorthand_test::from_ref_string".to_string(),
+        ];
+        let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+        let _ = std::fs::remove_file(&path);
+        drop(world);
+
+        let lang = crate::cx::Lang::new(&prep.facts);
+        let body_refs: Vec<&crate::ast::Body> = prep.bodies.iter().collect();
+        let mut chk = crate::cx::Chk::new(
+            &prep.facts,
+            &prep.sworld,
+            concorde_ty::solve_cpu::Solver::new(&prep.sworld, prep.tcx),
+            &lang,
+            body_refs,
+        );
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts.len(), 2);
+        for (i, (v, tb)) in verdicts.iter().zip(typed.iter()).enumerate() {
+            assert_eq!(v, &crate::exec::Verdict::Clean, "body {} must be Clean: {v:?}", prep.body_paths[i]);
+            assert_eq!(tb.closures.len(), 1, "body {} must have 1 closure", prep.body_paths[i]);
+            assert_eq!(
+                tb.closures[0].caps.len(),
+                1,
+                "body {} closure must capture `text` (got {:?})",
+                prep.body_paths[i],
+                tb.closures[0].caps
+            );
         }
     }
 }

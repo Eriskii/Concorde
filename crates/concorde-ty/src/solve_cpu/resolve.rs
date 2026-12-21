@@ -288,7 +288,9 @@ impl Solver<'_> {
         if pbind.contains(&UNSET) {
             return None;
         }
-        // An impl found by the search (not a recorded parent) must apply: its trait where-clauses hold.
+        // An impl found by the search (not a recorded parent) must apply: its trait where-clauses must fully evaluate
+        // (`eval`, not `select`, so a lone blanket impl whose own nested obligations fail — e.g. `MultiValue: IntoLua`
+        // via `impl<T: UserData> IntoLua for T` — does not hijack a concrete impl's inherited trait default method).
         if searched {
             let clauses: Vec<(u32, u32)> = self
                 .w
@@ -300,7 +302,7 @@ impl Solver<'_> {
             for (tr, a) in clauses {
                 let l = self.tcx.list(a).to_vec();
                 let args = self.tcx.subst_all(&l, &pbind);
-                if self.select(tr, &args, env).ans.status != Status::Ok {
+                if self.eval(tr, &args, env).ans.status != Status::Ok {
                     return None;
                 }
             }
@@ -397,5 +399,88 @@ impl Solver<'_> {
             }
             _ => Instance::Unresolved(Status::Ok, Why::None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::consts::dyf;
+    use super::super::test_util::{WorldB, imp, tcx};
+    use super::super::world::NS_VALUE;
+    use super::*;
+    use crate::consts::{NONE, pk};
+    use concorde_resolve::consts::dk;
+
+    #[test]
+    fn leaf_impl_projected_evals_nested_blanket_where_clauses() {
+        // Models mlua's `IntoLuaMulti` / `IntoLua` / `UserData` hierarchy:
+        //   trait UserData {}
+        //   trait IntoLua {}
+        //   impl<T: UserData> IntoLua for T {}
+        //   trait IntoLuaMulti { fn push(self) { /* default */ } }
+        //   impl<T: IntoLua> IntoLuaMulti for T { fn push(self) { /* blanket override */ } }
+        //   impl IntoLuaMulti for MultiValue { /* inherits default `push` */ }
+        //   impl UserData for MyUd {}
+        // Resolving `IntoLuaMulti::push::<MultiValue>` must NOT hijack to the blanket impl (whose where-clause
+        // `MultiValue: IntoLua` passes `select` via `lone` on `impl<T: UserData> IntoLua for T` but fails `eval`),
+        // and must instead resolve to the trait default; `MyUd` must resolve to the blanket override.
+        let mut tcx = tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let multi_val = tcx.adt(10, &[]);
+        let my_ud = tcx.adt(11, &[]);
+        let l_p0 = tcx.intern_list(&[p0]);
+        let l_mv = tcx.intern_list(&[multi_val]);
+        let l_ud = tcx.intern_list(&[my_ud]);
+        // Defs:
+        //  0: MOD
+        //  1: TRAIT UserData
+        //  2: TRAIT IntoLua
+        //  3: TRAIT IntoLuaMulti
+        //  4: ASSOC_FN IntoLuaMulti::push (has default body)
+        //  5: IMPL<T: UserData> IntoLua for T
+        //  6: IMPL<T: IntoLua> IntoLuaMulti for T
+        //  7: ASSOC_FN <T as IntoLuaMulti>::push (blanket override)
+        //  8: IMPL IntoLuaMulti for MultiValue (no `push` override)
+        //  9: IMPL UserData for MyUd
+        // 10: STRUCT MultiValue
+        // 11: STRUCT MyUd
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),
+                (dk::TRAIT, 0, 2),
+                (dk::TRAIT, 0, 3),
+                (dk::ASSOC_FN, 3, 4),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::ASSOC_FN, 6, 4),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::STRUCT, 0, 5),
+                (dk::STRUCT, 0, 6),
+            ],
+            &[0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+        );
+        wb.w.dflags[4] = dyf::HAS_VALUE;
+        wb.w.dflags[7] = dyf::HAS_VALUE;
+        wb.w.assoc.insert((3, NS_VALUE | 4), 4);
+        wb.w.assoc.insert((6, NS_VALUE | 4), 7);
+        wb.imp(imp(&tcx, 5, 2, p0, l_p0, 0));
+        wb.imp(imp(&tcx, 6, 3, p0, l_p0, 0));
+        wb.imp(imp(&tcx, 8, 3, multi_val, l_mv, 0));
+        wb.imp(imp(&tcx, 9, 1, my_ud, l_ud, 0));
+        wb.pred(5, pk::TRAIT, pk::TAG_PRED, l_p0, 1);
+        wb.pred(6, pk::TRAIT, pk::TAG_PRED, l_p0, 2);
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        assert_eq!(
+            s.resolve_instance(4, &[multi_val], 0),
+            Instance::Item { def: 4, args: vec![multi_val] }
+        );
+        assert_eq!(
+            s.resolve_instance(4, &[my_ud], 0),
+            Instance::Item { def: 7, args: vec![my_ud] }
+        );
     }
 }

@@ -78,6 +78,9 @@ pub struct Facts {
     /// The identity arguments of the own generic parameters of a def that has no parameter defs (a delegated fn's
     /// are copies of its callee's): what `prep::synth::identity` gives them.
     pub own_idents: FxMap<u32, Vec<u32>>,
+    /// Fn def -> opaque defs it is allowed to define via `#[define_opaque(..)]` (including secondary definers such as
+    /// `restore_val<T>` taking `Erased<T>` as a parameter, and field-defining fns like `ObligationForest::new`).
+    pub tait_definers: FxMap<u32, Vec<u32>>,
 }
 
 impl Facts {

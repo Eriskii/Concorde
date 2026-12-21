@@ -7,6 +7,7 @@
 use concorde_check::facts::Facts;
 use concorde_resolve::consts::dk;
 use concorde_resolve::harness::CrateSpec;
+use concorde_syntax::ast::{CONST_INIT, kind_of};
 use concorde_ty::consts::tf;
 use concorde_ty::solve_cpu::{Tcx, World};
 
@@ -53,12 +54,32 @@ pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32, libs:
     linked
 }
 
-/// Defs of a body-bearing kind (fns, assoc fns, consts, assoc consts, statics; not foreign items) in linked crates,
-/// in def order.
-pub fn body_defs(f: &Facts, w: &World, linked: &[bool]) -> Vec<u32> {
+/// Whether AST node `node` (a `FIELD`) has a direct `CONST_INIT` child (`#![feature(default_field_values)]`).
+pub fn field_has_default(head: &[u32], size: &[u32], node: u32) -> bool {
+    let n = node as usize;
+    let len = head.len().min(size.len());
+    if n >= len {
+        return false;
+    }
+    let end = (n + size[n] as usize).min(len);
+    let mut c = n + 1;
+    while c < end {
+        if kind_of(head[c]) == CONST_INIT {
+            return true;
+        }
+        c += size[c].max(1) as usize;
+    }
+    false
+}
+
+/// Defs of a body-bearing kind (fns, assoc fns, consts, assoc consts, statics, and defaulted struct/variant fields;
+/// not foreign items) in linked crates, in def order.
+pub fn body_defs(f: &Facts, w: &World, ast_head: &[u32], ast_size: &[u32], linked: &[bool]) -> Vec<u32> {
     (0..w.defs.len() as u32)
         .filter(|&d| {
-            matches!(w.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            let kd = w.kind(d);
+            (matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+                || (kd == dk::FIELD && field_has_default(ast_head, ast_size, w.defs[d as usize].node)))
                 && w.kind(w.parent(d)) != dk::FOREIGN_MOD
                 && f.krate.get(d as usize).is_some_and(|&k| linked.get(k as usize) == Some(&true))
         })

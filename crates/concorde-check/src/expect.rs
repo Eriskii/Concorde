@@ -461,6 +461,8 @@ impl Chk<'_> {
                 // ()),))` against `(Box<dyn Fn(i32)>,)`) or a field's value in a struct literal (rustc's
                 // `check_argument_types`, `check_expr_struct_fields`).
                 k::E_CALL | k::E_METHOD if b.first_kid(p) != Some(c) => return true,
+                // The RHS of a binary operator (`opt != Some(&title)`) is checked against the `PartialEq`/op `Rhs`.
+                k::E_BINARY if b.fl(p) & k::F_OP_MASK < k::B_AND && b.last_kid(p) == Some(c) => return true,
                 k::E_FIELD_INIT => return true,
                 // The value of an assignment, checked against the place's type (rustc's `check_expr_assign`):
                 // crossbeam's `select!` writes `sel[i] = (r, i, ptr)` with `r: &Receiver<T>` into a
@@ -520,7 +522,10 @@ impl Chk<'_> {
                 // have their expected inputs (rule 1050). (Not a tuple or array body: rustc's expectation then is
                 // mostly the bound's unknown output, and its elements coerce to nothing.)
                 k::E_CLOSURE => {
-                    return b.last_kid(p) == Some(c) && Self::closure_is_arg(b, p) && Self::ends_in_call(b, c);
+                    return b.last_kid(p) == Some(c)
+                        && ((Self::closure_is_arg(b, p)
+                            && (Self::ends_in_call(b, c) || Self::ends_in_tuple(b, c)))
+                            || b.fl(p) & k::F_CL_RET != 0);
                 }
                 // The initializer of a const or static has the declared type.
                 _ if p == 0 && b.parent[0] == NONE && b.kind[0] != k::E_CLOSURE => return true,
@@ -557,8 +562,29 @@ impl Chk<'_> {
         false
     }
 
+    /// Whether expression `n` (local) is a tuple literal, through parentheses, plain blocks, and `if/else` arms.
+    fn ends_in_tuple(b: &crate::ast::Body, n: u32) -> bool {
+        let mut n = b.unparen(n);
+        for _ in 0..64 {
+            match b.kind[n as usize] {
+                k::E_TUPLE => return true,
+                k::E_BLOCK if b.fl(n) & k::F_TRY == 0 && Self::coro_block_flavor(b, n).is_none() => {
+                    match b.last_kid(n) {
+                        Some(s) if b.kind[s as usize] == k::STMT_EXPR => n = b.unparen(b.first_kid(s).unwrap()),
+                        _ => return false,
+                    }
+                }
+                k::E_IF if b.fl(n) & k::F_HAS_ELSE != 0 => {
+                    return b.kid_list(n).iter().skip(1).any(|&arm| Self::ends_in_tuple(b, arm));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether closure `n` (local) is an argument of a call or method call (through parentheses).
-    fn closure_is_arg(b: &crate::ast::Body, n: u32) -> bool {
+    pub(crate) fn closure_is_arg(b: &crate::ast::Body, n: u32) -> bool {
         let mut c = n;
         let mut p = b.parent[n as usize];
         while p != NONE && b.kind[p as usize] == k::E_PAREN {

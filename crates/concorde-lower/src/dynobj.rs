@@ -62,28 +62,32 @@ impl Cx<'_> {
                 let Instance::Virtual { slot, .. } = self.resolve_instance(meth, &dargs) else {
                     continue;
                 };
-                let key = match self.resolve_instance(meth, &cargs) {
-                    // A method that tracks where its trait declaration does not: the call through the vtable passes
-                    // no location, so the slot is the shim that passes the definition's.
-                    Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
-                        Some(Key::new(kind::TRACK, def, args))
+                let key = if !self.vtable_method_preds_hold(meth, &cargs) {
+                    None
+                } else {
+                    match self.resolve_instance(meth, &cargs) {
+                        // A method that tracks where its trait declaration does not: the call through the vtable passes
+                        // no location, so the slot is the shim that passes the definition's.
+                        Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
+                            Some(Key::new(kind::TRACK, def, args))
+                        }
+                        // A method that takes `self` by value (`unsized_fn_params`): the call passes a pointer to the
+                        // object, the shim moves the value out of it.
+                        // (A closure's body takes its environment by pointer already.)
+                        Instance::Item { def, args }
+                            if (def as usize) < self.w.defs.len() && self.self_by_value(meth, &cargs) =>
+                        {
+                            Some(Key::new(kind::VSHIM, def, args))
+                        }
+                        Instance::Item { def, args } => Some(self.item_key(def, args)),
+                        // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
+                        Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
+                            Some(Key::new(kind::ONCE, method, args))
+                        }
+                        // A coroutine's `poll` / `next` / `resume`: its shim takes the value by pointer already.
+                        Instance::Shim { args, builtin: "coroutine", .. } => Some(self.coro_key(args[0], kind::CORO_SHIM)),
+                        _ => None,
                     }
-                    // A method that takes `self` by value (`unsized_fn_params`): the call passes a pointer to the
-                    // object, the shim moves the value out of it.
-                    // (A closure's body takes its environment by pointer already.)
-                    Instance::Item { def, args }
-                        if (def as usize) < self.w.defs.len() && self.self_by_value(meth, &cargs) =>
-                    {
-                        Some(Key::new(kind::VSHIM, def, args))
-                    }
-                    Instance::Item { def, args } => Some(self.item_key(def, args)),
-                    // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
-                    Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
-                        Some(Key::new(kind::ONCE, method, args))
-                    }
-                    // A coroutine's `poll` / `next` / `resume`: its shim takes the value by pointer already.
-                    Instance::Shim { args, builtin: "coroutine", .. } => Some(self.coro_key(args[0], kind::CORO_SHIM)),
-                    _ => None,
                 };
                 entries.push((slot, meth, key));
             }
@@ -131,6 +135,32 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// Whether every non-generic trait `where`-clause on vtable method `meth` holds for concrete receiver args `cargs`.
+    /// Leaves unsatisfiable vtable entries (such as `Iterator::__iterator_get_unchecked where Self: TrustedRandomAccessNoCoerce`
+    /// on `Skip<Scan<Box<dyn Iterator<Item = u32>>, ...>>`) vacant, matching rustc's `VtblEntry::Vacant`.
+    fn vtable_method_preds_hold(&mut self, meth: u32, cargs: &[u32]) -> bool {
+        use concorde_ty::consts::{UNSET, pk, tf};
+        use concorde_ty::solve_cpu::goal::Status;
+        let preds = self.w.preds_of(meth);
+        if preds.is_empty() {
+            return true;
+        }
+        for &pr in preds {
+            if pr.tags & pk::TAG_PRED == 0 || pr.neg || pr.kind != pk::TRAIT || pr.a == 0 || pr.a == UNSET {
+                continue;
+            }
+            let raw = self.list(pr.a);
+            let sub: Vec<u32> = raw.iter().map(|&a| self.tcx().subst(a, cargs)).collect();
+            if sub.iter().any(|&a| self.tcx().arg_flags(a) & (tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_ERROR) != 0) {
+                continue;
+            }
+            if self.lc.tcx.solver.eval(pr.b, &sub, 0).ans.status == Status::No {
+                return false;
+            }
+        }
+        true
+    }
+
     /// `dyn Tr<..>` for the trait ref `(tr, args)` (`args` with `Self` first), without auto traits or bindings.
     pub fn dyn_of(&mut self, tr: u32, args: &[u32]) -> u32 {
         let mut l = vec![tr, 0, args.len().saturating_sub(1) as u32];

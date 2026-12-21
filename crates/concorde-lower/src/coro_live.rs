@@ -694,19 +694,31 @@ impl Analysis {
                         }
                     }
                 }
-                let fold = matches!(op.code, OP_JMPZ | OP_JMPNZ)
+                let tested = matches!(op.code, OP_JMPZ | OP_JMPNZ)
                     .then(|| unit_at(op.a).filter(|&u| tracked[u]))
-                    .flatten()
-                    .and_then(|u| match st[u] {
-                        Val::C(v) => Some(if (v == 0) == (op.code == OP_JMPZ) { Fold::Taken } else { Fold::NotTaken }),
-                        Val::Top => None,
-                    });
+                    .flatten();
+                let fold = tested.and_then(|u| match st[u] {
+                    Val::C(v) => Some(if (v == 0) == (op.code == OP_JMPZ) { Fold::Taken } else { Fold::NotTaken }),
+                    Val::Top => None,
+                });
                 let (to, term) = Flow::exit(op);
                 tg.clear();
                 if let Some(id) = to && fold != Some(Fold::NotTaken) {
                     flow.targets(id, &mut tg);
                 }
-                on_op(i, fold, &tg, st);
+                // Path-sensitive narrowing on zero-tests (`drop_ent`'s `jmp_z flag, skip`): `flag` is provably 0
+                // along the taken edge of `OP_JMPZ` and along the fallthrough of `OP_JMPNZ`.
+                if fold.is_none() && op.code == OP_JMPZ && let Some(u) = tested {
+                    let prev = st[u];
+                    st[u] = Val::C(0);
+                    on_op(i, fold, &tg, st);
+                    st[u] = prev;
+                } else {
+                    on_op(i, fold, &tg, st);
+                    if fold.is_none() && op.code == OP_JMPNZ && let Some(u) = tested {
+                        st[u] = Val::C(0);
+                    }
+                }
                 if term || fold == Some(Fold::Taken) {
                     return i + 1;
                 }

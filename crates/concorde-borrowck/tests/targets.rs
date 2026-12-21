@@ -6,8 +6,10 @@ use concorde_check::exec::{EnvLater, Verdict, join_bg_drops, run_typed_beside};
 use concorde_check::gpu::env;
 use concorde_check::prep::{self, BodySrc, WorldRefs};
 use concorde_front::{Options, TargetSpec, run};
+use concorde_load::UserCrate;
 use concorde_resolve::consts::dk;
 use concorde_ty::solve_cpu::consts::lk;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -235,4 +237,992 @@ fn borrowck_deterministic_across_multi_chip_thread_counts() {
     drop(dump);
     drop(world);
     join_bg_drops();
+}
+
+#[test]
+fn option_copied_and_predicate_iter_adapters_precision_and_soundness() {
+    let src_code = r#"
+#[derive(Copy, Clone)]
+pub struct RegionCand<'a> {
+    pub v: &'a i32,
+    pub weight: u32,
+}
+
+pub struct BsaFile {
+    pub hash: u64,
+}
+
+pub struct BsaDir {
+    pub hash: u64,
+    pub files: Vec<BsaFile>,
+}
+
+// 1. Valid (fnvrust encounter.rs:702): `Option<&T>::copied()` drops the outer `&pool` borrow.
+pub fn valid_vec_get_copied<'a>(pool: Vec<&'a i32>, idx: usize) -> Option<&'a i32> {
+    pool.get(idx).copied()
+}
+
+// 2. Unsound: `Option<&T>::copied()` MUST preserve inner `&local` loans -> E0515.
+pub fn invalid_vec_get_copied_local<'a>() -> Option<&'a i32> {
+    let local = 42i32;
+    let pool = vec![&local];
+    pool.get(0).copied()
+}
+
+// 3. Valid (fnvrust region.rs:681): `matching.first().copied()?` releases `matching` before move.
+pub fn valid_first_copied_then_move_vec<'a>(matching: Vec<RegionCand<'a>>) -> Option<&'a i32> {
+    let top = matching.first().copied()?;
+    let mut sum = 0u32;
+    for c in matching {
+        sum += c.weight;
+    }
+    if sum > 0 { Some(top.v) } else { Some(top.v) }
+}
+
+// 4. Unsound: `matching.first()?` without `.copied()` keeps `matching` borrowed -> E0505.
+pub fn invalid_first_ref_then_move_vec<'a>(matching: Vec<RegionCand<'a>>) -> Option<u32> {
+    let top = matching.first()?;
+    let mut sum = 0u32;
+    for c in matching {
+        sum += c.weight;
+    }
+    Some(top.weight + sum)
+}
+
+// 5. Valid (fnvrust bsa.rs:851,865): nested `.take_while(|d| d.hash == local_hash)` yielding `&'a`.
+pub fn valid_nested_take_while_bsa<'a>(
+    dirs: &'a [BsaDir],
+    start_dir: usize,
+    dir_hash: u64,
+    file_hash: u64,
+) -> Option<(&'a BsaDir, &'a BsaFile)> {
+    for dir in dirs.get(start_dir..)?.iter().take_while(|d| d.hash == dir_hash) {
+        for file in dir.files.iter().take_while(|f| f.hash == file_hash) {
+            return Some((dir, file));
+        }
+    }
+    None
+}
+
+// 6. Valid: chained predicate adapters (`.filter().take_while()`) + transparent wrapper (`.take()`).
+pub fn valid_chained_filter_take_while_take<'a>(
+    dirs: &'a [BsaDir],
+    dir_hash: u64,
+    min_len: usize,
+) -> Option<&'a BsaDir> {
+    for dir in dirs
+        .iter()
+        .filter(|d| d.files.len() >= min_len)
+        .take_while(|d| d.hash == dir_hash)
+        .take(4)
+    {
+        return Some(dir);
+    }
+    None
+}
+
+// 7. Unsound: returning item borrowed from local `Vec` through `.take_while()` -> E0515.
+pub fn invalid_take_while_local_vec<'a>(dir_hash: u64) -> Option<&'a u64> {
+    let local = vec![1u64, 2u64];
+    for x in local.iter().take_while(|v| **v == dir_hash) {
+        return Some(x);
+    }
+    None
+}
+
+// 8. Unsound: mutating a local captured by `.take_while()` predicate inside the loop -> E0506.
+pub fn invalid_take_while_mutate_captured_local(dirs: &[BsaDir]) -> u64 {
+    let mut dir_hash = 7u64;
+    let mut acc = 0u64;
+    for dir in dirs.iter().take_while(|d| d.hash == dir_hash) {
+        dir_hash = dir.hash;
+        acc += dir_hash;
+    }
+    acc
+}
+
+// 9. Unsound: `.by_ref().take_while()` on local `Vec` must still flow item loans -> E0515.
+pub fn invalid_by_ref_take_while_local<'a>(dir_hash: u64) -> Option<&'a u64> {
+    let local = vec![1u64, 2u64];
+    let mut it = local.iter();
+    for x in it.by_ref().take_while(|v| **v == dir_hash) {
+        return Some(x);
+    }
+    None
+}
+
+// 10. Unsound: returning a `TakeWhile` iterator whose predicate borrows a local -> E0515.
+pub fn invalid_return_take_while_borrowing_local<'a>(
+    dirs: &'a [BsaDir],
+) -> impl Iterator<Item = &'a BsaDir> + 'a {
+    let local_hash = 7u64;
+    dirs.iter().take_while(|d| d.hash == local_hash)
+}
+
+// 11. Valid: `it.by_ref().take_while(...)` yielding `&'a` does not tie yielded items to `&mut it`.
+pub fn valid_by_ref_take_while<'a>(dirs: &'a [BsaDir], dir_hash: u64) -> Option<&'a BsaDir> {
+    let mut it = dirs.iter();
+    for x in it.by_ref().take_while(|d| d.hash == dir_hash) {
+        return Some(x);
+    }
+    None
+}
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_reg_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp crate dir");
+    let root = tmp_dir.join("lib.rs");
+    std::fs::write(&root, src_code).expect("write temp lib.rs");
+
+    let (library, strip) = sysroot_library();
+    let t0 = Instant::now();
+    let mut opts = Options::new(&library);
+    opts.target = TargetSpec::HOST;
+    opts.bodies = true;
+    opts.threads = 4;
+    opts.user = Some(UserCrate {
+        name: "fnvrust_bck_reg".into(),
+        root: root.clone(),
+        edition: 2021,
+        ..UserCrate::default()
+    });
+    let front = run(&opts, t0).expect("front");
+    let mut world = front.into_world().expect("world");
+    let dump = prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let strips = vec![strip];
+    let mut p = prep::prepare_world(&world, &dump, &strips, 4);
+    let mut src = BodySrc::new(&world).expect("BodySrc");
+    let defs: Vec<u32> = (0..p.sworld.defs.len() as u32)
+        .filter(|&d| {
+            p.sworld.kind(d) == dk::FN
+                && p.facts.paths.get(d as usize).is_some_and(|s| s.starts_with("fnvrust_bck_reg::"))
+        })
+        .collect();
+    assert_eq!(defs.len(), 11, "expected 11 regression test functions");
+
+    let refs = WorldRefs {
+        corpus: &world.corpus,
+        resolved: &world.resolved,
+        ctx: &world.ctx,
+        bodies: world.bodies.as_ref(),
+        merged_old: &world.merged_old,
+    };
+    let batch = prep::prepare_batch(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, 4)
+        .expect("prepare_batch");
+    assert!(batch.fails.is_empty(), "prep failures: {:?}", batch.fails);
+    drop(src);
+
+    let body_defs: Vec<u32> = batch.bodies.iter().map(|b| b.def).collect();
+    let later = EnvLater::new();
+    let _ = later.set(Some(env::build_beside(&p.sworld, &p.tcx, &body_defs, 2)));
+    let (typed_run, tcx) =
+        run_typed_beside(&p.facts, &p.sworld, &p.tcx, batch.bodies, 4, 4000, 64, Some(&later));
+    if let Some(Some((_, et))) = later.into_inner() {
+        env::install(&mut p.sworld, et);
+    }
+    assert_eq!(typed_run.panics, 0);
+    for (tb, v) in typed_run.typed.iter().zip(&typed_run.verdicts) {
+        let path = p.facts.paths.get(tb.def as usize).map_or("?", String::as_str);
+        assert!(matches!(v, Verdict::Clean), "typeck failed for {path}: {v:?}");
+    }
+
+    let snap = tyq::Snapshot::from_tcx(&tcx);
+    let (ents, pool) = (snap.ents(), snap.pool());
+    let copy_impls = tyq::copy_impls(&p.sworld, ents);
+    let drop_adts = tyq::drop_adts(&p.sworld, ents, &p.facts.lifetimes);
+    let boxed = p.facts.def("alloc::boxed::Box").unwrap_or(u32::MAX);
+    let tys = tyq::Tys {
+        ents,
+        pool,
+        w: &p.sworld,
+        lifetimes: &p.facts.lifetimes,
+        boxed,
+        copy_trait: p.sworld.lang_def[lk::COPY as usize - 1],
+        copy_impls: &copy_impls,
+        drop_adts: &drop_adts,
+    };
+    let ast = &dump.c.parsed.ast;
+    let ar = sig::Arena {
+        head: ast.head.as_slice(),
+        size: ast.size.as_slice(),
+        payload: ast.payload.as_slice(),
+        sym_static: p.facts.sym_static,
+        sym_anon: p.facts.sym_anon,
+        sym_self: sig::SYM_SELF,
+    };
+    let cx = Cx { tys, f: &p.facts, w: &p.sworld, ar, show: None, fn_calls: Cx::fn_calls(&p.facts), timing: false };
+    let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
+    let which = vec![true; bodies.len()];
+    let (errors, _stats) = check_all(&cx, &bodies, &which, 4);
+
+    let mut got: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    for be in &errors {
+        let path = p.facts.paths.get(be.def as usize).cloned().unwrap_or_default();
+        let entry = got.entry(path).or_default();
+        for e in &be.errors {
+            entry.push(e.code);
+        }
+    }
+
+    let expected: &[(&str, &[u16])] = &[
+        ("fnvrust_bck_reg::valid_vec_get_copied", &[]),
+        ("fnvrust_bck_reg::invalid_vec_get_copied_local", &[515]),
+        ("fnvrust_bck_reg::valid_first_copied_then_move_vec", &[]),
+        ("fnvrust_bck_reg::invalid_first_ref_then_move_vec", &[505]),
+        ("fnvrust_bck_reg::valid_nested_take_while_bsa", &[]),
+        ("fnvrust_bck_reg::valid_chained_filter_take_while_take", &[]),
+        ("fnvrust_bck_reg::invalid_take_while_local_vec", &[515]),
+        ("fnvrust_bck_reg::invalid_take_while_mutate_captured_local", &[506]),
+        ("fnvrust_bck_reg::invalid_by_ref_take_while_local", &[515]),
+        ("fnvrust_bck_reg::invalid_return_take_while_borrowing_local", &[515]),
+        ("fnvrust_bck_reg::valid_by_ref_take_while", &[]),
+    ];
+    for &(name, want) in expected {
+        let actual = got.get(name).map_or(&[][..], Vec::as_slice);
+        assert_eq!(actual, want, "borrowck mismatch for {name}: got {actual:?}, want {want:?} (all errors: {got:?})");
+    }
+
+    drop(dump);
+    drop(world);
+    join_bg_drops();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Wave 52O precision + soundness regressions covering the patterns fixed while driving
+/// stock `rustc 1.99.1 --features llvm` borrowck false positives from 672 to 0.
+#[test]
+fn wave_52o_precision_and_soundness_regressions() {
+    let src_code = r#"
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+pub struct Pair {
+    pub a: u32,
+    pub b: String,
+}
+
+pub struct Body<'tcx> {
+    pub tcx: &'tcx i32,
+    pub count: u32,
+}
+
+pub struct Patch<'tcx> {
+    pub tcx: &'tcx i32,
+}
+
+impl<'tcx> Patch<'tcx> {
+    pub fn new(body: &Body<'tcx>) -> Self {
+        Self { tcx: body.tcx }
+    }
+    pub fn apply(self, body: &mut Body<'tcx>) {
+        body.count += *self.tcx as u32;
+    }
+}
+
+pub struct Cursor<'a, 'tcx> {
+    pub body: &'a Body<'tcx>,
+    pub tcx: &'tcx i32,
+}
+
+impl<'a, 'tcx> Cursor<'a, 'tcx> {
+    pub fn new(body: &'a Body<'tcx>) -> Self {
+        Self { body, tcx: body.tcx }
+    }
+    pub fn touch(&self) -> u32 {
+        self.body.count + *self.tcx as u32
+    }
+}
+
+pub struct ElabCtxt<'a, 'tcx> {
+    pub body: &'a Body<'tcx>,
+    pub cursor: Cursor<'a, 'tcx>,
+    pub patch: Patch<'tcx>,
+}
+
+impl<'a, 'tcx> ElabCtxt<'a, 'tcx> {
+    pub fn elaborate(self) -> Patch<'tcx> {
+        let _ = self.body.count + self.cursor.touch();
+        self.patch
+    }
+}
+
+pub struct Folder<'a, 'tcx> {
+    pub tcx: &'tcx i32,
+    pub f: &'a mut (dyn FnMut() -> &'tcx i32 + 'a),
+}
+
+pub struct TableView<'a, V> {
+    pub map: &'a HashMap<u32, V>,
+}
+
+impl<'a, V> TableView<'a, V> {
+    pub fn get(&self, k: u32) -> Option<&'a V> {
+        self.map.get(&k)
+    }
+}
+
+pub struct ResultsHolder<'tcx> {
+    pub map: HashMap<u32, &'tcx i32>,
+}
+
+impl<'tcx> ResultsHolder<'tcx> {
+    pub fn table(&self) -> TableView<'_, &'tcx i32> {
+        TableView { map: &self.map }
+    }
+}
+
+impl<'a, 'tcx> Folder<'a, 'tcx> {
+    pub fn tcx_only(&mut self) -> &'tcx i32 {
+        let _ = (self.f)();
+        self.tcx
+    }
+}
+
+fn helper_compute_dead<'a, 'tcx>(body: &'a Body<'tcx>, cursor: &mut Cursor<'a, 'tcx>) -> u32 {
+    body.count + cursor.touch()
+}
+
+fn helper_take_cb<R>(mut f: impl FnMut() -> R) -> R {
+    f()
+}
+
+fn helper_extract_tcx<'a, 'tcx>(xs: &mut [&'a Body<'tcx>]) -> &'tcx i32 {
+    xs[0].tcx
+}
+
+fn helper_extract_outer<'a, 'tcx>(xs: &[&'a Body<'tcx>]) -> &'a Body<'tcx> {
+    xs[0]
+}
+
+fn helper_make_iter<'a, 'tcx>(local: &'a i32, data: &'tcx [i32]) -> impl Iterator<Item = &'tcx i32> + 'a {
+    data.iter().filter(move |&&x| x != *local)
+}
+
+pub struct PairFut<F1, F2>(pub F1, pub F2);
+impl<T, F1: Future<Output = T>, F2: Future<Output = T>> Future for PairFut<F1, F2> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+        Poll::Pending
+    }
+}
+
+pub struct ZipFut<F1, F2>(pub F1, pub F2);
+impl<F1: Future, F2: Future> Future for ZipFut<F1, F2> {
+    type Output = (F1::Output, F2::Output);
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+
+pub trait FutExt: Future + Sized {
+    fn or_else_fut<F: Future<Output = Self::Output>>(self, other: F) -> PairFut<Self, F> {
+        PairFut(self, other)
+    }
+}
+impl<T: Future> FutExt for T {}
+
+fn helper_race<T, F1: Future<Output = T>, F2: Future<Output = T>>(a: F1, b: F2) -> PairFut<F1, F2> {
+    PairFut(a, b)
+}
+
+fn helper_zip<F1: Future, F2: Future>(a: F1, b: F2) -> ZipFut<F1, F2> {
+    ZipFut(a, b)
+}
+
+async fn helper_async_unit(x: u32) {
+    let _ = x;
+}
+
+pub struct PollFnFut<F>(pub F);
+impl<T, F: FnMut(&mut Context<'_>) -> Poll<T> + Unpin> Future for PollFnFut<F> {
+    type Output = T;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        (self.0)(cx)
+    }
+}
+
+fn helper_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> PollFnFut<F> {
+    PollFnFut(f)
+}
+
+pub struct DoneSlot<T>(pub Option<T>);
+impl<T> DoneSlot<T> {
+    pub fn take_out(&mut self) -> T {
+        self.0.take().unwrap()
+    }
+    pub fn take_out_pin(self: Pin<&mut Self>) -> T {
+        unsafe { self.get_unchecked_mut() }.0.take().unwrap()
+    }
+}
+
+// 1. Valid: `x @ Pat { copy_field, .. }` binds `copy_field` without moving `x`.
+pub fn valid_at_pat_copy_sub() -> (Pair, u32) {
+    let p = Pair { a: 7, b: String::new() };
+    let whole @ Pair { a, .. } = p;
+    (whole, a)
+}
+
+// 2. Unsound: `x @ Pat { non_copy_field, .. }` moves `b` out of `p` -> E0382.
+pub fn invalid_at_pat_non_copy_sub() -> (Pair, String) {
+    let p = Pair { a: 7, b: String::new() };
+    let whole @ Pair { b, .. } = p;
+    (whole, b)
+}
+
+// 3. Valid: `ref mut r @ Some(n)` copies `n` before binding `ref mut r`.
+pub fn valid_ref_mut_at_some_copy(o: &mut Option<u32>) {
+    if let ref mut r @ Some(n) = *o {
+        *r = Some(n + 1);
+    }
+}
+
+// 4. Valid: double-deref `if let Some(&r) = cell.borrow().get(&k)` releases the `Ref` guard.
+pub fn valid_refcell_map_get_double_deref<'a>(
+    cell: &RefCell<HashMap<u32, &'a i32>>,
+    k: u32,
+) -> Option<&'a i32> {
+    if let Some(&r) = cell.borrow().get(&k) {
+        return Some(r);
+    }
+    None
+}
+
+// 5. Unsound: returning `&local` stored in `RefCell<HashMap<..>>` -> E0515.
+pub fn invalid_refcell_map_get_local<'a>(k: u32) -> Option<&'a i32> {
+    let local = 42i32;
+    let mut m = HashMap::new();
+    m.insert(k, &local);
+    let cell = RefCell::new(m);
+    if let Some(&r) = cell.borrow().get(&k) {
+        return Some(r);
+    }
+    None
+}
+
+// 6. Valid: `Result::as_ref` pattern peel (`Ok(&v)`) drops outer local borrow.
+pub fn valid_result_as_ref_peel<'a>(res: Result<&'a i32, u32>) -> Option<&'a i32> {
+    if let Ok(&v) = res.as_ref() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+// 7. Valid: `impl FnMut() -> R` with non-escaping local capture (direct and via `&mut f`).
+pub fn valid_cb_non_escaping_capture<'a>(out: &'a i32) -> &'a i32 {
+    let local = 10i32;
+    let mut f = || {
+        let _ = &local;
+        out
+    };
+    let a = helper_take_cb(&mut f);
+    let b = helper_take_cb(|| {
+        let _ = &local;
+        a
+    });
+    b
+}
+
+// 8. Unsound: `impl FnMut() -> R` returning `&local` -> E0515.
+pub fn invalid_cb_returning_local<'a>() -> &'a i32 {
+    let local = 10i32;
+    helper_take_cb(|| &local)
+}
+
+// 9. Valid (`elaborate_drops` pattern): `&mut Cursor<'a, 'tcx>` write-back writes `'a` only to `TOP`,
+//    so `ElabCtxt::elaborate() -> Patch<'tcx>` releases `body` for `patch.apply(body)`.
+pub fn valid_multi_region_elaborate<'tcx>(body: &mut Body<'tcx>) {
+    let patch = {
+        let mut cursor = Cursor::new(body);
+        let _ = helper_compute_dead(body, &mut cursor);
+        ElabCtxt { body, cursor, patch: Patch::new(body) }.elaborate()
+    };
+    patch.apply(body);
+}
+
+// 10. Unsound: mutably borrowing `body` via `apply(body)` while `cursor` (holding `'a` from `helper_compute_dead`) is still live -> E0502.
+pub fn invalid_multi_region_mutate_while_cursor_live<'tcx>(body: &mut Body<'tcx>, other: &'tcx Body<'tcx>) -> u32 {
+    let mut cursor = Cursor::new(other);
+    let _ = helper_compute_dead(body, &mut cursor);
+    Patch::new(other).apply(body);
+    cursor.touch()
+}
+
+// 11. Unsound: returning `Cursor<'a, 'tcx>` after writing `&local_body` into it -> E0515.
+pub fn invalid_multi_region_return_local_cursor<'a, 'tcx>(other: &'a Body<'tcx>) -> Cursor<'a, 'tcx> {
+    let local_body = Body { tcx: other.tcx, count: 0 };
+    let mut cursor = Cursor::new(other);
+    let _ = helper_compute_dead(&local_body, &mut cursor);
+    cursor
+}
+
+// 12. Valid: `&'a mut (dyn FnMut() -> &'tcx i32 + 'a)` field keeps `&local` in `TOP` and `'tcx` in `INNER`.
+pub fn valid_dyn_fn_field_struct<'tcx>(tcx: &'tcx i32) -> &'tcx i32 {
+    let local = 5i32;
+    let mut cb = || {
+        let _ = &local;
+        tcx
+    };
+    let mut folder = Folder { tcx, f: &mut cb };
+    folder.tcx_only()
+}
+
+// 13. Valid: `Vec<&'a Body<'tcx>>` push + `&mut vec` coercion into `&mut [&'a Body<'tcx>]` returning `'tcx`.
+pub fn valid_vec_ref_elem_extract_tcx<'tcx>(tcx: &'tcx i32) -> &'tcx i32 {
+    let local_body = Body { tcx, count: 1 };
+    let mut v: Vec<&Body<'tcx>> = Vec::new();
+    v.push(&local_body);
+    helper_extract_tcx(&mut v)
+}
+
+// 14. Unsound: returning `&'a Body<'tcx>` borrowed from `local_body` via `Vec<&Body<'tcx>>` -> E0515.
+pub fn invalid_vec_ref_elem_extract_outer<'a, 'tcx>(tcx: &'tcx i32) -> &'a Body<'tcx> {
+    let local_body = Body { tcx, count: 1 };
+    let mut v: Vec<&Body<'tcx>> = Vec::new();
+    v.push(&local_body);
+    helper_extract_outer(&v)
+}
+
+// 15. Valid (`generics.rs:239` pattern): `Option<&'a [i32]>::iter().flat_map(|s| s.iter()).peekable()` + `match (a.peek(), b.peek())`.
+pub fn valid_option_iter_flat_map_peekable<'a>(
+    a: Option<&'a [i32]>,
+    b: Option<&'a [i32]>,
+) -> Option<(&'a i32, &'a i32)> {
+    let mut it1 = a.iter().flat_map(|s| s.iter()).peekable();
+    let mut it2 = b.iter().flat_map(|s| s.iter()).peekable();
+    match (it1.peek(), it2.peek()) {
+        (Some(&x), Some(&y)) => Some((x, y)),
+        _ => None,
+    }
+}
+
+// 16. Unsound: `Option<&[i32]>::iter().flat_map(|s| s.iter()).peekable()` over local `Vec` -> E0515.
+pub fn invalid_option_iter_flat_map_peekable_local<'a>() -> Option<&'a i32> {
+    let local = vec![1i32, 2i32];
+    let opt = Some(local.as_slice());
+    let mut it = opt.iter().flat_map(|s| s.iter()).peekable();
+    if let Some(&x) = it.peek() {
+        return Some(x);
+    }
+    None
+}
+
+// 17. Valid: `Vec::drain(..)` yields `T` (`INNER`) without borrowing `vec` after `drain` drops.
+pub fn valid_drain_releases_vec<'a>(mut v: Vec<&'a i32>) -> Option<&'a i32> {
+    let first = v.drain(..).next();
+    drop(v);
+    first
+}
+
+// 18. Valid: `impl Iterator<Item = &'tcx i32> + 'a` splits `Item` (`'tcx`) from capture bound (`'a`).
+pub fn valid_impl_iter_split_return<'tcx>(data: &'tcx [i32]) -> Option<&'tcx i32> {
+    let local = 3i32;
+    helper_make_iter(&local, data).next()
+}
+
+// 19. Valid: `for (a, b) in local.iter().zip(out.iter())` keeps tuple components separate.
+pub fn valid_for_zip_destructure<'a>(out: &'a [i32]) -> Option<&'a i32> {
+    let local = [1i32, 2i32];
+    for (a, b) in local.iter().zip(out.iter()) {
+        if *a > 0 {
+            return Some(b);
+        }
+    }
+    None
+}
+
+// 20. Unsound: returning `a` from `local.iter().zip(out.iter())` -> E0515.
+pub fn invalid_for_zip_return_local<'a>(out: &'a [i32]) -> Option<&'a i32> {
+    let local = [1i32, 2i32];
+    for (a, _b) in local.iter().zip(out.iter()) {
+        return Some(a);
+    }
+    None
+}
+
+// 21. Valid: `let (a, b) = match flag { ... => { (&local, out) } }` destructures per-slot across match blocks.
+pub fn valid_let_tuple_match_block<'a>(flag: bool, out: &'a i32) -> &'a i32 {
+    let local = 9i32;
+    let (a, b) = match flag {
+        true => {
+            (&local, out)
+        }
+        false => {
+            (&local, out)
+        }
+    };
+    let _ = *a;
+    b
+}
+
+// 22. Unsound: returning `a` (`&local`) from `let (a, b) = match ... { ... => { (&local, out) } }` -> E0515.
+pub fn invalid_let_tuple_match_block_local<'a>(flag: bool, out: &'a i32) -> &'a i32 {
+    let local = 9i32;
+    let (a, _b) = match flag {
+        true => {
+            (&local, out)
+        }
+        false => {
+            (&local, out)
+        }
+    };
+    a
+}
+
+// 23. Valid (`node_ty` pattern): `RefCell<ResultsHolder<'tcx>>::borrow().table().get(k)` splits `'ref` (`TOP`) from `'tcx` (`INNER`).
+pub fn valid_refcell_table_view_get<'tcx>(
+    cell: &RefCell<ResultsHolder<'tcx>>,
+    k: u32,
+) -> Option<&'tcx i32> {
+    match cell.borrow().table().get(k) {
+        Some(&v) => Some(v),
+        None => None,
+    }
+}
+
+// 24. Unsound: returning `&'a &'tcx i32` without peeling the outer `&` borrowed from temp `Ref` -> E0515.
+pub fn invalid_refcell_table_view_get_outer_ref<'a, 'tcx>(
+    cell: &'a RefCell<ResultsHolder<'tcx>>,
+    k: u32,
+) -> Option<&'a &'tcx i32> {
+    cell.borrow().table().get(k)
+}
+
+// 25. Valid (`suggestions.rs:861` pattern): `[&[a, b], tail].concat()` clones `&'tcx i32` without borrowing temp array.
+pub fn valid_slice_concat_ref_elem<'tcx>(a: &'tcx i32, b: &'tcx i32, tail: &[&'tcx i32]) -> Vec<&'tcx i32> {
+    [&[a, b][..], tail].concat()
+}
+
+// 26. Unsound: `[&[&local][..]].concat()` returning `Vec<&'a i32>` referencing local -> E0515.
+pub fn invalid_slice_concat_local_elem<'a>() -> Vec<&'a i32> {
+    let local = 42i32;
+    [&[&local][..]].concat()
+}
+
+// 27. Valid (`makima` `tool_dispatch.rs:394` & `tickets.rs:278`): `race(async { .. }, async { .. deadline .. }).await`
+//     keeps `&deadline` in `INNER` and does not leak it out of `.await` into `Result<&'a i32, &'static str>`.
+pub async fn valid_async_block_race_local_capture<'a>(
+    out: &'a i32,
+    deadline: Option<u64>,
+) -> Result<&'a i32, &'static str> {
+    match deadline {
+        Some(deadline) => {
+            helper_race(
+                async { Ok(out) },
+                async {
+                    let _ = &deadline;
+                    Err("timeout")
+                },
+            )
+            .await
+        }
+        None => Ok(out),
+    }
+}
+
+// 28. Valid (`makima` `async_task.rs:224` & `server.rs:252,259`): `let` async blocks composed with `or`/`zip`
+//     release non-escaping `IMM` captures when `.await` finishes, before the inner block exits.
+pub async fn valid_async_block_let_or_zip<'a>(out: &'a i32) -> (&'a i32, u64) {
+    let cancel = 1u64;
+    let cancelled = async {
+        let _ = &cancel;
+        "cancelled"
+    };
+    let timed_out = async { "timeout" };
+    let _msg = helper_race(timed_out, cancelled).await;
+    {
+        let generation = 7u64;
+        let reader_ended = 9u64;
+        let reader = async {
+            let _ = &generation;
+            out
+        };
+        let writer = helper_async_unit(3).or_else_fut(async {
+            let _ = &reader_ended;
+        });
+        let (res, ()) = helper_zip(reader, writer).await;
+        (res, generation)
+    }
+}
+
+// 29. Unsound: awaiting an `async` block that returns `&local` -> E0515.
+pub async fn invalid_async_block_await_return_local<'a>() -> &'a i32 {
+    let local = 42i32;
+    async { &local }.await
+}
+
+// 30. Unsound: `race` where one `async` block returns `&local` -> E0515.
+pub async fn invalid_async_block_race_return_local<'a>(out: &'a i32) -> &'a i32 {
+    let local = 42i32;
+    helper_race(async { out }, async { &local }).await
+}
+
+// 31. Unsound: dropping a variable captured by an `async` block before `.await` -> E0505.
+pub async fn invalid_async_block_drop_captured_before_await() -> i32 {
+    let x = String::new();
+    let f = async {
+        let _ = &x;
+        42
+    };
+    drop(x);
+    f.await
+}
+
+// 32. Unsound: mutating a variable captured by an `async` block inside `race` before `.await` -> E0506.
+pub async fn invalid_async_block_mutate_captured_before_await() -> i32 {
+    let mut x = 1i32;
+    let f = helper_race(async { 1 }, async {
+        let _ = &x;
+        2
+    });
+    x = 2;
+    f.await
+}
+
+// 33. Unsound: returning an unawaited `async` block that borrows a local -> E0515.
+pub fn invalid_async_block_escape_unawaited() -> impl Future<Output = i32> {
+    let local = 1i32;
+    async {
+        let _ = &local;
+        42
+    }
+}
+
+// 34. Valid (`makima` `async_task.rs:224-232`): outer `let cancelled = async { .. }` captured by a later
+//     sibling `async { Err(or(timed_out, cancelled).await) }` preserves the split across nested awaits.
+pub async fn valid_async_block_captured_sibling_nested_or<'a>(
+    out: &'a i32,
+) -> Result<&'a i32, &'static str> {
+    let cancel = 1u64;
+    let timed_out = async { "timeout" };
+    let cancelled = async {
+        let _ = &cancel;
+        "cancelled"
+    };
+    helper_race(
+        async { Ok(out) },
+        async { Err(helper_race(timed_out, cancelled).await) },
+    )
+    .await
+}
+
+// 35. Unsound: captured sibling `let cancelled = async { &cancel }` returning `&cancel` through nested `or` -> E0515.
+pub async fn invalid_async_block_captured_sibling_return_local<'a>(
+    out: &'a i32,
+) -> Result<&'a i32, &'a u64> {
+    let cancel = 1u64;
+    let timed_out = async { &cancel };
+    let cancelled = async { &cancel };
+    helper_race(
+        async { Ok(out) },
+        async { Err(helper_race(timed_out, cancelled).await) },
+    )
+    .await
+}
+
+// 36. Valid (`tokio::join!` / `c76_tokio` pattern): `poll_fn(move |cx| ...)` capturing `Pin<&mut futures>`
+//     releases `&mut futures` when `.await` completes while preserving inner `&'a i32` output.
+pub async fn valid_poll_fn_tokio_join_pattern<'a>(out: &'a i32) -> &'a i32 {
+    let res = {
+        let mut futures = (DoneSlot(Some(out)),);
+        let mut futures = unsafe { Pin::new_unchecked(&mut futures) };
+        helper_poll_fn(move |_cx| {
+            let slot = unsafe { &mut futures.as_mut().get_unchecked_mut().0 };
+            Poll::Ready(slot.take_out())
+        })
+        .await
+    };
+    res
+}
+
+// 37. Unsound: `poll_fn` returning `&local` -> E0515.
+pub async fn invalid_poll_fn_return_local<'a>() -> &'a i32 {
+    let local = 42i32;
+    helper_poll_fn(|_cx| Poll::Ready(&local)).await
+}
+
+// 38. Unsound: mutating a local captured by `poll_fn` before `.await` -> E0506.
+pub async fn invalid_poll_fn_mutate_before_await() -> i32 {
+    let mut local = 1i32;
+    let f = helper_poll_fn(|_cx| Poll::Ready(local));
+    local = 2;
+    f.await
+}
+
+// 39. Valid (exact `tokio::join!` / `c76_tokio` macro expansion): `let (fut, ..) = &mut futures;` where
+//     `futures: &mut (DoneSlot<&'a i32>,)` cancels the outer `&mut` against `padj = 2` so `'futures` stays in `TOP`.
+pub async fn valid_tokio_join_exact_double_ref_pat<'a>(out: &'a i32) -> &'a i32 {
+    let res = {
+        let mut futures = (DoneSlot(Some(out)),);
+        let mut futures = &mut futures;
+        helper_poll_fn(move |_cx| {
+            let (fut, ..) = &mut futures;
+            let fut = unsafe { Pin::new_unchecked(fut) };
+            Poll::Ready(fut.take_out_pin())
+        })
+        .await
+    };
+    res
+}
+
+// 40. Unsound: returning `&mut DoneSlot` projected via `let (fut, ..) = &mut futures;` out of `poll_fn` -> E0515.
+pub async fn invalid_tokio_join_double_ref_pat_escape<'a>(out: &'a i32) -> &'a mut DoneSlot<&'a i32> {
+    let mut futures = (DoneSlot(Some(out)),);
+    let mut futures = &mut futures;
+    helper_poll_fn(move |_cx| {
+        let (fut, ..) = &mut futures;
+        Poll::Ready(fut)
+    })
+    .await
+}
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_52o_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp crate dir");
+    let root = tmp_dir.join("lib.rs");
+    std::fs::write(&root, src_code).expect("write temp lib.rs");
+
+    let (library, strip) = sysroot_library();
+    let t0 = Instant::now();
+    let mut opts = Options::new(&library);
+    opts.target = TargetSpec::HOST;
+    opts.bodies = true;
+    opts.threads = 4;
+    opts.user = Some(UserCrate {
+        name: "wave52o_bck_reg".into(),
+        root: root.clone(),
+        edition: 2021,
+        ..UserCrate::default()
+    });
+    let front = run(&opts, t0).expect("front");
+    let mut world = front.into_world().expect("world");
+    let dump = prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let strips = vec![strip];
+    let mut p = prep::prepare_world(&world, &dump, &strips, 4);
+    let mut src = BodySrc::new(&world).expect("BodySrc");
+    let defs: Vec<u32> = (0..p.sworld.defs.len() as u32)
+        .filter(|&d| {
+            matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN)
+                && p.facts.paths.get(d as usize).is_some_and(|s| s.starts_with("wave52o_bck_reg::"))
+        })
+        .collect();
+
+    let refs = WorldRefs {
+        corpus: &world.corpus,
+        resolved: &world.resolved,
+        ctx: &world.ctx,
+        bodies: world.bodies.as_ref(),
+        merged_old: &world.merged_old,
+    };
+    let batch = prep::prepare_batch(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, 4)
+        .expect("prepare_batch");
+    assert!(batch.fails.is_empty(), "prep failures: {:?}", batch.fails);
+    drop(src);
+
+    let body_defs: Vec<u32> = batch.bodies.iter().map(|b| b.def).collect();
+    let later = EnvLater::new();
+    let _ = later.set(Some(env::build_beside(&p.sworld, &p.tcx, &body_defs, 2)));
+    let (typed_run, tcx) =
+        run_typed_beside(&p.facts, &p.sworld, &p.tcx, batch.bodies, 4, 4000, 64, Some(&later));
+    if let Some(Some((_, et))) = later.into_inner() {
+        env::install(&mut p.sworld, et);
+    }
+    assert_eq!(typed_run.panics, 0);
+    for (tb, v) in typed_run.typed.iter().zip(&typed_run.verdicts) {
+        let path = p.facts.paths.get(tb.def as usize).map_or("?", String::as_str);
+        assert!(matches!(v, Verdict::Clean), "typeck failed for {path}: {v:?}");
+    }
+
+    let snap = tyq::Snapshot::from_tcx(&tcx);
+    let (ents, pool) = (snap.ents(), snap.pool());
+    let copy_impls = tyq::copy_impls(&p.sworld, ents);
+    let drop_adts = tyq::drop_adts(&p.sworld, ents, &p.facts.lifetimes);
+    let boxed = p.facts.def("alloc::boxed::Box").unwrap_or(u32::MAX);
+    let tys = tyq::Tys {
+        ents,
+        pool,
+        w: &p.sworld,
+        lifetimes: &p.facts.lifetimes,
+        boxed,
+        copy_trait: p.sworld.lang_def[lk::COPY as usize - 1],
+        copy_impls: &copy_impls,
+        drop_adts: &drop_adts,
+    };
+    let ast = &dump.c.parsed.ast;
+    let ar = sig::Arena {
+        head: ast.head.as_slice(),
+        size: ast.size.as_slice(),
+        payload: ast.payload.as_slice(),
+        sym_static: p.facts.sym_static,
+        sym_anon: p.facts.sym_anon,
+        sym_self: sig::SYM_SELF,
+    };
+    let cx = Cx { tys, f: &p.facts, w: &p.sworld, ar, show: None, fn_calls: Cx::fn_calls(&p.facts), timing: false };
+    let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
+    let which = vec![true; bodies.len()];
+    let (errors, _stats) = check_all(&cx, &bodies, &which, 4);
+
+    let mut got: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    for be in &errors {
+        let path = p.facts.paths.get(be.def as usize).cloned().unwrap_or_default();
+        let entry = got.entry(path).or_default();
+        for e in &be.errors {
+            entry.push(e.code);
+        }
+    }
+
+    let expected: &[(&str, &[u16])] = &[
+        ("wave52o_bck_reg::valid_at_pat_copy_sub", &[]),
+        ("wave52o_bck_reg::invalid_at_pat_non_copy_sub", &[382]),
+        ("wave52o_bck_reg::valid_ref_mut_at_some_copy", &[]),
+        ("wave52o_bck_reg::valid_refcell_map_get_double_deref", &[]),
+        ("wave52o_bck_reg::invalid_refcell_map_get_local", &[515]),
+        ("wave52o_bck_reg::valid_result_as_ref_peel", &[]),
+        ("wave52o_bck_reg::valid_cb_non_escaping_capture", &[]),
+        ("wave52o_bck_reg::invalid_cb_returning_local", &[515]),
+        ("wave52o_bck_reg::valid_multi_region_elaborate", &[]),
+        ("wave52o_bck_reg::invalid_multi_region_mutate_while_cursor_live", &[502]),
+        ("wave52o_bck_reg::invalid_multi_region_return_local_cursor", &[515]),
+        ("wave52o_bck_reg::valid_dyn_fn_field_struct", &[]),
+        ("wave52o_bck_reg::valid_vec_ref_elem_extract_tcx", &[]),
+        ("wave52o_bck_reg::invalid_vec_ref_elem_extract_outer", &[515]),
+        ("wave52o_bck_reg::valid_option_iter_flat_map_peekable", &[]),
+        ("wave52o_bck_reg::invalid_option_iter_flat_map_peekable_local", &[515]),
+        ("wave52o_bck_reg::valid_drain_releases_vec", &[]),
+        ("wave52o_bck_reg::valid_impl_iter_split_return", &[]),
+        ("wave52o_bck_reg::valid_for_zip_destructure", &[]),
+        ("wave52o_bck_reg::invalid_for_zip_return_local", &[515]),
+        ("wave52o_bck_reg::valid_let_tuple_match_block", &[]),
+        ("wave52o_bck_reg::invalid_let_tuple_match_block_local", &[515]),
+        ("wave52o_bck_reg::valid_refcell_table_view_get", &[]),
+        ("wave52o_bck_reg::invalid_refcell_table_view_get_outer_ref", &[515]),
+        ("wave52o_bck_reg::valid_slice_concat_ref_elem", &[]),
+        ("wave52o_bck_reg::invalid_slice_concat_local_elem", &[515]),
+        ("wave52o_bck_reg::valid_async_block_race_local_capture", &[]),
+        ("wave52o_bck_reg::valid_async_block_let_or_zip", &[]),
+        ("wave52o_bck_reg::invalid_async_block_await_return_local", &[515]),
+        ("wave52o_bck_reg::invalid_async_block_race_return_local", &[515]),
+        ("wave52o_bck_reg::invalid_async_block_drop_captured_before_await", &[505]),
+        ("wave52o_bck_reg::invalid_async_block_mutate_captured_before_await", &[506]),
+        ("wave52o_bck_reg::invalid_async_block_escape_unawaited", &[515]),
+        ("wave52o_bck_reg::valid_async_block_captured_sibling_nested_or", &[]),
+        ("wave52o_bck_reg::invalid_async_block_captured_sibling_return_local", &[515]),
+        ("wave52o_bck_reg::valid_poll_fn_tokio_join_pattern", &[]),
+        ("wave52o_bck_reg::invalid_poll_fn_return_local", &[515]),
+        ("wave52o_bck_reg::invalid_poll_fn_mutate_before_await", &[506]),
+        ("wave52o_bck_reg::valid_tokio_join_exact_double_ref_pat", &[]),
+        ("wave52o_bck_reg::invalid_tokio_join_double_ref_pat_escape", &[515]),
+    ];
+    for &(name, want) in expected {
+        let actual = got.get(name).map_or(&[][..], Vec::as_slice);
+        assert_eq!(actual, want, "borrowck mismatch for {name}: got {actual:?}, want {want:?} (all errors: {got:?})");
+    }
+
+    drop(dump);
+    drop(world);
+    join_bg_drops();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

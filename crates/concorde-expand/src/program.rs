@@ -11,6 +11,9 @@ pub const MF_OPAQUE: u32 = 1 << 8;
 pub const MF_ATTR: u32 = 1 << 9;
 /// The derive rules of a `macro_rules!` (`derive() {..} => ..`).
 pub const MF_DERIVE: u32 = 1 << 10;
+/// `#[rustc_macro_transparency = "transparent"]` (or block-local `macro` 2.0): transcribed tokens inherit `call_ctx`
+/// while `$crate` still carries `ctx_base + class` to resolve to the defining crate.
+pub const MF_TRANSPARENT: u32 = 1 << 11;
 
 #[derive(Default, Clone)]
 pub struct Program {

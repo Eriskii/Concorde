@@ -23,7 +23,21 @@ fn norm_sig_ty(s: &mut Solver<'_>, env: u32, t: u32) -> u32 {
 }
 
 fn is_body_item_kind(kd: u32) -> bool {
-    matches!(kd, dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+    matches!(
+        kd,
+        dk::FN
+            | dk::ASSOC_FN
+            | dk::IMPL
+            | dk::TRAIT
+            | dk::CONST
+            | dk::ASSOC_CONST
+            | dk::STATIC
+            | dk::FIELD
+            | dk::STRUCT
+            | dk::ENUM
+            | dk::UNION
+            | dk::VARIANT
+    )
 }
 
 fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
@@ -47,7 +61,7 @@ macro_rules! move_chk_scratch {
             inf, ty, pexp, bm, pend, alive, by_body, pend_org, callee, adj, target, has_break, const_vars,
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
             padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
-            coerce_to, expect_at, opaque_vars, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
+            coerce_to, expect_at, opaque_vars, opaque_opened, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
             infer_ty1, auto_obligs, errs, err_msgs,
         })
     };
@@ -56,7 +70,7 @@ macro_rules! move_chk_scratch {
             inf, ty, pexp, bm, pend, alive, by_body, pend_org, callee, adj, target, has_break, const_vars,
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
             padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
-            coerce_to, expect_at, opaque_vars, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
+            coerce_to, expect_at, opaque_vars, opaque_opened, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
             infer_ty1, auto_obligs, errs, err_msgs,
         })
     };
@@ -130,7 +144,7 @@ impl<'w> Chk<'w> {
             let sig = w.ty_of[def as usize];
             if b.ret_override != 0 {
                 ret = b.ret_override;
-            } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
+            } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) && sig != 0 {
                 ret = norm_sig_ty(&mut s, env, sig);
             } else if sig == 0 || s.tcx.kind(sig) != tk::FN_PTR || s.tcx.flags(sig) & tf::HAS_UNSUPPORTED != 0 {
                 unsup = Some("signature not lowered".to_string());
@@ -231,7 +245,7 @@ impl<'w> Chk<'w> {
                     i += 1;
                 }
                 for &t in &sc.tmp.bound_traits {
-                    push_extra(t, false);
+                    push_extra(t, true);
                 }
                 let out = if !has_alias && sc.tmp.extras.is_empty() {
                     std::borrow::Cow::Borrowed(base_scope)
@@ -343,7 +357,7 @@ impl<'w> Chk<'w> {
             sc.pend, sc.alive, sc.pend_org, sc.callee, sc.adj, sc.const_vars, sc.closure_count, sc.closure_path,
             sc.closure_g, sc.closure_ret, sc.async_ret, sc.closures, sc.ref_expect, sc.padj, sc.pover, sc.pmut,
             sc.cl_info, sc.cap_copy, sc.cl_expected, sc.coro, sc.cl_upvars, sc.never_to, sc.diverging,
-            sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.auto_obligs, sc.errs, sc.err_msgs,
+            sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.opaque_opened, sc.auto_obligs, sc.errs, sc.err_msgs,
         );
         if !keep_solver_caches || !single_krate {
             clear_all!(sc.oblig_ok, sc.deref_cache, sc.proj_cache, sc.trait_eval_cache);
@@ -522,6 +536,7 @@ impl<'w> Chk<'w> {
         if !self.const_vars.is_empty() {
             self.settle_consts();
         }
+        self.inf.compress_all(&self.s.tcx);
         for &idx in &self.alive {
             self.stats.stuck[self.pend[idx as usize].kind as usize] += 1;
         }

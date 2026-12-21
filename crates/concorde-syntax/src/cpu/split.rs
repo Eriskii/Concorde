@@ -302,10 +302,49 @@ fn scan_else_chain(v: &View, pos: u32, end: u32, par: u32, chunk: u32, batch: &m
         let mut q = p + 1;
         if v.at(q, end) == c::KW_IF as u32 {
             q += 1;
-            // The condition runs up to the first depth-0 `{`.
+            // The condition runs up to the first depth-0 `{` after an operand; `let <pat> =` skips its pattern
+            // (which may contain struct `{..}` patterns) up to `=`, and a `{..}` not after an operand (a bare block
+            // expression or `mac! {..}`) is part of the condition.
+            let mut prev = c::KW_IF as u32;
             loop {
                 let cl = v.at(q, end);
+                if cl == c::KW_LET as u32 {
+                    q += 1;
+                    loop {
+                        let pc = v.at(q, end);
+                        if pc == c::EQ as u32 {
+                            prev = c::EQ as u32;
+                            q += 1;
+                            break;
+                        }
+                        if pc == c::EOF as u32 || pc == c::SEMI as u32 || pc == c::KW_ELSE as u32 || is_close_c(pc) {
+                            return (pos, cuts);
+                        }
+                        if is_open_c(pc) {
+                            let m = v.tm(q);
+                            if m >= end || m <= q {
+                                return (pos, cuts);
+                            }
+                            q = m + 1;
+                        } else {
+                            q += glue(pc);
+                        }
+                    }
+                    continue;
+                }
                 if cl == c::LBRACE as u32 {
+                    let cond_brace = matches!(prev as u8, c::KW_IF | c::BANG | c::AMP | c::PIPE | c::EQ);
+                    if cond_brace {
+                        let m = v.tm(q);
+                        if m >= end || m <= q {
+                            return (pos, cuts);
+                        }
+                        if v.at(m + 1, end) != c::KW_ELSE as u32 {
+                            prev = c::RPAREN as u32;
+                            q = m + 1;
+                            continue;
+                        }
+                    }
                     break;
                 }
                 let block_like = matches!(
@@ -327,12 +366,26 @@ fn scan_else_chain(v: &View, pos: u32, end: u32, par: u32, chunk: u32, batch: &m
                 if block_like || is_close_c(cl) {
                     return (pos, cuts);
                 }
-                q = if is_open_c(cl) { v.tm(q).wrapping_add(1) } else { q + glue(cl) };
+                if is_open_c(cl) {
+                    let m = v.tm(q);
+                    if m >= end || m <= q {
+                        return (pos, cuts);
+                    }
+                    prev = c::RPAREN as u32;
+                    q = m + 1;
+                } else {
+                    prev = cl;
+                    q += glue(cl);
+                }
             }
         } else if v.at(q, end) != c::LBRACE as u32 {
             return (pos, cuts);
         }
-        let after = v.tm(q).wrapping_add(1); // end of this branch
+        let m = v.tm(q);
+        if m >= end || m <= q {
+            return (pos, cuts);
+        }
+        let after = m + 1; // end of this branch
         let more = v.at(after, end) == c::KW_ELSE as u32;
         if more && after - cs >= chunk {
             cuts += 1;

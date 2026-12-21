@@ -84,8 +84,14 @@ pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result
     }
     let mut call = *call;
     let scratch = ex.toks.len();
-    if matches!(id, BI_CONCAT | BI_CONCAT_BYTES | BI_ENV | BI_OPTION_ENV | BI_INCLUDE_STR | BI_INCLUDE_BYTES)
-        && let Some(args) = eager_args(ex, &call)?
+    if matches!(
+        id,
+        BI_CONCAT | BI_CONCAT_BYTES | BI_ENV | BI_OPTION_ENV | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_COMPILE_ERROR
+    ) && let Some(args) = eager_args(ex, &call)?
+    {
+        call.args = args;
+    } else if matches!(id, BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS)
+        && let Some(args) = eager_format_args(ex, &call)?
     {
         call.args = args;
     }
@@ -104,6 +110,34 @@ pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result
 /// place (`expand_builtin`), which expands such calls first (`eager_args`), instead of using the plan.
 pub const EAGER: &str = "eager: ";
 
+/// Eagerly expands a single argument range `a..b` (a user macro call, repeatedly up to 128 rounds, and any user
+/// macro nested inside an eager builtin call like `concat!(mac!(), ...)`). Returns `None` when nothing expanded.
+fn eager_one_arg(ex: &mut Expander, node: u32, a: usize, b: usize) -> Result<Option<(usize, usize)>, String> {
+    let (mut x, mut y) = (a, b);
+    let mut any = false;
+    // A macro whose output is a call of itself expands at most this often here.
+    for _ in 0..128 {
+        let Some((m, inner)) = user_call(ex, node, x, y) else { break };
+        let start = ex.toks.len();
+        ex.expand_call(m, &inner, None, false)?;
+        (x, y) = (start, ex.toks.len());
+        any = true;
+    }
+    // Also eagerly expand user-macro arguments nested inside `concat!(include_str!(mac!()), ...)`.
+    if let Some((open, inner_call)) = eager_builtin_call(ex, node, x, y)
+        && let Some((ia, ib)) = eager_args(ex, &inner_call)?
+    {
+        let start = ex.toks.len();
+        let (xs, ys) = ex.strip_invis_parens(x, y);
+        ex.toks.copy_range(xs, open + 1);
+        ex.toks.copy_range(ia, ib);
+        ex.toks.copy_range(ys - 1, ys);
+        (x, y) = (start, ex.toks.len());
+        any = true;
+    }
+    Ok(any.then_some((x, y)))
+}
+
 /// rustc expands the macro calls among the arguments of `concat!`, `env!`, `include_str!` and the like before it reads
 /// them (`concat!(foo!(), "bar")` with `foo!()` expanding to `foo2!()`, which expands to `"foo"`): the arguments with
 /// each call of a `macro_rules!` or `macro` replaced by its output, expanded again while that is such a call, appended
@@ -114,28 +148,12 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
     let mut ranges = Vec::with_capacity(parts.len());
     let mut any = false;
     for &(a, b) in &parts {
-        let (mut x, mut y) = (a, b);
-        // A macro whose output is a call of itself expands at most this often here.
-        for _ in 0..128 {
-            let Some((m, inner)) = user_call(ex, call.node, x, y) else { break };
-            let start = ex.toks.len();
-            ex.expand_call(m, &inner, None, false)?;
-            (x, y) = (start, ex.toks.len());
+        if let Some(r) = eager_one_arg(ex, call.node, a, b)? {
+            ranges.push(r);
             any = true;
+        } else {
+            ranges.push((a, b));
         }
-        // Also eagerly expand user-macro arguments nested inside `concat!(include_str!(mac!()), ...)`.
-        if let Some((open, inner_call)) = eager_builtin_call(ex, call.node, x, y)
-            && let Some((ia, ib)) = eager_args(ex, &inner_call)?
-        {
-            let start = ex.toks.len();
-            let (xs, ys) = ex.strip_invis_parens(x, y);
-            ex.toks.copy_range(xs, open + 1);
-            ex.toks.copy_range(ia, ib);
-            ex.toks.copy_range(ys - 1, ys);
-            (x, y) = (start, ex.toks.len());
-            any = true;
-        }
-        ranges.push((x, y));
     }
     ex.last = Default::default();
     if !any {
@@ -145,6 +163,60 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
     for (i, &(a, b)) in ranges.iter().enumerate() {
         if i > 0 {
             // The comma that ended the part before.
+            ex.toks.copy_range(parts[i - 1].1, parts[i - 1].1 + 1);
+        }
+        ex.toks.copy_range(a, b);
+    }
+    Ok(Some((start, ex.toks.len())))
+}
+
+/// Eagerly expands the format template argument (argument 0) of `format_args!`-family calls — and, recursively, the
+/// template of any nested `format_args!` argument that `format::flatten` will inline — while leaving normal value
+/// arguments untouched (`write!(f, csi!("{};{}H"), self.1 + 1, self.0 + 1)`).
+fn eager_format_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, String> {
+    let (lo, hi) = call.args;
+    let parts = emit::split_exprs(&ex.toks, lo, hi);
+    let Some(&(f0, f1)) = parts.first() else { return Ok(None) };
+    let mut ranges = Vec::with_capacity(parts.len());
+    let mut any = false;
+    if let Some(r) = eager_one_arg(ex, call.node, f0, f1)? {
+        ranges.push(r);
+        any = true;
+    } else {
+        ranges.push((f0, f1));
+    }
+    for &(a, b) in &parts[1..] {
+        let expr_lo = if b > a + 2
+            && ex.toks.kind[a] == kind::IDENT
+            && ex.toks.kind[a + 1] == kind::PUNCT
+            && ex.toks.aux[a + 1] == b'=' as u32
+            && ex.toks.flags[a + 1] & F_JOINT == 0
+        {
+            a + 2
+        } else {
+            a
+        };
+        if let Some((ilo, ihi, _)) = format::inner_call(ex, call, expr_lo, b) {
+            let inner = Call { node: call.node, args: (ilo, ihi), path_tok: call.path_tok };
+            if let Some((ea, eb)) = eager_format_args(ex, &inner)? {
+                let start = ex.toks.len();
+                ex.toks.copy_range(a, ilo);
+                ex.toks.copy_range(ea, eb);
+                ex.toks.copy_range(ihi, b);
+                ranges.push((start, ex.toks.len()));
+                any = true;
+                continue;
+            }
+        }
+        ranges.push((a, b));
+    }
+    ex.last = Default::default();
+    if !any {
+        return Ok(None);
+    }
+    let start = ex.toks.len();
+    for (i, &(a, b)) in ranges.iter().enumerate() {
+        if i > 0 && parts[i - 1].1 < hi {
             ex.toks.copy_range(parts[i - 1].1, parts[i - 1].1 + 1);
         }
         ex.toks.copy_range(a, b);

@@ -256,6 +256,9 @@ impl Fx<'_, '_, '_> {
             return Ok(v);
         }
         let (sk, tk_) = (self.cx.tkind(st), self.cx.tkind(tt));
+        if sk == tk::NEVER {
+            return Ok(V::Zst);
+        }
         // Pointer casts (an array pointer to a slice pointer is an unsizing).
         if matches!(sk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
             && matches!(tk_, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)

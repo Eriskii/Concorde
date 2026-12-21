@@ -138,6 +138,16 @@ fn bound_args(dump: &impl AstDump, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -
     args
 }
 
+/// If `ab` is an associated-type equality binding whose RHS is an `impl Trait` (`Item = impl AsRef<[u8]>`),
+/// returns that `k::TY_IMPL` node; the GPU header pass emitted a placeholder `ERROR(impl-trait)` projection for it,
+/// and `assoc_bound_rows` emits the real `<Self as Trait>::Item: Bounds` rows instead.
+fn assoc_impl_child(dump: &impl AstDump, ab: u32) -> Option<u32> {
+    if dump.flags(ab) & k::F_ASSOC_BOUND != 0 {
+        return None;
+    }
+    dump.children(ab).into_iter().last().filter(|&c| dump.kind(c) == k::TY_IMPL)
+}
+
 /// Predicate rows of the bounds that are children of `holder` (an `impl Trait` node, or an associated-type bound
 /// `Name: Bounds`) for the type `self_ty`, with `tags`; the associated-type bounds inside them recursively.
 #[allow(clippy::too_many_arguments)]
@@ -151,6 +161,7 @@ pub(super) fn bound_rows(
     fn_once_output: u32,
     tags: u32,
     depth: u32,
+    allow_assoc_impl: bool,
 ) -> Vec<Pred> {
     let mut rows: Vec<Pred> = vec![];
     for b in dump.children(holder) {
@@ -158,7 +169,7 @@ pub(super) fn bound_rows(
             continue;
         }
         let (Some(tref), Some(rs)) = (dump.out_of(b), paths.get(b)) else { continue };
-        if tref == 0 || res::class(rs) != res::DEF || w.kind(res::payload(rs)) != dk::TRAIT {
+        if tref == 0 || res::class(rs) != res::DEF || !matches!(w.kind(res::payload(rs)), dk::TRAIT | dk::TRAIT_ALIAS) {
             continue;
         }
         let tr = res::payload(rs);
@@ -183,7 +194,10 @@ pub(super) fn bound_rows(
             rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: ret });
         } else if dump.flags(seg) & k::F_ANGLE != 0 {
             for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
-                if dump.flags(ab) & k::F_ASSOC_BOUND != 0 || has_non_lifetime_args(dump, ab) {
+                if dump.flags(ab) & k::F_ASSOC_BOUND != 0
+                    || has_non_lifetime_args(dump, ab)
+                    || (allow_assoc_impl && assoc_impl_child(dump, ab).is_some())
+                {
                     continue;
                 }
                 let Some(term) = dump.children(ab).into_iter().last().and_then(|c| dump.out_of(c)) else { continue };
@@ -192,16 +206,32 @@ pub(super) fn bound_rows(
                     rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: term });
                 }
             }
-            assoc_bound_rows(dump, paths, w, tcx, seg, tr, &args, fn_once_output, tags, depth, &mut rows);
+            assoc_bound_rows(
+                dump,
+                paths,
+                w,
+                tcx,
+                seg,
+                tr,
+                &args,
+                fn_once_output,
+                tags,
+                depth,
+                allow_assoc_impl,
+                &mut rows,
+                None,
+            );
         }
     }
     rows
 }
 
 /// Rows of the associated-type bounds among the arguments of the path segment `seg` of a bound on trait `tr` with the
-/// trait-ref list `args`: `Searcher<'a>: Clone` in `P: Pattern<Searcher<'a>: Clone>` is `<P as Pattern>::Searcher:
-/// Clone` (lifetimes are erased, so a GAT with lifetime arguments only is the plain projection; one with type arguments
-/// is skipped).
+/// trait-ref list `args`: `Searcher<'a>: Clone` in `P: Pattern<Searcher<'a>: Clone>` (and `Item = impl AsRef<[u8]>` in
+/// `I: Iterator<Item = impl AsRef<[u8]>>`) is `<P as Pattern>::Searcher: Clone` / `<I as Iterator>::Item: AsRef<[u8]>`
+/// (lifetimes are erased, so a GAT with lifetime arguments only is the plain projection; one with type arguments is
+/// skipped). When `strip_err_aliases` is `Some`, each `Item = impl Trait` alias is recorded so `assoc_bounds` strips
+/// the stale `ERROR(impl-trait)` projection emitted by `preds.metal`.
 #[allow(clippy::too_many_arguments)]
 fn assoc_bound_rows(
     dump: &impl AstDump,
@@ -214,18 +244,32 @@ fn assoc_bound_rows(
     fn_once_output: u32,
     tags: u32,
     depth: u32,
+    allow_assoc_impl: bool,
     rows: &mut Vec<Pred>,
+    mut strip_err_aliases: Option<&mut Vec<u32>>,
 ) {
     if depth >= MAX_ASSOC_BOUND_DEPTH {
         return;
     }
     for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
-        if dump.flags(ab) & k::F_ASSOC_BOUND == 0 || has_non_lifetime_args(dump, ab) {
+        if has_non_lifetime_args(dump, ab) {
             continue;
         }
+        let holder = if dump.flags(ab) & k::F_ASSOC_BOUND != 0 {
+            ab
+        } else if allow_assoc_impl && let Some(ti) = assoc_impl_child(dump, ab) {
+            ti
+        } else {
+            continue;
+        };
         let Some((item, iargs)) = assoc_item(w, tcx, tr, args, dump.payload(ab)) else { continue };
         let alias = tcx.alias(item, &iargs);
-        rows.extend(bound_rows(dump, paths, w, tcx, ab, alias, fn_once_output, tags, depth + 1));
+        if holder != ab
+            && let Some(strip) = strip_err_aliases.as_deref_mut()
+        {
+            strip.push(alias);
+        }
+        rows.extend(bound_rows(dump, paths, w, tcx, holder, alias, fn_once_output, tags, depth + 1, allow_assoc_impl));
     }
 }
 
@@ -486,7 +530,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         let mut repl: Vec<u32> = params[..impls.len()].to_vec();
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in order.iter().enumerate() {
-            let mut own = bound_rows(dump, &paths, w, tcx, im, params[j], fn_once_output, ppk::TAG_PRED, 0);
+            let mut own = bound_rows(dump, &paths, w, tcx, im, params[j], fn_once_output, ppk::TAG_PRED, 0, false);
             if !inner[j].is_empty() {
                 let mut next = 0;
                 for r in own.iter_mut().filter(|r| r.kind == ppk::PROJ) {
@@ -530,7 +574,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             }
             for (j, &im) in ret_order.iter().enumerate() {
                 let (od, o) = (ret_ods[j], ret_opaques[j]);
-                let mut rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output, ppk::TAG_PRED, 0);
+                let mut rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output, ppk::TAG_PRED, 0, true);
                 if !ret_inner[j].is_empty() {
                     let sub = &ret_opaques[ret_inner[j].clone()];
                     let mut next = 0;
@@ -691,17 +735,28 @@ pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
     let kind = |n: u32| k::kind_of(head[n as usize]);
     let mut out = vec![];
     for (n, &h) in head.iter().enumerate() {
-        if k::kind_of(h) != k::ASSOC_BINDING || k::flags_of(h) & k::F_ASSOC_BOUND == 0 {
+        if k::kind_of(h) != k::ASSOC_BINDING {
             continue;
         }
-        // binding -> segment -> bound, and out through bindings of enclosing bounds.
+        if k::flags_of(h) & k::F_ASSOC_BOUND == 0 && assoc_impl_child(dump, n as u32).is_none() {
+            continue;
+        }
+        // binding -> segment -> bound, and out through bindings (or `Item = impl Trait` wrappers) of enclosing bounds.
         let mut b = parent[parent[n] as usize];
         for _ in 0..MAX_ASSOC_BOUND_DEPTH {
             let p = parent[b as usize];
-            if p == NONE || kind(p) != k::ASSOC_BINDING {
+            if p == NONE {
                 break;
             }
-            b = parent[parent[p as usize] as usize];
+            let ab = if kind(p) == k::ASSOC_BINDING {
+                p
+            } else if kind(p) == k::TY_IMPL && parent[p as usize] != NONE && kind(parent[p as usize]) == k::ASSOC_BINDING
+            {
+                parent[p as usize]
+            } else {
+                break;
+            };
+            b = parent[parent[ab as usize] as usize];
         }
         if b == NONE || kind(b) != k::TRAIT_BOUND {
             continue;
@@ -719,7 +774,8 @@ pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
 /// Rows for the associated-type bounds of the bounds `sites` (`assoc_bound_sites`), appended to their owners' rows with
 /// the tags the kernel gave the bound: `P: Pattern<Searcher<'a>: Clone>` adds `<P as Pattern>::Searcher: Clone`,
 /// `I: Iterator<Item: IntoIterator<IntoIter = U>>` adds `<I as Iterator>::Item: IntoIterator` and
-/// `<<I as Iterator>::Item as IntoIterator>::IntoIter == U`.
+/// `<<I as Iterator>::Item as IntoIterator>::IntoIter == U`, and `I: Iterator<Item = impl AsRef<[u8]>>` replaces the
+/// stale `ERROR(impl-trait)` projection with `<I as Iterator>::Item: AsRef<[u8]>`.
 pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
     if sites.is_empty() {
         return;
@@ -728,7 +784,7 @@ pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     let parent = dump.c.parsed.ast.parent.as_slice();
-    let mut add: Vec<(u32, Vec<Pred>)> = vec![];
+    let mut add: Vec<(u32, Vec<Pred>, Vec<u32>)> = vec![];
     for &b in sites {
         let p = parent[b as usize];
         let (owner, mut tags) = match dump.kind(p) {
@@ -737,7 +793,7 @@ pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx
             _ => (p, ppk::TAG_BOUND),
         };
         let (Some(def), Some(tref), Some(rs)) = (dump.def_of(owner), dump.out_of(b), paths.get(b)) else { continue };
-        if tref == 0 || res::class(rs) != res::DEF || w.kind(res::payload(rs)) != dk::TRAIT {
+        if tref == 0 || res::class(rs) != res::DEF || !matches!(w.kind(res::payload(rs)), dk::TRAIT | dk::TRAIT_ALIAS) {
             continue;
         }
         let args = tcx.list(tref).to_vec();
@@ -747,22 +803,53 @@ pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx
         }
         let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else { continue };
         let mut rows = vec![];
+        let mut strip = vec![];
         let tr = res::payload(rs);
-        assoc_bound_rows(dump, &paths, w, tcx, seg, tr, &args, fn_once_output, tags, 0, &mut rows);
-        if !rows.is_empty() {
-            add.push((def, rows));
+        assoc_bound_rows(
+            dump,
+            &paths,
+            w,
+            tcx,
+            seg,
+            tr,
+            &args,
+            fn_once_output,
+            tags,
+            0,
+            true,
+            &mut rows,
+            Some(&mut strip),
+        );
+        if !rows.is_empty() || !strip.is_empty() {
+            add.push((def, rows, strip));
         }
     }
     add.sort_by_key(|x| x.0);
+    let err_impl = ty::ERR0 + err::IMPL_TRAIT;
     let mut i = 0;
     while i < add.len() {
         let d = add[i].0;
         let mut extra = Vec::new();
+        let mut strip = Vec::new();
         while i < add.len() && add[i].0 == d {
             extra.extend(std::mem::take(&mut add[i].1));
+            strip.extend(std::mem::take(&mut add[i].2));
             i += 1;
         }
-        append_def_preds(w, d, extra);
+        if strip.is_empty() {
+            append_def_preds(w, d, extra);
+        } else {
+            let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
+            let old: Vec<Pred> = w.preds[first..first + n]
+                .iter()
+                .copied()
+                .filter(|pr| !(pr.kind == ppk::PROJ && !pr.neg && pr.b == err_impl && strip.contains(&pr.a)))
+                .collect();
+            w.pred_first[d as usize] = w.preds.len() as u32;
+            w.preds.extend(old);
+            w.preds.extend(extra);
+            w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
+        }
     }
 }
 
@@ -884,7 +971,21 @@ mod tests {
         let pres = [res::def(6)];
         let paths = PathRes { nodes: &pnodes, res: &pres };
         let mut rows = vec![];
-        assoc_bound_rows(&dump, &paths, &w, &mut tcx, outer_seg, 1, &[param_e], u32::MAX, ppk::TAG_PRED, 0, &mut rows);
+        assoc_bound_rows(
+            &dump,
+            &paths,
+            &w,
+            &mut tcx,
+            outer_seg,
+            1,
+            &[param_e],
+            u32::MAX,
+            ppk::TAG_PRED,
+            0,
+            true,
+            &mut rows,
+            None,
+        );
 
         let expected_trait_args = tcx.intern_list(&[alias_assoc]);
         let expected_proj_lhs = tcx.alias(4, &[alias_assoc]);
@@ -895,6 +996,69 @@ mod tests {
         assert_eq!(rows[1].kind, ppk::PROJ);
         assert_eq!(rows[1].a, expected_proj_lhs);
         assert_eq!(rows[1].b, target_ty);
+    }
+
+    /// Regression (`#1394` / `security-framework-3.7.0/src/trust.rs:178`): `I: Iterator<Item = impl AsRef<[u8]>>`
+    /// must emit `<I as Iterator>::Item: AsRef<[u8]>` and record `<I as Iterator>::Item` in `strip_err_aliases`
+    /// (instead of emitting a `PROJ` to `ERROR(impl-trait)`).
+    #[test]
+    fn assoc_impl_trait_emits_trait_bound_and_marks_err_strip() {
+        let mut tcx = base_tcx();
+        let sym_item = 10u32;
+        let param_i = tcx.mk(tk::PARAM, 0, 0);
+        let u8_slice = tcx.mk(tk::SLICE, ty::UINT0, 0);
+        let as_ref_tref = tcx.intern_list(&[ty::ERROR, u8_slice]);
+        let err_impl = ty::ERR0 + err::IMPL_TRAIT;
+
+        // Defs: 0=mod, 1=trait Iterator, 2=assoc Item, 3=trait AsRef<T>
+        let mut w = empty_world(4);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, sym_item),
+            def(dk::TRAIT, 0, 0),
+        ];
+        w.gen_total = vec![0, 1, 1, 2];
+        w.assoc.insert((1, NS_TYPE | sym_item), 2);
+
+        // `Iterator<Item = impl AsRef<[u8]>>`
+        let mut dump = MockDump::default();
+        let outer_seg = dump.push(k::PATH_SEG, k::F_ANGLE, 0, None);
+        let item_ab = dump.push(k::ASSOC_BINDING, 0, sym_item, None);
+        let ty_impl = dump.push(k::TY_IMPL, 0, 0, Some(err_impl));
+        let as_ref_bound = dump.push(k::TRAIT_BOUND, 0, 0, Some(as_ref_tref));
+        dump.add_kid(outer_seg, item_ab);
+        dump.add_kid(item_ab, ty_impl);
+        dump.add_kid(ty_impl, as_ref_bound);
+
+        let pnodes = [as_ref_bound];
+        let pres = [res::def(3)];
+        let paths = PathRes { nodes: &pnodes, res: &pres };
+        let mut rows = vec![];
+        let mut strip = vec![];
+        assoc_bound_rows(
+            &dump,
+            &paths,
+            &w,
+            &mut tcx,
+            outer_seg,
+            1,
+            &[param_i],
+            u32::MAX,
+            ppk::TAG_PRED,
+            0,
+            true,
+            &mut rows,
+            Some(&mut strip),
+        );
+
+        let alias_item = tcx.alias(2, &[param_i]);
+        let expected_args = tcx.intern_list(&[alias_item, u8_slice]);
+        assert_eq!(strip, vec![alias_item], "must mark `<I as Iterator>::Item` for ERROR(impl-trait) stripping");
+        assert_eq!(rows.len(), 1, "expected `<I as Iterator>::Item: AsRef<[u8]>`, got {rows:?}");
+        assert_eq!(rows[0].kind, ppk::TRAIT);
+        assert_eq!(rows[0].a, expected_args);
+        assert_eq!(rows[0].b, 3);
     }
 
     #[test]

@@ -314,6 +314,7 @@ fn define_unary(a: &mut Asm, g: &G, x: &ExprSets, postfix_table: u16) {
 
     // Attributes before an expression are sibling leaves; `builtin #` is a keyword-like form (checked by `path`).
     a.bind(hash);
+    a.ifn((s.hash, s.lbrack), err);
     a.call(r.attrs);
     a.jmp(r.unary);
 

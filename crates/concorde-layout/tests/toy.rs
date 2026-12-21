@@ -188,3 +188,27 @@ fn nested_adt_error_context() {
         LayoutError::Unsupported(format!("error type (error) in field 1.1 of #{en}"))
     );
 }
+
+#[test]
+fn foreign_tail_dst_layouts() {
+    let mut t = Toy::default();
+    let (u64_, u32_) = (t.int(Integer::I64), t.int(Integer::I32));
+    let foreign = t.add(Kind::Foreign);
+    let raw_list = t.dst_structure(Repr { c: true, ..Repr::default() }, vec![u64_, u32_, foreign]);
+    let ref_raw = t.add(Kind::Ref(raw_list));
+    let ptr_raw = t.add(Kind::RawPtr(raw_list));
+    let non_tail = t.dst_structure(Repr { c: true, ..Repr::default() }, vec![foreign, u32_]);
+
+    let mut cx = LayoutCx::new(t);
+    let l = cx.layout_of(raw_list).unwrap();
+    assert!(l.is_unsized());
+    assert_eq!((l.size, l.align, offsets(&l)), (16, 8, vec![0, 8, 12]));
+
+    for p in [ref_raw, ptr_raw] {
+        let l = cx.layout_of(p).unwrap();
+        assert!(l.is_sized());
+        assert_eq!((l.size, l.align), (8, 8));
+        assert!(matches!(l.backend_repr, BackendRepr::Scalar(_)));
+    }
+    assert_eq!(cx.layout_of(non_tail).unwrap_err(), LayoutError::UnexpectedUnsized);
+}

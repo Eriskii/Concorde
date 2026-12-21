@@ -383,7 +383,7 @@ fn unwrap_parens_and_refs(t: &Toks, mut a: usize, mut b: usize) -> (usize, usize
 
 /// The arguments `lo..hi` and builtin of a `format_args!`, `format_args_nl!` or `const_format_args!` call that is
 /// the whole expression `a..b` (through parentheses, invisible ones too, and `&`, `&mut`).
-fn inner_call(ex: &Expander, call: &Call, a: usize, b: usize) -> Option<(usize, usize, u32)> {
+pub(super) fn inner_call(ex: &Expander, call: &Call, a: usize, b: usize) -> Option<(usize, usize, u32)> {
     let t = &ex.toks;
     let (a, b) = unwrap_parens_and_refs(t, a, b);
     // `[::] seg (:: seg)* ! ( .. )`

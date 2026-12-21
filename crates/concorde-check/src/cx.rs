@@ -418,6 +418,7 @@ pub struct ChkScratch {
     pub(crate) coerce_to: FxMap<u32, u32>,
     pub(crate) expect_at: FxMap<u32, (u32, bool)>,
     pub(crate) opaque_vars: Vec<u32>,
+    pub(crate) opaque_opened: FxMap<(u32, u32), u32>,
     pub(crate) oblig_ok: FxMap<(u32, u32, u32, u32), ()>,
     pub(crate) deref_cache: FxMap<(u32, u32), u32>,
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
@@ -529,6 +530,9 @@ pub struct Chk<'w> {
     /// The variables that stand for the opaque return types of the wave's bodies (`define_opaque_returns`): an expected
     /// type that holds one gives no expected inputs (rustc's opaque type in its defining body).
     pub opaque_vars: Vec<u32>,
+    /// Per-body map `(body_idx, opaque_ty)` -> opened hidden-type infer var so multiple occurrences of a TAIT/RPIT in
+    /// the same defining body (`ret`, `params`, struct fields) share one variable.
+    pub(crate) opaque_opened: FxMap<(u32, u32), u32>,
     /// The interner's length when the chunk started: the types the chunk made have ids from here on.
     pub ents0: u32,
     /// Per-body cache of concrete trait obligations already proven `Status::Ok` with no side effects

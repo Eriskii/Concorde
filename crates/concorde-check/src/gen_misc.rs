@@ -249,15 +249,21 @@ impl Chk<'_> {
                 }
                 (self.ent(st)[1], st)
             }
+            res::SELF_TY_ALIAS if rest == 0 && matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::UNION) => {
+                let d = res::payload(r);
+                let args = self.identity_args(d);
+                (d, self.adt(d, &args))
+            }
             // A type alias of a struct (`os_unfair_lock { .. }` with `type os_unfair_lock = os_unfair_lock_s`): the
             // aliased type, with the alias's arguments (the lowering takes the struct from the literal's type).
             res::DEF if rest == 0 && self.w.kind(res::payload(r)) == dk::TY_ALIAS => {
                 let al = res::payload(r);
                 let args = self.path_args_or_fresh(bi, pn, al, false);
                 let at = self.s.tcx.subst(self.w.ty_of[al as usize], &args);
+                let at = self.norm_now(bi, at);
                 let at = self.norm_aliases(bi, at);
                 let at = self.shallow(at);
-                if self.kind(at) != tk::ADT || self.w.kind(self.ent(at)[1]) != dk::STRUCT {
+                if self.kind(at) != tk::ADT || !matches!(self.w.kind(self.ent(at)[1]), dk::STRUCT | dk::UNION) {
                     return self.unsupported(bi, "struct literal through an alias");
                 }
                 (self.ent(at)[1], at)
@@ -310,6 +316,13 @@ impl Chk<'_> {
                         self.s.tcx.subst(raw, &args)
                     };
                     let ft = self.norm_aliases(bi, ft);
+                    let ft = if self.s.tcx.arg_flags(ft) & concorde_ty::consts::tf::HAS_OPAQUE != 0
+                        && self.f.tait_definers.contains_key(&self.bi[bi].def)
+                    {
+                        self.open_opaques(bi, ft, self.bi[bi].def)
+                    } else {
+                        ft
+                    };
                     let gc = self.g(bi, c);
                     let (vt, site) = if b.fl(c) & k::F_FI_SHORTHAND != 0 {
                         let r = b.res[c as usize];
@@ -418,5 +431,85 @@ mod tests {
         let (b, s) = make_path(&[true, false, false]);
         assert_eq!(path_angle_seg(&b, 0, false), Some(s[0]));
         assert_eq!(path_angle_seg(&b, 0, true), Some(s[0]));
+    }
+
+    /// Regression for `quantette` / `ref-cast` (`Wave 52K`):
+    /// `type CurrentCrate<To> = <To as RefCastOkay>::CurrentCrate;` followed by `CurrentCrate::<Palette> {}`
+    /// must normalize the projected type alias via `norm_now` to the underlying unit struct ADT.
+    #[test]
+    fn struct_literal_through_projected_type_alias_normalizes() {
+        use crate::cx::{Chk, Lang};
+        use crate::exec::Verdict;
+        use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec};
+        use concorde_resolve::consts::{dk, res};
+        use concorde_ty::consts::{tk, ty};
+        use concorde_ty::solve_cpu::world::NS_TYPE;
+        use concorde_ty::solve_cpu::{Solver, simp_of};
+
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        // Defs: 0=mod, 1=struct Unit {}, 2=struct Palette, 3=trait RefCastOkay, 4=RefCastOkay::CurrentCrate,
+        //       5=impl RefCastOkay for Palette, 6=type CurrentCrate = Unit,
+        //       7=type Alias<To> = <To as RefCastOkay>::CurrentCrate, 8=fn cast()
+        let unit_ty = tcx.adt(1, &[]);
+        let pal_ty = tcx.adt(2, &[]);
+        let alias_args = tcx.intern_list(&[p0]);
+        let alias_rhs = tcx.mk(tk::ALIAS_PROJ, 4, alias_args);
+        let impl_tref = tcx.intern_list(&[pal_ty]);
+        let cast_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        tcx.freeze();
+
+        let mut w = empty_world(9);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 3, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 5, 0),
+            def(dk::TY_ALIAS, 0, 0),
+            def(dk::FN, 0, 0),
+        ];
+        w.gen_total[3] = 1;
+        w.gen_total[4] = 1;
+        (w.impl_trait[5], w.ty_of[5]) = (3, pal_ty);
+        w.ty_of[6] = unit_ty;
+        (w.gen_total[7], w.gen_own[7], w.ty_of[7]) = (1, 1, alias_rhs);
+        w.ty_of[8] = cast_sig;
+        w.assoc.insert((3, NS_TYPE | 0), 4);
+        w.assoc.insert((5, NS_TYPE | 0), 6);
+        let simp_pal = simp_of(&tcx, pal_ty);
+        w.impls.push(impl_rec(5, 3, pal_ty, simp_pal, impl_tref));
+        w.tent = vec![[3, simp_pal, 0]];
+        w.tseg[3] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["CurrentCrate".into()];
+        let mut lit_node = 0u32;
+        let b = Ast::fn_body(8, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                a.node(k::PAT_WILD, 0, 0, sl);
+                lit_node = a.wrap(k::E_STRUCT, 0, 0, sl, |a, st| {
+                    a.wrap(k::E_PATH, 0, 0, st, |a, p| {
+                        a.0.res[p as usize] = res::def(7);
+                        a.wrap(k::PATH_SEG, k::F_ANGLE, 0, p, |a, seg| {
+                            a.wrap(k::TY_PATH, 0, 0, seg, |a, tp| {
+                                a.0.res[tp as usize] = res::def(2);
+                                a.node(k::PATH_SEG, 0, 0, tp);
+                            });
+                        });
+                    });
+                    st
+                });
+            });
+        });
+
+        let lang = Lang::new(&f);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "projected type alias struct literal must pass: {:?}", verdicts[0]);
+        assert_eq!(typed[0].ty[lit_node as usize], unit_ty);
     }
 }

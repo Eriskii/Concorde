@@ -32,18 +32,37 @@ impl Solver<'_> {
             return env;
         }
         ops.sort_unstable();
+        ops.dedup();
+        let mut base = env;
+        let has_infer = elems.iter().any(|&e| self.tcx.arg_flags(e) & tf::HAS_INFER != 0);
+        if let Some((b, existing)) = self.opaque_env_base.get(&env) {
+            if !has_infer {
+                if ops == *existing {
+                    return env;
+                }
+                base = *b;
+            } else {
+                if ops.iter().all(|o| existing.binary_search(o).is_ok()) {
+                    return env;
+                }
+                base = *b;
+                ops.extend_from_slice(existing);
+                ops.sort_unstable();
+                ops.dedup();
+            }
+        }
         let open = ops.iter().any(|&o| self.tcx.flags(o) & tf::HAS_INFER != 0);
-        let key = (env, self.tcx.intern_list(&ops));
+        let key = (base, self.tcx.intern_list(&ops));
         if let Some(&e) = self.opaque_envs.get(&key) {
             return e;
         }
-        let mut clauses = super::solver::env_clauses(self.table.envs, &self.envs, env).to_vec();
+        let mut clauses = super::solver::env_clauses(self.table.envs, &self.envs, base).to_vec();
         let push = |clauses: &mut Vec<Clause>, c: Clause| {
             if !clauses.contains(&c) {
                 clauses.push(c);
             }
         };
-        for o in ops {
+        for &o in &ops {
             let e = self.tcx.ent(o);
             let args = self.tcx.list(e[2]).to_vec();
             for &pr in self.preds(e[1]) {
@@ -76,14 +95,32 @@ impl Solver<'_> {
         let id = self.add_env(clauses);
         self.opaque_envs.insert(key, id);
         if open {
-            self.open_envs.insert(id, env);
+            self.open_envs.insert(id, base);
+        } else {
+            self.opaque_env_base.insert(id, (base, ops));
         }
         id
     }
 
-    /// The env of a child goal whose arguments `canon` were canonicalized anew under a goal of env `env`: `env`
-    /// itself, unless it holds the bounds of opaque types over that goal's variables (then those of `canon`'s).
+    /// The env of a child goal whose arguments `canon` were canonicalized anew under a goal of env `env`:
+    /// - Extends `env` when `env` is an open-opaque env or `canon` introduces an opaque type (e.g. a struct field
+    ///   holding a TAIT like `ErasedData<impl Copy>` discovered during auto-trait traversal).
+    /// - Strips a concrete opaque-extended env back to its `base` when `canon` is closed and opaque-free
+    ///   (`HAS_OPAQUE == 0 && HAS_INFER == 0`), so shared types (`Ty<'tcx>`, `Lock`, `Mutex`, `Global`, ...) hit
+    ///   the base-env goal cache instead of re-solving once per distinct opaque type.
     pub(crate) fn child_env(&mut self, env: u32, canon: &[u32]) -> u32 {
-        if self.open_envs.contains_key(&env) { self.env_with_opaques(env, canon) } else { env }
+        let mut flags = 0u32;
+        for &e in canon {
+            flags |= self.tcx.arg_flags(e);
+        }
+        if flags & tf::HAS_OPAQUE != 0 || self.open_envs.contains_key(&env) {
+            self.env_with_opaques(env, canon)
+        } else if flags & tf::HAS_INFER == 0
+            && let Some(&(base, _)) = self.opaque_env_base.get(&env)
+        {
+            base
+        } else {
+            env
+        }
     }
 }

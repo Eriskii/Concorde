@@ -225,6 +225,7 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let Some((var, chain)) = self.chain_of_named(n) else { return Ok(None) };
+        let var = self.binding_root(var);
         if chain.is_empty() && self.locals.contains_key(&var) {
             return Ok(None);
         }
@@ -343,7 +344,7 @@ impl Fx<'_, '_, '_> {
                 let (pl, t) = match st {
                     St::Vl(v, t)
                         if !mutable
-                            && !self.cx.needs_drop(t)
+                            && !self.expr_needs_drop(n)?
                             && (self.promote || (self.cx.ceval.mode && self.promotable(n)?)) =>
                     {
                         let min_align = self.promoted_proj_align(n)?;
@@ -366,7 +367,7 @@ impl Fx<'_, '_, '_> {
                 let st = match st {
                     St::Vl(v, t) if self.cx.tkind(t) == tk::ARRAY => {
                         let promote = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: false }))
-                            && !self.cx.needs_drop(t)
+                            && !self.expr_needs_drop(n)?
                             && (self.promote || (self.cx.ceval.mode && self.promotable(n)?));
                         let (pl, t) = if promote {
                             let min_align = self.promoted_proj_align(n)?;

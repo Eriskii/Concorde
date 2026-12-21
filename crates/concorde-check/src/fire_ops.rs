@@ -169,6 +169,11 @@ impl Chk<'_> {
         let t = self.ty[p.node as usize];
         for (si, &(s, _)) in steps.iter().enumerate() {
             let s = self.shallow(s);
+            // Wait when an autoderef chain reaches an unresolved inference variable (`Box<?T>[0]` while an earlier
+            // call's `&mut Box<?T>` deref-coercion waits through `pat_hold` to bind `?T` to an array type).
+            if self.is_infer(s) && self.phase < 2 {
+                return Fire::Wait;
+            }
             let ek = self.kind(s);
             let iskind = self.kind(is);
             let usize_like = matches!(iskind, tk::UINT) || idx_class_int;
@@ -343,9 +348,21 @@ impl Chk<'_> {
             }
             return Fire::Done;
         }
-        // An unresolved general variable on either side: its owner has not been decided yet, wait (rustc would have
+        // An unresolved general variable on either side (including behind `&` / `&mut`, e.g. `&?f1 < &&V` in
+        // `datafrog::treefrog::ExtendAnti::intersect`): its owner has not been decided yet, wait (rustc would have
         // checked both operands before deciding between the builtin and the trait path).
-        if self.phase < 1 && (self.is_unresolved_var(l) || self.is_unresolved_var(r)) {
+        let ref_unresolved = |s: &mut Self, mut x: u32| {
+            for _ in 0..4 {
+                x = s.shallow(x);
+                if matches!(s.kind(x), tk::REF | tk::REF_MUT) {
+                    x = s.ent(x)[1];
+                } else {
+                    break;
+                }
+            }
+            s.is_unresolved_var(x)
+        };
+        if self.phase < 1 && (ref_unresolved(self, l) || ref_unresolved(self, r)) {
             return Fire::Wait;
         }
         let Some(hl) = self.head(l) else {
@@ -484,7 +501,7 @@ impl Chk<'_> {
             self.unify(t, out);
         }
         if st == Status::Ok {
-            self.push(pk::COERCE, bi, base + kids[1], r, rv, crate::cx::cm::PLAIN);
+            self.coerce_site(bi, base + kids[1], r, rv);
         }
         Fire::Done
     }
@@ -635,5 +652,241 @@ mod tests {
         assert_eq!(typed[0].ty[one_shift as usize], i32_ty);
         assert_eq!(typed[0].ty[sub as usize], u32_ty);
         assert_eq!(typed[0].ty[meth as usize], i64_ty);
+    }
+
+    /// Regression for `quantette::quantize::dedup::dedup_colors_u8_3_counts_bounded`:
+    /// `let mut red_prefix = zeroed_box(); chunked(&mut red_prefix); let red_prefix = &mut red_prefix[0];
+    /// prefix_sum(red_prefix); red_prefix[0]` — `red_prefix[0]` (`Box<?T>[0]`) must wait in Phase 1 `pat_hold`
+    /// rather than committing `Status::Ambig` `<?T as Index<usize>>::Output` before `chunked(&mut red_prefix)`
+    /// binds `?T = [[u32; 257]; 4]`, which previously left `prefix_sum`'s `N` unbound (`[u32; {const-error}]`).
+    #[test]
+    fn box_infer_index_waits_for_deref_coercion_before_const_generic_call() {
+        use concorde_resolve::consts::res;
+        use concorde_ty::consts::{CONST_TAG, ck};
+
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let usize_ty = ty::UINT0 + 5;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let c0 = tcx.intern_list(&[ck::PARAM, 0, 0, 0]);
+        let c257 = tcx.intern_list(&[ck::VALUE, usize_ty, 257, 0]);
+        let c4 = tcx.intern_list(&[ck::VALUE, usize_ty, 4, 0]);
+        // Defs:
+        //   0=mod, 1=trait Deref, 2=Deref::Target, 3=trait Index, 4=Index::Output,
+        //   5=struct Box<T>, 6=impl<T> Deref for Box<T>, 7=Target=T,
+        //   8=fn zeroed_box<T>() -> Box<T>,
+        //   9=fn chunked(&mut [[u32; 257]; 4]),
+        //   10=fn prefix_sum<const N: usize>(&mut [u32; N]), 11=CONST_PARAM N,
+        //   12=fn caller() -> u32
+        let box_p0 = tcx.adt(5, &[p0]);
+        let deref_tref = tcx.intern_list(&[box_p0]);
+        let arr_257 = tcx.mk(tk::ARRAY, u32_ty, c257);
+        let arr_4_257 = tcx.mk(tk::ARRAY, arr_257, c4);
+        let mut_arr_4_257 = tcx.mk(tk::REF_MUT, arr_4_257, 0);
+        let arr_n = tcx.mk(tk::ARRAY, u32_ty, c0);
+        let mut_arr_n = tcx.mk(tk::REF_MUT, arr_n, 0);
+
+        let sig_zeroed = fn_sig(&mut tcx, &[], box_p0);
+        let sig_chunked = fn_sig(&mut tcx, &[mut_arr_4_257], ty::UNIT);
+        let sig_prefix = fn_sig(&mut tcx, &[mut_arr_n], ty::UNIT);
+        let sig_caller = fn_sig(&mut tcx, &[], u32_ty);
+        tcx.freeze();
+
+        let mut w = empty_world(13);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 1, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::ASSOC_TY, 3, 1),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::ASSOC_TY, 6, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::FN, 0, 0),
+            def(dk::CONST_PARAM, 10, 0),
+            def(dk::FN, 0, 0),
+        ];
+        w.gen_total[1] = 1;
+        w.gen_total[2] = 1;
+        w.gen_total[3] = 2;
+        w.gen_total[4] = 2;
+        (w.gen_total[5], w.gen_own[5]) = (1, 1);
+        (w.gen_total[6], w.gen_own[6], w.impl_trait[6], w.ty_of[6]) = (1, 1, 1, box_p0);
+        (w.gen_total[7], w.ty_of[7]) = (1, p0);
+        (w.gen_total[8], w.gen_own[8], w.ty_of[8]) = (1, 1, sig_zeroed);
+        w.ty_of[9] = sig_chunked;
+        (w.gen_total[10], w.gen_own[10], w.ty_of[10]) = (1, 1, sig_prefix);
+        w.ty_of[12] = sig_caller;
+
+        let simp_box = simp_of(&tcx, box_p0);
+        w.impls.push(impl_rec(6, 1, box_p0, simp_box, deref_tref));
+        w.tent = vec![[1, simp_box, 0]];
+        w.tseg[1] = [0, NONE, 1];
+        w.assoc.insert((1, NS_TYPE | 0), 2);
+        w.assoc.insert((6, NS_TYPE | 0), 7);
+        w.assoc.insert((3, NS_TYPE | 1), 4);
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["Target".into(), "Output".into()];
+        f.const_params.insert(10, vec![0]);
+        f.param_index.insert(11, 0);
+        f.param_defs.insert(10, vec![11]);
+
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target, lang.index, lang.index_output) = (1, 2, 3, 4);
+
+        let (mut idx0_node, mut prefix_call_path) = (0, 0);
+        let b = Ast::fn_body(12, 0, 0, |a, blk, _| {
+            // let mut red_prefix = zeroed_box();
+            let rp0 = a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, st| {
+                let pat = a.node(k::PAT_IDENT, k::F_PAT_MUT, 0, st);
+                a.wrap(k::E_CALL, 0, 0, st, |a, c| {
+                    let p = a.node(k::E_PATH, 0, 0, c);
+                    a.0.res[p as usize] = res::def(8);
+                });
+                pat
+            });
+            // chunked(&mut red_prefix);
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                a.wrap(k::E_CALL, 0, 0, st, |a, c| {
+                    let p = a.node(k::E_PATH, 0, 0, c);
+                    a.0.res[p as usize] = res::def(9);
+                    a.wrap(k::E_REF, k::F_REF_MUT, 0, c, |a, rf| {
+                        a.local(rf, rp0);
+                    });
+                });
+            });
+            // let red_prefix = &mut red_prefix[0];
+            let rp1 = a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, st| {
+                let pat = a.node(k::PAT_IDENT, 0, 0, st);
+                a.wrap(k::E_REF, k::F_REF_MUT, 0, st, |a, rf| {
+                    idx0_node = a.wrap(k::E_INDEX, 0, 0, rf, |a, ix| {
+                        a.local(ix, rp0);
+                        a.lit(ix, lit::INT, 0);
+                        ix
+                    });
+                });
+                pat
+            });
+            // prefix_sum(red_prefix);
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                a.wrap(k::E_CALL, 0, 0, st, |a, c| {
+                    prefix_call_path = a.node(k::E_PATH, 0, 0, c);
+                    a.0.res[prefix_call_path as usize] = res::def(10);
+                    a.local(c, rp1);
+                });
+            });
+            // red_prefix[0]
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                a.wrap(k::E_INDEX, 0, 0, st, |a, ix| {
+                    a.local(ix, rp1);
+                    a.lit(ix, lit::INT, 0);
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(typed[0].ty[idx0_node as usize], arr_257, "red_prefix[0] must resolve to [u32; 257]");
+        let (_, args) = typed[0].callee.get(&prefix_call_path).expect("prefix_sum callee");
+        assert_eq!(args, &[CONST_TAG | c257], "prefix_sum::<N> must infer N = 257, not {{const-error}}");
+    }
+
+    /// Regression for `datafrog::treefrog::ExtendAnti::intersect` (`#1542` / `#1543`):
+    /// `&kv.1 < v` where `kv.1` is still `?f1` on round 0 and `v: &&Val` must wait in Phase 0 until `?f1` resolves
+    /// to `Val`, then select `&Val: PartialOrd<&Val>` and deref-coerce `v: &&Val -> &Val` rather than prematurely
+    /// committing `Status::Ambig` `&Val: PartialOrd<&&Val>`.
+    #[test]
+    fn ref_unresolved_binop_waits_for_lhs_before_partial_ord_coerce() {
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        // Defs:
+        //   0=mod, 1=trait PartialOrd<Rhs>, 2=struct Val,
+        //   3=impl PartialOrd<Val> for Val, 4=impl<A, B> PartialOrd<&B> for &A where A: PartialOrd<B>,
+        //   5=fn caller(kv: &(u32, Val), v: &&Val) -> bool
+        let val_ty = tcx.adt(2, &[]);
+        let ref_val = tcx.mk(tk::REF, val_ty, 0);
+        let ref_ref_val = tcx.mk(tk::REF, ref_val, 0);
+        let tup_ty = tcx.tuple(&[ty::UINT0 + 2, val_ty]);
+        let ref_tup = tcx.mk(tk::REF, tup_ty, 0);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let ref_p1 = tcx.mk(tk::REF, p1, 0);
+        let tref_val = tcx.intern_list(&[val_ty, val_ty]);
+        let tref_ref = tcx.intern_list(&[ref_p0, ref_p1]);
+        let pred_ab = tcx.intern_list(&[p0, p1]);
+        let caller_sig = fn_sig(&mut tcx, &[ref_tup, ref_ref_val], ty::BOOL);
+        tcx.freeze();
+
+        let mut w = empty_world(6);
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 0),
+            def(dk::STRUCT, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::IMPL, 0, 0),
+            def(dk::FN, 0, 0),
+        ];
+        w.gen_total[1] = 2;
+        (w.impl_trait[3], w.ty_of[3]) = (1, val_ty);
+        (w.gen_total[4], w.gen_own[4], w.impl_trait[4], w.ty_of[4]) = (2, 2, 1, ref_p0);
+        w.ty_of[5] = caller_sig;
+        w.preds = vec![concorde_ty::solve_cpu::world::Pred {
+            kind: concorde_ty::consts::pk::TRAIT,
+            tags: concorde_ty::consts::pk::TAG_PRED,
+            neg: false,
+            a: pred_ab,
+            b: 1,
+        }];
+        (w.pred_first[4], w.pred_count[4]) = (0, 1);
+
+        let simp_val = simp_of(&tcx, val_ty);
+        let simp_ref = simp_of(&tcx, ref_p0);
+        w.impls = vec![
+            impl_rec(3, 1, val_ty, simp_val, tref_val),
+            impl_rec(4, 1, ref_p0, simp_ref, tref_ref),
+        ];
+        w.tent = vec![[1, simp_val, 0], [1, simp_ref, 1]];
+        w.tent.sort_by_key(|e| e[1]);
+        w.tseg[1] = [0, NONE, 2];
+
+        let f = empty_facts(&w);
+        let mut lang = Lang::new(&f);
+        lang.ops[k::B_LT as usize] = 1;
+
+        let mut rhs_node = 0u32;
+        let b = Ast::fn_body(5, 0, 2, |a, blk, p| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                a.wrap(k::E_BINARY, k::B_LT, 0, st, |a, lt| {
+                    a.wrap(k::E_REF, 0, 0, lt, |a, rf| {
+                        a.wrap(k::E_TUPLE_FIELD, 0, 0, rf, |a, tf_| {
+                            a.0.litval[tf_ as usize] = 1;
+                            a.local(tf_, p[0]);
+                        });
+                    });
+                    rhs_node = a.local(lt, p[1]);
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean]);
+        assert_eq!(
+            typed[0].adj.get(&rhs_node).map(Vec::as_slice),
+            Some(
+                &[
+                    crate::cx::Adj::Deref { overloaded: false },
+                    crate::cx::Adj::Deref { overloaded: false },
+                    crate::cx::Adj::Borrow { mutable: false },
+                ][..]
+            ),
+            "rhs `v: &&Val` must deref-coerce to `&Val` once `&kv.1` resolves"
+        );
     }
 }

@@ -30,6 +30,7 @@ fn kinds_match_concorde_syntax() {
         (k::TY_MACRO, ast::TY_MACRO),
         (k::PAT_MACRO, ast::PAT_MACRO),
         (k::FN_BODY, ast::FN_BODY),
+        (k::CONST_INIT, ast::CONST_INIT),
         (k::DELIM, ast::DELIM),
         (k::STMT_MACRO, ast::STMT_MACRO),
         (k::PAT_TUPLE, ast::PAT_TUPLE),

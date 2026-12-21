@@ -324,3 +324,1089 @@ fn edition_2024_rejects_gen_as_ident_while_2021_and_raw_gen_pass() {
     let (h21, b21) = parse_with_ed("fn gen() { let gen = 42; }", 2021);
     assert!(h21.is_empty() && b21.is_empty(), "2021 gen ident failed: {h21:?} {b21:?}");
 }
+
+fn multi_crate_pm(
+    files: &[&str],
+    crates: &[(&str, u16, usize, &[(&str, u16)])],
+) -> (Expander, Syn) {
+    let mut bytes = Vec::new();
+    let mut fs = vec![0u32];
+    for f in files {
+        bytes.extend_from_slice(f.as_bytes());
+        fs.push(bytes.len() as u32);
+    }
+    let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(2).unwrap();
+    let starts: Vec<u32> = (0..files.len()).map(|i| out.file_token_start[i]).collect();
+    let p = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
+    assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
+    let arena = p.arena.into_arena();
+    let mut roots = vec![0u32];
+    for _ in 1..files.len() {
+        roots.push(arena.end(*roots.last().unwrap() as usize) as u32);
+    }
+    let crate_infos = crates
+        .iter()
+        .map(|&(name, edition, root_idx, deps)| CrateInfo {
+            name: name.into(),
+            edition,
+            root: roots[root_idx],
+            cfg: Default::default(),
+            env: vec![],
+            deps: deps.iter().map(|&(d, id)| (d.into(), id)).collect(),
+        })
+        .collect();
+    let ex = Expander::new(ExpandInput {
+        toks,
+        src: Source::new(bytes),
+        syms,
+        arena,
+        crates: crate_infos,
+    });
+    (ex, syn)
+}
+
+#[test]
+fn derive_helper_shadows_attribute_proc_macro_like_typetag_serde() {
+    use concorde_expand::procmacro::{ATTR, DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let typetag_decls = vec![PmDecl { name: "serde".into(), kind: ATTR, index: 0, attrs: vec![] }];
+    let serde_decls = vec![
+        PmDecl { name: "Serialize".into(), kind: DERIVE, index: 1, attrs: vec!["serde".into()] },
+        PmDecl { name: "Deserialize".into(), kind: DERIVE, index: 2, attrs: vec!["serde".into()] },
+    ];
+    let typetag_src = stub_text(&typetag_decls);
+    let serde_src = stub_text(&serde_decls);
+    let app_src = r#"
+use serde_derive::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Key {
+    Str(u32),
+    Num(i64),
+}
+
+#[serde(rename_all = "camelCase")]
+#[derive(Serialize)]
+pub struct Before {
+    #[serde(default)]
+    pub x: u32,
+}
+
+#[derive(Serialize)]
+pub enum Disc {
+    #[serde(rename = "x")]
+    X = 1,
+}
+
+pub trait Dyn {}
+
+#[typetag::serde]
+impl Dyn for Key {}
+"#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&typetag_src, &serde_src, app_src],
+        &[
+            ("typetag", 2021, 0, &[]),
+            ("serde_derive", 2021, 1, &[]),
+            ("app", 2021, 2, &[("typetag", 0), ("serde_derive", 1)]),
+        ],
+    );
+
+    let counts = Arc::new(Mutex::new([0usize; 3]));
+    struct Host(Arc<Mutex<[usize; 3]>>);
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            self.0.lock().unwrap()[index as usize] += 1;
+            match index {
+                0 => {
+                    // `typetag::serde` must ONLY be invoked on `impl Dyn for Key {}`, never on `Key`/`Before`/`Disc`.
+                    assert!(
+                        input.iter().any(|t| t.text == "impl"),
+                        "typetag::serde invoked on non-impl item: {:?}",
+                        input.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()
+                    );
+                    Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+                }
+                1 | 2 => {
+                    // `Serialize` / `Deserialize` must see their `#[serde(...)]` helper attribute intact.
+                    assert!(
+                        input.iter().any(|t| t.text == "serde"),
+                        "derive {index} lost #[serde(..)] helper attribute"
+                    );
+                    let toks = cx.lex("", globals[1])?;
+                    Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, typetag_decls);
+    pm_crates.insert(1u16, serde_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(counts.clone())))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(*counts.lock().unwrap(), [1, 3, 1], "unexpected proc-macro invocation counts [typetag, Ser, De]");
+}
+
+#[test]
+fn attr_macro_emitting_derive_and_same_named_helper_does_not_recurse_like_derive_where() {
+    use concorde_expand::procmacro::{ATTR, DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let dw_decls = vec![
+        PmDecl { name: "derive_where".into(), kind: ATTR, index: 0, attrs: vec![] },
+        PmDecl { name: "DeriveWhere".into(), kind: DERIVE, index: 1, attrs: vec!["derive_where".into()] },
+        PmDecl { name: "derive_where_visited".into(), kind: ATTR, index: 2, attrs: vec![] },
+    ];
+    let dw_src = stub_text(&dw_decls);
+    let app_src = r#"
+use derive_where::derive_where;
+
+#[derive(Clone)]
+#[derive_where(PartialOrd, Ord)]
+pub struct SpanData {
+    #[derive_where(skip)]
+    pub lo: u32,
+}
+
+#[derive_where::derive_where(PartialOrd)]
+#[derive_where(Ord)]
+pub struct Multi {
+    pub x: u32,
+}
+"#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&dw_src, app_src],
+        &[("derive_where", 2021, 0, &[]), ("app", 2021, 1, &[("derive_where", 0)])],
+    );
+
+    let counts = Arc::new(Mutex::new([0usize; 3]));
+    struct Host(Arc<Mutex<[usize; 3]>>);
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            index: u32,
+            globals: [PmSpan; 3],
+            attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            self.0.lock().unwrap()[index as usize] += 1;
+            match index {
+                0 => {
+                    // Exact `derive-where-1.6.1` protocol: error if `derive_where_visited` is already on the item!
+                    if input.iter().any(|t| t.text == "derive_where_visited") {
+                        return Err("`#[derive_where(..)]` was already applied to this item before".into());
+                    }
+                    let args_str = attr
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let mut out = cx.lex(
+                        &format!(
+                            "#[derive(::derive_where::DeriveWhere)] #[derive_where({args_str})] \
+                             #[::derive_where::derive_where_visited]"
+                        ),
+                        globals[1],
+                    )?;
+                    out.extend_from_slice(input);
+                    Ok(PmOut { tokens: Ok(out), diags: vec![] })
+                }
+                1 => {
+                    // `DeriveWhere` derive receives the item with `#[derive_where(...)]` intact.
+                    assert!(
+                        input.iter().any(|t| t.text == "derive_where"),
+                        "DeriveWhere missing #[derive_where(..)] helper"
+                    );
+                    let toks = cx.lex("const _DW_OK: u32 = 1;", globals[1])?;
+                    Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+                }
+                2 => {
+                    // Exact `derive-where-1.6.1` `derive_where_visited`: returns `input` unchanged
+                    // (which still has `#[derive_where(..)]`, now WITHOUT `#[derive(::derive_where::DeriveWhere)]`!).
+                    Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, dw_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(counts.clone())))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(
+        *counts.lock().unwrap(),
+        [2, 2, 2],
+        "expected [derive_where=2, DeriveWhere=2, derive_where_visited=2] with zero self-recursion"
+    );
+}
+
+#[test]
+fn macro_use_extern_crate_reexported_attr_shadows_builtin_derive_like_rustls_ffi() {
+    use concorde_expand::procmacro::{ATTR, DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let core_src = r#"
+pub mod prelude {
+    pub mod v1 {
+        #[rustc_builtin_macro]
+        pub macro derive($item:item) {}
+    }
+}
+#[rustc_builtin_macro]
+pub macro derive($item:item) {}
+"#;
+    let mra_pm_decls = vec![
+        PmDecl { name: "derive".into(), kind: ATTR, index: 0, attrs: vec![] },
+        PmDecl { name: "Custom".into(), kind: DERIVE, index: 1, attrs: vec!["custom".into()] },
+    ];
+    let mra_pm_src = stub_text(&mra_pm_decls);
+    let mra_src = r#"
+pub use ::macro_rules_attribute_proc_macro::derive;
+pub use ::macro_rules_attribute_proc_macro::Custom;
+"#;
+    let app_src = r#"
+mod error {
+    macro_rules! ResultFromU32 {
+        (
+            $( #[$attr:meta] )*
+            $pub:vis enum $NewType:ident {
+                $($Item:ident = $Value:literal,)*
+                $(,)?
+            }
+        ) => {
+            impl From<u32> for $NewType {
+                fn from(x: u32) -> Self {
+                    match x {
+                        $($Value => Self::$Item,)*
+                        _ => Self::Ok,
+                    }
+                }
+            }
+        };
+    }
+
+    #[repr(u32)]
+    #[derive(Debug, Clone, Copy, ResultFromU32!)]
+    pub enum rustls_result {
+        Ok = 7000,
+    }
+}
+
+#[macro_use]
+extern crate macro_rules_attribute;
+"#;
+    let filtered_app_src = r#"
+#[macro_use(only_other)]
+extern crate macro_rules_attribute;
+
+#[derive(Clone)]
+pub struct Plain {
+    pub x: u32,
+}
+"#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[core_src, &mra_pm_src, mra_src, app_src, filtered_app_src],
+        &[
+            ("core", 2021, 0, &[]),
+            ("macro_rules_attribute_proc_macro", 2021, 1, &[]),
+            ("macro_rules_attribute", 2021, 2, &[("core", 0), ("macro_rules_attribute_proc_macro", 1)]),
+            ("app", 2021, 3, &[("core", 0), ("macro_rules_attribute", 2)]),
+            ("filtered_app", 2021, 4, &[("core", 0), ("macro_rules_attribute", 2)]),
+        ],
+    );
+
+    let counts = Arc::new(Mutex::new([0usize; 2]));
+    struct Host(Arc<Mutex<[usize; 2]>>);
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            index: u32,
+            globals: [PmSpan; 3],
+            attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            self.0.lock().unwrap()[index as usize] += 1;
+            match index {
+                0 => {
+                    let attr = attr.unwrap_or(&[]);
+                    assert!(
+                        attr.iter().any(|t| t.text == "ResultFromU32"),
+                        "macro_rules_attribute::derive invoked on unexpected item: {:?}",
+                        attr.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()
+                    );
+                    let mut out = cx.lex("ResultFromU32! {}", globals[1])?;
+                    let close = out.pop().unwrap();
+                    out.extend_from_slice(input);
+                    out.push(close);
+                    out.extend(cx.lex(
+                        "#[::core::prelude::v1::derive(Debug, Clone, Copy, ::macro_rules_attribute::Custom)]",
+                        globals[1],
+                    )?);
+                    out.extend_from_slice(input);
+                    Ok(PmOut { tokens: Ok(out), diags: vec![] })
+                }
+                1 => {
+                    let toks = cx.lex("", globals[1])?;
+                    Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(1u16, mra_pm_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(counts.clone())))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(
+        *counts.lock().unwrap(),
+        [1, 1],
+        "expected [macro_rules_attribute::derive=1, Custom=1] (filtered_app must not invoke derive)"
+    );
+    let mut expanded_text = String::new();
+    for e in &ex.expansions {
+        if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            expanded_text.push_str(&tokens_to_string(
+                &ex.toks,
+                &ex.src,
+                &ex.syms,
+                ex.arena.tok_lo[r] as usize,
+                ex.arena.tok_hi[r] as usize,
+            ));
+            expanded_text.push('\n');
+        }
+    }
+    assert!(
+        expanded_text.contains("impl From < u32 > for rustls_result"),
+        "expected `impl From<u32> for rustls_result` expansion, got:\n{expanded_text}"
+    );
+}
+
+#[test]
+fn transparent_and_block_local_macro2_preserve_call_ctx_and_dollar_crate() {
+    let code = r#"
+pub struct Marker;
+
+#[rustc_macro_transparency = "transparent"]
+macro gate_diagnostic_attr($feat:ident) {{
+    let _ = cx;
+    let _ = $crate::Marker;
+}}
+
+fn check(cx: u32, mode: u32) {
+    gate_diagnostic_attr!(diag_feat);
+
+    macro malformed() {{
+        let _ = cx;
+        let _ = mode;
+    }}
+    macro or_malformed($($c:tt)*) {{
+        malformed!();
+        let _ = ($($c)*);
+    }}
+    or_malformed!(1);
+}
+"#;
+    let (mut ex, mut syn) = expand_snippet(code, 2024, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+
+    let cx_sym = ex.syms.find(&ex.src, b"cx").unwrap();
+    let mode_sym = ex.syms.find(&ex.src, b"mode").unwrap();
+    let mut saw_cx = 0usize;
+    let mut saw_mode = 0usize;
+    let mut saw_dollar_crate = 0usize;
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        for i in lo..hi {
+            if ex.toks.kind[i] == concorde_expand::tok::kind::IDENT {
+                if ex.toks.aux[i] == cx_sym {
+                    assert_eq!(ex.toks.ctx[i], 0, "expected transparent `cx` to inherit call_ctx=0");
+                    saw_cx += 1;
+                } else if ex.toks.aux[i] == mode_sym {
+                    assert_eq!(ex.toks.ctx[i], 0, "expected block-local `mode` to inherit call_ctx=0");
+                    saw_mode += 1;
+                } else if ex.toks.aux[i] == concorde_expand::tok::DOLLAR_CRATE {
+                    assert!(
+                        ex.hyg.dollar_crate_macro(ex.toks.ctx[i]).is_some(),
+                        "expected `$crate` in transparent macro to retain defining-crate context"
+                    );
+                    saw_dollar_crate += 1;
+                }
+            }
+        }
+    }
+    assert!(saw_cx >= 2, "expected `cx` in both gate_diagnostic_attr! and malformed!, saw {saw_cx}");
+    assert!(saw_mode >= 1, "expected `mode` in malformed!, saw {saw_mode}");
+    assert!(saw_dollar_crate >= 1, "expected `$crate` in gate_diagnostic_attr!, saw {saw_dollar_crate}");
+}
+
+#[test]
+fn renamed_macro_rules_derive_expands_alongside_builtin_derives_like_all_variants() {
+    let code = r#"
+mod macros {
+    pub(crate) trait AllVariants: Copy + 'static {
+        const ALL_VARIANTS: &'static [Self];
+    }
+
+    macro_rules! AllVariantsDerive {
+        derive() (
+            $(#[$meta:meta])*
+            $vis:vis enum $Type:ident {
+                $(
+                    $(#[$varmeta:meta])*
+                    $Variant:ident $( = $value:literal )?
+                ), *$(,)?
+            }
+        ) => {
+            impl $crate::macros::AllVariants for $Type {
+                const ALL_VARIANTS: &[$Type] = &[
+                    $( $Type::$Variant, )*
+                ];
+            }
+        };
+    }
+
+    pub(crate) use AllVariantsDerive as AllVariants;
+}
+
+use crate::macros::AllVariants;
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(AllVariants)]
+pub enum PrintKind {
+    Cfg,
+    Sysroot,
+}
+"#;
+    let (ex, _syn) = expand_snippet(code, 2024, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut expanded = String::new();
+    for e in &ex.expansions {
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize));
+        expanded.push('\n');
+    }
+    assert!(expanded.contains("PartialEq for PrintKind"), "missing PartialEq derive:\n{expanded}");
+    assert!(expanded.contains("Clone for PrintKind"), "missing Clone derive:\n{expanded}");
+    assert!(expanded.contains("ALL_VARIANTS"), "missing AllVariants derive:\n{expanded}");
+}
+
+#[test]
+fn proc_macro_decls_finds_macros_emitted_by_attr_macro_like_proc_macro_hack() {
+    use concorde_expand::procmacro::{ATTR, BANG, DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let pm_crate_src = "pub mod bridge { pub mod client { pub struct Client; } }";
+    let hack_decls = vec![PmDecl { name: "proc_macro_hack".into(), kind: ATTR, index: 0, attrs: vec![] }];
+    let hack_src = stub_text(&hack_decls);
+    let impl_src = r#"
+use proc_macro_hack::proc_macro_hack;
+
+#[proc_macro_hack]
+pub fn langid(input: u32) -> u32 { input }
+"#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[pm_crate_src, &hack_src, impl_src],
+        &[
+            ("proc_macro", 2021, 0, &[]),
+            ("proc_macro_hack", 2021, 1, &[]),
+            ("unic_langid_macros_impl", 2021, 2, &[("proc_macro", 0), ("proc_macro_hack", 1)]),
+        ],
+    );
+
+    struct Host;
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            _index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            _input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            let toks = cx.lex(
+                "#[proc_macro_derive(_proc_macro_hack_langid)] pub fn _proc_macro_hack_langid() {} \
+                 #[proc_macro] pub fn proc_macro_hack_langid() {}",
+                globals[1],
+            )?;
+            Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(1u16, hack_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let decls = ex.expand_proc_macro_decls(&mut syn, &[2]).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let names_kinds: Vec<(&str, u8)> = decls.iter().map(|(_, d)| (d.name.as_str(), d.kind)).collect();
+    assert_eq!(names_kinds, vec![("_proc_macro_hack_langid", DERIVE), ("proc_macro_hack_langid", BANG)]);
+}
+
+#[test]
+fn super_glob_sees_parent_module_private_use_over_dep_export_like_tracing_debug() {
+    let log_src = r#"
+#[macro_export]
+macro_rules! debug {
+    ($s:literal) => { let _ = $s; };
+}
+"#;
+    let tracing_src = r#"
+#[macro_export]
+macro_rules! debug {
+    (?$k:ident) => { let _ = $k; };
+    ($s:literal) => { let _ = $s; };
+}
+"#;
+    let app_src = r#"
+mod print {
+    use tracing::debug;
+    mod pretty {
+        use super::*;
+        pub fn run(available_names: u32) {
+            debug!("ok");
+            debug!(?available_names);
+        }
+    }
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[log_src, tracing_src, app_src],
+        &[
+            ("log", 2021, 0, &[]),
+            ("tracing", 2021, 1, &[]),
+            ("app", 2021, 2, &[("log", 0), ("tracing", 1)]),
+        ],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.expansions.len(), 2, "expected both debug! calls to expand");
+}
+
+#[test]
+fn macro_generated_macro_rules_inherits_dollar_crate_like_proc_macro_hack() {
+    use concorde_expand::procmacro::{DERIVE, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let impl_decls = vec![PmDecl { name: "_proc_macro_hack_langid".into(), kind: DERIVE, index: 0, attrs: vec![] }];
+    let impl_stub = stub_text(&impl_decls);
+
+    // Crate 1 (`unic_langid_macros`): re-exports the derive and defines `langid!` like `proc-macro-hack`.
+    let wrapper_src = r#"
+pub mod subtags {
+    pub struct Language;
+    impl Language { pub unsafe fn from_raw_unchecked(_: u64) -> Self { Self } }
+}
+pub use unic_langid_macros_impl::_proc_macro_hack_langid;
+
+#[macro_export]
+macro_rules! langid {
+    ($($tt:tt)*) => {{
+        #[derive($crate::_proc_macro_hack_langid)]
+        enum ProcMacroHack { Value = (stringify! { $($tt)* }, 0).1 }
+        proc_macro_call!()
+    }};
+}
+"#;
+    // Crate 2 (`rustc_errors`): calls `langid!("en-US")` inside a function body.
+    let caller_src = r#"
+use unic_langid_macros::langid;
+fn format_fluent() {
+    let _ = langid!("en-US");
+}
+"#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&impl_stub, wrapper_src, caller_src],
+        &[
+            ("unic_langid_macros_impl", 2021, 0, &[]),
+            ("unic_langid_macros", 2021, 1, &[("unic_langid_macros_impl", 0)]),
+            ("rustc_errors", 2021, 2, &[("unic_langid_macros", 1)]),
+        ],
+    );
+
+    struct Host;
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            _index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            _input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            let toks = cx.lex(
+                "macro_rules! proc_macro_call { () => { unsafe { $crate::subtags::Language::from_raw_unchecked(1u64) } } }",
+                globals[1],
+            )?;
+            Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, impl_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 2);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+
+    // `proc_macro_call` was registered inside `rustc_errors` (crate 2), but its rule tokens came from `langid!`
+    // (crate 1), so `$crate` inside `proc_macro_call!()`'s expansion must resolve to crate 1 (`unic_langid_macros`).
+    let pmc_sym = ex.syms.find(&ex.src, b"proc_macro_call").unwrap();
+    let pmc_id = ex.macros.iter().position(|m| m.name == pmc_sym).expect("proc_macro_call macro") as u32;
+    assert_eq!(ex.macros[pmc_id as usize].crate_id, 1, "proc_macro_call must inherit unic_langid_macros crate_id=1");
+    let pmc_exp = ex.expansions.iter().find(|e| e.macro_id == pmc_id).expect("proc_macro_call!() expansion");
+    let r = pmc_exp.root as usize;
+    let (lo, hi) = (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize);
+    let mut saw_dollar_crate = 0;
+    for i in lo..hi {
+        if ex.toks.kind[i] == concorde_expand::tok::kind::IDENT && ex.toks.aux[i] == concorde_expand::tok::DOLLAR_CRATE
+        {
+            let m = ex.hyg.dollar_crate_macro(ex.toks.ctx[i]).expect("dollar_crate_macro");
+            assert_eq!(
+                ex.macros[m as usize].crate_id, 1,
+                "$crate in proc_macro_call!() must point to unic_langid_macros (crate 1), not rustc_errors (crate 2)"
+            );
+            saw_dollar_crate += 1;
+        }
+    }
+    assert_eq!(saw_dollar_crate, 1, "expected `$crate` in proc_macro_call!() expansion");
+}
+
+#[test]
+fn derive_default_uses_default_field_values_like_error_output_type() {
+    let core_src = r#"
+pub mod default {
+    pub trait Default { fn default() -> Self; }
+    #[rustc_builtin_macro]
+    pub macro Default($item:item) {}
+}
+"#;
+    let app_src = r#"
+pub struct HumanReadableErrorType { pub short: bool, pub unicode: bool }
+pub enum ColorConfig { Auto, Always, Never }
+
+#[derive(core::default::Default)]
+pub enum ErrorOutputType {
+    #[default]
+    HumanReadable {
+        kind: HumanReadableErrorType = HumanReadableErrorType { short: false, unicode: false },
+        color_config: ColorConfig = ColorConfig::Auto,
+    },
+    Json {
+        pretty: bool,
+    },
+}
+
+#[derive(core::default::Default)]
+pub struct MixedDefaults {
+    a: u32 = 42,
+    b: bool,
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[core_src, app_src],
+        &[("core", 2024, 0, &[]), ("app", 2024, 1, &[("core", 0)])],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut derived = String::new();
+    for &b in &leaves {
+        for r in 0..ex.arena.len() {
+            if ex.arena.parent[r] == b {
+                derived.push_str(&tokens_to_string(
+                    &ex.toks,
+                    &ex.src,
+                    &ex.syms,
+                    ex.arena.tok_lo[r] as usize,
+                    ex.arena.tok_hi[r] as usize,
+                ));
+                derived.push('\n');
+            }
+        }
+    }
+    assert!(
+        derived.contains("kind : HumanReadableErrorType { short : false, unicode : false }"),
+        "expected default field value for `kind`, got:\n{derived}"
+    );
+    assert!(
+        derived.contains("color_config : ColorConfig::Auto"),
+        "expected default field value for `color_config`, got:\n{derived}"
+    );
+    assert!(
+        derived.contains("a : 42, b : $crate::default::Default::default()"),
+        "expected mixed default field value + Default::default() for MixedDefaults, got:\n{derived}"
+    );
+}
+
+#[test]
+fn glob_reexported_module_prefix_resolves_macro_like_bevy_prelude_tracing() {
+    let log_src = r#"
+#[macro_export]
+macro_rules! info {
+    ($s:literal) => { let _ = $s; };
+}
+#[macro_export]
+macro_rules! debug {
+    ($s:literal) => { let _ = $s; };
+}
+"#;
+    let tracing_src = r#"
+#[macro_export]
+macro_rules! info {
+    ($k:ident = ?$v:expr, $s:literal) => { let _ = ($v, $s); };
+    ($s:literal) => { let _ = $s; };
+}
+#[macro_export]
+macro_rules! debug {
+    ($k:ident = ?$v:expr, $s:literal) => { let _ = ($v, $s); };
+    ($s:literal) => { let _ = $s; };
+}
+"#;
+    let bevy_log_src = r#"
+pub mod prelude {
+    pub use tracing::{debug, info};
+}
+"#;
+    let bevy_internal_src = r#"
+pub use bevy_log as log;
+pub mod prelude {
+    pub use crate::log::prelude::*;
+}
+"#;
+    let bevy_src = r#"
+pub use bevy_internal::*;
+"#;
+    let app_src = r#"
+use bevy::prelude::*;
+fn begin(quest_id: u32, actor_id: u32) {
+    info!(quest = ?quest_id, "Started character generation");
+    debug!(actor = ?actor_id, "AI package");
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[log_src, tracing_src, bevy_log_src, bevy_internal_src, bevy_src, app_src],
+        &[
+            ("log", 2021, 0, &[]),
+            ("tracing", 2021, 1, &[]),
+            ("bevy_log", 2021, 2, &[("tracing", 1)]),
+            ("bevy_internal", 2021, 3, &[("bevy_log", 2)]),
+            ("bevy", 2021, 4, &[("bevy_internal", 3)]),
+            ("fnvrust", 2024, 5, &[("log", 0), ("bevy", 4)]),
+        ],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.expansions.len(), 2, "expected both tracing info! and debug! via bevy::prelude::* to expand");
+}
+
+#[test]
+fn format_args_eagerly_expands_macro_template_like_crossterm_csi() {
+    let core_src = r#"
+#[rustc_builtin_macro]
+#[macro_export]
+macro_rules! concat { () => {}; }
+
+#[rustc_builtin_macro]
+#[macro_export]
+macro_rules! format_args { () => {}; }
+
+#[macro_export]
+macro_rules! write {
+    ($dst:expr, $($arg:tt)*) => {
+        $dst.write_fmt($crate::format_args!($($arg)*))
+    };
+}
+"#;
+    let crossterm_src = r#"
+#[macro_export]
+macro_rules! csi {
+    ($( $l:expr ),*) => { concat!("\x1B[", $( $l ),*) };
+}
+
+#[macro_export]
+macro_rules! osc {
+    ($( $l:expr ),*) => { concat!("\x1B]", $( $l ),*, "\x1B\\") };
+}
+
+macro_rules! val_mac {
+    ($x:expr) => { ($x) + 1 };
+}
+
+struct Fmt;
+impl Fmt {
+    fn write_fmt(&mut self, _a: ()) {}
+}
+
+fn demo(f: &mut Fmt, a: u16, b: u16, dst: &str, txt: &str) {
+    write!(f, csi!("{};{}H"), a + 1, b + 1);
+    write!(f, osc!("52;{destination};{encoded_text}"), destination = dst, encoded_text = txt);
+    write!(f, "outer: {}", core::format_args!(csi!("{}m"), val_mac!(a)));
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[core_src, crossterm_src],
+        &[("core", 2021, 0, &[]), ("crossterm", 2021, 1, &[("core", 0)])],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.formats.len(), 3, "expected 3 expanded format_args records");
+    use concorde_expand::builtins::format::Piece;
+    assert_eq!(ex.formats[0].pieces[0], Piece::Lit("\x1B[".into()));
+    assert_eq!(ex.formats[0].pieces.last(), Some(&Piece::Lit("H".into())));
+    assert_eq!(ex.formats[1].pieces[0], Piece::Lit("\x1B]52;".into()));
+    assert_eq!(ex.formats[1].pieces.last(), Some(&Piece::Lit("\x1B\\".into())));
+    assert_eq!(ex.formats[2].pieces[0], Piece::Lit("outer: \x1B[".into()));
+    assert_eq!(ex.formats[2].pieces.last(), Some(&Piece::Lit("m".into())));
+}
+
+#[test]
+fn bevy_style_prelude_with_many_sibling_prelude_globs_resolves_tracing_info() {
+    let log_src = r#"
+#[macro_export]
+macro_rules! info {
+    ($s:literal) => { let _ = $s; };
+}
+#[macro_export]
+macro_rules! debug {
+    ($s:literal) => { let _ = $s; };
+}
+"#;
+    let tracing_src = r#"
+#[macro_export]
+macro_rules! info {
+    ($k:ident = ?$v:expr, $k2:ident = $v2:expr, $s:literal) => { let _ = ($v, $v2, $s); };
+    ($s:literal) => { let _ = $s; };
+}
+#[macro_export]
+macro_rules! debug {
+    ($k:ident = ?$v:expr, $k2:ident = ?$v2:expr, $s:literal) => { let _ = ($v, $v2, $s); };
+    ($s:literal) => { let _ = $s; };
+}
+"#;
+    // Mirror `bevy_app` / `bevy_math` / `bevy_reflect`: 10 crate-root `pub use sub::*;` globs alongside
+    // `pub mod prelude { ... }`. Without skipping module-prefix glob rewrites when a declared `mod` already exists,
+    // `bevy_app::prelude::info` fans out `10^4 = 10,000` steps across `m0..m9`, exhausting `UseSeen::MAX_STEPS`
+    // before `bevy_internal::prelude` ever reaches `crate::log::prelude::*`.
+    let subcrate_src = r#"
+mod m0 { pub struct S0; }
+mod m1 { pub struct S1; }
+mod m2 { pub struct S2; }
+mod m3 { pub struct S3; }
+mod m4 { pub struct S4; }
+mod m5 { pub struct S5; }
+mod m6 { pub struct S6; }
+mod m7 { pub struct S7; }
+mod m8 { pub struct S8; }
+mod m9 { pub struct S9; }
+pub use m0::*;
+pub use m1::*;
+pub use m2::*;
+pub use m3::*;
+pub use m4::*;
+pub use m5::*;
+pub use m6::*;
+pub use m7::*;
+pub use m8::*;
+pub use m9::*;
+pub mod prelude {
+    pub use crate::S0;
+}
+"#;
+    let bevy_log_src = r#"
+pub mod prelude {
+    pub use tracing::{debug, info};
+}
+"#;
+    // Mirror `bevy_internal/src/prelude.rs`: 10 sibling `crate::<subcrate>::prelude::*` globs BEFORE
+    // `crate::log::prelude::*`. Without exact suffix matching in `use_mod_match`, resolving
+    // `crate::app::prelude::info` false-matched `bevy_internal::prelude`'s own globs, recursed to `depth == 8`,
+    // and poisoned `log::prelude::*` in `seen` before unwinding.
+    let bevy_internal_src = r#"
+pub use bevy_app as app;
+pub use bevy_ecs as ecs;
+pub use bevy_input as input;
+pub use bevy_math as math;
+pub use bevy_platform as platform;
+pub use bevy_reflect as reflect;
+pub use bevy_shape as shape;
+pub use bevy_time as time;
+pub use bevy_transform as transform;
+pub use bevy_utils as utils;
+pub use bevy_log as log;
+pub mod prelude {
+    pub use crate::{
+        app::prelude::*, ecs::prelude::*, input::prelude::*, math::prelude::*, platform::prelude::*,
+        reflect::prelude::*, shape::prelude::*, time::prelude::*, transform::prelude::*,
+        utils::prelude::*,
+    };
+    pub use crate::log::prelude::*;
+}
+"#;
+    let bevy_src = r#"
+pub use bevy_internal::*;
+"#;
+    let app_src = r#"
+use bevy::prelude::*;
+fn begin(quest_id: u32, actor_id: u32, editor_id: &str) {
+    info!(quest = ?quest_id, stage = quest_id + 1, "Started character generation");
+    debug!(actor = ?actor_id, package = ?editor_id, "AI package");
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[
+            log_src,
+            tracing_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            subcrate_src,
+            bevy_log_src,
+            bevy_internal_src,
+            bevy_src,
+            app_src,
+        ],
+        &[
+            ("log", 2021, 0, &[]),
+            ("tracing", 2021, 1, &[]),
+            ("bevy_app", 2021, 2, &[]),
+            ("bevy_ecs", 2021, 3, &[]),
+            ("bevy_input", 2021, 4, &[]),
+            ("bevy_math", 2021, 5, &[]),
+            ("bevy_platform", 2021, 6, &[]),
+            ("bevy_reflect", 2021, 7, &[]),
+            ("bevy_shape", 2021, 8, &[]),
+            ("bevy_time", 2021, 9, &[]),
+            ("bevy_transform", 2021, 10, &[]),
+            ("bevy_utils", 2021, 11, &[]),
+            ("bevy_log", 2021, 12, &[("tracing", 1)]),
+            (
+                "bevy_internal",
+                2021,
+                13,
+                &[
+                    ("bevy_app", 2),
+                    ("bevy_ecs", 3),
+                    ("bevy_input", 4),
+                    ("bevy_math", 5),
+                    ("bevy_platform", 6),
+                    ("bevy_reflect", 7),
+                    ("bevy_shape", 8),
+                    ("bevy_time", 9),
+                    ("bevy_transform", 10),
+                    ("bevy_utils", 11),
+                    ("bevy_log", 12),
+                ],
+            ),
+            ("bevy", 2021, 14, &[("bevy_internal", 13)]),
+            ("fnvrust", 2024, 15, &[("log", 0), ("bevy", 14)]),
+        ],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.expansions.len(), 2, "expected tracing info! and debug! via 11-glob bevy::prelude::* to expand");
+}

@@ -405,8 +405,11 @@ pub(crate) fn roots_of(
         let n = sw.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
         abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
     };
-    let mut roots: Vec<u32> =
-        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(sw, tcx, d) && !comptime(d)).collect();
+    let mut roots: Vec<u32> = body_kind
+        .iter()
+        .map(|x| x.0)
+        .filter(|&d| sw.kind(d) != concorde_resolve::consts::dk::FIELD && non_generic(sw, tcx, d) && !comptime(d))
+        .collect();
     roots.sort_unstable();
     (body_kind, roots)
 }

@@ -379,7 +379,7 @@ impl Fx<'_, '_, '_> {
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
         fx.edition = fx.cx.edition_of(def);
-        fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+        fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD);
         // A panic must not unwind out of an `extern "C"` or `#[rustc_nounwind]` fn: its landing pads abort instead of
         // resuming.
         fx.nounwind = fx.unwinds && key.kind == crate::inst::kind::ITEM && fx.cx.cannot_unwind(def);
@@ -423,9 +423,10 @@ impl Fx<'_, '_, '_> {
                     fx.bind_param(c, pl, t)?;
                 } else if coro_body && concorde_check::coroutine::async_param_whole(body, c) {
                     fx.bind_whole(c, pl, t);
-                } else {
-                    let pat = fx.kids(c)[0];
+                } else if let Some(&pat) = fx.kids(c).first() {
                     fx.bind_param(pat, pl, t)?;
+                } else if fx.cx.needs_drop(t) {
+                    fx.push_scope_ent(0, pl, t);
                 }
             }
         }

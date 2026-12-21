@@ -80,6 +80,81 @@ impl Expander {
         }
     }
 
+    /// Whether bare attribute name `sym` is an inert derive-helper attribute in scope on item `n`
+    /// (registered by a `#[derive(...)]` on `n`, or inherited from an ancestor item whose derives
+    /// already expanded before an attribute macro on that ancestor).
+    pub(crate) fn is_derive_helper_of(
+        &self,
+        n: usize,
+        sym: u32,
+        mut memo: Option<&mut super::scope::ResolveCtxMemo>,
+    ) -> bool {
+        let Some(pm) = self.pm.as_ref() else { return false };
+        if !pm.helper_names.contains(&sym) {
+            return false;
+        }
+        // 1. Helpers inherited from an ancestor item whose `derives_before` already expanded before an attribute macro.
+        if !pm.item_helpers.is_empty() {
+            let mut cur = self.arena.parent[n];
+            let mut steps = 0usize;
+            while cur != NONE && steps < 64 {
+                if pm.item_helpers.get(&cur).is_some_and(|hs| hs.contains(&sym)) {
+                    return true;
+                }
+                match self.arena.kind(cur as usize) {
+                    k::FILE | k::ITEM_LIST | k::MACRO_CALL => {}
+                    kd if is_item_kind(kd) && self.exp_of.contains_key(&cur) => {}
+                    _ => break,
+                }
+                cur = self.arena.parent[cur as usize];
+                steps += 1;
+            }
+        }
+        // 2. Helpers declared by any custom derive on item `n` itself.
+        for (_, custom, _) in self.custom_derives_of_with(n, memo.as_deref_mut()) {
+            if let Custom::Pm(m) = custom
+                && let Some(info) = self.macros.get(m as usize)
+                && pm.decl_helpers.get(&(info.crate_id, info.name)).is_some_and(|hs| hs.contains(&sym))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Saves all derive-helper attribute symbols registered by `item`'s custom derives before `derives_before`
+    /// strips those `#[derive(...)]` attributes ahead of a following attribute macro, so items emitted by that
+    /// attribute macro still treat them as inert derive helpers rather than re-invoking an attribute macro.
+    pub(crate) fn record_derive_helpers(&mut self, item: u32) {
+        if !self.pm.as_ref().is_some_and(|p| !p.helper_names.is_empty()) {
+            return;
+        }
+        let mut syms: Vec<u32> = Vec::new();
+        for (_, custom, _) in self.custom_derives_of(item as usize) {
+            if let Custom::Pm(m) = custom
+                && let Some(info) = self.macros.get(m as usize)
+                && let Some(pm) = self.pm.as_ref()
+                && let Some(hs) = pm.decl_helpers.get(&(info.crate_id, info.name))
+            {
+                for &s in hs {
+                    if !syms.contains(&s) {
+                        syms.push(s);
+                    }
+                }
+            }
+        }
+        if !syms.is_empty()
+            && let Some(pm) = self.pm.as_mut()
+        {
+            let entry = pm.item_helpers.entry(item).or_default();
+            for s in syms {
+                if !entry.contains(&s) {
+                    entry.push(s);
+                }
+            }
+        }
+    }
+
     /// The first attribute of item `n` that invokes an attribute macro: `(attribute node, macro, the content's token
     /// range)`.
     pub(crate) fn attr_macro_of(&self, n: usize) -> Option<(u32, Custom, (usize, usize))> {
@@ -106,6 +181,9 @@ impl Expander {
                 let (segs, global, _) = self.pm_attr_path(lo, hi);
                 let Some(&(last, _)) = segs.last() else { continue };
                 if !self.attr_name(last) {
+                    continue;
+                }
+                if segs.len() == 1 && !global && self.is_derive_helper_of(n, last, memo.as_deref_mut()) {
                     continue;
                 }
                 let Some(m) = (match memo.as_deref_mut() {
@@ -253,6 +331,9 @@ impl Expander {
             if !derives.is_empty() && !pm_turn && self.has_pm_derive(item) {
                 self.attr_pending.push(item);
                 continue;
+            }
+            if !derives.is_empty() {
+                self.record_derive_helpers(item);
             }
             let stmts = self.stmt_position(n);
             let derived = (!derives.is_empty()).then(|| self.derive_first(item, &derives, outs, st)).flatten();
@@ -419,7 +500,7 @@ impl Expander {
                     self.pm_decl_ref(m).is_some_and(|d| d.kind == DERIVE) || self.macros[m as usize].derive != NONE
                 };
                 if let Some(&(last, _)) = segs.last()
-                    && self.derive_name(last)
+                    && (self.derive_name(last) || self.is_use_alias(last))
                     && let Some(m) = (match memo.as_deref_mut() {
                         Some(m) => self.resolve_path_memo(item as u32, &segs, global, m),
                         None => self.resolve_path(item as u32, &segs, global),

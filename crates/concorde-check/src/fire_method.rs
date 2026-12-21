@@ -43,6 +43,9 @@ impl Chk<'_> {
         let Some(pick) = self.probe(bi, g, rr, name, steps) else {
             self.pend[i].seen = fp;
             if self.phase >= 2 {
+                if self.is_infer(rs) && self.drain_own_resolves(rt) {
+                    return Fire::Wait;
+                }
                 let rs = self.resolve(rt);
                 if self.is_infer(rs)
                     && self.has_live_pend(p.body, |_, j, q| j != i && q.node == base + recv)
@@ -137,6 +140,22 @@ impl Chk<'_> {
             let named = recv_decides
                 || (n0..n1).any(|k| {
                     let o = self.pend[k];
+                    if o.kind == pk::PROJ {
+                        // A closure's `FnOnce::Output == ?U` (e.g. `superclass.map_or(ptr::null(), |c| c)`) does not
+                        // decide `?U` ahead of earlier arguments (`default: U`); rustc checks `default` first so
+                        // `ptr::null()` sets `?U = *const ?T` and `|c| c` coerces `&AnyClass -> *const AnyClass`.
+                        // Exception: an array-ref `default` like `&[]` in `opt.map_or(&[], |xs| &xs[..])` waits for
+                        // the closure to decide `&[T]` so `&[]` can unsize to a slice.
+                        let is_fn_once_out =
+                            self.lang.fn_once_output != crate::ast::NONE && self.ent(o.a)[1] == self.lang.fn_once_output;
+                        let self_ty = self.list_ref(self.ent(o.a)[2]).first().copied();
+                        let is_closure_ret = is_fn_once_out
+                            && self_ty.is_some_and(|s| {
+                                let ss = self.shallow(s);
+                                matches!(self.kind(ss), tk::CLOSURE | tk::INFER)
+                            });
+                        return (!is_closure_ret || self.is_array_ref(q.a)) && self.shallow(o.b) == to;
+                    }
                     if o.kind != pk::OBLIG {
                         return false;
                     }

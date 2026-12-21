@@ -126,7 +126,7 @@ impl<'a> HeaderCx<'a> {
         }
         let e = self.solver.tcx.ent(t);
         match e[0] {
-            tk::SLICE | tk::STR | tk::DYN => true,
+            tk::SLICE | tk::STR | tk::DYN | tk::FOREIGN => true,
             tk::PARAM => {
                 let sized = self.solver.w.lang_def[0];
                 let w = self.solver.w;

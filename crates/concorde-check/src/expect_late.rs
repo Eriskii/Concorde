@@ -206,7 +206,21 @@ impl Chk<'_> {
                 // (A closure's body that waited for its return type: what waited for the body's expected type, its
                 // tail or arms, the arguments of its call, decides too.)
                 _ => {
-                    self.pend[i].c = if self.in_array(node) { cm::ARM } else { cm::PLAIN };
+                    let multi_ret = matches!(b.kind[parent as usize], k::E_CLOSURE | k::E_RETURN | k::E_BECOME)
+                        && self.has_other_arm_source(i);
+                    if self.in_array(node) || multi_ret {
+                        let to = self.shallow(self.pend[i].b);
+                        let mut k = 0;
+                        while let Some(j) = self.body_item(body, k) {
+                            k += 1;
+                            let q = self.pend[j];
+                            if q.kind == pk::COERCE && q.c == cm::EXPECT && self.shallow(q.b) == to {
+                                self.pend[j].c = cm::ARM;
+                            }
+                        }
+                    } else {
+                        self.pend[i].c = cm::PLAIN;
+                    }
                     self.release_expected(bi, node - base);
                 }
             }

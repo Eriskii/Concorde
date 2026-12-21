@@ -1471,19 +1471,38 @@ fn compile_macho_staticlib_inner(
         }
     }
 
+    const MACHO_CHUNK_SHIFT: u32 = 22; // 4 MiB chunks (< signed 24-bit ARM64_RELOC_ADDEND limit 0x800000)
+    const MACHO_CHUNK: u64 = 1u64 << MACHO_CHUNK_SHIFT;
     let mut local_syms: Vec<SymEntry> = Vec::new();
     let sym_text = local_syms.len() as u32;
     local_syms.push(SymEntry { name: "L_concorde_text".into(), n_type: 0x0E, n_sect: 1, n_value: text_vm });
-    let sym_ro = has_ro.then(|| {
-        let idx = local_syms.len() as u32;
-        local_syms.push(SymEntry { name: "L_concorde_rodata".into(), n_type: 0x0E, n_sect: ro_sect, n_value: ro_vm });
-        idx
-    });
-    let sym_data = has_data.then(|| {
-        let idx = local_syms.len() as u32;
-        local_syms.push(SymEntry { name: "L_concorde_data".into(), n_type: 0x0E, n_sect: data_sect, n_value: data_vm });
-        idx
-    });
+    let mut sym_ro_chunks: Vec<u32> = Vec::new();
+    if has_ro {
+        let n_chunks = (m.rodata.len() as u64).div_ceil(MACHO_CHUNK).max(1);
+        for c in 0..n_chunks {
+            sym_ro_chunks.push(local_syms.len() as u32);
+            let name = if c == 0 { "L_concorde_rodata".into() } else { format!("L_concorde_rodata_{c}") };
+            local_syms.push(SymEntry { name, n_type: 0x0E, n_sect: ro_sect, n_value: ro_vm + c * MACHO_CHUNK });
+        }
+    }
+    let sym_ro = sym_ro_chunks.first().copied();
+    let mut sym_data_chunks: Vec<u32> = Vec::new();
+    if has_data {
+        let n_chunks = (m.data.len() as u64).div_ceil(MACHO_CHUNK).max(1);
+        for c in 0..n_chunks {
+            sym_data_chunks.push(local_syms.len() as u32);
+            let name = if c == 0 { "L_concorde_data".into() } else { format!("L_concorde_data_{c}") };
+            local_syms.push(SymEntry { name, n_type: 0x0E, n_sect: data_sect, n_value: data_vm + c * MACHO_CHUNK });
+        }
+    }
+    let sym_data = sym_data_chunks.first().copied();
+    let chunk_anchor = |chunks: &[u32], off: u64| -> Option<(u32, u64)> {
+        if chunks.is_empty() {
+            return None;
+        }
+        let ci = ((off >> MACHO_CHUNK_SHIFT) as usize).min(chunks.len() - 1);
+        Some((chunks[ci], off - (ci as u64) * MACHO_CHUNK))
+    };
     let mut sym_tlv_vars: Vec<u32> = Vec::with_capacity(m.tlvs.len());
     let mut sym_tlv_inits: Vec<u32> = Vec::with_capacity(m.tlvs.len());
     if has_tvars {
@@ -1520,13 +1539,14 @@ fn compile_macho_staticlib_inner(
         }
     }
     let extdef_base = local_syms.len() as u32;
-    let fn_sym_at = |off: u64| -> u32 {
+    let fn_anchor = |off: u64| -> (u32, u64) {
         local_fn_offs
             .get(&off)
             .copied()
             .or_else(|| extdef_fn_offs.get(&off).map(|&e| extdef_base + e as u32))
-            .unwrap_or(sym_text)
+            .map_or((sym_text, off), |sym| (sym, 0))
     };
+    let fn_sym_at = |off: u64| -> u32 { fn_anchor(off).0 };
     let pers_sym = m.personality.map(|(f, _)| fn_sym_at(func_byte(f.0)));
 
     // Collect live imports referenced by live ops -> undef symbols (deduplicated by Mach-O symbol name).
@@ -1583,8 +1603,9 @@ fn compile_macho_staticlib_inner(
                     OP_CALLEXT => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(op.a), 0, 5, 6)?,
                     OP_GLOBALADDR if sub == 2 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(op.a), 0, 5, 6)?,
                     OP_GLOBALADDR if sub == 0 || sub == 1 => {
-                        if let Some(sym) = if sub == 0 { sym_data } else { sym_ro } {
-                            push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, op.a as u64, 3, 4)?;
+                        let chunks = if sub == 0 { &sym_data_chunks } else { &sym_ro_chunks };
+                        if let Some((sym, add)) = chunk_anchor(chunks, op.a as u64) {
+                            push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, add, 3, 4)?;
                         }
                     }
                     OP_TLSADDR if sub == 0 => {
@@ -1592,9 +1613,18 @@ fn compile_macho_staticlib_inner(
                             push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, 0, 3, 4)?;
                         }
                     }
-                    OP_FUNCADDR => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym_text, func_byte(op.a), 3, 4)?,
-                    OP_CALL if sub == 1 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym_text, func_byte(op.a), 3, 4)?,
-                    OP_TAILCALL if sub == 1 => push_arm64_page_pair(&mut code_buf, &mut text_relocs, off + 8, sym_text, func_byte(op.a), 3, 4)?,
+                    OP_FUNCADDR => {
+                        let (sym, add) = fn_anchor(func_byte(op.a));
+                        push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, add, 3, 4)?;
+                    }
+                    OP_CALL if sub == 1 => {
+                        let (sym, add) = fn_anchor(func_byte(op.a));
+                        push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, add, 3, 4)?;
+                    }
+                    OP_TAILCALL if sub == 1 => {
+                        let (sym, add) = fn_anchor(func_byte(op.a));
+                        push_arm64_page_pair(&mut code_buf, &mut text_relocs, off + 8, sym, add, 3, 4)?;
+                    }
                     _ => {}
                 }
             } else {

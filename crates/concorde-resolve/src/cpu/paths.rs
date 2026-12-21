@@ -231,37 +231,64 @@ pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
         if global {
             sw.push(seg::ROOT);
         }
+        let mut first_seg_tok = a.tok_lo[node as usize];
+        let mut have_first = false;
         while c < end {
             if a.kind(c) == k::PATH_SEG as u32 && sw.len() < 16 {
+                if !have_first {
+                    first_seg_tok = a.tok_lo[c as usize];
+                    have_first = true;
+                }
                 sw.push(seg_word(a, &t.wk, c, cr));
             }
             c = c.saturating_add(a.size[c as usize].max(1));
         }
         let hd = a.head[node as usize];
         let qself = (hd & 0xFFFF) == k::TY_PATH as u32 && (hd >> 16) & k::F_QSELF != 0;
-        let ed = ((t.editions[cr as usize].max(2015) - 2015) / 3).min(3);
-        let mut o;
-        if qself {
-            let nt = a.payload[node as usize] as usize + global as usize;
-            if nt == 0 || nt > sw.len() {
-                o = Out { res: 0, rest: sw.len() as u32, flags: 0 };
-            } else {
-                o = resolve_segs(a, t, d, m, cr, &sw[..nt], NS_TYPE, ed);
-                o.rest += (sw.len() - nt) as u32;
-                if o.rest == 1 && res::class(o.res) == res::DEF {
-                    let tc = t.defs[res::payload(o.res) as usize].cidx;
-                    if tc != NONE && t.cont_kind[tc as usize] == dk::TRAIT && sw[nt] < seg::SPECIAL {
-                        let l = t.look_in(tc, NS_TYPE, sw[nt], NONE, [NONE; 3], m);
-                        if l.st == St::Found {
-                            o.res = l.res;
-                            o.rest = 0;
+        let nt = a.payload[node as usize] as usize + global as usize;
+        let resolve_in = |m_in: u32, cr_in: u32| -> Out {
+            let ed = ((t.editions[cr_in as usize].max(2015) - 2015) / 3).min(3);
+            if qself {
+                let mut o;
+                if nt == 0 || nt > sw.len() {
+                    o = Out { res: 0, rest: sw.len() as u32, flags: 0 };
+                } else {
+                    o = resolve_segs(a, t, d, m_in, cr_in, &sw[..nt], NS_TYPE, ed);
+                    o.rest += (sw.len() - nt) as u32;
+                    if o.rest == 1 && res::class(o.res) == res::DEF {
+                        let tc = t.defs[res::payload(o.res) as usize].cidx;
+                        if tc != NONE && t.cont_kind[tc as usize] == dk::TRAIT && sw[nt] < seg::SPECIAL {
+                            let l = t.look_in(tc, NS_TYPE, sw[nt], NONE, [NONE; 3], m_in);
+                            if l.st == St::Found {
+                                o.res = l.res;
+                                o.rest = 0;
+                            }
                         }
                     }
                 }
+                o.flags |= pf::QSELF;
+                o
+            } else {
+                resolve_segs(a, t, d, m_in, cr_in, &sw, NS_TYPE, ed)
             }
-            o.flags |= pf::QSELF;
-        } else {
-            o = resolve_segs(a, t, d, m, cr, &sw, NS_TYPE, ed);
+        };
+        let is_unres = |o: &Out| o.res == 0 || res::class(o.res) == res::ERR || o.flags & pf::UNRESOLVED != 0;
+        let mut o = Out { res: 0, rest: 0, flags: pf::UNRESOLVED };
+        if let Some((tok_ctx, ctx_crate)) = a.hyg
+            && a.n_ctx != 0
+        {
+            let site = ctx_crate[a.n_ctx + tok_ctx[first_seg_tok as usize] as usize];
+            let sd = if site == NONE { NONE } else { t.def_of[site as usize] };
+            if sd != NONE {
+                let sdf = &t.defs[sd as usize];
+                let sm = if sdf.module != NONE { sdf.module } else { sdf.cidx };
+                if sm != NONE && sm != m {
+                    o = resolve_in(sm, sdf.krate);
+                }
+            }
+        }
+        if is_unres(&o) {
+            o = resolve_in(m, cr);
         }
         out.push((node, o.res, o.flags | o.rest.min(pf::REST_MASK)));
     }

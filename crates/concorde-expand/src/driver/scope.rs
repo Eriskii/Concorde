@@ -14,13 +14,79 @@ const F_GROUP: u32 = 2;
 /// `NAME` (an `extern crate`'s alias).
 const NAME: u16 = 38;
 
-/// Extracted `EXTERN_CRATE` / `USE_TREE` entry produced in parallel by `prescan_uses`.
+/// Visited `USE_TREE` entries in one macro path search, keyed by `(node, tail_and_mode_tag)` with the minimum
+/// recursion depth already explored. Recording the minimum depth prevents a branch cut off at `depth >= 8` from
+/// poisoning a shallower path to the same `USE_TREE`, and incorporating the rewritten module tail prevents a glob
+/// tried for one module segment from poisoning a different module segment.
+#[derive(Default)]
+struct UseSeen {
+    min_depth: concorde_cpu::FxMap<(u32, u64), u8>,
+    active: Vec<u32>,
+    steps: u32,
+}
+
+impl UseSeen {
+    const MAX_STEPS: u32 = 2048;
+
+    #[inline]
+    fn key(node: u32, tail: &[(u32, u32)], dep_fallback: bool) -> (u32, u64) {
+        let mut h = 0u64;
+        for &(s, _) in tail {
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (s as u64);
+        }
+        (node, (h << 1) | u64::from(dep_fallback))
+    }
+
+    #[inline]
+    fn visited(&self, node: u32, depth: u32, dep_fallback: bool) -> bool {
+        if self.active.contains(&node) {
+            return true;
+        }
+        let d = depth.min(u8::MAX as u32) as u8;
+        self.min_depth.get(&(node, u64::from(dep_fallback))).is_some_and(|&prev| prev <= d)
+    }
+
+    #[inline]
+    fn enter(&mut self, node: u32, tail: &[(u32, u32)], depth: u32, dep_fallback: bool) -> bool {
+        if self.steps >= Self::MAX_STEPS || self.active.contains(&node) {
+            return false;
+        }
+        let key = Self::key(node, tail, dep_fallback);
+        let d = depth.min(u8::MAX as u32) as u8;
+        if let Some(&prev) = self.min_depth.get(&key)
+            && prev <= d
+        {
+            return false;
+        }
+        self.min_depth.insert(key, d);
+        self.active.push(node);
+        self.steps += 1;
+        true
+    }
+
+    #[inline]
+    fn leave(&mut self) {
+        self.active.pop();
+    }
+}
+
+/// Extracted `EXTERN_CRATE` / `MOD` / `USE_TREE` entry produced in parallel by `prescan_uses`.
 #[derive(Clone, Copy)]
 enum UseEntry {
-    Extern { cr: u16, alias: u32, target: u32 },
+    Extern { cr: u16, anchor: u32, alias: u32, target: u32, macro_use_node: u32 },
+    Mod { cr: u16, parent_mod_sym: u32, name: u32 },
     Glob { cr: u16, anchor: u32, mod_sym: u32, node: u32 },
     Renamed { cr: u16, anchor: u32, name: u32, node: u32 },
     Plain { cr: u16, anchor: u32, name: u32, node: u32 },
+}
+
+/// A `#[macro_use]` (or `#[macro_use(a, b)]`) `extern crate target;` declaration in a crate.
+struct MacroUseExtern {
+    node: u32,
+    anchor: u32,
+    target: u32,
+    /// `None` for unfiltered `#[macro_use]`; `Some(names)` for `#[macro_use(name1, name2)]`.
+    filter: Option<Vec<u32>>,
 }
 
 /// The renaming `use` leaves of the arena's first `upto` nodes: `(crate, new name) -> USE_TREE nodes`.
@@ -41,12 +107,18 @@ pub struct Renames {
     scoped_globs: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     /// Glob leaves indexed by `(crate, trailing_mod_name_sym)` (`NONE` for crate root) for O(1) qualified-path globs.
     globs_by_mod: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
+    /// Declared live `mod <name>` items indexed by `(crate, parent_mod_sym, name)` (`NONE` for crate root).
+    submods: concorde_cpu::FxSet<(u16, u32, u32)>,
     /// `E_BLOCK` nodes that directly contain at least one `USE_TREE` (usually empty/tiny so normal functions collapse
     /// directly to their enclosing module anchor).
     block_anchors: concorde_cpu::FxSet<u32>,
     /// `extern crate name as alias;` items: `(crate, alias) -> name` (serde_derive's `extern crate serde as _serde;`
     /// in a `const _` block).
     externs: concorde_cpu::FxMap<(u16, u32), u32>,
+    /// All alias symbol names introduced by `use ... as alias;` across loaded crates (for O(1) renamed-derive lookup).
+    alias_names: concorde_cpu::FxSet<u32>,
+    /// `#[macro_use] extern crate name;` declarations by crate, in declaration order.
+    macro_use_externs: concorde_cpu::FxMap<u16, Vec<MacroUseExtern>>,
     /// Found ahead on the pool (`prescan_uses`): the `USE_TREE` and `EXTERN_CRATE` nodes of `upto..ahead`, in order.
     /// They are taken (their dead marks read, their crates found) when the scan reaches them, as if found then.
     ahead: usize,
@@ -604,6 +676,11 @@ impl Expander {
     /// parsed yet (in the output of an expansion) is resolved at the node that was expanded: its text sits there. A
     /// name no definition has may be a `use` rename of one (`use std::unreachable as never;`, `pub use m::a as b;`):
     /// the renamed path is resolved instead.
+    /// Whether `name` is introduced as an alias by any `use ... as name;` item across loaded crates.
+    pub(crate) fn is_use_alias(&self, name: u32) -> bool {
+        self.with_renames(|r| r.alias_names.contains(&name))
+    }
+
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
         self.resolve_path_top(at, segs, global, None, None)
     }
@@ -685,7 +762,7 @@ impl Expander {
         let last = segs.last()?.0;
         if segs.len() == 1 && !global {
             return self.cached_bare(at, last, 1, memo, true, |_| {
-                self.resolve_path_in(at, segs, false, 0, &mut Vec::new(), None, true, true)
+                self.resolve_path_in(at, segs, false, 0, &mut UseSeen::default(), None, true, true)
             });
         }
         let (epoch, own, mod_node, _) = match memo.as_deref_mut() {
@@ -714,7 +791,7 @@ impl Expander {
             }
             return hit;
         }
-        let res = self.resolve_path_in(at, segs, global, 0, &mut Vec::new(), eff_dollar, true, false);
+        let res = self.resolve_path_in(at, segs, global, 0, &mut UseSeen::default(), eff_dollar, true, false);
         self.resolve_cache.put(shard, epoch, |s| {
             s.qual.insert(key, res);
         });
@@ -832,7 +909,7 @@ impl Expander {
 
     fn resolve_imported_with(&self, at: u32, name: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
         self.cached_bare(at, name, 2, memo, false, |own| {
-            self.resolve_local_use(at, own, name, 0, &mut Vec::new(), true)
+            self.resolve_local_use(at, own, name, 0, &mut UseSeen::default(), true)
         })
     }
 
@@ -846,7 +923,7 @@ impl Expander {
         own: u16,
         name: u32,
         depth: u32,
-        seen: &mut Vec<u32>,
+        seen: &mut UseSeen,
         dep_fallback: bool,
     ) -> Option<u32> {
         if depth >= 8 {
@@ -857,27 +934,24 @@ impl Expander {
             for &anc in anchors {
                 for map in [&r.scoped_ren, &r.scoped_plain] {
                     if let Some(vs) = map.get(&(own, anc, name)) {
-                        out.extend(vs.iter().copied().filter(|t| !seen.contains(t)));
+                        out.extend(vs.iter().copied().filter(|&t| !seen.visited(t, depth, dep_fallback)));
                     }
                 }
             }
             out
         });
         for t in cands {
-            if seen.contains(&t) || seen.len() >= 256 {
-                continue;
-            }
             let (path, glob) = self.use_path(t);
             if path.is_empty() || (path.len() == 1 && !glob && path[0].0 == name) {
                 continue;
             }
-            let mark = seen.len();
-            seen.push(t);
-            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false) {
-                return Some(m);
+            if !seen.enter(t, &[], depth, dep_fallback) {
+                continue;
             }
-            if !dep_fallback {
-                seen.truncate(mark);
+            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false);
+            seen.leave();
+            if found.is_some() {
+                return found;
             }
         }
         None
@@ -885,7 +959,7 @@ impl Expander {
 
     /// Resolves bare `seg` through glob `use ...::*;` imports visible at `at` (enclosing block innermost-first, else
     /// the same module), with `dep_fallback = false` so a glob only matches macros actually exported by its target.
-    fn resolve_local_glob(&self, at: u32, own: u16, seg: (u32, u32), depth: u32, seen: &mut Vec<u32>) -> Option<u32> {
+    fn resolve_local_glob(&self, at: u32, own: u16, seg: (u32, u32), depth: u32, seen: &mut UseSeen) -> Option<u32> {
         if depth >= 8 {
             return None;
         }
@@ -896,26 +970,107 @@ impl Expander {
             let mut out = Vec::new();
             for &anc in anchors {
                 if let Some(gs) = r.scoped_globs.get(&(own, anc)) {
-                    out.extend(gs.iter().copied().filter(|t| !seen.contains(t)));
+                    out.extend(gs.iter().copied().filter(|&t| !seen.visited(t, depth, false)));
                 }
             }
             out
         });
         for t in cands {
-            if seen.contains(&t) || seen.len() >= 256 {
-                continue;
-            }
             let (mut path, glob) = self.use_path(t);
             if path.is_empty() {
                 continue;
             }
+            if !seen.enter(t, &[], depth, false) {
+                continue;
+            }
             path.push(seg);
-            let mark = seen.len();
-            seen.push(t);
-            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, false, false) {
+            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, false, false);
+            seen.leave();
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Resolves bare `seg` through `#[macro_use] extern crate <dep>;` declarations visible at `at` (checked in reverse
+    /// declaration order so later `#[macro_use]` items shadow earlier ones, and ahead of implicit `std`/`core` prelude
+    /// fallback). Only `<dep>`'s crate-root exports and crate-root `pub use` re-exports are matched (`dep_fallback =
+    /// false`), so `<dep>`'s own dependencies cannot leak.
+    fn resolve_macro_use_extern(
+        &self,
+        at: u32,
+        own: u16,
+        seg: (u32, u32),
+        depth: u32,
+        seen: &mut UseSeen,
+    ) -> Option<u32> {
+        if depth >= 8 {
+            return None;
+        }
+        let last = seg.0;
+        let targets: SmallBuf<u32, 4> = self.with_renames(|r| {
+            let mut out = SmallBuf::new();
+            let Some(list) = r.macro_use_externs.get(&own) else {
+                return out;
+            };
+            for e in list.iter().rev() {
+                if e.anchor != NONE && !self.is_descendant(at, e.anchor) {
+                    continue;
+                }
+                if let Some(filter) = &e.filter
+                    && !filter.contains(&last)
+                {
+                    continue;
+                }
+                out.push(e.target);
+            }
+            out
+        });
+        if targets.as_slice().is_empty() {
+            return None;
+        }
+        for &target in targets.as_slice() {
+            if target == concorde_lex::sym::KW_SELF_LOWER {
+                continue;
+            }
+            let target_cow = String::from_utf8_lossy(self.syms.text(&self.src, target));
+            let dep = self.crates[own as usize]
+                .deps
+                .iter()
+                .find(|(n, _)| n == target_cow.as_ref())
+                .map(|&(_, c)| c)
+                .or_else(|| self.crate_by_name.get(target_cow.as_ref()).copied());
+            let Some(dep) = dep else {
+                continue;
+            };
+            if dep == own {
+                continue;
+            }
+            if let Some(&m) = self.exports.get(&(dep, last))
+                && (!self.macros[m as usize].opaque
+                    || matches!(self.crates[dep as usize].name.as_str(), "core" | "std" | "alloc"))
+            {
                 return Some(m);
             }
-            seen.truncate(mark);
+            let (renamed, plain, globs) = self.renamed_for(dep, last, false, NONE);
+            let mut explicit: Vec<(u32, usize, u8)> = Vec::new();
+            for t in renamed.into_iter().chain(plain) {
+                if self.module_node(t) == NONE && self.use_vis_rank(t) == 2 {
+                    explicit.push((t, 1, 2));
+                }
+            }
+            if let Some(m) = self.try_use_cands(&explicit, &[], None, false, depth, seen, false) {
+                return Some(m);
+            }
+            let root_globs: Vec<(u32, usize, u8)> = globs
+                .into_iter()
+                .filter(|&t| self.module_node(t) == NONE && self.use_vis_rank(t) == 2)
+                .map(|t| (t, 1, 2))
+                .collect();
+            if let Some(m) = self.try_use_cands(&root_globs, &[], Some(seg), false, depth, seen, false) {
+                return Some(m);
+            }
         }
         None
     }
@@ -928,31 +1083,31 @@ impl Expander {
         extra_last: Option<(u32, u32)>,
         skip_empty: bool,
         depth: u32,
-        seen: &mut Vec<u32>,
+        seen: &mut UseSeen,
         dep_fallback: bool,
     ) -> Option<u32> {
         for &(t, _, _) in cands {
-            if seen.contains(&t) || seen.len() >= 256 {
-                continue;
-            }
             let (mut path, glob) = self.use_path(t);
             if skip_empty && path.is_empty() {
                 continue;
             }
-            seen.push(t);
+            if !seen.enter(t, tail, depth, dep_fallback) {
+                continue;
+            }
             path.extend_from_slice(tail);
             if let Some(last) = extra_last {
                 path.push(last);
             }
-            if let Some(m) = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false) {
-                return Some(m);
+            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false);
+            seen.leave();
+            if found.is_some() {
+                return found;
             }
         }
         None
     }
 
-    /// `seen`: the `use` leaves followed so far; each is followed once (a crate's `use`s of a name may lead back to
-    /// themselves), and at most 256 in all.
+    /// `seen`: the `(USE_TREE, tail, dep_fallback)` states explored so far, bounded by `UseSeen::MAX_STEPS`.
     #[allow(clippy::too_many_arguments)]
     fn resolve_path_in(
         &self,
@@ -960,7 +1115,7 @@ impl Expander {
         segs: &[(u32, u32)],
         global: bool,
         depth: u32,
-        seen: &mut Vec<u32>,
+        seen: &mut UseSeen,
         dollar: Option<u16>,
         dep_fallback: bool,
         skip_bare_local: bool,
@@ -988,6 +1143,11 @@ impl Expander {
             {
                 return Some(m);
             }
+            // 3.5. `#[macro_use] extern crate dep;` shadows implicit `std`/`core` prelude macros (e.g.
+            // `#[macro_use] extern crate macro_rules_attribute;` shadowing builtin `#[derive(..)]`).
+            if let Some(m) = self.resolve_macro_use_extern(at, own, segs[0], depth, seen) {
+                return Some(m);
+            }
             // 4. Exported macros of this crate and its dependencies, else any local definition in this crate.
             if self.by_name.contains_key(&last)
                 && let Some(m) = self.exported(own, last, 4).or_else(|| self.any_in_crate_near(own, last, at, &[], false))
@@ -1012,7 +1172,14 @@ impl Expander {
         let at_mod = self.module_node(at);
         let cross_crate = rc.is_some_and(|c| c != own);
         let visible_reexport = |t: u32, vis: u8| -> bool {
-            dep_fallback || bare || vis > 0 || (!cross_crate && self.module_node(t) == at_mod)
+            if dep_fallback || bare || vis > 0 {
+                return true;
+            }
+            if cross_crate {
+                return false;
+            }
+            let t_mod = self.module_node(t);
+            t_mod == NONE || (at_mod != NONE && self.is_descendant(at_mod, t_mod))
         };
         // Follow explicit `use` imports in the matching module first (preferring deeper module-path match and `pub use`
         // over private `use`), then globs in that module, then explicit `use`s in other modules of the target crate.
@@ -1076,26 +1243,47 @@ impl Expander {
             }
         }
         // Module-prefix re-exports (`pub mod __priv { pub use core::mem; }` -> `$crate::__priv::mem::offset_of!`,
-        // `std::mem::offset_of!` -> `pub use core::mem;`): rewrite a module segment through its visible `use` in its
-        // enclosing module and append the remaining tail segments.
+        // `std::mem::offset_of!` -> `pub use core::mem;`, or a crate-root/module glob re-exporting a submodule like
+        // `bevy`'s `pub use bevy_internal::*;` -> `bevy::prelude::info!`): rewrite a module segment through its visible
+        // `use` in its enclosing module and append the remaining tail segments.
         if has_mods {
             let last_seg = *segs.last()?;
             for idx in (0..path_mod_segs.len()).rev() {
                 let (m_ren, m_plain) = self.renamed_explicit(target_crate, path_mod_segs[idx].0);
-                if m_ren.is_empty() && m_plain.is_empty() {
-                    continue;
+                if !m_ren.is_empty() || !m_plain.is_empty() {
+                    let cands = rank_uses(m_ren.into_iter().chain(m_plain).collect(), &path_mods[..idx], false);
+                    if let Some(m) = self.try_use_cands(
+                        &cands,
+                        &path_mod_segs[idx + 1..],
+                        Some(last_seg),
+                        true,
+                        depth,
+                        seen,
+                        dep_fallback,
+                    ) {
+                        return Some(m);
+                    }
                 }
-                let cands = rank_uses(m_ren.into_iter().chain(m_plain).collect(), &path_mods[..idx], false);
-                if let Some(m) = self.try_use_cands(
-                    &cands,
-                    &path_mod_segs[idx + 1..],
-                    Some(last_seg),
-                    true,
-                    depth,
-                    seen,
-                    dep_fallback,
-                ) {
-                    return Some(m);
+                let parent_mod = if idx == 0 { NONE } else { path_mods[idx - 1] };
+                // A declared `mod <seg>` in `parent_mod` shadows any glob import of the same module name, so
+                // skip crate-root/module globs when `seg` is already a local submodule (prevents `O(G^depth)`
+                // fanout across crate-root `pub use sub::*;` re-exports in Bevy subcrates).
+                if !self.has_submod(target_crate, parent_mod, path_mod_segs[idx].0) {
+                    let pglobs = self.globs_in_mod(target_crate, parent_mod);
+                    if !pglobs.is_empty() {
+                        let cands = rank_uses(pglobs, &path_mods[..idx], false);
+                        if let Some(m) = self.try_use_cands(
+                            &cands,
+                            &path_mod_segs[idx..],
+                            Some(last_seg),
+                            true,
+                            depth,
+                            seen,
+                            dep_fallback,
+                        ) {
+                            return Some(m);
+                        }
+                    }
                 }
             }
         }
@@ -1178,8 +1366,10 @@ impl Expander {
             .collect()
     }
 
-    /// How many trailing module segments of `path_mods` match the enclosing modules of `t` (or `1` for crate-root `t`
-    /// when `path_mods` is empty).
+    /// Matches all segments of `path_mods` against the trailing enclosing modules of `t` (or returns `1` for
+    /// crate-root `t` when `path_mods` is empty). Requiring every segment of `path_mods` to match prevents a
+    /// shallower module with the same trailing name (`bevy_internal::prelude`) from false-matching a deeper path
+    /// (`crate::app::prelude::*`).
     fn use_mod_match(&self, t: u32, path_mods: &[u32]) -> usize {
         let m = self.module_node(t);
         if path_mods.is_empty() {
@@ -1188,7 +1378,8 @@ impl Expander {
         if m == NONE {
             return 0;
         }
-        self.match_mod_suffix(path_mods, &self.mod_chain(t))
+        let matched = self.match_mod_suffix(path_mods, &self.mod_chain(t));
+        if matched == path_mods.len() { matched } else { 0 }
     }
 
     /// Records newly linked, cfg-evaluated submodule ranges so `with_renames` indexes their `use` / `extern crate`
@@ -1231,7 +1422,7 @@ impl Expander {
             let limit = r.upto.min(n);
             for (lo, hi) in relink {
                 for i in lo..hi.min(limit) {
-                    if matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE) {
+                    if matches!(a.kind(i), k::EXTERN_CRATE | k::MOD | USE_TREE) {
                         self.take_use(&mut r, i, &mut memo);
                     }
                 }
@@ -1243,7 +1434,7 @@ impl Expander {
             }
             let from = r.upto.max(r.ahead);
             for i in from..n {
-                if matches!(a.kind(i), k::EXTERN_CRATE | USE_TREE) {
+                if matches!(a.kind(i), k::EXTERN_CRATE | k::MOD | USE_TREE) {
                     self.take_use(&mut r, i, &mut memo);
                 }
             }
@@ -1278,6 +1469,16 @@ impl Expander {
                 r.plain.get(&(c, name)).cloned().unwrap_or_default(),
             )
         })
+    }
+
+    /// Glob `USE_TREE` leaves in module `mod_sym` (`NONE` for crate root) of crate `c`.
+    fn globs_in_mod(&self, c: u16, mod_sym: u32) -> Vec<u32> {
+        self.with_renames(|r| r.globs_by_mod.get(&(c, mod_sym)).cloned().unwrap_or_default())
+    }
+
+    /// Whether crate `c` declares a live `mod <name>` inside module `parent_mod` (`NONE` for crate root).
+    fn has_submod(&self, c: u16, parent_mod: u32, name: u32) -> bool {
+        self.with_renames(|r| r.submods.contains(&(c, parent_mod, name)))
     }
 
     /// The crate name an `extern crate name as alias;` of crate `c` gives `alias`.
@@ -1343,6 +1544,47 @@ impl Expander {
         cr.map(|c| (c, anchor, mod_node))
     }
 
+    /// Extracts active `#[macro_use]` / `#[macro_use(a, b)]` (including through `#[cfg_attr]`) on `EXTERN_CRATE` node
+    /// `i`. Returns `None` if no active `macro_use` attribute is present, `Some(None)` for unfiltered `#[macro_use]`,
+    /// or `Some(Some(names))` when every active `macro_use` attribute specifies an explicit filter list.
+    fn extern_macro_use(&self, i: usize) -> Option<Option<Vec<u32>>> {
+        let a = &self.arena;
+        let t = &self.toks;
+        let mut found = false;
+        let mut all = false;
+        let mut names: Vec<u32> = Vec::new();
+        for c in a.children(i) {
+            if a.kind(c) != k::ATTR || a.flags(c) & 1 != 0 || self.dead[c] != 0 {
+                continue;
+            }
+            for (lo, hi) in self.attr_effective(c) {
+                if lo < hi && t.kind[lo] == kind::IDENT && t.aux[lo] == self.names.macro_use {
+                    found = true;
+                    if lo + 1 >= hi {
+                        all = true;
+                    } else if kind::is_open(t.kind[lo + 1]) {
+                        let inner_hi = hi.saturating_sub(1);
+                        for k in (lo + 2)..inner_hi {
+                            if t.kind[k] == kind::IDENT {
+                                let s = t.aux[k];
+                                if !names.contains(&s) {
+                                    names.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            None
+        } else if all {
+            Some(None)
+        } else {
+            Some(Some(names))
+        }
+    }
+
     /// Read-only extraction of one `EXTERN_CRATE` or `USE_TREE` node (safe to run in parallel across chunks).
     fn extract_use(
         &self,
@@ -1355,9 +1597,24 @@ impl Expander {
             if self.is_dead(i) {
                 return None;
             }
-            let alias = a.children(i).find(|&c| a.kind(c) == NAME)?;
-            let (cr, _, _) = self.use_walk(i as u32, memo)?;
-            return Some(UseEntry::Extern { cr, alias: a.payload[alias], target: a.payload[i] });
+            let alias = a.children(i).find(|&c| a.kind(c) == NAME).map_or(NONE, |c| a.payload[c]);
+            let macro_use_node = if self.extern_macro_use(i).is_some() { i as u32 } else { NONE };
+            if alias == NONE && macro_use_node == NONE {
+                return None;
+            }
+            let (cr, anchor, _) = self.use_walk(i as u32, memo)?;
+            return Some(UseEntry::Extern { cr, anchor, alias, target: a.payload[i], macro_use_node });
+        }
+        if kd == k::MOD {
+            if self.is_dead(i) || a.payload[i] == NONE {
+                return None;
+            }
+            let (cr, anchor, parent_mn) = self.use_walk(i as u32, memo)?;
+            if anchor != parent_mn {
+                return None;
+            }
+            let parent_mod_sym = if parent_mn == NONE { NONE } else { a.payload[parent_mn as usize] };
+            return Some(UseEntry::Mod { cr, parent_mod_sym, name: a.payload[i] });
         }
         if kd != USE_TREE || self.is_dead(i) || a.payload[i] == concorde_lex::sym::UNDERSCORE {
             return None;
@@ -1406,9 +1663,24 @@ impl Expander {
             r.rev += 1;
         };
         match e {
-            UseEntry::Extern { cr, alias, target } => {
-                r.externs.insert((cr, alias), target);
+            UseEntry::Extern { cr, anchor, alias, target, macro_use_node } => {
+                if alias != NONE {
+                    r.externs.insert((cr, alias), target);
+                }
+                if macro_use_node != NONE
+                    && let Some(filter) = self.extern_macro_use(macro_use_node as usize)
+                {
+                    let entry = r.macro_use_externs.entry(cr).or_default();
+                    if !entry.iter().any(|x| x.node == macro_use_node) {
+                        entry.push(MacroUseExtern { node: macro_use_node, anchor, target, filter });
+                    }
+                }
                 r.rev += 1;
+            }
+            UseEntry::Mod { cr, parent_mod_sym, name } => {
+                if r.submods.insert((cr, parent_mod_sym, name)) {
+                    r.rev += 1;
+                }
             }
             UseEntry::Glob { cr, anchor, mod_sym, node } => {
                 record_anchor(r, anchor);
@@ -1420,6 +1692,7 @@ impl Expander {
                 record_anchor(r, anchor);
                 r.map.entry((cr, name)).or_default().push(node);
                 r.scoped_ren.entry((cr, anchor, name)).or_default().push(node);
+                r.alias_names.insert(name);
             }
             UseEntry::Plain { cr, anchor, name, node } => {
                 record_anchor(r, anchor);
@@ -1493,7 +1766,7 @@ impl Expander {
                 a.head[lo..hi]
                     .iter()
                     .enumerate()
-                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | USE_TREE))
+                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE))
                     .filter_map(|(off, _)| self.extract_use(lo + off, &mut memo))
                     .collect::<Vec<_>>()
             });

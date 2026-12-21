@@ -855,6 +855,17 @@ fn include_bytes_in_macro_resolves_relative_to_callsite() {
     assert_eq!(bs.failed, 0, "unexpected failures: {:?}", ex.diags);
     assert!(ex.diags.is_empty(), "unexpected diagnostics: {:?}", ex.diags);
     assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+    // `include_bytes!` must emit a bare byte string literal `b"..."` (`&'static [u8; N]`), NOT `&b"..."` (`&&[u8; N]`).
+    let inc = ex
+        .expansions
+        .iter()
+        .find(|e| ex.macros[e.macro_id as usize].builtin == concorde_expand::builtins::BI_INCLUDE_BYTES)
+        .expect("include_bytes! expansion");
+    let root = inc.root as usize;
+    let (lo, hi) = (ex.arena.tok_lo[root] as usize, ex.arena.tok_hi[root] as usize);
+    assert_eq!(hi - lo, 1, "expected a single LIT_BYTE_STR token from include_bytes!, got {} tokens", hi - lo);
+    assert_eq!(ex.toks.kind[lo], concorde_expand::tok::kind::LIT_BYTE_STR);
+    assert_eq!(ex.src.text(ex.toks.lo[lo], ex.toks.hi[lo]), b"b\"shader_ok\"");
 }
 
 /// Regression for Bevy 0.20.1 (`bevy_render::render_resource::ShaderType` -> `bevy_anti_alias::smaa`):

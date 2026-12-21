@@ -117,14 +117,14 @@ impl Flattener<'_> {
 }
 
 impl Flattener<'_> {
-    /// Emits `do yeet [value]` (node `i`) under `parent` as rustc lowers it outside a `try` block:
-    /// `return core::ops::try_trait::from_yeet(value)`, with `()` for a missing value (`from_yeet` is the
-    /// `FromResidual::from_residual(Yeet(value))` of the function's return type).
+    /// Emits `do yeet [value]` (node `i`) under `parent` as `return core::ops::try_trait::from_yeet(value)` tagged
+    /// with `F_TRY` so `gen_jump` targets the innermost `try { ... }` block if inside one (else the closure/fn return),
+    /// with `()` for a missing value (`from_yeet` is `FromResidual::from_residual(Yeet(value))`).
     pub(super) fn yeet(&mut self, i: usize, parent: u32) {
         let a = self.arena();
         let sp = self.span_of(i);
         let value = a.children(i).find(|&c| a.kind(c) != k::ATTR);
-        let r = self.b.push(k::E_RETURN, k::F_HAS_VALUE, NONE, parent, sp);
+        let r = self.b.push(k::E_RETURN, k::F_HAS_VALUE | k::F_TRY, NONE, parent, sp);
         let c = self.b.push(k::E_CALL, 0, NONE, r, sp);
         self.synth_path(k::E_PATH, placeholder(WK_FROM_YEET), c, sp);
         match value {

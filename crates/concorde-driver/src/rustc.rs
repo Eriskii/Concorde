@@ -78,7 +78,8 @@ const KNOWN_CODEGEN_OPTS: &[&str] = &[
 ];
 
 const KNOWN_UNSTABLE_OPTS: &[&str] = &[
-    "allow-features", "build-std", "check-cfg", "crate-attr", "dep-info-omit-d-target", "dual-proc-macros",
+    "allow-features", "binary-dep-depinfo", "build-std", "check-cfg", "crate-attr", "dep-info-omit-d-target",
+    "dual-proc-macros",
     "dylib-lto", "emit-stack-sizes", "external-macro-backtrace", "fmt-debug", "force-unstable-if-unmarked",
     "function-sections", "hint-mostly-unused", "inline-mir", "location-detail", "macro-backtrace", "mir-opt-level",
     "next-solver", "no-codegen", "no-parallel-llvm", "osx-rpath-install-name", "packed-bundled-libs",

@@ -141,7 +141,7 @@ pub(crate) fn is_meta_gpu_suitable(
             is_closed(tcx, ret_override)
         } else {
             let kd = w.kind(def);
-            matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
                 && is_closed(tcx, w.ty_of[def as usize])
         };
         if closed {

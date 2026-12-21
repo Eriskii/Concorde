@@ -61,6 +61,9 @@ impl Ours<'_> {
         if has(fl, k::F_VARIADIC) {
             return sx!("variadic");
         }
+        if kids.len() == 1 {
+            return sx!("param", d(), self.ty(kids[0]));
+        }
         sx!("param", self.pat(kids[0]), self.ty(kids[1]))
     }
 

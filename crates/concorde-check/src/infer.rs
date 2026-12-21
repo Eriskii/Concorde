@@ -196,6 +196,51 @@ impl Infer {
         t
     }
 
+    /// Compresses every variable-to-variable chain in `ivar` directly to its end (O(N) total across all variables).
+    /// LIFO draining of large arrays of compound literals (e.g. 13k+ `(u16, u16)` tuples in `unicode_names2`'s
+    /// `NAME2CODE_DISP`) only calls `shallow` on the newest element's variables, leaving interior element variables
+    /// with uncompressed chains longer than `Tcx::fold`'s 4096-link fuel cap.
+    pub fn compress_all(&mut self, tcx: &Tcx) {
+        let len = self.ivar.len();
+        for v in 0..len {
+            let b = self.ivar[v];
+            if b == UNSET || tcx.as_infer(b).is_none() {
+                continue;
+            }
+            let mut end = b;
+            let mut steps = 0usize;
+            while let Some((w, _)) = tcx.as_infer(end) {
+                let Some(&nb) = self.ivar.get(w as usize) else {
+                    break;
+                };
+                if nb == UNSET || steps >= len {
+                    break;
+                }
+                end = nb;
+                steps += 1;
+            }
+            if end == b {
+                continue;
+            }
+            let mut cur = v;
+            let mut wsteps = 0usize;
+            while cur < len && wsteps <= steps {
+                let next = self.ivar[cur];
+                if next == UNSET || next == end {
+                    break;
+                }
+                self.ivar[cur] = end;
+                match tcx.as_infer(next) {
+                    Some((w, _)) => {
+                        cur = w as usize;
+                        wsteps += 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
     /// Follows the bindings of a const variable.
     fn shallow_const(&self, tcx: &Tcx, mut c: u32) -> u32 {
         for _ in 0..64 {
@@ -443,6 +488,9 @@ impl Infer {
         self.queue_drained();
         self.kids = (kp, kt);
         self.st.max_pass_len = self.st.max_pass_len.max(n);
+        if n > 2048 {
+            self.compress_all(tcx);
+        }
         ok
     }
 
@@ -749,5 +797,62 @@ mod tests {
         assert!(inf.unify(&mut tcx, int_v, alias));
         assert_eq!(inf.deferred, vec![(alias, int_v)]);
         assert!(inf.fails.is_empty());
+    }
+
+    /// Regression for `unicode_names2::generated_phf::NAME2CODE_DISP` (`&[(u16, u16)] = &[(..), ..]` with 13k+ tuples):
+    /// LIFO unification of large tuple arrays previously left interior literal vars with chains > 4096 links, causing
+    /// `Tcx::resolve_all` to run out of fold fuel and leave `(_, _)` inference variables in `TypedBody`.
+    #[test]
+    fn large_tuple_array_lifo_unification_compresses_all_chains() {
+        use crate::ast::{k, lit};
+        use crate::cx::{Chk, Lang};
+        use crate::exec::Verdict;
+        use crate::test_util::{Ast, def, empty_facts, empty_world};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::solve_cpu::Solver;
+
+        const N: usize = 6000;
+        let mut tcx = base_tcx();
+        let u16_ty = ty::UINT0 + 1;
+        let pair_ty = tcx.tuple(&[u16_ty, u16_ty]);
+        let slice_ty = tcx.mk(tk::SLICE, pair_ty, 0);
+        let ref_slice_ty = tcx.mk(tk::REF, slice_ty, 0);
+
+        let mut w = empty_world(2);
+        w.defs = vec![def(dk::MOD, crate::ast::NONE, 0), def(dk::STATIC, 0, 1)];
+        w.ty_of[1] = ref_slice_ty;
+        let mut f = empty_facts(&w);
+        f.paths.push_child(crate::ast::NONE, "m");
+        f.paths.push_child(0, "NAME2CODE_DISP");
+
+        // Build `static NAME2CODE_DISP: &[(u16, u16)] = &[(0, 1), (2, 3), ...];` (6,000 tuples > 4,096 fold fuel).
+        let mut tup_nodes = Vec::with_capacity(N);
+        let b = Ast::fn_body(1, 0, 0, |a, blk, _| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, s| {
+                a.wrap(k::E_REF, 0, 0, s, |a, rf| {
+                    a.wrap(k::E_ARRAY, 0, 0, rf, |a, arr| {
+                        for i in 0..N {
+                            let tn = a.wrap(k::E_TUPLE, 0, 0, arr, |a, tp| {
+                                a.lit(tp, lit::INT, i as u64);
+                                a.lit(tp, lit::INT, (i + 1) as u64);
+                                tp
+                            });
+                            tup_nodes.push(tn);
+                        }
+                    });
+                });
+            });
+        });
+
+        let lang = Lang::new(&f);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        let tcx = chk.into_solver().tcx;
+        assert!(matches!(verdicts[0], Verdict::Clean), "expected Clean, got {:?}", verdicts[0]);
+        for &tn in &tup_nodes {
+            assert_eq!(typed[0].ty[tn as usize], pair_ty, "tuple node {tn} must resolve to (u16, u16)");
+            assert_eq!(tcx.flags(typed[0].ty[tn as usize]) & tf::HAS_INFER, 0);
+        }
     }
 }

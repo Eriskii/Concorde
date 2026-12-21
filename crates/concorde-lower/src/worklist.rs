@@ -255,7 +255,9 @@ pub struct Span {
 pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     match key.kind {
         kind::ITEM if !key.args.is_empty() => class::INSTANCE,
-        kind::ITEM if matches!(cx.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) => class::CONST,
+        kind::ITEM if matches!(cx.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) => {
+            class::CONST
+        }
         kind::ITEM => class::FN,
         kind::CLOSURE => class::CLOSURE,
         kind::DROP => class::DROP,
@@ -293,7 +295,9 @@ pub fn lower_all<'a>(
         None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
     };
     let hcx_ms = t_h.elapsed().as_secs_f64() * 1e3;
-    let is_pm_host = !opts.keep && env.user_file.contains("concorde-pm-");
+    let is_pm_host = !opts.keep
+        && env.user_file.contains("concorde-pm-")
+        && !std::env::var_os("CONCORDE_PM_DEBUG").is_some_and(|v| v == "1");
     let mut cx = Cx {
         user_krate: env.user_krate,
         libs: env.libs,

@@ -77,9 +77,11 @@ impl<'m> FuncBuilder<'m> {
         self.first_block
     }
 
-    /// Whether any slot handed out in this function exceeded direct reach and will require `far::legalize`.
+    /// Whether any slot or emitted op operand in this function exceeded direct reach and requires `far::legalize`.
     pub fn needs_far(&self) -> bool {
         self.far.is_some_and(|f| f.1)
+            || (self.frame > 4096
+                && crate::far::has_far_op(&self.m.ops.as_slice()[self.prologue + 1..self.m.n_ops]))
     }
 
     /// Reserves `n` bytes now (low in the frame) from which later 1-, 2- and 4-byte slots and overflow pairs are
@@ -423,10 +425,15 @@ impl<'m> FuncBuilder<'m> {
 
     /// Finish the function: make far slot accesses direct (`allow_far`), patch the prologue with the final frame size.
     pub fn finish(self) {
-        if let Some((scratch, true)) = self.far
-            && let Err(e) = crate::far::legalize(self.m, self.prologue, self.first_block, scratch)
-        {
-            panic!("{e}");
+        if self.needs_far() {
+            match self.far {
+                Some((scratch, _)) => {
+                    if let Err(e) = crate::far::legalize(self.m, self.prologue, self.first_block, scratch) {
+                        panic!("{e}");
+                    }
+                }
+                None => panic!("frame slot out of direct reach (op operand exceeds direct reach); see IR.md"),
+            }
         }
         let size = ((self.frame as u64).max(self.huge_end) + 15) & !15;
         // A frame of 16 MiB or more: the frame addresses' long forms; of 16 KiB or more, the prologue's, which probes

@@ -204,6 +204,9 @@ isa_enum! {
         PathKind = 12 "PATH_KIND",
         /// A path at pos is followed by `!` and an opening delimiter (a type position macro, not `T != x`).
         MacroPath = 13 "MACRO_PATH",
+        /// Is there a depth-0 `:` before a depth-0 `,` or `end` (distinguishes `pat: ty` from an Edition 2015
+        /// anonymous parameter `ty`)?
+        ParamColon = 14 "PARAM_COLON",
     }
 }
 

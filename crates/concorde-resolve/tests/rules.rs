@@ -315,3 +315,116 @@ fn cycles_and_unresolved_imports_terminate() {
     assert_eq!(w.at("t", "", "Real", T), "struct t::b::Real", "glob cycles resolve");
     assert_eq!(w.r.status.as_slice()[concorde_resolve::consts::st::UNRESOLVED], 1, "the missing import is reported");
 }
+
+#[test]
+fn opaque_macro2_header_paths_resolve_at_def_site_gpu_and_cpu() {
+    let src = r#"
+pub mod interpret {
+    pub struct CtfeProvenance;
+    pub enum MemoryKind<T> { Machine(T) }
+    pub trait Machine {
+        type Provenance;
+        type MemoryKind;
+        type Map;
+        fn take(k: MemoryKind<Self::MemoryKind>) -> Self::Provenance;
+    }
+    pub mod machine {
+        use super::{CtfeProvenance, MemoryKind};
+        pub macro compile_time_machine() {}
+    }
+}
+pub mod const_eval {
+    pub enum MemoryKind { Heap }
+    pub struct CompileTimeMachine;
+    impl crate::interpret::Machine for CompileTimeMachine {
+        type Provenance = CtfeProvenance;
+        type MemoryKind = crate::const_eval::MemoryKind;
+        type Map = MemoryKind<Self::MemoryKind>;
+        fn take(k: MemoryKind<Self::MemoryKind>) -> CtfeProvenance { loop {} }
+    }
+}
+"#;
+    let w = lib(src);
+    let ast = &w.corpus.parsed.ast;
+    let head = ast.head.as_slice();
+    let tok_lo = ast.tok_lo.as_slice();
+    let tok_hi = ast.tok_hi.as_slice();
+    let n_nodes = w.corpus.parsed.ast.n_nodes;
+    let n_toks = w.corpus.parsed.lex.aux.as_slice().len();
+
+    let macro2_node = (0..n_nodes)
+        .find(|&i| (head[i] & 0xFFFF) as u16 == concorde_syntax::ast::MACRO2)
+        .expect("macro2 def node") as u32;
+
+    // Mark the header paths inside `impl Machine for CompileTimeMachine` that came from `compile_time_machine!`:
+    // `CtfeProvenance` (not in scope at call site) and `MemoryKind` (shadowed by `const_eval::MemoryKind` at call site).
+    let mut tok_ctx = vec![0u32; n_toks];
+    let impl_node = (0..n_nodes)
+        .find(|&i| (head[i] & 0xFFFF) as u16 == concorde_syntax::ast::IMPL)
+        .expect("impl node");
+    let impl_end = impl_node + ast.size.as_slice()[impl_node] as usize;
+    for i in impl_node..impl_end {
+        if (head[i] & 0xFFFF) as u16 == concorde_syntax::ast::TY_PATH {
+            let (lo, hi) = (tok_lo[i] as usize, tok_hi[i] as usize);
+            let s: String = (lo..hi).map(|t| w.corpus.parsed.tok_text(t)).collect();
+            if s == "CtfeProvenance" || s == "MemoryKind<Self::MemoryKind>" {
+                tok_ctx[lo] = 1;
+            }
+        }
+    }
+    let tc_buf = w.stack.ctx.upload_slice(&tok_ctx).unwrap();
+    // ctx_crate layout: [crates (n_ctx = 2), opaque_def (n_ctx = 2)]
+    let cc_buf = w
+        .stack
+        .ctx
+        .upload_slice(&[concorde_resolve::consts::NONE, 0, concorde_resolve::consts::NONE, macro2_node])
+        .unwrap();
+    let mut input = w.corpus.input();
+    input.hygiene = Some(concorde_resolve::Hygiene { tok_ctx: &tc_buf, ctx_crate: &cc_buf, n_ctx: 2 });
+
+    let gpu = concorde_resolve::resolve_headers(&w.stack.ctx, &input).unwrap();
+    let cpu = concorde_resolve::cpu::resolve_cpu(&input, true);
+    let gpu_paths = gpu.paths();
+    assert_eq!(gpu_paths, cpu.paths, "GPU and CPU top-level header def-site resolution must match bit-for-bit");
+
+    let text = |node: u32| {
+        let (lo, hi) = (tok_lo[node as usize] as usize, tok_hi[node as usize] as usize);
+        (lo..hi).map(|t| w.corpus.parsed.tok_text(t)).collect::<String>()
+    };
+    let show = |res: u32| -> String {
+        let name = |id: u32| w.corpus.sym_text(id);
+        let d = concorde_resolve::consts::res::payload(res);
+        let k = concorde_resolve::consts::dk::NAMES[gpu.def(d).kind as usize];
+        format!("{k} {}", gpu.def_path(d, &name))
+    };
+
+    let mut saw_prov = 0;
+    let mut saw_interpret_mk = 0;
+    let mut saw_const_eval_mk = 0;
+    for &(node, res, flags) in &gpu_paths {
+        if (node as usize) < impl_node || (node as usize) >= impl_end {
+            continue;
+        }
+        let s = text(node);
+        if s == "CtfeProvenance" {
+            assert_eq!(flags & pf::UNRESOLVED, 0, "CtfeProvenance must resolve at def site");
+            assert_eq!(show(res), "struct t::interpret::CtfeProvenance");
+            saw_prov += 1;
+        } else if s == "MemoryKind<Self::MemoryKind>" {
+            assert_eq!(flags & pf::UNRESOLVED, 0, "MemoryKind<..> must resolve at def site");
+            assert_eq!(
+                show(res),
+                "enum t::interpret::MemoryKind",
+                "def-site MemoryKind must beat call-site const_eval::MemoryKind shadow"
+            );
+            saw_interpret_mk += 1;
+        } else if s == "crate::const_eval::MemoryKind" {
+            assert_eq!(flags & pf::UNRESOLVED, 0);
+            assert_eq!(show(res), "enum t::const_eval::MemoryKind");
+            saw_const_eval_mk += 1;
+        }
+    }
+    assert_eq!(saw_prov, 2, "expected CtfeProvenance in both type alias and fn return");
+    assert_eq!(saw_interpret_mk, 2, "expected interpret::MemoryKind in both Map and take()");
+    assert_eq!(saw_const_eval_mk, 1, "expected crate::const_eval::MemoryKind");
+}

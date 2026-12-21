@@ -557,53 +557,135 @@ int main(void) {
 }
 
 #[test]
-fn macho_arm64_staticlib_addend_overflow_returns_error() {
+fn macho_arm64_staticlib_large_sections_and_fn_anchors_avoid_addend_overflow() {
     let ctx = MetalContext::empty().expect("MetalContext");
     let dir = std::env::temp_dir().join(format!("concorde_addend_ovf_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let build_with_ro_off = |off: usize| -> ModuleBuf {
-        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
-        m.rodata = vec![0u8; off + 16];
-        let f = m.declare_func();
+    // 1. Out-of-bounds addend >= 1<<23 past the last 4 MiB chunk must still return CompileError::Other!
+    {
+        let mut m_ovf = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+        m_ovf.rodata = vec![0u8; 16];
+        let f = m_ovf.declare_func();
         {
-            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let mut b = FuncBuilder::new(&mut m_ovf, f, 0);
             let _ = b.block();
             let p = b.slot(TY_PTR);
-            b.global_addr(p, true, off as u32);
+            b.global_addr(p, true, 1 << 23);
             b.ret_val(TY_I64, p);
             b.finish();
         }
-        m.entry_func = u32::MAX;
-        m.add_export("_get_ro", f);
-        m
-    };
-
-    // Exactly at signed 24-bit overflow boundary (1 << 23 = 0x800000): must return CompileError::Other!
-    let m_ovf = build_with_ro_off(1 << 23);
-    let bad_path = dir.join("overflow.a");
-    let err = compile_macho_arm64_staticlib_collect(&m_ovf, bad_path.to_str().unwrap(), false)
-        .expect_err("addend == 1<<23 must fail instead of silently overflowing");
-    match err {
-        CompileError::Other(msg) => assert!(msg.contains("ARM64_RELOC_ADDEND"), "unexpected error: {msg}"),
-        CompileError::Ops(ops) => panic!("expected CompileError::Other, got Ops({ops:?})"),
+        m_ovf.entry_func = u32::MAX;
+        m_ovf.add_export("_get_ro", f);
+        let bad_path = dir.join("overflow.a");
+        let err = compile_macho_arm64_staticlib_collect(&m_ovf, bad_path.to_str().unwrap(), false)
+            .expect_err("addend >= 1<<23 past last chunk must fail instead of silently overflowing");
+        match err {
+            CompileError::Other(msg) => assert!(msg.contains("ARM64_RELOC_ADDEND"), "unexpected error: {msg}"),
+            CompileError::Ops(ops) => panic!("expected CompileError::Other, got Ops({ops:?})"),
+        }
+        assert!(!bad_path.exists(), "failed output file must not be left behind");
     }
-    assert!(!bad_path.exists(), "failed output file must not be left behind");
 
-    // Just below signed 24-bit limit (0x7FFFF0): must succeed and encode exact addend!
-    let m_ok = build_with_ro_off((1 << 23) - 16);
-    let ok_path = dir.join("ok.a");
-    compile_macho_arm64_staticlib_collect(&m_ok, ok_path.to_str().unwrap(), false).expect("addend < 1<<23 must succeed");
+    // 2. Valid > 8 MiB `__rodata` (`0x812a6c`), > 8 MiB `__data` (`0x820010`), and `OP_FUNCADDR` to a local helper:
+    // chunk anchors keep every `ARM64_RELOC_ADDEND` < 4 MiB and `OP_FUNCADDR` uses the function's atom (`add = 0`).
+    let ro_off: usize = 0x812a68; // 8-byte aligned > 8 MiB (mirrors rustls-ffi `--fast` offset)
+    let data_off: usize = 0x820010;
+    let ro_magic: u64 = 0x1122_3344_5566_7788;
+    let data_magic: u64 = 0xAABB_CCDD_EEFF_0011;
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 6, blocks: 8 }).unwrap();
+    m.rodata = vec![0u8; ro_off + 16];
+    m.rodata[ro_off..ro_off + 8].copy_from_slice(&ro_magic.to_le_bytes());
+    m.data = vec![0u8; data_off + 16];
+    m.data[data_off..data_off + 8].copy_from_slice(&data_magic.to_le_bytes());
+
+    let f_helper = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f_helper, 0);
+        let _ = b.block();
+        let v = b.slot(TY_I64);
+        b.konst(TY_I64, v, 42);
+        b.ret_val(TY_I64, v);
+        b.finish();
+    }
+    let f_ro = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f_ro, 0);
+        let _ = b.block();
+        let p = b.slot(TY_PTR);
+        b.global_addr(p, true, ro_off as u32);
+        b.ret_val(TY_I64, p);
+        b.finish();
+    }
+    let f_data = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f_data, 0);
+        let _ = b.block();
+        let p = b.slot(TY_PTR);
+        b.global_addr(p, false, data_off as u32);
+        b.ret_val(TY_I64, p);
+        b.finish();
+    }
+    let f_fnptr = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f_fnptr, 0);
+        let _ = b.block();
+        let p = b.slot(TY_PTR);
+        b.func_addr(p, f_helper);
+        b.ret_val(TY_I64, p);
+        b.finish();
+    }
+    m.entry_func = u32::MAX;
+    m.add_export("_get_ro", f_ro);
+    m.add_export("_get_data", f_data);
+    m.add_export("_get_helper", f_fnptr);
+
+    let ok_path = dir.join("large_ok.a");
+    compile_macho_arm64_staticlib_collect(&m, ok_path.to_str().unwrap(), false)
+        .expect("> 8 MiB rodata/data and OP_FUNCADDR must compile cleanly with chunk/atom anchors");
     let ar = std::fs::read(&ok_path).unwrap();
     let obj = extract_ar_member(&ar, "concorde.o");
     let secs = parse_macho_sections(&obj);
     let text = secs.iter().find(|s| s.name == "__text").expect("__text");
     let addends: Vec<_> = text.relocs.iter().filter(|r| r.rtype == 10 && !r.r_extern).collect();
-    assert_eq!(addends.len(), 2, "expected 2 ARM64_RELOC_ADDEND entries");
-    for r in addends {
-        assert_eq!(r.sym, (1 << 23) - 16);
+    // 2 for ro_off (`0x12a68`), 2 for data_off (`0x20010`), 0 for OP_FUNCADDR (anchored directly to `l_concorde_fn_0`).
+    assert_eq!(addends.len(), 4, "expected 4 ARM64_RELOC_ADDEND entries (0 for OP_FUNCADDR)");
+    for r in &addends {
+        assert!(r.sym < (1 << 22), "chunked addend {:#x} must stay < 4 MiB", r.sym);
         assert!(!r.pcrel && r.length == 2);
+    }
+
+    // End-to-end Apple `ld` link + execute proof on host macOS arm64.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let c_path = dir.join("harness.c");
+        let exe_path = dir.join("harness");
+        std::fs::write(
+            &c_path,
+            r#"#include <stdint.h>
+#include <stdio.h>
+extern const uint64_t *get_ro(void);
+extern const uint64_t *get_data(void);
+typedef uint64_t (*helper_fn)(void);
+extern helper_fn get_helper(void);
+int main(void) {
+    uint64_t r = *get_ro();
+    uint64_t d = *get_data();
+    uint64_t h = get_helper()();
+    if (r != 0x1122334455667788ULL || d != 0xAABBCCDDEEFF0011ULL || h != 42ULL) {
+        fprintf(stderr, "mismatch: r=%llx d=%llx h=%llu\n",
+                (unsigned long long)r, (unsigned long long)d, (unsigned long long)h);
+        return 1;
+    }
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let st = Command::new("cc").args([c_path.to_str().unwrap(), ok_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()]).status().unwrap();
+        assert!(st.success(), "cc link of >8 MiB staticlib failed: {st}");
+        let run = Command::new(&exe_path).status().unwrap();
+        assert!(run.success(), "linked >8 MiB staticlib binary failed: {run}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

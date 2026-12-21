@@ -213,6 +213,13 @@ pub struct ProcMacros {
     /// Symbols of the attribute macros' and the derives' names (a quick test before resolving a path).
     pub attr_names: FxSet<u32>,
     pub derive_names: FxSet<u32>,
+    /// Union of interned derive-helper attribute symbols declared by all `DERIVE` proc macros (`attributes(...)`).
+    pub helper_names: FxSet<u32>,
+    /// Per-derive interned helper attribute symbols: `(stub_crate_id, derive_name_sym) -> helper syms`.
+    pub(crate) decl_helpers: FxMap<(u16, u32), Vec<u32>>,
+    /// Derive-helper attribute symbols inherited by items whose `derives_before` already expanded and were stripped
+    /// ahead of an attribute macro (e.g. `#[derive(DeriveWhere)]` before `#[derive_where_visited]`).
+    pub(crate) item_helpers: FxMap<u32, Vec<u32>>,
     /// Statements and expressions in bodies an attribute macro stands on, found by the scan, not expanded yet: the
     /// body rounds expand them (`calls.rs`), before anything inside them.
     pub(crate) body_targets: FxSet<u32>,
@@ -248,10 +255,24 @@ impl ProcMacros {
             let s = syms.intern(src, d.name.as_bytes());
             self.decl_idx.entry((stub, s)).or_insert(idx);
             match d.kind {
-                ATTR => self.attr_names.insert(s),
-                DERIVE => self.derive_names.insert(s),
-                _ => true,
-            };
+                ATTR => {
+                    self.attr_names.insert(s);
+                }
+                DERIVE => {
+                    self.derive_names.insert(s);
+                    if !d.attrs.is_empty() {
+                        let hs = self.decl_helpers.entry((stub, s)).or_default();
+                        for a in &d.attrs {
+                            let h = syms.intern(src, a.as_bytes());
+                            self.helper_names.insert(h);
+                            if !hs.contains(&h) {
+                                hs.push(h);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -280,6 +301,9 @@ impl crate::driver::Expander {
             decl_idx: FxMap::default(),
             attr_names: FxSet::default(),
             derive_names: FxSet::default(),
+            helper_names: FxSet::default(),
+            decl_helpers: FxMap::default(),
+            item_helpers: FxMap::default(),
             body_targets: Default::default(),
             invocations: 0,
             hold: false,

@@ -127,7 +127,7 @@ impl Cx<'_> {
         use concorde_ty::consts::tk;
         if key.kind != crate::inst::kind::ITEM
             || !key.args.is_empty()
-            || !matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            || !matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
             || !matches!(self.tkind(t), tk::INT | tk::UINT | tk::BOOL | tk::CHAR)
         {
             return None;

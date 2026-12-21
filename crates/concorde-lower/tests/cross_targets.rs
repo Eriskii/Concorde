@@ -105,14 +105,19 @@ fn try_lower_source_with_kind(
 
     let all_defs: Vec<u32> = (0..p.sworld.defs.len() as u32)
         .filter(|&d| {
-            matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            (matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+                || (p.sworld.kind(d) == dk::FIELD && p.facts.krate.get(d as usize) == Some(&user_krate)))
                 && p.sworld.kind(p.sworld.parent(d)) != dk::FOREIGN_MOD
         })
         .collect();
     let roots: Vec<u32> = all_defs
         .iter()
         .copied()
-        .filter(|&d| p.sworld.gen_total[d as usize] == 0 && (!user_only_roots || p.facts.krate.get(d as usize) == Some(&user_krate)))
+        .filter(|&d| {
+            p.sworld.kind(d) != dk::FIELD
+                && p.sworld.gen_total[d as usize] == 0
+                && (!user_only_roots || p.facts.krate.get(d as usize) == Some(&user_krate))
+        })
         .collect();
 
     let batch = prep::prepare_batch(&mut world.ex, &refs, &dump, &mut bsrc, &p.facts, &p.sworld, &all_defs, threads)
@@ -1466,4 +1471,1445 @@ int main(int argc, char **argv) {
     let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(run.status.success(), "minijinja_env harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn offset_of_disambiguates_same_tail_types_across_modules_and_reexports() {
+    let src = r#"
+mod xcoff {
+    #[repr(C)]
+    pub struct AuxHeader64 {
+        pub pad: u32,
+        pub o_modtype: u16,
+    }
+}
+
+mod coff {
+    #[repr(C)]
+    pub struct AuxHeader64 {
+        pub o_modtype: u16,
+        pub pad: u32,
+    }
+}
+
+mod deep {
+    pub mod inner {
+        #[repr(C)]
+        pub struct AuxHeader64 {
+            pub a: u64,
+            pub o_modtype: u16,
+        }
+    }
+    pub use inner::AuxHeader64;
+}
+
+mod user {
+    pub fn via_super() -> usize {
+        core::mem::offset_of!(super::xcoff::AuxHeader64, o_modtype)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_offset_of_paths() -> usize {
+    let a = core::mem::offset_of!(crate::xcoff::AuxHeader64, o_modtype);
+    let b = core::mem::offset_of!(coff::AuxHeader64, o_modtype);
+    let c = core::mem::offset_of!(deep::AuxHeader64, o_modtype);
+    let d = user::via_super();
+    a * 1000 + b * 100 + c * 10 + d
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "offset_of_paths", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-offset-of-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("liboffset_of_paths.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit offset_of_paths cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    size_t (*test_offset_of_paths)(void) = dlsym(h, "test_offset_of_paths");
+    size_t got = test_offset_of_paths();
+    // a = 4, b = 0, c = 8, d = 4 -> 4084
+    if (got != 4084) { fprintf(stderr, "got %zu expected 4084\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "offset_of_paths harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn dyn_iterator_skip_scan_vtable_skips_unsatisfiable_tra_method_with_zero_stubs() {
+    let src = r#"
+fn make_iter(v: Vec<u32>) -> Box<dyn Iterator<Item = u32>> {
+    let base: Box<dyn Iterator<Item = u32>> = Box::new(v.into_iter());
+    let scanned = base.scan(0u32, |st, x| {
+        *st += x;
+        Some(*st)
+    });
+    Box::new(scanned.skip(1))
+}
+
+fn main() {
+    let total: u32 = make_iter(vec![1, 2, 3, 4]).sum();
+    std::hint::black_box(total);
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "dyn_skip_scan", true, CrateKind::Bin);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+}
+
+#[test]
+fn tait_generic_field_defined_and_atpit_lower_and_run_cleanly() {
+    let src = r#"
+#![feature(type_alias_impl_trait)]
+#![feature(impl_trait_in_assoc_type)]
+
+use std::marker::PhantomData;
+use std::mem::{MaybeUninit, transmute_copy};
+
+// 1. Generic TAIT (`rustc_middle/src/query/erase.rs:65`: `Erased<T: Erasable> = ErasedData<impl Copy>`).
+pub trait Erasable: Copy {
+    type Storage: Copy;
+}
+impl Erasable for u32 {
+    type Storage = [u8; 4];
+}
+impl Erasable for u64 {
+    type Storage = [u8; 8];
+}
+pub struct ErasedData<S: Copy> {
+    data: MaybeUninit<S>,
+    _marker: PhantomData<*const ()>,
+}
+pub type Erased<T: Erasable> = ErasedData<impl Copy>;
+
+#[define_opaque(Erased)]
+pub fn erase_val<T: Erasable>(v: T) -> Erased<T> {
+    ErasedData::<<T as Erasable>::Storage> {
+        data: unsafe { transmute_copy(&v) },
+        _marker: PhantomData,
+    }
+}
+
+#[define_opaque(Erased)]
+pub fn restore_val<T: Erasable>(e: Erased<T>) -> T {
+    let ErasedData { data, .. }: ErasedData<<T as Erasable>::Storage> = e;
+    unsafe { transmute_copy(&data) }
+}
+
+// 2. Field-defined TAIT (`rustc_data_structures/src/obligation_forest/mod.rs:316`).
+pub struct Forest<O> {
+    items: Vec<O>,
+    id_gen: IdGen,
+}
+mod helper {
+    use super::*;
+    pub(super) type IdGen = impl Iterator<Item = usize>;
+    impl<O> Forest<O> {
+        #[define_opaque(IdGen)]
+        pub fn new() -> Forest<O> {
+            Forest {
+                items: Vec::new(),
+                id_gen: (10usize..).map(|x| x * 2),
+            }
+        }
+    }
+}
+use helper::*;
+
+impl<O> Forest<O> {
+    pub fn next_id(&mut self, item: O) -> usize {
+        self.items.push(item);
+        self.id_gen.next().unwrap()
+    }
+}
+
+// 3. ATPIT (`rustc_mir_transform/src/coverage/graph.rs:353`, `rustc_codegen_llvm/src/llvm_util.rs:215`).
+struct Wrap<'a>(&'a [u32]);
+impl<'a> IntoIterator for Wrap<'a> {
+    type Item = u32;
+    type IntoIter = impl DoubleEndedIterator<Item = u32> + 'a;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().copied()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_tait_atpit() -> u64 {
+    let a = restore_val(erase_val(0x1234_5678u32)) as u64;
+    let b = restore_val(erase_val(100u64));
+    let mut f: Forest<u8> = Forest::new();
+    let id1 = f.next_id(1) as u64; // 20
+    let id2 = f.next_id(2) as u64; // 22
+    let mut rev_sum = 0u64;
+    for x in Wrap(&[1, 2, 3, 4]).into_iter().rev() {
+        rev_sum = rev_sum * 10 + x as u64; // 4321
+    }
+    a + b + id1 + id2 + rev_sum
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "tait_atpit", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-tait-atpit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libtait_atpit.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit tait_atpit cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*test_tait_atpit)(void) = dlsym(h, "test_tait_atpit");
+    uint64_t got = test_tait_atpit();
+    uint64_t want = 0x12345678ULL + 100ULL + 20ULL + 22ULL + 4321ULL;
+    if (got != want) { fprintf(stderr, "got %llu expected %llu\n", got, want); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "tait_atpit harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn extern_type_unsized_struct_raw_list_lowers_and_runs_cleanly() {
+    let src = r#"
+#![feature(extern_types)]
+
+use core::ops::Deref;
+use core::ptr;
+use core::slice;
+
+unsafe extern "C" {
+    type ExternTy;
+}
+
+#[repr(C)]
+struct ListSkeleton<H, T> {
+    header: H,
+    len: usize,
+    data: [T; 0],
+}
+
+#[repr(C)]
+pub struct RawList<H, T> {
+    skel: ListSkeleton<H, T>,
+    _extern_ty: ExternTy,
+}
+
+#[repr(C)]
+struct WrapRaw<H, T> {
+    prefix: u64,
+    inner: RawList<H, T>,
+}
+
+impl<H, T> Deref for RawList<H, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        let data_ptr = (&raw const self.skel.data).cast::<T>();
+        unsafe { slice::from_raw_parts(data_ptr, self.skel.len) }
+    }
+}
+
+impl<T> RawList<(), T> {
+    fn empty<'a>() -> &'a Self {
+        #[repr(align(64))]
+        struct MaxAlign;
+        static EMPTY: ListSkeleton<(), MaxAlign> = ListSkeleton { header: (), len: 0, data: [] };
+        unsafe { &*((&raw const EMPTY) as *const RawList<(), T>) }
+    }
+}
+
+impl<H, T: Copy> RawList<H, T> {
+    unsafe fn init_in<'a>(buf: *mut u8, header: H, elems: &[T]) -> &'a Self {
+        let mem = buf as *mut RawList<H, T>;
+        unsafe {
+            (&raw mut (*mem).skel.header).write(header);
+            (&raw mut (*mem).skel.len).write(elems.len());
+            let data = (&raw mut (*mem).skel.data).cast::<T>();
+            ptr::copy_nonoverlapping(elems.as_ptr(), data, elems.len());
+            &*mem
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_extern_raw_list() -> u64 {
+    assert_eq!(core::mem::size_of::<&ExternTy>(), 8);
+    assert_eq!(core::mem::size_of::<&RawList<(), u32>>(), 8);
+    assert_eq!(core::mem::size_of::<*mut RawList<u64, u32>>(), 8);
+    assert_eq!(core::mem::size_of::<&WrapRaw<u64, u32>>(), 8);
+
+    let empty = RawList::<(), u32>::empty();
+    assert_eq!(empty.len(), 0);
+    assert!(ptr::eq(empty, RawList::<(), u32>::empty()));
+
+    let mut backing1 = [0u64; 16];
+    let list1 = unsafe { RawList::<(), u32>::init_in(backing1.as_mut_ptr().cast::<u8>(), (), &[10, 20, 30, 40]) };
+    assert!(!ptr::eq(empty, list1));
+    assert_eq!(list1.len(), 4);
+
+    let mut backing2 = [0u64; 16];
+    let list2 = unsafe { RawList::<u64, u32>::init_in(backing2.as_mut_ptr().cast::<u8>(), 700, &[1, 2, 3]) };
+    assert_eq!(list2.skel.header, 700);
+
+    let mut sum = list2.skel.header;
+    for &x in &**list1 {
+        sum += x as u64;
+    }
+    for &x in &**list2 {
+        sum += x as u64;
+    }
+    sum
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "extern_raw_list", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-extern-raw-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libextern_raw_list.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit extern_raw_list cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*test_extern_raw_list)(void) = dlsym(h, "test_extern_raw_list");
+    uint64_t got = test_extern_raw_list();
+    uint64_t want = 700ULL + 10ULL + 20ULL + 30ULL + 40ULL + 1ULL + 2ULL + 3ULL;
+    if (got != want) { fprintf(stderr, "got %llu expected %llu\n", got, want); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "extern_raw_list harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn closure_double_mut_ref_dyn_fn_mut_callee_lowers_and_runs_cleanly() {
+    // Mirrors `rustc_middle/src/ty/print/pretty.rs:2712,2747-2768`: `self.name` is `&mut dyn FnMut(...)`,
+    // `let name = &mut self.name;` has type `&mut &mut dyn FnMut(...)`, and an inner closure calls `name(...)`,
+    // which edition 2021 disjoint capture records as `**name` (`[Deref, Deref]`).
+    let src = r#"
+struct Folder<'a> {
+    offset: u64,
+    name: &'a mut (dyn FnMut(u64, u64) -> u64 + 'a),
+}
+
+fn call_once_fn<F: FnOnce() -> u64>(f: F) -> u64 {
+    f()
+}
+
+impl<'a> Folder<'a> {
+    fn fold_one(&mut self, x: u64) -> u64 {
+        let name = &mut self.name;
+        let off = self.offset;
+        let a = call_once_fn(|| name(x, off));
+        let b = call_once_fn(|| name(x + 1, off));
+        a + b
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_double_ref_callee() -> u64 {
+    let mut calls = 0u64;
+    let mut cb = |x: u64, off: u64| -> u64 {
+        calls += 1;
+        x * 10 + off + calls
+    };
+    let mut folder = Folder { offset: 5, name: &mut cb };
+    let r = folder.fold_one(3); // (30 + 5 + 1) + (40 + 5 + 2) = 36 + 47 = 83
+    r * 10 + calls // 832
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "double_ref_callee", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-double-ref-callee-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libdouble_ref_callee.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit double_ref_callee cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_double_ref_callee");
+    uint64_t got = f();
+    if (got != 832ULL) { fprintf(stderr, "got %llu expected 832\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "double_ref_callee harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn coro_loop_if_let_conditional_move_drop_flag_narrows_cleanly() {
+    // Mirrors `isahc-2.0.2/src/redirect.rs:71-156`: inside an `async` loop, an `if let Some(val)` binding that
+    // needs drop is conditionally moved in the body; after `pop_scope()`'s `drop_ent` ends its storage and loops
+    // back, the next iteration's `None` path must know the drop flag is 0 (via `OP_JMPZ` narrowing in `coro_live`).
+    let src = r#"
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+struct YieldOnce(bool);
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            Poll::Pending
+        }
+    }
+}
+
+struct DropCount<'a>(u64, &'a mut u64);
+impl Drop for DropCount<'_> {
+    fn drop(&mut self) {
+        *self.1 += self.0;
+    }
+}
+
+fn run_coro(drops: &mut u64) -> u64 {
+    let mut fut = async move {
+        let mut step = 0u64;
+        let mut kept = 0u64;
+        loop {
+            YieldOnce(false).await;
+            step += 1;
+            let opt = if step <= 2 { Some(DropCount(step * 10, &mut *drops)) } else { None };
+            if let Some(item) = opt {
+                if step == 1 {
+                    kept += item.0;
+                    core::mem::forget(item);
+                }
+            } else {
+                return kept + step;
+            }
+        }
+    };
+    fn noop(_: *const ()) {}
+    fn clone_w(p: *const ()) -> RawWaker { RawWaker::new(p, &VT) }
+    static VT: RawWakerVTable = RawWakerVTable::new(clone_w, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
+    loop {
+        if let Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_coro_if_let_loop() -> u64 {
+    let mut drops = 0u64;
+    let res = run_coro(&mut drops); // kept=10 (forgotten), step=2 dropped (+20), step=3 returns 10+3=13
+    res * 100 + drops // 1320
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "coro_if_let_loop", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-coro-if-let-loop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libcoro_if_let_loop.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit coro_if_let_loop cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_coro_if_let_loop");
+    uint64_t got = f();
+    if (got != 1320ULL) { fprintf(stderr, "got %llu expected 1320\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "coro_if_let_loop harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn offset_of_disambiguates_imported_generic_arg_via_module_scope() {
+    // Mirrors `rustc_codegen_ssa/src/back/symbol_edit.rs:12,37`: `use object::{Endianness, elf};`
+    // `mem::offset_of!(elf::Sym64<Endianness>, st_other)` when another module/crate also defines `Endianness`.
+    let src = r#"
+mod obj {
+    #[repr(C)]
+    pub struct Endianness(pub u16);
+
+    pub mod elf {
+        #[repr(C)]
+        pub struct Sym64<E> {
+            pub tag: E,
+            pub st_other: u64,
+        }
+    }
+}
+
+mod gimli {
+    #[repr(C)]
+    pub struct Endianness(pub [u64; 2]);
+}
+
+mod user {
+    use super::gimli::Endianness as WideEnd;
+    use super::obj::{Endianness, elf};
+
+    pub fn offsets() -> u64 {
+        let a = core::mem::offset_of!(elf::Sym64<Endianness>, st_other) as u64; // 8 (u16 padded to align 8)
+        let b = core::mem::offset_of!(elf::Sym64<WideEnd>, st_other) as u64; // 16 ([u64; 2] = 16 bytes)
+        a * 100 + b
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_offset_of_scope() -> u64 {
+    user::offsets() // 816
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "offset_of_scope", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-offset-of-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("liboffset_of_scope.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit offset_of_scope cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_offset_of_scope");
+    uint64_t got = f();
+    if (got != 816ULL) { fprintf(stderr, "got %llu expected 816\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "offset_of_scope harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn array_tuple_identity_cast_and_never_cast_lower_and_run_cleanly() {
+    // Mirrors `http-0.2.12/src/header/value.rs:88` (`([] as [u8; 0])[0]`) plus `[1, 2] as [u8; 2]`,
+    // `(1, 2) as (u8, u16)`, and diverging `(!) as [u8; 0]`.
+    let src = r#"
+const fn check_ascii(src: &'static str) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 32 {
+            let _ = ([] as [u8; 0])[0];
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn diverge_cast(flag: bool) -> u64 {
+    if flag {
+        let _ = (return 100) as [u8; 0];
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_array_tuple_cast() -> u64 {
+    const N: usize = check_ascii("hello");
+    let a = [1, 2] as [u8; 2];
+    let t = (3, 4) as (u8, u16);
+    N as u64 + a[0] as u64 + a[1] as u64 + t.0 as u64 + t.1 as u64 + diverge_cast(true) + check_ascii("ok") as u64
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "array_tuple_cast", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-array-tuple-cast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libarray_tuple_cast.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit array_tuple_cast cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_array_tuple_cast");
+    uint64_t got = f();
+    if (got != 117ULL) { fprintf(stderr, "got %llu expected 117\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "array_tuple_cast harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn coro_loop_match_pat_or_binding_no_dead_fallthrough() {
+    // Mirrors `rustc_hir_analysis/src/collect/resolve_bound_vars.rs:2406-2479`: inside a coroutine `loop`,
+    // matching a multi-variant enum with a 7-alternative `PAT_OR` that binds `s` across a suspension point
+    // must not leave an unreachable `sel != last` edge into `end` where `s`'s coroutine object stays dead.
+    let src = r#"
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+struct YieldOnce(bool);
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending }
+    }
+}
+
+enum Scope<'a> {
+    Binder { s: &'a Scope<'a>, v: u64 },
+    Body { s: &'a Scope<'a>, _x: u64 },
+    Obj { s: &'a Scope<'a> },
+    Super { s: &'a Scope<'a> },
+    Trait { s: &'a Scope<'a> },
+    Late { s: &'a Scope<'a> },
+    Opaque { s: &'a Scope<'a> },
+    Root(u64),
+}
+
+fn walk_scopes(start: &Scope<'_>) -> u64 {
+    let mut fut = async move {
+        let mut scope = start;
+        let mut acc = 0u64;
+        loop {
+            if let Scope::Binder { v, .. } = *scope {
+                YieldOnce(false).await;
+                acc += v;
+            }
+            match *scope {
+                Scope::Binder { s, .. }
+                | Scope::Body { s, .. }
+                | Scope::Obj { s }
+                | Scope::Super { s }
+                | Scope::Trait { s }
+                | Scope::Late { s }
+                | Scope::Opaque { s } => {
+                    scope = s;
+                }
+                Scope::Root(v) => {
+                    acc += v;
+                    break;
+                }
+            }
+        }
+        acc
+    };
+    fn noop(_: *const ()) {}
+    fn clone_w(p: *const ()) -> RawWaker { RawWaker::new(p, &VT) }
+    static VT: RawWakerVTable = RawWakerVTable::new(clone_w, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
+    loop {
+        if let Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_coro_pat_or_loop() -> u64 {
+    let r = Scope::Root(7);
+    let s1 = Scope::Opaque { s: &r };
+    let s2 = Scope::Binder { s: &s1, v: 30 };
+    let s3 = Scope::Body { s: &s2, _x: 1 };
+    let s4 = Scope::Binder { s: &s3, v: 400 };
+    walk_scopes(&s4) // 437
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "coro_pat_or_loop", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-coro-pat-or-loop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libcoro_pat_or_loop.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit coro_pat_or_loop cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_coro_pat_or_loop");
+    uint64_t got = f();
+    if (got != 437ULL) { fprintf(stderr, "got %llu expected 437\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "coro_pat_or_loop harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn closure_shorthand_field_init_deref_coercion_captures_cleanly() {
+    // Mirrors `fancy-regex-0.16.2/src/lib.rs:1426-1438`: `match &self.inner { Wrap { text, .. } => ... }`
+    // binds `text: &&str`; inside `.map(|span| Match { text, start, end })`, shorthand `E_FIELD_INIT` `text`
+    // has `ty[n] = &str` (coerced field type) while local `text` has `ty[d] = &&str` and `[Deref, Deref, Borrow]`.
+    let src = r#"
+struct Match<'t> {
+    text: &'t str,
+    start: usize,
+    end: usize,
+}
+
+enum CapturesImpl<'t> {
+    Wrap { text: &'t str, span: Option<(usize, usize)> },
+    Empty,
+}
+
+struct Captures<'t> {
+    inner: CapturesImpl<'t>,
+}
+
+impl<'t> Captures<'t> {
+    fn get(&self) -> Option<Match<'t>> {
+        match &self.inner {
+            CapturesImpl::Wrap { text, span } => {
+                span.map(|(start, end)| Match { text, start, end })
+            }
+            CapturesImpl::Empty => None,
+        }
+    }
+
+    fn get_move(&self) -> Option<Match<'t>> {
+        match &self.inner {
+            CapturesImpl::Wrap { text, span } => {
+                span.map(move |(start, end)| Match { text, start, end })
+            }
+            CapturesImpl::Empty => None,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_shorthand_field_capture() -> u64 {
+    let c = Captures {
+        inner: CapturesImpl::Wrap { text: "hello world", span: Some((6, 11)) },
+    };
+    let m1 = c.get().unwrap();
+    let m2 = c.get_move().unwrap();
+    let s1 = &m1.text[m1.start..m1.end];
+    let s2 = &m2.text[m2.start..m2.end];
+    assert_eq!(s1, "world");
+    assert_eq!(s2, "world");
+    (s1.len() as u64) * 100 + (m1.start as u64) * 10 + (m2.end as u64) // 571
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "shorthand_field_cap", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-shorthand-field-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libshorthand_field_cap.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit shorthand_field_cap cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_shorthand_field_capture");
+    uint64_t got = f();
+    if (got != 571ULL) { fprintf(stderr, "got %llu expected 571\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "shorthand_field_cap harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn rvalue_promotion_enum_active_variant_cow_none_and_non_promotable_drop_cell() {
+    // Mirrors `rustc_target::spec::base::apple::base` (`cvs!["unix"]` = `Cow::Borrowed(&[Cow::Borrowed("unix")])`)
+    // plus `&None::<String>`, `&None::<Cell<u32>>`, and verifies `&Some(Cell::new(0))` / `&HasDrop(0)` stay non-promoted.
+    let src = r#"
+use std::borrow::Cow;
+use std::cell::Cell;
+
+#[inline(never)]
+fn make_families() -> Cow<'static, [Cow<'static, str>]> {
+    Cow::Borrowed(&[Cow::Borrowed("unix"), Cow::Borrowed("darwin")])
+}
+
+#[inline(never)]
+fn make_none_string() -> &'static Option<String> {
+    &None
+}
+
+#[inline(never)]
+fn make_none_cell() -> &'static Option<Cell<u32>> {
+    &None
+}
+
+#[inline(never)]
+fn clobber_stack() -> u64 {
+    let mut buf = [0xAA55_AA55_AA55_AA55u64; 128];
+    let p = core::hint::black_box(buf.as_mut_ptr());
+    unsafe { core::ptr::read_volatile(p.add(63)) & 1 }
+}
+
+struct HasDrop(u32, &'static Cell<u32>);
+impl Drop for HasDrop {
+    fn drop(&mut self) {
+        self.1.set(self.1.get() + self.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_enum_rvalue_promotion() -> u64 {
+    let f = make_families();
+    let ns = make_none_string();
+    let nc = make_none_cell();
+    let cl = clobber_stack();
+    assert_eq!(&*f[0], "unix");
+    assert_eq!(&*f[1], "darwin");
+    assert!(ns.is_none());
+    assert!(nc.is_none());
+
+    // Non-promotable interior-mutability: two calls to `&Some(Cell::new(0))` must NOT alias a shared static.
+    let mut a = 0u32;
+    for i in 0..2u32 {
+        let r = &Some(Cell::new(10));
+        let c = r.as_ref().unwrap();
+        c.set(c.get() + i + 1);
+        a += c.get(); // 11 + 12 = 23 (would be 11 + 13 = 24 if wrongly promoted!)
+    }
+
+    // Non-promotable `impl Drop`: `&HasDrop(5, ...)` MUST still run its destructor at end of statement!
+    let drop_sum = Cell::new(0u32);
+    let drop_ref: &'static Cell<u32> = unsafe { &*(&drop_sum as *const Cell<u32>) };
+    {
+        let _r = &HasDrop(5, drop_ref);
+    }
+    assert_eq!(drop_sum.get(), 5);
+
+    (f[0].len() as u64) * 1000 + (f[1].len() as u64) * 100 + (a as u64) + (drop_sum.get() as u64) + cl // 4629
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "enum_rvalue_promo", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-enum-rvalue-promo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libenum_rvalue_promo.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit enum_rvalue_promo cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_enum_rvalue_promotion");
+    uint64_t got = f();
+    if (got != 4629ULL) { fprintf(stderr, "got %llu expected 4629\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "enum_rvalue_promo harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn coro_loop_if_let_chain_and_while_let_chain_drop_order() {
+    // Mirrors `makima-store-remote/src/client.rs:371-405`: inside an Edition 2024 `async` loop,
+    // `if let Some(found) = rediscover() && found != *endpoint { *endpoint = found; }` has two failure
+    // edges (before `found` is bound vs after `found` is bound); per-clause failure ladders keep `found`
+    // out of the `None` edge and preserve exact reverse creation drop order across multi-clause `&&` chains.
+    let src = r#"
+use core::cell::RefCell;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+struct YieldOnce(bool);
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Endpoint {
+    url: String,
+    token: String,
+}
+
+struct Track<'a>(u32, &'a RefCell<Vec<u32>>);
+impl Drop for Track<'_> {
+    fn drop(&mut self) {
+        self.1.borrow_mut().push(self.0);
+    }
+}
+
+fn block_on<F: Future>(mut fut: F) -> F::Output {
+    fn noop(_: *const ()) {}
+    fn clone_w(p: *const ()) -> RawWaker { RawWaker::new(p, &VT) }
+    static VT: RawWakerVTable = RawWakerVTable::new(clone_w, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
+    loop {
+        if let Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+async fn reconnect_loop(endpoint: &mut Endpoint) -> u64 {
+    let mut step = 0u64;
+    let mut updates = 0u64;
+    loop {
+        step += 1;
+        let rediscover = |s: u64| -> Option<Endpoint> {
+            match s {
+                1 => Some(Endpoint { url: String::from("a"), token: String::from("1") }),
+                2 => None,
+                3 => Some(Endpoint { url: String::from("a"), token: String::from("1") }), // equal -> fails 2nd clause
+                4 => Some(Endpoint { url: String::from("b"), token: String::from("2") }), // diff -> moves `found`
+                _ => None,
+            }
+        };
+        if let Some(found) = rediscover(step)
+            && found != *endpoint
+        {
+            *endpoint = found;
+            updates += 1;
+        }
+        YieldOnce(false).await;
+        if step >= 5 {
+            return updates * 10 + endpoint.url.len() as u64;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_coro_let_chain() -> u64 {
+    let mut ep = Endpoint { url: String::from("init"), token: String::from("0") };
+    let r = block_on(reconnect_loop(&mut ep)); // updates=2 (steps 1,4), url="b" (len 1) -> 21
+    assert_eq!(ep.url, "b");
+    assert_eq!(ep.token, "2");
+
+    // Verify exact reverse creation drop order on a 3-clause `if let` chain failing at clause 3:
+    let log = RefCell::new(Vec::new());
+    let mk = |id: u32, ok: bool| -> (Track<'_>, Option<Track<'_>>) {
+        (Track(id, &log), if ok { Some(Track(id + 1, &log)) } else { None })
+    };
+    if let (_, Some(a)) = mk(10, true)
+        && let (_, Some(b)) = mk(20, true)
+        && a.0 == 999
+    {
+        let _ = b.0;
+    }
+    // Clause 3 fails: drop order must be b(21), temp2(20), a(11), temp1(10)!
+    assert_eq!(*log.borrow(), vec![21, 20, 11, 10]);
+
+    r * 100 + (log.borrow().len() as u64) // 2104
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "coro_let_chain", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-coro-let-chain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libcoro_let_chain.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit coro_let_chain cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_coro_let_chain");
+    uint64_t got = f();
+    if (got != 2104ULL) { fprintf(stderr, "got %llu expected 2104\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "coro_let_chain harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn default_field_values_const_fn_vec_generic_and_enum_lower_and_run_cleanly() {
+    let src = r#"
+#![feature(default_field_values)]
+use std::marker::PhantomData;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Token {
+    kind: u16,
+    span: u32,
+}
+
+impl Token {
+    const fn dummy() -> Self {
+        Self { kind: 7, span: 19 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Allowed,
+    Forbidden,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ParserLike {
+    id: u64,
+    token: Token = Token::dummy(),
+    prev: Option<u64> = None,
+    items: Vec<u32> = Vec::new(),
+    recovery: Recovery = Recovery::Allowed,
+    count: u32 = 42,
+    marker: PhantomData<u8> = PhantomData,
+}
+
+struct Gen<T> {
+    x: T,
+    opt: Option<T> = None,
+    items: Vec<T> = Vec::new(),
+    tag: u32 = 17,
+}
+
+struct Pair {
+    a: u32,
+    b: u32 = 13,
+}
+
+const CONST_PAIR: Pair = Pair { a: 5, .. };
+
+enum Ev<T> {
+    V { x: T, tag: u32 = 77 },
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_default_field_values() -> u64 {
+    let mut p1 = ParserLike { id: 3, .. };
+    let mut p2 = ParserLike { id: 4, count: 99, .. };
+    assert_eq!(p1.token.kind, 7);
+    assert_eq!(p1.token.span, 19);
+    assert_eq!(p1.prev, None);
+    assert!(p1.items.is_empty());
+    assert!(p1.recovery == Recovery::Allowed);
+    assert_eq!(p1.count, 42);
+    assert_eq!(p2.count, 99);
+    assert!(p2.recovery == Recovery::Allowed);
+
+    // Mutate each instance's default-initialized `Vec` independently (zero aliasing / clean drop).
+    p1.items.push(10);
+    p2.items.push(20);
+    p2.items.push(30);
+    assert_eq!(p1.items, vec![10]);
+    assert_eq!(p2.items, vec![20, 30]);
+
+    let mut g = Gen { x: 100u64, .. };
+    assert_eq!(g.opt, None);
+    assert_eq!(g.tag, 17);
+    g.items.push(g.x + 1);
+    assert_eq!(g.items, vec![101]);
+
+    assert_eq!(CONST_PAIR.a, 5);
+    assert_eq!(CONST_PAIR.b, 13);
+
+    let ev = Ev::V { x: 11u32, .. };
+    let ev_sum = match ev {
+        Ev::V { x, tag } => (x + tag) as u64,
+    };
+    assert_eq!(ev_sum, 88);
+
+    // Verify all-explicit with trailing `..` too.
+    let p3 = ParserLike {
+        id: 5,
+        token: Token { kind: 1, span: 2 },
+        prev: Some(9),
+        items: vec![1],
+        recovery: Recovery::Forbidden,
+        count: 6,
+        marker: PhantomData,
+        ..
+    };
+    assert_eq!(p3.prev, Some(9));
+    assert_eq!(p3.count, 6);
+
+    (p1.count as u64) + (p2.count as u64) + g.items[0] + (CONST_PAIR.b as u64) + ev_sum // 42+99+101+13+88 = 343
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "default_field_values", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-default-field-values-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libdefault_field_values.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit default_field_values cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_default_field_values");
+    uint64_t got = f();
+    if (got != 343ULL) { fprintf(stderr, "got %llu expected 343\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "default_field_values harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn cond_jump_overloaded_not_ref_bool_and_custom_not_lower_and_run_cleanly() {
+    let src = r#"
+struct Inv(bool);
+
+impl core::ops::Not for Inv {
+    type Output = bool;
+    fn not(self) -> bool {
+        !self.0
+    }
+}
+
+#[repr(align(8))]
+struct Wrap {
+    _tag: u8,
+    flag_false: bool,
+    _pad: u8,
+    flag_true: bool,
+}
+
+enum PassMode {
+    Direct,
+    Indirect { extra: u8, on_stack: bool },
+}
+
+const REF_FALSE: &bool = &false;
+const REF_TRUE: &bool = &true;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_cond_jump_not() -> u64 {
+    // `&bool` at an odd stack address: low byte of pointer is always non-zero,
+    // so branching on the raw pointer instead of calling `<&bool as Not>::not` fails.
+    let w = Wrap { _tag: 4, flag_false: false, _pad: 9, flag_true: true };
+    let rf: &bool = &w.flag_false;
+    let rt: &bool = &w.flag_true;
+    assert!(!rf);
+    assert!(!!rt);
+    if !rt {
+        panic!("!rt must be false");
+    }
+
+    // Exact `rustc_codegen_llvm/src/abi.rs:496` match-ergonomics pattern (`on_stack: &bool`).
+    let m1 = PassMode::Indirect { extra: 1, on_stack: false };
+    let m2 = PassMode::Indirect { extra: 2, on_stack: true };
+    let mut acc = 0u64;
+    match &m1 {
+        PassMode::Indirect { on_stack, .. } => {
+            assert!(!on_stack);
+            if !on_stack {
+                acc += 10;
+            }
+        }
+        PassMode::Direct => panic!("unexpected"),
+    }
+    match &m2 {
+        PassMode::Indirect { on_stack, .. } => {
+            if !on_stack {
+                panic!("!(&true) must be false");
+            }
+            if !!on_stack {
+                acc += 20;
+            }
+        }
+        PassMode::Direct => panic!("unexpected"),
+    }
+
+    // Custom `impl Not<Output = bool>` in `assert!`, `if`, `&&`, and `while`.
+    assert!(!Inv(false));
+    if !Inv(true) {
+        panic!("!Inv(true) must be false");
+    }
+    if !Inv(false) && !rf && !REF_FALSE {
+        acc += 30;
+    }
+    if !REF_TRUE {
+        panic!("!REF_TRUE must be false");
+    }
+    let mut n = 0u64;
+    while !Inv(n >= 3) {
+        n += 1;
+    }
+    acc + n // 63
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "cond_jump_not", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-cond-jump-not-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libcond_jump_not.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit cond_jump_not cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_cond_jump_not");
+    uint64_t got = f();
+    if (got != 63ULL) { fprintf(stderr, "got %llu expected 63\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "cond_jump_not harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn diverging_call_in_sret_tuple_arm_never_pushes_sret() {
+    let src = r#"
+struct Big([u64; 8]);
+
+#[inline(never)]
+fn my_exit(code: i32) -> ! {
+    std::process::exit(code);
+}
+
+#[inline(never)]
+fn dispatch(x: Result<Option<i32>, i32>) -> (Big, Big) {
+    match x {
+        Ok(Some(code)) => my_exit(code),
+        Ok(None) => (Big([1; 8]), Big([2; 8])),
+        Err(e) => {
+            std::process::exit(e);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_dispatch_normal() -> u64 {
+    let (a, b) = dispatch(Ok(None));
+    a.0[0] + b.0[7] // 3
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_dispatch_exit(code: i32) -> u64 {
+    let (a, _) = dispatch(Ok(Some(code)));
+    a.0[0]
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "diverging_sret_tuple", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+    let dir = std::env::temp_dir().join(format!("concorde-diverging-sret-tuple-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libdiverging_sret_tuple.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit diverging_sret_tuple cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*fn_norm)(void) = dlsym(h, "test_dispatch_normal");
+    uint64_t (*fn_exit)(int32_t) = dlsym(h, "test_dispatch_exit");
+    uint64_t got = fn_norm();
+    if (got != 3ULL) { fprintf(stderr, "normal got %llu expected 3\n", got); return 2; }
+    int32_t code = atoi(argv[2]);
+    fn_exit(code);
+    return 99;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    // Verify `my_exit(0)` exits with exact 0 (not low byte of stack sret) AND `my_exit(42)` exits with exact 42.
+    let run0 = std::process::Command::new(&exe_path).args([dylib.to_str().unwrap(), "0"]).output().expect("run 0");
+    let run42 = std::process::Command::new(&exe_path).args([dylib.to_str().unwrap(), "42"]).output().expect("run 42");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(run0.status.code(), Some(0), "exit(0) failed: {}", String::from_utf8_lossy(&run0.stderr));
+    assert_eq!(run42.status.code(), Some(42), "exit(42) failed: {}", String::from_utf8_lossy(&run42.stderr));
 }

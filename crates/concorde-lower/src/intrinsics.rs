@@ -46,7 +46,7 @@ impl Fx<'_, '_, '_> {
         // always `None`).
         let lid = self.cx.ent(u)[1];
         let autos = !self.cx.list(lid)[concorde_ty::solve_cpu::tcx::dyn_parts(&self.cx.list(lid)).autos].is_empty();
-        if !self.cx.is_unsized(t) && !autos && self.cx.implements_dyn_reflect(t, u) {
+        if !self.cx.is_unsized(t) && !self.cx.foreign_tail(t) && !autos && self.cx.implements_dyn_reflect(t, u) {
             let off = self.cx.vtable(self.b.m, t, u)?;
             self.b.global_addr(p, false, off);
         } else {

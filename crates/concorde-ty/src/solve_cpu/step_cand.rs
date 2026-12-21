@@ -148,10 +148,14 @@ impl Solver<'_> {
                 w.st = st;
             }
             CandKind::Builtin => {
-                let lkind = self.w.lk(tr);
-                match self.builtin_cand(lkind, &goal) {
-                    Some(o) => w.obls = o,
-                    None => return Err(Answer::of(Status::No)),
+                if self.w.kind(tr) == concorde_resolve::consts::dk::TRAIT_ALIAS {
+                    w.obls = self.trait_alias_obls(tr, &goal);
+                } else {
+                    let lkind = self.w.lk(tr);
+                    match self.builtin_cand(lkind, &goal) {
+                        Some(o) => w.obls = o,
+                        None => return Err(Answer::of(Status::No)),
+                    }
                 }
                 w.st.ivar = vec![UNSET; ng as usize];
             }
@@ -392,15 +396,14 @@ impl Solver<'_> {
         }
     }
 
-    /// Whether `a` is a rigid projection (rooted at a type parameter, no inference variable) and `b` a type of another
-    /// head (not an alias, a variable or an error).
+    /// Whether `a` is an unnormalized rigid projection (no inference variable, survived `NORM`) and `b` a type of
+    /// another non-alias head.
     fn rigid_against_other(&self, a: u32, b: u32) -> bool {
         if a == UNSET || b == UNSET || a == 0 || b == 0 || (a | b) & CONST_TAG != 0 {
             return false;
         }
         self.tcx.kind(a) == tk::ALIAS_PROJ
             && self.tcx.flags(a) & tf::HAS_INFER == 0
-            && self.rooted_at_param(a)
             && !matches!(
                 self.tcx.kind(b),
                 tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE | tk::INFER | tk::ERROR
@@ -519,6 +522,7 @@ impl Solver<'_> {
             }
             Obl::Eq(l, r) => {
                 let mut side = [l, r];
+                let mut ambig = false;
                 for s in 0..2 {
                     side[s] = self.resolved(w, side[s]);
                     if side[s] & CONST_TAG == 0 && self.tcx.flags(side[s]) & tf::HAS_PROJ != 0 {
@@ -530,19 +534,41 @@ impl Solver<'_> {
                             Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => {
                                 side[s] = self.tcx.uncanon(a.term, &vars)
                             }
+                            Some((_, a)) if a.status == Status::Ambig => {
+                                if self.tcx.flags(side[s]) & tf::HAS_INFER == 0 {
+                                    ambig = true;
+                                }
+                            }
                             Some(_) => return OblRes::Fail(Answer::err(Why::Child)),
                         }
                     }
+                }
+                if ambig {
+                    return OblRes::Stuck;
                 }
                 let (a, b) = (self.resolved(w, side[0]), self.resolved(w, side[1]));
                 let before = w.st.deferred.len();
                 if !unify_tgt(&self.tcx, a, b, &mut w.st) {
                     return OblRes::Fail(Answer::of(Status::No));
                 }
-                // A rigid param-rooted projection vs a concrete head is a mismatch (not an unnormalized match).
+                // Re-queue deferred projections whose inference vars were bound by `unify_tgt` above so they normalize
+                // before checking rigidity; reject rigid projections matched against another concrete/param head.
                 for k in before..w.st.deferred.len() {
-                    let (x, y, _) = w.st.deferred[k];
-                    let (x, y) = (self.resolved(w, x), self.resolved(w, y));
+                    let (dx, dy, _) = w.st.deferred[k];
+                    let (x, y) = (self.resolved(w, dx), self.resolved(w, dy));
+                    let gained_binding = |orig: u32, res: u32| {
+                        orig != res
+                            && orig & CONST_TAG == 0
+                            && self.tcx.flags(orig) & tf::HAS_INFER != 0
+                            && res & CONST_TAG == 0
+                            && self.tcx.flags(res) & tf::HAS_PROJ != 0
+                    };
+                    if gained_binding(dx, x) || gained_binding(dy, y) {
+                        w.obls.push(Obl::Eq(x, y));
+                        w.done.push(false);
+                        w.last.push([None, None]);
+                        continue;
+                    }
                     if self.rigid_against_other(x, y) || self.rigid_against_other(y, x) {
                         return OblRes::Fail(Answer::of(Status::No));
                     }
@@ -708,5 +734,276 @@ mod tests {
         let sol_ok = s.eval(5, &[vec_u8, u8_ty, into_iter_u8_global], 0);
         assert_eq!(sol_ok.ans.status, Status::Ok);
         assert_eq!(sol_ok.ans.rec, 2);
+    }
+
+    #[test]
+    fn rigid_concrete_projection_env_clause_does_not_match_unrelated_adt() {
+        // Reproduces `rustc_middle/src/ty/codec.rs`: a concrete projection env clause
+        // (`<TyCtxt as Interner>::IntoIter: Iterator<Item = GenericArg>`) that stays rigid after `NORM` must NOT
+        // satisfy `Obl::Eq(..., Range<usize>)` and hijack `<Range<usize> as Iterator>::Item`.
+        let mut tcx = tcx();
+        let usize_ty = ty::UINT0 + 5;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let tcx_adt = tcx.adt(5, &[]);
+        let range_p0 = tcx.adt(6, &[p0]);
+        let range_usize = tcx.adt(6, &[usize_ty]);
+        let gen_arg = tcx.adt(7, &[]);
+        let tcx_into_iter = tcx.alias(4, &[tcx_adt]);
+        let tref_range_p0 = tcx.intern_list(&[range_p0]);
+        let cl_tcx_int = tcx.intern_list(&[tcx_adt]);
+        let cl_tcx_iter = tcx.intern_list(&[tcx_into_iter]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),      // 1: Iterator
+                (dk::ASSOC_TY, 1, 2),   // 2: Iterator::Item
+                (dk::TRAIT, 0, 3),      // 3: Interner
+                (dk::ASSOC_TY, 3, 4),   // 4: Interner::IntoIter
+                (dk::STRUCT, 0, 5),     // 5: TyCtxt
+                (dk::STRUCT, 0, 6),     // 6: Range<A>
+                (dk::STRUCT, 0, 7),     // 7: GenericArg
+                (dk::IMPL, 0, 8),       // 8: impl<A> Iterator for Range<A> { type Item = A; }
+                (dk::ASSOC_TY, 8, 9),   // 9: <Range<A> as Iterator>::Item = A
+            ],
+            &[0, 1, 1, 1, 1, 0, 1, 0, 1, 1],
+        );
+        wb.imp(imp(&tcx, 8, 1, range_p0, tref_range_p0, 0));
+        wb.w.ty_of[9] = p0;
+        wb.w.assoc.insert((8, 2), 9);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 3, args: cl_tcx_int },
+            Clause::Trait { trait_def: 1, args: cl_tcx_iter },
+            Clause::Proj { item: 2, args: cl_tcx_iter, term: gen_arg },
+        ]);
+        let sol = s.project(2, &[range_usize], env);
+        assert_eq!(sol.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol), usize_ty);
+    }
+
+    #[test]
+    fn obl_eq_renormalizes_deferred_projection_after_infer_binding() {
+        // Reproduces `rustc_next_trait_solver/src/solve/trait_goals.rs:272,338`:
+        // `{fn f<?0, I>}: Fn<(&EvalCtxt<D, I>,)>` where `f`'s input is `&EvalCtxt<D, <D as Delegate>::Interner>`
+        // and `env` has `D: Delegate<Interner = I>`. `unify_tgt` binds `?0 = D`, then re-normalizes
+        // `<D as Delegate>::Interner` to `I`.
+        use super::super::consts::lk;
+
+        let mut tcx = tcx();
+        let d_param = tcx.mk(tk::PARAM, 0, 1);
+        let i_param = tcx.mk(tk::PARAM, 1, 2);
+        let d_interner = tcx.alias(3, &[d_param]);
+        let eval_ctxt_d_proj = tcx.adt(4, &[d_param, d_interner]);
+        let eval_ctxt_d_i = tcx.adt(4, &[d_param, i_param]);
+        let ref_d_proj = tcx.mk(tk::REF, eval_ctxt_d_proj, 0);
+        let ref_d_i = tcx.mk(tk::REF, eval_ctxt_d_i, 0);
+        let fn_sig = {
+            let l = tcx.intern_list(&[0, ref_d_proj, ty::UNIT]);
+            tcx.mk(tk::FN_PTR, l, 0)
+        };
+        let d_list = tcx.intern_list(&[d_param]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Fn<Args>
+                (dk::TRAIT, 0, 2),    // 2: Delegate
+                (dk::ASSOC_TY, 2, 3), // 3: Delegate::Interner
+                (dk::STRUCT, 0, 4),   // 4: EvalCtxt<D, I>
+                (dk::FN, 0, 5),       // 5: fn f<D, I>(&EvalCtxt<D, <D as Delegate>::Interner>)
+            ],
+            &[0, 2, 1, 1, 2, 2],
+        );
+        wb.lang(1, lk::FN);
+        wb.w.ty_of[5] = fn_sig;
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 2, args: d_list },
+            Clause::Proj { item: 3, args: d_list, term: i_param },
+        ]);
+        let open_d = s.tcx.infer(0, 0);
+        let f_ty = s.tcx.mk_list_ty(tk::FN_DEF, 5, &[open_d, i_param]);
+        let args_tup = s.tcx.tuple(&[ref_d_i]);
+        let sol = s.eval(1, &[f_ty, args_tup], env);
+        assert_eq!(sol.ans.status, Status::Ok, "Fn goal failed: {:?}", sol.ans);
+        assert_eq!(s.bindings(&sol), vec![(0, d_param)]);
+    }
+
+    #[test]
+    fn nested_opaque_iterator_proj_clause_does_not_match_outer_opaque() {
+        // Reproduces `state_tys(...) -> impl Iterator<Item: Iterator<Item = Ty>>`:
+        // `<<O as Iterator>::Item as Iterator>::Item = Ty` must NOT falsely match `<O as Iterator>::Item`.
+        let mut tcx = tcx();
+        let ty_adt = tcx.adt(4, &[]);
+        let opq = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 3, &[]);
+        let opq_list = tcx.intern_list(&[opq]);
+        let opq_item = tcx.alias(2, &[opq]);
+        let opq_item_list = tcx.intern_list(&[opq_item]);
+
+        let wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Iterator
+                (dk::ASSOC_TY, 1, 2), // 2: Iterator::Item
+                (dk::TY_ALIAS, 0, 3), // 3: opaque O
+                (dk::STRUCT, 0, 4),   // 4: Ty
+            ],
+            &[0, 1, 1, 0, 0],
+        );
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 1, args: opq_list },
+            Clause::Trait { trait_def: 1, args: opq_item_list },
+            Clause::Proj { item: 2, args: opq_item_list, term: ty_adt },
+        ]);
+        let outer = s.project(2, &[opq], env);
+        assert_eq!(outer.ans.status, Status::Rigid);
+        assert_eq!(s.term(&outer), opq_item);
+        let inner = s.project(2, &[opq_item], env);
+        assert_eq!(inner.ans.status, Status::Ok);
+        assert_eq!(s.term(&inner), ty_adt);
+    }
+
+    #[test]
+    fn proj_self_type_normalizes_for_select_and_eval() {
+        // Reproduces `rustc_middle/src/ty/sty.rs:160` (`-> impl Iterator<Item: Iterator<Item = Ty>>`):
+        // root goals `select`/`eval(Iterator, &[<OuterIter as Iterator>::Item], 0)` must normalize the projection
+        // self type to `InnerIter` so concrete `impl Iterator for InnerIter` is assembled.
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let outer = tcx.adt(3, &[]);
+        let inner = tcx.adt(4, &[]);
+        let tref_outer = tcx.intern_list(&[outer]);
+        let tref_inner = tcx.intern_list(&[inner]);
+        let outer_item = tcx.alias(2, &[outer]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),     // 1: Iterator
+                (dk::ASSOC_TY, 1, 2),  // 2: Iterator::Item
+                (dk::STRUCT, 0, 3),    // 3: OuterIter
+                (dk::STRUCT, 0, 4),    // 4: InnerIter
+                (dk::IMPL, 0, 5),      // 5: impl Iterator for OuterIter { type Item = InnerIter; }
+                (dk::ASSOC_TY, 5, 6),  // 6: OuterIter::Item = InnerIter
+                (dk::IMPL, 0, 7),      // 7: impl Iterator for InnerIter { type Item = u32; }
+                (dk::ASSOC_TY, 7, 8),  // 8: InnerIter::Item = u32
+            ],
+            &[0, 1, 1, 0, 0, 0, 0, 0, 0],
+        );
+        wb.imp(imp(&tcx, 5, 1, outer, tref_outer, 0));
+        wb.w.ty_of[6] = inner;
+        wb.w.assoc.insert((5, 2), 6);
+        wb.imp(imp(&tcx, 7, 1, inner, tref_inner, 0));
+        wb.w.ty_of[8] = u32_ty;
+        wb.w.assoc.insert((7, 2), 8);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.select(1, &[outer_item], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(1, &[outer_item], 0).ans.status, Status::Ok);
+        let proj = s.project(2, &[outer_item], 0);
+        assert_eq!(proj.ans.status, Status::Ok);
+        assert_eq!(s.term(&proj), u32_ty);
+    }
+
+    #[test]
+    fn infer_rooted_proj_self_type_is_ambig_not_no() {
+        // Reproduces `rustc_middle/src/ty/sty.rs:160`: `<?0 as MyIt>::Item: MyIt` before `?0` binds must be `Ambig`
+        // (waiting for `?0`), not `No`; an associated type with an explicit alias bound `type Bounded: Marker;` still
+        // succeeds immediately.
+        let mut tcx = tcx();
+        let inf0 = tcx.infer(0, 0);
+        let self_param = tcx.mk(tk::PARAM, 0, 0);
+        let open_item = tcx.alias(2, &[inf0]);
+        let open_bounded = tcx.alias(4, &[inf0]);
+        let alias_self_bounded = tcx.alias(4, &[self_param]);
+        let bounded_pred_args = tcx.intern_list(&[alias_self_bounded]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: MyIt
+                (dk::ASSOC_TY, 1, 2), // 2: MyIt::Item (no bound)
+                (dk::TRAIT, 0, 3),    // 3: Marker
+                (dk::ASSOC_TY, 1, 4), // 4: MyIt::Bounded: Marker
+            ],
+            &[0, 1, 1, 1, 1],
+        );
+        wb.pred(4, pk::TRAIT, pk::TAG_BOUND, bounded_pred_args, 3);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.select(1, &[open_item], 0).ans.status, Status::Ambig);
+        assert_eq!(s.eval(1, &[open_item], 0).ans.status, Status::Ambig);
+        assert_eq!(s.select(3, &[open_bounded], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(3, &[open_bounded], 0).ans.status, Status::Ok);
+    }
+
+    #[test]
+    fn child_env_loads_opaque_bounds_discovered_inside_adt_fields() {
+        // Reproduces `rustc_middle/src/ty/context.rs:687-688` (`&GlobalCtxt: DynSync` / `DynSend`):
+        // root goal `Global: DynSync` does not syntactically mention any opaque type, but auto-trait field traversal
+        // discovers `ErasedData<Opaque>` (`unsafe impl<S: Copy> DynSync for ErasedData<S>`), whose child goal
+        // `Opaque: Copy` must load `Opaque`'s `Copy` bound into its child env.
+        use super::super::consts::dyf;
+
+        let mut tcx = tcx();
+        let s_param = tcx.mk(tk::PARAM, 0, 1);
+        let erased_s = tcx.adt(3, &[s_param]);
+        let opq_copy = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 4, &[]);
+        let opq_nocopy = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 5, &[]);
+        let erased_copy = tcx.adt(3, &[opq_copy]);
+        let erased_nocopy = tcx.adt(3, &[opq_nocopy]);
+        let global_ok = tcx.adt(6, &[]);
+        let global_bad = tcx.adt(8, &[]);
+        let tref_erased_s = tcx.intern_list(&[erased_s]);
+        let pred_s_copy = tcx.intern_list(&[s_param]);
+        let pred_opq_copy = tcx.intern_list(&[opq_copy]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),   // 1: Copy (plain marker trait)
+                (dk::TRAIT, 0, 2),   // 2: auto trait DynSync
+                (dk::STRUCT, 0, 3),  // 3: ErasedData<S>
+                (dk::TY_ALIAS, 0, 4), // 4: OpaqueCopy (bound: Copy)
+                (dk::TY_ALIAS, 0, 5), // 5: OpaqueNoCopy (no bounds)
+                (dk::STRUCT, 0, 6),  // 6: GlobalOk { f: ErasedData<OpaqueCopy> }
+                (dk::FIELD, 6, 7),   // 7: GlobalOk::f
+                (dk::STRUCT, 0, 8),  // 8: GlobalBad { f: ErasedData<OpaqueNoCopy> }
+                (dk::FIELD, 8, 9),   // 9: GlobalBad::f
+                (dk::IMPL, 0, 10),   // 10: impl<S: Copy> DynSync for ErasedData<S>
+            ],
+            &[0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1],
+        );
+        wb.w.dflags[2] = dyf::AUTO;
+        wb.pred(4, pk::TRAIT, 0, pred_opq_copy, 1);
+        wb.w.fields.insert(6, vec![7]);
+        wb.w.ty_of[7] = erased_copy;
+        wb.w.fields.insert(8, vec![9]);
+        wb.w.ty_of[9] = erased_nocopy;
+        wb.imp(imp(&tcx, 10, 2, erased_s, tref_erased_s, 0));
+        wb.pred(10, pk::TRAIT, pk::TAG_PRED, pred_s_copy, 1);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.eval(2, &[global_ok], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[global_bad], 0).ans.status, Status::No);
+
+        // Concrete opaque-extended envs must strip back to `base` (`0`) for closed, opaque-free child goals
+        // (`Ty<'tcx>`, `Lock`, `Global`, ...) so auto-trait traversal across ~500 `DefaultCache<K, Erased<V>>`
+        // fields shares the base goal cache instead of re-solving once per distinct opaque type.
+        let env_opq = s.env_with_opaques(0, &[erased_copy]);
+        assert_ne!(env_opq, 0);
+        assert_eq!(s.child_env(env_opq, &[global_ok]), 0);
+        assert_eq!(s.child_env(env_opq, &[opq_copy]), env_opq);
     }
 }

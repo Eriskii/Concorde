@@ -263,6 +263,7 @@ impl Resolved {
             entries_cap: lim.entries as u32,
             conts_cap: lim.conts as u32,
             has_hyg: input.hygiene.is_some() as u32,
+            n_ctx: input.hygiene.map_or(0, |h| h.n_ctx),
             wide: lim.wide as u32,
             dyn_cap: lim.dyn_ext.max(ext.len()) as u32,
             ..Default::default()

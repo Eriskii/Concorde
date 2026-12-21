@@ -427,7 +427,7 @@ impl Cx<'_> {
     fn const_deps(&mut self, k: &Key) -> Vec<(Key, u32)> {
         if k.kind != crate::inst::kind::ITEM
             || !k.args.is_empty()
-            || !matches!(self.w.kind(k.def), dk::CONST | dk::STATIC)
+            || !matches!(self.w.kind(k.def), dk::CONST | dk::STATIC | dk::FIELD)
         {
             return vec![];
         }

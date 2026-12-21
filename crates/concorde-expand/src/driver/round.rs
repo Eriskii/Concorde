@@ -72,7 +72,8 @@ impl Expander {
         self.last.ctx_base = ctx_base;
         let args = (call.args.0 as u32, call.args.1 as u32);
         self.last.args = args;
-        let defer = defer && self.opts.defer_bodies;
+        let transparent = self.prog.macros[m as usize][2] & crate::program::MF_TRANSPARENT != 0;
+        let defer = defer && self.opts.defer_bodies && !transparent;
         let caps = crate::expand::ExpandCaps::default();
         let r = match expand_rules_full_with(
             &self.prog,
@@ -162,6 +163,14 @@ impl Expander {
         };
         match r {
             Ok(e) => {
+                if transparent {
+                    let call_ctx = self.toks.ctx[call.path_tok as usize];
+                    for i in e.lo..e.hi {
+                        if self.toks.ctx[i] >= ctx_base && self.toks.aux[i] != DOLLAR_CRATE {
+                            self.toks.ctx[i] = call_ctx;
+                        }
+                    }
+                }
                 self.last.defers = e.defers;
                 self.last.stack = e.stack;
                 Ok(e.arm)

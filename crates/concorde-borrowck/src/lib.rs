@@ -151,6 +151,39 @@ pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats)
         return vec![];
     }
     let show_match = cx.show.as_deref().is_some_and(|p| cx.f.paths.get(tb.def as usize).is_some_and(|x| x.contains(p)));
+    // Check nested closure bodies bottom-up first so each closure's return-value capture flow summary
+    // (`sc.keep.closure_summaries[ci]`) is available when building outer closures and the enclosing body.
+    sc.keep.closure_summaries.clear();
+    let mut closure_errors = Vec::new();
+    if !tb.closures.is_empty() {
+        sc.keep.closure_summaries.resize(tb.closures.len(), build::ClosureSummary::default());
+        // Sort closures in post-order `(subtree_end asc, node desc)` so inner closures run before any
+        // enclosing closure AND earlier sibling `let f = async { ... }` blocks are summarized before
+        // later sibling `async { ... f.await }` blocks that capture them.
+        let mut order: Vec<usize> = (0..tb.closures.len()).collect();
+        let end = |ci: usize| {
+            let n = tb.closures[ci].node;
+            n.saturating_add(tb.body.size.get(n as usize).copied().unwrap_or(1))
+        };
+        order.sort_unstable_by(|&a, &b| end(a).cmp(&end(b)).then_with(|| tb.closures[b].node.cmp(&tb.closures[a].node)));
+        for ci in order {
+            let tc = cx.timing.then(std::time::Instant::now);
+            let cbuilt = build::build_closure(cx, tb, ci, sc);
+            if let Some(a) = tc {
+                st.build_ns += a.elapsed().as_nanos() as u64;
+            }
+            if show_match {
+                eprintln!("-- closure #{ci} (node {}) --", tb.closures[ci].node);
+                match &cbuilt {
+                    Ok(_) => eprint!("{}", show::ir(&sc.ir)),
+                    Err(e) => eprintln!("closure gave up: {e}"),
+                }
+            }
+            if let Ok(cerrs) = cbuilt {
+                closure_errors.extend(run_built(cx, sc, st, cerrs));
+            }
+        }
+    }
     let t0 = cx.timing.then(std::time::Instant::now);
     let built = build::build(cx, tb, sc);
     if let Some(a) = t0 {
@@ -173,23 +206,7 @@ pub fn check_body(cx: &Cx<'_>, tb: &TypedBody, sc: &mut Scratch, st: &mut Stats)
             return vec![];
         }
     };
-    for ci in 0..tb.closures.len() {
-        let tc = cx.timing.then(std::time::Instant::now);
-        let cbuilt = build::build_closure(cx, tb, ci, sc);
-        if let Some(a) = tc {
-            st.build_ns += a.elapsed().as_nanos() as u64;
-        }
-        if show_match {
-            eprintln!("-- closure #{ci} (node {}) --", tb.closures[ci].node);
-            match &cbuilt {
-                Ok(_) => eprint!("{}", show::ir(&sc.ir)),
-                Err(e) => eprintln!("closure gave up: {e}"),
-            }
-        }
-        if let Ok(cerrs) = cbuilt {
-            errors.extend(run_built(cx, sc, st, cerrs));
-        }
-    }
+    errors.extend(closure_errors);
     if errors.len() > 1 {
         group(&mut errors);
     }

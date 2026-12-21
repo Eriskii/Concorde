@@ -317,7 +317,7 @@ pub fn pack_body(f: &Facts, w: &World, tcx: &mut Tcx, b: &Body) -> Option<Packed
             return None;
         }
         (vec![], b.ret_override)
-    } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+    } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) {
         let sig = w.ty_of[def as usize];
         if !is_closed(tcx, sig) {
             return None;

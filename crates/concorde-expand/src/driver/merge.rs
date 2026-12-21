@@ -336,6 +336,9 @@ impl Expander {
                     if self.dead[i] == 0 && !a.children(i).any(|c| a.kind(c) == k::ITEM_LIST) {
                         evs.push((i as u32, Ev::Link));
                     }
+                    if collect_uses {
+                        uses.push(i as u32);
+                    }
                 }
                 k::E_PAREN | k::TY_PAREN => {
                     let i = lo + off;

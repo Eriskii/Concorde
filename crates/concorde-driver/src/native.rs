@@ -134,8 +134,11 @@ pub struct NativeLibs {
 }
 
 enum Exports {
-    /// Exported symbol names (with leading underscore) parsed from an on-disk Mach-O's export trie.
+    /// Exported symbol names (with leading underscore) parsed from a macOS SDK `.tbd` stub.
     Trie(FxSet<String>),
+    /// Raw export-trie bytes (`LC_DYLD_EXPORTS_TRIE` or `LC_DYLD_INFO(_ONLY)`) read directly from an on-disk Mach-O
+    /// without reading the full binary or materializing tens of thousands of symbol strings (e.g. 143 MB `libLLVM.dylib`).
+    RawTrie(Vec<u8>),
     /// Dyld-shared-cache image loaded via `dlopen`: handle plus zero-copy `(ptr, len)` views of its own export trie
     /// (`direct`) and transitive `LC_REEXPORT_DYLIB` tries (`reexports`).
     Shared { handle: usize, direct: Option<(usize, usize)>, reexports: Vec<(usize, usize)> },
@@ -173,11 +176,43 @@ impl NativeLibs {
         let tbd_target = tbd_target_name(target.arch);
         let mut tbd_cache = TbdCache::default();
         let host = target.is_host();
+        // Pass 1: shared dylibs & frameworks before static-archive wrappers so `LC_LOAD_DYLIB` initializes shared
+        // dependencies (e.g. `libLLVM.dylib`, `/usr/lib/libc++.1.dylib`) before archive C++ `__mod_init_func` ctors.
+        let mut archives: Vec<&str> = Vec::new();
         for name in names.iter().filter(|n| !is_system_lib(n)) {
-            out.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+            if is_static_archive_only(name, dirs) {
+                archives.push(name);
+            } else {
+                out.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+            }
         }
         for name in frameworks {
             out.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)?;
+        }
+        // Pass 2: static archives (`.a` -> cached `.concorde.dylib`), collecting all distinct matching `dir/lib<name>.a`
+        // across `dirs` (e.g. two crates both emitting `-l static=parser` in different `-L` dirs) and grouping by
+        // canonical parent directory so sibling archives from the same build script (`luau-build/libluau*.a`) link
+        // into one dylib and resolve direct intra-project `arm64_adrp_lo12` data fixups cleanly.
+        let mut archive_groups: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>)> = Vec::new();
+        for name in archives {
+            let found = find_static_archives(name, dirs);
+            if found.is_empty() {
+                out.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+                continue;
+            }
+            for canon in found {
+                let dir = canon.parent().map(Path::to_path_buf).unwrap_or_default();
+                if let Some((_, group)) = archive_groups.iter_mut().find(|(d, _)| *d == dir) {
+                    if !group.contains(&canon) {
+                        group.push(canon);
+                    }
+                } else {
+                    archive_groups.push((dir, vec![canon]));
+                }
+            }
+        }
+        for (_, group) in archive_groups {
+            out.add_on_disk(static_archives_to_dylib(&group, clang_arch)?, false, cpu)?;
         }
         Ok(out)
     }
@@ -193,9 +228,8 @@ impl NativeLibs {
         if self.paths.contains(&path) {
             return Ok(());
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
-        let exports = match export_names_for_cpu(&bytes, cpu) {
-            Ok(names) => Exports::Trie(names),
+        let exports = match read_export_trie_for_cpu(&path, cpu) {
+            Ok(raw) => Exports::RawTrie(raw),
             Err(e) if !fallback_dlopen => return Err(format!("{path}: {e}")),
             Err(_) => dlopen_shared(&path)?
                 .map(|(_, e)| e)
@@ -240,7 +274,7 @@ impl NativeLibs {
         // Check explicit `-L` directories for static archives (`lib<name>.a`) BEFORE `/usr/lib/`.
         let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
-            return self.add_on_disk(static_archive_to_dylib(&p, clang_arch)?, false, cpu);
+            return self.add_on_disk(static_archives_to_dylib(&[p], clang_arch)?, false, cpu);
         }
         if host {
             let mut cands = vec![format!("/usr/lib/{file}")];
@@ -350,10 +384,11 @@ impl NativeLibs {
             let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
             trie_contains(slice, sym_bytes)
         };
-        // Pass 1a: direct export trie match (on-disk or own dyld-shared-cache trie).
+        // Pass 1a: direct export trie match (on-disk raw trie, `.tbd` set, or own dyld-shared-cache trie).
         for (i, e) in self.exports.iter().enumerate() {
             let hit = match e {
                 Exports::Trie(s) => s.contains(sym),
+                Exports::RawTrie(buf) => trie_contains(buf, sym_bytes),
                 Exports::Shared { direct: Some((ptr, len)), .. } => trie_has(*ptr, *len),
                 Exports::Shared { direct: None, .. } => false,
             };
@@ -402,7 +437,7 @@ pub fn find_elf_static_archives(names: &[String], dirs: &[String]) -> Vec<std::p
             continue;
         }
         let file = if name.ends_with(".a") { name.clone() } else { format!("lib{name}.a") };
-        if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
+        for p in dirs.iter().map(|d| Path::new(d).join(&file)).filter(|p| p.is_file()) {
             let canon = p.canonicalize().unwrap_or(p);
             if seen.insert(canon.clone()) {
                 out.push(canon);
@@ -412,22 +447,136 @@ pub fn find_elf_static_archives(names: &[String], dirs: &[String]) -> Vec<std::p
     out
 }
 
-/// Converts a static archive (`lib<name>.a`) into a cached, atomically-written wrapper dylib via `/usr/bin/clang`.
-fn static_archive_to_dylib(archive: &Path, arch: &str) -> Result<String, String> {
-    let canon = archive.canonicalize().unwrap_or_else(|_| archive.to_path_buf());
-    let meta = std::fs::metadata(&canon).map_err(|e| format!("reading {}: {e}", canon.display()))?;
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0u128, |d| d.as_nanos());
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for chunk in [canon.to_string_lossy().as_bytes(), arch.as_bytes(), &meta.len().to_le_bytes(), &mtime.to_le_bytes()] {
-        for &b in chunk {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+/// Clears `N_PEXT` (`0x10`, Mach-O `private external` / `-fvisibility=hidden`) on defined external symbols inside
+/// 64-bit Mach-O `.o` members of a BSD `ar` (or universal fat) static archive so `clang -dynamiclib -force_load`
+/// exports every defined external symbol (e.g. `zstd-sys`'s `libzstd.a`), matching direct static linking.
+fn unhide_macho_archive_pext(bytes: &mut [u8]) -> usize {
+    fn unhide_obj(obj: &mut [u8]) -> usize {
+        if obj.len() < 32 || u32::from_le_bytes(obj[0..4].try_into().unwrap()) != 0xFEED_FACF {
+            return 0;
         }
+        let ncmds = u32::from_le_bytes(obj[16..20].try_into().unwrap()) as usize;
+        let sizeofcmds = u32::from_le_bytes(obj[20..24].try_into().unwrap()) as usize;
+        let Some(cmds_end) = 32usize.checked_add(sizeofcmds) else { return 0 };
+        if cmds_end > obj.len() {
+            return 0;
+        }
+        let (mut at, mut patched) = (32usize, 0usize);
+        for _ in 0..ncmds {
+            if at + 8 > cmds_end {
+                break;
+            }
+            let cmd = u32::from_le_bytes(obj[at..at + 4].try_into().unwrap());
+            let cmdsize = u32::from_le_bytes(obj[at + 4..at + 8].try_into().unwrap()) as usize;
+            if cmdsize < 8 || at + cmdsize > cmds_end {
+                break;
+            }
+            if cmd == 0x02 && cmdsize >= 24 {
+                let symoff = u32::from_le_bytes(obj[at + 8..at + 12].try_into().unwrap()) as usize;
+                let nsyms = u32::from_le_bytes(obj[at + 12..at + 16].try_into().unwrap()) as usize;
+                if let Some(sym_end) = nsyms.checked_mul(16).and_then(|n| symoff.checked_add(n))
+                    && sym_end <= obj.len()
+                {
+                    for i in 0..nsyms {
+                        let nt = &mut obj[symoff + i * 16 + 4];
+                        // Non-STAB, defined (`N_TYPE != N_UNDF`), external (`N_EXT`), private external (`N_PEXT`).
+                        if (*nt & 0xE0) == 0 && (*nt & 0x10) != 0 && (*nt & 0x01) != 0 && (*nt & 0x0E) != 0 {
+                            *nt &= !0x10;
+                            patched += 1;
+                        }
+                    }
+                }
+            }
+            at += cmdsize;
+        }
+        patched
     }
-    let raw_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("static");
+
+    fn unhide_ar(ar: &mut [u8]) -> usize {
+        if ar.len() < 8 || &ar[..8] != b"!<arch>\n" {
+            return 0;
+        }
+        let (mut pos, mut patched) = (8usize, 0usize);
+        while pos + 60 <= ar.len() {
+            if &ar[pos + 58..pos + 60] != b"`\n" {
+                break;
+            }
+            let Ok(size_str) = std::str::from_utf8(&ar[pos + 48..pos + 58]) else { break };
+            let Ok(size) = size_str.trim().parse::<usize>() else { break };
+            let body = pos + 60;
+            let Some(end) = body.checked_add(size) else { break };
+            if end > ar.len() {
+                break;
+            }
+            let ext = std::str::from_utf8(&ar[pos..pos + 16])
+                .ok()
+                .and_then(|s| s.trim().strip_prefix("#1/"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            if ext <= size {
+                patched += unhide_obj(&mut ar[body + ext..end]);
+            }
+            pos = end + (size & 1);
+        }
+        patched
+    }
+
+    if bytes.len() >= 8 && &bytes[..4] == b"\xCA\xFE\xBA\xBE" {
+        let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut patched = 0usize;
+        for i in 0..nfat {
+            let hdr = 8 + i * 20;
+            if hdr + 20 > bytes.len() {
+                break;
+            }
+            let off = u32::from_be_bytes(bytes[hdr + 8..hdr + 12].try_into().unwrap()) as usize;
+            let sz = u32::from_be_bytes(bytes[hdr + 12..hdr + 16].try_into().unwrap()) as usize;
+            if let Some(end) = off.checked_add(sz)
+                && end <= bytes.len()
+            {
+                patched += unhide_ar(&mut bytes[off..end]);
+            }
+        }
+        return patched;
+    }
+    unhide_ar(bytes)
+}
+
+/// Converts one or more static archives (`lib<name>.a`, e.g. sibling archives in the same build output directory) into
+/// a cached, atomically-written wrapper dylib via `/usr/bin/clang`.
+fn static_archives_to_dylib(archives: &[std::path::PathBuf], arch: &str) -> Result<String, String> {
+    let mut canons: Vec<std::path::PathBuf> =
+        archives.iter().map(|a| a.canonicalize().unwrap_or_else(|_| a.clone())).collect();
+    canons.sort();
+    canons.dedup();
+    let Some(first) = canons.first() else {
+        return Err("empty static archive list".into());
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h = (*h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut h, b"v2-unhide-pext");
+    feed(&mut h, arch.as_bytes());
+    for canon in &canons {
+        let meta = std::fs::metadata(canon).map_err(|e| format!("reading {}: {e}", canon.display()))?;
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0u128, |d| d.as_nanos());
+        feed(&mut h, &[0xff]);
+        feed(&mut h, canon.to_string_lossy().as_bytes());
+        feed(&mut h, &meta.len().to_le_bytes());
+        feed(&mut h, &mtime.to_le_bytes());
+    }
+    let raw_name = first.file_name().and_then(|s| s.to_str()).unwrap_or("static");
     let stem = raw_name.strip_suffix(".a").unwrap_or(raw_name);
     let stem = stem.strip_prefix("lib").unwrap_or(stem);
-    let dylib_name = format!("lib{stem}.{h:016x}.concorde.dylib");
-    let primary_dir = canon.parent().map(Path::to_path_buf);
+    let dylib_name = if canons.len() == 1 {
+        format!("lib{stem}.{h:016x}.concorde.dylib")
+    } else {
+        format!("lib{stem}_bundle.{h:016x}.concorde.dylib")
+    };
+    let primary_dir = first.parent().map(Path::to_path_buf);
     let fallback_dir = std::env::temp_dir().join("concorde-static-libs");
     for dir in primary_dir.iter().chain(std::iter::once(&fallback_dir)) {
         let p = dir.join(&dylib_name);
@@ -450,16 +599,33 @@ fn static_archive_to_dylib(archive: &Path, arch: &str) -> Result<String, String>
     let final_dir = out_dir.canonicalize().unwrap_or(out_dir);
     let (final_path, tmp_path) = (final_dir.join(&dylib_name), final_dir.join(&tmp_name));
     let final_str = final_path.to_string_lossy().into_owned();
-    let out = std::process::Command::new("/usr/bin/clang")
-        .args(["-dynamiclib", "-arch", arch, "-Xlinker", "-force_load", "-Xlinker"])
-        .arg(&canon)
+    let mut patched_archives: Vec<std::path::PathBuf> = Vec::new();
+    let mut cmd = std::process::Command::new("/usr/bin/clang");
+    cmd.args(["-dynamiclib", "-arch", arch]);
+    for (idx, canon) in canons.iter().enumerate() {
+        let link_input = if let Ok(mut raw) = std::fs::read(canon)
+            && unhide_macho_archive_pext(&mut raw) > 0
+        {
+            let tmp_a = final_dir.join(format!("{tmp_name}.{idx}.a"));
+            std::fs::write(&tmp_a, &raw).map_err(|e| format!("writing {}: {e}", tmp_a.display()))?;
+            patched_archives.push(tmp_a.clone());
+            tmp_a
+        } else {
+            canon.clone()
+        };
+        cmd.args(["-Xlinker", "-force_load", "-Xlinker"]).arg(&link_input);
+    }
+    let out = cmd
         .args(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup", "-install_name", &final_str, "-o"])
         .arg(&tmp_path)
         .output()
-        .map_err(|e| format!("invoking /usr/bin/clang for {}: {e}", canon.display()))?;
+        .map_err(|e| format!("invoking /usr/bin/clang for {}: {e}", first.display()))?;
+    for tmp_a in patched_archives {
+        let _ = std::fs::remove_file(&tmp_a);
+    }
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("linking static archive `{}` into dylib failed: {}", canon.display(), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("linking static archive `{}` into dylib failed: {}", first.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -961,84 +1127,94 @@ pub fn libsystem_tbd_exports(arch: concorde_load::Arch) -> Option<&'static FxSet
     }
 }
 
-/// The exported symbol names of a 64-bit Mach-O dylib (thin or universal slice matching `cpu`), from its export trie
-/// (`LC_DYLD_EXPORTS_TRIE` or `LC_DYLD_INFO(_ONLY)`).
-fn export_names_for_cpu(file: &[u8], cpu: u32) -> Result<FxSet<String>, String> {
-    // A universal file: select the slice matching `cpu` (`CPU_TYPE_ARM64` / `CPU_TYPE_X86_64`), big-endian headers.
-    let b = if file.get(..4) == Some(&[0xca, 0xfe, 0xba, 0xbe]) {
-        let be = |at: usize| -> Result<u32, String> {
-            Ok(u32::from_be_bytes(file.get(at..at + 4).ok_or("truncated universal header")?.try_into().unwrap()))
-        };
-        let n = be(4)? as usize;
-        let slice = (0..n.min(16))
-            .map(|i| 8 + 20 * i)
-            .find(|&a| be(a).is_ok_and(|c| c == cpu))
-            .ok_or("no matching arch slice")?;
-        let (off, size) = (be(slice + 8)? as usize, be(slice + 12)? as usize);
-        file.get(off..off + size).ok_or("truncated arch slice")?
+/// Finds all distinct canonical static archives (`lib<name>.a`) across `dirs` (only when no on-disk `.dylib` of the
+/// same name matches in `dirs`). Collecting every matching directory preserves distinct per-crate archives that share
+/// a library name (e.g. `tree-sitter-gleam` and `tree-sitter-nix` both emitting `-l static=parser`).
+fn find_static_archives(name: &str, dirs: &[String]) -> Vec<std::path::PathBuf> {
+    let dylib = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
+    if dirs.iter().any(|d| Path::new(d).join(&dylib).is_file()) {
+        return Vec::new();
+    }
+    let archive = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
+    let mut out = Vec::new();
+    for p in dirs.iter().map(|d| Path::new(d).join(&archive)).filter(|p| p.is_file()) {
+        let canon = p.canonicalize().unwrap_or(p);
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Whether `name` resolves in `dirs` to one or more static archives (`lib<name>.a`) rather than an on-disk `.dylib`.
+fn is_static_archive_only(name: &str, dirs: &[String]) -> bool {
+    !find_static_archives(name, dirs).is_empty()
+}
+
+/// Reads only the raw export-trie bytes (`LC_DYLD_EXPORTS_TRIE` or `LC_DYLD_INFO(_ONLY)`) of a 64-bit Mach-O dylib
+/// (thin or universal slice matching `cpu`), avoiding reading the full binary (e.g. 143 MB `libLLVM.dylib`).
+fn read_export_trie_for_cpu(path: &str, cpu: u32) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("reading {path}: {e}"))?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).map_err(|e| format!("{path}: {e}"))?;
+    let slice_off: u64 = if &magic[..4] == b"\xCA\xFE\xBA\xBE" {
+        let n = u32::from_be_bytes(magic[4..8].try_into().unwrap()) as usize;
+        let mut archs = vec![0u8; n.min(16) * 20];
+        f.read_exact(&mut archs).map_err(|e| format!("truncated universal header: {e}"))?;
+        let mut found = None;
+        for i in 0..n.min(16) {
+            let a = i * 20;
+            if u32::from_be_bytes(archs[a..a + 4].try_into().unwrap()) == cpu {
+                found = Some(u32::from_be_bytes(archs[a + 8..a + 12].try_into().unwrap()) as u64);
+                break;
+            }
+        }
+        found.ok_or_else(|| "no matching arch slice".to_string())?
     } else {
-        file
+        0
     };
-    if u32_at(b, 0)? != 0xFEED_FACF {
+    f.seek(SeekFrom::Start(slice_off)).map_err(|e| format!("seeking {path}: {e}"))?;
+    let mut hdr = [0u8; 32];
+    f.read_exact(&mut hdr).map_err(|e| format!("truncated Mach-O: {e}"))?;
+    if u32::from_le_bytes(hdr[0..4].try_into().unwrap()) != 0xFEED_FACF {
         return Err("not a 64-bit Mach-O file".into());
     }
-    let (ncmds, mut at) = (u32_at(b, 16)?, 32usize);
-    let mut trie = None;
+    let ncmds = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    let sizeofcmds = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+    if sizeofcmds > 16 * 1024 * 1024 {
+        return Err("malformed load commands".into());
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    f.read_exact(&mut cmds).map_err(|e| format!("truncated load commands: {e}"))?;
+    let (mut at, mut trie) = (0usize, None);
     for _ in 0..ncmds.min(4096) {
-        let (cmd, size) = (u32_at(b, at)?, u32_at(b, at + 4)? as usize);
+        if at + 8 > cmds.len() {
+            break;
+        }
+        let (cmd, size) = (u32_at(&cmds, at)?, u32_at(&cmds, at + 4)? as usize);
+        if size < 8 || at + size > cmds.len() {
+            return Err("malformed load command".into());
+        }
         match cmd {
             // LC_DYLD_EXPORTS_TRIE: linkedit_data_command {dataoff, datasize}.
-            0x8000_0033 => trie = Some((u32_at(b, at + 8)? as usize, u32_at(b, at + 12)? as usize)),
+            0x8000_0033 if size >= 16 => trie = Some((u32_at(&cmds, at + 8)? as u64, u32_at(&cmds, at + 12)? as usize)),
             // LC_DYLD_INFO(_ONLY): export_off, export_size at the end.
-            0x22 | 0x8000_0022 => trie = Some((u32_at(b, at + 40)? as usize, u32_at(b, at + 44)? as usize)),
+            0x22 | 0x8000_0022 if size >= 48 => {
+                trie = Some((u32_at(&cmds, at + 40)? as u64, u32_at(&cmds, at + 44)? as usize))
+            }
             _ => {}
-        }
-        if size < 8 {
-            return Err("malformed load command".into());
         }
         at += size;
     }
-    let (off, len) = trie.ok_or("no export trie")?;
+    let (off, len) = trie.ok_or_else(|| "no export trie".to_string())?;
     if len == 0 {
-        return Ok(FxSet::default());
+        return Ok(Vec::new());
     }
-    let t = b.get(off..off + len).ok_or("export trie out of the file")?;
-    // Depth-first over the trie: (node offset, name so far); every node is visited once (a well-formed trie is a tree;
-    // the visit count bounds a malformed one).
-    let mut names = FxSet::default();
-    let mut stack = vec![(0usize, Vec::<u8>::new())];
-    let mut visits = 0usize;
-    while let Some((node, prefix)) = stack.pop() {
-        visits += 1;
-        if visits > len + 1 {
-            return Err("export trie: cycle".into());
-        }
-        let mut p = node;
-        let term = uleb(t, &mut p)? as usize;
-        if term > 0 {
-            names.insert(String::from_utf8_lossy(&prefix).into_owned());
-        }
-        p += term;
-        let kids = *t.get(p).ok_or("export trie: truncated")?;
-        p += 1;
-        for _ in 0..kids {
-            let end = p + t
-                .get(p..)
-                .ok_or("export trie: truncated")?
-                .iter()
-                .position(|&c| c == 0)
-                .ok_or("export trie: edge")?;
-            let mut name = prefix.clone();
-            name.extend_from_slice(&t[p..end]);
-            p = end + 1;
-            let child = uleb(t, &mut p)? as usize;
-            if child >= len {
-                return Err("export trie: child out of range".into());
-            }
-            stack.push((child, name));
-        }
-    }
-    Ok(names)
+    let mut buf = vec![0u8; len];
+    f.seek(SeekFrom::Start(slice_off + off)).map_err(|e| format!("seeking export trie: {e}"))?;
+    f.read_exact(&mut buf).map_err(|e| format!("export trie out of the file: {e}"))?;
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -1148,6 +1324,71 @@ mod tests {
         let libs2 = NativeLibs::find(&toks(&["concorde_test_static"]), &toks(&[&dir]), &[], &[]).expect("cached static archive dylib");
         assert_eq!(libs2.paths, libs.paths);
         assert_eq!(libs2.ordinal_of("_concorde_static_add"), Some(2));
+        // Archives built with `-fvisibility=hidden` (like `zstd-sys`'s `libzstd.a`) mark symbols `N_PEXT`;
+        // `static_archive_to_dylib` must unhide defined external symbols so the wrapper dylib exports them.
+        let (hc, ho, ha) = (d.join("hidden.c"), d.join("hidden.o"), d.join("libconcorde_hidden_static.a"));
+        std::fs::write(&hc, "int concorde_hidden_fn(int x) { return x + 7; }\n").unwrap();
+        assert!(std::process::Command::new("/usr/bin/clang")
+            .args(["-arch", "arm64", "-fvisibility=hidden", "-c"])
+            .arg(&hc)
+            .arg("-o")
+            .arg(&ho)
+            .status()
+            .expect("clang -fvisibility=hidden -c")
+            .success());
+        assert!(std::process::Command::new("/usr/bin/ar").args(["rcs"]).arg(&ha).arg(&ho).status().expect("ar rcs").success());
+        let hlibs = NativeLibs::find(&toks(&["concorde_hidden_static"]), &toks(&[&dir]), &[], &[]).expect("hidden static archive dylib");
+        assert_eq!(hlibs.ordinal_of("_concorde_hidden_fn"), Some(2));
+        // Shared dylibs (`z`, `c++`) must precede static-archive wrappers in `paths` even when listed after the archive.
+        let ordered = NativeLibs::find(&toks(&["concorde_hidden_static", "z", "c++"]), &toks(&[&dir]), &[], &[])
+            .expect("shared dylibs before static archive wrapper");
+        assert_eq!(ordered.paths.len(), 3);
+        assert!(ordered.paths[0].contains("libz"), "got {}", ordered.paths[0]);
+        assert!(ordered.paths[1].contains("libc++"), "got {}", ordered.paths[1]);
+        assert!(ordered.paths[2].ends_with(".concorde.dylib"), "got {}", ordered.paths[2]);
+        assert_eq!(ordered.ordinal_of("_inflate"), Some(2));
+        assert_eq!(ordered.ordinal_of("_concorde_hidden_fn"), Some(4));
+        // Sibling hidden-visibility archives in the same dir cross-referencing data via direct `arm64_adrp_lo12`
+        // (like Luau's `libluaucodegen.a` -> `_luaO_nilobject_` in `libluauvm.a`) must bundle into one dylib.
+        let grp = d.join("sibling_group");
+        std::fs::create_dir_all(&grp).unwrap();
+        let (c1, o1, a1) = (grp.join("def.c"), grp.join("def.o"), grp.join("libconcorde_grp_def.a"));
+        let (c2, o2, a2) = (grp.join("use.c"), grp.join("use.o"), grp.join("libconcorde_grp_use.a"));
+        std::fs::write(&c1, "const int concorde_grp_tbl[4] = {10, 20, 30, 40};\n").unwrap();
+        std::fs::write(&c2, "extern const int concorde_grp_tbl[4];\nint concorde_grp_read(int i) { return concorde_grp_tbl[i & 3]; }\n").unwrap();
+        for (c, o, a) in [(&c1, &o1, &a1), (&c2, &o2, &a2)] {
+            assert!(std::process::Command::new("/usr/bin/clang")
+                .args(["-arch", "arm64", "-fvisibility=hidden", "-O2", "-c"])
+                .arg(c).arg("-o").arg(o)
+                .status().expect("clang -fvisibility=hidden").success());
+            assert!(std::process::Command::new("/usr/bin/ar").args(["rcs"]).arg(a).arg(o).status().expect("ar rcs").success());
+        }
+        let grp_dir = grp.to_string_lossy().into_owned();
+        let bundled = NativeLibs::find(&toks(&["concorde_grp_use", "concorde_grp_def"]), &toks(&[&grp_dir]), &[], &[])
+            .expect("sibling hidden archives bundled into one dylib");
+        assert_eq!(bundled.paths.len(), 1);
+        assert!(bundled.paths[0].contains("_bundle.") && bundled.paths[0].ends_with(".concorde.dylib"), "got {}", bundled.paths[0]);
+        assert_eq!(bundled.ordinal_of("_concorde_grp_read"), Some(2));
+        assert_eq!(bundled.ordinal_of("_concorde_grp_tbl"), Some(2));
+        // Two separate dirs both containing `libparser.a` (like `tree-sitter-gleam` and `tree-sitter-nix`) must
+        // both be resolved and loaded into separate wrapper dylibs when `-l parser` is requested.
+        let (pdir1, pdir2) = (d.join("parser_a"), d.join("parser_b"));
+        std::fs::create_dir_all(&pdir1).unwrap();
+        std::fs::create_dir_all(&pdir2).unwrap();
+        for (dir_p, sym) in [(&pdir1, "concorde_parser_gleam"), (&pdir2, "concorde_parser_nix")] {
+            let (cf, of, af) = (dir_p.join("p.c"), dir_p.join("p.o"), dir_p.join("libparser.a"));
+            std::fs::write(&cf, format!("int {sym}(void) {{ return 1; }}\n")).unwrap();
+            assert!(std::process::Command::new("/usr/bin/clang")
+                .args(["-arch", "arm64", "-c"]).arg(&cf).arg("-o").arg(&of)
+                .status().expect("clang -c").success());
+            assert!(std::process::Command::new("/usr/bin/ar").args(["rcs"]).arg(&af).arg(&of).status().expect("ar rcs").success());
+        }
+        let (ps1, ps2) = (pdir1.to_string_lossy().into_owned(), pdir2.to_string_lossy().into_owned());
+        let both = NativeLibs::find(&toks(&["parser"]), &toks(&[&ps1, &ps2]), &[], &[])
+            .expect("both same-named libparser.a archives resolved");
+        assert_eq!(both.paths.len(), 2);
+        assert_eq!(both.ordinal_of("_concorde_parser_gleam"), Some(2));
+        assert_eq!(both.ordinal_of("_concorde_parser_nix"), Some(3));
         let _ = std::fs::remove_dir_all(&d);
     }
 

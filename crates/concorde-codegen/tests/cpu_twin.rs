@@ -2865,3 +2865,57 @@ fn tls_local_exec_identical() {
     m.entry_func = 0;
     assert!(t.both(&m, "tls_local_exec").is_some(), "GPU == CPU byte-identical for OP_TLSADDR variants 1 & 2");
 }
+
+#[test]
+fn far_composite_subfield_jmpnz_jmpz_and_long_branch_exec() {
+    // Regression for Wave 52 (`cmake::{impl#0}::build`):
+    // 1. A narrow sub-field (`TY_I8` tag / `TY_I16` field) inside a composite stack object at offset >= 22_616
+    //    (with `allow_far()` + `reserve_small(3328)` so `slot_bytes` alone never flipped `far.1`) is legalized by
+    //    `FuncBuilder::finish` -> `far::legalize`, emits GPU == CPU bit-identical Mach-O, and executes natively.
+    // 2. `OP_JMPNZ` / `OP_JMPZ` / `OP_BR` branching across > 1 MiB of code (> ARM64's ±1 MiB 19-bit `cbz`/`cbnz`
+    //    range) stays within `K_B26` (±128 MiB) on both GPU and CPU and executes natively.
+    let t = Twin::new();
+    let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 120_000, funcs: 4, blocks: 16 }).unwrap();
+    let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
+    let main = m.declare_func();
+    m.entry_func = main.0;
+
+    let mut b = FuncBuilder::new(&mut m, main, 0);
+    b.allow_far();
+    b.reserve_small(3328);
+    let trap = b.new_block();
+    let after_nz = b.new_block();
+    let far_target = b.new_block();
+
+    // Put a 24-byte composite object past 22_616 bytes (well past 4 KiB byte reach and 8 KiB halfword reach).
+    let _pad = b.slot_bytes(20_000, 8);
+    let obj = b.slot_bytes(24, 8);
+    assert!(obj >= 22_616);
+
+    // Store tag = 1 (byte) at `obj + 0` and 0 (byte) at `obj + 1` via `FRAMEADDR` + `STORE`.
+    let (p_obj, one, zero) = (b.slot(TY_PTR), b.konst_new(TY_I8, 1), b.konst_new(TY_I8, 0));
+    b.frame_addr(p_obj, obj);
+    b.store(TY_I8, p_obj, one, 0);
+    b.store(TY_I8, p_obj, zero, 1);
+
+    // Branch directly on the far composite sub-fields: `OP_JMPNZ` (taken) and `OP_JMPZ` (taken across > 1 MiB!).
+    b.jmp_nz(obj, after_nz);
+    b.br(trap);
+
+    b.place(after_nz);
+    b.jmp_nz(obj + 1, trap);
+    b.jmp_z(obj + 1, far_target);
+    b.br(trap);
+
+    // Pad > 1 MiB (~330,000 ARM64 words > 262,144 word `cbz`/`cbnz` 19-bit limit) of unreachable code between
+    // `jmp_z` and `far_target`.
+    let (s0, s1) = (b.konst_new(TY_I64, 1), b.konst_new(TY_I64, 2));
+    for _ in 0..85_000 {
+        b.bin(OP_ADD, TY_I64, s0, s0, s1);
+    }
+
+    b.place(far_target);
+    write_ret(b, write, msg, 3, 5, Some(trap));
+
+    t.exec_both(&m, "far_composite_jmpnz_long_branch", "ok\n");
+}

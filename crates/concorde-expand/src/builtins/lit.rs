@@ -331,7 +331,6 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
                 let s = String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())?;
                 e.str_lit(&s);
             } else {
-                e.punct('&', false);
                 e.byte_str_lit(&bytes);
             }
         }

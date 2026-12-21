@@ -41,8 +41,39 @@ impl Chk<'_> {
         }
     }
 
-    fn pat_can_default(&mut self, bi: usize, n: u32, x: u32, min_phase: u8) -> bool {
-        self.phase >= min_phase && !self.pat_hold && !(self.phase < 2 && self.closure_param_call_pending(bi, n, x))
+    /// Whether any live direct producer (`COERCE`, `FIELD`, `METHOD`, `CALL`, `DEREF`, `INDEX`, `PROJ`) in the
+    /// current body still targets the scrutinee variable `sx`.
+    fn pat_producer_live(&mut self, bi: usize, skip_item: usize, sx: u32) -> bool {
+        self.has_live_pend(bi as u32, |s, j, q| {
+            j != skip_item
+                && ((q.kind == crate::cx::pk::COERCE && s.shallow(q.b) == sx)
+                    || (matches!(
+                        q.kind,
+                        crate::cx::pk::FIELD
+                            | crate::cx::pk::METHOD
+                            | crate::cx::pk::CALL
+                            | crate::cx::pk::DEREF
+                            | crate::cx::pk::INDEX
+                    ) && q.node != NONE
+                        && s.shallow(s.ty[q.node as usize]) == sx)
+                    || (q.kind == crate::cx::pk::PROJ && s.shallow(q.b) == sx))
+        })
+    }
+
+    fn pat_can_default(&mut self, bi: usize, i: usize, n: u32, x: u32, min_phase: u8) -> bool {
+        if self.phase < min_phase || self.pat_hold {
+            return false;
+        }
+        if self.phase < 2 {
+            if self.closure_param_call_pending(bi, n, x) {
+                return false;
+            }
+            let sx = self.shallow(x);
+            if self.is_infer(sx) && self.pat_producer_live(bi, i, sx) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn fire_pat(&mut self, i: usize) -> Fire {
@@ -90,7 +121,7 @@ impl Chk<'_> {
             k::PAT_REF => {
                 let xs = match self.head(x) {
                     Some(h) => h,
-                    None if never || self.pat_can_default(bi, n, x, 1) => {
+                    None if never || self.pat_can_default(bi, i, n, x, 1) => {
                         let inner = self.fresh();
                         let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
                         self.unify(x, r);
@@ -137,12 +168,27 @@ impl Chk<'_> {
             }
             _ => path_def.is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC)),
         };
+        // Drain this body's queued equalities before assuming the scrutinee is still unknown.
+        if self.phase >= 1 && self.head(x).is_none() {
+            let _ = self.drain_own_resolves(x);
+        }
         // With deref patterns the matched type decides what is peeled, so the pattern waits through phase 1 too (an
         // array literal's element type is decided there: `for s in ["a"] { match s.to_string() { "a" => .. } }`).
+        // For a slice pattern `[a]` whose scrutinee has no live producer left in phase 1 (e.g. `.try_into().expect()`
+        // waiting on `TryFrom` in `infer/mod.rs:2278`), default in phase 1 so `TryFrom` resolves before phase 2.
         // (The diverging variable of a `!` scrutinee is the patterns' to decide: they do not wait for it.)
+        let dp_slice_ready = dp
+            && kd == k::PAT_SLICE
+            && self.phase == 1
+            && !self.pat_hold
+            && self.head(x).is_none()
+            && {
+                let sx = self.shallow(x);
+                !self.pat_producer_live(bi, i, sx)
+            };
         let mut xs = match self.head(x) {
             Some(h) => h,
-            None if never || self.pat_can_default(bi, n, x, 1 + u8::from(dp)) => self.shallow(x),
+            None if never || self.pat_can_default(bi, i, n, x, 1 + u8::from(dp && !dp_slice_ready)) => self.shallow(x),
             None => return Fire::Wait,
         };
         // A string literal has one reference layer of its own (`"x": &str`); `box p` and `deref!(p)` peel references
@@ -476,7 +522,7 @@ impl Chk<'_> {
                     // `Vec2: Into<[f32; 2]>` in `bevy_shape::inset::Rhombus::inset`): once earlier statements and
                     // slice/reference scrutinees have had their chance (`phase >= 1 && !pat_hold`), constrain the
                     // scrutinee to `[?elem; N]` so `Into<[?elem; N]>` resolves.
-                    tk::INFER if !has_rest && (never || self.pat_can_default(bi, n, x, 1)) => {
+                    tk::INFER if !has_rest && (never || self.pat_can_default(bi, i, n, x, 1)) => {
                         let elem = self.fresh();
                         let l = self.const_usize(kids.len() as u64);
                         let at = self.mk(tk::ARRAY, elem, l);

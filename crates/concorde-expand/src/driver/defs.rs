@@ -251,23 +251,65 @@ impl Expander {
         Some(MacroDecl { node: node as u32, name, crate_id, macro2, rules, exported, builtin })
     }
 
-    /// Whether the `macro` definition `node` carries `#[rustc_macro_transparency = "semiopaque"]` (or the older
-    /// `"semitransparent"`, or `"transparent"`).
-    fn semiopaque(&self, node: usize) -> bool {
+    /// Macro transparency from `#[rustc_macro_transparency = ...]`: `0` default (opaque for `macro` 2.0), `1`
+    /// `"semiopaque"` / `"semitransparent"`, `2` `"transparent"`.
+    fn macro_transparency(&self, node: usize) -> u8 {
         let a = &self.arena;
-        a.children(node).any(|c| {
-            a.kind(c) == k::ATTR && self.sym_text(a.payload[c]) == "rustc_macro_transparency" && {
+        for c in a.children(node) {
+            if a.kind(c) == k::ATTR && self.sym_text(a.payload[c]) == "rustc_macro_transparency" {
                 let (lo, hi) = self.attr_content(c);
-                (lo..hi).any(|i| {
+                for i in lo..hi {
                     let t = &self.toks;
-                    matches!(t.kind[i], kind::LIT_STR | kind::LIT_RAW_STR)
-                        && matches!(
-                            self.src.text(t.lo[i], t.hi[i]),
-                            b"\"semiopaque\"" | b"\"semitransparent\"" | b"\"transparent\""
-                        )
-                })
+                    if matches!(t.kind[i], kind::LIT_STR | kind::LIT_RAW_STR) {
+                        match self.src.text(t.lo[i], t.hi[i]) {
+                            b"\"transparent\"" => return 2,
+                            b"\"semiopaque\"" | b"\"semitransparent\"" => return 1,
+                            _ => {}
+                        }
+                    }
+                }
             }
-        })
+        }
+        0
+    }
+
+    /// Whether `node` is defined inside a block or function body (block-local `macro` 2.0 definitions can reference
+    /// locals from their enclosing function/block).
+    fn in_body(&self, node: usize) -> bool {
+        let a = &self.arena;
+        let mut p = a.parent[node];
+        for _ in 0..a.len() {
+            if p == NONE {
+                return false;
+            }
+            if matches!(a.kind(p as usize), k::FN_BODY | k::E_BLOCK) {
+                return true;
+            }
+            p = a.parent[p as usize];
+        }
+        false
+    }
+
+    /// The crate that `$crate` (and edition) denotes for `d`'s rule tokens: the crate of the innermost
+    /// non-proc-macro macro that wrote them (e.g. `unic-langid-macros`'s `langid!` emitting `proc_macro_call!` via
+    /// `proc-macro-hack`), else `d.crate_id`.
+    fn token_crate(&self, d: &MacroDecl) -> u16 {
+        if d.builtin != 0 {
+            return d.crate_id;
+        }
+        let lo = match d.rules {
+            Rules::Body { lo, .. } => lo,
+            Rules::Single { args, .. } => args.0,
+        };
+        let mut ctx = self.toks.ctx.get(lo).copied().unwrap_or(0);
+        for _ in 0..64 {
+            let Some(m) = self.hyg.dollar_crate_macro(ctx) else { break };
+            if (m as usize) < self.macros.len() && !self.pm_is(m) {
+                return self.macros[m as usize].crate_id;
+            }
+            ctx = self.hyg.ctx[ctx as usize].parent;
+        }
+        d.crate_id
     }
 
     /// Compiles a definition into a program of its own (position independent until `Program::append`).
@@ -278,27 +320,21 @@ impl Expander {
             prog.macros.push([0, 0, MK_BUILTIN, 0]);
         } else {
             let env = Env { toks: &self.toks, src: &self.src, syms: &self.syms };
-            // A `macro` is opaque unless `#[rustc_macro_transparency = "semiopaque"]` (std's `pin!`, `panic_2015!`,
-            // `thread_local_inner!`, ..) or `"transparent"` makes it like a `macro_rules!` (rustc's mixed site: locals
-            // stay hygienic, items resolve at the call site).
+            // A `macro` is opaque unless `#[rustc_macro_transparency = "transparent"]` (or block-local inside a
+            // body, where def-site locals live in the enclosing block's context) or `"semiopaque"` (like `macro_rules!`).
+            let transp = if d.macro2 { self.macro_transparency(d.node as usize) } else { 0 };
             let mut flags = if !d.macro2 {
                 MK_RULES
-            } else if self.semiopaque(d.node as usize) {
+            } else if transp == 2 || self.in_body(d.node as usize) {
+                MK_MACRO2 | MF_TRANSPARENT
+            } else if transp == 1 {
                 MK_MACRO2
             } else {
                 MK_MACRO2 | MF_OPAQUE
             };
             // The edition of the definition's tokens: the crate of the macro that wrote them, else the defining
             // crate's.
-            let lo = match d.rules {
-                Rules::Body { lo, .. } => lo,
-                Rules::Single { args, .. } => args.0,
-            };
-            let ctx = self.toks.ctx.get(lo).copied().unwrap_or(0);
-            let cr = match self.hyg.dollar_crate_macro(ctx) {
-                Some(m) if (m as usize) < self.macros.len() => self.macros[m as usize].crate_id,
-                _ => d.crate_id,
-            };
+            let cr = self.token_crate(d);
             if let Some(c) = self.crates.get(cr as usize) {
                 if c.edition < 2021 {
                     flags |= crate::compile::CF_PAT_PARAM;
@@ -319,9 +355,10 @@ impl Expander {
                 let id = self.macros.len() as u32;
                 let mid = self.prog.append(&p);
                 debug_assert_eq!(mid, id);
+                let dollar_crate = self.token_crate(&d);
                 let info = |exported: bool, builtin: u32| MacroInfo {
                     name: d.name,
-                    crate_id: d.crate_id,
+                    crate_id: dollar_crate,
                     def_node: d.node,
                     exported,
                     builtin,

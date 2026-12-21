@@ -290,6 +290,31 @@ impl<'a> View<'a> {
                 let q = self.path_end(pos, end);
                 self.at(q, end) == c::BANG as u32 && is_open_c(self.at(q + 1, end))
             }
+            Look::ParamColon => {
+                let mut p = pos;
+                while p < end {
+                    let cl = self.cls(p);
+                    if cl == c::COLON as u32 {
+                        return true;
+                    }
+                    if cl == c::COMMA as u32 {
+                        return false;
+                    }
+                    if cl == c::LT as u32 {
+                        let q = self.skip_angles(p, end);
+                        if q <= p {
+                            return false;
+                        }
+                        p = q;
+                        continue;
+                    }
+                    if is_open_c(cl) {
+                        p = self.tm(p);
+                    }
+                    p = p.wrapping_add(glue(cl));
+                }
+                false
+            }
             Look::Inline => ctx & CTX_INLINE as u32 != 0,
             // Classifiers of `SWITCHX`, not predicates: the shader's `default` answers false.
             Look::StmtKind | Look::PathKind => false,

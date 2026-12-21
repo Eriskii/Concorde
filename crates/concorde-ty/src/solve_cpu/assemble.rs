@@ -206,6 +206,30 @@ impl Solver<'_> {
                 }
             }
         }
+        // Item bounds on associated types (`type State: Send + Sync` elaborated as `<&T as WorldQuery>::State: Send`)
+        // are alias-bound candidates in rustc and never apply to a concrete non-projection goal (`ActorRefMarker: Send`),
+        // where speculatively normalizing them can cycle back through `ActorRefMarker: Component -> ActorRefMarker: Send`.
+        if !matches!(self.tcx.kind(goal[0]), tk::ALIAS_PROJ | tk::INFER | tk::ERROR) && !a.cands.is_empty() {
+            let proj_args: Vec<u32> = {
+                let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
+                a.cands
+                    .iter()
+                    .map(|c| match cl[c.id as usize] {
+                        Clause::Trait { args, .. } if self.tcx.kind(self.tcx.list(args)[0]) == tk::ALIAS_PROJ => args,
+                        _ => 0,
+                    })
+                    .collect()
+            };
+            if proj_args.iter().any(|&l| l != 0) {
+                let drop: Vec<bool> = proj_args.iter().map(|&l| l != 0 && self.is_alias_bound(tr, l)).collect();
+                let mut k = 0;
+                a.cands.retain(|_| {
+                    let keep = !drop[k];
+                    k += 1;
+                    keep
+                });
+            }
+        }
         // Multiple matching env clauses: prefer exact matches (no deferred proj) and where-clauses over item bounds.
         if a.cands.len() >= 2 {
             let args: Vec<u32> = {
@@ -247,9 +271,12 @@ impl Solver<'_> {
         if !a.cands.iter().any(|c| c.kind == CandKind::Env) && self.alias_bound_args(tr, goal).is_some() {
             a.cands.push(Cand { kind: CandKind::Builtin, id: 0 });
         }
-        // builtin
+        // builtin (lang traits and trait aliases)
         let lkind = self.w.lk(tr);
-        if lkind != 0
+        if self.w.kind(tr) == concorde_resolve::consts::dk::TRAIT_ALIAS {
+            let nested = self.trait_alias_has_obls(tr);
+            a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
+        } else if lkind != 0
             && let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty())
         {
             a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
@@ -335,11 +362,13 @@ impl Solver<'_> {
             });
         }
         // Default structural auto-trait impl: applies only when no explicit impl (positive or negative), reservation
-        // impl, env clause, alias bound, or `dyn` object candidate matched.
+        // impl, non-deferred env clause, alias bound, or `dyn` object candidate matched. An unverified concrete
+        // projection `Env` clause (`env_cand_needs_eval`) must not suppress structural auto-trait fallback.
+        let has_solid = a.cands.iter().any(|c| c.kind != CandKind::Env || !self.env_cand_needs_eval(c.id, goal, env));
         if self.is_auto(tr)
             && !a.neg
             && !a.reserved
-            && a.cands.is_empty()
+            && !has_solid
             && let Some(obls) = self.auto_cand(tr, goal[0])
         {
             a.cands.push(Cand { kind: CandKind::Auto, id: (!obls.is_empty()) as u32 });
@@ -657,5 +686,78 @@ mod tests {
         let norm_kind = s.project(2, &[kind_ty], env_opaque);
         assert_eq!(norm_kind.ans.status, Status::Ok);
         assert_eq!(s.term(&norm_kind), arch_kind);
+    }
+
+    #[test]
+    fn item_bound_proj_env_clause_does_not_block_or_cycle_auto_trait() {
+        // Reproduces `fnvrust/src/client/player.rs:1071` (`bevy_ecs` `#[derive(QueryData)]` `release_state`):
+        // `where &'static Marker: ReleaseStateQueryData` elaborates `<&Marker as WorldQuery>::State: Send` via item
+        // bound `type State: Send`. Evaluating `&Marker: ReleaseStateQueryData` -> `Marker: Component` -> `Marker: Send`
+        // must neither cycle on the item-bound projection nor let a deferred projection env clause suppress `Auto`.
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let self_param = ty::SELF_PARAM;
+        let t_param = tcx.mk(tk::PARAM, 0, 1);
+        let ref_t = tcx.mk(tk::REF, t_param, 0);
+        let marker = tcx.adt(6, &[]);
+        let ref_marker = tcx.mk(tk::REF, marker, 0);
+        let other = tcx.adt(7, &[]);
+        let actor_target = tcx.adt(8, &[]);
+
+        let state_self = tcx.alias(4, &[self_param]);
+        let state_ref_marker = tcx.alias(4, &[ref_marker]);
+        let pred_state_send = tcx.intern_list(&[state_self]);
+        let pred_rs_wq = tcx.intern_list(&[self_param]);
+        let pred_marker_send = tcx.intern_list(&[marker]);
+        let pred_t_comp = tcx.intern_list(&[t_param]);
+        let tref_comp_marker = tcx.intern_list(&[marker]);
+        let tref_ref_t = tcx.intern_list(&[ref_t]);
+        let tref_rs_target = tcx.intern_list(&[actor_target]);
+        let pred_target_ref_marker = tcx.intern_list(&[ref_marker]);
+        let explicit_proj_send = tcx.intern_list(&[state_ref_marker]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),     // 1: auto trait Send
+                (dk::TRAIT, 0, 2),     // 2: Component
+                (dk::TRAIT, 0, 3),     // 3: WorldQuery
+                (dk::ASSOC_TY, 3, 4),  // 4: WorldQuery::State: Send
+                (dk::TRAIT, 0, 5),     // 5: ReleaseStateQueryData: WorldQuery
+                (dk::STRUCT, 0, 6),    // 6: Marker
+                (dk::STRUCT, 0, 7),    // 7: Other
+                (dk::STRUCT, 0, 8),    // 8: ActorTarget
+                (dk::IMPL, 0, 9),      // 9: impl Component for Marker where Marker: Send
+                (dk::IMPL, 0, 10),     // 10: impl<T: Component> WorldQuery for &T
+                (dk::ASSOC_TY, 10, 4), // 11: type State = u32
+                (dk::IMPL, 0, 12),     // 12: impl<T: Component> ReleaseStateQueryData for &T
+                (dk::IMPL, 0, 13),     // 13: impl ReleaseStateQueryData for ActorTarget where &Marker: ReleaseStateQueryData
+            ],
+            &[0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0],
+        );
+        wb.w.dflags[1] = dyf::AUTO;
+        wb.w.trait_tys.insert(3, vec![4]);
+        wb.pred(4, pk::TRAIT, pk::TAG_BOUND, pred_state_send, 1);
+        wb.pred(5, pk::TRAIT, pk::TAG_SUPER, pred_rs_wq, 3);
+        wb.imp(imp(&tcx, 9, 2, marker, tref_comp_marker, 0));
+        wb.pred(9, pk::TRAIT, pk::TAG_PRED, pred_marker_send, 1);
+        wb.imp(imp(&tcx, 10, 3, ref_t, tref_ref_t, 0));
+        wb.pred(10, pk::TRAIT, pk::TAG_PRED, pred_t_comp, 2);
+        wb.w.ty_of[11] = u32_ty;
+        wb.w.assoc.insert((10, super::super::world::NS_TYPE | 4), 11);
+        wb.imp(imp(&tcx, 12, 5, ref_t, tref_ref_t, 0));
+        wb.pred(12, pk::TRAIT, pk::TAG_PRED, pred_t_comp, 2);
+        wb.imp(imp(&tcx, 13, 5, actor_target, tref_rs_target, 0));
+        wb.pred(13, pk::TRAIT, pk::TAG_PRED, pred_target_ref_marker, 5);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env_rs = s.env_of_def(13);
+        assert_eq!(s.eval(5, &[ref_marker], env_rs).ans.status, Status::Ok);
+
+        // Even an explicit non-item-bound deferred projection clause (`where <&Marker as WorldQuery>::State: Send`)
+        // must not suppress structural `Auto` fallback for an unrelated concrete struct `Other: Send`.
+        let env_explicit = s.add_env(vec![Clause::Trait { trait_def: 1, args: explicit_proj_send }]);
+        assert_eq!(s.eval(1, &[other], env_explicit).ans.status, Status::Ok);
     }
 }

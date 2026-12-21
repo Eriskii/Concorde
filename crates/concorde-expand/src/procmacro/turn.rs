@@ -252,6 +252,7 @@ impl Expander {
             let before = self.derives_before(n, attr);
             let stmts = self.stmt_position(n);
             let derives = (!before.is_empty()).then(|| {
+                self.record_derive_helpers(item);
                 let dead = self.dead[n..self.arena.end(n)].to_vec();
                 let u = self.pm_prep_derive(p, item, true);
                 for &d in &before {

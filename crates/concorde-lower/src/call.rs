@@ -391,11 +391,16 @@ impl Fx<'_, '_, '_> {
                         return self.emit_call(Target::Direct(f), &vals, ret);
                     }
                 }
-                if self.cx.is_c_abi_fn_ptr(ct) {
+                let lid = self.cx.ent(ct)[1];
+                let sig_never = self.cx.list(lid).last().is_some_and(|&r| self.cx.tkind(r) == tk::NEVER);
+                let call_ret = if sig_never { tyc::NEVER } else { ret };
+                let v = if self.cx.is_c_abi_fn_ptr(ct) {
                     let cu = self.cx.fn_ptr_can_unwind(ct);
-                    return self.extern_call_target(CTarget::Indirect(p), None, &vals, ret, cu);
-                }
-                self.emit_call(Target::Indirect(p), &vals, ret)
+                    self.extern_call_target(CTarget::Indirect(p), None, &vals, call_ret, cu)?
+                } else {
+                    self.emit_call(Target::Indirect(p), &vals, call_ret)?
+                };
+                if sig_never && self.cx.tkind(ret) != tk::NEVER { self.undef(ret) } else { Ok(v) }
             }
             _ => self.call_callable(n, callee, argn, ret),
         }
@@ -711,19 +716,28 @@ impl Fx<'_, '_, '_> {
         self.emit_call(Target::Direct(f), &arg_vals, ret)
     }
 
-    /// In a closure, a callee `f: &mut F` of the enclosing fn that the closure captured only behind the reference
-    /// (the call reborrows `*f`, so the capture is `*f`): the place of the `F`.
+    /// In a closure, a callee `f: &mut ... &mut F` of the enclosing fn that the closure captured only behind
+    /// references (`capture_expr::call` peels all `REF`/`REF_MUT` layers, so the capture is `*..*f`): the place of
+    /// the captured `F` (or an intermediate reference layer if captured shallower).
     fn callee_capture(&mut self, callee: u32) -> R<Option<(Pl, u32)>> {
         if self.clo.is_none() {
             return Ok(None);
         }
         let Some((var, chain)) = self.chain_of_named(callee) else { return Ok(None) };
-        if self.locals.contains_key(&var) || self.capture_place(var, &chain)?.is_some() {
+        let root = self.binding_root(var);
+        if self.locals.contains_key(&root) || self.capture_place(root, &chain)?.is_some() {
             return Ok(None);
         }
         let mut projs = chain;
-        projs.push(concorde_check::capture_place::PK::Deref);
-        self.capture_place(var, &projs)
+        let mut t = self.nty(callee)?;
+        while matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
+            projs.push(concorde_check::capture_place::PK::Deref);
+            if let Some(c) = self.capture_place(root, &projs)? {
+                return Ok(Some(c));
+            }
+            t = self.cx.pointee(t).unwrap();
+        }
+        Ok(None)
     }
 
     /// The method a call of the object `t` (`dyn Fn*`) goes through: its own trait's (`call` of `dyn Fn`, `call_mut`
@@ -920,10 +934,15 @@ impl Fx<'_, '_, '_> {
                 self.shim_call(def, &args, "closure_once", vals, ret)
             }
             Instance::Item { def: d, args: a } => {
+                // Defense-in-depth: a `-> !` callee takes no `sret` even if a caller coerced its node type directly.
+                let sig_never = self.sig_returns_never(d, &a);
+                let call_ret = if sig_never { tyc::NEVER } else { ret };
                 if let Some(v) = self.special_item(d, &a, &vals, ret)? {
                     return Ok(v);
                 }
-                if let Some(v) = self.try_inline_leaf(d, &a, &vals, ret)? {
+                if !sig_never
+                    && let Some(v) = self.try_inline_leaf(d, &a, &vals, ret)?
+                {
                     return Ok(v);
                 }
                 let mut vals = vals;
@@ -932,18 +951,22 @@ impl Fx<'_, '_, '_> {
                     vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
                 let f = self.cx.func_id(self.b.m, Key::item(d, a));
-                if self.cx.is_c_abi_def(d) {
+                let v = if self.cx.is_c_abi_def(d) {
                     if self.become_call.is_some() && self.become_call == self.cur_call {
                         self.become_call = None;
                     }
                     let cu = self.unwinds && !self.cx.cannot_unwind(d);
-                    return self.extern_call_target(CTarget::Direct(f), None, &vals, ret, cu);
-                }
-                self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
-                self.emit_call(Target::Direct(f), &vals, ret)
+                    self.extern_call_target(CTarget::Direct(f), None, &vals, call_ret, cu)?
+                } else {
+                    self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
+                    self.emit_call(Target::Direct(f), &vals, call_ret)?
+                };
+                if sig_never && self.cx.tkind(ret) != tk::NEVER { self.undef(ret) } else { Ok(v) }
             }
             Instance::Virtual { method, slot } => {
                 self.cx.sh.mark_virt_called(method);
+                let sig_never = self.sig_returns_never(method, &args);
+                let call_ret = if sig_never { tyc::NEVER } else { ret };
                 let (recv, rt) = *vals.first().ok_or("virtual call without a receiver")?;
                 let (d, vt) = self.dyn_receiver(recv, rt)?;
                 let fp = self.vtable_fn(vt, slot);
@@ -953,7 +976,8 @@ impl Fx<'_, '_, '_> {
                     let loc = self.caller_arg()?;
                     v2.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
-                self.emit_call(Target::Indirect(fp), &v2, ret)
+                let v = self.emit_call(Target::Indirect(fp), &v2, call_ret)?;
+                if sig_never && self.cx.tkind(ret) != tk::NEVER { self.undef(ret) } else { Ok(v) }
             }
             Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
             Instance::Unresolved(st, why) => {
@@ -1211,6 +1235,24 @@ impl Fx<'_, '_, '_> {
         let lt = self.cx.tcx().adt(ld, &[]);
         let v = self.call_def(ctor, vec![], vec![(size, usize_ty), (align, usize_ty)], lt)?;
         Ok((v, lt))
+    }
+
+    /// Whether callee `def` instantiated with `args` has a signature returning `!`.
+    fn sig_returns_never(&mut self, def: u32, args: &[u32]) -> bool {
+        let Some(&sig) = self.cx.w.ty_of.get(def as usize) else { return false };
+        if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+            return false;
+        }
+        let lid = self.cx.ent(sig)[1];
+        let l = self.cx.list(lid);
+        let Some(&raw_ret) = l.last() else { return false };
+        if raw_ret == tyc::NEVER {
+            return true;
+        }
+        if args.is_empty() {
+            return false;
+        }
+        self.cx.mono(raw_ret, args).is_ok_and(|r| self.cx.tkind(r) == tk::NEVER)
     }
 
     /// A C call through the GOT (AAPCS64 for scalars and pointers).

@@ -263,12 +263,14 @@ impl Fx<'_, '_, '_> {
         let sel = self.or_sel.get(&pat).copied();
         let end = self.b.new_block();
         for (i, &a) in alts.iter().enumerate() {
-            let next = if sel.is_some() || i + 1 < alts.len() { Some(self.b.new_block()) } else { None };
-            if let Some(s) = sel {
-                let c = self.konst(TY_I64, i as u64);
-                self.b.jmp_cmp(OP_JMP_NE, TY_I64, s, c, next.unwrap());
-            } else if let Some(nx) = next {
-                self.test_pat(a, pl, ty, nx)?;
+            let next = (i + 1 < alts.len()).then(|| self.b.new_block());
+            if let Some(nx) = next {
+                if let Some(s) = sel {
+                    let c = self.konst(TY_I64, i as u64);
+                    self.b.jmp_cmp(OP_JMP_NE, TY_I64, s, c, nx);
+                } else {
+                    self.test_pat(a, pl, ty, nx)?;
+                }
             }
             self.bind_at(a, pl, ty, origin, path)?;
             if let Some(nx) = next {

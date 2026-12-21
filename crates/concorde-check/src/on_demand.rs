@@ -292,7 +292,7 @@ impl OnDemand {
         cache: &mut ShardCheckCache<'_>,
     ) -> Option<Body> {
         let kd = sworld.kind(def);
-        if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+        if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
             || sworld.kind(sworld.parent(def)) == dk::FOREIGN_MOD
         {
             return None;
@@ -331,7 +331,11 @@ impl OnDemand {
             deleg_body::finish(&mut db);
             db.body
         } else {
-            let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
+            let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) {
+                k::CONST_INIT
+            } else {
+                k::FN_BODY
+            };
             let leaf = arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind)? as u32;
             let (mut b, rec_leaf) = if prov.ex.body_root.contains_key(&leaf) {
                 let b = if want_kind == k::CONST_INIT {

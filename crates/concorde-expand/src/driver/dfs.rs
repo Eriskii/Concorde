@@ -246,6 +246,7 @@ impl Expander {
             _ => &self.toks,
         };
         let caps = ExpandCaps::default();
+        let transparent = self.prog.macros[m as usize][2] & crate::program::MF_TRANSPARENT != 0;
         let r = plan_rules_in_with(
             &self.prog,
             m,
@@ -257,7 +258,7 @@ impl Expander {
             &mut lane.scr,
             caps,
             None,
-            defer,
+            defer && !transparent,
         );
         let arm = match r {
             Ok(arm) => arm,
@@ -272,6 +273,10 @@ impl Expander {
                 return idx;
             }
         };
+        if transparent {
+            let call_ctx = src.ctx[c.path_tok as usize];
+            lane.scr.plan.make_transparent(call_ctx);
+        }
         let lo = lane.toks.len();
         let n = lane.scr.plan.n_tok as usize;
         let (lane_src, cols) = Cols::spare_with_src(&mut lane.toks, n);

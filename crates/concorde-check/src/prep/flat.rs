@@ -153,17 +153,20 @@ fn pick(
     let found = par_blocks_on(own, defs, threads, PICK_BLOCK, |&d| {
         let kd = kind(d);
         let parent = defs_info.get(d as usize).map_or(crate::ast::NONE, |x| x.parent);
-        if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+        if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
             || kind(parent) == dk::FOREIGN_MOD
         {
             return Pick::NoBody;
         }
         let node = defs_info[d as usize].node;
-        let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else { return Pick::NoNode };
+        let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else {
+            return if kd == dk::FIELD { Pick::NoBody } else { Pick::NoNode };
+        };
         if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
             return Pick::Deleg;
         }
-        let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
+        let want_kind =
+            if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) { k::CONST_INIT } else { k::FN_BODY };
         match arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind) {
             Some(leaf) => Pick::Leaf(fnode, leaf as u32, roots.contains_key(&(leaf as u32))),
             None => Pick::NoBody,
@@ -280,7 +283,7 @@ fn take(
     let t = Instant::now();
     let span = concorde_cpu::trace::span("prep: flatten (or take)");
     let fresh = |&(d, fnode, leaf): &(u32, u32, u32)| {
-        if matches!(defs_info.get(d as usize).map_or(0, |x| x.kind), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+        if matches!(defs_info.get(d as usize).map_or(0, |x| x.kind), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) {
             flatten::flatten_const(exr, fnode, leaf, d)
         } else {
             flatten::flatten_fn(exr, fnode, leaf, d)

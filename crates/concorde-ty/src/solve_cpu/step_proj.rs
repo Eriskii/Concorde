@@ -168,18 +168,42 @@ impl Solver<'_> {
                 }
                 CandKind::Env => {
                     // Prefer an exact match (no deferred proj) over a deferred match (docs/TYPES.md rule 664).
+                    // Also accept an exact match against the winning `Clause::Trait` args (verified by `CANDEVAL`),
+                    // and reject deferred matches equating an abstract/opaque projection with a distinct head
+                    // (e.g. `<<O as Iterator>::Item as Iterator>::Item = Ty` matching `<O as Iterator>::Item`).
+                    const ABSTRACT_PROJ: u32 =
+                        tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
+                    let cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
+                    let win_args = match cls.get(sel.rec as usize) {
+                        Some(&Clause::Trait { args: wa, .. }) => Some(self.tcx.list(wa).to_vec()),
+                        _ => None,
+                    };
                     let mut found = None;
-                    for c in super::solver::env_clauses(self.table.envs, &self.envs, env).to_vec() {
+                    for c in cls.to_vec() {
                         if let Clause::Proj { item: it, args: a, term } = c
                             && it == item
                         {
+                            let al = self.tcx.list(a);
                             let mut st = UState::new(0);
-                            if clause_matches(&self.tcx, self.tcx.list(a), &args, &mut st) {
-                                if st.deferred.is_empty() {
+                            if clause_matches(&self.tcx, al, &args, &mut st) {
+                                if st.deferred.is_empty()
+                                    || win_args.as_ref().is_some_and(|wa| {
+                                        al.len() >= ntr && al[..ntr] == wa[..] && al[ntr..] == args[ntr..]
+                                    })
+                                {
                                     found = Some(term);
                                     break;
                                 }
-                                found = found.or(Some(term));
+                                let is_abs_proj = |x: u32| {
+                                    x != 0
+                                        && x != UNSET
+                                        && x & CONST_TAG == 0
+                                        && self.tcx.kind(x) == tk::ALIAS_PROJ
+                                        && self.tcx.flags(x) & ABSTRACT_PROJ != 0
+                                };
+                                if st.deferred.iter().all(|&(p, t, _)| !is_abs_proj(p) && !is_abs_proj(t)) {
+                                    found = found.or(Some(term));
+                                }
                             }
                         }
                     }
@@ -392,7 +416,7 @@ impl Solver<'_> {
         self.tcx.fold(term, &mut Replace { map: &map, mask: tf::HAS_OPAQUE })
     }
     /// Whether `t` is a projection whose self type is, through projections, an inference variable.
-    fn infer_rooted(&self, t: u32) -> bool {
+    pub(crate) fn infer_rooted(&self, t: u32) -> bool {
         let mut x = t;
         for _ in 0..8 {
             if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.tcx.kind(x) != tk::ALIAS_PROJ {

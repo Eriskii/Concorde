@@ -12,6 +12,9 @@ use concorde_resolve::consts::dk;
 /// The deepest self type (in projections) whose item bounds `add_item_bounds_seen` elaborates.
 const MAX_BOUND_DEPTH: u32 = 4;
 
+/// Maximum number of elaborated clauses in one param env (`rustc_type_ir::Interner` alone expands > 600 item bounds).
+const MAX_ENV_CLAUSES: usize = 4096;
+
 /// `env_clauses` walks at most this many defs up the `generics_parent` chain.
 const CHAIN: usize = 8;
 
@@ -240,7 +243,7 @@ impl Solver<'_> {
     fn add_item_bounds_seen(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
         let mut i = 0;
         let mut targs_buf: Vec<u32> = Vec::new();
-        while i < clauses.len() && clauses.len() < 600 {
+        while i < clauses.len() && clauses.len() < MAX_ENV_CLAUSES {
             let Clause::Trait { trait_def, args } = clauses[i] else {
                 i += 1;
                 continue;
@@ -556,5 +559,71 @@ mod tests {
         assert_eq!((u_sol.ans.status, s.term(&u_sol)), (Status::Rigid, u_item));
         let item_sol = s.project(4, &[i_item], env);
         assert_eq!((item_sol.ans.status, s.term(&item_sol)), (Status::Ok, u_item));
+    }
+
+    #[test]
+    fn large_trait_item_bounds_do_not_truncate_second_clause() {
+        // Reproduces `rustc_type_ir::Interner` (45+ associated types with 16+ bounds each = > 600 clauses) followed
+        // by a second `T: IntoIterator` where-clause: `<<T as IntoIterator>::IntoIter as Iterator>::Item` must still
+        // elaborate instead of truncating at the old 600-clause cap.
+        let mut tcx = tcx();
+        let (self_ty, i_param, t_param) = (ty::SELF_PARAM, tcx.mk(tk::PARAM, 0, 1), tcx.mk(tk::PARAM, 1, 2));
+        // Defs: 0 mod, 1 Iterator, 2 Iterator::Item, 3 IntoIterator, 4 IntoIterator::Item, 5 IntoIterator::IntoIter,
+        // 6 BigInterner, 7..23 16 marker traits, 23..63 40 assoc types of BigInterner, 63 fn_item.
+        let mut defs = vec![
+            (dk::MOD, NONE, 0),
+            (dk::TRAIT, 0, 1),
+            (dk::ASSOC_TY, 1, 2),
+            (dk::TRAIT, 0, 3),
+            (dk::ASSOC_TY, 3, 4),
+            (dk::ASSOC_TY, 3, 5),
+            (dk::TRAIT, 0, 6),
+        ];
+        let mut gens = vec![0, 1, 1, 1, 1, 1, 1];
+        let first_marker = defs.len() as u32;
+        for m in 0..16u32 {
+            defs.push((dk::TRAIT, 0, 100 + m));
+            gens.push(1);
+        }
+        let first_assoc = defs.len() as u32;
+        for a in 0..40u32 {
+            defs.push((dk::ASSOC_TY, 6, 200 + a));
+            gens.push(1);
+        }
+        let fn_def = defs.len() as u32;
+        defs.push((dk::FN, 0, 300));
+        gens.push(2);
+
+        let mut wb = WorldB::new(&defs, &gens);
+        // IntoIterator::IntoIter: Iterator<Item = Self::Item>
+        let self_into_iter = tcx.alias(5, &[self_ty]);
+        let self_into_item = tcx.alias(4, &[self_ty]);
+        let self_into_iter_list = tcx.intern_list(&[self_into_iter]);
+        let self_into_iter_item = tcx.alias(2, &[self_into_iter]);
+        wb.pred(5, pk::TRAIT, pk::TAG_BOUND, self_into_iter_list, 1);
+        wb.pred(5, pk::PROJ, pk::TAG_BOUND, self_into_iter_item, self_into_item);
+        // 40 associated types * 16 bounds = 640 clauses from `I: BigInterner` alone.
+        for a in 0..40u32 {
+            let assoc_def = first_assoc + a;
+            let self_assoc = tcx.alias(assoc_def, &[self_ty]);
+            let self_assoc_list = tcx.intern_list(&[self_assoc]);
+            for m in 0..16u32 {
+                wb.pred(assoc_def, pk::TRAIT, pk::TAG_BOUND, self_assoc_list, first_marker + m);
+            }
+        }
+        // fn<I: BigInterner, T: IntoIterator>()
+        let i_list = tcx.intern_list(&[i_param]);
+        let t_list = tcx.intern_list(&[t_param]);
+        wb.pred(fn_def, pk::TRAIT, pk::TAG_PRED, i_list, 6);
+        wb.pred(fn_def, pk::TRAIT, pk::TAG_PRED, t_list, 3);
+        let w = wb.build();
+
+        let t_into_iter = tcx.alias(5, &[t_param]);
+        let t_into_item = tcx.alias(4, &[t_param]);
+        let mut s = Solver::new(&w, tcx);
+        let env = s.env_of_def(fn_def);
+        let sol = s.project(2, &[t_into_iter], env);
+        assert_eq!(sol.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol), t_into_item);
     }
 }

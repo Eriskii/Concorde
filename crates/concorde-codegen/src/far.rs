@@ -36,50 +36,79 @@ fn reach(size: u32) -> u32 {
     }
 }
 
-/// The slot operands of `op` (`CopyN`'s frame ranges and `FrameAddr`'s target are not among them).
-pub fn operands(op: &Op) -> Vec<Opnd> {
+/// Zero-allocation slot operands of `op` (`CopyN`'s frame ranges and `FrameAddr`'s target are not among them).
+fn op_operands(op: &Op) -> ([Opnd; 3], usize) {
     let t = tsz(op.ty);
     let sub = (op.flags & 7) as u8;
     let i = |field, size| Opnd { field, size, input: true, lim: reach(size) };
     let o = |field, size| Opnd { field, size, input: false, lim: reach(size) };
     // A value and its flag byte (overflow pairs, compare-and-swap): the byte's reach.
     let pair = |field, size| Opnd { field, size, input: false, lim: 4096 };
+    let z = Opnd { field: 0, size: 0, input: false, lim: 0 };
+    let a1 = |x| ([x, z, z], 1);
+    let a2 = |x, y| ([x, y, z], 2);
+    let a3 = |x, y, w| ([x, y, w], 3);
     match op.code {
-        OP_CONST | OP_COPY | OP_TRUNC => {
-            if op.code == OP_CONST {
-                vec![o(0, t)]
-            } else {
-                vec![o(0, t), i(1, t)]
+        OP_CONST => a1(o(0, t)),
+        OP_COPY | OP_TRUNC => a2(o(0, t), i(1, t)),
+        OP_GLOBALADDR | OP_FUNCADDR | OP_FRAMEADDR | OP_TLSADDR | OP_PARAMADDR => a1(o(0, 8)),
+        OP_LOAD | OP_ATOMIC_LOAD => a2(o(0, t), i(1, 8)),
+        OP_STORE | OP_ATOMIC_STORE => a2(i(0, 8), i(1, t)),
+        OP_MEMCPY => a2(i(0, 8), i(1, 8)),
+        OP_PTRIDX => a3(o(0, 8), i(1, 8), i(2, 8)),
+        OP_LOAD_IDX => a3(o(0, t), i(1, 8), i(2, 8)),
+        OP_STORE_IDX => a3(i(0, 8), i(1, t), i(2, 8)),
+        OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => a3(o(0, t), i(1, t), i(2, t)),
+        OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => a2(o(0, t), i(1, t)),
+        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => a2(o(0, t), i(1, tsz(sub))),
+        OP_FPTOSI | OP_FPTOUI => a2(o(0, t), i(1, if sub == 0 { 4 } else { 8 })),
+        OP_FPEXT => a2(o(0, 8), i(1, 4)),
+        OP_FPTRUNC => a2(o(0, 4), i(1, 8)),
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 2 => a3(o(0, t), i(1, t), i(2, t)),
+        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => a2(o(0, t), i(1, t)),
+        OP_ADDOVF_U..=OP_MULOVF_S => a3(pair(0, t + 1), i(1, t), i(2, t)),
+        OP_ICMP_EQ..=OP_ICMP_SLE if sub == 1 => a2(o(0, 1), i(1, t)),
+        OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => a3(o(0, 1), i(1, t), i(2, t)),
+        OP_JMPNZ | OP_JMPZ => a1(i(1, 1)),
+        OP_JMP_EQ..=OP_JMP_SLE if sub == 1 => a1(i(1, t)),
+        OP_JMP_EQ..=OP_JMP_SLE => a2(i(1, t), i(2, t)),
+        OP_RETI => a1(i(1, t)),
+        OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_RETVAL | OP_RETVALF => a1(o(0, t)),
+        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => a1(i(1, t)),
+        OP_CALLIND | OP_TAILCALLIND | OP_VLD | OP_ZLD => a1(i(1, 8)),
+        OP_VST | OP_ZST => a1(i(0, 8)),
+        OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => a3(o(0, t), i(1, 8), i(2, t)),
+        OP_ATOMIC_CAS => a3(pair(0, t + 1), i(1, 8), Opnd { field: 2, size: 2 * t, input: true, lim: 4096 }),
+        _ => ([z, z, z], 0),
+    }
+}
+
+/// The slot operands of `op` (`CopyN`'s frame ranges and `FrameAddr`'s target are not among them).
+pub fn operands(op: &Op) -> Vec<Opnd> {
+    let (arr, n) = op_operands(op);
+    arr[..n].to_vec()
+}
+
+/// Whether any op in `ops` accesses a frame slot (including sub-fields of larger stack objects or `CopyN` endpoints)
+/// beyond its direct scaled-immediate reach.
+pub fn has_far_op(ops: &[Op]) -> bool {
+    for op in ops {
+        if op.code == OP_COPYN && (op.d >= 4096 || op.a >= 4096) {
+            return true;
+        }
+        let (opnds, n) = op_operands(op);
+        for od in &opnds[..n] {
+            let off = match od.field {
+                0 => op.d,
+                1 => op.a,
+                _ => op.b,
+            };
+            if off + od.size > od.lim {
+                return true;
             }
         }
-        OP_GLOBALADDR | OP_FUNCADDR | OP_FRAMEADDR | OP_TLSADDR | OP_PARAMADDR => vec![o(0, 8)],
-        OP_LOAD | OP_ATOMIC_LOAD => vec![o(0, t), i(1, 8)],
-        OP_STORE | OP_ATOMIC_STORE => vec![i(0, 8), i(1, t)],
-        OP_MEMCPY => vec![i(0, 8), i(1, 8)],
-        OP_PTRIDX => vec![o(0, 8), i(1, 8), i(2, 8)],
-        OP_LOAD_IDX => vec![o(0, t), i(1, 8), i(2, 8)],
-        OP_STORE_IDX => vec![i(0, 8), i(1, t), i(2, 8)],
-        OP_ADD..=OP_SREM | OP_FADD..=OP_FDIV => vec![o(0, t), i(1, t), i(2, t)],
-        OP_ADDI..=OP_ASHRI | OP_XORI | OP_NEG | OP_NOT | OP_FNEG | OP_FSQRT => vec![o(0, t), i(1, t)],
-        OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => vec![o(0, t), i(1, tsz(sub))],
-        OP_FPTOSI | OP_FPTOUI => vec![o(0, t), i(1, if sub == 0 { 4 } else { 8 })],
-        OP_FPEXT => vec![o(0, 8), i(1, 4)],
-        OP_FPTRUNC => vec![o(0, 4), i(1, 8)],
-        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 2 => vec![o(0, t), i(1, t), i(2, t)],
-        OP_ADDOVF_U | OP_ADDOVF_S | OP_SUBOVF_U | OP_SUBOVF_S if sub == 3 => vec![o(0, t), i(1, t)],
-        OP_ADDOVF_U..=OP_MULOVF_S => vec![pair(0, t + 1), i(1, t), i(2, t)],
-        OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => vec![o(0, 1), i(1, t), i(2, t)],
-        OP_JMPNZ | OP_JMPZ => vec![i(1, 1)],
-        OP_JMP_EQ..=OP_JMP_SLE => vec![i(1, t), i(2, t)],
-        OP_RETI => vec![i(1, t)],
-        OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_RETVAL | OP_RETVALF => vec![o(0, t)],
-        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => vec![i(1, t)],
-        OP_CALLIND | OP_TAILCALLIND | OP_VLD | OP_ZLD => vec![i(1, 8)],
-        OP_VST | OP_ZST => vec![i(0, 8)],
-        OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => vec![o(0, t), i(1, 8), i(2, t)],
-        OP_ATOMIC_CAS => vec![pair(0, t + 1), i(1, 8), Opnd { field: 2, size: 2 * t, input: true, lim: 4096 }],
-        _ => vec![],
     }
+    false
 }
 
 /// How an op takes part in passing values in registers: 1 sets registers a later op reads (arguments, calls,
@@ -168,7 +197,8 @@ pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch:
         let mut next = scratch + 16;
         let mut ops: Vec<Op> = old[i..j].to_vec();
         for op in ops.iter_mut() {
-            for od in operands(op) {
+            let (opnds, n_opnds) = op_operands(op);
+            for &od in &opnds[..n_opnds] {
                 let off = *field(op, od.field);
                 if off + od.size <= od.lim {
                     continue;
@@ -221,4 +251,59 @@ pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch:
         m.block_first_op.as_mut_slice()[b] = newpos[f];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::FuncBuilder;
+    use concorde_gpu::MetalContext;
+
+    #[test]
+    fn composite_subfield_jmpnz_without_allow_far_triggers_out_of_reach_retry() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let f = m.declare_func();
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let target = b.new_block();
+        // Large composite slot (size > 16) places offset 22_616 past byte reach (4096) without tripping `slot_bytes`.
+        let _pad = b.slot_bytes(22_616, 8);
+        let obj = b.slot_bytes(24, 8);
+        assert!(obj >= 22_616);
+        b.jmp_nz(obj, target);
+        b.place(target);
+        b.ret();
+        assert!(b.needs_far(), "needs_far must detect narrow sub-field access on composite slot");
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || b.finish()));
+        let p = err.expect_err("finish without allow_far must panic with out-of-direct-reach so lower retries");
+        let msg = p
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(msg.contains("out of direct reach"), "unexpected panic: {msg}");
+    }
+
+    #[test]
+    fn composite_subfield_jmpnz_with_allow_far_and_small_reserve_legalizes() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let f = m.declare_func();
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        // Mirrors `concorde-lower`'s retry path (`allow_far` + `reserve_small`): standalone narrow slots stay < 4096
+        // so `self.far` stays `Some((scratch, false))` until `has_far_op` scans the emitted ops.
+        b.allow_far();
+        b.reserve_small(3328);
+        let target = b.new_block();
+        let _pad = b.slot_bytes(20_000, 8);
+        let obj = b.slot_bytes(24, 8);
+        assert!(obj >= 22_000);
+        b.jmp_nz(obj, target);
+        b.jmp_z(obj, target);
+        b.place(target);
+        b.ret();
+        assert!(b.needs_far());
+        b.finish();
+        assert!(!has_far_op(m.ops()), "far::legalize must rewrite all far OP_JMPNZ/OP_JMPZ operands");
+    }
 }

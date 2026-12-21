@@ -157,8 +157,22 @@ impl<'w> Chk<'w> {
             return false;
         }
         let input0 = l[1];
-        // A projection that stays rigid (`<P as Pattern>::Searcher`) is an opaque type: only a bare `Self` accepts it.
-        if matches!(self.kind(adj), tk::ALIAS_PROJ | tk::ALIAS_OPAQUE) && self.kind(input0) != tk::PARAM {
+        // A projection that stays rigid (`<P as Pattern>::Searcher`, `<Cx as TypeInformationCtxt>::TypeckResults`) is
+        // an opaque type: only a bare `Self` (or matching projection/opaque) accepts it, including behind `&`/`&mut`/ptrs.
+        let (mut p_in, mut p_adj) = (input0, adj);
+        while p_in != 0 && p_adj != 0 && p_in != UNSET && p_adj != UNSET && (p_in | p_adj) & CONST_TAG == 0 {
+            let (ki, ka) = (self.kind(p_in), self.kind(p_adj));
+            if ki == ka && matches!(ki, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT) {
+                p_in = self.ent(p_in)[1];
+                p_adj = self.ent(p_adj)[1];
+            } else {
+                break;
+            }
+        }
+        if matches!(self.kind(p_adj), tk::ALIAS_PROJ | tk::ALIAS_OPAQUE)
+            && !matches!(self.kind(p_in), tk::PARAM | tk::ALIAS_PROJ)
+            && p_in != p_adj
+        {
             return false;
         }
         if !xform_head_may_match(&self.s.tcx, input0, adj, 0) {
@@ -199,8 +213,21 @@ impl<'w> Chk<'w> {
         st.ivar.clear();
         st.ipat.clear();
         st.deferred.clear();
+        // Also reject rigid `ALIAS_PROJ` receivers nested inside arbitrary wrappers (`Pin<&P>`, `Box<P>`, `Arc<P>`)
+        // that `unify_args` deferred against a concrete non-`PARAM` type (`TypeckResults`, etc.).
+        let rigid_proj_mismatch = |st: &concorde_ty::solve_cpu::unify::UState, tcx: &Tcx| {
+            st.deferred.iter().any(|&(p, t, _)| {
+                p != t
+                    && is_ty(p)
+                    && is_ty(t)
+                    && tcx.kind(t) == tk::ALIAS_PROJ
+                    && tcx.flags(t) & tf::HAS_INFER == 0
+                    && !matches!(tcx.kind(p), tk::PARAM | tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+            })
+        };
         let ok = if !has_infer {
-            let matched = unify_args(&self.s.tcx, &[input0], &[adj], &mut st, false);
+            let matched = unify_args(&self.s.tcx, &[input0], &[adj], &mut st, false)
+                && !rigid_proj_mismatch(&st, &self.s.tcx);
             if matched && let Some(out) = out_pbind {
                 out.clear();
                 out.extend_from_slice(&st.pbind);
@@ -208,7 +235,8 @@ impl<'w> Chk<'w> {
             matched
         } else {
             let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
-            let matched = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false);
+            let matched = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false)
+                && !rigid_proj_mismatch(&st, &self.s.tcx);
             if matched && let Some(out) = out_pbind {
                 out.clear();
                 out.reserve(st.pbind.len());
@@ -225,6 +253,15 @@ impl<'w> Chk<'w> {
     #[inline]
     fn xform_matches_bool(&mut self, item: u32, adj: u32) -> bool {
         self.xform_match_into(item, adj, None)
+    }
+
+    /// Whether matching `item`'s receiver against `adj` constrains at least one inference variable in `adj`
+    /// (so concrete specialization like `GetSpan<Span>::__into_span` waits for `?T`, whereas an unconditional
+    /// generic impl like `Vec<T>::as_mut_slice` does not wait for `[T]::as_mut_slice` at a later deref step).
+    fn xform_binds_infer(&mut self, item: u32, adj: u32) -> bool {
+        self.scratch_tmp.probe_ustate.ivar.clear();
+        self.xform_matches_bool(item, adj)
+            && self.scratch_tmp.probe_ustate.ivar.iter().any(|&b| b != UNSET)
     }
 
     fn xform_matches(&mut self, item: u32, adj: u32) -> Option<Vec<u32>> {
@@ -253,8 +290,89 @@ impl<'w> Chk<'w> {
         self.trait_applies(bi, tr, pbind).is_some()
     }
 
-    /// Whether a trait candidate other than `hit` fits a later probe position than step `si`, mode `mode` (an
-    /// autoref of the same step, or a later step).
+    /// When multiple inherent candidates exist across the autoderef chain (e.g. `RawList::iter` shadowing `<[T]>::iter`
+    /// in `rustc_middle/src/ty/generic_args.rs:710`), check whether an inherent method whose return type holds a
+    /// projection that rustc's probe normalizes (`probe.rs:2036`) has an own where-clause that definitely fails
+    /// (`Status::No`) for the receiver's concrete bound parameters `pbind`.
+    fn inh_where_fails(&mut self, bi: usize, item: u32, pbind: &[u32]) -> bool {
+        let n_item = self.w.preds_of(item).len();
+        if n_item == 0 {
+            return false;
+        }
+        let ret_has_proj = {
+            let sig = self.w.ty_of[item as usize];
+            sig != 0
+                && self.kind(sig) == tk::FN_PTR
+                && self
+                    .list_ref(self.ent(sig)[1])
+                    .last()
+                    .is_some_and(|&ret| self.s.tcx.arg_flags(ret) & tf::HAS_PROJ != 0)
+        };
+        if !ret_has_proj {
+            return false;
+        }
+        for pi in 0..n_item {
+            let pr = self.w.preds_of(item)[pi];
+            if pr.kind != concorde_ty::consts::pk::TRAIT || pr.neg || pr.a == 0 {
+                continue;
+            }
+            let raw = self.list_ref(pr.a).to_vec();
+            let mut args = Vec::with_capacity(raw.len());
+            let mut complete = true;
+            for t in raw {
+                let s = if t & CONST_TAG != 0 {
+                    t
+                } else if self.kind(t) == tk::PARAM {
+                    let idx = self.ent(t)[1] as usize;
+                    match pbind.get(idx).copied() {
+                        Some(v) if v != UNSET => v,
+                        _ => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                } else if self.s.tcx.arg_flags(t) & tf::HAS_PARAM != 0 {
+                    if pbind.contains(&UNSET) {
+                        complete = false;
+                        break;
+                    }
+                    self.s.tcx.subst(t, pbind)
+                } else {
+                    t
+                };
+                if s & CONST_TAG == 0 && self.s.tcx.arg_flags(s) & tf::HAS_INFER != 0 {
+                    complete = false;
+                    break;
+                }
+                args.push(s);
+            }
+            if !complete {
+                continue;
+            }
+            self.use_eval = true;
+            let st = self.solve_trait_ans(bi, pr.b, &args, false).status;
+            self.use_eval = false;
+            if st == Status::No {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether trait `tr` has a concrete `&ConcreteType` impl (as in same-trait autoref specialization like
+    /// `impl<T: Parse> ManyhowParse<T> for &WhatType<T>`), excluding forwarding ref-blankets (`impl<T> Tr for &T`).
+    fn has_concrete_ref_impl(&self, tr: u32) -> bool {
+        let Some(&[a, _, e]) = self.w.tseg.get(tr as usize) else { return false };
+        (a..e).any(|i| {
+            let st = self.w.impls[self.w.tent[i as usize][2] as usize].self_ty;
+            self.kind(st) == tk::REF && self.kind(self.ent(st)[1]) != tk::PARAM
+        })
+    }
+
+    /// Whether a trait candidate fits a later probe position than step `si`, mode `mode` (an autoref of the same step,
+    /// or a later step) — including the same `(tr, item)` at `m2 == 1` (`&`) when `tr` has a concrete `&ConcreteType`
+    /// specialization impl (like `manyhow`'s `ManyhowParse<T>` on `WhatType<T>` vs `&WhatType<T>`), never triggering
+    /// on forwarding blankets like `Iterator for &mut I` or `Clone for &T`.
     #[allow(clippy::too_many_arguments)]
     fn later_trait_fits(
         &mut self,
@@ -263,16 +381,22 @@ impl<'w> Chk<'w> {
         si: usize,
         mode: u8,
         hit: (u32, u32),
+        hit_self: Option<u32>,
         tcands: &[(u32, u32)],
         pb: &mut Vec<u32>,
     ) -> bool {
+        let same_trait_ref_spec = self.has_concrete_ref_impl(hit.0);
         for (sj, &(s, _)) in steps.iter().enumerate().skip(si) {
             let first = if sj == si { mode + 1 } else { 0 };
             for m2 in first..3 {
                 let adj2 = self.adjusted_ty(s, m2);
                 for &(tr, item) in tcands {
-                    if (tr, item) != hit
-                        && self.xform_match_into(item, adj2, Some(pb))
+                    let is_same = (tr, item) == hit;
+                    if is_same && !(m2 == 1 && same_trait_ref_spec) {
+                        continue;
+                    }
+                    if self.xform_match_into(item, adj2, Some(pb))
+                        && (!is_same || pb.first().copied() != hit_self)
                         && self.trait_applicable(bi, tr, pb)
                     {
                         return true;
@@ -489,13 +613,20 @@ impl<'w> Chk<'w> {
                     // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
                     // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
                     let (mut unst_first, mut unst_count) = (UNSET, 0u32);
+                    let multi_inh = inh_all.len() > 1;
                     for &(_imp, item) in inh_all {
                         // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
                         // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
                         if !self.field_visible(bi, item) {
                             continue;
                         }
-                        if self.xform_matches_bool(item, adj) {
+                        let matched = if multi_inh {
+                            self.xform_match_into(item, adj, Some(&mut ps.pb))
+                                && !self.inh_where_fails(bi, item, &ps.pb)
+                        } else {
+                            self.xform_matches_bool(item, adj)
+                        };
+                        if matched {
                             if self.unstable_here(bi, item) {
                                 if unst_count == 0 {
                                     unst_first = item;
@@ -538,7 +669,8 @@ impl<'w> Chk<'w> {
                         // split an internal node lost the edge (rule 465).
                         if self.phase < 1
                             && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                            && self.other_mode_fits(bi, s, mode, item, inh_all)
+                            && self.xform_binds_infer(item, adj)
+                            && self.other_mode_fits(bi, &steps, si, mode, item, inh_all)
                         {
                             return None;
                         }
@@ -606,9 +738,14 @@ impl<'w> Chk<'w> {
                     && !ps.unproven.is_empty()
                     && self.phase < 1
                     && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                    && self.later_trait_fits(bi, &steps, si, mode, ps.hits[0], &ps.tcands, &mut ps.later_pb)
                 {
-                    return None;
+                    let hit_self = self
+                        .xform_match_into(ps.hits[0].1, adj, Some(&mut ps.pb))
+                        .then(|| ps.pb.first().copied())
+                        .flatten();
+                    if self.later_trait_fits(bi, &steps, si, mode, ps.hits[0], hit_self, &ps.tcands, &mut ps.later_pb) {
+                        return None;
+                    }
                 }
                 // Unstable trait methods (`#[unstable]` in another crate, its feature not enabled here) are no
                 // candidates while a stable one is found at this step or a later one (rustc keeps them for the end).
@@ -655,14 +792,26 @@ impl<'w> Chk<'w> {
         unstable_pick
     }
 
-    /// Whether an inherent candidate other than `item` accepts the step's type `s` at a mode after `mode` (autoref,
-    /// autoref-mut).
-    fn other_mode_fits(&mut self, bi: usize, s: u32, mode: u8, item: u32, inh: &[(u32, u32)]) -> bool {
-        for m2 in mode + 1..3 {
-            let adj2 = self.adjusted_ty(s, m2);
-            for &(_imp, it) in inh {
-                if it != item && self.field_visible(bi, it) && self.xform_matches_bool(it, adj2) {
-                    return true;
+    /// Whether an inherent candidate other than `item` accepts a later mode (autoref, autoref-mut) or a later
+    /// autoderef step in `steps` (e.g. `quote 1.0.47`'s `GetSpan<T> -> GetSpanInner<T> -> GetSpanBase<T>`
+    /// inherent-method autoderef specialization before `?T` resolves).
+    fn other_mode_fits(
+        &mut self,
+        bi: usize,
+        steps: &[(u32, bool)],
+        si: usize,
+        mode: u8,
+        item: u32,
+        inh: &[(u32, u32)],
+    ) -> bool {
+        for (sj, &(s, _)) in steps.iter().enumerate().skip(si) {
+            let first = if sj == si { mode + 1 } else { 0 };
+            for m2 in first..3 {
+                let adj2 = self.adjusted_ty(s, m2);
+                for &(_imp, it) in inh {
+                    if it != item && self.field_visible(bi, it) && self.xform_matches_bool(it, adj2) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1055,5 +1204,282 @@ mod tests {
         let resolved = chk.resolve(ref_mut_v);
         let pick = chk.probe(0, 0, resolved, 1, None).expect("resolved &mut VecLike<u8> must pick inherent len");
         assert_eq!((pick.item, pick.trait_), (6, None));
+    }
+
+    /// Reproduces `quote 1.0.47` (`#1444`): `GetSpan<T> --Deref--> GetSpanInner<T>` where `impl GetSpan<u32>` has
+    /// `into_span(self)` and `impl GetSpanInner<bool>` has `into_span(&self)`. In Phase 0 with `?T` still open,
+    /// `other_mode_fits` must scan later autoderef steps so `GetSpan<?T>.into_span()` waits rather than locking
+    /// `GetSpan<u32>::into_span` on `GetSpan<bool>`.
+    #[test]
+    fn other_mode_fits_waits_for_later_deref_step_specialization() {
+        use crate::ast::{Body, NONE};
+        use crate::cx::{Chk, Lang};
+        use crate::test_util::{def, empty_facts, empty_world, fn_sig, impl_rec};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::solve_cpu::world::NS_TYPE;
+        use concorde_ty::solve_cpu::{Solver, simp_of};
+
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        // Defs: 0=mod, 1=trait Deref, 2=Deref::Target, 3=struct GetSpan<T>, 4=struct GetSpanInner<T>,
+        //       5=impl<T> Deref for GetSpan<T>, 6=type Target = GetSpanInner<T>,
+        //       7=impl GetSpan<u32>, 8=into_span(self),
+        //       9=impl GetSpanInner<bool>, 10=into_span(&self), 11=fn caller
+        let gs_p0 = tcx.adt(3, &[p0]);
+        let gsi_p0 = tcx.adt(4, &[p0]);
+        let gs_u32 = tcx.adt(3, &[u32_ty]);
+        let gsi_bool = tcx.adt(4, &[ty::BOOL]);
+        let ref_gsi_bool = tcx.mk(tk::REF, gsi_bool, 0);
+        let gs_bool = tcx.adt(3, &[ty::BOOL]);
+        let sig_gs = fn_sig(&mut tcx, &[gs_u32], u32_ty);
+        let sig_gsi = fn_sig(&mut tcx, &[ref_gsi_bool], u32_ty);
+        let caller_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        let deref_tref = tcx.intern_list(&[gs_p0]);
+        tcx.freeze();
+
+        let mut w = empty_world(12);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        w.gen_total[1] = 1;
+        w.defs[2] = def(dk::ASSOC_TY, 1, 0);
+        w.gen_total[2] = 1;
+        w.defs[3] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[3], w.gen_own[3]) = (1, 1);
+        w.defs[4] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[4], w.gen_own[4]) = (1, 1);
+        w.defs[5] = def(dk::IMPL, 0, 0);
+        (w.gen_total[5], w.gen_own[5], w.impl_trait[5], w.ty_of[5]) = (1, 1, 1, gs_p0);
+        w.defs[6] = def(dk::ASSOC_TY, 5, 0);
+        (w.gen_total[6], w.ty_of[6]) = (1, gsi_p0);
+        w.defs[7] = def(dk::IMPL, 0, 0);
+        w.ty_of[7] = gs_u32;
+        w.defs[8] = def(dk::ASSOC_FN, 7, 1);
+        w.ty_of[8] = sig_gs;
+        w.defs[9] = def(dk::IMPL, 0, 0);
+        w.ty_of[9] = gsi_bool;
+        w.defs[10] = def(dk::ASSOC_FN, 9, 1);
+        w.ty_of[10] = sig_gsi;
+        w.defs[11] = def(dk::FN, 0, 0);
+        w.ty_of[11] = caller_sig;
+
+        w.assoc.insert((1, NS_TYPE | 0), 2);
+        w.assoc.insert((5, NS_TYPE | 0), 6);
+        let simp_gs = simp_of(&tcx, gs_p0);
+        let simp_gsi = simp_of(&tcx, gsi_p0);
+        w.impls.push(impl_rec(5, 1, gs_p0, simp_gs, deref_tref));
+        w.tent = vec![[1, simp_gs, 0]];
+        w.tseg[1] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["Target".into(), "into_span".into()];
+        f.has_self[8] = true;
+        f.has_self[10] = true;
+        f.inherent_methods.insert((simp_gs, 1), vec![(7, 8)]);
+        f.inherent_methods.insert((simp_gsi, 1), vec![(9, 10)]);
+
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target) = (1, 2);
+        let b = Body { def: 11, ..Default::default() };
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+
+        let v = chk.fresh();
+        let gs_v = chk.adt(3, &[v]);
+        // Phase 0 with `?T` unresolved: must wait because `GetSpanInner<bool>::into_span` fits at deref step 1.
+        assert!(
+            chk.probe(0, 0, gs_v, 1, None).is_none(),
+            "phase 0 must wait when a later autoderef step has another inherent candidate"
+        );
+        // Once `?T` resolves to `bool`, probing picks `GetSpanInner<bool>::into_span` at step 1, mode 1 (`&self`).
+        chk.unify(v, ty::BOOL);
+        chk.inf.drain(&mut chk.s.tcx);
+        let pick = chk.probe(0, 0, gs_bool, 1, None).expect("resolved GetSpan<bool> must pick GetSpanInner::into_span");
+        assert_eq!((pick.item, pick.step, pick.mode), (10, 1, 1));
+    }
+
+    /// Regression for `rustc_mir_build/src/builder/matches/mod.rs:1900,1918`:
+    /// an unconditional generic inherent impl (`impl<T> VecLike<T> { fn as_mut_slice(&mut self) }`) must NOT wait in
+    /// Phase 0 just because a later deref step (`[T]`) also defines `as_mut_slice(&mut self)`.
+    #[test]
+    fn generic_inherent_impl_does_not_wait_for_later_deref_step() {
+        use crate::ast::{Body, NONE};
+        use crate::cx::{Chk, Lang};
+        use crate::test_util::{def, empty_facts, empty_world, fn_sig, impl_rec};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::solve_cpu::world::NS_TYPE;
+        use concorde_ty::solve_cpu::{Solver, simp_of};
+
+        let mut tcx = base_tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let vec_p0 = tcx.adt(3, &[p0]);
+        let sl_p0 = tcx.mk(tk::SLICE, p0, 0);
+        let mut_vec_p0 = tcx.mk(tk::REF_MUT, vec_p0, 0);
+        let mut_sl_p0 = tcx.mk(tk::REF_MUT, sl_p0, 0);
+        let sig_vec = fn_sig(&mut tcx, &[mut_vec_p0], mut_sl_p0);
+        let sig_sl = fn_sig(&mut tcx, &[mut_sl_p0], mut_sl_p0);
+        let caller_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+        let deref_tref = tcx.intern_list(&[vec_p0]);
+        tcx.freeze();
+
+        // Defs: 0=mod, 1=Deref, 2=Target, 3=VecLike<T>, 4=impl<T> Deref for VecLike<T>, 5=Target=[T],
+        //       6=impl<T> VecLike<T>, 7=VecLike::as_mut_slice, 8=impl<T> [T], 9=slice::as_mut_slice, 10=fn caller
+        let mut w = empty_world(11);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        w.gen_total[1] = 1;
+        w.defs[2] = def(dk::ASSOC_TY, 1, 0);
+        w.gen_total[2] = 1;
+        w.defs[3] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[3], w.gen_own[3]) = (1, 1);
+        w.defs[4] = def(dk::IMPL, 0, 0);
+        (w.gen_total[4], w.gen_own[4], w.impl_trait[4], w.ty_of[4]) = (1, 1, 1, vec_p0);
+        w.defs[5] = def(dk::ASSOC_TY, 4, 0);
+        (w.gen_total[5], w.ty_of[5]) = (1, sl_p0);
+        w.defs[6] = def(dk::IMPL, 0, 0);
+        (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (1, 1, vec_p0);
+        w.defs[7] = def(dk::ASSOC_FN, 6, 1);
+        (w.gen_total[7], w.ty_of[7]) = (1, sig_vec);
+        w.defs[8] = def(dk::IMPL, 0, 0);
+        (w.gen_total[8], w.gen_own[8], w.ty_of[8]) = (1, 1, sl_p0);
+        w.defs[9] = def(dk::ASSOC_FN, 8, 1);
+        (w.gen_total[9], w.ty_of[9]) = (1, sig_sl);
+        w.defs[10] = def(dk::FN, 0, 0);
+        w.ty_of[10] = caller_sig;
+
+        w.assoc.insert((1, NS_TYPE | 0), 2);
+        w.assoc.insert((4, NS_TYPE | 0), 5);
+        let simp_vec = simp_of(&tcx, vec_p0);
+        let simp_sl = simp_of(&tcx, sl_p0);
+        w.impls.push(impl_rec(4, 1, vec_p0, simp_vec, deref_tref));
+        w.tent = vec![[1, simp_vec, 0]];
+        w.tseg[1] = [0, NONE, 1];
+
+        let mut f = empty_facts(&w);
+        f.syms = vec!["Target".into(), "as_mut_slice".into()];
+        f.has_self[7] = true;
+        f.has_self[9] = true;
+        f.inherent_methods.insert((simp_vec, 1), vec![(6, 7)]);
+        f.inherent_methods.insert((simp_sl, 1), vec![(8, 9)]);
+
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target) = (1, 2);
+        let b = Body { def: 10, ..Default::default() };
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+
+        let v = chk.fresh();
+        let vec_v = chk.adt(3, &[v]);
+        let pick = chk
+            .probe(0, 0, vec_v, 1, None)
+            .expect("unconditional generic VecLike::as_mut_slice must resolve in Phase 0");
+        assert_eq!((pick.item, pick.step, pick.mode), (7, 0, 2));
+    }
+
+    /// Regression for `rustc_hir_typeck::expr_use_visitor` (`#1532` / `#1533`):
+    /// a rigid projection receiver `P = <C as Ctx>::Handle` with `P: Deref<Target = Inner>` calling
+    /// `Inner::get(&self)` must NOT false-match `&Inner` at step 0 (`&P`) and skip `Deref::deref`; it must
+    /// advance to step 1 and record `[Adj::Deref { overloaded: true }, Adj::Borrow { mutable: false }]`.
+    /// Likewise `Pin<&P>` must not match `Pin<&Inner>` via deferred unification.
+    #[test]
+    fn rigid_projection_deref_receiver_does_not_false_match_target_method_at_step_0() {
+        use crate::ast::{NONE, k};
+        use crate::cx::{Adj, Chk, Lang};
+        use crate::exec::Verdict;
+        use crate::test_util::{Ast, def, empty_facts, empty_world, fn_sig};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::pk as ppk;
+        use concorde_ty::solve_cpu::world::{NS_TYPE, Pred};
+        use concorde_ty::solve_cpu::{Solver, simp_of};
+
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        // Defs:
+        //   0=mod, 1=trait Deref, 2=Deref::Target, 3=struct Inner, 4=impl Inner, 5=Inner::get(&self) -> u32,
+        //   6=trait Ctx, 7=Ctx::Handle, 8=struct Pin<T>, 9=impl Inner (pin), 10=Inner::get_pin(self: Pin<&Self>) -> u32,
+        //   11=fn read<C: Ctx>(h: <C as Ctx>::Handle) -> u32
+        let inner_ty = tcx.adt(3, &[]);
+        let ref_inner = tcx.mk(tk::REF, inner_ty, 0);
+        let sig_get = fn_sig(&mut tcx, &[ref_inner], u32_ty);
+        let pin_ref_inner = tcx.adt(8, &[ref_inner]);
+        let sig_get_pin = fn_sig(&mut tcx, &[pin_ref_inner], u32_ty);
+
+        let handle_proj = tcx.alias(7, &[p0]);
+        let ref_handle = tcx.mk(tk::REF, handle_proj, 0);
+        let pin_ref_handle = tcx.adt(8, &[ref_handle]);
+        let deref_target_proj = tcx.alias(2, &[handle_proj]);
+        let deref_pred_list = tcx.intern_list(&[handle_proj]);
+        let ctx_pred_list = tcx.intern_list(&[p0]);
+        let read_sig = fn_sig(&mut tcx, &[handle_proj], u32_ty);
+        tcx.freeze();
+
+        let mut w = empty_world(12);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 0);
+        w.gen_total[1] = 1;
+        w.defs[2] = def(dk::ASSOC_TY, 1, 0);
+        w.gen_total[2] = 1;
+        w.defs[3] = def(dk::STRUCT, 0, 0);
+        w.defs[4] = def(dk::IMPL, 0, 0);
+        w.ty_of[4] = inner_ty;
+        w.defs[5] = def(dk::ASSOC_FN, 4, 1);
+        w.ty_of[5] = sig_get;
+        w.defs[6] = def(dk::TRAIT, 0, 0);
+        w.gen_total[6] = 1;
+        w.defs[7] = def(dk::ASSOC_TY, 6, 0);
+        w.gen_total[7] = 1;
+        w.defs[8] = def(dk::STRUCT, 0, 0);
+        (w.gen_total[8], w.gen_own[8]) = (1, 1);
+        w.defs[9] = def(dk::IMPL, 0, 0);
+        w.ty_of[9] = inner_ty;
+        w.defs[10] = def(dk::ASSOC_FN, 9, 2);
+        w.ty_of[10] = sig_get_pin;
+        w.defs[11] = def(dk::FN, 0, 0);
+        (w.gen_total[11], w.gen_own[11], w.ty_of[11]) = (1, 1, read_sig);
+
+        w.assoc.insert((1, NS_TYPE | 0), 2);
+        w.preds = vec![
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, a: ctx_pred_list, b: 6, neg: false },
+            Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, a: deref_pred_list, b: 1, neg: false },
+            Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, a: deref_target_proj, b: inner_ty, neg: false },
+        ];
+        w.pred_first[11] = 0;
+        w.pred_count[11] = 3;
+
+        let simp_inner = simp_of(&tcx, inner_ty);
+        let mut f = empty_facts(&w);
+        f.syms = vec!["Target".into(), "get".into(), "get_pin".into()];
+        f.has_self[5] = true;
+        f.has_self[10] = true;
+        f.inherent_methods.insert((simp_inner, 1), vec![(4, 5)]);
+        f.inherent_methods.insert((simp_inner, 2), vec![(9, 10)]);
+
+        let mut lang = Lang::new(&f);
+        (lang.deref, lang.deref_target, lang.pin) = (1, 2, 8);
+
+        let mut recv_node = 0u32;
+        let b = Ast::fn_body(11, 0, 1, |a, blk, p| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, s| {
+                a.wrap(k::E_METHOD, 0, 1, s, |a, m| {
+                    recv_node = a.local(m, p[0]);
+                    a.node(k::PATH_SEG, 0, 1, m);
+                });
+            });
+        });
+
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        // Direct receiver checks: `&P` must not match `&Inner`, and `Pin<&P>` must not match `Pin<&Inner>`.
+        assert!(!chk.xform_matches_bool(5, ref_handle), "&P must not match Inner::get(&self)");
+        assert!(!chk.xform_matches_bool(10, pin_ref_handle), "Pin<&P> must not match Inner::get_pin(Pin<&Self>)");
+        let pick = chk.probe(0, 0, handle_proj, 1, None).expect("P: Deref<Target = Inner> must resolve Inner::get");
+        assert_eq!((pick.item, pick.step, pick.mode), (5, 1, 1), "must deref to step 1 before borrowing &self");
+
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert!(matches!(verdicts[0], Verdict::Clean), "expected Clean, got {:?}", verdicts[0]);
+        assert_eq!(
+            typed[0].adj.get(&recv_node).map(Vec::as_slice),
+            Some(&[Adj::Deref { overloaded: true }, Adj::Borrow { mutable: false }][..]),
+            "receiver must apply overloaded Deref::deref before Borrow"
+        );
     }
 }

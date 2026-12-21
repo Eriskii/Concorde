@@ -57,6 +57,16 @@ impl<'a> B<'a, '_> {
         self.bind_pat_mode(p, o, declare, true)
     }
 
+    /// Like [`bind_pat`], skipping the first builtin `padj` peel (already cancelled against an outer `E_REF`
+    /// in `let pat = &[mut] r;` where `r` is itself `&[mut] T`) with initial default binding mode `init_dbm`.
+    pub fn bind_pat_skip_ref(&mut self, p: u32, o: Op, declare: bool, init_dbm: u8) -> Result<(), Gave> {
+        let saved = self.dbm;
+        self.dbm = init_dbm;
+        let r = self.bind_pat_in(p, o, declare, true, 1);
+        self.dbm = saved;
+        r
+    }
+
     /// Binds pattern `p` for a match guard without moving out of `o` (`may_move = false`), so a false guard
     /// leaves the scrutinee intact for subsequent match arms.
     pub fn bind_pat_guard(&mut self, p: u32, o: Op, declare: bool) -> Result<(), Gave> {
@@ -65,19 +75,19 @@ impl<'a> B<'a, '_> {
 
     fn bind_pat_mode(&mut self, p: u32, o: Op, declare: bool, may_move: bool) -> Result<(), Gave> {
         let saved = self.dbm;
-        let r = self.bind_pat_in(p, o, declare, may_move);
+        let r = self.bind_pat_in(p, o, declare, may_move, 0);
         self.dbm = saved;
         r
     }
 
-    fn bind_pat_in(&mut self, p: u32, o: Op, declare: bool, may_move: bool) -> Result<(), Gave> {
+    fn bind_pat_in(&mut self, p: u32, o: Op, declare: bool, may_move: bool, skip_peels: u32) -> Result<(), Gave> {
         let mut o = o;
         // Default binding modes and `deref_patterns` smart-pointer peels: references peeled make bindings `ref`
         // (`ref mut` when every one is `&mut`); `pderef` bits mark overloaded `Deref`/`DerefMut` (or `Box`) peels.
         let peel = self.tb.padj.get(&p).copied().unwrap_or(0);
         let pderef = self.tb.pderef.get(&p).copied().unwrap_or(0);
         let pderef_mut = pderef & (1 << 31) != 0;
-        for i in 0..peel.min(16) {
+        for i in skip_peels..peel.min(16) {
             if (pderef >> i) & 1 != 0 {
                 if self.ptr_of(o.ty) == Some(Ptr::Box) {
                     o = self.deref_builtin(o, p);
@@ -98,11 +108,20 @@ impl<'a> B<'a, '_> {
             // An identifier that names a constant or a unit struct or variant binds nothing.
             k::PAT_IDENT if !self.is_binding(p) => {}
             k::PAT_IDENT => {
-                self.bind_one(p, o.clone(), declare, may_move);
                 if self.fl(p) & k::F_HAS_SUB != 0
                     && let Some(sub) = self.first_pat(p)
                 {
-                    self.bind_pat_mode(sub, o, declare, may_move)?;
+                    if self.binding_mode(p) != 1 {
+                        // `x @ Pat { copy_field, .. }` and `ref mut x @ Some(copy_field)`: bind subpattern
+                        // (copying/reading fields) before moving or taking `&mut` into `x`.
+                        self.bind_pat_mode(sub, o.clone(), declare, may_move)?;
+                        self.bind_one(p, o, declare, may_move);
+                    } else {
+                        self.bind_one(p, o.clone(), declare, may_move);
+                        self.bind_pat_mode(sub, o, declare, may_move)?;
+                    }
+                } else {
+                    self.bind_one(p, o, declare, may_move);
                 }
             }
             k::PAT_FIELD => {
@@ -253,7 +272,8 @@ impl<'a> B<'a, '_> {
             self.declare(l);
         }
         let lv = self.ir.locals[l as usize].val;
-        let v = match self.binding_mode(b) {
+        let mode = self.binding_mode(b);
+        let v = match mode {
             1 => self.borrow(o, false, None, b, false),
             2 => self.borrow(o, may_move, None, b, may_move),
             _ => {
@@ -265,6 +285,30 @@ impl<'a> B<'a, '_> {
                 }
             }
         };
+        if mode == 0 && lv != NONE && v != NONE {
+            if self.is_ref_only_top_val(v) {
+                self.k.ref_only_top_vals.push(lv);
+            }
+            if self.is_summarized_val(v) {
+                self.k.summarized_vals.push(lv);
+            }
+            if self.is_split_iter_val(v) {
+                self.k.split_iter_vals.push(lv);
+            }
+            let tmask = self.tuple_inner_only_mask(v);
+            if tmask != 0 {
+                self.k.tuple_inner_only_vals.push((lv, tmask));
+            }
+            if let Some(tv) = self.temp_ref_val(v) {
+                self.k.temp_ref_vals.push((lv, tv));
+            }
+            if self.is_split_out_val(v) {
+                self.k.split_out_vals.push(lv);
+            }
+            if self.is_split_future_val(v) {
+                self.k.split_future_vals.push(lv);
+            }
+        }
         // `local = v`: the local is written where `v` is last used (no point in between holds neither).
         self.merge_into(v, lv, b);
         let path = self.ir.locals[l as usize].path;

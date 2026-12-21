@@ -50,8 +50,7 @@ impl Chk<'_> {
             self.type_err(bi, ek::ARGS, g, args.len() as u32, ins.len() as u32);
         }
         if args.is_empty() {
-            let t = self.ty[g as usize];
-            self.unify(t, out);
+            self.finish_call_ret(g, out);
             return;
         }
         // A call in an expected position (an argument, a field's value, ..: rule 782) whose input `?T` is in its output:
@@ -81,7 +80,7 @@ impl Chk<'_> {
                 // self.0, Box::new(())))` in `RewrapBox::take_box` made `?T` the `Box<()>` of the second argument.
                 if self.s.tcx.arg_flags(inp) & concorde_ty::consts::tf::HAS_INFER != 0 {
                     let to_out = self.pointee_is_output(inp, out);
-                    let c = if self.shared_pointee(ins, j) {
+                    let c = if self.shared_pointee(ins, j) || self.pointee_in_oblig(bi, inp) {
                         if to_out { cm::POINTEE_SHARED_OUT } else { cm::SHARED_POINTEE }
                     } else if to_out {
                         if expected {
@@ -102,7 +101,24 @@ impl Chk<'_> {
                 }
             }
         }
+        self.finish_call_ret(g, out);
+    }
+
+    /// Binds call node `g`'s type to `out`. If `out` is `!` while `self.ty[g]` was already unified to a concrete
+    /// non-`!` expected type `prev`, restores `self.ty[g] = !` and records `Adj::NeverToAny` (`coerce_to = prev`)
+    /// so lowering never mistakes a `-> !` callee for returning `prev` (e.g. an `sret` tuple).
+    fn finish_call_ret(&mut self, g: u32, out: u32) {
         let t = self.ty[g as usize];
+        let sout = self.shallow(out);
+        if self.kind(sout) == tk::NEVER {
+            let st = self.shallow(t);
+            if !self.is_infer(st) && self.kind(st) != tk::NEVER {
+                self.ty[g as usize] = concorde_ty::consts::ty::NEVER;
+                self.coerce_to.insert(g, st);
+                self.record_adj(g, crate::cx::Adj::NeverToAny);
+                return;
+            }
+        }
         self.unify(t, out);
     }
 
@@ -120,6 +136,29 @@ impl Chk<'_> {
             return false;
         }
         ins.iter().enumerate().any(|(k, &x)| k != j && self.mentions_var(x, v))
+    }
+
+    /// Whether `inp` is `&?T` / `&mut ?T` with `?T` a non-`Self` argument of a live `pk::OBLIG` in `bi`
+    /// (`HasAttrs::get_attrs(def, &ecx.tcx)` where `DefId: HasAttrs<?T>` decides `?T = TyCtxt` so `&TyCtxtAt`
+    /// deref-coerces to `&TyCtxt` instead of unifying `?T = TyCtxtAt`).
+    fn pointee_in_oblig(&mut self, bi: usize, inp: u32) -> bool {
+        let t = self.shallow(inp);
+        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let pt = self.shallow(self.ent(t)[1]);
+        if !self.is_unresolved_var(pt) {
+            return false;
+        }
+        self.has_live_pend(bi as u32, |c, _, q| {
+            q.kind == pk::OBLIG && {
+                let n_args = c.list_ref(q.b).len();
+                (1..n_args).any(|idx| {
+                    let x = c.list_ref(q.b)[idx];
+                    c.shallow(x) == pt
+                })
+            }
+        })
     }
 
     /// Whether `t` is a reference to an array (`&[u8; 0]`, the type of `b""`), which may unsize to a slice.
@@ -220,8 +259,7 @@ impl Chk<'_> {
                             self.coerce_site(bi, ga, at, inp);
                         }
                     }
-                    let t = self.ty[g as usize];
-                    self.unify(t, out);
+                    self.finish_call_ret(g, out);
                     return Fire::Done;
                 }
                 let n0 = self.pend.len();
@@ -440,8 +478,12 @@ impl Chk<'_> {
                 },
                 _ => break,
             };
+            if self.head(inner).is_none() {
+                let _ = self.drain_own_resolves(inner);
+            }
             match self.head(inner) {
                 Some(h) => callee_ty = h,
+                None if self.phase < 2 => return Fire::Wait,
                 None => break,
             }
             steps.push(ov);

@@ -107,8 +107,9 @@ fn leaves_in(ex: &Expander, skip: &[bool], lazy: Option<&LazyFilter<'_>>, lo: us
             continue;
         }
         let owner = a.parent[i];
-        // A delegation's target block (`reuse path { target }`) is a body too (`splice/deleg.rs`).
-        let ok = |kd: u16| matches!(kd, k::FN | k::CONST | k::STATIC) || kd == concorde_syntax::ast::REUSE;
+        // A delegation's target block (`reuse path { target }`) and `#![feature(default_field_values)]` field default
+        // initializers (`field: Ty = expr`) are bodies too (`splice/deleg.rs`, `concorde-check`).
+        let ok = |kd: u16| matches!(kd, k::FN | k::CONST | k::STATIC | k::FIELD) || kd == concorde_syntax::ast::REUSE;
         if owner == NONE || !(anon || ok(a.kind(owner as usize))) {
             continue;
         }
@@ -547,9 +548,10 @@ impl<'a> LazyFilter<'a> {
         let owner = a.parent[i];
         let (lo, hi) = (a.tok_lo[i] as usize, a.tok_hi[i] as usize);
         if kd == concorde_syntax::ast::CONST_INIT {
-            // Skip pure macro-free, item-free, cfg-free `CONST_INIT` leaves of `const` / `static` items.
+            // Skip pure macro-free, item-free, cfg-free `CONST_INIT` leaves of `const`, `static`, and defaulted
+            // struct/variant `field` items.
             let eager = owner == NONE
-                || !matches!(a.kind(owner as usize), k::CONST | k::STATIC)
+                || !matches!(a.kind(owner as usize), k::CONST | k::STATIC | k::FIELD)
                 || self.tokens_need_eager(ex, lo, hi);
             if eager {
                 self.bump(&self.c_const_other);
@@ -636,5 +638,73 @@ impl<'a> LazyFilter<'a> {
             self.bump(&self.c_plain_eager);
         }
         eager
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_expand::driver::{CrateInfo, ExpandInput, Expander};
+    use concorde_expand::syntax_glue::Syn;
+    use concorde_expand::tok::{Source, Symbols, Toks};
+    use concorde_lex::cpu::CpuLexer;
+
+    #[test]
+    fn field_default_const_init_leaves_are_collected_and_macro_expanded() {
+        let src = r#"
+macro_rules! mk { () => { 40 + 2 }; }
+pub struct S {
+    pub plain: u32,
+    pub with_macro: u32 = mk!(),
+    pub with_lit: u32 = 7,
+}
+"#;
+        let bytes = src.as_bytes().to_vec();
+        let out = CpuLexer::new(1).lex_blocking(&bytes, &[0, bytes.len() as u32]).unwrap();
+        let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+        let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+        let mut syn = Syn::new(2).unwrap();
+        let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+        assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+        let arena = parsed.arena.into_arena();
+        let mut ex = Expander::new(ExpandInput {
+            toks,
+            src: Source::new(bytes),
+            syms,
+            arena,
+            crates: vec![CrateInfo {
+                name: "demo".into(),
+                edition: 2024,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            }],
+        });
+        ex.start();
+        ex.run(&mut syn, 8).unwrap();
+
+        let leaves = unparsed_leaves(&ex, 0);
+        assert_eq!(leaves.len(), 2, "expected only the 2 defaulted fields' CONST_INIT leaves, got {leaves:?}");
+        for &leaf in &leaves {
+            assert_eq!(ex.arena.kind(leaf as usize), concorde_syntax::ast::CONST_INIT);
+            let owner = ex.arena.parent[leaf as usize];
+            assert_eq!(ex.arena.kind(owner as usize), k::FIELD);
+        }
+
+        // Lazy filter keeps the macro-containing default eager (`mk!()`) and skips the macro-free literal (`7`).
+        let lazy = LazyFilter::new(&mut ex, &[true]);
+        let eager_leaves = unparsed_leaves_but(&ex, 0, &[], Some(&lazy));
+        assert_eq!(eager_leaves, vec![leaves[0]], "expected only `with_macro = mk!()` to be eager under lazy filter");
+
+        // Full body expansion populates `ex.body_root` for both defaulted fields and expands `mk!()`.
+        let st = expand_all(&mut ex, &mut syn, None, None, None).unwrap();
+        assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+        assert!(ex.syntax_errors.is_empty(), "syntax_errors: {:?}", ex.syntax_errors);
+        assert_eq!(st.bodies, 2);
+        assert_eq!(st.invocations, 1, "expected `mk!()` inside field default to expand");
+        for &leaf in &leaves {
+            assert!(ex.body_root.contains_key(&leaf), "missing body_root for field default leaf {leaf}");
+        }
     }
 }

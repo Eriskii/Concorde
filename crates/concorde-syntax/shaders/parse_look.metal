@@ -196,6 +196,23 @@ __attribute__((always_inline)) inline bool lookahead(uint sub, uint setid, devic
             uint q = path_end(cls, tm, sets, pos, end, gf);
             return cls_at(cls, q, end) == C_BANG && is_open_c(cls_at(cls, q + 1, end));
         }
+        case X_PARAM_COLON: {
+            for (uint p = pos; p < end;) {
+                if (!fuel_take(gf)) return false;
+                uint c = cls[p];
+                if (c == C_COLON) return true;
+                if (c == C_COMMA) return false;
+                if (c == C_LT) {
+                    uint q = skip_angles(cls, tm, p, end, gf);
+                    if (q <= p) return false;
+                    p = q;
+                    continue;
+                }
+                if (is_open_c(c)) p = tm[p];
+                p += glue(c);
+            }
+            return false;
+        }
         case X_INLINE: return (ctx & CTX_INLINE) != 0u;
         default: return false;
     }

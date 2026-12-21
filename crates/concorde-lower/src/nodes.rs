@@ -82,8 +82,7 @@ impl Fx<'_, '_, '_> {
         }
         // The operand, and the operand of each `&` inside it (`&&D(..)` makes a `D` temporary).
         for m in std::iter::once(n).chain(nested) {
-            let t = self.nty(m)?;
-            if self.cx.needs_drop(t) || !self.cx.freeze(t) {
+            if self.expr_needs_drop(m)? || !self.expr_is_freeze(m)? {
                 return Ok(false);
             }
             // Nor through a field of a value that needs drop: `&BAR.0` of a `const BAR: A` with a destructor makes a
@@ -92,13 +91,170 @@ impl Fx<'_, '_, '_> {
             while matches!(self.tb.body.kind[b as usize], k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD) {
                 let Some(c) = self.kid_at(b, 0) else { return Ok(false) };
                 b = c;
-                let bt = self.nty(b)?;
-                if self.cx.needs_drop(bt) {
+                if self.expr_needs_drop(b)? {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
+    }
+
+    /// Resolves the def targeted by an `E_PATH` node (or `None` for locals/unresolved paths).
+    fn path_def(&self, n: u32) -> Option<u32> {
+        match self.tb.callee.get(&n) {
+            Some(&(d, _)) => Some(d),
+            None => {
+                let r = self.tb.body.res[n as usize];
+                (res::class(r) == res::DEF).then(|| res::payload(r))
+            }
+        }
+    }
+
+    /// Expression-level `needs_drop` matching rustc's MIR const-qualification (`HasDrop`): inspects only the active
+    /// enum variant's operand expressions (so `Cow::Borrowed("unix")` and `None::<String>` do not need drop even
+    /// though `Cow::Owned(String)` / `Some(String)` do), while still rejecting ADTs with a `Drop` impl.
+    pub(crate) fn expr_needs_drop(&mut self, n: u32) -> R<bool> {
+        let t = self.nty(n)?;
+        if !self.cx.needs_drop(t) {
+            return Ok(false);
+        }
+        let kind = self.tb.body.kind[n as usize];
+        let kids = self.tb.body.kids(n);
+        match kind {
+            k::E_LIT | k::E_REF | k::E_BINARY => Ok(false),
+            k::E_PAREN | k::E_UNARY | k::E_CAST => match kids.first() {
+                Some(&c) => self.expr_needs_drop(c),
+                None => Ok(true),
+            },
+            k::E_FIELD_INIT => match kids.first() {
+                Some(&c) => self.expr_needs_drop(c),
+                None => Ok(true),
+            },
+            k::E_TUPLE | k::E_ARRAY => {
+                for &c in &kids {
+                    if self.expr_needs_drop(c)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            k::E_REPEAT => {
+                if self.array_parts(t).is_ok_and(|(_, len)| len == 0) {
+                    return Ok(false);
+                }
+                match kids.first() {
+                    Some(&c) => self.expr_needs_drop(c),
+                    None => Ok(true),
+                }
+            }
+            k::E_PATH => match self.path_def(n).map(|d| self.cx.w.kind(d)) {
+                Some(dk::STRUCT | dk::VARIANT) => Ok(self.cx.has_drop_impl(t)),
+                Some(dk::FN | dk::ASSOC_FN) => Ok(false),
+                _ => Ok(true),
+            },
+            k::E_STRUCT => {
+                if self.tb.body.flags[n as usize] & (k::F_HAS_BASE | k::F_STRUCT_REST) != 0 || self.cx.has_drop_impl(t) {
+                    return Ok(true);
+                }
+                for &c in kids.iter().skip(1) {
+                    if self.expr_needs_drop(c)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            k::E_CALL => {
+                let is_ctor = kids
+                    .first()
+                    .and_then(|&f| self.path_def(f))
+                    .is_some_and(|d| matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT));
+                if !is_ctor || self.cx.has_drop_impl(t) {
+                    return Ok(true);
+                }
+                for &c in kids.iter().skip(1) {
+                    if self.expr_needs_drop(c)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Expression-level `Freeze` matching rustc's MIR const-qualification (`HasMutInterior`): inspects only the active
+    /// enum variant's operand expressions (so `None::<Cell<u32>>` is freeze while `Some(Cell::new(0))` and
+    /// `UnsafeCell { value: 0 }` are not).
+    pub(crate) fn expr_is_freeze(&mut self, n: u32) -> R<bool> {
+        let t = self.nty(n)?;
+        if self.cx.freeze(t) {
+            return Ok(true);
+        }
+        let kind = self.tb.body.kind[n as usize];
+        let kids = self.tb.body.kids(n);
+        let is_cell = |cx: &mut crate::cx::Cx<'_>, ty: u32| {
+            matches!(cx.kind_of(ty), concorde_layout::tycx::Kind::Adt(a) if a.special_no_niche)
+        };
+        match kind {
+            k::E_LIT | k::E_REF | k::E_BINARY => Ok(true),
+            k::E_PAREN | k::E_UNARY | k::E_CAST => match kids.first() {
+                Some(&c) => self.expr_is_freeze(c),
+                None => Ok(false),
+            },
+            k::E_FIELD_INIT => match kids.first() {
+                Some(&c) => self.expr_is_freeze(c),
+                None => Ok(false),
+            },
+            k::E_TUPLE | k::E_ARRAY => {
+                for &c in &kids {
+                    if !self.expr_is_freeze(c)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            k::E_REPEAT => {
+                if self.array_parts(t).is_ok_and(|(_, len)| len == 0) {
+                    return Ok(true);
+                }
+                match kids.first() {
+                    Some(&c) => self.expr_is_freeze(c),
+                    None => Ok(false),
+                }
+            }
+            k::E_PATH => match self.path_def(n).map(|d| self.cx.w.kind(d)) {
+                Some(dk::STRUCT | dk::VARIANT) => Ok(!is_cell(self.cx, t)),
+                Some(dk::FN | dk::ASSOC_FN) => Ok(true),
+                _ => Ok(false),
+            },
+            k::E_STRUCT => {
+                if self.tb.body.flags[n as usize] & (k::F_HAS_BASE | k::F_STRUCT_REST) != 0 || is_cell(self.cx, t) {
+                    return Ok(false);
+                }
+                for &c in kids.iter().skip(1) {
+                    if !self.expr_is_freeze(c)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            k::E_CALL => {
+                let is_ctor = kids
+                    .first()
+                    .and_then(|&f| self.path_def(f))
+                    .is_some_and(|d| matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT));
+                if !is_ctor || is_cell(self.cx, t) {
+                    return Ok(false);
+                }
+                for &c in kids.iter().skip(1) {
+                    if !self.expr_is_freeze(c)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// How binding `node` binds a value of type `ty`: 0 by value, 1 by reference, 2 by mutable reference (read off the

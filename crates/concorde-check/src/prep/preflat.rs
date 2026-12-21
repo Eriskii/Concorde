@@ -83,7 +83,7 @@ impl PreFlat {
                 let kind = a.kind(leaf as usize);
                 let ok = owner != NONE
                     && matches!(kind, k::FN_BODY | k::CONST_INIT)
-                    && matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC)
+                    && matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC | k::FIELD)
                     && a.children(owner as usize).find(|&c| a.kind(c) == kind) == Some(leaf as usize);
                 ok.then_some((owner, leaf))
             })

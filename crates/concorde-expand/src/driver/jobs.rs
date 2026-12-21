@@ -175,10 +175,26 @@ impl Expander {
                     let j = order[k] as usize;
                     let job = &jobs[j];
                     let caps = ExpandCaps::default();
-                    let r =
-                        plan_rules_with(prog, job.m, toks, src, job.call.args, job.ctx_base, scr, caps, None, defer);
+                    let transparent = prog.macros[job.m as usize][2] & crate::program::MF_TRANSPARENT != 0;
+                    let r = plan_rules_with(
+                        prog,
+                        job.m,
+                        toks,
+                        src,
+                        job.call.args,
+                        job.ctx_base,
+                        scr,
+                        caps,
+                        None,
+                        defer && !transparent,
+                    );
                     let p = match r {
-                        Ok((arm, plan)) => Planned::Done { arm, plan },
+                        Ok((arm, mut plan)) => {
+                            if transparent {
+                                plan.make_transparent(toks.ctx[job.call.path_tok as usize]);
+                            }
+                            Planned::Done { arm, plan }
+                        }
                         Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
                         Err(e) => Planned::Fail(error_message(e)),
                     };

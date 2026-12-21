@@ -19,8 +19,10 @@ use crate::tok::*;
 /// One field of a struct or variant.
 pub struct FieldInfo {
     pub name: Option<String>,
-    /// The field's type as written (its last child's tokens).
+    /// The field's type as written (its last non-attribute, non-default child's tokens).
     pub ty: String,
+    /// Optional default field value expression (`field: Ty = expr`, nightly `default_field_values`).
+    pub default: Option<String>,
 }
 
 pub struct VariantInfo {
@@ -197,11 +199,15 @@ fn fields_of(ex: &Expander, f: usize) -> Vec<FieldInfo> {
         .map(|c| {
             let ty = a
                 .children(c)
-                .filter(|&x| a.kind(x) != k::ATTR)
+                .filter(|&x| a.kind(x) != k::ATTR && a.kind(x) != k::CONST_INIT)
                 .last()
                 .map(|t| tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[t] as usize, a.tok_hi[t] as usize))
                 .unwrap_or_default();
-            FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])), ty }
+            let default = a
+                .children(c)
+                .find(|&x| a.kind(x) == k::CONST_INIT)
+                .map(|d| tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[d] as usize, a.tok_hi[d] as usize));
+            FieldInfo { name: (a.payload[c] != NONE).then(|| ident_text(ex, a.payload[c])), ty, default }
         })
         .collect()
 }

@@ -260,7 +260,8 @@ when the site's budget is spent or the thread's fuel is gone:
   `CONCORDE_TY_FUEL_STATS=1`): `ty_insert` 64 (3), `ls_insert` 512 (69), `ls_assign` 256 (34), `ty_attrs` 64 (10),
   `ty_gen_info` 1,024 (136), `ty_classify` 256 (29), `ty_wscatter` 64 (6), `ty_leaf_info` 256 (32), kids 2,048 (406),
   `ty_inst_size` 1,024 (132), `ty_inst_copy` 256 (36), `ty_ident_req` 1,024 (132), `ty_step_a` 512 (65), `ty_pred_flag`
-  128 (18), predicates 4,096 (943), `ix_flag` 128 (13), `ix_rec` 1,024 (178), `ix_spec` 4,096 (723), `ty_binder` 512
+  128 (18), predicates 4,096 (943), `ix_flag` 128 (13), `ix_rec` 16,384 (178; the wide bound, because impl-rich
+  user graphs can take up to 2,577 steps in one thread), `ix_spec` 4,096 (723), `ty_binder` 512
   (111; the binder signatures of fn pointer and trait object types, `binder.metal`, CPU twin `binder.rs`, GPU == twin on
   the std graph in `tests/binder.rs`). The host writes the run's caps into each command buffer's region (`W_CAPS`);
   `TY_CAP_*` are the wide caps (`FLAT` 4,096, `NESTED` 16,384, `WALK` 65,536).

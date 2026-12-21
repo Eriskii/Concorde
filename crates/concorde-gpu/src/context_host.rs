@@ -722,10 +722,7 @@ impl MetalContext {
 
     pub fn prewarm(&self, kernels: &[&str]) -> Result<(), String> {
         let Some(wgpu) = &self.wgpu else { return Ok(()) };
-        for k in kernels {
-            wgpu.pipeline(k)?;
-        }
-        Ok(())
+        wgpu.prewarm(kernels)
     }
 
     pub fn prewarm_all(&self) -> Result<(), String> {

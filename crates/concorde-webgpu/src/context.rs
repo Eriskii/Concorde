@@ -16,6 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::buffer::GpuBuffer;
 
@@ -56,6 +57,33 @@ fn parse_writable_bindings(source: &str) -> u64 {
         }
     }
     if saw { mask } else { u64::MAX }
+}
+
+fn compile_pipeline(
+    device: &wgpu::Device,
+    name: &str,
+    source: &str,
+    offset_table: bool,
+) -> Result<PipelineEntry, String> {
+    let writable = parse_writable_bindings(source);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(name),
+        layout: None,
+        module: &module,
+        entry_point: Some(name),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        return Err(format!("failed to build WebGPU kernel '{name}': {err}"));
+    }
+    let layout = pipeline.get_bind_group_layout(0);
+    Ok(PipelineEntry { name: name.to_string(), pipeline, layout, offset_table, writable })
 }
 
 /// A Send + Sync handle for copying a WebGPU buffer back into host memory outside a batch (lazy host sync).
@@ -311,25 +339,7 @@ impl WebGpuContext {
             offset_table = owned.contains("wgpu_off");
             &owned
         };
-        let writable = parse_writable_bindings(source);
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(name),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: None,
-            module: &module,
-            entry_point: Some(name),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(format!("failed to build WebGPU kernel '{name}': {err}"));
-        }
-        let layout = pipeline.get_bind_group_layout(0);
-        let entry = Rc::new(PipelineEntry { name: name.to_string(), pipeline, layout, offset_table, writable });
+        let entry = Rc::new(compile_pipeline(&self.device, name, source, offset_table)?);
         self.pipelines.borrow_mut().insert(name.to_string(), entry.clone());
         Ok(entry)
     }
@@ -338,18 +348,90 @@ impl WebGpuContext {
     pub fn prewarm_all(&self) -> Result<(), String> {
         let mut names: Vec<String> = crate::shaders::ALL_KERNELS.iter().map(|s| s.to_string()).collect();
         names.extend(self.sources.borrow().keys().cloned());
-        for name in &names {
-            self.pipeline(name)?;
-        }
-        Ok(())
+        self.prewarm_names(&names)
     }
 
     /// Builds the named kernels now.
-    pub fn prewarm(&self, names: &[&'static str]) -> Result<(), String> {
-        for name in names {
-            self.pipeline(name)?;
+    pub fn prewarm(&self, names: &[&str]) -> Result<(), String> {
+        self.prewarm_names(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    /// Compiles missing WGSL kernels on several threads (wgpu error scopes are per thread). This turns the serial
+    /// first-use shader compiles of a command buffer into a parallel prewarm while the compiler's CPU stages run.
+    fn prewarm_names(&self, names: &[String]) -> Result<(), String> {
+        let mut todo: Vec<(String, String, bool)> = Vec::new();
+        {
+            let cached = self.pipelines.borrow();
+            let sources = self.sources.borrow();
+            for name in names {
+                if cached.contains_key(name) {
+                    continue;
+                }
+                let (source, offset_table) = if let Some(s) = crate::shaders::kernel_source(name) {
+                    (s.to_string(), false)
+                } else if let Some(s) = sources.get(name) {
+                    (s.clone(), s.contains("wgpu_off"))
+                } else {
+                    return Err(format!("unknown WebGPU kernel '{name}'"));
+                };
+                todo.push((name.clone(), source, offset_table));
+            }
         }
-        Ok(())
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let workers = std::env::var("CONCORDE_WGPU_PREWARM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8))
+            .clamp(1, 16)
+            .min(todo.len());
+        let device = self.device.clone();
+        let next = AtomicUsize::new(0);
+        let todo_ref = &todo;
+        let ready: Vec<Result<PipelineEntry, String>> = std::thread::scope(|scope| {
+            let mut threads = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let device = device.clone();
+                let next = &next;
+                threads.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= todo_ref.len() {
+                            break;
+                        }
+                        let (name, source, offset_table) = &todo_ref[i];
+                        out.push((i, compile_pipeline(&device, name, source, *offset_table)));
+                    }
+                    out
+                }));
+            }
+            let mut slots: Vec<Option<Result<PipelineEntry, String>>> =
+                (0..todo.len()).map(|_| None).collect();
+            for thread in threads {
+                for (i, result) in thread.join().expect("WebGPU prewarm thread panicked") {
+                    slots[i] = Some(result);
+                }
+            }
+            slots.into_iter().map(|s| s.expect("WebGPU prewarm missing result")).collect()
+        });
+        let mut err = None;
+        let mut cached = self.pipelines.borrow_mut();
+        for (result, (name, _, _)) in ready.into_iter().zip(todo) {
+            match result {
+                Ok(entry) => {
+                    cached.insert(name, Rc::new(entry));
+                }
+                Err(e) => {
+                    err.get_or_insert(e);
+                }
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Allocates a zero-initialized buffer of `len` elements with extra `wgpu::BufferUsages` (e.g. `INDIRECT`).

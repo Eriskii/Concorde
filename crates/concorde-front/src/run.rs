@@ -431,6 +431,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let caps = concorde_cpu::Capabilities::global();
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
+    // WebGPU compiles pipelines lazily and serially on first bind; warm the registered stage kernels in parallel
+    // while the front's CPU expansion still lies ahead. (Metal's boot constructor already prewarms its libraries.)
+    #[cfg(not(target_vendor = "apple"))]
+    ctx.prewarm_all()?;
     // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits unless
     // `CONCORDE_DEFER_GPU_LOCK=1` is set (concurrent Cargo `build_script_build` processes only hold the cross-process
     // GPU lock during short GPU bursts — `early` body parse and `resolve + collect` — releasing it immediately while

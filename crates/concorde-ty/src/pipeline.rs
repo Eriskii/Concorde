@@ -207,59 +207,84 @@ fn begin_run(
 ) -> Result<(Lowered, Run), String> {
     let t_enc = Instant::now();
     let n = input.n_nodes;
-    let mut l = crate::reserve::tables(al, n, input.res.limits.defs, lim, caps)?;
+    let mut l = {
+        let _s = concorde_cpu::trace::span("ty: alloc tables");
+        crate::reserve::tables(al, n, input.res.limits.defs, lim, caps)?
+    };
     if let TyAlloc::Reserved { misses, .. } = al {
         l.stats.reserve_misses = *misses;
     }
     let alloc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
-    l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
-    let dead = input.dead.unwrap_or(&l.cw);
-    let pp = PrepParams::new(input, n);
-    let mut sub = Submit::new();
-    let it = &l.interner;
-    it.set_run(lim.wide, n);
-    {
-        let (k, part_group) = classify_plan(n, lim);
-        let mut groups: Vec<&fuel::Group> = vec![&fuel::PREP_INIT];
-        if k == 1 {
-            groups.push(&fuel::PREP_CLASSIFY);
-        } else {
-            let per = n.div_ceil(k).max(1);
-            for part in 0..k {
-                if n.saturating_sub(part * per) == 0 {
-                    break;
+    let plan_ms = {
+        let _s = concorde_cpu::trace::span("ty: plan groups");
+        l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
+        let dead = input.dead.unwrap_or(&l.cw);
+        let pp = PrepParams::new(input, n);
+        let mut sub = Submit::new();
+        let it = &l.interner;
+        it.set_run(lim.wide, n);
+        {
+            let (k, part_group) = classify_plan(n, lim);
+            let mut groups: Vec<&fuel::Group> = vec![&fuel::PREP_INIT];
+            if k == 1 {
+                groups.push(&fuel::PREP_CLASSIFY);
+            } else {
+                let per = n.div_ceil(k).max(1);
+                for part in 0..k {
+                    if n.saturating_sub(part * per) == 0 {
+                        break;
+                    }
+                    groups.push(&part_group);
                 }
-                groups.push(&part_group);
             }
+            groups.push(&fuel::PREP_B);
+            groups.push(&fuel::INST);
+            groups.push(&fuel::INST_LATER);
+            groups.push(&fuel::INST_LATER);
+            groups.push(&fuel::BINDERS);
+            groups.push(&fuel::GENERICS);
+            groups.extend(batch_groups(1));
+            sub.set_plan(it.plan_groups(&groups));
         }
-        groups.push(&fuel::PREP_B);
-        groups.push(&fuel::INST);
-        groups.push(&fuel::INST_LATER);
-        groups.push(&fuel::INST_LATER);
-        groups.push(&fuel::BINDERS);
-        groups.push(&fuel::GENERICS);
-        groups.extend(batch_groups(1));
-        sub.set_plan(it.plan_groups(&groups));
-    }
-    let mut b = sub.begin(ctx, it)?;
-    let g = Prep { input, l: &l, lim, pp, dead };
-    sub.fit(ctx, it, &mut b, &fuel::PREP_INIT)?;
-    g.prep_init(ctx, &b)?;
-    g.prep_classify(ctx, &mut sub, &mut b)?;
-    sub.fit(ctx, it, &mut b, &fuel::PREP_B)?;
-    g.prep_b(ctx, &b)?;
-    for round in 0..INST_ROUNDS {
-        sub.fit(ctx, it, &mut b, if round == 0 { &fuel::INST } else { &fuel::INST_LATER })?;
-        g.inst_round(ctx, &b, round == 0)?;
-    }
-    sub.fit(ctx, it, &mut b, &fuel::BINDERS)?;
-    g.binders(ctx, &b)?;
-    sub.fit(ctx, it, &mut b, &fuel::GENERICS)?;
-    g.generics(ctx, &b)?;
+        let mut b = sub.begin(ctx, it)?;
+        let g = Prep { input, l: &l, lim, pp, dead };
+        sub.fit(ctx, it, &mut b, &fuel::PREP_INIT)?;
+        {
+            let _s = concorde_cpu::trace::span("ty: prep_init");
+            g.prep_init(ctx, &b)?;
+        }
+        {
+            let _s = concorde_cpu::trace::span("ty: prep_classify");
+            g.prep_classify(ctx, &mut sub, &mut b)?;
+        }
+        sub.fit(ctx, it, &mut b, &fuel::PREP_B)?;
+        {
+            let _s = concorde_cpu::trace::span("ty: prep_b");
+            g.prep_b(ctx, &b)?;
+        }
+        for round in 0..INST_ROUNDS {
+            sub.fit(ctx, it, &mut b, if round == 0 { &fuel::INST } else { &fuel::INST_LATER })?;
+            let _s = concorde_cpu::trace::span("ty: inst_round");
+            g.inst_round(ctx, &b, round == 0)?;
+        }
+        sub.fit(ctx, it, &mut b, &fuel::BINDERS)?;
+        {
+            let _s = concorde_cpu::trace::span("ty: binders");
+            g.binders(ctx, &b)?;
+        }
+        sub.fit(ctx, it, &mut b, &fuel::GENERICS)?;
+        {
+            let _s = concorde_cpu::trace::span("ty: generics");
+            g.generics(ctx, &b)?;
+        }
+        (sub, b)
+    };
+    let (sub, b) = plan_ms;
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     let t0 = Instant::now();
     // ---- the first batch of lowering rounds, followed by the predicates and the impl index, in the same chain ----
     let mut run = Run { sub, t0, alloc_ms, encode_ms, batches: 0, rounds_encode_ms: vec![] };
+    let _s = concorde_cpu::trace::span("ty: encode_batch 1");
     encode_batch(ctx, input, &l, &mut run, Some(b))?;
     Ok((l, run))
 }
@@ -778,7 +803,10 @@ fn encode_batch(
 fn finish_run(ctx: &MetalContext, input: &TyInput, mut l: Lowered, mut run: Run) -> Result<Lowered, String> {
     let mut wall_ms = vec![];
     loop {
-        run.sub.wait(&l.interner)?;
+        {
+            let _s = concorde_cpu::trace::span("ty: wait batch");
+            run.sub.wait(&l.interner)?;
+        }
         wall_ms.push(run.t0.elapsed().as_secs_f64() * 1e3);
         let (st, it) = (l.status.as_slice(), &l.interner);
         if st[1] == 0 || st[0] != 0 || it.status() != 0 || fuel::check(it.fuel.as_slice()).is_err() {

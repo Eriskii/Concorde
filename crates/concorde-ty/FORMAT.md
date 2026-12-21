@@ -172,9 +172,9 @@ Non-looping kernels (scans, sorts, fills) are not in the bound.
 
 **Caps** (`fuel::KERNELS`): tight ones, about 4x the most steps one thread of each kernel took on the std
 graph with every body (`CONCORDE_TY_FUEL_STATS=1`, `fuel::report`; from 64 for `ty_insert` to 4,096 for the predicate
-kernels and `ix_spec`), which the host writes into each command buffer's region (`W_CAPS`); and wide ones (`FLAT` 4,096,
-`NESTED` 16,384, `WALK` 65,536 for the walks to the root of `ty_classify`, `ty_pred_flag` and `ix_flag`), the shader's
-`TY_CAP_<kernel>`, for a run after one that ran out (`Limits::wide`).
+kernels and `ix_spec`, and 16,384 for `ix_rec`), which the host writes into each command buffer's region (`W_CAPS`);
+and wide ones (`FLAT` 4,096, `NESTED` 16,384, `WALK` 65,536 for the walks to the root of `ty_classify`,
+`ty_pred_flag` and `ix_flag`), the shader's `TY_CAP_<kernel>`, for a run after one that ran out (`Limits::wide`).
 
 **Pools.** The dispatches come in groups (`fuel::GROUPS`, cut where no scratch buffer is alive): the preparation, the W
 nodes and kids, each instance round, the binder signatures, the generics stage, four lowering rounds, the predicate

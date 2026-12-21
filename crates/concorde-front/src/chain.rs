@@ -231,6 +231,9 @@ pub fn resolve_and_collect(
             let span = trace::span("front: collect");
             let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
             drop(span);
+            if std::env::var_os("CONCORDE_TY_FUEL_STATS").is_some() {
+                eprintln!("{}", concorde_ty::fuel::report(lowered.interner.fuel.as_slice()));
+            }
             if defer_gpu_lock && f.bodies.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
                 concorde_gpu::release_lock_when_idle();
             }
@@ -282,6 +285,9 @@ pub fn resolve_and_collect(
         let span = trace::span("front: collect");
         let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
         drop(span);
+        if std::env::var_os("CONCORDE_TY_FUEL_STATS").is_some() {
+            eprintln!("{}", concorde_ty::fuel::report(lowered.interner.fuel.as_slice()));
+        }
         if defer_gpu_lock && f.bodies.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
             concorde_gpu::release_lock_when_idle();
         }

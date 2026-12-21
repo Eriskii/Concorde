@@ -23,5 +23,5 @@ pub mod scan;
 mod shaders;
 
 pub use buffer::GpuBuffer;
-pub use context::{CommandBatch, PendingBatch, PipelineEntry, WebGpuContext};
+pub use context::{CommandBatch, PendingBatch, PipelineEntry, ReadbackHandle, WebGpuContext};
 pub use len::Len;

@@ -26,6 +26,79 @@ pub struct PipelineEntry {
     /// True for dynamically registered stage kernels that address buffers through a byte-offset table at
     /// `@binding(31)` (`wgpu_off`), allowing non-32-byte-aligned Metal storage buffer offsets.
     pub(crate) offset_table: bool,
+    /// Bitset of `@binding(n)` storage declarations that are `read_write` (the host bridge fetches only these back).
+    pub(crate) writable: u64,
+}
+
+impl PipelineEntry {
+    /// Binding slots this pipeline may write (`storage, read_write`), one bit per `@binding(n)`.
+    pub fn writable_bindings(&self) -> u64 {
+        self.writable
+    }
+}
+
+/// Bitset of storage bindings declared `read_write` (or anything other than plain `read`).
+fn parse_writable_bindings(source: &str) -> u64 {
+    const MARK: &str = "@group(0) @binding(";
+    let mut mask = 0u64;
+    let mut saw = false;
+    for part in source.split(MARK).skip(1) {
+        let Some(close) = part.find(')') else { continue };
+        let Ok(slot) = part[..close].trim().parse::<u32>() else { continue };
+        let tail = &part[close + 1..];
+        let Some(pos) = tail.find("var<storage,") else { continue };
+        saw = true;
+        let after = tail[pos + "var<storage,".len()..].trim_start();
+        let access = after.split(|c: char| c.is_whitespace() || c == ',' || c == '>' || c == '{').next().unwrap_or("");
+        if access != "read" && slot < 64 {
+            mask |= 1u64 << slot;
+        }
+    }
+    if saw { mask } else { u64::MAX }
+}
+
+/// A Send + Sync handle for copying a WebGPU buffer back into host memory outside a batch (lazy host sync).
+#[derive(Clone)]
+pub struct ReadbackHandle {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    buffer: wgpu::Buffer,
+    len: usize,
+}
+
+impl ReadbackHandle {
+    /// Copies the whole buffer into `dst` (at most `dst.len()` bytes) and blocks until the copy is visible.
+    pub fn read_into(&self, dst: &mut [u8]) -> Result<(), String> {
+        let n = self.len.min(dst.len());
+        if n == 0 {
+            return Ok(());
+        }
+        let padded = align_up(n as u64, 4);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("concorde-webgpu lazy readback"),
+            size: padded,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lazy readback") });
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &staging, 0, n as u64);
+        self.queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("device poll failed: {e:?}"))?;
+        rx.recv()
+            .map_err(|_| "buffer map callback dropped".to_string())?
+            .map_err(|e| format!("buffer map failed: {e:?}"))?;
+        let mapped = slice.get_mapped_range().map_err(|e| format!("mapped range failed: {e:?}"))?;
+        dst[..n].copy_from_slice(&mapped[..n]);
+        drop(mapped);
+        staging.unmap();
+        Ok(())
+    }
 }
 
 /// A WebGPU device, queue, and pipeline cache.
@@ -237,6 +310,7 @@ impl WebGpuContext {
             offset_table = owned.contains("wgpu_off");
             &owned
         };
+        let writable = parse_writable_bindings(source);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
@@ -254,7 +328,7 @@ impl WebGpuContext {
             return Err(format!("failed to build WebGPU kernel '{name}': {err}"));
         }
         let layout = pipeline.get_bind_group_layout(0);
-        let entry = Rc::new(PipelineEntry { pipeline, layout, offset_table });
+        let entry = Rc::new(PipelineEntry { pipeline, layout, offset_table, writable });
         self.pipelines.borrow_mut().insert(name.to_string(), entry.clone());
         Ok(entry)
     }
@@ -327,6 +401,17 @@ impl WebGpuContext {
         }
         self.queue.write_buffer(&buf.buffer, 0, bytemuck::cast_slice(data));
         Ok(())
+    }
+
+    /// A lazy, thread-safe readback handle for `buf` (used by the host mirror cache when the CPU reads a GPU-written
+    /// host allocation).
+    pub fn readback_handle(&self, buf: &GpuBuffer<u8>) -> ReadbackHandle {
+        ReadbackHandle {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            buffer: buf.buffer.clone(),
+            len: buf.len,
+        }
     }
 
     /// Copies `buf` back to the host and blocks until the readback has completed.

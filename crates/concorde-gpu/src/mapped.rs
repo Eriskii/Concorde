@@ -150,6 +150,7 @@ impl OutputFile {
             return Err(format!("finish: length {len} exceeds capacity {}", self.buffer.len()));
         }
         let Self { buffer, file, path } = self;
+        buffer.sync_host()?;
         drop(buffer);
         file.set_len(len as u64).map_err(|e| format!("truncate {}: {e}", path.display()))?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))

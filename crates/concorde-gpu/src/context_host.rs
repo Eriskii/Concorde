@@ -1,15 +1,18 @@
 #![cfg_attr(all(test, target_vendor = "apple"), allow(dead_code))]
 //! WebGPU-backed `MetalContext` for platforms without the Metal backend. Host page-aligned `GpuBuffer`s are
-//! mirrored into WebGPU storage buffers per batch and copied back on completion, so the existing primitives API and
-//! the ported WGSL kernels execute without changing callers. No GPU capability is advertised yet (the compiler-stage
-//! shaders still need WGSL ports); this runs the shared primitives and their tests on WebGPU.
+//! mirrored into persistent WebGPU storage buffers keyed by host allocation: batches upload only when the host
+//! generation changed, GPU writes become visible to the CPU lazily on the next host access (or eagerly on `wait`
+//! when the CPU already holds a slice), so unchanged tables stay GPU-resident across batches. No GPU capability is
+//! advertised yet (the compiler-stage shaders still need WGSL ports); this runs the shared primitives and their
+//! tests on WebGPU.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
 
 pub use crate::buffer::GpuBuffer;
-use crate::buffer::RawBuffer;
+use crate::buffer::{HostSync, RawBuffer};
 use crate::device::GpuCaps;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, SharedPool};
@@ -40,6 +43,7 @@ pub struct MetalContext {
     pub(crate) pool: SharedPool,
     wgpu: Option<Rc<Wgpu>>,
     pipelines: RefCell<Vec<Box<Pipeline>>>,
+    mirrors: Rc<RefCell<MirrorCache>>,
 }
 
 /// A host `GpuBuffer` slot recorded for the next dispatch.
@@ -59,61 +63,184 @@ struct BufferSlot {
     read_only: bool,
 }
 
-struct PlainMirror {
-    gpu: concorde_webgpu::GpuBuffer<u8>,
-    host_ptr: usize,
-    len: usize,
-    download: bool,
-    _keep: RawBuffer,
-}
-
 struct SplitMirror {
     grids: concorde_webgpu::GpuBuffer<u8>,
     counts: concorde_webgpu::GpuBuffer<u8>,
     _keep: RawBuffer,
 }
 
-enum Mirror {
-    Plain(PlainMirror),
-    Split(SplitMirror),
+/// One host allocation's persistent WebGPU mirror. Kept across command batches so large tables stay GPU-resident;
+/// host mutations trigger a fresh upload through the host generation, and GPU writes mark the host copy stale so
+/// the next CPU access lazily reads the GPU copy back through `HostSync`.
+struct CacheState {
+    gpu: concorde_webgpu::GpuBuffer<u8>,
+    readback: concorde_webgpu::ReadbackHandle,
+    host_ptr: usize,
+    len: usize,
+    raw: RawBuffer,
+    uploaded_gen: Option<u64>,
+    /// A completed GPU write is newer than the host copy.
+    stale: bool,
+    /// Submitted command batches that may still write this mirror.
+    pending: u32,
+    /// The CPU took a slice/pointer while writes were pending; the next wait must refresh the host copy in place.
+    exposed: bool,
 }
 
-/// Host buffer backing key -> WebGPU storage buffer(s) for one command batch.
+struct CachedEntry {
+    state: Mutex<CacheState>,
+}
+
+impl HostSync for CachedEntry {
+    fn sync_host(&self) -> Result<(), String> {
+        let mut st = self.state.lock().map_err(|_| "WebGPU mirror state poisoned".to_string())?;
+        if !st.stale || st.pending > 0 {
+            return Ok(());
+        }
+        // SAFETY: `raw` keeps the host allocation alive for at least `len` bytes while `st` is locked.
+        let dst = unsafe { std::slice::from_raw_parts_mut(st.host_ptr as *mut u8, st.len) };
+        st.readback.read_into(dst)?;
+        st.stale = false;
+        st.exposed = false;
+        st.raw.clear_stale();
+        Ok(())
+    }
+
+    fn expose(&self) {
+        if let Ok(mut st) = self.state.lock()
+            && st.pending > 0
+        {
+            st.exposed = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MirrorCache {
+    entries: HashMap<(usize, usize), Arc<CachedEntry>>,
+}
+
+impl MirrorCache {
+    fn get_or_create(
+        cache: &Rc<RefCell<MirrorCache>>,
+        ctx: &Rc<Wgpu>,
+        slot: &BufferSlot,
+    ) -> Result<Arc<CachedEntry>, String> {
+        let key = (slot.ptr, slot.len);
+        let entry = {
+            let mut cache = cache.borrow_mut();
+            if let Some(entry) = cache.entries.get(&key) {
+                entry.clone()
+            } else {
+                let gpu = ctx.alloc_indirect_buffer::<u8>(slot.len)?;
+                let readback = ctx.readback_handle(&gpu);
+                let entry = Arc::new(CachedEntry {
+                    state: Mutex::new(CacheState {
+                        gpu,
+                        readback,
+                        host_ptr: slot.ptr,
+                        len: slot.len,
+                        raw: slot.raw.clone(),
+                        uploaded_gen: None,
+                        stale: false,
+                        pending: 0,
+                        exposed: false,
+                    }),
+                });
+                cache.entries.insert(key, entry.clone());
+                entry
+            }
+        };
+        let concrete: Arc<CachedEntry> = entry.clone();
+        let erased: Arc<dyn HostSync> = concrete;
+        let weak: Weak<dyn HostSync> = Arc::downgrade(&erased);
+        drop(erased);
+        slot.raw.set_host_sync(weak);
+        let host_gen = slot.raw.host_generation();
+        let mut st = entry.state.lock().map_err(|_| "WebGPU mirror state poisoned".to_string())?;
+        if st.uploaded_gen != Some(host_gen) {
+            // SAFETY: `slot.raw` keeps the backing allocation alive and `slot.len` is its length.
+            let bytes = unsafe { std::slice::from_raw_parts(slot.ptr as *const u8, slot.len) };
+            ctx.write_buffer(&st.gpu, bytes)?;
+            st.uploaded_gen = Some(host_gen);
+            st.stale = false;
+            st.exposed = false;
+            st.raw.clear_stale();
+        }
+        drop(st);
+        Ok(entry)
+    }
+
+    /// Drops mirrors whose host allocation has no `GpuBuffer` view left; a cache entry keeps its host allocation alive
+    /// until then, so an address cannot be reused while its mirror is cached.
+    fn prune(&mut self) {
+        self.entries.retain(|_, entry| {
+            entry.state.lock().map_or(false, |st| st.raw.host_strong_count() > 1)
+        });
+    }
+}
+
+/// Host buffer backing key -> WebGPU storage buffer(s) for one command batch. Plain mirrors are persistent in
+/// `MirrorCache`; split mirrors (`ops_plan_chain`) are batch-local as before.
 struct MirrorMap {
     ctx: Rc<Wgpu>,
-    map: HashMap<(usize, usize), Mirror>,
+    cache: Rc<RefCell<MirrorCache>>,
+    plain: HashMap<(usize, usize), Arc<CachedEntry>>,
+    splits: HashMap<(usize, usize), SplitMirror>,
+    /// Cached mirrors marked writable by dispatches of this batch (deduplicated); committed on `commit`.
+    written: HashMap<(usize, usize), Arc<CachedEntry>>,
 }
 
 impl MirrorMap {
-    fn new(ctx: Rc<Wgpu>) -> Self {
-        Self { ctx, map: HashMap::new() }
+    fn new(ctx: Rc<Wgpu>, cache: Rc<RefCell<MirrorCache>>) -> Self {
+        Self { ctx, cache, plain: HashMap::new(), splits: HashMap::new(), written: HashMap::new() }
+    }
+
+    fn commit_written(&mut self) {
+        for entry in self.written.values() {
+            if let Ok(mut st) = entry.state.lock() {
+                st.pending = st.pending.saturating_add(1);
+            }
+        }
+    }
+
+    fn finish_written(&mut self, completed: bool) {
+        for entry in self.written.drain().map(|(_, e)| e) {
+            let Ok(mut st) = entry.state.lock() else { continue };
+            st.pending = st.pending.saturating_sub(1);
+            if !completed || st.pending > 0 {
+                continue;
+            }
+            st.stale = true;
+            st.raw.mark_stale();
+            if st.exposed {
+                // A CPU slice/pointer already points into the host allocation: refresh it in place before returning
+                // from `wait`, matching the eager host-mirror semantics callers rely on.
+                // SAFETY: `raw` keeps the allocation alive for `len` bytes while `st` is locked.
+                let dst = unsafe { std::slice::from_raw_parts_mut(st.host_ptr as *mut u8, st.len) };
+                if st.readback.read_into(dst).is_ok() {
+                    st.stale = false;
+                    st.exposed = false;
+                    st.raw.clear_stale();
+                }
+            }
+        }
     }
 
     fn plain(&mut self, slot: &BufferSlot) -> Result<concorde_webgpu::GpuBuffer<u32>, String> {
         let key = (slot.ptr, slot.len);
-        if let Some(m) = self.map.get(&key) {
-            return Ok(match m {
-                Mirror::Plain(p) => p.gpu.cast::<u32>(),
-                Mirror::Split(s) => s.counts.cast::<u32>(),
-            });
+        if let Some(s) = self.splits.get(&key) {
+            return Ok(s.counts.cast::<u32>());
         }
-        let ctx = self.ctx.clone();
-        let gpu = ctx.alloc_indirect_buffer::<u8>(slot.len)?;
-        // SAFETY: `slot.raw` keeps the backing allocation alive for the batch and `slot.len` is its length.
-        let bytes = unsafe { std::slice::from_raw_parts(slot.ptr as *const u8, slot.len) };
-        ctx.write_buffer(&gpu, bytes)?;
-        let handle = gpu.cast::<u32>();
-        self.map.insert(
-            key,
-            Mirror::Plain(PlainMirror {
-                gpu,
-                host_ptr: slot.ptr,
-                len: slot.len,
-                download: !slot.read_only,
-                _keep: slot.raw.clone(),
-            }),
-        );
-        Ok(handle)
+        let entry = if let Some(entry) = self.plain.get(&key) {
+            entry.clone()
+        } else {
+            let entry = MirrorCache::get_or_create(&self.cache, &self.ctx, slot)?;
+            self.plain.insert(key, entry.clone());
+            entry
+        };
+        let gpu = entry.state.lock().map_err(|_| "WebGPU mirror state poisoned".to_string())?.gpu.cast::<u32>();
+        Ok(gpu)
     }
 
     fn split(
@@ -121,41 +248,36 @@ impl MirrorMap {
         slot: &BufferSlot,
     ) -> Result<(concorde_webgpu::GpuBuffer<u32>, concorde_webgpu::GpuBuffer<u32>), String> {
         let key = (slot.ptr, slot.len);
-        if let Some(m) = self.map.get(&key) {
-            if let Mirror::Split(s) = m {
-                return Ok((s.grids.cast::<u32>(), s.counts.cast::<u32>()));
-            }
+        if let Some(s) = self.splits.get(&key) {
+            return Ok((s.grids.cast::<u32>(), s.counts.cast::<u32>()));
         }
         let ctx = self.ctx.clone();
         let grids = ctx.alloc_indirect_buffer::<u8>(slot.len)?;
         let counts = ctx.alloc_buffer::<u8>(slot.len)?;
         let handles = (grids.cast::<u32>(), counts.cast::<u32>());
-        self.map.insert(key, Mirror::Split(SplitMirror { grids, counts, _keep: slot.raw.clone() }));
+        self.splits.insert(key, SplitMirror { grids, counts, _keep: slot.raw.clone() });
         Ok(handles)
     }
 
     fn indirect_args(&mut self, slot: &BufferSlot) -> Result<concorde_webgpu::GpuBuffer<u32>, String> {
         let key = (slot.ptr, slot.len);
-        if let Some(Mirror::Split(s)) = self.map.get(&key) {
+        if let Some(s) = self.splits.get(&key) {
             return Ok(s.grids.cast::<u32>());
         }
         self.plain(slot)
     }
 
-    fn finish(&mut self, ctx: &Wgpu) -> Result<(), String> {
-        for (_, mirror) in self.map.drain() {
-            if let Mirror::Plain(p) = mirror
-                && p.download
-            {
-                let bytes = ctx.read_buffer(&p.gpu)?;
-                let n = p.len.min(bytes.len());
-                // SAFETY: `p._keep` keeps the host allocation alive through this copy, and the batch is complete.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.host_ptr as *mut u8, n);
-                }
-            }
+    /// Records that a writable binding targets this mirror. Host staleness is only established once the batch is
+    /// submitted and waited for, so CPU accesses while the batch is still being encoded see the pre-batch host copy.
+    fn mark_written(&mut self, slot: &Slot) {
+        let Slot::Buffer { slot } = slot else { return };
+        if slot.read_only {
+            return;
         }
-        Ok(())
+        let key = (slot.ptr, slot.len);
+        if let Some(entry) = self.plain.get(&key) {
+            self.written.insert(key, entry.clone());
+        }
     }
 }
 
@@ -163,7 +285,6 @@ impl MirrorMap {
 /// dispatch is encoded (grids and counts split for `ops_plan_chain`, in-place scan remapped).
 pub struct CommandBatch {
     pub(crate) leases: RefCell<BatchLeases>,
-    wgpu_ctx: Rc<Wgpu>,
     wgpu: RefCell<Option<concorde_webgpu::CommandBatch>>,
     mirrors: RefCell<MirrorMap>,
     pipeline: RefCell<Option<(String, Rc<PipelineEntry>)>>,
@@ -173,11 +294,11 @@ pub struct CommandBatch {
     pool: SharedPool,
 }
 
-/// A committed batch. `wait` blocks until it completes and copies writable mirrors back to host memory.
+/// A committed batch. `wait` blocks until it completes; host copies of GPU-written buffers are synchronized lazily
+/// on their next CPU access.
 #[must_use = "a committed batch must be waited on before its results are read"]
 pub struct PendingBatch {
     wgpu: Option<concorde_webgpu::PendingBatch>,
-    ctx: Option<Rc<Wgpu>>,
     mirrors: Option<MirrorMap>,
     error: Option<String>,
     completed: bool,
@@ -256,6 +377,7 @@ impl CommandBatch {
         let batch = wgpu.as_mut().ok_or_else(|| "WebGPU batch already committed".to_string())?;
         let mut mirrors = self.mirrors.borrow_mut();
         let bindings = self.bindings.borrow();
+        let writable = entry.writable_bindings();
         batch.bind_pipeline(entry);
 
         fn bind_one(
@@ -311,12 +433,24 @@ impl CommandBatch {
             bind_one(batch, &mut mirrors, 0, bindings.first().and_then(|s| s.as_ref()))?;
             bind_one(batch, &mut mirrors, 1, bindings.get(2).and_then(|s| s.as_ref()))?;
             bind_one(batch, &mut mirrors, 2, bindings.get(3).and_then(|s| s.as_ref()))?;
+            for slot in [
+                bindings.first().and_then(|s| s.as_ref()),
+                bindings.get(2).and_then(|s| s.as_ref()),
+                bindings.get(3).and_then(|s| s.as_ref()),
+            ] {
+                if let Some(slot) = slot {
+                    mirrors.mark_written(slot);
+                }
+            }
             return Ok(());
         }
 
         for (i, slot) in bindings.iter().enumerate() {
             if let Some(slot) = slot {
                 bind_one(batch, &mut mirrors, i, Some(slot))?;
+                if (writable & (1u64 << i)) != 0 {
+                    mirrors.mark_written(slot);
+                }
             }
         }
         Ok(())
@@ -392,7 +526,8 @@ impl CommandBatch {
         self.record(r);
     }
 
-    /// Ends encoding, submits to WebGPU, and returns a handle whose `wait` copies results back to host memory.
+    /// Ends encoding and submits to WebGPU; the returned handle waits for completion and publishes GPU writes for lazy
+    /// synchronization on the host copies.
     pub fn commit(self) -> PendingBatch {
         let mut leases = self.leases.into_inner();
         let buffers = leases.take_all();
@@ -400,7 +535,6 @@ impl CommandBatch {
         if let Some(error) = error {
             return PendingBatch {
                 wgpu: None,
-                ctx: None,
                 mirrors: None,
                 error: Some(error),
                 completed: true,
@@ -409,10 +543,11 @@ impl CommandBatch {
         }
         let batch = self.wgpu.into_inner().expect("WebGPU batch");
         let pending = batch.commit();
+        let mut mirrors = self.mirrors.into_inner();
+        mirrors.commit_written();
         PendingBatch {
             wgpu: Some(pending),
-            ctx: Some(self.wgpu_ctx),
-            mirrors: Some(self.mirrors.into_inner()),
+            mirrors: Some(mirrors),
             error: None,
             completed: false,
             releases: Some((self.pool, buffers)),
@@ -468,17 +603,15 @@ impl PendingBatch {
             return Ok(0.0);
         };
         let wait = pending.wait();
-        let download = match (self.ctx.take(), self.mirrors.take()) {
-            (Some(ctx), Some(mut mirrors)) => mirrors.finish(&ctx),
-            _ => Ok(()),
-        };
+        if let Some(mut mirrors) = self.mirrors.take() {
+            mirrors.finish_written(wait.is_ok());
+        }
         self.release();
         wait?;
-        download?;
         Ok(0.0)
     }
 
-    /// Blocks until WebGPU finished this submission and copies output buffers back to host memory.
+    /// Blocks until WebGPU finished this submission; GPU-written host buffers synchronize lazily on CPU access.
     pub fn wait(self) -> Result<f64, String> {
         let mut this = self;
         this.finish()
@@ -491,6 +624,9 @@ impl PendingBatch {
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
+        if let Some(mut mirrors) = self.mirrors.take() {
+            mirrors.finish_written(false);
+        }
         self.release();
     }
 }
@@ -507,6 +643,7 @@ impl MetalContext {
                 pool: Rc::default(),
                 wgpu: Some(Rc::new(ctx)),
                 pipelines: RefCell::new(Vec::new()),
+                mirrors: Rc::new(RefCell::new(MirrorCache::default())),
             }),
             Err(_) if !(caps.pinned && caps.has_gpu()) => Ok(Self::host_only()),
             Err(e) => Err(format!("WebGPU runtime unavailable: {e}")),
@@ -515,7 +652,12 @@ impl MetalContext {
 
     /// A context backed by page-aligned CPU memory with no GPU device.
     pub fn host_only() -> Self {
-        Self { pool: Rc::default(), wgpu: None, pipelines: RefCell::new(Vec::new()) }
+        Self {
+            pool: Rc::default(),
+            wgpu: None,
+            pipelines: RefCell::new(Vec::new()),
+            mirrors: Rc::new(RefCell::new(MirrorCache::default())),
+        }
     }
 
     /// True when a WebGPU device was created.
@@ -674,12 +816,15 @@ impl MetalContext {
     /// Starts a WebGPU command batch; errors only on a host-only context.
     pub fn begin_batch(&self) -> Result<CommandBatch, String> {
         let wgpu = self.wgpu.as_ref().ok_or_else(|| NO_GPU_MSG.to_string())?;
+        {
+            let mut cache = self.mirrors.borrow_mut();
+            cache.prune();
+        }
         let batch = wgpu.begin_batch()?;
         Ok(CommandBatch {
             leases: RefCell::default(),
-            wgpu_ctx: wgpu.clone(),
             wgpu: RefCell::new(Some(batch)),
-            mirrors: RefCell::new(MirrorMap::new(wgpu.clone())),
+            mirrors: RefCell::new(MirrorMap::new(wgpu.clone(), self.mirrors.clone())),
             pipeline: RefCell::new(None),
             bindings: RefCell::default(),
             dispatches: Cell::new(0),

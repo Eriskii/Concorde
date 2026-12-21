@@ -141,7 +141,7 @@ fn encode_sort<K: Copy>(
     need_len("radix output values", output.1, cap)?;
     if key_bits == 0 || cap <= 1 {
         n.validate()?;
-        if !std::ptr::eq(input.0.as_ptr(), output.0.as_ptr()) {
+        if !std::ptr::eq(input.0.backing_ptr(), output.0.backing_ptr()) {
             encode_copy_pairs(ctx, batch, v, input, output, n)?;
         }
         return Ok(());

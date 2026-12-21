@@ -54,6 +54,13 @@ fn res_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (al_from(0u) != 0u) { as_to(0u, ld_value(0u)); }
 }
 
+// @kernel res_arm_same
+@compute @workgroup_size(1)
+fn res_arm_same(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x != 0u) { return; }
+    if (al_cell(0u) != 0u) { as_cell(0u, ld_value(0u)); }
+}
+
 // @kernel res_zero_u2
 @compute @workgroup_size(256)
 fn res_zero_u2(@builtin(global_invocation_id) gid: vec3<u32>) {

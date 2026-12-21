@@ -161,7 +161,11 @@ impl WebGpuContext {
     /// Creates a WebGPU device on the best available adapter (Metal on Apple Silicon, Vulkan/DX12 elsewhere).
     /// See [`select_adapter`] for the adapter-selection environment variables.
     pub fn new() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        // WebGPU compute needs Vulkan/Metal/DX12; initializing the GL/EGL backend on Linux is slow and can hang
+        // under the Xe driver, and GL has no compute stage for these kernels anyway.
+        desc.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(desc);
         let adapter = select_adapter(&instance)?;
         let adapter_name = {
             let info = adapter.get_info();
@@ -501,6 +505,19 @@ impl CommandBatch {
             "WebGPU storage buffer binding offset {byte_offset} must be a multiple of {align}"
         );
         self.bind_slot(index, Slot { buffer: buf.buffer.clone(), offset: byte_offset as u64 });
+    }
+
+    /// Sets the binding-31 offset-table entry for `index` without binding a buffer. Stage kernels use this for a
+    /// logical binding that aliases another binding's storage variable at a different byte offset.
+    pub fn set_offset_only(&self, index: usize, byte_offset: usize) {
+        let table = self.pipeline.borrow().as_ref().is_some_and(|p| p.offset_table);
+        assert!(table, "WebGPU offset-only binding {index} requires a wgpu_off kernel");
+        assert!(index < 32, "WebGPU offset-table binding index {index} out of range");
+        assert!(
+            byte_offset % 4 == 0,
+            "WebGPU offset-table binding {index} offset {byte_offset} must be 4-byte aligned"
+        );
+        self.offsets.borrow_mut()[index] = u32::try_from(byte_offset).expect("storage buffer offset exceeds u32");
     }
 
     /// Stages a copy of `val` (up to a few KiB) as a read-only storage binding and binds it at slot `index`.

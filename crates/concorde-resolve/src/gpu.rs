@@ -59,6 +59,31 @@ pub struct Gpu<'a> {
 /// What a chain names its first command buffer before any looping dispatch.
 const UNNAMED: &str = "resolver";
 
+/// Arms `cell` with `value` when it is still live: `res_arm_same` (one binding) on WebGPU, where binding the
+/// same storage buffer twice makes the Intel compiler treat the two pointers as non-aliasing and miscompile it.
+pub(crate) fn arm_same(
+    ctx: &MetalContext,
+    b: &CommandBatch,
+    cell: &GpuBuffer<u32>,
+    byte_offset: usize,
+    value: u32,
+) {
+    #[cfg(target_vendor = "apple")]
+    {
+        b.bind_pipeline(ctx.pipeline("res_arm"));
+        b.set_buffer_offset(0, cell, byte_offset);
+        b.set_buffer_offset(1, cell, byte_offset);
+        b.set_bytes(2, &value);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        b.bind_pipeline(ctx.pipeline("res_arm_same"));
+        b.set_buffer_offset(0, cell, byte_offset);
+        b.set_bytes(1, &value);
+    }
+    b.dispatch_threads(1, 1);
+}
+
 impl<'a> Gpu<'a> {
     /// A new chain over the tables of `r`, its first command buffer begun, its pools in `r.status`.
     pub fn begin(ctx: &'a MetalContext, r: &'a Resolved) -> Result<Gpu<'a>, String> {
@@ -347,12 +372,15 @@ impl<'a> Gpu<'a> {
             {
                 let w = self.pool_word();
                 let b = &self.batch();
-                b.bind_pipeline(self.ctx.pipeline("res_arm"));
-                let (src, src_off) = if part == 0 { (&self.status, w * 4) } else { (to.0, to.1 * 4) };
-                b.set_buffer_offset(0, src, src_off);
-                b.set_buffer_offset(1, to.0, to.1 * 4);
-                b.set_bytes(2, &value);
-                b.dispatch_threads(1, 1);
+                if part == 0 {
+                    b.bind_pipeline(self.ctx.pipeline("res_arm"));
+                    b.set_buffer_offset(0, &self.status, w * 4);
+                    b.set_buffer_offset(1, to.0, to.1 * 4);
+                    b.set_bytes(2, &value);
+                    b.dispatch_threads(1, 1);
+                } else {
+                    arm_same(self.ctx, b, to.0, to.1 * 4, value);
+                }
             }
             self.encode_indirect(kernel, slot, |b| bind(b, part, k));
         }

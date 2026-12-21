@@ -231,13 +231,13 @@ fn begin(
     g.plan();
     g.dispatch("res_sel_emit", slot::BLOCKS, sel_cap, sel_share, |b| {
         bind!(b; a.head, a.parent, dead, &bc_items, &bc_paths, &r.inode, &r.pnode, (bytes &sel),
-            &r.status, (off &r.status, g.pool_word() * 4), (at 29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4));
+            &r.status, (alias &r.status, g.pool_word() * 4), (at 29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4));
     })?;
 
     // ---- 2. classify and number ---------------------------------------------------------------------------------
     g.dispatch_parts("res_classify", slot::ITEMS, c("CLASSIFY"), g.share(pool::CLASSIFY), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.crates, &r.wk, &r.iflags, &r.ipar,
-            &r.s_def, &r.s_imp, &r.s_ent, (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            &r.s_def, &r.s_imp, &r.s_ent, (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     let items = Len::device_at(&r.counts_aligned, slot::ITEMS * slot::STRIDE, lim.items);
     {
@@ -259,11 +259,11 @@ fn begin(
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
     g.dispatch_parts("res_def_scatter", slot::ITEMS, c("DEF_SCATTER"), g.share(pool::DEF_SCATTER), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.crates, &r.cname, &r.wk, &r.iflags, &r.ipar,
-            &r.s_def, &r.dnode, &r.dinfo, (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            &r.s_def, &r.dnode, &r.dinfo, (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     g.dispatch_parts("res_def_parent", slot::DEFS, c("DEF_PARENT"), g.share(pool::DEF_PARENT), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, &r.dnode, &r.dinfo, &r.crates, &r.mf_file, &r.mf_decl, &r.d0, &r.s_cont,
-            (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     let defs = Len::device_at(&r.counts_aligned, slot::DEFS * slot::STRIDE, lim.defs);
     {
@@ -275,7 +275,7 @@ fn begin(
     g.plan();
     g.dispatch_parts("res_def_module", slot::DEFS, c("DEF_MODULE"), g.share(pool::DEF_MODULE), |b, part, parts| {
         bind!(b; &r.d0, &r.s_cont, &r.crates, &r.d1, &r.cont_def, &r.cinfo,
-            (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     g.threads("res_croot", nc, c("CROOT"), g.share(pool::CROOT), |b| {
         bind!(b; &r.dnode, &r.d1, &r.crates, &r.croot, &r.croot_def, (bytes &params),
@@ -283,21 +283,21 @@ fn begin(
     })?;
     g.dispatch("res_def_vis", slot::DEFS, cap::DEF_VIS, g.share(pool::DEF_VIS), |b| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.d0, &r.d1, &r.cinfo, &r.croot, &r.dvis, &r.status,
-            (off &r.status, g.pool_word() * 4));
+            (alias &r.status, g.pool_word() * 4));
     })?;
 
     // ---- 4. entries of items -------------------------------------------------------------------------------------
     g.dispatch_parts("res_ent_items", slot::ITEMS, c("ENT_ITEMS"), g.share(pool::ENT_ITEMS), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, a.payload, dead, &r.iflags, &r.s_def, &r.s_ent, &r.d0, &r.d1, &r.dvis,
             &r.cinfo, &r.croot, &r.croot_def, &r.ext_key, &r.ext_val, &r.ekey, &r.pre_val, &r.pre_vis,
-            (bytes &pp(part, parts)), &r.status, &r.dyn_ext, (off &r.status, g.pool_word() * 4));
+            (bytes &pp(part, parts)), &r.status, &r.dyn_ext, (alias &r.status, g.pool_word() * 4));
     })?;
 
     // ---- 5. imports ------------------------------------------------------------------------------------------------
     g.dispatch("res_imp_scatter", slot::ITEMS, 0, 0, |b| bind!(b; &r.iflags, &r.s_imp, &r.imp_item))?;
     g.dispatch("res_imp_count", slot::IMP_REAL, cap::IMP_COUNT, g.share(pool::IMP_COUNT), |b| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.imp_item, &r.s_seg, &r.status,
-            (off &r.status, g.pool_word() * 4));
+            (alias &r.status, g.pool_word() * 4));
     })?;
     let imps = Len::device_at(&r.counts_aligned, slot::IMP_REAL * slot::STRIDE, lim.imports);
     {

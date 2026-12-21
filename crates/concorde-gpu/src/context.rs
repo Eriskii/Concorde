@@ -150,6 +150,11 @@ impl CommandBatch {
         }
     }
 
+    /// Aliased logical binding on the WebGPU offset table; Apple MSL binds the same buffer at this slot as well.
+    pub fn set_alias_offset<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>, byte_offset: usize) {
+        self.set_buffer_offset(index, buf, byte_offset);
+    }
+
     /// Binds a copy of `val` (at most 4 KiB) at buffer slot `index`; a kernel reads it as `constant T&`.
     pub fn set_bytes<T: Copy>(&self, index: usize, val: &T) {
         let ptr = NonNull::from(val).cast::<c_void>();

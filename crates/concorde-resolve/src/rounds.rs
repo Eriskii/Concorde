@@ -21,6 +21,9 @@ macro_rules! bind {
     (@munch $b:expr, $i:expr; (off $buf:expr, $off:expr) $(, $($rest:tt)*)?) => {
         $b.set_buffer_offset($i, $buf, $off); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
     };
+    (@munch $b:expr, $i:expr; (alias $buf:expr, $off:expr) $(, $($rest:tt)*)?) => {
+        $b.set_alias_offset($i, $buf, $off); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
+    };
     (@munch $b:expr, $i:expr; (at $slot:expr, $buf:expr, $off:expr) $(, $($rest:tt)*)?) => {
         $b.set_buffer_offset($slot, $buf, $off); $i += 1; $crate::rounds::bind!(@munch $b, $i; $($($rest)*)?);
     };
@@ -52,7 +55,7 @@ pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) -> Result<usize
             let mut params = r.params;
             (params.pool, params.part, params.parts) = (g.pool_word() as u32, part, parts);
             bind_tab(b, r);
-            bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, &r.status,
+            bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, (alias &r.status, 0),
                 (bytes &params), (bytes &(round as u32)));
         })?;
     }
@@ -65,7 +68,7 @@ pub(crate) fn encode_final(g: &Gpu, r: &Resolved) -> Result<(), String> {
     params.pool = g.pool_word() as u32;
     g.single("res_import_final", cap::FINAL, pool::FINAL, |b| {
         bind_tab(b, r);
-        bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, &r.status,
+        bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, (alias &r.status, 0),
             (bytes &params), (at_buf 26, &r.counts));
     })
 }

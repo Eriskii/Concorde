@@ -27,28 +27,33 @@ struct Bind {
     name: &'static str,
     ty: Ty,
     acc: Acc,
+    /// Name of the binding that declares the storage variable when this binding aliases it in the same dispatch.
+    alias_of: Option<&'static str>,
 }
 
 const fn r32(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::U32, acc: Acc::R }
+    Bind { slot, name, ty: Ty::U32, acc: Acc::R, alias_of: None }
 }
 const fn rw32(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::U32, acc: Acc::RW }
+    Bind { slot, name, ty: Ty::U32, acc: Acc::RW, alias_of: None }
 }
 const fn a32(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::U32, acc: Acc::A }
+    Bind { slot, name, ty: Ty::U32, acc: Acc::A, alias_of: None }
+}
+const fn a32_alias(slot: u32, name: &'static str, base: &'static str) -> Bind {
+    Bind { slot, name, ty: Ty::U32, acc: Acc::A, alias_of: Some(base) }
 }
 const fn rv2(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::V2, acc: Acc::R }
+    Bind { slot, name, ty: Ty::V2, acc: Acc::R, alias_of: None }
 }
 const fn rwv2(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::V2, acc: Acc::RW }
+    Bind { slot, name, ty: Ty::V2, acc: Acc::RW, alias_of: None }
 }
 const fn rv4(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::V4, acc: Acc::R }
+    Bind { slot, name, ty: Ty::V4, acc: Acc::R, alias_of: None }
 }
 const fn rwv4(slot: u32, name: &'static str) -> Bind {
-    Bind { slot, name, ty: Ty::V4, acc: Acc::RW }
+    Bind { slot, name, ty: Ty::V4, acc: Acc::RW, alias_of: None }
 }
 
 struct Spec {
@@ -113,6 +118,11 @@ fn specs() -> Vec<Spec> {
             pool: None, fragments: &[], extra: "", entry_file: "kernels_control.wgsl",
         },
         Spec {
+            name: "res_arm_same", wg: 1,
+            binds: vec![a32(0, "cell"), r32(1, "value")],
+            pool: None, fragments: &[], extra: "", entry_file: "kernels_control.wgsl",
+        },
+        Spec {
             name: "res_zero_u2", wg: 256,
             binds: vec![rwv2(0, "a"), rwv2(1, "b"), r32(30, "n")],
             pool: None, fragments: &[], extra: "", entry_file: "kernels_control.wgsl",
@@ -137,7 +147,7 @@ fn specs() -> Vec<Spec> {
             binds: vec![
                 r32(0, "head"), r32(1, "parent"), r32(2, "dead"), r32(3, "off_items"),
                 r32(4, "off_paths"), rw32(5, "inode"), rw32(6, "pnode"), rv4(7, "sel"),
-                a32(8, "status"), a32(9, "pool"), r32(29, "n_nodes"), r32(30, "n_blocks"),
+                a32(8, "status"), a32_alias(9, "pool", "status"), r32(29, "n_nodes"), r32(30, "n_blocks"),
             ],
             pool: Some(("pool", "0u")), fragments: &[CORE],
             extra: "",
@@ -149,7 +159,7 @@ fn specs() -> Vec<Spec> {
                 r32(0, "head"), r32(1, "parent"), r32(2, "size"), r32(3, "payload"),
                 r32(4, "inode"), rv4(5, "crates"), r32(6, "wk"), rw32(7, "iflags"),
                 rw32(8, "ipar"), rw32(9, "s_def"), rw32(10, "s_imp"), rw32(11, "s_ent"),
-                r32(12, "params"), a32(13, "status"), a32(14, "pool"), r32(30, "n"),
+                r32(12, "params"), a32(13, "status"), a32_alias(14, "pool", "status"), r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
             fragments: &[CORE, FIND_CHILD, DEF_ANCESTOR, ATTR_BITS, CRATENODE],
@@ -161,7 +171,7 @@ fn specs() -> Vec<Spec> {
                 r32(0, "head"), r32(1, "parent"), r32(2, "size"), r32(3, "payload"),
                 r32(4, "inode"), rv4(5, "crates"), r32(6, "cname"), r32(7, "wk"),
                 r32(8, "iflags"), r32(9, "ipar"), r32(10, "s_def"), rw32(11, "dnode"),
-                rwv4(12, "dinfo"), r32(13, "params"), a32(14, "status"), a32(15, "pool"),
+                rwv4(12, "dinfo"), r32(13, "params"), a32(14, "status"), a32_alias(15, "pool", "status"),
                 r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
@@ -174,7 +184,7 @@ fn specs() -> Vec<Spec> {
                 r32(0, "head"), r32(1, "parent"), r32(2, "size"), r32(3, "dnode"),
                 rv4(4, "dinfo"), rv4(5, "crates"), r32(6, "mf_file"), r32(7, "mf_decl"),
                 rwv4(8, "d0"), rw32(9, "s_cont"), r32(10, "params"), a32(11, "status"),
-                a32(12, "pool"), r32(30, "n"),
+                a32_alias(12, "pool", "status"), r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
             fragments: &[CORE, DEF_ANCESTOR, DEFNODE, CRATENODE],
@@ -185,7 +195,7 @@ fn specs() -> Vec<Spec> {
             binds: vec![
                 rv4(0, "d0"), r32(1, "s_cont"), rv4(2, "crates"), rwv4(3, "d1"),
                 rw32(4, "cont_def"), rwv4(5, "cinfo"), r32(6, "params"), a32(7, "status"),
-                a32(8, "pool"), r32(30, "n"),
+                a32_alias(8, "pool", "status"), r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
             fragments: &[CORE, CRATENODE],
@@ -206,7 +216,7 @@ fn specs() -> Vec<Spec> {
             binds: vec![
                 r32(0, "head"), r32(1, "parent"), r32(2, "size"), r32(3, "payload"),
                 rv4(4, "d0"), rv4(5, "d1"), rv4(6, "cinfo"), r32(7, "croot"),
-                rw32(8, "dvis"), a32(9, "status"), a32(10, "pool"), r32(30, "n"),
+                rw32(8, "dvis"), a32(9, "status"), a32_alias(10, "pool", "status"), r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
             fragments: &[CORE, FIND_CHILD, CINFO, NODE_VIS],
@@ -220,7 +230,7 @@ fn specs() -> Vec<Spec> {
                 rv4(8, "d0"), rv4(9, "d1"), r32(10, "dvis"), rv4(11, "cinfo"),
                 r32(12, "croot"), r32(13, "croot_def"), rv2(14, "ext_key"), r32(15, "ext_val"),
                 rwv2(16, "ekey"), rw32(17, "eval"), rw32(18, "evis"), r32(19, "params"),
-                a32(20, "status"), rwv4(21, "dyn_ext"), a32(22, "pool"), r32(30, "n"),
+                a32(20, "status"), rwv4(21, "dyn_ext"), a32_alias(22, "pool", "status"), r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
             fragments: &[CORE, FIND_CHILD, CINFO, NODE_VIS, EXT_LOOKUP],
@@ -255,7 +265,7 @@ fn specs() -> Vec<Spec> {
             binds: vec![
                 r32(0, "head"), r32(1, "parent"), r32(2, "size"), r32(3, "payload"),
                 r32(4, "inode"), r32(5, "imp_item"), rw32(6, "s_seg"), a32(7, "status"),
-                a32(8, "pool"), r32(30, "n"),
+                a32_alias(8, "pool", "status"), r32(30, "n"),
             ],
             pool: Some(("pool", "0u")),
             fragments: &[CORE, TREE, IMP_SEG_COUNT], extra: "", entry_file: "kernels_imports_prep.wgsl",
@@ -316,7 +326,7 @@ fn specs() -> Vec<Spec> {
                 a32(9, "cprelude"), r32(10, "croot"), r32(11, "croot_def"), rv2(12, "ext_key"),
                 r32(13, "ext_val"), r32(14, "wk"), rv4(15, "dyn_ext"), a32(16, "tstatus"),
                 rv4(17, "imp0"), rv4(18, "imp1"), r32(19, "segw"), a32(20, "istate"),
-                r32(21, "epos"), r32(22, "gp_of_imp"), a32(23, "status"), r32(24, "params"),
+                r32(21, "epos"), r32(22, "gp_of_imp"), a32_alias(23, "status", "tstatus"), r32(24, "params"),
                 r32(25, "round"), r32(30, "n"),
             ],
             pool: Some(("status", "p_pool()")),
@@ -331,7 +341,7 @@ fn specs() -> Vec<Spec> {
                 a32(9, "cprelude"), r32(10, "croot"), r32(11, "croot_def"), rv2(12, "ext_key"),
                 r32(13, "ext_val"), r32(14, "wk"), rv4(15, "dyn_ext"), a32(16, "tstatus"),
                 rv4(17, "imp0"), rv4(18, "imp1"), r32(19, "segw"), a32(20, "istate"),
-                r32(21, "epos"), r32(22, "gp_of_imp"), a32(23, "status"), r32(24, "params"),
+                r32(21, "epos"), r32(22, "gp_of_imp"), a32_alias(23, "status", "tstatus"), r32(24, "params"),
                 r32(26, "counts"),
             ],
             pool: Some(("status", "p_pool()")),
@@ -444,9 +454,8 @@ fn specs() -> Vec<Spec> {
     ]
 }
 
-fn binding_decl(b: &Bind) -> String {
-    let mut s = String::new();
-    let (ty, shift, access) = match (b.ty, b.acc) {
+fn binding_kind(b: &Bind) -> (&'static str, u32, &'static str) {
+    match (b.ty, b.acc) {
         (Ty::U32, Acc::A) => ("atomic<u32>", 2, "read_write"),
         (Ty::U32, Acc::RW) => ("u32", 2, "read_write"),
         (Ty::U32, Acc::R) => ("u32", 2, "read"),
@@ -455,62 +464,68 @@ fn binding_decl(b: &Bind) -> String {
         (Ty::V4, Acc::R) => ("vec4<u32>", 4, "read"),
         (Ty::V4, Acc::RW) => ("vec4<u32>", 4, "read_write"),
         _ => panic!("bad binding kind"),
-    };
-    let raw = format!("raw_{}", b.name);
-    s.push_str(&format!(
-        "@group(0) @binding({}) var<storage, {}> {}: array<{}>;\n",
-        b.slot, access, raw, ty
-    ));
+    }
+}
+
+fn binding_decl(b: &Bind) -> String {
+    if b.alias_of.is_some() {
+        return String::new();
+    }
+    let (ty, _, access) = binding_kind(b);
+    format!(
+        "@group(0) @binding({}) var<storage, {}> raw_{}: array<{}>;\n",
+        b.slot, access, b.name, ty
+    )
+}
+
+fn binding_helpers(b: &Bind, raw_name: &str) -> String {
+    let mut s = String::new();
+    let (_, shift, _) = binding_kind(b);
+    let raw = format!("raw_{raw_name}");
     let off = format!("(wgpu_off[{}] >> {}u)", b.slot, shift);
+    let name = b.name;
     match (b.ty, b.acc) {
         (Ty::U32, Acc::R) => {
             s.push_str(&format!(
-                "fn ld_{0}(i: u32) -> u32 {{ return raw_{0}[{1} + i]; }}\n",
-                b.name, off
+                "fn ld_{name}(i: u32) -> u32 {{ return {raw}[{off} + i]; }}\n"
             ));
         }
         (Ty::U32, Acc::RW) => {
             s.push_str(&format!(
-                "fn ld_{0}(i: u32) -> u32 {{ return raw_{0}[{1} + i]; }}\n\
-                 fn st_{0}(i: u32, v: u32) {{ raw_{0}[{1} + i] = v; }}\n",
-                b.name, off
+                "fn ld_{name}(i: u32) -> u32 {{ return {raw}[{off} + i]; }}\n\
+                 fn st_{name}(i: u32, v: u32) {{ {raw}[{off} + i] = v; }}\n"
             ));
         }
         (Ty::U32, Acc::A) => {
             s.push_str(&format!(
-                "fn al_{0}(i: u32) -> u32 {{ return atomicLoad(&raw_{0}[{1} + i]); }}\n\
-                 fn as_{0}(i: u32, v: u32) {{ atomicStore(&raw_{0}[{1} + i], v); }}\n\
-                 fn aa_{0}(i: u32, v: u32) -> u32 {{ return atomicAdd(&raw_{0}[{1} + i], v); }}\n\
-                 fn asub_{0}(i: u32, v: u32) -> u32 {{ return atomicSub(&raw_{0}[{1} + i], v); }}\n\
-                 fn ao_{0}(i: u32, v: u32) -> u32 {{ return atomicOr(&raw_{0}[{1} + i], v); }}\n\
-                 fn am_{0}(i: u32, v: u32) -> u32 {{ return atomicMax(&raw_{0}[{1} + i], v); }}\n",
-                b.name, off
+                "fn al_{name}(i: u32) -> u32 {{ return atomicLoad(&{raw}[{off} + i]); }}\n\
+                 fn as_{name}(i: u32, v: u32) {{ atomicStore(&{raw}[{off} + i], v); }}\n\
+                 fn aa_{name}(i: u32, v: u32) -> u32 {{ return atomicAdd(&{raw}[{off} + i], v); }}\n\
+                 fn asub_{name}(i: u32, v: u32) -> u32 {{ return atomicSub(&{raw}[{off} + i], v); }}\n\
+                 fn ao_{name}(i: u32, v: u32) -> u32 {{ return atomicOr(&{raw}[{off} + i], v); }}\n\
+                 fn am_{name}(i: u32, v: u32) -> u32 {{ return atomicMax(&{raw}[{off} + i], v); }}\n"
             ));
         }
         (Ty::V2, Acc::R) => {
             s.push_str(&format!(
-                "fn ld2_{0}(i: u32) -> vec2<u32> {{ return raw_{0}[{1} + i]; }}\n",
-                b.name, off
+                "fn ld2_{name}(i: u32) -> vec2<u32> {{ return {raw}[{off} + i]; }}\n"
             ));
         }
         (Ty::V2, Acc::RW) => {
             s.push_str(&format!(
-                "fn ld2_{0}(i: u32) -> vec2<u32> {{ return raw_{0}[{1} + i]; }}\n\
-                 fn st2_{0}(i: u32, v: vec2<u32>) {{ raw_{0}[{1} + i] = v; }}\n",
-                b.name, off
+                "fn ld2_{name}(i: u32) -> vec2<u32> {{ return {raw}[{off} + i]; }}\n\
+                 fn st2_{name}(i: u32, v: vec2<u32>) {{ {raw}[{off} + i] = v; }}\n"
             ));
         }
         (Ty::V4, Acc::R) => {
             s.push_str(&format!(
-                "fn ld4_{0}(i: u32) -> vec4<u32> {{ return raw_{0}[{1} + i]; }}\n",
-                b.name, off
+                "fn ld4_{name}(i: u32) -> vec4<u32> {{ return {raw}[{off} + i]; }}\n"
             ));
         }
         (Ty::V4, Acc::RW) => {
             s.push_str(&format!(
-                "fn ld4_{0}(i: u32) -> vec4<u32> {{ return raw_{0}[{1} + i]; }}\n\
-                 fn st4_{0}(i: u32, v: vec4<u32>) {{ raw_{0}[{1} + i] = v; }}\n",
-                b.name, off
+                "fn ld4_{name}(i: u32) -> vec4<u32> {{ return {raw}[{off} + i]; }}\n\
+                 fn st4_{name}(i: u32, v: vec4<u32>) {{ {raw}[{off} + i] = v; }}\n"
             ));
         }
         _ => unreachable!(),
@@ -596,6 +611,16 @@ fn build(sp: &Spec) -> String {
     for b in &sp.binds {
         s.push_str(&binding_decl(b));
     }
+    for b in &sp.binds {
+        let raw_name = match b.alias_of {
+            Some(base) => {
+                assert!(sp.binds.iter().any(|x| x.name == base && x.alias_of.is_none()), "missing alias base {base}");
+                base
+            }
+            None => b.name,
+        };
+        s.push_str(&binding_helpers(b, raw_name));
+    }
     if sp.binds.iter().any(|b| b.name == "params") {
         s.push_str(&params_funcs());
     }
@@ -605,7 +630,7 @@ fn build(sp: &Spec) -> String {
             .iter()
             .find(|b| b.name == pname)
             .unwrap_or_else(|| panic!("pool binding {pname} missing in {}", sp.name));
-        s.push_str(&fuel_prelude(pname, b.slot, idx));
+        s.push_str(&fuel_prelude(b.alias_of.unwrap_or(b.name), b.slot, idx));
     }
     for frag in sp.fragments {
         s.push_str(frag);

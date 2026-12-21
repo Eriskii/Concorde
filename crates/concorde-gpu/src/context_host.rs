@@ -45,6 +45,8 @@ pub struct MetalContext {
 /// A host `GpuBuffer` slot recorded for the next dispatch.
 enum Slot {
     Buffer { slot: BufferSlot },
+    /// A logical binding aliased onto another binding's storage variable: only its offset-table entry is recorded.
+    Alias(BufferSlot),
     Bytes(Vec<u8>),
 }
 
@@ -215,6 +217,21 @@ impl CommandBatch {
         );
     }
 
+    /// Records an alias binding's byte offset on the WebGPU offset table without binding a second storage variable.
+    /// Apple builds bind the buffer normally because MSL allows the two pointers to alias.
+    pub fn set_alias_offset<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>, byte_offset: usize) {
+        self.bind_slot(
+            index,
+            Slot::Alias(BufferSlot {
+                ptr: buf.backing_ptr() as usize,
+                len: buf.backing_len(),
+                offset: byte_offset,
+                raw: buf.retained(),
+                read_only: buf.read_only(),
+            }),
+        );
+    }
+
     pub fn set_bytes<T: Copy>(&self, index: usize, val: &T) {
         // SAFETY: `val` is a valid `T`; `size_of::<T>()` bytes are readable for the duration of this call.
         let bytes =
@@ -255,6 +272,10 @@ impl CommandBatch {
                 Slot::Buffer { slot } => {
                     let target = mirrors.plain(slot)?;
                     batch.set_buffer_offset(index, &target, slot.offset);
+                    Ok(())
+                }
+                Slot::Alias(slot) => {
+                    batch.set_offset_only(index, slot.offset);
                     Ok(())
                 }
             }

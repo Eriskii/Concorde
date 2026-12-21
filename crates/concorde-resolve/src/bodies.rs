@@ -571,11 +571,7 @@ pub(crate) fn encode_count(
 ) -> Result<(), String> {
     let nb = b.leaves.len() / 2;
     if j > 0 {
-        batch.bind_pipeline(ctx.pipeline("res_arm"));
-        batch.set_buffer_offset(0, &b.cstat, 4);
-        batch.set_buffer_offset(1, &b.cstat, 4);
-        batch.set_bytes(2, &b.value);
-        batch.dispatch_threads(1, 1);
+        crate::gpu::arm_same(ctx, batch, &b.cstat, 4, b.value);
     }
     batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));
     batch.set_buffer(0, arena.head);

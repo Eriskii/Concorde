@@ -3,7 +3,7 @@
 use crate::R;
 use crate::abi::Abi;
 use crate::cx::Cx;
-use crate::expr::V;
+use crate::expr::{St, V};
 use crate::fx::{Base, Fx, Pl};
 use crate::inst::Key;
 use concorde_check::ast::k;
@@ -518,25 +518,42 @@ impl Fx<'_, '_, '_> {
     /// `SIG_BIT`) the array length at that header node of its signature, or (with `PROMOTED_BIT`) the operand of a
     /// promoted `&` after its adjustments.
     pub fn lower_anon_const(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        use crate::ceval::{PROMOTED_BIT, SIG_BIT};
+        use crate::ceval::{PROMOTED_BIT, PROMOTED_RAW_BIT, SIG_BIT};
+        let raw_promoted = key.args[0] & SIG_BIT == 0 && key.args[0] & PROMOTED_RAW_BIT != 0;
         let promoted = key.args[0] & SIG_BIT == 0 && key.args[0] & PROMOTED_BIT != 0;
         let (tb, node) = if key.args[0] & SIG_BIT != 0 {
             let tb = cx.sig_const_body(key.def, key.args[0] & !SIG_BIT)?;
             let blk = tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK);
             (tb.clone(), blk.ok_or("signature const without a body")?)
         } else {
-            (cx.body_of(key.def)?, key.args[0] & !PROMOTED_BIT)
+            (cx.body_of(key.def)?, key.args[0] & !(PROMOTED_BIT | PROMOTED_RAW_BIT))
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
         fx.promote = true;
         // (A const block is its value before its adjustments, `block_expr`; a const generic argument after them:
         // `b"AAAA"` as a `&'static [u8]`, `anon_arg_ty`.)
         let const_block = fx.nk(node) == k::E_BLOCK && fx.fl(node) & k::F_CONST != 0;
-        let ret = if promoted || (key.args[0] & SIG_BIT == 0 && !const_block) { fx.ety(node)? } else { fx.nty(node)? };
+        let ret = if raw_promoted {
+            fx.nty(node)?
+        } else if promoted || (key.args[0] & SIG_BIT == 0 && !const_block) {
+            fx.ety(node)?
+        } else {
+            fx.nty(node)?
+        };
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;
         fx.begin_body();
-        let (v, vt) = fx.expr_t(node)?;
+        let (v, vt) = if raw_promoted {
+            match fx.raw_state(node)? {
+                St::Vl(v, t) => (v, t),
+                St::P(pl, t) => {
+                    let tl = fx.tl(t)?;
+                    (fx.load_v(pl, &tl), t)
+                }
+            }
+        } else {
+            fx.expr_t(node)?
+        };
         fx.emit_return(Some((v, vt)))?;
         fx.finish()
     }

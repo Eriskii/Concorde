@@ -15,9 +15,12 @@ const VERSION: &str = "rustc 1.99.1 (58cf8f9c3 2026-10-13)";
 pub(crate) fn compiler_version_str() -> &'static str {
     VERSION
 }
-const VERBOSE: &str = "binary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\n\
-                       host: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1";
-const HOST: &str = TargetSpec::HOST.triple;
+const VERBOSE_HEAD: &str = "binary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: ";
+const VERBOSE_TAIL: &str = "\nrelease: 1.99.1\nLLVM version: 23.1.1";
+
+fn verbose_text() -> String {
+    format!("{VERBOSE_HEAD}{}{VERBOSE_TAIL}", crate::runtime_host_target().triple)
+}
 
 /// rustc's options that take a value (as the next argument, after `=` for the long ones, or glued to the short ones).
 const WITH_VALUE: &[&str] = &[
@@ -403,7 +406,7 @@ fn version(verbose: bool) -> String {
         return format!("{VERSION}\n");
     }
     if let Ok(fixed) = std::env::var("CONCORDE_RUSTC_ID") {
-        return format!("{VERSION}\n{VERBOSE}\nconcorde: v2 {fixed}\n");
+        return format!("{VERSION}\n{}\nconcorde: v2 {fixed}\n", verbose_text());
     }
     // This executable's size and modification time: a rebuilt compiler is a different compiler to Cargo.
     let me = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok());
@@ -411,7 +414,7 @@ fn version(verbose: bool) -> String {
         let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         t.map_or(0, |t| t.as_nanos() as u64) ^ m.len().rotate_left(40)
     });
-    format!("{VERSION}\n{VERBOSE}\nconcorde: v2 {id:016x}\n")
+    format!("{VERSION}\n{}\nconcorde: v2 {id:016x}\n", verbose_text())
 }
 
 /// The output file of crate type `ty` for crate `name` with `-C extra-filename` `extra` on `target`.
@@ -435,7 +438,7 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
     Ok(match what {
         "sysroot" => format!("{}\n", sysroot(cfg)?),
         "target-libdir" => format!("{}/lib/rustlib/{}/lib\n", sysroot(cfg)?, cfg.target.triple),
-        "host-tuple" => format!("{HOST}\n"),
+        "host-tuple" => format!("{}\n", crate::runtime_host_target().triple),
         "target-list" => TargetSpec::ALL.iter().map(|t| format!("{}\n", t.triple)).collect(),
         "crate-name" => format!("{name}\n"),
         "split-debuginfo" => "off\npacked\nunpacked\n".into(),

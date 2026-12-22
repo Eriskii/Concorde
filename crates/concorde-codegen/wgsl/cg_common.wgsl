@@ -1,8 +1,10 @@
 // Shared helpers for `cg_measure` and `cg_emit` (port of shaders/cg_prelude.metal).
-// Requires the including kernel module to provide `ops_word(idx)` (Op storage) and `blob_at(idx)` (stencil blob).
+// Requires the including kernel module to provide `ops_word(idx)` (Op storage), `blob_at(idx)` (stencil blob),
+// `block_first_at(idx)`, and `live_word(idx)` (per-op liveness).
 
 const NO_STENCIL: u32 = 0xFFFFu;
 const NO_DIRECT: u32 = 0xFFu;
+const SHORT_BR_OPS: u32 = 8192u;
 
 struct Op {
     code: u32,
@@ -18,6 +20,56 @@ fn load_op(gid: u32) -> Op {
     let w0 = ops_word(base);
     return Op(w0 & 0xFFu, (w0 >> 8u) & 0xFFu, (w0 >> 16u) & 0xFFFFu,
               ops_word(base + 1u), ops_word(base + 2u), ops_word(base + 3u));
+}
+
+// Whether `op` at `gid` is a redundant fallthrough `OP_BR` (skipping up to 3 `OP_NOP`s) to the next op in the same
+// function (twin: `is_fallthrough_br` in `ir.rs`).
+fn is_fallthrough_br(op: Op, gid: u32, end: u32, n_blocks: u32, strip: bool) -> bool {
+    if (op.code != OP_BR || op.ty != 0u || (op.flags & 7u) != 0u || op.a >= n_blocks) {
+        return false;
+    }
+    let t = block_first_at(op.a);
+    if (t <= gid || t >= end || (t - gid) > 4u) {
+        return false;
+    }
+    for (var j = gid + 1u; j < t; j = j + 1u) {
+        if (strip && ((live_word(j >> 5u) >> (j & 31u)) & 1u) == 0u) {
+            return false;
+        }
+        if (load_op(j).code != OP_NOP) {
+            return false;
+        }
+    }
+    if (strip && ((live_word(t >> 5u) >> (t & 31u)) & 1u) == 0u) {
+        return false;
+    }
+    return load_op(t).code != OP_PROLOGUE;
+}
+
+// Promotes intra-function conditional branches within `SHORT_BR_OPS` ops to their 1-word `K_B19` variant (`sub |= 4`).
+// Twin: `with_short_branch` in `ir.rs`.
+fn with_short_branch(op_in: Op, gid: u32, end: u32, n_blocks: u32) -> Op {
+    var op = op_in;
+    let sub = op.flags & 7u;
+    var tb = 0xFFFFFFFFu;
+    if ((op.code == OP_JMPNZ || op.code == OP_JMPZ) && sub == 0u) {
+        tb = op.b;
+    } else if (op.code == OP_BR_OVF && sub <= 2u) {
+        tb = op.b;
+    } else if (op.code >= OP_JMP_EQ && op.code <= OP_JMP_SLE && sub <= 1u) {
+        tb = op.d;
+    }
+    if (tb < n_blocks) {
+        let tgt = block_first_at(tb);
+        var dist = gid - tgt;
+        if (tgt >= gid) {
+            dist = tgt - gid;
+        }
+        if (tgt < end && dist < SHORT_BR_OPS) {
+            op.flags = op.flags | 4u;
+        }
+    }
+    return op;
 }
 
 fn unpack_ca(flags: u32) -> u32 {
@@ -50,104 +102,148 @@ fn cache_reg(k: u32) -> u32 {
     return 0u;
 }
 
+// Cached pointer register when word 0 (`ldr x9, [sp, #ptr]`) of `OP_LOAD` / `OP_LOAD_IDX` / `OP_STORE` /
+// `OP_STORE_IDX` can be skipped and `rn = 9` patched directly to `r` in the stencil's memory/address word(s).
+// Twin: `skip_x9_base_reg` in `cpu/tables.rs`.
+fn skip_x9_base_reg(op: Op) -> u32 {
+    let flags = op.flags;
+    if (op.code == OP_LOAD || op.code == OP_LOAD_IDX) {
+        let ra = cache_reg(unpack_ca(flags));
+        return select(0u, ra, ra != 0u && (op.a & 7u) == 0u && (op.a >> 3u) < 4096u);
+    }
+    if (op.code == OP_STORE || op.code == OP_STORE_IDX) {
+        let rb = cache_reg(unpack_cb(flags));
+        return select(0u, rb, rb != 0u && (op.d & 7u) == 0u && (op.d >> 3u) < 4096u);
+    }
+    return 0u;
+}
+
+// Cache register `rd` when `OP_CONST` writes directly into `w/x{rd}` via `movz`/`movn`/`movk` (zero `mov rd, r0`;
+// the stack store is emitted separately unless `FLAG_REG_ONLY_D` is set), else `0`. Twin: `const_direct_reg`.
 fn const_direct_reg(op: Op) -> u32 {
-    if (op.code == OP_CONST && (op.flags & 0x1000u) != 0u && (op.ty <= 3u || op.ty == 7u)) {
+    if (op.code == OP_CONST && (op.ty <= 3u || op.ty == 7u)) {
         return cache_reg(unpack_fd(op.flags));
     }
     return 0u;
 }
 
+fn direct_store_ok(op: Op) -> bool {
+    let s = select(select(op.ty, 3u, op.ty == 7u), 0u,
+                   op.code >= OP_ICMP_EQ && op.code <= OP_ICMP_SLE);
+    return s <= 3u && (op.d & ((1u << s) - 1u)) == 0u && (op.d >> s) < 4096u;
+}
+
+fn direct_reg_store(op: Op) -> u32 {
+    let rd = cache_reg(unpack_fd(op.flags));
+    let s = select(select(op.ty, 3u, op.ty == 7u), 0u,
+                   op.code >= OP_ICMP_EQ && op.code <= OP_ICMP_SLE);
+    return 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u) | rd;
+}
+
+// Direct register-patched ARM64 instruction count (`0`, `1`, `2`, `3`, or `4` words, else `NO_DIRECT`) when all
+// operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers and any scalar output either is
+// register-only (`FLAG_REG_ONLY_D = 0x1000`) or mirrors cleanly to `[sp, #op.d]`.
+// Twin: `direct_reg_words` in `cpu/tables.rs`.
 fn direct_reg_words(op: Op, id: u32) -> u32 {
     if (id == NO_STENCIL) { return NO_DIRECT; }
     let flags = op.flags;
+    let rd = cache_reg(unpack_fd(flags));
+    let reg_only = (flags & 0x1000u) != 0u;
+    let d_ok = rd != 0u && (reg_only || direct_store_ok(op));
+    let st_w = select(1u, 0u, reg_only);
+    let ty = op.ty;
+    if (op.code == OP_FRAMEADDR) {
+        return select(NO_DIRECT, 1u + st_w,
+                      (flags & 7u) == 0u && op.a < 4096u && ty == 7u && d_ok);
+    }
     let ra = cache_reg(unpack_ca(flags));
     if (ra == 0u) { return NO_DIRECT; }
     let rb = cache_reg(unpack_cb(flags));
-    let rd = cache_reg(unpack_fd(flags));
-    let reg_only = (flags & 0x1000u) != 0u;
-    let ty = op.ty;
     switch (op.code) {
         case OP_COPY: {
-            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
-                if (ra == rd) { return 0u; }
-                return 1u;
+            if (ty <= 3u || ty == 7u) {
+                if (d_ok) {
+                    return select(1u, 0u, ra == rd) + st_w;
+                }
+                if (rd == 0u && !has_dead_d(flags)) {
+                    let s = select(ty, 3u, ty == 7u);
+                    return select(NO_DIRECT, 1u,
+                                  (op.d & ((1u << s) - 1u)) == 0u && (op.d >> s) < 4096u);
+                }
             }
             return NO_DIRECT;
         }
         case OP_ADD, OP_SUB, OP_MUL, OP_SHL, OP_LSHR, OP_ASHR: {
-            if (rb != 0u && rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u)) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w,
+                          rb != 0u && d_ok && (ty == 2u || ty == 3u || ty == 7u));
         }
         case OP_AND, OP_OR, OP_XOR: {
-            if (rb != 0u && rd != 0u && reg_only && (ty <= 3u || ty == 7u)) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w,
+                          rb != 0u && d_ok && (ty <= 3u || ty == 7u));
         }
         case OP_ADDI, OP_SUBI: {
-            if (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w,
+                          d_ok && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u);
         }
         case OP_ANDI, OP_ORI, OP_XORI: {
             let b = op.b;
             let max_b = select(65536u, 256u, ty == 0u);
             let imm_ok = b < max_b && (b == 0u || (b & (b + 1u)) == 0u || (b & (b - 1u)) == 0u);
-            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u) && imm_ok) {
-                if ((op.code == OP_ORI || op.code == OP_XORI) && b == 0u && ra == rd) { return 0u; }
-                return 1u;
+            if (d_ok && (ty <= 3u || ty == 7u) && imm_ok) {
+                let no_op = (op.code == OP_ORI || op.code == OP_XORI) && b == 0u && ra == rd;
+                return select(1u + st_w, st_w, no_op);
             }
             return NO_DIRECT;
         }
         case OP_SHLI, OP_ASHRI: {
             let width = select(32u, 64u, ty == 3u || ty == 7u);
-            if (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < width) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w,
+                          d_ok && (ty == 2u || ty == 3u || ty == 7u) && op.b < width);
         }
         case OP_LSHRI: {
-            var max_sh2 = 0u;
-            if (ty == 0u) { max_sh2 = 8u; }
-            else if (ty == 1u) { max_sh2 = 16u; }
-            else if (ty == 2u) { max_sh2 = 32u; }
-            else if (ty == 3u || ty == 7u) { max_sh2 = 64u; }
-            if (rd != 0u && reg_only && max_sh2 != 0u && op.b < max_sh2) { return 1u; }
-            return NO_DIRECT;
+            var max_sh = 0u;
+            if (ty == 0u) { max_sh = 8u; }
+            else if (ty == 1u) { max_sh = 16u; }
+            else if (ty == 2u) { max_sh = 32u; }
+            else if (ty == 3u || ty == 7u) { max_sh = 64u; }
+            return select(NO_DIRECT, 1u + st_w, d_ok && max_sh != 0u && op.b < max_sh);
         }
         case OP_NEG, OP_NOT: {
-            if (rd != 0u && reg_only && (ty == 2u || ty == 3u)) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w, d_ok && (ty == 2u || ty == 3u));
         }
         case OP_ZEXT: {
-            if (rd != 0u && reg_only && ty >= 1u && ty <= 3u) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w, d_ok && ty >= 1u && ty <= 3u);
         }
         case OP_SEXT: {
-            if (rd != 0u && reg_only && (ty == 2u || ty == 3u)) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w, d_ok && (ty == 2u || ty == 3u));
         }
         case OP_TRUNC: {
-            if (rd != 0u && reg_only && ty <= 3u) {
-                if (ty == 3u && ra == rd) { return 0u; }
-                return 1u;
+            if (d_ok && ty <= 3u) {
+                return select(1u + st_w, st_w, ty == 3u && ra == rd);
             }
             return NO_DIRECT;
         }
         case OP_LOAD: {
-            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+            if (d_ok && (ty <= 3u || ty == 7u)) {
                 let s = select(ty, 3u, ty == 7u);
-                if ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) { return 1u; }
+                return select(NO_DIRECT, 1u + st_w,
+                              (op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u);
             }
             return NO_DIRECT;
         }
         case OP_STORE: {
             if (rb != 0u && (ty <= 3u || ty == 7u)) {
                 let s = select(ty, 3u, ty == 7u);
-                if ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) { return 1u; }
+                return select(NO_DIRECT, 1u,
+                              (op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u);
             }
             return NO_DIRECT;
         }
         case OP_LOAD_IDX: {
-            if (rb != 0u && rd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+            if (rb != 0u && d_ok && (ty <= 3u || ty == 7u)) {
                 let s = select(ty, 3u, ty == 7u);
                 let sub = flags & 7u;
-                if (sub == 0u || sub == s) { return 1u; }
+                return select(NO_DIRECT, 1u + st_w, sub == 0u || sub == s);
             }
             return NO_DIRECT;
         }
@@ -155,44 +251,46 @@ fn direct_reg_words(op: Op, id: u32) -> u32 {
             if (rb != 0u && rd != 0u && (ty <= 3u || ty == 7u)) {
                 let s = select(ty, 3u, ty == 7u);
                 let sub = flags & 7u;
-                if (sub == 0u || sub == s) { return 1u; }
+                return select(NO_DIRECT, 1u, sub == 0u || sub == s);
             }
             return NO_DIRECT;
         }
         case OP_PTRIDX: {
-            if (rb != 0u && rd != 0u && reg_only && ty == 3u && (flags & 7u) <= 4u) { return 1u; }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 1u + st_w,
+                          rb != 0u && d_ok && ty == 3u && (flags & 7u) <= 4u);
         }
         case OP_ICMP_EQ, OP_ICMP_NE, OP_ICMP_ULT, OP_ICMP_ULE, OP_ICMP_SLT, OP_ICMP_SLE: {
             let is_signed = op.code >= OP_ICMP_SLT;
             let ty_ok = select(ty <= 3u || ty == 7u, ty == 2u || ty == 3u, is_signed);
             let sub = flags & 7u;
-            if (rd != 0u && reg_only && ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) {
-                return 2u;
-            }
-            return NO_DIRECT;
+            return select(NO_DIRECT, 2u + st_w,
+                          d_ok && ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u)));
         }
         case OP_JMPNZ, OP_JMPZ: {
-            if (ty == 0u) { return 2u; }
-            return NO_DIRECT;
+            let sub = flags & 7u;
+            return select(NO_DIRECT, select(2u, 1u, sub == 4u),
+                          ty == 0u && (sub == 0u || sub == 4u));
         }
         case OP_JMP_EQ, OP_JMP_NE, OP_JMP_ULT, OP_JMP_ULE, OP_JMP_SLT, OP_JMP_SLE: {
             let is_signed = op.code >= OP_JMP_SLT;
             let ty_ok = select(ty <= 3u || ty == 7u, ty == 2u || ty == 3u, is_signed);
             let sub = flags & 7u;
-            if (ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) { return 3u; }
-            return NO_DIRECT;
+            let base_sub = sub & 3u;
+            let is_short = (sub & 4u) != 0u;
+            return select(NO_DIRECT, select(3u, 2u, is_short),
+                          ty_ok && ((base_sub == 0u && rb != 0u) || (base_sub == 1u && op.b < 4096u)));
         }
         case OP_ADDOVF_U, OP_ADDOVF_S, OP_SUBOVF_U, OP_SUBOVF_S: {
             if (ty == 2u || ty == 3u) {
                 let sub = flags & 7u;
                 if (sub == 0u) {
                     let s = ty;
-                    if (rb != 0u && (op.d & ((1u << s) - 1u)) == 0u && op.d < 4096u - (1u << s)) { return 4u; }
+                    return select(NO_DIRECT, 4u,
+                                  rb != 0u && (op.d & ((1u << s) - 1u)) == 0u && op.d < 4096u - (1u << s));
                 } else if (sub == 2u) {
-                    if (rb != 0u && rd != 0u && reg_only) { return 1u; }
+                    return select(NO_DIRECT, 1u + st_w, rb != 0u && d_ok);
                 } else if (sub == 3u) {
-                    if (rd != 0u && reg_only && op.b < 4096u) { return 1u; }
+                    return select(NO_DIRECT, 1u + st_w, d_ok && op.b < 4096u);
                 }
             }
             return NO_DIRECT;
@@ -201,15 +299,23 @@ fn direct_reg_words(op: Op, id: u32) -> u32 {
     }
 }
 
+// Encodes word 0 of a direct-reg op (sole word for `drw == 1`, leading `cmp` for `drw == 2`/`3`, or `adds`/`subs`
+// for `drw == 4`). Twin: `direct_reg_word0` in `cpu/tables.rs`.
 fn direct_reg_word0(op: Op) -> u32 {
     let flags = op.flags;
     let ra = cache_reg(unpack_ca(flags));
     let rb = cache_reg(unpack_cb(flags));
     let rd = cache_reg(unpack_fd(flags));
-    let wide = (op.ty == 3u || op.ty == 7u);
+    let wide = op.ty == 3u || op.ty == 7u;
     let sf = select(0u, 1u << 31u, wide);
     switch (op.code) {
-        case OP_COPY: { return select(0x2A0003E0u, 0xAA0003E0u, wide) | (ra << 16u) | rd; }
+        case OP_COPY: {
+            if (rd != 0u) {
+                return select(0x2A0003E0u, 0xAA0003E0u, wide) | (ra << 16u) | rd;
+            }
+            let s = select(op.ty, 3u, op.ty == 7u);
+            return 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u) | ra;
+        }
         case OP_ADD: { return 0x0B000000u | sf | (rb << 16u) | (ra << 5u) | rd; }
         case OP_SUB: { return 0x4B000000u | sf | (rb << 16u) | (ra << 5u) | rd; }
         case OP_MUL: { return 0x1B007C00u | sf | (rb << 16u) | (ra << 5u) | rd; }
@@ -297,12 +403,19 @@ fn direct_reg_word0(op: Op) -> u32 {
             let scaled = select(0u, 1u, (flags & 7u) != 0u);
             return 0x38206800u | (s << 30u) | (rd << 16u) | (scaled << 12u) | (rb << 5u) | ra;
         }
+        case OP_FRAMEADDR: {
+            return 0x910003E0u | (op.a << 10u) | rd;
+        }
         case OP_PTRIDX: { return 0x8B000000u | (rb << 16u) | ((flags & 7u) << 10u) | (ra << 5u) | rd; }
-        case OP_JMPNZ: { return 0x34000040u | ra; }
-        case OP_JMPZ: { return 0x35000040u | ra; }
+        case OP_JMPNZ: {
+            return select(0x34000040u | ra, 0x35000000u | ra, (flags & 7u) == 4u);
+        }
+        case OP_JMPZ: {
+            return select(0x35000040u | ra, 0x34000000u | ra, (flags & 7u) == 4u);
+        }
         case OP_ICMP_EQ, OP_ICMP_NE, OP_ICMP_ULT, OP_ICMP_ULE, OP_ICMP_SLT, OP_ICMP_SLE,
              OP_JMP_EQ, OP_JMP_NE, OP_JMP_ULT, OP_JMP_ULE, OP_JMP_SLT, OP_JMP_SLE: {
-            if ((flags & 7u) == 0u) {
+            if ((flags & 3u) == 0u) {
                 return 0x6B00001Fu | sf | (rb << 16u) | (ra << 5u);
             }
             return 0x7100001Fu | sf | (op.b << 10u) | (ra << 5u);
@@ -342,6 +455,10 @@ fn direct_reg_jmp_bcond(code: u32) -> u32 {
     return 0x54000040u | direct_reg_inv_cond(code);
 }
 
+fn direct_reg_jmp_bcond_short(code: u32) -> u32 {
+    return 0x54000000u | (direct_reg_inv_cond(code) ^ 1u);
+}
+
 fn direct_reg_ovf_cset(code: u32) -> u32 {
     if (code == OP_ADDOVF_U) { return 0x1A9F37E3u; }
     if (code == OP_SUBOVF_U) { return 0x1A9F27E3u; }
@@ -362,6 +479,8 @@ fn stencil_id(op: Op) -> u32 {
         sub = select(0u, 1u, op.b >= 4096u);
     } else if (code == OP_PROLOGUE && sub == 0u && op.a < 4096u) {
         sub = select(2u, 3u, op.a == 0u);
+    } else if (code == OP_FRAMEADDR && sub == 0u && op.a < 4096u) {
+        sub = 2u;
     }
     return blob_lut(((code * 8u) + op.ty) * 8u + sub);
 }
@@ -370,8 +489,19 @@ fn stencil_words(id: u32) -> u32 {
     return (blob_at(blob_at(3u) + 2u * id) >> 16u) & 0xFFu;
 }
 
-fn copy_chunks(n: u32) -> u32 {
-    return (n >> 5u) + ((n >> 3u) & 3u) + ((n >> 2u) & 1u) + ((n >> 1u) & 1u) + (n & 1u);
+fn is_copyn_16_fast(op: Op) -> bool {
+    return op.code == OP_COPYN && op.b == 16u && (op.a & 7u) == 0u && (op.d & 7u) == 0u
+        && op.a <= 504u && op.d <= 504u;
+}
+
+// Exact word count emitted by CopyN / Memcpy (unrolled < 128 B, compact 4-insn loop >= 128 B, 16 B q0 tail;
+// twin: `copy_words`).
+fn copy_words(n: u32) -> u32 {
+    let q32 = n >> 5u;
+    let has16 = (n >> 4u) & 1u;
+    let tail = ((n >> 3u) & 1u) + ((n >> 2u) & 1u) + ((n >> 1u) & 1u) + (n & 1u);
+    let body = select(2u * q32, 5u + select(0u, 1u, q32 >= 65536u), q32 >= 4u);
+    return 2u + body + 2u * (has16 + tail);
 }
 
 fn const_value(op: Op) -> U64 {
@@ -380,6 +510,13 @@ fn const_value(op: Op) -> U64 {
     if (op.ty == 1u) { return U64(v.lo & 0xFFFFu, 0u); }
     if (op.ty == 2u || op.ty == 5u) { return U64(v.lo, 0u); }
     return v;
+}
+
+// Whether `OP_CONST 0` emits a single `str{b,h,} wzr/xzr, [sp, #d]` (twin: `const_zero_store` in `cpu/tables.rs`).
+fn const_zero_store(op: Op) -> bool {
+    let v = const_value(op);
+    return op.code == OP_CONST && v.lo == 0u && v.hi == 0u && const_direct_reg(op) == 0u
+        && cache_reg(unpack_fd(op.flags)) == 0u && !has_dead_d(op.flags);
 }
 
 struct ConstPlan {
@@ -410,7 +547,7 @@ fn op_words(op: Op) -> u32 {
         return plan.count + 1u;
     }
     if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
-        return 2u + 2u * copy_chunks(op.b);
+        return select(copy_words(op.b), 2u, is_copyn_16_fast(op));
     }
     let id = stencil_id(op);
     if (id == NO_STENCIL) { return 0u; }
@@ -422,9 +559,10 @@ fn fwd_scale(kind: u32) -> u32 {
     return kind - 3u;
 }
 
-fn op_prod_kind(op: Op) -> u32 {
+fn op_prod_kind_ex(op: Op, for_fwd: bool) -> u32 {
     if (op.code == OP_CONST) {
         if (const_direct_reg(op) != 0u) { return 0u; }
+        if (for_fwd && const_zero_store(op)) { return 0u; }
         if (op.ty == 0u) { return 1u; }
         if (op.ty == 1u) { return 2u; }
         if (op.ty == 2u || op.ty == 5u) { return 3u; }
@@ -435,25 +573,72 @@ fn op_prod_kind(op: Op) -> u32 {
     if (op.code == OP_RETVAL && (op.flags & 7u) == 1u) { return 0u; }
     let id = stencil_id(op);
     if (id == NO_STENCIL || direct_reg_words(op, id) != NO_DIRECT) { return 0u; }
-    return (blob_at(blob_at(3u) + 2u * id + 1u) >> 16u) & 7u;
+    let info1 = blob_at(blob_at(3u) + 2u * id + 1u);
+    if (for_fwd && cache_reg(unpack_fd(op.flags)) != 0u && ((info1 >> 29u) & 1u) != 0u) {
+        return 0u;
+    }
+    return (info1 >> 16u) & 7u;
 }
 
-fn can_forward(prev: Op, curr: Op, curr_id: u32) -> bool {
-    if (curr_id == NO_STENCIL) { return false; }
-    let cons = (blob_at(blob_at(3u) + 2u * curr_id + 1u) >> 19u) & 7u;
-    if (cons == 0u) { return false; }
-    let prod = op_prod_kind(prev);
-    if (prod != cons || prev.d != curr.a) { return false; }
+fn op_prod_kind(op: Op) -> u32 {
+    return op_prod_kind_ex(op, true);
+}
+
+fn patch_ra_reg(op: Op, info1: u32) -> u32 {
+    if (((info1 >> 30u) & 1u) == 0u) { return 0u; }
+    let ra = cache_reg(unpack_ca(op.flags));
+    if (ra == 0u) { return 0u; }
+    let cons = (info1 >> 19u) & 7u;
+    if (cons < 1u || cons > 4u) { return 0u; }
+    let s = cons - 1u;
+    return select(0u, ra, (op.a & ((1u << s) - 1u)) == 0u && (op.a >> s) < 4096u);
+}
+
+fn patch_rb_reg(op: Op, info1: u32) -> u32 {
+    if (((info1 >> 31u) & 1u) == 0u) { return 0u; }
+    let rb = cache_reg(unpack_cb(op.flags));
+    if (rb == 0u) { return 0u; }
+    let cons_b = (info1 >> 22u) & 7u;
+    if (cons_b < 1u || cons_b > 4u) { return 0u; }
+    let s = cons_b - 1u;
+    return select(0u, rb, (op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u);
+}
+
+fn can_forward_ovf_w3(prev: Op, curr: Op) -> bool {
+    return prev.code >= OP_ADDOVF_U && prev.code <= OP_MULOVF_S
+        && (prev.flags & 7u) == 0u
+        && prev.ty <= 3u
+        && (curr.code == OP_JMPNZ || curr.code == OP_JMPZ)
+        && curr.ty == 0u
+        && cache_reg(unpack_ca(curr.flags)) == 0u
+        && curr.a < 4096u
+        && curr.a == prev.d + (1u << prev.ty);
+}
+
+fn can_forward_memcpy_mask(prod: u32, prev: Op, curr: Op) -> u32 {
+    if (curr.code != OP_MEMCPY || prod != 4u
+        || (curr.d & 7u) != 0u || (curr.a & 7u) != 0u
+        || curr.d >= 32768u || curr.a >= 32768u) {
+        return 0u;
+    }
+    return select(0u, 1u, prev.d == curr.d) | select(0u, 2u, prev.d == curr.a);
+}
+
+fn can_forward_p(prod: u32, info1: u32, prev: Op, curr: Op) -> bool {
+    if (patch_ra_reg(curr, info1) != 0u) { return false; }
+    let cons = (info1 >> 19u) & 7u;
+    if (cons == 0u || prod != cons || prev.d != curr.a) { return false; }
     let s = fwd_scale(cons);
     return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
 }
 
-fn forward_b_mov(prev: Op, curr: Op, curr_id: u32) -> u32 {
-    if (curr_id == NO_STENCIL) { return 0u; }
-    let cons_b = (blob_at(blob_at(3u) + 2u * curr_id + 1u) >> 22u) & 7u;
-    if (cons_b == 0u) { return 0u; }
-    let prod = op_prod_kind(prev);
-    if (prod != cons_b || prev.d != curr.b || curr.a == curr.b) { return 0u; }
+fn forward_b_mov_p(prod: u32, info1: u32, prev: Op, curr: Op) -> u32 {
+    if (skip_x9_base_reg(curr) != 0u || patch_ra_reg(curr, info1) != 0u
+        || patch_rb_reg(curr, info1) != 0u) {
+        return 0u;
+    }
+    let cons_b = (info1 >> 22u) & 7u;
+    if (cons_b == 0u || prod != cons_b || prev.d != curr.b || curr.a == curr.b) { return 0u; }
     let s = fwd_scale(cons_b);
     if ((curr.b & ((1u << s) - 1u)) != 0u || (curr.b >> s) >= 4096u) { return 0u; }
     if (cons_b <= 3u) { return 0x2A0003E1u; }
@@ -462,22 +647,45 @@ fn forward_b_mov(prev: Op, curr: Op, curr_id: u32) -> u32 {
     return 0x1E604001u;
 }
 
-fn can_forward_x9(prev: Op, curr: Op, curr_id: u32) -> bool {
-    if (curr_id == NO_STENCIL) { return false; }
-    let cx9 = (blob_at(blob_at(3u) + 2u * curr_id + 1u) >> 25u) & 3u;
+fn can_forward_x9_p(prod: u32, info1: u32, prev: Op, curr: Op) -> bool {
+    if (prod != 4u || skip_x9_base_reg(curr) != 0u) { return false; }
+    let cx9 = (info1 >> 25u) & 3u;
     if (cx9 == 0u) { return false; }
-    if (op_prod_kind(prev) != 4u) { return false; }
     let slot = select(curr.a, curr.d, cx9 == 2u);
     return prev.d == slot && (slot & 7u) == 0u && (slot >> 3u) < 4096u;
 }
 
+fn store_val_kind(ty: u32) -> u32 {
+    if (ty == 0u) { return 1u; }
+    if (ty == 1u) { return 2u; }
+    if (ty == 2u || ty == 5u) { return 3u; }
+    if (ty == 3u || ty == 6u || ty == 7u) { return 4u; }
+    return 0u;
+}
+
+fn can_forward_store_val_p(prod: u32, prev: Op, curr: Op) -> bool {
+    if (curr.code != OP_STORE || skip_x9_base_reg(curr) == 0u) { return false; }
+    let vk = store_val_kind(curr.ty);
+    if (vk == 0u || prod != vk || prev.d != curr.a) { return false; }
+    let s = fwd_scale(vk);
+    return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
+}
+
+// Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
+// consumes `r0` via `can_forward_p` / forwarding, or `curr` carries `FLAG_DEAD_D = 0x8000` and `next` consumes `r0`
+// without reading `[sp, #d]` elsewhere. Twin: `Tables::can_skip_store`.
 fn can_skip_store(curr: Op, next: Op) -> bool {
-    if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) { return false; }
+    if (next.code == OP_CONST || next.code == OP_COPYN) { return false; }
+    let prod = op_prod_kind(curr);
+    if (prod == 0u) { return false; }
+    if (next.code == OP_MEMCPY) {
+        return has_dead_d(curr.flags) && can_forward_memcpy_mask(prod, curr, next) != 0u;
+    }
     let next_id = stencil_id(next);
     if (next_id == NO_STENCIL || direct_reg_words(next, next_id) != NO_DIRECT) { return false; }
     let info1 = blob_at(blob_at(3u) + 2u * next_id + 1u);
     let dead_d = has_dead_d(curr.flags);
-    if (can_forward(curr, next, next_id)) {
+    if (can_forward_p(prod, info1, curr, next)) {
         if (dead_d) {
             let cons_b = (info1 >> 22u) & 7u;
             if (cons_b == 0u) { return true; }
@@ -498,7 +706,8 @@ fn can_skip_store(curr: Op, next: Op) -> bool {
         return u64_le(u64_add(nb, sz), cd) || !u64_lt(nb, u64_add(cd, sz));
     }
     if (!dead_d) { return false; }
-    if (forward_b_mov(curr, next, next_id) != 0u) {
+    if (can_forward_store_val_p(prod, curr, next)) { return true; }
+    if (forward_b_mov_p(prod, info1, curr, next) != 0u) {
         let cons_b = (info1 >> 22u) & 7u;
         let sz = u64_shl(U64(1u, 0u), fwd_scale(cons_b));
         var na_sz = sz;
@@ -507,7 +716,7 @@ fn can_skip_store(curr: Op, next: Op) -> bool {
         let cd = u64_from32(curr.d);
         return u64_le(u64_add(na, na_sz), cd) || !u64_lt(na, u64_add(cd, sz));
     }
-    if (can_forward_x9(curr, next, next_id)) {
+    if (can_forward_x9_p(prod, info1, curr, next)) {
         let cx9 = (info1 >> 25u) & 3u;
         if (cx9 == 1u) { return true; }
         let cd = u64_from32(curr.d);
@@ -548,7 +757,7 @@ fn fill_d_mov(op: Op) -> u32 {
         if (op.ty == 3u || op.ty == 7u) { return 0xAA0003E0u | (src << 16u) | rd; }
         return 0u;
     }
-    let prod = op_prod_kind(op);
+    let prod = op_prod_kind_ex(op, false);
     if (prod < 1u || prod > 4u) { return 0u; }
     return select(0x2A0003E0u, 0xAA0003E0u, prod == 4u) | rd;
 }

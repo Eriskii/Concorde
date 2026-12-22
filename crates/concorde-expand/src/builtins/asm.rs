@@ -58,6 +58,8 @@ struct ParsedOp {
     dir: Dir,
     class: AsmRegClass,
     explicit_reg: Option<u8>,
+    /// Explicit register name for x86_64 operands (`rax`, `rdi`, ...), when one was written.
+    reg_name: Option<String>,
     /// `0..8` ABI slot passed to `concorde-lower` (`AsmIn::reg` / `AsmOut::reg`).
     reg: u8,
     /// Actual physical register used in the assembled instructions (differs from `reg` for bridged `x8..=x11`).
@@ -284,7 +286,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             if !is_x86_64 {
                 let val = eval_asm_const(ex, call, cr, p + 1, b)?;
                 ops.push(ParsedOp {
-                    name, dir: Dir::Const, class: AsmRegClass::Reg, explicit_reg: None,
+                    name, dir: Dir::Const, class: AsmRegClass::Reg, explicit_reg: None, reg_name: None,
                     reg: 0, asm_reg: 0, const_val: Some(val), in_expr: None, out_expr: None, discard: false,
                 });
             }
@@ -304,7 +306,12 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             return Err(format!("expected `(<reg>)` after asm! `{dir_kw}`"));
         }
         let close = group_end(&t.view(), p + 1, b);
-        let (class, explicit_reg) = if is_x86_64 { (AsmRegClass::Reg, None) } else { parse_reg_spec(ex, p + 2, close)? };
+        let (class, explicit_reg, reg_name) = if is_x86_64 {
+            (AsmRegClass::Reg, None, arg_string(ex, call, p + 2, close).ok())
+        } else {
+            let (class, explicit_reg) = parse_reg_spec(ex, p + 2, close)?;
+            (class, explicit_reg, None)
+        };
         let (elo, ehi) = ex.strip_invis_parens(close + 1, b);
         if elo >= ehi {
             return Err(format!("missing expression for asm! `{dir_kw}` operand"));
@@ -314,15 +321,21 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             inout_same.push((elo, ehi));
         }
         ops.push(ParsedOp {
-            name, dir, class, explicit_reg, reg: 0, asm_reg: 0, const_val: None, in_expr,
+            name, dir, class, explicit_reg, reg_name, reg: 0, asm_reg: 0, const_val: None, in_expr,
             out_expr: if is_x86_64 && same { None } else { out_expr }, discard,
         });
     }
 
     if is_x86_64 {
+        let stripped = strip_block_comments(&templates.join("\n"));
+        if all_templates_known && is_x86_syscall(&stripped) {
+            return emit_x86_syscall(ex, call, &ops, noreturn);
+        }
+        if all_templates_known && let Some(kind) = x86_math_kind(&stripped) {
+            return emit_x86_math(ex, call, &ops, kind);
+        }
         let in_exprs: Vec<_> = ops.iter().filter_map(|o| o.in_expr).collect();
         let mut out_exprs: Vec<_> = ops.iter().filter_map(|o| o.out_expr).collect();
-        let stripped = strip_block_comments(&templates.join("\n"));
         if !(all_templates_known && is_x86_barrier_only(&stripped)) {
             out_exprs.extend(inout_same);
         }
@@ -1481,6 +1494,252 @@ fn encode_logical_imm(val: u64, is64: bool) -> Option<(u32, u32, u32)> {
         (esize - zeros, (esize - (tz + zeros)) % esize)
     };
     Some((u32::from(esize == 64), r, (!((esize << 1) - 1) & 0x3F) | (ones - 1)))
+}
+
+fn is_x86_syscall(stripped: &str) -> bool {
+    let mut lines = iter_asm_lines(stripped);
+    matches!(
+        (lines.next(), lines.next(), lines.next()),
+        (Some("syscall"), None, _) | (Some("syscall"), Some("ud2"), None)
+    )
+}
+
+fn x86_syscall_reg(reg: &str) -> Option<u8> {
+    match reg {
+        "rax" | "eax" => Some(0),
+        "rdi" | "edi" => Some(1),
+        "rsi" | "esi" => Some(2),
+        "rdx" | "edx" => Some(3),
+        "r10" => Some(4),
+        "r8" => Some(5),
+        "r9" => Some(6),
+        _ => None,
+    }
+}
+
+/// Expands the x86_64 `asm!("syscall", ...)` form used by `rustix`/`linux-raw-sys`: the Linux syscall ABI is
+/// exposed through the platform's `libc` `syscall` entry point, converting its `-1`/`errno` convention back to the
+/// raw negative-errno value the asm block expects. The crate remains linked against libc through `std` on GNU/Linux.
+fn emit_x86_syscall(
+    ex: &mut Expander,
+    call: &Call,
+    ops: &[ParsedOp],
+    noreturn: bool,
+) -> Result<(), String> {
+    let mut nr: Option<(usize, usize)> = None;
+    let mut args: [Option<(usize, usize)>; 6] = [None; 6];
+    let mut out: Option<(usize, usize)> = None;
+    for op in ops {
+        let reg = op.reg_name.as_deref();
+        if let Some(expr) = op.in_expr {
+            let name = reg.ok_or_else(|| "x86_64 syscall asm! requires explicit register operands".to_string())?;
+            match x86_syscall_reg(name) {
+                Some(0) => {
+                    if nr.replace(expr).is_some() {
+                        return Err("x86_64 syscall asm! has two `rax` inputs".into());
+                    }
+                }
+                Some(i) => {
+                    if args[(i - 1) as usize].replace(expr).is_some() {
+                        return Err(format!("x86_64 syscall asm! has two `{name}` inputs"));
+                    }
+                }
+                None => return Err(format!("unsupported x86_64 syscall asm! register `{name}`")),
+            }
+        }
+        if let Some(expr) = op.out_expr {
+            match reg {
+                Some("rax") | Some("eax") => out = Some(expr),
+                Some(other) => return Err(format!("unsupported x86_64 syscall asm! output register `{other}`")),
+                None => return Err("x86_64 syscall asm! output requires an explicit register".into()),
+            }
+        }
+    }
+    let nr = nr.ok_or_else(|| "x86_64 syscall asm! has no `rax` input".to_string())?;
+
+    let t = call.path_tok as usize;
+    let (sp0, sp1, ctx) = (ex.toks.lo[t], ex.toks.hi[t], ex.toks.ctx[t]);
+    let emit_s = |ex: &mut Expander, toks: &[&str]| {
+        for &tok in toks {
+            match tok {
+                "(" => { ex.toks.push(kind::OPEN_PAREN, 0, sp0, sp1, b'(' as u32, 0); }
+                ")" => { ex.toks.push(kind::CLOSE_PAREN, 0, sp0, sp1, b')' as u32, 0); }
+                "{" => { ex.toks.push(kind::OPEN_BRACE, 0, sp0, sp1, b'{' as u32, 0); }
+                "}" => { ex.toks.push(kind::CLOSE_BRACE, 0, sp0, sp1, b'}' as u32, 0); }
+                "::" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b':' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b':' as u32, 0);
+                }
+                "->" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b'-' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b'>' as u32, 0);
+                }
+                "==" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b'=' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b'=' as u32, 0);
+                }
+                s if s.len() == 1 && !s.as_bytes()[0].is_ascii_alphanumeric() && s != "_" => {
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, s.as_bytes()[0] as u32, 0);
+                }
+                s if s.bytes().all(|b| b.is_ascii_digit()) => {
+                    let (lo, hi) = ex.src.add(s.as_bytes());
+                    ex.toks.push(kind::LIT_INT, 0, lo, hi, NO_SYM, 0);
+                }
+                name => {
+                    let s = ex.syms.intern(&mut ex.src, name.as_bytes());
+                    ex.toks.push(kind::IDENT, 0, sp0, sp1, s, ctx);
+                }
+            }
+        }
+    };
+    let emit_expr_cast = |ex: &mut Expander, expr: (usize, usize)| {
+        emit_s(ex, &["("]);
+        ex.toks.copy_range(expr.0, expr.1);
+        emit_s(ex, &[")", "as", "isize"]);
+    };
+
+    emit_s(ex, &["{"]);
+    emit_s(ex, &["let", "__concorde_syscall_nr", ":", "isize", "="]);
+    emit_expr_cast(ex, nr);
+    emit_s(ex, &[";"]);
+    for (i, arg) in args.iter().enumerate() {
+        emit_s(ex, &["let", &format!("__concorde_syscall_a{i}"), ":", "isize", "="]);
+        if let Some(expr) = arg {
+            emit_expr_cast(ex, *expr);
+        } else {
+            let (lo, hi) = ex.src.add(b"0");
+            ex.toks.push(kind::LIT_INT, 0, lo, hi, NO_SYM, 0);
+        }
+        emit_s(ex, &[";"]);
+    }
+    emit_s(ex, &["let", "__concorde_syscall_r", ":", "isize", "=", "unsafe", "{"]);
+    emit_s(ex, &["unsafe", "extern"]);
+    let (clo, chi) = ex.src.add(b"\"C\"");
+    ex.toks.push(kind::LIT_STR, 0, clo, chi, NO_SYM, 0);
+    emit_s(ex, &["{", "fn", "syscall", "(", "n", ":", "isize", ","]);
+    for i in 0..6 {
+        emit_s(ex, &[&format!("a{i}"), ":", "isize", ","]);
+    }
+    emit_s(ex, &[")", "->", "isize", ";"]);
+    emit_s(ex, &["fn", "__errno_location", "(", ")", "->", "*", "mut", "i32", ";"]);
+    emit_s(ex, &["}"]);
+    emit_s(ex, &["let", "__concorde_raw", "=", "syscall", "(", "__concorde_syscall_nr", ","]);
+    for i in 0..6 {
+        emit_s(ex, &[&format!("__concorde_syscall_a{i}"), ","]);
+    }
+    emit_s(ex, &[")", ";"]);
+    emit_s(ex, &["if", "__concorde_raw", "==", "-", "1", "{", "-", "*", "__errno_location", "(", ")", "as", "isize", "}", "else", "{", "__concorde_raw", "}"]);
+    emit_s(ex, &["}", ";"]);
+    if let Some(expr) = out {
+        emit_s(ex, &["("]);
+        ex.toks.copy_range(expr.0, expr.1);
+        emit_s(ex, &[")", "=", "__concorde_syscall_r", "as", "_", ";"]);
+    }
+    if noreturn {
+        emit_s(ex, &["loop", "{", "}"]);
+    }
+    emit_s(ex, &["}"]);
+    Ok(())
+}
+
+fn x86_math_kind(stripped: &str) -> Option<(bool, bool)> {
+    let mut lines = iter_asm_lines(stripped);
+    let mnem = lines.next()?.split_whitespace().next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    match mnem {
+        "sqrtss" => Some((false, true)),
+        "sqrtsd" => Some((false, false)),
+        "vfmadd213ss" | "vfmaddss" => Some((true, true)),
+        "vfmadd213sd" | "vfmaddsd" => Some((true, false)),
+        _ => None,
+    }
+}
+
+/// Expands the x86_64 libm `sqrtss`/`sqrtsd` and `vfmadd*` `asm!` forms through libc's libm entry points.
+fn emit_x86_math(
+    ex: &mut Expander,
+    call: &Call,
+    ops: &[ParsedOp],
+    kind: (bool, bool),
+) -> Result<(), String> {
+    let (is_fma, is_f32) = kind;
+    let want = if is_fma { 3 } else { 1 };
+    if ops.len() != want {
+        return Err(format!("x86_64 math asm! expected {want} operands, found {}", ops.len()));
+    }
+    let ty = if is_f32 { "f32" } else { "f64" };
+    let fname = match (is_fma, is_f32) {
+        (false, true) => "sqrtf",
+        (false, false) => "sqrt",
+        (true, true) => "fmaf",
+        (true, false) => "fma",
+    };
+    let in_exprs: Vec<(usize, usize)> = ops
+        .iter()
+        .map(|o| o.in_expr.ok_or_else(|| "x86_64 math asm! operand has no input expression".to_string()))
+        .collect::<Result<_, _>>()?;
+    let out = ops[0].out_expr.unwrap_or(in_exprs[0]);
+    if ops[0].dir != Dir::InOut {
+        return Err("x86_64 math asm! result operand must be inout".into());
+    }
+
+    let t = call.path_tok as usize;
+    let (sp0, sp1, ctx) = (ex.toks.lo[t], ex.toks.hi[t], ex.toks.ctx[t]);
+    let emit_s = |ex: &mut Expander, toks: &[&str]| {
+        for &tok in toks {
+            match tok {
+                "(" => { ex.toks.push(kind::OPEN_PAREN, 0, sp0, sp1, b'(' as u32, 0); }
+                ")" => { ex.toks.push(kind::CLOSE_PAREN, 0, sp0, sp1, b')' as u32, 0); }
+                "{" => { ex.toks.push(kind::OPEN_BRACE, 0, sp0, sp1, b'{' as u32, 0); }
+                "}" => { ex.toks.push(kind::CLOSE_BRACE, 0, sp0, sp1, b'}' as u32, 0); }
+                "::" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b':' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b':' as u32, 0);
+                }
+                "->" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b'-' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b'>' as u32, 0);
+                }
+                s if s.len() == 1 && !s.as_bytes()[0].is_ascii_alphanumeric() && s != "_" => {
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, s.as_bytes()[0] as u32, 0);
+                }
+                name => {
+                    let s = ex.syms.intern(&mut ex.src, name.as_bytes());
+                    ex.toks.push(kind::IDENT, 0, sp0, sp1, s, ctx);
+                }
+            }
+        }
+    };
+    let emit_arg = |ex: &mut Expander, expr: (usize, usize), argc: usize| {
+        emit_s(ex, &["("]);
+        ex.toks.copy_range(expr.0, expr.1);
+        emit_s(ex, &[")", "as", ty]);
+        if argc + 1 < want {
+            emit_s(ex, &[","]);
+        }
+    };
+
+    emit_s(ex, &["{", "unsafe", "extern"]);
+    let (clo, chi) = ex.src.add(b"\"C\"");
+    ex.toks.push(kind::LIT_STR, 0, clo, chi, NO_SYM, 0);
+    emit_s(ex, &["{", "fn", fname, "("]);
+    if is_fma {
+        emit_s(ex, &["x", ":", ty, ",", "y", ":", ty, ",", "z", ":", ty]);
+    } else {
+        emit_s(ex, &["x", ":", ty]);
+    }
+    emit_s(ex, &[")", "->", ty, ";", "}"]);
+    emit_s(ex, &["("]);
+    ex.toks.copy_range(out.0, out.1);
+    emit_s(ex, &[")", "=", "unsafe", "{", fname, "("]);
+    for (i, &expr) in in_exprs.iter().enumerate() {
+        emit_arg(ex, expr, i);
+    }
+    emit_s(ex, &[")", "}", ";"]);
+    emit_s(ex, &["}"]);
+    Ok(())
 }
 
 /// Emits the marker block directly into `ex.toks` without allocating new hygiene contexts.

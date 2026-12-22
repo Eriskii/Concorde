@@ -103,6 +103,13 @@ fn u64_in_i26(a: U64) -> bool {
     return (a.lo >> 25u) == select(0u, 0x7Fu, neg);
 }
 
+/// Signed 19-bit range check on the low 64-bit two's-complement value.
+fn u64_in_i19(a: U64) -> bool {
+    let neg = (a.lo & 0x00040000u) != 0u;
+    if (a.hi != select(0u, 0xFFFFFFFFu, neg)) { return false; }
+    return (a.lo >> 18u) == select(0u, 0x3FFFu, neg);
+}
+
 /// Signed 21-bit range check.
 fn u64_in_i21(a: U64) -> bool {
     let neg = (a.lo & 0x00100000u) != 0u;

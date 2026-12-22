@@ -12,6 +12,7 @@
 @group(0) @binding(9) var<storage, read> op_live: array<u32>;
 @group(0) @binding(10) var<storage, read> block_head: array<u32>;
 @group(0) @binding(11) var<storage, read> base_gid_buf: array<u32>;
+@group(0) @binding(12) var<storage, read> far_bits: array<u32>;
 @group(0) @binding(31) var<storage, read> wgpu_off: array<u32>;
 
 fn ops_word(idx: u32) -> u32 { return ops[(wgpu_off[0] >> 2u) + idx]; }
@@ -30,6 +31,7 @@ fn counts_at(i: u32) -> u32 { return counts_buf[(wgpu_off[8] >> 2u) + i]; }
 fn live_word(i: u32) -> u32 { return op_live[(wgpu_off[9] >> 2u) + i]; }
 fn block_head_word(i: u32) -> u32 { return block_head[(wgpu_off[10] >> 2u) + i]; }
 fn base_gid_val() -> u32 { return base_gid_buf[wgpu_off[11] >> 2u]; }
+fn far_bits_word(i: u32) -> u32 { return far_bits[(wgpu_off[12] >> 2u) + i]; }
 
 fn plus_addend(p: u32) -> U64 {
     if (p == 1u) { return U64(1u, 0u); }
@@ -109,6 +111,11 @@ fn patch_word(w: u32, kind: u32, v: U64, pc: U64, bad: ptr<function, bool>) -> u
             if (!u64_in_i26(rel)) { *bad = true; }
             return w | (rel.lo & 0x03FFFFFFu);
         }
+        case K_B19: {
+            let rel = u64_sar(u64_sub(v, pc), 2u);
+            if (!u64_in_i19(rel)) { *bad = true; }
+            return w | ((rel.lo & 0x7FFFFu) << 5u);
+        }
         case K_ADRP: {
             let pg = u64_sub(u64_shr(v, 12u), u64_shr(pc, 12u));
             if (!u64_in_i21(pg)) { *bad = true; }
@@ -133,17 +140,29 @@ fn cg_emit(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let flags = counts_at(3u);
     let gid = base_gid_val() + gid3.x;
     if (gid >= n_ops) { return; }
-    if ((flags & 1u) != 0u && ((live_word(gid >> 5u) >> (gid & 31u)) & 1u) == 0u) { return; }
+    let strip = (flags & 1u) != 0u;
+    if (strip && ((live_word(gid >> 5u) >> (gid & 31u)) & 1u) == 0u) { return; }
     var op = load_op(gid);
-    if ((flags & 2u) != 0u && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
+    if (is_fallthrough_br(op, gid, n_ops, n_blocks, strip)) { return; }
+    op = with_short_branch(op, gid, n_ops, n_blocks);
+    var is_far = (flags & 2u) != 0u;
+    if (!is_far && (flags & 4u) != 0u) {
+        is_far = ((far_bits_word(gid >> 5u) >> (gid & 31u)) & 1u) != 0u;
+    }
+    if (is_far && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
         op.flags = op.flags | 1u;
     }
-    var can_next = false;
+    var next_live = false;
     if (gid + 1u < n_ops) {
-        can_next = ((block_head_word((gid + 1u) >> 5u) >> ((gid + 1u) & 31u)) & 1u) == 0u;
-        if (can_next && (flags & 1u) != 0u) {
-            can_next = ((live_word((gid + 1u) >> 5u) >> ((gid + 1u) & 31u)) & 1u) != 0u;
+        if (strip) {
+            next_live = ((live_word((gid + 1u) >> 5u) >> ((gid + 1u) & 31u)) & 1u) != 0u;
+        } else {
+            next_live = true;
         }
+    }
+    var can_next = false;
+    if (next_live) {
+        can_next = ((block_head_word((gid + 1u) >> 5u) >> ((gid + 1u) & 31u)) & 1u) == 0u;
     }
     let w0 = op_off_at(gid);
     let out_base = u64_shr(l_u64(LF_TEXT_OFF), 2u).lo + w0;
@@ -153,83 +172,137 @@ fn cg_emit(@builtin(global_invocation_id) gid3: vec3<u32>) {
     var bad_id = false;
 
     if (op.code == OP_CONST) {
-        let plan = const_plan(op);
-        let direct_rd = const_direct_reg(op);
-        let v = const_value(op);
-        let nch = select(2u, 4u, plan.wide);
-        let skip = select(0u, 0xFFFFu, plan.neg);
-        var n = 0u;
-        for (var k = 0u; k < nch; k = k + 1u) {
-            let c = u64_shr(v, 16u * k).lo & 0xFFFFu;
-            if (c == skip) { continue; }
-            if (n == 0u) {
-                let mw = select(movw(0xD2800000u, 0x52800000u, plan.wide, c, k),
-                                movw(0x92800000u, 0x12800000u, plan.wide, (~c) & 0xFFFFu, k), plan.neg);
-                file_set(out_base, mw | direct_rd);
-            } else {
-                file_set(out_base + n, movw(0xF2800000u, 0x72800000u, plan.wide, c, k) | direct_rd);
-            }
-            n = n + 1u;
-        }
-        if (n == 0u) {
-            let mw = select(movw(0xD2800000u, 0x52800000u, plan.wide, 0u, 0u),
-                            movw(0x92800000u, 0x12800000u, plan.wide, 0u, 0u), plan.neg);
-            file_set(out_base, mw | direct_rd);
-            n = 1u;
-        }
-        if (direct_rd == 0u) {
-            let mov_d = fill_d_mov(op);
-            var skip_st = mov_d != 0u && (op.flags & 0x1000u) != 0u;
-            if (!skip_st && can_next) {
-                skip_st = can_skip_store(op, load_op(gid + 1u));
-            }
-            if (!skip_st) {
-                var s = 3u;
-                if (op.ty == 0u) { s = 0u; }
-                else if (op.ty == 1u) { s = 1u; }
-                else if (op.ty == 2u || op.ty == 5u) { s = 2u; }
-                if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) { bad = true; }
-                file_set(out_base + n, 0x39000000u | (s << 30u) | ((op.d >> s) << 10u) | (31u << 5u));
+        if (const_zero_store(op)) {
+            var s = 3u;
+            if (op.ty == 0u) { s = 0u; }
+            else if (op.ty == 1u) { s = 1u; }
+            else if (op.ty == 2u || op.ty == 5u) { s = 2u; }
+            if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) { bad = true; }
+            file_set(out_base, 0x390003FFu | (s << 30u) | ((op.d >> s) << 10u));
+        } else {
+            let plan = const_plan(op);
+            let direct_rd = const_direct_reg(op);
+            let v = const_value(op);
+            let nch = select(2u, 4u, plan.wide);
+            let skip = select(0u, 0xFFFFu, plan.neg);
+            var n = 0u;
+            for (var k = 0u; k < nch; k = k + 1u) {
+                let c = u64_shr(v, 16u * k).lo & 0xFFFFu;
+                if (c == skip) { continue; }
+                if (n == 0u) {
+                    let mw = select(movw(0xD2800000u, 0x52800000u, plan.wide, c, k),
+                                    movw(0x92800000u, 0x12800000u, plan.wide, (~c) & 0xFFFFu, k), plan.neg);
+                    file_set(out_base, mw | direct_rd);
+                } else {
+                    file_set(out_base + n, movw(0xF2800000u, 0x72800000u, plan.wide, c, k) | direct_rd);
+                }
                 n = n + 1u;
             }
-            if (mov_d != 0u) {
-                file_set(out_base + n, mov_d);
+            if (n == 0u) {
+                let mw = select(movw(0xD2800000u, 0x52800000u, plan.wide, 0u, 0u),
+                                movw(0x92800000u, 0x12800000u, plan.wide, 0u, 0u), plan.neg);
+                file_set(out_base, mw | direct_rd);
+                n = 1u;
+            }
+            if (direct_rd != 0u) {
+                if ((op.flags & 0x1000u) == 0u) {
+                    var s = 3u;
+                    if (op.ty == 0u) { s = 0u; }
+                    else if (op.ty == 1u) { s = 1u; }
+                    else if (op.ty == 2u || op.ty == 5u) { s = 2u; }
+                    if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) { bad = true; }
+                    file_set(out_base + n, 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u) | direct_rd);
+                }
+            } else {
+                let mov_d = fill_d_mov(op);
+                var skip_st = mov_d != 0u && (op.flags & 0x1000u) != 0u;
+                if (!skip_st && can_next) {
+                    skip_st = can_skip_store(op, load_op(gid + 1u));
+                }
+                if (!skip_st) {
+                    var s = 3u;
+                    if (op.ty == 0u) { s = 0u; }
+                    else if (op.ty == 1u) { s = 1u; }
+                    else if (op.ty == 2u || op.ty == 5u) { s = 2u; }
+                    if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) { bad = true; }
+                    file_set(out_base + n, 0x39000000u | (s << 30u) | ((op.d >> s) << 10u) | (31u << 5u));
+                    n = n + 1u;
+                }
+                if (mov_d != 0u) {
+                    file_set(out_base + n, mov_d);
+                }
             }
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
-        let n = op.b;
-        if (op.code == OP_COPYN) {
-            if (op.a >= 4096u || op.d >= 4096u) { bad = true; }
-            file_set(out_base, 0x910003E0u | (op.d << 10u) | 9u);
-            file_set(out_base + 1u, 0x910003E0u | (op.a << 10u) | 10u);
+        if (is_copyn_16_fast(op)) {
+            file_set(out_base, 0xA94007E0u | ((op.a >> 3u) << 15u));
+            file_set(out_base + 1u, 0xA90007E0u | ((op.d >> 3u) << 15u));
         } else {
-            if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) { bad = true; }
-            file_set(out_base, 0xF9400000u | ((op.d >> 3u) << 10u) | (31u << 5u) | 9u);
-            file_set(out_base + 1u, 0xF9400000u | ((op.a >> 3u) << 10u) | (31u << 5u) | 10u);
-        }
-        var k = 2u;
-        var o = 0u;
-        let blocks = n >> 5u;
-        for (var i = 0u; i < blocks; i = i + 1u) {
-            file_set(out_base + k, 0xACC10540u);
-            k = k + 1u;
-            file_set(out_base + k, 0xAC810520u);
-            k = k + 1u;
-        }
-        var s = 3u;
-        loop {
-            let cnt = select((n >> s) & 1u, (n >> 3u) & 3u, s == 3u);
-            for (var i = 0u; i < cnt; i = i + 1u) {
-                let imm = (o >> s) & 0xFFFu;
-                if ((o >> s) >= 4096u) { bad = true; }
-                file_set(out_base + k, (0x39400000u | (s << 30u)) | (imm << 10u) | (10u << 5u));
-                k = k + 1u;
-                file_set(out_base + k, (0x39000000u | (s << 30u)) | (imm << 10u) | (9u << 5u));
-                k = k + 1u;
-                o = o + (1u << s);
+            let n = op.b;
+            if (op.code == OP_COPYN) {
+                if (op.a >= 4096u || op.d >= 4096u) { bad = true; }
+                file_set(out_base, 0x910003E0u | (op.d << 10u) | 9u);
+                file_set(out_base + 1u, 0x910003E0u | (op.a << 10u) | 10u);
+            } else {
+                if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) { bad = true; }
+                var can_prev_mc = false;
+                if (gid > 0u) {
+                    can_prev_mc = ((block_head_word(gid >> 5u) >> (gid & 31u)) & 1u) == 0u;
+                    if (can_prev_mc && strip) {
+                        can_prev_mc = ((live_word((gid - 1u) >> 5u) >> ((gid - 1u) & 31u)) & 1u) != 0u;
+                    }
+                }
+                var mc_mask = 0u;
+                if (can_prev_mc) {
+                    let prev = load_op(gid - 1u);
+                    mc_mask = can_forward_memcpy_mask(op_prod_kind(prev), prev, op);
+                }
+                file_set(out_base, select(0xF9400000u | ((op.d >> 3u) << 10u) | (31u << 5u) | 9u,
+                                          0xAA0003E9u, (mc_mask & 1u) != 0u));
+                file_set(out_base + 1u, select(0xF9400000u | ((op.a >> 3u) << 10u) | (31u << 5u) | 10u,
+                                               0xAA0003EAu, (mc_mask & 2u) != 0u));
             }
-            if (s == 0u) { break; }
-            s = s - 1u;
+            var k = 2u;
+            var o = 0u;
+            let q32 = n >> 5u;
+            if (q32 >= 4u) {
+                file_set(out_base + k, 0xD280000Bu | ((q32 & 0xFFFFu) << 5u));
+                k = k + 1u;
+                if (q32 >= 65536u) {
+                    file_set(out_base + k, 0xF2A0000Bu | (((q32 >> 16u) & 0xFFFFu) << 5u));
+                    k = k + 1u;
+                }
+                file_set(out_base + k, 0xACC10540u);
+                file_set(out_base + k + 1u, 0xAC810520u);
+                file_set(out_base + k + 2u, 0xF100056Bu);
+                file_set(out_base + k + 3u, 0x54FFFFA1u);
+                k = k + 4u;
+            } else {
+                for (var i = 0u; i < q32; i = i + 1u) {
+                    file_set(out_base + k, 0xACC10540u);
+                    file_set(out_base + k + 1u, 0xAC810520u);
+                    k = k + 2u;
+                }
+            }
+            if (((n >> 4u) & 1u) != 0u) {
+                file_set(out_base + k, 0x3DC00140u);
+                file_set(out_base + k + 1u, 0x3D800120u);
+                k = k + 2u;
+                o = 16u;
+            }
+            var s = 3u;
+            loop {
+                if (((n >> s) & 1u) != 0u) {
+                    let imm = (o >> s) & 0xFFFu;
+                    if ((o >> s) >= 4096u) { bad = true; }
+                    file_set(out_base + k, 0x39400000u | (s << 30u) | (imm << 10u) | (10u << 5u));
+                    file_set(out_base + k + 1u, 0x39000000u | (s << 30u) | (imm << 10u) | (9u << 5u));
+                    k = k + 2u;
+                    o = o + (1u << s);
+                }
+                if (s == 0u) { break; }
+                s = s - 1u;
+            }
         }
     } else {
         let id = stencil_id(op);
@@ -239,22 +312,44 @@ fn cg_emit(@builtin(global_invocation_id) gid3: vec3<u32>) {
         }
         let drw = direct_reg_words(op, id);
         if (drw != NO_DIRECT) {
+            let need_store = cache_reg(unpack_fd(op.flags)) != 0u
+                && (op.flags & 0x1000u) == 0u && op.code != OP_STORE_IDX;
             if (drw == 1u) {
-                file_set(out_base, direct_reg_word0(op));
+                if (op.code == OP_JMPNZ || op.code == OP_JMPZ) {
+                    let v = block_first_addr(op.b, n_blocks, n_ops, text_vm, &bad_id);
+                    file_set(out_base, patch_word(direct_reg_word0(op), K_B19, v, pc0, &bad));
+                } else if (need_store) {
+                    file_set(out_base, direct_reg_store(op));
+                } else {
+                    file_set(out_base, direct_reg_word0(op));
+                }
             } else if (drw == 2u) {
                 if (op.code == OP_JMPNZ || op.code == OP_JMPZ) {
                     let v = block_first_addr(op.b, n_blocks, n_ops, text_vm, &bad_id);
                     file_set(out_base, direct_reg_word0(op));
                     file_set(out_base + 1u, patch_word(0x14000000u, K_B26, v, u64_add32(pc0, 4u), &bad));
+                } else if (op.code >= OP_JMP_EQ && op.code <= OP_JMP_SLE) {
+                    let v = block_first_addr(op.d, n_blocks, n_ops, text_vm, &bad_id);
+                    file_set(out_base, direct_reg_word0(op));
+                    file_set(out_base + 1u, patch_word(direct_reg_jmp_bcond_short(op.code), K_B19, v, u64_add32(pc0, 4u), &bad));
+                } else if (op.code >= OP_ICMP_EQ && op.code <= OP_ICMP_SLE) {
+                    file_set(out_base, direct_reg_word0(op));
+                    file_set(out_base + 1u, direct_reg_icmp_cset(op));
+                } else {
+                    file_set(out_base, direct_reg_word0(op));
+                    file_set(out_base + 1u, direct_reg_store(op));
+                }
+            } else if (drw == 3u) {
+                if (op.code >= OP_JMP_EQ && op.code <= OP_JMP_SLE) {
+                    let v = block_first_addr(op.d, n_blocks, n_ops, text_vm, &bad_id);
+                    file_set(out_base, direct_reg_word0(op));
+                    file_set(out_base + 1u, direct_reg_jmp_bcond(op.code));
+                    file_set(out_base + 2u, patch_word(0x14000000u, K_B26, v, u64_add32(pc0, 8u), &bad));
                 } else {
                     file_set(out_base, direct_reg_word0(op));
                     file_set(out_base + 1u, direct_reg_icmp_cset(op));
+                    file_set(out_base + 2u, direct_reg_store(op));
                 }
-            } else if (drw == 3u) {
-                let v = block_first_addr(op.d, n_blocks, n_ops, text_vm, &bad_id);
-                file_set(out_base, direct_reg_word0(op));
-                file_set(out_base + 1u, direct_reg_jmp_bcond(op.code));
-                file_set(out_base + 2u, patch_word(0x14000000u, K_B26, v, u64_add32(pc0, 8u), &bad));
             } else if (drw == 4u) {
                 let s = op.ty;
                 file_set(out_base, direct_reg_word0(op));
@@ -263,32 +358,59 @@ fn cg_emit(@builtin(global_invocation_id) gid3: vec3<u32>) {
                 file_set(out_base + 3u, 0x390003E3u | ((op.d + (1u << s)) << 10u));
             }
         } else {
+            let info0 = blob_at(blob_at(3u) + 2u * id);
+            let info1 = blob_at(blob_at(3u) + 2u * id + 1u);
             var can_prev = false;
             if (gid > 0u) {
                 can_prev = ((block_head_word(gid >> 5u) >> (gid & 31u)) & 1u) == 0u;
-                if (can_prev && (flags & 1u) != 0u) {
+                if (can_prev && strip) {
                     can_prev = ((live_word((gid - 1u) >> 5u) >> ((gid - 1u) & 31u)) & 1u) != 0u;
                 }
             }
-            var skip = 0u;
-            if (can_prev && can_forward(load_op(gid - 1u), op, id)) { skip = 1u; }
+            var prev_op = Op(0u, 0u, 0u, 0u, 0u, 0u);
+            var prev_prod = 0u;
+            if (can_prev) {
+                prev_op = load_op(gid - 1u);
+                prev_prod = op_prod_kind(prev_op);
+            }
+            let x9_reg = skip_x9_base_reg(op);
+            var ra_p = 0u;
+            var rb_p = 0u;
+            if (x9_reg == 0u) {
+                ra_p = patch_ra_reg(op, info1);
+                rb_p = patch_rb_reg(op, info1);
+            }
+            let fwd_w3 = x9_reg == 0u && ra_p == 0u && can_prev && can_forward_ovf_w3(prev_op, op);
+            var skip_w0 = 0u;
+            var skip_w1 = 0u;
+            if (x9_reg != 0u) {
+                skip_w0 = 1u;
+                skip_w1 = select(0u, 1u, prev_prod != 0u && can_forward_store_val_p(prev_prod, prev_op, op));
+            } else {
+                skip_w0 = select(0u, 1u, ra_p != 0u || fwd_w3
+                    || (prev_prod != 0u && can_forward_p(prev_prod, info1, prev_op, op)));
+                skip_w1 = select(0u, 1u, rb_p != 0u);
+            }
+            let n_skip = skip_w0 + skip_w1;
             let mov_d = fill_d_mov(op);
-            var skip_st = 0u;
-            if ((mov_d != 0u && (op.flags & 0x1000u) != 0u) || (can_next && can_skip_store(op, load_op(gid + 1u)))) {
-                skip_st = 1u;
+            var skip_st = mov_d != 0u && (op.flags & 0x1000u) != 0u;
+            if (!skip_st && can_next) {
+                skip_st = can_skip_store(op, load_op(gid + 1u));
             }
             var mov_b = 0u;
-            if (skip == 0u && can_prev) { mov_b = forward_b_mov(load_op(gid - 1u), op, id); }
+            if (n_skip == 0u && prev_prod != 0u) {
+                mov_b = forward_b_mov_p(prev_prod, info1, prev_op, op);
+            }
             var fwd_x9 = false;
-            if (skip == 0u && mov_b == 0u && can_prev) { fwd_x9 = can_forward_x9(load_op(gid - 1u), op, id); }
-            let info0 = blob_at(blob_at(3u) + 2u * id);
-            let info1 = blob_at(blob_at(3u) + 2u * id + 1u);
+            if (n_skip == 0u && mov_b == 0u && prev_prod != 0u) {
+                fwd_x9 = can_forward_x9_p(prev_prod, info1, prev_op, op);
+            }
             let reps = cache_replacements(op, info1);
             let rep_w0 = reps.x;
             let rep_w1 = reps.y;
             let rep_w2 = reps.z;
             let nw = (info0 >> 16u) & 0xFFu;
-            let end_w = nw - skip_st;
+            let end_w = nw - select(0u, 1u, skip_st);
             let nh = info0 >> 24u;
             let sw_base = blob_at(4u) + (info0 & 0xFFFFu);
             var body_len = 0u;
@@ -311,50 +433,90 @@ fn cg_emit(@builtin(global_invocation_id) gid3: vec3<u32>) {
                 for (var i = 3u; i < end_w; i = i + 1u) { file_set(out_base + i, blob_at(sw_base + i)); }
                 body_len = end_w;
             } else {
-                for (var i = skip; i < end_w; i = i + 1u) {
-                    file_set(out_base + i - skip, blob_at(sw_base + i));
+                var out_i = 0u;
+                for (var wi = 0u; wi < end_w; wi = wi + 1u) {
+                    if ((wi == 0u && skip_w0 != 0u) || (wi == 1u && skip_w1 != 0u)) { continue; }
+                    var word = blob_at(sw_base + wi);
+                    if (wi == 0u && rep_w0 != 0u) { word = rep_w0; }
+                    else if (wi == 1u && rep_w1 != 0u) { word = rep_w1; }
+                    else if (wi == 2u && rep_w2 != 0u) { word = rep_w2; }
+                    file_set(out_base + out_i, word);
+                    out_i = out_i + 1u;
                 }
-                if (skip == 0u) {
-                    if (rep_w0 != 0u && end_w >= 1u) { file_set(out_base, rep_w0); }
-                    if (rep_w1 != 0u && end_w >= 2u) { file_set(out_base + 1u, rep_w1); }
-                    if (rep_w2 != 0u && end_w >= 3u) { file_set(out_base + 2u, rep_w2); }
-                } else {
-                    if (rep_w1 != 0u && end_w >= 2u) { file_set(out_base, rep_w1); }
-                    if (rep_w2 != 0u && end_w >= 3u) { file_set(out_base + 1u, rep_w2); }
-                }
-                body_len = end_w - skip;
+                body_len = out_i;
             }
             let hs_base = blob_at(5u) + (info1 & 0xFFFFu);
             for (var i = 0u; i < nh; i = i + 1u) {
                 let h = blob_at(hs_base + i);
                 let wi = h & 0xFFu;
-                if (wi < end_w) {
-                    var do_patch = false;
-                    var dst_i = 0u;
-                    if (mov_b != 0u) {
-                        if (!(wi == 1u || (wi == 0u && rep_w0 != 0u) || (wi == 2u && rep_w2 != 0u))) {
-                            do_patch = true;
-                            dst_i = select(wi, 1u, wi == 0u);
-                        }
-                    } else if (fwd_x9) {
-                        if (!(wi == 0u || (wi == 1u && rep_w1 != 0u) || (wi == 2u && rep_w2 != 0u))) {
-                            do_patch = true;
-                            dst_i = wi;
-                        }
-                    } else if (wi >= skip && !(wi == 0u && rep_w0 != 0u) && !(wi == 1u && rep_w1 != 0u) && !(wi == 2u && rep_w2 != 0u)) {
+                if (wi >= end_w) { continue; }
+                var do_patch = false;
+                var dst_i = 0u;
+                if (mov_b != 0u) {
+                    if (!(wi == 1u || (wi == 0u && rep_w0 != 0u) || (wi == 2u && rep_w2 != 0u))) {
                         do_patch = true;
-                        dst_i = wi - skip;
+                        dst_i = select(wi, 1u, wi == 0u);
                     }
-                    if (do_patch) {
-                        let kind = (h >> 8u) & 0xFFu;
-                        let src = (h >> 16u) & 0xFFu;
-                        let v = src_value(src, op, n_ops, n_funcs, n_blocks, text_vm, &bad_id);
-                        let pc = u64_add(pc0, u64_shl(u64_from32(dst_i), 2u));
-                        file_set(out_base + dst_i, patch_word(file_word(out_base + dst_i), kind, v, pc, &bad));
+                } else if (fwd_x9) {
+                    if (!(wi == 0u || (wi == 1u && rep_w1 != 0u) || (wi == 2u && rep_w2 != 0u))) {
+                        do_patch = true;
+                        dst_i = wi;
                     }
+                } else if (!((wi == 0u && (skip_w0 != 0u || rep_w0 != 0u))
+                    || (wi == 1u && (skip_w1 != 0u || rep_w1 != 0u))
+                    || (wi == 2u && rep_w2 != 0u))) {
+                    do_patch = true;
+                    dst_i = wi - select(0u, skip_w0, wi > 0u) - select(0u, skip_w1, wi > 1u);
+                }
+                if (do_patch) {
+                    let kind = (h >> 8u) & 0xFFu;
+                    let src = (h >> 16u) & 0xFFu;
+                    let v = src_value(src, op, n_ops, n_funcs, n_blocks, text_vm, &bad_id);
+                    let pc = u64_add(pc0, u64_shl(u64_from32(dst_i), 2u));
+                    file_set(out_base + dst_i, patch_word(file_word(out_base + dst_i), kind, v, pc, &bad));
                 }
             }
-            if (mov_d != 0u) {
+            if (x9_reg != 0u) {
+                let rn_mask = ~0x3E0u;
+                let rn_bits = x9_reg << 5u;
+                if (op.code == OP_LOAD) {
+                    file_set(out_base, (file_word(out_base) & rn_mask) | rn_bits);
+                    if (op.ty == 4u) { file_set(out_base + 1u, (file_word(out_base + 1u) & rn_mask) | rn_bits); }
+                } else if (op.code == OP_LOAD_IDX) {
+                    file_set(out_base + 1u, (file_word(out_base + 1u) & rn_mask) | rn_bits);
+                } else if (op.code == OP_STORE) {
+                    if (op.ty == 4u) {
+                        file_set(out_base + 2u, (file_word(out_base + 2u) & rn_mask) | rn_bits);
+                        file_set(out_base + 3u, (file_word(out_base + 3u) & rn_mask) | rn_bits);
+                    } else {
+                        let oi = 2u - n_skip;
+                        file_set(out_base + oi, (file_word(out_base + oi) & rn_mask) | rn_bits);
+                    }
+                } else if (op.code == OP_STORE_IDX) {
+                    file_set(out_base + 2u, (file_word(out_base + 2u) & rn_mask) | rn_bits);
+                }
+            } else if (ra_p != 0u || rb_p != 0u) {
+                let op_wi = select(1u, 2u, ((info1 >> 22u) & 7u) != 0u);
+                let op_dst = op_wi - skip_w0 - select(0u, skip_w1, op_wi > 1u);
+                if (ra_p != 0u) {
+                    file_set(out_base + op_dst, file_word(out_base + op_dst) | (ra_p << 5u));
+                }
+                if (rb_p != 0u) {
+                    file_set(out_base + op_dst,
+                             (file_word(out_base + op_dst) & ~(31u << 16u)) | (rb_p << 16u));
+                }
+            } else if (fwd_w3) {
+                file_set(out_base, file_word(out_base) | 3u);
+            }
+            let patch_rd = mov_d != 0u && ((info1 >> 29u) & 1u) != 0u
+                && select(body_len >= 2u, body_len >= 1u, skip_st);
+            if (patch_rd) {
+                let rd = cache_reg(unpack_fd(op.flags));
+                file_set(out_base + body_len - 1u, file_word(out_base + body_len - 1u) | rd);
+                if (!skip_st) {
+                    file_set(out_base + body_len - 2u, file_word(out_base + body_len - 2u) | rd);
+                }
+            } else if (mov_d != 0u) {
                 file_set(out_base + body_len, mov_d);
             }
         }

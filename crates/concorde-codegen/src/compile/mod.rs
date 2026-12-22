@@ -32,6 +32,7 @@ const U64_WGSL: &str = include_str!("../../wgsl/u64.wgsl");
 const CG_COMMON_WGSL: &str = include_str!("../../wgsl/cg_common.wgsl");
 const MEASURE_WGSL: &str = include_str!("../../wgsl/cg_measure.wgsl");
 const EMIT_WGSL: &str = include_str!("../../wgsl/cg_emit.wgsl");
+const MARK_FAR_WGSL: &str = include_str!("../../wgsl/cg_mark_far.wgsl");
 const LAYOUT_WGSL: &str = include_str!("../../wgsl/cg_layout.wgsl");
 const IMAGE_PATCH_WGSL: &str = include_str!("../../wgsl/cg_image_patch.wgsl");
 const IMAGE_COPY_WGSL: &str = include_str!("../../wgsl/cg_image_copy.wgsl");
@@ -47,6 +48,7 @@ fn join_wgsl(parts: &[&str]) -> String {
 fn register_codegen_wgsl(ctx: &mut MetalContext) -> Result<(), String> {
     ctx.register_wgsl("cg_measure", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, CG_COMMON_WGSL, MEASURE_WGSL]))?;
     ctx.register_wgsl("cg_emit", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, CG_COMMON_WGSL, EMIT_WGSL]))?;
+    ctx.register_wgsl("cg_mark_far", &join_wgsl(&[CONSTS_WGSL, MARK_FAR_WGSL]))?;
     ctx.register_wgsl("cg_layout", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, LAYOUT_WGSL]))?;
     ctx.register_wgsl("cg_image_patch", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, IMAGE_PATCH_WGSL]))?;
     ctx.register_wgsl("cg_image_copy", &join_wgsl(&[CONSTS_WGSL, U64_WGSL, IMAGE_COPY_WGSL]))?;

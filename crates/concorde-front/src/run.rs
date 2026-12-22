@@ -529,7 +529,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let (mut reserve, mut pending_tail) = if defer_tail_alloc {
         (None, None)
     } else {
-        let mc = if tiny_lazy_build {
+        let mut mc = if tiny_lazy_build {
             let cols_cap = ld.n_nodes * 22 / 10 + (1 << 16);
             let tok_cap = nt * 2 + (1 << 16);
             let src_cap = ns + ns / 2 + (1 << 20);
@@ -544,6 +544,16 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         } else {
             front_metal_caps(ld.n_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes())
         };
+        // WebGPU mirrors cover the whole backing allocation, so generous virtual capacities must stay within one
+        // device buffer; a smaller than actual capacity still grows in `fit` with a clear error if needed.
+        let max_buffer_bytes = ctx.gpu_caps().max_buffer_bytes;
+        let max_words = (max_buffer_bytes / std::mem::size_of::<u32>()).max(1);
+        mc.cols_cap = mc.cols_cap.min(max_words);
+        mc.tok_cap = mc.tok_cap.min(max_words);
+        mc.src_cap = mc.src_cap.min(max_buffer_bytes);
+        mc.cols_touch = mc.cols_touch.min(mc.cols_cap);
+        mc.tok_touch = mc.tok_touch.min(mc.tok_cap);
+        mc.src_touch = mc.src_touch.min(mc.src_cap);
         let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
         let prefault_toks =
             upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
@@ -707,7 +717,18 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
-            let size = crate::world::NextTail::size_after(&ex, &ld);
+            let ((mut n_cap, mut nt_cap, mut ns_cap, mut res_cap), (mut n_touch, mut nt_touch, mut ns_touch)) =
+                crate::world::NextTail::size_after(&ex, &ld);
+            let max_buffer_bytes = ctx.gpu_caps().max_buffer_bytes;
+            let max_words = (max_buffer_bytes / std::mem::size_of::<u32>()).max(1);
+            n_cap = n_cap.min(max_words);
+            nt_cap = nt_cap.min(max_words);
+            ns_cap = ns_cap.min(max_buffer_bytes);
+            res_cap = res_cap.min(max_words);
+            n_touch = n_touch.min(n_cap);
+            nt_touch = nt_touch.min(nt_cap);
+            ns_touch = ns_touch.min(ns_cap);
+            let size = ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch));
             let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, awake.take(), side)?;
             let tw = Instant::now();
             // The whole world's buffers, made while the host's back end runs (`NextTail`).

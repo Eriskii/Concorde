@@ -132,6 +132,13 @@ impl MirrorCache {
             if let Some(entry) = cache.entries.get(&key) {
                 entry.clone()
             } else {
+                let max_bytes = ctx.limits().max_buffer_size as usize;
+                if slot.len > max_bytes {
+                    return Err(format!(
+                        "WebGPU host mirror is {} bytes, exceeding the device max_buffer_size of {} bytes",
+                        slot.len, max_bytes
+                    ));
+                }
                 let gpu = ctx.alloc_indirect_buffer::<u8>(slot.len)?;
                 let readback = ctx.readback_handle(&gpu);
                 let entry = Arc::new(CachedEntry {

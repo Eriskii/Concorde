@@ -156,6 +156,23 @@ impl Fx<'_, '_, '_> {
         self.install_promoted(&cv, tl.size, min_align, freeze)
     }
 
+    /// Promotes a constant rvalue in an ordinary function body, evaluating the expression before its implicit
+    /// borrow/unsize adjustments (e.g. `[A, B].iter()`).
+    pub(crate) fn promoted_const_raw(&mut self, op: u32, t: u32, min_align: u32) -> R<Option<(Pl, u32)>> {
+        if self.promote || self.cx.ceval.mode {
+            return Ok(None);
+        }
+        let tl = self.tl(t)?;
+        let align = tl.align.max(min_align).max(1);
+        if tl.size == 0 {
+            let p = self.konst(TY_I64, align as u64);
+            return Ok(Some((Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, t)));
+        }
+        let args = self.args.clone();
+        let Ok(cv) = self.cx.eval_promoted_raw(self.tb.def, op, &args, t) else { return Ok(None) };
+        Ok(self.install_promoted(&cv, tl.size, min_align)?.map(|pl| (pl, t)))
+    }
+
     /// Promotes a borrowed constant item into the data image rather than copying it into the frame.
     pub(crate) fn promoted_borrowed_const(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
         if self.promote || self.cx.ceval.mode || self.nk(n) != k::E_PATH {
